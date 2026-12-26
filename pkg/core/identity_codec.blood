@@ -1,0 +1,185 @@
+namespace floki_core
+
+// Versioned CPU checkpoint records. IDs use their canonical byte order,
+// integer fields are little-endian and the final 32 bytes cover the body.
+priv const SNAPSHOT_FORMAT: str = "FLKSNP01"
+priv const EVENT_FORMAT: str = "FLKEVT01"
+
+priv fn put_event_time(mut out: Vec<u8>, at: RationalTime) -> () {
+    out.push_u64_le(at.num())
+    out.push_u64_le(at.den())
+}
+
+priv fn put_state_header(mut out: Vec<u8>, state: StateBlob) -> () {
+    out.push_u32_le(state.schema)
+    out.push_u64_le(state.bytes.len())
+}
+
+// Hash and encode exactly the same bytes. Hashing a revision only needs
+// scratch space for the metadata even when the solver payload is large.
+priv fn write_snapshot(s: IdentitySnapshot, emit: [u8] -> ()) -> () {
+    let header = Vec.new<u8>()
+    header.push_str(SNAPSHOT_FORMAT)
+    put_identity(mut header, s.revision.stage)
+    header.push_u64_le(s.revision.number)
+    header.push_bytes(s.parent)
+    put_event_time(mut header, s.at)
+    header.push_u64_le(s.seed.state)
+    if s.cursor is .Some(previous) {
+        header.push(1)
+        put_identity(mut header, previous.0)
+        header.push_u64_le(previous.1)
+    } else {
+        header.push(0)
+    }
+    header.push_u32_le(s.entries.len().to_u32())
+    emit(header)
+    for entry in s.entries {
+        header.clear()
+        put_identity(mut header, entry.id)
+        put_state_header(mut header, entry.state)
+        emit(header)
+        emit(entry.state.bytes)
+    }
+}
+
+priv fn snapshot_digest(s: IdentitySnapshot) -> [u8; 32] {
+    let hash = std.hash.Blake3.new()
+    write_snapshot(s) { bytes => hash.update(bytes) }
+    hash.finish()
+}
+
+pub fn IdentitySnapshot.encode(s: IdentitySnapshot) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    write_snapshot(s) { bytes => out.push_bytes(bytes) }
+    out.push_bytes(s.revision.digest)
+    out
+}
+
+pub fn ReplayEvent.encode(event: ReplayEvent) -> Vec<u8> fails { FlokiError } {
+    let out = Vec.new<u8>()
+    out.push_str(EVENT_FORMAT)
+    put_identity(mut out, event.base.stage)
+    out.push_u64_le(event.base.number)
+    out.push_bytes(event.base.digest)
+    put_event_time(mut out, event.key.at)
+    put_identity(mut out, event.key.target)
+    out.push_u64_le(event.key.ordinal)
+    match event.change {
+        .Create(value) => {
+            if value.schema == 0 { fail .Invalid { field: "snapshot.schema" } }
+            out.push(1)
+            put_state_header(mut out, value)
+            out.push_bytes(value.bytes)
+        },
+        .Replace(value) => {
+            if value.schema == 0 { fail .Invalid { field: "snapshot.schema" } }
+            out.push(2)
+            put_state_header(mut out, value)
+            out.push_bytes(value.bytes)
+        },
+        .Remove => out.push(3),
+    }
+    let digest = std.hash.blake3(out)
+    out.push_bytes(digest)
+    out
+}
+
+priv fn checked_record(raw: [u8], format: str) -> Option<[u8; 32]> {
+    if raw.len() < format.len() + 32 { return .None }
+    for i in 0..format.len() {
+        if raw[i] != format.byte(i) { return .None }
+    }
+    let end = raw.len() - 32
+    let digest = std.hash.blake3(raw[..end])
+    for i in 0..32 {
+        if digest[i] != raw[end + i] { return .None }
+    }
+    .Some(digest)
+}
+
+priv fn read_identity(mut r: std.bytes.Reader) -> Option<StableId> {
+    .Some(StableId { hi: r.u64_be()?, lo: r.u64_be()? })
+}
+
+priv fn read_revision_digest(mut r: std.bytes.Reader) -> Option<[u8; 32]> {
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32 { digest[i] = r.u8()? }
+    .Some(digest)
+}
+
+priv fn read_event_time(mut r: std.bytes.Reader) -> Option<RationalTime> {
+    let num = r.u64_le()?
+    let den = r.u64_le()?
+    // Wire values must already be reduced so one instant has one encoding.
+    if den == 0 || clock_gcd(num, den) != 1 { return .None }
+    .Some(RationalTime { num, den })
+}
+
+priv fn read_state(mut r: std.bytes.Reader) -> Option<StateBlob> {
+    let schema = r.u32_le()?
+    if schema == 0 { return .None }
+    let length = r.u64_le()?
+    if length > r.remaining() { return .None }
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(r.take(length)?)
+    .Some(StateBlob { schema, bytes })
+}
+
+priv fn load_snapshot(raw: [u8]) -> Option<IdentitySnapshot> {
+    let digest = checked_record(raw, SNAPSHOT_FORMAT)?
+    let r = std.bytes.Reader.new(raw[SNAPSHOT_FORMAT.len()..raw.len() - 32])
+    let stage = read_identity(mut r)?
+    let number = r.u64_le()?
+    let parent = read_revision_digest(mut r)?
+    let at = read_event_time(mut r)?
+    let seed = Seed { state: r.u64_le()? }
+    let cursor: Option<(StableId, u64)> = match r.u8()? {
+        0 => .None,
+        1 => .Some((read_identity(mut r)?, r.u64_le()?)),
+        _ => return .None,
+    }
+    if number == 0 && (parent != [0; 32] || cursor.is_some()) { return .None }
+    let count = r.u32_le()?.to_u64()
+    // At least 16 bytes of ID, 4 of schema and 8 of length per entry.
+    if count > r.remaining() / 28 { return .None }
+    let entries = Vec.new<SnapshotEntry>()
+    for i in 0..count {
+        let id = read_identity(mut r)?
+        if i > 0 && id <= entries[i - 1].id { return .None }
+        entries.push(SnapshotEntry { id, state: read_state(mut r)? })
+    }
+    if !r.is_empty() { return .None }
+    let revision = Revision { stage, number, digest }
+    .Some(IdentitySnapshot { revision, parent, at, cursor, seed, entries })
+}
+
+pub fn IdentitySnapshot.decode(raw: [u8]) -> IdentitySnapshot fails { FlokiError } {
+    let .Some(snapshot) = load_snapshot(raw) else { fail .Invalid { field: "snapshot.record" } }
+    snapshot
+}
+
+priv fn load_replay_event(raw: [u8]) -> Option<ReplayEvent> {
+    let _ = checked_record(raw, EVENT_FORMAT)?
+    let r = std.bytes.Reader.new(raw[EVENT_FORMAT.len()..raw.len() - 32])
+    let stage = read_identity(mut r)?
+    let number = r.u64_le()?
+    let digest = read_revision_digest(mut r)?
+    let base = Revision { stage, number, digest }
+    let at = read_event_time(mut r)?
+    let target = read_identity(mut r)?
+    let key = EventKey { at, target, ordinal: r.u64_le()? }
+    let change: StateChange = match r.u8()? {
+        1 => .Create(read_state(mut r)?),
+        2 => .Replace(read_state(mut r)?),
+        3 => .Remove,
+        _ => return .None,
+    }
+    if !r.is_empty() { return .None }
+    .Some(ReplayEvent { base, key, change })
+}
+
+pub fn ReplayEvent.decode(raw: [u8]) -> ReplayEvent fails { FlokiError } {
+    let .Some(event) = load_replay_event(raw) else { fail .Invalid { field: "event.record" } }
+    event
+}
