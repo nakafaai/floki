@@ -1,7 +1,34 @@
 namespace floki_physics
 
+/// SI units. Gravity is a magnitude. World Y increases upwards.
+pub const GRAVITY: f64 = 9.81
+pub const TICK_HZ: u64 = 240
+pub const DT: f64 = 1.0 / 240.0
+pub const WATER_DENSITY: f64 = 1000.0
+pub const AIR_DENSITY: f64 = 1.225
+pub const AMBIENT_K: f64 = 293.15
+
 @derive(Copy, Eq)
 pub enum Domain { Fluid, Smoke, Fire, Rain, Wind, Cloth, Hair, Contact, Fracture }
+
+/// One world-space sample shared by both cameras. Radius is in metres,
+/// intensity in [0, 1], temperature in kelvin. Fog uses the smoke domain.
+@derive(Eq)
+pub struct WorldPrimitive {
+    pub id: u64
+    pub domain: Domain
+    pub position: floki_math.Vec3
+    pub velocity: floki_math.Vec3
+    pub radius: f64
+    pub intensity: f64
+    pub temperature: f64
+}
+
+@derive(Copy, Eq)
+pub struct Lightning {
+    pub intensity: f64
+    pub flash_dir: floki_math.Vec3
+}
 
 @derive(Copy, Eq)
 pub struct Particle {
@@ -21,6 +48,7 @@ pub struct Contact {
     pub friction: f64
 }
 
+@derive(Eq)
 pub struct Checkpoint {
     pub tick: u64
     pub seed: floki_core.Seed
@@ -31,4 +59,171 @@ pub struct Checkpoint {
 
 pub trait Solver {
     fn advance(mut solver: Self, state: floki_graph.SceneSnapshot, directives: [floki_graph.PhysicsDirective], mut world: Checkpoint) -> () fails { floki_core.FlokiError }
+}
+
+/// Velocity Verlet with constant acceleration over one tick. Kinematic
+/// particles (zero inverse mass) belong to the caller.
+pub fn Particle.integrate(mut p: Particle, acceleration: floki_math.Vec3) {
+    if p.inverse_mass <= 0.0 { return }
+    let dv = acceleration.scale(DT)
+    p.position = p.position.add(p.velocity.add(dv.scale(0.5)).scale(DT))
+    p.velocity = p.velocity.add(dv)
+}
+
+priv fn world_zero() -> floki_math.Vec3 { floki_math.vec3(0.0, 0.0, 0.0) }
+
+priv fn finite_vector(v: floki_math.Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+/// The origin is the minimum corner, on the bed. The surface grid uses
+/// the same XZ indexing as each horizontal layer of the volume.
+@derive(Copy, Eq)
+pub struct GridSpec {
+    pub origin: floki_math.Vec3
+    pub width: u64
+    pub height: u64
+    pub depth: u64
+    pub cell: f64
+}
+
+pub fn GridSpec.validate(g: GridSpec) -> () fails { floki_core.FlokiError } {
+    if g.width == 0 || g.height == 0 || g.depth == 0 ||
+        g.width > 4096 || g.height > 4096 || g.depth > 4096 ||
+        g.width * g.depth > 262144 || !(g.cell >= 0.01 && g.cell <= 100.0) ||
+        !finite_vector(g.origin) || g.origin.length() > 1e9 {
+        fail .Invalid { field: "grid" }
+    }
+}
+
+pub fn GridSpec.extent(g: GridSpec) -> floki_math.Vec3 {
+    floki_math.vec3(g.width.to_f64(), g.height.to_f64(), g.depth.to_f64()).scale(g.cell)
+}
+
+pub fn GridSpec.center(g: GridSpec, i: u64) -> floki_math.Vec3 {
+    let x = i % g.width
+    let y = i / (g.width * g.depth)
+    let z = i / g.width % g.depth
+    g.origin.add(floki_math.vec3(x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5).scale(g.cell))
+}
+
+pub fn GridSpec.column(g: GridSpec, p: floki_math.Vec3) -> Option<u64> {
+    let q = p.sub(g.origin).scale(1.0 / g.cell)
+    if !(q.x >= 0.0 && q.z >= 0.0 && q.x < g.width.to_f64() && q.z < g.depth.to_f64()) {
+        return .None
+    }
+    .Some(q.z.floor().to_u64() * g.width + q.x.floor().to_u64())
+}
+
+pub fn GridSpec.voxel(g: GridSpec, p: floki_math.Vec3) -> Option<u64> {
+    let column = g.column(p)?
+    let y = (p.y - g.origin.y) / g.cell
+    if !(y >= 0.0 && y < g.height.to_f64()) { return .None }
+    .Some(y.floor().to_u64() * g.width * g.depth + column)
+}
+
+/// Closed lateral walls. Inset the upper bound to keep positions in the
+/// half-open grid even after round-off at a non-zero origin.
+priv fn inside_bed(g: GridSpec, p: floki_math.Vec3) -> floki_math.Vec3 {
+    let hi = g.origin.add(g.extent())
+    let margin = g.cell * 0.0001
+    floki_math.vec3(std.f64.clamp(p.x, g.origin.x + margin, hi.x - margin),
+        p.y, std.f64.clamp(p.z, g.origin.z + margin, hi.z - margin))
+}
+
+priv fn drop_radius(p: Particle) -> f64 {
+    std.f64.cbrt(0.75 / (std.f64.PI * WATER_DENSITY * p.inverse_mass))
+}
+
+// Canonical little-endian scalar codec. All floats retain their IEEE
+// payloads, including signed zero. Reject non-finite simulation inputs.
+priv fn put_vector(mut bytes: Vec<u8>, v: floki_math.Vec3) {
+    bytes.push_u64_le(v.x.to_bits())
+    bytes.push_u64_le(v.y.to_bits())
+    bytes.push_u64_le(v.z.to_bits())
+}
+
+priv fn read_scalar(mut r: std.bytes.Reader) -> Option<f64> {
+    let v = std.f64.from_bits(r.u64_le()?)
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn read_vector(mut r: std.bytes.Reader) -> Option<floki_math.Vec3> {
+    let x = read_scalar(mut r)?
+    let y = read_scalar(mut r)?
+    let z = read_scalar(mut r)?
+    .Some(floki_math.vec3(x, y, z))
+}
+
+priv fn read_count(mut r: std.bytes.Reader, stride: u64) -> Option<u64> {
+    let count = r.u64_le()?
+    if count > r.remaining() / stride { return .None }
+    .Some(count)
+}
+
+priv fn checkpoint_records(tick: u64, seed: floki_core.Seed,
+    particles: [Particle], contacts: [Contact]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32 + 64 * particles.len() + 64 * contacts.len())
+    out.push_u64_le(tick)
+    out.push_u64_le(seed.state)
+    out.push_u64_le(particles.len())
+    for p in particles {
+        out.push_u64_le(p.id)
+        put_vector(mut out, p.position)
+        put_vector(mut out, p.velocity)
+        out.push_u64_le(p.inverse_mass.to_bits())
+    }
+    out.push_u64_le(contacts.len())
+    for c in contacts {
+        out.push_u64_le(c.a)
+        out.push_u64_le(c.b)
+        put_vector(mut out, c.normal)
+        out.push_u64_le(c.separation.to_bits())
+        out.push_u64_le(c.thickness.to_bits())
+        out.push_u64_le(c.friction.to_bits())
+    }
+    out
+}
+
+/// The same wire image is used to store and compare checkpoints. The
+/// solver payload ends with CRC32C over both records and field bytes.
+pub fn Checkpoint.encode(c: Checkpoint) -> Vec<u8> {
+    let bytes = checkpoint_records(c.tick, c.seed, c.particles, c.contacts)
+    bytes.push_bytes(c.solver_state)
+    bytes
+}
+
+priv fn decode_records(bytes: [u8]) -> Option<Checkpoint> {
+    let r = std.bytes.Reader.new(bytes)
+    let tick = r.u64_le()?
+    let seed = floki_core.Seed { state: r.u64_le()? }
+    let count = read_count(mut r, 64)?
+    let particles = Vec.with_capacity<Particle>(count)
+    for _ in 0..count {
+        let id = r.u64_le()?
+        let position = read_vector(mut r)?
+        let velocity = read_vector(mut r)?
+        let inverse_mass = read_scalar(mut r)?
+        particles.push(Particle { id, position, velocity, inverse_mass })
+    }
+    let n = read_count(mut r, 64)?
+    let contacts = Vec.with_capacity<Contact>(n)
+    for _ in 0..n {
+        let a = r.u64_le()?
+        let b = r.u64_le()?
+        let normal = read_vector(mut r)?
+        let separation = read_scalar(mut r)?
+        let thickness = read_scalar(mut r)?
+        let friction = read_scalar(mut r)?
+        contacts.push(Contact { a, b, normal, separation, thickness, friction })
+    }
+    let state = Vec.new<u8>()
+    state.push_bytes(bytes[r.pos()..])
+    .Some(Checkpoint { tick, seed, particles, contacts, solver_state: state })
+}
+
+priv fn drop_primitive(p: Particle, domain: Domain) -> WorldPrimitive {
+    WorldPrimitive { id: p.id, domain, position: p.position, velocity: p.velocity,
+        radius: drop_radius(p), intensity: 1.0, temperature: AMBIENT_K }
 }
