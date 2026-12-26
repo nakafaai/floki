@@ -1,0 +1,177 @@
+namespace floki_physics
+
+@derive(Copy)
+priv struct AtlasAddress {
+    priv tile: u64
+    priv core: u64
+}
+
+// Bias before division so that -1 belongs to brick -1, local sample 7.
+// Bounds are checked before adding the bias or converting to unsigned.
+priv fn atlas_address(s: AtlasSpec, x: i64, y: i64, z: i64) -> Option<AtlasAddress> {
+    let edge = (s.radius * 8).to_i64()
+    if x < -edge || x >= edge || y < -edge || y >= edge || z < -edge || z >= edge { return .None }
+    let i = (x + edge).to_u64()
+    let j = (y + edge).to_u64()
+    let k = (z + edge).to_u64()
+    let n = atlas_side(s)
+    .Some(AtlasAddress { tile: i / 8 + n * (k / 8 + n * (j / 8)),
+        core: i % 8 + 8 * (k % 8) + 64 * (j % 8) })
+}
+
+priv fn atlas_value(b: AtlasBrick, padded: u64) -> f32 {
+    if b.values.is_empty() { return b.uniform }
+    b.values[padded]
+}
+
+priv fn atlas_core_value(a: SdfAtlas, entry: u32, core: u64) -> f32 {
+    if entry == 0 { return a.spec.band }
+    if entry == ATLAS_INTERIOR { return -a.spec.band }
+    atlas_value(a.pool[entry.to_u64() - 1], atlas_padded(core))
+}
+
+/// Snapshot a core in write_brick order without exposing slots, cached
+/// halos or free storage. Both inactive signs survive a sparse round trip.
+pub fn SdfAtlas.read_brick(a: SdfAtlas, key: AtlasKey) -> [f32; 512] fails { floki_core.FlokiError } {
+    let .Some(index) = atlas_index(a.spec, key) else { fail .Invalid { field: "atlas.key" } }
+    let entry = a.directory[index]
+    let core: [f32; 512] = [0.0; 512]
+    for i in 0..512 { core[i] = atlas_core_value(a, entry, i) }
+    core
+}
+
+/// Core reads observe edits immediately. Stencils require exchange_halos.
+pub fn SdfAtlas.voxel(a: SdfAtlas, x: i64, y: i64, z: i64) -> AtlasVoxel fails { floki_core.FlokiError } {
+    let .Some(addr) = atlas_address(a.spec, x, y, z) else { fail .Invalid { field: "atlas.voxel" } }
+    let entry = a.directory[addr.tile]
+    let active = atlas_resident(entry) &&
+        (a.pool[entry.to_u64() - 1].mask[addr.core / 64] & (1 << (addr.core % 64))) != 0
+    AtlasVoxel { distance: atlas_core_value(a, entry, addr.core), active }
+}
+
+// Virtual samples beyond the window are exterior. This rule applies
+// only to stencil donors, never to an out-of-window public query.
+priv fn SdfAtlas.donor(a: SdfAtlas, x: i64, y: i64, z: i64) -> f32 {
+    let .Some(addr) = atlas_address(a.spec, x, y, z) else { return a.spec.band }
+    atlas_core_value(a, a.directory[addr.tile], addr.core)
+}
+
+priv fn SdfAtlas.copy_halo(mut a: SdfAtlas, slot: u64, key: AtlasKey, x: u64, y: u64, z: u64) {
+    let value = a.donor(key.x * 8 + x.to_i64() - 1, key.y * 8 + y.to_i64() - 1, key.z * 8 + z.to_i64() - 1)
+    if a.pool[slot].values.is_empty() {
+        if a.pool[slot].uniform.to_bits() == value.to_bits() { return }
+        atlas_expand(mut a.pool[slot])
+    }
+    a.pool[slot].values[x + 10 * z + 100 * y] = value
+}
+
+/// Refresh all 488 shell samples of each dirty brick. Read only donor
+/// cores, including diagonals, so traversal order cannot affect results.
+/// The count is the number of refreshed bricks, including uniform ones.
+pub fn SdfAtlas.exchange_halos(mut a: SdfAtlas) -> u64 {
+    if a.dirty == 0 { return 0 }
+    let refreshed: u64 = 0
+    for slot in 0..a.live {
+        let index = a.pool[slot].index
+        if (index & ATLAS_DIRTY) == 0 { continue }
+        let key = atlas_key_at(a.spec, (index & ~ATLAS_DIRTY).to_u64())
+        for y in 0..10 {
+            for z in 0..10 {
+                if y == 0 || y == 9 || z == 0 || z == 9 {
+                    for x in 0..10 { a.copy_halo(slot, key, x, y, z) }
+                } else {
+                    a.copy_halo(slot, key, 0, y, z)
+                    a.copy_halo(slot, key, 9, y, z)
+                }
+            }
+        }
+        a.pool[slot].index = index & ~ATLAS_DIRTY
+        refreshed += 1
+    }
+    a.dirty = 0
+    refreshed
+}
+
+/// Read a resident brick in local coordinates [-1, 8] on each axis.
+/// Core coordinates are [0, 7]. The surrounding layer belongs to donors.
+pub fn SdfAtlas.padded(a: SdfAtlas, key: AtlasKey, x: i64, y: i64, z: i64) -> f32 fails { floki_core.FlokiError } {
+    if a.dirty != 0 { fail .Invalid { field: "atlas.halo" } }
+    let .Some(index) = atlas_index(a.spec, key) else { fail .Invalid { field: "atlas.key" } }
+    let entry = a.directory[index]
+    if !atlas_resident(entry) || x < -1 || x > 8 || y < -1 || y > 8 || z < -1 || z > 8 {
+        fail .Invalid { field: "atlas.stencil" }
+    }
+    atlas_value(a.pool[entry.to_u64() - 1], (x + 1 + 10 * (z + 1) + 100 * (y + 1)).to_u64())
+}
+
+/// The gradient is the derivative of the trilinear interpolant in world
+/// units. Clipping and flat regions can make it zero or non-unit.
+@derive(Copy, Eq)
+pub struct AtlasSample {
+    pub distance: f64
+    pub gradient: floki_math.Vec3
+}
+
+priv fn atlas_lerp(a: f64, b: f64, t: f64) -> f64 { a + t * (b - a) }
+
+// The eight corners have index x + 2*z + 4*y. Reuse the X blends
+// for both the value and the other two partial derivatives.
+priv fn atlas_interpolate(d: [f64; 8], t: floki_math.Vec3, cell: f64) -> AtlasSample {
+    let a = atlas_lerp(d[0], d[1], t.x)
+    let b = atlas_lerp(d[2], d[3], t.x)
+    let c = atlas_lerp(d[4], d[5], t.x)
+    let e = atlas_lerp(d[6], d[7], t.x)
+    let lo = atlas_lerp(a, b, t.z)
+    let hi = atlas_lerp(c, e, t.z)
+    let dx = atlas_lerp(atlas_lerp(d[1] - d[0], d[3] - d[2], t.z),
+        atlas_lerp(d[5] - d[4], d[7] - d[6], t.z), t.y)
+    let dz = atlas_lerp(b - a, e - c, t.y)
+    AtlasSample { distance: atlas_lerp(lo, hi, t.y),
+        gradient: floki_math.vec3(dx, hi - lo, dz).scale(1.0 / cell) }
+}
+
+@derive(Copy)
+priv struct AtlasAxis { priv index: i64, priv fraction: f64 }
+
+// Check the actual world boundaries first. Decimal cells at a translated
+// origin can put an exact grid point just below its integer after division.
+// Snap only if the forward transform reproduces the input exactly.
+priv fn atlas_axis(p: f64, origin: f64, cell: f64, edge: f64) -> AtlasAxis fails { floki_core.FlokiError } {
+    let extent = edge * cell
+    if !(p >= origin - extent && p < origin + extent) { fail .Invalid { field: "atlas.position" } }
+    let q = (p - origin) / cell
+    let nearest = (q + 0.5).floor()
+    if p == origin + nearest * cell { return AtlasAxis { index: nearest.to_i64(), fraction: 0.0 } }
+    let base = std.f64.clamp(q.floor(), -edge, edge - 1.0)
+    AtlasAxis { index: base.to_i64(), fraction: std.f64.clamp(q - base, 0.0, 1.0) }
+}
+
+/// Sample the latest exchanged field at a world position. Inactive
+/// anchor tiles have no halo, but any of the other corners can be active.
+pub fn SdfAtlas.sample(a: SdfAtlas, p: floki_math.Vec3) -> AtlasSample fails { floki_core.FlokiError } {
+    if a.dirty != 0 { fail .Invalid { field: "atlas.halo" } }
+    let edge = (a.spec.radius * 8).to_f64()
+    let x = atlas_axis(p.x, a.spec.origin.x, a.spec.cell, edge)?
+    let y = atlas_axis(p.y, a.spec.origin.y, a.spec.cell, edge)?
+    let z = atlas_axis(p.z, a.spec.origin.z, a.spec.cell, edge)?
+    let .Some(addr) = atlas_address(a.spec, x.index, y.index, z.index) else {
+        fail .Invalid { field: "atlas.position" }
+    }
+    let entry = a.directory[addr.tile]
+    let d: [f64; 8] = [0.0; 8]
+    if atlas_resident(entry) {
+        let base = atlas_padded(addr.core)
+        let slot = entry.to_u64() - 1
+        for i in 0..8 {
+            let at = base + i % 2 + 10 * (i / 2 % 2) + 100 * (i / 4)
+            d[i] = atlas_value(a.pool[slot], at).to_f64()
+        }
+    } else {
+        for i in 0..8 {
+            d[i] = a.donor(x.index + (i % 2).to_i64(), y.index + (i / 4).to_i64(),
+                z.index + (i / 2 % 2).to_i64()).to_f64()
+        }
+    }
+    let t = floki_math.vec3(x.fraction, y.fraction, z.fraction)
+    atlas_interpolate(d, t, a.spec.cell)
+}

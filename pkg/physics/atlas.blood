@@ -1,0 +1,336 @@
+namespace floki_physics
+
+pub const SDF_BRICK_LIMIT: u64 = 65536
+pub const SDF_BRICK_BYTES: u64 = 4096
+
+/// Samples live at integer indices. Origin is the position of (0, 0, 0).
+/// Cell spacing and the positive half-band are in metres. The window
+/// spans [-radius, radius) bricks on each axis, up to 1024^3 samples.
+@derive(Copy, Eq)
+pub struct AtlasSpec {
+    pub origin: floki_math.Vec3
+    pub cell: f64
+    pub band: f32
+    pub radius: u64 = 64
+    pub brick_limit: u64 = SDF_BRICK_LIMIT
+}
+
+/// Signed brick coordinates. The first core sample is at 8 * key.
+@derive(Copy, Eq)
+pub struct AtlasKey {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+@derive(Copy, Eq)
+pub struct AtlasVoxel {
+    pub distance: f32
+    pub active: bool
+}
+
+/// Buffer capacities exclude allocator metadata and the owning atlas.
+@derive(Copy, Eq)
+pub struct AtlasStats {
+    pub resident: u64
+    pub free_slots: u64
+    pub dirty: u64
+    pub active_voxels: u64
+    pub buffer_bytes: u64
+    pub free_payload_bytes: u64
+}
+
+priv fn atlas_side(s: AtlasSpec) -> u64 { s.radius * 2 }
+
+priv fn AtlasSpec.tiles(s: AtlasSpec) -> u64 {
+    let n = atlas_side(s)
+    n * n * n
+}
+
+priv fn atlas_axis_valid(origin: f64, extent: f64, cell: f64) -> bool {
+    let edge = std.f64.abs(origin) + extent
+    std.f64.is_finite(edge + cell) && edge + 0.25 * cell > edge
+}
+
+pub fn AtlasSpec.validate(s: AtlasSpec) -> () fails { floki_core.FlokiError } {
+    if s.radius == 0 || s.radius > 64 || s.brick_limit == 0 || s.brick_limit > SDF_BRICK_LIMIT {
+        fail .Invalid { field: "atlas.capacity" }
+    }
+    if !(s.band > 0.0 && std.f32.is_finite(s.band)) {
+        fail .Invalid { field: "atlas.band" }
+    }
+    // Adjacent samples may span the full signed band in one cell.
+    if !(s.cell > 0.0 && std.f64.is_finite(1.0 / s.cell) &&
+        std.f64.is_finite(2.0 * s.band.to_f64() * (1.0 / s.cell))) {
+        fail .Invalid { field: "atlas.transform" }
+    }
+    let extent = s.cell * (s.radius * 8).to_f64()
+    if !atlas_axis_valid(s.origin.x, extent, s.cell) || !atlas_axis_valid(s.origin.y, extent, s.cell) ||
+        !atlas_axis_valid(s.origin.z, extent, s.cell) {
+        fail .Invalid { field: "atlas.transform" }
+    }
+}
+
+/// Worst case for one generation, including the direct u32 directory.
+/// A uniform resident still spends one brick of the admission budget.
+pub fn AtlasSpec.generation_bytes(s: AtlasSpec) -> u64 fails { floki_core.FlokiError } {
+    s.validate()?
+    4 * s.tiles() + SDF_BRICK_BYTES * std.num.min(s.tiles(), s.brick_limit)
+}
+
+// The directory stores 1-based pool indices. Saturated exterior and
+// interior tiles keep their sign without spending a resident slot.
+priv const ATLAS_INTERIOR: u32 = std.u32.MAX
+priv const ATLAS_DIRTY: u32 = 0x80000000
+
+priv fn atlas_resident(entry: u32) -> bool { entry != 0 && entry != ATLAS_INTERIOR }
+
+// A 32-byte header (directory index with dirty flag, uniform sample,
+// owned buffer), 64-byte active mask and at most 10^3 FP32 samples.
+// Bit x + 8*z of word y addresses the core in the physics XZY order.
+priv struct AtlasBrick {
+    priv index: u32
+    priv uniform: f32
+    priv values: Vec<f32>
+    priv mask: [u64; 8]
+}
+
+/// Live bricks occupy a packed prefix. The tail retains released buffers
+/// for reuse. Directory order, independent of pool order, defines replay.
+pub struct SdfAtlas {
+    priv spec: AtlasSpec
+    priv directory: Vec<u32>
+    priv pool: Vec<AtlasBrick>
+    priv live: u64
+    priv dirty: u64
+}
+
+pub fn SdfAtlas.new(spec: AtlasSpec) -> SdfAtlas fails { floki_core.FlokiError } {
+    spec.validate()?
+    let n = spec.tiles()
+    SdfAtlas { spec, directory: Vec.filled(n, 0),
+        pool: Vec.with_capacity<AtlasBrick>(std.num.min(n, spec.brick_limit)), live: 0, dirty: 0 }
+}
+
+pub fn SdfAtlas.spec(a: SdfAtlas) -> AtlasSpec { a.spec }
+
+pub fn SdfAtlas.stats(a: SdfAtlas) -> AtlasStats {
+    let bytes = a.directory.cap() * 4 + a.pool.cap() * std.mem.size_of<AtlasBrick>()
+    let active: u64 = 0
+    let free: u64 = 0
+    for i in 0..a.pool.len() {
+        let payload = a.pool[i].values.cap() * 4
+        bytes += payload
+        if i >= a.live {
+            free += payload
+        } else {
+            for word in a.pool[i].mask { active += word.popcount() }
+        }
+    }
+    AtlasStats { resident: a.live, free_slots: a.pool.len() - a.live, dirty: a.dirty,
+        active_voxels: active, buffer_bytes: bytes, free_payload_bytes: free }
+}
+
+priv fn atlas_index(s: AtlasSpec, k: AtlasKey) -> Option<u64> {
+    let r = s.radius.to_i64()
+    if k.x < -r || k.x >= r || k.y < -r || k.y >= r || k.z < -r || k.z >= r { return .None }
+    let n = atlas_side(s)
+    .Some((k.x + r).to_u64() + n * ((k.z + r).to_u64() + n * (k.y + r).to_u64()))
+}
+
+priv fn atlas_key_at(s: AtlasSpec, index: u64) -> AtlasKey {
+    let r = s.radius.to_i64()
+    let n = atlas_side(s)
+    AtlasKey { x: (index % n).to_i64() - r, y: (index / (n * n)).to_i64() - r,
+        z: (index / n % n).to_i64() - r }
+}
+
+/// Iterate in canonical X-fast, then Z, then Y order. Include constant
+/// negative tiles so sparse consumers can reconstruct the interior.
+pub fn SdfAtlas.next_tile(a: SdfAtlas, after: Option<AtlasKey>) -> Option<AtlasKey> fails { floki_core.FlokiError } {
+    let start: u64 = 0
+    if after is .Some(k) {
+        let .Some(index) = atlas_index(a.spec, k) else { fail .Invalid { field: "atlas.key" } }
+        start = index + 1
+    }
+    for i in start..a.directory.len() {
+        if a.directory[i] != 0 { return .Some(atlas_key_at(a.spec, i)) }
+    }
+    .None
+}
+
+/// Word y, bit x + 8*z is set exactly when abs(distance) < band.
+/// A clear bit can denote either sign. Read the core to distinguish them.
+pub fn SdfAtlas.mask(a: SdfAtlas, key: AtlasKey) -> [u64; 8] fails { floki_core.FlokiError } {
+    let .Some(index) = atlas_index(a.spec, key) else { fail .Invalid { field: "atlas.key" } }
+    let entry = a.directory[index]
+    if !atlas_resident(entry) { return [0; 8] }
+    a.pool[entry.to_u64() - 1].mask
+}
+
+// Offsets 0, 1, 2 denote the previous brick, owner and next brick.
+priv fn atlas_reads(offset: u64, local: u64) -> bool {
+    offset == 1 || (offset == 0 && local == 0) || (offset == 2 && local == 7)
+}
+
+// A brick edit can affect 26 halo readers. A point edit touches only
+// the neighbours sharing that sample. Repeated edits mark a brick once.
+priv fn SdfAtlas.invalidate(mut a: SdfAtlas, key: AtlasKey, point: Option<u64>) {
+    for y in 0..3 {
+        for z in 0..3 {
+            for x in 0..3 {
+                if point is .Some(i) {
+                    if !atlas_reads(x, i % 8) || !atlas_reads(y, i / 64) || !atlas_reads(z, i / 8 % 8) { continue }
+                }
+                let k = AtlasKey { x: key.x + x.to_i64() - 1, y: key.y + y.to_i64() - 1,
+                    z: key.z + z.to_i64() - 1 }
+                if atlas_index(a.spec, k) is .Some(i) {
+                    let entry = a.directory[i]
+                    if atlas_resident(entry) && (a.pool[entry.to_u64() - 1].index & ATLAS_DIRTY) == 0 {
+                        a.pool[entry.to_u64() - 1].index |= ATLAS_DIRTY
+                        a.dirty += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn SdfAtlas.saturate(mut a: SdfAtlas, index: u64, negative: bool) {
+    let entry = a.directory[index]
+    if atlas_resident(entry) {
+        let slot = entry.to_u64() - 1
+        if (a.pool[slot].index & ATLAS_DIRTY) != 0 { a.dirty -= 1 }
+        a.live -= 1
+        if slot != a.live {
+            a.pool.swap(slot, a.live)
+            let moved = (a.pool[slot].index & ~ATLAS_DIRTY).to_u64()
+            a.directory[moved] = (slot + 1).to_u32()
+        }
+    }
+    a.directory[index] = if negative { ATLAS_INTERIOR } else { 0 }
+}
+
+// All callers have validated their complete input before admission.
+// No pool mutation, buffer creation or halo invalidation precedes the cap.
+priv fn SdfAtlas.admit(mut a: SdfAtlas, index: u64) -> u64 fails { floki_core.FlokiError } {
+    let entry = a.directory[index]
+    if atlas_resident(entry) { return entry.to_u64() - 1 }
+    if a.live >= a.spec.brick_limit { fail .OutOfRange }
+    let slot = a.live
+    if slot == a.pool.len() {
+        a.pool.push(AtlasBrick { index: index.to_u32(), uniform: 0.0, values: [], mask: [0; 8] })
+    } else {
+        a.pool[slot].index = index.to_u32()
+    }
+    a.live += 1
+    a.directory[index] = a.live.to_u32()
+    slot
+}
+
+priv fn atlas_reset(mut b: AtlasBrick, distance: f32, bits: u64) {
+    b.uniform = distance
+    b.mask = [bits; 8]
+    for value in mut b.values { value = distance }
+}
+
+/// Replace a whole brick with a constant distance. Saturation deactivates
+/// all samples. Both signs of the inactive band are preserved.
+pub fn SdfAtlas.fill(mut a: SdfAtlas, key: AtlasKey, distance: f32) -> () fails { floki_core.FlokiError } {
+    let .Some(index) = atlas_index(a.spec, key) else { fail .Invalid { field: "atlas.key" } }
+    if !std.f32.is_finite(distance) { fail .Invalid { field: "atlas.distance" } }
+    if std.f32.abs(distance) >= a.spec.band {
+        let tile = if distance < 0.0 { ATLAS_INTERIOR } else { 0 }
+        if a.directory[index] == tile { return }
+        a.saturate(index, distance < 0.0)
+    } else {
+        let slot = a.admit(index)?
+        atlas_reset(mut a.pool[slot], distance, std.u64.MAX)
+    }
+    a.invalidate(key, .None)
+}
+
+priv fn atlas_padded(i: u64) -> u64 { 111 + i % 8 + 10 * (i / 8 % 8) + 100 * (i / 64) }
+
+priv fn atlas_expand(mut b: AtlasBrick) {
+    if b.values.is_empty() { b.values = Vec.filled(1000, b.uniform) }
+}
+
+// An empty mask alone does not imply a constant tile. Opposite signs
+// still define a crossing, even when both endpoints are clipped.
+priv fn atlas_saturated(b: AtlasBrick, distance: f32) -> bool {
+    for word in b.mask { if word != 0 { return false } }
+    for i in 0..512 { if b.values[atlas_padded(i)] != distance { return false } }
+    true
+}
+
+/// Edit a single signed lattice sample. A previously constant tile
+/// inherits the old background sign at every unedited location.
+pub fn SdfAtlas.write_voxel(mut a: SdfAtlas, x: i64, y: i64, z: i64,
+    distance: f32) -> () fails { floki_core.FlokiError } {
+    let .Some(addr) = atlas_address(a.spec, x, y, z) else { fail .Invalid { field: "atlas.voxel" } }
+    if !std.f32.is_finite(distance) { fail .Invalid { field: "atlas.distance" } }
+    let entry = a.directory[addr.tile]
+    let old = atlas_core_value(a, entry, addr.core)
+    let d = std.f32.clamp(distance, -a.spec.band, a.spec.band)
+    if old.to_bits() == d.to_bits() { return }
+    let slot = a.admit(addr.tile)?
+    if !atlas_resident(entry) { atlas_reset(mut a.pool[slot], old, 0) }
+    atlas_expand(mut a.pool[slot])
+    a.pool[slot].values[atlas_padded(addr.core)] = d
+    let bit: u64 = 1 << (addr.core % 64)
+    if std.f32.abs(d) < a.spec.band {
+        a.pool[slot].mask[addr.core / 64] |= bit
+    } else {
+        a.pool[slot].mask[addr.core / 64] &= ~bit
+        if atlas_saturated(a.pool[slot], d) { a.saturate(addr.tile, d < 0.0) }
+    }
+    let key = atlas_key_at(a.spec, addr.tile)
+    a.invalidate(key, .Some(addr.core))
+}
+
+/// Replace 512 core samples, X fastest, then Z, then Y. Validate the
+/// complete packet before publishing any change, including replacements.
+pub fn SdfAtlas.write_brick(mut a: SdfAtlas, key: AtlasKey, values: [f32]) -> () fails { floki_core.FlokiError } {
+    let .Some(index) = atlas_index(a.spec, key) else { fail .Invalid { field: "atlas.key" } }
+    if values.len() != 512 { fail .Invalid { field: "atlas.core" } }
+    let band = a.spec.band
+    let first = std.f32.clamp(values[0], -band, band)
+    let uniform = true
+    for v in values {
+        if !std.f32.is_finite(v) { fail .Invalid { field: "atlas.distance" } }
+        if std.f32.clamp(v, -band, band).to_bits() != first.to_bits() { uniform = false }
+    }
+    if uniform { return a.fill(key, first)? }
+    let slot = a.admit(index)?
+    atlas_expand(mut a.pool[slot])
+    let mask: [u64; 8] = [0; 8]
+    for i in 0..512 {
+        let v = std.f32.clamp(values[i], -band, band)
+        a.pool[slot].values[atlas_padded(i)] = v
+        if std.f32.abs(v) < band { mask[i / 64] |= 1 << (i % 64) }
+    }
+    a.pool[slot].mask = mask
+    a.invalidate(key, .None)
+}
+
+/// Sample a world-space distance function into one brick. The scratch
+/// core stays on the stack, including on the over-budget path.
+pub fn SdfAtlas.bake(mut a: SdfAtlas, key: AtlasKey,
+    distance: floki_math.Vec3 -> f64) -> () fails { floki_core.FlokiError } {
+    if atlas_index(a.spec, key).is_none() { fail .Invalid { field: "atlas.key" } }
+    let core: [f32; 512] = [0.0; 512]
+    let band = a.spec.band.to_f64()
+    for i in 0..512 {
+        let p = a.spec.position(key.x * 8 + (i % 8).to_i64(), key.y * 8 + (i / 64).to_i64(),
+            key.z * 8 + (i / 8 % 8).to_i64())
+        let d = distance(p)
+        if !std.f64.is_finite(d) { fail .Invalid { field: "atlas.distance" } }
+        core[i] = std.f64.clamp(d, -band, band).to_f32()
+    }
+    a.write_brick(key, core)?
+}
+
+pub fn AtlasSpec.position(s: AtlasSpec, x: i64, y: i64, z: i64) -> floki_math.Vec3 {
+    s.origin.add(floki_math.vec3(x.to_f64(), y.to_f64(), z.to_f64()).scale(s.cell))
+}
