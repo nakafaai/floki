@@ -1,35 +1,52 @@
 # Floki CLI
 
-Build the binary from the workspace root with `blood build floki_cli.main --dev -o floki.exe` on Windows. The commands below show the program name without the platform suffix.
+Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
+
+## Inspect a scene without a GPU
 
 ```sh
-floki probe examples/room.json
-floki catalog examples/room.json
-floki scout examples/room.json 0 wide
-floki export-usda examples/room.json gallery.usda
-floki verify world.json
-floki verify world.json --png opening.png --pcm mix.f32le --channels 2
-floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
-floki storyboard examples/room.json cuts
-floki bench examples/room.json --aspect vertical --iterations 3
+./floki probe examples/room.json
+./floki catalog examples/room.json
+./floki scout examples/room.json 0 wide
+./floki export-usda examples/room.json gallery.usda
 ```
 
-Successful commands return 0 and print JSON. Status 1 reports a rejected input, failed gate, unavailable device or I/O error. Status 2 reports incorrect usage. The Wave 0 probe checks the manifest, room recipes and both camera matrices at each shot start. The example passes the probe and intentionally exercises failures in production verification with one tension cue and an off-screen aim.
+| Command | What it checks or returns |
+| --- | --- |
+| `probe WORLD` | Parse the world, validate each room and evaluate both cameras at the start of every shot. Return the ABI and counts of sets, parts and shots. |
+| `catalog WORLD` | List sets, generated props, lights, parts, shots and actors. Part indices start at zero. |
+| `scout WORLD PART_INDEX SHOT_ID` | Inspect the opening instant. Matrices use row-major order. Projected coordinates start at the top left. An off-screen point retains its coordinates. A point behind the camera has a null projection. |
+| `export-usda WORLD OUT.usda` | Write the [Floki USDA profile](../interop/usda.blood) and verify reconstruction from disk. Custom attributes retain the scene recipe. Arbitrary USD stages are outside this profile. |
 
-## Inspect and verify
+## Check a scene and its media
 
-- `catalog` inventories every set, generated prop ID, light ID, part, shot camera and actor ID. Part indices start at zero. Times are integer nanoseconds from the start of the selected part. Part durations add up to the world duration.
-- `scout` samples the first instant of the named shot. Matrices are row-major. Projection coordinates are normalized from the top left. An off-screen point keeps its coordinates. A point behind the camera has a null projection.
-- `verify` reports each room and shot. It checks deterministic room generation, shot timing, at least four tension cues per part, the 48 kHz cue plan, and both lenses on the 60 Hz grid plus each cut's two endpoints. The final instant is one nanosecond before the exclusive end. The safe inset is 5% on all sides. Actor anchors use the posed upper spine. Torso collision checks use the renderer's prop components. A failed gate records its first failure time while independent gates continue.
-- `--png` checks a non-interlaced RGBA8 PNG and hashes its decoded pixels in top-to-bottom order. `--pcm` checks a whole-program, interleaved little-endian float32 mix at 48 kHz. Stereo is the default, with mono available through `--channels 1`. The gate requires -14.2 LUFS within 0.5 LU, a true peak at or below -1 dBTP, the expected duration and zero clipped samples. The digest covers decoded sample bytes. Omitted media gates are null. A supplied file that fails validation makes the command return 1.
-- `export-usda` checks the reconstructed manifest in memory and again after atomic publication. Import accepts the ordered Floki ABI 1 text profile. Native meshes, lights and cameras coexist with named custom attributes for performance and recipe data.
+```sh
+./floki verify examples/room.json
+./floki verify world.json --png opening.png --pcm mix.f32le --channels 2
+```
 
-## GPU output
+The bundled room passes `probe` and **exits 1 under `verify`**. Look for `tension.quota` in the JSON report. The shipped [preflight](../verify/preflight.blood) still applies an editorial cue policy. See [the policy constants](../verify/verify.blood) and [the audio gate](evidence.blood) for the enforced values. Configurable project profiles are planned.
 
-Use `--backend d3d12` on Windows or `--backend metal` on macOS, the native defaults. For `--backend vulkan` on Windows, place the renderer DLL beside the executable or set `FLOKI_VK_DLL` to its absolute path. An unavailable backend fails explicitly.
+Preflight also checks shot timing, room generation, framing and the audio plan. Inspect each gate in the report to distinguish a rejected sample from missing media.
 
-`render` writes one PNG from part 0 unless `--part` selects another part. The default frame is the opening of the part or named `--shot`. A supplied `--time-ns` is absolute in the part and must fall inside the requested shot. `--aspect imax` selects 3870 by 2700. `--aspect vertical` selects 1080 by 1920.
+- `--png` accepts a non-interlaced RGBA8 PNG. The digest covers decoded pixels in top-to-bottom order.
+- `--pcm` expects raw interleaved little-endian float32 audio at 48 kHz, with two channels by default. Use `--channels 1` for mono. The digest covers decoded samples. The verifier checks program duration, loudness, peak level and clipping.
+- An omitted media gate is null. A failed gate returns exit code 1. `--channels` requires `--pcm`.
 
-`storyboard` exports both native views at each cut from the same world state. Use `--part` or `--aspect` to narrow the selection. Each frame passes the pixel gate and a lossless PNG round trip before the host writes it.
+## Render on a supported device
 
-`bench` repeats one prepared frame three times by default. It requires identical readbacks and reports individual submission-to-readback times in nanoseconds. These samples exclude scene preparation, device opening, image inspection and disk I/O. They do not measure end-to-end video throughput.
+```sh
+./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
+./floki storyboard examples/room.json cuts
+./floki bench examples/room.json --aspect vertical --iterations 3
+```
+
+Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the native defaults. The optional [Windows Vulkan backend](../gpu/vulkan/README.md) loads a separately built DLL. Device selection fails explicitly on unsupported paths.
+
+- `render` writes one PNG from part zero by default. `--time-ns` is measured from the start of the selected part. For a named shot the time must be inside its half-open interval. Omit the time to select the opening instant.
+- `storyboard` exports both views at each cut. Use `--part` or `--aspect` to narrow the selection. The two built-in views are `imax` (3870 by 2700) and `vertical` (1080 by 1920).
+- `bench` checks repeated readbacks of one prepared frame. The default is three iterations. The accepted range is 1 through 10,000. Each `submit_readback_ns` sample includes submission and completed readback. Setup, simulation, verification, image encoding and disk I/O are excluded.
+
+## Exit codes
+
+Successful commands print JSON and exit 0. Status 1 denotes invalid data, a failed check, unavailable hardware or an I/O failure. Status 2 denotes incorrect command syntax. See the [command parser](cli.blood) and [frame selection rules](jobs.blood) for exact arguments.
