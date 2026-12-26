@@ -66,10 +66,13 @@ A platform target stays on the roadmap until it has a working implementation and
 
 ## Development
 
-Install [Bun](https://bun.com/docs/installation) for the current [dependency audit](scripts/check-dag.ts). Run the audit from the root, then check the workspace with the pinned Blood toolchain.
+Build the CLI as shown above. The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. The [source inventory](pkg/cli/source_audit.blood) reports pinned legacy files separately. Run both from the repository root.
 
 ```sh
-bun run scripts/check-dag.ts
+blood map --deps --limit 100000 --json > map.json
+./floki check-dag map.json
+git ls-tree -r --full-tree HEAD > tree.txt
+./floki audit-source tree.txt
 blood check
 blood lint
 blood test
@@ -77,7 +80,7 @@ blood test
 
 Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) checks package dependencies, code and tests. Full Windows and macOS suites also select device tests. Run them on compatible hardware. Use `blood test pkg/core` for a focused CPU check.
 
-Update the relevant guides in the same pull request when changing a package, command, ABI, backend, build tool or verification procedure. Include how to reproduce the result and which platforms were exercised. Keep machine-specific configuration outside the repository.
+Update the relevant guides in the same pull request when changing a package, command, ABI, backend, build tool or verification procedure. The [guide check](pkg/cli/README.md#keep-guides-aligned-with-code) enforces coverage in CI. Include how to reproduce the result and which platforms were exercised. Keep machine-specific configuration and generated reports outside the repository.
 
 ## License
 
