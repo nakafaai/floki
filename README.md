@@ -53,7 +53,7 @@ On supported hardware, use D3D12 on Windows or Metal on macOS by default. Vulkan
 
 ## Floki vNext roadmap
 
-**The source goal is 100% Blood.** The current tree still includes C, Objective-C, shader sources and TypeScript build and validation tools. Native adapters remain in use while their replacements undergo compatibility and device testing. The twelve packages share one [pinned toolchain and dependency lock](package.lock).
+**The source goal is 100% Blood.** The current tree still includes C, Objective-C, shader sources and TypeScript build and validation tools. Native adapters remain in use while their replacements undergo compatibility and device testing. The twelve packages share one [pinned toolchain and dependency lock](package.lock). The [source and ABI inventory](docs/source-boundary.md) lists the remaining adapter boundaries and their removal tests.
 
 | Stage | Planned work and acceptance |
 | --- | --- |
