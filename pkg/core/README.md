@@ -11,3 +11,11 @@ The [clock implementation](clock.blood) uses wide integer arithmetic on its comm
 ## Frame exchange
 
 [Legacy driver records](ffi.blood) retain their version 1 layout. The [v2 wire codec](frame_v2.blood) adds a size, feature mask, optional explicit view and a high frame word. Pass exactly one little-endian record to `decode_frame`. Conversion back to v1 fails if it would drop the view or upper frame word.
+
+## Stable identities and replay
+
+Use `StableId.named` with an immutable kind, scope and key. For a fracture, derive each child from its parent, event and canonical ordinal with `StableId.fragment`. Persist the stable ID. A compact index belongs to a single revision. The world and camera random streams are separated.
+
+[Snapshots](identity.blood) sort entries by stable ID and retain a cursor for simultaneous events. A stale base, missing subject, duplicate creation or out-of-order key rejects the complete batch. Use `IdentitySnapshot.decode` and replay the recorded suffix for an exact resume. Editorial `restore` produces a new revision to invalidate prior handles.
+
+The [binary codec](identity_codec.blood) validates version, order, record sizes, canonical timing and the trailing digest. The digest detects inconsistent content. It does not identify the writer. Each domain owns validation of its payload schema and the bytes needed for replay.
