@@ -1,0 +1,225 @@
+namespace floki_gpu.vk_probe
+
+/// The caller must actively choose hardware. A selected ordinal is strict.
+@derive(Copy)
+pub struct Options {
+    pub allow_hardware: bool = false
+    pub adapter_index: Option<u32> = .None
+}
+
+/// No handles or procedure addresses escape this synchronous probe.
+@derive(Eq, Show)
+pub struct Report {
+    pub pointer_bytes: u64
+    pub loader_api: u32
+    pub device_count: u32
+    pub adapter_index: u32
+    pub adapter_name: str
+    pub device_api: u32
+    pub vendor_id: u32
+    pub device_id: u32
+    pub driver_version: u32
+    pub queue_family: u32
+    pub memory_type: u32
+    pub heap_index: u32
+    pub allocation_bytes: u64
+    pub fence_signaled: bool
+    pub double_close_rejected: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Disabled,
+    UnsupportedHost,
+    AbiMismatch,
+    Windows { operation: str, code: u32 },
+    MissingSymbol { name: str },
+    Vulkan { command: str, result: i32 },
+    InvalidOutput { command: str },
+    UnsupportedLoader { api: u32 },
+    NoSuitableDevice { enumerated: u32 },
+    AlreadyClosed,
+    StillInUse,
+    UnresolvedFence { wait: i32, idle: i32, status: i32 },
+}
+
+priv fn check_result(command: str, result: i32) -> () fails { Error } {
+    if result != 0 { fail .Vulkan { command: command.clone(), result } }
+}
+
+priv fn check_handle(command: str, result: i32, handle: u64) -> u64 fails { Error } {
+    check_result(command, result)?
+    if handle == 0 { fail .InvalidOutput { command: command.clone() } }
+    handle
+}
+
+// A single private owner records handles only after successful creation.
+// No handles, loaded tables or borrowed Win32 pointers survive a normal run.
+priv struct Owner {
+    instance: Instance = Instance {}
+    device: Device = Device {}
+    memory: DeviceMemory = DeviceMemory {}
+    fence: Fence = Fence {}
+    destroy_instance: std.ffi.CFn<fn(Instance, Option<Allocator>) -> ()>
+    destroy_device: std.ffi.CFn<fn(Device, Option<Allocator>) -> ()>
+    free_memory: std.ffi.CFn<fn(Device, DeviceMemory, Option<Allocator>) -> ()>
+    destroy_fence: std.ffi.CFn<fn(Device, Fence, Option<Allocator>) -> ()>
+    pending: bool = false
+    closed: bool = false
+}
+
+priv fn new_owner(global: GlobalTable) -> Owner {
+    Owner {
+        destroy_instance: global.destroy,
+        destroy_device: std.ffi.CFn.null(),
+        free_memory: std.ffi.CFn.null(),
+        destroy_fence: std.ffi.CFn.null(),
+    }
+}
+
+priv fn close(mut s: Owner) -> () needs { Calls } fails { Error } {
+    if s.closed { fail .AlreadyClosed }
+    if s.pending { fail .StillInUse }
+    s.closed = true
+    if s.fence.raw != 0 { Calls.destroy_fence(s.destroy_fence.raw(), s.device, s.fence, .None) }
+    if s.memory.raw != 0 { Calls.free(s.free_memory.raw(), s.device, s.memory, .None) }
+    if s.device.raw != 0 { Calls.destroy_device(s.destroy_device.raw(), s.device, .None) }
+    if s.instance.raw != 0 { Calls.destroy_instance(s.destroy_instance.raw(), s.instance, .None) }
+    s.fence = Fence {}
+    s.memory = DeviceMemory {}
+    s.device = Device {}
+    s.instance = Instance {}
+}
+
+priv fn create_instance(global: GlobalTable, scratch: u64) -> Instance needs { Calls, std.Unsafe } fails { Error } {
+    let app = std.ffi.MutPtr.from_raw<ApplicationInfo>(scratch)
+    app.write(ApplicationInfo {})
+    let info = InstanceCreateInfo { app: std.ffi.Ptr.as_const(app) }
+    let instance: u64 = 0
+    let result = Calls.create_instance(global.create.raw(), info, .None, mut instance)
+    Instance { raw: check_handle("vkCreateInstance", result, instance)? }
+}
+
+priv fn create_device(table: InstanceTable, adapter: Adapter, scratch: u64) -> Device
+    needs { Calls, std.Unsafe } fails { Error } {
+    // vkCreateInstance has returned. Reuse its 48 bytes for one 40-byte
+    // queue descriptor and an aligned float immediately following it.
+    let priority = std.ffi.MutPtr.from_raw<f32>(scratch + std.mem.size_of<QueueCreateInfo>())
+    priority.write(1.0)
+    let queue = std.ffi.MutPtr.from_raw<QueueCreateInfo>(scratch)
+    queue.write(QueueCreateInfo { family: adapter.report.queue_family, priorities: std.ffi.Ptr.as_const(priority) })
+    let info = DeviceCreateInfo { queues: std.ffi.Ptr.as_const(queue) }
+    let device: u64 = 0
+    let result = Calls.create_device(table.create.raw(), adapter.physical, info, .None, mut device)
+    Device { raw: check_handle("vkCreateDevice", result, device)? }
+}
+
+priv fn signal_and_wait(mut s: Owner, table: DeviceTable, queue: Queue) -> () needs { Calls } fails { Error } {
+    let before = Calls.status(table.status.raw(), s.device, s.fence)
+    if before == 0 { fail .InvalidOutput { command: "vkGetFenceStatus" } }
+    if before != NOT_READY { fail .Vulkan { command: "vkGetFenceStatus", result: before } }
+    // A real zero-batch submission signals an initially unsignaled fence.
+    // No command buffer, shader, swapchain or rendering work is required.
+    check_result("vkQueueSubmit", Calls.submit(table.submit.raw(), queue, 0, .None, s.fence))?
+    s.pending = true
+    let fences: [u64; 1] = [s.fence.raw]
+    let wait = Calls.wait(table.wait.raw(), s.device, 1, fences, 1, 2000000000)
+    if wait != 0 && wait != DEVICE_LOST {
+        // A timeout is a failed probe, even if draining subsequently works.
+        // Device loss retires in-use references under Vulkan's lost-device rules.
+        let idle = Calls.idle(table.idle.raw(), s.device)
+        if idle != 0 && idle != DEVICE_LOST {
+            let status = Calls.status(table.status.raw(), s.device, s.fence)
+            if status != 0 && status != DEVICE_LOST {
+                fail .UnresolvedFence { wait, idle, status }
+            }
+        }
+    }
+    s.pending = false
+    check_result("vkWaitForFences", wait)?
+    check_result("vkGetFenceStatus", Calls.status(table.status.raw(), s.device, s.fence))?
+}
+
+priv fn exercise(
+    mut s: Owner, global: GlobalTable, scratch: u64, options: Options,
+) -> Report needs { Calls, std.Unsafe } fails { Error } {
+    let api: u32 = 0
+    check_result("vkEnumerateInstanceVersion", Calls.version(global.version.raw(), mut api))?
+    if !supports_1_4(api) { fail .UnsupportedLoader { api } }
+    s.instance = create_instance(global, scratch)?
+    let instance = instance_table(global, s.instance)?
+    let adapter = select_adapter(instance, s.instance, api, options)?
+    s.destroy_device = instance.destroy
+    s.device = create_device(instance, adapter, scratch)?
+    let table = device_table(instance, s.device)?
+    let queue: u64 = 0
+    Calls.get_queue(table.queue.raw(), s.device, adapter.report.queue_family, 0, mut queue)
+    if queue == 0 { fail .InvalidOutput { command: "vkGetDeviceQueue" } }
+
+    let request = MemoryAllocateInfo { index: adapter.report.memory_type }
+    s.free_memory = table.free
+    let memory: u64 = 0
+    let allocated = Calls.allocate(table.allocate.raw(), s.device, request, .None, mut memory)
+    s.memory = DeviceMemory { raw: check_handle("vkAllocateMemory", allocated, memory)? }
+    s.destroy_fence = table.destroy_fence
+    let fence: u64 = 0
+    let created = Calls.create_fence(table.create_fence.raw(), s.device, FenceCreateInfo {}, .None, mut fence)
+    s.fence = Fence { raw: check_handle("vkCreateFence", created, fence)? }
+    signal_and_wait(mut s, table, Queue { raw: queue })?
+    adapter.report.fence_signaled = true
+    adapter.report
+}
+
+priv fn probe_loaded(global: GlobalTable, scratch: u64, options: Options) -> Report
+    needs { Calls, std.Unsafe } fails { Error } {
+    let owner = new_owner(global)
+    let result = try exercise(mut owner, global, scratch, options)
+    // An unresolved queue operation forbids destroying the fence or unloading
+    // the module. Preserve the three driver responses for the caller.
+    if owner.pending { return result? }
+    close(mut owner)?
+    let duplicate = try close(mut owner)
+    if !(duplicate is .Err(.AlreadyClosed)) { fail .InvalidOutput { command: "close" } }
+    let report = result?
+    report.double_close_rejected = true
+    report
+}
+
+priv fn release_block(block: std.ffi.MutPtr<u8>) -> () needs { Loader } fails { Error } {
+    if Loader.free(block).is_some() { fail .Windows { operation: "LocalFree", code: Loader.last_error() } }
+}
+
+priv fn probe_module(module: std.ffi.Ptr<u8>, options: Options) -> Report needs { Loader, Calls, std.Unsafe } fails { Error } {
+    let global = global_table(module)?
+    let .Some(block) = Loader.allocate(0, std.mem.size_of<ApplicationInfo>()) else {
+        fail .Windows { operation: "LocalAlloc", code: Loader.last_error() }
+    }
+    defer release_block(block)?
+    probe_loaded(global, block.raw(), options)?
+}
+
+/// Synchronous, explicitly authorized Windows x64 probe. The caller provides
+/// std.Unsafe outside the two extern services. See docs/vulkan-probe.md.
+pub fn run(options: Options) -> Report needs { Loader, Calls, std.Unsafe } fails { Error } {
+    if !options.allow_hardware { fail .Disabled }
+    // Keep platform imports inside the target branch. Blood prunes this
+    // branch before emitting code for non-Windows consumers.
+    if std.os.target() is .Windows {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) { fail .UnsupportedHost }
+        if !compatible_abi() { fail .AbiMismatch }
+        let .Some(module) = Loader.open(c"vulkan-1.dll", .None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            fail .Windows { operation: "LoadLibraryExA", code: Loader.last_error() }
+        }
+        probe_and_unload(module, options)?
+    } else {
+        fail .UnsupportedHost
+    }
+}
+
+priv fn probe_and_unload(module: std.ffi.Ptr<u8>, options: Options) -> Report
+    needs { Loader, Calls, std.Unsafe } fails { Error } {
+    let result = try probe_module(module, options)
+    if result is .Err(.UnresolvedFence { .. }) { return result? }
+    if Loader.release(module) == 0 { fail .Windows { operation: "FreeLibrary", code: Loader.last_error() } }
+    result?
+}
