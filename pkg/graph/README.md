@@ -15,3 +15,9 @@ Run `blood test pkg/graph/mesh_tests.blood` for geometry validation, material tr
 [`MeshEdit`](edge_edit.blood) applies an edge split, join, local planar bevel, [subdivision](subdivision.blood) or [sculpt stroke](sculpt.blood). Use the same operation ID when replaying the same edit. Preserve per-corner attributes at UV seams. A stroke addresses the expected topology and carries a mask. Applying it after a connectivity change fails.
 
 Run `blood test pkg/graph/edge_edit_tests.blood pkg/graph/refinement_tests.blood` for round trips, crease rules, local identity and stale stroke rejection.
+
+## Compose layers
+
+Author [prim properties](stage.blood) in asset, shot and session layers. Within a strength class, later inputs win. [Composition](compose.blood) retains the source of each resolved field. Keep variants, inherited values, references, specialization and explicitly loaded payloads separate from the authored layers.
+
+The stage is an in-memory Floki profile. It does not resolve external OpenUSD files. [Surface scatter](scatter.blood) produces stable weighted instances tied to their prototype bindings. Use `blood test pkg/graph/stage_tests.blood` to check conflicting opinions, cycles and payload budgets.
