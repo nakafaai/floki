@@ -24,6 +24,28 @@ Every command that loads a world checks all parts before a device opens or an ou
 
 Until the world format carries the required bindings, cloth, hair, contact and fracture directives exit 1. The diagnostic names the part, shot and set, the shot start in nanoseconds, and each unbound input's zero-based index, kind and target. `verify` also returns this diagnostic in the JSON field `manifest_error`. Check the entire world even when rendering just one shot.
 
+## Migrate a mouth pose
+
+Save the following input as `pose.json` and run `./floki migrate-visemes pose.json`. The command prints a [migration manifest](../rig/README.md#import-a-tagged-viseme-pose) and leaves the input unchanged.
+
+```json
+{
+  "source": {
+    "visemeSchema": 1,
+    "speaker_id": "reader",
+    "language": "id",
+    "mode": "Words",
+    "timing": "Authored"
+  },
+  "weights": [
+    {"id": "V09", "ipa": "ŋ", "value": 0.25, "confidence": 0.9},
+    {"id": "V09", "ipa": "h", "value": 0.75}
+  ]
+}
+```
+
+The two inputs route to channels 14 and 17 respectively. Each entry retains its original numeric ID, IPA, weight and optional confidence. A historical V09 without IPA fails even if the weight is zero. Unknown dictionary versions and contradictory labels are errors. An untagged ABI 1 world continues to use the current rig dictionary.
+
 ## Check a scene and its media
 
 ```sh
