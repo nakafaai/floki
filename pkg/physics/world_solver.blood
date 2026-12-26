@@ -39,6 +39,15 @@ pub fn WorldSolver.for_room(room: floki_graph.SetRoom, seed: floki_core.Seed,
     solver
 }
 
+/// Preflight and playback must use the same footprint for rain rates and
+/// source bounds. Keep ten-centimetre cells unless the room is too large.
+pub fn WorldSolver.for_scene(room: floki_graph.SetRoom,
+    seed: floki_core.Seed) -> WorldSolver fails { floki_core.FlokiError } {
+    let floor_cell = std.f64.max(room.size.x, room.size.z) / 256.0
+    let cell = std.f64.max(0.1, std.f64.max(floor_cell, room.size.y / 2048.0))
+    WorldSolver.for_room(room, seed, cell)?
+}
+
 pub fn WorldSolver.bind_target(mut s: WorldSolver, id: str,
     position: floki_math.Vec3) -> () fails { floki_core.FlokiError } {
     if id.is_empty() || !finite_vector(position) { fail .Invalid { field: "physics.target" } }
@@ -131,6 +140,72 @@ priv struct Forcing {
     priv sources: Vec<WorldSource>
 }
 
+// Only admit inputs consumed by the room solve. Cloth, hair, contact and
+// fracture still require bindings to their standalone solvers.
+priv fn forcing_domain(kind: str) -> Option<Domain> {
+    match kind {
+        "wind" => .Some(.Wind),
+        "rain" => .Some(.Rain),
+        "smoke" => .Some(.Smoke),
+        "fire" => .Some(.Fire),
+        "fluid" => .Some(.Fluid),
+        _ => .None,
+    }
+}
+
+priv fn input_label(d: floki_graph.PhysicsDirective) -> str {
+    "kind=${std.json.encode(d.kind)} target_id=${std.json.encode(d.target_id)}"
+}
+
+// ABI 1 identifies an input by its position in the shot's physics list.
+// Quote manifest strings so IDs cannot create extra diagnostic lines.
+priv fn collect_unbound(mut issues: str, part_id: str, shot: floki_graph.ShotManifest) {
+    let first = true
+    for i in 0..shot.physics.len() {
+        if forcing_domain(shot.physics[i].kind).is_some() { continue }
+        if first {
+            if !issues.is_empty() { issues.push(" | ") }
+            issues.push("physics part_id=${std.json.encode(part_id)} shot_id=${std.json.encode(shot.id)}")
+            issues.push(" set_id=${std.json.encode(shot.set_id)} t_ns=${shot.start_ns}")
+            first = false
+        }
+        issues.push(" directive_index=$i ${input_label(shot.physics[i])}")
+    }
+}
+
+/// Check every shot before opening a device or publishing any output.
+/// A shot may start between ticks or be sampled only at its opening.
+pub fn preflight_directives(manifest: floki_graph.WorldManifest) -> () fails { floki_core.FlokiError } {
+    let issues = ""
+    let rooms = Map.new<str, u64>()
+    let inputs = Vec.with_capacity<Vec<(u64, u64)>>(manifest.sets.len())
+    for room in manifest.sets {
+        rooms.insert(room.id.clone(), inputs.len())
+        inputs.push([])
+    }
+    for i in 0..manifest.parts.len() {
+        let .Some(part) = manifest.parts.get_view(i) else { fail .OutOfRange }
+        for j in 0..part.shots.len() {
+            let .Some(shot) = part.shots.get_view(j) else { fail .OutOfRange }
+            if shot.physics.is_empty() { continue }
+            collect_unbound(mut issues, part.id, shot)
+            let room = rooms.get(shot.set_id) catch { _ => fail .Invalid { field: "shot.reference" } }
+            inputs[room].push((i, j))
+        }
+    }
+    if !issues.is_empty() { fail .Unsupported { feature: issues } }
+    // Prepare the actual forcing without advancing time, consuming the
+    // emission stream or holding grids for multiple rooms at once.
+    for index in 0..inputs.len() {
+        if inputs[index].is_empty() { continue }
+        let .Some(room) = manifest.sets.get_view(index) else { fail .OutOfRange }
+        let solver = WorldSolver.for_scene(room, floki_core.Seed { state: manifest.seed })?
+        for (i, j) in inputs[index] {
+            let _ = shot_forcing(solver, manifest.parts[i].shots[j], room)?
+        }
+    }
+}
+
 priv fn source_position(s: WorldSolver, targets: Map<str, floki_math.Vec3>,
     id: str, domain: Domain) -> floki_math.Vec3 fails { floki_core.FlokiError } {
     if targets.lookup(id) is .Some(p) { return p }
@@ -148,7 +223,7 @@ priv fn source_position(s: WorldSolver, targets: Map<str, floki_math.Vec3>,
 /// velocities in m/s except for wind. Empty and room targets default to
 /// the bottom centre except for airborne room smoke. Rain and wind cover the entire footprint.
 priv fn world_forcing(s: WorldSolver, directives: [floki_graph.PhysicsDirective],
-    targets: Map<str, floki_math.Vec3>) -> Forcing fails { floki_core.FlokiError } {
+    targets: Map<str, floki_math.Vec3>, t_ns: i64) -> Forcing fails { floki_core.FlokiError } {
     if s.fluid.grid != s.thermal.grid || s.weather.grid != s.fluid.grid ||
         !(s.weather.storm >= 0.0 && s.weather.storm <= 1.0) {
         fail .Invalid { field: "physics.world" }
@@ -159,14 +234,8 @@ priv fn world_forcing(s: WorldSolver, directives: [floki_graph.PhysicsDirective]
     let phase = s.initial_seed
     let sources = Vec.new<WorldSource>()
     for d in directives {
-        let domain: Domain = match d.kind {
-            "wind" => .Wind,
-            "rain" => .Rain,
-            "smoke" => .Smoke,
-            "fire" => .Fire,
-            "fluid" => .Fluid,
-            "cloth" | "hair" | "contact" | "fracture" => continue,
-            _ => fail .Unsupported { feature: d.kind.clone() },
+        let .Some(domain) = forcing_domain(d.kind) else {
+            fail .Unsupported { feature: "physics ${input_label(d)} t_ns=$t_ns" }
         }
         if !(d.strength >= 0.0 && std.f64.is_finite(d.strength)) || !std.f64.is_finite(d.direction.length()) {
             fail .Invalid { field: "physics.directive" }
@@ -199,6 +268,18 @@ priv fn world_forcing(s: WorldSolver, directives: [floki_graph.PhysicsDirective]
     }
     if !std.f64.is_finite(base.length() + 5.0 * gust) { fail .Invalid { field: "wind" } }
     Forcing { wind: Wind.new(base, gust, phase), sources }
+}
+
+priv fn shot_forcing(s: WorldSolver, shot: floki_graph.ShotManifest,
+    room: floki_graph.SetRoom) -> Forcing fails { floki_core.FlokiError } {
+    let targets = s.targets.clone()
+    for a in shot.actors {
+        if !targets.contains(a.id) { targets.insert(a.id.clone(), a.pos) }
+    }
+    for p in room.props {
+        if !targets.contains(p.id) { targets.insert(p.id.clone(), p.pos) }
+    }
+    world_forcing(s, shot.physics, targets, shot.start_ns)?
 }
 
 priv fn plume_velocity(src: WorldSource, seed: floki_core.Seed, tick: u64) -> floki_math.Vec3 {
@@ -277,9 +358,9 @@ priv fn advance_interval(mut s: WorldSolver, target: u64,
 pub fn WorldSolver.advance_to(mut s: WorldSolver, target: u64,
     directives: [floki_graph.PhysicsDirective]) -> () fails { floki_core.FlokiError } {
     if target < s.tick { fail .OutOfRange }
+    let at = floki_core.time_at(floki_core.FrameIndex { value: target }, .Hz240)?
+    let forcing = world_forcing(s, directives, s.targets, at.value)?
     if target == s.tick { return }
-    let _ = floki_core.time_at(floki_core.FrameIndex { value: target }, .Hz240)?
-    let forcing = world_forcing(s, directives, s.targets)?
     advance_interval(mut s, target, forcing)?
 }
 
@@ -294,6 +375,17 @@ pub fn WorldSolver.advance_manifest(mut s: WorldSolver, manifest: floki_graph.Wo
     if manifest.seed != s.initial_seed.state { fail .Invalid { field: "physics.seed" } }
     let end_time = floki_core.time_at(floki_core.FrameIndex { value: target }, .Hz240)?
     let sample = floki_graph.evaluate(manifest, part_index, end_time)?
+    // Reject the whole requested span before binding a grid or committing
+    // earlier shots. Other rooms and future shots belong to other solves.
+    let start = floki_core.time_at(floki_core.FrameIndex { value: s.tick }, .Hz240)?
+    let room_id = if s.room_id.is_empty() { manifest.sets[sample.set_index].id } else { s.room_id }
+    let issues = ""
+    for shot in manifest.parts[part_index].shots {
+        if shot.start_ns > end_time.value { break }
+        if shot.end_ns <= start.value || shot.set_id != room_id { continue }
+        collect_unbound(mut issues, manifest.parts[part_index].id, shot)
+    }
+    if !issues.is_empty() { fail .Unsupported { feature: issues } }
     if s.room_id.is_empty() { s.room_id = manifest.sets[sample.set_index].id.clone() }
     while s.tick < target {
         let at = floki_core.time_at(floki_core.FrameIndex { value: s.tick + 1 }, .Hz240)?
@@ -303,18 +395,11 @@ pub fn WorldSolver.advance_manifest(mut s: WorldSolver, manifest: floki_graph.Wo
         if last <= s.tick { fail .Invalid { field: "shot.interval" } }
         let stop = if target < last { target } else { last }
         if shot.set_id != s.room_id {
-            let idle = world_forcing(s, [], s.targets)?
+            let idle = world_forcing(s, [], s.targets, at.value)?
             advance_interval(mut s, stop, idle)?
             continue
         }
-        let targets = s.targets.clone()
-        for a in shot.actors {
-            if !targets.contains(a.id) { targets.insert(a.id.clone(), a.pos) }
-        }
-        for p in manifest.sets[scene.set_index].props {
-            if !targets.contains(p.id) { targets.insert(p.id.clone(), p.pos) }
-        }
-        let forcing = world_forcing(s, shot.physics, targets)?
+        let forcing = shot_forcing(s, shot, manifest.sets[scene.set_index])?
         advance_interval(mut s, stop, forcing)?
     }
 }
