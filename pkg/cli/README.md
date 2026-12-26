@@ -18,6 +18,12 @@ Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `.
 | `scout WORLD PART_INDEX SHOT_ID` | Inspect the opening instant. Matrices use row-major order. Projected coordinates start at the top left. An off-screen point retains its coordinates. A point behind the camera has a null projection. |
 | `export-usda WORLD OUT.usda` | Write the [Floki USDA profile](../interop/usda.blood) and verify reconstruction from disk. Custom attributes retain the scene recipe. Arbitrary USD stages are outside this profile. |
 
+### Check physics inputs
+
+Every command that loads a world checks all parts before a device opens or an output file is created. The [room solver](../physics/README.md) consumes wind, rain, smoke, fire and fluid. Wind alone activates the field. A shot without new inputs can still show the simulation left by an earlier shot in the same room.
+
+Until the world format carries the required bindings, cloth, hair, contact and fracture directives exit 1. The diagnostic names the part, shot and set, the shot start in nanoseconds, and each unbound input's zero-based index, kind and target. `verify` also returns this diagnostic in the JSON field `manifest_error`. Check the entire world even when rendering just one shot.
+
 ## Check a scene and its media
 
 ```sh
