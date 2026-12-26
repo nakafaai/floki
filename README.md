@@ -1,47 +1,102 @@
 # floki
 
-A procedural cinema workspace for Blood 0.0.23. ABI revision 1 freezes a world manifest, a deterministic clock and the boundary between simulation, two cameras and output devices. All film-specific assets, identities and style presets come from the caller.
+**floki** is a general-purpose physics animation engine that turns 3D scenes into hand-painted 2D frames using non-photorealistic rendering (NPR). A JSON manifest describes the sets, performances, camera moves and lighting. Both cameras sample the same simulation, so reframing a shot for portrait keeps the motion and timing intact.
 
-## Run the foundation
+The engine logic across all 12 runtime packages is 100% [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). Native GPU bindings and shaders handle device-specific work.
+
+## Quickstart
+
+Install Blood with its matching standard library and Clang 16 or newer. The native GPU bindings require a compiler that accepts `-std=c23`. Windows builds also need `lld-link`, the MSVC C++ Build Tools and the Windows SDK.
+
+Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
 
 ```sh
-blood pkg lock
-blood check
-blood test
-blood lint
-bun run scripts/check-dag.ts
+blood pkg fetch
 blood build floki_cli.main --dev -o floki
+./floki probe examples/room.json
 ```
 
-On Windows use `-o floki.exe`. Run `floki probe examples/room.json` with that binary from the workspace. The probe reads a neutral gallery, validates sets, constructs geometry, applies the room gate and evaluates both camera matrices at each shot start. A valid input reports ABI 1, one set, one part and two shots. Exit status 1 reports an invalid input or read failure. Status 2 indicates incorrect usage.
+The [sample gallery](examples/room.json) needs no GPU for inspection. The probe checks the rooms and evaluates both cameras at the start of each shot. Expect this JSON result.
 
-The probe does not submit GPU work, encode video or load credentials. Backend interfaces are extension points. A backend name is not a device capability. Renderer selection rejects unavailable modes with `FlokiError.Unsupported`.
+```json
+{"abi":1,"sets":1,"parts":1,"shots":2}
+```
 
-## Frozen boundary
+List the available shots, inspect the opening of `wide` in part zero, then export a stage and check its round trip.
 
-- `floki_core` owns `TimeNs`, `FrameIndex`, `TickRate`, `Seed`, color, `StylePreset`, aspect and the scalar GPU layout. Every `TimeNs.value` is a signed 64-bit nanosecond index. Negative values are outside the playback range. Derive each sample from its absolute index with `time_at`. Use `frame_at` to look up its interval.
-- `floki_math` uses metres, Y up, a right-handed world and camera forward along negative Z. Matrices are row-major and act on column vectors. Depth is in [0, 1]. Projection returns normalized top-left coordinates, including off-screen points. A point behind the eye returns None.
-- `floki_graph.parse_world` accepts the versioned JSON shape in [the example](examples/room.json). A production adapter converts project-specific shot documents into this schema outside the engine. IDs are local to their enclosing collection. Each part starts at zero. Shot intervals are contiguous and half-open. Cues are local to shots. Use `evaluate(world, part_index, t)` to resolve the snapshot and the 240 Hz tick. The snapshot indexes the immutable manifest. Dynamic state belongs to the solver and rig.
-- `floki_world` is a namespace in the graph package. `build_room` creates six room slabs, authored geometry, seeded detail instances and surface wear. Room coordinates start at the floor centre. A recipe chooses asset kinds and minimum counts. `audit` checks configured counts and textures. Pixel-level inspection, physical contact and visibility through cuts require later render verification.
-- `Imax43x30` is 3870 by 2700. `Vertical9x16` is 1080 by 1920. At constant vertical FOV a portrait window covers 135/344 of the master width. Horizontal anchors are normalized on the master. `reproject_vertical_vframe` shifts the principal point while keeping the selected ray centred. A positive lens boost changes the vertical FOV in degrees. The same snapshot feeds both projections.
+```sh
+./floki catalog examples/room.json
+./floki scout examples/room.json 0 wide
+./floki export-usda examples/room.json gallery.usda
+```
 
-## Work ownership
+For a stricter preflight, run `./floki verify examples/room.json`. **This example intentionally exits with status 1.** It contains one tension cue where the verifier requires at least four per part. Inspect the JSON report for `tension.quota` and framing failures. For your own scenes, pass `--png FRAME.png` or `--pcm MIX.f32le` to check decoded media as well.
 
-| Area | Entry points |
+### Render and measure
+
+On Windows, the default backend is `d3d12`. On macOS, it is `metal`. To select `--backend vulkan` on Windows, [build the Vulkan driver](pkg/gpu/vulkan/README.md) and place its DLL beside the executable or set `FLOKI_VK_DLL` to its absolute path.
+
+```sh
+./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
+./floki storyboard examples/room.json cuts
+./floki bench examples/room.json --aspect vertical --iterations 3
+```
+
+`render` writes one PNG. Times are nanoseconds from the start of the selected part. `storyboard` writes the opening frame of every shot in both views. Select `--aspect imax` (3870x2700) or `--aspect vertical` (1080x1920) to limit output to one view.
+
+`bench` repeats a prepared frame and rejects differing readbacks. Each `submit_readback_ns` sample covers GPU submission through completed readback. Device setup, scene preparation, image verification, compression and disk I/O fall outside that interval.
+
+See the [CLI reference](pkg/cli/README.md) for flags and media requirements. Commands return `0` on success, `1` for failed checks, invalid input, unavailable devices or I/O errors, and `2` for incorrect usage.
+
+## Architecture
+
+The [workspace](workspace.blood) forms a strict directed acyclic graph (DAG). The table follows dependency order. Only the CLI has runtime filesystem, environment and standard I/O permissions.
+
+| Package | Responsibility |
 | --- | --- |
-| W1 foundation | `pkg/core`, `pkg/math`, `pkg/graph`, workspace lock and dependency audit |
-| W2 devices | `pkg/gpu` owns SiliconDriver, device budget and platform bindings. Separate D3D12/NVENC, Metal/VideoToolbox and Vulkan/Slang sources. |
-| W3 simulation | `pkg/physics` owns the Solver, Checkpoint and shared package manifest. Add fluid, thermal and weather modules. |
-| W4 contact | Add cloth, hair, contact and fracture modules inside `pkg/physics`. Coordinate shared type changes with W3. |
-| W5 performance | `pkg/rig` owns PoseSource and per-actor pose output. |
-| W6 timing | `pkg/cinema` owns CameraPair and Exposure. `pkg/audio` owns Mixer, MixGraph and 48 kHz PCM. Keep file access in the CLI host. |
-| W7 image | `pkg/render` owns RenderBackend and RenderRequest. |
-| W8 interchange and proof | `pkg/interop`, `pkg/verify`, `pkg/cli` own codecs, CPU gates, canonical decoded-byte SHA-256 receipts and host adapters. |
+| [pkg/core](pkg/core) | [`ABI_VERSION = 1`](pkg/core/core.blood), deterministic clocks, seeds, style parameters and [scalar GPU layouts](pkg/core/ffi.blood) |
+| [pkg/math](pkg/math) | Right-handed geometry in metres, Y up, camera projection and signed distance functions |
+| [pkg/graph](pkg/graph) | World manifests, procedural rooms and half-open shot intervals |
+| [pkg/physics](pkg/physics) | 240 Hz simulation, fluids, heat, weather, cloth, hair, contact and fracture |
+| [pkg/rig](pkg/rig) | Skeletons, inverse kinematics, facial animation and speech poses |
+| [pkg/cinema](pkg/cinema) | Camera moves, paired lenses, portrait reframing and exposure |
+| [pkg/audio](pkg/audio) | Cue scheduling, 48 kHz mixing, loudness and WAV output |
+| [pkg/gpu](pkg/gpu) | Device budgets, D3D12 with dual NVENC sessions, Vulkan 1.4 RT with a single Slang source for SPIR-V and HLSL, Metal 3 with VideoToolbox |
+| [pkg/render](pkg/render) | Scene assembly, cel shading, ink contours, surface texture and frame readback |
+| [pkg/interop](pkg/interop) | OpenUSD (USDA), OpenEXR HALF, PNG, glTF 2.0 and BVH codecs |
+| [pkg/verify](pkg/verify) | Room, framing, pose, audio and image checks, plus decoded media hashes |
+| [pkg/cli](pkg/cli) | Command parsing, file access, simulation orchestration and JSON reports |
 
-Keep a single writer per shared manifest. New dependencies need an explicit change to the topological allowlist in [the DAG audit](scripts/check-dag.ts). The audit inspects both declared edges and the actual compiler map, including the negative controls. The 12 runtime packages use Blood. Bun runs the repository check only.
+## Verification and benchmarks
 
-## ABI rules
+Recorded hardware measurements on an NVIDIA GeForce RTX 4070 Ti using Vulkan 1.4 RT cover individual frames. End-to-end video throughput also depends on the scene, simulation, encoding and storage.
 
-`pkg/core/ffi.blood` is the canonical source for six scalar records. C, Metal and HLSL declarations come from the locked ABI package. HLSL uses structured buffers, not constant-buffer packing. Matrices are indexed in 16-float units. The tests verify declarations, offsets, alignment, size and two-element array stride. Device-side reflection and dispatch still need independent validation per adapter.
+| View | Resolution | Approximate time per frame |
+| --- | --- | ---: |
+| `imax` | 3870x2700 | 22.1 ms |
+| `vertical` | 1080x1920 | 5.14 ms |
 
-Run tests from the workspace root so the example can be read using the graph test-only filesystem grant. Keep generated binaries and private data outside the tracked source tree.
+Previous validation runs recorded these results.
+
+- **Windows workspace** passed 213/213 tests with the verdict cache disabled.
+- **Apple M3 Pro** passed the Metal 3 and VideoToolbox hardware checks.
+- **Interchange** passed 30 OpenUSD validators, OpenEXR 3.5.5 checks and the Khronos glTF Validator.
+
+### Run the checks
+
+Install [Bun](https://bun.com/docs/installation) for the [dependency audit](scripts/check-dag.ts). It compares package manifests with the compiler's dependency map and exercises eight negative controls.
+
+```sh
+bun run scripts/check-dag.ts
+blood check
+blood lint
+blood test
+```
+
+[CI](.github/workflows/ci.yml) runs the Linux suite. Blood selects hardware tests by target OS, so the Windows and macOS device checks require separate runs on compatible hardware. Set `BLOOD_NO_VERDICT_CACHE=1` to force fresh test verdicts.
+
+## License
+
+Choose either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
+
+The SPDX license expression is `MIT OR Apache-2.0`.
