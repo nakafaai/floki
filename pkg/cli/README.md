@@ -51,6 +51,12 @@ Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the native de
 
 Successful commands print JSON and exit 0. Status 1 denotes invalid data, a failed check, unavailable hardware or an I/O failure. Status 2 denotes incorrect command syntax. See the [command parser](cli.blood) and [frame selection rules](jobs.blood) for exact arguments.
 
+## Inspect an offline asset pack
+
+Run `./floki provenance DIRECTORY` to validate the ledger, file coverage, raw bytes and declared origins. This inspection exits 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
+
+The [reader](provenance_files.blood) expects an immutable directory. It rejects links, ambiguous paths and changes observed during the walk. The [report](provenance.blood) uses one-based asset positions and omits local paths. File integrity alone cannot establish redistribution rights.
+
 ## Audit source types and package grants
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
