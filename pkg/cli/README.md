@@ -8,7 +8,7 @@ Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `.
 ./floki probe examples/room.json
 ./floki catalog examples/room.json
 ./floki scout examples/room.json 0 wide
-./floki export-usda examples/room.json gallery.usda
+./floki export-usda examples/room.json calibration.usda
 ```
 
 | Command | What it checks or returns |
@@ -25,7 +25,7 @@ Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `.
 ./floki verify world.json --png opening.png --pcm mix.f32le --channels 2
 ```
 
-The bundled room passes `probe` and **exits 1 under `verify`**. Look for `tension.quota` in the JSON report. The shipped [preflight](../verify/preflight.blood) still applies an editorial cue policy. See [the policy constants](../verify/verify.blood) and [the audio gate](evidence.blood) for the enforced values. Configurable project profiles are planned.
+The [calibration studio](../../examples/room.json) passes `probe` and **exits 1 under `verify`**. Look for `tension.quota` in the JSON report. The shipped [preflight](../verify/preflight.blood) still applies an editorial cue policy. See [the policy constants](../verify/verify.blood) and [the audio gate](evidence.blood) for the enforced values. Configurable project profiles are planned.
 
 Preflight also checks shot timing, room generation, framing and the audio plan. Inspect each gate in the report to distinguish a rejected sample from missing media.
 
@@ -53,7 +53,7 @@ Successful commands print JSON and exit 0. Status 1 denotes invalid data, a fail
 
 ## Inspect an offline asset pack
 
-Run `./floki provenance DIRECTORY` to validate the ledger, file coverage, raw bytes and declared origins. This inspection exits 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
+Try `./floki provenance examples` on the [three original calibration fixtures](../../docs/provenance.md). Run `./floki provenance DIRECTORY` to validate the ledger, file coverage, raw bytes and declared origins. This inspection exits 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
 
 The [reader](provenance_files.blood) expects an immutable directory. It rejects links, ambiguous paths and changes observed during the walk. The [report](provenance.blood) uses one-based asset positions and omits local paths. File integrity alone cannot establish redistribution rights.
 
@@ -71,4 +71,4 @@ Generate a full compiler map from the workspace root with `blood map --deps --li
 
 The [Linux workflow](../../.github/workflows/ci.yml) runs all three audit commands against the head commit. Its dependency check uses the Blood implementation directly.
 
-Pass a UTF-8 path list from `git diff --name-only --no-renames BASE HEAD` to `./floki check-docs CHANGED.txt`. Replace `BASE` with the base commit. CLI and Vulkan changes require their respective guides. Other packages require their own README or the root guide. Workspace and audit tool changes require the root guide. This checks coverage and basic formatting. Reviewers verify factual accuracy, including changes to behavior, examples and supported platforms.
+Pass a UTF-8 path list from `git diff --name-only --no-renames BASE HEAD` to `./floki check-docs CHANGED.txt`. Replace `BASE` with the base commit. CLI and Vulkan changes require their respective guides. Other packages require their own README or the root guide. Changes to examples, workspace configuration and audit tools require the root guide. This checks coverage and basic formatting. Reviewers verify factual accuracy, including changes to behavior, examples and supported platforms.
