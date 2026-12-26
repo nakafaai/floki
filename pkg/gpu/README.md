@@ -19,3 +19,9 @@ Run `blood test pkg/gpu/ir_tests.blood` for arithmetic, layout and diagnostics w
 Use [`ShaderTarget.slang_args`](vop_targets.blood) in a fresh build directory. Check compiler success before calling [`program.inspect`](vop_artifact.blood) with the generated source, target, [reflection JSON](vop_reflection.blood) and artifact. This checks source consistency, entry point, bindings, layout and container structure. Retain the receipt with the compiler version and independent validator results. The receipt alone cannot establish that the compiler produced those bytes from that source.
 
 SPIR-V uses version 1.6 and downstream validation. DXIL uses compute shader model 6.6 and also requires `dxv`. The Metal target emits MSL source. Run the Apple compiler and use real devices to verify shader execution and platform capabilities.
+
+## Inspect hardware support on Windows
+
+The [Vulkan loader diagnostic](../../docs/vulkan-probe.md) tests device selection, allocation, queue submission and fence release on x64. Explicit hardware selection is required. The CPU tests use native callbacks with injected failures. They never submit work to Vulkan.
+
+The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 device and two concurrent encoder sessions to inspect capabilities. It does not encode frames. Each probe owns its loader references and releases them on ordinary failure. See the respective guides for exceptional cleanup and the exact native symbols.
