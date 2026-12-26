@@ -63,4 +63,6 @@ Generate a full compiler map from the workspace root with `blood map --deps --li
 
 ## Keep guides aligned with code
 
+The [Linux workflow](../../.github/workflows/ci.yml) runs all three audit commands against the head commit. Its dependency check uses the Blood implementation directly.
+
 Pass a UTF-8 path list from `git diff --name-only --no-renames BASE HEAD` to `./floki check-docs CHANGED.txt`. Replace `BASE` with the base commit. CLI and Vulkan changes require their respective guides. Other packages require their own README or the root guide. Workspace and audit tool changes require the root guide. This checks coverage and basic formatting. Reviewers verify factual accuracy, including changes to behavior, examples and supported platforms.
