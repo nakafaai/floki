@@ -300,10 +300,40 @@ float3 surfacePaint(Item it, float3 p, float3 n, float2 seed) {
     return max(0.0,dye*value*(1.0-0.61*saturate(dirt)));
 }
 
-float3 illuminate(Hit hit, Ray ray, float3 pos, float3 n, float3 base, FRAME GEOMETRY) {
+// Band the surface orientation. Distance and visibility are continuous
+// envelopes, so moving a lamp cannot stamp a circular step on a flat wall.
+float celLight(float facing, float fade, float up, uint bands, float paint) {
+    float feather = 0.06 + 0.12 / float(bands);
+    float mid = smoothstep(0.18 - feather, 0.18 + feather, facing);
+    float high = smoothstep(0.65 - feather, 0.65 + feather, facing);
+    float cel = bands == 2u ? smoothstep(0.31, 0.51, facing) : 0.44 * mid + 0.56 * high;
+    float cone = 0.16 + 0.84 * smoothstep(0.35, 0.93, up);
+    return lerp(cel, facing, 0.12) * fade * lerp(1.0, cone, paint);
+}
+
+// Palette anchors in the renderer's square-root transfer space.
+// Keep neutral art neutral, and retain blue practicals as a dim counterlight.
+float3 lampDye(float3 tint, float chroma) {
+    float key = smoothstep(-0.52, -0.08, tint.r - tint.b);
+    float3 amber = float3(244, 174, 82) / 255.0;
+    return lerp(tint, amber * amber, chroma * key * 0.76) * lerp(1.0, 0.16 + 1.14 * key, chroma);
+}
+
+float3 nightWash(float3 base, float3 cool, float chroma, float rim, float ao) {
+    float3 indigo = float3(17, 27, 58) / 255.0;
+    float value = saturate(dot(base, float3(0.9, 1.5, 0.6)));
+    float3 shade = lerp(cool * 0.065, indigo * indigo, chroma);
+    return (shade * value + base * (0.038 + 0.10 * rim)) * (ao * saturate(cool.r + cool.g + cool.b));
+}
+
+float3 illuminate(Hit hit, Ray ray, float3 pos, float3 n, float3 base, uint material, FRAME GEOMETRY) {
     if (dot(n,ray.direction) > 0.0) n = -n;
     float ao = contact(pos,n,hit.index,f.sizes.z GEOM_CALL);
-    float rim = pow(saturate(1.0+dot(n,ray.direction)),2.3);
+    float rim = pow(saturate(1.0+dot(n,ray.direction)),2.0);
+    float paint = saturate(f.gouache*3.0);
+    float chroma = saturate(1.5*(f.warm.r-f.warm.b));
+    float3 wash = nightWash(base,f.cool.rgb,chroma,rim,ao);
+    // Retain the calibrated unpainted pigment when gouache is disabled.
     float3 fill = f.cool.rgb*(0.30+0.15*n.y+0.26*rim)+0.07;
     float3 lit = fill*ao;
     DYNAMIC for (uint j = 0u; j < f.sizes.y; ++j) {
@@ -311,7 +341,7 @@ float3 illuminate(Hit hit, Ray ray, float3 pos, float3 n, float3 base, FRAME GEO
         float3 delta = lamp.positionRadius.xyz-pos;
         float range = max(0.001,length(delta));
         float3 dir = delta/range;
-        float cosine = saturate((dot(n,dir)+0.18)/1.18);
+        float cosine = saturate((dot(n,dir)+0.12)/1.12);
         float falloff = 1.0/(1.0+pow(abs(range/lamp.positionRadius.w),max(0.1,lamp.falloff)));
         float vis = 1.0;
         if (lamp.castShadow != 0u && cosine > 0.0 && f.lens.w > 0.0) {
@@ -325,15 +355,22 @@ float3 illuminate(Hit hit, Ray ray, float3 pos, float3 n, float3 base, FRAME GEO
                 vis -= f.lens.w*occ.alphaSdf.x*(0.5+0.5*solid);
             }
         }
-        float bands = float(f.bands-1u);
-        float irradiance = cosine*falloff*vis;
-        float stepped = floor(irradiance*bands+0.5)/bands;
-        float tint = lerp(irradiance,stepped,0.36+0.24*f.gouache);
-        lit += lamp.rgbPower.rgb*lamp.rgbPower.w*(tint+lamp.ambient*falloff)*lerp(1.0,ao,0.55);
+        float cone = paint*(1.0-0.82*float(material == 5u)-0.38*float(material == 4u));
+        float cel = celLight(cosine,falloff,dir.y,f.bands,cone);
+        float3 tint = lampDye(lamp.rgbPower.rgb,chroma)*lamp.rgbPower.w;
+        wash += base*tint*(cel*vis+0.18*lamp.ambient*falloff);
+        if (paint < 1.0) {
+            float flux = saturate((dot(n,dir)+0.18)/1.18)*falloff*vis;
+            float bands = float(f.bands-1u);
+            float level = flux*bands;
+            float stepped = (floor(level)+smoothstep(0.32,0.68,frac(level)))/bands;
+            float dry = lerp(flux,stepped,0.36)+lamp.ambient*falloff;
+            lit += lamp.rgbPower.rgb*lamp.rgbPower.w*dry*lerp(1.0,ao,0.55);
+        }
     }
     float3 glaze = base*lit+rim*f.cool.rgb*0.055;
     float distanceFog = saturate((hit.t-3.5)*0.024);
-    return lerp(glaze,f.cool.rgb*0.48,distanceFog);
+    return lerp(lerp(glaze,f.cool.rgb*0.48,distanceFog),wash,paint);
 }
 
 struct Pigment { float3 color, normal; };
@@ -352,7 +389,7 @@ Pigment shade(Hit hit, Ray ray, float2 seed, FRAME GEOMETRY) {
         float3 base = surfacePaint(it,p,localNormal,seed);
         if ((it.ids.w&1u) != 0u || it.ids.y == 6u)
             result.color = base*1.35+0.26*f.warm.rgb;
-        else result.color = illuminate(hit,ray,pos,result.normal,base,f GEOM_CALL);
+        else result.color = illuminate(hit,ray,pos,result.normal,base,it.ids.y,f GEOM_CALL);
     }
     return result;
 }
@@ -449,7 +486,7 @@ void outline(uint3 groupPixel : SV_DispatchThreadID) {
     bool particle = id < -1;
     if (particle) id = -2-id;
     float2 velocity = f.lens.yz;
-    float thickness = 1.0;
+    float thickness = 0.0;
     bool cloth = false;
     uint inkGroup = 0u;
     if (id >= 0) {
@@ -461,10 +498,9 @@ void outline(uint3 groupPixel : SV_DispatchThreadID) {
         inkGroup = it.ids.w >> 8u;
     }
     float2 pixel = float2(xy);
-    float dry = grain(pixel*0.19+float2(9.7,3.8));
-    float wobble = grain(pixel*0.079+float2(1.1,7.4));
-    float brush = min(16.0,f.width*thickness)*(0.72+0.54*wobble);
-    int radius = int(clamp(floor(brush+0.45+0.45*dry),1.0,16.0));
+    float wobble = grain(pixel*float2(0.034,0.072)+float2(1.1,7.4));
+    float brush = min(16.0,f.width*thickness)*(1.04+0.48*wobble);
+    int radius = int(clamp(floor(brush+0.5),1.0,16.0));
     float4 gx = float4(0,0,0,0), gy = gx;
     float crease = 0.0;
     float3 mist = float3(0,0,0);
@@ -483,6 +519,9 @@ void outline(uint3 groupPixel : SV_DispatchThreadID) {
                 mass += weight;
                 tap = center;
             }
+            if (tap.rgbIndex.w >= 0.0) {
+                if (items[int(tap.rgbIndex.w)].dirtInkVelocity.y <= 0.0) tap = center;
+            }
             float4 v = tap.normalDepth;
             v.w = clamp((v.w-depth)/max(depth,0.2),-0.35,0.35);
             int other = int(tap.rgbIndex.w);
@@ -493,8 +532,8 @@ void outline(uint3 groupPixel : SV_DispatchThreadID) {
             }
             gx += v*float(i*(2-abs(j)));
             gy += v*float(j*(2-abs(i)));
-            if (!particle && !joined && other != id && tap.normalDepth.w >= depth)
-                crease = max(crease,0.72+0.28*saturate(abs(v.w)*12.0));
+            if (!particle && !joined && other != id)
+                crease = max(crease,0.72+0.28*smoothstep(0.006,0.055,abs(v.w)));
         }
     }
     float nEdge = sqrt(dot(gx.xyz,gx.xyz)+dot(gy.xyz,gy.xyz))*0.25;
@@ -502,9 +541,11 @@ void outline(uint3 groupPixel : SV_DispatchThreadID) {
     // Inside a pleat, pressure changes the sampling span, not the curvature.
     // Keep silhouettes intact without stamping black dashes on smooth folds.
     if (cloth && crease == 0.0) nEdge *= 0.56/float(radius);
-    float edge = max(crease,max(smoothstep(0.34,1.08,nEdge),smoothstep(0.055,0.24,zEdge)));
-    float coverage = edge*f.ink.a*saturate(brush*1.45)*(0.84+0.16*dry);
-    float3 rgb = lerp(center.rgbIndex.rgb,f.ink.rgb,coverage)*(1.0-mass)+mist;
+    float detail = smoothstep(0.34,1.08,nEdge)*0.64/sqrt(float(radius));
+    float edge = max(crease,max(detail,smoothstep(0.055,0.24,zEdge)));
+    float coverage = edge*f.ink.a*saturate(f.width*thickness*1.45);
+    float3 soot = lerp(f.ink.rgb,float3(20,12,10)/255.0,saturate(1.5*(f.warm.r-f.warm.b)));
+    float3 rgb = lerp(center.rgbIndex.rgb,soot,coverage)*(1.0-mass)+mist;
     Wash inked;
     inked.pigment = packColor(rgb);
     inked.depth = depth;
@@ -555,7 +596,9 @@ void finishPaint(uint3 groupPixel : SV_DispatchThreadID) {
         }
     }
     rgb = accumulated/weights;
-    float paper = (tooth-0.5)*0.071+(blot-0.5)*0.057+(grain(p*0.36)-0.5)*0.029;
+    float paint = saturate(f.gouache*3.0);
+    float paper = (tooth-0.5)*lerp(0.071,0.028,paint)+(blot-0.5)*0.057
+                + (grain(p*lerp(0.36,0.085,paint))-0.5)*0.029;
     rgb += paper*min(f.paper,2.0)*(0.45+0.55*saturate(dot(rgb,float3(0.4,0.9,0.3))));
     resolved[index] = packColor(rgb);
 }

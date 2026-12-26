@@ -119,9 +119,9 @@ static SceneParams default_scene(uint32_t w, uint32_t h) {
     return (SceneParams){
         .view_proj = {1.7320508f*h/w,0,0,0, 0,1.7320508f,0,-2.251666f,
                       0,0,-1.001001f,3.903904f, 0,0,-1,4},
-        .ink = {0.07f,0.04f,0.06f,0.95f}, .warm = {1,0.72f,0.42f}, .lamp_power = 1.8f,
+        .ink = {0.00699541f,0.00367651f,0.00303527f,1}, .warm = {0.904661f,0.423268f,0.084376f}, .lamp_power = 1.8f,
         .cool = {0.32f,0.51f,0.75f}, .focus_m = 4, .lamp = {-1.2f,2.4f,0.8f}, .lamp_radius = 3,
-        .line_width = 1.2f, .paper_contrast = 0.6f, .cel_bands = 4, .gouache = 0.55f, .shadow = 0.8f,
+        .line_width = 1.2f, .paper_contrast = 0.6f, .cel_bands = 3, .gouache = 0.55f, .shadow = 0.8f,
     };
 }
 
