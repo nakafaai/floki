@@ -60,3 +60,7 @@ The report counts Blood files and pinned grants, and names the remaining non-Blo
 ## Validate the dependency graph
 
 Generate a full compiler map from the workspace root with `blood map --deps --limit 100000 --json > map.json`. Check the compiler exit status, then run `./floki check-dag map.json`. Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls. Always supply the full map. The compiler's default display limit can omit dependency rows.
+
+## Keep guides aligned with code
+
+Pass a UTF-8 path list from `git diff --name-only --no-renames BASE HEAD` to `./floki check-docs CHANGED.txt`. Replace `BASE` with the base commit. CLI and Vulkan changes require their respective guides. Other packages require their own README or the root guide. Workspace and audit tool changes require the root guide. This checks coverage and basic formatting. Reviewers verify factual accuracy, including changes to behavior, examples and supported platforms.
