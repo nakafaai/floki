@@ -1,0 +1,21 @@
+# GPU programs and devices
+
+The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
+
+## Compile a typed shader graph
+
+Build a [`ShaderGraph`](ir.blood) with stable node IDs and ordered input ports. Call `compile(output)` to check every node and produce an immutable instruction sequence. Source order does not affect the result. Duplicate or missing IDs, cycles, dead nodes, type mismatches and invalid constant arithmetic fail before source generation.
+
+- `program.reference(parameters, extent, samples)` computes a [CPU reference](ir_eval.blood). Use zero unused components and normalized directions.
+- `program.uniforms(parameters, extent)` writes a [common layout](ir_layout.blood). A 16-byte header precedes 16-byte float4 slots and 64-byte row-major matrices. The constant buffer is limited to 64 KiB.
+- `program.slang()` emits [Slang source](ir_slang.blood) and a line-to-node map for the `flokiCompute` entry. Bind constants at slot 0, optional linear float4 samples at slot 1 and float4 output at slot 2. Dispatch 8 by 8 threads per group, rounding both image dimensions up.
+
+Run `blood test pkg/gpu/ir_tests.blood` for arithmetic, layout and diagnostics without opening a device.
+
+## Lower and inspect materials
+
+[`VopGraph`](vop.blood) adds sRGB decoding, linear mixing and diffuse lighting. [`DiffuseMaterial.program()`](vop_surface.blood) separates the generated code from the tint, incoming irradiance, surface normal and light direction. Changing valid uniform values reuses the same source.
+
+Use [`ShaderTarget.slang_args`](vop_targets.blood) in a fresh build directory. Check compiler success before calling [`program.inspect`](vop_artifact.blood) with the generated source, target, [reflection JSON](vop_reflection.blood) and artifact. This checks source consistency, entry point, bindings, layout and container structure. Retain the receipt with the compiler version and independent validator results. The receipt alone cannot establish that the compiler produced those bytes from that source.
+
+SPIR-V uses version 1.6 and downstream validation. DXIL uses compute shader model 6.6 and also requires `dxv`. The Metal target emits MSL source. Run the Apple compiler and use real devices to verify shader execution and platform capabilities.
