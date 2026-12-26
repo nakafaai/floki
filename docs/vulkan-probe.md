@@ -75,7 +75,7 @@ Blood uses distinct transparent handle types for native pointer arguments. Handl
 
 ## CPU verification
 
-From the repository root after manifest integration, select only these files. Other GPU tests in the package can use hardware. These tests never load the Vulkan DLL. On Windows they use fixed host memory, Blood callbacks, and one negative bootstrap against the system `kernel32.dll`. The latter checks both a present symbol and an absent Vulkan bootstrap, then balances the library reference.
+From the repository root, select only these files. Other GPU tests in the package can use hardware. These tests never load the Vulkan DLL. On Windows they use fixed host memory, Blood callbacks, and one negative bootstrap against the system `kernel32.dll`. The latter checks both a present symbol and an absent Vulkan bootstrap, then balances the library reference.
 
 ```powershell
 $env:BLOOD_NO_VERDICT_CACHE = "1"
@@ -85,7 +85,9 @@ blood test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood --en
 
 Require every selected Windows test to execute with no skips, refusals or failures. Check and lint the same six probe files. Revalidate the layouts after a compiler, header or target change.
 
-## Hardware procedure after release
+## Hardware verification
+
+For the integrated [CLI](../pkg/cli/README.md#inspect-a-windows-device), use `floki device-probe vulkan --enable-hardware INDEX`. The CLI provides the system services at its main entry. The [GPU routine](../pkg/gpu/vk_probe.blood) returns a report for JSON encoding. The standalone procedure below isolates the loader and uses a separate flag and a text report.
 
 Only the hardware owner may run the last command, after the device has been released for this test. Use a fresh local directory outside the checkout. The following two-package workspace exercises the same public Blood API in a separate process without changing the existing CLI or enabling its other backends. Copy `vk_probe.blood`, `vk_probe_abi.blood`, `vk_probe_devices.blood` and `vk_probe_dispatch.blood` from `pkg/gpu` into `gpu/` unchanged. Compare the four file hashes to the revision under test. Create `driver/` and the four files below.
 

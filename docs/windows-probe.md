@@ -90,6 +90,8 @@ The layout review used Windows SDK 10.0.22621.0 `Unknwn.h`, `guiddef.h`, `dxgi.h
 
 ## Opt-in verification on hardware
 
+Use the integrated [CLI](../pkg/cli/README.md#inspect-a-windows-device) with `floki device-probe dxgi --enable-hardware INDEX` for JSON results. The CLI provides the services declared by the [GPU package](../pkg/gpu/dx_probe_windows.blood). The separate procedure below isolates the loader from the current renderer.
+
 Run only on a reserved Windows x64 machine with an approved NVIDIA adapter. Record the Windows build, driver and DLL versions, SDK headers, Blood version, executable hash and requested adapter index. Use a separate diagnostic process. An isolated executable avoids linking the legacy backend into the observation.
 
 1. In a separate local directory, use the same standalone manifest with `caps: [.Env, .Stdio]` for this caller only. Copy the five non-test `dx_probe*.blood` files there. Save the following as `main.blood`. Keep the library's own capabilities unchanged.

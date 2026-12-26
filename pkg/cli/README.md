@@ -80,6 +80,22 @@ Generate each target in a fresh directory. Use a trusted compiler, retain its ve
 
 `shader-audit` checks the exact source, reflection and artifact envelope against the requested program and target. It returns BLAKE3 digests and the output byte count. Preserve all three files together with the compiler and validator records. A successful audit does not establish device execution or authenticate a compiler invocation.
 
+## Inspect a Windows device
+
+The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
+
+```powershell
+.\floki.exe device-probe vulkan --enable-hardware 0
+.\floki.exe device-probe dxgi --enable-hardware 0
+```
+
+- [Vulkan](../../docs/vulkan-probe.md) requires a discrete Vulkan 1.4 adapter. Success includes queue, heap, allocation and fence observations.
+- [DXGI](../../docs/windows-probe.md) requires an NVIDIA adapter with an eligible encoder driver. Success includes the adapter LUID, the D3D12 raytracing tier and codec counts in two concurrent NVENC sessions.
+
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.23 requires the executable entry to supply `std.Unsafe` for driver service calls. Only the device branch in [main](cli.blood) supplies it. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+
+Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
+
 ## Render on a supported device
 
 ```sh
