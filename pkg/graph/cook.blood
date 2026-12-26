@@ -1,0 +1,184 @@
+namespace floki_graph
+
+/// Stamps are local to the cache, never asset IDs or serialized digests.
+@derive(Copy, Eq)
+pub struct CookStamp {
+    pub id: GraphId
+    pub revision: u64
+}
+
+@derive(Eq)
+pub struct CookOutput {
+    pub stamp: CookStamp
+    pub value: CookValue
+}
+
+@derive(Eq)
+pub struct CookSlice {
+    pub range: TickRange
+    pub executed: Vec<GraphId>
+    pub reused: Vec<GraphId>
+    pub outputs: Vec<CookOutput>
+}
+
+priv struct CacheEntry {
+    priv id: GraphId
+    priv op: CookOp
+    priv inputs: Vec<CookStamp>
+    priv value: CookValue
+    priv revision: u64
+    priv positions: u64
+}
+
+/// A bounded in-process cache for this CPU operator set. It compares exact
+/// typed parameters and ordered direct input stamps, never a project digest.
+/// A revision is allocated only for a value absent from that node's history.
+pub struct CookCache {
+    priv capacity: u64
+    priv serial: u64 = 0
+    priv entries: Vec<CacheEntry> = []
+}
+
+pub fn CookCache.new(capacity: u64) -> CookCache { CookCache { capacity: capacity } }
+
+pub fn CookCache.len(cache: CookCache) -> u64 { cache.entries.len() }
+
+priv struct History {
+    priv tail: Map<GraphId, u64> = Map.new()
+    priv previous: Vec<Option<u64>> = []
+}
+
+priv fn record(mut history: History, id: GraphId) {
+    let index = history.previous.len()
+    history.previous.push(history.tail.lookup(id))
+    history.tail.insert(id, index)
+}
+
+priv fn existing(history: History, entries: Vec<CacheEntry>, id: GraphId, op: CookOp,
+    inputs: Vec<CookStamp>) -> Option<u64> {
+    let next = history.tail.lookup(id)
+    while next is .Some(i) {
+        if entries[i].inputs == inputs && entries[i].op == op { return .Some(i) }
+        next = history.previous[i]
+    }
+    .None
+}
+
+priv fn same_output(history: History, entries: Vec<CacheEntry>, id: GraphId, value: CookValue) -> Option<u64> {
+    let next = history.tail.lookup(id)
+    while next is .Some(i) {
+        if entries[i].value == value { return .Some(entries[i].revision) }
+        next = history.previous[i]
+    }
+    .None
+}
+
+// Position-only consumers do not read materials, weights, UVs or topology.
+// Compare exact coordinates once at publication, outside the cache hit path.
+priv fn position_stamp(history: History, entries: Vec<CacheEntry>, id: GraphId,
+    value: CookValue, fallback: u64) -> u64 {
+    let .Mesh(mesh) = value else { return fallback }
+    let next = history.tail.lookup(id)
+    while next is .Some(i) {
+        next = history.previous[i]
+        let .Mesh(prior) = entries[i].value else { continue }
+        if mesh.points.len() != prior.points.len() { continue }
+        let equal = for k in 0..mesh.points.len() {
+            if mesh.points[k].pos != prior.points[k].pos { break false }
+        } else { true }
+        if equal { return entries[i].positions }
+    }
+    fallback
+}
+
+priv fn cook_one(mut cache: CookCache, mut history: History, mut slice: CookSlice, id: GraphId,
+    op: CookOp, args: Vec<u64>) -> u64 fails { floki_core.FlokiError } {
+    let stamps = Vec.new<CookStamp>()
+    for i in args {
+        let revision = if op is .Bounds { cache.entries[i].positions } else { cache.entries[i].revision }
+        stamps.push(CookStamp { id: cache.entries[i].id, revision: revision })
+    }
+    if existing(history, cache.entries, id, op, stamps) is .Some(hit) {
+        slice.reused.push(id)
+        return hit
+    }
+    let value = evaluate_op(id, op, args, cache.entries)?
+    let revision = if same_output(history, cache.entries, id, value) is .Some(stable) { stable } else {
+        if cache.serial == std.u64.MAX { fail .OutOfRange }
+        cache.serial += 1
+        cache.serial
+    }
+    let index = cache.entries.len()
+    let positions = position_stamp(history, cache.entries, id, value, revision)
+    cache.entries.push(CacheEntry {
+        id: id, op: op.clone(), inputs: stamps, value: value, revision: revision, positions: positions,
+    })
+    record(mut history, id)
+    slice.executed.push(id)
+    index
+}
+
+priv fn cook_slice(mut cache: CookCache, mut history: History, plan: CookPlan, range: TickRange,
+    mut cursor: Vec<u64>) -> CookSlice fails { floki_core.FlokiError } {
+    let slice = CookSlice { range: range, executed: [], reused: [], outputs: [] }
+    let results = Vec.new<u64>()
+    for i in 0..plan.nodes.len() {
+        let .Some(node) = plan.nodes.get_view(i) else { fail .OutOfRange }
+        let args = Vec.new<u64>()
+        for pin in plan.inputs[i] { args.push(results[pin]) }
+        while cursor[i] < node.edits.len() && node.edits[cursor[i]].range.end <= range.first {
+            cursor[i] += 1
+        }
+        let j = cursor[i]
+        let index = if j < node.edits.len() && node.edits[j].range.first <= range.first {
+            cook_one(mut cache, mut history, mut slice, node.id, node.edits[j].op, args)?
+        } else {
+            cook_one(mut cache, mut history, mut slice, node.id, node.op, args)?
+        }
+        results.push(index)
+        if plan.requested[i] {
+            let stamp = CookStamp { id: node.id, revision: cache.entries[index].revision }
+            slice.outputs.push(CookOutput { stamp: stamp, value: cache.entries[index].value.clone() })
+        }
+    }
+    slice
+}
+
+/// Piecewise-constant operators are reusable across disjoint intervals with
+/// identical effective inputs. Failures roll back the entire request, even
+/// when an earlier slice succeeded. Eviction occurs only after publication.
+pub fn CookCache.cook(mut cache: CookCache, plan: CookPlan) -> Vec<CookSlice> fails { floki_core.FlokiError } {
+    let start = cache.entries.len()
+    let serial = cache.serial
+    errdefer {
+        cache.entries.truncate(start)
+        cache.serial = serial
+    }
+    let history = History {}
+    for entry in cache.entries { record(mut history, entry.id) }
+    let cursor = Vec.filled<u64>(plan.nodes.len(), 0)
+    let slices = Vec.new<CookSlice>()
+    for i in 1..plan.cuts.len() {
+        let range = TickRange { first: plan.cuts[i - 1], end: plan.cuts[i] }
+        let part = cook_slice(mut cache, mut history, plan, range, mut cursor)?
+        slices.push(part)
+    }
+    if cache.entries.len() > cache.capacity {
+        cache.entries.reverse()
+        cache.entries.truncate(cache.capacity)
+        cache.entries.reverse()
+    }
+    slices
+}
+
+/// Include the bound provider among plan roots when exporting a stage.
+/// Never substitute an older mesh carrying the same logical ID.
+pub fn CookSlice.geometry(slice: CookSlice, binding: GeometryBinding) -> SopMesh fails { floki_core.FlokiError } {
+    for output in slice.outputs {
+        if output.stamp.id != binding.provider { continue }
+        let .Mesh(mesh) = output.value else { fail .Invalid { field: "stage.provider.type" } }
+        if mesh.bind(binding.provider)? != binding { fail .Invalid { field: "stage.provider.stale" } }
+        return mesh.clone()
+    }
+    fail .Invalid { field: "stage.provider.missing" }
+}

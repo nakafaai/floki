@@ -21,3 +21,11 @@ Run `blood test pkg/graph/edge_edit_tests.blood pkg/graph/refinement_tests.blood
 Author [prim properties](stage.blood) in asset, shot and session layers. Within a strength class, later inputs win. [Composition](compose.blood) retains the source of each resolved field. Keep variants, inherited values, references, specialization and explicitly loaded payloads separate from the authored layers.
 
 The stage is an in-memory Floki profile. It does not resolve external OpenUSD files. [Surface scatter](scatter.blood) produces stable weighted instances tied to their prototype bindings. Use `blood test pkg/graph/stage_tests.blood` to check conflicting opinions, cycles and payload budgets.
+
+## Evaluate edits over time
+
+Pass typed nodes, root IDs and a half-open interval of 240 Hz ticks to [`plan_cook`](plan.blood). Wire by input slot. Overlay expects weak then strong inputs. A plan rejects type mismatches, missing ports, overlapping edits and cycles, even if a cycle is disconnected from the requested roots.
+
+Keep a bounded [`CookCache`](cook.blood) between calls. `cache.cook(plan)` returns one slice per interval of constant inputs. Include each mesh provider among the roots when resolving `slice.geometry(binding)`. A material edit changes the binding while allowing unchanged collision bounds to stay cached. A failed slice publishes no partial update. The entry cap limits retained history. Working memory also depends on live slices and mesh sizes.
+
+Run `blood test pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood` to exercise ordered ports, interval boundaries, partial recomputation and rollback.
