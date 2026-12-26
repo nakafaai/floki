@@ -8,21 +8,664 @@ pub fn renderer(name: str) -> Renderer fails { floki_core.FlokiError } {
     fail .Unsupported { feature: name.clone() }
 }
 
+/// One exposure spans both lenses. Pose samples are held, never the camera,
+/// environment, light clock or simulation. Reset the hold at every cut.
+pub fn pose_time(state: floki_graph.SceneSnapshot, entity: bool) -> floki_core.TimeNs fails { floki_core.FlokiError } {
+    if state.local_ns < 0 || state.local_ns > state.t_ns { fail .OutOfRange }
+    let period: u64 = if entity { 3 } else { 2 }
+    let local = floki_core.frame_at(floki_core.TimeNs { value: state.local_ns }, .Fps60)?.value
+    let held = floki_core.time_at(floki_core.FrameIndex { value: local - local % period }, .Fps60)?
+    floki_core.TimeNs { value: state.t_ns - state.local_ns + held.value }
+}
+
 pub struct RenderRequest {
     pub renderer: Renderer
     pub device: floki_gpu.Backend
     pub output: floki_core.Extent
     pub style: floki_core.StylePreset
     pub exposure: floki_cinema.Exposure
+    pub room: floki_graph.SetRoom
     pub geometry: floki_world.RoomGeometry
+    pub cast: Vec<floki_graph.ActorInstance>
+    pub particles: Vec<floki_physics.WorldPrimitive> = []
+    pub cloth: Vec<floki_physics.Cloth> = []
+    pub lightning: Option<floki_physics.Lightning> = .None
+    pub previous_poses: Vec<floki_rig.Pose> = []
+    pub aperture_px: Option<f32> = .None
+    pub focus_m: Option<f64> = .None
 }
 
-pub trait RenderBackend {
-    fn submit(mut backend: Self, request: RenderRequest) -> u64 fails { floki_core.FlokiError }
+priv fn performance(actor: floki_graph.ActorInstance, t: floki_core.TimeNs, shot: floki_graph.ShotManifest)
+    -> floki_rig.Pose fails { floki_core.FlokiError } {
+    if actor.pose_target.is_none() { return floki_rig.sample_pose(actor, t)? }
+    let progress = (t.value - shot.start_ns).to_f64() / (shot.end_ns - shot.start_ns).to_f64()
+    let rig = floki_rig.Rig { travel: floki_math.ease(.Hermite, progress) }
+    rig.sample(actor, t)?
 }
 
-test "unimplemented features are explicit errors" {
-    assert renderer("floki-npr")? == .Npr
-    assert (try renderer("pbr-rt")).is_err()
-    assert (try renderer("pathtrace")).is_err()
+/// Sample the immutable world once. The host can replace these default poses
+/// with performances sampled at pose_time(), and attach the solver's actual
+/// particles, cloth panels, lightning and contacts before either projection.
+pub fn request(world: floki_graph.WorldManifest, part: u64, t: floki_core.TimeNs,
+    device: floki_gpu.Backend, profile: floki_core.AspectProfile) -> RenderRequest fails { floki_core.FlokiError } {
+    let output = floki_core.extent(profile)?
+    let _ = portrait(output)?
+    let state = floki_graph.evaluate(world, part, t)?
+    let .Some(shot) = world.parts[part].shots.get_view(state.shot_index) else { fail .OutOfRange }
+    let .Some(room) = world.sets.get_view(state.set_index) else { fail .OutOfRange }
+    let geometry = floki_world.build_room(room)?
+    let cameras = floki_cinema.camera_pair_for_shot(state, shot)?
+    let actors = Vec.with_capacity<floki_rig.Pose>(shot.actors.len())
+    let previous_poses = Vec.new<floki_rig.Pose>()
+    let local = floki_core.frame_at(floki_core.TimeNs { value: state.local_ns }, .Fps60)?.value
+    for actor in shot.actors {
+        let held = pose_time(state, actor.is_entity)?
+        actors.push(performance(actor, held, shot)?)
+        let period: u64 = if actor.is_entity { 3 } else { 2 }
+        if local >= period && local % period == 0 {
+            let prev = floki_core.time_at(floki_core.FrameIndex { value: local - period }, .Fps60)?
+            let prev_time = floki_core.TimeNs { value: shot.start_ns + prev.value }
+            previous_poses.push(performance(actor, prev_time, shot)?)
+        }
+    }
+    let exposure = floki_cinema.Exposure { state, cameras, actors, contacts: [] }
+    RenderRequest {
+        renderer: .Npr, device, output, style: world.style, exposure, geometry,
+        room: room.to_owned(), cast: shot.actors.clone(), previous_poses,
+    }
+}
+
+/// Per-instance arrays share one index. World velocity is in metres per
+/// second and is projected into the chosen lens only when packing a frame.
+pub struct Scene {
+    pub instances: Vec<floki_core.InstanceRecord> = []
+    pub surfaces: Vec<floki_gpu.Surface> = []
+    pub velocities: Vec<floki_math.Vec3> = []
+    pub bounds: Vec<floki_math.Aabb> = []
+    pub shadow_casters: Vec<u64> = []
+    pub lights: Vec<floki_gpu.GpuLightRecord> = []
+}
+
+/// The immutable draw list and camera payload are the only inputs consumed by
+/// either path. Only the host can supply a live, linear device session.
+pub struct NprRenderer {
+    pub device: floki_gpu.Backend
+    pub packet: floki_core.FramePacket
+    pub params: floki_gpu.SceneParams
+    pub scene: Scene
+}
+
+/// RGBA8, top-left, tightly packed with no row padding.
+pub struct ReferenceFrame {
+    pub output: floki_core.Extent
+    pub rgba: Vec<u8>
+    pub ink_pixels: u64
+    pub shadow_pixels: u64
+    pub smear_pixels: u64
+    pub defocus_pixels: u64
+    pub tile_count: u64
+}
+
+pub fn ReferenceFrame.digest(image: ReferenceFrame) -> [u8; 32] {
+    std.crypto.sha256(image.rgba.view_of())
+}
+
+priv fn finite(v: floki_math.Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+priv fn positive(v: floki_math.Vec3) -> bool {
+    finite(v) && v.x > 0.0 && v.y > 0.0 && v.z > 0.0
+}
+
+priv fn unit(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+priv fn v3(x: f64, y: f64, z: f64) -> floki_math.Vec3 { floki_math.vec3(x, y, z) }
+
+priv fn rgb(c: floki_core.LinearRgb) -> floki_math.Vec3 {
+    v3(c.r.to_f64(), c.g.to_f64(), c.b.to_f64())
+}
+
+priv fn linear(c: floki_math.Vec3) -> floki_core.LinearRgb {
+    floki_core.LinearRgb { r: c.x.to_f32(), g: c.y.to_f32(), b: c.z.to_f32() }
+}
+
+priv fn pigment(style: floki_core.StylePreset, warmth: f64, value: f64) -> floki_core.LinearRgb {
+    let ink = v3(style.ink.r.to_f64(), style.ink.g.to_f64(), style.ink.b.to_f64())
+    linear(ink.lerp(rgb(style.cool).lerp(rgb(style.warm), unit(warmth)), unit(value)))
+}
+
+priv fn product(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    v3(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+priv fn identity() -> floki_math.Quat { floki_math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+priv fn compose(a: floki_math.Quat, b: floki_math.Quat) -> floki_math.Quat {
+    let u = v3(a.x, a.y, a.z)
+    let v = v3(b.x, b.y, b.z)
+    let q = u.cross(v).add(u.scale(b.w)).add(v.scale(a.w))
+    floki_math.Quat { x: q.x, y: q.y, z: q.z, w: a.w * b.w - u.dot(v) }
+}
+
+priv fn angles(degrees: floki_math.Vec3) -> floki_math.Quat fails { floki_core.FlokiError } {
+    if !finite(degrees) { fail .Invalid { field: "rotation" } }
+    let r = degrees.scale(std.f64.PI / 180.0)
+    let x = floki_math.axis_angle(v3(1.0, 0.0, 0.0), r.x)?
+    let y = floki_math.axis_angle(v3(0.0, 1.0, 0.0), r.y)?
+    let z = floki_math.axis_angle(v3(0.0, 0.0, 1.0), r.z)?
+    compose(y, compose(x, z))
+}
+
+priv fn aim_y(direction: floki_math.Vec3) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let d = direction.normalized()?
+    if d.y < -0.999999999 { return floki_math.Quat { x: 1.0, y: 0.0, z: 0.0, w: 0.0 } }
+    let n = std.f64.sqrt(2.0 * (1.0 + d.y))
+    floki_math.Quat { x: d.z / n, y: 0.0, z: -d.x / n, w: n * 0.5 }
+}
+
+priv fn axes(q: floki_math.Quat, half: floki_math.Vec3) -> floki_math.Vec3 {
+    let a = q.rotate(v3(half.x, 0.0, 0.0))
+    let b = q.rotate(v3(0.0, half.y, 0.0))
+    let c = q.rotate(v3(0.0, 0.0, half.z))
+    v3(std.f64.abs(a.x) + std.f64.abs(b.x) + std.f64.abs(c.x),
+        std.f64.abs(a.y) + std.f64.abs(b.y) + std.f64.abs(c.y),
+        std.f64.abs(a.z) + std.f64.abs(b.z) + std.f64.abs(c.z))
+}
+
+/// Full local dimensions. Mesh axes and material IDs belong to floki_gpu.
+priv struct Finish {
+    priv color: floki_core.LinearRgb
+    priv material: u32
+    priv wear: f64 = 0.0
+    priv grime: f64 = 0.0
+    priv stain: f64 = 0.0
+    priv ink: f64 = 1.0
+    priv alpha: f64 = 1.0
+    priv softness: f64 = 0.0
+    priv taper: f64 = 0.0
+    priv fold: f64 = 0.0
+    priv casts: bool = true
+    priv glass: bool = false
+}
+
+priv struct Solid {
+    priv center: floki_math.Vec3
+    priv size: floki_math.Vec3
+    priv rotation: floki_math.Quat
+    priv finish: Finish
+}
+
+priv fn valid_unit(x: f64) -> bool { x >= 0.0 && x <= 1.0 }
+
+priv fn emit(mut scene: Scene, mesh: u32, part: Solid, velocity: floki_math.Vec3) -> () fails { floki_core.FlokiError } {
+    let q = part.rotation
+    let d = part.size
+    let c = part.center
+    let f: view Finish = part.finish
+    let norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if !finite(c) || !positive(d) || !finite(velocity) || !finite(rgb(f.color)) ||
+        !(std.f64.abs(norm - 1.0) < 0.0001) || !valid_unit(f.alpha) ||
+        !valid_unit(f.wear) || !valid_unit(f.grime) || !valid_unit(f.stain) || !(f.ink >= 0.0) ||
+        !std.f32.is_finite(f.ink.to_f32()) || !std.f32.is_finite(f.softness.to_f32()) || f.softness < 0.0 ||
+        !std.f32.is_finite(f.fold.to_f32()) || !std.f32.is_finite(f.taper.to_f32()) {
+        fail .Invalid { field: "instance" }
+    }
+    let i = scene.instances.len()
+    if i >= 32768 { fail .OutOfRange }
+    let flags: u32 = if f.casts { 0 } else { floki_gpu.FLAG_NO_SHADOW }
+    if f.material == floki_gpu.EMISSIVE { flags |= floki_gpu.FLAG_EMISSIVE }
+    if f.glass { flags |= floki_gpu.FLAG_GLASS }
+    let record = floki_core.InstanceRecord {
+        mesh_id: mesh, material_id: f.material, object_id: (i + 1).to_u32(), flags,
+        tx: c.x.to_f32(), ty: c.y.to_f32(), tz: c.z.to_f32(), scale: 1.0,
+    }
+    let s = floki_gpu.surface(d.x.to_f32(), d.y.to_f32(), d.z.to_f32(), f.color)
+    s.qx = q.x.to_f32()
+    s.qy = q.y.to_f32()
+    s.qz = q.z.to_f32()
+    s.qw = q.w.to_f32()
+    s.wear = f.wear.to_f32()
+    s.grime = f.grime.to_f32()
+    s.stain = f.stain.to_f32()
+    s.ink = f.ink.to_f32()
+    s.alpha = f.alpha.to_f32()
+    s.sdf_softness = f.softness.to_f32()
+    s.sdf_taper = f.taper.to_f32()
+    s.sdf_fold = f.fold.to_f32()
+    let minor = std.f64.min(std.f64.min(d.x, d.y), d.z)
+    if mesh == floki_gpu.BOX { s.rounding = std.f64.min(0.012, minor * 0.09).to_f32() }
+
+    // Bounds are conservative even after rounding the transform to the GPU layout.
+    let center = v3(record.tx.to_f64(), record.ty.to_f64(), record.tz.to_f64())
+    let half = v3(s.size_x.to_f64(), s.size_y.to_f64(), s.size_z.to_f64()).scale(0.5)
+    let rot = floki_math.Quat { x: s.qx.to_f64(), y: s.qy.to_f64(), z: s.qz.to_f64(), w: s.qw.to_f64() }
+    let extent = axes(rot, half)
+    let bounds = floki_math.Aabb { min: center.sub(extent), max: center.add(extent) }
+    if !positive(half) || !finite(center) || !positive(bounds.max.sub(bounds.min)) {
+        fail .Invalid { field: "instance.bounds" }
+    }
+    scene.instances.push(record)
+    scene.surfaces.push(s)
+    scene.velocities.push(velocity)
+    scene.bounds.push(bounds)
+    if f.casts { scene.shadow_casters.push(i) }
+}
+
+priv fn still(mut scene: Scene, mesh: u32, part: Solid) -> () fails { floki_core.FlokiError } {
+    emit(mut scene, mesh, part, v3(0.0, 0.0, 0.0))?
+}
+
+/// All fixture offsets and dimensions are fractions of the authored local box.
+/// Rotate the entire assembly, including its joints, handles and feet, as one.
+priv fn part(base: Solid, offset: floki_math.Vec3, size: floki_math.Vec3, tone: f64) -> Solid {
+    let finish = base.finish.clone()
+    finish.color = linear(rgb(finish.color).scale(tone))
+    Solid {
+        center: base.center.add(base.rotation.rotate(product(offset, base.size))),
+        size: product(size, base.size), rotation: base.rotation, finish,
+    }
+}
+
+priv fn board(mut scene: Scene, base: Solid, offset: floki_math.Vec3, size: floki_math.Vec3, tone: f64) -> () fails { floki_core.FlokiError } {
+    still(mut scene, floki_gpu.BOX, part(base, offset, size, tone))?
+}
+
+priv fn link(mut scene: Scene, a: floki_math.Vec3, b: floki_math.Vec3, width: f64, finish: Finish)
+    -> () fails { floki_core.FlokiError } {
+    let v = b.sub(a)
+    still(mut scene, floki_gpu.STROKE, Solid {
+        center: a.lerp(b, 0.5), size: v3(width, v.length() + width * 0.6, width),
+        rotation: aim_y(v)?, finish: finish.clone(),
+    })?
+}
+
+priv fn local_point(base: Solid, x: f64, y: f64, z: f64) -> floki_math.Vec3 {
+    base.center.add(base.rotation.rotate(product(v3(x, y, z), base.size)))
+}
+
+/// Align local Y to a tangent, then roll local Z towards the panel normal.
+priv fn pose_plane(tangent: floki_math.Vec3, normal: floki_math.Vec3) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let y = tangent.normalized()?
+    let up = aim_y(y)?
+    let front = up.rotate(v3(0.0, 0.0, 1.0))
+    let roll = std.f64.atan2(y.dot(front.cross(normal)), front.dot(normal))
+    compose(floki_math.axis_angle(y, roll)?, up)
+}
+
+// Shared camera, bounds and distance math for the deterministic proof path.
+priv struct Frustum {
+    priv eye: floki_math.Vec3
+    priv forward: floki_math.Vec3
+    priv right: floki_math.Vec3
+    priv up: floki_math.Vec3
+    priv principal: floki_math.Vec2
+    priv near: f64
+    priv far: f64
+}
+
+/// Invert perspective from the *packed* rows. Projecting the lens axes
+/// perpendicular to row 3 preserves roll and the off-axis principal point.
+priv fn frustum(s: floki_gpu.SceneParams) -> Frustum fails { floki_core.FlokiError } {
+    let eye = v3(s.eye_x.to_f64(), s.eye_y.to_f64(), s.eye_z.to_f64())
+    let axis = v3(s.m30.to_f64(), s.m31.to_f64(), s.m32.to_f64())
+    let f = axis.normalized()?
+    let x = v3(s.m00.to_f64(), s.m01.to_f64(), s.m02.to_f64())
+    let y = v3(s.m10.to_f64(), s.m11.to_f64(), s.m12.to_f64())
+    let z = v3(s.m20.to_f64(), s.m21.to_f64(), s.m22.to_f64())
+    let right = x.sub(f.scale(x.dot(f)))
+    let up = y.sub(f.scale(y.dot(f)))
+    let range = -(z.dot(eye) + s.m23.to_f64())
+    let scale = z.dot(f)
+    // Both camera rows intersect the optical centre. This also catches
+    // pairing a projection with the camera position from a different shot.
+    let tolerance = 1e-5 * (1.0 + eye.length())
+    if !(right.dot(right) > 1e-12 && up.dot(up) > 1e-12 && range > 0.0 && scale > 1.0) ||
+        !(std.f64.abs(x.dot(eye) + s.m03.to_f64()) <= tolerance * x.length()) ||
+        !(std.f64.abs(y.dot(eye) + s.m13.to_f64()) <= tolerance * y.length()) ||
+        !(std.f64.abs(axis.dot(eye) + s.m33.to_f64()) <= tolerance) ||
+        std.f64.abs(axis.dot(axis) - 1.0) > 1e-5 || z.sub(f.scale(scale)).length() > 1e-5 ||
+        std.f64.abs(right.dot(up)) > 1e-5 * right.length() * up.length() {
+        fail .Invalid { field: "camera.frustum" }
+    }
+    Frustum {
+        eye, forward: f, right: right.scale(1.0 / right.dot(right)), up: up.scale(1.0 / up.dot(up)),
+        principal: floki_math.Vec2 { x: x.dot(f), y: y.dot(f) }, near: range / scale, far: range / (scale - 1.0),
+    }
+}
+
+priv struct Beam {
+    priv origin: floki_math.Vec3
+    priv dir: floki_math.Vec3
+    priv inv: floki_math.Vec3
+}
+
+priv fn reciprocal(d: f64) -> f64 {
+    if std.f64.abs(d) > 1e-14 { return 1.0 / d }
+    if d < 0.0 { -1e14 } else { 1e14 }
+}
+
+priv fn beam(p: floki_math.Vec3, d: floki_math.Vec3) -> Beam {
+    Beam { origin: p, dir: d, inv: v3(reciprocal(d.x), reciprocal(d.y), reciprocal(d.z)) }
+}
+
+priv fn primary(f: Frustum, u: f64, v: f64) -> (Beam, f64) {
+    let ray = f.forward.add(f.right.scale(2.0 * u - 1.0 - f.principal.x)).add(f.up.scale(1.0 - 2.0 * v - f.principal.y))
+    let norm = ray.length()
+    (beam(f.eye.add(ray.scale(f.near)), ray.scale(1.0 / norm)), (f.far - f.near) * norm)
+}
+
+priv fn lower(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    v3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z))
+}
+
+priv fn upper(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    v3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z))
+}
+
+priv fn least(v: floki_math.Vec3) -> f64 { std.f64.min(v.x, std.f64.min(v.y, v.z)) }
+priv fn greatest(v: floki_math.Vec3) -> f64 { std.f64.max(v.x, std.f64.max(v.y, v.z)) }
+
+priv fn interval(r: Beam, lo: floki_math.Vec3, hi: floki_math.Vec3) -> (f64, f64) {
+    let a = product(lo.sub(r.origin), r.inv)
+    let b = product(hi.sub(r.origin), r.inv)
+    (greatest(lower(a, b)), least(upper(a, b)))
+}
+
+@derive(Copy)
+priv struct Node {
+    priv bounds: floki_math.Aabb
+    priv skip: u64
+    priv index: u64
+}
+
+priv const MISS: u64 = std.u64.MAX
+
+/// Depth-first layout with a skip pointer for each subtree. The stable
+/// secondary key also fixes the result for nearly co-planar geometry.
+priv fn subtree(mut tree: Vec<Node>, move leaves: Vec<Node>) {
+    if leaves.is_empty() { return }
+    let at = tree.len()
+    if leaves.len() == 1 {
+        tree.push(Node { skip: at + 1, ..leaves[0] })
+        return
+    }
+    let box = leaves[0].bounds
+    for node in leaves {
+        box.min = lower(box.min, node.bounds.min)
+        box.max = upper(box.max, node.bounds.max)
+    }
+    let span = box.max.sub(box.min)
+    let axis = if span.x >= span.y && span.x >= span.z { v3(1.0, 0.0, 0.0) }
+        else if span.y >= span.z { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+    leaves.sort_by { a, b =>
+        let l = axis.dot(a.bounds.min.add(a.bounds.max))
+        let r = axis.dot(b.bounds.min.add(b.bounds.max))
+        if l < r { .Less } else if l > r { .Greater } else { a.index.cmp(b.index) }
+    }
+    tree.push(Node { bounds: box, index: MISS, skip: at + 2 * leaves.len() - 1 })
+    let mid = leaves.len() / 2
+    let left = leaves.slice(0, mid)
+    let right = leaves.slice(mid, leaves.len())
+    subtree(mut tree, move left)
+    subtree(mut tree, move right)
+}
+
+priv struct Shape {
+    priv center: floki_math.Vec3
+    priv inverse: floki_math.Quat
+    priv half: floki_math.Vec3
+    priv mesh: u32
+    priv bevel: f64
+    priv taper: f64
+    priv fold: f64
+    priv opacity: f64
+    priv softness: f64
+    priv normal_offset: floki_math.Vec3
+    priv casts: bool
+    priv glass: bool
+    priv seed: u32
+}
+
+priv struct Acceleration {
+    priv tree: Vec<Node>
+    priv shapes: Vec<Shape>
+    priv vulkan: bool
+    priv seconds: f32 = 0.0
+}
+
+priv fn accelerate(scene: Scene, vulkan: bool) -> Acceleration {
+    let count = scene.instances.len()
+    let leaves = Vec.with_capacity<Node>(count)
+    let shapes = Vec.with_capacity<Shape>(count)
+    for i in 0..count {
+        let o = scene.instances[i]
+        let s = scene.surfaces[i]
+        let inv = floki_math.Quat { x: -s.qx.to_f64(), y: -s.qy.to_f64(), z: -s.qz.to_f64(), w: s.qw.to_f64() }
+        shapes.push(Shape {
+            center: v3(o.tx.to_f64(), o.ty.to_f64(), o.tz.to_f64()), inverse: inv,
+            half: v3(s.size_x.to_f64(), s.size_y.to_f64(), s.size_z.to_f64()).scale(0.5 * o.scale.to_f64()),
+            mesh: o.mesh_id, bevel: s.rounding.to_f64() * (if vulkan { 1.0 } else { o.scale.to_f64() }) +
+                (if vulkan { s.sdf_softness.to_f64() } else { 0.0 }),
+            normal_offset: v3(s.normal_x.to_f64(), s.normal_y.to_f64(), s.normal_z.to_f64()),
+            taper: s.sdf_taper.to_f64(), fold: s.sdf_fold.to_f64(), opacity: s.alpha.to_f64(), softness: s.sdf_softness.to_f64(),
+            casts: (o.flags & (floki_gpu.FLAG_NO_SHADOW | floki_gpu.FLAG_EMISSIVE)) == 0 && o.material_id != floki_gpu.EMISSIVE,
+            glass: (o.flags & floki_gpu.FLAG_GLASS) != 0, seed: o.object_id,
+        })
+        if s.alpha > 0.0 { leaves.push(Node { bounds: scene.bounds[i], skip: 0, index: i }) }
+    }
+    let tree = Vec.with_capacity<Node>(2 * count)
+    subtree(mut tree, move leaves)
+    Acceleration { tree, shapes, vulkan }
+}
+
+priv fn frac(x: f64) -> f64 { x - x.floor() }
+priv fn smooth(a: f64, b: f64, x: f64) -> f64 { floki_math.ease(.Hermite, (x - a) / (b - a)) }
+
+priv fn distance_box(p: floki_math.Vec3, e: floki_math.Vec3, radius: f64) -> f64 {
+    let q = v3(std.f64.abs(p.x) - e.x + radius, std.f64.abs(p.y) - e.y + radius, std.f64.abs(p.z) - e.z + radius)
+    upper(q, v3(0.0, 0.0, 0.0)).length() + std.f64.min(0.0, greatest(q)) - radius
+}
+
+/// Signed distance in local metres. The Slang mesh path has two equators
+/// at half height for capsules. D3D12 uses a tapered swept radius instead.
+priv fn field(shape: Shape, point: floki_math.Vec3, vk: bool) -> f64 {
+    let e = shape.half
+    let m = shape.mesh
+    let p = point
+    let radius = least(e)
+    let bevel = std.f64.min(shape.bevel, radius * (if vk { 0.98 } else { 0.99 }))
+    let h = std.f64.clamp(p.y / e.y, -1.0, 1.0)
+    if m == floki_gpu.CYLINDER || (m == floki_gpu.DECAL && !vk) {
+        let x = p.x / e.x
+        let z = p.z / e.z
+        let side = (std.f64.sqrt(x * x + z * z) - 1.0) * std.f64.min(e.x, e.z) + bevel
+        let cap = std.f64.abs(p.y) - e.y + bevel
+        let outside = v3(std.f64.max(0.0, side), std.f64.max(0.0, cap), 0.0)
+        return outside.length() + std.f64.min(0.0, std.f64.max(side, cap)) - bevel
+    }
+    if m == floki_gpu.SPHERE || m == floki_gpu.HEAD || m == floki_gpu.PARTICLE {
+        let v = v3(p.x / e.x, p.y / e.y, p.z / e.z)
+        if m == floki_gpu.HEAD && !vk {
+            v.x /= 1.0 - 0.21 * smooth(0.08, 0.93, -h)
+            v.z += 0.065 * std.f64.max(-h, 0.0)
+        }
+        return (v.length() - 1.0) * radius
+    }
+    if m == floki_gpu.CAPSULE || m == floki_gpu.LIMB || m == floki_gpu.STROKE {
+        if vk {
+            let v = v3(p.x / e.x, p.y / e.y, p.z / e.z)
+            v.y = 2.0 * (v.y - std.f64.clamp(v.y, -0.5, 0.5))
+            return (v.length() - 1.0) * std.f64.min(e.x, e.z)
+        }
+        p.y -= std.f64.clamp(p.y, radius - e.y, e.y - radius)
+        let shrink = if m == floki_gpu.LIMB { 0.22 } else if m == floki_gpu.STROKE { 0.42 } else { 0.0 }
+        let sign = if shape.taper < 0.0 { -1.0 } else { 1.0 }
+        let ratio = unit((shrink + std.f64.abs(shape.taper)) * (0.5 - 0.5 * h * sign))
+        return p.length() - radius * (1.0 - ratio)
+    }
+    if m == floki_gpu.CLOTH && !vk {
+        let folds = 0.36 + 0.36 * unit(std.f64.abs(shape.fold))
+        let pleat = std.f64.sin(p.x / e.x * 11.0 + 1.6 * h + std.f64.sin(5.0 * h) * 0.3)
+        p.z -= pleat * folds * e.z
+        e.z *= 1.0 - folds
+        bevel = std.f64.min(bevel, e.z * 0.95)
+    }
+    distance_box(p, e, bevel)
+}
+
+priv fn normalized(v: floki_math.Vec3) -> floki_math.Vec3 {
+    v.scale(1.0 / std.f64.sqrt(std.f64.max(1e-16, v.dot(v))))
+}
+
+priv fn local_normal(s: Shape, p: floki_math.Vec3, vk: bool) -> floki_math.Vec3 {
+    let e = std.f64.min(0.001, least(s.half) * (if vk { 0.04 } else { 0.1 }))
+    let x = v3(e, 0.0, 0.0)
+    let y = v3(0.0, e, 0.0)
+    let z = v3(0.0, 0.0, e)
+    let grad = v3(field(s, p.add(x), vk) - field(s, p.sub(x), vk),
+        field(s, p.add(y), vk) - field(s, p.sub(y), vk),
+        field(s, p.add(z), vk) - field(s, p.sub(z), vk))
+    let n = normalized(grad)
+    if vk {
+        if grad.dot(grad) <= 1e-18 { n = normalized(v3(p.x / s.half.x, p.y / s.half.y, p.z / s.half.z)) }
+        n.y += s.taper * std.f64.sqrt(n.x * n.x + n.z * n.z)
+        n.x += s.fold * std.f64.sin(p.x * 36.0 + p.y * 7.0)
+    }
+    normalized(n.add(s.normal_offset))
+}
+
+priv fn to_world(s: Shape, n: floki_math.Vec3) -> floki_math.Vec3 {
+    let q = s.inverse
+    floki_math.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }.rotate(n)
+}
+
+/// A Slang unit sphere has 48 meridians and 24 latitude intervals.
+/// Its ring strips are convex, with each pair of triangles coplanar.
+/// Clip against the supporting plane of the current angular sector until
+/// the intersection lies inside every strip. No triangle buffer is needed.
+priv fn mesh_plane(p: floki_math.Vec3, m: u32) -> (floki_math.Vec3, f64) {
+    let arc = std.f64.PI / 24.0
+    let edge = std.f64.cos(arc * 0.5)
+    let az = (std.f64.floor(std.f64.atan2(p.z, p.x) / arc) + 0.5) * arc
+    let radial = v3(std.f64.cos(az), 0.0, std.f64.sin(az)).scale(1.0 / edge)
+    let belt = m == floki_gpu.CAPSULE || m == floki_gpu.LIMB || m == floki_gpu.STROKE
+    if m == floki_gpu.CYLINDER || (belt && std.f64.abs(p.y) <= 0.5) { return (radial, 1.0) }
+    let y = if belt { 2.0 * p.y - std.f64.signum(p.y) } else { p.y }
+    let angle = std.f64.atan2(y, std.f64.max(0.0, radial.dot(p)))
+    let lat = std.f64.clamp(std.f64.floor(angle / arc) + 0.5, -11.5, 11.5) * arc
+    let n = radial.scale(std.f64.cos(lat))
+    n.y = std.f64.sin(lat)
+    if belt { return (v3(n.x, 2.0 * n.y, n.z), edge + std.f64.abs(n.y)) }
+    (n, edge)
+}
+
+priv fn poly_hit(s: Shape, local: Beam, lo: f64, hi: f64, limit: f64) -> f64 {
+    let m = s.mesh
+    if m == floki_gpu.BOX || m == floki_gpu.CLOTH || m == floki_gpu.PLANE || m == floki_gpu.DECAL {
+        let t = if lo >= 0.0001 { lo } else { hi }
+        return if t >= 0.0001 { std.f64.min(limit, t) } else { limit }
+    }
+    let scale = v3(1.0 / s.half.x, 1.0 / s.half.y, 1.0 / s.half.z)
+    let o = product(local.origin, scale)
+    let d = product(local.dir, scale)
+    for side in 0..2 {
+        let t = if side == 0 { lo } else { hi }
+        for _ in 0..32 {
+            let p = o.add(d.scale(t))
+            let (n, dist) = mesh_plane(p, m)
+            let gap = n.dot(p) - dist
+            if gap <= 1e-8 {
+                if t >= 0.0001 { return std.f64.min(t, limit) }
+                break
+            }
+            let rate = n.dot(d)
+            if (side == 0 && rate >= 0.0) || (side == 1 && rate <= 0.0) { return limit }
+            t -= gap / rate
+            if t > hi || t < lo { return limit }
+        }
+    }
+    limit
+}
+
+priv fn intersect(s: Shape, r: Beam, limit: f64, vk: bool) -> f64 {
+    let local = beam(s.inverse.rotate(r.origin.sub(s.center)), s.inverse.rotate(r.dir))
+    let (near, far) = interval(local, s.half.scale(-1.0), s.half)
+    let t = std.f64.max(near, 0.0)
+    let end = std.f64.min(far, limit)
+    if t > end { return limit }
+    if vk { return poly_hit(s, local, near, far, limit) }
+    if (s.mesh == floki_gpu.BOX || s.mesh == floki_gpu.PLANE) && s.bevel == 0.0 {
+        return if near >= 0.0 { t } else { end }
+    }
+    let eps = std.f64.min(0.00045, least(s.half) * 0.006)
+    let step = if s.mesh == floki_gpu.CLOTH { 0.64 } else { 0.92 }
+    for _ in 0..56 {
+        if t > end + eps { break }
+        let d = std.f64.abs(field(s, local.origin.add(local.dir.scale(t)), false))
+        if d <= eps { return std.f64.min(t, limit) }
+        t += d * step
+    }
+    limit
+}
+
+priv fn mix_bits(value: u32) -> u32 {
+    let v = (value ^ (value >> 16)).wrapping_mul(0x7feb352d)
+    v = (v ^ (v >> 15)).wrapping_mul(0x846ca68b)
+    v ^ (v >> 16)
+}
+
+priv fn random(seed: u32) -> f64 { (mix_bits(seed) >> 8).to_f64() / 16777216.0 }
+
+@derive(Copy)
+priv struct Hit {
+    priv index: u64
+    priv t: f64
+    priv glass: u64 = MISS
+}
+
+priv fn trace(acc: Acceleration, r: Beam, limit: f64, ignore: u64, secondary: bool, seed: u32) -> Hit {
+    let hit = Hit { index: MISS, t: limit }
+    let pane = limit
+    let j: u64 = 0
+    while j < acc.tree.len() {
+        let node = acc.tree[j]
+        let (near, far) = interval(r, node.bounds.min, node.bounds.max)
+        if far < std.f64.max(0.0, near) || near > hit.t {
+            j = node.skip
+            continue
+        }
+        j += 1
+        let i = node.index
+        if i == MISS || i == ignore { continue }
+        let s: view Shape = acc.shapes[i]
+        if secondary && !s.casts { continue }
+        if s.glass && acc.vulkan && !secondary {
+            let t = intersect(s, r, hit.t, true)
+            if t < hit.t && (t < pane || (t == pane && i < hit.glass)) {
+                pane = t
+                hit.glass = i
+            }
+            continue
+        }
+        let particle = !acc.vulkan && s.mesh == floki_gpu.PARTICLE
+        if particle && s.opacity <= 0.5 / 255.0 { continue }
+        if (acc.vulkan || (particle && !secondary)) && s.opacity < 1.0 && random(seed ^ s.seed) >= s.opacity { continue }
+        let t = intersect(s, r, hit.t, acc.vulkan)
+        if t < hit.t {
+            if particle && !secondary {
+                let p = s.inverse.rotate(r.origin.add(r.dir.scale(t)).sub(s.center))
+                let facing = -to_world(s, local_normal(s, p, false)).dot(r.dir)
+                let phase = (acc.seconds * 4.0 + s.seed.to_f32()).to_f64()
+                let alpha = s.opacity * (0.78 + 0.22 * std.f64.sin(phase)) * unit(facing * 1.5)
+                if s.softness > 0.0 { alpha *= smooth(0.0, s.softness, std.f64.abs(facing)) }
+                if random(seed ^ s.seed) >= alpha { continue }
+            }
+            hit.index = i
+            hit.t = t
+            if acc.vulkan && secondary { break }
+        }
+    }
+    if pane >= hit.t { hit.glass = MISS }
+    hit
 }
