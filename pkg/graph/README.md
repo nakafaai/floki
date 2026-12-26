@@ -9,3 +9,9 @@ Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into a
 `GraphId.from_stable` and `GraphId.stable` preserve both 64-bit words across the graph boundary. A [geometry binding](binding.blood) carries the provider ID, mesh ID, bounds and content digest. Use the digest when checking an exact revision. Vertex and GPU buffer indices can change when a mesh is rebuilt.
 
 Run `blood test pkg/graph/mesh_tests.blood` for geometry validation, material transfer, placement and cut volume.
+
+## Refine and replay edits
+
+[`MeshEdit`](edge_edit.blood) applies an edge split, join, local planar bevel, [subdivision](subdivision.blood) or [sculpt stroke](sculpt.blood). Use the same operation ID when replaying the same edit. Preserve per-corner attributes at UV seams. A stroke addresses the expected topology and carries a mask. Applying it after a connectivity change fails.
+
+Run `blood test pkg/graph/edge_edit_tests.blood pkg/graph/refinement_tests.blood` for round trips, crease rules, local identity and stale stroke rejection.
