@@ -19,3 +19,7 @@ Use `StableId.named` with an immutable kind, scope and key. For a fracture, deri
 [Snapshots](identity.blood) sort entries by stable ID and retain a cursor for simultaneous events. A stale base, missing subject, duplicate creation or out-of-order key rejects the complete batch. Use `IdentitySnapshot.decode` and replay the recorded suffix for an exact resume. Editorial `restore` produces a new revision to invalidate prior handles.
 
 The [binary codec](identity_codec.blood) validates version, order, record sizes, canonical timing and the trailing digest. The digest detects inconsistent content. It does not identify the writer. Each domain owns validation of its payload schema and the bytes needed for replay.
+
+## Calibration colors
+
+The original [calibration chart](calibration.blood) supplies eleven achromatic steps from code value 16 to 240 and thirteen labeled color samples. `calibration_srgb` returns packed 8-bit RGB. Use the existing sRGB decoder when shading. The lamp, color filters and signal colors retain distinct channel ordering for material tests. The chart is a deterministic engine fixture and has no physical display calibration claim.
