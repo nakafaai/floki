@@ -62,58 +62,119 @@ struct Hit {
     float t;
     uint index;
     float3 local;
-    uint glass; // Nearest visible tint index + 1. Zero means no glass.
+    float4 veil; // Premultiplied pigment and remaining transmission.
 };
 
-// Glass modulates the surface behind it without taking its depth, normal or
-// outline. All other translucent meshes keep their seeded coverage decision.
-Hit trace(float3 origin, float3 direction, float farT, uint mask, uint seed) {
+bool luminous(InstanceRecord obj) {
+    return any(bool2((obj.flags & 1u) != 0u, obj.material_id == 6u));
+}
+
+float flicker(FramePacket f, uint id) {
+    // Eleven cycles per 2^34 ns, continuous across low-word wraps.
+    float clock = float(f.ns_high & 3u) + float(f.ns_low) / 4294967296.0;
+    return 0.78 + 0.22 * sin(TAU * (2.75 * clock + random01(id)));
+}
+
+// Object coordinates span [-0.5, 0.5]. Evaluate the projected ellipsoid
+// radius so even flattened fog banks feather smoothly at grazing angles.
+float coverage(uint mesh, float3 p, float3 d, float softness) {
+    if (mesh == 9u) return smoothstep(0.0, 0.65, 1.0 - dot(p.xz, p.xz));
+    if (any(uint3(mesh) == uint3(2, 5, 8))) {
+        float3 offset = p - d * dot(p, d);
+        return smoothstep(0.0, max(0.65, softness), 1.0 - dot(offset, offset));
+    }
+    // On a thin box the largest coordinate is the face itself.
+    float3 a = abs(p);
+    float edge = max(min(a.x, a.y), min(max(a.x, a.y), a.z));
+    return smoothstep(0.0, max(0.12, softness), 1.0 - edge);
+}
+
+// Keep the nearest intersection per instance, including when a back face
+// arrives first. All glass shares one key so only the closest pane tints.
+Hit trace(float3 origin, float3 direction, float farT, FramePacket f) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.0001;
     ray.TMax = max(ray.TMin, farT);
     RayQuery<RAY_FLAG_NONE> query;
-    uint flags = mask == PRIMARY ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
-    Hit h = {0.0, 0u, float3(0.0), 0u};
-    float glassT = ray.TMax;
-    query.TraceRayInline(world, flags, mask, ray);
+    static const uint capacity = 16u;
+    float4 front[capacity] = {}; // distance, instance, opacity, key
+    uint count = 0;
+    query.TraceRayInline(world, RAY_FLAG_NONE, PRIMARY, ray);
     while (query.Proceed()) {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint i = query.CandidateInstanceID();
-            if (mask == PRIMARY && (objects[i].flags & 4u) != 0u) {
-                float t = query.CandidateTriangleRayT();
-                if (t < glassT || (t == glassT && i + 1u < h.glass)) {
-                    glassT = t;
-                    h.glass = i + 1u;
-                }
-            } else if (random01(seed ^ objects[i].object_id) < surfaces[i].alpha) {
-                query.CommitNonOpaqueTriangleHit();
-            }
+        uint i = query.CandidateInstanceID();
+        InstanceRecord obj = objects[i];
+        Surface s = surfaces[i];
+        float t = query.CandidateTriangleRayT();
+        float3 d = query.CandidateObjectRayDirection();
+        float3 p = 2.0 * (query.CandidateObjectRayOrigin() + d * t);
+        bool glass = (obj.flags & 4u) != 0u;
+        float alpha = s.alpha * select(glass, 1.0, coverage(obj.mesh_id, p, normalize(d), s.sdf_softness));
+        if (alpha <= 0.0) continue;
+        float key = select(glass, -1.0, float(i));
+        uint j = 0;
+        while (j < count) {
+            if (front[j].w == key) break;
+            ++j;
         }
+        if (j < count) {
+            if (select(front[j].x == t, front[j].y <= float(i), front[j].x < t)) continue;
+        } else count = min(capacity, count + 1u);
+        while (j > 0) {
+            float4 prev = front[j - 1];
+            if (select(prev.x == t, prev.y < float(i), prev.x < t)) break;
+            if (j < capacity) front[j] = prev;
+            --j;
+        }
+        if (j < capacity) front[j] = float4(t, float(i), alpha, key);
     }
+    Hit h;
+    h.t = 0.0;
+    h.index = 0u;
+    h.local = float3(0.0);
+    h.veil = float4(0, 0, 0, 1);
     if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         h.t = query.CommittedRayT();
-        if (h.t <= glassT) h.glass = 0u;
         h.index = query.CommittedInstanceID();
         h.local = query.CommittedObjectRayOrigin() + query.CommittedObjectRayDirection() * h.t;
+    }
+    for (uint j = 0; j < count; ++j) {
+        float4 layer = front[j];
+        if (layer.x >= select(h.t > 0.0, h.t, farT)) break;
+        uint i = uint(layer.y);
+        Surface s = surfaces[i];
+        InstanceRecord obj = objects[i];
+        float3 dye = float3(s.r, s.g, s.b);
+        if (all(bool3(layer.w >= 0.0, obj.mesh_id == 8u, luminous(obj))))
+            dye *= 1.2 * flicker(f, obj.object_id);
+        h.veil.rgb += dye * (h.veil.a * layer.z);
+        h.veil.a *= 1.0 - layer.z;
     }
     return h;
 }
 
-float3 tintGlass(float3 rgb, uint glass) {
-    if (glass == 0u) return rgb;
-    Surface lens = surfaces[glass - 1u];
-    return lerp(rgb, float3(lens.r, lens.g, lens.b), lens.alpha);
+// Shadow and AO rays measure the nearest caster's opacity continuously.
+float obstruction(float3 origin, float3 direction, float farT) {
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.0001;
+    ray.TMax = max(ray.TMin, farT);
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(world, RAY_FLAG_NONE, SECONDARY, ray);
+    while (query.Proceed()) query.CommitNonOpaqueTriangleHit();
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return 0.0;
+    return surfaces[query.CommittedInstanceID()].alpha;
 }
 
 // Signed distance in local metres for bevels, creases and concentric pigment.
 float shapeDistance(float3 p, float3 halfSize, uint mesh, float bevel) {
     float r = min(bevel, min(halfSize.x, min(halfSize.y, halfSize.z)) * 0.98);
     float3 u = p / halfSize;
-    if (mesh == 2u || mesh == 5u || mesh == 8u)
+    if (any(uint3(mesh) == uint3(2, 5, 8)))
         return (length(u) - 1.0) * min(halfSize.x, min(halfSize.y, halfSize.z));
-    if (mesh == 3u || mesh == 4u || mesh == 10u) {
+    if (any(uint3(mesh) == uint3(3, 4, 10))) {
         u.y = (u.y - clamp(u.y, -0.5, 0.5)) * 2.0;
         return (length(u) - 1.0) * min(halfSize.x, halfSize.z);
     }
@@ -142,38 +203,38 @@ float3 surfaceNormal(Hit h, InstanceRecord obj, Surface s, float3 view) {
                 s.normal_y + s.sdf_taper * length(n.xz), s.normal_z);
     n = rotate(float4(s.qx, s.qy, s.qz, s.qw), n);
     n = dot(n, n) > 1e-10 ? normalize(n) : view;
-    return dot(n, view) < 0.0 ? -n : n;
+    return select(dot(n, view) < 0.0, -n, n);
 }
 
 float3 tangent(float3 n) {
-    return normalize(cross(abs(n.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0), n));
+    return normalize(cross(select(abs(n.y) < 0.9, float3(0, 1, 0), float3(1, 0, 0)), n));
 }
 
 // Cosine-weighted hemisphere, truncated in metres to preserve local contacts.
-uint ambientHits(float3 p, float3 n, float rotation, uint seed) {
+float ambientHits(float3 p, float3 n, float rotation) {
     float3 x = tangent(n), y = cross(n, x);
-    uint hits = 0;
+    float hits = 0.0;
     [loop] for (uint j = 0; j < 4; ++j) {
         float angle = rotation + float(j) * 2.399963;
         float r2 = (float(j) + 0.5) * 0.25;
         float3 d = sqrt(1.0 - r2) * n + sqrt(r2) * (cos(angle) * x + sin(angle) * y);
-        hits += trace(p, d, 0.72, SECONDARY, seed + j).t > 0.0 ? 1u : 0u;
+        hits += obstruction(p, d, 0.72);
     }
     return hits;
 }
 
-uint shadowHits(float3 p, float3 toLight, GpuLightRecord light, float rotation, uint seed) {
+float shadowHits(float3 p, float3 toLight, GpuLightRecord light, float rotation) {
     if (light.casts_shadow == 0u || dot(toLight, toLight) < 1e-8) return 0u;
     float3 z = normalize(toLight), x = tangent(z), y = cross(z, x);
-    uint hits = 0;
-    uint samples = light.softness > 0.0 ? 6u : 1u;
+    float hits = 0.0;
+    uint samples = select(light.softness > 0.0, 6u, 1u);
     [loop] for (uint j = 0; j < samples; ++j) {
         float angle = rotation + float(j) * 2.399963;
         float radius = length(toLight) * tan(min(light.softness, 1.4)) * sqrt((float(j) + 0.5) / 6.0);
         float3 d = toLight + radius * (cos(angle) * x + sin(angle) * y);
-        hits += trace(p, normalize(d), length(d) - 0.0002, SECONDARY, seed + j).t > 0.0 ? 1u : 0u;
+        hits += obstruction(p, normalize(d), length(d) - 0.0002);
     }
-    return samples == 1u ? hits * 6u : hits;
+    return select(samples == 1u, hits * 6.0, hits);
 }
 
 float3 pigment(float2 uv, InstanceRecord obj, Surface s, float brush, float3 paperColor) {
@@ -199,7 +260,7 @@ float celLight(float facing, float fade, float up, uint bands, float paint) {
     float feather = 0.06 + 0.12 / float(bands);
     float mid = smoothstep(0.18 - feather, 0.18 + feather, facing);
     float high = smoothstep(0.65 - feather, 0.65 + feather, facing);
-    float cel = bands == 2u ? smoothstep(0.31, 0.51, facing) : 0.44 * mid + 0.56 * high;
+    float cel = select(bands == 2u, smoothstep(0.31, 0.51, facing), 0.44 * mid + 0.56 * high);
     float cone = 0.16 + 0.84 * smoothstep(0.35, 0.93, up);
     return lerp(cel, facing, 0.12) * fade * lerp(1.0, cone, paint);
 }
@@ -219,7 +280,7 @@ float3 nightWash(float3 base, float3 cool, float chroma, float rim, float ao) {
     return (shade * value + base * (0.038 + 0.10 * rim)) * (ao * saturate(cool.r + cool.g + cool.b));
 }
 
-uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
+uint4 shade(uint2 xy, FramePacket f, SceneParams sc) {
     float2 uv = (float2(xy) + 0.5) / float2(f.width, f.height);
     float2 ndc = float2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
     float4 a = unproject(float4(ndc, 0, 1)), b = unproject(float4(ndc, 1, 1));
@@ -227,11 +288,11 @@ uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
     float3 range = b.xyz - b.w * origin;
     float3 ray = normalize(range);
     float farT = abs(b.w) > 1e-9 ? length(range) / abs(b.w) : 1e6;
-    Hit hit = trace(origin, ray, farT, PRIMARY, seed);
+    Hit hit = trace(origin, ray, farT, f);
     float3 cool = float3(sc.cool_r, sc.cool_g, sc.cool_b);
     if (hit.t <= 0.0) {
         float3 sky = cool * (0.12 + 0.08 * uv.y);
-        return uint4(asuint(1e8), 0u, packColor(tintGlass(sky, hit.glass)), 0u);
+        return uint4(asuint(1e8), 0u, packColor(hit.veil.rgb + hit.veil.a * sky), 0u);
     }
 
     InstanceRecord obj = objects[hit.index];
@@ -249,7 +310,7 @@ uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
     float3 warm = float3(sc.warm_r, sc.warm_g, sc.warm_b);
     float3 base = pigment(paper, obj, s, brush, 0.5 * (warm + cool));
     float rotation = TAU * random01(obj.object_id);
-    uint ao = ambientHits(p, n, rotation, seed);
+    float ao = ambientHits(p, n, rotation);
     float rim = pow(saturate(1.0 + dot(n, ray)), 2.0);
     float chroma = saturate(1.5 * (warm.r - warm.b));
     float3 lit = nightWash(base, cool, chroma, rim, 1.0 - 0.15 * float(ao));
@@ -264,8 +325,8 @@ uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
         float3 tint = lampDye(float3(light.r, light.g, light.b), chroma) * light.intensity;
         lit += base * tint * (0.18 * light.ambient * fade);
         if (fade * incidence <= 0.0) continue;
-        uint occluded = shadowHits(p, d, light, rotation, seed);
-        if (k == 0u) blocked = occluded;
+        float occluded = shadowHits(p, d, light, rotation);
+        if (k == 0u) blocked = uint(round(occluded));
         float visibility = 1.0 - sc.shadow * float(occluded) / 6.0;
         float paint = saturate(sc.gouache * 3.0);
         // Bounce light opens the shadow on skin and, more subtly, fabric.
@@ -273,16 +334,11 @@ uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
         float cel = celLight(incidence, fade, d.y / dist, sc.cel_bands, paint);
         lit += base * tint * (cel * visibility);
     }
-    bool emits = (obj.flags & 1u) != 0u || obj.material_id == 6u;
-    float3 rgb = (emits ? base * 1.2 : lit) * (1.0 + sc.gouache * (brush - 0.5) * 0.14);
-    if (emits && obj.mesh_id == 8u) {
-        // Eleven complete flicker cycles per 2^34 ns. Reduce the absolute
-        // clock before conversion to float to avoid jumps at low-word wraps.
-        float clock = float(f.ns_high & 3u) + float(f.ns_low) / 4294967296.0;
-        rgb *= 0.78 + 0.22 * sin(TAU * (2.75 * clock + random01(obj.object_id)));
-    }
-    uint detail = packColor(n * 0.5 + 0.5) | (blocked << 24) | (ao << 28);
-    return uint4(asuint(depth), detail, packColor(tintGlass(rgb, hit.glass)), hit.index + 1u);
+    bool emits = luminous(obj);
+    float3 rgb = select(emits, base * 1.2, lit) * (1.0 + sc.gouache * (brush - 0.5) * 0.14);
+    if (all(bool2(emits, obj.mesh_id == 8u))) rgb *= flicker(f, obj.object_id);
+    uint detail = packColor(n * 0.5 + 0.5) | (blocked << 24) | (uint(round(ao)) << 28);
+    return uint4(asuint(depth), detail, packColor(hit.veil.rgb + hit.veil.a * rgb), hit.index + 1u);
 }
 
 uint4 sampleLayer(int2 xy, FramePacket f) {
@@ -308,7 +364,7 @@ void trailInk(int2 xy, FramePacket f, uint4 layer) {
     [loop] for (int j = 1; j <= steps; ++j) {
         float u = float(j) / float(steps);
         int2 dst = xy - int2(round(v * (reach * u / speed)));
-        if (any(dst < 0) || any(dst >= int2(f.width, f.height))) continue;
+        if (any(uint2(dst) >= uint2(f.width, f.height))) continue;
         uint alpha = uint(round(31.0 * saturate(s.ink * speed / 12.0) * (1.0 - u * 0.89)));
         if (alpha == 0u) continue;
         InterlockedMax(pixels[uint(dst.y) * f.width + uint(dst.x)], key | (alpha << 15) | (layer.w - 1u));
@@ -351,7 +407,7 @@ uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
             bool joined = false;
             if (inkGroup != 0u && neighbor.w != 0u && relative < 0.035)
                 joined = (objects[neighbor.w - 1u].flags >> 8u) == inkGroup;
-            contour = joined ? contour * 0.18 : 1.0;
+            contour = select(joined, contour * 0.18, 1.0);
             if (neighbor.w != 0u && surfaces[neighbor.w - 1u].ink <= 0.0) contour = 0.0;
         } else {
             contour *= 0.64 / sqrt(float(radius));
@@ -378,7 +434,7 @@ uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
         }
     }
     uint strokeKey = pixels[uint(xy.y) * f.width + uint(xy.x)];
-    if (width > 0.0 && (strokeKey >> 20) > depthKey(depth) && (strokeKey & 32767u) + 1u != center.w) {
+    if (all(bool3(width > 0.0, (strokeKey >> 20) > depthKey(depth), (strokeKey & 32767u) + 1u != center.w))) {
         float alpha = float((strokeKey >> 15) & 31u) / 31.0;
         c = lerp(c, ink, alpha * sc.ink_a * (0.32 + 0.31 * wobble));
     }
@@ -391,12 +447,12 @@ uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     FramePacket f = frames[0];
-    if (id.x >= f.width || id.y >= f.height || f.version != 1u) return;
+    if (any(id.xy >= uint2(f.width, f.height)) || f.version != 1u) return;
     uint index = id.y * f.width + id.x;
     uint seed = mixBits(index ^ f.seed_low) ^ f.seed_high;
     SceneParams sc = scenes[0];
     if (dispatch.phase == 0u) {
-        uint4 layer = shade(id.xy, f, sc, seed);
+        uint4 layer = shade(id.xy, f, sc);
         layers[index] = layer;
         trailInk(int2(id.xy), f, layer);
     } else {

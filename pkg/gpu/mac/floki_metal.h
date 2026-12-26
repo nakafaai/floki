@@ -57,6 +57,8 @@ static_assert(sizeof(Surface) == 96 && offsetof(Surface, alpha) == 80);
 static_assert(sizeof(GpuLightRecord) == 48 && offsetof(GpuLightRecord, casts_shadow) == 32);
 static_assert(sizeof(Globals) == 672 && offsetof(Globals, lights) == 288);
 static_assert(sizeof(Node) == 32 && sizeof(Object) == 128);
+// Both embedded shader targets read the tint and alpha directly from Item.
+static_assert(offsetof(Object, paint.rgb) == 64 && offsetof(Object, paint.alpha) == 112);
 
 uint64_t floki_gpu_create(uint32_t, uint32_t, uint32_t);
 int32_t floki_gpu_submit(uint64_t, const FramePacket *, const InstanceRecord *, size_t);
