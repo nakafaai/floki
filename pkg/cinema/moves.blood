@@ -1,0 +1,312 @@
+namespace floki_cinema
+
+@derive(Copy, Eq)
+pub enum MoveKind { Hold, WhipPan, PendulumOner, TrackingOner, PushIn, PullOut, RackFocus, Pan, Arc }
+
+@derive(Copy, Eq)
+pub enum MovePhase { Before, Moving, Hold, Settled }
+
+/// ABI 1 can describe a legal view without enough information to perform a
+/// directed move. Report such shots to the caller without inventing motion.
+@derive(Copy, Eq)
+pub enum MotionIssue { MissingFocusPull, MissingPivot, DollyDirection }
+
+@derive(Copy, Eq)
+priv struct FocusPull {
+    priv from_point: floki_math.Vec3
+    priv to_point: floki_math.Vec3
+    priv onset: i64
+    priv end: i64
+}
+
+@derive(Copy, Eq)
+priv struct Pivot {
+    priv ray: floki_math.Vec3
+    priv at: i64
+}
+
+/// Compile once per shot. All times are offsets from the shot's first nanosecond.
+@derive(Eq)
+pub struct CameraRig3D {
+    pub kind: MoveKind
+    pub average_deg_s: f64
+    pub peak_deg_s: f64
+    pub aperture_fstop: f64 = 2.8
+    pub motion_issue: Option<MotionIssue> = .None
+    priv pivot: Option<Pivot> = .None
+    priv focus_pull: Option<FocusPull> = .None
+    priv eye0: floki_math.Vec3
+    priv eye1: floki_math.Vec3
+    priv aim0: floki_math.Vec3
+    priv aim1: floki_math.Vec3
+    priv focus_end: f64
+    priv focal_mm: f64
+    priv roll_rad: f64
+    priv onset_ns: i64
+    priv arrival_ns: i64
+    priv release_ns: i64
+}
+
+@derive(Eq)
+pub struct CameraMove {
+    pub phase: MovePhase
+    pub progress: f64
+    pub position: floki_math.Vec3
+    pub target: floki_math.Vec3
+    pub angular_deg_s: f64
+    pub focus_distance_m: f64
+    pub aperture_fstop: f64
+    pub view_matrix: floki_math.Mat4
+    /// Optical flow of a stationary point on the axis at focus depth, NDC per second.
+    /// Positive X points right, positive Y up. Multiply by shutter time for RG16F.
+    pub velocity_ndc: floki_math.Vec2
+    priv eye_rate: floki_math.Vec3
+    priv omega: floki_math.Vec3
+}
+
+priv fn move_kind(name: str) -> MoveKind fails { floki_core.FlokiError } {
+    match name {
+        "hold" | "static" => .Hold,
+        "whip" | "whip_pan" | "whip_pan_left" | "whip_pan_right" => .WhipPan,
+        "pendulum" | "pendulum_oner" => .PendulumOner,
+        "tracking" | "tracking_oner" | "dolly_right" => .TrackingOner,
+        "push_in" => .PushIn,
+        "pull_out" => .PullOut,
+        "rack_focus" => .RackFocus,
+        "pan" | "pan_left" | "pan_right" | "tilt_up" | "tilt_down" => .Pan,
+        "arc" => .Arc,
+        _ => fail .Unsupported { feature: name.clone() },
+    }
+}
+
+priv fn curve_of(kind: MoveKind) -> floki_math.Ease {
+    match kind {
+        .WhipPan => .WhipCubic,
+        .PendulumOner => .PendulumSin,
+        _ => .Hermite,
+    }
+}
+
+/// First and second derivatives with respect to normalized move time.
+/// The ABI's WhipCubic is the C2 quintic on the aim point.
+priv fn derivatives(kind: MoveKind, u: f64) -> (f64, f64) {
+    let v = u * (1.0 - u)
+    let w = 1.0 - 2.0 * u
+    match kind {
+        .WhipPan => (30.0 * v * v, 60.0 * v * w),
+        .PendulumOner => {
+            let (s, c) = std.f64.sin_cos(std.f64.PI * u)
+            (std.f64.HALF_PI * s, std.f64.HALF_PI * std.f64.PI * c)
+        },
+        _ => (6.0 * v, 6.0 * w),
+    }
+}
+
+/// r = target - eye. The aim sweeps one plane and |r x r'| / |r|^2
+/// is its angular speed. Locate its maximum independently of frame rate.
+priv fn angular_rates(kind: MoveKind, a: floki_math.Vec3, b: floki_math.Vec3, duration: f64)
+    -> (f64, f64) fails { floki_core.FlokiError } {
+    let delta = b.sub(a)
+    let d2 = delta.dot(delta)
+    let closest = if d2 > 0.0 { std.f64.clamp(-a.dot(delta) / d2, 0.0, 1.0) } else { 0.0 }
+    let _ = a.lerp(b, closest).normalized()?
+    let area = a.cross(b).length()
+    if !std.f64.is_finite(area) { fail .Invalid { field: "camera.direction" } }
+    if area == 0.0 || duration == 0.0 { return (0.0, 0.0) }
+    let scale = 180.0 / (std.f64.PI * duration)
+    let average = std.f64.atan2(area, a.dot(b)) * scale
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..48 {
+        let u = (lo + hi) * 0.5
+        let r = a.lerp(b, floki_math.ease(curve_of(kind), u))
+        let (speed, accel) = derivatives(kind, u)
+        if accel * r.dot(r) > 2.0 * speed * speed * r.dot(delta) { lo = u }
+        else { hi = u }
+    }
+    let t = (lo + hi) * 0.5
+    let ray = a.lerp(b, floki_math.ease(curve_of(kind), t))
+    let (rate, _) = derivatives(kind, t)
+    (average, scale * area * rate / ray.dot(ray))
+}
+
+priv fn as_ns(seconds: f64) -> i64 fails { floki_core.FlokiError } {
+    let ns = std.f64.round(seconds * 1000000000.0)
+    if !(seconds >= 0.0 && ns < 9223372036854775808.0) { fail .OutOfRange }
+    ns.to_i64()
+}
+
+pub fn CameraRig3D.new(camera: floki_graph.CameraSpec) -> CameraRig3D fails { floki_core.FlokiError } {
+    let kind = move_kind(camera.move_kind.replace("-", "_"))?
+    let m = camera.move_timing
+    let onset = as_ns(m.onset_sec)?
+    let dur = as_ns(m.dur_sec)?
+    let hold = as_ns(m.hold_sec)?
+    if dur > std.i64.MAX - onset || hold > std.i64.MAX - onset - dur { fail .OutOfRange }
+    if kind != .Hold && dur == 0 { fail .Invalid { field: "camera.move_timing" } }
+    if kind == .WhipPan && (m.dur_sec < 0.18 || m.dur_sec > 0.38 ||
+        camera.aim_id.trim().is_empty() || camera.end_target.is_none()) {
+        fail .Invalid { field: "whip" }
+    }
+    if !(camera.focal_mm > 0.0 && std.f64.is_finite(camera.focal_mm) && std.f64.is_finite(camera.roll_deg)) {
+        fail .Invalid { field: "camera.lens" }
+    }
+    let eye = camera.end_pos ?? camera.pos
+    let aim = camera.end_target ?? camera.target
+    let a = camera.target.sub(camera.pos)
+    let forward = a.normalized()?
+    let travel = eye.sub(camera.pos).dot(forward)
+    if (kind == .PushIn || kind == .PullOut || kind == .TrackingOner || kind == .Arc) && eye == camera.pos {
+        fail .Invalid { field: "camera.end_pos" }
+    }
+    let issue: Option<MotionIssue> = .None
+    if (kind == .PushIn && travel <= 0.0) || (kind == .PullOut && travel >= 0.0) {
+        issue = .Some(.DollyDirection)
+    }
+    if kind == .Hold && (eye != camera.pos || aim != camera.target) {
+        fail .Invalid { field: "camera.hold" }
+    }
+    let end_depth = aim.sub(eye).dot(forward)
+    if kind == .RackFocus && !(end_depth > 0.0 && std.f64.is_finite(end_depth)) {
+        fail .Invalid { field: "camera.focus" }
+    }
+    if kind == .RackFocus && camera.end_target.is_none() { issue = .Some(.MissingFocusPull) }
+    // A rack can ride a dolly. Keep its axis parallel, using axial depth for an off-axis subject.
+    let locked_aim = if kind == .RackFocus { eye.add(a) } else { aim }
+    let b = locked_aim.sub(eye)
+    let (avg, peak) = angular_rates(kind, a, b, dur.to_f64() * 1e-9)?
+    if kind == .WhipPan && peak == 0.0 { fail .Invalid { field: "camera.sweep" } }
+    if kind == .PendulumOner && peak == 0.0 { issue = .Some(.MissingPivot) }
+    CameraRig3D {
+        kind: kind, average_deg_s: avg, peak_deg_s: peak, motion_issue: issue,
+        eye0: camera.pos, eye1: eye, aim0: camera.target, aim1: locked_aim,
+        focus_end: end_depth, focal_mm: camera.focal_mm, roll_rad: -camera.roll_deg * (std.f64.PI / 180.0),
+        onset_ns: onset, arrival_ns: onset + dur, release_ns: onset + dur + hold,
+    }
+}
+
+/// Bind an independent focus track from two world-space subjects. Both depths
+/// are re-evaluated in the same moving view, including before and after the pull.
+pub fn CameraRig3D.with_focus_pull(rig: CameraRig3D, near_point: floki_math.Vec3, far_point: floki_math.Vec3,
+    onset: floki_core.TimeNs, duration: floki_core.TimeNs) -> CameraRig3D fails { floki_core.FlokiError } {
+    if onset.value < 0 || duration.value <= 0 || onset.value > std.i64.MAX - duration.value ||
+        !std.f64.is_finite(near_point.length()) || !std.f64.is_finite(far_point.length()) {
+        fail .Invalid { field: "camera.focus_pull" }
+    }
+    let pull = FocusPull {
+        from_point: near_point, to_point: far_point, onset: onset.value, end: onset.value + duration.value,
+    }
+    let updated = CameraRig3D { focus_pull: .Some(pull), ..rig.clone() }
+    if rig.kind == .RackFocus { updated.motion_issue = .None }
+    updated
+}
+
+/// A pendulum may turn back to its original target. The two sinusoidal legs
+/// meet at rest. The eye follows the original trajectory independently.
+pub fn CameraRig3D.with_pivot(rig: CameraRig3D, via: floki_math.Vec3, at: floki_core.TimeNs)
+    -> CameraRig3D fails { floki_core.FlokiError } {
+    if rig.kind != .PendulumOner || at.value <= rig.onset_ns || at.value >= rig.arrival_ns {
+        fail .Invalid { field: "camera.pivot" }
+    }
+    let left = (at.value - rig.onset_ns).to_f64() * 1e-9
+    let right = (rig.arrival_ns - at.value).to_f64() * 1e-9
+    let eye = rig.eye0.lerp(rig.eye1, floki_math.ease(.PendulumSin, left / (left + right)))
+    let ray = via.sub(eye)
+    let (a, pa) = angular_rates(rig.kind, rig.aim0.sub(rig.eye0), ray, left)?
+    let (b, pb) = angular_rates(rig.kind, ray, rig.aim1.sub(rig.eye1), right)?
+    if pa == 0.0 && pb == 0.0 { fail .Invalid { field: "camera.pivot" } }
+    CameraRig3D {
+        pivot: .Some(Pivot { ray: ray, at: at.value }), motion_issue: .None,
+        average_deg_s: (a * left + b * right) / (left + right), peak_deg_s: std.f64.max(pa, pb), ..rig.clone()
+    }
+}
+
+priv fn pendulum_leg(rig: CameraRig3D, pivot: Pivot, ns: i64) -> (floki_math.Vec3, floki_math.Vec3) {
+    let left = ns < pivot.at
+    let start = if left { rig.onset_ns } else { pivot.at }
+    let end = if left { pivot.at } else { rig.arrival_ns }
+    let a = if left { rig.aim0.sub(rig.eye0) } else { pivot.ray }
+    let b = if left { pivot.ray } else { rig.aim1.sub(rig.eye1) }
+    let duration = (end - start).to_f64()
+    let u = (ns - start).to_f64() / duration
+    let (speed, _) = derivatives(.PendulumOner, std.f64.clamp(u, 0.0, 1.0))
+    let rate = if ns <= start || ns >= end { 0.0 } else { speed * 1e9 / duration }
+    (a.lerp(b, floki_math.ease(.PendulumSin, u)), b.sub(a).scale(rate))
+}
+
+priv fn phase_at(rig: CameraRig3D, ns: i64) -> MovePhase {
+    if ns < rig.onset_ns { return .Before }
+    if rig.kind == .Hold && ns < rig.release_ns { return .Hold }
+    if ns < rig.arrival_ns { return .Moving }
+    if ns < rig.release_ns { return .Hold }
+    .Settled
+}
+
+priv fn sample_move(rig: CameraRig3D, t: floki_core.TimeNs, state: Option<view floki_graph.SceneSnapshot>)
+    -> CameraMove fails { floki_core.FlokiError } {
+    if t.value < 0 { fail .OutOfRange }
+    if !(rig.aperture_fstop > 0.0 && std.f64.is_finite(rig.aperture_fstop)) {
+        fail .Invalid { field: "camera.aperture_fstop" }
+    }
+    let phase = phase_at(rig, t.value)
+    let duration = (rig.arrival_ns - rig.onset_ns).to_f64()
+    let u = match phase {
+        .Before => 0.0,
+        .Moving => (t.value - rig.onset_ns).to_f64() / duration,
+        .Hold | .Settled => 1.0,
+    }
+    // Evaluate the final half by symmetry. Direct evaluation loses monotonicity
+    // to cancellation in the last few microseconds of a fast whip.
+    let amount = if u > 0.5 { 1.0 - floki_math.ease(curve_of(rig.kind), 1.0 - u) }
+        else { floki_math.ease(curve_of(rig.kind), u) }
+    let (speed, _) = derivatives(rig.kind, u)
+    let per_sec = if phase == .Moving { speed * 1e9 / duration } else { 0.0 }
+    let eye = if amount == 1.0 { rig.eye1 } else { rig.eye0.lerp(rig.eye1, amount) }
+    let aim = if amount == 1.0 { rig.aim1 } else { rig.aim0.lerp(rig.aim1, amount) }
+    if state is .Some(s) {
+        eye = s.camera_pos
+        if rig.kind != .RackFocus { aim = s.camera_target }
+    }
+    let eye_rate = rig.eye1.sub(rig.eye0).scale(per_sec)
+    let ray_rate = rig.aim1.sub(rig.aim0).scale(per_sec).sub(eye_rate)
+    if rig.pivot is .Some(pivot) {
+        let (leg, rate) = pendulum_leg(rig, pivot, t.value)
+        aim = eye.add(leg)
+        ray_rate = rate
+    }
+    let ray = aim.sub(eye)
+    let forward = ray.normalized()?
+    let up = if std.f64.abs(forward.y) > 0.99999 { floki_math.vec3(0.0, 0.0, -1.0) }
+        else { floki_math.vec3(0.0, 1.0, 0.0) }
+    let roll = floki_math.axis_angle(forward, rig.roll_rad)?
+    let view_matrix = floki_math.look_at(eye, aim, roll.rotate(up))?
+    let distance = ray.length()
+    let focus = if rig.kind == .RackFocus { std.f64.lerp(distance, rig.focus_end, amount) } else { distance }
+    if rig.focus_pull is .Some(pull) {
+        let fraction = (t.value - pull.onset).to_f64() / (pull.end - pull.onset).to_f64()
+        let subject = pull.from_point.lerp(pull.to_point, floki_math.ease(.Hermite, fraction))
+        focus = subject.sub(eye).dot(forward)
+        if !(focus > 0.0 && std.f64.is_finite(focus)) { fail .Invalid { field: "camera.focus" } }
+    }
+    let rotation = forward.cross(ray_rate).scale(1.0 / distance)
+    // The look-at frame also twists around forward to keep the horizon level.
+    // Account for that twist when following points away from the optical axis.
+    let side = forward.cross(up)
+    let spin = -forward.dot(up) * side.dot(ray_rate) / (distance * side.dot(side))
+    let omega = rotation.add(forward.scale(spin))
+    // Projection of the world velocity relative to the moving, rolled optical axis.
+    let motion = eye_rate.scale(-1.0 / focus).sub(ray_rate.scale(1.0 / distance))
+    let flow = view_matrix.transform(floki_math.Vec4 { x: motion.x, y: motion.y, z: motion.z, w: 0.0 })
+    let sy = rig.focal_mm / 12.0
+    let sx = sy / floki_core.extent(.Imax43x30)?.aspect()
+    CameraMove {
+        phase: phase, progress: amount, position: eye, target: aim,
+        angular_deg_s: rotation.length() * 180.0 / std.f64.PI, eye_rate: eye_rate, omega: omega,
+        focus_distance_m: focus, aperture_fstop: rig.aperture_fstop, view_matrix: view_matrix,
+        velocity_ndc: floki_math.Vec2 { x: flow.x * sx, y: flow.y * sy },
+    }
+}
+
+pub fn CameraRig3D.sample(rig: CameraRig3D, local: floki_core.TimeNs) -> CameraMove fails { floki_core.FlokiError } {
+    sample_move(rig, local, .None)?
+}
