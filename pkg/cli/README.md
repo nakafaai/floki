@@ -56,3 +56,7 @@ Successful commands print JSON and exit 0. Status 1 denotes invalid data, a fail
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 
 The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to package or license grants. Review the content and update the policy whenever an authorized grant changes.
+
+## Validate the dependency graph
+
+Generate a full compiler map from the workspace root with `blood map --deps --limit 100000 --json > map.json`. Check the compiler exit status, then run `./floki check-dag map.json`. Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls. Always supply the full map. The compiler's default display limit can omit dependency rows.
