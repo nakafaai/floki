@@ -6,7 +6,7 @@ On success the report identifies the adapter by DXGI index, PCI vendor and devic
 
 ## Run the CPU checks
 
-Use Blood 0.0.23 with its matching standard library. The probe adds no package dependency, SDK source, C shim or import library. The [GPU manifest](../pkg/gpu/package.blood) lists `@indirect`, `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary` and `GetLastError` in `ffi.symbols`. Its existing `floki_gpu_*` pattern covers the test-only `floki_gpu_dx_test_*` symbols. Blood requires the literal `@indirect` even with a wildcard.
+Use Blood 0.0.24 with its matching standard library. The probe adds no package dependency, SDK source, C shim or import library. The [GPU manifest](../pkg/gpu/package.blood) lists `@indirect`, `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary` and `GetLastError` in `ffi.symbols`. Its existing `floki_gpu_*` pattern covers the test-only `floki_gpu_dx_test_*` symbols. Blood requires the literal `@indirect` even with a wildcard.
 
 For an isolated check, put only the `pkg/gpu/dx_probe*.blood` files in an empty local directory with this `package.blood`. Keep the legacy GPU sources and unrelated tests outside that directory.
 
@@ -67,7 +67,7 @@ Use the [NVIDIA 12.2 programming guide, section 3.1.1.4](https://docs.nvidia.com
 | `nvEncDestroyEncoder` | slot 27, byte 224 | session |
 | `nvEncOpenEncodeSessionEx` | slot 29, byte 240 | `NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS*`, `void**` |
 
-The maximum uses `(major << 4) | minor`. Reject anything below `0xc2` and request API 12.2 even on newer drivers. The API word is `0x0200000c`. Function-list revision 2 is `0x7202000c` and session-parameter revision 1 is `0x7201000c`. Table slots start at byte 8. The writable table contains raw words because a mutable record with C function handles is restricted in Blood 0.0.23. Validate every required address before adopting typed `std.ffi.CFn` values.
+The maximum uses `(major << 4) | minor`. Reject anything below `0xc2` and request API 12.2 even on newer drivers. The API word is `0x0200000c`. Function-list revision 2 is `0x7202000c` and session-parameter revision 1 is `0x7201000c`. Table slots start at byte 8. The driver populates a writable table of raw words. Validate every required address before constructing typed `std.ffi.CFn` values.
 
 Pass the queried IUnknown to each open with DirectX device type 0 and zero reserved storage. Keep both handles live through the second codec-count query. [The open contract](https://github.com/FFmpeg/nv-codec-headers/blob/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h#L3878-L3904) requires cleanup on creation failure. Record any non-null partial handle before checking status. Reject null success, aliasing and zero codec counts. A duplicated address is destroyed once. A failed second open destroys its partial handle first, then the first session, then releases the COM references and DLLs. A missing partial handle leaves only the first session to destroy.
 
