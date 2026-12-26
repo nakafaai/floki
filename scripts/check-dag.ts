@@ -12,7 +12,7 @@ const order: Record<string, string[]> = {
   cinema: ["core", "math", "graph", "physics", "rig"],
   audio: ["core", "graph"],
   gpu: ["core"],
-  render: ["core", "math", "graph", "cinema", "gpu"],
+  render: ["core", "math", "graph", "physics", "rig", "cinema", "gpu"],
   interop: ["core", "math", "graph"],
   verify: ["core", "math", "graph", "cinema", "audio", "render", "interop"],
   cli: ["core", "math", "graph", "physics", "rig", "cinema", "audio", "gpu", "render", "interop", "verify"],
