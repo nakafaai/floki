@@ -27,10 +27,11 @@ priv fn gas_weight(c: Voxel) -> f64 {
 priv struct GasBlocks {
     priv offsets: Map<u64, u64>
     priv cells: Vec<Voxel>
+    priv occupied: Vec<u64>
 }
 
 priv fn empty_blocks() -> GasBlocks {
-    GasBlocks { offsets: Map.new(), cells: [] }
+    GasBlocks { offsets: Map.new(), cells: [], occupied: [] }
 }
 
 priv fn block_address(g: GridSpec, i: u64) -> (u64, u64) {
@@ -47,7 +48,12 @@ priv fn block_voxel(g: GridSpec, base: u64, lane: u64) -> u64 {
 
 priv fn gas_slot(mut blocks: GasBlocks, g: GridSpec, i: u64) -> u64 {
     let addr = block_address(g, i)
-    if blocks.offsets.lookup(addr.0) is .Some(offset) { return offset + addr.1 }
+    let bit: u64 = 1
+    if blocks.offsets.lookup(addr.0) is .Some(offset) {
+        blocks.occupied[offset / 8] |= bit << addr.1
+        return offset + addr.1
+    }
+    blocks.occupied.push(bit << addr.1)
     let start = blocks.cells.len()
     blocks.offsets.insert(addr.0, start)
     let empty = clear_air()
@@ -138,11 +144,7 @@ pub fn Thermal.block_box(mut t: Thermal, bounds: floki_math.Aabb) -> () fails { 
 
 /// Scatter heat, mass and tracer-weighted momentum together. Ambient
 /// temperature is a reference level and is never added twice.
-priv fn mix_gas(mut blocks: GasBlocks, grid: GridSpec, i: u64, c: Voxel, fraction: f64) {
-    let incoming = gas_weight(c) * fraction
-    if incoming < 1e-14 { return }
-    let j = gas_slot(mut blocks, grid, i)
-    let dst = blocks.cells[j]
+priv fn mix_gas(mut dst: Voxel, c: Voxel, fraction: f64, incoming: f64) {
     let total = gas_weight(dst) + incoming
     dst.velocity = dst.velocity.lerp(c.velocity, incoming / total)
     dst.density += c.density * fraction
@@ -150,7 +152,45 @@ priv fn mix_gas(mut blocks: GasBlocks, grid: GridSpec, i: u64, c: Voxel, fractio
     dst.fuel += c.fuel * fraction
     dst.flame += c.flame * fraction
     dst.temperature += (c.temperature - AMBIENT_K) * fraction
-    blocks.cells[j] = dst
+}
+
+// Accumulate all six incoming fluxes before pruning. The temporary
+// index is bounded even for tall sparse grids and is never serialized.
+priv struct GasSweep {
+    priv index: Vec<u64> = []
+    priv sparse: Map<u64, u64> = Map.new()
+    priv keys: Vec<u64> = []
+    priv cells: Vec<Voxel> = []
+}
+
+priv fn scatter_gas(mut sweep: GasSweep, i: u64, c: Voxel, fraction: f64) {
+    let incoming = gas_weight(c) * fraction
+    if incoming < 1e-14 { return }
+    let j = if sweep.index.is_empty() { sweep.sparse.lookup(i) ?? 0 } else { sweep.index[i] }
+    if j == 0 {
+        sweep.keys.push(i)
+        sweep.cells.push(clear_air())
+        j = sweep.cells.len()
+        if sweep.index.is_empty() { sweep.sparse.insert(i, j) } else { sweep.index[i] = j }
+    }
+    mix_gas(mut sweep.cells[j - 1], c, fraction, incoming)
+}
+
+priv fn finish_sweep(mut t: Thermal, mut sweep: GasSweep, cutoff: f64) {
+    t.gas.offsets.clear()
+    t.gas.cells.clear()
+    t.gas.occupied.clear()
+    for j in 0..sweep.keys.len() {
+        let i = sweep.keys[j]
+        if !sweep.index.is_empty() { sweep.index[i] = 0 }
+        let c = sweep.cells[j]
+        if c.density + c.fog + c.flame + c.fuel < cutoff { continue }
+        let slot = gas_slot(mut t.gas, t.grid, i)
+        t.gas.cells[slot] = c
+    }
+    sweep.sparse.clear()
+    sweep.keys.clear()
+    sweep.cells.clear()
 }
 
 priv const MAX_GAS_DOSE: f64 = 10.0
@@ -160,7 +200,10 @@ priv fn thermal_source(mut t: Thermal, p: floki_math.Vec3, c: Voxel) -> () fails
     if t.solids.contains(i) || !finite_vector(c.velocity) || !(c.temperature >= AMBIENT_K &&
         c.temperature <= 3000.0 && c.density >= 0.0 && c.fog >= 0.0 && c.fuel >= 0.0 &&
         c.density + c.fog + c.fuel <= MAX_GAS_DOSE) { fail .Invalid { field: "thermal.source" } }
-    mix_gas(mut t.gas, t.grid, i, c, 1.0)
+    let weight = gas_weight(c)
+    if weight < 1e-14 { return }
+    let j = gas_slot(mut t.gas, t.grid, i)
+    mix_gas(mut t.gas.cells[j], c, 1.0, weight)
 }
 
 pub fn Thermal.smoke(mut t: Thermal, p: floki_math.Vec3, density: f64, temperature: f64,
@@ -182,8 +225,10 @@ pub fn Thermal.ignite(mut t: Thermal, p: floki_math.Vec3, fuel: f64,
 
 priv fn react(c: Voxel, wind: floki_math.Vec3, curl: floki_math.Vec3, dt: f64) -> Voxel {
     let gas = c
-    let hot = std.f64.clamp((gas.temperature - 520.0) / 230.0, 0.0, 1.0)
-    let burned = gas.fuel * (1.0 - std.f64.exp(-hot * 8.0 * dt))
+    let burned = if gas.fuel == 0.0 { 0.0 } else {
+        let hot = std.f64.clamp((gas.temperature - 520.0) / 230.0, 0.0, 1.0)
+        gas.fuel * (1.0 - std.f64.exp(-hot * 8.0 * dt))
+    }
     gas.fuel -= burned
     gas.density += burned * 0.12
     gas.flame = gas.flame * std.f64.exp(-18.0 * dt) + burned
@@ -231,7 +276,7 @@ priv const GAS_DIFFUSIVITY: f64 = 0.0025
 
 /// Upwind face transport. At an obstruction, remove the incident normal
 /// component and send part of its flux tangentially along the surface.
-priv fn transport_gas(mut next: GasBlocks, g: GridSpec, solids: Set<u64>, i: u64,
+priv fn transport_gas(mut next: GasSweep, g: GridSpec, solids: Set<u64>, i: u64,
     c: Voxel, dt: f64) {
     let neighbors = gas_neighbors(g, solids, i)
     let advected = c
@@ -258,19 +303,28 @@ priv fn transport_gas(mut next: GasBlocks, g: GridSpec, solids: Set<u64>, i: u64
         let diverted = if n.dot(blocked) == 0.0 { redirect } else { 0.0 }
         let speed = std.f64.max(0.0, n.dot(advected.velocity)) + diverted + diffusion
         let fraction = std.f64.min(remain, speed * dt / g.cell)
+        remain -= fraction
         let parcel = advected
         parcel.velocity = parcel.velocity.add(n.scale(diverted))
-        mix_gas(mut next, g, neighbors[face], parcel, fraction)
-        remain -= fraction
+        scatter_gas(mut next, neighbors[face], parcel, fraction)
     }
-    mix_gas(mut next, g, i, advected, remain)
+    scatter_gas(mut next, i, advected, remain)
 }
 
 /// Fixed outer clock with a CFL-limited internal sweep. Transport is
 /// strictly face-connected so a corner or a thin bar cannot be skipped.
 pub fn Thermal.step(mut t: Thermal, wind: Wind, tick: u64) -> () fails { floki_core.FlokiError } {
+    let scratch = GasSweep {}
+    thermal_tick(mut t, wind, tick, 0.0, mut scratch)?
+}
+
+priv fn thermal_tick(mut t: Thermal, wind: Wind, tick: u64, cutoff: f64, mut next: GasSweep) -> () fails { floki_core.FlokiError } {
     let g = t.grid
     let remaining = DT
+    let count = g.width * g.depth * g.height
+    if !t.gas.cells.is_empty() && count <= 262144 && next.index.is_empty() {
+        next.index = Vec.filled(count, 0)
+    }
     while remaining > 0.0 && !t.gas.cells.is_empty() {
         let max_speed: f64 = 0.0
         for c in t.gas.cells {
@@ -282,10 +336,12 @@ pub fn Thermal.step(mut t: Thermal, wind: Wind, tick: u64) -> () fails { floki_c
         let speed = max_speed + (150.0 + 2.5 * air_bound) * DT + 6.0 * GAS_DIFFUSIVITY / g.cell
         let dt = std.f64.min(remaining, 0.85 * g.cell / speed)
         if !(dt > 0.0) || (dt < DT / 4096.0 && dt < remaining) { fail .OutOfRange }
-        let next = empty_blocks()
         let bases = t.gas.offsets.keys_view()
         for b in 0..bases.len() {
-            for lane in 0..8 {
+            let lanes = t.gas.occupied[b]
+            while lanes != 0 {
+                let lane = std.u64.trailing_zeros(lanes)
+                lanes = lanes & (lanes - 1)
                 let cell = t.gas.cells[b * 8 + lane]
                 if gas_weight(cell) < 1e-12 { continue }
                 let i = block_voxel(g, bases[b], lane)
@@ -295,7 +351,7 @@ pub fn Thermal.step(mut t: Thermal, wind: Wind, tick: u64) -> () fails { floki_c
                 transport_gas(mut next, g, t.solids, i, active, dt)
             }
         }
-        t.gas = next
+        finish_sweep(mut t, mut next, cutoff)
         remaining -= dt
     }
 }
@@ -303,6 +359,10 @@ pub fn Thermal.step(mut t: Thermal, wind: Wind, tick: u64) -> () fails { floki_c
 /// One extinction sample and, where fuel burns, a separate emission
 /// sample. Optical depth includes the voxel length in metres.
 pub fn Thermal.primitives(t: Thermal) -> Vec<WorldPrimitive> {
+    thermal_samples(t, true)
+}
+
+priv fn thermal_samples(t: Thermal, include_fog: bool) -> Vec<WorldPrimitive> {
     let out = Vec.new<WorldPrimitive>()
     let bases = t.gas.offsets.keys_view()
     for b in 0..bases.len() {
@@ -310,7 +370,8 @@ pub fn Thermal.primitives(t: Thermal) -> Vec<WorldPrimitive> {
             let c = t.gas.cells[b * 8 + lane]
             if c.density + c.fog + c.flame <= 1e-12 { continue }
             let i = block_voxel(t.grid, bases[b], lane)
-            let extinction = (c.density * 750.0 + c.fog * 150.0) * t.grid.cell
+            let fog = if include_fog { c.fog } else { 0.0 }
+            let extinction = (c.density * 750.0 + fog * 150.0) * t.grid.cell
             let sample = WorldPrimitive { id: 0x4000000000000000 + i, domain: .Smoke,
                 position: t.grid.center(i), velocity: c.velocity, radius: t.grid.cell * 0.8660254037844386,
                 intensity: 1.0 - std.f64.exp(-extinction), temperature: c.temperature }
