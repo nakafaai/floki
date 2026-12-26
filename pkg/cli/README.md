@@ -94,7 +94,7 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 
 The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.23 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. Only the device command requests it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
-Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
+Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
 ## Render on a supported device
 
