@@ -4,11 +4,11 @@ Floki is an open-source scene and animation engine for programmable filmmaking. 
 
 ## Quickstart
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its matching standard library. The native adapters require a C23-capable compiler. On Windows, install the Windows SDK, MSVC C++ Build Tools, Clang and `lld-link`. Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
+Install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) with its matching standard library. The native adapters require a C23-capable compiler. On Windows, install the Windows SDK, MSVC C++ Build Tools, Clang and `lld-link`. Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
 
 ```sh
 blood pkg fetch
-blood build floki_cli.main --dev -o floki
+blood --frozen build floki_cli.main --dev -o floki
 ./floki probe examples/room.json
 ```
 
@@ -66,19 +66,23 @@ A platform target stays on the roadmap until it has a working implementation and
 
 ## Development
 
-Build the CLI as shown above. The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. The [source inventory](pkg/cli/source_audit.blood) reports pinned legacy files separately. Run both from the repository root.
+Build the CLI as shown above. Blood 0.0.24 uses `--frozen` to require locked, cached dependencies. `blood --frozen check` still synchronizes the store with the checkout. Use `--read-only-store` for subsequent commands on the accepted snapshot. Repeat the check after any source edit.
+
+The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
 
 ```sh
-blood map --deps --limit 100000 --json > map.json
+blood --frozen check
+blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 git ls-tree -r --full-tree HEAD > tree.txt
 ./floki audit-source tree.txt
-blood check
-blood lint
-blood test
+blood --frozen --read-only-store lint
+blood --frozen --read-only-store test
 ```
 
-Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) checks package dependencies, code and tests. Full Windows and macOS suites also select device tests. Run them on compatible hardware. Use `blood test pkg/core` for a focused CPU check.
+Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) verifies the archive checksum, compiler version and store vintage. On toolchain changes it previews the bundled migrations from the base revision. It reads `blood lint --json` using `schema_version` 1 and the `findings` array.
+
+Full Windows and macOS suites also select device tests. Run them on compatible hardware. Use `blood --frozen test pkg/core` for a focused CPU check.
 
 Update the relevant guides in the same pull request when changing a package, command, ABI, backend, build tool or verification procedure. The [guide check](pkg/cli/README.md#keep-guides-aligned-with-code) enforces coverage in CI. Include how to reproduce the result and which platforms were exercised. Keep machine-specific configuration and generated reports outside the repository.
 
