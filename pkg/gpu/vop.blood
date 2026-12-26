@@ -1,0 +1,145 @@
+namespace floki_gpu
+
+/// Material functions expand to the same arithmetic the CPU and shader use.
+/// Mix takes linear RGB endpoints and a scalar weight clamped to [0, 1].
+/// Diffuse takes linear albedo, unit normal, unit light direction and irradiance.
+/// SeededValue is one deterministic material constant, independent of pixel order.
+@derive(Copy, Eq)
+pub enum Vop {
+    Primitive { op: ShaderOp },
+    SrgbToLinear,
+    Mix,
+    Diffuse,
+    SeededValue { seed: Option<u64> },
+}
+
+pub struct VopNode {
+    pub id: u64
+    pub op: Vop
+    pub inputs: Vec<u64> = []
+}
+
+pub struct VopGraph {
+    pub nodes: Vec<VopNode> = []
+    pub parameters: Vec<ShaderType> = []
+    pub matrices: u64 = 0
+}
+
+/// A source ID holds the material node in the high word. Low word zero names
+/// its public result, positive ordinals identify its private arithmetic.
+pub fn vop_result(id: u64) -> ShaderId { ShaderId { high: id, low: 0 } }
+
+priv struct VopBody {
+    priv node: u64
+    priv steps: Vec<ShaderNode> = []
+}
+
+priv fn VopBody.emit(mut body: VopBody, op: ShaderOp, move inputs: Vec<ShaderId>) -> ShaderId {
+    let id = ShaderId { high: body.node, low: body.steps.len() + 1 }
+    body.steps.push(ShaderNode { id, op, inputs })
+    id
+}
+
+priv fn VopBody.number(mut body: VopBody, value: f32) -> ShaderId {
+    body.emit(.Literal { value: ShaderValue.number(value) }, [])
+}
+
+priv fn decode_srgb(mut body: VopBody, color: ShaderId) {
+    let threshold = body.number(0.04045)
+    let slope = body.number(12.92)
+    let offset = body.number(0.055)
+    let scale = body.number(1.055)
+    let channels: Vec<ShaderId> = []
+    for lane in 0..3 {
+        let x = body.emit(.Channel { lane }, [color])
+        let low = body.emit(.Divide, [x, slope])
+        let shifted = body.emit(.Add, [x, offset])
+        let base = body.emit(.Divide, [shifted, scale])
+        let high = body.emit(.Power { exponent: 2.4 }, [base])
+        channels.push(body.emit(.SelectLe, [x, threshold, low, high]))
+    }
+    let _ = body.emit(.LinearRgb, move channels)
+}
+
+priv fn mix_linear(mut body: VopBody, a: ShaderId, b: ShaderId, weight: ShaderId) {
+    let zero = body.number(0.0)
+    let one = body.number(1.0)
+    let positive = body.emit(.Maximum, [weight, zero])
+    let t = body.emit(.Minimum, [positive, one])
+    let inverse = body.emit(.Subtract, [one, t])
+    let left = body.emit(.Multiply, [a, inverse])
+    let right = body.emit(.Multiply, [b, t])
+    let _ = body.emit(.Add, [left, right])
+}
+
+priv fn diffuse_linear(mut body: VopBody, albedo: ShaderId, normal: ShaderId, light: ShaderId, irradiance: ShaderId) {
+    let cosine = body.emit(.Dot, [normal, light])
+    let zero = body.number(0.0)
+    let visible = body.emit(.Maximum, [cosine, zero])
+    let pi = body.number(std.f32.PI)
+    let scale = body.emit(.Divide, [visible, pi])
+    let incident = body.emit(.Multiply, [albedo, irradiance])
+    let _ = body.emit(.Multiply, [incident, scale])
+}
+
+priv fn vop_ports(op: Vop) -> Vec<ShaderType> {
+    match op {
+        .Primitive { .. } | .SeededValue { .. } => [],
+        .SrgbToLinear => [.Srgb],
+        .Mix => [.LinearRgb, .LinearRgb, .Number],
+        .Diffuse => [.LinearRgb, .Normal, .Direction, .LinearRgb],
+    }
+}
+
+priv fn expand_vop(node: VopNode, mut graph: ShaderGraph) fails { ShaderError } {
+    let id = vop_result(node.id)
+    if node.inputs.len() > 4 { fail .Arity { id } }
+    let args: Vec<ShaderId> = []
+    for input in node.inputs { args.push(vop_result(input)) }
+    if node.op is .Primitive { op } {
+        graph.nodes.push(ShaderNode { id, op, inputs: args })
+        return
+    }
+    if args.len() != vop_ports(node.op).len() { fail .Arity { id } }
+    let body = VopBody { node: node.id }
+    match node.op {
+        .SrgbToLinear => decode_srgb(mut body, args[0]),
+        .Mix => mix_linear(mut body, args[0], args[1], args[2]),
+        .Diffuse => diffuse_linear(mut body, args[0], args[1], args[2], args[3]),
+        .SeededValue { seed } => {
+            let .Some(base) = seed else { fail .InvalidValue { id } }
+            let stream = floki_core.Seed { state: base ^ node.id }
+            let _ = body.number((stream.next() >> 40).to_f32() / 16777216.0)
+        },
+        .Primitive { .. } => fail .TypeMismatch { id },
+    }
+    let last = body.steps.len() - 1
+    body.steps[last].id = id
+    for step in move body.steps { graph.nodes.push(move step) }
+}
+
+/// Validate graph structure and primitive types first. A valid sequence of scalar
+/// channel reads is still an invalid sRGB decode when the input is a normal.
+pub fn VopGraph.compile(source: VopGraph, output: u64) -> ShaderProgram fails { ShaderError } {
+    if source.nodes.len() > 4096 { fail .SizeLimit }
+    shader_layout(source.parameters.len(), source.matrices)?
+    let graph = ShaderGraph { parameters: source.parameters.clone(), matrices: source.matrices }
+    for node in source.nodes {
+        expand_vop(node, mut graph)?
+        if graph.nodes.len() > 4096 { fail .SizeLimit }
+    }
+    let program = graph.compile(vop_result(output))?
+    let types: Map<u64, ShaderType> = Map.new()
+    for inst in program.code {
+        if inst.id.low == 0 { types.insert(inst.id.high, inst.kind) }
+    }
+    for node in source.nodes {
+        let ports = vop_ports(node.op)
+        for i in 0..ports.len() {
+            if types.lookup(node.inputs[i]) != .Some(ports[i]) {
+                fail .TypeMismatch { id: vop_result(node.id) }
+            }
+        }
+    }
+    program
+}

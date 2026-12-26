@@ -1,0 +1,137 @@
+namespace floki_gpu
+
+/// Identity of one offline build. Keep the compiler version, driver and external
+/// validator reports separately. This record never attests to device execution.
+@derive(Eq)
+pub struct ShaderReceipt {
+    pub target: ShaderTarget
+    pub source_digest: str
+    pub reflection_digest: str
+    pub artifact_digest: str
+    pub artifact_bytes: u64
+}
+
+priv fn binary_word(data: [u8], offset: u64) -> u64 {
+    std.bytes.load_u32_le(data, offset).to_u64()
+}
+
+// Check the container boundary independently of Slang reflection. SPIR-V
+// validation proper is requested from the downstream compiler by slang_args.
+priv fn spirv_compute(data: [u8], samples: bool) -> bool {
+    if data.len < 20 || data.len % 4 != 0 || binary_word(data, 0) != 0x07230203 ||
+        binary_word(data, 4) != 0x00010600 || binary_word(data, 16) != 0 { return false }
+    let entry: u64 = 0
+    let size_found = false
+    let function_found = false
+    let stored = false
+    let slots: [bool; 3] = [false, false, false]
+    let name = std.bytes.of_str(SHADER_ENTRY)
+    let at: u64 = 20
+    while at < data.len {
+        let header = binary_word(data, at)
+        let op = header & 65535
+        let bytes = (header >> 16) * 4
+        if bytes == 0 || bytes > data.len - at { return false }
+        let inst = data[at..at + bytes]
+        // OpEntryPoint, OpExecutionMode LocalSize, OpFunction, OpStore, OpDecorate Binding.
+        if op == 15 {
+            if entry != 0 || bytes < 13 + name.len() || binary_word(inst, 4) != 5 ||
+                !std.bytes.eq(inst[12..12 + name.len()], name.view_of()) || inst[12 + name.len()] != 0 { return false }
+            entry = binary_word(inst, 8)
+            if entry == 0 || entry >= binary_word(data, 12) { return false }
+        }
+        if op == 16 && bytes >= 12 && binary_word(inst, 8) == 17 {
+            if size_found || bytes != 24 || binary_word(inst, 4) != entry ||
+                binary_word(inst, 12) != SHADER_GROUP_EDGE || binary_word(inst, 16) != SHADER_GROUP_EDGE ||
+                binary_word(inst, 20) != 1 { return false }
+            size_found = true
+        }
+        if op == 54 && bytes == 20 && binary_word(inst, 8) == entry { function_found = true }
+        if op == 62 && bytes >= 12 { stored = true }
+        if op == 71 && bytes == 16 {
+            let decoration = binary_word(inst, 8)
+            let value = binary_word(inst, 12)
+            if decoration == 34 && value != 0 { return false }
+            if decoration == 33 {
+                if value >= 3 || slots[value] { return false }
+                slots[value] = true
+            }
+        }
+        at += bytes
+    }
+    entry != 0 && size_found && function_found && stored && slots[0] && slots[1] == samples && slots[2] &&
+        binary_word(data, data.len - 4) == 0x00010038
+}
+
+// DXC wraps LLVM bitcode in a DXIL part inside a DXBC container. Reject a
+// legacy bytecode blob, a different stage/profile or an overlapping part table.
+// dxv remains the authority for validating the complete module.
+priv fn dxil_compute(data: [u8], samples: bool) -> bool {
+    if data.len < 32 || !std.bytes.starts_with(data, b"DXBC") || binary_word(data, 24) != data.len { return false }
+    let count = binary_word(data, 28)
+    if count > 64 || 32 + 4 * count > data.len { return false }
+    let end = 32 + 4 * count
+    let module = false
+    let pipeline = false
+    for i in 0..count {
+        let at = binary_word(data, 32 + i * 4)
+        if at != end || at + 8 > data.len { return false }
+        let size = binary_word(data, at + 4)
+        end = at + 8 + size
+        if end > data.len { return false }
+        let body = data[at + 8..end]
+        if std.bytes.eq(data[at..at + 4], b"DXIL") {
+            if module || size < 28 || binary_word(body, 0) != 0x00050066 ||
+                binary_word(body, 4) * 4 != size || !std.bytes.eq(body[8..12], b"DXIL") { return false }
+            let start = 8 + binary_word(body, 16)
+            let length = binary_word(body, 20)
+            if start < 24 || length < 4 || start + length > size || binary_word(body, start) != 0xdec04342 { return false }
+            module = true
+        }
+        if std.bytes.eq(data[at..at + 4], b"PSV0") {
+            if pipeline || size < 60 { return false }
+            let info_size = binary_word(body, 0)
+            let resources: u64 = if samples { 3 } else { 2 }
+            if info_size < 52 || info_size + 8 > size || body[28] != 5 ||
+                binary_word(body, 40) != SHADER_GROUP_EDGE || binary_word(body, 44) != SHADER_GROUP_EDGE ||
+                binary_word(body, 48) != 1 || binary_word(body, info_size + 4) != resources { return false }
+            pipeline = true
+        }
+    }
+    module && pipeline && end == data.len
+}
+
+// Only a source envelope check. This cannot replace the Apple compiler.
+priv fn metal_compute(data: [u8], samples: bool) -> bool {
+    let source = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return false }
+    let prefix = "[[kernel]] void $SHADER_ENTRY("
+    let entry = source.find(prefix) catch { NotFound { .. } => return false }
+    let tail = source[entry..source.len()]
+    let end = tail.find("\n") catch { NotFound { .. } => return false }
+    let signature = tail[0..end]
+    signature.contains("[[thread_position_in_grid]]") && signature.contains("[[buffer(0)]]") &&
+        signature.contains("[[buffer(1)]]") == samples && signature.contains("[[buffer(2)]]") &&
+        source.trim().ends_with("}")
+}
+
+/// Re-emit from the program to detect hand-edited source or a stale origin map.
+/// Inspect only outputs of a successful tool invocation in a fresh directory.
+pub fn ShaderProgram.inspect(program: ShaderProgram, source: ShaderSource, target: ShaderTarget,
+    reflection: [u8], artifact: [u8]) -> ShaderReceipt fails { ShaderBuildError } {
+    let generated = program.slang() catch { error => fail .Shader { error } }
+    if generated != source { fail .SourceMismatch }
+    if artifact.len > 64 * 1024 * 1024 { fail .InvalidArtifact }
+    program.check_reflection(target, reflection)?
+    let samples = program.reads_surface()
+    let valid = match target {
+        .Spirv => spirv_compute(artifact, samples),
+        .Dxil => dxil_compute(artifact, samples),
+        .MetalSource => metal_compute(artifact, samples),
+    }
+    if !valid { fail .InvalidArtifact }
+    ShaderReceipt {
+        target, source_digest: source.digest(), artifact_bytes: artifact.len,
+        reflection_digest: std.enc.hex_32(std.hash.blake3(reflection)),
+        artifact_digest: std.enc.hex_32(std.hash.blake3(artifact)),
+    }
+}

@@ -11,3 +11,11 @@ Build a [`ShaderGraph`](ir.blood) with stable node IDs and ordered input ports. 
 - `program.slang()` emits [Slang source](ir_slang.blood) and a line-to-node map for the `flokiCompute` entry. Bind constants at slot 0, optional linear float4 samples at slot 1 and float4 output at slot 2. Dispatch 8 by 8 threads per group, rounding both image dimensions up.
 
 Run `blood test pkg/gpu/ir_tests.blood` for arithmetic, layout and diagnostics without opening a device.
+
+## Lower and inspect materials
+
+[`VopGraph`](vop.blood) adds sRGB decoding, linear mixing and diffuse lighting. [`DiffuseMaterial.program()`](vop_surface.blood) separates the generated code from the tint, incoming irradiance, surface normal and light direction. Changing valid uniform values reuses the same source.
+
+Use [`ShaderTarget.slang_args`](vop_targets.blood) in a fresh build directory. Check compiler success before calling [`program.inspect`](vop_artifact.blood) with the generated source, target, [reflection JSON](vop_reflection.blood) and artifact. This checks source consistency, entry point, bindings, layout and container structure. Retain the receipt with the compiler version and independent validator results. The receipt alone cannot establish that the compiler produced those bytes from that source.
+
+SPIR-V uses version 1.6 and downstream validation. DXIL uses compute shader model 6.6 and also requires `dxv`. The Metal target emits MSL source. Run the Apple compiler and use real devices to verify shader execution and platform capabilities.

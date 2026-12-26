@@ -1,0 +1,198 @@
+namespace floki_gpu
+
+// Slang 1.1 reflection contains duplicated layout records. Check each copy
+// independently and reject ambiguous JSON before reading any indexed fields.
+priv fn unique_reflection(c: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > 24 { return false }
+    let it = c
+    match c.kind()? {
+        .Object => {
+            let keys: Set<str> = Set.new()
+            while it.next_field()? is .Some(field) {
+                if keys.len() >= 64 || !keys.insert(field.key_str()?) { return false }
+                if !unique_reflection(field.value, depth + 1)? { return false }
+            }
+        },
+        .Array => {
+            while it.next_elem()? is .Some(item) {
+                if !unique_reflection(item, depth + 1)? { return false }
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn reflected_count(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let count: u64 = 0
+    let it = c
+    while it.next_elem()? is .Some(_) { count += 1 }
+    count
+}
+
+priv fn reflected_size(t: std.json.Cursor, bytes: u64, align: u64) -> bool fails { std.json.Bad } {
+    let sizes = t.field("sizes")?
+    if reflected_count(sizes)? != 1 { return false }
+    let size = sizes.index(0)?
+    size.field("kind")?.as_str()? == "uniform" && size.field("value")?.as_u64()? == bytes &&
+        size.field("alignment")?.as_u64()? == align
+}
+
+priv fn reflected_shape(t: std.json.Cursor, matrix: bool, scalar: str) -> bool fails { std.json.Bad } {
+    let shape = t.field("kind")?.as_str()?
+    if matrix {
+        if shape != "matrix" || t.field("rowCount")?.as_u64()? != 4 ||
+            t.field("columnCount")?.as_u64()? != 4 { return false }
+    } else {
+        if shape != "vector" || t.field("elementCount")?.as_u64()? != 4 { return false }
+    }
+    let elem = t.field("elementType")?
+    elem.field("kind")?.as_str()? == "scalar" && elem.field("scalarType")?.as_str()? == scalar
+}
+
+priv fn reflected_range(b: std.json.Cursor, offset: u64, size: u64, stride: u64) -> bool fails { std.json.Bad } {
+    b.field("kind")?.as_str()? == "uniform" && b.field("offset")?.as_u64()? == offset &&
+        b.field("size")?.as_u64()? == size && b.field("elementStride")?.as_u64()? == stride
+}
+
+priv fn reflected_array(field: std.json.Cursor, matrix: bool, offset: u64, count: u64,
+    vector_align: u64) -> bool fails { std.json.Bad } {
+    let name = if matrix { "matrices" } else { "values" }
+    let stride = if matrix { SHADER_MATRIX_BYTES } else { SHADER_ROW_BYTES }
+    let t = field.field("type")?
+    let elem = t.field("elementType")?
+    let align = if matrix { 16 } else { vector_align }
+    field.field("name")?.as_str()? == name &&
+        reflected_range(field.field("binding")?, offset, count * stride, stride)? &&
+        t.field("kind")?.as_str()? == "array" && t.field("elementCount")?.as_u64()? == count &&
+        t.field("uniformStride")?.as_u64()? == stride && reflected_size(t, count * stride, 16)? &&
+        reflected_shape(elem, matrix, "float32")? && reflected_size(elem, stride, align)?
+}
+
+priv fn check_uniform_record(record: std.json.Cursor, layout: ShaderLayout,
+    target: ShaderTarget) fails { std.json.Bad, ShaderBuildError } {
+    let fields = record.field("fields")?
+    let header = fields.index(0)?
+    let vec = header.field("type")?
+    let align: u64 = if target == .Dxil { 4 } else { 16 }
+    if record.field("kind")?.as_str()? != "struct" || record.field("name")?.as_str()? != "FlokiUniforms" ||
+        !reflected_size(record, layout.size, 16)? || header.field("name")?.as_str()? != "extent" ||
+        !reflected_range(header.field("binding")?, 0, SHADER_ROW_BYTES, 4)? ||
+        !reflected_shape(vec, false, "uint32")? || !reflected_size(vec, SHADER_ROW_BYTES, align)? {
+        fail .UniformLayout
+    }
+    let slot: u64 = 1
+    if layout.value_count != 0 {
+        if !reflected_array(fields.index(slot)?, false, layout.value_offset, layout.value_count, align)? {
+            fail .ArrayLayout { slot }
+        }
+        slot += 1
+    }
+    if layout.matrix_count != 0 {
+        if !reflected_array(fields.index(slot)?, true, layout.matrix_offset, layout.matrix_count, align)? {
+            fail .ArrayLayout { slot }
+        }
+        slot += 1
+    }
+    if reflected_count(fields)? != slot { fail .UniformLayout }
+}
+
+priv fn resource_kind(target: ShaderTarget, slot: u64) -> str {
+    if target == .Spirv { return "descriptorTableSlot" }
+    if target == .MetalSource || slot == 0 { return "constantBuffer" }
+    if slot == 1 { return "shaderResource" }
+    "unorderedAccess"
+}
+
+priv fn reflected_index(binding: std.json.Cursor, kind: str, slot: u64, entry: bool) -> bool fails { std.json.Bad } {
+    binding.field("kind")?.as_str()? == kind && binding.field("index")?.as_u64()? == slot &&
+        binding.u64_or("space", 0)? == 0 && binding.u64_or("count", 1)? == 1 &&
+        (!entry || binding.field("used")?.as_u64()? == 1)
+}
+
+priv fn reflected_binding(p: std.json.Cursor, target: ShaderTarget, slot: u64, entry: bool) -> bool fails { std.json.Bad } {
+    let kind = resource_kind(target, slot)
+    if target != .MetalSource || slot == 0 {
+        return p.get_field("bindings")?.is_none() && reflected_index(p.field("binding")?, kind, slot, entry)?
+    }
+    // Metal places both buffers in the same index space and records the
+    // unused HLSL resource class as a second, zero-length binding.
+    let bindings = p.field("bindings")?
+    if p.get_field("binding")?.is_some() || reflected_count(bindings)? != 2 { return false }
+    let empty = bindings.index(1)?
+    reflected_index(bindings.index(0)?, kind, slot, entry)? &&
+        empty.field("kind")?.as_str()? == resource_kind(.Dxil, slot) &&
+        empty.field("index")?.as_u64()? == 0 && empty.field("count")?.as_u64()? == 0 &&
+        empty.u64_or("used", 0)? == 0
+}
+
+priv fn check_parameter(p: std.json.Cursor, target: ShaderTarget, slot: u64, layout: ShaderLayout)
+    fails { std.json.Bad, ShaderBuildError } {
+    let t = p.field("type")?
+    let sizes = t.field("sizes")?
+    if reflected_count(sizes)? != 1 || sizes.index(0)?.field("kind")?.as_str()? != resource_kind(target, slot) ||
+        sizes.index(0)?.field("value")?.as_u64()? != 1 { fail .Descriptor { slot } }
+    if slot == 0 {
+        let v = t.field("elementVarLayout")?
+        if t.field("kind")?.as_str()? != "constantBuffer" ||
+            !reflected_binding(t.field("containerVarLayout")?, target, 0, false)? ||
+            !reflected_range(v.field("binding")?, 0, layout.size, 0)? { fail .UniformLayout }
+        check_uniform_record(t.field("elementType")?, layout, target)?
+        check_uniform_record(v.field("type")?, layout, target)?
+        return
+    }
+    let result = t.field("resultType")?
+    let align: u64 = if target == .Spirv { 16 } else { 4 }
+    let access = if slot == 1 { "read" } else { "readWrite" }
+    if t.field("kind")?.as_str()? != "resource" || t.field("baseShape")?.as_str()? != "structuredBuffer" ||
+        t.str_or("access", "read")? != access || !reflected_shape(result, false, "float32")? ||
+        !reflected_size(result, SHADER_ROW_BYTES, align)? { fail .Descriptor { slot } }
+}
+
+priv fn check_resources(params: std.json.Cursor, layout: ShaderLayout, target: ShaderTarget,
+    reads_surface: bool, entry: bool) fails { std.json.Bad, ShaderBuildError } {
+    let names: [str; 3] = ["params", "samples", "pixels"]
+    let index: u64 = 0
+    for slot in 0..3 {
+        if slot == 1 && !reads_surface { continue }
+        let p = params.index(index)?
+        if p.field("name")?.as_str()? != names[slot] || !reflected_binding(p, target, slot, entry)? {
+            fail .Descriptor { slot }
+        }
+        if !entry { check_parameter(p, target, slot, layout)? }
+        index += 1
+    }
+    if reflected_count(params)? != index { fail .Resources }
+}
+
+priv fn check_slang_json(raw: [u8], layout: ShaderLayout, target: ShaderTarget, reads_surface: bool)
+    fails { std.json.Bad, ShaderBuildError } {
+    if raw.len > 1048576 { fail .MalformedReflection }
+    let root = std.json.Cursor.new(raw)
+    let end = root
+    end.skip_value()?
+    if !end.at_end() || !unique_reflection(root, 0)? || root.field("version")?.as_str()? != "1.1" {
+        fail .MalformedReflection
+    }
+    let entries = root.field("entryPoints")?
+    let main = entries.index(0)?
+    let group = main.field("threadGroupSize")?
+    if reflected_count(entries)? != 1 || main.field("name")?.as_str()? != SHADER_ENTRY ||
+        main.field("stage")?.as_str()? != "compute" || reflected_count(group)? != 3 ||
+        group.index(0)?.as_u64()? != SHADER_GROUP_EDGE || group.index(1)?.as_u64()? != SHADER_GROUP_EDGE ||
+        group.index(2)?.as_u64()? != 1 { fail .EntryPoint }
+    check_resources(root.field("parameters")?, layout, target, reads_surface, false)?
+    check_resources(root.field("globalScope")?.field("parameters")?, layout, target, reads_surface, false)?
+    check_resources(main.field("bindings")?, layout, target, reads_surface, true)?
+}
+
+/// Check compiler reflection against the actual uniform packing and bindings.
+/// Parsing and validation are pure so the host can supply offline compiler output.
+pub fn ShaderProgram.check_reflection(program: ShaderProgram, target: ShaderTarget, raw: [u8])
+    fails { ShaderBuildError } {
+    let layout = program.layout() catch { error => fail .Shader { error } }
+    check_slang_json(raw, layout, target, program.reads_surface()) catch {
+        std.json.Bad { .. } => fail .MalformedReflection,
+        error => fail error,
+    }
+}
