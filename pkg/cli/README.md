@@ -61,6 +61,25 @@ Preflight also checks shot timing, room generation, framing and the audio plan. 
 - `--pcm` expects raw interleaved little-endian float32 audio at 48 kHz, with two channels by default. Use `--channels 1` for mono. The digest covers decoded samples. The verifier checks program duration, loudness, peak level and clipping.
 - An omitted media gate is null. A failed gate returns exit code 1. `--channels` requires `--pcm`.
 
+## Prepare and audit an offline compute program
+
+`shader-plan` accepts a program (`projection` or `diffuse`) and a target (`spirv`, `dxil` or `msl`). It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
+
+```powershell
+$plan = floki shader-plan diffuse spirv | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "Cannot prepare shader" }
+Set-Content -LiteralPath $plan.input -Value $plan.source -Encoding utf8NoBOM -NoNewline
+$arguments = $plan.arguments
+slangc @arguments
+if ($LASTEXITCODE -ne 0) { throw "Slang compilation failed" }
+floki shader-audit diffuse spirv .
+if ($LASTEXITCODE -ne 0) { throw "Shader audit failed" }
+```
+
+Generate each target in a fresh directory. Use a trusted compiler, retain its version and validate DXIL with `dxv` before use. `msl` produces source for the Apple compiler. The [GPU guide](../gpu/README.md) describes the layouts and limits. Projection computes the clip coordinates of a displaced point using two float4 inputs and two matrices. Diffuse reads a linear RGBA buffer and preserves alpha.
+
+`shader-audit` checks the exact source, reflection and artifact envelope against the requested program and target. It returns BLAKE3 digests and the output byte count. Preserve all three files together with the compiler and validator records. A successful audit does not establish device execution or authenticate a compiler invocation.
+
 ## Render on a supported device
 
 ```sh
