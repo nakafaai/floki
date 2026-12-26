@@ -12,7 +12,7 @@ blood build floki_cli.main --dev -o floki
 ./floki probe examples/room.json
 ```
 
-The [sample gallery](examples/room.json) needs no GPU for inspection. The probe evaluates both cameras at the start of each shot and prints this result.
+The [calibration studio](examples/room.json) needs no GPU for inspection. The probe evaluates both cameras at the start of each shot and prints this result.
 
 ```json
 {"abi":1,"sets":1,"parts":1,"shots":2}
@@ -23,10 +23,10 @@ List the shots, inspect the opening of `wide`, then write a USDA layer and check
 ```sh
 ./floki catalog examples/room.json
 ./floki scout examples/room.json 0 wide
-./floki export-usda examples/room.json gallery.usda
+./floki export-usda examples/room.json calibration.usda
 ```
 
-The sample also exercises rejection under the current editorial preflight. See the [CLI guide](pkg/cli/README.md) for the expected failure, media checks, output profiles and exit codes.
+The two-second example places a sync cue at sample 18,000 and cuts from `wide` to `detail` at one second. The [distribution record](docs/provenance.md) identifies the original scene, block study and gray steps. Verify all three against their recipes with `blood test pkg/cli/provenance_tests.blood`. The studio also exercises rejection under the current editorial preflight. See the [CLI guide](pkg/cli/README.md) for the expected failure, media checks, output profiles and exit codes.
 
 ## Available on main
 
@@ -53,7 +53,7 @@ On supported hardware, use D3D12 on Windows or Metal on macOS by default. Vulkan
 
 ## Floki vNext roadmap
 
-**The source goal is 100% Blood.** The current tree still includes C, Objective-C, shader sources and TypeScript build and validation tools. Native adapters remain in use while their replacements undergo compatibility and device testing. The twelve packages share one [pinned toolchain and dependency lock](package.lock).
+**The source goal is 100% Blood.** The current tree still includes C, Objective-C, shader sources and a TypeScript shader build tool. Native adapters remain in use while their replacements undergo compatibility and device testing. The twelve packages share one [pinned toolchain and dependency lock](package.lock). The [source and ABI inventory](docs/source-boundary.md) lists the remaining adapter boundaries and their removal tests.
 
 | Stage | Planned work and acceptance |
 | --- | --- |
