@@ -10,6 +10,8 @@ The [clock implementation](clock.blood) uses wide integer arithmetic on its comm
 
 ## Frame exchange
 
+The [core manifest](package.blood) uses the built-in `.Blood` source for `abi`. The [workspace pin](../../workspace.blood) selects its release and the [lock](../../package.lock) fixes the content. The C, Metal and HLSL derives run without host capabilities or native imports. Run `blood --frozen test pkg/core` after fetching dependencies to check layouts and frame conversions on the CPU.
+
 [Legacy driver records](ffi.blood) retain their version 1 layout. The [v2 wire codec](frame_v2.blood) adds a size, feature mask, optional explicit view and a high frame word. Pass exactly one little-endian record to `decode_frame`. Conversion back to v1 fails if it would drop the view or upper frame word.
 
 ## Stable identities and replay
