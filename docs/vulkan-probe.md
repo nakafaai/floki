@@ -15,7 +15,7 @@ The [GPU manifest](../pkg/gpu/package.blood) lists the six named imports, grants
 | `FreeLibrary` | Balance the successful module acquisition after releasing all driver objects. |
 | `GetLastError` | Capture the Windows error code for OS allocation, release and load failures. |
 | `LocalAlloc`, `LocalFree` | Own one fixed, aligned 48-byte block for nested create inputs. Reuse it for the queue record and priority after instance creation returns. |
-| `@indirect` | Call a checked, typed `std.ffi.CFn` through the address operand required by Blood 0.0.23. The operand is excluded from the C arguments. |
+| `@indirect` | Call a checked, typed `std.ffi.CFn`. Blood consumes the first `u64` as the target address and passes the remaining arguments to C. |
 
 | Where resolved | Vulkan symbols | Purpose |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ The [GPU manifest](../pkg/gpu/package.blood) lists the six named imports, grants
 
 Microsoft documents the [system DLL search policy](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexa), [symbol lookup](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress), [module release](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-freelibrary) and the [fixed allocation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-localalloc) and [release](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-localfree) rules.
 
-The [Khronos loader interface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderApplicationInterface.md) documents core exports. [Instance dispatch](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetInstanceProcAddr.html) accepts child objects. [Device dispatch](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDeviceProcAddr.html) stays within that device. The [Blood FFI guide](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/docs/guide/ffi.md) and [indirect call checker](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/compiler/check/foreign.blood) define the root authority and address convention.
+The [Khronos loader interface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderApplicationInterface.md) documents core exports. [Instance dispatch](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetInstanceProcAddr.html) accepts child objects. [Device dispatch](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDeviceProcAddr.html) stays within that device. The [Blood FFI guide](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/docs/guide/ffi.md) and [indirect call checker](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/compiler/check/foreign.blood) define the root authority and address convention.
 
 ## Lifetime and failure
 
@@ -95,7 +95,7 @@ Only the hardware owner may run the last command, after the device has been rele
 
 ```blood
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.24"
     members: ["gpu", "driver"]
 }
 ```
@@ -159,7 +159,7 @@ pub fn main() -> u8 {
 
 The root package must declare `Ffi {}` to provide `std.Unsafe`, even with `allow_ffi` on its dependency. Keep the outer `provide { std.Unsafe }` separate from the services. The flag is the only accepted argument.
 
-Build on Windows x64 with Blood and std-store 0.0.23, then run the disabled control. Record the source revision, compiler and executable hashes, OS, system loader version and test log. Check exit code 2 and the disabled message before proceeding.
+Build on Windows x64 with Blood and std-store 0.0.24, then run the disabled control. Record the source revision, compiler and executable hashes, OS, system loader version and test log. Check exit code 2 and the disabled message before proceeding.
 
 ```powershell
 blood build vk_probe_host.main -o probe.exe
