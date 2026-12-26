@@ -1,0 +1,680 @@
+namespace floki_physics
+
+/// Lengths are metres. Thickness is measured from the midsurface to one side.
+/// inner is the accumulated thickness of all layers between this one and skin.
+@derive(Copy, Eq)
+pub struct ContactMaterial {
+    pub thickness: f64
+    pub inner: f64 = 0.0
+    pub d_hat: f64 = 0.003
+    pub stiffness: f64 = 1200.0
+    pub static_friction: f64 = 0.55
+    pub kinetic_friction: f64 = 0.32
+    pub iterations: u64 = 24
+}
+
+pub fn ContactMaterial.validate(m: ContactMaterial) -> () fails { floki_core.FlokiError } {
+    if !(m.thickness > 0.0 && m.inner >= 0.0 && m.d_hat > 0.0 && m.stiffness > 0.0 &&
+        m.static_friction >= m.kinetic_friction && m.kinetic_friction >= 0.0 &&
+        m.iterations > 0 && m.iterations <= 256) ||
+        !std.f64.is_finite(m.thickness + m.inner + m.d_hat + m.stiffness + m.static_friction) {
+        fail .Invalid { field: "contact.material" }
+    }
+}
+
+pub fn ContactMaterial.over(m: ContactMaterial, under: ContactMaterial) -> ContactMaterial {
+    let outer = m
+    outer.inner = under.inner + 2.0 * under.thickness
+    outer
+}
+
+pub fn ContactMaterial.gap(m: ContactMaterial, capsule: floki_math.Capsule, p: floki_math.Vec3) -> f64 {
+    let shape: floki_math.Sdf = .Segment { capsule }
+    shape.distance(p) - m.inner - m.thickness
+}
+
+@derive(Copy, Eq)
+pub struct Barrier {
+    pub energy: f64
+    pub force: f64
+}
+
+/// C-IPC offset barrier in normalized squared distance. The factored form
+/// (d - xi)(d + xi) retains precision near a large collider. Force is -dE/dd.
+pub fn ContactMaterial.barrier(m: ContactMaterial, gap: f64, xi: f64) -> Barrier {
+    if gap >= m.d_hat { return Barrier { energy: 0.0, force: 0.0 } }
+    if gap <= 0.0 { return Barrier { energy: std.f64.INFINITY, force: std.f64.INFINITY } }
+    let scale = m.d_hat * (2.0 * xi + m.d_hat)
+    let u = gap * (2.0 * xi + gap) / scale
+    let r = 1.0 - u
+    let log_u = std.f64.ln(u)
+    let k = m.stiffness * m.d_hat * m.d_hat
+    Barrier {
+        energy: -k * r * r * log_u,
+        force: k * (r * r / u - 2.0 * r * log_u) * 2.0 * (xi + gap) / scale,
+    }
+}
+
+/// Minimize the scalar inertial potential plus barrier on the feasible
+/// interval. Every energy evaluation stays strictly outside the offset.
+priv fn normal_step(m: ContactMaterial, gap: f64, xi: f64, mobility: f64) -> f64 {
+    if gap >= m.d_hat { return 0.0 }
+    let lo = std.f64.max(0.0, gap)
+    let hi = m.d_hat
+    for _ in 0..36 {
+        let mid = 0.5 * (lo + hi)
+        if mid - gap < mobility * m.barrier(mid, xi).force { lo = mid } else { hi = mid }
+    }
+    hi - gap
+}
+
+@derive(Eq)
+pub struct ContactStats {
+    pub max_penetration: f64 = 0.0
+    /// Smallest final external signed gap, also including active self pairs.
+    pub min_gap: f64 = std.f64.INFINITY
+    /// Remaining penetration or unresolved swept half-space violation.
+    pub residual: f64 = 0.0
+    pub peak_projection: f64 = 0.0
+    pub max_strain: f64 = 0.0
+    pub iterations: u64 = 0
+    pub substeps: u64 = 0
+    pub contacts: u64 = 0
+    pub ccd_hits: u64 = 0
+    pub max_slip: f64 = 0.0
+    pub normal_impulse: f64 = 0.0
+    pub converged: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ClothTriangle { pub a: u64, pub b: u64, pub c: u64 }
+
+/// Points and edges use repeated vertices. Witnesses carry barycentric
+/// weights so projection transfers impulses to the right degrees of freedom.
+@derive(Eq)
+pub struct ContactPatch {
+    pub a: floki_math.Vec3
+    pub b: floki_math.Vec3
+    pub c: floki_math.Vec3
+}
+
+pub fn ContactPatch.point(p: floki_math.Vec3) -> ContactPatch { ContactPatch { a: p, b: p, c: p } }
+
+pub fn ContactPatch.edge(a: floki_math.Vec3, b: floki_math.Vec3) -> ContactPatch {
+    ContactPatch { a, b, c: b }
+}
+
+priv fn patch_at(f: ClothTriangle, nodes: [Particle]) -> ContactPatch {
+    ContactPatch { a: nodes[f.a].position, b: nodes[f.b].position, c: nodes[f.c].position }
+}
+
+priv fn blend(p: ContactPatch, w: floki_math.Vec3) -> floki_math.Vec3 {
+    p.a.scale(w.x).add(p.b.scale(w.y)).add(p.c.scale(w.z))
+}
+
+priv fn basis(i: u64) -> floki_math.Vec3 {
+    match i {
+        0 => floki_math.vec3(1.0, 0.0, 0.0),
+        1 => floki_math.vec3(0.0, 1.0, 0.0),
+        _ => floki_math.vec3(0.0, 0.0, 1.0),
+    }
+}
+
+priv fn vertex(p: ContactPatch, i: u64) -> floki_math.Vec3 {
+    match i { 0 => p.a, 1 => p.b, _ => p.c }
+}
+
+priv fn edge_count(p: ContactPatch) -> u64 { if p.b == p.c { 1 } else { 3 } }
+
+priv struct Witness {
+    priv left: floki_math.Vec3
+    priv right: floki_math.Vec3
+    priv delta: floki_math.Vec3
+    priv squared: f64
+}
+
+priv fn witness(a: ContactPatch, b: ContactPatch, u: floki_math.Vec3, v: floki_math.Vec3) -> Witness {
+    let d = blend(a, u).sub(blend(b, v))
+    Witness { left: u, right: v, delta: d, squared: d.dot(d) }
+}
+
+priv fn saturate(t: f64) -> f64 { std.f64.clamp(t, 0.0, 1.0) }
+
+/// Closest pair on two finite segments, including parallel and zero-length axes.
+priv fn edges(a: ContactPatch, b: ContactPatch, i: u64, j: u64) -> Witness {
+    let k = (i + 1) % 3
+    let l = (j + 1) % 3
+    let r = vertex(a, i).sub(vertex(b, j))
+    let x = vertex(a, k).sub(vertex(a, i))
+    let y = vertex(b, l).sub(vertex(b, j))
+    let xx = x.dot(x)
+    let xy = x.dot(y)
+    let yy = y.dot(y)
+    let rx = r.dot(x)
+    let ry = r.dot(y)
+    let cross = x.cross(y)
+    let det = cross.dot(cross)
+    let u = if det > 0.0 { saturate(y.cross(r).dot(cross) / det) } else { 0.0 }
+    let v = if yy > 0.0 { saturate((ry + xy * u) / yy) } else { 0.0 }
+    if xx > 0.0 { u = saturate((xy * v - rx) / xx) }
+    witness(a, b, basis(i).lerp(basis(k), u), basis(j).lerp(basis(l), v))
+}
+
+/// Test endpoint projections and an interior edge crossing against the face
+/// plane. When the footprint lies outside, the boundary edges own the minimum.
+priv fn face_interior(a: ContactPatch, b: ContactPatch, mut best: Witness) {
+    let u = b.b.sub(b.a)
+    let v = b.c.sub(b.a)
+    let n = u.cross(v)
+    let nn = n.dot(n)
+    if nn == 0.0 { return }
+    for i in 0..edge_count(a) {
+        let j = (i + 1) % 3
+        let p = vertex(a, i).sub(b.a)
+        let q = vertex(a, j).sub(b.a)
+        let s = p.dot(n)
+        let t = q.dot(n)
+        let count: u64 = if s * t < 0.0 { 3 } else { 2 }
+        for k in 0..count {
+            let f = if k == 2 { s / (s - t) } else { k.to_f64() }
+            let r = p.lerp(q, f)
+            let x = r.cross(v).dot(n) / nn
+            let y = u.cross(r).dot(n) / nn
+            if x < 0.0 || y < 0.0 || x + y > 1.0 { continue }
+            let candidate = witness(a, b, basis(i).lerp(basis(j), f), floki_math.vec3(1.0 - x - y, x, y))
+            if candidate.squared < best.squared { best = candidate }
+        }
+    }
+}
+
+priv fn closest(a: ContactPatch, b: ContactPatch) -> Witness {
+    let best = edges(a, b, 0, 0)
+    if a.b == a.c && b.b == b.c { return best }
+    for i in 0..edge_count(a) {
+        for j in 0..edge_count(b) {
+            if i == 0 && j == 0 { continue }
+            let candidate = edges(a, b, i, j)
+            if candidate.squared < best.squared { best = candidate }
+        }
+    }
+    if b.b != b.c { face_interior(a, b, mut best) }
+    if a.b != a.c {
+        let back = witness(b, a, best.right, best.left)
+        face_interior(b, a, mut back)
+        if back.squared < best.squared { return witness(a, b, back.right, back.left) }
+    }
+    best
+}
+
+pub fn ContactPatch.distance(a: ContactPatch, b: ContactPatch) -> f64 {
+    std.f64.sqrt(closest(a, b).squared)
+}
+
+@derive(Eq)
+pub struct PatchMotion {
+    pub start: ContactPatch
+    pub end: ContactPatch
+    pub thickness: f64 = 0.0
+}
+
+priv fn at_time(m: PatchMotion, t: f64) -> ContactPatch {
+    ContactPatch { a: m.start.a.lerp(m.end.a, t), b: m.start.b.lerp(m.end.b, t), c: m.start.c.lerp(m.end.c, t) }
+}
+
+@derive(Eq)
+pub struct SweepHit {
+    pub time: f64
+    pub normal: floki_math.Vec3
+    pub left: floki_math.Vec3
+    pub right: floki_math.Vec3
+}
+
+/// Intersect the interval of the linear sweep with the separating plane at
+/// the current closest pair. All vertex pairs must stay separated on this
+/// axis until the earliest support crossing, even if the witness changes.
+priv fn advance(a: ContactPatch, b: ContactPatch, end_a: ContactPatch, end_b: ContactPatch,
+    n: floki_math.Vec3, offset: f64, final_offset: f64) -> f64 {
+    let step = 2.0
+    for i in 0..3 {
+        for j in 0..3 {
+            let finish = vertex(end_a, i).sub(vertex(end_b, j)).dot(n) - final_offset
+            if finish > 0.0 { continue }
+            let start = vertex(a, i).sub(vertex(b, j)).dot(n) - offset
+            if start <= 0.0 { return 0.0 }
+            step = std.f64.min(step, start / (start - finish))
+        }
+    }
+    step
+}
+
+/// Conservative advancement for points, edges and triangles against moving
+/// primitives. On exhaustion return the last safe bound, never a false miss.
+priv fn sweep(a: PatchMotion, b: PatchMotion, offset: f64, final_offset: f64) -> Option<SweepHit> {
+    let time = 0.0
+    for it in 0..64 {
+        let p = at_time(a, time)
+        let q = at_time(b, time)
+        let w = closest(p, q)
+        let d = std.f64.sqrt(w.squared)
+        let xi = offset + (final_offset - offset) * time
+        let n = if d > 1e-14 { w.delta.scale(1.0 / d) } else { basis(1) }
+        let hit = SweepHit { time, normal: n, left: w.left, right: w.right }
+        if d < xi || it == 63 { return .Some(hit) }
+        let fraction = advance(p, q, a.end, b.end, n, xi, final_offset)
+        if fraction > 1.0 { return .None }
+        let next = time + (1.0 - time) * fraction
+        if d - xi <= 1e-10 || next <= time { return .Some(hit) }
+        time = next
+    }
+    .None
+}
+
+priv fn axis_motion(start: floki_math.Capsule, end: floki_math.Capsule) -> PatchMotion {
+    PatchMotion { start: ContactPatch.edge(start.a, start.b), end: ContactPatch.edge(end.a, end.b) }
+}
+
+pub fn sweep_capsule(path: PatchMotion, start: floki_math.Capsule, end: floki_math.Capsule) -> Option<SweepHit> {
+    sweep(path, axis_motion(start, end), start.radius + path.thickness, end.radius + path.thickness)
+}
+
+/// Bodies have stable order across a tick. Omitting previous means static.
+/// Panels are two-sided moving furniture or the previous garment's surface.
+pub struct ContactScene {
+    pub bodies: Vec<floki_math.Capsule>
+    pub previous: Vec<floki_math.Capsule> = []
+    pub panels: Vec<PatchMotion> = []
+    /// Solid interiors for the signed-distance audit. add_box registers
+    /// each interior along with its twelve swept surface triangles.
+    pub solids: Vec<floki_math.Aabb> = []
+    pub floor_y: f64 = 0.0
+}
+
+priv fn valid_xyz(v: floki_math.Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+priv fn valid_patch(p: ContactPatch) -> bool { valid_xyz(p.a) && valid_xyz(p.b) && valid_xyz(p.c) }
+
+priv fn valid_capsule(c: floki_math.Capsule) -> bool {
+    valid_xyz(c.a) && valid_xyz(c.b) && c.radius >= 0.0 && std.f64.is_finite(c.radius)
+}
+
+priv fn solid_box(bounds: floki_math.Aabb) -> bool {
+    let size = bounds.max.sub(bounds.min)
+    valid_xyz(bounds.min) && valid_xyz(size) && size.x > 0.0 && size.y > 0.0 && size.z > 0.0
+}
+
+pub fn ContactScene.validate(scene: ContactScene) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(scene.floor_y) || (!scene.previous.is_empty() && scene.previous.len() != scene.bodies.len()) {
+        fail .Invalid { field: "contact.scene" }
+    }
+    for body in scene.bodies {
+        if !valid_capsule(body) { fail .Invalid { field: "contact.capsule" } }
+    }
+    for body in scene.previous {
+        if !valid_capsule(body) { fail .Invalid { field: "contact.previous" } }
+    }
+    for box in scene.solids {
+        if !solid_box(box) { fail .Invalid { field: "contact.box" } }
+    }
+    for p in scene.panels {
+        if !valid_patch(p.start) || !valid_patch(p.end) || !(p.thickness >= 0.0 && std.f64.is_finite(p.thickness)) {
+            fail .Invalid { field: "contact.panel" }
+        }
+    }
+}
+
+/// Independent signed-distance audit of nodes, including pins. A non-finite
+/// result cannot pass the zero-penetration gate.
+pub fn ContactScene.max_penetration(scene: ContactScene, nodes: [Particle], material: ContactMaterial) -> f64 {
+    let depth = 0.0
+    for node in nodes {
+        let p = node.position
+        if !valid_xyz(p) { return std.f64.INFINITY }
+        depth = std.f64.max(depth, material.thickness - (p.y - scene.floor_y))
+        for c in scene.bodies { depth = std.f64.max(depth, -material.gap(c, p)) }
+        for box in scene.solids {
+            let sdf: floki_math.Sdf = .Box { bounds: box }
+            depth = std.f64.max(depth, material.thickness - sdf.distance(p))
+        }
+        for f in scene.panels {
+            depth = std.f64.max(depth, material.thickness + f.thickness - ContactPatch.point(p).distance(f.end))
+        }
+    }
+    depth
+}
+
+priv fn lower_xyz(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z))
+}
+
+priv fn upper_xyz(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z))
+}
+
+priv fn swept_bounds(m: PatchMotion) -> floki_math.Aabb {
+    let a = m.start
+    let b = m.end
+    floki_math.Aabb {
+        min: lower_xyz(lower_xyz(a.a, lower_xyz(a.b, a.c)), lower_xyz(b.a, lower_xyz(b.b, b.c))),
+        max: upper_xyz(upper_xyz(a.a, upper_xyz(a.b, a.c)), upper_xyz(b.a, upper_xyz(b.b, b.c))),
+    }
+}
+
+priv fn nearby(a: floki_math.Aabb, b: floki_math.Aabb, r: f64) -> bool {
+    a.max.x + r >= b.min.x && b.max.x + r >= a.min.x &&
+    a.max.y + r >= b.min.y && b.max.y + r >= a.min.y &&
+    a.max.z + r >= b.min.z && b.max.z + r >= a.min.z
+}
+
+priv fn patch_path(f: ClothTriangle, before: [Particle], nodes: [Particle]) -> PatchMotion {
+    PatchMotion { start: patch_at(f, before), end: patch_at(f, nodes) }
+}
+
+/// At an active floor constraint only the tangent components of a downward
+/// correction remain mobile. Reassign the missing normal work to free nodes.
+priv fn contact_weight(p: Particle, ny: f64, floor: f64) -> f64 {
+    if ny < 0.0 && p.position.y <= floor {
+        return p.inverse_mass * std.f64.max(0.0, 1.0 - ny * ny)
+    }
+    p.inverse_mass
+}
+
+priv fn patch_mass(f: ClothTriangle, w: floki_math.Vec3, nodes: [Particle], ny: f64, floor: f64) -> f64 {
+    w.x * w.x * contact_weight(nodes[f.a], ny, floor) + w.y * w.y * contact_weight(nodes[f.b], ny, floor) +
+        w.z * w.z * contact_weight(nodes[f.c], ny, floor)
+}
+
+priv fn shift_node(mut nodes: Vec<Particle>, i: u64, w: f64, change: floki_math.Vec3) {
+    if w == 0.0 { return }
+    let p = nodes[i]
+    nodes[i].position = p.position.add(change.scale(w * p.inverse_mass))
+}
+
+priv fn displace_patch(mut nodes: Vec<Particle>, f: ClothTriangle, w: floki_math.Vec3, change: floki_math.Vec3, floor: f64) {
+    shift_node(mut nodes, f.a, w.x, change)
+    shift_node(mut nodes, f.b, w.y, change)
+    shift_node(mut nodes, f.c, w.z, change)
+    if change.y < 0.0 {
+        let indices = [f.a, f.b, f.c]
+        for i in indices {
+            if nodes[i].inverse_mass > 0.0 && nodes[i].position.y < floor { nodes[i].position.y = floor }
+        }
+    }
+}
+
+priv struct ContactPass {
+    priv material: ContactMaterial
+    priv dt: f64
+    priv audit: bool = false
+    priv barrier: bool = true
+    priv floor: f64 = 0.0
+    priv cache_planes: bool = false
+    priv planes: Vec<MeshPlane> = []
+    priv stats: ContactStats
+}
+
+priv fn record_gap(mut pass: ContactPass, gap: f64) {
+    pass.stats.min_gap = std.f64.min(pass.stats.min_gap, gap)
+    pass.stats.max_penetration = std.f64.max(pass.stats.max_penetration, -gap)
+}
+
+/// Coulomb cone on relative displacement. The normal multiplier is in
+/// position units here, so both sticking and sliding use the same dt.
+priv fn response(mut pass: ContactPass, gap: f64, xi: f64, n: floki_math.Vec3,
+    displacement: floki_math.Vec3, inv_mass: f64) -> floki_math.Vec3 {
+    let m = pass.material
+    // Coupled half-spaces converge asymptotically if projected exactly onto
+    // the boundary. Aim just inside the open feasible band. Audit against the
+    // original physical offset, without a tolerance on penetration.
+    let push = if pass.barrier { normal_step(m, gap, xi, inv_mass * pass.dt * pass.dt) }
+        else { m.d_hat * 0.01 - gap }
+    let tangent = displacement.sub(n.scale(displacement.dot(n)))
+    let slip = tangent.length()
+    // Apply the Coulomb cone once to the accepted prediction. Re-applying
+    // it inside every elastic iteration incorrectly welds a moving contact.
+    let friction = if !pass.barrier { 0.0 }
+        else if slip <= m.static_friction * push { slip } else { m.kinetic_friction * push }
+    let delta = if slip > 0.0 { n.scale(push).sub(tangent.scale(friction / slip)) } else { n.scale(push) }
+    pass.stats.residual = std.f64.max(pass.stats.residual, push)
+    pass.stats.peak_projection = std.f64.max(pass.stats.peak_projection, push)
+    pass.stats.contacts += 1
+    pass.stats.max_slip = std.f64.max(pass.stats.max_slip, slip - friction)
+    pass.stats.normal_impulse += push / (inv_mass * pass.dt)
+    delta.scale(1.0 / inv_mass)
+}
+
+priv fn floor_contact(mut pass: ContactPass, mut nodes: Vec<Particle>, old: Particle, i: u64, floor_y: f64) {
+    let p = nodes[i]
+    let xi = pass.material.thickness
+    let gap = (p.position.y - floor_y) - xi
+    if pass.audit { record_gap(mut pass, gap); return }
+    if p.inverse_mass <= 0.0 || gap >= pass.material.d_hat || (!pass.barrier && gap > 0.0) { return }
+    let d = response(mut pass, gap, xi, basis(1), p.position.sub(old.position), p.inverse_mass)
+    nodes[i].position = p.position.add(d.scale(p.inverse_mass))
+}
+
+/// A free edge, triangle or point against a kinematic shape or another free
+/// face. First solve the swept half-space, never the exit face of a tunnel.
+priv fn pair_contact(mut pass: ContactPass, mut nodes: Vec<Particle>, f: ClothTriangle, other: Option<ClothTriangle>,
+    a: PatchMotion, b: PatchMotion, start_offset: f64, xi: f64) {
+    let radius = std.f64.max(start_offset, xi) + pass.material.d_hat
+    let bounds_a = swept_bounds(a)
+    let bounds_b = swept_bounds(b)
+    if !nearby(bounds_a, bounds_b, radius) {
+        // A remote pair can improve the minimum distance, but cannot hit.
+        if pass.audit && nearby(bounds_a, bounds_b, xi + pass.stats.min_gap) {
+            record_gap(mut pass, a.end.distance(b.end) - xi)
+        }
+        return
+    }
+    let near = closest(a.end, b.end)
+    let distance = std.f64.sqrt(near.squared)
+    let gap = distance - xi
+    if pass.audit { record_gap(mut pass, gap) }
+    let u = near.left
+    let v = near.right
+    let n = if distance > 1e-14 { near.delta.scale(1.0 / distance) } else { basis(1) }
+    if sweep(a, b, start_offset, xi) is .Some(hit) {
+        let height = blend(a.end, hit.left).sub(blend(b.end, hit.right)).dot(hit.normal) - xi
+        if height <= 0.0 {
+            if pass.audit {
+                pass.stats.residual = std.f64.max(pass.stats.residual, -height)
+                return
+            }
+            pass.stats.ccd_hits += 1
+            u = hit.left
+            v = hit.right
+            n = hit.normal
+            gap = height
+        }
+    }
+    if pass.audit || gap >= pass.material.d_hat { return }
+    if pass.cache_planes {
+        let level = if other.is_some() { xi } else { xi + blend(b.end, v).dot(n) }
+        pass.planes.push(MeshPlane { f, other, u, v, normal: n, level })
+    }
+    if !pass.barrier && gap > 0.0 { return }
+    let w = patch_mass(f, u, nodes, n.y, pass.floor)
+    if other is .Some(g) { w += patch_mass(g, v, nodes, -n.y, pass.floor) }
+    if w <= 0.0 { return }
+    let da = blend(a.end, u).sub(blend(a.start, u))
+    let db = blend(b.end, v).sub(blend(b.start, v))
+    let change = response(mut pass, gap, xi, n, da.sub(db), w)
+    displace_patch(mut nodes, f, u, change, pass.floor)
+    if other is .Some(g) { displace_patch(mut nodes, g, v, change.scale(-1.0), pass.floor) }
+}
+
+priv fn environment_contacts(mut pass: ContactPass, mut nodes: Vec<Particle>, before: [Particle],
+    scene: ContactScene, f: ClothTriangle) {
+    let layer = pass.material.thickness + pass.material.inner
+    for i in 0..scene.bodies.len() {
+        let c = scene.bodies[i]
+        let prev = if scene.previous.is_empty() { c } else { scene.previous[i] }
+        let a = patch_path(f, before, nodes)
+        pair_contact(mut pass, mut nodes, f, .None, a, axis_motion(prev, c), prev.radius + layer, c.radius + layer)
+    }
+    for panel in scene.panels {
+        let a = patch_path(f, before, nodes)
+        let xi = panel.thickness + pass.material.thickness
+        pair_contact(mut pass, mut nodes, f, .None, a, panel, xi, xi)
+    }
+}
+
+priv fn run_contacts(mut pass: ContactPass, mut nodes: Vec<Particle>, before: [Particle], scene: ContactScene,
+    faces: [ClothTriangle], self_collision: bool) {
+    pass.floor = scene.floor_y + pass.material.thickness + pass.material.d_hat * 1e-6
+    pass.planes.clear()
+    for i in 0..nodes.len() {
+        floor_contact(mut pass, mut nodes, before[i], i, scene.floor_y)
+        if faces.is_empty() {
+            environment_contacts(mut pass, mut nodes, before, scene, ClothTriangle { a: i, b: i, c: i })
+        }
+    }
+    for f in faces { environment_contacts(mut pass, mut nodes, before, scene, f) }
+    if !self_collision { return }
+    if !faces.is_empty() { self_contacts(mut pass, mut nodes, before, faces); return }
+    let points = Vec.with_capacity<ClothTriangle>(nodes.len())
+    for i in 0..nodes.len() { points.push(ClothTriangle { a: i, b: i, c: i }) }
+    self_contacts(mut pass, mut nodes, before, points)
+}
+
+/// Resolve a prediction and audit the complete final mesh, including pinned
+/// features. An empty index buffer denotes isolated points. The caller owns
+/// prediction and commits only converged results. dt is in seconds.
+pub fn ContactScene.resolve(scene: ContactScene, mut nodes: Vec<Particle>, before: [Particle],
+    faces: [ClothTriangle], m: ContactMaterial, dt: f64, self_collision: bool) -> ContactStats fails { floki_core.FlokiError } {
+    scene.validate()?
+    m.validate()?
+    if !(dt > 0.0 && std.f64.is_finite(dt)) || nodes.len() != before.len() || nodes.is_empty() {
+        fail .Invalid { field: "contact.step" }
+    }
+    for i in 0..nodes.len() {
+        let p = nodes[i]
+        if !valid_xyz(p.position) || !valid_xyz(before[i].position) || p.id != before[i].id ||
+            !(p.inverse_mass >= 0.0 && std.f64.is_finite(p.inverse_mass)) {
+            fail .Invalid { field: "contact.node" }
+        }
+    }
+    for f in faces {
+        if f.a >= nodes.len() || f.b >= nodes.len() || f.c >= nodes.len() {
+            fail .Invalid { field: "contact.index" }
+        }
+    }
+    let pass = ContactPass { material: m, dt, stats: ContactStats { substeps: 1 } }
+    for it in 0..m.iterations {
+        pass.barrier = it == 0
+        pass.stats.iterations = it + 1
+        pass.stats.residual = 0.0
+        run_contacts(mut pass, mut nodes, before, scene, faces, self_collision)
+        if pass.stats.residual == 0.0 { break }
+    }
+    pass.audit = true
+    pass.stats.residual = 0.0
+    run_contacts(mut pass, mut nodes, before, scene, faces, self_collision)
+    let depth = scene.max_penetration(nodes, m)
+    pass.stats.max_penetration = std.f64.max(pass.stats.max_penetration, depth)
+    if depth > 0.0 { pass.stats.min_gap = std.f64.min(pass.stats.min_gap, -depth) }
+    pass.stats.residual = std.f64.max(pass.stats.residual, pass.stats.max_penetration)
+    pass.stats.converged = pass.stats.residual == 0.0 && std.f64.is_finite(pass.stats.normal_impulse)
+    pass.stats
+}
+
+@derive(Copy)
+priv struct SweepBox { priv index: u64, priv bounds: floki_math.Aabb }
+
+priv fn incident(f: ClothTriangle, i: u64) -> bool { f.a == i || f.b == i || f.c == i }
+
+/// Sort once per pass on the swept lower X bound. A displaced primitive can
+/// enter a new pair, so the final audit rebuilds the broad phase from scratch.
+priv fn self_contacts(mut pass: ContactPass, mut nodes: Vec<Particle>, before: [Particle], faces: [ClothTriangle]) {
+    let order = Vec.with_capacity<SweepBox>(faces.len())
+    for i in 0..faces.len() {
+        order.push(SweepBox { index: i, bounds: swept_bounds(patch_path(faces[i], before, nodes)) })
+    }
+    order.sort_by { a, b =>
+        if a.bounds.min.x < b.bounds.min.x { .Less }
+        else if a.bounds.min.x > b.bounds.min.x { .Greater }
+        else { a.index.cmp(b.index) }
+    }
+    let xi = 2.0 * pass.material.thickness
+    let range = xi + pass.material.d_hat
+    for i in 0..order.len() {
+        let f = faces[order[i].index]
+        let box = order[i].bounds
+        for j in (i + 1)..order.len() {
+            if order[j].bounds.min.x > box.max.x + range { break }
+            let g = faces[order[j].index]
+            if incident(g, f.a) || incident(g, f.b) || incident(g, f.c) || !nearby(box, order[j].bounds, range) { continue }
+            let a = patch_path(f, before, nodes)
+            let b = patch_path(g, before, nodes)
+            pair_contact(mut pass, mut nodes, f, .Some(g), a, b, xi, xi)
+        }
+    }
+}
+
+priv fn contact_steps(wind: floki_math.Vec3, dt: f64) -> u64 fails { floki_core.FlokiError } {
+    if !valid_xyz(wind) || !(dt > 0.0 && dt <= 1.0 / 15.0) { fail .Invalid { field: "contact.dt" } }
+    std.f64.max(1.0, std.f64.ceil(dt / DT)).to_u64()
+}
+
+priv fn interpolate_capsule(a: floki_math.Capsule, b: floki_math.Capsule, t: f64) -> floki_math.Capsule {
+    floki_math.Capsule { a: a.a.lerp(b.a, t), b: a.b.lerp(b.b, t), radius: a.radius + (b.radius - a.radius) * t }
+}
+
+priv fn subscene(scene: ContactScene, start: f64, end: f64) -> ContactScene {
+    let part = ContactScene { bodies: [], floor_y: scene.floor_y, solids: scene.solids.clone() }
+    for i in 0..scene.bodies.len() {
+        let c = scene.bodies[i]
+        let prev = if scene.previous.is_empty() { c } else { scene.previous[i] }
+        part.previous.push(interpolate_capsule(prev, c, start))
+        part.bodies.push(interpolate_capsule(prev, c, end))
+    }
+    for p in scene.panels {
+        part.panels.push(PatchMotion { start: at_time(p, start), end: at_time(p, end), thickness: p.thickness })
+    }
+    part
+}
+
+priv fn add_impulses(mut total: ContactStats, r: ContactStats) {
+    total.contacts += r.contacts
+    total.ccd_hits += r.ccd_hits
+    total.peak_projection = std.f64.max(total.peak_projection, r.peak_projection)
+    total.max_strain = std.f64.max(total.max_strain, r.max_strain)
+    total.max_slip = std.f64.max(total.max_slip, r.max_slip)
+    total.normal_impulse += r.normal_impulse
+}
+
+priv fn accumulate_pass(mut total: ContactStats, r: ContactStats) {
+    add_impulses(mut total, r)
+    total.min_gap = std.f64.min(total.min_gap, r.min_gap)
+    total.max_penetration = std.f64.max(total.max_penetration, r.max_penetration)
+    total.residual = std.f64.max(total.residual, r.residual)
+    total.iterations += r.iterations
+    total.substeps += r.substeps
+    total.converged = total.converged && r.converged
+}
+
+priv fn panel_quad(mut scene: ContactScene, p: floki_math.Vec3, u: floki_math.Vec3, v: floki_math.Vec3) {
+    let first = ContactPatch { a: p, b: p.add(u), c: p.add(v) }
+    let second = ContactPatch { a: first.c, b: first.b, c: first.b.add(v) }
+    scene.panels.push(PatchMotion { start: first.clone(), end: first })
+    scene.panels.push(PatchMotion { start: second.clone(), end: second })
+}
+
+/// Add a closed box as twelve finite collision faces. Start outside the box,
+/// just as with a panel, so continuous contact preserves the initial side.
+pub fn ContactScene.add_box(mut scene: ContactScene, bounds: floki_math.Aabb) -> () fails { floki_core.FlokiError } {
+    let size = bounds.max.sub(bounds.min)
+    if !solid_box(bounds) { fail .Invalid { field: "contact.box" } }
+    scene.solids.push(bounds)
+    let x = basis(0).scale(size.x)
+    let y = basis(1).scale(size.y)
+    let z = basis(2).scale(size.z)
+    panel_quad(mut scene, bounds.min, x, y)
+    panel_quad(mut scene, bounds.min.add(z), x, y)
+    panel_quad(mut scene, bounds.min, x, z)
+    panel_quad(mut scene, bounds.min.add(y), x, z)
+    panel_quad(mut scene, bounds.min, y, z)
+    panel_quad(mut scene, bounds.min.add(x), y, z)
+}
