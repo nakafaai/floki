@@ -50,3 +50,9 @@ Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the native de
 ## Exit codes
 
 Successful commands print JSON and exit 0. Status 1 denotes invalid data, a failed check, unavailable hardware or an I/O failure. Status 2 denotes incorrect command syntax. See the [command parser](cli.blood) and [frame selection rules](jobs.blood) for exact arguments.
+
+## Audit source types and package grants
+
+Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
+
+The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to package or license grants. Review the content and update the policy whenever an authorized grant changes.
