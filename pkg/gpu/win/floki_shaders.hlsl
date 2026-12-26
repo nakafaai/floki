@@ -48,7 +48,7 @@ struct Node { float4 lowSkip, highId; };
 struct Ground { float4 normalDepth, rgbIndex; };
 struct Wash { uint pigment; float depth, vx, vy; };
 struct Ray { float3 origin, direction, reciprocal; };
-struct Hit { float t; int index; };
+struct Hit { float t; int index; float4 veil; };
 
 #ifndef __METAL_VERSION__
 StructuredBuffer<Frame> parameters : register(t0);
@@ -191,22 +191,39 @@ uint mixBits(uint v) {
     return v^(v>>16u);
 }
 
-// Coverage is decided before committing depth and normal. The same pixel
-// and object use the same threshold for the front and underlying ray.
-float particleCoverage(Item it, Ray r, float t, float seconds) {
-    float3 p = localPoint(it,r.origin+r.direction*t);
-    float3 n = turn(it.rotation,normalAt(it,p));
-    float facing = -dot(n,r.direction);
-    float opacity = it.alphaSdf.x*(0.78+0.22*sin(4.0*seconds+float(it.ids.z)));
-    if (it.alphaSdf.y > 0.0) opacity *= smoothstep(0.0,it.alphaSdf.y,abs(facing));
-    return opacity*saturate(facing*1.5);
+// The Metal and D3D12 kernels use the same normalized local footprint as
+// the Vulkan ray query. A decal lies in XZ, a particle is an ellipsoid.
+float coverage(Item it, Ray r, float t) {
+    float3 e = extent(it);
+    float3 p = localPoint(it,r.origin+r.direction*t)/e;
+    uint mesh = it.ids.x;
+    float alpha = 1.0;
+    if (mesh == 9u) {
+        alpha = smoothstep(0.0,0.65,1.0-dot(p.xz,p.xz));
+    } else if (mesh == 2u || mesh == 5u || mesh == 8u) {
+        float3 d = normalize(turn(float4(-it.rotation.xyz,it.rotation.w),r.direction)/e);
+        float3 offset = p-d*dot(p,d);
+        alpha = smoothstep(0.0,max(0.65,it.alphaSdf.y),1.0-dot(offset,offset));
+    } else {
+        float3 a = abs(p);
+        float edge = max(min(a.x,a.y),min(max(a.x,a.y),a.z));
+        alpha = smoothstep(0.0,max(0.12,it.alphaSdf.y),1.0-edge);
+    }
+    return alpha;
 }
 
-Hit traceRay(Ray r, float limit, uint nodeCount, int ignore, bool shadow,
-             uint coverageSeed, float seconds GEOMETRY) {
+float flicker(uint2 ticks, uint id) {
+    float clock = float(ticks.y&3u)+float(ticks.x)/4294967296.0;
+    float phase = float(mixBits(id)>>8u)*(1.0/16777216.0);
+    return 0.78+0.22*sin(6.28318530718*(2.75*clock+phase));
+}
+
+// A shadow only needs the nearest caster, never a stack of colour layers.
+Hit shadowHit(Ray r, float limit, uint nodeCount, int owner GEOMETRY) {
     Hit hit;
     hit.t = limit;
     hit.index = -1;
+    hit.veil = float4(0,0,0,1);
     uint j = 0;
     DYNAMIC while (j < nodeCount) {
         Node node = nodes[j];
@@ -217,21 +234,79 @@ Hit traceRay(Ray r, float limit, uint nodeCount, int ignore, bool shadow,
         }
         ++j;
         int idx = int(node.highId.w);
-        if (idx < 0 || idx == ignore) continue;
+        if (idx < 0 || idx == owner) continue;
         Item it = items[idx];
-        if (it.alphaSdf.x <= 0.0 || (shadow && ((it.ids.w&3u) != 0u || it.ids.y == 6u))) continue;
-        bool particle = it.ids.x == 8u;
-        if (particle && it.alphaSdf.x <= 0.5/255.0) continue;
-        float coin = float(mixBits(coverageSeed^it.ids.z)>>8u)*(1.0/16777216.0);
-        if (particle && !shadow && coin >= it.alphaSdf.x) continue;
-        float d = intersectItem(it,r,hit.t);
-        if (d < hit.t) {
-            if (particle && !shadow) {
-                if (coin >= particleCoverage(it,r,d,seconds)) continue;
-            }
-            hit.t = d;
+        if (it.alphaSdf.x <= 0.0 || (it.ids.w&3u) != 0u || it.ids.y == 6u) continue;
+        float t = intersectItem(it,r,hit.t);
+        if (t < hit.t) {
+            hit.t = t;
             hit.index = idx;
         }
+    }
+    return hit;
+}
+
+#define FRONT_CAPACITY 16
+Hit traceRay(Ray r, float limit, uint nodeCount, uint2 ticks GEOMETRY) {
+    Hit hit;
+    hit.t = limit;
+    hit.index = -1;
+    hit.veil = float4(0,0,0,1);
+    float4 front[FRONT_CAPACITY]; // distance, instance, opacity, key
+    FIXED for (uint slot = 0; slot < FRONT_CAPACITY; ++slot) front[slot] = float4(0,0,0,0);
+    uint count = 0;
+    uint j = 0;
+    DYNAMIC while (j < nodeCount) {
+        Node node = nodes[j];
+        float2 span = interval(r,node.lowSkip.xyz,node.highId.xyz);
+        if (span.y < max(0.0,span.x) || span.x > hit.t) {
+            j = uint(node.lowSkip.w);
+            continue;
+        }
+        ++j;
+        int idx = int(node.highId.w);
+        if (idx < 0) continue;
+        Item it = items[idx];
+        if (it.alphaSdf.x <= 0.0) continue;
+        float t = intersectItem(it,r,hit.t);
+        if (t >= hit.t) continue;
+        bool glass = (it.ids.w&4u) != 0u;
+        if (!glass && it.alphaSdf.x == 1.0) {
+            hit.t = t;
+            hit.index = idx;
+            continue;
+        }
+        float opacity = it.alphaSdf.x*(glass ? 1.0 : coverage(it,r,t));
+        if (opacity <= 0.0) continue;
+        // A BVH leaf occurs once. Only glass can replace an existing layer.
+        uint k = count;
+        if (glass) {
+            FIXED for (uint g = 0; g < FRONT_CAPACITY; ++g) {
+                if (g == count) break;
+                if (front[g].w < 0.0) { k = g; break; }
+            }
+        }
+        if (k < count) {
+            if (front[k].x < t || (front[k].x == t && front[k].y <= float(idx))) continue;
+        } else count = min(uint(FRONT_CAPACITY),count+1u);
+        FIXED for (uint shift = 0; shift < FRONT_CAPACITY; ++shift) {
+            if (k == 0) break;
+            float4 prev = front[k-1];
+            if (prev.x < t || (prev.x == t && prev.y < float(idx))) break;
+            if (k < FRONT_CAPACITY) front[k] = prev;
+            --k;
+        }
+        if (k < FRONT_CAPACITY) front[k] = float4(t,float(idx),opacity,glass ? -1.0 : float(idx));
+    }
+    DYNAMIC for (uint k = 0; k < count; ++k) {
+        float4 layer = front[k];
+        if (layer.x >= hit.t) break;
+        Item it = items[uint(layer.y)];
+        float3 dye = it.pigmentWear.xyz;
+        if (layer.w >= 0.0 && it.ids.x == 8u && ((it.ids.w&1u) != 0u || it.ids.y == 6u))
+            dye *= 1.2*flicker(ticks,it.ids.z);
+        hit.veil.rgb += dye*(hit.veil.a*layer.z);
+        hit.veil.a *= 1.0-layer.z;
     }
     return hit;
 }
@@ -346,7 +421,7 @@ float3 illuminate(Hit hit, Ray ray, float3 pos, float3 n, float3 base, uint mate
         float vis = 1.0;
         if (lamp.castShadow != 0u && cosine > 0.0 && f.lens.w > 0.0) {
             Ray shadowRay = makeRay(pos+n*0.0015,dir);
-            Hit blocker = traceRay(shadowRay,range-0.002,f.sizes.z,hit.index,true,0u,0.0 GEOM_CALL);
+            Hit blocker = shadowHit(shadowRay,range-0.002,f.sizes.z,hit.index GEOM_CALL);
             if (blocker.index >= 0) {
                 Item occ = items[blocker.index];
                 float penumbra = max(0.001,lamp.softness*blocker.t);
@@ -387,9 +462,10 @@ Pigment shade(Hit hit, Ray ray, float2 seed, FRAME GEOMETRY) {
         float3 localNormal = normalAt(it,p);
         result.normal = turn(it.rotation,localNormal);
         float3 base = surfacePaint(it,p,localNormal,seed);
-        if ((it.ids.w&1u) != 0u || it.ids.y == 6u)
+        if ((it.ids.w&1u) != 0u || it.ids.y == 6u) {
             result.color = base*1.35+0.26*f.warm.rgb;
-        else result.color = illuminate(hit,ray,pos,result.normal,base,it.ids.y,f GEOM_CALL);
+            if (it.ids.x == 8u) result.color *= flicker(f.clockSeed.xy,it.ids.z);
+        } else result.color = illuminate(hit,ray,pos,result.normal,base,it.ids.y,f GEOM_CALL);
     }
     return result;
 }
@@ -417,40 +493,28 @@ void paint(uint3 groupPixel : SV_DispatchThreadID) {
     float3 end = b.xyz/max(1e-8,b.w);
     Ray ray = makeRay(start,unitVector(end-start));
     float limit = length(end-start);
-    float seconds = float(f.clockSeed.y%1024u)*4.294967296+float(f.clockSeed.x)*1e-9;
-    uint coverageSeed = mixBits((xy.y*size.x+xy.x)^f.clockSeed.z)^f.clockSeed.w;
-    Hit hit = traceRay(ray,limit,f.sizes.z,-1,false,coverageSeed,seconds GEOM_CALL);
+    Hit hit = traceRay(ray,limit,f.sizes.z,f.clockSeed.xy GEOM_CALL);
     float2 seed = float2(f.clockSeed.zw%uint2(541u,571u))*0.021;
     Pigment pigment = shade(hit,ray,seed,f GEOM_CALL);
-    float3 rgb = pigment.color;
+    float3 rgb = hit.veil.rgb+hit.veil.a*pigment.color;
     float3 normal = pigment.normal;
     float depth = 1e5;
-    // Reserve -1 for sky. Negative indices below -1 identify particles so
-    // every Sobel tap can classify them without looking up a second buffer.
-    int indexTag = hit.index;
     if (hit.index >= 0) {
-        Item it = items[hit.index];
         float3 pos = start+ray.direction*hit.t;
         depth = max(0.001,dot(f.vp[3],float4(pos,1)));
         if (abs(f.vp[3].w-1.0) < 1e-6 && dot(f.vp[3].xyz,f.vp[3].xyz) < 1e-8)
             depth = length(pos-f.eye.xyz);
         else if (f.eye.w > 0.0) depth = max(0.001,dot(f.vp[3].xyz,pos-f.eye.xyz));
-        float opacity = it.alphaSdf.x;
-        if (it.ids.x == 8u) {
-            indexTag = -2-hit.index;
-            opacity = 1.0;
-        }
-        else if (it.alphaSdf.y > 0.0) opacity *= smoothstep(0.0,it.alphaSdf.y,abs(dot(normal,ray.direction)));
-        if (opacity < 0.999) {
-            Hit under = traceRay(ray,limit,f.sizes.z,hit.index,false,coverageSeed,seconds GEOM_CALL);
-            rgb = lerp(shade(under,ray,seed,f GEOM_CALL).color,rgb,opacity);
-        }
     }
     // A soft shoulder preserves bright practicals without glossy highlights.
     rgb = sqrt(saturate(rgb/(0.92+0.34*rgb)));
     Ground g;
     g.normalDepth = float4(normal,depth);
-    g.rgbIndex = float4(rgb,float(indexTag));
+    int tag = hit.index;
+    if (hit.index >= 0) {
+        if (items[hit.index].ids.x == 8u) tag = -2-hit.index;
+    }
+    g.rgbIndex = float4(rgb,float(tag));
     groundOut[xy.y*size.x+xy.x] = g;
 }
 
@@ -510,9 +574,7 @@ void outline(uint3 groupPixel : SV_DispatchThreadID) {
         FIXED for (int i = -1; i <= 1; ++i) {
             int2 pos = int2(xy)+int2(i,j)*radius;
             Ground tap = ground[pixelIndex(pos,size)];
-            // Stochastic particle coverage is a pigment wash, not a series
-            // of tiny hard surfaces. Reconstruct the local coverage while
-            // keeping those samples out of the solid silhouette gradient.
+            // Only fully opaque particles own depth and need a softened outline.
             if (particle || tap.rgbIndex.w < -1.0) {
                 float weight = float((2-abs(i))*(2-abs(j)))/16.0;
                 mist += tap.rgbIndex.rgb*weight;
