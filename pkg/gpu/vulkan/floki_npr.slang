@@ -179,18 +179,44 @@ uint shadowHits(float3 p, float3 toLight, GpuLightRecord light, float rotation, 
 float3 pigment(float2 uv, InstanceRecord obj, Surface s, float brush, float3 paperColor) {
     uint id = obj.object_id;
     float mottling = noise(uv * 4.0, id);
-    float tooth = noise(uv * float2(67.0, 32.0), id);
-    float paint = 1.0 + 0.13 * (brush - 0.5);
+    float tooth = noise(uv * float2(24.0, 11.0), id);
+    float paint = 1.0 + 0.08 * (brush - 0.5);
     if (obj.material_id == 1u)
-        paint += 0.085 * sin(uv.y * 180.0 + 12.0 * noise(uv * float2(2.0, 14.0), id));
-    if (obj.material_id == 2u) paint += 0.15 * (tooth - 0.5) + 0.12 * (mottling - 0.5);
+        paint += 0.056 * sin(uv.y * 96.0 + 12.0 * noise(uv * float2(2.0, 14.0), id));
+    if (obj.material_id == 2u) paint += 0.08 * (tooth - 0.5) + 0.12 * (mottling - 0.5);
     if (obj.material_id == 3u) {
         float2 joint = abs(frac(uv * 3.0) - 0.5);
         paint *= 1.0 - 0.43 * smoothstep(0.47, 0.495, max(joint.x, joint.y));
     }
     if (obj.material_id == 4u) paint += 0.08 * sin(uv.x * 49.0 + mottling * 6.0) + 0.1 * (tooth - 0.5);
     paint *= 1.0 - 0.50 * s.grime * mottling - 0.40 * s.stain * smoothstep(0.34, 0.64, mottling);
-    return lerp(float3(s.r, s.g, s.b) * paint, paperColor, s.wear * smoothstep(0.68, 0.92, tooth));
+    return lerp(float3(s.r, s.g, s.b) * paint, paperColor, 0.32 * s.wear * smoothstep(0.66, 0.95, tooth));
+}
+
+// Band the surface orientation. Distance and visibility are continuous
+// envelopes, so moving a lamp cannot stamp a circular step on a flat wall.
+float celLight(float facing, float fade, float up, uint bands, float paint) {
+    float feather = 0.06 + 0.12 / float(bands);
+    float mid = smoothstep(0.18 - feather, 0.18 + feather, facing);
+    float high = smoothstep(0.65 - feather, 0.65 + feather, facing);
+    float cel = bands == 2u ? smoothstep(0.31, 0.51, facing) : 0.44 * mid + 0.56 * high;
+    float cone = 0.16 + 0.84 * smoothstep(0.35, 0.93, up);
+    return lerp(cel, facing, 0.12) * fade * lerp(1.0, cone, paint);
+}
+
+// Palette anchors in the renderer's square-root transfer space.
+// Keep neutral art neutral, and retain blue practicals as a dim counterlight.
+float3 lampDye(float3 tint, float chroma) {
+    float key = smoothstep(-0.52, -0.08, tint.r - tint.b);
+    float3 amber = float3(244, 174, 82) / 255.0;
+    return lerp(tint, amber * amber, chroma * key * 0.76) * lerp(1.0, 0.16 + 1.14 * key, chroma);
+}
+
+float3 nightWash(float3 base, float3 cool, float chroma, float rim, float ao) {
+    float3 indigo = float3(17, 27, 58) / 255.0;
+    float value = saturate(dot(base, float3(0.9, 1.5, 0.6)));
+    float3 shade = lerp(cool * 0.065, indigo * indigo, chroma);
+    return (shade * value + base * (0.038 + 0.10 * rim)) * (ao * saturate(cool.r + cool.g + cool.b));
 }
 
 uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
@@ -219,34 +245,36 @@ uint4 shade(uint2 xy, FramePacket f, SceneParams sc, uint seed) {
     float3 p = position + n * max(0.00025, hit.t * 0.000015);
     float3 local = hit.local * float3(s.size_x, s.size_y, s.size_z) * obj.scale;
     float2 paper = local.xy + local.z * float2(0.61, 0.79);
-    float brush = noise(paper * float2(16.0, 42.0), obj.object_id);
+    float brush = noise(paper * float2(6.0, 17.0), obj.object_id);
     float3 warm = float3(sc.warm_r, sc.warm_g, sc.warm_b);
     float3 base = pigment(paper, obj, s, brush, 0.5 * (warm + cool));
-    float rotation = TAU * random01(seed);
+    float rotation = TAU * random01(obj.object_id);
     uint ao = ambientHits(p, n, rotation, seed);
     float rim = pow(saturate(1.0 + dot(n, ray)), 2.0);
-    float3 lit = cool * (0.23 + 0.18 * rim + 0.07 * n.y) * (1.0 - 0.15 * float(ao));
+    float chroma = saturate(1.5 * (warm.r - warm.b));
+    float3 lit = nightWash(base, cool, chroma, rim, 1.0 - 0.15 * float(ao));
     uint blocked = 0u;
     [loop] for (uint k = 0; k < dispatch.lightCount; ++k) {
         GpuLightRecord light = lights[k];
         float3 d = float3(light.x, light.y, light.z) - p;
         float dist = max(length(d), 0.0001);
-        float incidence = saturate(dot(n, d / dist));
+        float incidence = saturate((dot(n, d / dist) + 0.12) / 1.12);
         // The radius is the half-power distance shared with the other backends.
         float fade = 1.0 / (1.0 + pow(dist / light.radius, max(0.1, light.falloff)));
-        float3 tint = float3(light.r, light.g, light.b) * light.intensity;
-        lit += tint * light.ambient * fade;
+        float3 tint = lampDye(float3(light.r, light.g, light.b), chroma) * light.intensity;
+        lit += base * tint * (0.18 * light.ambient * fade);
         if (fade * incidence <= 0.0) continue;
         uint occluded = shadowHits(p, d, light, rotation, seed);
         if (k == 0u) blocked = occluded;
         float visibility = 1.0 - sc.shadow * float(occluded) / 6.0;
-        float bands = float(sc.cel_bands - 1u);
-        float level = saturate(incidence * fade + (brush - 0.5) * 0.07 * sc.gouache) * bands;
-        float steps = (floor(level) + smoothstep(0.39, 0.61, frac(level))) / bands;
-        lit += tint * lerp(steps, incidence * fade, 0.22) * visibility;
+        float paint = saturate(sc.gouache * 3.0);
+        // Bounce light opens the shadow on skin and, more subtly, fabric.
+        paint *= 1.0 - 0.82 * float(obj.material_id == 5u) - 0.38 * float(obj.material_id == 4u);
+        float cel = celLight(incidence, fade, d.y / dist, sc.cel_bands, paint);
+        lit += base * tint * (cel * visibility);
     }
     bool emits = (obj.flags & 1u) != 0u || obj.material_id == 6u;
-    float3 rgb = base * (emits ? float3(1.2) : lit) * (1.0 + sc.gouache * (brush - 0.5) * 0.22);
+    float3 rgb = (emits ? base * 1.2 : lit) * (1.0 + sc.gouache * (brush - 0.5) * 0.14);
     if (emits && obj.mesh_id == 8u) {
         // Eleven complete flicker cycles per 2^34 ns. Reduce the absolute
         // clock before conversion to float to avoid jumps at low-word wraps.
@@ -295,17 +323,19 @@ uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
     float3 normal = unpackColor(center.y) * 2.0 - 1.0;
     float3 ink = float3(sc.ink_r, sc.ink_g, sc.ink_b);
     float3 c = unpackColor(center.z);
-    float width = sc.line_width;
+    float3 soot = float3(20, 12, 10) / 255.0;
+    ink = lerp(ink, soot * soot, saturate(1.5 * (sc.warm_r - sc.warm_b)));
+    float width = 0.0;
     uint inkGroup = 0u;
     float2 motion = float2(sc.pan_x, sc.pan_y);
     if (center.w != 0u) {
         inkGroup = objects[center.w - 1u].flags >> 8u;
         Surface s = surfaces[center.w - 1u];
-        width *= s.ink;
+        width = sc.line_width * s.ink;
         motion += float2(s.velocity_x, s.velocity_y);
     }
-    float wobble = noise(float2(xy) * 0.15, f.seed_low);
-    int radius = int(clamp(round(width * (0.68 + wobble * 0.68)), 1.0, 24.0));
+    float wobble = noise(float2(xy) * float2(0.034, 0.072), f.seed_low);
+    int radius = int(clamp(round(width * (1.04 + wobble * 0.48)), 1.0, 24.0));
     float edge = 0.0;
     float blur = saturate(abs(depth - sc.focus_m) / max(depth, 0.01)) * sc.aperture;
     float3 wash = c;
@@ -315,15 +345,17 @@ uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
         uint4 neighbor = sampleLayer(xy + radius * delta, f);
         float relative = abs(depth - asfloat(neighbor.x)) / max(depth, 0.001);
         float bend = 1.0 - dot(normal, unpackColor(neighbor.y) * 2.0 - 1.0);
-        float contour = max(smoothstep(0.009, 0.045, relative), smoothstep(0.09, 0.46, bend));
+        float contour = max(smoothstep(0.018, 0.065, relative), smoothstep(0.09, 0.46, bend));
         if (center.w != neighbor.w) {
             // Only join adjacent pieces. Preserve occlusion and the outer silhouette.
             bool joined = false;
             if (inkGroup != 0u && neighbor.w != 0u && relative < 0.035)
                 joined = (objects[neighbor.w - 1u].flags >> 8u) == inkGroup;
-            contour = joined ? contour * 0.18 : max(contour, 0.75);
+            contour = joined ? contour * 0.18 : 1.0;
+            if (neighbor.w != 0u && surfaces[neighbor.w - 1u].ink <= 0.0) contour = 0.0;
+        } else {
+            contour *= 0.64 / sqrt(float(radius));
         }
-        if (center.w == 0u && neighbor.w == 0u) contour = 0.0;
         edge = max(edge, contour);
         if (blur >= 0.5) {
             uint4 tap = sampleLayer(xy + int(round(blur)) * delta, f);
@@ -334,25 +366,24 @@ uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
         }
     }
     c = wash / weight;
-    float line = saturate(edge * min(1.0, width) * sc.ink_a * (0.75 + 0.34 * wobble));
-    c = lerp(c, ink, line / (1.0 + 0.38 * blur));
+    float line = saturate(edge * saturate(width * 1.45) * sc.ink_a);
+    c = lerp(c, ink, line / (1.0 + 0.13 * blur));
     float speed = length(motion);
     if (speed > 0.5) {
         float2 trail = motion * min(1.0, 96.0 / speed);
         [unroll] for (int j = 1; j <= 5; ++j) {
             uint4 tap = sampleLayer(xy + int2(round(trail * (0.16 * float(j)))), f);
             if (asfloat(tap.x) > depth * 1.025) continue;
-            float3 stroke = tap.w == center.w ? unpackColor(tap.z) : ink;
-            c = lerp(c, stroke, (0.22 - 0.025 * float(j)) * saturate(speed / 10.0));
+            c = lerp(c, unpackColor(tap.z), (0.22 - 0.025 * float(j)) * saturate(speed / 10.0));
         }
     }
     uint strokeKey = pixels[uint(xy.y) * f.width + uint(xy.x)];
-    if ((strokeKey >> 20) > depthKey(depth) && (strokeKey & 32767u) + 1u != center.w) {
+    if (width > 0.0 && (strokeKey >> 20) > depthKey(depth) && (strokeKey & 32767u) + 1u != center.w) {
         float alpha = float((strokeKey >> 15) & 31u) / 31.0;
         c = lerp(c, ink, alpha * sc.ink_a * (0.32 + 0.31 * wobble));
     }
     float grain = random01(seed) - 0.5;
-    c *= 1.0 + sc.paper_contrast * (0.48 * grain + 0.25 * (wobble - 0.5));
+    c *= 1.0 + sc.paper_contrast * (0.19 * grain + 0.18 * (wobble - 0.5));
     return packColor(sqrt(saturate(c))) | 0xff000000u;
 }
 
