@@ -2,6 +2,8 @@
 
 `floki_cinema` evaluates camera motion and two native projections from one performance. The master is 43:30 and the portrait gate is 9:16. Both use a right-handed world in metres, a camera looking along local -Z, and normalized depth from 0 to 1. Image coordinates start at the top left. The package has no display, device or filesystem requirements.
 
+Bake a single [After Rain](../../docs/after-rain.md) take to share contact, simulation and sound boundaries across the two lenses. Each shutter sample uses the solver state at the corresponding tick.
+
 ## Choose a camera
 
 - [`camera_pair_for_shot`](cinema.blood) uses the ABI 1 shot, a nominal 24 mm vertical gate and the existing editorial reframe. It returns a `CameraPair` for the renderer.
