@@ -1,0 +1,163 @@
+namespace floki_render
+
+/// Full disables spatial pruning for the entire reachable graph, including
+/// transformed inputs. Tile requests use absolute coordinates in the canvas.
+@derive(Copy)
+pub enum CompArea { Full, Tile(CompWindow) }
+
+@derive(Copy, Eq)
+pub struct CompRequest {
+    pub node: u64
+    pub time: floki_core.TimeNs
+    pub window: CompWindow
+    pub occluded: bool
+}
+
+@derive(Eq)
+pub struct CompRequirements {
+    pub requests: Vec<CompRequest>
+    pub peak_pixels: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CopKey {
+    priv node: u64
+    priv ns: i64
+}
+
+priv struct CopJob {
+    priv key: CopKey
+    priv rect: CopRect
+    priv inputs: [u64; 2] = [0, 0]
+    priv release: [bool; 2] = [false, false]
+    priv inverse: CopInverse = CopInverse {}
+}
+
+priv struct CopPlan {
+    priv jobs: Vec<CopJob>
+    priv by_node: Vec<Vec<u64>>
+    priv ids: Map<CopKey, u64> = []
+    priv order: Vec<u64> = []
+    priv peak: u64 = 0
+}
+
+/// Slot zero is transparent black, shared by absent and entirely offscreen
+/// inputs. Only the first consumer in planning order releases a producer
+/// because it runs last in execution order.
+priv fn cop_demand(mut plan: CopPlan, key: CopKey, rect: CopRect) -> (u64, bool) fails { floki_core.FlokiError } {
+    if cop_empty(rect) { return (0, false) }
+    if plan.ids.lookup(key) is .Some(id) {
+        let combined = cop_union(plan.jobs[id].rect, rect)
+        plan.jobs[id].rect = combined
+        return (id, false)
+    }
+    let id = plan.jobs.len()
+    if id > 8192 { fail .OutOfRange }
+    plan.ids.insert(key, id)
+    plan.by_node[key.node].push(id)
+    plan.jobs.push(CopJob { key, rect })
+    (id, true)
+}
+
+priv fn cop_support(program: CompProgram, node: CompNode, job: CopJob, canvas: CopRect) -> CopRect {
+    let r = job.rect
+    match node {
+        .Layer { .. } => cop_footprint(job.inverse, r, canvas),
+        .Blur { filter, .. } => cop_grow(r, filter.radius_x, filter.radius_y, canvas),
+        .Glow { glow, .. } => cop_grow(r, glow.filter.radius_x, glow.filter.radius_y, canvas),
+        .Displace { field, .. } => {
+            let (dx, dy) = program.field_halos[field]
+            cop_grow(r, dx, dy, canvas)
+        },
+        _ => r,
+    }
+}
+
+priv fn cop_schedule(mut plan: CopPlan, program: CompProgram, id: u64, canvas: CopRect, full: bool)
+    -> () fails { floki_core.FlokiError } {
+    let key = plan.jobs[id].key
+    let node = program.graph.nodes[key.node]
+    let ns = key.ns
+    if node is .Layer { layer, .. } {
+        plan.jobs[id].inverse = cop_inverse(layer, program.graph.curves.view_of(), ns)?
+        ns = layer.clock.source_time(floki_core.TimeNs { value: ns })?.value
+    }
+    let rect = if full { canvas } else { cop_support(program, node, plan.jobs[id], canvas) }
+    let children = cop_children(node)
+    for slot in 0..2 {
+        if children[slot] is .Some(child) {
+            let (input, release) = cop_demand(mut plan, CopKey { node: child, ns }, rect)?
+            plan.jobs[id].inputs[slot] = input
+            plan.jobs[id].release[slot] = release
+        }
+    }
+    plan.order.push(id)
+}
+
+/// Count live RGBA output buffers and the extra horizontal-pass buffer. This
+/// calculation precedes pixel allocation and uses the same last-use schedule.
+priv fn cop_peak(plan: CopPlan, graph: CompGraph, canvas: CopRect) -> u64 {
+    let live: u64 = 0
+    let peak: u64 = 0
+    for i in 0..plan.order.len() {
+        let job = plan.jobs[plan.order[plan.order.len() - 1 - i]]
+        live += cop_area(job.rect)
+        let scratch: u64 = match graph.nodes[job.key.node] {
+            .Blur { filter, .. } => cop_area(cop_grow(job.rect, 0, filter.radius_y, canvas)),
+            .Glow { glow, .. } => cop_area(cop_grow(job.rect, 0, glow.filter.radius_y, canvas)),
+            _ => 0,
+        }
+        peak = std.num.max(peak, live + scratch)
+        for j in 0..2 {
+            if job.release[j] { live -= cop_area(plan.jobs[job.inputs[j]].rect) }
+        }
+    }
+    peak
+}
+
+priv fn cop_plan(program: CompProgram, time: floki_core.TimeNs, area: CompArea)
+    -> CopPlan fails { floki_core.FlokiError } {
+    cop_check_time(time.value)?
+    let canvas = cop_rect(program.graph.canvas)
+    let target = canvas
+    let full = true
+    if area is .Tile(window) {
+        let _ = window.pixel_count()?
+        target = cop_rect(window)
+        if cop_intersect(target, canvas) != target { fail .Invalid { field: "comp.tile" } }
+        full = false
+    }
+    let root = CopKey { node: program.graph.output, ns: time.value }
+    let plan = CopPlan { jobs: [CopJob { key: root, rect: CopRect {} }],
+        by_node: Vec.filled<Vec<u64>>(program.graph.nodes.len(), []) }
+    let _ = cop_demand(mut plan, root, target)?
+    for node in program.order {
+        for j in 0..plan.by_node[node].len() {
+            let id = plan.by_node[node][j]
+            cop_schedule(mut plan, program, id, canvas, full)?
+        }
+    }
+    let peak = cop_peak(plan, program.graph, canvas)
+    plan.peak = peak
+    plan
+}
+
+/// Inspect the exact execution order and source windows without producing
+/// pixels. Occlusion is an annotation, independent of the animated contour.
+pub fn CompProgram.inspect(program: CompProgram, time: floki_core.TimeNs, area: CompArea)
+    -> CompRequirements fails { floki_core.FlokiError } {
+    let plan = cop_plan(program, time, area)?
+    let requests = Vec.with_capacity<CompRequest>(plan.order.len())
+    for i in 0..plan.order.len() {
+        let job = plan.jobs[plan.order[plan.order.len() - 1 - i]]
+        let node = job.key.node
+        let ns = job.key.ns
+        let occluded = false
+        if program.graph.nodes[node] is .Roto(index) {
+            let key = cop_mask_key(program.graph.masks[index], ns)
+            occluded = program.graph.masks[index].keys[key].occluded
+        }
+        requests.push(CompRequest { node, time: floki_core.TimeNs { value: ns }, window: cop_window(job.rect), occluded })
+    }
+    CompRequirements { requests, peak_pixels: plan.peak }
+}
