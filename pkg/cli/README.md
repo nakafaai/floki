@@ -80,6 +80,8 @@ Generate each target in a fresh directory. Use a trusted compiler, retain its ve
 
 `shader-audit` checks the exact source, reflection and artifact envelope against the requested program and target. It returns BLAKE3 digests and the output byte count. Preserve all three files together with the compiler and validator records. A successful audit does not establish device execution or authenticate a compiler invocation.
 
+For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit npr vulkan DIRECTORY`. The command reads `spirv.json`, `hlsl.json` (up to 1 MiB each), `floki_npr.spv` and `dxil.txt` (up to 4 MiB each). The JSON result contains `c_assertions`, `ray_query_init` and `ray_query_proceed`. The separate build program runs the compiler and validators. Missing or inconsistent artifacts fail before the CLI emits a result.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
