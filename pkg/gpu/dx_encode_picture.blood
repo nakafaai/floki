@@ -1,0 +1,182 @@
+namespace floki_gpu
+
+priv const DX_ENCODE_NEED_MORE: i32 = 17
+
+// These records live in one fixed native allocation. The driver receives
+// the same output-wrapper address at submit, lock and unlock.
+priv fn dx_encode_wrapper(base: u64, stream: u32, frame: u32, output: bool) -> u64 needs { std.Unsafe } {
+    let slot = frame.to_u64() % DX_ENCODE_SLOTS
+    let index = 2 * (stream.to_u64() * DX_ENCODE_SLOTS + slot) + (if output { 1 } else { 0 })
+    base + index * std.mem.size_of<DxEncodeResource>()
+}
+
+priv fn dx_encode_wrapper_bytes() -> u64 needs { std.Unsafe } {
+    4 * DX_ENCODE_SLOTS * std.mem.size_of<DxEncodeResource>()
+}
+
+@derive(Copy)
+priv struct DxEncodeHost {
+    wrappers: u64
+    event: DxEncodeEvent
+}
+
+priv struct DxEncodeProgress {
+    sessions: [DxEncodeSession; 2] = [DxEncodeSession {}, DxEncodeSession {}]
+    total: u64 = 0
+    copy_target: u64 = 0
+}
+
+// True means one more output may be locked, in submission order. A delayed
+// picture is accepted too, but its output remains mapped until a later
+// successful submission or EOS makes it available.
+priv fn dx_encode_send(
+    api: DxEncodeApi, r: DxEncodeRequest, work: DxEncodeWork, host: DxEncodeHost,
+    mut session: DxEncodeSession, stream: u32, frame: u32,
+) -> bool needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    dx_encode_map(api, mut session, stream, frame, false)?
+    dx_encode_map(api, mut session, stream, frame, true)?
+    let i = stream.to_u64()
+    let item = session.flights[frame.to_u64() % DX_ENCODE_SLOTS]
+    let input = dx_encode_wrapper(host.wrappers, stream, frame, false)
+    let output = dx_encode_wrapper(host.wrappers, stream, frame, true)
+    std.ffi.MutPtr.from_raw<DxEncodeResource>(input).write(DxEncodeResource {
+        mapped: item.mapped_input, point: DxEncodePoint {
+            fence: work.ready[i].address, wait: dx_encode_ready_value(r, i, frame), flags: 1,
+        },
+    })
+    std.ffi.MutPtr.from_raw<DxEncodeResource>(output).write(DxEncodeResource {
+        mapped: item.mapped_output, point: DxEncodePoint {
+            fence: work.done[i].address, signal: frame.to_u64() + 1, flags: 2,
+        },
+    })
+    let duration = r.fps_den.to_u64()
+    let e = r.extents[i]
+    let pic = DxEncodePicture {
+        width: e.width, height: e.height, index: frame, pts: frame.to_u64() * duration, duration,
+        input, output, format: 1, structure: 1, flags: if frame % r.gop == 0 { 6 } else { 0 },
+    }
+    let status = DxEncodeCalls.encode(api.encode.raw(), session.handle, mut pic)
+    if status != DX_ENCODE_NEED_MORE { dx_encode_status(.Picture, stream, frame, status)? }
+    session.submitted += 1
+    status == 0
+}
+
+priv fn dx_encode_receive(
+    api: DxEncodeApi, r: DxEncodeRequest, work: DxEncodeWork, host: DxEncodeHost, stream: u32,
+    mut session: DxEncodeSession, mut output: DxEncodedStream, mut total: u64, mut log: DxEncodeLog,
+) needs { std.Unsafe, DxEncodeCalls } {
+    let frame = session.retired
+    let i = stream.to_u64()
+    let target = frame.to_u64() + 1
+    let wait = try dx_encode_wait(work.device, work.done[i], host.event, mut log.armed, stream, target)
+    match wait {
+        .Err(error) => {
+            dx_encode_note(mut log, error)
+            session.blocked = true
+            return
+        },
+        .Ok(completed) => {
+            if completed > session.submitted.to_u64() {
+                dx_encode_note(mut log, .Fence { stream, target, completed })
+                session.blocked = true
+                return
+            }
+        },
+    }
+    let address = dx_encode_wrapper(host.wrappers, stream, frame, true)
+    let lock = DxEncodeLock { output: address }
+    let status = DxEncodeCalls.lock(api.lock.raw(), session.handle, mut lock)
+    if dx_encode_cleanup_status(mut log, .Lock, stream, frame, status) {
+        if log.primary.is_none() {
+            let packet = try dx_encode_packet(r, stream, frame, lock, mut output, mut total)
+            if packet is .Err(error) { dx_encode_note(mut log, error) }
+        }
+        let unlock = DxEncodeCalls.release(api.unlock.raw(), session.handle, address)
+        if !dx_encode_cleanup_status(mut log, .Unlock, stream, frame, unlock) {
+            session.blocked = true
+            return
+        }
+    }
+    dx_encode_unmap(api, mut session, stream, frame, mut log)
+    if session.blocked { return }
+    session.retired += 1
+    let returned = try dx_encode_return(r, work, i, frame)
+    if returned is .Err(error) { dx_encode_note(mut log, error) }
+}
+
+priv fn dx_encode_frames<S: DxEncodeSource>(
+    api: DxEncodeApi, r: DxEncodeRequest, mut source: S, work: DxEncodeWork, host: DxEncodeHost,
+    mut progress: DxEncodeProgress, mut streams: [DxEncodedStream; 2], mut log: DxEncodeLog,
+) needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    for number in 0..r.frames.to_u64() {
+        let frame = number.to_u32()
+        for i in 0..2 {
+            let pending = number - progress.sessions[i].retired.to_u64()
+            if pending >= DX_ENCODE_SLOTS { fail .Delay { stream: i.to_u32(), frame } }
+        }
+        if r.shared.is_some() {
+            dx_encode_wait_shared(r, work, host.event, mut log.armed, frame)?
+        } else {
+            if number >= DX_ENCODE_SLOTS {
+                let target = number + 1 - DX_ENCODE_SLOTS
+                let _ = dx_encode_wait(work.device, work.ready[0], host.event, mut log.armed, 0, target)?
+            }
+            dx_encode_stage(r, mut source, work, frame, mut progress.copy_target)?
+        }
+        let available: [bool; 2] = [false; 2]
+        // Submit both sessions before either lock. A failure on the second
+        // leaves the first picture owned until the drain below.
+        for i in 0..2 {
+            let sent = try dx_encode_send(api, r, work, host, mut progress.sessions[i], i.to_u32(), frame)
+            match sent {
+                .Ok(ready) => available[i] = ready,
+                .Err(error) => {
+                    dx_encode_note(mut log, error)
+                    dx_encode_unmap(api, mut progress.sessions[i], i.to_u32(), frame, mut log)
+                    return
+                },
+            }
+        }
+        for i in 0..2 {
+            if available[i] {
+                dx_encode_receive(api, r, work, host, i.to_u32(), mut progress.sessions[i],
+                    mut streams[i], mut progress.total, mut log)
+            }
+        }
+        if log.primary.is_some() { return }
+    }
+}
+
+priv fn dx_encode_drain(
+    api: DxEncodeApi, r: DxEncodeRequest, work: DxEncodeWork, host: DxEncodeHost,
+    mut progress: DxEncodeProgress, mut streams: [DxEncodedStream; 2], mut log: DxEncodeLog,
+) needs { std.Unsafe, DxEncodeCalls } {
+    let eos: [bool; 2] = [false; 2]
+    for i in 0..2 {
+        let session = progress.sessions[i]
+        if !session.initialized || session.blocked { continue }
+        let end = DxEncodePicture { flags: 8 }
+        let code = DxEncodeCalls.encode(api.encode.raw(), session.handle, mut end)
+        eos[i] = dx_encode_cleanup_status(mut log, .End, i.to_u32(), session.submitted, code)
+    }
+    for i in 0..2 {
+        while !progress.sessions[i].blocked && progress.sessions[i].retired < progress.sessions[i].submitted {
+            dx_encode_receive(api, r, work, host, i.to_u32(), mut progress.sessions[i],
+                mut streams[i], mut progress.total, mut log)
+        }
+        streams[i].metadata.eos = eos[i] && !progress.sessions[i].blocked &&
+            progress.sessions[i].retired == r.frames && streams[i].metadata.packets.len() == r.frames.to_u64()
+        if log.primary.is_none() && !streams[i].metadata.eos {
+            dx_encode_note(mut log, .Delay { stream: i.to_u32(), frame: progress.sessions[i].retired })
+        }
+    }
+    // A copy may have been submitted even if mapping the first input failed.
+    if progress.copy_target != 0 {
+        let result = try dx_encode_wait(work.device, work.ready[0], host.event, mut log.armed, 0, progress.copy_target)
+        if result is .Err(error) {
+            dx_encode_note(mut log, error)
+            log.retained = true
+        }
+    }
+    if log.armed { log.retained = true }
+}

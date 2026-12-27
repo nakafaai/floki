@@ -56,4 +56,6 @@ With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/
 
 The [Vulkan loader diagnostic](../../docs/vulkan-probe.md) tests device selection, allocation, queue submission and fence release on x64. Explicit hardware selection is required. The CPU tests use native callbacks with injected failures. They never submit work to Vulkan.
 
+[Paired NVENC encoding](../../docs/nvenc.md) accepts two independent RGBA8 views or same-adapter shared NV12 textures. Select H.264 or HEVC for each stream. The default request is disabled. The guide covers the CPU tests, packet metadata, fence ownership and remaining device checks.
+
 The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 device and two concurrent encoder sessions to inspect capabilities. It does not encode frames. Each probe owns its loader references and releases them on ordinary failure. See the respective guides for exceptional cleanup and the exact native symbols.

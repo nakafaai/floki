@@ -2,7 +2,7 @@
 
 `floki_gpu.probe_windows` is an opt-in diagnostic for one Windows x64 adapter. The default `DxProbeRequest {}` fails with `Disabled` before any DLL lookup. The caller must provide the four services shown below. The probe leaves the existing render backend and ABI 1 entry points alone.
 
-On success the report identifies the adapter by DXGI index, PCI vendor and device IDs, both LUID halves and dedicated video memory. It also reports the raw D3D12 raytracing tier, the driver's NVENC maximum and the number of codec GUIDs returned by each of two simultaneously open sessions. Each count must be nonzero. This is a discovery result. No frame, queue, shader, fence, codec configuration or bitstream is submitted.
+On success the report identifies the adapter by DXGI index, PCI vendor and device IDs, both LUID halves and dedicated video memory. It also reports the raw D3D12 raytracing tier, the driver's NVENC maximum and the number of codec GUIDs returned by each of two simultaneously open sessions. Each count must be nonzero. This is a discovery result. No frame, queue, shader, fence, codec configuration or bitstream is submitted. The [paired encoder](nvenc.md) uses a separate request and performs its own adapter and capability checks.
 
 ## Run the CPU checks
 
