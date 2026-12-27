@@ -1,0 +1,189 @@
+namespace floki_cli
+
+priv fn session_load(name: str, source: str, state: str, read_only: bool)
+    -> AgentSession needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    let s = session_source(name, source, read_only)?
+    session_resume(mut s, state)?
+    s
+}
+
+test "session journal commits complete histories and recovers the original op receipt" {
+    let world = provide { std.sys.Host } { session_example()? }
+    provide { std.sys.MemFs } {
+        std.sys.write_text("world.json", std.json.encode(world))?
+        let absent: Option<AgentSession> = try session_load("lab", "world.json", "state.json", true)
+        assert absent.is_none() && !std.sys.Fs.exists("state.json")?
+        let s = session_load("lab", "world.json", "state.json", false)?
+        let save = r#"{"session":"lab","expectedRev":0,"opId":"save","name":"before"}"#
+        assert session_execute(mut s, "state.json", "floki_snapshot_save", save)?.ok
+        let old = std.sys.Fs.read_text("state.json")?
+        let pending = std.sys.AtomicFile.create("state.json", 0o600)?
+        let written = try pending.write_all("{\"bytes\":")
+        let prior: Option<str> = try std.sys.Fs.read_text("state.json")
+        std.sys.AtomicFile.abort(move pending)
+        assert written.is_ok() && prior == .Some(old.clone()) && std.sys.Fs.read_text("state.json")? == old
+        let args = r#"{"session":"lab","expectedRev":0,"opId":"ev","code":"C.scene.view_settings.exposure = 1;"}"#
+        let receipt = session_execute(mut s, "state.json", "floki_script", args)?
+        assert receipt.ok && s.revision() == 1
+        let recovered = session_load("lab", "world.json", "state.json", false)?
+        assert recovered.world() == s.world() && recovered.revision() == 1
+        assert session_execute(mut recovered, "state.json", "floki_script", args)? == receipt
+        assert recovered.apply(session_op(1, "restore", .Restore { name: "before" })).ok
+        assert recovered.revision() == 2 && recovered.world() == world
+        let readonly = session_load("lab", "world.json", "state.json", true)?
+        assert readonly.revision() == 1 && readonly.apply(exposure_edit(1, "blocked", 3.0)).code == "forbidden"
+        let rejected: Option<AgentSession> = try session_load("wrong", "world.json", "state.json", false)
+        assert rejected.is_none()
+        let corrupt = std.sys.Fs.read_text("state.json")?.replace("\"opId\":\"ev\"", "\"opId\":\"xx\"")
+        std.sys.write_text("state.json", corrupt)?
+        let rejected: Option<AgentSession> = try session_load("lab", "world.json", "state.json", false)
+        assert rejected.is_none()
+        std.sys.write_text("state.json", old)?
+        world.seed += 1
+        std.sys.write_text("world.json", std.json.encode(world))?
+        let rejected: Option<AgentSession> = try session_load("lab", "world.json", "state.json", false)
+        assert rejected.is_none()
+    }
+}
+
+test "session journal aborts on publication error and refuses partial or inconsistent replay" {
+    let world = provide { std.sys.Host } { session_example()? }
+    let s = AgentSession.new("lab", world)?
+    provide { std.sys.MemFs } {
+        let args = r#"{"session":"lab","expectedRev":0,"opId":"ev","code":"C.scene.view_settings.exposure = 1;"}"#
+        let error = session_execute(mut s, "missing/state.json", "floki_script", args)?
+        assert error.code == "persistence" && s.revision() == 0 && s.records.is_empty()
+    }
+    let journal = session_checkpoint(s)
+    assert (try session_recover(mut s, journal[0..journal.len() / 2])).is_err()
+    let record = exposure_edit(0, "duplicate", 1.0)
+    let invalid = std.json.encode(SessionJournal { version: 1, session: "lab", base: s.base.clone(),
+        revision: 1, digest: s.digest(), receipts: "", requests: [record.clone(), record] })
+    let seal = std.json.encode(SessionEnvelope { bytes: invalid.len(), sha256: session_hash(invalid), journal: invalid })
+    assert (try session_recover(mut s, seal)).is_err() && s.records.is_empty() && s.world() == world
+}
+
+test "session journal recovers a cancelled job and a restored revision without resurrecting old work" {
+    let world = provide { std.sys.Host } { session_example()? }
+    let s = AgentSession.new("lab", world)?
+    assert s.apply(session_op(0, "save", .Save { name: "cut" })).ok
+    assert s.apply(session_op(0, "frames", .Start { part: 0, first: 12, end: 48 })).ok
+    let step = session_op(0, "progress", .Step { job: "frames", cursor: 12 })
+    let original = s.apply(step)
+    assert original.ok
+    let cancel = session_op(0, "abort", .Cancel { job: "frames" })
+    assert s.apply(cancel).ok
+    let resumed = AgentSession.new("lab", world)?
+    // Replay a valid prefix with a matching scene head but a missing cancel.
+    // The independently computed envelope checksum must not hide this drift.
+    let envelope = std.json.decode<SessionEnvelope>(session_checkpoint(s))?
+    let log = std.json.decode<SessionJournal>(envelope.journal)?
+    let _ = log.requests.pop()?
+    let prefix = std.json.encode(log)
+    let truncated = std.json.encode(SessionEnvelope { bytes: prefix.len(), sha256: session_hash(prefix), journal: prefix })
+    assert (try session_recover(mut resumed, truncated)).is_err()
+    assert resumed.revision() == 0 && resumed.records.is_empty() && resumed.job.is_none()
+    session_recover(mut resumed, session_checkpoint(s))?
+    assert session_job(resumed, "frames")?.status == "cancelled"
+    assert resumed.apply(step) == original && session_job(resumed, "frames")?.cursor == 20
+    assert resumed.apply(exposure_edit(0, "edit", 1.0)).ok
+    assert resumed.apply(session_op(1, "restore", .Restore { name: "cut" })).ok
+    let restored = AgentSession.new("lab", world)?
+    session_recover(mut restored, session_checkpoint(resumed))?
+    assert restored.revision() == 2 && restored.world() == world && restored.job.is_none()
+    assert !restored.apply(session_op(2, "stale", .Step { job: "frames", cursor: 20 })).ok
+}
+
+test "a resealed journal cannot reassign the operation ID behind a valid receipt" {
+    let world = provide { std.sys.Host } { session_example()? }
+    let original = AgentSession.new("lab", world)?
+    assert original.apply(exposure_edit(0, "edit", 1.0)).ok
+    let envelope = std.json.decode<SessionEnvelope>(session_checkpoint(original))?
+    let journal = std.json.decode<SessionJournal>(envelope.journal)?
+    journal.requests[0].op_id = "substitute"
+    let body = std.json.encode(journal)
+    let edited = std.json.encode(SessionEnvelope { journal: body.clone(), bytes: body.len(), sha256: session_hash(body) })
+    let fresh = AgentSession.new("lab", world)?
+    assert (try session_recover(mut fresh, edited)).is_err()
+    assert fresh.records.is_empty() && fresh.revision() == 0 && fresh.world() == world
+}
+
+test "a warm writer refuses a journal that appeared, changed or disappeared behind its lock" {
+    let world = provide { std.sys.Host } { session_example()? }
+    let s = AgentSession.new("lab", world)?
+    let first = r#"{"session":"lab","expectedRev":0,"opId":"edit","code":"C.scene.view_settings.exposure = 1;"}"#
+    let next = r#"{"session":"lab","expectedRev":1,"opId":"second","code":"C.scene.view_settings.exposure = 2;"}"#
+    provide { std.sys.MemFs } {
+        std.sys.write_text("state", "foreign")?
+        let appeared: Option<SessionReply> = try session_execute(mut s, "state", "floki_script", first)
+        assert appeared.is_none() && s.revision() == 0 && std.sys.Fs.read_text("state")? == "foreign"
+        std.sys.Fs.remove("state")?
+        assert session_execute(mut s, "state", "floki_script", first)?.ok
+        std.sys.write_text("state", "replaced")?
+        let changed: Option<SessionReply> = try session_execute(mut s, "state", "floki_script", next)
+        let retry: Option<SessionReply> = try session_execute(mut s, "state", "floki_script", first)
+        assert changed.is_none() && retry.is_none() && s.revision() == 1 && std.sys.Fs.read_text("state")? == "replaced"
+        std.sys.Fs.remove("state")?
+        let gone: Option<SessionReply> = try session_execute(mut s, "state", "floki_script", next)
+        assert gone.is_none() && s.revision() == 1 && !std.sys.Fs.exists("state")?
+    }
+}
+
+test "journal paths reject links and planner checkpoints without replacing the input" {
+    let world = provide { std.sys.Host } { session_example()? }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let source = std.json.encode(world)
+        std.sys.write_text("room.json", source)?
+        std.sys.Fs.symlink("room.json", "alias")?
+        let alias: Option<AgentSession> = try session_source("lab", "alias", false)
+        assert alias.is_none()
+        let args = ["session", "room.json", "--name", "lab", "--state", "alias",
+            "--rev", "0", "--op-id", "edit", "--set", "/exposure=1"]
+        assert session_command(args) == 1 && std.sys.Fs.read_text("room.json")? == source
+        let spec = planner_fixture()
+        Planner.create("checkpoint", spec)?
+        let before = std.sys.Fs.read("checkpoint")?
+        args[5] = "checkpoint"
+        assert session_command(args) == 1 && std.sys.Fs.read("checkpoint")? == before
+        args[5] = "journal"
+        assert session_command(args) == 0
+        let journal = std.sys.Fs.read("journal")?
+        let blocked = try {
+            Planner.create("journal", spec)?
+            false
+        } catch { PlannerError.Conflict => true, _ => ? }
+        assert blocked
+        assert std.sys.Fs.read("journal")? == journal && std.sys.Fs.read_text("room.json")? == source
+    }
+}
+
+priv layer SessionJournalCuts: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.write_durable("journal", "previous", .Stable)?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        if !session_replace("journal", "next")? { fail std.sys.io(.Invalid, "journal") }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let value = std.sys.Fs.read("journal")?
+        std.bytes.eq(value.view_of(), "previous") || std.bytes.eq(value.view_of(), "next")
+    }
+}
+
+test "journal publication is all old or all new and preserves acknowledged bytes after simulated crashes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, SessionJournalCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() >= 3 && sweep.passed()
+        assert sweep.checks() >= (1 + 2 * sweep.edges()) * std.sim.CUT_CRASH_SEEDS
+    }
+    for seed in 0..std.sim.CUT_CRASH_SEEDS {
+        provide { std.sim.SimDisk, std.sys.SimFs, SessionJournalCuts } {
+            std.sim.CutSweepTarget.setup()?
+            std.sim.CutSweepTarget.run()?
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read_text("journal")? == "next"
+        }
+    }
+}

@@ -1,0 +1,162 @@
+namespace floki_cli
+
+/// Frame, solver and audio offsets are absolute, with an exclusive upper bound.
+@derive(Copy, Eq, std.Json)
+pub struct PlannerBoundary {
+    pub frame: u64
+    pub tick: u64
+    pub sample: u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct PlannerShard {
+    pub index: u64
+    pub first: PlannerBoundary
+    pub end: PlannerBoundary
+}
+
+@derive(Copy, Eq)
+pub enum PlannerError {
+    InvalidJob, InvalidLimits, OutOfRange, WrongPlan, StaleLease, Busy, NotReady,
+    Throttled, OverBudget, AttemptsExhausted, Paused, Cancelled, ClockRegression,
+    InvalidClaim, InvalidResult, Conflict, CorruptCheckpoint, StaleGeneration,
+    Quarantined, Incomplete,
+}
+
+/// The input digest pins stage, dependencies, pass, view, sample policy, device
+/// profile and the initial state. Give every new run a fresh job ID or revision.
+/// Parallel jobs read frozen inputs. Serial jobs consume the preceding state.
+/// Use 1 to 4096 nonempty shards and a reduced frame rate from 1 to 240 fps,
+/// with numerator and denominator at most one million.
+@derive(Eq, std.Json)
+pub struct PlannerJob {
+    pub job_id: u64
+    pub revision: u64
+    pub inputs_sha256: str
+    pub seed: floki_core.Seed
+    pub first_frame: u64 = 0
+    pub frames: u64
+    pub shards: u64
+    pub fps_num: u64 = 30
+    pub fps_den: u64 = 1
+    pub serial: bool = false
+}
+
+/// A dispatch spends its frames once, even if the worker dies. Output storage
+/// is charged on promotion. Live bytes and slots are reusable reservations.
+/// max_attempts is per shard. min_start_ns spaces dispatches across the job.
+/// retry_ns is measured from the prior release or the exclusive expiry.
+@derive(Copy, Eq, std.Json)
+pub struct PlannerLimits {
+    pub max_live: u64
+    pub max_bytes: u64
+    pub max_attempts: u64
+    pub frame_budget: u64
+    pub output_budget: u64
+    pub lease_ns: u64
+    pub retry_ns: u64 = 0
+    pub min_start_ns: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct PlannerSpec {
+    pub job: PlannerJob
+    pub limits: PlannerLimits
+}
+
+@derive(Copy, Eq)
+pub enum PlannerClock { Frame, Tick, Sample }
+
+priv const PLANNER_MAX_SHARDS: u64 = 4096
+
+priv fn planner_digest_valid(digest: str) -> bool {
+    digest.len() == 64 && std.enc.is_lower_hex(digest) &&
+        digest != "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn planner_rate(job: PlannerJob) -> floki_core.RationalRate fails { PlannerError } {
+    let rate = floki_core.RationalRate.new(job.fps_num, job.fps_den) catch { _ => fail .InvalidJob }
+    if rate.den() != job.fps_den { fail .InvalidJob }
+    rate
+}
+
+/// Both the coordinator and warm session project absolute frame boundaries.
+/// A detour through rounded nanoseconds or solver ticks would lose samples.
+priv fn planner_boundary(rate: floki_core.RationalRate, frame: u64) -> PlannerBoundary fails { floki_core.FlokiError } {
+    PlannerBoundary {
+        frame: frame,
+        tick: rate.project(frame, floki_core.TickRate.Hz240.rational())?,
+        sample: rate.project(frame, floki_core.TickRate.Audio48000.rational())?,
+    }
+}
+
+priv fn planner_validate(spec: PlannerSpec) fails { PlannerError } {
+    let job = spec.job
+    if job.job_id == 0 || job.revision == 0 || !planner_digest_valid(job.inputs_sha256) ||
+        job.shards == 0 || job.shards > PLANNER_MAX_SHARDS || job.shards > job.frames ||
+        job.fps_den == 0 || job.fps_den > 1000000 || job.fps_num < job.fps_den ||
+        job.fps_num > 1000000 || job.fps_num > 240 * job.fps_den {
+        fail .InvalidJob
+    }
+    if job.frames > std.u64.MAX - job.first_frame { fail .OutOfRange }
+    let rate = planner_rate(job)?
+    let _ = planner_boundary(rate, job.first_frame + job.frames) catch { _ => fail .OutOfRange }
+    let limits = spec.limits
+    if limits.max_live == 0 || limits.max_bytes == 0 || limits.lease_ns == 0 ||
+        limits.max_attempts == 0 || limits.frame_budget < job.frames || limits.output_budget == 0 {
+        fail .InvalidLimits
+    }
+}
+
+priv fn planner_shard(job: PlannerJob, index: u64) -> PlannerShard fails { PlannerError } {
+    if index >= job.shards { fail .OutOfRange }
+    let width = job.frames / job.shards
+    let extra = job.frames % job.shards
+    let start = job.first_frame + index * width + std.num.min(index, extra)
+    let stop = start + width + (if index < extra { 1 } else { 0 })
+    let rate = planner_rate(job)?
+    PlannerShard {
+        index: index,
+        first: planner_boundary(rate, start) catch { _ => fail .OutOfRange },
+        end: planner_boundary(rate, stop) catch { _ => fail .OutOfRange },
+    }
+}
+
+pub fn Planner.shard(plan: Planner, index: u64) -> PlannerShard fails { PlannerError } {
+    planner_shard(plan.spec.job, index)?
+}
+
+priv fn planner_axis(b: PlannerBoundary, clock: PlannerClock) -> u64 {
+    match clock {
+        .Frame => b.frame,
+        .Tick => b.tick,
+        .Sample => b.sample,
+    }
+}
+
+/// Locate the only owner of an absolute frame, tick or sample. Pre-roll is
+/// read-only context and must never be published as part of this interval.
+pub fn Planner.owner(plan: Planner, clock: PlannerClock, offset: u64) -> u64 fails { PlannerError } {
+    let lo: u64 = 0
+    let hi = plan.spec.job.shards
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let span = plan.shard(mid)?
+        if offset < planner_axis(span.first, clock) {
+            hi = mid
+        } else if offset >= planner_axis(span.end, clock) {
+            lo = mid + 1
+        } else {
+            return mid
+        }
+    }
+    fail .OutOfRange
+}
+
+/// World randomness depends on the absolute tick, independent of partition,
+/// worker, retry, view and completion order.
+pub fn Planner.tick_seed(plan: Planner, tick: u64) -> floki_core.Seed fails { PlannerError } {
+    let _ = plan.owner(.Tick, tick)?
+    let stream = floki_core.Seed { state: plan.spec.job.seed.state ^ tick }
+    floki_core.Seed { state: stream.next() }
+}

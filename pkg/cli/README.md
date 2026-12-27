@@ -24,6 +24,12 @@ Every command that loads a world checks all parts before a device opens or an ou
 
 Until the world format carries the required bindings, cloth, hair, contact and fracture directives exit 1. The diagnostic names the part, shot and set, the shot start in nanoseconds, and each unbound input's zero-based index, kind and target. `verify` also returns this diagnostic in the JSON field `manifest_error`. Check the entire world even when rendering just one shot.
 
+## Edit a scene or serve an agent
+
+Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
+
+Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the [Blood planner](planner.blood).
+
 ## Migrate a mouth pose
 
 Save the following input as `pose.json` and run `./floki migrate-visemes pose.json`. The command prints a [migration manifest](../rig/README.md#import-a-tagged-viseme-pose) and leaves the input unchanged.

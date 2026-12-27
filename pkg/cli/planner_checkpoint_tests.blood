@@ -1,0 +1,157 @@
+namespace floki_cli
+
+test "planner rejects every proper prefix of a populated checkpoint and reopens the whole write" {
+    let spec = planner_fixture()
+    let plan = Planner.new(spec)?
+    let a = planner_test_claim(mut plan, 0, 9, 0, 2048)?
+    let _ = planner_test_claim(mut plan, 2, 4, 1, 2048)?
+    assert planner_test_commit(mut plan, a, 2, "verified output")? == .Published
+    let bytes = plan.checkpoint()
+    for cut in 0..bytes.len() {
+        assert (try Planner.restore(spec, bytes.view_of()[0..cut], 0)).is_err()
+    }
+    let fresh = Planner.restore(spec, bytes.view_of(), 3)?
+    assert fresh.checkpoint() == bytes
+    assert fresh.usage(3)? == plan.usage(3)?
+    assert fresh.usage(3)?.completed == 1 && fresh.usage(3)?.active == 1
+    assert (try Planner.restore(spec, bytes.view_of(), 4)).is_err()
+}
+
+test "planner rejects bad schema, changed spec, bad digest and trailing data" {
+    let spec = planner_fixture()
+    let plan = Planner.new(spec)?
+    let bytes = plan.checkpoint()
+    assert Planner.restore(spec, bytes.view_of(), 0)?.generation() == 0
+    let other = spec.clone()
+    other.job.revision += 1
+    assert (try Planner.restore(other, bytes.view_of(), 0)).is_err()
+    let offsets: [u64; 6] = [0, 4, 8, 15, 16, bytes.len() - 1]
+    for at in offsets {
+        let damaged = bytes.clone()
+        damaged[at] = damaged[at] ^ 1
+        assert (try Planner.restore(spec, damaged.view_of(), 0)).is_err()
+    }
+    bytes.push(0)
+    assert (try Planner.restore(spec, bytes.view_of(), 0)).is_err()
+}
+
+test "planner transactions fence a stale writer and recover without refunding lost work" {
+    provide { std.sys.MemFs } {
+        let path = "planner.bin"
+        let spec = planner_fixture()
+        Planner.create(path, spec)?
+        let exists = try {
+            Planner.create(path, spec)?
+            false
+        } catch { PlannerError.Conflict => true, _ => ? }
+        assert exists
+        let plan = Planner.open(path, spec, 0)?
+        let event = plan.event(5, 3, .Claim { index: 1, bytes: 4096 })
+        let .Leased { ticket } = Planner.transact(path, spec, event)? else { fail PlannerError.InvalidClaim }
+        let stale = try {
+            let _ = Planner.transact(path, spec, event)?
+            false
+        } catch { PlannerError.StaleGeneration => true, _ => ? }
+        assert stale
+        let prior = Planner.open(path, spec, 1)?
+        let recovery = prior.event(10, 0, .Recover)
+        assert Planner.transact(path, spec, recovery)? == .Updated
+        let fresh = Planner.open(path, spec, 2)?
+        assert fresh.usage(10)?.active_bytes == 0
+        assert fresh.usage(10)?.attempted_frames == 60
+        assert (try planner_test_commit(mut fresh, ticket, 11, "orphan")).is_err()
+        let new_event = fresh.event(12, 3, .Claim { index: 1, bytes: 4096 })
+        assert Planner.transact(path, spec, new_event)? is .Leased { .. }
+        let after = Planner.open(path, spec, 3)?
+        assert after.usage(12)?.attempted_frames == 120
+        assert after.usage(12)?.active_bytes == 4096
+    }
+}
+
+priv fn planner_bad_snapshot(plan: Planner) -> bool {
+    let bad = plan.checkpoint()
+    let result = try Planner.restore(plan.spec, bad.view_of(), 0)
+    result.err() == .Some(.CorruptCheckpoint)
+}
+
+test "planner rejects inconsistent slots even with a recomputed checksum" {
+    let plan = Planner.new(planner_fixture())?
+    let a = planner_test_claim(mut plan, 0, 3, 10, 2048)?
+    let b = planner_test_claim(mut plan, 2, 4, 11, 2048)?
+    assert planner_test_commit(mut plan, a, 12, "first")? == .Published
+    let bad = plan.clone()
+    bad.state.slots[2].ticket = .Some(a.clone())
+    assert planner_bad_snapshot(bad)
+    let ticket = b.clone()
+    ticket.epoch = a.epoch
+    bad.state.slots[2].ticket = .Some(ticket.clone())
+    assert planner_bad_snapshot(bad)
+    ticket = b.clone()
+    ticket.shard.end.sample -= 1
+    bad.state.slots[2].ticket = .Some(ticket.clone())
+    assert planner_bad_snapshot(bad)
+    ticket = b.clone()
+    ticket.expires_ns = std.u64.MAX
+    bad.state.slots[2].ticket = .Some(ticket.clone())
+    assert planner_bad_snapshot(bad)
+    ticket = b.clone()
+    ticket.attempt = std.u64.MAX
+    bad.state.slots[2].ticket = .Some(ticket.clone())
+    assert planner_bad_snapshot(bad)
+    bad = plan.clone()
+    bad.state.slots[0].accepted_ns = .Some(9)
+    assert planner_bad_snapshot(bad)
+    bad = plan.clone()
+    bad.state.slots[0].released_ns = .Some(12)
+    assert planner_bad_snapshot(bad)
+    bad = plan.clone()
+    bad.state.slots[0].ticket = .None
+    assert planner_bad_snapshot(bad)
+    bad = plan.clone()
+    bad.state.slots.push(PlannerSlot {})
+    assert planner_bad_snapshot(bad)
+    bad.state.slots.clear()
+    assert planner_bad_snapshot(bad)
+}
+
+test "planner refuses noncanonical and malformed checkpoint payloads before recovery" {
+    let spec = planner_fixture()
+    let plan = Planner.new(spec)?
+    let valid = std.json.encode(plan.state)
+    let cases: Vec<str> = ["", "false", "{", "{}", "{\"slots\":[{}]}", " $valid", "$valid{}",
+        valid.replace("\"now_ns\":0", "\"now_ns\":0,\"other\":1"),
+        valid.replace("\"generation\":0", "\"generation\":0,\"generation\":1")]
+    for item in cases {
+        let bytes = planner_seal(item)
+        assert (try Planner.restore(spec, bytes.view_of(), 0)).is_err()
+    }
+    let raw: Vec<u8> = [0xff, 0, 123, 125]
+    let bad = planner_seal(raw.view_of())
+    assert (try Planner.restore(spec, bad.view_of(), 0)).is_err()
+    let oversized = Vec.filled<u8>(planner_size_limit(spec.job.shards) + 1, 0)
+    assert (try Planner.restore(spec, oversized.view_of(), 0)).is_err()
+}
+
+test "planner rejects resealed retries before backoff and renewals without a generation" {
+    let spec = planner_fixture()
+    spec.limits.retry_ns = 20
+    let plan = Planner.new(spec)?
+    let ticket = planner_test_claim(mut plan, 0, 7, 0, 1)?
+    let release = plan.event(0, 7, .Release { ticket: ticket.clone() })
+    assert plan.apply(release)? == .Released
+    let retry = planner_test_claim(mut plan, 0, 7, 20, 1)?
+    let snapshot = plan.checkpoint()
+    assert Planner.restore(spec, snapshot.view_of(), 3)?.checkpoint() == snapshot
+    let early = retry.clone()
+    early.started_ns = 19
+    early.expires_ns -= 1
+    plan.state.slots[0].ticket = .Some(early)
+    plan.state.now_ns = 19
+    assert planner_bad_snapshot(plan)
+    let forged = Planner.new(spec)?
+    let first = planner_test_claim(mut forged, 0, 7, 0, 1)?
+    first.expires_ns += 1
+    forged.state.slots[0].ticket = .Some(first)
+    forged.state.now_ns = 1
+    assert planner_bad_snapshot(forged)
+}
