@@ -4,7 +4,7 @@ Floki is an open-source scene and animation engine for programmable filmmaking. 
 
 ## Quickstart
 
-Install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) with its matching standard library. The native adapters require a C23-capable compiler. On Windows, install the Windows SDK, MSVC C++ Build Tools, Clang and `lld-link`. Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library. The native adapters require a C23-capable compiler. On Windows, install the Windows SDK, MSVC C++ Build Tools, Clang and `lld-link`. Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
 
 ```sh
 blood pkg fetch
@@ -66,7 +66,7 @@ A platform target stays on the roadmap until it has a working implementation and
 
 ## Development
 
-Build the CLI as shown above. Blood 0.0.24 uses `--frozen` to require locked, cached dependencies. `blood --frozen check` still synchronizes the store with the checkout. Use `--read-only-store` for subsequent commands on the accepted snapshot. Repeat the check after any source edit.
+See the [contributor guide](AGENTS.md) for package boundaries and device checks. Build the CLI as shown above. Blood 0.0.25 uses `--frozen` to require locked, cached dependencies. `blood --frozen check` still synchronizes the store with the checkout. Use `--read-only-store` for subsequent commands on the accepted snapshot. Repeat the check after any source edit.
 
 The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
 

@@ -92,7 +92,7 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 - [Vulkan](../../docs/vulkan-probe.md) requires a discrete Vulkan 1.4 adapter. Success includes queue, heap, allocation and fence observations.
 - [DXGI](../../docs/windows-probe.md) requires an NVIDIA adapter with an eligible encoder driver. Success includes the adapter LUID, the D3D12 raytracing tier and codec counts in two concurrent NVENC sessions.
 
-The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.24 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. Only the device command requests it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.25 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. Only the device command requests it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
@@ -128,7 +128,7 @@ The report counts Blood files and pinned grants, and names the remaining non-Blo
 
 ## Validate the dependency graph
 
-Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.24 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
+Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.25 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
 
 ```sh
 blood --frozen check

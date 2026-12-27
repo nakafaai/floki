@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.24. The [lock](../package.lock) selects `pkg/abi` from the same release tag and records its commit and content hash. [Core](../pkg/core/package.blood) grants this dependency no host capabilities. The [source audit](../pkg/cli/source_audit.blood) checks the workspace, core manifest and lock as three separate Git objects.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) selects `pkg/abi` from the same release tag and records its commit and content hash. [Core](../pkg/core/package.blood) grants this dependency no host capabilities. The [source audit](../pkg/cli/source_audit.blood) checks the workspace, core manifest and lock as three separate Git objects.
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. A release must retain applicable upstream notices. The [NVENC ABI header](../pkg/gpu/win/floki_nvenc_abi.h) carries a separate copyright and permission notice.
 

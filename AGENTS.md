@@ -1,0 +1,16 @@
+# Working on Floki
+
+Use Blood 0.0.25 with the standard library from the same release. The [workspace](workspace.blood) lists the twelve packages in dependency order. The [lock](package.lock) records the source revision and content digest of each external package.
+
+## Check a change
+
+1. Run `blood pkg fetch` from the repository root. Add official packages with `source: .Blood` and explicit capability grants. Use `blood pkg update` only for intentional dependency changes. Review the resulting lock and update the [source policy](pkg/cli/source_audit.blood) for each reviewed manifest or lock change.
+2. Run focused tests while editing, for example `blood --frozen test pkg/core pkg/math`. For final verification run `blood --frozen check` first. Use `--frozen --read-only-store` on subsequent commands for that snapshot. Repeat the check after any source edit.
+3. Build the [CLI](pkg/cli/README.md) and follow the [development checks](README.md#development). Inspect the full dependency map, the committed source inventory and the guide coverage of the proposed change. Keep the matching user guide current in the same pull request.
+4. Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test results. A full test run on Windows or macOS selects hardware tests. Use the CPU checks documented for each package on machines without a reserved device. Label device evidence with its actual backend.
+
+## Keep contracts explicit
+
+- Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. Keep process execution in build tools and host I/O at the edge.
+- Preserve the public `floki_core` clocks, seed stream, record layouts and `floki_math` double-precision camera conventions. Test independent expected values at cuts, overflow boundaries and projection edges.
+- Review every change to native source or shader bytes against the [adapter inventory](docs/source-boundary.md). Keep generated binaries, toolchain paths, credentials and machine-specific settings outside Git. Run device checks only with explicit access.
