@@ -126,7 +126,7 @@ Producers call `record_readback` with the actual render request and RGBA8 buffer
 
 ## Prepare and audit an offline compute program
 
-`shader-plan` accepts a program from the table and a target (`spirv`, `dxil` or `msl`). The `query` program supports `spirv` and `dxil` only. It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
+`shader-plan` accepts a program from the table and a target (`spirv`, `dxil` or `msl`). It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
 
 | Programs | Compute entry | Group | Uniform bytes |
 | --- | --- | --- | ---: |
@@ -155,7 +155,7 @@ Generate each target in a fresh directory. Use a trusted compiler, retain its ve
 
 For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit npr vulkan DIRECTORY`. The command reads `spirv.json`, `hlsl.json` (up to 1 MiB each), `floki_npr.spv` and `dxil.txt` (up to 4 MiB each). The JSON result contains `c_assertions`, `ray_query_init` and `ray_query_proceed`. The separate build program runs the compiler and validators. Missing or inconsistent artifacts fail before the CLI emits a result.
 
-The [ray query plan](ray_files.blood) reads the same source for both targets. Run `floki shader-plan query spirv` or `floki shader-plan query dxil` followed by compilation and `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline) and [DXIL](../../docs/dxr-query.md#cli-example) examples.
+The [ray query plan](ray_files.blood) reads the same source for all three targets. Run `floki shader-plan query TARGET` with `spirv`, `dxil` or `msl`, compile the result and run `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline), [DXIL](../../docs/dxr-query.md#cli-example) and [Metal](../../docs/metal-query.md#emit-and-verify-offline) examples.
 
 ## Inspect a Windows device
 
@@ -173,7 +173,16 @@ The [ray query diagnostic](ray_command.blood) accepts `floki device-query vulkan
 
 The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.25 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
-Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
+These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
+
+## Inspect an Apple device
+
+On an authorized arm64 Mac, run each check in a dedicated process on its main thread.
+
+1. `floki device-probe metal --enable-hardware default` uses the system default device. The [Apple diagnostic](../../docs/apple-probe.md) performs a Metal transfer and a hardware H.264 sample encode with an independent input. Keep the exact decimal `metal.registry_id` from the JSON report. Use a reader that preserves unsigned 64-bit integers.
+2. Run `floki device-query metal DIRECTORY --enable-hardware REGISTRY_ID` with that ID and the audited Metal files. The [query](ray_metal.blood) checks the selected registry ID, shader receipt, four calibration frames and 44 measurements. The ID is independent of the Windows adapter numbering.
+
+A missing selector, an invalid request or unproven completion fails the diagnostic. Exit after the command. Do not retry in a process with unresolved asynchronous work. The CPU tests and generated Metal source do not demonstrate device execution.
 
 ## Render on a supported device
 
