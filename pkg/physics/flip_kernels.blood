@@ -1,0 +1,260 @@
+namespace floki_physics
+
+pub const FLIP_ENTRY: str = "flokiFlip"
+
+// Closed stencil program. There is one output owner per invocation.
+// The only operands are Cartesian axes, stencil directions and corners
+// emitted below. No scene text or runtime number becomes shader syntax.
+@derive(Copy)
+priv enum FlipOp {
+    FaceAddress, Collect, Boundary, Gradient,
+    BeginRow, Neighbour { direction: u64 }, EndRow,
+    BeginGather, Lattice { axis: u64 }, Tap { axis: u64, corner: u64 }, Transfer,
+}
+
+priv fn flip_program(kernel: FlipKernel) -> Vec<FlipOp> {
+    let code = Vec.new<FlipOp>()
+    match kernel {
+        .Scatter => {
+            code.push(.FaceAddress)
+            code.push(.Collect)
+            code.push(.Boundary)
+        },
+        .PressureProduct => {
+            code.push(.BeginRow)
+            for direction in 0..6 { code.push(.Neighbour { direction }) }
+            code.push(.EndRow)
+        },
+        .Correct => {
+            code.push(.FaceAddress)
+            code.push(.Gradient)
+        },
+        .Gather => {
+            code.push(.BeginGather)
+            for axis in 0..3 {
+                code.push(.Lattice { axis })
+                for corner in 0..8 { code.push(.Tap { axis, corner }) }
+            }
+            code.push(.Transfer)
+        },
+    }
+    code
+}
+
+priv fn flip_bindings(kernel: FlipKernel, mut lines: Vec<str>) {
+    lines.push("""
+        struct FlipConstants {
+            uint4 shape;
+            uint4 counts;
+            float4 impulseDt;
+            float pic;
+            float h;
+            uint zBase;
+            uint reserved;
+        };
+        [[vk::binding(0, 0)]] ConstantBuffer<FlipConstants> params : register(b0);
+        """)
+    if kernel != .Gather {
+        lines.push("[[vk::binding(1, 0)]] StructuredBuffer<float4> cells : register(t1);")
+    }
+    if kernel == .Scatter || kernel == .PressureProduct {
+        lines.push("[[vk::binding(2, 0)]] StructuredBuffer<uint> ranges : register(t2);")
+    }
+    if kernel == .Scatter || kernel == .Gather {
+        lines.push("struct Marker { float4 positionVolume; float4 velocity; };")
+        lines.push("[[vk::binding(3, 0)]] RWStructuredBuffer<Marker> particles : register(u3);")
+        lines.push("[[vk::binding(4, 0)]] RWStructuredBuffer<float> prior : register(u4);")
+    }
+    if kernel != .PressureProduct {
+        lines.push("[[vk::binding(5, 0)]] RWStructuredBuffer<float> field : register(u5);")
+    }
+    if kernel == .PressureProduct || kernel == .Correct {
+        lines.push("[[vk::binding(6, 0)]] StructuredBuffer<float> potential : register(t6);")
+    }
+    if kernel == .PressureProduct {
+        lines.push("[[vk::binding(7, 0)]] RWStructuredBuffer<float> product : register(u7);")
+    }
+}
+
+priv fn flip_address_source() -> str {
+    """
+        uint axis = index < params.counts.w ? 0u : (index < params.zBase ? 1u : 2u);
+        uint3 normal = uint3(axis == 0u, axis == 1u, axis == 2u);
+        uint3 dims = size + normal;
+        uint base = axis == 0u ? 0u : (axis == 1u ? params.counts.w : params.zBase);
+        uint3 face = unpackIndex(index - base, dims);
+        bool hasLeft = face[axis] > 0u;
+        bool hasRight = face[axis] < size[axis];
+        uint left = packIndex(max(face, normal) - normal, size);
+        uint right = packIndex(min(face, size - 1u), size);
+        """
+}
+
+// Gather the compact ranges in cell order. Each face can see up to
+// 2 x 3 x 3 cells. No unordered floating point atomic additions.
+priv fn flip_collect_source() -> str {
+    """
+        uint3 lo = max(face, uint3(1u)) - 1u;
+        uint3 hi = min(face + 1u - normal, size - 1u);
+        float3 offset = (1.0f - float3(normal)) * 0.5f;
+        float volume = 0.0f;
+        float momentum = 0.0f;
+        for (uint y = lo.y; y <= hi.y; ++y) {
+            for (uint z = lo.z; z <= hi.z; ++z) {
+                for (uint x = lo.x; x <= hi.x; ++x) {
+                    uint3 cell = uint3(x, y, z);
+                    uint i = packIndex(cell, size);
+                    float4 donor = cells[i];
+                    if (donor.w <= 0.0f) continue;
+                    uint start = ranges[i] & 0x7fffffffu;
+                    uint count = start == 0u ? 1u : params.counts.z;
+                    for (uint k = 0u; k < count; ++k) {
+                        float4 samplePV = float4(float3(cell) + 0.5f, donor.w);
+                        float speed = donor[axis];
+                        if (start > 0u) {
+                            Marker m = particles[start - 1u + k];
+                            samplePV = m.positionVolume;
+                            speed = m.velocity[axis];
+                        }
+                        float3 q = clamp(samplePV.xyz - offset, 0.0f, float3(dims - 1u));
+                        float3 w = max(0.0f, 1.0f - abs(q - float3(face)));
+                        float weight = samplePV.w * (w.x * w.z * w.y);
+                        volume += weight;
+                        momentum += speed * weight;
+                    }
+                }
+            }
+        }
+        float old = volume > 0.0f ? momentum / volume : 0.0f;
+        prior[index] = old;
+        """
+}
+
+priv fn flip_boundary_source() -> str {
+    """
+        float value = old;
+        if (!hasLeft || !hasRight) {
+            if (cells[hasLeft ? left : right].w >= 0.0f) value = 0.0f;
+        } else if (cells[left].w < 0.0f) {
+            if (cells[right].w >= 0.0f) value = cells[left][axis];
+        } else if (cells[right].w < 0.0f) {
+            value = cells[right][axis];
+        } else if (volume > 0.0f) {
+            value += params.impulseDt[axis];
+        }
+        field[index] = value;
+        """
+}
+
+priv fn flip_row_source(direction: u64) -> str {
+    let axis = direction / 2
+    let limit = if direction % 2 == 0 { "coord[$axis] > 0u" } else { "coord[$axis] + 1u < size[$axis]" }
+    let sign = if direction % 2 == 0 { "-" } else { "+" }
+    """
+        if ($limit) {
+            uint j = index $sign stride[$axis];
+            if (cells[j].w >= 0.0f) {
+                diagonal += 1.0f;
+                if ((ranges[j] & 0x80000000u) != 0u) sum += potential[j];
+            }
+        }
+        """
+}
+
+priv fn flip_gather_source(axis: u64) -> str {
+    let base = match axis { 0 => "0u", 1 => "params.counts.w", _ => "params.zBase" }
+    """
+        {
+            uint3 dims = size;
+            dims[$axis] += 1u;
+            float3 offset = float3(0.5f);
+            offset[$axis] = 0.0f;
+            float3 q = clamp(m.positionVolume.xyz - offset, 0.0f, float3(dims - 1u));
+            uint3 low = uint3(floor(q));
+            float3 t = q - float3(low);
+            uint base = $base;
+        """
+}
+
+priv fn flip_tap_source(axis: u64, k: u64) -> str {
+    let x = k % 2
+    let z = k / 2 % 2
+    let y = k / 4
+    let wx = if x == 0 { "(1.0f - t.x)" } else { "t.x" }
+    let wz = if z == 0 { "(1.0f - t.z)" } else { "t.z" }
+    let wy = if y == 0 { "(1.0f - t.y)" } else { "t.y" }
+    let close = if k == 7 { "}" } else { "" }
+    """
+            {
+                uint3 corner = min(low + uint3($x, $y, $z), dims - 1u);
+                uint i = base + packIndex(corner, dims);
+                float w = $wx * $wz * $wy;
+                old[$axis] += w * prior[i];
+                updated[$axis] += w * field[i];
+            }
+        $close
+        """
+}
+
+priv fn flip_emit(op: FlipOp) -> str {
+    match op {
+        .FaceAddress => flip_address_source(),
+        .Collect => flip_collect_source(),
+        .Boundary => flip_boundary_source(),
+        .Gradient => """
+            if (hasLeft && hasRight && cells[left].w >= 0.0f && cells[right].w >= 0.0f) {
+                field[index] += potential[left] - potential[right];
+            }
+            """,
+        .BeginRow => """
+            if ((ranges[index] & 0x80000000u) == 0u) { product[index] = 0.0f; return; }
+            uint3 coord = unpackIndex(index, size);
+            uint3 stride = uint3(1u, size.x * size.z, size.x);
+            float diagonal = 0.0f;
+            float sum = 0.0f;
+            """,
+        .Neighbour { direction } => flip_row_source(direction),
+        .EndRow => "    product[index] = diagonal * potential[index] - sum;",
+        .BeginGather => """
+            Marker m = particles[index];
+            float3 old = float3(0.0f);
+            float3 updated = float3(0.0f);
+            """,
+        .Lattice { axis } => flip_gather_source(axis),
+        .Tap { axis, corner } => flip_tap_source(axis, corner),
+        .Transfer => """
+            float3 flip = m.velocity.xyz + (updated - old);
+            m.velocity = float4(lerp(flip, updated, params.pic), 0.0f);
+            m.positionVolume.xyz = updated * params.impulseDt.w;
+            particles[index] = m;
+            """,
+    }
+}
+
+/// Emit one Slang compute entry. The two-dimensional group grid keeps
+/// large particle pools within a 65,535 group limit per dimension.
+pub fn FlipKernel.slang(kernel: FlipKernel) -> str {
+    let lines = Vec.new<str>()
+    flip_bindings(kernel, mut lines)
+    let count = match kernel {
+        .Scatter | .Correct => "params.counts.y",
+        .PressureProduct => "params.shape.w",
+        .Gather => "params.counts.x",
+    }
+    let stride = FLIP_GROUP_SIZE * FLIP_GROUP_ROW
+    lines.push("""
+        uint packIndex(uint3 p, uint3 dims) { return p.x + dims.x * (p.z + dims.z * p.y); }
+        uint3 unpackIndex(uint i, uint3 dims) {
+            return uint3(i % dims.x, i / (dims.x * dims.z), (i / dims.x) % dims.z);
+        }
+        [shader("compute")]
+        [numthreads($FLIP_GROUP_SIZE, 1, 1)]
+        void $FLIP_ENTRY(uint3 tid : SV_DispatchThreadID) {
+            uint index = tid.y * ${stride}u + tid.x;
+            if (tid.z != 0u || index >= $count) return;
+            uint3 size = params.shape.xyz;
+        """)
+    for op in flip_program(kernel) { lines.push(flip_emit(op)) }
+    lines.push("}")
+    std.text.join(lines, "\n")
+}

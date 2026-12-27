@@ -1,0 +1,158 @@
+namespace floki_physics
+
+// Traverse in sample coordinates, reporting distances in metres from the
+// ray origin. Integer boundaries are shared by both reconstruction modes.
+priv struct PyroWalk {
+    priv origin: floki_math.Vec3
+    priv direction: floki_math.Vec3
+    priv entry: f64
+    priv end: f64
+    priv cursor: f64 = 0.0
+    priv site: PyroSite
+}
+
+priv struct PyroSpan {
+    priv site: PyroSite
+    priv local: floki_math.Vec3
+    priv delta: floki_math.Vec3
+    priv start: f64
+    priv metres: f64
+    priv bound: f64
+}
+
+priv fn pyro_first(x: f64, d: f64, edge: f64) -> i64 {
+    let i = x.floor()
+    if d < 0.0 && x == i { i -= 1.0 }
+    std.f64.clamp(i, -edge, edge - 1.0).to_i64()
+}
+
+// Match the atlas's forward-transform rule even for a parallel ray.
+// Only an exact world grid plane can move to a neighboring interval.
+priv fn pyro_coordinate(point: f64, origin: f64, cell: f64) -> f64 {
+    let q = (point - origin) / cell
+    if !std.f64.is_finite(q) { return q }
+    let nearest = (q + 0.5).floor()
+    if point == origin + nearest * cell { return nearest }
+    q
+}
+
+priv fn pyro_walk(spec: AtlasSpec, ray: floki_math.Ray, metres: f64)
+    -> Option<PyroWalk> fails { floki_core.FlokiError } {
+    let d = ray.direction.normalized()?
+    let q = floki_math.vec3(pyro_coordinate(ray.origin.x, spec.origin.x, spec.cell),
+        pyro_coordinate(ray.origin.y, spec.origin.y, spec.cell),
+        pyro_coordinate(ray.origin.z, spec.origin.z, spec.cell))
+    if !q.is_finite() || !(metres >= 0.0 && std.f64.is_finite(metres)) {
+        fail .Invalid { field: "pyro.ray" }
+    }
+    let edge = (spec.radius * 8).to_f64()
+    let near: f64 = 0.0
+    let far = metres / spec.cell
+    let o = [q.x, q.y, q.z]
+    let u = [d.x, d.y, d.z]
+    for axis in 0..3 {
+        if u[axis] == 0.0 {
+            if o[axis] < -edge || o[axis] >= edge { return .None }
+            continue
+        }
+        let a = (-edge - o[axis]) / u[axis]
+        let b = (edge - o[axis]) / u[axis]
+        near = std.f64.max(near, std.f64.min(a, b))
+        far = std.f64.min(far, std.f64.max(a, b))
+    }
+    if near >= far { return .None }
+    if !(near + 0.25 > near && std.f64.is_finite(far)) { fail .OutOfRange }
+    let start = q.add(d.scale(near))
+    let site = PyroSite { x: pyro_first(start.x, d.x, edge), y: pyro_first(start.y, d.y, edge),
+        z: pyro_first(start.z, d.z, edge) }
+    .Some(PyroWalk { origin: start, direction: d, entry: near, end: far - near, site })
+}
+
+priv fn pyro_cross(o: f64, d: f64, i: i64, end: f64) -> f64 {
+    if d == 0.0 { return end }
+    let edge = if d > 0.0 { i + 1 } else { i }
+    (edge.to_f64() - o) / d
+}
+
+// A tied crossing must advance every participating axis. Each pass
+// consumes at least one plane or the remaining distance.
+priv fn pyro_span(mut w: PyroWalk, v: PyroVolume) -> Option<PyroSpan> fails { floki_core.FlokiError } {
+    let d = w.direction
+    while w.cursor < w.end {
+        let q = w.site
+        let .Some(addr) = atlas_address(v.spec, q.x, q.y, q.z) else { return .None }
+        let x = pyro_cross(w.origin.x, d.x, q.x, w.end)
+        let y = pyro_cross(w.origin.y, d.y, q.y, w.end)
+        let z = pyro_cross(w.origin.z, d.z, q.z, w.end)
+        let end = std.f64.min(w.end, std.f64.min(x, std.f64.min(y, z)))
+        let t = w.cursor
+        if x == end { w.site.x += if d.x < 0.0 { -1 } else { 1 } }
+        if y == end { w.site.y += if d.y < 0.0 { -1 } else { 1 } }
+        if z == end { w.site.z += if d.z < 0.0 { -1 } else { 1 } }
+        if end <= t { continue }
+        w.cursor = end
+        let .Some(b) = v.bounds.lookup(addr.tile) else { continue }
+        let base = floki_math.vec3(q.x.to_f64(), q.y.to_f64(), q.z.to_f64())
+        let local = w.origin.add(d.scale(t)).sub(base)
+        return .Some(PyroSpan { site: q, local, delta: d.scale(end - t), start: (w.entry + t) * v.spec.cell,
+            metres: (end - t) * v.spec.cell, bound: pyro_checked_limit(b)? })
+    }
+    .None
+}
+
+priv fn pyro_along(v: PyroVolume, s: PyroSpan, t: f64) -> PyroMedium fails { floki_core.FlokiError } {
+    pyro_medium(v, s.site, s.local.add(s.delta.scale(t)), s.bound)?
+}
+
+/// Unscattered transport from the far endpoint to the camera. Background
+/// radiance L contributes L * transmittance in addition to emission.
+@derive(Copy, Eq)
+pub struct PyroBeam {
+    pub optical_depth: f64 = 0.0
+    pub transmittance: f64 = 1.0
+    pub emission: f64 = 0.0
+}
+
+priv fn pyro_escape(depth: f64) -> f64 {
+    if depth == 0.0 { return 1.0 }
+    -std.f64.expm1(-depth) / depth
+}
+
+// A trilinear field on a ray is cubic between cell planes. Two Gauss
+// nodes integrate its optical depth exactly. For spatially varying
+// emission use the homogeneous solution on four consecutive subintervals.
+priv fn pyro_integral(mut beam: PyroBeam, v: PyroVolume, s: PyroSpan) -> () fails { floki_core.FlokiError } {
+    let n: u64 = if v.emitting && v.filter == .Linear { 4 } else { 1 }
+    let width = 1.0 / n.to_f64()
+    for i in 0..n {
+        let mid = (i.to_f64() + 0.5) * width
+        let offset = width * 0.28867513459481287
+        let m = if v.filter == .Cell { pyro_along(v, s, mid)? } else {
+            let a = pyro_along(v, s, mid - offset)?
+            let b = pyro_along(v, s, mid + offset)?
+            pyro_lerp(a, b, 0.5)
+        }
+        let distance = s.metres * width
+        let depth = m.extinction * distance
+        if m.emission > 0.0 {
+            beam.emission += beam.transmittance * m.emission * distance * pyro_escape(depth)
+        }
+        beam.optical_depth += depth
+        beam.transmittance = std.f64.exp(-beam.optical_depth)
+    }
+    if !std.f64.is_finite(beam.optical_depth) || !std.f64.is_finite(beam.emission) { fail .OutOfRange }
+}
+
+/// The direction is normalized here. Pass the distance to the nearest
+/// opaque surface, or a finite far clip in metres for an unobstructed ray.
+pub fn PyroVolume.integrate(v: PyroVolume, ray: floki_math.Ray, metres: f64)
+    -> PyroBeam fails { floki_core.FlokiError } {
+    let beam = PyroBeam {}
+    let .Some(walk) = pyro_walk(v.spec, ray, metres)? else { return beam }
+    if v.bounds.len() == 0 { return beam }
+    while true {
+        let .Some(s) = pyro_span(mut walk, v)? else { break }
+        pyro_integral(mut beam, v, s)?
+    }
+    beam
+}

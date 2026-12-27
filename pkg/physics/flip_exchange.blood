@@ -1,0 +1,261 @@
+namespace floki_physics
+
+@derive(Copy, Eq)
+pub enum FlipDirection { IntoWindow, IntoSheet }
+
+/// The donor keeps the unmet request. Momentum is the packet's incident
+/// momentum in kg m/s. A shallow receiver returns its vertical reaction.
+@derive(Copy, Eq)
+pub struct FlipTransfer {
+    pub volume: f64
+    pub retained: f64
+    pub momentum: floki_math.Vec3
+    pub reaction: floki_math.Vec3
+}
+
+priv fn flip_request(requested: f64) -> FlipTransfer fails { floki_core.FlokiError } {
+    if !(requested > 0.0 && std.f64.is_finite(requested)) { fail .Invalid { field: "flip.request" } }
+    FlipTransfer { volume: 0.0, retained: requested, momentum: world_zero(), reaction: world_zero() }
+}
+
+priv fn flip_book(mut l: FlipLedger, transfer: FlipTransfer, incoming: bool) {
+    if incoming {
+        l.supplied += transfer.volume
+        l.flux_impulse = l.flux_impulse.add(transfer.momentum)
+    } else {
+        l.drained += transfer.volume
+        l.flux_impulse = l.flux_impulse.sub(transfer.momentum)
+    }
+}
+
+priv fn flip_receive(mut c: FlipCell, volume: f64, velocity: floki_math.Vec3, foam: f64) {
+    let fraction = volume / (volume + c.volume)
+    c.velocity = c.velocity.lerp(velocity, fraction)
+    c.foam += (foam - c.foam) * fraction
+    c.volume += volume
+}
+
+priv fn flip_remove(mut c: FlipCell, amount: f64) {
+    c.volume -= amount
+    if c.volume == 0.0 {
+        c.velocity = world_zero()
+        c.foam = 0.0
+    }
+}
+
+// Fill from the contact voxel upwards. A solid lid retains overflow on
+// the donor side. Drops and sheet exchanges share this capacity rule.
+priv fn flip_fill_up(mut w: FlipWindow, start: u64, requested: f64,
+    velocity: floki_math.Vec3, foam: f64) -> FlipTransfer fails { floki_core.FlokiError } {
+    let flow = flip_request(requested)?
+    if !flip_valid_motion(velocity) { fail .Invalid { field: "flip.velocity" } }
+    let stride = w.spec.grid.width * w.spec.grid.depth
+    let capacity = flip_capacity(w.spec)
+    let i = start
+    while i < w.cells.len() && flow.retained > 0.0 {
+        if w.cells[i].solid { break }
+        let amount = std.f64.min(flow.retained, capacity - w.cells[i].volume)
+        if amount > 0.0 {
+            if w.cells[i].volume + amount == w.cells[i].volume {
+                fail .Invalid { field: "flip.precision" }
+            }
+            flip_receive(mut w.cells[i], amount, velocity, foam)
+            flow.retained -= amount
+            flow.volume += amount
+        }
+        i += stride
+    }
+    flow.momentum = velocity.scale(flow.volume * WATER_DENSITY)
+    flow
+}
+
+priv fn FlipWindow.change_column(mut w: FlipWindow, column: u64, requested: f64,
+    velocity: floki_math.Vec3, incoming: bool) -> FlipTransfer fails { floki_core.FlokiError } {
+    let g = w.spec.grid
+    let stride = g.width * g.depth
+    if column >= stride { fail .OutOfRange }
+    let flow = flip_request(requested)?
+    // Only the water above the highest obstruction is connected to the
+    // external sheet. Drain top first and admit bottom first.
+    let floor = column
+    for level in 0..g.height {
+        let i = column + stride * (g.height - 1 - level)
+        let c = w.cells[i]
+        if c.solid {
+            floor = i + stride
+            break
+        }
+        if incoming || c.volume == 0.0 { continue }
+        let amount = std.f64.min(c.volume, flow.retained)
+        if c.volume - amount == c.volume {
+            fail .Invalid { field: "flip.precision" }
+        }
+        flip_remove(mut w.cells[i], amount)
+        flow.volume += amount
+        flow.retained -= amount
+        flow.momentum = flow.momentum.add(c.velocity.scale(amount * WATER_DENSITY))
+        if flow.retained == 0.0 { break }
+    }
+    if incoming { flow = flip_fill_up(mut w, floor, requested, velocity, 0.0)? }
+    if flow.volume > 0.0 && flow.retained == requested { fail .Invalid { field: "flip.precision" } }
+    flip_book(mut w.ledger, flow, incoming)
+    if flow.volume > 0.0 { flip_reconcile(mut w)? }
+    flow
+}
+
+/// External source in cubic metres. The caller still owns retained water.
+pub fn FlipWindow.pour(mut w: FlipWindow, column: u64, requested: f64,
+    velocity: floki_math.Vec3) -> FlipTransfer fails { floki_core.FlokiError } {
+    let stage = w.clone()
+    let flow = stage.change_column(column, requested, velocity, true)?
+    w = stage
+    flow
+}
+
+pub fn FlipWindow.drain(mut w: FlipWindow, column: u64, requested: f64) -> FlipTransfer fails { floki_core.FlokiError } {
+    let stage = w.clone()
+    let flow = stage.change_column(column, requested, world_zero(), false)?
+    w = stage
+    flow
+}
+
+priv fn flip_sheet_index(g: GridSpec, sheet: Fluid, column: u64) -> u64 fails { floki_core.FlokiError } {
+    sheet.grid.validate()?
+    if column >= g.width * g.depth || sheet.cells.len() != sheet.grid.width * sheet.grid.depth ||
+        g.cell != sheet.grid.cell { fail .Invalid { field: "flip.sheet" } }
+    let p = g.center(column)
+    let .Some(i) = sheet.grid.column(p) else { fail .OutOfRange }
+    let delta = p.sub(sheet.grid.center(i))
+    if std.f64.abs(delta.x) + std.f64.abs(delta.z) > 1e-7 * g.cell {
+        fail .Invalid { field: "flip.alignment" }
+    }
+    let c = sheet.cells[i]
+    if !(c.depth >= 0.0 && c.depth <= sheet.grid.extent().y && std.f64.is_finite(c.mx) && std.f64.is_finite(c.mz)) ||
+        (c.depth == 0.0 && (c.mx != 0.0 || c.mz != 0.0)) ||
+        (c.depth > 0.0 && !flip_valid_motion(floki_math.vec3(c.mx / c.depth, 0.0, c.mz / c.depth))) {
+        fail .Invalid { field: "flip.column" }
+    }
+    i
+}
+
+// Legacy markers are quadrature too. Retire dry ones and refresh velocity
+// and weights after a transfer so stale motion cannot re-enter the sheet.
+priv fn flip_commit_sheet(mut sheet: Fluid, i: u64, c: WaterCell) -> () fails { floki_core.FlokiError } {
+    let was_dry = sheet.cells[i].depth <= 1e-12
+    let count: u64 = 0
+    // Markers are public. Check the same invariants as the sheet reader
+    // before rewriting, removing or retaining any of them.
+    for m in sheet.markers {
+        let .Some(column) = sheet.grid.column(m.position) else { fail .Invalid { field: "flip.sheet_marker" } }
+        if !m.position.is_finite() || !m.velocity.is_finite() || !(m.volume > 0.0 && std.f64.is_finite(m.volume)) {
+            fail .Invalid { field: "flip.sheet_marker" }
+        }
+        if column == i { count += 1 }
+    }
+    sheet.cells[i] = c
+    if count == 0 {
+        if was_dry && c.depth > 1e-12 && sheet.markers.len() < sheet.cells.len() {
+            let position = sheet.grid.center(i)
+            position.y = sheet.grid.origin.y + c.depth
+            sheet.markers.push(FlipMarker { position, velocity: c.velocity(),
+                volume: c.depth * sheet.grid.cell * sheet.grid.cell })
+        }
+        return
+    }
+    let keep: u64 = 0
+    for j in 0..sheet.markers.len() {
+        let m = sheet.markers[j]
+        if sheet.grid.column(m.position) == .Some(i) {
+            if c.depth <= 1e-12 { continue }
+            m.volume = c.depth * sheet.grid.cell * sheet.grid.cell / count.to_f64()
+            m.velocity = c.velocity()
+            m.position.y = sheet.grid.origin.y + c.depth
+        }
+        sheet.markers[keep] = m
+        keep += 1
+    }
+    sheet.markers.truncate(keep)
+}
+
+/// Exchange one aligned XZ column with the existing depth-integrated
+/// solver. Validate the candidate window before writing either owner.
+pub fn FlipWindow.exchange(mut w: FlipWindow, mut sheet: Fluid, column: u64, direction: FlipDirection,
+    requested: f64) -> FlipTransfer fails { floki_core.FlokiError } {
+    let empty = flip_request(requested)?
+    let i = flip_sheet_index(w.spec.grid, sheet, column)?
+    let cell = sheet.cells[i]
+    let area = sheet.grid.cell * sheet.grid.cell
+    let incoming = direction == .IntoWindow
+    let height = if incoming { cell.depth } else { sheet.grid.extent().y - cell.depth }
+    let available = height * area
+    if available == 0.0 { return empty }
+    let velocity = if incoming { floki_math.vec3(cell.mx / cell.depth, 0.0, cell.mz / cell.depth) } else { world_zero() }
+    let stage = w.clone()
+    let flow = stage.change_column(column, std.f64.min(requested, available), velocity, incoming)?
+    if flow.volume == 0.0 { return empty }
+    let next = cell
+    if incoming {
+        let depth = if flow.volume >= available { cell.depth } else { flow.volume / area }
+        withdraw_water(mut next, depth)
+    } else {
+        next.depth = std.f64.min(sheet.grid.extent().y, cell.depth + flow.volume / area)
+        next.mx += flow.momentum.x / (area * WATER_DENSITY)
+        next.mz += flow.momentum.z / (area * WATER_DENSITY)
+        flow.reaction.y = flow.momentum.y
+    }
+    if !(std.f64.is_finite(next.mx) && std.f64.is_finite(next.mz) && next.depth >= 0.0 &&
+        next.depth <= sheet.grid.extent().y && next.depth != cell.depth) {
+        fail .OutOfRange
+    }
+    flow.retained = std.f64.max(0.0, requested - flow.volume)
+    if flow.retained == requested { fail .Invalid { field: "flip.precision" } }
+    flip_commit_sheet(mut sheet, i, next)?
+    w = stage
+    flow
+}
+
+/// Seed an empty window from an exchanged sparse liquid SDF. Cell-centre
+/// distances define a one-cell linear volume fraction at the interface.
+pub fn FlipWindow.seed(mut w: FlipWindow, liquid: SdfAtlas,
+    velocity: floki_math.Vec3) -> () fails { floki_core.FlokiError } {
+    if !flip_valid_motion(velocity) || w.balance().volume() != 0.0 ||
+        liquid.spec().band.to_f64() < 0.5 * w.spec.grid.cell {
+        fail .Invalid { field: "flip.seed" }
+    }
+    let stage = w.clone()
+    let g = w.spec.grid
+    let capacity = flip_capacity(w.spec)
+    for i in 0..w.cells.len() {
+        let sample = liquid.sample(g.center(i))?
+        let volume = capacity * std.f64.clamp(0.5 - sample.distance / g.cell, 0.0, 1.0)
+        if volume == 0.0 || w.cells[i].solid { continue }
+        flip_receive(mut stage.cells[i], volume, velocity, 0.0)
+        stage.ledger.supplied += volume
+        stage.ledger.flux_impulse = stage.ledger.flux_impulse.add(velocity.scale(volume * WATER_DENSITY))
+    }
+    flip_reconcile(mut stage)?
+    w = stage
+}
+
+/// Rasterise prescribed velocity obstacles without deleting displaced
+/// water. Transfer liquid away before covering an occupied voxel.
+pub fn FlipWindow.walls(mut w: FlipWindow, solids: SdfAtlas,
+    velocity: floki_math.Vec3) -> () fails { floki_core.FlokiError } {
+    if !flip_valid_motion(velocity) { fail .Invalid { field: "flip.wall_velocity" } }
+    let stage = w.clone()
+    for i in 0..w.cells.len() {
+        let sample = solids.sample(w.spec.grid.center(i))?
+        let solid = sample.distance < 0.0
+        if solid && w.cells[i].volume > 0.0 { fail .Invalid { field: "flip.displacement" } }
+        if solid || w.cells[i].solid {
+            stage.cells[i].solid = solid
+            stage.cells[i].velocity = if solid { velocity } else { world_zero() }
+        }
+    }
+    for drop in w.drops {
+        let .Some(i) = w.spec.grid.voxel(drop.position) else { fail .Invalid { field: "flip.drop" } }
+        if stage.cells[i].solid { fail .Invalid { field: "flip.displacement" } }
+    }
+    flip_reconcile(mut stage)?
+    w = stage
+}

@@ -37,3 +37,71 @@ For a snapshot, traverse `next_tile` in order, keep the specification and copy e
 Run `blood test pkg/physics/atlas_tests.blood` for capacity, signs, halo exchange, interpolation and rollback checks. The two-generation payload and directory budget at full expansion is 528 MiB before allocator overhead. This is a layout calculation. The checkerboard test exercises the resident limit with compact bricks.
 
 For a point on a layered midsurface, [`atlas.contact(point, material)`](atlas_contact.blood) subtracts the [inner offset and thickness](contact.blood) from the signed distance. Outside the barrier zone it returns no contact. Inside, it returns the signed gap, normalized gradient and barrier response. Penetration has infinite barrier energy and needs a solver correction. The call refuses insufficient bands, saturated interiors and unresolvable normals. It is a point sample, so use a separate swept test for moving features.
+
+## Exchange water with a local FLIP window
+
+Use [FlipWindow](flip.blood) for a bounded 3D pool. The [liquid guide](../../docs/fluid.md) covers the particle budget, signed distance fields, moving wet surfaces and offline compute passes. This CPU example transfers 0.0625 m³ from a room sheet and advances both owners by one tick. Run it in a Blood test or function that propagates `floki_core.FlokiError`.
+
+```blood
+let zero = floki_math.vec3(0.0, 0.0, 0.0)
+let grid = floki_physics.GridSpec { origin: zero, width: 2, height: 2, depth: 1, cell: 0.5 }
+let spec = floki_physics.FlipSpec { grid, particle_limit: 8 }
+let room = floki_physics.WorldSolver.new(grid, floki_core.Seed { state: 17 })?
+let pool = floki_physics.FlipWindow.new(spec, room.tick)?
+room.fluid.deposit(grid.center(0), 0.125, zero)?
+let moved = pool.exchange(mut room.fluid, 0, .IntoWindow, 0.0625)?
+assert moved.retained == 0.0 && room.fluid.volume() == 0.0625
+let step = pool.advance(floki_math.vec3(0.0, -floki_physics.GRAVITY, 0.0))?
+room.advance_to(step.tick, [])?
+step.balance.verify()?
+let saved = room.checkpoint()
+let resumed = floki_physics.FlipWindow.restore(spec, saved.tick, pool.checkpoint())?
+assert resumed.tick() == 1 && step.end_ns == 4166666
+```
+
+Save the room and liquid records together at the same tick. Restore the room with `floki_physics.WorldSolver.restore(saved)`. Keep both previous records until both advances succeed. The caller schedules each 240 Hz tick and supplies total acceleration. The room checkpoint does not contain the liquid window.
+
+## Trace a pulse of burning gas
+
+Use [Pyro](pyro.blood) alongside the room solver when you have an obstacle atlas, a source schedule and thermal contacts. Each call to `step` advances 1/240 second. Take a [volume snapshot](../../docs/volumes.md) after the step and share it across cameras. Save the gas checkpoint separately from the room checkpoint.
+
+This test uses the public API from a package that depends on `floki_physics` and `floki_math`. Save it as `pkg/cinema/pyro_pulse_tests.blood` and run `blood --frozen test pkg/cinema/pyro_pulse_tests.blood --engine native` from the workspace root.
+
+```blood
+namespace floki_cinema
+
+test "one fuel pulse warms a wall and leaves a quarter metre of smoke" {
+    let origin = floki_math.vec3(0.0, 0.0, 0.0)
+    let atlas = floki_physics.SdfAtlas.new(floki_physics.AtlasSpec {
+        origin, cell: 0.25, band: 0.5, radius: 2, brick_limit: 64
+    })?
+    atlas.write_voxel(0, -1, 0, -0.25)?
+    let air = floki_physics.PyroSite { x: 0, y: 0, z: 0 }
+    let gas = floki_physics.Pyro.new(atlas, floki_physics.PyroConfig {
+        gravity: 0.0, cooling: 0.0, burn_rate: 240.0, smoke_yield: 1.0, heat_per_kg: 10000.0
+    })?
+    gas.attach(atlas, floki_physics.PyroWall {
+        solid: floki_physics.PyroSite { x: 0, y: -1, z: 0 }, air,
+        capacity: 20.0, conductance: 100.0
+    })?
+    let sources = [floki_physics.PyroSource {
+        id: 1, site: air, stop: 1, fuel_rate: 240.0,
+        heat_rate: 300.0 * floki_physics.PYRO_CAPACITY / floki_physics.DT
+    }]
+    let first = gas.step(atlas, sources)?
+    assert first.burned == 0.015625 && first.after.fuel == 0.0
+    assert first.wall_transfer > 0.0 && first.after.wall == first.wall_transfer
+    let volume = gas.volume(floki_physics.PyroOptics { extinction: 8.0, filter: .Cell })?
+    let bounds = volume.majorants()
+    bounds[0].extinction = 7.0
+    assert (try volume.set_majorants(bounds)).is_err()
+    let ray = floki_math.Ray { origin, direction: floki_math.vec3(1.0, 0.0, 0.0) }
+    let beam = volume.integrate(ray, 0.25)?
+    assert std.f64.abs(beam.transmittance - std.f64.exp(-2.0)) < 1e-12
+    assert beam.emission > 0.0
+    assert gas.step(atlas, sources)?.burned == 0.0
+    assert gas.tick() == 2 && volume.tick() == 1
+}
+```
+
+The pulse burns 0.015625 kg in one cell. At a smoke yield of one, the density is 1 kg/m³. The extinction is 8 m⁻¹, so a bound of 7 m⁻¹ fails and the original table stays in force. Over 0.25 m the optical depth is 2. Composite the result as `beam.emission + beam.transmittance * background`. Clip each ray at the nearest opaque surface.

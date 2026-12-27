@@ -1,0 +1,180 @@
+namespace floki_physics
+
+pub const PYRO_GROUP_SIZE: u64 = 64
+pub const PYRO_ENTRY: str = "flokiPyro"
+
+/// Two independent streams, each with a 16-byte row stride. The first
+/// four lanes are material scalars, the second four are motion and dose.
+@derive(Eq)
+pub struct PyroFields {
+    pub scalars: Vec<[f32; 4]> = []
+    pub motion: Vec<[f32; 4]> = []
+}
+
+/// Links are two consecutive uint4 values per lane. The first six
+/// indices address compact rows, followed by the atlas key and padding.
+pub struct PyroDispatch {
+    pub header: [u32; 4]
+    pub fields: PyroFields
+    pub links: Vec<[u32; 8]>
+    pub program: PyroProgram
+    priv spec: AtlasSpec
+    priv tick: u64
+    priv open_top: bool
+}
+
+priv fn pyro_code(pass: PyroPass) -> u32 {
+    match pass { .Reaction => 1, .Buoyancy => 2, .Pressure => 3 }
+}
+
+priv fn pyro_header(count: u64, pass: PyroPass, tick: u64) -> [u32; 4] {
+    [count.to_u32(), pyro_code(pass), (tick & 0xffffffff).to_u32(), (tick >> 32).to_u32()]
+}
+
+priv fn pyro_narrow(x: f64) -> f32 fails { floki_core.FlokiError } {
+    if !(std.f64.abs(x) <= 3.4028234663852886e38) { fail .OutOfRange }
+    x.to_f32()
+}
+
+priv fn pyro_pack(mut fields: PyroFields, row: [f64; 8]) -> () fails { floki_core.FlokiError } {
+    let a: [f32; 4] = [0.0; 4]
+    let b: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        a[i] = pyro_narrow(row[i])?
+        b[i] = pyro_narrow(row[4 + i])?
+    }
+    fields.scalars.push(a)
+    fields.motion.push(b)
+}
+
+priv fn pyro_unpack(fields: PyroFields, i: u64) -> [f64; 8] {
+    let row: [f64; 8] = [0.0; 8]
+    for k in 0..4 {
+        row[k] = fields.scalars[i][k].to_f64()
+        row[k + 4] = fields.motion[i][k].to_f64()
+    }
+    row
+}
+
+priv fn pyro_ordered(gas: PyroGrid, config: PyroConfig) -> PyroGrid fails { floki_core.FlokiError } {
+    let ordered = PyroGrid {}
+    for key in pyro_keys(gas) {
+        let i = pyro_admit(mut ordered, key, config)?
+        ordered.cells[i] = pyro_get(gas, key)
+    }
+    ordered
+}
+
+/// Capture the exact input boundary of a pass without advancing time.
+/// Pressure starts at zero on the first transport substep. Keep its input
+/// and output buffers distinct and swap them after each iteration.
+pub fn Pyro.dispatch(p: Pyro, obstacles: SdfAtlas, sources: [PyroSource], pass: PyroPass)
+    -> PyroDispatch fails { floki_core.FlokiError } {
+    let report = PyroReport { tick: p.tick, before: p.totals() }
+    let gas = pyro_prepare(p, obstacles, sources, mut report)?
+    if pass != .Reaction {
+        let _ = pyro_thermal(p, mut gas, obstacles, mut report)?
+    }
+    if pass == .Pressure { pyro_lift(mut gas, p.config)? }
+    let ordered = pyro_ordered(gas, p.config)?
+    let keys = ordered.slots.keys_view()
+    let rows = pyro_stencil(ordered, obstacles, p.config.open_top)?
+    let fields = PyroFields {}
+    let links = Vec.with_capacity<[u32; 8]>(rows.len())
+    for i in 0..rows.len() {
+        let face: [u32; 8] = [0; 8]
+        for k in 0..6 { face[k] = rows[i].neighbor[k].to_u32() }
+        face[6] = keys[i].to_u32()
+        links.push(face)
+        let data = if pass == .Pressure {
+            [-rows[i].sum, rows[i].degree, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        } else {
+            pyro_registers(ordered.cells[i])
+        }
+        pyro_pack(mut fields, data)?
+    }
+    PyroDispatch { header: pyro_header(rows.len(), pass, p.tick), fields, links,
+        program: p.config.program(pass)?, spec: p.spec, tick: p.tick, open_top: p.config.open_top }
+}
+
+pub fn PyroDispatch.groups(batch: PyroDispatch) -> u64 {
+    (batch.links.len() + PYRO_GROUP_SIZE - 1) / PYRO_GROUP_SIZE
+}
+
+priv fn pyro_check_links(batch: PyroDispatch, occupied: Set<u64>, i: u64)
+    -> u64 fails { floki_core.FlokiError } {
+    let link = batch.links[i]
+    let key = link[6].to_u64()
+    let edge = batch.spec.radius * 16
+    if key >= edge * edge * edge || link[7] != 0 || (i > 0 && batch.links[i - 1][6] >= link[6]) {
+        fail .Invalid { field: "pyro.order" }
+    }
+    let site = pyro_site(batch.spec, key)
+    let degree: u64 = 0
+    for face in 0..6 {
+        let j = link[face].to_u64()
+        let q = pyro_adjacent(site, face)
+        let .Some(addr) = atlas_address(batch.spec, q.x, q.y, q.z) else {
+            let vent = batch.open_top && face == 3
+            let expected = if vent { PYRO_EXHAUST } else { PYRO_SOLID }
+            if j != expected { fail .Invalid { field: "pyro.exhaust" } }
+            if vent { degree += 1 }
+            continue
+        }
+        let target = addr.tile * 512 + addr.core
+        if j != PYRO_SOLID { degree += 1 }
+        if j == PYRO_SOLID || j == PYRO_AMBIENT {
+            if occupied.contains(target) { fail .Invalid { field: "pyro.missing_neighbor" } }
+            continue
+        }
+        if j >= batch.links.len() || batch.links[j][6].to_u64() != target ||
+            batch.links[j][face ^ 1].to_u64() != i {
+            fail .Invalid { field: "pyro.neighbor" }
+        }
+    }
+    degree
+}
+
+/// Check the host layout before upload or scalar reference execution.
+pub fn PyroDispatch.validate(batch: PyroDispatch, fields: PyroFields) -> () fails { floki_core.FlokiError } {
+    let n = batch.links.len()
+    if n > 262144 || batch.header != pyro_header(n, batch.program.pass, batch.tick) ||
+        fields.scalars.len() != n || fields.motion.len() != n {
+        fail .Invalid { field: "pyro.layout" }
+    }
+    let occupied = Set.new<u64>()
+    for link in batch.links { let _ = occupied.insert(link[6].to_u64()) }
+    for i in 0..n {
+        let degree = pyro_check_links(batch, occupied, i)?
+        let row = pyro_unpack(fields, i)
+        for value in row { if !std.f64.is_finite(value) { fail .Invalid { field: "pyro.lane" } } }
+        if batch.program.pass == .Pressure {
+            if row[1] != degree.to_f64() || row[2] != 0.0 || row[3] != 0.0 ||
+                row[5] != 0.0 || row[6] != 0.0 || row[7] != 0.0 ||
+                (degree == 0 && (row[0] != 0.0 || row[4] != 0.0)) {
+                fail .Invalid { field: "pyro.stencil" }
+            }
+        } else if !pyro_valid(pyro_cell_from(row)) || row[7] < 0.0 {
+            fail .Invalid { field: "pyro.lane" }
+        }
+    }
+}
+
+/// Interpret the generated instructions with a binary32 rounding point
+/// after each operation. No graphics API or device access is involved.
+pub fn PyroDispatch.reference(batch: PyroDispatch, fields: PyroFields) -> PyroFields fails { floki_core.FlokiError } {
+    batch.validate(fields)?
+    let out = PyroFields {}
+    for i in 0..batch.links.len() {
+        let adjacent: [f64; 6] = [0.0; 6]
+        if batch.program.pass == .Pressure {
+            for face in 0..6 {
+                let j = batch.links[i][face].to_u64()
+                if j < batch.links.len() { adjacent[face] = fields.motion[j][0].to_f64() }
+            }
+        }
+        let row = pyro_evaluate(batch.program, pyro_unpack(fields, i), adjacent, true)
+        pyro_pack(mut out, row)?
+    }
+    out
+}
