@@ -24,6 +24,22 @@ Every command that loads a world checks all parts before a device opens or an ou
 
 Until the world format carries the required bindings, cloth, hair, contact and fracture directives exit 1. The diagnostic names the part, shot and set, the shot start in nanoseconds, and each unbound input's zero-based index, kind and target. `verify` also returns this diagnostic in the JSON field `manifest_error`. Check the entire world even when rendering just one shot.
 
+## Render Helio on the CPU
+
+Run `./floki helio out-helio` with a **new directory**. The [recipe](helio.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.
+
+| File | What it records |
+| --- | --- |
+| `dial-{0,120,300}.glb` | [Six vanes and a hub](helio_geometry.blood) in metres, with a pose at each 240 Hz tick shown. Each GLB is a static snapshot. The [CPU rasterizer](helio_scene.blood) reads the exported triangles back before drawing. |
+| `helio.usda` and `helio.vdb` | A relative UsdVol field binding and one procedural fog grid. Keep the pair together. The sky uses an [orthographic density projection](helio_volume.blood). The GLB is a separate asset. |
+| `wide-{0,120,300}.exr` and `portrait-120.exr` | Scene-linear AP1 foreground plates with FLOAT red, HALF green, blue and coverage, plus a UINT object ID. The rasterizer averages four linear samples and keeps the nearest covered sample's ID. Independent projections share one [timed pose](helio_motion.blood) at the cut. |
+| Matching `.png` files | [Composited previews](helio_comp.blood) at 688 by 480 and 270 by 480. The recipe grades the hub by ID, merges the sky, adds glow and checks an interior crop before applying an artistic display curve. |
+| `release.wav` | [Procedural metal Foley](helio_foley.blood) from six release events. The 24-bit stereo file includes propagation delay after the source event at sample 24,000. |
+
+The specified tensile load reaches its threshold at tick 120 (0.5 seconds). Release adds no impulse. Tangential motion carries the pieces away. The images use faceted lighting and a static density field. They do not measure device performance, simulate gas transport or establish a calibrated viewing transform.
+
+Run `blood --frozen test pkg/cli/helio_tests.blood` for replay, motion, audio timing, both camera gates, malformed data and existing-directory rejection.
+
 ## Edit a scene or serve an agent
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
