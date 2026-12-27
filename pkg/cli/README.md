@@ -4,6 +4,10 @@ Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `.
 
 The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world.
 
+## Check a two-camera fracture
+
+Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station_report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
+
 ## Inspect a scene without a GPU
 
 ```sh
