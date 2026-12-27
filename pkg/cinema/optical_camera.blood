@@ -1,0 +1,125 @@
+namespace floki_cinema
+
+/// A live target always sets focus. Reframe also steers the portrait gate.
+/// Aim rotates both views about the moving eye, retaining the authored roll.
+@derive(Copy, Eq)
+pub enum TargetMode { Focus, Reframe, Aim }
+
+@derive(Copy, Eq)
+pub struct FramingTarget {
+    pub anchor: SubjectAnchor
+    pub mode: TargetMode = .Reframe
+}
+
+pub struct OpticalCamera {
+    priv rig: CameraRig3D
+    priv framing: VerticalReframeTrack
+    priv start_ns: i64
+    priv optics: Optics
+    priv snapshot_pose: bool = false
+}
+
+pub fn OpticalCamera.new(shot: floki_graph.ShotManifest, optics: Optics)
+    -> OpticalCamera fails { floki_core.FlokiError } {
+    if shot.start_ns < 0 || shot.end_ns <= shot.start_ns { fail .OutOfRange }
+    let duration = floki_core.TimeNs { value: shot.end_ns - shot.start_ns }
+    let framing = VerticalReframeTrack.new(shot.v_frame, duration)?
+    let camera = OpticalCamera.from_rig(CameraRig3D.new(shot.camera)?, framing,
+        floki_core.TimeNs { value: shot.start_ns }, optics)?
+    // Whips use the symmetric integer-time curve in sample_move. Direct
+    // polynomial evaluation can reverse in the last few nanoseconds.
+    camera.snapshot_pose = camera.rig.kind != .WhipPan
+    camera
+}
+
+/// Compile an independent angle or a rig with an authored pivot or focus
+/// pull. Both angles can borrow one snapshot without changing its camera.
+pub fn OpticalCamera.from_rig(rig: CameraRig3D, framing: VerticalReframeTrack,
+    start: floki_core.TimeNs, optics: Optics) -> OpticalCamera fails { floki_core.FlokiError } {
+    check_optics(optics)?
+    if start.value < 0 || start.value > std.i64.MAX - framing.shot_ns ||
+        rig.release_ns > framing.shot_ns { fail .OutOfRange }
+    if rig.focus_pull is .Some(pull) && pull.end > framing.shot_ns { fail .OutOfRange }
+    let configured = CameraRig3D { aperture_fstop: optics.aperture_fstop, ..rig.clone() }
+    OpticalCamera { rig: configured, framing, start_ns: start.value, optics }
+}
+
+// Logarithmic derivative of the image distance. For a boosted vertical
+// gate, differentiate cot((fov + boost) / 2) with the boost held constant.
+priv fn scale_rate(pose: CameraMove, focal_mm: f64) -> f64 {
+    let f = focal_mm * 0.001
+    -pose.focus_rate / pose.focus_distance_m * (f / (pose.focus_distance_m - f))
+}
+
+priv fn resolve_frame(track: VerticalReframeTrack, local: floki_core.TimeNs, pose: CameraMove,
+    master: floki_math.Mat4, subject: Option<FramingTarget>, rate: f64)
+    -> VerticalFrame fails { floki_core.FlokiError } {
+    if subject is .Some(mark) {
+        if mark.mode == .Reframe { return subject_frame(track, local, pose, master, mark.anchor, rate)? }
+        if mark.mode == .Aim { return vertical_frame(0.5, 0.0, track.boost)? }
+    }
+    track.sample(local)?
+}
+
+/// Resolve pose and focus once, then form two native projections. The
+/// primary shot follows the graph. An independent angle owns its path.
+pub fn OpticalCamera.sample(camera: OpticalCamera, state: floki_graph.SceneSnapshot, subject: Option<FramingTarget>)
+    -> OpticalFrame fails { floki_core.FlokiError } {
+    check_clock(state)?
+    if state.t_ns - state.local_ns != camera.start_ns || state.local_ns >= camera.framing.shot_ns {
+        fail .OutOfRange
+    }
+    let local = floki_core.TimeNs { value: state.local_ns }
+    let pose = if camera.snapshot_pose { sample_move(camera.rig, local, .Some(state), subject)? }
+        else { sample_move(camera.rig, local, .None, subject)? }
+    let lens = camera.optics
+    let focus = pose.focus_distance_m
+    require_depth(focus, lens.near_m, lens.far_m)?
+    let focal = camera.rig.focal_mm
+    let aspect = floki_core.extent(.Imax43x30)?.aspect()
+    let wide_fov = focused_fov(lens, focal, focus)?
+    let wide = floki_math.perspective(wide_fov, aspect, lens.near_m, lens.far_m)?
+    let wide_rate = scale_rate(pose, focal)
+    let frame = resolve_frame(camera.framing, local, pose, wide, subject, wide_rate)?
+
+    // Keep the principal ray tied to the master, even when the second
+    // lens has its own focal length. Only the vertical FOV comes from it.
+    let second = lens.portrait_focal_mm ?? focal
+    let native_fov = focused_fov(lens, second, focus)?
+    let basis = wide.clone()
+    basis.r1.y = 1.0 / std.f64.tan(native_fov * 0.5)
+    let tall = floki_math.reproject_vertical_vframe(basis, frame.anchor_x, frame.fov_boost_deg)?
+    let imax = film_gate(wide, focal, lens.aperture_fstop)?
+    let vertical = film_gate(tall, second, lens.aperture_fstop)?
+    let tall_rate = scale_rate(pose, second) * std.f64.sin(native_fov) / std.f64.sin(vertical.fov_y_rad)
+    let shift_rate = 2.0 * frame.velocity_x * vertical.sx / imax.sx + vertical.shift * (tall_rate - wide_rate)
+    // Apply each focused projection and its shift to the same ray motion.
+    let dx = pose.ray_velocity.x
+    let dy = pose.ray_velocity.y
+    let flow = floki_math.Vec2 { x: dx * imax.sx, y: dy * imax.sy }
+    let portrait_flow = floki_math.Vec2 { x: dx * vertical.sx - shift_rate, y: dy * vertical.sy }
+    if !std.f64.is_finite(flow.x) || !std.f64.is_finite(flow.y) ||
+        !std.f64.is_finite(portrait_flow.x) || !std.f64.is_finite(portrait_flow.y) {
+        fail .Invalid { field: "camera.velocity" }
+    }
+    let cameras = CameraPair {
+        imax: wide.mul(pose.view_matrix), vertical: tall.mul(pose.view_matrix), view_matrix: pose.view_matrix,
+        velocity_ndc: flow, vertical_velocity_ndc: portrait_flow, focus_dist_m: focus,
+        aperture_fstop: lens.aperture_fstop, vframe_rect: frame.rect, motion_issue: camera.rig.motion_issue,
+    }
+    OpticalFrame {
+        time: floki_core.TimeNs { value: state.t_ns }, tick: state.tick, eye: pose.position,
+        cameras, imax, vertical, exposure_ev: lens.exposure_ev, near_m: lens.near_m, far_m: lens.far_m,
+    }
+}
+
+/// A gap restores the authored shot. Returning the selection lets the host
+/// report which actor owns this sample without advancing a second clock.
+pub fn OpticalCamera.dialogue(camera: OpticalCamera, state: floki_graph.SceneSnapshot,
+    poses: [floki_rig.Pose], timing: [PoseTiming], speakers: SpeakerTrack, mode: TargetMode)
+    -> (OpticalFrame, Option<SpeakerTarget>) fails { floki_core.FlokiError } {
+    let selection = speakers.sample(state, poses, timing)?
+    let target: Option<FramingTarget> = .None
+    if selection is .Some(s) { target = .Some(FramingTarget { anchor: s.anchor, mode }) }
+    (camera.sample(state, target)?, selection)
+}

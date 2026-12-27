@@ -1,0 +1,51 @@
+# Programme audio at 48 kHz
+
+Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
+
+## Match dialogue to a display cut
+
+Use [SampleSpan.from_frames](automation.blood) with the [core rate](../core/clock.blood) and absolute display boundaries. At 30000/1001 fps, display frame 31 owns audio samples 49,649 through 51,250. Projecting via its first solver tick would start 49 samples early.
+
+```blood
+let rate = floki_core.RationalRate.new(30000, 1001)?
+let block = floki_audio.SampleSpan.from_frames(rate, 31, 32)?
+let voice = take.render(block)?
+```
+
+Use the [take](dialogue.blood) speaker ID for the [rig speech source](../rig/speech_track.blood) and [camera target](../cinema/speakers.blood). Count offsets from the first audible frame after priming. Keep the original decoded PCM for `pcm_digest`. If `dialogue.digest` fails, check the interleave order and whether the hash includes priming and padding. For `dialogue.duration`, subtract those frame counts once from the decoded length and compare with `window.span.frames`.
+
+## Rendering a programme
+
+1. Schedule contacts with `contact_sample(tick, fraction)`. At 240 Hz a tick spans 200 samples. Preserve the physics event ID, impulse magnitude in newton-seconds, relative speed and contact area. Bind the caller's material number to a `FoleySurface` with `SurfaceBinding`.
+2. Build each `FoleyPlan` using the project seed. For a dry mono source use `render_contacts`. For stereo use `FoleyStage.new` and feed the result to the Foley bus. Both require increasing sample order, increasing IDs at simultaneous onsets and globally unique event IDs. Add each hit to one route only. `MixGraph.events` still requests recorded material and tier matches.
+3. Use `AcousticRoom.from_set` for set dimensions. Choose reflection and diffuse sends explicitly. Supply a listener path in floor-centred metres with Y up. Yaw zero looks along negative Z and positive yaw turns right. For an independent moving mono source use `Spatializer.new` with emitter position and occlusion keys. Feed continuous blocks through `render` and supply silence for gaps.
+4. Schedule a `SoundBed` on a shared `TempoMap`. The tempo in quarter notes per minute and oscillator frequency integrate smooth curves from sample zero. Signature changes must fall on a bar line. Overlap matching cue shoulders for an equal-power crossfade. Identical correlated sources can add in level. Preserve headroom.
+5. For dialogue, bind the original decoded float PCM to a `TakeTrace` before trimming. `DialogueTake.new` requires a speaker and event ID, bank version, permission reference, channel count, sample rate, matching PCM SHA-256, and an exact window after codec priming and padding. Authorization is checked by the host. A digest only verifies the submitted bytes.
+6. Create `StemCursor.new()` at sample zero. Call `render` with block-local sources in `Bus.index` order (score, ambience, Foley, voice, tension). Pass existing shot cues on their absolute clock. Use zero samples inside missing buses and omit only trailing silent buses. Each present source spans the entire block. Supply the same full timeline of overlapping cues, including fade shoulders, at every cut. For `FlokiMixer.premix`, carry a `DialogueState.new()` through the consecutive blocks.
+7. Save the five stereo float stems in `StemBlock.buses` before mastering. Append contiguous blocks to `MasterAssembly` and call `finish` once. It checks ordered reconstruction before accepting a block, limits the joined programme and meters it under the chosen edition. `stem_sha256` follows bus order and covers the complete pre-limiter streams. `pcm_sha256` covers the limited master. Both use interleaved little-endian float32 bytes.
+
+`StemCursor` rounds each processed bus to float32 before summing in float64. This makes the exported floats reconstruct the master bit for bit via `reconstruct_stems`. The original `FlokiMixer.premix` retains its existing summation order. Small last-bit differences between these two paths are expected. WAV 16/24-bit delivery rounds and clamps samples. Do not use integer stems to prove exact float reconstruction.
+
+## Checkpoints and edits
+
+Independent dry renders evaluate oscillator phase and indexed noise from the programme clock. Stateful rendering needs a clone of the matching `Spatializer` or `FoleyStage`, plus `StemCursor`, immediately before a shard. Preserve that state through visual cuts. Restore a checkpoint from the same unedited prefix or replay that prefix. An arbitrary seek with zeroed delays loses the incoming tail.
+
+`Spatializer.tail_frames()` bounds propagation, obstruction filtering, pre-delay and the full finite diffuse response. Feed that much silence after the last source sample. `FoleyStage.end()` gives a conservative absolute end including modal decay. The host chooses how much tail fits the programme and owns revision matching and checkpoint persistence. Assemble cores in time order. Re-run lookahead, residual trim and integrated loudness over the complete edited programme.
+
+## Meter profiles
+
+`measure_pcm(pcm, .Bs1770Rev4)` selects the delivery profile. Request `.Bs1770Rev5` separately and retain the labelled report. The compatibility `measure` function pins revision 4 and represents unavailable levels with negative infinity. A `MeterReport` uses absent values for unmeasurable levels. Use `ProgrammeMeter.new`, contiguous `push` calls from frame zero and `report` for streamed or multichannel data. The accepted interleave orders are C, L R, L R C Ls Rs, and L R C LFE Ls Rs. Incorrect labels are rejected. Label metadata cannot detect a mislabelled waveform.
+
+The supported speaker profiles share the same arithmetic in [ITU-R BS.1770-4](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.1770-4-201510-S!!PDF-E.pdf) and [ITU-R BS.1770-5](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.1770-5-202311-S!!PDF-E.pdf). Annex 1 Tables 1 through 3 and equations 3 through 7 specify the filters, weights and gates. Each channel has its own two-stage K filter. Surround powers receive a factor of 1.41. LFE is excluded from loudness and included in peak and clip checks. Only complete 19,200-frame windows count, spaced 4,800 frames apart. First retain levels strictly above -70 LKFS. Then require levels strictly above both that floor and 10 dB below the retained power mean expressed in decibels.
+
+Annex 2 supplies the four-phase interpolator used at 192 kHz. Flush the eleven remaining input steps and take the maximum across all channels, retaining the original sample peak as a conservative floor. No fixed-point attenuation is needed in float64. A peak is an estimate. Re-measure the final decoded file before applying delivery policy. Check the expected duration, channel layout, codec delay, loudness and clipping separately. `within_peak` checks only the ceiling and clipped samples.
+
+## Scope
+
+- The spatial renderer uses equal-power stereo speakers, nominal 343 m/s sound speed, inverse-distance pressure beyond one metre, fractional delay, a short occlusion filter and six first-order image sources. Positions and heading are sampled at emission. There is no measured HRTF, geometry tracing, diffraction or receiver-motion solve. The finite diffusion network is a sound-design model.
+- The room supports dimensions up to 250 m each, pre-delay up to 48,000 frames and diffuse decay from 480 through 192,000 frames. Direct-only rendering permits zero decay. Peaks may exceed full scale before limiting.
+- Foley coefficients are original approximations. The sound bed is a seekable carrier with gain and pulse automation. No melodies, recordings or third-party assets are bundled.
+- The meter supports 48 kHz channel programmes through 5.1. Advanced layouts, object rendering and other editions are outside the implementation. No certification is claimed. See the [ITU revision history](https://www.itu.int/rec/R-REC-BS.1770/en) and [EBU test set](https://tech.ebu.ch/publications/ebu_loudness_test_set) for independent conformance work.
+- The host owns delivery profiles, source permissions, decoder alignment and final container checks. This package does not resample or encode lossy formats.
+
+Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.25 and locked dependencies. The [dialogue tests](dialogue_tests.blood) split a take at a fractional frame boundary. The [programme test](programme_tests.blood) checks a continuous mix against five consecutive blocks, including the reconstructed stems and limited master.

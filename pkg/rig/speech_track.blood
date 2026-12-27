@@ -1,0 +1,139 @@
+namespace floki_rig
+
+/// Absolute half-open 48 kHz sample intervals on one speaker's part clock.
+/// Use "sil" for explicit silence. A gap also means silence. A numeric ID
+/// is optional for IPA-only aligners, and must agree when supplied.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PhonemeCue {
+    pub start_sample: u64
+    pub end_sample: u64
+    pub ipa: str
+    pub id: str = ""
+    pub confidence: Option<f64> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SpeechClip {
+    pub source: SpeechSource
+    pub phones: Vec<PhonemeCue>
+}
+
+@derive(Copy)
+priv struct SpeechInterval {
+    priv start: u64
+    priv end: u64
+    priv attack: u64
+    priv release: u64
+    priv connected: bool
+    priv sound: SoundTarget
+}
+
+/// Prepared intervals are immutable. Sampling never advances a cursor or
+/// makes a camera cut the origin of speech.
+pub struct SpeechTrack {
+    priv speaker_id: str
+    priv intervals: Vec<SpeechInterval>
+}
+
+/// Preserve the distinction between estimated splits and measured phones.
+/// The spelling and word rules in this rig are Indonesian.
+pub fn SpeechClip.estimate(source: SpeechSource, times: CharacterTimes,
+                           onset_sample: u64) -> SpeechClip fails { floki_core.FlokiError } {
+    check_source(source)?
+    if source.schema != VISEME_SCHEMA || source.timing != .CharacterEstimate {
+        fail .Invalid { field: "character_estimate" }
+    }
+    if source.language != "id" && source.language != "id-ID" { fail .Unsupported { feature: "reading_language" } }
+    let alignment = align_elevenlabs(times, source.mode)?
+    let phones = Vec.with_capacity<PhonemeCue>(alignment.phones.len())
+    for phone in alignment.phones {
+        let start = std.f64.round(phone.start_ms * 48.0).to_u64()
+        let end = std.f64.round(phone.end_ms * 48.0).to_u64()
+        if end > std.u64.MAX - onset_sample { fail .OutOfRange }
+        if end <= start { fail .Invalid { field: "phoneme_duration" } }
+        let channel = phone.viseme
+        phones.push(PhonemeCue {
+            start_sample: onset_sample + start, end_sample: onset_sample + end,
+            ipa: if phone.ipa.is_empty() { "sil" } else { phone.ipa.clone() },
+            id: if channel < 10 { "V0$channel" } else { "V$channel" },
+        })
+    }
+    SpeechClip { source: source.clone(), phones }
+}
+
+priv fn first_pose_tick(sample: u64) -> u64 {
+    // The first solver tick whose absolute audio sample is at or after
+    // this boundary. Divide before rounding to avoid unsigned overflow.
+    let stride = floki_core.TickRate.Audio48000.hz() / floki_core.TickRate.Hz240.hz()
+    sample / stride + (if sample % stride > 0 { 1 } else { 0 })
+}
+
+pub fn SpeechClip.prepare(clip: SpeechClip) -> SpeechTrack fails { floki_core.FlokiError } {
+    check_source(clip.source)?
+    let intervals = Vec.with_capacity<SpeechInterval>(clip.phones.len())
+    let previous_end: u64 = 0
+    for i in 0..clip.phones.len() {
+        let cue: view PhonemeCue = clip.phones[i]
+        if cue.start_sample < previous_end { fail .Invalid { field: "phones[$i].start_sample" } }
+        if cue.end_sample <= cue.start_sample { fail .Invalid { field: "phones[$i].end_sample" } }
+        let _ = floki_core.time_at(floki_core.FrameIndex { value: cue.end_sample }, .Audio48000)?
+        check_confidence(cue.confidence)?
+        let channel = if cue.id.is_empty() { ipa_index(cue.ipa)? }
+            else { migrate_viseme(clip.source.schema, cue.id, cue.ipa)? }
+        if cue.ipa.is_empty() { fail .Invalid { field: "phones[$i].ipa" } }
+        let start = first_pose_tick(cue.start_sample)
+        let end = first_pose_tick(cue.end_sample)
+        let connected = cue.start_sample == previous_end && !intervals.is_empty()
+        previous_end = cue.end_sample
+        // A voiced interval with no solver sample must be retimed by its
+        // author. Silently dropping a short /p/ would lose a lip closure.
+        if end == start && channel != 0 { fail .Invalid { field: "phones[$i].off_grid" } }
+        let ramp: u64 = if channel <= 2 { 0 } else { (end - start - 1) / 2 }
+        intervals.push(SpeechInterval {
+            start, end, connected, attack: std.num.min(ramp, 8), release: std.num.min(ramp, 11),
+            sound: SoundTarget { channel, jaw_delta: vowel_opening(cue.ipa) },
+        })
+    }
+    SpeechTrack { speaker_id: clip.source.speaker_id.clone(), intervals }
+}
+
+/// Reserve every annotated MBP and FV tick for full contact. Neighboring
+/// vowels carry the approach and release. A non-contact phone always gets
+/// at least one full sample, even in a fast cluster.
+pub fn SpeechTrack.articulate(track: SpeechTrack, tick: u64) -> SpeechFrame {
+    let phones = track.intervals
+    let lo: u64 = 0
+    let hi = phones.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if phones[mid].end <= tick { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if lo == phones.len() || tick < phones[lo].start || phones[lo].sound.channel == 0 {
+        return SpeechFrame { weights: single_channel(0) }
+    }
+    let phone = phones[lo]
+    if tick - phone.start < phone.attack {
+        let previous = if phone.connected { phones[lo - 1].sound } else { SoundTarget {} }
+        let ahead = if phone.connected { phones[lo - 1].release } else { 0 }
+        let phase = (ahead + (tick - phone.start) + 1).to_f64() / (ahead + phone.attack + 1).to_f64()
+        return crossfade(previous, phone.sound, phase)
+    }
+    if phone.end - tick <= phone.release {
+        let joined = lo + 1 < phones.len() && phones[lo + 1].connected
+        let next = if joined { phones[lo + 1].sound } else { SoundTarget {} }
+        let behind = if joined { phones[lo + 1].attack } else { 0 }
+        let phase = (phone.release - (phone.end - tick) + 1).to_f64() / (phone.release + behind + 1).to_f64()
+        return crossfade(phone.sound, next, phase)
+    }
+    SpeechFrame { weights: single_channel(phone.sound.channel), jaw_delta: phone.sound.jaw_delta }
+}
+
+pub fn Rig.speak_track(rig: Rig, actor: floki_graph.ActorInstance, t: floki_core.TimeNs,
+                       track: SpeechTrack) -> Pose fails { floki_core.FlokiError } {
+    if actor.id != track.speaker_id { fail .Invalid { field: "speaker_id" } }
+    let tick = floki_core.frame_at(t, .Hz240)?.value
+    assemble(rig, actor, tick, track.articulate(tick))?
+}
