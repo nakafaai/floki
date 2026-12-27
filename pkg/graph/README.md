@@ -1,5 +1,7 @@
 # Procedural geometry and stages
 
+Build a scene directly in Blood from geometry, layers and timed edits. The [light plate example](../cli/light_plate_tests.blood) constructs a solid and assigns its material without parsing a world file. The [CLI](../cli/README.md) also accepts serialized manifests for the room and shot evaluator.
+
 ## Construct a solid
 
 Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into an indexed solid. [`box_mesh`](extrude.blood) accepts room slabs and boxes. Positions use metres. Each [mesh](mesh.blood) stores logical point and face identifiers, origin IDs, point weights, per-face styles and per-corner UVs and creases. Moving a profile knot keeps its logical identity.

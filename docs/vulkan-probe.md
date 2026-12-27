@@ -2,7 +2,7 @@
 
 `floki_gpu.vk_probe.run(Options {})` returns `Disabled` before any DLL lookup. Only `allow_hardware: true` admits a hardware run. An optional `adapter_index: .Some(n)` restricts the choice to the zero-based enumeration index. An unsuitable ordinal fails without switching adapters. The default chooses the first eligible device.
 
-This standalone diagnostic leaves the ABI 1 driver and rendering paths intact. It requires a Vulkan 1.4 loader and a discrete 1.4 device with a nonempty compute queue and ordinary device-local memory. It uses no validation shim, render DLL, extension, window, shader or software fallback. Success covers device creation, a 4,096-byte unbound allocation, a zero-batch queue submission and a confirmed fence transition. It does not establish ray-query support, a memory budget, rendered output, throughput or backend parity.
+This diagnostic leaves the ABI 1 driver and rendering paths intact. It requires a Vulkan 1.4 loader and a discrete 1.4 device with a nonempty compute queue and ordinary device-local memory. It uses no validation shim, render DLL, extension, window, shader or software fallback. Success covers device creation, a 4,096-byte unbound allocation, a zero-batch queue submission and a confirmed fence transition. It does not establish ray-query support, a memory budget, rendered output, throughput or backend parity.
 
 ## Integration
 
@@ -64,7 +64,7 @@ All sizes, alignments and offsets are bytes. Offsets follow header declaration o
 | `VkMemoryAllocateInfo` | 32 | 8 | 0, 8, 16, 24 |
 | `VkFenceCreateInfo` | 24 | 8 | 0, 8, 16 |
 
-Blood uses distinct transparent handle types for native pointer arguments. Handles from out-parameters remain untrusted 8-byte words until checked. The unused limits and sparse-properties tail retains its native alignment and extent. The [Win64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention) applies to the Vulkan function pointers. The five-argument wait crosses as `i32 (ptr, i32, ptr, i32, i64)`. The test callbacks exercise the real indirect calls and inspect byte offsets independently. All share the `floki_gpu_probe_test_` prefix and are absent from the standalone production entry's IR.
+Blood uses distinct transparent handle types for native pointer arguments. Handles from out-parameters remain untrusted 8-byte words until checked. The unused limits and sparse-properties tail retains its native alignment and extent. The [Win64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention) applies to the Vulkan function pointers. The five-argument wait crosses as `i32 (ptr, i32, ptr, i32, i64)`. The test callbacks exercise the real indirect calls and inspect byte offsets independently. All share the `floki_gpu_probe_test_` prefix and are excluded from production builds.
 
 | Test symbol suffixes | What the callback checks |
 | --- | --- |
@@ -79,101 +79,27 @@ From the repository root, select only these files. Other GPU tests in the packag
 
 ```powershell
 $env:BLOOD_NO_VERDICT_CACHE = "1"
-blood test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood --engine native --show-output
-blood test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood --engine native --release
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood pkg/cli/device_probe_tests.blood --engine native --dev
 ```
 
 Require every selected Windows test to execute with no skips, refusals or failures. Check and lint the same six probe files. Revalidate the layouts after a compiler, header or target change.
 
 ## Hardware verification
 
-For the integrated [CLI](../pkg/cli/README.md#inspect-a-windows-device), use `floki device-probe vulkan --enable-hardware INDEX`. The CLI provides the system services at its main entry. The [GPU routine](../pkg/gpu/vk_probe.blood) returns a report for JSON encoding. The standalone procedure below isolates the loader and uses a separate flag and a text report.
-
-Only the hardware owner may run the last command, after the device has been released for this test. Use a fresh local directory outside the checkout. The following two-package workspace exercises the same public Blood API in a separate process without changing the existing CLI or enabling its other backends. Copy `vk_probe.blood`, `vk_probe_abi.blood`, `vk_probe_devices.blood` and `vk_probe_dispatch.blood` from `pkg/gpu` into `gpu/` unchanged. Compare the four file hashes to the revision under test. Create `driver/` and the four files below.
-
-**`workspace.blood`**
-
-```blood
-Workspace {
-    toolchain: "0.0.25"
-    members: ["gpu", "driver"]
-}
-```
-
-**`gpu/package.blood`**
-
-```blood
-Package {
-    name: "floki_gpu"
-    src: "."
-    caps: []
-    ffi: .Some { value: Ffi {
-        symbols: ["LoadLibraryExA", "GetProcAddress", "FreeLibrary", "GetLastError", "LocalAlloc", "LocalFree", "@indirect"]
-        windows: Link { libs: ["kernel32"] }
-    } }
-}
-```
-
-**`driver/package.blood`**
-
-```blood
-Package {
-    name: "vk_probe_host"
-    src: "."
-    entry: "vk_probe_host.main"
-    caps: [.Env, .Stdio]
-    ffi: .Some { value: Ffi {} }
-    deps: [Dep { name: "floki_gpu", allow_ffi: true }]
-}
-```
-
-**`driver/main.blood`**
-
-```blood
-namespace vk_probe_host
-
-pub fn main() -> u8 {
-    provide { std.Unsafe } {
-        provide { floki_gpu.vk_probe.Loader, floki_gpu.vk_probe.Calls, std.sys.Host } {
-            let args = std.os.args()
-            if args.len() != 1 || args[0] != "--enable-vulkan-probe" {
-                std.sys.Stdio.eprintln("Vulkan disabled. Pass --enable-vulkan-probe explicitly.")
-                return 2
-            }
-            let options = floki_gpu.vk_probe.Options { allow_hardware: true }
-            let result = try floki_gpu.vk_probe.run(options)
-            match result {
-                .Ok(report) => {
-                    std.sys.Stdio.eprintln("$report")
-                    0
-                }
-                .Err(error) => {
-                    std.sys.Stdio.eprintln("$error")
-                    1
-                }
-            }
-        }
-    }
-}
-```
-
-The root package must declare `Ffi {}` to provide `std.Unsafe`, even with `allow_ffi` on its dependency. Keep the outer `provide { std.Unsafe }` separate from the services. The flag is the only accepted argument.
-
-Build on Windows x64 with Blood and std-store 0.0.25, then run the disabled control. Record the source revision, compiler and executable hashes, OS, system loader version and test log. Check exit code 2 and the disabled message before proceeding.
+The [CLI](../pkg/cli/README.md#inspect-a-windows-device) supplies the system services to the [Vulkan routine](../pkg/gpu/vk_probe.blood). The [parser](../pkg/cli/device_probe.blood) rejects incomplete arguments before loader dispatch. Check that behavior in a fresh process.
 
 ```powershell
-blood build vk_probe_host.main -o probe.exe
-if ($LASTEXITCODE -ne 0) { throw "Probe build failed" }
-Get-FileHash .\probe.exe
-.\probe.exe
-if ($LASTEXITCODE -ne 2) { throw "Disabled control failed" }
+.\floki.exe device-probe vulkan
+if ($LASTEXITCODE -ne 2) { throw "Expected a usage error" }
 ```
 
-**Hardware only, after release**
+On a machine reserved for this test, record the source revision, compiler and executable hashes, OS, system loader version and test log. Supply the intended adapter index. The following hardware command assumes index 0.
 
 ```powershell
-.\probe.exe --enable-vulkan-probe
+.\floki.exe device-probe vulkan --enable-hardware 0
 if ($LASTEXITCODE -ne 0) { throw "Hardware probe failed" }
 ```
 
-Capture the report from stderr. Require 8-byte pointers, loader and device APIs at least 1.4, a nonzero device count, an in-range ordinal, the intended adapter and driver, valid queue and memory indices, 4,096 allocation bytes, `fence_signaled: true` and `double_close_rejected: true`. Record validation diagnostics if the Khronos validation layer is available. Reject any validation error, a different adapter, missing evidence or a nonzero exit. Repeat in a fresh process to check independent ownership. Keep the existing backend until separate ray-query, readback, recovery, memory and parity checks pass.
+Capture the JSON report from stdout and preserve diagnostics from stderr. Require 8-byte pointers, loader and device APIs at least 1.4, a nonzero device count, an in-range ordinal, the intended adapter and driver, valid queue and memory indices, 4,096 allocation bytes, `fence_signaled: true` and `double_close_rejected: true`. Record validation diagnostics if the Khronos validation layer is available. Reject any validation error, a different adapter, missing evidence or a nonzero exit. Repeat in a fresh process to check independent ownership. Keep the existing backend until separate ray-query, readback, recovery, memory and parity checks pass.
