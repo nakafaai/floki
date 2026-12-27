@@ -27,3 +27,42 @@ Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tes
 ## Offline asset exchange
 
 Use [GlbCodec](glb_reader.blood) for embedded GLB 2.0 assets, [StageCodec](stage.blood) for editable ABI 1 USDA layers with shot physics and [VdbCodec](volume_reader.blood) for sparse scalar OpenVDB grids. Inspect `GlbProjection.losses` before using room proxies. The [profile guide](../../docs/interop.md) explains the limits, CPU tests and paired UsdVol export.
+
+## Export an edited polygon mesh to GLB
+
+Use `GlbCodec.project_sop` with the edited `floki_graph.SopMesh`, its `GeometryBinding` and a `Map<str, floki_core.StableId>` keyed by exact face material names. For cooked geometry, pass the binding that selected the mesh. For a newly authored revision, obtain its binding with `mesh.bind(provider)?`. A stale binding, invalid mesh or unresolved material fails before export.
+
+```blood
+let codec = floki_interop.GlbCodec {}
+let asset = codec.project_sop(mesh, binding, materials)?
+// Inspect asset.glb.losses and retain asset.binding and asset.primitives.
+// Continue only if the reported changes are acceptable.
+let bytes = std.bytes.Bytes.new()
+codec.encode(asset.glb.document, mut bytes)?
+let back = codec.decode_report(bytes.view_of())?
+back.require_clean()?
+```
+
+The document has one identity node and one mesh in right-handed Y-up metres. Each distinct material name gets one indexed primitive and a same-named, nonmetallic placeholder. Names sort lexically and faces sort by full ID within each name. Each polygon starts at its lowest point ID and follows the original winding. This gives the same fan and triangle IDs as `SceneInstanceV2.from_sop`. A vertex is shared only within one primitive for the same point ID and equal source UV. Distinct UVs stay split even when they round to the same binary32 pair.
+
+### Trace a decoded corner
+
+Keep the returned map with this exact export. Check that the decoded document equals `asset.glb.document` before using its indices. Another tool can reorder or merge vertices. Keep the original mesh and binding for edits.
+
+```blood
+let primitive: view floki_interop.GlbPrimitive = back.document.meshes[0].primitives[i]
+let source: view floki_interop.GlbSopPrimitive = asset.primitives[i]
+let triangle = source.triangles[t]
+let j = primitive.indices[3 * t + k].to_u64()
+let vertex: view floki_interop.GlbSopVertex = source.vertices[j]
+```
+
+For triangle `t` and corner `k` in 0 through 2, the pair `(triangle.face, vertex.point.id)` identifies the authored corner. `vertex.uv` is its original UV. `triangle.id`, `triangle.origin`, `vertex.point.origin` and `source.material` preserve the triangle identity, face and point lineage, and resolved material ID. Numeric slots can change after an edit. Use IDs for comparisons across revisions.
+
+### Limits
+
+- Only the document is encoded. The projection always reports identity, polygon and material losses, so `asset.glb.require_clean()` fails. A clean decode concerns the encoded GLB alone. The file cannot recover polygon loops, groups, wear, creases, sculpt masks, edit history or the external IDs. No textures or shading are baked.
+- Positions and UVs are stored at binary32 precision. The projection reports each channel that rounded. Nonfinite packed values, collapsed or reversed geometric triangles and degenerate fans fail. A collinear edge split can produce such a fan even on a valid polygon.
+- The mesh is limited to 1,048,576 triangles. Each material consumes three accessors. The existing GLB table, component and byte limits still apply.
+
+Run `blood --frozen test pkg/interop/glb_sop_tests.blood` for the CPU round trips and failure cases.
