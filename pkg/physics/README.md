@@ -154,3 +154,13 @@ On acceptance the room loses the selected drops. Each reaction records the mass 
 - Share [primitives and strand samples](strand_samples.blood) and `follow()` across cameras. Followers interpolate matched guides and have no independent collisions. Save `encode()` beside the room checkpoint at a common boundary. [Restore](textile_checkpoint.blood) against the original bindings and expected revision and tick.
 
 Run `blood --frozen test pkg/physics/textile_spray_tests.blood --engine native` for a simultaneous panel and guide pickup, swept contact, runoff, rollback and byte-exact replay. The [motion tests](textile_motion_tests.blood) cover 2,400 ticks with a rotating shoulder and a separate two-layer drape.
+
+## Commit a shared room tick
+
+Use [RoomEffects](room_effects.blood) when a room sheet, a local FLIP window, cloth or guides and a sparse gas domain must agree on one 240 Hz boundary. Construct all four at tick zero or restore the same boundary. Keep the textile revision tied to the input streams, including obstacle geometry. A separate [integration test](room_effects_tests.blood) demonstrates the full setup and replay.
+
+1. Prepare `EffectsDrive` from `effects.textile.drive()`, total liquid acceleration and optional room directives and gas sources. List any opening spray pickups explicitly. Leave textile loads empty for a spray pickup. A `ColumnExchange` can move a requested volume between one aligned sheet column and the window. Any residual stays with the donor. Record the reaction impulse once.
+2. Call `effects.step(move drive, contacts, obstacles)?` once per interval. Cloth first consumes touching spray, then the window exchanges water with the sheet. Advance the window and room before the gas solve. A rejected textile solve returns `.Rejected` with diagnostics. Both a rejection and a later error preserve all four opening states. A retry must reuse the opening clock.
+3. On `.Advanced`, the gas report identifies the starting tick. The textile and liquid reports identify the new tick. Save the room, window, textile and gas checkpoints together at that boundary. Share the result across cameras. To replay, restore the same bindings, revision, obstacle atlas and tick before calling `step` again.
+
+This CPU path stages copies of the room, liquid and textiles. Allow working memory for those copies in addition to the individual solver budgets. Gas commits last through its own transactional step. The tick coordinates water ownership and time. It does not derive inter-domain heat transfer, infer between-tick spray hits or bind unsupported world directives.
