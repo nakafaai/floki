@@ -1,0 +1,246 @@
+namespace floki_physics
+
+/// Volumetric heat capacity of the reference air, in J/(m^3 K).
+pub const PYRO_CAPACITY: f64 = AIR_DENSITY * 1005.0
+
+/// Material and integration parameters. Rates use seconds, distances use
+/// metres. Gas and obstacle occupancy have separate admission budgets.
+@derive(Eq)
+pub struct PyroConfig {
+    pub ignition_k: f64 = 520.0
+    pub burn_rate: f64 = 0.24
+    pub heat_per_kg: f64 = 2.0e7
+    pub smoke_yield: f64 = 0.12
+    pub radiant_fraction: f64 = 0.1
+    pub cooling: f64 = 0.5
+    pub gravity: f64 = GRAVITY
+    pub diffusivity: f64 = 0.0
+    pub pressure_steps: u64 = 16
+    pub max_substeps: u64 = 64
+    pub max_cells: u64 = 65536
+    pub max_bricks: u64 = 4096
+    pub open_top: bool = false
+}
+
+pub fn PyroConfig.validate(c: PyroConfig) -> () fails { floki_core.FlokiError } {
+    if !(c.ignition_k >= AMBIENT_K && c.ignition_k <= 1e5 &&
+        c.burn_rate >= 0.0 && c.burn_rate <= 1e6 && c.heat_per_kg > 0.0 && c.heat_per_kg <= 1e10 &&
+        c.smoke_yield >= 0.0 && c.smoke_yield <= 1.0 && c.radiant_fraction >= 0.0 &&
+        c.radiant_fraction <= 1.0 && c.cooling >= 0.0 && c.cooling <= 1e5 &&
+        c.gravity >= 0.0 && c.gravity <= 1e4 && c.diffusivity >= 0.0 && c.diffusivity <= 1e4) {
+        fail .Invalid { field: "pyro.material" }
+    }
+    if c.pressure_steps == 0 || c.pressure_steps > 256 || c.max_substeps == 0 || c.max_substeps > 256 ||
+        c.max_cells == 0 || c.max_cells > 262144 || c.max_bricks == 0 || c.max_bricks > SDF_BRICK_LIMIT {
+        fail .Invalid { field: "pyro.budget" }
+    }
+}
+
+/// Signed sample index, distinct from an AtlasKey which addresses a brick.
+@derive(Copy, Eq)
+pub struct PyroSite {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+/// Smoke and fuel in kg/m^3, sensible energy above ambient in J/m^3,
+/// velocity in m/s. Radiation is the last tick's output in J/m^3.
+@derive(Copy, Eq)
+pub struct PyroCell {
+    pub smoke: f64 = 0.0
+    pub fuel: f64 = 0.0
+    pub heat: f64 = 0.0
+    pub radiation: f64 = 0.0
+    pub velocity: floki_math.Vec3 = floki_math.vec3(0.0, 0.0, 0.0)
+}
+
+pub fn PyroCell.temperature(c: PyroCell) -> f64 { AMBIENT_K + c.heat / PYRO_CAPACITY }
+
+priv fn pyro_valid(c: PyroCell) -> bool {
+    c.smoke >= 0.0 && c.fuel >= 0.0 && c.heat >= 0.0 && c.radiation >= 0.0 &&
+        std.f64.is_finite(c.smoke + c.fuel + c.heat + c.radiation) && c.velocity.is_finite()
+}
+
+priv fn pyro_empty(c: PyroCell) -> bool {
+    c.smoke == 0.0 && c.fuel == 0.0 && c.heat == 0.0 && c.radiation == 0.0
+}
+
+// Include hot clear air. An optical output alone carries no momentum.
+priv fn pyro_weight(c: PyroCell) -> f64 {
+    c.smoke + c.fuel + c.heat / (1005.0 * AMBIENT_K)
+}
+
+priv fn PyroCell.mix(mut dst: PyroCell, src: PyroCell, fraction: f64) {
+    let incoming = pyro_weight(src) * fraction
+    if incoming > 0.0 {
+        dst.velocity = dst.velocity.lerp(src.velocity, incoming / (pyro_weight(dst) + incoming))
+    }
+    dst.smoke += fraction * src.smoke
+    dst.fuel += fraction * src.fuel
+    dst.heat += fraction * src.heat
+    dst.radiation += fraction * src.radiation
+}
+
+/// Half-open interval of tick indices. Smoke and fuel rates are kg/(m^3 s).
+/// The thermal input is power per unit volume in W/m^3.
+@derive(Eq)
+pub struct PyroSource {
+    pub id: u64
+    pub site: PyroSite
+    pub start: u64 = 0
+    pub stop: u64
+    pub smoke_rate: f64 = 0.0
+    pub fuel_rate: f64 = 0.0
+    pub heat_rate: f64 = 0.0
+    pub velocity: floki_math.Vec3 = floki_math.vec3(0.0, 0.0, 0.0)
+}
+
+priv fn pyro_dose(s: PyroSource) -> PyroCell fails { floki_core.FlokiError } {
+    if s.start >= s.stop || !(s.smoke_rate >= 0.0 && s.fuel_rate >= 0.0 && s.heat_rate >= 0.0 &&
+        (s.smoke_rate + s.fuel_rate) * DT <= 10.0 && s.heat_rate * DT <= 1e10 &&
+        s.velocity.length() <= 1e6) {
+        fail .Invalid { field: "pyro.source" }
+    }
+    PyroCell { smoke: s.smoke_rate * DT, fuel: s.fuel_rate * DT, heat: s.heat_rate * DT, velocity: s.velocity }
+}
+
+/// A finite heat reservoir on one solid voxel, coupled across one air
+/// face. Energy is relative to ambient, capacity in J/K, conductance in W/K.
+@derive(Eq)
+pub struct PyroWall {
+    pub solid: PyroSite
+    pub air: PyroSite
+    pub capacity: f64
+    pub conductance: f64
+    pub energy: f64 = 0.0
+}
+
+priv fn pyro_index(spec: AtlasSpec, site: PyroSite) -> u64 fails { floki_core.FlokiError } {
+    let .Some(addr) = atlas_address(spec, site.x, site.y, site.z) else {
+        fail .Invalid { field: "pyro.site" }
+    }
+    addr.tile * 512 + addr.core
+}
+
+priv fn pyro_site(spec: AtlasSpec, index: u64) -> PyroSite {
+    let key = atlas_key_at(spec, index / 512)
+    PyroSite { x: key.x * 8 + (index % 8).to_i64(), y: key.y * 8 + (index / 64 % 8).to_i64(),
+        z: key.z * 8 + (index / 8 % 8).to_i64() }
+}
+
+priv fn pyro_solid(obstacles: SdfAtlas, site: PyroSite) -> bool fails { floki_core.FlokiError } {
+    // A saturated negative tile has no active SDF bits.
+    obstacles.voxel(site.x, site.y, site.z)?.distance <= 0.0
+}
+
+priv fn pyro_volume(spec: AtlasSpec) -> f64 { spec.cell * spec.cell * spec.cell }
+
+// Use the atlas tile and core ordering. Never store gas in a
+// distance band. The map contains only occupied lanes within each tile.
+priv struct PyroGrid {
+    priv slots: Map<u64, u64> = Map.new()
+    priv tiles: Set<u64> = Set.new()
+    priv cells: Vec<PyroCell> = []
+}
+
+priv fn pyro_keys(g: PyroGrid) -> Vec<u64> {
+    let keys = Vec.with_capacity<u64>(g.cells.len())
+    for key in g.slots.keys_view() { keys.push(key) }
+    keys.sort()
+    keys
+}
+
+priv fn pyro_get(g: PyroGrid, key: u64) -> PyroCell {
+    let .Some(i) = g.slots.lookup(key) else { return PyroCell {} }
+    g.cells[i]
+}
+
+priv fn pyro_admit(mut g: PyroGrid, key: u64, config: PyroConfig) -> u64 fails { floki_core.FlokiError } {
+    if g.slots.lookup(key) is .Some(i) { return i }
+    let brick = key / 512
+    if g.cells.len() >= config.max_cells || (!g.tiles.contains(brick) && g.tiles.len() >= config.max_bricks) {
+        fail .OutOfRange
+    }
+    let i = g.cells.len()
+    let _ = g.tiles.insert(brick)
+    g.slots.insert(key, i)
+    g.cells.push(PyroCell {})
+    i
+}
+
+priv fn pyro_add(mut g: PyroGrid, key: u64, c: PyroCell, fraction: f64,
+    config: PyroConfig) -> () fails { floki_core.FlokiError } {
+    // A subnormal tail can round to zero on all four transported lanes.
+    // Do not admit an empty neighbor or spend a brick on that transfer.
+    if fraction == 0.0 || (c.smoke * fraction == 0.0 && c.fuel * fraction == 0.0 &&
+        c.heat * fraction == 0.0 && c.radiation * fraction == 0.0) { return }
+    let slot = pyro_admit(mut g, key, config)?
+    g.cells[slot].mix(c, fraction)
+    if !pyro_valid(g.cells[slot]) { fail .OutOfRange }
+}
+
+pub struct Pyro {
+    priv spec: AtlasSpec
+    priv config: PyroConfig
+    priv tick: u64
+    priv gas: PyroGrid
+    priv walls: Vec<PyroWall>
+}
+
+pub fn Pyro.new(obstacles: SdfAtlas, config: PyroConfig) -> Pyro fails { floki_core.FlokiError } {
+    config.validate()?
+    let spec = obstacles.spec()
+    if !(spec.cell >= 0.0001 && spec.cell <= 10000.0) { fail .Invalid { field: "pyro.spacing" } }
+    Pyro { spec, config: config.clone(), tick: 0, gas: PyroGrid {}, walls: [] }
+}
+
+pub fn Pyro.tick(p: Pyro) -> u64 { p.tick }
+pub fn Pyro.active_cells(p: Pyro) -> u64 { p.gas.cells.len() }
+pub fn Pyro.active_bricks(p: Pyro) -> u64 { p.gas.tiles.len() }
+
+pub fn Pyro.cell(p: Pyro, site: PyroSite) -> PyroCell fails { floki_core.FlokiError } {
+    pyro_get(p.gas, pyro_index(p.spec, site)?)
+}
+
+priv fn pyro_check_wall(w: PyroWall, obstacles: SdfAtlas) -> () fails { floki_core.FlokiError } {
+    if !pyro_solid(obstacles, w.solid)? || pyro_solid(obstacles, w.air)? {
+        fail .Invalid { field: "pyro.wall" }
+    }
+    let gap = std.i64.abs(w.solid.x - w.air.x) + std.i64.abs(w.solid.y - w.air.y) +
+        std.i64.abs(w.solid.z - w.air.z)
+    if gap != 1 || !(w.capacity >= 1e-9 && w.capacity <= 1e18 &&
+        w.conductance >= 0.0 && w.conductance <= 1e18 && w.energy >= 0.0 && w.energy <= 1e24) {
+        fail .Invalid { field: "pyro.contact" }
+    }
+}
+
+priv fn pyro_wall_order(a: PyroWall, b: PyroWall) -> Ordering {
+    if a.solid.y != b.solid.y { return a.solid.y.cmp(b.solid.y) }
+    if a.solid.z != b.solid.z { return a.solid.z.cmp(b.solid.z) }
+    a.solid.x.cmp(b.solid.x)
+}
+
+/// Register each thermal reservoir once, before the first tick.
+pub fn Pyro.attach(mut p: Pyro, obstacles: SdfAtlas, wall: PyroWall) -> () fails { floki_core.FlokiError } {
+    if p.tick != 0 || obstacles.spec() != p.spec { fail .Invalid { field: "pyro.setup" } }
+    pyro_check_wall(wall, obstacles)?
+    if p.walls.len() >= p.config.max_cells { fail .OutOfRange }
+    // Keep the summation order identical before and after a tick-zero restore.
+    let lo: u64 = 0
+    let hi = p.walls.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match pyro_wall_order(p.walls[mid], wall) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => fail .Invalid { field: "pyro.reservoir" },
+        }
+    }
+    p.walls.insert(lo, wall.clone()) catch { _ => fail .OutOfRange }
+}
+
+pub fn Pyro.wall_energy(p: Pyro, solid: PyroSite) -> f64 fails { floki_core.FlokiError } {
+    for w in p.walls { if w.solid == solid { return w.energy } }
+    fail .Invalid { field: "pyro.reservoir" }
+}

@@ -1,0 +1,161 @@
+namespace floki_physics
+
+// Real atlas addresses occupy at most 30 bits. Preserve the same sentinels
+// in the packed device topology and in the scalar stencil.
+pub const PYRO_SOLID: u64 = 0xffffffff
+pub const PYRO_EXHAUST: u64 = 0xfffffffe
+pub const PYRO_AMBIENT: u64 = 0xfffffffd
+
+priv fn pyro_adjacent(site: PyroSite, face: u64) -> PyroSite {
+    let q = site
+    match face {
+        0 => q.x -= 1,
+        1 => q.x += 1,
+        2 => q.y -= 1,
+        3 => q.y += 1,
+        4 => q.z -= 1,
+        _ => q.z += 1,
+    }
+    q
+}
+
+priv fn pyro_target(obstacles: SdfAtlas, site: PyroSite, face: u64,
+    open_top: bool) -> u64 fails { floki_core.FlokiError } {
+    let q = pyro_adjacent(site, face)
+    let spec = obstacles.spec()
+    let .Some(addr) = atlas_address(spec, q.x, q.y, q.z) else {
+        return if open_top && face == 3 { PYRO_EXHAUST } else { PYRO_SOLID }
+    }
+    if pyro_solid(obstacles, q)? { return PYRO_SOLID }
+    addr.tile * 512 + addr.core
+}
+
+priv struct PyroFaces {
+    priv target: [u64; 6] = [PYRO_SOLID; 6]
+    priv neighbor: [u64; 6] = [PYRO_SOLID; 6]
+    priv outward: [f64; 6] = [0.0; 6]
+    priv sum: f64 = 0.0
+    priv degree: f64 = 0.0
+}
+
+// Shared interior faces see opposite signs of the same average. A clear
+// sparse neighbor extrapolates velocity and provides zero gauge pressure.
+priv fn pyro_stencil(g: PyroGrid, obstacles: SdfAtlas, open_top: bool)
+    -> Vec<PyroFaces> fails { floki_core.FlokiError } {
+    let rows = Vec.with_capacity<PyroFaces>(g.cells.len())
+    let keys = g.slots.keys_view()
+    for i in 0..keys.len() {
+        let q = pyro_site(obstacles.spec(), keys[i])
+        let row = PyroFaces {}
+        let v = g.cells[i].velocity
+        for face in 0..6 {
+            let key = pyro_target(obstacles, q, face, open_top)?
+            row.target[face] = key
+            if key == PYRO_SOLID { continue }
+            let j = if key == PYRO_EXHAUST { PYRO_EXHAUST } else { g.slots.lookup(key) ?? PYRO_AMBIENT }
+            row.neighbor[face] = j
+            let velocity = if j < g.cells.len() { v.add(g.cells[j].velocity).scale(0.5) } else { v }
+            let speed = velocity.dot(gas_normal(face))
+            row.outward[face] = speed
+            row.sum += speed
+            row.degree += 1.0
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+// Solve for a pressure impulse in velocity units. Weighted Jacobi reads
+// one generation and publishes only after all cells have been evaluated.
+// Closed faces impose zero flux and contribute no diagonal coefficient.
+priv fn pyro_pressure(rows: [PyroFaces], steps: u64) -> Vec<f64> {
+    let pressure = Vec.filled<f64>(rows.len(), 0.0)
+    let update = Vec.filled<f64>(rows.len(), 0.0)
+    for _ in 0..steps {
+        for i in 0..rows.len() {
+            if rows[i].degree == 0.0 { continue }
+            let rhs = -rows[i].sum
+            for j in rows[i].neighbor { if j < rows.len() { rhs += pressure[j] } }
+            update[i] = (pressure[i] + 2.0 * (rhs / rows[i].degree)) / 3.0
+        }
+        for i in 0..rows.len() { pressure[i] = update[i] }
+    }
+    pressure
+}
+
+priv fn pyro_project(mut rows: Vec<PyroFaces>, config: PyroConfig, cell: f64,
+    mut report: PyroReport) -> f64 fails { floki_core.FlokiError } {
+    let pressure = pyro_pressure(rows, config.pressure_steps)
+    let peak: f64 = 0.0
+    let before: f64 = 0.0
+    let after: f64 = 0.0
+    for i in 0..rows.len() {
+        let divergence: f64 = 0.0
+        let rates: f64 = 0.0
+        before += rows[i].sum * rows[i].sum
+        for face in 0..6 {
+            let j = rows[i].neighbor[face]
+            if j == PYRO_SOLID { continue }
+            let impulse = if j < rows.len() { pressure[i] - pressure[j] } else { pressure[i] }
+            let u = rows[i].outward[face] + impulse
+            if !std.f64.is_finite(u) { fail .OutOfRange }
+            rows[i].outward[face] = u
+            divergence += u
+            rates += std.f64.max(0.0, u) + config.diffusivity / cell
+        }
+        after += divergence * divergence
+        peak = std.f64.max(peak, rates / cell)
+    }
+    let count = rows.len().to_f64()
+    report.divergence_before = std.f64.max(report.divergence_before, std.f64.sqrt(before / count) / cell)
+    report.divergence_after = std.f64.max(report.divergence_after, std.f64.sqrt(after / count) / cell)
+    peak
+}
+
+priv fn pyro_advect(g: PyroGrid, rows: [PyroFaces], dt: f64, cell: f64, config: PyroConfig,
+    mut report: PyroReport) -> PyroGrid fails { floki_core.FlokiError } {
+    let next = PyroGrid {}
+    let volume = cell * cell * cell
+    let keys = g.slots.keys_view()
+    for i in 0..g.cells.len() {
+        let c = g.cells[i]
+        let u = rows[i].outward
+        c.velocity = floki_math.vec3(u[1] - u[0], u[3] - u[2], u[5] - u[4]).scale(0.5)
+        let sent: f64 = 0.0
+        for face in 0..6 {
+            let key = rows[i].target[face]
+            if key == PYRO_SOLID { continue }
+            let fraction = (std.f64.max(0.0, u[face]) + config.diffusivity / cell) * (dt / cell)
+            if fraction == 0.0 { continue }
+            sent += fraction
+            if key == PYRO_EXHAUST {
+                pyro_accumulate(mut report.vented, c, fraction * volume)
+            } else {
+                pyro_add(mut next, key, c, fraction, config)?
+            }
+        }
+        if !(sent >= 0.0 && sent <= 1.0) { fail .OutOfRange }
+        report.max_courant = std.f64.max(report.max_courant, sent)
+        pyro_add(mut next, keys[i], c, 1.0 - sent, config)?
+    }
+    next
+}
+
+// Split the face sweep, including diffusion, without reapplying a source
+// or burning the same tick's fuel twice. Refuse an incomplete interval.
+priv fn pyro_transport(mut gas: PyroGrid, obstacles: SdfAtlas, config: PyroConfig,
+    mut report: PyroReport) -> () fails { floki_core.FlokiError } {
+    let remaining = DT
+    let cell = obstacles.spec().cell
+    while remaining > 0.0 && !gas.cells.is_empty() {
+        if report.substeps == config.max_substeps { fail .OutOfRange }
+        let rows = pyro_stencil(gas, obstacles, config.open_top)?
+        let peak = pyro_project(mut rows, config, cell, mut report)?
+        let dt = if peak * remaining <= 0.9 { remaining } else { 0.9 / peak }
+        if !(dt > 0.0 && remaining - dt < remaining) { fail .OutOfRange }
+        let next = pyro_advect(gas, rows, dt, cell, config, mut report)?
+        gas = next
+        report.substeps += 1
+        remaining -= dt
+    }
+}
