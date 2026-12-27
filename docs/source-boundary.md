@@ -39,6 +39,8 @@ Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-g
 
 The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SHA-256 digests. The source inventory checks each exact path and Git blob as documentation. Changes require new render evidence and a review of the corresponding pin.
 
+The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox with a Metal upload into the two image planes. Its [typed service](../pkg/gpu/apple_encode_abi.blood) declares 47 new framework symbols and five selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
+
 ## Native v1 entry points
 
 These are the exported boundaries used by the [Blood service](../pkg/gpu/driver.blood) and the [optional Vulkan library](../pkg/gpu/vulkan/floki_vk_rt.h). The table covers the host contract, including diagnostic exports. OS and vendor calls inside each adapter are reviewed with that adapter.
