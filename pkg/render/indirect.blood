@@ -1,0 +1,134 @@
+namespace floki_render.transport
+
+/// Camera transport settings. Supply the containing medium IDs in order
+/// from the outermost boundary to the one containing the lens.
+pub struct Shading {
+    pub frame: Frame = Frame {}
+    pub seed: u64 = 0
+    pub emission: bool = true
+    pub bounces: u64 = 6
+    pub roulette_start: u64 = 3
+    pub candidates: u64 = 4
+    pub history_limit: u64 = 16
+    pub max_distance_m: f64 = 0.1
+    pub max_relative_depth: f64 = 0.02
+    pub min_normal_cosine: f64 = 0.95
+    pub inside: Vec<u64> = []
+}
+
+/// Disjoint linear terms. Volume contains paths whose first scattering
+/// event is in the medium, plus the primary ray's gas emission.
+@derive(Eq)
+pub struct CameraLight {
+    pub emitted: floki_math.Vec3 = ZERO
+    pub direct: floki_math.Vec3 = ZERO
+    pub indirect: floki_math.Vec3 = ZERO
+    pub volume: floki_math.Vec3 = ZERO
+    /// Current surface paint and unfiltered, camera-attenuated GI trials.
+    pub base_color: floki_math.Vec3 = ZERO
+    pub fresh_indirect: Moments = Moments {}
+    pub history: Option<Indirect> = .None
+    pub reused: u64 = 0
+    /// First rejection, if any, in the supplied donor order.
+    pub reset: Option<IndirectReset> = .None
+}
+
+pub fn CameraLight.radiance(s: CameraLight) -> floki_math.Vec3 {
+    s.emitted.add(s.direct).add(s.indirect).add(s.volume)
+}
+
+pub fn CameraLight.fresh(s: CameraLight) -> floki_math.Vec3 {
+    s.emitted.add(s.direct).add(s.fresh_indirect.mean).add(s.volume)
+}
+
+priv fn camera_options(query: Request, o: Shading, donors: u64) -> () fails { floki_core.FlokiError } {
+    check_reuse(Reuse {
+        candidates: o.candidates, history_limit: o.history_limit, max_distance_m: o.max_distance_m,
+        max_relative_depth: o.max_relative_depth, min_normal_cosine: o.min_normal_cosine,
+    })?
+    if o.bounces > 128 || o.inside.len() > 8 || query.donor_count > 8 ||
+        query.donor_start > donors || query.donor_count > donors - query.donor_start { fail .OutOfRange }
+    if !(query.near_m >= 0.0 && query.far_m > query.near_m && std.f64.is_finite(query.far_m)) {
+        fail .Invalid { field: "transport.clip" }
+    }
+}
+
+priv fn camera_media(world: World, materials: [Material], options: Shading)
+    -> Interfaces fails { floki_core.FlokiError } {
+    for material in materials { material.validate()? }
+    for p in world.geometry {
+        if p.surface.material >= materials.len { fail .OutOfRange }
+        if materials[p.surface.material].interior.is_some() && p.surface.medium == 0 {
+            fail .Invalid { field: "transport.boundary" }
+        }
+    }
+    let media = Interfaces {}
+    for id in options.inside {
+        let slot: Option<u64> = .None
+        for p in world.geometry {
+            if p.surface.medium != id || materials[p.surface.material].interior.is_none() { continue }
+            if slot.is_some() && slot != .Some(p.surface.material) { fail .Invalid { field: "transport.ambiguous" } }
+            slot = .Some(p.surface.material)
+        }
+        let .Some(material) = slot else { fail .Invalid { field: "transport.inside" } }
+        enter_medium(mut media, Layer { medium: id, material })?
+    }
+    media
+}
+
+priv fn can_scatter(medium: Medium, inside: Option<VolumeOptics>) -> bool {
+    if inside is .Some(o) { return o.scattering_m > 0.0 }
+    medium.scattering != ZERO || medium.water.optics.scattering_m > 0.0
+}
+
+/// A single normalized camera ray. All geometry, clipping and shadow
+/// distances are in metres. Only paths beyond one surface interaction
+/// participate in indirect resampling. The primary beam contributes once.
+pub fn shade_camera(world: World, materials: [Material], medium: Medium, query: Request,
+    options: Shading, donors: [Indirect]) -> CameraLight fails { floki_core.FlokiError } {
+    camera_options(query, options, donors.len)?
+    let ray = primary_ray(query.ray)?
+    let hit = closest(world, ray, query.near_m, query.far_m, .None)
+    integrate_camera(world, materials, medium, query, options, donors, ray, hit)?
+}
+
+priv fn integrate_camera(world: World, materials: [Material], medium: Medium, query: Request,
+    options: Shading, donors: [Indirect], ray: floki_math.Ray, hit: Hit)
+    -> CameraLight fails { floki_core.FlokiError } {
+    let media = camera_media(world, materials, options)?
+    let inside = inside_optics(media, materials)
+    if hit.contact == .Miss && inside.is_some() && query.far_m == std.f64.MAX {
+        fail .Invalid { field: "transport.open_volume" }
+    }
+    let segment = floki_math.Ray { origin: ray.at(query.near_m), direction: ray.direction }
+    let metres = std.f64.max(0.0, hit.distance - query.near_m)
+    let rng = sample_rng(Config { seed: options.seed, frame: options.frame }, query.pixel, query.sample)
+    let fog = floki_core.Seed { state: rng.next() }
+    let beam = flight_to(medium, inside, segment, metres, .Integrate, mut fog)?.beam
+    let source = endpoint(world, materials, ray, hit, options.emission, 0.0, false)?
+    let result = CameraLight { emitted: multiply(beam.transmittance, source), volume: beam.emission }
+    if hit.contact is .Face(i) { result.base_color = materials[world.geometry[i].surface.material].paint.base_color }
+    if options.bounces > 0 {
+        if can_scatter(medium, inside) {
+            let scattered = ZERO
+            for i in 0..options.candidates {
+                let c = camera_scattering(world, materials, medium, options, media, segment, metres, fog.next())?
+                scattered = radiance(scattered.lerp(c, 1.0 / (i + 1).to_f64()))?
+            }
+            result.volume = result.volume.add(scattered)
+        }
+        if hit.contact is .Face(_) && beam.transmittance != ZERO {
+            let start = query.donor_start
+            let history = donors[start..start + query.donor_count]
+            resample_paths(world, materials, medium, query, options, history, media, ray, hit,
+                beam.transmittance, mut rng, mut result)?
+        } else if query.donor_count > 0 {
+            result.reset = .Some(.Visibility)
+        }
+    } else if query.donor_count > 0 {
+        result.reset = .Some(.Disabled)
+    }
+    let _ = radiance(result.radiance())?
+    let _ = radiance(result.fresh())?
+    result
+}
