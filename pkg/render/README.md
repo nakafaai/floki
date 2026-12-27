@@ -20,7 +20,7 @@ Run `blood --frozen test pkg/render/comp_pixels_tests.blood pkg/render/comp_lut_
 
 ## Scene v2 reference
 
-Build one [SceneV2](scene_v2.blood) for a rational frame, stage revision and seed. Supply triangle corners in world metres with face-varying UVs and optional previous positions. [SceneInstanceV2.from_sop](scene_v2_sop.blood) also accepts a verified cooked mesh, placement and material name table. Keep the provider ID and prim path. Stable IDs are 128-bit values. Numeric slots belong to one exposure.
+Build one [SceneV2](scene_v2.blood) for a rational frame, stage revision and seed. Supply triangle corners in world metres with face-varying UVs and optional previous positions. [SceneInstanceV2.from_sop](scene_v2_sop.blood) also accepts a verified cooked mesh, placement and material name table. Keep the provider ID and prim path. Stable IDs are 128-bit values. Numeric slots belong to one exposure. The renderer and [GLB exporter](../interop/README.md#export-an-edited-polygon-mesh-to-glb) derive the same ordered triangle IDs from the [polygon mesh](../graph/mesh.blood). Preserve the export map to trace a pick back to source corners.
 
 Use [SceneViewV2.new](scene_v2_camera.blood) with a nonzero view ID, extent, row-major perspective matrix and visibility mask. Pass the two independently framed lenses to [raster_pair](scene_v2_raster.blood). For larger frames, iterate each view's `strips()` in order. Rasterize `strip.output` for raw samples or `strip.input` for ink, then crop with `tile.ink(style, strip.output)`. Each window permits 65,536 pixels and 1,048,576 fragments. Subdivide on overflow.
 
