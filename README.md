@@ -4,6 +4,8 @@ Floki is an open-source engine for procedural filmmaking. Write a shot entirely 
 
 **Release status** · The photorealistic film demo is pending. The public launch requires a GPU-rendered sequence with moving water, fire and smoke, physically based lighting and materials, and consistent motion across cuts. We still need to verify the simulation, render and decoded video on the target hardware.
 
+Explore [After Rain](docs/after-rain.md), a ten-second forest study written in Blood. Follow the keeper's steps through water, the fuel in a burning wick and the light a glowing fungus casts on the keeper's face. Run `./floki rain-audit` after building the CLI to inspect the numbers behind both camera views.
+
 ## Author a shot in Blood
 
 In this [executable example](pkg/cli/light_plate_tests.blood), a procedural solid becomes a light source. Start with geometry in metres.
