@@ -2,7 +2,7 @@
 
 The rig builds body geometry, expression controls and speech poses for the renderer. The [morphology rules](morphology.blood) use body dimensions, posture and garment descriptions. [Facial actions](face_facs.blood) determine the pose of the eyes, mouth and accessories.
 
-The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and cosine values in double precision. A rotation about one axis stores the sine of the half angle in that component and the cosine in the scalar component.
+The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and cosine values in double precision. Rotations compose with the [Hamilton product](../math/README.md). A rotation about one axis stores the sine of the half angle in that component and the cosine in the scalar component.
 
 ## Material calibration
 
