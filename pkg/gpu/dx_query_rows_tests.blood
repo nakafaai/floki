@@ -1,0 +1,183 @@
+namespace floki_gpu
+
+test "dx query upload packs the shared calibration vertices, masks and 48 byte ray stride" {
+    let frames = floki_gpu.vk_probe.query_calibration()
+    let frame = frames[0]
+    frame.validate()?
+    let layout = dx_query_layout(frame)
+    assert layout.instances == 80 && layout.rays == 208
+    assert layout.upload == 736 && layout.output == 352 && layout.groups == 1
+    provide { std.Unsafe } {
+        let arena = std.arena.SlabArena.new()
+        defer std.arena.SlabArena.free(move arena)
+        let base = arena.alloc_bytes(16 + layout.upload + 16, 16)
+        let words = std.ffi.MutPtr.from_raw<u32>(base)
+        for i in 0..192 { words.write_at(i, 0xabababab) }
+        dx_query_pack(base + 16, layout, frame, 0x1234567800)
+        for i in 0..4 {
+            assert words.read_at(i) == 0xabababab
+            assert words.read_at(188 + i) == 0xabababab
+        }
+        let data = words.add(4)
+        assert data.read_at(3) == 0x3f800000 && data.read_at(12) == 0x40400000
+        assert data.read_at(18) == 0 && data.read_at(19) == 0
+        let near = data.add(20)
+        assert near.read_at(0) == 0x40000000 && near.read_at(5) == 0x3f000000
+        assert near.read_at(11) == 0x40000000 && near.read_at(12) == 0x01000011 && near.read_at(13) == 0
+        assert near.read_at(14) == 0x34567800 && near.read_at(15) == 0x12
+        assert near.read_at(16 + 12) == 0x80abcdef && near.read_at(16 + 13) == 0
+        let rays = data.add(52)
+        assert rays.read_at(0) == 0x3e800000 && rays.read_at(1) == 0x3e000000
+        assert rays.read_at(6) == 0x3f800000 && rays.read_at(7) == 0x41a00000
+        assert rays.read_at(8) == 255 && rays.read_at(20) == 1 && rays.read_at(32) == 128
+        assert rays.read_at(9 * 12 + 3) == 0x40400000 && rays.read_at(10 * 12 + 7) == 0x3f800000
+        for i in 0..11 {
+            assert rays.read_at(i * 12 + 9) == i.to_u32() + 1
+            assert rays.read_at(i * 12 + 10) == 11 && rays.read_at(i * 12 + 11) == 0
+        }
+    }
+}
+
+test "dx query rounds dispatch groups and admits all six committed buffers or none" {
+    let frames = floki_gpu.vk_probe.query_calibration()
+    let layout = dx_query_layout(frames[0])
+    let ray = frames[0].rays[0]
+    for _i in 11..64 { frames[0].rays.push(ray) }
+    assert dx_query_layout(frames[0]).groups == 1
+    frames[0].rays.push(ray)
+    assert dx_query_layout(frames[0]).groups == 2
+    let budget = Budget { limit_bytes: 393246, current_bytes: 10, reserve_bytes: 20 }
+    let bottom = DxQuerySizes { result: 257, scratch: 513 }
+    let top = DxQuerySizes { result: 1024, scratch: 1025 }
+    let sizes = dx_query_allocation(layout, budget, bottom, top)?
+    assert sizes.blas == 512 && sizes.tlas == 1024 && sizes.scratch == 1280 && sizes.total == 393216
+    budget.limit_bytes -= 1
+    assert (try dx_query_allocation(layout, budget, bottom, top)) is .Err(.Budget { requested: 393216 })
+    budget.limit_bytes = std.u64.MAX
+    assert dx_query_allocation(layout, budget, top, bottom)?.scratch == 1280
+    bottom.scratch = 0
+    assert (try dx_query_allocation(layout, budget, bottom, top)) is .Err(.InvalidSize { step: .Scratch, bytes: 0 })
+    bottom.result = std.u64.MAX
+    assert (try dx_query_allocation(layout, budget, bottom, top)) is .Err(.InvalidSize { step: .Blas, .. })
+    top.result = 0
+    assert (try dx_query_allocation(layout, budget, top, top)) is .Err(.InvalidSize { step: .Blas, bytes: 0 })
+    budget.reserve_bytes = std.u64.MAX
+    assert (try dx_query_minimum(layout, budget)) is .Err(.Budget { requested: 393216 })
+}
+
+test "dx query admission accounts for each placement, current use, reserve and wide prebuild sizes" {
+    let layout = DxQueryLayout { instances: 48, rays: 112, upload: 65537, output: 65537, groups: 33 }
+    let budget = Budget { limit_bytes: 589830, current_bytes: 2, reserve_bytes: 4 }
+    dx_query_minimum(layout, budget)?
+    budget.limit_bytes -= 1
+    assert (try dx_query_minimum(layout, budget)) is .Err(.Budget { requested: 589824 })
+    let bottom = DxQuerySizes { result: 65537, scratch: 65536 }
+    let top = DxQuerySizes { result: 131072, scratch: 65537 }
+    budget.limit_bytes = 786437
+    assert (try dx_query_allocation(layout, budget, bottom, top)) is .Err(.Budget { requested: 786432 })
+    budget.limit_bytes += 1
+    let sizes = dx_query_allocation(layout, budget, bottom, top)?
+    assert sizes.total == 786432 && sizes.blas == 65792 && sizes.tlas == 131072 && sizes.scratch == 65792
+    budget.limit_bytes = std.u64.MAX
+    let large = DxQuerySizes { result: 4294967296, scratch: 4294967295 }
+    assert dx_query_allocation(layout, budget, large, large)?.total == 12885295104
+    assert (try dx_query_aligned(.Scratch, 4294967297, 256)) is .Err(.InvalidSize { step: .Scratch, .. })
+    budget.current_bytes = std.u64.MAX - 1
+    assert (try dx_query_minimum(layout, budget)) is .Err(.Budget { requested: 589824 })
+}
+
+test "dx query rejects stale lanes, partial misses, invalid distances and invalid barycentrics" {
+    let frames = floki_gpu.vk_probe.query_calibration()
+    let ray = frames[0].rays[0]
+    let row: [u32; 8] = [1, 17, 0, 0, 0x40000000, 0x3e000000, 0x3e800000, 1]
+    let reference = floki_gpu.vk_probe.query_reference(frames[0])?
+    assert dx_query_hit(row, 0, ray)? == reference[0]
+    assert (try dx_query_hit(row, 1, ray)) is .Err(.InvalidHit { ray: 1 })
+    assert (try dx_query_hit(row, 0, frames[0].rays[9])).is_err()
+    assert (try dx_query_hit(row, 0, frames[0].rays[10])).is_err()
+    for i in 0..8 {
+        if i == 2 { continue }
+        let altered = row
+        altered[i] = std.u32.MAX
+        assert (try dx_query_hit(altered, 0, ray)).is_err()
+    }
+    row[5] = 0x3f800000
+    assert (try dx_query_hit(row, 0, ray)).is_err()
+    let miss: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 4]
+    assert dx_query_hit(miss, 3, frames[0].rays[3])? == reference[3]
+    for i in 0..8 {
+        let altered = miss
+        altered[i] ^= 1
+        assert (try dx_query_hit(altered, 3, frames[0].rays[3])).is_err()
+    }
+}
+
+test "dx query validates observed rows against the shared independent reference" {
+    let frames = floki_gpu.vk_probe.query_calibration()
+    let expected = floki_gpu.vk_probe.query_reference(frames[0])?
+    let rays = frames[0].rays.view_of()[0..2]
+    let refs = expected.view_of()[0..2]
+    provide { std.Unsafe } {
+        let arena = std.arena.SlabArena.new()
+        defer std.arena.SlabArena.free(move arena)
+        let base = arena.alloc_bytes(64, 16)
+        let rows = std.ffi.MutPtr.from_raw<[u32; 8]>(base)
+        let row: [u32; 8] = [1, 17, 0, 0, 0x40000000, 0x3e000000, 0x3e800000, 1]
+        rows.write(row)
+        row[7] = 2
+        rows.write_at(1, row)
+        let observed = dx_query_decode(base, rays, refs)?
+        assert observed.len() == 2 && observed[0] == expected[0] && observed[1] == expected[1]
+        for i in 1..7 {
+            let edit = row
+            edit[i] = if i < 4 { 42 } else { 0x3eaaaaab }
+            rows.write_at(1, edit)
+            assert (try dx_query_decode(base, rays, refs)).is_err()
+        }
+        assert (try dx_query_decode(base, rays[0..1], refs)) is .Err(.InvalidSize { step: .Readback, .. })
+    }
+}
+
+// Hand-computed intersections of the calibration triangles. The near
+// transform doubles X and halves Y. The second transform only translates Z.
+priv fn dx_calibration_row(frame: u64, ray: u64) -> [u32; 8] {
+    let tag = ray.to_u32() + 1
+    let near: u32 = if frame < 2 { 0x40000000 } else { 0x40200000 }
+    let far: u32 = if frame < 2 { 0x40a00000 } else { 0x40b00000 }
+    if frame == 0 && (ray == 0 || ray == 1) {
+        return [1, 17, 0, 0, near, 0x3e000000, 0x3e800000, tag]
+    }
+    if ray == 0 || ray == 2 || ray == 9 {
+        return [1, 0xabcdef, 0, 0, far, 0x3e800000, 0x3e000000, tag]
+    }
+    if frame == 0 && ray == 6 { return [1, 17, 1, 0, near, 0x3e800000, 0x3e800000, tag] }
+    if frame != 0 && ray == 7 { return [1, 17, 0, 0, near, 0x3ec00000, 0x3e800000, tag] }
+    if frame == 3 && ray == 8 { return [1, 17, 2, 0, near, 0x3e800000, 0x3e800000, tag] }
+    [0, 0, 0, 0, 0, 0, 0, tag]
+}
+
+test "dx query decodes all 44 calibration rows including masks, clipping and topology changes" {
+    let frames = floki_gpu.vk_probe.query_calibration()
+    assert frames.len() == 4
+    let hits: u64 = 0
+    provide { std.Unsafe } {
+        let arena = std.arena.SlabArena.new()
+        defer std.arena.SlabArena.free(move arena)
+        let base = arena.alloc_bytes(352, 16)
+        let rows = std.ffi.MutPtr.from_raw<[u32; 8]>(base)
+        for i in 0..4 {
+            let frame = frames[i]
+            assert frame.rays.len() == 11
+            let expected = floki_gpu.vk_probe.query_reference(frame)?
+            for ray in 0..11 { rows.write_at(ray, dx_calibration_row(i, ray)) }
+            let actual = dx_query_decode(base, frame.rays.view_of(), expected.view_of())?
+            assert actual == expected
+            for hit in actual { if hit.hit { hits += 1 } }
+            // An all-miss dispatch with correct per-lane stamps still fails.
+            for ray in 0..11 { rows.write_at(ray, [0, 0, 0, 0, 0, 0, 0, ray.to_u32() + 1]) }
+            let missing = try dx_query_decode(base, frame.rays.view_of(), expected.view_of())
+            assert missing is .Err(.ReferenceMismatch { ray: 0 })
+        }
+    }
+    assert hits == 18
+}

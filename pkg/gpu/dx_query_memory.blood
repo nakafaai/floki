@@ -1,0 +1,122 @@
+namespace floki_gpu
+
+priv const DX_QUERY_AS_STATE: u32 = 0x400000
+priv const DX_QUERY_UAV: u32 = 8
+priv const DX_QUERY_GENERIC_READ: u32 = 0xac3
+priv const DX_QUERY_COPY_DEST: u32 = 0x400
+priv const DX_QUERY_COPY_SOURCE: u32 = 0x800
+priv const DX_QUERY_PLACEMENT: u64 = 65536
+
+// A 4 GiB per-buffer ceiling bounds driver-provided sizes independently of
+// the usually much smaller host budget. Neither alignment nor sums can wrap.
+priv fn dx_query_aligned(step: DxQueryStep, bytes: u64, alignment: u64) -> u64 fails { DxQueryFault } {
+    if bytes == 0 || bytes > 4294967296 { fail .InvalidSize { step, bytes } }
+    (bytes + alignment - 1) / alignment * alignment
+}
+
+@derive(Copy)
+priv struct DxQueryAllocation {
+    blas: u64
+    tlas: u64
+    scratch: u64
+    total: u64
+}
+
+priv fn dx_query_io_bytes(layout: DxQueryLayout) -> u64 fails { DxQueryFault } {
+    let upload = dx_query_aligned(.Upload, layout.upload, DX_QUERY_PLACEMENT)?
+    let output = dx_query_aligned(.Hits, layout.output, DX_QUERY_PLACEMENT)?
+    upload + 2 * output
+}
+
+priv fn dx_query_minimum(layout: DxQueryLayout, budget: Budget) fails { DxQueryFault } {
+    // Both AS results and scratch require at least one placement each, even
+    // before prebuild sizes are available. Reject impossible budgets offline.
+    let requested = dx_query_io_bytes(layout)? + 3 * DX_QUERY_PLACEMENT
+    if !budget.admits(requested) { fail .Budget { requested } }
+}
+
+priv fn dx_query_allocation(
+    layout: DxQueryLayout, budget: Budget, bottom: DxQuerySizes, top: DxQuerySizes,
+) -> DxQueryAllocation fails { DxQueryFault } {
+    let blas = dx_query_aligned(.Blas, bottom.result, 256)?
+    let tlas = dx_query_aligned(.Tlas, top.result, 256)?
+    let a = dx_query_aligned(.Scratch, bottom.scratch, 256)?
+    let b = dx_query_aligned(.Scratch, top.scratch, 256)?
+    let scratch = std.num.max(a, b)
+    let total = dx_query_io_bytes(layout)? + dx_query_aligned(.Blas, blas, DX_QUERY_PLACEMENT)? +
+        dx_query_aligned(.Tlas, tlas, DX_QUERY_PLACEMENT)? + dx_query_aligned(.Scratch, scratch, DX_QUERY_PLACEMENT)?
+    if !budget.admits(total) { fail .Budget { requested: total } }
+    DxQueryAllocation { blas, tlas, scratch, total }
+}
+
+@derive(Copy)
+priv struct DxQueryBuffer {
+    object: DxQueryObject
+    gpu: u64
+    bytes: u64
+}
+
+priv fn dx_query_buffer(
+    mut owner: DxQueryOwner, device: DxQueryObject, step: DxQueryStep, bytes: u64,
+) -> DxQueryBuffer needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let (heap, flags, state): (u32, u32, u32) = match step {
+        .Upload => (2, 0, DX_QUERY_GENERIC_READ),
+        .Readback => (3, 0, DX_QUERY_COPY_DEST),
+        .Blas | .Tlas => (1, 4, DX_QUERY_AS_STATE),
+        .Scratch | .Hits => (1, 4, DX_QUERY_UAV),
+        _ => fail .InvalidObject { step },
+    }
+    let desc = DxQueryBufferDesc { width: bytes, flags }
+    let raw: u64 = 0
+    let hr = DxQueryCalls.buffer(
+        dx_query_slot(device, 27)?, device.address, DxQueryHeap { kind: heap }, 0, desc, state, 0,
+        dx_query_resource_iid(), mut raw,
+    )
+    let object = dx_query_adopt(mut owner, step, hr, raw)?
+    let gpu = DxQueryCalls.gpu_address(dx_query_slot(object, 11)?, object.address)
+    if gpu == 0 || gpu % 256 != 0 || gpu > std.u64.MAX - bytes { fail .InvalidAddress { step } }
+    DxQueryBuffer { object, gpu, bytes }
+}
+
+priv fn dx_query_disjoint(buffers: [DxQueryBuffer]) fails { DxQueryFault } {
+    for i in 0..buffers.len {
+        let b = buffers[i]
+        for j in 0..i {
+            let a = buffers[j]
+            if a.gpu < b.gpu + b.bytes && b.gpu < a.gpu + a.bytes {
+                fail .InvalidAddress { step: b.object.step }
+            }
+        }
+    }
+}
+
+priv fn dx_query_upload(
+    buffer: DxQueryBuffer, layout: DxQueryLayout, frame: floki_gpu.vk_probe.QueryFrame, blas: u64,
+) needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if buffer.bytes != layout.upload { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut data))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    if data == 0 || data % 8 != 0 || data > std.u64.MAX - layout.upload { fail .InvalidAddress { step: .MapUpload } }
+    dx_query_pack(data, layout, frame, blas)
+    written.end = layout.upload
+}
+
+priv fn dx_query_readback(
+    buffer: DxQueryBuffer, rays: [floki_gpu.vk_probe.QueryRay], expected: [floki_gpu.vk_probe.QueryHit],
+) -> Vec<floki_gpu.vk_probe.QueryHit> needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if buffer.bytes != expected.len * QUERY_HIT_ROWS * SHADER_ROW_BYTES {
+        fail .InvalidSize { step: .Readback, bytes: buffer.bytes }
+    }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    let range = DxQueryRange { end: buffer.bytes }
+    dx_query_hr(.MapReadback, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, range, mut data))?
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, DxQueryRange {})
+    if data == 0 || data % 4 != 0 || data > std.u64.MAX - buffer.bytes { fail .InvalidAddress { step: .MapReadback } }
+    dx_query_decode(data, rays, expected)?
+}

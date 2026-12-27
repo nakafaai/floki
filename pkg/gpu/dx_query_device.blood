@@ -1,0 +1,156 @@
+namespace floki_gpu
+
+// These are borrowed views into one submission. Only the owner holds the
+// corresponding Release obligations, including on an early return.
+@derive(Copy)
+priv struct DxQueryObject {
+    step: DxQueryStep
+    address: u64
+    table: std.ffi.Ptr<u64>
+}
+
+priv struct DxQueryRelease {
+    address: u64
+    release: std.ffi.CFn<fn(u64) -> u32>
+}
+
+priv struct DxQueryOwner {
+    refs: Vec<DxQueryRelease> = []
+    pending: bool = false
+}
+
+priv fn dx_query_adopt(
+    mut owner: DxQueryOwner, step: DxQueryStep, hr: i32, raw: u64,
+) -> DxQueryObject needs { std.Unsafe } fails { DxQueryFault } {
+    dx_query_hr(step, hr)?
+    // Reuse the probe's checked IUnknown prefix. Report the exact producing
+    // query call even when the probe has no step for the child interface.
+    let .Ok(object) = try dx_own(.CreateDevice, raw) else { fail .InvalidObject { step } }
+    let DxComRef { address, table, release, origin: _ } = move object
+    owner.refs.push(DxQueryRelease { address, release })
+    DxQueryObject { step, address, table }
+}
+
+priv fn dx_query_retire(move owner: DxQueryOwner) needs { DxComCalls } {
+    // A submitted list does not own its resources. If neither completion nor
+    // removal is confirmed, the isolated diagnostic process must exit.
+    if owner.pending { return }
+    while !owner.refs.is_empty() {
+        let .Ok(item) = try owner.refs.pop() else { return }
+        let _ = DxComCalls.ref_count(item.release.raw(), item.address)
+    }
+}
+
+priv fn dx_query_slot(
+    object: DxQueryObject, slot: u32,
+) -> u64 needs { std.Unsafe } fails { DxQueryFault } {
+    let address = object.table.read_at(slot.to_u64())
+    if address == 0 { fail .MissingSlot { step: object.step, slot } }
+    address
+}
+
+priv fn dx_query_device(
+    mut owner: DxQueryOwner, factory: DxQueryObject, create: u64, index: u32,
+) -> (DxQueryObject, DxQueryAdapter) needs { std.Unsafe, DxComCalls, DxQueryCalls } fails { DxQueryFault } {
+    let raw_adapter: u64 = 0
+    let adapter_hr = DxComCalls.adapter(dx_query_slot(factory, 12)?, factory.address, index, mut raw_adapter)
+    if adapter_hr == DX_NOT_FOUND { fail .AdapterNotFound { index } }
+    let adapter = dx_query_adopt(mut owner, .Adapter, adapter_hr, raw_adapter)?
+    let desc = DxAdapterDesc {}
+    dx_query_hr(.Description, DxComCalls.describe(dx_query_slot(adapter, 10)?, adapter.address, mut desc))?
+    if (desc.flags & DX_SOFTWARE) != 0 { fail .SoftwareAdapter }
+    let raw_device: u64 = 0
+    let device_hr = DxComCalls.device(
+        create, adapter.address, DX_LEVEL_12_0, dx_query_device_iid(), mut raw_device,
+    )
+    let device = dx_query_adopt(mut owner, .Device, device_hr, raw_device)?
+    let feature = dx_query_slot(device, 13)?
+    let options = DxOptions5 {}
+    dx_query_hr(.Tier, DxComCalls.feature(feature, device.address, DX_OPTIONS5, mut options, 12))?
+    dx_query_tier(options.raytracing_tier)?
+    let model: u32 = 0x66
+    dx_query_hr(.ShaderModel, DxQueryCalls.model(feature, device.address, 7, mut model, 4))?
+    dx_query_model(model)?
+    (device, DxQueryAdapter {
+        index, vendor_id: desc.vendor, device_id: desc.device, luid_low: desc.luid_low, luid_high: desc.luid_high,
+        tier: options.raytracing_tier, shader_model: model,
+    })
+}
+
+// Keep CPU-side pointees alive across the synchronous serializer and PSO
+// creation calls. A root SRV can bind the TLAS GPU VA directly.
+priv fn dx_query_serialize(
+    mut owner: DxQueryOwner, serialize: u64,
+) -> DxQueryObject needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let parameters = arena.alloc_bytes(std.mem.size_of<[DxQueryParameter; 3]>(), 8)
+    let records = std.ffi.MutPtr.from_raw<DxQueryParameter>(parameters)
+    for i in 0..3 {
+        records.write_at(i, DxQueryParameter { kind: if i == 2 { 4 } else { 3 }, shader_register: i.to_u32() })
+    }
+    let raw_blob: u64 = 0
+    let hr = DxQueryCalls.serialize(serialize, DxQueryRoot { parameters }, 1, mut raw_blob, 0)
+    dx_query_adopt(mut owner, .Serialize, hr, raw_blob)?
+}
+
+priv fn dx_query_signature(
+    mut owner: DxQueryOwner, device: DxQueryObject, blob: DxQueryObject,
+) -> DxQueryObject needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let data = DxQueryCalls.blob_data(dx_query_slot(blob, 3)?, blob.address)
+    let length = DxQueryCalls.blob_size(dx_query_slot(blob, 4)?, blob.address)
+    if data == 0 { fail .InvalidAddress { step: .Serialize } }
+    if length == 0 || length > 1048576 { fail .InvalidSize { step: .Serialize, bytes: length } }
+    let raw: u64 = 0
+    let created = DxQueryCalls.create_root(
+        dx_query_slot(device, 16)?, device.address, 0, data, length, dx_query_root_iid(), mut raw,
+    )
+    dx_query_adopt(mut owner, .Signature, created, raw)?
+}
+
+priv fn dx_query_pipeline(
+    mut owner: DxQueryOwner, device: DxQueryObject, signature: DxQueryObject, module: [u8],
+) -> DxQueryObject needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let bytecode = arena.alloc_bytes(module.len, 16)
+    let copy = std.ffi.MutPtr.from_raw<u8>(bytecode)
+    for i in 0..module.len { copy.write_at(i, module[i]) }
+    let desc = DxQueryPipeline { signature: signature.address, bytecode, length: module.len }
+    let raw: u64 = 0
+    let hr = DxQueryCalls.pipeline(dx_query_slot(device, 11)?, device.address, desc, dx_query_pipeline_iid(), mut raw)
+    dx_query_adopt(mut owner, .Pipeline, hr, raw)?
+}
+
+priv struct DxQuerySubmission {
+    queue: DxQueryObject
+    commands: DxQueryObject
+    fence: DxQueryObject
+}
+
+priv fn dx_query_submission(
+    mut owner: DxQueryOwner, device: DxQueryObject, pipeline: DxQueryObject,
+) -> DxQuerySubmission needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let raw_queue: u64 = 0
+    let queue_hr = DxQueryCalls.queue(
+        dx_query_slot(device, 8)?, device.address, DxQueryQueueDesc {}, dx_query_queue_iid(), mut raw_queue,
+    )
+    let queue = dx_query_adopt(mut owner, .Queue, queue_hr, raw_queue)?
+    let raw_allocator: u64 = 0
+    let allocator_hr = DxQueryCalls.allocator(
+        dx_query_slot(device, 9)?, device.address, 0, dx_query_allocator_iid(), mut raw_allocator,
+    )
+    let allocator = dx_query_adopt(mut owner, .Allocator, allocator_hr, raw_allocator)?
+    let raw_list: u64 = 0
+    let list_hr = DxQueryCalls.commands(
+        dx_query_slot(device, 12)?, device.address, 0, 0, allocator.address, pipeline.address,
+        dx_query_commands_iid(), mut raw_list,
+    )
+    let commands = dx_query_adopt(mut owner, .Commands, list_hr, raw_list)?
+    let raw_fence: u64 = 0
+    let fence_hr = DxQueryCalls.fence(
+        dx_query_slot(device, 36)?, device.address, 0, 0, dx_query_fence_iid(), mut raw_fence,
+    )
+    let fence = dx_query_adopt(mut owner, .Fence, fence_hr, raw_fence)?
+    DxQuerySubmission { queue, commands, fence }
+}
