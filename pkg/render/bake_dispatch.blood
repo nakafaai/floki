@@ -1,0 +1,137 @@
+namespace floki_render
+
+/// Owned, single-use submission. Binding zero is a uint4. Bindings
+/// one to three are tightly packed float4 records. Binding four receives
+/// one little-endian uint4 per base texel, including empty atlas space.
+pub struct BakeDispatch {
+    priv header: Vec<u8>
+    priv receivers: Vec<u8>
+    priv facets: Vec<u8>
+    priv hemisphere: Vec<u8>
+    priv samples: Vec<BakeMix>
+    priv identities: Vec<SceneIdentityV2>
+    priv raster: BakeRaster
+    priv rays: u32
+}
+
+pub fn BakeDispatch.buffer(job: BakeDispatch, binding: u32) -> [u8] fails { floki_core.FlokiError } {
+    match binding {
+        0 => job.header.view_of(),
+        1 => job.receivers.view_of(),
+        2 => job.facets.view_of(),
+        3 => job.hemisphere.view_of(),
+        _ => fail .OutOfRange,
+    }
+}
+
+pub fn BakeDispatch.groups(job: BakeDispatch) -> u64 { (job.samples.len() + 63) / 64 }
+
+pub fn BakeDispatch.output_bytes(job: BakeDispatch) -> u64 { job.samples.len() * 16 }
+
+priv fn bake_row(mut data: Vec<u8>, v: floki_math.Vec3, w: f64) fails { floki_core.FlokiError } {
+    for x in [v.x, v.y, v.z, w] {
+        if !std.f32.is_finite(x.to_f32()) { fail .Invalid { field: "bake.float" } }
+        data.push_u32_le(bake_bits(x))
+    }
+}
+
+priv fn bake_receiver(mut data: Vec<u8>, center: floki_math.Vec3, cage: BakeCage, slot: u32,
+    high: PbrFrame, low: PbrFrame, surface: BakeSurfaceSample) fails { floki_core.FlokiError } {
+    bake_row(mut data, center, slot.to_f64())?
+    bake_row(mut data, high.tangent, cage.bias_m)?
+    bake_row(mut data, high.bitangent, cage.ao_radius_m)?
+    bake_row(mut data, high.normal, 0.0)?
+    bake_row(mut data, surface.normal, surface.roughness)?
+    bake_row(mut data, low.tangent, surface.metallic)?
+    bake_row(mut data, low.bitangent, 0.0)?
+    bake_row(mut data, low.normal, 0.0)?
+}
+
+/// The CPU owns the chart audit, signed cage hit and material lookup.
+/// Only the shader dispatch integrates ambient occlusion on this path.
+pub fn BakeCell.dispatch(cell: BakeCell, library: BakeLibrary) -> BakeDispatch fails { floki_core.FlokiError } {
+    bake_validate_cell(cell)?
+    bake_materials(cell, library)?
+    let cage = cell.cage
+    if !(cage.bias_m.to_f32() > 0.0 && cage.ao_radius_m.to_f32() > cage.bias_m.to_f32()) {
+        fail .Invalid { field: "bake.float_range" }
+    }
+    let projection = bake_project(cell, false)?
+    complete_projection(projection)?
+    let charts = bake_charts(cell.low)
+    let count = projection.samples.len()
+    let rays = cage.ao_samples.to_u64()
+    let receivers = Vec.with_capacity<u8>(128 * count)
+    let samples = Vec.with_capacity<BakeMix>(count)
+    let cursor: u64 = 0
+    for q in projection.samples {
+        if q.low_slot == 0 {
+            for j in 0..32 { receivers.push_u32_le(0) }
+            samples.push(BakeMix {})
+            continue
+        }
+        let base = q.low_slot.to_u64() - 1
+        let surface = bake_surface_sample(cell, library, q)?
+        let low = bake_frame(bake_basis(cell.low.facets[base])?)?
+        let high = PbrFrame.from_normal(cell.high.facets[q.high_slot.to_u64() - 1].normal)?
+        samples.push(bake_mix(low, surface, q, charts[base])?)
+        bake_receiver(mut receivers, projection.centers[cursor], cage, q.high_slot, high, low, surface)?
+        cursor += 1
+    }
+    let facets = Vec.new<u8>()
+    for i in 0..cell.high.facets.len() {
+        let t: view SceneFacet = cell.high.facets[i]
+        if !scene_visible(t, cell.high, cage.occluder_mask) { continue }
+        for k in 0..3 {
+            bake_row(mut facets, t.vertices[k].position, if k == 0 { (i + 1).to_f64() } else { 0.0 })?
+        }
+    }
+    let blockers = facets.len() / 48
+    // Empty views still bind one inert record. The loop bound remains zero.
+    if blockers == 0 { bake_row(mut facets, PBR_BLACK, 0.0)? }
+    let hemisphere = Vec.with_capacity<u8>(16 * rays)
+    for i in 0..rays { bake_row(mut hemisphere, bake_direction(i, rays), 0.0)? }
+    let header = Vec.with_capacity<u8>(16)
+    header.push_u32_le(count.to_u32())
+    header.push_u32_le(blockers.to_u32())
+    header.push_u32_le(cage.ao_samples)
+    header.push_u32_le(if cell.raster.normal_y_down { 1 } else { 0 })
+    BakeDispatch {
+        header, receivers, facets, hemisphere, samples, identities: bake_identities(cell.high),
+        raster: cell.raster, rays: cage.ao_samples,
+    }
+}
+
+// The shader must return the correct source identity and quantized
+// normals and channels, as well as a coherent count of blocked rays.
+// Geometric agreement of that count needs an independent CPU comparison.
+priv fn bake_accept(mut sample: BakeMix, raw: [u8], rays: u32, down: bool)
+    fails { floki_core.FlokiError } {
+    if sample.slot == 0 {
+        for b in raw { if b != 0 { fail .Invalid { field: "bake.empty" } } }
+        return
+    }
+    let slot = std.bytes.load_u32_le(raw, 8)
+    let blocked = std.bytes.load_u32_le(raw, 12)
+    if slot != sample.slot || blocked > rays { fail .Invalid { field: "bake.slot" } }
+    let ao = (rays - blocked).to_f64() / rays.to_f64()
+    let n = sample.normal.normalized()?
+    let g = byte(0.5 * (n.y + 1.0))
+    let green = if down { 255 - g } else { g }
+    if raw[0] != byte(0.5 * (n.x + 1.0)) || raw[1] != green ||
+        raw[2] != byte(0.5 * (n.z + 1.0)) || raw[3] != 255 || raw[4] != byte(ao) ||
+        raw[5] != byte(sample.roughness) || raw[6] != byte(sample.metallic) || raw[7] != 255 {
+        fail .Invalid { field: "bake.channels" }
+    }
+    sample.ao = ao
+}
+
+/// Keep the pre-quantization normal for filtering. Build each mip from
+/// the surface samples before expanding its border.
+pub fn BakeDispatch.finish(move job: BakeDispatch, readback: [u8]) -> BakeMaps fails { floki_core.FlokiError } {
+    if readback.len != job.output_bytes() { fail .Invalid { field: "bake.readback" } }
+    for i in 0..job.samples.len() {
+        bake_accept(mut job.samples[i], readback[i * 16..i * 16 + 16], job.rays, job.raster.normal_y_down)?
+    }
+    bake_levels(job.raster, move job.identities, move job.samples)?
+}

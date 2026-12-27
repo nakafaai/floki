@@ -91,6 +91,14 @@ Use one [BakeCell](bake.blood) per independently rebuilt part. Supply one low-re
 3. Build a [BakeLibrary](bake_material.blood) with one finish per required material and the tiles it references. [cell.maps(library)](bake_mips.blood) projects and shades the complete cell. It rejects incomplete coverage of the receiver and padding that would join disconnected charts. A missing thickness exit is recorded separately from a cage miss.
 4. Save `maps.pack()?` or consume individual levels. [Texture tests](bake_material_tests.blood) cover straight sRGB RGBA8, linear tangent normals, mirrored charts and periodic tiles. Set `normal_y_down` for the opposite green convention. `maps.levels[0].orm()?` packs occlusion, roughness, metallic and 255 in that order. Resolve a nonzero source slot with `maps.identify(slot)?`.
 
+### Prepare a compute dispatch
+
+Use `let job = cell.dispatch(library)?` with the same inputs as the [CPU cell bake](#bake-an-asset-cell). The host resolves the signed cage hit, material tile and thickness. It skips CPU occlusion. Bind `job.buffer(i)?` for indices zero through three as described in the [kernel layout](../gpu/README.md#bake-normals-and-occlusion-offline). Allocate `job.output_bytes()` for binding four and dispatch `job.groups()` workgroups in X, one in Y and Z.
+
+After the host confirms completion, call `job.finish(readback)?` once. The [decoder](bake_dispatch.blood) checks the source slot, empty space, normal orientation, channel quantization and blocked-ray count. It uses that count for linear occlusion. The host retains the continuous tangent normals for mip filtering before padding. A consistent count can still be geometrically wrong. Compare against `cell.maps(library)?` for device qualification.
+
+The [CPU tests](bake_dispatch_tests.blood) use synthetic readback, including a partial occluder, empty regions and altered rows. The [occlusion tests](bake_projection_tests.blood) place a plane at half the radius. A cosine-weighted ray hits that plane when its squared disk radius is at most 0.75. This checks every supported sample count, including endpoint ties. Compilation and row checks do not prove execution on a graphics device. A caller supplies the device submission and synchronization.
+
 ### Stream mesh levels
 
 For a prepared cell, [build bounded meshlets](bake_mesh.blood) and request the baseline plus two reductions. Use `page(level, index)?` to store each page. The following example assumes a fully resident local bake.

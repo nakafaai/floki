@@ -134,6 +134,7 @@ Producers call `record_readback` with the actual render request and RGBA8 buffer
 | `projection`, `diffuse` | `flokiCompute` | 8 × 8 × 1 | 176, 96 |
 | `flip-scatter`, `flip-product`, `flip-correct`, `flip-gather` | `flokiFlip` | 64 × 1 × 1 | 64 |
 | `pyro-reaction`, `pyro-buoyancy`, `pyro-pressure` | `flokiPyro` | 64 × 1 × 1 | 16 |
+| `bake` | `flokiBake` | 64 × 1 × 1 | 16 |
 
 ```powershell
 $plan = floki shader-plan diffuse spirv | ConvertFrom-Json
@@ -148,7 +149,7 @@ if ($LASTEXITCODE -ne 0) { throw "Shader audit failed" }
 
 To build another program, change the name in both commands. For the [liquid kernels](../../docs/fluid.md), `flip-product` applies the pressure matrix to a vector. The [gas kernels](../../docs/volumes.md) use the default `PyroConfig`. Use the library generator directly for other material values.
 
-Generate each target in a fresh directory. Use a trusted compiler, retain its version and validate DXIL with `dxv` before use. `msl` produces source for the Apple compiler. The [GPU guide](../gpu/README.md) describes the layouts and limits. Projection computes the clip coordinates of a displaced point using two float4 inputs and two matrices. Diffuse reads a linear RGBA buffer and preserves alpha.
+Generate each target in a fresh directory. Use a trusted compiler, retain its version and validate DXIL with `dxv` before use. `msl` produces source for the Apple compiler. The [GPU guide](../gpu/README.md) describes the layouts and limits. Projection computes the clip coordinates of a displaced point using two float4 inputs and two matrices. Diffuse reads a linear RGBA buffer and preserves alpha. The [asset kernel](../gpu/README.md#bake-normals-and-occlusion-offline) projects signed normals and traces ambient occlusion rays. Build its buffers from a [prepared cell](../render/README.md#prepare-a-compute-dispatch).
 
 `shader-audit` checks the exact source, reflection and artifact envelope against the requested program and target. It returns BLAKE3 digests and the output byte count. Preserve all three files together with the compiler and validator records. A successful audit does not establish device execution or authenticate a compiler invocation.
 

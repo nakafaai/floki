@@ -26,6 +26,20 @@ Use the [CLI build plans](../cli/README.md#prepare-and-audit-an-offline-compute-
 
 Use a new directory per compilation. Two distinct programs can share an interface. The receipt identifies the supplied bytes and cannot prove that a given compiler produced them together. Keep the toolchain version and independent validator results. DXIL needs DXV, and generated Metal source still needs an Apple build. No device is opened.
 
+## Bake normals and occlusion offline
+
+Use the [texture kernel](bake_slang.blood) with `floki shader-plan bake TARGET`. The [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) accepts `spirv`, `dxil` and `msl`. Its [layout checker](kernel_layout.blood) requires the same constant record, row types, register numbers, access modes and 64 by 1 by 1 group in each target's reflection. The three targets share a single source. Always run DXV on DXIL. Metal source needs an Apple compiler and a device check.
+
+| Binding | Type | Interpretation |
+| --- | --- | --- |
+| 0 | Constant `uint4` | Texel count, blocker count, ray count, invert green |
+| 1 | Eight `float4` rows per texel | World hit and source slot, occlusion tangent with bias, bitangent with radius, geometric normal, resolved normal with roughness, receiver tangent with metalness, signed bitangent and receiver normal |
+| 2 | Three `float4` rows per blocker | World vertices in metres, first W stores the source slot |
+| 3 | One `float4` per ray | Cosine-weighted unit hemisphere direction in local coordinates |
+| 4 | Writable `uint4` per texel | Packed RGBA8 tangent normal and ORM, source slot and blocked ray count |
+
+Slots are exact positive integers in binary32. Zero denotes unused space. The [host packet](../render/bake_dispatch.blood) enforces the cell limits, prefilters blockers by coverage and mask, and supplies a dummy row for an empty blocker view while keeping its count zero. The kernel writes zero to unoccupied texels. Its signed subarea test assigns a shared edge to one triangle. Plane depth uses the supplied unit sample, with both bias and radius included. Rounding near edges and channel thresholds still needs explicit comparison with the CPU plate.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
