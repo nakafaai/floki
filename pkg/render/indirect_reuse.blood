@@ -1,0 +1,174 @@
+namespace floki_render.transport
+
+/// The proposal is uniform on the primary random-number domain. Replay
+/// maps the same numbers through the receiving BSDFs and fresh visibility.
+/// No cached color or source-to-receiver solid-angle Jacobian is needed.
+@derive(Copy, Eq)
+pub struct IndirectWeights {
+    pub count: u64 = 0
+    pub weight_sum: f64 = 0.0
+    pub selected_seed: u64 = 0
+    pub target: f64 = 0.0
+    pub proposal: f64 = 1.0
+}
+
+@derive(Copy, Eq)
+pub enum IndirectReset {
+    Disabled, Duplicate, Cut, View, Context, Time, SelfSample, Catalog, SurfaceChanged,
+    Medium, Normal, Depth, Position, Visibility,
+}
+
+@derive(Eq)
+pub struct Indirect {
+    priv frame: Frame
+    priv seed: u64
+    priv pixel: u64
+    priv receiver: Vertex
+    priv catalog: u64
+    priv visibility: u64
+    priv gas: u64
+    priv water: u64
+    priv inside: Interfaces
+    priv emission: bool
+    priv bounces: u64
+    priv roulette_start: u64
+    priv weights: IndirectWeights
+}
+
+pub fn Indirect.weights(h: Indirect) -> IndirectWeights { h.weights }
+
+priv fn stamp(mut hash: floki_core.Seed, key: u64) {
+    hash.state ^= key
+    hash.state = hash.next()
+}
+
+priv fn stamp_point(mut hash: floki_core.Seed, p: floki_math.Vec3) {
+    stamp(mut hash, p.x.to_bits())
+    stamp(mut hash, p.y.to_bits())
+    stamp(mut hash, p.z.to_bits())
+}
+
+// A conservative visibility invalidation for the CPU reference. Crucially,
+// it is independent of which path the donor selected. Rejecting only the
+// selected occluded samples would bias the represented population.
+priv fn visibility_key(world: World) -> u64 {
+    let hash = floki_core.Seed { state: world.geometry.len() }
+    for p in world.geometry {
+        stamp(mut hash, p.surface.id)
+        stamp(mut hash, p.surface.material)
+        stamp(mut hash, p.surface.medium)
+        match p.shape {
+            .Triangle { a, b, c } => {
+                stamp(mut hash, 3)
+                stamp_point(mut hash, a)
+                stamp_point(mut hash, b)
+                stamp_point(mut hash, c)
+            },
+            .Sphere { center, radius } => {
+                stamp(mut hash, 1)
+                stamp_point(mut hash, center)
+                stamp(mut hash, radius.to_bits())
+            },
+        }
+    }
+    for lamp in world.lamps {
+        if lamp.shape is .Disk { normal, radius } {
+            stamp_point(mut hash, lamp.center)
+            stamp_point(mut hash, normal)
+            stamp(mut hash, radius.to_bits())
+        }
+    }
+    hash.state
+}
+
+priv fn reject(old: Indirect, current: Indirect, options: Shading) -> Option<IndirectReset> {
+    if options.history_limit == 0 { return .Some(.Disabled) }
+    if old.frame.cut != current.frame.cut { return .Some(.Cut) }
+    if old.frame.view != current.frame.view { return .Some(.View) }
+    if old.frame.context != current.frame.context || old.frame.epoch != current.frame.epoch || old.seed != current.seed ||
+        old.emission != current.emission || old.bounces != current.bounces ||
+        old.roulette_start != current.roulette_start { return .Some(.Context) }
+    if current.frame.index < old.frame.index || current.frame.index - old.frame.index > 1 { return .Some(.Time) }
+    if current.frame.index == old.frame.index && current.pixel == old.pixel { return .Some(.SelfSample) }
+    if old.catalog != current.catalog { return .Some(.Catalog) }
+    let a: view Vertex = old.receiver
+    let b: view Vertex = current.receiver
+    if a.surface.medium != b.surface.medium || old.gas != current.gas || old.water != current.water ||
+        old.inside != current.inside { return .Some(.Medium) }
+    if a.surface != b.surface { return .Some(.SurfaceChanged) }
+    if a.normal.dot(b.normal) < options.min_normal_cosine { return .Some(.Normal) }
+    if std.f64.abs(a.depth - b.depth) > b.depth * options.max_relative_depth { return .Some(.Depth) }
+    if a.position.sub(b.position).length() > options.max_distance_m { return .Some(.Position) }
+    if old.visibility != current.visibility { return .Some(.Visibility) }
+    .None
+}
+
+priv fn repeated(history: [Indirect], i: u64) -> bool {
+    for j in 0..i {
+        if history[j] == history[i] { return true }
+    }
+    false
+}
+
+priv fn include_path(mut weights: IndirectWeights, seed: u64, value: floki_math.Vec3, mass: f64,
+    count: u64, mut rng: floki_core.Seed) -> () fails { floki_core.FlokiError } {
+    // A unit baseline retains support for paths that were black at source.
+    let target_value = 1.0 + value.dot(floki_math.vec3(0.2126, 0.7152, 0.0722))
+    let weight = target_value * mass
+    let sum = weights.weight_sum + weight
+    if !(weight > 0.0 && std.f64.is_finite(sum)) { fail .OutOfRange }
+    if rng.unit() < weight / sum {
+        weights.selected_seed = seed
+        weights.target = target_value
+    }
+    weights.count += count
+    weights.weight_sum = sum
+}
+
+// Average the known contributions before selection, reserving one weighted
+// representative for the next receiver. The donor's old target cancels
+// against its selection probability. Cap population and weight together.
+priv fn resample_paths(world: World, materials: [Material], medium: Medium, query: Request,
+    options: Shading, donors: [Indirect], media: Interfaces, ray: floki_math.Ray, hit: Hit,
+    through: floki_math.Vec3, mut rng: floki_core.Seed, mut result: CameraLight)
+    -> () fails { floki_core.FlokiError } {
+    let .Face(index) = hit.contact else { return }
+    let record = Indirect {
+        frame: options.frame, seed: options.seed, pixel: query.pixel,
+        receiver: surface_point(world.geometry[index], ray, hit),
+        catalog: world.catalog, visibility: if options.history_limit > 0 { visibility_key(world) } else { 0 },
+        gas: medium.gas_id, water: medium.water.id, inside: media.clone(), emission: options.emission,
+        bounces: options.bounces, roulette_start: options.roulette_start, weights: IndirectWeights {},
+    }
+    let choose = floki_core.Seed { state: rng.next() }
+    let direct = ZERO
+    let indirect = ZERO
+    for i in 0..options.candidates {
+        let seed = rng.next()
+        let c = continuation(world, materials, medium, options, media, ray, hit, seed)?
+        result.fresh_indirect.record(multiply(through, c.indirect))?
+        direct = radiance(direct.lerp(c.direct, 1.0 / (i + 1).to_f64()))?
+        indirect = radiance(indirect.add(c.indirect))?
+        include_path(mut record.weights, seed, c.indirect, 1.0, 1, mut choose)?
+    }
+    for i in 0..donors.len {
+        let old: view Indirect = donors[i]
+        let reason: Option<IndirectReset> = if repeated(donors, i) { .Some(.Duplicate) } else {
+            reject(old, record, options)
+        }
+        if reason.is_some() {
+            if result.reset.is_none() { result.reset = reason }
+            continue
+        }
+        let w = old.weights
+        let n = std.num.min(options.history_limit, w.count)
+        let mass = w.weight_sum / w.count.to_f64() / w.target * n.to_f64()
+        let c = continuation(world, materials, medium, options, media, ray, hit, w.selected_seed)?
+        indirect = radiance(indirect.add(c.indirect.scale(mass)))?
+        include_path(mut record.weights, w.selected_seed, c.indirect, mass, n, mut choose)?
+        result.reused += 1
+    }
+    result.direct = multiply(through, direct)
+    result.indirect = multiply(through, indirect.scale(1.0 / record.weights.count.to_f64()))
+    if options.history_limit > 0 { result.history = .Some(record) }
+}

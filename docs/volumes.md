@@ -99,6 +99,18 @@ The camera receives `beam.emission + beam.transmittance * background`. The cell 
 
 [`track(ray, metres, mode, seed, budget)`](../pkg/physics/pyro_tracking.blood) provides two seeded estimators using the same verified bounds. `.Ratio` multiplies null-event weights. `.Delta` reports the first accepted event in metres from the ray origin and returns a zero visibility weight on a hit. For independent rays, advance the seed with the returned `seed` or assign separate streams. The candidate budget ranges from 1 to 1,048,576. Exhaustion returns an error. Discard the failed sample and retry from its original seed with a sufficient budget.
 
+### Preserve the color of a flame
+
+Use [`gas.incandescent_volume(optics)?`](../pkg/physics/pyro_thermal.blood) for a greybody approximation. Then `volume.integrate_light(ray, metres)?` returns the scalar `energy` record plus `xyz` and a `thermal` flag. The scalar `integrate`, `sample` and `majorants` APIs retain their units and results. An ordinary `gas.volume` has `thermal == false` and zero XYZ. A non-emitting cell contributes no light, even when hot.
+
+The burn sets the bolometric source power. The [temperature of each cell](../pkg/physics/pyro.blood) sets the spectral shape. Weight each source before spatial filtering. Heating an unresolved mixture to the average temperature would change its spectrum. Extinction attenuates all three tristimulus channels along the same ray as total energy.
+
+- Compute the relative photopic Y response by integrating the normalized Planck spectrum from 360 to 830 nm in 5 nm steps. For wavelength `w`, absolute temperature `T` and [second radiation constant](https://physics.nist.gov/cuu/Constants/Table/allascii.txt) `c2` in matching units, use `q = c2 / (w * T)`. The normalized weight per unit wavelength is `15 * q^4 / (pi^4 * w * expm1(q))`. The [observer fit](https://jcgt.org/published/0002/02/01/) supplies relative Y. No luminous efficacy multiplier or extra heat source is applied.
+- Use the [Krystek locus](https://doi.org/10.1002/col.5080100109) for CIE 1960 chromaticity. Hold hue at the nearest endpoint outside 1,000 to 15,000 K. Y still follows the actual temperature. Gas-specific emission lines and wavelength-dependent absorption are outside this model.
+- The [reference tests](../pkg/physics/pyro_thermal_tests.blood) compare eight temperatures against independent 1 nm integrations using the [CIE 1931 two-degree observer](https://www.cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer) from the International Commission on Illumination, 2019. Check each chromaticity coordinate to 0.0004 and relative Y to 0.9 percent. Separate controls reverse the ray through hot and cool cells and compare interpolation against a sum of spectra.
+
+[Camera transport](indirect.md#smoke-fire-and-liquid) converts XYZ once to linear AP1. Add that color to the attenuated background. The scalar energy record is useful for accounting. Adding it to the same image would count the source twice.
+
 ## Prepare a compute pass
 
 Call [`gas.dispatch(atlas, sources, pass)`](../pkg/physics/pyro_dispatch.blood) before advancing the tick. It captures the selected phase without mutating gas, walls or time. Earlier phases run on the CPU to establish that input. Use `batch.validate(batch.fields)?` before upload, `batch.reference(batch.fields)?` for one packed CPU evaluation and `batch.program.slang()?` to produce the [Slang source](../pkg/physics/pyro_slang.blood) from [Blood instructions](../pkg/physics/pyro_kernels.blood).
@@ -131,7 +143,7 @@ The simulation uses binary64. The packed reference rounds each instruction to bi
 Run the following command at the workspace root after fetching the locked packages.
 
 ```sh
-blood --frozen test pkg/physics/pyro_tests.blood pkg/physics/pyro_transport_tests.blood pkg/physics/pyro_volume_tests.blood pkg/physics/pyro_dispatch_tests.blood pkg/physics/pyro_checkpoint_tests.blood --engine native
+blood --frozen test pkg/physics/pyro_tests.blood pkg/physics/pyro_transport_tests.blood pkg/physics/pyro_volume_tests.blood pkg/physics/pyro_thermal_tests.blood pkg/physics/pyro_dispatch_tests.blood pkg/physics/pyro_checkpoint_tests.blood --engine native
 ```
 
-The tests cover source shutoff, fuel exhaustion, hot and cold walls, weak heat transfer, failed-tick rollback, checkpoint replay, signed seams, ventilation, a dense two-puff reference, optical slabs, interpolation bounds, damaged majorants, seeded tracking, packed buffers and pressure convergence. Device execution and full renderer integration require separate checks.
+The tests cover source shutoff, fuel exhaustion, hot and cold walls, weak heat transfer, failed-tick rollback, checkpoint replay, signed seams, ventilation, a dense two-puff reference, optical slabs, interpolation bounds, damaged majorants, seeded tracking, packed buffers and pressure convergence. The CPU transport tests exercise emitted color and extinction alongside water. Device execution needs separate verification.

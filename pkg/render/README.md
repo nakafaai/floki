@@ -38,6 +38,8 @@ Run `blood --frozen test pkg/render/scene_v2_raster_tests.blood pkg/render/scene
 
 ## CPU materials and light transport
 
+For [camera transport](../../docs/indirect.md), call `floki_render.transport.shade_camera` on a standalone world or `shade_scene` on a bound lens. Inspect direct, indirect, emitted and volume light separately. The camera supports replayed indirect paths, colored fire and smoke, sloping liquid surfaces, hair, thin scattering layers and nested dielectric boundaries. Use [motion reprojection](indirect_motion.blood) with scene history. [Water tests](indirect_surface_tests.blood) check volume and optical thickness against the reconstructed surface.
+
 [Bind a scene](pbr_scene.blood) once per exposure and view. Supply one `PbrBinding` for every [scene material](scene_v2.blood), including hidden ones. The full 128-bit ID selects the physical material. The scene's RGB is radiance and can exceed one. The binding supplies reflectance, emission and thin-sheet transmission. Scene alpha and cutoff determine binary coverage. This path does not blend fractional coverage.
 
 In a Blood function that can fail with `floki_core.FlokiError`, use an admitted `scene`, a `lens`, a vector of `bindings` and world-space `lamps`. For the first pixel and sample, use the following calls.
