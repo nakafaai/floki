@@ -79,3 +79,27 @@ let variance = rows[0].variance()
 ```
 
 [Queue.render_scene](transport_image.blood) returns row-major scene-linear moments and uses no external history. A tile holds at most 65,536 pixels and 16,777,216 sample requests in total. For a custom sample pattern, call `bound.request_at(x, y, sample, offset)?` with both components in the half-open interval from 0 to 1, measured from the pixel's top left. The primary ray and clip interval must match that address.
+
+## Bake an asset cell
+
+Use one [BakeCell](bake.blood) per independently rebuilt part. Supply one low-resolution draw and a high-resolution scene in metres. Assign stable IDs before cooking. For this texture path supply straight, linear sRGB primaries for base color. Convert other color spaces at the boundary. The cell uses at most 262,144 texels per base image and at most 4,096 pixels on either axis.
+
+1. Inspect [UV interiors and density](bake_uv.blood). Authorize an intentional stack by face ID pair. [Atlas layout](bake_atlas.blood) leaves room for per-level padding. Reject forbidden intersections even when no texel center sees them.
+2. Use [cell.project()](bake_projection.blood) to diagnose signed front and back cage hits, missed rays, undersampled triangles, ambient occlusion and absent thickness exits. Surface and occluder masks are independent. Set the cage's bias and distances in metres.
+3. Build a [BakeLibrary](bake_material.blood) with one finish per required material and the tiles it references. [cell.maps(library)](bake_mips.blood) projects and shades the complete cell. It rejects incomplete coverage of the receiver and padding that would join disconnected charts. A missing thickness exit is recorded separately from a cage miss.
+4. Save `maps.pack()?` or consume individual levels. [Texture tests](bake_material_tests.blood) cover straight sRGB RGBA8, linear tangent normals, mirrored charts and periodic tiles. Set `normal_y_down` for the opposite green convention. `maps.levels[0].orm()?` packs occlusion, roughness, metallic and 255 in that order. Resolve a nonzero source slot with `maps.identify(slot)?`.
+
+### Stream mesh levels
+
+For a prepared cell, [build bounded meshlets](bake_mesh.blood) and request the baseline plus two reductions. Use `page(level, index)?` to store each page. The following example assumes a fully resident local bake.
+
+```blood
+let geometry = cell.geometry(floki_render.BakeMeshPlan { levels: 3 })?
+let receipts = geometry.receipts()?
+let levels = geometry.lods(receipts.view_of())?
+let shape = cell.collider(floki_render.BakeCollisionPlan { kind: .StaticMesh })?
+```
+
+For partial residency, pass only [receipts](bake_pages.blood) whose bytes passed `verify`. A level becomes selectable once all its pages are present. Duplicate and stale receipts fail. Feed the result to `PbrCamera.select_lod` using view-space bounds. The [page tests](bake_pages_tests.blood) exercise both travel directions and a missing page. The error budget limits edge collapse. A seam or locked boundary may prevent further simplification.
+
+A [static mesh collider](bake_collider.blood) may be open. The convex mode checks an authored closed, outward-oriented convex surface. It does not construct a hull around arbitrary concave input. Compare [intersection and support queries](bake_collider_tests.blood) with the source. Baking, packing, level selection and collision here run on the CPU. Device baking and runtime residency require separate verification.
