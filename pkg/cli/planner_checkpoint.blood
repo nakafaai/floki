@@ -1,0 +1,195 @@
+namespace floki_cli
+
+// FPLN, schema u32 LE, payload length u64 LE, canonical UTF-8 JSON, SHA-256
+// over header and payload. The digest detects damage. A trusted coordinator
+// supplies the expected immutable spec and generation floor on every restore.
+priv const PLANNER_SCHEMA: u32 = 1
+priv const PLANNER_HEADER: u64 = 16
+priv const PLANNER_SUM: u64 = 32
+
+priv fn planner_size_limit(shards: u64) -> u64 {
+    // At most one ticket, one accepted proof and one conflicting proof per
+    // slot. Allow 20 decimal digits for every u64 and 64 hex digits per hash.
+    512 + 3072 * shards
+}
+
+priv fn planner_seal(payload: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(PLANNER_HEADER + payload.len + PLANNER_SUM)
+    buf.push_str("FPLN")
+    buf.push_u32_le(PLANNER_SCHEMA)
+    buf.push_u64_le(payload.len)
+    buf.push_bytes(payload)
+    let digest = std.crypto.sha256(buf.view_of())
+    buf.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn Planner.checkpoint(plan: Planner) -> Vec<u8> {
+    planner_seal(std.json.encode(plan.state))
+}
+
+priv fn planner_parse(payload: [u8], shards: u64) -> PlannerState fails { PlannerError } {
+    // Bound the array before allocating slots. Even a small body could hold
+    // thousands of empty objects if it were decoded as a Vec directly.
+    let cursor = std.json.Cursor.new(payload)
+    let slots = cursor.field("slots") catch { _ => fail .CorruptCheckpoint }
+    let count: u64 = 0
+    while true {
+        let item = slots.next_elem() catch { _ => fail .CorruptCheckpoint }
+        if item.is_none() { break }
+        count += 1
+        if count > shards { fail .CorruptCheckpoint }
+    }
+    if count != shards { fail .CorruptCheckpoint }
+    let state = std.json.decode_bytes<PlannerState>(payload) catch { _ => fail .CorruptCheckpoint }
+    if state.slots.len() != shards || !std.bytes.eq(std.json.encode(state), payload) {
+        fail .CorruptCheckpoint
+    }
+    state
+}
+
+priv fn planner_check_slot(plan: Planner, index: u64, slot: PlannerSlot, t: PlannerLease)
+    fails { PlannerError } {
+    let limits = plan.spec.limits
+    if t.shard != plan.shard(index)? || t.plan_sha256 != plan.state.plan_sha256 ||
+        t.input_sha256 != planner_input(plan, index)? || t.worker == 0 || t.bytes == 0 ||
+        t.bytes > limits.max_bytes || t.attempt == 0 || t.attempt > limits.max_attempts ||
+        t.epoch < t.attempt || t.epoch > plan.generation() || t.expires_ns < limits.lease_ns {
+        fail .CorruptCheckpoint
+    }
+    let issued = t.expires_ns - limits.lease_ns
+    if issued < t.started_ns || issued > plan.state.now_ns { fail .CorruptCheckpoint }
+    // Even an immediate release must respect both dispatch spacing and
+    // retry backoff. Divide first to avoid overflowing a forged attempt.
+    if t.attempt > 1 && t.started_ns / (t.attempt - 1) < std.num.max(limits.min_start_ns, limits.retry_ns) {
+        fail .CorruptCheckpoint
+    }
+    if issued > t.started_ns && t.epoch == t.attempt { fail .CorruptCheckpoint }
+    if t.epoch == plan.generation() &&
+        (issued != plan.state.now_ns || plan.traffic() != .Running || slot.proof.is_some() || slot.released_ns.is_some()) {
+        fail .CorruptCheckpoint
+    }
+    if t.epoch == plan.state.recovery_epoch ||
+        (t.epoch < plan.state.recovery_epoch && planner_live(slot, plan.state.now_ns)) {
+        fail .CorruptCheckpoint
+    }
+    if plan.spec.job.serial && index != 0 {
+        let .Some(prev) = plan.state.slots[index - 1].accepted_ns else { fail .CorruptCheckpoint }
+        let .Some(prior) = plan.state.slots[index - 1].ticket else { fail .CorruptCheckpoint }
+        if prev > t.started_ns || prior.epoch >= t.epoch || t.epoch - prior.epoch < 2 { fail .CorruptCheckpoint }
+    }
+    if slot.released_ns is .Some(release) {
+        if release < issued || release >= t.expires_ns || release > plan.state.now_ns || slot.proof.is_some() {
+            fail .CorruptCheckpoint
+        }
+    }
+    if slot.proof is .Some(p) {
+        let .Some(at) = slot.accepted_ns else { fail .CorruptCheckpoint }
+        if at < issued || at >= t.expires_ns || at > plan.state.now_ns { fail .CorruptCheckpoint }
+        planner_validate_proof(t, p)?
+        if slot.dispute is .Some(other) {
+            planner_validate_proof(t, other)?
+            if p == other { fail .CorruptCheckpoint }
+        }
+    } else if slot.accepted_ns.is_some() || slot.dispute.is_some() {
+        fail .CorruptCheckpoint
+    }
+}
+
+priv fn planner_check_state(plan: Planner) fails { PlannerError } {
+    if plan.state.recovery_epoch > plan.generation() { fail .CorruptCheckpoint }
+    let epochs = Set.new<u64>()
+    let starts = Vec.new<u64>()
+    let remaining = plan.generation()
+    for i in 0..plan.state.slots.len() {
+        let slot = plan.state.slots[i]
+        let .Some(t) = slot.ticket else {
+            if slot != (PlannerSlot {}) { fail .CorruptCheckpoint }
+            continue
+        }
+        planner_check_slot(plan, i, slot, t)?
+        if !epochs.insert(t.epoch) || t.attempt > remaining { fail .CorruptCheckpoint }
+        remaining -= t.attempt
+        // A later issue needs a renewal. A release after the latest
+        // recovery needs a separate event, since recovery releases in bulk.
+        if t.expires_ns - plan.spec.limits.lease_ns > t.started_ns {
+            if remaining == 0 { fail .CorruptCheckpoint }
+            remaining -= 1
+        }
+        if slot.released_ns.is_some() && t.epoch > plan.state.recovery_epoch {
+            if remaining == 0 { fail .CorruptCheckpoint }
+            remaining -= 1
+        }
+        starts.push(t.started_ns)
+    }
+    starts.sort()
+    for i in 1..starts.len() {
+        if starts[i] - starts[i - 1] < plan.spec.limits.min_start_ns { fail .CorruptCheckpoint }
+    }
+    let used = plan.usage(plan.state.now_ns)?
+    let control_count: u64 = if plan.state.traffic == .Running { 0 } else { 1 }
+    let recovery_count: u64 = if plan.state.recovery_epoch == 0 { 0 } else { 1 }
+    if used.completed + used.disputes + control_count + recovery_count > remaining { fail .CorruptCheckpoint }
+    if plan.generation() == 0 && plan.state.now_ns != 0 { fail .CorruptCheckpoint }
+}
+
+/// Restore exactly, including active tickets for deterministic replay. On a
+/// coordinator restart, persist a Recover event before admitting new work.
+pub fn Planner.restore(spec: PlannerSpec, bytes: [u8], min_generation: u64)
+    -> Planner fails { PlannerError } {
+    planner_validate(spec)?
+    if bytes.len < PLANNER_HEADER + PLANNER_SUM || bytes.len > planner_size_limit(spec.job.shards) ||
+        !std.bytes.eq(bytes[0..4], "FPLN") || std.bytes.load_u32_le(bytes, 4) != PLANNER_SCHEMA ||
+        std.bytes.load_u64_le(bytes, 8) != bytes.len - PLANNER_HEADER - PLANNER_SUM {
+        fail .CorruptCheckpoint
+    }
+    let end = bytes.len - PLANNER_SUM
+    if !std.bytes.eq(std.crypto.sha256(bytes[0..end]), bytes[end..bytes.len]) { fail .CorruptCheckpoint }
+    let state = planner_parse(bytes[PLANNER_HEADER..end], spec.job.shards)?
+    if state.plan_sha256 != std.enc.hex_32(std.crypto.sha256(std.json.encode(spec))) { fail .WrongPlan }
+    if state.generation < min_generation { fail .StaleGeneration }
+    let plan = Planner { spec: spec.clone(), state: move state }
+    planner_check_state(plan) catch { _ => fail .CorruptCheckpoint }
+    plan
+}
+
+/// Root validation belongs to the daemon. This path is a coordinator-owned
+/// file, never a worker-supplied filename. A bounded read rejects oversized
+/// and non-regular files before buffering the checkpoint.
+pub fn Planner.open(path: str, spec: PlannerSpec, min_generation: u64) -> Planner
+    needs { std.sys.Fs } fails { PlannerError, std.sys.IoError } {
+    planner_validate(spec)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, planner_size_limit(spec.job.shards))?
+    Planner.restore(spec, data.view_of(), min_generation)?
+}
+
+priv fn planner_publish(path: str, plan: Planner)
+    needs { std.sys.Fs } fails { PlannerError, std.sys.IoError } {
+    let bytes = plan.checkpoint()
+    std.sys.Fs.write_durable(path, bytes.view_of(), .Stable)?
+    let stored = std.sys.Fs.read_regular_bounded_nofollow(path, planner_size_limit(plan.spec.job.shards))?
+    if !std.bytes.eq(stored.view_of(), bytes.view_of()) { fail .CorruptCheckpoint }
+}
+
+/// Create once. An existing or damaged job must never be silently reset.
+pub fn Planner.create(path: str, spec: PlannerSpec)
+    needs { std.sys.Fs } fails { PlannerError, std.sys.IoError } {
+    let plan = Planner.new(spec)?
+    let guard = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move guard)
+    if std.sys.Fs.exists(path)? { fail .Conflict }
+    planner_publish(path, plan)?
+}
+
+/// Lock, reread, compare generation, apply privately and acknowledge only
+/// after durable replacement. If I/O fails, reopen before deciding to retry:
+/// a directory sync can fail after the new generation became visible.
+pub fn Planner.transact(path: str, spec: PlannerSpec, event: PlannerEvent) -> PlannerReply
+    needs { std.sys.Fs } fails { PlannerError, std.sys.IoError } {
+    let guard = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let plan = Planner.open(path, spec, event.generation)?
+    let reply = plan.apply(event)?
+    if reply != .Duplicate { planner_publish(path, plan)? }
+    reply
+}
