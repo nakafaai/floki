@@ -126,10 +126,11 @@ Producers call `record_readback` with the actual render request and RGBA8 buffer
 
 ## Prepare and audit an offline compute program
 
-`shader-plan` accepts a program from the table and a target (`spirv`, `dxil` or `msl`). It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
+`shader-plan` accepts a program from the table and a target (`spirv`, `dxil` or `msl`). The `query` program supports `spirv` and `dxil` only. It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
 
 | Programs | Compute entry | Group | Uniform bytes |
 | --- | --- | --- | ---: |
+| `query` | `flokiCompute` | 8 × 8 × 1 | 0 |
 | `projection`, `diffuse` | `flokiCompute` | 8 × 8 × 1 | 176, 96 |
 | `flip-scatter`, `flip-product`, `flip-correct`, `flip-gather` | `flokiFlip` | 64 × 1 × 1 | 64 |
 | `pyro-reaction`, `pyro-buoyancy`, `pyro-pressure` | `flokiPyro` | 64 × 1 × 1 | 16 |
@@ -153,6 +154,8 @@ Generate each target in a fresh directory. Use a trusted compiler, retain its ve
 
 For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit npr vulkan DIRECTORY`. The command reads `spirv.json`, `hlsl.json` (up to 1 MiB each), `floki_npr.spv` and `dxil.txt` (up to 4 MiB each). The JSON result contains `c_assertions`, `ray_query_init` and `ray_query_proceed`. The separate build program runs the compiler and validators. Missing or inconsistent artifacts fail before the CLI emits a result.
 
+The [ray query plan](ray_files.blood) reads the same source for both targets. Run `floki shader-plan query spirv` or `floki shader-plan query dxil` followed by compilation and `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline) and [DXIL](../../docs/dxr-query.md#cli-example) examples.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
@@ -165,7 +168,9 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 - [Vulkan](../../docs/vulkan-probe.md) requires a discrete Vulkan 1.4 adapter. Success includes queue, heap, allocation and fence observations.
 - [DXGI](../../docs/windows-probe.md) requires an NVIDIA adapter with an eligible encoder driver. Success includes the adapter LUID, the D3D12 raytracing tier and codec counts in two concurrent NVENC sessions.
 
-The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.25 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. Only the device command requests it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+The [ray query diagnostic](ray_command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX` or `floki device-query dxr DIRECTORY --enable-hardware INDEX`. Use a reviewed shader directory and an explicitly authorized adapter. Each command checks 44 ray results against the CPU reference. Inspect the [Vulkan build modes](../../docs/vulkan-query.md#explicit-device-dispatch) and [DXR limits](../../docs/dxr-query.md#cpu-checks-and-hardware-limits) before use. Exit the process on any error. The commands do not produce images or video.
+
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.25 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 

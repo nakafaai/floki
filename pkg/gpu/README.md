@@ -32,6 +32,10 @@ The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets o
 
 Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with synthetic inputs. Follow the [Vulkan build guide](vulkan/README.md) to check actual compiler outputs on a Windows build host. Neither step opens a device.
 
+## Check inline ray queries
+
+The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md) and [DXR](../../docs/dxr-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a disposable Windows x64 process.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.

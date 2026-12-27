@@ -103,3 +103,7 @@ let shape = cell.collider(floki_render.BakeCollisionPlan { kind: .StaticMesh })?
 For partial residency, pass only [receipts](bake_pages.blood) whose bytes passed `verify`. A level becomes selectable once all its pages are present. Duplicate and stale receipts fail. Feed the result to `PbrCamera.select_lod` using view-space bounds. The [page tests](bake_pages_tests.blood) exercise both travel directions and a missing page. The error budget limits edge collapse. A seam or locked boundary may prevent further simplification.
 
 A [static mesh collider](bake_collider.blood) may be open. The convex mode checks an authored closed, outward-oriented convex surface. It does not construct a hull around arbitrary concave input. Compare [intersection and support queries](bake_collider_tests.blood) with the source. Baking, packing, level selection and collision here run on the CPU. Device baking and runtime residency require separate verification.
+
+## Compare inline ray measurements
+
+Create a [scene query plan](scene_v2_query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene_v2_query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.

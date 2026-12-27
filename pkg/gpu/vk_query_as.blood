@@ -1,0 +1,156 @@
+namespace floki_gpu.vk_probe
+
+priv const BLAS_LEVEL: u32 = 1
+priv const TLAS_LEVEL: u32 = 0
+
+@derive(Copy)
+priv struct SceneObjects {
+    bottom: Acceleration = Acceleration {}
+    top: Acceleration = Acceleration {}
+    reference: u64 = 0
+    scratch: u64 = 0
+}
+
+priv fn geometry_record(mut host: HostRecords, level: u32, address: u64, count: u32) -> u64
+    needs { std.Unsafe } fails { QueryError } {
+    let geometry = chain_record<Geometry>(mut host, 1000150006, 0)?
+    if level == BLAS_LEVEL {
+        let triangles = Triangles { address, max_vertex: count * 3 - 1 }
+        std.ffi.MutPtr.from_raw<Triangles>(geometry + 24).write(triangles)
+        std.ffi.MutPtr.from_raw<u32>(geometry + 88).write(1)
+    } else {
+        std.ffi.MutPtr.from_raw<u32>(geometry + 16).write(2)
+        std.ffi.MutPtr.from_raw<Placements>(geometry + 24).write(Placements { address })
+    }
+    geometry
+}
+
+priv fn build_sizes(ctx: QueryContext, level: u32, count: u32) -> BuildSizes
+    needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    // The device build-size query uses the format, maxVertex and counts.
+    // Addresses are supplied only during actual command recording.
+    let host = HostRecords { base: ctx.scratch }
+    let geometry = geometry_record(mut host, level, 0, count)?
+    let info = BuildGeometry { level, geometries: geometry }
+    let counts: [u32; 1] = [count]
+    let sizes = BuildSizes {}
+    QueryCalls.sizes(ctx.vk.sizes.raw(), ctx.device, 1, info, counts, mut sizes)
+    if sizes.storage == 0 { fail invalid_query("acceleration structure storage", level.to_u64()) }
+    sizes
+}
+
+priv fn query_sizes(ctx: QueryContext, frames: [QueryFrame], capacity: QueryCapacity, alignment: u64) -> [u64; 7]
+    needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    let bottom: u64 = 0
+    let top: u64 = 0
+    let scratch: u64 = 1
+    // Ask about each distinct shape instead of assuming scratch size grows
+    // monotonically with primitive count or that refit uses less than build.
+    let seen_triangles = Set.new<u32>()
+    let seen_instances = Set.new<u32>()
+    for frame in frames {
+        let triangles = (frame.vertices.len() / 3).to_u32()
+        let instances = frame.instances.len().to_u32()
+        if !seen_triangles.contains(triangles) {
+            let b = build_sizes(ctx, BLAS_LEVEL, triangles)?
+            bottom = std.num.max(bottom, b.storage)
+            scratch = std.num.max(scratch, std.num.max(b.build, b.update))
+            seen_triangles.insert(triangles)
+        }
+        if !seen_instances.contains(instances) {
+            let t = build_sizes(ctx, TLAS_LEVEL, instances)?
+            top = std.num.max(top, t.storage)
+            scratch = std.num.max(scratch, std.num.max(t.build, t.update))
+            seen_instances.insert(instances)
+        }
+    }
+    if alignment == 0 || scratch > std.u64.MAX - (alignment - 1) {
+        fail .Capacity { resource: "aligned build scratch" }
+    }
+    [
+        bottom, top, scratch + (alignment - 1), capacity.vertices * 12,
+        capacity.instances * 64, capacity.rays * floki_gpu.QUERY_RAY_ROWS * 16,
+        capacity.rays * floki_gpu.QUERY_HIT_ROWS * 16,
+    ]
+}
+
+priv fn aligned_scratch(address: u64, alignment: u64) -> u64 fails { QueryError } {
+    if address == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+        address > std.u64.MAX - (alignment - 1) {
+        fail invalid_query("scratch alignment", alignment)
+    }
+    let padded = address + (alignment - 1)
+    padded - padded % alignment
+}
+
+priv fn create_acceleration(ctx: QueryContext, buffer: QueryBuffer, level: u32) -> Acceleration
+    needs { QueryCalls } fails { QueryError } {
+    let info = AccelerationCreate { buffer: buffer.handle.raw, size: buffer.requested, level }
+    let raw: u64 = 0
+    let result = QueryCalls.create_as(ctx.vk.create_as.raw(), ctx.device, info, .None, mut raw)
+    Acceleration { raw: query_handle("vkCreateAccelerationStructureKHR", result, raw)? }
+}
+
+priv fn create_scene(ctx: QueryContext, plan: Reservation, mut scene: SceneObjects, alignment: u64)
+    needs { QueryCalls } fails { QueryError } {
+    scene.scratch = aligned_scratch(plan.buffers[SCRATCH].address, alignment)?
+    scene.bottom = create_acceleration(ctx, plan.buffers[BOTTOM], BLAS_LEVEL)?
+    scene.top = create_acceleration(ctx, plan.buffers[TOP], TLAS_LEVEL)?
+    let info = AccelerationAddress { object: scene.bottom.raw }
+    let address = QueryCalls.as_address(ctx.vk.as_address.raw(), ctx.device, info)
+    if address == 0 || address % 256 != 0 { fail invalid_query("BLAS device address", address) }
+    scene.reference = address
+}
+
+priv fn release_scene(ctx: QueryContext, scene: SceneObjects) needs { QueryCalls } {
+    if scene.top.raw != 0 { QueryCalls.destroy_as(ctx.vk.destroy_as.raw(), ctx.device, scene.top, .None) }
+    if scene.bottom.raw != 0 { QueryCalls.destroy_as(ctx.vk.destroy_as.raw(), ctx.device, scene.bottom, .None) }
+}
+
+priv fn record_build(ctx: QueryContext, commands: Commands, level: u32, count: u32,
+    address: u64, scratch: u64, destination: Acceleration, update: bool)
+    needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    let host = HostRecords { base: ctx.scratch }
+    let geometry = geometry_record(mut host, level, address, count)?
+    let info = BuildGeometry {
+        level, geometries: geometry, scratch, mode: if update { 1 } else { 0 },
+        source: if update { destination.raw } else { 0 }, destination: destination.raw,
+    }
+    let ranges: [u64; 1] = [store_record(mut host, BuildRange { count })?]
+    QueryCalls.build(ctx.vk.build.raw(), commands, 1, info, ranges)
+}
+
+priv const STAGE_HOST: u32 = 0x4000
+priv const STAGE_AS: u32 = 0x02000000
+priv const STAGE_COMPUTE: u32 = 0x800
+priv const HOST_WRITE: u32 = 0x4000
+priv const HOST_READ: u32 = 0x2000
+priv const SHADER_READ: u32 = 0x20
+priv const SHADER_WRITE: u32 = 0x40
+priv const AS_READ: u32 = 0x00200000
+priv const AS_WRITE: u32 = 0x00400000
+
+priv fn dependency(ctx: QueryContext, commands: Commands, src: u32, writes: u32, dst: u32, reads: u32)
+    needs { QueryCalls } {
+    let access = Dependency { writes, reads }
+    QueryCalls.barrier(ctx.vk.barrier.raw(), commands, src, dst, 0, 1, access, 0, .None, 0, .None)
+}
+
+priv fn record_scene(ctx: QueryContext, commands: Commands, plan: Reservation, scene: SceneObjects,
+    frame: QueryFrame, mode: QueryBuild) needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    // Build inputs use SHADER_READ access in the AS build stage. Include
+    // prior AS writes and traversal reads before an in-place update or reuse.
+    dependency(ctx, commands, STAGE_HOST | STAGE_AS | STAGE_COMPUTE,
+        HOST_WRITE | AS_WRITE | AS_READ | SHADER_WRITE, STAGE_AS | STAGE_COMPUTE,
+        SHADER_READ | SHADER_WRITE | AS_READ | AS_WRITE)
+    if mode != .Transform {
+        record_build(ctx, commands, BLAS_LEVEL, (frame.vertices.len() / 3).to_u32(),
+            plan.buffers[VERTICES].address, scene.scratch, scene.bottom, mode == .Refit)?
+        // BLAS writes feed TLAS reads. The two builds share the aligned
+        // scratch interval, so both read and write accesses participate.
+        dependency(ctx, commands, STAGE_AS, AS_READ | AS_WRITE, STAGE_AS, AS_READ | AS_WRITE)
+    }
+    record_build(ctx, commands, TLAS_LEVEL, frame.instances.len().to_u32(),
+        plan.buffers[INSTANCES].address, scene.scratch, scene.top, mode != .Rebuild)?
+    dependency(ctx, commands, STAGE_AS, AS_WRITE, STAGE_COMPUTE, AS_READ)
+}

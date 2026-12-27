@@ -1,0 +1,257 @@
+namespace floki_gpu.vk_probe
+
+priv const DEVICE_ADDRESS: u32 = 0x00020000
+priv const BUILD_INPUT: u32 = 0x00080000
+priv const AS_STORAGE: u32 = 0x00100000
+priv const STORAGE: u32 = 0x00000020
+priv const MIB: u64 = 1048576
+
+// Reserve scarce device-only memory first. Host-visible requests may also
+// use a device-local coherent heap if its budget and type bits allow it.
+priv const BOTTOM: u64 = 0
+priv const TOP: u64 = 1
+priv const SCRATCH: u64 = 2
+priv const VERTICES: u64 = 3
+priv const INSTANCES: u64 = 4
+priv const RAYS: u64 = 5
+priv const HITS: u64 = 6
+
+priv fn resource_name(slot: u64) -> str {
+    match slot {
+        BOTTOM => "BLAS",
+        TOP => "TLAS",
+        SCRATCH => "build scratch",
+        VERTICES => "vertices",
+        INSTANCES => "instances",
+        RAYS => "rays",
+        _ => "hits",
+    }
+}
+
+priv fn buffer_usage(slot: u64) -> u32 {
+    if slot <= TOP { return AS_STORAGE | DEVICE_ADDRESS }
+    if slot == SCRATCH { return STORAGE | DEVICE_ADDRESS }
+    if slot <= INSTANCES { return BUILD_INPUT | DEVICE_ADDRESS }
+    STORAGE
+}
+
+priv struct QueryContext {
+    device: Device
+    physical: PhysicalDevice
+    queue: Queue
+    family: u32
+    scratch: u64
+    core: DeviceTable
+    extra: QueryPhysicalTable
+    vk: QueryDeviceTable
+}
+
+@derive(Copy)
+priv struct QueryBuffer {
+    handle: BufferHandle = BufferHandle {}
+    memory: DeviceMemory = DeviceMemory {}
+    requested: u64 = 0
+    allocation: u64 = 0
+    bits: u32 = 0
+    memory_type: u32 = 0
+    heap: u32 = 0
+    address: u64 = 0
+    mapped: u64 = 0
+}
+
+priv struct Reservation {
+    cap: u64
+    baseline: [u64; 16] = [0; 16]
+    owned: [u64; 16] = [0; 16]
+    buffers: [QueryBuffer; 7] = [QueryBuffer {}; 7]
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct QueryHeap {
+    pub heap: u32
+    pub budget: u64
+    pub usage: u64
+    pub owned: u64
+    pub available: u64
+}
+
+priv struct Snapshot {
+    properties: MemoryProperties
+    budget: HeapBudget
+}
+
+priv fn validate_memory(properties: MemoryProperties) -> () fails { QueryError } {
+    if properties.type_count == 0 || properties.type_count > 32 ||
+        properties.heap_count == 0 || properties.heap_count > 16 {
+        fail invalid_query("memory property counts", properties.heap_count.to_u64())
+    }
+    for i in 0..properties.type_count.to_u64() {
+        if properties.types[i].heap >= properties.heap_count { fail invalid_query("memory heap", i) }
+    }
+}
+
+priv fn heap_snapshot(ctx: QueryContext) -> Snapshot needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    let host = HostRecords { base: ctx.scratch }
+    let at = chain_record<HeapBudget>(mut host, 1000237000, 0)?
+    let out = QueryMemory { next: at }
+    QueryCalls.memory(ctx.extra.memory.raw(), ctx.physical, mut out)
+    validate_memory(out.properties)?
+    let budget = HeapBudget {
+        budget: std.ffi.Ptr.from_raw<[u64; 16]>(at + 16).read(),
+        usage: std.ffi.Ptr.from_raw<[u64; 16]>(at + 144).read(),
+    }
+    Snapshot { properties: out.properties, budget }
+}
+
+// Fallible subtractions keep even an implausible driver report from wrapping.
+priv fn heap_limit(budget: u64, cap: u64) -> u64 {
+    let reserve = std.num.max(256 * MIB, budget / 10)
+    if reserve >= budget { return 0 }
+    std.num.min(cap, budget - reserve)
+}
+
+pub fn query_available(budget: u64, cap: u64, usage: u64, pending: u64) -> u64 {
+    let limit = heap_limit(budget, cap)
+    if usage >= limit || pending >= limit - usage { return 0 }
+    limit - usage - pending
+}
+
+priv fn reserve_buffer(mut plan: Reservation, snapshot: Snapshot, slot: u64) -> () fails { QueryError } {
+    let buffer = plan.buffers[slot]
+    let props = snapshot.properties
+    let required: u32 = if slot <= SCRATCH { 1 } else { 6 }
+    let best: Option<u32> = .None
+    let available: u64 = 0
+    for i in 0..props.type_count.to_u64() {
+        let bit: u32 = 1
+        if (buffer.bits & (bit << i.to_u32())) == 0 { continue }
+        let item = props.types[i]
+        if (item.flags & required) != required || (item.flags & 0xfffffff0) != 0 { continue }
+        let heap = item.heap.to_u64()
+        if required == 1 && (props.heaps[heap].flags & 1) == 0 { continue }
+        let free = query_available(std.num.min(snapshot.budget.budget[heap], props.heaps[heap].size),
+            plan.cap, snapshot.budget.usage[heap], plan.owned[heap])
+        if best.is_none() || free > available {
+            best = .Some(i.to_u32())
+            available = free
+        }
+    }
+    let .Some(index) = best else { fail .MemoryType { resource: resource_name(slot), bits: buffer.bits } }
+    let heap = props.types[index.to_u64()].heap
+    if buffer.allocation > available {
+        fail .Budget { heap, available, requested: buffer.allocation, resource: resource_name(slot) }
+    }
+    plan.owned[heap.to_u64()] += buffer.allocation
+    plan.buffers[slot].memory_type = index
+    plan.buffers[slot].heap = heap
+}
+
+// After allocation or a fence, driver usage may still be stale. Charge only
+// the gap to the pre-allocation usage plus the batch's known commitments.
+priv fn check_budget(plan: Reservation, snapshot: Snapshot, phase: str) -> Vec<QueryHeap> fails { QueryError } {
+    let result: Vec<QueryHeap> = []
+    for i in 0..16 {
+        let owned = plan.owned[i]
+        if owned == 0 { continue }
+        if i >= snapshot.properties.heap_count.to_u64() { fail invalid_query("retired heap", i) }
+        let budget = std.num.min(snapshot.budget.budget[i], snapshot.properties.heaps[i].size)
+        let baseline = plan.baseline[i]
+        if baseline > std.u64.MAX - owned { fail invalid_query("heap accounting", i) }
+        let charged = std.num.max(snapshot.budget.usage[i], baseline + owned)
+        let limit = heap_limit(budget, plan.cap)
+        if charged > limit {
+            fail .Budget { heap: i.to_u32(), available: limit, requested: charged, resource: phase.clone() }
+        }
+        result.push(QueryHeap {
+            heap: i.to_u32(), budget, usage: snapshot.budget.usage[i], owned, available: limit - charged,
+        })
+    }
+    result
+}
+
+priv fn prepare_buffer(ctx: QueryContext, mut buffer: QueryBuffer, slot: u64, bytes: u64)
+    needs { QueryCalls } fails { QueryError } {
+    if bytes == 0 { fail invalid_query("zero-size buffer", slot) }
+    let info = BufferCreate { size: bytes, usage: buffer_usage(slot) }
+    let raw: u64 = 0
+    let result = QueryCalls.create_buffer(ctx.vk.create_buffer.raw(), ctx.device, info, .None, mut raw)
+    buffer.handle = BufferHandle { raw: query_handle("vkCreateBuffer", result, raw)? }
+    buffer.requested = bytes
+    let req = Requirements {}
+    QueryCalls.requirements(ctx.vk.requirements.raw(), ctx.device, buffer.handle, mut req)
+    if req.size < bytes || req.alignment == 0 || (req.alignment & (req.alignment - 1)) != 0 {
+        fail invalid_query("buffer requirements", slot)
+    }
+    buffer.allocation = req.size
+    buffer.bits = req.bits
+}
+
+priv fn bind_buffer(ctx: QueryContext, mut buffer: QueryBuffer, slot: u64)
+    needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    let host = HostRecords { base: ctx.scratch }
+    let chain = store_record(mut host, DedicatedBuffer { buffer: buffer.handle.raw })?
+    let addressed = (buffer_usage(slot) & DEVICE_ADDRESS) != 0
+    if addressed { chain = store_record(mut host, AllocateAddress { next: chain })? }
+    let size = buffer.allocation
+    let info = MemoryAllocateInfo { next: chain, index: buffer.memory_type, size }
+    let raw: u64 = 0
+    let result = Calls.allocate(ctx.core.allocate.raw(), ctx.device, info, .None, mut raw)
+    buffer.memory = DeviceMemory { raw: query_handle("vkAllocateMemory", result, raw)? }
+    query_result("vkBindBufferMemory", QueryCalls.bind(ctx.vk.bind.raw(), ctx.device, buffer.handle, buffer.memory, 0))?
+    if addressed {
+        let address = QueryCalls.address(ctx.vk.address.raw(), ctx.device, BufferAddress { buffer: buffer.handle.raw })
+        let alignment: u64 = if slot == INSTANCES { 16 } else { 4 }
+        if address == 0 || address % alignment != 0 || address > std.u64.MAX - buffer.requested {
+            fail invalid_query("buffer device address", slot)
+        }
+        buffer.address = address
+    }
+    if slot < VERTICES { return }
+    let mapped: u64 = 0
+    let status = QueryCalls.map_memory(ctx.vk.map_memory.raw(), ctx.device, buffer.memory, 0, size, 0, mut mapped)
+    query_result("vkMapMemory", status)?
+    if mapped == 0 {
+        QueryCalls.unmap(ctx.vk.unmap.raw(), ctx.device, buffer.memory)
+        fail invalid_query("null mapping", slot)
+    }
+    buffer.mapped = mapped
+    if mapped % 8 != 0 || mapped > std.u64.MAX - buffer.requested { fail invalid_query("mapping", slot) }
+}
+
+// Dedicated storage must not alias. Check both address spaces before any
+// mapped pointer is used, including the rows cleared for the output buffer.
+priv fn check_buffer_ranges(plan: Reservation) fails { QueryError } {
+    for i in 0..7 {
+        let a = plan.buffers[i]
+        for j in 0..i {
+            let b = plan.buffers[j]
+            if a.address != 0 && b.address != 0 && a.address < b.address + b.requested &&
+                b.address < a.address + a.requested { fail invalid_query("overlapping device address", i) }
+            if a.mapped != 0 && b.mapped != 0 && a.mapped < b.mapped + b.requested &&
+                b.mapped < a.mapped + a.requested { fail invalid_query("overlapping mapping", i) }
+        }
+    }
+}
+
+priv fn allocate_buffers(ctx: QueryContext, mut plan: Reservation, sizes: [u64; 7])
+    needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    for slot in 0..7 { prepare_buffer(ctx, mut plan.buffers[slot], slot, sizes[slot])? }
+    let snapshot = heap_snapshot(ctx)?
+    plan.baseline = snapshot.budget.usage
+    for slot in 0..7 { reserve_buffer(mut plan, snapshot, slot)? }
+    // No VkDeviceMemory allocation until all seven real requirements fit.
+    for slot in 0..7 { bind_buffer(ctx, mut plan.buffers[slot], slot)? }
+    check_buffer_ranges(plan)?
+}
+
+priv fn release_buffers(ctx: QueryContext, mut plan: Reservation) needs { Calls, QueryCalls } {
+    for i in 0..7 {
+        let slot = 6 - i
+        let b = plan.buffers[slot]
+        if b.mapped != 0 { QueryCalls.unmap(ctx.vk.unmap.raw(), ctx.device, b.memory) }
+        if b.handle.raw != 0 { QueryCalls.destroy_buffer(ctx.vk.destroy_buffer.raw(), ctx.device, b.handle, .None) }
+        if b.memory.raw != 0 { Calls.free(ctx.core.free.raw(), ctx.device, b.memory, .None) }
+        plan.buffers[slot] = QueryBuffer {}
+    }
+    plan.owned = [0; 16]
+}
