@@ -80,6 +80,8 @@ Generate each target in a fresh directory. Use a trusted compiler, retain its ve
 
 `shader-audit` checks the exact source, reflection and artifact envelope against the requested program and target. It returns BLAKE3 digests and the output byte count. Preserve all three files together with the compiler and validator records. A successful audit does not establish device execution or authenticate a compiler invocation.
 
+For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit npr vulkan DIRECTORY`. The command reads `spirv.json`, `hlsl.json` (up to 1 MiB each), `floki_npr.spv` and `dxil.txt` (up to 4 MiB each). The JSON result contains `c_assertions`, `ray_query_init` and `ray_query_proceed`. The separate build program runs the compiler and validators. Missing or inconsistent artifacts fail before the CLI emits a result.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
@@ -92,7 +94,7 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 - [Vulkan](../../docs/vulkan-probe.md) requires a discrete Vulkan 1.4 adapter. Success includes queue, heap, allocation and fence observations.
 - [DXGI](../../docs/windows-probe.md) requires an NVIDIA adapter with an eligible encoder driver. Success includes the adapter LUID, the D3D12 raytracing tier and codec counts in two concurrent NVENC sessions.
 
-The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.24 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. Only the device command requests it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.25 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. Only the device command requests it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 Neither command renders or encodes a frame. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
@@ -124,11 +126,11 @@ The [reader](provenance_files.blood) expects an immutable directory. It rejects 
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 
-The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to package or license grants. Review the content and update the policy whenever an authorized grant changes.
+The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The dependency lock pins the official `abi`, `timeline` and `color` packages. Review the content and update the policy whenever an authorized grant changes.
 
 ## Validate the dependency graph
 
-Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.24 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
+Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.25 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
 
 ```sh
 blood --frozen check

@@ -1,6 +1,6 @@
 # Physics
 
-[WorldSolver](world_solver.blood) advances the state of one room at 240 Hz. Use `WorldSolver.for_scene(room, seed)` to select the same grid footprint as the CLI. Use `for_room` when the caller owns the cell size. Time advances in integer ticks. The shot on the right owns a cut.
+[WorldSolver](world_solver.blood) advances the state of one room at 240 Hz. Use `WorldSolver.for_scene(room, seed)` to select the same grid footprint as the CLI. Use `for_room` when the caller owns the cell size. Time advances in integer ticks. The [strand solver](hair.blood) computes both components of an angular step with `std.f64.sin_cos` and normalizes the composed rotation. The shot on the right owns a cut.
 
 Call `preflight_directives(world)` on a validated manifest before processing a job. It checks every part in shot order and prepares each room's forcing inputs without advancing time. This catches inputs even in shots shorter than one tick. Replay validates the selected interval and leaves other rooms to their own solvers.
 

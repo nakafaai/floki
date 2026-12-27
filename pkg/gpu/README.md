@@ -1,6 +1,6 @@
 # GPU programs and devices
 
-The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
+The [GPU manifest](package.blood) uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records. The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
 ## Compile a typed shader graph
 
@@ -19,6 +19,12 @@ Run `blood test pkg/gpu/ir_tests.blood` for arithmetic, layout and diagnostics w
 Use [`ShaderTarget.slang_args`](vop_targets.blood) in a fresh build directory. Check compiler success before calling [`program.inspect`](vop_artifact.blood) with the generated source, target, [reflection JSON](vop_reflection.blood) and artifact. This checks source consistency, entry point, bindings, layout and container structure. Retain the receipt with the compiler version and independent validator results. The receipt alone cannot establish that the compiler produced those bytes from that source.
 
 SPIR-V uses version 1.6 and downstream validation. DXIL uses compute shader model 6.6 and also requires `dxv`. The Metal target emits MSL source. Run the Apple compiler and use real devices to verify shader execution and platform capabilities.
+
+## Check the Vulkan kernel offline
+
+The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
+
+Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with synthetic inputs. Follow the [Vulkan build guide](vulkan/README.md) to check actual compiler outputs on a Windows build host. Neither step opens a device.
 
 ## Inspect hardware support on Windows
 

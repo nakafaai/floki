@@ -2,33 +2,38 @@
 
 Floki's Vulkan backend renders the current stylized scene with inline ray queries. A Windows x64 DLL owns the device, acceleration structures and readback. The [Slang kernel](floki_npr.slang) runs as SPIR-V. The build also validates a DXIL translation offline. The Windows D3D12 backend still has a [separate shader](../win/floki_shaders.hlsl).
 
-## Requirements
+## Offline build on Windows x64
 
-- A Vulkan 1.4 loader and a discrete device with push descriptors, buffer device addresses, acceleration structures, deferred host operations, ray queries and memory budget reporting. See the [device checks](vk_device.h).
-- [Bun](https://bun.com/docs/installation), Slang, DXC, DXV, Vulkan headers, the Windows SDK and a C23 compiler with `#embed` support.
-- A local JSON file with string fields `slangc`, `dxc`, `dxv`, `clang` and `vulkanInclude`. Use absolute executable paths for the first four fields and the include directory containing `vulkan/` for the last. Keep this file outside the repository.
+Install Blood 0.0.25, Slang, DXC, DXV, Vulkan headers, the Windows SDK and a C23 compiler with `#embed` support. Keep the toolchain configuration outside Git. Set `FLOKI_VK_TOOLCHAIN` to a trusted JSON file with absolute paths for `slangc`, `dxc`, `dxv`, `clang` and `vulkanInclude`. The last path must point to the directory containing `vulkan/`.
 
-## Build from the repository root
-
-Set `FLOKI_VK_TOOLCHAIN` to the absolute path of that JSON file. In PowerShell, run the following commands.
+From the repository root in PowerShell, build the CLI and pass its path to the standalone [Blood build program](../../../scripts/compile_slang.blood). Stop if any command fails.
 
 ```powershell
-bun run pkg/gpu/vulkan/compile_slang.ts --dll
+blood pkg fetch
+blood --frozen build floki_cli.main --dev -o floki.exe
+blood --frozen run scripts/compile_slang.blood --dev -- .\floki.exe --dll
+```
+
+The program runs the configured executables directly. A private staging directory holds compiler outputs until the [CLI audit](../../cli/README.md#prepare-and-audit-an-offline-compute-program), DXV and C layout checks succeed. The program writes each output atomically under `generated/`. The DLL embeds its shader. Rebuild the CLI and DLL together after source changes.
+
+| Flags after the CLI path | Scope |
+| --- | --- |
+| No flags | Generate SPIR-V and HLSL, inspect ray queries and layouts, compile the HLSL with DXC and run DXV. |
+| `--dll` | Also build and keep the native library. |
+| `--test` | Run the [hardware harness](vk_rt_selftest.c) using a newly built library. |
+| `--full` | Run the hardware checks with both full-resolution output profiles. |
+| `--bridge` | Run hardware checks through the Windows host bridge and compare output bytes. |
+
+The default and `--dll` builds are offline. Each of the last three flags selects device execution. Add `--dll` if you also want to retain the tested library.
+
+## Render on a device
+
+A hardware run requires a Vulkan 1.4 loader and a discrete device with push descriptors, buffer device addresses, acceleration structures, deferred host operations, ray queries and memory budget reporting. See the [device checks](vk_device.h). Set the DLL path explicitly or put the DLL next to the executable.
+
+```powershell
 $env:FLOKI_VK_DLL = (Resolve-Path pkg/gpu/vulkan/generated/floki_vk_rt.dll).Path
 .\floki.exe render examples/room.json opening.png --backend vulkan
 ```
-
-The [build tool](compile_slang.ts) still uses TypeScript during the Blood migration. The DLL embeds its shader. Rebuild it after source changes. The loader also accepts the DLL next to the executable.
-
-| Invocation | Scope |
-| --- | --- |
-| No flags | Generate SPIR-V and HLSL, inspect ray-query instructions, compare scalar layouts, compile the HLSL with DXC and run DXV. |
-| `--dll` | Retain the native library in the ignored `generated/` directory. |
-| `--test` | Run the [hardware harness](vk_rt_selftest.c) on a compatible device. |
-| `--full` | Include both full-resolution output profiles in the hardware run. |
-| `--bridge` | Run hardware checks through the Windows host bridge and compare output bytes. |
-
-Offline compilation alone cannot establish that a device selected the kernel or produced a correct image.
 
 ## Device boundary
 

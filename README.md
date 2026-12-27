@@ -4,7 +4,7 @@ Floki is an open-source scene and animation engine for programmable filmmaking. 
 
 ## Quickstart
 
-Install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) with its matching standard library. The native adapters require a C23-capable compiler. On Windows, install the Windows SDK, MSVC C++ Build Tools, Clang and `lld-link`. Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library. The native adapters require a C23-capable compiler. On Windows, install the Windows SDK, MSVC C++ Build Tools, Clang and `lld-link`. Run these commands from the workspace root. On Windows, use `-o floki.exe` and invoke `.\floki.exe`.
 
 ```sh
 blood pkg fetch
@@ -32,7 +32,7 @@ The two-second example places a sync cue at sample 18,000 and cuts from `wide` t
 
 | Area | Implementation and boundaries |
 | --- | --- |
-| [Core](pkg/core) and [math](pkg/math) | Deterministic clocks, seeds, right-handed geometry and signed distances. World and native driver ABI 1 use the [original scalar layout](pkg/core/ffi.blood). The [frame v2 codec](pkg/core/frame_v2.blood) reads v1 records and preserves 64-bit frame numbers and explicit views. Lossy downgrades fail. |
+| [Core](pkg/core/README.md) and [math](pkg/math/README.md) | Deterministic clocks, seeds, right-handed geometry and signed distances. World and native driver ABI 1 use the [original scalar layout](pkg/core/ffi.blood). The [frame v2 codec](pkg/core/frame_v2.blood) reads v1 records and preserves 64-bit frame numbers and explicit views. Lossy downgrades fail. |
 | [Graph](pkg/graph) and [physics](pkg/physics) | Manifest evaluation, [procedural geometry and layered stages](pkg/graph/README.md), half-open shots and fixed-step simulation. The [world solver](pkg/physics/world_solver.blood) handles wind, rain, smoke, fire and fluid. The [directive preflight](pkg/physics/README.md) rejects cloth, hair, contact and fracture in manifests before playback. Wind alone activates simulation. |
 | [Rig](pkg/rig), [cinema](pkg/cinema) and [audio](pkg/audio) | Skeletal poses, facial motion, [versioned viseme import](pkg/cli/README.md#migrate-a-mouth-pose), paired cameras, cue timing, 48 kHz mixing and WAV output. |
 | [GPU](pkg/gpu) and [render](pkg/render) | Scene assembly, stylized shading, ink, lighting and readback. The [offline shader tools](pkg/cli/README.md#prepare-and-audit-an-offline-compute-program) generate and inspect compute programs independently of the active drivers. Windows has a D3D12 backend and an optional [Vulkan ray-query backend](pkg/gpu/vulkan/README.md). macOS has a Metal backend. Encoder adapters exist for NVENC and VideoToolbox. [Windows diagnostics](pkg/cli/README.md#inspect-a-windows-device) test Vulkan and DXGI capabilities on request. |
@@ -53,7 +53,7 @@ On supported hardware, use D3D12 on Windows or Metal on macOS by default. Vulkan
 
 ## Floki vNext roadmap
 
-**The source goal is 100% Blood.** The current tree still includes C, Objective-C, shader sources and a TypeScript shader build tool. Native adapters remain in use while their replacements undergo compatibility and device testing. The twelve packages share one [pinned toolchain and dependency lock](package.lock). The [source and ABI inventory](docs/source-boundary.md) lists the remaining adapter boundaries and their removal tests.
+**The engine and build tools use Blood.** The twelve packages share one [toolchain and dependency lock](package.lock). The standalone [Vulkan build program](scripts/compile_slang.blood) runs SDK tools outside the runtime packages. C, Objective-C and shader files remain at the device boundary. The [source and ABI inventory](docs/source-boundary.md) lists the reviewed files, their roles and the checks required to retire them.
 
 | Stage | Planned work and acceptance |
 | --- | --- |
@@ -66,9 +66,9 @@ A platform target stays on the roadmap until it has a working implementation and
 
 ## Development
 
-Build the CLI as shown above. Blood 0.0.24 uses `--frozen` to require locked, cached dependencies. `blood --frozen check` still synchronizes the store with the checkout. Use `--read-only-store` for subsequent commands on the accepted snapshot. Repeat the check after any source edit.
+See the [contributor guide](AGENTS.md) for package boundaries and device checks. Build the CLI as shown above. Blood 0.0.25 uses `--frozen` to require locked, cached dependencies. `blood --frozen check` still synchronizes the store with the checkout. Use `--read-only-store` for subsequent commands on the accepted snapshot. Repeat the check after any source edit.
 
-The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
+The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. CI prints the modules in each cycle before invoking the validator. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
 
 ```sh
 blood --frozen check
@@ -80,7 +80,7 @@ blood --frozen --read-only-store lint
 blood --frozen --read-only-store test
 ```
 
-Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) verifies the archive checksum, compiler version and store vintage. On toolchain changes it previews the bundled migrations from the base revision. It reads `blood lint --json` using `schema_version` 1 and the `findings` array.
+Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) verifies the archive checksum, compiler version and store vintage. On toolchain changes it previews bundled migrations from the base revision. For a patch with no rewrite rules it verifies the empty API diff. Separate passes scan the source tree for obsolete namespace syntax and missing visibility markers. It reads `blood lint --json` using `schema_version` 1 and the `findings` array.
 
 Full Windows and macOS suites also select device tests. Run them on compatible hardware. Use `blood --frozen test pkg/core` for a focused CPU check.
 

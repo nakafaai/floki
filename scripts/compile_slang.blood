@@ -1,0 +1,253 @@
+namespace build_slang
+
+// Standalone build host. Only this program spawns SDK tools. The engine
+// checks their outputs without process access, even when invoked from here.
+priv struct Problem { priv detail: str }
+
+priv struct Options {
+    priv dll: bool = false
+    priv run_harness: bool = false
+    priv full: bool = false
+    priv bridge: bool = false
+}
+
+priv fn options(flags: [str]) -> Options fails { Problem } {
+    let opts = Options {}
+    for flag in flags {
+        match flag {
+            "--dll" => opts.dll = true,
+            "--test" => opts.run_harness = true,
+            "--full" => opts.full = true,
+            "--bridge" => opts.bridge = true,
+            _ => fail Problem { detail: "unknown option $flag" },
+        }
+    }
+    opts.run_harness = opts.run_harness || opts.full || opts.bridge
+    opts
+}
+
+@derive(std.Json)
+priv struct Tools {
+    priv slangc: str
+    priv dxc: str
+    priv dxv: str
+    priv clang: str
+    priv vulkanInclude: str
+}
+
+priv fn toolchain() -> Tools needs { std.sys.Fs, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(path) = std.sys.Env.var_non_empty("FLOKI_VK_TOOLCHAIN") else {
+        fail Problem { detail: "set FLOKI_VK_TOOLCHAIN to a trusted toolchain JSON file" }
+    }
+    let tools = std.json.decode<Tools>(std.sys.Fs.read_text(path)?)?
+    for tool in [tools.slangc.clone(), tools.dxc.clone(), tools.dxv.clone(), tools.clang.clone(),
+        tools.vulkanInclude.clone()] {
+        if !std.path.is_abs_in(std.path.host_flavor(), tool) {
+            fail Problem { detail: "expected an absolute SDK path, got $tool" }
+        }
+        if !std.sys.Fs.exists(tool)? { fail Problem { detail: "missing SDK path: $tool" } }
+    }
+    tools
+}
+
+priv fn execute(command: std.sys.Command) -> std.sys.Output needs { std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    let result = std.sys.Process.run_status(command)?
+    if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr.trim_end()) }
+    if result.timed_out || !(result.status is .Code { code: 0 }) {
+        if !result.stdout.is_empty() { std.sys.Stdio.eprintln(result.stdout.trim_end()) }
+        fail Problem { detail: "command failed: ${command.program}" }
+    }
+    result
+}
+
+priv fn run(program: str, move args: Vec<str>, cwd: str) -> str needs { std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let result = execute(cmd)?
+    result.stdout
+}
+
+priv fn scalar_line(line: str) -> bool {
+    if !line.ends_with(";") || !(line.starts_with("    uint ") || line.starts_with("    float ")) { return false }
+    let start: u64 = if line.starts_with("    uint ") { 9 } else { 10 }
+    if line.len() <= start + 1 { return false }
+    for i in start..line.len() - 1 {
+        let c = line.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+// Normalize only the formatting emitted by Slang. DXC compiles these same
+// bytes, which also become the published HLSL file.
+priv fn format_hlsl(raw: str) -> str fails { Problem } {
+    let text = ""
+    let count: u64 = 0
+    let group: u64 = 0
+    let closes = false
+    for line in raw.replace("\r\n", "\n").lines() {
+        if line.is_empty() { continue }
+        let trimmed = line.trim()
+        let scalar = scalar_line(line)
+        let otherwise = trimmed == "else" || trimmed.starts_with("else ") || trimmed.starts_with("else{")
+        if trimmed == "{" || (closes && otherwise) || (scalar && group > 0 && group < 4) {
+            text.push(" $trimmed")
+        } else {
+            if count > 0 { text.push("\n") }
+            text.push(line)
+            count += 1
+            group = 0
+        }
+        group = if scalar { group + 1 } else { 0 }
+        closes = line.ends_with("}")
+    }
+    if count == 0 || count > 750 { fail Problem { detail: "invalid generated HLSL line count: $count" } }
+    text.push("\n")
+    text
+}
+
+priv fn compile_kernel(t: Tools, source: str, stage: str, cli: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let slang: Vec<str> = ["floki_npr.slang", "-entry", "main", "-stage", "compute",
+        "-validate-with-downstream-compiler", "-warnings-as-errors", "all", "-target"]
+    let spirv = slang.clone()
+    for arg in ["spirv", "-profile", "spirv_1_6", "-capability", "spvRayQueryKHR", "-emit-spirv-directly",
+        "-reflection-json", "$stage/spirv.json", "-o", "$stage/floki_npr.spv"] {
+        spirv.push(arg.clone())
+    }
+    let _ = run(t.slangc, move spirv, source)?
+    let hlsl = "$stage/floki_npr.hlsl"
+    for arg in ["hlsl", "-profile", "sm_6_6", "-line-directive-mode", "none",
+        "-reflection-json", "$stage/hlsl.json", "-o", hlsl.clone()] {
+        slang.push(arg.clone())
+    }
+    let _ = run(t.slangc, move slang, source)?
+    std.sys.write_text(hlsl, format_hlsl(std.sys.Fs.read_text(hlsl)?)?)?
+    let dxil = "$stage/floki_npr.dxil"
+    let _ = run(t.dxc, ["-T", "cs_6_6", "-E", "main", "-WX", "-Fo", dxil.clone(),
+        "-Fc", "$stage/dxil.txt", hlsl], source)?
+    let _ = run(t.dxv, [dxil], source)?
+    let receipt = run(cli, ["shader-audit", "npr", "vulkan", stage.clone()], source)?
+    let bytes = std.bytes.of_str(receipt)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let c = root.field("c_assertions")?.as_str()?
+    let init = root.field("ray_query_init")?.as_u64()?
+    let proceed = root.field("ray_query_proceed")?.as_u64()?
+    std.sys.write_text("$stage/abi.c", c)?
+    std.sys.Stdio.write_out("SPIR-V 1.6 and DXIL cs_6_6, ray query init=$init proceed=$proceed\n")?
+}
+
+priv fn clang_args(t: Tools, source: str) -> Vec<str> {
+    ["-std=c23", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Wconversion", "-Werror",
+        "-O2", "-I", source.clone(), "-I", t.vulkanInclude.clone()]
+}
+
+priv fn test_driver(t: Tools, source: str, stage: str, opts: Options)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let exe = "$stage/vk_rt_selftest.exe"
+    let args = clang_args(t, source)
+    args.push("-DFLOKI_VK_USE_DLL")
+    args.push("vk_rt_selftest.c")
+    if opts.bridge {
+        let host = "$stage/floki_gpu.obj"
+        let _ = run(t.clang, ["-std=c23", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DCOBJMACROS",
+            "-c", "../win/floki_d3d12.c", "-o", host.clone()], source)?
+        for arg in ["-DFLOKI_VK_TEST_BRIDGE", host, "-ld3d12", "-ldxgi", "-ldxguid", "-ld3dcompiler", "-lole32"] {
+            args.push(arg.clone())
+        }
+    }
+    for arg in ["$stage/floki_vk_rt.lib", "-lbcrypt", "-o", exe.clone()] { args.push(arg.clone()) }
+    let _ = run(t.clang, move args, source)?
+    let cmd = std.sys.command(exe)
+    cmd.cwd = source.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if opts.full { cmd.args.push("--full") }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if std.text.ascii_lower_str(key) != "floki_vk_dll" { env.push("$key=$value") }
+    }
+    env.push("FLOKI_VK_DLL=$stage/floki_vk_rt.dll")
+    cmd.env = .Some(move env)
+    let report = execute(cmd)?
+    let log = "${report.stdout}\n${report.stderr}"
+    std.sys.Stdio.write_out(report.stdout)?
+    if !log.contains("PASS Vulkan hardware ray-query NPR") || log.contains("Validation Error:") ||
+        log.contains("SYNC-HAZARD-") || log.contains("VUID-") {
+        fail Problem { detail: "Vulkan hardware validation failed" }
+    }
+}
+
+priv fn publish(stage: str, output: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(std.path.join_in(std.path.host_flavor(), stage, file))?
+    std.sys.Fs.write_atomic(std.path.join_in(std.path.host_flavor(), output, file), bytes.view_of())?
+}
+
+priv fn build(t: Tools, source: str, temp: str, cli: str, opts: Options)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let stage = std.path.join_in(std.path.host_flavor(), temp, "generated")
+    std.sys.Fs.make_dir_all(stage)?
+    compile_kernel(t, source, stage, cli)?
+    let abi = clang_args(t, source)
+    abi.push("-fsyntax-only")
+    abi.push("$stage/abi.c")
+    let _ = run(t.clang, move abi, source)?
+    std.sys.Stdio.write_out("C, Slang, SPIR-V and DXIL layouts verified\n")?
+    if opts.dll || opts.run_harness {
+        // Resolve #embed against this build's private generated directory.
+        let _ = std.sys.Fs.copy_file("$source/floki_vk_rt.c", "$temp/floki_vk_rt.c")?
+        let dll = clang_args(t, source)
+        for arg in ["-shared", "-DFLOKI_VK_BUILD_DLL", "$temp/floki_vk_rt.c", "-o", "$stage/floki_vk_rt.dll",
+            "-lkernel32", "-Xlinker", "/implib:$stage/floki_vk_rt.lib"] { dll.push(arg.clone()) }
+        let _ = run(t.clang, move dll, source)?
+        if opts.run_harness { test_driver(t, source, stage, opts)? }
+    }
+    let output = std.path.join_in(std.path.host_flavor(), source, "generated")
+    publish(stage, output, "floki_npr.spv")?
+    publish(stage, output, "floki_npr.hlsl")?
+    if opts.dll { publish(stage, output, "floki_vk_rt.dll")? }
+}
+
+priv fn compile(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let opts = options(args[1..args.len])?
+    let cli = std.sys.Fs.resolve(args[0])?
+    let t = toolchain()?
+    let source = std.sys.Fs.resolve("pkg/gpu/vulkan")?
+    let output = std.path.join_in(std.path.host_flavor(), source, "generated")
+    std.sys.Fs.make_dir_all(output)?
+    let tmp = std.r#test.TempDir.new_in(output, "floki")?
+    let path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    build(t, source, path, cli, opts)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0].starts_with("-") {
+            std.sys.Stdio.eprintln("usage: blood run scripts/compile_slang.blood -- CLI [--dll] [--test] [--full] [--bridge]")
+            return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
+        }
+        let detail = try {
+            compile(args.view_of())?
+            return 0
+        } catch {
+            Problem { detail } => detail,
+            std.sys.IoError { path, .. } => "I/O failed for $path",
+            std.json.Bad { .. } => "invalid toolchain or audit JSON",
+            std.Malformed { .. } => "invalid UTF-8 input",
+        }
+        std.sys.Stdio.eprintln(detail)
+        1
+    }
+}

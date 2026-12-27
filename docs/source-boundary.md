@@ -2,11 +2,26 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.24. The [lock](../package.lock) selects `pkg/abi` from the same release tag and records its commit and content hash. [Core](../pkg/core/package.blood) grants this dependency no host capabilities. The [source audit](../pkg/cli/source_audit.blood) checks the workspace, core manifest and lock as three separate Git objects.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) fixes the Git revision and content digest of three packages from this release. Each uses `source: .Blood` with an empty host capability grant.
+
+| Package | Consumer | Contract |
+| --- | --- | --- |
+| `abi` | [Core](../pkg/core/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. |
+| `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
+| `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
+
+### Why some operations stay local
+
+- **Image interchange.** The `image` package in Blood 0.0.25 introduces module cycles in the complete Blood dependency map. Its encoder can drop the alpha channel on opaque frames. The [PNG profile](../pkg/interop/README.md) keeps RGBA and uses bounded decompression from `std.compress.deflate`.
+- **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
+- **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
+- **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+
+## Licenses and native sources
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. A release must retain applicable upstream notices. The [NVENC ABI header](../pkg/gpu/win/floki_nvenc_abi.h) carries a separate copyright and permission notice.
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [reviewed path and blob pairs](../pkg/cli/source_audit.blood) bound existing migration work. Deleting a legacy file also requires deleting its grant. A reviewed path never authorizes replacing its contents. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [reviewed path and blob pairs](../pkg/cli/source_audit.blood) bound existing migration work. The process-capable build program is pinned separately from the native files. Deleting a native file also requires deleting its grant. A reviewed path never authorizes replacing its contents. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Existing input | Technical role and removal test |
 | --- | --- | --- |
@@ -14,7 +29,7 @@ Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-g
 | Windows GPU | [D3D12 host](../pkg/gpu/win/floki_d3d12.c), [NVENC declarations](../pkg/gpu/win/floki_nvenc_abi.h), [HLSL](../pkg/gpu/win/floki_shaders.hlsl) | Device creation, command submission, readback and hardware video sessions. Verify resource lifetime, input validation, rendered pixels and decoded output before switching callers. |
 | Apple GPU | [Metal host](../pkg/gpu/mac/floki_metal.m) and [shared host data](../pkg/gpu/mac/floki_metal.h) | Apple object lifetimes, Metal queues, shared native structures and VideoToolbox callbacks. Validate asynchronous completion and cancellation on a supported Mac. |
 | Vulkan GPU | [Library](../pkg/gpu/vulkan/floki_vk_rt.c), [exports](../pkg/gpu/vulkan/floki_vk_rt.h), [records](../pkg/gpu/vulkan/floki_vk_abi.h), [loader](../pkg/gpu/vulkan/vk_device.h), [geometry](../pkg/gpu/vulkan/vk_geometry.h) | Loader resolution, feature checks, acceleration structures and queue ownership. Compare hit, miss, depth, IDs, barriers, memory bounds and cleanup. |
-| Vulkan tools | [Build](../pkg/gpu/vulkan/compile_slang.ts), [shader](../pkg/gpu/vulkan/floki_npr.slang), [hardware harness](../pkg/gpu/vulkan/vk_rt_selftest.c) | Compile the actual kernel and compare the emitted buffer layouts, driver bridge and independent readback. Validate each backend separately. |
+| Vulkan tools | [Blood build program](../scripts/compile_slang.blood), [shader](../pkg/gpu/vulkan/floki_npr.slang), [hardware harness](../pkg/gpu/vulkan/vk_rt_selftest.c) | Compile the actual kernel and compare the emitted buffer layouts, driver bridge and independent readback. Validate each backend separately. |
 
 ## Native v1 entry points
 
