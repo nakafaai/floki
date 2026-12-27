@@ -1,0 +1,13 @@
+# Media verification
+
+Use [preflight](preflight.blood) to inspect a scene before producing media. The default profile requires four tension cues per part. Choose `preflight_with_profile(world, .Neutral)` for productions without a cue quota. Both profiles evaluate the shot clock, rooms, poses, framing and every authored audio cue. A missing measurement is distinct from a pass.
+
+## Bind a job to its output
+
+1. At production time, call [capture_frame](identity.blood) on the render request and its top-down RGBA8 readback. Call `capture_mix` on the complete interleaved 48 kHz mono or stereo program. Keep the approved identity digests with the job, outside the delivery directory.
+2. Select the required [frame and mix targets](profiles.blood) independently. A frame belongs to one part, shot, instant and extent. The time is relative to the part. At a cut, the new shot owns the boundary. The frame digest includes the manifest and decoded pixels. A mix covers all parts in order, including its channel layout, sample count and exact float32 bytes.
+3. Call `verify_evidence` with the approved profile, PNG bytes, decoded PCM and original little-endian PCM bytes. Require `passed` and inspect the separate media results for diagnostics. A missing, extra or substituted file fails the job. A media match cannot override a failed scene check.
+
+[File inspection](evidence.blood) alone measures quality. It cannot establish a relationship to an approved job. A digest supplied by the same party as the candidate proves neither approval nor rights. The [CLI guide](../cli/README.md#verify-against-a-trusted-job) shows the versioned job format.
+
+Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps and policy checks.

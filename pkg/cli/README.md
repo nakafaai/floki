@@ -50,16 +50,51 @@ The two inputs route to channels 14 and 17 respectively. Each entry retains its 
 
 ```sh
 ./floki verify examples/room.json
+./floki verify examples/room.json --profile neutral
 ./floki verify world.json --png opening.png --pcm mix.f32le --channels 2
+./floki verify world.json --profile neutral --expect reviewed-job.json --png opening.png --pcm mix.f32le
 ```
 
-The [calibration studio](../../examples/room.json) passes `probe` and **exits 1 under `verify`**. Look for `tension.quota` in the JSON report. The shipped [preflight](../verify/preflight.blood) still applies an editorial cue policy. See [the policy constants](../verify/verify.blood) and [the audio gate](evidence.blood) for the enforced values. Configurable project profiles are planned.
+The default `--profile legacy` requires at least four tension cues per part. Use `--profile neutral` to remove that quota. Both policies check authored cues, timing, physics inputs, rooms, poses and framing.
 
-Preflight also checks shot timing, room generation, framing and the audio plan. Inspect each gate in the report to distinguish a rejected sample from missing media.
+Both [calibration studio](../../examples/room.json) commands exit 1. Legacy reports `tension.quota` and failed framing. Neutral passes the timeline check but still reports `framing_passed: false`. Look under each shot's `framing` for the cause and failure time.
 
-- `--png` accepts a non-interlaced RGBA8 PNG. The digest covers decoded pixels in top-to-bottom order.
-- `--pcm` expects raw interleaved little-endian float32 audio at 48 kHz, with two channels by default. Use `--channels 1` for mono. The digest covers decoded samples. The verifier checks program duration, loudness, peak level and clipping.
-- An omitted media gate is null. A failed gate returns exit code 1. `--channels` requires `--pcm`.
+Without `--expect`, the CLI measures files without checking their production identity. Omitted media gates are null.
+
+- `--png` reads a non-interlaced RGBA8 PNG.
+- `--pcm` reads raw interleaved little-endian float32 audio at 48 kHz. Inspection requires full program duration, −14.2 LUFS ±0.5 LU, at most −1 dBTP and no clipping. Stereo is the default. Use `--channels 1` for mono. `--channels` requires `--pcm`.
+
+### Verify against a trusted job
+
+Pass a separate UTF-8 JSON file of at most 64 KiB with `--expect`. Its `profile` must match the selected policy. Include `frame`, `mix` or both. Omit unused targets. Null, duplicate and unknown fields are invalid. Replace each placeholder below with the corresponding independently reviewed [producer receipt](capture.blood) digest, 64 lowercase hexadecimal characters.
+
+```json
+{
+  "version": 1,
+  "profile": "neutral",
+  "frame": {
+    "part_index": 0,
+    "shot_id": "wide",
+    "t_ns": 0,
+    "aspect": "imax",
+    "identity_sha256": "<reviewed frame identity>"
+  },
+  "mix": {
+    "channels": 2,
+    "target_lufs": -14.2,
+    "tolerance_lu": 0.5,
+    "max_true_peak_db": -1.0,
+    "identity_sha256": "<reviewed mix identity>"
+  }
+}
+```
+
+- Supply exactly the requested files. `part_index` is zero-based. `t_ns` counts nanoseconds from the start of that part and must fall within the shot, excluding its end.
+- `imax` requires 3870 by 2700 pixels and `vertical` requires 1080 by 1920. For a reference image, use `"aspect": "custom", "width": 86, "height": 60`. Custom dimensions must match the decoded image, fit within 8192 pixels per side and preserve exactly 43:30 or 9:16.
+- The mix covers all parts in order. Its contract supplies the channel count (1 or 2) and finite meter limits. Tolerance must be nonnegative and clipping always fails. An explicit `--channels` must agree.
+- A rejected or unreadable file exits 1. Check `image_error` and `mix_error` separately. Scene or contract parsing failures use `manifest_error`. An observed identity may accompany a failed comparison. Always require exit 0 and `passed: true`.
+
+Producers call `record_readback` with the actual render request and RGBA8 buffer, and `record_mix` with the whole mixer output. Their `identity_sha256` values bind the manifest and media coordinates to decoded content. Keep approved values separate from the candidate files. Raw content hashes and a candidate's own report cannot establish approval. One frame and a mix cannot establish whole-film coverage or rights clearance.
 
 ## Prepare and audit an offline compute program
 
@@ -111,6 +146,8 @@ Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the native de
 - `render` writes one PNG from part zero by default. `--time-ns` is measured from the start of the selected part. For a named shot the time must be inside its half-open interval. Omit the time to select the opening instant.
 - `storyboard` exports both views at each cut. Use `--part` or `--aspect` to narrow the selection. The two built-in views are `imax` (3870 by 2700) and `vertical` (1080 by 1920).
 - `bench` checks repeated readbacks of one prepared frame. The default is three iterations. The accepted range is 1 through 10,000. Each `submit_readback_ns` sample includes submission and completed readback. Setup, simulation, verification, image encoding and disk I/O are excluded.
+
+The JSON [frame receipt](production.blood) includes `rgba_sha256` for the decoded pixels and `identity_sha256` for the scene, shot, time, extent and pixels together. Use the latter for a reviewed frame target. Benchmarks return the same fields without publishing a PNG.
 
 ## Exit codes
 
