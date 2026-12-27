@@ -1,0 +1,244 @@
+namespace floki_audio
+
+/// Absolute 48 kHz sample indices. A render interval is always half open.
+@derive(Copy, Eq, std.Json)
+pub struct SampleSpan {
+    pub first_sample: u64
+    pub frames: u64
+}
+
+pub fn SampleSpan.end(span: SampleSpan) -> u64 fails { floki_core.FlokiError } {
+    if span.frames > std.u64.MAX - span.first_sample || span.frames > std.u64.MAX / 8 {
+        fail .OutOfRange
+    }
+    span.first_sample + span.frames
+}
+
+/// Project both absolute display boundaries directly onto the sample grid.
+/// A rounded tick count loses the fractional part of a frame at 30000/1001.
+pub fn SampleSpan.from_frames(rate: floki_core.RationalRate, first: u64, end: u64)
+    -> SampleSpan fails { floki_core.FlokiError } {
+    let range = rate.partition(first, end, floki_core.TickRate.Audio48000.rational())?
+    let span = SampleSpan { first_sample: range.start, frames: range.end - range.start }
+    let _ = span.end()?
+    span
+}
+
+/// Derive a sub-tick contact at 240 Hz without a nanosecond round trip.
+/// A hit exactly at fraction 1 belongs to the next tick.
+pub fn contact_sample(tick: u64, fraction: f64) -> u64 fails { floki_core.FlokiError } {
+    if !(fraction >= 0.0 && fraction <= 1.0) { fail .Invalid { field: "contact.fraction" } }
+    let per_tick = SAMPLE_RATE.to_u64() / floki_core.TickRate.Hz240.hz()
+    let offset = std.f64.floor(fraction * per_tick.to_f64()).to_u64()
+    if tick > (std.u64.MAX - offset) / per_tick { fail .OutOfRange }
+    tick * per_tick + offset
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ControlKey {
+    pub sample: u64
+    pub value: f64
+}
+
+@derive(Copy)
+priv struct Knot {
+    priv key: ControlKey
+    priv area: f64
+}
+
+/// Smoothstep segments, constant outside the keys. The area in value-seconds
+/// is analytic, so a frequency ramp can be sought without a phase accumulator.
+pub struct Automation {
+    priv knots: Vec<Knot>
+}
+
+pub fn Automation.new(keys: [ControlKey]) -> Automation fails { floki_core.FlokiError } {
+    if keys.len == 0 { fail .Invalid { field: "automation.empty" } }
+    let knots = Vec.with_capacity<Knot>(keys.len)
+    let area: f64 = 0.0
+    for i in 0..keys.len {
+        let key = keys[i]
+        if !std.f64.is_finite(key.value) || (i > 0 && key.sample <= keys[i - 1].sample) {
+            fail .Invalid { field: "automation.key" }
+        }
+        let previous = if i == 0 { ControlKey { sample: 0, value: key.value } } else { keys[i - 1] }
+        let seconds = (key.sample - previous.sample).to_f64() / SAMPLE_RATE.to_f64()
+        area += (previous.value * 0.5 + key.value * 0.5) * seconds
+        if !std.f64.is_finite(area) { fail .OutOfRange }
+        knots.push(Knot { key: key, area: area })
+    }
+    Automation { knots: knots }
+}
+
+priv fn Automation.bounded(curve: Automation, low: f64, high: f64) -> bool {
+    for knot in curve.knots {
+        if knot.key.value < low || knot.key.value > high { return false }
+    }
+    true
+}
+
+priv fn Automation.segment(curve: Automation, sample: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = curve.knots.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if curve.knots[mid].key.sample <= sample { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Automation.value_at(curve: Automation, sample: u64) -> f64 {
+    let i = curve.segment(sample)
+    let a = curve.knots[i].key
+    if sample <= a.sample || i + 1 == curve.knots.len() { return a.value }
+    let b = curve.knots[i + 1].key
+    let u = (sample - a.sample).to_f64() / (b.sample - a.sample).to_f64()
+    std.f64.lerp(a.value, b.value, std.f64.smoothstep(0.0, 1.0, u))
+}
+
+pub fn Automation.integral(curve: Automation, sample: u64) -> f64 {
+    let i = curve.segment(sample)
+    let a = curve.knots[i]
+    if sample < a.key.sample { return sample.to_f64() / SAMPLE_RATE.to_f64() * a.key.value }
+    let elapsed = sample - a.key.sample
+    let mean = a.key.value
+    if i + 1 < curve.knots.len() {
+        let b = curve.knots[i + 1].key
+        let u = elapsed.to_f64() / (b.sample - a.key.sample).to_f64()
+        // Integral of smoothstep divided by elapsed time.
+        mean = std.f64.lerp(mean, b.value, u * u * (1.0 - 0.5 * u))
+    }
+    a.area + mean * (elapsed.to_f64() / SAMPLE_RATE.to_f64())
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct TimeSignature {
+    pub sample: u64
+    pub beats: u32
+    pub unit: u32
+}
+
+@derive(Copy)
+priv struct BarAnchor {
+    priv signature: TimeSignature
+    priv bar: u64
+    priv quarters: f64
+}
+
+@derive(Copy, Eq)
+pub struct BeatPosition {
+    pub bar: u64
+    pub beat: u32
+    pub phase: f64
+}
+
+/// Quarter notes per minute. Meter changes must lie on bar lines.
+/// Bar and beat indices are zero-based, phase is in [0, 1).
+pub struct TempoMap {
+    priv bpm: Automation
+    priv anchors: Vec<BarAnchor>
+}
+
+pub fn TempoMap.new(tempo: [ControlKey], signatures: [TimeSignature])
+    -> TempoMap fails { floki_core.FlokiError } {
+    let bpm = Automation.new(tempo)?
+    if !bpm.bounded(1.0, 600.0) || signatures.len == 0 || signatures[0].sample != 0 {
+        fail .Invalid { field: "tempo.map" }
+    }
+    let anchors = Vec.with_capacity<BarAnchor>(signatures.len)
+    let bar: u64 = 0
+    for i in 0..signatures.len {
+        let sig = signatures[i]
+        if sig.beats == 0 || sig.unit == 0 || sig.unit > 32 || (sig.unit & (sig.unit - 1)) != 0 {
+            fail .Invalid { field: "tempo.signature" }
+        }
+        let quarters = bpm.integral(sig.sample) / 60.0
+        if i > 0 {
+            let prev = anchors[i - 1]
+            let bars = (quarters - prev.quarters) * prev.signature.unit.to_f64() / (4.0 * prev.signature.beats.to_f64())
+            let whole = std.f64.round(bars)
+            if sig.sample <= prev.signature.sample || whole < 1.0 || std.f64.abs(bars - whole) > 1e-8 {
+                fail .Invalid { field: "tempo.bar_line" }
+            }
+            bar += whole.to_u64()
+        }
+        anchors.push(BarAnchor { signature: sig, bar: bar, quarters: quarters })
+    }
+    TempoMap { bpm: bpm, anchors: anchors }
+}
+
+pub fn TempoMap.position(clock: TempoMap, sample: u64) -> BeatPosition {
+    let i: u64 = 0
+    let end = clock.anchors.len()
+    while i + 1 < end {
+        let mid = i + (end - i) / 2
+        if clock.anchors[mid].signature.sample <= sample { i = mid } else { end = mid }
+    }
+    let a = clock.anchors[i]
+    let beats = (clock.bpm.integral(sample) / 60.0 - a.quarters) * a.signature.unit.to_f64() / 4.0
+    let whole = std.f64.floor(std.f64.max(0.0, beats))
+    let count = a.signature.beats.to_u64()
+    BeatPosition {
+        bar: a.bar + whole.to_u64() / count, beat: (whole.to_u64() % count).to_u32(),
+        phase: std.f64.max(0.0, beats - whole),
+    }
+}
+
+/// Equal-power shoulders. Overlap an outgoing and incoming cue by exactly the
+/// fade length to retain unit summed power. Source time is never restarted.
+@derive(Copy, Eq, std.Json)
+pub struct CueWindow {
+    pub span: SampleSpan
+    pub fade_in: u64 = 0
+    pub fade_out: u64 = 0
+}
+
+priv fn validate_window(window: CueWindow) -> () fails { floki_core.FlokiError } {
+    let _ = window.span.end()?
+    if window.span.frames == 0 || window.fade_in == 1 || window.fade_out == 1 ||
+        window.fade_in > window.span.frames || window.fade_out > window.span.frames - window.fade_in {
+        fail .Invalid { field: "cue.fade" }
+    }
+}
+
+priv fn window_gain(window: CueWindow, sample: u64) -> f64 {
+    if sample < window.span.first_sample { return 0.0 }
+    let age = sample - window.span.first_sample
+    if age >= window.span.frames { return 0.0 }
+    let left = window.span.frames - 1 - age
+    if age < window.fade_in { return shoulder(age, window.fade_in) }
+    if left < window.fade_out { return shoulder(left, window.fade_out) }
+    1.0
+}
+
+priv fn shoulder(index: u64, length: u64) -> f64 {
+    if index == 0 { return 0.0 }
+    if index + 1 >= length { return 1.0 }
+    std.f64.sin(0.5 * std.f64.PI * index.to_f64() / (length - 1).to_f64())
+}
+
+/// One continuous sound-design carrier, with optional beat-synchronous motion.
+/// Pitch, amplitude and tempo use the programme origin, including during edits.
+pub struct SoundBed {
+    pub frequency_hz: Automation
+    pub level: Automation
+    pub pulse_depth: f64 = 0.0
+}
+
+pub fn SoundBed.render(bed: SoundBed, clock: TempoMap, cue: CueWindow, block: SampleSpan)
+    -> Pcm fails { floki_core.FlokiError } {
+    validate_window(cue)?
+    let end = block.end()?
+    if !bed.frequency_hz.bounded(0.0, 23000.0) || !bed.level.bounded(0.0, 1.0) ||
+        !(bed.pulse_depth >= 0.0 && bed.pulse_depth <= 1.0) {
+        fail .Invalid { field: "bed.controls" }
+    }
+    let samples = Vec.with_capacity<f32>(block.frames)
+    for i in block.first_sample..end {
+        let phase = bed.frequency_hz.integral(i)
+        let carrier = std.f64.sin(std.f64.TAU * (phase - std.f64.floor(phase)))
+        let pulse = 1.0 - 0.5 * bed.pulse_depth * (1.0 - std.f64.cos(std.f64.TAU * clock.position(i).phase))
+        samples.push((carrier * pulse * bed.level.value_at(i) * window_gain(cue, i)).to_f32())
+    }
+    Pcm { channels: 1, samples: samples }
+}

@@ -1,0 +1,301 @@
+namespace floki_audio
+
+/// Floor-centred, Y-up metres, with the listener facing -Z at zero yaw.
+@derive(Copy, Eq, std.Json)
+pub struct SoundPoint {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ListenerKey {
+    pub sample: u64
+    pub position: SoundPoint
+    pub yaw_degrees: f64 = 0.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct EmitterKey {
+    pub sample: u64
+    pub position: SoundPoint
+    pub occlusion: f64 = 0.0
+}
+
+pub fn EmitterKey.from_event(event: PhysicsAudioEvent) -> EmitterKey {
+    EmitterKey {
+        sample: event.sample_idx,
+        position: SoundPoint { x: event.world_x.to_f64(), y: event.world_y.to_f64(), z: event.world_z.to_f64() },
+    }
+}
+
+/// Signed first-order pressure reflection per wall. The finite diffuse return
+/// starts after pre_delay samples and decays across the requested tail length.
+@derive(Copy, Eq, std.Json)
+pub struct AcousticRoom {
+    pub width: f64
+    pub height: f64
+    pub depth: f64
+    pub reflection: f64 = 0.0
+    pub diffuse: f64 = 0.0
+    pub pre_delay: u64 = 1200
+    pub decay_frames: u64 = 24000
+}
+
+pub fn AcousticRoom.from_set(room: floki_graph.SetRoom) -> AcousticRoom {
+    AcousticRoom { width: room.size.x, height: room.size.y, depth: room.size.z }
+}
+
+priv fn inside(room: AcousticRoom, p: SoundPoint) -> bool {
+    std.f64.abs(p.x) <= room.width * 0.5 && p.y >= 0.0 && p.y <= room.height &&
+        std.f64.abs(p.z) <= room.depth * 0.5
+}
+
+priv fn check_acoustics(room: AcousticRoom, listeners: [ListenerKey], emitters: [EmitterKey])
+    -> () fails { floki_core.FlokiError } {
+    // Limit allocation before deriving delay lengths from user-supplied sizes.
+    if !(room.width > 0.0 && room.width <= 250.0 && room.height > 0.0 && room.height <= 250.0 &&
+        room.depth > 0.0 && room.depth <= 250.0 && std.f64.abs(room.reflection) <= 1.0 &&
+        room.diffuse >= 0.0 && room.diffuse <= 1.0) ||
+        room.pre_delay > 48000 || room.decay_frames > 192000 || (room.diffuse > 0.0 && room.decay_frames < 480) {
+        fail .Invalid { field: "acoustics.room" }
+    }
+    if listeners.len == 0 { fail .Invalid { field: "acoustics.path" } }
+    for i in 0..listeners.len {
+        let p = listeners[i]
+        if !inside(room, p.position) || !std.f64.is_finite(p.yaw_degrees) ||
+            (i > 0 && p.sample <= listeners[i - 1].sample) {
+            fail .Invalid { field: "acoustics.listener" }
+        }
+    }
+    for i in 0..emitters.len {
+        let p = emitters[i]
+        if !inside(room, p.position) || !(p.occlusion >= 0.0 && p.occlusion <= 1.0) ||
+            (i > 0 && p.sample <= emitters[i - 1].sample) {
+            fail .Invalid { field: "acoustics.emitter" }
+        }
+    }
+}
+
+priv fn motion_fraction(sample: u64, a: u64, b: u64) -> f64 {
+    if sample <= a { return 0.0 }
+    let u = (sample - a).to_f64() / (b - a).to_f64()
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn interpolate_point(a: SoundPoint, b: SoundPoint, u: f64) -> SoundPoint {
+    SoundPoint { x: std.f64.lerp(a.x, b.x, u), y: std.f64.lerp(a.y, b.y, u), z: std.f64.lerp(a.z, b.z, u) }
+}
+
+priv fn listener_at(keys: [ListenerKey], at: u64, mut cursor: u64) -> ListenerKey {
+    while cursor + 1 < keys.len && keys[cursor + 1].sample <= at { cursor += 1 }
+    let a = keys[cursor]
+    if cursor + 1 == keys.len || at <= a.sample { return a }
+    let b = keys[cursor + 1]
+    let u = motion_fraction(at, a.sample, b.sample)
+    let start = std.f64.rem_euclid(a.yaw_degrees, 360.0)
+    let delta = std.f64.rem_euclid(std.f64.rem_euclid(b.yaw_degrees, 360.0) - start + 180.0, 360.0) - 180.0
+    ListenerKey { sample: at, position: interpolate_point(a.position, b.position, u), yaw_degrees: start + u * delta }
+}
+
+priv fn emitter_at(keys: [EmitterKey], at: u64, mut cursor: u64) -> EmitterKey {
+    while cursor + 1 < keys.len && keys[cursor + 1].sample <= at { cursor += 1 }
+    let a = keys[cursor]
+    if cursor + 1 == keys.len || at <= a.sample { return a }
+    let b = keys[cursor + 1]
+    let u = motion_fraction(at, a.sample, b.sample)
+    EmitterKey {
+        sample: at, position: interpolate_point(a.position, b.position, u),
+        occlusion: std.f64.lerp(a.occlusion, b.occlusion, u),
+    }
+}
+
+@derive(Copy)
+priv struct Arrival {
+    priv left: f64 = 0.0
+    priv right: f64 = 0.0
+    priv send: f64 = 0.0
+}
+
+priv struct Scatter {
+    priv delay: Vec<f64>
+    priv head: u64 = 0
+    priv damping: f64
+}
+
+/// Each stage mixes an immediate and delayed branch through an orthogonal
+/// butterfly. No feedback. The sum of delay lengths is the exact FIR support.
+priv fn diffuse_field(mut stages: Vec<Scatter>, input: f64) -> (f64, f64) {
+    let l = input
+    let r = input * 0.71
+    for stage in mut stages {
+        let old = stage.delay[stage.head] * stage.damping
+        stage.delay[stage.head] = r
+        stage.head = (stage.head + 1) % stage.delay.len()
+        r = (l - old) * 0.7071067811865476
+        l = (l + old) * 0.7071067811865476
+    }
+    (l, r)
+}
+
+/// One mono point emitter to a stereo speaker pair. Clone to checkpoint the
+/// complete flight queue, diffuse delay lines, automation cursors and clock.
+pub struct Spatializer {
+    priv room: AcousticRoom
+    priv listener: Vec<ListenerKey>
+    priv emitter: Vec<EmitterKey>
+    priv listener_index: u64 = 0
+    priv emitter_index: u64 = 0
+    priv next_sample: u64
+    priv queue: Vec<Arrival>
+    priv head: u64 = 0
+    priv stages: Vec<Scatter>
+    priv tail: u64
+}
+
+priv const SOUND_SPEED: f64 = 343.0
+
+pub fn Spatializer.new(room: AcousticRoom, move listener: Vec<ListenerKey>, move emitter: Vec<EmitterKey>, first_sample: u64)
+    -> Spatializer fails { floki_core.FlokiError } {
+    if emitter.is_empty() { fail .Invalid { field: "acoustics.emitter" } }
+    acoustic_space(room, move listener, move emitter, first_sample)?
+}
+
+priv fn acoustic_space(room: AcousticRoom, move listener: Vec<ListenerKey>, move emitter: Vec<EmitterKey>,
+    first_sample: u64) -> Spatializer fails { floki_core.FlokiError } {
+    check_acoustics(room, listener, emitter)?
+    let diagonal = std.f64.sqrt(room.width * room.width + room.height * room.height + room.depth * room.depth)
+    let longest = if room.reflection == 0.0 { diagonal } else { 2.0 * diagonal }
+    let flight = std.f64.ceil(longest * SAMPLE_RATE.to_f64() / SOUND_SPEED).to_u64()
+    let stages: Vec<Scatter> = []
+    let pre = if room.diffuse > 0.0 { room.pre_delay } else { 0 }
+    let support: u64 = 0
+    if room.diffuse > 0.0 {
+        let weights: [u64; 14] = [17, 47, 83, 137, 229, 353, 521, 757, 1019, 1483, 2081, 2593, 3299, 4127]
+        let sum: u64 = 0
+        for weight in weights { sum += weight }
+        let cumulative: u64 = 0
+        for weight in weights {
+            cumulative += weight
+            let stop = std.num.max(support + 1, cumulative * room.decay_frames / sum)
+            let delay = stop - support
+            let damping = std.f64.pow(0.001, delay.to_f64() / room.decay_frames.to_f64())
+            stages.push(Scatter { delay: Vec.filled<f64>(delay, 0.0), damping: damping })
+            support = stop
+        }
+    }
+    let tail = flight + std.num.max(3, pre + support)
+    if first_sample > std.u64.MAX - tail { fail .OutOfRange }
+    Spatializer {
+        room: room, listener: listener, emitter: emitter, next_sample: first_sample, stages: stages,
+        queue: Vec.filled<Arrival>(flight + std.num.max(3, pre) + 2, Arrival {}), tail: tail,
+    }
+}
+
+pub fn Spatializer.next(space: Spatializer) -> u64 { space.next_sample }
+
+/// A conservative flush bound valid at every emitter and listener position.
+pub fn Spatializer.tail_frames(space: Spatializer) -> u64 { space.tail }
+
+priv fn deposit(mut space: Spatializer, offset: u64, amplitude: f64, left: f64, right: f64) {
+    let slot = (space.head + offset) % space.queue.len()
+    space.queue[slot].left += amplitude * left
+    space.queue[slot].right += amplitude * right
+}
+
+priv fn radiate(mut space: Spatializer, source: SoundPoint, listener: SoundPoint, right_x: f64, right_z: f64,
+    pressure: f64, occlusion: f64, direct: bool) {
+    let dx = source.x - listener.x
+    let dy = source.y - listener.y
+    let dz = source.z - listener.z
+    let distance = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let pan = std.f64.clamp((dx * right_x + dz * right_z) / std.f64.max(0.12, distance), -1.0, 1.0)
+    let left = std.f64.sqrt(0.5 * (1.0 - pan))
+    let right = std.f64.sqrt(0.5 * (1.0 + pan))
+    let gain = pressure / std.f64.max(1.0, distance)
+    let travel = distance * SAMPLE_RATE.to_f64() / SOUND_SPEED
+    let delay = std.f64.floor(travel).to_u64()
+    let fraction = travel - delay.to_f64()
+    // Linear fractional delay and a causal [1,3,3,1]/8 low-pass on the
+    // obstructed fraction. Full obstruction retains 25% of DC pressure.
+    let muffled = 0.25 * occlusion / 8.0
+    let taps: [f64; 4] = [1.0 - occlusion + muffled, 3.0 * muffled, 3.0 * muffled, muffled]
+    let count: u64 = if occlusion == 0.0 { 1 } else { 4 }
+    for i in 0..count {
+        let x = gain * taps[i]
+        deposit(mut space, delay + i, x * (1.0 - fraction), left, right)
+        deposit(mut space, delay + i + 1, x * fraction, left, right)
+    }
+    if direct && space.room.diffuse > 0.0 {
+        let at = (space.head + delay + space.room.pre_delay) % space.queue.len()
+        let next = (at + 1) % space.queue.len()
+        let send = gain * space.room.diffuse * (1.0 - 0.6 * occlusion)
+        space.queue[at].send += send * (1.0 - fraction)
+        space.queue[next].send += send * fraction
+    }
+}
+
+priv fn emit_at(mut space: Spatializer, source: EmitterKey, x: f64) {
+    let listener = listener_at(space.listener, space.next_sample, mut space.listener_index)
+    let yaw = std.f64.rem_euclid(listener.yaw_degrees, 360.0) * std.f64.PI / 180.0
+    let (rz, rx) = std.f64.sin_cos(yaw)
+    let p = source.position
+    radiate(mut space, p, listener.position, rx, rz, x, source.occlusion, true)
+    let room = space.room
+    if room.reflection == 0.0 { return }
+    let images: [SoundPoint; 6] = [
+        SoundPoint { x: -room.width - p.x, ..p }, SoundPoint { x: room.width - p.x, ..p },
+        SoundPoint { y: -p.y, ..p }, SoundPoint { y: 2.0 * room.height - p.y, ..p },
+        SoundPoint { z: -room.depth - p.z, ..p }, SoundPoint { z: room.depth - p.z, ..p },
+    ]
+    for image in images {
+        radiate(mut space, image, listener.position, rx, rz, x * room.reflection, 0.0, false)
+    }
+}
+
+priv fn receive_sample(mut space: Spatializer, mut out: Vec<f32>) {
+    let arrival = space.queue[space.head]
+    space.queue[space.head] = Arrival {}
+    space.head = (space.head + 1) % space.queue.len()
+    let (wet_l, wet_r) = diffuse_field(mut space.stages, arrival.send)
+    out.push((arrival.left + wet_l).to_f32())
+    out.push((arrival.right + wet_r).to_f32())
+    space.next_sample += 1
+}
+
+priv fn propagate(mut space: Spatializer, samples: [f32], frames: u64) -> Pcm {
+    let out = Vec.with_capacity<f32>(frames * 2)
+    for i in 0..frames {
+        if i < samples.len && samples[i] != 0.0 {
+            let source = emitter_at(space.emitter, space.next_sample, mut space.emitter_index)
+            emit_at(mut space, source, samples[i].to_f64())
+        }
+        receive_sample(mut space, mut out)
+    }
+    Pcm { channels: 2, samples: out }
+}
+
+/// Poses are evaluated at emission. Travelling samples retain their path if
+/// an edit changes a later source. Doppler arises from the variable delay.
+pub fn Spatializer.render(mut space: Spatializer, first_sample: u64, mono: Pcm)
+    -> Pcm fails { floki_core.FlokiError } {
+    if first_sample != space.next_sample || mono.channels != 1 {
+        fail .Invalid { field: "acoustics.block" }
+    }
+    let frames = mono.frames()?
+    if first_sample > std.u64.MAX - space.tail || frames > std.u64.MAX - first_sample - space.tail ||
+        frames > std.u64.MAX / 8 { fail .OutOfRange }
+    // Even a path that concentrates every pending emission onto one sample
+    // must fit in f32 after seven paths and fourteen diffusion stages.
+    let limit = std.f32.MAX.to_f64() / (2048.0 * space.queue.len().to_f64())
+    for x in mono.samples {
+        if !(std.f64.abs(x.to_f64()) <= limit) { fail .Invalid { field: "acoustics.sample" } }
+    }
+    propagate(mut space, mono.samples, frames)
+}
+
+/// Advance through silence, including all pending reflections and diffusion.
+pub fn Spatializer.silence(mut space: Spatializer, frames: u64) -> Pcm fails { floki_core.FlokiError } {
+    if frames > std.u64.MAX - space.next_sample || frames > std.u64.MAX / 8 { fail .OutOfRange }
+    propagate(mut space, [], frames)
+}

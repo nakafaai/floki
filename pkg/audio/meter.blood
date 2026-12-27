@@ -1,0 +1,231 @@
+namespace floki_audio
+
+@derive(Copy)
+priv struct KWeight {
+    priv shelf1: f64 = 0.0
+    priv shelf2: f64 = 0.0
+    priv high1: f64 = 0.0
+    priv high2: f64 = 0.0
+}
+
+/// ITU-R BS.1770-4 and BS.1770-5 Annex 1, Tables 1 and 2, transposed direct form II at 48 kHz.
+priv fn weighted_power(mut state: KWeight, x: f64) -> f64 {
+    let a = 1.53512485958697 * x + state.shelf1
+    state.shelf1 = -2.69169618940638 * x + 1.69065929318241 * a + state.shelf2
+    state.shelf2 = 1.19839281085285 * x - 0.73248077421585 * a
+    let b = a + state.high1
+    state.high1 = -2.0 * a + 1.99004745483398 * b + state.high2
+    state.high2 = a - 0.99007225036621 * b
+    b * b
+}
+
+// BS.1770-4 and BS.1770-5 Annex 2, 4x polyphase FIR. The other phases are the reversals
+// of these exact integer numerators divided by 8192.
+priv const PHASE0: [f64; 12] = [14.0, 90.0, -161.0, 272.0, -487.0, 1125.0, 7964.0, -838.0, 390.0, -218.0, 122.0, -68.0]
+priv const PHASE1: [f64; 12] = [-239.0, 240.0, -424.0, 730.0, -1364.0, 3810.0, 6388.0, -1641.0, 832.0, -477.0, 271.0, -155.0]
+
+priv struct PeakFilter {
+    priv head: u64 = 0
+    priv history: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Floating-point processing needs no fixed-point headroom shift. Keep the
+/// original sample as a conservative floor, aligned with the filter delay.
+priv fn peak_step(mut filter: PeakFilter, x: f64) -> f64 {
+    filter.head = if filter.head == 0 { 11 } else { filter.head - 1 }
+    filter.history[filter.head] = x
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let c: f64 = 0.0
+    let d: f64 = 0.0
+    for k in 0..12 {
+        let v = filter.history[(filter.head + k) % 12]
+        a += v * PHASE0[k]
+        b += v * PHASE1[k]
+        c += v * PHASE1[11 - k]
+        d += v * PHASE0[11 - k]
+    }
+    let raw = std.f64.abs(filter.history[(filter.head + 6) % 12])
+    let ab = std.f64.max(std.f64.abs(a), std.f64.abs(b))
+    let cd = std.f64.max(std.f64.abs(c), std.f64.abs(d))
+    std.f64.max(raw, std.f64.max(ab, cd) / 8192.0)
+}
+
+/// Annex 1 speaker programmes only. Both editions prescribe the same filter,
+/// gains and gates here. No object renderer or advanced speaker arrays.
+@derive(Copy, Eq, std.Json)
+pub enum MeterEdition { Bs1770Rev4, Bs1770Rev5 }
+
+@derive(Copy, Eq, std.Json)
+pub enum Speaker { Left, Right, Center, Lfe, LeftSurround, RightSurround }
+
+@derive(Copy, Eq, std.Json)
+pub enum SpeakerLayout { Mono, Stereo, FiveZero, FiveOne }
+
+/// The host must supply decoded labels in interleave order. A bare count
+/// cannot distinguish an LFE from a centre channel.
+pub fn speaker_layout(labels: [Speaker]) -> SpeakerLayout fails { floki_core.FlokiError } {
+    if labels.len == 1 && labels[0] == .Center { return .Mono }
+    if labels.len >= 2 && labels[0] == .Left && labels[1] == .Right {
+        if labels.len == 2 { return .Stereo }
+        if (labels.len == 5 || labels.len == 6) && labels[2] == .Center &&
+            labels[labels.len - 2] == .LeftSurround && labels[labels.len - 1] == .RightSurround {
+            if labels.len == 5 { return .FiveZero }
+            if labels[3] == .Lfe { return .FiveOne }
+        }
+    }
+    fail .Invalid { field: "audio.channel_order" }
+}
+
+// Annex 1, Table 3. Multipliers apply to power after per-channel filtering.
+priv fn loudness_weight(speaker: Speaker) -> f64 {
+    match speaker {
+        .Left | .Right | .Center => 1.0,
+        .LeftSurround | .RightSurround => 1.41,
+        .Lfe => 0.0,
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct MeterReport {
+    pub edition: MeterEdition
+    pub layout: SpeakerLayout
+    pub sample_rate: u32
+    pub frames: u64
+    pub blocks: u64
+    pub absolute_blocks: u64
+    pub gated_blocks: u64
+    pub relative_gate_lufs: Option<f64>
+    pub integrated_lufs: Option<f64>
+    pub true_peak_db: Option<f64>
+    pub sample_peak: f64
+    pub clipped: u64
+}
+
+/// Apply the caller's peak ceiling to the actual decode, including LFE.
+/// Length, loudness target and codec alignment remain delivery decisions.
+pub fn MeterReport.within_peak(report: MeterReport, ceiling_dbtp: f64) -> bool {
+    let .Some(peak) = report.true_peak_db else { return false }
+    report.clipped == 0 && std.f64.is_finite(ceiling_dbtp) && peak <= ceiling_dbtp
+}
+
+priv struct MeterLane {
+    priv weight: f64
+    priv filter: KWeight = KWeight {}
+    priv peak: PeakFilter = PeakFilter {}
+}
+
+priv const METER_HOP: u64 = 4800
+
+/// Store only four 100 ms bins plus one power per complete 400 ms block.
+/// Cloning a meter checkpoints the K filters, FIR history and both gate inputs.
+pub struct ProgrammeMeter {
+    priv edition: MeterEdition
+    priv layout: SpeakerLayout
+    priv lanes: Vec<MeterLane>
+    priv frames: u64 = 0
+    priv bins: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    priv powers: Vec<f64> = []
+    priv sample_peak: f64 = 0.0
+    priv peak: f64 = 0.0
+    priv clipped: u64 = 0
+}
+
+pub fn ProgrammeMeter.new(edition: MeterEdition, rate: u32, labels: [Speaker])
+    -> ProgrammeMeter fails { floki_core.FlokiError } {
+    if rate != SAMPLE_RATE { fail .Unsupported { feature: "meter.sample_rate" } }
+    let layout = speaker_layout(labels)?
+    let lanes: Vec<MeterLane> = []
+    for speaker in labels { lanes.push(MeterLane { weight: loudness_weight(speaker) }) }
+    ProgrammeMeter { edition: edition, layout: layout, lanes: lanes }
+}
+
+/// Pass contiguous, frame-aligned shards from programme sample zero. Validate
+/// the whole shard before touching any history so a failed submission can retry.
+pub fn ProgrammeMeter.push(mut meter: ProgrammeMeter, first_sample: u64, samples: [f32])
+    -> () fails { floki_core.FlokiError } {
+    let channels = meter.lanes.len()
+    if first_sample != meter.frames || samples.len % channels != 0 {
+        fail .Invalid { field: "meter.shard" }
+    }
+    let count = samples.len / channels
+    if count > std.u64.MAX / channels - first_sample { fail .OutOfRange }
+    for x in samples {
+        if !std.f32.is_finite(x) { fail .Invalid { field: "pcm.sample" } }
+    }
+    for i in 0..count {
+        let bin = (meter.frames / METER_HOP) % 4
+        if meter.frames % METER_HOP == 0 { meter.bins[bin] = 0.0 }
+        for ch in 0..channels {
+            let x = samples[i * channels + ch].to_f64()
+            let mag = std.f64.abs(x)
+            if mag >= 1.0 { meter.clipped += 1 }
+            meter.sample_peak = std.f64.max(meter.sample_peak, mag)
+            let peak = peak_step(mut meter.lanes[ch].peak, x)
+            meter.peak = std.f64.max(meter.peak, peak)
+            let g = meter.lanes[ch].weight
+            if g > 0.0 {
+                let p = weighted_power(mut meter.lanes[ch].filter, x)
+                meter.bins[bin] += g * p
+            }
+        }
+        meter.frames += 1
+        if meter.frames >= 4 * METER_HOP && meter.frames % METER_HOP == 0 {
+            let b = meter.bins
+            meter.powers.push((b[0] + b[1] + b[2] + b[3]) / (4 * METER_HOP).to_f64())
+        }
+    }
+}
+
+priv fn gated_power(powers: [f64], threshold: f64) -> (u64, f64) {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for p in powers {
+        if p > threshold {
+            count += 1
+            sum += p
+        }
+    }
+    if count == 0 { return (0, 0.0) }
+    (count, sum / count.to_f64())
+}
+
+/// Annex 1, equations 4 through 7. Strict comparisons in linear power avoid
+/// logging silence. Relative gating can never admit an absolute reject.
+priv fn apply_gates(powers: [f64], mut report: MeterReport) {
+    let absolute = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let (passed, mean) = gated_power(powers, absolute)
+    report.absolute_blocks = passed
+    if passed == 0 { return }
+    let relative = mean / 10.0
+    report.relative_gate_lufs = .Some(-0.691 + 10.0 * std.f64.log10(relative))
+    let (kept, power) = gated_power(powers, std.f64.max(absolute, relative))
+    report.gated_blocks = kept
+    if kept != 0 { report.integrated_lufs = .Some(-0.691 + 10.0 * std.f64.log10(power)) }
+}
+
+/// Flush the last eleven FIR steps on copies only. Never pad a gating block
+/// or inject silence into a subsequent shard when inspecting a prefix.
+pub fn ProgrammeMeter.report(meter: ProgrammeMeter) -> MeterReport {
+    let peak = meter.peak
+    for lane in meter.lanes {
+        let filter = lane.peak.clone()
+        for _ in 0..11 { peak = std.f64.max(peak, peak_step(mut filter, 0.0)) }
+    }
+    let report = MeterReport {
+        edition: meter.edition, layout: meter.layout, sample_rate: SAMPLE_RATE, frames: meter.frames,
+        blocks: meter.powers.len(), absolute_blocks: 0, gated_blocks: 0, relative_gate_lufs: .None,
+        integrated_lufs: .None, true_peak_db: .None, sample_peak: meter.sample_peak, clipped: meter.clipped,
+    }
+    if peak > 0.0 { report.true_peak_db = .Some(20.0 * std.f64.log10(peak)) }
+    apply_gates(meter.powers, mut report)
+    report
+}
+
+pub fn measure_pcm(pcm: Pcm, edition: MeterEdition) -> MeterReport fails { floki_core.FlokiError } {
+    let _ = pcm.frames()?
+    let labels: Vec<Speaker> = if pcm.channels == 1 { [.Center] } else { [.Left, .Right] }
+    let meter = ProgrammeMeter.new(edition, SAMPLE_RATE, labels)?
+    meter.push(0, pcm.samples)?
+    meter.report()
+}
