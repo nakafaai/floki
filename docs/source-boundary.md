@@ -52,6 +52,32 @@ These are the exported boundaries used by the [Blood service](../pkg/gpu/driver.
 | `floki_gpu_adapter_name`, `floki_vk_adapter_name`, `floki_vk_info`, `floki_vk_center` | Identify the active adapter, query heap information and inspect the centre pixel for device diagnostics. |
 | `floki_gpu_nvenc_open`, `floki_gpu_encoder_engines`, `floki_gpu_nvenc_encode`, `floki_gpu_encode_pair`, `floki_gpu_nvenc_close` | Open, inspect, submit and drain hardware compression sessions. The historical API names also cover the Apple host. Confirm actual hardware use with a device test. |
 
+## Compare a replacement
+
+Produce a [comparison plan](../pkg/cli/README.md#compare-adapter-evidence) before modifying the source grants. The [plan](../pkg/cli/parity_plan.blood) lists the Git blobs and the device coverage needed for each. The Windows host uses the Apple header. Both hosts embed the same shader. The Windows Vulkan path resolves eleven exports at runtime. The two additional exports, `floki_vk_info` and `floki_vk_center`, are diagnostics on the standalone library. A build using the Windows host still needs its encoder declarations even when testing Vulkan.
+
+| Target | Observations | What the run must establish |
+| --- | ---: | --- |
+| Vulkan | 41 | Sixteen host calls, thirteen library exports, ten common controls, missing loader and rejection of video on this backend. |
+| D3D12 | 33 | Sixteen host calls, ten common controls, five video cases, balanced COM ownership and failed HRESULT handling. |
+| Metal | 33 | Sixteen host calls, ten common controls, five video cases, callback execution on another thread and balanced object lifetimes. |
+
+1. Keep the full UTF-8 output of `git ls-tree` byte for byte. Preserve line endings when transferring it between machines. The plan digest covers the compact Blood JSON encoding of the plan, including the listing digest, ordered source grants and cases. Use the printed digest directly.
+2. Run the existing binary and a distinct replacement build from the same reviewed inputs. Capture device identity, driver, runtime, toolchain, build flags, compiler output and relevant validation messages. Keep the fixed environment separate from the binary and the selected implementation.
+3. For each host and library entry exercise its return value, writes and failure contract. The common controls cover a clean build, layout, stale handles, overflow, memory bounds, device loss, barrier order, hit and miss, then separate decoded wide and portrait sequences. For video exercise H.264 and HEVC, drain two different streams, fail one session and cancel with work outstanding.
+4. Define the expected observations with the reviewer before testing. Include the case name in each input envelope. Capture ordered frame identities, timestamps, plane layout, decoded pixels and terminal status where applicable. Keep the raw traces for review. Normalize volatile handles and timestamps by a fixed rule agreed up front. Never replace a measured result with a success flag. A different normalized digest blocks this exact comparison. Assess visual quality and performance separately.
+5. Freeze the reviewed reference book. Compare the candidate against that book using the independently recorded SHA-256. A successful comparison still leaves all twelve sources in the pre-removal inventory.
+
+Both books use [the same JSON records](../pkg/cli/parity_check.blood). Use the exact target and case order in the plan. Digests are lowercase SHA-256 values.
+
+| Record | Fields |
+| --- | --- |
+| Book | `version` is 1. Set `role` to `reference` or `candidate`. Include `plan_sha256` and the three `runs`. |
+| Run | `backend`, `device_sha256`, `environment_sha256`, `binary_sha256` and `observations`. Both sides must agree on device and environment. |
+| Observation | `name`, `input_sha256`, `result_sha256`, `trace_sha256`. Inputs are unique per target. Include the role, backend and case in the trace envelope. Each trace must be unique across both books. |
+
+This check compares recorded identities. It cannot authenticate their producer, recover missing raw data or establish that a run used hardware. Independently examine the retained traces and source changes. After an approved change, build the new tree from scratch, rerun the device tests and inspect `audit-source` on the new commit. Require `only_blood_sources` before declaring the migration complete.
+
 ## Release review
 
 Inspect the exact commit, compiler and standard library, locked packages, generated binaries, device libraries, assets and license notices together. Keep the source audit, file provenance and device evidence separate. A clean file inventory alone cannot establish the origin of an asset, the behavior of a driver or the rights to redistribute a vendor SDK.
