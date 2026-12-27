@@ -14,4 +14,6 @@ Use [After Rain](../../docs/after-rain.md#check-the-take-and-a-later-delivery) t
 
 [File inspection](evidence.blood) alone measures quality. It cannot establish a relationship to an approved job. A digest supplied by the same party as the candidate proves neither approval nor rights. The [CLI guide](../cli/README.md#verify-against-a-trusted-job) shows the versioned job format.
 
+Use the [ABBA benchmark guide](../../docs/benchmark.md) to review repeated measurements on one host. The offline checks bind build and workload pins, complete movie, interactive or asset evidence, resource intervals and independent review. Synthetic runs cannot establish a speedup.
+
 Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps and policy checks.
