@@ -106,6 +106,8 @@ test "one fuel pulse warms a wall and leaves a quarter metre of smoke" {
 
 The pulse burns 0.015625 kg in one cell. At a smoke yield of one, the density is 1 kg/m³. The extinction is 8 m⁻¹, so a bound of 7 m⁻¹ fails and the original table stays in force. Over 0.25 m the optical depth is 2. Composite the result as `beam.emission + beam.transmittance * background`. Clip each ray at the nearest opaque surface.
 
+For [thermal source color](../../docs/volumes.md#preserve-the-color-of-a-flame), build `gas.incandescent_volume(optics)?` after the step. The snapshot integrates temperature-dependent XYZ and keeps the original scalar energy ledger. [Fire controls](pyro_thermal_tests.blood) compare two temperatures in both ray directions.
+
 ## Cloth and hair at 240 Hz
 
 [TextileSolver](textile.blood) advances cloth panels and hair guides together in world space. Use metres, seconds, kilograms and radians. Bind a revision to the topology, materials and input streams. Keep the solver beside the room solver on the same integer tick. The room manifest still needs explicit bindings for textile directives.
