@@ -1,0 +1,127 @@
+namespace floki_gpu
+
+// Three packed records share the same bounded reflection and binding
+// checks. Their field names, offsets and scalar layouts are distinct.
+@derive(Copy, Eq)
+priv enum KernelHeader { Flip, Pyro, Bake }
+
+priv fn KernelHeader.size(header: KernelHeader) -> u64 {
+    match header { .Flip => 64, .Pyro | .Bake => 16 }
+}
+
+priv fn kernel_scalar(t: std.json.Cursor, scalar: str) -> bool fails { std.json.Bad } {
+    t.field("kind")?.as_str()? == "scalar" && t.field("scalarType")?.as_str()? == scalar &&
+        reflected_size(t, 4, 4)?
+}
+
+priv fn kernel_field(field: std.json.Cursor, name: str, offset: u64, vector: bool, scalar: str,
+    align: u64) -> bool fails { std.json.Bad } {
+    let t = field.field("type")?
+    if field.field("name")?.as_str()? != name { return false }
+    if vector {
+        return reflected_range(field.field("binding")?, offset, 16, 4)? &&
+            reflected_shape(t, false, scalar)? && reflected_size(t, 16, align)?
+    }
+    reflected_range(field.field("binding")?, offset, 4, 0)? && kernel_scalar(t, scalar)?
+}
+
+priv fn kernel_header(header: KernelHeader, record: std.json.Cursor, target: ShaderTarget)
+    fails { std.json.Bad, ShaderBuildError } {
+    let fields = record.field("fields")?
+    let align: u64 = if target == .Dxil { 4 } else { 16 }
+    if record.field("kind")?.as_str()? != "struct" || !reflected_size(record, header.size(), 16)? {
+        fail .UniformLayout
+    }
+    if header != .Flip {
+        let name = if header == .Pyro { "PyroHeader" } else { "BakeHeader" }
+        if record.field("name")?.as_str()? != name || reflected_count(fields)? != 1 ||
+            !kernel_field(fields.index(0)?, "layoutInfo", 0, true, "uint32", align)? { fail .UniformLayout }
+        return
+    }
+    if record.field("name")?.as_str()? != "FlipConstants" || reflected_count(fields)? != 7 ||
+        !kernel_field(fields.index(0)?, "shape", 0, true, "uint32", align)? ||
+        !kernel_field(fields.index(1)?, "counts", 16, true, "uint32", align)? ||
+        !kernel_field(fields.index(2)?, "impulseDt", 32, true, "float32", align)? ||
+        !kernel_field(fields.index(3)?, "pic", 48, false, "float32", 4)? ||
+        !kernel_field(fields.index(4)?, "h", 52, false, "float32", 4)? ||
+        !kernel_field(fields.index(5)?, "zBase", 56, false, "uint32", 4)? ||
+        !kernel_field(fields.index(6)?, "reserved", 60, false, "uint32", 4)? { fail .UniformLayout }
+}
+
+priv fn kernel_item(t: std.json.Cursor, kind: BufferItem, target: ShaderTarget)
+    -> bool fails { std.json.Bad } {
+    let align: u64 = if target == .Spirv { 16 } else { 4 }
+    match kind {
+        .Header => false,
+        .Float => kernel_scalar(t, "float32")?,
+        .Uint => kernel_scalar(t, "uint32")?,
+        .Float4 => reflected_shape(t, false, "float32")? && reflected_size(t, 16, align)?,
+        .Uint4 => reflected_shape(t, false, "uint32")? && reflected_size(t, 16, align)?,
+        .Marker => {
+            let fields = t.field("fields")?
+            t.field("kind")?.as_str()? == "struct" && t.field("name")?.as_str()? == "Marker" &&
+                reflected_size(t, 32, align)? && reflected_count(fields)? == 2 &&
+                kernel_field(fields.index(0)?, "positionVolume", 0, true, "float32", align)? &&
+                kernel_field(fields.index(1)?, "velocity", 16, true, "float32", align)?
+        },
+    }
+}
+
+priv fn kernel_parameters(header: KernelHeader, spec: ComputeEnvelope, params: std.json.Cursor,
+    target: ShaderTarget, entry: bool) fails { std.json.Bad, ShaderBuildError } {
+    if reflected_count(params)? != spec.slots.len() { fail .Resources }
+    let seen = Set.new<str>()
+    for i in 0..spec.slots.len() {
+        let p = params.index(i)?
+        let name = p.field("name")?.as_str()?
+        if !seen.insert(name.clone()) { fail .Resources }
+        let index = for j in 0..spec.slots.len() {
+            if spec.slots[j].name == name { break j }
+        } else { fail .Resources }
+        let slot = spec.slots[index].slot
+        let writable = spec.slots[index].writable
+        if !reflected_binding(p, target, slot, entry, writable)? { fail .Descriptor { slot } }
+        if entry { continue }
+        let t = p.field("type")?
+        let sizes = t.field("sizes")?
+        if reflected_count(sizes)? != 1 || sizes.index(0)?.field("value")?.as_u64()? != 1 ||
+            sizes.index(0)?.field("kind")?.as_str()? != resource_kind(target, slot, writable) {
+            fail .Descriptor { slot }
+        }
+        if slot == 0 {
+            let v = t.field("elementVarLayout")?
+            if t.field("kind")?.as_str()? != "constantBuffer" ||
+                !reflected_binding(t.field("containerVarLayout")?, target, 0, false, false)? ||
+                !reflected_range(v.field("binding")?, 0, header.size(), 0)? { fail .UniformLayout }
+            kernel_header(header, t.field("elementType")?, target)?
+            kernel_header(header, v.field("type")?, target)?
+        } else {
+            let access = if writable { "readWrite" } else { "read" }
+            if t.field("kind")?.as_str()? != "resource" || t.field("baseShape")?.as_str()? != "structuredBuffer" ||
+                t.str_or("access", "read")? != access ||
+                !kernel_item(t.field("resultType")?, spec.slots[index].item, target)? {
+                fail .Descriptor { slot }
+            }
+        }
+    }
+}
+
+priv fn check_kernel_json(header: KernelHeader, spec: ComputeEnvelope, raw: [u8], target: ShaderTarget)
+    fails { std.json.Bad, ShaderBuildError } {
+    let root = reflection_root(raw)?
+    let main = compute_entry(root, spec.entry, spec.x, spec.y)?
+    kernel_parameters(header, spec, root.field("parameters")?, target, false)?
+    kernel_parameters(header, spec, root.field("globalScope")?.field("parameters")?, target, false)?
+    kernel_parameters(header, spec, main.field("bindings")?, target, true)?
+}
+
+priv fn inspect_kernel(spec: ComputeEnvelope, header: KernelHeader, source: [u8], target: ShaderTarget,
+    reflection: [u8], artifact: [u8]) -> ShaderReceipt fails { ShaderBuildError } {
+    if source.len == 0 || source.len > 1048576 { fail .SourceMismatch }
+    if artifact.len > 64 * 1024 * 1024 { fail .InvalidArtifact }
+    check_kernel_json(header, spec, reflection, target) catch {
+        std.json.Bad { .. } => fail .MalformedReflection,
+        error => fail error,
+    }
+    offline_receipt(spec, std.enc.hex_32(std.hash.blake3(source)), target, reflection, artifact)?
+}
