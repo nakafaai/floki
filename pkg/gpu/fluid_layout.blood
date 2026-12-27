@@ -1,0 +1,171 @@
+namespace floki_gpu
+
+/// Closed offline interfaces. None of these operations opens a device.
+@derive(Copy, Eq)
+pub enum FluidKernel { Scatter, PressureProduct, Correct, Gather, Reaction, Buoyancy, Pressure }
+
+priv fn liquid_kernel(pass: FluidKernel) -> bool {
+    match pass {
+        .Scatter | .PressureProduct | .Correct | .Gather => true,
+        _ => false,
+    }
+}
+
+pub fn FluidKernel.entry(pass: FluidKernel) -> str {
+    if liquid_kernel(pass) { "flokiFlip" } else { "flokiPyro" }
+}
+
+pub fn FluidKernel.uniform_bytes(pass: FluidKernel) -> u64 {
+    if liquid_kernel(pass) { 64 } else { 16 }
+}
+
+priv fn fluid_envelope(pass: FluidKernel) -> ComputeEnvelope {
+    let slots: Vec<ComputeBinding> = [ComputeBinding { slot: 0, name: "params", item: .Header }]
+    if liquid_kernel(pass) {
+        if pass != .Gather {
+            slots.push(ComputeBinding { slot: 1, name: "cells", item: .Float4 })
+        }
+        if pass == .Scatter || pass == .PressureProduct {
+            slots.push(ComputeBinding { slot: 2, name: "ranges", item: .Uint })
+        }
+        if pass == .Scatter || pass == .Gather {
+            slots.push(ComputeBinding { slot: 3, name: "particles", item: .Marker, writable: true })
+            slots.push(ComputeBinding { slot: 4, name: "prior", item: .Float, writable: true })
+        }
+        if pass != .PressureProduct {
+            slots.push(ComputeBinding { slot: 5, name: "field", item: .Float, writable: true })
+        }
+        if pass == .PressureProduct || pass == .Correct {
+            slots.push(ComputeBinding { slot: 6, name: "potential", item: .Float })
+        }
+        if pass == .PressureProduct {
+            slots.push(ComputeBinding { slot: 7, name: "product", item: .Float, writable: true })
+        }
+    } else {
+        slots.push(ComputeBinding { slot: 1, name: "scalars", item: .Float4 })
+        slots.push(ComputeBinding { slot: 2, name: "motion", item: .Float4 })
+        if pass == .Pressure { slots.push(ComputeBinding { slot: 3, name: "links", item: .Uint4 }) }
+        slots.push(ComputeBinding { slot: 4, name: "nextScalars", item: .Float4, writable: true })
+        slots.push(ComputeBinding { slot: 5, name: "nextMotion", item: .Float4, writable: true })
+    }
+    ComputeEnvelope { entry: pass.entry(), x: 64, y: 1, slots }
+}
+
+priv fn fluid_scalar(t: std.json.Cursor, scalar: str) -> bool fails { std.json.Bad } {
+    t.field("kind")?.as_str()? == "scalar" && t.field("scalarType")?.as_str()? == scalar &&
+        reflected_size(t, 4, 4)?
+}
+
+priv fn fluid_field(field: std.json.Cursor, name: str, offset: u64, vector: bool, scalar: str,
+    align: u64) -> bool fails { std.json.Bad } {
+    let t = field.field("type")?
+    if field.field("name")?.as_str()? != name { return false }
+    if vector {
+        return reflected_range(field.field("binding")?, offset, 16, 4)? &&
+            reflected_shape(t, false, scalar)? && reflected_size(t, 16, align)?
+    }
+    reflected_range(field.field("binding")?, offset, 4, 0)? && fluid_scalar(t, scalar)?
+}
+
+priv fn fluid_header(pass: FluidKernel, record: std.json.Cursor, target: ShaderTarget)
+    fails { std.json.Bad, ShaderBuildError } {
+    let fields = record.field("fields")?
+    let align: u64 = if target == .Dxil { 4 } else { 16 }
+    if record.field("kind")?.as_str()? != "struct" || !reflected_size(record, pass.uniform_bytes(), 16)? {
+        fail .UniformLayout
+    }
+    if !liquid_kernel(pass) {
+        if record.field("name")?.as_str()? != "PyroHeader" || reflected_count(fields)? != 1 ||
+            !fluid_field(fields.index(0)?, "layoutInfo", 0, true, "uint32", align)? { fail .UniformLayout }
+        return
+    }
+    if record.field("name")?.as_str()? != "FlipConstants" || reflected_count(fields)? != 7 ||
+        !fluid_field(fields.index(0)?, "shape", 0, true, "uint32", align)? ||
+        !fluid_field(fields.index(1)?, "counts", 16, true, "uint32", align)? ||
+        !fluid_field(fields.index(2)?, "impulseDt", 32, true, "float32", align)? ||
+        !fluid_field(fields.index(3)?, "pic", 48, false, "float32", 4)? ||
+        !fluid_field(fields.index(4)?, "h", 52, false, "float32", 4)? ||
+        !fluid_field(fields.index(5)?, "zBase", 56, false, "uint32", 4)? ||
+        !fluid_field(fields.index(6)?, "reserved", 60, false, "uint32", 4)? { fail .UniformLayout }
+}
+
+priv fn fluid_item(t: std.json.Cursor, kind: BufferItem, target: ShaderTarget)
+    -> bool fails { std.json.Bad } {
+    let align: u64 = if target == .Spirv { 16 } else { 4 }
+    match kind {
+        .Header => false,
+        .Float => fluid_scalar(t, "float32")?,
+        .Uint => fluid_scalar(t, "uint32")?,
+        .Float4 => reflected_shape(t, false, "float32")? && reflected_size(t, 16, align)?,
+        .Uint4 => reflected_shape(t, false, "uint32")? && reflected_size(t, 16, align)?,
+        .Marker => {
+            let fields = t.field("fields")?
+            t.field("kind")?.as_str()? == "struct" && t.field("name")?.as_str()? == "Marker" &&
+                reflected_size(t, 32, align)? && reflected_count(fields)? == 2 &&
+                fluid_field(fields.index(0)?, "positionVolume", 0, true, "float32", align)? &&
+                fluid_field(fields.index(1)?, "velocity", 16, true, "float32", align)?
+        },
+    }
+}
+
+priv fn fluid_parameters(pass: FluidKernel, spec: ComputeEnvelope, params: std.json.Cursor,
+    target: ShaderTarget, entry: bool) fails { std.json.Bad, ShaderBuildError } {
+    if reflected_count(params)? != spec.slots.len() { fail .Resources }
+    let seen = Set.new<str>()
+    for i in 0..spec.slots.len() {
+        let p = params.index(i)?
+        let name = p.field("name")?.as_str()?
+        if !seen.insert(name.clone()) { fail .Resources }
+        let index = for j in 0..spec.slots.len() {
+            if spec.slots[j].name == name { break j }
+        } else { fail .Resources }
+        let slot = spec.slots[index].slot
+        let writable = spec.slots[index].writable
+        if !reflected_binding(p, target, slot, entry, writable)? { fail .Descriptor { slot } }
+        if entry { continue }
+        let t = p.field("type")?
+        let sizes = t.field("sizes")?
+        if reflected_count(sizes)? != 1 || sizes.index(0)?.field("value")?.as_u64()? != 1 ||
+            sizes.index(0)?.field("kind")?.as_str()? != resource_kind(target, slot, writable) {
+            fail .Descriptor { slot }
+        }
+        if slot == 0 {
+            let v = t.field("elementVarLayout")?
+            if t.field("kind")?.as_str()? != "constantBuffer" ||
+                !reflected_binding(t.field("containerVarLayout")?, target, 0, false, false)? ||
+                !reflected_range(v.field("binding")?, 0, pass.uniform_bytes(), 0)? { fail .UniformLayout }
+            fluid_header(pass, t.field("elementType")?, target)?
+            fluid_header(pass, v.field("type")?, target)?
+        } else {
+            let access = if writable { "readWrite" } else { "read" }
+            if t.field("kind")?.as_str()? != "resource" || t.field("baseShape")?.as_str()? != "structuredBuffer" ||
+                t.str_or("access", "read")? != access ||
+                !fluid_item(t.field("resultType")?, spec.slots[index].item, target)? {
+                fail .Descriptor { slot }
+            }
+        }
+    }
+}
+
+priv fn check_fluid_json(pass: FluidKernel, spec: ComputeEnvelope, raw: [u8], target: ShaderTarget)
+    fails { std.json.Bad, ShaderBuildError } {
+    let root = reflection_root(raw)?
+    let main = compute_entry(root, spec.entry, spec.x, spec.y)?
+    fluid_parameters(pass, spec, root.field("parameters")?, target, false)?
+    fluid_parameters(pass, spec, root.field("globalScope")?.field("parameters")?, target, false)?
+    fluid_parameters(pass, spec, main.field("bindings")?, target, true)?
+}
+
+/// The caller must compare source bytes with the physics generator. This
+/// package knows the packed layout but does not depend on the simulation.
+pub fn FluidKernel.inspect(pass: FluidKernel, source: [u8], target: ShaderTarget,
+    reflection: [u8], artifact: [u8]) -> ShaderReceipt fails { ShaderBuildError } {
+    if source.len == 0 || source.len > 1048576 { fail .SourceMismatch }
+    if artifact.len > 64 * 1024 * 1024 { fail .InvalidArtifact }
+    let spec = fluid_envelope(pass)
+    check_fluid_json(pass, spec, reflection, target) catch {
+        std.json.Bad { .. } => fail .MalformedReflection,
+        error => fail error,
+    }
+    offline_receipt(spec, std.enc.hex_32(std.hash.blake3(source)), target, reflection, artifact)?
+}
