@@ -1,0 +1,307 @@
+namespace floki_render.transport
+
+/// Plain multiple importance sampling is the reference. ReSTIR replaces
+/// direct lighting only at the first scattering vertex.
+@derive(Copy, Eq)
+pub enum Direct { Mis, Reservoir(Reuse) }
+
+@derive(Eq)
+pub struct Config {
+    pub frame: Frame = Frame {}
+    pub seed: u64 = 0
+    pub bounces: u64 = 6
+    pub roulette_start: u64 = 3
+    pub direct: Direct = .Mis
+}
+
+/// Camera clip distances are in metres. Only the primary ray is clipped.
+/// Donors occupy a contiguous range in the immutable input history.
+@derive(Eq)
+pub struct Request {
+    pub ray: floki_math.Ray
+    pub pixel: u64
+    pub sample: u64
+    pub near_m: f64 = 0.0
+    pub far_m: f64 = std.f64.MAX
+    pub donor_start: u64 = 0
+    pub donor_count: u64 = 0
+}
+
+@derive(Eq)
+pub struct Sample {
+    pub primary: floki_math.Vec3 = ZERO
+    pub direct: floki_math.Vec3 = ZERO
+    pub indirect: floki_math.Vec3 = ZERO
+    pub history: Option<Reservoir> = .None
+    pub rays: u64 = 0
+    pub shadows: u64 = 0
+    pub roulette_stop: bool = false
+}
+
+pub fn Sample.radiance(s: Sample) -> floki_math.Vec3 {
+    s.primary.add(s.direct).add(s.indirect)
+}
+
+priv struct Path {
+    priv ray: floki_math.Ray
+    priv rng: floki_core.Seed
+    priv throughput: floki_math.Vec3
+    priv previous_pdf: f64 = 0.0
+    priv omit_emitter: bool = false
+}
+
+@derive(Copy)
+priv struct HitJob {
+    priv lane: u64
+    priv hit: Hit
+}
+
+priv struct ScatterJob {
+    priv lane: u64
+    priv vertex: Vertex
+}
+
+priv struct ShadowJob {
+    priv lane: u64
+    priv link: Connection
+    priv contribution: floki_math.Vec3
+}
+
+@derive(Copy)
+priv struct Contribution {
+    priv lane: u64
+    priv bounces: u64
+    priv color: floki_math.Vec3
+}
+
+/// Every wave has at most one ray, hit, scatter, shadow and queued contribution
+/// per active lane. Surface emission is accumulated immediately, since the
+/// same vertex may also cast a shadow ray. All buffers survive across calls.
+pub struct Queue {
+    priv capacity: u64
+    priv paths: Vec<Path>
+    priv rays: Vec<u64>
+    priv hits: Vec<HitJob>
+    priv scatters: Vec<ScatterJob>
+    priv shadows: Vec<ShadowJob>
+    priv contributions: Vec<Contribution>
+    priv samples: Vec<Sample>
+}
+
+pub const MAX_LANES: u64 = 16384
+
+pub fn Queue.new(capacity: u64) -> Queue fails { floki_core.FlokiError } {
+    if capacity == 0 || capacity > MAX_LANES { fail .OutOfRange }
+    Queue {
+        capacity, paths: Vec.with_capacity<Path>(capacity), rays: Vec.with_capacity<u64>(capacity),
+        hits: Vec.with_capacity<HitJob>(capacity), scatters: Vec.with_capacity<ScatterJob>(capacity),
+        shadows: Vec.with_capacity<ShadowJob>(capacity), contributions: Vec.with_capacity<Contribution>(capacity),
+        samples: Vec.with_capacity<Sample>(capacity),
+    }
+}
+
+/// Allocated queue payload, excluding the owning struct and allocator metadata.
+pub fn Queue.buffer_bytes(q: Queue) -> u64 {
+    q.paths.cap() * std.mem.size_of<Path>() + q.rays.cap() * std.mem.size_of<u64>() +
+        q.hits.cap() * std.mem.size_of<HitJob>() + q.scatters.cap() * std.mem.size_of<ScatterJob>() +
+        q.shadows.cap() * std.mem.size_of<ShadowJob>() + q.contributions.cap() * std.mem.size_of<Contribution>() +
+        q.samples.cap() * std.mem.size_of<Sample>()
+}
+
+priv fn sample_rng(config: Config, pixel: u64, sample: u64) -> floki_core.Seed {
+    let rng = floki_core.Seed { state: config.seed }
+    for key in [config.frame.view, config.frame.cut, config.frame.index, pixel, sample] {
+        rng.state ^= key
+        rng.state = rng.next()
+    }
+    rng
+}
+
+priv fn check_config(config: Config) -> () fails { floki_core.FlokiError } {
+    if config.bounces > 128 { fail .OutOfRange }
+    if config.direct is .Reservoir(options) { check_reuse(options)? }
+}
+
+priv fn begin_batch(mut q: Queue, config: Config, requests: [Request], donors: u64)
+    -> () fails { floki_core.FlokiError } {
+    if requests.len > q.capacity { fail .OutOfRange }
+    check_config(config)?
+    q.samples.clear()
+    q.paths.clear()
+    q.rays.clear()
+    for i in 0..requests.len {
+        let request: view Request = requests[i]
+        if request.donor_count > 8 || request.donor_start > donors ||
+            request.donor_count > donors - request.donor_start { fail .OutOfRange }
+        if request.donor_count > 0 && (config.direct == .Mis || config.bounces == 0) {
+            fail .Invalid { field: "transport.donors" }
+        }
+        if !(request.near_m >= 0.0 && request.far_m > request.near_m && std.f64.is_finite(request.far_m)) {
+            fail .Invalid { field: "transport.clip" }
+        }
+        let ray = primary_ray(request.ray)?
+        q.paths.push(Path {
+            ray, rng: sample_rng(config, request.pixel, request.sample),
+            throughput: floki_math.vec3(1.0, 1.0, 1.0),
+        })
+        q.rays.push(i)
+        q.samples.push(Sample {})
+    }
+}
+
+priv fn intersect_wave(mut q: Queue, world: World, requests: [Request], depth: u64) {
+    q.hits.clear()
+    for i in q.rays {
+        let near = if depth == 0 { requests[i].near_m } else { 0.0 }
+        let far = if depth == 0 { requests[i].far_m } else { std.f64.MAX }
+        let hit = closest(world, q.paths[i].ray, near, far, .None)
+        q.hits.push(HitJob { lane: i, hit })
+        q.samples[i].rays += 1
+    }
+    q.rays.clear()
+}
+
+priv fn accumulate(mut s: Sample, bounces: u64, color: floki_math.Vec3) -> () fails { floki_core.FlokiError } {
+    if bounces == 0 {
+        s.primary = color
+    } else if bounces == 1 {
+        s.direct = s.direct.add(color)
+    } else {
+        s.indirect = s.indirect.add(color)
+    }
+    let _ = radiance(s.radiance())?
+}
+
+priv fn resolve_hits(mut q: Queue, world: World, depth: u64, limit: u64) -> () fails { floki_core.FlokiError } {
+    q.scatters.clear()
+    q.shadows.clear()
+    q.contributions.clear()
+    for job in q.hits {
+        let i = job.lane
+        let p: view Path = q.paths[i]
+        let h = job.hit
+        match h.contact {
+            .Face(index) => {
+                let emission = world.geometry[index].emission
+                if emission != ZERO {
+                    accumulate(mut q.samples[i], depth, multiply(p.throughput, emission))?
+                }
+                if depth < limit {
+                    let vertex = surface_point(world.geometry[index], p.ray, h)
+                    q.scatters.push(ScatterJob { lane: i, vertex })
+                }
+            },
+            .Miss => q.contributions.push(Contribution {
+                lane: i, bounces: depth, color: multiply(p.throughput, world.sky),
+            }),
+            .Light(slot) => {
+                if !p.omit_emitter {
+                    let le = emitted(world, slot, p.ray, h.distance, p.previous_pdf)
+                    q.contributions.push(Contribution { lane: i, bounces: depth, color: multiply(p.throughput, le) })
+                }
+            },
+        }
+    }
+}
+
+priv fn direct_light<B: Bsdf>(world: World, b: B, vertex: Vertex, mode: Direct, frame: Frame,
+    request: Request, donors: [Reservoir], mut rng: floki_core.Seed, mut sample: Sample)
+    -> Option<(Connection, f64)> fails { floki_core.FlokiError } {
+    match mode {
+        .Mis => {
+            if world.lamps.is_empty() { return .None }
+            let y = propose(world, mut rng)
+            let .Some(link) = connect(world, b, vertex, y)? else { return .None }
+            let mis = if link.light_pdf == 0.0 { 1.0 } else { power(link.light_pdf, link.bsdf_pdf) }
+            .Some((link, mis / y.proposal))
+        },
+        .Reservoir(options) => {
+            let start = request.donor_start
+            let history = donors[start..start + request.donor_count]
+            let pick = resample(world, b, vertex, frame, request.pixel, options, history, mut rng)?
+            let scale = if pick.link.is_some() { normalization(pick.record.weights) } else { 0.0 }
+            sample.history = .Some(pick.record)
+            let .Some(link) = pick.link else { return .None }
+            .Some((link, scale))
+        },
+    }
+}
+
+// Roulette is an independent thinning step. Its reciprocal belongs in the
+// throughput. The matched directional PDFs used for MIS stay unchanged.
+priv fn continue_path<B: Bsdf>(mut p: Path, b: B, v: Vertex, mode: Direct, roulette: bool,
+    mut sample: Sample) -> bool fails { floki_core.FlokiError } {
+    let choice = p.rng.unit()
+    let uv = random_pair(mut p.rng)
+    let .Some(s) = b.sample(v, floki_math.vec3(choice, uv.x, uv.y))? else { return false }
+    if !valid_scatter(s, v) { fail .Invalid { field: "transport.scatter" } }
+    let beta = radiance(multiply(p.throughput, s.weight))?
+    if largest(beta) == 0.0 { return false }
+    if roulette {
+        let survive = std.f64.clamp(largest(beta), 0.05, 0.95)
+        if p.rng.unit() >= survive {
+            sample.roulette_stop = true
+            return false
+        }
+        beta = radiance(beta.scale(1.0 / survive))?
+    }
+    p.throughput = beta
+    p.ray = floki_math.Ray { origin: v.position, direction: s.wi }
+    p.previous_pdf = if s.delta { 0.0 } else { s.pdf }
+    p.omit_emitter = mode != .Mis && !s.delta
+    true
+}
+
+priv fn scatter_wave<B: Bsdf>(mut q: Queue, world: World, b: B, config: Config, requests: [Request],
+    donors: [Reservoir], depth: u64) -> () fails { floki_core.FlokiError } {
+    let mode = if depth == 0 { config.direct } else { Direct.Mis }
+    let roulette = config.roulette_start > 0 && depth + 1 >= config.roulette_start
+    for job in q.scatters {
+        let i = job.lane
+        // Keep continuation draws invariant under changes in the candidate budget.
+        let lighting = floki_core.Seed { state: q.paths[i].rng.next() }
+        let direct = direct_light(world, b, job.vertex, mode, config.frame,
+            requests[i], donors, mut lighting, mut q.samples[i])?
+        if direct is .Some(pair) {
+            let (link, factor) = pair
+            let color = multiply(q.paths[i].throughput, link.integrand).scale(factor)
+            q.shadows.push(ShadowJob { lane: i, link, contribution: radiance(color)? })
+        }
+        if continue_path(mut q.paths[i], b, job.vertex, mode, roulette, mut q.samples[i])? { q.rays.push(i) }
+    }
+}
+
+priv fn finish_wave(mut q: Queue, world: World, depth: u64) -> () fails { floki_core.FlokiError } {
+    for s in q.shadows {
+        q.samples[s.lane].shadows += 1
+        if visible(world, s.link) {
+            q.contributions.push(Contribution { lane: s.lane, bounces: depth + 1, color: s.contribution })
+        }
+    }
+    for add in q.contributions {
+        accumulate(mut q.samples[add.lane], add.bounces, add.color)?
+    }
+}
+
+/// Results borrow the queue in request order. The last ray collects emission
+/// or the sky, but never launches another scattering event.
+pub fn Queue.trace<B: Bsdf>(mut q: Queue, world: World, b: B, config: Config,
+    requests: [Request], donors: [Reservoir]) -> [Sample] from { q } fails { floki_core.FlokiError } {
+    begin_batch(mut q, config, requests, donors.len)?
+    intersect_wave(mut q, world, requests, 0)
+    trace_hits(mut q, world, b, config, requests, donors)?
+}
+
+priv fn trace_hits<B: Bsdf>(mut q: Queue, world: World, b: B, config: Config,
+    requests: [Request], donors: [Reservoir]) -> [Sample] from { q } fails { floki_core.FlokiError } {
+    for depth in 0..=config.bounces {
+        if depth > 0 {
+            if q.rays.is_empty() { break }
+            intersect_wave(mut q, world, requests, depth)
+        }
+        resolve_hits(mut q, world, depth, config.bounces)?
+        scatter_wave(mut q, world, b, config, requests, donors, depth)?
+        finish_wave(mut q, world, depth)?
+    }
+    q.samples.view_of()
+}
