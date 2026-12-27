@@ -61,31 +61,78 @@ pub struct Tile {
     pub jitter: bool = true
 }
 
-priv fn check_tile(camera: Camera, tile: Tile) -> u64 fails { floki_core.FlokiError } {
+priv fn check_tile(extent: floki_core.Extent, tile: Tile) -> u64 fails { floki_core.FlokiError } {
     let count = tile.extent.width.to_u64() * tile.extent.height.to_u64()
     if count == 0 || count > 65536 || tile.samples == 0 || tile.samples > 16777216 / count ||
         tile.first_sample > std.u64.MAX - (tile.samples - 1) ||
-        tile.x > camera.extent.width || tile.extent.width > camera.extent.width - tile.x ||
-        tile.y > camera.extent.height || tile.extent.height > camera.extent.height - tile.y { fail .OutOfRange }
+        tile.x > extent.width || tile.extent.width > extent.width - tile.x ||
+        tile.y > extent.height || tile.extent.height > extent.height - tile.y { fail .OutOfRange }
     count
 }
 
-priv fn camera_request(camera: Camera, config: Config, tile: Tile, ordinal: u64) -> Request {
+@derive(Copy)
+priv struct FilmSample {
+    priv x: u32
+    priv y: u32
+    priv pixel: u64
+    priv sample: u64
+    priv offset: floki_math.Vec2
+}
+
+// Absolute sample coordinates keep a crop independent of the queue size
+// and origin. Both camera paths consume the same two independent draws.
+priv fn film_sample(extent: floki_core.Extent, config: Config, tile: Tile, ordinal: u64) -> FilmSample {
     let sample = tile.first_sample + ordinal % tile.samples
     let lane = ordinal / tile.samples
     let x = tile.x.to_u64() + lane % tile.extent.width.to_u64()
     let y = tile.y.to_u64() + lane / tile.extent.width.to_u64()
-    let pixel = x + y * camera.extent.width.to_u64()
+    let pixel = x + y * extent.width.to_u64()
     let uv = floki_math.Vec2 { x: 0.5, y: 0.5 }
     if tile.jitter {
         let rng = sample_rng(config, pixel, sample)
         rng.state ^= 0x7d1ef2db06a41c39
         uv = random_pair(mut rng)
     }
+    FilmSample { x: x.to_u32(), y: y.to_u32(), pixel, sample, offset: uv }
+}
+
+priv fn camera_request(camera: Camera, config: Config, tile: Tile, ordinal: u64) -> Request {
+    let point = film_sample(camera.extent, config, tile, ordinal)
+    let x = point.x
+    let y = point.y
+    let uv = point.offset
     let sx = 2.0 * (x.to_f64() + uv.x) / camera.extent.width.to_f64() - 1.0
     let sy = 1.0 - 2.0 * (y.to_f64() + uv.y) / camera.extent.height.to_f64()
     let dir = camera.forward.add(camera.right.scale(sx)).add(camera.up.scale(sy))
-    Request { ray: floki_math.Ray { origin: camera.eye, direction: dir }, pixel, sample }
+    Request { ray: floki_math.Ray { origin: camera.eye, direction: dir },
+        pixel: point.pixel, sample: point.sample, offset: uv }
+}
+
+// Keep the accumulation order fixed when a queue splits a pixel across
+// batches. The two camera models differ only in ray generation and tracing.
+priv struct Film {
+    priv tile: Tile
+    priv rows: Vec<Moments>
+    priv first: u64 = 0
+    priv total: u64
+    priv requests: Vec<Request>
+}
+
+priv fn Film.new(extent: floki_core.Extent, tile: Tile, config: Config, capacity: u64)
+    -> Film fails { floki_core.FlokiError } {
+    check_config(config)?
+    let pixels = check_tile(extent, tile)?
+    let total = pixels * tile.samples
+    Film { tile, total, rows: Vec.filled<Moments>(pixels, Moments {}),
+        requests: Vec.with_capacity<Request>(std.num.min(total, capacity)) }
+}
+
+priv fn Film.record(mut film: Film, samples: [Sample]) -> () fails { floki_core.FlokiError } {
+    for i in 0..samples.len {
+        film.rows[(film.first + i) / film.tile.samples].record(samples[i].radiance())?
+    }
+    film.first += samples.len
+    film.requests.clear()
 }
 
 /// Render a small reference window into row-major RGB moments. Global pixel
@@ -93,22 +140,33 @@ priv fn camera_request(camera: Camera, config: Config, tile: Tile, ordinal: u64)
 /// To reuse external history, supply reprojected donor spans to Queue.trace.
 pub fn Queue.render<B: Bsdf>(mut q: Queue, world: World, b: B, config: Config,
     camera: Camera, tile: Tile) -> Vec<Moments> fails { floki_core.FlokiError } {
-    check_config(config)?
-    let pixels = check_tile(camera, tile)?
-    let total = pixels * tile.samples
-    let rows = Vec.filled<Moments>(pixels, Moments {})
-    let requests = Vec.with_capacity<Request>(std.num.min(total, q.capacity))
+    let film = Film.new(camera.extent, tile, config, q.capacity)?
     let donors: Vec<Reservoir> = []
-    let first: u64 = 0
-    while first < total {
-        let batch = std.num.min(total - first, q.capacity)
-        requests.clear()
-        for i in 0..batch { requests.push(camera_request(camera, config, tile, first + i)) }
-        let samples = q.trace(world, b, config, requests, donors)?
-        for i in 0..batch {
-            rows[(first + i) / tile.samples].record(samples[i].radiance())?
-        }
-        first += batch
+    while film.first < film.total {
+        let batch = std.num.min(film.total - film.first, q.capacity)
+        for i in 0..batch { film.requests.push(camera_request(camera, config, tile, film.first + i)) }
+        let samples = q.trace(world, b, config, film.requests, donors)?
+        film.record(samples)?
     }
-    rows
+    film.rows
+}
+
+/// Accumulate a scene-linear crop through a bound camera without
+/// constructing a second projection. No external history is consumed.
+pub fn Queue.render_scene(mut q: Queue, scene: floki_render.PbrScene, config: Config,
+    tile: Tile) -> Vec<Moments> fails { floki_core.FlokiError } {
+    if config.frame != scene.config().frame { fail .Invalid { field: "transport.frame" } }
+    let extent = scene.extent()
+    let film = Film.new(extent, tile, config, q.capacity)?
+    let donors: Vec<Reservoir> = []
+    while film.first < film.total {
+        let batch = std.num.min(film.total - film.first, q.capacity)
+        for i in 0..batch {
+            let at = film_sample(extent, config, tile, film.first + i)
+            film.requests.push(scene.request_at(at.x, at.y, at.sample, at.offset)?)
+        }
+        let samples = q.trace_scene(scene, config, film.requests, donors)?
+        film.record(samples)?
+    }
+    film.rows
 }

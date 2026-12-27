@@ -58,3 +58,20 @@ let rgb = samples[0].radiance()
 - For [LOD selection](pbr_lod.blood), construct `PbrCamera` from the projection alone. Supply view-space bounds, resident mesh levels and the previous mesh ID per object and view. Reset on cuts. Inspect `within_budget` if the wanted mesh is missing.
 
 Run `blood --frozen test pkg/render/pbr_scene_v2_tests.blood pkg/render/pbr_furnace_tests.blood pkg/render/pbr_cluster_tests.blood pkg/render/transport_tests.blood` for the shared CPU path, white furnace, overflow and transport controls.
+
+### Render a scene tile through the original lens
+
+Use the bound view to keep the optical shift, roll, clipping and per-face identity. This example samples a 16 by 16 region of a larger exposure. Set `jitter: false` for exactly the same primary ray as a pixel pick. With jitter enabled, the sample address includes the absolute pixel and sample numbers. Splitting a window or changing the queue capacity preserves the statistics.
+
+```blood
+let patch = floki_render.transport.Tile {
+    x: 8, y: 8, extent: floki_core.Extent { width: 16, height: 16 },
+    first_sample: 0, samples: 32, jitter: true,
+}
+let queue = floki_render.transport.Queue.new(256)?
+let rows = queue.render_scene(bound, bound.config(), patch)?
+let mean = rows[0].mean
+let variance = rows[0].variance()
+```
+
+[Queue.render_scene](transport_image.blood) returns row-major scene-linear moments and uses no external history. A tile holds at most 65,536 pixels and 16,777,216 sample requests in total. For a custom sample pattern, call `bound.request_at(x, y, sample, offset)?` with both components in the half-open interval from 0 to 1, measured from the pixel's top left. The primary ray and clip interval must match that address.
