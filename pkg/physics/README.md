@@ -105,3 +105,52 @@ test "one fuel pulse warms a wall and leaves a quarter metre of smoke" {
 ```
 
 The pulse burns 0.015625 kg in one cell. At a smoke yield of one, the density is 1 kg/m³. The extinction is 8 m⁻¹, so a bound of 7 m⁻¹ fails and the original table stays in force. Over 0.25 m the optical depth is 2. Composite the result as `beam.emission + beam.transmittance * background`. Clip each ray at the nearest opaque surface.
+
+## Cloth and hair at 240 Hz
+
+[TextileSolver](textile.blood) advances cloth panels and hair guides together in world space. Use metres, seconds, kilograms and radians. Bind a revision to the topology, materials and input streams. Keep the solver beside the room solver on the same integer tick. The room manifest still needs explicit bindings for textile directives.
+
+### Catch a spray drop as cloth lands
+
+This example starts at three seconds, frame 90 at 30 fps and sample 144000 at 48 kHz. A panel catches one drop at vertex 100 and hits the floor during the next tick. The room advances only after the textile step succeeds.
+
+```blood
+test "a spray drop wets the landing panel at tick 720" {
+    let grid = floki_physics.GridSpec {
+        origin: floki_math.vec3(-0.5, 0.0, -0.5), cell: 0.25, width: 4, height: 8, depth: 4,
+    }
+    let room = floki_physics.WorldSolver.new(grid, floki_core.Seed { state: 47 })?
+    room.advance_to(720, [])?
+    let corner = floki_math.vec3(0.0, 0.0023, 0.0)
+    let panel = floki_physics.Cloth.grid(corner, floki_math.vec3(0.1, 0.0, 0.0),
+        floki_math.vec3(0.0, 0.0, 0.1), 2, 2, floki_physics.ContactMaterial { thickness: 0.002 })?
+    let fall = floki_math.vec3(0.0, -0.25, 0.0)
+    for node in mut panel.nodes { node.velocity = fall }
+    room.fluid.pour(corner, fall, 1e-8)?
+    let clock = floki_physics.TextileClock { revision: 1, tick: room.tick }
+    let solver = floki_physics.TextileSolver.new(clock, 100, [panel], [])?
+    let hit = floki_physics.TextilePickup { node_id: 100, spray_id: room.fluid.spray[0].id }
+    let scene = floki_physics.ContactScene { bodies: [] }
+    let drive = solver.drive()
+    let report = solver.step_spray(move drive, scene, mut room, [hit])?
+    assert report.accepted && report.contacts.contacts > 0
+    assert room.fluid.spray.is_empty() && report.reactions.len() == 1
+    assert std.f64.abs(solver.water_mass(100)? - 0.00001) < 1e-16
+    room.advance_to(report.clock.tick, [])?
+    assert room.tick == 721 && room.tick == solver.clock().tick
+}
+```
+
+[step_spray](textile_spray.blood) takes whole drops already touching a free vertex at the opening boundary. Supply unique spray IDs in increasing node ID order and leave the drive's loads empty. The solver checks the sum of the vertex and drop radii. Use a separate collision query for drops that arrive between boundaries.
+
+On acceptance the room loses the selected drops. Each reaction records the mass and momentum already removed at the drop centre. Keep the remaining `spin` in the angular momentum ledger. Point particles cannot store it. For an off-centre pickup the total angular impulse about the origin is `point.cross(momentum).add(spin)`.
+
+### Bind, step and replay
+
+- Build panels with `Cloth.grid` or `Cloth.garment` and mark pins before binding. Use `Strand.new` or import equally spaced [guide points](strand_guide.blood) with `Strand.from_guide` and a material director. Attach kinematic tips at bind time. Reserve consecutive IDs for panel vertices followed by guide vertices. Face indices address `nodes()`.
+- Use [bind_volume](textile_volume.blood) for signed tetrahedra between noncoplanar panel nodes. Use [bind_clump](strand_clump.blood) for a tension link that acts only when both guides are wet. Each surface contributes its own half-thickness to [contact separation](textile_contact.blood).
+- Start each [step](textile_step.blood) with `drive()`. Update world pin targets and scalp rotations. Provide both endpoints of moving obstacles in `ContactScene`. A successful solve advances one tick. On rejection the solver keeps the opening state and emits no reactions or support impulse. Inspect `accepted` even if contacts converged.
+- For arbitrary [water transfers](textile_water.blood), use `step` with at most one load per free vertex in increasing ID order. Absorption takes cubic metres at the donor velocity. Drainage leaves at the node velocity before any separate impulse. Apply each accepted reaction once to the liquid ledger, including signed kilograms, momentum and spin. Keep attached mass out of that ledger. Wetness saturates at the dry mass.
+- Share [primitives and strand samples](strand_samples.blood) and `follow()` across cameras. Followers interpolate matched guides and have no independent collisions. Save `encode()` beside the room checkpoint at a common boundary. [Restore](textile_checkpoint.blood) against the original bindings and expected revision and tick.
+
+Run `blood --frozen test pkg/physics/textile_spray_tests.blood --engine native` for a simultaneous panel and guide pickup, swept contact, runoff, rollback and byte-exact replay. The [motion tests](textile_motion_tests.blood) cover 2,400 ticks with a rotating shoulder and a separate two-layer drape.

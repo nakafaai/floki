@@ -1,0 +1,312 @@
+namespace floki_physics
+
+/// The world tick is fixed. Refinement divides that whole tick by powers of
+/// two. Limits apply after the coupled solve, including the last contact pass.
+@derive(Copy, Eq)
+pub struct TextileLimits {
+    pub substeps: u64 = 1
+    pub max_substeps: u64 = 8
+    pub travel: f64 = 0.05
+    pub turn: f64 = 0.8
+    pub rod_strain: f64 = 0.08
+    pub volume_error: f64 = 0.1
+}
+
+@derive(Eq)
+pub struct TextileDrive {
+    pub clock: TextileClock
+    pub pins: Vec<TextilePin>
+    pub wind: floki_math.Vec3
+    pub loads: Vec<TextileLoad> = []
+    pub limits: TextileLimits = TextileLimits {}
+}
+
+pub fn TextileSolver.drive(s: TextileSolver) -> TextileDrive {
+    TextileDrive { clock: s.clock, pins: s.pins(), wind: world_zero() }
+}
+
+@derive(Copy, Eq)
+pub enum TextileLimit { Contact, Travel, Turn, Strain, Volume, Degenerate }
+
+@derive(Copy, Eq)
+pub struct TextileRejection {
+    pub reason: TextileLimit
+    pub substeps: u64
+    pub attempted: u64
+}
+
+@derive(Eq)
+pub struct TextileReport {
+    pub clock: TextileClock
+    pub accepted: bool = false
+    pub attempts: u64
+    pub rejected: Option<TextileRejection> = .None
+    pub contacts: ContactStats
+    pub max_travel: f64 = 0.0
+    pub max_turn: f64 = 0.0
+    pub max_twist: f64 = 0.0
+    pub max_bend: f64 = 0.0
+    pub max_volume_error: f64 = 0.0
+    /// Net impulse delivered by dynamic particles to all pins and obstacles.
+    /// Excludes prescribed node inertia and the separate water exchange.
+    pub boundary_impulse: floki_math.Vec3
+    pub reactions: Vec<TextileReaction> = []
+}
+
+priv fn check_textile_drive(s: TextileSolver, d: TextileDrive) -> () fails { floki_core.FlokiError } {
+    if d.clock != s.clock { fail .Invalid { field: "textile.clock" } }
+    let _ = floki_core.time_at(floki_core.FrameIndex { value: s.clock.tick + 1 }, .Hz240)?
+    let m = d.limits
+    if !(m.substeps >= 1 && m.substeps <= m.max_substeps && m.max_substeps <= 32 &&
+        (m.substeps & (m.substeps - 1)) == 0 && (m.max_substeps & (m.max_substeps - 1)) == 0 &&
+        m.travel > 0.0 && std.f64.is_finite(m.travel) && m.turn > 0.0 && m.turn < std.f64.PI &&
+        m.rod_strain > 0.0 && m.rod_strain < 1.0 && m.volume_error > 0.0 && m.volume_error < 1.0) {
+        fail .Invalid { field: "textile.limits" }
+    }
+    if !textile_valid(d.wind) || s.pins.len() != d.pins.len() || d.loads.len() > s.nodes.len() {
+        fail .Invalid { field: "textile.drive" }
+    }
+    for i in 0..s.pins.len() {
+        let p = d.pins[i]
+        if p.id != s.pins[i].id || !textile_valid(p.target) || p.head.is_some() != s.pins[i].head.is_some() {
+            fail .Invalid { field: "textile.pin" }
+        }
+        if p.head is .Some(q) && !textile_unit(q) { fail .Invalid { field: "textile.rotation" } }
+    }
+}
+
+// Use the original tick endpoints even when retrying after a later substep.
+// Lerp from an already advanced pin would overshoot and distort its velocity.
+priv fn textile_attach(mut s: TextileSolver, start: [TextilePin], end: [TextilePin], t: f64) -> f64 {
+    let peak = 0.0
+    for i in 0..s.pins.len() {
+        let a = start[i]
+        let b = end[i]
+        let target = if t == 1.0 { b.target } else { a.target.lerp(b.target, t) }
+        s.nodes[a.id - s.first_id].position = target
+        s.pins[i].target = target
+        if a.head is .Some(q) {
+            let r = b.head ?? q
+            let head = if t == 1.0 { r } else { turn_frame(q, rotation_delta(r, q).scale(t)) }
+            let previous = s.pins[i].head ?? q
+            peak = std.f64.max(peak, rotation_delta(head, previous).length())
+            s.pins[i].head = .Some(head)
+        }
+    }
+    peak
+}
+
+priv fn textile_predict(mut s: TextileSolver, before: [Particle], wind: floki_math.Vec3, h: f64) -> f64 {
+    let forces = Vec.filled(s.nodes.len(), world_zero())
+    for k in 0..s.panels.len() {
+        let skin = s.surfaces[k]
+        let f = s.panels[k].fabric
+        for face in skin.faces {
+            let share = wind_force(before, face, wind, f).scale(1.0 / 3.0)
+            forces[face.a] = forces[face.a].add(share)
+            forces[face.b] = forces[face.b].add(share)
+            forces[face.c] = forces[face.c].add(share)
+        }
+        for i in skin.first..(skin.first + skin.count) {
+            let p = before[i]
+            if p.inverse_mass == 0.0 { continue }
+            let drag = std.f64.exp(-f.damping * s.dry[i] * p.inverse_mass * h)
+            let a = forces[i].scale(p.inverse_mass).sub(basis(1).scale(GRAVITY))
+            s.nodes[i].position = p.position.add(p.velocity.scale(drag * h)).add(a.scale(h * h))
+        }
+        for edge in mut s.panels[k].links { edge.lambda = 0.0 }
+        for hinge in mut s.panels[k].hinges { hinge.lambda = 0.0 }
+    }
+    for cell in mut s.cells { cell.lambda = 0.0 }
+    for tie in mut s.clumps { tie.lambda = 0.0 }
+    let peak = 0.0
+    for k in 0..s.guides.len() {
+        let first = s.surfaces[s.panels.len() + k].first
+        let damping = s.guides[k].rod.damping
+        for j in 0..s.guides[k].frames.len() {
+            let i = first + 1 + j
+            let p = before[i]
+            let drag = std.f64.exp(-damping * s.dry[i] / (s.dry[i] + s.water[i]) * h)
+            if p.inverse_mass > 0.0 {
+                let v = wind.lerp(p.velocity, drag).sub(basis(1).scale(GRAVITY * h))
+                s.nodes[i].position = p.position.add(v.scale(h))
+            }
+            let frame = s.guides[k].frames[j]
+            let turn = frame.angular_velocity.scale(h * drag)
+            peak = std.f64.max(peak, turn.length())
+            s.guides[k].frames[j].rotation = turn_frame(frame.rotation, turn)
+            s.guides[k].frames[j].shear_lambda = world_zero()
+            s.guides[k].frames[j].bend_lambda = world_zero()
+        }
+    }
+    peak
+}
+
+priv fn textile_project(mut s: TextileSolver, it: u64, inv_dt2: f64, floor_y: f64) {
+    for k in 0..s.panels.len() {
+        let f = s.panels[k].fabric
+        if it >= f.iterations { continue }
+        let floor = floor_y + s.surfaces[k].material.thickness
+        for link in mut s.panels[k].links {
+            let alpha = if link.shear { f.shear } else { f.stretch }
+            solve_link(mut s.nodes, mut link, alpha * inv_dt2, floor)
+        }
+        for hinge in mut s.panels[k].hinges { solve_hinge(mut s.nodes, mut hinge, f.bending * inv_dt2) }
+    }
+    for k in 0..s.guides.len() {
+        let rod = s.guides[k].rod
+        if it >= rod.iterations { continue }
+        let head = s.pins[s.guides[k].pin].head ?? floki_math.Quat.IDENTITY
+        let first = s.surfaces[s.panels.len() + k].first
+        let length = s.guides[k].length
+        let count = s.guides[k].frames.len()
+        for j in 0..count {
+            let i = if it % 2 == 0 { j } else { count - 1 - j }
+            project_bend(mut s.guides[k].frames, i, head, rod, inv_dt2)
+            project_shear(mut s.nodes, mut s.guides[k].frames[i], first + i,
+                length, rod.stretch * inv_dt2, rod.shear * inv_dt2)
+        }
+    }
+    for cell in mut s.cells { textile_project_volume(mut s.nodes, mut cell, inv_dt2) }
+    for tie in mut s.clumps { strand_project_clump(mut s.nodes, mut tie, s.dry, s.water, inv_dt2) }
+}
+
+priv fn textile_measure(mut s: TextileSolver, old: [floki_math.Quat], before: [Particle],
+    h: f64, limits: TextileLimits, mut report: TextileReport) -> Option<TextileLimit> fails { floki_core.FlokiError } {
+    update_motion(mut s.nodes, before, h)?
+    for i in 0..s.nodes.len() {
+        let p = s.nodes[i]
+        if !textile_valid(p.position) || !textile_valid(p.velocity) { fail .Invalid { field: "textile.motion" } }
+        report.max_travel = std.f64.max(report.max_travel, p.position.sub(before[i].position).length())
+    }
+    let strained = false
+    for k in 0..s.panels.len() {
+        let strain = edge_strain(s.nodes, s.panels[k].links)
+        report.contacts.max_strain = std.f64.max(report.contacts.max_strain, strain)
+        if strain > s.panels[k].fabric.strain_limit { strained = true }
+        for face in s.surfaces[k].faces {
+            let p = patch_at(face, s.nodes)
+            if !(p.b.sub(p.a).cross(p.c.sub(p.a)).length() > 1e-14) { return .Some(.Degenerate) }
+        }
+    }
+    let cursor: u64 = 0
+    for k in 0..s.guides.len() {
+        let first = s.surfaces[s.panels.len() + k].first
+        let parent = s.pins[s.guides[k].pin].head ?? floki_math.Quat.IDENTITY
+        for j in 0..s.guides[k].frames.len() {
+            let frame = s.guides[k].frames[j]
+            let delta = rotation_delta(frame.rotation, old[cursor])
+            cursor += 1
+            if !textile_unit(frame.rotation) || !textile_valid(delta) { fail .Invalid { field: "textile.turn" } }
+            report.max_turn = std.f64.max(report.max_turn, delta.length())
+            s.guides[k].frames[j].angular_velocity = delta.scale(1.0 / h)
+            let error = strand_angles(parent, frame)
+            report.max_twist = std.f64.max(report.max_twist, std.f64.abs(error.twist))
+            report.max_bend = std.f64.max(report.max_bend, error.bend)
+            parent = frame.rotation
+            let i = first + j
+            let len = s.nodes[i + 1].position.sub(s.nodes[i].position).length()
+            let strain = std.f64.abs(len / s.guides[k].length - 1.0)
+            if strain > limits.rod_strain { strained = true }
+            report.contacts.max_strain = std.f64.max(report.contacts.max_strain, strain)
+        }
+    }
+    for cell in s.cells {
+        let error = std.f64.abs(textile_volume(s.nodes, cell.nodes) / cell.rest - 1.0)
+        report.max_volume_error = std.f64.max(report.max_volume_error, error)
+    }
+    if report.max_travel > limits.travel { return .Some(.Travel) }
+    if report.max_turn > limits.turn { return .Some(.Turn) }
+    if report.max_volume_error > limits.volume_error { return .Some(.Volume) }
+    if strained { return .Some(.Strain) }
+    .None
+}
+
+priv fn textile_interval(mut s: TextileSolver, original: [TextilePin], drive: TextileDrive, scene: ContactScene,
+    h: f64, t: f64, mut report: TextileReport) -> Option<TextileLimit> fails { floki_core.FlokiError } {
+    let before = s.nodes.clone()
+    let old = Vec.new<floki_math.Quat>()
+    for guide in s.guides {
+        for frame in guide.frames { old.push(frame.rotation) }
+    }
+    let root_turn = textile_attach(mut s, original, drive.pins, t)
+    let predicted = textile_predict(mut s, before, drive.wind, h)
+    report.max_turn = std.f64.max(report.max_turn, std.f64.max(root_turn, predicted))
+    // Test the unwrapped predictor too. A full turn could alias to identity.
+    if report.max_turn > drive.limits.turn { return .Some(.Turn) }
+    // Internal corrections cancel pairwise in the mass-weighted sum. Measure
+    // every remaining impulse, including contact friction and floor clipping.
+    let predicted_positions = Vec.from_fn(s.nodes.len()) { i => s.nodes[i].position }
+    let hard = ContactPass { material: s.surfaces[0].material, dt: h, barrier: false,
+        cache_planes: true, stats: ContactStats {} }
+    let inv_dt2 = 1.0 / (h * h)
+    for it in 0..s.iterations {
+        if it == 0 || it == s.iterations / 2 {
+            textile_contacts(mut hard, mut s.nodes, before, s.surfaces, scene)
+        }
+        textile_project(mut s, it, inv_dt2, scene.floor_y)
+        project_planes(mut s.nodes, hard)
+    }
+    let result = textile_resolve(mut s, before, scene, h)
+    add_impulses(mut result, hard.stats)
+    accumulate_pass(mut report.contacts, result)
+    if !report.contacts.converged || !std.f64.is_finite(report.contacts.normal_impulse) { return .Some(.Contact) }
+    let failure = textile_measure(mut s, old, before, h, drive.limits, mut report)?
+    if failure.is_some() { return failure }
+    for i in 0..s.nodes.len() {
+        let p = s.nodes[i]
+        if p.inverse_mass == 0.0 { continue }
+        let impulse = predicted_positions[i].sub(p.position).scale(1.0 / (h * p.inverse_mass))
+        report.boundary_impulse = report.boundary_impulse.add(impulse)
+    }
+    if !report.boundary_impulse.is_finite() { fail .Invalid { field: "textile.reaction" } }
+    .None
+}
+
+/// A failed attempt can own projected nodes, lambdas, water, frames and
+/// impulses. None of those survive into the next attempt. One success
+/// advances exactly one world tick and emits exactly one batch of reactions.
+pub fn TextileSolver.step(mut s: TextileSolver, drive: TextileDrive, scene: ContactScene)
+    -> TextileReport fails { floki_core.FlokiError } {
+    check_textile_drive(s, drive)?
+    scene.validate()?
+    let count = drive.limits.substeps
+    let attempts: u64 = 0
+    let rejected: Option<TextileRejection> = .None
+    loop {
+        attempts += 1
+        let stage = s.clone()
+        let reactions = textile_exchange(mut stage, drive.loads)?
+        let report = TextileReport { clock: s.clock, attempts, rejected, boundary_impulse: world_zero(),
+            contacts: ContactStats { converged: true } }
+        let h = DT / count.to_f64()
+        let failed = for i in 0..count {
+            let a = i.to_f64() / count.to_f64()
+            let b = (i + 1).to_f64() / count.to_f64()
+            let reason = if count == 1 {
+                textile_interval(mut stage, s.pins, drive, scene, h, b, mut report)?
+            } else {
+                let part = subscene(scene, a, b)
+                textile_interval(mut stage, s.pins, drive, part, h, b, mut report)?
+            }
+            if reason is .Some(limit) {
+                rejected = .Some(TextileRejection { reason: limit, substeps: count, attempted: i + 1 })
+                break true
+            }
+        } else { false }
+        if !failed {
+            stage.clock.tick += 1
+            report.clock = stage.clock
+            report.accepted = true
+            report.reactions = reactions
+            s = stage
+            return report
+        }
+        if count == drive.limits.max_substeps {
+            report.boundary_impulse = world_zero()
+            report.rejected = rejected
+            return report
+        }
+        count *= 2
+    }
+}
