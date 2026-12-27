@@ -1,0 +1,141 @@
+namespace floki_gpu.apple_probe
+
+// A borrowed id is only valid inside its pool or while a matching +1 lives.
+// Nullable results are unwrapped before the first message or release.
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct Object { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service Runtime {
+    priv fn push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush"
+    priv fn pop(pool: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
+    priv fn retain(obj: Object) -> Object = "objc_retain"
+    priv fn release(obj: Object) = "objc_release"
+    priv fn selector(name: std.ffi.CStr) -> std.ffi.Ptr<u8> = "sel_registerName"
+    @objc("respondsToSelector:")
+    priv fn responds(obj: Object, selector: std.ffi.Ptr<u8>) -> bool
+    @objc_class("NSValue")
+    priv fn value_class() -> Object
+    @objc("valueWithRect:")
+    priv fn rectangle(cls: Object, move value: Rect) -> Option<Object>
+    @objc("rectValue")
+    priv fn unbox(value: Object) -> Rect
+    priv fn current() -> std.ffi.Ptr<u8> = "pthread_self"
+    priv fn main_thread() -> i32 = "pthread_main_np"
+    priv fn allocate(count: u64, bytes: u64) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    priv fn free(memory: std.ffi.MutPtr<u8>) = "free"
+    priv fn lock(word: std.ffi.MutPtr<u8>) = "os_unfair_lock_lock"
+    priv fn unlock(word: std.ffi.MutPtr<u8>) = "os_unfair_lock_unlock"
+    priv fn cf_retain(value: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "CFRetain"
+    priv fn cf_release(value: std.ffi.Ptr<u8>) = "CFRelease"
+}
+
+priv fn selectors(obj: Object, names: [std.ffi.CStr]) needs { Runtime } fails { ProbeError } {
+    if obj.raw == 0 { fail .Missing { at: .Device } }
+    for name in names {
+        if !Runtime.responds(obj, Runtime.selector(name)) {
+            fail .UnsupportedSelector { name: name.to_str() ?? "" }
+        }
+    }
+}
+
+priv fn check_rectangle() needs { Runtime } fails { ProbeError } {
+    let cls = Runtime.value_class()
+    selectors(cls, [c"valueWithRect:"])?
+    let absent = try selectors(cls, [c"flokiAbsentProbeSelector:"])
+    if absent != .Err(ProbeError.UnsupportedSelector { name: "flokiAbsentProbeSelector:" }) {
+        fail .Invalid { at: .Rectangle }
+    }
+    let rect = Rect { x: -17.25, y: 3.5, width: 65.125, height: 22.75 }
+    let .Some(boxed) = Runtime.rectangle(cls, move rect) else { fail .Missing { at: .Rectangle } }
+    selectors(boxed, [c"rectValue"])?
+    if Runtime.unbox(boxed) != rect {
+        fail .Invalid { at: .Rectangle }
+    }
+}
+
+// One stable allocation per submission. The first 8 bytes contain the
+// zero-initialized Darwin unfair lock and padding. No lock is held across
+// commit, EncodeFrame, a framework wait, invalidation or user code.
+priv fn slot(base: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<Receipt> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Receipt>(base.byte_add(8).raw())
+}
+
+priv linear struct Inbox {
+    base: std.ffi.MutPtr<u8>
+}
+
+priv fn new_inbox(generation: u64) -> Inbox needs { Runtime, std.Unsafe } fails { ProbeError } {
+    if generation == 0 || std.mem.align_of<Receipt>() > 8 { fail .Invalid { at: .Inbox } }
+    let bytes = 8 + std.mem.size_of<Receipt>()
+    let .Some(base) = Runtime.allocate(1, bytes) else { fail .Missing { at: .Inbox } }
+    if !valid_span(base.raw(), bytes, 8) {
+        Runtime.free(base)
+        fail .Invalid { at: .Inbox }
+    }
+    slot(base).write(empty_receipt(generation))
+    Inbox { base }
+}
+
+priv fn deliver(
+    base: std.ffi.MutPtr<u8>, source: u64, status: i32, flags: u32, sample: Option<std.ffi.Ptr<u8>>,
+    pool_failed: bool,
+) needs { Runtime, std.Unsafe } {
+    Runtime.lock(base)
+    defer Runtime.unlock(base)
+    let address = slot(base)
+    let r = address.read()
+    if record_callback(mut r, source, Runtime.current().raw(), status, flags) {
+        if pool_failed { r.pool_failed = 1 }
+        else if sample is .Some(value) { r.sample = Runtime.cf_retain(value) }
+    }
+    address.write(r)
+}
+
+priv fn read_inbox(base: std.ffi.MutPtr<u8>) -> Receipt needs { Runtime, std.Unsafe } {
+    Runtime.lock(base)
+    defer Runtime.unlock(base)
+    slot(base).read()
+}
+
+// The owner has already proved completion or failed before submission.
+// A rejected result still owns the callback's retained sample.
+priv fn free_inbox(move inbox: Inbox) needs { Runtime, std.Unsafe } {
+    let Inbox { base } = move inbox
+    let receipt = read_inbox(base)
+    if !receipt.sample.is_null() { Runtime.cf_release(receipt.sample) }
+    Runtime.free(base)
+}
+
+// An unproven worker or video drain forbids even a final read of this
+// allocation. Consume ownership without recycling its address in process.
+priv fn keep_inbox_until_exit(move inbox: Inbox) {
+    let Inbox { base } = move inbox
+    let _ = base
+}
+
+priv fn probe() -> Report needs { Runtime, Metal, Video, std.Unsafe } fails { ProbeError } {
+    check_layout()?
+    if Runtime.main_thread() == 0 { fail .WrongThread }
+    let .Some(pool) = Runtime.push() else { fail .Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    check_rectangle()?
+    let metal = metal_probe()?
+    check_video_clock()?
+    let .Published { report } = video_round(3, false)? else { fail .Invalid { at: .Output } }
+    let .Discarded { callbacks } = video_round(4, true)? else { fail .Invalid { at: .Output } }
+    Report { metal, video: report, discarded_video_callbacks: callbacks }
+}
+
+/// Run in a dedicated process. Exit on DrainUnproven or WorkerUnproven.
+pub fn run(options: Options) -> Report
+    needs { Runtime, Metal, Video, std.Unsafe } fails { ProbeError } {
+    options.validate()?
+    if std.os.target() is .MacOs {
+        if !(std.os.host_arch_raw() is .Some(.Aarch64)) { fail .UnsupportedHost }
+        probe()?
+    } else {
+        fail .UnsupportedHost
+    }
+}

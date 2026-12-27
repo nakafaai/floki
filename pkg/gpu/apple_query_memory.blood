@@ -1,0 +1,123 @@
+namespace floki_gpu.apple_probe
+
+@derive(Copy)
+priv struct QueryDevice {
+    device: Object
+    queue: Object
+    gate: Object
+    cap: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct MemorySample {
+    limit: u64
+    current: u64
+    max_buffer: u64
+}
+
+// The live counter can already include the new allocation or lag behind it.
+// Charge the larger of that counter and our initial usage plus owned bytes.
+@derive(Copy, Eq, Show)
+priv struct Reservation {
+    baseline: u64
+    owned: u64 = 0
+    peak: u64
+}
+
+priv fn memory_sample(host: QueryDevice) -> MemorySample needs { RayMetal } {
+    let recommended = RayMetal.recommended(host.device)
+    MemorySample {
+        limit: floki_gpu.vk_probe.query_available(recommended, host.cap, 0, 0),
+        current: RayMetal.current(host.device), max_buffer: RayMetal.max_length(host.device),
+    }
+}
+
+priv fn available(cost: Reservation, memory: MemorySample, at: Operation) -> u64 fails { ProbeError } {
+    if memory.limit == 0 || cost.baseline > memory.limit || cost.owned > memory.limit - cost.baseline ||
+        memory.current > memory.limit {
+        fail .Budget { at, available: 0, requested: cost.owned }
+    }
+    memory.limit - std.num.max(memory.current, cost.baseline + cost.owned)
+}
+
+priv fn admit_buffer(cost: Reservation, memory: MemorySample, at: Operation, bytes: u64) fails { ProbeError } {
+    if bytes == 0 { fail .Invalid { at } }
+    let free = std.num.min(available(cost, memory, at)?, memory.max_buffer)
+    if bytes > free { fail .Budget { at, available: free, requested: bytes } }
+}
+
+priv fn admit_build(cost: Reservation, memory: MemorySample, at: Operation, sizes: QuerySizes)
+    -> u64 fails { ProbeError } {
+    if sizes.storage == 0 { fail .Invalid { at } }
+    let free = available(cost, memory, at)?
+    if sizes.storage > free { fail .Budget { at, available: free, requested: sizes.storage } }
+    // Even a zero-scratch build receives a valid private buffer at offset 0.
+    let bytes = std.num.max(1, sizes.build)
+    let remaining = std.num.min(free - sizes.storage, memory.max_buffer)
+    if bytes > remaining { fail .Budget { at: .Scratch, available: remaining, requested: bytes } }
+    bytes
+}
+
+priv fn sample_usage(mut cost: Reservation, memory: MemorySample, at: Operation) fails { ProbeError } {
+    let free = available(cost, memory, at)?
+    cost.peak = std.num.max(cost.peak, memory.limit - free)
+}
+
+priv fn account(mut cost: Reservation, memory: MemorySample, at: Operation, bytes: u64) fails { ProbeError } {
+    if bytes == 0 || bytes > std.u64.MAX - cost.owned { fail .Invalid { at } }
+    let next = cost
+    next.owned += bytes
+    sample_usage(mut next, memory, at)?
+    cost = next
+}
+
+priv fn charge(host: QueryDevice, mut cost: Reservation, obj: Object, requested: u64, at: Operation)
+    -> u64 needs { Runtime, RayMetal } fails { ProbeError } {
+    selectors(obj, [c"allocatedSize"])?
+    let bytes = RayMetal.allocated(obj)
+    if bytes < requested { fail ProbeError.Invalid { at } }
+    account(mut cost, memory_sample(host), at, bytes)?
+    bytes
+}
+
+@derive(Copy)
+priv struct Buffer {
+    object: Object
+    allocation: u64
+}
+
+priv fn query_buffer(host: QueryDevice, mut cost: Reservation, bytes: u64, options: u64, at: Operation)
+    -> Buffer needs { Runtime, Metal, RayMetal } fails { ProbeError } {
+    admit_buffer(cost, memory_sample(host), at, bytes)?
+    let .Some(obj) = Metal.buffer(host.device, bytes, options) else { fail ProbeError.Missing { at } }
+    errdefer Runtime.release(obj)
+    check_buffer(obj, bytes, options >> 4)?
+    let allocation = charge(host, mut cost, obj, bytes, at)?
+    Buffer { object: obj, allocation }
+}
+
+@derive(Copy)
+priv struct Mapping {
+    base: u64
+    bytes: u64
+}
+
+priv fn mapped(buffer: Buffer, bytes: u64) -> Mapping needs { Runtime, Metal } fails { ProbeError } {
+    let address = shared_address(buffer.object, bytes)?
+    Mapping { base: address.raw(), bytes }
+}
+
+priv fn check_mappings(allocations: [Mapping; 4], bytes: FrameBytes) fails { ProbeError } {
+    let expected = [bytes.vertices, bytes.instances, bytes.rays, bytes.output]
+    for i in 0..4 {
+        let span = allocations[i]
+        if span.bytes != expected[i] || !valid_span(span.base, span.bytes, 4) {
+            fail .Invalid { at: .Shape }
+        }
+        for j in 0..i {
+            if !disjoint(span.base, span.bytes, allocations[j].base, allocations[j].bytes) {
+                fail .Invalid { at: .Shape }
+            }
+        }
+    }
+}

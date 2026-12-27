@@ -1,0 +1,228 @@
+namespace floki_gpu.apple_probe
+
+priv const METAL_3: i64 = 5001
+priv const SHARED: u64 = 0
+// MTLStorageModePrivate << 4 | MTLHazardTrackingModeUntracked << 8.
+priv const PRIVATE_UNTRACKED: u64 = 0x120
+priv const WORKER_TIMEOUT_NS: i64 = 5000000000
+
+@target(os: "macos")
+pub extern service Metal {
+    priv fn device() -> Option<Object> = "MTLCreateSystemDefaultDevice"
+    @objc("supportsFamily:")
+    priv fn supports(device: Object, family: i64) -> bool
+    @objc("registryID")
+    priv fn registry_id(device: Object) -> u64
+    @objc("maxThreadsPerThreadgroup")
+    priv fn dimensions(device: Object) -> Size
+    @objc("heapBufferSizeAndAlignWithLength:options:")
+    priv fn requirements(device: Object, bytes: u64, options: u64) -> SizeAndAlign
+    @objc("newCommandQueue")
+    priv fn queue(device: Object) -> Option<Object>
+    @objc("newBufferWithLength:options:")
+    priv fn buffer(device: Object, bytes: u64, options: u64) -> Option<Object>
+    @objc("length")
+    priv fn length(buffer: Object) -> u64
+    @objc("storageMode")
+    priv fn storage(buffer: Object) -> u64
+    @objc("contents")
+    priv fn contents(buffer: Object) -> Option<std.ffi.MutPtr<u8>>
+    @objc("newFence")
+    priv fn fence(device: Object) -> Option<Object>
+    @objc("newSharedEvent")
+    priv fn event(device: Object) -> Option<Object>
+    @objc("signaledValue")
+    priv fn signaled(event: Object) -> u64
+    @objc("setSignaledValue:")
+    priv fn signal(event: Object, value: u64)
+    @objc("commandBuffer")
+    priv fn command(queue: Object) -> Option<Object>
+    @objc("retainedReferences")
+    priv fn retains(command: Object) -> bool
+    @objc("encodeWaitForEvent:value:")
+    priv fn await_signal(command: Object, event: Object, value: u64)
+    @objc("blitCommandEncoder")
+    priv fn encoder(command: Object) -> Option<Object>
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+    priv fn copy(encoder: Object, source: Object, from_offset: u64, destination: Object, to_offset: u64, bytes: u64)
+    @objc("updateFence:")
+    priv fn update(encoder: Object, fence: Object)
+    @objc("waitForFence:")
+    priv fn await_fence(encoder: Object, fence: Object)
+    @objc("endEncoding")
+    priv fn end(encoder: Object)
+    priv fn create_group() -> Option<std.ffi.Ptr<u8>> = "dispatch_group_create"
+    priv fn global_queue(priority: i64, flags: u64) -> Option<std.ffi.Ptr<u8>> = "dispatch_get_global_queue"
+    priv fn schedule(group: std.ffi.Ptr<u8>, queue: std.ffi.Ptr<u8>, context: std.ffi.MutPtr<u8>,
+        worker: std.ffi.CFn<fn(Option<std.ffi.MutPtr<u8>>) -> ()>) = "dispatch_group_async_f"
+    priv fn deadline(start: u64, nanoseconds: i64) -> u64 = "dispatch_time"
+    priv fn join(group: std.ffi.Ptr<u8>, timeout: u64) -> i64 = "dispatch_group_wait"
+    priv fn release_group(group: std.ffi.Ptr<u8>) = "dispatch_release"
+    @c_symbol("floki_gpu_apple_probe_metal_wait")
+    priv fn worker() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u8>>) -> ()>
+    @objc("commit")
+    priv fn commit(command: Object)
+    @objc("waitUntilCompleted")
+    priv fn wait(command: Object)
+    @objc("status")
+    priv fn status(command: Object) -> u64
+    @objc("error")
+    priv fn error(command: Object) -> Option<Object>
+    @objc("code")
+    priv fn code(error: Object) -> i64
+}
+
+// Drain the queue's autoreleased reference before encoding. The caller owns
+// the explicit retain while the command is recorded and submitted.
+priv fn owned_command(queue: Object) -> Object needs { Runtime, Metal } fails { ProbeError } {
+    let .Some(pool) = Runtime.push() else { fail .Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let .Some(cmd) = Metal.command(queue) else { fail .Missing { at: .Command } }
+    selectors(cmd, [c"retainedReferences", c"status", c"commit", c"waitUntilCompleted", c"error"])?
+    if !Metal.retains(cmd) || Metal.status(cmd) != 0 { fail .Invalid { at: .Command } }
+    Runtime.retain(cmd)
+}
+
+priv fn check_buffer(buffer: Object, bytes: u64, mode: u64) needs { Runtime, Metal } fails { ProbeError } {
+    selectors(buffer, [c"length", c"storageMode"])?
+    if bytes == 0 || Metal.length(buffer) < bytes || Metal.storage(buffer) != mode { fail .Invalid { at: .Buffer } }
+}
+
+priv fn shared_address(buffer: Object, bytes: u64) -> std.ffi.MutPtr<u8> needs { Runtime, Metal } fails { ProbeError } {
+    check_buffer(buffer, bytes, SHARED)?
+    selectors(buffer, [c"contents"])?
+    let .Some(p) = Metal.contents(buffer) else { fail .Missing { at: .Contents } }
+    if !valid_span(p.raw(), bytes, 4) { fail .Invalid { at: .Contents } }
+    p
+}
+
+priv fn blit(
+    command: Object, source: Object, destination: Object, fence: Object, producer: bool,
+) needs { Runtime, Metal } fails { ProbeError } {
+    let .Some(enc) = Metal.encoder(command) else { fail .Missing { at: .Encoder } }
+    selectors(enc, [c"endEncoding"])?
+    defer Metal.end(enc)
+    selectors(enc, [c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", c"waitForFence:", c"updateFence:"])?
+    if !producer { Metal.await_fence(enc, fence) }
+    Metal.copy(enc, source, 0, destination, 0, PAYLOAD_BYTES)
+    if producer { Metal.update(enc, fence) }
+}
+
+// A typed dispatch_function_t waits on the actual Metal command. A group
+// join covers the entire worker lifetime, including the last inbox access.
+@target(os: "macos")
+@c_fn("floki_gpu_apple_probe_metal_wait")
+priv fn metal_wait(context: Option<std.ffi.MutPtr<u8>>) {
+    let .Some(base) = context else { return }
+    provide { std.Unsafe } {
+        provide { Runtime, Metal } {
+            let command = Object { raw: read_inbox(base).source }
+            defer Runtime.release(command)
+            let pool = Runtime.push()
+            Metal.wait(command)
+            deliver(base, command.raw, 0, 0, .None, pool.is_none())
+            if pool is .Some(token) { Runtime.pop(token) }
+        }
+    }
+}
+
+priv fn submit_and_close(
+    command: Object, event: Object, generation: u64, cancel: bool,
+) -> Disposition needs { Runtime, Metal, std.Unsafe } fails { ProbeError } {
+    let flight = start_flight(generation, command.raw, Runtime.current().raw())?
+    let .Some(queue) = Metal.global_queue(0, 0) else { fail .Missing { at: .Worker } }
+    let .Some(group) = Metal.create_group() else { fail .Missing { at: .Worker } }
+    defer Metal.release_group(group)
+    let owner = new_inbox(generation)?
+    let inbox = owner.base
+    let initial = empty_receipt(generation)
+    initial.source = Runtime.retain(command).raw
+    slot(inbox).write(initial)
+    Metal.commit(command)
+    Metal.schedule(group, queue, inbox, Metal.worker())
+    let request: Result<(), ProbeError> = if cancel {
+        try cancel_flight(mut flight, Runtime.current().raw())
+    } else { .Ok(()) }
+    // Even an invalid cancellation request must unblock the worker.
+    if cancel { Metal.signal(event, 1) }
+    let joined = Metal.join(group, Metal.deadline(0, WORKER_TIMEOUT_NS))
+    let retirement = try join_worker(mut flight, Runtime.current().raw(), joined)
+    if retirement is .Err(.WorkerUnproven { code }) {
+        // The worker owns an independent retain on this command. Its
+        // retainedReferences contract keeps encoded resources alive.
+        keep_inbox_until_exit(move owner)
+        fail .WorkerUnproven { code }
+    }
+    defer free_inbox(move owner)
+    request?
+    retirement?
+    let receipt = read_inbox(inbox)
+    let result = try close_flight(mut flight, Runtime.current().raw(), receipt, true)
+    let status = Metal.status(command)
+    if Metal.error(command) is .Some(error) {
+        selectors(error, [c"code"])?
+        fail .MetalFailure { status, code: Metal.code(error) }
+    }
+    check_command(status, 0)?
+    result?
+}
+
+priv fn transfer(
+    device: Object, queue: Object, generation: u64, cancel: bool,
+) -> u64 needs { Runtime, Metal, std.Unsafe } fails { ProbeError } {
+    let .Some(src) = Metal.buffer(device, PAYLOAD_BYTES, SHARED) else { fail .Missing { at: .Buffer } }
+    defer Runtime.release(src)
+    let .Some(tmp) = Metal.buffer(device, PAYLOAD_BYTES, PRIVATE_UNTRACKED) else { fail .Missing { at: .Buffer } }
+    defer Runtime.release(tmp)
+    check_buffer(tmp, PAYLOAD_BYTES, 2)?
+    let .Some(dst) = Metal.buffer(device, PAYLOAD_BYTES, SHARED) else { fail .Missing { at: .Buffer } }
+    defer Runtime.release(dst)
+    let .Some(fence) = Metal.fence(device) else { fail .Missing { at: .Fence } }
+    defer Runtime.release(fence)
+    let .Some(event) = Metal.event(device) else { fail .Missing { at: .Event } }
+    defer Runtime.release(event)
+    selectors(event, [c"signaledValue", c"setSignaledValue:"])?
+    if Metal.signaled(event) != 0 { fail .Invalid { at: .Event } }
+    let command = owned_command(queue)?
+    defer Runtime.release(command)
+    selectors(command, [c"encodeWaitForEvent:value:", c"blitCommandEncoder"])?
+    let address = shared_address(src, PAYLOAD_BYTES)?
+    let readback = shared_address(dst, PAYLOAD_BYTES)?
+    if !disjoint(address.raw(), PAYLOAD_BYTES, readback.raw(), PAYLOAD_BYTES) { fail .Invalid { at: .Contents } }
+    std.ffi.MutPtr.from_raw<Payload>(address.raw()).write(payload())
+    std.ffi.MutPtr.from_raw<[u32; 16]>(readback.raw()).write([0; 16])
+    if cancel { Metal.await_signal(command, event, 1) }
+    blit(command, src, tmp, fence, true)?
+    blit(command, tmp, dst, fence, false)?
+    let result = submit_and_close(command, event, generation, cancel)?
+    let signal = Metal.signaled(event)
+    if cancel {
+        if result != .Discard || signal != 1 { fail .Invalid { at: .Event } }
+        return signal
+    }
+    if result != .Publish || signal != 0 { fail .Invalid { at: .Command } }
+    let words = std.ffi.Ptr.from_raw<[u32; 16]>(readback.raw()).read()
+    check_words(words)?
+    signal
+}
+
+priv fn metal_probe() -> MetalReport needs { Runtime, Metal, std.Unsafe } fails { ProbeError } {
+    let .Some(device) = Metal.device() else { fail .Missing { at: .Device } }
+    defer Runtime.release(device)
+    selectors(device, [
+        c"supportsFamily:", c"registryID", c"maxThreadsPerThreadgroup", c"heapBufferSizeAndAlignWithLength:options:",
+        c"newCommandQueue", c"newBufferWithLength:options:", c"newFence", c"newSharedEvent",
+    ])?
+    if !Metal.supports(device, METAL_3) { fail .UnsupportedDevice }
+    let registry_id = Metal.registry_id(device)
+    if registry_id == 0 { fail .Invalid { at: .Device } }
+    let dimensions = Metal.dimensions(device)
+    let allocation = Metal.requirements(device, HEAP_REQUEST, PRIVATE_UNTRACKED)
+    check_limits(dimensions, allocation)?
+    let .Some(queue) = Metal.queue(device) else { fail .Missing { at: .Queue } }
+    defer Runtime.release(queue)
+    selectors(queue, [c"commandBuffer"])?
+    let _ = transfer(device, queue, 1, false)?
+    let cancellation_signal = transfer(device, queue, 2, true)?
+    MetalReport { registry_id, dimensions, allocation, checked_bytes: PAYLOAD_BYTES, cancellation_signal }
+}
