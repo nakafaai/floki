@@ -1,0 +1,126 @@
+namespace floki_cli
+
+// The journal holds normalized operations, never paths, executable code or
+// trusted replies. Replaying a journal revalidates every transition.
+priv const SESSION_JOURNAL_LIMIT: u64 = SESSION_MAX_INPUT + 4096
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SessionJournal {
+    priv version: u64
+    priv session: str
+    priv base: str
+    priv revision: u64
+    priv digest: str
+    priv receipts: str
+    priv requests: Vec<SessionRequest>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SessionEnvelope {
+    priv bytes: u64
+    priv sha256: str
+    @std.Json(raw)
+    priv journal: str
+}
+
+priv fn session_checkpoint(s: AgentSession) -> str {
+    let journal = std.json.encode(SessionJournal {
+        version: 1, session: s.name.clone(), base: s.base.clone(), revision: s.revision, digest: s.digest.clone(),
+        receipts: s.receipt_digest.clone(), requests: [record.request.clone() for record in s.records],
+    })
+    std.json.encode(SessionEnvelope { bytes: journal.len(), sha256: session_hash(journal), journal: journal })
+}
+
+priv fn session_recover(mut fresh: AgentSession, text: str) -> () fails { floki_core.FlokiError } {
+    if text.len() > SESSION_JOURNAL_LIMIT || !fresh.records.is_empty() { fail .Invalid { field: "journal.limit" } }
+    let seal = std.json.decode<SessionEnvelope>(text) catch { _ => fail .Invalid { field: "journal.envelope" } }
+    if seal.bytes != seal.journal.len() || session_hash(seal.journal) != seal.sha256 { fail .Invalid { field: "journal.checksum" } }
+    let log = std.json.decode<SessionJournal>(seal.journal) catch { _ => fail .Invalid { field: "journal.schema" } }
+    if log.version != 1 || log.session != fresh.name || log.base != fresh.base || log.requests.len() > SESSION_MAX_OPS {
+        fail .Invalid { field: "journal.project" }
+    }
+    let replay = fresh.clone()
+    replay.read_only = false
+    for request in log.requests {
+        let count = replay.records.len()
+        if !replay.apply(request).ok || replay.records.len() != count + 1 { fail .Invalid { field: "journal.transition" } }
+    }
+    if replay.revision != log.revision || replay.digest != log.digest || replay.receipt_digest != log.receipts {
+        fail .Invalid { field: "journal.head" }
+    }
+    replay.read_only = fresh.read_only
+    replay.journal_pin = .Some(session_hash(text))
+    fresh = move replay
+}
+
+priv fn session_source(name: str, source: str, read_only: bool)
+    -> AgentSession needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(source, SESSION_MAX_INPUT)?.to_str()?
+    AgentSession.new(name, floki_graph.parse_world(raw)?, read_only)?
+}
+
+priv fn session_resume(mut s: AgentSession, state: str)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    if state.is_empty() { return }
+    if !std.sys.Fs.exists(state)? {
+        if s.read_only { fail .Invalid { field: "journal.missing" } }
+        return
+    }
+    let text = std.sys.Fs.read_regular_bounded_nofollow(state, SESSION_JOURNAL_LIMIT)?.to_str()?
+    session_recover(mut s, text)?
+}
+
+// Reject out-of-band changes before returning a cached receipt or publishing.
+// The sibling lock coordinates writers. The host still owns the directory.
+priv fn session_verify_pin(s: AgentSession, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, floki_core.FlokiError } {
+    if s.journal_pin is .Some(pin) {
+        let current = std.sys.Fs.read_regular_bounded_nofollow(path, SESSION_JOURNAL_LIMIT)?.to_str()?
+        if session_hash(current) != pin { fail .Invalid { field: "journal.changed" } }
+    } else if std.sys.Fs.exists(path)? {
+        fail .Invalid { field: "journal.appeared" }
+    }
+}
+
+// Only report an uncommitted write when the failure preceded the rename.
+priv fn session_replace(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 0o600) catch { std.sys.IoError { .. } => return false }
+    staged.write_all(text) catch {
+        std.sys.IoError { .. } => {
+            std.sys.AtomicFile.abort(move staged)
+            return false
+        },
+    }
+    std.sys.AtomicFile.commit_durable_staged(move staged, .Stable) catch {
+        std.sys.AtomicCommitError.SyncDir { error } => fail error,
+        std.sys.AtomicCommitError.Sync { .. } | std.sys.AtomicCommitError.Close { .. } |
+            std.sys.AtomicCommitError.Rename { .. } => return false,
+    }
+    true
+}
+
+/// With a journal, publish only after the staging file is closed, renamed
+/// and read back. An ambiguous post-rename I/O failure ends the connection.
+/// Reconnect and retry the same opId to recover the committed receipt.
+priv fn session_execute(mut s: AgentSession, state: str, name: str, input: str)
+    -> SessionReply needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, floki_core.FlokiError } {
+    let .Some(tool) = session_tool(name) else { return session_reject(s, "unsupported", "Unknown operation") }
+    if state.is_empty() || !tool.writes || s.read_only { return s.call(name, input) }
+    let next = s.clone()
+    let reply = next.call(name, input)
+    if !reply.ok { return reply }
+    session_verify_pin(s, state)?
+    if next.records.len() == s.records.len() { return reply }
+    let text = session_checkpoint(next)
+    if text.len() > SESSION_JOURNAL_LIMIT { return session_reject(s, "quota", "Journal size limit exceeded") }
+    if !session_replace(state, text)? {
+        return session_reject(s, "persistence", "Atomic publication failed. No changes were committed")
+    }
+    let stored = std.sys.Fs.read_regular_bounded_nofollow(state, SESSION_JOURNAL_LIMIT)?.to_str()?
+    if stored != text { fail .Invalid { field: "journal.readback" } }
+    next.journal_pin = .Some(session_hash(text))
+    s = move next
+    reply
+}
