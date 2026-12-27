@@ -2,6 +2,8 @@
 
 The [scene builder](scene_builder.blood) resolves mesh and material choices. The [NPR pipeline](npr_pipeline.blood) assembles the view, camera effects, light records and geometry that the active backend consumes.
 
+The [scene builder](scene_builder.blood) evaluates sine and cosine once per branch angle and reuses the pair for the branch base, reach and side direction. The [reference rasterizer](raster_ref.blood) uses the same standard operation for contact and shadow samples.
+
 ## Material calibration
 
 Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.

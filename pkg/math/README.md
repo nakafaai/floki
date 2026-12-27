@@ -1,6 +1,6 @@
 # Geometry and cameras
 
-The [vector types](math.blood) use double precision. Use `Vec3.is_finite()` to check all three coordinates at an input boundary. A finite vector can still have zero length. Call `normalized()` when a direction is required and handle its error.
+The [vector types](math.blood) use double precision. `axis_angle` takes radians and uses `std.f64.sin_cos` on the half angle to construct its quaternion. Use `Vec3.is_finite()` to check all three coordinates at an input boundary. A finite vector can still have zero length. Call `normalized()` when a direction is required and handle its error.
 
 [Camera matrices](camera.blood) store rows and multiply column vectors. The view looks down negative Z. Supply a vertical field of view in radians to `perspective`. Depth runs from zero to one. `project_point` returns normalized coordinates with a top-left origin and keeps offscreen coordinates for measurement.
 
