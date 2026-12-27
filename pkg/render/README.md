@@ -114,6 +114,10 @@ For partial residency, pass only [receipts](bake_pages.blood) whose bytes passed
 
 A [static mesh collider](bake_collider.blood) may be open. The convex mode checks an authored closed, outward-oriented convex surface. It does not construct a hull around arbitrary concave input. Compare [intersection and support queries](bake_collider_tests.blood) with the source. Baking, packing, level selection and collision here run on the CPU. Device baking and runtime residency require separate verification.
 
+## Present a game frame
+
+The [Tide Tower viewport](tide_view.blood) converts a [running world](../../docs/tide-tower.md#bind-the-first-person-view) to a scene and a first-person lens. It reuses a bound unit mesh, applies an interpolated pose per object and preserves the previous placement across consecutive frames. Hosts supply their own window and presentation.
+
 ## Compare inline ray measurements
 
 Create a [scene query plan](scene_v2_query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene_v2_query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.

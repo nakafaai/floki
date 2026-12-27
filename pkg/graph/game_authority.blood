@@ -1,0 +1,177 @@
+namespace floki_graph
+
+/// Two clients cooperate on one world. The authenticated channel selects
+/// the seat. No packet can edit a page, a clock, a focus state or a save.
+@derive(Copy, Eq)
+pub enum TideSeat { Pilot, Lookout }
+
+/// Sequence is zero based within one seat and session. A retry sends the
+/// exact original packet, even when it arrives after a newer server cut.
+@derive(Copy, Eq)
+pub struct TidePacket {
+    pub epoch: u64
+    pub seat: TideSeat
+    pub sequence: u64
+    pub event: GameEvent
+}
+
+priv const TIDE_WINDOW: u64 = 256
+priv const TIDE_SYNC: str = "FLKTSYN1"
+
+priv fn tide_control_seat(control: GameControl) -> TideSeat {
+    match control {
+        .E | .MouseLeft | .MouseRight | .Space | .PadA | .PadX => .Lookout,
+        _ => .Pilot,
+    }
+}
+
+priv fn tide_seat(input: GameInput) -> Option<TideSeat> {
+    match input {
+        .Look { .. } | .Aim { .. } => .Some(.Lookout),
+        .Button { control, .. } => .Some(tide_control_seat(control)),
+        .Bind { control, .. } => .Some(tide_control_seat(control)),
+        .Pad(_) | .Stick { .. } => .Some(.Pilot),
+        _ => .None,
+    }
+}
+
+priv fn tide_permitted(seat: TideSeat, input: GameInput) -> bool {
+    if tide_seat(input) != .Some(seat) || !valid_input(input) { return false }
+    if input is .Bind { action, .. } {
+        if action == .Unbound { return true }
+        return (action == .Use) == (seat == .Lookout)
+    }
+    true
+}
+
+// A single-player save may route an interaction through a movement key.
+// Inspect the effective bindings at the cut, before either peer can act.
+// A later correction in the session must not hide a bad starting layout.
+priv fn tide_bindings(events: [GameEvent]) -> () fails { floki_core.FlokiError } {
+    let keys = game_controls()
+    for event in events {
+        if event.input is .Bind { .. } { game_input(mut keys, event.input) }
+    }
+    for i in 0..GAME_CONTROLS.len() {
+        let control = GAME_CONTROLS[i]
+        let bind = GameInput.Bind { control, action: keys.keys[i].action }
+        if !tide_permitted(tide_control_seat(control), bind) { fail .Invalid { field: "game.bindings" } }
+    }
+}
+
+priv struct TideChannel {
+    priv seat: TideSeat
+    priv committed: Vec<GameEvent> = []
+    priv waiting: Vec<TidePacket> = []
+}
+
+priv struct TideBatch {
+    priv ready: Vec<GameEvent> = []
+    priv waiting: Vec<TidePacket> = []
+}
+
+// Bound the reorder window before allocating. A gap holds all later
+// packets for this seat. Conflicting retries invalidate the whole update.
+priv fn tide_batch(channel: TideChannel, epoch: u64, base_ns: u64, until_ns: u64, input: [TidePacket])
+    -> TideBatch fails { floki_core.FlokiError } {
+    if input.len() > TIDE_WINDOW { fail .OutOfRange }
+    let base = channel.committed.len()
+    let packets = channel.waiting.clone()
+    for item in input {
+        if item.epoch != epoch || item.seat != channel.seat || item.event.at_ns < base_ns ||
+            item.event.at_ns > GAME_MAX_NS || !tide_permitted(channel.seat, item.event.input) {
+            fail .Invalid { field: "game.packet" }
+        }
+        if item.sequence < base {
+            if channel.committed[item.sequence] != item.event { fail .Invalid { field: "game.retry" } }
+            continue
+        }
+        if item.sequence - base >= TIDE_WINDOW { fail .OutOfRange }
+        packets.push(item)
+    }
+    packets.sort_by { a, b => a.sequence.cmp(b.sequence) }
+    let batch = TideBatch {}
+    let prior = if base == 0 { base_ns } else { channel.committed[base - 1].at_ns }
+    for i in 0..packets.len() {
+        let p = packets[i]
+        if i > 0 && p.sequence == packets[i - 1].sequence {
+            if p != packets[i - 1] { fail .Invalid { field: "game.retry" } }
+            continue
+        }
+        if p.event.at_ns < prior { fail .Invalid { field: "game.sequence" } }
+        prior = p.event.at_ns
+        if p.sequence == base + batch.ready.len() && p.event.at_ns <= until_ns {
+            batch.ready.push(p.event)
+        } else { batch.waiting.push(p) }
+    }
+    batch
+}
+
+priv fn tide_accept(mut channel: TideChannel, move batch: TideBatch) {
+    for event in batch.ready { channel.committed.push(event) }
+    channel.waiting = move batch.waiting
+}
+
+pub struct TideAuthority {
+    priv epoch: u64
+    priv base: u64
+    priv start_ns: u64
+    priv game: TideGame
+    priv pilot: TideChannel = TideChannel { seat: .Pilot }
+    priv lookout: TideChannel = TideChannel { seat: .Lookout }
+}
+
+/// Migrate a validated game into a fresh epoch. Retire the previous epoch
+/// before accepting input on the new connections.
+pub fn TideAuthority.new(epoch: u64, move game: TideGame) -> TideAuthority fails { floki_core.FlokiError } {
+    if epoch == 0 { fail .Invalid { field: "game.epoch" } }
+    tide_bindings(game.events.view_of())?
+    TideAuthority { epoch, base: game.events.len(), start_ns: game.now_ns(), game: move game }
+}
+
+pub fn TideAuthority.world(host: TideAuthority) -> view TideGame { host.game }
+
+pub fn TideAuthority.advance(mut host: TideAuthority, to_ns: u64, pilot: [TidePacket], lookout: [TidePacket])
+    -> u64 fails { floki_core.FlokiError } {
+    if to_ns < host.game.now_ns() || to_ns > GAME_MAX_NS { fail .OutOfRange }
+    let a = tide_batch(host.pilot, host.epoch, host.start_ns, to_ns, pilot)?
+    let b = tide_batch(host.lookout, host.epoch, host.start_ns, to_ns, lookout)?
+    let count = a.ready.len() + b.ready.len()
+    if count + a.waiting.len() + b.waiting.len() > GAME_MAX_EVENTS - host.game.events.len() {
+        fail .OutOfRange
+    }
+    // Merge by original time. Pilot wins a tie. Late arrivals start at the
+    // last committed cut and can never rewrite already delivered history.
+    let events = Vec.with_capacity<GameEvent>(count)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.ready.len() || j < b.ready.len() {
+        let event = if j == b.ready.len() || (i < a.ready.len() && a.ready[i].at_ns <= b.ready[j].at_ns) {
+            i += 1
+            a.ready[i - 1]
+        } else {
+            j += 1
+            b.ready[j - 1]
+        }
+        event.at_ns = std.num.max(event.at_ns, host.game.now_ns())
+        events.push(event)
+    }
+    let ticks = host.game.advance(to_ns, events.view_of())?
+    tide_accept(mut host.pilot, move a)
+    tide_accept(mut host.lookout, move b)
+    ticks
+}
+
+/// A self-contained recovery cut. Store raw arrivals only on the host.
+/// A reconnecting peer derives acknowledgements from the validated tape.
+pub fn TideAuthority.cut(host: TideAuthority) -> Vec<u8> fails { floki_core.FlokiError } {
+    let save = host.game.save(2)?
+    let bytes = Vec.with_capacity<u8>(save.len() + 56)
+    bytes.push_str(TIDE_SYNC)
+    bytes.push_u64_le(host.epoch)
+    bytes.push_u64_le(host.base)
+    bytes.push_bytes(save)
+    tide_seal(mut bytes)
+    if bytes.len() > TIDE_MAX_BYTES { fail .OutOfRange }
+    bytes
+}
