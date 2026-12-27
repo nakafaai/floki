@@ -1,0 +1,102 @@
+namespace floki_cli
+
+priv fn shard_replay_tail(mut run: ShardRun, mut cache: Map<str, ShardChunk>) fails { PlannerError } {
+    let order: [u64; 3] = [3, 0, 1]
+    let workers: [u64; 3] = [11, 11, 19]
+    for i in 0..3 {
+        let t = run.claim(order[i], workers[i], 1013 + i, 128)?
+        let chunk = shard_test_chunk(run, t)?
+        let reply = run.submit(mut cache, t.worker, 1013 + i, t, chunk)?
+        if t.attempt != 2 || reply != .Published { fail .InvalidResult }
+    }
+}
+
+test "mixed completed, expired, live and released leases recover deterministically without refunding retries" {
+    let manifest = shard_test_manifest(206, 8)?
+    let spec = shard_test_spec(manifest, 206, 8, 4)
+    spec.limits.retry_ns = 3
+    let run = ShardRun.new(spec, manifest)?
+    let cache = Map.new<str, ShardChunk>()
+    let completed = run.claim(2, 19, 10, 128)?
+    let expired = run.claim(0, 7, 11, 128)?
+    let result = shard_test_chunk(run, completed)?
+    assert run.submit(mut cache, 19, 12, completed, result)? == .Published
+    let live = run.claim(1, 11, 1008, 128)?
+    let released = run.claim(3, 7, 1009, 128)?
+    run.release(7, 1010, released)?
+    let saved = run.planner().checkpoint()
+    assert run.planner().generation() == 6 && run.planner().usage(1010)?.active == 2
+    let first = ShardRun.recover(spec, manifest, saved.view_of(), 6, 1012)?
+    let again = ShardRun.recover(spec, manifest, saved.view_of(), 6, 1012)?
+    assert first.planner().generation() == 7 && first.planner().checkpoint() == again.planner().checkpoint()
+    let used = first.planner().usage(1012)?
+    assert used.active == 0 && used.attempted_frames == 8 && used.committed_frames == 2
+    assert first.planner().slot(0)?.released_ns.is_none()
+    assert first.planner().slot(1)?.released_ns == .Some(1012)
+    assert first.planner().slot(3)?.released_ns == .Some(1010)
+    assert first.reconcile(cache)? == [ShardStatus.Pending, ShardStatus.Pending, ShardStatus.Ready, ShardStatus.Pending]
+    let orphan = shard_test_chunk(first, live)?
+    let old = shard_test_chunk(first, expired)?
+    assert (try first.submit(mut cache, 11, 1012, live, orphan)) == .Err(.StaleLease)
+    assert (try first.submit(mut cache, 7, 1012, expired, old)) == .Err(.StaleLease)
+    assert (try first.claim(1, 19, 1014, 128)) == .Err(.NotReady)
+    assert first.planner().checkpoint() == again.planner().checkpoint()
+    let replicas = cache.clone()
+    shard_replay_tail(mut first, mut cache)?
+    shard_replay_tail(mut again, mut replicas)?
+    assert first.planner().checkpoint() == again.planner().checkpoint()
+    assert first.planner().usage(1015)?.attempted_frames == 14
+    assert first.planner().usage(1015)?.committed_frames == 8
+    let serial = shard_test_serial(206, 8, 30, 1)
+    assert first.verify_serial(cache, serial)? == again.verify_serial(replicas, serial)?
+    let final_bytes = first.planner().checkpoint()
+    let after = ShardRun.recover(spec, manifest, final_bytes.view_of(), 13, 1016)?
+    assert first.verify_serial(cache, serial)? == after.verify_serial(cache, serial)?
+}
+
+test "recovery rejects incompatible schema, damage, wrong inputs, old generations and clock regression" {
+    let manifest = shard_test_manifest(0, 4)?
+    let spec = shard_test_spec(manifest, 0, 4, 2)
+    let run = ShardRun.new(spec, manifest)?
+    let _ = run.claim(1, 11, 10, 80)?
+    let bytes = run.planner().checkpoint()
+    assert std.bytes.eq(bytes.view_of()[0..4], "FPLN") && std.bytes.load_u32_le(bytes.view_of(), 4) == 1
+    let offsets: [u64; 6] = [0, 4, 8, 16, bytes.len() / 2, bytes.len() - 1]
+    for i in offsets {
+        let bad = bytes.clone()
+        bad[i] = bad[i] ^ 1
+        assert (try ShardRun.recover(spec, manifest, bad.view_of(), 1, 11)).err() == .Some(.CorruptCheckpoint)
+    }
+    let short = bytes.view_of()[0..bytes.len() - 1]
+    assert (try ShardRun.recover(spec, manifest, short, 1, 11)).err() == .Some(.CorruptCheckpoint)
+    let trailing = bytes.clone()
+    trailing.push(0)
+    assert (try ShardRun.recover(spec, manifest, trailing.view_of(), 1, 11)).err() == .Some(.CorruptCheckpoint)
+    assert (try ShardRun.recover(spec, manifest, bytes.view_of(), 2, 11)).err() == .Some(.StaleGeneration)
+    assert (try ShardRun.recover(spec, manifest, bytes.view_of(), 1, 9)).err() == .Some(.ClockRegression)
+    let other = ShardManifest.freeze(shard_test_inputs(0, 4), [7, 11, 20])?
+    let changed = shard_test_spec(other, 0, 4, 2)
+    assert (try ShardRun.recover(changed, other, bytes.view_of(), 1, 11)).err() == .Some(.WrongPlan)
+    spec.job.revision += 1
+    assert (try ShardRun.recover(spec, manifest, bytes.view_of(), 1, 11)).err() == .Some(.WrongPlan)
+}
+
+test "a structurally valid planner checkpoint still needs the assigned worker and exact closing state" {
+    let m = shard_test_manifest(0, 2)?
+    let spec = shard_test_spec(m, 0, 2, 1)
+    let foreign = Planner.new(spec)?
+    let event = foreign.event(10, 11, .Claim { index: 0, bytes: 42 })
+    let _ = foreign.apply(event)?
+    let checkpoint = foreign.checkpoint()
+    assert Planner.restore(spec, checkpoint.view_of(), 1)?.generation() == 1
+    assert (try ShardRun.recover(spec, m, checkpoint.view_of(), 1, 12)).err() == .Some(.CorruptCheckpoint)
+    let plan = Planner.new(spec)?
+    let request = plan.event(10, 7, .Claim { index: 0, bytes: 42 })
+    let .Leased { ticket } = plan.apply(request)? else { fail PlannerError.InvalidClaim }
+    let proof = PlannerProof.from_bytes(ticket, "wrong object", "wrong end state")?
+    let commit = plan.event(11, 7, .Commit { ticket, proof })
+    assert plan.apply(commit)? == .Published
+    let sealed = plan.checkpoint()
+    assert Planner.restore(spec, sealed.view_of(), 2)?.generation() == 2
+    assert (try ShardRun.recover(spec, m, sealed.view_of(), 2, 12)).err() == .Some(.CorruptCheckpoint)
+}

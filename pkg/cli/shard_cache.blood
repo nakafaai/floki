@@ -1,0 +1,152 @@
+namespace floki_cli
+
+/// Small opaque records, for example numeric observations or object receipts.
+/// A sample interval belongs to the pair, never to an individual camera.
+@derive(Eq, std.Json)
+pub struct ShardView {
+    pub camera: u64
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, std.Json)
+pub struct ShardFrame {
+    pub first: ShardCut
+    pub end: ShardCut
+    pub views: Vec<ShardView>
+}
+
+@derive(Eq, std.Json)
+pub struct ShardChunk {
+    pub key: str
+    pub frames: Vec<ShardFrame>
+}
+
+@derive(Copy, Eq)
+pub enum ShardStatus { Pending, Ready, Missing, Corrupt, Disputed }
+
+priv fn shard_validate_chunk(run: ShardRun, span: PlannerShard, chunk: ShardChunk) fails { PlannerError } {
+    if chunk.key != run.key(span.index)? { fail .WrongPlan }
+    if chunk.frames.len() != span.end.frame - span.first.frame { fail .InvalidResult }
+    let cut = run.cut(span.first.frame)?
+    let budget = run.plan.spec.limits.output_budget
+    for i in 0..chunk.frames.len() {
+        let frame: view ShardFrame = chunk.frames[i]
+        if frame.first != cut || frame.views.len() != 2 { fail .InvalidResult }
+        cut = run.cut(span.first.frame + i + 1)?
+        if frame.end != cut { fail .InvalidResult }
+        for eye in 0..2 {
+            let item: view ShardView = frame.views[eye]
+            if item.camera != run.manifest.cameras[eye] || item.bytes.is_empty() { fail .InvalidResult }
+            if item.bytes.len() > budget { fail .OverBudget }
+            budget -= item.bytes.len()
+        }
+    }
+}
+
+priv fn shard_verify_bytes(run: ShardRun, proof: PlannerProof, bytes: [u8]) fails { PlannerError } {
+    let end = run.cut(proof.shard.end.frame)?
+    proof.verify_bytes(bytes, std.json.encode(end))?
+}
+
+priv fn shard_verify_object(run: ShardRun, proof: PlannerProof, chunk: ShardChunk) fails { PlannerError } {
+    shard_validate_chunk(run, proof.shard, chunk)?
+    shard_verify_bytes(run, proof, std.json.encode(chunk))?
+}
+
+priv fn shard_commit(mut run: ShardRun, worker: u64, now_ns: u64, ticket: PlannerLease, chunk: ShardChunk)
+    -> (PlannerReply, str) fails { PlannerError } {
+    // Reject orphaned or expired messages before hashing worker payloads.
+    let _ = planner_authorize(run.plan, ticket, worker, now_ns)?
+    shard_validate_chunk(run, ticket.shard, chunk)?
+    let end = run.cut(ticket.shard.end.frame)?
+    let proof = PlannerProof.from_bytes(ticket, std.json.encode(chunk), std.json.encode(end))?
+    let address = proof.output_sha256.clone()
+    let event = run.plan.event(now_ns, worker, .Commit { ticket: ticket.clone(), proof: move proof })
+    (run.plan.apply(event)?, move address)
+}
+
+/// The caller owns the content store. Publish only verified commits. The
+/// first proof and its bytes survive an inconsistent retry for diagnosis.
+pub fn ShardRun.submit(mut run: ShardRun, mut cache: Map<str, ShardChunk>, worker: u64,
+    now_ns: u64, ticket: PlannerLease, chunk: ShardChunk) -> PlannerReply fails { PlannerError } {
+    let (reply, address) = shard_commit(mut run, worker, now_ns, ticket, chunk)?
+    if reply == .Published || reply == .Duplicate { cache.insert(move address, chunk.clone()) }
+    reply
+}
+
+/// Only a trusted, undisputed prior run can supply a reusable object. Check
+/// its stored bytes and require a fresh authorized lease in the target run.
+pub fn ShardRun.reuse(mut run: ShardRun, cache: Map<str, ShardChunk>, worker: u64,
+    now_ns: u64, ticket: PlannerLease, source: ShardRun, index: u64) -> PlannerReply fails { PlannerError } {
+    let proofs = source.plan.outputs()?
+    let .Some(proof) = proofs.get_view(index) else { fail .OutOfRange }
+    let .Some(chunk) = cache.get_view(proof.output_sha256) else { fail .Incomplete }
+    shard_verify_object(source, proof, chunk)?
+    let (reply, _) = shard_commit(mut run, worker, now_ns, ticket, chunk)?
+    reply
+}
+
+/// Look up each accepted object by its immutable output digest. Unreferenced
+/// objects cannot fill pending slots, even if a worker wrote them before a crash.
+pub fn ShardRun.reconcile(run: ShardRun, cache: Map<str, ShardChunk>) -> Vec<ShardStatus> fails { PlannerError } {
+    let status = Vec.with_capacity<ShardStatus>(run.plan.spec.job.shards)
+    for index in 0..run.plan.spec.job.shards {
+        let slot = run.plan.slot(index)?
+        if slot.dispute.is_some() {
+            status.push(.Disputed)
+            continue
+        }
+        let .Some(proof) = slot.proof else {
+            status.push(.Pending)
+            continue
+        }
+        let .Some(chunk) = cache.get_view(proof.output_sha256) else {
+            status.push(.Missing)
+            continue
+        }
+        let valid = (try shard_verify_object(run, proof, chunk)).is_ok()
+        status.push(if valid { .Ready } else { .Corrupt })
+    }
+    status
+}
+
+/// Check the exact byte count and accepted digest before decoding a replica
+/// or recomputation. A repair cannot create a receipt or refund an attempt.
+pub fn ShardRun.repair(run: ShardRun, mut cache: Map<str, ShardChunk>, index: u64, bytes: [u8])
+    fails { PlannerError } {
+    let slot = run.plan.slot(index)?
+    if slot.dispute.is_some() { fail .Quarantined }
+    let .Some(proof) = slot.proof else { fail .Incomplete }
+    shard_verify_bytes(run, proof, bytes)?
+    let chunk = std.json.decode_bytes<ShardChunk>(bytes) catch { _ => fail .InvalidResult }
+    if !std.bytes.eq(std.json.encode(chunk), bytes) { fail .InvalidResult }
+    shard_validate_chunk(run, proof.shard, chunk)?
+    cache.insert(proof.output_sha256.clone(), move chunk)
+}
+
+/// Check the proposed order before looking up objects. Each record matches
+/// both frozen states and every absolute clock, including across chunk seams.
+pub fn ShardRun.assemble(run: ShardRun, cache: Map<str, ShardChunk>, order: [PlannerProof])
+    -> Vec<ShardFrame> fails { PlannerError } {
+    run.plan.verify_join(order)?
+    let frames = Vec.with_capacity<ShardFrame>(run.plan.spec.job.frames)
+    for proof in order {
+        let .Some(chunk) = cache.get_view(proof.output_sha256) else { fail .Incomplete }
+        shard_verify_object(run, proof, chunk)?
+        for frame in chunk.frames { frames.push(frame.clone()) }
+    }
+    frames
+}
+
+/// The reference must come from an independent serial computation. Exclude
+/// scheduling metadata so a different partition can pass the same check.
+pub fn ShardRun.verify_serial(run: ShardRun, cache: Map<str, ShardChunk>, serial: Vec<ShardFrame>)
+    -> str fails { PlannerError } {
+    let proofs = run.plan.outputs()?
+    let frames = run.assemble(cache, proofs.view_of())?
+    if frames != serial { fail .InvalidResult }
+    let digest = floki_verify.verify_determinism(std.json.encode(frames), std.json.encode(serial)) catch {
+        _ => fail .InvalidResult,
+    }
+    std.enc.hex_32(digest)
+}
