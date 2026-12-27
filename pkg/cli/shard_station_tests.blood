@@ -1,0 +1,111 @@
+namespace floki_cli
+
+// This fixture consumes solved positions and optical samples only. Preserve
+// the previous world pose across every handoff, even on the first frame of
+// the receiving worker's range.
+priv fn shard_station_state(s: StationState) -> Vec<u8> {
+    let bytes = shard_test_words(s.tick, s.hub.center.x.to_bits())
+    bytes.push_u64_le(s.port.center.x.to_bits())
+    bytes.push_u64_le(s.port.center.y.to_bits())
+    bytes.push_u64_le(s.starboard.center.x.to_bits())
+    bytes.push_u64_le(s.starboard.center.y.to_bits())
+    bytes.push_u64_le(s.gauges[0].force_n.to_bits())
+    bytes.push(if s.gauges[0].detached { 1 } else { 0 })
+    bytes
+}
+
+priv fn shard_station_eye(s: StationState, previous: StationState, camera: StationCamera, seed: u64)
+    -> ShardView fails { floki_core.FlokiError } {
+    let lens = station_camera(s, station_snapshot(s, seed)?, camera)?
+    if lens.tick != s.tick { fail .Invalid { field: "shards.station.clock" } }
+    let bytes = shard_test_words(lens.tick, lens.eye.x.to_bits())
+    bytes.push_u64_le(lens.eye.y.to_bits())
+    bytes.push_u64_le(lens.eye.z.to_bits())
+    if camera == .Survey {
+        bytes.push_u64_le(previous.port.center.y.to_bits())
+        bytes.push_u64_le(s.port.center.y.to_bits())
+        return ShardView { camera: 1, bytes }
+    }
+    bytes.push_u64_le(previous.starboard.center.y.to_bits())
+    bytes.push_u64_le(s.starboard.center.y.to_bits())
+    ShardView { camera: 2, bytes }
+}
+
+priv fn shard_station_inputs(take: StationTake) -> ShardInputs fails { floki_core.FlokiError } {
+    let states = Vec.new<Vec<u8>>()
+    for n in 0..=STATION_FRAMES { states.push(shard_station_state(take.state(8 * n)?)) }
+    let before = take.checkpoint(959)?
+    let at = take.checkpoint(960)?
+    ShardInputs {
+        stage: shard_test_words(station_revision(take.config()), take.config().seed),
+        profile: std.bytes.of_str("eye plus prior and current wing coordinates v1"),
+        cameras: [ShardAsset { id: 1, bytes: std.bytes.of_str("survey 28 mm") },
+            ShardAsset { id: 2, bytes: std.bytes.of_str("joint 43 mm") }],
+        dependencies: [ShardAsset { id: 959, bytes: [b for b in before] },
+            ShardAsset { id: 960, bytes: [b for b in at] }],
+        states,
+    }
+}
+
+priv fn shard_station_serial(take: StationTake) -> Vec<ShardFrame> fails { floki_core.FlokiError } {
+    let result = Vec.new<ShardFrame>()
+    let seed = take.config().seed
+    for n in 0..240 {
+        let s: view StationState = take.state(n * 8)?
+        let previous: view StationState = take.state(if n == 0 { 0 } else { s.tick - 8 })?
+        let next: view StationState = take.state(s.tick + 8)?
+        let audio = take.audio_span(n)?
+        let lower = PlannerBoundary { frame: n, tick: s.tick, sample: audio.first_sample }
+        let upper = PlannerBoundary { frame: n + 1, tick: next.tick, sample: audio.first_sample + audio.frames }
+        result.push(ShardFrame {
+            first: ShardCut { at: lower, state_sha256: std.enc.hex_32(std.crypto.sha256(shard_station_state(s))) },
+            end: ShardCut { at: upper, state_sha256: std.enc.hex_32(std.crypto.sha256(shard_station_state(next))) },
+            views: [shard_station_eye(s, previous, .Survey, seed)?, shard_station_eye(s, previous, .Joint, seed)?],
+        })
+    }
+    result
+}
+
+test "Kestrel hosts preserve both optical clocks, wing histories and the release boundary over all 240 frames" {
+    let take = StationTake.solve(StationConfig {})?
+    let serial = shard_station_serial(take)?
+    let inputs = shard_station_inputs(take)?
+    let manifest = ShardManifest.freeze(inputs, [3, 5, 9])?
+    let spec = shard_test_spec(manifest, 0, STATION_FRAMES, 8)
+    let run = ShardRun.new(spec, manifest)?
+    let cache = Map.new<str, ShardChunk>()
+    let order: [u64; 8] = [4, 7, 3, 2, 0, 6, 1, 5]
+    for index in order {
+        let worker = run.worker(index, 1)?
+        let t = run.claim(index, worker, 10, 1024)?
+        let chunk = ShardChunk { key: run.assignment(worker, t)?, frames: [] }
+        for f in t.shard.first.frame..t.shard.end.frame {
+            let state: view StationState = take.frame(f)?
+            let prev: view StationState = take.frame(if f == 0 { 0 } else { f - 1 })?
+            let joint = shard_station_eye(state, prev, .Joint, spec.job.seed.state)?
+            let survey = shard_station_eye(state, prev, .Survey, spec.job.seed.state)?
+            chunk.frames.push(ShardFrame { first: run.cut(f)?, end: run.cut(f + 1)?, views: [survey, joint] })
+        }
+        assert run.submit(mut cache, worker, 10, t, chunk)? == .Published
+    }
+    let proofs = run.planner().outputs()?
+    let actual = run.assemble(cache, proofs.view_of())?
+    assert actual == serial && run.verify_serial(cache, serial)?.len() == 64
+    assert actual[119].end == actual[120].first
+    assert actual[120].first.at == PlannerBoundary { frame: 120, tick: 960, sample: 192000 }
+    assert actual[239].end.at == PlannerBoundary { frame: 240, tick: 1920, sample: 384000 }
+    assert run.planner().owner(.Tick, 959)? == 3 && run.planner().owner(.Tick, 960)? == 4
+    assert run.planner().owner(.Sample, 191999)? == 3 && run.planner().owner(.Sample, 192000)? == 4
+    assert take.events().len() == 2 && take.events()[0].time.tick == 960 && take.events()[1].time.tick == 960
+    for i in 0..240 {
+        assert actual[i].views[0].camera == 1 && actual[i].views[1].camera == 2
+        assert actual[i].views[0].bytes != actual[i].views[1].bytes
+        for eye in 0..2 {
+            let view_bytes = actual[i].views[eye].bytes.view_of()
+            assert std.bytes.load_u64_le(view_bytes, 0) == 8 * i
+            let previous = if i == 0 { 0 } else { i - 1 }
+            let prior = actual[previous].views[eye].bytes.view_of()
+            assert std.bytes.load_u64_le(view_bytes, 32) == std.bytes.load_u64_le(prior, 40)
+        }
+    }
+}

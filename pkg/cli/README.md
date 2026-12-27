@@ -1,5 +1,7 @@
 # Floki CLI
 
+For a Blood host with a drained encoder report, the [paired movie adapters](../../docs/mux.md#consume-a-paired-encoder-report) combine the two streams with their stereo mixes. They require no device access.
+
 Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
 
 The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world.
@@ -59,6 +61,8 @@ Run `blood --frozen test pkg/cli/helio_tests.blood` for replay, motion, audio ti
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
 
 Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the [Blood planner](planner.blood).
+
+Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
 
 ## Migrate a mouth pose
 

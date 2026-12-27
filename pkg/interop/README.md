@@ -1,5 +1,7 @@
 # Interchange
 
+Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its exact stereo sample interval and resume an interrupted write.
+
 ## Rotations
 
 The [BVH adapter](bvh.blood) uses the [double-precision quaternion product](../math/README.md) to compose a parent rotation with each local pose. The conjugate removes a unit parent rotation when returning to local space. The [Euler conversion](gltf_bvh.blood) applies channels in the declared order.

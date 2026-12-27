@@ -1,0 +1,78 @@
+# Mux and audit two camera movies
+
+Use [MuxMovie](../pkg/interop/mux.blood) to package a drained Annex B stream and a stereo mix into one QuickTime MOV. Run it once per camera. Each movie has one progressive H.264 or HEVC track and one 48 kHz float PCM track. The cameras can differ in codec, dimensions, frame count, frame rate and end time. Finish both before accepting the pair.
+
+The writer and [decode audit](../pkg/verify/mux.blood) are pure Blood. The host owns the encoder, decoder, file handles, persistence and promotion. No device or process is opened by either package.
+
+## Consume a paired encoder report
+
+In a Blood host, call [`floki_cli.mux_windows` or `floki_cli.mux_apple`](../pkg/cli/mux_pair.blood) with the original request, the successful report and two `MovieMix` values in stream order. Move the report and both mixes into the call. For a complete take use the default origins and supply the 48 kHz stereo `Pcm`. For an edit, carry the absolute frame and sample coordinates from the timeline. Set `file_limit` on each mix for the complete file, including its tables and audio.
+
+The [report checks](../pkg/gpu/encode_receipt.blood) validate the selected device, profile, packet count, drain status, total byte limit and per-picture fence or generation. A Windows lock status is diagnostic. An Apple report must confirm hardware for each stream. The adapters transfer the bitstreams into two movies together. If either fails there is no pair to write. Save any diagnostic metadata before transferring ownership. These checks cover consistency within a trusted host. They cannot authenticate the creator of a report or establish the quality of a decode.
+
+## Prepare a camera
+
+Start from the approved request and a successful, fully drained encoder report. Match both stream indices, extents, codecs, rates, frame counts and GOPs against that request. Check the producer's success and hardware flags where present. Require progressive, unreordered, limited-range BT.709 `yuv420p` and `annex-b` framing. Keep device diagnostics with the encoder report.
+
+1. Copy the expected fields into `floki_interop.MuxView`. Select `.H264` or `.Hevc`. Set `first_frame` to the absolute frame where this clip begins, normally zero.
+2. Build a `MuxStream` with that view, the camera's bytes, its `eos` flag and one `MuxPacket` per access unit in the original order. Copy `frame`, `offset`, `length`, `pts`, `dts`, `duration` and `idr` without retiming. The [Windows encoder](nvenc.md#consume-the-two-streams) uses these fields directly.
+3. Obtain the absolute half-open audio interval from `view.sample_range()?`. Supply the corresponding interleaved left/right float32 samples. Count a stereo pair as one sample position. Preserve the mixer's actual start, sample rate and channel count. A nonfinite value, wrong origin, wrong format or one missing or extra pair fails the input.
+
+This function takes ownership of a mix and a validated producer report projected into `MuxStream`. The limit includes the header, payloads and sample tables.
+
+```blood
+pub fn package_camera(move stream: floki_interop.MuxStream, move mix: floki_audio.Pcm,
+    first_sample: u64, limit: u64) -> floki_interop.MuxMovie fails { floki_interop.MuxError } {
+    let floki_audio.Pcm { channels, samples } = move mix
+    let audio = floki_interop.MuxPcm {
+        first_sample, sample_rate: floki_audio.SAMPLE_RATE, channels, samples: move samples,
+    }
+    floki_interop.MuxMovie.new(move stream, move audio, limit)?
+}
+```
+
+## Keep both clocks exact
+
+Video time units are `1 / fps_num` seconds, even for an unreduced rate. At local frame `i`, both timestamps equal `i * fps_den`. Duration is `fps_den`. The byte range starts exactly where the preceding one ended. The first offset is zero and the last range must consume the entire stream.
+
+The [core clock](../pkg/core/clock.blood) projects absolute audio boundaries once. For frame `f`, the absolute first stereo pair is `floor(f * fps_den * 48000 / fps_num)`. Subtract the clip's first projected boundary to obtain movie-local sample positions. At 30000/1001 fps, the first six boundaries are 0, 1601, 3203, 4804, 6406 and 8008. A clip starting at frame 1 therefore owns 1602 pairs in its first frame. Never round a frame duration and repeatedly add it.
+
+The [movie header](../pkg/interop/mux_mov.blood) uses the least common multiple of both track scales. Each track keeps its own duration, and the movie ends with the longer track. The difference is less than one audio sample. Within each picture interval, the earlier chunk starts first. Video wins exact ties. A demuxer may split one PCM chunk into smaller blocks.
+
+## Write, interrupt and resume
+
+For an in-memory output, create `std.bytes.Bytes.with_capacity(movie.size())` and call `movie.write(mut output)?`. A second call on the same complete file is idempotent. For staged output, use [parts](../pkg/interop/mux_write.blood) to keep a single scratch buffer.
+
+1. Start at part 0. For every index below `movie.parts()`, call `movie.part(index, mut scratch)?`. Persist only the live bytes. Advance after the write succeeds.
+2. Part 0 holds `ftyp` and the final `mdat` length. Each following picture part contains the picture and all its PCM. The last part contains `moov`. An interrupted write is a private prefix.
+3. After a stop or a torn write, reconstruct the movie from the pinned input and call `movie.recover(partial)?`. It compares every retained byte, including a partial final part. Truncate the staging file to `keep` bytes and restart at `next`. A mismatch or extra suffix fails before any repair. Preserve such a file for diagnosis and retry from clean staging.
+4. Reread the finished file. `movie.verify(stored)?` compares the entire file with a canonical replay and returns its SHA-256. It rejects a truncated footer, even when a decoder can recover pictures.
+
+## Require independent evidence
+
+Keep a trusted `floki_verify.MuxJob` outside candidate storage. Use a nonzero job ID, revision and attempt. Give each retry a fresh attempt. Its two ordered `MuxTarget` records bind the expected view, approved movie SHA-256, decoded video SHA-256 and exact PCM SHA-256. Obtain the video reference by independently decoding the approved elementary stream. Lossy encoding can change pixel values. Hash tightly packed 8-bit Y, U, V planes consecutively in display order. For PCM, hash interleaved little-endian float32 bytes, including the final sample and the sign of zero.
+
+- Check `MuxTracks` against the decoder's observations. Use zero-based stream indices 0 and 1, exact tick scales, zero starts and full track durations. Supply stereo `pcm_f32le` with no resampling, clipping or channel remix.
+- Call `MuxAudit.new(job, move movie, stored, tracks)?` with the actual staged bytes. Decode that same file completely. Send every picture to `audit.picture` with its observed packet DTS, decoded presentation stamp, keyframe flag, geometry, format, color and planar bytes. Send each audio block to `audit.audio` with the observed PTS, duration, pair count and bytes. Preserve order within each track. Any rejected callback invalidates the run.
+- Call `MuxAudit.finish(move audit, eof, errors)?` only after draining both streams. A missing picture, missing tail, decoder error or digest mismatch prevents a proof. A successful `proof.index()` is a [cinema edit index](../pkg/cinema/edit_media.blood).
+- Call [`mux_commit(current, proofs, first, second)`](../pkg/verify/mux_commit.blood) with exactly two ordered proofs and both reread files. Immediately before promotion, use `commit.verify(current, first, second)?` with the current job and actual bytes. If the job or files changed, discard the stale result. The host must coordinate the final storage transaction. `commit.record()` is a diagnostic JSON receipt. After a restart, call `MuxCommit.reopen(current, proofs, saved, first, second)` with fresh proofs and the original receipt bytes as a string. A missing, altered or truncated receipt fails. It cannot authorize a different job or replace either proof.
+
+The host must supply truthful decoder observations and independently approved hashes. A caller that controls both the expected values and the candidate can make them agree.
+
+## Profile and limits
+
+- [Annex B framing](../pkg/interop/mux_annex.blood) accepts three- and four-byte start codes. The first picture and every GOP boundary must be IDRs. Each IDR carries SPS and PPS, plus VPS for HEVC. Additional IDRs are allowed. Keep one stable configuration throughout a camera. The [sample entries](../pkg/interop/mux_tables.blood) use `avc1` or `hvc1` with four-byte NAL lengths and out-of-band parameter sets. Audio uses QuickTime version 2 `lpcm`.
+- The [header reader](../pkg/interop/mux_parameters.blood) supports progressive 8-bit 4:2:0 AVC Baseline, Main or High and HEVC Main with square pixels, explicit limited-range BT.709 signaling and no picture reordering. Use ordinary I and P pictures. Custom sequence scaling lists, AVC picture order type 1, HEVC open GOP access points and parameter changes are outside the profile. Header inspection does not decode entropy-coded slices.
+- Use even dimensions from 2 through 8192 per side, 1 through 1,000,000 frames, GOP 1 through 10,000, 1 through 240 fps and a positive rate denominator at most 100,000. The common movie timescale must fit a positive signed 32-bit integer.
+- The elementary stream and complete file are each limited to 1 GiB per camera. A caller can lower the file limit. Each access unit is limited to 64 MiB and 4096 NALs. Each parameter set fits 65,535 bytes. At most 4,194,304 payload NALs can be indexed per movie. Budget separately for source bytes, PCM, frame and NAL indices, the final sample tables, scratch space and any in-memory output or decoder storage.
+
+## Focused checks
+
+With Blood 0.0.25 and the locked packages available, select only the mux tests.
+
+```sh
+blood --frozen check pkg/interop pkg/verify
+blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood --engine vm --timeout 90
+```
+
+The [diagnostic access units](../pkg/interop/mux_tests.blood) encode flat YUV planes, with two GOPs per camera and no music. For independent validation, decode both the elementary streams and the resulting MOVs with a software decoder. Compare every decoded byte, packet timestamp, sync point, color field and track end. Seek to frame 3 and compare the last three pictures again. Device behavior requires a separate authorized run.
