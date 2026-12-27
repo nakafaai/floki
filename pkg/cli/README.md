@@ -124,7 +124,13 @@ Producers call `record_readback` with the actual render request and RGBA8 buffer
 
 ## Prepare and audit an offline compute program
 
-`shader-plan` accepts a program (`projection` or `diffuse`) and a target (`spirv`, `dxil` or `msl`). It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
+`shader-plan` accepts a program from the table and a target (`spirv`, `dxil` or `msl`). It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.
+
+| Programs | Compute entry | Group | Uniform bytes |
+| --- | --- | --- | ---: |
+| `projection`, `diffuse` | `flokiCompute` | 8 × 8 × 1 | 176, 96 |
+| `flip-scatter`, `flip-product`, `flip-correct`, `flip-gather` | `flokiFlip` | 64 × 1 × 1 | 64 |
+| `pyro-reaction`, `pyro-buoyancy`, `pyro-pressure` | `flokiPyro` | 64 × 1 × 1 | 16 |
 
 ```powershell
 $plan = floki shader-plan diffuse spirv | ConvertFrom-Json
@@ -136,6 +142,8 @@ if ($LASTEXITCODE -ne 0) { throw "Slang compilation failed" }
 floki shader-audit diffuse spirv .
 if ($LASTEXITCODE -ne 0) { throw "Shader audit failed" }
 ```
+
+To build another program, change the name in both commands. For the [liquid kernels](../../docs/fluid.md), `flip-product` applies the pressure matrix to a vector. The [gas kernels](../../docs/volumes.md) use the default `PyroConfig`. Use the library generator directly for other material values.
 
 Generate each target in a fresh directory. Use a trusted compiler, retain its version and validate DXIL with `dxv` before use. `msl` produces source for the Apple compiler. The [GPU guide](../gpu/README.md) describes the layouts and limits. Projection computes the clip coordinates of a displaced point using two float4 inputs and two matrices. Diffuse reads a linear RGBA buffer and preserves alpha.
 
