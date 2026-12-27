@@ -21,7 +21,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. A release must retain applicable upstream notices. The [NVENC ABI header](../pkg/gpu/win/floki_nvenc_abi.h) carries a separate copyright and permission notice.
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [reviewed path and blob pairs](../pkg/cli/source_audit.blood) bound existing migration work. Deleting a legacy file also requires deleting its grant. A reviewed path never authorizes replacing its contents. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [reviewed path and blob pairs](../pkg/cli/source_audit.blood) bound existing migration work. The process-capable build program is pinned separately from the native files. Deleting a native file also requires deleting its grant. A reviewed path never authorizes replacing its contents. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Existing input | Technical role and removal test |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-g
 | Windows GPU | [D3D12 host](../pkg/gpu/win/floki_d3d12.c), [NVENC declarations](../pkg/gpu/win/floki_nvenc_abi.h), [HLSL](../pkg/gpu/win/floki_shaders.hlsl) | Device creation, command submission, readback and hardware video sessions. Verify resource lifetime, input validation, rendered pixels and decoded output before switching callers. |
 | Apple GPU | [Metal host](../pkg/gpu/mac/floki_metal.m) and [shared host data](../pkg/gpu/mac/floki_metal.h) | Apple object lifetimes, Metal queues, shared native structures and VideoToolbox callbacks. Validate asynchronous completion and cancellation on a supported Mac. |
 | Vulkan GPU | [Library](../pkg/gpu/vulkan/floki_vk_rt.c), [exports](../pkg/gpu/vulkan/floki_vk_rt.h), [records](../pkg/gpu/vulkan/floki_vk_abi.h), [loader](../pkg/gpu/vulkan/vk_device.h), [geometry](../pkg/gpu/vulkan/vk_geometry.h) | Loader resolution, feature checks, acceleration structures and queue ownership. Compare hit, miss, depth, IDs, barriers, memory bounds and cleanup. |
-| Vulkan tools | [Build](../pkg/gpu/vulkan/compile_slang.ts), [shader](../pkg/gpu/vulkan/floki_npr.slang), [hardware harness](../pkg/gpu/vulkan/vk_rt_selftest.c) | Compile the actual kernel and compare the emitted buffer layouts, driver bridge and independent readback. Validate each backend separately. |
+| Vulkan tools | [Blood build program](../scripts/compile_slang.blood), [shader](../pkg/gpu/vulkan/floki_npr.slang), [hardware harness](../pkg/gpu/vulkan/vk_rt_selftest.c) | Compile the actual kernel and compare the emitted buffer layouts, driver bridge and independent readback. Validate each backend separately. |
 
 ## Native v1 entry points
 

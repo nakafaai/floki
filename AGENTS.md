@@ -11,6 +11,6 @@ Use Blood 0.0.25 with the standard library from the same release. The [workspace
 
 ## Keep contracts explicit
 
-- Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. Keep process execution in build tools and host I/O at the edge.
+- Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. The [standalone Vulkan builder](scripts/compile_slang.blood) owns process execution. Update its Git blob pin in the source policy after reviewing changes. Keep host I/O at the edge.
 - Preserve the public `floki_core` clocks, seed stream, record layouts and `floki_math` double-precision camera conventions. Test independent expected values at cuts, overflow boundaries and projection edges.
 - Review every change to native source or shader bytes against the [adapter inventory](docs/source-boundary.md). Keep generated binaries, toolchain paths, credentials and machine-specific settings outside Git. Run device checks only with explicit access.
