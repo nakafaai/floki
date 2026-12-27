@@ -1,0 +1,157 @@
+namespace floki_render.transport
+
+/// Advance cut at a shot boundary. Change epoch for a scene discontinuity
+/// such as relinking materials. Smooth light animation keeps the same epoch.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub index: u64 = 0
+    pub cut: u64 = 0
+    pub view: u64 = 0
+    pub epoch: u64 = 0
+    pub context: [u8; 32] = [0; 32]
+}
+
+@derive(Copy, Eq)
+pub struct Reuse {
+    pub candidates: u64 = 4
+    pub history_limit: u64 = 16
+    pub max_distance_m: f64 = 0.1
+    pub max_relative_depth: f64 = 0.02
+    pub min_normal_cosine: f64 = 0.95
+}
+
+priv fn check_reuse(options: Reuse) -> () fails { floki_core.FlokiError } {
+    if options.candidates == 0 || options.candidates > 64 || options.history_limit > 256 { fail .OutOfRange }
+    if !(options.max_distance_m >= 0.0 && std.f64.is_finite(options.max_distance_m) &&
+        options.max_relative_depth >= 0.0 && options.max_relative_depth <= 1.0 &&
+        options.min_normal_cosine >= 0.0 && options.min_normal_cosine <= 1.0) {
+        fail .Invalid { field: "transport.reuse" }
+    }
+}
+
+@derive(Eq)
+pub struct Weights {
+    pub count: u64 = 0
+    pub weight_sum: f64 = 0.0
+    pub selected: Option<LightSample> = .None
+    pub target: f64 = 0.0
+    pub donors: u64 = 0
+}
+
+/// A CPU history record holds its source surface tests as well as weights.
+/// It never carries cached visibility or a previously shaded color.
+@derive(Eq)
+pub struct Reservoir {
+    priv frame: Frame
+    priv pixel: u64
+    priv surface: Surface
+    priv position: floki_math.Vec3
+    priv normal: floki_math.Vec3
+    priv depth: f64
+    priv catalog: u64
+    priv weights: Weights
+}
+
+pub fn Reservoir.weights(r: Reservoir) -> view Weights { r.weights }
+
+@derive(Copy, Eq)
+pub enum ReuseStatus {
+    Accepted, Empty, Disabled, Cut, View, Context, Time, SelfSample, Catalog, SurfaceChanged, Medium, Normal, Depth, Position,
+}
+
+/// A donor can be a neighbour in the same frame or a reprojected pixel from
+/// the immediately preceding frame. A stale record never enters the denominator.
+pub fn Reservoir.status(r: Reservoir, world: World, v: Vertex, frame: Frame, pixel: u64, options: Reuse)
+    -> ReuseStatus {
+    let .Some(y) = r.weights.selected else { return .Empty }
+    if r.weights.count == 0 || !(r.weights.weight_sum > 0.0 && r.weights.target > 0.0) { return .Empty }
+    if options.history_limit == 0 { return .Disabled }
+    if r.frame.cut != frame.cut { return .Cut }
+    if r.frame.view != frame.view { return .View }
+    if r.frame.context != frame.context { return .Context }
+    if r.frame.index > frame.index || frame.index - r.frame.index > 1 { return .Time }
+    if r.frame.index == frame.index && r.pixel == pixel { return .SelfSample }
+    if r.catalog != world.catalog || y.slot >= world.lamps.len() ||
+        y.lamp != world.lamps[y.slot].id || y.proposal != 1.0 / world.lamps.len().to_f64() { return .Catalog }
+    if r.frame.epoch != frame.epoch || r.surface.identity != v.surface.identity {
+        return .SurfaceChanged
+    }
+    if r.surface.identity.is_none() && (r.surface.id != v.surface.id || r.surface.material != v.surface.material) {
+        return .SurfaceChanged
+    }
+    if r.surface.medium != v.surface.medium { return .Medium }
+    if !(r.normal.dot(v.normal) >= options.min_normal_cosine) { return .Normal }
+    if !(std.f64.abs(v.depth - r.depth) <= options.max_relative_depth * v.depth) { return .Depth }
+    if !(v.position.sub(r.position).length() <= options.max_distance_m) { return .Position }
+    .Accepted
+}
+
+// Keep proposal support even for lights facing away or currently off. A zero
+// integrand still contributes exactly zero radiance. Visibility is traced for
+// the final selected sample in the receiving world.
+priv fn target(link: Option<Connection>) -> f64 {
+    let floor = 1e-8
+    let .Some(c) = link else { return floor }
+    floor + c.integrand.dot(floki_math.vec3(0.2126, 0.7152, 0.0722))
+}
+
+priv fn offer(mut w: Weights, sample: LightSample, density: f64, weight: f64, count: u64,
+    mut rng: floki_core.Seed) -> bool fails { floki_core.FlokiError } {
+    let sum = w.weight_sum + weight
+    if !(weight > 0.0 && std.f64.is_finite(sum)) { fail .OutOfRange }
+    w.count += count
+    w.weight_sum = sum
+    if rng.unit() < weight / sum {
+        w.target = density
+        w.selected = .Some(sample)
+        return true
+    }
+    false
+}
+
+priv fn normalization(w: Weights) -> f64 {
+    w.weight_sum / w.count.to_f64() / w.target
+}
+
+priv struct Selection {
+    priv record: Reservoir
+    priv link: Option<Connection>
+}
+
+priv fn duplicate(donors: [Reservoir], i: u64) -> bool {
+    for j in 0..i {
+        if donors[i] == donors[j] { return true }
+    }
+    false
+}
+
+priv fn resample<B: Bsdf>(world: World, b: B, vertex: Vertex, frame: Frame, pixel: u64,
+    options: Reuse, donors: [Reservoir], mut rng: floki_core.Seed) -> Selection fails { floki_core.FlokiError } {
+    let record = Reservoir {
+        frame, pixel, surface: vertex.surface.clone(), position: vertex.position, normal: vertex.normal,
+        depth: vertex.depth, catalog: world.catalog, weights: Weights {},
+    }
+    let chosen: Option<Connection> = .None
+    if world.lamps.is_empty() { return Selection { record, link: chosen } }
+    for _ in 0..options.candidates {
+        let y = propose(world, mut rng)
+        let link = connect(world, b, vertex, y)?
+        let t = target(link)
+        if offer(mut record.weights, y, t, t / y.proposal, 1, mut rng)? { chosen = link }
+    }
+    for i in 0..donors.len {
+        let donor: view Reservoir = donors[i]
+        if donor.status(world, vertex, frame, pixel, options) != .Accepted || duplicate(donors, i) { continue }
+        let old: view Weights = donor.weights
+        let .Some(y) = old.selected else { continue }
+        let link = connect(world, b, vertex, y)?
+        let t = target(link)
+        let m = std.num.min(options.history_limit, old.count)
+        // Scale the represented population and its weight together. The old
+        // target cancels in normalization, so lamp motion uses today's target.
+        let w = t * normalization(old) * m.to_f64()
+        if offer(mut record.weights, y, t, w, m, mut rng)? { chosen = link }
+        record.weights.donors += 1
+    }
+    Selection { record, link: chosen }
+}

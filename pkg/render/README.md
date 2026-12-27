@@ -31,3 +31,47 @@ Keep one [history](scene_v2_history.blood) per view and region. Supply the previ
 [Pack a scene or view](scene_v2_pack.blood) to inspect its binary layout offline. The CPU evaluator is independent of the native ABI 1 renderer. It does not submit hardware queries.
 
 Run `blood --frozen test pkg/render/scene_v2_raster_tests.blood pkg/render/scene_v2_visibility_tests.blood pkg/render/scene_v2_native_tests.blood` to check triangle coverage, nearest hits and all pixels at the two production extents on the CPU.
+
+## CPU materials and light transport
+
+[Bind a scene](pbr_scene.blood) once per exposure and view. Supply one `PbrBinding` for every [scene material](scene_v2.blood), including hidden ones. The full 128-bit ID selects the physical material. The scene's RGB is radiance and can exceed one. The binding supplies reflectance, emission and thin-sheet transmission. Scene alpha and cutoff determine binary coverage. This path does not blend fractional coverage.
+
+In a Blood function that can fail with `floki_core.FlokiError`, use an admitted `scene`, a `lens`, a vector of `bindings` and world-space `lamps`. For the first pixel and sample, use the following calls.
+
+```blood
+let sky = floki_math.vec3(0.0, 0.0, 0.0)
+let grid = floki_render.PbrGrid { columns: 8, rows: 8, slices: 8, capacity: 16 }
+let bound = floki_render.PbrScene.build(scene, lens, move bindings, move lamps, sky, grid)?
+let request = bound.request(0, 0, 0)?
+let queue = floki_render.transport.Queue.new(1)?
+let history: Vec<floki_render.transport.Reservoir> = []
+let samples = queue.trace_scene(bound, bound.config(), [request], history)?
+let rgb = samples[0].radiance()
+```
+
+[Camera queries](transport_scene.blood) use scene v2 masks, clip distances and half-open edges. `floki_render.transport.scene_receiver(bound, request)?` returns the scattering vertex, including its original AOV slot and full scene identity. A closer emitting disk can intercept the ray. Rebuild after geometry, lens, material or light changes.
+
+- Use [linear RGB materials](pbr.blood) and distances in metres. The OpenPBR subset includes diffuse reflection, anisotropic single-scatter [GGX](pbr_microfacet.blood), metallic reflection, coat, [three-band film](pbr_film.blood), fuzz and thin sheets. It does not model solid refraction, multiple microfacet scattering or subsurface transport. Both BSDF directions point away from the surface. [Sampling](pbr_sampling.blood) returns the full mixture density and throughput. Count rejected draws as zero. The scene path builds a frame from the geometric normal. For explicit tangents and bump maps, use `PbrFrame.new` and [PbrTexture.resolve](pbr_texture.blood) separately.
+- A [point lamp](transport.blood) supplies intensity and an optional range in metres. Zero range uses unbounded inverse-square attenuation. A one-sided disk supplies radiance and a unit normal. [Direct lighting](pbr_cluster.blood) via `bound.direct(request, uv)?` samples each candidate once with a fresh shadow test. Use two independent draws in [0, 1) for disk samples. Grid overflow and out-of-grid queries scan all lights. This estimate excludes emission. The path result already includes direct light and two-sided surface emission.
+- [Queue.trace_scene](transport_scene.blood) accepts up to 16,384 requests per batch. Results borrow the queue in request order. Start from `bound.config()` to preserve the view, frame, cut and lighting epoch. The default uses [multiple importance sampling](transport_sampling.blood) with the power heuristic. Set `config.direct = .Reservoir(floki_render.transport.Reuse {})` for first-vertex [direct resampling](transport_di.blood). Clone history before reusing the queue. Assign each request up to eight donors using `donor_start` and `donor_count`. The caller selects neighbours or reprojects the previous frame. Reuse checks the full surface identity, stage revision, seed, rate, extent, mask and frame epochs. It recomputes the target and tests visibility again.
+- [Queue.trace](transport_queue.blood) also accepts standalone triangle and sphere worlds with a custom BSDF. [Queue.render](transport_image.blood) returns per-pixel sums, means and sample variances for a pinhole tile. Both paths use finite bounce limits, straight shadow segments and linear geometry scans. An intervening sheet blocks the direct connection. Transmission is sampled at scattering vertices.
+- For [LOD selection](pbr_lod.blood), construct `PbrCamera` from the projection alone. Supply view-space bounds, resident mesh levels and the previous mesh ID per object and view. Reset on cuts. Inspect `within_budget` if the wanted mesh is missing.
+
+Run `blood --frozen test pkg/render/pbr_scene_v2_tests.blood pkg/render/pbr_furnace_tests.blood pkg/render/pbr_cluster_tests.blood pkg/render/transport_tests.blood` for the shared CPU path, white furnace, overflow and transport controls.
+
+### Render a scene tile through the original lens
+
+Use the bound view to keep the optical shift, roll, clipping and per-face identity. This example samples a 16 by 16 region of a larger exposure. Set `jitter: false` for exactly the same primary ray as a pixel pick. With jitter enabled, the sample address includes the absolute pixel and sample numbers. Splitting a window or changing the queue capacity preserves the statistics.
+
+```blood
+let patch = floki_render.transport.Tile {
+    x: 8, y: 8, extent: floki_core.Extent { width: 16, height: 16 },
+    first_sample: 0, samples: 32, jitter: true,
+}
+let queue = floki_render.transport.Queue.new(256)?
+let rows = queue.render_scene(bound, bound.config(), patch)?
+let mean = rows[0].mean
+let variance = rows[0].variance()
+```
+
+[Queue.render_scene](transport_image.blood) returns row-major scene-linear moments and uses no external history. A tile holds at most 65,536 pixels and 16,777,216 sample requests in total. For a custom sample pattern, call `bound.request_at(x, y, sample, offset)?` with both components in the half-open interval from 0 to 1, measured from the pixel's top left. The primary ray and clip interval must match that address.

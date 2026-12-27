@@ -26,6 +26,8 @@ Until the world format carries the required bindings, cloth, hair, contact and f
 
 Run `blood --frozen test pkg/cli/sop_identity_tests.blood` to compare a refined and sculpted mesh across the CPU rasterizer and the [GLB projection](../interop/README.md#export-an-edited-polygon-mesh-to-glb). The test picks a pixel, looks up the triangle in the projection map and reconstructs its UV from decoded GLB indices.
 
+Run `blood --frozen test pkg/cli/light_plate_tests.blood` to project a small emissive solid through GLB, the [CPU path tracer](../render/README.md#cpu-materials-and-light-transport), a mixed-precision EXR and the compositor. The test checks linear values above one before the preview curve. Helio itself uses its own faceted lighting.
+
 ## Render Helio on the CPU
 
 Run `./floki helio out-helio` with a **new directory**. The [recipe](helio.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.
