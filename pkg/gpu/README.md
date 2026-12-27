@@ -1,6 +1,6 @@
 # GPU programs and devices
 
-The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
+The [GPU manifest](package.blood) uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records. The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
 ## Compile a typed shader graph
 

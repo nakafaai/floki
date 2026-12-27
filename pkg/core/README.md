@@ -6,13 +6,17 @@
 
 Use `project` for a single boundary and `partition` for an interval. `index_at` assigns a discrete position to its owning interval. When adjacent boundaries coincide, the earlier interval is empty. The direct conversion avoids losing sub-tick precision. Reversed intervals, zero rate components and results outside the target integer domain fail.
 
-The [clock implementation](clock.blood) uses wide integer arithmetic on its common path and a big integer fallback for large rate products. The original [integer clocks](core.blood) remain available for existing callers.
+The [integer clocks](core.blood) and [rational clocks](clock.blood) use the same checked `timeline.Timebase` conversion for nanoseconds. A negative timestamp or a result outside the destination range fails. Direct clock-to-clock projection uses wide integers and falls back to big integers for large rate products. Converting through nanoseconds first can lose an audio sample at a simulation cut.
+
+## Reproducible seeds
+
+`Seed.next()` advances the serialized 64-bit state with wrapping addition and the standard SplitMix64 mixer. `Seed.unit()` uses its upper 53 bits to produce a value in `[0, 1)`. The [seed tests](core_tests.blood) check fixed values and wraparound.
 
 ## Frame exchange
 
-The [core manifest](package.blood) uses the built-in `.Blood` source for `abi`. The [workspace pin](../../workspace.blood) selects its release and the [lock](../../package.lock) fixes the content. The C, Metal and HLSL derives run without host capabilities or native imports. Run `blood --frozen test pkg/core` after fetching dependencies to check layouts and frame conversions on the CPU.
+The [core manifest](package.blood) uses the built-in `.Blood` source for `abi` and `timeline`. The [workspace pin](../../workspace.blood) selects their release and the [lock](../../package.lock) fixes the content. When updating a Git dependency on `floki_core` or `floki_math`, refresh the consuming workspace's lock to include both packages. The C, Metal and HLSL derives run without host capabilities or native imports. Run `blood --frozen test pkg/core` after fetching dependencies to check layouts and frame conversions on the CPU.
 
-[Legacy driver records](ffi.blood) retain their version 1 layout. The [v2 wire codec](frame_v2.blood) adds a size, feature mask, optional explicit view and a high frame word. Pass exactly one little-endian record to `decode_frame`. Conversion back to v1 fails if it would drop the view or upper frame word.
+[Driver records](ffi.blood) retain their version 1 layout. The [v2 wire codec](frame_v2.blood) adds a size, feature mask, optional explicit view and a high frame word. Pass exactly one little-endian record to `decode_frame`. Conversion back to v1 fails if it would drop the view or upper frame word.
 
 ## Stable identities and replay
 

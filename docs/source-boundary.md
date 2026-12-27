@@ -2,7 +2,22 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) selects `pkg/abi` from the same release tag and records its commit and content hash. [Core](../pkg/core/package.blood) grants this dependency no host capabilities. The [source audit](../pkg/cli/source_audit.blood) checks the workspace, core manifest and lock as three separate Git objects.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) fixes the Git revision and content digest of four packages from this release. Each uses `source: .Blood` with an empty host capability grant.
+
+| Package | Consumer | Contract |
+| --- | --- | --- |
+| `abi` | [Core](../pkg/core/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. |
+| `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
+| `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
+| `image` | [Interchange](../pkg/interop/README.md) | Filter and compress PNG rows. Retain the RGBA profile and strict, bounded decoder even for opaque images. |
+
+### Why some operations stay local
+
+- **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
+- **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
+- **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+
+## Licenses and native sources
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. A release must retain applicable upstream notices. The [NVENC ABI header](../pkg/gpu/win/floki_nvenc_abi.h) carries a separate copyright and permission notice.
 
