@@ -1,0 +1,256 @@
+namespace floki_gpu.apple_probe
+
+// Inspect just the sequence fields that describe the delivered pictures.
+// A decoder must still validate the complete bitstream through the last AU.
+@derive(Copy)
+priv enum SequenceError { Syntax, Profile, Color, Extent }
+
+priv struct SequenceBits {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn sequence_bits(payload: [u8]) -> SequenceBits fails { SequenceError } {
+    let bytes = Vec.with_capacity<u8>(payload.len())
+    let zeros: u32 = 0
+    for i in 0..payload.len() {
+        let value = payload[i]
+        if zeros == 2 {
+            if value < 3 { fail .Syntax }
+            if value == 3 {
+                if i + 1 == payload.len() || payload[i + 1] > 3 { fail .Syntax }
+                zeros = 0
+                continue
+            }
+        }
+        bytes.push(value)
+        zeros = if value == 0 { zeros + 1 } else { 0 }
+    }
+    SequenceBits { bytes: move bytes }
+}
+
+priv fn SequenceBits.skip(mut s: SequenceBits, n: u64) fails { SequenceError } {
+    if n > s.bytes.len() * 8 - s.at { fail .Syntax }
+    s.at += n
+}
+
+priv fn SequenceBits.bits(mut s: SequenceBits, n: u64) -> u64 fails { SequenceError } {
+    if n > 32 { fail .Syntax }
+    let start = s.at
+    s.skip(n)?
+    let result: u64 = 0
+    for i in start..s.at {
+        result = (result << 1) | ((s.bytes[i / 8].to_u64() >> (7 - i % 8)) & 1)
+    }
+    result
+}
+
+priv fn SequenceBits.flag(mut s: SequenceBits) -> bool fails { SequenceError } {
+    s.bits(1)? != 0
+}
+
+// Every caller bounds counts before using them as loop limits. Signed
+// Exp-Golomb values have the same encoded length as unsigned values.
+priv fn SequenceBits.ue(mut s: SequenceBits) -> u64 fails { SequenceError } {
+    let zeros: u64 = 0
+    while !s.flag()? {
+        zeros += 1
+        if zeros > 31 { fail .Syntax }
+    }
+    (1 << zeros) - 1 + s.bits(zeros)?
+}
+
+priv fn SequenceBits.window(mut s: SequenceBits, width: u64, height: u64, expected: floki_core.Extent)
+    fails { SequenceError } {
+    let x: u64 = 0
+    let y: u64 = 0
+    if s.flag()? {
+        // Progressive 4:2:0 crop units span two samples on each axis.
+        x = 2 * (s.ue()? + s.ue()?)
+        y = 2 * (s.ue()? + s.ue()?)
+    }
+    if width != x + expected.width.to_u64() || height != y + expected.height.to_u64() { fail .Extent }
+}
+
+// Both codecs put these fields at the start of the VUI. Require an
+// explicit limited-range signal and BT.709 primaries, transfer and matrix.
+priv fn SequenceBits.vui(mut s: SequenceBits, hevc: bool) fails { SequenceError } {
+    if !s.flag()? { fail .Color }
+    if s.flag()? && s.bits(8)? == 255 { s.skip(32)? }
+    if s.flag()? { s.skip(1)? }
+    if !s.flag()? { fail .Color }
+    s.skip(3)?
+    if s.flag()? || !s.flag()? || s.bits(24)? != 0x010101 { fail .Color }
+    if s.flag()? {
+        let top = s.ue()?
+        let bottom = s.ue()?
+        if top != 1 || bottom != 1 { fail .Color }
+    }
+    if hevc {
+        s.skip(1)?
+        if s.flag()? { fail .Profile }
+        s.skip(1)?
+        if s.flag()? {
+            for _ in 0..4 {
+                if s.ue()? != 0 { fail .Extent }
+            }
+        }
+    }
+}
+
+priv fn inspect_video_sequence(pic: Picture, view: floki_gpu.AppleView, codec: u32, payload: [u8])
+    fails { floki_gpu.AppleEncodeFault } {
+    let s = sequence_bits(payload) catch { _ => fail video_error(pic, .ParameterSet, 0) }
+    let inspected = if codec == floki_gpu.H264 { try avc_sequence(mut s, view.extent) }
+        else { try hevc_sequence(mut s, view.extent) }
+    if inspected is .Err(reason) {
+        let step: floki_gpu.AppleEncodeStep = match reason {
+            .Syntax => .ParameterSet,
+            .Profile => .Codec,
+            .Color => .Color,
+            .Extent => .Extent,
+        }
+        fail video_error(pic, step, 0)
+    }
+}
+
+priv fn avc_scaling_list(mut s: SequenceBits, count: u64) fails { SequenceError } {
+    let next: i64 = 8
+    for _ in 0..count {
+        if next == 0 { return }
+        let code = s.ue()?.to_i64()
+        let delta = if code % 2 == 0 { -(code / 2) } else { (code + 1) / 2 }
+        if delta < -128 || delta > 127 { fail .Syntax }
+        next = (next + delta + 256) % 256
+    }
+}
+
+priv fn avc_sequence(mut s: SequenceBits, expected: floki_core.Extent) fails { SequenceError } {
+    if s.bits(8)? != 100 { fail .Profile } // High
+    s.skip(16)?
+    if s.ue()? > 31 { fail .Syntax }
+    if s.ue()? != 1 || s.ue()? != 0 || s.ue()? != 0 { fail .Profile }
+    s.skip(1)?
+    if s.flag()? {
+        for i in 0..8 {
+            if s.flag()? { avc_scaling_list(mut s, if i < 6 { 16 } else { 64 })? }
+        }
+    }
+    if s.ue()? > 12 { fail .Syntax }
+    let order = s.ue()?
+    if order == 0 {
+        if s.ue()? > 12 { fail .Syntax }
+    } else if order == 1 {
+        s.skip(1)?
+        let _ = s.ue()?
+        let _ = s.ue()?
+        let cycle = s.ue()?
+        if cycle > 255 { fail .Syntax }
+        for _ in 0..cycle { let _ = s.ue()? }
+    } else if order != 2 { fail .Syntax }
+    let _ = s.ue()?
+    s.skip(1)?
+    let width = (s.ue()? + 1) * 16
+    let height = (s.ue()? + 1) * 16
+    if !s.flag()? { fail .Profile } // frame_mbs_only_flag
+    s.skip(1)?
+    s.window(width, height, expected)?
+    s.vui(false)?
+}
+
+priv fn hevc_profile(mut s: SequenceBits, layers: u64) fails { SequenceError } {
+    if layers > 6 { fail .Syntax }
+    s.skip(4)? // Temporal nesting, profile space and tier.
+    if s.bits(5)? != 1 { fail .Profile } // Main
+    s.skip(32)?
+    let progressive = s.flag()?
+    let interlaced = s.flag()?
+    if interlaced && !progressive { fail .Profile }
+    s.skip(54)?
+    let present: [u64; 6] = [0; 6]
+    for i in 0..layers { present[i] = s.bits(2)? }
+    if layers != 0 { s.skip(2 * (8 - layers))? }
+    for i in 0..layers {
+        if (present[i] & 2) != 0 { s.skip(88)? }
+        if (present[i] & 1) != 0 { s.skip(8)? }
+    }
+}
+
+priv fn hevc_scaling_lists(mut s: SequenceBits) fails { SequenceError } {
+    for size in 0..4 {
+        let count: u64 = if size == 3 { 2 } else { 6 }
+        for _ in 0..count {
+            if !s.flag()? {
+                let _ = s.ue()?
+                continue
+            }
+            if size > 1 { let _ = s.ue()? }
+            let coefficients: u64 = if size == 0 { 16 } else { 64 }
+            for _ in 0..coefficients { let _ = s.ue()? }
+        }
+    }
+}
+
+// In an SPS the predicted set always refers to its immediate predecessor.
+// Its number of delta POCs determines the next set's variable-length loop.
+priv fn hevc_short_term(mut s: SequenceBits) fails { SequenceError } {
+    let sets = s.ue()?
+    if sets > 64 { fail .Syntax }
+    let previous: u64 = 0
+    for i in 0..sets {
+        if i != 0 && s.flag()? {
+            s.skip(1)?
+            let _ = s.ue()?
+            let count: u64 = 0
+            for _ in 0..=previous {
+                if s.flag()? || s.flag()? { count += 1 }
+            }
+            previous = count
+        } else {
+            previous = s.ue()? + s.ue()?
+            if previous > 16 { fail .Syntax }
+            for _ in 0..previous {
+                let _ = s.ue()?
+                s.skip(1)?
+            }
+        }
+        if previous > 16 { fail .Syntax }
+    }
+}
+
+priv fn hevc_sequence(mut s: SequenceBits, expected: floki_core.Extent) fails { SequenceError } {
+    s.skip(4)?
+    let layers = s.bits(3)?
+    hevc_profile(mut s, layers)?
+    if s.ue()? > 15 { fail .Syntax }
+    if s.ue()? != 1 { fail .Profile }
+    let width = s.ue()?
+    let height = s.ue()?
+    s.window(width, height, expected)?
+    if s.ue()? != 0 || s.ue()? != 0 { fail .Profile }
+    let poc_bits = s.ue()? + 4
+    if poc_bits > 16 { fail .Syntax }
+    let start = if s.flag()? { 0 } else { layers }
+    for _ in start..=layers {
+        let _ = s.ue()?
+        let _ = s.ue()?
+        let _ = s.ue()?
+    }
+    for _ in 0..6 { let _ = s.ue()? }
+    if s.flag()? && s.flag()? { hevc_scaling_lists(mut s)? }
+    s.skip(2)?
+    if s.flag()? {
+        s.skip(8)?
+        let _ = s.ue()?
+        let _ = s.ue()?
+        s.skip(1)?
+    }
+    hevc_short_term(mut s)?
+    if s.flag()? {
+        let long_term = s.ue()?
+        if long_term > 32 { fail .Syntax }
+        s.skip(long_term * (poc_bits + 1))?
+    }
+    s.skip(2)?
+    s.vui(true)?
+}

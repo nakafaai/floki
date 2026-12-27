@@ -1,0 +1,158 @@
+namespace floki_gpu
+
+// Both producers use the same final Annex B and first-slice checks. Keep
+// the bridge private to this file so there is only one byte-stream reader.
+priv fn apple_sample_kind(codec: u32, bytes: [u8]) -> Option<bool> {
+    dx_encode_annex_b(codec, bytes)
+}
+
+namespace floki_gpu.apple_probe
+
+priv const VIDEO_SET_LIMIT: u64 = 65536
+priv const VIDEO_MAX_SETS: u64 = 32
+
+priv struct CompressedSample {
+    extent: floki_core.Extent
+    codec: u32
+    pts: MediaTime
+    duration: MediaTime
+    dts: MediaTime
+    prefix: u32
+    parameters: Vec<Vec<u8>>
+    block: Vec<u8>
+}
+
+priv struct AccessUnit {
+    bytes: Vec<u8>
+    idr: bool
+}
+
+priv fn video_nal(pic: Picture, codec: u32, nal: [u8]) -> u8 fails { floki_gpu.AppleEncodeFault } {
+    if nal.len() < 2 || (nal[0] & 128) != 0 { fail video_error(pic, .AccessUnit, 0) }
+    // A length-delimited NAL cannot itself contain an Annex B delimiter.
+    for i in 2..nal.len() {
+        if nal[i] == 1 && nal[i - 1] == 0 && nal[i - 2] == 0 { fail video_error(pic, .AccessUnit, 1) }
+    }
+    if codec == floki_gpu.HEVC {
+        // Only a single base layer is carried in this stream.
+        if nal.len() < 3 || (nal[0] & 1) != 0 || (nal[1] & 248) != 0 || (nal[1] & 7) == 0 {
+            fail video_error(pic, .AccessUnit, 0)
+        }
+        let kind = nal[0] >> 1
+        if ((kind >= 16 && kind <= 23) || kind == 32 || kind == 33) && nal[1] != 1 {
+            fail video_error(pic, .AccessUnit, kind.to_i64())
+        }
+        return kind
+    }
+    let kind = nal[0] & 31
+    let reference = (nal[0] & 96) != 0
+    if (!reference && (kind == 5 || kind == 7 || kind == 8)) ||
+        (reference && (kind == 6 || (kind >= 9 && kind <= 12))) {
+        fail video_error(pic, .AccessUnit, kind.to_i64())
+    }
+    kind
+}
+
+priv fn annex_append(pic: Picture, mut bytes: std.bytes.Bytes, nal: [u8], limit: u64)
+    fails { floki_gpu.AppleEncodeFault } {
+    if bytes.len() > limit || limit - bytes.len() < 4 || nal.len() > limit - bytes.len() - 4 {
+        fail video_error(pic, .OutputLimit, 0)
+    }
+    bytes.push_u32_be(1)
+    bytes.push_bytes(nal)
+}
+
+priv fn video_parameters(pic: Picture, view: floki_gpu.AppleView, codec: u32, sets: [Vec<u8>])
+    fails { floki_gpu.AppleEncodeFault } {
+    let hevc = codec == floki_gpu.HEVC
+    let mask: u32 = if hevc { 0 } else { 4 }
+    if sets.len() < 2 || sets.len() > VIDEO_MAX_SETS { fail video_error(pic, .ParameterSet, 0) }
+    for data in sets {
+        if data.len() > VIDEO_SET_LIMIT { fail video_error(pic, .ParameterSet, 0) }
+        let bytes = data.view_of()
+        let kind = video_nal(pic, codec, bytes) catch { _ => fail video_error(pic, .ParameterSet, 0) }
+        if hevc && kind == 32 && (mask & 3) == 0 {
+            mask |= 4
+        } else if kind == (if hevc { 33 } else { 7 }) && mask >= 4 && (mask & 2) == 0 {
+            let header: u64 = if hevc { 2 } else { 1 }
+            inspect_video_sequence(pic, view, codec, bytes[header..bytes.len()])?
+            mask |= 1
+        } else if kind == (if hevc { 34 } else { 8 }) && (mask & 1) != 0 {
+            mask |= 2
+        } else { fail video_error(pic, .ParameterSet, kind.to_i64()) }
+    }
+    if mask != 7 { fail video_error(pic, .ParameterSet, 0) }
+}
+
+priv fn video_prefix(n: u64) -> bool { n == 1 || n == 2 || n == 4 }
+
+priv fn nal_end(pic: Picture, raw: [u8], at: u64, prefix: u64) -> u64 fails { floki_gpu.AppleEncodeFault } {
+    if at > raw.len() || raw.len() - at < prefix { fail video_error(pic, .AccessUnit, 0) }
+    let n: u64 = 0
+    for i in 0..prefix { n = (n << 8) | raw[at + i].to_u64() }
+    if n == 0 || n > raw.len() - at - prefix { fail video_error(pic, .AccessUnit, 0) }
+    at + prefix + n
+}
+
+priv fn in_band_set(hevc: bool, kind: u8) -> bool {
+    if hevc { kind >= 32 && kind <= 34 } else { kind == 7 || kind == 8 }
+}
+
+// Insert the format description after a leading AUD and before any SEI.
+// The format description is the sole source of parameter sets. Refuse an
+// in-band redefinition, which could override the checked sequence fields.
+priv fn video_annex_b(pic: Picture, view: floki_gpu.AppleView, codec: u32, sample: CompressedSample,
+    previous: [Vec<u8>], limit: u64) -> AccessUnit fails { floki_gpu.AppleEncodeFault } {
+    if sample.extent != view.extent { fail video_error(pic, .Extent, 0) }
+    if sample.codec != video_codec(codec) { fail video_error(pic, .Codec, sample.codec.to_i64()) }
+    check_video_time(pic, view, sample.pts, sample.duration, sample.dts)?
+    let prefix = sample.prefix.to_u64()
+    let raw = sample.block.view_of()
+    if !video_prefix(prefix) || raw.len() == 0 || raw.len() > VIDEO_PACKET_LIMIT {
+        fail video_error(pic, .AccessUnit, 0)
+    }
+    let hevc = codec == floki_gpu.HEVC
+    let at: u64 = 0
+    let delimiter: u64 = 0
+    let idr = false
+    let slice_type: Option<u8> = .None
+    while at < raw.len() {
+        let end = nal_end(pic, raw, at, prefix)?
+        let kind = video_nal(pic, codec, raw[at + prefix..end])?
+        if kind == (if hevc { 35 } else { 9 }) {
+            if at != 0 { fail video_error(pic, .AccessUnit, kind.to_i64()) }
+            delimiter = end
+        }
+        if in_band_set(hevc, kind) { fail video_error(pic, .ParameterSet, kind.to_i64()) }
+        if hevc && kind < 32 {
+            if slice_type is .Some(first) && kind != first { fail video_error(pic, .AccessUnit, kind.to_i64()) }
+            slice_type = .Some(kind)
+        }
+        if (hevc && (kind == 19 || kind == 20)) || (!hevc && kind == 5) { idr = true }
+        at = end
+    }
+    if pic.frame % view.gop == 0 && !idr { fail video_error(pic, .KeyFrame, 0) }
+    let result = std.bytes.Bytes.new()
+    if delimiter != 0 { annex_append(pic, mut result, raw[prefix..delimiter], limit)? }
+    if idr {
+        video_parameters(pic, view, codec, sample.parameters.view_of())?
+        for data in sample.parameters { annex_append(pic, mut result, data.view_of(), limit)? }
+    } else {
+        if previous.len() == 0 || previous.len() != sample.parameters.len() {
+            fail video_error(pic, .ParameterSet, 0)
+        }
+        for i in 0..previous.len() {
+            if previous[i] != sample.parameters[i] { fail video_error(pic, .ParameterSet, 0) }
+        }
+    }
+    at = delimiter
+    while at < raw.len() {
+        let end = nal_end(pic, raw, at, prefix)?
+        annex_append(pic, mut result, raw[at + prefix..end], limit)?
+        at = end
+    }
+    if floki_gpu.apple_sample_kind(codec, result.view_of()) != .Some(idr) {
+        fail video_error(pic, .AccessUnit, 0)
+    }
+    AccessUnit { bytes: std.bytes.Bytes.into_vec(move result), idr }
+}
