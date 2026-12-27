@@ -1,0 +1,181 @@
+namespace floki_gpu
+
+// Registrations span the session. Mappings span just one picture, including
+// any time spent awaiting another input or the final flush.
+@derive(Copy)
+priv struct DxEncodeFlight {
+    input: u64 = 0
+    output: u64 = 0
+    mapped_input: u64 = 0
+    mapped_output: u64 = 0
+}
+
+priv struct DxEncodeSession {
+    handle: u64 = 0
+    initialized: bool = false
+    blocked: bool = false
+    submitted: u32 = 0
+    retired: u32 = 0
+    flights: [DxEncodeFlight; 4] = [DxEncodeFlight {}; 4]
+}
+
+priv struct DxEncodeLog {
+    primary: Option<DxEncodeFault> = .None
+    errors: Vec<DxEncodeFault> = []
+    retained: bool = false
+    armed: bool = false
+    unload: u32 = 0
+    close_error: Option<u32> = .None
+}
+
+priv fn dx_encode_note(mut log: DxEncodeLog, error: DxEncodeFault) {
+    if log.primary.is_none() { log.primary = .Some(error) }
+    else { log.errors.push(error) }
+}
+
+priv fn dx_encode_cleanup_status(
+    mut log: DxEncodeLog, step: DxEncodeStep, stream: u32, frame: u32, status: i32,
+) -> bool {
+    if status == 0 { return true }
+    dx_encode_note(mut log, .Driver { step, stream, frame, status })
+    false
+}
+
+priv fn dx_encode_owned(session: DxEncodeSession, address: u64, mapped: bool) -> bool {
+    if address == 0 { return false }
+    for f in session.flights {
+        if mapped {
+            if f.mapped_input == address || f.mapped_output == address { return true }
+        } else if f.input == address || f.output == address { return true }
+    }
+    false
+}
+
+priv fn dx_encode_register(
+    api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, slot: u64, output: bool, mut params: DxEncodeRegister,
+) needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    let code = DxEncodeCalls.register(api.register.raw(), session.handle, mut params)
+    let handle = params.registered
+    let alias = dx_encode_owned(session, handle, false)
+    // Keep distinct partial handles for reverse-order cleanup.
+    if !alias {
+        if output { session.flights[slot].output = handle }
+        else { session.flights[slot].input = handle }
+    }
+    let step: DxEncodeStep = if output { .RegisterOutput } else { .RegisterInput }
+    dx_encode_status(step, stream, slot.to_u32(), code)?
+    if alias { fail .AliasedResource }
+    if handle == 0 { fail .Registration { stream, slot: slot.to_u32() } }
+}
+
+priv fn dx_encode_open(
+    api: DxEncodeApi, identity: u64, r: DxEncodeRequest, work: DxEncodeWork, mut sessions: [DxEncodeSession; 2],
+) needs { std.Unsafe, DxNvCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    for i in 0..2 {
+        let stream = i.to_u32()
+        let params = DxNvOpen { device: identity }
+        let handle: u64 = 0
+        let status = DxNvCalls.open(api.base.open.raw(), mut params, mut handle)
+        let duplicate = i == 1 && handle != 0 && sessions[0].handle == handle
+        if !duplicate { sessions[i].handle = handle }
+        dx_nv_status(.OpenSession, status, stream) catch { error => fail .Probe { error } }
+        if duplicate { fail .Probe { error: .DuplicateSession } }
+        if handle == 0 { fail .Probe { error: .NullSession { stream } } }
+        dx_encode_init(api, handle, r, stream)?
+        sessions[i].initialized = true
+    }
+    // Both configured sessions exist before the first registration.
+    for i in 0..2 {
+        let e = r.extents[i]
+        for slot in 0..DX_ENCODE_SLOTS {
+            let buffers = work.slots[slot].buffers[i]
+            let input = DxEncodeRegister {
+                width: e.width, height: e.height, resource: buffers.texture.address, format: 1, usage: 0,
+            }
+            dx_encode_register(api, mut sessions[i], i.to_u32(), slot, false, mut input)?
+            let output = DxEncodeRegister {
+                width: work.plans[i].output.width.to_u32(), height: 1, resource: buffers.output.address,
+                format: 0x40000000, usage: 2,
+            }
+            dx_encode_register(api, mut sessions[i], i.to_u32(), slot, true, mut output)?
+        }
+    }
+}
+
+priv fn dx_encode_map(
+    api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, frame: u32, output: bool,
+) needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    let slot = frame.to_u64() % DX_ENCODE_SLOTS
+    let item = session.flights[slot]
+    let registered = if output { item.output } else { item.input }
+    let params = DxEncodeMap { registered }
+    let code = DxEncodeCalls.map(api.map.raw(), session.handle, mut params)
+    let handle = params.mapped
+    let alias = dx_encode_owned(session, handle, true)
+    if !alias {
+        if output { session.flights[slot].mapped_output = handle }
+        else { session.flights[slot].mapped_input = handle }
+    }
+    let step: DxEncodeStep = if output { .MapOutput } else { .MapInput }
+    dx_encode_status(step, stream, frame, code)?
+    if alias { fail .AliasedResource }
+    let format: u32 = if output { 0x40000000 } else { 1 }
+    if handle == 0 || (params.format != 0 && params.format != format) { fail .Mapping { stream, frame } }
+}
+
+priv fn dx_encode_unmap(
+    api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, frame: u32, mut log: DxEncodeLog,
+) needs { DxEncodeCalls } {
+    let slot = frame.to_u64() % DX_ENCODE_SLOTS
+    let item = session.flights[slot]
+    if item.mapped_output != 0 {
+        session.flights[slot].mapped_output = 0
+        let code = DxEncodeCalls.release(api.unmap.raw(), session.handle, item.mapped_output)
+        if !dx_encode_cleanup_status(mut log, .UnmapOutput, stream, frame, code) { session.blocked = true }
+    }
+    if item.mapped_input != 0 {
+        session.flights[slot].mapped_input = 0
+        let code = DxEncodeCalls.release(api.unmap.raw(), session.handle, item.mapped_input)
+        if !dx_encode_cleanup_status(mut log, .UnmapInput, stream, frame, code) { session.blocked = true }
+    }
+}
+
+priv fn dx_encode_unregister(
+    api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, mut log: DxEncodeLog,
+) needs { DxEncodeCalls } {
+    if session.blocked || session.retired != session.submitted {
+        log.retained = true
+        session.blocked = true
+        return
+    }
+    for index in 0..DX_ENCODE_SLOTS {
+        let slot = DX_ENCODE_SLOTS - 1 - index
+        let item = session.flights[slot]
+        session.flights[slot] = DxEncodeFlight {}
+        if item.output != 0 {
+            let code = DxEncodeCalls.release(api.unregister.raw(), session.handle, item.output)
+            if !dx_encode_cleanup_status(mut log, .UnregisterOutput, stream, slot.to_u32(), code) { log.retained = true }
+        }
+        if item.input != 0 {
+            let code = DxEncodeCalls.release(api.unregister.raw(), session.handle, item.input)
+            if !dx_encode_cleanup_status(mut log, .UnregisterInput, stream, slot.to_u32(), code) { log.retained = true }
+        }
+    }
+}
+
+priv fn dx_encode_close(
+    api: DxEncodeApi, mut sessions: [DxEncodeSession; 2], mut log: DxEncodeLog,
+) needs { DxEncodeCalls, DxNvCalls } {
+    for index in 0..2 {
+        let i = 1 - index
+        dx_encode_unregister(api, mut sessions[i], i.to_u32(), mut log)
+    }
+    for index in 0..2 {
+        let i = 1 - index
+        let handle = sessions[i].handle
+        if handle == 0 || sessions[i].blocked { continue }
+        sessions[i].handle = 0
+        let code = DxNvCalls.destroy(api.base.destroy.raw(), handle)
+        if !dx_encode_cleanup_status(mut log, .Destroy, i.to_u32(), 0, code) { log.retained = true }
+    }
+}
