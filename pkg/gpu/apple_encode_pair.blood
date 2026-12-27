@@ -1,0 +1,154 @@
+namespace floki_gpu.apple_probe
+
+priv fn video_unique(lanes: [VideoLane; 2], input: VideoInput) -> bool {
+    if input.surface_id == 0 || input.pixel.is_null() { return false }
+    for lane in lanes {
+        for active in lane.pending {
+            if active.pic == input.pic { continue }
+            if active.surface_id == input.surface_id || active.pixel.raw() == input.pixel.raw() { return false }
+        }
+    }
+    true
+}
+
+// The preflight estimate charges padded planes. Account for extra page
+// alignment in the returned Metal buffers and live IOSurface allocations.
+priv fn video_over_budget(lanes: [VideoLane; 2], spare: u64) -> Option<u64> {
+    let left = spare
+    for i in 0..2 {
+        let lane = lanes[i]
+        if lane.closed { continue }
+        if lane.upload_excess > left { return .Some(i) }
+        left -= lane.upload_excess
+        for input in lane.pending {
+            if input.excess > left { return .Some(i) }
+            left -= input.excess
+        }
+    }
+    .None
+}
+
+priv fn video_submit<S: floki_gpu.AppleEncodeSource>(mut source: S, mut lanes: [VideoLane; 2],
+    mut out: floki_gpu.AppleEncodedStream, pic: Picture, spare: u64) needs { VideoPort } fails { floki_gpu.AppleEncodeFault } {
+    let i = pic.stream.to_u64()
+    let extent = lanes[i].view.extent
+    if lanes[i].next != pic.frame || lanes[i].closed || lanes[i].pending.len() >= VIDEO_DEPTH {
+        fail video_error(pic, .Timing, 0)
+    }
+    let planes = video_planes(pic, extent)?
+    let .Some(rgba) = source.rgba(pic.stream, pic.frame, extent) else { fail video_error(pic, .Cancelled, 0) }
+    let packed = Vec.filled<u8>(planes.bytes, 0)
+    pack_video(pic, extent, rgba.view_of(), mut packed.items.slice_mut(0, planes.bytes))?
+    let input = VideoPort.acquire(lanes[i], pic)?
+    lanes[i].pending.push(input)
+    if input.pic != pic || !video_unique(lanes, input) { fail video_error(pic, .Surface, 0) }
+    if video_over_budget(lanes, spare).is_some() { fail video_error(pic, .Budget, 0) }
+    // Both the pixel and its token are owned before EncodeFrame can call
+    // back inline. Even a failed submission takes the same drain path.
+    lanes[i].drained = false
+    VideoPort.submit(lanes[i], input, packed.view_of()) catch {
+        error => {
+            if error.step == .GpuFence { lanes[i].retained = true }
+            fail error
+        }
+    }
+    lanes[i].next += 1
+    out.metadata.peak_in_flight = std.num.max(out.metadata.peak_in_flight, lanes[i].pending.len().to_u32())
+}
+
+priv fn video_run<S: floki_gpu.AppleEncodeSource>(mut source: S, mut lanes: [VideoLane; 2],
+    mut streams: [floki_gpu.AppleEncodedStream; 2], mut state: VideoProgress, start: u64, end: u64)
+    needs { VideoPort } {
+    let count: u32 = 0
+    for i in start..end { count = std.num.max(count, lanes[i].view.frames) }
+    if video_over_budget(lanes, state.spare) is .Some(i) {
+        video_note(mut state, video_error(video_last(lanes[i]), .Budget, 0))
+        return
+    }
+    for frame in 0..count.to_u64() {
+        for i in start..end {
+            if lanes[i].closed { continue }
+            let pic = Picture { stream: i.to_u32(), frame: frame.to_u32() }
+            let sent = try video_submit(mut source, mut lanes, mut streams[i], pic, state.spare)
+            if sent is .Err(error) {
+                video_note(mut state, error)
+                return
+            }
+        }
+        // Both views have been submitted before either session can block
+        // in CompleteFrames. Each view drains its own final partial batch.
+        for i in start..end {
+            if lanes[i].closed { continue }
+            let last = lanes[i].next == lanes[i].view.frames
+            if last || lanes[i].pending.len() == VIDEO_DEPTH {
+                video_drain(mut state, mut lanes[i], mut streams[i], last, true)
+                if state.cause.is_some() { return }
+            }
+        }
+    }
+}
+
+priv fn video_busy(error: floki_gpu.AppleEncodeFault) -> bool {
+    error.stream == 1 && error.frame == 0 && error.code == ENCODER_BUSY.to_i64() &&
+        (error.step == .Create || error.step == .Prepare)
+}
+
+priv fn video_admit(mut lane: VideoLane, mut out: floki_gpu.AppleEncodedStream)
+    needs { VideoPort } fails { floki_gpu.AppleEncodeFault } {
+    VideoPort.open(mut lane)?
+    if lane.session.is_none() { fail video_error(video_last(lane), .Create, 0) }
+    out.metadata.hardware = true
+}
+
+priv fn video_schedule<S: floki_gpu.AppleEncodeSource>(r: floki_gpu.AppleEncodeRequest, mut source: S,
+    mut lanes: [VideoLane; 2], mut report: floki_gpu.AppleEncodeReport, mut state: VideoProgress)
+    needs { VideoPort } fails { floki_gpu.AppleEncodeFault } {
+    video_admit(mut lanes[0], mut report.streams[0])?
+    if !r.single_session {
+        let second = try video_admit(mut lanes[1], mut report.streams[1])
+        if second is .Err(error) {
+            if !video_busy(error) { fail error }
+            // No pixels have been requested. Close the partial session
+            // before a serial retry, even on Prepare failure.
+            video_drain(mut state, mut lanes[1], mut report.streams[1], true, false)
+            if state.cause.is_some() { return }
+            lanes[1] = video_lane(r, 1)
+            report.single_session = true
+            report.fallback_status = ENCODER_BUSY
+        }
+    }
+    if report.single_session {
+        video_run(mut source, mut lanes, mut report.streams, mut state, 0, 1)
+        if state.cause.is_some() { return }
+        video_admit(mut lanes[1], mut report.streams[1])?
+        video_run(mut source, mut lanes, mut report.streams, mut state, 1, 2)
+    } else {
+        video_run(mut source, mut lanes, mut report.streams, mut state, 0, 2)
+    }
+}
+
+priv fn video_pair<S: floki_gpu.AppleEncodeSource>(r: floki_gpu.AppleEncodeRequest, mut source: S,
+    registry_id: u64, spare: u64)
+    -> floki_gpu.AppleEncodeReport needs { VideoPort } fails { floki_gpu.AppleEncodeFailure } {
+    let lanes = [video_lane(r, 0), video_lane(r, 1)]
+    let report = floki_gpu.AppleEncodeReport {
+        registry_id, single_session: r.single_session, fallback_status: 0,
+        streams: [video_stream(lanes[0]), video_stream(lanes[1])],
+    }
+    let state = VideoProgress { limit: r.output_limit_bytes, spare }
+    let result = try video_schedule(r, mut source, mut lanes, mut report, mut state)
+    if result is .Err(error) { video_note(mut state, error) }
+    for i in 0..2 {
+        if !lanes[i].closed { video_drain(mut state, mut lanes[i], mut report.streams[i], true, false) }
+    }
+    if state.cause.is_none() && (!report.streams[0].metadata.eos || !report.streams[1].metadata.eos ||
+        state.retained || state.total != report.streams[0].bytes.len() + report.streams[1].bytes.len()) {
+        video_note(mut state, video_error(VIDEO_FIRST, .End, 0))
+    }
+    if state.cause is .Some(cause) {
+        fail floki_gpu.AppleEncodeFailure {
+            cause, drain: state.drain, cleanup: move state.cleanup, retained_in_flight: state.retained,
+        }
+    }
+    report
+}

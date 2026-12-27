@@ -1,0 +1,157 @@
+namespace floki_gpu.apple_probe
+
+// One allocation per session. A zeroed unfair lock precedes this header,
+// three aligned Receipts and one address-only token for each frame. Even
+// after a slot is reused, an earlier token can never name its new picture.
+@repr(C)
+@derive(Copy)
+priv struct VideoMailbox {
+    owner: u64
+    stream: u32
+    frames: u32
+    stale: u32 = 0
+    status: i32 = 0
+}
+
+priv fn video_token_offset() -> u64 {
+    8 + std.mem.size_of<VideoMailbox>() + VIDEO_DEPTH * std.mem.size_of<Receipt>()
+}
+
+priv fn mailbox_bytes(frames: u32) -> u64 { video_token_offset() + frames.to_u64() }
+
+priv fn video_header(base: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<VideoMailbox> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<VideoMailbox>(base.byte_add(8).raw())
+}
+
+priv fn video_slot(base: std.ffi.MutPtr<u8>, frame: u32) -> std.ffi.MutPtr<Receipt> needs { std.Unsafe } {
+    let at = 8 + std.mem.size_of<VideoMailbox>() + (frame.to_u64() % VIDEO_DEPTH) * std.mem.size_of<Receipt>()
+    std.ffi.MutPtr.from_raw<Receipt>(base.byte_add(at).raw())
+}
+
+priv fn video_token(base: std.ffi.MutPtr<u8>, frame: u32) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.as_const(base.byte_add(video_token_offset() + frame.to_u64()))
+}
+
+priv fn init_video_mail(base: std.ffi.MutPtr<u8>, header: VideoMailbox) needs { std.Unsafe }
+    fails { floki_gpu.AppleEncodeFault } {
+    if !valid_span(base.raw(), mailbox_bytes(header.frames), 8) || header.owner == 0 ||
+        header.stream >= 2 || header.frames == 0 {
+        fail video_error(Picture { stream: header.stream, frame: 0 }, .Mailbox, 0)
+    }
+    video_header(base).write(header)
+    for i in 0..VIDEO_DEPTH { video_slot(base, i.to_u32()).write(empty_receipt(0)) }
+}
+
+priv fn video_mail_status(header: VideoMailbox, pic: Picture, owner: u64) fails { floki_gpu.AppleEncodeFault } {
+    if owner != header.owner { fail video_error(pic, .Owner, 0) }
+    if header.status != 0 { fail video_error(pic, .Callback, header.status.to_i64()) }
+    if header.stale != 0 || pic.stream != header.stream || pic.frame >= header.frames {
+        fail video_error(pic, .Stale, 0)
+    }
+}
+
+priv fn arm_video_mail(base: std.ffi.MutPtr<u8>, pic: Picture, owner: u64)
+    -> std.ffi.Ptr<u8> needs { std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    video_mail_status(video_header(base).read(), pic, owner)?
+    let address = video_slot(base, pic.frame)
+    if address.read().generation != 0 { fail video_error(pic, .Mailbox, 0) }
+    address.write(empty_receipt(picture_id(pic)))
+    video_token(base, pic.frame)
+}
+
+// Called with the session lock held. Never dereference a source refcon.
+// On true the caller must retain the sample before dropping the lock.
+priv fn video_delivery(base: std.ffi.MutPtr<u8>, source: u64, thread: u64, status: i32, flags: u32,
+    sample: Option<std.ffi.Ptr<u8>>) -> bool needs { std.Unsafe } {
+    let header = video_header(base).read()
+    let first = base.raw() + video_token_offset()
+    if source >= first && source - first < header.frames.to_u64() {
+        let pic = Picture { stream: header.stream, frame: (source - first).to_u32() }
+        let address = video_slot(base, pic.frame)
+        let r = address.read()
+        if r.generation == picture_id(pic) {
+            let accepted = record_callback(mut r, source, thread, status, flags)
+            if accepted && sample is .Some(value) { r.sample = value }
+            address.write(r)
+            return accepted && sample.is_some()
+        }
+    }
+    if header.stale == 0 {
+        header.stale = 1
+        header.status = status
+        video_header(base).write(header)
+    }
+    false
+}
+
+priv fn check_video_receipt(pic: Picture, receipt: Receipt, expected: u64) fails { floki_gpu.AppleEncodeFault } {
+    if receipt.generation != picture_id(pic) { fail video_error(pic, .Stale, 0) }
+    if receipt.count == 0 { fail video_error(pic, .Missing, 0) }
+    if receipt.count != 1 { fail video_error(pic, .Duplicate, 0) }
+    video_status(pic, .Callback, receipt.status)?
+    if receipt.source != expected { fail video_error(pic, .Stale, 0) }
+    if receipt.thread == 0 { fail video_error(pic, .Owner, 0) }
+    if (receipt.flags & FRAME_DROPPED) != 0 { fail video_error(pic, .Dropped, receipt.flags.to_i64()) }
+    if receipt.sample.is_null() { fail video_error(pic, .Sample, 0) }
+}
+
+@target(os: "macos")
+@c_fn("floki_gpu_apple_encode_output")
+priv fn apple_encode_output(context: Option<std.ffi.MutPtr<u8>>, token: Option<std.ffi.Ptr<u8>>,
+    status: i32, flags: u32, sample: Option<std.ffi.Ptr<u8>>) {
+    let .Some(base) = context else { return }
+    let source = if token is .Some(value) { value.raw() } else { 0 }
+    provide { Runtime, std.Unsafe } {
+        Runtime.lock(base)
+        defer Runtime.unlock(base)
+        if video_delivery(base, source, Runtime.current().raw(), status, flags, sample) && sample is .Some(value) {
+            let _ = Runtime.cf_retain(value)
+        }
+    }
+}
+
+priv fn arm_video(base: std.ffi.MutPtr<u8>, pic: Picture) -> std.ffi.Ptr<u8>
+    needs { Runtime, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    Runtime.lock(base)
+    defer Runtime.unlock(base)
+    arm_video_mail(base, pic, Runtime.current().raw())?
+}
+
+priv fn read_video(base: std.ffi.MutPtr<u8>, pic: Picture)
+    -> Receipt needs { Runtime, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    Runtime.lock(base)
+    defer Runtime.unlock(base)
+    video_mail_status(video_header(base).read(), pic, Runtime.current().raw())?
+    let receipt = video_slot(base, pic.frame).read()
+    check_video_receipt(pic, receipt, video_token(base, pic.frame).raw())?
+    receipt
+}
+
+// Detach all retained samples under the lock, including those from an
+// abandoned submission. Release them outside the lock even on failure.
+priv fn detach_video_mail(base: std.ffi.MutPtr<u8>, pic: Picture, owner: u64,
+    mut retained: [std.ffi.Ptr<u8>; 3]) needs { std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    let duplicate = false
+    let header = video_header(base).read()
+    for i in 0..VIDEO_DEPTH {
+        let slot_ptr = video_slot(base, i.to_u32())
+        let value = slot_ptr.read()
+        if value.count > 1 { duplicate = true }
+        retained[i] = value.sample
+        slot_ptr.write(empty_receipt(0))
+    }
+    video_mail_status(header, pic, owner)?
+    if duplicate { fail video_error(pic, .Duplicate, 0) }
+}
+
+priv fn clear_video_mail(base: std.ffi.MutPtr<u8>, pic: Picture) needs { Runtime, std.Unsafe }
+    fails { floki_gpu.AppleEncodeFault } {
+    let retained = [std.ffi.Ptr.null<u8>(); 3]
+    Runtime.lock(base)
+    let detached = try detach_video_mail(base, pic, Runtime.current().raw(), mut retained)
+    Runtime.unlock(base)
+    for sample in retained {
+        if !sample.is_null() { Runtime.cf_release(sample) }
+    }
+    detached?
+}

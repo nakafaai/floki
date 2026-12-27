@@ -1,0 +1,111 @@
+namespace floki_gpu.apple_probe
+
+priv const CF_SIGNED_64: i64 = 4
+priv const CF_FLOAT_64: i64 = 6
+
+// A mutable CFDictionary with zero capacity grows as needed. Its type
+// callbacks retain numbers and dictionaries as entries are inserted.
+priv fn video_dictionary(pic: Picture) -> std.ffi.Ptr<u8> needs { Video } fails { floki_gpu.AppleEncodeFault } {
+    let .Some(value) = Video.dictionary(.None, 0, Video.key_callbacks(), Video.value_callbacks())
+        else { fail video_error(pic, .Dictionary, 0) }
+    value
+}
+
+priv fn video_number(pic: Picture, dict: std.ffi.Ptr<u8>, key: std.ffi.Ptr<u8>, kind: i64, bits: u64)
+    needs { Runtime, Video, Compression } fails { floki_gpu.AppleEncodeFault } {
+    let .Some(value) = Compression.number(.None, kind, [bits]) else { fail video_error(pic, .Dictionary, 0) }
+    defer Runtime.cf_release(value)
+    Video.set(dict, key, value)
+}
+
+priv fn video_attributes(pic: Picture) -> std.ffi.Ptr<u8>
+    needs { Runtime, Video, Compression, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    let attrs = video_dictionary(pic)?
+    errdefer Runtime.cf_release(attrs)
+    let empty = video_dictionary(pic)?
+    defer Runtime.cf_release(empty)
+    Video.set(attrs, Video.surface_key().read(), empty)
+    Video.set(attrs, Compression.metal_key().read(), Video.yes().read())
+    video_number(pic, attrs, Compression.pixel_format_key().read(), CF_SIGNED_64, VIDEO_NV12.to_u64())?
+    attrs
+}
+
+priv fn video_configure(lane: VideoLane, session: std.ffi.Ptr<u8>)
+    needs { Runtime, Video, Compression, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    let pic = video_last(lane)
+    let props = video_dictionary(pic)?
+    defer Runtime.cf_release(props)
+    let profile = if lane.codec == floki_gpu.H264 { Compression.high() } else { Compression.main_profile() }
+    Video.set(props, Compression.profile_key().read(), profile.read())
+    Video.set(props, Compression.realtime_key().read(), Video.yes().read())
+    Video.set(props, Compression.reorder_key().read(), Compression.no().read())
+    if lane.codec == floki_gpu.HEVC {
+        Video.set(props, Compression.open_gop_key().read(), Compression.no().read())
+    }
+    Video.set(props, Compression.primaries_key().read(), Compression.primaries().read())
+    Video.set(props, Compression.transfer_key().read(), Compression.transfer().read())
+    Video.set(props, Compression.matrix_key().read(), Compression.matrix().read())
+    let rate = lane.view.fps_num.to_f64() / lane.view.fps_den.to_f64()
+    video_number(pic, props, Compression.rate_key().read(), CF_FLOAT_64, std.f64.to_bits(rate))?
+    video_number(pic, props, Compression.gop_key().read(), CF_SIGNED_64, lane.view.gop.to_u64())?
+    video_number(pic, props, Compression.quality_key().read(), CF_FLOAT_64, std.f64.to_bits(0.9))?
+    video_status(pic, .Configure, Compression.configure(session, props))?
+    video_status(pic, .Prepare, Video.prepare(session))?
+    // Creation with the hardware requirement is necessary but insufficient.
+    // Check the property on each prepared session, including serial retries.
+    let hardware = require_hardware(session) catch {
+        ProbeError.System { at: _, code } => fail video_error(pic, .Hardware, code.to_i64()),
+        _ => fail video_error(pic, .Hardware, 0),
+    }
+    if !hardware { fail video_error(pic, .Hardware, 0) }
+    if Compression.pool(session).is_none() { fail video_error(pic, .Pool, 0) }
+}
+
+priv fn video_create(mut lane: VideoLane) needs { Runtime, Video, Compression, std.Unsafe }
+    fails { floki_gpu.AppleEncodeFault } {
+    let pic = video_last(lane)
+    let spec = video_dictionary(pic)?
+    defer Runtime.cf_release(spec)
+    Video.set(spec, Video.require_key().read(), Video.yes().read())
+    let attrs = video_attributes(pic)?
+    defer Runtime.cf_release(attrs)
+    let force = video_dictionary(pic)?
+    lane.key = .Some(force)
+    Video.set(force, Compression.force_key().read(), Video.yes().read())
+    let .Some(base) = Runtime.allocate(1, mailbox_bytes(lane.view.frames))
+        else { fail video_error(pic, .Mailbox, 0) }
+    init_video_mail(base, VideoMailbox {
+        stream: lane.index, frames: lane.view.frames, owner: Runtime.current().raw(),
+    }) catch { error => {
+        Runtime.free(base)
+        fail error
+    } }
+    lane.mail = .Some(base)
+    let callback = Compression.output()
+    if callback.is_null() { fail video_error(pic, .Callback, 0) }
+    let extent = lane.view.extent
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    let status = Video.create(.None, extent.width.to_i32(), extent.height.to_i32(), video_codec(lane.codec),
+        spec, .Some(attrs), .None, callback, base, mut out)
+    lane.session = out
+    video_status(pic, .Create, status)?
+    let .Some(session) = out else { fail video_error(pic, .Create, 0) }
+    video_configure(lane, session)?
+}
+
+priv fn video_encode_frame(lane: VideoLane, input: VideoInput)
+    needs { Runtime, Video, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    let pic = input.pic
+    let .Some(session) = lane.session else { fail video_error(pic, .Create, 0) }
+    let .Some(base) = lane.mail else { fail video_error(pic, .Mailbox, 0) }
+    let force = pic.frame % lane.view.gop == 0
+    if force && lane.key.is_none() { fail video_error(pic, .KeyFrame, 0) }
+    let properties: Option<std.ffi.Ptr<u8>> = if force { lane.key } else { .None }
+    let pts = video_pts(lane.view, pic.frame)
+    let duration = video_duration(lane.view)
+    let token = arm_video(base, pic)?
+    let flags: u32 = 0
+    let code = Video.encode(session, input.pixel, move pts, move duration, properties, token, mut flags)
+    video_status(pic, .Submit, code)?
+    if (flags & FRAME_DROPPED) != 0 { fail video_error(pic, .Dropped, flags.to_i64()) }
+}
