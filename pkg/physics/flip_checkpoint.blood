@@ -1,0 +1,188 @@
+namespace floki_physics
+
+// FLFLIP, version 1. Slots and temporary solver buffers are derived.
+// Compare the physical configuration to the caller's expected binding.
+// Operational budgets may shrink between runs and must be admitted anew.
+priv const FLIP_FORMAT: u64 = 0x010050494c464c46
+
+priv fn flip_header(mut out: Vec<u8>, s: FlipSpec, tick: u64) {
+    out.push_u64_le(FLIP_FORMAT)
+    out.push_u64_le(tick)
+    put_vector(mut out, s.grid.origin)
+    for n in [s.grid.width, s.grid.height, s.grid.depth, s.grid.cell.to_bits(),
+        s.particle_limit, s.particles_per_cell, s.band_cells, s.patch_limit, s.drop_limit,
+        s.pic.to_bits(), s.cfl.to_bits(), s.substep_limit, s.pressure_limit, s.divergence_limit.to_bits()] {
+        out.push_u64_le(n)
+    }
+}
+
+priv fn flip_payload_bytes(cells: u64, markers: u64, patches: u64, links: u64, drops: u64) -> u64 {
+    88 + 56 * cells + 56 * markers + 144 * patches + 32 * links + 64 * drops
+}
+
+/// Save a committed tick independently of WorldSolver's legacy format.
+/// All numbers retain their IEEE payloads and all IDs retain their order.
+pub fn FlipWindow.checkpoint(w: FlipWindow) -> Vec<u8> {
+    let n = flip_payload_bytes(w.cells.len(), w.markers.len(), w.patches.len(), w.links.len(), w.drops.len())
+    let out = Vec.with_capacity<u8>(196 + n)
+    flip_header(mut out, w.spec, w.clock)
+    for count in [w.markers.len(), w.patches.len(), w.links.len(), w.drops.len(), w.next_drop] {
+        out.push_u64_le(count)
+    }
+    out.push_u64_le(w.ledger.supplied.to_bits())
+    out.push_u64_le(w.ledger.drained.to_bits())
+    put_vector(mut out, w.ledger.flux_impulse)
+    put_vector(mut out, w.ledger.body_impulse)
+    put_vector(mut out, w.ledger.reaction)
+    for c in w.cells {
+        out.push_u64_le(c.volume.to_bits())
+        put_vector(mut out, c.velocity)
+        out.push_u64_le(c.pressure.to_bits())
+        out.push_u64_le(c.foam.to_bits())
+        out.push_u64_le(if c.solid { 1 } else { 0 })
+    }
+    for m in w.markers {
+        put_vector(mut out, m.position)
+        put_vector(mut out, m.velocity)
+        out.push_u64_le(m.volume.to_bits())
+    }
+    for p in w.patches {
+        let s = p.site
+        out.push_u64_le(s.id)
+        put_vector(mut out, s.center)
+        put_vector(mut out, s.normal)
+        put_vector(mut out, s.motion)
+        for value in [s.area, s.adhesion, s.capacity, s.drag, p.volume] { out.push_u64_le(value.to_bits()) }
+        put_vector(mut out, p.velocity)
+    }
+    for link in w.links {
+        out.push_u64_le(link.a)
+        out.push_u64_le(link.b)
+        out.push_u64_le(link.width.to_bits())
+        out.push_u64_le(link.capillary.to_bits())
+    }
+    for drop in w.drops {
+        out.push_u64_le(drop.id)
+        put_vector(mut out, drop.position)
+        put_vector(mut out, drop.velocity)
+        out.push_u64_le(drop.volume.to_bits())
+    }
+    let crc = std.hash.crc32c(out)
+    out.push_u32_le(crc)
+    out
+}
+
+priv fn flip_load_grid(mut w: FlipWindow, mut r: std.bytes.Reader, markers: u64) -> Option<()> {
+    w.ledger = FlipLedger { supplied: read_scalar(mut r)?, drained: read_scalar(mut r)?,
+        flux_impulse: read_vector(mut r)?, body_impulse: read_vector(mut r)?, reaction: read_vector(mut r)? }
+    let full = flip_capacity(w.spec)
+    for c in mut w.cells {
+        c.volume = read_scalar(mut r)?
+        c.velocity = read_vector(mut r)?
+        c.pressure = read_scalar(mut r)?
+        c.foam = read_scalar(mut r)?
+        let solid = r.u64_le()?
+        if solid > 1 || (solid == 1 && c.volume > 0.0) || c.volume < 0.0 || c.volume > full * (1.0 + 1e-12) ||
+            !flip_valid_motion(c.velocity) || c.foam < 0.0 || c.foam > 1.0 { return .None }
+        c.solid = solid == 1
+        if c.volume == 0.0 && (c.foam != 0.0 || (!c.solid && c.velocity != world_zero())) { return .None }
+    }
+    flip_rebuild_distance(mut w)
+    w.markers = Vec.with_capacity<FlipMarker>(markers)
+    let count = w.spec.particles_per_cell
+    for i in 0..w.cells.len() {
+        let c = w.cells[i]
+        if !flip_in_band(w.spec, c) { continue }
+        if w.markers.len() + count > markers { return .None }
+        let mean = world_zero()
+        let peak: f64 = 0.0
+        for _ in 0..count {
+            let position = read_vector(mut r)?
+            let velocity = read_vector(mut r)?
+            let volume = read_scalar(mut r)?
+            if w.spec.grid.voxel(position) != .Some(i) || !flip_valid_motion(velocity) ||
+                volume <= 0.0 || volume != c.volume / count.to_f64() { return .None }
+            mean = mean.add(velocity)
+            peak = std.f64.max(peak, flip_speed(velocity))
+            w.markers.push(FlipMarker { position, velocity, volume })
+        }
+        if mean.scale(1.0 / count.to_f64()).sub(c.velocity).length() > 1e-10 * (1.0 + peak) { return .None }
+    }
+    if w.markers.len() != markers { return .None }
+    .Some(())
+}
+
+priv fn flip_load_film(mut w: FlipWindow, mut r: std.bytes.Reader, count: u64, edges: u64) -> Option<()> {
+    if count == 0 { return .Some(()) }
+    let sites = Vec.with_capacity<FilmSite>(count)
+    let patches = Vec.with_capacity<FilmPatch>(count)
+    let links = Vec.with_capacity<FilmLink>(edges)
+    for _ in 0..count {
+        let site = FilmSite { id: r.u64_le()?, center: read_vector(mut r)?, normal: read_vector(mut r)?,
+            motion: read_vector(mut r)?, area: read_scalar(mut r)?, adhesion: read_scalar(mut r)?,
+            capacity: read_scalar(mut r)?, drag: read_scalar(mut r)? }
+        let volume = read_scalar(mut r)?
+        let velocity = read_vector(mut r)?
+        let relative = velocity.sub(site.motion)
+        if volume < 0.0 || volume > site.area * site.capacity * (1.0 + 1e-12) || !flip_valid_motion(velocity) ||
+            std.f64.abs(relative.dot(site.normal)) > 1e-8 * (1.0 + flip_speed(relative)) { return .None }
+        sites.push(site.clone())
+        patches.push(FilmPatch { site, volume, velocity })
+    }
+    for _ in 0..edges {
+        links.push(FilmLink { a: r.u64_le()?, b: r.u64_le()?, width: read_scalar(mut r)?, capillary: read_scalar(mut r)? })
+    }
+    if (try w.bind_film(sites, links)).is_err() { return .None }
+    w.patches = patches
+    .Some(())
+}
+
+priv fn flip_load_payload(spec: FlipSpec, tick: u64, cells: u64, data: [u8]) -> Option<FlipWindow> {
+    let r = std.bytes.Reader.new(data)
+    let markers = r.u64_le()?
+    let patches = r.u64_le()?
+    let links = r.u64_le()?
+    let drops = r.u64_le()?
+    let next_drop = r.u64_le()?
+    if markers > spec.particle_limit || patches > spec.patch_limit || links > 4 * patches ||
+        drops > spec.drop_limit || next_drop == 0 { return .None }
+    if r.remaining() != flip_payload_bytes(cells, markers, patches, links, drops) { return .None }
+    let w = (try FlipWindow.new(spec, tick)).ok()?
+    flip_load_grid(mut w, mut r, markers)?
+    flip_load_film(mut w, mut r, patches, links)?
+    w.drops = Vec.with_capacity<FilmDrop>(drops)
+    w.next_drop = next_drop
+    let previous: u64 = 0
+    for _ in 0..drops {
+        let id = r.u64_le()?
+        let position = read_vector(mut r)?
+        let velocity = read_vector(mut r)?
+        let volume = read_scalar(mut r)?
+        let i = spec.grid.voxel(position)?
+        if id <= previous || id >= next_drop || volume <= 0.0 || !flip_valid_motion(velocity) ||
+            w.cells[i].solid { return .None }
+        w.drops.push(FilmDrop { id, position, velocity, volume })
+        previous = id
+    }
+    if r.remaining() != 0 || (try w.balance().verify()).is_err() { return .None }
+    .Some(w)
+}
+
+pub fn FlipWindow.restore(spec: FlipSpec, tick: u64, bytes: [u8]) -> FlipWindow fails { floki_core.FlokiError } {
+    let plan = spec.plan()?
+    if plan.host_bytes > spec.host_budget || plan.device_bytes > spec.device_budget { fail .OutOfRange }
+    let header = Vec.new<u8>()
+    flip_header(mut header, spec, tick)
+    if bytes.len() < header.len() + 44 { fail .Invalid { field: "flip.checkpoint" } }
+    for i in 0..header.len() {
+        if header[i] != bytes[i] { fail .Invalid { field: "flip.binding" } }
+    }
+    let end = bytes.len() - 4
+    if std.hash.crc32c(bytes[..end]) != std.bytes.load_u32_le(bytes, end) {
+        fail .Invalid { field: "flip.checksum" }
+    }
+    let .Some(w) = flip_load_payload(spec, tick, plan.cells, bytes[header.len()..end]) else {
+        fail .Invalid { field: "flip.checkpoint" }
+    }
+    w
+}

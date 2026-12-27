@@ -1,0 +1,182 @@
+namespace floki_physics
+
+/// An embedded liquid window. The surrounding shallow sheet keeps its own
+/// dimensions and allocation limits. All distances and times use SI units.
+@derive(Eq)
+pub struct FlipSpec {
+    pub grid: GridSpec
+    pub particle_limit: u64
+    pub particles_per_cell: u64 = 2
+    pub band_cells: u64 = 2
+    pub patch_limit: u64 = 0
+    pub drop_limit: u64 = 0
+    pub pic: f64 = 0.05
+    pub cfl: f64 = 0.45
+    pub substep_limit: u64 = 64
+    pub pressure_limit: u64 = 256
+    pub divergence_limit: f64 = 1e-8
+    pub host_budget: u64 = 2147483648
+    pub device_budget: u64 = 805306368
+    pub reserved_bytes: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct FlipPlan {
+    pub cells: u64
+    pub faces: u64
+    pub band_capacity: u64
+    pub host_bytes: u64
+    pub device_bytes: u64
+}
+
+/// Bound every factor before multiplication. The host bound includes a
+/// transactional copy, remap, MAC faces, pressure and dispatch staging.
+/// The device profile reserves two MAC fields, six pressure vectors, two
+/// distances, 32 B per particle and an 8 B sort pair. Reserve other live
+/// consumers, including gas and film, once through reserved_bytes.
+pub fn FlipSpec.plan(s: FlipSpec) -> FlipPlan fails { floki_core.FlokiError } {
+    let g = s.grid
+    g.validate()?
+    if g.width > 128 || g.height > 128 || g.depth > 128 {
+        fail .Invalid { field: "flip.window" }
+    }
+    let cells = g.width * g.depth * g.height
+    let faces = cells * 3 + g.width * g.depth + g.width * g.height + g.height * g.depth
+    if s.particles_per_cell == 0 || s.particles_per_cell > 8 || s.particle_limit > cells * 8 ||
+        s.band_cells == 0 || s.band_cells > 8 || s.patch_limit > 1048576 || s.drop_limit > 1048576 ||
+        s.substep_limit == 0 || s.substep_limit > 4096 || s.pressure_limit == 0 || s.pressure_limit > 4096 {
+        fail .Invalid { field: "flip.capacity" }
+    }
+    if !(s.pic >= 0.0 && s.pic <= 1.0 && s.cfl >= 0.01 && s.cfl <= 0.5 &&
+        s.divergence_limit >= 1e-12 && s.divergence_limit <= 1e-4) {
+        fail .Invalid { field: "flip.control" }
+    }
+    let host = 4096 + cells * 512 + faces * 32 + s.particle_limit * 192 +
+        s.patch_limit * 1024 + s.drop_limit * 256
+    let device = faces * 8 + cells * 32 + s.particle_limit * 40
+    if device > std.u64.MAX - s.reserved_bytes { fail .OutOfRange }
+    FlipPlan { cells, faces, band_capacity: s.particle_limit / s.particles_per_cell,
+        host_bytes: host, device_bytes: device + s.reserved_bytes }
+}
+
+priv fn flip_capacity(s: FlipSpec) -> f64 {
+    let h = s.grid.cell
+    h * h * h
+}
+
+/// Pressure in Pa is from the last projection, distance in metres from
+/// the latest remap. A solid's velocity prescribes its wall motion.
+/// Foam is a bounded tracer fraction of the cell's liquid.
+@derive(Copy, Eq)
+pub struct FlipCell {
+    pub volume: f64 = 0.0
+    pub velocity: floki_math.Vec3
+    pub pressure: f64 = 0.0
+    pub distance: f64
+    pub foam: f64 = 0.0
+    pub solid: bool = false
+}
+
+@derive(Eq)
+pub struct FlipLedger {
+    pub supplied: f64 = 0.0
+    pub drained: f64 = 0.0
+    pub flux_impulse: floki_math.Vec3
+    pub body_impulse: floki_math.Vec3
+    /// Impulse delivered to the walls, free surface and film substrate.
+    pub reaction: floki_math.Vec3
+}
+
+@derive(Eq)
+pub struct FlipBalance {
+    pub liquid: f64
+    pub film: f64
+    pub airborne: f64
+    pub momentum: floki_math.Vec3
+    pub ledger: FlipLedger
+}
+
+pub fn FlipBalance.volume(b: FlipBalance) -> f64 { b.liquid + b.film + b.airborne }
+
+pub fn FlipBalance.volume_error(b: FlipBalance) -> f64 {
+    b.volume() + b.ledger.drained - b.ledger.supplied
+}
+
+pub fn FlipBalance.momentum_error(b: FlipBalance) -> floki_math.Vec3 {
+    b.momentum.add(b.ledger.reaction).sub(b.ledger.body_impulse).sub(b.ledger.flux_impulse)
+}
+
+pub fn FlipBalance.verify(b: FlipBalance) -> () fails { floki_core.FlokiError } {
+    let l = b.ledger
+    let throughput = l.supplied + l.drained
+    if !(b.liquid >= 0.0 && b.film >= 0.0 && b.airborne >= 0.0 && l.supplied >= 0.0 &&
+        l.drained >= 0.0 && std.f64.is_finite(throughput * WATER_DENSITY) &&
+        std.f64.abs(b.volume_error()) <= 2e-10 * throughput + 1e-18) {
+        fail .Invalid { field: "flip.volume" }
+    }
+    let scale = b.momentum.length() + l.reaction.length() + l.body_impulse.length() + l.flux_impulse.length()
+    if !(std.f64.is_finite(scale) && b.momentum_error().length() <= 2e-9 * (scale + throughput * WATER_DENSITY) + 1e-15) {
+        fail .Invalid { field: "flip.momentum" }
+    }
+}
+
+@derive(Eq)
+pub struct FlipWindow {
+    priv spec: FlipSpec
+    priv clock: u64
+    priv cells: Vec<FlipCell>
+    priv markers: Vec<FlipMarker>
+    priv patches: Vec<FilmPatch>
+    priv links: Vec<FilmLink>
+    priv drops: Vec<FilmDrop>
+    priv next_drop: u64
+    priv ledger: FlipLedger
+}
+
+pub fn FlipWindow.new(spec: FlipSpec, start_tick: u64) -> FlipWindow fails { floki_core.FlokiError } {
+    let plan = spec.plan()?
+    if plan.host_bytes > spec.host_budget || plan.device_bytes > spec.device_budget { fail .OutOfRange }
+    let _ = floki_core.time_at(floki_core.FrameIndex { value: start_tick }, .Hz240)?
+    let air = FlipCell { velocity: world_zero(), distance: spec.grid.cell * spec.band_cells.to_f64() }
+    let ledger = FlipLedger { flux_impulse: world_zero(), body_impulse: world_zero(), reaction: world_zero() }
+    FlipWindow { spec: spec.clone(), clock: start_tick, cells: Vec.filled(plan.cells, air), markers: [],
+        patches: [], links: [], drops: [], next_drop: 1, ledger }
+}
+
+pub fn FlipWindow.spec(w: FlipWindow) -> FlipSpec { w.spec.clone() }
+
+pub fn FlipWindow.tick(w: FlipWindow) -> u64 { w.clock }
+
+pub fn FlipWindow.cells(w: FlipWindow) -> [FlipCell] { w.cells.view_of() }
+
+pub fn FlipWindow.markers(w: FlipWindow) -> [FlipMarker] { w.markers.view_of() }
+
+pub fn FlipWindow.film(w: FlipWindow) -> [FilmPatch] { w.patches.view_of() }
+
+pub fn FlipWindow.drops(w: FlipWindow) -> [FilmDrop] { w.drops.view_of() }
+
+/// Sum only physical owners. Neither FLIP quadrature nor foam adds mass.
+pub fn FlipWindow.balance(w: FlipWindow) -> FlipBalance {
+    let b = FlipBalance { liquid: 0.0, film: 0.0, airborne: 0.0, momentum: world_zero(), ledger: w.ledger.clone() }
+    for c in w.cells {
+        b.liquid += c.volume
+        b.momentum = b.momentum.add(c.velocity.scale(c.volume * WATER_DENSITY))
+    }
+    for patch in w.patches {
+        b.film += patch.volume
+        b.momentum = b.momentum.add(patch.velocity.scale(patch.volume * WATER_DENSITY))
+    }
+    for drop in w.drops {
+        b.airborne += drop.volume
+        b.momentum = b.momentum.add(drop.velocity.scale(drop.volume * WATER_DENSITY))
+    }
+    b
+}
+
+priv fn flip_speed(v: floki_math.Vec3) -> f64 {
+    std.f64.abs(v.x) + std.f64.abs(v.y) + std.f64.abs(v.z)
+}
+
+priv fn flip_valid_motion(v: floki_math.Vec3) -> bool {
+    v.is_finite() && flip_speed(v) <= 1e6
+}

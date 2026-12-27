@@ -1,0 +1,165 @@
+namespace floki_physics
+
+@derive(Copy)
+priv struct FilmFlux {
+    priv donor: u64
+    priv receiver: u64
+    priv volume: f64
+}
+
+@derive(Copy)
+priv struct FilmNode {
+    priv incoming: f64 = 0.0
+    priv outgoing: f64 = 0.0
+    priv rate: f64 = 0.0
+    priv outlet: bool = true
+}
+
+// Prepare an immutable proposal before deciding on the time step.
+// Drag acts on motion relative to the mesh and is integrated implicitly.
+priv struct FilmProposal {
+    priv patches: Vec<FilmPatch>
+    priv nodes: Vec<FilmNode>
+    priv fluxes: Vec<FilmFlux>
+    priv reaction: floki_math.Vec3
+    priv rate: f64 = 0.0
+}
+
+priv fn film_propose(w: FlipWindow, a: floki_math.Vec3, dt: f64) -> FilmProposal fails { floki_core.FlokiError } {
+    let plan = FilmProposal { patches: w.patches.clone(), nodes: Vec.filled(w.patches.len(), FilmNode {}),
+        fluxes: Vec.with_capacity<FilmFlux>(w.links.len()), reaction: world_zero() }
+    let dv = a.scale(dt)
+    for p in mut plan.patches {
+        if p.volume == 0.0 {
+            p.velocity = p.site.motion
+            continue
+        }
+        p.velocity = p.velocity.add(dv)
+        let impulse = film_attach(mut p, p.site.drag * dt)
+        if !flip_valid_motion(p.velocity) { fail .Invalid { field: "flip.film_velocity" } }
+        plan.reaction = plan.reaction.add(impulse)
+        plan.rate = std.f64.max(plan.rate, flip_speed(p.velocity) / w.spec.grid.cell)
+    }
+    for link in w.links {
+        let left = plan.patches[link.a]
+        let right = plan.patches[link.b]
+        // Outlet classification is geometric. A dry intermediate site
+        // can receive a packet from another edge in this very pass.
+        let edge = right.site.center.sub(left.site.center)
+        if film_tangent(a, left.site.normal).dot(edge) > 0.0 { plan.nodes[link.a].outlet = false }
+        if film_tangent(a, right.site.normal).dot(edge) < 0.0 { plan.nodes[link.b].outlet = false }
+        if left.volume == 0.0 && right.volume == 0.0 { continue }
+        let length = edge.length()
+        let u = left.velocity.sub(left.site.motion)
+        let v = right.velocity.sub(right.site.motion)
+        let speed = 0.5 * u.add(v).dot(edge) / length
+        let upwind = if speed >= 0.0 { left.thickness() } else { right.thickness() }
+        // The diffusion coefficient is in m^2/s. Convert both terms
+        // to a volume through this dual edge before deciding direction.
+        let diffusion = link.capillary / length
+        let rate = link.width * (std.f64.abs(speed) + diffusion)
+        plan.nodes[link.a].rate += rate / left.site.area
+        plan.nodes[link.b].rate += rate / right.site.area
+        let q = dt * link.width * (speed * upwind + diffusion * (left.thickness() - right.thickness()))
+        if q == 0.0 { continue }
+        let donor = if q > 0.0 { link.a } else { link.b }
+        let receiver = if q > 0.0 { link.b } else { link.a }
+        let volume = std.f64.abs(q)
+        plan.nodes[donor].outgoing += volume
+        plan.nodes[receiver].incoming += volume
+        plan.fluxes.push(FilmFlux { donor, receiver, volume })
+    }
+    for node in plan.nodes { plan.rate = std.f64.max(plan.rate, node.rate) }
+    plan
+}
+
+@derive(Copy)
+priv struct FilmPacket {
+    priv volume: f64 = 0.0
+    priv transport: floki_math.Vec3
+}
+
+// Limit the sum of incoming proposals against the same pre-step room.
+// A donor pays only the accepted amount, even when receivers saturate.
+priv fn film_flow(mut w: FlipWindow, plan: FilmProposal) -> f64 fails { floki_core.FlokiError } {
+    let received = Vec.filled(w.patches.len(), FilmPacket { transport: world_zero() })
+    let moved: f64 = 0.0
+    w.ledger.reaction = w.ledger.reaction.add(plan.reaction)
+    for i in 0..w.patches.len() { w.patches[i].velocity = plan.patches[i].velocity }
+    for f in plan.fluxes {
+        let src = plan.patches[f.donor]
+        let dst = plan.patches[f.receiver]
+        let room = std.f64.max(0.0, dst.site.area * dst.site.capacity - dst.volume)
+        let send = src.volume / plan.nodes[f.donor].outgoing
+        let take = room / plan.nodes[f.receiver].incoming
+        let amount = f.volume * std.f64.min(1.0, std.f64.min(send, take))
+        if amount <= 0.0 { continue }
+        w.patches[f.donor].volume -= amount
+        received[f.receiver].volume += amount
+        received[f.receiver].transport = received[f.receiver].transport.add(src.velocity.scale(amount))
+        moved += amount
+    }
+    for i in 0..received.len() {
+        let packet = received[i]
+        if packet.volume == 0.0 { continue }
+        let transport = w.patches[i].velocity.scale(w.patches[i].volume).add(packet.transport)
+        w.patches[i].volume += packet.volume
+        w.patches[i].velocity = transport.scale(1.0 / w.patches[i].volume)
+        let impulse = film_attach(mut w.patches[i], 0.0)
+        if !flip_valid_motion(w.patches[i].velocity) { fail .Invalid { field: "flip.film_velocity" } }
+        w.ledger.reaction = w.ledger.reaction.add(impulse)
+    }
+    moved
+}
+
+// A downward-facing patch or a downhill boundary releases only the
+// mobile thickness. New drops start after this interval's flight pass.
+priv fn film_release(mut w: FlipWindow, nodes: [FilmNode], a: floki_math.Vec3) -> f64 fails { floki_core.FlokiError } {
+    let emitted: f64 = 0.0
+    for i in 0..w.patches.len() {
+        let p = w.patches[i]
+        let site = p.site
+        let retained = site.area * site.adhesion
+        if p.volume <= retained { continue }
+        let downhill = nodes[i].outlet && film_tangent(a, site.normal).length() > 1e-10
+        if a.dot(site.normal) <= 0.0 && !downhill { continue }
+        if w.drops.len() >= w.spec.drop_limit || w.next_drop == std.u64.MAX { fail .OutOfRange }
+        let point = site.center.add(site.normal.scale(w.spec.grid.cell * 0.0001))
+        let .Some(cell) = w.spec.grid.voxel(point) else { fail .Invalid { field: "flip.release" } }
+        if w.cells[cell].solid { fail .Invalid { field: "flip.buried" } }
+        let volume = p.volume - retained
+        w.drops.push(FilmDrop { id: w.next_drop, position: point, velocity: p.velocity, volume })
+        w.next_drop += 1
+        w.patches[i].volume = retained
+        emitted += volume
+    }
+    emitted
+}
+
+// Process in monotonically increasing drop ID order. A saturated
+// receiver aborts the transaction instead of deleting the excess.
+priv fn film_flight(mut w: FlipWindow, a: floki_math.Vec3, dt: f64) -> f64 fails { floki_core.FlokiError } {
+    let keep: u64 = 0
+    let returned: f64 = 0.0
+    let dv = a.scale(dt)
+    for k in 0..w.drops.len() {
+        let drop = w.drops[k]
+        let delta = drop.velocity.add(dv.scale(0.5)).scale(dt)
+        let hit = flip_trace(w, drop.position, delta, true)?
+        drop.velocity = drop.velocity.add(dv)
+        if !flip_valid_motion(drop.velocity) { fail .Invalid { field: "flip.drop_velocity" } }
+        if hit.contact {
+            let energy = drop.velocity.dot(drop.velocity)
+            let foam = energy / (energy + 2.0 * GRAVITY * w.spec.grid.cell)
+            let flow = flip_fill_up(mut w, hit.cell, drop.volume, drop.velocity, foam)?
+            if flow.retained > 0.0 { fail .OutOfRange }
+            returned += flow.volume
+        } else {
+            drop.position = hit.point
+            w.drops[keep] = drop
+            keep += 1
+        }
+    }
+    w.drops.truncate(keep)
+    returned
+}

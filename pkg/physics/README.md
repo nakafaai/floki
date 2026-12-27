@@ -37,3 +37,26 @@ For a snapshot, traverse `next_tile` in order, keep the specification and copy e
 Run `blood test pkg/physics/atlas_tests.blood` for capacity, signs, halo exchange, interpolation and rollback checks. The two-generation payload and directory budget at full expansion is 528 MiB before allocator overhead. This is a layout calculation. The checkerboard test exercises the resident limit with compact bricks.
 
 For a point on a layered midsurface, [`atlas.contact(point, material)`](atlas_contact.blood) subtracts the [inner offset and thickness](contact.blood) from the signed distance. Outside the barrier zone it returns no contact. Inside, it returns the signed gap, normalized gradient and barrier response. Penetration has infinite barrier energy and needs a solver correction. The call refuses insufficient bands, saturated interiors and unresolvable normals. It is a point sample, so use a separate swept test for moving features.
+
+## Exchange water with a local FLIP window
+
+Use [FlipWindow](flip.blood) for a bounded 3D pool. The [liquid guide](../../docs/fluid.md) covers the particle budget, signed distance fields, moving wet surfaces and offline compute passes. This CPU example transfers 0.0625 m³ from a room sheet and advances both owners by one tick. Run it in a Blood test or function that propagates `floki_core.FlokiError`.
+
+```blood
+let zero = floki_math.vec3(0.0, 0.0, 0.0)
+let grid = floki_physics.GridSpec { origin: zero, width: 2, height: 2, depth: 1, cell: 0.5 }
+let spec = floki_physics.FlipSpec { grid, particle_limit: 8 }
+let room = floki_physics.WorldSolver.new(grid, floki_core.Seed { state: 17 })?
+let pool = floki_physics.FlipWindow.new(spec, room.tick)?
+room.fluid.deposit(grid.center(0), 0.125, zero)?
+let moved = pool.exchange(mut room.fluid, 0, .IntoWindow, 0.0625)?
+assert moved.retained == 0.0 && room.fluid.volume() == 0.0625
+let step = pool.advance(floki_math.vec3(0.0, -floki_physics.GRAVITY, 0.0))?
+room.advance_to(step.tick, [])?
+step.balance.verify()?
+let saved = room.checkpoint()
+let resumed = floki_physics.FlipWindow.restore(spec, saved.tick, pool.checkpoint())?
+assert resumed.tick() == 1 && step.end_ns == 4166666
+```
+
+Save the room and liquid records together at the same tick. Restore the room with `floki_physics.WorldSolver.restore(saved)`. Keep both previous records until both advances succeed. The caller schedules each 240 Hz tick and supplies total acceleration. The room checkpoint does not contain the liquid window.

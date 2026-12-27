@@ -1,0 +1,165 @@
+namespace floki_physics
+
+/// The host uploads one input set and supplies a barrier after each
+/// pass. The pressure product can also be applied to another CG search
+/// vector. Correct uses the converged pressure impulse from the CPU.
+@derive(Copy, Eq)
+pub enum FlipKernel { Scatter, PressureProduct, Correct, Gather }
+
+@derive(Copy, Eq)
+pub struct FlipWork {
+    pub count: u64
+    pub groups_x: u64
+    pub groups_y: u64
+}
+
+pub const FLIP_GROUP_SIZE: u64 = 64
+priv const FLIP_GROUP_ROW: u64 = 1024
+priv const FLIP_ACTIVE: u32 = 0x80000000
+
+/// Packed little-endian FP32 reference results. For Gather, the first
+/// xyz is a displacement in metres for the host's swept collision pass.
+@derive(Eq)
+pub struct FlipReference {
+    pub before: Vec<u8>
+    pub forced: Vec<u8>
+    pub product: Vec<u8>
+    pub corrected: Vec<u8>
+    pub gathered: Vec<u8>
+}
+
+/// Slots 0, 1, 2, 3 and 6 are upload data. Allocate 4 bytes per face in
+/// each of slots 4 and 5, and 4 bytes per cell in slot 7. The reference
+/// bytes stay on the host. A zero-marker window needs no Gather dispatch.
+@derive(Eq)
+pub struct FlipDispatch {
+    pub uniforms: Vec<u8>
+    pub cells: Vec<u8>
+    pub ranges: Vec<u8>
+    pub markers: Vec<u8>
+    pub correction: Vec<u8>
+    pub reference: FlipReference
+    priv face_count: u64
+    priv cell_count: u64
+    priv marker_count: u64
+}
+
+priv fn flip_work(count: u64) -> FlipWork {
+    let groups = (count + FLIP_GROUP_SIZE - 1) / FLIP_GROUP_SIZE
+    FlipWork { count, groups_x: std.num.min(groups, FLIP_GROUP_ROW),
+        groups_y: (groups + FLIP_GROUP_ROW - 1) / FLIP_GROUP_ROW }
+}
+
+pub fn FlipDispatch.work(d: FlipDispatch, kernel: FlipKernel) -> FlipWork {
+    match kernel {
+        .Scatter | .Correct => flip_work(d.face_count),
+        .PressureProduct => flip_work(d.cell_count),
+        .Gather => flip_work(d.marker_count),
+    }
+}
+
+priv fn flip_pack(mut data: Vec<u8>, value: f64) -> () fails { floki_core.FlokiError } {
+    let packed = value.to_f32()
+    if !std.f32.is_finite(packed) { fail .Invalid { field: "flip.fp32" } }
+    data.push_u32_le(packed.to_bits())
+}
+
+priv fn flip_pack4(mut data: Vec<u8>, v: floki_math.Vec3, w: f64) -> () fails { floki_core.FlokiError } {
+    flip_pack(mut data, v.x)?
+    flip_pack(mut data, v.y)?
+    flip_pack(mut data, v.z)?
+    flip_pack(mut data, w)?
+}
+
+priv fn flip_uniforms(w: FlipWindow, plan: FlipPlan, dv: floki_math.Vec3,
+    dt: f64) -> Vec<u8> fails { floki_core.FlokiError } {
+    let g = w.spec.grid
+    let out = Vec.with_capacity<u8>(64)
+    for n in [g.width, g.height, g.depth, plan.cells, w.markers.len(), plan.faces,
+        w.spec.particles_per_cell, flip_lattice(g, 1).offset] {
+        out.push_u32_le(n.to_u32())
+    }
+    flip_pack4(mut out, dv, dt)?
+    flip_pack(mut out, w.spec.pic)?
+    flip_pack(mut out, g.cell)?
+    out.push_u32_le(flip_lattice(g, 2).offset.to_u32())
+    out.push_u32_le(0)
+    out
+}
+
+// The high bit records the CPU free-surface classification. Rounding
+// a fraction near one half to FP32 must not change matrix topology.
+// A zero low part uses the interior grid, otherwise it is a one-based
+// offset into the cell-sorted particle array.
+priv fn flip_pack_grid(w: FlipWindow, projection: FlipPressure, mut batch: FlipDispatch) -> () fails { floki_core.FlokiError } {
+    let half = 0.5 * flip_capacity(w.spec)
+    let rows = flip_rows(w)
+    let start: u64 = 0
+    for i in 0..w.cells.len() {
+        let c = w.cells[i]
+        if c.volume > 0.0 && c.volume.to_f32() == 0.0 { fail .Invalid { field: "flip.fp32" } }
+        flip_pack4(mut batch.cells, c.velocity, if c.solid { -1.0 } else { c.volume })?
+        let range: u32 = 0
+        if flip_in_band(w.spec, c) {
+            range = (start + 1).to_u32()
+            start += w.spec.particles_per_cell
+        }
+        if c.volume >= half { range = range | FLIP_ACTIVE }
+        batch.ranges.push_u32_le(range)
+        flip_pack(mut batch.correction, projection.correction[i])?
+        flip_pack(mut batch.reference.product, flip_laplacian(rows[i], projection.correction, i))?
+    }
+    if start != w.markers.len() { fail .Invalid { field: "flip.ranges" } }
+}
+
+priv fn flip_pack_markers(w: FlipWindow, faces: [FlipFace], dt: f64,
+    mut batch: FlipDispatch) -> () fails { floki_core.FlokiError } {
+    let g = w.spec.grid
+    for m in w.markers {
+        if m.volume.to_f32() == 0.0 { fail .Invalid { field: "flip.fp32" } }
+        let relative = m.position.sub(g.origin).scale(1.0 / g.cell)
+        flip_pack4(mut batch.markers, relative, m.volume)?
+        flip_pack4(mut batch.markers, m.velocity, 0.0)?
+        let field = flip_gather(g, faces, m.position)
+        let v = flip_blend(m.velocity, field, w.spec.pic)
+        flip_pack4(mut batch.reference.gathered, field.after.scale(dt), m.volume)?
+        flip_pack4(mut batch.reference.gathered, v, 0.0)?
+    }
+}
+
+/// Prepare one CFL-safe interval for offline comparison or a downstream
+/// device runner. Does not advance the clock or mutate the simulation.
+pub fn FlipWindow.dispatch(w: FlipWindow, acceleration: floki_math.Vec3,
+    dt: f64) -> FlipDispatch fails { floki_core.FlokiError } {
+    if !flip_valid_motion(acceleration) || !(dt > 0.0 && dt <= DT && dt.to_f32() > 0.0) {
+        fail .Invalid { field: "flip.dispatch" }
+    }
+    let plan = w.spec.plan()?
+    let dv = acceleration.scale(dt)
+    let faces = flip_scatter(w)
+    flip_force(w, mut faces, dv)
+    let before = Vec.with_capacity<u8>(4 * plan.faces)
+    let forced = Vec.with_capacity<u8>(4 * plan.faces)
+    for f in faces {
+        flip_pack(mut before, f.before)?
+        flip_pack(mut forced, f.after)?
+    }
+    let projection = flip_project(w, mut faces, dt)?
+    let film = film_propose(w, acceleration, dt)?
+    let speed = std.f64.max(flip_start_speed(w) + flip_speed(dv), flip_projected_speed(w, faces))
+    if !(dt * std.f64.max(film.rate, speed / w.spec.grid.cell) <= w.spec.cfl * (1.0 + 1e-12)) {
+        fail .Invalid { field: "flip.cfl" }
+    }
+    let corrected = Vec.with_capacity<u8>(4 * plan.faces)
+    for f in faces { flip_pack(mut corrected, f.after)? }
+    let n = w.markers.len()
+    let reference = FlipReference { before, forced, corrected,
+        product: Vec.with_capacity<u8>(4 * plan.cells), gathered: Vec.with_capacity<u8>(32 * n) }
+    let batch = FlipDispatch { uniforms: flip_uniforms(w, plan, dv, dt)?,
+        cells: Vec.with_capacity<u8>(16 * plan.cells), ranges: Vec.with_capacity<u8>(4 * plan.cells),
+        markers: Vec.with_capacity<u8>(32 * n), correction: Vec.with_capacity<u8>(4 * plan.cells),
+        reference, face_count: plan.faces, cell_count: plan.cells, marker_count: n }
+    flip_pack_grid(w, projection, mut batch)?
+    flip_pack_markers(w, faces, dt, mut batch)?
+    batch
+}
