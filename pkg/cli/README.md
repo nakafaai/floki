@@ -24,6 +24,8 @@ Every command that loads a world checks all parts before a device opens or an ou
 
 Until the world format carries the required bindings, cloth, hair, contact and fracture directives exit 1. The diagnostic names the part, shot and set, the shot start in nanoseconds, and each unbound input's zero-based index, kind and target. `verify` also returns this diagnostic in the JSON field `manifest_error`. Check the entire world even when rendering just one shot.
 
+Run `blood --frozen test pkg/cli/sop_identity_tests.blood` to compare a refined and sculpted mesh across the CPU rasterizer and the [GLB projection](../interop/README.md#export-an-edited-polygon-mesh-to-glb). The test picks a pixel, looks up the triangle in the projection map and reconstructs its UV from decoded GLB indices.
+
 ## Render Helio on the CPU
 
 Run `./floki helio out-helio` with a **new directory**. The [recipe](helio.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.

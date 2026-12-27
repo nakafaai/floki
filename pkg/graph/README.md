@@ -10,6 +10,8 @@ Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into a
 
 Run `blood test pkg/graph/mesh_tests.blood` for geometry validation, material transfer, placement and cut volume.
 
+For a validated polygon, [SopMesh.fan_root](mesh.blood) returns the corner with the smallest full point ID. Topology records, rasterization and [GLB projection](../interop/README.md#export-an-edited-polygon-mesh-to-glb) follow the same winding from that corner. Pass each ordered triple of point IDs to `MeshFace.triangle_id`. Moving a point changes the binding digest while preserving the identities of triangles with the same face and points.
+
 ## Refine and replay edits
 
 [`MeshEdit`](edge_edit.blood) applies an edge split, join, local planar bevel, [subdivision](subdivision.blood) or [sculpt stroke](sculpt.blood). Use the same operation ID when replaying the same edit. Preserve per-corner attributes at UV seams. A stroke addresses the expected topology and carries a mask. Applying it after a connectivity change fails.
