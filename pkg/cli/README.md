@@ -187,6 +187,8 @@ Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki au
 
 The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The dependency lock pins the official `abi`, `timeline` and `color` packages. Review the content and update the policy whenever an authorized grant changes.
 
+The four [Helio previews](../../docs/helio.md) count as metadata. Each has a separate path and Git blob pin. Unrecognized images and replacement bytes fail the audit.
+
 ## Validate the dependency graph
 
 Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.25 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
