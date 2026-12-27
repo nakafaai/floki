@@ -9,6 +9,8 @@ Use Blood 0.0.25 with the standard library from the same release. The [workspace
 3. Build the [CLI](pkg/cli/README.md) and follow the [development checks](README.md#development). Inspect the full dependency map, the committed source inventory and the guide coverage of the proposed change. Keep the matching user guide current in the same pull request.
 4. Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test results. A full test run on Windows or macOS selects hardware tests. Use the CPU checks documented for each package on machines without a reserved device. Label device evidence with its actual backend.
 
+For a guide change, check the linked example against its source and run it when its platform is available and authorized and check relative links, heading anchors and command options. Separate procedural Blood APIs, serialized world inputs, offline compiler evidence and device measurements. Keep regression images and their provenance in the test documentation.
+
 ## Keep contracts explicit
 
 - Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. The [standalone Vulkan builder](scripts/compile_slang.blood) owns process execution. Update its Git blob pin in the source policy after reviewing changes. Keep host I/O at the edge.

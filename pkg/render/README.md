@@ -1,6 +1,10 @@
 # Scene rendering
 
-The [scene builder](scene_builder.blood) resolves mesh and material choices. The [NPR pipeline](npr_pipeline.blood) assembles the view, camera effects, light records and geometry that the active backend consumes.
+Choose the rendering path by the question you need to answer.
+
+- Use the [scene v2 reference](#scene-v2-reference) for visibility, IDs and picking.
+- Use [CPU light transport](#cpu-materials-and-light-transport) for a material or exposure study. The [HDR integration test](../cli/light_plate_tests.blood) follows one emitter from procedural geometry through EXR and the compositor.
+- Use the [NPR pipeline](npr_pipeline.blood) for the stylized device renderer. It assembles the view, camera effects, light records and geometry for that backend. Performance and image quality must be measured for the chosen path.
 
 The [scene builder](scene_builder.blood) evaluates sine and cosine once per branch angle and reuses the pair for the branch base, reach and side direction. The [reference rasterizer](raster_ref.blood) uses the same standard operation for contact and shadow samples.
 
