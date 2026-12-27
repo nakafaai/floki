@@ -87,3 +87,49 @@ blood --frozen lint pkg/cinema
 The [optical tests](optics_tests.blood) compare circle diameters with pupil rays. [Motion tests](motion_tests.blood) compare velocities with projected differences. [Shot tests](optical_camera_tests.blood) exercise whip boundaries, shutter motion and a reverse angle. [Speaker tests](speakers_tests.blood) use parsed manifests and articulated poses.
 
 The optical path is a CPU library API. ABI 1 JSON has no optical or speaker track fields. The existing renderer uses its own single-sample blur and exposure policy. A renderer must consume these gates, rays, times and EV values to produce physical blur and exposure. The lens models a circular pupil and a flat focus plane. It does not model distortion, diffraction, blade shapes or rolling shutter. Framing checks cover points and clipping only. Occlusion, whole-body coverage and image quality need separate checks.
+
+## Edit and conform
+
+[EditTimeline](edit.blood) keeps record frames and 48 kHz samples in separate half-open intervals. Supply an [EditIndex](edit_media.blood) from the decoder, including signed presentation timestamps, durations in container ticks, original extent and per-channel sample count. Audio starts at `origin_pts` after removing priming and padding. Use decoded presentation order. Here `bytes` holds the original data. Its `index` must cover at least five output frames and 8,008 stereo sample pairs. The [VFR fixture](edit_media_tests.blood) shows a suitable index.
+
+```blood
+let content = floki_cinema.EditContent.of(bytes)
+let rate = floki_core.RationalRate.new(30000, 1001)?
+let reels: Vec<floki_cinema.EditReel> = [
+    floki_cinema.EditReel.new(7, index, floki_cinema.EditLocation { uri: "take-7" }, content)?,
+]
+let picture = floki_cinema.EditClip { id: 11, reel: reels[0].reference(), start: 0, end: 5 }
+let audio = picture.sound(21, rate)?
+let cut = floki_cinema.EditTimeline.new(floki_cinema.EditList {
+    fps_num: 30000, fps_den: 1001, frames: 5,
+    tracks: [
+        floki_cinema.EditTrack { id: 1, kind: .Video, clips: [picture] },
+        floki_cinema.EditTrack { id: 2, kind: .Audio, clips: [audio] },
+    ],
+}, reels.view_of())?
+let keep = floki_core.IndexRange { start: 1, end: 4 }
+let trimmed = cut.trim_pair(reels.view_of(), 11, 21, keep)?
+let frame = trimmed.frame(reels.view_of(), 1, .Master)?
+frame.require_master()?
+```
+
+- [Revise](edit_ops.blood) applies a batch to a new list. Trim keeps record positions. Lift leaves a gap. Ripple shifts the suffix of one track in its own units. Set the sequence length explicitly. Keep the prior list for undo.
+- For large files, stream blocks through `std.hash.Blake3.new()` and `hash.update(block)`, then call `EditContent.finish(move hash)`. Save `cut.encode()` and each `reel.record()`. Reopen the index with `EditReel.offline`, then use `EditTimeline.restore`. Relink with the probed index, location and actual content hash. A new take needs a new reel identity. Proxies require matching parent and timing metadata.
+- Inspect `cut.missing(reels, range, .Master)` before export. Read `frame.pictures()` and `frame.sound()` in order. Verify each opened input against its digest with `input.verify(content)`. Decode the requested original ranges, preserving channel order. [frame.master](edit_export.blood) accepts matching scene-linear AP1 premultiplied plates and interleaved float PCM. It returns pixels, samples and exact record times for the encoder. All plates must match the requested extent. Constant positive varispeed uses sample hold.
+- [changes and affected](edit_damage.blood) return picture and sound ranges separately. Include filter support with `EditContext`. Use `impact.frames(cut.rate())` to schedule complete display intervals.
+
+The [linked trim tests](edit_ops_tests.blood) check audio phase across successive cuts. The [master tests](edit_export_tests.blood) cover original input and format errors. Media decoding and output encoding belong to the caller. The saved decisions use Floki's own versioned list.
+
+## Track a plate
+
+Seed [EditTracker](edit_tracking.blood) on a textured patch, check the correlation margin and reseed after a loss. Use [edit_fit_plane](edit_plane.blood) for a card or wall. Inspect the inlier indices before projecting the corners. The [planar tests](edit_plane_tests.blood) include rotation, occlusion and independent points.
+
+For surveyed 3D landmarks, start with a nearby [EditPose](edit_pose.blood). Use the same camera calibration throughout. Supply focal lengths in pixels and a principal point, or use `EditLens.from_gate` with the sampled film gate, image extent and first radial coefficient. The local camera faces negative Z. The center of the top-left pixel is (0, 0). The radial model multiplies each normalized coordinate by `1 + radial * radius^2` for radii up to two, with coefficients from -0.07 to 1.0.
+
+[edit_fit_camera](edit_fit.blood) accepts 6 to 4,096 observations and a tolerance in pixels. All surveyed points must project in front of the camera in its supported domain. The fit needs a full-rank system and at least six inliers forming a strict majority. It returns camera pose, inlier indices and RMS pixel error. On loss, reacquire the markers. Calibration and world geometry are inputs. For stabilization, `reference.source_pixel(moving, lens, target, depth_m)?` returns the moving plate coordinate at the target's **axial depth in the reference camera**. Check coverage and visibility at the returned location. See the [parallax and recovery tests](edit_pose_tests.blood).
+
+## Animate text
+
+Supply glyph IDs, ink rectangles, kerning and metrics from a licensed font to [edit_layout](edit_text.blood). Its single-direction profile covers printable ASCII, U+00C0 through U+00FF and unpointed Hebrew letters with spaces. Inspect [layout errors](edit_text_tests.blood) for direction changes, complex clusters, missing glyphs and overflow.
+
+[EditLayout.animate](edit_entrance.blood) returns indices into the layout, opacity, origins and transformed ink corners at an integer record tick. Stagger follows visual order. For complex text, supply an externally shaped layout with adjacent glyphs of a cluster sharing their UTF-8 byte range. Marks then share the base's pivot and timing. A visible corner outside the safe box reports its source byte. The caller rasterizes the glyphs. See [rotation and right-to-left examples](edit_entrance_tests.blood).
