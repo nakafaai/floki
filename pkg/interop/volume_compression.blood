@@ -1,0 +1,136 @@
+namespace floki_interop
+
+priv fn volume_lz_length(raw: [u8], mut c: VolumeCursor, nibble: u64) -> u64 fails { floki_core.FlokiError } {
+    let n = nibble
+    if n == 15 {
+        loop {
+            let b = volume_byte(raw, mut c)?
+            n += b.to_u64()
+            if b != 255 { break }
+        }
+    }
+    n
+}
+
+/// LZ4 blocks inside a Blosc split have no frame header or shared dictionary.
+/// Back references may overlap, but must stay within the current split.
+priv fn volume_lz_split(raw: [u8], expected: u64, mut out: Vec<u8>) -> () fails { floki_core.FlokiError } {
+    let base = out.len()
+    let c = VolumeCursor { at: 0, end: raw.len }
+    let limit = base + expected
+    while c.at < c.end {
+        let token = volume_byte(raw, mut c)?.to_u64()
+        let n = volume_lz_length(raw, mut c, token >> 4)?
+        if n > limit - out.len() { fail .Invalid { field: "vdb.lz4.literal" } }
+        let literals = volume_take(raw, mut c, n)?
+        for b in literals { out.push(b) }
+        if c.at == c.end {
+            if out.len() != limit { fail .Invalid { field: "vdb.lz4.length" } }
+            return
+        }
+        let distance = std.bytes.load_u16_le(volume_take(raw, mut c, 2)?, 0).to_u64()
+        let length = 4 + volume_lz_length(raw, mut c, token & 15)?
+        if distance == 0 || distance > out.len() - base || length > limit - out.len() {
+            fail .Invalid { field: "vdb.lz4.match" }
+        }
+        for i in 0..length {
+            let b = out[out.len() - distance]
+            out.push(b)
+        }
+    }
+    fail .Invalid { field: "vdb.lz4.truncated" }
+}
+
+priv fn volume_blosc_block(raw: [u8], expected: u64, splits: u64, shuffled: bool,
+    mut out: Vec<u8>) -> () fails { floki_core.FlokiError } {
+    let c = VolumeCursor { at: 0, end: raw.len }
+    let block = Vec.with_capacity<u8>(expected)
+    let size = expected / splits
+    for i in 0..splits {
+        let n = volume_u32(raw, mut c)?.to_u64()
+        if n == 0 || n > size { fail .Invalid { field: "vdb.blosc.split" } }
+        let part = volume_take(raw, mut c, n)?
+        if n == size {
+            for b in part { block.push(b) }
+        } else {
+            volume_lz_split(part, size, mut block)?
+        }
+    }
+    if c.at != c.end { fail .Invalid { field: "vdb.blosc.trailing" } }
+    if shuffled {
+        let count = expected / 4
+        for i in 0..count {
+            for j in 0..4 { out.push(block[j * count + i]) }
+        }
+    } else {
+        for b in block { out.push(b) }
+    }
+}
+
+/// OpenVDB's default compressed float buffers use Blosc 1 chunks. Accept
+/// verbatim storage or byte-shuffled LZ4 with the four-byte float type size.
+priv fn volume_blosc(raw: [u8], expected: u64) -> Vec<u8> fails { floki_core.FlokiError } {
+    if raw.len < 16 || std.bytes.load_u32_le(raw, 4).to_u64() != expected ||
+        std.bytes.load_u32_le(raw, 12).to_u64() != raw.len { fail .Invalid { field: "vdb.blosc.header" } }
+    let flags = raw[2]
+    if raw[0] != 2 || raw[3] != 4 || (flags & 12) != 0 { fail .Unsupported { feature: "vdb.blosc.format" } }
+    let out = Vec.with_capacity<u8>(expected)
+    if (flags & 2) != 0 {
+        if raw.len != expected + 16 { fail .Invalid { field: "vdb.blosc.copy" } }
+        for i in 16..raw.len { out.push(raw[i]) }
+        return out
+    }
+    if (flags >> 5) != 1 || raw[1] != 1 { fail .Unsupported { feature: "vdb.blosc.codec" } }
+    let size = std.bytes.load_u32_le(raw, 8).to_u64()
+    if size == 0 || size % 4 != 0 || expected == 0 { fail .Invalid { field: "vdb.blosc.block" } }
+    let count = (expected + size - 1) / size
+    if count > 1024 || 16 + count * 4 > raw.len { fail .OutOfRange }
+    let offsets = Vec.new<u64>()
+    for i in 0..count {
+        let offset = std.bytes.load_u32_le(raw, 16 + i * 4).to_u64()
+        if offset < 16 + count * 4 || offset >= raw.len { fail .Invalid { field: "vdb.blosc.offset" } }
+        offsets.push(offset)
+    }
+    // A parallel compressor may emit physical blocks out of logical order.
+    let sorted = offsets.clone()
+    sorted.sort()
+    if sorted[0] != 16 + count * 4 { fail .Invalid { field: "vdb.blosc.start" } }
+    sorted.push(raw.len)
+    let ends = Map.new<u64, u64>()
+    for i in 0..count {
+        if sorted[i] == sorted[i + 1] { fail .Invalid { field: "vdb.blosc.duplicate" } }
+        ends.insert(sorted[i], sorted[i + 1])
+    }
+    for offset in offsets {
+        let .Some(end) = ends.lookup(offset) else { fail .OutOfRange }
+        let n = std.num.min(expected - out.len(), size)
+        let splits: u64 = if n == size && (flags & 16) == 0 { 4 } else { 1 }
+        volume_blosc_block(raw[offset..end], n, splits, (flags & 1) != 0, mut out)?
+    }
+    out
+}
+
+/// The size prefix is signed. A negative size stores a verbatim payload
+/// when compression was ineffective. Each block is budgeted by its node.
+priv fn volume_payload(data: [u8], mut c: VolumeCursor, compression: u32, expected: u64) -> Vec<u8> fails { floki_core.FlokiError } {
+    if expected > 131072 { fail .OutOfRange }
+    let stored = expected
+    let compressed = false
+    if (compression & 5) != 0 {
+        let size = volume_u64(data, mut c)?.to_i64()
+        if size <= 0 {
+            if size != -expected.to_i64() { fail .Invalid { field: "vdb.block.size" } }
+        } else {
+            stored = size.to_u64()
+            compressed = true
+        }
+    }
+    let raw = volume_take(data, mut c, stored)?
+    if !compressed {
+        let bytes = Vec.with_capacity<u8>(expected)
+        for b in raw { bytes.push(b) }
+        return bytes
+    }
+    if (compression & VDB_BLOSC) != 0 { return volume_blosc(raw, expected)? }
+    std.compress.deflate.inflate_into_exact(raw, expected, 4096) catch { _ => fail .Invalid { field: "vdb.zip" } }
+}

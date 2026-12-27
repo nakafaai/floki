@@ -23,3 +23,7 @@ Use [`ExrCodec.inspect`](exr_reader.blood) to read the header and `decode_image`
 The original `encode` and `decode` API uses origin-zero ACEScg RGBA HALF files with AP1 chromaticities. Legacy files can lack a color ID. The typed reader preserves that absence. Neither API performs a color conversion.
 
 Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tests.blood pkg/interop/exr_malformed_tests.blood` to check the legacy layout, mixed samples and invalid files.
+
+## Offline asset exchange
+
+Use [GlbCodec](glb_reader.blood) for embedded GLB 2.0 assets, [StageCodec](stage.blood) for editable ABI 1 USDA layers with shot physics and [VdbCodec](volume_reader.blood) for sparse scalar OpenVDB grids. Inspect `GlbProjection.losses` before using room proxies. The [profile guide](../../docs/interop.md) explains the limits, CPU tests and paired UsdVol export.
