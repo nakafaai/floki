@@ -218,6 +218,20 @@ The report counts Blood files and pinned grants, and names the remaining non-Blo
 
 The four [Helio previews](../../docs/helio.md) count as metadata. Each has a separate path and Git blob pin. Unrecognized images and replacement bytes fail the audit.
 
+## Compare adapter evidence
+
+Run this pre-removal check with a clean checkout that still contains all twelve reviewed native and shader sources. Set `EVIDENCE` to an existing review directory outside the repository for the two measurement books and the listing. The commands open regular files up to 4 MiB each and never load a device.
+
+```sh
+git ls-tree -r --full-tree HEAD > "$EVIDENCE/tree.txt"
+./floki parity-plan "$EVIDENCE/tree.txt"
+./floki audit-parity "$EVIDENCE/tree.txt" "$EVIDENCE/reference.json" "$EVIDENCE/candidate.json" --reviewed-sha256 "$REFERENCE_SHA256"
+```
+
+Record the plan digest printed by the first Floki command. Collect the [specified observations](../../docs/source-boundary.md#compare-a-replacement) under the same plan on each authorized device. Have an independent reviewer pin the exact bytes of the reference book and provide the digest as `REFERENCE_SHA256`. Keep that digest outside the candidate directory.
+
+On success the [comparison](parity_check.blood) reports the plan and book digests, the number of cases matched and the remaining source count. A stale listing, an incomplete book or a reused trace fails the command. Neither command retires an adapter. Use [the tests](parity_tests.blood) for synthetic examples of the wire format.
+
 ## Validate the dependency graph
 
 Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.25 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
