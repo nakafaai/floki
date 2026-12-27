@@ -1,0 +1,189 @@
+namespace floki_verify
+
+@derive(Copy, Eq, std.Json)
+pub enum AbbaDecision { Quarantined, Fixture, Faster, Slower }
+
+@derive(Copy, Eq, std.Json)
+pub enum AbbaIssue {
+    MissingReview, UnboundReview, Controls, Quality, OutputDrift, Load, TimeDrift, Inconclusive, Pacing,
+}
+
+@derive(Eq, std.Json)
+pub struct AbbaReport {
+    pub plan: AbbaPlan
+    pub trace_sha256: str
+    pub quality: Vec<AbbaQuality>
+    pub failed_runs: u64
+    pub review: Option<AbbaReview> = .None
+    pub resources: AbbaResources
+    pub stats: Option<AbbaStats> = .None
+    pub issues: Vec<AbbaIssue> = []
+    pub decision: AbbaDecision = .Quarantined
+    pub speedup: Option<f64> = .None
+}
+
+priv fn AbbaReport.hold(mut report: AbbaReport, issue: AbbaIssue) {
+    if !report.issues.contains(issue) { report.issues.push(issue) }
+}
+
+priv fn abba_review_binding(logs: Set<str>, mut report: AbbaReport, review: Option<AbbaReview>) {
+    let .Some(r) = review else {
+        report.hold(.MissingReview)
+        return
+    }
+    if r.reviewer_sha256 != report.plan.reviewer_sha256 || r.trace_sha256 != report.trace_sha256 ||
+        !abba_digest(r.evidence_sha256) || r.evidence_sha256 == r.trace_sha256 ||
+        r.evidence_sha256 == report.plan.output_sha256 || logs.contains(r.evidence_sha256) ||
+        r.reviewed_runs != report.quality.len() {
+        report.hold(.UnboundReview)
+        return
+    }
+    if r.quality != .Match { report.hold(.Quality) }
+    if r.positive_controls == 0 || r.passed_controls != r.positive_controls ||
+        r.injected_defects == 0 || r.injected_defects != r.detected_defects {
+        report.hold(.Controls)
+    }
+    report.review = .Some(r.clone())
+}
+
+priv fn abba_observation(plan: AbbaPlan, run: AbbaRun, i: u64, mut logs: Set<str>)
+    fails { floki_core.FlokiError } {
+    let arm: AbbaArm = if i % 4 == 0 || i % 4 == 3 { .A } else { .B }
+    if run.ordinal != i || run.arm != arm { fail .Invalid { field: "abba.run[$i].order" } }
+    if run.workload != plan.workload || (arm == .A && run.build != plan.a) ||
+        (arm == .B && run.build != plan.b) { fail .Invalid { field: "abba.run[$i].pins" } }
+    if !abba_digest(run.log_sha256) || !logs.insert(run.log_sha256.clone()) {
+        fail .Invalid { field: "abba.run[$i].log" }
+    }
+}
+
+// A missing capture occupies its planned ordinal and retains a failure log.
+// Never silently drop a bad run or pool the surviving measurements.
+priv fn abba_missing(run: AbbaRun) -> bool {
+    (run.quality == .Failed || run.quality == .Skipped || run.quality == .Partial) &&
+        run.start_ns == 0 && run.warm_until_ns == 0 && run.end_ns == 0 &&
+        run.spans.is_empty() && run.loads.is_empty() && run.samples.is_empty() && abba_empty_output(run.output)
+}
+
+priv fn abba_spread(d: AbbaDistribution) -> u64 { d.max_ns - d.min_ns }
+
+priv fn abba_pacing_regressed(legs: [AbbaLeg]) -> bool {
+    for i in 0..legs.len / 2 {
+        let start = 2 * i
+        let a = if i % 2 == 0 { start } else { start + 1 }
+        let b = if i % 2 == 0 { start + 1 } else { start }
+        let .Some(before) = legs[a].pacing else { return true }
+        let .Some(after) = legs[b].pacing else { return true }
+        if after.input_to_present.p95_ns > before.input_to_present.p95_ns ||
+            after.input_to_present.p99_ns > before.input_to_present.p99_ns ||
+            after.between_presents.p99_ns > before.between_presents.p99_ns ||
+            after.between_presents.max_ns > before.between_presents.max_ns { return true }
+    }
+    false
+}
+
+// Require separation of the full observed ranges, in both pair directions
+// and across blocks. A difference smaller than repeat noise, clock error or
+// the predeclared practical threshold cannot decide the comparison.
+priv fn abba_uncertainty(stats: AbbaStats, limits: AbbaLimits) -> Option<AbbaIssue> {
+    let a = stats.a
+    let b = stats.b
+    if abba_spread(a) * 10000 > limits.max_spread_bps * a.min_ns ||
+        abba_spread(b) * 10000 > limits.max_spread_bps * b.min_ns { return .Some(.TimeDrift) }
+    let faster = a.min_ns > b.max_ns
+    if !faster && b.min_ns <= a.max_ns { return .Some(.Inconclusive) }
+    let gap = if faster { a.min_ns - b.max_ns } else { b.min_ns - a.max_ns }
+    if gap <= std.num.max(abba_spread(a), abba_spread(b)) || gap <= 4 * limits.clock_error_ns ||
+        gap * 10000 < limits.min_change_bps * a.min_ns { return .Some(.Inconclusive) }
+    if faster && stats.metric == .ReadyP95 && abba_pacing_regressed(stats.legs.view_of()) {
+        return .Some(.Pacing)
+    }
+    .None
+}
+
+/// The streaming reader retains summaries, unique log pins and a running
+/// hash. The caller can release each complete receipt immediately.
+pub struct AbbaAudit {
+    priv hash: std.crypto.Sha256
+    priv logs: Set<str>
+    priv legs: Vec<AbbaLeg>
+    priv report: AbbaReport
+    priv previous_ns: u64 = 0
+    priv rejected: bool = false
+}
+
+pub fn AbbaAudit.new(plan: AbbaPlan) -> AbbaAudit fails { floki_core.FlokiError } {
+    plan.check()?
+    let hash = std.crypto.Sha256.new()
+    hash.update("floki.abba.trace.v1\n")
+    hash.update(std.json.encode(plan))
+    let report = AbbaReport {
+        plan: plan.clone(), trace_sha256: "", quality: [], failed_runs: 0, resources: AbbaResources {},
+    }
+    AbbaAudit { hash, logs: Set.new(), legs: [], report }
+}
+
+/// A malformed or extra receipt closes the audit. Start a fresh review
+/// from the original records instead of discarding a rejected observation.
+pub fn AbbaAudit.push(mut audit: AbbaAudit, run: AbbaRun) fails { floki_core.FlokiError } {
+    if audit.rejected { fail .Invalid { field: "abba.rejected" } }
+    audit.rejected = true
+    let i = audit.report.quality.len()
+    if i >= 4 * audit.report.plan.blocks { fail .Invalid { field: "abba.run_count" } }
+    abba_observation(audit.report.plan, run, i, mut audit.logs)?
+    let quality = run.quality
+    if !abba_missing(run) {
+        abba_clock(run, audit.previous_ns, audit.report.plan.limits)?
+        abba_loads(run, audit.report.plan.limits, mut audit.report.resources)?
+        audit.legs.push(abba_leg(audit.report.plan, run)?)
+        if run.output.digest(run.workload)? != audit.report.plan.output_sha256 {
+            audit.report.hold(.OutputDrift)
+            quality = .Mismatch
+        }
+        audit.previous_ns = run.end_ns
+    }
+    if quality != .Match {
+        audit.report.failed_runs += 1
+        audit.report.hold(.Quality)
+    }
+    audit.report.quality.push(quality)
+    audit.hash.update("\n")
+    audit.hash.update(std.json.encode(run))
+    audit.rejected = false
+}
+
+pub fn AbbaAudit.finish(move audit: AbbaAudit, review: Option<AbbaReview>)
+    -> AbbaReport fails { floki_core.FlokiError } {
+    if audit.rejected { fail .Invalid { field: "abba.rejected" } }
+    let report = audit.report
+    if report.quality.len() != 4 * report.plan.blocks { fail .Invalid { field: "abba.run_count" } }
+    report.trace_sha256 = std.enc.hex_32(audit.hash.finish())
+    abba_review_binding(audit.logs, mut report, review)
+    if audit.legs.len() != report.quality.len() { return report }
+    if !abba_resources_stable(report.resources, report.plan.limits) { report.hold(.Load) }
+    let stats = abba_stats(report.plan.workload.slice, move audit.legs)?
+    if abba_uncertainty(stats, report.plan.limits) is .Some(issue) { report.hold(issue) }
+    if report.issues.is_empty() {
+        if report.plan.workload.origin == .Fixture {
+            report.decision = .Fixture
+        } else if stats.median_delta_ns > 0.0 {
+            report.decision = .Faster
+            report.speedup = .Some(stats.a.median_ns / stats.b.median_ns)
+        } else {
+            report.decision = .Slower
+        }
+    }
+    report.stats = .Some(move stats)
+    report
+}
+
+/// Analyze in submission order, never sorted by arm or elapsed time.
+/// Pass .None for an initial unreviewed digest. After independent review,
+/// replay these exact inputs with the separately trusted review record.
+pub fn review_abba(plan: AbbaPlan, runs: [AbbaRun], review: Option<AbbaReview>)
+    -> AbbaReport fails { floki_core.FlokiError } {
+    let audit = AbbaAudit.new(plan)?
+    if runs.len != 4 * plan.blocks { fail .Invalid { field: "abba.run_count" } }
+    for run in runs { audit.push(run)? }
+    AbbaAudit.finish(move audit, review)?
+}
