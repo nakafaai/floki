@@ -31,6 +31,8 @@ Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-g
 | Vulkan GPU | [Library](../pkg/gpu/vulkan/floki_vk_rt.c), [exports](../pkg/gpu/vulkan/floki_vk_rt.h), [records](../pkg/gpu/vulkan/floki_vk_abi.h), [loader](../pkg/gpu/vulkan/vk_device.h), [geometry](../pkg/gpu/vulkan/vk_geometry.h) | Loader resolution, feature checks, acceleration structures and queue ownership. Compare hit, miss, depth, IDs, barriers, memory bounds and cleanup. |
 | Vulkan tools | [Blood build program](../scripts/compile_slang.blood), [shader](../pkg/gpu/vulkan/floki_npr.slang), [hardware harness](../pkg/gpu/vulkan/vk_rt_selftest.c) | Compile the actual kernel and compare the emitted buffer layouts, driver bridge and independent readback. Validate each backend separately. |
 
+The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SHA-256 digests. The source inventory checks each exact path and Git blob as documentation. Changes require new render evidence and a review of the corresponding pin.
+
 ## Native v1 entry points
 
 These are the exported boundaries used by the [Blood service](../pkg/gpu/driver.blood) and the [optional Vulkan library](../pkg/gpu/vulkan/floki_vk_rt.h). The table covers the host contract, including diagnostic exports. OS and vendor calls inside each adapter are reviewed with that adapter.
