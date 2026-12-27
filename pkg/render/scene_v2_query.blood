@@ -1,0 +1,160 @@
+namespace floki_render
+
+/// Backend-independent nearest-hit comparison using the common query rows.
+/// Every nonempty draw owns one frame. It has one identity transform because
+/// the vertices are already in world space. This is a nearest-surface probe.
+pub struct SceneQueriesV2 {
+    priv frames: Vec<floki_gpu.vk_probe.QueryFrame>
+    priv slots: Vec<Vec<u32>>
+    priv offsets: Vec<floki_math.Vec2>
+    priv references: Vec<Vec<floki_gpu.vk_probe.QueryHit>>
+    priv expected: Vec<floki_gpu.vk_probe.QueryHit>
+}
+
+pub fn SceneQueriesV2.frames(plan: SceneQueriesV2) -> [floki_gpu.vk_probe.QueryFrame] { plan.frames.view_of() }
+
+/// Fractional film locations in the original pixel order. Only near-edge
+/// pixels need an explicit half-open sample.
+pub fn SceneQueriesV2.offsets(plan: SceneQueriesV2) -> [floki_math.Vec2] { plan.offsets.view_of() }
+
+priv fn scene_triplet(p: floki_math.Vec3) -> [f32; 3] { [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()] }
+
+priv fn scene_probe_ray(ray: SceneRayV2) -> floki_gpu.vk_probe.QueryRay fails { floki_core.FlokiError } {
+    let near = ray.near_m.to_f32()
+    let far = ray.far_m.to_f32()
+    if near < floki_gpu.QUERY_NEAR || far <= near {
+        fail .Unsupported { feature: "scene_v2.query_interval" }
+    }
+    floki_gpu.vk_probe.QueryRay {
+        origin: scene_triplet(ray.ray.origin), direction: scene_triplet(ray.ray.direction),
+        near, far, mask: ray.mask,
+    }
+}
+
+/// Keep global slots in the comparison record. The local primitive index
+/// in a QueryHit counts only covered triangles from the corresponding draw.
+priv fn scene_expected_hit(scene: SceneV2, sample: SceneSampleV2) -> floki_gpu.vk_probe.QueryHit {
+    let .Some(hit) = sample.nearest else { return floki_gpu.vk_probe.QueryHit {} }
+    let draw = scene.facets[hit.slot.to_u64() - 1].draw
+    floki_gpu.vk_probe.QueryHit {
+        hit: true, instance: (draw + 1).to_u32(), primitive: hit.slot,
+        u: hit.barycentric.y.to_f32(), v: hit.barycentric.z.to_f32(), distance: hit.distance_m.to_f32(),
+    }
+}
+
+/// The probe kernel forces opacity. Remove actual cutouts before forming
+/// each BLAS, but retain covered glass for the nearest ID. Keep masks live.
+pub fn SceneV2.queries(scene: SceneV2, v: SceneViewV2, pixels: [[u32; 2]]) -> SceneQueriesV2
+    fails { floki_core.FlokiError, floki_gpu.vk_probe.QueryError } {
+    let n = pixels.len
+    if n == 0 || n > 65536 || scene.draws.len() > 256 || scene.draws.len() * n > 262144 ||
+        scene.facets.len() * n > 16777216 { fail floki_core.FlokiError.OutOfRange }
+    let rays = Vec.with_capacity<floki_gpu.vk_probe.QueryRay>(n)
+    let expected = Vec.with_capacity<floki_gpu.vk_probe.QueryHit>(n)
+    let offsets = Vec.with_capacity<floki_math.Vec2>(n)
+    for pixel in pixels {
+        let ray = v.ray(pixel[0], pixel[1])?
+        let offset = scene_query_offset(scene, v, ray)?
+        offsets.push(offset)
+        if offset.x == 0.5 && offset.y == 0.5 { rays.push(scene_probe_ray(ray)?) }
+        else { rays.push(scene_probe_ray(scene_film_ray(v, pixel[0], pixel[1], offset)?)?) }
+        expected.push(scene_expected_hit(scene, scene.trace(ray)))
+    }
+    let frames = Vec.new<floki_gpu.vk_probe.QueryFrame>()
+    let slots = Vec.new<Vec<u32>>()
+    let references = Vec.new<Vec<floki_gpu.vk_probe.QueryHit>>()
+    for i in 0..scene.draws.len() {
+        let draw: view SceneDraw = scene.draws[i]
+        let indices = Vec.new<u32>()
+        let vertices = Vec.new<[f32; 3]>()
+        // Position-only edits may refit. Changing a primitive or its
+        // coverage can change connectivity even when counts are equal.
+        let topology = Vec.new<u8>()
+        scene_write_id(mut topology, draw.id)
+        scene_write_id(mut topology, draw.source)
+        for j in draw.first..(draw.first + draw.count) {
+            let facet: view SceneFacet = scene.facets[j]
+            if !scene_covered(scene.materials[facet.material]) { continue }
+            scene_write_id(mut topology, facet.id)
+            scene_write_id(mut topology, facet.face)
+            indices.push((j + 1).to_u32())
+            for corner in facet.vertices { vertices.push(scene_triplet(corner.position)) }
+        }
+        if indices.is_empty() { continue }
+        let instance = floki_gpu.vk_probe.QueryInstance { id: (i + 1).to_u32(), mask: draw.mask }
+        let frame = floki_gpu.vk_probe.QueryFrame {
+            vertices, instances: [instance], rays: rays.clone(), topology: std.hash.xxh64(topology, 2),
+        }
+        references.push(floki_gpu.vk_probe.query_reference(frame)?)
+        frames.push(frame)
+        slots.push(indices)
+    }
+    if frames.is_empty() { fail floki_core.FlokiError.Unsupported { feature: "scene_v2.empty_probe" } }
+    let plan = SceneQueriesV2 { frames, slots, offsets, references, expected }
+    if !scene_query_nearest(plan, plan.references.view_of())? {
+        fail floki_core.FlokiError.Unsupported { feature: "scene_v2.query_precision" }
+    }
+    plan
+}
+
+/// Emit one ray per native pixel in row-major order. Require the independent
+/// raster and centre-ray paths to agree on the same exposure and identities.
+pub fn SceneV2.query_tile(scene: SceneV2, tile: SceneTileV2) -> SceneQueriesV2
+    fails { floki_core.FlokiError, floki_gpu.vk_probe.QueryError } {
+    if scene.time() != tile.time() { fail floki_core.FlokiError.Invalid { field: "scene_v2.query_time" } }
+    let win = tile.window()
+    let pixels = Vec.with_capacity<[u32; 2]>(tile.samples().len())
+    for y in 0..win.height.to_u64() {
+        for x in 0..win.width.to_u64() { pixels.push([win.x + x.to_u32(), win.y + y.to_u32()]) }
+    }
+    let plan = scene.queries(tile.camera(), pixels.view_of())?
+    for i in 0..pixels.len() {
+        let sample: view SceneSampleV2 = tile.samples()[i]
+        if sample.nearest is .Some(hit) && scene.identify(hit.slot)? != hit.id {
+            fail floki_core.FlokiError.Invalid { field: "scene_v2.query_identity.$i" }
+        }
+        if !plan.expected[i].matches(scene_expected_hit(scene, sample)) {
+            fail floki_core.FlokiError.Invalid { field: "scene_v2.query_raster.$i" }
+        }
+    }
+    plan
+}
+
+pub fn SceneQueriesV2.slot(plan: SceneQueriesV2, frame: u64, primitive: u32) -> u32 fails { floki_core.FlokiError } {
+    if frame >= plan.slots.len() || primitive.to_u64() >= plan.slots[frame].len() { fail .OutOfRange }
+    plan.slots[frame][primitive.to_u64()]
+}
+
+priv fn scene_query_nearest(plan: SceneQueriesV2, observed: [Vec<floki_gpu.vk_probe.QueryHit>])
+    -> bool fails { floki_core.FlokiError } {
+    let best = Vec.filled<floki_gpu.vk_probe.QueryHit>(plan.expected.len(), floki_gpu.vk_probe.QueryHit {})
+    for i in 0..observed.len {
+        for j in 0..best.len() {
+            let h = observed[i][j]
+            if !h.hit { continue }
+            let ray = plan.frames[i].rays[j]
+            if !(h.distance >= ray.near && h.distance <= ray.far) {
+                fail floki_core.FlokiError.Invalid { field: "scene_v2.query_range.$i.$j" }
+            }
+            h.primitive = plan.slot(i, h.primitive)?
+            if !best[j].hit || h.distance < best[j].distance ||
+                (h.distance == best[j].distance && h.primitive < best[j].primitive) {
+                best[j] = h
+            }
+        }
+    }
+    floki_gpu.vk_probe.query_matches(plan.expected.view_of(), best.view_of())
+}
+
+/// Check every draw, including occluded measurements. Only actual readback
+/// enters the nearest-hit reduction. Identity errors are never repaired.
+pub fn SceneQueriesV2.verify(plan: SceneQueriesV2, observed: [Vec<floki_gpu.vk_probe.QueryHit>])
+    fails { floki_core.FlokiError } {
+    if observed.len != plan.frames.len() { fail .Invalid { field: "scene_v2.query_count" } }
+    for i in 0..observed.len {
+        if !floki_gpu.vk_probe.query_matches(plan.references[i].view_of(), observed[i].view_of()) {
+            fail .Invalid { field: "scene_v2.query_draw.$i" }
+        }
+    }
+    if !scene_query_nearest(plan, observed)? { fail .Invalid { field: "scene_v2.query_nearest" } }
+}
