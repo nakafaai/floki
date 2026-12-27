@@ -8,7 +8,7 @@ The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and
 
 Garments, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood). The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast. Explicit fabric and accessory colors select named chromatic controls.
 
-Run `blood test pkg/rig` from the workspace root to check the rig with the bundled scene.
+Run `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.25 and the locked dependencies to check the rig with the bundled scene.
 
 ## Import a tagged viseme pose
 
@@ -25,4 +25,32 @@ The scene ABI and mouth dictionary are separate versions. ABI 1 scenes still use
 
 Use the [current dictionary](viseme_ipa.blood) for the full phone list. `VisemeMigration` keeps every original weight and confidence value. Its `frame()` method checks the mapping again and normalizes after combining contributions. `Rig.sample_migrated` checks the speaker ID and evaluates the pose at the requested time. Existing scenes are never guessed to be legacy data.
 
-Run `blood test pkg/rig/viseme_schema_tests.blood` for all 18 IDs, the 26 Indonesian letter names, explicit vowel distinctions and invalid imports.
+Run `blood --frozen test pkg/rig/viseme_schema_tests.blood` for all 18 IDs, the 26 Indonesian letter names, explicit vowel distinctions and invalid imports.
+
+## Sample speech and facial actions
+
+Prepare one [SpeechClip](speech_track.blood) per speaker and one [FacsClip](facs_track.blood) per actor. Keep the original annotations. The prepared tracks support seeking in any order. Sample both from the same absolute part time across camera cuts.
+
+```blood
+let speech = clip.prepare()?
+let actions = face.prepare()?
+let actor = actions.at(base, time)?
+let rig = floki_rig.Rig {}
+let pose = rig.speak_track(actor, time, speech)?
+let detail = floki_rig.face_detail(actor, pose)?
+let parts = floki_rig.primitives(actor, pose)?
+```
+
+Each phone spans `[start_sample, end_sample)` on the [48 kHz dialogue clock](../audio/README.md). Provide IPA and, if known, a consistent dictionary ID. Use `sil` or leave a gap for silence. Use `SpeechClip.estimate` with `.CharacterEstimate` for Indonesian character timings. Only tag actual phone alignments with `.PhonemeAlignment`. Confidence describes the annotation and leaves the lip motion unchanged.
+
+A solver tick spans 200 samples. The [speaker camera](../cinema/README.md) can switch at sample 49,649. The next eligible pose is tick 249 at sample 49,800. A voiced interval must include at least one tick. For `phones[2].off_grid`, adjust the third interval to include a tick. For `phones[2].start_sample`, check the previous end for overlap.
+
+Use `facsSchema` 1 and absolute 240 Hz ticks for actions. Order onset, peak, release and exclusive end, with peak before end. Overlapping copies take the strongest value. Supply the original actor to each `at` call and keep the returned actor with the pose. The two sides of the face carry detail beyond the packed channels.
+
+## Transfer motion and plant contacts
+
+1. Bind [Retargeter.biped](retarget.blood) once using both actors in the same rest posture. For explicit joint pairs use `Retargeter.bind` in parent-first order. Supply unit quaternions and local twist limits in radians. Use `transfer` for joints alone or `pose` with a body performance and the target face at the same tick.
+2. Apply optional [BreathCycle.apply](performance.blood) before [solve_contacts](contacts.blood). Capture each heel or palm with `ContactTarget.capture` at planting and reuse that world target in metres. Budget pelvis movement with `max_root_shift`. Inspect each `reach` and `error_m`, including for unreachable goals. The optional `support_error_m` measures horizontal balance.
+3. Use `aim_eyes` after the solve for a world point ahead of the head. Eye rotation is limited to 30 degrees of yaw and 20 degrees of pitch. Prepare [SkinBinding.bind](skinning.blood) once with rigid bind frames and weighted vertices. Pass the final joints in bind order to `deform`. Share the resulting pose and geometry between views.
+
+The [motion tests](retarget_tests.blood), [contact tests](contacts_tests.blood) and [skin tests](skinning_tests.blood) exercise two body sizes and invalid bindings. The [speech tests](speech_track_tests.blood) cover all 200 sample offsets. These APIs consume supplied timing and geometry. They do not infer phonemes from PCM or add fields to ABI 1 scenes.
