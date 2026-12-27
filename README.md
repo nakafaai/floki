@@ -80,7 +80,7 @@ blood --frozen --read-only-store lint
 blood --frozen --read-only-store test
 ```
 
-Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) verifies the archive checksum, compiler version and store vintage. On toolchain changes it previews the bundled migrations from the base revision. It reads `blood lint --json` using `schema_version` 1 and the `findings` array.
+Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The [Linux workflow](.github/workflows/ci.yml) verifies the archive checksum, compiler version and store vintage. On toolchain changes it previews bundled migrations from the base revision. For a patch with no rewrite rules it verifies the empty API diff. Separate passes scan the source tree for obsolete namespace syntax and missing visibility markers. It reads `blood lint --json` using `schema_version` 1 and the `findings` array.
 
 Full Windows and macOS suites also select device tests. Run them on compatible hardware. Use `blood --frozen test pkg/core` for a focused CPU check.
 
