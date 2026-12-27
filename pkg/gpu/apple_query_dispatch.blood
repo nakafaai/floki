@@ -1,0 +1,118 @@
+namespace floki_gpu.apple_probe
+
+@derive(Copy)
+priv struct QueryBindings {
+    pipeline: Object
+    bottom: Object
+    top: Object
+    rays: Object
+    output: Object
+}
+
+priv fn encode_query(command: Object, bindings: QueryBindings, plan: floki_gpu.vk_probe.QueryDispatch)
+    needs { Runtime, Metal, RayMetal } fails { ProbeError } {
+    selectors(command, [c"computeCommandEncoder"])?
+    let .Some(encoder) = RayMetal.compute_encoder(command) else { fail ProbeError.Missing { at: .Dispatch } }
+    selectors(encoder, [c"endEncoding"])?
+    defer Metal.end(encoder)
+    selectors(encoder, [
+        c"setComputePipelineState:", c"setBuffer:offset:atIndex:", c"setAccelerationStructure:atBufferIndex:",
+        c"useResource:usage:", c"dispatchThreadgroups:threadsPerThreadgroup:",
+    ])?
+    RayMetal.bind_pipeline(encoder, bindings.pipeline)
+    RayMetal.bind_scene(encoder, bindings.top, 0)
+    // The top level refers to the bottom level indirectly.
+    RayMetal.use_resource(encoder, bindings.bottom, QUERY_READ)
+    RayMetal.bind_buffer(encoder, bindings.rays, 0, 1)
+    RayMetal.bind_buffer(encoder, bindings.output, 0, 2)
+    let groups = Size { width: plan.groups.to_u64(), height: 1, depth: 1 }
+    let edge = floki_gpu.SHADER_GROUP_EDGE
+    let threads = Size { width: edge, height: edge, depth: 1 }
+    RayMetal.dispatch(encoder, move groups, move threads)
+}
+
+priv fn upload_query(frame: floki_gpu.vk_probe.QueryFrame, plan: floki_gpu.vk_probe.QueryDispatch,
+    spans: [Mapping; 4]) needs { std.Unsafe } fails { ProbeError } {
+    let packets = plan.packets(frame) catch { error => fail .Batch { error } }
+    check_mappings(spans, frame_bytes(plan))?
+    let vertices = std.ffi.MutPtr.from_raw<[f32; 3]>(spans[0].base)
+    let instances = std.ffi.MutPtr.from_raw<[u32; 17]>(spans[1].base)
+    let rays = std.ffi.MutPtr.from_raw<[u32; 12]>(spans[2].base)
+    let output = std.ffi.MutPtr.from_raw<u32>(spans[3].base)
+    for i in 0..plan.vertices { vertices.write_at(i, frame.vertices[i]) }
+    for i in 0..plan.instances { instances.write_at(i, metal_instance(frame.instances[i])) }
+    for i in 0..plan.rays { rays.write_at(i, packets[i]) }
+    for i in 0..(spans[3].bytes / 4) { output.write_at(i, CANARY) }
+}
+
+priv fn read_query(frame: floki_gpu.vk_probe.QueryFrame, plan: floki_gpu.vk_probe.QueryDispatch,
+    span: Mapping) -> Vec<floki_gpu.vk_probe.QueryHit> needs { std.Unsafe } fails { ProbeError } {
+    if span.bytes != frame_bytes(plan).output || !valid_span(span.base, span.bytes, 4) {
+        fail .Invalid { at: .Output }
+    }
+    let source = std.ffi.Ptr.from_raw<[u32; 8]>(span.base)
+    let guard = source.read_at(plan.rays)
+    query_guard(guard)?
+    let rows = Vec.with_capacity<[u32; 8]>(plan.rays)
+    for i in 0..plan.rays { rows.push(source.read_at(i)) }
+    plan.verify(frame, rows.view_of()) catch { error => fail .Batch { error } }
+}
+
+priv fn dispatch_query(host: QueryDevice, mut cost: Reservation, bindings: QueryBindings,
+    plan: floki_gpu.vk_probe.QueryDispatch, generation: u64, cancel: bool)
+    needs { Runtime, Metal, RayMetal, std.Unsafe } fails { ProbeError } {
+    let command = query_command(host, cancel)?
+    defer Runtime.release(command)
+    encode_query(command, bindings, plan)?
+    finish_query(host, mut cost, command, generation, cancel)?
+}
+
+// A frame owns its pool and builds both levels from the current input. No
+// references to borrowed descriptors survive into the following frame.
+priv fn query_frame(host: QueryDevice, pipeline: Object, frame: floki_gpu.vk_probe.QueryFrame,
+    plan: floki_gpu.vk_probe.QueryDispatch, last: bool, mut report: QueryReport)
+    needs { Runtime, Metal, RayMetal, std.Unsafe } fails { ProbeError } {
+    let .Some(pool) = Runtime.push() else { fail ProbeError.Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let baseline = memory_sample(host).current
+    let cost = Reservation { baseline, peak: baseline }
+    let bytes = frame_bytes(plan)
+    let vertices = query_buffer(host, mut cost, bytes.vertices, SHARED, .Vertices)?
+    defer Runtime.release(vertices.object)
+    let instances = query_buffer(host, mut cost, bytes.instances, SHARED, .Instances)?
+    defer Runtime.release(instances.object)
+    let rays = query_buffer(host, mut cost, bytes.rays, SHARED, .Rays)?
+    defer Runtime.release(rays.object)
+    let output = query_buffer(host, mut cost, bytes.output, SHARED, .Output)?
+    defer Runtime.release(output.object)
+    let spans = [
+        mapped(vertices, bytes.vertices)?, mapped(instances, bytes.instances)?,
+        mapped(rays, bytes.rays)?, mapped(output, bytes.output)?,
+    ]
+    upload_query(frame, plan, spans)?
+    let generation = plan.index.to_u64() * 4 + 1
+    let bottom_input = bottom_descriptor(vertices.object, plan)?
+    let bottom = build_structure(host, mut cost, bottom_input, .BottomLevel, generation)?
+    defer Runtime.release(bottom.object)
+    let top_input = top_descriptor(instances.object, bottom.object, plan)?
+    let top = build_structure(host, mut cost, top_input, .TopLevel, generation + 1)?
+    defer Runtime.release(top.object)
+    let bindings = QueryBindings {
+        pipeline, bottom: bottom.object, top: top.object, rays: rays.object, output: output.object,
+    }
+    dispatch_query(host, mut cost, bindings, plan, generation + 2, false)?
+    let hits = read_query(frame, plan, spans[3])?
+    if last {
+        // Reuse the now retired output, but never read its cancelled contents.
+        dispatch_query(host, mut cost, bindings, plan, generation + 3, true)?
+        report.cancellation_signal = Metal.signaled(host.gate)
+        if report.cancellation_signal != 1 { fail ProbeError.Invalid { at: .Cancellation } }
+    }
+    let final_sample = memory_sample(host)
+    sample_usage(mut cost, final_sample, .Completion)?
+    report.frames.push(FrameReport {
+        index: plan.index, groups: plan.groups, bottom: bottom.sizes, top: top.sizes,
+        baseline_bytes: baseline, peak_bytes: cost.peak, final_bytes: final_sample.current,
+    })
+    report.hits.push(hits)
+}

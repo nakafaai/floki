@@ -48,7 +48,7 @@ Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with syntheti
 
 ## Check inline ray queries
 
-The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md) and [DXR](../../docs/dxr-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a disposable Windows x64 process.
+The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
 
 ## Inspect hardware support on Windows
 
@@ -59,3 +59,7 @@ The [Vulkan loader diagnostic](../../docs/vulkan-probe.md) tests device selectio
 [Paired NVENC encoding](../../docs/nvenc.md) accepts two independent RGBA8 views or same-adapter shared NV12 textures. Select H.264 or HEVC for each stream. The default request is disabled. The guide covers the CPU tests, packet metadata, fence ownership and remaining device checks.
 
 The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 device and two concurrent encoder sessions to inspect capabilities. It does not encode frames. Each probe owns its loader references and releases them on ordinary failure. See the respective guides for exceptional cleanup and the exact native symbols.
+
+## Inspect hardware support on Apple silicon
+
+Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a separate H.264 sample encode. The [CLI](../cli/README.md#inspect-an-apple-device) can then check the ray calibration on that same registry ID. CPU callback tests and offline shader inspection open no device.

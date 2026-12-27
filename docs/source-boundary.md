@@ -17,6 +17,12 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
 
+### Apple host calls
+
+The [Apple diagnostic](apple-probe.md) and [Metal queries](metal-query.md) use typed Objective-C messages, Core Foundation ownership, dispatch groups and VideoToolbox callbacks. The [manifest](../pkg/gpu/package.blood) names each selector, class and external symbol. The official `objc` package offers general object lifetimes, blocks and main-queue helpers. These services need typed Metal sends, selectors checked against the selected device, aggregate returns and C callbacks. Command completion uses a retained command and a dispatch group. The implementation uses no Objective-C blocks or runtime class registration.
+
+Check the emitted arm64 signatures, SDK linkage and real device behavior separately. An offline source receipt does not authorize removal of the existing renderer.
+
 ## Licenses and native sources
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. A release must retain applicable upstream notices. The [NVENC ABI header](../pkg/gpu/win/floki_nvenc_abi.h) carries a separate copyright and permission notice.
