@@ -124,7 +124,7 @@ The [reader](provenance_files.blood) expects an immutable directory. It rejects 
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 
-The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests or licenses. The dependency lock pins the official `abi`, `timeline`, `color` and `image` packages. Review the content and update the policy whenever an authorized grant changes.
+The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests or licenses. The dependency lock pins the official `abi`, `timeline` and `color` packages. Review the content and update the policy whenever an authorized grant changes.
 
 ## Validate the dependency graph
 
