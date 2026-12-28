@@ -126,6 +126,8 @@ Twelve native and shader files remain at the [device boundary](docs/source-bound
 
 See the [contributor guide](AGENTS.md) for package boundaries and device checks. Build the CLI as shown above. Blood 0.0.25 uses `--frozen` to require locked, cached dependencies. `blood --frozen check` still synchronizes the store with the checkout. Use `--read-only-store` for subsequent commands on the accepted snapshot. Repeat the check after any source edit.
 
+CI repeats the [offline package preflight](docs/candidate.md) against the committed listing. Its software bill of materials covers the staged files, workspace packages, device adapters and locked dependencies. The twelve remaining native files keep internal acceptance on hold.
+
 The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. CI prints the modules in each cycle before invoking the validator. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
 
 ```sh

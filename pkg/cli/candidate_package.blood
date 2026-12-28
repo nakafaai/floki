@@ -1,0 +1,230 @@
+namespace floki_cli
+
+// The stage is a closed directory. Git supplies only identities, never
+// filesystem operands. Read all bytes through the provenance reader.
+priv fn candidate_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs }
+    fails { floki_core.FlokiError } {
+    pack_read(path, limit) catch { _ => fail .Invalid { field: "candidate.file" } }
+}
+
+priv fn candidate_text(path: str, limit: u64) -> str needs { std.sys.Fs }
+    fails { floki_core.FlokiError } {
+    let bytes = candidate_bytes(path, limit)?
+    bytes.to_str() catch { _ => fail .Invalid { field: "candidate.utf8" } }
+}
+
+priv fn candidate_directory(root: str, files: [str], dirs: [str]) needs { std.sys.Fs }
+    fails { floki_core.FlokiError } {
+    let folder = pack_directory(root) catch { _ => fail .Invalid { field: "package.directory" } }
+    if !folder { fail .Invalid { field: "package.directory" } }
+    let entries = std.sys.Fs.list_lossless(root) catch { _ => fail .Invalid { field: "package.list" } }
+    if !entries.invalid.is_empty() || entries.entries.len() > files.len + dirs.len {
+        fail .Invalid { field: "package.inventory" }
+    }
+    let expected_files = Set.new<str>()
+    let expected_dirs = Set.new<str>()
+    for file in files { let _ = expected_files.insert(file.clone()) }
+    for dir in dirs { let _ = expected_dirs.insert(dir.clone()) }
+    for entry in entries.entries {
+        if entry.hidden || !((entry.kind == .File && expected_files.remove(entry.name)) ||
+            (entry.kind == .Dir && expected_dirs.remove(entry.name))) {
+            fail .Invalid { field: "package.entry" }
+        }
+    }
+    // Report only an expected, fixed name. Never echo a supplied path.
+    for file in files {
+        if expected_files.contains(file) { fail .Invalid { field: "package.missing.$file" } }
+    }
+    for dir in dirs {
+        if expected_dirs.contains(dir) { fail .Invalid { field: "package.missing.$dir" } }
+    }
+}
+
+// Git identity is for matching an already audited listing. Package review
+// and every portable file identity use SHA-256 independently.
+priv fn candidate_blob(data: [u8]) -> str {
+    let hash = std.crypto.Sha1.new()
+    hash.update("blob ${data.len()}\0")
+    hash.update(data)
+    std.enc.hex_str(hash.finish())
+}
+
+@derive(std.Json)
+priv struct CandidateFile {
+    pub path: str
+    pub bytes: u64
+    pub sha256: str
+}
+
+@derive(std.Json)
+priv struct CandidateDependency {
+    pub name: str
+    pub url: str
+    pub version: str
+    pub git_ref: str
+    pub commit: str
+    pub hash: str
+    pub path: str
+}
+
+// The complete lock has already matched its grant. Copy each *actual*
+// LockedDep into the inventory, using the workspace manifest tokenizer.
+priv fn candidate_value(tokens: [DagToken], open: u64, key: str) -> str fails { DagError } {
+    let .Some(at) = dag_field(tokens, open, key)? else { fail .Syntax { input: "package.lock" } }
+    dag_string(tokens, at)?
+}
+
+priv fn candidate_dependencies(lock: str) -> Vec<CandidateDependency> fails { DagError } {
+    let items = dag_tokens(lock, "Lock")?
+    let tokens = items.view_of()
+    let .Some(deps) = dag_field(tokens, 1, "deps")? else { fail .Syntax { input: "package.lock" } }
+    let result = Vec.new<CandidateDependency>()
+    let pos = deps + 1
+    while pos < tokens[deps].next - 1 {
+        let open = pos + 1
+        if tokens[pos].text != "LockedDep" || tokens[open].text != "{" {
+            fail .Syntax { input: "package.lock" }
+        }
+        result.push(CandidateDependency {
+            name: candidate_value(tokens, open, "name")?, url: candidate_value(tokens, open, "url")?,
+            version: candidate_value(tokens, open, "version")?, git_ref: candidate_value(tokens, open, "ref")?,
+            commit: candidate_value(tokens, open, "commit")?, hash: candidate_value(tokens, open, "hash")?,
+            path: candidate_value(tokens, open, "path")?,
+        })
+        pos = tokens[open].next
+    }
+    if result.len() != 3 { fail .Syntax { input: "package.lock" } }
+    result
+}
+
+@derive(std.Json)
+priv struct CandidateMember {
+    pub name: str
+    pub manifest_blob: str
+    pub guide_blob: str
+}
+
+// Require the public guide and at least one implementation for every
+// workspace member. A listing of only the reviewed exceptions is incomplete.
+priv fn candidate_members(tree: str) -> Vec<CandidateMember> fails { floki_core.FlokiError } {
+    let guides = Map.new<str, str>()
+    let code = Set.new<str>()
+    for row in tree.lines() {
+        let pair = row.split("\t")
+        let path = pair[1]
+        if !path.starts_with("pkg/") { continue }
+        let parts = path.split("/")
+        if parts.len() == 3 && parts[2] == "README.md" {
+            guides.insert(parts[1].clone(), pair[0].split(" ")[2].clone())
+        }
+        if path.ends_with(".blood") && !path.ends_with("/package.blood") && !path.ends_with("_tests.blood") {
+            let _ = code.insert(parts[1].clone())
+        }
+    }
+    let members = Vec.new<CandidateMember>()
+    for grant in dag_grants() {
+        let name = grant.name
+        let .Some(blob) = grant_blob("pkg/$name/package.blood") else { fail .Invalid { field: "package.manifest" } }
+        let .Some(guide) = guides.lookup(name) else { fail .Invalid { field: "package.guide.$name" } }
+        if !code.contains(name) { fail .Invalid { field: "package.source.$name" } }
+        members.push(CandidateMember { name: name.clone(), manifest_blob: blob, guide_blob: guide })
+    }
+    members
+}
+
+// Reject obvious text and renamed data. The audit separately binds and
+// compares the rebuilt executable with the reviewed build receipt.
+priv fn candidate_executable(data: [u8]) -> bool {
+    if data.len() < 4096 { return false }
+    if data[0] == 'M' && data[1] == 'Z' {
+        let reader = std.bytes.Reader.new(data[60..64])
+        let offset = reader.u32_le() ?? 0
+        let i = offset.to_u64()
+        // PE32+ for x86-64, marked executable with the DLL bit clear.
+        return i >= 64 && i + 26 <= data.len() && data[i] == 'P' && data[i + 1] == 'E' &&
+            data[i + 2] == 0 && data[i + 3] == 0 && data[i + 4] == 0x64 && data[i + 5] == 0x86 &&
+            (data[i + 22] & 2) != 0 && (data[i + 23] & 0x20) == 0 &&
+            data[i + 24] == 0x0b && data[i + 25] == 2
+    }
+    if data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' {
+        // Little-endian ELF64, executable or PIE, with program headers.
+        return data[4] == 2 && data[5] == 1 && data[6] == 1 && (data[16] == 2 || data[16] == 3) &&
+            data[17] == 0 && (data[18] == 62 || data[18] == 183) && data[19] == 0 &&
+            data[52] == 64 && data[54] == 56 && (data[56] != 0 || data[57] != 0)
+    }
+    // Thin arm64 Mach-O with MH_EXECUTE.
+    data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe &&
+        data[4] == 12 && data[5] == 0 && data[6] == 0 && data[7] == 1 &&
+        data[12] == 2 && data[13] == 0 && data[14] == 0 && data[15] == 0
+}
+
+@derive(std.Json)
+priv struct CandidatePackage {
+    pub files: Vec<CandidateFile> = []
+    pub members: Vec<CandidateMember>
+    pub adapters: Vec<ParitySource>
+    pub dependencies: Vec<CandidateDependency> = []
+    pub license: str = "MIT OR Apache-2.0"
+    pub binary_sha256: str
+    pub lock_sha256: str = ""
+    pub ledger_sha256: str
+    pub verified_assets: u64
+}
+
+priv fn candidate_package(root: str, tree: str, parity: ParityPlan, ledger_pin: str) -> CandidatePackage
+    needs { std.sys.Fs } fails { floki_core.FlokiError } {
+    candidate_directory(root, ["floki", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "package.lock"],
+        ["docs", "examples"])?
+    candidate_directory(std.path.join(root, "docs"), ["benchmark.md", "provenance.md", "source-boundary.md"], [])?
+    let assets = std.path.join(root, "examples")
+    let rights = audit_provenance(assets, .Some(ledger_pin.clone()))
+    if !rights.passed {
+        let code = if rights.issues.is_empty() { "invalid" } else { rights.issues[0].code.clone() }
+        fail .Invalid { field: "package.provenance.$code" }
+    }
+    if rights.verified != 3 { fail .Invalid { field: "package.assets" } }
+    let binary = candidate_bytes(std.path.join(root, "floki"), 134217728)?
+    if !candidate_executable(binary.view_of()) { fail .Invalid { field: "package.executable" } }
+    let binary_sha256 = origin_digest(binary.view_of())
+    let package = CandidatePackage {
+        members: candidate_members(tree)?, adapters: parity.sources.clone(),
+        binary_sha256: binary_sha256.clone(), ledger_sha256: ledger_pin.clone(), verified_assets: rights.verified,
+    }
+    package.files.push(CandidateFile { path: "floki", bytes: binary.len(), sha256: binary_sha256 })
+    let decision: str = ""
+    let approved = Map.new<str, str>()
+    for path in [
+        "LICENSE-APACHE", "LICENSE-MIT", "README.md", "package.lock",
+        "docs/benchmark.md", "docs/provenance.md", "docs/source-boundary.md",
+        "examples/provenance.json", "examples/neutral/block-study.json", "examples/neutral/gray-steps.json",
+        "examples/room.json",
+    ] {
+        let text = candidate_text(std.path.join(root, path), 1048576) catch {
+            _ => fail .Invalid { field: "package.read.$path" },
+        }
+        let blob = candidate_blob(text)
+        if text.trim().is_empty() || !tree.contains("100644 blob $blob\t$path\n") {
+            fail .Invalid { field: "package.source.$path" }
+        }
+        let sha256 = origin_digest(text)
+        if path == "package.lock" {
+            package.lock_sha256 = sha256.clone()
+            package.dependencies = candidate_dependencies(text) catch { _ => fail .Invalid { field: "package.lock" } }
+        }
+        if path == "docs/provenance.md" { decision = sha256.clone() }
+        if path == "examples/provenance.json" {
+            if sha256 != ledger_pin { fail .Invalid { field: "package.ledger" } }
+            let ledger = std.json.decode<OriginLedger>(text) catch { _ => fail .Invalid { field: "package.ledger" } }
+            for asset in ledger.assets {
+                if example_recipe(asset.path).is_none() || asset.evidence_sha256 != .Some(decision.clone()) {
+                    fail .Invalid { field: "package.rights" }
+                }
+                approved.insert("examples/${asset.path}", asset.sha256.clone())
+            }
+        } else if path.starts_with("examples/") && approved.lookup(path) != .Some(sha256.clone()) {
+            fail .Invalid { field: "package.asset_changed" }
+        }
+        package.files.push(CandidateFile { path: path.clone(), bytes: text.len(), sha256 })
+    }
+    package
+}
