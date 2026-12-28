@@ -1,0 +1,254 @@
+namespace floki_cli
+
+// The same canonical release is read by the packer, installer and player.
+// Keep private Steam identity, builder configuration and saves out of it.
+priv const STEAM_INDEX: str = "floki-release.json"
+priv const STEAM_LIBRARY: str = "steam_api64.dll"
+priv const STEAM_MAX_INDEX: u64 = 1048576
+priv const STEAM_MAX_BUNDLE: u64 = 33554432
+priv const STEAM_MAX_SAVE: u64 = 16777216
+
+pub enum SteamError {
+    Invalid { field: str },
+    Missing { resource: str },
+    Blocked { reason: str },
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SteamFile {
+    pub name: str
+    pub bytes: u64
+    pub sha256: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SteamRelease {
+    pub format: u64
+    pub revision: str
+    pub entry: str
+    pub save_version: u64
+    pub files: Vec<SteamFile>
+}
+
+/// Keep the trusted pin with its directory when selecting several releases.
+pub struct SteamPackage {
+    pub root: str
+    pub pin: str
+}
+
+priv fn steam_validate_release(r: SteamRelease) -> () fails { SteamError } {
+    if r.format != 1 || !valid_reference(r.revision, 40) || (r.save_version != 1 && r.save_version != 2) {
+        fail .Invalid { field: "release.version" }
+    }
+    if !portable_leaf(r.entry) || !r.entry.ends_with(".exe") || r.entry.starts_with("steam") {
+        fail .Invalid { field: "release.entry" }
+    }
+    if r.files.len() < 3 || r.files.len() > 4096 { fail .Invalid { field: "release.count" } }
+    let entry = false
+    let bundle = false
+    let notices = false
+    for i in 0..r.files.len() {
+        let file = r.files[i]
+        if !portable_leaf(file.name) || i > 0 && file.name <= r.files[i - 1].name {
+            fail .Invalid { field: "release.file_name_or_order" }
+        }
+        if !valid_reference(file.sha256, 64) || file.bytes == 0 || file.bytes > 536870912 {
+            fail .Invalid { field: "release.file_pin" }
+        }
+        if file.name == r.entry { entry = true }
+        else if file.name == "notices.txt" { notices = true }
+        else if file.name.ends_with(".pack.gz") { bundle = true }
+        else if !file.name.ends_with(".dll") ||
+            file.name.starts_with("steam") && file.name != STEAM_LIBRARY {
+            fail .Invalid { field: "release.file_type" }
+        }
+    }
+    if !entry || !bundle || !notices { fail .Missing { resource: "entry, cooked bundle or notices" } }
+}
+
+priv fn steam_library(r: SteamRelease) -> Option<SteamFile> {
+    for f in r.files {
+        if f.name == STEAM_LIBRARY { return .Some(f.clone()) }
+    }
+    .None
+}
+
+// Share the provenance reader's no-follow open and file identity checks.
+// Translate its errors without exposing private paths in CLI diagnostics.
+priv fn steam_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs }
+    fails { SteamError, std.sys.IoError } {
+    pack_read(path, limit) catch {
+        OriginError.Invalid { code } => fail .Invalid { field: code.clone() },
+        _ => ?,
+    }
+}
+
+priv fn steam_text(path: str) -> str needs { std.sys.Fs } fails { SteamError, std.sys.IoError } {
+    let bytes = steam_bytes(path, STEAM_MAX_INDEX)?
+    bytes.to_str() catch { _ => fail .Invalid { field: "utf8" } }
+}
+
+priv fn steam_read_release(path: str) -> SteamRelease needs { std.sys.Fs } fails { SteamError, std.sys.IoError } {
+    let raw = steam_text(path)?
+    let r = std.json.decode<SteamRelease>(raw) catch {
+        _ => fail .Invalid { field: "release.json" }
+    }
+    steam_validate_release(r)?
+    r
+}
+
+priv fn steam_word(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+}
+
+priv fn steam_dword(bytes: [u8], at: u64) -> u64 {
+    steam_word(bytes, at) + 65536 * steam_word(bytes, at + 2)
+}
+
+// Reject a renamed script, a truncated table or the wrong Windows target.
+// The loader and an actual cold launch are still separate acceptance gates.
+priv fn steam_image(bytes: [u8], dll: bool) -> bool {
+    if bytes.len < 64 || bytes[0] != 'M' || bytes[1] != 'Z' { return false }
+    let pe = steam_dword(bytes, 60)
+    if pe < 64 || pe + 24 > bytes.len || steam_dword(bytes, pe) != 0x4550 ||
+        steam_word(bytes, pe + 4) != 0x8664 { return false }
+    let sections = steam_word(bytes, pe + 6)
+    let header = steam_word(bytes, pe + 20)
+    let flags = steam_word(bytes, pe + 22)
+    let table = pe + 24 + header
+    if sections < 1 || sections > 96 || header < 112 || table + sections * 40 > bytes.len ||
+        steam_word(bytes, pe + 24) != 0x20b || (flags & 2) == 0 ||
+        ((flags & 0x2000) != 0) != dll { return false }
+    let start = steam_dword(bytes, pe + 40)
+    let executable = false
+    for i in 0..sections {
+        let base = table + 40 * i
+        let address = steam_dword(bytes, base + 12)
+        let size = steam_dword(bytes, base + 16)
+        let offset = steam_dword(bytes, base + 20)
+        if size > 0 && (offset < table + sections * 40 || offset + size > bytes.len) { return false }
+        if start > 0 && start >= address && start < address + size &&
+            (steam_dword(bytes, base + 36) & 0x20000000) != 0 { executable = true }
+    }
+    executable || dll && start == 0
+}
+
+priv fn steam_verify_file(path: str, file: SteamFile) -> () needs { std.sys.Fs }
+    fails { SteamError, std.sys.IoError } {
+    let data = steam_bytes(path, file.bytes)?
+    if data.len() != file.bytes || origin_digest(data.view_of()) != file.sha256 {
+        fail .Invalid { field: "content.sha256" }
+    }
+    if file.name.ends_with(".pack.gz") {
+        let decoded = std.compress.gzip.decompress(data.view_of(), STEAM_MAX_BUNDLE) catch {
+            _ => fail .Invalid { field: "content.gzip" }
+        }
+        if decoded.is_empty() { fail .Invalid { field: "content.empty_bundle" } }
+    } else if file.name == "notices.txt" {
+        let notice = data.to_str() catch { _ => fail .Invalid { field: "content.notices" } }
+        if notice.trim().is_empty() || notice.contains("\0") { fail .Invalid { field: "content.notices" } }
+    } else if !steam_image(data.view_of(), file.name.ends_with(".dll")) {
+        fail .Invalid { field: "content.win64" }
+    }
+}
+
+priv fn steam_inventory(root: str, release: SteamRelease, indexed: bool) -> () needs { std.sys.Fs }
+    fails { SteamError, std.sys.IoError } {
+    if !pack_directory(root)? { fail .Invalid { field: "content.directory" } }
+    let listing = std.sys.Fs.list_lossless(root)?
+    let names = Set.new<str>()
+    for file in release.files { let _ = names.insert(file.name.clone()) }
+    if indexed { let _ = names.insert(STEAM_INDEX.clone()) }
+    if !listing.invalid.is_empty() || listing.entries.len() != names.len() {
+        fail .Invalid { field: "content.inventory" }
+    }
+    for item in listing.entries {
+        if item.kind != .File || item.hidden || !names.contains(item.name) {
+            fail .Invalid { field: "content.unexpected_file" }
+        }
+    }
+    for file in release.files {
+        steam_verify_file(std.path.join(root, file.name), file)?
+    }
+}
+
+priv fn steam_decode_index(raw: str, pin: str) -> SteamRelease fails { SteamError } {
+    if origin_digest(raw) != pin { fail .Invalid { field: "release.pin" } }
+    let release = std.json.decode<SteamRelease>(raw) catch { _ => fail .Invalid { field: "release.json" } }
+    steam_validate_release(release)?
+    if std.json.encode(release) != raw { fail .Invalid { field: "release.canonical" } }
+    release
+}
+
+/// Require a trusted out-of-band pin. Replacing both a file and its index
+/// cannot turn a changed directory into the requested installation.
+pub fn steam_verify_install(root: str, pin: str) -> SteamRelease needs { std.sys.Fs }
+    fails { SteamError, std.sys.IoError } {
+    if !valid_reference(pin, 64) { fail .Invalid { field: "release.pin" } }
+    if !pack_directory(root)? { fail .Invalid { field: "content.directory" } }
+    let index = std.path.join(root, STEAM_INDEX)
+    let release = steam_decode_index(steam_text(index)?, pin)?
+    steam_inventory(root, release, true)?
+    release
+}
+
+priv fn steam_new_dir(path: str) -> () needs { std.sys.Fs } fails { SteamError, std.sys.IoError } {
+    if path.trim().is_empty() || std.sys.Fs.exists(path)? { fail .Blocked { reason: "destination must be new" } }
+    std.sys.Fs.create_dir_mode(path, 448)?
+}
+
+// Keep staging and evidence outside the immutable inputs, including when a
+// parent is reached through an alias. An existing destination is never reused.
+priv fn steam_separate(input: str, target: str) -> () needs { std.sys.Fs } fails { SteamError, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let base = std.path.normalize_in(flavor, std.sys.Fs.resolve(input)?)
+    let current = std.path.normalize_in(flavor, std.sys.Fs.resolve(target)?)
+    loop {
+        if std.text.eq_ignore_ascii_case(current, base) {
+            fail .Blocked { reason: "destination overlaps input" }
+        }
+        let parent = std.path.parent_in(flavor, current) catch { NotFound {} => return }
+        if parent.len() >= current.len() { return }
+        current = move parent
+    }
+}
+
+priv fn steam_copy(source: str, target: str, file: SteamFile) -> () needs { std.sys.Fs }
+    fails { SteamError, std.sys.IoError } {
+    let size = std.sys.Fs.copy_file_with(source, std.path.join(target, file.name),
+        std.sys.CopyOptions { overwrite: .FailIfExists })?
+    if size != file.bytes { fail .Invalid { field: "copy.length" } }
+}
+
+// A failed staging directory is never reused. Publish the completion marker
+// last, after verifying the copy, without overwriting an existing release.
+priv fn steam_stage(source: str, target: str, release: SteamRelease, runtime: Option<str>) -> str
+    needs { std.sys.Fs } fails { SteamError, std.sys.IoError } {
+    steam_validate_release(release)?
+    steam_new_dir(target)?
+    for file in release.files {
+        let path = if file.name == STEAM_LIBRARY {
+            let .Some(lib) = runtime else { fail .Blocked { reason: "Steam runtime requires private authorization" } }
+            lib.clone()
+        } else { std.path.join(source, file.name) }
+        steam_copy(path, target, file)?
+    }
+    steam_inventory(target, release, false)?
+    let index = std.json.encode(release)
+    std.sys.Fs.write_atomic(std.path.join(target, STEAM_INDEX), index)?
+    let pin = origin_digest(index)
+    let _ = steam_verify_install(target, pin)?
+    pin
+}
+
+/// Build an offline Windows player from reviewed inputs only.
+pub fn steam_pack(plan: str, source: str, target: str) -> str needs { std.sys.Fs }
+    fails { SteamError, std.sys.IoError } {
+    let release = steam_read_release(plan)?
+    if steam_library(release).is_some() { fail .Blocked { reason: "offline package contains Steam runtime" } }
+    steam_inventory(source, release, false)?
+    steam_separate(source, target)?
+    steam_stage(source, target, release, .None)?
+}
