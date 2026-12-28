@@ -10,6 +10,7 @@ The codecs in `floki_interop` work on byte slices and append complete files to a
 | Read or write an ABI 1 text layer after OpenUSD serialization | `StageCodec.decode`, `StageCodec.encode` | `StageDocument` with the original manifest and optional stage clock |
 | Read or write a scalar OpenVDB archive | `VdbCodec.decode`, `VdbCodec.encode` | `VolumeArchive` or a seekable format 225 file |
 | Publish named fields with a relative USD reference | `VdbCodec.encode_stage` | `VolumeFiles` containing both the USDA and the VDB bytes |
+| [Migrate a file or stage package](asset-migration.md) | `migrate_asset`, `migrate_stage` | Reopened bytes, content digests, losses, resolved dependencies and an optional GLB position cache |
 
 ## GLB 2.0
 
