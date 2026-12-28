@@ -199,13 +199,13 @@ These Windows diagnostics produce no frames. Check for exit 0 and a matching dev
 
 ## Expose Rainlight on Windows
 
-Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` runs entirely on the CPU. `render` requires an explicit hardware request.
+Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` reads the [fifteen pinned recordings](../../docs/rainlight-credits.md) on the CPU and writes three stems, a stereo master and a receipt. `render` requires an explicit hardware request.
 
 ```text
 floki shader-plan film dxil
 floki shader-audit film dxil SHADER_DIR
 floki rainlight render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX
-floki rainlight sound NEW_DIRECTORY
+floki rainlight sound RECORDINGS NEW_DIRECTORY
 ```
 
 ## Encode a Windows test pair

@@ -2,7 +2,7 @@
 
 A small brass lamp stands in a shallow pool. Rain reaches the water first. One satellite drop clears the lip, lands on the wick and briefly cools the plume. The camera follows that event through a continuous change of speed.
 
-This is a Windows DXR study with a standalone stereo mix. The scene uses the existing Blood packages. It does not import images, footage, recorded sound or a pre-rendered backdrop.
+Floki renders the picture on Windows DXR from procedural geometry, materials and volumes. The stereo edit draws on [field recordings and acoustic instruments](rainlight-credits.md).
 
 ## Build the camera program
 
@@ -25,7 +25,6 @@ Run from the compiled shader directory on an authorized Windows x64 DXR device. 
 floki device-probe dxgi --enable-hardware 0
 floki rainlight render . preview 91 480 4 --enable-hardware 0
 floki rainlight render . close-pass 101 1920 32 --enable-hardware 0
-floki rainlight sound stereo
 ```
 
 | Argument | Contract |
@@ -33,11 +32,23 @@ floki rainlight sound stereo
 | Frame | Zero-based index from 0 through 239 at 30 frames per second |
 | Width | 480, 960, 1280 or 1920 pixels, always 16:9 |
 | Samples | Power of two from 1 through 128 per pixel, including temporal sampling |
-| Output | A new directory containing `frame.png` or `mix.wav` and a final `receipt.json` |
+| Output | A new directory containing `frame.png` and a final `receipt.json` |
 
 An incomplete directory is never a success. The image receipt records the RGBA SHA-256 after a PNG round trip, adapter identity, shader digests, exposure clocks, triangle and voxel counts, completed submissions and committed buffer peak. The peak covers Floki's explicit GPU buffer budget. Driver and host allocations are separate.
 
 A frame spans 1,600 stereo pairs at 48 kHz. The [edit clock](../pkg/cinema/rainlight.blood) slows the visible action near the splash. The shutter contracts from 144 to 72 degrees during the splash without changing the exposure midpoint. One, two or four temporal strata sample this clock. The [Foley pass](../pkg/audio/wet_wick.blood) uses the inverse clock to place impacts and the wick transient on a single 384,000-pair timeline. The receipt contains measurements of the floating point programme before the 24-bit WAV quantizer.
+
+## Mix the recordings
+
+Prepare the fifteen files in [the recording list](rainlight-credits.md) under `recordings`. Keep the destination separate and absent. The command needs no graphics device or network access.
+
+```text
+floki rainlight sound recordings stereo
+```
+
+The CLI checks every file against the pinned byte count and SHA-256 before writing output. It replays the four shutter strata of the 128-sample cut for each frame. The summed power of the exposed braid and pilot drives the candle and acoustic swell. Keep the 240 values in `frame_watts` with the picture receipts.
+
+The new directory contains three synchronized 24-bit premaster stems (`ambience.wav`, `foley.wav`, `score.wav`), a limited `mix.wav` and `receipt.json`. The stems precede final gain and peak control. Use the master for delivery. Verify each WAV digest, measure the codec decode against the -14 LUFS target and check true peaks and clipping. Use only this new audio stream when replacing a previous cut.
 
 ## What to inspect
 
