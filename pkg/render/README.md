@@ -8,6 +8,10 @@ Choose the rendering path by the question you need to answer.
 
 The [scene builder](scene_builder.blood) evaluates sine and cosine once per branch angle and reuses the pair for the branch base, reach and side direction. The [reference rasterizer](raster_ref.blood) uses the same standard operation for contact and shadow samples.
 
+## Build a scene for hardware exposure
+
+[Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average shutter samples in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
+
 ## Material calibration
 
 Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.
