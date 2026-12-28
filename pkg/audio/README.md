@@ -2,9 +2,15 @@
 
 Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
 
+## Mix recordings against a picture edit
+
+Use [mix_recording](recordings.blood) to add a cut to a stereo bus. In `RecordedCut`, `at` is the destination pair, `from_sample` is the source pair, and `frames` is the number of pairs. `level` is a linear multiplier before stereo balance. Pan from -1 on the left through 0 at the centre to 1 on the right. Optional attack and release lengths use the [cue window](automation.blood) and count pairs. The cut must fit completely on both sides. A bad input sample rejects the entire cut before the bus changes. Keep floating headroom until the assembled mix is mastered.
+
 ## Render water and wick Foley
 
-Pass the edited sample index, radius, speed and lateral position of each contact to [wet_wick_track](wet_wick.blood). The output is one stereo programme. It includes the impact, returning spray, decaying air pockets, reflections from the bank and the wick transient. The tails stop at the edit boundary. The first and last samples fade to zero. Measure the decoded delivery separately from this floating point source.
+Pass the [recordings](../../docs/rainlight-credits.md), thirteen edited contacts, wet sample and 240 shutter-averaged power values to [wet_wick_track](wet_wick.blood). It returns stereo ambience, Foley and score stems plus the limited eight-second master and its BS.1770-4 report. [The cut list](wick_edits.blood) uses 48 kHz stereo pairs throughout. The first and last pairs fade to zero. Measure the final codec decode independently.
+
+Use recorded location sound, Foley and acoustic music for demonstration films. Keep a credit record and a digest for every input and stem. Generated diagnostics and oscillator tests belong in isolated verification runs.
 
 ## Match dialogue to a display cut
 
