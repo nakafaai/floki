@@ -2,7 +2,26 @@
 
 [`floki_gpu.encode_windows`](../pkg/gpu/dx_encode_windows.blood) takes one [request and pixel source](../pkg/gpu/dx_encode.blood) and returns two elementary streams in camera order. Both sessions share a selected Windows x64 NVIDIA adapter and a frame clock. Each has its own extent, codec, four input slots, four output buffers and completion fence. The [existing renderer](../pkg/gpu/driver.blood) and the [capability probe](windows-probe.md) remain separate entry points.
 
-The default request returns `Disabled` before any DLL lookup. Run the enabled entry only in an isolated process with permission to use that device. The native CPU tests exercise injected calls. Live device operation and decoding through the last picture still require a hardware run.
+The default request returns `Disabled` before any DLL lookup. Run the enabled entry only in an isolated process with permission to use that device. The native CPU tests exercise injected calls. Use the [CLI diagnostic](../pkg/cli/README.md#encode-a-windows-test-pair) to check a real device.
+
+## Check a movie pair
+
+Use the [Windows probe](windows-probe.md) to choose the DXGI adapter. Run the [CLI](../README.md#get-started) in a new process and use a new directory. This example selects adapter zero.
+
+```powershell
+.\floki.exe device-encode nvenc pair --enable-hardware 0
+```
+
+The [diagnostic](../pkg/cli/device_encode.blood) feeds two moving patterns through separate four-slot rings. It passes both drained streams to the [MOV writer](mux.md), rereads the files and verifies every byte before printing the receipt. Keep the two SHA-256 values in stream order. Compare them with the stored files, then use an independent software decoder through the end of each track.
+
+| Stream | File | Picture | Counter |
+| --- | --- | --- | --- |
+| 0 | `wide.mov` | 640 × 360 H.264, red field | The white bar starts at column 0 and moves eight pixels per picture. |
+| 1 | `portrait.mov` | 360 × 640 HEVC, blue field | Both views encode the picture index in twenty cells along the bottom, low bit on the left. |
+
+- Expect twelve progressive pictures in display order at 30 fps. Both tracks use limited-range BT.709. Check each decoded picture for interlacing even if the stream summary omits field order. The first and seventh pictures are keyframes. Seek to 0.2 seconds and compare the last six decoded pictures against the sequential decode.
+- Each 48 kHz float stereo track contains 19,200 pairs. For zero-based picture `i` and stream `s`, the first left sample is `(1 + i + 12 * s) / 128` and the last right sample is its negative. Every other sample in the 1,600-pair block is zero. Compare both channels before any playback or resampling.
+- Check the reported encoder adapter, ordered offsets, fence values 1 through 12 and EOS for each view. These diagnostic patterns exercise the upload path. They do not measure throughput, shared texture import or the appearance of a rendered scene.
 
 ## Call the encoder
 

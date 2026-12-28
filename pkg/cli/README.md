@@ -187,6 +187,12 @@ The [CLI manifest](package.blood) declares an empty list of native symbols. Bloo
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
+## Encode a Windows test pair
+
+Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
+
+Invalid arguments return 2 before device selection. A hardware, write or verification failure returns 1. Treat any partial directory as diagnostic data. Keep it separate from a fresh retry. Exit 0 still requires independent decoding before judging the result.
+
 ## Inspect an Apple device
 
 On an authorized arm64 Mac, run each check in a dedicated process on its main thread.
