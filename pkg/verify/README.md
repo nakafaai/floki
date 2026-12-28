@@ -6,6 +6,10 @@ Use [preflight](preflight.blood) to inspect a scene before producing media. The 
 
 Use [After Rain](../../docs/after-rain.md#check-the-take-and-a-later-delivery) to check solver drift, missing presentation intervals and differences from the continuous stereo reference.
 
+## Check the edit clock
+
+Run `blood --frozen --read-only-store test pkg/verify/clock_properties_tests.blood` after the workspace check. The [clock properties](clock_properties_tests.blood) use the upstream `verify` test dependency. They compare 30000/1001 fps against exact 48 kHz sample boundaries, join adjacent partitions at fractional rates and recover sample offsets from Rainlight's speed ramps. Each test has a fixed seed and 512 trials.
+
 ## Bind a job to its output
 
 1. At production time, call [capture_frame](identity.blood) on the render request and its top-down RGBA8 readback. Call `capture_mix` on the complete interleaved 48 kHz mono or stereo program. Keep the approved identity digests with the job, outside the delivery directory.

@@ -12,6 +12,8 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 [Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
 
+[Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
+
 ## Material calibration
 
 Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.
