@@ -6,7 +6,7 @@ Use this ten-second take for CPU simulation, optical sampling and offline checks
 
 ## Run the numeric check
 
-Build [the CLI](../README.md#quickstart) and run `./floki rain-audit`. It bakes the Reed take once, checks contact and conservation through the final tick, measures the light on the chin from both cameras at frame 225 and compares a continuous stereo mix to all 300 separately requested audio blocks.
+Build [the CLI](../README.md#get-started) and run `./floki rain-audit`. It bakes the Reed take once, checks contact and conservation through the final tick, measures the light on the chin from both cameras at frame 225 and compares a continuous stereo mix to all 300 separately requested audio blocks.
 
 The [report](../pkg/cli/rain_report.blood) includes the two receiver coordinates, the cap emission and the direct, indirect and volume differences in linear AP1. The source meter uses BS.1770-4 and checks a true peak ceiling of -1 dBTP. The audio digest covers little-endian interleaved float32 samples. Keep it with the scene seed for a later comparison. The check produces no movie and makes no measurement of a codec or display.
 
