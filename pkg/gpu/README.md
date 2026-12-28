@@ -52,6 +52,10 @@ Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with syntheti
 
 The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
 
+## Expose a linear film strip on Windows
+
+A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.

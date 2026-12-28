@@ -2,13 +2,14 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) fixes the Git revision and content digest of three packages from this release. Each uses `source: .Blood` with an empty host capability grant.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) fixes the Git revision and content digest of four packages from this release. Each uses `source: .Blood` with an empty host capability grant.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
 | `abi` | [Core](../pkg/core/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. |
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
+| `verify` | [Verification tests](../pkg/verify/package.blood) | Generate and shrink clock inputs and compare them with independent arithmetic. Only the test target depends on this package. |
 
 ### Why some operations stay local
 

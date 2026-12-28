@@ -1,0 +1,109 @@
+namespace floki_gpu
+
+priv fn film_row(v: [f32; 3], w: f32) -> [u32; 4] {
+    [std.f32.to_bits(v[0]), std.f32.to_bits(v[1]), std.f32.to_bits(v[2]), std.f32.to_bits(w)]
+}
+
+// The three blocks of this upload are vertex positions for the BLAS, a
+// 64-byte identity instance, and the shader's structured uint4 records.
+priv fn film_pack(base: u64, layout: DxQueryLayout, s: FilmScene, strip: FilmStrip, blas: u64)
+    needs { std.Unsafe } {
+    let count = s.triangles.len()
+    let positions = std.ffi.MutPtr.from_raw<[f32; 3]>(base)
+    let instance = std.ffi.MutPtr.from_raw<DxQueryInstance>(base + layout.instances)
+    instance.write(DxQueryInstance {
+        transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        id_mask: 0xff000000, blas,
+    })
+    let rows = std.ffi.MutPtr.from_raw<[u32; 4]>(base + layout.rays)
+    let medium = FILM_HEADER + count * FILM_FACE_ROWS
+    rows.write_at(0, [strip.width, strip.height, strip.first_row, strip.width * strip.rows])
+    rows.write_at(1, [strip.sample_start, strip.samples, strip.seed, count.to_u32()])
+    rows.write_at(2, film_row(s.lens.eye, s.lens.half_tan))
+    rows.write_at(3, film_row(s.lens.forward, s.lens.focus))
+    rows.write_at(4, film_row(s.lens.right, s.lens.aperture))
+    rows.write_at(5, film_row(s.lens.up, 0.0))
+    rows.write_at(6, film_row(s.light_position, s.light_radius))
+    rows.write_at(7, film_row(s.intensity, 0.0))
+    rows.write_at(8, film_row(s.sky, 0.0))
+    rows.write_at(9, film_row(s.horizon, 0.0))
+    rows.write_at(10, film_row(s.sun_direction, 0.0))
+    rows.write_at(11, film_row(s.sun_color, 0.0))
+    rows.write_at(12, film_row(s.medium.origin, s.medium.cell))
+    let grid = s.medium.extent
+    rows.write_at(13, [grid[0], grid[1], grid[2], medium.to_u32()])
+    for i in 0..count {
+        let face: view FilmTriangle = s.triangles[i]
+        let offset = FILM_HEADER + i * FILM_FACE_ROWS
+        rows.write_at(offset, [
+            film_surface_id(face.surface), std.f32.to_bits(face.ior), std.f32.to_bits(face.texture_scale), 0,
+        ])
+        for j in 0..3 {
+            let v = face.vertices[j]
+            positions.write_at(i * 3 + j, v.position)
+            rows.write_at(offset + 1 + j, film_row(v.normal, v.roughness))
+            rows.write_at(offset + 4 + j, film_row(v.color, 0.0))
+        }
+    }
+    let gas = std.ffi.MutPtr.from_raw<[f32; 4]>(base + layout.rays + medium * 16)
+    for i in 0..s.medium.voxels.len() { gas.write_at(i, s.medium.voxels[i]) }
+}
+
+priv fn film_upload(
+    buffer: DxQueryBuffer, layout: DxQueryLayout, s: FilmScene, strip: FilmStrip, blas: u64,
+) needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if buffer.bytes != layout.upload { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut data))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    if data == 0 || data % 8 != 0 || data > std.u64.MAX - layout.upload { fail .InvalidAddress { step: .MapUpload } }
+    film_pack(data, layout, s, strip, blas)
+    written.end = layout.upload
+}
+
+priv fn film_decode(row: [u32; 4], pixel: u64) -> floki_core.LinearRgb fails { DxQueryFault } {
+    // A black sample must still carry the absolute index plus one. Readback
+    // initially contains zeroes, which cannot satisfy any valid pixel tag.
+    if row[3] != dx_query_tag(pixel) { fail .InvalidHit { ray: pixel } }
+    let rgb: [f32; 3] = [std.f32.from_bits(row[0]), std.f32.from_bits(row[1]), std.f32.from_bits(row[2])]
+    if !film_triple(rgb, 0.0, 100000000.0) { fail .InvalidHit { ray: pixel } }
+    floki_core.LinearRgb { r: rgb[0], g: rgb[1], b: rgb[2] }
+}
+
+priv fn film_moments(row: [u32; 4], pixel: u64) -> FilmMoments fails { DxQueryFault } {
+    if row[3] != (dx_query_tag(pixel) ^ 0xffffffff) { fail .InvalidHit { ray: pixel } }
+    let m = FilmMoments {
+        luminance: std.f32.from_bits(row[0]), second: std.f32.from_bits(row[1]),
+        radius: std.f32.from_bits(row[2]),
+    }
+    if !film_range(m.luminance, 0.0, 100000000.0) || !film_range(m.second, 0.0, 1.0e16) ||
+        !film_range(m.radius, 0.0, 96.001) || m.luminance * m.luminance > m.second * 1.0001 + 1e-8 {
+        fail .InvalidHit { ray: pixel }
+    }
+    m
+}
+
+priv fn film_readback(buffer: DxQueryBuffer, strip: FilmStrip) -> (Vec<floki_core.LinearRgb>, Vec<FilmMoments>)
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let count = strip.pixel_count()?
+    if buffer.bytes != count * 32 { fail .InvalidSize { step: .Readback, bytes: buffer.bytes } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    let range = DxQueryRange { end: buffer.bytes }
+    dx_query_hr(.MapReadback, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, range, mut data))?
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, DxQueryRange {})
+    if data == 0 || data % 4 != 0 || data > std.u64.MAX - buffer.bytes { fail .InvalidAddress { step: .MapReadback } }
+    let rows = std.ffi.Ptr.from_raw<[u32; 4]>(data)
+    let samples = Vec.with_capacity<floki_core.LinearRgb>(count)
+    let moments = Vec.with_capacity<FilmMoments>(count)
+    let base = strip.width.to_u64() * strip.first_row.to_u64()
+    for i in 0..count {
+        samples.push(film_decode(rows.read_at(i), base + i)?)
+        moments.push(film_moments(rows.read_at(count + i), base + i)?)
+    }
+    (move samples, move moments)
+}

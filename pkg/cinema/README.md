@@ -4,6 +4,10 @@
 
 Bake a single [After Rain](../../docs/after-rain.md) take to share contact, simulation and sound boundaries across the two lenses. Each shutter sample uses the solver state at the corresponding tick.
 
+## Retime a physical contact
+
+The [Rainlight edit](rainlight.blood) maps eight seconds of screen time into a continuous physical clock. `rainlight_exposure` samples the falling drops, airborne bead and wet flame at one exposure time. `rainlight_cue` inverts the clock for a 48 kHz track. Changing the shutter must leave the time of the audio contact untouched.
+
 ## Choose a camera
 
 - [`camera_pair_for_shot`](cinema.blood) uses the ABI 1 shot, a nominal 24 mm vertical gate and the existing editorial reframe. It returns a `CameraPair` for the renderer.

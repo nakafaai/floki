@@ -197,6 +197,17 @@ The [CLI manifest](package.blood) declares an empty list of native symbols. Bloo
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
+## Expose Rainlight on Windows
+
+Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` runs entirely on the CPU. `render` requires an explicit hardware request.
+
+```text
+floki shader-plan film dxil
+floki shader-audit film dxil SHADER_DIR
+floki rainlight render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX
+floki rainlight sound NEW_DIRECTORY
+```
+
 ## Encode a Windows test pair
 
 Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
@@ -246,7 +257,7 @@ Follow the [offline package guide](../../docs/candidate.md) to stage the executa
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 
-The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The dependency lock pins the official `abi`, `timeline` and `color` packages. Review the content and update the policy whenever an authorized grant changes.
+The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The source audit also pins [the naming policy](../../blood-lint.json). The dependency lock pins `abi`, `timeline`, `color` and the test dependency `verify`. The SBOM reports the `test_only` flag for each dependency. Review the content and update the policy whenever an authorized grant changes.
 
 The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Objective-C selectors used by the [paired encoder](../../docs/videotoolbox.md). Review the [native declarations](../gpu/apple_encode_abi.blood) alongside the manifest. A matching pin establishes source identity. It leaves SDK linkage and hardware encoding untested.
 

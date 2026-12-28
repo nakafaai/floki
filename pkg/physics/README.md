@@ -12,6 +12,10 @@ Call `preflight_directives(world)` on a validated manifest before processing a j
 
 Run `blood test pkg/physics/world_directive_tests.blood` for preflight, cut boundaries, target scope and unchanged checkpoints after rejection.
 
+## Simulate a drop and a wet wick
+
+The [capillary solver](capillary.blood) propagates a localized impact across a finite water depth. Pass metres and seconds to `DropImpact.waves` and sample its profile by radial distance. `SplashBead.downward` returns the later crossing of a horizontal plane. Use that time and the arriving mass to drive the [wick source](wick.blood). Check the energy budget across unburned fuel, heat, vaporization, radiation and cooling.
+
 ## Release welded bodies at 240 Hz
 
 Use the [release solver](release.blood) alongside the room solver when the caller can supply rigid bodies, welds and measured loads. A manifest fracture declaration alone does not provide these bindings. Keep the two solvers on the same tick and store their checkpoints separately.

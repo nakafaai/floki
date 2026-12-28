@@ -1,0 +1,153 @@
+namespace floki_render
+
+// Three-band approximation to soot radiance, relative to 620 nm at 1850 K.
+priv fn lamp_band(nm: f64, kelvin: f64) -> f64 {
+    let c2: f64 = 14387768.77
+    let ratio = 620.0 / nm
+    let peak = std.f64.exp(c2 / (620.0 * 1850.0)) - 1.0
+    let thermal = std.f64.exp(c2 / (nm * std.f64.max(450.0, kelvin))) - 1.0
+    std.f64.pow(ratio, 5.0) * peak / thermal
+}
+
+priv fn lamp_ease(value: f64) -> f64 {
+    let x = std.f64.clamp(value, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv struct LampKernel {
+    centre: floki_math.Vec3
+    radius: f64
+    span: f64
+    spacing: f64
+    phase: f64
+    tilt_x: f64
+    tilt_z: f64
+    core: f64
+    thermal: floki_math.Vec3
+    blue: f64
+    smoke: f64
+    extinction: f64
+}
+
+// Resolve the thermal spectrum before spatial reconstruction. A cold,
+// displaced parcel must not extinguish a neighbouring hot parcel just
+// because their centres happen to pass through the same horizontal plane.
+priv fn lamp_kernel(p: floki_physics.WickParcel, time: f64, pilot: bool, wet_age: f64) -> LampKernel {
+    let h = p.position.y
+    let phase = 108.0 * h - time * 22.0 + (if pilot { 0.87 } else { 0.0 })
+    let eddy = std.f64.sin(phase * 2.27) * 0.44 + std.f64.sin(phase * 0.85 + time * 7.07) * 0.56
+    let nominal = 0.046 + 0.0053 * std.f64.sin(27.4 * time) + 0.0026 * std.f64.sin(43.2 * time + 1.13)
+    let height = nominal * (if pilot { 0.57 } else { 1.0 })
+    let taper = lamp_ease((height - h) / (0.94 * height))
+    let feed = std.f64.sqrt(p.fuel_kg / (1.68e-6 * floki_physics.DT))
+    // The dry gas loses the hot material below it as water reaches the
+    // exposed braid. Entrained air pinches and cools the trailing end
+    // over several parcel intervals. The pilot has an independent feed.
+    let boundary = lamp_ease(wet_age / 0.018) * (1.0 - lamp_ease((wet_age - 0.13) / 0.048))
+    let gap = std.f64.abs(p.age - wet_age)
+    let pinch = if pilot { 0.0 } else { boundary * (1.0 - lamp_ease(gap / 0.029)) }
+    let radius = (0.0030 + 0.0042 * lamp_ease(h / 0.013)) * (0.075 + 0.925 * taper) *
+        feed * (1.0 + 0.127 * eddy) * (1.0 - 0.68 * pinch)
+    let shift: f64 = if pilot { 0.0012 } else { -0.00037 }
+    let cx = p.position.x * (1.0 - 0.54 * pinch) + shift +
+        (0.00010 + h * 0.053) * std.f64.sin(phase * 1.74 + eddy)
+    let cz = p.position.z + (0.00009 + h * 0.027) * std.f64.cos(phase * 1.38)
+    let core = lamp_ease(1.0 - h / 0.036)
+    let soot = lamp_ease((p.temperature_k - 960.0) / 625.0) * lamp_ease((height - h) / 0.011)
+    let chem = lamp_ease((0.013 - h) / 0.012) * lamp_ease((p.temperature_k - 610.0) / 735.0)
+    let light = lamp_ease((h - 0.0014) / 0.0117) * feed * soot * (1.0 - 0.93 * pinch)
+    let thermal = floki_math.vec3(lamp_band(620.0, p.temperature_k), 0.91 * lamp_band(540.0, p.temperature_k),
+        0.78 * lamp_band(455.0, p.temperature_k))
+    let vapor = p.evaporated_j / (p.fuel_kg * floki_physics.WICK_FUEL_J_KG)
+    let smoke = (0.28 + 0.77 * (1.0 - soot) + 58.0 * vapor) * feed * lamp_ease((0.074 - h) / 0.024)
+    let span = 0.00325 + 0.0046 * lamp_ease(h / 0.025)
+    let up = std.f64.max(0.10, p.velocity.y)
+    let tilt_x = std.f64.clamp(p.velocity.x / up + 0.24 * eddy, -0.89, 0.89)
+    let tilt_z = std.f64.clamp(p.velocity.z / up + 0.15 * std.f64.cos(phase), -0.6, 0.6)
+    LampKernel {
+        centre: floki_math.vec3(cx, h, cz), radius, span, spacing: p.velocity.y * floki_physics.DT,
+        phase, tilt_x, tilt_z, core, thermal: thermal.scale(light * 1570.0), blue: 103.0 * chem * feed, smoke,
+        extinction: 18.0 * soot * (1.0 - 0.53 * p.unburned_kg / p.fuel_kg),
+    }
+}
+
+priv fn lamp_interval(axis: f64, span: f64, cell: f64, count: u64) -> (u64, u64) {
+    let lo = std.f64.floor((axis - span) / cell)
+    let hi = std.f64.ceil((axis + span) / cell)
+    (std.f64.clamp(lo, 0.0, count.to_f64()).to_u64(), std.f64.clamp(hi, 0.0, count.to_f64()).to_u64())
+}
+
+// Fade only the outer support of the grid into vacuum. Even a wisp of
+// vapour must finish before the volume box ends.
+priv fn lamp_border(i: u64, count: u64) -> f64 {
+    lamp_ease(std.num.min(i, count - i - 1).to_f64() / 4.0)
+}
+
+// Cubic falloff integrates to one over [-1, 1]. Weight each packet by
+// its length along the flow. This avoids changes in apparent brightness
+// when the raster resolution changes or two streamlines cross.
+priv fn lamp_splat(mut v: floki_gpu.FilmVolume, source: LampKernel) {
+    let cell = v.cell.to_f64()
+    let cx = source.centre.x + 33.0 * cell
+    let cy = source.centre.y + 8.0 * cell
+    let cz = source.centre.z + 33.0 * cell
+    let steam = 0.0028 + 0.086 * source.centre.y
+    let support = std.f64.max(1.81 * source.radius, steam * 2.3)
+    let width = v.extent[0].to_u64()
+    let height = v.extent[1].to_u64()
+    let (xmin, xmax) = lamp_interval(cx, support, cell, width)
+    let (zmin, zmax) = lamp_interval(cz, support, cell, v.extent[2].to_u64())
+    let (a, b) = std.f64.sin_cos(source.phase * 2.91)
+    let area = source.radius * source.radius
+    for k in zmin..zmax {
+        let z = (k.to_f64() + 0.5) * cell - cz
+        let depth_weight = lamp_border(k, v.extent[2].to_u64())
+        for i in xmin..xmax {
+            let x = (i.to_f64() + 0.5) * cell - cx
+            let d2 = x * x + z * z
+            if d2 > support * support { continue }
+            let swirl = (x * a - z * b) * 525.0
+            let shear = (x * b + z * a) * 880.0
+            let stripe = std.f64.sin(swirl + source.phase * 3.2) + 0.52 * std.f64.cos(shear - source.phase * 4.1)
+            let r = std.f64.sqrt(d2 / area) * (1.0 + 0.15 * stripe)
+            let rim = lamp_ease((1.025 - r) / 0.46)
+            let hollow = lamp_ease((r - 0.41) / 0.34)
+            let shell = rim * (1.0 - source.core * (1.0 - hollow))
+            let incandescent = shell * (1.0 + 0.43 * stripe)
+            let blue = source.blue * lamp_ease((r - 0.69) / 0.37) * lamp_ease((1.35 - r) / 0.34)
+            let haze = source.smoke * std.f64.exp(-1.5 * d2 / (steam * steam)) * (1.0 + 0.32 * stripe)
+            let rgb = source.thermal.scale(incandescent).add(floki_math.vec3(0.09, 0.34, 1.0).scale(blue))
+                .add(floki_math.vec3(0.24, 0.23, 0.20).scale(haze))
+            let extinction = haze + source.extinction * shell
+            let support_weight = depth_weight * lamp_border(i, width) * source.spacing / source.span
+            // The plane through the packet is perpendicular to the local
+            // flow. When a puff pushes it aside, its trailing edge tilts.
+            let centre = cy - x * source.tilt_x - z * source.tilt_z
+            let (ymin, ymax) = lamp_interval(centre, source.span, cell, height)
+            for j in ymin..ymax {
+                let axial = std.f64.abs((j.to_f64() + 0.5) * cell - centre) / source.span
+                let weight = lamp_ease(1.0 - axial) * support_weight * lamp_border(j, height)
+                let index = i + width * (j + k * height)
+                let old = v.voxels[index]
+                v.voxels[index] = [
+                    old[0] + (weight * rgb.x).to_f32(), old[1] + (weight * rgb.y).to_f32(),
+                    old[2] + (weight * rgb.z).to_f32(), old[3] + (weight * extinction).to_f32(),
+                ]
+            }
+        }
+    }
+}
+
+priv fn lamp_volume(exposure: floki_cinema.RainlightExposure) -> floki_gpu.FilmVolume {
+    let cell: f64 = 0.00056
+    let wick = floki_cinema.RAINLIGHT_WICK
+    let origin = wick.sub(floki_math.vec3(33.0, 8.0, 33.0).scale(cell))
+    let volume = floki_gpu.FilmVolume {
+        origin: rainlight_floats(origin), cell: cell.to_f32(), extent: [98, 158, 66],
+        voxels: Vec.filled<[f32; 4]>(98 * 158 * 66, [0.0, 0.0, 0.0, 0.0]),
+    }
+    let age = exposure.time - exposure.burner.wet_time
+    for p in exposure.flame.sections { lamp_splat(mut volume, lamp_kernel(p, exposure.time, false, age)) }
+    for p in exposure.pilot.sections { lamp_splat(mut volume, lamp_kernel(p, exposure.time, true, age)) }
+    volume
+}
