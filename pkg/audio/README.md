@@ -4,6 +4,8 @@ Use absolute frame indices per channel. Half-open spans count stereo frames once
 
 ## Mix recordings against a picture edit
 
+Use [FieldSource.decode](field.blood) with a trusted SHA-256 pin for a prepared field recording. Read exactly eight bytes per stereo pair at 48 kHz. The decoder accepts headerless interleaved little-endian float32 samples in the range from -1 to 1. It checks the complete cut before returning a `Pcm`. The host verifies the source licence and bounds each file read.
+
 Use [mix_recording](recordings.blood) to add a cut to a stereo bus. In `RecordedCut`, `at` is the destination pair, `from_sample` is the source pair, and `frames` is the number of pairs. `level` is a linear multiplier before stereo balance. Pan from -1 on the left through 0 at the centre to 1 on the right. Optional attack and release lengths use the [cue window](automation.blood) and count pairs. The cut must fit completely on both sides. A bad input sample rejects the entire cut before the bus changes. Keep floating headroom until the assembled mix is mastered.
 
 ## Render water and wick Foley
