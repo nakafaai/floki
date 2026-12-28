@@ -8,6 +8,8 @@ The writer and [decode audit](../pkg/verify/mux.blood) are pure Blood. The host 
 
 In a Blood host, call [`floki_cli.mux_windows` or `floki_cli.mux_apple`](../pkg/cli/mux_pair.blood) with the original request, the successful report and two `MovieMix` values in stream order. Move the report and both mixes into the call. For a complete take use the default origins and supply the 48 kHz stereo `Pcm`. For an edit, carry the absolute frame and sample coordinates from the timeline. Set `file_limit` on each mix for the complete file, including its tables and audio.
 
+On Windows, the [paired encoder diagnostic](nvenc.md#check-a-movie-pair) exercises this path with two test patterns, different codecs and exact stereo markers. It writes the movies and returns the digests of the verified files.
+
 The [report checks](../pkg/gpu/encode_receipt.blood) validate the selected device, profile, packet count, drain status, total byte limit and per-picture fence or generation. A Windows lock status is diagnostic. An Apple report must confirm hardware for each stream. The adapters transfer the bitstreams into two movies together. If either fails there is no pair to write. Save any diagnostic metadata before transferring ownership. These checks cover consistency within a trusted host. They cannot authenticate the creator of a report or establish the quality of a decode.
 
 ## Prepare a camera
