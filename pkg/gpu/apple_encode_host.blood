@@ -5,17 +5,32 @@ priv layer VideoPort.Live(host: VideoDevice): VideoPort needs {
 } {
     fn open(mut lane: VideoLane) fails { floki_gpu.AppleEncodeFault } {
         video_create(mut lane)?
-        video_buffer(host, mut lane)?
+        if lane.input == .Nv12Upload { video_buffer(host, mut lane)? }
     }
 
     fn acquire(lane: VideoLane, pic: Picture) -> VideoInput fails { floki_gpu.AppleEncodeFault } {
         video_acquire(lane, pic)?
     }
 
-    fn submit(lane: VideoLane, input: VideoInput, packed: [u8]) fails { floki_gpu.AppleEncodeFault } {
+    fn upload(lane: VideoLane, input: VideoInput, packed: [u8]) fails { floki_gpu.AppleEncodeFault } {
         let .Some(pool) = Runtime.push() else { fail video_error(input.pic, .Pool, 0) }
         defer Runtime.pop(pool)
         video_upload(host, lane, input, packed)?
+    }
+
+    fn render(input: VideoInput, source: floki_gpu.AppleMetalFrame) fails { floki_gpu.AppleEncodeFault } {
+        let .Some(pool) = Runtime.push() else { fail video_error(input.pic, .Pool, 0) }
+        defer Runtime.pop(pool)
+        video_render(host, input, source)?
+    }
+
+    fn share(input: VideoInput, pic: Picture) -> VideoInput {
+        VideoInput { pic, pixel: Runtime.cf_retain(input.pixel), surface_id: input.surface_id }
+    }
+
+    fn submit(lane: VideoLane, input: VideoInput) fails { floki_gpu.AppleEncodeFault } {
+        let .Some(pool) = Runtime.push() else { fail video_error(input.pic, .Pool, 0) }
+        defer Runtime.pop(pool)
         video_encode_frame(lane, input)?
     }
 
@@ -57,14 +72,50 @@ priv fn video_device_limit(r: floki_gpu.AppleEncodeRequest, reserved: u64, regis
     }
     for i in 0..2 {
         let pic = Picture { stream: i.to_u32(), frame: 0 }
-        if video_planes(pic, r.views[i].extent)?.bytes > max_buffer { fail video_error(pic, .Budget, 0) }
+        let extent = r.views[i].extent
+        let planes = video_planes(pic, extent)?
+        let bytes = if r.input == .MetalPair { video_bgra_bytes(extent) } else { planes.bytes }
+        if bytes > max_buffer { fail video_error(pic, .Budget, 0) }
     }
     std.num.min(recommended - current, r.working_limit_bytes) - reserved
 }
 
-priv fn video_device(r: floki_gpu.AppleEncodeRequest, reserved: u64)
-    -> (VideoDevice, u64, u64) needs { Runtime, Metal, RayMetal, Compression } fails { floki_gpu.AppleEncodeFault } {
+// kCVMetalTextureUsage is a texture-cache default, separate from the
+// pixel buffer attributes passed to VTCompressionSessionCreate.
+priv const VIDEO_SHADER_WRITE: u64 = 2
+
+priv fn video_cache(device: Object, kind: floki_gpu.AppleEncodeInput) -> std.ffi.Ptr<u8>
+    needs { Runtime, Video, Compression, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
     let pic = VIDEO_FIRST
+    let attributes: Option<std.ffi.Ptr<u8>> = .None
+    if kind == .MetalPair { attributes = .Some(video_dictionary(pic)?) }
+    defer { if attributes is .Some(dict) { Runtime.cf_release(dict) } }
+    if attributes is .Some(dict) {
+        video_number(pic, dict, Compression.usage_key().read(), CF_SIGNED_64, VIDEO_SHADER_WRITE)?
+    }
+    let out: Option<std.ffi.Ptr<u8>> = .None
+    let code = Compression.cache(.None, .None, device, attributes, mut out)
+    let .Some(cache) = out else { fail video_error(pic, .TextureCache, code.to_i64()) }
+    errdefer Runtime.cf_release(cache)
+    video_status(pic, .TextureCache, code)?
+    cache
+}
+
+priv struct VideoJob {
+    host: VideoDevice
+    pool: std.ffi.Ptr<u8>
+    id: u64
+    spare: u64
+}
+
+priv fn video_start(r: floki_gpu.AppleEncodeRequest, reserved: u64) -> VideoJob
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    let pic = VIDEO_FIRST
+    if std.os.host_arch_raw() != .Some(.Aarch64) { fail video_error(pic, .Unsupported, 0) }
+    if Runtime.main_thread() == 0 { fail video_error(pic, .Owner, 0) }
+    let .Some(pool) = Runtime.push() else { fail video_error(pic, .Pool, 0) }
+    errdefer Runtime.pop(pool)
+    check_video_clock() catch { _ => fail video_error(pic, .Clock, 0) }
     let .Some(device) = Metal.device() else { fail video_error(pic, .Device, 0) }
     errdefer Runtime.release(device)
     selectors(device, [
@@ -78,12 +129,19 @@ priv fn video_device(r: floki_gpu.AppleEncodeRequest, reserved: u64)
     let .Some(queue) = Metal.queue(device) else { fail video_error(pic, .Queue, 0) }
     errdefer Runtime.release(queue)
     selectors(queue, [c"commandBuffer"]) catch { _ => fail video_error(pic, .Queue, 0) }
-    let out: Option<std.ffi.Ptr<u8>> = .None
-    let code = Compression.cache(.None, .None, device, .None, mut out)
-    let .Some(cache) = out else { fail video_error(pic, .TextureCache, code.to_i64()) }
+    let cache = video_cache(device, r.input)?
     errdefer Runtime.cf_release(cache)
-    video_status(pic, .TextureCache, code)?
-    (VideoDevice { device, queue, cache }, id, spare)
+    let host = VideoDevice { device, queue, cache }
+    if r.input == .MetalPair { host.pipeline = .Some(video_pipeline(device)?) }
+    VideoJob { host, pool, id, spare }
+}
+
+priv fn video_stop(job: VideoJob) needs { Runtime } {
+    if job.host.pipeline is .Some(pipeline) { Runtime.release(pipeline) }
+    Runtime.cf_release(job.host.cache)
+    Runtime.release(job.host.queue)
+    Runtime.release(job.host.device)
+    Runtime.pop(job.pool)
 }
 
 priv fn video_preflight(request: floki_gpu.AppleEncodeRequest) -> u64 fails { floki_gpu.AppleEncodeFault } {
@@ -92,34 +150,37 @@ priv fn video_preflight(request: floki_gpu.AppleEncodeRequest) -> u64 fails { fl
     reserved
 }
 
+priv fn video_reservation(r: floki_gpu.AppleEncodeRequest, kind: floki_gpu.AppleEncodeInput)
+    -> u64 fails { floki_gpu.AppleEncodeFailure } {
+    let reserved = video_preflight(r) catch { cause => fail floki_gpu.AppleEncodeFailure { cause } }
+    if r.input != kind { fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Request, 0) } }
+    reserved
+}
+
 priv fn video_host<S: floki_gpu.AppleEncodeSource>(r: floki_gpu.AppleEncodeRequest, mut source: S)
     -> floki_gpu.AppleEncodeReport needs { Runtime, Metal, Video, RayMetal, Compression, std.Unsafe }
     fails { floki_gpu.AppleEncodeFailure } {
-    let reserved = video_preflight(r) catch { cause => fail floki_gpu.AppleEncodeFailure { cause } }
+    let reserved = video_reservation(r, .Nv12Upload)?
     if std.os.target() is .MacOs {
-        if std.os.host_arch_raw() != .Some(.Aarch64) {
-            fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) }
+        let job = video_start(r, reserved) catch { cause => fail floki_gpu.AppleEncodeFailure { cause } }
+        defer video_stop(job)
+        provide { VideoPort.Live(job.host) } {
+            video_pair(r, mut source, job.id, job.spare)?
         }
-        if Runtime.main_thread() == 0 {
-            fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Owner, 0) }
+    } else { fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) } }
+}
+
+priv fn metal_host(r: floki_gpu.AppleEncodeRequest)
+    -> floki_gpu.AppleEncodeReport needs { Runtime, Metal, Video, RayMetal, Compression, std.Unsafe, floki_gpu.AppleMetalSource }
+    fails { floki_gpu.AppleEncodeFailure } {
+    let reserved = video_reservation(r, .MetalPair)?
+    if std.os.target() is .MacOs {
+        let job = video_start(r, reserved) catch { cause => fail floki_gpu.AppleEncodeFailure { cause } }
+        defer video_stop(job)
+        provide { VideoPort.Live(job.host) } {
+            metal_pair(r, job.id, job.spare)?
         }
-        let .Some(pool) = Runtime.push() else {
-            fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Pool, 0) }
-        }
-        defer Runtime.pop(pool)
-        check_video_clock() catch {
-            _ => fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Clock, 0) }
-        }
-        let (host, id, spare) = video_device(r, reserved) catch { cause => fail floki_gpu.AppleEncodeFailure { cause } }
-        defer Runtime.release(host.device)
-        defer Runtime.release(host.queue)
-        defer Runtime.cf_release(host.cache)
-        provide { VideoPort.Live(host) } {
-            video_pair(r, mut source, id, spare)?
-        }
-    } else {
-        fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) }
-    }
+    } else { fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) } }
 }
 
 namespace floki_gpu
@@ -137,4 +198,13 @@ pub fn encode_apple<S: AppleEncodeSource>(request: AppleEncodeRequest, mut sourc
         floki_gpu.apple_probe.Video, floki_gpu.apple_probe.RayMetal, floki_gpu.apple_probe.Compression }
     fails { AppleEncodeFailure } {
     floki_gpu.apple_probe.video_host(request, mut source)?
+}
+
+/// Submit one renderer-owned GPU image to two hardware codecs. Requires
+/// MetalPair, matching views, an integer frame rate and an exact registry ID.
+pub fn encode_apple_metal(request: AppleEncodeRequest)
+    -> AppleEncodeReport needs { std.Unsafe, AppleMetalSource, floki_gpu.apple_probe.Runtime,
+        floki_gpu.apple_probe.Metal, floki_gpu.apple_probe.Video, floki_gpu.apple_probe.RayMetal,
+        floki_gpu.apple_probe.Compression } fails { AppleEncodeFailure } {
+    floki_gpu.apple_probe.metal_host(request)?
 }

@@ -1,0 +1,215 @@
+namespace floki_gpu.apple_probe
+
+priv fn video_shared_request() -> floki_gpu.AppleEncodeRequest {
+    let request = video_test_request()
+    request.input = .MetalPair
+    request.views[0].fps_num = 30
+    request.views[0].fps_den = 1
+    request.views[1] = request.views[0]
+    request
+}
+
+priv layer TestRenderer(plan: VideoTestPlan): floki_gpu.AppleMetalSource needs { std.Unsafe } {
+    fn frame(index: u32, extent: floki_core.Extent, registry_id: u64) -> Option<floki_gpu.AppleMetalFrame>
+        fails { floki_gpu.AppleEncodeFault } {
+        assert registry_id == 0x100000008 && extent == video_shared_request().views[0].extent
+        let pic = Picture { stream: 0, frame: index }
+        if video_inject(plan, pic, .Cancelled) { return .None }
+        let source = floki_gpu.AppleMetalFrame {
+            frame: index, extent, buffer: std.ffi.Ptr.from_raw<u8>(8), producer: std.ffi.Ptr.from_raw<u8>(16),
+        }
+        if video_inject(plan, pic, .Stale) { source.frame += 1 }
+        if video_inject(plan, pic, .Extent) { source.extent.height += 2 }
+        if video_inject(plan, pic, .Pixels) { source.buffer = std.ffi.Ptr.null<u8>() }
+        if video_inject(plan, pic, .Producer) { source.producer = source.buffer }
+        .Some(source)
+    }
+
+    fn cancelled(index: u32) -> bool {
+        plan.cancel_pending is .Some(frame) && frame.to_u32() == index
+    }
+}
+
+test "Metal pair admission requires one view, two simultaneous slots and an explicit device" {
+    let r = video_shared_request()
+    assert r.validate()? == 66560 + 2 * (176 + 7)
+    assert video_device_limit(r, 66926, 0x100000008, 67026, 100, 66560)? == 0
+    assert (try video_device_limit(r, 66926, 0x100000008, 67026, 100, 66559)).is_err()
+    r.working_limit_bytes = 66925
+    assert (try r.validate()) is .Err(error) && error.step == .Budget
+    for i in 0..8 {
+        let bad = video_shared_request()
+        match i {
+            0 => bad.expected_registry_id = .None,
+            1 => bad.expected_registry_id = .Some(0),
+            2 => bad.single_session = true,
+            3 => bad.views[1].extent.height += 2,
+            4 => bad.views[1].gop += 1,
+            5 => bad.views[1].frames += 1,
+            6 => bad.views[1].fps_num += 1,
+            _ => {
+                bad.views[0].fps_den = 2
+                bad.views[1] = bad.views[0]
+            },
+        }
+        let step: floki_gpu.AppleEncodeStep = if i == 7 { .Clock } else { .Request }
+        assert (try bad.validate()) == .Err(video_error(VIDEO_FIRST, step, 0))
+    }
+}
+
+test "Metal pair and CPU upload reject the other input contract before any framework call" {
+    provide { std.Unsafe } {
+        provide { Runtime, Metal, Video, RayMetal, Compression, TestRenderer(VideoTestPlan {}) } {
+            let r = video_shared_request()
+            let cpu = floki_gpu.AppleEncodePattern {}
+            let wrong = try floki_gpu.encode_apple(r, mut cpu)
+            assert wrong is .Err(error) && error.cause.step == .Request
+            r.input = .Nv12Upload
+            let uploaded = try floki_gpu.encode_apple_metal(r)
+            assert uploaded is .Err(error) && error.cause.step == .Request
+            r.allow_hardware = false
+            r.views[1].frames = 0
+            let disabled = try floki_gpu.encode_apple_metal(r)
+            assert disabled is .Err(error) && error.cause.step == .Disabled
+        }
+    }
+}
+
+test "Metal pair checks BGRA pitch and allocation before a texture can be created" {
+    let extent = video_shared_request().views[0].extent
+    assert video_bgra_excess(VIDEO_FIRST, extent, 520, 66560, 66560)? == 0
+    assert video_bgra_excess(VIDEO_FIRST, extent, 576, 73728, 81920)? == 15360
+    let invalid: [u64; 4] = [0, 516, 521, std.u64.MAX]
+    for stride in invalid {
+        assert (try video_bgra_excess(VIDEO_FIRST, extent, stride, std.u64.MAX, std.u64.MAX)).is_err()
+    }
+    assert (try video_bgra_excess(VIDEO_FIRST, extent, 576, 73727, 81920)).is_err()
+    assert (try video_bgra_excess(VIDEO_FIRST, extent, 576, 73728, 73727)).is_err()
+}
+
+test "Metal pair never waits on an unsubmitted or unretained producer" {
+    for status in 0..7 {
+        assert (try video_producer_status(VIDEO_FIRST, status, false)).is_err()
+        assert (try video_producer_status(VIDEO_FIRST, status, true)).is_ok() == (status >= 2 && status <= 5)
+    }
+    assert (try video_producer_status(VIDEO_FIRST, std.u64.MAX, true)).is_err()
+    assert (try video_gpu_status(VIDEO_FIRST, 5, true, -7)) == .Err(video_error(VIDEO_FIRST, .Gpu, -7))
+}
+
+test "Metal pair submits one surface per frame before either drain and retires two references" {
+    provide { std.Unsafe } {
+        for first in [floki_gpu.H264, floki_gpu.HEVC] {
+            for second in [floki_gpu.H264, floki_gpu.HEVC] {
+                let r = video_shared_request()
+                r.codecs = [first, second]
+                r.working_limit_bytes = 66926 + 31
+                let trial = video_trial(r, VideoTestPlan { excess: 31 })?
+                let report = trial.result?
+                assert report.matches_metal(r) && report.input == .MetalPair
+                assert !report.single_session && report.fallback_status == 0
+                assert trial.order.is_empty() && trial.trace.renders == 7 && trial.trace.shares == 7
+                assert trial.trace.paired_batches == 7 && trial.trace.drains == [7, 7]
+                assert trial.trace.submitted == [7, 7] && trial.trace.freed == [7, 7]
+                assert trial.trace.retains == [7, 7] && trial.trace.drops == [7, 7]
+                for i in 0..2 {
+                    let m: view floki_gpu.AppleStreamMetadata = report.streams[i].metadata
+                    assert m.hardware && m.eos && m.peak_in_flight == 1 && m.worker_callbacks == 4
+                    for j in 0..7 {
+                        assert m.packets[j].surface_id == report.streams[0].metadata.packets[j].surface_id
+                        assert m.packets[j].pts == j && m.packets[j].idr == (j % 3 == 0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Metal pair receipt distinguishes an upload, a serial run and an unshared pixel" {
+    provide { std.Unsafe } {
+        let r = video_shared_request()
+        let trial = video_trial(r, VideoTestPlan {})?
+        let report = trial.result?
+        assert report.matches_metal(r)
+        r.input = .Nv12Upload
+        assert !report.matches_metal(r)
+        r.input = .MetalPair
+        report.input = .Nv12Upload
+        assert !report.matches_metal(r)
+        report.input = .MetalPair
+        report.single_session = true
+        report.fallback_status = -12915
+        assert !report.matches_metal(r)
+        report.single_session = false
+        report.fallback_status = 0
+        report.streams[1].metadata.peak_in_flight = 2
+        assert !report.matches_metal(r)
+        report.streams[1].metadata.peak_in_flight = 1
+        report.streams[1].metadata.packets[3].surface_id += 1
+        assert !report.matches_metal(r)
+        let _ = report.streams[1].metadata.packets.pop()?
+        assert !report.matches_metal(r)
+    }
+}
+
+test "Metal pair refuses a busy second session without replaying or opening a serial encoder" {
+    provide { std.Unsafe } {
+        let pic = Picture { stream: 1, frame: 0 }
+        for step in [floki_gpu.AppleEncodeStep.Create, floki_gpu.AppleEncodeStep.Prepare] {
+            let trial = video_trial(video_shared_request(), video_fault(pic, step, -12915))?
+            assert video_trial_fault(trial).cause == video_error(pic, step, -12915)
+            assert trial.trace.attempts == [1, 1] && trial.trace.acquired == [0, 0]
+        }
+    }
+}
+
+test "Metal pair rejects malformed borrowed input before acquiring or touching the next image" {
+    provide { std.Unsafe } {
+        let pic = Picture { stream: 0, frame: 1 }
+        let steps: [floki_gpu.AppleEncodeStep; 5] = [.Cancelled, .Extent, .Stale, .Pixels, .Producer]
+        for step in steps {
+            let trial = video_trial(video_shared_request(), video_fault(pic, step, 0))?
+            assert video_trial_fault(trial).cause == video_error(pic, step, 0)
+            assert trial.trace.submitted == [1, 1] && trial.trace.acquired == [1, 1]
+            assert trial.trace.reads == [1, 1] && trial.trace.freed == [1, 1]
+        }
+        let r = video_shared_request()
+        r.working_limit_bytes = r.validate()?
+        let too_large = video_trial(r, VideoTestPlan { excess: 1 })?
+        assert video_trial_fault(too_large).cause.step == .Budget
+        assert too_large.trace.renders == 0 && too_large.trace.freed == [1, 0]
+    }
+}
+
+test "Metal pair abandons both streams after a failed second submission or callback" {
+    provide { std.Unsafe } {
+        let second = Picture { stream: 1, frame: 1 }
+        let steps: [floki_gpu.AppleEncodeStep; 6] = [.Submit, .Missing, .Duplicate, .Stale, .Dropped, .Callback]
+        for step in steps {
+            let trial = video_trial(video_shared_request(), video_fault(second, step, -12902))?
+            let error = video_trial_fault(trial)
+            assert error.cause.step == step && error.cause.stream == 1 && error.cause.frame == 1
+            assert !error.retained_in_flight && trial.trace.submitted == [2, 2]
+            assert trial.trace.freed == [2, 2] && trial.trace.drains == [2, 2]
+        }
+    }
+}
+
+test "Metal pair cancels with pending callbacks and quarantines only the unproven owner" {
+    provide { std.Unsafe } {
+        let r = video_shared_request()
+        let pending = video_trial(r, VideoTestPlan { cancel_pending: .Some(1) })?
+        let error = video_trial_fault(pending)
+        assert error.cause.step == .Cancelled && !error.retained_in_flight
+        assert pending.trace.reads == [1, 1] && pending.trace.drains == [2, 2]
+        assert pending.trace.freed == [2, 2] && pending.trace.drops == [2, 2]
+        let failed = video_trial(r, VideoTestPlan { cancel_pending: .Some(1), flush: [0, -12911], flush_round: 2 })?
+        let fault = video_trial_fault(failed)
+        assert fault.cause.step == .Cancelled && fault.retained_in_flight && fault.drain == [0, -12911]
+        assert failed.trace.quarantined == [0, 1] && failed.trace.freed == [2, 1]
+        let gpu = video_trial(r, video_fault(VIDEO_FIRST, .GpuFence, -9))?
+        assert video_trial_fault(gpu).retained_in_flight && gpu.trace.quarantined == [1, 0]
+        assert gpu.trace.submitted == [0, 0] && gpu.trace.shares == 0
+        let terminal = video_trial(r, video_fault(VIDEO_FIRST, .Gpu, -3))?
+        assert !video_trial_fault(terminal).retained_in_flight && terminal.trace.freed == [1, 0]
+    }
+}
