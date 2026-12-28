@@ -32,6 +32,10 @@ Use [GlbCodec](glb_reader.blood) for embedded GLB 2.0 assets, [StageCodec](stage
 
 Use [offline asset migration](../../docs/asset-migration.md) to repack one file or check a package against the selected Floki stage variants. Inspect each file's losses and the stage's deferred payloads before replacing originals. The GLB position cache samples fixed topology on the rational stage clock. USDC, USDZ, Alembic and deep or multipart EXR remain unsupported.
 
+## Prepare Roblox imports
+
+Use [Forge](forge_glb.blood) to turn closed shells, baked RGBA maps and an optional skin into a GLB per partition, four PNGs and a manifest. The [calibration guide](../../docs/roblox-bridge.md#produce-a-calibration-bundle) covers scale, the metal and rough spheres, a hand gesture and a planted stride. Retain the manifest for marker and material data. Studio import fidelity requires a separate authorized check.
+
 ## Export an edited polygon mesh to GLB
 
 Use `GlbCodec.project_sop` with the edited `floki_graph.SopMesh`, its `GeometryBinding` and a `Map<str, floki_core.StableId>` keyed by exact face material names. For cooked geometry, pass the binding that selected the mesh. For a newly authored revision, obtain its binding with `mesh.bind(provider)?`. A stale binding, invalid mesh or unresolved material fails before export.
