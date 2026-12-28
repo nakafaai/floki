@@ -16,6 +16,10 @@ Run `blood test pkg/physics/world_directive_tests.blood` for preflight, cut boun
 
 The [capillary solver](capillary.blood) propagates a localized impact across a finite water depth. Pass metres and seconds to `DropImpact.waves` and sample its profile by radial distance. `SplashBead.downward` returns the later crossing of a horizontal plane. Use that time and the arriving mass to drive the [wick source](wick.blood). Check the energy budget across unburned fuel, heat, vaporization, radiation and cooling.
 
+## Follow smoke from a split log
+
+The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, heat loss and buoyant transport in metres at 240 Hz. Sample `CinderVent.plume(seconds)` at a shutter time from 0 through 5. The first parcel is at the vent and the remaining parcels are ordered by age. Run `blood --frozen test pkg/physics/cinder_tests.blood --engine native` to check conservation and replay.
+
 ## Release welded bodies at 240 Hz
 
 Use the [release solver](release.blood) alongside the room solver when the caller can supply rigid bodies, welds and measured loads. A manifest fracture declaration alone does not provide these bindings. Keep the two solvers on the same tick and store their checkpoints separately.
