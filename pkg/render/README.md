@@ -10,7 +10,7 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
-[Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average shutter samples in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
+[Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
 
 ## Material calibration
 
