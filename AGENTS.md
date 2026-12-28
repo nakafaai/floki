@@ -13,6 +13,9 @@ For a guide change, check the linked example against its source and run it when 
 
 ## Keep contracts explicit
 
+- Use verified field recordings, recorded Foley and original acoustic music for every demonstration film. Keep a `CREDITS.md` and SHA-256 pins for the input recordings and stems. Do not use synthesized audio in demonstrations. Check the final picture and listen to the decoded programme, including synchronization, loudness and clipping.
+- Build Floki as an agent-first, 100% Pure Blood, 100% GPU-first VFX and production engine (replacing Houdini, Blender, and After Effects end to end for photorealistic cinema realism). Extend the modular DAG architecture cleanly whenever a real production requirement is missing instead of faking physics or taking shortcuts. Target public release readiness without artificial holds once every picture, decoded non-synth audio, hardware parity, and production proof passes.
+
 - Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. The [standalone Vulkan builder](scripts/compile_slang.blood) owns process execution. Update its Git blob pin in the source policy after reviewing changes. Keep host I/O at the edge.
 - Preserve the public `floki_core` clocks, seed stream, record layouts and `floki_math` double-precision camera conventions. Test independent expected values at cuts, overflow boundaries and projection edges.
 - Review every change to native source or shader bytes against the [adapter inventory](docs/source-boundary.md). Keep generated binaries, toolchain paths, credentials and machine-specific settings outside Git. Run device checks only with explicit access.

@@ -74,7 +74,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 | --- | --- |
 | [Kestrel](docs/station.md) | `station-audit` checks 1,440 visibility samples across 240 frames and compares each block of sound with the full stereo track. |
 | [After Rain](docs/after-rain.md) | `rain-audit` follows six footsteps through a pool, a burning wick and the light cast by a fungus. Both cameras share 2,400 simulation ticks and 480,000 samples per channel. |
-| [Rainlight](docs/rainlight.md) | Trace water and fire through a macro lens on Windows DXR. Render one frame at a time and generate a continuous eight-second stereo track. |
+| [Rainlight](docs/rainlight.md) | Trace water and fire through a macro lens on Windows DXR. Mix [field recordings and acoustic instruments](docs/rainlight-credits.md) against the eight-second camera edit. |
 | [Calibration room](examples/room.json) | `probe` reports one set, one part and two shots. The room deliberately fails the default cue quota and framing checks. [Inspect the diagnostics](pkg/cli/README.md#inspect-a-scene-without-a-gpu). |
 | [Tide Tower](docs/tide-tower.md) | Drive a drawbridge, stream a world and replay a save. Each 60 Hz game tick advances four physics steps. The host supplies the window, controls and display. |
 
