@@ -223,6 +223,8 @@ On an authorized arm64 Mac, run each check in a dedicated process on its main th
 
 A missing selector, an invalid request or unproven completion fails the diagnostic. Exit after the command. Do not retry in a process with unresolved asynchronous work. The CPU tests and generated Metal source do not demonstrate device execution.
 
+The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-both-codecs) has a separate [hardware test](../gpu/apple_surface_device_tests.blood). The [GPU manifest](../gpu/package.blood) grants `kCVMetalTextureUsage`, `usage` and `setTexture:atIndex:` to request, verify and bind the writable BGRA texture. The probe and ray query leave this path untested.
+
 ## Render on a supported device
 
 ```sh
