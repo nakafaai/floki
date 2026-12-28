@@ -30,6 +30,8 @@ Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tes
 
 Use [GlbCodec](glb_reader.blood) for embedded GLB 2.0 assets, [StageCodec](stage.blood) for editable ABI 1 USDA layers with shot physics and [VdbCodec](volume_reader.blood) for sparse scalar OpenVDB grids. Inspect `GlbProjection.losses` before using room proxies. The [profile guide](../../docs/interop.md) explains the limits, CPU tests and paired UsdVol export.
 
+Use [offline asset migration](../../docs/asset-migration.md) to repack one file or check a package against the selected Floki stage variants. Inspect each file's losses and the stage's deferred payloads before replacing originals. The GLB position cache samples fixed topology on the rational stage clock. USDC, USDZ, Alembic and deep or multipart EXR remain unsupported.
+
 ## Export an edited polygon mesh to GLB
 
 Use `GlbCodec.project_sop` with the edited `floki_graph.SopMesh`, its `GeometryBinding` and a `Map<str, floki_core.StableId>` keyed by exact face material names. For cooked geometry, pass the binding that selected the mesh. For a newly authored revision, obtain its binding with `mesh.bind(provider)?`. A stale binding, invalid mesh or unresolved material fails before export.
