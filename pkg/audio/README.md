@@ -4,7 +4,7 @@ Use absolute frame indices per channel. Half-open spans count stereo frames once
 
 ## Render water and wick Foley
 
-Pass the edited sample index, radius, speed and lateral position of each contact to [wet_wick_track](wet_wick.blood). The output is one stereo programme. It includes water impact, decaying air pockets, a surface reflection and the wick transient. The first and last samples fade to zero. Measure the decoded delivery separately from this floating point source.
+Pass the edited sample index, radius, speed and lateral position of each contact to [wet_wick_track](wet_wick.blood). The output is one stereo programme. It includes the impact, returning spray, decaying air pockets, reflections from the bank and the wick transient. The tails stop at the edit boundary. The first and last samples fade to zero. Measure the decoded delivery separately from this floating point source.
 
 ## Match dialogue to a display cut
 
