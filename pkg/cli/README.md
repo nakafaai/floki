@@ -2,7 +2,7 @@
 
 For a Blood host with a drained encoder report, the [paired movie adapters](../../docs/mux.md#consume-a-paired-encoder-report) combine the two streams with their stereo mixes. They require no device access.
 
-Build [the CLI](../../README.md#quickstart) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
+Build [the CLI](../../README.md#get-started) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
 
 The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world.
 
@@ -230,7 +230,9 @@ The report counts Blood files and pinned grants, and names the remaining non-Blo
 
 The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Objective-C selectors used by the [paired encoder](../../docs/videotoolbox.md). Review the [native declarations](../gpu/apple_encode_abi.blood) alongside the manifest. A matching pin establishes source identity. It leaves SDK linkage and hardware encoding untested.
 
-The four [Helio previews](../../docs/helio.md) count as metadata. Each has a separate path and Git blob pin. Unrecognized images and replacement bytes fail the audit.
+The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. It checks both camera clocks and the first sample of each contact against the same exposure.
+
+The four [Helio previews](../../docs/helio.md) and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md) and [security policy](../../.github/SECURITY.md) at their published paths.
 
 ## Compare adapter evidence
 

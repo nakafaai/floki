@@ -2,7 +2,7 @@
 
 Kestrel is a procedural eight-second study of a spinning instrument bus and two solar wings. In a local free-fall frame, two spring jacks pull against sacrificial links. The survey camera retreats to follow the departing wings. A second camera stays on the starboard socket.
 
-The [Blood API](../pkg/cli/station.blood) lives in `floki_cli`. It produces simulation states, camera and scene data, a volume, structural Foley and numeric CPU checks. Call the API directly or run the CPU check with the [built CLI](../README.md#quickstart).
+The [Blood API](../pkg/cli/station.blood) lives in `floki_cli`. It produces simulation states, camera and scene data, a volume, structural Foley and numeric CPU checks. Call the API directly or run the CPU check with the [built CLI](../README.md#get-started).
 
 ## Inspect a complete take
 
