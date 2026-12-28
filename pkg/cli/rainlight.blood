@@ -1,5 +1,7 @@
 namespace floki_cli
 
+priv const LAMP_SEED: u32 = 12743127
+
 @derive(Copy)
 priv struct LampRequest {
     frame: u64
@@ -24,7 +26,7 @@ priv fn lamp_request(args: [str]) -> Option<LampRequest> {
     })
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct LampExposure {
     priv screen_s: f64
     priv simulation_s: f64
@@ -34,6 +36,11 @@ priv struct LampExposure {
     priv peak_kelvin: f64
     priv submissions: u64 = 0
     priv peak_buffer_bytes: u64 = 0
+    priv uploaded_bytes: u64 = 0
+    priv readback_bytes: u64 = 0
+    priv dispatches: u64 = 0
+    priv device_input_bytes: u64 = 0
+    priv sampling: floki_verify.AbbaExposure
 }
 
 @derive(std.Json)
@@ -46,6 +53,8 @@ priv struct LampNegative {
     priv shader: ShaderAudit
     priv adapter: floki_gpu.DxQueryAdapter
     priv rgba_sha256: str
+    priv sample: floki_verify.AbbaSample
+    priv write: floki_verify.AbbaSpan
 }
 
 priv struct LampSensor {
@@ -101,18 +110,36 @@ priv fn lamp_exposure(r: LampRequest, phase: u32) -> f64 {
     (r.frame.to_f64() + 0.2 + duration * (fraction - 0.5)) / 30.0
 }
 
+// Hash rows 2 through 5 in the order uploaded by film_pack. Preserve
+// the single-precision bit patterns rather than printing decimal vectors.
+priv fn lamp_lens_digest(lens: floki_gpu.FilmLens) -> str {
+    let rows = std.bytes.Bytes.with_capacity(64)
+    let axes: [[f32; 3]; 4] = [lens.eye, lens.forward, lens.right, lens.up]
+    let last: [f32; 4] = [lens.half_tan, lens.focus, lens.aperture, 0.0]
+    for i in 0..4 {
+        for value in axes[i] { rows.push_u32_le(std.f32.to_bits(value)) }
+        rows.push_u32_le(std.f32.to_bits(last[i]))
+    }
+    origin_digest(rows.view_of())
+}
+
 priv fn lamp_expose(r: LampRequest, phase: u32, files: RayFiles, mut sensor: LampSensor)
     -> LampExposure needs { std.Unsafe, floki_gpu.DxProbeWindows, floki_gpu.DxComCalls,
         floki_gpu.DxQueryCalls } fails { floki_core.FlokiError } {
     let time = lamp_exposure(r, phase)
     let e = floki_cinema.rainlight_exposure(time)?
     let scene = floki_render.rainlight_scene(e)?
+    let samples = r.samples / lamp_shutter(r)
+    let sample_start = phase * samples
     let report = LampExposure {
         screen_s: time, simulation_s: e.time, triangles: scene.triangles.len(), voxels: scene.medium.voxels.len(),
         flame_w: e.flame.power_w + e.pilot.power_w, peak_kelvin: std.f64.max(e.flame.peak_k, e.pilot.peak_k),
+        sampling: floki_verify.AbbaExposure {
+            screen_bits: std.f64.to_bits(time), simulation_bits: std.f64.to_bits(e.time),
+            sample_start, samples, lens_sha256: lamp_lens_digest(scene.lens),
+        },
     }
-    let request = floki_gpu.DxQueryRequest { allow_hardware: true, adapter_index: r.adapter }
-    let samples = r.samples / lamp_shutter(r)
+    let request = floki_gpu.DxQueryRequest { allow_hardware: true, adapter_index: r.adapter, timeout_ms: 30000 }
     let width = r.raster.width
     let height = r.raster.height
     let row_limit = 16777216 / (width.to_u64() * samples.to_u64())
@@ -120,8 +147,7 @@ priv fn lamp_expose(r: LampRequest, phase: u32, files: RayFiles, mut sensor: Lam
     while first < height.to_u64() {
         let rows = std.num.min(row_limit, height.to_u64() - first)
         let strip = floki_gpu.FilmStrip {
-            width, height, first_row: first.to_u32(), rows: rows.to_u32(), sample_start: phase * samples,
-            samples, seed: 12743127,
+            width, height, first_row: first.to_u32(), rows: rows.to_u32(), sample_start, samples, seed: LAMP_SEED,
         }
         let batch = floki_gpu.expose_windows(request, scene, strip, files.reflection.view_of(),
             files.module.view_of()) catch { error => fail .Unsupported { feature: "DXR film $error" } }
@@ -129,6 +155,10 @@ priv fn lamp_expose(r: LampRequest, phase: u32, files: RayFiles, mut sensor: Lam
         sensor.record(strip, weight, r.adapter, files.receipt, batch)?
         report.peak_buffer_bytes = std.num.max(report.peak_buffer_bytes, batch.allocation)
         report.submissions += 1
+        report.uploaded_bytes += batch.uploaded_bytes
+        report.readback_bytes += batch.readback_bytes
+        report.dispatches += batch.dispatches
+        report.device_input_bytes += batch.device_input_bytes
         first += rows
     }
     report
@@ -144,6 +174,8 @@ priv fn lamp_shot(r: LampRequest, shader_dir: str, directory: str) -> str
     fails { floki_core.FlokiError, std.sys.IoError } {
     if std.sys.Fs.exists(directory)? { fail .Invalid { field: "film.exists" } }
     let files = read_film_files(.Dxil, shader_dir)?
+    // Application interval including simulation, completed readback and print.
+    let start_ns = std.perf.now_ns()
     let count = r.raster.width.to_u64() * r.raster.height.to_u64()
     let black = floki_core.LinearRgb { r: 0.0, g: 0.0, b: 0.0 }
     let sensor = LampSensor {
@@ -155,14 +187,19 @@ priv fn lamp_shot(r: LampRequest, shader_dir: str, directory: str) -> str
     let .Some(adapter) = sensor.device else { fail .Invalid { field: "film.device" } }
     floki_render.resolve_film(r.raster, mut sensor.pixels, sensor.moments.view_of(), r.samples)?
     let pixels = floki_render.rainlight_print(r.raster, sensor.pixels.view_of(), 41523 + r.frame)?
+    let ready_ns = std.perf.now_ns()
     let guard = std.sys.Fs.lock_path(directory)?
     defer std.sys.Fs.Lock.release(move guard)
     if std.sys.Fs.exists(directory)? { fail .Invalid { field: "film.exists" } }
     std.sys.Fs.make_dir_all(directory)?
+    let write_start = std.perf.now_ns()
     let proof = write_png(std.path.join(directory, "frame.png"), r.raster, pixels.view_of())?
+    let write_end = std.perf.now_ns()
     let receipt = std.json.encode(LampNegative {
         frame: r.frame, raster: r.raster, samples_per_pixel: r.samples, exposures: move exposures,
         shader: move files.receipt, adapter, rgba_sha256: move proof,
+        sample: floki_verify.AbbaSample { index: r.frame, seed: LAMP_SEED.to_u64(), start_ns, ready_ns },
+        write: floki_verify.AbbaSpan { stage: .Write, start_ns: write_start, end_ns: write_end },
     })
     lamp_save(directory, receipt)?
     receipt

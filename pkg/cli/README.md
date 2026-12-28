@@ -208,6 +208,16 @@ floki rainlight render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-har
 floki rainlight sound RECORDINGS NEW_DIRECTORY
 ```
 
+The render receipt includes the measured `sample` and PNG `write` span plus each exposure's `sampling` record. The application clock includes simulation, device work, readback, resolve and print. It excludes process startup and PNG storage.
+
+Use the [offline ABBA reader](abba.blood) with [independent Rainlight references and collected logs](../../docs/benchmark.md#rainlight-frame-comparison). The reader opens no device. An unreviewed trace prints a quarantined JSON report and exits 1. Keep the approved plan, trace pin, review and review file hash outside the run directory.
+
+```text
+floki abba plan APPROVAL.json IMAGES
+floki abba trace PLAN.json LEGS --plan-sha256 SHA256
+floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
+```
+
 ## Encode a Windows test pair
 
 Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
