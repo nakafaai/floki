@@ -6,6 +6,12 @@ Build [the CLI](../../README.md#get-started) once from the workspace root. Use `
 
 The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world.
 
+## Replay Tide Tower offline
+
+Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback.
+
+The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements.
+
 ## Inspect a forest take
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
