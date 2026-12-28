@@ -2,6 +2,10 @@
 
 Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
 
+## Render water and wick Foley
+
+Pass the edited sample index, radius, speed and lateral position of each contact to [wet_wick_track](wet_wick.blood). The output is one stereo programme. It includes water impact, decaying air pockets, a surface reflection and the wick transient. The first and last samples fade to zero. Measure the decoded delivery separately from this floating point source.
+
 ## Match dialogue to a display cut
 
 Use [SampleSpan.from_frames](automation.blood) with the [core rate](../core/clock.blood) and absolute display boundaries. At 30000/1001 fps, display frame 31 owns audio samples 49,649 through 51,250. Projecting via its first solver tick would start 49 samples early.
