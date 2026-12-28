@@ -1,0 +1,142 @@
+namespace floki_gpu
+
+/// A module owns the exact executable that passed admission. Keep raw COM
+/// pointers, filenames and calls to external compilers out of this object.
+pub struct DxComputeModule {
+    priv kernel: DxComputeKernel
+    priv receipt: ShaderReceipt
+    priv bytecode: Vec<u8>
+}
+
+@derive(Eq, std.Json)
+pub struct DxComputeIdentity {
+    pub program: str
+    pub entry: str
+    pub source_digest: str
+    pub reflection_digest: str
+    pub artifact_digest: str
+    pub artifact_bytes: u64
+}
+
+pub fn DxComputeModule.identity(m: DxComputeModule) -> DxComputeIdentity {
+    DxComputeIdentity {
+        program: m.kernel.name(), entry: m.kernel.entry(), source_digest: m.receipt.source_digest.clone(),
+        reflection_digest: m.receipt.reflection_digest.clone(), artifact_digest: m.receipt.artifact_digest.clone(),
+        artifact_bytes: m.receipt.artifact_bytes,
+    }
+}
+
+// dxil_compute validates every part boundary and the PSV resource classes,
+// register spaces, dimensions and ranges. PSV v3 also carries the entry
+// string. Validate that name, the complete bitcode header and resource flags.
+priv fn dx_compute_container(spec: ComputeEnvelope, data: [u8]) -> bool {
+    if !dxil_compute(data, spec) || binary_word(data, 20) != 1 { return false }
+    let count = binary_word(data, 28)
+    let feature = false
+    for i in 0..count {
+        let at = binary_word(data, 32 + 4 * i)
+        let size = binary_word(data, at + 4)
+        if size % 4 != 0 { return false }
+        let part = data[at..at + 4]
+        let body = data[at + 8..at + 8 + size]
+        if std.bytes.eq(part, b"SFI0") {
+            if feature || size != 8 || binary_word(body, 0) != 0 || binary_word(body, 4) != 0 { return false }
+            feature = true
+        }
+        if std.bytes.eq(part, b"DXIL") && !dx_query_program(body) { return false }
+        if !std.bytes.eq(part, b"PSV0") { continue }
+        let table = 72 + 24 * spec.slots.len()
+        if table + 4 > size || binary_word(body, 0) != 60 || binary_word(body, 68) != 24 { return false }
+        for j in 0..spec.slots.len() {
+            if binary_word(body, 72 + 24 * j + 20) != 0 { return false }
+        }
+        let bytes = binary_word(body, table)
+        let offset = binary_word(body, 52)
+        if bytes % 4 != 0 || table + 4 + bytes > size || offset + spec.entry.len() >= bytes { return false }
+        let start = table + 4 + offset
+        let end = start + spec.entry.len()
+        if body[end] != 0 || !std.bytes.eq(body[start..end], std.bytes.of_str(spec.entry).view_of()) { return false }
+    }
+    feature
+}
+
+priv fn dx_compute_header(record: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let fields = record.field("fields")?
+    record.field("kind")?.as_str()? == "struct" && record.field("name")?.as_str()? == "ComputeHeader" &&
+        reflected_count(fields)? == 1 && reflected_size(record, 16, 16)? &&
+        kernel_field(fields.index(0)?, "layoutInfo", 0, true, "uint32", 4)?
+}
+
+priv fn dx_compute_parameters(spec: ComputeEnvelope, params: std.json.Cursor, entry: bool)
+    fails { std.json.Bad, ShaderBuildError } {
+    if reflected_count(params)? != spec.slots.len() { fail .Resources }
+    for i in 0..spec.slots.len() {
+        let p = params.index(i)?
+        let b: view ComputeBinding = spec.slots[i]
+        let slot = b.slot
+        if p.field("name")?.as_str()? != b.name || !reflected_binding(p, .Dxil, slot, entry, b.writable)? {
+            fail .Descriptor { slot }
+        }
+        if entry { continue }
+        let t = p.field("type")?
+        let sizes = t.field("sizes")?
+        if reflected_count(sizes)? != 1 || sizes.index(0)?.field("value")?.as_u64()? != 1 ||
+            sizes.index(0)?.field("kind")?.as_str()? != resource_kind(.Dxil, slot, b.writable) {
+            fail .Descriptor { slot }
+        }
+        if slot == 0 {
+            let v = t.field("elementVarLayout")?
+            if t.field("kind")?.as_str()? != "constantBuffer" ||
+                !reflected_binding(t.field("containerVarLayout")?, .Dxil, 0, false, false)? ||
+                !reflected_range(v.field("binding")?, 0, 16, 0)? ||
+                !dx_compute_header(t.field("elementType")?)? || !dx_compute_header(v.field("type")?)? {
+                fail .UniformLayout
+            }
+        } else {
+            let access = if b.writable { "readWrite" } else { "read" }
+            if t.field("kind")?.as_str()? != "resource" || t.field("baseShape")?.as_str()? != "structuredBuffer" ||
+                t.str_or("access", "read")? != access || !kernel_item(t.field("resultType")?, b.item, .Dxil)? {
+                fail .Descriptor { slot }
+            }
+        }
+    }
+}
+
+priv fn dx_compute_reflection(spec: ComputeEnvelope, reflection: [u8]) fails { std.json.Bad, ShaderBuildError } {
+    let root = reflection_root(reflection)?
+    let main = compute_entry(root, spec.entry, spec.x, spec.y)?
+    dx_compute_parameters(spec, root.field("parameters")?, false)?
+    dx_compute_parameters(spec, root.field("globalScope")?.field("parameters")?, false)?
+    dx_compute_parameters(spec, main.field("bindings")?, true)?
+}
+
+/// Inspect compiler output without opening the D3D12 loader.
+pub fn DxComputeKernel.inspect(k: DxComputeKernel, source: [u8], reflection: [u8], move bytecode: Vec<u8>)
+    -> DxComputeModule fails { ShaderBuildError } {
+    let pin = dx_compute_pin(k)
+    if source.is_empty() || source.len > 1048576 || std.enc.hex_32(std.hash.blake3(source)) != pin.source {
+        fail .SourceMismatch
+    }
+    if bytecode.len() != pin.bytes || std.enc.hex_32(std.hash.blake3(bytecode.view_of())) != pin.dxil {
+        fail .InvalidArtifact
+    }
+    if reflection.len > 1048576 || std.enc.hex_32(std.hash.blake3(reflection)) != pin.reflection {
+        fail .MalformedReflection
+    }
+    let spec = dx_compute_envelope(k)
+    if !dx_compute_container(spec, bytecode.view_of()) { fail .InvalidArtifact }
+    let receipt = match k {
+        .Fluid(pass) => pass.inspect(source, .Dxil, reflection, bytecode.view_of())?,
+        .Bake => inspect_bake(source, .Dxil, reflection, bytecode.view_of())?,
+        _ => {
+            let .Some(text) = k.slang() else { fail .SourceMismatch }
+            if source != std.bytes.of_str(text).view_of() { fail .SourceMismatch }
+            dx_compute_reflection(spec, reflection) catch {
+                std.json.Bad { .. } => fail .MalformedReflection,
+                error => fail error,
+            }
+            offline_receipt(spec, std.enc.hex_32(std.hash.blake3(source)), .Dxil, reflection, bytecode.view_of())?
+        },
+    }
+    DxComputeModule { kernel: k, receipt, bytecode }
+}

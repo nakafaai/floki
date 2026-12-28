@@ -1,0 +1,154 @@
+namespace floki_gpu
+
+priv fn dx_compute_float(bytes: [u8], word: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, word * 4)).to_f64()
+}
+
+priv fn dx_compute_finite(bytes: [u8]) -> bool {
+    if bytes.len % 4 != 0 { return false }
+    for i in 0..bytes.len / 4 {
+        if !std.f64.is_finite(dx_compute_float(bytes, i)) { return false }
+    }
+    true
+}
+
+priv fn dx_compute_flip_words(p: DxFlipInput) -> [u32; 16] fails { DxComputeError } {
+    if p.uniforms.len() != 64 { fail .Invalid { field: "flip.uniforms" } }
+    let h: [u32; 16] = [0; 16]
+    for i in 0..16 { h[i] = std.bytes.load_u32_le(p.uniforms, 4 * i) }
+    let x = h[0].to_u64()
+    let y = h[1].to_u64()
+    let z = h[2].to_u64()
+    if x == 0 || y == 0 || z == 0 || x > 128 || y > 128 || z > 128 {
+        fail .Invalid { field: "flip.shape" }
+    }
+    let cells = x * y * z
+    let y_base = (x + 1) * y * z
+    let z_base = y_base + x * (y + 1) * z
+    let markers = h[4].to_u64()
+    let per_cell = h[6].to_u64()
+    if h[3].to_u64() != cells || h[5].to_u64() != z_base + x * y * (z + 1) ||
+        h[7].to_u64() != y_base || h[14].to_u64() != z_base || h[15] != 0 ||
+        per_cell == 0 || per_cell > 8 || markers > cells * per_cell ||
+        p.cells.len() != cells * 16 || p.ranges.len() != cells * 4 || p.markers.len() != markers * 32 {
+        fail .Invalid { field: "flip.layout" }
+    }
+    let dt = std.f32.from_bits(h[11])
+    let pic = std.f32.from_bits(h[12])
+    let cell = std.f32.from_bits(h[13])
+    if !dx_compute_finite(p.uniforms.view_of()[32..56]) || !dx_compute_finite(p.cells) ||
+        !dx_compute_finite(p.markers) || !(dt > 0.0 && dt <= 1.0 / 240.0 &&
+        pic >= 0.0 && pic <= 1.0 && cell >= 0.01 && cell <= 100.0) ||
+        p.pressure_limit == 0 || p.pressure_limit > 4096 ||
+        !(p.divergence_limit >= 1e-12 && p.divergence_limit <= 1e-4) ||
+        (0.5 * p.divergence_limit * cell.to_f64()).to_f32() == 0.0 {
+        fail .Invalid { field: "flip.controls" }
+    }
+    // Preserve the host's binary64 phase classification even if a fraction
+    // on either side of one half rounds to exactly one half in binary32.
+    let capacity = cell.to_f64() * cell.to_f64() * cell.to_f64()
+    let slop = capacity * 5e-7
+    let cursor: u64 = 0
+    for i in 0..cells {
+        let volume = dx_compute_float(p.cells, 4 * i + 3)
+        let range = std.bytes.load_u32_le(p.ranges, 4 * i)
+        let start = (range & 0x7fffffff).to_u64()
+        let active = (range & 0x80000000) != 0
+        if volume > capacity + slop || (volume < 0.0 && volume != -1.0) || (volume <= 0.0 && range != 0) ||
+            (active && volume < capacity * 0.5 - slop) || (!active && volume > capacity * 0.5 + slop) {
+            fail .Invalid { field: "flip.cell" }
+        }
+        if start == 0 { continue }
+        if start != cursor + 1 || cursor + per_cell > markers { fail .Invalid { field: "flip.ranges" } }
+        let base = [i % x, i / (x * z), (i / x) % z]
+        let represented: f64 = 0.0
+        for j in cursor..cursor + per_cell {
+            for axis in 0..3 {
+                let v = dx_compute_float(p.markers, 8 * j + axis)
+                if v < base[axis].to_f64() || v > (base[axis] + 1).to_f64() {
+                    fail .Invalid { field: "flip.position" }
+                }
+            }
+            if dx_compute_float(p.markers, 8 * j + 3) <= 0.0 || dx_compute_float(p.markers, 8 * j + 7) != 0.0 {
+                fail .Invalid { field: "flip.marker" }
+            }
+            represented += dx_compute_float(p.markers, 8 * j + 3)
+        }
+        if std.f64.abs(represented - volume) > 2e-6 * volume {
+            fail .Invalid { field: "flip.marker_volume" }
+        }
+        cursor += per_cell
+    }
+    if cursor != markers { fail .Invalid { field: "flip.ranges" } }
+    h
+}
+
+// Exactly one summary per workgroup at each level. Reuse the same two
+// trees for all iterations, so scratch size is independent of the cap.
+priv fn dx_compute_tree(mut plan: DxComputePlan, cells: u64) -> Vec<u64> {
+    let count = (cells + 63) / 64
+    let tree = Vec.new<u64>()
+    while count > 1 {
+        tree.push(dx_compute_storage(mut plan, count * 16))
+        count = (count + 63) / 64
+    }
+    tree.push(dx_compute_storage(mut plan, 16))
+    tree
+}
+
+priv fn dx_compute_summary(mut plan: DxComputePlan, tree: [u64]) -> u64 fails { DxComputeError } {
+    for i in 1..tree.len {
+        let count = plan.buffers[tree[i - 1]].bytes / 16
+        dx_compute_stage(mut plan, .Reduce, [count.to_u32(), 0, 0, 0], [tree[i - 1], tree[i]])?
+    }
+    tree[tree.len - 1]
+}
+
+priv fn dx_compute_flip(mut plan: DxComputePlan, move packet: DxFlipInput) fails { DxComputeError } {
+    let h = dx_compute_flip_words(packet)?
+    let n = h[3].to_u64()
+    let face_bytes = h[5].to_u64() * 4
+    let limit = packet.divergence_limit
+    let cell = std.f32.from_bits(h[13]).to_f64()
+    let iterations = packet.pressure_limit
+    plan.tolerance = .Some(DxComputeTolerance { rows: n, cell, limit })
+    let cells = dx_compute_initial(mut plan, move packet.cells)
+    let ranges = dx_compute_initial(mut plan, move packet.ranges)
+    // An empty band has no particle reads, but the original Scatter PSO
+    // still declares u3. Bind one inert record and omit the Gather pass.
+    let particles = if h[4] == 0 { Vec.filled<u8>(32, 0) } else { move packet.markers }
+    let markers = dx_compute_initial(mut plan, move particles)
+    let prior = dx_compute_storage(mut plan, face_bytes)
+    let field = dx_compute_storage(mut plan, face_bytes)
+    let state = dx_compute_storage(mut plan, n * 16)
+    let search = dx_compute_storage(mut plan, n * 4)
+    let potential = dx_compute_storage(mut plan, n * 4)
+    let product = dx_compute_storage(mut plan, n * 4)
+    let before = dx_compute_tree(mut plan, n)
+    let after = dx_compute_tree(mut plan, n)
+    let shape = [h[3], h[0], h[1], h[2]]
+    let control = [h[3], (0.5 * limit * cell).to_f32().to_bits(), 0, 0]
+    dx_compute_dispatch(mut plan, .Fluid(.Scatter), h, [cells, ranges, markers, prior, field])?
+    dx_compute_stage(mut plan, .Seed, shape, [cells, ranges, field, state, search, potential])?
+    for i in 0..iterations {
+        dx_compute_dispatch(mut plan, .Fluid(.PressureProduct), h, [cells, ranges, search, product])?
+        dx_compute_stage(mut plan, .Measure, control, [state, search, product, before[0]])?
+        let prev = dx_compute_summary(mut plan, before)?
+        let advance = [h[3], control[1], if i + 1 == iterations { 1u32 } else { 0 }, 0]
+        dx_compute_stage(mut plan, .Advance, advance, [prev, search, product, state, potential, after[0]])?
+        if i + 1 < iterations {
+            let next = dx_compute_summary(mut plan, after)?
+            dx_compute_stage(mut plan, .Direction, control, [state, prev, next, search])?
+        }
+    }
+    dx_compute_dispatch(mut plan, .Fluid(.Correct), h, [cells, field, potential])?
+    dx_compute_stage(mut plan, .Residual, shape, [state, ranges, field, after[0]])?
+    let certificate = dx_compute_summary(mut plan, after)?
+    plan.buffers[certificate].output = .Some(.Divergence)
+    if h[4] != 0 {
+        dx_compute_dispatch(mut plan, .Fluid(.Gather), h, [markers, prior, field])?
+        plan.buffers[markers].output = .Some(.Markers)
+    } else {
+        plan.buffers[field].output = .Some(.Faces)
+    }
+}
