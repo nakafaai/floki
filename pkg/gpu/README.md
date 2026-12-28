@@ -46,6 +46,10 @@ Slots are exact positive integers in binary32. Zero denotes unused space. The [h
 
 Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP, Pyro, skinning and baking. The [DirectCompute guide](../../docs/direct-compute.md) covers packet layouts, GPU pressure solving, skinned blockers, the final readback and the independent CPU oracle. The queue checks shader model 6.6 without requiring DXR. The existing [ray query](../../docs/dxr-query.md) still checks DXR separately.
 
+## Chain Vulkan compute passes
+
+Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.

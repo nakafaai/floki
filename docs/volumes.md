@@ -140,6 +140,8 @@ The simulation uses binary64. The packed reference rounds each instruction to bi
 
 For the default material without thermal wall exchange, the [Windows compute queue](direct-compute.md#pyro) starts with the reaction packet. It builds the pressure stencil from the lifted field on the device, alternates the pressure streams and returns projected motion and final scalars.
 
+The [Vulkan chain](vulkan-compute.md) runs reaction into buoyancy and solves a separately prepared pressure stencil on the same command buffer. The pressure input comes from the physics packet on the host. The Vulkan diagnostic checks the impulse before face projection. The DirectCompute diagnostic checks velocity after projection. Compare outputs at matching stages only.
+
 ## Focused checks
 
 Run the following command at the workspace root after fetching the locked packages.
