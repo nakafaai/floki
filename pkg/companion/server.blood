@@ -1,6 +1,24 @@
 namespace floki_companion
 
-priv const MAX_HEADER_BYTES: u64 = 16384
+/// Maximum HTTP request header section bytes before the `\r\n\r\n` terminator.
+pub const MAX_HEADER_BYTES: u64 = 16384
+/// Maximum wire bytes for headers including the 4-byte `\r\n\r\n` delimiter.
+pub const MAX_HEADER_WIRE_BYTES: u64 = MAX_HEADER_BYTES + 4
+priv const RECV_HEADER_CHUNK: u64 = 4096
+priv const RECV_BODY_CHUNK: u64 = 16384
+priv const NS_PER_MS: u64 = 1_000_000
+priv const CONN_POLL_TOKEN: u64 = 1
+
+/// Monotonic nanosecond clock seam used for bounded read/write deadlines.
+/// The live layer uses `std.perf.now_ns()` (no `.Clock` host capability needed);
+/// tests may substitute a deterministic simulated clock layer.
+pub shareable service CompanionClock default CompanionClock.Live {
+    fn now_ns() -> u64;
+}
+
+pub layer CompanionClock.Live: CompanionClock {
+    fn now_ns() -> u64 { std.perf.now_ns() }
+}
 
 @derive(Eq, std.Json)
 pub struct CompanionServerConfig {
@@ -10,6 +28,21 @@ pub struct CompanionServerConfig {
     pub read_only: bool = false
     pub ledger_path: str = ""
     pub mode: PreviewMode = .WebOnly
+    pub read_timeout_ms: u64 = DEFAULT_READ_TIMEOUT_MS
+    pub write_timeout_ms: u64 = DEFAULT_WRITE_TIMEOUT_MS
+}
+
+/// Fail-closed startup validation ensuring loopback bind policy, valid timeouts,
+/// and strict single-source agreement between `config.read_only` and `state.read_only`.
+pub fn validate_server_config(config: CompanionServerConfig, state: CompanionState)
+    -> () fails { floki_core.FlokiError } {
+    validate_bind_host(config.bind_host)?
+    if config.read_only != state.read_only {
+        fail .Invalid { field: "companion.read_only_mismatch" }
+    }
+    if config.read_timeout_ms == 0 || config.write_timeout_ms == 0 {
+        fail .Invalid { field: "companion.timeout_ms" }
+    }
 }
 
 @derive(Eq, std.Json)
@@ -35,6 +68,9 @@ pub struct HttpRequest {
     pub content_type: str
     pub content_length: u64
     pub body: str
+    pub http_version: str = "HTTP/1.1"
+    pub has_content_length: bool = false
+    pub origin: str = ""
 }
 
 @derive(Eq)
@@ -46,9 +82,82 @@ pub struct HttpResponse {
     pub cache_control: str = "no-store"
 }
 
-priv fn find_header_end(data: [u8]) -> Option<u64> {
-    if data.len() < 4 { return .None }
-    for i in 0..data.len() - 3 {
+@derive(Eq)
+pub enum HttpFrameFault {
+    BadRequest { reason: str },
+    HeadersTooLarge,
+    PayloadTooLarge,
+    TransferEncodingUnsupported,
+}
+
+priv struct ParsedHttpHead {
+    priv method: str
+    priv target: str
+    priv path: str
+    priv query: str
+    priv http_version: str
+    priv host: str
+    priv content_type: str
+    priv content_length: u64
+    priv has_content_length: bool
+    priv origin: str
+}
+
+priv fn is_http_tchar(b: u8) -> bool {
+    if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+        b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+        b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_valid_token(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if !is_http_tchar(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trim_ows(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == ' ' || raw.byte(start) == '\t') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    raw[start..end].clone()
+}
+
+priv fn has_disallowed_field_ctl(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 0x20 && b != '\t') || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn parse_strict_content_length(val: str) -> u64 fails { HttpFrameFault } {
+    if val.is_empty() { fail .BadRequest { reason: "http.content_length" } }
+    let acc: u64 = 0
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < '0' || b > '9' { fail .BadRequest { reason: "http.content_length" } }
+        let digit = (b - '0').to_u64()
+        if acc > (MAX_BODY_BYTES - digit) / 10 {
+            fail .PayloadTooLarge
+        }
+        acc = acc * 10 + digit
+    }
+    acc
+}
+
+priv fn find_header_end_from(data: [u8], start: u64) -> Option<u64> {
+    if data.len() < 4 || start > data.len() - 4 { return .None }
+    for i in start..data.len() - 3 {
         if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
             return .Some(i)
         }
@@ -56,63 +165,243 @@ priv fn find_header_end(data: [u8]) -> Option<u64> {
     .None
 }
 
+/// Earliest index where a future `\r\n\r\n` delimiter could begin in an
+/// incomplete header buffer. Rejects oversized headers immediately without
+/// allowing another receive past `MAX_HEADER_BYTES`.
+priv fn earliest_possible_header_end(data: [u8]) -> u64 {
+    let n = data.len()
+    if n >= 3 && data[n - 3] == '\r' && data[n - 2] == '\n' && data[n - 1] == '\r' {
+        return n - 3
+    }
+    if n >= 2 && data[n - 2] == '\r' && data[n - 1] == '\n' {
+        return n - 2
+    }
+    if n >= 1 && data[n - 1] == '\r' {
+        return n - 1
+    }
+    n
+}
+
 priv fn split_target(target: str) -> (str, str) {
     let idx = target.find("?") catch { NotFound { .. } => return (target.clone(), "") }
     (target[0..idx].clone(), target[idx + 1..target.len()].clone())
 }
 
-/// Parse one bounded HTTP/1.1 request message. Rejects malformed request lines,
-/// oversized payloads, path traversal, and invalid Content-Length headers.
-pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { floki_core.FlokiError } {
-    let .Some(header_end) = find_header_end(raw) else {
-        fail .Invalid { field: "http.headers_incomplete" }
-    }
-    if header_end > MAX_HEADER_BYTES { fail .OutOfRange }
-    let head_text = std.text.from_utf8_slice(raw[0..header_end]) catch {
-        _ => fail .Invalid { field: "http.headers_utf8" },
+/// Strict RFC 9112 (sections 3.2, 5.1, 6.1-6.3) HTTP request-line and header
+/// parser shared identically by both incremental socket reads and single-buffer
+/// parsing.
+priv fn parse_http_head(head_bytes: [u8]) -> ParsedHttpHead fails { HttpFrameFault } {
+    if head_bytes.len() > MAX_HEADER_BYTES { fail .HeadersTooLarge }
+    let head_text = std.text.from_utf8_slice(head_bytes) catch {
+        _ => fail .BadRequest { reason: "http.headers_utf8" },
     }
     let lines = head_text.split("\r\n")
-    if lines.is_empty() { fail .Invalid { field: "http.request_line" } }
-    let start = lines[0].split(" ")
+    if lines.is_empty() || lines[0].is_empty() {
+        fail .BadRequest { reason: "http.request_line" }
+    }
+    let req_line = lines[0]
+    if req_line.contains("\r") || req_line.contains("\n") || req_line.contains("\0") {
+        fail .BadRequest { reason: "http.request_line" }
+    }
+    let start = req_line.split(" ")
     if start.len() != 3 || !(start[2] == "HTTP/1.1" || start[2] == "HTTP/1.0") {
-        fail .Invalid { field: "http.request_line" }
+        fail .BadRequest { reason: "http.request_line" }
     }
     let method = start[0].clone()
+    if !is_valid_token(method) {
+        fail .BadRequest { reason: "http.method" }
+    }
     let target = start[1].clone()
     if !target.starts_with("/") || target.contains("..") || target.contains("\0") {
-        fail .Invalid { field: "http.target" }
+        fail .BadRequest { reason: "http.target" }
     }
+    let http_version = start[2].clone()
     let (path, query) = split_target(target)
+
     let host = ""
+    let host_count: u64 = 0
     let content_type = ""
+    let seen_content_type = false
     let content_length: u64 = 0
-    let seen_len = false
+    let has_content_length = false
+    let seen_transfer_encoding = false
+    let origin = ""
+    let seen_origin = false
+
     for i in 1..lines.len() {
         let line = lines[i]
-        if line.is_empty() { continue }
-        let colon = line.find(":") catch { _ => fail .Invalid { field: "http.header" } }
-        let key = std.text.ascii_lower_str(line[0..colon].trim())
-        let val = line[colon + 1..line.len()].trim()
+        if line.is_empty() || line.contains("\r") || line.contains("\n") {
+            fail .BadRequest { reason: "http.header" }
+        }
+        let colon = line.find(":") catch { _ => fail .BadRequest { reason: "http.header" } }
+        let raw_name = line[0..colon].clone()
+        // RFC 9112 section 5.1: no whitespace is allowed between field-name and ':'.
+        if !is_valid_token(raw_name) {
+            fail .BadRequest { reason: "http.header_name_syntax" }
+        }
+        let key = std.text.ascii_lower_str(raw_name)
+        let val = trim_ows(line[colon + 1..line.len()])
+        if has_disallowed_field_ctl(val) {
+            fail .BadRequest { reason: "http.header_value_ctl" }
+        }
         if key == "host" {
-            host = val.clone()
-        } else if key == "content-type" {
-            content_type = val.clone()
+            host_count += 1
+            if host_count > 1 { fail .BadRequest { reason: "http.duplicate_host" } }
+            if val.is_empty() { fail .BadRequest { reason: "http.empty_host" } }
+            host = val
+        } else if key == "transfer-encoding" {
+            seen_transfer_encoding = true
         } else if key == "content-length" {
-            if seen_len { fail .Invalid { field: "http.duplicate_content_length" } }
-            seen_len = true
-            content_length = std.num.parse_u64(val) catch { _ => fail .Invalid { field: "http.content_length" } }
-            if content_length > MAX_BODY_BYTES { fail .OutOfRange }
+            if has_content_length { fail .BadRequest { reason: "http.duplicate_content_length" } }
+            has_content_length = true
+            content_length = parse_strict_content_length(val)?
+        } else if key == "content-type" {
+            if seen_content_type { fail .BadRequest { reason: "http.duplicate_content_type" } }
+            seen_content_type = true
+            content_type = val
+        } else if key == "origin" {
+            if seen_origin { fail .BadRequest { reason: "http.duplicate_origin" } }
+            seen_origin = true
+            if val.is_empty() { fail .BadRequest { reason: "http.empty_origin" } }
+            origin = val
         }
     }
-    let body_start = header_end + 4
-    let avail = raw.len() - body_start
-    if avail < content_length { fail .Invalid { field: "http.body_incomplete" } }
-    let body_end = if seen_len { body_start + content_length } else { raw.len() }
-    if body_end - body_start > MAX_BODY_BYTES { fail .OutOfRange }
-    let body = std.text.from_utf8_slice(raw[body_start..body_end]) catch {
-        _ => fail .Invalid { field: "http.body_utf8" },
+
+    // RFC 9112 section 6.3: reject conflicting framing and unsupported Transfer-Encoding
+    // immediately on header completion, before reading any body bytes.
+    if seen_transfer_encoding && has_content_length {
+        fail .BadRequest { reason: "http.conflicting_framing" }
     }
-    HttpRequest { method, target, path, query, host, content_type, content_length, body }
+    if seen_transfer_encoding {
+        fail .TransferEncodingUnsupported
+    }
+    // RFC 9112 section 3.2: HTTP/1.1 requests MUST include exactly one Host header.
+    if http_version == "HTTP/1.1" && host_count == 0 {
+        fail .BadRequest { reason: "http.missing_host" }
+    }
+
+    ParsedHttpHead {
+        method,
+        target,
+        path,
+        query,
+        http_version,
+        host,
+        content_type,
+        content_length,
+        has_content_length,
+        origin,
+    }
+}
+
+/// Incremental RFC 9112 HTTP/1.1 framing state machine enforcing independent
+/// header and body byte ceilings, O(N) delimiter scanning, and identical parse
+/// semantics across arbitrary receive chunk boundaries.
+pub struct HttpFrameReader {
+    priv buf: std.bytes.Bytes
+    priv scan_pos: u64 = 0
+    priv head: Option<ParsedHttpHead> = .None
+    priv body_start: u64 = 0
+    priv expected_total: u64 = 0
+}
+
+pub fn HttpFrameReader.new() -> HttpFrameReader {
+    HttpFrameReader { buf: std.bytes.Bytes.with_capacity(4096) }
+}
+
+pub fn HttpFrameReader.buffered_len(r: HttpFrameReader) -> u64 { r.buf.len() }
+
+pub fn HttpFrameReader.headers_parsed(r: HttpFrameReader) -> bool { r.head.is_some() }
+
+/// Exact bounded byte count to request on the next socket receive.
+pub fn HttpFrameReader.next_read_cap(r: HttpFrameReader) -> u64 {
+    if r.head.is_none() {
+        let hard_cap = MAX_HEADER_WIRE_BYTES + 1
+        if r.buf.len() >= hard_cap { return 0 }
+        return std.num.min(RECV_HEADER_CHUNK, hard_cap - r.buf.len())
+    }
+    if r.buf.len() >= r.expected_total { return 0 }
+    std.num.min(RECV_BODY_CHUNK, r.expected_total - r.buf.len())
+}
+
+priv fn reader_advance(mut r: HttpFrameReader) -> Option<HttpRequest> fails { HttpFrameFault } {
+    if r.head.is_none() {
+        match find_header_end_from(r.buf.view_of(), r.scan_pos) {
+            .Some(end_idx) => {
+                if end_idx > MAX_HEADER_BYTES { fail .HeadersTooLarge }
+                let parsed = parse_http_head(r.buf.view_of()[0..end_idx])?
+                r.body_start = end_idx + 4
+                r.expected_total = r.body_start + parsed.content_length
+                r.head = .Some(move parsed)
+            },
+            .None => {
+                let len = r.buf.len()
+                r.scan_pos = if len >= 3 { len - 3 } else { 0 }
+                if earliest_possible_header_end(r.buf.view_of()) > MAX_HEADER_BYTES {
+                    fail .HeadersTooLarge
+                }
+                return .None
+            },
+        }
+    }
+    let .Some(head) = r.head else { return .None }
+    if r.buf.len() < r.expected_total { return .None }
+    // Body slice strictly obeys validated framing: 0 bytes when Content-Length
+    // is absent, and never swallows surplus trailing bytes past expected_total.
+    let body = std.text.from_utf8_slice(r.buf.view_of()[r.body_start..r.expected_total]) catch {
+        _ => fail .BadRequest { reason: "http.body_utf8" },
+    }
+    .Some(HttpRequest {
+        method: head.method.clone(),
+        target: head.target.clone(),
+        path: head.path.clone(),
+        query: head.query.clone(),
+        host: head.host.clone(),
+        content_type: head.content_type.clone(),
+        content_length: head.content_length,
+        body,
+        http_version: head.http_version.clone(),
+        has_content_length: head.has_content_length,
+        origin: head.origin.clone(),
+    })
+}
+
+/// Push one received byte chunk into the incremental reader and advance framing.
+/// Returns `.Some(HttpRequest)` as soon as a complete framed message is ready.
+pub fn HttpFrameReader.feed(mut r: HttpFrameReader, chunk: [u8]) -> Option<HttpRequest> fails { HttpFrameFault } {
+    if !chunk.is_empty() {
+        r.buf.push_bytes(chunk)
+    }
+    reader_advance(mut r)?
+}
+
+/// Finalize framing at EOF; returns the exact incomplete-frame fault.
+pub fn HttpFrameReader.finish_eof(mut r: HttpFrameReader) -> HttpRequest fails { HttpFrameFault } {
+    if reader_advance(mut r)? is .Some(req) { return req }
+    if r.head.is_none() {
+        fail .BadRequest { reason: "http.headers_incomplete" }
+    }
+    fail .BadRequest { reason: "http.body_incomplete" }
+}
+
+priv fn fault_to_floki_error(fault: HttpFrameFault) -> floki_core.FlokiError {
+    match fault {
+        .BadRequest { reason } => .Invalid { field: reason.clone() },
+        .HeadersTooLarge | .PayloadTooLarge => .OutOfRange,
+        .TransferEncodingUnsupported => .Unsupported { feature: "http.transfer_encoding" },
+    }
+}
+
+/// Parse one bounded HTTP/1.1 (or explicit HTTP/1.0) request message using the
+/// same unified RFC 9112 framing parser as the live socket reader.
+pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { floki_core.FlokiError } {
+    let reader = HttpFrameReader.new()
+    try {
+        if reader.feed(raw)? is .Some(req) { return req }
+        reader.finish_eof()?
+    } catch {
+        fault => fail fault_to_floki_error(fault),
+    }
 }
 
 /// Encode an HttpResponse into exact HTTP/1.1 wire bytes.
@@ -139,14 +428,39 @@ priv fn json_response(status: u16, reason: str, body: str) -> HttpResponse {
     }
 }
 
+priv fn fault_to_http_response(fault: HttpFrameFault) -> HttpResponse {
+    match fault {
+        .HeadersTooLarge => json_response(431, "Request Header Fields Too Large",
+            "{\"ok\":false,\"error\":\"request headers exceed 16384 bytes\",\"fix\":\"Keep request headers at or below 16,384 bytes before CRLFCRLF.\"}"),
+        .PayloadTooLarge => json_response(413, "Payload Too Large",
+            "{\"ok\":false,\"error\":\"payload exceeds 1 MiB\",\"fix\":\"Keep request bodies at or below 1,048,576 bytes.\"}"),
+        .TransferEncodingUnsupported => json_response(501, "Not Implemented",
+            "{\"ok\":false,\"error\":\"Transfer-Encoding is not supported\",\"fix\":\"Send a definite Content-Length without Transfer-Encoding.\"}"),
+        .BadRequest { reason } => json_response(400, "Bad Request",
+            "{\"ok\":false,\"error\":${std.json.encode(reason)},\"fix\":\"Send a valid HTTP/1.1 request with one loopback Host header and valid syntax.\"}"),
+    }
+}
+
 /// Route one parsed loopback HTTP request across /, /rpc, /events, and /health.
 pub fn route_request(
     mut state: CompanionState, mut host: PreviewHost, ledger_path: str, bound_port: u16, req: HttpRequest,
 ) -> HttpResponse needs { std.sys.Fs } {
-    if !validate_host_header(req.host, bound_port) {
+    // Enforce RFC 9112 section 3.2 Host authority on HTTP/1.1; explicit HTTP/1.0
+    // exception permits empty Host while still rejecting any non-loopback Host.
+    if req.http_version == "HTTP/1.1" {
+        if req.host.is_empty() {
+            return json_response(400, "Bad Request",
+                "{\"ok\":false,\"error\":\"missing HTTP/1.1 Host header\",\"fix\":\"Include exactly one loopback Host header such as 127.0.0.1.\"}")
+        }
+        if !validate_host_header(req.host, bound_port) {
+            return json_response(403, "Forbidden",
+                "{\"ok\":false,\"error\":\"non-loopback Host header rejected\",\"fix\":\"Connect strictly through 127.0.0.1, localhost, or [::1].\"}")
+        }
+    } else if !req.host.is_empty() && !validate_host_header(req.host, bound_port) {
         return json_response(403, "Forbidden",
-            "{\"ok\":false,\"error\":\"non-loopback Host header rejected\",\"fix\":\"Connect strictly through 127.0.0.1 or localhost.\"}")
+            "{\"ok\":false,\"error\":\"non-loopback Host header rejected\",\"fix\":\"Connect strictly through 127.0.0.1, localhost, or [::1].\"}")
     }
+
     match req.path {
         "/" => {
             if req.method != "GET" {
@@ -187,6 +501,18 @@ pub fn route_request(
                 return json_response(405, "Method Not Allowed",
                     "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Send JSON-RPC 2.0 requests via POST /rpc.\"}")
             }
+            if !req.has_content_length {
+                return json_response(411, "Length Required",
+                    "{\"ok\":false,\"error\":\"Content-Length header required for POST /rpc\",\"fix\":\"Include an exact Content-Length header on POST /rpc requests.\"}")
+            }
+            if !validate_json_content_type(req.content_type) {
+                return json_response(415, "Unsupported Media Type",
+                    "{\"ok\":false,\"error\":\"Content-Type must be application/json\",\"fix\":\"Send POST /rpc with Content-Type: application/json (optional charset=utf-8).\"}")
+            }
+            if !validate_origin_header(req.origin, bound_port) {
+                return json_response(403, "Forbidden",
+                    "{\"ok\":false,\"error\":\"cross-origin RPC request rejected\",\"fix\":\"Send browser RPC calls only from the bound loopback companion origin.\"}")
+            }
             let reply = dispatch_rpc_persisted(mut state, mut host, ledger_path, req.body)
             json_response(200, "OK", reply)
         },
@@ -207,86 +533,191 @@ pub fn bind_loopback(bind_host: str, port: u16)
     (move listener, actual_port)
 }
 
-priv fn read_http_message(conn: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, floki_core.FlokiError } {
-    let raw = std.bytes.Bytes.with_capacity(4096)
-    let expected_total: Option<u64> = .None
-    loop {
-        let prev = raw.len()
-        let n = std.sys.Net.recv(conn, mut raw)?
-        if n == 0 { break }
-        if raw.len() == prev { break }
-        if raw.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES { fail .OutOfRange }
-        if expected_total.is_none() {
-            if find_header_end(raw.view_of()) is .Some(end_idx) {
-                let head_text = std.text.from_utf8_slice(raw.view_of()[0..end_idx]) catch {
-                    _ => fail .Invalid { field: "http.headers_utf8" },
-                }
-                let cl: u64 = 0
-                for line in head_text.split("\r\n") {
-                    if (try line.find(":")) is .Ok(colon) {
-                        let key = std.text.ascii_lower_str(line[0..colon].trim())
-                        if key == "content-length" {
-                            cl = std.num.parse_u64(line[colon + 1..line.len()].trim()) catch {
-                                _ => fail .Invalid { field: "http.content_length" },
-                            }
-                            if cl > MAX_BODY_BYTES { fail .OutOfRange }
-                        }
-                    }
-                }
-                expected_total = .Some(end_idx + 4 + cl)
-            }
-        }
-        if expected_total is .Some(need) && raw.len() >= need { break }
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { CompanionClock } {
+    let now = CompanionClock.now_ns()
+    let span = if timeout_ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        timeout_ms * NS_PER_MS
     }
-    std.bytes.Bytes.into_vec(move raw)
+    if std.u64.MAX - now < span { std.u64.MAX } else { now + span }
+}
+
+priv fn poll_wait_ready(
+    conn: std.os.Fd, flag: std.sys.InterestFlag, deadline_ns: u64,
+) -> bool needs { std.sys.Poll, CompanionClock } fails { std.sys.IoError } {
+    let now = CompanionClock.now_ns()
+    if now >= deadline_ns { return false }
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let token = std.sys.Token { raw: CONN_POLL_TOKEN }
+    std.sys.Poll.register_fd(mut poller, conn.borrow(), token, std.sys.Interest.of(flag))?
+    let events = Vec.with_capacity<std.sys.PollEvent>(4)
+    loop {
+        let cur = CompanionClock.now_ns()
+        if cur >= deadline_ns { return false }
+        let rem = deadline_ns - cur
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem))?
+        if ready > 0 { return true }
+        if !poller.was_interrupted() {
+            if CompanionClock.now_ns() >= deadline_ns { return false }
+            // Mocked Poll layers can return 0 without advancing wall time:
+            // re-check clock after yielding once; if still no progress, treat as timed out.
+            return false
+        }
+    }
+}
+
+@derive(Eq)
+priv enum HttpReadOutcome {
+    Ready { req: HttpRequest },
+    Fault { fault: HttpFrameFault },
+    TimedOut,
+    Disconnected,
+}
+
+priv fn read_http_request_deadline(conn: std.os.Fd, read_timeout_ms: u64)
+    -> HttpReadOutcome needs { std.sys.Net, std.sys.Poll, CompanionClock } {
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(()) => {},
+        .Err(_) => return .Disconnected,
+    }
+    let deadline_ns = deadline_from_ms(read_timeout_ms)
+    let reader = HttpFrameReader.new()
+    loop {
+        let cap = reader.next_read_cap()
+        if cap == 0 {
+            return .Fault { fault: .HeadersTooLarge }
+        }
+        if CompanionClock.now_ns() >= deadline_ns {
+            return .TimedOut
+        }
+        match try std.sys.Net.recv_upto(conn, mut reader.buf, cap) {
+            .Ok(0) => {
+                if reader.buffered_len() == 0 {
+                    return .Disconnected
+                }
+                match try reader.finish_eof() {
+                    .Ok(req) => return .Ready { req },
+                    .Err(fault) => return .Fault { fault },
+                }
+            },
+            .Ok(_) => {
+                match try reader_advance(mut reader) {
+                    .Ok(.Some(req)) => return .Ready { req },
+                    .Ok(.None) => {},
+                    .Err(fault) => return .Fault { fault },
+                }
+            },
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    match try poll_wait_ready(conn, .Readable, deadline_ns) {
+                        .Ok(true) => {},
+                        .Ok(false) => return .TimedOut,
+                        .Err(_) => return .Disconnected,
+                    }
+                } else if err.kind == .TimedOut {
+                    return .TimedOut
+                } else {
+                    return .Disconnected
+                }
+            },
+        }
+    }
+}
+
+priv fn send_all_deadline(conn: std.os.Fd, wire: Vec<u8>, write_timeout_ms: u64)
+    -> bool needs { std.sys.Net, std.sys.Poll, CompanionClock } {
+    if wire.is_empty() { return true }
+    let tx = std.bytes.Bytes.with_capacity(wire.len())
+    tx.push_bytes(wire.view_of())
+    let deadline_ns = deadline_from_ms(write_timeout_ms)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        if CompanionClock.now_ns() >= deadline_ns { return false }
+        match try std.sys.Net.send_from(conn, tx, sent) {
+            .Ok(0) => return false,
+            .Ok(n) => sent += n,
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    match try poll_wait_ready(conn, .Writable, deadline_ns) {
+                        .Ok(true) => {},
+                        .Ok(false) | .Err(_) => return false,
+                    }
+                } else {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+/// Process one already-accepted client connection with bounded read/write
+/// deadlines, isolating connection-local I/O errors so they never crash the
+/// listener loop.
+pub fn serve_connection_with_io(
+    conn: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost,
+    ledger_path: str, read_timeout_ms: u64, write_timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, CompanionClock, std.sys.Fs } {
+    match read_http_request_deadline(conn, read_timeout_ms) {
+        .Disconnected => false,
+        .TimedOut => {
+            let resp = json_response(408, "Request Timeout",
+                "{\"ok\":false,\"error\":\"request timed out\",\"fix\":\"Send complete HTTP headers and body within the companion read timeout.\"}")
+            let _ = send_all_deadline(conn, encode_http_response(resp), write_timeout_ms)
+            false
+        },
+        .Fault { fault } => {
+            let resp = fault_to_http_response(fault)
+            let _ = send_all_deadline(conn, encode_http_response(resp), write_timeout_ms)
+            true
+        },
+        .Ready { req } => {
+            let resp = route_request(mut state, mut host, ledger_path, bound_port, req)
+            send_all_deadline(conn, encode_http_response(resp), write_timeout_ms)
+        },
+    }
+}
+
+/// Accept and process one connection using caller-provided `Net`, `Poll`, and
+/// `CompanionClock` layers (enabling deterministic simulated-time tests).
+pub fn serve_once_with_io(
+    listener: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost,
+    ledger_path: str, read_timeout_ms: u64, write_timeout_ms: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, CompanionClock, std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    if bound_port == 0 { fail .Invalid { field: "companion.port" } }
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = serve_connection_with_io(
+        conn, bound_port, mut state, mut host, ledger_path, read_timeout_ms, write_timeout_ms,
+    )
 }
 
 /// Accept and process exactly one HTTP/1.1 connection on an already bound loopback listener.
+/// Connection-local I/O faults (client disconnects, short reads, timeouts) are handled
+/// per connection and never terminate the caller's accept loop.
 pub fn serve_once(
     listener: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost, ledger_path: str,
 ) -> () needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
-    let conn = std.sys.Net.accept(listener)?
-    defer std.sys.Net.close_quiet(move conn)
-    let raw = read_http_message(conn) catch {
-        floki_core.FlokiError.OutOfRange => {
-            let resp = json_response(413, "Payload Too Large",
-                "{\"ok\":false,\"error\":\"payload exceeds 1 MiB\",\"fix\":\"Keep request bodies at or below 1,048,576 bytes.\"}")
-            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
-            return
-        },
-        floki_core.FlokiError.Invalid { field } => {
-            let resp = json_response(400, "Bad Request",
-                "{\"ok\":false,\"error\":${std.json.encode(field)},\"fix\":\"Send a valid HTTP/1.1 request with Content-Length.\"}")
-            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
-            return
-        },
-        _ => ?,
+    provide { std.sys.Poll.Live, CompanionClock.Live } {
+        serve_once_with_io(
+            listener, bound_port, mut state, mut host, ledger_path,
+            DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
+        )?
     }
-    let req = parse_http_request(raw.view_of()) catch {
-        floki_core.FlokiError.OutOfRange => {
-            let resp = json_response(413, "Payload Too Large",
-                "{\"ok\":false,\"error\":\"payload exceeds 1 MiB\",\"fix\":\"Keep request bodies at or below 1,048,576 bytes.\"}")
-            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
-            return
-        },
-        _ => {
-            let resp = json_response(400, "Bad Request",
-                "{\"ok\":false,\"error\":\"malformed HTTP request\",\"fix\":\"Send a valid HTTP/1.1 request targeting /, /health, /events, or /rpc.\"}")
-            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
-            return
-        },
-    }
-    let resp = route_request(mut state, mut host, ledger_path, bound_port, req)
-    std.sys.Net.send(conn, encode_http_response(resp).view_of())?
 }
 
 /// Emit one deterministic JSON readiness line on stdout and serve requests on
 /// an already-bound loopback listener until max_requests (if nonzero) is reached.
+/// Fails closed before opening or loading a ledger if `config.read_only != state.read_only`.
 pub fn serve_listener(
     listener: std.os.Fd, bound_port: u16, config: CompanionServerConfig,
     mut state: CompanionState, mut host: PreviewHost,
 ) -> CompanionServerReceipt needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, floki_core.FlokiError } {
-    validate_bind_host(config.bind_host)?
+    validate_server_config(config, state)?
     if !config.ledger_path.is_empty() {
         let _ = state.load_pin_ledger(config.ledger_path)?
     }
@@ -295,10 +726,28 @@ pub fn serve_listener(
     let ready = "{\"ok\":true,\"event\":\"companion.ready\",\"url\":${std.json.encode(url)},\"port\":$bound_port,\"mode\":${std.json.encode(preview_mode_label(host.config.mode))},\"session\":${std.json.encode(state.session)},\"revision\":${state.revision},\"read_only\":${state.read_only}}\n"
     std.sys.Stdio.write_out(ready)?
     let handled: u64 = 0
-    loop {
-        if config.max_requests > 0 && handled >= config.max_requests { break }
-        serve_once(listener, bound_port, mut state, mut host, config.ledger_path)?
-        handled += 1
+    provide { std.sys.Poll.Live, CompanionClock.Live } {
+        loop {
+            if config.max_requests > 0 && handled >= config.max_requests { break }
+            match try std.sys.Net.accept(listener) {
+                .Ok(conn) => {
+                    defer std.sys.Net.close_quiet(move conn)
+                    let _ = serve_connection_with_io(
+                        conn, bound_port, mut state, mut host, config.ledger_path,
+                        config.read_timeout_ms, config.write_timeout_ms,
+                    )
+                    handled += 1
+                },
+                .Err(err) => {
+                    // Survive transient peer resets during accept; fail only on fatal listener errors.
+                    if err.kind == .WouldBlock || err.kind == .TimedOut || err.kind == .BrokenPipe {
+                        continue
+                    }
+                    let _ = host.stop()
+                    fail err
+                },
+            }
+        }
     }
     let _ = host.stop()
     CompanionServerReceipt {
@@ -316,10 +765,11 @@ pub fn serve_listener(
 
 /// Bind 127.0.0.1, emit one deterministic JSON readiness line on stdout,
 /// serve companion HTTP/1.1 + SSE + JSON-RPC requests, and shut down cleanly.
+/// Fails closed before binding if `config.read_only != state.read_only`.
 pub fn serve_loopback(
     config: CompanionServerConfig, mut state: CompanionState, mut host: PreviewHost,
 ) -> CompanionServerReceipt needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, floki_core.FlokiError } {
-    validate_bind_host(config.bind_host)?
+    validate_server_config(config, state)?
     let (listener, bound_port) = bind_loopback(config.bind_host, config.port)?
     defer std.sys.Net.close_quiet(move listener)
     serve_listener(listener, bound_port, config, mut state, mut host)?
