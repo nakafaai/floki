@@ -37,6 +37,47 @@ Dimensions range from 1 to 8192. The nanosecond clock is nonnegative. A frame ac
 
 Each 64-byte instance carries twelve row-major floats, a 24-bit zero-based index and 8-bit visibility mask, a zero shader offset and 8-bit flags, then a 64-bit bottom-level address. The index selects the original instance and its normalized surface. The full 32-bit object ID stays in the instance buffer. Primary rays use bit 0 and secondary rays use bit 1. Invisible objects clear both. Glass and partial coverage require candidate traversal. The [three-binding query diagnostic](vulkan-query.md) uses its own ray and hit rows.
 
+## Build and inspect the shader
+
+Build the [Blood CLI](../pkg/cli/README.md) with the locked packages. In an empty directory, run `floki shader-plan vk-frame spirv`. The JSON contains the UTF-8 input, its BLAKE3 digest, and the complete argument vector for Slang. Write `source` to `input` verbatim without a BOM or added newline. Invoke the reviewed compiler with `arguments` in order. Never pass the plan through a command interpreter. The GPU package has no file or process capability.
+
+Use Windows x64 Slang 2026.24.2 with these SHA-256 identities. Verify the trusted compiler installation before invoking it.
+
+| Compiler file | SHA-256 |
+| --- | --- |
+| `slangc.exe` | `c5731f3f70a4fb75e1dce5962ab5931ff2f848b9c085d6849f898518b39e206c` |
+| `slang-compiler.dll` | `e30e2c4c62f9a111a370df3da7ffe78d686b4d33c084650f4c3569fba45cbfb2` |
+| `slang.dll` | `eb89c8c9fd2a9a87c7abb7d49060148aaf7d02fe21efe48355d8166d9bc4060f` |
+| `slang-glslang.dll` | `08087ac4cd660dd6ed25fa72a045165d4c710251698c5757c88aab957200c543` |
+| `slang-glsl-module.dll` | `d93435323d532d75bb1212c79c9bdc600cf53d1f8a3d877494ec087e364a7ca3` |
+
+Run `floki shader-audit vk-frame spirv .` in the build directory. The [inspector](../pkg/gpu/vk_frame_artifact.blood) requires the exact source, reflection and executable. It compares all five reflected records with the derived scalar declarations and checks the corresponding SPIR-V offsets and array strides. Reformatting the JSON invalidates its pin.
+
+| Output of two fresh builds | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `vk-frame.slang` | 23,537 | `e0de556877f2a3e31635adb337c830a7ad6862bc14a067d62346faa07eac8b0e` |
+| `vk-frame.spirv.json` | 149,255 | `2d62f4818b0b033454c33ba1094897b334d04f524c1bec75fec1833c6c70a0e3` |
+| `vk-frame.spirv` | 60,512 | `b0922ba0d250c0fade6a7df481c61582132cfb3eb9cf443cf4e06ba86aa001d1` |
+
+The [generator](../pkg/gpu/vk_frame_shader.blood) requests precise floating point, row-major layout, warnings as errors, SPIR-V 1.6, inline ray queries and downstream validation. Compiling the [retained kernel](../pkg/gpu/vulkan/floki_npr.slang) with these same options reproduced both the reflection and module bytes. The [standalone builder](../scripts/compile_slang.blood) uses different options and produced a 55,908-byte module. Keep these profiles distinct when preparing a reference.
+
+### Dispatch contract
+
+The single `main` entry has 8 by 8 by 1 lanes. Its 80-byte push block contains the inverse camera rows, phase, light count and two zeros. Set zero carries the following resources.
+
+| Slot | Resource | Element bytes |
+| ---: | --- | ---: |
+| 0 | Top-level acceleration structure | |
+| 1 | Frame packet | 32 |
+| 2 | Object records | 32 |
+| 3 | Camera and style | 176 |
+| 4 | Surface records | 96 |
+| 5 | Lights | 48 |
+| 6 | Read-write depth, normal and counts, pigment, instance index plus one | 16 |
+| 7 | Read-write motion stroke keys, then RGBA8 | 4 |
+
+Phase zero [traces](../pkg/gpu/vk_frame_traversal.blood) the primary ray, retains up to sixteen ordered translucent candidates and evaluates [ambient and direct visibility](../pkg/gpu/vk_frame_lighting.blood). The [shading pass](../pkg/gpu/vk_frame_shade.blood) records one layer per pixel. An atomic unsigned maximum selects overlapping strokes. A compute dependency precedes the [second phase](../pkg/gpu/vk_frame_resolve.blood), which reads adjacent layers and resolves the image. An offline build cannot establish rendered pixel agreement.
+
 ## Check the inputs on the CPU
 
 ```text
