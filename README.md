@@ -9,16 +9,25 @@
 <p align="center"><strong>Agent-native procedural 3D, simulation, GPU rendering, and recorded sound in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
 
 <p align="center">
-  <a href="https://studio.nakafa.com">Website</a>&nbsp;·&nbsp;<a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>&nbsp;·&nbsp;<a href="#agent-workflow">Agent&nbsp;workflow</a>&nbsp;·&nbsp;<a href="#gpu-backends">GPU&nbsp;backends</a>&nbsp;·&nbsp;<a href="#architecture">Architecture</a>
+  <a href="https://studio.nakafa.com">Website</a>&nbsp;·&nbsp;<a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>&nbsp;·&nbsp;<a href="#agent-workflow">Agent&nbsp;workflow</a>&nbsp;·&nbsp;<a href="#gpu-backends">GPU&nbsp;backends</a>&nbsp;·&nbsp;<a href="#architecture">Architecture</a>&nbsp;·&nbsp;<a href="#platforms">Platforms</a>
 </p>
 
-Floki runs on [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). A single deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio, so multiple cameras, CPU checks, GPU renderers, and audio mixes agree on every cut and contact.
+<p align="center">
+  <a href="docs/spindrift.md"><img src="docs/assets/spindrift.png" alt="Spindrift: shallow-water wave crest, ballistic spray, and refracted sunlight caustics rendered with Floki DXR" width="100%"></a><br>
+  <sub><strong><a href="docs/spindrift.md">Spindrift</a></strong> · Shallow-water wave crossing a rock sill, ballistic spray, foam transport, and refracted caustics (frame 60, Windows DXR)</sub>
+</p>
+
+| <a href="docs/cinder.md"><img src="docs/assets/cinder.png" alt="Cinder: pressurized wood split, buoyant flame plume, smoke, and sparks rendered with Floki DXR" width="100%"></a> | <a href="docs/patina.md"><img src="docs/assets/patina.png" alt="Patina: macro water drop and micro-beads on a brass ship's compass rendered with Floki DXR" width="100%"></a> |
+| :---: | :---: |
+| <sub>**[Cinder](docs/cinder.md)** · Wood split, reactive flame plume, smoke, and cooling sparks (frame 68, Windows DXR)</sub> | <sub>**[Patina](docs/patina.md)** · Macro water drop and ejected beads on a brass ship's compass (frame 80, Windows DXR)</sub> |
+
+Floki runs on [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
 Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository holds 1,260 Blood files across 13 workspace packages and 12 native adapter and shader files at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and check the [platform requirements](#platforms). Clone the repository, fetch the locked dependencies, and run the Kestrel CPU test.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and check the [platform requirements](#platforms). Fetch the locked packages and run the Kestrel CPU test:
 
 ```sh
 git clone https://github.com/nakafaai/floki.git
@@ -28,9 +37,9 @@ blood --frozen check
 blood --frozen --read-only-store test pkg/cli/first_shot_tests.blood --engine native
 ```
 
-Expect one passing test. It simulates eight seconds of orbital flight and verifies the instant two solar wings break free. Once the dependencies are cached, the test needs no scene file, GPU, or network access.
+The test simulates eight seconds of orbital flight and verifies the instant two solar wings break free, with no scene file, GPU, or network access once dependencies are cached.
 
-To inspect scenes and run offline audits on the CPU, build the [CLI](pkg/cli/README.md) once. On Windows, use `-o floki.exe` and run `.\floki.exe` in PowerShell.
+Build the [CLI](pkg/cli/README.md) once to run offline audits and inspect scenes on the CPU (on Windows, pass `-o floki.exe` and invoke `.\floki.exe`):
 
 ```sh
 blood --frozen --read-only-store build floki_cli.main --dev -o floki
@@ -41,13 +50,11 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 ./floki scout examples/room.json 0 wide
 ```
 
-These commands print structured JSON reports without opening a graphics device. For offline image, mesh, volume, and WAV output on the CPU, run `./floki helio out-helio` (see [Helio](docs/helio.md)).
+For offline GLB, USDA, OpenVDB, mixed-precision EXR, PNG, and 24-bit WAV output on the CPU, run `./floki helio out-helio` (see [Helio](docs/helio.md)).
 
 ## Author a shot in Blood
 
-In [Kestrel](docs/station.md), a wide survey camera follows the station while a close camera tracks one socket. The cut falls at four seconds. Both cameras and the two contact pickups must agree on when the wings separate.
-
-Here is the complete [first shot test](pkg/cli/first_shot_tests.blood).
+In [Kestrel](docs/station.md), a wide survey camera and a close joint camera cut at four seconds. Both cameras and both contact pickups must agree on the separation instant. Here is the complete [first shot test](pkg/cli/first_shot_tests.blood):
 
 ```blood
 namespace floki_cli
@@ -66,23 +73,23 @@ test "two wings break on the first sample of the cut" {
 }
 ```
 
-At 30 frames per second, frame 120 starts at simulation tick 960 and stereo sample 192,000. Change `.Release` to `.Hold` and the expected contact count to `0`, then re-run `blood --frozen test pkg/cli/first_shot_tests.blood --engine native`. The camera cut stays in place while the metal contacts drop to zero.
+At 30 fps, frame 120 starts at simulation tick 960 and stereo sample 192,000. Change `.Release` to `.Hold` and the expected contact count to `0`, then re-run `blood --frozen test pkg/cli/first_shot_tests.blood --engine native` to keep the cut while dropping the metal contacts to zero.
 
-For a procedural shot built from geometry through compositing, see the [light plate test](pkg/cli/light_plate_tests.blood). It creates a 2 m box, binds an emissive material, round-trips the mesh through GLB, traces it on the CPU, writes a mixed-precision OpenEXR, and recovers linear RGB `(8, 2, 0.5)` at the center pixel. JSON world files are an interchange format for [supported scene fields](pkg/cli/README.md).
+For a procedural shot from geometry through OpenEXR compositing, see the [light plate test](pkg/cli/light_plate_tests.blood). JSON worlds are an interchange format for [supported scene fields](pkg/cli/README.md).
 
 ## Examples
 
-### Five-second film studies
+### Five-second DXR film studies
 
-Three five-second shots share the [DXR film camera and DirectCompute development pipeline](docs/film-studies.md) at 30 frames per second (150 frames, 240,000 stereo pairs at 48 kHz) and mix verified CC0 [field recordings](docs/field-recordings.md).
+Three five-second shots share the [DXR film camera and DirectCompute development pipeline](docs/film-studies.md) (150 frames at 30 fps, 240,000 stereo pairs at 48 kHz) and mix 14 verified CC0 [field recordings](docs/field-recordings.md) across 15 SHA-256 pinned cuts to 24-bit WAV and -14 LUFS masters.
 
 | Study | Subject and physics | Event frame | Stereo pair |
 | --- | --- | ---: | ---: |
-| [Spindrift](docs/spindrift.md) | Shallow-water wave crossing a rock sill, breaking lip, ballistic spray, foam transport, and refracted sunlight on sand. | 60 | 96,000 |
+| [Spindrift](docs/spindrift.md) | Shallow-water wave over a rock sill, breaking lip, ballistic spray, foam transport, and refracted sunlight on sand. | 60 | 96,000 |
 | [Cinder](docs/cinder.md) | Pressurized wood split in a brick firebox, buoyant reactive gas plume, cooling carbon sparks, and glowing clinker. | 66 | 105,600 |
 | [Patina](docs/patina.md) | Roof drop striking a brass ship's compass with slow-motion rim spreading, ejected beads, and editable finish parameters. | 75 | 120,000 |
 
-Planning, audio mixing, and receipt verification run offline on any host. Frame rendering requires an authorized Windows x64 DXR adapter.
+Planning, audio mixing, and receipt verification run offline on any host; frame rendering requires an authorized Windows x64 DXR adapter.
 
 ```sh
 ./floki study spindrift plan
@@ -90,38 +97,28 @@ Planning, audio mixing, and receipt verification run offline on any host. Frame 
 ./floki study cinder sound TAKES OUT_DIR
 ```
 
-### Scenes, audits, and interactive world
+### Interactive world and CPU audits
 
 | Example | Scope | How to run |
 | --- | --- | --- |
-| [Kestrel](docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, conserved momentum checks, and 240 dry stereo blocks. | `./floki station-audit` |
+| [Tide Tower](docs/tide-tower.md) | Deterministic 60 Hz drawbridge simulation (240 Hz physics, save v2, cooperative reconciliation), 12 CC0 [harbor recordings](docs/tide-recordings.md), [Windows D3D11/WASAPI player](pkg/desktop/README.md), and [offline Steam checks](docs/steam.md). | `blood --frozen --read-only-store test pkg/graph pkg/render/tide_view_tests.blood` |
+| [Kestrel](docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, momentum conservation checks, and procedural stereo Foley. | `./floki station-audit` |
 | [After Rain](docs/after-rain.md) | Ten-second dusk clearing take across 43:30 and 9:16 gates sharing 2,400 simulation ticks, 480,000 stereo pairs, and paired light checks. | `./floki rain-audit` |
-| [Rainlight](docs/rainlight.md) | Eight-second macro lamp and pool on Windows DXR paired with 15 pinned CC0 [field and acoustic instrument recordings](docs/rainlight-credits.md). | `./floki rainlight sound RECORDINGS OUT_DIR` |
-| [Tide Tower](docs/tide-tower.md) | Deterministic 60 Hz drawbridge simulation (240 Hz physics, save v2, cooperative reconciliation) with a [Windows D3D11/WASAPI desktop host](pkg/desktop/README.md) and [offline Steam packaging checks](docs/steam.md). | `blood --frozen --read-only-store test pkg/graph pkg/render/tide_view_tests.blood` |
-| [Helio](docs/helio.md) | Self-contained CPU regression writing GLB snapshots, USDA and OpenVDB volume, mixed-precision EXR plates, composited PNGs, 24-bit WAV, and a SHA-256 manifest. | `./floki helio out-helio` |
-| [Calibration room](examples/room.json) | Serialized two-shot room for [CPU inspection](pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails default cue quota and framing gates by design. Tracked in [asset provenance](docs/provenance.md). | `./floki probe examples/room.json` |
+| [Helio](docs/helio.md) | Offline CPU regression exporting GLB snapshots, USDA/OpenVDB volume, mixed-precision EXR plates, composited PNGs, 24-bit WAV, and a SHA-256 manifest. | `./floki helio out-helio` |
+| [Calibration room](examples/room.json) | Two-shot world for [CPU inspection](pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails default cue quota and framing gates by design. Tracked in [provenance](docs/provenance.md). | `./floki probe examples/room.json` |
 
 ## Agent workflow
 
-Floki exposes scenes to coding agents and external editors through one-shot CLI commands (`floki session`) and a warm stdio MCP server (`floki daemon --stdio`). Both modes run in-process on a validated world and never spawn subprocesses, open network sockets, or allocate a GPU.
-
-The MCP server handles newline-delimited JSON-RPC under both tested protocol profiles: [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) (`server/discover`, `tools/list`, `tools/call`) and [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) (`initialize`, `notifications/initialized`, `tools/call`).
-
-Connect in read-only mode to inspect a scene while blocking all mutations:
+Floki exposes scenes to coding agents through one-shot commands (`floki session`) and a warm stdio MCP server (`floki daemon --stdio`). Both run in-process on a validated world with no subprocesses, network sockets, or GPU allocation, and support both tested MCP profiles: [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) (`server/discover`, `tools/list`, `tools/call`) and [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) (`initialize`, `notifications/initialized`, `tools/call`).
 
 ```sh
 ./floki daemon --stdio examples/room.json --name lab --read-only
-```
-
-For reversible edits, attach a private journal with `--state`:
-
-```sh
 ./floki daemon --stdio examples/room.json --name lab --state lab.session
 ```
 
-Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require the current `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries. Edits accept structured field paths or a bounded Psychoscript subset covering exposure, camera lens, and light energy. The [seven-message MCP replay](docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm with the original world digest. Reopening the journal with `--read-only` returns 35 mm on queries and rejects edit attempts while leaving `examples/room.json` untouched on disk. See [agent sessions](docs/agent-session.md) for the full tool catalog, journal recovery, and Blood planner API.
+Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. The [seven-message MCP replay](docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See [agent sessions](docs/agent-session.md) for the full tool catalog and Blood planner API.
 
-Give a coding agent this prompt from a clean checkout:
+Starter prompt from a clean checkout:
 
 ```text
 Read AGENTS.md. Confirm Blood 0.0.25 and the workspace lock. Fetch the
@@ -133,61 +130,118 @@ and the scene untouched. Do not start a GPU job or contact a game service.
 
 ## GPU backends
 
-Shader generation, reflection auditing, scene packing, and CPU tests run offline without a graphics device. Hardware execution requires explicit opt-in (`--enable-hardware`) on a supported adapter.
+Shader generation, reflection auditing, scene packing, and CPU tests run offline. Hardware execution requires explicit opt-in (`--enable-hardware`) on a supported adapter.
 
-| Backend | Platform | Capabilities and guides |
+| Backend | Platform | Guides |
 | --- | --- | --- |
-| Direct3D 12, DXR, DirectCompute, and NVENC | Windows x64 | [DXR inline ray queries](docs/dxr-query.md), linear [film camera and DirectCompute development](docs/film-studies.md), [resident DirectCompute chains](docs/direct-compute.md) (FLIP, Pyro, skinning, baking), [DXGI/NVENC probes](docs/windows-probe.md), [paired H.264/HEVC NVENC encoding](docs/nvenc.md), and the [D3D11 desktop player](pkg/desktop/README.md). |
-| Vulkan 1.4 compute and ray queries | Windows x64 | [Offline Slang-to-SPIR-V build plans](pkg/cli/README.md#prepare-and-audit-an-offline-compute-program), [resident Vulkan compute chains](docs/vulkan-compute.md), [inline ray queries](docs/vulkan-query.md), [Vulkan v1 frame preparation](docs/vulkan-frame.md), [loader diagnostics](docs/vulkan-probe.md), and the [standalone Vulkan RT library](pkg/gpu/vulkan/README.md). |
-| Apple Metal 3 and VideoToolbox | macOS on Apple silicon | [Metal 3 and VideoToolbox diagnostics](docs/apple-probe.md), [Metal inline ray queries](docs/metal-query.md), [paired H.264/HEVC VideoToolbox encoding](docs/videotoolbox.md) (shared BGRA IOSurface or NV12 upload), and the [opt-in Blood Metal v1 renderer](pkg/gpu/README.md#render-a-v1-scene-on-apple-silicon). |
+| Direct3D 12, DXR, DirectCompute, and NVENC | Windows x64 | [DXR ray queries](docs/dxr-query.md), [film camera and development](docs/film-studies.md), [resident DirectCompute chains](docs/direct-compute.md) (FLIP, Pyro, skinning, baking), [DXGI/NVENC probes](docs/windows-probe.md), [paired NVENC encoding](docs/nvenc.md), [D3D11 desktop player](pkg/desktop/README.md). |
+| Vulkan 1.4 compute and ray queries | Windows x64 | [Offline Slang-to-SPIR-V plans](pkg/cli/README.md#prepare-and-audit-an-offline-compute-program), [resident Vulkan compute](docs/vulkan-compute.md), [inline ray queries](docs/vulkan-query.md), [Vulkan v1 frame prep](docs/vulkan-frame.md), [loader probe](docs/vulkan-probe.md), [standalone Vulkan RT](pkg/gpu/vulkan/README.md). |
+| Apple Metal 3 and VideoToolbox | macOS on Apple silicon | [Metal and VideoToolbox probe](docs/apple-probe.md), [Metal ray queries](docs/metal-query.md), [paired VideoToolbox encoding](docs/videotoolbox.md), [opt-in Metal v1 renderer](pkg/gpu/README.md#render-a-v1-scene-on-apple-silicon). |
 
-For single-frame rendering, storyboards, and device benchmarking through the CLI, see the [device guide](pkg/cli/README.md#render-on-a-supported-device). Supporting pipeline guides cover [paired MOV muxing](docs/mux.md), [two-camera frame sharding](docs/shards.md), [ABBA benchmark review](docs/benchmark.md), and the offline [Roblox asset forge and Studio bridge](docs/roblox-bridge.md).
-
-## Recorded sound
-
-The five-second film studies, Rainlight, and Tide Tower mix verified CC0 location recordings, Foley, and acoustic instrument takes at 48 kHz; no third-party audio is bundled in Git. Each prepared float32 cut is verified by byte length and SHA-256 before mixing to 24-bit WAV output, with premaster stems and -14 LUFS masters for the film studies and Rainlight.
-
-| Production | Sources and verification | Credits and pins |
-| --- | --- | --- |
-| Spindrift, Cinder, and Patina | 14 CC0 Freesound recordings and 15 pinned cuts (240,000 stereo pairs per 5 s study). | [Field recordings](docs/field-recordings.md) |
-| Rainlight | 15 CC0 field recordings and VSCO 2 Community Edition acoustic takes (384,000 stereo pairs). | [Rainlight recording credits](docs/rainlight-credits.md) |
-| Tide Tower | 12 CC0 Freesound cuts for [offline 180 s CPU export](pkg/cli/README.md#export-recorded-sound) and [optional Windows WASAPI playback](pkg/desktop/README.md#enable-local-sound). | [Tide Tower recording credits](docs/tide-recordings.md) |
-
-Kestrel, After Rain, and Helio generate procedural CPU Foley directly in code so their offline verification commands require no external audio pack.
+See the [device guide](pkg/cli/README.md#render-on-a-supported-device) for single-frame renders, storyboards, and benchmarks, plus [MOV muxing](docs/mux.md), [two-camera sharding](docs/shards.md), [ABBA review](docs/benchmark.md), and the offline [Roblox Studio bridge](docs/roblox-bridge.md).
 
 ## Architecture
 
-The [workspace](workspace.blood) organizes 13 Blood packages in strict acyclic dependency order, with four external Blood 0.0.25 packages pinned in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). One simulation clock feeds multiple cameras and the audio mixer, and each layer has its own CPU tests.
+### End-to-end production pipeline
 
-| Packages | Responsibility |
-| --- | --- |
-| [core](pkg/core/README.md), [math](pkg/math/README.md) | Repeatable seeds, exact rational frame-to-tick and frame-to-sample clocks, scalar FFI layouts, and double-precision right-handed cameras. |
-| [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) | Procedural solids, scene stages, ECS world streaming, and 240 Hz solvers for [liquid](docs/fluid.md), [combustion](docs/volumes.md), cloth, strands, and breakable joints. |
-| [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md), [audio](pkg/audio/README.md) | Articulated morphology, facial actions, viseme migration, dual-gate edits (43:30 and 9:16), [compositing](docs/compositing.md), and 48 kHz mixing with BS.1770-4 metering. |
-| [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) | Typed shader IR, Slang/HLSL/MSL emission, DXR/Vulkan/Metal/DirectCompute/NVENC/VideoToolbox hosts, [CPU indirect light transport](docs/indirect.md), material baking, and film and game scene builders. |
-| [interop](pkg/interop/README.md) | Supported profiles of [USDA, OpenVDB, GLB, OpenEXR, PNG](docs/interop.md), and [MOV muxing](docs/mux.md). |
-| [verify](pkg/verify/README.md), [cli](pkg/cli/README.md) | Framing, motion, audio, [asset provenance](docs/provenance.md), [ABBA review](docs/benchmark.md), MCP sessions, and workspace audits. |
-| [desktop](pkg/desktop/README.md) | Standalone Windows D3D11 and WASAPI application host for interactive Tide Tower play, offscreen capture, and timed route runs. |
+```mermaid
+flowchart LR
+  subgraph author["Authoring and control"]
+    blood["Blood scene API"]
+    mcp["CLI and stdio MCP"]
+  end
 
-Every native adapter and shader file (`C`, `Objective-C`, `HLSL`, and `Slang`), package manifest, and build script is pinned by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
+  subgraph core["Deterministic core (CPU)"]
+    clock["240 Hz simulation and rational clock"]
+    audit["Offline CPU audit and provenance"]
+  end
+
+  subgraph gpu["Native GPU backends (opt-in)"]
+    d3d["Direct3D 12, DXR, DirectCompute, NVENC"]
+    vk["Vulkan 1.4 compute and ray queries"]
+    mtl["Apple Metal 3 and VideoToolbox"]
+  end
+
+  subgraph finish["Resolve and sound"]
+    resolve["Linear film resolve (4-pass compute)"]
+    sound["48 kHz CC0 recorded audio and Foley"]
+  end
+
+  out["Verified output (PNG, EXR, WAV, MOV, GLB, USDA)"]
+
+  blood --> clock
+  mcp --> clock
+  clock --> audit
+  clock --> d3d
+  clock --> vk
+  clock --> mtl
+  clock --> sound
+  d3d --> resolve
+  vk --> resolve
+  mtl --> resolve
+  resolve --> out
+  sound --> out
+  audit --> out
+```
+
+### Workspace dependency graph
+
+The [workspace](workspace.blood) orders 13 Blood packages as a strict DAG, backed by four pinned Blood 0.0.25 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `cli` and `desktop` hold host capabilities (`Fs`, `Stdio`, `Env`); all 11 library packages have zero host caps.
+
+```mermaid
+flowchart TD
+  subgraph libs["Library packages (zero host caps)"]
+    core["core: seeds, rational clocks, FFI"]
+    math["math: f64 cameras and transforms"]
+    gpu["gpu: shader IR, DXR, Vulkan, Metal"]
+    graph["graph: solids, stages, ECS world"]
+    physics["physics: 240 Hz fluid, fire, cloth, fracture"]
+    rig["rig: morphology, facial actions, visemes"]
+    audio["audio: 48 kHz mix, BS.1770-4"]
+    interop["interop: USDA, VDB, GLB, EXR, PNG, MOV"]
+    cinema["cinema: dual-gate edits and compositing"]
+    render["render: CPU transport, baking, scenes"]
+    verify["verify: framing, motion, provenance, ABBA"]
+  end
+
+  subgraph hosts["Host entry packages (Fs, Stdio, Env)"]
+    cli["cli: commands, MCP daemon, workspace audits"]
+    desktop["desktop: Windows D3D11 and WASAPI player"]
+  end
+
+  core --> math
+  core --> gpu
+  math --> graph
+  graph --> physics
+  graph --> rig
+  graph --> audio
+  graph --> interop
+  physics --> cinema
+  rig --> cinema
+  cinema --> render
+  gpu --> render
+  render --> verify
+  audio --> verify
+  interop --> verify
+  verify --> cli
+  cli --> desktop
+```
+
+Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every native adapter, shader, package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
 
 ## Platforms
 
 | Host | Build requirements | Scope |
 | --- | --- | --- |
-| Linux x86-64 | Blood 0.0.25, its native toolchain, and matching standard library | [Linux CI](.github/workflows/ci.yml) builds the CLI and runs CPU tests, linting, DAG validation, source audits, and guide checks on Ubuntu 24.04. Platform-specific device tests are skipped. |
-| Windows x64 | Clang with C23 support, `lld-link`, MSVC C++ Build Tools, and Windows SDK | CPU tests, CLI, and Tide Tower desktop player. Opt-in device paths cover D3D12/DXR, DirectCompute, optional [Vulkan](pkg/gpu/vulkan/README.md), and [NVENC](docs/nvenc.md). |
-| macOS on Apple silicon | Blood arm64, Xcode Command Line Tools, and macOS SDK | CPU tests and CLI. [Metal](docs/apple-probe.md), [inline ray queries](docs/metal-query.md), and [VideoToolbox](docs/videotoolbox.md) require separate device runs on an authorized Mac. |
+| Linux x86-64 | Blood 0.0.25, native toolchain, matching standard library | [Linux CI](.github/workflows/ci.yml) builds the CLI and runs CPU tests, lint, DAG, source audit, and guide checks on Ubuntu 24.04. |
+| Windows x64 | Clang (C23), `lld-link`, MSVC C++ Build Tools, Windows SDK | CPU tests, CLI, Tide Tower desktop player, and opt-in D3D12/DXR, DirectCompute, [Vulkan](pkg/gpu/vulkan/README.md), and [NVENC](docs/nvenc.md). |
+| macOS (Apple silicon) | Blood arm64, Xcode Command Line Tools, macOS SDK | CPU tests, CLI, and opt-in [Metal](docs/apple-probe.md), [ray queries](docs/metal-query.md), and [VideoToolbox](docs/videotoolbox.md). |
 
-Roblox hosts its own game runtime; the [Studio bridge](docs/roblox-bridge.md) prepares assets and requests offline.
+Roblox runs its own runtime; the [Studio bridge](docs/roblox-bridge.md) prepares assets and requests offline.
 
 ## Development
 
-Read [AGENTS.md](AGENTS.md) before changing code or guides. Blood 0.0.25 uses `--frozen` to enforce locked, cached dependencies. `blood --frozen check` synchronizes the store with the checkout. Pass `--read-only-store` on subsequent commands against that snapshot and repeat `check` after any edit.
-
-The [lint configuration](blood-lint.json) enables the Blood lexicon. The [clock property tests](pkg/verify/clock_properties_tests.blood) exercise rational frame and sample boundaries with Blood's test-only `verify` package.
-
-The [dependency audit](pkg/cli/dag.blood) verifies package folders, manifests, capability grants, and the full compiler dependency graph. The [source audit](pkg/cli/source_audit.blood) checks every committed file against pinned manifests, artwork, and native adapter blobs. Run the local workspace checks from the repository root:
+Read [AGENTS.md](AGENTS.md) before changing code or guides. Run `blood --frozen check` after any edit to sync the store, then pass `--read-only-store` on subsequent commands. [blood-lint.json](blood-lint.json) enables the Blood lexicon, and [clock property tests](pkg/verify/clock_properties_tests.blood) check clock boundaries with test-only `verify`.
 
 ```sh
 blood --frozen check
@@ -200,14 +254,12 @@ blood --frozen --read-only-store lint
 blood --frozen --read-only-store test pkg/core
 ```
 
-Set `BLOOD_NO_VERDICT_CACHE=1` for fresh test verdicts. The last command targets CPU tests in `pkg/core`. Running the full `blood --frozen --read-only-store test` suite on Windows or macOS selects hardware tests, so reserve full runs for machines configured for device checks.
+Set `BLOOD_NO_VERDICT_CACHE=1` for fresh verdicts. Full `blood --frozen --read-only-store test` on Windows or macOS selects hardware tests, so target individual packages on hosts without a reserved GPU.
 
-The [Linux workflow](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`namespace-semicolon`, `explicit-visibility`), standalone shader builder, DAG, committed source tree, guide coverage, lint findings (`schema_version` 1), and CPU test suite.
-
-Update matching guides in the same pull request whenever changing a package, command, ABI, backend, build tool, or verification step. CI enforces coverage through [check-docs](pkg/cli/README.md#keep-guides-aligned-with-code). Keep machine-specific paths and generated reports outside Git.
+[Linux CI](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`namespace-semicolon`, `explicit-visibility`), standalone shader builder, [DAG](pkg/cli/dag.blood), [source audit](pkg/cli/source_audit.blood), [guide coverage](pkg/cli/README.md#keep-guides-aligned-with-code), lint (`schema_version` 1), and CPU tests. Keep matching guides updated in the same pull request, and keep generated reports outside Git.
 
 See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 
-Choose [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`). Preserve third-party notices, including the [NVENC header notice](pkg/gpu/win/floki_nvenc_abi.h).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`). Retain third-party notices, including the [NVENC header notice](pkg/gpu/win/floki_nvenc_abi.h).
