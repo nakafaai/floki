@@ -9,7 +9,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 | `abi` | [Core](../pkg/core/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. |
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
-| `verify` | [Verification tests](../pkg/verify/package.blood) | Generate and shrink clock inputs and compare them with independent arithmetic. Only the test target depends on this package. |
+| `verify` | [Clock tests](../pkg/verify/package.blood) and [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) | Exercise clock arithmetic, FLIP group indexing and rounded buffer budgets. Both dependencies are test-only. |
 
 ### Why some operations stay local
 
@@ -17,6 +17,14 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 - **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+
+### Vulkan compute calls
+
+The [Vulkan compute executor](../pkg/gpu/vk_compute.blood) reuses the query device and its checked budgets. [Transfer commands](../pkg/gpu/vk_compute_commands.blood) use the existing indirect-call capability. The [reviewed identities](../pkg/gpu/vk_compute_artifact.blood) cover the Slang source, reflection bytes and complete SPIR-V module. Rebuild and compare all three whenever a generator or compiler changes. The device check and its comparison limits are in the [compute guide](vulkan-compute.md).
+
+### Windows compute calls
+
+The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existing loader and the existing indirect-call grant. The [device module](../pkg/gpu/dx_compute_device.blood) adds typed calls for pipeline binding, root constants and predication. The [shader pins](../pkg/gpu/dx_compute_pins.blood) cover the emitted source, Slang reflection and DXIL. Validate offline and inspect final readbacks separately before adopting a changed program.
 
 ### Apple host calls
 
@@ -42,7 +50,7 @@ The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SH
 
 The two original Floki wordmarks for [dark](assets/floki-dark.svg) and [light](assets/floki-light.svg) backgrounds use vector paths and local gradients. They contain no fonts, embedded images, scripts or external resources. Check each theme at small sizes and review both the XML and the corresponding blob pin when editing the artwork.
 
-The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox with a Metal upload into the two image planes. Its [typed service](../pkg/gpu/apple_encode_abi.blood) declares 47 new framework symbols and five selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
+The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple_encode_abi.blood) declares 48 framework symbols and seven selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
 
 ## Native v1 entry points
 

@@ -10,9 +10,15 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
+Call [`cinder_scene(seconds)`](cinder.blood) for one [Cinder](../../docs/cinder.md) shutter sample from 0 through 5 seconds. The [vent locations](cinder_fuel.blood) follow the same growth lines as the fissures. The [volume builder](cinder_volume.blood) converts mass, temperature and power into cell-centred film coefficients.
+
+Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a checked snapshot to [measure Cinder scene construction](cinder_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
+
 [Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
 
 [Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
+
+[Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. [Run the controls](../../docs/spindrift.md#reproduce-the-controls) to check refraction, sight lines and the air-to-foam transition or measure host preparation.
 
 [Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal.
 

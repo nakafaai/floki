@@ -1,0 +1,146 @@
+namespace floki_gpu
+
+// PCG solves for the impulse p * dt / (rho * h), in metres per second.
+// The original pressure-product entry applies the free-surface Laplacian.
+// Compact summaries combine two sums, a maximum and a sticky fault bit.
+// Every lane participates in every group barrier, including the tail.
+priv fn dx_compute_fold() -> str {
+    """
+    groupshared float4 scratch[64];
+    void foldGroup(uint i, float4 value) {
+        uint lane = i & 63u;
+        scratch[lane] = value;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint step = 32u; step != 0u; step >>= 1u) {
+            if (lane < step) {
+                float4 a = scratch[lane];
+                float4 b = scratch[lane + step];
+                scratch[lane] = float4(a.xy + b.xy, max(a.zw, b.zw));
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (lane == 0u) partials[i >> 6u] = scratch[0];
+    }
+    """
+}
+
+priv fn dx_compute_inflow() -> str {
+    """
+    uint3 coord(uint i, uint3 dims) {
+        return uint3(i % dims.x, i / (dims.x * dims.z), (i / dims.x) % dims.z);
+    }
+    float inflow(uint i, uint3 dims) {
+        uint3 c = coord(i, dims);
+        uint x = c.x + (dims.x + 1u) * (c.z + dims.z * c.y);
+        uint xCount = (dims.x + 1u) * dims.y * dims.z;
+        uint y = xCount + i;
+        uint z = xCount + dims.x * (dims.y + 1u) * dims.z
+            + c.x + dims.x * (c.z + (dims.z + 1u) * c.y);
+        return (field[x] - field[x + 1u])
+            + (field[y] - field[y + dims.x * dims.z])
+            + (field[z] - field[z + dims.x]);
+    }
+    """
+}
+
+priv fn dx_compute_seed() -> str {
+    """
+        uint3 size = params.layoutInfo.yzw;
+        uint3 xyz = coord(i, size);
+        uint3 stride = uint3(1u, size.x * size.z, size.x);
+        float diagonal = 0.0f;
+        float b = 0.0f;
+        if ((ranges[i] & 0x80000000u) != 0u) {
+            [unroll]
+            for (uint axis = 0u; axis < 3u; ++axis) {
+                if (xyz[axis] > 0u) {
+                    if (cells[i - stride[axis]].w >= 0.0f) diagonal += 1.0f;
+                }
+                if (xyz[axis] + 1u < size[axis]) {
+                    if (cells[i + stride[axis]].w >= 0.0f) diagonal += 1.0f;
+                }
+            }
+            b = inflow(i, size);
+        }
+        float inv = diagonal > 0.0f ? 1.0f / diagonal : 0.0f;
+        float r = diagonal > 0.0f ? b : 0.0f;
+        state[i] = float4(r, inv, b, isfinite(b) ? 0.0f : 1.0f);
+        search[i] = r * inv;
+        potential[i] = 0.0f;
+    """
+}
+
+priv fn dx_compute_measure() -> str {
+    """
+        float4 v = float4(0.0f);
+        if (i < params.layoutInfo.x) {
+            float4 s = state[i];
+            v = float4(s.x * s.x * s.y, search[i] * product[i], abs(s.x), s.w);
+            if (!all(isfinite(v))) v.w = 1.0f;
+        }
+        foldGroup(i, v);
+    """
+}
+
+priv fn dx_compute_reduce() -> str {
+    """
+        float4 v = float4(0.0f);
+        if (i < params.layoutInfo.x) v = values[i];
+        foldGroup(i, v);
+    """
+}
+
+priv fn dx_compute_advance() -> str {
+    """
+        float4 v = float4(0.0f);
+        if (i < params.layoutInfo.x) {
+            float4 m = summary[0];
+            float4 s = state[i];
+            bool done = m.z <= asfloat(params.layoutInfo.y);
+            bool ok = all(isfinite(m)) && m.w == 0.0f && (done || (m.x > 0.0f && m.y > 0.0f));
+            float alpha = (!done && ok) ? m.x / m.y : 0.0f;
+            float p = potential[i] + alpha * search[i];
+            s.x -= alpha * product[i];
+            float active = abs(s.x) > asfloat(params.layoutInfo.y) ? abs(s.x) : 0.0f;
+            bool exhausted = params.layoutInfo.z != 0u && active != 0.0f;
+            if (exhausted || !ok || !isfinite(p) || !isfinite(s.x)) s.w = 1.0f;
+            potential[i] = p;
+            state[i] = s;
+            // The final reduction's high 64 bits are zero only when all
+            // residuals pass the tolerance and the fault bit is clear.
+            v = float4(s.x * s.x * s.y, 0.0f, active, s.w);
+        }
+        foldGroup(i, v);
+    """
+}
+
+priv fn dx_compute_direction() -> str {
+    """
+        float4 before = previous[0];
+        float4 after = updated[0];
+        float4 s = state[i];
+        if (after.z <= asfloat(params.layoutInfo.y) || after.w != 0.0f || !(before.x > 0.0f)) {
+            search[i] = 0.0f;
+        } else {
+            search[i] = s.x * s.y + (after.x / before.x) * search[i];
+        }
+    """
+}
+
+// Re-evaluate the divergence on the corrected MAC faces. A small recurrence
+// residual alone does not establish convergence in binary32. The terminal
+// certificate contains initial and final squared flux, peak flux and faults.
+priv fn dx_compute_residual() -> str {
+    """
+        float4 v = float4(0.0f);
+        if (i < params.layoutInfo.x) {
+            float4 s = state[i];
+            float r = 0.0f;
+            if ((ranges[i] & 0x80000000u) != 0u) r = inflow(i, params.layoutInfo.yzw);
+            v = float4(s.z * s.z, r * r, abs(r), s.w);
+            if (!all(isfinite(v))) v.w = 1.0f;
+        }
+        foldGroup(i, v);
+    """
+}

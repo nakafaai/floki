@@ -10,7 +10,7 @@ In a Blood host, call [`floki_cli.mux_windows` or `floki_cli.mux_apple`](../pkg/
 
 On Windows, the [paired encoder diagnostic](nvenc.md#check-a-movie-pair) exercises this path with two test patterns, different codecs and exact stereo markers. It writes the movies and returns the digests of the verified files.
 
-The [report checks](../pkg/gpu/encode_receipt.blood) validate the selected device, profile, packet count, drain status, total byte limit and per-picture fence or generation. A Windows lock status is diagnostic. An Apple report must confirm hardware for each stream. The adapters transfer the bitstreams into two movies together. If either fails there is no pair to write. Save any diagnostic metadata before transferring ownership. These checks cover consistency within a trusted host. They cannot authenticate the creator of a report or establish the quality of a decode.
+The [report checks](../pkg/gpu/encode_receipt.blood) validate the selected device, profile, packet count, drain status, total byte limit and per-picture fence or generation. A Windows lock status is diagnostic. An Apple report must confirm hardware for each stream and the exact requested input mode. A [Metal pair](videotoolbox.md#send-one-gpu-frame-to-both-codecs) must also show simultaneous sessions, one frame in flight per stream and matching IOSurface IDs at each frame. A serial retry is specific to the NV12 upload path. The adapters transfer the bitstreams into two movies together. If either fails there is no pair to write. Save any diagnostic metadata before transferring ownership. These checks cover consistency within a trusted host. They cannot authenticate the creator of a report or establish the quality of a decode.
 
 ## Prepare a camera
 

@@ -1,0 +1,98 @@
+namespace floki_gpu.apple_probe
+
+test "Apple streaming reserves both token ranges and one image, with exact budget and consent checks" {
+    let extent = floki_core.Extent { width: 192, height: 128 }
+    let options = StreamOptions { registry_id: 0x100000008, frame_limit: 8 }
+    assert (try stream_reserve(options, extent, options.registry_id)) == .Err(video_error(VIDEO_FIRST, .Disabled, 0))
+    options.allow_hardware = true
+    assert (try stream_reserve(options, extent, 1)) == .Err(video_error(VIDEO_FIRST, .Device, 0))
+    let bytes: u64 = 98304 + 2 * (176 + 8)
+    options.working_limit_bytes = bytes
+    assert stream_reserve(options, extent, options.registry_id)? == bytes
+    options.working_limit_bytes -= 1
+    assert (try stream_reserve(options, extent, options.registry_id)) == .Err(video_error(VIDEO_FIRST, .Budget, 0))
+    options.frame_limit = 0
+    assert (try stream_reserve(options, extent, options.registry_id)) == .Err(video_error(VIDEO_FIRST, .Clock, 0))
+    options.frame_limit = 1000001
+    assert (try stream_reserve(options, extent, options.registry_id)) == .Err(video_error(VIDEO_FIRST, .Clock, 0))
+    extent.width = 191
+    assert (try stream_reserve(options, extent, options.registry_id)) == .Err(video_error(VIDEO_FIRST, .Extent, 0))
+}
+
+priv fn check_receipt(receipt: StreamReceipt, slot: u64, index: u64, fps: u32, codec: u32, bytes: [u8]) {
+    let packet = receipt.packet
+    assert receipt.fps == fps && receipt.codec == codec
+    assert packet.frame.to_u64() == index && packet.pts == index && packet.dts == index && packet.duration == 1
+    assert packet.offset == 0 && packet.length > 4 && packet.length < bytes.len()
+    assert packet.surface_id != 0 && packet.gpu_generation == (slot << 32) + index + 1
+    assert bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 1
+    assert bytes[packet.length] == 0x5a && bytes[bytes.len() - 1] == 0x5a
+}
+
+@target(os: "macos")
+test "Apple streaming uses two independent clocks, drains after a short pair and restarts a closed slot" {
+    provide { std.Unsafe } {
+        provide { Runtime, Metal, RayMetal, Video, Compression } {
+            let extent = floki_core.Extent { width: 192, height: 128 }
+            let renderer = Renderer.open(QueryOptions { allow_hardware: true }, extent)?
+            defer Renderer.close(move renderer)?
+            let options = StreamOptions {
+                allow_hardware: true, registry_id: renderer.memory()?.registry_id, frame_limit: 4,
+            }
+            let encoder = FrameEncoder.open(renderer, options)?
+            defer FrameEncoder.close(move encoder)?
+            assert (try encoder.open_slot(2, 0, 30)) == .Err(StreamError.Invalid)
+            assert (try encoder.open_slot(0, 2, 30)) == .Err(StreamError.Invalid)
+            assert (try encoder.open_slot(0, 0, 0)) == .Err(StreamError.Invalid)
+            assert (try encoder.open_slot(0, 1, 241)) == .Err(StreamError.Invalid)
+            encoder.open_slot(0, floki_gpu.H264, 30)?
+            assert encoder.slot_info(0)? == StreamInfo {
+                codec: floki_gpu.H264, fps: 30, next: 0, needs_key: true, engine_count: .None,
+            }
+            assert (try encoder.slot_info(1)) == .Err(StreamError.Unavailable { slot: 1 })
+            assert (try encoder.open_slot(0, floki_gpu.HEVC, 60)) == .Err(StreamError.Busy { slot: 0 })
+            let a = Vec.filled<u8>(262144, 0x5a)
+            let b = Vec.filled<u8>(262144, 0x5a)
+            assert (try encoder.encode_frame(mut renderer, 0, false, mut a.items.slice_mut(0, a.len()))) ==
+                .Err(StreamError.NoFrame)
+            let .Some(draw) = paint_video_frame(0)? else { fail ProbeError.Invalid { at: .Shape } }
+            renderer.submit(draw)?
+            assert (try encoder.encode_pair(mut renderer, false,
+                mut a.items.slice_mut(0, a.len()), mut b.items.slice_mut(0, b.len()))) ==
+                .Err(StreamError.Unavailable { slot: 1 })
+            let single = encoder.encode_frame(mut renderer, 0, false, mut a.items.slice_mut(0, a.len()))?
+            check_receipt(single, 0, 0, 30, floki_gpu.H264, a.view_of())
+            assert single.packet.idr
+            encoder.open_slot(1, floki_gpu.HEVC, 24)?
+            let saved = a.clone()
+            let short = try encoder.encode_pair(mut renderer, true, mut a.items.slice_mut(0, a.len()),
+                mut b.items.slice_mut(0, 3))
+            assert short is .Err(.Video(error)) && error.cause.step == .OutputLimit &&
+                error.cause.stream == 1 && error.drain == [0, 0] && !error.retained_in_flight
+            assert a == saved
+            assert encoder.slot_info(0)?.needs_key && encoder.slot_info(1)?.needs_key
+            for byte in b { assert byte == 0x5a }
+            a = Vec.filled<u8>(262144, 0x5a)
+            let pair = encoder.encode_pair(mut renderer, false,
+                mut a.items.slice_mut(0, a.len()), mut b.items.slice_mut(0, b.len()))?
+            check_receipt(pair[0], 0, 2, 30, floki_gpu.H264, a.view_of())
+            check_receipt(pair[1], 1, 1, 24, floki_gpu.HEVC, b.view_of())
+            assert pair[0].packet.idr && pair[1].packet.idr
+            assert pair[0].packet.surface_id == pair[1].packet.surface_id
+            assert !encoder.slot_info(0)?.needs_key && !encoder.slot_info(1)?.needs_key
+            encoder.close_slot(1)?
+            encoder.close_slot(1)?
+            assert (try encoder.close_slot(2)) == .Err(StreamError.Invalid)
+            encoder.open_slot(1, floki_gpu.HEVC, 60)?
+            b = Vec.filled<u8>(262144, 0x5a)
+            let reopened = encoder.encode_frame(mut renderer, 1, false, mut b.items.slice_mut(0, b.len()))?
+            check_receipt(reopened, 1, 0, 60, floki_gpu.HEVC, b.view_of())
+            assert reopened.packet.idr
+            let last = encoder.encode_frame(mut renderer, 0, true, mut a.items.slice_mut(0, a.len()))?
+            assert last.packet.idr && last.packet.frame == 3
+            assert (try encoder.encode_frame(mut renderer, 0, false, mut a.items.slice_mut(0, a.len()))) ==
+                .Err(StreamError.Exhausted { slot: 0 })
+            assert renderer.session.staging.is_none()
+        }
+    }
+}

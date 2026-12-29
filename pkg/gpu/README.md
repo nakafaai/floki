@@ -42,6 +42,18 @@ Use the [texture kernel](bake_slang.blood) with `floki shader-plan bake TARGET`.
 
 Slots are exact positive integers in binary32. Zero denotes unused space. The [host packet](../render/bake_dispatch.blood) enforces the cell limits, prefilters blockers by coverage and mask, and supplies a dummy row for an empty blocker view while keeping its count zero. The kernel writes zero to unoccupied texels. Its signed subarea test assigns a shared edge to one triangle. Plane depth uses the supplied unit sample, with both bias and radius included. Rounding near edges and channel thresholds still needs explicit comparison with the CPU plate.
 
+## Run resident DirectCompute passes
+
+Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP, Pyro, skinning and baking. The [DirectCompute guide](../../docs/direct-compute.md) covers packet layouts, GPU pressure solving, skinned blockers, the final readback and the independent CPU oracle. The queue checks shader model 6.6 without requiring DXR. The existing [ray query](../../docs/dxr-query.md) still checks DXR separately.
+
+## Chain Vulkan compute passes
+
+Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
+
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. Use [render_frames](vk_frame.blood) for a bounded batch or [VkFrameRenderer](vk_frame_renderer.blood) for a stream of one extent. The [frame guide](../../docs/vulkan-frame.md) covers device ownership, [physical device identification](vk_frame_identity.blood), decoded centre layers and tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
@@ -68,6 +80,8 @@ The water solver supplies the ratio of focused to flat irradiance in `FilmVertex
 
 ## Expose a linear film strip on Windows
 
+The optional [Cinder medium function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Insert `cinder_medium_slang()` after the noise definition and pass the interpolated gas, sample position in metres, shutter time in seconds and cell size in metres to `cinderMedium`. Any composed program requires its own compilation and admission review.
+
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
 
 ## Inspect hardware support on Windows
@@ -87,6 +101,44 @@ Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
+
+## Render a v1 scene on Apple silicon
+
+The [Blood renderer](apple_render.blood) is an opt-in alternative for the Apple paint passes. The [existing driver](driver.blood) still handles native v1 calls. Run on a supervised main thread with Metal 3 on Apple silicon. All names below are in `floki_gpu.apple_probe`.
+
+1. Prepare a draw with [`RenderFrame.prepare`](apple_render_geometry.blood). Pass the v1 frame packet, instance slice, optional scene, surface slice and light slice in that order. With `.None`, leave both sidecar slices empty. With `.Some(scene)`, supply one surface per instance and up to eight lights. An empty light slice uses the scene lamp. The [camera](apple_render_camera.blood) and traversal builder preserve object order and build a separate tree of bounds with forward escape indices.
+2. Provide `Runtime`, `Metal`, `RayMetal` and `std.Unsafe`. Open `Renderer.open(options, extent)` and immediately defer `Renderer.close(move renderer)?`. Use [`QueryOptions`](apple_query.blood) with explicit hardware consent, the probed registry ID and an optional absolute working set cap. Each axis admits 1 through 8192 pixels. The [allocator](apple_render_storage.blood) charges three distinct private targets at 32, 16 and 4 bytes per pixel, the aligned scene upload and actual page rounding. Inspect `renderer.memory()` for current usage, recommended size and charged allocations.
+3. Call `renderer.submit(frame)?`. This [commits](apple_render_commands.blood) the three passes with fences between them. The next draw waits before reusing storage. Call `renderer.finish()?` to wait explicitly. For a CPU copy, `renderer.readback_rgba(mut dst)?` waits and blits into a reusable shared buffer allocated on demand. It writes only the first `width * height * 4` bytes in top-down RGBA order. Exit the process on `StillRunning`.
+
+[`render_msl()`](apple_render_program.blood) generates the three entries in memory. The same binding table controls the generated declarations and the Metal encoder. [Distance fields](apple_render_fields.blood), [traversal](apple_render_traversal.blood), [lighting](apple_render_lighting.blood) and [image filters](apple_render_filters.blood) take no external shader input.
+
+For paired hardware video, provide `Video` and `Compression` as well. Call [`renderer.encode_pair(request, draw, cancelled)`](apple_render_video.blood) once in a fresh process. Use a [Metal pair request](../../docs/videotoolbox.md#send-one-gpu-frame-to-both-codecs) with the renderer’s registry ID and extent. The request reserves encoder memory separately. The draw callback receives the next zero-based frame number. Return `.Ok(.Some(frame))` with that number in the packet, `.Ok(.None)` to cancel or `.Err(error)` for a preparation failure. The cancellation callback runs after both submissions. Return true to discard the entire result. The [scheduler](apple_encode_shared.blood) waits for both drains before the next draw. A successful report must pass `matches_metal(request)`. A failure retains the producer error and the encoder cleanup details. Exit the process if `video.retained_in_flight` is true.
+
+The [hardware tests](apple_render_video_tests.blood) show the complete call and failure paths. Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_video_tests.blood --engine native` on an authorized Mac.
+
+For incremental video, call [`FrameEncoder.open(renderer, options)`](apple_stream.blood) with the same providers, explicit hardware consent, registry ID and a per-slot frame limit of 1 through 1,000,000. Defer `FrameEncoder.close(move encoder)?`. The working limit covers two callback mailboxes and one shared BGRA image including allocation padding. Use an even width and height from 128 through 4096.
+
+1. Call `encoder.open_slot(slot, codec, fps)?` for slot 0 or 1, `floki_gpu.H264` or `floki_gpu.HEVC` and an integer rate from 1 through 240. Each successful open verifies hardware use. `encoder.slot_info(slot)?` reports the next tick and keyframe requirement. The physical engine count is unknown.
+2. Submit a draw, then call [`encoder.encode_frame(mut renderer, slot, force_key, mut dst)?`](apple_stream_write.blood) or `encoder.encode_pair(mut renderer, force_key, mut first, mut second)?`. Each receipt describes one Annex B access unit at the start of its destination. The slots keep separate clocks. A held image can supply another tick. Both sessions share one image for a pair.
+3. On failure neither destination changes. An attempted submission consumes a clock tick and its unique callback token. After an output limit error, provide more room for the next write, which forces a new keyframe. Exit the process if `retained_in_flight` is true. Use `encoder.close_slot(slot)?` to drain a slot before opening a fresh sequence at tick zero.
+
+### Check Metal packets on the CPU
+
+Use [`report.check_metal_packets(request)?`](apple_packet_checks.blood) to check a completed pair before handing its bytes to a consumer. This includes `matches_metal` for the device and session, then checks each tick, contiguous byte span, Annex B picture and IDR flag through the exact end of each stream. A decoder can still return all frames after losing a trailing byte. Retain the original packet lengths independently of the payload.
+
+For incremental writes, save `encoder.slot_info(slot)?` before each call. Pass the written access unit alone to `receipt.check_packet(slot, before, force_key, unit)?`. For two slots use `floki_gpu.apple_probe.check_stream_pair(receipts, before, force_key, first_unit, second_unit)?` to check the shared surface as well as both clocks. Compare any unused destination suffix separately. Keep the movie consumer, independent decode and byte comparisons as separate checks.
+
+For a Metal pair, set `request.record_sample_times = true` to retain one [Core Media timing record](apple_sample_timing.blood) in `stream.sample_times` per packet. The default retains no extra array entries. Budget for those records separately from the compressed output. Each incremental `StreamReceipt` includes its own `timing`. Save that field when serializing receipts. Earlier receipt files lack it.
+
+Each sample preserves value, timescale, flags and epoch for PTS, DTS and duration. The checks accept exact equivalent fractions and reject rounded times. An invalid sample DTS remains invalid in this record even when the packet uses DTS equal to PTS. Compare raw fields directly when identical representation matters.
+
+Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood pkg/gpu/apple_sample_timing_tests.blood --engine native` for [CPU packet controls](apple_packet_checks_tests.blood) and [timestamp tests](apple_sample_timing_tests.blood).
+
+### Exercise the renderer and encoder slots
+
+Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_stream_tests.blood --engine native` for the [two-clock hardware example](apple_stream_tests.blood) on an authorized Mac. The [failure tests](apple_stream_failure_tests.blood) use a CPU provider to check partial opens, inline callbacks and uncertain completion.
+
+Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood --engine native` for CPU checks. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
 
 ## Audit a camera exposure
 
