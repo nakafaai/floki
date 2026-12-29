@@ -60,6 +60,20 @@ Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with syntheti
 
 The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
 
+## Layered finishes on the film camera
+
+The [finish record](film_finish.blood) separates shared surface parameters from contact fractions at the vertices. Use a one-based `FilmTriangle.finish` into `FilmScene.finishes`. Zero selects the ordinary vertex material. A finish accepts diffuse and conductor triangles with zero `texture_scale`. Its grain size replaces that frequency. Assign adjacent faces by one-based index in `neighbours`, opposite each corner, only at bevels. Both faces must contain the same edge endpoints. Leave flat triangulation diagonals at zero.
+
+The [surface program](film_finish_program.blood) evaluates the same layers on direct and reflected paths. It estimates signed curvature from the normal field. At a shared crease it blends towards the adjoining normal within the requested radius. Four short visibility rays measure cavity occlusion. Dust favours sheltered surfaces, while the soil plane and gravity direct mud and water streaks. Liquid contact, scorch and artwork masks each have ten bits per vertex. A water film also covers the artwork.
+
+The shader changes surface normals, without moving the silhouette. Use actual geometry for larger edge profiles. The four-ray estimate can miss small occluders. Weathering uses world coordinates, so moving objects require care to avoid sliding grain. The contacts describe the current exposure. The caller retains their history.
+
+## Sunlight through water
+
+Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_solar.blood). The visibility ray keeps its direction and applies Fresnel loss at crossings. Each exit attenuates the preceding submerged segment using the liquid's linear transmittance per ten centimetres. A solid in the path blocks the light. The traversal also returns darkness if eight crossings do not resolve visibility. Use this model for separated bodies of water with outward normals.
+
+The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
+
 ## Expose a linear film strip on Windows
 
 The optional [Cinder medium function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Insert `cinder_medium_slang()` after the noise definition and pass the interpolated gas, sample position in metres, shutter time in seconds and cell size in metres to `cinderMedium`. Any composed program requires its own compilation and admission review.
@@ -83,3 +97,9 @@ Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
+
+## Audit a camera exposure
+
+[FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
+
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.

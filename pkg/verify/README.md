@@ -20,4 +20,6 @@ Run `blood --frozen --read-only-store test pkg/verify/clock_properties_tests.blo
 
 Use the [ABBA benchmark guide](../../docs/benchmark.md) to review repeated measurements on one host. The offline checks bind build and workload pins, complete movie, interactive or asset evidence, resource intervals and independent review. Synthetic runs cannot establish a speedup.
 
+For [Rainlight frame comparisons](../../docs/benchmark.md#rainlight-frame-comparison), freeze the [frame records](abba_rainlight.blood) from independently approved images. Use `.Rainlight` with `.FrameRender { samples_per_pixel: 128 }` for a 128-sample study. Push each complete leg through `AbbaAudit`. The `.RenderReadback` metric sums the application intervals for the exact planned indices, including completed readback. Full movie, presentation and release checks remain separate. Run the [frame fixtures](abba_rainlight_tests.blood) with `blood --frozen test pkg/verify/abba_rainlight_tests.blood --engine native`.
+
 Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps and policy checks.
