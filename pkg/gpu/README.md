@@ -98,6 +98,8 @@ For a moving subject, implement [FilmSequence](film_shutter.blood) and call `exp
 
 Publish the accumulated image only after the call succeeds. A callback error identifies the phase and its cause. Discard the frame on any error. If `retained_in_flight` is true, exit the isolated process. Its submitted resources and shared device must remain live until then.
 
+Both film entry points require Windows x64. With hardware enabled, a valid timeout and a Linux target, each returns `UnsupportedHost` before reading the shader or invoking a scene callback. You can still plan a shot, mix the sound and verify transferred frames on Linux.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.
