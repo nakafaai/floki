@@ -89,6 +89,14 @@ Each phase starts with a new game and a new evidence directory. Every phase reco
 
 ## Prepare a private VDF preview offline
 
+### Confirm partner access
+
+The Steam client alone cannot establish entitlement to a demo or depot. An authorized partner must complete [Valve onboarding](https://partner.steamgames.com/doc/gettingstarted/onboarding) and confirm access to the relevant products. A [demo](https://partner.steamgames.com/doc/store/application/demos) needs its own App ID associated with the base game, its own configuration and an accessible depot. Confirm that the tester has the correct package, that it contains the demo and depot, and that the Windows launch entry points to the reviewed player.
+
+Valve documents the build account permissions in [Uploading to Steam](https://partner.steamgames.com/doc/sdk/uploading). Review those grants separately from the tester's license. Confirm the [private branch](https://partner.steamgames.com/doc/store/application/branches) is password protected before assigning any build. Keep credentials and branch passwords outside manifests and logs. A local preview writes scripts. Running ContentBuilder in preview mode is a separate step that generates a manifest and logs. Neither establishes that the client installed the intended bytes.
+
+### Prepare the preview
+
 Use `preview` only with independent authorization. It reads a pinned grant, one separately approved x64 redistributable file and the pinned offline package. It performs no SDK discovery or builder invocation. Keep private identifiers, files and generated scripts outside Git and public outputs.
 
 | Grant field | Required value |
@@ -107,6 +115,8 @@ The operator must verify the association between the demo and its parent, access
 ## Client lifecycle and review
 
 The [client interface](../pkg/cli/steam_client.blood) has only an in-memory test provider here. A future authorized player host must independently verify its running executable, the approved adjacent runtime, launch context, installed build and callback thread. It must supply `SteamClient` in its own entry point. Neither Floki command line can select this service.
+
+Follow the [Steamworks API lifecycle](https://partner.steamgames.com/doc/sdk/api) in that host. Keep `steam_appid.txt` out of both the installation and working directory. Require successful initialization before reading [the running App ID](https://partner.steamgames.com/doc/api/ISteamUtils#GetAppID) and [the licensed app, build, beta and installed depots](https://partner.steamgames.com/doc/api/ISteamApps). A provider must reject a truncated depot list. Floki checks up to 256 distinct valid depot IDs and rechecks the demo launch context and absence of an override before accepting the session. Pump callbacks on the owner thread every frame and keep dispatching during idle periods. Shut down the API on exit.
 
 `steam_with_client` rejects an invalid target, a development App ID override, missing client, wrong demo, unapproved runtime or failed initialization. A successful initialization is paired with shutdown on every structured return. The subscription, demo, approved build, private beta and mounted depot must match before and after the callback. Call `steam_pump` on the initializing thread for each frame and propagate failures. A caught dispatch failure still invalidates the session. Dispatch count measures calls, not events.
 
