@@ -275,6 +275,14 @@ The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. I
 
 The four [Helio previews](../../docs/helio.md) and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md) and [security policy](../../.github/SECURITY.md) at their published paths.
 
+## Review a Windows v1 frame plan
+
+The [reference entry](dx_frame_reference.blood) calls the existing D3D12 driver in its own executable. From a checked tree on Windows x64, build it with `blood --frozen --read-only-store build floki_cli.dx_frame_reference.main --dev -o frame-reference.exe`. Run `./frame-reference.exe plan NEW_DIR default` from the repository root. Choose a new directory outside the checkout. The command writes the [native input words](dx_frame_inputs.blood) and `plan.json`, then prints the SHA-256 of the plan. It opens no device.
+
+The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+
+Before capture, independently review both trees, binaries, inputs, adapter and expected observations against the [source boundary](../../docs/source-boundary.md). Only with a device reservation, use `./frame-reference.exe capture NEW_DIR PLAN_SHA256 --enable-hardware default`. The reference selects the supported NVIDIA adapter with the most dedicated memory. Preserve the plan, process output, every raw RGBA8 file and the final `capture.json`, including all failed or partial runs. This diagnostic covers part of the D3D12 contract.
+
 ## Compare adapter evidence
 
 Run this pre-removal check with a clean checkout that still contains all twelve reviewed native and shader sources. Set `EVIDENCE` to an existing review directory outside the repository for the two measurement books and the listing. The commands open regular files up to 4 MiB each and never load a device.
