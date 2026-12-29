@@ -32,4 +32,4 @@
 
 ## Verification
 
-Run `blood --frozen --read-only-store test pkg/narrative --release --engine native` after syncing the workspace with `blood --frozen check`.
+Run `blood --frozen --read-only-store test pkg/narrative --release --engine native` and `blood --frozen --read-only-store lint --json` after syncing the workspace with `blood --frozen check`.
