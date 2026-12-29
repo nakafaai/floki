@@ -1,0 +1,206 @@
+/// Deterministic tiered reverse-priority greedy edge graph coloring,
+/// ascending-order vertex-to-face CSR wind adjacency, and XPBD `inv_denom`
+/// precomputation for race-free, 0-ULP CPU/GPU cloth simulation.
+namespace floki_cloth_xpbd
+
+/// Fibre class determining constraint compliance and graph-coloring priority tier.
+@derive(Copy, Eq)
+pub enum ClothFibre {
+    Warp,
+    Bias,
+    Bend,
+    Stitch,
+}
+
+/// Undirected constraint edge between two cloth vertex indices.
+@derive(Copy, Eq)
+pub struct ClothEdge {
+    pub a: u64
+    pub b: u64
+    pub fibre: ClothFibre
+}
+
+/// Indexed triangle topology for aerodynamic pressure evaluation.
+@derive(Copy, Eq)
+pub struct ClothFaceTopology {
+    pub nodes: [u64; 3]
+    pub stitch: bool = false
+}
+
+/// Compiled distance constraint with rest length and substep-scaled XPBD compliance.
+@derive(Copy, Eq)
+pub struct ClothConstraint {
+    pub edge: ClothEdge
+    pub rest_m: f32
+    /// XPBD compliance divided by `dt * dt`.
+    pub alpha: f32
+}
+
+/// Permutation of constraint edges into vertex-disjoint color buckets.
+/// Every pair of edges inside `order[color_offsets[c]..color_offsets[c + 1]]`
+/// shares no endpoint, so parallel GPU threads and sequential CPU sweeps write
+/// disjoint vertices and produce identical IEEE-754 results.
+pub struct EdgeColoring {
+    pub order: Vec<u32>
+    pub color_offsets: Vec<u32>
+}
+
+/// Compressed sparse row (CSR) map from each vertex to its incident triangle
+/// indices in strictly ascending face order, enabling zero-atomic wind gather
+/// on GPU with exact CPU addition order.
+pub struct VertexFaces {
+    pub offsets: Vec<u32>
+    pub indices: Vec<u32>
+}
+
+/// Precompute the exact XPBD inverse denominator `1.0 / ((wa + wb) + alpha)`.
+/// Returns `0.0` for inactive links (`wa == 0.0 && wb == 0.0` or invalid scalar),
+/// matching the GPU SRAM link cache skip sentinel (`sLkDenom == 0.0`).
+pub fn precompute_inv_denom(wa: f32, wb: f32, alpha: f32) -> f32 {
+    if wa == 0.0 && wb == 0.0 { return 0.0 }
+    let denom = (wa + wb) + alpha
+    if !(denom > 0.0) || !std.f32.is_finite(denom) { return 0.0 }
+    1.0f32 / denom
+}
+
+/// Assign each edge the smallest color unused by either endpoint, processing
+/// edges in canonical input order. Supports arbitrary vertex degree (up to the
+/// mesh vertex cap, including high-valence crown hubs as well as degree <= 12
+/// woven grids which color tightly).
+pub fn color_edges(vertex_count: u64, endpoints: [(u64, u64)]) -> EdgeColoring {
+    let edge_count = endpoints.len()
+    if edge_count == 0u64 {
+        return EdgeColoring { order: [], color_offsets: [0u32] }
+    }
+    let degree = Vec.filled<u64>(vertex_count, 0u64)
+    let max_deg = 0u64
+    for i in 0..edge_count {
+        let (a, b) = endpoints[i]
+        degree[a] += 1u64
+        degree[b] += 1u64
+        if degree[a] > max_deg { max_deg = degree[a] }
+        if degree[b] > max_deg { max_deg = degree[b] }
+    }
+    // Greedy edge coloring never needs more than 2 * max_deg - 1 colors.
+    let color_cap = if max_deg == 0u64 { 1u64 } else { 2u64 * max_deg - 1u64 }
+    let words = (color_cap + 63u64) / 64u64
+    let used = Vec.filled<u64>(vertex_count * words, 0u64)
+    let edge_color = Vec.with_capacity<u32>(edge_count)
+    let color_count = 0u64
+
+    for i in 0..edge_count {
+        let (a, b) = endpoints[i]
+        let base_a = a * words
+        let base_b = b * words
+        let chosen = 0u64
+        for w in 0..words {
+            let busy = used[base_a + w] | used[base_b + w]
+            let free = busy ^ std.u64.MAX
+            if free != 0u64 {
+                let bit = std.u64.trailing_zeros(free)
+                let mask = 1u64 << bit
+                used[base_a + w] = used[base_a + w] | mask
+                used[base_b + w] = used[base_b + w] | mask
+                chosen = w * 64u64 + bit
+                break
+            }
+        }
+        if chosen + 1u64 > color_count { color_count = chosen + 1u64 }
+        edge_color.push(chosen.to_u32())
+    }
+
+    let counts = Vec.filled<u32>(color_count, 0u32)
+    for c in edge_color { counts[c.to_u64()] += 1u32 }
+    let color_offsets = Vec.with_capacity<u32>(color_count + 1u64)
+    let acc = 0u32
+    color_offsets.push(0u32)
+    for c in 0..color_count {
+        acc += counts[c]
+        color_offsets.push(acc)
+    }
+    let cursor = color_offsets.slice(0u64, color_count)
+    let order = Vec.filled<u32>(edge_count, 0u32)
+    for i in 0..edge_count {
+        let c = edge_color[i].to_u64()
+        let slot = cursor[c].to_u64()
+        order[slot] = i.to_u32()
+        cursor[c] += 1u32
+    }
+    EdgeColoring { order, color_offsets }
+}
+
+/// Unified reverse-priority greedy edge coloring for cloth constraints:
+/// assigns lowest colors to stiff structural edges (`Warp` / `Stitch`), packs
+/// shear (`Bias`) and bending (`Bend`) edges into remaining free endpoint slots
+/// under a single vertex bitmask, then reverses bucket order so every forward
+/// color sweep finishes on the stiffest structural constraints while minimizing
+/// total barrier count (typically 9 to 12 colors on woven quad grids).
+pub fn color_cloth_constraints(vertex_count: u64, constraints: [ClothConstraint]) -> EdgeColoring {
+    let total = constraints.len()
+    if total == 0u64 {
+        return EdgeColoring { order: [], color_offsets: [0u32] }
+    }
+    let pri_idx = Vec.with_capacity<u32>(total)
+    let pri_ends = Vec.with_capacity<(u64, u64)>(total)
+    for tier in 0u64..3u64 {
+        for i in 0..total {
+            let f = constraints[i].edge.fibre
+            let match_tier = match tier {
+                0u64 => f == .Warp || f == .Stitch,
+                1u64 => f == .Bias,
+                _ => f == .Bend,
+            }
+            if match_tier {
+                pri_idx.push(i.to_u32())
+                pri_ends.push((constraints[i].edge.a, constraints[i].edge.b))
+            }
+        }
+    }
+    let sub = color_edges(vertex_count, pri_ends.view_of())
+    let num_colors = sub.color_offsets.len() - 1u64
+    let order = Vec.with_capacity<u32>(total)
+    let color_offsets = Vec.with_capacity<u32>(num_colors + 1u64)
+    color_offsets.push(0u32)
+    let c = num_colors
+    while c > 0u64 {
+        c -= 1u64
+        let s = sub.color_offsets[c].to_u64()
+        let e = sub.color_offsets[c + 1u64].to_u64()
+        for p in s..e {
+            order.push(pri_idx[sub.order[p].to_u64()])
+        }
+        color_offsets.push(order.len().to_u32())
+    }
+    EdgeColoring { order, color_offsets }
+}
+
+/// Build a vertex-to-face CSR table where each vertex lists its incident
+/// triangles in strictly ascending face index order.
+pub fn build_vertex_faces(vertex_count: u64, faces: [ClothFaceTopology]) -> VertexFaces {
+    let counts = Vec.filled<u32>(vertex_count, 0u32)
+    for face in faces {
+        counts[face.nodes[0]] += 1u32
+        counts[face.nodes[1]] += 1u32
+        counts[face.nodes[2]] += 1u32
+    }
+    let offsets = Vec.with_capacity<u32>(vertex_count + 1u64)
+    let acc = 0u32
+    offsets.push(0u32)
+    for v in 0..vertex_count {
+        acc += counts[v]
+        offsets.push(acc)
+    }
+    let cursor = offsets.slice(0u64, vertex_count)
+    let indices = Vec.filled<u32>(acc.to_u64(), 0u32)
+    for fi in 0..faces.len() {
+        let face = faces[fi]
+        let f_u32 = fi.to_u32()
+        for k in 0..3u64 {
+            let v = face.nodes[k]
+            let pos = cursor[v].to_u64()
+            indices[pos] = f_u32
+            cursor[v] += 1u32
+        }
+    }
+    VertexFaces { offsets, indices }
+}

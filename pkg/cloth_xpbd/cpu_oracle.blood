@@ -1,0 +1,1117 @@
+/// Bit-exact CPU oracle for graph-colored cloth XPBD simulation:
+/// - `compile_cloth_plan`: lumps triangle areal mass, builds constraints, runs
+///   tiered reverse-priority edge coloring, and builds ascending vertex-face CSR.
+/// - `ClothPlan.step_cpu`: zero-allocation single-tick 4-substep CPU oracle.
+/// - `simulate_batch_cpu`: executes a packed `ClothXpbdBatch` with exact 0-ULP
+///   IEEE-754 operation parity against `HLSL_CLOTH_XPBD_SRC` and `MSL_CLOTH_XPBD_SRC`.
+/// - `detect_checkpoint_orbit` / `fast_forward_checkpoints`: exact steady-state
+///   orbit fast-forward between TDR chunks with zero numeric drift.
+namespace floki_cloth_xpbd
+
+/// Physical material and solver tolerances for a compiled cloth pattern.
+@derive(Copy, Eq)
+pub struct ClothMaterial {
+    pub mass_kg: f32
+    /// Warp / stitch compliance in m/N (`0.0` is inextensible).
+    pub stretch_m_per_n: f32 = 0.00004
+    /// Bias (shear) compliance in m/N.
+    pub shear_m_per_n: f32 = 0.002
+    /// Bending compliance in m/N (`8 * shear_m_per_n` by default).
+    pub bend_m_per_n: f32 = 0.016
+    pub drag_per_s: f32 = 3.0
+    pub gravity_mps2: ClothVec3 = CLOTH_GRAVITY_DEFAULT
+    pub floor_y_m: Option<f32> = .None
+    pub iterations: u32 = 16
+    pub tolerance_m: f32 = 0.001
+    pub tick_hz: u32 = CLOTH_SIMULATION_HZ
+}
+
+/// Indexed cloth rest topology.
+pub struct ClothMeshSpec {
+    pub rest: Vec<ClothVec3> = []
+    pub faces: Vec<ClothFaceTopology> = []
+    pub edges: Vec<ClothEdge> = []
+}
+
+/// Kinematic pin target for one cloth vertex on the current tick.
+@derive(Copy, Eq)
+pub struct ClothPinTarget {
+    pub node: u64
+    pub at: ClothVec3
+}
+
+/// External forcing applied during one simulation tick.
+pub struct ClothForcing {
+    pub pins: Vec<ClothPinTarget> = []
+    pub wind_mps: ClothVec3 = CLOTH_VEC3_ZERO
+    pub torn: bool = false
+    pub snag_node: Option<u64> = .None
+}
+
+/// Complete inertial cloth checkpoint state (independent of camera or backend).
+@derive(Eq)
+pub struct ClothState {
+    pub tick: u64
+    pub points: Vec<ClothVec3>
+    /// Previous substep positions, including floor friction response.
+    pub previous: Vec<ClothVec3>
+    pub torn: bool = false
+    pub extension_m: f32 = 0.0
+    pub residual_m: f32 = 0.0
+    pub floor_contacts: u64 = 0
+    pub active_constraints: u64 = 0
+}
+
+/// Immutable compiled cloth mesh with vertex-disjoint graph coloring, ascending
+/// vertex-to-face CSR wind gather, and lumped inverse vertex masses.
+pub struct ClothPlan {
+    pub mesh: ClothMeshSpec
+    pub constraints: Vec<ClothConstraint>
+    pub color_order: Vec<u32>
+    pub color_offsets: Vec<u32>
+    pub vface_offsets: Vec<u32>
+    pub vface_indices: Vec<u32>
+    pub inverse_kg: Vec<f32>
+    pub material: ClothMaterial
+    pub dt: f32
+}
+
+@derive(Copy)
+priv struct ActiveLink {
+    priv a: u32
+    priv b: u32
+    priv rest_m: f32
+    priv alpha: f32
+    priv wa: f32
+    priv wb: f32
+    priv inv_denom: f32
+    priv lambda: f32
+}
+
+/// Reusable zero-allocation scratchpad for hot-loop CPU stepping.
+pub struct ClothScratch {
+    priv constraint_count: u64
+    priv links: Vec<ActiveLink>
+    priv color_offsets: Vec<u32>
+    priv pinned_edges: Vec<u32>
+    priv weights: Vec<f32>
+    priv forces: Vec<ClothVec3>
+    priv start: Vec<ClothVec3>
+    priv cached_pins: Vec<u64>
+    priv cached_torn: bool = false
+    priv links_ready: bool = false
+}
+
+/// Compute substep duration `dt = (1.0 / tick_hz) / CLOTH_SUBSTEPS`.
+pub fn cloth_substep_dt(tick_hz: u32) -> f32 {
+    (1.0f32 / tick_hz.to_f32()) / CLOTH_SUBSTEPS.to_f32()
+}
+
+/// Allocate reusable scratch storage matching `plan`.
+pub fn ClothPlan.scratch(plan: ClothPlan) -> ClothScratch {
+    let n = plan.inverse_kg.len()
+    let forces = Vec.filled<ClothVec3>(n, CLOTH_VEC3_ZERO)
+    ClothScratch {
+        constraint_count: plan.constraints.len(),
+        links: Vec.with_capacity<ActiveLink>(plan.constraints.len()),
+        color_offsets: Vec.with_capacity<u32>(plan.color_offsets.len()),
+        pinned_edges: Vec.with_capacity<u32>(plan.constraints.len()),
+        weights: plan.inverse_kg.clone(),
+        start: forces.clone(),
+        forces,
+        cached_pins: Vec.with_capacity<u64>(n),
+    }
+}
+
+/// True when `plan` and its maximum pin count fit inside the GPU threadgroup
+/// 32 KiB SRAM capacity limits.
+pub fn ClothPlan.fits_gpu_sram(plan: ClothPlan, max_pins: u64) -> bool {
+    let n = plan.mesh.rest.len()
+    let nf = plan.mesh.faces.len()
+    let nl = plan.constraints.len()
+    let nc = if plan.color_offsets.len() > 1u64 { plan.color_offsets.len() - 1u64 } else { 0u64 }
+    n >= 3u64 && n <= CLOTH_MAX_VERTS.to_u64()
+        && nf >= 1u64 && nf <= CLOTH_MAX_FACES.to_u64()
+        && nl >= 1u64 && nl <= CLOTH_MAX_LINKS.to_u64()
+        && nc >= 1u64 && nc <= CLOTH_MAX_COLORS.to_u64()
+        && max_pins <= CLOTH_MAX_PINS.to_u64()
+        && plan.color_order.len() == nl
+        && plan.vface_offsets.len() == n + 1u64
+        && plan.vface_indices.len() == nf * 3u64
+}
+
+/// True when `plan`'s links stay resident in threadgroup SRAM (zero global link
+/// loads inside the XPBD inner loop).
+pub fn ClothPlan.uses_sram_link_cache(plan: ClothPlan, wave_ops: bool) -> bool {
+    let cap = if wave_ops { CLOTH_SRAM_LINKS_WAVE } else { CLOTH_SRAM_LINKS_SCALAR }
+    plan.constraints.len() <= cap.to_u64()
+}
+
+/// Compile rest geometry and material parameters into a graph-colored `ClothPlan`.
+/// Lumps one third of each triangle's areal mass at each corner vertex.
+pub fn compile_cloth_plan(move mesh: ClothMeshSpec, material: ClothMaterial) -> ClothPlan fails { Error } {
+    let n = mesh.rest.len()
+    if n < 3u64 || n > 65535u64 || mesh.faces.is_empty() || mesh.edges.is_empty() {
+        fail .InvalidResolution { field: "mesh.size" }
+    }
+    if material.iterations == 0u32 || material.iterations > CLOTH_MAX_ITERATIONS || material.tick_hz == 0u32 {
+        fail .InvalidResolution { field: "material.schedule" }
+    }
+    for value in [material.mass_kg, material.tolerance_m] {
+        if !(value > 0.0f32) || !std.f32.is_finite(value) {
+            fail .InvalidMaterial { field: "material.positive" }
+        }
+    }
+    for value in [material.drag_per_s, material.stretch_m_per_n, material.shear_m_per_n, material.bend_m_per_n] {
+        if !(value >= 0.0f32) || !std.f32.is_finite(value) {
+            fail .InvalidMaterial { field: "material.nonnegative" }
+        }
+    }
+    if !material.gravity_mps2.is_finite()
+        || (material.floor_y_m is .Some(y) && !std.f32.is_finite(y)) {
+        fail .InvalidMaterial { field: "material.environment" }
+    }
+
+    let mass = Vec.filled<f32>(n, 0.0f32)
+    for p in mesh.rest {
+        if !p.is_finite() { fail .InvalidMaterial { field: "mesh.rest" } }
+    }
+    let total_area = 0.0f32
+    for face in mesh.faces {
+        for node in face.nodes {
+            if node >= n { fail .InvalidResolution { field: "face.node" } }
+        }
+        let a = mesh.rest[face.nodes[0]]
+        let b = mesh.rest[face.nodes[1]]
+        let c = mesh.rest[face.nodes[2]]
+        let size = b.sub(a).cross(c.sub(a)).length() * 0.5f32
+        if !(size > 0.0f32) || !std.f32.is_finite(size) {
+            fail .InvalidMaterial { field: "face.area" }
+        }
+        for node in face.nodes { mass[node] += size / 3.0f32 }
+        total_area += size
+    }
+    for m in mut mass {
+        if !(m > 0.0f32) { fail .InvalidMaterial { field: "vertex.mass" } }
+        m = total_area / (material.mass_kg * m)
+        if !(m > 0.0f32) || !std.f32.is_finite(m) { fail .InvalidMaterial { field: "vertex.inv_mass" } }
+    }
+
+    let dt = cloth_substep_dt(material.tick_hz)
+    let dt2 = dt * dt
+    let constraints = Vec.with_capacity<ClothConstraint>(mesh.edges.len())
+    let seen = Set.new<u64>()
+    for edge in mesh.edges {
+        if edge.a >= n || edge.b >= n || edge.a == edge.b {
+            fail .InvalidResolution { field: "edge.endpoints" }
+        }
+        let key = std.num.min(edge.a, edge.b) * n + std.num.max(edge.a, edge.b)
+        if !seen.insert(key) { fail .InvalidResolution { field: "edge.duplicate" } }
+        let rest_m = mesh.rest[edge.a].distance(mesh.rest[edge.b])
+        let compliance = match edge.fibre {
+            .Warp | .Stitch => material.stretch_m_per_n,
+            .Bias => material.shear_m_per_n,
+            .Bend => material.bend_m_per_n,
+        }
+        let alpha = compliance / dt2
+        if !(rest_m > 0.0f32) || !std.f32.is_finite(rest_m + alpha + mass[edge.a] + mass[edge.b]) {
+            fail .InvalidMaterial { field: "constraint.params" }
+        }
+        constraints.push(ClothConstraint { edge, rest_m, alpha })
+    }
+
+    let coloring = color_cloth_constraints(n, constraints.view_of())
+    let vf = build_vertex_faces(n, mesh.faces.view_of())
+    ClothPlan {
+        mesh,
+        constraints,
+        color_order: move coloring.order,
+        color_offsets: move coloring.color_offsets,
+        vface_offsets: move vf.offsets,
+        vface_indices: move vf.indices,
+        inverse_kg: mass,
+        material,
+        dt,
+    }
+}
+
+/// Create an initial `ClothState` at `tick` with rigid linear and angular velocity.
+pub fn ClothPlan.start(
+    plan: ClothPlan,
+    tick: u64,
+    velocity_mps: ClothVec3,
+    angular_rad_s: ClothVec3,
+    origin: ClothVec3,
+) -> ClothState fails { Error } {
+    if !velocity_mps.is_finite() || !angular_rad_s.is_finite() || !origin.is_finite() {
+        fail .InvalidState { tick }
+    }
+    let dt = plan.dt
+    let previous = Vec.with_capacity<ClothVec3>(plan.mesh.rest.len())
+    for p in plan.mesh.rest {
+        if plan.material.floor_y_m is .Some(y) && p.y < y { fail .BelowFloor { tick } }
+        let v = velocity_mps.add(angular_rad_s.cross(p.sub(origin)))
+        if !v.is_finite() { fail .InvalidState { tick } }
+        previous.push(p.sub(v.scale(dt)))
+    }
+    ClothState { tick, previous, points: plan.mesh.rest.clone() }
+}
+
+priv fn same_pin_nodes(cached: [u64], pins: [ClothPinTarget]) -> bool {
+    if cached.len() != pins.len() { return false }
+    for i in 0..cached.len() {
+        if cached[i] != pins[i].node { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn prepare_links(
+    plan: ClothPlan,
+    tick: u64,
+    input: ClothForcing,
+    mut work: ClothScratch,
+) -> () fails { Error } {
+    let n = plan.inverse_kg.len()
+    if input.pins.len() > n { fail .InvalidState { tick } }
+    if work.links_ready
+        && work.cached_torn == input.torn
+        && same_pin_nodes(work.cached_pins.view_of(), input.pins.view_of()) {
+        for pin in input.pins {
+            if !pin.at.is_finite() { fail .InvalidState { tick } }
+            if plan.material.floor_y_m is .Some(y) && pin.at.y < y { fail .BelowFloor { tick } }
+        }
+        return
+    }
+    work.links_ready = false
+    for i in 0..n { work.weights[i] = plan.inverse_kg[i] }
+    work.cached_pins.clear()
+    for pin in input.pins {
+        if pin.node >= n || work.weights[pin.node] == 0.0f32 || !pin.at.is_finite() {
+            fail .InvalidState { tick }
+        }
+        if plan.material.floor_y_m is .Some(y) && pin.at.y < y { fail .BelowFloor { tick } }
+        work.weights[pin.node] = 0.0f32
+        work.cached_pins.push(pin.node)
+    }
+    work.links.clear()
+    work.color_offsets.clear()
+    work.pinned_edges.clear()
+    work.color_offsets.push(0u32)
+    let num_colors = if plan.color_offsets.len() > 1u64 { plan.color_offsets.len() - 1u64 } else { 0u64 }
+    for col in 0..num_colors {
+        let start = plan.color_offsets[col].to_u64()
+        let end = plan.color_offsets[col + 1u64].to_u64()
+        for pos in start..end {
+            let ci = plan.color_order[pos].to_u64()
+            let c = plan.constraints[ci]
+            let edge = c.edge
+            if input.torn && edge.fibre == .Stitch { continue }
+            let wa = work.weights[edge.a]
+            let wb = work.weights[edge.b]
+            if wa == 0.0f32 && wb == 0.0f32 {
+                work.pinned_edges.push(ci.to_u32())
+                continue
+            }
+            let inv_denom = precompute_inv_denom(wa, wb, c.alpha)
+            work.links.push(ActiveLink {
+                a: edge.a.to_u32(),
+                b: edge.b.to_u32(),
+                rest_m: c.rest_m,
+                alpha: c.alpha,
+                wa,
+                wb,
+                inv_denom,
+                lambda: 0.0f32,
+            })
+        }
+        work.color_offsets.push(work.links.len().to_u32())
+    }
+    work.cached_torn = input.torn
+    work.links_ready = true
+}
+
+priv fn eval_wind_cpu(
+    points: [ClothVec3],
+    previous: [ClothVec3],
+    plan: ClothPlan,
+    input: ClothForcing,
+    mut forces: Vec<ClothVec3>,
+    inv_3dt: f32,
+) -> bool {
+    let zero_wind = input.wind_mps == CLOTH_VEC3_ZERO
+    if zero_wind {
+        let moved = for i in 0..points.len() {
+            if points[i] != previous[i] { break true }
+        } else { false }
+        if !moved { return false }
+    }
+    for f in mut forces { f = CLOTH_VEC3_ZERO }
+    for face in plan.mesh.faces {
+        if input.torn && face.stitch { continue }
+        let n0 = face.nodes[0]
+        let n1 = face.nodes[1]
+        let n2 = face.nodes[2]
+        let a = points[n0]
+        let b = points[n1]
+        let c = points[n2]
+        let pa = previous[n0]
+        let pb = previous[n1]
+        let pc = previous[n2]
+        if zero_wind && a == pa && b == pb && c == pc { continue }
+        let normal = b.sub(a).cross(c.sub(a))
+        let area2 = normal.length()
+        if !(area2 > 0.0f32) { continue }
+        let tx = ((a.x - pa.x) + (b.x - pb.x)) + (c.x - pc.x)
+        let ty = ((a.y - pa.y) + (b.y - pb.y)) + (c.y - pc.y)
+        let tz = ((a.z - pa.z) + (b.z - pb.z)) + (c.z - pc.z)
+        let rvx = input.wind_mps.x - (tx * inv_3dt)
+        let rvy = input.wind_mps.y - (ty * inv_3dt)
+        let rvz = input.wind_mps.z - (tz * inv_3dt)
+        let dot_vn = ((rvx * normal.x) + (rvy * normal.y)) + (rvz * normal.z)
+        let speed = dot_vn / area2
+        let coeff = ((CLOTH_AIR_DENSITY * speed) * std.f32.abs(speed)) / 12.0f32
+        let ffx = normal.x * coeff
+        let ffy = normal.y * coeff
+        let ffz = normal.z * coeff
+        if ffx != 0.0f32 || ffy != 0.0f32 || ffz != 0.0f32 {
+            let per_node = ClothVec3.new(ffx, ffy, ffz)
+            forces[n0] = forces[n0].add(per_node)
+            forces[n1] = forces[n1].add(per_node)
+            forces[n2] = forces[n2].add(per_node)
+        }
+    }
+    true
+}
+
+/// Advance `state` by one 240 Hz tick (4 XPBD substeps) on the CPU with 0-ULP
+/// parity against `HLSL_CLOTH_XPBD_SRC` and `MSL_CLOTH_XPBD_SRC`.
+pub fn ClothPlan.step_cpu(
+    plan: ClothPlan,
+    mut state: ClothState,
+    input: ClothForcing,
+    mut work: ClothScratch,
+) -> () fails { Error } {
+    let n = plan.inverse_kg.len()
+    if state.points.len() != n || state.previous.len() != n
+        || work.weights.len() != n || work.forces.len() != n
+        || work.start.len() != n || work.constraint_count != plan.constraints.len() {
+        fail .InvalidResolution { field: "step.scratch" }
+    }
+    let tick = state.tick + 1u64
+    if !input.wind_mps.is_finite() || (state.torn && !input.torn) {
+        fail .InvalidState { tick }
+    }
+    prepare_links(plan, state.tick, input, mut work)?
+    if input.snag_node is .Some(snag) {
+        if snag >= n || input.pins.is_empty() { fail .InvalidState { tick } }
+        let hit = input.pins[input.pins.len() - 1u64]
+        let gap = hit.at.distance(state.points[hit.node])
+        if gap > CLOTH_SNAG_GAP_TOLERANCE_M { fail .Detached { tick, gap_m: gap } }
+    }
+
+    let dt = plan.dt
+    let dt2 = dt * dt
+    let inv_3dt = 1.0f32 / (3.0f32 * dt)
+    let keep = 1.0f32 / (1.0f32 + plan.material.drag_per_s * dt)
+    let gravity = plan.material.gravity_mps2
+    let grav_step_x = gravity.x * dt2
+    let grav_step_y = gravity.y * dt2
+    let grav_step_z = gravity.z * dt2
+    let (has_floor, floor_y) = match plan.material.floor_y_m {
+        .Some(y) => (true, y),
+        .None => (false, 0.0f32),
+    }
+
+    for pin in input.pins { work.start[pin.node] = state.points[pin.node] }
+    let points = state.points.clone()
+    let previous = state.previous.clone()
+    let ext_m = 0.0f32
+    let res_m = 0.0f32
+    let floor_contacts = 0u64
+    let num_colors = if work.color_offsets.len() > 1u64 { work.color_offsets.len() - 1u64 } else { 0u64 }
+
+    for step in 1u32..=CLOTH_SUBSTEPS {
+        let has_wind = eval_wind_cpu(points.view_of(), previous.view_of(), plan, input, mut work.forces, inv_3dt)
+        if has_wind {
+            for i in 0..n {
+                let p = points[i]
+                let o = previous[i]
+                let tx = (p.x - o.x) * keep
+                let ty = (p.y - o.y) * keep
+                let tz = (p.z - o.z) * keep
+                previous[i] = p
+                let w = work.weights[i]
+                let acc_x = gravity.x + (work.forces[i].x * w)
+                let acc_y = gravity.y + (work.forces[i].y * w)
+                let acc_z = gravity.z + (work.forces[i].z * w)
+                points[i] = ClothVec3.new(
+                    (p.x + tx) + (acc_x * dt2),
+                    (p.y + ty) + (acc_y * dt2),
+                    (p.z + tz) + (acc_z * dt2),
+                )
+            }
+        } else {
+            for i in 0..n {
+                let p = points[i]
+                let o = previous[i]
+                let tx = (p.x - o.x) * keep
+                let ty = (p.y - o.y) * keep
+                let tz = (p.z - o.z) * keep
+                previous[i] = p
+                points[i] = ClothVec3.new(
+                    (p.x + tx) + grav_step_x,
+                    (p.y + ty) + grav_step_y,
+                    (p.z + tz) + grav_step_z,
+                )
+            }
+        }
+
+        let frac = step.to_f32() * 0.25f32
+        for pin in input.pins {
+            points[pin.node] = if step == CLOTH_SUBSTEPS {
+                pin.at
+            } else {
+                let s = work.start[pin.node]
+                ClothVec3.new(
+                    s.x + ((pin.at.x - s.x) * frac),
+                    s.y + ((pin.at.y - s.y) * frac),
+                    s.z + ((pin.at.z - s.z) * frac),
+                )
+            }
+        }
+
+        for iter in 0..plan.material.iterations {
+            for c in 0..num_colors {
+                let c_start = work.color_offsets[c].to_u64()
+                let c_end = work.color_offsets[c + 1u64].to_u64()
+                for li in c_start..c_end {
+                    let lk = work.links[li]
+                    let ia = lk.a.to_u64()
+                    let ib = lk.b.to_u64()
+                    let pa = points[ia]
+                    let pb = points[ib]
+                    let dx = pb.x - pa.x
+                    let dy = pb.y - pa.y
+                    let dz = pb.z - pa.z
+                    let len = std.f32.sqrt(((dx * dx) + (dy * dy)) + (dz * dz))
+                    if !(len > 0.0f32) || !std.f32.is_finite(len) { fail .InvalidState { tick } }
+                    let lam = if iter == 0u32 { 0.0f32 } else { lk.lambda }
+                    let imp = ((lk.rest_m - len) - (lk.alpha * lam)) * lk.inv_denom
+                    work.links[li].lambda = lam + imp
+                    let sc = imp / len
+                    let cx = dx * sc
+                    let cy = dy * sc
+                    let cz = dz * sc
+                    if lk.wa > 0.0f32 {
+                        points[ia] = ClothVec3.new(pa.x - (cx * lk.wa), pa.y - (cy * lk.wa), pa.z - (cz * lk.wa))
+                    }
+                    if lk.wb > 0.0f32 {
+                        points[ib] = ClothVec3.new(pb.x + (cx * lk.wb), pb.y + (cy * lk.wb), pb.z + (cz * lk.wb))
+                    }
+                }
+            }
+            if has_floor {
+                for p in mut points {
+                    if p.y < floor_y { p.y = floor_y }
+                }
+            }
+        }
+
+        ext_m = 0.0f32
+        res_m = 0.0f32
+        for lk in work.links {
+            let pa = points[lk.a.to_u64()]
+            let pb = points[lk.b.to_u64()]
+            let dx = pa.x - pb.x
+            let dy = pa.y - pb.y
+            let dz = pa.z - pb.z
+            let len = std.f32.sqrt(((dx * dx) + (dy * dy)) + (dz * dz))
+            let err = len - lk.rest_m
+            let res = std.f32.abs(err + (lk.alpha * lk.lambda))
+            if !(len > 0.0f32) || !std.f32.is_finite(res) { fail .InvalidState { tick } }
+            ext_m = std.num.max(ext_m, std.f32.abs(err))
+            res_m = std.num.max(res_m, res)
+        }
+        if res_m > plan.material.tolerance_m {
+            fail .Unconverged { tick, residual_m: res_m }
+        }
+
+        floor_contacts = 0u64
+        for i in 0..n {
+            let p = points[i]
+            if !p.is_finite() { fail .InvalidState { tick } }
+            if has_floor && p.y <= floor_y {
+                floor_contacts += 1u64
+                let sx = p.x - previous[i].x
+                let sz = p.z - previous[i].z
+                previous[i] = ClothVec3.new(
+                    p.x - (sx * CLOTH_FLOOR_SLIDE_KEEP),
+                    p.y,
+                    p.z - (sz * CLOTH_FLOOR_SLIDE_KEEP),
+                )
+            }
+        }
+    }
+
+    for ci in work.pinned_edges {
+        let c = plan.constraints[ci.to_u64()]
+        let span_m = points[c.edge.a].distance(points[c.edge.b])
+        if !(std.f32.abs(span_m - c.rest_m) <= plan.material.tolerance_m) {
+            fail .Overextended { tick, span_m }
+        }
+    }
+
+    state = ClothState {
+        tick,
+        points: move points,
+        previous: move previous,
+        torn: input.torn,
+        extension_m: ext_m,
+        residual_m: res_m,
+        floor_contacts,
+        active_constraints: work.links.len(),
+    }
+}
+
+/// Bitwise equality of two `ClothState` snapshots (points, previous, torn flag).
+pub fn cloth_states_bit_eq(a: ClothState, b: ClothState) -> bool {
+    if a.torn != b.torn || a.points.len() != b.points.len() || a.previous.len() != b.previous.len() {
+        return false
+    }
+    for i in 0..a.points.len() {
+        if !a.points[i].bits_eq(b.points[i]) || !a.previous[i].bits_eq(b.previous[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic FNV-1a 64-bit hash over the exact IEEE-754 bit patterns of `s`.
+@overflow(wrap)
+pub fn cloth_state_bits_hash(s: ClothState) -> u64 {
+    let h = 14695981039346656037u64
+    for p in s.points {
+        h = (h ^ std.f32.to_bits(p.x).to_u64()) * 1099511628211u64
+        h = (h ^ std.f32.to_bits(p.y).to_u64()) * 1099511628211u64
+        h = (h ^ std.f32.to_bits(p.z).to_u64()) * 1099511628211u64
+    }
+    for p in s.previous {
+        h = (h ^ std.f32.to_bits(p.x).to_u64()) * 1099511628211u64
+        h = (h ^ std.f32.to_bits(p.y).to_u64()) * 1099511628211u64
+        h = (h ^ std.f32.to_bits(p.z).to_u64()) * 1099511628211u64
+    }
+    h ^ (if s.torn { 1u64 } else { 0u64 })
+}
+
+/// Detect the shortest exact bitwise orbit period `k` (in checkpoint slots,
+/// `1 <= k <= max_lookback`) ending at the latest checkpoint.
+pub fn detect_checkpoint_orbit(checkpoints: [ClothState], max_lookback: u64) -> Option<u64> {
+    if checkpoints.len() < 2u64 || max_lookback == 0u64 { return .None }
+    let last_idx = checkpoints.len() - 1u64
+    let last = checkpoints[last_idx]
+    let limit = std.num.min(last_idx, max_lookback)
+    for k in 1u64..=limit {
+        if cloth_states_bit_eq(checkpoints[last_idx - k], last) {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// Bit-exact checkpoint orbit fast-forward between TDR GPU chunks: whenever two
+/// saved `stride` checkpoints inside a constant-forcing interval are bitwise
+/// identical (`S(t - k * stride) == S(t)`), project every remaining stride
+/// checkpoint through `const_end_tick` with zero numeric drift. Returns the
+/// number of appended checkpoints.
+pub fn fast_forward_checkpoints(
+    mut checkpoints: Vec<ClothState>,
+    first_tick: u64,
+    stride: u64,
+    const_end_tick: u64,
+    max_lookback: u64,
+) -> u64 {
+    if stride == 0u64 || checkpoints.len() < 2u64 { return 0u64 }
+    let last_idx = checkpoints.len() - 1u64
+    let last_tick = checkpoints[last_idx].tick
+    if last_tick < first_tick || const_end_tick < last_tick + stride { return 0u64 }
+    let .Some(match_k) = detect_checkpoint_orbit(checkpoints.view_of(), max_lookback) else { return 0u64 }
+    let base_idx = last_idx - match_k
+    let target = const_end_tick - ((const_end_tick - first_tick) % stride)
+    let next_tick = last_tick + stride
+    let added = 0u64
+    let step = 1u64
+    while next_tick <= target {
+        let src_idx = base_idx + 1u64 + ((step - 1u64) % match_k)
+        let s = checkpoints[src_idx].clone()
+        s.tick = next_tick
+        checkpoints.push(move s)
+        next_tick += stride
+        step += 1u64
+        added += 1u64
+    }
+    added
+}
+
+/// Execute an entire `ClothXpbdBatch` on CPU using the exact buffer indexing,
+/// operation order, and fault diagnostics of `HLSL_CLOTH_XPBD_SRC` and
+/// `MSL_CLOTH_XPBD_SRC` (0-ULP reference oracle).
+pub fn simulate_batch_cpu(batch: ClothXpbdBatch) -> ClothXpbdOutput fails { Error } {
+    if batch.jobs.is_empty() { return ClothXpbdOutput { verts: [], meta: [] } }
+    batch.validate()?
+    let out_verts = Vec.filled<ClothXpbdVert>(batch.out_vert_count, ClothXpbdVert.zero())
+    let out_meta = Vec.filled<ClothXpbdMeta>(batch.out_meta_count, ClothXpbdMeta.zero())
+
+    for job in batch.jobs {
+        let n = job.vert_count.to_u64()
+        let nf = job.face_count.to_u64()
+        let nl = job.link_count.to_u64()
+        let nc = job.color_count.to_u64()
+
+        let spx = Vec.filled<f32>(n, 0.0f32)
+        let spy = Vec.filled<f32>(n, 0.0f32)
+        let spz = Vec.filled<f32>(n, 0.0f32)
+        let sox = Vec.filled<f32>(n, 0.0f32)
+        let soy = Vec.filled<f32>(n, 0.0f32)
+        let soz = Vec.filled<f32>(n, 0.0f32)
+        let sw = Vec.filled<f32>(n, 0.0f32)
+        for v in 0..n {
+            let sv = batch.in_verts[job.state_base.to_u64() + v]
+            spx[v] = sv.px
+            spy[v] = sv.py
+            spz[v] = sv.pz
+            sox[v] = sv.ox
+            soy[v] = sv.oy
+            soz[v] = sv.oz
+            sw[v] = batch.in_verts[job.vert_base.to_u64() + v].inv_kg
+        }
+        let scolor = Vec.with_capacity<u32>(nc + 1u64)
+        for ci in 0..=nc { scolor.push(batch.color_offsets[job.color_base.to_u64() + ci]) }
+
+        let face_fx = Vec.filled<f32>(nf, 0.0f32)
+        let face_fy = Vec.filled<f32>(nf, 0.0f32)
+        let face_fz = Vec.filled<f32>(nf, 0.0f32)
+        let lambdas = Vec.filled<f32>(nl, 0.0f32)
+        let inv_denoms = Vec.filled<f32>(nl, 0.0f32)
+        let pin_sx = Vec.filled<f32>(CLOTH_MAX_PINS.to_u64(), 0.0f32)
+        let pin_sy = Vec.filled<f32>(CLOTH_MAX_PINS.to_u64(), 0.0f32)
+        let pin_sz = Vec.filled<f32>(CLOTH_MAX_PINS.to_u64(), 0.0f32)
+
+        let grav_step_x = job.grav_x * job.dt2
+        let grav_step_y = job.grav_y * job.dt2
+        let grav_step_z = job.grav_z * job.dt2
+        let cur_tick = job.start_tick
+        let cur_torn = job.initial_torn
+        let ckpt_idx = 0u32
+        let active_links = 0u32
+        let fault_code = CLOTH_FAULT_NONE
+        let fault_tick = job.start_tick
+        let fault_val = 0.0f32
+
+        for run_idx in 0..job.run_count.to_u64() {
+            let run = batch.runs[job.run_base.to_u64() + run_idx]
+            if fault_code == CLOTH_FAULT_NONE {
+                for v in 0..n { sw[v] = batch.in_verts[job.vert_base.to_u64() + v].inv_kg }
+                if !std.f32.is_finite(run.wind_x) || !std.f32.is_finite(run.wind_y) || !std.f32.is_finite(run.wind_z)
+                    || (cur_torn != 0u32 && run.torn == 0u32) {
+                    fault_code = CLOTH_FAULT_INVALID_STATE
+                    fault_tick = cur_tick + 1u32
+                    fault_val = 0.0f32
+                }
+                for pi in 0..run.pin_count.to_u64() {
+                    if fault_code == CLOTH_FAULT_NONE {
+                        let p = batch.pins[run.pin_base.to_u64() + pi]
+                        let pnode = p.node.to_u64()
+                        if pnode >= n || sw[pnode] == 0.0f32
+                            || !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) {
+                            fault_code = CLOTH_FAULT_INVALID_STATE
+                            fault_tick = cur_tick
+                            fault_val = 0.0f32
+                        } else if job.has_floor != 0u32 && p.y < job.floor_y {
+                            fault_code = CLOTH_FAULT_BELOW_FLOOR
+                            fault_tick = cur_tick
+                            fault_val = 0.0f32
+                        } else {
+                            sw[pnode] = 0.0f32
+                        }
+                    }
+                }
+            }
+
+            active_links = 0u32
+            if fault_code == CLOTH_FAULT_NONE {
+                for li in 0..nl {
+                    let lk = batch.links[job.link_base.to_u64() + li]
+                    let wa = sw[lk.a.to_u64()]
+                    let wb = sw[lk.b.to_u64()]
+                    let skip = (run.torn != 0u32 && lk.is_stitch != 0u32) || (wa == 0.0f32 && wb == 0.0f32)
+                    if !skip { active_links += 1u32 }
+                    inv_denoms[li] = if skip { 0.0f32 } else { precompute_inv_denom(wa, wb, lk.alpha) }
+                }
+            }
+
+            let zero_wind = run.wind_x == 0.0f32 && run.wind_y == 0.0f32 && run.wind_z == 0.0f32
+            for rep in 0..run.repeat_count {
+                let next_tick = cur_tick + 1u32
+                let on_stride = ((next_tick - job.first_tick) % job.stride) == 0u32
+                let is_last = (run_idx + 1u64 == job.run_count.to_u64()) && (rep + 1u32 == run.repeat_count)
+                let emit_this = (on_stride || (job.emit_final != 0u32 && is_last)) && (ckpt_idx < job.ckpt_cap)
+
+                if rep == 0u32 {
+                    if run.snag_node != CLOTH_NO_SNAG && fault_code == CLOTH_FAULT_NONE {
+                        let hit = batch.pins[run.pin_base.to_u64() + run.pin_count.to_u64() - 1u64]
+                        let hn = hit.node.to_u64()
+                        let gx = hit.x - spx[hn]
+                        let gy = hit.y - spy[hn]
+                        let gz = hit.z - spz[hn]
+                        let gap = std.f32.sqrt(((gx * gx) + (gy * gy)) + (gz * gz))
+                        if gap > CLOTH_SNAG_GAP_TOLERANCE_M {
+                            fault_code = CLOTH_FAULT_DETACHED
+                            fault_tick = next_tick
+                            fault_val = gap
+                        }
+                    }
+                    if fault_code == CLOTH_FAULT_NONE {
+                        for pi in 0..run.pin_count.to_u64() {
+                            let pnode = batch.pins[run.pin_base.to_u64() + pi].node.to_u64()
+                            pin_sx[pi] = spx[pnode]
+                            pin_sy[pi] = spy[pnode]
+                            pin_sz[pi] = spz[pnode]
+                        }
+                    }
+                }
+
+                let ext_m = 0.0f32
+                let res_m = 0.0f32
+                let floor_contacts = 0u32
+
+                for step in 1u32..=CLOTH_SUBSTEPS {
+                    let has_wind = !zero_wind
+                    if zero_wind {
+                        for v in 0..n {
+                            if spx[v] != sox[v] || spy[v] != soy[v] || spz[v] != soz[v] {
+                                has_wind = true
+                                break
+                            }
+                        }
+                    }
+                    if has_wind && fault_code == CLOTH_FAULT_NONE {
+                        for fi in 0..nf {
+                            let f = batch.faces[job.face_base.to_u64() + fi]
+                            let ffx = 0.0f32
+                            let ffy = 0.0f32
+                            let ffz = 0.0f32
+                            if !(run.torn != 0u32 && f.stitch != 0u32) {
+                                let n0 = f.n0.to_u64()
+                                let n1 = f.n1.to_u64()
+                                let n2 = f.n2.to_u64()
+                                let ax = spx[n0]
+                                let ay = spy[n0]
+                                let az = spz[n0]
+                                let bx = spx[n1]
+                                let by = spy[n1]
+                                let bz = spz[n1]
+                                let cx = spx[n2]
+                                let cy = spy[n2]
+                                let cz = spz[n2]
+                                let pax = sox[n0]
+                                let pay = soy[n0]
+                                let paz = soz[n0]
+                                let pbx = sox[n1]
+                                let pby = soy[n1]
+                                let pbz = soz[n1]
+                                let pcx = sox[n2]
+                                let pcy = soy[n2]
+                                let pcz = soz[n2]
+                                let still = zero_wind
+                                    && ax == pax && ay == pay && az == paz
+                                    && bx == pbx && by == pby && bz == pbz
+                                    && cx == pcx && cy == pcy && cz == pcz
+                                if !still {
+                                    let bax = bx - ax
+                                    let bay = by - ay
+                                    let baz = bz - az
+                                    let cax = cx - ax
+                                    let cay = cy - ay
+                                    let caz = cz - az
+                                    let nx = (bay * caz) - (baz * cay)
+                                    let ny = (baz * cax) - (bax * caz)
+                                    let nz = (bax * cay) - (bay * cax)
+                                    let area2 = std.f32.sqrt(((nx * nx) + (ny * ny)) + (nz * nz))
+                                    if area2 > 0.0f32 {
+                                        let tx = ((ax - pax) + (bx - pbx)) + (cx - pcx)
+                                        let ty = ((ay - pay) + (by - pby)) + (cy - pcy)
+                                        let tz = ((az - paz) + (bz - pbz)) + (cz - pcz)
+                                        let rvx = run.wind_x - (tx * job.inv_3dt)
+                                        let rvy = run.wind_y - (ty * job.inv_3dt)
+                                        let rvz = run.wind_z - (tz * job.inv_3dt)
+                                        let dot_vn = ((rvx * nx) + (rvy * ny)) + (rvz * nz)
+                                        let speed = dot_vn / area2
+                                        let coeff = ((CLOTH_AIR_DENSITY * speed) * std.f32.abs(speed)) / 12.0f32
+                                        ffx = nx * coeff
+                                        ffy = ny * coeff
+                                        ffz = nz * coeff
+                                    }
+                                }
+                            }
+                            face_fx[fi] = ffx
+                            face_fy[fi] = ffy
+                            face_fz[fi] = ffz
+                        }
+                    }
+
+                    if fault_code == CLOTH_FAULT_NONE {
+                        if has_wind {
+                            for v in 0..n {
+                                let f_start = batch.vface_offsets[job.vface_base.to_u64() + v].to_u64()
+                                let f_end = batch.vface_offsets[job.vface_base.to_u64() + v + 1u64].to_u64()
+                                let sum_x = 0.0f32
+                                let sum_y = 0.0f32
+                                let sum_z = 0.0f32
+                                for k in f_start..f_end {
+                                    let fi = batch.vface_indices[job.vface_idx_base.to_u64() + k].to_u64()
+                                    let fx = face_fx[fi]
+                                    let fy = face_fy[fi]
+                                    let fz = face_fz[fi]
+                                    if fx != 0.0f32 || fy != 0.0f32 || fz != 0.0f32 {
+                                        sum_x = sum_x + fx
+                                        sum_y = sum_y + fy
+                                        sum_z = sum_z + fz
+                                    }
+                                }
+                                let px = spx[v]
+                                let py = spy[v]
+                                let pz = spz[v]
+                                let tx = (px - sox[v]) * job.keep
+                                let ty = (py - soy[v]) * job.keep
+                                let tz = (pz - soz[v]) * job.keep
+                                sox[v] = px
+                                soy[v] = py
+                                soz[v] = pz
+                                let w = sw[v]
+                                let acc_x = job.grav_x + (sum_x * w)
+                                let acc_y = job.grav_y + (sum_y * w)
+                                let acc_z = job.grav_z + (sum_z * w)
+                                spx[v] = (px + tx) + (acc_x * job.dt2)
+                                spy[v] = (py + ty) + (acc_y * job.dt2)
+                                spz[v] = (pz + tz) + (acc_z * job.dt2)
+                            }
+                        } else {
+                            for v in 0..n {
+                                let px = spx[v]
+                                let py = spy[v]
+                                let pz = spz[v]
+                                let tx = (px - sox[v]) * job.keep
+                                let ty = (py - soy[v]) * job.keep
+                                let tz = (pz - soz[v]) * job.keep
+                                sox[v] = px
+                                soy[v] = py
+                                soz[v] = pz
+                                spx[v] = (px + tx) + grav_step_x
+                                spy[v] = (py + ty) + grav_step_y
+                                spz[v] = (pz + tz) + grav_step_z
+                            }
+                        }
+
+                        let frac = step.to_f32() * 0.25f32
+                        let direct_pin = (rep > 0u32) || (step == CLOTH_SUBSTEPS)
+                        for pi in 0..run.pin_count.to_u64() {
+                            let p = batch.pins[run.pin_base.to_u64() + pi]
+                            let pnode = p.node.to_u64()
+                            if direct_pin {
+                                spx[pnode] = p.x
+                                spy[pnode] = p.y
+                                spz[pnode] = p.z
+                            } else {
+                                spx[pnode] = pin_sx[pi] + ((p.x - pin_sx[pi]) * frac)
+                                spy[pnode] = pin_sy[pi] + ((p.y - pin_sy[pi]) * frac)
+                                spz[pnode] = pin_sz[pi] + ((p.z - pin_sz[pi]) * frac)
+                            }
+                        }
+                    }
+
+                    let iter_bad = false
+                    for iter in 0..job.iterations {
+                        if fault_code == CLOTH_FAULT_NONE {
+                            for c in 0..nc {
+                                let c_start = scolor[c].to_u64()
+                                let c_end = scolor[c + 1u64].to_u64()
+                                for li in c_start..c_end {
+                                    let inv_denom = inv_denoms[li]
+                                    if inv_denom > 0.0f32 {
+                                        let lk = batch.links[job.link_base.to_u64() + li]
+                                        let ia = lk.a.to_u64()
+                                        let ib = lk.b.to_u64()
+                                        let pax = spx[ia]
+                                        let pay = spy[ia]
+                                        let paz = spz[ia]
+                                        let pbx = spx[ib]
+                                        let pby = spy[ib]
+                                        let pbz = spz[ib]
+                                        let dx = pbx - pax
+                                        let dy = pby - pay
+                                        let dz = pbz - paz
+                                        let len = std.f32.sqrt(((dx * dx) + (dy * dy)) + (dz * dz))
+                                        if !(len > 0.0f32) || !std.f32.is_finite(len) {
+                                            iter_bad = true
+                                        } else {
+                                            let lam = if iter == 0u32 { 0.0f32 } else { lambdas[li] }
+                                            let imp = ((lk.rest_m - len) - (lk.alpha * lam)) * inv_denom
+                                            lambdas[li] = lam + imp
+                                            let sc = imp / len
+                                            let cx = dx * sc
+                                            let cy = dy * sc
+                                            let cz = dz * sc
+                                            let wa = sw[ia]
+                                            let wb = sw[ib]
+                                            if wa > 0.0f32 {
+                                                spx[ia] = pax - (cx * wa)
+                                                spy[ia] = pay - (cy * wa)
+                                                spz[ia] = paz - (cz * wa)
+                                            }
+                                            if wb > 0.0f32 {
+                                                spx[ib] = pbx + (cx * wb)
+                                                spy[ib] = pby + (cy * wb)
+                                                spz[ib] = pbz + (cz * wb)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if job.has_floor != 0u32 {
+                                for v in 0..n {
+                                    if spy[v] < job.floor_y { spy[v] = job.floor_y }
+                                }
+                            }
+                        }
+                    }
+
+                    if fault_code == CLOTH_FAULT_NONE {
+                        let step_ext = 0.0f32
+                        let step_res = 0.0f32
+                        let step_bad = iter_bad
+                        for li in 0..nl {
+                            if inv_denoms[li] > 0.0f32 {
+                                let lk = batch.links[job.link_base.to_u64() + li]
+                                let ia = lk.a.to_u64()
+                                let ib = lk.b.to_u64()
+                                let dx = spx[ia] - spx[ib]
+                                let dy = spy[ia] - spy[ib]
+                                let dz = spz[ia] - spz[ib]
+                                let len = std.f32.sqrt(((dx * dx) + (dy * dy)) + (dz * dz))
+                                let err = len - lk.rest_m
+                                let res = std.f32.abs(err + (lk.alpha * lambdas[li]))
+                                if !(len > 0.0f32) || !std.f32.is_finite(res) {
+                                    step_bad = true
+                                } else {
+                                    step_ext = std.num.max(step_ext, std.f32.abs(err))
+                                    step_res = std.num.max(step_res, res)
+                                }
+                            }
+                        }
+                        ext_m = step_ext
+                        res_m = step_res
+                        if step_bad {
+                            fault_code = CLOTH_FAULT_INVALID_STATE
+                            fault_tick = next_tick
+                            fault_val = 0.0f32
+                        } else if res_m > job.tolerance_m {
+                            fault_code = CLOTH_FAULT_UNCONVERGED
+                            fault_tick = next_tick
+                            fault_val = res_m
+                        }
+                    }
+
+                    if fault_code == CLOTH_FAULT_NONE {
+                        let contacts = 0u32
+                        let bad_v = false
+                        for v in 0..n {
+                            let px = spx[v]
+                            let py = spy[v]
+                            let pz = spz[v]
+                            if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz) {
+                                bad_v = true
+                            } else if job.has_floor != 0u32 && py <= job.floor_y {
+                                contacts += 1u32
+                                let sx = px - sox[v]
+                                let sz = pz - soz[v]
+                                sox[v] = px - (sx * CLOTH_FLOOR_SLIDE_KEEP)
+                                soy[v] = py
+                                soz[v] = pz - (sz * CLOTH_FLOOR_SLIDE_KEEP)
+                            }
+                        }
+                        if emit_this && step == CLOTH_SUBSTEPS { floor_contacts = contacts }
+                        if bad_v {
+                            fault_code = CLOTH_FAULT_INVALID_STATE
+                            fault_tick = next_tick
+                            fault_val = 0.0f32
+                        }
+                    }
+                }
+
+                if rep == 0u32 && fault_code == CLOTH_FAULT_NONE {
+                    for li in 0..nl {
+                        let lk = batch.links[job.link_base.to_u64() + li]
+                        let ia = lk.a.to_u64()
+                        let ib = lk.b.to_u64()
+                        let pinned_pair = !(run.torn != 0u32 && lk.is_stitch != 0u32)
+                            && sw[ia] == 0.0f32 && sw[ib] == 0.0f32
+                        if pinned_pair {
+                            let dx = spx[ia] - spx[ib]
+                            let dy = spy[ia] - spy[ib]
+                            let dz = spz[ia] - spz[ib]
+                            let span_m = std.f32.sqrt(((dx * dx) + (dy * dy)) + (dz * dz))
+                            if !(std.f32.abs(span_m - lk.rest_m) <= job.tolerance_m) {
+                                fault_code = CLOTH_FAULT_OVEREXTENDED
+                                fault_tick = next_tick
+                                fault_val = span_m
+                                break
+                            }
+                        }
+                    }
+                }
+
+                cur_tick = next_tick
+                cur_torn = run.torn
+
+                if emit_this {
+                    if fault_code == CLOTH_FAULT_NONE {
+                        let v_off = job.ckpt_base.to_u64() + ckpt_idx.to_u64() * n
+                        for v in 0..n {
+                            out_verts[v_off + v] = ClothXpbdVert {
+                                px: spx[v], py: spy[v], pz: spz[v], inv_kg: 0.0f32,
+                                ox: sox[v], oy: soy[v], oz: soz[v], pad0: 0.0f32,
+                            }
+                        }
+                        out_meta[job.ckpt_meta_base.to_u64() + ckpt_idx.to_u64()] = ClothXpbdMeta {
+                            tick: cur_tick,
+                            torn: cur_torn,
+                            floor_contacts,
+                            active_constraints: active_links,
+                            extension_m: ext_m,
+                            residual_m: res_m,
+                            fault_code: CLOTH_FAULT_NONE,
+                            fault_tick: 0u32,
+                        }
+                    }
+                    ckpt_idx += 1u32
+                }
+            }
+        }
+
+        if fault_code != CLOTH_FAULT_NONE {
+            out_meta[job.ckpt_meta_base.to_u64()] = ClothXpbdMeta {
+                tick: cur_tick,
+                torn: cur_torn,
+                floor_contacts: 0u32,
+                active_constraints: active_links,
+                extension_m: fault_val,
+                residual_m: fault_val,
+                fault_code,
+                fault_tick,
+            }
+        }
+    }
+
+    ClothXpbdOutput { verts: move out_verts, meta: move out_meta }
+}

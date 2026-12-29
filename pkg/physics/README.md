@@ -177,6 +177,8 @@ On acceptance the room loses the selected drops. Each reaction records the mass 
 
 Run `blood --frozen test pkg/physics/textile_spray_tests.blood --engine native` for a simultaneous panel and guide pickup, swept contact, runoff, rollback and byte-exact replay. The [motion tests](textile_motion_tests.blood) cover 2,400 ticks with a rotating shoulder and a separate two-layer drape.
 
+For deterministic graph-colored 0-ULP GPU compute cloth XPBD batches, `floki_physics` imports [`floki_cloth_xpbd`](../cloth_xpbd/README.md) via the [cloth XPBD bridge](cloth_xpbd_bridge.blood) and verifies 240 Hz clock, mass, and solver parity in [cloth XPBD parity checks](cloth_xpbd_parity_tests.blood).
+
 ## Commit a shared room tick
 
 Use [RoomEffects](room_effects.blood) when a room sheet, a local FLIP window, cloth or guides and a sparse gas domain must agree on one 240 Hz boundary. Construct all four at tick zero or restore the same boundary. Keep the textile revision tied to the input streams, including obstacle geometry. A separate [integration test](room_effects_tests.blood) demonstrates the full setup and replay.
