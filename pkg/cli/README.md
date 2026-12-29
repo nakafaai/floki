@@ -183,6 +183,14 @@ For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit 
 
 The [ray query plan](ray_files.blood) reads the same source for all three targets. Run `floki shader-plan query TARGET` with `spirv`, `dxil` or `msl`, compile the result and run `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline), [DXIL](../../docs/dxr-query.md#cli-example) and [Metal](../../docs/metal-query.md#emit-and-verify-offline) examples.
 
+## Run a Windows compute diagnostic
+
+Use `floki direct-compute plan` to emit all 19 Slang build plans and `floki direct-compute audit DIRECTORY` to inspect the resulting files. `floki direct-compute oracle CASE` prints CPU reference words and the planned buffer and dispatch counts. Choose `all`, `flip`, `pyro`, `skin` or `bake`. The [DirectCompute guide](../../docs/direct-compute.md) gives the build sequence and comparison tolerances.
+
+Only `floki direct-compute run CASE DIRECTORY --enable-hardware INDEX` opens the selected DXGI adapter. Run it in a disposable process. The combined case keeps pressure vectors, intermediate gas fields and skinned bake blockers on the device. An error exits without a partial result. The GPU package uses the existing indirect-call grant. Its `verify` dependency is test-only.
+
+The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell gas input. Compile the reaction, buoyancy and pressure programs for SPIR-V, then run `floki device-compute vulkan DIRECTORY --enable-hardware INDEX`. It validates four gas streams and a two-cell pressure control after one submission. Use the ordinal from the Vulkan probe.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
@@ -226,6 +234,8 @@ On an authorized arm64 Mac, run each check in a dedicated process on its main th
 2. Run `floki device-query metal DIRECTORY --enable-hardware REGISTRY_ID` with that ID and the audited Metal files. The [query](ray_metal.blood) checks the selected registry ID, shader receipt, four calibration frames and 44 measurements. The ID is independent of the Windows adapter numbering.
 
 A missing selector, an invalid request or unproven completion fails the diagnostic. Exit after the command. Do not retry in a process with unresolved asynchronous work. The CPU tests and generated Metal source do not demonstrate device execution.
+
+The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-both-codecs) has a separate [hardware test](../gpu/apple_surface_device_tests.blood). The [GPU manifest](../gpu/package.blood) grants `kCVMetalTextureUsage`, `usage` and `setTexture:atIndex:` to request, verify and bind the writable BGRA texture. The probe and ray query leave this path untested.
 
 ## Render on a supported device
 

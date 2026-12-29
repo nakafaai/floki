@@ -9,7 +9,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 | `abi` | [Core](../pkg/core/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. |
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
-| `verify` | [Verification](../pkg/verify/package.blood) and [desktop tests](../pkg/desktop/package.blood) | Generate and shrink clock inputs and compare them with independent arithmetic. Check the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
+| `verify` | [Clock tests](../pkg/verify/package.blood), [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) and [desktop tests](../pkg/desktop/package.blood) | Exercise clock arithmetic, FLIP group indexing, rounded buffer budgets and the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
 
 ### Why some operations stay local
 
@@ -23,6 +23,14 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 The [desktop package](../pkg/desktop/package.blood) is a separate application root with filesystem, argument and standard stream access. It imports the [package verification API](../pkg/cli/desktop.blood) and the [GPU service](../pkg/gpu/desktop/calls.blood). The system loader uses fixed DLL names and the System32 search flag. The Win32 and D3D11 calls use the reviewed indirect-call grant. No additional C or C++ source, import library, third-party SDK or external shader file is required. Review the [in-memory shader source](../pkg/gpu/desktop/shader.blood) and the runtime bytecode hashes with the driver and display trace. These stages serve the desktop player only. Existing native adapter grants and parity obligations still apply.
 
 The [surface functions](../pkg/gpu/desktop/materials.blood) compile into the same two SM5 stages. A [windowless inspection](../pkg/gpu/desktop/readback.blood) uses the same device, pipeline and shaders. Its additional context call is [CopyResource](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-copyresource), slot 47 in the Win64 D3D11 context. Only an explicit inspection creates a staging texture with CPU read access. Check the [mapped row pitch](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_mapped_subresource) before consuming the rows.
+
+### Vulkan compute calls
+
+The [Vulkan compute executor](../pkg/gpu/vk_compute.blood) reuses the query device and its checked budgets. [Transfer commands](../pkg/gpu/vk_compute_commands.blood) use the existing indirect-call capability. The [reviewed identities](../pkg/gpu/vk_compute_artifact.blood) cover the Slang source, reflection bytes and complete SPIR-V module. Rebuild and compare all three whenever a generator or compiler changes. The device check and its comparison limits are in the [compute guide](vulkan-compute.md).
+
+### Windows compute calls
+
+The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existing loader and the existing indirect-call grant. The [device module](../pkg/gpu/dx_compute_device.blood) adds typed calls for pipeline binding, root constants and predication. The [shader pins](../pkg/gpu/dx_compute_pins.blood) cover the emitted source, Slang reflection and DXIL. Validate offline and inspect final readbacks separately before adopting a changed program.
 
 ### Apple host calls
 
@@ -48,7 +56,7 @@ The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SH
 
 The two original Floki wordmarks for [dark](assets/floki-dark.svg) and [light](assets/floki-light.svg) backgrounds use vector paths and local gradients. They contain no fonts, embedded images, scripts or external resources. Check each theme at small sizes and review both the XML and the corresponding blob pin when editing the artwork.
 
-The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox with a Metal upload into the two image planes. Its [typed service](../pkg/gpu/apple_encode_abi.blood) declares 47 new framework symbols and five selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
+The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple_encode_abi.blood) declares 48 framework symbols and seven selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
 
 ## Native v1 entry points
 

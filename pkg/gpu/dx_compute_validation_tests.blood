@@ -1,0 +1,227 @@
+namespace floki_gpu
+
+priv fn dx_compute_test_flip() -> DxFlipInput {
+    let words: [u32; 16] = [1, 3, 1, 3, 4, 16, 2, 6, 0, 0xbd000000, 0, 0x3b800000, 0, 0x3f800000, 10, 0]
+    let h = Vec.new<u8>()
+    for word in words { h.push_u32_le(word) }
+    let cells = Vec.new<u8>()
+    let ranges = Vec.new<u8>()
+    let markers = Vec.new<u8>()
+    for i in 0..3 {
+        for _ in 0..3 { cells.push_u32_le(0) }
+        cells.push_u32_le(if i == 2 { 0 } else { 0x3f800000 })
+        ranges.push_u32_le(if i == 2 { 0 } else { 0x80000001 + (i * 2).to_u32() })
+        if i == 2 { continue }
+        for k in 0..2 {
+            let v: [f32; 4] = [0.25 + 0.5 * k.to_f32(), i.to_f32() + 0.5, 0.5, 0.5]
+            for f in v { markers.push_u32_le(f.to_bits()) }
+            for _ in 0..4 { markers.push_u32_le(0) }
+        }
+    }
+    DxFlipInput { uniforms: h, cells, ranges, markers, pressure_limit: 4, divergence_limit: 1e-8 }
+}
+
+test "DirectCompute projection seeds pressure on device, reuses both reduction trees and reads only terminals" {
+    let budget = DxQueryRequest {}.budget
+    let small = dx_compute_test_flip()
+    let large = DxFlipInput { pressure_limit: 256, ..small.clone() }
+    let a = DxComputeBatch { flip: .Some(small) }.plan(budget)?
+    let b = DxComputeBatch { flip: .Some(large) }.plan(budget)?
+    assert a.committed == b.committed && a.upload == 48 + 12 + 128 && a.readback == 128 + 16
+    assert a.schedule().outputs.len() == 2 && a.schedule().outputs[0].name == "flip-markers"
+    assert a.schedule().outputs[1].name == "flip-divergence"
+    let seed: view DxComputePass = a.passes[1]
+    assert a.programs[seed.program].kernel == .Seed
+    assert a.passes[0].buffers[4] == seed.buffers[2]
+    assert a.passes[2].buffers[2] == seed.buffers[4]
+    let advances: u64 = 0
+    for pass in a.passes {
+        if a.programs[pass.program].kernel != .Advance { continue }
+        advances += 1
+        assert pass.words[2] == (if advances == 4 { 1 } else { 0 })
+    }
+    assert advances == 4
+    assert a.buffers[seed.buffers[5]].input.is_empty()
+    let correction: view DxComputePass = a.passes[a.passes.len() - 3]
+    assert a.programs[correction.program].kernel == .Fluid(.Correct)
+    assert correction.buffers[2] == seed.buffers[5] && correction.buffers[1] == seed.buffers[2]
+    assert a.programs[a.passes[a.passes.len() - 1].program].kernel == .Fluid(.Gather)
+    let empty = dx_compute_test_flip()
+    empty.uniforms[16] = 0
+    empty.markers.clear()
+    empty.ranges[0] = 0
+    empty.ranges[4] = 0
+    let grid = DxComputeBatch { flip: .Some(empty) }.plan(budget)?
+    assert grid.readback == 16 * 4 + 16
+    assert grid.schedule().outputs[0].name == "flip-faces"
+    assert grid.programs.len() + 1 == a.programs.len()
+}
+
+test "DirectCompute FLIP rejects malformed lattice bases, trailing samples and out-of-range active offsets" {
+    for index in 0..15 {
+        let p = dx_compute_test_flip()
+        match index {
+            0 => p.uniforms.truncate(63),
+            1 => p.uniforms[0] = 129,
+            2 => p.uniforms[12] = 4,
+            3 => p.uniforms[20] = 15,
+            4 => p.uniforms[28] = 5,
+            5 => p.uniforms[56] = 11,
+            6 => p.uniforms[60] = 1,
+            7 => p.ranges[4] = 4,
+            8 => p.ranges[8] = 1,
+            9 => p.markers[3] = 0x7f,
+            10 => p.markers.push(0),
+            11 => p.cells.truncate(44),
+            12 => p.pressure_limit = 0,
+            13 => p.pressure_limit = std.u64.MAX,
+            _ => p.divergence_limit = std.f64.NAN,
+        }
+        assert (try dx_compute_flip_words(p)).is_err()
+    }
+}
+
+test "DirectCompute validates true post-correction divergence and rejects stale or nonfinite final lanes" {
+    let p = dx_compute_test_flip()
+    let plan = DxComputeBatch { flip: .Some(p.clone()) }.plan(DxQueryRequest {}.budget)?
+    let bytes = p.markers.clone()
+    bytes.push_u32_le(0x3f800000)
+    for _ in 0..3 { bytes.push_u32_le(0) }
+    dx_compute_validate(plan, bytes)?
+    let flux = bytes.clone()
+    flux[135] = 0x3f
+    assert (try dx_compute_validate(plan, flux)).err() == .Some(.InvalidOutput { field: "flip.squared_flux", word: 1 })
+    let short = bytes.len() - 1
+    assert (try dx_compute_validate(plan, bytes.view_of()[0..short])).is_err()
+    for i in [15u64, 31, 139, 143] {
+        let changed = bytes.clone()
+        changed[i] = 0x3f
+        if i == 15 { changed[i] = 0x40 }
+        assert (try dx_compute_validate(plan, changed)).is_err()
+    }
+    let bad = bytes.clone()
+    bad[2] = 0xc0
+    bad[3] = 0x7f
+    assert (try dx_compute_validate(plan, bad)).is_err()
+}
+
+test "DirectCompute gas cannot return a zero-filled terminal stream for positive smoke and unburned fuel" {
+    let plan = dx_compute_test_plan(3, DxQueryRequest {}.budget)?
+    let zeros = Vec.filled<u8>(plan.readback, 0)
+    assert (try dx_compute_validate(plan, zeros)).err() == .Some(.InvalidOutput { field: "pyro.fuel", word: 1 })
+    let packet = dx_compute_test_gas(3)
+    let bytes = dx_compute_rows(packet.scalars)?
+    for _ in 0..8 { bytes.push_u32_le(0) }
+    bytes[47] = 0x3f
+    assert (try dx_compute_validate(plan, bytes)).err() == .Some(.InvalidOutput { field: "pyro.fuel", word: 1 })
+}
+
+test "DirectCompute static bake verifies the inert blocker, slot, material bytes and blocked-ray count" {
+    let rows: [[f32; 4]; 8] = [
+        [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0001], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0, 0.25], [1.0, 0.0, 0.0, 0.75], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+    ]
+    let packet = DxBakeInput {
+        header: [1, 0, 1, 0], receivers: dx_compute_rows(rows)?, hemisphere: dx_compute_rows([[0.0, 0.0, 1.0, 0.0]])?,
+        blockers: .Static(Vec.filled<u8>(16, 0)),
+    }
+    let budget = DxQueryRequest {}.budget
+    let plan = DxComputeBatch { bake: .Some(packet.clone()) }.plan(budget)?
+    assert plan.kernels() == [DxComputeKernel.Bake] && plan.upload == 160 && plan.readback == 16
+    let texel: Vec<u8> = [128, 128, 255, 255, 255, 64, 191, 255, 1, 0, 0, 0, 0, 0, 0, 0]
+    dx_compute_validate(plan, texel)?
+    for i in 3..16 {
+        let changed = texel.clone()
+        changed[i] ^= 1
+        assert (try dx_compute_validate(plan, changed)).is_err()
+    }
+    let short = DxBakeInput { blockers: .Static([]), ..packet }
+    assert (try DxComputeBatch { bake: .Some(short) }.plan(budget)).is_err()
+}
+
+test "DirectCompute compiled identities and native root layouts are closed to substitution" {
+    let names = Set.new<str>()
+    for k in dx_compute_kernels() {
+        assert names.insert(k.name())
+        let pin = dx_compute_pin(k)
+        assert pin.source.len() == 64 && pin.reflection.len() == 64 && pin.dxil.len() == 64
+        assert pin.bytes > 32 && pin.bytes <= 1048576 && pin.bytes % 4 == 0
+        let spec = dx_compute_envelope(k)
+        assert spec.entry == k.entry() && spec.x == 64 && spec.y == 1
+        let root = dx_compute_parameter(spec.slots[0], k.uniform_bytes() / 4)
+        assert root.kind == 1 && root.shader_register == 0 && root.unused == k.uniform_bytes() / 4
+        for i in 1..spec.slots.len() {
+            let b: view ComputeBinding = spec.slots[i]
+            let param = dx_compute_parameter(b, 4)
+            assert param.kind == (if b.writable { 4 } else { 3 })
+            assert param.space == 0 && param.shader_register.to_u64() == b.slot
+        }
+        if k.slang() is .Some(code) {
+            let source = std.bytes.of_str(code)
+            assert std.enc.hex_32(std.hash.blake3(source.view_of())) == pin.source
+            assert (try k.inspect(source.view_of(), [], Vec.filled<u8>(pin.bytes, 0))).err() == .Some(.InvalidArtifact)
+        }
+        assert (try k.inspect(b"changed", [], [])).err() == .Some(.SourceMismatch)
+        assert !dx_compute_container(spec, b"DXBC")
+    }
+    assert names.len() == 19
+}
+
+// Adapt only the query test's non-executable container shape to a
+// 64-lane b0/t1/u2 reduction. No driver sees this structural fixture.
+test "DirectCompute DXIL requires a full entry name, feature mask, program header and exact PSV records" {
+    let bytes = dx_query_test_container()
+    bytes[54] = 0
+    bytes[108] = 64
+    bytes[112] = 1
+    bytes[120] = 0
+    bytes[164] = 2
+    bytes[180] = 13
+    let name = std.bytes.of_str("flokiFlipReduce")
+    for i in 0..name.len() { bytes[216 + i] = name[i] }
+    bytes[231] = 0
+    let spec = dx_compute_envelope(.Reduce)
+    assert dx_compute_container(spec, bytes)
+    for i in [0u64, 20, 24, 28, 32, 36, 40, 44, 48, 52, 59, 64, 68, 96, 108, 112, 116, 120,
+        132, 136, 212, 216, 225, 231, 236, 240, 244, 248, 252, 256, 260, 264, 268] {
+        bytes[i] ^= 1
+        assert !dx_compute_container(spec, bytes)
+        bytes[i] ^= 1
+    }
+    for i in 140..212 {
+        bytes[i] ^= 1
+        assert !dx_compute_container(spec, bytes)
+        bytes[i] ^= 1
+    }
+    for n in 0..269 { assert !dx_compute_container(spec, bytes.view_of()[0..n]) }
+}
+
+test "DirectCompute packed admission rejects skin, bake, and iteration overflows before indexing" {
+    let budget = DxQueryRequest {}.budget
+    let invalid = DxBakeInput {
+        header: [0xffffffff, 0xffffffff, 256, 1], receivers: [], blockers: .Static([]), hemisphere: [],
+    }
+    assert (try DxComputeBatch { bake: .Some(invalid) }.plan(budget)).is_err()
+    let skin = DxSkinInput {
+        rest: [[0.0, 0.0, 0.0, 1.0], [0.0; 4]], pose: [[0.0, 0.0, 0.0, 1.0], [0.0; 4]],
+        vertices: [[0.0; 4], [0.0, 0.0, 1.0, 0.0]], ranges: [[0, 1, 0, 0]], weights: [[0, 0x3f800000]],
+    }
+    let plan = DxComputeBatch { skin: .Some(skin.clone()) }.plan(budget)?
+    assert plan.readback == 32 && plan.upload == 120
+    let bad_uv = dx_compute_rows(skin.vertices)?
+    bad_uv[12] = 1
+    assert (try dx_compute_validate(plan, bad_uv)).err() == .Some(.InvalidOutput { field: "skin.uv", word: 3 })
+    for i in 0..7 {
+        let p = skin.clone()
+        match i {
+            0 => p.ranges[0][1] = std.u32.MAX,
+            1 => p.weights[0][0] = 1,
+            2 => p.weights[0][1] = 0x7fc00000,
+            3 => p.pose[0][3] = 0.0,
+            4 => p.vertices[1][2] = 0.0,
+            5 => p.ranges[0][2] = 1,
+            _ => p.weights.push([0, 1]),
+        }
+        assert (try DxComputeBatch { skin: .Some(p) }.plan(budget)).is_err()
+    }
+}
