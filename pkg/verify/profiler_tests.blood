@@ -1,0 +1,159 @@
+namespace floki_verify
+
+test "nested profiler zones enforce exact self-time + children == inclusive-time and fail-closed on stack errors" {
+    let prof = FrameProfiler.new(8)?
+    prof.begin_frame(0, 1_000_000)?
+
+    let _ = prof.begin_zone(.CpuMain, "FrameUpdate", "engine", 1_000_000, .None)?
+    let _ = prof.begin_zone(.CpuMain, "PhysicsStep", "sim", 1_100_000, .None)?
+    let _ = prof.begin_zone(.CpuMain, "Broadphase", "sim", 1_150_000, .None)?
+    let bp = prof.end_zone(.CpuMain, "Broadphase", 1_450_000)?
+    let phys = prof.end_zone(.CpuMain, "PhysicsStep", 1_800_000)?
+
+    let _ = prof.begin_zone(.CpuMain, "RenderSubmit", "render", 2_000_000, .Some(42))?
+    let rs = prof.end_zone(.CpuMain, "RenderSubmit", 2_600_000)?
+    let root = prof.end_zone(.CpuMain, "FrameUpdate", 3_000_000)?
+
+    // Parallel worker lane and correlated GPU pass.
+    let _ = prof.begin_zone(.CpuWorker(0), "AudioMix", "audio", 1_200_000, .None)?
+    let _ = prof.end_zone(.CpuWorker(0), "AudioMix", 1_500_000)?
+    let gpu = prof.record_gpu_pass(.GpuGraphics, "MainPass", 42, 2_600_000, 2_800_000, 4_200_000)?
+    assert gpu.queue_latency_ns == 200_000
+    assert gpu.gpu_duration_ns == 1_400_000
+
+    prof.record_counter(ProfileCounter {
+        name: "VramAllocated",
+        category: "memory",
+        lane: .GpuGraphics,
+        timestamp_ns: 3_500_000,
+        value: 512_000_000,
+        unit: "bytes",
+    })?
+
+    // Exact inclusive vs exclusive self-time invariants.
+    assert bp.inclusive_ns == 300_000 && bp.self_ns == 300_000 && bp.depth == 2
+    assert phys.inclusive_ns == 700_000 && phys.self_ns == 400_000 && phys.depth == 1
+    assert bp.inclusive_ns + phys.self_ns == phys.inclusive_ns
+    assert rs.inclusive_ns == 600_000 && rs.self_ns == 600_000 && rs.depth == 1
+    assert root.inclusive_ns == 2_000_000 && root.self_ns == 700_000 && root.depth == 0
+    assert phys.inclusive_ns + rs.inclusive_ns + root.self_ns == root.inclusive_ns
+
+    let snap = prof.end_frame(4_500_000)?
+    assert snap.duration_ns == 3_500_000
+    assert snap.zones.len() == 6
+    assert snap.counters.len() == 1
+    assert snap.gpu_correlations.len() == 1
+
+    // Mismatched end_zone and unclosed scope must fail closed.
+    prof.begin_frame(1, 5_000_000)?
+    let _ = prof.begin_zone(.CpuMain, "Outer", "engine", 5_000_000, .None)?
+    assert (try prof.end_zone(.CpuMain, "WrongName", 5_100_000)).is_err()
+    assert (try prof.end_frame(5_200_000)).is_err()
+    assert (try prof.end_zone(.GpuCopy, "NeverOpened", 5_100_000)).is_err()
+    let _ = prof.end_zone(.CpuMain, "Outer", 5_150_000)?
+    let _ = prof.end_frame(5_200_000)?
+}
+
+test "profiler computes exact p50/p95/p99 percentiles, detects budget violations, and wraps ring buffer" {
+    // 100 known frame durations: 1_000_000 ns .. 100_000_000 ns (1 ms .. 100 ms).
+    let prof = FrameProfiler.new(128)?
+    let t: u64 = 0
+    for i in 1u64..=100 {
+        let dur = i * 1_000_000
+        prof.begin_frame(i, t)?
+        let _ = prof.begin_zone(.CpuMain, "Tick", "sim", t, .None)?
+        let _ = prof.end_zone(.CpuMain, "Tick", t + dur)?
+        let _ = prof.end_frame(t + dur)?
+        t += dur + 1000
+    }
+
+    let .Some(stats) = prof.zone_stats("Tick", .CpuMain) else {
+        fail floki_core.FlokiError.Invalid { field: "test.stats" }
+    }
+    assert stats.sample_count == 100
+    assert stats.min_ns == 1_000_000
+    assert stats.p50_ns == 50_000_000
+    assert stats.p95_ns == 95_000_000
+    assert stats.p99_ns == 99_000_000
+    assert stats.max_ns == 100_000_000
+    assert std.f64.abs(stats.mean_ns - 50_500_000.0) < 1e-6
+
+    // Budget violation checks against 120 FPS (8.33 ms) and 60 FPS (16.67 ms).
+    let b120 = FrameBudget.fps_120()
+    let v120 = prof.detect_budget_violations(b120)
+    // Frames 9..100 exceed 8_333_333 ns => 92 violations.
+    assert v120.len() == 92
+    assert v120[0].frame_index == 9 && v120[0].overshoot_ns == 9_000_000 - FRAME_BUDGET_120_FPS_NS
+
+    let b60 = FrameBudget.fps_60()
+    b60.set_zone_budget("Tick", 50_000_000)?
+    let v60 = prof.detect_budget_violations(b60)
+    // Frames 17..100 exceed 60 FPS (84 frame violations) + frames 51..100 exceed Tick budget (50 zone violations) = 134.
+    assert v60.len() == 134
+
+    // Bounded ring-buffer wraparound keeps exact latest N frames in chronological order.
+    let small = FrameProfiler.new(4)?
+    for f in 0u64..10 {
+        let base = f * 10_000_000
+        small.begin_frame(f, base)?
+        let _ = small.begin_zone(.CpuMain, "Work", "sim", base, .None)?
+        let _ = small.end_zone(.CpuMain, "Work", base + 2_000_000)?
+        let _ = small.end_frame(base + 3_000_000)?
+    }
+    assert small.total_frames() == 10
+    assert small.retained_frames() == 4
+    let hist = small.history()
+    assert hist.len() == 4
+    assert hist[0].frame_index == 6
+    assert hist[1].frame_index == 7
+    assert hist[2].frame_index == 8
+    assert hist[3].frame_index == 9
+}
+
+test "profiler exports valid Chrome Trace Event JSON with complete duration events and zero em dashes" {
+    let prof = FrameProfiler.new(4)?
+    prof.begin_frame(7, 10_000_000)?
+    let _ = prof.begin_zone(.CpuMain, "SceneEval", "engine", 10_000_000, .None)?
+    let _ = prof.end_zone(.CpuMain, "SceneEval", 12_500_000)?
+    let _ = prof.record_gpu_pass(.GpuAsyncCompute, "FluidSim", 9, 12_500_000, 12_600_000, 14_100_000)?
+    prof.record_counter(ProfileCounter {
+        name: "HeapBytes",
+        category: "mem",
+        lane: .CpuMain,
+        timestamp_ns: 13_000_000,
+        value: 1_048_576,
+        unit: "bytes",
+    })?
+    let _ = prof.end_frame(15_000_000)?
+
+    let json = prof.export_chrome_trace_json()
+    // Zero em dashes (U+2014).
+    for ch in json.chars() { assert ch != 0x2014 }
+
+    // Valid JSON decode via std.json into ChromeTraceDocument.
+    let decoded = std.json.decode<ChromeTraceDocument>(json)?
+    assert decoded.displayTimeUnit == "ns"
+    let found_cpu_x = false
+    let found_gpu_x = false
+    let found_counter = false
+    for ev in decoded.traceEvents {
+        if ev.ph == "X" && ev.name == "SceneEval" {
+            assert ev.pid == 1 && ev.tid == 0
+            assert std.f64.abs(ev.ts - 10_000.0) < 1e-6
+            assert ev.dur is .Some(d) && std.f64.abs(d - 2_500.0) < 1e-6
+            found_cpu_x = true
+        }
+        if ev.ph == "X" && ev.name == "FluidSim" {
+            assert ev.pid == 2 && ev.tid == 1
+            assert std.f64.abs(ev.ts - 12_600.0) < 1e-6
+            assert ev.dur is .Some(d) && std.f64.abs(d - 1_500.0) < 1e-6
+            assert ev.args.gpu_correlation_id == .Some(9)
+            found_gpu_x = true
+        }
+        if ev.ph == "C" && ev.name == "HeapBytes" {
+            assert ev.args.value == .Some(1_048_576)
+            found_counter = true
+        }
+    }
+    assert found_cpu_x && found_gpu_x && found_counter
+}

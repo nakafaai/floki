@@ -1,0 +1,1385 @@
+/// AAA character locomotion and IK primitives for `floki_rig`:
+/// - Motion Matching with normalized pose/trajectory features, continuation bias,
+///   and two-level AABB accelerated nearest-neighbor search.
+/// - Critically damped spring-damper inertialization with exact C1 continuity at cuts.
+/// - 1D and 2D Delaunay-triangulated barycentric blend spaces (`Quat.slerp` and `DualQuat.blend`).
+/// - FABRIK multi-bone IK with pole-vector / hinge / angular constraints and
+///   hysteresis foot-locking with continuous contact weight blending.
+namespace floki_rig
+
+pub const MOTION_FEATURE_DIM: u64 = 29
+
+priv const SMALL_BOX_STRIDE: u64 = 16
+priv const LARGE_BOX_STRIDE: u64 = 64
+priv const LN_2: f64 = 0.6931471805599453
+
+priv fn canon_f64_bits(x: f64) -> u64 {
+    let v = if x == 0.0 { 0.0 } else { x }
+    std.f64.to_bits(v)
+}
+
+priv fn canon_quat(q: floki_math.Quat) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let u = q.normalized()?
+    if u.w < 0.0 || (u.w == 0.0 && (u.x < 0.0 || (u.x == 0.0 && (u.y < 0.0 || (u.y == 0.0 && u.z < 0.0))))) {
+        return floki_math.Quat { x: -u.x, y: -u.y, z: -u.z, w: -u.w }
+    }
+    u
+}
+
+/// Canonical bit-exact BLAKE3 digest of a skeletal joint pose array.
+pub fn pose_blake3(joints: [JointPose]) -> [u8; 32] fails { floki_core.FlokiError } {
+    let buf = std.bytes.Bytes.with_capacity(8 + joints.len() * 60)
+    buf.push_u64_le(joints.len())
+    for j in joints {
+        if !j.translation.is_finite() { fail .Invalid { field: "pose.translation" } }
+        let q = canon_quat(j.rotation)?
+        buf.push_u32_le(j.joint)
+        buf.push_u64_le(canon_f64_bits(j.translation.x))
+        buf.push_u64_le(canon_f64_bits(j.translation.y))
+        buf.push_u64_le(canon_f64_bits(j.translation.z))
+        buf.push_u64_le(canon_f64_bits(q.x))
+        buf.push_u64_le(canon_f64_bits(q.y))
+        buf.push_u64_le(canon_f64_bits(q.z))
+        buf.push_u64_le(canon_f64_bits(q.w))
+    }
+    std.hash.blake3(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Motion Matching + AABB Accelerated Nearest-Neighbor Search
+// ---------------------------------------------------------------------------
+
+/// Character-space locomotion and pose feature vector at a single frame.
+@derive(Eq)
+pub struct MotionFeature {
+    pub root_velocity: floki_math.Vec3
+    pub future_pos_02: floki_math.Vec2
+    pub future_pos_04: floki_math.Vec2
+    pub future_pos_06: floki_math.Vec2
+    pub future_dir_02: floki_math.Vec2
+    pub future_dir_04: floki_math.Vec2
+    pub future_dir_06: floki_math.Vec2
+    pub left_foot_pos: floki_math.Vec3
+    pub right_foot_pos: floki_math.Vec3
+    pub left_foot_vel: floki_math.Vec3
+    pub right_foot_vel: floki_math.Vec3
+    pub left_foot_contact: bool
+    pub right_foot_contact: bool
+}
+
+/// Non-negative Euclidean cost weights per feature group.
+@derive(Copy, Eq)
+pub struct MotionFeatureWeights {
+    pub root_velocity: f64 = 1.5
+    pub future_position: f64 = 2.0
+    pub future_direction: f64 = 1.75
+    pub foot_position: f64 = 1.25
+    pub foot_velocity: f64 = 1.0
+    pub foot_contact: f64 = 1.0
+}
+
+pub struct MotionFrame {
+    pub clip_id: u32
+    pub frame_index: u32
+    pub time_s: f64
+    pub joints: Vec<JointPose>
+    pub feature: MotionFeature
+}
+
+pub struct MotionClip {
+    pub clip_id: u32
+    pub name: str
+    pub frames: Vec<MotionFrame>
+}
+
+@derive(Eq)
+pub struct MotionQuery {
+    pub feature: MotionFeature
+    pub current_clip: Option<u32> = .None
+    pub current_frame: Option<u32> = .None
+    pub continuation_bias: f64 = 0.25
+}
+
+@derive(Copy, Eq)
+pub struct MotionMatch {
+    pub database_index: u64
+    pub clip_id: u32
+    pub frame_index: u32
+    pub cost: f64
+    pub continued: bool
+    pub boxes_pruned: u64
+}
+
+priv struct FeatureBox {
+    priv start: u64
+    priv end: u64
+    priv min_bounds: [f64; 29]
+    priv max_bounds: [f64; 29]
+}
+
+/// Normalized motion matching database with two-level AABB search acceleration.
+pub struct MotionDatabase {
+    priv joint_count: u64
+    priv frames: Vec<MotionFrame>
+    priv features: Vec<[f64; 29]>
+    priv means: [f64; 29]
+    priv scales: [f64; 29]
+    priv small_boxes: Vec<FeatureBox>
+    priv large_boxes: Vec<FeatureBox>
+    priv clip_frame_index: Map<u64, u64>
+    priv next_frame_index: Vec<Option<u64>>
+}
+
+priv fn pack_clip_frame(clip_id: u32, frame_index: u32) -> u64 {
+    (clip_id.to_u64() << 32u64) | frame_index.to_u64()
+}
+
+priv fn valid_vec2(v: floki_math.Vec2) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y)
+}
+
+priv fn validate_feature(f: MotionFeature) -> () fails { floki_core.FlokiError } {
+    if !f.root_velocity.is_finite() || !valid_vec2(f.future_pos_02) ||
+        !valid_vec2(f.future_pos_04) || !valid_vec2(f.future_pos_06) ||
+        !valid_vec2(f.future_dir_02) || !valid_vec2(f.future_dir_04) ||
+        !valid_vec2(f.future_dir_06) || !f.left_foot_pos.is_finite() ||
+        !f.right_foot_pos.is_finite() || !f.left_foot_vel.is_finite() ||
+        !f.right_foot_vel.is_finite() {
+        fail .Invalid { field: "motion.feature" }
+    }
+}
+
+priv fn feature_to_raw(f: MotionFeature) -> [f64; 29] {
+    [
+        f.root_velocity.x, f.root_velocity.y, f.root_velocity.z,
+        f.future_pos_02.x, f.future_pos_02.y,
+        f.future_pos_04.x, f.future_pos_04.y,
+        f.future_pos_06.x, f.future_pos_06.y,
+        f.future_dir_02.x, f.future_dir_02.y,
+        f.future_dir_04.x, f.future_dir_04.y,
+        f.future_dir_06.x, f.future_dir_06.y,
+        f.left_foot_pos.x, f.left_foot_pos.y, f.left_foot_pos.z,
+        f.right_foot_pos.x, f.right_foot_pos.y, f.right_foot_pos.z,
+        f.left_foot_vel.x, f.left_foot_vel.y, f.left_foot_vel.z,
+        f.right_foot_vel.x, f.right_foot_vel.y, f.right_foot_vel.z,
+        if f.left_foot_contact { 1.0 } else { 0.0 },
+        if f.right_foot_contact { 1.0 } else { 0.0 },
+    ]
+}
+
+priv fn weight_array(w: MotionFeatureWeights) -> [f64; 29] fails { floki_core.FlokiError } {
+    let vals: [f64; 6] = [
+        w.root_velocity, w.future_position, w.future_direction,
+        w.foot_position, w.foot_velocity, w.foot_contact,
+    ]
+    for v in vals {
+        if !std.f64.is_finite(v) || v < 0.0 {
+            fail .Invalid { field: "motion.weights" }
+        }
+    }
+    [
+        w.root_velocity, w.root_velocity, w.root_velocity,
+        w.future_position, w.future_position,
+        w.future_position, w.future_position,
+        w.future_position, w.future_position,
+        w.future_direction, w.future_direction,
+        w.future_direction, w.future_direction,
+        w.future_direction, w.future_direction,
+        w.foot_position, w.foot_position, w.foot_position,
+        w.foot_position, w.foot_position, w.foot_position,
+        w.foot_velocity, w.foot_velocity, w.foot_velocity,
+        w.foot_velocity, w.foot_velocity, w.foot_velocity,
+        w.foot_contact, w.foot_contact,
+    ]
+}
+
+priv fn build_feature_boxes(features: [[f64; 29]], stride: u64) -> Vec<FeatureBox> {
+    let n = features.len()
+    let count = (n + stride - 1) / stride
+    let boxes = Vec.with_capacity<FeatureBox>(count)
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min(start + stride, n)
+        let min_b = features[start]
+        let max_b = features[start]
+        for i in (start + 1)..end {
+            let f = features[i]
+            for d in 0u64..MOTION_FEATURE_DIM {
+                min_b[d] = std.f64.min(min_b[d], f[d])
+                max_b[d] = std.f64.max(max_b[d], f[d])
+            }
+        }
+        boxes.push(FeatureBox { start, end, min_bounds: min_b, max_bounds: max_b })
+        start = end
+    }
+    boxes
+}
+
+priv fn feature_dist_sq(a: [f64; 29], b: [f64; 29]) -> f64 {
+    let sum: f64 = 0.0
+    for d in 0u64..MOTION_FEATURE_DIM {
+        let diff = a[d] - b[d]
+        sum += diff * diff
+    }
+    sum
+}
+
+priv fn box_min_dist_sq(q: [f64; 29], box: FeatureBox) -> f64 {
+    let sum: f64 = 0.0
+    for d in 0u64..MOTION_FEATURE_DIM {
+        let c = std.f64.clamp(q[d], box.min_bounds[d], box.max_bounds[d])
+        let diff = q[d] - c
+        sum += diff * diff
+    }
+    sum
+}
+
+priv fn box_contains(box: FeatureBox, target: Option<u64>) -> bool {
+    if target is .Some(idx) {
+        return idx >= box.start && idx < box.end
+    }
+    false
+}
+
+priv fn validate_joint_layout(joints: [JointPose], expected_count: u64) -> () fails { floki_core.FlokiError } {
+    if joints.len() == 0 || joints.len() != expected_count {
+        fail .Invalid { field: "motion.joints" }
+    }
+    for j in joints {
+        if !j.translation.is_finite() || !j.rotation.is_finite() {
+            fail .Invalid { field: "motion.joint" }
+        }
+        let _ = j.rotation.normalized()?
+    }
+}
+
+pub fn MotionDatabase.build(clips: [MotionClip], weights: MotionFeatureWeights)
+    -> MotionDatabase fails { floki_core.FlokiError } {
+    let w_arr = weight_array(weights)?
+    if clips.is_empty() { fail .Invalid { field: "motion.empty_database" } }
+    let frames = Vec.new<MotionFrame>()
+    let raw_list = Vec.new<[f64; 29]>()
+    let clip_frame_index = Map.new<u64, u64>()
+    let joint_count: u64 = 0
+
+    for clip in clips {
+        for frame in clip.frames {
+            if frame.clip_id != clip.clip_id || !std.f64.is_finite(frame.time_s) || frame.time_s < 0.0 {
+                fail .Invalid { field: "motion.frame" }
+            }
+            if joint_count == 0 {
+                if frame.joints.is_empty() { fail .Invalid { field: "motion.joints" } }
+                joint_count = frame.joints.len()
+            }
+            validate_joint_layout(frame.joints, joint_count)?
+            validate_feature(frame.feature)?
+            let key = pack_clip_frame(frame.clip_id, frame.frame_index)
+            if clip_frame_index.contains(key) { fail .Invalid { field: "motion.duplicate_frame" } }
+            let idx = frames.len()
+            clip_frame_index.insert(key, idx)
+            raw_list.push(feature_to_raw(frame.feature))
+            frames.push(frame.clone())
+        }
+    }
+    if frames.is_empty() { fail .Invalid { field: "motion.empty_database" } }
+
+    let n = frames.len()
+    let nf = n.to_f64()
+    let means: [f64; 29] = [0.0; 29]
+    for raw in raw_list {
+        for d in 0u64..MOTION_FEATURE_DIM { means[d] += raw[d] }
+    }
+    for d in 0u64..MOTION_FEATURE_DIM { means[d] /= nf }
+
+    let vars: [f64; 29] = [0.0; 29]
+    for raw in raw_list {
+        for d in 0u64..MOTION_FEATURE_DIM {
+            let diff = raw[d] - means[d]
+            vars[d] += diff * diff
+        }
+    }
+
+    let scales: [f64; 29] = [0.0; 29]
+    for d in 0u64..MOTION_FEATURE_DIM {
+        let stddev = std.f64.sqrt(vars[d] / nf)
+        let denom = if stddev < 1e-4 { 1.0 } else { stddev }
+        scales[d] = std.f64.sqrt(w_arr[d]) / denom
+    }
+
+    let features = Vec.with_capacity<[f64; 29]>(n)
+    for raw in raw_list {
+        let norm: [f64; 29] = [0.0; 29]
+        for d in 0u64..MOTION_FEATURE_DIM {
+            norm[d] = (raw[d] - means[d]) * scales[d]
+        }
+        features.push(norm)
+    }
+
+    let next_frame_index = Vec.with_capacity<Option<u64>>(n)
+    for frame in frames {
+        if frame.frame_index < std.u32.MAX {
+            let next_key = pack_clip_frame(frame.clip_id, frame.frame_index + 1)
+            next_frame_index.push(clip_frame_index.get_cloned(next_key))
+        } else {
+            next_frame_index.push(.None)
+        }
+    }
+
+    let small_boxes = build_feature_boxes(features.view_of(), SMALL_BOX_STRIDE)
+    let large_boxes = build_feature_boxes(features.view_of(), LARGE_BOX_STRIDE)
+    MotionDatabase {
+        joint_count, frames, features, means, scales, small_boxes, large_boxes,
+        clip_frame_index, next_frame_index,
+    }
+}
+
+pub fn MotionDatabase.len(db: MotionDatabase) -> u64 { db.frames.len() }
+
+pub fn MotionDatabase.frame_view(db: MotionDatabase, index: u64) -> Option<view MotionFrame> {
+    db.frames.get_view(index)
+}
+
+priv fn normalize_query(db: MotionDatabase, feature: MotionFeature) -> [f64; 29] fails { floki_core.FlokiError } {
+    validate_feature(feature)?
+    let raw = feature_to_raw(feature)
+    let out: [f64; 29] = [0.0; 29]
+    for d in 0u64..MOTION_FEATURE_DIM {
+        out[d] = (raw[d] - db.means[d]) * db.scales[d]
+    }
+    out
+}
+
+priv fn resolve_continuation(db: MotionDatabase, query: MotionQuery) -> Option<u64> {
+    let .Some(clip_id) = query.current_clip else { return .None }
+    let .Some(frame_index) = query.current_frame else { return .None }
+    let .Some(cur_idx) = db.clip_frame_index.get_cloned(pack_clip_frame(clip_id, frame_index)) else {
+        return .None
+    }
+    if db.next_frame_index[cur_idx] is .Some(next_idx) {
+        return .Some(next_idx)
+    }
+    .Some(cur_idx)
+}
+
+/// Exact accelerated nearest-neighbor query with two-level AABB pruning and
+/// continuation bias to avoid unnecessary frame cuts.
+pub fn MotionDatabase.search_best_frame(db: MotionDatabase, query: MotionQuery)
+    -> MotionMatch fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(query.continuation_bias) || query.continuation_bias < 0.0 {
+        fail .Invalid { field: "motion.continuation_bias" }
+    }
+    let q = normalize_query(db, query.feature)?
+    let cont = resolve_continuation(db, query)
+    let penalty = if cont.is_some() { query.continuation_bias } else { 0.0 }
+
+    let best_idx: u64 = 0
+    let best_cost = std.f64.INFINITY
+    if cont is .Some(c_idx) {
+        best_idx = c_idx
+        best_cost = feature_dist_sq(q, db.features[c_idx])
+    }
+
+    let pruned: u64 = 0
+    let small_per_large = LARGE_BOX_STRIDE / SMALL_BOX_STRIDE
+    for li in 0u64..db.large_boxes.len() {
+        let lbox = db.large_boxes[li]
+        let l_has_cont = box_contains(lbox, cont)
+        let l_lower = box_min_dist_sq(q, lbox) + (if l_has_cont { 0.0 } else { penalty })
+        if l_lower > best_cost {
+            pruned += 1
+            continue
+        }
+        let s_start = li * small_per_large
+        let s_end = std.num.min(s_start + small_per_large, db.small_boxes.len())
+        for si in s_start..s_end {
+            let sbox = db.small_boxes[si]
+            let s_has_cont = box_contains(sbox, cont)
+            let s_lower = box_min_dist_sq(q, sbox) + (if s_has_cont { 0.0 } else { penalty })
+            if s_lower > best_cost {
+                pruned += 1
+                continue
+            }
+            for i in sbox.start..sbox.end {
+                let is_cont = cont == .Some(i)
+                let c = feature_dist_sq(q, db.features[i]) + (if is_cont { 0.0 } else { penalty })
+                if c < best_cost || (c == best_cost && i < best_idx) {
+                    best_cost = c
+                    best_idx = i
+                }
+            }
+        }
+    }
+
+    let chosen = db.frames[best_idx]
+    MotionMatch {
+        database_index: best_idx,
+        clip_id: chosen.clip_id,
+        frame_index: chosen.frame_index,
+        cost: best_cost,
+        continued: cont == .Some(best_idx),
+        boxes_pruned: pruned,
+    }
+}
+
+/// Brute-force linear reference scan used to verify AABB search exactness.
+pub fn MotionDatabase.search_linear(db: MotionDatabase, query: MotionQuery)
+    -> MotionMatch fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(query.continuation_bias) || query.continuation_bias < 0.0 {
+        fail .Invalid { field: "motion.continuation_bias" }
+    }
+    let q = normalize_query(db, query.feature)?
+    let cont = resolve_continuation(db, query)
+    let penalty = if cont.is_some() { query.continuation_bias } else { 0.0 }
+    let best_idx: u64 = 0
+    let best_cost = std.f64.INFINITY
+    for i in 0u64..db.features.len() {
+        let is_cont = cont == .Some(i)
+        let c = feature_dist_sq(q, db.features[i]) + (if is_cont { 0.0 } else { penalty })
+        if c < best_cost || (c == best_cost && i < best_idx) {
+            best_cost = c
+            best_idx = i
+        }
+    }
+    let chosen = db.frames[best_idx]
+    MotionMatch {
+        database_index: best_idx,
+        clip_id: chosen.clip_id,
+        frame_index: chosen.frame_index,
+        cost: best_cost,
+        continued: cont == .Some(best_idx),
+        boxes_pruned: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Critically Damped Spring-Damper Inertialization
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct JointVelocity {
+    pub linear: floki_math.Vec3
+    pub angular: floki_math.Vec3
+}
+
+priv struct JointSpringOffset {
+    priv pos: floki_math.Vec3
+    priv vel: floki_math.Vec3
+    priv rot_vec: floki_math.Vec3
+    priv ang_vel: floki_math.Vec3
+}
+
+/// Critically damped spring-damper pose inertializer providing exact C1
+/// continuity (matching both pose and velocity) across motion cuts without
+/// double-evaluating outgoing animation clips.
+pub struct Inertializer {
+    priv halflife_s: f64
+    priv offsets: Vec<JointSpringOffset>
+}
+
+priv fn quat_to_rot_vec(q_in: floki_math.Quat) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    let q = canon_quat(q_in)?
+    let v = floki_math.vec3(q.x, q.y, q.z)
+    let sin_half = v.length()
+    if sin_half < 1e-10 {
+        return v.scale(2.0)
+    }
+    let half_angle = std.f64.atan2(sin_half, q.w)
+    v.scale((2.0 * half_angle) / sin_half)
+}
+
+priv fn rot_vec_to_quat(r: floki_math.Vec3) -> floki_math.Quat fails { floki_core.FlokiError } {
+    if !r.is_finite() { fail .Invalid { field: "inertializer.rotation" } }
+    let angle = r.length()
+    if angle < 1e-10 {
+        return floki_math.Quat { x: 0.5 * r.x, y: 0.5 * r.y, z: 0.5 * r.z, w: 1.0 }.normalized()?
+    }
+    let half = 0.5 * angle
+    let (s, c) = std.f64.sin_cos(half)
+    let k = s / angle
+    floki_math.Quat { x: r.x * k, y: r.y * k, z: r.z * k, w: c }.normalized()?
+}
+
+priv fn damped_spring_vec3(x0: floki_math.Vec3, v0: floki_math.Vec3, y: f64, dt: f64)
+    -> (floki_math.Vec3, floki_math.Vec3) {
+    if dt == 0.0 { return (x0, v0) }
+    let e = std.f64.exp(-y * dt)
+    let j1 = v0.add(x0.scale(y))
+    let x1 = x0.add(j1.scale(dt)).scale(e)
+    let v1 = v0.sub(j1.scale(y * dt)).scale(e)
+    (x1, v1)
+}
+
+pub fn Inertializer.new(joint_count: u64, halflife_s: f64) -> Inertializer fails { floki_core.FlokiError } {
+    if joint_count == 0 || !std.f64.is_finite(halflife_s) || halflife_s <= 1e-6 || halflife_s > 60.0 {
+        fail .Invalid { field: "inertializer.config" }
+    }
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+    let blank = JointSpringOffset { pos: zero, vel: zero, rot_vec: zero, ang_vel: zero }
+    Inertializer { halflife_s, offsets: Vec.filled<JointSpringOffset>(joint_count, blank) }
+}
+
+/// Record a discontinuous pose cut from `(prev_joints, prev_velocities)` onto
+/// `(target_joints, target_velocities)` so subsequent evaluation decays smoothly
+/// with exact C1 continuity at `dt = 0`.
+pub fn Inertializer.transition(
+    mut init: Inertializer,
+    prev_joints: [JointPose],
+    prev_velocities: [JointVelocity],
+    target_joints: [JointPose],
+    target_velocities: [JointVelocity],
+) -> () fails { floki_core.FlokiError } {
+    let n = init.offsets.len()
+    if prev_joints.len() != n || prev_velocities.len() != n ||
+        target_joints.len() != n || target_velocities.len() != n {
+        fail .Invalid { field: "inertializer.count" }
+    }
+    for i in 0u64..n {
+        if prev_joints[i].joint != target_joints[i].joint {
+            fail .Invalid { field: "inertializer.joint_id" }
+        }
+        if !prev_joints[i].translation.is_finite() || !target_joints[i].translation.is_finite() ||
+            !prev_velocities[i].linear.is_finite() || !prev_velocities[i].angular.is_finite() ||
+            !target_velocities[i].linear.is_finite() || !target_velocities[i].angular.is_finite() {
+            fail .Invalid { field: "inertializer.state" }
+        }
+        let q_prev = prev_joints[i].rotation.normalized()?
+        let q_target = target_joints[i].rotation.normalized()?
+        let q_err = q_prev.mul(q_target.conjugate())
+        let rot_vec = quat_to_rot_vec(q_err)?
+        init.offsets[i] = JointSpringOffset {
+            pos: prev_joints[i].translation.sub(target_joints[i].translation),
+            vel: prev_velocities[i].linear.sub(target_velocities[i].linear),
+            rot_vec,
+            ang_vel: prev_velocities[i].angular.sub(target_velocities[i].angular),
+        }
+    }
+}
+
+/// Evaluate inertialized pose and velocity at elapsed time `dt_s >= 0.0` without
+/// mutating internal offsets.
+pub fn Inertializer.evaluate(
+    init: Inertializer,
+    target_joints: [JointPose],
+    target_velocities: [JointVelocity],
+    dt_s: f64,
+) -> (Vec<JointPose>, Vec<JointVelocity>) fails { floki_core.FlokiError } {
+    let n = init.offsets.len()
+    if target_joints.len() != n || target_velocities.len() != n ||
+        !std.f64.is_finite(dt_s) || dt_s < 0.0 {
+        fail .Invalid { field: "inertializer.eval" }
+    }
+    let y = (4.0 * LN_2) / init.halflife_s
+    let out_joints = Vec.with_capacity<JointPose>(n)
+    let out_vels = Vec.with_capacity<JointVelocity>(n)
+    for i in 0u64..n {
+        let off = init.offsets[i]
+        let (dx, dv) = damped_spring_vec3(off.pos, off.vel, y, dt_s)
+        let (dr, dw) = damped_spring_vec3(off.rot_vec, off.ang_vel, y, dt_s)
+        let t_rot = target_joints[i].rotation.normalized()?
+        let blended_rot = rot_vec_to_quat(dr)?.mul(t_rot).normalized()?
+        out_joints.push(JointPose {
+            joint: target_joints[i].joint,
+            translation: target_joints[i].translation.add(dx),
+            rotation: blended_rot,
+        })
+        out_vels.push(JointVelocity {
+            linear: target_velocities[i].linear.add(dv),
+            angular: target_velocities[i].angular.add(dw),
+        })
+    }
+    (out_joints, out_vels)
+}
+
+/// Advance the critically damped spring state by `dt_s` in-place and return the
+/// resulting inertialized pose and velocities.
+pub fn Inertializer.advance(
+    mut init: Inertializer,
+    target_joints: [JointPose],
+    target_velocities: [JointVelocity],
+    dt_s: f64,
+) -> (Vec<JointPose>, Vec<JointVelocity>) fails { floki_core.FlokiError } {
+    let n = init.offsets.len()
+    if target_joints.len() != n || target_velocities.len() != n ||
+        !std.f64.is_finite(dt_s) || dt_s < 0.0 {
+        fail .Invalid { field: "inertializer.advance" }
+    }
+    let y = (4.0 * LN_2) / init.halflife_s
+    let out_joints = Vec.with_capacity<JointPose>(n)
+    let out_vels = Vec.with_capacity<JointVelocity>(n)
+    for i in 0u64..n {
+        let off = init.offsets[i]
+        let (dx, dv) = damped_spring_vec3(off.pos, off.vel, y, dt_s)
+        let (dr, dw) = damped_spring_vec3(off.rot_vec, off.ang_vel, y, dt_s)
+        init.offsets[i] = JointSpringOffset { pos: dx, vel: dv, rot_vec: dr, ang_vel: dw }
+        let t_rot = target_joints[i].rotation.normalized()?
+        let blended_rot = rot_vec_to_quat(dr)?.mul(t_rot).normalized()?
+        out_joints.push(JointPose {
+            joint: target_joints[i].joint,
+            translation: target_joints[i].translation.add(dx),
+            rotation: blended_rot,
+        })
+        out_vels.push(JointVelocity {
+            linear: target_velocities[i].linear.add(dv),
+            angular: target_velocities[i].angular.add(dw),
+        })
+    }
+    (out_joints, out_vels)
+}
+
+// ---------------------------------------------------------------------------
+// 3. 1D and 2D Delaunay Barycentric Blend Spaces
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct BlendWeight {
+    pub sample_index: u64
+    pub weight: f64
+}
+
+pub struct BlendSample1D {
+    pub param: f64
+    pub joints: Vec<JointPose>
+}
+
+pub struct BlendSpace1D {
+    priv joint_count: u64
+    priv samples: Vec<BlendSample1D>
+}
+
+pub fn BlendSpace1D.new(samples: [BlendSample1D]) -> BlendSpace1D fails { floki_core.FlokiError } {
+    if samples.is_empty() { fail .Invalid { field: "blend1d.empty" } }
+    let joint_count = samples[0].joints.len()
+    if joint_count == 0 { fail .Invalid { field: "blend1d.joints" } }
+    let sorted = Vec.with_capacity<BlendSample1D>(samples.len())
+    for s in samples {
+        if !std.f64.is_finite(s.param) { fail .Invalid { field: "blend1d.param" } }
+        validate_joint_layout(s.joints, joint_count)?
+        sorted.push(s.clone())
+    }
+    // Insertion sort by param ascending (deterministic and allocation-free).
+    for i in 1u64..sorted.len() {
+        let j = i
+        while j > 0 && sorted[j - 1].param > sorted[j].param {
+            let tmp = sorted[j - 1].clone()
+            sorted[j - 1] = sorted[j].clone()
+            sorted[j] = tmp
+            j -= 1
+        }
+    }
+    for i in 1u64..sorted.len() {
+        if std.f64.abs(sorted[i].param - sorted[i - 1].param) <= 1e-12 {
+            fail .Invalid { field: "blend1d.duplicate_param" }
+        }
+    }
+    BlendSpace1D { joint_count, samples: sorted }
+}
+
+pub fn BlendSpace1D.weights(space: BlendSpace1D, param: f64) -> Vec<BlendWeight> fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(param) { fail .Invalid { field: "blend1d.query" } }
+    let n = space.samples.len()
+    if n == 1 || param <= space.samples[0].param {
+        return [BlendWeight { sample_index: 0, weight: 1.0 }]
+    }
+    if param >= space.samples[n - 1].param {
+        return [BlendWeight { sample_index: n - 1, weight: 1.0 }]
+    }
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if space.samples[mid].param <= param { lo = mid } else { hi = mid }
+    }
+    let p0 = space.samples[lo].param
+    let p1 = space.samples[hi].param
+    let t = std.f64.clamp((param - p0) / (p1 - p0), 0.0, 1.0)
+    if t <= 1e-15 { return [BlendWeight { sample_index: lo, weight: 1.0 }] }
+    if t >= 1.0 - 1e-15 { return [BlendWeight { sample_index: hi, weight: 1.0 }] }
+    [
+        BlendWeight { sample_index: lo, weight: 1.0 - t },
+        BlendWeight { sample_index: hi, weight: t },
+    ]
+}
+
+priv fn blend_joint_poses(
+    joint_count: u64,
+    poses: [Vec<JointPose>],
+    weights: [BlendWeight],
+    use_dual_quat: bool,
+) -> Vec<JointPose> fails { floki_core.FlokiError } {
+    let out = Vec.with_capacity<JointPose>(joint_count)
+    let k = weights.len()
+    if k == 0 { fail .Invalid { field: "blend.weights" } }
+    if k == 1 {
+        let idx = weights[0].sample_index
+        for j in 0u64..joint_count {
+            let jp = poses[idx][j]
+            out.push(JointPose {
+                joint: jp.joint,
+                translation: jp.translation,
+                rotation: jp.rotation.normalized()?,
+            })
+        }
+        return out
+    }
+    for j in 0u64..joint_count {
+        let joint_id = poses[weights[0].sample_index][j].joint
+        if use_dual_quat {
+            let ws = Vec.with_capacity<f64>(k)
+            let dqs = Vec.with_capacity<floki_math.DualQuat>(k)
+            for bw in weights {
+                let jp = poses[bw.sample_index][j]
+                ws.push(bw.weight)
+                dqs.push(floki_math.DualQuat.from_rotation_translation(jp.rotation, jp.translation)?)
+            }
+            let blended = floki_math.DualQuat.blend(ws.view_of(), dqs.view_of())?
+            let (rot, trans) = blended.to_rotation_translation()?
+            out.push(JointPose { joint: joint_id, translation: trans, rotation: rot })
+        } else {
+            let trans = floki_math.vec3(0.0, 0.0, 0.0)
+            for bw in weights {
+                let jp = poses[bw.sample_index][j]
+                trans = trans.add(jp.translation.scale(bw.weight))
+            }
+            let acc_w = weights[0].weight
+            let acc_q = poses[weights[0].sample_index][j].rotation.normalized()?
+            for idx in 1u64..k {
+                let bw = weights[idx]
+                let next_w = acc_w + bw.weight
+                if next_w > 1e-15 {
+                    let frac = bw.weight / next_w
+                    let q_next = poses[bw.sample_index][j].rotation.normalized()?
+                    acc_q = floki_math.Quat.slerp(acc_q, q_next, frac)?
+                    acc_w = next_w
+                }
+            }
+            out.push(JointPose { joint: joint_id, translation: trans, rotation: acc_q })
+        }
+    }
+    out
+}
+
+pub fn BlendSpace1D.sample(space: BlendSpace1D, param: f64, use_dual_quat: bool)
+    -> Vec<JointPose> fails { floki_core.FlokiError } {
+    let ws = space.weights(param)?
+    let poses = Vec.with_capacity<Vec<JointPose>>(space.samples.len())
+    for s in space.samples { poses.push(s.joints.clone()) }
+    blend_joint_poses(space.joint_count, poses.view_of(), ws.view_of(), use_dual_quat)?
+}
+
+pub struct BlendSample2D {
+    pub point: floki_math.Vec2
+    pub joints: Vec<JointPose>
+}
+
+@derive(Copy, Eq)
+pub struct BlendTriangle {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+@derive(Copy, Eq)
+priv struct Edge2D {
+    priv a: u64
+    priv b: u64
+}
+
+pub struct BlendSpace2D {
+    priv joint_count: u64
+    priv samples: Vec<BlendSample2D>
+    priv triangles: Vec<BlendTriangle>
+}
+
+priv fn orient2d(a: floki_math.Vec2, b: floki_math.Vec2, c: floki_math.Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn in_circumcircle(a: floki_math.Vec2, b: floki_math.Vec2, c: floki_math.Vec2, p: floki_math.Vec2) -> bool {
+    let ax = a.x - p.x
+    let ay = a.y - p.y
+    let bx = b.x - p.x
+    let by = b.y - p.y
+    let cx = c.x - p.x
+    let cy = c.y - p.y
+    let ad = ax * ax + ay * ay
+    let bd = bx * bx + by * by
+    let cd = cx * cx + cy * cy
+    let det = ad * (bx * cy - by * cx) - bd * (ax * cy - ay * cx) + cd * (ax * by - ay * bx)
+    if orient2d(a, b, c) > 0.0 { det > 1e-12 } else { det < -1e-12 }
+}
+
+priv fn same_undirected_edge(e1: Edge2D, e2: Edge2D) -> bool {
+    (e1.a == e2.a && e1.b == e2.b) || (e1.a == e2.b && e1.b == e2.a)
+}
+
+priv fn delaunay_triangulate(points: [floki_math.Vec2]) -> Vec<BlendTriangle> {
+    let n = points.len()
+    if n < 3 { return [] }
+    let min_x = points[0].x
+    let max_x = points[0].x
+    let min_y = points[0].y
+    let max_y = points[0].y
+    for p in points {
+        min_x = std.f64.min(min_x, p.x)
+        max_x = std.f64.max(max_x, p.x)
+        min_y = std.f64.min(min_y, p.y)
+        max_y = std.f64.max(max_y, p.y)
+    }
+    let dx = max_x - min_x
+    let dy = max_y - min_y
+    let span = std.f64.max(1.0, std.f64.max(dx, dy))
+    let mid_x = 0.5 * (min_x + max_x)
+    let mid_y = 0.5 * (min_y + max_y)
+
+    let all = Vec.with_capacity<floki_math.Vec2>(n + 3)
+    for p in points { all.push(p) }
+    let s0 = n
+    let s1 = n + 1
+    let s2 = n + 2
+    all.push(floki_math.Vec2 { x: mid_x - 20.0 * span, y: mid_y - 10.0 * span })
+    all.push(floki_math.Vec2 { x: mid_x + 20.0 * span, y: mid_y - 10.0 * span })
+    all.push(floki_math.Vec2 { x: mid_x, y: mid_y + 20.0 * span })
+
+    let tris: Vec<BlendTriangle> = [BlendTriangle { a: s0, b: s1, c: s2 }]
+
+    for i in 0u64..n {
+        let p = all[i]
+        let bad = Vec.new<BlendTriangle>()
+        let kept = Vec.new<BlendTriangle>()
+        for tri in tris {
+            if in_circumcircle(all[tri.a], all[tri.b], all[tri.c], p) {
+                bad.push(tri)
+            } else {
+                kept.push(tri)
+            }
+        }
+        let edges = Vec.new<Edge2D>()
+        for tri in bad {
+            edges.push(Edge2D { a: tri.a, b: tri.b })
+            edges.push(Edge2D { a: tri.b, b: tri.c })
+            edges.push(Edge2D { a: tri.c, b: tri.a })
+        }
+        for ei in 0u64..edges.len() {
+            let shared = for ej in 0u64..edges.len() {
+                if ei != ej && same_undirected_edge(edges[ei], edges[ej]) {
+                    break true
+                }
+            } else { false }
+            if !shared {
+                let e = edges[ei]
+                if orient2d(all[e.a], all[e.b], p) > 1e-12 {
+                    kept.push(BlendTriangle { a: e.a, b: e.b, c: i })
+                } else if orient2d(all[e.b], all[e.a], p) > 1e-12 {
+                    kept.push(BlendTriangle { a: e.b, b: e.a, c: i })
+                }
+            }
+        }
+        tris = kept
+    }
+
+    let final_tris = Vec.new<BlendTriangle>()
+    for tri in tris {
+        if tri.a < n && tri.b < n && tri.c < n {
+            if std.f64.abs(orient2d(points[tri.a], points[tri.b], points[tri.c])) > 1e-12 {
+                final_tris.push(tri)
+            }
+        }
+    }
+    final_tris
+}
+
+pub fn BlendSpace2D.new(samples: [BlendSample2D]) -> BlendSpace2D fails { floki_core.FlokiError } {
+    if samples.is_empty() { fail .Invalid { field: "blend2d.empty" } }
+    let joint_count = samples[0].joints.len()
+    if joint_count == 0 { fail .Invalid { field: "blend2d.joints" } }
+    let points = Vec.with_capacity<floki_math.Vec2>(samples.len())
+    let owned = Vec.with_capacity<BlendSample2D>(samples.len())
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if !valid_vec2(s.point) { fail .Invalid { field: "blend2d.point" } }
+        validate_joint_layout(s.joints, joint_count)?
+        for j in 0u64..i {
+            let dx = s.point.x - samples[j].point.x
+            let dy = s.point.y - samples[j].point.y
+            if dx * dx + dy * dy <= 1e-18 { fail .Invalid { field: "blend2d.duplicate_point" } }
+        }
+        points.push(s.point)
+        owned.push(s.clone())
+    }
+    let triangles = delaunay_triangulate(points.view_of())
+    BlendSpace2D { joint_count, samples: owned, triangles }
+}
+
+pub fn BlendSpace2D.triangles(space: BlendSpace2D) -> [BlendTriangle] {
+    space.triangles.view_of()
+}
+
+priv fn barycentric(a: floki_math.Vec2, b: floki_math.Vec2, c: floki_math.Vec2, p: floki_math.Vec2)
+    -> Option<(f64, f64, f64)> {
+    let area = orient2d(a, b, c)
+    if std.f64.abs(area) <= 1e-12 { return .None }
+    let u = orient2d(b, c, p) / area
+    let v = orient2d(c, a, p) / area
+    let w = 1.0 - u - v
+    .Some((u, v, w))
+}
+
+priv fn closest_on_segment_2d(a: floki_math.Vec2, b: floki_math.Vec2, p: floki_math.Vec2) -> (f64, f64) {
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let len_sq = abx * abx + aby * aby
+    if len_sq <= 1e-24 {
+        let dx = p.x - a.x
+        let dy = p.y - a.y
+        return (0.0, dx * dx + dy * dy)
+    }
+    let t = std.f64.clamp(((p.x - a.x) * abx + (p.y - a.y) * aby) / len_sq, 0.0, 1.0)
+    let cx = a.x + t * abx
+    let cy = a.y + t * aby
+    let dx = p.x - cx
+    let dy = p.y - cy
+    (t, dx * dx + dy * dy)
+}
+
+/// Compute normalized barycentric blend weights summing to `1.0`. Points inside
+/// the Delaunay mesh use exact triangle barycentric coordinates; points outside
+/// fall back cleanly to closest-edge convex-hull projection.
+pub fn BlendSpace2D.weights(space: BlendSpace2D, point: floki_math.Vec2)
+    -> Vec<BlendWeight> fails { floki_core.FlokiError } {
+    if !valid_vec2(point) { fail .Invalid { field: "blend2d.query" } }
+    let n = space.samples.len()
+    if n == 1 {
+        return [BlendWeight { sample_index: 0, weight: 1.0 }]
+    }
+    // Exact vertex hit check first for strict vertex reproduction.
+    for i in 0u64..n {
+        let sp = space.samples[i].point
+        let dx = point.x - sp.x
+        let dy = point.y - sp.y
+        if dx * dx + dy * dy <= 1e-20 {
+            return [BlendWeight { sample_index: i, weight: 1.0 }]
+        }
+    }
+    // 1. Interior Delaunay triangle search.
+    for tri in space.triangles {
+        let pa = space.samples[tri.a].point
+        let pb = space.samples[tri.b].point
+        let pc = space.samples[tri.c].point
+        if barycentric(pa, pb, pc, point) is .Some((u, v, w)) {
+            if u >= -1e-9 && v >= -1e-9 && w >= -1e-9 {
+                let cu = std.f64.max(0.0, u)
+                let cv = std.f64.max(0.0, v)
+                let cw = std.f64.max(0.0, w)
+                let total = cu + cv + cw
+                let nu = cu / total
+                let nv = cv / total
+                let nw = 1.0 - nu - nv
+                let out = Vec.new<BlendWeight>()
+                if nu > 1e-15 { out.push(BlendWeight { sample_index: tri.a, weight: nu }) }
+                if nv > 1e-15 { out.push(BlendWeight { sample_index: tri.b, weight: nv }) }
+                if nw > 1e-15 { out.push(BlendWeight { sample_index: tri.c, weight: nw }) }
+                if !out.is_empty() { return out }
+            }
+        }
+    }
+    // 2. Convex-hull boundary projection fallback (closest edge among triangles,
+    //    or all pairwise segments for collinear/2-point blend spaces).
+    let best_a: u64 = 0
+    let best_b: u64 = 0
+    let best_t: f64 = 0.0
+    let best_d2 = std.f64.INFINITY
+    if !space.triangles.is_empty() {
+        for tri in space.triangles {
+            let tri_edges: [(u64, u64); 3] = [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)]
+            for edge in tri_edges {
+                let (t, d2) = closest_on_segment_2d(
+                    space.samples[edge.0].point, space.samples[edge.1].point, point,
+                )
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_a = edge.0
+                    best_b = edge.1
+                    best_t = t
+                }
+            }
+        }
+    } else {
+        for i in 0u64..n {
+            for j in (i + 1)..n {
+                let (t, d2) = closest_on_segment_2d(
+                    space.samples[i].point, space.samples[j].point, point,
+                )
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_a = i
+                    best_b = j
+                    best_t = t
+                }
+            }
+        }
+    }
+    if best_t <= 1e-15 {
+        return [BlendWeight { sample_index: best_a, weight: 1.0 }]
+    }
+    if best_t >= 1.0 - 1e-15 {
+        return [BlendWeight { sample_index: best_b, weight: 1.0 }]
+    }
+    [
+        BlendWeight { sample_index: best_a, weight: 1.0 - best_t },
+        BlendWeight { sample_index: best_b, weight: best_t },
+    ]
+}
+
+pub fn BlendSpace2D.sample(space: BlendSpace2D, point: floki_math.Vec2, use_dual_quat: bool)
+    -> Vec<JointPose> fails { floki_core.FlokiError } {
+    let ws = space.weights(point)?
+    let poses = Vec.with_capacity<Vec<JointPose>>(space.samples.len())
+    for s in space.samples { poses.push(s.joints.clone()) }
+    blend_joint_poses(space.joint_count, poses.view_of(), ws.view_of(), use_dual_quat)?
+}
+
+// ---------------------------------------------------------------------------
+// 4. FABRIK Multi-Bone IK + Foot-Locking & Contact Blending
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct FabrikConstraint {
+    pub pole_direction: Option<floki_math.Vec3> = .None
+    pub hinge_axis: Option<floki_math.Vec3> = .None
+    pub max_bend_radians: f64 = std.f64.PI
+}
+
+@derive(Copy, Eq)
+pub struct FabrikOptions {
+    pub max_iterations: u32 = 32
+    pub tolerance: f64 = 1e-6
+    pub pole_weight: f64 = 0.5
+}
+
+pub struct FabrikResult {
+    pub positions: Vec<floki_math.Vec3>
+    pub rotations: Vec<floki_math.Quat>
+    pub iterations: u32
+    pub residual_error: f64
+    pub reached: bool
+}
+
+priv fn clamp_cone_dir(parent_dir: floki_math.Vec3, child_dir: floki_math.Vec3, max_angle: f64)
+    -> floki_math.Vec3 {
+    let cos_max = std.f64.cos(max_angle)
+    let d = std.f64.clamp(parent_dir.dot(child_dir), -1.0, 1.0)
+    if d >= cos_max { return child_dir }
+    let perp = child_dir.sub(parent_dir.scale(d))
+    let perp_u = unit(perp, orthogonal(parent_dir))
+    let (s, c) = std.f64.sin_cos(max_angle)
+    unit(parent_dir.scale(c).add(perp_u.scale(s)), parent_dir)
+}
+
+priv fn apply_pole_swivel(
+    a: floki_math.Vec3,
+    b: floki_math.Vec3,
+    c: floki_math.Vec3,
+    pole: floki_math.Vec3,
+    weight: f64,
+) -> floki_math.Vec3 {
+    let chord = c.sub(a)
+    let chord_len = chord.length()
+    if chord_len < 1e-9 { return b }
+    let axis = chord.scale(1.0 / chord_len)
+    let ab = b.sub(a)
+    let proj = ab.dot(axis)
+    let center = a.add(axis.scale(proj))
+    let radial_vec = b.sub(center)
+    let radius = radial_vec.length()
+    if radius < 1e-9 { return b }
+    let cur_dir = radial_vec.scale(1.0 / radius)
+    let desired = radial(pole, axis)
+    if desired.length() < 1e-9 { return b }
+    let target_dir = desired.scale(1.0 / desired.length())
+    let swiveled = swivel(cur_dir, target_dir, axis, std.f64.clamp(weight, 0.0, 1.0))
+    center.add(swiveled.scale(radius))
+}
+
+/// Forward And Backward Reaching Inverse Kinematics (FABRIK) solver supporting
+/// multi-bone chains, pole-vector swivel guidance, hinge planes, and cone bend
+/// angular constraints.
+pub fn solve_fabrik(
+    joints: [floki_math.Vec3],
+    target: floki_math.Vec3,
+    constraints: [FabrikConstraint],
+    options: FabrikOptions,
+) -> FabrikResult fails { floki_core.FlokiError } {
+    let n = joints.len()
+    if n < 2 || !target.is_finite() || options.max_iterations == 0 ||
+        !std.f64.is_finite(options.tolerance) || options.tolerance <= 0.0 ||
+        !std.f64.is_finite(options.pole_weight) || options.pole_weight < 0.0 || options.pole_weight > 1.0 {
+        fail .Invalid { field: "fabrik.input" }
+    }
+    if !constraints.is_empty() && constraints.len() != n {
+        fail .Invalid { field: "fabrik.constraints" }
+    }
+    for j in joints {
+        if !j.is_finite() { fail .Invalid { field: "fabrik.joint" } }
+    }
+    for c in constraints {
+        if !std.f64.is_finite(c.max_bend_radians) || c.max_bend_radians <= 1e-6 ||
+            c.max_bend_radians > std.f64.PI + 1e-9 {
+            fail .Invalid { field: "fabrik.max_bend" }
+        }
+        if c.pole_direction is .Some(p) && (!p.is_finite() || p.length() < 1e-9) {
+            fail .Invalid { field: "fabrik.pole" }
+        }
+        if c.hinge_axis is .Some(h) && (!h.is_finite() || h.length() < 1e-9) {
+            fail .Invalid { field: "fabrik.hinge" }
+        }
+    }
+
+    let lengths = Vec.with_capacity<f64>(n - 1)
+    let total_len: f64 = 0.0
+    for i in 0u64..(n - 1) {
+        let seg = joints[i + 1].sub(joints[i]).length()
+        if !(seg > 1e-9 && std.f64.is_finite(seg)) {
+            fail .Invalid { field: "fabrik.bone_length" }
+        }
+        lengths.push(seg)
+        total_len += seg
+    }
+
+    let root = joints[0]
+    let pos = Vec.with_capacity<floki_math.Vec3>(n)
+    for j in joints { pos.push(j) }
+
+    let dist_to_target = target.sub(root).length()
+    let iters: u32 = 0
+    if dist_to_target >= total_len - 1e-12 {
+        let dir = unit(target.sub(root), unit(joints[1].sub(root), floki_math.vec3(0.0, 1.0, 0.0)))
+        pos[0] = root
+        for i in 0u64..(n - 1) {
+            pos[i + 1] = pos[i].add(dir.scale(lengths[i]))
+        }
+        iters = 1
+    } else {
+        // Break exact collinear singularity toward pole direction if present.
+        let target_dir = unit(target.sub(root), floki_math.vec3(0.0, 1.0, 0.0))
+        let collinear = for i in 1u64..(n - 1) {
+            if radial(pos[i].sub(root), target_dir).length() > 1e-5 {
+                break false
+            }
+        } else { true }
+        if collinear {
+            let nudge_dir = orthogonal(target_dir)
+            for c in constraints {
+                if c.pole_direction is .Some(pole) {
+                    nudge_dir = unit(radial(pole, target_dir), nudge_dir)
+                    break
+                }
+            }
+            for i in 1u64..(n - 1) {
+                pos[i] = pos[i].add(nudge_dir.scale(1e-3 * lengths[i - 1]))
+            }
+        }
+
+        for iter in 0u32..options.max_iterations {
+            let err = pos[n - 1].sub(target).length()
+            if err <= options.tolerance { break }
+            iters = iter + 1
+
+            // Backward reaching: place end effector on target, pull chain backward.
+            pos[n - 1] = target
+            for rev in 0u64..(n - 1) {
+                let i = (n - 2) - rev
+                let fallback = unit(joints[i].sub(joints[i + 1]), floki_math.vec3(0.0, -1.0, 0.0))
+                let d = unit(pos[i].sub(pos[i + 1]), fallback)
+                pos[i] = pos[i + 1].add(d.scale(lengths[i]))
+            }
+
+            // Forward reaching: restore root, push chain forward with constraints.
+            pos[0] = root
+            for i in 0u64..(n - 1) {
+                let fallback = unit(joints[i + 1].sub(joints[i]), floki_math.vec3(0.0, 1.0, 0.0))
+                let d = unit(pos[i + 1].sub(pos[i]), fallback)
+                if !constraints.is_empty() {
+                    let c = constraints[i]
+                    if c.hinge_axis is .Some(axis_raw) {
+                        let h_axis = unit(axis_raw, floki_math.vec3(1.0, 0.0, 0.0))
+                        d = unit(radial(d, h_axis), fallback)
+                    }
+                    if i > 0 && c.max_bend_radians < std.f64.PI - 1e-9 {
+                        let prev_dir = unit(pos[i].sub(pos[i - 1]), fallback)
+                        d = clamp_cone_dir(prev_dir, d, c.max_bend_radians)
+                    }
+                }
+                pos[i + 1] = pos[i].add(d.scale(lengths[i]))
+            }
+
+            // Chord-preserving pole-vector swivel on interior joints (leaves both
+            // bone lengths and end-effector position invariant).
+            if !constraints.is_empty() && options.pole_weight > 0.0 {
+                for i in 1u64..(n - 1) {
+                    if constraints[i].pole_direction is .Some(pole) {
+                        pos[i] = apply_pole_swivel(
+                            pos[i - 1], pos[i], pos[i + 1], pole, options.pole_weight,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Build consistent world-space bone orientations along each solved link.
+    let rotations = Vec.with_capacity<floki_math.Quat>(n)
+    for i in 0u64..(n - 1) {
+        let delta = pos[i + 1].sub(pos[i])
+        let front = floki_math.vec3(0.0, 0.0, 1.0)
+        if !constraints.is_empty() {
+            if constraints[i].pole_direction is .Some(p) {
+                front = unit(p, front)
+            }
+        }
+        rotations.push(bone_frame(delta, front).normalized()?)
+    }
+    rotations.push(rotations[n - 2])
+
+    let residual_error = pos[n - 1].sub(target).length()
+    FabrikResult {
+        positions: pos,
+        rotations,
+        iterations: iters,
+        residual_error,
+        reached: residual_error <= options.tolerance,
+    }
+}
+
+/// Hysteresis configuration for terrain-aware foot locking and contact blending.
+@derive(Copy, Eq)
+pub struct FootLockConfig {
+    pub lock_speed_threshold: f64 = 0.15
+    pub unlock_speed_threshold: f64 = 0.35
+    pub lock_height_threshold: f64 = 0.04
+    pub unlock_height_threshold: f64 = 0.09
+    pub max_stretch_m: f64 = 0.25
+    pub blend_in_time_s: f64 = 0.04
+    pub blend_out_time_s: f64 = 0.08
+}
+
+/// Persistent per-foot planting anchor state preventing foot sliding on sloped terrain.
+@derive(Eq)
+pub struct FootLockState {
+    pub locked: bool
+    pub lock_weight: f64
+    pub anchor_pos: floki_math.Vec3
+    pub anchor_normal: floki_math.Vec3
+    pub anchor_rot: floki_math.Quat
+}
+
+@derive(Eq)
+pub struct FootLockOutput {
+    pub position: floki_math.Vec3
+    pub rotation: floki_math.Quat
+    pub locked: bool
+    pub lock_weight: f64
+    pub slide_distance_m: f64
+}
+
+pub fn FootLockState.new() -> FootLockState {
+    FootLockState {
+        locked: false,
+        lock_weight: 0.0,
+        anchor_pos: floki_math.vec3(0.0, 0.0, 0.0),
+        anchor_normal: floki_math.vec3(0.0, 1.0, 0.0),
+        anchor_rot: floki_math.Quat.IDENTITY,
+    }
+}
+
+priv fn align_up_to_normal(rot: floki_math.Quat, normal: floki_math.Vec3) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let up = floki_math.vec3(0.0, 1.0, 0.0)
+    let n = normal.normalized()?
+    let d = std.f64.clamp(up.dot(n), -1.0, 1.0)
+    if d > 0.999999 { return rot.normalized()? }
+    if d < -0.999999 {
+        return floki_math.axis_angle(floki_math.vec3(1.0, 0.0, 0.0), std.f64.PI)?.mul(rot).normalized()?
+    }
+    let axis = up.cross(n).normalized()?
+    let angle = std.f64.acos(d)
+    floki_math.axis_angle(axis, angle)?.mul(rot).normalized()?
+}
+
+priv fn validate_foot_lock_config(c: FootLockConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(c.lock_speed_threshold) || !std.f64.is_finite(c.unlock_speed_threshold) ||
+        !std.f64.is_finite(c.lock_height_threshold) || !std.f64.is_finite(c.unlock_height_threshold) ||
+        !std.f64.is_finite(c.max_stretch_m) || !std.f64.is_finite(c.blend_in_time_s) ||
+        !std.f64.is_finite(c.blend_out_time_s) ||
+        c.lock_speed_threshold < 0.0 || c.unlock_speed_threshold < c.lock_speed_threshold ||
+        c.lock_height_threshold < 0.0 || c.unlock_height_threshold < c.lock_height_threshold ||
+        c.max_stretch_m <= 0.0 || c.blend_in_time_s < 0.0 || c.blend_out_time_s < 0.0 {
+        fail .Invalid { field: "foot_lock.config" }
+    }
+}
+
+/// Update foot-lock hysteresis and compute continuously blended foot target.
+pub fn FootLockState.update(
+    mut state: FootLockState,
+    raw_foot_pos: floki_math.Vec3,
+    raw_foot_rot: floki_math.Quat,
+    raw_foot_vel: floki_math.Vec3,
+    ground_height: f64,
+    ground_normal: floki_math.Vec3,
+    contact_hint: bool,
+    dt_s: f64,
+    config: FootLockConfig,
+) -> FootLockOutput fails { floki_core.FlokiError } {
+    validate_foot_lock_config(config)?
+    if !raw_foot_pos.is_finite() || !raw_foot_vel.is_finite() || !std.f64.is_finite(ground_height) ||
+        !ground_normal.is_finite() || !std.f64.is_finite(dt_s) || dt_s < 0.0 {
+        fail .Invalid { field: "foot_lock.input" }
+    }
+    let clean_rot = raw_foot_rot.normalized()?
+    let n = ground_normal.normalized()?
+    let clearance = raw_foot_pos.y - ground_height
+    let speed = raw_foot_vel.length()
+
+    if !state.locked {
+        let can_lock = (contact_hint || (clearance <= config.lock_height_threshold && speed <= config.lock_speed_threshold)) &&
+            clearance <= config.unlock_height_threshold
+        if can_lock {
+            state.locked = true
+            state.anchor_pos = floki_math.vec3(raw_foot_pos.x, ground_height, raw_foot_pos.z)
+            state.anchor_normal = n
+            state.anchor_rot = align_up_to_normal(clean_rot, n)?
+        }
+    } else {
+        let stretch = raw_foot_pos.sub(state.anchor_pos).length()
+        let should_unlock = (!contact_hint && speed > config.unlock_speed_threshold) ||
+            clearance > config.unlock_height_threshold ||
+            stretch > config.max_stretch_m
+        if should_unlock {
+            state.locked = false
+        }
+    }
+
+    if state.locked {
+        if config.blend_in_time_s <= 1e-9 {
+            state.lock_weight = 1.0
+        } else {
+            state.lock_weight = std.f64.clamp(state.lock_weight + dt_s / config.blend_in_time_s, 0.0, 1.0)
+        }
+    } else {
+        if config.blend_out_time_s <= 1e-9 {
+            state.lock_weight = 0.0
+        } else {
+            state.lock_weight = std.f64.clamp(state.lock_weight - dt_s / config.blend_out_time_s, 0.0, 1.0)
+        }
+    }
+
+    let alpha = std.f64.smoothstep(0.0, 1.0, state.lock_weight)
+    let blended_pos = raw_foot_pos.lerp(state.anchor_pos, alpha)
+    let blended_rot = floki_math.Quat.slerp(clean_rot, state.anchor_rot, alpha)?
+    let slide = blended_pos.sub(state.anchor_pos).length()
+    FootLockOutput {
+        position: blended_pos,
+        rotation: blended_rot,
+        locked: state.locked,
+        lock_weight: state.lock_weight,
+        slide_distance_m: slide,
+    }
+}

@@ -1,0 +1,659 @@
+/// Tracy-grade deterministic CPU/GPU frame profiler for `floki_verify`:
+/// - Hierarchical per-lane begin/end zone stack (`CpuMain`, `CpuWorker(u32)`,
+///   `GpuGraphics`, `GpuAsyncCompute`, `GpuCopy`) with exact self-time vs inclusive-time
+///   accounting and fail-closed scope nesting validation.
+/// - GPU pass timestamp correlation and memory/VRAM/draw counters (`ProfileCounter`).
+/// - Bounded ring-buffer frame history (`FrameProfileSnapshot`).
+/// - Statistical percentiles (`min`, `p50`, `p95`, `p99`, `max`, `mean`) per zone and frame.
+/// - Frame-budget violation detection (120 FPS / 60 FPS and per-zone limits).
+/// - Chrome Trace Event Format (`chrome://tracing` / Perfetto) JSON exporter.
+namespace floki_verify
+
+pub const FRAME_BUDGET_120_FPS_NS: u64 = 8_333_333
+pub const FRAME_BUDGET_60_FPS_NS: u64 = 16_666_667
+
+@derive(Copy, Eq, Hash)
+pub enum ProfileLane {
+    CpuMain,
+    CpuWorker(u32),
+    GpuGraphics,
+    GpuAsyncCompute,
+    GpuCopy,
+}
+
+pub fn ProfileLane.is_gpu(lane: ProfileLane) -> bool {
+    match lane {
+        .GpuGraphics | .GpuAsyncCompute | .GpuCopy => true,
+        _ => false,
+    }
+}
+
+pub fn ProfileLane.pid(lane: ProfileLane) -> u32 {
+    if lane.is_gpu() { 2 } else { 1 }
+}
+
+pub fn ProfileLane.tid(lane: ProfileLane) -> u32 {
+    match lane {
+        .CpuMain => 0,
+        .CpuWorker(id) => id + 1,
+        .GpuGraphics => 0,
+        .GpuAsyncCompute => 1,
+        .GpuCopy => 2,
+    }
+}
+
+pub fn ProfileLane.label(lane: ProfileLane) -> str {
+    match lane {
+        .CpuMain => "CPU Main",
+        .CpuWorker(id) => "CPU Worker $id",
+        .GpuGraphics => "GPU Graphics",
+        .GpuAsyncCompute => "GPU Async Compute",
+        .GpuCopy => "GPU Copy",
+    }
+}
+
+@derive(Eq)
+pub struct ProfileZoneRecord {
+    pub name: str
+    pub category: str
+    pub lane: ProfileLane
+    pub depth: u32
+    pub parent_index: Option<u64>
+    pub start_ns: u64
+    pub end_ns: u64
+    pub inclusive_ns: u64
+    pub self_ns: u64
+    pub gpu_correlation_id: Option<u64>
+}
+
+@derive(Eq)
+pub struct ProfileCounter {
+    pub name: str
+    pub category: str
+    pub lane: ProfileLane
+    pub timestamp_ns: u64
+    pub value: i64
+    pub unit: str
+}
+
+@derive(Eq)
+pub struct GpuPassCorrelation {
+    pub correlation_id: u64
+    pub pass_name: str
+    pub lane: ProfileLane
+    pub cpu_submit_ns: u64
+    pub gpu_start_ns: u64
+    pub gpu_end_ns: u64
+    pub queue_latency_ns: u64
+    pub gpu_duration_ns: u64
+}
+
+@derive(Eq)
+pub struct FrameProfileSnapshot {
+    pub frame_index: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub duration_ns: u64
+    pub zones: Vec<ProfileZoneRecord>
+    pub counters: Vec<ProfileCounter>
+    pub gpu_correlations: Vec<GpuPassCorrelation>
+}
+
+@derive(Eq)
+pub struct ZoneStats {
+    pub name: str
+    pub lane: ProfileLane
+    pub sample_count: u64
+    pub min_ns: u64
+    pub p50_ns: u64
+    pub p95_ns: u64
+    pub p99_ns: u64
+    pub max_ns: u64
+    pub mean_ns: f64
+    pub mean_self_ns: f64
+}
+
+pub struct FrameBudget {
+    pub target_fps: u32
+    pub max_frame_ns: u64
+    pub zone_budgets: Map<str, u64>
+}
+
+pub fn FrameBudget.fps_120() -> FrameBudget {
+    FrameBudget {
+        target_fps: 120,
+        max_frame_ns: FRAME_BUDGET_120_FPS_NS,
+        zone_budgets: Map.new<str, u64>(),
+    }
+}
+
+pub fn FrameBudget.fps_60() -> FrameBudget {
+    FrameBudget {
+        target_fps: 60,
+        max_frame_ns: FRAME_BUDGET_60_FPS_NS,
+        zone_budgets: Map.new<str, u64>(),
+    }
+}
+
+pub fn FrameBudget.set_zone_budget(mut budget: FrameBudget, zone_name: str, max_ns: u64)
+    -> () fails { floki_core.FlokiError } {
+    if zone_name.is_empty() || max_ns == 0 {
+        fail .Invalid { field: "profiler.zone_budget" }
+    }
+    budget.zone_budgets.insert(zone_name.clone(), max_ns)
+}
+
+@derive(Eq)
+pub struct BudgetViolation {
+    pub frame_index: u64
+    pub scope_name: str
+    pub lane: Option<ProfileLane>
+    pub actual_ns: u64
+    pub budget_ns: u64
+    pub overshoot_ns: u64
+}
+
+priv struct OpenZone {
+    priv record_index: u64
+    priv name: str
+    priv category: str
+    priv lane: ProfileLane
+    priv depth: u32
+    priv parent_index: Option<u64>
+    priv start_ns: u64
+    priv children_inclusive_ns: u64
+    priv last_child_end_ns: u64
+    priv gpu_correlation_id: Option<u64>
+}
+
+priv struct ActiveFrame {
+    priv frame_index: u64
+    priv start_ns: u64
+    priv max_event_ns: u64
+    priv zones: Vec<ProfileZoneRecord>
+    priv counters: Vec<ProfileCounter>
+    priv gpu_correlations: Vec<GpuPassCorrelation>
+    priv lane_stacks: Map<ProfileLane, Vec<OpenZone>>
+    priv lane_last_top_end: Map<ProfileLane, u64>
+}
+
+/// Deterministic CPU/GPU frame profiler with bounded ring-buffer frame history.
+pub struct FrameProfiler {
+    priv capacity: u64
+    priv ring: Vec<Option<FrameProfileSnapshot>>
+    priv write_pos: u64 = 0
+    priv count: u64 = 0
+    priv total_frames: u64 = 0
+    priv active: Option<ActiveFrame> = .None
+}
+
+pub fn FrameProfiler.new(max_frames: u64) -> FrameProfiler fails { floki_core.FlokiError } {
+    if max_frames == 0 || max_frames > 1_000_000 {
+        fail .Invalid { field: "profiler.capacity" }
+    }
+    let ring = Vec.with_capacity<Option<FrameProfileSnapshot>>(max_frames)
+    for _ in 0u64..max_frames { ring.push(.None) }
+    FrameProfiler { capacity: max_frames, ring }
+}
+
+pub fn FrameProfiler.capacity(p: FrameProfiler) -> u64 { p.capacity }
+
+pub fn FrameProfiler.retained_frames(p: FrameProfiler) -> u64 { p.count }
+
+pub fn FrameProfiler.total_frames(p: FrameProfiler) -> u64 { p.total_frames }
+
+pub fn FrameProfiler.begin_frame(mut p: FrameProfiler, frame_index: u64, start_ns: u64)
+    -> () fails { floki_core.FlokiError } {
+    if p.active.is_some() { fail .Invalid { field: "profiler.frame_already_open" } }
+    p.active = .Some(ActiveFrame {
+        frame_index,
+        start_ns,
+        max_event_ns: start_ns,
+        zones: [],
+        counters: [],
+        gpu_correlations: [],
+        lane_stacks: Map.new<ProfileLane, Vec<OpenZone>>(),
+        lane_last_top_end: Map.new<ProfileLane, u64>(),
+    })
+}
+
+pub fn FrameProfiler.begin_zone(
+    mut p: FrameProfiler,
+    lane: ProfileLane,
+    name: str,
+    category: str,
+    start_ns: u64,
+    gpu_correlation_id: Option<u64>,
+) -> u64 fails { floki_core.FlokiError } {
+    if name.trim().is_empty() || category.trim().is_empty() {
+        fail .Invalid { field: "profiler.zone_name" }
+    }
+    let .Some(frame) = std.mem.take(mut p.active) else {
+        fail .Invalid { field: "profiler.no_active_frame" }
+    }
+    let res: Result<u64, floki_core.FlokiError> = try {
+        if start_ns < frame.start_ns {
+            fail .Invalid { field: "profiler.zone_before_frame" }
+        }
+        let stack = frame.lane_stacks.remove(lane) ?? []
+        let depth = stack.len().to_u32()
+        let parent_index: Option<u64> = .None
+        if !stack.is_empty() {
+            let parent = stack[stack.len() - 1]
+            if start_ns < parent.start_ns || start_ns < parent.last_child_end_ns {
+                frame.lane_stacks.insert(lane, move stack)
+                fail .Invalid { field: "profiler.zone_order" }
+            }
+            parent_index = .Some(parent.record_index)
+        } else if frame.lane_last_top_end.get_cloned(lane) is .Some(prev_end) {
+            if start_ns < prev_end {
+                frame.lane_stacks.insert(lane, move stack)
+                fail .Invalid { field: "profiler.zone_overlap" }
+            }
+        }
+        let record_index = frame.zones.len()
+        // Reserve deterministic slot in begin order; finalized on matching end_zone.
+        frame.zones.push(ProfileZoneRecord {
+            name: name.clone(),
+            category: category.clone(),
+            lane,
+            depth,
+            parent_index,
+            start_ns,
+            end_ns: start_ns,
+            inclusive_ns: 0,
+            self_ns: 0,
+            gpu_correlation_id,
+        })
+        stack.push(OpenZone {
+            record_index,
+            name: name.clone(),
+            category: category.clone(),
+            lane,
+            depth,
+            parent_index,
+            start_ns,
+            children_inclusive_ns: 0,
+            last_child_end_ns: start_ns,
+            gpu_correlation_id,
+        })
+        frame.lane_stacks.insert(lane, move stack)
+        record_index
+    }
+    p.active = .Some(move frame)
+    res?
+}
+
+pub fn FrameProfiler.end_zone(
+    mut p: FrameProfiler,
+    lane: ProfileLane,
+    expected_name: str,
+    end_ns: u64,
+) -> ProfileZoneRecord fails { floki_core.FlokiError } {
+    let .Some(frame) = std.mem.take(mut p.active) else {
+        fail .Invalid { field: "profiler.no_active_frame" }
+    }
+    let res: Result<ProfileZoneRecord, floki_core.FlokiError> = try {
+        let stack = frame.lane_stacks.remove(lane) ?? []
+        if stack.is_empty() {
+            frame.lane_stacks.insert(lane, move stack)
+            fail .Invalid { field: "profiler.empty_stack" }
+        }
+        let last_idx = stack.len() - 1
+        let top = stack[last_idx].clone()
+        if top.name != expected_name {
+            frame.lane_stacks.insert(lane, move stack)
+            fail .Invalid { field: "profiler.mismatched_end" }
+        }
+        if end_ns < top.start_ns || end_ns < top.last_child_end_ns {
+            frame.lane_stacks.insert(lane, move stack)
+            fail .Invalid { field: "profiler.invalid_end_time" }
+        }
+        stack.truncate(last_idx)
+        let inclusive_ns = end_ns - top.start_ns
+        if top.children_inclusive_ns > inclusive_ns {
+            frame.lane_stacks.insert(lane, move stack)
+            fail .Invalid { field: "profiler.child_overflow" }
+        }
+        let self_ns = inclusive_ns - top.children_inclusive_ns
+        let finalized = ProfileZoneRecord {
+            name: top.name.clone(),
+            category: top.category.clone(),
+            lane: top.lane,
+            depth: top.depth,
+            parent_index: top.parent_index,
+            start_ns: top.start_ns,
+            end_ns,
+            inclusive_ns,
+            self_ns,
+            gpu_correlation_id: top.gpu_correlation_id,
+        }
+        frame.zones[top.record_index] = finalized.clone()
+        if end_ns > frame.max_event_ns { frame.max_event_ns = end_ns }
+        if !stack.is_empty() {
+            let p_idx = stack.len() - 1
+            stack[p_idx].children_inclusive_ns += inclusive_ns
+            stack[p_idx].last_child_end_ns = end_ns
+        } else {
+            frame.lane_last_top_end.insert(lane, end_ns)
+        }
+        frame.lane_stacks.insert(lane, move stack)
+        finalized
+    }
+    p.active = .Some(move frame)
+    res?
+}
+
+pub fn FrameProfiler.record_counter(mut p: FrameProfiler, counter: ProfileCounter)
+    -> () fails { floki_core.FlokiError } {
+    if counter.name.trim().is_empty() || counter.category.trim().is_empty() || counter.unit.trim().is_empty() {
+        fail .Invalid { field: "profiler.counter" }
+    }
+    let .Some(frame) = std.mem.take(mut p.active) else {
+        fail .Invalid { field: "profiler.no_active_frame" }
+    }
+    if counter.timestamp_ns < frame.start_ns {
+        p.active = .Some(move frame)
+        fail .Invalid { field: "profiler.counter_before_frame" }
+    }
+    if counter.timestamp_ns > frame.max_event_ns { frame.max_event_ns = counter.timestamp_ns }
+    frame.counters.push(counter.clone())
+    p.active = .Some(move frame)
+}
+
+/// Record a GPU pass timestamp interval correlated with a CPU submission timestamp.
+pub fn FrameProfiler.record_gpu_pass(
+    mut p: FrameProfiler,
+    lane: ProfileLane,
+    pass_name: str,
+    correlation_id: u64,
+    cpu_submit_ns: u64,
+    gpu_start_ns: u64,
+    gpu_end_ns: u64,
+) -> GpuPassCorrelation fails { floki_core.FlokiError } {
+    if !lane.is_gpu() || pass_name.trim().is_empty() || gpu_end_ns < gpu_start_ns {
+        fail .Invalid { field: "profiler.gpu_pass" }
+    }
+    let _ = p.begin_zone(lane, pass_name, "gpu", gpu_start_ns, .Some(correlation_id))?
+    let _ = p.end_zone(lane, pass_name, gpu_end_ns)?
+    let latency = if gpu_start_ns >= cpu_submit_ns { gpu_start_ns - cpu_submit_ns } else { 0 }
+    let corr = GpuPassCorrelation {
+        correlation_id,
+        pass_name: pass_name.clone(),
+        lane,
+        cpu_submit_ns,
+        gpu_start_ns,
+        gpu_end_ns,
+        queue_latency_ns: latency,
+        gpu_duration_ns: gpu_end_ns - gpu_start_ns,
+    }
+    let .Some(frame) = std.mem.take(mut p.active) else {
+        fail .Invalid { field: "profiler.no_active_frame" }
+    }
+    frame.gpu_correlations.push(corr.clone())
+    p.active = .Some(move frame)
+    corr
+}
+
+/// Close the active frame fail-closed (rejecting any unclosed scope on any lane)
+/// and push the snapshot into the bounded ring buffer.
+pub fn FrameProfiler.end_frame(mut p: FrameProfiler, end_ns: u64)
+    -> FrameProfileSnapshot fails { floki_core.FlokiError } {
+    let .Some(frame) = std.mem.take(mut p.active) else {
+        fail .Invalid { field: "profiler.no_active_frame" }
+    }
+    let has_open = false
+    frame.lane_stacks.for_each({ _, stack =>
+        if !stack.is_empty() { has_open = true }
+    })
+    if has_open {
+        p.active = .Some(move frame)
+        fail .Invalid { field: "profiler.unclosed_zone" }
+    }
+    if end_ns < frame.start_ns || end_ns < frame.max_event_ns {
+        p.active = .Some(move frame)
+        fail .Invalid { field: "profiler.invalid_frame_end" }
+    }
+    let snap = FrameProfileSnapshot {
+        frame_index: frame.frame_index,
+        start_ns: frame.start_ns,
+        end_ns,
+        duration_ns: end_ns - frame.start_ns,
+        zones: frame.zones,
+        counters: frame.counters,
+        gpu_correlations: frame.gpu_correlations,
+    }
+    p.ring[p.write_pos] = .Some(snap.clone())
+    p.write_pos = (p.write_pos + 1) % p.capacity
+    if p.count < p.capacity { p.count += 1 }
+    p.total_frames += 1
+    snap
+}
+
+/// Return all retained snapshots in chronological order (oldest retained -> newest).
+pub fn FrameProfiler.history(p: FrameProfiler) -> Vec<FrameProfileSnapshot> {
+    let out = Vec.with_capacity<FrameProfileSnapshot>(p.count)
+    if p.count == 0 { return out }
+    let start = if p.count < p.capacity { 0 } else { p.write_pos }
+    for i in 0u64..p.count {
+        let idx = (start + i) % p.capacity
+        if p.ring[idx] is .Some(snap) {
+            out.push(snap.clone())
+        }
+    }
+    out
+}
+
+priv fn nearest_rank_percentile(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    let rank = (pct * n + 99) / 100
+    let idx = if rank == 0 { 0 } else if rank > n { n - 1 } else { rank - 1 }
+    sorted[idx]
+}
+
+priv fn compute_stats(name: str, lane: ProfileLane, move samples: Vec<u64>, self_sum: u64) -> Option<ZoneStats> {
+    let n = samples.len()
+    if n == 0 { return .None }
+    let sorted = samples
+    sorted.sort()
+    let total: u64 = 0
+    for v in sorted { total += v }
+    .Some(ZoneStats {
+        name: name.clone(),
+        lane,
+        sample_count: n,
+        min_ns: sorted[0],
+        p50_ns: nearest_rank_percentile(sorted.view_of(), 50),
+        p95_ns: nearest_rank_percentile(sorted.view_of(), 95),
+        p99_ns: nearest_rank_percentile(sorted.view_of(), 99),
+        max_ns: sorted[n - 1],
+        mean_ns: total.to_f64() / n.to_f64(),
+        mean_self_ns: self_sum.to_f64() / n.to_f64(),
+    })
+}
+
+/// Statistical percentile summary (`min`, `p50`, `p95`, `p99`, `max`, `mean`)
+/// for a named zone on a given lane across all retained frames.
+pub fn FrameProfiler.zone_stats(p: FrameProfiler, name: str, lane: ProfileLane) -> Option<ZoneStats> {
+    let samples = Vec.new<u64>()
+    let self_sum: u64 = 0
+    for snap in p.history() {
+        for z in snap.zones {
+            if z.name == name && z.lane == lane {
+                samples.push(z.inclusive_ns)
+                self_sum += z.self_ns
+            }
+        }
+    }
+    compute_stats(name, lane, move samples, self_sum)
+}
+
+/// Statistical percentile summary across total frame durations in the retained ring buffer.
+pub fn FrameProfiler.frame_stats(p: FrameProfiler) -> Option<ZoneStats> {
+    let hist = p.history()
+    let samples = Vec.with_capacity<u64>(hist.len())
+    let self_sum: u64 = 0
+    for snap in hist {
+        samples.push(snap.duration_ns)
+        self_sum += snap.duration_ns
+    }
+    compute_stats("frame", .CpuMain, move samples, self_sum)
+}
+
+/// Detect all frame-level and per-zone budget violations across retained history.
+pub fn FrameProfiler.detect_budget_violations(p: FrameProfiler, budget: FrameBudget)
+    -> Vec<BudgetViolation> {
+    let violations = Vec.new<BudgetViolation>()
+    for snap in p.history() {
+        if snap.duration_ns > budget.max_frame_ns {
+            violations.push(BudgetViolation {
+                frame_index: snap.frame_index,
+                scope_name: "frame",
+                lane: .None,
+                actual_ns: snap.duration_ns,
+                budget_ns: budget.max_frame_ns,
+                overshoot_ns: snap.duration_ns - budget.max_frame_ns,
+            })
+        }
+        for z in snap.zones {
+            if budget.zone_budgets.get_cloned(z.name) is .Some(limit) {
+                if z.inclusive_ns > limit {
+                    violations.push(BudgetViolation {
+                        frame_index: snap.frame_index,
+                        scope_name: z.name.clone(),
+                        lane: .Some(z.lane),
+                        actual_ns: z.inclusive_ns,
+                        budget_ns: limit,
+                        overshoot_ns: z.inclusive_ns - limit,
+                    })
+                }
+            }
+        }
+    }
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Chrome Trace Event Format (`chrome://tracing` / Perfetto) JSON Exporter
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+pub struct ChromeTraceArgs {
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty)
+    pub frame: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub depth: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub inclusive_ns: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub self_ns: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub gpu_correlation_id: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub value: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub unit: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct ChromeTraceEvent {
+    pub name: str
+    pub cat: str
+    pub ph: str
+    pub ts: f64
+    @std.Json(omit_empty)
+    pub dur: Option<f64> = .None
+    pub pid: u32
+    pub tid: u32
+    pub args: ChromeTraceArgs
+}
+
+@derive(Eq, std.Json)
+pub struct ChromeTraceDocument {
+    pub displayTimeUnit: str
+    pub traceEvents: Vec<ChromeTraceEvent>
+}
+
+/// Export all retained frames, nested CPU/GPU zones, and memory/VRAM counters
+/// as canonical Chrome Trace Event Format JSON compatible with `chrome://tracing`
+/// and Perfetto.
+pub fn FrameProfiler.export_chrome_trace_json(p: FrameProfiler) -> str {
+    let events = Vec.new<ChromeTraceEvent>()
+    // Process metadata events.
+    events.push(ChromeTraceEvent {
+        name: "process_name",
+        cat: "__metadata",
+        ph: "M",
+        ts: 0.0,
+        pid: 1,
+        tid: 0,
+        args: ChromeTraceArgs { name: .Some("Floki CPU") },
+    })
+    events.push(ChromeTraceEvent {
+        name: "process_name",
+        cat: "__metadata",
+        ph: "M",
+        ts: 0.0,
+        pid: 2,
+        tid: 0,
+        args: ChromeTraceArgs { name: .Some("Floki GPU") },
+    })
+
+    let seen_lanes = Set.new<ProfileLane>()
+    let hist = p.history()
+    for snap in hist {
+        for z in snap.zones {
+            if seen_lanes.insert(z.lane) {
+                events.push(ChromeTraceEvent {
+                    name: "thread_name",
+                    cat: "__metadata",
+                    ph: "M",
+                    ts: 0.0,
+                    pid: z.lane.pid(),
+                    tid: z.lane.tid(),
+                    args: ChromeTraceArgs { name: .Some(z.lane.label()) },
+                })
+            }
+            events.push(ChromeTraceEvent {
+                name: z.name.clone(),
+                cat: z.category.clone(),
+                ph: "X",
+                ts: z.start_ns.to_f64() / 1000.0,
+                dur: .Some(z.inclusive_ns.to_f64() / 1000.0),
+                pid: z.lane.pid(),
+                tid: z.lane.tid(),
+                args: ChromeTraceArgs {
+                    frame: .Some(snap.frame_index),
+                    depth: .Some(z.depth),
+                    inclusive_ns: .Some(z.inclusive_ns),
+                    self_ns: .Some(z.self_ns),
+                    gpu_correlation_id: z.gpu_correlation_id,
+                },
+            })
+        }
+        for c in snap.counters {
+            events.push(ChromeTraceEvent {
+                name: c.name.clone(),
+                cat: c.category.clone(),
+                ph: "C",
+                ts: c.timestamp_ns.to_f64() / 1000.0,
+                pid: c.lane.pid(),
+                tid: c.lane.tid(),
+                args: ChromeTraceArgs {
+                    frame: .Some(snap.frame_index),
+                    value: .Some(c.value),
+                    unit: .Some(c.unit.clone()),
+                },
+            })
+        }
+    }
+
+    let doc = ChromeTraceDocument {
+        displayTimeUnit: "ns",
+        traceEvents: events,
+    }
+    std.json.encode(doc)
+}
