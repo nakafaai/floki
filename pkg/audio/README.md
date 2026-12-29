@@ -6,9 +6,11 @@ Use absolute frame indices per channel. Half-open spans count stereo frames once
 
 Follow the [credits and cut list](../../docs/tide-recordings.md) to prepare twelve verified stereo takes. Use [tide_recordings](../cli/tide_sound.blood) from a filesystem host or supply a bounded reader to [TideBank.load](tide_bank.blood). The reader gets the file name and expected pair count. The bank admits only the pinned cuts.
 
-Create a [TideMixer](tide_mix.blood) from the current game. Render 800 stereo pairs at each successive 60 Hz wall boundary. The [listener](tide_scene.blood) faces game +Z at zero yaw. A grounded stride selects a separate boot contact by foot and [support material](../graph/game_support.blood). The pier, mill and lowered leaf carry stone, timber and steel respectively. The [event mixer](tide_cues.blood) preserves the previous rotor position for pickup and waits for each lintel fragment to reach the ground. Point contacts use a one-metre pressure floor and a rounded travel time at 343 m/s.
+Create a [TideMixer](tide_mix.blood) from the current game. Render 800 stereo pairs at each successive 60 Hz wall boundary. The [listener](tide_scene.blood) faces game +Z at zero yaw. A grounded stride selects the [support material](../graph/game_support.blood) beneath the player. The quay, mill and lowered leaf carry stone, timber and steel respectively. The [contact mixer](tide_cues.blood) alternates feet and avoids each foot's previous recording. It keeps the last rotor position through pickup and waits for each lintel fragment to reach the ground.
 
-The [continuous layers](tide_beds.blood) crossfade the recorded head and tail without changing pitch. The ear approaches the channel and the moving machinery follows its current hull. These layers interpolate stereo gains over one block. The contact voices retain the direction and travel delay at emission. Recreate the mixer after a seek or reload. The [CPU replay](../cli/README.md#replay-tide-tower-offline) measures the full programme.
+Point contacts retain direction and travel delay at emission. Pressure falls with distance beyond one metre. Travel time uses 343 m/s rounded to the nearest sample. The [continuous layers](tide_beds.blood) crossfade recorded heads and tails at the original pitch. The [keeper's motor](tide_motor.blood) follows its moving hull. A solid wall or shutter between the motor and listener attenuates and filters the recording. The transition takes 100 ms. Low pipe rails leave the direct path open.
+
+Recreate the mixer after a seek or reload. The [CPU replay](../cli/README.md#export-recorded-sound) measures the full programme and lists listening points.
 
 ## Mix recordings against a picture edit
 

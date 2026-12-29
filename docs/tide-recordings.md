@@ -45,3 +45,7 @@ ffmpeg -nostdin -n -v error -xerror -threads 1 -filter_threads 1 -i 521590.mp3 -
 | `debris.f32` | 843339 | 0 | 408000 | `3d327001a9d398e4faa51cdf0dc802fc51cd62f3cd52072e4db06b9052578310` |
 
 The [host](../pkg/cli/tide_sound.blood) bounds each read to the expected file size. The bank verifies the shape and SHA-256 of every headerless interleaved little-endian float32 L/R cut. A different decoder, resampler or preview revision can change the bytes. Investigate any mismatch before using a new pack.
+
+## Review the prepared recordings
+
+[Export the recorded route](../pkg/cli/README.md#export-recorded-sound) to verify the pack and review the shutter, pickup and bridge on a fixed timeline. The export needs no sound device. For interactive playback, use the [local Windows player](../pkg/desktop/README.md#enable-local-sound) with explicit sound permission.

@@ -16,17 +16,34 @@ The CLI never launches packaged executables. See [Tide Tower packages and Steam 
 
 The desktop executable also accepts [an explicit hardware inspection](../desktop/README.md#inspect-the-renderer-without-a-window). This command reads back images from an offscreen texture and records zero presentations.
 
-To load the [Tide Tower recording pack](../../docs/tide-recordings.md) from a Blood host, call [floki_cli.tide_recordings](tide_sound.blood) with the prepared directory. Each read is limited to the expected stereo pair count times eight bytes. The loader rejects missing, oversized or changed files. Loading the pack opens no sound device and leaves the game installation untouched.
+### Export recorded sound
 
-Build the [audio-only entry](tide_sound_entry.blood) separately. Pass the prepared directory and a fresh output directory with an existing parent. This entry runs the 180-second reference route without a window or playback device.
+Prepare [twelve verified recordings](../../docs/tide-recordings.md) in a directory called `takes` beside your checkout. The [audio-only entry](tide_sound_entry.blood) runs the full 180-second route without a window, game package or playback device. Choose a new output directory. In the example below, both the executable and the output stay outside the checkout.
 
 ```text
+blood pkg fetch
 blood --frozen check
-blood --frozen --read-only-store build floki_cli.tide_audio.main -o tide-audio
-./tide-audio TAKES NEW_RUN
+blood --frozen --read-only-store build floki_cli.tide_audio.main -o ../tide-audio
+../tide-audio ../takes ../tower-audio
 ```
 
-The [replay](tide_sound_replay.blood) compares state and tape against an independent single-batch simulation. It checks every float bit and cue count across two input schedules before fading the last 10 ms. It writes 8,640,000 stereo pairs to `mix.f32` and a 24-bit `mix.wav`. The float file is headerless little-endian L/R at 48 kHz. The final `receipt.json` includes both SHA-256 values, cue counts and a BS.1770-4 meter report for the float mix. Check the rounded WAV independently.
+On Windows use `../tide-audio.exe` for the build output and invocation. Blood hosts can call [tide_recordings](tide_sound.blood) directly. The loader caps each read at eight bytes per expected stereo pair and checks the cut's SHA-256. For example, `tide.digest.wind.f32` means the wind cut differs from the trusted recording. Check its source digest, sample range and decoder settings.
+
+Open `tower-audio/mix.wav` to review the 24-bit export. These points on the [reference route](../graph/game_route.blood) help check synchronization.
+
+| Time | What to listen for |
+| --- | --- |
+| 20 to 22 s | The shutter rises. The keeper's motor becomes clearer through the opening. |
+| 49 to 56 s | A short metal click marks the rotor pickup between timber footsteps. |
+| 89 to 102 s | The winch pays out, the bridge locks and the first steel contacts ring. |
+
+The [replay](tide_sound_replay.blood) checks the game state and tape against an independent single-batch simulation. It compares all float bits and cue counts across two input schedules before the final 10 ms fade. `mix.f32` contains 8,640,000 interleaved little-endian float32 L/R pairs at 48 kHz. `receipt.json` includes the hashes of both files and BS.1770-4 measurements for the float mix.
+
+To measure the decoded WAV independently without playing it, run this from the checkout.
+
+```text
+ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=peak=true:framelog=verbose" -f null -
+```
 
 ## Prepare and check a Studio rehearsal
 

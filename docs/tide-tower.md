@@ -80,7 +80,7 @@ On the beacon's front plate, the [dial](../pkg/gpu/desktop/dial.blood) reads fro
 
 ## Listen to the harbor
 
-Prepare the [recordings](tide-recordings.md) for [optional Windows playback](../pkg/desktop/README.md#enable-local-sound) or the [audio-only CPU replay](../pkg/cli/README.md#replay-tide-tower-offline). The [mixer](../pkg/audio/README.md#load-the-tide-tower-recordings) follows the actual surface underfoot, the moving lock and bridge, the rotor pickup and the falling lintel. Wind and water continue through the crossing. Holding a direction against a wall produces no footsteps. A fall triggers one splash as the feet cross the mean water plane.
+Prepare the [recordings](tide-recordings.md) for [optional Windows playback](../pkg/desktop/README.md#enable-local-sound) or the [audio-only CPU replay](../pkg/cli/README.md#export-recorded-sound). The [mixer](../pkg/audio/README.md#load-the-tide-tower-recordings) follows the actual surface underfoot, the moving lock and bridge, the rotor pickup and the falling lintel. Wind and water continue through the crossing. Holding a direction against a wall produces no footsteps. A fall triggers one splash as the feet cross the mean water plane.
 
 ## Replay and restore
 
