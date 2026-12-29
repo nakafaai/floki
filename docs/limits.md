@@ -2,13 +2,10 @@
 
 This document states what Floki cannot do today at the Phase 1 baseline (`f0e66b1`, Blood `0.0.25`). For the planned four-phase architecture addressing these gaps, see [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md).
 
-## 1. Native Source Boundary (Not Yet Literal 100% Pure Blood)
+## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
-- **12 native and shader boundary files remain** in `pkg/gpu/` (`legacy_files == 12`, `only_blood_sources: false` in `floki audit-source`):
-  - Windows D3D12/NVENC (3): `pkg/gpu/win/floki_d3d12.c`, `pkg/gpu/win/floki_nvenc_abi.h`, `pkg/gpu/win/floki_shaders.hlsl`
-  - Apple Metal (2): `pkg/gpu/mac/floki_metal.h`, `pkg/gpu/mac/floki_metal.m`
-  - Vulkan RT/Slang (7): `pkg/gpu/vulkan/floki_npr.slang`, `pkg/gpu/vulkan/floki_vk_abi.h`, `pkg/gpu/vulkan/floki_vk_rt.c`, `pkg/gpu/vulkan/floki_vk_rt.h`, `pkg/gpu/vulkan/vk_device.h`, `pkg/gpu/vulkan/vk_geometry.h`, `pkg/gpu/vulkan/vk_rt_selftest.c`
-- **Parity gate still open:** Retiring all 12 files requires completing the full 107-case parity book (`floki audit-parity`) across Vulkan (41 cases), D3D12 (33 cases), and Apple Metal (33 cases) with independent review. Apple Metal 33/33 hardware sign-off on Apple silicon remains open, so `only_blood_sources` stays `false` until full parity lands. See [docs/source-boundary.md](source-boundary.md).
+- **Zero native or shader source files remain** in Git (`legacy_files == 0`, `only_blood_sources: true` in `floki audit-source`). All 12 historical C/Objective-C/HLSL/Slang boundary files were retired after completing 107/107 parity across Vulkan (41), D3D12 (33), and Apple Metal (33).
+- **OS dynamic linkage boundary:** `pkg/gpu` links only OS system libraries (`kernel32` on Windows; `objc` and Apple frameworks on macOS) and reviewed `@indirect` / callback symbols with zero compiled C or Objective-C sources. See [docs/source-boundary.md](source-boundary.md).
 
 ## 2. Physics and Simulation Solvers Not Yet Shipped (Phases 2 through 4)
 
@@ -30,7 +27,7 @@ The current `pkg/physics` package is a 101-file monolith supporting 240 Hz room 
 - **Explicit hardware opt-in required:** All GPU execution (`device-probe`, `device-query`, `device-compute`, `device-encode`, `direct-compute run`, `study render/print-check/export`, `rainlight render`, `sun-check`, `vk-frame render/stream`, `dx-frame capture`) is disabled by default and requires `--enable-hardware <adapter>` in a fresh disposable process. Unresolved GPU fence retirement (`retained_in_flight` / `WorkerUnproven`) requires exiting the process immediately rather than retrying in-process.
 - **Platform-specific GPU availability:**
   - **Windows x64:** Supports D3D12/DXR 1.1 (requires feature level 12.0, `ID3D12Device5`, DXR Tier 1.1+, SM 6.6+), DirectCompute (SM 6.6), discrete Vulkan 1.4 compute/ray queries, NVIDIA NVENC dual-codec MOV export, and the D3D11/WASAPI Tide Tower desktop player.
-  - **macOS (Apple silicon, macOS 15+):** Supports Metal 3 and VideoToolbox probes/queries/encoding (with full 33/33 native retirement parity still open). Intel macOS is cross-compile only.
+  - **macOS (Apple silicon, macOS 15+):** Supports Pure Blood Metal 3 and VideoToolbox probes, queries, rendering, and encoding. Intel macOS is cross-compile only.
   - **Linux x86-64:** CPU verification, CLI audits, and offline shader planning/auditing only; no native Linux hardware GPU backend is wired in Floki yet.
 - **External shader compiler required for hardware runs:** `pkg/cli` has `caps: [.Fs, .Stdio, .Env]` and zero process-spawning capability. Compiling emitted Slang plans to DXIL, SPIR-V, or MSL requires external `slangc` (and `dxv`/`dxc` on Windows for DXIL) installed on the build host, followed by offline `floki shader-audit` / `floki direct-compute audit` / `floki study shaders`.
 

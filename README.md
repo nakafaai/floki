@@ -23,7 +23,7 @@
 
 Floki runs on [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
-Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository holds Pure Blood packages across 20 workspace members and 12 native adapter and shader files at the [device boundary](docs/source-boundary.md).
+Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository is 100% Pure Blood across all 20 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
@@ -137,8 +137,8 @@ Shader generation, reflection auditing, scene packing, and CPU tests run offline
 | Backend | Platform | Guides |
 | --- | --- | --- |
 | Direct3D 12, DXR, DirectCompute, and NVENC | Windows x64 | [DXR ray queries](docs/dxr-query.md), [film camera and development](docs/film-studies.md), [resident DirectCompute chains](docs/direct-compute.md) (FLIP, Pyro, skinning, baking), [DXGI/NVENC probes](docs/windows-probe.md), [paired NVENC encoding](docs/nvenc.md), [D3D11 desktop player](pkg/desktop/README.md). |
-| Vulkan 1.4 compute and ray queries | Windows x64 | [Offline Slang-to-SPIR-V plans](pkg/cli/README.md#prepare-and-audit-an-offline-compute-program), [resident Vulkan compute](docs/vulkan-compute.md), [inline ray queries](docs/vulkan-query.md), [Vulkan v1 frame prep](docs/vulkan-frame.md), [loader probe](docs/vulkan-probe.md), [standalone Vulkan RT](pkg/gpu/vulkan/README.md). |
-| Apple Metal 3 and VideoToolbox | macOS on Apple silicon | [Metal and VideoToolbox probe](docs/apple-probe.md), [Metal ray queries](docs/metal-query.md), [paired VideoToolbox encoding](docs/videotoolbox.md), [opt-in Metal v1 renderer](pkg/gpu/README.md#render-a-v1-scene-on-apple-silicon). |
+| Vulkan 1.4 compute and ray queries | Windows x64 | [Offline Slang-to-SPIR-V plans](pkg/cli/README.md#prepare-and-audit-an-offline-compute-program), [resident Vulkan compute](docs/vulkan-compute.md), [inline ray queries](docs/vulkan-query.md), [Vulkan v1 frame prep](docs/vulkan-frame.md), [loader probe](docs/vulkan-probe.md), [Pure Blood Vulkan frame guide](pkg/gpu/vulkan/README.md). |
+| Apple Metal 3 and VideoToolbox | macOS on Apple silicon | [Metal and VideoToolbox probe](docs/apple-probe.md), [Metal ray queries](docs/metal-query.md), [paired VideoToolbox encoding](docs/videotoolbox.md), [Pure Blood Metal v1 renderer](pkg/gpu/README.md#render-a-v1-scene-on-apple-silicon). |
 
 See the [device guide](pkg/cli/README.md#render-on-a-supported-device) for single-frame renders, storyboards, and benchmarks, plus [MOV muxing](docs/mux.md), [two-camera sharding](docs/shards.md), [ABBA review](docs/benchmark.md), and the offline [Roblox Studio bridge](docs/roblox-bridge.md).
 
@@ -244,7 +244,7 @@ flowchart TD
   pkg_cli --> pkg_desktop
 ```
 
-Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every native adapter, shader, package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
+Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [measured benchmarks](docs/benchmarks.md), and [current limits](docs/limits.md).
 
@@ -281,4 +281,4 @@ See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECU
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`). Retain third-party notices, including the [NVENC header notice](pkg/gpu/win/floki_nvenc_abi.h).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`).

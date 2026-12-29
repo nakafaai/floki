@@ -1,36 +1,5 @@
 namespace floki_gpu
 
-/// ABI 1 handles are host-owned. A failed create returns zero. Status codes
-/// are zero on success and negative on failure. encode_frame returns the
-/// positive Annex B byte count. Streams 0 and 1 are independent hardware
-/// sessions. Opening a stream does not require rendering the first frame.
-pub shareable extern service SiliconDriver {
-    fn create(backend: u32, width: u32, height: u32) -> u64 = "floki_gpu_create"
-    fn submit(handle: u64, packet: floki_core.FramePacket, instances: [floki_core.InstanceRecord]) -> i32 = "floki_gpu_submit"
-    fn submit_scene(
-        handle: u64, packet: floki_core.FramePacket, instances: [floki_core.InstanceRecord],
-        scene: SceneParams, surfaces: [Surface],
-    ) -> i32 = "floki_gpu_submit_scene"
-    fn submit_lit(
-        handle: u64, packet: floki_core.FramePacket, instances: [floki_core.InstanceRecord],
-        scene: SceneParams, surfaces: [Surface], lights: [GpuLightRecord],
-    ) -> i32 = "floki_gpu_submit_lit"
-    fn finish(handle: u64) -> i32 = "floki_gpu_finish"
-    fn readback_rgba(handle: u64, mut dst: [u8]) -> i32 = "floki_gpu_readback_rgba"
-    fn vram_usage_bytes(handle: u64) -> u64 = "floki_gpu_vram_usage_bytes"
-    fn vram_budget_bytes(handle: u64) -> u64 = "floki_gpu_vram_budget_bytes"
-    fn dedicated_bytes(handle: u64) -> u64 = "floki_gpu_dedicated_bytes"
-    fn adapter_name(handle: u64, mut dst: [u8]) -> i32 = "floki_gpu_adapter_name"
-    fn nvenc_open(handle: u64, stream: u32, codec: u32, fps: u32) -> i32 = "floki_gpu_nvenc_open"
-    fn encoder_engines(handle: u64, stream: u32) -> u32 = "floki_gpu_encoder_engines"
-    fn encode_frame(handle: u64, stream: u32, force_keyframe: u32, mut dst: [u8]) -> i32 = "floki_gpu_nvenc_encode"
-    fn encode_pair(
-        handle: u64, force_keyframe: u32, mut first: [u8], mut second: [u8], mut sizes: [u32],
-    ) -> i32 = "floki_gpu_encode_pair"
-    fn nvenc_close(handle: u64, stream: u32) -> i32 = "floki_gpu_nvenc_close"
-    fn destroy(handle: u64) = "floki_gpu_destroy"
-}
-
 pub const H264: u32 = 0
 pub const HEVC: u32 = 1
 
@@ -41,76 +10,658 @@ pub enum GpuError {
     Driver { code: i32 },
 }
 
-priv fn checked(code: i32) -> () fails { GpuError } {
-    if code == -2 { fail .Unavailable }
-    if code == -3 { fail .OverBudget }
-    if code < 0 { fail .Driver { code } }
+/// Pure Blood host service bundle for Direct3D 12/NVENC, Vulkan 1.4 and Apple Metal/VideoToolbox.
+/// Every OS call stays behind target guards so non-matching hosts prune unreachable imports.
+pub bundle GpuHost = {
+    DxProbeWindows, DxComCalls, DxQueryCalls, DxEncodeCalls, DxComputeCalls,
+    DxFrameCalls, DxFrameCompiler, DxNvCalls,
+    vk_probe.Loader, vk_probe.Calls, vk_probe.QueryCalls, vk_probe.VkTransfers, vk_probe.VkFrameCalls,
+    apple_probe.Runtime, apple_probe.Metal, apple_probe.RayMetal, apple_probe.Video, apple_probe.Compression,
 }
 
-/// Owns the native device until close. The caller chooses when to synchronize,
-/// copy RGBA8 to the host, or encode the GPU surface without a pixel readback.
+priv linear struct DxDriver {
+    renderer: DxFrameRenderer
+    encoder: Option<DxFrameEncoder> = .None
+}
+
+priv linear struct MetalDriver {
+    renderer: apple_probe.Renderer
+    encoder: Option<apple_probe.FrameEncoder> = .None
+}
+
+priv linear enum DriverState {
+    Empty
+    Dx(DxDriver)
+    Metal(MetalDriver)
+    Vulkan(vk_probe.VkFrameRenderer)
+}
+
+/// Owns a Pure Blood D3D12, Metal or Vulkan renderer and optional hardware
+/// video encoder until close. No legacy C/ObjC handle crosses this boundary.
 pub linear struct GpuSession {
-    pub handle: u64
+    priv state: DriverState
     pub backend: Backend
     pub width: u32
     pub height: u32
 }
 
-pub fn GpuSession.open(backend: Backend, width: u32, height: u32) -> GpuSession needs { SiliconDriver } fails { GpuError } {
-    let handle = SiliconDriver.create(backend.code(), width, height)
-    if handle == 0 { fail .Unavailable }
-    GpuSession { handle, backend, width, height }
+priv fn map_dx_frame_error(err: DxFrameFailure) -> GpuError {
+    match err.cause {
+        .Device { error: .Budget { .. } } => .OverBudget,
+        .Device { error: .UnsupportedHost | .Disabled | .AdapterNotFound { .. } | .SoftwareAdapter | .Loader { .. } } =>
+            .Unavailable,
+        .NoFrame => .Driver { code: -5 },
+        .ShortBuffer { .. } => .Driver { code: -6 },
+        .WrongExtent | .InstanceLimit { .. } => .Driver { code: -1 },
+        _ => .Driver { code: -4 },
+    }
 }
 
-pub fn GpuSession.close(move session: GpuSession) needs { SiliconDriver } {
-    let GpuSession { handle, backend: _, width: _, height: _ } = move session
-    SiliconDriver.destroy(handle)
+priv fn map_dx_video_error(err: DxFrameVideoFailure) -> GpuError {
+    match err.cause {
+        .Encoder { error: .UnsupportedHost | .Disabled | .Probe { .. } } => .Unavailable,
+        .Encoder { error: .Budget { .. } } => .OverBudget,
+        .InvalidSlot { .. } | .Busy { .. } | .Closed { .. } | .EmptyBuffer { .. } | .WrongExtent { .. } |
+            .Encoder { error: .InvalidExtent { .. } | .InvalidRequest } => .Driver { code: -1 },
+        .ShortBuffer { .. } => .Driver { code: -6 },
+        .Frame { error } => map_dx_frame_error(error),
+        _ => .Driver { code: -4 },
+    }
 }
 
-pub fn GpuSession.vram_usage_bytes(session: GpuSession) -> u64 needs { SiliconDriver } {
-    SiliconDriver.vram_usage_bytes(session.handle)
+priv fn map_apple_error(err: apple_probe.ProbeError) -> GpuError {
+    match err {
+        .UnsupportedHost | .UnsupportedDevice | .Disabled => .Unavailable,
+        .Budget { .. } => .OverBudget,
+        .Missing { at: .Output } => .Driver { code: -5 },
+        .Invalid { .. } => .Driver { code: -1 },
+        _ => .Driver { code: -4 },
+    }
 }
 
-pub fn GpuSession.budget(session: GpuSession, reserve_bytes: u64) -> Budget needs { SiliconDriver } {
+priv fn map_apple_stream_error(err: apple_probe.StreamError) -> GpuError {
+    match err {
+        .Video(failure) => match failure.cause.step {
+            .Unsupported | .Disabled => .Unavailable,
+            .Budget => .OverBudget,
+            .OutputLimit => .Driver { code: -6 },
+            .Extent | .Codec | .Clock | .Request => .Driver { code: -1 },
+            _ => .Driver { code: -4 },
+        },
+        .NoFrame => .Driver { code: -5 },
+        .Invalid | .Busy { .. } | .Unavailable { .. } | .Exhausted { .. } => .Driver { code: -1 },
+    }
+}
+
+priv fn map_vk_error(err: vk_probe.QueryError) -> GpuError {
+    match err {
+        .Driver { error: .UnsupportedHost | .Disabled | .Windows { .. } } => .Unavailable,
+        .Budget { .. } | .Capacity { .. } => .OverBudget,
+        _ => .Driver { code: -4 },
+    }
+}
+
+priv fn map_vk_frame_error(err: vk_probe.VkFrameFailure) -> GpuError {
+    match err {
+        .NoFrame => .Driver { code: -5 },
+        .ShortBuffer { .. } => .Driver { code: -6 },
+        .WrongExtent => .Driver { code: -1 },
+        .Execution { error } => map_vk_error(error),
+        .Failed => .Driver { code: -4 },
+    }
+}
+
+priv fn valid_driver_extent(width: u32, height: u32) -> floki_core.Extent fails { GpuError } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 { fail .Unavailable }
+    floki_core.Extent { width, height }
+}
+
+priv fn close_state(move state: DriverState) needs { std.Unsafe, GpuHost } {
+    match move state {
+        .Empty => {},
+        .Dx(DxDriver { renderer, encoder }) => {
+            match move encoder {
+                .Some(enc) => { let _ = try DxFrameEncoder.close(move enc) },
+                .None => {},
+            }
+            let _ = try DxFrameRenderer.close(move renderer)
+        },
+        .Metal(MetalDriver { renderer, encoder }) => {
+            match move encoder {
+                .Some(enc) => { let _ = try apple_probe.FrameEncoder.close(move enc) },
+                .None => {},
+            }
+            let _ = try apple_probe.Renderer.close(move renderer)
+        },
+        .Vulkan(renderer) => {
+            let _ = try vk_probe.VkFrameRenderer.close(move renderer)
+        },
+    }
+}
+
+priv fn take_state(mut session: GpuSession) -> DriverState {
+    std.mem.replace(mut session.state, .Empty)
+}
+
+priv fn put_state(mut session: GpuSession, move next: DriverState) needs { std.Unsafe, GpuHost } {
+    close_state(std.mem.replace(mut session.state, move next))
+}
+
+priv fn take_dx_encoder(mut dx: DxDriver) -> Option<DxFrameEncoder> {
+    std.mem.replace(mut dx.encoder, .None)
+}
+
+priv fn put_dx_encoder(mut dx: DxDriver, move enc: DxFrameEncoder) needs { std.Unsafe, GpuHost } {
+    let old = std.mem.replace(mut dx.encoder, .Some(move enc))
+    match move old {
+        .Some(prev) => { let _ = try DxFrameEncoder.close(move prev) },
+        .None => {},
+    }
+}
+
+priv fn take_metal_encoder(mut mtl: MetalDriver) -> Option<apple_probe.FrameEncoder> {
+    std.mem.replace(mut mtl.encoder, .None)
+}
+
+priv fn put_metal_encoder(mut mtl: MetalDriver, move enc: apple_probe.FrameEncoder) needs { std.Unsafe, GpuHost } {
+    let old = std.mem.replace(mut mtl.encoder, .Some(move enc))
+    match move old {
+        .Some(prev) => { let _ = try apple_probe.FrameEncoder.close(move prev) },
+        .None => {},
+    }
+}
+
+priv fn ensure_dx_encoder(mut dx: DxDriver) needs { std.Unsafe, GpuHost } fails { GpuError } {
+    if dx.encoder.is_some() { return }
+    let video_shader = compile_dx_frame_video() catch { _ => fail GpuError.Unavailable }
+    let options = DxFrameVideoOptions { allow_hardware: true, expected_luid: dx.renderer.adapter().luid }
+    let enc = DxFrameEncoder.open(dx.renderer, .None, video_shader, options) catch {
+        err => fail map_dx_video_error(err),
+    }
+    put_dx_encoder(mut dx, move enc)
+}
+
+priv fn ensure_metal_encoder(mut mtl: MetalDriver) needs { std.Unsafe, GpuHost } fails { GpuError } {
+    if mtl.encoder.is_some() { return }
+    let memory = mtl.renderer.memory() catch { err => fail map_apple_error(err) }
+    let options = apple_probe.StreamOptions {
+        allow_hardware: true, registry_id: memory.registry_id, frame_limit: 1000000,
+    }
+    let enc = apple_probe.FrameEncoder.open(mtl.renderer, options) catch {
+        err => fail map_apple_stream_error(err),
+    }
+    put_metal_encoder(mut mtl, move enc)
+}
+
+pub fn GpuSession.open(backend: Backend, width: u32, height: u32) -> GpuSession
+    needs { std.Unsafe, GpuHost } fails { GpuError } {
+    let extent = valid_driver_extent(width, height)?
+    if std.os.target() is .Windows {
+        if backend != .D3D12Nvenc { fail .Unavailable }
+        let shaders = compile_dx_frame() catch { _ => fail GpuError.Unavailable }
+        let budget = Budget { limit_bytes: 8589934592, current_bytes: 0, reserve_bytes: 0 }
+        let device = DxQueryRequest { allow_hardware: true, adapter_index: 0, budget }
+        let options = DxFrameOptions { device }
+        let renderer = DxFrameRenderer.open(options, extent, shaders) catch {
+            err => fail map_dx_frame_error(err),
+        }
+        return GpuSession { state: .Dx(DxDriver { renderer: move renderer }), backend, width, height }
+    }
+    if std.os.target() is .MacOs {
+        if backend != .MetalVideoToolbox { fail .Unavailable }
+        let options = apple_probe.QueryOptions { allow_hardware: true }
+        let renderer = apple_probe.Renderer.open(options, extent) catch {
+            err => fail map_apple_error(err),
+        }
+        return GpuSession { state: .Metal(MetalDriver { renderer: move renderer }), backend, width, height }
+    }
+    fail .Unavailable
+}
+
+pub fn GpuSession.open_vulkan(
+    width: u32, height: u32, source: [u8], reflection: [u8], code: [u8], adapter_index: u32,
+) -> GpuSession needs { std.Unsafe, GpuHost } fails { GpuError } {
+    let extent = valid_driver_extent(width, height)?
+    if std.os.target() is .Windows {
+        let options = vk_probe.QueryOptions { allow_hardware: true, adapter_index: .Some(adapter_index) }
+        let renderer = vk_probe.VkFrameRenderer.open(options, extent, source, reflection, code) catch {
+            err => fail map_vk_error(err),
+        }
+        return GpuSession { state: .Vulkan(move renderer), backend: .VulkanSlang, width, height }
+    }
+    fail .Unavailable
+}
+
+pub fn GpuSession.close(move session: GpuSession) needs { std.Unsafe, GpuHost } {
+    let GpuSession { state, backend: _, width: _, height: _ } = move session
+    close_state(move state)
+}
+
+pub fn GpuSession.adapter_name(session: GpuSession) -> str needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match session.state {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            if std.os.target() is .Windows { return dx.renderer.adapter().name.clone() }
+            fail .Unavailable
+        },
+        .Metal(mtl) => {
+            if std.os.target() is .MacOs {
+                return mtl.renderer.adapter_name() catch { err => fail map_apple_error(err) }
+            }
+            fail .Unavailable
+        },
+        .Vulkan(vk) => {
+            if std.os.target() is .Windows { return vk.adapter().adapter_name.clone() }
+            fail .Unavailable
+        },
+    }
+}
+
+pub fn GpuSession.dedicated_bytes(session: GpuSession) -> u64 needs { std.Unsafe, GpuHost } {
+    match session.state {
+        .Empty => 0,
+        .Dx(dx) => if std.os.target() is .Windows { dx.renderer.adapter().dedicated_bytes } else { 0 },
+        .Metal(mtl) => if std.os.target() is .MacOs {
+            match try mtl.renderer.memory() {
+                .Ok(mem) => mem.dedicated_bytes,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+        .Vulkan(vk) => if std.os.target() is .Windows {
+            match try vk.status() {
+                .Ok(st) => st.heap.dedicated,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+    }
+}
+
+pub fn GpuSession.vram_usage_bytes(session: GpuSession) -> u64 needs { std.Unsafe, GpuHost } {
+    match session.state {
+        .Empty => 0,
+        .Dx(dx) => if std.os.target() is .Windows {
+            match try dx.renderer.status() {
+                .Ok(st) => st.usage_bytes,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+        .Metal(mtl) => if std.os.target() is .MacOs {
+            match try mtl.renderer.memory() {
+                .Ok(mem) => mem.current_bytes,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+        .Vulkan(vk) => if std.os.target() is .Windows {
+            match try vk.status() {
+                .Ok(st) => st.heap.usage,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+    }
+}
+
+pub fn GpuSession.vram_budget_bytes(session: GpuSession) -> u64 needs { std.Unsafe, GpuHost } {
+    match session.state {
+        .Empty => 0,
+        .Dx(dx) => if std.os.target() is .Windows {
+            match try dx.renderer.status() {
+                .Ok(st) => st.budget_bytes,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+        .Metal(mtl) => if std.os.target() is .MacOs {
+            match try mtl.renderer.memory() {
+                .Ok(mem) => mem.recommended_bytes,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+        .Vulkan(vk) => if std.os.target() is .Windows {
+            match try vk.status() {
+                .Ok(st) => st.heap.limit,
+                .Err(_) => 0,
+            }
+        } else { 0 },
+    }
+}
+
+pub fn GpuSession.budget(session: GpuSession, reserve_bytes: u64) -> Budget needs { std.Unsafe, GpuHost } {
     Budget {
-        limit_bytes: SiliconDriver.vram_budget_bytes(session.handle),
-        current_bytes: session.vram_usage_bytes(), reserve_bytes,
+        limit_bytes: session.vram_budget_bytes(),
+        current_bytes: session.vram_usage_bytes(),
+        reserve_bytes,
+    }
+}
+
+pub fn GpuSession.submit(
+    mut session: GpuSession, packet: floki_core.FramePacket, instances: [floki_core.InstanceRecord],
+) -> () needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try {
+                    let draw = frame_v1.RenderFrame.prepare(packet, instances, .None, [], []) catch {
+                        _ => fail GpuError.Driver { code: -1 },
+                    }
+                    dx.renderer.submit(draw) catch { err => fail map_dx_frame_error(err) }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<(), GpuError> = if std.os.target() is .MacOs {
+                try {
+                    let draw = apple_probe.RenderFrame.prepare(packet, instances, .None, [], []) catch {
+                        err => fail map_apple_error(err),
+                    }
+                    mtl.renderer.submit(draw) catch { err => fail map_apple_error(err) }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try {
+                    vk.submit_records(packet, instances, .None, [], []) catch {
+                        err => fail map_vk_frame_error(err),
+                    }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Vulkan(move vk))
+            res?
+        },
     }
 }
 
 pub fn GpuSession.submit_scene(
-    session: GpuSession, packet: floki_core.FramePacket, instances: [floki_core.InstanceRecord],
+    mut session: GpuSession, packet: floki_core.FramePacket, instances: [floki_core.InstanceRecord],
     scene: SceneParams, surfaces: [Surface], lights: [GpuLightRecord],
-) -> () needs { SiliconDriver } fails { GpuError } {
+) -> () needs { std.Unsafe, GpuHost } fails { GpuError } {
     if !session.budget(134217728).admits(0) { fail .OverBudget }
-    checked(SiliconDriver.submit_lit(session.handle, packet, instances, scene, surfaces, lights))?
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try {
+                    let draw = frame_v1.RenderFrame.prepare(packet, instances, .Some(scene), surfaces, lights) catch {
+                        _ => fail GpuError.Driver { code: -1 },
+                    }
+                    dx.renderer.submit(draw) catch { err => fail map_dx_frame_error(err) }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<(), GpuError> = if std.os.target() is .MacOs {
+                try {
+                    let draw = apple_probe.RenderFrame.prepare(packet, instances, .Some(scene), surfaces, lights) catch {
+                        err => fail map_apple_error(err),
+                    }
+                    mtl.renderer.submit(draw) catch { err => fail map_apple_error(err) }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try {
+                    vk.submit_records(packet, instances, .Some(scene), surfaces, lights) catch {
+                        err => fail map_vk_frame_error(err),
+                    }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Vulkan(move vk))
+            res?
+        },
+    }
 }
 
-pub fn GpuSession.finish(session: GpuSession) -> () needs { SiliconDriver } fails { GpuError } {
-    checked(SiliconDriver.finish(session.handle))?
+pub fn GpuSession.finish(mut session: GpuSession) -> () needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try { dx.renderer.finish() catch { err => fail map_dx_frame_error(err) } }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<(), GpuError> = if std.os.target() is .MacOs {
+                try { mtl.renderer.finish() catch { err => fail map_apple_error(err) } }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try { vk.finish() catch { err => fail map_vk_frame_error(err) } }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Vulkan(move vk))
+            res?
+        },
+    }
 }
 
-pub fn GpuSession.readback_rgba(session: GpuSession, mut dst: [u8]) -> () needs { SiliconDriver } fails { GpuError } {
-    checked(SiliconDriver.readback_rgba(session.handle, mut dst))?
+pub fn GpuSession.readback_rgba(mut session: GpuSession, mut dst: [u8]) -> ()
+    needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try { dx.renderer.readback_rgba(mut dst) catch { err => fail map_dx_frame_error(err) } }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<(), GpuError> = if std.os.target() is .MacOs {
+                try { mtl.renderer.readback_rgba(mut dst) catch { err => fail map_apple_error(err) } }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try { vk.readback_rgba(mut dst) catch { err => fail map_vk_frame_error(err) } }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Vulkan(move vk))
+            res?
+        },
+    }
 }
 
-pub fn GpuSession.open_encoder(
-    session: GpuSession, stream: u32, codec: u32, fps: u32,
-) -> () needs { SiliconDriver } fails { GpuError } {
-    checked(SiliconDriver.nvenc_open(session.handle, stream, codec, fps))?
+pub fn GpuSession.open_encoder(mut session: GpuSession, stream: u32, codec: u32, fps: u32) -> ()
+    needs { std.Unsafe, GpuHost } fails { GpuError } {
+    if stream > 1 || codec > HEVC || fps == 0 || fps > 240 { fail .Driver { code: -1 } }
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try {
+                    ensure_dx_encoder(mut dx)?
+                    let .Some(enc) = take_dx_encoder(mut dx) else { fail GpuError.Unavailable }
+                    let r = try enc.open_slot(stream, codec, fps)
+                    put_dx_encoder(mut dx, move enc)
+                    match move r {
+                        .Ok(_) => {},
+                        .Err(err) => fail map_dx_video_error(err),
+                    }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<(), GpuError> = if std.os.target() is .MacOs {
+                try {
+                    ensure_metal_encoder(mut mtl)?
+                    let .Some(enc) = take_metal_encoder(mut mtl) else { fail GpuError.Unavailable }
+                    let r = try enc.open_slot(stream, codec, fps)
+                    put_metal_encoder(mut mtl, move enc)
+                    match move r {
+                        .Ok(_) => {},
+                        .Err(err) => fail map_apple_stream_error(err),
+                    }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            put_state(mut session, .Vulkan(move vk))
+            fail .Unavailable
+        },
+    }
+}
+
+pub fn GpuSession.encoder_engines(session: GpuSession, stream: u32) -> u32 needs { std.Unsafe, GpuHost } {
+    match session.state {
+        .Empty | .Metal(_) | .Vulkan(_) => 0,
+        .Dx(dx) => {
+            if !(std.os.target() is .Windows) { return 0 }
+            match dx.encoder {
+                .Some(enc) => match enc.status(stream) {
+                    .Some(st) => st.engines,
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        },
+    }
 }
 
 pub fn GpuSession.encode_frame(
-    session: GpuSession, stream: u32, force_keyframe: bool, mut dst: [u8],
-) -> u64 needs { SiliconDriver } fails { GpuError } {
-    let key: u32 = if force_keyframe { 1 } else { 0 }
-    let count = SiliconDriver.encode_frame(session.handle, stream, key, mut dst)
-    checked(count)?
-    count.to_u64()
+    mut session: GpuSession, stream: u32, force_keyframe: bool, mut dst: [u8],
+) -> u64 needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<u64, GpuError> = if std.os.target() is .Windows {
+                try {
+                    let .Some(enc) = take_dx_encoder(mut dx) else { fail GpuError.Driver { code: -1 } }
+                    let r = try enc.encode_frame(mut dx.renderer, stream, force_keyframe, mut dst)
+                    put_dx_encoder(mut dx, move enc)
+                    let pkt = match move r {
+                        .Ok(v) => v,
+                        .Err(err) => fail map_dx_video_error(err),
+                    }
+                    pkt.length
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<u64, GpuError> = if std.os.target() is .MacOs {
+                try {
+                    let .Some(enc) = take_metal_encoder(mut mtl) else { fail GpuError.Driver { code: -1 } }
+                    let r = try enc.encode_frame(mut mtl.renderer, stream, force_keyframe, mut dst)
+                    put_metal_encoder(mut mtl, move enc)
+                    let rec = match move r {
+                        .Ok(v) => v,
+                        .Err(err) => fail map_apple_stream_error(err),
+                    }
+                    rec.packet.length
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            put_state(mut session, .Vulkan(move vk))
+            fail .Unavailable
+        },
+    }
 }
 
-pub fn GpuSession.close_encoder(session: GpuSession, stream: u32) -> () needs { SiliconDriver } fails { GpuError } {
-    checked(SiliconDriver.nvenc_close(session.handle, stream))?
+pub fn GpuSession.encode_pair(
+    mut session: GpuSession, force_keyframe: bool, mut first: [u8], mut second: [u8],
+) -> [u32; 2] needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<[u32; 2], GpuError> = if std.os.target() is .Windows {
+                try {
+                    let .Some(enc) = take_dx_encoder(mut dx) else { fail GpuError.Driver { code: -1 } }
+                    let r = try enc.encode_pair(mut dx.renderer, force_keyframe, mut first, mut second)
+                    put_dx_encoder(mut dx, move enc)
+                    let pair = match move r {
+                        .Ok(v) => v,
+                        .Err(err) => fail map_dx_video_error(err),
+                    }
+                    [pair[0].length.to_u32(), pair[1].length.to_u32()]
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<[u32; 2], GpuError> = if std.os.target() is .MacOs {
+                try {
+                    let .Some(enc) = take_metal_encoder(mut mtl) else { fail GpuError.Driver { code: -1 } }
+                    let r = try enc.encode_pair(mut mtl.renderer, force_keyframe, mut first, mut second)
+                    put_metal_encoder(mut mtl, move enc)
+                    let pair = match move r {
+                        .Ok(v) => v,
+                        .Err(err) => fail map_apple_stream_error(err),
+                    }
+                    [pair[0].packet.length.to_u32(), pair[1].packet.length.to_u32()]
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            put_state(mut session, .Vulkan(move vk))
+            fail .Unavailable
+        },
+    }
+}
+
+pub fn GpuSession.close_encoder(mut session: GpuSession, stream: u32) -> ()
+    needs { std.Unsafe, GpuHost } fails { GpuError } {
+    match move take_state(mut session) {
+        .Empty => fail .Unavailable,
+        .Dx(dx) => {
+            let res: Result<(), GpuError> = if std.os.target() is .Windows {
+                try {
+                    let .Some(enc) = take_dx_encoder(mut dx) else { fail GpuError.Driver { code: -1 } }
+                    let r = try enc.close_slot(stream)
+                    put_dx_encoder(mut dx, move enc)
+                    match move r {
+                        .Ok(_) => {},
+                        .Err(err) => fail map_dx_video_error(err),
+                    }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Dx(move dx))
+            res?
+        },
+        .Metal(mtl) => {
+            let res: Result<(), GpuError> = if std.os.target() is .MacOs {
+                try {
+                    let .Some(enc) = take_metal_encoder(mut mtl) else { fail GpuError.Driver { code: -1 } }
+                    let r = try enc.close_slot(stream)
+                    put_metal_encoder(mut mtl, move enc)
+                    match move r {
+                        .Ok(_) => {},
+                        .Err(err) => fail map_apple_stream_error(err),
+                    }
+                }
+            } else { .Err(.Unavailable) }
+            put_state(mut session, .Metal(move mtl))
+            res?
+        },
+        .Vulkan(vk) => {
+            put_state(mut session, .Vulkan(move vk))
+            fail .Unavailable
+        },
+    }
 }
 
 /// High-level stream input. The core packet remains frozen. Conversion to the
@@ -141,11 +692,11 @@ pub struct GpuPrimitiveRecord {
 }
 
 pub fn submit_stream(
-    handle: u64, packet: floki_core.FramePacket, style: floki_core.NprStyleParams, camera: Camera,
+    mut session: GpuSession, packet: floki_core.FramePacket, style: floki_core.NprStyleParams, camera: Camera,
     warm: floki_core.LinearRgb, cool: floki_core.LinearRgb,
     lights: [GpuLightRecord], primitives: [GpuPrimitiveRecord],
-) -> i32 needs { SiliconDriver } {
-    if primitives.len() > 32768 || lights.len() > 8 { return -1 }
+) -> () needs { std.Unsafe, GpuHost } fails { GpuError } {
+    if primitives.len() > 32768 || lights.len() > 8 { fail .Driver { code: -1 } }
     let scene = scene_params(camera.view_proj, floki_core.StylePreset {
         ink: floki_core.RgbaF32 { r: style.ink_r, g: style.ink_g, b: style.ink_b, a: style.ink_a },
         warm, cool, paper_contrast: style.paper_contrast, line_width: style.line_width,
@@ -181,5 +732,5 @@ pub fn submit_stream(
         paint.velocity_y = prim.vel_xy[1]
         surfaces.push(paint)
     }
-    SiliconDriver.submit_lit(handle, packet, instances.view_of(), scene, surfaces.view_of(), lights)
+    session.submit_scene(packet, instances.view_of(), scene, surfaces.view_of(), lights)?
 }
