@@ -25,7 +25,7 @@ The first `sun_gain.len()` triangles form the bed. Entry `sun_gain[i][j]` belong
 
 The [light calculation](../pkg/render/spindrift_sun.blood) uses the normals on the moving [water mesh](../pkg/render/spindrift_surface.blood). Snell refraction directs ray bundles onto the triangulated bed. Four equal source areas per cell deposit flux with normalized tent weights. Contributions add where the projected surface folds. The receiver normal accounts for the footprint of a flat interface on a slope. The coarse outer perimeter tapers to unit gain.
 
-The gain buffer omits visibility, Fresnel loss and absorption. The film consumer must bind it and transmit shadow rays through water for the complete effect. A renderer that treats every water crossing as opaque will shadow the pool floor. The geometry and gain buffer can be tested independently of that renderer.
+The [scene builder](../pkg/render/spindrift.blood) transfers each gain into the corresponding floor vertex. It enables solar transmission through the water. The [camera](film-studies.md) computes visibility, Fresnel loss and absorption along the straight shadow ray. The gain affects direct sunlight only. Use the separate gain array for inspection. Applying it again would count the focusing twice.
 
 ## Follow the water
 

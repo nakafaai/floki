@@ -58,7 +58,7 @@ The clinker keeps the same exposed faces through the pulse. An analytic heat res
 
 The [film grid](../pkg/gpu/film.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
 
-The optional [Slang function](../pkg/gpu/cinder_medium.blood) evaluates finer structure at each marching point. Call `cinderMedium(gas, worldMetres, seconds, cellMetres)` immediately after interpolating the grid. Supply the same time used for the scene. The function uses the film program's `textureNoise` and adds no resources. Its density corrections follow a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. A host that composes this function into the film program must compile and review the resulting source, reflection and executable together.
+The [film program](../pkg/gpu/film_program.blood) evaluates [fine structure](../pkg/gpu/cinder_medium.blood) immediately after grid interpolation on primary and reflected paths. The scene sets `combustion_s` to the shutter time. The density correction follows a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. Use the [film study](film-studies.md) to compare the first flash at frame 66 with the later flakes at frame 68.
 
 ## Check the model and measure setup
 

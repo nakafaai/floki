@@ -219,6 +219,19 @@ The report gives the largest absolute ratio error per control. Each must be at m
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
+## Reproduce a five-second film study
+
+Choose `spindrift`, `cinder` or `patina`. The [shot guide](../../docs/film-studies.md) covers the camera, finish catalog, recording manifests and event times. Run the plan first to list the expected inputs. Rendering requires an explicit DXR device. Planning and sound work offline.
+
+```text
+floki study NAME plan
+floki study NAME sound RECORDINGS NEW_DIRECTORY
+floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX [--catalog FILE]
+floki study patina catalog
+```
+
+Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
+
 ## Expose Rainlight on Windows
 
 Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` reads the [fifteen pinned recordings](../../docs/rainlight-credits.md) on the CPU and writes three stems, a stereo master and a receipt. `render` requires an explicit hardware request.

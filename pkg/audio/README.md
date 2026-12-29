@@ -4,6 +4,8 @@ Use absolute frame indices per channel. Half-open spans count stereo frames once
 
 ## Mix recordings against a picture edit
 
+Run `floki study patina plan` to inspect the [sources and principal event](field.blood) before a mix. The [shot guide](../../docs/film-studies.md) shows how the camera interval maps to stereo pairs and how to check a delivered master.
+
 Use [FieldSource.decode](field.blood) with a trusted SHA-256 pin for a prepared field recording. Read exactly eight bytes per stereo pair at 48 kHz. The decoder accepts headerless interleaved little-endian float32 samples in the range from -1 to 1. It checks the complete cut before returning a `Pcm`. The host verifies the source licence and bounds each file read.
 
 For *Spindrift*, *Cinder* and *Patina*, follow the [recording credits and preparation table](../../docs/field-recordings.md). Pass the cuts in `field_sources` order to [field_track](field.blood) for two premaster stems, a stereo master, a meter report and the featured contact position. Encode the five-second buses with `encode_wav(pcm, 24)`.
