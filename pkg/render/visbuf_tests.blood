@@ -14,7 +14,20 @@ priv fn vis_mean_abs_rgb_diff(a: [u8], b: [u8]) -> f64 {
     sum / n.to_f64()
 }
 
-test "Visibility Buffer rasterizer, Hi-Z Reversed-Z occlusion culling, and multi-LookBin Material Binning emit zero wasted invocations" {
+priv fn vis_single_tri_mesh(
+    p0: floki_assets.Vec3f,
+    p1: floki_assets.Vec3f,
+    p2: floki_assets.Vec3f,
+    n: floki_assets.Vec3f,
+) -> floki_assets.RawMesh {
+    floki_assets.RawMesh {
+        positions: [p0, p1, p2],
+        normals: [n, n, n],
+        indices: [0u32, 1u32, 2u32],
+    }
+}
+
+test "Visibility Buffer rasterizer, Hi-Z Reversed-Z occlusion culling, and multi-LookBin Material Binning emit accurate dispatch metrics" {
     let scene = VisScene.new()
     let m_pbr = scene.add_material(VisMaterial {
         name: "pbr_wall", bin: .OpenPbr, base_color: floki_math.vec3(0.6, 0.5, 0.4), roughness: 0.5,
@@ -47,8 +60,10 @@ test "Visibility Buffer rasterizer, Hi-Z Reversed-Z occlusion culling, and multi
 
     // Verify Material Binning emits active tiles ONLY for bins actually present (OpenPbr, RetroVhs, SootCel)
     // and ZERO dispatches for absent bins (Hair, Water) and empty sky tiles!
-    let bins = classify_material_bins(surface, scene.materials.view_of(), .None)
-    assert bins.wasted_invocations == 0
+    let bins = classify_material_bins(surface, scene.materials.view_of(), .None)?
+    assert bins.empty_groups == 0 && bins.wasted_invocations == 0
+    assert bins.active_lanes == surface.covered_pixels
+    assert bins.active_lanes + bins.masked_lanes == bins.active_tile_invocations * 64
     assert bins.empty_tiles_skipped > 0
     assert bins.indirect_args[LookBin.OpenPbr.index().to_u64()].x > 0
     assert bins.indirect_args[LookBin.RetroVhs.index().to_u64()].x > 0
@@ -71,6 +86,372 @@ test "Visibility Buffer rasterizer, Hi-Z Reversed-Z occlusion culling, and multi
     assert hiz.is_occluded(0.46, 0.54, 0.44, 0.56, 0.008f32)
     assert !hiz.is_occluded(0.46, 0.54, 0.44, 0.56, 0.09f32)
     assert !hiz.is_occluded(0.02, 0.12, 0.02, 0.12, 0.008f32)
+}
+
+test "VisBuf P0-01 odd-size Hi-Z culling never falsely discards visible geometry across 7x1 counterexample and widths 2..=65" {
+    // Exact Astra P0-01 counterexample: 7x1 Reversed-Z row [1,1,1,1,0,1,1], u=[0.30, 0.65], v=[0, 1], nearest=0.5.
+    let row7 = VisBufferSurface {
+        width: 7,
+        height: 1,
+        tiles_x: 1,
+        tiles_y: 1,
+        scene_generation: 1,
+        pixels: Vec.filled<floki_gpu.VisPixel>(7, floki_gpu.VisPixel.empty()),
+        depth_rev_z: [1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32],
+        clusters_tested: 0,
+        clusters_frustum_culled: 0,
+        clusters_cone_culled: 0,
+        triangles_rasterized: 0,
+        covered_pixels: 0,
+    }
+    let hiz7 = HiZPyramid.build(row7)
+    assert !hiz7.is_occluded(0.30, 0.65, 0.0, 1.0, 0.5f32)
+
+    // Brute-force cross-check across ALL widths 2..=65: placing a single hole (depth 0.0) at every
+    // position k in 0..w and testing endpoint pairs spanning k must produce ZERO false culls.
+    for w in 2u32..=65u32 {
+        let wf = w.to_f64()
+        let base_depth = Vec.filled<f32>(w.to_u64(), 1.0f32)
+        // Test hole at every odd/trailing and interior position (stride 1 for small widths, 3 for wider).
+        let step_k: u32 = if w <= 19 { 1 } else { 3 }
+        let k: u32 = 0
+        while k < w {
+            base_depth[k.to_u64()] = 0.0f32
+            let surf = VisBufferSurface {
+                width: w,
+                height: 1,
+                tiles_x: visbuf_tiles_for_extent(w)?,
+                tiles_y: 1,
+                scene_generation: 1,
+                pixels: Vec.filled<floki_gpu.VisPixel>(w.to_u64(), floki_gpu.VisPixel.empty()),
+                depth_rev_z: base_depth.clone(),
+                clusters_tested: 0,
+                clusters_frustum_culled: 0,
+                clusters_cone_culled: 0,
+                triangles_rasterized: 0,
+                covered_pixels: 0,
+            }
+            let hiz = HiZPyramid.build(surf)
+            // Test boxes whose endpoints cover hole k via (lo + 0.49)/w .. (hi + 0.51)/w.
+            let lo_start = if k >= 4 { k - 4 } else { 0u32 }
+            let hi_end = std.num.min(w - 1, k + 4)
+            for lo in lo_start..=k {
+                for hi in k..=hi_end {
+                    let u0 = (lo.to_f64() + 0.49) / wf
+                    let u1 = (hi.to_f64() + 0.51) / wf
+                    assert !hiz.is_occluded(u0, u1, 0.0, 1.0, 0.5f32)
+                }
+            }
+            base_depth[k.to_u64()] = 1.0f32
+            k += step_k
+        }
+    }
+}
+
+test "VisBuf P0-02, P0-03, P1-04, and P2-04 enforce 2D dispatch bounds, capacity overflow clamping, tile axis limits, and genuine lane metrics" {
+    // P1-04: Reject width 524289 (65537 tiles > 65535 limit).
+    assert (try visbuf_tiles_for_extent(524289)).err() == .Some(.OutOfRange)
+    assert (try VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 1.0),
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0,
+        0.1,
+        524289,
+        1,
+    )).err() == .Some(.OutOfRange)
+
+    // P0-03 + P2-04: Capacity 1 with 2 occupied tiles emits at most 1 group, records overflow = 1, and measures masked lanes genuinely.
+    let mats: Vec<VisMaterial> = [VisMaterial { name: "m", bin: .OpenPbr, base_color: floki_math.vec3(1.0, 1.0, 1.0) }]
+    let px = floki_gpu.VisPixel.pack(0, 1, 0)?
+    let pixels = Vec.filled<floki_gpu.VisPixel>(16 * 8, floki_gpu.VisPixel.empty())
+    // Occupy 1 pixel in tile (0, 0) and 1 pixel in tile (1, 0).
+    pixels[0] = px
+    pixels[8] = px
+    let surf = VisBufferSurface {
+        width: 16,
+        height: 8,
+        tiles_x: 2,
+        tiles_y: 1,
+        scene_generation: 1,
+        pixels: move pixels,
+        depth_rev_z: Vec.filled<f32>(16 * 8, 0.5f32),
+        clusters_tested: 1,
+        clusters_frustum_culled: 0,
+        clusters_cone_culled: 0,
+        triangles_rasterized: 1,
+        covered_pixels: 2,
+    }
+    let cap1 = classify_material_bins_with_capacity(surf, mats.view_of(), .None, 1)?
+    assert cap1.bin_raw_counts[0] == 2
+    assert cap1.bin_overflow_counts[0] == 1
+    assert cap1.bin_tiles[0].len() == 1
+    assert cap1.indirect_args[0] == floki_gpu.IndirectDispatchArgs { x: 1, y: 1, z: 1 }
+    // P2-04: 1 stored tile with 1 active pixel -> 0 empty groups, 1 active lane, 63 masked lanes!
+    assert cap1.empty_groups == 0
+    assert cap1.active_lanes == 1
+    assert cap1.masked_lanes == 63
+
+    // Full capacity 2 stores both tiles -> 2 active lanes, 126 masked lanes!
+    let cap2 = classify_material_bins(surf, mats.view_of(), .None)?
+    assert cap2.bin_overflow_counts[0] == 0
+    assert cap2.bin_tiles[0].len() == 2
+    assert cap2.active_lanes == 2
+    assert cap2.masked_lanes == 126
+
+    // P0-02: Verify 2048x2048 (65536 tiles) emits 2D grid (65535, 2, 1) with genuine tail empty_groups = 65534.
+    let w2k: u32 = 2048
+    let h2k: u32 = 2048
+    let n2k = w2k.to_u64() * h2k.to_u64()
+    let px2k = Vec.filled<floki_gpu.VisPixel>(n2k, floki_gpu.VisPixel.empty())
+    // Mark 1 pixel in every single 8x8 tile (65536 occupied tiles) without allocating huge overhead.
+    for ty in 0u32..256u32 {
+        let row = (ty * 8).to_u64() * w2k.to_u64()
+        for tx in 0u32..256u32 {
+            px2k[row + (tx * 8).to_u64()] = px
+        }
+    }
+    let surf2k = VisBufferSurface {
+        width: w2k,
+        height: h2k,
+        tiles_x: 256,
+        tiles_y: 256,
+        scene_generation: 1,
+        pixels: move px2k,
+        depth_rev_z: [],
+        clusters_tested: 1,
+        clusters_frustum_culled: 0,
+        clusters_cone_culled: 0,
+        triangles_rasterized: 1,
+        covered_pixels: 65536,
+    }
+    let bins2k = classify_material_bins(surf2k, mats.view_of(), .None)?
+    assert bins2k.indirect_args[0].x == 65535 && bins2k.indirect_args[0].y == 2 && bins2k.indirect_args[0].z == 1
+    assert bins2k.bin_tiles[0].len() == 65536
+    assert bins2k.empty_groups == 65534
+    assert bins2k.active_lanes == 65536
+}
+
+test "VisBuf P1-05 atomic cluster add leaves scene unmutated when exceeding 4095 clusters" {
+    let scene = VisScene.new()
+    let m = scene.add_material(VisMaterial { name: "m", base_color: floki_math.vec3(0.5, 0.5, 0.5) })?
+    // Populate 4094 lightweight clusters directly.
+    let tri = vis_single_tri_mesh(
+        floki_assets.Vec3f.new(0.0, 0.0, -2.0),
+        floki_assets.Vec3f.new(1.0, 0.0, -2.0),
+        floki_assets.Vec3f.new(0.0, 1.0, -2.0),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+    )
+    let _ = scene.add_raw_mesh(tri, m)?
+    let proto_hdr = scene.clusters[0].header
+    let proto_pos = scene.clusters[0].positions.clone()
+    let proto_nrm = scene.clusters[0].normals.clone()
+    let proto_tris = scene.clusters[0].triangles.clone()
+    while scene.clusters.len() < 4094 {
+        let cid = (scene.clusters.len() + 1).to_u32()
+        scene.clusters.push(VisCluster {
+            cluster_id: cid,
+            material_slot: m,
+            header: proto_hdr,
+            positions: proto_pos.clone(),
+            normals: proto_nrm.clone(),
+            triangles: proto_tris.clone(),
+        })
+    }
+    assert scene.clusters.len() == 4094
+    let gen_before = scene.generation
+
+    // Build a mesh producing >= 2 meshlets (> 124 triangles: 12x12 quad grid = 288 triangles -> >= 3 meshlets).
+    let multi_mesh = vis_quad_mesh(
+        floki_assets.Vec3f.new(-1.0, -1.0, -2.0),
+        floki_assets.Vec3f.new(1.0, -1.0, -2.0),
+        floki_assets.Vec3f.new(1.0, 1.0, -2.0),
+        floki_assets.Vec3f.new(-1.0, 1.0, -2.0),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+        12,
+        12,
+    )
+    assert (try scene.add_raw_mesh(multi_mesh, m)).err() == .Some(.OutOfRange)
+    // Zero partial cluster leakage and generation unchanged!
+    assert scene.clusters.len() == 4094
+    assert scene.generation == gen_before
+}
+
+test "VisBuf P1-06 OfflinePathTrace uses real BVH path tracing with zero raster ambient floor or 6% shadow leak" {
+    // Closed dark box interior with ZERO lights and ZERO emission: OfflinePathTrace MUST return exact black (0,0,0),
+    // whereas PhotorealOpenPbr applies its explicit art-directed ambient floor.
+    let scene = VisScene.new()
+    scene.sky_zenith = floki_math.vec3(0.0, 0.0, 0.0)
+    scene.sky_horizon = floki_math.vec3(0.0, 0.0, 0.0)
+    let m_white = scene.add_material(VisMaterial {
+        name: "white", bin: .OpenPbr, base_color: floki_math.vec3(1.0, 1.0, 1.0), roughness: 0.8,
+    })?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-3.0, -3.0, -2.0),
+        floki_assets.Vec3f.new(3.0, -3.0, -2.0),
+        floki_assets.Vec3f.new(3.0, 3.0, -2.0),
+        floki_assets.Vec3f.new(-3.0, 3.0, -2.0),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+        2,
+        2,
+    ), m_white)?
+    // Place an opaque wall behind the point light blocker test too: first test zero lights.
+    let cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 1.0),
+        floki_math.vec3(0.0, 0.0, -2.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0,
+        0.1,
+        16,
+        16,
+    )?
+    let surf = rasterize_visibility_buffer(scene, cam, false)?
+    let out_raster = resolve_visbuf_style(scene, surf, cam, .PhotorealOpenPbr, .None, .None)?
+    let out_pt = resolve_visbuf_style(scene, surf, cam, .OfflinePathTrace, .None, .None)?
+    assert out_raster.mean_luma > 0.02
+    assert out_pt.mean_luma < 1e-9
+
+    // Now add a point light strictly behind an opaque occluder wall between light and surface:
+    // OfflinePathTrace MUST keep shadowed surface completely dark (0.0, no 6% shadow leak!).
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-4.0, -4.0, -1.0),
+        floki_assets.Vec3f.new(4.0, -4.0, -1.0),
+        floki_assets.Vec3f.new(4.0, 4.0, -1.0),
+        floki_assets.Vec3f.new(-4.0, 4.0, -1.0),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+        2,
+        2,
+    ), m_white)?
+    // Light is behind the z=-1 wall at z=-1.5; camera sees the front of z=-1 wall from z=+1.
+    scene.lights.push(VisLight {
+        position: floki_math.vec3(0.0, 0.0, -1.5),
+        direction: floki_math.vec3(0.0, 0.0, 1.0),
+        color: floki_math.vec3(1.0, 1.0, 1.0),
+        intensity: 20.0,
+        is_directional: false,
+        casts_shadow: true,
+    })
+    let surf2 = rasterize_visibility_buffer(scene, cam, false)?
+    let out_pt_blocked = resolve_visbuf_style(scene, surf2, cam, .OfflinePathTrace, .None, .None)?
+    assert out_pt_blocked.mean_luma < 1e-9
+}
+
+test "VisBuf P1-13 rejects stale scene generation and out-of-range pixel triangle IDs cleanly without trapping" {
+    let scene = VisScene.new()
+    let m = scene.add_material(VisMaterial { name: "m", base_color: floki_math.vec3(0.5, 0.5, 0.5) })?
+    let _ = scene.add_raw_mesh(vis_single_tri_mesh(
+        floki_assets.Vec3f.new(-1.0, -1.0, -2.0),
+        floki_assets.Vec3f.new(1.0, -1.0, -2.0),
+        floki_assets.Vec3f.new(0.0, 1.0, -2.0),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+    ), m)?
+    let cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 0.0, -2.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0,
+        0.1,
+        1,
+        1,
+    )?
+
+    // Exact Astra P1-13 counterexample: 1x1 surface packing (material 0, instance 1, triangle 1) on 1-triangle cluster.
+    let bad_surf = VisBufferSurface {
+        width: 1,
+        height: 1,
+        tiles_x: 1,
+        tiles_y: 1,
+        scene_generation: scene.generation,
+        pixels: [floki_gpu.VisPixel.pack(0, 1, 1)?],
+        depth_rev_z: [0.05f32],
+        clusters_tested: 1,
+        clusters_frustum_culled: 0,
+        clusters_cone_culled: 0,
+        triangles_rasterized: 1,
+        covered_pixels: 1,
+    }
+    assert (try resolve_visbuf_style(scene, bad_surf, cam, .PhotorealOpenPbr, .None, .None)).err() ==
+        .Some(.Invalid { field: "visbuf.pixel.triangle_id" })
+
+    // Mutating scene after rasterization invalidates surface via scene_generation mismatch.
+    let good_surf = rasterize_visibility_buffer(scene, cam, false)?
+    let _ = scene.add_material(VisMaterial { name: "m2", base_color: floki_math.vec3(0.2, 0.2, 0.2) })?
+    assert (try resolve_visbuf_style(scene, good_surf, cam, .PhotorealOpenPbr, .None, .None)).err() ==
+        .Some(.Invalid { field: "visbuf.scene_generation" })
+}
+
+test "VisBuf P1-14 reconstructs distant finite Reversed-Z depths (z=2000m at near=0.001m) and treats 0.0 as empty sentinel" {
+    let cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 0.0, -1.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0,
+        0.001,
+        16,
+        16,
+    )?
+    let rev_z_2000: f32 = (0.001f64 / 2000.0).to_f32() // 5e-7
+    let .Some(wp) = cam.try_reconstruct_world(8, 8, rev_z_2000) else { fail floki_core.FlokiError.OutOfRange }
+    let .Some(vp) = cam.try_reconstruct_view(8, 8, rev_z_2000) else { fail floki_core.FlokiError.OutOfRange }
+    let .Some(lin_d) = vis_try_linearize_rev_z(0.001, rev_z_2000.to_f64()) else { fail floki_core.FlokiError.OutOfRange }
+    assert std.f64.abs(-wp.z - 2000.0) < 1e-3
+    assert std.f64.abs(-vp.z - 2000.0) < 1e-3
+    assert std.f64.abs(lin_d - 2000.0) < 1e-3
+
+    // Exact 0.0 empty sentinel returns None.
+    assert cam.try_reconstruct_world(8, 8, 0.0f32).is_none()
+    assert cam.try_reconstruct_view(8, 8, 0.0f32).is_none()
+    assert vis_try_linearize_rev_z(0.001, 0.0).is_none()
+}
+
+test "VisBuf P1-15 top-left fill convention makes shared diagonal ownership independent of submission order" {
+    // Camera looking down -Z at a screen-aligned square on z = -1.0 spanning NDC [-1, +1] across a 2x2 viewport.
+    let fov = 2.0 * std.f64.atan(1.0) // tan(fov/2) == 1.0, so at z = -1, x/y in [-1, +1] maps exactly to [0, 2] px!
+    let cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 0.0, -1.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        fov,
+        0.1,
+        2,
+        2,
+    )?
+    // Diagonal from bottom-left (-1,-1,-1) to top-right (1,1,-1) passes directly through pixel centers (0.5, 1.5) and (1.5, 0.5)!
+    let n = floki_assets.Vec3f.new(0.0, 0.0, 1.0)
+    let tri_a = vis_single_tri_mesh(
+        floki_assets.Vec3f.new(-1.0, 1.0, -1.0),
+        floki_assets.Vec3f.new(-1.0, -1.0, -1.0),
+        floki_assets.Vec3f.new(1.0, 1.0, -1.0),
+        n,
+    )
+    let tri_b = vis_single_tri_mesh(
+        floki_assets.Vec3f.new(1.0, 1.0, -1.0),
+        floki_assets.Vec3f.new(-1.0, -1.0, -1.0),
+        floki_assets.Vec3f.new(1.0, -1.0, -1.0),
+        n,
+    )
+
+    // Order 1: tri_a (mat 0) then tri_b (mat 1).
+    let s1 = VisScene.new()
+    let m0_a = s1.add_material(VisMaterial { name: "mat0", base_color: floki_math.vec3(1.0, 0.0, 0.0) })?
+    let m1_a = s1.add_material(VisMaterial { name: "mat1", base_color: floki_math.vec3(0.0, 1.0, 0.0) })?
+    let _ = s1.add_raw_mesh(tri_a, m0_a)?
+    let _ = s1.add_raw_mesh(tri_b, m1_a)?
+    let r1 = rasterize_visibility_buffer(s1, cam, false)?
+
+    // Order 2: tri_b (mat 1) then tri_a (mat 0), reversed draw order!
+    let s2 = VisScene.new()
+    let m0_b = s2.add_material(VisMaterial { name: "mat0", base_color: floki_math.vec3(1.0, 0.0, 0.0) })?
+    let m1_b = s2.add_material(VisMaterial { name: "mat1", base_color: floki_math.vec3(0.0, 1.0, 0.0) })?
+    let _ = s2.add_raw_mesh(tri_b, m1_b)?
+    let _ = s2.add_raw_mesh(tri_a, m0_b)?
+    let r2 = rasterize_visibility_buffer(s2, cam, false)?
+
+    assert r1.covered_pixels == 4 && r2.covered_pixels == 4
+    for i in 0u64..4u64 {
+        assert !r1.pixels[i].is_empty() && !r2.pixels[i].is_empty()
+        assert r1.pixels[i].material_slot() == r2.pixels[i].material_slot()
+    }
 }
 
 test "BlasRefitPlanner zero-copy VRAM refit handoff bridges to VisBufBlasHandoff with zero host readback" {
@@ -110,9 +491,9 @@ test "Unified 32-bit Visibility Buffer renders horror bedroom across Photoreal O
     let (w, h): (u32, u32) = if proof_dir.is_some() { (640, 360) } else { (160, 90) }
     let (scene, cam) = build_horror_bedroom_vis_scene(w, h)?
 
-    // Compile the unified FrameGraph for this resolution and verify >= 40% VRAM aliasing savings.
+    // Compile the unified FrameGraph (including SurfaceGBuffer and bin counters) and verify honest transient VRAM savings.
     let fg = build_visbuf_lookdev_framegraph(w, h)?.compile()?
-    assert fg.vram_savings_ratio >= 0.40
+    assert fg.vram_savings_ratio >= 0.25
 
     // Single shared Visibility Buffer rasterization + Hi-Z pyramid.
     let surface = rasterize_visibility_buffer(scene, cam, false)?
@@ -144,15 +525,16 @@ test "Unified 32-bit Visibility Buffer renders horror bedroom across Photoreal O
         page_resolution: if proof_dir.is_some() { 128 } else { 64 },
     }
     let vsm = VirtualShadowMap.new(vsm_cfg, scene.lights[0].direction, cam.target)?
-    let step_px: u32 = if proof_dir.is_some() { 4 } else { 4 }
+    let step_px: u32 = 4
     let py: u32 = 0
     while py < h {
         let px: u32 = 0
         while px < w {
             let idx = py.to_u64() * w.to_u64() + px.to_u64()
             if !surface.pixels[idx].is_empty() {
-                let wp = cam.reconstruct_world(px, py, surface.depth_rev_z[idx])
-                let _ = vsm.mark_visible_point(wp)
+                if cam.try_reconstruct_world(px, py, surface.depth_rev_z[idx]) is .Some(wp) {
+                    let _ = vsm.mark_visible_point(wp)
+                }
             }
             px += step_px
         }

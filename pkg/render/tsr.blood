@@ -2,13 +2,15 @@
 ///
 /// Features:
 /// - Deterministic Halton 2D sub-pixel camera jitter (`floki_math.halton2d`)
-///   and reversed-Z projection jitter matrix offset.
-/// - Per-pixel motion-vector generation from Reversed-Z depth and previous-frame
-///   view-projection matrix (`prev_view_proj * inv_curr_view_proj`).
+///   and reversed-Z projection jitter matrix offset aligned with reconstruction.
+/// - Per-pixel `TsrMotionSample` generation carrying unjittered display-grid motion
+///   vectors `(prev_uv - curr_uv)`, `predicted_prev_depth_rev_z`, and reprojection
+///   validity (`prev_clip_w > 0`) from exact `0.0`-sentinel Reversed-Z depth.
 /// - Reversible YCoCg color space transform and `3x3` neighborhood mean/variance
 ///   AABB clamping (Salvi variance clipping) preventing temporal ghosting.
-/// - Depth and velocity disocclusion detection with immediate history reset.
-/// - Sub-pixel jitter-aware upscaling accumulation and bounded RCAS-style
+/// - Unified closest-depth dilation of motion, validity, and predicted previous
+///   depth with immediate history reset on invalid w, depth mismatch, or velocity jump.
+/// - Exact zero-history bypass (`history_weight == 0.0`) and bounded RCAS-style
 ///   contrast-adaptive sharpening resolve.
 namespace floki_render
 
@@ -61,6 +63,8 @@ pub fn tsr_jitter_offset(frame_index: u64, phase_count: u64) -> floki_math.Vec2 
 
 /// Apply sub-pixel camera jitter `(jx, jy)` (render pixels) to a right-handed
 /// perspective projection matrix (supporting both standard and Reversed-Z).
+/// A static world point shifts by `(+jx, +jy)` render pixels on screen, so render
+/// pixel `(rx, ry)` samples unjittered coordinate `(rx + 0.5 - jx, ry + 0.5 - jy)`.
 pub fn tsr_jitter_projection(
     proj: floki_math.Mat4,
     jitter_px: floki_math.Vec2,
@@ -80,6 +84,91 @@ pub fn tsr_jitter_projection(
     }
 }
 
+/// Per-pixel reprojection motion sample carrying unjittered display-grid UV delta,
+/// predicted previous-frame Reversed-Z depth, and reprojection validity (`prev_clip_w > 0`).
+@derive(Copy, Eq, std.Json)
+pub struct TsrMotionSample {
+    pub motion_uv: floki_math.Vec2
+    pub predicted_prev_depth_rev_z: f64
+    pub valid: bool
+}
+
+/// Compute per-pixel `TsrMotionSample` records from a Reversed-Z depth buffer
+/// (exact `0.0` empty sentinel), current inverse view-projection matrix,
+/// previous view-projection matrix, and both frames' sub-pixel jitter offsets
+/// (removing jitter phase delta from display-grid motion vectors).
+pub fn tsr_compute_motion_samples(
+    depth_rev_z: [f32],
+    width: u32,
+    height: u32,
+    inv_curr_view_proj: floki_math.Mat4,
+    prev_view_proj: floki_math.Mat4,
+    curr_jitter_px: floki_math.Vec2,
+    prev_jitter_px: floki_math.Vec2,
+) -> Vec<TsrMotionSample> fails { floki_core.FlokiError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || depth_rev_z.len() != w * h {
+        fail .Invalid { field: "tsr.motion.shape" }
+    }
+    let out = Vec.with_capacity<TsrMotionSample>(w * h)
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let zero_v2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
+
+    for y in 0u64..h {
+        let curr_v_jit = (y.to_f64() + 0.5) / hf
+        let curr_v_unjit = curr_v_jit - curr_jitter_px.y / hf
+        let ndc_y = 1.0 - 2.0 * curr_v_jit
+        for x in 0u64..w {
+            let curr_u_jit = (x.to_f64() + 0.5) / wf
+            let curr_u_unjit = curr_u_jit - curr_jitter_px.x / wf
+            let ndc_x = 2.0 * curr_u_jit - 1.0
+
+            // Exact 0.0 empty Reversed-Z sentinel; reconstruct all finite positive depths in f64.
+            let rz = depth_rev_z[y * w + x].to_f64()
+            if !(rz > 0.0) || !std.f64.is_finite(rz) {
+                out.push(TsrMotionSample { motion_uv: zero_v2, predicted_prev_depth_rev_z: 0.0, valid: false })
+                continue
+            }
+
+            let clip_curr = floki_math.Vec4 { x: ndc_x, y: ndc_y, z: rz, w: 1.0 }
+            let world_h = inv_curr_view_proj.transform(clip_curr)
+            if !std.f64.is_finite(world_h.w) || world_h.w == 0.0 {
+                out.push(TsrMotionSample { motion_uv: zero_v2, predicted_prev_depth_rev_z: 0.0, valid: false })
+                continue
+            }
+            let world_p = floki_math.vec3(world_h.x / world_h.w, world_h.y / world_h.w, world_h.z / world_h.w)
+            if !world_p.is_finite() {
+                out.push(TsrMotionSample { motion_uv: zero_v2, predicted_prev_depth_rev_z: 0.0, valid: false })
+                continue
+            }
+
+            let prev_clip = prev_view_proj.transform(floki_math.Vec4 { x: world_p.x, y: world_p.y, z: world_p.z, w: 1.0 })
+            if !(prev_clip.w > 0.0) || !std.f64.is_finite(prev_clip.x) || !std.f64.is_finite(prev_clip.y) ||
+                !std.f64.is_finite(prev_clip.z) || !std.f64.is_finite(prev_clip.w) {
+                out.push(TsrMotionSample { motion_uv: zero_v2, predicted_prev_depth_rev_z: 0.0, valid: false })
+                continue
+            }
+            let prev_u_jit = 0.5 + 0.5 * prev_clip.x / prev_clip.w
+            let prev_v_jit = 0.5 - 0.5 * prev_clip.y / prev_clip.w
+            let prev_u_unjit = prev_u_jit - prev_jitter_px.x / wf
+            let prev_v_unjit = prev_v_jit - prev_jitter_px.y / hf
+            let pred_rz = prev_clip.z / prev_clip.w
+            if !std.f64.is_finite(pred_rz) || !(pred_rz > 0.0) {
+                out.push(TsrMotionSample { motion_uv: zero_v2, predicted_prev_depth_rev_z: 0.0, valid: false })
+                continue
+            }
+            out.push(TsrMotionSample {
+                motion_uv: floki_math.Vec2 { x: prev_u_unjit - curr_u_unjit, y: prev_v_unjit - curr_v_unjit },
+                predicted_prev_depth_rev_z: pred_rz,
+                valid: true,
+            })
+        }
+    }
+    out
+}
+
 /// Compute screen-space motion vectors `(prev_uv - curr_uv)` from a Reversed-Z
 /// depth buffer, current inverse view-projection matrix, and previous view-projection matrix.
 pub fn tsr_compute_motion_vectors(
@@ -89,41 +178,13 @@ pub fn tsr_compute_motion_vectors(
     inv_curr_view_proj: floki_math.Mat4,
     prev_view_proj: floki_math.Mat4,
 ) -> Vec<floki_math.Vec2> fails { floki_core.FlokiError } {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    if w == 0 || h == 0 || depth_rev_z.len() != w * h {
-        fail .Invalid { field: "tsr.motion.shape" }
-    }
-    let out = Vec.with_capacity<floki_math.Vec2>(w * h)
-    let wf = width.to_f64()
-    let hf = height.to_f64()
-    for y in 0u64..h {
-        let curr_v = (y.to_f64() + 0.5) / hf
-        let ndc_y = 1.0 - 2.0 * curr_v
-        for x in 0u64..w {
-            let curr_u = (x.to_f64() + 0.5) / wf
-            let ndc_x = 2.0 * curr_u - 1.0
-            let rz = depth_rev_z[y * w + x].to_f64()
-            if rz <= 1e-6 {
-                out.push(floki_math.Vec2 { x: 0.0, y: 0.0 })
-                continue
-            }
-            let clip_curr = floki_math.Vec4 { x: ndc_x, y: ndc_y, z: rz, w: 1.0 }
-            let world_h = inv_curr_view_proj.transform(clip_curr)
-            if std.f64.abs(world_h.w) < 1e-12 {
-                out.push(floki_math.Vec2 { x: 0.0, y: 0.0 })
-                continue
-            }
-            let world_p = floki_math.vec3(world_h.x / world_h.w, world_h.y / world_h.w, world_h.z / world_h.w)
-            match floki_math.project_point(prev_view_proj, world_p) {
-                .Some(prev_ndc) => {
-                    out.push(floki_math.Vec2 { x: prev_ndc.x - curr_u, y: prev_ndc.y - curr_v })
-                },
-                .None => {
-                    out.push(floki_math.Vec2 { x: 0.0, y: 0.0 })
-                },
-            }
-        }
+    let zero = floki_math.Vec2 { x: 0.0, y: 0.0 }
+    let samples = tsr_compute_motion_samples(
+        depth_rev_z, width, height, inv_curr_view_proj, prev_view_proj, zero, zero,
+    )?
+    let out = Vec.with_capacity<floki_math.Vec2>(samples.len())
+    for s in samples {
+        out.push(s.motion_uv)
     }
     out
 }
@@ -187,7 +248,7 @@ priv fn tsr_sample_nearest_vec2(buf: [floki_math.Vec2], w: u64, h: u64, u: f64, 
     buf[iy * w + ix]
 }
 
-/// Output frame and telemetry produced by one `TsrState.resolve` step.
+/// Output frame and telemetry produced by one `TsrState.resolve` / `resolve_with_samples` step.
 pub struct TsrResolveResult {
     pub display_width: u32
     pub display_height: u32
@@ -204,6 +265,7 @@ pub struct TsrState {
     pub history_color: Vec<floki_math.Vec3>
     pub prev_depth_rev_z: Vec<f32>
     pub prev_motion: Vec<floki_math.Vec2>
+    pub prev_jitter_px: floki_math.Vec2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
 }
 
 pub fn TsrState.new(config: TsrConfig) -> TsrState fails { floki_core.FlokiError } {
@@ -217,6 +279,7 @@ pub fn TsrState.new(config: TsrConfig) -> TsrState fails { floki_core.FlokiError
         history_color: Vec.filled<floki_math.Vec3>(disp_count, floki_math.vec3(0.0, 0.0, 0.0)),
         prev_depth_rev_z: Vec.filled<f32>(ren_count, 0.0f32),
         prev_motion: Vec.filled<floki_math.Vec2>(ren_count, floki_math.Vec2 { x: 0.0, y: 0.0 }),
+        prev_jitter_px: floki_math.Vec2 { x: 0.0, y: 0.0 },
     }
 }
 
@@ -226,13 +289,14 @@ pub fn TsrState.reset(mut state: TsrState) {
 }
 
 /// Resolve one jittered render-resolution frame into display resolution using
-/// motion-vector history reprojection, `3x3` YCoCg variance AABB clamping,
-/// depth/velocity disocclusion history reset, and bounded contrast-adaptive sharpening.
-pub fn TsrState.resolve(
+/// validated `TsrMotionSample` reprojection (unified closest-depth dilation of
+/// motion, validity, and predicted previous depth), previous-jittered depth lookup,
+/// `3x3` YCoCg variance AABB clamping, exact zero-history bypass, and bounded sharpening.
+pub fn TsrState.resolve_with_samples(
     mut state: TsrState,
     current_color: [floki_math.Vec3],
     current_depth_rev_z: [f32],
-    motion_vectors: [floki_math.Vec2],
+    motion_samples: [TsrMotionSample],
     jitter_px: floki_math.Vec2,
 ) -> TsrResolveResult fails { floki_core.FlokiError } {
     let rw = state.config.render_width.to_u64()
@@ -240,7 +304,7 @@ pub fn TsrState.resolve(
     let dw = state.config.display_width.to_u64()
     let dh = state.config.display_height.to_u64()
     let ren_len = rw * rh
-    if current_color.len() != ren_len || current_depth_rev_z.len() != ren_len || motion_vectors.len() != ren_len {
+    if current_color.len() != ren_len || current_depth_rev_z.len() != ren_len || motion_samples.len() != ren_len {
         fail .Invalid { field: "tsr.resolve.shape" }
     }
 
@@ -254,18 +318,21 @@ pub fn TsrState.resolve(
     let scale_x = dw.to_f64() / rw.to_f64()
     let scale_y = dh.to_f64() / rh.to_f64()
     let upscaling = scale_x > 1.01 || scale_y > 1.01
+    let rwf = rw.to_f64()
+    let rhf = rh.to_f64()
 
     for oy in 0u64..dh {
         let out_v = (oy.to_f64() + 0.5) / dh.to_f64()
-        let ry_f = out_v * rh.to_f64()
+        let ry_f = out_v * rhf
         for ox in 0u64..dw {
             let out_u = (ox.to_f64() + 0.5) / dw.to_f64()
-            let rx_f = out_u * rw.to_f64()
+            let rx_f = out_u * rwf
 
-            // Jitter-compensated continuous coordinate in render-pixel index space:
-            // render pixel (rx, ry) sampled the scene at (rx + 0.5 + jx, ry + 0.5 + jy).
-            let src_x_f = rx_f - 0.5 - jitter_px.x
-            let src_y_f = ry_f - 0.5 - jitter_px.y
+            // Aligned with `tsr_jitter_projection`: static world point shifts by (+jx, +jy),
+            // so render pixel (nx, ny) sampled unjittered coordinate (nx + 0.5 - jx, ny + 0.5 - jy).
+            // Therefore unjittered display coordinate (rx_f, ry_f) maps to render index (rx_f - 0.5 + jx, ry_f - 0.5 + jy).
+            let src_x_f = rx_f - 0.5 + jitter_px.x
+            let src_y_f = ry_f - 0.5 + jitter_px.y
             let rx_c = std.num.clamp(std.f64.round(src_x_f).to_i64(), 0i64, (rw - 1).to_i64())
             let ry_c = std.num.clamp(std.f64.round(src_y_f).to_i64(), 0i64, (rh - 1).to_i64())
 
@@ -302,6 +369,13 @@ pub fn TsrState.resolve(
                 current_color[ry_c.to_u64() * rw + rx_c.to_u64()]
             }
 
+            // Explicit zero-history bypass: when history_weight == 0.0, history MUST NOT contribute.
+            if !state.history_valid || base_hist_w <= 0.0 {
+                accum.push(cur_rgb)
+                if !state.history_valid { disoccluded += 1 }
+                continue
+            }
+
             let mean = m1.scale(1.0 / 9.0)
             let var_x = std.f64.max(0.0, m2.x / 9.0 - mean.x * mean.x)
             let var_y = std.f64.max(0.0, m2.y / 9.0 - mean.y * mean.y)
@@ -310,16 +384,9 @@ pub fn TsrState.resolve(
             let aabb_min = mean.sub(sigma.scale(gamma))
             let aabb_max = mean.add(sigma.scale(gamma))
 
-            if !state.history_valid {
-                accum.push(cur_rgb)
-                disoccluded += 1
-                continue
-            }
-
-            // Pick dilated closest-depth motion vector in 3x3 render neighborhood (prevents moving silhouette halo).
+            // Dilate motion, validity, and predicted previous depth from the EXACT SAME closest-depth pixel.
             let best_rz: f64 = -1.0
-            let mv = floki_math.Vec2 { x: 0.0, y: 0.0 }
-            let cur_rz: f64 = current_depth_rev_z[ry_c.to_u64() * rw + rx_c.to_u64()].to_f64()
+            let dilated = motion_samples[ry_c.to_u64() * rw + rx_c.to_u64()]
             for ky in -1i64..=1i64 {
                 let ny = std.num.clamp(ry_c + ky, 0i64, (rh - 1).to_i64()).to_u64()
                 for kx in -1i64..=1i64 {
@@ -327,11 +394,18 @@ pub fn TsrState.resolve(
                     let z_n = current_depth_rev_z[ny * rw + nx].to_f64()
                     if z_n > best_rz {
                         best_rz = z_n
-                        mv = motion_vectors[ny * rw + nx]
+                        dilated = motion_samples[ny * rw + nx]
                     }
                 }
             }
 
+            if !dilated.valid {
+                accum.push(cur_rgb)
+                disoccluded += 1
+                continue
+            }
+
+            let mv = dilated.motion_uv
             let prev_u = out_u + mv.x
             let prev_v = out_v + mv.y
             if prev_u < 0.0 || prev_u >= 1.0 || prev_v < 0.0 || prev_v >= 1.0 {
@@ -340,14 +414,22 @@ pub fn TsrState.resolve(
                 continue
             }
 
-            // Depth & velocity disocclusion check -> immediate history reset when geometry changed.
-            let prev_rz = tsr_sample_nearest_f32(state.prev_depth_rev_z.view_of(), rw, rh, prev_u, prev_v)
-            let depth_scale = std.f64.max(std.f64.max(cur_rz, prev_rz), 1e-4)
-            let depth_diff = std.f64.abs(cur_rz - prev_rz) / depth_scale
-            let prev_mv = tsr_sample_nearest_vec2(state.prev_motion.view_of(), rw, rh, prev_u, prev_v)
+            // Sample previous raw depth & motion at the previous JITTERED UV coordinate.
+            let prev_depth_u = prev_u + state.prev_jitter_px.x / rwf
+            let prev_depth_v = prev_v + state.prev_jitter_px.y / rhf
+            let prev_rz = tsr_sample_nearest_f32(state.prev_depth_rev_z.view_of(), rw, rh, prev_depth_u, prev_depth_v)
+            let pred_rz = dilated.predicted_prev_depth_rev_z
+            let depth_ok = if pred_rz > 0.0 && prev_rz > 0.0 {
+                let depth_scale = std.f64.max(pred_rz, prev_rz)
+                (std.f64.abs(pred_rz - prev_rz) / depth_scale) <= depth_ratio_lim
+            } else {
+                pred_rz == 0.0 && prev_rz == 0.0
+            }
+
+            let prev_mv = tsr_sample_nearest_vec2(state.prev_motion.view_of(), rw, rh, prev_depth_u, prev_depth_v)
             let vel_diff = std.f64.hypot(mv.x - prev_mv.x, mv.y - prev_mv.y)
 
-            if depth_diff > depth_ratio_lim || vel_diff > vel_lim {
+            if !depth_ok || vel_diff > vel_lim {
                 accum.push(cur_rgb)
                 disoccluded += 1
                 continue
@@ -361,10 +443,11 @@ pub fn TsrState.resolve(
             }
             let clamped_hist = tsr_ycocg_to_rgb(clamped_ycc)
 
-            // When upscaling, weight current frame stronger when its jittered sample hits this exact output sub-pixel.
+            // Scale adaptive upscaling factor by configured `base_hist_w` (never clamping 0.0 upward).
             let hist_w = if upscaling {
                 let hit_conf = std.f64.exp(-6.0 * nearest_dist2)
-                std.f64.clamp(base_hist_w * (1.0 - 0.55 * hit_conf) + 0.35 * (1.0 - hit_conf), 0.30, 0.95)
+                let adaptive = std.f64.clamp(1.0 - 0.55 * hit_conf + 0.35 * (1.0 - hit_conf), 0.30, 1.05)
+                std.f64.clamp(base_hist_w * adaptive, 0.0, 0.95)
             } else {
                 base_hist_w
             }
@@ -372,12 +455,13 @@ pub fn TsrState.resolve(
         }
     }
 
-    // Store unsharpened temporal accumulation as next frame's stable history.
+    // Store unsharpened temporal accumulation and previous jitter phase as next frame's stable history.
     state.history_color = accum.clone()
     state.prev_depth_rev_z = Vec.with_capacity<f32>(ren_len)
     for d in current_depth_rev_z { state.prev_depth_rev_z.push(d) }
     state.prev_motion = Vec.with_capacity<floki_math.Vec2>(ren_len)
-    for m in motion_vectors { state.prev_motion.push(m) }
+    for m in motion_samples { state.prev_motion.push(m.motion_uv) }
+    state.prev_jitter_px = jitter_px
     state.history_valid = true
     state.frame_index += 1
 
@@ -428,4 +512,28 @@ pub fn TsrState.resolve(
         disoccluded_pixels: disoccluded,
         clamped_pixels: clamped_count,
     }
+}
+
+/// Convenience wrapper for resolve when callers pass raw UV motion vectors (assuming
+/// stationary depth prediction and valid reprojection). Prefer `resolve_with_samples`
+/// with `tsr_compute_motion_samples` for full moving-camera disocclusion accuracy.
+pub fn TsrState.resolve(
+    mut state: TsrState,
+    current_color: [floki_math.Vec3],
+    current_depth_rev_z: [f32],
+    motion_vectors: [floki_math.Vec2],
+    jitter_px: floki_math.Vec2,
+) -> TsrResolveResult fails { floki_core.FlokiError } {
+    if motion_vectors.len() != current_depth_rev_z.len() {
+        fail .Invalid { field: "tsr.resolve.shape" }
+    }
+    let samples = Vec.with_capacity<TsrMotionSample>(motion_vectors.len())
+    for i in 0u64..motion_vectors.len() {
+        samples.push(TsrMotionSample {
+            motion_uv: motion_vectors[i],
+            predicted_prev_depth_rev_z: current_depth_rev_z[i].to_f64(),
+            valid: true,
+        })
+    }
+    state.resolve_with_samples(current_color, current_depth_rev_z, samples.view_of(), jitter_px)?
 }

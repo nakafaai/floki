@@ -1,6 +1,7 @@
 /// Frostbite-inspired declarative FrameGraph DAG planner, dead-pass culler,
-/// exact resource transition barrier synthesizer, and interval-liveness
-/// transient VRAM heap aliaser in 100% Pure Blood (`caps: []`).
+/// exact resource transition/UAV/aliasing barrier synthesizer, cross-queue
+/// fence planner, and happens-before interval-liveness transient VRAM heap
+/// aliaser in 100% Pure Blood (`caps: []`).
 namespace floki_render
 
 pub const FRAMEGRAPH_DEFAULT_ALIGNMENT: u64 = 65536
@@ -84,22 +85,70 @@ pub struct ResourceDesc {
     pub alignment_bytes: u64 = FRAMEGRAPH_DEFAULT_ALIGNMENT
     pub lifetime: ResourceLifetime = .Transient
     pub initial_usage: ResourceUsage = .Undefined
+    pub clear_on_init: bool = false
 }
 
 priv fn fg_is_power_of_two(n: u64) -> bool {
     n != 0 && (n & (n - 1)) == 0
 }
 
-priv fn fg_align_up(value: u64, align: u64) -> u64 {
+priv fn fg_checked_add(a: u64, b: u64) -> u64 fails { floki_core.FlokiError } {
+    if a > std.u64.MAX - b {
+        fail .OutOfRange
+    }
+    a + b
+}
+
+priv fn fg_checked_mul(a: u64, b: u64) -> u64 fails { floki_core.FlokiError } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail .OutOfRange
+    }
+    a * b
+}
+
+priv fn fg_checked_align_up(value: u64, align: u64) -> u64 fails { floki_core.FlokiError } {
     if align <= 1 { return value }
     let rem = value % align
-    if rem == 0 { value } else { value + (align - rem) }
+    if rem == 0 { value } else { fg_checked_add(value, align - rem)? }
 }
 
 priv fn fg_mip_dim(base: u32, mip: u32) -> u64 {
     if mip >= 32 { return 1 }
     let shifted = base >> mip
     if shifted == 0 { 1 } else { shifted.to_u64() }
+}
+
+priv fn fg_resource_has_initial_data(desc: ResourceDesc) -> bool {
+    desc.lifetime == .ExternalImported || desc.clear_on_init
+}
+
+/// Checked raw byte footprint across all mip levels / slices (before heap alignment).
+pub fn ResourceDesc.checked_raw_byte_size(desc: ResourceDesc) -> u64 fails { floki_core.FlokiError } {
+    if desc.kind == .Buffer {
+        return desc.byte_size_override
+    }
+    let bpp = desc.format.bytes_per_texel()
+    let total: u64 = 0
+    for m in 0u32..desc.mip_levels {
+        let mw = fg_mip_dim(desc.width, m)
+        let mh = fg_mip_dim(desc.height, m)
+        let md = if desc.kind == .Texture3D {
+            fg_mip_dim(desc.depth_or_layers, m)
+        } else {
+            desc.depth_or_layers.to_u64()
+        }
+        let plane = fg_checked_mul(mw, mh)?
+        let vol = fg_checked_mul(plane, md)?
+        let mip_bytes = fg_checked_mul(vol, bpp)?
+        total = fg_checked_add(total, mip_bytes)?
+    }
+    total
+}
+
+/// Checked heap-aligned byte footprint for transient or persistent VRAM allocation.
+pub fn ResourceDesc.checked_aligned_byte_size(desc: ResourceDesc) -> u64 fails { floki_core.FlokiError } {
+    let raw = desc.checked_raw_byte_size()?
+    fg_checked_align_up(raw, desc.alignment_bytes)?
 }
 
 pub fn ResourceDesc.validate(desc: ResourceDesc) -> () fails { floki_core.FlokiError } {
@@ -113,6 +162,7 @@ pub fn ResourceDesc.validate(desc: ResourceDesc) -> () fails { floki_core.FlokiE
         if desc.byte_size_override == 0 {
             fail .Invalid { field: "framegraph.buffer.size" }
         }
+        let _ = desc.checked_aligned_byte_size()?
         return
     }
     if desc.width == 0 || desc.height == 0 || desc.depth_or_layers == 0 || desc.mip_levels == 0 || desc.mip_levels > 16 {
@@ -121,9 +171,24 @@ pub fn ResourceDesc.validate(desc: ResourceDesc) -> () fails { floki_core.FlokiE
     if desc.format == .StructuredBytes {
         fail .Invalid { field: "framegraph.texture.format" }
     }
+    let _ = desc.checked_aligned_byte_size()?
 }
 
-/// Compute exact raw byte footprint across all mip levels / slices (before heap alignment).
+priv fn fg_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn fg_sat_mul(a: u64, b: u64) -> u64 {
+    if a != 0 && b > std.u64.MAX / a { std.u64.MAX } else { a * b }
+}
+
+priv fn fg_sat_align_up(value: u64, align: u64) -> u64 {
+    if align <= 1 { return value }
+    let rem = value % align
+    if rem == 0 { value } else { fg_sat_add(value, align - rem) }
+}
+
+/// Compute exact raw byte footprint across all mip levels / slices (saturates on overflow).
 pub fn ResourceDesc.raw_byte_size(desc: ResourceDesc) -> u64 {
     if desc.kind == .Buffer {
         return desc.byte_size_override
@@ -138,14 +203,15 @@ pub fn ResourceDesc.raw_byte_size(desc: ResourceDesc) -> u64 {
         } else {
             desc.depth_or_layers.to_u64()
         }
-        total += mw * mh * md * bpp
+        let mip_bytes = fg_sat_mul(fg_sat_mul(fg_sat_mul(mw, mh), md), bpp)
+        total = fg_sat_add(total, mip_bytes)
     }
     total
 }
 
-/// Compute heap-aligned byte footprint for transient VRAM allocation.
+/// Compute heap-aligned byte footprint for VRAM allocation (saturates on overflow).
 pub fn ResourceDesc.aligned_byte_size(desc: ResourceDesc) -> u64 {
-    fg_align_up(desc.raw_byte_size(), desc.alignment_bytes)
+    fg_sat_align_up(desc.raw_byte_size(), desc.alignment_bytes)
 }
 
 /// Single resource access edge declared by a `PassNode`.
@@ -166,6 +232,8 @@ pub struct PassNode {
 }
 
 /// Synthesized GPU state transition or UAV execution/memory barrier.
+/// When `is_post_pass` is true, the barrier runs immediately after `to_pass`
+/// (for example transitioning a `TerminalOutput` from `RenderTarget` to `Present`).
 @derive(Copy, Eq, std.Json)
 pub struct ResourceBarrier {
     pub resource: u32
@@ -174,6 +242,29 @@ pub struct ResourceBarrier {
     pub from_pass: Option<u32>
     pub to_pass: u32
     pub is_uav_barrier: bool
+    pub is_post_pass: bool = false
+}
+
+/// Explicit D3D12/Vulkan/Metal placed-resource aliasing barrier emitted before
+/// `after_resource` reuses overlapping heap bytes previously owned by `before_resource`.
+@derive(Copy, Eq, std.Json)
+pub struct AliasingBarrier {
+    pub before_resource: u32
+    pub after_resource: u32
+    pub from_pass: u32
+    pub to_pass: u32
+    pub overlap_start: u64
+    pub overlap_end: u64
+}
+
+/// Cross-queue fence signal/wait edge establishing GPU happens-before between passes.
+@derive(Copy, Eq, std.Json)
+pub struct QueueSync {
+    pub signal_pass: u32
+    pub wait_pass: u32
+    pub signal_queue: QueueKind
+    pub wait_queue: QueueKind
+    pub fence_value: u64
 }
 
 /// Computed transient VRAM heap placement for one live transient resource.
@@ -189,7 +280,8 @@ pub struct TransientAllocation {
 }
 
 /// Compiled, topologically ordered, dead-pass-culled FrameGraph schedule with
-/// exact resource barriers and interval-aliased transient VRAM heap offsets.
+/// exact resource barriers, cross-queue fence syncs, aliasing barriers, and
+/// separate accounting for transient vs persistent/terminal allocations.
 @derive(Eq, std.Json)
 pub struct CompiledFrameGraph {
     pub execution_order: Vec<u32>
@@ -197,9 +289,14 @@ pub struct CompiledFrameGraph {
     pub pass_queues: Vec<QueueKind>
     pub culled_passes: Vec<str>
     pub barriers: Vec<ResourceBarrier>
+    pub aliasing_barriers: Vec<AliasingBarrier>
+    pub queue_syncs: Vec<QueueSync>
     pub transient_allocations: Vec<TransientAllocation>
     pub unaliased_transient_bytes: u64
     pub aliased_peak_bytes: u64
+    pub persistent_imported_bytes: u64
+    pub terminal_output_bytes: u64
+    pub total_committed_bytes: u64
     pub vram_savings_bytes: u64
     pub vram_savings_ratio: f64
 }
@@ -234,14 +331,14 @@ pub fn FrameGraph.add_resource(mut g: FrameGraph, desc: ResourceDesc) -> u32 fai
 
 priv fn fg_valid_read_usage(u: ResourceUsage) -> bool {
     match u {
-        .ShaderRead | .DepthRead | .CopySrc | .IndirectArg | .UnorderedAccess | .Present => true,
+        .ShaderRead | .DepthRead | .CopySrc | .IndirectArg | .UnorderedAccess => true,
         _ => false,
     }
 }
 
 priv fn fg_valid_write_usage(u: ResourceUsage) -> bool {
     match u {
-        .RenderTarget | .DepthWrite | .UnorderedAccess | .CopyDst | .Present => true,
+        .RenderTarget | .DepthWrite | .UnorderedAccess | .CopyDst => true,
         _ => false,
     }
 }
@@ -266,7 +363,7 @@ pub fn FrameGraph.add_pass(mut g: FrameGraph, pass: PassNode) -> u32 fails { flo
         if !fg_valid_write_usage(acc.usage) { fail .Invalid { field: "framegraph.pass.write_usage" } }
         if !seen_write.insert(acc.resource) { fail .Invalid { field: "framegraph.pass.duplicate_write" } }
         if seen_read.contains(acc.resource) {
-            // In-place read-modify-write requires matching state (e.g. UnorderedAccess or RenderTarget/DepthWrite).
+            // In-place read-modify-write requires matching state (e.g. UnorderedAccess).
             for r_acc in pass.reads {
                 if r_acc.resource == acc.resource && r_acc.usage != acc.usage {
                     fail .Invalid { field: "framegraph.pass.conflicting_rw_usage" }
@@ -280,42 +377,20 @@ pub fn FrameGraph.add_pass(mut g: FrameGraph, pass: PassNode) -> u32 fails { flo
     id
 }
 
-priv fn fg_add_edge(mut adj: Vec<Vec<u64>>, mut rev: Vec<Vec<u64>>, mut in_deg: Vec<u64>, u: u64, v: u64) {
+priv fn fg_add_edge(mut adj: Vec<Vec<u64>>, mut in_deg: Vec<u64>, u: u64, v: u64) {
     if u == v { return }
     if !adj[u].contains(v) {
         adj[u].push(v)
-        rev[v].push(u)
         in_deg[v] += 1
     }
 }
 
-priv fn fg_intervals_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
-    a_start <= b_end && b_start <= a_end
-}
-
-/// Compile `FrameGraph`: build RAW/WAR/WAW dependency edges, run deterministic
-/// Kahn topological sort (rejecting cycles), perform backward reachability
-/// dead-pass culling from terminal outputs and side-effect passes, synthesize
-/// exact transition and UAV barriers, and pack live transient resources into
-/// shared aligned VRAM heap offsets via first-fit interval coloring.
-pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_core.FlokiError } {
+priv fn fg_build_ordering_graph(
+    g: FrameGraph,
+    include_pass: [bool],
+) -> (Vec<Vec<u64>>, Vec<u64>) {
     let n = g.passes.len()
     let rcount = g.resources.len()
-    if n == 0 {
-        return CompiledFrameGraph {
-            execution_order: [],
-            pass_names: [],
-            pass_queues: [],
-            culled_passes: [],
-            barriers: [],
-            transient_allocations: [],
-            unaliased_transient_bytes: 0,
-            aliased_peak_bytes: 0,
-            vram_savings_bytes: 0,
-            vram_savings_ratio: 0.0,
-        }
-    }
-
     let writers_of = Vec.with_capacity<Vec<u64>>(rcount)
     let readers_of = Vec.with_capacity<Vec<u64>>(rcount)
     for _ in 0u64..rcount {
@@ -323,6 +398,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
         readers_of.push([])
     }
     for pi in 0u64..n {
+        if !include_pass[pi] { continue }
         for acc in g.passes[pi].writes {
             writers_of[acc.resource.to_u64()].push(pi)
         }
@@ -332,10 +408,8 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
     }
 
     let adj = Vec.with_capacity<Vec<u64>>(n)
-    let rev = Vec.with_capacity<Vec<u64>>(n)
     for _ in 0u64..n {
         adj.push([])
-        rev.push([])
     }
     let in_deg = Vec.filled<u64>(n, 0)
 
@@ -343,56 +417,68 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
         let ws = writers_of[ri].view_of()
         let rs = readers_of[ri].view_of()
         if ws.len() == 0 { continue }
+        let has_init = fg_resource_has_initial_data(g.resources[ri])
 
         // WAW ordering among sequential writers of the same resource.
         for wi in 1u64..ws.len() {
-            fg_add_edge(mut adj, mut rev, mut in_deg, ws[wi - 1], ws[wi])
+            fg_add_edge(mut adj, mut in_deg, ws[wi - 1], ws[wi])
         }
 
-        if ws.len() == 1 {
-            // Single-writer SSA resource: writer strictly precedes every reader regardless of declaration order.
-            let w = ws[0]
-            for r in rs {
-                if r != w {
-                    fg_add_edge(mut adj, mut rev, mut in_deg, w, r)
+        // Bind each reader to its reaching version producer and add WAR edge to the next writer.
+        for r in rs {
+            let prev_slot: Option<u64> = .None
+            for wi in 0u64..ws.len() {
+                if ws[wi] < r {
+                    prev_slot = .Some(wi)
+                } else {
+                    break
                 }
             }
-        } else {
-            // Multi-writer resource: bind each reader to the latest prior writer (or first writer if declared earlier)
-            // and add WAR edges to the next writer so reads observe the intended version.
-            for r in rs {
-                let prev_slot: Option<u64> = .None
-                for wi in 0u64..ws.len() {
-                    if ws[wi] < r {
-                        prev_slot = .Some(wi)
-                    } else {
-                        break
+            match prev_slot {
+                .Some(wi) => {
+                    fg_add_edge(mut adj, mut in_deg, ws[wi], r)
+                    if wi + 1 < ws.len() && ws[wi + 1] != r {
+                        fg_add_edge(mut adj, mut in_deg, r, ws[wi + 1])
                     }
-                }
-                match prev_slot {
-                    .Some(wi) => {
-                        fg_add_edge(mut adj, mut rev, mut in_deg, ws[wi], r)
-                        if wi + 1 < ws.len() && ws[wi + 1] != r {
-                            fg_add_edge(mut adj, mut rev, mut in_deg, r, ws[wi + 1])
-                        }
-                    },
-                    .None => {
+                },
+                .None => {
+                    if has_init {
+                        // Reader consumes imported or cleared initial version before writer 0 overwrites it.
                         if ws[0] != r {
-                            fg_add_edge(mut adj, mut rev, mut in_deg, ws[0], r)
+                            fg_add_edge(mut adj, mut in_deg, r, ws[0])
                         }
-                    },
-                }
+                    } else if ws[0] != r {
+                        // Forward read declared before writer 0: bind to writer 0 AND order before writer 1 (WAR).
+                        fg_add_edge(mut adj, mut in_deg, ws[0], r)
+                        if ws.len() > 1 && ws[1] != r {
+                            fg_add_edge(mut adj, mut in_deg, r, ws[1])
+                        }
+                    }
+                },
             }
         }
     }
+    (adj, in_deg)
+}
 
-    // Deterministic Kahn topological sort picking the smallest ready pass index.
-    let topo = Vec.with_capacity<u64>(n)
+priv fn fg_kahn_sort(
+    n: u64,
+    include_pass: [bool],
+    adj: [Vec<u64>],
+    in_deg_init: [u64],
+) -> Vec<u64> fails { floki_core.FlokiError } {
+    let in_deg = Vec.with_capacity<u64>(n)
+    let active_count: u64 = 0
+    for pi in 0u64..n {
+        in_deg.push(in_deg_init[pi])
+        if include_pass[pi] { active_count += 1 }
+    }
+    let topo = Vec.with_capacity<u64>(active_count)
     let emitted = Vec.filled<bool>(n, false)
-    for _ in 0u64..n {
+    for _ in 0u64..active_count {
         let picked: Option<u64> = .None
         for pi in 0u64..n {
-            if !emitted[pi] && in_deg[pi] == 0 {
+            if include_pass[pi] && !emitted[pi] && in_deg[pi] == 0 {
                 picked = .Some(pi)
                 break
             }
@@ -406,8 +492,117 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
             in_deg[v] -= 1
         }
     }
+    topo
+}
 
-    // Backward reachability dead-pass culling from terminal output writers and side-effect passes.
+priv fn fg_intervals_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+priv fn fg_all_happens_before(
+    earlier_uses: [u32],
+    later_uses: [u32],
+    hb: [bool],
+    m: u64,
+) -> bool {
+    for u in earlier_uses {
+        let row = u.to_u64() * m
+        for v in later_uses {
+            if u >= v || !hb[row + v.to_u64()] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn fg_queue_index(q: QueueKind) -> u64 {
+    match q {
+        .Graphics => 0,
+        .AsyncCompute => 1,
+        .Copy => 2,
+    }
+}
+
+/// Compile `FrameGraph`: validate checked resource footprints, detect cycles,
+/// trace dead-pass liveness strictly through RAW version producers, reject
+/// undefined transient reads / RMWs, build live RAW/WAR/WAW order, synthesize
+/// cross-queue fences, transition/UAV/post-pass Present barriers, and alias
+/// transient heap bytes ONLY across proven happens-before pairs with explicit
+/// `AliasingBarrier` records.
+pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_core.FlokiError } {
+    let n = g.passes.len()
+    let rcount = g.resources.len()
+    for ri in 0u64..rcount {
+        g.resources[ri].validate()?
+    }
+    if n == 0 {
+        return CompiledFrameGraph {
+            execution_order: [],
+            pass_names: [],
+            pass_queues: [],
+            culled_passes: [],
+            barriers: [],
+            aliasing_barriers: [],
+            queue_syncs: [],
+            transient_allocations: [],
+            unaliased_transient_bytes: 0,
+            aliased_peak_bytes: 0,
+            persistent_imported_bytes: 0,
+            terminal_output_bytes: 0,
+            total_committed_bytes: 0,
+            vram_savings_bytes: 0,
+            vram_savings_ratio: 0.0,
+        }
+    }
+
+    // Step 1: Reject cycles on the complete declared graph (including forward-read WAR edges).
+    let all_included = Vec.filled<bool>(n, true)
+    let (full_adj, full_in_deg) = fg_build_ordering_graph(g, all_included.view_of())
+    let _ = fg_kahn_sort(n, all_included.view_of(), full_adj.view_of(), full_in_deg.view_of())?
+
+    // Step 2: Trace dead-pass liveness strictly through RAW version producers (never WAR/WAW).
+    let all_writers = Vec.with_capacity<Vec<u64>>(rcount)
+    for _ in 0u64..rcount { all_writers.push([]) }
+    for pi in 0u64..n {
+        for acc in g.passes[pi].writes {
+            all_writers[acc.resource.to_u64()].push(pi)
+        }
+    }
+
+    let data_preds = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n { data_preds.push([]) }
+    for pi in 0u64..n {
+        for acc in g.passes[pi].reads {
+            let ri = acc.resource.to_u64()
+            let ws = all_writers[ri].view_of()
+            let prev_slot: Option<u64> = .None
+            for wi in 0u64..ws.len() {
+                if ws[wi] < pi {
+                    prev_slot = .Some(wi)
+                } else {
+                    break
+                }
+            }
+            match prev_slot {
+                .Some(wi) => {
+                    let prod = ws[wi]
+                    if !data_preds[pi].contains(prod) {
+                        data_preds[pi].push(prod)
+                    }
+                },
+                .None => {
+                    if !fg_resource_has_initial_data(g.resources[ri]) && ws.len() > 0 && ws[0] != pi {
+                        let prod = ws[0]
+                        if !data_preds[pi].contains(prod) {
+                            data_preds[pi].push(prod)
+                        }
+                    }
+                },
+            }
+        }
+    }
+
     let live = Vec.filled<bool>(n, false)
     let stack = Vec.new<u64>()
     for pi in 0u64..n {
@@ -429,7 +624,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
     while head < stack.len() {
         let cur = stack[head]
         head += 1
-        for pred in rev[cur] {
+        for pred in data_preds[cur] {
             if !live[pred] {
                 live[pred] = true
                 stack.push(pred)
@@ -437,36 +632,154 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
         }
     }
 
-    let execution_order = Vec.new<u32>()
-    let pass_names = Vec.new<str>()
-    let pass_queues = Vec.new<QueueKind>()
+    // Step 3: Validate that every read (including read-modify-write UAV access) on a live pass
+    // observes an imported resource, explicit clear_on_init, or a distinct reaching live writer.
+    for pi in 0u64..n {
+        if !live[pi] { continue }
+        for acc in g.passes[pi].reads {
+            let ri = acc.resource.to_u64()
+            if fg_resource_has_initial_data(g.resources[ri]) { continue }
+            let ws = all_writers[ri].view_of()
+            let has_producer = false
+            let prev_slot: Option<u64> = .None
+            for wi in 0u64..ws.len() {
+                if ws[wi] < pi {
+                    prev_slot = .Some(wi)
+                } else {
+                    break
+                }
+            }
+            match prev_slot {
+                .Some(wi) => {
+                    if live[ws[wi]] { has_producer = true }
+                },
+                .None => {
+                    if ws.len() > 0 && ws[0] != pi && live[ws[0]] {
+                        has_producer = true
+                    }
+                },
+            }
+            if !has_producer {
+                fail .Invalid { field: "framegraph.undefined_read" }
+            }
+        }
+    }
+
+    // Step 4: Build ordering edges (RAW/WAW/WAR) strictly among live passes and sort via Kahn.
+    let (live_adj, live_in_deg) = fg_build_ordering_graph(g, live.view_of())
+    let live_topo = fg_kahn_sort(n, live.view_of(), live_adj.view_of(), live_in_deg.view_of())?
+
+    let m = live_topo.len()
+    let execution_order = Vec.with_capacity<u32>(m)
+    let pass_names = Vec.with_capacity<str>(m)
+    let pass_queues = Vec.with_capacity<QueueKind>(m)
+    let pass_to_exec = Vec.filled<Option<u64>>(n, .None)
+    for exec_i in 0u64..m {
+        let pi = live_topo[exec_i]
+        pass_to_exec[pi] = .Some(exec_i)
+        execution_order.push(pi.to_u32())
+        pass_names.push(g.passes[pi].name.clone())
+        pass_queues.push(g.passes[pi].queue)
+    }
+
     let culled_passes = Vec.new<str>()
-    for pi in topo {
-        if live[pi] {
-            execution_order.push(pi.to_u32())
-            pass_names.push(g.passes[pi].name.clone())
-            pass_queues.push(g.passes[pi].queue)
-        } else {
+    for pi in 0u64..n {
+        if !live[pi] {
             culled_passes.push(g.passes[pi].name.clone())
         }
     }
 
-    // Exact transition & UAV barrier synthesis plus transient liveness intervals.
+    // Step 5: Synthesize cross-queue fence syncs and compute transitive happens-before `hb`.
+    let exec_direct = Vec.with_capacity<Vec<u64>>(m)
+    for _ in 0u64..m { exec_direct.push([]) }
+
+    let last_on_queue: [Option<u64>; 3] = [.None, .None, .None]
+    for exec_i in 0u64..m {
+        let qi = fg_queue_index(pass_queues[exec_i])
+        if last_on_queue[qi] is .Some(prev_e) {
+            if !exec_direct[prev_e].contains(exec_i) {
+                exec_direct[prev_e].push(exec_i)
+            }
+        }
+        last_on_queue[qi] = .Some(exec_i)
+    }
+
+    // Deduplicate cross-queue dependencies: for each (wait_pass, signal_queue), wait on the latest signal_pass.
+    let latest_cross = Vec.filled<Option<u64>>(m * 3, .None)
+    for u_exec in 0u64..m {
+        let u_pass = execution_order[u_exec].to_u64()
+        let u_q = pass_queues[u_exec]
+        let u_qi = fg_queue_index(u_q)
+        for v_pass in live_adj[u_pass] {
+            let .Some(v_exec) = pass_to_exec[v_pass] else { continue }
+            if pass_queues[v_exec] != u_q {
+                let slot = v_exec * 3 + u_qi
+                let replace = match latest_cross[slot] {
+                    .None => true,
+                    .Some(prev_sig) => u_exec > prev_sig,
+                }
+                if replace {
+                    latest_cross[slot] = .Some(u_exec)
+                }
+            }
+        }
+    }
+
+    let queue_syncs = Vec.new<QueueSync>()
+    let next_fence: u64 = 1
+    for v_exec in 0u64..m {
+        for sq_idx in 0u64..3u64 {
+            if latest_cross[v_exec * 3 + sq_idx] is .Some(u_exec) {
+                queue_syncs.push(QueueSync {
+                    signal_pass: u_exec.to_u32(),
+                    wait_pass: v_exec.to_u32(),
+                    signal_queue: pass_queues[u_exec],
+                    wait_queue: pass_queues[v_exec],
+                    fence_value: next_fence,
+                })
+                next_fence += 1
+                if !exec_direct[u_exec].contains(v_exec) {
+                    exec_direct[u_exec].push(v_exec)
+                }
+            }
+        }
+    }
+
+    let hb = Vec.filled<bool>(m * m, false)
+    if m > 0 {
+        let i = m
+        while i > 0 {
+            i -= 1
+            let row_i = i * m
+            for nxt in exec_direct[i] {
+                hb[row_i + nxt] = true
+                let row_n = nxt * m
+                for k in (nxt + 1)..m {
+                    if hb[row_n + k] {
+                        hb[row_i + k] = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 6: Exact transition, UAV, and post-pass Present barrier synthesis + per-resource use lists.
     let cur_state = Vec.with_capacity<ResourceUsage>(rcount)
     let last_writer_or_user = Vec.filled<Option<u32>>(rcount, .None)
     let first_use = Vec.filled<Option<u32>>(rcount, .None)
     let last_use = Vec.filled<Option<u32>>(rcount, .None)
+    let uses_of = Vec.with_capacity<Vec<u32>>(rcount)
     for ri in 0u64..rcount {
         cur_state.push(g.resources[ri].initial_usage)
+        uses_of.push([])
     }
 
     let barriers = Vec.new<ResourceBarrier>()
-    for exec_idx_u64 in 0u64..execution_order.len() {
+    for exec_idx_u64 in 0u64..m {
         let exec_idx = exec_idx_u64.to_u32()
         let pass_id = execution_order[exec_idx_u64].to_u64()
         let pass: view PassNode = g.passes[pass_id]
 
-        // Collect deduplicated resource accesses for this pass (reads first, then writes not already listed).
         let handled = Set.new<u32>()
         for acc in pass.reads {
             let r = acc.resource
@@ -474,6 +787,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
             let _ = handled.insert(r)
             if first_use[ru].is_none() { first_use[ru] = .Some(exec_idx) }
             last_use[ru] = .Some(exec_idx)
+            uses_of[ru].push(exec_idx)
             if cur_state[ru] != acc.usage {
                 barriers.push(ResourceBarrier {
                     resource: r,
@@ -482,6 +796,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
                     from_pass: last_writer_or_user[ru],
                     to_pass: exec_idx,
                     is_uav_barrier: false,
+                    is_post_pass: false,
                 })
                 cur_state[ru] = acc.usage
             } else if cur_state[ru] == .UnorderedAccess && last_writer_or_user[ru].is_some() {
@@ -492,6 +807,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
                     from_pass: last_writer_or_user[ru],
                     to_pass: exec_idx,
                     is_uav_barrier: true,
+                    is_post_pass: false,
                 })
             }
             last_writer_or_user[ru] = .Some(exec_idx)
@@ -502,6 +818,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
             if handled.contains(r) { continue }
             if first_use[ru].is_none() { first_use[ru] = .Some(exec_idx) }
             last_use[ru] = .Some(exec_idx)
+            uses_of[ru].push(exec_idx)
             if cur_state[ru] != acc.usage {
                 barriers.push(ResourceBarrier {
                     resource: r,
@@ -510,6 +827,7 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
                     from_pass: last_writer_or_user[ru],
                     to_pass: exec_idx,
                     is_uav_barrier: false,
+                    is_post_pass: false,
                 })
                 cur_state[ru] = acc.usage
             } else if cur_state[ru] == .UnorderedAccess && last_writer_or_user[ru].is_some() {
@@ -520,35 +838,65 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
                     from_pass: last_writer_or_user[ru],
                     to_pass: exec_idx,
                     is_uav_barrier: true,
+                    is_post_pass: false,
                 })
             }
             last_writer_or_user[ru] = .Some(exec_idx)
         }
     }
 
-    // Interval-liveness transient VRAM heap aliasing (first-fit interval coloring).
-    let transients = Vec.new<TransientAllocation>()
-    let unaliased_total: u64 = 0
+    // Emit post-pass Present transitions for all live TerminalOutput resources (swapchain backbuffers).
     for ri in 0u64..rcount {
-        let desc: view ResourceDesc = g.resources[ri]
-        if desc.lifetime != .Transient { continue }
-        let .Some(fp) = first_use[ri] else { continue }
-        let .Some(lp) = last_use[ri] else { continue }
-        let raw = desc.raw_byte_size()
-        let aligned = desc.aligned_byte_size()
-        unaliased_total += aligned
-        transients.push(TransientAllocation {
-            resource: ri.to_u32(),
-            name: desc.name.clone(),
-            first_pass: fp,
-            last_pass: lp,
-            raw_bytes: raw,
-            aligned_bytes: aligned,
-            heap_offset: 0,
-        })
+        if g.resources[ri].lifetime != .TerminalOutput { continue }
+        let .Some(last_exec) = last_writer_or_user[ri] else { continue }
+        if cur_state[ri] != .Present {
+            barriers.push(ResourceBarrier {
+                resource: ri.to_u32(),
+                before: cur_state[ri],
+                after: .Present,
+                from_pass: .Some(last_exec),
+                to_pass: last_exec,
+                is_uav_barrier: false,
+                is_post_pass: true,
+            })
+            cur_state[ri] = .Present
+        }
     }
 
-    // Sort descending by aligned size (deterministic tie-break by first_pass, then resource ID).
+    // Step 7: Checked accounting for transient, persistent imported, and terminal output allocations.
+    let transients = Vec.new<TransientAllocation>()
+    let unaliased_total: u64 = 0
+    let persistent_imported_bytes: u64 = 0
+    let terminal_output_bytes: u64 = 0
+    for ri in 0u64..rcount {
+        let desc: view ResourceDesc = g.resources[ri]
+        let .Some(fp) = first_use[ri] else { continue }
+        let .Some(lp) = last_use[ri] else { continue }
+        let raw = desc.checked_raw_byte_size()?
+        let aligned = desc.checked_aligned_byte_size()?
+        match desc.lifetime {
+            .Transient => {
+                unaliased_total = fg_checked_add(unaliased_total, aligned)?
+                transients.push(TransientAllocation {
+                    resource: ri.to_u32(),
+                    name: desc.name.clone(),
+                    first_pass: fp,
+                    last_pass: lp,
+                    raw_bytes: raw,
+                    aligned_bytes: aligned,
+                    heap_offset: 0,
+                })
+            },
+            .ExternalImported => {
+                persistent_imported_bytes = fg_checked_add(persistent_imported_bytes, aligned)?
+            },
+            .TerminalOutput => {
+                terminal_output_bytes = fg_checked_add(terminal_output_bytes, aligned)?
+            },
+        }
+    }
+
+    // Step 8: Happens-before interval-liveness transient VRAM heap aliasing (first-fit).
     let order = Vec.with_capacity<u64>(transients.len())
     for i in 0u64..transients.len() { order.push(i) }
     order.sort_by { ia, ib =>
@@ -567,15 +915,24 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
     let peak_bytes: u64 = 0
     for idx in order {
         let cur_res = transients[idx].resource
+        let cur_ru = cur_res.to_u64()
         let cur_first = transients[idx].first_pass
         let cur_last = transients[idx].last_pass
         let cur_aligned = transients[idx].aligned_bytes
-        let align = g.resources[cur_res.to_u64()].alignment_bytes
+        let align = g.resources[cur_ru].alignment_bytes
         let conflicts = Vec.new<(u64, u64)>()
         for pidx in placed {
             let other: view TransientAllocation = transients[pidx]
-            if fg_intervals_overlap(cur_first, cur_last, other.first_pass, other.last_pass) {
-                conflicts.push((other.heap_offset, other.heap_offset + other.aligned_bytes))
+            let other_ru = other.resource.to_u64()
+            let can_reuse = !fg_intervals_overlap(cur_first, cur_last, other.first_pass, other.last_pass) &&
+                (if other.last_pass < cur_first {
+                    fg_all_happens_before(uses_of[other_ru].view_of(), uses_of[cur_ru].view_of(), hb.view_of(), m)
+                } else {
+                    fg_all_happens_before(uses_of[cur_ru].view_of(), uses_of[other_ru].view_of(), hb.view_of(), m)
+                })
+            if !can_reuse {
+                let other_end = fg_checked_add(other.heap_offset, other.aligned_bytes)?
+                conflicts.push((other.heap_offset, other_end))
             }
         }
         conflicts.sort_by { x, y =>
@@ -587,8 +944,9 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
         }
         let cand: u64 = 0
         for blk in conflicts {
-            let aligned_cand = fg_align_up(cand, align)
-            if aligned_cand + cur_aligned <= blk.0 {
+            let aligned_cand = fg_checked_align_up(cand, align)?
+            let cand_end = fg_checked_add(aligned_cand, cur_aligned)?
+            if cand_end <= blk.0 {
                 cand = aligned_cand
                 break
             }
@@ -596,11 +954,82 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
                 cand = blk.1
             }
         }
-        let final_offset = fg_align_up(cand, align)
+        let final_offset = fg_checked_align_up(cand, align)?
+        let end_off = fg_checked_add(final_offset, cur_aligned)?
         transients[idx].heap_offset = final_offset
-        let end_off = final_offset + cur_aligned
         if end_off > peak_bytes { peak_bytes = end_off }
         placed.push(idx)
+    }
+
+    // Step 9: Emit explicit AliasingBarrier records for every reused heap byte range.
+    let aliasing_barriers = Vec.new<AliasingBarrier>()
+    for b_idx in 0u64..transients.len() {
+        let b_res = transients[b_idx].resource
+        let b_first = transients[b_idx].first_pass
+        let b_start = transients[b_idx].heap_offset
+        let b_end = fg_checked_add(b_start, transients[b_idx].aligned_bytes)?
+
+        // Gather earlier transients with overlapping byte ranges sorted by descending last_pass.
+        let priors = Vec.new<u64>()
+        for a_idx in 0u64..transients.len() {
+            if a_idx == b_idx { continue }
+            let a_last = transients[a_idx].last_pass
+            if a_last >= b_first { continue }
+            let a_start = transients[a_idx].heap_offset
+            let a_end = fg_checked_add(a_start, transients[a_idx].aligned_bytes)?
+            if a_start < b_end && b_start < a_end {
+                priors.push(a_idx)
+            }
+        }
+        priors.sort_by { ia, ib =>
+            let a_last = transients[ia].last_pass
+            let b_last = transients[ib].last_pass
+            if a_last > b_last { .Less }
+            else if a_last < b_last { .Greater }
+            else { transients[ia].resource.cmp(transients[ib].resource) }
+        }
+
+        // Subtract covered byte ranges so sequential chains A -> B -> C emit minimal exact aliasing barriers.
+        let uncovered = Vec.new<(u64, u64)>()
+        uncovered.push((b_start, b_end))
+        for a_idx in priors {
+            if uncovered.is_empty() { break }
+            let a_start = transients[a_idx].heap_offset
+            let a_end = fg_checked_add(a_start, transients[a_idx].aligned_bytes)?
+            let next_uncovered = Vec.new<(u64, u64)>()
+            let hit_lo = std.u64.MAX
+            let hit_hi: u64 = 0
+            for seg in uncovered {
+                let ov_lo = std.num.max(seg.0, a_start)
+                let ov_hi = std.num.min(seg.1, a_end)
+                if ov_lo < ov_hi {
+                    if ov_lo < hit_lo { hit_lo = ov_lo }
+                    if ov_hi > hit_hi { hit_hi = ov_hi }
+                    if seg.0 < ov_lo { next_uncovered.push((seg.0, ov_lo)) }
+                    if ov_hi < seg.1 { next_uncovered.push((ov_hi, seg.1)) }
+                } else {
+                    next_uncovered.push(seg)
+                }
+            }
+            if hit_lo < hit_hi {
+                aliasing_barriers.push(AliasingBarrier {
+                    before_resource: transients[a_idx].resource,
+                    after_resource: b_res,
+                    from_pass: transients[a_idx].last_pass,
+                    to_pass: b_first,
+                    overlap_start: hit_lo,
+                    overlap_end: hit_hi,
+                })
+            }
+            uncovered = move next_uncovered
+        }
+    }
+    aliasing_barriers.sort_by { x, y =>
+        if x.to_pass < y.to_pass { .Less }
+        else if x.to_pass > y.to_pass { .Greater }
+        else if x.after_resource < y.after_resource { .Less }
+        else if x.after_resource > y.after_resource { .Greater }
+        else { x.before_resource.cmp(y.before_resource) }
     }
 
     let savings_bytes = if unaliased_total > peak_bytes { unaliased_total - peak_bytes } else { 0 }
@@ -609,6 +1038,10 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
     } else {
         0.0
     }
+    let total_committed = fg_checked_add(
+        fg_checked_add(peak_bytes, persistent_imported_bytes)?,
+        terminal_output_bytes,
+    )?
 
     CompiledFrameGraph {
         execution_order: move execution_order,
@@ -616,26 +1049,41 @@ pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_cor
         pass_queues: move pass_queues,
         culled_passes: move culled_passes,
         barriers: move barriers,
+        aliasing_barriers: move aliasing_barriers,
+        queue_syncs: move queue_syncs,
         transient_allocations: move transients,
         unaliased_transient_bytes: unaliased_total,
         aliased_peak_bytes: peak_bytes,
+        persistent_imported_bytes,
+        terminal_output_bytes,
+        total_committed_bytes: total_committed,
         vram_savings_bytes: savings_bytes,
         vram_savings_ratio: savings_ratio,
     }
 }
 
 /// Construct the canonical Phase G2B unified Visibility-Buffer + Hi-Z + VSM +
-/// 3D Radiance Cascades + Material Binning + Look-Dev + XeGTAO + TSR FrameGraph.
+/// 3D Radiance Cascades + Material Binning (with explicit bin counter clear,
+/// counter buffer, UAV barrier, and indirect args) + Surface G-Buffer
+/// reconstruction + Look-Dev + XeGTAO + TSR + Present FrameGraph.
 pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fails { floki_core.FlokiError } {
     if width < 16 || height < 16 {
         fail .Invalid { field: "framegraph.extent" }
     }
+    let tiles_x = ((width - 1) / 8) + 1
+    let tiles_y = ((height - 1) / 8) + 1
+    if tiles_x > 65535 || tiles_y > 65535 {
+        fail .OutOfRange
+    }
+    let px_count = fg_checked_mul(width.to_u64(), height.to_u64())?
+    if px_count > std.u32.MAX.to_u64() {
+        fail .OutOfRange
+    }
+    let tile_count = fg_checked_mul(tiles_x.to_u64(), tiles_y.to_u64())?
+
     let g = FrameGraph.new()
     let half_w = std.num.max(1u32, width / 2)
     let half_h = std.num.max(1u32, height / 2)
-    let tiles_x = (width + 7) / 8
-    let tiles_y = (height + 7) / 8
-    let tile_count = tiles_x.to_u64() * tiles_y.to_u64()
 
     // Stage 1-2: Visibility Buffer + Reversed-Z Depth + Hi-Z Pyramid + VSM Page Pool.
     let vis_buf = g.add_resource(ResourceDesc {
@@ -654,7 +1102,7 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
     } else {
         512
     }
-    let vsm_req_bytes = std.num.max(65536u64, tile_count * 128)
+    let vsm_req_bytes = std.num.max(65536u64, fg_checked_mul(tile_count, 128)?)
     let vsm_page_req = g.add_resource(ResourceDesc {
         name: "vsm_page_requests", kind: .Buffer, format: .StructuredBytes, byte_size_override: vsm_req_bytes,
     })?
@@ -676,10 +1124,13 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
         name: "rc_cascade_near", kind: .Texture3D, format: .Rgba16Float, width: 64, height: 64, depth_or_layers: 32,
     })?
 
-    // Stage 4: Material Binning + XeGTAO contact AO + Motion Vectors.
+    // Stage 4: Material Binning (explicit counter buffer + tile lists + indirect args) + XeGTAO + Surface G-Buffer.
+    let bin_counts = g.add_resource(ResourceDesc {
+        name: "lookbin_counts", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536,
+    })?
     let bin_tiles = g.add_resource(ResourceDesc {
         name: "lookbin_tile_lists", kind: .Buffer, format: .StructuredBytes,
-        byte_size_override: std.num.max(65536u64, tile_count * 16 * 5),
+        byte_size_override: std.num.max(65536u64, fg_checked_mul(tile_count, 80)?),
     })?
     let bin_indirect = g.add_resource(ResourceDesc {
         name: "lookbin_indirect_args", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536,
@@ -690,8 +1141,22 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
     let xegtao_filtered = g.add_resource(ResourceDesc {
         name: "xegtao_filtered", kind: .Texture2D, format: .R16Float, width, height,
     })?
+    let surface_gbuf_bytes = fg_checked_mul(px_count, 64)?
+    let surface_gbuf = g.add_resource(ResourceDesc {
+        name: "visbuf_surface_gbuffer", kind: .Buffer, format: .StructuredBytes, byte_size_override: surface_gbuf_bytes,
+    })?
     let motion_vec = g.add_resource(ResourceDesc {
         name: "motion_vectors", kind: .Texture2D, format: .Rg16Float, width, height,
+    })?
+
+    // Persistent imported GPU tables consumed by the VisBuf binning and resolve kernels.
+    let mat_bin_table = g.add_resource(ResourceDesc {
+        name: "visbuf_material_bin_table", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536,
+        lifetime: .ExternalImported, initial_usage: .ShaderRead,
+    })?
+    let light_buffer = g.add_resource(ResourceDesc {
+        name: "visbuf_light_buffer", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536,
+        lifetime: .ExternalImported, initial_usage: .ShaderRead,
     })?
 
     // Stage 5-7: HDR Look-Dev Shaded -> TSR Super-Resolution -> Post/Tonemap -> Backbuffer.
@@ -710,10 +1175,10 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
     })?
     let backbuffer = g.add_resource(ResourceDesc {
         name: "swapchain_backbuffer", kind: .Texture2D, format: .Rgba8Unorm, width, height,
-        lifetime: .TerminalOutput, initial_usage: .Undefined,
+        lifetime: .TerminalOutput, initial_usage: .Present,
     })?
 
-    // Passes (deliberately multi-stage so early transients alias with late transients).
+    // Passes matching every GPU kernel resource binding and barrier requirement.
     let _ = g.add_pass(PassNode {
         name: "visbuf_raster",
         queue: .Graphics,
@@ -787,19 +1252,41 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
         writes: [PassAccess { resource: xegtao_filtered, usage: .UnorderedAccess }],
     })?
     let _ = g.add_pass(PassNode {
-        name: "visbuf_material_binning",
+        name: "visbuf_bin_counter_clear",
         queue: .AsyncCompute,
-        reads: [PassAccess { resource: vis_buf, usage: .ShaderRead }],
+        reads: [],
+        writes: [PassAccess { resource: bin_counts, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "visbuf_tile_analyze",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: vis_buf, usage: .ShaderRead },
+            PassAccess { resource: mat_bin_table, usage: .ShaderRead },
+            PassAccess { resource: bin_counts, usage: .UnorderedAccess },
+        ],
         writes: [
+            PassAccess { resource: bin_counts, usage: .UnorderedAccess },
             PassAccess { resource: bin_tiles, usage: .UnorderedAccess },
-            PassAccess { resource: bin_indirect, usage: .UnorderedAccess },
         ],
     })?
     let _ = g.add_pass(PassNode {
-        name: "motion_vector_pass",
+        name: "visbuf_build_indirect_args",
         queue: .AsyncCompute,
-        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
-        writes: [PassAccess { resource: motion_vec, usage: .UnorderedAccess }],
+        reads: [PassAccess { resource: bin_counts, usage: .UnorderedAccess }],
+        writes: [PassAccess { resource: bin_indirect, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "visbuf_surface_reconstruct",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: vis_buf, usage: .ShaderRead },
+            PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: vsm_shadow_mask, usage: .ShaderRead },
+            PassAccess { resource: rc_cascade_near, usage: .ShaderRead },
+            PassAccess { resource: xegtao_filtered, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: surface_gbuf, usage: .UnorderedAccess }],
     })?
     let _ = g.add_pass(PassNode {
         name: "lookdev_shade_resolve",
@@ -807,13 +1294,19 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
         reads: [
             PassAccess { resource: vis_buf, usage: .ShaderRead },
             PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: surface_gbuf, usage: .ShaderRead },
             PassAccess { resource: bin_tiles, usage: .ShaderRead },
+            PassAccess { resource: bin_counts, usage: .ShaderRead },
             PassAccess { resource: bin_indirect, usage: .IndirectArg },
-            PassAccess { resource: vsm_shadow_mask, usage: .ShaderRead },
-            PassAccess { resource: rc_cascade_near, usage: .ShaderRead },
-            PassAccess { resource: xegtao_filtered, usage: .ShaderRead },
+            PassAccess { resource: light_buffer, usage: .ShaderRead },
         ],
         writes: [PassAccess { resource: hdr_shaded, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "motion_vector_pass",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: motion_vec, usage: .UnorderedAccess }],
     })?
     let _ = g.add_pass(PassNode {
         name: "tsr_temporal_upscale",
@@ -839,7 +1332,7 @@ pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fa
             PassAccess { resource: tsr_resolved, usage: .ShaderRead },
             PassAccess { resource: bloom_scratch, usage: .ShaderRead },
         ],
-        writes: [PassAccess { resource: backbuffer, usage: .Present }],
+        writes: [PassAccess { resource: backbuffer, usage: .RenderTarget }],
     })?
 
     g
