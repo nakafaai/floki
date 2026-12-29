@@ -1,0 +1,717 @@
+/// Opus 48 kHz VoIP voice framing, VAD/PTT gating, 3D spatial voice attenuation,
+/// adaptive wraparound-safe jitter buffer with PLC signaling, transport backend
+/// descriptors, and a deterministic PRNG-driven network simulator with latency,
+/// jitter, packet loss, duplication, reordering, and bandwidth pacing.
+namespace floki_netcode
+
+pub const VOICE_SAMPLE_RATE_HZ: u32 = 48_000
+pub const VOICE_FRAME_DURATION_MS: u32 = 20
+pub const VOICE_SAMPLES_PER_FRAME: u32 = 960
+pub const MAX_OPUS_PAYLOAD_BYTES: u64 = 1275
+pub const MAX_VOICE_JITTER_CAPACITY: u64 = 64
+
+priv const VOICE_WIRE_MAGIC: u16 = 0x564Fu16
+priv const VOICE_WIRE_HEADER_BYTES: u64 = 27
+
+/// Voice transmission gating mode.
+@derive(Copy, Eq, std.Json)
+pub enum VoiceGateMode {
+    Vad,
+    PushToTalk,
+    OpenMic,
+}
+
+/// 20 ms 48 kHz (960-sample) Opus VoIP voice frame envelope.
+@derive(Eq, std.Json)
+pub struct VoiceFrame {
+    pub speaker_id: u64
+    pub seq: u16
+    pub timestamp_48k: u32
+    pub rms_dbfs: f64
+    pub vad_active: bool
+    pub payload_bytes: Vec<u8>
+}
+
+pub fn VoiceFrame.validate(frame: VoiceFrame) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(frame.rms_dbfs) || frame.rms_dbfs > 6.0 || frame.rms_dbfs < -160.0 {
+        fail .Invalid { field: "voice.rms_dbfs" }
+    }
+    if frame.payload_bytes.len() > MAX_OPUS_PAYLOAD_BYTES {
+        fail .OutOfRange
+    }
+}
+
+/// Evaluate whether a microphone frame should be transmitted under VAD, PTT, or OpenMic gating.
+pub fn should_transmit_voice(
+    mode: VoiceGateMode, rms_dbfs: f64, vad_threshold_dbfs: f64, ptt_held: bool,
+) -> bool {
+    if !std.f64.is_finite(rms_dbfs) || !std.f64.is_finite(vad_threshold_dbfs) {
+        return false
+    }
+    match mode {
+        .Vad => rms_dbfs >= vad_threshold_dbfs,
+        .PushToTalk => ptt_held,
+        .OpenMic => true,
+    }
+}
+
+/// Encode a `VoiceFrame` into a compact binary wire buffer.
+pub fn VoiceFrame.encode(frame: VoiceFrame) -> Vec<u8> fails { floki_core.FlokiError } {
+    frame.validate()?
+    let out = std.bytes.Bytes.with_capacity(VOICE_WIRE_HEADER_BYTES + frame.payload_bytes.len())
+    out.push_u16_le(VOICE_WIRE_MAGIC)
+    out.push_u64_le(frame.speaker_id)
+    out.push_u16_le(frame.seq)
+    out.push_u32_le(frame.timestamp_48k)
+    out.push_u64_le(std.f64.to_bits(frame.rms_dbfs))
+    out.push_byte(if frame.vad_active { 1 } else { 0 })
+    out.push_u16_le(frame.payload_bytes.len().to_u16())
+    out.push_bytes(frame.payload_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a `VoiceFrame` from a wire buffer, failing closed on corruption or oversized payloads.
+pub fn VoiceFrame.decode(wire: [u8]) -> VoiceFrame fails { floki_core.FlokiError } {
+    if wire.len < VOICE_WIRE_HEADER_BYTES {
+        fail .Invalid { field: "voice.wire_short" }
+    }
+    let magic = std.bytes.load_u16_le(wire, 0)
+    if magic != VOICE_WIRE_MAGIC {
+        fail .Invalid { field: "voice.magic" }
+    }
+    let speaker_id = std.bytes.load_u64_le(wire, 2)
+    let seq = std.bytes.load_u16_le(wire, 10)
+    let timestamp_48k = std.bytes.load_u32_le(wire, 12)
+    let rms_dbfs = std.f64.from_bits(std.bytes.load_u64_le(wire, 16))
+    let vad_byte = wire[24]
+    if vad_byte > 1 { fail .Invalid { field: "voice.vad_flag" } }
+    let payload_len = std.bytes.load_u16_le(wire, 25).to_u64()
+    if payload_len > MAX_OPUS_PAYLOAD_BYTES || wire.len != VOICE_WIRE_HEADER_BYTES + payload_len {
+        fail .Invalid { field: "voice.payload_len" }
+    }
+    let frame = VoiceFrame {
+        speaker_id,
+        seq,
+        timestamp_48k,
+        rms_dbfs,
+        vad_active: vad_byte == 1,
+        payload_bytes: wire[VOICE_WIRE_HEADER_BYTES..].to_vec(),
+    }
+    frame.validate()?
+    frame
+}
+
+/// Distance attenuation and mute cutoff configuration for 3D spatial voice chat.
+@derive(Copy, Eq, std.Json)
+pub struct SpatialVoiceConfig {
+    pub min_distance_m: f64 = 2.0
+    pub max_distance_m: f64 = 40.0
+    pub rolloff: f64 = 1.0
+    pub mute_beyond_max: bool = true
+}
+
+pub fn SpatialVoiceConfig.validate(config: SpatialVoiceConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(config.min_distance_m) || !std.f64.is_finite(config.max_distance_m) ||
+        !std.f64.is_finite(config.rolloff) ||
+        config.min_distance_m <= 0.0 || config.max_distance_m <= config.min_distance_m || config.rolloff <= 0.0 {
+        fail .Invalid { field: "voice.spatial_config" }
+    }
+}
+
+/// Compute 3D spatial voice gain in `[0.0, 1.0]` with smooth zero-pop cutoff at `max_distance_m`.
+pub fn spatial_voice_gain(
+    config: SpatialVoiceConfig, listener_pos: floki_math.Vec3, speaker_pos: floki_math.Vec3,
+) -> f64 fails { floki_core.FlokiError } {
+    config.validate()?
+    if !listener_pos.is_finite() || !speaker_pos.is_finite() {
+        fail .Invalid { field: "voice.position" }
+    }
+    let d = speaker_pos.sub(listener_pos).length()
+    if d <= config.min_distance_m { return 1.0 }
+    if d >= config.max_distance_m {
+        if config.mute_beyond_max { return 0.0 }
+        let edge = config.min_distance_m / (config.min_distance_m + config.rolloff * (config.max_distance_m - config.min_distance_m))
+        return std.f64.clamp(edge, 0.0, 1.0)
+    }
+    let inv_dist = config.min_distance_m / (config.min_distance_m + config.rolloff * (d - config.min_distance_m))
+    if !config.mute_beyond_max {
+        return std.f64.clamp(inv_dist, 0.0, 1.0)
+    }
+    let u = (d - config.min_distance_m) / (config.max_distance_m - config.min_distance_m)
+    let taper = 1.0 - u * u
+    std.f64.clamp(inv_dist * taper, 0.0, 1.0)
+}
+
+/// Large World Coordinate (`floki_graph.PointMm`) wrapper for 3D spatial voice attenuation.
+pub fn spatial_voice_gain_mm(
+    config: SpatialVoiceConfig, listener_mm: floki_graph.PointMm, speaker_mm: floki_graph.PointMm,
+) -> f64 fails { floki_core.FlokiError } {
+    let rel_m = floki_graph.to_camera_relative_m(speaker_mm, listener_mm)
+    spatial_voice_gain(config, floki_math.vec3(0.0, 0.0, 0.0), rel_m)?
+}
+
+/// Outcome of pushing one incoming voice packet into `VoiceJitterBuffer`.
+@derive(Copy, Eq, std.Json)
+pub enum VoicePushOutcome {
+    Buffered,
+    DroppedLate,
+    DroppedDuplicate,
+    DroppedOverflow,
+}
+
+/// Playout step returned by `VoiceJitterBuffer.pop_playout` every 20 ms audio cadence.
+@derive(Eq)
+pub enum VoicePlayoutDecision {
+    Frame(VoiceFrame),
+    PacketLossConcealment { expected_seq: u16, expected_timestamp_48k: u32 },
+    Buffering,
+}
+
+/// Telemetry snapshot for a `VoiceJitterBuffer`.
+@derive(Eq, std.Json)
+pub struct VoiceJitterStats {
+    pub received: u64
+    pub played: u64
+    pub dropped_late: u64
+    pub dropped_duplicate: u64
+    pub dropped_overflow: u64
+    pub plc_frames: u64
+    pub buffered: u64
+    pub target_delay_frames: u64
+    pub jitter_frames: f64
+}
+
+/// Adaptive ordered jitter buffer for 20 ms Opus VoIP frames with 16-bit sequence
+/// wraparound handling, late/duplicate rejection, and missing-frame PLC signaling.
+pub struct VoiceJitterBuffer {
+    priv min_delay_frames: u64
+    priv max_delay_frames: u64
+    priv target_delay_frames: u64
+    priv primed: bool = false
+    priv next_playout_seq: u16 = 0
+    priv next_timestamp_48k: u32 = 0
+    priv frames: Vec<VoiceFrame> = []
+    priv transit_init: bool = false
+    priv last_transit_ms: f64 = 0.0
+    priv jitter_ms: f64 = 0.0
+    priv received: u64 = 0
+    priv played: u64 = 0
+    priv dropped_late: u64 = 0
+    priv dropped_duplicate: u64 = 0
+    priv dropped_overflow: u64 = 0
+    priv plc_frames: u64 = 0
+}
+
+pub fn VoiceJitterBuffer.new(
+    min_delay_frames: u64, max_delay_frames: u64,
+) -> VoiceJitterBuffer fails { floki_core.FlokiError } {
+    if min_delay_frames == 0 || max_delay_frames < min_delay_frames ||
+        max_delay_frames > MAX_VOICE_JITTER_CAPACITY {
+        fail .Invalid { field: "voice.jitter_bounds" }
+    }
+    VoiceJitterBuffer {
+        min_delay_frames,
+        max_delay_frames,
+        target_delay_frames: min_delay_frames,
+    }
+}
+
+pub fn VoiceJitterBuffer.stats(jb: VoiceJitterBuffer) -> VoiceJitterStats {
+    VoiceJitterStats {
+        received: jb.received,
+        played: jb.played,
+        dropped_late: jb.dropped_late,
+        dropped_duplicate: jb.dropped_duplicate,
+        dropped_overflow: jb.dropped_overflow,
+        plc_frames: jb.plc_frames,
+        buffered: jb.frames.len(),
+        target_delay_frames: jb.target_delay_frames,
+        jitter_frames: jb.jitter_ms / VOICE_FRAME_DURATION_MS.to_f64(),
+    }
+}
+
+priv fn sort_voice_frames_wrap(mut frames: Vec<VoiceFrame>) -> () {
+    frames.sort_by { a, b =>
+        if a.seq == b.seq {
+            .Equal
+        } else if seq_greater_than(b.seq, a.seq) {
+            .Less
+        } else {
+            .Greater
+        }
+    }
+}
+
+/// Submit an arriving Opus `VoiceFrame` at wall-clock `arrival_ms`.
+pub fn VoiceJitterBuffer.push(
+    mut jb: VoiceJitterBuffer, frame: VoiceFrame, arrival_ms: f64,
+) -> VoicePushOutcome fails { floki_core.FlokiError } {
+    frame.validate()?
+    if !std.f64.is_finite(arrival_ms) {
+        fail .Invalid { field: "voice.arrival_ms" }
+    }
+    jb.received += 1
+
+    // Update RFC 3550 interarrival jitter and adapt target playout delay smoothly.
+    let sent_ms = (frame.timestamp_48k.to_f64() * 1000.0) / VOICE_SAMPLE_RATE_HZ.to_f64()
+    let transit = arrival_ms - sent_ms
+    if !jb.transit_init {
+        jb.transit_init = true
+        jb.last_transit_ms = transit
+    } else {
+        let d = std.f64.abs(transit - jb.last_transit_ms)
+        jb.last_transit_ms = transit
+        jb.jitter_ms = jb.jitter_ms + (d - jb.jitter_ms) / 16.0
+        let needed_frames = std.f64.ceil((2.0 * jb.jitter_ms) / VOICE_FRAME_DURATION_MS.to_f64()).to_u64()
+        let desired = std.num.clamp(
+            std.num.max(jb.min_delay_frames, needed_frames),
+            jb.min_delay_frames,
+            jb.max_delay_frames,
+        )
+        jb.target_delay_frames = desired
+    }
+
+    // Reject late frames once playout has started, or wildly far-future sequence jumps
+    // beyond the bounded reorder horizon (prevents 16-bit wraparound sort cycles).
+    let max_ahead: u16 = (MAX_VOICE_JITTER_CAPACITY * 4).to_u16()
+    if jb.primed {
+        if seq_greater_than(jb.next_playout_seq, frame.seq) {
+            jb.dropped_late += 1
+            return .DroppedLate
+        }
+        if frame.seq != jb.next_playout_seq && seq_distance(frame.seq, jb.next_playout_seq) > max_ahead {
+            jb.dropped_overflow += 1
+            return .DroppedOverflow
+        }
+    } else if !jb.frames.is_empty() {
+        let anchor = jb.frames[0].seq
+        let d_fwd = seq_distance(frame.seq, anchor)
+        let d_bwd = seq_distance(anchor, frame.seq)
+        if d_fwd > max_ahead && d_bwd > max_ahead {
+            jb.dropped_overflow += 1
+            return .DroppedOverflow
+        }
+    }
+
+    // Reject duplicate sequence numbers.
+    for existing in jb.frames {
+        if existing.seq == frame.seq {
+            jb.dropped_duplicate += 1
+            return .DroppedDuplicate
+        }
+    }
+
+    if jb.frames.len() >= MAX_VOICE_JITTER_CAPACITY {
+        jb.dropped_overflow += 1
+        return .DroppedOverflow
+    }
+
+    jb.frames.push(frame.clone())
+    sort_voice_frames_wrap(mut jb.frames)
+    .Buffered
+}
+
+/// Pop the next 20 ms playout frame, emitting `.Buffering` while priming or
+/// `.PacketLossConcealment` when the expected sequence number is missing.
+pub fn VoiceJitterBuffer.pop_playout(mut jb: VoiceJitterBuffer) -> VoicePlayoutDecision {
+    if !jb.primed {
+        if jb.frames.len() < jb.target_delay_frames {
+            return .Buffering
+        }
+        jb.primed = true
+        jb.next_playout_seq = jb.frames[0].seq
+        jb.next_timestamp_48k = jb.frames[0].timestamp_48k
+    }
+
+    let expected_seq = jb.next_playout_seq
+    let expected_ts = jb.next_timestamp_48k
+
+    // Drop any stray frames that fell behind next_playout_seq.
+    while !jb.frames.is_empty() && seq_greater_than(expected_seq, jb.frames[0].seq) {
+        let rest = Vec.with_capacity<VoiceFrame>(jb.frames.len() - 1)
+        for i in 1u64..jb.frames.len() {
+            rest.push(jb.frames[i].clone())
+        }
+        jb.frames = move rest
+        jb.dropped_late += 1
+    }
+
+    if !jb.frames.is_empty() && jb.frames[0].seq == expected_seq {
+        let out = jb.frames[0].clone()
+        let rest = Vec.with_capacity<VoiceFrame>(jb.frames.len() - 1)
+        for i in 1u64..jb.frames.len() {
+            rest.push(jb.frames[i].clone())
+        }
+        jb.frames = move rest
+        jb.next_playout_seq = seq_wrapping_add(expected_seq, 1)
+        jb.next_timestamp_48k = out.timestamp_48k.wrapping_add(VOICE_SAMPLES_PER_FRAME)
+        jb.played += 1
+        return .Frame(move out)
+    }
+
+    jb.next_playout_seq = seq_wrapping_add(expected_seq, 1)
+    jb.next_timestamp_48k = expected_ts.wrapping_add(VOICE_SAMPLES_PER_FRAME)
+    jb.plc_frames += 1
+    .PacketLossConcealment {
+        expected_seq,
+        expected_timestamp_48k: expected_ts,
+    }
+}
+
+/// Supported multiplayer transport backends (pure data descriptor; zero host sockets here).
+@derive(Copy, Eq, std.Json)
+pub enum TransportKind {
+    Udp,
+    Quic,
+    SteamGameNetworkingSockets,
+    WebRtcDataChannel,
+    Loopback,
+}
+
+pub fn TransportKind.default_mtu(kind: TransportKind) -> u64 {
+    match kind {
+        .Udp => 1200,
+        .Quic => 1200,
+        .SteamGameNetworkingSockets => 1200,
+        .WebRtcDataChannel => 1180,
+        .Loopback => 16_384,
+    }
+}
+
+pub fn TransportKind.is_encrypted_by_default(kind: TransportKind) -> bool {
+    match kind {
+        .Udp => false,
+        .Quic => true,
+        .SteamGameNetworkingSockets => true,
+        .WebRtcDataChannel => true,
+        .Loopback => false,
+    }
+}
+
+pub fn TransportKind.supports_unreliable(kind: TransportKind) -> bool {
+    match kind {
+        .Udp | .Quic | .SteamGameNetworkingSockets | .WebRtcDataChannel | .Loopback => true,
+    }
+}
+
+/// Logical peer endpoint descriptor across all supported transports.
+@derive(Eq, std.Json)
+pub struct TransportAddress {
+    pub kind: TransportKind
+    pub peer_id: u64
+    pub host: str
+    pub port: u16
+}
+
+pub fn TransportAddress.validate(addr: TransportAddress) -> () fails { floki_core.FlokiError } {
+    if addr.host.is_empty() || addr.host.len() > 255 {
+        fail .Invalid { field: "transport.host" }
+    }
+    if addr.kind != .Loopback && addr.port == 0 {
+        fail .Invalid { field: "transport.port" }
+    }
+}
+
+/// Deterministic link impairment profile for `SimulatedNetwork`.
+@derive(Copy, Eq, std.Json)
+pub struct NetLinkProfile {
+    pub base_latency_ms: f64 = 0.0
+    pub jitter_ms: f64 = 0.0
+    pub loss_rate: f64 = 0.0
+    pub duplicate_rate: f64 = 0.0
+    pub reorder_rate: f64 = 0.0
+    pub bandwidth_kbps: f64 = 10_000.0
+}
+
+pub fn NetLinkProfile.validate(p: NetLinkProfile) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(p.base_latency_ms) || p.base_latency_ms < 0.0 ||
+        !std.f64.is_finite(p.jitter_ms) || p.jitter_ms < 0.0 ||
+        !std.f64.is_finite(p.loss_rate) || p.loss_rate < 0.0 || p.loss_rate > 1.0 ||
+        !std.f64.is_finite(p.duplicate_rate) || p.duplicate_rate < 0.0 || p.duplicate_rate > 1.0 ||
+        !std.f64.is_finite(p.reorder_rate) || p.reorder_rate < 0.0 || p.reorder_rate > 1.0 ||
+        !std.f64.is_finite(p.bandwidth_kbps) || p.bandwidth_kbps <= 0.0 {
+        fail .Invalid { field: "netsim.profile" }
+    }
+}
+
+pub fn NetLinkProfile.lan() -> NetLinkProfile {
+    NetLinkProfile {
+        base_latency_ms: 2.0,
+        jitter_ms: 0.5,
+        loss_rate: 0.0,
+        duplicate_rate: 0.0,
+        reorder_rate: 0.0,
+        bandwidth_kbps: 100_000.0,
+    }
+}
+
+pub fn NetLinkProfile.broadband() -> NetLinkProfile {
+    NetLinkProfile {
+        base_latency_ms: 25.0,
+        jitter_ms: 4.0,
+        loss_rate: 0.005,
+        duplicate_rate: 0.002,
+        reorder_rate: 0.01,
+        bandwidth_kbps: 20_000.0,
+    }
+}
+
+pub fn NetLinkProfile.lossy_wifi() -> NetLinkProfile {
+    NetLinkProfile {
+        base_latency_ms: 45.0,
+        jitter_ms: 15.0,
+        loss_rate: 0.08,
+        duplicate_rate: 0.03,
+        reorder_rate: 0.12,
+        bandwidth_kbps: 4_000.0,
+    }
+}
+
+pub fn NetLinkProfile.mobile_4g() -> NetLinkProfile {
+    NetLinkProfile {
+        base_latency_ms: 70.0,
+        jitter_ms: 22.0,
+        loss_rate: 0.04,
+        duplicate_rate: 0.02,
+        reorder_rate: 0.08,
+        bandwidth_kbps: 2_500.0,
+    }
+}
+
+/// One in-flight or delivered packet routed through `SimulatedNetwork`.
+@derive(Eq)
+pub struct SimulatedPacket {
+    pub from_peer: u64
+    pub to_peer: u64
+    pub channel: u8
+    pub sent_ms: f64
+    pub deliver_ms: f64
+    pub send_order: u64
+    pub payload: Vec<u8>
+}
+
+/// Cumulative deterministic telemetry counters for `SimulatedNetwork`.
+@derive(Eq, std.Json)
+pub struct NetSimStats {
+    pub now_ms: f64
+    pub in_flight: u64
+    pub sent_count: u64
+    pub dropped_count: u64
+    pub duplicated_count: u64
+    pub reordered_count: u64
+    pub delivered_count: u64
+    pub bytes_sent: u64
+    pub bytes_delivered: u64
+}
+
+@derive(Copy)
+priv struct RouteOverride {
+    priv from_peer: u64
+    priv to_peer: u64
+    priv profile: NetLinkProfile
+}
+
+priv fn cmp_sim_packet(a: SimulatedPacket, b: SimulatedPacket) -> Ordering {
+    if a.deliver_ms < b.deliver_ms {
+        .Less
+    } else if a.deliver_ms > b.deliver_ms {
+        .Greater
+    } else {
+        a.send_order.cmp(b.send_order)
+    }
+}
+
+/// Deterministic PRNG-driven multi-peer packet simulator modeling realistic
+/// latency, jitter, packet loss, duplication, reordering, and bandwidth pacing.
+pub struct SimulatedNetwork {
+    priv seed: floki_core.Seed
+    priv default_profile: NetLinkProfile
+    priv overrides: Vec<RouteOverride> = []
+    priv now_ms: f64 = 0.0
+    priv next_send_order: u64 = 0
+    priv egress_ready_ms: Map<u64, f64> = Map.new()
+    priv queue: Vec<SimulatedPacket> = []
+    priv sent_count: u64 = 0
+    priv dropped_count: u64 = 0
+    priv duplicated_count: u64 = 0
+    priv reordered_count: u64 = 0
+    priv delivered_count: u64 = 0
+    priv bytes_sent: u64 = 0
+    priv bytes_delivered: u64 = 0
+}
+
+pub fn SimulatedNetwork.new(
+    seed: u64, profile: NetLinkProfile,
+) -> SimulatedNetwork fails { floki_core.FlokiError } {
+    profile.validate()?
+    SimulatedNetwork {
+        seed: floki_core.Seed { state: seed },
+        default_profile: profile,
+    }
+}
+
+pub fn SimulatedNetwork.now_ms(net: SimulatedNetwork) -> f64 { net.now_ms }
+pub fn SimulatedNetwork.in_flight_count(net: SimulatedNetwork) -> u64 { net.queue.len() }
+
+pub fn SimulatedNetwork.stats(net: SimulatedNetwork) -> NetSimStats {
+    NetSimStats {
+        now_ms: net.now_ms,
+        in_flight: net.queue.len(),
+        sent_count: net.sent_count,
+        dropped_count: net.dropped_count,
+        duplicated_count: net.duplicated_count,
+        reordered_count: net.reordered_count,
+        delivered_count: net.delivered_count,
+        bytes_sent: net.bytes_sent,
+        bytes_delivered: net.bytes_delivered,
+    }
+}
+
+/// Configure a route-specific `NetLinkProfile` between `from_peer` and `to_peer`.
+pub fn SimulatedNetwork.set_route_profile(
+    mut net: SimulatedNetwork, from_peer: u64, to_peer: u64, profile: NetLinkProfile,
+) -> () fails { floki_core.FlokiError } {
+    profile.validate()?
+    for i in 0u64..net.overrides.len() {
+        if net.overrides[i].from_peer == from_peer && net.overrides[i].to_peer == to_peer {
+            net.overrides[i].profile = profile
+            return
+        }
+    }
+    net.overrides.push(RouteOverride { from_peer, to_peer, profile })
+}
+
+priv fn resolve_route_profile(net: SimulatedNetwork, from_peer: u64, to_peer: u64) -> NetLinkProfile {
+    for ov in net.overrides {
+        if ov.from_peer == from_peer && ov.to_peer == to_peer {
+            return ov.profile
+        }
+    }
+    net.default_profile
+}
+
+/// Enqueue a packet from `from_peer` to `to_peer`. Returns `false` if dropped by link loss.
+pub fn SimulatedNetwork.send(
+    mut net: SimulatedNetwork,
+    from_peer: u64,
+    to_peer: u64,
+    channel: u8,
+    payload: [u8],
+) -> bool {
+    let profile = resolve_route_profile(net, from_peer, to_peer)
+    net.sent_count += 1
+    net.bytes_sent += payload.len
+
+    // Bandwidth serialization pacing at sender egress.
+    let prev_ready = net.egress_ready_ms.lookup(from_peer) ?? net.now_ms
+    let depart_ms = std.f64.max(net.now_ms, prev_ready)
+    let serial_ms = (payload.len.to_f64() * 8.0) / profile.bandwidth_kbps
+    net.egress_ready_ms.insert(from_peer, depart_ms + serial_ms)
+
+    // Deterministic loss draw.
+    let loss_u = net.seed.unit()
+    if profile.loss_rate > 0.0 && loss_u < profile.loss_rate {
+        net.dropped_count += 1
+        return false
+    }
+
+    // Symmetric jitter in [-jitter_ms, +jitter_ms].
+    let jitter_u = net.seed.unit() * 2.0 - 1.0
+    let jitter_offset = jitter_u * profile.jitter_ms
+    let extra_reorder = 0.0
+    let reorder_u = net.seed.unit()
+    if profile.reorder_rate > 0.0 && reorder_u < profile.reorder_rate {
+        extra_reorder = std.f64.max(8.0, profile.jitter_ms * 1.5 + 12.0)
+        net.reordered_count += 1
+    }
+    let transit_ms = std.f64.max(0.0, profile.base_latency_ms + jitter_offset + extra_reorder)
+    let deliver_ms = depart_ms + serial_ms + transit_ms
+
+    let order = net.next_send_order
+    net.next_send_order += 1
+    let owned = payload.to_vec()
+    net.queue.push(SimulatedPacket {
+        from_peer,
+        to_peer,
+        channel,
+        sent_ms: net.now_ms,
+        deliver_ms,
+        send_order: order,
+        payload: owned.clone(),
+    })
+
+    // Deterministic duplication draw.
+    let dup_u = net.seed.unit()
+    if profile.duplicate_rate > 0.0 && dup_u < profile.duplicate_rate {
+        let dup_extra = 1.0 + net.seed.unit() * 4.0
+        let dup_order = net.next_send_order
+        net.next_send_order += 1
+        net.duplicated_count += 1
+        net.queue.push(SimulatedPacket {
+            from_peer,
+            to_peer,
+            channel,
+            sent_ms: net.now_ms,
+            deliver_ms: deliver_ms + dup_extra,
+            send_order: dup_order,
+            payload: move owned,
+        })
+    }
+    true
+}
+
+/// Advance simulation clock monotonically to `target_ms`.
+pub fn SimulatedNetwork.advance_to(
+    mut net: SimulatedNetwork, target_ms: f64,
+) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(target_ms) || target_ms < net.now_ms {
+        fail .Invalid { field: "netsim.time" }
+    }
+    net.now_ms = target_ms
+}
+
+/// Advance simulation clock by `delta_ms >= 0.0`.
+pub fn SimulatedNetwork.advance_by(
+    mut net: SimulatedNetwork, delta_ms: f64,
+) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(delta_ms) || delta_ms < 0.0 {
+        fail .Invalid { field: "netsim.delta_ms" }
+    }
+    net.now_ms += delta_ms
+}
+
+/// Drain all packets addressed to `peer_id` with `deliver_ms <= now_ms` in delivery order.
+pub fn SimulatedNetwork.recv_for(mut net: SimulatedNetwork, peer_id: u64) -> Vec<SimulatedPacket> {
+    let ready: Vec<SimulatedPacket> = []
+    let kept: Vec<SimulatedPacket> = []
+    for pkt in net.queue {
+        if pkt.to_peer == peer_id && pkt.deliver_ms <= net.now_ms {
+            net.delivered_count += 1
+            net.bytes_delivered += pkt.payload.len()
+            ready.push(pkt.clone())
+        } else {
+            kept.push(pkt.clone())
+        }
+    }
+    net.queue = move kept
+    ready.sort_by { a, b => cmp_sim_packet(a, b) }
+    ready
+}
+
+/// Drain all ready packets across every peer in deterministic delivery order.
+pub fn SimulatedNetwork.drain_ready(mut net: SimulatedNetwork) -> Vec<SimulatedPacket> {
+    let ready: Vec<SimulatedPacket> = []
+    let kept: Vec<SimulatedPacket> = []
+    for pkt in net.queue {
+        if pkt.deliver_ms <= net.now_ms {
+            net.delivered_count += 1
+            net.bytes_delivered += pkt.payload.len()
+            ready.push(pkt.clone())
+        } else {
+            kept.push(pkt.clone())
+        }
+    }
+    net.queue = move kept
+    ready.sort_by { a, b => cmp_sim_packet(a, b) }
+    ready
+}

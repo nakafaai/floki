@@ -1,0 +1,1008 @@
+/// GGPO-style deterministic rollback netcode with circular BLAKE3 state
+/// snapshot rings, live confirmed-frame desync detection, and 10k-unit
+/// fixed-point RTS deterministic lockstep turn scheduling.
+namespace floki_netcode
+
+pub const MAX_ROLLBACK_PLAYERS: u8 = 8
+pub const MAX_ROLLBACK_FRAMES: u64 = 16
+pub const MAX_INPUT_DELAY_FRAMES: u64 = 8
+
+/// Deterministic single-player input sample for one rollback simulation frame.
+@derive(Copy, Eq, std.Json)
+pub struct PlayerFrameInput {
+    pub player_id: u8
+    pub frame: u64
+    pub buttons: u32 = 0
+    pub axis_x: i16 = 0
+    pub axis_y: i16 = 0
+}
+
+/// Report emitted when a remote peer's confirmed-frame BLAKE3 digest disagrees with local state.
+@derive(Eq, std.Json)
+pub struct DesyncReport {
+    pub frame: u64
+    pub local_hash: str
+    pub remote_hash: str
+}
+
+/// Configuration for a GGPO deterministic rollback session.
+@derive(Copy, Eq, std.Json)
+pub struct RollbackConfig {
+    pub num_players: u8 = 2
+    pub local_player: u8 = 0
+    pub input_delay: u64 = 2
+    pub max_rollback_frames: u64 = 8
+}
+
+pub fn RollbackConfig.validate(config: RollbackConfig) -> () fails { floki_core.FlokiError } {
+    if config.num_players < 2 || config.num_players > MAX_ROLLBACK_PLAYERS {
+        fail .Invalid { field: "rollback.num_players" }
+    }
+    if config.local_player >= config.num_players {
+        fail .Invalid { field: "rollback.local_player" }
+    }
+    if config.input_delay > MAX_INPUT_DELAY_FRAMES {
+        fail .Invalid { field: "rollback.input_delay" }
+    }
+    if config.max_rollback_frames == 0 || config.max_rollback_frames > MAX_ROLLBACK_FRAMES {
+        fail .Invalid { field: "rollback.max_rollback_frames" }
+    }
+}
+
+/// Result produced by advancing or flushing a `RollbackSession`.
+@derive(Eq, std.Json)
+pub struct RollbackStepReport {
+    pub frame: u64
+    pub rolled_back_from: Option<u64>
+    pub replay_frames: u64
+    pub confirmed_frame: u64
+    pub state_blake3_hex: str
+}
+
+priv struct RollbackStateSlot {
+    priv valid: bool = false
+    priv frame: u64 = 0
+    priv state_bytes: Vec<u8> = []
+    priv blake3_hex: str = ""
+}
+
+priv struct RollbackInputSlot {
+    priv valid: bool = false
+    priv frame: u64 = 0
+    priv inputs: Vec<PlayerFrameInput> = []
+    priv confirmed_flags: Vec<bool> = []
+}
+
+priv fn rollback_input_key(player_id: u8, frame: u64) -> u64 {
+    (frame << 4) | (player_id.to_u64() & 0x0Fu64)
+}
+
+priv fn blake3_bytes_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.hash.blake3(bytes))
+}
+
+/// GGPO deterministic rollback session managing local input delay, remote input
+/// prediction, misprediction rewind/replay, and confirmed-frame BLAKE3 checksums.
+pub struct RollbackSession {
+    priv config: RollbackConfig
+    priv ring_cap: u64
+    priv state_ring: Vec<RollbackStateSlot>
+    priv input_ring: Vec<RollbackInputSlot>
+    priv confirmed_inputs: Map<u64, PlayerFrameInput> = Map.new()
+    priv confirmed_hashes: Map<u64, str> = Map.new()
+    priv current_frame: u64 = 0
+    priv confirmed_frame: u64 = 0
+    priv earliest_dirty_frame: Option<u64> = .None
+    priv rollback_count: u64 = 0
+    priv max_observed_rollback: u64 = 0
+    priv mispredictions: u64 = 0
+    priv predicted_frames: u64 = 0
+}
+
+pub fn RollbackSession.new(
+    config: RollbackConfig, initial_state: [u8],
+) -> RollbackSession fails { floki_core.FlokiError } {
+    config.validate()?
+    let ring_cap = config.max_rollback_frames + 3
+    let state_ring: Vec<RollbackStateSlot> = Vec.with_capacity(ring_cap)
+    let input_ring: Vec<RollbackInputSlot> = Vec.with_capacity(ring_cap)
+    for _ in 0u64..ring_cap {
+        state_ring.push(RollbackStateSlot {})
+        input_ring.push(RollbackInputSlot {})
+    }
+    let init_owned = initial_state.to_vec()
+    let init_hash = blake3_bytes_hex(init_owned.view_of())
+    state_ring[0] = RollbackStateSlot {
+        valid: true,
+        frame: 0,
+        state_bytes: move init_owned,
+        blake3_hex: init_hash.clone(),
+    }
+
+    let confirmed_inputs = Map.new<u64, PlayerFrameInput>()
+    for f in 0u64..config.input_delay {
+        for p in 0u8..config.num_players {
+            let neutral = PlayerFrameInput { player_id: p, frame: f }
+            confirmed_inputs.insert(rollback_input_key(p, f), neutral)
+        }
+    }
+    let confirmed_hashes = Map.new<u64, str>()
+    confirmed_hashes.insert(0, init_hash)
+
+    RollbackSession {
+        config,
+        ring_cap,
+        state_ring: move state_ring,
+        input_ring: move input_ring,
+        confirmed_inputs: move confirmed_inputs,
+        confirmed_hashes: move confirmed_hashes,
+    }
+}
+
+pub fn RollbackSession.current_frame(s: RollbackSession) -> u64 { s.current_frame }
+pub fn RollbackSession.confirmed_frame(s: RollbackSession) -> u64 { s.confirmed_frame }
+pub fn RollbackSession.rollback_count(s: RollbackSession) -> u64 { s.rollback_count }
+pub fn RollbackSession.max_observed_rollback(s: RollbackSession) -> u64 { s.max_observed_rollback }
+pub fn RollbackSession.mispredictions(s: RollbackSession) -> u64 { s.mispredictions }
+pub fn RollbackSession.predicted_frames(s: RollbackSession) -> u64 { s.predicted_frames }
+
+pub fn RollbackSession.current_state_bytes(s: RollbackSession) -> [u8] {
+    s.state_ring[s.current_frame % s.ring_cap].state_bytes.view_of()
+}
+
+pub fn RollbackSession.current_blake3_hex(s: RollbackSession) -> str {
+    s.state_ring[s.current_frame % s.ring_cap].blake3_hex.clone()
+}
+
+pub fn RollbackSession.confirmed_blake3_hex(s: RollbackSession, frame: u64) -> Option<str> {
+    if frame > s.confirmed_frame { return .None }
+    s.confirmed_hashes.lookup(frame)
+}
+
+priv fn mark_dirty_frame(mut s: RollbackSession, frame: u64) -> () {
+    s.earliest_dirty_frame = match s.earliest_dirty_frame {
+        .None => .Some(frame),
+        .Some(prev) => .Some(if frame < prev { frame } else { prev }),
+    }
+}
+
+/// Predict player `player_id`'s input at `frame` by repeating the most recent
+/// confirmed input for that player strictly before `frame` (or neutral if none).
+priv fn resolve_player_input(
+    s: RollbackSession, player_id: u8, frame: u64,
+) -> (PlayerFrameInput, bool) {
+    if s.confirmed_inputs.lookup(rollback_input_key(player_id, frame)) is .Some(exact) {
+        return (exact, true)
+    }
+    let lookback_limit = s.config.max_rollback_frames + s.config.input_delay + 8
+    let steps: u64 = 1
+    while steps <= frame && steps <= lookback_limit {
+        let f = frame - steps
+        if s.confirmed_inputs.lookup(rollback_input_key(player_id, f)) is .Some(prev) {
+            return (
+                PlayerFrameInput {
+                    player_id,
+                    frame,
+                    buttons: prev.buttons,
+                    axis_x: prev.axis_x,
+                    axis_y: prev.axis_y,
+                },
+                false,
+            )
+        }
+        steps += 1
+    }
+    (PlayerFrameInput { player_id, frame }, false)
+}
+
+/// Submit the local player's input for `current_frame + input_delay` and return
+/// the authoritative `PlayerFrameInput` packet for transmission to remote peers.
+pub fn RollbackSession.submit_local_input(
+    mut s: RollbackSession, buttons: u32, axis_x: i16, axis_y: i16,
+) -> PlayerFrameInput fails { floki_core.FlokiError } {
+    let target_frame = s.current_frame + s.config.input_delay
+    let inp = PlayerFrameInput {
+        player_id: s.config.local_player,
+        frame: target_frame,
+        buttons,
+        axis_x,
+        axis_y,
+    }
+    let key = rollback_input_key(s.config.local_player, target_frame)
+    if s.confirmed_inputs.lookup(key) is .Some(existing) {
+        if existing != inp {
+            fail .Invalid { field: "rollback.duplicate_local_input" }
+        }
+        return inp
+    }
+    s.confirmed_inputs.insert(key, inp)
+    inp
+}
+
+/// Deliver a remote peer's confirmed input (may arrive late or out of order).
+/// Schedules a rollback whenever the confirmed input invalidates a previously
+/// simulated predicted frame.
+pub fn RollbackSession.receive_remote_input(
+    mut s: RollbackSession, input: PlayerFrameInput,
+) -> () fails { floki_core.FlokiError } {
+    if input.player_id >= s.config.num_players || input.player_id == s.config.local_player {
+        fail .Invalid { field: "rollback.remote_player_id" }
+    }
+    let key = rollback_input_key(input.player_id, input.frame)
+    if s.confirmed_inputs.lookup(key) is .Some(existing) {
+        if existing == input { return }
+        fail .Invalid { field: "rollback.conflicting_remote_input" }
+    }
+    s.confirmed_inputs.insert(key, input)
+
+    if input.frame < s.current_frame {
+        let depth = s.current_frame - input.frame
+        if depth > s.config.max_rollback_frames {
+            // Check whether the past frame had already used the exact same input.
+            let slot = s.input_ring[input.frame % s.ring_cap]
+            if !slot.valid || slot.frame != input.frame ||
+                slot.inputs[input.player_id.to_u64()] != input {
+                fail .OutOfRange
+            }
+            return
+        }
+        let slot = s.input_ring[input.frame % s.ring_cap]
+        if slot.valid && slot.frame == input.frame {
+            let p_idx = input.player_id.to_u64()
+            if slot.inputs[p_idx] != input {
+                mark_dirty_frame(mut s, input.frame)
+            } else {
+                // Even if `input.frame` matched, a later predicted frame might now predict differently.
+                let f = input.frame + 1
+                while f < s.current_frame {
+                    let f_slot = s.input_ring[f % s.ring_cap]
+                    if f_slot.valid && f_slot.frame == f && !f_slot.confirmed_flags[p_idx] {
+                        let (new_pred, _) = resolve_player_input(s, input.player_id, f)
+                        if f_slot.inputs[p_idx] != new_pred {
+                            mark_dirty_frame(mut s, f)
+                            break
+                        }
+                    }
+                    f += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn build_frame_inputs(s: RollbackSession, frame: u64) -> (Vec<PlayerFrameInput>, Vec<bool>, bool) {
+    let n = s.config.num_players.to_u64()
+    let inputs = Vec.with_capacity<PlayerFrameInput>(n)
+    let flags = Vec.with_capacity<bool>(n)
+    let any_predicted = false
+    for p in 0u8..s.config.num_players {
+        let (inp, confirmed) = resolve_player_input(s, p, frame)
+        if !confirmed { any_predicted = true }
+        inputs.push(inp)
+        flags.push(confirmed)
+    }
+    (inputs, flags, any_predicted)
+}
+
+priv fn advance_confirmed_frontier(mut s: RollbackSession) -> () {
+    if s.earliest_dirty_frame.is_some() { return }
+    while s.confirmed_frame < s.current_frame {
+        let f = s.confirmed_frame
+        let all_confirmed = for p in 0u8..s.config.num_players {
+            if !s.confirmed_inputs.contains(rollback_input_key(p, f)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_confirmed { break }
+        s.confirmed_frame = f + 1
+        let slot = s.state_ring[s.confirmed_frame % s.ring_cap]
+        if slot.valid && slot.frame == s.confirmed_frame {
+            s.confirmed_hashes.insert(s.confirmed_frame, slot.blake3_hex.clone())
+        }
+    }
+}
+
+priv fn execute_pending_rollback(
+    mut s: RollbackSession,
+    step_fn: ([u8], [PlayerFrameInput]) -> Vec<u8> fails E,
+) -> (Option<u64>, u64) fails { floki_core.FlokiError, E } {
+    let .Some(dirty_f) = s.earliest_dirty_frame else {
+        return (.None, 0)
+    }
+    if dirty_f >= s.current_frame {
+        s.earliest_dirty_frame = .None
+        return (.None, 0)
+    }
+    let anchor = s.state_ring[dirty_f % s.ring_cap]
+    if !anchor.valid || anchor.frame != dirty_f {
+        fail .OutOfRange
+    }
+    let state = anchor.state_bytes.clone()
+    let replay_count: u64 = 0
+    for f in dirty_f..s.current_frame {
+        let (frame_inputs, flags, _) = build_frame_inputs(s, f)
+        s.input_ring[f % s.ring_cap] = RollbackInputSlot {
+            valid: true,
+            frame: f,
+            inputs: frame_inputs.clone(),
+            confirmed_flags: move flags,
+        }
+        state = step_fn(state.view_of(), frame_inputs.view_of())?
+        let hash = blake3_bytes_hex(state.view_of())
+        s.state_ring[(f + 1) % s.ring_cap] = RollbackStateSlot {
+            valid: true,
+            frame: f + 1,
+            state_bytes: state.clone(),
+            blake3_hex: hash,
+        }
+        replay_count += 1
+    }
+    s.earliest_dirty_frame = .None
+    s.rollback_count += 1
+    s.mispredictions += 1
+    if replay_count > s.max_observed_rollback {
+        s.max_observed_rollback = replay_count
+    }
+    (.Some(dirty_f), replay_count)
+}
+
+/// Replay any pending misprediction rollbacks and advance `confirmed_frame`
+/// without advancing `current_frame`.
+pub fn RollbackSession.flush_rollbacks(
+    mut s: RollbackSession,
+    step_fn: ([u8], [PlayerFrameInput]) -> Vec<u8> fails E,
+) -> RollbackStepReport fails { floki_core.FlokiError, E } {
+    let (rolled_from, replay_frames) = execute_pending_rollback(mut s, step_fn)?
+    advance_confirmed_frontier(mut s)
+    RollbackStepReport {
+        frame: s.current_frame,
+        rolled_back_from: rolled_from,
+        replay_frames,
+        confirmed_frame: s.confirmed_frame,
+        state_blake3_hex: s.current_blake3_hex(),
+    }
+}
+
+/// Replay any pending rollback, simulate `current_frame` deterministically using
+/// `step_fn`, store the new snapshot + BLAKE3 checksum, and advance `confirmed_frame`.
+pub fn RollbackSession.advance_frame(
+    mut s: RollbackSession,
+    step_fn: ([u8], [PlayerFrameInput]) -> Vec<u8> fails E,
+) -> RollbackStepReport fails { floki_core.FlokiError, E } {
+    let (rolled_from, replay_frames) = execute_pending_rollback(mut s, step_fn)?
+    let f = s.current_frame
+    let cur_slot = s.state_ring[f % s.ring_cap]
+    if !cur_slot.valid || cur_slot.frame != f {
+        fail .Invalid { field: "rollback.missing_state" }
+    }
+    let (frame_inputs, flags, any_predicted) = build_frame_inputs(s, f)
+    if any_predicted { s.predicted_frames += 1 }
+    s.input_ring[f % s.ring_cap] = RollbackInputSlot {
+        valid: true,
+        frame: f,
+        inputs: frame_inputs.clone(),
+        confirmed_flags: move flags,
+    }
+    let next_state = step_fn(cur_slot.state_bytes.view_of(), frame_inputs.view_of())?
+    let next_hash = blake3_bytes_hex(next_state.view_of())
+    s.state_ring[(f + 1) % s.ring_cap] = RollbackStateSlot {
+        valid: true,
+        frame: f + 1,
+        state_bytes: move next_state,
+        blake3_hex: next_hash.clone(),
+    }
+    s.current_frame = f + 1
+    advance_confirmed_frontier(mut s)
+    RollbackStepReport {
+        frame: s.current_frame,
+        rolled_back_from: rolled_from,
+        replay_frames,
+        confirmed_frame: s.confirmed_frame,
+        state_blake3_hex: next_hash,
+    }
+}
+
+/// Verify local confirmed-frame BLAKE3 checksum against a remote peer's digest.
+/// Returns `.None` when synced, or `.Some(DesyncReport)` on hash mismatch.
+pub fn RollbackSession.verify_remote_checksum(
+    s: RollbackSession, frame: u64, remote_hash: str,
+) -> Option<DesyncReport> fails { floki_core.FlokiError } {
+    if frame > s.confirmed_frame {
+        fail .OutOfRange
+    }
+    let .Some(local_hash) = s.confirmed_hashes.lookup(frame) else {
+        fail .OutOfRange
+    }
+    if local_hash != remote_hash {
+        return .Some(DesyncReport {
+            frame,
+            local_hash,
+            remote_hash: remote_hash.clone(),
+        })
+    }
+    .None
+}
+
+/// Deterministic integer fighting/action arena state for 2-player rollback proofs.
+@derive(Copy, Eq, std.Json)
+pub struct FighterState {
+    pub x_mm: i64
+    pub y_mm: i64
+    pub vx_mm: i64
+    pub vy_mm: i64
+    pub hp: i32
+    pub hitstun_frames: u16
+    pub attack_cooldown: u16
+    pub facing: i8
+}
+
+@derive(Eq, std.Json)
+pub struct FighterArena {
+    pub frame: u64
+    pub p0: FighterState
+    pub p1: FighterState
+}
+
+pub const FIGHTER_BTN_JUMP: u32 = 1u32
+pub const FIGHTER_BTN_ATTACK: u32 = 2u32
+pub const FIGHTER_BTN_DASH: u32 = 4u32
+
+pub fn FighterArena.initial() -> FighterArena {
+    FighterArena {
+        frame: 0,
+        p0: FighterState { x_mm: -2000, y_mm: 0, vx_mm: 0, vy_mm: 0, hp: 1000, hitstun_frames: 0, attack_cooldown: 0, facing: 1 },
+        p1: FighterState { x_mm: 2000, y_mm: 0, vx_mm: 0, vy_mm: 0, hp: 1000, hitstun_frames: 0, attack_cooldown: 0, facing: -1 },
+    }
+}
+
+priv fn push_fighter(mut buf: std.bytes.Bytes, f: FighterState) -> () {
+    buf.push_u64_le(f.x_mm.cast_unsigned())
+    buf.push_u64_le(f.y_mm.cast_unsigned())
+    buf.push_u64_le(f.vx_mm.cast_unsigned())
+    buf.push_u64_le(f.vy_mm.cast_unsigned())
+    buf.push_u32_le(f.hp.cast_unsigned())
+    buf.push_u16_le(f.hitstun_frames)
+    buf.push_u16_le(f.attack_cooldown)
+    buf.push_byte(f.facing.to_u8())
+}
+
+priv fn read_fighter(bytes: [u8], offset: u64) -> FighterState {
+    FighterState {
+        x_mm: std.bytes.load_u64_le(bytes, offset).cast_signed(),
+        y_mm: std.bytes.load_u64_le(bytes, offset + 8).cast_signed(),
+        vx_mm: std.bytes.load_u64_le(bytes, offset + 16).cast_signed(),
+        vy_mm: std.bytes.load_u64_le(bytes, offset + 24).cast_signed(),
+        hp: std.bytes.load_u32_le(bytes, offset + 32).cast_signed(),
+        hitstun_frames: std.bytes.load_u16_le(bytes, offset + 36),
+        attack_cooldown: std.bytes.load_u16_le(bytes, offset + 38),
+        facing: bytes[offset + 40].to_i8(),
+    }
+}
+
+pub fn encode_fighter_arena(arena: FighterArena) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(90)
+    buf.push_u64_le(arena.frame)
+    push_fighter(mut buf, arena.p0)
+    push_fighter(mut buf, arena.p1)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn decode_fighter_arena(bytes: [u8]) -> FighterArena fails { floki_core.FlokiError } {
+    if bytes.len != 90 { fail .Invalid { field: "fighter.bytes_len" } }
+    FighterArena {
+        frame: std.bytes.load_u64_le(bytes, 0),
+        p0: read_fighter(bytes, 8),
+        p1: read_fighter(bytes, 49),
+    }
+}
+
+priv fn step_one_fighter(f: FighterState, inp: PlayerFrameInput) -> FighterState {
+    let out = f
+    if out.attack_cooldown > 0 { out.attack_cooldown -= 1 }
+    if out.hitstun_frames > 0 {
+        out.hitstun_frames -= 1
+        out.vx_mm = (out.vx_mm * 85) / 100
+    } else {
+        let move_dir = std.num.clamp(inp.axis_x.to_i64(), -1, 1)
+        let speed: i64 = if (inp.buttons & FIGHTER_BTN_DASH) != 0 { 160 } else { 85 }
+        out.vx_mm = move_dir * speed
+        if move_dir > 0 { out.facing = 1 } else if move_dir < 0 { out.facing = -1 }
+        if out.y_mm == 0 && (inp.buttons & FIGHTER_BTN_JUMP) != 0 {
+            out.vy_mm = 260
+        }
+    }
+    out.vy_mm -= 20
+    out.x_mm = std.num.clamp(out.x_mm + out.vx_mm, -10_000, 10_000)
+    out.y_mm += out.vy_mm
+    if out.y_mm <= 0 {
+        out.y_mm = 0
+        out.vy_mm = 0
+    }
+    out
+}
+
+priv fn abs_i64_to_u64(v: i64) -> u64 {
+    if v >= 0 {
+        v.cast_unsigned()
+    } else {
+        0u64.wrapping_sub(v.cast_unsigned())
+    }
+}
+
+/// Pure fixed-point step function compatible with `RollbackSession.advance_frame`.
+pub fn step_fighter_arena_bytes(
+    state_bytes: [u8], inputs: [PlayerFrameInput],
+) -> Vec<u8> fails { floki_core.FlokiError } {
+    if inputs.len != 2 { fail .Invalid { field: "fighter.inputs" } }
+    let arena = decode_fighter_arena(state_bytes)?
+    let p0 = step_one_fighter(arena.p0, inputs[0])
+    let p1 = step_one_fighter(arena.p1, inputs[1])
+
+    // Resolve melee attacks with deterministic hit range (1400 mm horizontal, 1200 mm vertical).
+    let p0_atk = p0.hitstun_frames == 0 && p0.attack_cooldown == 0 &&
+        (inputs[0].buttons & FIGHTER_BTN_ATTACK) != 0
+    let p1_atk = p1.hitstun_frames == 0 && p1.attack_cooldown == 0 &&
+        (inputs[1].buttons & FIGHTER_BTN_ATTACK) != 0
+    let dx = abs_i64_to_u64(p1.x_mm - p0.x_mm)
+    let dy = abs_i64_to_u64(p1.y_mm - p0.y_mm)
+
+    let next_p0 = p0
+    let next_p1 = p1
+    if p0_atk {
+        next_p0.attack_cooldown = 8
+        let in_front = (p0.facing > 0 && p1.x_mm >= p0.x_mm) || (p0.facing < 0 && p1.x_mm <= p0.x_mm)
+        if in_front && dx <= 1400 && dy <= 1200 {
+            next_p1.hp = std.num.max(0, next_p1.hp - 75)
+            next_p1.hitstun_frames = 6
+            next_p1.vx_mm = p0.facing.to_i64() * 190
+            next_p1.vy_mm = 90
+        }
+    }
+    if p1_atk {
+        next_p1.attack_cooldown = 8
+        let in_front = (p1.facing > 0 && p0.x_mm >= p1.x_mm) || (p1.facing < 0 && p0.x_mm <= p1.x_mm)
+        if in_front && dx <= 1400 && dy <= 1200 {
+            next_p0.hp = std.num.max(0, next_p0.hp - 75)
+            next_p0.hitstun_frames = 6
+            next_p0.vx_mm = p1.facing.to_i64() * 190
+            next_p0.vy_mm = 90
+        }
+    }
+
+    encode_fighter_arena(FighterArena {
+        frame: arena.frame + 1,
+        p0: next_p0,
+        p1: next_p1,
+    })
+}
+
+/// Deterministic RTS lockstep command kind executed in integer millimetre space.
+@derive(Copy, Eq, std.Json)
+pub enum RtsCommandKind {
+    Noop,
+    Move { target_x_mm: i64, target_z_mm: i64 },
+    Attack { target_unit_id: u32 },
+    Stop,
+}
+
+/// Player-issued RTS lockstep command targeting `[unit_start_id, unit_end_id)`.
+@derive(Copy, Eq, std.Json)
+pub struct RtsCommand {
+    pub player_id: u16
+    pub command_seq: u32
+    pub turn: u64
+    pub unit_start_id: u32
+    pub unit_end_id: u32
+    pub kind: RtsCommandKind
+}
+
+/// Fixed-point (`i64` mm) deterministic RTS unit state.
+@derive(Copy, Eq, std.Json)
+pub struct RtsUnit {
+    pub unit_id: u32
+    pub owner_id: u16
+    pub pos_x_mm: i64
+    pub pos_z_mm: i64
+    pub target_x_mm: i64
+    pub target_z_mm: i64
+    pub attack_target_id: u32 = 0
+    pub hp: i32 = 100
+    pub speed_mm_per_tick: i32 = 120
+    pub attack_damage: i32 = 10
+    pub attack_range_mm: i64 = 2000
+    pub moving: bool = false
+}
+
+/// Deterministic 10k-unit capable fixed-point RTS world.
+@derive(Eq)
+pub struct RtsWorld {
+    pub tick: u64 = 0
+    pub units: Vec<RtsUnit> = []
+}
+
+priv fn integer_dist_2d_mm(dx: i64, dz: i64) -> u64 {
+    let ax = abs_i64_to_u64(dx)
+    let az = abs_i64_to_u64(dz)
+    if ax == 0 { return az }
+    if az == 0 { return ax }
+    let shift: u64 = 0
+    let sx = ax
+    let sz = az
+    while sx > 3_000_000_000u64 || sz > 3_000_000_000u64 {
+        sx = sx >> 1
+        sz = sz >> 1
+        shift += 1
+    }
+    let root = std.u64.isqrt(sx * sx + sz * sz)
+    root << shift
+}
+
+priv fn signed_scale_div_mm(delta: i64, num: u64, den: u64) -> i64 {
+    if delta == 0 || num == 0 || den == 0 { return 0 }
+    let mag = abs_i64_to_u64(delta)
+    let scaled = if mag <= 4_000_000_000u64 && num <= 4_000_000_000u64 {
+        (mag * num) / den
+    } else {
+        // Overflow-safe fallback for extreme LWC deltas.
+        let q = mag / den
+        let r = mag % den
+        q.saturating_mul(num).saturating_add((r.saturating_mul(num)) / den)
+    }
+    let clamped = if scaled > std.i64.MAX.cast_unsigned() {
+        std.i64.MAX.cast_unsigned()
+    } else {
+        scaled
+    }
+    if delta < 0 { -(clamped.cast_signed()) } else { clamped.cast_signed() }
+}
+
+priv fn find_unit_index(units: [RtsUnit], unit_id: u32) -> Option<u64> {
+    if unit_id == 0 { return .None }
+    let direct = (unit_id - 1).to_u64()
+    if direct < units.len && units[direct].unit_id == unit_id {
+        return .Some(direct)
+    }
+    for i in 0u64..units.len {
+        if units[i].unit_id == unit_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apply_range_move(mut world: RtsWorld, cmd: RtsCommand, target_x_mm: i64, target_z_mm: i64) -> () {
+    let n = world.units.len()
+    if n == 0 || cmd.unit_start_id >= cmd.unit_end_id { return }
+    let contiguous = world.units[0].unit_id == 1 && world.units[n - 1].unit_id == n.to_u32()
+    let lo: u64 = if contiguous && cmd.unit_start_id > 0 { (cmd.unit_start_id - 1).to_u64() } else { 0 }
+    let hi: u64 = if contiguous { std.num.min(n, cmd.unit_end_id.to_u64()) } else { n }
+    if lo >= hi { return }
+    for i in lo..hi {
+        let u = world.units[i]
+        if u.unit_id >= cmd.unit_start_id && u.unit_id < cmd.unit_end_id &&
+            u.owner_id == cmd.player_id && u.hp > 0 {
+            u.target_x_mm = target_x_mm
+            u.target_z_mm = target_z_mm
+            u.attack_target_id = 0
+            u.moving = true
+            world.units[i] = u
+        }
+    }
+}
+
+priv fn apply_range_attack(mut world: RtsWorld, cmd: RtsCommand, target_unit_id: u32) -> () {
+    let n = world.units.len()
+    if n == 0 || cmd.unit_start_id >= cmd.unit_end_id || target_unit_id == 0 { return }
+    let contiguous = world.units[0].unit_id == 1 && world.units[n - 1].unit_id == n.to_u32()
+    let lo: u64 = if contiguous && cmd.unit_start_id > 0 { (cmd.unit_start_id - 1).to_u64() } else { 0 }
+    let hi: u64 = if contiguous { std.num.min(n, cmd.unit_end_id.to_u64()) } else { n }
+    if lo >= hi { return }
+    for i in lo..hi {
+        let u = world.units[i]
+        if u.unit_id >= cmd.unit_start_id && u.unit_id < cmd.unit_end_id &&
+            u.owner_id == cmd.player_id && u.hp > 0 && u.unit_id != target_unit_id {
+            u.attack_target_id = target_unit_id
+            world.units[i] = u
+        }
+    }
+}
+
+priv fn apply_range_stop(mut world: RtsWorld, cmd: RtsCommand) -> () {
+    let n = world.units.len()
+    if n == 0 || cmd.unit_start_id >= cmd.unit_end_id { return }
+    let contiguous = world.units[0].unit_id == 1 && world.units[n - 1].unit_id == n.to_u32()
+    let lo: u64 = if contiguous && cmd.unit_start_id > 0 { (cmd.unit_start_id - 1).to_u64() } else { 0 }
+    let hi: u64 = if contiguous { std.num.min(n, cmd.unit_end_id.to_u64()) } else { n }
+    if lo >= hi { return }
+    for i in lo..hi {
+        let u = world.units[i]
+        if u.unit_id >= cmd.unit_start_id && u.unit_id < cmd.unit_end_id &&
+            u.owner_id == cmd.player_id {
+            u.moving = false
+            u.attack_target_id = 0
+            world.units[i] = u
+        }
+    }
+}
+
+/// Apply canonically ordered commands to `world`, enforcing player ownership on each unit.
+pub fn RtsWorld.apply_commands(mut world: RtsWorld, commands: [RtsCommand]) -> () {
+    for cmd in commands {
+        match cmd.kind {
+            .Noop => {},
+            .Move { target_x_mm, target_z_mm } => apply_range_move(mut world, cmd, target_x_mm, target_z_mm),
+            .Attack { target_unit_id } => apply_range_attack(mut world, cmd, target_unit_id),
+            .Stop => apply_range_stop(mut world, cmd),
+        }
+    }
+}
+
+/// Step all units deterministically by one fixed-point tick (movement + simultaneous attack damage).
+pub fn RtsWorld.step_tick(mut world: RtsWorld) -> () {
+    let n = world.units.len()
+    let damage_accum = Vec.filled<i32>(n, 0)
+
+    for i in 0u64..n {
+        let u = world.units[i]
+        if u.hp <= 0 { continue }
+        if u.attack_target_id != 0 {
+            if find_unit_index(world.units.view_of(), u.attack_target_id) is .Some(t_idx) {
+                let target = world.units[t_idx]
+                if target.hp <= 0 {
+                    u.attack_target_id = 0
+                } else {
+                    let dx = target.pos_x_mm.saturating_sub(u.pos_x_mm)
+                    let dz = target.pos_z_mm.saturating_sub(u.pos_z_mm)
+                    let dist = integer_dist_2d_mm(dx, dz)
+                    let range_u64 = if u.attack_range_mm > 0 { u.attack_range_mm.cast_unsigned() } else { 0u64 }
+                    if dist <= range_u64 {
+                        damage_accum[t_idx] = damage_accum[t_idx].saturating_add(u.attack_damage)
+                    } else if u.speed_mm_per_tick > 0 {
+                        let spd = u.speed_mm_per_tick.to_u64()
+                        u.pos_x_mm = u.pos_x_mm.saturating_add(signed_scale_div_mm(dx, spd, dist))
+                        u.pos_z_mm = u.pos_z_mm.saturating_add(signed_scale_div_mm(dz, spd, dist))
+                    }
+                }
+            } else {
+                u.attack_target_id = 0
+            }
+        } else if u.moving && u.speed_mm_per_tick > 0 {
+            let dx = u.target_x_mm.saturating_sub(u.pos_x_mm)
+            let dz = u.target_z_mm.saturating_sub(u.pos_z_mm)
+            let dist = integer_dist_2d_mm(dx, dz)
+            let spd = u.speed_mm_per_tick.to_u64()
+            if dist <= spd {
+                u.pos_x_mm = u.target_x_mm
+                u.pos_z_mm = u.target_z_mm
+                u.moving = false
+            } else {
+                u.pos_x_mm = u.pos_x_mm.saturating_add(signed_scale_div_mm(dx, spd, dist))
+                u.pos_z_mm = u.pos_z_mm.saturating_add(signed_scale_div_mm(dz, spd, dist))
+            }
+        }
+        world.units[i] = u
+    }
+
+    for i in 0u64..n {
+        let dmg = damage_accum[i]
+        if dmg > 0 {
+            let u = world.units[i]
+            u.hp = std.num.max(0, u.hp - dmg)
+            if u.hp == 0 {
+                u.moving = false
+                u.attack_target_id = 0
+            }
+            world.units[i] = u
+        }
+    }
+    world.tick += 1
+}
+
+/// Bit-exact 64-hex BLAKE3 digest over the entire RTS world state.
+pub fn RtsWorld.blake3_hex(world: RtsWorld) -> str {
+    let h = std.hash.Blake3.new()
+    let header = std.bytes.Bytes.with_capacity(32)
+    header.push_str("floki.netcode.rts.v1\0")
+    header.push_u64_le(world.tick)
+    header.push_u64_le(world.units.len())
+    h.update(header.view_of())
+
+    let row = std.bytes.Bytes.with_capacity(64)
+    for u in world.units {
+        row.clear()
+        row.push_u32_le(u.unit_id)
+        row.push_u16_le(u.owner_id)
+        row.push_u64_le(u.pos_x_mm.cast_unsigned())
+        row.push_u64_le(u.pos_z_mm.cast_unsigned())
+        row.push_u64_le(u.target_x_mm.cast_unsigned())
+        row.push_u64_le(u.target_z_mm.cast_unsigned())
+        row.push_u32_le(u.attack_target_id)
+        row.push_u32_le(u.hp.cast_unsigned())
+        row.push_byte(if u.moving { 1 } else { 0 })
+        h.update(row.view_of())
+    }
+    std.enc.hex_str(h.finish())
+}
+
+/// Wire batch of one player's RTS commands committed for a specific lockstep turn.
+@derive(Eq, std.Json)
+pub struct LockstepTurnBatch {
+    pub turn: u64
+    pub player_id: u16
+    pub commands: Vec<RtsCommand>
+}
+
+/// Outcome of attempting to execute the current lockstep turn.
+@derive(Eq, std.Json)
+pub enum LockstepTurnResult {
+    Stalled { waiting_turn: u64, missing_players: Vec<u16> },
+    Executed { turn: u64, commands_applied: u64, ticks_executed: u64, state_blake3_hex: str },
+}
+
+priv fn lockstep_batch_key(turn: u64, player_id: u16) -> u64 {
+    (turn << 16) | player_id.to_u64()
+}
+
+priv fn cmp_rts_command_canonical(a: RtsCommand, b: RtsCommand) -> Ordering {
+    let c0 = a.player_id.cmp(b.player_id)
+    if c0 != .Equal { return c0 }
+    a.command_seq.cmp(b.command_seq)
+}
+
+/// Deterministic RTS lockstep turn scheduler collecting all peers' commands,
+/// stalling cleanly on missing batches, sorting canonically by `(player_id, command_seq)`,
+/// and verifying per-turn BLAKE3 consensus hashes.
+pub struct LockstepSession {
+    priv num_players: u16
+    priv local_player: u16
+    priv turn_ticks: u64
+    priv command_delay_turns: u64
+    priv current_turn: u64 = 0
+    priv received_batches: Map<u64, Vec<RtsCommand>> = Map.new()
+    priv turn_hashes: Map<u64, str> = Map.new()
+    priv stall_count: u64 = 0
+}
+
+pub fn LockstepSession.new(
+    num_players: u16,
+    local_player: u16,
+    turn_ticks: u64,
+    command_delay_turns: u64,
+) -> LockstepSession fails { floki_core.FlokiError } {
+    if num_players < 2 || local_player >= num_players || turn_ticks == 0 {
+        fail .Invalid { field: "lockstep.config" }
+    }
+    let received_batches = Map.new<u64, Vec<RtsCommand>>()
+    // Pre-populate empty batches for initial command-delay turns so turn 0 starts without stalling.
+    for t in 0u64..command_delay_turns {
+        for p in 0u16..num_players {
+            received_batches.insert(lockstep_batch_key(t, p), [])
+        }
+    }
+    LockstepSession {
+        num_players,
+        local_player,
+        turn_ticks,
+        command_delay_turns,
+        received_batches: move received_batches,
+    }
+}
+
+pub fn LockstepSession.current_turn(s: LockstepSession) -> u64 { s.current_turn }
+pub fn LockstepSession.stall_count(s: LockstepSession) -> u64 { s.stall_count }
+
+pub fn LockstepSession.turn_blake3_hex(s: LockstepSession, turn: u64) -> Option<str> {
+    s.turn_hashes.lookup(turn)
+}
+
+/// Queue local player commands for `current_turn + command_delay_turns` and return
+/// the `LockstepTurnBatch` to broadcast to all remote peers.
+pub fn LockstepSession.queue_local_commands(
+    mut s: LockstepSession, commands: [RtsCommand],
+) -> LockstepTurnBatch fails { floki_core.FlokiError } {
+    let target_turn = s.current_turn + s.command_delay_turns
+    let stamped = Vec.with_capacity<RtsCommand>(commands.len)
+    for c in commands {
+        let item = c
+        item.player_id = s.local_player
+        item.turn = target_turn
+        stamped.push(item)
+    }
+    stamped.sort_by { a, b => cmp_rts_command_canonical(a, b) }
+    let key = lockstep_batch_key(target_turn, s.local_player)
+    if s.received_batches.contains(key) {
+        fail .Invalid { field: "lockstep.duplicate_local_turn" }
+    }
+    s.received_batches.insert(key, stamped.clone())
+    LockstepTurnBatch {
+        turn: target_turn,
+        player_id: s.local_player,
+        commands: move stamped,
+    }
+}
+
+/// Receive a peer's committed command batch for `batch.turn`.
+pub fn LockstepSession.receive_turn_batch(
+    mut s: LockstepSession, batch: LockstepTurnBatch,
+) -> () fails { floki_core.FlokiError } {
+    if batch.player_id >= s.num_players {
+        fail .Invalid { field: "lockstep.player_id" }
+    }
+    if batch.turn < s.current_turn {
+        fail .Invalid { field: "lockstep.past_turn" }
+    }
+    let cleaned = Vec.with_capacity<RtsCommand>(batch.commands.len())
+    for c in batch.commands {
+        if c.player_id != batch.player_id || c.turn != batch.turn {
+            fail .Invalid { field: "lockstep.command_owner_or_turn" }
+        }
+        cleaned.push(c)
+    }
+    cleaned.sort_by { a, b => cmp_rts_command_canonical(a, b) }
+    let key = lockstep_batch_key(batch.turn, batch.player_id)
+    if s.received_batches.get_view(key) is .Some(existing) {
+        if existing.to_owned() == cleaned { return }
+        fail .Invalid { field: "lockstep.conflicting_batch" }
+    }
+    s.received_batches.insert(key, move cleaned)
+}
+
+/// Execute `current_turn` once all peers have delivered their turn batches;
+/// otherwise stall cleanly and report which players are still missing.
+pub fn LockstepSession.try_step_turn(
+    mut s: LockstepSession, mut world: RtsWorld,
+) -> LockstepTurnResult {
+    let turn = s.current_turn
+    let missing: Vec<u16> = []
+    for p in 0u16..s.num_players {
+        if !s.received_batches.contains(lockstep_batch_key(turn, p)) {
+            missing.push(p)
+        }
+    }
+    if !missing.is_empty() {
+        s.stall_count += 1
+        return .Stalled { waiting_turn: turn, missing_players: move missing }
+    }
+
+    let merged: Vec<RtsCommand> = []
+    for p in 0u16..s.num_players {
+        let key = lockstep_batch_key(turn, p)
+        if s.received_batches.remove(key) is .Some(cmds) {
+            for c in cmds {
+                merged.push(c)
+            }
+        }
+    }
+    merged.sort_by { a, b => cmp_rts_command_canonical(a, b) }
+    let applied = merged.len()
+    world.apply_commands(merged.view_of())
+    for _ in 0u64..s.turn_ticks {
+        world.step_tick()
+    }
+    let digest = world.blake3_hex()
+    s.turn_hashes.insert(turn, digest.clone())
+    s.current_turn = turn + 1
+    .Executed {
+        turn,
+        commands_applied: applied,
+        ticks_executed: s.turn_ticks,
+        state_blake3_hex: digest,
+    }
+}
+
+/// Compare local BLAKE3 digest for a completed turn against a remote peer's digest.
+pub fn LockstepSession.verify_peer_turn_hash(
+    s: LockstepSession, turn: u64, remote_hash: str,
+) -> Option<DesyncReport> fails { floki_core.FlokiError } {
+    let .Some(local_hash) = s.turn_hashes.lookup(turn) else {
+        fail .OutOfRange
+    }
+    if local_hash != remote_hash {
+        return .Some(DesyncReport {
+            frame: turn,
+            local_hash,
+            remote_hash: remote_hash.clone(),
+        })
+    }
+    .None
+}
