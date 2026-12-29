@@ -28,11 +28,15 @@ The first `sun_gain.len()` triangles form the bed. Entry `sun_gain[i][j]` belong
 
 The [light calculation](../pkg/render/spindrift_sun.blood) uses the normals on the moving [water mesh](../pkg/render/spindrift_surface.blood). Snell refraction directs ray bundles onto the triangulated bed. Four equal source areas per cell deposit flux with normalized tent weights. Contributions add where the projected surface folds. The receiver normal accounts for the footprint of a flat interface on a slope. The coarse outer perimeter tapers to unit gain.
 
-The gain buffer omits visibility, Fresnel loss and absorption. The film consumer must bind it and transmit shadow rays through water for the complete effect. A renderer that treats every water crossing as opaque will shadow the pool floor. The geometry and gain buffer can be tested independently of that renderer.
+The [scene builder](../pkg/render/spindrift.blood) transfers each gain into the corresponding floor vertex. It enables solar transmission through the water. The [camera](film-studies.md) computes visibility, Fresnel loss and absorption along the straight shadow ray. The gain affects direct sunlight only. Use the separate gain array for inspection. Applying it again would count the focusing twice.
 
 ### Select mineral surfaces
 
+The pool, breaking sheet and spray use a cell spacing of about 4.2 mm. Their [light response](../pkg/gpu/film_whitewater.blood) follows the transported foam displacement. Moving that pattern changes how the froth scatters light, while its coverage still controls how much light reaches the bed.
+
 The half-open interval `rock_start..rock_start + rock_count` contains the outcrops and gravel. The breaking sheet changes length, so read both fields from each exposure. Use a world-space mineral response only within this interval. Stone grain ranges from 430 to 950 per metre. The bed uses 314 per metre and the shell colonies use at least 1,100 per metre. Neither belongs to the stone interval.
+
+The scene already binds [mineral shading](../pkg/gpu/film_mineral.blood) over this range. Check the packed liquid fraction in `contact.liquid` just above the waterline. Wet patches should pick up a reflection of the opposite wall. Compare the dry ridges against the same stone after the wash. Their fine grain stays anchored in metres.
 
 ### Bind surface foam
 

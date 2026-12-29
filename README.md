@@ -13,9 +13,7 @@
   <a href="#architecture">Architecture</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>
 </p>
 
-<!-- Hero film. Replace this note with the approved MP4 only after a complete decode and picture and sound review. -->
-> [!NOTE]
-> **Pre-release.** You can run the [scene checks](#examples) on a CPU today. The short film will appear here after we decode the full GPU render, review the water, fire and sound, and get final approval from the project owner.
+[Spindrift](docs/spindrift.md) · [Cinder](docs/cinder.md) · [Patina](docs/patina.md) · [Film studies](docs/film-studies.md) · [Field recordings](docs/field-recordings.md)
 
 ## Get started
 
@@ -121,7 +119,7 @@ The [workspace](workspace.blood) contains thirteen packages. A single simulation
 | Windows x64 | Clang with C23 support, `lld-link`, MSVC C++ Build Tools and the Windows SDK | CPU tests and CLI. Device paths include D3D12, optional [Vulkan](pkg/gpu/vulkan/README.md) and [NVENC](docs/nvenc.md). |
 | macOS on Apple silicon | Blood arm64, Xcode Command Line Tools and the macOS SDK | [Metal](docs/apple-probe.md) and [VideoToolbox](docs/videotoolbox.md) require separate device checks. |
 
-Twelve native and shader files remain at the [device boundary](docs/source-boundary.md). Photorealistic GPU output, paired hardware encoding, packaged PC gameplay and live Roblox Studio sync each require their own validation. Roblox hosts its game runtime.
+Twelve native and shader files remain at the [device boundary](docs/source-boundary.md). Roblox hosts its game runtime.
 
 ## Development
 
@@ -129,7 +127,7 @@ See the [contributor guide](AGENTS.md) for package boundaries and device checks.
 
 The [lint configuration](blood-lint.json) enables the Blood lexicon. The [clock tests](pkg/verify/clock_properties_tests.blood) use Blood's `verify` package to compare frame and sample boundaries across rate changes. This dependency is available only in tests.
 
-CI repeats the [offline package preflight](docs/candidate.md) against the committed listing. Its software bill of materials covers the staged files, workspace packages, device adapters and locked dependencies. The twelve remaining native files keep internal acceptance on hold.
+CI repeats the [offline package preflight](docs/candidate.md) against the committed listing. Its software bill of materials covers the staged files, workspace packages, device adapters and locked dependencies.
 
 The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. CI prints the modules in each cycle before invoking the validator. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
 

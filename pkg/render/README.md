@@ -10,7 +10,23 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
+Use the scene from a Spindrift exposure directly. It includes the resolved foam weights and the horizontal drift used by the optical layer. The separate arrays let a host inspect the transport without reading a device buffer. The interval beginning at `foam_start` covers the pool, [breaking sheet](spindrift_lip.blood) and [spray](spindrift_spray.blood). It ends at `rock_start`. These liquid triangles set `texture_scale` to 240 per metre to resolve the direct highlights and the air films. The submerged pockets keep a smooth interface. The [sediment pass](spindrift_silt.blood) adjusts the bed material at gravel contacts before the shutter opens. It leaves the sunlight gain independent.
+
+For a shoreline check, inspect the [swash](spindrift_shore.blood) at the moving waterline and the [fragments](spindrift_spall.blood) on the rock. Use `rock_start` and `rock_count` from the current exposure. The preceding lip grows during the break, so the first rock index can change across the shutter.
+
+The [return currents](spindrift_boil.blood) move emerging foam away from the rising water. Watch the openings develop after the crest and follow [the ripples](spindrift_ripples.blood) through refraction and focused sunlight on the sand.
+
+The [wetting model](spindrift_mineral.blood) combines the height of the moving interface, recent run-up and capillary rise. At exposed stone vertices, `contact.liquid` gives the remaining film fraction. Submerged rock keeps its dark pigment while the free surface handles refraction. Shells and sand use separate materials.
+
+Supply the apparent solar radius and path extinction with the scene. The [camera](../gpu/README.md#atmospheric-and-liquid-transport) uses these for the same light along reflected and transmitted paths. The lamp retains its original mist density of 0.31 per metre.
+
+Use the [film studies](../../docs/film-studies.md) for a repeatable camera and audio edit. A Spindrift exposure carries incident flux on the sand and transmits direct sunlight through the water. Cinder advances the combustion volume on the same clock as its geometry. Patina accepts a complete finish catalog per shutter.
+
 Call [`cinder_scene(seconds)`](cinder.blood) for one [Cinder](../../docs/cinder.md) shutter sample from 0 through 5 seconds. The [vent locations](cinder_fuel.blood) follow the same growth lines as the fissures. The [volume builder](cinder_volume.blood) converts mass, temperature and power into cell-centred film coefficients.
+
+The [fire volume](cinder_volume.blood) divides a reacting jet between two curved sheets. Each smouldering source feeds a main plume and a narrower filament. Check for a dimmer centre between the hot sheets.
+
+The [ash flakes](cinder_peel.blood) curl away from the crown along the grain. Their ridges and undersides are geometry. Check them against the glowing gaps at the crack and again after the smoke clears.
 
 Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a checked snapshot to [measure Cinder scene construction](cinder_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
 
@@ -20,9 +36,9 @@ Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a 
 
 [Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. [Run the controls](../../docs/spindrift.md#reproduce-the-controls) to check refraction, sight lines and the air-to-foam transition or measure host preparation.
 
-[Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal.
+[Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal. Its [contact surface](patina_impact.blood) redistributes water into a spreading sheet and raised fingers. [The mesh](patina_sheet.blood) preserves the volume of the main drop after subtracting the detached beads. The [bevelled pointer](patina_pointer.blood) rotates under the crystal.
 
-Use `patina_clock(seconds)` to sample another moving object in the same retimed shot. The contact is at 2.5 seconds on both clocks.
+Use `patina_clock(seconds)` to sample another moving object in the same retimed shot. The contact is at 2.5 seconds on both clocks. [Patina's motion guide](patina_motion.blood) projects the falling crown and spreading rim through the lens. Multiply `patina_travel(open_s, close_s)` by the image height to estimate travel in pixels.
 
 ## Reuse a physical finish
 

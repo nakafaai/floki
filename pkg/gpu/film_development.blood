@@ -1,0 +1,143 @@
+namespace floki_gpu
+
+/// Average the shutter samples in linear space before uploading the negative.
+/// The count is the actual number of primary rays represented by each pair
+/// of moments. The seed belongs to the display frame, independent of tiles.
+@derive(Copy, Eq)
+pub struct FilmDevelopment {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub seed: u32
+}
+
+pub fn film_development_kernels() -> Vec<DxComputeKernel> {
+    [.Reconstruct, .PoolLight, .SpreadLight, .Display]
+}
+
+@derive(Copy)
+priv struct LightLevel {
+    width: u32
+    height: u32
+    index: u64
+}
+
+priv fn film_negative_pixels(frame: FilmDevelopment) -> u64 fails { DxComputeError } {
+    let count = frame.width.to_u64() * frame.height.to_u64()
+    if frame.width < 8 || frame.height < 8 || frame.width > 8192 || frame.height > 8192 ||
+        count > DX_COMPUTE_MAX_GROUPS * 64 || frame.samples == 0 || frame.samples > 65536 {
+        fail .Invalid { field: "film.extent" }
+    }
+    count
+}
+
+// A level covers the whole sensor. The final row and column of an odd
+// level repeat their edge sample to keep reads inside the source.
+priv fn film_scatter_graph(mut plan: DxComputePlan, negative: u64, frame: FilmDevelopment)
+    -> u64 fails { DxComputeError } {
+    let levels = Vec.with_capacity<LightLevel>(8)
+    let w = frame.width
+    let h = frame.height
+    let input = negative
+    while w > 3 && h > 3 && levels.len() < 8 {
+        let horizontal = (w + 1) / 2
+        let vertical = (h + 1) / 2
+        let pixels = horizontal * vertical
+        let out = dx_compute_storage(mut plan, pixels.to_u64() * 16)
+        let first: u32 = if levels.is_empty() { 1 } else { 0 }
+        dx_compute_stage(mut plan, .PoolLight, [pixels, w, h, first], [input, out])?
+        levels.push(LightLevel { width: horizontal, height: vertical, index: out })
+        w = horizontal
+        h = vertical
+        input = out
+    }
+    let i = levels.len() - 1
+    while i != 0 {
+        i -= 1
+        let level = levels[i]
+        let pixels = level.width * level.height
+        let out = dx_compute_storage(mut plan, pixels.to_u64() * 16)
+        dx_compute_stage(mut plan, .SpreadLight, [pixels, level.width, level.height, 0],
+            [level.index, input, out])?
+        input = out
+    }
+    input
+}
+
+priv fn film_input_rows(pixels: [floki_core.LinearRgb], moments: [FilmMoments], samples: u32)
+    -> (Vec<u8>, Vec<u8>) fails { DxComputeError } {
+    let colors = Vec.with_capacity<u8>(pixels.len * 16)
+    let stats = Vec.with_capacity<u8>(pixels.len * 16)
+    for i in 0..pixels.len {
+        let c = pixels[i]
+        let m = moments[i]
+        if !film_triple([c.r, c.g, c.b], 0.0, 1e8) || !film_valid_moments(m) { fail .Invalid { field: "film.samples" } }
+        colors.push_u32_le(std.f32.to_bits(c.r))
+        colors.push_u32_le(std.f32.to_bits(c.g))
+        colors.push_u32_le(std.f32.to_bits(c.b))
+        colors.push_u32_le(0)
+        stats.push_u32_le(std.f32.to_bits(m.luminance))
+        stats.push_u32_le(std.f32.to_bits(m.second))
+        stats.push_u32_le(std.f32.to_bits(m.radius))
+        stats.push_u32_le(std.f32.to_bits(samples.to_f32()))
+    }
+    (move colors, move stats)
+}
+
+/// Plan two radial reconstruction steps, a glare pyramid and one display
+/// transform. All intermediate images stay in device-local storage.
+pub fn FilmDevelopment.plan(frame: FilmDevelopment, pixels: [floki_core.LinearRgb],
+    moments: [FilmMoments], budget: Budget) -> DxComputePlan fails { DxComputeError } {
+    let count = film_negative_pixels(frame)?
+    if pixels.len != count || moments.len != count { fail .Invalid { field: "film.negative" } }
+    let expected = frame.schedule()?
+    if !budget.admits(expected.committed_bytes) { fail .Budget { requested: expected.committed_bytes } }
+    let (colors, stats) = film_input_rows(pixels, moments, frame.samples)?
+    let plan = DxComputePlan {}
+    let input = dx_compute_initial(mut plan, move colors)
+    let guide = dx_compute_initial(mut plan, move stats)
+    for stride in [1u32, 2] {
+        let out = dx_compute_storage(mut plan, count * 16)
+        dx_compute_stage(mut plan, .Reconstruct, [count.to_u32(), frame.width, frame.height, stride],
+            [input, guide, out])?
+        input = out
+    }
+    let scatter = film_scatter_graph(mut plan, input, frame)?
+    let print = dx_compute_storage(mut plan, count * 16)
+    dx_compute_stage(mut plan, .Display, [count.to_u32(), frame.width, frame.height, frame.seed],
+        [input, scatter, print])?
+    plan.buffers[print].output = .Some(.Display)
+    dx_compute_commit(mut plan, budget)?
+    if plan.schedule() != expected { fail .Invalid { field: "film.schedule" } }
+    plan
+}
+
+priv fn film_row_code(raw: [u8], i: u64, seed: u32) -> u32 fails { DxComputeError } {
+    let color = std.bytes.load_u32_le(raw, i * 16)
+    if color >> 24 != 255 || binary_word(raw, i * 16 + 4) != i + 1 ||
+        binary_word(raw, i * 16 + 8) != seed.to_u64() || binary_word(raw, i * 16 + 12) != 4294967295 - color.to_u64() {
+        fail .InvalidOutput { field: "film.print", word: i * 4 }
+    }
+    color
+}
+
+priv fn film_print_rows(plan: DxComputePlan, raw: [u8]) fails { DxComputeError } {
+    let at = dx_compute_pass(plan, .Display)?
+    let h = plan.passes[at].words
+    if raw.len != 16 * h[0].to_u64() { fail .Invalid { field: "film.print" } }
+    for i in 0..h[0].to_u64() { let _ = film_row_code(raw, i, h[3])? }
+}
+
+/// A validated display row contains packed RGBA8 followed by the pixel
+/// ordinal, frame seed and colour complement. Preserve these tags through
+/// readback and reject even an otherwise valid row from another frame.
+pub fn FilmDevelopment.rgba(frame: FilmDevelopment, report: DxComputeReport) -> Vec<u8> fails { DxComputeError } {
+    let count = film_negative_pixels(frame)?
+    let rows = report.output(.Display)?
+    if report.fence_value != 1 || rows.len != count * 16 { fail .Invalid { field: "film.readback" } }
+    let bytes = Vec.with_capacity<u8>(count * 4)
+    for i in 0..count {
+        bytes.push_u32_le(film_row_code(rows, i, frame.seed)?)
+    }
+    bytes
+}

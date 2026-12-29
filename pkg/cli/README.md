@@ -240,17 +240,49 @@ These Windows diagnostics produce no frames. Check for exit 0 and a matching dev
 
 ## Check sunlight through a flat interface
 
+The same command checks full aeration from both sides of the water. Read `foam_shadow` for the residual direct light under the patch and `foam_radiance` for the maximum error in the lit surface response. Both quantities are errors in linear light.
+
 After [building and auditing the film shader](../../docs/rainlight.md), run the camera against a small grey receiver on an authorized DXR device. Pass the shader directory and the adapter index.
 
 ```text
 floki sun-check . --enable-hardware 0
 ```
 
+With a dark sky and the light sources off, an emissive ceiling illuminates a grey receiver. Its red, green and blue values must be 0.5, 0.25 and 0.125. A black sheet must remove that response. The `mesh_radiance` field reports the largest error across both controls.
+
 The [check](solar_check.blood) compares all 64 linear pixels in each control. Light travels through ten centimetres of tinted liquid at normal incidence. The expected red, green and blue ratios are 0.24, 0.48 and 0.96. A focused footprint triples the ratios. An opaque blocker above the water must still cast a shadow. Changing solar gain must leave illumination from the local source unchanged.
 
 The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
 
+The [whitewater control](whitewater_check.blood) holds foam coverage at one, moves the air cells by 7 mm along X and 3 mm back along Z, and repeats the first exposure. The report gives the minimum and maximum green response, the mean absolute change under drift and the largest green replay error. The green response must span more than 0.01 and drift by more than 0.001 on average. All channels must replay exactly.
+
+For `mineral_reflection`, the [camera control](solar_check.blood) places black stone under a uniform emitting ceiling. A dry patch should return black. Covering the surface with water should reflect the normal-incidence fraction for an index of 1.333. The middle sample uses 512 of 1,023 levels. The report records the maximum absolute channel error across all three exposures, with the same limit.
+
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
+
+## Reproduce a five-second film study
+
+A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
+
+Choose `spindrift`, `cinder` or `patina`. The [shot guide](../../docs/film-studies.md) covers the camera, finish catalog, recording manifests and event times. Run the plan first to list the expected inputs. Rendering requires an explicit DXR device. Planning and sound work offline.
+
+```text
+floki study shaders [SHADER_DIR]
+floki study print-check SHADER_DIR --enable-hardware INDEX
+floki study NAME plan [WIDTH SAMPLES]
+floki study NAME sound RECORDINGS NEW_DIRECTORY
+floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX [--catalog FILE]
+floki study patina catalog
+floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
+```
+
+Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
+
+Use [`study shaders`](study_display.blood) without a path to get the four display compiler recipes. Pass a directory to check their files offline. [`print-check`](study_print_check.blood) runs two light patterns and one replay through the selected GPU. A missing or mismatched module stops the study before exposure.
+
+The [capture loop](film_capture.blood) uses one DXR pipeline for all the exposure times in a frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
+
+Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
 ## Expose Rainlight on Windows
 

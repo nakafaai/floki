@@ -126,11 +126,39 @@ Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_sola
 
 The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
 
+## Water films on stone
+
+Set a stationary triangle's material to `.Mineral`. Give it a `texture_scale` from 1 to 4,096 grains per metre. Supply the liquid fraction at each corner in `contact.liquid`. Foam, artwork, scorch, bevel neighbours and finish indices must stay zero. The [upload](film_rows.blood) stores the three fractions as ten-bit values in the fourth material word.
+
+The [mineral shader](film_mineral.blood) projects three scales of slope onto the tangent plane. It fades unresolved grain into the roughness term using the projected footprint. The water fraction reduces the exposed relief. It redirects a Fresnel fraction of the diffuse sky estimate into a reflection ray. On secondary paths, the same coating attenuates the continuation. This thin film changes reflection without adding another refracting shell. Use a liquid volume for standing water.
+
+## Light from a hot surface
+
+A triangle with `.Light` supplies linear radiance on both sides. The [film shader](film_program.blood) traces one cosine-weighted ray from each diffuse receiver. If the nearest hit emits light, its interpolated, textured radiance replaces the sky estimate for that direction. Homogeneous haze attenuates the path. On a rough conductor only the worn fraction uses this estimate. A dark surface between the receiver and the emitter prevents the contribution.
+
+This path samples visible emitters directly. It does not follow a second diffuse bounce or refract through a window. The separate camera and reflection paths still integrate the volume and traverse liquid interfaces.
+
+## Atmospheric and liquid transport
+
+Use `sun_radius` for the tangent of the light's apparent half-angle. Zero selects parallel rays. `haze` is the homogeneous extinction in inverse metres along finite paths. The voxel volume integrates separately. A [curl field](film_vorticity.blood) displaces lookup points for combustion and tapers at the lattice bounds. This adds unresolved optical motion without changing the solved parcel history.
+
+For each liquid triangle, supply a coverage from zero to one in each vertex's `foam` field. [The camera](film_surface_light.blood) stores three ten-bit fractions in the fourth material word. Solid surfaces reserve that word for their finish table. A moving pattern follows the horizontal tracer displacement in `foam_drift` (X and Z in metres). Pores inside the patch trade transmission and specular response for diffuse scatter. Full coverage blocks the direct shadow ray. Clear water retains the focused sunlight from the receiver.
+
+On a liquid face, leave `texture_scale` at zero for the smooth interface. A positive value from 1 to 4,096 specifies [air cell frequency](film_whitewater.blood) in cycles per metre. Resolved capillary slopes alter the direct light normal. Their unresolved part broadens the microfacet lobe. Reflection and refraction use the underlying mesh normal. Where foam covers the surface, each pocket has its own radius. Isolated pockets have round rims. Neighbours meet along thin films. Packing changes the light scattered towards the camera. The shadow and transmission paths continue to use the transported coverage. This separates the [fraction of water covered by foam from its reflectance](https://web.gps.caltech.edu/~vijay/Papers/BRDF/koepke-84.pdf). The scattering coefficients are a rendering approximation.
+
+Header rows 8 and 9 store the two offsets in their fourth components. Row 10 carries the extinction. The integer part of row 11's fourth component enables transmission and the fractional part supplies the solar radius. [Packing tests](dx_query_foam_tests.blood) cover the extremes, wrong material kinds and invalid floats.
+
 ## Expose a linear film strip on Windows
 
-The optional [Cinder medium function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Insert `cinder_medium_slang()` after the noise definition and pass the interpolated gas, sample position in metres, shutter time in seconds and cell size in metres to `cinderMedium`. Any composed program requires its own compilation and admission review.
+The [combustion function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Set `FilmVolume.combustion_s` to the shutter time in seconds for a combustion volume. The fourth component of header row 7 holds time plus one. Zero preserves the unmodulated grid. Both primary and reflected rays use the same flow field. [Cinder](../../docs/cinder.md) supplies a worked example.
 
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
+
+For a moving subject, implement [FilmSequence](film_shutter.blood) and call `expose_shutter_windows`. Give it the first strip and a count from 1 to 128. Each phase advances the sample index by the strip's sample count. The full range must fit within 65,536 samples. `prepare` builds one scene and `receive` consumes its validated, scene-linear output. The device, root signature and pipeline stay alive for the shutter. Each phase retires its own scene buffers and fence before the next scene begins.
+
+Publish the accumulated image only after the call succeeds. A callback error identifies the phase and its cause. Discard the frame on any error. If `retained_in_flight` is true, exit the isolated process. Its submitted resources and shared device must remain live until then.
+
+Both film entry points require Windows x64. With hardware enabled, a valid timeout and a Linux target, each returns `UnsupportedHost` before reading the shader or invoking a scene callback. You can still plan a shot, mix the sound and verify transferred frames on Linux.
 
 ## Render a v1 scene on Windows
 
@@ -178,6 +206,12 @@ Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
+
+## Develop the exposed image
+
+For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the primary sample count and a display seed. [The schedule](film_traffic.blood) can be computed without an image. A 1920 by 1080 frame needs 22 buffers totalling 288,358,400 bytes after alignment, including 66,355,200 upload bytes and 33,177,600 readback bytes. These counts exclude the camera and driver overhead.
+
+[The reconstruction passes](film_display.blood) exchange light symmetrically between neighbouring pixels. The wider pass only filters where both samples are defocused. The glare pyramid halves each dimension with upward rounding. The last pass applies lens falloff, white balance, a highlight shoulder, the sRGB transfer and triangular dither. The readback stores an opaque RGBA8 word, a one-based index, the seed and the complement of the colour word. The study checks all four before writing a PNG. Rainlight retains its original print path for paired measurements.
 
 ## Render a v1 scene on Apple silicon
 

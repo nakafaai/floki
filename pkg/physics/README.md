@@ -16,9 +16,11 @@ Run `blood test pkg/physics/world_directive_tests.blood` for preflight, cut boun
 
 The [capillary solver](capillary.blood) propagates a localized impact across a finite water depth. Pass metres and seconds to `DropImpact.waves` and sample its profile by radial distance. `SplashBead.downward` returns the later crossing of a horizontal plane. Use that time and the arriving mass to drive the [wick source](wick.blood). Check the energy budget across unburned fuel, heat, vaporization, radiation and cooling.
 
+For a drop striking a flat glass surface, use [`DropImpact.spread`](drop_sheet.blood). Supply absolute seconds and the radius of a sphere with the water still attached. The output gives the circular contact radius, the height of a cap enclosing that volume, the Weber number, capillary time and a weight for the temporary rim. The model assumes a normal strike on a smooth surface. [Patina](../../docs/patina.md) uses the weight to redistribute water in the moving mesh.
+
 ## Follow smoke from a split log
 
-The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, heat loss and buoyant transport in metres at 240 Hz. Sample `CinderVent.plume(seconds)` at a shutter time from 0 through 5. The first parcel is at the vent and the remaining parcels are ordered by age. Run `blood --frozen test pkg/physics/cinder_tests.blood --engine native` to check conservation and replay.
+The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, heat loss and buoyant transport in metres at 240 Hz. Sample `CinderVent.plume(seconds)` at a shutter time from 0 through 5. The first parcel is at the vent and the remaining parcels are ordered by age. Air entrainment changes with the passing eddies. Look for blue emission near fresh fuel and stronger soot emission as the reaction develops. Run `blood --frozen test pkg/physics/cinder_tests.blood --engine native` to check conservation and replay.
 
 For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `CinderVent.sparks`. The two-stage pressure release sets the distribution of launch times. The flight model applies quadratic drag, gravity, surface oxidation and heat loss through both faces. Run `blood --frozen test pkg/physics/cinder_spark_tests.blood --engine native` to check the cluster and the fractional final step.
 
