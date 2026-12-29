@@ -30,13 +30,16 @@ The gain buffer omits visibility, Fresnel loss and absorption. The film consumer
 
 ### Bind surface foam
 
-Entry `foam[i][j]` belongs to vertex `j` of triangle `foam_start + i`. An empty buffer means clear water. At a liquid hit, interpolate the three coverage values in [0, 1]. Give that fraction of the surface a rough scattering response to sun and sky. The remaining fraction transmits and reflects as water. Apply the same uncovered fraction to light passing through the interface. For fine pore detail, sample at `position.xz - foam_drift.xz` in metres. This displacement follows one tracer during the rush and return. Each resolved parcel has its own motion.
+Entry `foam[i][j]` belongs to vertex `j` of triangle `foam_start + i`. The stream covers the pool followed by both sides and the rims of the breaking sheet. Its length changes with the shot. An empty buffer means clear water.
+
+At a liquid hit, interpolate the three coverage values in [0, 1]. Give that fraction of the surface a rough scattering response to sun and sky. The remaining fraction transmits and reflects as water. Apply the same uncovered fraction to light passing through the interface. For fine pore detail, sample at `position.xz - foam_drift.xz` in metres. This displacement follows one tracer during the rush and return. Each resolved parcel has its own motion.
 
 ## Follow the water
 
 - The [shore-normal solver](../pkg/physics/spindrift.blood) advances the incoming pulse at 240 Hz in 20 mm columns. Hydrostatic reconstruction balances water at rest. The open sea exchanges mass and the landward wall reflects the wave. An oblique arrival delay and a winding ledge place this transect across the pool.
-- A [finite-depth spectrum](../pkg/physics/capillary.blood) rides the solved elevation and current. The [mesh](../pkg/render/spindrift_grid.blood) uses 8 mm cells near the action and continues past the camera and both banks.
-- [The breaking lip](../pkg/render/spindrift_lip.blood) samples successive launches across the sill. Local stretching thins the sheet until it opens. The two sides and exposed rims give transmission rays an exit. Detached [spray](../pkg/render/spindrift_spray.blood) follows ballistic trajectories under gravity.
+- A [finite-depth spectrum](../pkg/physics/capillary.blood) rides the solved elevation and current. The [mesh](../pkg/render/spindrift_grid.blood) uses 8 mm cells near the action. Its dense reach extends 1.336 m seaward of the origin. Wavelengths that the widening outer cells cannot resolve fade out before sampling. The mesh continues past the camera and both banks.
+- The [outflow](../pkg/render/spindrift_break.blood) splits at two rock contacts. The leading jet originates at the intersection of the incoming crest and a displaced rock face. [The lip](../pkg/render/spindrift_lip.blood) samples successive launches from the moving water. Local stretching thins the sheet until it opens. The two sides and exposed rims give transmission rays an exit.
+- [Spray](../pkg/render/spindrift_spray.blood) separates in short trains and follows ballistic trajectories under gravity. The secondary streams lose 12 percent of the available head in the frame moving with the leading jet. Each trajectory ends when it descends back to the moving surface. Larger impacts inject air at their point of return.
 - [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. The volume of the emerging spherical cap feeds [surface foam](../pkg/render/spindrift_foam.blood). The largest pockets retain a small submerged cavity. Opposing vortices stretch [material lines](../pkg/render/spindrift_lace.blood) through the wake. Each line distributes its projected area across the water vertices. Optical depths add where strands overlap. Unresolved submerged air feeds the film volume with a normalized three-dimensional kernel.
 - The [rock meshes](../pkg/render/spindrift_coast.blood) extend around the camera. Each vertex shares a normal computed from the surrounding displaced faces. [Weathering](../pkg/render/spindrift_mineral.blood) combines curvature, oxide, calcite, salt and moisture. The high-water mark decays on a 3.2-second time scale. Local run-up and pores break up the tide line. Small [calcite shells](../pkg/render/spindrift_calcite.blood) grow from the tidal band. Reflection and refraction rays see the same geometry as the lens.
 
@@ -61,9 +64,9 @@ blood pkg fetch
 blood --frozen test pkg/physics/spindrift_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_sun_tests.blood pkg/render/spindrift_air_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_tests.blood pkg/render/spindrift_sight_tests.blood --engine native
-blood --frozen test pkg/render/spindrift_coast_tests.blood --engine native
+blood --frozen test pkg/render/spindrift_coast_tests.blood pkg/render/spindrift_break_tests.blood --engine native
 ```
 
-The [sight probes](../pkg/render/spindrift_sight_tests.blood) check actual triangle intersections along the camera path to the leading drop and through water to the bed. The other CPU controls cover water balance, bubble force balance, the transition to foam, ballistic timing, projected flux, mesh closure, framing, replay and the triangle budget.
+The [sight probes](../pkg/render/spindrift_sight_tests.blood) check triangle intersections at the rock contact, along the camera path to the leading drop and through water to the bed. The [rock controls](../pkg/render/spindrift_coast_tests.blood) compare shading normals with displaced faces and estimate facing disagreements at triangle centres. The [breaker checks](../pkg/render/spindrift_break_tests.blood) cover mesh spacing, launch heights, ballistic timing and the handoff from falling drops to air pockets. Other CPU controls cover water balance, buoyant rise, foam transfer, projected flux, mesh closure, framing, replay and the triangle budget.
 
 Run `blood --frozen bench pkg/render/spindrift_bench.blood --samples 6` to [measure preparation of the crest](../pkg/render/spindrift_bench.blood). Each measured step builds the triangle stream, light samples and air volume at 2.00 seconds. The pool is prepared outside the loop. This measures host work only. Device performance, picture quality and audio need separate checks.
