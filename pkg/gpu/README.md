@@ -20,6 +20,8 @@ The [ray index](desktop/groups.blood) reserves 24 groups of eight rows. It sorts
 
 The pixel stage takes world-position derivatives before branching between solid surfaces and [water](desktop/coast.blood). The [material functions](desktop/materials.blood) resolve the projected footprint on both axes of each face. This lets steel treads, chips in the masonry and small highlights fade independently. The direct shadow pass also estimates ambient occlusion from nearby boxes projecting above the shaded face.
 
+Each machined part carries linear colour, roughness, metalness and a stable variation seed. The mill deck maps grain, water stains and fastener marks to each board's local axes. Geometry defines the gaps between boards.
+
 The [Tide Tower host](../desktop/README.md) uses a dedicated [Win64 session](desktop/session.blood). The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the [two fixed stages](desktop/shader.blood) and submits the [instanced scene](desktop/draw.blood) in one draw. The vertex and pixel stages share camera, beacon and oriented hull inputs. Shadows and water reflections consult the current scene. A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
 
 ## Compile a typed shader graph
