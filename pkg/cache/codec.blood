@@ -1,0 +1,297 @@
+/// Deterministic lossless LZ77 + RLE block codec and sparse byte-delta helpers
+/// for Floki `.ftake` content-addressed simulation containers.
+///
+/// Every decoded block enforces an explicit `max_raw_bytes` ceiling before
+/// allocating output storage (zip-bomb defense), rejects truncated or trailing
+/// bytes, validates back-reference bounds, and verifies a CRC-32C integrity tag.
+namespace floki_cache
+
+pub const FZ_MAGIC_0: u8 = 'F'
+pub const FZ_MAGIC_1: u8 = 'Z'
+pub const FZ_HEADER_BYTES: u64 = 12
+pub const CODEC_RAW: u8 = 0
+pub const CODEC_RLE_LZ: u8 = 1
+
+pub const DELTA_MODE_FULL: u8 = 0
+pub const DELTA_MODE_XOR_SAME_LEN: u8 = 1
+
+@derive(Eq, std.Show)
+pub enum Error {
+    InvalidMagic,
+    UnsupportedVersion { version: u32 },
+    UnsupportedEndianness { endianness: u8 },
+    UnsupportedCodec { codec: u8 },
+    Truncated { field: str },
+    TrailingBytes { count: u64 },
+    DecompressedLimitExceeded { limit: u64, declared: u64 },
+    CorruptStream { detail: str },
+    ChecksumMismatch { expected: u32, actual: u32 },
+    DigestMismatch { section: str, expected: str, actual: str },
+    ChunkNotFound { chunk_id: str },
+    InvalidTick { tick: u64 },
+    DuplicateTick { tick: u64 },
+    MissingChannel { tick: u64, channel: str },
+    InvalidParam { field: str },
+    InvalidHex,
+}
+
+priv fn hash4(data: [u8], pos: u64) -> u64 {
+    let w = data[pos].to_u32() |
+        (data[pos + 1].to_u32() << 8u32) |
+        (data[pos + 2].to_u32() << 16u32) |
+        (data[pos + 3].to_u32() << 24u32)
+    (w.wrapping_mul(2654435761u32) >> 20u32).to_u64() & 0xfffu64
+}
+
+priv fn flush_literals(raw: [u8], mut out: Vec<u8>, start: u64, end: u64) {
+    let cur = start
+    while cur < end {
+        let take = std.num.min(end - cur, 64u64)
+        out.push((take - 1).to_u8())
+        for i in cur..(cur + take) {
+            out.push(raw[i])
+        }
+        cur += take
+    }
+}
+
+priv fn encode_rle_lz_stream(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    let out = Vec.with_capacity<u8>(n / 2 + 16)
+    let table = Vec.filled<u32>(4096, 0xffff_ffffu32)
+    let lit_start: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        // 1. Measure RLE repeat run (3..=66 bytes).
+        let b0 = raw[pos]
+        let max_rle = std.num.min(n - pos, 66u64)
+        let run_len: u64 = 1
+        while run_len < max_rle && raw[pos + run_len] == b0 {
+            run_len += 1
+        }
+
+        // 2. Probe LZ77 4-byte hash table for back-reference (4..=67 bytes, dist 1..=65536).
+        let match_len: u64 = 0
+        let match_dist: u64 = 0
+        if pos + 4 <= n {
+            let h = hash4(raw, pos)
+            let prev_u32 = table[h]
+            table[h] = pos.to_u32()
+            if prev_u32 != 0xffff_ffffu32 {
+                let prev = prev_u32.to_u64()
+                if prev < pos && (pos - prev) <= 65536 {
+                    let max_m = std.num.min(n - pos, 67u64)
+                    let m: u64 = 0
+                    while m < max_m && raw[prev + m] == raw[pos + m] {
+                        m += 1
+                    }
+                    if m >= 4 {
+                        match_len = m
+                        match_dist = pos - prev
+                    }
+                }
+            }
+        }
+
+        if run_len >= 3 && run_len >= match_len {
+            flush_literals(raw, mut out, lit_start, pos)
+            out.push((0x40u64 | (run_len - 3)).to_u8())
+            out.push(b0)
+            pos += run_len
+            lit_start = pos
+        } else if match_len >= 4 {
+            flush_literals(raw, mut out, lit_start, pos)
+            let d = match_dist - 1
+            if match_len <= 11 && match_dist <= 2048 {
+                let tag = 0x80u64 | ((match_len - 4) << 3u64) | ((d >> 8u64) & 0x7u64)
+                out.push(tag.to_u8())
+                out.push((d & 0xffu64).to_u8())
+            } else {
+                let tag = 0xc0u64 | (match_len - 4)
+                out.push(tag.to_u8())
+                out.push((d & 0xffu64).to_u8())
+                out.push(((d >> 8u64) & 0xffu64).to_u8())
+            }
+            pos += match_len
+            lit_start = pos
+        } else {
+            pos += 1
+            if pos - lit_start == 64 {
+                flush_literals(raw, mut out, lit_start, pos)
+                lit_start = pos
+            }
+        }
+    }
+
+    if lit_start < n {
+        flush_literals(raw, mut out, lit_start, n)
+    }
+    out
+}
+
+priv fn wrap_block(codec: u8, raw_len: u32, crc: u32, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(FZ_HEADER_BYTES + payload.len())
+    out.push(FZ_MAGIC_0)
+    out.push(FZ_MAGIC_1)
+    out.push(codec)
+    out.push(0)
+    out.push_u32_le(raw_len)
+    out.push_u32_le(crc)
+    for b in payload { out.push(b) }
+    out
+}
+
+/// Store `raw` in a framed `FZ` block without compression (`CODEC_RAW`).
+pub fn store_raw_block(raw: [u8]) -> Vec<u8> fails { Error } {
+    if raw.len() > std.u32.MAX.to_u64() {
+        fail .DecompressedLimitExceeded { limit: std.u32.MAX.to_u64(), declared: raw.len() }
+    }
+    let crc = std.hash.crc32c(raw)
+    wrap_block(CODEC_RAW, raw.len().to_u32(), crc, raw)
+}
+
+/// Deterministically compress `raw` with the Pure Blood LZ77 + RLE codec,
+/// falling back automatically to `CODEC_RAW` when the input is incompressible.
+pub fn compress_block(raw: [u8]) -> Vec<u8> fails { Error } {
+    if raw.len() > std.u32.MAX.to_u64() {
+        fail .DecompressedLimitExceeded { limit: std.u32.MAX.to_u64(), declared: raw.len() }
+    }
+    let crc = std.hash.crc32c(raw)
+    if raw.len() < 8 {
+        return wrap_block(CODEC_RAW, raw.len().to_u32(), crc, raw)
+    }
+    let compressed = encode_rle_lz_stream(raw)
+    if compressed.len() < raw.len() {
+        wrap_block(CODEC_RLE_LZ, raw.len().to_u32(), crc, compressed.view_of())
+    } else {
+        wrap_block(CODEC_RAW, raw.len().to_u32(), crc, raw)
+    }
+}
+
+/// Inspect the codec byte from a framed `FZ` block without decompressing.
+pub fn block_codec(encoded: [u8]) -> u8 fails { Error } {
+    if encoded.len() < FZ_HEADER_BYTES { fail .Truncated { field: "fz.header" } }
+    if encoded[0] != FZ_MAGIC_0 || encoded[1] != FZ_MAGIC_1 { fail .InvalidMagic }
+    encoded[2]
+}
+
+/// Decompress a framed `FZ` block while enforcing a strict `max_raw_bytes`
+/// allocation ceiling, exact length match, zero trailing garbage, and CRC-32C.
+pub fn decompress_block(encoded: [u8], max_raw_bytes: u64) -> Vec<u8> fails { Error } {
+    if encoded.len() < FZ_HEADER_BYTES { fail .Truncated { field: "fz.header" } }
+    if encoded[0] != FZ_MAGIC_0 || encoded[1] != FZ_MAGIC_1 { fail .InvalidMagic }
+    let codec = encoded[2]
+    let flags = encoded[3]
+    if flags != 0 { fail .CorruptStream { detail: "fz.flags" } }
+    let r = std.bytes.Reader.new(encoded[4..encoded.len()])
+    let .Some(raw_len_u32) = r.u32_le() else { fail .Truncated { field: "fz.raw_len" } }
+    let .Some(expected_crc) = r.u32_le() else { fail .Truncated { field: "fz.crc" } }
+    let raw_len = raw_len_u32.to_u64()
+    if raw_len > max_raw_bytes {
+        fail .DecompressedLimitExceeded { limit: max_raw_bytes, declared: raw_len }
+    }
+
+    let out = Vec.with_capacity<u8>(raw_len)
+    if codec == CODEC_RAW {
+        if r.remaining() < raw_len { fail .Truncated { field: "fz.raw_payload" } }
+        if r.remaining() > raw_len { fail .TrailingBytes { count: r.remaining() - raw_len } }
+        let .Some(slice) = r.take(raw_len) else { fail .Truncated { field: "fz.raw_payload" } }
+        for b in slice { out.push(b) }
+    } else if codec == CODEC_RLE_LZ {
+        while !r.is_empty() {
+            let .Some(tag) = r.u8() else { fail .Truncated { field: "fz.token" } }
+            let kind = tag & 0xc0u8
+            if kind == 0x00u8 {
+                let lit_len = (tag & 0x3fu8).to_u64() + 1
+                if out.len() + lit_len > raw_len {
+                    fail .CorruptStream { detail: "fz.literal_overflow" }
+                }
+                let .Some(slice) = r.take(lit_len) else { fail .Truncated { field: "fz.literal" } }
+                for b in slice { out.push(b) }
+            } else if kind == 0x40u8 {
+                let run_len = (tag & 0x3fu8).to_u64() + 3
+                if out.len() + run_len > raw_len {
+                    fail .CorruptStream { detail: "fz.rle_overflow" }
+                }
+                let .Some(byte) = r.u8() else { fail .Truncated { field: "fz.rle_byte" } }
+                for _ in 0..run_len { out.push(byte) }
+            } else if kind == 0x80u8 {
+                let match_len = ((tag >> 3u8) & 0x7u8).to_u64() + 4
+                let dist_hi = (tag & 0x7u8).to_u64()
+                let .Some(dist_lo) = r.u8() else { fail .Truncated { field: "fz.lz_short_dist" } }
+                let dist = ((dist_hi << 8u64) | dist_lo.to_u64()) + 1
+                if dist > out.len() { fail .CorruptStream { detail: "fz.lz_bad_dist" } }
+                if out.len() + match_len > raw_len {
+                    fail .CorruptStream { detail: "fz.lz_overflow" }
+                }
+                for _ in 0..match_len {
+                    let src = out[out.len() - dist]
+                    out.push(src)
+                }
+            } else {
+                let match_len = (tag & 0x3fu8).to_u64() + 4
+                let .Some(d_minus_1) = r.u16_le() else { fail .Truncated { field: "fz.lz_long_dist" } }
+                let dist = d_minus_1.to_u64() + 1
+                if dist > out.len() { fail .CorruptStream { detail: "fz.lz_bad_dist" } }
+                if out.len() + match_len > raw_len {
+                    fail .CorruptStream { detail: "fz.lz_overflow" }
+                }
+                for _ in 0..match_len {
+                    let src = out[out.len() - dist]
+                    out.push(src)
+                }
+            }
+        }
+        if out.len() != raw_len {
+            fail .Truncated { field: "fz.short_output" }
+        }
+    } else {
+        fail .UnsupportedCodec { codec }
+    }
+
+    let actual_crc = std.hash.crc32c(out.view_of())
+    if actual_crc != expected_crc {
+        fail .ChecksumMismatch { expected: expected_crc, actual: actual_crc }
+    }
+    out
+}
+
+/// Encode a sparse byte delta relative to `base`. Identical-length buffers are
+/// XOR-differenced so unchanged regions become zero runs compressed cleanly by RLE.
+pub fn encode_sparse_delta(base: [u8], current: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(current.len() + 1)
+    if base.len() == current.len() {
+        out.push(DELTA_MODE_XOR_SAME_LEN)
+        for i in 0..current.len() {
+            out.push(base[i] ^ current[i])
+        }
+    } else {
+        out.push(DELTA_MODE_FULL)
+        for b in current { out.push(b) }
+    }
+    out
+}
+
+/// Reconstruct the exact current channel payload from `base` and `delta`.
+pub fn apply_sparse_delta(base: [u8], delta: [u8]) -> Vec<u8> fails { Error } {
+    if delta.is_empty() { fail .Truncated { field: "delta.mode" } }
+    let mode = delta[0]
+    let body = delta[1..delta.len()]
+    if mode == DELTA_MODE_FULL {
+        let out = Vec.with_capacity<u8>(body.len())
+        for b in body { out.push(b) }
+        return out
+    }
+    if mode == DELTA_MODE_XOR_SAME_LEN {
+        if body.len() != base.len() {
+            fail .CorruptStream { detail: "delta.length_mismatch" }
+        }
+        let out = Vec.with_capacity<u8>(base.len())
+        for i in 0..base.len() {
+            out.push(base[i] ^ body[i])
+        }
+        return out
+    }
+    fail .CorruptStream { detail: "delta.unknown_mode" }
+}

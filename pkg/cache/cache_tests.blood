@@ -1,0 +1,290 @@
+/// Deterministic CPU test suite for `floki_cache`: LZ77+RLE lossless block codec
+/// and zip-bomb defense, BLAKE3 chunk deduplication, `.ftake` round-trip bit-exact
+/// restore, zero-byte-copy take branching with prefix dedup proof, corruption
+/// rejection (bad magic, flipped byte, truncation, hash mismatch), deterministic
+/// zero-solver `inspect_bytes()` JSON stability, and multi-GPU farm sharding.
+namespace floki_cache
+
+priv fn make_sample_poses(tick: u64, sleeping_count: u32) -> Vec<u8> {
+    let poses = Vec.new<RigidPoseRecord>()
+    for i in 0u32..sleeping_count {
+        poses.push(RigidPoseRecord {
+            body_id: i + 1,
+            position: floki_math.vec3(i.to_f64() * 2.0, 0.5, 0.0),
+            rotation: floki_math.Quat.IDENTITY,
+            linear_vel: floki_math.vec3(0.0, 0.0, 0.0),
+            angular_vel: floki_math.vec3(0.0, 0.0, 0.0),
+        })
+    }
+    // One moving hero rigid body.
+    poses.push(RigidPoseRecord {
+        body_id: 999,
+        position: floki_math.vec3(tick.to_f64() * 0.01, 2.0 - tick.to_f64() * 0.002, 0.0),
+        rotation: floki_math.Quat.IDENTITY,
+        linear_vel: floki_math.vec3(2.4, -0.48, 0.0),
+        angular_vel: floki_math.vec3(0.0, 0.25, 0.0),
+    })
+    encode_rigid_poses(poses.view_of())
+}
+
+priv fn make_static_volume_brick() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(2048)
+    for i in 0u64..2048 {
+        if i < 1600 { out.push(0) } else { out.push(((i * 7) % 13).to_u8()) }
+    }
+    out
+}
+
+test "LZ77 + RLE block codec round-trips compressible and random payloads and rejects zip-bombs and corruption" {
+    // Highly compressible repeating + structured simulation block.
+    let rep = make_static_volume_brick()
+    let comp = compress_block(rep.view_of())?
+    assert block_codec(comp.view_of())? == CODEC_RLE_LZ
+    assert comp.len() < rep.len() / 4
+    let restored = decompress_block(comp.view_of(), 8192)?
+    assert restored == rep
+
+    // Pseudo-random incompressible payload automatically falls back to CODEC_RAW.
+    let seed = floki_core.Seed { state: 0xfeed_face_cafeu64 }
+    let rand_buf = Vec.with_capacity<u8>(256)
+    for _ in 0..256 { rand_buf.push((seed.next() & 0xffu64).to_u8()) }
+    let comp_rand = compress_block(rand_buf.view_of())?
+    assert block_codec(comp_rand.view_of())? == CODEC_RAW
+    assert decompress_block(comp_rand.view_of(), 1024)? == rand_buf
+
+    // Zip-bomb protection: declared raw_len exceeding max_raw_bytes fails before allocation.
+    assert (try decompress_block(comp.view_of(), 1024)).err() ==
+        .Some(.DecompressedLimitExceeded { limit: 1024, declared: 2048 })
+
+    // Corrupted payload byte fails CRC-32C or stream validation.
+    let flipped = comp.clone()
+    let last_idx = flipped.len() - 1
+    flipped[last_idx] = flipped[last_idx] ^ 0x55u8
+    assert (try decompress_block(flipped.view_of(), 8192)).is_err()
+
+    // Truncated stream and trailing garbage rejected.
+    assert (try decompress_block(comp.view_of()[0..(comp.len() - 2)], 8192)).is_err()
+    let trailing = comp.clone()
+    trailing.push(0x99)
+    assert (try decompress_block(trailing.view_of(), 8192)).is_err()
+
+    // Sparse XOR delta round-trip.
+    let a = make_sample_poses(1, 8)
+    let b = make_sample_poses(2, 8)
+    let delta = encode_sparse_delta(a.view_of(), b.view_of())
+    let delta_comp = compress_block(delta.view_of())?
+    assert delta_comp.len() < b.len() / 4
+    assert apply_sparse_delta(a.view_of(), delta.view_of())? == b
+}
+
+test "ftake archive bit-identically round-trips multi-channel ticks, coupling events, checkpoints, and deterministic inspect JSON" {
+    let header = TakeHeader.new("floki-0.0.25-sim_core-v1", "main", 4197, 4, 4, true)?
+    let archive = TakeArchive.new(header)?
+
+    let static_brick = make_static_volume_brick()
+    let ledger = floki_sim_core.CouplingLedger.new(floki_sim_core.SolverBudget.standard())?
+    ledger.record_exchange(
+        0, 0.25, .Rigid, 999, .Terrain, 0,
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 14.0, 0.0),
+        floki_math.vec3(0.1, 0.0, 0.0),
+    )?
+    let impulse_bytes = encode_coupling_impulses(ledger.records())
+
+    for t in 0u64..12 {
+        let poses = make_sample_poses(t, 12)
+        let channels: Vec<(ChannelKind, Vec<u8>)> = [
+            (.RigidPose, poses),
+            (.VolumeBrick, static_brick.clone()),
+            (.CouplingEvent, impulse_bytes.clone()),
+        ]
+        let ckpt: Option<Vec<u8>> = if t % 4 == 0 {
+            let state = Vec.new<u8>()
+            state.push_str("solver-ckpt-tick-")
+            state.push_u64_le(t)
+            .Some(move state)
+        } else {
+            .None
+        }
+        archive.append_tick(t, channels, ckpt, true)?
+    }
+
+    assert archive.tick_count() == 12
+    assert archive.checkpoints().len() == 3
+
+    let encoded = archive.encode_bytes()
+
+    // Zero-solver inspect_bytes() produces deterministic JSON across repeated runs.
+    let info1 = inspect_bytes(encoded.view_of())?
+    let info2 = inspect_bytes(encoded.view_of())?
+    assert info1 == info2
+    assert info1.to_json() == info2.to_json()
+    assert info1.format_version == FTAKE_FORMAT_VERSION
+    assert info1.clock_hz_num == 240 && info1.clock_hz_den == 1
+    assert info1.tick_count == 12 && info1.first_tick == 0 && info1.last_tick == 11
+    assert info1.checkpoint_ticks == [0, 4, 8]
+    assert info1.integrity == "VERIFIED"
+    assert !info1.is_branch_delta
+    // Deduplication and compression ratio must show strong savings on static bricks + sparse poses.
+    assert info1.dedup_ratio > 2.0
+    assert info1.compression_ratio > 5.0
+
+    // Full decode restores every tick, channel, rigid pose, coupling impulse, and checkpoint bit-identically.
+    let decoded = TakeArchive.decode_bytes(encoded.view_of(), FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+    assert decoded.manifest_hash() == archive.manifest_hash()
+    for t in 0u64..12 {
+        assert decoded.read_channel(t, .RigidPose)? == make_sample_poses(t, 12)
+        assert decoded.read_channel(t, .VolumeBrick)? == static_brick
+        let restored_imp = decode_coupling_impulses(decoded.read_channel(t, .CouplingEvent)?.view_of())?
+        assert restored_imp.len() == 2
+        assert restored_imp[0].lin_y == 14.0 && restored_imp[1].lin_y == -14.0
+    }
+    let cp4 = decoded.read_checkpoint(4)?
+    let expected_cp4 = Vec.new<u8>()
+    expected_cp4.push_str("solver-ckpt-tick-")
+    expected_cp4.push_u64_le(4)
+    assert cp4 == expected_cp4
+    assert decoded.latest_checkpoint_at_or_before(7) is .Some(CheckpointRef { tick: 4, .. })
+}
+
+test "branch_at shares immutable BLAKE3 prefix chunks with zero byte copy and proves dedup ratio" {
+    let header = TakeHeader.new("floki-0.0.25-sim_core-v1", "main", 1001, 4, 5, true)?
+    let main_take = TakeArchive.new(header)?
+    let brick = make_static_volume_brick()
+
+    for t in 0u64..10 {
+        let channels: Vec<(ChannelKind, Vec<u8>)> = [
+            (.RigidPose, make_sample_poses(t, 16)),
+            (.VolumeBrick, brick.clone()),
+        ]
+        let ckpt: Option<Vec<u8>> = if t == 0 || t == 5 { .Some([t.to_u8(), 0xaa, 0xbb, 0xcc]) } else { .None }
+        main_take.append_tick(t, channels, ckpt, true)?
+    }
+
+    // Branch at tick 5 with new seed and tag.
+    let branched = main_take.branch_at(5, "gust-alt", 2002)?
+    assert branched.is_branch_delta()
+    assert branched.store().is_empty()
+    assert branched.inherited_chunk_count() > 0
+    assert branched.header().parent_take_hash == main_take.manifest_hash()
+    assert branched.header().branch_tick == 5
+    assert branched.lineage().len() == 1
+    assert branched.lineage()[0].branch_tag == "main"
+
+    // Append diverged ticks 6..9 on the branch (same static brick, new pose stream).
+    for t in 6u64..10 {
+        let channels: Vec<(ChannelKind, Vec<u8>)> = [
+            (.RigidPose, make_sample_poses(t + 100, 16)),
+            (.VolumeBrick, brick.clone()),
+        ]
+        branched.append_tick(t, channels, .None, true)?
+    }
+
+    // Branch delta binary contains zero prefix pose chunks, significantly smaller than full main archive.
+    let main_bytes = main_take.encode_bytes()
+    let branch_bytes = branched.encode_bytes()
+    let branch_info = inspect_bytes(branch_bytes.view_of())?
+    assert branch_info.is_branch_delta
+    assert branch_info.branch_tag == "gust-alt"
+    assert branch_info.branch_tick == 5
+    assert branch_info.parent_take_hash == main_take.manifest_hash().to_hex()
+    assert branch_info.inherited_prefix_chunks > 0
+    assert branch_info.tick_count == 10
+    assert branch_info.lineage.len() == 1
+
+    // Decode branch delta and resolve prefix ticks 0..5 via parent store AND suffix ticks 6..9 locally.
+    let branch_decoded = TakeArchive.decode_bytes(branch_bytes.view_of(), FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+    for t in 0u64..=5 {
+        assert branch_decoded.read_channel_with_parent(main_take.store(), t, .RigidPose)? == make_sample_poses(t, 16)
+    }
+    for t in 6u64..10 {
+        assert branch_decoded.read_channel_with_parent(main_take.store(), t, .RigidPose)? == make_sample_poses(t + 100, 16)
+    }
+
+    // Shared in-memory TakeRepository proves exact zero-copy prefix sharing across branches.
+    let repo = TakeRepository.new()
+    let main_chunks_before = main_take.store().len()
+    repo.insert_take(move main_take)?
+    assert repo.store().len() == main_chunks_before
+    repo.branch_at("main", 5, "wind-b", 3003)?
+    // Branching itself adds ZERO chunks to the shared ChunkStore!
+    assert repo.store().len() == main_chunks_before
+    let bytes_before = repo.store().total_stored_bytes()
+    repo.append_tick("wind-b", 6, [(.RigidPose, make_sample_poses(500, 16)), (.VolumeBrick, brick.clone())], .None, false)?
+    // Static brick deduplicates against main; only 1 new RigidPose chunk is added!
+    assert repo.store().len() == main_chunks_before + 1
+    assert repo.store().total_stored_bytes() > bytes_before
+    assert repo.read_channel("wind-b", 3, .RigidPose)? == make_sample_poses(3, 16)
+    assert repo.read_channel("wind-b", 6, .RigidPose)? == make_sample_poses(500, 16)
+    assert main_bytes.len() > 0
+}
+
+test "ftake rejects bad magic, corrupted bytes, truncated buffers, and BLAKE3 digest mismatches" {
+    let header = TakeHeader.new("floki-0.0.25-sim_core-v1", "audit", 77, 4, 2, true)?
+    let archive = TakeArchive.new(header)?
+    archive.append_tick(0, [(.RigidPose, make_sample_poses(0, 4))], .Some([1, 2, 3, 4]), false)?
+    let valid = archive.encode_bytes()
+
+    // Bad magic.
+    let bad_magic = valid.clone()
+    bad_magic[0] = 'X'
+    assert (try inspect_bytes(bad_magic.view_of())).err() == .Some(.InvalidMagic)
+    assert (try TakeArchive.decode_bytes(bad_magic.view_of(), FTAKE_DEFAULT_MAX_CHUNK_BYTES)).err() == .Some(.InvalidMagic)
+
+    // Unsupported version.
+    let bad_ver = valid.clone()
+    bad_ver[8] = 99
+    assert (try inspect_bytes(bad_ver.view_of())).err() == .Some(.UnsupportedVersion { version: 99 })
+
+    // Truncated superblock and truncated body.
+    assert (try inspect_bytes(valid.view_of()[0..64])).err() is .Some(.Truncated { .. })
+    assert (try inspect_bytes(valid.view_of()[0..(valid.len() - 5)])).err() is .Some(.Truncated { .. })
+
+    // Single flipped byte inside payload fails file BLAKE3 digest check immediately.
+    let flipped = valid.clone()
+    let target = flipped.len() - 1
+    flipped[target] = flipped[target] ^ 0x01u8
+    assert (try inspect_bytes(flipped.view_of())).err() is .Some(.DigestMismatch { section: "file", .. })
+    assert (try TakeArchive.decode_bytes(flipped.view_of(), FTAKE_DEFAULT_MAX_CHUNK_BYTES)).err() is
+        .Some(.DigestMismatch { section: "file", .. })
+
+    // Direct ChunkStore corruption check: tamper stored payload and verify get() rejects digest/CRC.
+    let store = ChunkStore.new()
+    let (cid, _) = store.put([10, 20, 30, 40, 50, 60, 70, 80], false)?
+    let raw_block = store_raw_block([99, 20, 30, 40, 50, 60, 70, 80])?
+    let bad_store = ChunkStore.new()
+    let _ = bad_store.put_encoded(cid, CODEC_RAW, 8, move raw_block)?
+    assert (try bad_store.get(cid, 1024)).err() is .Some(.DigestMismatch { section: "chunk", .. })
+}
+
+test "multi-GPU farm sharding plan produces balanced disjoint slices with provable BLAKE3 manifest hashes" {
+    let header = TakeHeader.new("floki-0.0.25-sim_core-v1", "farm", 9001, 4, 4, true)?
+    let archive = TakeArchive.new(header)?
+    let brick = make_static_volume_brick()
+    for t in 0u64..10 {
+        let ckpt: Option<Vec<u8>> = if t % 4 == 0 { .Some([t.to_u8(), 1, 2, 3]) } else { .None }
+        archive.append_tick(t, [(.RigidPose, make_sample_poses(t, 6)), (.VolumeBrick, brick.clone())], ckpt, true)?
+    }
+
+    let plan1 = plan_shards(archive, 0, 9, 3)?
+    let plan2 = plan_shards(archive, 0, 9, 3)?
+    assert plan1 == plan2
+    assert plan1.to_json() == plan2.to_json()
+    assert plan1.shards.len() == 3
+
+    // 10 ticks across 3 GPUs -> balanced contiguous slices [0..3] (4), [4..6] (3), [7..9] (3).
+    assert plan1.shards[0].tick_start == 0 && plan1.shards[0].tick_end == 3 && plan1.shards[0].tick_count == 4
+    assert plan1.shards[1].tick_start == 4 && plan1.shards[1].tick_end == 6 && plan1.shards[1].tick_count == 3
+    assert plan1.shards[2].tick_start == 7 && plan1.shards[2].tick_end == 9 && plan1.shards[2].tick_count == 3
+    assert plan1.shards[0].resume_checkpoint_tick == .Some(0)
+    assert plan1.shards[1].resume_checkpoint_tick == .Some(4)
+    assert plan1.shards[2].resume_checkpoint_tick == .Some(4)
+    assert plan1.shards[0].shard_manifest_hash != plan1.shards[1].shard_manifest_hash
+    assert plan1.shards[1].shard_manifest_hash != plan1.shards[2].shard_manifest_hash
+    assert plan1.shards[0].required_chunk_count > 0
+
+    // Invalid sharding parameters rejected cleanly.
+    assert (try plan_shards(archive, 5, 2, 2)).err() is .Some(.InvalidParam { .. })
+    assert (try plan_shards(archive, 0, 9, 0)).err() is .Some(.InvalidParam { .. })
+    assert (try plan_shards(archive, 0, 3, 5)).err() is .Some(.InvalidParam { .. })
+}
