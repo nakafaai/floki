@@ -1,8 +1,8 @@
 # Floki Benchmarks
 
-All numbers in this document are directly measured on a single reference machine against commit `f0e66b1`. For formal two-build regression comparisons (including hardware load controls, paired A-B-B-A blocks, and independent review pins), use the [ABBA benchmark protocol](benchmark.md).
+The table below preserves the directly measured historical CPU baseline on a single reference machine against pre-expansion commit `f0e66b1` (Blood `0.0.25`). Active `main` builds run on **Blood `0.0.26`** (`store_vintage: 33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06`, `only_blood_sources: true`); fresh Blood `0.0.26` Phase G6 / `v0.1.0` CPU and RTX 4070 Ti GPU measurements will be appended upon Phase G6 completion. For formal two-build regression comparisons (including hardware load controls, paired A-B-B-A blocks, and independent review pins), use the [ABBA benchmark protocol](benchmark.md).
 
-## Measurement Environment
+## Historical Measurement Environment (`f0e66b1` Baseline)
 
 | Field | Value |
 | --- | --- |
@@ -12,7 +12,7 @@ All numbers in this document are directly measured on a single reference machine
 | CPU | AMD Ryzen 7 5800X (8 cores, 16 threads) |
 | System RAM | 31.9 GB |
 | GPU (present, unused in offline CPU passes) | NVIDIA GeForce RTX 4070 Ti (Driver `32.0.16.2147`) |
-| Blood toolchain | `blood 0.0.25 (#02fef4fd, store vintage #e480e909)` with LLVM Clang |
+| Blood toolchain (historical baseline) | `blood 0.0.25 (#02fef4fd, store vintage #e480e909)` with LLVM Clang (active workspace now pins Blood `0.0.26`) |
 | Verdict cache | Disabled (`BLOOD_NO_VERDICT_CACHE=1`) for all test measurements |
 
 ## CLI Build Times

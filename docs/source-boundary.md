@@ -46,7 +46,7 @@ Check the emitted arm64 signatures, SDK linkage and real device behavior separat
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. All twelve historical native C, Objective-C, header, HLSL and Slang files (`pkg/gpu/mac/floki_metal.{h,m}`, `pkg/gpu/win/floki_d3d12.c`, `pkg/gpu/win/floki_nvenc_abi.h`, `pkg/gpu/win/floki_shaders.hlsl`, `pkg/gpu/vulkan/floki_vk_rt.{c,h}`, `pkg/gpu/vulkan/floki_vk_abi.h`, `pkg/gpu/vulkan/vk_device.h`, `pkg/gpu/vulkan/vk_geometry.h`, `pkg/gpu/vulkan/vk_rt_selftest.c` and `pkg/gpu/vulkan/floki_npr.slang`) have been retired from Git after completing the 107-case parity review across Vulkan (41), D3D12 (33) and Metal (33).
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) pins all 26 manifests, lock, lint config, licenses and the process-capable build script, and requires `only_blood_sources: true` with zero `legacy_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) pins every workspace package manifest, `workspace.blood`, `package.lock`, `blood-lint.json`, licenses, documentation artwork, and the process-capable build script, and requires `only_blood_sources: true` with zero `legacy_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |
@@ -75,11 +75,15 @@ The historical 107-case parity comparator ([parity_plan.blood](../pkg/cli/parity
 | D3D12 | 33 | Sixteen host calls, ten common controls, five video cases, balanced COM ownership and failed HRESULT handling. |
 | Metal | 33 | Sixteen host calls, ten common controls, five video cases, callback execution on another thread and balanced object lifetimes. |
 
+### Historical pre-retirement parity protocol (completed)
+
+The numbered workflow below records the completed 107-case parity protocol used to verify and retire the twelve legacy files on pre-retirement checkouts. Active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
+
 1. Keep the full UTF-8 output of `git ls-tree` byte for byte. Preserve line endings when transferring it between machines. The plan digest covers the compact Blood JSON encoding of the plan, including the listing digest, ordered source grants and cases. Use the printed digest directly.
 2. Run the existing binary and a distinct replacement build from the same reviewed inputs. Capture device identity, driver, runtime, toolchain, build flags, compiler output and relevant validation messages. Keep the fixed environment separate from the binary and the selected implementation.
 3. For each host and library entry exercise its return value, writes and failure contract. The common controls cover a clean build, layout, stale handles, overflow, memory bounds, device loss, barrier order, hit and miss, then separate decoded wide and portrait sequences. For video exercise H.264 and HEVC, drain two different streams, fail one session and cancel with work outstanding.
 4. Define the expected observations with the reviewer before testing. Include the case name in each input envelope. Capture ordered frame identities, timestamps, plane layout, decoded pixels and terminal status where applicable. Keep the raw traces for review. Normalize volatile handles and timestamps by a fixed rule agreed up front. Never replace a measured result with a success flag. A different normalized digest blocks this exact comparison. Assess visual quality and performance separately.
-5. Freeze the reviewed reference book. Compare the candidate against that book using the independently recorded SHA-256. A successful comparison still leaves all twelve sources in the pre-removal inventory.
+5. Freeze the reviewed reference book and compare the candidate against that book using the independently recorded SHA-256 before removing the pre-retirement inventory.
 
 Both books use [the same JSON records](../pkg/cli/parity_check.blood). Use the exact target and case order in the plan. Digests are lowercase SHA-256 values.
 
@@ -89,7 +93,7 @@ Both books use [the same JSON records](../pkg/cli/parity_check.blood). Use the e
 | Run | `backend`, `device_sha256`, `environment_sha256`, `binary_sha256` and `observations`. Both sides must agree on device and environment. |
 | Observation | `name`, `input_sha256`, `result_sha256`, `trace_sha256`. Inputs are unique per target. Include the role, backend and case in the trace envelope. Each trace must be unique across both books. |
 
-A single-backend check (`--backend vulkan`, `d3d12` or `metal`) verifies one host's observations under the same full 107-case `plan_sha256` and reports `complete_plan: false`. Retiring the twelve native sources still requires the complete 107-case comparison across all three backends.
+When auditing a historical pre-retirement checkout, a single-backend check (`--backend vulkan`, `d3d12` or `metal`) verifies one host's observations under the same full 107-case `plan_sha256` and reports `complete_plan: false`; retiring the twelve native files required the complete 107-case comparison across all three backends.
 
 This check compares recorded identities. It cannot authenticate their producer, recover missing raw data or establish that a run used hardware. Independently examine the retained traces and source changes. After an approved change, build the new tree from scratch, rerun the device tests and inspect `audit-source` on the new commit. Require `only_blood_sources` before declaring the migration complete.
 

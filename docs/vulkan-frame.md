@@ -1,6 +1,6 @@
 # Vulkan v1 frame rendering
 
-The [Blood scene builder](../pkg/gpu/vk_frame_scene.blood) prepares the input to the Windows Vulkan renderer. It owns a copy of every record. Preparation is deterministic and requires no loader, driver or graphics device. The [existing Windows bridge](../pkg/gpu/win/floki_d3d12.c) still uses the [standalone library](../pkg/gpu/vulkan/README.md).
+The [Blood scene builder](../pkg/gpu/vk_frame_scene.blood) prepares the input to the Pure Blood Windows Vulkan 1.4 renderer (`VkFrameRenderer`, replacing the retired C `floki_d3d12.c` bridge and standalone DLL; see [pkg/gpu/vulkan/README.md](../pkg/gpu/vulkan/README.md)). It owns a copy of every record. Preparation is deterministic and requires no loader, driver or graphics device.
 
 ## Prepare a frame
 
@@ -59,7 +59,7 @@ Run `floki shader-audit vk-frame spirv .` in the build directory. The [inspector
 | `vk-frame.spirv.json` | 149,255 | `2d62f4818b0b033454c33ba1094897b334d04f524c1bec75fec1833c6c70a0e3` |
 | `vk-frame.spirv` | 60,512 | `b0922ba0d250c0fade6a7df481c61582132cfb3eb9cf443cf4e06ba86aa001d1` |
 
-The [generator](../pkg/gpu/vk_frame_shader.blood) requests precise floating point, row-major layout, warnings as errors, SPIR-V 1.6, inline ray queries and downstream validation. Compiling the [retained kernel](../pkg/gpu/vulkan/floki_npr.slang) with these same options reproduced both the reflection and module bytes. The [standalone builder](../scripts/compile_slang.blood) uses different options and produced a 55,908-byte module. Keep these profiles distinct when preparing a reference.
+The [generator](../pkg/gpu/vk_frame_shader.blood) requests precise floating point, row-major layout, warnings as errors, SPIR-V 1.6, inline ray queries and downstream validation. During pre-retirement parity sign-off, compiling the historical `floki_npr.slang` kernel with these same options reproduced both the reflection and module bytes. The [standalone builder](../scripts/compile_slang.blood) uses different options and produced a 55,908-byte module. Keep these profiles distinct when preparing a reference.
 
 ### Dispatch contract
 
@@ -189,6 +189,6 @@ Replace the two digest arguments with the independently recorded lowercase SHA-2
 
 The [comparison](../pkg/cli/vk_frame_compare.blood) regenerates the input records, verifies both reports and decodes each numbered PNG again. It checks the complete packet, size, opaque alpha, PNG digest and decoded pixel digest before comparing bytes. It also checks that repeated calls with identical argument bytes reproduce the first result within each archive. The first different RGBA byte is a zero-based offset. The command prints a JSON comparison and exits nonzero for any difference. A rejected archive also exits nonzero. Even a match does not establish which device or program produced the files. Review each capture's provenance and independent decode separately.
 
-## Proposed comparison protocol
+## Archived comparison protocol (pre-retirement parity sign-off)
 
-Use the [versioned Vulkan case manifest](vulkan-frame-cases.md) for the original DLL reference, strict compiler controls, 41 ordered cases, fixed inputs, independent image decode and normalization rules. Its SHA-256 is `a885ffe38e1d41ddef98ba34e4b6dd9e50fe88d52d13bdb90cd4ad6815a71a87`. All 41 cases remain open. The common engineering baseline predates the candidate. A formal comparison requires a separately reviewed integrated pre-removal inventory, one matching plan across all 107 cases, and independent review of the reference book and raw traces.
+The [versioned Vulkan case manifest](vulkan-frame-cases.md) archives the pre-retirement 41-case Vulkan comparison specification (original DLL reference, strict compiler controls, fixed inputs, independent image decode and normalization rules; manifest SHA-256 `a885ffe38e1d41ddef98ba34e4b6dd9e50fe88d52d13bdb90cd4ad6815a71a87`). All 41 Vulkan cases (part of the 107-case Vulkan/D3D12/Metal matrix) completed parity verification before retiring the 12 legacy native files; active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
