@@ -1,0 +1,118 @@
+namespace floki_gpu.apple_probe
+
+@derive(Copy)
+priv struct StreamWrite {
+    first: u64
+    end: u64
+    force: bool
+    limits: [u64; 2]
+}
+
+priv fn stream_admit(s: StreamState, write: StreamWrite) fails { StreamError } {
+    if s.quarantined || write.first >= write.end || write.end > 2 { fail .Invalid }
+    for i in write.first..write.end {
+        if write.limits[i] == 0 { fail .Invalid }
+        let slot = i.to_u32()
+        if s.lanes[i].closed { fail .Unavailable { slot } }
+        if s.lanes[i].next >= s.lanes[i].view.frames { fail .Exhausted { slot } }
+    }
+}
+
+// Source frame numbers belong to the renderer. Each slot has a separate
+// output clock, so a held frame or a reopened slot need not share its index.
+priv fn stream_send(mut s: StreamState, write: StreamWrite, image: floki_gpu.AppleMetalFrame)
+    needs { VideoPort } fails { floki_gpu.AppleEncodeFault } {
+    let first = write.first
+    let pic = Picture { stream: first.to_u32(), frame: s.lanes[first].next }
+    let input = video_convert_frame(pic, image, mut s.lanes, s.spare)?
+    if write.end - first == 2 {
+        let other = Picture { stream: 1, frame: s.lanes[1].next }
+        s.lanes[1].pending.push(VideoPort.share(input, other))
+    }
+    for i in first..write.end {
+        s.lanes[i].pending[0].force_key = write.force || s.retry[i]
+        s.lanes[i].drained = false
+        // A framework error can follow a synchronous callback. Never give
+        // the next call that same timestamp and source token.
+        s.lanes[i].next += 1
+        VideoPort.submit(s.lanes[i], s.lanes[i].pending[0])?
+    }
+}
+
+priv fn stream_collect(mut lane: VideoLane, limit: u64) -> DeliveredPacket
+    needs { VideoPort } fails { floki_gpu.AppleEncodeFault } {
+    let input = lane.pending[0]
+    let output = VideoPort.read(lane, input.pic)?
+    video_access(mut lane, input, move output, 0, limit)?
+}
+
+// Drain every selected slot on all exits, even when only the first one
+// accepted a frame. Stage both byte sequences before touching either caller
+// buffer. A failed write forces independent recovery IDRs on the next use.
+priv fn stream_packets(mut s: StreamState, write: StreamWrite, image: floki_gpu.AppleMetalFrame)
+    -> Vec<DeliveredPacket> needs { VideoPort } fails { StreamError } {
+    stream_admit(s, write)?
+    let progress = VideoProgress { limit: 0, spare: s.spare }
+    let sent = try stream_send(mut s, write, image)
+    if sent is .Err(error) { video_note(mut progress, error) }
+    let outputs = Vec.with_capacity<DeliveredPacket>(write.end - write.first)
+    for i in write.first..write.end {
+        video_complete(mut progress, mut s.lanes[i], true, false)
+        if progress.cause.is_none() {
+            let packet = try stream_collect(mut s.lanes[i], write.limits[i])
+            match move packet {
+                .Ok(value) => outputs.push(move value),
+                .Err(error) => video_note(mut progress, error),
+            }
+        }
+        video_retire(mut progress, mut s.lanes[i], false)
+    }
+    s.quarantined = progress.retained
+    for i in write.first..write.end { s.retry[i] = progress.cause.is_some() }
+    stream_status(move progress)?
+    outputs
+}
+
+priv fn stream_write(mut encoder: FrameEncoder, mut renderer: Renderer, write: StreamWrite)
+    -> Vec<DeliveredPacket> needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    if encoder.state.registry != renderer.session.registry ||
+        encoder.state.lanes[0].view.extent != renderer.session.extent { fail .Invalid }
+    let pool = stream_pool()?
+    defer Runtime.pop(pool)
+    let .Some(image) = render_image(renderer.session) else { fail StreamError.NoFrame }
+    let host = encoder.state.host
+    let result = provide { HardwareVideo(host) } { try stream_packets(mut encoder.state, write, image) }
+    if encoder.state.quarantined { renderer.session.image = .Quarantined }
+    result?
+}
+
+priv fn stream_copy(lane: VideoLane, packet: DeliveredPacket, mut dst: [u8]) -> StreamReceipt {
+    let _ = std.slice.copy_bytes(mut dst, packet.bytes.view_of())
+    StreamReceipt { packet: packet.metadata, worker: packet.worker, codec: lane.codec, fps: lane.view.fps_num }
+}
+
+/// Return one complete Annex B access unit or leave the output untouched.
+pub fn FrameEncoder.encode_frame(mut encoder: FrameEncoder, mut renderer: Renderer, slot: u32,
+    force_key: bool, mut dst: [u8]) -> StreamReceipt
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    if slot > 1 { fail .Invalid }
+    let i = slot.to_u64()
+    let packets = stream_write(mut encoder, mut renderer, StreamWrite {
+        first: i, end: i + 1, force: force_key, limits: [dst.len(); 2],
+    })?
+    stream_copy(encoder.state.lanes[i], packets[0], mut dst)
+}
+
+/// Both sessions use one IOSurface. Neither output is published unless
+/// both access units fit, both clocks match and both callbacks retire.
+pub fn FrameEncoder.encode_pair(mut encoder: FrameEncoder, mut renderer: Renderer, force_key: bool,
+    mut first: [u8], mut second: [u8]) -> [StreamReceipt; 2]
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    let packets = stream_write(mut encoder, mut renderer, StreamWrite {
+        first: 0, end: 2, force: force_key, limits: [first.len(), second.len()],
+    })?
+    [
+        stream_copy(encoder.state.lanes[0], packets[0], mut first),
+        stream_copy(encoder.state.lanes[1], packets[1], mut second),
+    ]
+}

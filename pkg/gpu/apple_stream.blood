@@ -1,0 +1,191 @@
+namespace floki_gpu.apple_probe
+
+/// One bounded, main-thread encoding job. A slot may be closed early and
+/// reopened with a new codec or clock. Frame indices then restart at zero.
+@derive(Copy)
+pub struct StreamOptions {
+    pub allow_hardware: bool = false
+    pub registry_id: u64
+    pub frame_limit: u32
+    pub working_limit_bytes: u64 = 536870912
+}
+
+@derive(Eq, Show)
+pub enum StreamError {
+    Invalid,
+    Busy { slot: u32 },
+    Unavailable { slot: u32 },
+    Exhausted { slot: u32 },
+    NoFrame,
+    Video(floki_gpu.AppleEncodeFailure),
+}
+
+@derive(Eq, std.Json)
+pub struct StreamReceipt {
+    pub packet: floki_gpu.AppleEncodedPacket
+    pub worker: bool
+    pub codec: u32
+    pub fps: u32
+}
+
+/// An open slot has passed VideoToolbox's hardware property check.
+/// The framework does not expose a count of physical encoder engines.
+@derive(Copy, Eq, std.Json)
+pub struct StreamInfo {
+    pub codec: u32
+    pub fps: u32
+    pub next: u32
+    pub needs_key: bool
+    pub engine_count: Option<u32>
+}
+
+priv struct StreamState {
+    host: VideoDevice
+    registry: u64
+    spare: u64
+    lanes: [VideoLane; 2]
+    retry: [bool; 2] = [false; 2]
+    quarantined: bool = false
+}
+
+/// The writer owns the sessions and their callback storage. The renderer
+/// owns each source image. Both handles are consumed by their own close.
+pub linear struct FrameEncoder {
+    priv state: StreamState
+}
+
+priv fn stream_fault(fault: floki_gpu.AppleEncodeFault) -> StreamError {
+    .Video(floki_gpu.AppleEncodeFailure { cause: fault })
+}
+
+priv fn stream_status(move state: VideoProgress) fails { StreamError } {
+    if state.cause is .Some(cause) {
+        fail .Video(floki_gpu.AppleEncodeFailure {
+            cause, drain: state.drain, cleanup: move state.cleanup, retained_in_flight: state.retained,
+        })
+    }
+}
+
+priv fn stream_reserve(options: StreamOptions, extent: floki_core.Extent, registry: u64)
+    -> u64 fails { floki_gpu.AppleEncodeFault } {
+    if !options.allow_hardware { fail video_error(VIDEO_FIRST, .Disabled, 0) }
+    if options.registry_id == 0 || options.registry_id != registry { fail video_error(VIDEO_FIRST, .Device, 0) }
+    let _ = video_planes(VIDEO_FIRST, extent)?
+    if options.frame_limit == 0 || options.frame_limit > 1000000 { fail video_error(VIDEO_FIRST, .Clock, 0) }
+    let bytes = video_bgra_bytes(extent) + 2 * mailbox_bytes(options.frame_limit)
+    if bytes > options.working_limit_bytes { fail video_error(VIDEO_FIRST, .Budget, 0) }
+    bytes
+}
+
+priv fn stream_pool() -> std.ffi.Ptr<u8> needs { Runtime } fails { StreamError } {
+    if Runtime.main_thread() == 0 { fail stream_fault(video_error(VIDEO_FIRST, .Owner, 0)) }
+    let .Some(pool) = Runtime.push() else { fail stream_fault(video_error(VIDEO_FIRST, .Pool, 0)) }
+    pool
+}
+
+priv fn stream_start(s: RenderSession, options: StreamOptions, reserved: u64) -> StreamState
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { floki_gpu.AppleEncodeFault } {
+    if !video_layout() { fail video_error(VIDEO_FIRST, .Layout, 0) }
+    check_video_clock() catch { _ => fail video_error(VIDEO_FIRST, .Clock, 0) }
+    let free = available(s.cost, memory_sample(s.memory), .Allocation) catch {
+        _ => fail video_error(VIDEO_FIRST, .Budget, 0),
+    }
+    if reserved > free { fail video_error(VIDEO_FIRST, .Budget, 0) }
+    let device = s.memory.device
+    let cache = video_cache(device, .MetalPair)?
+    errdefer Runtime.cf_release(cache)
+    let pipeline = video_pipeline(device)?
+    let host = VideoDevice {
+        device: Runtime.retain(device), queue: Runtime.retain(s.queue), cache, pipeline: .Some(pipeline),
+    }
+    let view = floki_gpu.AppleView { extent: s.extent, frames: options.frame_limit }
+    StreamState {
+        host, registry: s.registry, spare: std.num.min(options.working_limit_bytes, free) - reserved,
+        lanes: [
+            VideoLane { index: 0, view, codec: floki_gpu.H264, input: .MetalPair, closed: true },
+            VideoLane { index: 1, view, codec: floki_gpu.H264, input: .MetalPair, closed: true },
+        ],
+    }
+}
+
+pub fn FrameEncoder.open(renderer: Renderer, options: StreamOptions) -> FrameEncoder
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    let reserved = stream_reserve(options, renderer.session.extent, renderer.session.registry) catch {
+        error => fail stream_fault(error),
+    }
+    if renderer.session.image is .Quarantined { fail .Invalid }
+    if std.os.target() is .MacOs {
+        let pool = stream_pool()?
+        defer Runtime.pop(pool)
+        let state = stream_start(renderer.session, options, reserved) catch { error => fail stream_fault(error) }
+        FrameEncoder { state: move state }
+    } else { fail stream_fault(video_error(VIDEO_FIRST, .Unsupported, 0)) }
+}
+
+priv fn stream_open(mut state: StreamState, slot: u32, codec: u32, fps: u32)
+    needs { VideoPort } fails { StreamError } {
+    if state.quarantined || slot > 1 || codec > floki_gpu.HEVC || fps == 0 || fps > 240 { fail .Invalid }
+    let i = slot.to_u64()
+    if !state.lanes[i].closed { fail .Busy { slot } }
+    // The session has a two-second ceiling. Only the first frame, a
+    // caller request or recovery forces a key in the incremental API.
+    let view = floki_gpu.AppleView { fps_num: fps, gop: state.lanes[i].view.frames, ..state.lanes[i].view }
+    state.lanes[i] = VideoLane { index: slot, view, codec, input: .MetalPair }
+    state.retry[i] = false
+    VideoPort.open(mut state.lanes[i]) catch { error => {
+        let result = VideoProgress { limit: 0, spare: state.spare, cause: .Some(error) }
+        video_complete(mut result, mut state.lanes[i], false, true)
+        video_retire(mut result, mut state.lanes[i], true)
+        stream_status(move result)?
+    } }
+}
+
+pub fn FrameEncoder.slot_info(encoder: FrameEncoder, slot: u32) -> StreamInfo fails { StreamError } {
+    if slot > 1 || encoder.state.quarantined { fail .Invalid }
+    let i = slot.to_u64()
+    let lane: view VideoLane = encoder.state.lanes[i]
+    if lane.closed { fail .Unavailable { slot } }
+    StreamInfo {
+        codec: lane.codec, fps: lane.view.fps_num, next: lane.next, engine_count: .None,
+        needs_key: lane.next == 0 || encoder.state.retry[i],
+    }
+}
+
+priv fn stream_close(mut state: StreamState, i: u64, mut progress: VideoProgress) needs { VideoPort } {
+    if state.lanes[i].closed { return }
+    video_complete(mut progress, mut state.lanes[i], true, true)
+    video_retire(mut progress, mut state.lanes[i], true)
+}
+
+pub fn FrameEncoder.open_slot(mut encoder: FrameEncoder, slot: u32, codec: u32, fps: u32)
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    let pool = stream_pool()?
+    defer Runtime.pop(pool)
+    let host = encoder.state.host
+    provide { HardwareVideo(host) } { stream_open(mut encoder.state, slot, codec, fps)? }
+}
+
+pub fn FrameEncoder.close_slot(mut encoder: FrameEncoder, slot: u32)
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    if slot > 1 { fail .Invalid }
+    let pool = stream_pool()?
+    defer Runtime.pop(pool)
+    let host = encoder.state.host
+    let progress = VideoProgress { limit: 0, spare: encoder.state.spare }
+    provide { HardwareVideo(host) } { stream_close(mut encoder.state, slot.to_u64(), mut progress) }
+    stream_status(move progress)?
+}
+
+pub fn FrameEncoder.close(move encoder: FrameEncoder)
+    needs { Runtime, Metal, RayMetal, Video, Compression, std.Unsafe } fails { StreamError } {
+    let FrameEncoder { state } = move encoder
+    let pool = Runtime.push()
+    defer { if pool is .Some(value) { Runtime.pop(value) } }
+    let host = state.host
+    defer video_release_device(host)
+    let progress = VideoProgress { limit: 0, spare: state.spare }
+    provide { HardwareVideo(host) } {
+        for i in 0..2 { stream_close(mut state, i, mut progress) }
+    }
+    stream_status(move progress)?
+}
