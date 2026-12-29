@@ -20,4 +20,6 @@ Run `blood --frozen --read-only-store test pkg/verify/clock_properties_tests.blo
 
 Use the [ABBA benchmark guide](../../docs/benchmark.md) to review repeated measurements on one host. The offline checks bind build and workload pins, complete movie, interactive or asset evidence, resource intervals and independent review. Synthetic runs cannot establish a speedup.
 
+The [desktop comparison](abba_desktop.blood) accepts 32,404 individual intervals for a 180-second 60 Hz run. Supply every measured stage and frame, including the final simulation tail. [Bounded decoding](abba_json.blood) checks vector lengths before allocation. [Native fixtures](abba_desktop_tests.blood) exercise the largest supported leg, full-width clock values and malformed records.
+
 Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps and policy checks.
