@@ -25,7 +25,7 @@ All vehicle domains share Floki's right-handed Y-up body frame:
 - Arbitrary N-wheel topologies with presets for 4-wheel RWD sedan (`sport_sedan_4w`), 6x6 truck (`truck_6x6`), 8x8 armored carrier (`armored_8x8`), and 2-wheel motorcycle (`motorcycle_2w`).
 - Asymmetric bump/rebound spring-damper struts, progressive bump-stops, axle anti-roll bars, and Ackermann steering geometry (`atan(L / (R +/- W/2))`).
 - Piecewise-linear RPM torque curve, implicitly-damped clutch, automatic/manual multi-gear transmission with shift hysteresis, `Open` / `LimitedSlip` / `Locked` differentials, and unconditionally stable semi-implicit wheel angular inertia integration.
-- Per-wheel ABS anti-lock brake modulation, TCS traction-slip throttle/brake intervention, ESC yaw-rate differential braking, and arbitrary `GroundSample` terrain callbacks or pre-sampled batches.
+- Per-wheel ABS anti-lock brake modulation, TCS traction-slip throttle/brake intervention, ESC yaw-rate differential braking, and arbitrary `floki_math.Vec3 -> GroundSample` terrain callbacks or pre-sampled batches.
 
 ## Multi-surface aircraft aerodynamics and 6-DoF RK4 flight dynamics
 
