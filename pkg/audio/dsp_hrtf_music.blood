@@ -1,0 +1,1289 @@
+/// Real-time 48 kHz modular DSP graph, Woodworth-Schlosberg / Brown-Duda HRTF
+/// binaural 3D spatializer, and beat-synced adaptive music sequencer for `floki_audio`.
+namespace floki_audio
+
+priv const FS: f64 = 48000.0
+priv const INV_SQRT2: f64 = 0.7071067811865476
+priv const SQRT2: f64 = 1.4142135623730951
+
+priv fn db_to_lin(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+
+priv fn lin_to_db(x: f64) -> f64 { 20.0 * std.f64.log10(std.f64.max(x, 1e-12)) }
+
+/// Deterministic bit-exact BLAKE3 digest of a canonical little-endian float32 PCM buffer.
+pub fn pcm_blake3(pcm: Pcm) -> [u8; 32] fails { floki_core.FlokiError } {
+    let _ = validate_pcm(pcm)?
+    let buf = std.bytes.Bytes.with_capacity(12 + pcm.samples.len() * 4)
+    buf.push_u32_le(pcm.channels)
+    buf.push_u64_le(pcm.samples.len())
+    for s in pcm.samples {
+        let v: f32 = if s == 0.0 { 0.0 } else { s }
+        buf.push_u32_le(std.f32.to_bits(v))
+    }
+    std.hash.blake3(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Real-Time Modular DSP Graph (48 kHz Stereo)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum BiquadMode {
+    LowPass,
+    HighPass,
+    BandPass,
+    PeakEq,
+    LowShelf,
+    HighShelf,
+}
+
+@derive(Copy, Eq)
+pub struct BiquadConfig {
+    pub mode: BiquadMode
+    pub freq_hz: f64
+    pub q: f64 = 0.7071067811865476
+    pub gain_db: f64 = 0.0
+}
+
+priv struct BiquadState {
+    priv b0: f64
+    priv b1: f64
+    priv b2: f64
+    priv a1: f64
+    priv a2: f64
+    priv zl1: f64 = 0.0
+    priv zl2: f64 = 0.0
+    priv zr1: f64 = 0.0
+    priv zr2: f64 = 0.0
+}
+
+priv fn make_biquad_state(cfg: BiquadConfig) -> BiquadState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.freq_hz) || !std.f64.is_finite(cfg.q) || !std.f64.is_finite(cfg.gain_db) ||
+        cfg.freq_hz <= 1.0 || cfg.freq_hz >= 0.499 * FS ||
+        cfg.q <= 0.05 || cfg.q > 100.0 ||
+        cfg.gain_db < -60.0 || cfg.gain_db > 60.0 {
+        fail .Invalid { field: "dsp.biquad" }
+    }
+    let w0 = std.f64.TAU * cfg.freq_hz / FS
+    let (sn, cs) = std.f64.sin_cos(w0)
+    let alpha = sn / (2.0 * cfg.q)
+    let amp = std.f64.pow(10.0, cfg.gain_db / 40.0)
+    let beta = 2.0 * std.f64.sqrt(amp) * alpha
+
+    let b0: f64 = 1.0
+    let b1: f64 = 0.0
+    let b2: f64 = 0.0
+    let a0: f64 = 1.0
+    let a1: f64 = 0.0
+    let a2: f64 = 0.0
+
+    match cfg.mode {
+        .LowPass => {
+            b0 = 0.5 * (1.0 - cs)
+            b1 = 1.0 - cs
+            b2 = 0.5 * (1.0 - cs)
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cs
+            a2 = 1.0 - alpha
+        },
+        .HighPass => {
+            b0 = 0.5 * (1.0 + cs)
+            b1 = -(1.0 + cs)
+            b2 = 0.5 * (1.0 + cs)
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cs
+            a2 = 1.0 - alpha
+        },
+        .BandPass => {
+            b0 = alpha
+            b1 = 0.0
+            b2 = -alpha
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cs
+            a2 = 1.0 - alpha
+        },
+        .PeakEq => {
+            b0 = 1.0 + alpha * amp
+            b1 = -2.0 * cs
+            b2 = 1.0 - alpha * amp
+            a0 = 1.0 + alpha / amp
+            a1 = -2.0 * cs
+            a2 = 1.0 - alpha / amp
+        },
+        .LowShelf => {
+            b0 = amp * ((amp + 1.0) - (amp - 1.0) * cs + beta)
+            b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cs)
+            b2 = amp * ((amp + 1.0) - (amp - 1.0) * cs - beta)
+            a0 = (amp + 1.0) + (amp - 1.0) * cs + beta
+            a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cs)
+            a2 = (amp + 1.0) + (amp - 1.0) * cs - beta
+        },
+        .HighShelf => {
+            b0 = amp * ((amp + 1.0) + (amp - 1.0) * cs + beta)
+            b1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cs)
+            b2 = amp * ((amp + 1.0) + (amp - 1.0) * cs - beta)
+            a0 = (amp + 1.0) - (amp - 1.0) * cs + beta
+            a1 = 2.0 * ((amp - 1.0) - (amp + 1.0) * cs)
+            a2 = (amp + 1.0) - (amp - 1.0) * cs - beta
+        },
+    }
+    if std.f64.abs(a0) < 1e-12 { fail .Invalid { field: "dsp.biquad_pole" } }
+    let inv = 1.0 / a0
+    BiquadState {
+        b0: b0 * inv, b1: b1 * inv, b2: b2 * inv,
+        a1: a1 * inv, a2: a2 * inv,
+    }
+}
+
+/// Direct Form II Transposed stereo step.
+priv fn biquad_step_stereo(mut st: BiquadState, xl: f64, xr: f64) -> (f64, f64) {
+    let yl = st.b0 * xl + st.zl1
+    st.zl1 = st.b1 * xl - st.a1 * yl + st.zl2
+    st.zl2 = st.b2 * xl - st.a2 * yl
+
+    let yr = st.b0 * xr + st.zr1
+    st.zr1 = st.b1 * xr - st.a1 * yr + st.zr2
+    st.zr2 = st.b2 * xr - st.a2 * yr
+    (yl, yr)
+}
+
+priv fn biquad_step_mono_l(mut st: BiquadState, x: f64) -> f64 {
+    let y = st.b0 * x + st.zl1
+    st.zl1 = st.b1 * x - st.a1 * y + st.zl2
+    st.zl2 = st.b2 * x - st.a2 * y
+    y
+}
+
+@derive(Copy, Eq)
+pub struct DelayLineConfig {
+    pub delay_ms: f64
+    pub feedback: f64 = 0.35
+    pub mix: f64 = 0.5
+    pub max_delay_ms: f64 = 1000.0
+}
+
+priv struct DelayLineState {
+    priv buf_l: Vec<f64>
+    priv buf_r: Vec<f64>
+    priv write_pos: u64 = 0
+    priv delay_samples: f64
+    priv feedback: f64
+    priv mix: f64
+}
+
+priv fn make_delay_state(cfg: DelayLineConfig) -> DelayLineState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.delay_ms) || !std.f64.is_finite(cfg.feedback) ||
+        !std.f64.is_finite(cfg.mix) || !std.f64.is_finite(cfg.max_delay_ms) ||
+        cfg.max_delay_ms < 1.0 || cfg.max_delay_ms > 5000.0 ||
+        cfg.delay_ms < 0.0 || cfg.delay_ms > cfg.max_delay_ms ||
+        std.f64.abs(cfg.feedback) > 0.995 || cfg.mix < 0.0 || cfg.mix > 1.0 {
+        fail .Invalid { field: "dsp.delay" }
+    }
+    let cap = std.f64.ceil(cfg.max_delay_ms * 0.001 * FS).to_u64() + 4
+    DelayLineState {
+        buf_l: Vec.filled<f64>(cap, 0.0),
+        buf_r: Vec.filled<f64>(cap, 0.0),
+        delay_samples: cfg.delay_ms * 0.001 * FS,
+        feedback: cfg.feedback,
+        mix: cfg.mix,
+    }
+}
+
+priv fn ring_read_linear(buf: [f64], write_pos: u64, delay: f64) -> f64 {
+    let n = buf.len()
+    let d_int = std.f64.floor(delay).to_u64()
+    let frac = delay - d_int.to_f64()
+    let i0 = (write_pos + n - (d_int % n)) % n
+    let i1 = (write_pos + n - ((d_int + 1) % n)) % n
+    buf[i0] * (1.0 - frac) + buf[i1] * frac
+}
+
+priv fn delay_step_stereo(mut st: DelayLineState, xl: f64, xr: f64) -> (f64, f64) {
+    let dl = ring_read_linear(st.buf_l.view_of(), st.write_pos, st.delay_samples)
+    let dr = ring_read_linear(st.buf_r.view_of(), st.write_pos, st.delay_samples)
+    st.buf_l[st.write_pos] = xl + dl * st.feedback
+    st.buf_r[st.write_pos] = xr + dr * st.feedback
+    st.write_pos = (st.write_pos + 1) % st.buf_l.len()
+    let dry = 1.0 - st.mix
+    (xl * dry + dl * st.mix, xr * dry + dr * st.mix)
+}
+
+@derive(Copy, Eq)
+pub struct FdnReverbConfig {
+    pub rt60_s: f64 = 1.5
+    pub damping_hz: f64 = 6000.0
+    pub pre_delay_ms: f64 = 10.0
+    pub wet: f64 = 0.35
+    pub dry: f64 = 0.65
+}
+
+priv struct FdnReverbState {
+    priv pre_l: Vec<f64>
+    priv pre_r: Vec<f64>
+    priv pre_pos: u64 = 0
+    priv d0: Vec<f64>
+    priv d1: Vec<f64>
+    priv d2: Vec<f64>
+    priv d3: Vec<f64>
+    priv pos: [u64; 4]
+    priv gains: [f64; 4]
+    priv lp_state: [f64; 4]
+    priv lp_coeff: f64
+    priv wet: f64
+    priv dry: f64
+}
+
+priv fn make_fdn_state(cfg: FdnReverbConfig) -> FdnReverbState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.rt60_s) || !std.f64.is_finite(cfg.damping_hz) ||
+        !std.f64.is_finite(cfg.pre_delay_ms) || !std.f64.is_finite(cfg.wet) || !std.f64.is_finite(cfg.dry) ||
+        cfg.rt60_s < 0.05 || cfg.rt60_s > 30.0 ||
+        cfg.damping_hz < 200.0 || cfg.damping_hz > 22000.0 ||
+        cfg.pre_delay_ms < 0.0 || cfg.pre_delay_ms > 250.0 ||
+        cfg.wet < 0.0 || cfg.wet > 1.0 || cfg.dry < 0.0 || cfg.dry > 1.0 {
+        fail .Invalid { field: "dsp.fdn_reverb" }
+    }
+    let pre_len = std.num.max(1u64, std.f64.round(cfg.pre_delay_ms * 0.001 * FS).to_u64())
+    let lens: [u64; 4] = [1499, 1997, 2503, 3109]
+    let gains: [f64; 4] = [
+        std.f64.pow(10.0, -3.0 * lens[0].to_f64() / (cfg.rt60_s * FS)),
+        std.f64.pow(10.0, -3.0 * lens[1].to_f64() / (cfg.rt60_s * FS)),
+        std.f64.pow(10.0, -3.0 * lens[2].to_f64() / (cfg.rt60_s * FS)),
+        std.f64.pow(10.0, -3.0 * lens[3].to_f64() / (cfg.rt60_s * FS)),
+    ]
+    let lp_coeff = std.f64.exp(-std.f64.TAU * cfg.damping_hz / FS)
+    FdnReverbState {
+        pre_l: Vec.filled<f64>(pre_len, 0.0),
+        pre_r: Vec.filled<f64>(pre_len, 0.0),
+        d0: Vec.filled<f64>(lens[0], 0.0),
+        d1: Vec.filled<f64>(lens[1], 0.0),
+        d2: Vec.filled<f64>(lens[2], 0.0),
+        d3: Vec.filled<f64>(lens[3], 0.0),
+        pos: [0, 0, 0, 0],
+        gains,
+        lp_state: [0.0, 0.0, 0.0, 0.0],
+        lp_coeff,
+        wet: cfg.wet,
+        dry: cfg.dry,
+    }
+}
+
+priv fn fdn_step_stereo(mut st: FdnReverbState, xl: f64, xr: f64) -> (f64, f64) {
+    let pl = st.pre_l[st.pre_pos]
+    let pr = st.pre_r[st.pre_pos]
+    st.pre_l[st.pre_pos] = xl
+    st.pre_r[st.pre_pos] = xr
+    st.pre_pos = (st.pre_pos + 1) % st.pre_l.len()
+
+    let y0 = st.d0[st.pos[0]]
+    let y1 = st.d1[st.pos[1]]
+    let y2 = st.d2[st.pos[2]]
+    let y3 = st.d3[st.pos[3]]
+
+    let one_minus = 1.0 - st.lp_coeff
+    st.lp_state[0] = one_minus * y0 + st.lp_coeff * st.lp_state[0]
+    st.lp_state[1] = one_minus * y1 + st.lp_coeff * st.lp_state[1]
+    st.lp_state[2] = one_minus * y2 + st.lp_coeff * st.lp_state[2]
+    st.lp_state[3] = one_minus * y3 + st.lp_coeff * st.lp_state[3]
+
+    let s0 = st.lp_state[0] * st.gains[0]
+    let s1 = st.lp_state[1] * st.gains[1]
+    let s2 = st.lp_state[2] * st.gains[2]
+    let s3 = st.lp_state[3] * st.gains[3]
+
+    // Unitary 4x4 normalized Hadamard matrix (exact norm preservation).
+    let h0 = 0.5 * (s0 + s1 + s2 + s3)
+    let h1 = 0.5 * (s0 - s1 + s2 - s3)
+    let h2 = 0.5 * (s0 + s1 - s2 - s3)
+    let h3 = 0.5 * (s0 - s1 - s2 + s3)
+
+    st.d0[st.pos[0]] = h0 + 0.5 * pl
+    st.d1[st.pos[1]] = h1 + 0.5 * pr
+    st.d2[st.pos[2]] = h2 + 0.5 * INV_SQRT2 * (pl + pr)
+    st.d3[st.pos[3]] = h3 + 0.5 * INV_SQRT2 * (pl - pr)
+
+    st.pos[0] = (st.pos[0] + 1) % st.d0.len()
+    st.pos[1] = (st.pos[1] + 1) % st.d1.len()
+    st.pos[2] = (st.pos[2] + 1) % st.d2.len()
+    st.pos[3] = (st.pos[3] + 1) % st.d3.len()
+
+    let wet_l = 0.5 * (y0 + y2)
+    let wet_r = 0.5 * (y1 + y3)
+    (st.dry * xl + st.wet * wet_l, st.dry * xr + st.wet * wet_r)
+}
+
+@derive(Copy, Eq)
+pub struct CompressorConfig {
+    pub threshold_db: f64 = -18.0
+    pub ratio: f64 = 4.0
+    pub attack_ms: f64 = 5.0
+    pub release_ms: f64 = 80.0
+    pub knee_db: f64 = 0.0
+    pub makeup_db: f64 = 0.0
+    pub rms_mode: bool = false
+}
+
+priv struct CompressorState {
+    priv cfg: CompressorConfig
+    priv att_coeff: f64
+    priv rel_coeff: f64
+    priv makeup_lin: f64
+    priv env: f64 = 0.0
+}
+
+priv fn make_compressor_state(cfg: CompressorConfig) -> CompressorState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.threshold_db) || !std.f64.is_finite(cfg.ratio) ||
+        !std.f64.is_finite(cfg.attack_ms) || !std.f64.is_finite(cfg.release_ms) ||
+        !std.f64.is_finite(cfg.knee_db) || !std.f64.is_finite(cfg.makeup_db) ||
+        cfg.threshold_db < -80.0 || cfg.threshold_db > 0.0 ||
+        cfg.ratio < 1.0 || cfg.ratio > 100.0 ||
+        cfg.attack_ms < 0.05 || cfg.attack_ms > 500.0 ||
+        cfg.release_ms < 1.0 || cfg.release_ms > 5000.0 ||
+        cfg.knee_db < 0.0 || cfg.knee_db > 24.0 ||
+        cfg.makeup_db < -24.0 || cfg.makeup_db > 36.0 {
+        fail .Invalid { field: "dsp.compressor" }
+    }
+    let att_coeff = std.f64.exp(-1.0 / (cfg.attack_ms * 0.001 * FS))
+    let rel_coeff = std.f64.exp(-1.0 / (cfg.release_ms * 0.001 * FS))
+    CompressorState { cfg, att_coeff, rel_coeff, makeup_lin: db_to_lin(cfg.makeup_db) }
+}
+
+priv fn compressor_step_stereo(mut st: CompressorState, xl: f64, xr: f64) -> (f64, f64) {
+    let det = if st.cfg.rms_mode {
+        0.5 * (xl * xl + xr * xr)
+    } else {
+        std.f64.max(std.f64.abs(xl), std.f64.abs(xr))
+    }
+    let coeff = if det > st.env { st.att_coeff } else { st.rel_coeff }
+    st.env = coeff * st.env + (1.0 - coeff) * det
+    let level = if st.cfg.rms_mode { std.f64.sqrt(std.f64.max(0.0, st.env)) } else { st.env }
+    let env_db = lin_to_db(level)
+    let over = env_db - st.cfg.threshold_db
+    let slope = (1.0 / st.cfg.ratio) - 1.0
+    let gr_db: f64 = 0.0
+    if st.cfg.knee_db > 1e-9 && 2.0 * std.f64.abs(over) <= st.cfg.knee_db {
+        let x = over + 0.5 * st.cfg.knee_db
+        gr_db = slope * x * x / (2.0 * st.cfg.knee_db)
+    } else if 2.0 * over > st.cfg.knee_db {
+        gr_db = slope * over
+    }
+    let gain = db_to_lin(gr_db) * st.makeup_lin
+    (xl * gain, xr * gain)
+}
+
+@derive(Copy, Eq)
+pub struct LimiterConfig {
+    pub ceiling_db: f64 = -0.3
+    pub release_ms: f64 = 50.0
+}
+
+@derive(Copy)
+priv struct LimiterState {
+    priv ceiling: f64
+    priv rel_coeff: f64
+    priv env: f64 = 0.0
+}
+
+priv fn make_limiter_state(cfg: LimiterConfig) -> LimiterState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.ceiling_db) || !std.f64.is_finite(cfg.release_ms) ||
+        cfg.ceiling_db < -36.0 || cfg.ceiling_db > 0.0 ||
+        cfg.release_ms < 1.0 || cfg.release_ms > 2000.0 {
+        fail .Invalid { field: "dsp.limiter" }
+    }
+    LimiterState {
+        ceiling: db_to_lin(cfg.ceiling_db),
+        rel_coeff: std.f64.exp(-1.0 / (cfg.release_ms * 0.001 * FS)),
+    }
+}
+
+priv fn limiter_step_stereo(mut st: LimiterState, xl: f64, xr: f64) -> (f64, f64) {
+    let peak = std.f64.max(std.f64.abs(xl), std.f64.abs(xr))
+    if peak > st.env {
+        st.env = peak
+    } else {
+        st.env = st.rel_coeff * st.env + (1.0 - st.rel_coeff) * peak
+    }
+    let gain = if st.env > st.ceiling { st.ceiling / st.env } else { 1.0 }
+    let ol = std.f64.clamp(xl * gain, -st.ceiling, st.ceiling)
+    let or = std.f64.clamp(xr * gain, -st.ceiling, st.ceiling)
+    (ol, or)
+}
+
+@derive(Copy, Eq)
+pub struct GainPanConfig {
+    pub gain_db: f64 = 0.0
+    pub pan: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct GainPanState {
+    priv gain_l: f64
+    priv gain_r: f64
+}
+
+priv fn make_gain_pan_state(cfg: GainPanConfig) -> GainPanState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.gain_db) || !std.f64.is_finite(cfg.pan) ||
+        cfg.gain_db < -96.0 || cfg.gain_db > 36.0 || cfg.pan < -1.0 || cfg.pan > 1.0 {
+        fail .Invalid { field: "dsp.gain_pan" }
+    }
+    let lin = db_to_lin(cfg.gain_db)
+    let angle = (cfg.pan + 1.0) * 0.25 * std.f64.PI
+    let (sn, cs) = std.f64.sin_cos(angle)
+    GainPanState { gain_l: lin * cs * SQRT2, gain_r: lin * sn * SQRT2 }
+}
+
+@derive(Copy, Eq)
+pub enum DspNodeKind {
+    Input { slot: u32 },
+    BiquadFilter(BiquadConfig),
+    FeedbackDelayLine(DelayLineConfig),
+    FdnReverb(FdnReverbConfig),
+    DynamicsCompressor(CompressorConfig),
+    HardBrickwallLimiter(LimiterConfig),
+    GainPanBus(GainPanConfig),
+    MixBus,
+}
+
+@derive(Copy)
+priv enum DspNodeRuntime {
+    Input { slot: u32 },
+    Biquad { idx: u64 },
+    Delay { idx: u64 },
+    Fdn { idx: u64 },
+    Compressor { idx: u64 },
+    Limiter { idx: u64 },
+    GainPan { idx: u64 },
+    MixBus,
+}
+
+@derive(Copy)
+priv struct DspEdge {
+    priv from: u32
+    priv to: u32
+    priv gain: f64
+}
+
+priv struct DspNode {
+    priv runtime: DspNodeRuntime
+    priv incoming: Vec<DspEdge>
+}
+
+/// Acyclic real-time stereo DSP graph with Kahn topological cycle rejection.
+pub struct DspGraph {
+    priv nodes: Vec<DspNode>
+    priv edges: Vec<DspEdge>
+    priv biquads: Vec<BiquadState> = []
+    priv delays: Vec<DelayLineState> = []
+    priv fdns: Vec<FdnReverbState> = []
+    priv compressors: Vec<CompressorState> = []
+    priv limiters: Vec<LimiterState> = []
+    priv gain_pans: Vec<GainPanState> = []
+    priv output_node: Option<u32> = .None
+    priv topo_order: Vec<u32> = []
+    priv dirty: bool = true
+}
+
+pub fn DspGraph.new() -> DspGraph {
+    DspGraph { nodes: [], edges: [] }
+}
+
+pub fn DspGraph.add_node(mut graph: DspGraph, kind: DspNodeKind) -> u32 fails { floki_core.FlokiError } {
+    let runtime: DspNodeRuntime = match kind {
+        .Input { slot } => .Input { slot },
+        .BiquadFilter(cfg) => {
+            let idx = graph.biquads.len()
+            graph.biquads.push(make_biquad_state(cfg)?)
+            .Biquad { idx }
+        },
+        .FeedbackDelayLine(cfg) => {
+            let idx = graph.delays.len()
+            graph.delays.push(make_delay_state(cfg)?)
+            .Delay { idx }
+        },
+        .FdnReverb(cfg) => {
+            let idx = graph.fdns.len()
+            graph.fdns.push(make_fdn_state(cfg)?)
+            .Fdn { idx }
+        },
+        .DynamicsCompressor(cfg) => {
+            let idx = graph.compressors.len()
+            graph.compressors.push(make_compressor_state(cfg)?)
+            .Compressor { idx }
+        },
+        .HardBrickwallLimiter(cfg) => {
+            let idx = graph.limiters.len()
+            graph.limiters.push(make_limiter_state(cfg)?)
+            .Limiter { idx }
+        },
+        .GainPanBus(cfg) => {
+            let idx = graph.gain_pans.len()
+            graph.gain_pans.push(make_gain_pan_state(cfg)?)
+            .GainPan { idx }
+        },
+        .MixBus => .MixBus,
+    }
+    let id = graph.nodes.len().to_u32()
+    graph.nodes.push(DspNode { runtime, incoming: [] })
+    graph.dirty = true
+    id
+}
+
+pub fn DspGraph.connect(mut graph: DspGraph, from: u32, to: u32, gain: f64) -> () fails { floki_core.FlokiError } {
+    let count = graph.nodes.len().to_u32()
+    if from >= count || to >= count || from == to || !std.f64.is_finite(gain) {
+        fail .Invalid { field: "dsp.edge" }
+    }
+    let edge = DspEdge { from, to, gain }
+    graph.edges.push(edge)
+    graph.nodes[to.to_u64()].incoming.push(edge)
+    graph.dirty = true
+}
+
+pub fn DspGraph.set_output(mut graph: DspGraph, node: u32) -> () fails { floki_core.FlokiError } {
+    if node.to_u64() >= graph.nodes.len() { fail .Invalid { field: "dsp.output" } }
+    graph.output_node = .Some(node)
+}
+
+/// Validate acyclicity via Kahn's topological sort and return execution order.
+pub fn DspGraph.compile(mut graph: DspGraph) -> Vec<u32> fails { floki_core.FlokiError } {
+    let n = graph.nodes.len()
+    if n == 0 { fail .Invalid { field: "dsp.empty" } }
+    let in_deg = Vec.filled<u64>(n, 0)
+    let outgoing = Vec.with_capacity<Vec<u32>>(n)
+    for _ in 0u64..n { outgoing.push([]) }
+    for e in graph.edges {
+        in_deg[e.to.to_u64()] += 1
+        outgoing[e.from.to_u64()].push(e.to)
+    }
+
+    let order = Vec.with_capacity<u32>(n)
+    let visited = Vec.filled<bool>(n, false)
+    for _ in 0u64..n {
+        let picked: Option<u64> = .None
+        for i in 0u64..n {
+            if !visited[i] && in_deg[i] == 0 {
+                picked = .Some(i)
+                break
+            }
+        }
+        let .Some(u) = picked else {
+            fail .Invalid { field: "dsp.cycle" }
+        }
+        visited[u] = true
+        order.push(u.to_u32())
+        for v in outgoing[u] {
+            in_deg[v.to_u64()] -= 1
+        }
+    }
+    graph.topo_order = order.clone()
+    graph.dirty = false
+    order
+}
+
+/// Render a sample-accurate 48 kHz stereo block through the compiled DSP graph.
+pub fn DspGraph.process_block(mut graph: DspGraph, inputs: [Pcm], frames: u64)
+    -> Pcm fails { floki_core.FlokiError } {
+    if frames == 0 || frames > std.u64.MAX / 8 { fail .Invalid { field: "dsp.frames" } }
+    let .Some(out_id) = graph.output_node else { fail .Invalid { field: "dsp.no_output" } }
+    for inp in inputs {
+        let n = validate_pcm(inp)?
+        if n != frames { fail .Invalid { field: "dsp.input_frames" } }
+    }
+    if graph.dirty {
+        let _ = graph.compile()?
+    }
+
+    let node_count = graph.nodes.len()
+    let bufs_l = Vec.with_capacity<Vec<f64>>(node_count)
+    let bufs_r = Vec.with_capacity<Vec<f64>>(node_count)
+    for _ in 0u64..node_count {
+        bufs_l.push(Vec.filled<f64>(frames, 0.0))
+        bufs_r.push(Vec.filled<f64>(frames, 0.0))
+    }
+
+    let order = graph.topo_order.clone()
+    for node_id in order {
+        let ni = node_id.to_u64()
+        let in_l = Vec.filled<f64>(frames, 0.0)
+        let in_r = Vec.filled<f64>(frames, 0.0)
+        for e in graph.nodes[ni].incoming {
+            let fi = e.from.to_u64()
+            for s in 0u64..frames {
+                in_l[s] += bufs_l[fi][s] * e.gain
+                in_r[s] += bufs_r[fi][s] * e.gain
+            }
+        }
+        let rt = graph.nodes[ni].runtime
+        match rt {
+            .Input { slot } => {
+                if slot.to_u64() < inputs.len() {
+                    let src = inputs[slot.to_u64()]
+                    for s in 0u64..frames {
+                        let (sl, sr) = channels_at(src, s)
+                        bufs_l[ni][s] = sl + in_l[s]
+                        bufs_r[ni][s] = sr + in_r[s]
+                    }
+                } else {
+                    for s in 0u64..frames {
+                        bufs_l[ni][s] = in_l[s]
+                        bufs_r[ni][s] = in_r[s]
+                    }
+                }
+            },
+            .Biquad { idx } => {
+                for s in 0u64..frames {
+                    let (yl, yr) = biquad_step_stereo(mut graph.biquads[idx], in_l[s], in_r[s])
+                    bufs_l[ni][s] = yl
+                    bufs_r[ni][s] = yr
+                }
+            },
+            .Delay { idx } => {
+                for s in 0u64..frames {
+                    let (yl, yr) = delay_step_stereo(mut graph.delays[idx], in_l[s], in_r[s])
+                    bufs_l[ni][s] = yl
+                    bufs_r[ni][s] = yr
+                }
+            },
+            .Fdn { idx } => {
+                for s in 0u64..frames {
+                    let (yl, yr) = fdn_step_stereo(mut graph.fdns[idx], in_l[s], in_r[s])
+                    bufs_l[ni][s] = yl
+                    bufs_r[ni][s] = yr
+                }
+            },
+            .Compressor { idx } => {
+                for s in 0u64..frames {
+                    let (yl, yr) = compressor_step_stereo(mut graph.compressors[idx], in_l[s], in_r[s])
+                    bufs_l[ni][s] = yl
+                    bufs_r[ni][s] = yr
+                }
+            },
+            .Limiter { idx } => {
+                for s in 0u64..frames {
+                    let (yl, yr) = limiter_step_stereo(mut graph.limiters[idx], in_l[s], in_r[s])
+                    bufs_l[ni][s] = yl
+                    bufs_r[ni][s] = yr
+                }
+            },
+            .GainPan { idx } => {
+                let st = graph.gain_pans[idx]
+                for s in 0u64..frames {
+                    bufs_l[ni][s] = in_l[s] * st.gain_l
+                    bufs_r[ni][s] = in_r[s] * st.gain_r
+                }
+            },
+            .MixBus => {
+                for s in 0u64..frames {
+                    bufs_l[ni][s] = in_l[s]
+                    bufs_r[ni][s] = in_r[s]
+                }
+            },
+        }
+    }
+
+    let oi = out_id.to_u64()
+    let out_samples = Vec.with_capacity<f32>(frames * 2)
+    for s in 0u64..frames {
+        let l = bufs_l[oi][s].to_f32()
+        let r = bufs_r[oi][s].to_f32()
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+            fail .Invalid { field: "dsp.nonfinite_output" }
+        }
+        out_samples.push(l)
+        out_samples.push(r)
+    }
+    Pcm { channels: 2, samples: out_samples }
+}
+
+// ---------------------------------------------------------------------------
+// 2. HRTF Binaural 3D Spatializer
+// ---------------------------------------------------------------------------
+
+/// Listener orientation in Y-up metres: yaw = 0 faces -Z, +X is right ear.
+@derive(Copy, Eq)
+pub struct HrtfListenerPose {
+    pub position: SoundPoint
+    pub yaw_rad: f64 = 0.0
+    pub pitch_rad: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct HrtfConfig {
+    pub head_radius_m: f64 = 0.0875
+    pub sound_speed_mps: f64 = 343.0
+    pub min_distance_m: f64 = 0.25
+    pub air_absorption_db_per_m: f64 = 0.05
+}
+
+@derive(Copy, Eq)
+pub struct HrtfCues {
+    pub azimuth_rad: f64
+    pub elevation_rad: f64
+    pub distance_m: f64
+    pub itd_ms: f64
+    pub left_delay_samples: f64
+    pub right_delay_samples: f64
+    pub left_shadow_alpha: f64
+    pub right_shadow_alpha: f64
+}
+
+@derive(Copy)
+priv struct HeadShadowState {
+    priv x_prev: f64 = 0.0
+    priv y_prev: f64 = 0.0
+}
+
+/// Spherical-head Woodworth-Schlosberg ITD + Brown-Duda head-shadow ILD +
+/// elevation pinna notch/shelf + inverse-distance air absorption spatializer.
+pub struct HrtfSpatializer {
+    priv cfg: HrtfConfig
+    priv delay_buf: Vec<f64>
+    priv write_pos: u64 = 0
+    priv shadow_l: HeadShadowState = HeadShadowState {}
+    priv shadow_r: HeadShadowState = HeadShadowState {}
+    priv air_lp: f64 = 0.0
+    priv pinna_notch: BiquadState
+    priv pinna_shelf: BiquadState
+}
+
+pub fn HrtfSpatializer.new(config: HrtfConfig) -> HrtfSpatializer fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(config.head_radius_m) || !std.f64.is_finite(config.sound_speed_mps) ||
+        !std.f64.is_finite(config.min_distance_m) || !std.f64.is_finite(config.air_absorption_db_per_m) ||
+        config.head_radius_m <= 0.02 || config.head_radius_m > 0.30 ||
+        config.sound_speed_mps < 100.0 || config.sound_speed_mps > 1500.0 ||
+        config.min_distance_m <= 0.01 || config.air_absorption_db_per_m < 0.0 {
+        fail .Invalid { field: "hrtf.config" }
+    }
+    let notch = make_biquad_state(BiquadConfig { mode: .PeakEq, freq_hz: 6500.0, q: 3.0, gain_db: -4.0 })?
+    let shelf = make_biquad_state(BiquadConfig { mode: .HighShelf, freq_hz: 8000.0, q: 0.707, gain_db: 0.0 })?
+    HrtfSpatializer {
+        cfg: config,
+        delay_buf: Vec.filled<f64>(256, 0.0),
+        pinna_notch: notch,
+        pinna_shelf: shelf,
+    }
+}
+
+priv fn validate_point(p: SoundPoint) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+        fail .Invalid { field: "hrtf.point" }
+    }
+}
+
+/// Inspect exact Woodworth-Schlosberg ITD and Brown-Duda head-shadow parameters.
+pub fn HrtfSpatializer.inspect_cues(
+    sp: HrtfSpatializer,
+    listener: HrtfListenerPose,
+    source_pos: SoundPoint,
+) -> HrtfCues fails { floki_core.FlokiError } {
+    validate_point(listener.position)?
+    validate_point(source_pos)?
+    if !std.f64.is_finite(listener.yaw_rad) || !std.f64.is_finite(listener.pitch_rad) {
+        fail .Invalid { field: "hrtf.listener" }
+    }
+    let dx = source_pos.x - listener.position.x
+    let dy = source_pos.y - listener.position.y
+    let dz = source_pos.z - listener.position.z
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+
+    let (sy, cy) = std.f64.sin_cos(listener.yaw_rad)
+    let (sp_ang, cp_ang) = std.f64.sin_cos(listener.pitch_rad)
+    // Basis: right = (cy, 0, sy), forward = (sy*cp, sp, -cy*cp), up = (-sy*sp, cp, cy*sp)
+    let lx = dx * cy + dz * sy
+    let lz = dx * (sy * cp_ang) + dy * sp_ang - dz * (cy * cp_ang)
+    let ly = -dx * (sy * sp_ang) + dy * cp_ang + dz * (cy * sp_ang)
+
+    let azimuth = std.f64.atan2(lx, lz)
+    let elevation = std.f64.atan2(ly, std.f64.hypot(lx, lz))
+    let sin_lat = if dist > 1e-9 { std.f64.clamp(lx / dist, -1.0, 1.0) } else { 0.0 }
+    let theta = std.f64.asin(sin_lat)
+    let abs_theta = std.f64.abs(theta)
+
+    // Woodworth-Schlosberg spherical-head ITD formula.
+    let itd_s = (sp.cfg.head_radius_m / sp.cfg.sound_speed_mps) * (abs_theta + std.f64.sin(abs_theta))
+    let itd_samples = itd_s * FS
+    let base_delay: f64 = 4.0
+    let left_delay = if theta >= 0.0 { base_delay + itd_samples } else { base_delay }
+    let right_delay = if theta < 0.0 { base_delay + itd_samples } else { base_delay }
+
+    // Brown-Duda spherical head shadow alpha per ear (1.0 ipsilateral, 0.1 contralateral).
+    let right_alpha = 0.55 + 0.45 * sin_lat
+    let left_alpha = 0.55 - 0.45 * sin_lat
+    let signed_itd_ms = (if theta >= 0.0 { 1.0 } else { -1.0 }) * itd_s * 1000.0
+
+    HrtfCues {
+        azimuth_rad: azimuth,
+        elevation_rad: elevation,
+        distance_m: dist,
+        itd_ms: signed_itd_ms,
+        left_delay_samples: left_delay,
+        right_delay_samples: right_delay,
+        left_shadow_alpha: left_alpha,
+        right_shadow_alpha: right_alpha,
+    }
+}
+
+priv fn ring_read_hermite(buf: [f64], write_pos: u64, delay: f64) -> f64 {
+    let n = buf.len()
+    let d_int = std.f64.floor(delay).to_u64()
+    let t = delay - d_int.to_f64()
+    let im1 = (write_pos + n - ((d_int + n - 1) % n)) % n
+    let i0 = (write_pos + n - (d_int % n)) % n
+    let i1 = (write_pos + n - ((d_int + 1) % n)) % n
+    let i2 = (write_pos + n - ((d_int + 2) % n)) % n
+    let y0 = buf[im1]
+    let y1 = buf[i0]
+    let y2 = buf[i1]
+    let y3 = buf[i2]
+    let c0 = y1
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+priv fn head_shadow_step(mut st: HeadShadowState, x: f64, alpha: f64, t_fac: f64) -> f64 {
+    let inv = 1.0 / (1.0 + t_fac)
+    let b0 = (alpha + t_fac) * inv
+    let b1 = (t_fac - alpha) * inv
+    let a1 = (t_fac - 1.0) * inv
+    let y = b0 * x + b1 * st.x_prev - a1 * st.y_prev
+    st.x_prev = x
+    st.y_prev = y
+    y
+}
+
+/// Spatialize a mono 48 kHz block to binaural stereo with ITD, frequency-dependent
+/// head-shadow ILD, elevation pinna filtering, and distance air absorption.
+pub fn HrtfSpatializer.process_block(
+    mut sp: HrtfSpatializer,
+    mono: Pcm,
+    listener: HrtfListenerPose,
+    source_pos: SoundPoint,
+) -> Pcm fails { floki_core.FlokiError } {
+    if mono.channels != 1 { fail .Invalid { field: "hrtf.mono_required" } }
+    let frames = validate_pcm(mono)?
+    let cues = sp.inspect_cues(listener, source_pos)?
+
+    // Update elevation pinna notch and overhead high-shelf coefficients while preserving state.
+    let elev_sin = std.f64.sin(cues.elevation_rad)
+    let notch_hz = std.f64.clamp(6500.0 + 3500.0 * elev_sin, 3500.0, 12000.0)
+    let notch_db = -5.5 * (1.0 - 0.6 * std.f64.abs(elev_sin))
+    let shelf_db = 2.5 * elev_sin
+    let next_notch = make_biquad_state(BiquadConfig { mode: .PeakEq, freq_hz: notch_hz, q: 3.0, gain_db: notch_db })?
+    let next_shelf = make_biquad_state(BiquadConfig { mode: .HighShelf, freq_hz: 7500.0, q: 0.707, gain_db: shelf_db })?
+    sp.pinna_notch.b0 = next_notch.b0
+    sp.pinna_notch.b1 = next_notch.b1
+    sp.pinna_notch.b2 = next_notch.b2
+    sp.pinna_notch.a1 = next_notch.a1
+    sp.pinna_notch.a2 = next_notch.a2
+    sp.pinna_shelf.b0 = next_shelf.b0
+    sp.pinna_shelf.b1 = next_shelf.b1
+    sp.pinna_shelf.b2 = next_shelf.b2
+    sp.pinna_shelf.a1 = next_shelf.a1
+    sp.pinna_shelf.a2 = next_shelf.a2
+
+    let dist_eff = std.f64.max(sp.cfg.min_distance_m, cues.distance_m)
+    let dist_gain = 1.0 / dist_eff
+    let air_fc = std.f64.clamp(
+        22000.0 * std.f64.exp(-cues.distance_m * sp.cfg.air_absorption_db_per_m * 0.25),
+        1500.0,
+        22000.0,
+    )
+    let air_coeff = std.f64.exp(-std.f64.TAU * air_fc / FS)
+    let t_fac = (sp.cfg.sound_speed_mps / sp.cfg.head_radius_m) / (2.0 * FS)
+
+    let out = Vec.with_capacity<f32>(frames * 2)
+    for i in 0u64..frames {
+        let dry = mono.samples[i].to_f64() * dist_gain
+        // Air absorption lowpass + elevation pinna shaping on common path.
+        sp.air_lp = (1.0 - air_coeff) * dry + air_coeff * sp.air_lp
+        let shaped = biquad_step_mono_l(mut sp.pinna_shelf, biquad_step_mono_l(mut sp.pinna_notch, sp.air_lp))
+
+        sp.delay_buf[sp.write_pos] = shaped
+        let dl = ring_read_hermite(sp.delay_buf.view_of(), sp.write_pos, cues.left_delay_samples)
+        let dr = ring_read_hermite(sp.delay_buf.view_of(), sp.write_pos, cues.right_delay_samples)
+        sp.write_pos = (sp.write_pos + 1) % sp.delay_buf.len()
+
+        let ear_l = head_shadow_step(mut sp.shadow_l, dl, cues.left_shadow_alpha, t_fac)
+        let ear_r = head_shadow_step(mut sp.shadow_r, dr, cues.right_shadow_alpha, t_fac)
+        out.push(ear_l.to_f32())
+        out.push(ear_r.to_f32())
+    }
+    Pcm { channels: 2, samples: out }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Beat-Synced Adaptive Music Sequencer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum MusicLayerKind {
+    Ambient,
+    Tension,
+    Chase,
+    Stinger,
+}
+
+pub fn MusicLayerKind.index(kind: MusicLayerKind) -> u64 {
+    match kind {
+        .Ambient => 0,
+        .Tension => 1,
+        .Chase => 2,
+        .Stinger => 3,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum QuantizeGrid {
+    Immediate,
+    NextBeat,
+    NextBar,
+    NextPhrase,
+}
+
+@derive(Copy, Eq)
+pub enum CrossfadeCurve {
+    Linear,
+    EqualPower,
+}
+
+@derive(Copy, Eq)
+pub struct MusicClockConfig {
+    pub bpm: f64 = 120.0
+    pub beats_per_bar: u32 = 4
+    pub bars_per_phrase: u32 = 4
+}
+
+pub struct MusicSection {
+    pub id: u32
+    pub ambient: Pcm
+    pub tension: Pcm
+    pub chase: Pcm
+    pub stinger: Option<Pcm> = .None
+}
+
+@derive(Copy)
+priv struct LayerRamp {
+    priv start_weight: f64
+    priv target_weight: f64
+    priv start_sample: u64
+    priv fade_samples: u64
+    priv curve: CrossfadeCurve
+}
+
+@derive(Copy)
+priv struct PendingTransition {
+    priv target_section: u32
+    priv target_weights: [f64; 4]
+    priv trigger_sample: u64
+    priv fade_samples: u64
+    priv curve: CrossfadeCurve
+}
+
+priv struct ActiveStinger {
+    priv pcm: Pcm
+    priv trigger_sample: u64
+    priv frames: u64
+}
+
+/// Exact 48 kHz adaptive music engine supporting vertical multi-stem remixing
+/// and horizontal bar/beat/phrase-quantized section transitions.
+pub struct AdaptiveMusicSequencer {
+    priv clock: MusicClockConfig
+    priv sections: Vec<MusicSection>
+    priv active_section: u32
+    priv outgoing_section: Option<u32> = .None
+    priv section_fade_start: u64 = 0
+    priv section_fade_samples: u64 = 0
+    priv section_fade_curve: CrossfadeCurve = .EqualPower
+    priv current_sample: u64 = 0
+    priv ramps: [LayerRamp; 4]
+    priv pending: Option<PendingTransition> = .None
+    priv stingers: Vec<ActiveStinger> = []
+    priv last_executed_transition: Option<u64> = .None
+}
+
+priv fn validate_stereo_stem(pcm: Pcm) -> u64 fails { floki_core.FlokiError } {
+    if pcm.channels != 2 { fail .Invalid { field: "music.stereo_required" } }
+    let frames = validate_pcm(pcm)?
+    if frames == 0 { fail .Invalid { field: "music.empty_stem" } }
+    frames
+}
+
+priv fn validate_weights(w: [f64; 4]) -> () fails { floki_core.FlokiError } {
+    for x in w {
+        if !std.f64.is_finite(x) || x < 0.0 || x > 2.0 {
+            fail .Invalid { field: "music.weight" }
+        }
+    }
+}
+
+pub fn AdaptiveMusicSequencer.new(
+    clock: MusicClockConfig,
+    sections: [MusicSection],
+    initial_section: u32,
+    initial_weights: [f64; 4],
+) -> AdaptiveMusicSequencer fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(clock.bpm) || clock.bpm < 20.0 || clock.bpm > 400.0 ||
+        clock.beats_per_bar == 0 || clock.bars_per_phrase == 0 {
+        fail .Invalid { field: "music.clock" }
+    }
+    if sections.is_empty() { fail .Invalid { field: "music.sections" } }
+    validate_weights(initial_weights)?
+
+    let owned = Vec.with_capacity<MusicSection>(sections.len())
+    let found_initial = false
+    for s in sections {
+        let _ = validate_stereo_stem(s.ambient)?
+        let _ = validate_stereo_stem(s.tension)?
+        let _ = validate_stereo_stem(s.chase)?
+        if s.stinger is .Some(st) { let _ = validate_stereo_stem(st)? }
+        if s.id == initial_section { found_initial = true }
+        owned.push(s.clone())
+    }
+    if !found_initial { fail .Invalid { field: "music.initial_section" } }
+
+    let ramps: [LayerRamp; 4] = [
+        LayerRamp { start_weight: initial_weights[0], target_weight: initial_weights[0], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+        LayerRamp { start_weight: initial_weights[1], target_weight: initial_weights[1], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+        LayerRamp { start_weight: initial_weights[2], target_weight: initial_weights[2], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+        LayerRamp { start_weight: initial_weights[3], target_weight: initial_weights[3], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+    ]
+    AdaptiveMusicSequencer {
+        clock,
+        sections: owned,
+        active_section: initial_section,
+        ramps,
+    }
+}
+
+pub fn AdaptiveMusicSequencer.current_sample(seq: AdaptiveMusicSequencer) -> u64 { seq.current_sample }
+
+pub fn AdaptiveMusicSequencer.active_section(seq: AdaptiveMusicSequencer) -> u32 { seq.active_section }
+
+pub fn AdaptiveMusicSequencer.last_executed_transition_sample(seq: AdaptiveMusicSequencer) -> Option<u64> {
+    seq.last_executed_transition
+}
+
+pub fn AdaptiveMusicSequencer.samples_per_beat(seq: AdaptiveMusicSequencer) -> f64 {
+    FS * 60.0 / seq.clock.bpm
+}
+
+pub fn AdaptiveMusicSequencer.samples_per_bar(seq: AdaptiveMusicSequencer) -> f64 {
+    seq.samples_per_beat() * seq.clock.beats_per_bar.to_f64()
+}
+
+pub fn AdaptiveMusicSequencer.samples_per_phrase(seq: AdaptiveMusicSequencer) -> f64 {
+    seq.samples_per_bar() * seq.clock.bars_per_phrase.to_f64()
+}
+
+/// Exact 48 kHz sample boundary for the requested quantization grid.
+pub fn AdaptiveMusicSequencer.next_boundary_sample(seq: AdaptiveMusicSequencer, grid: QuantizeGrid) -> u64 {
+    match grid {
+        .Immediate => seq.current_sample,
+        .NextBeat => {
+            let unit = seq.samples_per_beat()
+            let next_idx = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
+            std.f64.round(next_idx * unit).to_u64()
+        },
+        .NextBar => {
+            let unit = seq.samples_per_bar()
+            let next_idx = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
+            std.f64.round(next_idx * unit).to_u64()
+        },
+        .NextPhrase => {
+            let unit = seq.samples_per_phrase()
+            let next_idx = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
+            std.f64.round(next_idx * unit).to_u64()
+        },
+    }
+}
+
+priv fn section_slot(seq: AdaptiveMusicSequencer, id: u32) -> Option<u64> {
+    for i in 0u64..seq.sections.len() {
+        if seq.sections[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn eval_ramp(ramp: LayerRamp, sample: u64) -> f64 {
+    if ramp.fade_samples == 0 || sample >= ramp.start_sample + ramp.fade_samples {
+        return ramp.target_weight
+    }
+    if sample <= ramp.start_sample {
+        return ramp.start_weight
+    }
+    let u = (sample - ramp.start_sample).to_f64() / ramp.fade_samples.to_f64()
+    match ramp.curve {
+        .Linear => std.f64.lerp(ramp.start_weight, ramp.target_weight, u),
+        .EqualPower => {
+            let angle = 0.5 * std.f64.PI * u
+            let (sn, cs) = std.f64.sin_cos(angle)
+            ramp.start_weight * cs + ramp.target_weight * sn
+        },
+    }
+}
+
+/// Queue a horizontal/vertical music transition quantized to the chosen musical grid.
+pub fn AdaptiveMusicSequencer.queue_transition(
+    mut seq: AdaptiveMusicSequencer,
+    target_section: u32,
+    target_weights: [f64; 4],
+    grid: QuantizeGrid,
+    fade_samples: u64,
+    curve: CrossfadeCurve,
+) -> u64 fails { floki_core.FlokiError } {
+    if section_slot(seq, target_section).is_none() { fail .Invalid { field: "music.target_section" } }
+    validate_weights(target_weights)?
+    let trigger_sample = seq.next_boundary_sample(grid)
+    seq.pending = .Some(PendingTransition {
+        target_section,
+        target_weights,
+        trigger_sample,
+        fade_samples,
+        curve,
+    })
+    trigger_sample
+}
+
+/// Smoothly crossfade vertical stem weights starting at the current sample.
+pub fn AdaptiveMusicSequencer.set_layer_weights(
+    mut seq: AdaptiveMusicSequencer,
+    target_weights: [f64; 4],
+    fade_samples: u64,
+    curve: CrossfadeCurve,
+) -> () fails { floki_core.FlokiError } {
+    validate_weights(target_weights)?
+    let now = seq.current_sample
+    for i in 0u64..4 {
+        let cur = eval_ramp(seq.ramps[i], now)
+        seq.ramps[i] = LayerRamp {
+            start_weight: cur,
+            target_weight: target_weights[i],
+            start_sample: now,
+            fade_samples,
+            curve,
+        }
+    }
+}
+
+/// Schedule a one-shot stereo stinger on the requested quantization grid.
+pub fn AdaptiveMusicSequencer.trigger_stinger(
+    mut seq: AdaptiveMusicSequencer,
+    stinger: Pcm,
+    grid: QuantizeGrid,
+) -> u64 fails { floki_core.FlokiError } {
+    let frames = validate_stereo_stem(stinger)?
+    let trigger_sample = seq.next_boundary_sample(grid)
+    seq.stingers.push(ActiveStinger { pcm: stinger.clone(), trigger_sample, frames })
+    trigger_sample
+}
+
+priv fn sample_looped_stereo(pcm: Pcm, sample: u64) -> (f64, f64) {
+    let frames = pcm.samples.len() / 2
+    let idx = (sample % frames) * 2
+    (pcm.samples[idx].to_f64(), pcm.samples[idx + 1].to_f64())
+}
+
+priv fn render_section_sample(sec: MusicSection, sample: u64, weights: [f64; 4]) -> (f64, f64) {
+    let (al, ar) = sample_looped_stereo(sec.ambient, sample)
+    let (tl, tr) = sample_looped_stereo(sec.tension, sample)
+    let (cl, cr) = sample_looped_stereo(sec.chase, sample)
+    let l = al * weights[0] + tl * weights[1] + cl * weights[2]
+    let r = ar * weights[0] + tr * weights[1] + cr * weights[2]
+    (l, r)
+}
+
+/// Render `frames` stereo samples at 48 kHz, executing queued transitions on their
+/// exact sample boundary even mid-block.
+pub fn AdaptiveMusicSequencer.render_block(mut seq: AdaptiveMusicSequencer, frames: u64)
+    -> Pcm fails { floki_core.FlokiError } {
+    if frames == 0 || frames > std.u64.MAX / 8 { fail .Invalid { field: "music.frames" } }
+    let out = Vec.with_capacity<f32>(frames * 2)
+
+    for _ in 0u64..frames {
+        let now = seq.current_sample
+
+        // Check if a pending quantized transition fires on this exact sample.
+        if seq.pending is .Some(tr) {
+            if now >= tr.trigger_sample {
+                if tr.target_section != seq.active_section {
+                    seq.outgoing_section = .Some(seq.active_section)
+                    seq.active_section = tr.target_section
+                    seq.section_fade_start = now
+                    seq.section_fade_samples = tr.fade_samples
+                    seq.section_fade_curve = tr.curve
+                }
+                for k in 0u64..4 {
+                    let cur = eval_ramp(seq.ramps[k], now)
+                    seq.ramps[k] = LayerRamp {
+                        start_weight: cur,
+                        target_weight: tr.target_weights[k],
+                        start_sample: now,
+                        fade_samples: tr.fade_samples,
+                        curve: tr.curve,
+                    }
+                }
+                seq.last_executed_transition = .Some(now)
+                seq.pending = .None
+            }
+        }
+
+        let w: [f64; 4] = [
+            eval_ramp(seq.ramps[0], now),
+            eval_ramp(seq.ramps[1], now),
+            eval_ramp(seq.ramps[2], now),
+            eval_ramp(seq.ramps[3], now),
+        ]
+
+        let .Some(act_idx) = section_slot(seq, seq.active_section) else {
+            fail .Invalid { field: "music.active_section" }
+        }
+        let (al, ar) = render_section_sample(seq.sections[act_idx], now, w)
+        let mix_l = al
+        let mix_r = ar
+
+        if seq.outgoing_section is .Some(out_id) {
+            if seq.section_fade_samples == 0 || now >= seq.section_fade_start + seq.section_fade_samples {
+                seq.outgoing_section = .None
+            } else if section_slot(seq, out_id) is .Some(out_idx) {
+                let u = (now - seq.section_fade_start).to_f64() / seq.section_fade_samples.to_f64()
+                let (ol, or) = render_section_sample(seq.sections[out_idx], now, w)
+                match seq.section_fade_curve {
+                    .Linear => {
+                        mix_l = ol * (1.0 - u) + al * u
+                        mix_r = or * (1.0 - u) + ar * u
+                    },
+                    .EqualPower => {
+                        let (sn, cs) = std.f64.sin_cos(0.5 * std.f64.PI * u)
+                        mix_l = ol * cs + al * sn
+                        mix_r = or * cs + ar * sn
+                    },
+                }
+            }
+        }
+
+        // Mix any active stingers at exact trigger offset.
+        for st in seq.stingers {
+            if now >= st.trigger_sample && now < st.trigger_sample + st.frames {
+                let off = (now - st.trigger_sample) * 2
+                mix_l += st.pcm.samples[off].to_f64() * w[3]
+                mix_r += st.pcm.samples[off + 1].to_f64() * w[3]
+            }
+        }
+
+        out.push(mix_l.to_f32())
+        out.push(mix_r.to_f32())
+        seq.current_sample += 1
+    }
+
+    // Prune completed stingers.
+    let active_stingers = Vec.new<ActiveStinger>()
+    for st in seq.stingers {
+        if seq.current_sample < st.trigger_sample + st.frames {
+            active_stingers.push(st.clone())
+        }
+    }
+    seq.stingers = active_stingers
+    Pcm { channels: 2, samples: out }
+}

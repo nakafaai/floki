@@ -54,3 +54,14 @@ Use `facsSchema` 1 and absolute 240 Hz ticks for actions. Order onset, peak, rel
 3. Use `aim_eyes` after the solve for a world point ahead of the head. Eye rotation is limited to 30 degrees of yaw and 20 degrees of pitch. Prepare [SkinBinding.bind](skinning.blood) once with rigid bind frames and weighted vertices. Pass the final joints in bind order to `deform`. Share the resulting pose and geometry between views.
 
 The [motion tests](retarget_tests.blood), [contact tests](contacts_tests.blood) and [skin tests](skinning_tests.blood) exercise two body sizes and invalid bindings. The [speech tests](speech_track_tests.blood) cover all 200 sample offsets. These APIs consume supplied timing and geometry. They do not infer phonemes from PCM or add fields to ABI 1 scenes.
+
+## Motion matching, blend spaces, FABRIK IK and foot locking
+
+[Motion matching and IK](motion_matching.blood) adds four zero-capability locomotion subsystems:
+
+- **Motion matching (`MotionDatabase`):** stores 29-dimensional normalized pose and future trajectory features (root velocity, future 0.2s/0.4s/0.6s positions and facing directions, foot positions, foot velocities and contact flags) with weighted Euclidean scoring, continuation bias against frame thrashing, two-level AABB accelerated nearest-neighbor search (`search_best_frame`), and canonical BLAKE3 pose hashing (`pose_blake3`).
+- **Inertialization (`Inertializer`):** critically damped spring-damper pose transitions guaranteeing C1 continuity (matching both pose and velocity at `dt = 0`) across cuts without double-evaluating outgoing clips.
+- **1D and 2D blend spaces (`BlendSpace1D`, `BlendSpace2D`):** sorted 1D parameter interpolation and Bowyer-Watson Delaunay-triangulated 2D barycentric interpolation with convex-hull boundary edge projection and exact unit weight sums, blending bone transforms with `Quat.slerp` or `DualQuat.blend`.
+- **FABRIK multi-bone IK and foot locking (`solve_fabrik`, `FootLockState`):** iterative multi-bone inverse kinematics with pole-vector swivel, hinge plane and cone bend constraints, paired with terrain-aware hysteresis foot locking and smoothstep contact blending.
+
+Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction, FABRIK convergence and zero-slide stance locking.

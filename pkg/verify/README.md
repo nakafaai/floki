@@ -25,3 +25,11 @@ The [desktop comparison](abba_desktop.blood) accepts 32,404 individual intervals
 For [Rainlight frame comparisons](../../docs/benchmark.md#rainlight-frame-comparison), freeze the [frame records](abba_rainlight.blood) from independently approved images. Use `.Rainlight` with `.FrameRender { samples_per_pixel: 128 }` for a 128-sample study. Push each complete leg through `AbbaAudit`. The `.RenderReadback` metric sums the application intervals for the exact planned indices, including completed readback. Full movie, presentation and release checks remain separate. Run the [frame fixtures](abba_rainlight_tests.blood) with `blood --frozen test pkg/verify/abba_rainlight_tests.blood --engine native`.
 
 Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps, offline Tide Tower package admission ([desktop.blood](desktop.blood), [tide_sound.blood](tide_sound.blood), [steam_package.blood](steam_package.blood)) and policy checks. Both leaf program roots (`pkg/cli` and `pkg/desktop`) share these verification modules directly without depending on each other.
+
+## Deterministic CPU/GPU frame profiler
+
+[FrameProfiler](profiler.blood) records hierarchical per-lane scopes (`CpuMain`, `CpuWorker(u32)`, `GpuGraphics`, `GpuAsyncCompute`, `GpuCopy`) with nanosecond timestamps, exact exclusive self-time vs inclusive-time accounting, fail-closed validation on mismatched or unclosed zones, GPU pass queue-latency correlation (`record_gpu_pass`), and memory/VRAM counters (`ProfileCounter`).
+
+Completed frames are stored in a bounded ring buffer (`FrameProfileSnapshot`) supporting exact nearest-rank percentile summaries (`min`, `p50`, `p95`, `p99`, `max`, `mean` via `zone_stats` and `frame_stats`), frame-budget violation detection against 120 FPS (`8.33 ms`), 60 FPS (`16.67 ms`) or per-zone limits (`detect_budget_violations`), and canonical Chrome Trace Event Format JSON export (`export_chrome_trace_json`) for `chrome://tracing` and Perfetto.
+
+Run `blood --frozen test pkg/verify/profiler_tests.blood` to verify nested self-time invariants, stack error rejection, percentile accuracy, budget alerts, ring-buffer wraparound and Chrome Trace JSON decoding.

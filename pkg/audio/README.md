@@ -75,3 +75,13 @@ Annex 2 supplies the four-phase interpolator used at 192 kHz. Flush the eleven r
 - The host owns delivery profiles, source permissions, decoder alignment and final container checks. This package does not resample or encode lossy formats.
 
 Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.26 and locked dependencies. The [dialogue tests](dialogue_tests.blood) split a take at a fractional frame boundary. The [programme test](programme_tests.blood) checks a continuous mix against five consecutive blocks, including the reconstructed stems and limited master.
+
+## Modular DSP graph, HRTF spatializer and adaptive music
+
+[DSP, HRTF and adaptive music](dsp_hrtf_music.blood) provides three real-time 48 kHz Pure Blood audio subsystems with zero capabilities and deterministic BLAKE3 block hashing (`pcm_blake3`):
+
+- **Modular DSP graph (`DspGraph`):** acyclic stereo routing graph validated with Kahn topological cycle detection, implementing RBJ Audio EQ Cookbook biquad filters (LowPass, HighPass, BandPass, PeakEq, LowShelf, HighShelf in Direct Form II Transposed), fractional feedback delay lines, 4x4 unitary Hadamard FDN reverberation with per-line RT60 gains and lowpass damping, peak/RMS soft-knee dynamics compression, hard brickwall stereo limiting, equal-power gain/pan and mix buses.
+- **Binaural HRTF 3D spatializer (`HrtfSpatializer`):** listener-relative azimuth and elevation transform, Woodworth-Schlosberg spherical-head ITD with cubic Hermite fractional delay, Brown-Duda frequency-dependent head-shadow ILD filters, elevation pinna notch/shelf shaping and inverse-distance air absorption.
+- **Beat-synced adaptive music sequencer (`AdaptiveMusicSequencer`):** sample-accurate 48 kHz tempo clock supporting vertical stem remixing (`Ambient`, `Tension`, `Chase`, `Stinger` with linear or equal-power crossfades) and horizontal transitions quantized to `Immediate`, `NextBeat`, `NextBar` or `NextPhrase`.
+
+Run `blood --frozen test pkg/audio/dsp_hrtf_music_tests.blood` to verify RBJ filter attenuation, FDN decay stability, 4:1 dynamics compression, HRTF ITD/ILD cues, exact bar-boundary transitions and BLAKE3 determinism.
