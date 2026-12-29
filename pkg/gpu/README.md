@@ -77,6 +77,12 @@ The [Windows frame guide](../cli/README.md#review-a-windows-v1-frame-plan) cover
 3. Prepare the [shared draw](frame_v1_geometry.blood) with `floki_gpu.frame_v1.RenderFrame.prepare(packet, instances, scene, surfaces, lights)?`. Use `.None` with empty sidecars, or `.Some(scene)` with one surface per instance and up to eight lights. An empty light slice uses the scene lamp. Call `renderer.submit(draw)?` to wait for the prior producer and queue the three [passes](dx_frame_commands.blood). Call `renderer.finish()?` for an explicit wait.
 4. Call `renderer.readback_rgba(mut dst)?` for the tight top-down RGBA8 prefix. The first read reserves reusable staging storage of four bytes per pixel. Inspect `renderer.adapter()` and `renderer.status()?` for identity, completed serials and memory. Always consume the renderer with `DxFrameRenderer.close(move renderer)`, including after failure. Record both operation and cleanup errors. On `retained_in_flight`, exit the process without retrying. The [fence](dx_frame_queue.blood) bounds event waits only.
 
+### Inspect NV12 packing offline
+
+The [video entry](dx_frame_nv12.blood) uses the [v1 color unpacker and packing equations](frame_v1_nv12.blood). Its source and compiled program are separate from the three draw passes. Call `compile_dx_frame_video()?` with the same compiler providers as `compile_dx_frame()?`. The returned `DxFrameVideoShader` owns the reflected program. The encoder must supply the actual Y and CbCr plane offsets and pitches. An even width such as 3870 ends with two active bytes in each plane's last word.
+
+Run `blood --frozen test pkg/gpu/dx_frame_nv12_tests.blood --engine native` to check the layouts. On Windows x64 the same command also compiles and reflects the program twice without opening a device.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.
