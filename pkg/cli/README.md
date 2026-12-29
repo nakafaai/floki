@@ -16,7 +16,7 @@ Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. 
 
 Confirm [partner access](../../docs/steam.md#confirm-partner-access) separately before preparing a private preview. A private host must supply a complete list of mounted depots and preserve the original demo launch context through shutdown. The local package and review commands cannot establish a Steam license.
 
-The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements. The [desktop package](../desktop/README.md) builds a separate Windows player with live controls and a timed reference route. Its [package checks](desktop.blood) also compare the running executable's file identity with the pinned player.
+The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements. The [desktop package](../desktop/README.md) builds a separate Windows player with live controls and a timed reference route. Its [package checks](../verify/desktop.blood) also compare the running executable's file identity with the pinned player.
 
 The desktop executable also accepts [an explicit hardware inspection](../desktop/README.md#inspect-the-renderer-without-a-window). This command reads back images from an offscreen texture and records zero presentations.
 
@@ -31,7 +31,7 @@ blood --frozen --read-only-store build floki_cli.tide_audio.main -o ../tide-audi
 ../tide-audio ../takes ../tower-audio
 ```
 
-On Windows use `../tide-audio.exe` for the build output and invocation. Blood hosts can call [tide_recordings](tide_sound.blood) directly. The loader caps each read at eight bytes per expected stereo pair and checks the cut's SHA-256. For example, `tide.digest.wind.f32` means the wind cut differs from the trusted recording. Check its source digest, sample range and decoder settings.
+On Windows use `../tide-audio.exe` for the build output and invocation. Blood hosts can call [tide_recordings](../verify/tide_sound.blood) directly. The loader caps each read at eight bytes per expected stereo pair and checks the cut's SHA-256. For example, `tide.digest.wind.f32` means the wind cut differs from the trusted recording. Check its source digest, sample range and decoder settings.
 
 Open `tower-audio/mix.wav` to review the 24-bit export. These points on the [reference route](../graph/game_route.blood) help check synchronization.
 
@@ -41,7 +41,7 @@ Open `tower-audio/mix.wav` to review the 24-bit export. These points on the [ref
 | 49 to 56 s | A short metal click marks the rotor pickup between timber footsteps. |
 | 89 to 102 s | The winch pays out, the bridge locks and the first steel contacts ring. |
 
-The [replay](tide_sound_replay.blood) checks the game state and tape against an independent single-batch simulation. It compares all float bits and cue counts across two input schedules before the final 10 ms fade. `mix.f32` contains 8,640,000 interleaved little-endian float32 L/R pairs at 48 kHz. `receipt.json` includes the hashes of both files and BS.1770-4 measurements for the float mix.
+The [replay](../verify/tide_sound_replay.blood) checks the game state and tape against an independent single-batch simulation. It compares all float bits and cue counts across two input schedules before the final 10 ms fade. `mix.f32` contains 8,640,000 interleaved little-endian float32 L/R pairs at 48 kHz. `receipt.json` includes the hashes of both files and BS.1770-4 measurements for the float mix.
 
 To measure the decoded WAV independently without playing it, run this from the checkout.
 
@@ -238,7 +238,7 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 
 The [ray query diagnostic](ray_command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX` or `floki device-query dxr DIRECTORY --enable-hardware INDEX`. Use a reviewed shader directory and an explicitly authorized adapter. Each command checks 44 ray results against the CPU reference. Inspect the [Vulkan build modes](../../docs/vulkan-query.md#explicit-device-dispatch) and [DXR limits](../../docs/dxr-query.md#cpu-checks-and-hardware-limits) before use. Exit the process on any error. The commands do not produce images or video.
 
-The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.25 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.26 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
@@ -394,7 +394,7 @@ The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) 
 
 ### Prepare both plans without a device
 
-Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Run each command from the repository root. Set `OUT` to an existing directory outside the checkout and `INDEX` to the intended DXGI ordinal. Use the same boot's independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
+Use clean Windows x64 builds with Blood 0.0.26, the same standard library, SDK, locked packages and flags. Run each command from the repository root. Set `OUT` to an existing directory outside the checkout and `INDEX` to the intended DXGI ordinal. Use the same boot's independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
 
 ```sh
 blood --frozen check
@@ -451,7 +451,7 @@ On success the [comparison](parity_check.blood) reports the plan and book digest
 
 ## Validate the dependency graph
 
-Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.25 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
+Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.26 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
 
 ```sh
 blood --frozen check

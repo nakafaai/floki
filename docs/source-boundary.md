@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package.lock) fixes the Git revision and content digest of four packages from this release. Each uses `source: .Blood` with an empty host capability grant.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of four packages from this release. Each uses `source: .Blood` with an empty host capability grant.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -13,14 +13,14 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 
 ### Why some operations stay local
 
-- **Image interchange.** The `image` package in Blood 0.0.25 introduces module cycles in the complete Blood dependency map. Its encoder can drop the alpha channel on opaque frames. The [PNG profile](../pkg/interop/README.md) keeps RGBA and uses bounded decompression from `std.compress.deflate`.
+- **Image interchange.** Floki keeps its own [PNG profile](../pkg/interop/README.md) rather than depending on Blood's `image` package so RGBA output stays preserved under bounded decompression from `std.compress.deflate` with zero extra module dependencies.
 - **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
-- **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+- **Data and tests.** Floki's audio mixer stays local for 48 kHz studio mixes, BS.1770 metering and zero-I/O memory operation, leaving file access to host entries. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
 
 ### Windows desktop host
 
-The [desktop package](../pkg/desktop/package.blood) is a separate application root with filesystem, argument and standard stream access. It imports the [package verification API](../pkg/cli/desktop.blood) and the [GPU service](../pkg/gpu/desktop/calls.blood). The system loader uses fixed DLL names and the System32 search flag. The Win32 and D3D11 calls use the reviewed indirect-call grant. No C or C++ source, import library, third-party SDK or external shader file is required. Review the [in-memory shader source](../pkg/gpu/desktop/shader.blood) and the runtime bytecode hashes with the driver and display trace. These stages serve the desktop player only.
+The [desktop package](../pkg/desktop/package.blood) is a separate application root with filesystem, argument and standard stream access. It imports the [package verification API](../pkg/verify/desktop.blood) and the [GPU service](../pkg/gpu/desktop/calls.blood). The system loader uses fixed DLL names and the System32 search flag. The Win32 and D3D11 calls use the reviewed indirect-call grant. No C or C++ source, import library, third-party SDK or external shader file is required. Review the [in-memory shader source](../pkg/gpu/desktop/shader.blood) and the runtime bytecode hashes with the driver and display trace. These stages serve the desktop player only.
 
 The [desktop light](../pkg/gpu/desktop/lighting.blood) shares a single R32 typeless depth texture between a depth view and a shader view. The views are never bound together. The device creates the [samplers](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_sampler_desc) at slot 23. The context binds them at slot 10. The colour pass reads the depth texture through the existing shader-resource binding. The [mirror](../pkg/gpu/desktop/mirror.blood) unbinds its colour target before [GenerateMips](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-generatemips) at context slot 54. The RGBA16 float texture allows render-target and shader-resource use. It has no CPU mapping.
 

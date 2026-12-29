@@ -21,13 +21,13 @@
 | :---: | :---: |
 | <sub>**[Cinder](docs/cinder.md)** · Wood split, reactive flame plume, smoke, and cooling sparks (frame 68, Windows DXR)</sub> | <sub>**[Patina](docs/patina.md)** · Macro water drop and ejected beads on a brass ship's compass (frame 80, Windows DXR)</sub> |
 
-Floki runs on [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
+Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
 Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository is 100% Pure Blood across all 20 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and check the [platform requirements](#platforms). Fetch the locked packages and run the Kestrel CPU test:
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with its matching standard library and check the [platform requirements](#platforms). Fetch the locked packages and run the Kestrel CPU test:
 
 ```sh
 git clone https://github.com/nakafaai/floki.git
@@ -123,7 +123,7 @@ Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapsho
 Starter prompt from a clean checkout:
 
 ```text
-Read AGENTS.md. Confirm Blood 0.0.25 and the workspace lock. Fetch the
+Read AGENTS.md. Confirm Blood 0.0.26 and the workspace lock. Fetch the
 locked packages and run the first shot test in the README on the CPU.
 Build the CLI. Inspect examples/room.json with probe and catalog.
 Tell me the shot names and where the camera changes. Leave the source
@@ -188,7 +188,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 20 Blood packages as a strict DAG, backed by four pinned Blood 0.0.25 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `cli` and `desktop` hold host capabilities (`Fs`, `Stdio`, `Env`); all 18 library packages have zero host caps.
+The [workspace](workspace.blood) orders 20 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `cli` and `desktop` hold host capabilities (`Fs`, `Stdio`, `Env`); all 18 library packages have zero host caps.
 
 ```mermaid
 flowchart TD
@@ -241,7 +241,7 @@ flowchart TD
   pkg_audio --> pkg_verify
   pkg_interop --> pkg_verify
   pkg_verify --> pkg_cli
-  pkg_cli --> pkg_desktop
+  pkg_verify --> pkg_desktop
 ```
 
 Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
@@ -252,7 +252,7 @@ Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema A
 
 | Host | Build requirements | Scope |
 | --- | --- | --- |
-| Linux x86-64 | Blood 0.0.25, native toolchain, matching standard library | [Linux CI](.github/workflows/ci.yml) builds the CLI and runs CPU tests, lint, DAG, source audit, and guide checks on Ubuntu 24.04. |
+| Linux x86-64 | Blood 0.0.26, native toolchain, matching standard library | [Linux CI](.github/workflows/ci.yml) builds the CLI and runs CPU tests, lint, DAG, source audit, and guide checks on Ubuntu 24.04. |
 | Windows x64 | Clang (C23), `lld-link`, MSVC C++ Build Tools, Windows SDK | CPU tests, CLI, Tide Tower desktop player, and opt-in D3D12/DXR, DirectCompute, [Vulkan](pkg/gpu/vulkan/README.md), and [NVENC](docs/nvenc.md). |
 | macOS (Apple silicon) | Blood arm64, Xcode Command Line Tools, macOS SDK | CPU tests, CLI, and opt-in [Metal](docs/apple-probe.md), [ray queries](docs/metal-query.md), and [VideoToolbox](docs/videotoolbox.md). |
 
@@ -275,7 +275,7 @@ blood --frozen --read-only-store test pkg/core
 
 Set `BLOOD_NO_VERDICT_CACHE=1` for fresh verdicts. Full `blood --frozen --read-only-store test` on Windows or macOS selects hardware tests, so target individual packages on hosts without a reserved GPU.
 
-[Linux CI](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`namespace-semicolon`, `explicit-visibility`), standalone shader builder, [DAG](pkg/cli/dag.blood), [source audit](pkg/cli/source_audit.blood), [guide coverage](pkg/cli/README.md#keep-guides-aligned-with-code), lint (`schema_version` 1), and CPU tests. Keep matching guides updated in the same pull request, and keep generated reports outside Git.
+[Linux CI](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`drop-batches`, `attribute-syntax`, `leading-dot`, `bare-match-variant`, `namespace-semicolon`, `explicit-visibility`, `callable-type`), standalone shader builder, [DAG](pkg/cli/dag.blood), [source audit](pkg/cli/source_audit.blood), [guide coverage](pkg/cli/README.md#keep-guides-aligned-with-code), lint (`schema_version` 1), and CPU tests. Keep matching guides updated in the same pull request, and keep generated reports outside Git.
 
 See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 

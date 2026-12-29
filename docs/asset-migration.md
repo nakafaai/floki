@@ -74,7 +74,7 @@ The cache holds world-space positions in metres, fixed triangle indices, the ski
 
 ## Reproduce the CPU checks
 
-After fetching the locked dependencies in a Floki workspace with Blood 0.0.25, run the focused native tests.
+After fetching the locked dependencies in a Floki workspace with Blood 0.0.26, run the focused native tests.
 
 ```sh
 blood --frozen test --engine native pkg/interop/migration_tests.blood pkg/interop/migration_cache_tests.blood pkg/interop/migration_stage_tests.blood

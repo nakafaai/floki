@@ -8,7 +8,7 @@ The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and
 
 Garments, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood). The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast. Explicit fabric and accessory colors select named chromatic controls.
 
-Run `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.25 and the locked dependencies to check the rig with the bundled scene.
+Run `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.26 and the locked dependencies to check the rig with the bundled scene.
 
 ## Import a tagged viseme pose
 
