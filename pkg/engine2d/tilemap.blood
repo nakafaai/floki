@@ -1,0 +1,613 @@
+/// Sparse 16x16 chunked multi-layer 2D tilemap with 4-bit cardinal (16-tile)
+/// and 8-bit Wang blob (47-tile, diagonal-gated) auto-tiling, greedy maximal
+/// rectangle collider baking, animated tile frame evaluation, and canonical
+/// `.ftmap` binary serialization with BLAKE3 integrity verification.
+namespace floki_engine2d
+
+pub const TILE_CHUNK_SIZE: u64 = 16
+pub const TILE_CHUNK_CELLS: u64 = 256
+
+pub const TILE_FLAG_SOLID: u16 = 0x0001u16
+pub const TILE_FLAG_ONE_WAY: u16 = 0x0002u16
+pub const TILE_FLAG_FLIP_X: u16 = 0x0004u16
+pub const TILE_FLAG_FLIP_Y: u16 = 0x0008u16
+pub const TILE_FLAG_ROT90: u16 = 0x0010u16
+pub const TILE_FLAG_HAZARD: u16 = 0x0020u16
+
+// 4-bit cardinal + 4-bit diagonal neighbor mask bits (Y-up coordinate system).
+pub const MASK_N: u8 = 1u8
+pub const MASK_E: u8 = 2u8
+pub const MASK_S: u8 = 4u8
+pub const MASK_W: u8 = 8u8
+pub const MASK_NE: u8 = 16u8
+pub const MASK_SE: u8 = 32u8
+pub const MASK_SW: u8 = 64u8
+pub const MASK_NW: u8 = 128u8
+
+priv const FTMAP_MAGIC: str = "FTMAP001"
+priv const FTMAP_VERSION: u32 = 1u32
+
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub enum TileLayerKind {
+    Collision,
+    Background,
+    Foreground,
+    Hazard,
+    Animated,
+}
+
+priv fn layer_to_u8(layer: TileLayerKind) -> u8 {
+    match layer {
+        .Collision => 0u8,
+        .Background => 1u8,
+        .Foreground => 2u8,
+        .Hazard => 3u8,
+        .Animated => 4u8,
+    }
+}
+
+priv fn layer_from_u8(tag: u8) -> Option<TileLayerKind> {
+    match tag {
+        0u8 => .Some(.Collision),
+        1u8 => .Some(.Background),
+        2u8 => .Some(.Foreground),
+        3u8 => .Some(.Hazard),
+        4u8 => .Some(.Animated),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum AutoTileMode {
+    Cardinal16,
+    Blob47,
+}
+
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct ChunkCoord2D {
+    pub cx: i64
+    pub cy: i64
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct LayerChunkKey2D {
+    priv layer_tag: u8
+    priv cy: i64
+    priv cx: i64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct TileCell {
+    pub tile_id: u32 = 0u32
+    pub flags: u16 = 0u16
+    pub variant: u16 = 0u16
+}
+
+pub fn TileCell.empty() -> TileCell {
+    TileCell { tile_id: 0u32, flags: 0u16, variant: 0u16 }
+}
+
+pub fn TileCell.is_empty(cell: TileCell) -> bool {
+    cell.tile_id == 0u32
+}
+
+pub fn TileCell.is_solid(cell: TileCell) -> bool {
+    cell.tile_id != 0u32 && (cell.flags & TILE_FLAG_SOLID) != 0u16
+}
+
+@derive(Eq, std.Json)
+pub struct TileChunk2D {
+    pub coord: ChunkCoord2D
+    pub layer: TileLayerKind
+    pub cells: Vec<TileCell>
+    pub non_empty_count: u16
+}
+
+priv fn make_empty_chunk(coord: ChunkCoord2D, layer: TileLayerKind) -> TileChunk2D {
+    TileChunk2D {
+        coord,
+        layer,
+        cells: Vec.filled<TileCell>(TILE_CHUNK_CELLS, TileCell.empty()),
+        non_empty_count: 0u16,
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct AnimatedTileDef {
+    pub base_tile_id: u32
+    pub frame_tile_ids: Vec<u32>
+    pub frame_duration_ticks: u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct MergedCollider2D {
+    pub aabb: Aabb2D
+    pub flags: u16
+}
+
+/// Exact Euclidean floor division by 16 for signed `i64` tile coordinates.
+pub fn tile_to_chunk_coord(tx: i64, ty: i64) -> (ChunkCoord2D, u64, u64) {
+    let cx = if tx >= 0 { tx / 16 } else { (tx - 15) / 16 }
+    let cy = if ty >= 0 { ty / 16 } else { (ty - 15) / 16 }
+    let lx = (tx - cx * 16).to_u64()
+    let ly = (ty - cy * 16).to_u64()
+    (ChunkCoord2D { cx, cy }, lx, ly)
+}
+
+/// Sparse 16x16 chunked multi-layer 2D tilemap on arbitrary `i64` coordinates.
+pub struct TileMap2D {
+    pub tile_size: f64
+    priv chunks: Map<LayerChunkKey2D, TileChunk2D> = Map.new()
+    priv animated_defs: Map<u32, AnimatedTileDef> = Map.new()
+}
+
+pub fn TileMap2D.new(tile_size: f64) -> TileMap2D fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(tile_size) || tile_size <= 0.0 {
+        fail .Invalid { field: "tilemap.tile_size" }
+    }
+    TileMap2D { tile_size }
+}
+
+pub fn TileMap2D.chunk_count(map: TileMap2D) -> u64 {
+    map.chunks.len()
+}
+
+pub fn TileMap2D.register_animated_tile(mut map: TileMap2D, def: AnimatedTileDef) -> () fails { floki_core.FlokiError } {
+    if def.base_tile_id == 0u32 || def.frame_tile_ids.is_empty() || def.frame_duration_ticks == 0 {
+        fail .Invalid { field: "tilemap.animated_def" }
+    }
+    map.animated_defs.insert(def.base_tile_id, def.clone())
+}
+
+/// Resolve an animated tile's visual tile ID at discrete simulation `tick`.
+pub fn TileMap2D.resolve_animated_tile(map: TileMap2D, tile_id: u32, tick: u64) -> u32 {
+    let .Some(def) = map.animated_defs.get_view(tile_id) else {
+        return tile_id
+    }
+    let idx = (tick / def.frame_duration_ticks) % def.frame_tile_ids.len()
+    def.frame_tile_ids[idx]
+}
+
+pub fn TileMap2D.get_tile(map: TileMap2D, layer: TileLayerKind, tx: i64, ty: i64) -> TileCell {
+    let (coord, lx, ly) = tile_to_chunk_coord(tx, ty)
+    let key = LayerChunkKey2D { layer_tag: layer_to_u8(layer), cy: coord.cy, cx: coord.cx }
+    let .Some(chunk) = map.chunks.get_view(key) else {
+        return TileCell.empty()
+    }
+    chunk.cells[ly * TILE_CHUNK_SIZE + lx]
+}
+
+pub fn TileMap2D.set_tile(mut map: TileMap2D, layer: TileLayerKind, tx: i64, ty: i64, cell: TileCell) {
+    let (coord, lx, ly) = tile_to_chunk_coord(tx, ty)
+    let key = LayerChunkKey2D { layer_tag: layer_to_u8(layer), cy: coord.cy, cx: coord.cx }
+    let local_idx = ly * TILE_CHUNK_SIZE + lx
+    match map.chunks.lookup(key) {
+        .Some(existing) => {
+            let chunk = existing
+            let was_empty = chunk.cells[local_idx].is_empty()
+            let now_empty = cell.is_empty()
+            chunk.cells[local_idx] = cell
+            if was_empty && !now_empty {
+                chunk.non_empty_count += 1u16
+            } else if !was_empty && now_empty && chunk.non_empty_count > 0u16 {
+                chunk.non_empty_count -= 1u16
+            }
+            if chunk.non_empty_count == 0u16 {
+                let _ = map.chunks.remove(key)
+            } else {
+                map.chunks.insert(key, move chunk)
+            }
+        },
+        .None => {
+            if cell.is_empty() { return }
+            let chunk = make_empty_chunk(coord, layer)
+            chunk.cells[local_idx] = cell
+            chunk.non_empty_count = 1u16
+            map.chunks.insert(key, move chunk)
+        },
+    }
+}
+
+pub fn TileMap2D.set_solid_tile(mut map: TileMap2D, tx: i64, ty: i64, tile_id: u32) {
+    let flags = if tile_id == 0u32 { 0u16 } else { TILE_FLAG_SOLID }
+    map.set_tile(.Collision, tx, ty, TileCell { tile_id, flags, variant: 0u16 })
+}
+
+// ---------------------------------------------------------------------------
+// Auto-tiling: 4-bit Cardinal (16-tile) and 8-bit Wang Blob (47-tile)
+// ---------------------------------------------------------------------------
+
+/// Compute exact 4-bit cardinal neighbor mask (`0..=15`) matching same `tile_id`
+/// on `(N=1, E=2, S=4, W=8)`.
+pub fn TileMap2D.cardinal16_mask(map: TileMap2D, layer: TileLayerKind, tx: i64, ty: i64) -> u8 {
+    let center = map.get_tile(layer, tx, ty)
+    if center.is_empty() { return 0u8 }
+    let tid = center.tile_id
+    let mask: u8 = 0u8
+    if map.get_tile(layer, tx, ty + 1).tile_id == tid { mask = mask | MASK_N }
+    if map.get_tile(layer, tx + 1, ty).tile_id == tid { mask = mask | MASK_E }
+    if map.get_tile(layer, tx, ty - 1).tile_id == tid { mask = mask | MASK_S }
+    if map.get_tile(layer, tx - 1, ty).tile_id == tid { mask = mask | MASK_W }
+    mask
+}
+
+/// Gate an arbitrary 8-bit neighbor bitmask so each diagonal bit is retained
+/// ONLY when both of its adjacent cardinal neighbor bits are set.
+/// Produces strictly 47 unique canonical Wang blob masks across all 256 inputs.
+pub fn blob47_gate_mask(raw_mask: u8) -> u8 {
+    let card = raw_mask & 0x0fu8
+    let out = card
+    if (raw_mask & MASK_NE) != 0u8 && (card & MASK_N) != 0u8 && (card & MASK_E) != 0u8 {
+        out = out | MASK_NE
+    }
+    if (raw_mask & MASK_SE) != 0u8 && (card & MASK_S) != 0u8 && (card & MASK_E) != 0u8 {
+        out = out | MASK_SE
+    }
+    if (raw_mask & MASK_SW) != 0u8 && (card & MASK_S) != 0u8 && (card & MASK_W) != 0u8 {
+        out = out | MASK_SW
+    }
+    if (raw_mask & MASK_NW) != 0u8 && (card & MASK_N) != 0u8 && (card & MASK_W) != 0u8 {
+        out = out | MASK_NW
+    }
+    out
+}
+
+/// Bijective table mapping every one of the 47 canonical diagonal-gated 8-bit
+/// Wang blob masks to its compact tileset index `0..=46`. Returns `.None` for
+/// any invalid ungated mask.
+pub fn blob47_index(gated_mask: u8) -> Option<u8> {
+    match gated_mask {
+        0u8 => .Some(0u8),
+        1u8 => .Some(1u8),
+        2u8 => .Some(2u8),
+        3u8 => .Some(3u8),
+        4u8 => .Some(4u8),
+        5u8 => .Some(5u8),
+        6u8 => .Some(6u8),
+        7u8 => .Some(7u8),
+        8u8 => .Some(8u8),
+        9u8 => .Some(9u8),
+        10u8 => .Some(10u8),
+        11u8 => .Some(11u8),
+        12u8 => .Some(12u8),
+        13u8 => .Some(13u8),
+        14u8 => .Some(14u8),
+        15u8 => .Some(15u8),
+        19u8 => .Some(16u8),   // N|E|NE
+        23u8 => .Some(17u8),   // N|E|S|NE
+        27u8 => .Some(18u8),   // N|E|W|NE
+        31u8 => .Some(19u8),   // N|E|S|W|NE
+        38u8 => .Some(20u8),   // E|S|SE
+        39u8 => .Some(21u8),   // N|E|S|SE
+        46u8 => .Some(22u8),   // E|S|W|SE
+        47u8 => .Some(23u8),   // N|E|S|W|SE
+        55u8 => .Some(24u8),   // N|E|S|NE|SE
+        63u8 => .Some(25u8),   // N|E|S|W|NE|SE
+        76u8 => .Some(26u8),   // S|W|SW
+        77u8 => .Some(27u8),   // N|S|W|SW
+        78u8 => .Some(28u8),   // E|S|W|SW
+        79u8 => .Some(29u8),   // N|E|S|W|SW
+        95u8 => .Some(30u8),   // N|E|S|W|NE|SW
+        110u8 => .Some(31u8),  // E|S|W|SE|SW
+        111u8 => .Some(32u8),  // N|E|S|W|SE|SW
+        127u8 => .Some(33u8),  // N|E|S|W|NE|SE|SW
+        137u8 => .Some(34u8),  // N|W|NW
+        139u8 => .Some(35u8),  // N|E|W|NW
+        141u8 => .Some(36u8),  // N|S|W|NW
+        143u8 => .Some(37u8),  // N|E|S|W|NW
+        155u8 => .Some(38u8),  // N|E|W|NE|NW
+        159u8 => .Some(39u8),  // N|E|S|W|NE|NW
+        175u8 => .Some(40u8),  // N|E|S|W|SE|NW
+        191u8 => .Some(41u8),  // N|E|S|W|NE|SE|NW
+        205u8 => .Some(42u8),  // N|S|W|SW|NW
+        207u8 => .Some(43u8),  // N|E|S|W|SW|NW
+        223u8 => .Some(44u8),  // N|E|S|W|NE|SW|NW
+        239u8 => .Some(45u8),  // N|E|S|W|SE|SW|NW
+        255u8 => .Some(46u8),  // All 8 neighbors
+        _ => .None,
+    }
+}
+
+/// Compute exact 8-bit Wang blob auto-tile mask (with diagonal bits gated on
+/// both adjacent cardinal neighbors) for the tile at `(tx, ty)`.
+pub fn TileMap2D.blob47_mask(map: TileMap2D, layer: TileLayerKind, tx: i64, ty: i64) -> u8 {
+    let center = map.get_tile(layer, tx, ty)
+    if center.is_empty() { return 0u8 }
+    let tid = center.tile_id
+    let raw: u8 = 0u8
+    if map.get_tile(layer, tx, ty + 1).tile_id == tid { raw = raw | MASK_N }
+    if map.get_tile(layer, tx + 1, ty).tile_id == tid { raw = raw | MASK_E }
+    if map.get_tile(layer, tx, ty - 1).tile_id == tid { raw = raw | MASK_S }
+    if map.get_tile(layer, tx - 1, ty).tile_id == tid { raw = raw | MASK_W }
+    if map.get_tile(layer, tx + 1, ty + 1).tile_id == tid { raw = raw | MASK_NE }
+    if map.get_tile(layer, tx + 1, ty - 1).tile_id == tid { raw = raw | MASK_SE }
+    if map.get_tile(layer, tx - 1, ty - 1).tile_id == tid { raw = raw | MASK_SW }
+    if map.get_tile(layer, tx - 1, ty + 1).tile_id == tid { raw = raw | MASK_NW }
+    blob47_gate_mask(raw)
+}
+
+/// Resolve and write auto-tile variants (`0..15` or `0..46`) for every occupied
+/// tile on `layer`.
+pub fn TileMap2D.recompute_autotiles(mut map: TileMap2D, layer: TileLayerKind, mode: AutoTileMode) {
+    let target_tag = layer_to_u8(layer)
+    let keys: Vec<LayerChunkKey2D> = []
+    for k in map.chunks.keys_view() {
+        if k.layer_tag == target_tag { keys.push(k) }
+    }
+    keys.sort()
+
+    for key in keys {
+        let base_tx = key.cx * 16
+        let base_ty = key.cy * 16
+        let variants = Vec.filled<u16>(TILE_CHUNK_CELLS, 0u16)
+        for ly in 0u64..TILE_CHUNK_SIZE {
+            for lx in 0u64..TILE_CHUNK_SIZE {
+                let tx = base_tx + lx.to_i64()
+                let ty = base_ty + ly.to_i64()
+                let cell = map.get_tile(layer, tx, ty)
+                if cell.is_empty() { continue }
+                let idx = ly * TILE_CHUNK_SIZE + lx
+                variants[idx] = match mode {
+                    .Cardinal16 => map.cardinal16_mask(layer, tx, ty).to_u16(),
+                    .Blob47 => (blob47_index(map.blob47_mask(layer, tx, ty)) ?? 0u8).to_u16(),
+                }
+            }
+        }
+        if map.chunks.lookup(key) is .Some(existing) {
+            let chunk = existing
+            for i in 0u64..TILE_CHUNK_CELLS {
+                if !chunk.cells[i].is_empty() {
+                    chunk.cells[i].variant = variants[i]
+                }
+            }
+            map.chunks.insert(key, move chunk)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Greedy 2D rectangle merger for minimal chunk colliders
+// ---------------------------------------------------------------------------
+
+priv fn collider_merge_key(cell: TileCell) -> u16 {
+    if cell.is_empty() { return 0u16 }
+    cell.flags & (TILE_FLAG_SOLID | TILE_FLAG_ONE_WAY)
+}
+
+/// Coalesce adjacent solid (or one-way) tiles within each 16x16 chunk into
+/// minimal axis-aligned rectangles via greedy maximal-rectangle meshing.
+/// Preserves exact covered area with zero overlap and deterministic order.
+pub fn TileMap2D.bake_merged_colliders(map: TileMap2D, layer: TileLayerKind) -> Vec<MergedCollider2D> {
+    let target_tag = layer_to_u8(layer)
+    let keys: Vec<LayerChunkKey2D> = []
+    for k in map.chunks.keys_view() {
+        if k.layer_tag == target_tag { keys.push(k) }
+    }
+    keys.sort()
+
+    let out: Vec<MergedCollider2D> = []
+    let ts = map.tile_size
+
+    for key in keys {
+        let .Some(chunk) = map.chunks.get_view(key) else { continue }
+        let visited = Vec.filled<bool>(TILE_CHUNK_CELLS, false)
+        let base_tx = key.cx * 16
+        let base_ty = key.cy * 16
+
+        for ly in 0u64..TILE_CHUNK_SIZE {
+            for lx in 0u64..TILE_CHUNK_SIZE {
+                let start_idx = ly * TILE_CHUNK_SIZE + lx
+                if visited[start_idx] { continue }
+                let mkey = collider_merge_key(chunk.cells[start_idx])
+                if mkey == 0u16 { continue }
+
+                // Expand width maximally along +X.
+                let w: u64 = 1
+                while lx + w < TILE_CHUNK_SIZE {
+                    let next_idx = ly * TILE_CHUNK_SIZE + (lx + w)
+                    if visited[next_idx] || collider_merge_key(chunk.cells[next_idx]) != mkey {
+                        break
+                    }
+                    w += 1
+                }
+
+                // Expand height maximally along +Y while entire [lx..lx+w) span matches.
+                let h: u64 = 1
+                while ly + h < TILE_CHUNK_SIZE {
+                    let row_ok = for dx in 0u64..w {
+                        let idx = (ly + h) * TILE_CHUNK_SIZE + (lx + dx)
+                        if visited[idx] || collider_merge_key(chunk.cells[idx]) != mkey {
+                            break false
+                        }
+                    } else { true }
+                    if !row_ok { break }
+                    h += 1
+                }
+
+                for dy in 0u64..h {
+                    for dx in 0u64..w {
+                        visited[(ly + dy) * TILE_CHUNK_SIZE + (lx + dx)] = true
+                    }
+                }
+
+                let min_x = (base_tx + lx.to_i64()).to_f64() * ts
+                let min_y = (base_ty + ly.to_i64()).to_f64() * ts
+                let max_x = (base_tx + (lx + w).to_i64()).to_f64() * ts
+                let max_y = (base_ty + (ly + h).to_i64()).to_f64() * ts
+                out.push(MergedCollider2D {
+                    aabb: Aabb2D { min: vec2(min_x, min_y), max: vec2(max_x, max_y) },
+                    flags: mkey,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Convenience helper returning just the merged `Aabb2D` boxes for physics or GI occluders.
+pub fn TileMap2D.bake_merged_aabbs(map: TileMap2D, layer: TileLayerKind) -> Vec<Aabb2D> {
+    let merged = map.bake_merged_colliders(layer)
+    let out = Vec.with_capacity<Aabb2D>(merged.len())
+    for m in merged { out.push(m.aabb) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `.ftmap` binary codec with 32-byte BLAKE3 integrity digest
+// ---------------------------------------------------------------------------
+
+/// Encode the entire tilemap into canonical `.ftmap` binary format with a
+/// trailing 32-byte BLAKE3 integrity digest. Output is independent of chunk
+/// insertion order.
+pub fn TileMap2D.encode_ftmap(map: TileMap2D) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(FTMAP_MAGIC)
+    buf.push_u32_le(FTMAP_VERSION)
+    push_f64_canonical(mut buf, map.tile_size)
+
+    // Canonical sorted animated tile definitions.
+    let anim_keys: Vec<u32> = []
+    for k in map.animated_defs.keys_view() { anim_keys.push(k) }
+    anim_keys.sort()
+    buf.push_u32_le(anim_keys.len().to_u32())
+    for k in anim_keys {
+        if map.animated_defs.get_view(k) is .Some(def) {
+            buf.push_u32_le(def.base_tile_id)
+            buf.push_u64_le(def.frame_duration_ticks)
+            buf.push_u32_le(def.frame_tile_ids.len().to_u32())
+            for fid in def.frame_tile_ids {
+                buf.push_u32_le(fid)
+            }
+        }
+    }
+
+    // Canonical sorted chunks by (layer_tag, cy, cx).
+    let chunk_keys: Vec<LayerChunkKey2D> = []
+    for k in map.chunks.keys_view() { chunk_keys.push(k) }
+    chunk_keys.sort()
+    buf.push_u32_le(chunk_keys.len().to_u32())
+    for key in chunk_keys {
+        if map.chunks.get_view(key) is .Some(chunk) {
+            buf.push_byte(key.layer_tag)
+            buf.push_u64_le(key.cx.to_u64())
+            buf.push_u64_le(key.cy.to_u64())
+            // Count non-empty cells and emit them in ascending local index order.
+            let active: Vec<(u8, TileCell)> = []
+            for idx in 0u64..TILE_CHUNK_CELLS {
+                if !chunk.cells[idx].is_empty() {
+                    active.push((idx.to_u8(), chunk.cells[idx]))
+                }
+            }
+            buf.push_u16_le(active.len().to_u16())
+            for entry in active {
+                let (lidx, cell) = entry
+                buf.push_byte(lidx)
+                buf.push_u32_le(cell.tile_id)
+                buf.push_u16_le(cell.flags)
+                buf.push_u16_le(cell.variant)
+            }
+        }
+    }
+
+    let digest = std.hash.blake3(buf.view_of())
+    buf.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Compute the lowercase hex BLAKE3 digest of a tilemap's canonical `.ftmap` payload.
+pub fn TileMap2D.blake3_hex(map: TileMap2D) -> str {
+    let encoded = map.encode_ftmap()
+    let n = encoded.len()
+    let slice = encoded.view_of()[(n - 32)..n]
+    let digest: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { digest[i] = slice[i] }
+    std.enc.hex_str(digest)
+}
+
+priv fn decode_ftmap_inner(raw: [u8]) -> Option<TileMap2D> {
+    if raw.len() < FTMAP_MAGIC.len() + 32 { return .None }
+    for i in 0u64..FTMAP_MAGIC.len() {
+        if raw[i] != FTMAP_MAGIC.byte(i) { return .None }
+    }
+    let body_end = raw.len() - 32
+    let expected = std.hash.blake3(raw[0..body_end])
+    for i in 0u64..32u64 {
+        if expected[i] != raw[body_end + i] { return .None }
+    }
+
+    let r = std.bytes.Reader.new(raw[FTMAP_MAGIC.len()..body_end])
+    let version = r.u32_le()?
+    if version != FTMAP_VERSION { return .None }
+    let tile_size = std.f64.from_bits(r.u64_le()?)
+    if !std.f64.is_finite(tile_size) || tile_size <= 0.0 { return .None }
+
+    let map = TileMap2D { tile_size }
+
+    let anim_count = r.u32_le()?.to_u64()
+    if anim_count > 65536 { return .None }
+    let prev_anim_id: u32 = 0u32
+    for i in 0u64..anim_count {
+        let base_id = r.u32_le()?
+        if base_id == 0u32 || (i > 0 && base_id <= prev_anim_id) { return .None }
+        prev_anim_id = base_id
+        let duration = r.u64_le()?
+        if duration == 0 { return .None }
+        let frame_count = r.u32_le()?.to_u64()
+        if frame_count == 0 || frame_count > 4096 || frame_count * 4 > r.remaining() { return .None }
+        let frames = Vec.with_capacity<u32>(frame_count)
+        for _f in 0u64..frame_count {
+            frames.push(r.u32_le()?)
+        }
+        map.animated_defs.insert(base_id, AnimatedTileDef {
+            base_tile_id: base_id,
+            frame_tile_ids: move frames,
+            frame_duration_ticks: duration,
+        })
+    }
+
+    let chunk_count = r.u32_le()?.to_u64()
+    if chunk_count > r.remaining() / 19 { return .None }
+    let prev_key: Option<LayerChunkKey2D> = .None
+    for _c in 0u64..chunk_count {
+        let layer_tag = r.u8()?
+        let layer = layer_from_u8(layer_tag)?
+        let cx = r.i64_le()?
+        let cy = r.i64_le()?
+        let key = LayerChunkKey2D { layer_tag, cy, cx }
+        if prev_key is .Some(pk) {
+            if key <= pk { return .None }
+        }
+        prev_key = .Some(key)
+
+        let cell_count = r.u16_le()?.to_u64()
+        if cell_count == 0 || cell_count > TILE_CHUNK_CELLS || cell_count * 9 > r.remaining() {
+            return .None
+        }
+        let chunk = make_empty_chunk(ChunkCoord2D { cx, cy }, layer)
+        let prev_lidx: u64 = 0
+        for ci in 0u64..cell_count {
+            let lidx = r.u8()?.to_u64()
+            if ci > 0 && lidx <= prev_lidx { return .None }
+            prev_lidx = lidx
+            let tile_id = r.u32_le()?
+            if tile_id == 0u32 { return .None }
+            let flags = r.u16_le()?
+            let variant = r.u16_le()?
+            chunk.cells[lidx] = TileCell { tile_id, flags, variant }
+            chunk.non_empty_count += 1u16
+        }
+        map.chunks.insert(key, move chunk)
+    }
+
+    if !r.is_empty() { return .None }
+    .Some(move map)
+}
+
+/// Decode and BLAKE3-verify a `.ftmap` binary tilemap, rejecting any tampered
+/// or non-canonical byte stream.
+pub fn TileMap2D.decode_ftmap(raw: [u8]) -> TileMap2D fails { floki_core.FlokiError } {
+    let .Some(map) = decode_ftmap_inner(raw) else {
+        fail .Invalid { field: "tilemap.ftmap" }
+    }
+    map
+}
