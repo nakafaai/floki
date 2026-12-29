@@ -10,6 +10,14 @@ For private image inspection, [the offscreen player](../desktop/README.md#inspec
 
 The [layout and input tests](desktop/input_tests.blood) and [padded row checks](desktop/readback_tests.blood) run without a graphics device. Tests that link the Windows loader run only on Windows, including refusals that return before loading a library.
 
+The [session entry](desktop/session.blood) and each direct [loader call](desktop/window.blood) guard the Windows target. To inspect the Linux fallback, set `IR_OUT` to a fresh directory outside the checkout and compile the desktop entry to LLVM IR.
+
+```text
+blood --frozen build floki_desktop.main --emit ir --target x86_64-unknown-linux-gnu -o IR_OUT
+```
+
+Check each emitted module for the Linux target and the absence of imports for `LoadLibraryExW`, `GetProcAddress` and `FreeLibrary`. The output can still contain diagnostic strings and the Blood functions that reject unsupported targets. This check covers code generation only.
+
 The [desktop constant buffer](desktop/abi.blood) holds 192 oriented instances and the 36 corners of a single bound mesh. The 64-byte instance carries the center, squared bounding radius, half extents, upper height, XYZW rotation and material. Use the same rotation for drawing and inverse ray transforms. Conservative bounds reject distant rays before testing individual box faces. The [packet tests](../render/tide_desktop_tests.blood) compare each corner, normal and bound with the scene.
 
 Use [DesktopWorks](desktop/works.blood) to assemble up to 4,096 boxes, closed cylinders and hollow sleeves on 32 moving mounts. Cylinders use local Z for the spindle axis. Each mount has an independent [bounding volume hierarchy](desktop/works_tree.blood) in its local frame. A pose update preserves the compiled parts and the order of the hierarchy. The [compiler tests](desktop/works_tests.blood) exercise the capacity limit, malformed parts, subtree bounds, visibility resets and pose updates without heap allocations.
@@ -21,6 +29,8 @@ The [typed D3D11 buffer](desktop/works_upload.blood) holds five float4 rows per 
 The [ray index](desktop/groups.blood) reserves 24 groups of eight rows. It sorts row indices by depth and horizontal position while preserving draw order for equal centers. Each group holds the union of its oriented bounds with a small allowance for single precision. The pixel shader skips groups outside the light ray, reflection ray and contact range. A partial group reads only its occupied rows. The [index tests](desktop/groups_tests.blood) check capacity, rotation, duplicate positions and the allocation budget for a full packet.
 
 The pixel stage takes world-position derivatives before branching between solid surfaces and [water](desktop/coast.blood). The [material functions](desktop/materials.blood) resolve the projected footprint on both axes of each face. This lets steel treads, chips in the masonry and small highlights fade independently. Nearby box, cylinder and sleeve profiles contribute contact shading. Empty bores remain open to rays.
+
+Clouds, corrosion and stone sample a shared [integer lattice](desktop/lattice.blood). Each corner uses a [PCG permutation](https://jcgt.org/published/0009/03/02/paper.pdf) before interpolation. Keeping fractional weights separate from cell addresses avoids a rounding step that can select a different row at a slice boundary. Inspect the open sky above the raised bridge at 24 seconds and the upper right at 90.75 seconds for dotted curves.
 
 The [sky](desktop/atmosphere.blood) samples a drifting three-dimensional field on the viewing sphere. The [headlands](desktop/headlands.blood) share a bounded height search between eye and reflection rays. On water, shallow sightlines reduce the resolved wave relief and soften reflected detail. The same relief test clips the wet faces of the piers. The foam pass checks the height and distance of nearby solids, including moving paddles, before applying a crest and wash pattern.
 
