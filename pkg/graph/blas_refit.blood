@@ -1,0 +1,536 @@
+/// Zero-copy in-VRAM `SimBufferHandle` to BLAS/TLAS acceleration structure refit
+/// planner (`GpuBlasRefitJob` 48 B `@repr(C)` ABI), dirty vertex span tracking,
+/// `Refit` vs `Rebuild` hysteresis policy (immediate `Rebuild` on topology
+/// mutation such as cloth tearing or rigid fracture, hysteresis-guarded `Rebuild`
+/// on excessive AABB bloat or prolonged refit streaks, fast in-place `Refit`
+/// otherwise), and strict zero host readback enforcement.
+namespace floki_graph
+
+pub const GPU_BLAS_REFIT_JOB_BYTES: u64 = 48
+
+pub const BLAS_ACTION_NONE: u32 = 0
+pub const BLAS_ACTION_REFIT: u32 = 1
+pub const BLAS_ACTION_REBUILD: u32 = 2
+
+pub const BLAS_FLAG_ZERO_COPY_VRAM: u32 = 1
+pub const BLAS_FLAG_ALLOW_COMPACTION: u32 = 2
+pub const BLAS_FLAG_TLAS_UPDATE_NEEDED: u32 = 4
+
+/// Standalone C11 ABI header for `GpuBlasRefitJob` with `_Static_assert` checks.
+pub const BLAS_REFIT_C_HEADER: str = """
+#ifndef FLOKI_GRAPH_BLAS_REFIT_H
+#define FLOKI_GRAPH_BLAS_REFIT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define FLOKI_BLAS_ACTION_NONE 0u
+#define FLOKI_BLAS_ACTION_REFIT 1u
+#define FLOKI_BLAS_ACTION_REBUILD 2u
+
+#define FLOKI_BLAS_FLAG_ZERO_COPY_VRAM 1u
+#define FLOKI_BLAS_FLAG_ALLOW_COMPACTION 2u
+#define FLOKI_BLAS_FLAG_TLAS_UPDATE_NEEDED 4u
+
+typedef struct {
+    uint32_t blas_id, buffer_id_lo, buffer_id_hi, action_kind;
+    uint32_t dirty_vertex_start, dirty_vertex_count, total_vertex_count, topology_version;
+    uint32_t vram_offset_lo, vram_offset_hi, refit_streak, flags;
+} GpuBlasRefitJob;
+
+_Static_assert(sizeof(GpuBlasRefitJob) == 48, "GpuBlasRefitJob size mismatch");
+_Static_assert(offsetof(GpuBlasRefitJob, dirty_vertex_start) == 16, "GpuBlasRefitJob.dirty_vertex_start offset mismatch");
+_Static_assert(offsetof(GpuBlasRefitJob, vram_offset_lo) == 32, "GpuBlasRefitJob.vram_offset_lo offset mismatch");
+_Static_assert(offsetof(GpuBlasRefitJob, flags) == 44, "GpuBlasRefitJob.flags offset mismatch");
+
+#endif
+"""
+
+priv fn blas_split_u64(v: u64) -> (u32, u32) {
+    ((v & 0xffff_ffffu64).to_u32(), (v >> 32u64).to_u32())
+}
+
+priv fn blas_join_u64(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32u64)
+}
+
+priv fn blas_read_u32_le(mut r: std.bytes.Reader) -> u32 fails { floki_core.FlokiError } {
+    match r.u32_le() {
+        .Some(w) => w,
+        .None => fail .Invalid { field: "gpu_blas_refit_job.length" },
+    }
+}
+
+/// Kind of resident VRAM simulation buffer fed directly into DXR 1.1 / Vulkan 1.4 / Metal 3 BLAS.
+@derive(Copy, Eq, std.Json)
+pub enum SimBufferKind {
+    VertexPositions,
+    RodControlPoints,
+    ParticleAabbs,
+    SparseBrickAabbs,
+    InstanceTransforms,
+}
+
+/// Opaque device-local VRAM buffer handle owned by a simulation solver.
+/// `host_mapped` must remain `false` to preserve the zero-copy in-VRAM invariant.
+@derive(Copy, Eq, std.Json)
+pub struct SimBufferHandle {
+    pub buffer_id: u64
+    pub owner_domain: u32
+    pub kind: SimBufferKind
+    pub element_count: u32
+    pub stride_bytes: u32
+    pub vram_offset_bytes: u64
+    pub generation: u64
+    pub host_mapped: bool
+}
+
+pub fn SimBufferHandle.validate(h: SimBufferHandle) -> () fails { floki_core.FlokiError } {
+    if h.buffer_id == 0 || h.element_count == 0 || h.stride_bytes == 0 {
+        fail .Invalid { field: "sim_buffer_handle.descriptor" }
+    }
+    if h.host_mapped {
+        fail .Invalid { field: "sim_buffer_handle.host_readback_forbidden" }
+    }
+}
+
+/// Byte-exact 48-byte GPU acceleration structure refit/rebuild job record
+/// shared across Blood, C11, Metal 3, and Direct3D 12 / Vulkan hosts.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)
+pub struct GpuBlasRefitJob {
+    pub blas_id: u32
+    pub buffer_id_lo: u32
+    pub buffer_id_hi: u32
+    pub action_kind: u32
+    pub dirty_vertex_start: u32
+    pub dirty_vertex_count: u32
+    pub total_vertex_count: u32
+    pub topology_version: u32
+    pub vram_offset_lo: u32
+    pub vram_offset_hi: u32
+    pub refit_streak: u32
+    pub flags: u32
+}
+
+pub fn GpuBlasRefitJob.buffer_id(job: GpuBlasRefitJob) -> u64 {
+    blas_join_u64(job.buffer_id_lo, job.buffer_id_hi)
+}
+
+pub fn GpuBlasRefitJob.vram_offset_bytes(job: GpuBlasRefitJob) -> u64 {
+    blas_join_u64(job.vram_offset_lo, job.vram_offset_hi)
+}
+
+pub fn GpuBlasRefitJob.validate(job: GpuBlasRefitJob) -> () fails { floki_core.FlokiError } {
+    if job.action_kind > BLAS_ACTION_REBUILD {
+        fail .Invalid { field: "gpu_blas_refit_job.action_kind" }
+    }
+    if (job.flags & BLAS_FLAG_ZERO_COPY_VRAM) == 0 {
+        fail .Invalid { field: "gpu_blas_refit_job.zero_copy_required" }
+    }
+    if job.dirty_vertex_start.to_u64() + job.dirty_vertex_count.to_u64() > job.total_vertex_count.to_u64() {
+        fail .Invalid { field: "gpu_blas_refit_job.dirty_span" }
+    }
+}
+
+pub fn GpuBlasRefitJob.to_bytes_le(job: GpuBlasRefitJob) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(GPU_BLAS_REFIT_JOB_BYTES)
+    out.push_u32_le(job.blas_id)
+    out.push_u32_le(job.buffer_id_lo)
+    out.push_u32_le(job.buffer_id_hi)
+    out.push_u32_le(job.action_kind)
+    out.push_u32_le(job.dirty_vertex_start)
+    out.push_u32_le(job.dirty_vertex_count)
+    out.push_u32_le(job.total_vertex_count)
+    out.push_u32_le(job.topology_version)
+    out.push_u32_le(job.vram_offset_lo)
+    out.push_u32_le(job.vram_offset_hi)
+    out.push_u32_le(job.refit_streak)
+    out.push_u32_le(job.flags)
+    out
+}
+
+pub fn GpuBlasRefitJob.from_bytes_le(bytes: [u8]) -> GpuBlasRefitJob fails { floki_core.FlokiError } {
+    if bytes.len() != GPU_BLAS_REFIT_JOB_BYTES {
+        fail .Invalid { field: "gpu_blas_refit_job.length" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let job = GpuBlasRefitJob {
+        blas_id: blas_read_u32_le(mut r)?,
+        buffer_id_lo: blas_read_u32_le(mut r)?,
+        buffer_id_hi: blas_read_u32_le(mut r)?,
+        action_kind: blas_read_u32_le(mut r)?,
+        dirty_vertex_start: blas_read_u32_le(mut r)?,
+        dirty_vertex_count: blas_read_u32_le(mut r)?,
+        total_vertex_count: blas_read_u32_le(mut r)?,
+        topology_version: blas_read_u32_le(mut r)?,
+        vram_offset_lo: blas_read_u32_le(mut r)?,
+        vram_offset_hi: blas_read_u32_le(mut r)?,
+        refit_streak: blas_read_u32_le(mut r)?,
+        flags: blas_read_u32_le(mut r)?,
+    }
+    job.validate()?
+    job
+}
+
+/// Generate derived C11 ABI header for `GpuBlasRefitJob`.
+pub fn blas_refit_c_header() -> str {
+    abi.c_header("FLOKI_GRAPH_BLAS_REFIT_ABI_H", [
+        abi.C.c_decl(Option<GpuBlasRefitJob>.None),
+    ])
+}
+
+/// Generate derived HLSL ABI header for `GpuBlasRefitJob`.
+pub fn blas_refit_hlsl_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<GpuBlasRefitJob>.None),
+    ])
+}
+
+/// Generate derived Metal ABI header for `GpuBlasRefitJob`.
+pub fn blas_refit_metal_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<GpuBlasRefitJob>.None),
+    ])
+}
+
+/// Contiguous coalesced dirty vertex range `[start_vertex, start_vertex + vertex_count)`.
+@derive(Copy, Eq, std.Json)
+pub struct DirtyVertexSpan {
+    pub start_vertex: u32
+    pub vertex_count: u32
+}
+
+pub fn DirtyVertexSpan.coalesce(a: DirtyVertexSpan, b: DirtyVertexSpan) -> DirtyVertexSpan {
+    if a.vertex_count == 0 { return b }
+    if b.vertex_count == 0 { return a }
+    let start = std.num.min(a.start_vertex, b.start_vertex)
+    let end_a = a.start_vertex.to_u64() + a.vertex_count.to_u64()
+    let end_b = b.start_vertex.to_u64() + b.vertex_count.to_u64()
+    let end = std.num.max(end_a, end_b)
+    DirtyVertexSpan { start_vertex: start, vertex_count: (end - start.to_u64()).to_u32() }
+}
+
+/// Planned acceleration structure action for one BLAS.
+@derive(Copy, Eq, std.Json)
+pub enum BlasUpdateAction {
+    None,
+    Refit,
+    Rebuild,
+}
+
+/// Audit reason explaining why a BLAS was left unchanged, refit, or rebuilt.
+@derive(Copy, Eq, std.Json)
+pub enum BlasUpdateReason {
+    Unchanged,
+    InitialBuild,
+    VertexDeformed,
+    TopologyMutated,
+    AabbBloatExceeded,
+    RefitStreakExceeded,
+}
+
+/// Hysteresis policy controlling fast BLAS refit vs full BLAS rebuild.
+@derive(Copy, Eq, std.Json)
+pub struct BlasRefitPolicy {
+    pub max_aabb_bloat_ratio: f64
+    pub hysteresis_cooldown_ticks: u32
+    pub max_consecutive_refits: u32
+    pub forbid_host_readback: bool
+}
+
+pub fn BlasRefitPolicy.standard() -> BlasRefitPolicy {
+    BlasRefitPolicy {
+        max_aabb_bloat_ratio: 1.35,
+        hysteresis_cooldown_ticks: 4,
+        max_consecutive_refits: 60,
+        forbid_host_readback: true,
+    }
+}
+
+pub fn BlasRefitPolicy.validate(p: BlasRefitPolicy) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(p.max_aabb_bloat_ratio) || p.max_aabb_bloat_ratio <= 1.0 || p.max_consecutive_refits == 0 {
+        fail .Invalid { field: "blas_refit_policy" }
+    }
+}
+
+/// Per-BLAS diagnostic record emitted alongside `GpuBlasRefitJob`.
+@derive(Copy, Eq, std.Json)
+pub struct BlasRefitDecision {
+    pub blas_id: u32
+    pub action: BlasUpdateAction
+    pub reason: BlasUpdateReason
+    pub aabb_bloat_ratio: f64
+    pub dirty_span: DirtyVertexSpan
+}
+
+/// Deterministic per-frame BLAS/TLAS zero-copy refit schedule.
+pub struct TlasRefitPlan {
+    pub tick: u64
+    pub jobs: Vec<GpuBlasRefitJob>
+    pub decisions: Vec<BlasRefitDecision>
+    pub refit_count: u64
+    pub rebuild_count: u64
+    pub unchanged_count: u64
+    pub needs_tlas_refit: bool
+    pub needs_tlas_rebuild: bool
+    pub host_readback_bytes: u64
+}
+
+priv struct BlasEntry {
+    priv blas_id: u32
+    priv handle: SimBufferHandle
+    priv built: bool
+    priv topology_version: u32
+    priv topology_dirty: bool
+    priv build_surface_area: f64
+    priv current_aabb: floki_math.Aabb
+    priv dirty_span: DirtyVertexSpan
+    priv refit_streak: u32
+    priv last_rebuild_tick: u64
+}
+
+priv fn aabb_surface_area(b: floki_math.Aabb) -> f64 fails { floki_core.FlokiError } {
+    if !b.min.is_finite() || !b.max.is_finite() ||
+        b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z {
+        fail .Invalid { field: "blas.aabb" }
+    }
+    let dx = std.f64.max(b.max.x - b.min.x, 1.0e-5)
+    let dy = std.f64.max(b.max.y - b.min.y, 1.0e-5)
+    let dz = std.f64.max(b.max.z - b.min.z, 1.0e-5)
+    2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+/// Stateful zero-copy in-VRAM BLAS/TLAS refit planner.
+pub struct BlasRefitPlanner {
+    pub policy: BlasRefitPolicy
+    priv entries: Vec<BlasEntry>
+    priv id_to_index: Map<u32, u64>
+    priv total_host_readback_bytes: u64
+}
+
+pub fn BlasRefitPlanner.new(policy: BlasRefitPolicy) -> BlasRefitPlanner fails { floki_core.FlokiError } {
+    policy.validate()?
+    BlasRefitPlanner {
+        policy,
+        entries: Vec.new<BlasEntry>(),
+        id_to_index: Map.new<u32, u64>(),
+        total_host_readback_bytes: 0,
+    }
+}
+
+pub fn BlasRefitPlanner.host_readback_bytes(planner: BlasRefitPlanner) -> u64 {
+    planner.total_host_readback_bytes
+}
+
+/// Register a device-local VRAM simulation buffer as a tracked BLAS input.
+pub fn BlasRefitPlanner.register_blas(
+    mut planner: BlasRefitPlanner,
+    blas_id: u32,
+    handle: SimBufferHandle,
+    initial_aabb: floki_math.Aabb,
+    topology_version: u32,
+) -> () fails { floki_core.FlokiError } {
+    if planner.policy.forbid_host_readback {
+        handle.validate()?
+    } else if handle.buffer_id == 0 || handle.element_count == 0 || handle.stride_bytes == 0 {
+        fail .Invalid { field: "sim_buffer_handle.descriptor" }
+    }
+    if planner.id_to_index.contains(blas_id) {
+        fail .Invalid { field: "blas.duplicate_id" }
+    }
+    let area = aabb_surface_area(initial_aabb)?
+    let idx = planner.entries.len()
+    planner.entries.push(BlasEntry {
+        blas_id,
+        handle,
+        built: false,
+        topology_version,
+        topology_dirty: true,
+        build_surface_area: area,
+        current_aabb: initial_aabb,
+        dirty_span: DirtyVertexSpan { start_vertex: 0, vertex_count: handle.element_count },
+        refit_streak: 0,
+        last_rebuild_tick: 0,
+    })
+    planner.id_to_index.insert(blas_id, idx)
+}
+
+/// Record deformed vertices in VRAM without changing topology.
+pub fn BlasRefitPlanner.mark_vertices_dirty(
+    mut planner: BlasRefitPlanner,
+    blas_id: u32,
+    start_vertex: u32,
+    vertex_count: u32,
+    updated_aabb: floki_math.Aabb,
+) -> () fails { floki_core.FlokiError } {
+    let .Some(idx) = planner.id_to_index.lookup(blas_id) else {
+        fail .Invalid { field: "blas.unknown_id" }
+    }
+    let _ = aabb_surface_area(updated_aabb)?
+    let entry = planner.entries[idx]
+    if start_vertex.to_u64() + vertex_count.to_u64() > entry.handle.element_count.to_u64() {
+        fail .Invalid { field: "blas.dirty_span_out_of_range" }
+    }
+    entry.dirty_span = DirtyVertexSpan.coalesce(
+        entry.dirty_span,
+        DirtyVertexSpan { start_vertex, vertex_count },
+    )
+    entry.current_aabb = updated_aabb
+    planner.entries[idx] = entry
+}
+
+/// Record a topology mutation (such as cloth tearing or rigid-body fracture)
+/// which immediately forces a full BLAS + TLAS rebuild on the next planned frame.
+pub fn BlasRefitPlanner.mark_topology_mutated(
+    mut planner: BlasRefitPlanner,
+    blas_id: u32,
+    new_topology_version: u32,
+    new_vertex_count: u32,
+    updated_aabb: floki_math.Aabb,
+) -> () fails { floki_core.FlokiError } {
+    let .Some(idx) = planner.id_to_index.lookup(blas_id) else {
+        fail .Invalid { field: "blas.unknown_id" }
+    }
+    if new_vertex_count == 0 {
+        fail .Invalid { field: "blas.vertex_count" }
+    }
+    let _ = aabb_surface_area(updated_aabb)?
+    let entry = planner.entries[idx]
+    entry.topology_version = new_topology_version
+    entry.topology_dirty = true
+    entry.handle.element_count = new_vertex_count
+    entry.handle.generation += 1
+    entry.dirty_span = DirtyVertexSpan { start_vertex: 0, vertex_count: new_vertex_count }
+    entry.current_aabb = updated_aabb
+    planner.entries[idx] = entry
+}
+
+/// Produce the deterministic zero-copy BLAS/TLAS execution plan for `tick` and
+/// advance per-BLAS refit/rebuild hysteresis state.
+pub fn BlasRefitPlanner.plan_frame(mut planner: BlasRefitPlanner, tick: u64) -> TlasRefitPlan fails { floki_core.FlokiError } {
+    let jobs = Vec.new<GpuBlasRefitJob>()
+    let decisions = Vec.with_capacity<BlasRefitDecision>(planner.entries.len())
+    let refit_count: u64 = 0
+    let rebuild_count: u64 = 0
+    let unchanged_count: u64 = 0
+
+    // Sort entry indices by blas_id for deterministic command-buffer ordering.
+    let order = Vec.with_capacity<u64>(planner.entries.len())
+    for i in 0..planner.entries.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let ida = planner.entries[a].blas_id
+        let idb = planner.entries[b].blas_id
+        if ida < idb { .Less } else if ida > idb { .Greater } else { .Equal }
+    }
+
+    for idx in order {
+        let entry = planner.entries[idx]
+        if planner.policy.forbid_host_readback && entry.handle.host_mapped {
+            fail .Invalid { field: "blas.host_readback_forbidden" }
+        }
+        let area = aabb_surface_area(entry.current_aabb)?
+        let bloat_ratio = area / std.f64.max(entry.build_surface_area, 1.0e-12)
+        let cooldown_ready = !entry.built ||
+            (tick >= entry.last_rebuild_tick && (tick - entry.last_rebuild_tick) >= planner.policy.hysteresis_cooldown_ticks.to_u64())
+
+        let action = BlasUpdateAction.None
+        let reason = BlasUpdateReason.Unchanged
+
+        if !entry.built {
+            action = .Rebuild
+            reason = .InitialBuild
+        } else if entry.topology_dirty {
+            action = .Rebuild
+            reason = .TopologyMutated
+        } else if entry.dirty_span.vertex_count > 0 {
+            if bloat_ratio > planner.policy.max_aabb_bloat_ratio && cooldown_ready {
+                action = .Rebuild
+                reason = .AabbBloatExceeded
+            } else if entry.refit_streak >= planner.policy.max_consecutive_refits {
+                action = .Rebuild
+                reason = .RefitStreakExceeded
+            } else {
+                action = .Refit
+                reason = .VertexDeformed
+            }
+        }
+
+        let span = entry.dirty_span
+        let (buf_lo, buf_hi) = blas_split_u64(entry.handle.buffer_id)
+        let (off_lo, off_hi) = blas_split_u64(entry.handle.vram_offset_bytes)
+
+        match action {
+            .None => {
+                unchanged_count += 1
+            },
+            .Refit => {
+                refit_count += 1
+                entry.refit_streak += 1
+                entry.dirty_span = DirtyVertexSpan { start_vertex: 0, vertex_count: 0 }
+                let job = GpuBlasRefitJob {
+                    blas_id: entry.blas_id,
+                    buffer_id_lo: buf_lo,
+                    buffer_id_hi: buf_hi,
+                    action_kind: BLAS_ACTION_REFIT,
+                    dirty_vertex_start: span.start_vertex,
+                    dirty_vertex_count: span.vertex_count,
+                    total_vertex_count: entry.handle.element_count,
+                    topology_version: entry.topology_version,
+                    vram_offset_lo: off_lo,
+                    vram_offset_hi: off_hi,
+                    refit_streak: entry.refit_streak,
+                    flags: BLAS_FLAG_ZERO_COPY_VRAM | BLAS_FLAG_TLAS_UPDATE_NEEDED,
+                }
+                job.validate()?
+                jobs.push(job)
+            },
+            .Rebuild => {
+                rebuild_count += 1
+                entry.built = true
+                entry.topology_dirty = false
+                entry.build_surface_area = area
+                entry.refit_streak = 0
+                entry.last_rebuild_tick = tick
+                entry.dirty_span = DirtyVertexSpan { start_vertex: 0, vertex_count: 0 }
+                let job = GpuBlasRefitJob {
+                    blas_id: entry.blas_id,
+                    buffer_id_lo: buf_lo,
+                    buffer_id_hi: buf_hi,
+                    action_kind: BLAS_ACTION_REBUILD,
+                    dirty_vertex_start: 0,
+                    dirty_vertex_count: entry.handle.element_count,
+                    total_vertex_count: entry.handle.element_count,
+                    topology_version: entry.topology_version,
+                    vram_offset_lo: off_lo,
+                    vram_offset_hi: off_hi,
+                    refit_streak: 0,
+                    flags: BLAS_FLAG_ZERO_COPY_VRAM | BLAS_FLAG_ALLOW_COMPACTION | BLAS_FLAG_TLAS_UPDATE_NEEDED,
+                }
+                job.validate()?
+                jobs.push(job)
+            },
+        }
+
+        decisions.push(BlasRefitDecision {
+            blas_id: entry.blas_id,
+            action,
+            reason,
+            aabb_bloat_ratio: bloat_ratio,
+            dirty_span: span,
+        })
+        planner.entries[idx] = entry
+    }
+
+    TlasRefitPlan {
+        tick,
+        jobs: move jobs,
+        decisions: move decisions,
+        refit_count,
+        rebuild_count,
+        unchanged_count,
+        needs_tlas_refit: refit_count > 0 && rebuild_count == 0,
+        needs_tlas_rebuild: rebuild_count > 0,
+        host_readback_bytes: planner.total_host_readback_bytes,
+    }
+}

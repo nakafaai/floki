@@ -23,7 +23,7 @@
 
 Floki runs on [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
-Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository holds Pure Blood packages across 19 workspace members and 12 native adapter and shader files at the [device boundary](docs/source-boundary.md).
+Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository holds Pure Blood packages across 20 workspace members and 12 native adapter and shader files at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
@@ -188,7 +188,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 19 Blood packages as a strict DAG, backed by four pinned Blood 0.0.25 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `cli` and `desktop` hold host capabilities (`Fs`, `Stdio`, `Env`); all 17 library packages have zero host caps.
+The [workspace](workspace.blood) orders 20 Blood packages as a strict DAG, backed by four pinned Blood 0.0.25 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `cli` and `desktop` hold host capabilities (`Fs`, `Stdio`, `Env`); all 18 library packages have zero host caps.
 
 ```mermaid
 flowchart TD
@@ -201,8 +201,9 @@ flowchart TD
     pkg_cache["cache: .ftake BLAKE3 content-addressed simulation container"]
     pkg_deformable["deformable: Barrier-IPC cloth/tearing, Neo-Hookean soft body, Cosserat hair"]
     pkg_rigid["rigid: sleeping islands, SI/XPBD joints, stress-tensor fracture, debris"]
+    pkg_continuum["continuum: sparse APIC/FLIP liquid, MLS-MPM snow/mud/sand, Pyro"]
     pkg_gpu["gpu: shader IR, DXR, Vulkan, Metal"]
-    pkg_graph["graph: solids, stages, ECS world"]
+    pkg_graph["graph: solids, stages, ECS world, BLAS refit, 10M-instance LOD"]
     pkg_physics["physics: 240 Hz fluid, fire, cloth, fracture"]
     pkg_rig["rig: morphology, facial actions, visemes"]
     pkg_audio["audio: 48 kHz mix, BS.1770-4"]
@@ -225,6 +226,7 @@ flowchart TD
   pkg_sim_core --> pkg_deformable
   pkg_cloth_xpbd --> pkg_deformable
   pkg_sim_core --> pkg_rigid
+  pkg_sim_core --> pkg_continuum
   pkg_math --> pkg_graph
   pkg_cloth_xpbd --> pkg_physics
   pkg_graph --> pkg_physics
@@ -242,7 +244,7 @@ flowchart TD
   pkg_cli --> pkg_desktop
 ```
 
-Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every native adapter, shader, package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
+Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every native adapter, shader, package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [measured benchmarks](docs/benchmarks.md), and [current limits](docs/limits.md).
 
