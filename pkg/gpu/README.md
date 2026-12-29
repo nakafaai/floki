@@ -187,7 +187,7 @@ Call `encoder.open_slot(slot, codec, fps)?` with slot 0 or 1, `H264` or `HEVC`, 
 
 Use [encode_frame](dx_frame_video_encode.blood) for one slot, `encode_pair` for two codecs from one draw, or `encode_views` for two independently submitted cameras on the same device. Each call waits for the selected draws and converts on the GPU. Only the compressed Annex B packets cross back to caller buffers. No RGBA staging buffer is required.
 
-The returned `DxEncodedPacket.length` counts the bytes written. On a partial pair, inspect `DxFrameVideoFailure.completed` for the successful peer, `additional` for later faults and `cleanup` for secondary driver errors. A short packet destination stays untouched. The next selection of each affected slot requests an IDR with headers. Reopen a broken slot. A delayed submission flushes before retirement and also requires a reopen.
+The returned `DxEncodedPacket.length` counts the bytes written. Call [`DxEncodedPacket.matches_annex_b`](dx_frame_video_packets.blood) to verify an archived access unit slice against its codec and IDR flag independently of its stream offset. On a partial pair, inspect `DxFrameVideoFailure.completed` for the successful peer, `additional` for later faults and `cleanup` for secondary driver errors. A short packet destination stays untouched. The next selection of each affected slot requests an IDR with headers. Reopen a broken slot. A delayed submission flushes before retirement and also requires a reopen.
 
 ## Inspect hardware support on Windows
 

@@ -407,6 +407,18 @@ Only with a device reservation, use separate supervised processes in this order.
 
 The [CPU comparison](dx_frame_compare.blood) takes the independently recorded capture digests. It verifies the plan chain, expected inputs, adapter descriptions, program hashes, file order, sizes and completed serials. It reports every image difference, including alpha and replay failures, then exits nonzero on any mismatch. Keep every raw image and report. Never replace a failed pair with a retry. The hashes cannot prove who ran a command or which device ran it. This diagnostic covers part of the [D3D12 contract](../../docs/source-boundary.md). Video, full device parity, performance and release decisions remain separate.
 
+### Review a Windows v1 video plan
+
+Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedule (`views-start`, `views-next`, `views-key`, `single`, `pair-start`, `pair-short`, `pair-retry`, `pair-reopen`) across the 3870 by 2700 wide gate and 1080 by 1920 portrait gate. Generate and pin the plan offline before opening hardware, then audit the saved archive independently and decode the stored `.h264` and `.hevc` access units with an external software decoder.
+
+```sh
+"$OUT/floki.exe" dx-frame video plan "$OUT/video-plan" "$INDEX" "$LUID"
+"$OUT/floki.exe" dx-frame video capture "$OUT/video-run" "$VIDEO_PLAN" --enable-hardware "$INDEX" "$LUID"
+"$OUT/floki.exe" dx-frame video audit "$OUT/video-run" "$VIDEO_SHA256"
+```
+
+The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
+
 ## Compare adapter evidence
 
 Run this pre-removal check with a clean checkout that still contains all twelve reviewed native and shader sources. Set `EVIDENCE` to an existing review directory outside the repository for the two measurement books and the listing. The commands open regular files up to 4 MiB each and never load a device.
@@ -419,7 +431,9 @@ git ls-tree -r --full-tree HEAD > "$EVIDENCE/tree.txt"
 
 Record the plan digest printed by the first Floki command. Collect the [specified observations](../../docs/source-boundary.md#compare-a-replacement) under the same plan on each authorized device. Have an independent reviewer pin the exact bytes of the reference book and provide the digest as `REFERENCE_SHA256`. Keep that digest outside the candidate directory.
 
-On success the [comparison](parity_check.blood) reports the plan and book digests, the number of cases matched and the remaining source count. A stale listing, an incomplete book or a reused trace fails the command. Neither command retires an adapter. Use [the tests](parity_tests.blood) for synthetic examples of the wire format.
+To check a single-host book against the same 107-case plan before all platforms are gathered, append `--backend vulkan`, `--backend d3d12` or `--backend metal`. A scoped check sets `complete_plan` to `false` and never substitutes for the full 107-case check across all three backends.
+
+On success the [comparison](parity_check.blood) reports the plan and book digests, the number of cases matched, the scope, `complete_plan` and the remaining source count. A stale listing, an incomplete book or a reused trace fails the command. Neither command retires an adapter. Use [the tests](parity_tests.blood) for synthetic examples of the wire format.
 
 ## Validate the dependency graph
 
@@ -438,6 +452,8 @@ Use `-` for standard input. The [Blood validator](dag.blood) compares the declar
 Use `floki shader-plan vk-frame spirv` for the self-contained ABI 1 source and the pinned argument order. Run `floki shader-audit vk-frame spirv DIRECTORY` on all three original files. The [Vulkan frame guide](../../docs/vulkan-frame.md#build-and-inspect-the-shader) gives the compiler identities and explains the two dispatches. Both commands are offline.
 
 Use `floki vk-frame inputs PROFILE FILE` to materialize the [calibration arguments](../../docs/vulkan-frame.md#reproduce-the-calibration-inputs). Use `floki vk-frame decode PROFILE FILE RAW_DIR OUT_DIR` to check previously captured RGBA8 offline. For a [device calibration](../../docs/vulkan-frame.md#run-a-device-calibration), `render` reserves a batch up front and `stream` measures growth on one renderer. Both require explicit hardware selection, a reserved Windows x64 adapter and a dedicated process.
+
+Use `floki vk-frame compare REF_DIR REF_SHA256 NEW_DIR NEW_SHA256` for two [pinned decode directories](../../docs/vulkan-frame.md#compare-two-saved-captures-offline). The command checks every pixel, centre record and repeated input offline. A bridge capture without centre records requires `--rgba-only`.
 
 ## Keep guides aligned with code
 

@@ -97,9 +97,11 @@ Both books use [the same JSON records](../pkg/cli/parity_check.blood). Use the e
 
 | Record | Fields |
 | --- | --- |
-| Book | `version` is 1. Set `role` to `reference` or `candidate`. Include `plan_sha256` and the three `runs`. |
+| Book | `version` is 1. Set `role` to `reference` or `candidate`. Include `plan_sha256` and the three `runs` (or one named run when checking a single host with `--backend`). |
 | Run | `backend`, `device_sha256`, `environment_sha256`, `binary_sha256` and `observations`. Both sides must agree on device and environment. |
 | Observation | `name`, `input_sha256`, `result_sha256`, `trace_sha256`. Inputs are unique per target. Include the role, backend and case in the trace envelope. Each trace must be unique across both books. |
+
+A single-backend check (`--backend vulkan`, `d3d12` or `metal`) verifies one host's observations under the same full 107-case `plan_sha256` and reports `complete_plan: false`. Retiring the twelve native sources still requires the complete 107-case comparison across all three backends.
 
 This check compares recorded identities. It cannot authenticate their producer, recover missing raw data or establish that a run used hardware. Independently examine the retained traces and source changes. After an approved change, build the new tree from scratch, rerun the device tests and inspect `audit-source` on the new commit. Require `only_blood_sources` before declaring the migration complete.
 
