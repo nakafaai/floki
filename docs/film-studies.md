@@ -25,10 +25,39 @@ With a width and sample count, the [schedule](../pkg/cli/study_schedule.blood) g
 
 ## Read the light
 
-Prepare the [film shader](../pkg/gpu/README.md) with the matching compiler. Check its source, reflection and executable together. Choose a hardware adapter from the local inventory. The examples below use adapter 0.
+Prepare an empty directory named `optics`. The [film shader](../pkg/gpu/README.md) exposes the scene. Four compute programs reconstruct the image, collect highlights at smaller scales, spread their light and encode the final display pixels. Use the reviewed [Slang and DXIL toolchain](direct-compute.md#compile-and-verify-offline) for both steps. In PowerShell 7, run the following from the parent directory.
+
+```powershell
+$camera = floki shader-plan film dxil | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Camera plan failed' }
+$display = floki study shaders | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $display.Count -ne 4) { throw 'Display plan failed' }
+Push-Location -LiteralPath optics -ErrorAction Stop
+try {
+    foreach ($plan in (@($camera) + $display)) {
+        Set-Content -LiteralPath $plan.input -Value $plan.source -Encoding utf8NoBOM -NoNewline -ErrorAction Stop
+        $arguments = $plan.arguments
+        slangc @arguments
+        if ($LASTEXITCODE -ne 0) { throw $plan.input }
+        dxv $plan.artifact
+        if ($LASTEXITCODE -ne 0) { throw $plan.artifact }
+    }
+} finally {
+    Pop-Location
+}
+```
+
+Check both sets of files offline. Keep the four shader identities in the take record.
 
 ```sh
 floki shader-audit film dxil optics
+floki study shaders optics
+```
+
+Choose the device from the local inventory. The examples below use adapter 0. First run the [print check](../pkg/cli/study_print_check.blood). It places a single noisy glint at the centre, repeats the same negative and then lights the last pixel of an odd-sized sensor. Check that the diagonal and axial samples retain light, the two runs agree exactly and the corner glare stays on its side of the image.
+
+```sh
+floki study print-check optics --enable-hardware 0
 floki study spindrift render optics surf-0060 60 960 16 --enable-hardware 0
 floki study cinder render optics fire-0066 66 960 16 --enable-hardware 0
 floki study patina render optics brass-0075 75 960 16 --enable-hardware 0
@@ -36,13 +65,15 @@ floki study patina render optics brass-0075 75 960 16 --enable-hardware 0
 
 Supply a new output directory, a frame from 0 to 149, the width and a power of two from 1 to 128 samples per pixel. The widths are 480, 960, 1280 and 1920 at 16:9. Use 1 to 4 samples to inspect framing. The camera starts with one time for 1 to 4 samples, two times for 8 or 16, and four at 32 or above. Patina doubles this count while the projected droplet would move more than two pixels per interval, up to one time per sample. Each time evaluates the geometry at the midpoint of its own interval. Every interval has a distinct range of sample indices. All frames share the same sampling seed.
 
-The [shutter](../pkg/gpu/film_shutter.blood) opens the selected device once for the frame. It builds and retires a separate scene at each time. In the receipt, count one submission per time even if a large image needs several GPU dispatches. For memory planning, use the largest allocation across those times. Sum the transfers to measure traffic.
+The [shutter](../pkg/gpu/film_shutter.blood) opens the selected device once across all exposure times. It builds and retires one scene at each time. Count one camera submission per time even if a large image needs several GPU dispatches.
+
+After the final exposure, the host averages the colour and moments in order. A separate [DirectCompute list](../pkg/gpu/film_development.blood) on the same adapter receives that negative. The `development` record identifies its four programs, display seed, schedule and final fence. Count that submission once per frame. Sum the camera and development transfers to measure traffic. The two stages run in sequence, so use the larger peak when planning their buffer storage.
 
 Read `frame.png` alongside `receipt.json`. Check the study name, camera settings, shader identity, device, timing, sample ranges, geometry counts and pixel digest. Each stratum contributes to the raw colour and moments before a single resolve. The application clock includes scene generation, GPU readback and print processing. The write interval records PNG output. Use the [paired protocol](benchmark.md) for a performance comparison.
 
 ## Verify a transferred frame
 
-Keep the SHA-256 of `receipt.json` in the originating job record. Give the receiver that pin separately. The [offline verifier](../pkg/cli/study_verify.blood) checks the selected shot, display and simulation clocks, sample intervals, shader files, transfer sizes, PNG dimensions and decoded RGBA digest. It rejects missing dispatches and incomplete readbacks.
+Keep the SHA-256 of `receipt.json` in the originating job record. Give the receiver that pin separately. The [offline verifier](../pkg/cli/study_verify.blood) checks the selected shot, display and simulation clocks, sample intervals, shader files, transfer sizes, PNG dimensions and decoded RGBA digest. It also reconstructs the development schedule from the dimensions and checks the adapter, four module identities and completed fence. It rejects missing dispatches and incomplete readbacks.
 
 ```text
 floki study patina verify optics brass-0075 --receipt-sha256 SHA256

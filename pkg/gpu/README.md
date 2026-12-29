@@ -124,6 +124,12 @@ Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
 
+## Develop the exposed image
+
+For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the primary sample count and a display seed. [The schedule](film_traffic.blood) can be computed without an image. A 1920 by 1080 frame needs 22 buffers totalling 288,358,400 bytes after alignment, including 66,355,200 upload bytes and 33,177,600 readback bytes. These counts exclude the camera and driver overhead.
+
+[The reconstruction passes](film_display.blood) exchange light symmetrically between neighbouring pixels. The wider pass only filters where both samples are defocused. The glare pyramid halves each dimension with upward rounding. The last pass applies lens falloff, white balance, a highlight shoulder, the sRGB transfer and triangular dither. The readback stores an opaque RGBA8 word, a one-based index, the seed and the complement of the colour word. The study checks all four before writing a PNG. Rainlight retains its original print path for paired measurements.
+
 ## Audit a camera exposure
 
 [FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.

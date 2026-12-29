@@ -232,6 +232,8 @@ A receipt reports both display and simulation seconds. Patina slows its action a
 Choose `spindrift`, `cinder` or `patina`. The [shot guide](../../docs/film-studies.md) covers the camera, finish catalog, recording manifests and event times. Run the plan first to list the expected inputs. Rendering requires an explicit DXR device. Planning and sound work offline.
 
 ```text
+floki study shaders [SHADER_DIR]
+floki study print-check SHADER_DIR --enable-hardware INDEX
 floki study NAME plan [WIDTH SAMPLES]
 floki study NAME sound RECORDINGS NEW_DIRECTORY
 floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX [--catalog FILE]
@@ -241,7 +243,9 @@ floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
 
 Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
 
-The [capture loop](film_capture.blood) uses one pipeline per frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
+Use [`study shaders`](study_display.blood) without a path to get the four display compiler recipes. Pass a directory to check their files offline. [`print-check`](study_print_check.blood) runs two light patterns and one replay through the selected GPU. A missing or mismatched module stops the study before exposure.
+
+The [capture loop](film_capture.blood) uses one DXR pipeline for all the exposure times in a frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
 
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
