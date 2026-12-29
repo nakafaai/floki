@@ -2,7 +2,7 @@
 
 Use the [Blood APIs](../README.md#author-a-shot-in-blood) to author a scene. A CLI or MCP session holds one validated ABI 1 world in memory and exposes a bounded set of edits. Give each project its own name and, for restart recovery, its own journal. The launcher selects the world and journal. Tool arguments can address only the loaded scene. Commands never run a script interpreter, launch a process, open a network socket or allocate a graphics device.
 
-Use the [Floki CLI](../pkg/cli/README.md) built with Blood 0.0.25. Startup checks every shot with the [physics preflight](../pkg/physics/README.md) before opening the journal or taking its lock. An unbound directive in a later part rejects the whole session, including read-only requests. The diagnostic identifies the shot and directive on stderr.
+Use the [Floki CLI](../pkg/cli/README.md) built with Blood 0.0.26. Startup checks every shot with the [physics preflight](../pkg/physics/README.md) before opening the journal or taking its lock. An unbound directive in a later part rejects the whole session, including read-only requests. The diagnostic identifies the shot and directive on stderr.
 
 ## Try a reversible edit
 

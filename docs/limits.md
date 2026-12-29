@@ -45,4 +45,4 @@ The current `pkg/physics` package is a 101-file monolith supporting 240 Hz room 
 
 ## 5. Toolchain and Cryptographic Caveats
 
-- **Blood 0.0.25 pre-alpha status:** Blood `0.0.25` makes no backwards-compatibility guarantee before `1.0`. Its `std.crypto` (SHA-256) and `std.hash` (BLAKE3) implementations are unaudited and are not certified for adversarial cryptographic security. Floki receipts and SHA-256/BLAKE3 pins catch accidental drift and corruption; authentication of binaries, operators, devices, and original media remains the host's responsibility.
+- **Blood 0.0.26 pre-alpha status:** Blood `0.0.26` makes no backwards-compatibility guarantee before `1.0`. Its `std.crypto` (SHA-256) and `std.hash` (BLAKE3) implementations are unaudited and are not certified for adversarial cryptographic security. Floki receipts and SHA-256/BLAKE3 pins catch accidental drift and corruption; authentication of binaries, operators, devices, and original media remains the host's responsibility.

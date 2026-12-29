@@ -4,7 +4,7 @@ Use [Pyro](../pkg/physics/pyro.blood) to advance sparse gas on a signed distance
 
 ## Run one pulse
 
-This Blood 0.0.25 example is a package test. Save it as `pkg/physics/pulse_tests.blood` and run `blood --frozen test pkg/physics/pulse_tests.blood --engine native` from the workspace root.
+This Blood 0.0.26 example is a package test. Save it as `pkg/physics/pulse_tests.blood` and run `blood --frozen test pkg/physics/pulse_tests.blood --engine native` from the workspace root.
 
 ```blood
 namespace floki_physics

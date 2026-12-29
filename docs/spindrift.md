@@ -75,7 +75,7 @@ This is a reduced model. The long wave uses one transect. Spray, air pockets and
 
 ## Reproduce the controls
 
-Use Blood 0.0.25 from the repository root. Fetch the locked dependencies before the first frozen run.
+Use Blood 0.0.26 from the repository root. Fetch the locked dependencies before the first frozen run.
 
 ```sh
 blood pkg fetch

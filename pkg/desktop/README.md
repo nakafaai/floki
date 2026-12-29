@@ -1,6 +1,6 @@
 # Play Tide Tower on Windows
 
-Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.25, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
+Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.26, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
 
 ## Build and launch
 
@@ -22,7 +22,7 @@ cd package
 .\tide.exe --floki-local PIN ../play
 ```
 
-Run the packaged `tide.exe` from its own directory. The [admission check](../cli/desktop.blood) verifies the package, checks that the current executable is its declared entry, reads all four cell bundles and rejects any Steam runtime before opening a window. An existing output or an output inside the package fails. A launch using the CPU-only [offline form](../../docs/steam.md#replay-the-route-and-recover-the-save) still reports zero presentations. The original CLI and CPU player have no desktop dispatcher.
+Run the packaged `tide.exe` from its own directory. The [admission check](../verify/desktop.blood) verifies the package, checks that the current executable is its declared entry, reads all four cell bundles and rejects any Steam runtime before opening a window. An existing output or an output inside the package fails. A launch using the CPU-only [offline form](../../docs/steam.md#replay-the-route-and-recover-the-save) still reports zero presentations. The original CLI and CPU player have no desktop dispatcher.
 
 ## Enable local sound
 
@@ -60,7 +60,7 @@ To continue in a new run, pass a previous save as the fourth argument. A version
 .\tide.exe --floki-local PIN ../continued ../play/progress.sav
 ```
 
-Each normal close stores the save, input tape, state, `trace.json` and finally `desktop.json`. The [save path](../cli/desktop.blood) reopens the bytes and compares state and tape. A receipt can describe an unfinished game. Inspect the completion count, beacon and confirmed presentations and observe actual play and recovery on the target machine before making a playability claim.
+Each normal close stores the save, input tape, state, `trace.json` and finally `desktop.json`. The [save path](../verify/desktop.blood) reopens the bytes and compares state and tape. A receipt can describe an unfinished game. Inspect the completion count, beacon and confirmed presentations and observe actual play and recovery on the target machine before making a playability claim.
 
 ## Inspect the renderer without a window
 
@@ -99,7 +99,7 @@ The route reopens its saved bytes and calls [AbbaRoute.capture](../verify/abba_o
 ## Check without opening a device
 
 ```text
-blood --frozen test pkg/desktop pkg/cli/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
+blood --frozen test pkg/desktop pkg/verify/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
 ```
 
 These tests exercise dispatch rules, controller transitions, resumption, admission, save integrity, geometry, timing rejection and the complete CPU route. Verify actual visuals, physical controls, presentation statistics and clean-machine dependencies separately on an authorized device.

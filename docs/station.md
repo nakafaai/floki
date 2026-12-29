@@ -12,7 +12,7 @@ For the release the command checks six surface samples per frame, five from Surv
 
 ## Try the load boundary
 
-Use Blood 0.0.25 with its matching standard library and the workspace lock. From the repository root, run `blood pkg fetch` once. With a populated package cache, `blood pkg fetch --offline` works offline. Run the focused CPU tests with this command.
+Use Blood 0.0.26 with its matching standard library and the workspace lock. From the repository root, run `blood pkg fetch` once. With a populated package cache, `blood pkg fetch --offline` works offline. Run the focused CPU tests with this command.
 
 ```sh
 blood --frozen test pkg/cli/station_dynamics_tests.blood pkg/cli/station_cloud_tests.blood pkg/cli/station_scene_tests.blood pkg/cli/station_foley_tests.blood pkg/cli/station_acceptance_tests.blood pkg/cli/station_report_tests.blood --engine native

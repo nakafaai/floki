@@ -13,7 +13,7 @@ A default [request](../pkg/gpu/apple_encode.blood) fails at `Disabled` before op
 
 ## Call from Blood
 
-Use Blood 0.0.25, the [locked packages](../package.lock) and an executable with an FFI-enabled dependency on `floki_gpu`. This small caller checks the disabled path. It exits zero only when the encoder refuses the request at the consent check.
+Use Blood 0.0.26, the [locked packages](../package.lock) and an executable with an FFI-enabled dependency on `floki_gpu`. This small caller checks the disabled path. It exits zero only when the encoder refuses the request at the consent check.
 
 ```blood
 namespace host
