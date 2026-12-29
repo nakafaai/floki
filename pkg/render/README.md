@@ -136,6 +136,8 @@ The [bridge rig](tide_lift.blood) solves the two wire lengths from the interpola
 
 The [quay gate](tide_lock.blood) and [yard rails](tide_rails.blood) follow the collision templates. Each post, crossbar and tie has a solid profile, leaving a clear line of sight between members. [Clearance checks](tide_rails_tests.blood) use the projected extent of each rotating or cylindrical fitting.
 
+The [mill](tide_hall.blood) combines [glazed roof monitors and steam pipes](tide_monitors.blood), a [traveling crane](tide_gantry.blood) above the yard and a [tidal runner](tide_runner.blood) next to the boiler tanks. The [mill tests](tide_mill_tests.blood) check clearance, wheel immersion, saved poses and page loss. One rotation takes 8,640 physics steps. No additional clock enters a save.
+
 ## Compare inline ray measurements
 
 Create a [scene query plan](scene_v2_query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene_v2_query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.
