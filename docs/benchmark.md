@@ -18,6 +18,7 @@ Digest fields use lower-case SHA-256 hex. Zero and the digest of empty input are
 | --- | --- | --- |
 | [Station](station.md) | `.PathTrace` or `.Npr` | Survey at 1290 × 900, Joint at 540 × 960, 240 pictures each and 384,000 stereo pairs per view. The release starts at frame 120. |
 | [After Rain](after-rain.md) | `.PathTrace` or `.Npr` | Two native views at 3870 × 2700 and 1080 × 1920, 300 pictures each and 480,000 stereo pairs per view. The cut starts at frame 210. |
+| [Rainlight](rainlight.md) | `.FrameRender` | One to eight named 1920 × 1080 frames. Each leg repeats the complete ordered frame set, sampling, shutter, camera and decoded RGBA8 output. |
 | [Tide Tower](tide-tower.md) | `.Interactive` | A 1920 × 1080 reference route over 180 seconds, 10,800 logic ticks, 43,200 physics steps, two respawns, one completion, matching replay and restored state, plus confirmed presentations. |
 | Asset and rig sync | `.Sync` | Twelve unique managed objects in three groups, target readbacks, rig bind and motion, repeat application, atomic conflict and restoration. |
 
@@ -28,6 +29,84 @@ The [movie checks](../pkg/verify/abba_movie.blood) use two views in stream order
 Use `AbbaView.from_decoded(stream, extent, move pictures, scene_sha256, pcm)?` on each complete decoded view. Supply interleaved float32 left and right at 48 kHz after trimming priming and end padding. Both tracks must have the same decoded digest. The host checks packet and presentation timing, synchronization, speaker mapping, color, loudness, peak and visual quality independently. For After Rain use the [delivery checks](after-rain.md#check-the-take-and-a-later-delivery). A digest does not replace decoding or review of motion and sound.
 
 For path tracing, select 40 or more distinct increasing frame indices. Include the first and last frame, both sides of the cut and at least one frame in every eighth of the take. Include other difficult frames in the frozen profile. Use 3 to 8 distinct seeds. For NPR use every frame per pass and at least 600 measured samples over at most 8 distinct seeds. In either profile, submit the ordered `AbbaSample` records in seed order, then frame order. Each records the start and ready times of the agreed unit of work. Leave `input_ns` and `present_ns` at zero. The timing sample never reduces decoded coverage.
+
+### Rainlight frame comparison
+
+Use the [Windows DXR camera](rainlight.md#render-a-frame) for one fixed set of indices. For example, freeze frame 100 at 1920 × 1080, 128 samples per pixel and seed 12743127. This measures application time for those frames on this host. It cannot establish GPU-only time, movie throughput, real-time presentation at 60 fps or release readiness.
+
+The [frame binder](../pkg/verify/abba_rainlight.blood) accepts 1 to 8 strictly increasing indices in 0 through 239. Use one sample budget throughout the study, a power of two from 1 through 128. A lower budget requires its own reference and plan. Both build recipes, executable digests and deployment artifact digests must differ between A and B. Use 3 to 16 complete blocks. Keep a separate, authenticated reference outside both timed builds. Never take the first run as approval.
+
+#### Freeze the approved inputs
+
+The [offline reader](../pkg/cli/abba.blood) takes single-record files. Use Blood 0.0.25 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
+
+Use these object fields in the listed order. SHA-256 values are lower-case hex strings. Counts, indices, bit patterns and nanoseconds are unsigned integers.
+
+| Record | Ordered fields |
+| --- | --- |
+| `approval.json` | `workload, a, b, reviewer_sha256, limits, blocks, approved`. The last field is an ordered array of `AbbaFrame`. The file limit is 16 KiB. |
+| `workload` | `origin, slice, profile, scene_sha256, profile_sha256, host_sha256, device_sha256, driver_sha256, environment_sha256, collector_sha256`. Use `"Rainlight"` and e.g. `{"FrameRender":{"samples_per_pixel":128}}`. Reserve `"Recorded"` for actual host observations. Keep rehearsal inputs at `"Fixture"`. |
+| Each build | `source_revision, build_sha256, binary_sha256, artifact_sha256`. Include the instrumented build, compiler, flags, lock and shader evidence in the recipe. |
+| `limits` | `max_cpu_permille, max_gpu_permille, max_disk_permille, max_range_permille, max_temp_mc, max_temp_range_mc, min_free_ram_mib, min_free_vram_mib, min_free_disk_mib, max_interval_ns, clock_error_ns, max_spread_bps, min_change_bps`. See [defaults and units](#record-time-and-load). |
+| `AbbaFrame` | `picture, extent, seed, samples_per_pixel, exposures`. The extent is `{"width":1920,"height":1080}`. Each element of `exposures` is an `AbbaExposure`. |
+| `picture` | `index, bytes, rgba_sha256`. Decode the approved PNG to exactly 8,294,400 top-down, tightly packed RGBA8 bytes. Hash only these bytes. Each distinct index must have a distinct digest. The same index must match exactly on every replay. |
+| `AbbaExposure` | `screen_bits, simulation_bits, sample_start, samples, lens_sha256`. Use the unsigned binary64 bits of each clock in seconds. Use the actual lens at that exposure. |
+
+Use `device_sha256 = SHA256(std.json.encode(receipt.adapter))` on the approved device. Include the adapter identity, shader admission policy, shutter, camera, sample schedule, warm-up and comparison boundary in the frozen profile and environment. Authenticate the executed binaries, submitted shaders, timer and sensor evidence independently. The offline checks do not prove which hardware generated a file.
+
+At budget `p`, use one stratum below 8, two below 32 and four otherwise. For stratum `j` of `k`, start at `j × (p / k)` and use `p / k` samples. At frame `i`, compute `x = clamp((abs(i - 105) - 21) / 13, 0, 1)` and `d = 0.20 + 0.20 × x × x × (3 - 2 × x)`. The screen time is `(i + 0.2 + d × ((j + 0.5) / k - 0.5)) / 30`. The second clock uses [rainlight_clock](../pkg/cinema/rainlight.blood) on that exact value. Compare both by bit pattern.
+
+Hash [camera rows 2 through 5](../pkg/gpu/film_rows.blood) as 16 little-endian binary32 words in row order. Append each xyz triple and its fourth value in turn, `eye, half_tan`, `forward, focus`, `right, aperture`, then `up, +0.0`. Use the independently approved lens digest for each stratum. A legacy image receipt without camera or timing evidence cannot supply a measured leg.
+
+An earlier independently approved PNG can still provide the reference pixels. Establish the exact shutter and lens records separately from a reviewed reference build, before timing A or B. For an instrumented reference, copy the ordered `exposures[j].sampling` objects from its independently checked receipt. Never substitute camera data from a measured leg.
+
+Place only the approved PNGs named `<index>.png` in `trusted`. The following PowerShell invocation checks them against the supplied attributes and writes a canonical `AbbaPlan` before collection. Retain the approved plan hash independently.
+
+```powershell
+$plan = & .\floki.exe abba plan approval.json trusted
+if ($LASTEXITCODE -ne 0) { throw "Invalid approval" }
+[IO.File]::WriteAllText("$PWD\plan.json", $plan, [Text.UTF8Encoding]::new($false))
+$planPin = (Get-FileHash -LiteralPath .\plan.json -Algorithm SHA256).Hash.ToLowerInvariant()
+```
+
+The plan contains `workload, a, b, reviewer_sha256, output_sha256, limits, blocks, frames, seeds, presentations`. The last three fields are the approved index list, `[12743127]` and `0`. The [output digest](../pkg/verify/abba_output.blood) hashes the concatenation of UTF-8 `floki.abba.output.v1/`, JSON slice, JSON profile, scene hex, profile hex and canonical output JSON, with no separators added. The output record is `views, route, sync, objects, rainlight` with the first four values `[], null, null, []` and the ordered frame records last. An empty `rainlight` field is omitted for failed slots and all earlier profiles.
+
+#### Collect and replay
+
+On an authorized Windows host use an independent monotonic collector. Freeze the sensor and warm-up policy first. Capture every invocation in a fresh directory, including failed attempts. For a single frame, these are the first four measured invocations after setup, shown without the host's surrounding load recorder. Repeat the order twice more for three blocks. A trusted collector must supply the actual readings and observed pins.
+
+```powershell
+& .\A\floki.exe rainlight render .\A\shaders .\originals\0 100 1920 128 --enable-hardware 0
+& .\B\floki.exe rainlight render .\B\shaders .\originals\1 100 1920 128 --enable-hardware 0
+& .\B\floki.exe rainlight render .\B\shaders .\originals\2 100 1920 128 --enable-hardware 0
+& .\A\floki.exe rainlight render .\A\shaders .\originals\3 100 1920 128 --enable-hardware 0
+```
+
+Keep the [producer receipt](../pkg/cli/rainlight.blood) and original PNG. The producer uses `std.perf.now_ns()` on both sides of sensor allocation, simulation, submission, synchronous readback, resolve and print. The application interval ends before output locking and PNG encoding. The separate `write` span includes PNG encoding, round-trip verification and storage. Measure launch, preparation, warm-up, waits and final validation in leg wall time. Use the same monotonic nanosecond epoch as the producer, calibrate cross-process agreement and bound the clock error. Never infer a GPU timer or subtract a guessed launch overhead.
+
+Make `legs` a closed directory with just the ordinal subdirectories `0` through `4 × blocks - 1` in decimal without leading zeroes. Inside each directory put only these files.
+
+| File | Contents |
+| --- | --- |
+| `journal.log` | Unique, nonempty original host observations, up to 16 MiB. Keep collector provenance, actual build identities, launch and sensor records. A journal cannot also serve as independent review evidence. |
+| `raw.json` | Up to 128 KiB. The fields are `ordinal, journal_sha256, receipts`. Hash the full journal bytes. Embed each original producer `receipt.json` object in frame order in the array, retaining the exact canonical JSON. |
+| `<index>.png` | Each corresponding original frame, up to 16 MiB. Use a regular file per index. The reader decodes every image on both passes. |
+| `run.json` | Up to 12 MiB. Supply canonical `AbbaRun` in field order `ordinal, arm, workload, build, log_sha256, quality, start_ns, warm_until_ns, end_ns, spans, loads, samples, output`. Use `"A"` or `"B"`, the observed workload and build, and the SHA-256 of the entire `raw.json` file. |
+
+For each measured frame copy the producer's `sample` to `samples` in order. Its fields are `index, seed, start_ns, ready_ns, input_ns, present_ns`. The last two must be zero. Build each observed frame from the actual decoded `picture`, receipt `raster`, `sample.seed`, `samples_per_pixel` and the ordered `exposures[j].sampling` records. Never fill these from the expected output. Both the receipt and the decoded PNG must agree. For a failed slot with no trace, keep the journal, raw log and run, no PNGs, empty receipts and the [failure shape](#replay-the-evidence).
+
+Each span has `stage, start_ns, end_ns`. Start `"Read"` at leg start and finish it by `warm_until_ns`. After warm-up use one `"RenderReadback"` span per sample from its start to ready time, then the producer's exact `"Write"` span. Finish the last `"Validate"` at leg end. Load fields are `start_ns, end_ns, cpu_permille, gpu_permille, disk_permille, temp_mc, free_ram_mib, free_vram_mib, free_disk_mib, throttled`, ending with a boolean. Cover the entire wall interval, including gaps between spans.
+
+```powershell
+& .\floki.exe abba trace plan.json legs --plan-sha256 $planPin
+& .\floki.exe abba review plan.json legs review.json evidence.bin --plan-sha256 $planPin --trace-sha256 $tracePin --review-sha256 $reviewPin
+```
+
+The first pass emits `AbbaReport` with `trace_sha256`, diagnostics and `Quarantined` and exits 1. A separate reviewer checks the originals, coverage, positive controls and injected defects and independently confirms the [trace formula](#replay-the-evidence). Obtain `$tracePin` and the complete review file's lower-case SHA-256 `$reviewPin` through that trusted channel. The 2 KiB canonical `review.json` fields are `reviewer_sha256, trace_sha256, evidence_sha256, quality, reviewed_runs, positive_controls, passed_controls, injected_defects, detected_defects`. Use the measured judgment and counts. Only `"Match"` with complete successful controls can pass. The second pass reopens the inputs and prints the bound report. Invalid files or pins fail. A quarantined report exits 1. Syntax errors exit 2.
+
+Supply the independent reviewer's original nonempty evidence file (up to 64 MiB) as `evidence.bin`. The reader verifies its exact SHA-256 against `evidence_sha256`. Keep the reviewer, file and pins independent of the collector. Authenticate the sources through a trusted channel. Blood 0.0.25's cryptographic implementation is unaudited.
+
+Read `stats.metric = "RenderReadback"` as the sum of `ready_ns - start_ns` for exactly the planned frames per leg. Inspect `stats.legs` for wall, warm-up, active stage durations and individual work distributions. Inspect both arm distributions and `paired_ns` before interpreting a reviewed verdict. A fixture never confers a speedup.
 
 ### Interactive route
 
@@ -50,6 +129,7 @@ Use one monotonic nanosecond clock across all legs. Record `start_ns < warm_unti
 [Stage spans](../pkg/verify/abba_trace.blood) have positive duration and arrive in start order. Begin with `.Read` at the leg start. End a `.Validate` span at the leg end. The general limit is 4,096 spans.
 
 - Movies require `.Simulate`, `.Device`, `.Transfer`, `.Encode`, `.Mix`, `.Mux` and `.Write`. Record `.Bake` and `.Acceleration` when used.
+- Rainlight requires one `.Read`, one `.RenderReadback` and `.Write` pair per planned frame, then one `.Validate`. Keep these spans disjoint and in order.
 - Tide Tower requires `.Simulate`, `.Device`, `.Present` and `.Write`. For more than 4,096 spans use the [complete desktop sequence](../pkg/verify/abba_desktop.blood). The initial read ends by warm-up. Every sample has a simulation span starting at the measured work start, an adjacent device span ending at readiness, and a presentation span from actual submission to confirmed display. The next acquisition follows that display. Finish with one simulation tail after the 180-second interval, a write and an adjacent validation. This allows exactly `3 × presentations + 4` spans, up to 98,308. Retain the gaps between stages.
 - Asset sync uses exactly `.Read`, `.Apply`, `.Repeat`, `.Conflict`, `.Rollback`, `.Validate` in sequence without overlap.
 
@@ -85,13 +165,13 @@ A failed, skipped or partial capture still occupies its ordinal. Preserve its pi
 ## Interpret the result
 
 - Check the embedded `plan`, bound `review`, `issues`, per-run `quality` and `failed_runs`. Missing or unbound reviews leave `review` empty. Incomplete coverage, mismatches, ambiguous judgments, load changes and timing drift prevent a speedup. `.Quarantined` keeps usable diagnostics. `.Fixture` means a reviewed synthetic exercise passed the checks.
-- [Statistics](../pkg/verify/abba_stats.blood) retain leg order, sample counts, extrema, nearest-rank p50, p95 and p99 and the midpoint median. For movies and sync the comparison uses wall time. For Tide Tower it uses the p95 work-to-ready interval in each leg. A reduced ready cost says nothing about total export time or the speed of a fixed-duration route.
+- [Statistics](../pkg/verify/abba_stats.blood) retain leg order, sample counts, extrema, nearest-rank p50, p95 and p99 and the midpoint median. For movies and sync the comparison uses wall time. For Tide Tower it uses the p95 work-to-ready interval in each leg. Rainlight compares the sum of its measured application intervals. A reduced ready cost says nothing about total export time or the speed of a fixed-duration route.
 - Each block contributes `A0 - B1` and `A3 - B2`. For example, synthetic times of 100, 80, 81 and 102 ms give differences of 20 and 21 ms. One block is insufficient. Inspect every pair, both distributions, the median paired difference and the sample size. These describe the observed range without a statistical confidence guarantee.
-- By default each arm's range must stay within 3% of its minimum. The ranges must be disjoint. The gap must exceed both observed spreads and four times the clock error, and reach at least 2% of A's minimum. A candidate ready-time improvement also requires no increase in paired p95 or p99 input latency, p99 present gap or worst present gap.
+- By default each arm's range must stay within 3% of its minimum. The ranges must be disjoint. The gap must exceed both observed spreads and four times the clock error, and reach at least 2% of A's minimum. For a sum of `n` Rainlight intervals, require a gap strictly above `4 × n × clock_error_ns`. A candidate ready-time improvement also requires no increase in paired p95 or p99 input latency, p99 present gap or worst present gap.
 - Only a fully reviewed `.Recorded` comparison can yield `.Faster` or `.Slower`. Only `.Faster` supplies `speedup`, the ratio of the two arm medians for the reported metric. Keep the result scoped to this host, build pair, profile and reference. Exact decoded equality is deliberately conservative. A perceptual comparison between vendors or lossy outputs with different decoded bytes needs its own review protocol.
 
 Run the [fixture](../pkg/verify/abba_fixture_tests.blood), [record](../pkg/verify/abba_json_tests.blood), [review](../pkg/verify/abba_review_tests.blood), [timing](../pkg/verify/abba_trace_tests.blood), [movie](../pkg/verify/abba_movie_tests.blood) and [route and sync](../pkg/verify/abba_output_tests.blood) tests from the workspace with the locked packages available.
 
 ```sh
-blood --frozen test pkg/verify/abba_fixture_tests.blood pkg/verify/abba_json_tests.blood pkg/verify/abba_desktop_tests.blood pkg/verify/abba_review_tests.blood pkg/verify/abba_trace_tests.blood pkg/verify/abba_movie_tests.blood pkg/verify/abba_output_tests.blood --engine native
+blood --frozen test pkg/verify/abba_fixture_tests.blood pkg/verify/abba_json_tests.blood pkg/verify/abba_desktop_tests.blood pkg/verify/abba_review_tests.blood pkg/verify/abba_trace_tests.blood pkg/verify/abba_movie_tests.blood pkg/verify/abba_output_tests.blood pkg/verify/abba_rainlight_tests.blood pkg/cli/abba_tests.blood --engine native
 ```

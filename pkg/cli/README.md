@@ -220,6 +220,16 @@ floki rainlight render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-har
 floki rainlight sound RECORDINGS NEW_DIRECTORY
 ```
 
+The render receipt includes the measured `sample` and PNG `write` span plus each exposure's `sampling` record. The application clock includes simulation, device work, readback, resolve and print. It excludes process startup and PNG storage.
+
+Use the [offline ABBA reader](abba.blood) with [independent Rainlight references and collected logs](../../docs/benchmark.md#rainlight-frame-comparison). The reader opens no device. An unreviewed trace prints a quarantined JSON report and exits 1. Keep the approved plan, trace pin, review and review file hash outside the run directory.
+
+```text
+floki abba plan APPROVAL.json IMAGES
+floki abba trace PLAN.json LEGS --plan-sha256 SHA256
+floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
+```
+
 ## Encode a Windows test pair
 
 Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
@@ -304,6 +314,12 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ```
 
 Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls.
+
+## Build the Vulkan frame shader
+
+Use `floki shader-plan vk-frame spirv` for the self-contained ABI 1 source and the pinned argument order. Run `floki shader-audit vk-frame spirv DIRECTORY` on all three original files. The [Vulkan frame guide](../../docs/vulkan-frame.md#build-and-inspect-the-shader) gives the compiler identities and explains the two dispatches. Both commands are offline.
+
+Use `floki vk-frame inputs PROFILE FILE` to materialize the [calibration arguments](../../docs/vulkan-frame.md#reproduce-the-calibration-inputs). Use `floki vk-frame decode PROFILE FILE RAW_DIR OUT_DIR` to check previously captured RGBA8 offline. For a [device calibration](../../docs/vulkan-frame.md#run-a-device-calibration), `render` reserves a batch up front and `stream` measures growth on one renderer. Both require explicit hardware selection, a reserved Windows x64 adapter and a dedicated process.
 
 ## Keep guides aligned with code
 

@@ -90,6 +90,10 @@ Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
 
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. Use [render_frames](vk_frame.blood) for a bounded batch or [VkFrameRenderer](vk_frame_renderer.blood) for a stream of one extent. The [frame guide](../../docs/vulkan-frame.md) covers device ownership, [physical device identification](vk_frame_identity.blood), decoded centre layers and tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
@@ -121,3 +125,9 @@ Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
+
+## Audit a camera exposure
+
+[FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
+
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.

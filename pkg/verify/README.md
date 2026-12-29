@@ -22,4 +22,6 @@ Use the [ABBA benchmark guide](../../docs/benchmark.md) to review repeated measu
 
 The [desktop comparison](abba_desktop.blood) accepts 32,404 individual intervals for a 180-second 60 Hz run. Supply every measured stage and frame, including the final simulation tail. [Bounded decoding](abba_json.blood) checks vector lengths before allocation. [Native fixtures](abba_desktop_tests.blood) exercise the largest supported leg, full-width clock values and malformed records.
 
+For [Rainlight frame comparisons](../../docs/benchmark.md#rainlight-frame-comparison), freeze the [frame records](abba_rainlight.blood) from independently approved images. Use `.Rainlight` with `.FrameRender { samples_per_pixel: 128 }` for a 128-sample study. Push each complete leg through `AbbaAudit`. The `.RenderReadback` metric sums the application intervals for the exact planned indices, including completed readback. Full movie, presentation and release checks remain separate. Run the [frame fixtures](abba_rainlight_tests.blood) with `blood --frozen test pkg/verify/abba_rainlight_tests.blood --engine native`.
+
 Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps and policy checks.
