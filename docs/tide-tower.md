@@ -51,6 +51,8 @@ The [desktop viewport](../pkg/render/tide_view.blood) adds [closed harbor struct
 
 The [hardware shader](../pkg/gpu/desktop/shader.blood) uses the displayed boxes for direct shadows and water reflections. The channel uses directional waves with gravity-dependent phase speeds and analytic slopes, following the [GPU Gems water model](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-1-effective-water-simulation-physical-models). The surface and contact foam are visual approximations. The playable crossing uses the game's original deck support and fall rules. The player supplies no audio.
 
+The [surface shader](../pkg/gpu/desktop/materials.blood) evaluates masonry courses, timber, seams and fittings in each body's local coordinates. Its rounded edge normals affect highlights while the admitted boxes still define silhouettes, collisions and shadow rays. The lamp emits through the lantern housing only after the beacon is active. The [windowless inspection](../pkg/desktop/README.md#inspect-the-renderer-without-a-window) uses the same materials on a hardware texture. Its saved views support inspection of individual cuts. Presentation and motion still need a separate interactive run.
+
 ## Replay and restore
 
 Set `let events = floki_graph.tide_route()` and call `game.advance(180000000000, events.view_of())?` on a fresh game to exercise the [reference route](../pkg/graph/game_route.blood). It contains normal control events, including two recoveries and a return trip through the lock. Expect 10,800 logic ticks, 43,200 physics steps, two respawns and one completion. At the final cut the feet are at (3, 0, 80) metres.

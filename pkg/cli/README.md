@@ -14,6 +14,8 @@ Confirm [partner access](../../docs/steam.md#confirm-partner-access) separately 
 
 The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements. The [desktop package](../desktop/README.md) builds a separate Windows player with live controls and a timed reference route. Its [package checks](desktop.blood) also compare the running executable's file identity with the pinned player.
 
+The desktop executable also accepts [an explicit hardware inspection](../desktop/README.md#inspect-the-renderer-without-a-window). This command reads back images from an offscreen texture and records zero presentations.
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.

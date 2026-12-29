@@ -49,6 +49,20 @@ To continue in a new run, pass a previous save as the fourth argument. A version
 
 Each normal close stores the save, input tape, state, `trace.json` and finally `desktop.json`. The [save path](../cli/desktop.blood) reopens the bytes and compares state and tape. A receipt can describe an unfinished game. Inspect the completion count, beacon and confirmed presentations and observe actual play and recovery on the target machine before making a playability claim.
 
+## Inspect the renderer without a window
+
+On an authorized Windows hardware adapter, start the packaged player in its own directory with a fresh external output path. The hardware flag is required.
+
+```text
+.\tide.exe --floki-offscreen PIN ../inspection --enable-hardware
+```
+
+The [inspection](capture.blood) samples 13 fixed cuts from the original tape, including the moving bridge and the lit beacon. It uses the same camera, geometry, D3D11 draw and shaders as the player. A private [readback session](../gpu/desktop/readback.blood) renders to a 1920 × 1080 texture, copies the result to staging, waits for completion and removes row padding. It never creates a window or swap chain, samples input devices or calls Present.
+
+Review the individual `cut-*.png` files in game-time order. The player decodes each saved PNG and checks its RGBA digest against the GPU readback. It reopens `progress.sav` and renders the restored viewpoint again. The final image digest must match before the player writes `capture.json`. The receipt includes the device, shader and package hashes. A failed inspection can leave partial files.
+
+The game clock advances directly to each recorded cut. The inspection reports zero presentations and supplies no display timing, physical interaction, Steam session or performance comparison. Inspect motion separately on the target display.
+
 ## Capture the reference route
 
 Use a foreground 1920 × 1080 physical client on a display large enough to hold it. Pick `PRESENTATIONS` from the independently agreed [interactive plan](../../docs/benchmark.md#interactive-route), between 600 and 32,768 inclusive. The count is mandatory. No automatic count reduction occurs.
@@ -70,7 +84,7 @@ The route reopens its saved bytes and calls [AbbaRoute.capture](../verify/abba_o
 ## Check without opening a device
 
 ```text
-blood --frozen test pkg/desktop pkg/cli/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
+blood --frozen test pkg/desktop pkg/cli/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
 ```
 
 These tests exercise dispatch rules, controller transitions, resumption, admission, save integrity, geometry, timing rejection and the complete CPU route. Verify actual visuals, physical controls, presentation statistics and clean-machine dependencies separately on an authorized device.
