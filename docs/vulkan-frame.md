@@ -119,7 +119,7 @@ blood pkg fetch
 blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood pkg/gpu/vk_frame_identity_tests.blood pkg/gpu/vk_frame_growth_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk_frame_command_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk_frame_command_tests.blood pkg/cli/vk_frame_archive_tests.blood --engine native
 ```
 
 On Windows the [native callback tests](../pkg/gpu/vk_frame_native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
@@ -174,6 +174,20 @@ floki vk-frame stream barriers barriers.vfi shaders stream-result --enable-hardw
 The stream records the initial heap, then the pending and completed states and all seven allocations for each frame. It finishes, validates and writes each image before submitting the next. The `capacity` profile exercises repeated changes between 32,768 and one object. Compare the allocated bytes after the first and last large frames on the same renderer.
 
 All output paths reopen each PNG and compare the decoded pixels with every input byte. `decode` consumes raw captures and writes `decoded.json`. `render` and `stream` write `report.json` only after completion and teardown. A failed stream can leave partial image files. Reject any nonzero exit status or missing report. Check raw pixels and centre records against the independent reference, then use a second decoder as described in the manifest.
+
+## Compare two saved captures offline
+
+Keep the original captures and device reports. Run `decode` once for each capture with the same profile and input file. A direct Vulkan capture supplies a complete set of 16-byte `INDEX.center` files. The Windows bridge supplies none. A partial set is invalid. The [archive reader](../pkg/cli/vk_frame_archive.blood) checks each stored PNG against its decoded pixels and preserves the exact centre words in `decoded.json`.
+
+```text
+floki vk-frame decode barriers barriers.vfi reference-raw reference-decoded
+floki vk-frame decode barriers barriers.vfi candidate candidate-decoded
+floki vk-frame compare reference-decoded REF_SHA256 candidate-decoded NEW_SHA256
+```
+
+Replace the two digest arguments with the independently recorded lowercase SHA-256 values of the corresponding `decoded.json` files. The two directories must be distinct and contain only those reports and their numbered PNGs. Append `--rgba-only` only when at least one archive has no centres. Two complete sets always require a diagnostic comparison.
+
+The [comparison](../pkg/cli/vk_frame_compare.blood) regenerates the input records, verifies both reports and decodes each numbered PNG again. It checks the complete packet, size, opaque alpha, PNG digest and decoded pixel digest before comparing bytes. It also checks that repeated calls with identical argument bytes reproduce the first result within each archive. The first different RGBA byte is a zero-based offset. The command prints a JSON comparison and exits nonzero for any difference. A rejected archive also exits nonzero. Even a match does not establish which device or program produced the files. Review each capture's provenance and independent decode separately.
 
 ## Proposed comparison protocol
 
