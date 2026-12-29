@@ -1,0 +1,761 @@
+/// Camera-facing trail ribbons, lightning/laser beams with midpoint displacement
+/// and 3D curl-noise jitter, projected decal volumes reconstructed from
+/// Reversed-Z depth buffers with angle-fade attenuation and atlas sub-UVs, and
+/// a ring-buffered `DecalPool` spatially partitioned by `floki_graph.CellCoord`.
+namespace floki_vfx
+
+pub const DECAL_FLAG_ACTIVE: u32 = 1
+pub const DECAL_FLAG_HAS_ROUGHNESS_OVERRIDE: u32 = 2
+pub const DECAL_FLAG_HAS_ATLAS: u32 = 4
+
+/// One trail sample point ordered by `age` (ascending from head to tail).
+@derive(Copy, Eq)
+pub struct RibbonNode {
+    pub position: floki_math.Vec3
+    pub age: f64
+    pub lifetime: f64
+    pub width_scale: f64 = 1.0
+    pub color: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+}
+
+/// Vertex emitted by ribbon and beam mesh generators.
+@derive(Copy, Eq)
+pub struct RibbonVertex {
+    pub position: floki_math.Vec3
+    pub normal: floki_math.Vec3
+    pub uv: floki_math.Vec2
+    pub color: [f32; 4]
+}
+
+/// Indexed triangle strip mesh produced for camera-facing ribbons and beams.
+@derive(Eq)
+pub struct RibbonMesh {
+    pub vertices: Vec<RibbonVertex>
+    pub indices: Vec<u32>
+    pub total_arc_length: f64
+}
+
+/// Configuration controlling ribbon width taper, arc-length UVs, and miter clamping.
+@derive(Eq)
+pub struct RibbonConfig {
+    pub base_width: f64 = 0.25
+    pub width_over_length: ScalarCurve = ScalarCurve { keys: [ScalarKey { time: 0.0, value: 1.0 }] }
+    pub color_over_length: ColorCurve = ColorCurve {
+        keys: [ColorKey { time: 0.0, color: [1.0f32, 1.0f32, 1.0f32, 1.0f32] }],
+    }
+    pub uv_tile_length: f64 = 1.0
+    pub max_miter_ratio: f64 = 2.5
+    pub min_segment_length: f64 = 1e-4
+}
+
+pub fn RibbonConfig.validate(config: RibbonConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(config.base_width) || config.base_width <= 0.0 {
+        fail .Invalid { field: "ribbon.base_width" }
+    }
+    if !std.f64.is_finite(config.uv_tile_length) || config.uv_tile_length <= 0.0 {
+        fail .Invalid { field: "ribbon.uv_tile_length" }
+    }
+    if !std.f64.is_finite(config.max_miter_ratio) || config.max_miter_ratio < 1.0 {
+        fail .Invalid { field: "ribbon.max_miter_ratio" }
+    }
+    if !std.f64.is_finite(config.min_segment_length) || config.min_segment_length < 0.0 {
+        fail .Invalid { field: "ribbon.min_segment_length" }
+    }
+}
+
+priv fn safe_view_side(tangent: floki_math.Vec3, view_dir: floki_math.Vec3) -> floki_math.Vec3 {
+    let side = tangent.cross(view_dir)
+    let len = side.length()
+    if std.f64.is_finite(len) && len > 1e-8 {
+        return side.scale(1.0 / len)
+    }
+    // Fallback when tangent aligns with view vector: choose stable orthogonal axis.
+    let ref_v = if std.f64.abs(tangent.y) < 0.9 {
+        floki_math.vec3(0.0, 1.0, 0.0)
+    } else {
+        floki_math.vec3(1.0, 0.0, 0.0)
+    }
+    let alt = tangent.cross(ref_v)
+    let al = alt.length()
+    if std.f64.is_finite(al) && al > 1e-12 { alt.scale(1.0 / al) } else { floki_math.vec3(1.0, 0.0, 0.0) }
+}
+
+/// Build an indexed camera-facing ribbon triangle mesh along age-sorted trail
+/// nodes with cumulative arc-length UV parameterization (zero stretching) and
+/// clamped tangent miter joins that stay non-degenerate across sharp corners.
+pub fn build_ribbon_mesh(
+    nodes: [RibbonNode],
+    camera_pos: floki_math.Vec3,
+    config: RibbonConfig,
+) -> RibbonMesh fails { floki_core.FlokiError } {
+    config.validate()?
+    if !camera_pos.is_finite() {
+        fail .Invalid { field: "ribbon.camera_pos" }
+    }
+
+    // Collect live nodes and sort by ascending age (head -> tail).
+    let active = Vec.with_capacity<RibbonNode>(nodes.len)
+    for i in 0u64..nodes.len {
+        let n = nodes[i]
+        if !n.position.is_finite() || !std.f64.is_finite(n.age) || !std.f64.is_finite(n.lifetime) {
+            fail .Invalid { field: "ribbon.node" }
+        }
+        if n.lifetime > 0.0 && n.age >= n.lifetime { continue }
+        active.push(n)
+    }
+    active.sort_by { a, b =>
+        if a.age < b.age { .Less } else if a.age > b.age { .Greater } else { .Equal }
+    }
+
+    // Filter near-duplicate consecutive nodes to prevent degenerate zero-length tangents.
+    let chain = Vec.with_capacity<RibbonNode>(active.len())
+    for node in active {
+        if chain.is_empty() {
+            chain.push(node)
+        } else {
+            let prev = chain[chain.len() - 1]
+            if node.position.sub(prev.position).length() >= config.min_segment_length {
+                chain.push(node)
+            }
+        }
+    }
+
+    let n_count = chain.len()
+    if n_count < 2 {
+        return RibbonMesh { vertices: [], indices: [], total_arc_length: 0.0 }
+    }
+
+    // Exact cumulative arc length along the polyline for stretch-free UVs.
+    let arc_lengths = Vec.with_capacity<f64>(n_count)
+    arc_lengths.push(0.0)
+    let total_len = 0.0
+    for i in 1u64..n_count {
+        let seg_len = chain[i].position.sub(chain[i - 1].position).length()
+        total_len += seg_len
+        arc_lengths.push(total_len)
+    }
+    if total_len <= 1e-12 {
+        return RibbonMesh { vertices: [], indices: [], total_arc_length: 0.0 }
+    }
+
+    let vertices = Vec.with_capacity<RibbonVertex>(n_count * 2)
+    let indices = Vec.with_capacity<u32>((n_count - 1) * 6)
+    let min_cos = 1.0 / config.max_miter_ratio
+
+    for i in 0u64..n_count {
+        let node = chain[i]
+        let to_cam = camera_pos.sub(node.position)
+        let view_len = to_cam.length()
+        let view_dir = if view_len > 1e-9 {
+            to_cam.scale(1.0 / view_len)
+        } else {
+            floki_math.vec3(0.0, 0.0, 1.0)
+        }
+
+        let (miter_dir, miter_scale): (floki_math.Vec3, f64) = if i == 0 {
+            let t_out = safe_normalize(chain[1].position.sub(node.position), floki_math.vec3(1.0, 0.0, 0.0))
+            (safe_view_side(t_out, view_dir), 1.0)
+        } else if i == n_count - 1 {
+            let t_in = safe_normalize(node.position.sub(chain[i - 1].position), floki_math.vec3(1.0, 0.0, 0.0))
+            (safe_view_side(t_in, view_dir), 1.0)
+        } else {
+            let t_in = safe_normalize(node.position.sub(chain[i - 1].position), floki_math.vec3(1.0, 0.0, 0.0))
+            let t_out = safe_normalize(chain[i + 1].position.sub(node.position), t_in)
+            let side_in = safe_view_side(t_in, view_dir)
+            let side_out = safe_view_side(t_out, view_dir)
+            let avg = side_in.add(side_out)
+            let avg_len = avg.length()
+            if avg_len < 1e-5 {
+                // Exact 180-degree hairpin reversal: fall back cleanly without NaN or spike.
+                (side_out, 1.0)
+            } else {
+                let miter = avg.scale(1.0 / avg_len)
+                let proj = std.f64.max(std.f64.abs(miter.dot(side_out)), min_cos)
+                (miter, 1.0 / proj)
+            }
+        }
+
+        let s_norm = arc_lengths[i] / total_len
+        let width_mult = std.f64.max(config.width_over_length.eval(s_norm), 0.0)
+        let half_w = 0.5 * config.base_width * std.f64.max(node.width_scale, 0.0) * width_mult * miter_scale
+        let u_coord = arc_lengths[i] / config.uv_tile_length
+
+        let curve_c = config.color_over_length.eval(s_norm)
+        let col: [f32; 4] = [
+            node.color[0] * curve_c[0],
+            node.color[1] * curve_c[1],
+            node.color[2] * curve_c[2],
+            node.color[3] * curve_c[3],
+        ]
+
+        let p_left = node.position.sub(miter_dir.scale(half_w))
+        let p_right = node.position.add(miter_dir.scale(half_w))
+        vertices.push(RibbonVertex {
+            position: p_left,
+            normal: view_dir,
+            uv: floki_math.Vec2 { x: u_coord, y: 0.0 },
+            color: col,
+        })
+        vertices.push(RibbonVertex {
+            position: p_right,
+            normal: view_dir,
+            uv: floki_math.Vec2 { x: u_coord, y: 1.0 },
+            color: col,
+        })
+    }
+
+    for i in 0u64..(n_count - 1) {
+        let base = (i * 2).to_u32()
+        indices.push(base)
+        indices.push(base + 1)
+        indices.push(base + 2)
+        indices.push(base + 1)
+        indices.push(base + 3)
+        indices.push(base + 2)
+    }
+
+    RibbonMesh { vertices, indices, total_arc_length: total_len }
+}
+
+/// Lightning / laser beam mesh generator configuration.
+@derive(Eq)
+pub struct BeamConfig {
+    pub segments: u32 = 16
+    pub base_width: f64 = 0.15
+    pub midpoint_jitter: f64 = 0.35
+    pub curl_jitter_amplitude: f64 = 0.2
+    pub curl_noise: Option<CurlNoiseConfig> = .None
+    pub width_over_length: ScalarCurve = ScalarCurve { keys: [ScalarKey { time: 0.0, value: 1.0 }] }
+    pub color: [f32; 4] = [0.6f32, 0.85f32, 1.0f32, 1.0f32]
+    pub uv_tile_length: f64 = 1.0
+}
+
+pub fn BeamConfig.validate(config: BeamConfig) -> () fails { floki_core.FlokiError } {
+    if config.segments < 1 || config.segments > 2048 {
+        fail .Invalid { field: "beam.segments" }
+    }
+    if !std.f64.is_finite(config.base_width) || config.base_width <= 0.0 {
+        fail .Invalid { field: "beam.base_width" }
+    }
+    if !std.f64.is_finite(config.midpoint_jitter) || config.midpoint_jitter < 0.0 {
+        fail .Invalid { field: "beam.midpoint_jitter" }
+    }
+    if !std.f64.is_finite(config.curl_jitter_amplitude) || config.curl_jitter_amplitude < 0.0 {
+        fail .Invalid { field: "beam.curl_jitter_amplitude" }
+    }
+    if !std.f64.is_finite(config.uv_tile_length) || config.uv_tile_length <= 0.0 {
+        fail .Invalid { field: "beam.uv_tile_length" }
+    }
+    if config.curl_noise is .Some(cn) { cn.validate()? }
+}
+
+/// Generate a camera-facing lightning or laser beam from `start` to `end`
+/// combining deterministic midpoint displacement and optional 3D curl-noise
+/// jitter damped to zero at both pinned endpoints.
+pub fn build_beam_mesh(
+    start: floki_math.Vec3,
+    finish: floki_math.Vec3,
+    camera_pos: floki_math.Vec3,
+    config: BeamConfig,
+    time: f64,
+    seed: floki_core.Seed,
+) -> RibbonMesh fails { floki_core.FlokiError } {
+    config.validate()?
+    if !start.is_finite() || !finish.is_finite() || !camera_pos.is_finite() || !std.f64.is_finite(time) {
+        fail .Invalid { field: "beam.input" }
+    }
+    let span = finish.sub(start)
+    let span_len = span.length()
+    if span_len < 1e-6 {
+        fail .Invalid { field: "beam.zero_length" }
+    }
+    let axis = span.scale(1.0 / span_len)
+    let (t1, t2) = orthonormal_basis(axis)
+
+    let count = config.segments.to_u64() + 1
+    let pts = Vec.with_capacity<floki_math.Vec3>(count)
+    for i in 0u64..count {
+        let u = i.to_f64() / config.segments.to_f64()
+        pts.push(start.lerp(finish, u))
+    }
+
+    // Iterative midpoint displacement over powers of two / sub-intervals, pinned at endpoints.
+    let rng = if seed.state == 0 { 0x517c_c1b7_2722_0a95u64 } else { seed.state }
+    if config.midpoint_jitter > 0.0 && count > 2 {
+        let stride = count - 1
+        let disp_scale = config.midpoint_jitter
+        while stride >= 2 {
+            let half = stride / 2
+            let i = half
+            while i < count - 1 {
+                let left = pts[i - half]
+                let right = pts[std.num.min(i + half, count - 1)]
+                let mid = left.lerp(right, 0.5)
+                let (s1, j1) = vfx_rng_range(rng, -1.0, 1.0)
+                let (s2, j2) = vfx_rng_range(s1, -1.0, 1.0)
+                rng = s2
+                let u = i.to_f64() / config.segments.to_f64()
+                let env = std.f64.sin(std.f64.PI * u)
+                pts[i] = mid.add(t1.scale(j1 * disp_scale * env)).add(t2.scale(j2 * disp_scale * env))
+                i += stride
+            }
+            stride = half
+            disp_scale *= 0.55
+        }
+    }
+
+    // Apply divergence-free 3D curl-noise jitter with zero-endpoint sin(pi*u) envelope.
+    if config.curl_noise is .Some(cn) {
+        if config.curl_jitter_amplitude > 0.0 {
+            for i in 1u64..(count - 1) {
+                let u = i.to_f64() / config.segments.to_f64()
+                let env = std.f64.sin(std.f64.PI * u)
+                let curl_v = curl_noise_3d(cn, pts[i], time)?
+                pts[i] = pts[i].add(curl_v.scale(config.curl_jitter_amplitude * env))
+            }
+        }
+    }
+
+    let nodes = Vec.with_capacity<RibbonNode>(count)
+    for i in 0u64..count {
+        nodes.push(RibbonNode {
+            position: pts[i],
+            age: i.to_f64(),
+            lifetime: (count + 1).to_f64(),
+            width_scale: 1.0,
+            color: config.color,
+        })
+    }
+    let ribbon_cfg = RibbonConfig {
+        base_width: config.base_width,
+        width_over_length: config.width_over_length.clone(),
+        uv_tile_length: config.uv_tile_length,
+        max_miter_ratio: 2.5,
+        min_segment_length: 1e-5,
+    }
+    build_ribbon_mesh(nodes.view_of(), camera_pos, ribbon_cfg)?
+}
+
+/// Oriented projected decal box mapping world points into local cube `[-0.5, 0.5]^3`
+/// with normal angle-fade attenuation, roughness override, sub-UV atlas frame,
+/// and deterministic sort priority.
+@derive(Eq)
+pub struct DecalVolume {
+    pub id: u64
+    pub world_to_decal: floki_math.Mat4
+    pub decal_to_world: floki_math.Mat4
+    pub fade_angle_cos: f64
+    pub normal_blend: f64
+    pub albedo_tint: [f32; 4]
+    pub roughness_override: f64
+    pub age: f64
+    pub lifetime: f64
+    pub sort_priority: i32
+    pub atlas_cols: u32
+    pub atlas_rows: u32
+    pub atlas_frame: u32
+}
+
+/// Result of projecting a `DecalVolume` onto a reconstructed world surface point.
+@derive(Copy, Eq)
+pub struct DecalProjection {
+    pub decal_id: u64
+    pub world_pos: floki_math.Vec3
+    pub local_pos: floki_math.Vec3
+    pub uv: floki_math.Vec2
+    pub atlas_uv: floki_math.Vec2
+    pub angle_weight: f64
+    pub opacity: f64
+    pub normal_blend: f64
+    pub roughness_override: f64
+    pub albedo_tint: [f32; 4]
+    pub sort_priority: i32
+}
+
+pub fn DecalVolume.validate(d: DecalVolume) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(d.fade_angle_cos) || d.fade_angle_cos < -1.0 || d.fade_angle_cos >= 1.0 {
+        fail .Invalid { field: "decal.fade_angle_cos" }
+    }
+    if !std.f64.is_finite(d.normal_blend) || d.normal_blend < 0.0 || d.normal_blend > 1.0 {
+        fail .Invalid { field: "decal.normal_blend" }
+    }
+    if !std.f64.is_finite(d.roughness_override) || d.roughness_override > 1.0 {
+        fail .Invalid { field: "decal.roughness_override" }
+    }
+    if !std.f64.is_finite(d.age) || d.age < 0.0 || !std.f64.is_finite(d.lifetime) {
+        fail .Invalid { field: "decal.lifetime" }
+    }
+    if d.atlas_cols == 0 || d.atlas_rows == 0 {
+        fail .Invalid { field: "decal.atlas_grid" }
+    }
+    if d.atlas_frame >= d.atlas_cols * d.atlas_rows {
+        fail .Invalid { field: "decal.atlas_frame" }
+    }
+}
+
+/// Construct a validated `DecalVolume` from world center, orientation quaternion,
+/// and full box dimensions `extents` (width, height, projection depth).
+pub fn DecalVolume.from_trs(
+    id: u64,
+    position: floki_math.Vec3,
+    rotation: floki_math.Quat,
+    extents: floki_math.Vec3,
+    fade_angle_cos: f64,
+    normal_blend: f64,
+    albedo_tint: [f32; 4],
+    roughness_override: f64,
+    lifetime: f64,
+    sort_priority: i32,
+    atlas_cols: u32,
+    atlas_rows: u32,
+    atlas_frame: u32,
+) -> DecalVolume fails { floki_core.FlokiError } {
+    if !position.is_finite() || !extents.is_finite() ||
+        extents.x <= 0.0 || extents.y <= 0.0 || extents.z <= 0.0 {
+        fail .Invalid { field: "decal.transform" }
+    }
+    let d2w = floki_math.Mat4.from_trs(position, rotation, extents)
+    let w2d = d2w.inverse()?
+    let vol = DecalVolume {
+        id,
+        world_to_decal: w2d,
+        decal_to_world: d2w,
+        fade_angle_cos,
+        normal_blend,
+        albedo_tint,
+        roughness_override,
+        age: 0.0,
+        lifetime,
+        sort_priority,
+        atlas_cols,
+        atlas_rows,
+        atlas_frame,
+    }
+    vol.validate()?
+    vol
+}
+
+pub fn DecalVolume.center_world(d: DecalVolume) -> floki_math.Vec3 {
+    floki_math.vec3(d.decal_to_world.r0.w, d.decal_to_world.r1.w, d.decal_to_world.r2.w)
+}
+
+/// Convert world position (metres) to `floki_graph.CellCoord` for spatial partitioning.
+pub fn DecalVolume.cell_coord(d: DecalVolume, cell_size_mm: i64) -> floki_graph.CellCoord fails { floki_core.FlokiError } {
+    let c = d.center_world()
+    let pt_mm = floki_graph.PointMm {
+        x: std.f64.round(c.x * 1000.0).to_i64(),
+        y: std.f64.round(c.y * 1000.0).to_i64(),
+        z: std.f64.round(c.z * 1000.0).to_i64(),
+    }
+    floki_graph.cell_of_point(pt_mm, cell_size_mm)?
+}
+
+/// Pack a `DecalVolume` into the byte-exact 192-byte GPU ABI `VfxDecalGpu` record.
+pub fn DecalVolume.to_gpu(d: DecalVolume) -> VfxDecalGpu {
+    let col = d.atlas_frame % d.atlas_cols
+    let row = d.atlas_frame / d.atlas_cols
+    let sx = 1.0 / d.atlas_cols.to_f64()
+    let sy = 1.0 / d.atlas_rows.to_f64()
+    let ox = col.to_f64() * sx
+    let oy = row.to_f64() * sy
+    let life_fade = if d.lifetime > 0.0 {
+        std.f64.clamp(1.0 - d.age / d.lifetime, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    let flags = DECAL_FLAG_ACTIVE |
+        (if d.roughness_override >= 0.0 { DECAL_FLAG_HAS_ROUGHNESS_OVERRIDE } else { 0u32 }) |
+        (if d.atlas_cols > 1 || d.atlas_rows > 1 { DECAL_FLAG_HAS_ATLAS } else { 0u32 })
+    let w = d.world_to_decal
+    let m = d.decal_to_world
+    VfxDecalGpu {
+        w2d_r0_x: w.r0.x.to_f32(), w2d_r0_y: w.r0.y.to_f32(), w2d_r0_z: w.r0.z.to_f32(), w2d_r0_w: w.r0.w.to_f32(),
+        w2d_r1_x: w.r1.x.to_f32(), w2d_r1_y: w.r1.y.to_f32(), w2d_r1_z: w.r1.z.to_f32(), w2d_r1_w: w.r1.w.to_f32(),
+        w2d_r2_x: w.r2.x.to_f32(), w2d_r2_y: w.r2.y.to_f32(), w2d_r2_z: w.r2.z.to_f32(), w2d_r2_w: w.r2.w.to_f32(),
+        w2d_r3_x: w.r3.x.to_f32(), w2d_r3_y: w.r3.y.to_f32(), w2d_r3_z: w.r3.z.to_f32(), w2d_r3_w: w.r3.w.to_f32(),
+        d2w_r0_x: m.r0.x.to_f32(), d2w_r0_y: m.r0.y.to_f32(), d2w_r0_z: m.r0.z.to_f32(), d2w_r0_w: m.r0.w.to_f32(),
+        d2w_r1_x: m.r1.x.to_f32(), d2w_r1_y: m.r1.y.to_f32(), d2w_r1_z: m.r1.z.to_f32(), d2w_r1_w: m.r1.w.to_f32(),
+        d2w_r2_x: m.r2.x.to_f32(), d2w_r2_y: m.r2.y.to_f32(), d2w_r2_z: m.r2.z.to_f32(), d2w_r2_w: m.r2.w.to_f32(),
+        d2w_r3_x: m.r3.x.to_f32(), d2w_r3_y: m.r3.y.to_f32(), d2w_r3_z: m.r3.z.to_f32(), d2w_r3_w: m.r3.w.to_f32(),
+        albedo_r: d.albedo_tint[0], albedo_g: d.albedo_tint[1],
+        albedo_b: d.albedo_tint[2], albedo_a: d.albedo_tint[3],
+        fade_angle_cos: d.fade_angle_cos.to_f32(),
+        normal_blend: d.normal_blend.to_f32(),
+        roughness_override: d.roughness_override.to_f32(),
+        opacity: (d.albedo_tint[3].to_f64() * life_fade).to_f32(),
+        uv_offset_x: ox.to_f32(), uv_offset_y: oy.to_f32(),
+        uv_scale_x: sx.to_f32(), uv_scale_y: sy.to_f32(),
+        age: d.age.to_f32(), lifetime: d.lifetime.to_f32(),
+        sort_priority: d.sort_priority,
+        flags,
+    }
+}
+
+/// Evaluate decal projection on a world-space point and unit surface normal.
+/// Clips strictly to local cube `[-0.5, 0.5]^3`, computes clamped UVs + atlas
+/// sub-UVs, and applies smooth angle-fade normal attenuation.
+pub fn evaluate_decal_at_surface(
+    decal: DecalVolume,
+    world_pos: floki_math.Vec3,
+    surface_normal: floki_math.Vec3,
+) -> Option<DecalProjection> {
+    if decal.lifetime > 0.0 && decal.age >= decal.lifetime { return .None }
+    if !world_pos.is_finite() || !surface_normal.is_finite() { return .None }
+    let clip = decal.world_to_decal.transform(floki_math.Vec4 {
+        x: world_pos.x, y: world_pos.y, z: world_pos.z, w: 1.0,
+    })
+    if !std.f64.is_finite(clip.w) || std.f64.abs(clip.w) < 1e-12 { return .None }
+    let local = floki_math.vec3(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
+    if !local.is_finite() { return .None }
+    if std.f64.abs(local.x) > 0.5 || std.f64.abs(local.y) > 0.5 || std.f64.abs(local.z) > 0.5 {
+        return .None
+    }
+
+    let sn_len = surface_normal.length()
+    if !std.f64.is_finite(sn_len) || sn_len < 1e-12 { return .None }
+    let surf_n = surface_normal.scale(1.0 / sn_len)
+    let proj_axis = safe_normalize(
+        decal.decal_to_world.transform_dir(floki_math.vec3(0.0, 0.0, 1.0)),
+        floki_math.vec3(0.0, 0.0, 1.0),
+    )
+    let cos_angle = surf_n.dot(proj_axis)
+    if cos_angle <= decal.fade_angle_cos { return .None }
+
+    let ramp_hi = std.f64.min(decal.fade_angle_cos + 0.25, 1.0)
+    let angle_weight = if ramp_hi - decal.fade_angle_cos <= 1e-9 {
+        1.0
+    } else {
+        std.f64.smoothstep(decal.fade_angle_cos, ramp_hi, cos_angle)
+    }
+
+    let u = std.f64.clamp(local.x + 0.5, 0.0, 1.0)
+    let v = std.f64.clamp(local.y + 0.5, 0.0, 1.0)
+    let col = decal.atlas_frame % decal.atlas_cols
+    let row = decal.atlas_frame / decal.atlas_cols
+    let du = 1.0 / decal.atlas_cols.to_f64()
+    let dv = 1.0 / decal.atlas_rows.to_f64()
+    let atlas_uv = floki_math.Vec2 {
+        x: col.to_f64() * du + u * du,
+        y: row.to_f64() * dv + v * dv,
+    }
+
+    let life_weight = if decal.lifetime > 0.0 {
+        let rem = std.f64.clamp(1.0 - decal.age / decal.lifetime, 0.0, 1.0)
+        std.f64.smoothstep(0.0, 0.15, rem)
+    } else {
+        1.0
+    }
+
+    .Some(DecalProjection {
+        decal_id: decal.id,
+        world_pos,
+        local_pos: local,
+        uv: floki_math.Vec2 { x: u, y: v },
+        atlas_uv,
+        angle_weight,
+        opacity: decal.albedo_tint[3].to_f64() * angle_weight * life_weight,
+        normal_blend: decal.normal_blend,
+        roughness_override: decal.roughness_override,
+        albedo_tint: decal.albedo_tint,
+        sort_priority: decal.sort_priority,
+    })
+}
+
+/// Project a `DecalVolume` onto pixel `(px, py)` of a `ReversedZDepthBuffer`
+/// by reconstructing world position and surface normal directly from Reversed-Z depth.
+pub fn project_decal_from_depth(
+    decal: DecalVolume,
+    depth_buf: ReversedZDepthBuffer,
+    px: u32,
+    py: u32,
+) -> Option<DecalProjection> {
+    let world_pos = depth_buf.reconstruct_world_pos(px, py)?
+    let surf_normal = depth_buf.reconstruct_world_normal(px, py)?
+    evaluate_decal_at_surface(decal, world_pos, surf_normal)
+}
+
+priv fn default_placeholder_decal() -> DecalVolume {
+    DecalVolume {
+        id: 0,
+        world_to_decal: floki_math.Mat4.IDENTITY,
+        decal_to_world: floki_math.Mat4.IDENTITY,
+        fade_angle_cos: 0.0,
+        normal_blend: 0.0,
+        albedo_tint: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        roughness_override: -1.0,
+        age: 0.0,
+        lifetime: 0.0,
+        sort_priority: 0,
+        atlas_cols: 1,
+        atlas_rows: 1,
+        atlas_frame: 0,
+    }
+}
+
+/// Fixed-capacity ring-buffer projected decal pool spatially partitioned by
+/// `floki_graph.CellCoord` with deterministic FIFO eviction and lifetime aging.
+pub struct DecalPool {
+    pub capacity: u64
+    pub cell_size_mm: i64
+    priv occupied: Vec<bool>
+    priv decals: Vec<DecalVolume>
+    priv slot_cells: Vec<floki_graph.CellCoord>
+    priv write_cursor: u64
+    priv active_count: u64
+    priv evicted_count: u64
+    priv cell_buckets: Map<floki_graph.CellCoord, Vec<u64>>
+}
+
+pub fn DecalPool.new(capacity: u64, cell_size_mm: i64) -> DecalPool fails { floki_core.FlokiError } {
+    if capacity == 0 {
+        fail .Invalid { field: "decal_pool.capacity" }
+    }
+    if cell_size_mm <= 0 {
+        fail .Invalid { field: "decal_pool.cell_size_mm" }
+    }
+    let occupied = Vec.filled<bool>(capacity, false)
+    let decals = Vec.with_capacity<DecalVolume>(capacity)
+    let slot_cells = Vec.filled<floki_graph.CellCoord>(capacity, floki_graph.cell_coord(0, 0, 0))
+    for _ in 0u64..capacity {
+        decals.push(default_placeholder_decal())
+    }
+    DecalPool {
+        capacity,
+        cell_size_mm,
+        occupied,
+        decals,
+        slot_cells,
+        write_cursor: 0,
+        active_count: 0,
+        evicted_count: 0,
+        cell_buckets: Map.new<floki_graph.CellCoord, Vec<u64>>(),
+    }
+}
+
+pub fn DecalPool.len(pool: DecalPool) -> u64 { pool.active_count }
+pub fn DecalPool.is_empty(pool: DecalPool) -> bool { pool.active_count == 0 }
+pub fn DecalPool.evicted_count(pool: DecalPool) -> u64 { pool.evicted_count }
+
+priv fn pool_bucket_add(mut pool: DecalPool, cell: floki_graph.CellCoord, slot_idx: u64) {
+    let bucket = pool.cell_buckets.remove(cell) ?? []
+    bucket.push(slot_idx)
+    pool.cell_buckets.insert(cell, move bucket)
+}
+
+priv fn pool_bucket_remove(mut pool: DecalPool, cell: floki_graph.CellCoord, slot_idx: u64) {
+    let .Some(bucket) = pool.cell_buckets.remove(cell) else { return }
+    let kept = Vec.with_capacity<u64>(bucket.len())
+    for s in bucket {
+        if s != slot_idx { kept.push(s) }
+    }
+    if !kept.is_empty() {
+        pool.cell_buckets.insert(cell, move kept)
+    }
+}
+
+/// Insert a validated `DecalVolume` into the ring buffer, evicting the oldest
+/// resident slot if at capacity and returning `.Some(evicted_id)` on eviction.
+pub fn DecalPool.push(mut pool: DecalPool, decal: DecalVolume) -> Option<u64> fails { floki_core.FlokiError } {
+    decal.validate()?
+    let cell = decal.cell_coord(pool.cell_size_mm)?
+    let slot_idx = pool.write_cursor
+    pool.write_cursor = (pool.write_cursor + 1) % pool.capacity
+
+    let evicted_id: Option<u64> = .None
+    if pool.occupied[slot_idx] {
+        let old_cell = pool.slot_cells[slot_idx]
+        let old_id = pool.decals[slot_idx].id
+        pool_bucket_remove(mut pool, old_cell, slot_idx)
+        evicted_id = .Some(old_id)
+        pool.evicted_count += 1
+        pool.active_count -= 1
+    }
+
+    pool.occupied[slot_idx] = true
+    pool.decals[slot_idx] = decal.clone()
+    pool.slot_cells[slot_idx] = cell
+    pool_bucket_add(mut pool, cell, slot_idx)
+    pool.active_count += 1
+    evicted_id
+}
+
+/// Advance decal lifetimes by `dt` seconds and expire any decals with
+/// `lifetime > 0 && age >= lifetime`, returning the count removed.
+pub fn DecalPool.step(mut pool: DecalPool, dt: f64) -> u64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt) || dt < 0.0 {
+        fail .Invalid { field: "decal_pool.dt" }
+    }
+    let expired: u64 = 0
+    for i in 0u64..pool.capacity {
+        if !pool.occupied[i] { continue }
+        let next_age = pool.decals[i].age + dt
+        if pool.decals[i].lifetime > 0.0 && next_age >= pool.decals[i].lifetime {
+            let cell = pool.slot_cells[i]
+            pool_bucket_remove(mut pool, cell, i)
+            pool.occupied[i] = false
+            pool.active_count -= 1
+            expired += 1
+        } else {
+            pool.decals[i].age = next_age
+        }
+    }
+    expired
+}
+
+priv fn cmp_decal_order(a: DecalVolume, b: DecalVolume) -> Ordering {
+    if a.sort_priority < b.sort_priority { return .Less }
+    if a.sort_priority > b.sort_priority { return .Greater }
+    if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+}
+
+/// Query all active decals residing in `cell`, sorted by `(sort_priority, id)`.
+pub fn DecalPool.query_cell(pool: DecalPool, cell: floki_graph.CellCoord) -> Vec<DecalVolume> {
+    let out = Vec.new<DecalVolume>()
+    let .Some(indices) = pool.cell_buckets.get_view(cell) else { return out }
+    for idx in indices {
+        if pool.occupied[idx] {
+            out.push(pool.decals[idx].clone())
+        }
+    }
+    out.sort_by { a, b => cmp_decal_order(a, b) }
+    out
+}
+
+/// Query all active decals within Chebyshev `radius_cells` around `center_cell`,
+/// sorted deterministically by `(sort_priority, id)`.
+pub fn DecalPool.query_radius(
+    pool: DecalPool,
+    center_cell: floki_graph.CellCoord,
+    radius_cells: u64,
+) -> Vec<DecalVolume> {
+    let out = Vec.new<DecalVolume>()
+    for cell in pool.cell_buckets.keys_view() {
+        if center_cell.chebyshev_distance(cell) <= radius_cells {
+            if pool.cell_buckets.get_view(cell) is .Some(indices) {
+                for idx in indices {
+                    if pool.occupied[idx] {
+                        out.push(pool.decals[idx].clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_decal_order(a, b) }
+    out
+}
+
+/// Export all active decals sorted by `(sort_priority, id)` into GPU ABI records.
+pub fn DecalPool.export_gpu_decals(pool: DecalPool) -> Vec<VfxDecalGpu> {
+    let all = Vec.with_capacity<DecalVolume>(pool.active_count)
+    for i in 0u64..pool.capacity {
+        if pool.occupied[i] {
+            all.push(pool.decals[i].clone())
+        }
+    }
+    all.sort_by { a, b => cmp_decal_order(a, b) }
+    let out = Vec.with_capacity<VfxDecalGpu>(all.len())
+    for d in all {
+        out.push(d.to_gpu())
+    }
+    out
+}
