@@ -20,6 +20,8 @@ Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a 
 
 [Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. Run `blood --frozen test pkg/render/spindrift_sun_tests.blood` for the flat interface, moving caustic and energy controls.
 
+[Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal.
+
 ## Reuse a physical finish
 
 The [standard catalog](finish_catalog.blood) provides brass, enamel, oak, basalt and iron. Choose a surface response independently of the object receiving it. Grain, bevel and soil distances use metres. Each [layered face](../gpu/README.md#layered-finishes-on-the-film-camera) looks up one catalog entry. Its linear vertex colour tints the material. Use white to keep the catalog colour.
