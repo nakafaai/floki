@@ -4,6 +4,14 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records. The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Play recorded desktop audio
+
+The [Windows audio host](desktop/audio.blood) shares the desktop platform boundary. It accepts explicit [local playback](../desktop/README.md#enable-local-sound) only. The [typed calls](desktop/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
+
+The [queue](desktop/audio_queue.blood) holds at most 9,600 stereo pairs. Each pump submits up to 4,800 pairs, limited by [current padding](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding). On an empty endpoint buffer, the packet starts with 1,600 zero pairs. The application writes into the buffer returned by [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) and calls [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer) on the same thread. A refused mapping releases zero frames. Consume queued data only after a successful release.
+
+Run `blood --frozen test pkg/gpu/desktop/audio_tests.blood` for [CPU checks](desktop/audio_tests.blood) of opt-in, format, status codes, padding, ring wrap and packet ownership. These checks use private memory. A live endpoint needs separate verification.
+
 ## Present a desktop frame
 
 For private image inspection, [the offscreen player](../desktop/README.md#inspect-the-renderer-without-a-window) uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
