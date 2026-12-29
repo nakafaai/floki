@@ -38,7 +38,7 @@ The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existi
 
 ### Apple host calls
 
-The [Apple diagnostic](apple-probe.md) and [Metal queries](metal-query.md) use typed Objective-C messages, Core Foundation ownership, dispatch groups and VideoToolbox callbacks. The [manifest](../pkg/gpu/package.blood) names each selector, class and external symbol. The official `objc` package offers general object lifetimes, blocks and main-queue helpers. These services need typed Metal sends, selectors checked against the selected device, aggregate returns and C callbacks. Command completion uses a retained command and a dispatch group. The implementation uses no Objective-C blocks or runtime class registration.
+The [Apple diagnostic](apple-probe.md), [Metal queries](metal-query.md) and [Apple renderer](../pkg/gpu/apple_render.blood) use typed Objective-C messages (including `MTLDevice.name` and `NSString.UTF8String` for bounded 255-byte adapter-name copies), Core Foundation ownership, dispatch groups and VideoToolbox callbacks. The [manifest](../pkg/gpu/package.blood) names each selector, class and external symbol. The official `objc` package offers general object lifetimes, blocks and main-queue helpers. These services need typed Metal sends, selectors checked against the selected device, aggregate returns and C callbacks. Command completion uses a retained command and a dispatch group. The implementation uses no Objective-C blocks or runtime class registration.
 
 Check the emitted arm64 signatures, SDK linkage and real device behavior separately. An offline source receipt does not authorize removal of the existing renderer.
 
