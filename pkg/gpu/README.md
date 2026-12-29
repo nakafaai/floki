@@ -70,6 +70,8 @@ Run `blood --frozen test pkg/gpu/dx_frame_shader_tests.blood --engine native` on
 
 Open the opt-in [Blood renderer](dx_frame.blood) in a supervised process. Leave the existing driver in place for native v1 callers. The [device](dx_frame_device.blood) uses one explicit hardware adapter index, feature level 12.0 and a nonzero dedicated-memory limit. Supply the expected LUID when the adapter must match a prior observation.
 
+The [Windows frame guide](../cli/README.md#review-a-windows-v1-frame-plan) covers separate reference and candidate executables, offline input review and exact RGBA8 comparison.
+
 1. Provide `std.Unsafe`, `DxProbeWindows`, `DxComCalls`, `DxQueryCalls`, `DxEncodeCalls`, `DxComputeCalls`, `DxFrameCompiler` and `DxFrameCalls`. Call `compile_dx_frame()?` once. The result owns the reflected programs.
 2. Set `DxFrameOptions.device` to a `DxQueryRequest` with explicit hardware consent, index, buffer budget and a wait timeout from 1 to 60000 ms. Call `DxFrameRenderer.open(options, extent, shaders)?`. The [plan](dx_frame_memory.blood) reserves one upload for `max_instances` (default 32768) and three distinct targets of 32, 16 and 4 bytes per pixel. Each buffer is charged in 64 KiB units. The live DXGI limit also keeps 128 MiB free. Each image axis admits 1 through 8192.
 3. Prepare the [shared draw](frame_v1_geometry.blood) with `floki_gpu.frame_v1.RenderFrame.prepare(packet, instances, scene, surfaces, lights)?`. Use `.None` with empty sidecars, or `.Some(scene)` with one surface per instance and up to eight lights. An empty light slice uses the scene lamp. Call `renderer.submit(draw)?` to wait for the prior producer and queue the three [passes](dx_frame_commands.blood). Call `renderer.finish()?` for an explicit wait.

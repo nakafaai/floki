@@ -277,11 +277,41 @@ The four [Helio previews](../../docs/helio.md) and the [dark](../../docs/assets/
 
 ## Review a Windows v1 frame plan
 
-The [reference entry](dx_frame_reference.blood) calls the existing D3D12 driver in its own executable. From a checked tree on Windows x64, build it with `blood --frozen --read-only-store build floki_cli.dx_frame_reference.main --dev -o frame-reference.exe`. Run `./frame-reference.exe plan NEW_DIR default` from the repository root. Choose a new directory outside the checkout. The command writes the [native input words](dx_frame_inputs.blood) and `plan.json`, then prints the SHA-256 of the plan. It opens no device.
+The [reference executable](dx_frame_reference.blood) calls the existing D3D12 driver. The [candidate](dx_frame_candidate.blood) submits the same v1 records to the [Blood renderer](../gpu/README.md#render-a-v1-scene-on-windows). Neither command changes the default driver. The workspace still links native sources.
 
-The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+### Prepare both plans without a device
 
-Before capture, independently review both trees, binaries, inputs, adapter and expected observations against the [source boundary](../../docs/source-boundary.md). Only with a device reservation, use `./frame-reference.exe capture NEW_DIR PLAN_SHA256 --enable-hardware default`. The reference selects the supported NVIDIA adapter with the most dedicated memory. Preserve the plan, process output, every raw RGBA8 file and the final `capture.json`, including all failed or partial runs. This diagnostic covers part of the D3D12 contract.
+Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Build the reference from the reviewed reference revision and the candidate from its own reviewed revision. Run each command from its corresponding repository root. Set `OUT` to an existing directory outside both trees and `INDEX` to the intended DXGI ordinal. Use a new directory for every plan and capture.
+
+```sh
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.dx_frame_reference.main --dev -o "$OUT/frame-reference.exe"
+"$OUT/frame-reference.exe" plan "$OUT/ref-plan" default
+```
+
+```sh
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
+"$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX"
+```
+
+Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the generated HLSL, compiler flags and three reflected DXBC programs. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+
+### Review before capture
+
+1. Have an independent reviewer pin each commit, full source listing, compiler and SDK identities, build log and executable SHA-256. Verify the unchanged native sources and the reference entry’s call path. Keep each [adapter comparison plan](#compare-adapter-evidence) with its source listing.
+2. Require byte-identical `inputs.json` files. Inspect both frame plans, the candidate shader bytes and the expected control flow. Each gate must reject a read before submission and a nine-byte read after each draw without a write. Expect eight submissions, eight tight RGBA8 reads with untouched tails, stable replays and a final candidate fence of 16. Agree on these observations and transport each approved plan digest separately.
+3. Independently confirm the same physical adapter, LUID, driver and runtime. The reference chooses the supported NVIDIA adapter with the most dedicated memory. Its API exposes only a name and a memory size. Resolve any ambiguity before accepting a device match.
+
+Only with a device reservation, use separate supervised processes in this order. The first digest printed by each capture must match its approved plan before the driver opens. Preserve process output, exit codes, diagnostics and the complete directories, including failed attempts. Stop on any failure. A successful close publishes `capture.json` last and prints its SHA-256. Independently freeze the reference capture before running the candidate.
+
+```sh
+"$OUT/frame-reference.exe" capture "$OUT/ref" "$REF_PLAN" --enable-hardware default
+"$OUT/floki.exe" dx-frame capture "$OUT/new" "$NEW_PLAN" --enable-hardware "$INDEX"
+"$OUT/floki.exe" dx-frame compare "$OUT/ref" "$REF_CAPTURE" "$OUT/new" "$NEW_CAPTURE"
+```
+
+The [CPU comparison](dx_frame_compare.blood) takes the independently recorded capture digests. It verifies the plan chain, expected inputs, adapter descriptions, program hashes, file order, sizes and completed serials. It reports every image difference, including alpha and replay failures, then exits nonzero on any mismatch. Keep every raw image and report. Never replace a failed pair with a retry. The hashes cannot prove who ran a command or which device ran it. This diagnostic covers part of the [D3D12 contract](../../docs/source-boundary.md). Video, full device parity, performance and release decisions remain separate.
 
 ## Compare adapter evidence
 
