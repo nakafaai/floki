@@ -49,6 +49,17 @@ Use [picking, rasterization or buffer packing](../pkg/render/README.md#scene-v2-
 
 The [desktop viewport](../pkg/render/tide_view.blood) adds [closed harbor structures](../pkg/render/tide_harbor.blood) beyond the traversable envelope. Distant wharves and mechanisms remain visible using [admitted page templates](../pkg/graph/game_distance.blood). The normal snapshots still govern nearby poses, including the rotating bridge and the falling lintel. An unavailable distant page contributes neither a replacement hull nor scenery.
 
+The [surface underfoot](../pkg/graph/game_support.blood) comes from the same floor or locked leaf that supports movement. The [mill planks](../pkg/render/tide_planking.blood) span the pier template. Their top faces meet the existing collision plane at ground level. Use `frame.support` to identify a contact. Heights and horizontal distances are in metres.
+
+| Stable name | Surface | X range | Z range |
+| --- | --- | --- | --- |
+| `pier/0` | Stone | -6 to 6 | 0 to below 20 |
+| `pier/1` | Timber | -6 to 6 | 20 to below 44 |
+| `leaf` | Steel, locked only | -1.5 to 1.5 | 44 to below 60 |
+| `pier/3` | Stone | -6 to 6 | 60 to below 84 |
+
+These are support bounds. Walls and machinery restrict movement within them. Each ID uses the entity namespace `floki.tide-tower.v1`. The two sides of the channel share no hidden walking surface.
+
 The [mill windows, watch house and breakwaters](../pkg/render/tide_masonry.blood) use solid pieces. Light can pass through the mill openings. The roof pitches meet above the lookout and the outer blocks stand on submerged foundations. The placement check projects both axes of a tilted piece before deciding whether it clears the playing area.
 
 The [equipment templates](../pkg/render/tide_equipment.blood) place a brass wheel on a timber cradle beside the yard. The hub, 24 rim sections, eight spokes and cradle leave together when the player takes the rotor. The mobile yard keeper carries its treads, guards and sensor inside its original obstacle. The assemblies share the same poses for drawing, shadow rays and reflections. Only the original simulation entities enter the save.

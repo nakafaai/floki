@@ -128,6 +128,8 @@ The [Tide Tower viewport](tide_view.blood) converts a [running world](../../docs
 
 The [desktop equipment](tide_equipment.blood) follows its parent entity in the viewport. The [geometry tests](tide_equipment_tests.blood) check wheel clearance, pickup, the keeper's working envelope and removal of an unavailable mill page. Each instance carries an XYZW unit quaternion, a conservative squared radius for ray rejection and an upper height for sunlight tests.
 
+The [desktop assembly](tide_mounts.blood) uses [manufactured parts](tide_stock.blood) on rigid mounts. The [mill deck](tide_planking.blood) reads the original floor template and lays 360 closed planks over a dark backing with staggered butt joints. Its [support tests](tide_planking_tests.blood) compare top faces and coverage with the gameplay surface and remove the draw when the page is unavailable.
+
 ## Compare inline ray measurements
 
 Create a [scene query plan](scene_v2_query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene_v2_query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.
