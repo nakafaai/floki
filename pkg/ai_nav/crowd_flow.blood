@@ -1,0 +1,926 @@
+/// DetourCrowd RVO2/ORCA multi-agent collision avoidance and 100k-unit RTS Flow Fields:
+/// 1. `OrcaCrowd`: O(N) spatial-hash neighbor queries, exact van den Berg et al. ORCA
+///    half-plane construction (`OrcaLine`) for moving agents (0.5 reciprocal split,
+///    `time_horizon`) and static wall segments (`time_horizon_obst`), plus complete 2D
+///    Linear Programming solver (`linear_program1`, `linear_program2`, `linear_program3`).
+/// 2. `FlowField`: `u8` terrain cost grid (`255` = blocked), binary-heap Dijkstra /
+///    Brushfire `u32` integration field supporting single and multi-tile goals,
+///    8-neighbor gradient `Vec2` vector field with diagonal corner-cut prevention,
+///    wall-safe unit steering, and deterministic BLAKE3 swarm state hashing.
+namespace floki_ai_nav
+
+// ---------------------------------------------------------------------------
+// 2D Vector Helpers
+// ---------------------------------------------------------------------------
+
+pub fn v2(x: f64, y: f64) -> floki_math.Vec2 { floki_math.Vec2 { x, y } }
+
+priv fn v2_add(a: floki_math.Vec2, b: floki_math.Vec2) -> floki_math.Vec2 {
+    floki_math.Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+priv fn v2_sub(a: floki_math.Vec2, b: floki_math.Vec2) -> floki_math.Vec2 {
+    floki_math.Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+priv fn v2_scale(a: floki_math.Vec2, s: f64) -> floki_math.Vec2 {
+    floki_math.Vec2 { x: a.x * s, y: a.y * s }
+}
+
+priv fn v2_det(a: floki_math.Vec2, b: floki_math.Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn v2_len_sq(a: floki_math.Vec2) -> f64 {
+    a.x * a.x + a.y * a.y
+}
+
+priv fn v2_len(a: floki_math.Vec2) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y)
+}
+
+priv fn v2_unit(a: floki_math.Vec2) -> floki_math.Vec2 {
+    let l = v2_len(a)
+    if l > 1e-12 { v2_scale(a, 1.0 / l) } else { v2(0.0, 0.0) }
+}
+
+priv fn v2_is_finite(a: floki_math.Vec2) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y)
+}
+
+// ---------------------------------------------------------------------------
+// Part 1: RVO2 / ORCA Reciprocal Velocity Obstacles & 2D Linear Program
+// ---------------------------------------------------------------------------
+
+/// Directed half-plane constraint `{ v | det(dir, v - point) >= 0 }` (`|dir| == 1`).
+@derive(Copy, Eq, std.Json)
+pub struct OrcaLine {
+    pub point: floki_math.Vec2
+    pub dir: floki_math.Vec2
+}
+
+/// Static 2D obstacle wall segment from `a` to `b`.
+@derive(Copy, Eq, std.Json)
+pub struct OrcaObstacle {
+    pub a: floki_math.Vec2
+    pub b: floki_math.Vec2
+}
+
+/// Moving crowd agent governed by ORCA reciprocal collision avoidance.
+@derive(Eq, std.Json)
+pub struct OrcaAgent {
+    pub id: u64
+    pub position: floki_math.Vec2
+    pub velocity: floki_math.Vec2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
+    pub pref_velocity: floki_math.Vec2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
+    pub radius: f64 = 0.5
+    pub max_speed: f64 = 2.0
+    pub neighbor_dist: f64 = 6.0
+    pub max_neighbors: u64 = 16
+    pub time_horizon: f64 = 4.0
+    pub time_horizon_obst: f64 = 2.0
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct SpatialCell2 {
+    priv cx: i64
+    priv cy: i64
+}
+
+@derive(Copy, Eq)
+priv struct NeighborCandidate {
+    priv dist_sq: f64
+    priv idx: u64
+}
+
+priv fn cmp_neighbor(a: NeighborCandidate, b: NeighborCandidate) -> Ordering {
+    if a.dist_sq < b.dist_sq { return .Less }
+    if a.dist_sq > b.dist_sq { return .Greater }
+    a.idx.cmp(b.idx)
+}
+
+/// 1D linear program along `lines[line_no]` intersected with disk `|v| <= radius`
+/// and all prior half-planes `lines[0..line_no]`.
+pub fn linear_program1(
+    lines: [OrcaLine],
+    line_no: u64,
+    radius: f64,
+    opt_vel: floki_math.Vec2,
+    direction_opt: bool,
+) -> Option<floki_math.Vec2> {
+    let line = lines[line_no]
+    let dot_prod = line.point.dot(line.dir)
+    let discriminant = dot_prod * dot_prod + radius * radius - v2_len_sq(line.point)
+    if discriminant < 0.0 { return .None }
+
+    let sqrt_disc = std.f64.sqrt(discriminant)
+    let t_left = -dot_prod - sqrt_disc
+    let t_right = -dot_prod + sqrt_disc
+
+    for i in 0u64..line_no {
+        let denom = v2_det(line.dir, lines[i].dir)
+        let numer = v2_det(lines[i].dir, v2_sub(line.point, lines[i].point))
+
+        if std.f64.abs(denom) <= 1e-12 {
+            if numer < -1e-12 { return .None }
+            continue
+        }
+        let t = numer / denom
+        if denom >= 0.0 {
+            if t < t_right { t_right = t }
+        } else {
+            if t > t_left { t_left = t }
+        }
+        if t_left > t_right + 1e-12 { return .None }
+    }
+
+    let t = if direction_opt {
+        if opt_vel.dot(line.dir) > 0.0 { t_right } else { t_left }
+    } else {
+        std.f64.clamp(line.dir.dot(v2_sub(opt_vel, line.point)), t_left, t_right)
+    }
+    .Some(v2_add(line.point, v2_scale(line.dir, t)))
+}
+
+/// Incremental 2D linear program over `lines` within `|v| <= radius`.
+/// Returns `(first_failed_line_index, best_velocity)`; when all lines are satisfied,
+/// `first_failed_line_index == lines.len()`.
+pub fn linear_program2(
+    lines: [OrcaLine],
+    radius: f64,
+    opt_vel: floki_math.Vec2,
+    direction_opt: bool,
+) -> (u64, floki_math.Vec2) {
+    let result = if direction_opt {
+        v2_scale(opt_vel, radius)
+    } else if v2_len_sq(opt_vel) > radius * radius {
+        v2_scale(v2_unit(opt_vel), radius)
+    } else {
+        opt_vel
+    }
+
+    for i in 0u64..lines.len() {
+        if v2_det(lines[i].dir, v2_sub(lines[i].point, result)) > 1e-12 {
+            let temp = result
+            match linear_program1(lines, i, radius, opt_vel, direction_opt) {
+                .Some(v) => result = v,
+                .None => return (i, temp),
+            }
+        }
+    }
+    (lines.len(), result)
+}
+
+/// Infeasible-set 2D LP fallback (van den Berg et al. `linearProgram3`): minimizes the
+/// maximum signed penetration across agent constraints while keeping the first
+/// `num_obst_lines` static obstacle half-planes hard.
+pub fn linear_program3(
+    lines: [OrcaLine],
+    num_obst_lines: u64,
+    begin_line: u64,
+    radius: f64,
+    initial_result: floki_math.Vec2,
+) -> floki_math.Vec2 {
+    let result = initial_result
+    let distance = 0.0
+
+    for i in begin_line..lines.len() {
+        let viol = v2_det(lines[i].dir, v2_sub(lines[i].point, result))
+        if viol > distance {
+            let proj_lines: Vec<OrcaLine> = []
+            for k in 0u64..num_obst_lines {
+                proj_lines.push(lines[k])
+            }
+            for j in num_obst_lines..i {
+                let determinant = v2_det(lines[i].dir, lines[j].dir)
+                let pt = if std.f64.abs(determinant) <= 1e-12 {
+                    if lines[i].dir.dot(lines[j].dir) > 0.0 {
+                        continue
+                    }
+                    v2_scale(v2_add(lines[i].point, lines[j].point), 0.5)
+                } else {
+                    let s = v2_det(lines[j].dir, v2_sub(lines[i].point, lines[j].point)) / determinant
+                    v2_add(lines[i].point, v2_scale(lines[i].dir, s))
+                }
+                let diff_dir = v2_sub(lines[j].dir, lines[i].dir)
+                let dlen = v2_len(diff_dir)
+                if dlen <= 1e-12 { continue }
+                proj_lines.push(OrcaLine { point: pt, dir: v2_scale(diff_dir, 1.0 / dlen) })
+            }
+
+            let temp = result
+            let opt_dir = v2(-lines[i].dir.y, lines[i].dir.x)
+            let (fail_idx, candidate) = linear_program2(proj_lines.view_of(), radius, opt_dir, true)
+            if fail_idx >= proj_lines.len() {
+                result = candidate
+            } else {
+                result = temp
+            }
+            distance = v2_det(lines[i].dir, v2_sub(lines[i].point, result))
+        }
+    }
+    result
+}
+
+/// Construct the exact ORCA half-plane constraint for a moving neighbor `other` with
+/// 0.5 reciprocal responsibility split.
+pub fn build_agent_orca_line(agent: OrcaAgent, other: OrcaAgent, dt: f64) -> OrcaLine {
+    let rel_pos = v2_sub(other.position, agent.position)
+    let rel_vel = v2_sub(agent.velocity, other.velocity)
+    let dist_sq = v2_len_sq(rel_pos)
+    let combined_r = agent.radius + other.radius
+    let combined_r_sq = combined_r * combined_r
+
+    if dist_sq > combined_r_sq {
+        let inv_tau = 1.0 / agent.time_horizon
+        let w = v2_sub(rel_vel, v2_scale(rel_pos, inv_tau))
+        let w_len_sq = v2_len_sq(w)
+        let dot_prod = w.dot(rel_pos)
+
+        if dot_prod < 0.0 && dot_prod * dot_prod > combined_r_sq * w_len_sq {
+            let w_len = std.f64.sqrt(w_len_sq)
+            let unit_w = if w_len > 1e-12 {
+                v2_scale(w, 1.0 / w_len)
+            } else {
+                v2_scale(v2_unit(rel_pos), -1.0)
+            }
+            let dir = v2(unit_w.y, -unit_w.x)
+            let u = v2_scale(unit_w, combined_r * inv_tau - w_len)
+            return OrcaLine { point: v2_add(agent.velocity, v2_scale(u, 0.5)), dir }
+        }
+
+        let leg = std.f64.sqrt(std.f64.max(0.0, dist_sq - combined_r_sq))
+        let dir = if v2_det(rel_pos, w) > 0.0 {
+            v2(
+                (rel_pos.x * leg - rel_pos.y * combined_r) / dist_sq,
+                (rel_pos.x * combined_r + rel_pos.y * leg) / dist_sq,
+            )
+        } else {
+            v2(
+                -(rel_pos.x * leg + rel_pos.y * combined_r) / dist_sq,
+                -(-rel_pos.x * combined_r + rel_pos.y * leg) / dist_sq,
+            )
+        }
+        let dot_prod2 = rel_vel.dot(dir)
+        let u = v2_sub(v2_scale(dir, dot_prod2), rel_vel)
+        OrcaLine { point: v2_add(agent.velocity, v2_scale(u, 0.5)), dir }
+    } else {
+        // Collision recovery: separate cleanly over one timestep `dt`.
+        let inv_dt = 1.0 / dt
+        let w = v2_sub(rel_vel, v2_scale(rel_pos, inv_dt))
+        let w_len = v2_len(w)
+        let unit_w = if w_len > 1e-12 {
+            v2_scale(w, 1.0 / w_len)
+        } else if dist_sq > 1e-18 {
+            v2_scale(v2_unit(rel_pos), -1.0)
+        } else {
+            // Identical position tie-breaker by agent ID.
+            if agent.id < other.id { v2(-1.0, 0.0) } else { v2(1.0, 0.0) }
+        }
+        let dir = v2(unit_w.y, -unit_w.x)
+        let u = v2_scale(unit_w, combined_r * inv_dt - w_len)
+        OrcaLine { point: v2_add(agent.velocity, v2_scale(u, 0.5)), dir }
+    }
+}
+
+priv fn closest_point_on_segment_2d(p: floki_math.Vec2, a: floki_math.Vec2, b: floki_math.Vec2) -> floki_math.Vec2 {
+    let ab = v2_sub(b, a)
+    let len2 = v2_len_sq(ab)
+    if len2 <= 1e-18 { return a }
+    let t = std.f64.clamp(v2_sub(p, a).dot(ab) / len2, 0.0, 1.0)
+    v2_add(a, v2_scale(ab, t))
+}
+
+/// Construct an exact ORCA static-obstacle half-plane for wall segment `obst`
+/// within `agent.time_horizon_obst` (handles both sides of thin walls cleanly).
+pub fn build_obstacle_orca_line(
+    agent: OrcaAgent, obst: OrcaObstacle, dt: f64,
+) -> Option<OrcaLine> {
+    let r = agent.radius
+    let r_sq = r * r
+    let inv_tau = 1.0 / agent.time_horizon_obst
+    let max_range = agent.max_speed * agent.time_horizon_obst + r + 0.5
+
+    let cp = closest_point_on_segment_2d(agent.position, obst.a, obst.b)
+    let away = v2_sub(agent.position, cp)
+    let dist_sq = v2_len_sq(away)
+    if dist_sq > max_range * max_range { return .None }
+
+    // Case 1: Touching or penetrating wall segment -> push directly out along normal.
+    if dist_sq <= r_sq + 1e-9 {
+        let dist = std.f64.sqrt(dist_sq)
+        let normal = if dist > 1e-12 {
+            v2_scale(away, 1.0 / dist)
+        } else {
+            let e = v2_unit(v2_sub(obst.b, obst.a))
+            v2(-e.y, e.x)
+        }
+        let pen = std.f64.max(0.0, r - dist)
+        let dir = v2(normal.y, -normal.x)
+        let point = v2_scale(normal, pen / dt)
+        return .Some(OrcaLine { point, dir })
+    }
+
+    // Case 2: Non-colliding segment -> orient endpoints so p1 is RIGHT and p2 is LEFT from agent.
+    let p1 = v2_sub(obst.a, agent.position)
+    let p2 = v2_sub(obst.b, agent.position)
+    if v2_det(p1, p2) < 0.0 {
+        let tmp = p1
+        p1 = p2
+        p2 = tmp
+    }
+    let d1_sq = v2_len_sq(p1)
+    let d2_sq = v2_len_sq(p2)
+    let seg_vec = v2_sub(p2, p1)
+    let seg_len_sq = v2_len_sq(seg_vec)
+
+    let right_cutoff = v2_scale(p1, inv_tau)
+    let left_cutoff = v2_scale(p2, inv_tau)
+    let cutoff_vec = v2_sub(left_cutoff, right_cutoff)
+    let cutoff_len_sq = v2_len_sq(cutoff_vec)
+
+    // Degenerate or end-on collinear segment: treat nearest endpoint disk as static obstacle.
+    if seg_len_sq <= 1e-18 || std.f64.abs(v2_det(p1, p2)) <= 1e-9 {
+        let near = if d1_sq <= d2_sq { p1 } else { p2 }
+        let n_dist_sq = v2_len_sq(near)
+        let w = v2_sub(agent.velocity, v2_scale(near, inv_tau))
+        let w_len = v2_len(w)
+        let unit_w = if w_len > 1e-12 { v2_scale(w, 1.0 / w_len) } else { v2_scale(v2_unit(near), -1.0) }
+        let dot_p = w.dot(near)
+        if dot_p < 0.0 && dot_p * dot_p > r_sq * w_len * w_len {
+            let dir = v2(unit_w.y, -unit_w.x)
+            let point = v2_scale(unit_w, r * inv_tau - w_len)
+            return .Some(OrcaLine { point: v2_add(agent.velocity, point), dir })
+        }
+        let leg = std.f64.sqrt(std.f64.max(0.0, n_dist_sq - r_sq))
+        let dir = if v2_det(near, w) > 0.0 {
+            v2((near.x * leg - near.y * r) / n_dist_sq, (near.x * r + near.y * leg) / n_dist_sq)
+        } else {
+            v2(-(near.x * leg + near.y * r) / n_dist_sq, -(-near.x * r + near.y * leg) / n_dist_sq)
+        }
+        return .Some(OrcaLine { point: v2(0.0, 0.0), dir })
+    }
+
+    let leg1 = std.f64.sqrt(std.f64.max(0.0, d1_sq - r_sq))
+    let right_leg = v2(
+        (p1.x * leg1 + p1.y * r) / d1_sq,
+        (-p1.x * r + p1.y * leg1) / d1_sq,
+    )
+    let leg2 = std.f64.sqrt(std.f64.max(0.0, d2_sq - r_sq))
+    let left_leg = v2(
+        (p2.x * leg2 - p2.y * r) / d2_sq,
+        (p2.x * r + p2.y * leg2) / d2_sq,
+    )
+
+    let v_ref = agent.velocity
+    let t = if cutoff_len_sq > 1e-18 {
+        v2_sub(v_ref, right_cutoff).dot(cutoff_vec) / cutoff_len_sq
+    } else {
+        0.5
+    }
+    let t_right = v2_sub(v_ref, right_cutoff).dot(right_leg)
+    let t_left = v2_sub(v_ref, left_cutoff).dot(left_leg)
+
+    if t < 0.0 && t_right < 0.0 {
+        let diff = v2_sub(v_ref, right_cutoff)
+        let n = if v2_len_sq(diff) > 1e-18 { v2_unit(diff) } else { v2_scale(v2_unit(p1), -1.0) }
+        return .Some(OrcaLine {
+            point: v2_add(right_cutoff, v2_scale(n, r * inv_tau)),
+            dir: v2(n.y, -n.x),
+        })
+    }
+    if t > 1.0 && t_left < 0.0 {
+        let diff = v2_sub(v_ref, left_cutoff)
+        let n = if v2_len_sq(diff) > 1e-18 { v2_unit(diff) } else { v2_scale(v2_unit(p2), -1.0) }
+        return .Some(OrcaLine {
+            point: v2_add(left_cutoff, v2_scale(n, r * inv_tau)),
+            dir: v2(n.y, -n.x),
+        })
+    }
+
+    let dist_sq_cutoff = if t < 0.0 || t > 1.0 {
+        1e30
+    } else {
+        v2_len_sq(v2_sub(v_ref, v2_add(right_cutoff, v2_scale(cutoff_vec, t))))
+    }
+    let dist_sq_left = if t_left < 0.0 {
+        1e30
+    } else {
+        v2_len_sq(v2_sub(v_ref, v2_add(left_cutoff, v2_scale(left_leg, t_left))))
+    }
+    let dist_sq_right = if t_right < 0.0 {
+        1e30
+    } else {
+        v2_len_sq(v2_sub(v_ref, v2_add(right_cutoff, v2_scale(right_leg, t_right))))
+    }
+
+    if dist_sq_cutoff <= dist_sq_left && dist_sq_cutoff <= dist_sq_right {
+        // Cutoff face parallel to segment p1 -> p2 with normal pointing back toward origin.
+        let dir = v2_unit(seg_vec)
+        let n_out = v2(-dir.y, dir.x)
+        return .Some(OrcaLine {
+            point: v2_add(right_cutoff, v2_scale(n_out, r * inv_tau)),
+            dir,
+        })
+    }
+    if dist_sq_left <= dist_sq_right {
+        return .Some(OrcaLine { point: v2(0.0, 0.0), dir: left_leg })
+    }
+    .Some(OrcaLine { point: v2(0.0, 0.0), dir: v2_scale(right_leg, -1.0) })
+}
+
+/// Multi-agent RVO2 / ORCA crowd simulation with O(N) spatial-hash neighbor lookup.
+@derive(Eq, std.Json)
+pub struct OrcaCrowd {
+    pub cell_size: f64 = 4.0
+    pub agents: Vec<OrcaAgent> = []
+    pub obstacles: Vec<OrcaObstacle> = []
+}
+
+pub fn OrcaCrowd.new(cell_size: f64) -> OrcaCrowd fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cell_size) || cell_size <= 1e-3 {
+        fail .Invalid { field: "orca.cell_size" }
+    }
+    OrcaCrowd { cell_size }
+}
+
+pub fn OrcaCrowd.add_agent(mut crowd: OrcaCrowd, agent: OrcaAgent) -> u64 fails { floki_core.FlokiError } {
+    if !v2_is_finite(agent.position) || !v2_is_finite(agent.velocity) || !v2_is_finite(agent.pref_velocity) {
+        fail .Invalid { field: "orca.agent.vec" }
+    }
+    if !std.f64.is_finite(agent.radius) || agent.radius <= 0.0 ||
+        !std.f64.is_finite(agent.max_speed) || agent.max_speed < 0.0 ||
+        !std.f64.is_finite(agent.time_horizon) || agent.time_horizon <= 0.0 ||
+        !std.f64.is_finite(agent.time_horizon_obst) || agent.time_horizon_obst <= 0.0 {
+        fail .Invalid { field: "orca.agent.params" }
+    }
+    let idx = crowd.agents.len()
+    crowd.agents.push(agent.clone())
+    idx
+}
+
+pub fn OrcaCrowd.add_obstacle(mut crowd: OrcaCrowd, a: floki_math.Vec2, b: floki_math.Vec2) -> () fails { floki_core.FlokiError } {
+    if !v2_is_finite(a) || !v2_is_finite(b) || v2_len_sq(v2_sub(b, a)) <= 1e-18 {
+        fail .Invalid { field: "orca.obstacle" }
+    }
+    crowd.obstacles.push(OrcaObstacle { a, b })
+}
+
+priv fn spatial_cell_of(pos: floki_math.Vec2, cell_size: f64) -> SpatialCell2 {
+    SpatialCell2 {
+        cx: std.f64.floor(pos.x / cell_size).to_i64(),
+        cy: std.f64.floor(pos.y / cell_size).to_i64(),
+    }
+}
+
+/// Advance all agents by `dt` seconds using O(N) spatial-hash neighbor discovery,
+/// exact ORCA half-plane construction, and 2D LP1/LP2/LP3 velocity optimization.
+pub fn OrcaCrowd.step(mut crowd: OrcaCrowd, dt: f64) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 { fail .Invalid { field: "orca.dt" } }
+    let n = crowd.agents.len()
+    if n == 0 { return }
+
+    // 1. O(N) spatial hash table construction.
+    let grid = Map.new<SpatialCell2, Vec<u64>>()
+    for i in 0u64..n {
+        let cell = spatial_cell_of(crowd.agents[i].position, crowd.cell_size)
+        let bucket = grid.remove(cell) ?? []
+        bucket.push(i)
+        grid.insert(cell, move bucket)
+    }
+
+    // 2. Compute collision-free new velocity for every agent simultaneously.
+    let next_vels = Vec.filled<floki_math.Vec2>(n, v2(0.0, 0.0))
+
+    for i in 0u64..n {
+        let agent = crowd.agents[i]
+        let orca_lines: Vec<OrcaLine> = []
+
+        // Static wall obstacle constraints come first and stay hard in LP3.
+        for oi in 0u64..crowd.obstacles.len() {
+            if build_obstacle_orca_line(agent, crowd.obstacles[oi], dt) is .Some(line) {
+                orca_lines.push(line)
+            }
+        }
+        let num_obst_lines = orca_lines.len()
+
+        // Query neighboring spatial hash cells covering `agent.neighbor_dist`.
+        let r_cells = std.f64.ceil(agent.neighbor_dist / crowd.cell_size).to_i64()
+        let base_cell = spatial_cell_of(agent.position, crowd.cell_size)
+        let nd_sq = agent.neighbor_dist * agent.neighbor_dist
+        let candidates: Vec<NeighborCandidate> = []
+
+        let dy = -r_cells
+        while dy <= r_cells {
+            let dx = -r_cells
+            while dx <= r_cells {
+                let c = SpatialCell2 { cx: base_cell.cx + dx, cy: base_cell.cy + dy }
+                if grid.get_view(c) is .Some(bucket) {
+                    for j in bucket {
+                        if j == i { continue }
+                        let d2 = v2_len_sq(v2_sub(crowd.agents[j].position, agent.position))
+                        if d2 <= nd_sq {
+                            candidates.push(NeighborCandidate { dist_sq: d2, idx: j })
+                        }
+                    }
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+        candidates.sort_by { a, b => cmp_neighbor(a, b) }
+
+        let limit = std.num.min(candidates.len(), agent.max_neighbors)
+        for k in 0u64..limit {
+            let other = crowd.agents[candidates[k].idx]
+            orca_lines.push(build_agent_orca_line(agent, other, dt))
+        }
+
+        let (fail_idx, solved) = linear_program2(
+            orca_lines.view_of(), agent.max_speed, agent.pref_velocity, false,
+        )
+        let final_vel = if fail_idx < orca_lines.len() {
+            linear_program3(orca_lines.view_of(), num_obst_lines, fail_idx, agent.max_speed, solved)
+        } else {
+            solved
+        }
+        next_vels[i] = final_vel
+    }
+
+    // 3. Semi-implicit Euler integration with strict static-obstacle projection guard.
+    for i in 0u64..n {
+        crowd.agents[i].velocity = next_vels[i]
+        let pos = v2_add(crowd.agents[i].position, v2_scale(next_vels[i], dt))
+        let r = crowd.agents[i].radius
+        for oi in 0u64..crowd.obstacles.len() {
+            let cp = closest_point_on_segment_2d(pos, crowd.obstacles[oi].a, crowd.obstacles[oi].b)
+            let away = v2_sub(pos, cp)
+            let d = v2_len(away)
+            if d < r && d > 1e-12 {
+                pos = v2_add(cp, v2_scale(away, r / d))
+            }
+        }
+        crowd.agents[i].position = pos
+    }
+}
+
+/// Minimum pairwise clearance `dist(i, j) - (r_i + r_j)` across all agents in the crowd.
+pub fn OrcaCrowd.min_pair_clearance(crowd: OrcaCrowd) -> f64 {
+    let n = crowd.agents.len()
+    let best = 1e30
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            let d = v2_len(v2_sub(crowd.agents[j].position, crowd.agents[i].position))
+            let clearance = d - (crowd.agents[i].radius + crowd.agents[j].radius)
+            if clearance < best { best = clearance }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Part 2: 100k-Unit RTS Flow Fields (Cost Grid -> Dijkstra Integration -> Gradient)
+// ---------------------------------------------------------------------------
+
+pub const FLOW_COST_BLOCKED: u8 = 255
+pub const FLOW_DIST_UNREACHABLE: u32 = 4294967295
+
+@derive(Copy, Eq)
+priv struct FlowHeapNode {
+    priv dist: u32
+    priv idx: u64
+}
+
+priv struct FlowHeap {
+    priv items: Vec<FlowHeapNode> = []
+}
+
+priv fn flow_heap_less(a: FlowHeapNode, b: FlowHeapNode) -> bool {
+    if a.dist < b.dist { return true }
+    if a.dist > b.dist { return false }
+    a.idx < b.idx
+}
+
+priv fn FlowHeap.push(mut h: FlowHeap, dist: u32, idx: u64) -> () {
+    h.items.push(FlowHeapNode { dist, idx })
+    let i = h.items.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if flow_heap_less(h.items[i], h.items[p]) {
+            let tmp = h.items[i]
+            h.items[i] = h.items[p]
+            h.items[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn FlowHeap.pop(mut h: FlowHeap) -> Option<FlowHeapNode> {
+    if h.items.is_empty() { return .None }
+    let top = h.items[0]
+    let last = h.items.len() - 1
+    if last == 0 {
+        h.items.truncate(0)
+        return .Some(top)
+    }
+    h.items[0] = h.items[last]
+    h.items.truncate(last)
+    let n = h.items.len()
+    let i: u64 = 0
+    while true {
+        let l = i * 2 + 1
+        let r = i * 2 + 2
+        let s = i
+        if l < n && flow_heap_less(h.items[l], h.items[s]) { s = l }
+        if r < n && flow_heap_less(h.items[r], h.items[s]) { s = r }
+        if s != i {
+            let tmp = h.items[i]
+            h.items[i] = h.items[s]
+            h.items[s] = tmp
+            i = s
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct GridCoord {
+    pub x: u64
+    pub y: u64
+}
+
+/// Complete RTS Flow Field with `u8` cost grid, `u32` Dijkstra integration field,
+/// and 8-neighbor corner-cut-safe unit steering `Vec2` vector field.
+@derive(Eq, std.Json)
+pub struct FlowField {
+    pub width: u64
+    pub height: u64
+    pub cell_size: f64
+    pub origin: floki_math.Vec2
+    pub costs: Vec<u8>
+    pub integration: Vec<u32>
+    pub vectors: Vec<floki_math.Vec2>
+}
+
+pub fn FlowField.new(
+    width: u64, height: u64, cell_size: f64, origin: floki_math.Vec2,
+) -> FlowField fails { floki_core.FlokiError } {
+    if width == 0 || height == 0 || width * height > 4_000_000 {
+        fail .OutOfRange
+    }
+    if !std.f64.is_finite(cell_size) || cell_size <= 1e-4 || !v2_is_finite(origin) {
+        fail .Invalid { field: "flow_field.params" }
+    }
+    let total = width * height
+    FlowField {
+        width,
+        height,
+        cell_size,
+        origin,
+        costs: Vec.filled<u8>(total, 1),
+        integration: Vec.filled<u32>(total, FLOW_DIST_UNREACHABLE),
+        vectors: Vec.filled<floki_math.Vec2>(total, v2(0.0, 0.0)),
+    }
+}
+
+pub fn FlowField.set_cost(mut ff: FlowField, x: u64, y: u64, cost: u8) -> () fails { floki_core.FlokiError } {
+    if x >= ff.width || y >= ff.height { fail .OutOfRange }
+    if cost == 0 { fail .Invalid { field: "flow_field.zero_cost" } }
+    ff.costs[y * ff.width + x] = cost
+}
+
+pub fn FlowField.cost_at(ff: FlowField, x: u64, y: u64) -> u8 {
+    if x >= ff.width || y >= ff.height { return FLOW_COST_BLOCKED }
+    ff.costs[y * ff.width + x]
+}
+
+pub fn FlowField.integration_at(ff: FlowField, x: u64, y: u64) -> u32 {
+    if x >= ff.width || y >= ff.height { return FLOW_DIST_UNREACHABLE }
+    ff.integration[y * ff.width + x]
+}
+
+pub fn FlowField.vector_at(ff: FlowField, x: u64, y: u64) -> floki_math.Vec2 {
+    if x >= ff.width || y >= ff.height { return v2(0.0, 0.0) }
+    ff.vectors[y * ff.width + x]
+}
+
+pub fn FlowField.is_world_blocked(ff: FlowField, pos: floki_math.Vec2) -> bool {
+    let gx = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+    let gy = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+    if gx < 0 || gy < 0 || gx >= ff.width.to_i64() || gy >= ff.height.to_i64() {
+        return true
+    }
+    ff.costs[gy.to_u64() * ff.width + gx.to_u64()] == FLOW_COST_BLOCKED
+}
+
+/// Build the Dijkstra / Brushfire integration field (supporting single or multi-tile goals)
+/// and derive the 8-neighbor unit vector field with strict diagonal corner-cut prevention.
+pub fn FlowField.build(mut ff: FlowField, goals: [GridCoord]) -> () fails { floki_core.FlokiError } {
+    if goals.len() == 0 { fail .Invalid { field: "flow_field.goals" } }
+    let total = ff.width * ff.height
+    for i in 0u64..total {
+        ff.integration[i] = FLOW_DIST_UNREACHABLE
+        ff.vectors[i] = v2(0.0, 0.0)
+    }
+
+    let open = FlowHeap {}
+    let valid_goals: u64 = 0
+    for g in goals {
+        if g.x >= ff.width || g.y >= ff.height { fail .OutOfRange }
+        let idx = g.y * ff.width + g.x
+        if ff.costs[idx] == FLOW_COST_BLOCKED { continue }
+        ff.integration[idx] = 0
+        open.push(0, idx)
+        valid_goals += 1
+    }
+    if valid_goals == 0 { fail .Invalid { field: "flow_field.blocked_goals" } }
+
+    // 8-neighbor offsets with exact integer metric scaling (10 cardinal, 14 diagonal).
+    let dxs: [i64; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+    let dys: [i64; 8] = [0, 0, -1, 1, -1, -1, 1, 1]
+    let step_scale: [u32; 8] = [10, 10, 10, 10, 14, 14, 14, 14]
+    let w_i = ff.width.to_i64()
+    let h_i = ff.height.to_i64()
+
+    while true {
+        let .Some(top) = open.pop() else { break }
+        let idx = top.idx
+        let cur_dist = ff.integration[idx]
+        if top.dist > cur_dist { continue }
+        let cx = (idx % ff.width).to_i64()
+        let cy = (idx / ff.width).to_i64()
+
+        for dir in 0u64..8u64 {
+            let dx = dxs[dir]
+            let dy = dys[dir]
+            let nx = cx + dx
+            let ny = cy + dy
+            if nx < 0 || ny < 0 || nx >= w_i || ny >= h_i { continue }
+            let nidx = ny.to_u64() * ff.width + nx.to_u64()
+            let ncost = ff.costs[nidx]
+            if ncost == FLOW_COST_BLOCKED { continue }
+
+            // Diagonal corner-cut prevention: both orthogonal shoulders must be traversable.
+            if dx != 0 && dy != 0 {
+                let s1 = cy.to_u64() * ff.width + nx.to_u64()
+                let s2 = ny.to_u64() * ff.width + cx.to_u64()
+                if ff.costs[s1] == FLOW_COST_BLOCKED || ff.costs[s2] == FLOW_COST_BLOCKED {
+                    continue
+                }
+            }
+
+            let step_cost = ncost.to_u32() * step_scale[dir]
+            let cand = cur_dist + step_cost
+            if cand < ff.integration[nidx] {
+                ff.integration[nidx] = cand
+                open.push(cand, nidx)
+            }
+        }
+    }
+
+    // Derive 8-neighbor unit steering vectors with strict diagonal corner-cut prevention.
+    let inv_sqrt2 = 0.7071067811865476
+    let dir_vecs: [floki_math.Vec2; 8] = [
+        v2(-1.0, 0.0), v2(1.0, 0.0), v2(0.0, -1.0), v2(0.0, 1.0),
+        v2(-inv_sqrt2, -inv_sqrt2), v2(inv_sqrt2, -inv_sqrt2),
+        v2(-inv_sqrt2, inv_sqrt2), v2(inv_sqrt2, inv_sqrt2),
+    ]
+
+    for y in 0u64..ff.height {
+        for x in 0u64..ff.width {
+            let idx = y * ff.width + x
+            let d0 = ff.integration[idx]
+            if d0 == 0 || d0 == FLOW_DIST_UNREACHABLE || ff.costs[idx] == FLOW_COST_BLOCKED {
+                ff.vectors[idx] = v2(0.0, 0.0)
+                continue
+            }
+
+            let best_d = d0
+            let best_vec = v2(0.0, 0.0)
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+
+            for dir in 0u64..8u64 {
+                let dx = dxs[dir]
+                let dy = dys[dir]
+                let nx = xi + dx
+                let ny = yi + dy
+                if nx < 0 || ny < 0 || nx >= w_i || ny >= h_i { continue }
+                let nidx = ny.to_u64() * ff.width + nx.to_u64()
+                if ff.costs[nidx] == FLOW_COST_BLOCKED { continue }
+                if dx != 0 && dy != 0 {
+                    let s1 = y * ff.width + nx.to_u64()
+                    let s2 = ny.to_u64() * ff.width + x
+                    if ff.costs[s1] == FLOW_COST_BLOCKED || ff.costs[s2] == FLOW_COST_BLOCKED {
+                        continue
+                    }
+                }
+                let nd = ff.integration[nidx]
+                if nd < best_d {
+                    best_d = nd
+                    best_vec = dir_vecs[dir]
+                }
+            }
+            ff.vectors[idx] = best_vec
+        }
+    }
+}
+
+/// Sample steering vector at continuous world position `pos` (returns `(0, 0)` on goals or walls).
+pub fn FlowField.sample(ff: FlowField, pos: floki_math.Vec2) -> floki_math.Vec2 {
+    let gx = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+    let gy = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+    if gx < 0 || gy < 0 || gx >= ff.width.to_i64() || gy >= ff.height.to_i64() {
+        return v2(0.0, 0.0)
+    }
+    ff.vectors[gy.to_u64() * ff.width + gx.to_u64()]
+}
+
+/// Compact RTS flow-field unit state for 10k-100k unit steering.
+@derive(Copy, Eq, std.Json)
+pub struct FlowUnit {
+    pub position: floki_math.Vec2
+    pub velocity: floki_math.Vec2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
+    pub reached_goal: bool = false
+}
+
+/// Step a batch of RTS units across `ff` with axis-separated wall-slide collision prevention,
+/// guaranteeing zero wall penetrations even around tight maze corners.
+pub fn step_flow_units(
+    ff: FlowField,
+    mut units: Vec<FlowUnit>,
+    speed: f64,
+    dt: f64,
+) -> u64 {
+    let reached_count: u64 = 0
+    let max_step = std.f64.min(speed * dt, ff.cell_size * 0.45)
+
+    for i in 0u64..units.len() {
+        let pos = units[i].position
+        let gx_i = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+        let gy_i = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+        if gx_i < 0 || gy_i < 0 || gx_i >= ff.width.to_i64() || gy_i >= ff.height.to_i64() {
+            continue
+        }
+        let gx = gx_i.to_u64()
+        let gy = gy_i.to_u64()
+        let idx = gy * ff.width + gx
+        if ff.integration[idx] == 0 {
+            units[i].velocity = v2(0.0, 0.0)
+            units[i].reached_goal = true
+            reached_count += 1
+            continue
+        }
+
+        let dir = ff.vectors[idx]
+        // Center-channel nudge gently centers units away from adjacent wall faces along corridors.
+        let cell_cx = ff.origin.x + (gx.to_f64() + 0.5) * ff.cell_size
+        let cell_cy = ff.origin.y + (gy.to_f64() + 0.5) * ff.cell_size
+        let steer_x = dir.x
+        let steer_y = dir.y
+        if std.f64.abs(dir.x) > 0.5 && std.f64.abs(dir.y) < 0.1 {
+            steer_y = std.f64.clamp((cell_cy - pos.y) / ff.cell_size, -0.35, 0.35)
+        } else if std.f64.abs(dir.y) > 0.5 && std.f64.abs(dir.x) < 0.1 {
+            steer_x = std.f64.clamp((cell_cx - pos.x) / ff.cell_size, -0.35, 0.35)
+        }
+        let steer = v2_unit(v2(steer_x, steer_y))
+        let cand_x = pos.x + steer.x * max_step
+        let cand_y = pos.y + steer.y * max_step
+
+        let next_pos = pos
+        if !ff.is_world_blocked(v2(cand_x, cand_y)) {
+            next_pos = v2(cand_x, cand_y)
+        } else if !ff.is_world_blocked(v2(cand_x, pos.y)) {
+            next_pos = v2(cand_x, pos.y)
+        } else if !ff.is_world_blocked(v2(pos.x, cand_y)) {
+            next_pos = v2(pos.x, cand_y)
+        }
+
+        units[i].position = next_pos
+        units[i].velocity = v2_scale(v2_sub(next_pos, pos), 1.0 / dt)
+        let ngx = std.f64.floor((next_pos.x - ff.origin.x) / ff.cell_size).to_i64()
+        let ngy = std.f64.floor((next_pos.y - ff.origin.y) / ff.cell_size).to_i64()
+        if ngx >= 0 && ngy >= 0 && ngx < ff.width.to_i64() && ngy < ff.height.to_i64() {
+            if ff.integration[ngy.to_u64() * ff.width + ngx.to_u64()] == 0 {
+                units[i].reached_goal = true
+                reached_count += 1
+            }
+        }
+    }
+    reached_count
+}
+
+/// Compute a bit-exact deterministic BLAKE3 hex digest of all unit positions and goal states.
+pub fn flow_units_blake3_hex(units: [FlowUnit]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(units.len() * 17)
+    for i in 0u64..units.len() {
+        buf.push_u64_le(units[i].position.x.to_bits())
+        buf.push_u64_le(units[i].position.y.to_bits())
+        buf.push_byte(if units[i].reached_goal { 1 } else { 0 })
+    }
+    std.enc.hex_str(std.hash.blake3(buf.view_of()))
+}

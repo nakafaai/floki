@@ -1,0 +1,1286 @@
+/// Detour-class runtime navigation queries in Pure Blood:
+/// - `NavQueryFilter` area cost multipliers and include/exclude bitmasks
+/// - `NavMeshQuery`: nearest-polygon queries, binary-heap A* corridor search over
+///   convex polygons and Off-Mesh Links
+/// - Simple Stupid Funnel string-pulling (`find_straight_path`)
+/// - Exact polygon-to-polygon NavMesh raycast (`nav_raycast`)
+/// - `HpaGraph`: hierarchical cluster-border portal graph aligned with
+///   `floki_graph.CellCoord` (`WorldPartition` cells) with precomputed intra-cluster
+///   distances for long-range open-world hierarchical pathfinding.
+namespace floki_ai_nav
+
+// ---------------------------------------------------------------------------
+// Query Filter & Binary Min-Heap
+// ---------------------------------------------------------------------------
+
+/// Per-area traversal cost multipliers and include/exclude bitmasks for runtime path queries.
+@derive(Copy, Eq, std.Json)
+pub struct NavQueryFilter {
+    pub include_mask: u32 = NAV_AREA_ALL_WALKABLE
+    pub exclude_mask: u32 = 0
+    pub walk_cost: f64 = 1.0
+    pub door_cost: f64 = 1.2
+    pub jump_cost: f64 = 2.0
+    pub water_cost: f64 = 4.0
+    pub hazard_cost: f64 = 20.0
+}
+
+pub fn NavQueryFilter.allows(filter: NavQueryFilter, area: NavArea) -> bool {
+    if !area.is_walkable() { return false }
+    let bit = area.bit()
+    (filter.include_mask & bit) != 0 && (filter.exclude_mask & bit) == 0
+}
+
+pub fn NavQueryFilter.area_cost(filter: NavQueryFilter, area: NavArea) -> f64 {
+    match area {
+        .Blocked => 1e30,
+        .Walk => filter.walk_cost,
+        .Door => filter.door_cost,
+        .Jump => filter.jump_cost,
+        .Water => filter.water_cost,
+        .Hazard => filter.hazard_cost,
+    }
+}
+
+pub fn NavQueryFilter.with_area_cost(filter: NavQueryFilter, area: NavArea, cost: f64) -> NavQueryFilter {
+    let next = filter
+    match area {
+        .Blocked => {},
+        .Walk => next.walk_cost = cost,
+        .Door => next.door_cost = cost,
+        .Jump => next.jump_cost = cost,
+        .Water => next.water_cost = cost,
+        .Hazard => next.hazard_cost = cost,
+    }
+    next
+}
+
+pub fn NavQueryFilter.with_blocked_area(filter: NavQueryFilter, area: NavArea) -> NavQueryFilter {
+    let next = filter
+    next.exclude_mask = next.exclude_mask | area.bit()
+    next
+}
+
+pub fn NavQueryFilter.min_allowed_cost(filter: NavQueryFilter) -> f64 {
+    let best = 1e30
+    let areas: [NavArea; 5] = [.Walk, .Door, .Jump, .Water, .Hazard]
+    for a in areas {
+        if filter.allows(a) {
+            let c = filter.area_cost(a)
+            if c > 0.0 && c < best { best = c }
+        }
+    }
+    if best >= 1e29 { 1.0 } else { best }
+}
+
+@derive(Copy, Eq)
+priv struct HeapNode {
+    priv score: f64
+    priv id: u64
+}
+
+priv struct MinHeap {
+    priv items: Vec<HeapNode> = []
+}
+
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+    if a.score < b.score { return true }
+    if a.score > b.score { return false }
+    a.id < b.id
+}
+
+priv fn MinHeap.push(mut h: MinHeap, score: f64, id: u64) -> () {
+    h.items.push(HeapNode { score, id })
+    let i = h.items.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if heap_less(h.items[i], h.items[parent]) {
+            let tmp = h.items[i]
+            h.items[i] = h.items[parent]
+            h.items[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn MinHeap.pop(mut h: MinHeap) -> Option<HeapNode> {
+    if h.items.is_empty() { return .None }
+    let top = h.items[0]
+    let last = h.items.len() - 1
+    if last == 0 {
+        h.items.truncate(0)
+        return .Some(top)
+    }
+    h.items[0] = h.items[last]
+    h.items.truncate(last)
+    let n = h.items.len()
+    let i: u64 = 0
+    while true {
+        let left = i * 2 + 1
+        let right = i * 2 + 2
+        let smallest = i
+        if left < n && heap_less(h.items[left], h.items[smallest]) { smallest = left }
+        if right < n && heap_less(h.items[right], h.items[smallest]) { smallest = right }
+        if smallest != i {
+            let tmp = h.items[i]
+            h.items[i] = h.items[smallest]
+            h.items[smallest] = tmp
+            i = smallest
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+// ---------------------------------------------------------------------------
+// Detour-Class NavMeshQuery & A* Corridor Search
+// ---------------------------------------------------------------------------
+
+/// Result of a nearest-point-on-polygon spatial query.
+@derive(Copy, Eq, std.Json)
+pub struct NearestPolyHit {
+    pub poly_idx: u64
+    pub point: floki_math.Vec3
+    pub distance: f64
+}
+
+/// One step in a polygon corridor, optionally entered via an Off-Mesh Link.
+@derive(Eq, std.Json)
+pub struct CorridorStep {
+    pub poly_idx: u64
+    pub area: NavArea
+    pub via_off_mesh_link: Option<u64> = .None
+    pub link_entry: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub link_exit: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Complete polygon corridor produced by `NavMeshQuery.find_corridor`.
+@derive(Eq, std.Json)
+pub struct CorridorResult {
+    pub start_point: floki_math.Vec3
+    pub goal_point: floki_math.Vec3
+    pub steps: Vec<CorridorStep>
+    pub total_cost: f64
+    pub reached_goal: bool
+}
+
+/// Waypoint emitted by the Simple Stupid Funnel string-pulling algorithm.
+@derive(Copy, Eq, std.Json)
+pub struct StraightWaypoint {
+    pub position: floki_math.Vec3
+    pub poly_idx: u64
+    pub area: NavArea
+    pub is_off_mesh_start: bool = false
+    pub is_off_mesh_end: bool = false
+    pub off_mesh_link_id: Option<u64> = .None
+}
+
+/// Exact polygon-to-polygon NavMesh raycast hit record.
+@derive(Eq, std.Json)
+pub struct NavRaycastHit {
+    pub hit: bool
+    pub t: f64
+    pub hit_point: floki_math.Vec3
+    pub hit_normal: floki_math.Vec3
+    pub hit_poly: u64
+    pub visited_polys: Vec<u64>
+}
+
+/// Stateless runtime query facade operating on a built `NavMesh`.
+@derive(Copy, Eq)
+pub struct NavMeshQuery {
+    pub max_nodes: u64 = 65536
+}
+
+pub fn NavMeshQuery.new() -> NavMeshQuery { NavMeshQuery {} }
+
+/// Find the closest allowed polygon and exact 3D surface point within `half_extents` of `center`.
+pub fn NavMeshQuery.find_nearest_poly(
+    query: NavMeshQuery,
+    mesh: NavMesh,
+    center: floki_math.Vec3,
+    half_extents: floki_math.Vec3,
+    filter: NavQueryFilter,
+) -> Option<NearestPolyHit> {
+    let _ = query.max_nodes
+    if !center.is_finite() || !half_extents.is_finite() { return .None }
+    if half_extents.x < 0.0 || half_extents.y < 0.0 || half_extents.z < 0.0 { return .None }
+
+    let min_x = center.x - half_extents.x
+    let max_x = center.x + half_extents.x
+    let min_y = center.y - half_extents.y
+    let max_y = center.y + half_extents.y
+    let min_z = center.z - half_extents.z
+    let max_z = center.z + half_extents.z
+
+    let best: Option<NearestPolyHit> = .None
+    let best_d2 = 1e30
+
+    for pi in 0u64..mesh.polys.len() {
+        let poly = mesh.polys[pi]
+        if !filter.allows(poly.area) { continue }
+        let cp = mesh.closest_point_on_poly(pi, center)
+        if cp.x < min_x - 1e-9 || cp.x > max_x + 1e-9 ||
+            cp.y < min_y - 1e-9 || cp.y > max_y + 1e-9 ||
+            cp.z < min_z - 1e-9 || cp.z > max_z + 1e-9 {
+            continue
+        }
+        let d = cp.sub(center)
+        let d2 = d.dot(d)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best = .Some(NearestPolyHit { poly_idx: pi, point: cp, distance: std.f64.sqrt(d2) })
+        }
+    }
+    best
+}
+
+priv fn compute_heuristic_scale(mesh: NavMesh, filter: NavQueryFilter) -> f64 {
+    let scale = filter.min_allowed_cost()
+    for link in mesh.off_mesh_links {
+        if !filter.allows(link.area) { continue }
+        if link.cost_override is .Some(c) {
+            let d = link.end.sub(link.start).length()
+            if d > 1e-6 {
+                let ratio = c / d
+                if ratio < scale { scale = ratio }
+            }
+        }
+    }
+    std.f64.max(0.0, scale)
+}
+
+priv fn astar_corridor_between_polys(
+    mesh: NavMesh,
+    start_poly: u64,
+    start_point: floki_math.Vec3,
+    goal_poly: u64,
+    goal_point: floki_math.Vec3,
+    filter: NavQueryFilter,
+    max_nodes: u64,
+    cluster_mask: Option<Set<u64>>,
+    allow_off_mesh: bool,
+) -> CorridorResult {
+    let n = mesh.polys.len()
+    if start_poly == goal_poly {
+        let cost = goal_point.sub(start_point).length() * filter.area_cost(mesh.polys[start_poly].area)
+        return CorridorResult {
+            start_point,
+            goal_point,
+            steps: [CorridorStep { poly_idx: start_poly, area: mesh.polys[start_poly].area }],
+            total_cost: cost,
+            reached_goal: true,
+        }
+    }
+
+    let h_scale = compute_heuristic_scale(mesh, filter)
+    let inf = 1e30
+    let g_score = Vec.filled<f64>(n, inf)
+    let closed = Vec.filled<bool>(n, false)
+    let parent = Vec.filled<Option<u64>>(n, .None)
+    let parent_link = Vec.filled<Option<u64>>(n, .None)
+    let parent_entry = Vec.filled<floki_math.Vec3>(n, floki_math.vec3(0.0, 0.0, 0.0))
+    let parent_exit = Vec.filled<floki_math.Vec3>(n, floki_math.vec3(0.0, 0.0, 0.0))
+    let node_pos = Vec.filled<floki_math.Vec3>(n, start_point)
+
+    g_score[start_poly] = 0.0
+    node_pos[start_poly] = start_point
+
+    let open = MinHeap {}
+    open.push(goal_point.sub(start_point).length() * h_scale, start_poly)
+
+    let best_partial_poly = start_poly
+    let best_partial_h = goal_point.sub(start_point).length()
+    let reached = false
+    let expanded: u64 = 0
+
+    while expanded < max_nodes {
+        let .Some(top) = open.pop() else { break }
+        let u = top.id
+        if closed[u] { continue }
+        closed[u] = true
+        expanded += 1
+
+        let u_pos = node_pos[u]
+        let u_cost_mult = filter.area_cost(mesh.polys[u].area)
+
+        if u == goal_poly {
+            reached = true
+            break
+        }
+
+        let rem_h = goal_point.sub(u_pos).length()
+        if rem_h < best_partial_h {
+            best_partial_h = rem_h
+            best_partial_poly = u
+        }
+
+        // Expand shared-edge polygon neighbors.
+        let poly_u = mesh.polys[u]
+        let nv = poly_u.verts.len()
+        for ei in 0u64..nv {
+            let .Some(v) = poly_u.neighbors[ei] else { continue }
+            if closed[v] { continue }
+            if !filter.allows(mesh.polys[v].area) { continue }
+            if cluster_mask is .Some(allowed) {
+                if !allowed.contains(v) { continue }
+            }
+            let va = mesh.vertices[poly_u.verts[ei]]
+            let vb = mesh.vertices[poly_u.verts[(ei + 1) % nv]]
+            let portal_mid = va.lerp(vb, 0.5)
+            let edge_cost = portal_mid.sub(u_pos).length() * u_cost_mult
+            let final_leg = if v == goal_poly {
+                goal_point.sub(portal_mid).length() * filter.area_cost(mesh.polys[v].area)
+            } else {
+                0.0
+            }
+            let tentative_g = g_score[u] + edge_cost + final_leg
+            if tentative_g + 1e-12 < g_score[v] {
+                g_score[v] = tentative_g
+                parent[v] = .Some(u)
+                parent_link[v] = .None
+                node_pos[v] = if v == goal_poly { goal_point } else { portal_mid }
+                let h = if v == goal_poly { 0.0 } else { goal_point.sub(portal_mid).length() * h_scale }
+                open.push(tentative_g + h, v)
+            }
+        }
+
+        // Expand Off-Mesh Links originating at polygon u.
+        if allow_off_mesh {
+            for li in 0u64..mesh.off_mesh_links.len() {
+                let link = mesh.off_mesh_links[li]
+                if !filter.allows(link.area) { continue }
+                let target_opt: Option<(u64, floki_math.Vec3, floki_math.Vec3)> =
+                    if link.start_poly == .Some(u) && link.end_poly is .Some(ep) {
+                        .Some((ep, link.start, link.end))
+                    } else if link.bidirectional && link.end_poly == .Some(u) && link.start_poly is .Some(sp) {
+                        .Some((sp, link.end, link.start))
+                    } else {
+                        .None
+                    }
+                let .Some((v, l_entry, l_exit)) = target_opt else { continue }
+                if closed[v] || !filter.allows(mesh.polys[v].area) { continue }
+                if cluster_mask is .Some(allowed) {
+                    if !allowed.contains(v) { continue }
+                }
+                let approach_cost = l_entry.sub(u_pos).length() * u_cost_mult
+                let jump_cost = match link.cost_override {
+                    .Some(c) => c,
+                    .None => l_exit.sub(l_entry).length() * filter.area_cost(link.area),
+                }
+                let final_leg = if v == goal_poly {
+                    goal_point.sub(l_exit).length() * filter.area_cost(mesh.polys[v].area)
+                } else {
+                    0.0
+                }
+                let tentative_g = g_score[u] + approach_cost + jump_cost + final_leg
+                if tentative_g + 1e-12 < g_score[v] {
+                    g_score[v] = tentative_g
+                    parent[v] = .Some(u)
+                    parent_link[v] = .Some(li)
+                    parent_entry[v] = l_entry
+                    parent_exit[v] = l_exit
+                    node_pos[v] = if v == goal_poly { goal_point } else { l_exit }
+                    let h = if v == goal_poly { 0.0 } else { goal_point.sub(l_exit).length() * h_scale }
+                    open.push(tentative_g + h, v)
+                }
+            }
+        }
+    }
+
+    let end_poly = if reached { goal_poly } else { best_partial_poly }
+    let rev: Vec<CorridorStep> = []
+    let cur = end_poly
+    let guard: u64 = 0
+    while guard <= n {
+        guard += 1
+        rev.push(CorridorStep {
+            poly_idx: cur,
+            area: mesh.polys[cur].area,
+            via_off_mesh_link: parent_link[cur],
+            link_entry: parent_entry[cur],
+            link_exit: parent_exit[cur],
+        })
+        if cur == start_poly { break }
+        let .Some(p) = parent[cur] else { break }
+        cur = p
+    }
+    let steps: Vec<CorridorStep> = []
+    let ri = rev.len()
+    while ri > 0 {
+        ri -= 1
+        steps.push(rev[ri].clone())
+    }
+
+    CorridorResult {
+        start_point,
+        goal_point: if reached { goal_point } else { mesh.closest_point_on_poly(end_poly, goal_point) },
+        steps: move steps,
+        total_cost: g_score[end_poly],
+        reached_goal: reached,
+    }
+}
+
+/// Find an optimal A* polygon corridor from `start` to `goal` respecting `NavQueryFilter`
+/// area costs, blocked-area masks, and Off-Mesh Links.
+pub fn NavMeshQuery.find_corridor(
+    query: NavMeshQuery,
+    mesh: NavMesh,
+    start: floki_math.Vec3,
+    goal: floki_math.Vec3,
+    half_extents: floki_math.Vec3,
+    filter: NavQueryFilter,
+) -> CorridorResult fails { floki_core.FlokiError } {
+    let .Some(sh) = query.find_nearest_poly(mesh, start, half_extents, filter) else {
+        fail .Invalid { field: "nav_query.start" }
+    }
+    let .Some(gh) = query.find_nearest_poly(mesh, goal, half_extents, filter) else {
+        fail .Invalid { field: "nav_query.goal" }
+    }
+    astar_corridor_between_polys(
+        mesh, sh.poly_idx, sh.point, gh.poly_idx, gh.point, filter, query.max_nodes, .None, true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Simple Stupid Funnel Algorithm (`find_straight_path`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct FunnelPortal {
+    priv left: floki_math.Vec3
+    priv right: floki_math.Vec3
+    priv poly_idx: u64
+}
+
+priv fn funnel_ground_segment(
+    mesh: NavMesh,
+    seg_start: floki_math.Vec3,
+    seg_end: floki_math.Vec3,
+    poly_run: [u64],
+    mut out: Vec<StraightWaypoint>,
+) -> () {
+    if poly_run.len() == 0 { return }
+    let first_poly = poly_run[0]
+    let last_poly = poly_run[poly_run.len() - 1]
+
+    if out.is_empty() || !same_xz(out[out.len() - 1].position, seg_start) {
+        out.push(StraightWaypoint {
+            position: seg_start,
+            poly_idx: first_poly,
+            area: mesh.polys[first_poly].area,
+        })
+    }
+
+    if poly_run.len() == 1 {
+        if !same_xz(out[out.len() - 1].position, seg_end) {
+            out.push(StraightWaypoint {
+                position: seg_end,
+                poly_idx: last_poly,
+                area: mesh.polys[last_poly].area,
+            })
+        }
+        return
+    }
+
+    let portals: Vec<FunnelPortal> = [FunnelPortal { left: seg_start, right: seg_start, poly_idx: first_poly }]
+    for k in 0u64..(poly_run.len() - 1) {
+        let a = poly_run[k]
+        let b = poly_run[k + 1]
+        if mesh.shared_portal(a, b) is .Some((left, right)) {
+            portals.push(FunnelPortal { left, right, poly_idx: b })
+        }
+    }
+    portals.push(FunnelPortal { left: seg_end, right: seg_end, poly_idx: last_poly })
+
+    let portal_apex = seg_start
+    let portal_left = seg_start
+    let portal_right = seg_start
+    let apex_index: u64 = 0
+    let left_index: u64 = 0
+    let right_index: u64 = 0
+
+    let i: u64 = 1
+    let max_iters = portals.len() * portals.len() + 64
+    let iters: u64 = 0
+
+    while i < portals.len() && iters < max_iters {
+        iters += 1
+        let left = portals[i].left
+        let right = portals[i].right
+
+        // Update right vertex (tightens counterclockwise toward portal_left).
+        if orient_xz(portal_apex, portal_right, right) >= -1e-12 {
+            if same_xz(portal_apex, portal_right) || orient_xz(portal_apex, portal_left, right) <= 1e-12 {
+                portal_right = right
+                right_index = i
+            } else {
+                // Right crossed over left: commit portal_left as new corner apex and restart.
+                if !same_xz(out[out.len() - 1].position, portal_left) {
+                    let p_idx = portals[left_index].poly_idx
+                    out.push(StraightWaypoint {
+                        position: portal_left,
+                        poly_idx: p_idx,
+                        area: mesh.polys[p_idx].area,
+                    })
+                }
+                portal_apex = portal_left
+                apex_index = left_index
+                portal_left = portal_apex
+                portal_right = portal_apex
+                left_index = apex_index
+                right_index = apex_index
+                i = apex_index + 1
+                continue
+            }
+        }
+
+        // Update left vertex (tightens clockwise toward portal_right).
+        if orient_xz(portal_apex, portal_left, left) <= 1e-12 {
+            if same_xz(portal_apex, portal_left) || orient_xz(portal_apex, portal_right, left) >= -1e-12 {
+                portal_left = left
+                left_index = i
+            } else {
+                // Left crossed over right: commit portal_right as new corner apex and restart.
+                if !same_xz(out[out.len() - 1].position, portal_right) {
+                    let p_idx = portals[right_index].poly_idx
+                    out.push(StraightWaypoint {
+                        position: portal_right,
+                        poly_idx: p_idx,
+                        area: mesh.polys[p_idx].area,
+                    })
+                }
+                portal_apex = portal_right
+                apex_index = right_index
+                portal_left = portal_apex
+                portal_right = portal_apex
+                left_index = apex_index
+                right_index = apex_index
+                i = apex_index + 1
+                continue
+            }
+        }
+
+        i += 1
+    }
+
+    if !same_xz(out[out.len() - 1].position, seg_end) {
+        out.push(StraightWaypoint {
+            position: seg_end,
+            poly_idx: last_poly,
+            area: mesh.polys[last_poly].area,
+        })
+    }
+}
+
+/// Simple Stupid Funnel string-pulling algorithm converting a polygon corridor (including
+/// any Off-Mesh Link jumps) into minimal corner-hugging 3D waypoints.
+pub fn find_straight_path(
+    mesh: NavMesh,
+    start: floki_math.Vec3,
+    goal: floki_math.Vec3,
+    corridor: [CorridorStep],
+) -> Vec<StraightWaypoint> {
+    let out: Vec<StraightWaypoint> = []
+    if corridor.len() == 0 { return out }
+
+    let seg_start = start
+    let seg_polys: Vec<u64> = [corridor[0].poly_idx]
+
+    for i in 1u64..corridor.len() {
+        let step = corridor[i]
+        if step.via_off_mesh_link is .Some(li) {
+            // Funnel up to off-mesh link entry point, then emit jump pair, then start new segment.
+            funnel_ground_segment(mesh, seg_start, step.link_entry, seg_polys.view_of(), mut out)
+            let link = mesh.off_mesh_links[li]
+            let last_idx = out.len() - 1
+            out[last_idx].is_off_mesh_start = true
+            out[last_idx].off_mesh_link_id = .Some(link.id)
+            out.push(StraightWaypoint {
+                position: step.link_exit,
+                poly_idx: step.poly_idx,
+                area: link.area,
+                is_off_mesh_start: false,
+                is_off_mesh_end: true,
+                off_mesh_link_id: .Some(link.id),
+            })
+            seg_start = step.link_exit
+            seg_polys.clear()
+            seg_polys.push(step.poly_idx)
+        } else {
+            seg_polys.push(step.poly_idx)
+        }
+    }
+
+    funnel_ground_segment(mesh, seg_start, goal, seg_polys.view_of(), mut out)
+    out
+}
+
+/// Total 3D polyline path length across a sequence of `StraightWaypoint`s.
+pub fn straight_path_length(waypoints: [StraightWaypoint]) -> f64 {
+    if waypoints.len() < 2 { return 0.0 }
+    let total = 0.0
+    for i in 1u64..waypoints.len() {
+        total += waypoints[i].position.sub(waypoints[i - 1].position).length()
+    }
+    total
+}
+
+/// Total 3D centroid-chain length across a polygon corridor (baseline for Funnel comparison).
+pub fn corridor_centroid_length(
+    mesh: NavMesh, start: floki_math.Vec3, goal: floki_math.Vec3, corridor: [CorridorStep],
+) -> f64 {
+    if corridor.len() == 0 { return 0.0 }
+    let prev = start
+    let total = 0.0
+    for i in 0u64..corridor.len() {
+        let c = mesh.poly_center(corridor[i].poly_idx)
+        total += c.sub(prev).length()
+        prev = c
+    }
+    total + goal.sub(prev).length()
+}
+
+// ---------------------------------------------------------------------------
+// Exact Polygon-to-Polygon NavMesh Raycast (`nav_raycast`)
+// ---------------------------------------------------------------------------
+
+/// Cast a horizontal XZ ray from `start` (inside `start_poly`) toward `end`, stepping
+/// across shared polygon portals and terminating on the first wall or disallowed area.
+pub fn nav_raycast(
+    mesh: NavMesh,
+    start_poly: u64,
+    start: floki_math.Vec3,
+    end: floki_math.Vec3,
+    filter: NavQueryFilter,
+) -> NavRaycastHit fails { floki_core.FlokiError } {
+    if start_poly >= mesh.polys.len() || !start.is_finite() || !end.is_finite() {
+        fail .Invalid { field: "nav_raycast.input" }
+    }
+    if !filter.allows(mesh.polys[start_poly].area) {
+        fail .Invalid { field: "nav_raycast.start_area" }
+    }
+
+    let dir = end.sub(start)
+    let dir_xz_len = std.f64.sqrt(dir.x * dir.x + dir.z * dir.z)
+    let visited: Vec<u64> = [start_poly]
+
+    if dir_xz_len < 1e-12 {
+        return NavRaycastHit {
+            hit: false,
+            t: 1.0,
+            hit_point: mesh.closest_point_on_poly(start_poly, end),
+            hit_normal: floki_math.vec3(0.0, 0.0, 0.0),
+            hit_poly: start_poly,
+            visited_polys: move visited,
+        }
+    }
+
+    let cur = start_poly
+    let prev_poly: Option<u64> = .None
+    let max_steps = mesh.polys.len() + 4
+    let step: u64 = 0
+
+    while step < max_steps {
+        step += 1
+        let poly = mesh.polys[cur]
+        let nv = poly.verts.len()
+
+        let best_t = 1e30
+        let best_u = 0.0
+        let best_edge: Option<u64> = .None
+
+        for ei in 0u64..nv {
+            // Skip immediate back-edge to the polygon we just crossed from.
+            if prev_poly.is_some() && poly.neighbors[ei] == prev_poly { continue }
+            let va = mesh.vertices[poly.verts[ei]]
+            let vb = mesh.vertices[poly.verts[(ei + 1) % nv]]
+            let ex = vb.x - va.x
+            let ez = vb.z - va.z
+            // Outward normal in XZ is (-ez, ex); ray moves outward when dir . (-ez, ex) > 0,
+            // i.e. denom = dir.x * ez - dir.z * ex < 0.
+            let denom = dir.x * ez - dir.z * ex
+            if denom >= -1e-12 { continue }
+
+            let rx = va.x - start.x
+            let rz = va.z - start.z
+            let t = (rx * ez - rz * ex) / denom
+            let u = (rx * dir.z - rz * dir.x) / denom
+            if t >= -1e-7 && u >= -1e-5 && u <= 1.0 + 1e-5 && t < best_t {
+                best_t = t
+                best_u = std.f64.clamp(u, 0.0, 1.0)
+                best_edge = .Some(ei)
+            }
+        }
+
+        let .Some(exit_ei) = best_edge else {
+            return NavRaycastHit {
+                hit: false,
+                t: 1.0,
+                hit_point: mesh.closest_point_on_poly(cur, end),
+                hit_normal: floki_math.vec3(0.0, 0.0, 0.0),
+                hit_poly: cur,
+                visited_polys: move visited,
+            }
+        }
+
+        if best_t >= 1.0 - 1e-9 {
+            return NavRaycastHit {
+                hit: false,
+                t: 1.0,
+                hit_point: mesh.closest_point_on_poly(cur, end),
+                hit_normal: floki_math.vec3(0.0, 0.0, 0.0),
+                hit_poly: cur,
+                visited_polys: move visited,
+            }
+        }
+
+        match poly.neighbors[exit_ei] {
+            .Some(nb) if filter.allows(mesh.polys[nb].area) => {
+                prev_poly = .Some(cur)
+                cur = nb
+                visited.push(nb)
+            },
+            _ => {
+                let va = mesh.vertices[poly.verts[exit_ei]]
+                let vb = mesh.vertices[poly.verts[(exit_ei + 1) % nv]]
+                let ex = vb.x - va.x
+                let ez = vb.z - va.z
+                let elen = std.f64.sqrt(ex * ex + ez * ez)
+                // Inward wall normal opposing incoming ray: (ez, 0, -ex) / |e|.
+                let normal = if elen > 1e-12 {
+                    floki_math.vec3(ez / elen, 0.0, -ex / elen)
+                } else {
+                    floki_math.vec3(0.0, 0.0, 0.0)
+                }
+                let t_clamped = std.f64.clamp(best_t, 0.0, 1.0)
+                let hp = va.lerp(vb, best_u)
+                return NavRaycastHit {
+                    hit: true,
+                    t: t_clamped,
+                    hit_point: floki_math.vec3(start.x + dir.x * t_clamped, hp.y, start.z + dir.z * t_clamped),
+                    hit_normal: normal,
+                    hit_poly: cur,
+                    visited_polys: move visited,
+                }
+            },
+        }
+    }
+
+    NavRaycastHit {
+        hit: false,
+        t: 1.0,
+        hit_point: mesh.closest_point_on_poly(cur, end),
+        hit_normal: floki_math.vec3(0.0, 0.0, 0.0),
+        hit_poly: cur,
+        visited_polys: move visited,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HPA* Hierarchical Pathfinding Graph (WorldPartition `CellCoord` Clusters)
+// ---------------------------------------------------------------------------
+
+/// Precomputed abstract cluster aligned to `floki_graph.CellCoord`.
+@derive(Eq, std.Json)
+pub struct HpaCluster {
+    pub coord: floki_graph.CellCoord
+    pub polys: Vec<u64> = []
+    pub portal_nodes: Vec<u64> = []
+}
+
+/// Weighted abstract edge between two HPA* portal nodes (intra-cluster or inter-cluster).
+@derive(Copy, Eq, std.Json)
+pub struct HpaEdge {
+    pub to_node: u64
+    pub cost: f64
+    pub is_inter_cluster: bool
+    pub off_mesh_link: Option<u64> = .None
+}
+
+/// Border portal node anchored to one polygon inside one `HpaCluster`.
+@derive(Eq, std.Json)
+pub struct HpaPortalNode {
+    pub id: u64
+    pub cluster_idx: u64
+    pub poly_idx: u64
+    pub position: floki_math.Vec3
+    pub edges: Vec<HpaEdge> = []
+}
+
+/// Hierarchical path result combining abstract cluster transitions and refined Funnel waypoints.
+@derive(Eq, std.Json)
+pub struct HpaPathResult {
+    pub clusters_visited: Vec<floki_graph.CellCoord>
+    pub portal_nodes: Vec<u64>
+    pub abstract_cost: f64
+    pub refined_waypoints: Vec<StraightWaypoint>
+    pub reached_goal: bool
+}
+
+/// Multi-cluster HPA* abstract graph with precomputed intra-cluster portal-to-portal distances.
+@derive(Eq, std.Json)
+pub struct HpaGraph {
+    pub cluster_size_mm: i64
+    pub clusters: Vec<HpaCluster>
+    pub poly_cluster: Vec<u64>
+    pub nodes: Vec<HpaPortalNode>
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct ClusterPairKey {
+    priv c_a: u64
+    priv c_b: u64
+}
+
+priv fn vec3_to_point_mm(p: floki_math.Vec3) -> floki_graph.PointMm {
+    floki_graph.point_mm(
+        std.f64.floor(p.x * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(p.y * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(p.z * 1000.0 + 0.5).to_i64(),
+    )
+}
+
+/// Build an HPA* hierarchical cluster-border portal graph aligned with `floki_graph.CellCoord`
+/// cells of side `cluster_size_m` metres, precomputing exact intra-cluster distances between
+/// all border portals inside every cluster.
+pub fn HpaGraph.build(
+    mesh: NavMesh, cluster_size_m: f64, filter: NavQueryFilter,
+) -> HpaGraph fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cluster_size_m) || cluster_size_m <= 0.1 {
+        fail .Invalid { field: "hpa.cluster_size_m" }
+    }
+    let cluster_size_mm = std.f64.floor(cluster_size_m * 1000.0 + 0.5).to_i64()
+    if cluster_size_mm <= 0 { fail .Invalid { field: "hpa.cluster_size_mm" } }
+
+    let coord_to_idx = Map.new<floki_graph.CellCoord, u64>()
+    let clusters: Vec<HpaCluster> = []
+    let poly_cluster = Vec.filled<u64>(mesh.polys.len(), 0)
+
+    for pi in 0u64..mesh.polys.len() {
+        let center = mesh.poly_center(pi)
+        let coord = floki_graph.cell_of_point(vec3_to_point_mm(center), cluster_size_mm)?
+        let cidx = match coord_to_idx.lookup(coord) {
+            .Some(existing) => existing,
+            .None => {
+                let id = clusters.len()
+                clusters.push(HpaCluster { coord })
+                coord_to_idx.insert(coord, id)
+                id
+            },
+        }
+        poly_cluster[pi] = cidx
+        clusters[cidx].polys.push(pi)
+    }
+
+    let nodes: Vec<HpaPortalNode> = []
+
+    // 1. Discover cross-cluster shared-edge portals and link paired portal nodes.
+    let pair_seen = Map.new<ClusterPairKey, Vec<(u64, u64, floki_math.Vec3)>>()
+    for pi in 0u64..mesh.polys.len() {
+        let poly = mesh.polys[pi]
+        if !filter.allows(poly.area) { continue }
+        let ca = poly_cluster[pi]
+        let nv = poly.verts.len()
+        for ei in 0u64..nv {
+            let .Some(pj) = poly.neighbors[ei] else { continue }
+            if pi >= pj || !filter.allows(mesh.polys[pj].area) { continue }
+            let cb = poly_cluster[pj]
+            if ca == cb { continue }
+            let va = mesh.vertices[poly.verts[ei]]
+            let vb = mesh.vertices[poly.verts[(ei + 1) % nv]]
+            let mid = va.lerp(vb, 0.5)
+            let key = if ca < cb { ClusterPairKey { c_a: ca, c_b: cb } } else { ClusterPairKey { c_a: cb, c_b: ca } }
+            let entry = if ca < cb { (pi, pj, mid) } else { (pj, pi, mid) }
+            let list = pair_seen.remove(key) ?? []
+            list.push(entry)
+            pair_seen.insert(key, move list)
+        }
+    }
+
+    for key in pair_seen.keys_view() {
+        let transitions = pair_seen.get_cloned(key) ?? []
+        if transitions.is_empty() { continue }
+        // Group transitions on the shared border into clean portal anchor pairs (pick median
+        // transition for contiguous runs, or distinct portals when separated by > 1.5m).
+        let used = Vec.filled<bool>(transitions.len(), false)
+        for i in 0u64..transitions.len() {
+            if used[i] { continue }
+            used[i] = true
+            let group: Vec<u64> = [i]
+            let head: u64 = 0
+            while head < group.len() {
+                let gi = group[head]
+                head += 1
+                let (_, _, gp) = transitions[gi]
+                for j in 0u64..transitions.len() {
+                    if used[j] { continue }
+                    let (_, _, jp) = transitions[j]
+                    if jp.sub(gp).length() <= 2.5 {
+                        used[j] = true
+                        group.push(j)
+                    }
+                }
+            }
+            // Pick representative transition closest to group centroid.
+            let avg = floki_math.vec3(0.0, 0.0, 0.0)
+            for gi in group {
+                let (_, _, p) = transitions[gi]
+                avg = avg.add(p)
+            }
+            avg = avg.scale(1.0 / group.len().to_f64())
+            let rep = group[0]
+            let best_d2 = 1e30
+            for gi in group {
+                let (_, _, p) = transitions[gi]
+                let d = p.sub(avg)
+                let d2 = d.dot(d)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    rep = gi
+                }
+            }
+
+            let (pa, pb, pos) = transitions[rep]
+            let id_a = nodes.len()
+            let id_b = id_a + 1
+            let step_cost = 0.01 * std.f64.min(
+                filter.area_cost(mesh.polys[pa].area),
+                filter.area_cost(mesh.polys[pb].area),
+            )
+            nodes.push(HpaPortalNode {
+                id: id_a,
+                cluster_idx: key.c_a,
+                poly_idx: pa,
+                position: pos,
+                edges: [HpaEdge { to_node: id_b, cost: step_cost, is_inter_cluster: true }],
+            })
+            nodes.push(HpaPortalNode {
+                id: id_b,
+                cluster_idx: key.c_b,
+                poly_idx: pb,
+                position: pos,
+                edges: [HpaEdge { to_node: id_a, cost: step_cost, is_inter_cluster: true }],
+            })
+            clusters[key.c_a].portal_nodes.push(id_a)
+            clusters[key.c_b].portal_nodes.push(id_b)
+        }
+    }
+
+    // 2. Add cross-cluster Off-Mesh Links as abstract inter-cluster edges.
+    for li in 0u64..mesh.off_mesh_links.len() {
+        let link = mesh.off_mesh_links[li]
+        if !filter.allows(link.area) { continue }
+        let .Some(sp) = link.start_poly else { continue }
+        let .Some(ep) = link.end_poly else { continue }
+        if !filter.allows(mesh.polys[sp].area) || !filter.allows(mesh.polys[ep].area) { continue }
+        let ca = poly_cluster[sp]
+        let cb = poly_cluster[ep]
+        if ca == cb { continue }
+        let jump_cost = match link.cost_override {
+            .Some(c) => c,
+            .None => link.end.sub(link.start).length() * filter.area_cost(link.area),
+        }
+        let id_a = nodes.len()
+        let id_b = id_a + 1
+        let edges_a: Vec<HpaEdge> = [HpaEdge {
+            to_node: id_b,
+            cost: jump_cost,
+            is_inter_cluster: true,
+            off_mesh_link: .Some(li),
+        }]
+        let edges_b: Vec<HpaEdge> = []
+        if link.bidirectional {
+            edges_b.push(HpaEdge {
+                to_node: id_a,
+                cost: jump_cost,
+                is_inter_cluster: true,
+                off_mesh_link: .Some(li),
+            })
+        }
+        nodes.push(HpaPortalNode {
+            id: id_a, cluster_idx: ca, poly_idx: sp, position: link.start, edges: move edges_a,
+        })
+        nodes.push(HpaPortalNode {
+            id: id_b, cluster_idx: cb, poly_idx: ep, position: link.end, edges: move edges_b,
+        })
+        clusters[ca].portal_nodes.push(id_a)
+        clusters[cb].portal_nodes.push(id_b)
+    }
+
+    // 3. Precompute exact intra-cluster shortest distances between every pair of portal nodes
+    //    belonging to each cluster via cluster-restricted polygon A*.
+    for ci in 0u64..clusters.len() {
+        let p_nodes = clusters[ci].portal_nodes.clone()
+        if p_nodes.len() < 2 { continue }
+        let mask = Set.new<u64>()
+        for pid in clusters[ci].polys { let _ = mask.insert(pid) }
+
+        for i in 0u64..p_nodes.len() {
+            for j in (i + 1)..p_nodes.len() {
+                let na = p_nodes[i]
+                let nb = p_nodes[j]
+                let corr = astar_corridor_between_polys(
+                    mesh,
+                    nodes[na].poly_idx,
+                    nodes[na].position,
+                    nodes[nb].poly_idx,
+                    nodes[nb].position,
+                    filter,
+                    8192,
+                    .Some(mask.clone()),
+                    true,
+                )
+                if corr.reached_goal {
+                    nodes[na].edges.push(HpaEdge {
+                        to_node: nb, cost: corr.total_cost, is_inter_cluster: false,
+                    })
+                    nodes[nb].edges.push(HpaEdge {
+                        to_node: na, cost: corr.total_cost, is_inter_cluster: false,
+                    })
+                }
+            }
+        }
+    }
+
+    HpaGraph {
+        cluster_size_mm,
+        clusters: move clusters,
+        poly_cluster: move poly_cluster,
+        nodes: move nodes,
+    }
+}
+
+/// Hierarchical HPA* path query across `WorldPartition`-style clusters with full polygon-level
+/// Funnel path refinement.
+pub fn HpaGraph.find_hierarchical_path(
+    hpa: HpaGraph,
+    mesh: NavMesh,
+    start: floki_math.Vec3,
+    goal: floki_math.Vec3,
+    half_extents: floki_math.Vec3,
+    filter: NavQueryFilter,
+) -> HpaPathResult fails { floki_core.FlokiError } {
+    let query = NavMeshQuery.new()
+    let .Some(sh) = query.find_nearest_poly(mesh, start, half_extents, filter) else {
+        fail .Invalid { field: "hpa.start" }
+    }
+    let .Some(gh) = query.find_nearest_poly(mesh, goal, half_extents, filter) else {
+        fail .Invalid { field: "hpa.goal" }
+    }
+
+    let c_start = hpa.poly_cluster[sh.poly_idx]
+    let c_goal = hpa.poly_cluster[gh.poly_idx]
+
+    // Fast path: start and goal inside the same cluster with direct intra-cluster connectivity.
+    if c_start == c_goal {
+        let mask = Set.new<u64>()
+        for pid in hpa.clusters[c_start].polys { let _ = mask.insert(pid) }
+        let direct = astar_corridor_between_polys(
+            mesh, sh.poly_idx, sh.point, gh.poly_idx, gh.point, filter, 8192, .Some(mask), true,
+        )
+        if direct.reached_goal {
+            let straight = find_straight_path(mesh, sh.point, gh.point, direct.steps.view_of())
+            return HpaPathResult {
+                clusters_visited: [hpa.clusters[c_start].coord],
+                portal_nodes: [],
+                abstract_cost: direct.total_cost,
+                refined_waypoints: move straight,
+                reached_goal: true,
+            }
+        }
+    }
+
+    // Build augmented abstract search with temporary start_node (n) and goal_node (n + 1).
+    let base_n = hpa.nodes.len()
+    let start_id = base_n
+    let goal_id = base_n + 1
+    let total_n = base_n + 2
+
+    let start_edges: Vec<HpaEdge> = []
+    let start_mask = Set.new<u64>()
+    for pid in hpa.clusters[c_start].polys { let _ = start_mask.insert(pid) }
+    for pn in hpa.clusters[c_start].portal_nodes {
+        let corr = astar_corridor_between_polys(
+            mesh, sh.poly_idx, sh.point, hpa.nodes[pn].poly_idx, hpa.nodes[pn].position,
+            filter, 8192, .Some(start_mask.clone()), true,
+        )
+        if corr.reached_goal {
+            start_edges.push(HpaEdge { to_node: pn, cost: corr.total_cost, is_inter_cluster: false })
+        }
+    }
+
+    let to_goal_cost = Map.new<u64, f64>()
+    let goal_mask = Set.new<u64>()
+    for pid in hpa.clusters[c_goal].polys { let _ = goal_mask.insert(pid) }
+    for pn in hpa.clusters[c_goal].portal_nodes {
+        let corr = astar_corridor_between_polys(
+            mesh, hpa.nodes[pn].poly_idx, hpa.nodes[pn].position, gh.poly_idx, gh.point,
+            filter, 8192, .Some(goal_mask.clone()), true,
+        )
+        if corr.reached_goal {
+            to_goal_cost.insert(pn, corr.total_cost)
+        }
+    }
+
+    let h_scale = compute_heuristic_scale(mesh, filter)
+    let inf = 1e30
+    let g_score = Vec.filled<f64>(total_n, inf)
+    let closed = Vec.filled<bool>(total_n, false)
+    let parent = Vec.filled<Option<u64>>(total_n, .None)
+
+    g_score[start_id] = 0.0
+    let open = MinHeap {}
+    open.push(gh.point.sub(sh.point).length() * h_scale, start_id)
+
+    let reached = false
+    while true {
+        let .Some(top) = open.pop() else { break }
+        let u = top.id
+        if closed[u] { continue }
+        closed[u] = true
+        if u == goal_id {
+            reached = true
+            break
+        }
+
+        if u == start_id {
+            for e in start_edges {
+                let v = e.to_node
+                if closed[v] { continue }
+                let ng = g_score[u] + e.cost
+                if ng + 1e-12 < g_score[v] {
+                    g_score[v] = ng
+                    parent[v] = .Some(u)
+                    let h = gh.point.sub(hpa.nodes[v].position).length() * h_scale
+                    open.push(ng + h, v)
+                }
+            }
+        } else if u < base_n {
+            for e in hpa.nodes[u].edges {
+                let v = e.to_node
+                if closed[v] { continue }
+                let ng = g_score[u] + e.cost
+                if ng + 1e-12 < g_score[v] {
+                    g_score[v] = ng
+                    parent[v] = .Some(u)
+                    let h = gh.point.sub(hpa.nodes[v].position).length() * h_scale
+                    open.push(ng + h, v)
+                }
+            }
+            if to_goal_cost.lookup(u) is .Some(gc) {
+                let ng = g_score[u] + gc
+                if ng + 1e-12 < g_score[goal_id] {
+                    g_score[goal_id] = ng
+                    parent[goal_id] = .Some(u)
+                    open.push(ng, goal_id)
+                }
+            }
+        }
+    }
+
+    if !reached {
+        return HpaPathResult {
+            clusters_visited: [hpa.clusters[c_start].coord],
+            portal_nodes: [],
+            abstract_cost: inf,
+            refined_waypoints: [],
+            reached_goal: false,
+        }
+    }
+
+    // Reconstruct abstract portal node sequence.
+    let rev_nodes: Vec<u64> = []
+    let cur = goal_id
+    while cur != start_id {
+        if cur < base_n { rev_nodes.push(cur) }
+        let .Some(p) = parent[cur] else { break }
+        cur = p
+    }
+    let portal_seq: Vec<u64> = []
+    let ri = rev_nodes.len()
+    while ri > 0 {
+        ri -= 1
+        portal_seq.push(rev_nodes[ri])
+    }
+
+    // Record ordered distinct clusters visited along the hierarchical path.
+    let clusters_visited: Vec<floki_graph.CellCoord> = [hpa.clusters[c_start].coord]
+    for pn in portal_seq {
+        let cc = hpa.clusters[hpa.nodes[pn].cluster_idx].coord
+        if clusters_visited[clusters_visited.len() - 1] != cc {
+            clusters_visited.push(cc)
+        }
+    }
+    let cg = hpa.clusters[c_goal].coord
+    if clusters_visited[clusters_visited.len() - 1] != cg {
+        clusters_visited.push(cg)
+    }
+
+    // Refine hierarchical portal sequence into a unified polygon corridor and run Funnel.
+    let combined: Vec<CorridorStep> = []
+    let cur_poly = sh.poly_idx
+    let cur_pos = sh.point
+
+    for idx in 0u64..portal_seq.len() {
+        let pn = portal_seq[idx]
+        let node = hpa.nodes[pn]
+        let c_idx = node.cluster_idx
+        if hpa.poly_cluster[cur_poly] == c_idx {
+            let mask = Set.new<u64>()
+            for pid in hpa.clusters[c_idx].polys { let _ = mask.insert(pid) }
+            let seg = astar_corridor_between_polys(
+                mesh, cur_poly, cur_pos, node.poly_idx, node.position, filter, 8192, .Some(mask), true,
+            )
+            for si in 0u64..seg.steps.len() {
+                if !combined.is_empty() && si == 0 && combined[combined.len() - 1].poly_idx == seg.steps[0].poly_idx {
+                    continue
+                }
+                combined.push(seg.steps[si].clone())
+            }
+            cur_poly = node.poly_idx
+            cur_pos = node.position
+        } else {
+            // Inter-cluster transition from previous portal node into `pn`.
+            let prev_pn = portal_seq[idx - 1]
+            let link_opt: Option<u64> = for e in hpa.nodes[prev_pn].edges {
+                if e.to_node == pn { break e.off_mesh_link }
+            } else {
+                .None
+            }
+            combined.push(CorridorStep {
+                poly_idx: node.poly_idx,
+                area: mesh.polys[node.poly_idx].area,
+                via_off_mesh_link: link_opt,
+                link_entry: cur_pos,
+                link_exit: node.position,
+            })
+            cur_poly = node.poly_idx
+            cur_pos = node.position
+        }
+    }
+
+    let final_mask = Set.new<u64>()
+    for pid in hpa.clusters[c_goal].polys { let _ = final_mask.insert(pid) }
+    let tail = astar_corridor_between_polys(
+        mesh, cur_poly, cur_pos, gh.poly_idx, gh.point, filter, 8192, .Some(final_mask), true,
+    )
+    for si in 0u64..tail.steps.len() {
+        if !combined.is_empty() && si == 0 && combined[combined.len() - 1].poly_idx == tail.steps[0].poly_idx {
+            continue
+        }
+        combined.push(tail.steps[si].clone())
+    }
+
+    let refined = find_straight_path(mesh, sh.point, gh.point, combined.view_of())
+    HpaPathResult {
+        clusters_visited: move clusters_visited,
+        portal_nodes: move portal_seq,
+        abstract_cost: g_score[goal_id],
+        refined_waypoints: move refined,
+        reached_goal: true,
+    }
+}
