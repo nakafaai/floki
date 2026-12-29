@@ -1,0 +1,665 @@
+/// Canonical Floki 3D Per-Pixel Visibility ABI: Pass 1 GPU Depth + ThingId
+/// contract, analytical perspective-correct `1/z` plane math (`DepthPlane` and
+/// `DepthTag`), 4x MSAA rotated-grid sub-sample offsets, bit-exact little-endian
+/// record packing, and derived C / HLSL / Metal ABI headers.
+namespace floki_visibility
+
+/// Pass 2 visibility mode: disabled (untagged 2D path, exact passthrough).
+pub const VIS_MODE_NONE: u32 = 0
+/// Pass 2 visibility mode: 3D surface path gated by 4x MSAA depth and ID buffers.
+/// Passes a sub-sample when `scene_id == 0`, `scene_id == tag.thing_id`, or
+/// `path_z <= scene_z + tag.depth_bias`.
+pub const VIS_MODE_DEPTH_ID: u32 = 1
+/// Pass 2 visibility mode: expressive decal anchored to a 3D owner. Always passes
+/// on exposed owner surface (`scene_id == tag.thing_id`) and clips behind closer
+/// external solids (`scene_id != tag.thing_id`).
+pub const VIS_MODE_DECAL_ON_OWNER: u32 = 2
+/// Pass 2 visibility mode: strict depth-only comparison against all Pass 1
+/// occluders, used for thin surface strokes that do not write Pass 1 solids.
+pub const VIS_MODE_DEPTH_ONLY: u32 = 3
+
+/// Triangle metadata flags for Pass 1 3D solid tessellation.
+pub const VIS_TRI_OPAQUE: u32 = 1
+pub const VIS_TRI_ACTOR: u32 = 2
+pub const VIS_TRI_CLOTH: u32 = 4
+
+/// Canonical Pass 1 `thing_id` namespaces (`0` = sky / miss, matching Floki ray
+/// query and NPR layer conventions).
+pub const VIS_ID_NONE: u32 = 0
+pub const VIS_ID_WORLD_SHELL: u32 = 1
+pub const VIS_ID_THING_BASE: u32 = 0x0001_0000
+pub const VIS_ID_ACTOR_BASE: u32 = 0x0002_0000
+pub const VIS_ID_FORM_BASE: u32 = 0x0003_0000
+
+/// Default geometric depth tolerances (metres) that prevent self-z-fighting
+/// while preserving tight physical separation between nearby surfaces.
+pub const VIS_DEFAULT_BIAS_M: f32 = 0.012
+pub const VIS_ACTOR_BIAS_M: f32 = 0.025
+pub const VIS_DECAL_BIAS_M: f32 = 0.025
+
+/// Sentinel axial depth written for uncovered sub-samples and sky pixels.
+pub const VIS_MISS_DEPTH_M: f32 = 1.0e30
+
+/// Compute workgroup edge dimensions shared by DXR 1.1 and SM 5.1 kernels.
+pub const VIS_THREADGROUP_X: u32 = 8
+pub const VIS_THREADGROUP_Y: u32 = 8
+
+/// Byte sizes and tightly packed vertex stride matching `DxQueryGeometry`.
+pub const VIS_VERTEX_STRIDE_BYTES: u64 = 12
+pub const VIS_CAMERA_BYTES: u64 = 80
+pub const VIS_TRI_META_BYTES: u64 = 8
+pub const VIS_DEPTH_PLANE_BYTES: u64 = 16
+pub const VIS_DEPTH_TAG_BYTES: u64 = 32
+
+/// Exact 4x MSAA rotated-grid sub-sample count and offsets shared bit-for-bit
+/// across DXR 1.1 RayQuery, SM 5.1 fallback, Metal fallback, and CPU oracles.
+pub const VIS_MSAA_SAMPLE_COUNT: u64 = 4
+pub const VIS_MSAA4_OFFSETS: [SampleOffset; 4] = [
+    SampleOffset { x: 0.375, y: 0.125 },
+    SampleOffset { x: 0.875, y: 0.375 },
+    SampleOffset { x: 0.125, y: 0.625 },
+    SampleOffset { x: 0.625, y: 0.875 },
+]
+
+@derive(Eq, std.Show)
+pub enum Error {
+    InvalidLength { expected: u64, actual: u64 },
+    NonFinite,
+    InvalidCamera { field: str },
+    VertexMetaMismatch { vertex_floats: u64, tri_count: u64 },
+}
+
+/// Return the rotated-grid sub-sample offset for sample index `0..4`.
+pub fn msaa4_offset(sample: u64) -> SampleOffset {
+    VIS_MSAA4_OFFSETS[sample % VIS_MSAA_SAMPLE_COUNT]
+}
+
+/// Return the raster-space sub-sample coordinate `(sx, sy)` for pixel `(px, py)`
+/// and rotated-grid sample index `0..4`.
+pub fn msaa4_sample_position(px: u32, py: u32, sample: u64) -> (f32, f32) {
+    let off = msaa4_offset(sample)
+    (px.to_f32() + off.x, py.to_f32() + off.y)
+}
+
+/// Pack four rotated-grid sub-sample coverage flags into the low 4 bits of a `u32` mask.
+pub fn pack_msaa4_mask(active: [bool; 4]) -> u32 {
+    let mask: u32 = 0
+    for j in 0u64..VIS_MSAA_SAMPLE_COUNT {
+        if active[j] { mask |= 1u32 << j.to_u32() }
+    }
+    mask
+}
+
+/// Unpack the low 4 bits of an MSAA coverage mask into four sub-sample flags.
+pub fn unpack_msaa4_mask(mask: u32) -> [bool; 4] {
+    [
+        (mask & 1) != 0,
+        (mask & 2) != 0,
+        (mask & 4) != 0,
+        (mask & 8) != 0,
+    ]
+}
+
+/// Return `true` when sub-sample `sample` (`0..4`) is active in 4-bit `mask`.
+pub fn msaa4_sample_active(mask: u32, sample: u64) -> bool {
+    if sample >= VIS_MSAA_SAMPLE_COUNT { return false }
+    (mask & (1u32 << sample.to_u32())) != 0
+}
+
+/// Bit-exact IEEE-754 binary32 reinterpretation to `u32`.
+pub fn pack_f32_bits(value: f32) -> u32 {
+    std.f32.to_bits(value)
+}
+
+/// Bit-exact IEEE-754 binary32 reconstruction from `u32`.
+pub fn unpack_f32_bits(bits: u32) -> f32 {
+    std.f32.from_bits(bits)
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, value: f32) {
+    out.push_u32_le(std.f32.to_bits(value))
+}
+
+priv fn read_u32_le(mut r: std.bytes.Reader, expected: u64, actual: u64) -> u32 fails { Error } {
+    match r.u32_le() {
+        .Some(word) => word,
+        .None => fail .InvalidLength { expected, actual },
+    }
+}
+
+priv fn read_f32_le(mut r: std.bytes.Reader, expected: u64, actual: u64) -> f32 fails { Error } {
+    std.f32.from_bits(read_u32_le(mut r, expected, actual)?)
+}
+
+/// Byte-exact 80-byte rectilinear camera contract for Pass 1 GPU visibility.
+/// Coordinates are right-handed spatial metres: for raster sub-sample `(sx, sy)`,
+/// the unnormalized ray is `fwd + ((sx - centre) / focal) * right + ((horizon - sy) / focal) * up`.
+/// In fallback compute shaders (`HLSL_FALLBACK_CS51` and `MSL_FALLBACK_KERNEL`),
+/// the final `flags` word carries `tri_count`.
+@repr(C)
+@derive(Eq, abi.C, abi.Metal, abi.Hlsl)
+pub struct Vis3dCamera {
+    pub eye_x: f32
+    pub eye_y: f32
+    pub eye_z: f32
+    pub near_m: f32
+    pub right_x: f32
+    pub right_y: f32
+    pub right_z: f32
+    pub far_m: f32
+    pub up_x: f32
+    pub up_y: f32
+    pub up_z: f32
+    pub centre: f32
+    pub fwd_x: f32
+    pub fwd_y: f32
+    pub fwd_z: f32
+    pub horizon: f32
+    pub focal: f32
+    pub width: u32
+    pub height: u32
+    pub flags: u32
+}
+
+/// Byte-exact 8-byte per-triangle metadata for Pass 1 visibility (`vis_meta[prim_idx]`).
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)
+pub struct Vis3dTriMeta {
+    pub thing_id: u32
+    pub flags: u32
+}
+
+/// Analytical perspective-correct `1/z` plane equation in raster coordinates:
+///   `inv_z(sx, sy) = a * sx + b * sy + c`
+///   `axial_z(sx, sy) = 1.0 / inv_z(sx, sy)` when `inv_z > 1e-6`.
+/// Matches GPU `float4(depth_a, depth_b, depth_c, depth_bias)` (16 bytes).
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)
+pub struct DepthPlane {
+    pub a: f32 = 0.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub bias_m: f32 = 0.0
+}
+
+/// Byte-exact 32-byte Pass 2 visibility tag carried by rasterized paths.
+/// Matches the 32-byte GPU tail `(float4 depth_plane, uint thing_id, uint depth_mode, uint pad0, uint pad1)`.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)
+pub struct DepthTag {
+    pub depth_a: f32 = 0.0
+    pub depth_b: f32 = 0.0
+    pub depth_c: f32 = 0.0
+    pub depth_bias: f32 = 0.0
+    pub thing_id: u32 = 0
+    pub mode: u32 = 0
+    pub reserved0: u32 = 0
+    pub reserved1: u32 = 0
+}
+
+/// Construct a `Vis3dCamera` from orthonormal spatial axes, eye, frustum, and raster gate.
+pub fn Vis3dCamera.new(
+    eye: Vis3dVec3,
+    right: Vis3dVec3,
+    up: Vis3dVec3,
+    fwd: Vis3dVec3,
+    near_m: f32,
+    far_m: f32,
+    centre: f32,
+    horizon: f32,
+    focal: f32,
+    width: u32,
+    height: u32,
+) -> Vis3dCamera {
+    Vis3dCamera {
+        eye_x: eye.x, eye_y: eye.y, eye_z: eye.z, near_m,
+        right_x: right.x, right_y: right.y, right_z: right.z, far_m,
+        up_x: up.x, up_y: up.y, up_z: up.z, centre,
+        fwd_x: fwd.x, fwd_y: fwd.y, fwd_z: fwd.z, horizon,
+        focal, width, height, flags: 0,
+    }
+}
+
+/// Return a copy of `cam` with an updated `flags` word.
+pub fn Vis3dCamera.with_flags(cam: Vis3dCamera, flags: u32) -> Vis3dCamera {
+    Vis3dCamera {
+        eye_x: cam.eye_x, eye_y: cam.eye_y, eye_z: cam.eye_z, near_m: cam.near_m,
+        right_x: cam.right_x, right_y: cam.right_y, right_z: cam.right_z, far_m: cam.far_m,
+        up_x: cam.up_x, up_y: cam.up_y, up_z: cam.up_z, centre: cam.centre,
+        fwd_x: cam.fwd_x, fwd_y: cam.fwd_y, fwd_z: cam.fwd_z, horizon: cam.horizon,
+        focal: cam.focal, width: cam.width, height: cam.height, flags,
+    }
+}
+
+/// Return a copy of `cam` with `tri_count` stored in the final constant-buffer
+/// word for `HLSL_FALLBACK_CS51` and `MSL_FALLBACK_KERNEL`.
+pub fn Vis3dCamera.with_tri_count(cam: Vis3dCamera, tri_count: u32) -> Vis3dCamera {
+    cam.with_flags(tri_count)
+}
+
+/// Camera eye in right-handed spatial metres.
+pub fn Vis3dCamera.eye(cam: Vis3dCamera) -> Vis3dVec3 {
+    Vis3dVec3.new(cam.eye_x, cam.eye_y, cam.eye_z)
+}
+
+/// Camera basis right vector.
+pub fn Vis3dCamera.right(cam: Vis3dCamera) -> Vis3dVec3 {
+    Vis3dVec3.new(cam.right_x, cam.right_y, cam.right_z)
+}
+
+/// Camera basis up vector.
+pub fn Vis3dCamera.up(cam: Vis3dCamera) -> Vis3dVec3 {
+    Vis3dVec3.new(cam.up_x, cam.up_y, cam.up_z)
+}
+
+/// Camera basis forward vector.
+pub fn Vis3dCamera.forward(cam: Vis3dCamera) -> Vis3dVec3 {
+    Vis3dVec3.new(cam.fwd_x, cam.fwd_y, cam.fwd_z)
+}
+
+/// Validate finite scalars, positive focal/frustum bounds, and nonzero extent.
+pub fn Vis3dCamera.validate(cam: Vis3dCamera) -> () fails { Error } {
+    if !cam.eye().is_finite() || !cam.right().is_finite() || !cam.up().is_finite() || !cam.forward().is_finite() {
+        fail .NonFinite
+    }
+    if !std.f32.is_finite(cam.near_m) || !std.f32.is_finite(cam.far_m) ||
+        !std.f32.is_finite(cam.centre) || !std.f32.is_finite(cam.horizon) || !std.f32.is_finite(cam.focal) {
+        fail .NonFinite
+    }
+    if cam.near_m <= 0.0 || cam.far_m <= cam.near_m { fail .InvalidCamera { field: "frustum" } }
+    if cam.focal <= 1.0e-4 { fail .InvalidCamera { field: "focal" } }
+    if cam.width == 0 || cam.height == 0 { fail .InvalidCamera { field: "extent" } }
+    if cam.right().length_sq() <= 1.0e-6 || cam.up().length_sq() <= 1.0e-6 || cam.forward().length_sq() <= 1.0e-6 {
+        fail .InvalidCamera { field: "basis" }
+    }
+}
+
+/// Compute compute-dispatch `(groups_x, groups_y)` for 8x8 visibility kernels.
+pub fn Vis3dCamera.dispatch_groups(cam: Vis3dCamera) -> (u32, u32) {
+    let gx = (cam.width + VIS_THREADGROUP_X - 1) / VIS_THREADGROUP_X
+    let gy = (cam.height + VIS_THREADGROUP_Y - 1) / VIS_THREADGROUP_Y
+    (gx, gy)
+}
+
+/// Compute the unit ray direction and unnormalized ray length `len_r` at raster
+/// sub-sample `(sx, sy)`. With orthonormal `(right, up, forward)`, axial depth is
+/// `ray_t / len_r` and near/far ray bounds are `near_m * len_r` and `far_m * len_r`.
+pub fn Vis3dCamera.ray(cam: Vis3dCamera, sx: f32, sy: f32) -> (Vis3dVec3, f32) {
+    let rx = (sx - cam.centre) / cam.focal
+    let ry = (cam.horizon - sy) / cam.focal
+    let unnorm = cam.forward().add(cam.right().scale(rx)).add(cam.up().scale(ry))
+    let len_r = unnorm.length()
+    if len_r <= 1.0e-7 { return (cam.forward(), 1.0) }
+    (unnorm.scale(1.0 / len_r), len_r)
+}
+
+/// Project spatial 3D point `p` to `(sx, sy, axial_z)` when in front of the
+/// camera (`axial_z > 1e-5`).
+pub fn Vis3dCamera.project(cam: Vis3dCamera, p: Vis3dVec3) -> Option<(f32, f32, f32)> {
+    let v = p.sub(cam.eye())
+    let z = v.dot(cam.forward())
+    if !std.f32.is_finite(z) || z <= 1.0e-5 { return .None }
+    let k = cam.focal / z
+    let sx = cam.centre + v.dot(cam.right()) * k
+    let sy = cam.horizon - v.dot(cam.up()) * k
+    .Some((sx, sy, z))
+}
+
+/// Serialize `cam` into its exact 80-byte little-endian constant-buffer image.
+pub fn Vis3dCamera.to_bytes_le(cam: Vis3dCamera) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VIS_CAMERA_BYTES)
+    push_f32_le(mut out, cam.eye_x)
+    push_f32_le(mut out, cam.eye_y)
+    push_f32_le(mut out, cam.eye_z)
+    push_f32_le(mut out, cam.near_m)
+    push_f32_le(mut out, cam.right_x)
+    push_f32_le(mut out, cam.right_y)
+    push_f32_le(mut out, cam.right_z)
+    push_f32_le(mut out, cam.far_m)
+    push_f32_le(mut out, cam.up_x)
+    push_f32_le(mut out, cam.up_y)
+    push_f32_le(mut out, cam.up_z)
+    push_f32_le(mut out, cam.centre)
+    push_f32_le(mut out, cam.fwd_x)
+    push_f32_le(mut out, cam.fwd_y)
+    push_f32_le(mut out, cam.fwd_z)
+    push_f32_le(mut out, cam.horizon)
+    push_f32_le(mut out, cam.focal)
+    out.push_u32_le(cam.width)
+    out.push_u32_le(cam.height)
+    out.push_u32_le(cam.flags)
+    out
+}
+
+/// Decode an exact 80-byte little-endian `Vis3dCamera` buffer.
+pub fn Vis3dCamera.from_bytes_le(bytes: [u8]) -> Vis3dCamera fails { Error } {
+    if bytes.len() != VIS_CAMERA_BYTES {
+        fail .InvalidLength { expected: VIS_CAMERA_BYTES, actual: bytes.len() }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let actual = bytes.len()
+    Vis3dCamera {
+        eye_x: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        eye_y: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        eye_z: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        near_m: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        right_x: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        right_y: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        right_z: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        far_m: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        up_x: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        up_y: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        up_z: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        centre: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        fwd_x: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        fwd_y: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        fwd_z: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        horizon: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        focal: read_f32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        width: read_u32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        height: read_u32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+        flags: read_u32_le(mut r, VIS_CAMERA_BYTES, actual)?,
+    }
+}
+
+/// Serialize `meta` into its exact 8-byte little-endian structured-buffer image.
+pub fn Vis3dTriMeta.to_bytes_le(meta: Vis3dTriMeta) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VIS_TRI_META_BYTES)
+    out.push_u32_le(meta.thing_id)
+    out.push_u32_le(meta.flags)
+    out
+}
+
+/// Decode an exact 8-byte little-endian `Vis3dTriMeta` buffer.
+pub fn Vis3dTriMeta.from_bytes_le(bytes: [u8]) -> Vis3dTriMeta fails { Error } {
+    if bytes.len() != VIS_TRI_META_BYTES {
+        fail .InvalidLength { expected: VIS_TRI_META_BYTES, actual: bytes.len() }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let actual = bytes.len()
+    Vis3dTriMeta {
+        thing_id: read_u32_le(mut r, VIS_TRI_META_BYTES, actual)?,
+        flags: read_u32_le(mut r, VIS_TRI_META_BYTES, actual)?,
+    }
+}
+
+/// Zero `DepthPlane` (all coefficients and bias set to 0).
+pub fn DepthPlane.zero() -> DepthPlane {
+    DepthPlane {}
+}
+
+/// Construct a constant-axial-depth `DepthPlane` (`1/z = 1/z_m`).
+pub fn DepthPlane.from_const_depth(z_m: f32, bias_m: f32) -> DepthPlane {
+    if !std.f32.is_finite(z_m) || !std.f32.is_finite(bias_m) || z_m <= 1.0e-4 {
+        return DepthPlane.zero()
+    }
+    DepthPlane { a: 0.0, b: 0.0, c: 1.0 / z_m, bias_m }
+}
+
+/// Construct an exact perspective-correct `1/z` plane for 3D plane `(p0, normal)`
+/// in `cam`. Falls back cleanly to constant axial depth at `p0` when the camera
+/// lies edge-on to the plane.
+pub fn DepthPlane.from_plane(
+    cam: Vis3dCamera,
+    p0: Vis3dVec3,
+    normal: Vis3dVec3,
+    bias_m: f32,
+) -> DepthPlane {
+    if cam.focal <= 1.0e-4 { return DepthPlane.zero() }
+    let nlen = normal.length()
+    let z_ref = p0.sub(cam.eye()).dot(cam.forward())
+    if !std.f32.is_finite(nlen) || nlen <= 1.0e-6 {
+        return DepthPlane.from_const_depth(z_ref, bias_m)
+    }
+    let n = normal.scale(1.0 / nlen)
+    let denom = p0.sub(cam.eye()).dot(n)
+    if !std.f32.is_finite(denom) || std.f32.abs(denom) < 1.0e-4 {
+        return DepthPlane.from_const_depth(z_ref, bias_m)
+    }
+    let rn = cam.right().dot(n)
+    let un = cam.up().dot(n)
+    let fn_ = cam.forward().dot(n)
+    let inv_d = 1.0 / denom
+    let inv_f = 1.0 / cam.focal
+    let a = rn * inv_f * inv_d
+    let b = -un * inv_f * inv_d
+    let c = (fn_ - cam.centre * inv_f * rn + cam.horizon * inv_f * un) * inv_d
+    if !std.f32.is_finite(a) || !std.f32.is_finite(b) || !std.f32.is_finite(c) || !std.f32.is_finite(bias_m) {
+        return DepthPlane.from_const_depth(z_ref, bias_m)
+    }
+    DepthPlane { a, b, c, bias_m }
+}
+
+/// Construct an exact camera-facing 3D plane containing segment `(a, b)`.
+/// Well-conditioned for thin 3D strokes, beams, rails, and edges.
+pub fn DepthPlane.from_beam(
+    cam: Vis3dCamera,
+    a: Vis3dVec3,
+    b: Vis3dVec3,
+    bias_m: f32,
+) -> DepthPlane {
+    let ab = b.sub(a)
+    let mid = a.lerp(b, 0.5)
+    let to_eye = cam.eye().sub(mid)
+    let side = ab.cross(to_eye)
+    let n = side.cross(ab)
+    if n.length_sq() > 1.0e-10 {
+        return DepthPlane.from_plane(cam, mid, n, bias_m)
+    }
+    let za = a.sub(cam.eye()).dot(cam.forward())
+    let zb = b.sub(cam.eye()).dot(cam.forward())
+    let z = if za > 1.0e-4 && zb > 1.0e-4 {
+        std.num.min(za, zb)
+    } else if za > 1.0e-4 { za } else { zb }
+    DepthPlane.from_const_depth(z, bias_m)
+}
+
+/// Evaluate perspective-correct `1/z` at raster sub-sample `(sx, sy)`.
+pub fn DepthPlane.eval_inv_z(plane: DepthPlane, sx: f32, sy: f32) -> f32 {
+    plane.a * sx + plane.b * sy + plane.c
+}
+
+/// Evaluate axial camera depth `z` (metres) at `(sx, sy)`, returning `.None`
+/// when behind the camera (`inv_z <= 1e-6`).
+pub fn DepthPlane.eval_z(plane: DepthPlane, sx: f32, sy: f32) -> Option<f32> {
+    let inv = plane.eval_inv_z(sx, sy)
+    if !std.f32.is_finite(inv) || inv <= 1.0e-6 { return .None }
+    .Some(1.0 / inv)
+}
+
+/// Serialize `plane` into its exact 16-byte little-endian `float4` image.
+pub fn DepthPlane.to_bytes_le(plane: DepthPlane) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VIS_DEPTH_PLANE_BYTES)
+    push_f32_le(mut out, plane.a)
+    push_f32_le(mut out, plane.b)
+    push_f32_le(mut out, plane.c)
+    push_f32_le(mut out, plane.bias_m)
+    out
+}
+
+/// Decode an exact 16-byte little-endian `DepthPlane` buffer.
+pub fn DepthPlane.from_bytes_le(bytes: [u8]) -> DepthPlane fails { Error } {
+    if bytes.len() != VIS_DEPTH_PLANE_BYTES {
+        fail .InvalidLength { expected: VIS_DEPTH_PLANE_BYTES, actual: bytes.len() }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let actual = bytes.len()
+    DepthPlane {
+        a: read_f32_le(mut r, VIS_DEPTH_PLANE_BYTES, actual)?,
+        b: read_f32_le(mut r, VIS_DEPTH_PLANE_BYTES, actual)?,
+        c: read_f32_le(mut r, VIS_DEPTH_PLANE_BYTES, actual)?,
+        bias_m: read_f32_le(mut r, VIS_DEPTH_PLANE_BYTES, actual)?,
+    }
+}
+
+/// Construct a disabled `DepthTag` (`VIS_MODE_NONE`).
+pub fn DepthTag.none() -> DepthTag {
+    DepthTag {}
+}
+
+/// Build a `DepthTag` from a precomputed `DepthPlane`, `thing_id`, and `mode`.
+pub fn DepthTag.from_depth_plane(plane: DepthPlane, thing_id: u32, mode: u32) -> DepthTag {
+    if mode == VIS_MODE_NONE { return DepthTag.none() }
+    if plane.a == 0.0 && plane.b == 0.0 && plane.c == 0.0 { return DepthTag.none() }
+    DepthTag {
+        depth_a: plane.a,
+        depth_b: plane.b,
+        depth_c: plane.c,
+        depth_bias: plane.bias_m,
+        thing_id,
+        mode,
+        reserved0: 0,
+        reserved1: 0,
+    }
+}
+
+/// Extract the underlying `DepthPlane` from `tag`.
+pub fn DepthTag.plane(tag: DepthTag) -> DepthPlane {
+    DepthPlane { a: tag.depth_a, b: tag.depth_b, c: tag.depth_c, bias_m: tag.depth_bias }
+}
+
+/// Construct a constant-axial-depth `DepthTag` (`1/z = 1/z_m`).
+pub fn DepthTag.from_const_depth(thing_id: u32, mode: u32, z_m: f32, bias_m: f32) -> DepthTag {
+    if mode == VIS_MODE_NONE { return DepthTag.none() }
+    DepthTag.from_depth_plane(DepthPlane.from_const_depth(z_m, bias_m), thing_id, mode)
+}
+
+/// Construct an exact perspective-correct `1/z` `DepthTag` for 3D plane `(p0, normal)` in `cam`.
+pub fn DepthTag.from_plane(
+    cam: Vis3dCamera,
+    thing_id: u32,
+    mode: u32,
+    p0: Vis3dVec3,
+    normal: Vis3dVec3,
+    bias_m: f32,
+) -> DepthTag {
+    if mode == VIS_MODE_NONE { return DepthTag.none() }
+    DepthTag.from_depth_plane(DepthPlane.from_plane(cam, p0, normal, bias_m), thing_id, mode)
+}
+
+/// Construct an exact camera-facing `DepthTag` containing segment `(a, b)`.
+pub fn DepthTag.from_beam(
+    cam: Vis3dCamera,
+    thing_id: u32,
+    mode: u32,
+    a: Vis3dVec3,
+    b: Vis3dVec3,
+    bias_m: f32,
+) -> DepthTag {
+    if mode == VIS_MODE_NONE { return DepthTag.none() }
+    DepthTag.from_depth_plane(DepthPlane.from_beam(cam, a, b, bias_m), thing_id, mode)
+}
+
+/// Evaluate perspective-correct `1/z` at raster sub-sample `(sx, sy)`.
+pub fn DepthTag.eval_inv_z(tag: DepthTag, sx: f32, sy: f32) -> f32 {
+    tag.plane().eval_inv_z(sx, sy)
+}
+
+/// Evaluate axial camera depth `z` (metres) at `(sx, sy)`, returning `.None` if behind camera.
+pub fn DepthTag.eval_z(tag: DepthTag, sx: f32, sy: f32) -> Option<f32> {
+    tag.plane().eval_z(sx, sy)
+}
+
+/// Reference Pass 2 single sub-sample visibility test matching the GPU gate.
+pub fn DepthTag.passes_sample(tag: DepthTag, sx: f32, sy: f32, scene_z: f32, scene_id: u32) -> bool {
+    if tag.mode == VIS_MODE_NONE { return true }
+    if (tag.mode == VIS_MODE_DEPTH_ID || tag.mode == VIS_MODE_DECAL_ON_OWNER) &&
+        tag.thing_id != VIS_ID_NONE && scene_id == tag.thing_id {
+        return true
+    }
+    let .Some(pz) = tag.eval_z(sx, sy) else { return false }
+    if scene_id == VIS_ID_NONE { return true }
+    pz <= scene_z + tag.depth_bias
+}
+
+/// Reference Pass 2 4x MSAA rotated-grid visibility gate returning the surviving
+/// 4-bit sub-sample coverage mask for pixel `(px, py)`.
+pub fn DepthTag.gate_msaa4(
+    tag: DepthTag,
+    px: u32,
+    py: u32,
+    hit_mask: u32,
+    scene_depths: [f32; 4],
+    scene_ids: [u32; 4],
+) -> u32 {
+    if tag.mode == VIS_MODE_NONE || hit_mask == 0 { return hit_mask & 0xF }
+    let keep: u32 = 0
+    for j in 0u64..VIS_MSAA_SAMPLE_COUNT {
+        let bit = 1u32 << j.to_u32()
+        if (hit_mask & bit) == 0 { continue }
+        let (sx, sy) = msaa4_sample_position(px, py, j)
+        if tag.passes_sample(sx, sy, scene_depths[j], scene_ids[j]) {
+            keep |= bit
+        }
+    }
+    keep
+}
+
+/// Serialize `tag` into its exact 32-byte little-endian GPU visibility tail.
+pub fn DepthTag.to_bytes_le(tag: DepthTag) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VIS_DEPTH_TAG_BYTES)
+    push_f32_le(mut out, tag.depth_a)
+    push_f32_le(mut out, tag.depth_b)
+    push_f32_le(mut out, tag.depth_c)
+    push_f32_le(mut out, tag.depth_bias)
+    out.push_u32_le(tag.thing_id)
+    out.push_u32_le(tag.mode)
+    out.push_u32_le(tag.reserved0)
+    out.push_u32_le(tag.reserved1)
+    out
+}
+
+/// Decode an exact 32-byte little-endian `DepthTag` buffer.
+pub fn DepthTag.from_bytes_le(bytes: [u8]) -> DepthTag fails { Error } {
+    if bytes.len() != VIS_DEPTH_TAG_BYTES {
+        fail .InvalidLength { expected: VIS_DEPTH_TAG_BYTES, actual: bytes.len() }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let actual = bytes.len()
+    DepthTag {
+        depth_a: read_f32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        depth_b: read_f32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        depth_c: read_f32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        depth_bias: read_f32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        thing_id: read_u32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        mode: read_u32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        reserved0: read_u32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+        reserved1: read_u32_le(mut r, VIS_DEPTH_TAG_BYTES, actual)?,
+    }
+}
+
+/// Generate the canonical C11 ABI header with `_Static_assert` layout checks.
+pub fn c_header() -> str {
+    abi.c_header("FLOKI_VISIBILITY_ABI_H", [
+        abi.C.c_decl(Option<Vis3dVec3>.None),
+        abi.C.c_decl(Option<SampleOffset>.None),
+        abi.C.c_decl(Option<Vis3dCamera>.None),
+        abi.C.c_decl(Option<Vis3dTriMeta>.None),
+        abi.C.c_decl(Option<DepthPlane>.None),
+        abi.C.c_decl(Option<DepthTag>.None),
+    ])
+}
+
+/// Generate the canonical HLSL ABI declarations for scalar-packed buffers.
+pub fn hlsl_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<Vis3dVec3>.None),
+        abi.Hlsl.hlsl_decl(Option<SampleOffset>.None),
+        abi.Hlsl.hlsl_decl(Option<Vis3dCamera>.None),
+        abi.Hlsl.hlsl_decl(Option<Vis3dTriMeta>.None),
+        abi.Hlsl.hlsl_decl(Option<DepthPlane>.None),
+        abi.Hlsl.hlsl_decl(Option<DepthTag>.None),
+    ])
+}
+
+/// Generate the canonical Metal Shading Language ABI declarations.
+pub fn metal_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<Vis3dVec3>.None),
+        abi.Metal.metal_decl(Option<SampleOffset>.None),
+        abi.Metal.metal_decl(Option<Vis3dCamera>.None),
+        abi.Metal.metal_decl(Option<Vis3dTriMeta>.None),
+        abi.Metal.metal_decl(Option<DepthPlane>.None),
+        abi.Metal.metal_decl(Option<DepthTag>.None),
+    ])
+}

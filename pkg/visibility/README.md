@@ -1,0 +1,21 @@
+# Floki visibility
+
+`floki_visibility` is the canonical, zero-duplication Pure Blood library package for Pass 1 3D GPU per-pixel visibility (Direct3D 12 SM 6.5 DXR 1.1 Inline RayQuery, Direct3D 12 SM 5.1 fallback compute, and Metal 3 fallback compute) and Pass 2 perspective-correct `1/z` visibility gating.
+
+It declares zero host capabilities (`caps: []`), zero FFI imports, zero `std.Unsafe`, and zero internal Floki workspace dependencies beyond the pinned Blood `abi` package, so downstream repositories can import `pkg/visibility` directly via a `.Git` dependency without pulling in CLI, desktop, or native host adapters.
+
+## Exports
+
+- **ABI records (`abi.blood`, `vec3.blood`):** `@repr(C)` `Vis3dVec3` (12 bytes), `SampleOffset` (8 bytes), `Vis3dCamera` (80 bytes), `Vis3dTriMeta` (8 bytes), `DepthPlane` (16 bytes), and `DepthTag` (32 bytes), deriving `Eq`, `abi.C`, `abi.Metal`, and `abi.Hlsl` (plus `Copy` on records up to 64 bytes), along with `c_header()`, `hlsl_header()`, `metal_header()`, and bit-exact little-endian `to_bytes_le` / `from_bytes_le` codecs.
+- **4x MSAA rotated grid (`abi.blood`):** `VIS_MSAA4_OFFSETS` (`(0.375, 0.125)`, `(0.875, 0.375)`, `(0.125, 0.625)`, `(0.625, 0.875)`), sub-sample coordinate helpers, and 4-bit coverage mask helpers shared across all GPU backends and CPU oracles.
+- **Analytical perspective `1/z` math (`abi.blood`):** `DepthPlane.from_const_depth`, `DepthPlane.from_plane`, `DepthPlane.from_beam`, `DepthTag.eval_inv_z`, `DepthTag.eval_z`, `DepthTag.passes_sample`, and `DepthTag.gate_msaa4`.
+- **Scene builders and CPU oracle (`scene.blood`):** `Vis3dScene` tightly packed `f32x3` triangle streams (`push_tri`, `push_quad`, `push_poly`, `push_box`, `push_ellipsoid`, `push_capsule`), binary upload packers, and a deterministic CPU Moller-Trumbore reference tracer (`trace_ray`, `trace_pixel_msaa4`).
+- **Canonical GPU shader sources (`shaders.blood`):** `HLSL_RAYQUERY_CS65` (`cs_6_5`, entry `floki_vis_rayquery`), `HLSL_FALLBACK_CS51` (`cs_5_1`, entry `floki_vis_fallback`), and `MSL_FALLBACK_KERNEL` (Metal 3 compute, entry `floki_vis_fallback`).
+
+## Offline verification
+
+Run the CPU suite without a GPU or host capabilities:
+
+```sh
+blood --frozen test pkg/visibility
+```
