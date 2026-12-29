@@ -28,7 +28,7 @@ The two queries return 50 mm and 35 mm. Saving preserves revision 0. The batch a
 ./floki session examples/room.json --name lab --state lab.session --call floki_measure '{"session":"lab","expectedRev":2}'
 ```
 
-Every tool returns `ok`, `code`, `session`, `revision`, `digest` and a `data` object. Exit status 0 indicates success, 1 indicates an execution or QA failure and 2 indicates incorrect CLI usage. Invalid startup inputs and I/O errors go to stderr. Standalone `session --api SEARCH` prints the registry directly and needs no world.
+Every tool returns `ok`, `code`, `session`, `revision`, `digest` and a `data` object; when `ok` is `false`, the reply also includes an actionable `fix` string naming the concrete recovery step. Exit status 0 indicates success, 1 indicates an execution or QA failure and 2 indicates incorrect CLI usage. Invalid startup inputs and I/O errors go to stderr. Standalone `session --api SEARCH` prints the registry directly and needs no world, and `floki help session --json` / `floki help daemon --json` provide compact offline references.
 
 ## Keep a session warm
 
@@ -55,7 +55,7 @@ Clients using the [2025-11-25 lifecycle](https://modelcontextprotocol.io/specifi
 {"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/exposure"}}}
 ```
 
-Use a string or integer request ID. Each [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) message must be one UTF-8 object terminated by LF. CRLF also works. A partial final line is rejected. Notifications produce no reply. A malformed envelope or unknown method returns a [JSON-RPC error](https://www.jsonrpc.org/specification). A rejected tool operation returns `isError: true` with the same receipt in `structuredContent` and serialized text.
+Use a string or integer request ID. Each [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) message must be one UTF-8 object terminated by LF. CRLF also works. A partial final line is rejected. Notifications produce no reply. A malformed envelope or unknown method returns a [JSON-RPC error](https://www.jsonrpc.org/specification) carrying a recovery hint in `error.data.fix`. A rejected tool operation returns `isError: true` with the same `SessionReply` (including `fix`) in `structuredContent` and serialized text.
 
 A connection processes one request at a time. Closing stdin ends it. The daemon reads the world once, while an embedding host can call `serve_session` again with the same in-memory session. A fresh process needs the original world plus `--state` to resume. The name identifies a project within the host. Anyone with access to the pipe has the host's granted permissions. Use a private working directory and trusted launcher.
 

@@ -4,7 +4,11 @@ For a Blood host with a drained encoder report, the [paired movie adapters](../.
 
 Build [the CLI](../../README.md#get-started) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
 
-The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world.
+The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world. See [ADR 0001](../../docs/adr/0001-coupled-pure-blood-cinema-architecture.md), the [Floki agent skill](../../skills/floki/SKILL.md), [measured benchmarks](../../docs/benchmarks.md), and [current limits](../../docs/limits.md).
+
+## Built-in module help
+
+Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
 
 ## Replay Tide Tower offline
 
@@ -350,9 +354,17 @@ Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the native de
 
 The JSON [frame receipt](production.blood) includes `rgba_sha256` for the decoded pixels and `identity_sha256` for the scene, shot, time, extent and pixels together. Use the latter for a reviewed frame target. Benchmarks return the same fields without publishing a PNG.
 
-## Exit codes
+## Exit codes and structured error fix hints
 
 Successful one-shot reports use JSON and exit 0. The MCP daemon exchanges JSON-RPC messages for the life of a connection. Status 1 denotes invalid data, a failed check, unavailable hardware or an I/O failure. Status 2 denotes incorrect command syntax. See the [command parser](cli.blood) and [frame selection rules](jobs.blood) for exact arguments.
+
+Structured JSON error responses include an additive, deterministic `"fix"` string with an actionable recovery step without changing existing field names:
+
+- `floki verify` manifest/preflight failure objects (`{"passed":false,"manifest_error":...,"fix":...}`)
+- `floki session` and MCP `tools/call` `SessionReply` rejections (optional top-level `"fix"` field, omitted when `ok` is `true`)
+- MCP JSON-RPC 2.0 protocol errors (`error.data.fix`)
+- `floki candidate-plan` / `floki audit-candidate` preflight failures (`"fix"` beside `"holds"`)
+- `floki help <unknown> --json` errors (`"fix"` beside `"available"`)
 
 ## Inspect an offline asset pack
 
@@ -374,7 +386,7 @@ The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Obj
 
 The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. It checks both camera clocks and the first sample of each contact against the same exposure.
 
-The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md) and [security policy](../../.github/SECURITY.md) at their published paths.
+The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
 
 ## Review a Windows v1 frame plan
 
