@@ -1,0 +1,283 @@
+namespace floki_xr
+
+priv fn run_60_frame_vr_session() -> (str, u64, u64, u64, u64, Option<XrSpatialAnchor>) fails { Error } {
+    let profile = HeadsetProfile.vision_pro()
+    let origin_mm = floki_graph.point_mm(50_000_000, 1200, -30_000_000)
+    let runtime = MockOpenXrRuntime.new(profile)
+    let driver = XrSessionDriver.new(profile, 0.05, origin_mm)?
+
+    driver.initialize(mut runtime, "FlokiXR60Frame")?
+    assert driver.state == .Idle && !driver.session_running
+
+    // Transition Idle -> Ready -> Synchronized -> Visible -> Focused.
+    runtime.push_state_event(.Ready)
+    runtime.push_state_event(.Synchronized)
+    runtime.push_state_event(.Visible)
+    runtime.push_state_event(.Focused)
+    assert driver.poll_events(mut runtime)? == 4
+    assert driver.state == .Focused && driver.session_running
+    assert runtime.begin_session_count == 1
+
+    let pinch_anchor: Option<XrSpatialAnchor> = .None
+    let saw_pinch_grab = false
+
+    for i in 0u64..60u64 {
+        let (gu, gv) = MockOpenXrRuntime.gaze_uv_at(i)
+        let was_pinching = driver.right_pinching
+        let out = driver.step_frame(
+            mut runtime,
+            .EyeTrackedFoveated { gaze_u: gu, gaze_v: gv },
+            4_500_000,
+        )?
+        assert out.timing.rendered && !out.timing.dropped_frame && !out.timing.reprojection_needed
+        let .Some(lf) = out.left_foveation else { assert false; return ("", 0, 0, 0, 0, .None) }
+        assert lf.shading_savings_fraction >= 0.45
+
+        if out.right_hand_gesture is .Some(g) {
+            if !was_pinching && g.pinching {
+                saw_pinch_grab = true
+                // Queue a haptic confirmation pulse (intentionally over-amplitude 1.5 to verify safety clamp).
+                driver.queue_haptic(XrHapticPulse {
+                    side: .Right,
+                    action_handle: 0x9001,
+                    subaction_path: 0x9002,
+                    duration_ns: 25_000_000,
+                    frequency_hz: 240.0,
+                    amplitude: 1.5,
+                })?
+                // Persist an LWC i64 mm spatial anchor at the pinch point.
+                let anchor_pose = XrPosef {
+                    orientation: XrQuaternionf {},
+                    position: XrVector3f { x: 0.16, y: 1.28, z: -0.45 },
+                }
+                pinch_anchor = .Some(driver.create_anchor(
+                    1, "pinch_grab_anchor", anchor_pose, out.timing.predicted_display_time_ns,
+                )?)
+            }
+        }
+    }
+    assert saw_pinch_grab
+
+    // Graceful stop and shutdown.
+    runtime.push_state_event(.Stopping)
+    runtime.push_state_event(.Idle)
+    runtime.push_state_event(.Exiting)
+    assert driver.poll_events(mut runtime)? == 3
+    assert !driver.session_running && runtime.end_session_count == 1
+    driver.shutdown(mut runtime)?
+    assert runtime.destroyed_sessions == 1 && runtime.destroyed_instances == 1
+
+    (
+        driver.telemetry_blake3_hex(),
+        driver.rendered_frame_count,
+        runtime.submitted_layer_count,
+        runtime.recorded_haptics.len(),
+        driver.anchors.len(),
+        pinch_anchor,
+    )
+}
+
+test "XrSessionState transitions, 26-joint hand kinematics, gestures, haptics, and LWC spatial anchors" {
+    // Verify exact Khronos XrSessionState codes 0..8 and transitions.
+    for code in 0i32..9i32 {
+        let .Some(st) = XrSessionState.from_code(code) else { assert false; return }
+        assert st.code() == code
+        assert st.label().starts_with("XR_SESSION_STATE_")
+    }
+    assert XrSessionState.from_code(99).is_none()
+    assert !XrSessionState.Idle.can_render() && !XrSessionState.Synchronized.can_render()
+    assert XrSessionState.Visible.can_render() && XrSessionState.Focused.can_render()
+    assert !XrSessionState.Visible.has_input_focus() && XrSessionState.Focused.has_input_focus()
+    assert XrSessionState.Ready.can_transition_to(.Synchronized)
+    assert !XrSessionState.Idle.can_transition_to(.Focused)
+
+    // Verify all 26 Khronos XR_EXT_hand_tracking joints round-trip 0..25 with exact parent chain.
+    let child_count: u64 = 0
+    for idx in 0u64..XR_HAND_JOINT_COUNT_EXT {
+        let .Some(j) = XrHandJoint.from_index(idx) else { assert false; return }
+        assert j.index() == idx
+        if j.parent().is_some() { child_count += 1 }
+    }
+    assert child_count == 25
+    assert XrHandJoint.from_index(26).is_none()
+
+    // Biomechanical bone validation & gesture recognition on open, pinch, fist, and point poses.
+    let wrist = XrPosef { orientation: XrQuaternionf {}, position: XrVector3f { x: 0.2, y: 1.3, z: -0.35 } }
+    let open_hand = XrHandSkeleton.procedural_pose(.Right, wrist, 0.0, 0.0, false)?
+    let open_bones = open_hand.validate_bone_lengths()
+    assert open_bones.valid && open_bones.checked_bones == 25 && open_bones.invalid_bones == 0
+    let g_open = open_hand.evaluate_gestures(false)?
+    assert !g_open.pinching && g_open.pinch_strength < 0.25 && !g_open.grabbing && g_open.grip_curl < 0.15
+
+    let pinch_hand = XrHandSkeleton.procedural_pose(.Right, wrist, 1.0, 0.0, false)?
+    assert pinch_hand.validate_bone_lengths().valid
+    let g_pinch = pinch_hand.evaluate_gestures(false)?
+    assert g_pinch.pinching && g_pinch.pinch_strength > 0.80 && g_pinch.pinch_distance_m <= XR_PINCH_ENTER_M
+
+    // Hysteresis test at intermediate pinch distance (0.027 m between enter 0.022 m and exit 0.032 m).
+    let mid_hand = pinch_hand.clone()
+    let itip = mid_hand.joints[XrHandJoint.IndexTip.index()].pose.position
+    mid_hand.joints[XrHandJoint.ThumbTip.index()].pose.position = XrVector3f {
+        x: itip.x,
+        y: itip.y - 0.027,
+        z: itip.z,
+    }
+    assert !mid_hand.evaluate_gestures(false)?.pinching
+    assert mid_hand.evaluate_gestures(true)?.pinching
+
+    let fist_hand = XrHandSkeleton.procedural_pose(.Right, wrist, 0.0, 1.0, false)?
+    assert fist_hand.validate_bone_lengths().valid
+    let g_fist = fist_hand.evaluate_gestures(false)?
+    assert g_fist.grabbing && g_fist.grip_curl >= XR_GRAB_CURL_THRESHOLD
+
+    let point_hand = XrHandSkeleton.procedural_pose(.Right, wrist, 0.0, 0.0, true)?
+    assert point_hand.validate_bone_lengths().valid
+    let g_point = point_hand.evaluate_gestures(false)?
+    assert g_point.pointing && std.f64.abs(g_point.point_direction.length() - 1.0) < 1e-6
+
+    // Corrupted bone length fails biomechanical validation cleanly.
+    let broken_hand = open_hand.clone()
+    broken_hand.joints[XrHandJoint.IndexTip.index()].pose.position.z -= 1.0
+    let broken_val = broken_hand.validate_bone_lengths()
+    assert !broken_val.valid && broken_val.invalid_bones >= 1
+
+    // LWC i64 mm spatial anchor planetary precision round-trip across origin shift.
+    let origin_a = floki_graph.point_mm(100_000_000_000, 0, -250_000_000_000)
+    let anchor = XrSpatialAnchor.from_local_pose(
+        42,
+        "workbench_tool",
+        XrPosef { orientation: XrQuaternionf {}, position: XrVector3f { x: 1.250, y: 0.850, z: -2.500 } },
+        origin_a,
+        1_000_000,
+    )?
+    assert anchor.world_pos_mm == floki_graph.point_mm(100_000_001_250, 850, -250_000_002_500)
+    let origin_b = floki_graph.point_mm(100_000_002_000, 0, -250_000_000_000)
+    let rel_b = anchor.to_local_pose(origin_b)?
+    assert std.f32.abs(rel_b.position.x - (-0.750)) < 1e-4
+    assert std.f32.abs(rel_b.position.y - 0.850) < 1e-4
+    assert std.f32.abs(rel_b.position.z - (-2.500)) < 1e-4
+
+    // Haptic safety clamping.
+    let vib = XrHapticPulse {
+        side: .Left,
+        action_handle: 1,
+        subaction_path: 2,
+        duration_ns: 99_000_000_000,
+        frequency_hz: 5000.0,
+        amplitude: 2.5,
+    }.to_vibration()?
+    assert vib.s_type == XR_TYPE_HAPTIC_VIBRATION
+    assert vib.duration == XR_MAX_HAPTIC_DURATION_NS
+    assert vib.frequency == XR_MAX_HAPTIC_FREQUENCY_HZ
+    assert vib.amplitude == 1.0
+    assert (try clamp_haptic_pulse(XrHapticPulse {
+        side: .Left,
+        action_handle: 1,
+        subaction_path: 2,
+        duration_ns: 1000,
+        frequency_hz: 120.0,
+        amplitude: std.f32.NAN,
+    })).is_err()
+}
+
+test "XrSessionDriver enforces OpenXR spec visibility/focus rules, frame drop detection, and LossPending recovery" {
+    let profile = HeadsetProfile.quest3()
+    let runtime = MockOpenXrRuntime.new(profile)
+    let driver = XrSessionDriver.new(profile, 0.05, floki_graph.point_mm(0, 0, 0))?
+    driver.initialize(mut runtime, "FlokiLifecycleTest")?
+
+    // Cannot step frames before Ready / xrBeginSession.
+    assert (try driver.step_frame(mut runtime, .FixedFoveated, 2_000_000)).is_err()
+
+    // Ready -> Synchronized: session running, MUST NOT render or submit input/haptics.
+    runtime.push_state_event(.Ready)
+    runtime.push_state_event(.Synchronized)
+    assert driver.poll_events(mut runtime)? == 2
+    driver.queue_haptic(XrHapticPulse {
+        side: .Right, action_handle: 1, subaction_path: 1,
+        duration_ns: 10_000_000, frequency_hz: 160.0, amplitude: 0.5,
+    })?
+    let sync_out = driver.step_frame(mut runtime, .FixedFoveated, 2_000_000)?
+    assert !sync_out.timing.rendered && sync_out.stereo_views.is_none()
+    assert sync_out.right_hand_gesture.is_none() && sync_out.haptics_submitted == 0
+    assert runtime.submitted_layer_count == 0 && runtime.recorded_haptics.is_empty()
+
+    // Visible (not Focused): renders stereo frames, still holds input/haptics until Focused!
+    runtime.push_state_event(.Visible)
+    assert driver.poll_events(mut runtime)? == 1
+    let vis_out = driver.step_frame(mut runtime, .FixedFoveated, 2_000_000)?
+    assert vis_out.timing.rendered && vis_out.stereo_views.is_some()
+    assert vis_out.right_hand_gesture.is_none() && vis_out.haptics_submitted == 0
+
+    // Focused + forced XR_FRAME_DISCARDED triggers dropped_frame and reprojection_needed while flushing haptics.
+    runtime.push_state_event(.Focused)
+    assert driver.poll_events(mut runtime)? == 1
+    runtime.force_discard_next_frame = true
+    let drop_out = driver.step_frame(mut runtime, .FixedFoveated, 2_000_000)?
+    assert drop_out.timing.dropped_frame && drop_out.timing.reprojection_needed
+    assert drop_out.haptics_submitted == 1 && runtime.recorded_haptics.len() == 1
+
+    // Graceful LossPending recovery destroys old session and creates a clean replacement session.
+    let old_session = driver.session
+    runtime.push_state_event(.LossPending)
+    assert driver.poll_events(mut runtime)? == 1
+    assert driver.state == .LossPending && driver.loss_recovery_pending && !driver.session_running
+    driver.recover_lost_session(mut runtime)?
+    assert driver.state == .Idle && !driver.loss_recovery_pending
+    assert driver.loss_recovery_count == 1 && driver.session != old_session
+    assert runtime.destroyed_sessions == 1
+
+    // Replacement session transitions cleanly back to Ready -> Focused and renders!
+    runtime.push_state_event(.Ready)
+    runtime.push_state_event(.Synchronized)
+    runtime.push_state_event(.Visible)
+    runtime.push_state_event(.Focused)
+    assert driver.poll_events(mut runtime)? == 4
+    let recovered_out = driver.step_frame(mut runtime, .FixedFoveated, 2_000_000)?
+    assert recovered_out.timing.rendered && !recovered_out.timing.dropped_frame
+
+    // should_render == false skips stereo rendering while still pairing begin_frame/end_frame cleanly.
+    runtime.force_should_render_false = true
+    let skipped_out = driver.step_frame(mut runtime, .FixedFoveated, 1_000_000)?
+    assert !skipped_out.timing.should_render && !skipped_out.timing.rendered
+    assert skipped_out.stereo_views.is_none()
+    runtime.force_should_render_false = false
+
+    // Verify 6-DoF HMD pose and motion controller state structs.
+    let head = XrHeadPose {
+        pose: runtime.head_pose_at(3),
+        linear_velocity_mps: floki_math.vec3(0.05, 0.0, -0.10),
+        angular_velocity_rps: floki_math.vec3(0.0, 0.12, 0.0),
+        orientation_tracked: true,
+        position_tracked: true,
+        timestamp_ns: skipped_out.timing.predicted_display_time_ns,
+    }
+    let ctrl = XrControllerState {
+        side: .Right,
+        aim_pose: XrPosef.identity(),
+        grip_pose: XrPosef.identity(),
+        trigger: 0.75,
+        grip: 0.5,
+        thumbstick_x: 0.25,
+        thumbstick_y: -0.5,
+        primary_button: true,
+        tracked: true,
+    }
+    assert head.orientation_tracked && head.position_tracked && ctrl.tracked && ctrl.primary_button
+
+    driver.shutdown(mut runtime)?
+    assert runtime.destroyed_sessions == 2 && runtime.destroyed_instances == 1
+}
+
+test "60-frame end-to-end VR session produces bit-exact BLAKE3 telemetry digest across repeated runs" {
+    let (digest_a, rendered_a, layers_a, haptics_a, anchors_a, anchor_a) = run_60_frame_vr_session()?
+    let (digest_b, rendered_b, layers_b, haptics_b, anchors_b, anchor_b) = run_60_frame_vr_session()?
+
+    assert rendered_a == 60 && rendered_b == 60
+    assert layers_a == 60 && layers_b == 60
+    assert haptics_a == 1 && haptics_b == 1
+    assert anchors_a == 1 && anchors_b == 1
+    assert anchor_a == anchor_b
+    assert digest_a.len() == 64
+    assert digest_a == digest_b
+}
