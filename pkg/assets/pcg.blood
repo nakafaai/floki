@@ -1,12 +1,16 @@
 /// Procedural-first SDF geometry graph, deterministic PBR surface material
 /// operator graph, architectural `RoomRecipe` with compact `< 2 KB` canonical
-/// serialization, Marching-Tetrahedra SDF mesh baking, KTX2 PBR texture baking,
-/// and direct `.fpak` bundle packing.
+/// serialization, manifold Dual Surface Nets SDF mesh baking, KTX2 PBR texture
+/// baking, and direct `.fpak` bundle packing.
 namespace floki_assets
 
 pub const FPCG_MAGIC: [u8; 8] = ['F', 'P', 'C', 'G', 0, 13, 10, 0]
 pub const FPCG_VERSION: u32 = 1
 pub const FPCG_DEFAULT_MAX_DECODED_BYTES: u64 = 1024 * 1024
+pub const PCG_MAX_WIRE_U16: u64 = 65535
+pub const PCG_MIN_PROP_BAKE_RES: u8 = 4
+pub const PCG_MAX_PROP_BAKE_RES: u8 = 128
+pub const SDF_MAX_EVAL_STEPS: u64 = 16384
 
 /// Signed Distance Field operator node (Farbrausch / Inigo Quilez style).
 @derive(Copy, Eq)
@@ -30,7 +34,7 @@ pub struct SdfGraph {
 }
 
 pub fn SdfGraph.validate(g: SdfGraph) -> () fails { Error } {
-    if g.nodes.is_empty() || g.root.to_u64() >= g.nodes.len() {
+    if g.nodes.is_empty() || g.nodes.len() > PCG_MAX_WIRE_U16 || g.root.to_u64() >= g.nodes.len() {
         fail .InvalidParam { field: "sdf.root" }
     }
     for i in 0u64..g.nodes.len() {
@@ -63,9 +67,17 @@ pub fn SdfGraph.validate(g: SdfGraph) -> () fails { Error } {
                     fail .InvalidParam { field: "sdf.smooth_union" }
                 }
             },
-            .Repeat { child, period_x, period_y, period_z, .. } => {
+            .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
                 if child.to_u64() >= i || !Vec3f.new(period_x, period_y, period_z).is_finite() {
                     fail .InvalidParam { field: "sdf.repeat" }
+                }
+                if count_x == 0 || count_y == 0 || count_z == 0 {
+                    fail .InvalidParam { field: "sdf.repeat_count" }
+                }
+                if (count_x > 1 && period_x <= 1.0e-5) ||
+                    (count_y > 1 && period_y <= 1.0e-5) ||
+                    (count_z > 1 && period_z <= 1.0e-5) {
+                    fail .InvalidParam { field: "sdf.repeat_period" }
                 }
             },
             .Transform { child, tx, ty, tz, yaw_rad, scale } => {
@@ -80,13 +92,14 @@ pub fn SdfGraph.validate(g: SdfGraph) -> () fails { Error } {
 
 priv fn sdf_repeat_axis(coord: f32, period: f32, count: u16) -> f32 {
     if period <= 1.0e-5 || count <= 1 { return coord }
-    let half = (count - 1).to_f32() * 0.5
-    let id = std.f32.clamp(std.f32.round(coord / period), -half, half)
-    coord - period * id
+    let n = (count - 1).to_f32()
+    let half = n * 0.5
+    let idx = std.f32.clamp(std.f32.round(coord / period + half), 0.0, n) - half
+    coord - period * idx
 }
 
-priv fn eval_sdf_node(nodes: [SdfOp], idx: u64, p: Vec3f) -> f32 {
-    match nodes[idx] {
+priv fn eval_sdf_primitive(op: SdfOp, p: Vec3f) -> f32 {
+    match op {
         .Box { hx, hy, hz } => {
             let qx = std.f32.abs(p.x) - hx
             let qy = std.f32.abs(p.y) - hy
@@ -111,95 +124,411 @@ priv fn eval_sdf_node(nodes: [SdfOp], idx: u64, p: Vec3f) -> f32 {
             let h = if denom > 1.0e-7 { std.f32.clamp(pa.dot(ba) / denom, 0.0, 1.0) } else { 0.0 }
             pa.sub(ba.scale(h)).length() - radius
         },
-        .Union { a, b } => {
-            std.f32.min(eval_sdf_node(nodes, a.to_u64(), p), eval_sdf_node(nodes, b.to_u64(), p))
-        },
-        .Subtract { a, b } => {
-            std.f32.max(eval_sdf_node(nodes, a.to_u64(), p), -eval_sdf_node(nodes, b.to_u64(), p))
-        },
-        .SmoothUnion { a, b, k } => {
-            let da = eval_sdf_node(nodes, a.to_u64(), p)
-            let db = eval_sdf_node(nodes, b.to_u64(), p)
+        _ => 0.0,
+    }
+}
+
+priv fn sdf_combine_binary(op: SdfOp, da: f32, db: f32) -> f32 {
+    match op {
+        .Union => std.f32.min(da, db),
+        .Subtract => std.f32.max(da, -db),
+        .SmoothUnion { k, .. } => {
             if k <= 1.0e-6 { return std.f32.min(da, db) }
             let h = std.f32.max(k - std.f32.abs(da - db), 0.0) / k
             std.f32.min(da, db) - 0.25 * k * h * h
         },
-        .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
-            let q = Vec3f.new(
-                sdf_repeat_axis(p.x, period_x, count_x),
-                sdf_repeat_axis(p.y, period_y, count_y),
-                sdf_repeat_axis(p.z, period_z, count_z),
-            )
-            eval_sdf_node(nodes, child.to_u64(), q)
-        },
-        .Transform { child, tx, ty, tz, yaw_rad, scale } => {
-            let rel = Vec3f.new(p.x - tx, p.y - ty, p.z - tz)
-            let (sy, cy) = std.f32.sin_cos(-yaw_rad)
-            let rx = rel.x * cy - rel.z * sy
-            let rz = rel.x * sy + rel.z * cy
-            let q = Vec3f.new(rx / scale, rel.y / scale, rz / scale)
-            eval_sdf_node(nodes, child.to_u64(), q) * scale
-        },
+        _ => da,
     }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SdfMemoKey {
+    priv node: u16
+    priv bx: u32
+    priv by: u32
+    priv bz: u32
+}
+
+priv fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn make_sdf_memo_key(node: u16, p: Vec3f) -> SdfMemoKey {
+    SdfMemoKey {
+        node,
+        bx: canonical_f32_bits(p.x),
+        by: canonical_f32_bits(p.y),
+        bz: canonical_f32_bits(p.z),
+    }
+}
+
+priv struct SdfEvalFrame {
+    priv key: SdfMemoKey
+    priv p: Vec3f
+    priv phase: u8
+    priv child_a: SdfMemoKey
+    priv child_b: SdfMemoKey
+    priv scale_mul: f32
+}
+
+priv fn sdf_graph_has_coord_transform(nodes: [SdfOp], root: u64) -> bool {
+    let limit = std.num.min(nodes.len(), root + 1)
+    for i in 0u64..limit {
+        match nodes[i] {
+            .Repeat | .Transform => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn eval_sdf_core(g: SdfGraph, p: Vec3f) -> (f32, u64, bool) {
+    let nodes = g.nodes.view_of()
+    let root = g.root.to_u64()
+    if nodes.is_empty() || root >= nodes.len() {
+        return (0.0, 0, false)
+    }
+    // Fast O(nodes) bottom-up path when no node transforms sample coordinates.
+    if !sdf_graph_has_coord_transform(nodes, root) {
+        let reachable = Vec.filled<bool>(root + 1, false)
+        reachable[root] = true
+        let ri = root + 1
+        while ri > 0 {
+            ri -= 1
+            if !reachable[ri] { continue }
+            match nodes[ri] {
+                .Union { a, b } | .Subtract { a, b } | .SmoothUnion { a, b, .. } => {
+                    if a.to_u64() < ri { reachable[a.to_u64()] = true }
+                    if b.to_u64() < ri { reachable[b.to_u64()] = true }
+                },
+                _ => {},
+            }
+        }
+        let vals = Vec.filled<f32>(root + 1, 0.0)
+        let steps: u64 = 0
+        for i in 0u64..=root {
+            if !reachable[i] { continue }
+            steps += 1
+            if steps > SDF_MAX_EVAL_STEPS {
+                return (0.0, steps, true)
+            }
+            let op = nodes[i]
+            vals[i] = match op {
+                .Box | .Sphere | .Cylinder | .Capsule =>
+                    eval_sdf_primitive(op, p),
+                .Union { a, b } | .Subtract { a, b } | .SmoothUnion { a, b, .. } =>
+                    sdf_combine_binary(op, vals[a.to_u64()], vals[b.to_u64()]),
+                _ => 0.0,
+            }
+        }
+        return (vals[root], steps, false)
+    }
+
+    // General bounded memoized iterative evaluator for DAGs with Repeat/Transform.
+    let root_key = make_sdf_memo_key(g.root, p)
+    let memo = Map.new<SdfMemoKey, f32>()
+    let stack = Vec.new<SdfEvalFrame>()
+    stack.push(SdfEvalFrame {
+        key: root_key,
+        p,
+        phase: 0,
+        child_a: root_key,
+        child_b: root_key,
+        scale_mul: 1.0,
+    })
+    let steps: u64 = 0
+
+    while !stack.is_empty() {
+        let fr = stack.pop() catch { NotFound => break }
+        if memo.contains(fr.key) { continue }
+        let idx = fr.key.node.to_u64()
+        let op = nodes[idx]
+        if fr.phase == 0 {
+            steps += 1
+            if steps > SDF_MAX_EVAL_STEPS {
+                return (0.0, steps, true)
+            }
+            match op {
+                .Box | .Sphere | .Cylinder | .Capsule => {
+                    memo.insert(fr.key, eval_sdf_primitive(op, fr.p))
+                },
+                .Union { a, b } | .Subtract { a, b } | .SmoothUnion { a, b, .. } => {
+                    let ka = make_sdf_memo_key(a, fr.p)
+                    let kb = make_sdf_memo_key(b, fr.p)
+                    stack.push(SdfEvalFrame {
+                        key: fr.key, p: fr.p, phase: 1, child_a: ka, child_b: kb, scale_mul: 1.0,
+                    })
+                    if !memo.contains(kb) {
+                        stack.push(SdfEvalFrame {
+                            key: kb, p: fr.p, phase: 0, child_a: kb, child_b: kb, scale_mul: 1.0,
+                        })
+                    }
+                    if ka != kb && !memo.contains(ka) {
+                        stack.push(SdfEvalFrame {
+                            key: ka, p: fr.p, phase: 0, child_a: ka, child_b: ka, scale_mul: 1.0,
+                        })
+                    }
+                },
+                .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
+                    let q = Vec3f.new(
+                        sdf_repeat_axis(fr.p.x, period_x, count_x),
+                        sdf_repeat_axis(fr.p.y, period_y, count_y),
+                        sdf_repeat_axis(fr.p.z, period_z, count_z),
+                    )
+                    let kc = make_sdf_memo_key(child, q)
+                    stack.push(SdfEvalFrame {
+                        key: fr.key, p: fr.p, phase: 1, child_a: kc, child_b: kc, scale_mul: 1.0,
+                    })
+                    if !memo.contains(kc) {
+                        stack.push(SdfEvalFrame {
+                            key: kc, p: q, phase: 0, child_a: kc, child_b: kc, scale_mul: 1.0,
+                        })
+                    }
+                },
+                .Transform { child, tx, ty, tz, yaw_rad, scale } => {
+                    let rel = Vec3f.new(fr.p.x - tx, fr.p.y - ty, fr.p.z - tz)
+                    let (sy, cy) = std.f32.sin_cos(-yaw_rad)
+                    let rx = rel.x * cy - rel.z * sy
+                    let rz = rel.x * sy + rel.z * cy
+                    let q = Vec3f.new(rx / scale, rel.y / scale, rz / scale)
+                    let kc = make_sdf_memo_key(child, q)
+                    stack.push(SdfEvalFrame {
+                        key: fr.key, p: fr.p, phase: 1, child_a: kc, child_b: kc, scale_mul: scale,
+                    })
+                    if !memo.contains(kc) {
+                        stack.push(SdfEvalFrame {
+                            key: kc, p: q, phase: 0, child_a: kc, child_b: kc, scale_mul: 1.0,
+                        })
+                    }
+                },
+            }
+        } else {
+            let da = memo.lookup(fr.child_a) ?? 0.0
+            let db = memo.lookup(fr.child_b) ?? 0.0
+            let v = match op {
+                .Union | .Subtract | .SmoothUnion => sdf_combine_binary(op, da, db),
+                .Transform => da * fr.scale_mul,
+                _ => da,
+            }
+            memo.insert(fr.key, v)
+        }
+    }
+    (memo.lookup(root_key) ?? 0.0, steps, false)
+}
+
+/// Evaluate the signed distance of `SdfGraph` at world point `p` using a bounded
+/// O(unique (node, coord)) iterative memoized evaluator, returning `(distance, steps)`.
+pub fn eval_sdf_counted(g: SdfGraph, p: Vec3f) -> (f32, u64) fails { Error } {
+    if g.nodes.is_empty() || g.root.to_u64() >= g.nodes.len() {
+        fail .InvalidParam { field: "sdf.root" }
+    }
+    let (d, steps, limit_hit) = eval_sdf_core(g, p)
+    if limit_hit {
+        fail .LimitExceeded { limit: SDF_MAX_EVAL_STEPS, declared: steps }
+    }
+    (d, steps)
 }
 
 /// Evaluate the signed distance of validated `SdfGraph` at world point `p`.
 pub fn eval_sdf(g: SdfGraph, p: Vec3f) -> f32 {
-    eval_sdf_node(g.nodes.view_of(), g.root.to_u64(), p)
+    let (d, _, _) = eval_sdf_core(g, p)
+    d
 }
 
-/// Evaluate the outward unit surface normal of `SdfGraph` via tetrahedron gradient.
+/// Evaluate the outward unit surface normal of `SdfGraph` via scale-aware tetrahedron gradient.
 pub fn eval_sdf_normal(g: SdfGraph, p: Vec3f, eps: f32) -> Vec3f {
-    let e = if eps > 1.0e-5 { eps } else { 1.0e-3 }
+    let e = if std.f32.is_finite(eps) && eps > 0.0 { eps } else { 1.0e-3 }
     let k0 = Vec3f.new(1.0, -1.0, -1.0)
     let k1 = Vec3f.new(-1.0, -1.0, 1.0)
     let k2 = Vec3f.new(-1.0, 1.0, -1.0)
     let k3 = Vec3f.new(1.0, 1.0, 1.0)
-    let d0 = eval_sdf(g, p.add(k0.scale(e)))
-    let d1 = eval_sdf(g, p.add(k1.scale(e)))
-    let d2 = eval_sdf(g, p.add(k2.scale(e)))
-    let d3 = eval_sdf(g, p.add(k3.scale(e)))
-    let grad = k0.scale(d0).add(k1.scale(d1)).add(k2.scale(d2)).add(k3.scale(d3))
-    grad.normalized_or(Vec3f.new(0.0, 1.0, 0.0))
+    let d0 = eval_sdf(g, p.add(k0.scale(e))).to_f64()
+    let d1 = eval_sdf(g, p.add(k1.scale(e))).to_f64()
+    let d2 = eval_sdf(g, p.add(k2.scale(e))).to_f64()
+    let d3 = eval_sdf(g, p.add(k3.scale(e))).to_f64()
+    let gx = d0 - d1 - d2 + d3
+    let gy = -d0 - d1 + d2 + d3
+    let gz = -d0 + d1 - d2 + d3
+    let glen = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+    if !std.f64.is_finite(glen) || glen == 0.0 {
+        return Vec3f.new(0.0, 1.0, 0.0)
+    }
+    Vec3f.new((gx / glen).to_f32(), (gy / glen).to_f32(), (gz / glen).to_f32())
 }
 
-priv fn push_oriented_tri(
-    g: SdfGraph,
-    grad_eps: f32,
+/// Compute a conservative axis-aligned bounding box enclosing a validated `SdfGraph`.
+pub fn compute_sdf_bounds(g: SdfGraph) -> (Vec3f, Vec3f) fails { Error } {
+    g.validate()?
+    let n = g.nodes.len()
+    let mins = Vec.with_capacity<Vec3f>(n)
+    let maxs = Vec.with_capacity<Vec3f>(n)
+    for i in 0u64..n {
+        let (mn, mx): (Vec3f, Vec3f) = match g.nodes[i] {
+            .Box { hx, hy, hz } => (Vec3f.new(-hx, -hy, -hz), Vec3f.new(hx, hy, hz)),
+            .Sphere { radius } => (Vec3f.new(-radius, -radius, -radius), Vec3f.new(radius, radius, radius)),
+            .Cylinder { radius, half_height } =>
+                (Vec3f.new(-radius, -half_height, -radius), Vec3f.new(radius, half_height, radius)),
+            .Capsule { ax, ay, az, bx, by, bz, radius } => (
+                Vec3f.new(std.f32.min(ax, bx) - radius, std.f32.min(ay, by) - radius, std.f32.min(az, bz) - radius),
+                Vec3f.new(std.f32.max(ax, bx) + radius, std.f32.max(ay, by) + radius, std.f32.max(az, bz) + radius),
+            ),
+            .Union { a, b } => {
+                let ma = mins[a.to_u64()]
+                let mb = mins[b.to_u64()]
+                let xa = maxs[a.to_u64()]
+                let xb = maxs[b.to_u64()]
+                (
+                    Vec3f.new(std.f32.min(ma.x, mb.x), std.f32.min(ma.y, mb.y), std.f32.min(ma.z, mb.z)),
+                    Vec3f.new(std.f32.max(xa.x, xb.x), std.f32.max(xa.y, xb.y), std.f32.max(xa.z, xb.z)),
+                )
+            },
+            .Subtract { a, .. } => (mins[a.to_u64()], maxs[a.to_u64()]),
+            .SmoothUnion { a, b, k } => {
+                let ma = mins[a.to_u64()]
+                let mb = mins[b.to_u64()]
+                let xa = maxs[a.to_u64()]
+                let xb = maxs[b.to_u64()]
+                let bulge = k * 0.5
+                (
+                    Vec3f.new(std.f32.min(ma.x, mb.x) - bulge, std.f32.min(ma.y, mb.y) - bulge, std.f32.min(ma.z, mb.z) - bulge),
+                    Vec3f.new(std.f32.max(xa.x, xb.x) + bulge, std.f32.max(xa.y, xb.y) + bulge, std.f32.max(xa.z, xb.z) + bulge),
+                )
+            },
+            .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
+                let cmn = mins[child.to_u64()]
+                let cmx = maxs[child.to_u64()]
+                let ex = if count_x > 1 { (count_x - 1).to_f32() * 0.5 * period_x } else { 0.0 }
+                let ey = if count_y > 1 { (count_y - 1).to_f32() * 0.5 * period_y } else { 0.0 }
+                let ez = if count_z > 1 { (count_z - 1).to_f32() * 0.5 * period_z } else { 0.0 }
+                (
+                    Vec3f.new(cmn.x - ex, cmn.y - ey, cmn.z - ez),
+                    Vec3f.new(cmx.x + ex, cmx.y + ey, cmx.z + ez),
+                )
+            },
+            .Transform { child, tx, ty, tz, yaw_rad, scale } => {
+                let cmn = mins[child.to_u64()]
+                let cmx = maxs[child.to_u64()]
+                let (sy, cy) = std.f32.sin_cos(yaw_rad)
+                let xs: [f32; 2] = [cmn.x, cmx.x]
+                let ys: [f32; 2] = [cmn.y, cmx.y]
+                let zs: [f32; 2] = [cmn.z, cmx.z]
+                let rmin = Vec3f.new(1.0e30, 1.0e30, 1.0e30)
+                let rmax = Vec3f.new(-1.0e30, -1.0e30, -1.0e30)
+                for cx_v in xs {
+                    for cy_v in ys {
+                        for cz_v in zs {
+                            let wx = (cx_v * cy - cz_v * sy) * scale + tx
+                            let wy = cy_v * scale + ty
+                            let wz = (cx_v * sy + cz_v * cy) * scale + tz
+                            if wx < rmin.x { rmin.x = wx }
+                            if wy < rmin.y { rmin.y = wy }
+                            if wz < rmin.z { rmin.z = wz }
+                            if wx > rmax.x { rmax.x = wx }
+                            if wy > rmax.y { rmax.y = wy }
+                            if wz > rmax.z { rmax.z = wz }
+                        }
+                    }
+                }
+                (rmin, rmax)
+            },
+        }
+        mins.push(mn)
+        maxs.push(mx)
+    }
+    let root_i = g.root.to_u64()
+    (mins[root_i], maxs[root_i])
+}
+
+/// Boundary policy for Surface Nets SDF mesh baking.
+@derive(Copy, Eq, std.Show)
+pub enum SdfBakeMode {
+    Closed,
+    Clipped,
+}
+
+priv fn sdf_crossing_t(fa: f32, fb: f32) -> f64 {
+    if fa == 0.0 { return 0.0 }
+    if fb == 0.0 { return 1.0 }
+    let aa = std.f64.abs(fa.to_f64())
+    let ab = std.f64.abs(fb.to_f64())
+    let sum = aa + ab
+    if !std.f64.is_finite(sum) || sum == 0.0 { return 0.5 }
+    std.f64.clamp(aa / sum, 0.0, 1.0)
+}
+
+priv fn add_cell_edge_pair(mut adj0: [u8; 12], mut adj1: [u8; 12], u: u8, v: u8) {
+    let ui = u.to_u64()
+    let vi = v.to_u64()
+    if adj0[ui] == 255 { adj0[ui] = v } else { adj1[ui] = v }
+    if adj0[vi] == 255 { adj0[vi] = u } else { adj1[vi] = u }
+}
+
+priv fn tri_is_nondegenerate_scaled(p0: Vec3f, p1: Vec3f, p2: Vec3f) -> bool {
+    let e1x = p1.x.to_f64() - p0.x.to_f64()
+    let e1y = p1.y.to_f64() - p0.y.to_f64()
+    let e1z = p1.z.to_f64() - p0.z.to_f64()
+    let e2x = p2.x.to_f64() - p0.x.to_f64()
+    let e2y = p2.y.to_f64() - p0.y.to_f64()
+    let e2z = p2.z.to_f64() - p0.z.to_f64()
+    let e1_sq = e1x * e1x + e1y * e1y + e1z * e1z
+    let e2_sq = e2x * e2x + e2y * e2y + e2z * e2z
+    if e1_sq == 0.0 || e2_sq == 0.0 { return false }
+    let cx = e1y * e2z - e1z * e2y
+    let cy = e1z * e2x - e1x * e2z
+    let cz = e1x * e2y - e1y * e2x
+    let cross_sq = cx * cx + cy * cy + cz * cz
+    cross_sq > 1.0e-24 * e1_sq * e2_sq
+}
+
+priv fn push_surface_nets_quad(
     positions: [Vec3f],
-    i0: u32,
-    i1: u32,
-    i2: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    positive_outward: bool,
+    closed_mode: bool,
     mut indices: Vec<u32>,
-) {
-    if i0 == i1 || i1 == i2 || i0 == i2 { return }
-    let p0 = positions[i0.to_u64()]
-    let p1 = positions[i1.to_u64()]
-    let p2 = positions[i2.to_u64()]
-    let gn = p1.sub(p0).cross(p2.sub(p0))
-    if gn.length_sq() <= 1.0e-12 { return }
-    let centroid = p0.add(p1).add(p2).scale(1.0 / 3.0)
-    let sn = eval_sdf_normal(g, centroid, grad_eps)
-    if gn.dot(sn) >= 0.0 {
-        indices.push(i0)
-        indices.push(i1)
-        indices.push(i2)
+) -> () fails { Error } {
+    let (a0, a1, a2, b0, b1, b2) = if positive_outward {
+        (v0, v1, v2, v0, v2, v3)
     } else {
-        indices.push(i0)
-        indices.push(i2)
-        indices.push(i1)
+        (v0, v3, v2, v0, v2, v1)
+    }
+    let ok_a = a0 != a1 && a1 != a2 && a0 != a2 &&
+        tri_is_nondegenerate_scaled(positions[a0.to_u64()], positions[a1.to_u64()], positions[a2.to_u64()])
+    let ok_b = b0 != b1 && b1 != b2 && b0 != b2 &&
+        tri_is_nondegenerate_scaled(positions[b0.to_u64()], positions[b1.to_u64()], positions[b2.to_u64()])
+    if closed_mode && (!ok_a || !ok_b) {
+        fail .InvalidParam { field: "sdf.collapsed_surface" }
+    }
+    if ok_a {
+        indices.push(a0)
+        indices.push(a1)
+        indices.push(a2)
+    }
+    if ok_b {
+        indices.push(b0)
+        indices.push(b1)
+        indices.push(b2)
     }
 }
 
 /// Deterministically bake a validated `SdfGraph` inside `[bounds_min, bounds_max]`
-/// into a clean, regular-quad watertight triangle mesh via Surface Nets.
-pub fn bake_sdf_mesh(
+/// using Manifold Dual Surface Nets with Asymptotic Decider face disambiguation
+/// and consistent edge-sign quad winding.
+///
+/// In `SdfBakeMode.Closed`, rejects any solid crossing the outer box boundary
+/// (`sdf.boundary_crossing`) and guarantees a 2-manifold, watertight closed mesh.
+/// In `SdfBakeMode.Clipped`, allows open surfaces clipped by the bounding box.
+pub fn bake_sdf_mesh_with_mode(
     g: SdfGraph,
     bounds_min: Vec3f,
     bounds_max: Vec3f,
     res_x: u32,
     res_y: u32,
     res_z: u32,
+    mode: SdfBakeMode,
 ) -> RawMesh fails { Error } {
     g.validate()?
     if res_x < 2 || res_y < 2 || res_z < 2 || res_x > 128 || res_y > 128 || res_z > 128 {
@@ -216,10 +545,10 @@ pub fn bake_sdf_mesh(
     let nx = rx + 1
     let ny = ry + 1
     let nz = rz + 1
-    let dx = (bounds_max.x - bounds_min.x) / res_x.to_f32()
-    let dy = (bounds_max.y - bounds_min.y) / res_y.to_f32()
-    let dz = (bounds_max.z - bounds_min.z) / res_z.to_f32()
-    let grad_eps = std.f32.min(dx, std.f32.min(dy, dz)) * 0.25
+    let dx = (bounds_max.x.to_f64() - bounds_min.x.to_f64()) / res_x.to_f64()
+    let dy = (bounds_max.y.to_f64() - bounds_min.y.to_f64()) / res_y.to_f64()
+    let dz = (bounds_max.z.to_f64() - bounds_min.z.to_f64()) / res_z.to_f64()
+    let grad_eps = (std.f64.min(dx, std.f64.min(dy, dz)) * 0.25).to_f32()
 
     let grid_vals = Vec.with_capacity<f32>(nx * ny * nz)
     let grid_pos = Vec.with_capacity<Vec3f>(nx * ny * nz)
@@ -227,12 +556,19 @@ pub fn bake_sdf_mesh(
         for iy in 0u64..ny {
             for ix in 0u64..nx {
                 let p = Vec3f.new(
-                    bounds_min.x + ix.to_f32() * dx,
-                    bounds_min.y + iy.to_f32() * dy,
-                    bounds_min.z + iz.to_f32() * dz,
+                    (bounds_min.x.to_f64() + ix.to_f64() * dx).to_f32(),
+                    (bounds_min.y.to_f64() + iy.to_f64() * dy).to_f32(),
+                    (bounds_min.z.to_f64() + iz.to_f64() * dz).to_f32(),
                 )
+                let (val, _) = eval_sdf_counted(g, p)?
+                if !std.f32.is_finite(val) { fail .NonFinite }
+                if mode == .Closed &&
+                    (ix == 0 || ix == rx || iy == 0 || iy == ry || iz == 0 || iz == rz) &&
+                    val < 0.0 {
+                    fail .InvalidParam { field: "sdf.boundary_crossing" }
+                }
                 grid_pos.push(p)
-                grid_vals.push(eval_sdf(g, p))
+                grid_vals.push(val)
             }
         }
     }
@@ -242,11 +578,30 @@ pub fn bake_sdf_mesh(
         [0, 2], [1, 3], [4, 6], [5, 7],
         [0, 4], [1, 5], [2, 6], [3, 7],
     ]
+    let face_corners: [[u64; 4]; 6] = [
+        [0, 1, 3, 2], // -Z
+        [4, 5, 7, 6], // +Z
+        [0, 1, 5, 4], // -Y
+        [2, 3, 7, 6], // +Y
+        [0, 2, 6, 4], // -X
+        [1, 3, 7, 5], // +X
+    ]
+    let face_edges: [[u8; 4]; 6] = [
+        [0, 5, 1, 4],
+        [2, 7, 3, 6],
+        [0, 9, 2, 8],
+        [1, 11, 3, 10],
+        [4, 10, 6, 8],
+        [5, 11, 7, 9],
+    ]
 
-    // Place one vertex at the centroid of zero-crossings in every active cell.
-    let cell_vert = Vec.filled<u32>(rx * ry * rz, 0xffff_ffffu32)
+    // Split disconnected surface sheets per cell using consistent Asymptotic Decider
+    // face pairings so every sign-changing cube edge belongs to a unique simple cycle.
+    let cell_slot = Vec.filled<u32>(rx * ry * rz, 0xffff_ffffu32)
+    let active_edge_verts = Vec.new<u32>()
     let positions = Vec.new<Vec3f>()
     let normals = Vec.new<Vec3f>()
+    let has_crossings = false
 
     for iz in 0u64..rz {
         for iy in 0u64..ry {
@@ -261,46 +616,138 @@ pub fn bake_sdf_mesh(
                     ((iz + 1) * ny + (iy + 1)) * nx + ix,
                     ((iz + 1) * ny + (iy + 1)) * nx + (ix + 1),
                 ]
-                let sum = Vec3f.zero()
-                let hits: u32 = 0
-                for edge in cube_edges {
-                    let fa = grid_vals[c[edge[0]]]
-                    let fb = grid_vals[c[edge[1]]]
-                    if (fa < 0.0) != (fb < 0.0) {
-                        let denom = fb - fa
-                        let t = if std.f32.abs(denom) > 1.0e-7 { std.f32.clamp(-fa / denom, 0.0, 1.0) } else { 0.5 }
-                        let pa = grid_pos[c[edge[0]]]
-                        let pb = grid_pos[c[edge[1]]]
-                        sum = sum.add(pa.add(pb.sub(pa).scale(t)))
-                        hits += 1
+                let fv: [f32; 8] = [
+                    grid_vals[c[0]], grid_vals[c[1]], grid_vals[c[2]], grid_vals[c[3]],
+                    grid_vals[c[4]], grid_vals[c[5]], grid_vals[c[6]], grid_vals[c[7]],
+                ]
+                let ins: [bool; 8] = [
+                    fv[0] < 0.0, fv[1] < 0.0, fv[2] < 0.0, fv[3] < 0.0,
+                    fv[4] < 0.0, fv[5] < 0.0, fv[6] < 0.0, fv[7] < 0.0,
+                ]
+                let any_in = ins[0] || ins[1] || ins[2] || ins[3] || ins[4] || ins[5] || ins[6] || ins[7]
+                let all_in = ins[0] && ins[1] && ins[2] && ins[3] && ins[4] && ins[5] && ins[6] && ins[7]
+                if !any_in || all_in { continue }
+                has_crossings = true
+
+                let adj0: [u8; 12] = [255; 12]
+                let adj1: [u8; 12] = [255; 12]
+                for fi in 0u64..6 {
+                    let fc = face_corners[fi]
+                    let fe = face_edges[fi]
+                    let sc0 = ins[fc[0]] != ins[fc[1]]
+                    let sc1 = ins[fc[1]] != ins[fc[2]]
+                    let sc2 = ins[fc[2]] != ins[fc[3]]
+                    let sc3 = ins[fc[3]] != ins[fc[0]]
+                    let n_sc: u32 = (if sc0 { 1 } else { 0 }) + (if sc1 { 1 } else { 0 }) +
+                        (if sc2 { 1 } else { 0 }) + (if sc3 { 1 } else { 0 })
+                    if n_sc == 2 {
+                        let ea: u8 = 255
+                        let eb: u8 = 255
+                        let scs: [bool; 4] = [sc0, sc1, sc2, sc3]
+                        for k in 0u64..4 {
+                            if scs[k] {
+                                if ea == 255 { ea = fe[k] } else { eb = fe[k] }
+                            }
+                        }
+                        add_cell_edge_pair(mut adj0, mut adj1, ea, eb)
+                    } else if n_sc == 4 {
+                        let d02 = fv[fc[0]].to_f64() * fv[fc[2]].to_f64()
+                        let d13 = fv[fc[1]].to_f64() * fv[fc[3]].to_f64()
+                        if ins[fc[0]] {
+                            let connect_in = d02 > d13
+                            if !connect_in {
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[3], fe[0])
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[1], fe[2])
+                            } else {
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[0], fe[1])
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[2], fe[3])
+                            }
+                        } else {
+                            let connect_in = d13 > d02
+                            if !connect_in {
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[0], fe[1])
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[2], fe[3])
+                            } else {
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[3], fe[0])
+                                add_cell_edge_pair(mut adj0, mut adj1, fe[1], fe[2])
+                            }
+                        }
                     }
                 }
-                if hits > 0 {
-                    let pos = sum.scale(1.0 / hits.to_f32())
+
+                let slot = (active_edge_verts.len() / 12).to_u32()
+                cell_slot[(iz * ry + iy) * rx + ix] = slot
+                let base_slot = active_edge_verts.len()
+                for _ in 0..12 { active_edge_verts.push(0xffff_ffffu32) }
+
+                let visited: [bool; 12] = [false; 12]
+                for start_e in 0u64..12 {
+                    if adj0[start_e] == 255 || visited[start_e] { continue }
+                    let sum_x: f64 = 0.0
+                    let sum_y: f64 = 0.0
+                    let sum_z: f64 = 0.0
+                    let cyc_edges = Vec.with_capacity<u64>(12)
+                    let cur = start_e
+                    let prev: u64 = 255
+                    for _ in 0..12 {
+                        visited[cur] = true
+                        cyc_edges.push(cur)
+                        let ca = cube_edges[cur][0]
+                        let cb = cube_edges[cur][1]
+                        let t = sdf_crossing_t(fv[ca], fv[cb])
+                        let pa = grid_pos[c[ca]]
+                        let pb = grid_pos[c[cb]]
+                        sum_x += pa.x.to_f64() + (pb.x.to_f64() - pa.x.to_f64()) * t
+                        sum_y += pa.y.to_f64() + (pb.y.to_f64() - pa.y.to_f64()) * t
+                        sum_z += pa.z.to_f64() + (pb.z.to_f64() - pa.z.to_f64()) * t
+
+                        let n0 = adj0[cur].to_u64()
+                        let n1 = adj1[cur].to_u64()
+                        let next_e = if n0 != prev && !visited[n0] {
+                            n0
+                        } else if n1 != prev && !visited[n1] {
+                            n1
+                        } else {
+                            255u64
+                        }
+                        if next_e == 255 { break }
+                        prev = cur
+                        cur = next_e
+                    }
+                    let inv = 1.0 / cyc_edges.len().to_f64()
+                    let pos = Vec3f.new((sum_x * inv).to_f32(), (sum_y * inv).to_f32(), (sum_z * inv).to_f32())
                     let vid = positions.len().to_u32()
                     positions.push(pos)
                     normals.push(eval_sdf_normal(g, pos, grad_eps))
-                    cell_vert[(iz * ry + iy) * rx + ix] = vid
+                    for ce in cyc_edges {
+                        active_edge_verts[base_slot + ce] = vid
+                    }
                 }
             }
         }
     }
 
+    let closed_mode = mode == .Closed
     let indices = Vec.new<u32>()
-    // Emit one oriented quad per interior sign-change grid edge along X, Y, and Z.
+    // Emit one consistently oriented quad per interior sign-change edge along X, Y, and Z.
     for iz in 1u64..rz {
         for iy in 1u64..ry {
             for ix in 0u64..rx {
                 let fa = grid_vals[(iz * ny + iy) * nx + ix]
                 let fb = grid_vals[(iz * ny + iy) * nx + (ix + 1)]
                 if (fa < 0.0) != (fb < 0.0) {
-                    let v0 = cell_vert[((iz - 1) * ry + (iy - 1)) * rx + ix]
-                    let v1 = cell_vert[((iz - 1) * ry + iy) * rx + ix]
-                    let v2 = cell_vert[(iz * ry + iy) * rx + ix]
-                    let v3 = cell_vert[(iz * ry + (iy - 1)) * rx + ix]
-                    if v0 != 0xffff_ffffu32 && v1 != 0xffff_ffffu32 && v2 != 0xffff_ffffu32 && v3 != 0xffff_ffffu32 {
-                        push_oriented_tri(g, grad_eps, positions.view_of(), v0, v1, v2, mut indices)
-                        push_oriented_tri(g, grad_eps, positions.view_of(), v0, v2, v3, mut indices)
+                    let s0 = cell_slot[((iz - 1) * ry + (iy - 1)) * rx + ix]
+                    let s1 = cell_slot[((iz - 1) * ry + iy) * rx + ix]
+                    let s2 = cell_slot[(iz * ry + iy) * rx + ix]
+                    let s3 = cell_slot[(iz * ry + (iy - 1)) * rx + ix]
+                    if s0 != 0xffff_ffffu32 && s1 != 0xffff_ffffu32 && s2 != 0xffff_ffffu32 && s3 != 0xffff_ffffu32 {
+                        let v0 = active_edge_verts[s0.to_u64() * 12 + 3]
+                        let v1 = active_edge_verts[s1.to_u64() * 12 + 2]
+                        let v2 = active_edge_verts[s2.to_u64() * 12 + 0]
+                        let v3 = active_edge_verts[s3.to_u64() * 12 + 1]
+                        if v0 != 0xffff_ffffu32 && v1 != 0xffff_ffffu32 && v2 != 0xffff_ffffu32 && v3 != 0xffff_ffffu32 {
+                            push_surface_nets_quad(positions.view_of(), v0, v1, v2, v3, fa < 0.0, closed_mode, mut indices)?
+                        }
                     }
                 }
             }
@@ -312,13 +759,18 @@ pub fn bake_sdf_mesh(
                 let fa = grid_vals[(iz * ny + iy) * nx + ix]
                 let fb = grid_vals[(iz * ny + (iy + 1)) * nx + ix]
                 if (fa < 0.0) != (fb < 0.0) {
-                    let v0 = cell_vert[((iz - 1) * ry + iy) * rx + (ix - 1)]
-                    let v1 = cell_vert[(iz * ry + iy) * rx + (ix - 1)]
-                    let v2 = cell_vert[(iz * ry + iy) * rx + ix]
-                    let v3 = cell_vert[((iz - 1) * ry + iy) * rx + ix]
-                    if v0 != 0xffff_ffffu32 && v1 != 0xffff_ffffu32 && v2 != 0xffff_ffffu32 && v3 != 0xffff_ffffu32 {
-                        push_oriented_tri(g, grad_eps, positions.view_of(), v0, v1, v2, mut indices)
-                        push_oriented_tri(g, grad_eps, positions.view_of(), v0, v2, v3, mut indices)
+                    let s0 = cell_slot[((iz - 1) * ry + iy) * rx + (ix - 1)]
+                    let s1 = cell_slot[(iz * ry + iy) * rx + (ix - 1)]
+                    let s2 = cell_slot[(iz * ry + iy) * rx + ix]
+                    let s3 = cell_slot[((iz - 1) * ry + iy) * rx + ix]
+                    if s0 != 0xffff_ffffu32 && s1 != 0xffff_ffffu32 && s2 != 0xffff_ffffu32 && s3 != 0xffff_ffffu32 {
+                        let v0 = active_edge_verts[s0.to_u64() * 12 + 7]
+                        let v1 = active_edge_verts[s1.to_u64() * 12 + 5]
+                        let v2 = active_edge_verts[s2.to_u64() * 12 + 4]
+                        let v3 = active_edge_verts[s3.to_u64() * 12 + 6]
+                        if v0 != 0xffff_ffffu32 && v1 != 0xffff_ffffu32 && v2 != 0xffff_ffffu32 && v3 != 0xffff_ffffu32 {
+                            push_surface_nets_quad(positions.view_of(), v0, v1, v2, v3, fa < 0.0, closed_mode, mut indices)?
+                        }
                     }
                 }
             }
@@ -330,38 +782,87 @@ pub fn bake_sdf_mesh(
                 let fa = grid_vals[(iz * ny + iy) * nx + ix]
                 let fb = grid_vals[((iz + 1) * ny + iy) * nx + ix]
                 if (fa < 0.0) != (fb < 0.0) {
-                    let v0 = cell_vert[(iz * ry + (iy - 1)) * rx + (ix - 1)]
-                    let v1 = cell_vert[(iz * ry + (iy - 1)) * rx + ix]
-                    let v2 = cell_vert[(iz * ry + iy) * rx + ix]
-                    let v3 = cell_vert[(iz * ry + iy) * rx + (ix - 1)]
-                    if v0 != 0xffff_ffffu32 && v1 != 0xffff_ffffu32 && v2 != 0xffff_ffffu32 && v3 != 0xffff_ffffu32 {
-                        push_oriented_tri(g, grad_eps, positions.view_of(), v0, v1, v2, mut indices)
-                        push_oriented_tri(g, grad_eps, positions.view_of(), v0, v2, v3, mut indices)
+                    let s0 = cell_slot[(iz * ry + (iy - 1)) * rx + (ix - 1)]
+                    let s1 = cell_slot[(iz * ry + (iy - 1)) * rx + ix]
+                    let s2 = cell_slot[(iz * ry + iy) * rx + ix]
+                    let s3 = cell_slot[(iz * ry + iy) * rx + (ix - 1)]
+                    if s0 != 0xffff_ffffu32 && s1 != 0xffff_ffffu32 && s2 != 0xffff_ffffu32 && s3 != 0xffff_ffffu32 {
+                        let v0 = active_edge_verts[s0.to_u64() * 12 + 11]
+                        let v1 = active_edge_verts[s1.to_u64() * 12 + 10]
+                        let v2 = active_edge_verts[s2.to_u64() * 12 + 8]
+                        let v3 = active_edge_verts[s3.to_u64() * 12 + 9]
+                        if v0 != 0xffff_ffffu32 && v1 != 0xffff_ffffu32 && v2 != 0xffff_ffffu32 && v3 != 0xffff_ffffu32 {
+                            push_surface_nets_quad(positions.view_of(), v0, v1, v2, v3, fa < 0.0, closed_mode, mut indices)?
+                        }
                     }
                 }
             }
         }
     }
 
-    // Compute smooth area-weighted vertex normals directly from the baked Surface Nets
-    // mesh so vertices and triangles share consistent shading normals.
-    let smooth_acc = Vec.filled<Vec3f>(positions.len(), Vec3f.zero())
+    if has_crossings && indices.is_empty() {
+        fail .InvalidParam { field: "sdf.collapsed_surface" }
+    }
+
+    // Compute smooth area-weighted vertex normals in f64 directly from the baked
+    // Surface Nets mesh so small-scale surfaces preserve exact smooth shading normals.
+    let smooth_x = Vec.filled<f64>(positions.len(), 0.0)
+    let smooth_y = Vec.filled<f64>(positions.len(), 0.0)
+    let smooth_z = Vec.filled<f64>(positions.len(), 0.0)
     let tri_cnt = indices.len() / 3
     for t in 0u64..tri_cnt {
         let i0 = indices[t * 3].to_u64()
         let i1 = indices[t * 3 + 1].to_u64()
         let i2 = indices[t * 3 + 2].to_u64()
-        let fn_ = positions[i1].sub(positions[i0]).cross(positions[i2].sub(positions[i0]))
-        smooth_acc[i0] = smooth_acc[i0].add(fn_)
-        smooth_acc[i1] = smooth_acc[i1].add(fn_)
-        smooth_acc[i2] = smooth_acc[i2].add(fn_)
+        let p0 = positions[i0]
+        let p1 = positions[i1]
+        let p2 = positions[i2]
+        let e1x = p1.x.to_f64() - p0.x.to_f64()
+        let e1y = p1.y.to_f64() - p0.y.to_f64()
+        let e1z = p1.z.to_f64() - p0.z.to_f64()
+        let e2x = p2.x.to_f64() - p0.x.to_f64()
+        let e2y = p2.y.to_f64() - p0.y.to_f64()
+        let e2z = p2.z.to_f64() - p0.z.to_f64()
+        let fx = e1y * e2z - e1z * e2y
+        let fy = e1z * e2x - e1x * e2z
+        let fz = e1x * e2y - e1y * e2x
+        smooth_x[i0] += fx
+        smooth_y[i0] += fy
+        smooth_z[i0] += fz
+        smooth_x[i1] += fx
+        smooth_y[i1] += fy
+        smooth_z[i1] += fz
+        smooth_x[i2] += fx
+        smooth_y[i2] += fy
+        smooth_z[i2] += fz
     }
     let smooth_normals = Vec.with_capacity<Vec3f>(positions.len())
     for vi in 0u64..positions.len() {
-        smooth_normals.push(smooth_acc[vi].normalized_or(normals[vi]))
+        let sx = smooth_x[vi]
+        let sy = smooth_y[vi]
+        let sz = smooth_z[vi]
+        let slen = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+        if std.f64.is_finite(slen) && slen > 0.0 {
+            smooth_normals.push(Vec3f.new((sx / slen).to_f32(), (sy / slen).to_f32(), (sz / slen).to_f32()))
+        } else {
+            smooth_normals.push(normals[vi])
+        }
     }
 
     RawMesh { positions: move positions, normals: move smooth_normals, indices: move indices }
+}
+
+/// Deterministically bake a closed validated `SdfGraph` inside `[bounds_min, bounds_max]`
+/// into a 2-manifold, watertight triangle mesh via Dual Surface Nets.
+pub fn bake_sdf_mesh(
+    g: SdfGraph,
+    bounds_min: Vec3f,
+    bounds_max: Vec3f,
+    res_x: u32,
+    res_y: u32,
+    res_z: u32,
+) -> RawMesh fails { Error } {
+    bake_sdf_mesh_with_mode(g, bounds_min, bounds_max, res_x, res_y, res_z, .Closed)?
 }
 
 // --- Procedural PBR Surface Material Graph ---
@@ -441,16 +942,63 @@ pub struct PbrGraph {
 }
 
 pub fn PbrGraph.validate(g: PbrGraph) -> () fails { Error } {
-    if g.nodes.is_empty() || g.root.to_u64() >= g.nodes.len() {
+    if g.nodes.is_empty() || g.nodes.len() > PCG_MAX_WIRE_U16 || g.root.to_u64() >= g.nodes.len() {
         fail .InvalidParam { field: "pbr.root" }
     }
     for i in 0u64..g.nodes.len() {
         match g.nodes[i] {
-            .WoodPlank { plank_count, .. } => if plank_count == 0 { fail .InvalidParam { field: "pbr.wood" } },
-            .TileGrid { tiles_x, tiles_y, .. } => if tiles_x == 0 || tiles_y == 0 { fail .InvalidParam { field: "pbr.tile" } },
-            .NoiseOverlay { child, .. } => if child.to_u64() >= i { fail .InvalidParam { field: "pbr.dag_order" } },
-            .Blend { a, b, .. } => if a.to_u64() >= i || b.to_u64() >= i { fail .InvalidParam { field: "pbr.dag_order" } },
-            _ => {},
+            .WoodPlank { plank_count, grain_scale, dark_r, dark_g, dark_b, light_r, light_g, light_b, roughness } => {
+                if plank_count == 0 || !std.f32.is_finite(grain_scale) || grain_scale <= 0.0 ||
+                    !Vec3f.new(dark_r, dark_g, dark_b).is_finite() ||
+                    !Vec3f.new(light_r, light_g, light_b).is_finite() ||
+                    !std.f32.is_finite(roughness) || roughness < 0.0 || roughness > 1.0 {
+                    fail .InvalidParam { field: "pbr.wood" }
+                }
+            },
+            .PlasterWall { base_r, base_g, base_b, stain_strength, roughness, scale } => {
+                if !Vec3f.new(base_r, base_g, base_b).is_finite() ||
+                    !std.f32.is_finite(stain_strength) || !std.f32.is_finite(roughness) ||
+                    !std.f32.is_finite(scale) || scale <= 0.0 || roughness < 0.0 || roughness > 1.0 {
+                    fail .InvalidParam { field: "pbr.plaster" }
+                }
+            },
+            .TileGrid { tiles_x, tiles_y, grout_width, tile_r, tile_g, tile_b, grout_r, grout_g, grout_b, roughness } => {
+                if tiles_x == 0 || tiles_y == 0 || !std.f32.is_finite(grout_width) ||
+                    grout_width < 0.0 || grout_width >= 0.5 ||
+                    !Vec3f.new(tile_r, tile_g, tile_b).is_finite() ||
+                    !Vec3f.new(grout_r, grout_g, grout_b).is_finite() ||
+                    !std.f32.is_finite(roughness) || roughness < 0.0 || roughness > 1.0 {
+                    fail .InvalidParam { field: "pbr.tile" }
+                }
+            },
+            .RustMetal { base_r, base_g, base_b, rust_r, rust_g, rust_b, rust_amount, scale } => {
+                if !Vec3f.new(base_r, base_g, base_b).is_finite() ||
+                    !Vec3f.new(rust_r, rust_g, rust_b).is_finite() ||
+                    !std.f32.is_finite(rust_amount) || rust_amount < 0.0 || rust_amount > 1.0 ||
+                    !std.f32.is_finite(scale) || scale <= 0.0 {
+                    fail .InvalidParam { field: "pbr.rust" }
+                }
+            },
+            .WornFabric { weave_freq, base_r, base_g, base_b, wear_amount, roughness } => {
+                if !std.f32.is_finite(weave_freq) || weave_freq <= 0.0 ||
+                    !Vec3f.new(base_r, base_g, base_b).is_finite() ||
+                    !std.f32.is_finite(wear_amount) || wear_amount < 0.0 || wear_amount > 1.0 ||
+                    !std.f32.is_finite(roughness) || roughness < 0.0 || roughness > 1.0 {
+                    fail .InvalidParam { field: "pbr.fabric" }
+                }
+            },
+            .NoiseOverlay { child, freq, amplitude, roughness_delta, .. } => {
+                if child.to_u64() >= i || !std.f32.is_finite(freq) || freq <= 0.0 ||
+                    !std.f32.is_finite(amplitude) || !std.f32.is_finite(roughness_delta) {
+                    fail .InvalidParam { field: "pbr.noise" }
+                }
+            },
+            .Blend { a, b, factor, .. } => {
+                if a.to_u64() >= i || b.to_u64() >= i ||
+                    !std.f32.is_finite(factor) || factor < 0.0 || factor > 1.0 {
+                    fail .InvalidParam { field: "pbr.blend" }
+                }
+            },
         }
     }
 }
@@ -498,8 +1046,8 @@ priv fn fbm2d(x: f32, y: f32, seed: u64) -> f32 {
     a * 0.5714 + b * 0.2857 + c * 0.1429
 }
 
-priv fn eval_pbr_node(nodes: [PbrOp], idx: u64, u: f32, v: f32, seed: u64) -> PbrSample {
-    match nodes[idx] {
+priv fn eval_pbr_op_resolved(op: PbrOp, u: f32, v: f32, seed: u64, vals: [PbrSample]) -> PbrSample {
+    match op {
         .WoodPlank { plank_count, grain_scale, dark_r, dark_g, dark_b, light_r, light_g, light_b, roughness } => {
             let p_pos = v * plank_count.to_f32()
             let plank_id = std.f32.floor(p_pos).to_i32()
@@ -586,7 +1134,7 @@ priv fn eval_pbr_node(nodes: [PbrOp], idx: u64, u: f32, v: f32, seed: u64) -> Pb
             }
         },
         .NoiseOverlay { child, freq, amplitude, roughness_delta, seed_offset } => {
-            let base = eval_pbr_node(nodes, child.to_u64(), u, v, seed)
+            let base = vals[child.to_u64()]
             let n = fbm2d(u * freq, v * freq, seed ^ seed_offset.to_u64()) - 0.5
             PbrSample {
                 r: std.f32.clamp(base.r + n * amplitude, 0.0, 1.0),
@@ -598,8 +1146,8 @@ priv fn eval_pbr_node(nodes: [PbrOp], idx: u64, u: f32, v: f32, seed: u64) -> Pb
             }
         },
         .Blend { a, b, factor, use_height_mask } => {
-            let sa = eval_pbr_node(nodes, a.to_u64(), u, v, seed)
-            let sb = eval_pbr_node(nodes, b.to_u64(), u, v, seed)
+            let sa = vals[a.to_u64()]
+            let sb = vals[b.to_u64()]
             let t = if use_height_mask {
                 std.f32.clamp(factor + (sb.height - sa.height) * 0.5, 0.0, 1.0)
             } else {
@@ -617,9 +1165,51 @@ priv fn eval_pbr_node(nodes: [PbrOp], idx: u64, u: f32, v: f32, seed: u64) -> Pb
     }
 }
 
-/// Evaluate one procedural PBR surface sample at UV `(u, v)`.
+priv fn eval_pbr_core(g: PbrGraph, u: f32, v: f32, seed: u64) -> (PbrSample, u64) {
+    let zero_s = PbrSample { r: 0.0, g: 0.0, b: 0.0, roughness: 0.5, metallic: 0.0, height: 0.5 }
+    let nodes = g.nodes.view_of()
+    let root = g.root.to_u64()
+    if nodes.is_empty() || root >= nodes.len() {
+        return (zero_s, 0)
+    }
+    let reachable = Vec.filled<bool>(root + 1, false)
+    reachable[root] = true
+    let ri = root + 1
+    while ri > 0 {
+        ri -= 1
+        if !reachable[ri] { continue }
+        match nodes[ri] {
+            .NoiseOverlay { child, .. } => if child.to_u64() < ri { reachable[child.to_u64()] = true },
+            .Blend { a, b, .. } => {
+                if a.to_u64() < ri { reachable[a.to_u64()] = true }
+                if b.to_u64() < ri { reachable[b.to_u64()] = true }
+            },
+            _ => {},
+        }
+    }
+    let vals = Vec.filled<PbrSample>(root + 1, zero_s)
+    let steps: u64 = 0
+    for i in 0u64..=root {
+        if !reachable[i] { continue }
+        steps += 1
+        vals[i] = eval_pbr_op_resolved(nodes[i], u, v, seed, vals.view_of())
+    }
+    (vals[root], steps)
+}
+
+/// Evaluate one procedural PBR surface sample at UV `(u, v)` iteratively in O(nodes)
+/// over reachable DAG nodes, returning `(sample, eval_steps)`.
+pub fn eval_pbr_counted(g: PbrGraph, u: f32, v: f32, seed: u64) -> (PbrSample, u64) fails { Error } {
+    if g.nodes.is_empty() || g.root.to_u64() >= g.nodes.len() {
+        fail .InvalidParam { field: "pbr.root" }
+    }
+    eval_pbr_core(g, u, v, seed)
+}
+
+/// Evaluate one procedural PBR surface sample at UV `(u, v)` in O(nodes).
 pub fn eval_pbr(g: PbrGraph, u: f32, v: f32, seed: u64) -> PbrSample {
-    eval_pbr_node(g.nodes.view_of(), g.root.to_u64(), u, v, seed)
+    let (s, _) = eval_pbr_core(g, u, v, seed)
+    s
 }
 
 /// Deterministic baked PBR RGBA8 texture maps (albedo, ORM, and tangent-space normal).
@@ -803,30 +1393,58 @@ pub struct RoomRecipe {
     pub props: Vec<RoomProp>
 }
 
+priv fn validate_wall_opening(o: WallOpening, width_m: f32, depth_m: f32, height_m: f32, field: str) -> () fails { Error } {
+    if o.wall > 3 { fail .InvalidParam { field: field.clone() } }
+    if !std.f32.is_finite(o.center_offset_m) || !std.f32.is_finite(o.width_m) ||
+        !std.f32.is_finite(o.height_m) || !std.f32.is_finite(o.sill_height_m) {
+        fail .InvalidParam { field: field.clone() }
+    }
+    if o.width_m <= 0.1 || o.height_m <= 0.1 || o.sill_height_m < 0.0 {
+        fail .InvalidParam { field: field.clone() }
+    }
+    if o.sill_height_m + o.height_m > height_m + 1.0e-4 {
+        fail .InvalidParam { field: field.clone() }
+    }
+    let span_u = if o.wall <= 1 { width_m } else { depth_m }
+    let u0 = span_u * 0.5 + o.center_offset_m - o.width_m * 0.5
+    let u1 = u0 + o.width_m
+    if u1 <= 0.0 || u0 >= span_u {
+        fail .InvalidParam { field: field.clone() }
+    }
+}
+
 pub fn RoomRecipe.validate(r: RoomRecipe) -> () fails { Error } {
-    if r.name.is_empty() { fail .InvalidParam { field: "room.name" } }
-    if r.width_m <= 0.5 || r.depth_m <= 0.5 || r.height_m <= 0.5 || r.wall_thickness_m <= 0.01 {
+    if r.name.is_empty() || r.name.len() > PCG_MAX_WIRE_U16 {
+        fail .InvalidParam { field: "room.name" }
+    }
+    if !std.f32.is_finite(r.width_m) || !std.f32.is_finite(r.depth_m) ||
+        !std.f32.is_finite(r.height_m) || !std.f32.is_finite(r.wall_thickness_m) ||
+        r.width_m <= 0.5 || r.depth_m <= 0.5 || r.height_m <= 0.5 || r.wall_thickness_m <= 0.01 {
         fail .InvalidParam { field: "room.dimensions" }
     }
-    if r.trim_height_m < 0.0 || r.trim_depth_m < 0.0 {
+    if !std.f32.is_finite(r.trim_height_m) || !std.f32.is_finite(r.trim_depth_m) ||
+        r.trim_height_m < 0.0 || r.trim_depth_m < 0.0 ||
+        r.trim_height_m >= r.height_m || r.trim_depth_m >= 0.5 * std.f32.min(r.width_m, r.depth_m) {
         fail .InvalidParam { field: "room.trim" }
     }
+    if r.doors.len() > PCG_MAX_WIRE_U16 { fail .InvalidParam { field: "room.doors_count" } }
+    if r.windows.len() > PCG_MAX_WIRE_U16 { fail .InvalidParam { field: "room.windows_count" } }
+    if r.props.len() > PCG_MAX_WIRE_U16 { fail .InvalidParam { field: "room.props_count" } }
     for o in r.doors {
-        if o.wall > 3 || o.width_m <= 0.1 || o.height_m <= 0.1 || o.sill_height_m < 0.0 {
-            fail .InvalidParam { field: "room.door" }
-        }
+        validate_wall_opening(o, r.width_m, r.depth_m, r.height_m, "room.door")?
     }
     for o in r.windows {
-        if o.wall > 3 || o.width_m <= 0.1 || o.height_m <= 0.1 || o.sill_height_m < 0.0 {
-            fail .InvalidParam { field: "room.window" }
-        }
+        validate_wall_opening(o, r.width_m, r.depth_m, r.height_m, "room.window")?
     }
     r.floor_mat.validate()?
     r.wall_mat.validate()?
     r.ceiling_mat.validate()?
     r.trim_mat.validate()?
     for prop in r.props {
-        if prop.name.is_empty() || !prop.pos.is_finite() || prop.scale <= 1.0e-4 || prop.bake_res < 4 {
+        if prop.name.is_empty() || prop.name.len() > PCG_MAX_WIRE_U16 ||
+            !prop.pos.is_finite() || !std.f32.is_finite(prop.yaw_rad) ||
+            !std.f32.is_finite(prop.scale) || prop.scale <= 1.0e-4 ||
+            prop.bake_res < PCG_MIN_PROP_BAKE_RES || prop.bake_res > PCG_MAX_PROP_BAKE_RES {
             fail .InvalidParam { field: "room.prop" }
         }
         prop.sdf.validate()?
@@ -1043,6 +1661,7 @@ priv fn push_sdf_graph(mut out: Vec<u8>, g: SdfGraph) {
 priv fn read_sdf_graph(mut r: std.bytes.Reader) -> SdfGraph fails { Error } {
     let .Some(root) = r.u16_le() else { fail .Truncated { field: "pcg.sdf.root" } }
     let .Some(count) = r.u16_le() else { fail .Truncated { field: "pcg.sdf.count" } }
+    if count.to_u64() > r.remaining() / 5 { fail .Truncated { field: "pcg.sdf.nodes" } }
     let nodes = Vec.with_capacity<SdfOp>(count.to_u64())
     for _ in 0u64..count.to_u64() {
         let .Some(tag) = r.u8() else { fail .Truncated { field: "pcg.sdf.tag" } }
@@ -1190,6 +1809,7 @@ priv fn push_pbr_graph(mut out: Vec<u8>, g: PbrGraph) {
 priv fn read_pbr_graph(mut r: std.bytes.Reader) -> PbrGraph fails { Error } {
     let .Some(root) = r.u16_le() else { fail .Truncated { field: "pcg.pbr.root" } }
     let .Some(count) = r.u16_le() else { fail .Truncated { field: "pcg.pbr.count" } }
+    if count.to_u64() > r.remaining() / 10 { fail .Truncated { field: "pcg.pbr.nodes" } }
     let nodes = Vec.with_capacity<PbrOp>(count.to_u64())
     for _ in 0u64..count.to_u64() {
         let .Some(tag) = r.u8() else { fail .Truncated { field: "pcg.pbr.tag" } }
@@ -1287,6 +1907,7 @@ priv fn push_openings(mut out: Vec<u8>, ops: [WallOpening]) {
 
 priv fn read_openings(mut r: std.bytes.Reader) -> Vec<WallOpening> fails { Error } {
     let .Some(count) = r.u16_le() else { fail .Truncated { field: "room.openings" } }
+    if count.to_u64() > r.remaining() / 17 { fail .Truncated { field: "room.openings" } }
     let out = Vec.with_capacity<WallOpening>(count.to_u64())
     for _ in 0u64..count.to_u64() {
         let .Some(wall) = r.u8() else { fail .Truncated { field: "room.opening.wall" } }
@@ -1333,6 +1954,9 @@ pub fn encode_room_recipe(recipe: RoomRecipe) -> Vec<u8> fails { Error } {
         push_pbr_graph(mut body, prop.material)
     }
 
+    if body.len() > std.u32.MAX.to_u64() {
+        fail .LimitExceeded { limit: std.u32.MAX.to_u64(), declared: body.len() }
+    }
     let comp = std.compress.zstd.compress(body.view_of())
     let out = Vec.with_capacity<u8>(20 + comp.len())
     for m in FPCG_MAGIC { out.push(m) }
@@ -1382,6 +2006,7 @@ pub fn decode_room_recipe(bytes: [u8], max_decoded_bytes: u64) -> RoomRecipe fai
     let ceiling_mat = read_pbr_graph(mut r)?
     let trim_mat = read_pbr_graph(mut r)?
     let .Some(prop_count) = r.u16_le() else { fail .Truncated { field: "room.props" } }
+    if prop_count.to_u64() > r.remaining() / 32 { fail .Truncated { field: "room.props" } }
     let props = Vec.with_capacity<RoomProp>(prop_count.to_u64())
     for _ in 0u64..prop_count.to_u64() {
         let pname = read_pcg_str(mut r, "room.prop.name")?
@@ -1475,12 +2100,83 @@ priv fn cell_in_any_opening(
     false
 }
 
+priv fn sort_dedup_coords(mut coords: Vec<f32>, min_sep: f32) -> Vec<f32> {
+    coords.sort_by { a, b =>
+        if a < b { .Less }
+        else if a > b { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.with_capacity<f32>(coords.len())
+    for v in coords {
+        if out.is_empty() || (v - out[out.len() - 1]) > min_sep {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn build_wall_axis_splits(
+    span: f32,
+    base_segs: u32,
+    exact_cuts: [f32],
+) -> Vec<f32> {
+    let exact = Vec.with_capacity<f32>(exact_cuts.len() + 2)
+    exact.push(0.0)
+    exact.push(span)
+    for c in exact_cuts {
+        exact.push(std.f32.clamp(c, 0.0, span))
+    }
+    let merged = sort_dedup_coords(mut exact, 1.0e-5)
+    let all = merged.clone()
+    let min_gap: f32 = 0.02
+    for i in 1u32..base_segs {
+        let g = span * (i.to_f32() / base_segs.to_f32())
+        let too_close = for e in merged {
+            if std.f32.abs(g - e) < min_gap { break true }
+        } else {
+            false
+        }
+        if !too_close {
+            all.push(g)
+        }
+    }
+    sort_dedup_coords(mut all, 1.0e-5)
+}
+
+priv fn append_flat_quad(
+    p0: Vec3f,
+    p1: Vec3f,
+    p2: Vec3f,
+    p3: Vec3f,
+    normal: Vec3f,
+    mut positions: Vec<Vec3f>,
+    mut normals: Vec<Vec3f>,
+    mut indices: Vec<u32>,
+) {
+    let base = positions.len().to_u32()
+    positions.push(p0)
+    positions.push(p1)
+    positions.push(p2)
+    positions.push(p3)
+    normals.push(normal)
+    normals.push(normal)
+    normals.push(normal)
+    normals.push(normal)
+    indices.push(base)
+    indices.push(base + 1)
+    indices.push(base + 2)
+    indices.push(base)
+    indices.push(base + 2)
+    indices.push(base + 3)
+}
+
 priv fn append_wall_with_openings(
     origin: Vec3f,
     dir_u: Vec3f,
     span_u: f32,
     height_m: f32,
-    normal: Vec3f,
+    wall_thickness_m: f32,
+    normal_in: Vec3f,
     wall_idx: u8,
     doors: [WallOpening],
     windows: [WallOpening],
@@ -1493,65 +2189,257 @@ priv fn append_wall_with_openings(
     for o in windows { if o.wall == wall_idx { wall_ops.push(o) } }
 
     let up = Vec3f.new(0.0, 1.0, 0.0)
-    let seg_u: u32 = 32
-    let seg_v: u32 = 24
-    if wall_ops.is_empty() {
-        append_subdivided_quad(origin, dir_u.scale(span_u), up.scale(height_m), normal, seg_u, seg_v, mut positions, mut normals, mut indices)
-        return
+    let normal_out = normal_in.scale(-1.0)
+    let origin_ext = origin.sub(normal_in.scale(wall_thickness_m))
+
+    let u_cuts = Vec.new<f32>()
+    let v_cuts = Vec.new<f32>()
+    for op in wall_ops {
+        let u0 = span_u * 0.5 + op.center_offset_m - op.width_m * 0.5
+        let u1 = u0 + op.width_m
+        let v0 = op.sill_height_m
+        let v1 = v0 + op.height_m
+        u_cuts.push(u0)
+        u_cuts.push(u1)
+        v_cuts.push(v0)
+        v_cuts.push(v1)
     }
 
-    // Punch all door/window cutouts directly out of a single welded manifold wall grid
-    // (zero T-junction cracks, supports multiple openings per wall, zero orphan vertices).
-    let cols = seg_u + 1
-    let rows = seg_v + 1
-    let vmap = Vec.filled<u32>((cols * rows).to_u64(), 0xffff_ffffu32)
-    let axis_u = dir_u.scale(span_u)
-    let axis_v = up.scale(height_m)
+    let us = build_wall_axis_splits(span_u, 32, u_cuts.view_of())
+    let vs = build_wall_axis_splits(height_m, 24, v_cuts.view_of())
+    let nu = us.len() - 1
+    let nv = vs.len() - 1
+    let cols = us.len()
+    let rows = vs.len()
 
-    for iv in 0u32..seg_v {
-        let cv = (iv.to_f32() + 0.5) / seg_v.to_f32() * height_m
-        for iu in 0u32..seg_u {
-            let cu = (iu.to_f32() + 0.5) / seg_u.to_f32() * span_u
-            if cell_in_any_opening(cu, cv, span_u, wall_ops.view_of()) { continue }
+    let solid = Vec.filled<bool>(nu * nv, true)
+    for iv in 0u64..nv {
+        let cv = 0.5 * (vs[iv] + vs[iv + 1])
+        for iu in 0u64..nu {
+            let cu = 0.5 * (us[iu] + us[iu + 1])
+            if cell_in_any_opening(cu, cv, span_u, wall_ops.view_of()) {
+                solid[iv * nu + iu] = false
+            }
+        }
+    }
 
-            let corners: [(u32, u32); 4] = [
+    // 1. Interior face at `origin` with outward (room-facing) normal `normal_in`.
+    let vmap_in = Vec.filled<u32>(cols * rows, 0xffff_ffffu32)
+    // 2. Exterior face at `origin - normal_in * wall_thickness_m` with normal `-normal_in`.
+    let vmap_ext = Vec.filled<u32>(cols * rows, 0xffff_ffffu32)
+
+    for iv in 0u64..nv {
+        for iu in 0u64..nu {
+            if !solid[iv * nu + iu] { continue }
+            let corners: [(u64, u64); 4] = [
                 (iu, iv),
                 (iu + 1, iv),
                 (iu, iv + 1),
                 (iu + 1, iv + 1),
             ]
-            let vids: [u32; 4] = [0, 0, 0, 0]
+            let vids_in: [u32; 4] = [0, 0, 0, 0]
+            let vids_ext: [u32; 4] = [0, 0, 0, 0]
             for ci in 0u64..4 {
                 let gu = corners[ci].0
                 let gv = corners[ci].1
-                let slot = (gv * cols + gu).to_u64()
-                if vmap[slot] == 0xffff_ffffu32 {
+                let slot = gv * cols + gu
+                if vmap_in[slot] == 0xffff_ffffu32 {
                     let vid = positions.len().to_u32()
-                    let fu = gu.to_f32() / seg_u.to_f32()
-                    let fv = gv.to_f32() / seg_v.to_f32()
-                    positions.push(origin.add(axis_u.scale(fu)).add(axis_v.scale(fv)))
-                    normals.push(normal)
-                    vmap[slot] = vid
+                    let p_in = origin.add(dir_u.scale(us[gu])).add(up.scale(vs[gv]))
+                    positions.push(p_in)
+                    normals.push(normal_in)
+                    vmap_in[slot] = vid
                 }
-                vids[ci] = vmap[slot]
+                vids_in[ci] = vmap_in[slot]
+                if vmap_ext[slot] == 0xffff_ffffu32 {
+                    let vid = positions.len().to_u32()
+                    let p_ext = origin_ext.add(dir_u.scale(us[gu])).add(up.scale(vs[gv]))
+                    positions.push(p_ext)
+                    normals.push(normal_out)
+                    vmap_ext[slot] = vid
+                }
+                vids_ext[ci] = vmap_ext[slot]
             }
-            indices.push(vids[0])
-            indices.push(vids[1])
-            indices.push(vids[3])
-            indices.push(vids[0])
-            indices.push(vids[3])
-            indices.push(vids[2])
+            // Interior CCW (+normal_in).
+            indices.push(vids_in[0])
+            indices.push(vids_in[1])
+            indices.push(vids_in[3])
+            indices.push(vids_in[0])
+            indices.push(vids_in[3])
+            indices.push(vids_in[2])
+            // Exterior CCW (-normal_in).
+            indices.push(vids_ext[0])
+            indices.push(vids_ext[3])
+            indices.push(vids_ext[1])
+            indices.push(vids_ext[0])
+            indices.push(vids_ext[2])
+            indices.push(vids_ext[3])
+        }
+    }
+
+    // 3. Emit exact welded opening reveals (contiguous jambs, sills, and lintels) of depth `wall_thickness_m`.
+    // Vertical jamb runs along each column seam.
+    for iu in 0u64..nu {
+        // Left jambs (+dir_u normal) on right edge of solid cell iu bordering cutout iu + 1.
+        if iu + 1 < nu {
+            let u_jamb = us[iu + 1]
+            let iv: u64 = 0
+            while iv < nv {
+                if solid[iv * nu + iu] && !solid[iv * nu + (iu + 1)] {
+                    let start_v = vs[iv]
+                    while iv < nv && solid[iv * nu + iu] && !solid[iv * nu + (iu + 1)] {
+                        iv += 1
+                    }
+                    let end_v = vs[iv]
+                    let pin0 = origin.add(dir_u.scale(u_jamb)).add(up.scale(start_v))
+                    let pout0 = origin_ext.add(dir_u.scale(u_jamb)).add(up.scale(start_v))
+                    let pout1 = origin_ext.add(dir_u.scale(u_jamb)).add(up.scale(end_v))
+                    let pin1 = origin.add(dir_u.scale(u_jamb)).add(up.scale(end_v))
+                    append_flat_quad(pin0, pout0, pout1, pin1, dir_u, mut positions, mut normals, mut indices)
+                } else {
+                    iv += 1
+                }
+            }
+        }
+        // Right jambs (-dir_u normal) on left edge of solid cell iu bordering cutout iu - 1.
+        if iu > 0 {
+            let u_jamb = us[iu]
+            let iv: u64 = 0
+            while iv < nv {
+                if solid[iv * nu + iu] && !solid[iv * nu + (iu - 1)] {
+                    let start_v = vs[iv]
+                    while iv < nv && solid[iv * nu + iu] && !solid[iv * nu + (iu - 1)] {
+                        iv += 1
+                    }
+                    let end_v = vs[iv]
+                    let pout0 = origin_ext.add(dir_u.scale(u_jamb)).add(up.scale(start_v))
+                    let pin0 = origin.add(dir_u.scale(u_jamb)).add(up.scale(start_v))
+                    let pin1 = origin.add(dir_u.scale(u_jamb)).add(up.scale(end_v))
+                    let pout1 = origin_ext.add(dir_u.scale(u_jamb)).add(up.scale(end_v))
+                    append_flat_quad(pout0, pin0, pin1, pout1, dir_u.scale(-1.0), mut positions, mut normals, mut indices)
+                } else {
+                    iv += 1
+                }
+            }
+        }
+    }
+    // Horizontal sill and lintel runs along each row seam.
+    for iv in 0u64..nv {
+        // Sills (+Y normal) on top edge of solid cell iv bordering cutout iv + 1.
+        if iv + 1 < nv {
+            let v_sill = vs[iv + 1]
+            let iu: u64 = 0
+            while iu < nu {
+                if solid[iv * nu + iu] && !solid[(iv + 1) * nu + iu] {
+                    let start_u = us[iu]
+                    while iu < nu && solid[iv * nu + iu] && !solid[(iv + 1) * nu + iu] {
+                        iu += 1
+                    }
+                    let end_u = us[iu]
+                    let pout0 = origin_ext.add(dir_u.scale(start_u)).add(up.scale(v_sill))
+                    let pin0 = origin.add(dir_u.scale(start_u)).add(up.scale(v_sill))
+                    let pin1 = origin.add(dir_u.scale(end_u)).add(up.scale(v_sill))
+                    let pout1 = origin_ext.add(dir_u.scale(end_u)).add(up.scale(v_sill))
+                    append_flat_quad(pout0, pin0, pin1, pout1, up, mut positions, mut normals, mut indices)
+                } else {
+                    iu += 1
+                }
+            }
+        }
+        // Lintels (-Y normal) on bottom edge of solid cell iv bordering cutout iv - 1.
+        if iv > 0 {
+            let v_lintel = vs[iv]
+            let iu: u64 = 0
+            while iu < nu {
+                if solid[iv * nu + iu] && !solid[(iv - 1) * nu + iu] {
+                    let start_u = us[iu]
+                    while iu < nu && solid[iv * nu + iu] && !solid[(iv - 1) * nu + iu] {
+                        iu += 1
+                    }
+                    let end_u = us[iu]
+                    let pout0 = origin_ext.add(dir_u.scale(start_u)).add(up.scale(v_lintel))
+                    let pout1 = origin_ext.add(dir_u.scale(end_u)).add(up.scale(v_lintel))
+                    let pin1 = origin.add(dir_u.scale(end_u)).add(up.scale(v_lintel))
+                    let pin0 = origin.add(dir_u.scale(start_u)).add(up.scale(v_lintel))
+                    append_flat_quad(pout0, pout1, pin1, pin0, up.scale(-1.0), mut positions, mut normals, mut indices)
+                } else {
+                    iu += 1
+                }
+            }
         }
     }
 }
 
-/// Deterministically bake a `RoomRecipe` (subdivided floor, ceiling, 4 walls with
-/// door/window cutouts, trim, and Surface Nets SDF props) into a `RawMesh`.
+priv fn append_clipped_baseboard(
+    origin: Vec3f,
+    dir_u: Vec3f,
+    span_u: f32,
+    normal_in: Vec3f,
+    wall_idx: u8,
+    trim_height_m: f32,
+    trim_depth_m: f32,
+    doors: [WallOpening],
+    windows: [WallOpening],
+    mut positions: Vec<Vec3f>,
+    mut normals: Vec<Vec3f>,
+    mut indices: Vec<u32>,
+) {
+    if trim_height_m <= 0.005 { return }
+    // Start with the full wall interval [0, span_u] and subtract any opening reaching below trim_height_m.
+    let segs: Vec<(f32, f32)> = [(0.0, span_u)]
+    let all_ops = Vec.new<WallOpening>()
+    for o in doors { if o.wall == wall_idx && o.sill_height_m < trim_height_m { all_ops.push(o) } }
+    for o in windows { if o.wall == wall_idx && o.sill_height_m < trim_height_m { all_ops.push(o) } }
+
+    for op in all_ops {
+        let cut0 = std.f32.clamp(span_u * 0.5 + op.center_offset_m - op.width_m * 0.5, 0.0, span_u)
+        let cut1 = std.f32.clamp(cut0 + op.width_m, 0.0, span_u)
+        let next = Vec.new<(f32, f32)>()
+        for seg in segs {
+            if cut1 <= seg.0 || cut0 >= seg.1 {
+                next.push(seg)
+            } else {
+                if cut0 > seg.0 + 1.0e-4 { next.push((seg.0, cut0)) }
+                if cut1 < seg.1 - 1.0e-4 { next.push((cut1, seg.1)) }
+            }
+        }
+        segs = move next
+    }
+
+    let up = Vec3f.new(0.0, 1.0, 0.0)
+    for seg in segs {
+        let seg_len = seg.1 - seg.0
+        if seg_len <= 1.0e-4 { continue }
+        let base_in = origin.add(dir_u.scale(seg.0)).add(normal_in.scale(trim_depth_m))
+        let n_sub = std.num.max(1u32, std.f32.round(seg_len * 2.0).to_u32())
+        append_subdivided_quad(
+            base_in,
+            dir_u.scale(seg_len),
+            up.scale(trim_height_m),
+            normal_in,
+            n_sub, 1, mut positions, mut normals, mut indices,
+        )
+        if trim_depth_m > 1.0e-4 {
+            // Top cap of baseboard strip (+Y normal).
+            let t_wall0 = origin.add(dir_u.scale(seg.0)).add(up.scale(trim_height_m))
+            let t_in0 = t_wall0.add(normal_in.scale(trim_depth_m))
+            let t_in1 = t_in0.add(dir_u.scale(seg_len))
+            let t_wall1 = t_wall0.add(dir_u.scale(seg_len))
+            append_flat_quad(t_wall0, t_in0, t_in1, t_wall1, up, mut positions, mut normals, mut indices)
+        }
+    }
+}
+
+/// Deterministically bake a `RoomRecipe` (subdivided floor, ceiling, 4 thick
+/// interior+exterior walls with exact physical door/window cutouts and reveals,
+/// doorway-clipped baseboards on all 4 walls, and auto-bounded Surface Nets SDF
+/// props) into a `RawMesh`.
 pub fn bake_room_mesh(recipe: RoomRecipe) -> RawMesh fails { Error } {
     recipe.validate()?
     let hw = recipe.width_m * 0.5
     let hd = recipe.depth_m * 0.5
     let h = recipe.height_m
+    let wt = recipe.wall_thickness_m
 
     let positions = Vec.new<Vec3f>()
     let normals = Vec.new<Vec3f>()
@@ -1575,58 +2463,67 @@ pub fn bake_room_mesh(recipe: RoomRecipe) -> RawMesh fails { Error } {
     )
     // Wall 0: North (-Z, interior normal +Z).
     append_wall_with_openings(
-        Vec3f.new(-hw, 0.0, -hd), Vec3f.new(1.0, 0.0, 0.0), recipe.width_m, h,
+        Vec3f.new(-hw, 0.0, -hd), Vec3f.new(1.0, 0.0, 0.0), recipe.width_m, h, wt,
         Vec3f.new(0.0, 0.0, 1.0), 0, recipe.doors.view_of(), recipe.windows.view_of(),
         mut positions, mut normals, mut indices,
     )
     // Wall 1: South (+Z, interior normal -Z).
     append_wall_with_openings(
-        Vec3f.new(hw, 0.0, hd), Vec3f.new(-1.0, 0.0, 0.0), recipe.width_m, h,
+        Vec3f.new(hw, 0.0, hd), Vec3f.new(-1.0, 0.0, 0.0), recipe.width_m, h, wt,
         Vec3f.new(0.0, 0.0, -1.0), 1, recipe.doors.view_of(), recipe.windows.view_of(),
         mut positions, mut normals, mut indices,
     )
     // Wall 2: West (-X, interior normal +X).
     append_wall_with_openings(
-        Vec3f.new(-hw, 0.0, hd), Vec3f.new(0.0, 0.0, -1.0), recipe.depth_m, h,
+        Vec3f.new(-hw, 0.0, hd), Vec3f.new(0.0, 0.0, -1.0), recipe.depth_m, h, wt,
         Vec3f.new(1.0, 0.0, 0.0), 2, recipe.doors.view_of(), recipe.windows.view_of(),
         mut positions, mut normals, mut indices,
     )
     // Wall 3: East (+X, interior normal -X).
     append_wall_with_openings(
-        Vec3f.new(hw, 0.0, -hd), Vec3f.new(0.0, 0.0, 1.0), recipe.depth_m, h,
+        Vec3f.new(hw, 0.0, -hd), Vec3f.new(0.0, 0.0, 1.0), recipe.depth_m, h, wt,
         Vec3f.new(-1.0, 0.0, 0.0), 3, recipe.doors.view_of(), recipe.windows.view_of(),
         mut positions, mut normals, mut indices,
     )
 
-    // Baseboard trim strip along North and West walls.
+    // Baseboard trim clipped cleanly against all doorway/low-opening intervals on all 4 walls.
     if recipe.trim_height_m > 0.005 {
         let th = recipe.trim_height_m
         let td = recipe.trim_depth_m
-        append_subdivided_quad(
-            Vec3f.new(-hw, 0.0, -hd + td),
-            Vec3f.new(recipe.width_m, 0.0, 0.0),
-            Vec3f.new(0.0, th, 0.0),
-            Vec3f.new(0.0, 0.0, 1.0),
-            8, 1, mut positions, mut normals, mut indices,
+        append_clipped_baseboard(
+            Vec3f.new(-hw, 0.0, -hd), Vec3f.new(1.0, 0.0, 0.0), recipe.width_m,
+            Vec3f.new(0.0, 0.0, 1.0), 0, th, td, recipe.doors.view_of(), recipe.windows.view_of(),
+            mut positions, mut normals, mut indices,
         )
-        append_subdivided_quad(
-            Vec3f.new(-hw + td, 0.0, hd),
-            Vec3f.new(0.0, 0.0, -recipe.depth_m),
-            Vec3f.new(0.0, th, 0.0),
-            Vec3f.new(1.0, 0.0, 0.0),
-            8, 1, mut positions, mut normals, mut indices,
+        append_clipped_baseboard(
+            Vec3f.new(hw, 0.0, hd), Vec3f.new(-1.0, 0.0, 0.0), recipe.width_m,
+            Vec3f.new(0.0, 0.0, -1.0), 1, th, td, recipe.doors.view_of(), recipe.windows.view_of(),
+            mut positions, mut normals, mut indices,
+        )
+        append_clipped_baseboard(
+            Vec3f.new(-hw, 0.0, hd), Vec3f.new(0.0, 0.0, -1.0), recipe.depth_m,
+            Vec3f.new(1.0, 0.0, 0.0), 2, th, td, recipe.doors.view_of(), recipe.windows.view_of(),
+            mut positions, mut normals, mut indices,
+        )
+        append_clipped_baseboard(
+            Vec3f.new(hw, 0.0, -hd), Vec3f.new(0.0, 0.0, 1.0), recipe.depth_m,
+            Vec3f.new(-1.0, 0.0, 0.0), 3, th, td, recipe.doors.view_of(), recipe.windows.view_of(),
+            mut positions, mut normals, mut indices,
         )
     }
 
-    // Bake each SDF prop in local space [-0.6, 0.6]^3 and transform into room space.
+    // Bake each SDF prop inside its analytically derived padded bounding box
+    // (never blindly cropping large props to [-0.6, 0.6]^3) and transform into room space.
     for prop in recipe.props {
         let res = prop.bake_res.to_u32()
-        let prop_mesh = bake_sdf_mesh(
-            prop.sdf,
-            Vec3f.new(-0.6, -0.6, -0.6),
-            Vec3f.new(0.6, 0.6, 0.6),
-            res, res, res,
-        )?
+        let (sdf_min, sdf_max) = compute_sdf_bounds(prop.sdf)?
+        let ext = sdf_max.sub(sdf_min)
+        let max_ext = std.f32.max(ext.x, std.f32.max(ext.y, ext.z))
+        let denom = std.f32.max(2.0, (res - 2).to_f32())
+        let pad = std.f32.max(0.04, 2.0 * max_ext / denom)
+        let bmin = Vec3f.new(sdf_min.x - pad, sdf_min.y - pad, sdf_min.z - pad)
+        let bmax = Vec3f.new(sdf_max.x + pad, sdf_max.y + pad, sdf_max.z + pad)
+        let prop_mesh = bake_sdf_mesh_with_mode(prop.sdf, bmin, bmax, res, res, res, .Closed)?
         let base_v = positions.len().to_u32()
         let (sy, cy) = std.f32.sin_cos(prop.yaw_rad)
         for i in 0u64..prop_mesh.positions.len() {
