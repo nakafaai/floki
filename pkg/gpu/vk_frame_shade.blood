@@ -1,0 +1,113 @@
+namespace floki_gpu
+
+// The first phase emits one 16-byte layer per pixel. The final word
+// stores the instance ordinal plus one, leaving zero for sky.
+priv fn vk_sampling() -> str {
+    """
+    static const float TAU = 6.28318530718;
+    static const uint PRIMARY = 1u;
+    static const uint SECONDARY = 2u;
+
+    uint mixBits(uint v) {
+        v ^= v >> 16;
+        v *= 0x7feb352du;
+        v ^= v >> 15;
+        v *= 0x846ca68bu;
+        return v ^ (v >> 16);
+    }
+
+    float random01(uint seed) { return float(mixBits(seed) >> 8) * (1.0 / 16777216.0); }
+
+    float noise(float2 p, uint seed) {
+        int2 cell = int2(floor(p));
+        float2 w = frac(p);
+        w = w * w * (3.0 - 2.0 * w);
+        uint v = asuint(cell.x) + 65537u * asuint(cell.y) + seed;
+        return lerp(lerp(random01(v), random01(v + 1u), w.x),
+                    lerp(random01(v + 65537u), random01(v + 65538u), w.x), w.y);
+    }
+
+    uint packColor(float3 rgb) {
+        uint3 b = uint3(round(saturate(rgb) * 255.0));
+        return b.x | (b.y << 8) | (b.z << 16);
+    }
+
+    float3 unpackColor(uint rgb) {
+        return float3(uint3(rgb, rgb >> 8, rgb >> 16) & 255u) / 255.0;
+    }
+
+    float4 unproject(float4 clip) {
+        return float4(dot(dispatch.inv0, clip), dot(dispatch.inv1, clip),
+                      dot(dispatch.inv2, clip), dot(dispatch.inv3, clip));
+    }
+
+    float3 rotate(float4 q, float3 v) {
+        return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+    }
+    """
+}
+
+priv fn vk_shade() -> str {
+    """
+    uint4 shade(uint2 xy, FramePacket f, SceneParams sc) {
+        float2 uv = (float2(xy) + 0.5) / float2(f.width, f.height);
+        float2 ndc = float2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+        float4 a = unproject(float4(ndc, 0, 1)), b = unproject(float4(ndc, 1, 1));
+        float3 origin = a.xyz / a.w;
+        float3 range = b.xyz - b.w * origin;
+        float3 ray = normalize(range);
+        float farT = abs(b.w) > 1e-9 ? length(range) / abs(b.w) : 1e6;
+        Hit hit = trace(origin, ray, farT, f);
+        float3 cool = float3(sc.cool_r, sc.cool_g, sc.cool_b);
+        if (hit.t <= 0.0) {
+            float3 sky = cool * (0.12 + 0.08 * uv.y);
+            return uint4(asuint(1e8), 0u, packColor(hit.veil.rgb + hit.veil.a * sky), 0u);
+        }
+
+        InstanceRecord obj = objects[hit.index];
+        Surface s = surfaces[hit.index];
+        float3 position = origin + ray * hit.t;
+        float3 n = surfaceNormal(hit, obj, s, -ray);
+        float3 forward = float3(sc.m30, sc.m31, sc.m32);
+        float3 eye = float3(sc.eye_x, sc.eye_y, sc.eye_z);
+        float depth = sc.eye_valid > 0.0 && dot(forward, forward) > 0.0
+                    ? dot(position - eye, normalize(forward)) : hit.t;
+        float3 p = position + n * max(0.00025, hit.t * 0.000015);
+        float3 local = hit.local * float3(s.size_x, s.size_y, s.size_z) * obj.scale;
+        float2 paper = local.xy + local.z * float2(0.61, 0.79);
+        float brush = noise(paper * float2(6.0, 17.0), obj.object_id);
+        float3 warm = float3(sc.warm_r, sc.warm_g, sc.warm_b);
+        float3 base = pigment(paper, obj, s, brush, 0.5 * (warm + cool));
+        float rotation = TAU * random01(obj.object_id);
+        float ao = ambientHits(p, n, rotation);
+        float rim = pow(saturate(1.0 + dot(n, ray)), 2.0);
+        float chroma = saturate(1.5 * (warm.r - warm.b));
+        float3 lit = nightWash(base, cool, chroma, rim, 1.0 - 0.15 * float(ao));
+        uint blocked = 0u;
+        [loop] for (uint k = 0; k < dispatch.lightCount; ++k) {
+            GpuLightRecord light = lights[k];
+            float3 d = float3(light.x, light.y, light.z) - p;
+            float dist = max(length(d), 0.0001);
+            float incidence = saturate((dot(n, d / dist) + 0.12) / 1.12);
+            // The radius is the half-power distance shared with the other backends.
+            float fade = 1.0 / (1.0 + pow(dist / light.radius, max(0.1, light.falloff)));
+            float3 tint = lampDye(float3(light.r, light.g, light.b), chroma) * light.intensity;
+            lit += base * tint * (0.18 * light.ambient * fade);
+            if (fade * incidence <= 0.0) continue;
+            float occluded = shadowHits(p, d, light, rotation);
+            if (k == 0u) blocked = uint(round(occluded));
+            float visibility = 1.0 - sc.shadow * float(occluded) / 6.0;
+            float paint = saturate(sc.gouache * 3.0);
+            // Bounce light opens the shadow on skin and, more subtly, fabric.
+            paint *= 1.0 - 0.82 * float(obj.material_id == ${SKIN}u) - 0.38 * float(obj.material_id == ${FABRIC}u);
+            float cel = celLight(incidence, fade, d.y / dist, sc.cel_bands, paint);
+            lit += base * tint * (cel * visibility);
+        }
+        bool emits = luminous(obj);
+        float3 rgb = select(emits, base * 1.2, lit) * (1.0 + sc.gouache * (brush - 0.5) * 0.14);
+        if (all(bool2(emits, obj.mesh_id == ${PARTICLE}u))) rgb *= flicker(f, obj.object_id);
+        uint detail = packColor(n * 0.5 + 0.5) | (blocked << 24) | (uint(round(ao)) << 28);
+        return uint4(asuint(depth), detail, packColor(hit.veil.rgb + hit.veil.a * rgb), hit.index + 1u);
+    }
+    """
+}

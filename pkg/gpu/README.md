@@ -50,6 +50,10 @@ Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
 
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. Use [render_frames](vk_frame.blood) for a bounded batch or [VkFrameRenderer](vk_frame_renderer.blood) for a stream of one extent. The [frame guide](../../docs/vulkan-frame.md) covers device ownership, [physical device identification](vk_frame_identity.blood), decoded centre layers and tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
@@ -119,3 +123,9 @@ Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood pkg/gpu/apple_s
 Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_stream_tests.blood --engine native` for the [two-clock hardware example](apple_stream_tests.blood) on an authorized Mac. The [failure tests](apple_stream_failure_tests.blood) use a CPU provider to check partial opens, inline callbacks and uncertain completion.
 
 Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood --engine native` for CPU checks. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
+
+## Audit a camera exposure
+
+[FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
+
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
