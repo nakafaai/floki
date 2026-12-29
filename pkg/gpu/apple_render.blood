@@ -1,0 +1,211 @@
+namespace floki_gpu.apple_probe
+
+@derive(Copy)
+priv enum RenderImage {
+    Empty,
+    Submitted { command: Object, frame: u32 },
+    Ready { command: Object, frame: u32 },
+    Quarantined,
+}
+
+priv struct RenderSession {
+    memory: MetalMemory
+    queue: Object
+    fence: Object
+    programs: PaintPrograms
+    extent: floki_core.Extent
+    registry: u64
+    cost: Reservation
+    input: RenderInput
+    targets: RenderTargets
+    staging: Option<Buffer> = .None
+    image: RenderImage = .Empty
+}
+
+/// One main-thread owner. Closing consumes the session, including the last
+/// producer command. Neither a v1 token nor an Objective-C address is public.
+pub linear struct Renderer {
+    priv session: RenderSession
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct RenderMemory {
+    pub registry_id: u64
+    pub current_bytes: u64
+    pub recommended_bytes: u64
+    pub dedicated_bytes: u64
+    pub admitted_bytes: u64
+    pub peak_bytes: u64
+}
+
+priv fn render_owner() needs { Runtime } fails { ProbeError } {
+    if Runtime.main_thread() == 0 { fail .WrongThread }
+}
+
+priv fn render_start(options: QueryOptions, extent: floki_core.Extent) -> RenderSession
+    needs { Runtime, Metal, RayMetal } fails { ProbeError } {
+    render_owner()?
+    let .Some(pool) = Runtime.push() else { fail ProbeError.Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let .Some(device) = Metal.device() else { fail ProbeError.UnsupportedDevice }
+    errdefer Runtime.release(device)
+    selectors(device, [
+        c"supportsFamily:", c"registryID", c"maxThreadsPerThreadgroup", c"maxBufferLength",
+        c"recommendedMaxWorkingSetSize", c"currentAllocatedSize", c"newBufferWithLength:options:",
+        c"newCommandQueue", c"newFence", c"newLibraryWithSource:options:error:",
+        c"newComputePipelineStateWithFunction:error:",
+    ])?
+    if !Metal.supports(device, METAL_3) { fail ProbeError.UnsupportedDevice }
+    let registry = Metal.registry_id(device)
+    if registry == 0 { fail ProbeError.Invalid { at: .Device } }
+    if options.registry_id is .Some(expected) && expected != registry {
+        fail ProbeError.Registry { expected, actual: registry }
+    }
+    let memory = MetalMemory { device, cap: options.working_set_cap }
+    let cost = render_preflight(extent, memory_sample(memory))?
+    let .Some(queue) = Metal.queue(device) else { fail ProbeError.Missing { at: .Queue } }
+    errdefer Runtime.release(queue)
+    selectors(queue, [c"commandBuffer"])?
+    let .Some(fence) = Metal.fence(device) else { fail ProbeError.Missing { at: .Fence } }
+    errdefer Runtime.release(fence)
+    let programs = paint_programs(device, render_msl())?
+    errdefer release_programs(programs)
+    let targets = render_targets(memory, mut cost, extent)?
+    errdefer release_targets(targets)
+    let input = render_input(memory, mut cost, 0)?
+    RenderSession { memory, queue, fence, programs, extent, registry, cost, input, targets }
+}
+
+/// Compile the closed set of render passes on an explicitly enabled device.
+pub fn Renderer.open(options: QueryOptions, extent: floki_core.Extent) -> Renderer
+    needs { Runtime, Metal, RayMetal } fails { ProbeError } {
+    options.validate()?
+    render_extent(extent)?
+    if std.os.target() is .MacOs {
+        if std.os.host_arch_raw() != .Some(.Aarch64) { fail .UnsupportedHost }
+        let session = render_start(options, extent)?
+        Renderer { session: move session }
+    } else { fail .UnsupportedHost }
+}
+
+pub fn Renderer.memory(renderer: Renderer) -> RenderMemory needs { Runtime, RayMetal } fails { ProbeError } {
+    render_owner()?
+    let memory = renderer.session.memory
+    RenderMemory {
+        registry_id: renderer.session.registry, current_bytes: RayMetal.current(memory.device),
+        recommended_bytes: RayMetal.recommended(memory.device), dedicated_bytes: 0,
+        admitted_bytes: renderer.session.cost.owned, peak_bytes: renderer.session.cost.peak,
+    }
+}
+
+// Save a completed producer until replacement or close. A readback and a
+// video transfer may each use that same image after an explicit finish.
+priv fn render_finish(mut s: RenderSession) needs { Runtime, Metal } fails { ProbeError } {
+    if s.image is .Quarantined { fail .StillRunning }
+    let .Submitted { command, frame } = s.image else { return }
+    render_wait(command) catch { error => {
+        if error is .StillRunning {
+            s.image = .Quarantined
+        } else {
+            s.image = .Empty
+            Runtime.release(command)
+        }
+        fail error
+    } }
+    s.image = .Ready { command, frame }
+}
+
+priv fn render_retire(mut s: RenderSession) needs { Runtime, Metal } fails { ProbeError } {
+    render_finish(mut s)?
+    if s.image is .Ready { command, frame: _ } { Runtime.release(command) }
+    s.image = .Empty
+}
+
+priv fn render_submit(mut s: RenderSession, frame: RenderFrame)
+    needs { Runtime, Metal, RayMetal, std.Unsafe } fails { ProbeError } {
+    let packet = frame.packet()
+    if packet.width != s.extent.width || packet.height != s.extent.height { fail .Invalid { at: .Size } }
+    render_owner()?
+    let .Some(pool) = Runtime.push() else { fail ProbeError.Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    sample_usage(mut s.cost, memory_sample(s.memory), .Dispatch)?
+    render_retire(mut s)?
+    if frame.items.len() > s.input.layout.capacity {
+        // Charge both allocations until the replacement has been admitted.
+        let replacement = render_input(s.memory, mut s.cost, frame.items.len())?
+        Runtime.release(s.input.buffer.object)
+        s.cost.owned -= s.input.buffer.allocation
+        s.input = replacement
+    }
+    render_upload(frame, s.input)?
+    let command = paint_command(s)?
+    s.image = .Submitted { command, frame: packet.frame }
+}
+
+/// Wait for a prior producer before reusing its inputs. Commit this draw
+/// asynchronously. No image bytes leave private storage at submission.
+pub fn Renderer.submit(mut renderer: Renderer, frame: RenderFrame)
+    needs { Runtime, Metal, RayMetal, std.Unsafe } fails { ProbeError } {
+    render_submit(mut renderer.session, frame)?
+}
+
+pub fn Renderer.finish(mut renderer: Renderer) needs { Runtime, Metal } fails { ProbeError } {
+    render_owner()?
+    let .Some(pool) = Runtime.push() else { fail ProbeError.Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    render_finish(mut renderer.session)?
+}
+
+priv fn render_read(mut s: RenderSession, mut dst: [u8])
+    needs { Runtime, Metal, RayMetal, std.Unsafe } fails { ProbeError } {
+    if s.image is .Empty { fail .Missing { at: .Output } }
+    if s.image is .Quarantined { fail .StillRunning }
+    let bytes = video_bgra_bytes(s.extent)
+    if dst.len() < bytes { fail .Invalid { at: .Size } }
+    render_owner()?
+    let .Some(pool) = Runtime.push() else { fail ProbeError.Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    render_finish(mut s)?
+    if s.staging.is_none() {
+        s.staging = .Some(metal_buffer(s.memory, mut s.cost, bytes, SHARED, .Output)?)
+    }
+    let .Some(buffer) = s.staging else { fail ProbeError.Missing { at: .Output } }
+    let command = owned_command(s.queue)?
+    defer Runtime.release(command)
+    render_blit(command, s.targets.rgba, buffer.object, bytes)?
+    Metal.commit(command)
+    render_wait(command) catch { error => {
+        if error is .StillRunning {
+            render_retire(mut s)?
+            s.image = .Quarantined
+        }
+        fail error
+    } }
+    let address = shared_address(buffer.object, bytes)?
+    for i in 0..bytes { dst[i] = address.read_at(i) }
+}
+
+/// Copy only the tight RGBA8 prefix after GPU completion. The first call
+/// reserves a reusable shared staging buffer. Encoding does not need it.
+pub fn Renderer.readback_rgba(mut renderer: Renderer, mut dst: [u8])
+    needs { Runtime, Metal, RayMetal, std.Unsafe } fails { ProbeError } {
+    render_read(mut renderer.session, mut dst)?
+}
+
+/// Close even on error. If completion cannot be proved, retire the process
+/// without recycling the renderer's outstanding resources.
+pub fn Renderer.close(move renderer: Renderer) needs { Runtime, Metal } fails { ProbeError } {
+    let Renderer { session } = move renderer
+    let pool = Runtime.push()
+    defer { if pool is .Some(token) { Runtime.pop(token) } }
+    let result = try render_retire(mut session)
+    if session.image is .Quarantined { fail .StillRunning }
+    if session.staging is .Some(buffer) { Runtime.release(buffer.object) }
+    Runtime.release(session.input.buffer.object)
+    release_targets(session.targets)
+    release_programs(session.programs)
+    Runtime.release(session.fence)
+    Runtime.release(session.queue)
+    Runtime.release(session.memory.device)
+    result?
+}

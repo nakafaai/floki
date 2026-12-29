@@ -76,12 +76,20 @@ The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 devic
 
 ## Inspect hardware support on Apple silicon
 
-Prepare a Metal draw with [`apple_probe.RenderFrame.prepare`](apple_render_geometry.blood). Pass the v1 frame packet, instance slice, optional scene, surface slice and light slice in that order. With `.None`, leave both sidecar slices empty. With `.Some(scene)`, supply one surface per instance and up to eight lights. An empty light slice uses the scene lamp. The [camera](apple_render_camera.blood) and traversal builder run before device access. They preserve the submission order of objects and build a separate tree of bounds with forward escape indices.
-
-Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood --engine native` to check byte offsets, camera inversion, bounds and traversal on the CPU.
-
 Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a separate H.264 sample encode. The [CLI](../cli/README.md#inspect-an-apple-device) can then check the ray calibration on that same registry ID. CPU callback tests and offline shader inspection open no device.
 
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
+
+## Render a v1 scene on Apple silicon
+
+The [Blood renderer](apple_render.blood) is an opt-in alternative for the Apple paint passes. The [existing driver](driver.blood) still handles native v1 calls. Run on a supervised main thread with Metal 3 on Apple silicon. All names below are in `floki_gpu.apple_probe`.
+
+1. Prepare a draw with [`RenderFrame.prepare`](apple_render_geometry.blood). Pass the v1 frame packet, instance slice, optional scene, surface slice and light slice in that order. With `.None`, leave both sidecar slices empty. With `.Some(scene)`, supply one surface per instance and up to eight lights. An empty light slice uses the scene lamp. The [camera](apple_render_camera.blood) and traversal builder preserve object order and build a separate tree of bounds with forward escape indices.
+2. Provide `Runtime`, `Metal`, `RayMetal` and `std.Unsafe`. Open `Renderer.open(options, extent)` and immediately defer `Renderer.close(move renderer)?`. Use [`QueryOptions`](apple_query.blood) with explicit hardware consent, the probed registry ID and an optional absolute working set cap. Each axis admits 1 through 8192 pixels. The [allocator](apple_render_storage.blood) charges three distinct private targets at 32, 16 and 4 bytes per pixel, the aligned scene upload and actual page rounding. Inspect `renderer.memory()` for current usage, recommended size and charged allocations.
+3. Call `renderer.submit(frame)?`. This [commits](apple_render_commands.blood) the three passes with fences between them. The next draw waits before reusing storage. Call `renderer.finish()?` to wait explicitly. For a CPU copy, `renderer.readback_rgba(mut dst)?` waits and blits into a reusable shared buffer allocated on demand. It writes only the first `width * height * 4` bytes in top-down RGBA order. Exit the process on `StillRunning`.
+
+[`render_msl()`](apple_render_program.blood) generates the three entries in memory. The same binding table controls the generated declarations and the Metal encoder. [Distance fields](apple_render_fields.blood), [traversal](apple_render_traversal.blood), [lighting](apple_render_lighting.blood) and [image filters](apple_render_filters.blood) take no external shader input.
+
+Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood --engine native` for CPU checks. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
