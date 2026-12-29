@@ -27,12 +27,12 @@ Three structural pressures motivate a clean four-phase decomposition:
 
 Floki adopts a strict four-phase roadmap that preserves the single deterministic timeline (240 Hz simulation clock, exact rational frame rates, 48 kHz stereo audio) and keeps host I/O confined to `pkg/cli` and `pkg/desktop`.
 
-### Phase 1: Pure Blood Core Completion and Agent/Director DX
+### Phase 1: Pure Blood Core Completion and Agent/Director DX (Agent DX Shipped; Native Retirement Pending Apple Metal 33/33 Parity)
 
-- **Literal Pure Blood source boundary:** Complete the remaining 107-case parity sign-off (specifically Apple Metal 33/33 hardware parity on Apple silicon) and retire all 12 legacy C/Objective-C/HLSL/Slang boundary files so `floki audit-source` reports `only_blood_sources: true` with `legacy_files: []`.
-- **Agent-native ergonomics:** Ship structured JSON `"fix"` recovery hints across CLI JSON errors and MCP/session error payloads, add `floki help [topic]` (`--json` and plain text) for offline reference discovery, publish the canonical `skills/floki/SKILL.md` agent guide, and maintain measured `docs/benchmarks.md` and transparent `docs/limits.md`.
+- **Agent-native ergonomics (Shipped in PR #80):** Structured JSON `"fix"` recovery hints across CLI JSON errors and MCP/session error payloads, `floki help [topic]` (`--json` and plain text) for offline reference discovery, canonical `skills/floki/SKILL.md` agent guide, measured `docs/benchmarks.md`, and transparent `docs/limits.md`.
+- **Literal Pure Blood source boundary (In progress, 12 legacy files pinned):** Complete the remaining 107-case parity sign-off (specifically Apple Metal 33/33 hardware parity on Apple silicon) and retire all 12 legacy C/Objective-C/HLSL/Slang boundary files so `floki audit-source` reports `only_blood_sources: true` with `legacy_files: []`.
 
-### Phase 2: Multi-Physics Bus (`pkg/sim_core`) and Indexed Cache (`pkg/cache`)
+### Phase 2: Multi-Physics Bus (`pkg/sim_core`) and Indexed Cache (`pkg/cache`) (Shipped in PR #81)
 
 - **`pkg/sim_core` (`caps: []`):** Extract the shared 240 Hz coupled multi-physics substrate out of the `pkg/physics` monolith:
   - GPU Brick SDF Atlas (sparse 8x8x8 bricks with halo exchange and double-buffered publication)
@@ -47,7 +47,7 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
   - Deterministic GPU hang/TDR recovery via chunked checkpoint boundaries
   - Multi-GPU farm sharding aligned to exact rational frame and tick slices
 
-### Phase 3: High-Density Deformables (`pkg/deformable`) and Fracture Rigids (`pkg/rigid`)
+### Phase 3: High-Density Deformables (`pkg/deformable`) and Fracture Rigids (`pkg/rigid`) (Shipped in PRs #82 and #83)
 
 - **`pkg/deformable` (`caps: []`):**
   - Dual-mode cloth pipeline retaining `pkg/cloth_xpbd` as the deterministic 0-ULP fast path for Studio and real-time playback, paired with a cinema-grade Barrier-IPC anti-interpenetration cloth and tearing solver
@@ -58,11 +58,21 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
   - 100K to 1M body bonded stress-tensor fracture, crack propagation, and secondary debris
   - Exact sub-tick contact event emission locked to the 48 kHz audio clock for recorded Foley synchronization
 
-### Phase 4: Unified Sparse Continuum (`pkg/continuum`), Zero-Copy Raytracing, and 10M-Instance Worlds
+### Phase 4: Unified Sparse Continuum (`pkg/continuum`), Zero-Copy Raytracing, and 10M-Instance Worlds (Shipped)
 
-- **`pkg/continuum` (`caps: []`):** Unified sparse GPU APIC/FLIP liquid, MLS-MPM granular/elastoplastic solids (sand, snow, mud), and sparse Pyro combustion/smoke operating in shared VRAM with two-way momentum and thermal coupling through `pkg/sim_core`.
-- **Zero-Copy in-VRAM Acceleration Structure Refit:** Feed simulated vertex, rod, particle, and brick buffers directly into in-VRAM BLAS/TLAS refit across Direct3D 12 DXR 1.1, Vulkan 1.4 ray queries, and Apple Metal 3 without CPU readback round-trips.
-- **10M-Instance LOD Worlds (`pkg/graph`):** Scale scene graphs and instancing in `pkg/graph` to 10M hierarchical LOD instances while preserving 100% backward compatibility with `nakafaai/studio` (*Nenek Sukahati*, *Soot Storybook*) pinned via `package.lock` (`pkg/visibility`, `pkg/cloth_xpbd`, and stable ABI records).
+- **`pkg/continuum` (`caps: []`, workspace member 20):** Unified sparse 8x8x8 brick APIC/FLIP liquid, Hu et al. SIGGRAPH 2018 MLS-MPM elastoplastic solids (snow with 3x3 SVD clamping, wet mud and sand with Drucker-Prager friction yield, Neo-Hookean elastic solids), and sparse Pyro combustion/smoke with two-way `floki_sim_core.CouplingLedger` Newton's 3rd Law exchange, OpenVDB-ready sparse brick iteration, Pure Blood C11/HLSL/Metal shaders, and BLAKE3-verified bit-exact `ContinuumCheckpoint` restore.
+- **Zero-Copy in-VRAM Acceleration Structure Refit (`pkg/graph/blas_refit.blood`):** Maps resident VRAM `SimBufferHandle` buffers directly into 48-byte `@repr(C)` `GpuBlasRefitJob` schedules with coalesced dirty vertex spans, hysteresis-guarded `Refit` vs `Rebuild` selection (immediate `Rebuild` on topology mutations such as cloth tearing or rigid fracture), and zero host readback (`host_readback_bytes == 0`).
+- **10M-Instance LOD Worlds (`pkg/graph/instancing.blood`):** `GpuInstanceDesc` (64-byte `@repr(C)` ABI), 3-tier chunked hierarchical LOD (`HeroFull`, `MidMesh`, `FarImpostor`) backed by compact `VirtualInstanceTile` descriptors, and Pure Blood HLSL/Metal culling shaders (`floki_instanced_cull_lod`) verified at 10,000,000 procedural instances in bounded resident memory while preserving 100% backward compatibility with `nakafaai/studio` (`pkg/visibility`, `pkg/cloth_xpbd`, and stable ABI records).
+
+## Implementation Status Summary (20 Workspace Members)
+
+| Phase | Scope | Status | Verification |
+| --- | --- | --- | --- |
+| Phase 1 | Agent DX (`floki help`, JSON `"fix"` hints, `skills/floki/SKILL.md`, `docs/limits.md`, `docs/benchmarks.md`) | Shipped (PR #80) | Verified offline via CLI and unit tests |
+| Phase 1 (Boundary) | Retire 12 native adapter/shader boundary files (`only_blood_sources: true`) | Open (12 pinned) | Awaiting Apple Metal 33/33 hardware parity sign-off |
+| Phase 2 | `pkg/sim_core` (240 Hz bus, IPC barrier, CouplingLedger) and `pkg/cache` (`.ftake` BLAKE3 container) | Shipped (PR #81) | `caps: []`, full CPU torture suite + offline shader builds |
+| Phase 3 | `pkg/deformable` (Barrier-IPC cloth/tearing, Tet FEM, Cosserat hair) and `pkg/rigid` (islands, joints, fracture, debris) | Shipped (PRs #82, #83) | `caps: []`, full CPU torture suites + offline shader builds |
+| Phase 4 | `pkg/continuum` (sparse APIC/FLIP, MLS-MPM, Pyro) + `pkg/graph` (zero-copy BLAS/TLAS refit, 10M-instance LOD) | Shipped | `caps: []`, 20 workspace members, 26 grants, 12 legacy files, full CPU torture suites + offline C11/HLSL builds |
 
 ## Architecture Diagrams: Before vs After
 

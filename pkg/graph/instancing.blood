@@ -1,0 +1,784 @@
+/// 10M-instance hierarchical LOD & frustum/distance culler in 100% Pure Blood:
+/// - `GpuInstanceDesc` (64 B `@repr(C)` ABI) shared bit-for-bit across Blood,
+///   C11, Metal 3, and Direct3D 12 SM 5.1 / SM 6.0.
+/// - Deterministic 3-tier chunked hierarchical LOD (`HeroFull`, `MidMesh`,
+///   `FarImpostor`) backed by compact `VirtualInstanceTile` descriptors supporting
+///   10,000,000+ procedural foliage/crowd/debris instances within strictly
+///   bounded host and GPU resident memory.
+/// - Pure Blood HLSL (`cs_5_1` + `cs_6_0`) and Metal 3 culling compute shader
+///   (`floki_instanced_cull_lod`).
+namespace floki_graph
+
+pub const GPU_INSTANCE_DESC_BYTES: u64 = 64
+pub const INSTANCING_THREADGROUP_SIZE: u32 = 64
+
+pub const LOD_TIER_HERO_FULL: u32 = 0
+pub const LOD_TIER_MID_MESH: u32 = 1
+pub const LOD_TIER_FAR_IMPOSTOR: u32 = 2
+pub const LOD_TIER_CULLED: u32 = 3
+
+pub const INSTANCE_FLAG_VISIBLE: u32 = 1
+pub const INSTANCE_FLAG_CAST_SHADOW: u32 = 2
+pub const INSTANCE_FLAG_DYNAMIC: u32 = 4
+
+pub const HLSL_INSTANCED_CULL_LOD_ENTRY: str = "floki_instanced_cull_lod"
+pub const MSL_INSTANCED_CULL_LOD_ENTRY: str = "floki_instanced_cull_lod"
+
+/// Standalone C11 ABI header for `GpuInstanceDesc` with `_Static_assert` checks.
+pub const INSTANCING_C_HEADER: str = """
+#ifndef FLOKI_GRAPH_INSTANCING_H
+#define FLOKI_GRAPH_INSTANCING_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define FLOKI_INSTANCING_THREADGROUP_SIZE 64u
+#define FLOKI_LOD_TIER_HERO_FULL 0u
+#define FLOKI_LOD_TIER_MID_MESH 1u
+#define FLOKI_LOD_TIER_FAR_IMPOSTOR 2u
+#define FLOKI_LOD_TIER_CULLED 3u
+
+#define FLOKI_INSTANCE_FLAG_VISIBLE 1u
+#define FLOKI_INSTANCE_FLAG_CAST_SHADOW 2u
+#define FLOKI_INSTANCE_FLAG_DYNAMIC 4u
+
+typedef struct {
+    float px, py, pz, scale;
+    float qx, qy, qz, qw;
+    float bounds_radius, lod_bias;
+    uint32_t archetype_id, material_id;
+    uint32_t instance_id_lo, instance_id_hi, lod_tier, flags;
+} GpuInstanceDesc;
+
+_Static_assert(sizeof(GpuInstanceDesc) == 64, "GpuInstanceDesc size mismatch");
+_Static_assert(offsetof(GpuInstanceDesc, qx) == 16, "GpuInstanceDesc.qx offset mismatch");
+_Static_assert(offsetof(GpuInstanceDesc, bounds_radius) == 32, "GpuInstanceDesc.bounds_radius offset mismatch");
+_Static_assert(offsetof(GpuInstanceDesc, instance_id_lo) == 48, "GpuInstanceDesc.instance_id_lo offset mismatch");
+_Static_assert(offsetof(GpuInstanceDesc, flags) == 60, "GpuInstanceDesc.flags offset mismatch");
+
+#endif
+"""
+
+/// Direct3D 12 compute shader (`cs_5_1` FXC and `cs_6_0` DXC, zero warnings)
+/// performing 6-plane sphere frustum culling, 3-tier distance LOD classification,
+/// and lock-free indirect draw index compaction into Hero/Mid/Far streams.
+pub const HLSL_INSTANCED_CULL_LOD_SRC: str = """
+// Floki 10M-instance frustum culling and 3-tier LOD classification compute kernel.
+// Entry: floki_instanced_cull_lod (SM 5.1 FXC /O3 /WX and SM 6.0 DXC -O3 -WX).
+
+struct GpuInstanceDesc {
+    float px;
+    float py;
+    float pz;
+    float scale;
+    float qx;
+    float qy;
+    float qz;
+    float qw;
+    float bounds_radius;
+    float lod_bias;
+    uint archetype_id;
+    uint material_id;
+    uint instance_id_lo;
+    uint instance_id_hi;
+    uint lod_tier;
+    uint flags;
+};
+
+cbuffer InstanceCullCbuf : register(b0) {
+    float4 frustum_planes[6];
+    float cam_x;
+    float cam_y;
+    float cam_z;
+    float hero_max_dist;
+    float mid_max_dist;
+    float far_max_dist;
+    uint instance_count;
+    uint max_output_per_tier;
+};
+
+RWStructuredBuffer<GpuInstanceDesc> rw_instances : register(u0);
+RWStructuredBuffer<uint> rw_lod_counts : register(u1);
+RWStructuredBuffer<uint> out_hero_indices : register(u2);
+RWStructuredBuffer<uint> out_mid_indices : register(u3);
+RWStructuredBuffer<uint> out_far_indices : register(u4);
+
+[numthreads(64, 1, 1)]
+void floki_instanced_cull_lod(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= instance_count) return;
+
+    GpuInstanceDesc inst = rw_instances[idx];
+    float3 center = float3(inst.px, inst.py, inst.pz);
+    float radius = max(inst.bounds_radius * inst.scale, 0.001f);
+
+    bool visible = true;
+    [unroll]
+    for (uint p = 0u; p < 6u; ++p) {
+        float4 pl = frustum_planes[p];
+        float dist_plane = dot(pl.xyz, center) + pl.w;
+        if (dist_plane < -radius) {
+            visible = false;
+        }
+    }
+
+    float3 delta = center - float3(cam_x, cam_y, cam_z);
+    float dist = max(length(delta) + inst.lod_bias, 0.0f);
+    if (dist - radius > far_max_dist) {
+        visible = false;
+    }
+
+    if (!visible) {
+        inst.lod_tier = 3u;
+        inst.flags = inst.flags & (~1u);
+        rw_instances[idx] = inst;
+        return;
+    }
+
+    uint tier = 2u;
+    if (dist <= hero_max_dist) {
+        tier = 0u;
+    } else if (dist <= mid_max_dist) {
+        tier = 1u;
+    }
+
+    inst.lod_tier = tier;
+    inst.flags = inst.flags | 1u;
+    rw_instances[idx] = inst;
+
+    uint slot = 0u;
+    InterlockedAdd(rw_lod_counts[tier], 1u, slot);
+    if (slot < max_output_per_tier) {
+        if (tier == 0u) {
+            out_hero_indices[slot] = idx;
+        } else if (tier == 1u) {
+            out_mid_indices[slot] = idx;
+        } else {
+            out_far_indices[slot] = idx;
+        }
+    }
+}
+"""
+
+/// Complete Metal 3 compute translation unit mirroring `floki_instanced_cull_lod`.
+pub const MSL_INSTANCED_CULL_LOD_SRC: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct GpuInstanceDesc {
+    float px;
+    float py;
+    float pz;
+    float scale;
+    float qx;
+    float qy;
+    float qz;
+    float qw;
+    float bounds_radius;
+    float lod_bias;
+    uint archetype_id;
+    uint material_id;
+    uint instance_id_lo;
+    uint instance_id_hi;
+    uint lod_tier;
+    uint flags;
+};
+
+struct InstanceCullCbuf {
+    float4 frustum_planes[6];
+    float cam_x;
+    float cam_y;
+    float cam_z;
+    float hero_max_dist;
+    float mid_max_dist;
+    float far_max_dist;
+    uint instance_count;
+    uint max_output_per_tier;
+};
+
+kernel void floki_instanced_cull_lod(
+    device GpuInstanceDesc *rw_instances [[buffer(0)]],
+    device atomic_uint *rw_lod_counts [[buffer(1)]],
+    device uint *out_hero_indices [[buffer(2)]],
+    device uint *out_mid_indices [[buffer(3)]],
+    device uint *out_far_indices [[buffer(4)]],
+    constant InstanceCullCbuf &params [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.instance_count) return;
+    GpuInstanceDesc inst = rw_instances[idx];
+    float3 center = float3(inst.px, inst.py, inst.pz);
+    float radius = max(inst.bounds_radius * inst.scale, 0.001f);
+
+    bool visible = true;
+    for (uint p = 0u; p < 6u; ++p) {
+        float4 pl = params.frustum_planes[p];
+        if (dot(pl.xyz, center) + pl.w < -radius) {
+            visible = false;
+        }
+    }
+
+    float3 delta = center - float3(params.cam_x, params.cam_y, params.cam_z);
+    float dist = max(length(delta) + inst.lod_bias, 0.0f);
+    if (dist - radius > params.far_max_dist) {
+        visible = false;
+    }
+
+    if (!visible) {
+        inst.lod_tier = 3u;
+        inst.flags = inst.flags & (~1u);
+        rw_instances[idx] = inst;
+        return;
+    }
+
+    uint tier = (dist <= params.hero_max_dist) ? 0u : ((dist <= params.mid_max_dist) ? 1u : 2u);
+    inst.lod_tier = tier;
+    inst.flags = inst.flags | 1u;
+    rw_instances[idx] = inst;
+
+    uint slot = atomic_fetch_add_explicit(&rw_lod_counts[tier], 1u, memory_order_relaxed);
+    if (slot < params.max_output_per_tier) {
+        if (tier == 0u) {
+            out_hero_indices[slot] = idx;
+        } else if (tier == 1u) {
+            out_mid_indices[slot] = idx;
+        } else {
+            out_far_indices[slot] = idx;
+        }
+    }
+}
+"""
+
+priv fn inst_split_u64(v: u64) -> (u32, u32) {
+    ((v & 0xffff_ffffu64).to_u32(), (v >> 32u64).to_u32())
+}
+
+priv fn inst_join_u64(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32u64)
+}
+
+priv fn inst_push_f32_le(mut out: Vec<u8>, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn inst_read_u32_le(mut r: std.bytes.Reader) -> u32 fails { floki_core.FlokiError } {
+    match r.u32_le() {
+        .Some(w) => w,
+        .None => fail .Invalid { field: "gpu_instance_desc.length" },
+    }
+}
+
+priv fn inst_read_f32_le(mut r: std.bytes.Reader) -> f32 fails { floki_core.FlokiError } {
+    std.f32.from_bits(inst_read_u32_le(mut r)?)
+}
+
+/// Byte-exact 64-byte GPU instance descriptor (16 x 4-byte scalar words,
+/// 4 x 16-byte GPU lanes) for 10M-instance foliage, crowd, and debris worlds.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)
+pub struct GpuInstanceDesc {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub scale: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub bounds_radius: f32
+    pub lod_bias: f32
+    pub archetype_id: u32
+    pub material_id: u32
+    pub instance_id_lo: u32
+    pub instance_id_hi: u32
+    pub lod_tier: u32
+    pub flags: u32
+}
+
+pub fn GpuInstanceDesc.instance_id(d: GpuInstanceDesc) -> u64 {
+    inst_join_u64(d.instance_id_lo, d.instance_id_hi)
+}
+
+pub fn GpuInstanceDesc.validate(d: GpuInstanceDesc) -> () fails { floki_core.FlokiError } {
+    let vals: [f32; 10] = [
+        d.px, d.py, d.pz, d.scale,
+        d.qx, d.qy, d.qz, d.qw,
+        d.bounds_radius, d.lod_bias,
+    ]
+    for v in vals {
+        if !std.f32.is_finite(v) { fail .Invalid { field: "gpu_instance_desc.nonfinite" } }
+    }
+    if d.scale <= 0.0 || d.bounds_radius <= 0.0 || d.lod_tier > LOD_TIER_CULLED {
+        fail .Invalid { field: "gpu_instance_desc.bounds" }
+    }
+    let qn2 = d.qx * d.qx + d.qy * d.qy + d.qz * d.qz + d.qw * d.qw
+    if std.f32.abs(qn2 - 1.0f32) > 1.0e-2f32 {
+        fail .Invalid { field: "gpu_instance_desc.quat_norm" }
+    }
+}
+
+pub fn GpuInstanceDesc.to_bytes_le(d: GpuInstanceDesc) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(GPU_INSTANCE_DESC_BYTES)
+    inst_push_f32_le(mut out, d.px)
+    inst_push_f32_le(mut out, d.py)
+    inst_push_f32_le(mut out, d.pz)
+    inst_push_f32_le(mut out, d.scale)
+    inst_push_f32_le(mut out, d.qx)
+    inst_push_f32_le(mut out, d.qy)
+    inst_push_f32_le(mut out, d.qz)
+    inst_push_f32_le(mut out, d.qw)
+    inst_push_f32_le(mut out, d.bounds_radius)
+    inst_push_f32_le(mut out, d.lod_bias)
+    out.push_u32_le(d.archetype_id)
+    out.push_u32_le(d.material_id)
+    out.push_u32_le(d.instance_id_lo)
+    out.push_u32_le(d.instance_id_hi)
+    out.push_u32_le(d.lod_tier)
+    out.push_u32_le(d.flags)
+    out
+}
+
+pub fn GpuInstanceDesc.from_bytes_le(bytes: [u8]) -> GpuInstanceDesc fails { floki_core.FlokiError } {
+    if bytes.len() != GPU_INSTANCE_DESC_BYTES {
+        fail .Invalid { field: "gpu_instance_desc.length" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let d = GpuInstanceDesc {
+        px: inst_read_f32_le(mut r)?,
+        py: inst_read_f32_le(mut r)?,
+        pz: inst_read_f32_le(mut r)?,
+        scale: inst_read_f32_le(mut r)?,
+        qx: inst_read_f32_le(mut r)?,
+        qy: inst_read_f32_le(mut r)?,
+        qz: inst_read_f32_le(mut r)?,
+        qw: inst_read_f32_le(mut r)?,
+        bounds_radius: inst_read_f32_le(mut r)?,
+        lod_bias: inst_read_f32_le(mut r)?,
+        archetype_id: inst_read_u32_le(mut r)?,
+        material_id: inst_read_u32_le(mut r)?,
+        instance_id_lo: inst_read_u32_le(mut r)?,
+        instance_id_hi: inst_read_u32_le(mut r)?,
+        lod_tier: inst_read_u32_le(mut r)?,
+        flags: inst_read_u32_le(mut r)?,
+    }
+    d.validate()?
+    d
+}
+
+/// Generate derived C11 ABI header for `GpuInstanceDesc`.
+pub fn instancing_c_header() -> str {
+    abi.c_header("FLOKI_GRAPH_INSTANCING_ABI_H", [
+        abi.C.c_decl(Option<GpuInstanceDesc>.None),
+    ])
+}
+
+/// Generate derived HLSL ABI header for `GpuInstanceDesc`.
+pub fn instancing_hlsl_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<GpuInstanceDesc>.None),
+    ])
+}
+
+/// Generate derived Metal ABI header for `GpuInstanceDesc`.
+pub fn instancing_metal_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<GpuInstanceDesc>.None),
+    ])
+}
+
+/// Three-tier hierarchical instancing level-of-detail bands.
+@derive(Copy, Eq, std.Json)
+pub enum LodTier {
+    HeroFull,
+    MidMesh,
+    FarImpostor,
+}
+
+pub fn LodTier.code(t: LodTier) -> u32 {
+    match t {
+        .HeroFull => LOD_TIER_HERO_FULL,
+        .MidMesh => LOD_TIER_MID_MESH,
+        .FarImpostor => LOD_TIER_FAR_IMPOSTOR,
+    }
+}
+
+/// Distance thresholds in metres defining the three LOD bands.
+@derive(Copy, Eq, std.Json)
+pub struct LodThresholds {
+    pub hero_max_dist: f64
+    pub mid_max_dist: f64
+    pub far_max_dist: f64
+}
+
+pub fn LodThresholds.new(hero_max_dist: f64, mid_max_dist: f64, far_max_dist: f64) -> LodThresholds fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(hero_max_dist) || !std.f64.is_finite(mid_max_dist) || !std.f64.is_finite(far_max_dist) {
+        fail .Invalid { field: "lod_thresholds.nonfinite" }
+    }
+    if hero_max_dist <= 0.0 || mid_max_dist <= hero_max_dist || far_max_dist <= mid_max_dist {
+        fail .Invalid { field: "lod_thresholds.order" }
+    }
+    LodThresholds { hero_max_dist, mid_max_dist, far_max_dist }
+}
+
+pub fn LodThresholds.classify(t: LodThresholds, dist: f64, radius: f64) -> Option<LodTier> {
+    if dist - radius > t.far_max_dist { return .None }
+    if dist <= t.hero_max_dist { return .Some(.HeroFull) }
+    if dist <= t.mid_max_dist { return .Some(.MidMesh) }
+    .Some(.FarImpostor)
+}
+
+/// Normalized half-space plane `nx*x + ny*y + nz*z + d >= 0` (inward normal).
+@derive(Copy, Eq, std.Json)
+pub struct FrustumPlane {
+    pub nx: f64
+    pub ny: f64
+    pub nz: f64
+    pub d: f64
+}
+
+pub fn FrustumPlane.signed_distance(pl: FrustumPlane, p: floki_math.Vec3) -> f64 {
+    pl.nx * p.x + pl.ny * p.y + pl.nz * p.z + pl.d
+}
+
+/// Six-plane view frustum constructed deterministically from camera parameters.
+@derive(Eq)
+pub struct ViewFrustum {
+    pub planes: [FrustumPlane; 6]
+}
+
+priv fn make_plane(normal: floki_math.Vec3, point: floki_math.Vec3) -> FrustumPlane fails { floki_core.FlokiError } {
+    let n = normal.normalized()?
+    FrustumPlane { nx: n.x, ny: n.y, nz: n.z, d: -n.dot(point) }
+}
+
+pub fn ViewFrustum.from_camera(
+    eye: floki_math.Vec3,
+    target: floki_math.Vec3,
+    up: floki_math.Vec3,
+    fov_y_deg: f64,
+    aspect: f64,
+    near_dist: f64,
+    far_dist: f64,
+) -> ViewFrustum fails { floki_core.FlokiError } {
+    if !eye.is_finite() || !target.is_finite() || !up.is_finite() ||
+        !std.f64.is_finite(fov_y_deg) || !std.f64.is_finite(aspect) ||
+        !std.f64.is_finite(near_dist) || !std.f64.is_finite(far_dist) {
+        fail .Invalid { field: "view_frustum.nonfinite" }
+    }
+    if fov_y_deg <= 1.0 || fov_y_deg >= 179.0 || aspect <= 0.0 || near_dist <= 0.0 || far_dist <= near_dist {
+        fail .Invalid { field: "view_frustum.params" }
+    }
+    let fwd = target.sub(eye).normalized()?
+    let right = fwd.cross(up).normalized()?
+    let cam_up = right.cross(fwd).normalized()?
+    let half_v = std.f64.tan(0.5 * fov_y_deg * (std.f64.PI / 180.0))
+    let half_h = half_v * aspect
+
+    let near_p = make_plane(fwd, eye.add(fwd.scale(near_dist)))?
+    let far_p = make_plane(fwd.scale(-1.0), eye.add(fwd.scale(far_dist)))?
+    let right_p = make_plane(fwd.scale(half_h).sub(right), eye)?
+    let left_p = make_plane(fwd.scale(half_h).add(right), eye)?
+    let top_p = make_plane(fwd.scale(half_v).sub(cam_up), eye)?
+    let bottom_p = make_plane(fwd.scale(half_v).add(cam_up), eye)?
+
+    ViewFrustum { planes: [near_p, far_p, left_p, right_p, bottom_p, top_p] }
+}
+
+pub fn ViewFrustum.intersects_sphere(f: ViewFrustum, center: floki_math.Vec3, radius: f64) -> bool {
+    for pl in f.planes {
+        if pl.signed_distance(center) < -radius { return false }
+    }
+    true
+}
+
+/// Coarse AABB classification against the 6 frustum planes:
+/// returns `0` = fully outside, `1` = intersecting, `2` = strictly inside.
+pub fn ViewFrustum.classify_aabb(f: ViewFrustum, b: floki_math.Aabb) -> u32 {
+    let all_inside = true
+    for pl in f.planes {
+        let px = if pl.nx >= 0.0 { b.max.x } else { b.min.x }
+        let py = if pl.ny >= 0.0 { b.max.y } else { b.min.y }
+        let pz = if pl.nz >= 0.0 { b.max.z } else { b.min.z }
+        if pl.nx * px + pl.ny * py + pl.nz * pz + pl.d < 0.0 {
+            return 0
+        }
+        let nx = if pl.nx >= 0.0 { b.min.x } else { b.max.x }
+        let ny = if pl.ny >= 0.0 { b.min.y } else { b.max.y }
+        let nz = if pl.nz >= 0.0 { b.min.z } else { b.max.z }
+        if pl.nx * nx + pl.ny * ny + pl.nz * nz + pl.d < 0.0 {
+            all_inside = false
+        }
+    }
+    if all_inside { 2 } else { 1 }
+}
+
+/// Compact chunked virtual tile descriptor representing up to thousands of
+/// procedural instances deterministically without dense RAM storage.
+@derive(Eq, std.Json)
+pub struct VirtualInstanceTile {
+    pub tile_x: i32
+    pub tile_z: i32
+    pub bounds: floki_math.Aabb
+    pub instance_start_id: u64
+    pub instance_count: u32
+    pub archetype_id: u32
+    pub material_id: u32
+    pub base_scale: f32
+    pub bounds_radius: f32
+    pub seed: u64
+}
+
+/// Deterministically materialize one procedural `GpuInstanceDesc` from a virtual tile.
+pub fn VirtualInstanceTile.materialize(tile: VirtualInstanceTile, local_index: u32) -> GpuInstanceDesc {
+    let inst_id = tile.instance_start_id + local_index.to_u64()
+    let rng = floki_core.Seed { state: tile.seed ^ (inst_id.wrapping_mul(0x9e3779b97f4a7c15u64)) }
+    let ux = rng.unit()
+    let uz = rng.unit()
+    let uy = rng.unit()
+    let u_yaw = rng.unit()
+    let u_scale = rng.unit()
+
+    let px = tile.bounds.min.x + ux * (tile.bounds.max.x - tile.bounds.min.x)
+    let py = tile.bounds.min.y + uy * (tile.bounds.max.y - tile.bounds.min.y)
+    let pz = tile.bounds.min.z + uz * (tile.bounds.max.z - tile.bounds.min.z)
+
+    let half_yaw = 0.5 * u_yaw * std.f64.TAU
+    let (sy, cy) = std.f64.sin_cos(half_yaw)
+    let scale = tile.base_scale * (0.85f32 + 0.30f32 * u_scale.to_f32())
+    let (id_lo, id_hi) = inst_split_u64(inst_id)
+
+    GpuInstanceDesc {
+        px: px.to_f32(),
+        py: py.to_f32(),
+        pz: pz.to_f32(),
+        scale,
+        qx: 0.0f32,
+        qy: sy.to_f32(),
+        qz: 0.0f32,
+        qw: cy.to_f32(),
+        bounds_radius: tile.bounds_radius,
+        lod_bias: 0.0f32,
+        archetype_id: tile.archetype_id,
+        material_id: tile.material_id,
+        instance_id_lo: id_lo,
+        instance_id_hi: id_hi,
+        lod_tier: LOD_TIER_CULLED,
+        flags: INSTANCE_FLAG_CAST_SHADOW,
+    }
+}
+
+priv fn aabb_min_max_dist(cam: floki_math.Vec3, b: floki_math.Aabb) -> (f64, f64) {
+    let cx = std.f64.clamp(cam.x, b.min.x, b.max.x)
+    let cy = std.f64.clamp(cam.y, b.min.y, b.max.y)
+    let cz = std.f64.clamp(cam.z, b.min.z, b.max.z)
+    let dmin = floki_math.vec3(cam.x - cx, cam.y - cy, cam.z - cz).length()
+
+    let fx = if std.f64.abs(cam.x - b.min.x) > std.f64.abs(cam.x - b.max.x) { b.min.x } else { b.max.x }
+    let fy = if std.f64.abs(cam.y - b.min.y) > std.f64.abs(cam.y - b.max.y) { b.min.y } else { b.max.y }
+    let fz = if std.f64.abs(cam.z - b.min.z) > std.f64.abs(cam.z - b.max.z) { b.min.z } else { b.max.z }
+    let dmax = floki_math.vec3(cam.x - fx, cam.y - fy, cam.z - fz).length()
+    (dmin, dmax)
+}
+
+/// Result of a deterministic hierarchical cull and 3-tier LOD classification pass.
+pub struct InstanceCullReport {
+    pub total_instances: u64
+    pub total_tiles: u64
+    pub tiles_culled_coarse: u64
+    pub tiles_uniform_accepted: u64
+    pub tiles_fine_streamed: u64
+    pub hero_count: u64
+    pub mid_count: u64
+    pub far_count: u64
+    pub culled_count: u64
+    pub resident_descs: Vec<GpuInstanceDesc>
+    pub peak_resident_bytes: u64
+}
+
+/// Bounded-memory hierarchical instanced world supporting 10,000,000+ instances
+/// via chunked `VirtualInstanceTile` descriptors.
+pub struct HierarchicalInstanceWorld {
+    pub tiles: Vec<VirtualInstanceTile>
+    pub total_instance_count: u64
+    pub max_resident_descs: u64
+}
+
+/// Build a deterministic tiled procedural instanced terrain covering
+/// `tiles_x * tiles_z * instances_per_tile` total instances in O(tiles) memory.
+pub fn HierarchicalInstanceWorld.build_procedural_grid(
+    tiles_x: u32,
+    tiles_z: u32,
+    tile_size_m: f64,
+    instances_per_tile: u32,
+    archetype_count: u32,
+    seed: u64,
+    max_resident_descs: u64,
+) -> HierarchicalInstanceWorld fails { floki_core.FlokiError } {
+    if tiles_x == 0 || tiles_z == 0 || instances_per_tile == 0 || archetype_count == 0 ||
+        max_resident_descs == 0 || !std.f64.is_finite(tile_size_m) || tile_size_m <= 0.0 {
+        fail .Invalid { field: "hierarchical_instance_world.params" }
+    }
+    let tile_count = tiles_x.to_u64() * tiles_z.to_u64()
+    let tiles = Vec.with_capacity<VirtualInstanceTile>(tile_count)
+    let half_w = 0.5 * tiles_x.to_f64() * tile_size_m
+    let half_d = 0.5 * tiles_z.to_f64() * tile_size_m
+    let next_id: u64 = 0
+
+    for tz in 0..tiles_z {
+        for tx in 0..tiles_x {
+            let x0 = tx.to_f64() * tile_size_m - half_w
+            let z0 = tz.to_f64() * tile_size_m - half_d
+            let bounds = floki_math.Aabb {
+                min: floki_math.vec3(x0, 0.0, z0),
+                max: floki_math.vec3(x0 + tile_size_m, 4.0, z0 + tile_size_m),
+            }
+            let arch = ((tx + tz * 7) % archetype_count)
+            let tile_seed = seed ^ (tx.to_u64().wrapping_mul(0x517cc1b727220a95u64)) ^ (tz.to_u64().wrapping_mul(0x9e3779b97f4a7c15u64))
+            tiles.push(VirtualInstanceTile {
+                tile_x: tx.to_i32(),
+                tile_z: tz.to_i32(),
+                bounds,
+                instance_start_id: next_id,
+                instance_count: instances_per_tile,
+                archetype_id: arch,
+                material_id: arch % 8,
+                base_scale: 1.0f32,
+                bounds_radius: 1.25f32,
+                seed: tile_seed,
+            })
+            next_id += instances_per_tile.to_u64()
+        }
+    }
+
+    HierarchicalInstanceWorld {
+        tiles: move tiles,
+        total_instance_count: next_id,
+        max_resident_descs,
+    }
+}
+
+/// Run deterministic 2-level hierarchical frustum + distance culling and 3-tier
+/// LOD classification (`HeroFull`, `MidMesh`, `FarImpostor`) across all tiles,
+/// strictly bounding materialized resident GPU descriptors to `max_resident_descs`.
+pub fn HierarchicalInstanceWorld.cull_and_classify(
+    world: HierarchicalInstanceWorld,
+    camera_pos: floki_math.Vec3,
+    frustum: ViewFrustum,
+    thresholds: LodThresholds,
+) -> InstanceCullReport fails { floki_core.FlokiError } {
+    if !camera_pos.is_finite() { fail .Invalid { field: "cull.camera_pos" } }
+    let tiles_culled_coarse: u64 = 0
+    let tiles_uniform_accepted: u64 = 0
+    let tiles_fine_streamed: u64 = 0
+    let hero_count: u64 = 0
+    let mid_count: u64 = 0
+    let far_count: u64 = 0
+    let culled_count: u64 = 0
+    let resident = Vec.with_capacity<GpuInstanceDesc>(std.num.min(world.max_resident_descs, 4096))
+
+    for tile in world.tiles {
+        let max_inst_r = (tile.bounds_radius * tile.base_scale * 1.15f32).to_f64()
+        let inflated = floki_math.Aabb {
+            min: floki_math.vec3(tile.bounds.min.x - max_inst_r, tile.bounds.min.y - max_inst_r, tile.bounds.min.z - max_inst_r),
+            max: floki_math.vec3(tile.bounds.max.x + max_inst_r, tile.bounds.max.y + max_inst_r, tile.bounds.max.z + max_inst_r),
+        }
+
+        let vis = frustum.classify_aabb(inflated)
+        let (dmin, dmax) = aabb_min_max_dist(camera_pos, tile.bounds)
+
+        // Coarse rejection: tile completely outside view frustum or beyond far draw distance.
+        if vis == 0 || (dmin - max_inst_r) > thresholds.far_max_dist {
+            tiles_culled_coarse += 1
+            culled_count += tile.instance_count.to_u64()
+            continue
+        }
+
+        // Uniform fast-path: tile strictly inside frustum AND completely within one LOD band.
+        let strict_inside = frustum.classify_aabb(tile.bounds) == 2
+        if strict_inside {
+            if dmax <= thresholds.hero_max_dist {
+                tiles_uniform_accepted += 1
+                hero_count += tile.instance_count.to_u64()
+                for li in 0..tile.instance_count {
+                    if resident.len() >= world.max_resident_descs { break }
+                    let desc = tile.materialize(li)
+                    desc.lod_tier = LOD_TIER_HERO_FULL
+                    desc.flags = desc.flags | INSTANCE_FLAG_VISIBLE
+                    resident.push(desc)
+                }
+                continue
+            } else if dmin > thresholds.hero_max_dist && dmax <= thresholds.mid_max_dist {
+                tiles_uniform_accepted += 1
+                mid_count += tile.instance_count.to_u64()
+                if resident.len() < world.max_resident_descs {
+                    let desc = tile.materialize(0)
+                    desc.lod_tier = LOD_TIER_MID_MESH
+                    desc.flags = desc.flags | INSTANCE_FLAG_VISIBLE
+                    resident.push(desc)
+                }
+                continue
+            } else if dmin > thresholds.mid_max_dist && dmax <= thresholds.far_max_dist {
+                tiles_uniform_accepted += 1
+                far_count += tile.instance_count.to_u64()
+                if resident.len() < world.max_resident_descs {
+                    let desc = tile.materialize(0)
+                    desc.lod_tier = LOD_TIER_FAR_IMPOSTOR
+                    desc.flags = desc.flags | INSTANCE_FLAG_VISIBLE
+                    resident.push(desc)
+                }
+                continue
+            }
+        }
+
+        // Fine streaming pass: tile straddles frustum planes or LOD thresholds.
+        tiles_fine_streamed += 1
+        for li in 0..tile.instance_count {
+            let desc = tile.materialize(li)
+            let center = floki_math.vec3(desc.px.to_f64(), desc.py.to_f64(), desc.pz.to_f64())
+            let radius = (desc.bounds_radius * desc.scale).to_f64()
+            if !frustum.intersects_sphere(center, radius) {
+                culled_count += 1
+                continue
+            }
+            let dist = center.sub(camera_pos).length()
+            match thresholds.classify(dist, radius) {
+                .None => {
+                    culled_count += 1
+                },
+                .Some(tier) => {
+                    match tier {
+                        .HeroFull => { hero_count += 1 },
+                        .MidMesh => { mid_count += 1 },
+                        .FarImpostor => { far_count += 1 },
+                    }
+                    if resident.len() < world.max_resident_descs {
+                        desc.lod_tier = tier.code()
+                        desc.flags = desc.flags | INSTANCE_FLAG_VISIBLE
+                        resident.push(desc)
+                    }
+                },
+            }
+        }
+    }
+
+    resident.sort_by { a, b =>
+        let ia = a.instance_id()
+        let ib = b.instance_id()
+        if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+    }
+    let peak_bytes = resident.len() * GPU_INSTANCE_DESC_BYTES
+
+    InstanceCullReport {
+        total_instances: world.total_instance_count,
+        total_tiles: world.tiles.len(),
+        tiles_culled_coarse,
+        tiles_uniform_accepted,
+        tiles_fine_streamed,
+        hero_count,
+        mid_count,
+        far_count,
+        culled_count,
+        resident_descs: move resident,
+        peak_resident_bytes: peak_bytes,
+    }
+}

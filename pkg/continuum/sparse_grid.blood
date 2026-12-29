@@ -1,0 +1,322 @@
+/// Deterministic spatial-hashed sparse 8x8x8 voxel brick grid for APIC/FLIP,
+/// MLS-MPM, and Pyro continuum solvers. Allocates ONLY active occupied bricks
+/// under strict `floki_sim_core.SolverBudget` brick and VRAM ceilings, with
+/// mathematical floor-division addressing for negative world coordinates,
+/// quadratic B-spline weights, and non-allocating trilinear sampling.
+namespace floki_continuum
+
+/// Integer 3D coordinate of an 8x8x8 sparse brick.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct BrickCoord {
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+}
+
+/// Integer 3D coordinate of a global voxel cell.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct VoxelCoord {
+    pub ix: i32
+    pub iy: i32
+    pub iz: i32
+}
+
+/// Per-voxel state stored inside an active 8x8x8 sparse continuum brick.
+@derive(Eq)
+pub struct GridNode {
+    pub mass: f64
+    pub mom_x: f64
+    pub mom_y: f64
+    pub mom_z: f64
+    pub vel_x: f64
+    pub vel_y: f64
+    pub vel_z: f64
+    pub old_vel_x: f64
+    pub old_vel_y: f64
+    pub old_vel_z: f64
+    pub pressure: f64
+    pub divergence: f64
+    pub fluid_flag: u8
+}
+
+pub fn GridNode.zero() -> GridNode {
+    GridNode {
+        mass: 0.0,
+        mom_x: 0.0,
+        mom_y: 0.0,
+        mom_z: 0.0,
+        vel_x: 0.0,
+        vel_y: 0.0,
+        vel_z: 0.0,
+        old_vel_x: 0.0,
+        old_vel_y: 0.0,
+        old_vel_z: 0.0,
+        pressure: 0.0,
+        divergence: 0.0,
+        fluid_flag: 0,
+    }
+}
+
+/// Active 8x8x8 brick containing 512 voxel nodes.
+pub struct SparseBrick {
+    pub coord: BrickCoord
+    pub generation: u32
+    pub flags: u32
+    pub nodes: Vec<GridNode>
+}
+
+/// Mathematical floor division by 8 (handles negative coordinates cleanly).
+pub fn floor_div_8(v: i32) -> i32 {
+    if v >= 0 { v / 8 } else { -(((-v - 1) / 8) + 1) }
+}
+
+/// Mathematical floor modulo 8 in `[0, 7]`.
+pub fn floor_mod_8(v: i32) -> u64 {
+    (v - floor_div_8(v) * 8).to_u64()
+}
+
+/// Split a global voxel coordinate into its `(BrickCoord, local_index)` pair.
+pub fn voxel_to_brick_local(c: VoxelCoord) -> (BrickCoord, u64) {
+    let bx = floor_div_8(c.ix)
+    let by = floor_div_8(c.iy)
+    let bz = floor_div_8(c.iz)
+    let lx = (c.ix - bx * 8).to_u64()
+    let ly = (c.iy - by * 8).to_u64()
+    let lz = (c.iz - bz * 8).to_u64()
+    let local = lx + 8 * (ly + 8 * lz)
+    (BrickCoord { bx, by, bz }, local)
+}
+
+/// Deterministic spatial hash mixing a `BrickCoord` into a 32-bit slot hash.
+@overflow(wrap)
+pub fn hash_brick_coord(c: BrickCoord) -> u32 {
+    let h1 = c.bx.to_u32() * 73856093u32
+    let h2 = c.by.to_u32() * 19349663u32
+    let h3 = c.bz.to_u32() * 83492791u32
+    h1 ^ h2 ^ h3
+}
+
+/// Quadratic B-spline 1D stencil weights for fractional coordinate `fx` in `[0.5, 1.5]`.
+/// Satisfies exact partition of unity (`w0 + w1 + w2 == 1.0`) and exact first moment.
+pub fn quadratic_bspline_weights(fx: f64) -> [f64; 3] {
+    let d0 = 1.5 - fx
+    let d1 = fx - 1.0
+    let d2 = fx - 0.5
+    [0.5 * d0 * d0, 0.75 - d1 * d1, 0.5 * d2 * d2]
+}
+
+/// Deterministic spatial-hashed sparse 8x8x8 continuum brick grid.
+pub struct SparseGrid {
+    pub dx: f64
+    pub inv_dx: f64
+    pub budget: floki_sim_core.SolverBudget
+    pub generation: u32
+    pub bricks: Vec<SparseBrick>
+    priv coord_to_brick: Map<BrickCoord, u64>
+}
+
+pub fn SparseGrid.new(dx: f64, budget: floki_sim_core.SolverBudget) -> SparseGrid fails { Error } {
+    if !std.f64.is_finite(dx) || dx <= 0.0 {
+        fail .InvalidParam { field: "sparse_grid.dx" }
+    }
+    budget.validate() catch { inner => fail .SimCore { inner } }
+    SparseGrid {
+        dx,
+        inv_dx: 1.0 / dx,
+        budget,
+        generation: 1,
+        bricks: Vec.new<SparseBrick>(),
+        coord_to_brick: Map.new<BrickCoord, u64>(),
+    }
+}
+
+pub fn SparseGrid.active_brick_count(g: SparseGrid) -> u64 {
+    g.bricks.len()
+}
+
+pub fn SparseGrid.vram_bytes(g: SparseGrid) -> u64 {
+    g.bricks.len() * BRICK_VRAM_BYTES
+}
+
+pub fn SparseGrid.world_to_grid(g: SparseGrid, p: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(p.x * g.inv_dx, p.y * g.inv_dx, p.z * g.inv_dx)
+}
+
+pub fn SparseGrid.find_brick(g: SparseGrid, coord: BrickCoord) -> Option<u64> {
+    g.coord_to_brick.lookup(coord)
+}
+
+/// Return existing brick index or allocate a new 8x8x8 brick while enforcing
+/// both `budget.max_active_bricks` and `budget.max_vram_bytes`.
+pub fn SparseGrid.ensure_brick(mut g: SparseGrid, coord: BrickCoord, flags: u32) -> u64 fails { Error } {
+    if g.coord_to_brick.lookup(coord) is .Some(idx) {
+        g.bricks[idx].flags = g.bricks[idx].flags | flags
+        return idx
+    }
+    let next_count = g.bricks.len() + 1
+    let max_bricks = g.budget.max_active_bricks.to_u64()
+    if next_count > max_bricks {
+        fail .BudgetExceeded { resource: "active_bricks", limit: max_bricks, requested: next_count }
+    }
+    let next_vram = next_count * BRICK_VRAM_BYTES
+    let max_vram = g.budget.max_vram_bytes()
+    if next_vram > max_vram {
+        fail .BudgetExceeded { resource: "vram_bytes", limit: max_vram, requested: next_vram }
+    }
+    let idx = g.bricks.len()
+    let nodes = Vec.with_capacity<GridNode>(BRICK_VOXELS.to_u64())
+    for _ in 0..BRICK_VOXELS.to_u64() { nodes.push(GridNode.zero()) }
+    g.bricks.push(SparseBrick {
+        coord,
+        generation: g.generation,
+        flags: BRICK_FLAG_ACTIVE | flags,
+        nodes: move nodes,
+    })
+    g.coord_to_brick.insert(coord, idx)
+    idx
+}
+
+/// Clear all active bricks and start a fresh sparse allocation frame.
+pub fn SparseGrid.reset(mut g: SparseGrid) {
+    g.bricks.clear()
+    g.coord_to_brick = Map.new<BrickCoord, u64>()
+    g.generation += 1
+}
+
+/// Read a voxel node without allocating a brick if the coordinate is inactive.
+pub fn SparseGrid.node_or_zero(g: SparseGrid, c: VoxelCoord) -> GridNode {
+    let (bc, local) = voxel_to_brick_local(c)
+    match g.coord_to_brick.lookup(bc) {
+        .Some(bidx) => g.bricks[bidx].nodes[local].clone(),
+        .None => GridNode.zero(),
+    }
+}
+
+/// Accumulate mass and momentum at a voxel coordinate, allocating its brick on demand.
+pub fn SparseGrid.accumulate_mass_mom(
+    mut g: SparseGrid,
+    c: VoxelCoord,
+    mass: f64,
+    mom: floki_math.Vec3,
+    is_fluid: bool,
+    brick_flags: u32,
+) -> () fails { Error } {
+    let (bc, local) = voxel_to_brick_local(c)
+    let bidx = g.ensure_brick(bc, brick_flags)?
+    g.bricks[bidx].nodes[local].mass += mass
+    g.bricks[bidx].nodes[local].mom_x += mom.x
+    g.bricks[bidx].nodes[local].mom_y += mom.y
+    g.bricks[bidx].nodes[local].mom_z += mom.z
+    if is_fluid { g.bricks[bidx].nodes[local].fluid_flag = 1 }
+}
+
+/// Trilinearly sample velocity at world position `p` without allocating bricks.
+pub fn SparseGrid.sample_velocity_trilinear(g: SparseGrid, p: floki_math.Vec3) -> floki_math.Vec3 {
+    let gp = g.world_to_grid(p)
+    let ix0 = std.f64.floor(gp.x).to_i32()
+    let iy0 = std.f64.floor(gp.y).to_i32()
+    let iz0 = std.f64.floor(gp.z).to_i32()
+    let fx = gp.x - ix0.to_f64()
+    let fy = gp.y - iy0.to_f64()
+    let fz = gp.z - iz0.to_f64()
+
+    let vx = 0.0
+    let vy = 0.0
+    let vz = 0.0
+    for dz in 0..2 {
+        let wz = if dz == 0 { 1.0 - fz } else { fz }
+        for dy in 0..2 {
+            let wy = if dy == 0 { 1.0 - fy } else { fy }
+            for dx_i in 0..2 {
+                let wx = if dx_i == 0 { 1.0 - fx } else { fx }
+                let w = wx * wy * wz
+                let n = g.node_or_zero(VoxelCoord {
+                    ix: ix0 + dx_i.to_i32(),
+                    iy: iy0 + dy.to_i32(),
+                    iz: iz0 + dz.to_i32(),
+                })
+                vx += w * n.vel_x
+                vy += w * n.vel_y
+                vz += w * n.vel_z
+            }
+        }
+    }
+    floki_math.vec3(vx, vy, vz)
+}
+
+/// Count voxels with positive accumulated mass across all active bricks.
+pub fn SparseGrid.occupied_voxel_count(g: SparseGrid) -> u64 {
+    let count: u64 = 0
+    for brick in g.bricks {
+        for n in brick.nodes {
+            if n.mass > 0.0 { count += 1 }
+        }
+    }
+    count
+}
+
+/// Bounding-box volume in bricks spanning all currently allocated bricks.
+/// Useful for asserting true sparsity (`active_brick_count << bounding_box_brick_volume`).
+pub fn SparseGrid.bounding_box_brick_volume(g: SparseGrid) -> u64 {
+    if g.bricks.is_empty() { return 0 }
+    let min_x = g.bricks[0].coord.bx
+    let max_x = min_x
+    let min_y = g.bricks[0].coord.by
+    let max_y = min_y
+    let min_z = g.bricks[0].coord.bz
+    let max_z = min_z
+    for b in g.bricks {
+        if b.coord.bx < min_x { min_x = b.coord.bx }
+        if b.coord.bx > max_x { max_x = b.coord.bx }
+        if b.coord.by < min_y { min_y = b.coord.by }
+        if b.coord.by > max_y { max_y = b.coord.by }
+        if b.coord.bz < min_z { min_z = b.coord.bz }
+        if b.coord.bz > max_z { max_z = b.coord.bz }
+    }
+    let sx = (max_x.to_i64() - min_x.to_i64() + 1).to_u64()
+    let sy = (max_y.to_i64() - min_y.to_i64() + 1).to_u64()
+    let sz = (max_z.to_i64() - min_z.to_i64() + 1).to_u64()
+    sx * sy * sz
+}
+
+/// Return deterministically sorted brick coordinates independent of hash order.
+pub fn SparseGrid.sorted_brick_coords(g: SparseGrid) -> Vec<BrickCoord> {
+    let coords = Vec.with_capacity<BrickCoord>(g.bricks.len())
+    for b in g.bricks { coords.push(b.coord) }
+    coords.sort_by { a, b =>
+        if a.bx < b.bx { return .Less }
+        if a.bx > b.bx { return .Greater }
+        if a.by < b.by { return .Less }
+        if a.by > b.by { return .Greater }
+        if a.bz < b.bz { .Less } else if a.bz > b.bz { .Greater } else { .Equal }
+    }
+    coords
+}
+
+/// Export canonically sorted `SparseBrickHeader` ABI records for GPU upload.
+pub fn SparseGrid.export_brick_headers(g: SparseGrid) -> Vec<SparseBrickHeader> {
+    let coords = g.sorted_brick_coords()
+    let out = Vec.with_capacity<SparseBrickHeader>(coords.len())
+    let slot_count = coords.len()
+    for i in 0..coords.len() {
+        let c = coords[i]
+        let bidx = g.coord_to_brick.lookup(c) ?? 0
+        let brick = g.bricks[bidx]
+        let active: u32 = 0
+        for n in brick.nodes {
+            if n.mass > 0.0 { active += 1 }
+        }
+        let hslot = if slot_count > 0 { hash_brick_coord(c) % slot_count.to_u32() } else { 0u32 }
+        out.push(SparseBrickHeader {
+            bx: c.bx,
+            by: c.by,
+            bz: c.bz,
+            active_voxels: active,
+            data_offset: i.to_u32() * BRICK_VOXELS,
+            hash_slot: hslot,
+            flags: brick.flags,
+            generation: brick.generation,
+        })
+    }
+    out
+}

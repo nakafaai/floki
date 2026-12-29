@@ -43,3 +43,11 @@ Pass typed nodes, root IDs and a half-open interval of 240 Hz ticks to [`plan_co
 Keep a bounded [`CookCache`](cook.blood) between calls. `cache.cook(plan)` returns one slice per interval of constant inputs. Include each mesh provider among the roots when resolving `slice.geometry(binding)`. A material edit changes the binding while allowing unchanged collision bounds to stay cached. A failed slice publishes no partial update. The entry cap limits retained history. Working memory also depends on live slices and mesh sizes.
 
 Run `blood test pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood` to exercise ordered ports, interval boundaries, partial recomputation and rollback.
+
+## Zero-copy in-VRAM BLAS/TLAS refit and 10M-instance LOD
+
+- **Zero-copy acceleration structure refit (`blas_refit.blood`):** `BlasRefitPlanner` maps device-local VRAM `SimBufferHandle` buffers directly to 48-byte `@repr(C)` `GpuBlasRefitJob` schedules with coalesced `DirtyVertexSpan` tracking, hysteresis-guarded `Refit` vs `Rebuild` selection (forcing immediate `Rebuild` on topology mutations such as cloth tearing or rigid fracture, and periodic rebuilds on excessive AABB bloat or refit streaks), and strict zero host readback enforcement (`host_readback_bytes == 0`).
+- **10M-instance hierarchical LOD (`instancing.blood`):** `GpuInstanceDesc` (64-byte `@repr(C)` ABI), `ViewFrustum`, `LodThresholds`, `HierarchicalInstanceWorld`, and Pure Blood HLSL (`cs_5_1` / `cs_6_0`) + Metal 3 compute shaders (`floki_instanced_cull_lod`) scale procedural foliage, crowd, and debris worlds to 10,000,000+ instances via compact `VirtualInstanceTile` descriptors within strictly bounded resident memory.
+
+Run `blood test pkg/graph/instancing_tests.blood` to verify ABI layouts, zero-copy refit hysteresis, and the 10,000,000-instance streaming cull and LOD suite.
+
