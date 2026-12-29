@@ -2,7 +2,7 @@
 
 The [report checks](encode_receipt.blood) bind each completed pair to its request before [MOV packaging](../../docs/mux.md#consume-a-paired-encoder-report). Preserve the diagnostic metadata separately from the compressed payload.
 
-The [GPU manifest](package.blood) uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
+The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
 ## Play recorded desktop audio
 
@@ -166,7 +166,7 @@ Both film entry points require Windows x64. With hardware enabled, a valid timeo
 
 Run `blood --frozen test pkg/gpu/dx_frame_shader_tests.blood --engine native` on Windows x64. The [offline compiler](dx_frame_compiler.blood) accepts only the pinned [HLSL](dx_frame_shader.blood) emitted in Blood. It loads the system compiler, builds `paint`, `outline` and `finishPaint` for `cs_5_1` with strict checks, level-three optimization and warnings as errors, then [reflects](dx_frame_reflection.blood) the group sizes, structured buffer strides and registers. The test compares two builds on that host. It opens no device.
 
-Open the opt-in [Blood renderer](dx_frame.blood) in a supervised process. Leave the existing driver in place for native v1 callers. The [device](dx_frame_device.blood) uses one explicit hardware adapter index, feature level 12.0 and a nonzero dedicated-memory limit. Supply the expected LUID when the adapter must match a prior observation.
+Open the [Blood renderer](dx_frame.blood) directly or through `GpuSession.open(.D3D12Nvenc, ...)` in a supervised process. The legacy C D3D12 adapter has been retired. The [device](dx_frame_device.blood) uses one explicit hardware adapter index, feature level 12.0 and a nonzero dedicated-memory limit. Supply the expected LUID when the adapter must match a prior observation.
 
 The [Windows frame guide](../cli/README.md#review-a-windows-v1-frame-plan) covers separate reference and candidate executables, offline input review and exact RGBA8 comparison.
 
@@ -217,7 +217,7 @@ For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_d
 
 ## Render a v1 scene on Apple silicon
 
-The [Blood renderer](apple_render.blood) is an opt-in alternative for the Apple paint passes. The [existing driver](driver.blood) still handles native v1 calls. Run on a supervised main thread with Metal 3 on Apple silicon. All names below are in `floki_gpu.apple_probe`.
+The [Blood renderer](apple_render.blood) is the active Apple Metal 3 backend for both `apple_probe.Renderer` and `GpuSession.open(.MetalVideoToolbox, ...)`. The legacy Objective-C Metal adapter has been retired. Run on a supervised main thread with Metal 3 on Apple silicon. All names below are in `floki_gpu.apple_probe`.
 
 1. Prepare a draw with [`RenderFrame.prepare`](apple_render_geometry.blood). Pass the v1 frame packet, instance slice, optional scene, surface slice and light slice in that order. With `.None`, leave both sidecar slices empty. With `.Some(scene)`, supply one surface per instance and up to eight lights. An empty light slice uses the scene lamp. The [camera](frame_v1_camera.blood) and [shared traversal builder](frame_v1_geometry.blood) preserve object order and build a separate tree of bounds with forward escape indices. The [upload layout](frame_v1_upload.blood) binds the 672-byte globals, 128-byte items and 32-byte nodes in a single allocation.
 2. Provide `Runtime`, `Metal`, `RayMetal` and `std.Unsafe`. Open `Renderer.open(options, extent)` and immediately defer `Renderer.close(move renderer)?`. Use [`QueryOptions`](apple_query.blood) with explicit hardware consent, the probed registry ID and an optional absolute working set cap. Each axis admits 1 through 8192 pixels. The [allocator](apple_render_storage.blood) charges three distinct private targets at 32, 16 and 4 bytes per pixel, the aligned scene upload and actual page rounding. Inspect `renderer.memory()` for current usage, recommended size and charged allocations, and use `renderer.adapter_name()` or `renderer.copy_adapter_name(mut dst)` to read the selected Metal device's bounded UTF-8 name prefix (up to 255 bytes, matching the v1 C adapter buffer without touching short destinations).
@@ -251,7 +251,7 @@ Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood pkg/gpu/apple_s
 
 Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_stream_tests.blood --engine native` for the [two-clock hardware example](apple_stream_tests.blood) on an authorized Mac. The [failure tests](apple_stream_failure_tests.blood) use a CPU provider to check partial opens, inline callbacks and uncertain completion.
 
-Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood pkg/gpu/frame_v1_identity_tests.blood --engine native` for CPU checks of prepared bytes, validation errors and generated Metal source. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
+Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood pkg/gpu/frame_v1_identity_tests.blood --engine native` for CPU checks of prepared bytes, validation errors and generated Metal source. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six bit-exact comparisons between `GpuSession` and `apple_probe.Renderer` on the room fixture.
 
 ## Audit a camera exposure
 

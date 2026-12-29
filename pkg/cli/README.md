@@ -346,7 +346,7 @@ The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-
 ./floki bench examples/room.json --aspect vertical --iterations 3
 ```
 
-Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the native defaults. The optional [Windows Vulkan backend](../gpu/vulkan/README.md) loads a separately built DLL. Device selection fails explicitly on unsupported paths.
+Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the Pure Blood defaults. For `--backend vulkan` on Windows, point `FLOKI_VK_SHADER_DIR` to an audited `vk-frame` SPIR-V shader directory (see the [Vulkan backend guide](../gpu/vulkan/README.md)). Device selection fails explicitly on unsupported paths.
 
 - `render` writes one PNG from part zero by default. `--time-ns` is measured from the start of the selected part. For a named shot the time must be inside its half-open interval. Omit the time to select the opening instant.
 - `storyboard` exports both views at each cut. Use `--part` or `--aspect` to narrow the selection. The two built-in views are `imax` (3870 by 2700) and `vertical` (1080 by 1920).
@@ -380,7 +380,7 @@ Follow the [offline package guide](../../docs/candidate.md) to stage the executa
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 
-The report counts Blood files and pinned grants, and names the remaining non-Blood sources. A successful audit means the listed exceptions match their reviewed Git object IDs. Inspect `only_blood_sources` separately. The [source policy](source_audit.blood) rejects new native files, changes to pinned exceptions and changes to the workspace, lock, package manifests (including [`pkg/visibility/package.blood`](../visibility/package.blood), [`pkg/cloth_xpbd/package.blood`](../cloth_xpbd/package.blood), [`pkg/sim_core/package.blood`](../sim_core/package.blood), [`pkg/cache/package.blood`](../cache/package.blood), [`pkg/deformable/package.blood`](../deformable/package.blood), [`pkg/rigid/package.blood`](../rigid/package.blood), and [`pkg/continuum/package.blood`](../continuum/package.blood)) or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The source audit also pins [the naming policy](../../blood-lint.json). The dependency lock pins `abi`, `timeline`, `color` and the test dependency `verify`. The SBOM reports the `test_only` flag for each dependency. Review the content and update the policy whenever an authorized grant changes.
+The report counts Blood files and pinned grants, and lists any remaining non-Blood sources. After retiring all twelve historical native adapter and shader files, a clean repository reports `only_blood_sources: true` with `legacy_files: []`. The [source policy](source_audit.blood) rejects any `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file and rejects unreviewed changes to the workspace, lock, package manifests (including [`pkg/visibility/package.blood`](../visibility/package.blood), [`pkg/cloth_xpbd/package.blood`](../cloth_xpbd/package.blood), [`pkg/sim_core/package.blood`](../sim_core/package.blood), [`pkg/cache/package.blood`](../cache/package.blood), [`pkg/deformable/package.blood`](../deformable/package.blood), [`pkg/rigid/package.blood`](../rigid/package.blood), and [`pkg/continuum/package.blood`](../continuum/package.blood)) or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The source audit also pins [the naming policy](../../blood-lint.json). The dependency lock pins `abi`, `timeline`, `color` and the test dependency `verify`. The SBOM reports the `test_only` flag for each dependency. Review the content and update the policy whenever an authorized grant changes.
 
 The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Objective-C selectors used by the [Apple renderer](../gpu/apple_render.blood) (including `MTLDevice.name` and `NSString.UTF8String` for bounded adapter-name queries) and the [paired encoder](../../docs/videotoolbox.md). Review the [native declarations](../gpu/apple_encode_abi.blood) alongside the manifest. A matching pin establishes source identity. It leaves SDK linkage and hardware encoding untested.
 
@@ -390,21 +390,16 @@ The four [Helio previews](../../docs/helio.md), the three [film study stills](..
 
 ## Review a Windows v1 frame plan
 
-The [reference executable](dx_frame_reference.blood) calls the existing D3D12 driver through a [linear session](dx_frame_reference_port.blood). The [candidate](dx_frame_candidate.blood) submits the same v1 records to the [Blood renderer](../gpu/README.md#render-a-v1-scene-on-windows). Neither command changes the default driver. The workspace still links native sources.
+The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The legacy C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
 
 ### Prepare both plans without a device
 
-Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Build the reference from the reviewed reference revision and the candidate from its own reviewed revision. Run each command from its corresponding repository root. Set `OUT` to an existing directory outside both trees and `INDEX` to the intended DXGI ordinal. Use the same boot’s independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
-
-```sh
-blood --frozen check
-blood --frozen --read-only-store build floki_cli.dx_frame_reference.main --dev -o "$OUT/frame-reference.exe"
-"$OUT/frame-reference.exe" plan "$OUT/ref-plan" default
-```
+Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Run each command from the repository root. Set `OUT` to an existing directory outside the checkout and `INDEX` to the intended DXGI ordinal. Use the same boot's independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
 
 ```sh
 blood --frozen check
 blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
+"$OUT/floki.exe" dx-frame reference plan "$OUT/ref-plan" default
 "$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
 ```
 
@@ -419,7 +414,7 @@ Both commands record the [native input words](dx_frame_inputs.blood) and print t
 Only with a device reservation, use separate supervised processes in this order. The first digest printed by each capture must match its approved plan before the driver opens. Preserve process output, exit codes, diagnostics and the complete directories, including failed attempts. Stop on any failure. An ambiguous reference return leaves the session untouched until process exit, even if saving the failed buffer also fails. Files ending in `.failed-buffer` contain the full destination, including any guard bytes. Exclude these from successful image comparisons. A successful close publishes `capture.json` last and prints its SHA-256. Independently freeze the reference capture before running the candidate.
 
 ```sh
-"$OUT/frame-reference.exe" capture "$OUT/ref" "$REF_PLAN" --enable-hardware default
+"$OUT/floki.exe" dx-frame reference capture "$OUT/ref" "$REF_PLAN" --enable-hardware default
 "$OUT/floki.exe" dx-frame capture "$OUT/new" "$NEW_PLAN" --enable-hardware "$INDEX" "$LUID"
 "$OUT/floki.exe" dx-frame compare "$OUT/ref" "$REF_CAPTURE" "$OUT/new" "$NEW_CAPTURE"
 ```
@@ -440,7 +435,7 @@ The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compile
 
 ## Compare adapter evidence
 
-Run this pre-removal check with a clean checkout that still contains all twelve reviewed native and shader sources. Set `EVIDENCE` to an existing review directory outside the repository for the two measurement books and the listing. The commands open regular files up to 4 MiB each and never load a device.
+After retiring all twelve native files (`only_blood_sources: true`), `floki parity-plan` outputs an empty source and target list bound to the tree listing digest, and `floki audit-parity` refuses vacuous comparisons on empty plans. To audit a historical pre-retirement 12-source checkout, run `parity-plan` and `audit-parity` from that pre-retirement revision with `EVIDENCE` pointing outside the repository. The commands open regular files up to 4 MiB each and never load a device.
 
 ```sh
 git ls-tree -r --full-tree HEAD > "$EVIDENCE/tree.txt"

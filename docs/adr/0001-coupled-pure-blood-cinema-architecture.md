@@ -27,10 +27,10 @@ Three structural pressures motivate a clean four-phase decomposition:
 
 Floki adopts a strict four-phase roadmap that preserves the single deterministic timeline (240 Hz simulation clock, exact rational frame rates, 48 kHz stereo audio) and keeps host I/O confined to `pkg/cli` and `pkg/desktop`.
 
-### Phase 1: Pure Blood Core Completion and Agent/Director DX (Agent DX Shipped; Native Retirement Pending Apple Metal 33/33 Parity)
+### Phase 1: Pure Blood Core Completion and Agent/Director DX (Shipped: Agent DX + 100% Pure Blood Source Boundary)
 
 - **Agent-native ergonomics (Shipped in PR #80):** Structured JSON `"fix"` recovery hints across CLI JSON errors and MCP/session error payloads, `floki help [topic]` (`--json` and plain text) for offline reference discovery, canonical `skills/floki/SKILL.md` agent guide, measured `docs/benchmarks.md`, and transparent `docs/limits.md`.
-- **Literal Pure Blood source boundary (In progress, 12 legacy files pinned):** Complete the remaining 107-case parity sign-off (specifically Apple Metal 33/33 hardware parity on Apple silicon) and retire all 12 legacy C/Objective-C/HLSL/Slang boundary files so `floki audit-source` reports `only_blood_sources: true` with `legacy_files: []`.
+- **Literal Pure Blood source boundary (Shipped):** Completed the 107-case parity sign-off across Vulkan (41), D3D12 (33), and Apple Metal (33) and retired all 12 legacy C/Objective-C/HLSL/Slang boundary files so `floki audit-source` reports `only_blood_sources: true` with `legacy_files: []`.
 
 ### Phase 2: Multi-Physics Bus (`pkg/sim_core`) and Indexed Cache (`pkg/cache`) (Shipped in PR #81)
 
@@ -69,7 +69,7 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
 | Phase | Scope | Status | Verification |
 | --- | --- | --- | --- |
 | Phase 1 | Agent DX (`floki help`, JSON `"fix"` hints, `skills/floki/SKILL.md`, `docs/limits.md`, `docs/benchmarks.md`) | Shipped (PR #80) | Verified offline via CLI and unit tests |
-| Phase 1 (Boundary) | Retire 12 native adapter/shader boundary files (`only_blood_sources: true`) | Open (12 pinned) | Awaiting Apple Metal 33/33 hardware parity sign-off |
+| Phase 1 (Boundary) | Retire 12 native adapter/shader boundary files (`only_blood_sources: true`) | Shipped (0 legacy files) | 107/107 parity verified (Vulkan 41, D3D12 33, Metal 33); `audit-source` enforces `only_blood_sources: true` |
 | Phase 2 | `pkg/sim_core` (240 Hz bus, IPC barrier, CouplingLedger) and `pkg/cache` (`.ftake` BLAKE3 container) | Shipped (PR #81) | `caps: []`, full CPU torture suite + offline shader builds |
 | Phase 3 | `pkg/deformable` (Barrier-IPC cloth/tearing, Tet FEM, Cosserat hair) and `pkg/rigid` (islands, joints, fracture, debris) | Shipped (PRs #82, #83) | `caps: []`, full CPU torture suites + offline shader builds |
 | Phase 4 | `pkg/continuum` (sparse APIC/FLIP, MLS-MPM, Pyro) + `pkg/graph` (zero-copy BLAS/TLAS refit, 10M-instance LOD) | Shipped | `caps: []`, 20 workspace members, 26 grants, 12 legacy files, full CPU torture suites + offline C11/HLSL builds |
