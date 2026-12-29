@@ -132,6 +132,8 @@ The [desktop assembly](tide_mounts.blood) uses [manufactured parts](tide_stock.b
 
 The [windlass](tide_windlass.blood), [maintenance bogie](tide_bogie.blood) and [pressure gauge](tide_signal.blood) use closed spindles and sleeves with a shared [axis transform](tide_lathe.blood). The [hardware checks](tide_hardware_tests.blood) project each solid onto all three collision axes, including 64 wheel positions, then replay pickup, installation and page retirement. Updating the mounts from an owned frame has a zero allocation and zero buffer-copy budget.
 
+The [bridge rig](tide_lift.blood) solves the two wire lengths from the interpolated leaf angle. The [deck, trusses and teeth](tide_leaf.blood) share the pin. The [derrick, sheaves and winding drums](tide_derrick.blood) sit on the stationary foundation. [Geometry tests](tide_lift_tests.blood) check both attachment points, the wire's tangency to the sheave, and the landing height on the recorded route.
+
 ## Compare inline ray measurements
 
 Create a [scene query plan](scene_v2_query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene_v2_query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.

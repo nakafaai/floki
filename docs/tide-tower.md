@@ -60,6 +60,8 @@ The [surface underfoot](../pkg/graph/game_support.blood) comes from the same flo
 
 These are support bounds. Walls and machinery restrict movement within them. Each ID uses the entity namespace `floki.tide-tower.v1`. The two sides of the channel share no hidden walking surface.
 
+The [drawbridge](../pkg/render/tide_lift.blood) pivots at Z 44 m. Its 16 m steel leaf carries the running plates, cross braces and hauling eyes. Each wire runs from a moving eye to a tangent on the stationary sheave. The raised deck blocks the entrance. Once it locks, the walking surface meets both piers at zero height. The long sides are open. Stepping beyond the deck can still cause a fall.
+
 The [mill windows, watch house and breakwaters](../pkg/render/tide_masonry.blood) use solid pieces. Light can pass through the mill openings. The roof pitches meet above the lookout and the outer blocks stand on submerged foundations. The placement check projects both axes of a tilted piece before deciding whether it clears the playing area.
 
 The [portable equipment templates](../pkg/render/tide_equipment.blood) identify the rotor and the keeper in the host snapshot. The desktop player binds [machined parts](../pkg/render/tide_hardware.blood) to those IDs. Collecting the wheel removes it and the cradle together. Operating the winch fits the same [hollow brass wheel](../pkg/render/tide_windlass.blood) onto a sloping keyed shaft. Its rotation follows the bridge angle. The [mobile keeper and freight](../pkg/render/tide_bogie.blood) stay inside the moving obstacles. Only the original simulation entities enter the save.
