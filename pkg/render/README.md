@@ -10,7 +10,7 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
-Use the scene from a Spindrift exposure directly. It includes the resolved foam weights and the horizontal drift used by the optical layer. The separate arrays let a host inspect the transport without reading a device buffer. The interval beginning at `foam_start` covers the pool, [breaking sheet](spindrift_lip.blood) and [spray](spindrift_spray.blood). It ends at `rock_start`. The [sediment pass](spindrift_silt.blood) adjusts the bed material at gravel contacts before the shutter opens. It leaves the sunlight gain independent.
+Use the scene from a Spindrift exposure directly. It includes the resolved foam weights and the horizontal drift used by the optical layer. The separate arrays let a host inspect the transport without reading a device buffer. The interval beginning at `foam_start` covers the pool, [breaking sheet](spindrift_lip.blood) and [spray](spindrift_spray.blood). It ends at `rock_start`. These liquid triangles set `texture_scale` to 240 per metre to resolve the direct highlights and the air films. The submerged pockets keep a smooth interface. The [sediment pass](spindrift_silt.blood) adjusts the bed material at gravel contacts before the shutter opens. It leaves the sunlight gain independent.
 
 For a shoreline check, inspect the [swash](spindrift_shore.blood) at the moving waterline and the [fragments](spindrift_spall.blood) on the rock. Use `rock_start` and `rock_count` from the current exposure. The preceding lip grows during the break, so the first rock index can change across the shutter.
 

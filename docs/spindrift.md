@@ -32,6 +32,8 @@ The [scene builder](../pkg/render/spindrift.blood) transfers each gain into the 
 
 ### Select mineral surfaces
 
+The pool, breaking sheet and spray use a cell spacing of about 4.2 mm. Their [light response](../pkg/gpu/film_whitewater.blood) follows the transported foam displacement. Moving that pattern changes how the froth scatters light, while its coverage still controls how much light reaches the bed.
+
 The half-open interval `rock_start..rock_start + rock_count` contains the outcrops and gravel. The breaking sheet changes length, so read both fields from each exposure. Use a world-space mineral response only within this interval. Stone grain ranges from 430 to 950 per metre. The bed uses 314 per metre and the shell colonies use at least 1,100 per metre. Neither belongs to the stone interval.
 
 The scene already binds [mineral shading](../pkg/gpu/film_mineral.blood) over this range. Check the packed liquid fraction in `contact.liquid` just above the waterline. Wet patches should pick up a reflection of the opposite wall. Compare the dry ridges against the same stone after the wash. Their fine grain stays anchored in metres.

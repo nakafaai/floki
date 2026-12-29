@@ -221,6 +221,8 @@ The [check](solar_check.blood) compares all 64 linear pixels in each control. Li
 
 The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
 
+The [whitewater control](whitewater_check.blood) holds foam coverage at one, moves the air cells by 7 mm along X and 3 mm back along Z, and repeats the first exposure. The report gives the minimum and maximum green response, the mean absolute change under drift and the largest green replay error. All channels must replay exactly.
+
 For `mineral_reflection`, the [camera control](solar_check.blood) places black stone under a uniform emitting ceiling. A dry patch should return black. Covering the surface with water should reflect the normal-incidence fraction for an index of 1.333. The middle sample uses 512 of 1,023 levels. The report records the maximum absolute channel error across all three exposures, with the same limit.
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
