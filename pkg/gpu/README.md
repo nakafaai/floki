@@ -108,7 +108,11 @@ Use [`report.check_metal_packets(request)?`](apple_packet_checks.blood) to check
 
 For incremental writes, save `encoder.slot_info(slot)?` before each call. Pass the written access unit alone to `receipt.check_packet(slot, before, force_key, unit)?`. For two slots use `floki_gpu.apple_probe.check_stream_pair(receipts, before, force_key, first_unit, second_unit)?` to check the shared surface as well as both clocks. Compare any unused destination suffix separately. Keep the movie consumer, independent decode and byte comparisons as separate checks.
 
-Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood --engine native` for [CPU packet controls](apple_packet_checks_tests.blood).
+For a Metal pair, set `request.record_sample_times = true` to retain one [Core Media timing record](apple_sample_timing.blood) in `stream.sample_times` per packet. The default retains no extra array entries. Budget for those records separately from the compressed output. Each incremental `StreamReceipt` includes its own `timing`. Save that field when serializing receipts. Earlier receipt files lack it.
+
+Each sample preserves value, timescale, flags and epoch for PTS, DTS and duration. The checks accept exact equivalent fractions and reject rounded times. An invalid sample DTS remains invalid in this record even when the packet uses DTS equal to PTS. Compare raw fields directly when identical representation matters.
+
+Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood pkg/gpu/apple_sample_timing_tests.blood --engine native` for [CPU packet controls](apple_packet_checks_tests.blood) and [timestamp tests](apple_sample_timing_tests.blood).
 
 ### Exercise the renderer and encoder slots
 
