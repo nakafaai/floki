@@ -64,9 +64,16 @@ The [query generator](vk_query_shader.blood) emits one Slang program for the [Vu
 
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
 
-## Compile a native v1 draw on Windows
+## Render a v1 scene on Windows
 
 Run `blood --frozen test pkg/gpu/dx_frame_shader_tests.blood --engine native` on Windows x64. The [offline compiler](dx_frame_compiler.blood) accepts only the pinned [HLSL](dx_frame_shader.blood) emitted in Blood. It loads the system compiler, builds `paint`, `outline` and `finishPaint` for `cs_5_1` with strict checks, level-three optimization and warnings as errors, then [reflects](dx_frame_reflection.blood) the group sizes, structured buffer strides and registers. The test compares two builds on that host. It opens no device.
+
+Open the opt-in [Blood renderer](dx_frame.blood) in a supervised process. Leave the existing driver in place for native v1 callers. The [device](dx_frame_device.blood) uses one explicit hardware adapter index, feature level 12.0 and a nonzero dedicated-memory limit. Supply the expected LUID when the adapter must match a prior observation.
+
+1. Provide `std.Unsafe`, `DxProbeWindows`, `DxComCalls`, `DxQueryCalls`, `DxEncodeCalls`, `DxComputeCalls`, `DxFrameCompiler` and `DxFrameCalls`. Call `compile_dx_frame()?` once. The result owns the reflected programs.
+2. Set `DxFrameOptions.device` to a `DxQueryRequest` with explicit hardware consent, index, buffer budget and a wait timeout from 1 to 60000 ms. Call `DxFrameRenderer.open(options, extent, shaders)?`. The [plan](dx_frame_memory.blood) reserves one upload for `max_instances` (default 32768) and three distinct targets of 32, 16 and 4 bytes per pixel. Each buffer is charged in 64 KiB units. The live DXGI limit also keeps 128 MiB free. Each image axis admits 1 through 8192.
+3. Prepare the [shared draw](frame_v1_geometry.blood) with `floki_gpu.frame_v1.RenderFrame.prepare(packet, instances, scene, surfaces, lights)?`. Use `.None` with empty sidecars, or `.Some(scene)` with one surface per instance and up to eight lights. An empty light slice uses the scene lamp. Call `renderer.submit(draw)?` to wait for the prior producer and queue the three [passes](dx_frame_commands.blood). Call `renderer.finish()?` for an explicit wait.
+4. Call `renderer.readback_rgba(mut dst)?` for the tight top-down RGBA8 prefix. The first read reserves reusable staging storage of four bytes per pixel. Inspect `renderer.adapter()` and `renderer.status()?` for identity, completed serials and memory. Always consume the renderer with `DxFrameRenderer.close(move renderer)`, including after failure. Record both operation and cleanup errors. On `retained_in_flight`, exit the process without retrying. The [fence](dx_frame_queue.blood) bounds event waits only.
 
 ## Inspect hardware support on Windows
 
