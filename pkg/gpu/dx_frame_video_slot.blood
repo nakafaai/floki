@@ -1,0 +1,125 @@
+namespace floki_gpu
+
+// The v1 entry is synchronous per slot. Each open owns one registered
+// texture, one output buffer and a new completion fence starting at zero.
+priv struct DxFrameVideoSlot {
+    refs: DxEncodeOwner = DxEncodeOwner {}
+    session: DxEncodeSession = DxEncodeSession {}
+    texture: DxEncodeObject = DxEncodeObject {}
+    done: DxEncodeObject = DxEncodeObject {}
+    codec: u32 = H264
+    fps: u32 = 0
+    engines: u32 = 0
+    needs_idr: bool = true
+    ended: bool = false
+    broken: bool = false
+}
+
+priv struct DxFrameVideo {
+    gpu: DxFrameVideoGpu
+    runtime: DxEncodeRuntime
+    slots: [DxFrameVideoSlot; 2] = [DxFrameVideoSlot {}, DxFrameVideoSlot {}]
+    retained: bool = false
+}
+
+priv fn dx_frame_video_request(memory: DxFrameVideoMemory, codec: u32, fps: u32) -> DxEncodeRequest {
+    let extents = [memory.views[0].planes.extent, memory.views[1].planes.extent]
+    DxEncodeRequest {
+        codecs: [codec; 2], extents, fps_num: fps, fps_den: 1, gop: 2 * fps, qp: 18, frames: 1,
+    }
+}
+
+// Engine count is optional in v1. A driver without this query returns
+// zero without preventing an otherwise supported codec from opening.
+priv fn dx_frame_video_engines(api: DxEncodeApi, session: u64, codec: u32)
+    -> u32 needs { std.Unsafe, DxEncodeCalls } {
+    if api.caps.is_null() { return 0 }
+    let id = dx_encode_codec(codec)
+    let query = DxEncodeCaps {}
+    let count: i32 = 0
+    let status = DxEncodeCalls.caps(api.caps.raw(), session, move id, mut query, mut count)
+    if status != 0 || count <= 0 { return 0 }
+    count.to_u32()
+}
+
+priv fn dx_frame_video_distinct_slot(gpu: DxFrameVideoGpu, refs: DxEncodeOwner, other: DxEncodeOwner)
+    fails { DxEncodeFault } {
+    for resource in refs.refs {
+        for object in gpu.refs.refs { if resource.address == object.address { fail .AliasedResource } }
+        for item in gpu.owner.refs { if resource.address == item.address { fail .AliasedResource } }
+        for peer in other.refs { if resource.address == peer.address { fail .AliasedResource } }
+    }
+}
+
+priv fn dx_frame_video_configure(video: DxFrameVideo, stream: u32, mut slot: DxFrameVideoSlot)
+    needs { std.Unsafe, DxNvCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    let i = stream.to_u64()
+    let api: view DxEncodeApi = video.runtime.api
+    let gpu: view DxFrameVideoGpu = video.gpu
+    let other: view DxFrameVideoSlot = video.slots[1 - i]
+    let layout: view DxFrameVideoLayout = gpu.memory.views[i]
+    let request = dx_frame_video_request(gpu.memory, slot.codec, slot.fps)
+    dx_encode_open_session(api, gpu.identity, stream, other.session.handle, mut slot.session)?
+    slot.engines = dx_frame_video_engines(api, slot.session.handle, slot.codec)
+    dx_encode_init(api, slot.session.handle, request, stream)?
+    slot.session.initialized = true
+    slot.texture = dx_encode_resource(mut slot.refs, gpu.device, layout.texture, 1, 0)?
+    let output = dx_encode_resource(mut slot.refs, gpu.device, layout.output, 3, DX_ENCODE_COPY_DEST)?
+    slot.done = dx_encode_fence(mut slot.refs, gpu.device)?
+    dx_frame_video_distinct_slot(gpu, slot.refs, other.refs)?
+    let buffers = DxEncodeBuffers { texture: slot.texture, output }
+    dx_encode_register_surface(api, mut slot.session, stream, 0, buffers, layout.planes.extent, layout.output.width)?
+}
+
+priv fn dx_frame_video_end(api: DxEncodeApi, stream: u32, mut slot: DxFrameVideoSlot, mut log: DxEncodeLog)
+    needs { DxEncodeCalls } {
+    if !slot.session.initialized || slot.ended || slot.session.blocked { return }
+    slot.ended = true
+    let pic = DxEncodePicture { flags: 8 }
+    let code = DxEncodeCalls.encode(api.encode.raw(), slot.session.handle, mut pic)
+    if !dx_encode_cleanup_status(mut log, .End, stream, slot.session.submitted, code) &&
+        slot.session.retired != slot.session.submitted { slot.session.blocked = true }
+}
+
+priv fn dx_frame_video_dispose(api: DxEncodeApi, stream: u32, mut slot: DxFrameVideoSlot, mut log: DxEncodeLog)
+    needs { DxComCalls, DxNvCalls, DxEncodeCalls } {
+    dx_frame_video_end(api, stream, mut slot, mut log)
+    dx_encode_unregister(api, mut slot.session, stream, mut log)
+    dx_encode_destroy(api, mut slot.session, stream, mut log)
+    dx_encode_release_safe(mut slot.refs, log)
+}
+
+priv fn dx_frame_video_open_slot(mut video: DxFrameVideo, stream: u32, codec: u32, fps: u32, mut log: DxEncodeLog)
+    needs { std.Unsafe, DxComCalls, DxFrameCalls, DxNvCalls, DxEncodeCalls } fails { DxFrameVideoFault } {
+    if video.retained || video.gpu.failed || video.gpu.owner.pending { fail .Failed }
+    if stream >= 2 { fail .InvalidSlot { slot: stream } }
+    if codec != H264 && codec != HEVC { fail .Encoder { error: .InvalidCodec { stream, codec } } }
+    if fps == 0 || fps > 240 { fail .Encoder { error: .InvalidRequest } }
+    let i = stream.to_u64()
+    if video.slots[i].session.handle != 0 { fail .Busy { slot: stream } }
+    let committed = dx_frame_video_charge(video.gpu.memory, i) catch { error => fail .Encoder { error } }
+    dx_frame_admit(video.gpu.context, video.gpu.memory.views[i].bytes) catch { error => fail .Device { error } }
+    let slot = DxFrameVideoSlot { codec, fps }
+    dx_frame_video_configure(video, stream, mut slot) catch {
+        error => {
+            dx_frame_video_dispose(video.runtime.api, stream, mut slot, mut log)
+            if log.retained { video.retained = true }
+            fail .Encoder { error }
+        },
+    }
+    video.gpu.memory.committed = committed
+    video.slots[i] = move slot
+}
+
+priv fn dx_frame_video_close_slot(mut video: DxFrameVideo, stream: u32, mut log: DxEncodeLog)
+    needs { DxComCalls, DxNvCalls, DxEncodeCalls } {
+    let i = stream.to_u64()
+    if video.slots[i].session.handle == 0 { return }
+    dx_frame_video_dispose(video.runtime.api, stream, mut video.slots[i], mut log)
+    if log.retained {
+        video.retained = true
+        return
+    }
+    video.slots[i] = DxFrameVideoSlot {}
+    video.gpu.memory.committed -= video.gpu.memory.views[i].bytes
+}
