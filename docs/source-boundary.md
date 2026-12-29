@@ -42,7 +42,7 @@ The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SH
 
 The two original Floki wordmarks for [dark](assets/floki-dark.svg) and [light](assets/floki-light.svg) backgrounds use vector paths and local gradients. They contain no fonts, embedded images, scripts or external resources. Check each theme at small sizes and review both the XML and the corresponding blob pin when editing the artwork.
 
-The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox with a Metal upload into the two image planes. Its [typed service](../pkg/gpu/apple_encode_abi.blood) declares 47 new framework symbols and five selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
+The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple_encode_abi.blood) declares 48 framework symbols and seven selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
 
 ## Native v1 entry points
 
