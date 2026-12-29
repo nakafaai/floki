@@ -2,6 +2,14 @@
 
 Cinder is a five-second study of a wood fire. A pocket of trapped gas forces apart a check in the near log. Gas flow peaks at 2.20 seconds, frame 66 at 30 frames per second. The split stays open as the pressure falls.
 
+## Set up the exposure
+
+Call [`floki_render.cinder_scene(seconds)`](../pkg/render/cinder.blood) with a finite time from 0 through 5. The result is a [`floki_gpu.FilmScene`](../pkg/gpu/film.blood) in metres with Y up. Use a 16:9 gate for the intended composition. At 30 Hz the take has 150 frames indexed from 0 through 149. Exactly 5 seconds is available as an endpoint sample.
+
+The lens starts on the end grain and moves left toward the near fissure. The focus plane reaches the vent before the crack and follows the plume during the recovery. The [firebox](../pkg/render/cinder_masonry.blood) has brick returns, a projecting lintel and an open flue. The cool directional key enters through the flue. [Forged andirons](../pkg/render/cinder_iron.blood) frame the [ash bed and clinker](../pkg/render/cinder_ash.blood). The room behind the camera closes the reflected environment.
+
+For a 180-degree shutter starting on each frame boundary, use times `(frame + (stratum + 0.5) / (2 * strata)) / 30` in floating point. Build the scene once for each shutter time and reuse it across strips. Keep the sequence seed fixed across frames and give the strata disjoint sample intervals. Average linear radiance and both raw moments with the same weights before [resolving the image](../pkg/render/film_resolve.blood). Keep exposure fixed and check the hottest core on the output transform. This library supplies no CLI command, recording or encoded movie.
+
 ## Follow a parcel
 
 The [source model](../pkg/physics/cinder.blood) reconstructs the last 192 parcel ages at 240 Hz. It includes a history before the first exposure, so the first frame sees a burning fire. Each sample starts from its absolute shutter time. The order of frame requests has no effect on a later frame.
@@ -17,6 +25,8 @@ The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg u
 
 The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith, uneven growth rings and recessed radial checks. The sawn ends share their outer samples with the axial surface. Individual [charcoal plates](../pkg/render/cinder_bark.blood) close around a raised top, four chipped walls and a buried underside. Their ends stagger along the grain. The pressure pulse separates the two sides of the main fissure and exposes its incandescent bed.
 
+[Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
+
 ## Film coefficients
 
 The [film grid](../pkg/gpu/film.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
@@ -26,8 +36,9 @@ The optional [Slang function](../pkg/gpu/cinder_medium.blood) evaluates finer st
 ## Check the model
 
 ```sh
-blood --frozen test pkg/physics/cinder_tests.blood pkg/gpu/cinder_medium_tests.blood --engine native
+blood --frozen test pkg/physics/cinder_tests.blood pkg/physics/cinder_spark_tests.blood --engine native
+blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/cinder_tests.blood --engine native
 blood --frozen test pkg/render/cinder_wood_tests.blood pkg/render/cinder_volume_tests.blood --engine native
 ```
 
-These are CPU checks. They cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, plate closure and movement of the split. They do not measure a GPU or establish picture quality.
+These are CPU checks. They cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, plate closure, spark flight, framing and a few geometric sight lines. They do not measure a GPU or establish picture quality.
