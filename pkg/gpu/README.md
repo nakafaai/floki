@@ -20,7 +20,9 @@ The [typed D3D11 buffer](desktop/works_upload.blood) holds five float4 rows per 
 
 The [ray index](desktop/groups.blood) reserves 24 groups of eight rows. It sorts row indices by depth and horizontal position while preserving draw order for equal centers. Each group holds the union of its oriented bounds with a small allowance for single precision. The pixel shader skips groups outside the light ray, reflection ray and contact range. A partial group reads only its occupied rows. The [index tests](desktop/groups_tests.blood) check capacity, rotation, duplicate positions and the allocation budget for a full packet.
 
-The pixel stage takes world-position derivatives before branching between solid surfaces and [water](desktop/coast.blood). The [material functions](desktop/materials.blood) resolve the projected footprint on both axes of each face. This lets steel treads, chips in the masonry and small highlights fade independently. The direct shadow pass also estimates ambient occlusion from nearby boxes projecting above the shaded face.
+The pixel stage takes world-position derivatives before branching between solid surfaces and [water](desktop/coast.blood). The [material functions](desktop/materials.blood) resolve the projected footprint on both axes of each face. This lets steel treads, chips in the masonry and small highlights fade independently. Nearby box, cylinder and sleeve profiles contribute contact shading. Empty bores remain open to rays.
+
+The [sky](desktop/atmosphere.blood) samples a drifting three-dimensional field on the viewing sphere. The [headlands](desktop/headlands.blood) share a bounded height search between eye and reflection rays. On water, shallow sightlines reduce the resolved wave relief and soften reflected detail. The same relief test clips the wet faces of the piers. The foam pass checks the height and distance of nearby solids, including moving paddles, before applying a crest and wash pattern.
 
 Each machined part carries linear colour, roughness, metalness and a stable variation seed. The mill deck maps grain, water stains and fastener marks to each board's local axes. Geometry defines the gaps between boards.
 
