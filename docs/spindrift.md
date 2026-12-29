@@ -49,6 +49,7 @@ At a liquid hit, interpolate the three coverage values in [0, 1]. Give that frac
 - The [surface material](../pkg/render/spindrift_mesh.blood) estimates short-wave roughness from changes in the surrounding normals. This widens the reflection cone in rapidly bending water while retaining the same interface normals for refraction and flux projection.
 - The [outflow](../pkg/render/spindrift_break.blood) splits at two rock contacts. The leading jet originates at the intersection of the incoming crest and a displaced rock face. [The lip](../pkg/render/spindrift_lip.blood) follows successive launches at 120 Hz. Thin edges retract faster under surface tension. Where adjacent flights pull apart faster than the feed and capillary recoil can sustain, the sheet tears. Separate strips can survive on both sides of a tear. Paired skins and exposed rims close the water volume. The [lip controls](../pkg/render/spindrift_lip_tests.blood) check directed edge pairs and projected triangle overlap during the break.
 - [Spray](../pkg/render/spindrift_spray.blood) separates over the capillary time of each narrowing filament. Individual satellites leave at different positions, angles and speeds. The secondary streams lose 12 percent of the available head in the frame moving with the leading jet. A linearized drag law gives smaller drops more horizontal wind drift. Gravity sets their vertical motion. The leading jet follows a ballistic arc. A Weber number based on slip and drop diameter controls gas capture. The microbubble fraction drains during flight. The leading jet and the smallest satellites remain clear. Larger impacts inject air where the descending drop meets the moving surface.
+- The [plunging jet](../pkg/render/spindrift_ripples.blood) excites four short gravity-capillary bands at the leading drop's first return. The envelope travels at the group speed while each wave travels at its phase speed. The local current shears the rings. Later drops land on this displaced interface. The [ripple controls](../pkg/render/spindrift_ripple_tests.blood) compare the radial energy estimate with the incoming kinetic energy and check how the changing normals focus sunlight.
 - The [shoreline](../pkg/render/spindrift_shore.blood) follows intersections between the displaced water surface and the exposed rocks. Local flow against and along each face supplies a narrow froth deposit on the water side. The estimate integrates recent transport with exponential drainage. A spatially varying porosity controls how much air each patch retains.
 - [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. The volume of the emerging spherical cap feeds [surface foam](../pkg/render/spindrift_foam.blood). The largest pockets retain a small submerged cavity. Opposing vortices stretch [material lines](../pkg/render/spindrift_lace.blood) through the wake. Each line distributes its projected area across the water vertices. Optical depths add where strands overlap.
 - [Return currents](../pkg/render/spindrift_boil.blood) begin when plunging pockets start to rise. The builder groups nearby impulses by their entry positions and follows their moving centres. Water spreading from below pushes emerged foam into rims. The [transport controls](../pkg/render/spindrift_boil_tests.blood) compare the same parcels with and without this motion, checking clear openings and the total projected area before overlap.
@@ -64,8 +65,8 @@ This is a reduced model. The long wave uses one transect. Spray, air pockets and
 | --- | --- |
 | 0.30 s | Follow sunlight through the clear surface to the sand. Check that the pigment stays fixed while the highlights move. |
 | 2.00 s | Look for a distinct leading drop above the folded lip. Check its motion on both sides of frame 60. |
-| 2.65 s | Inspect the surface lace and submerged bubbles. Watch for bright flashes when a new pocket plunges. |
-| 3.42 s | Follow surviving foam back toward the sill as the current reverses. |
+| 2.63 s | Watch the foam separate into small openings and denser rims. Check the submerged wakes for bright flashes. |
+| 3.43 s | Follow the surviving foam toward the sill. Look for ripples moving through the gaps and changing the light on the bed. |
 | 4.93 s | Check the exposed wet edges and the focus on the bed. |
 
 ## Reproduce the controls
@@ -75,7 +76,8 @@ Use Blood 0.0.25 from the repository root. Fetch the locked dependencies before 
 ```sh
 blood pkg fetch
 blood --frozen test pkg/physics/spindrift_tests.blood --engine native
-blood --frozen test pkg/render/spindrift_sun_tests.blood pkg/render/spindrift_air_tests.blood --engine native
+blood --frozen test pkg/render/spindrift_sun_tests.blood pkg/render/spindrift_ripple_tests.blood --engine native
+blood --frozen test pkg/render/spindrift_air_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_tests.blood pkg/render/spindrift_sight_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_coast_tests.blood pkg/render/spindrift_break_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_shore_tests.blood pkg/render/spindrift_boil_tests.blood --engine native
