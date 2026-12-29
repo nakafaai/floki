@@ -55,6 +55,10 @@ The [equipment templates](../pkg/render/tide_equipment.blood) place a brass whee
 
 The [hardware shader](../pkg/gpu/desktop/shader.blood) uses the displayed boxes for direct shadows and water reflections. The channel uses directional waves with gravity-dependent phase speeds and analytic slopes, following the [GPU Gems water model](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-1-effective-water-simulation-physical-models). The surface and contact foam are visual approximations. The playable crossing uses the game's original deck support and fall rules. The player supplies no audio.
 
+The [water shader](../pkg/gpu/desktop/coast.blood) filters each wave along its direction of travel. Small ripples fade as the viewing angle falls and the pixel covers more water. Foam follows wave height, slope and distance to the nearest solid. The gauge reads the four unfiltered displacement waves. Two finer ripples affect reflection normals alone.
+
+At 113 seconds the player looks along the lowered bridge. A pixel near the far landing can span several steel treads. The shader integrates the visible fraction of each groove over the projected pixel. For a closer look, compare the plate seams and angled edge markings in the foreground with the far end of the same span.
+
 The [surface shader](../pkg/gpu/desktop/materials.blood) evaluates masonry courses, timber, seams and fittings in each body's local coordinates. Its rounded edge normals affect highlights while the admitted boxes still define silhouettes, collisions and shadow rays. The lamp emits through the lantern housing only after the beacon is active. The [windowless inspection](../pkg/desktop/README.md#inspect-the-renderer-without-a-window) uses the same materials on a hardware texture. Its saved views support inspection of individual cuts. Presentation and motion still need a separate interactive run.
 
 ## Replay and restore
