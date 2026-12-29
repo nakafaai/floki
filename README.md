@@ -191,40 +191,40 @@ The [workspace](workspace.blood) orders 13 Blood packages as a strict DAG, backe
 ```mermaid
 flowchart TD
   subgraph libs["Library packages (zero host caps)"]
-    core["core: seeds, rational clocks, FFI"]
-    math["math: f64 cameras and transforms"]
-    gpu["gpu: shader IR, DXR, Vulkan, Metal"]
-    graph["graph: solids, stages, ECS world"]
-    physics["physics: 240 Hz fluid, fire, cloth, fracture"]
-    rig["rig: morphology, facial actions, visemes"]
-    audio["audio: 48 kHz mix, BS.1770-4"]
-    interop["interop: USDA, VDB, GLB, EXR, PNG, MOV"]
-    cinema["cinema: dual-gate edits and compositing"]
-    render["render: CPU transport, baking, scenes"]
-    verify["verify: framing, motion, provenance, ABBA"]
+    pkg_core["core: seeds, rational clocks, FFI"]
+    pkg_math["math: f64 cameras and transforms"]
+    pkg_gpu["gpu: shader IR, DXR, Vulkan, Metal"]
+    pkg_graph["graph: solids, stages, ECS world"]
+    pkg_physics["physics: 240 Hz fluid, fire, cloth, fracture"]
+    pkg_rig["rig: morphology, facial actions, visemes"]
+    pkg_audio["audio: 48 kHz mix, BS.1770-4"]
+    pkg_interop["interop: USDA, VDB, GLB, EXR, PNG, MOV"]
+    pkg_cinema["cinema: dual-gate edits and compositing"]
+    pkg_render["render: CPU transport, baking, scenes"]
+    pkg_verify["verify: framing, motion, provenance, ABBA"]
   end
 
   subgraph hosts["Host entry packages (Fs, Stdio, Env)"]
-    cli["cli: commands, MCP daemon, workspace audits"]
-    desktop["desktop: Windows D3D11 and WASAPI player"]
+    pkg_cli["cli: commands, MCP daemon, workspace audits"]
+    pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
   end
 
-  core --> math
-  core --> gpu
-  math --> graph
-  graph --> physics
-  graph --> rig
-  graph --> audio
-  graph --> interop
-  physics --> cinema
-  rig --> cinema
-  cinema --> render
-  gpu --> render
-  render --> verify
-  audio --> verify
-  interop --> verify
-  verify --> cli
-  cli --> desktop
+  pkg_core --> pkg_math
+  pkg_core --> pkg_gpu
+  pkg_math --> pkg_graph
+  pkg_graph --> pkg_physics
+  pkg_graph --> pkg_rig
+  pkg_graph --> pkg_audio
+  pkg_graph --> pkg_interop
+  pkg_physics --> pkg_cinema
+  pkg_rig --> pkg_cinema
+  pkg_cinema --> pkg_render
+  pkg_gpu --> pkg_render
+  pkg_render --> pkg_verify
+  pkg_audio --> pkg_verify
+  pkg_interop --> pkg_verify
+  pkg_verify --> pkg_cli
+  pkg_cli --> pkg_desktop
 ```
 
 Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every native adapter, shader, package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
