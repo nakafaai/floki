@@ -1,0 +1,38 @@
+# Sandboxed deterministic scripting, DSL compiler, capability-gated host ABI, and atomic hot-reload
+
+`floki_scripting` is a Layer 4 zero-capability (`caps: []`) 100% Pure Blood library package providing deterministic gameplay and mod scripting built on `floki_core`, `floki_math`, `floki_graph`, `floki_game`, and `floki_narrative`. It uses zero host capabilities, zero FFI, and zero `std.Unsafe`.
+
+## WASM-aligned deterministic stack VM and `.fmod` container
+
+[vm.blood](vm.blood) implements the deterministic execution core:
+
+- **Canonical IEEE-754 values (`ValType`, `Val`):** `i32`, `i64`, `f32`, and `f64` values where every floating-point operation, constant, memory load, and global store normalizes NaN bit patterns to canonical IEEE-754 quiet NaN (`0x7fc0_0000` for `f32`, `0x7ff8_0000_0000_0000` for `f64`) and enforces WASM signed-zero `min`/`max` semantics for bit-exact cross-architecture parity.
+- **Sandboxed paged linear memory (`LinearMemory`):** 64 KiB pages (`WASM_PAGE_BYTES = 65536`), bounded `initial_pages`/`max_pages` capped at `MAX_ABSOLUTE_MEMORY_PAGES`, explicit `grow(delta_pages)`, and overflow-safe bounds-checked little-endian loads and stores (`i8`, `u8`, `i16`, `u16`, `i32`, `i64`, `f32`, `f64`) returning `ScriptError.MemoryOutOfBounds` with zero host panics.
+- **Static bytecode verifier (`validate_module`):** worklist abstract-interpretation CFG verifier validating memory limits, duplicate import/global/export names, immutable global guards, data segment bounds, every immediate index, and exact operand-stack type balance across every branch merge and return path prior to execution.
+- **`.fmod` binary container (`encode_fmod`, `decode_fmod`):** `FMOD\x01` magic header, canonical little-endian section encoding, and a trailing 32-byte BLAKE3 integrity digest rejecting truncated, malformed, or 1-bit-tampered modules before running `validate_module`.
+- **Fuel-metered VM and GGPO snapshots (`ScriptVm`, `VmBudget`, `VmSnapshot`):** iterative call-frame engine enforcing `max_fuel`, `max_call_depth`, `max_value_stack`, and `max_memory_pages` with clean `OutOfFuel`, `CallStackOverflow`, and `ArithmeticTrap` exits, plus BLAKE3-pinned `snapshot`/`restore` over globals, linear memory, PRNG seed, and telemetry stats.
+
+## Gameplay script DSL compiler
+
+[compiler.blood](compiler.blood) implements a full lexer, depth-bounded recursive-descent parser, type checker, and bytecode emitter (`compile_source`, `compile_to_fmod`):
+
+- Declarations: `memory`, `global`, `const`, `import`, `fn`, and `export fn`.
+- Statements and expressions: typed or inferred `let` bindings, local and global reassignment (`=`, `+=`, `-=`, `*=`), `if`/`else if`/`else`, `while`, `break`, `continue`, `return`, unary `-`/`!`, binary arithmetic, bitwise, comparison, short-circuit `&&`/`||`, direct and host function calls, conversions (`to_i32`, `to_i64`, `to_f32`, `to_f64`), math intrinsics (`abs`, `sqrt`, `min`, `max`, `select`), and linear memory intrinsics (`mem_load_i32`, `mem_store_i32`, `mem_load_i64`, `mem_store_i64`, `mem_load_f32`, `mem_store_f32`, `mem_load_f64`, `mem_store_f64`, `mem_load_u8`, `mem_store_u8`, `mem_size`, `mem_grow`).
+- Produces validated `ScriptModule` values (verified by `validate_module`) with exact 1-based line and column `CompileError` diagnostics on malformed or ill-typed user mod source.
+
+## Capability-gated host sandbox and atomic hot-reload
+
+[host_abi.blood](host_abi.blood) bridges sandboxed scripts to engine world state with zero ambient authority:
+
+- **Capability bitmask (`ScriptHostCaps`):** explicit opt-in permissions (`CAP_NONE`, `CAP_READ_ENTITY`, `CAP_MOVE_ENTITY`, `CAP_EMIT_GAME_EVENT`, `CAP_NARRATIVE_READ`, `CAP_NARRATIVE_WRITE`, `CAP_SPAWN_DECAL_EVENT`, `CAP_RNG`) with zero filesystem, network, process, or raw pointer surface. Every host import checks its capability bit first and fails deterministically with `ScriptError.CapabilityDenied { cap }` without mutating world state.
+- **Transactional world integration (`ScriptWorldContext`, `ScriptHostBridge`):** reads `floki_graph.WorldEcs` entity positions and `floki_game.AreaTracker` trigger volumes, queues deferred transform/despawn updates into `floki_graph.WorldCommandBuffer`, emits typed `ScriptGameEvent` values (including decal spawn events), and reads/writes `floki_narrative.StoryDirector` variables under fuel and capability caps, with atomic rollback on trap via `call_export_transactional`.
+- **Atomic hot-reload (`ModContract`, `ModSlot`, `hot_reload_mod`):** validates replacement `.fmod` digests, bytecode, export/import ABI signatures, and capability policies on staged instances, migrates matching-name/matching-type globals and live linear memory, and rolls back atomically on any failure with zero corruption of live running mod state.
+
+## Verification
+
+Run the scripting verification suite after syncing the workspace with `blood --frozen check`:
+
+```sh
+blood --frozen --read-only-store lint pkg/scripting --json
+blood --frozen --read-only-store test --release --engine native pkg/scripting
+```

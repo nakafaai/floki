@@ -1,0 +1,408 @@
+/// Comprehensive tests for `host_abi.blood`: capability bitmask enforcement,
+/// unauthorized denial with zero world mutation, transactional `WorldEcs` +
+/// `AreaTracker` + `StoryDirector` end-to-end mod scripting, and atomic
+/// `.fmod` hot-reload with global/memory migration and failure rollback.
+namespace floki_scripting
+
+priv fn build_test_narrative() -> floki_narrative.StoryDirector fails { floki_core.FlokiError } {
+    let story_src = """
+    VAR has_key = true
+    VAR doors_opened = 0
+
+    === entry ===
+    Narrator: The sealed vault door hums softly.
+    -> END
+    """
+    let program = floki_narrative.compile_script(story_src)?
+    floki_narrative.StoryDirector.new(program)?
+}
+
+test "sandboxed mod on_interact reads WorldEcs and Area3D, checks narrative flag, moves door, emits event, and writes narrative" {
+    let mod_src = """
+    memory 1 2
+    global trigger_count: i64 = 0
+
+    import entity_pos_x(h: i64) -> i64
+    import entity_pos_y(h: i64) -> i64
+    import entity_pos_z(h: i64) -> i64
+    import entity_distance_m(a: i64, b: i64) -> f64
+    import entity_in_area(area: i64, ent: i64) -> i32
+    import narrative_get_flag(key: i64) -> i32
+    import narrative_get_int(key: i64) -> i64
+    import narrative_set_int(key: i64, val: i64) -> i32
+    import queue_move_entity_mm(h: i64, x: i64, y: i64, z: i64) -> i32
+    import emit_game_event(code: i64, ent: i64, val: f64) -> i32
+    import emit_door_command(ent: i64, frac: f64) -> i32
+    import spawn_decal_event(kind: i64, x: f64, y: f64, z: f64, r: f64) -> i32
+    import rng_unit_f64() -> f64
+
+    export fn on_interact(player_h: i64, door_h: i64, zone_h: i64) -> i32 {
+        let in_zone: i32 = entity_in_area(zone_h, player_h)
+        let dist: f64 = entity_distance_m(player_h, door_h)
+        let has_key: i32 = narrative_get_flag(1)
+        if in_zone != 0 && dist <= 3.0 && has_key != 0 {
+            let dx: i64 = entity_pos_x(door_h)
+            let dy: i64 = entity_pos_y(door_h)
+            let dz: i64 = entity_pos_z(door_h)
+            queue_move_entity_mm(door_h, dx, dy + 2200, dz)
+            emit_door_command(door_h, 1.0)
+            emit_game_event(101, door_h, dist)
+            let jitter: f64 = rng_unit_f64()
+            spawn_decal_event(7, 2.0, 0.0, 0.0, 0.35 + jitter * 0.1)
+            let opened: i64 = narrative_get_int(2) + 1
+            narrative_set_int(2, opened)
+            trigger_count += 1
+            mem_store_i64(0, opened)
+            return 1
+        }
+        return 0
+    }
+    """
+
+    let module = compile_source(mod_src)?
+    let vm = ScriptVm.new(module, VmBudget { max_fuel: 50_000 }, floki_core.Seed { state: 4242 })?
+
+    let world = ScriptWorldContext.new()
+    world.tick = 120
+    let player_sid = floki_core.StableId.named(.Entity, "vault", "player")?
+    let door_sid = floki_core.StableId.named(.Entity, "vault", "door_north")?
+    let _ = world.ecs.spawn(floki_graph.EntitySpec {
+        stable_id: player_sid,
+        transform: .Some(floki_graph.TransformMm.from_pos_mm(1_000, 0, 0)),
+    })?
+    let _ = world.ecs.spawn(floki_graph.EntitySpec {
+        stable_id: door_sid,
+        transform: .Some(floki_graph.TransformMm.from_pos_mm(2_500, 0, 0)),
+    })?
+    world.register_entity(1, player_sid)
+    world.register_entity(2, door_sid)
+    world.register_narrative_key(1, "has_key")
+    world.register_narrative_key(2, "doors_opened")
+
+    let trigger_area = floki_game.Area3D {
+        id: "vault_pad",
+        shape: .Box {
+            bounds: floki_math.Aabb {
+                min: floki_math.vec3(0.0, -1.0, -2.0),
+                max: floki_math.vec3(3.0, 3.0, 2.0),
+            },
+        },
+    }
+    world.register_area(10, trigger_area)?
+    let dir = build_test_narrative()?
+    world.attach_narrative(move dir)
+
+    let bridge = ScriptHostBridge.new(ScriptHostCaps.all(), move world)
+    let res = bridge.call_export_transactional(mut vm, "on_interact", [.I64(1), .I64(2), .I64(10)])?
+    assert res == [.I32(1)]
+    assert vm.global_by_name("trigger_count") == .Some(.I64(1))
+    assert vm.memory().load_i64_le(0)? == 1
+
+    // Commands were queued in WorldCommandBuffer (not yet applied to WorldEcs).
+    assert bridge.world.commands.len() == 1
+    let door_ent = bridge.world.ecs.entity_by_stable(door_sid)
+    assert door_ent.is_some()
+    if door_ent is .Some(e) {
+        assert bridge.world.ecs.world_transform(e) == .Some(floki_graph.TransformMm.from_pos_mm(2_500, 0, 0))
+    }
+
+    // Flush deterministic command buffer -> door moves +2200 mm vertically!
+    let flushed = bridge.world.flush_commands()?
+    assert flushed == 1
+    if door_ent is .Some(e) {
+        assert bridge.world.ecs.world_transform(e) == .Some(floki_graph.TransformMm.from_pos_mm(2_500, 2_200, 0))
+    }
+
+    // Events emitted and StoryDirector variable mutated deterministically!
+    assert bridge.world.emitted_events.len() == 3
+    assert bridge.world.emitted_events[0] == .DoorCommand { entity_handle: 2, open_fraction: 1.0, tick: 120 }
+    assert bridge.world.emitted_events[1] == .TriggerSignal { event_code: 101, entity_handle: 2, value: 1.5, tick: 120 }
+    assert bridge.world.narrative_var("doors_opened") == .Some(.Int(1))
+}
+
+test "capability denial rejects unauthorized host call with CapabilityDenied and zero world mutation" {
+    let mod_src = """
+    import entity_pos_x(h: i64) -> i64
+    import emit_game_event(code: i64, ent: i64, val: f64) -> i32
+    import queue_move_entity_mm(h: i64, x: i64, y: i64, z: i64) -> i32
+
+    export fn try_escape(h: i64) -> i32 {
+        let x: i64 = entity_pos_x(h)
+        emit_game_event(9, h, to_f64(x))
+        // Unauthorized: mod was NOT granted CAP_MOVE_ENTITY!
+        queue_move_entity_mm(h, x + 5000, 0, 0)
+        return 1
+    }
+    """
+
+    let module = compile_source(mod_src)?
+    let vm = ScriptVm.new(module, VmBudget {}, floki_core.Seed { state: 7 })?
+    let snap_before = vm.state_blake3_hex()
+
+    let world = ScriptWorldContext.new()
+    world.tick = 55
+    let sid = floki_core.StableId.named(.Entity, "sec", "guard")?
+    let _ = world.ecs.spawn(floki_graph.EntitySpec {
+        stable_id: sid,
+        transform: .Some(floki_graph.TransformMm.from_pos_mm(100, 0, 0)),
+    })?
+    world.register_entity(1, sid)
+
+    // Grant READ + EMIT only, explicitly withholding CAP_MOVE_ENTITY.
+    let caps = ScriptHostCaps.none().with(CAP_READ_ENTITY)?.with(CAP_EMIT_GAME_EVENT)?
+    let bridge = ScriptHostBridge.new(caps, move world)
+
+    let res = try bridge.call_export_transactional(mut vm, "try_escape", [.I64(1)])
+    if res is .Err(.CapabilityDenied { cap }) {
+        assert cap == CAP_MOVE_ENTITY
+    } else {
+        assert false
+    }
+
+    // Zero mutations leaked to commands, events, or VM state!
+    assert bridge.world.commands.is_empty()
+    assert bridge.world.emitted_events.is_empty()
+    assert vm.state_blake3_hex() == snap_before
+
+    // Forensic audit log recorded the denied attempt.
+    assert !bridge.world.audit_log.is_empty()
+    let last_audit = bridge.world.audit_log[bridge.world.audit_log.len() - 1].clone()
+    assert last_audit.import_name == "queue_move_entity_mm"
+    assert last_audit.required_cap == CAP_MOVE_ENTITY
+    assert !last_audit.granted
+
+    // Unknown/forbidden host imports (like filesystem or shell) are rejected statically & at runtime.
+    let forbidden_src = """
+    import fs_read_file(path_ptr: i32) -> i32
+    export fn steal() -> i32 {
+        return fs_read_file(0)
+    }
+    """
+    let forbidden_mod = compile_source(forbidden_src)?
+    assert (try validate_module_host_abi(forbidden_mod, ScriptHostCaps.all())) is .Err(.MissingHostHandler)
+}
+
+test "hot_reload_mod migrates matching globals and linear memory and rolls back atomically on failure" {
+    let v1_src = """
+    memory 1 4
+    global score: i64 = 0
+    global multiplier: f64 = 1.5
+    const VERSION: i32 = 1
+
+    export fn tick_mod(delta: i64) -> i64 {
+        score += delta
+        mem_store_i64(32, score)
+        return score
+    }
+
+    export fn version() -> i32 {
+        return VERSION
+    }
+    """
+
+    let v2_src = """
+    memory 1 4
+    global score: i64 = 0
+    global multiplier: f64 = 9.0
+    global bonus: i64 = 100
+    const VERSION: i32 = 2
+
+    export fn tick_mod(delta: i64) -> i64 {
+        score += delta * 2 + bonus
+        return score + mem_load_i64(32)
+    }
+
+    export fn version() -> i32 {
+        return VERSION
+    }
+    """
+
+    let contract = ModContract {
+        required_exports: [
+            ExportRequirement { name: "tick_mod", sig: FuncSig { params: [.I64], results: [.I64] } },
+            ExportRequirement { name: "version", sig: FuncSig { params: [], results: [.I32] } },
+        ],
+        allowed_caps: ScriptHostCaps.none().with(CAP_READ_ENTITY)?,
+        budget: VmBudget { max_fuel: 100_000, max_call_depth: 32, max_value_stack: 512, max_memory_pages: 4 },
+    }
+
+    let v1_fmod = compile_to_fmod(v1_src)?
+    let slot = ModSlot.load("gameplay_mod", contract, v1_fmod.view_of(), floki_core.Seed { state: 77 })?
+
+    // Advance live state in v1: score = 25, mem[32] = 25.
+    assert slot.vm.call_export("tick_mod", [.I64(10)])? == [.I64(10)]
+    assert slot.vm.call_export("tick_mod", [.I64(15)])? == [.I64(25)]
+    assert slot.vm.call_export("version", [])? == [.I32(1)]
+    let v1_state_hash = slot.vm.state_blake3_hex()
+    let v1_mod_hash = slot.module_blake3_hex.clone()
+
+    // 1. Tampered .fmod fails DigestMismatch and leaves live slot untouched.
+    let v2_fmod = compile_to_fmod(v2_src)?
+    let bad_checksum = v2_fmod.clone()
+    bad_checksum[8] = bad_checksum[8] ^ 0x04u8
+    assert (try hot_reload_mod(mut slot, bad_checksum.view_of())) is .Err(.DigestMismatch)
+    assert slot.reload_generation == 0
+    assert slot.module_blake3_hex == v1_mod_hash
+    assert slot.vm.state_blake3_hex() == v1_state_hash
+
+    // 2. ABI-incompatible export signature fails AbiIncompatible and leaves live slot untouched.
+    let bad_abi_src = """
+    export fn tick_mod(delta: f64) -> f64 { return delta }
+    export fn version() -> i32 { return 9 }
+    """
+    let bad_abi_fmod = compile_to_fmod(bad_abi_src)?
+    assert (try hot_reload_mod(mut slot, bad_abi_fmod.view_of())) is .Err(.AbiIncompatible)
+    assert slot.reload_generation == 0
+    assert slot.vm.state_blake3_hex() == v1_state_hash
+
+    // 3. Unauthorized capability import fails CapabilityDenied and leaves live slot untouched.
+    let bad_cap_src = """
+    import queue_move_entity_mm(h: i64, x: i64, y: i64, z: i64) -> i32
+    export fn tick_mod(delta: i64) -> i64 {
+        queue_move_entity_mm(1, delta, 0, 0)
+        return delta
+    }
+    export fn version() -> i32 { return 9 }
+    """
+    let bad_cap_fmod = compile_to_fmod(bad_cap_src)?
+    let cap_res = try hot_reload_mod(mut slot, bad_cap_fmod.view_of())
+    if cap_res is .Err(.CapabilityDenied { cap }) {
+        assert cap == CAP_MOVE_ENTITY
+    } else {
+        assert false
+    }
+    assert slot.reload_generation == 0
+    assert slot.vm.state_blake3_hex() == v1_state_hash
+
+    // 4. Valid v2 hot-reload succeeds: migrates score=25, multiplier=1.5, linear memory mem[32]=25,
+    // initializes new bonus=100, and updates const VERSION=2!
+    let report = hot_reload_mod(mut slot, v2_fmod.view_of())?
+    assert report.previous_blake3_hex == v1_mod_hash
+    assert report.new_blake3_hex == slot.module_blake3_hex
+    assert report.reload_generation == 1
+    assert report.globals_migrated == 2
+    assert report.globals_initialized == 2
+    assert report.memory_bytes_preserved == WASM_PAGE_BYTES
+
+    assert slot.vm.call_export("version", [])? == [.I32(2)]
+    assert slot.vm.global_by_name("score") == .Some(.I64(25))
+    assert slot.vm.global_by_name("multiplier") == .Some(.F64(1.5))
+    assert slot.vm.global_by_name("bonus") == .Some(.I64(100))
+    assert slot.vm.memory().load_i64_le(32)? == 25
+
+    // Execute new v2 logic on migrated state:
+    // score = 25 + 5*2 + 100 = 135; returns 135 + mem[32](25) = 160!
+    assert slot.vm.call_export("tick_mod", [.I64(5)])? == [.I64(160)]
+}
+
+test "transactional host call rolls back commands, events, narrative, and VM state on OutOfFuel" {
+    let mod_src = """
+    global dirty: i64 = 0
+    import queue_move_entity_mm(h: i64, x: i64, y: i64, z: i64) -> i32
+    import emit_game_event(code: i64, ent: i64, val: f64) -> i32
+    import narrative_set_int(key: i64, val: i64) -> i32
+
+    export fn mutate_then_hang(h: i64) -> i32 {
+        dirty = 999
+        mem_store_i64(0, 777)
+        queue_move_entity_mm(h, 9999, 0, 0)
+        emit_game_event(50, h, 1.0)
+        narrative_set_int(2, 42)
+        while true {
+            dirty += 1
+        }
+        return 1
+    }
+    """
+
+    let module = compile_source(mod_src)?
+    let vm = ScriptVm.new(module, VmBudget { max_fuel: 200 }, floki_core.Seed { state: 88 })?
+    let snap_before = vm.state_blake3_hex()
+
+    let world = ScriptWorldContext.new()
+    let sid = floki_core.StableId.named(.Entity, "tx", "box")?
+    let _ = world.ecs.spawn(floki_graph.EntitySpec {
+        stable_id: sid,
+        transform: .Some(floki_graph.TransformMm.from_pos_mm(0, 0, 0)),
+    })?
+    world.register_entity(1, sid)
+    world.register_narrative_key(2, "doors_opened")
+    let dir = build_test_narrative()?
+    world.attach_narrative(move dir)
+
+    let bridge = ScriptHostBridge.new(ScriptHostCaps.all(), move world)
+    assert (try bridge.call_export_transactional(mut vm, "mutate_then_hang", [.I64(1)])) is .Err(.OutOfFuel)
+
+    // Complete atomic rollback across commands, events, narrative, globals, and linear memory.
+    assert bridge.world.commands.is_empty()
+    assert bridge.world.emitted_events.is_empty()
+    assert bridge.world.narrative_var("doors_opened") == .Some(.Int(0))
+    assert vm.global_by_name("dirty") == .Some(.I64(0))
+    assert vm.memory().load_i64_le(0)? == 0
+    assert vm.state_blake3_hex() == snap_before
+}
+
+test "hot_reload_mod preserves grown multi-page memory, rejects shrunk max_pages, and reinitializes retyped globals" {
+    let v1_src = """
+    memory 1 4
+    global counter: i64 = 0
+    global mode: i32 = 7
+
+    export fn grow_and_write() -> i32 {
+        let prev: i32 = mem_grow(1)
+        counter = 55
+        mem_store_i64(65552, 123456789)
+        return prev
+    }
+    """
+
+    let shrunk_src = """
+    memory 1 1
+    global counter: i64 = 0
+    global mode: i32 = 7
+
+    export fn grow_and_write() -> i32 { return 0 }
+    """
+
+    let retyped_src = """
+    memory 1 4
+    global counter: i64 = 0
+    global mode: f64 = 3.25
+
+    export fn grow_and_write() -> i32 {
+        let x: i64 = mem_load_i64(65552)
+        if x == 123456789 { return 1 }
+        return 0
+    }
+    """
+
+    let contract = ModContract {
+        required_exports: [
+            ExportRequirement { name: "grow_and_write", sig: FuncSig { params: [], results: [.I32] } },
+        ],
+        allowed_caps: ScriptHostCaps.none(),
+        budget: VmBudget { max_fuel: 100_000, max_call_depth: 16, max_value_stack: 256, max_memory_pages: 4 },
+    }
+
+    let v1_fmod = compile_to_fmod(v1_src)?
+    let slot = ModSlot.load("mem_mod", contract, v1_fmod.view_of(), floki_core.Seed { state: 5 })?
+    assert slot.vm.call_export("grow_and_write", [])? == [.I32(1)]
+    assert slot.vm.memory().page_count() == 2
+
+    // Replacement shrinking max_pages below live 2 pages fails AbiIncompatible atomically.
+    let shrunk_fmod = compile_to_fmod(shrunk_src)?
+    assert (try hot_reload_mod(mut slot, shrunk_fmod.view_of())) is .Err(.AbiIncompatible)
+    assert slot.reload_generation == 0
+    assert slot.vm.memory().page_count() == 2
+
+    // Replacement with >= 2 max_pages preserves all 2 pages and reinitializes retyped global `mode`.
+    let retyped_fmod = compile_to_fmod(retyped_src)?
+    let report = hot_reload_mod(mut slot, retyped_fmod.view_of())?
+    assert report.reload_generation == 1
+    assert report.globals_migrated == 1
+    assert report.globals_initialized == 1
+    assert report.memory_bytes_preserved == 2 * WASM_PAGE_BYTES
+    assert slot.vm.global_by_name("counter") == .Some(.I64(55))
+    assert slot.vm.global_by_name("mode") == .Some(.F64(3.25))
+    assert slot.vm.call_export("grow_and_write", [])? == [.I32(1)]
+}
