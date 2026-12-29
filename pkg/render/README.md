@@ -36,7 +36,7 @@ Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a 
 
 [Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. [Run the controls](../../docs/spindrift.md#reproduce-the-controls) to check refraction, sight lines and the air-to-foam transition or measure host preparation.
 
-[Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal.
+[Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal. Its [contact surface](patina_impact.blood) redistributes water into a spreading sheet and raised fingers. [The mesh](patina_sheet.blood) preserves the volume of the main drop after subtracting the detached beads. The [bevelled pointer](patina_pointer.blood) rotates under the crystal.
 
 Use `patina_clock(seconds)` to sample another moving object in the same retimed shot. The contact is at 2.5 seconds on both clocks. [Patina's motion guide](patina_motion.blood) projects the falling crown and spreading rim through the lens. Multiply `patina_travel(open_s, close_s)` by the image height to estimate travel in pixels.
 

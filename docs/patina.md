@@ -21,12 +21,17 @@ The [bench](../pkg/render/patina_bench.blood), [shed and jetty](../pkg/render/pa
 
 Pass display seconds to `patina_scene`. The lens moves in real time. The action slows to one tenth speed for 240 ms on either side of contact, then returns smoothly to the original timeline. [patina_clock](../pkg/render/patina.blood) maps display time to simulation time for the rain, needle and material response. Both clocks agree at the first instant, the glass strike and the last instant.
 
-The main contact occurs at 2.5 seconds, frame 75 at 30 Hz and stereo pair 120,000 at 48 kHz. The [drop model](../pkg/render/patina_rain.blood) uses ballistic flight and a damped surface oscillation. The footprint follows the volume of a spherical cap. The retained drop loses the volume of nine satellites at separation. A small clearance separates the water and glass ray intersections.
+The main contact occurs at 2.5 seconds, frame 75 at 30 Hz and stereo pair 120,000 at 48 kHz. The [drop model](../pkg/render/patina_rain.blood) uses ballistic flight and a normal strike on the glass. The main drop has a radius of 1.66 mm. It reaches the crystal at 2.77 m/s. The [spreading model](../pkg/physics/drop_sheet.blood) grows the initial contact radius with the square root of elapsed time. The maximum uses the [quarter-power scaling of the Weber number](https://www.cambridge.org/core/journals/journal-of-fluid-mechanics/article/abs/maximal-deformation-of-an-impacting-drop/F098BFF4A3AA5C515B1A37E7A43CFE0B). The wetting, damping and rim coefficients are art controls. They have not been calibrated to a specific glass coating.
 
-[Tests](../pkg/render/patina_tests.blood) check volume at 81 instants, focus, event timing, angular decay and the presence of the crystal, ink, brass and water. Run them alongside the Rainlight regression to cover the [shared mesh builder](../pkg/render/film_mesh.blood).
+The [contact profile](../pkg/render/patina_impact.blood) redistributes water from the centre into a raised rim. At 6 ms after the strike, nine beads leave local high points around the rim. Their original velocities continue to drive their flight after the main sheet recedes. The [closed surface](../pkg/render/patina_sheet.blood) uses the volume of the actual triangles to correct height after spreading and separation. A small clearance separates the water and glass ray intersections.
+
+The [magnetized pointer](../pkg/render/patina_pointer.blood) has a pressed spine, two bevelled edges and a closed root on each side of the spindle. Both halves swing together. The polished edges remain exposed on the painted half.
+
+[Scene tests](../pkg/render/patina_tests.blood) check spherical caps at 81 instants, focus, event timing, angular decay and the presence of the crystal, ink, brass and water. [Contact tests](../pkg/render/patina_impact_tests.blood) integrate the volume of the emitted triangles. They also check winding, shared edges and the separation between glass and water. Run them alongside the Rainlight regression to cover the [shared mesh builder](../pkg/render/film_mesh.blood).
 
 ```sh
+blood --frozen test pkg/physics/drop_sheet_tests.blood pkg/render/patina_impact_tests.blood --engine native
 blood --frozen test pkg/render/patina_tests.blood pkg/render/rainlight_tests.blood --engine native
 ```
 
-Inspect the reflection across the curved rim and the droplet boundary during a focus pull. Compare a dry material with its wet counterpart. The cap model does not resolve fluid flow inside a bead or coalescence between separate drops. Physical appearance and sound synchronization require review of the rendered film.
+Inspect the reflection across the curved rim and the droplet boundary during a focus pull. Compare a dry material with its wet counterpart. The model does not resolve internal flow, contact friction or coalescence between separate drops. Physical appearance and sound synchronization require review of the rendered film.
