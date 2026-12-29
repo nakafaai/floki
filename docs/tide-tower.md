@@ -61,6 +61,8 @@ At 113 seconds the player looks along the lowered bridge. A pixel near the far l
 
 The [surface shader](../pkg/gpu/desktop/materials.blood) evaluates masonry courses, timber, seams and fittings in each body's local coordinates. Its rounded edge normals affect highlights while the admitted boxes still define silhouettes, collisions and shadow rays. The lamp emits through the lantern housing only after the beacon is active. The [windowless inspection](../pkg/desktop/README.md#inspect-the-renderer-without-a-window) uses the same materials on a hardware texture. Its saved views support inspection of individual cuts. Presentation and motion still need a separate interactive run.
 
+On the beacon's front plate, the [dial](../pkg/gpu/desktop/dial.blood) reads from -20 to +20 cm. Zero points straight up. Each short division represents 1 cm of displacement at the sample point. Once powered, the needle follows the water and the scale lights up. The shader models the curved glass and the sloped brass rim on the plate. The housing retains its original collision shape.
+
 ## Replay and restore
 
 Set `let events = floki_graph.tide_route()` and call `game.advance(180000000000, events.view_of())?` on a fresh game to exercise the [reference route](../pkg/graph/game_route.blood). It contains normal control events, including two recoveries and a return trip through the lock. Expect 10,800 logic ticks, 43,200 physics steps, two respawns and one completion. At the final cut the feet are at (3, 0, 80) metres.
