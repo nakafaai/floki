@@ -24,6 +24,19 @@ cd package
 
 Run the packaged `tide.exe` from its own directory. The [admission check](../cli/desktop.blood) verifies the package, checks that the current executable is its declared entry, reads all four cell bundles and rejects any Steam runtime before opening a window. An existing output or an output inside the package fails. A launch using the CPU-only [offline form](../../docs/steam.md#replay-the-route-and-recover-the-save) still reports zero presentations. The original CLI and CPU player have no desktop dispatcher.
 
+## Enable local sound
+
+Ordinary play is silent. To opt in to audible playback, prepare the [twelve CC0 cuts](../../docs/tide-recordings.md) outside the installation. On an authorized Windows computer, add `--enable-sound TAKES` at the end of the local command. Put a prior save before the switch.
+
+```text
+.\tide.exe --floki-local PIN ../audible --enable-sound ../takes
+.\tide.exe --floki-local PIN ../continued ../audible/progress.sav --enable-sound ../takes
+```
+
+Only local play accepts the switch. The player validates the complete recording pack before opening the default console render endpoint in [WASAPI shared mode](../gpu/README.md#play-recorded-desktop-audio). A missing or changed recording, unavailable endpoint or rejected audio format fails the opted-in session. The player never opens a microphone or changes the system volume.
+
+The [game loop](live.blood) advances the mix even when the window is minimized. Focus loss and pause fade to silence. A reload clears pending output and starts with the restored world as its cue baseline. If more than six blocks are due at once, the game catches up without replaying stale audio. The [CPU replay](../cli/README.md#export-recorded-sound) exports the same mix without opening a device. Check audible timing, underruns, focus changes, reload and endpoint loss on the intended hardware before release.
+
 ## Controls and saves
 
 Use the task prompt in the title bar to find the lock, rotor, winch, crossing and lantern. Movement follows the [game's world axes](../../docs/tide-tower.md#drive-the-world).

@@ -16,6 +16,35 @@ The CLI never launches packaged executables. See [Tide Tower packages and Steam 
 
 The desktop executable also accepts [an explicit hardware inspection](../desktop/README.md#inspect-the-renderer-without-a-window). This command reads back images from an offscreen texture and records zero presentations.
 
+### Export recorded sound
+
+Prepare [twelve verified recordings](../../docs/tide-recordings.md) in a directory called `takes` beside your checkout. The [audio-only entry](tide_sound_entry.blood) runs the full 180-second route without a window, game package or playback device. Choose a new output directory. In the example below, both the executable and the output stay outside the checkout.
+
+```text
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.tide_audio.main -o ../tide-audio
+../tide-audio ../takes ../tower-audio
+```
+
+On Windows use `../tide-audio.exe` for the build output and invocation. Blood hosts can call [tide_recordings](tide_sound.blood) directly. The loader caps each read at eight bytes per expected stereo pair and checks the cut's SHA-256. For example, `tide.digest.wind.f32` means the wind cut differs from the trusted recording. Check its source digest, sample range and decoder settings.
+
+Open `tower-audio/mix.wav` to review the 24-bit export. These points on the [reference route](../graph/game_route.blood) help check synchronization.
+
+| Time | What to listen for |
+| --- | --- |
+| 20 to 22 s | The shutter rises. The keeper's motor becomes clearer through the opening. |
+| 49 to 56 s | A short metal click marks the rotor pickup between timber footsteps. |
+| 89 to 102 s | The winch pays out, the bridge locks and the first steel contacts ring. |
+
+The [replay](tide_sound_replay.blood) checks the game state and tape against an independent single-batch simulation. It compares all float bits and cue counts across two input schedules before the final 10 ms fade. `mix.f32` contains 8,640,000 interleaved little-endian float32 L/R pairs at 48 kHz. `receipt.json` includes the hashes of both files and BS.1770-4 measurements for the float mix.
+
+To measure the decoded WAV independently without playing it, run this from the checkout.
+
+```text
+ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=peak=true:framelog=verbose" -f null -
+```
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
