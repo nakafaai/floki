@@ -1,0 +1,135 @@
+namespace floki_gpu
+
+priv fn dx_frame_video_active(video: DxFrameVideo, slot: u32, capacity: u64) fails { DxFrameVideoFailure } {
+    if video.retained || video.gpu.owner.pending {
+        fail DxFrameVideoFailure { cause: .Failed, retained_in_flight: true }
+    }
+    if video.gpu.failed { fail DxFrameVideoFailure { cause: .Failed } }
+    if slot >= 2 { fail DxFrameVideoFailure { cause: .InvalidSlot { slot } } }
+    if capacity == 0 { fail DxFrameVideoFailure { cause: .EmptyBuffer { slot } } }
+    let item: view DxFrameVideoSlot = video.slots[slot.to_u64()]
+    if !item.session.initialized { fail DxFrameVideoFailure { cause: .Closed { slot } } }
+    if item.session.blocked || item.session.submitted != item.session.retired {
+        fail DxFrameVideoFailure { cause: .Broken { slot }, retained_in_flight: true }
+    }
+    if item.broken || item.ended { fail DxFrameVideoFailure { cause: .Broken { slot } } }
+    if item.session.submitted == std.u32.MAX { fail DxFrameVideoFailure { cause: .Exhausted { slot } } }
+}
+
+priv fn dx_frame_video_available(video: DxFrameVideo, slot: u32, renderer: DxFrameRenderer)
+    needs { std.Unsafe, DxComCalls, DxEncodeCalls } fails { DxFrameVideoFailure } {
+    dx_frame_video_check(video.gpu, renderer.session, slot) catch {
+        cause => fail dx_frame_video_failure(move cause, DxEncodeLog {})
+    }
+    let item: view DxFrameVideoSlot = video.slots[slot.to_u64()]
+    let completed = dx_encode_completed(video.gpu.device, item.done) catch {
+        error => fail DxFrameVideoFailure { cause: .Encoder { error } }
+    }
+    let target = item.session.retired.to_u64()
+    if completed != target {
+        fail DxFrameVideoFailure { cause: .Encoder { error: .Fence { stream: slot, target, completed } } }
+    }
+}
+
+priv fn dx_frame_video_prepare(video: DxFrameVideo, mut renderer: DxFrameRenderer, index: u64, second: Option<u64>)
+    -> DxFrameConversion needs { std.Unsafe, DxQueryCalls } fails { DxFrameVideoFailure } {
+    renderer.finish() catch { error => fail dx_frame_video_failure(.Frame { error }, DxEncodeLog {}) }
+    let planes: view DxFramePlanes = video.gpu.memory.views[index].planes
+    dx_frame_video_source(renderer.session, planes, video.slots[index].texture.address, second) catch {
+        cause => fail dx_frame_video_failure(move cause, DxEncodeLog {})
+    }
+}
+
+priv fn dx_frame_video_convert(mut video: DxFrameVideo, views: [DxFrameConversion])
+    needs { std.Unsafe, DxQueryCalls, DxFrameCalls, DxComputeCalls, DxEncodeCalls } fails { DxFrameVideoFailure } {
+    let source = video.runtime.host.event
+    let event = DxQueryEvent {
+        handle: source.handle, milliseconds: source.timeout_ms, wait: source.wait,
+        last_error: source.last_error, close: video.runtime.close,
+    }
+    dx_frame_video_submit(mut video.gpu, views, event) catch {
+        error => {
+            video.retained = video.gpu.owner.pending
+            fail DxFrameVideoFailure { cause: .Device { error }, retained_in_flight: video.retained }
+        },
+    }
+}
+
+/// Encode the completed draw to one independently clocked slot. Only the
+/// validated access unit prefix is written. A short buffer forces a new IDR.
+pub fn DxFrameEncoder.encode_frame(mut encoder: DxFrameEncoder, mut renderer: DxFrameRenderer,
+    slot: u32, force_keyframe: bool, mut dst: [u8]) -> DxEncodedPacket
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxFrameCalls, DxComputeCalls, DxEncodeCalls }
+    fails { DxFrameVideoFailure } {
+    dx_frame_video_active(encoder.video, slot, dst.len)?
+    dx_frame_video_available(encoder.video, slot, renderer)?
+    let i = slot.to_u64()
+    let source = dx_frame_video_prepare(encoder.video, mut renderer, i, .None)?
+    dx_frame_video_convert(mut encoder.video, [move source]) catch {
+        failure => {
+            if failure.retained_in_flight { dx_frame_video_retain(mut renderer.session) }
+            fail move failure
+        },
+    }
+    let batch = dx_frame_video_packets(mut encoder.video, [slot == 0, slot == 1], force_keyframe, [dst.len; 2])
+    dx_frame_video_publish(batch, i, mut dst)
+    let packets = dx_frame_video_result(move batch)?
+    let .Some(packet) = packets[i] else { fail DxFrameVideoFailure { cause: .Failed } }
+    packet
+}
+
+priv fn dx_frame_video_pair(mut video: DxFrameVideo, key: bool, mut first: [u8], mut second: [u8])
+    -> [DxEncodedPacket; 2] needs { std.Unsafe, DxEncodeCalls } fails { DxFrameVideoFailure } {
+    let batch = dx_frame_video_packets(mut video, [true; 2], key, [first.len, second.len])
+    dx_frame_video_publish(batch, 0, mut first)
+    dx_frame_video_publish(batch, 1, mut second)
+    let packets = dx_frame_video_result(move batch)?
+    let .Some(left) = packets[0] else { fail DxFrameVideoFailure { cause: .Failed } }
+    let .Some(right) = packets[1] else { fail DxFrameVideoFailure { cause: .Failed } }
+    [left, right]
+}
+
+/// Convert one draw once and feed both slots. Each codec owns its own
+/// texture, output wrapper and completion fence.
+pub fn DxFrameEncoder.encode_pair(mut encoder: DxFrameEncoder, mut renderer: DxFrameRenderer, force_keyframe: bool,
+    mut first: [u8], mut second: [u8]) -> [DxEncodedPacket; 2]
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxFrameCalls, DxComputeCalls, DxEncodeCalls }
+    fails { DxFrameVideoFailure } {
+    dx_frame_video_active(encoder.video, 0, first.len)?
+    dx_frame_video_active(encoder.video, 1, second.len)?
+    for i in 0..2 { dx_frame_video_available(encoder.video, i.to_u32(), renderer)? }
+    let texture = encoder.video.slots[1].texture.address
+    let source = dx_frame_video_prepare(encoder.video, mut renderer, 0, .Some(texture))?
+    dx_frame_video_convert(mut encoder.video, [move source]) catch {
+        failure => {
+            if failure.retained_in_flight { dx_frame_video_retain(mut renderer.session) }
+            fail move failure
+        },
+    }
+    dx_frame_video_pair(mut encoder.video, force_keyframe, mut first, mut second)?
+}
+
+/// Convert two independent draws on the same D3D12 device. An uncertain
+/// conversion retains both renderers. An uncertain video fence retains
+/// only the encoder, since the conversion fence has already completed.
+pub fn DxFrameEncoder.encode_views(mut encoder: DxFrameEncoder, mut left: DxFrameRenderer, mut right: DxFrameRenderer,
+    force_keyframe: bool, mut first: [u8], mut second: [u8]) -> [DxEncodedPacket; 2]
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxFrameCalls, DxComputeCalls, DxEncodeCalls }
+    fails { DxFrameVideoFailure } {
+    dx_frame_video_active(encoder.video, 0, first.len)?
+    dx_frame_video_active(encoder.video, 1, second.len)?
+    dx_frame_video_available(encoder.video, 0, left)?
+    dx_frame_video_available(encoder.video, 1, right)?
+    let a = dx_frame_video_prepare(encoder.video, mut left, 0, .None)?
+    let b = dx_frame_video_prepare(encoder.video, mut right, 1, .None)?
+    dx_frame_video_convert(mut encoder.video, [move a, move b]) catch {
+        failure => {
+            if failure.retained_in_flight {
+                dx_frame_video_retain(mut left.session)
+                dx_frame_video_retain(mut right.session)
+            }
+            fail move failure
+        },
+    }
+    dx_frame_video_pair(mut encoder.video, force_keyframe, mut first, mut second)?
+}

@@ -1,0 +1,158 @@
+namespace floki_gpu
+
+@derive(Copy, Eq)
+priv enum DxFrameImage {
+    Empty,
+    Submitted { frame: u32 },
+    Ready { frame: u32, producer: u64 },
+    Failed,
+}
+
+@derive(Eq, Show)
+pub enum DxFrameFault {
+    Device { error: DxQueryFault },
+    WrongExtent,
+    InstanceLimit { count: u64, limit: u64 },
+    NoFrame,
+    ShortBuffer { available: u64, required: u64 },
+    Failed,
+}
+
+@derive(Eq, Show)
+pub struct DxFrameFailure {
+    pub cause: DxFrameFault
+    pub retained_in_flight: bool = false
+    pub unload_failures: u32 = 0
+    pub event_close_error: Option<u32> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DxFrameStatus {
+    pub frame: Option<u32>
+    pub producer: Option<u64>
+    pub completed: u64
+    pub committed_bytes: u64
+    pub staging_bytes: u64
+    pub usage_bytes: u64
+    pub budget_bytes: u64
+}
+
+/// One native D3D12 session. No public token, address or caller-provided
+/// executable is accepted. A failed operation with retained_in_flight set
+/// requires ending the isolated process after consuming the renderer.
+pub linear struct DxFrameRenderer {
+    priv session: DxFrameSession
+}
+
+priv fn dx_frame_failure(move failure: DxQueryFailure) -> DxFrameFailure {
+    DxFrameFailure {
+        cause: .Device { error: failure.cause }, retained_in_flight: failure.retained_in_flight,
+        unload_failures: failure.unload_failures, event_close_error: failure.event_close_error,
+    }
+}
+
+priv fn dx_frame_blocked(s: DxFrameSession) fails { DxFrameFailure } {
+    if s.image is .Failed { fail DxFrameFailure { cause: .Failed, retained_in_flight: s.owner.pending } }
+}
+
+priv fn dx_frame_fault(mut s: DxFrameSession, move error: DxQueryFault) -> DxFrameFailure {
+    s.image = .Failed
+    DxFrameFailure { cause: .Device { error }, retained_in_flight: s.owner.pending }
+}
+
+pub fn DxFrameRenderer.open(options: DxFrameOptions, extent: floki_core.Extent, shaders: DxFrameShaders)
+    -> DxFrameRenderer needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxFrameCalls, DxEncodeCalls }
+    fails { DxFrameFailure } {
+    let cleanup = DxQueryCleanup {}
+    let result = try dx_frame_open(options, extent, shaders, mut cleanup)
+    let session = dx_query_finish(move result, cleanup) catch { failure => fail dx_frame_failure(move failure) }
+    DxFrameRenderer { session: move session }
+}
+
+pub fn DxFrameRenderer.adapter(renderer: DxFrameRenderer) -> view DxFrameAdapter { renderer.session.context.identity }
+
+/// Report only proved completions. A pending draw has no producer fence
+/// receipt until finish, readback or a subsequent submission waits for it.
+pub fn DxFrameRenderer.status(renderer: DxFrameRenderer) -> DxFrameStatus
+    needs { std.Unsafe, DxFrameCalls } fails { DxFrameFailure } {
+    let s: view DxFrameSession = renderer.session
+    dx_frame_blocked(s)?
+    let sample = dx_frame_segment(s.context) catch { error => fail DxFrameFailure { cause: .Device { error } } }
+    let staging_bytes: u64 = if s.targets.readback.is_some() { s.plan.staging } else { 0 }
+    let frame: Option<u32> = match s.image {
+        .Ready { frame, .. } | .Submitted { frame } => .Some(frame),
+        .Empty | .Failed => .None,
+    }
+    let producer: Option<u64> = if s.image is .Ready { producer, .. } { .Some(producer) } else { .None }
+    DxFrameStatus {
+        frame, producer, completed: if s.owner.pending { s.queue.serial - 1 } else { s.queue.serial },
+        committed_bytes: s.plan.resident + staging_bytes, staging_bytes, usage_bytes: sample.usage,
+        budget_bytes: std.num.min(sample.budget, s.context.identity.dedicated_bytes),
+    }
+}
+
+priv fn dx_frame_accept(plan: DxFramePlan, frame: floki_gpu.frame_v1.RenderFrame) fails { DxFrameFailure } {
+    let packet = frame.packet()
+    if packet.width != plan.extent.width || packet.height != plan.extent.height {
+        fail DxFrameFailure { cause: .WrongExtent }
+    }
+    if frame.count() > plan.max_instances {
+        fail DxFrameFailure { cause: .InstanceLimit { count: frame.count(), limit: plan.max_instances } }
+    }
+}
+
+/// A rejected input leaves the last image intact. The preceding list must
+/// finish before its upload, allocator or targets can be reused.
+pub fn DxFrameRenderer.submit(mut renderer: DxFrameRenderer, frame: floki_gpu.frame_v1.RenderFrame)
+    needs { std.Unsafe, DxQueryCalls, DxComputeCalls, DxFrameCalls } fails { DxFrameFailure } {
+    dx_frame_blocked(renderer.session)?
+    dx_frame_accept(renderer.session.plan, frame)?
+    dx_frame_admit(renderer.session.context, 0) catch { error => fail DxFrameFailure { cause: .Device { error } } }
+    dx_frame_submit(mut renderer.session, frame) catch {
+        error => fail dx_frame_fault(mut renderer.session, move error)
+    }
+    renderer.session.image = .Submitted { frame: frame.packet().frame }
+}
+
+pub fn DxFrameRenderer.finish(mut renderer: DxFrameRenderer)
+    needs { std.Unsafe, DxQueryCalls } fails { DxFrameFailure } {
+    dx_frame_blocked(renderer.session)?
+    let .Submitted { frame } = renderer.session.image else { return }
+    let device = renderer.session.context.device
+    let event = renderer.session.host.event
+    dx_frame_wait(mut renderer.session.owner, device, renderer.session.queue, event) catch {
+        error => fail dx_frame_fault(mut renderer.session, move error)
+    }
+    renderer.session.image = .Ready { frame, producer: renderer.session.queue.serial }
+}
+
+/// Blit on demand and map only after the copy fence completes. The staging
+/// allocation is charged once and retained for subsequent readbacks.
+pub fn DxFrameRenderer.readback_rgba(mut renderer: DxFrameRenderer, mut dst: [u8])
+    needs { std.Unsafe, DxQueryCalls, DxFrameCalls } fails { DxFrameFailure } {
+    dx_frame_blocked(renderer.session)?
+    if renderer.session.image is .Empty { fail DxFrameFailure { cause: .NoFrame } }
+    let required = renderer.session.plan.rgba
+    if dst.len < required { fail DxFrameFailure { cause: .ShortBuffer { available: dst.len, required } } }
+    renderer.finish()?
+    dx_frame_readback(mut renderer.session, mut dst) catch {
+        error => {
+            if error is .Budget { .. } { fail DxFrameFailure { cause: .Device { error } } }
+            fail dx_frame_fault(mut renderer.session, move error)
+        },
+    }
+}
+
+pub fn DxFrameRenderer.close(move renderer: DxFrameRenderer)
+    needs { std.Unsafe, DxQueryCalls, DxProbeWindows, DxComCalls } fails { DxFrameFailure } {
+    let DxFrameRenderer { session } = move renderer
+    // A prior failure can leave an unsignalled submission or an event
+    // registration alive. Do not retry a wait against an older serial.
+    if session.image is .Failed && session.owner.pending {
+        dx_query_retire(move session.owner)
+        fail DxFrameFailure { cause: .Failed, retained_in_flight: true }
+    }
+    let cleanup = DxQueryCleanup {}
+    let result = try dx_frame_close(move session, mut cleanup)
+    dx_query_finish(move result, cleanup) catch { failure => fail dx_frame_failure(move failure) }
+}

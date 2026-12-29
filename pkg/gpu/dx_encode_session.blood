@@ -14,6 +14,7 @@ priv struct DxEncodeSession {
     handle: u64 = 0
     initialized: bool = false
     blocked: bool = false
+    single_surface: bool = false
     submitted: u32 = 0
     retired: u32 = 0
     flights: [DxEncodeFlight; 4] = [DxEncodeFlight {}; 4]
@@ -68,44 +69,61 @@ priv fn dx_encode_register(
     if handle == 0 { fail .Registration { stream, slot: slot.to_u32() } }
 }
 
+priv fn dx_encode_open_session(api: DxEncodeApi, identity: u64, stream: u32, other: u64,
+    mut session: DxEncodeSession) needs { DxNvCalls } fails { DxEncodeFault } {
+    let params = DxNvOpen { device: identity }
+    let handle: u64 = 0
+    let status = DxNvCalls.open(api.base.open.raw(), mut params, mut handle)
+    let duplicate = handle != 0 && other == handle
+    if !duplicate { session.handle = handle }
+    dx_nv_status(.OpenSession, status, stream) catch { error => fail .Probe { error } }
+    if duplicate { fail .Probe { error: .DuplicateSession } }
+    if handle == 0 { fail .Probe { error: .NullSession { stream } } }
+}
+
+priv fn dx_encode_register_surface(api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, slot: u64,
+    buffers: DxEncodeBuffers, e: floki_core.Extent, capacity: u64)
+    needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    let input = DxEncodeRegister {
+        width: e.width, height: e.height, resource: buffers.texture.address, format: 1, usage: 0,
+    }
+    dx_encode_register(api, mut session, stream, slot, false, mut input)?
+    let output = DxEncodeRegister {
+        width: capacity.to_u32(), height: 1, resource: buffers.output.address, format: 0x40000000, usage: 2,
+    }
+    dx_encode_register(api, mut session, stream, slot, true, mut output)?
+}
+
 priv fn dx_encode_open(
     api: DxEncodeApi, identity: u64, r: DxEncodeRequest, work: DxEncodeWork, mut sessions: [DxEncodeSession; 2],
 ) needs { std.Unsafe, DxNvCalls, DxEncodeCalls } fails { DxEncodeFault } {
     for i in 0..2 {
         let stream = i.to_u32()
-        let params = DxNvOpen { device: identity }
-        let handle: u64 = 0
-        let status = DxNvCalls.open(api.base.open.raw(), mut params, mut handle)
-        let duplicate = i == 1 && handle != 0 && sessions[0].handle == handle
-        if !duplicate { sessions[i].handle = handle }
-        dx_nv_status(.OpenSession, status, stream) catch { error => fail .Probe { error } }
-        if duplicate { fail .Probe { error: .DuplicateSession } }
-        if handle == 0 { fail .Probe { error: .NullSession { stream } } }
-        dx_encode_init(api, handle, r, stream)?
+        let other = sessions[1 - i].handle
+        dx_encode_open_session(api, identity, stream, other, mut sessions[i])?
+        dx_encode_init(api, sessions[i].handle, r, stream)?
         sessions[i].initialized = true
     }
     // Both configured sessions exist before the first registration.
     for i in 0..2 {
-        let e = r.extents[i]
         for slot in 0..DX_ENCODE_SLOTS {
-            let buffers = work.slots[slot].buffers[i]
-            let input = DxEncodeRegister {
-                width: e.width, height: e.height, resource: buffers.texture.address, format: 1, usage: 0,
-            }
-            dx_encode_register(api, mut sessions[i], i.to_u32(), slot, false, mut input)?
-            let output = DxEncodeRegister {
-                width: work.plans[i].output.width.to_u32(), height: 1, resource: buffers.output.address,
-                format: 0x40000000, usage: 2,
-            }
-            dx_encode_register(api, mut sessions[i], i.to_u32(), slot, true, mut output)?
+            dx_encode_register_surface(api, mut sessions[i], i.to_u32(), slot, work.slots[slot].buffers[i],
+                r.extents[i], work.plans[i].output.width)?
         }
     }
+}
+
+// A synchronous slot reuses its sole registration after retirement. The
+// multi-frame path keeps its four-entry ring and delayed-output behavior.
+priv fn dx_encode_surface(session: DxEncodeSession, frame: u32) -> u64 {
+    if session.single_surface { return 0 }
+    frame.to_u64() % DX_ENCODE_SLOTS
 }
 
 priv fn dx_encode_map(
     api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, frame: u32, output: bool,
 ) needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
-    let slot = frame.to_u64() % DX_ENCODE_SLOTS
+    let slot = dx_encode_surface(session, frame)
     let item = session.flights[slot]
     let registered = if output { item.output } else { item.input }
     let params = DxEncodeMap { registered }
@@ -126,7 +144,7 @@ priv fn dx_encode_map(
 priv fn dx_encode_unmap(
     api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, frame: u32, mut log: DxEncodeLog,
 ) needs { DxEncodeCalls } {
-    let slot = frame.to_u64() % DX_ENCODE_SLOTS
+    let slot = dx_encode_surface(session, frame)
     let item = session.flights[slot]
     if item.mapped_output != 0 {
         session.flights[slot].mapped_output = 0
@@ -163,6 +181,15 @@ priv fn dx_encode_unregister(
     }
 }
 
+priv fn dx_encode_destroy(api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, mut log: DxEncodeLog)
+    needs { DxNvCalls } {
+    if session.handle == 0 || session.blocked { return }
+    let handle = session.handle
+    session.handle = 0
+    let code = DxNvCalls.destroy(api.base.destroy.raw(), handle)
+    if !dx_encode_cleanup_status(mut log, .Destroy, stream, 0, code) { log.retained = true }
+}
+
 priv fn dx_encode_close(
     api: DxEncodeApi, mut sessions: [DxEncodeSession; 2], mut log: DxEncodeLog,
 ) needs { DxEncodeCalls, DxNvCalls } {
@@ -172,10 +199,6 @@ priv fn dx_encode_close(
     }
     for index in 0..2 {
         let i = 1 - index
-        let handle = sessions[i].handle
-        if handle == 0 || sessions[i].blocked { continue }
-        sessions[i].handle = 0
-        let code = DxNvCalls.destroy(api.base.destroy.raw(), handle)
-        if !dx_encode_cleanup_status(mut log, .Destroy, i.to_u32(), 0, code) { log.retained = true }
+        dx_encode_destroy(api, mut sessions[i], i.to_u32(), mut log)
     }
 }
