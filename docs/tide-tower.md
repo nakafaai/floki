@@ -74,7 +74,7 @@ The [east gauge](../pkg/render/tide_signal.blood) has a physical glass face, col
 
 The [water shader](../pkg/gpu/desktop/coast.blood) filters each wave along its direction of travel. Small ripples fade as the viewing angle falls and the pixel covers more water. Foam follows wave height, slope and distance to the nearest solid. The gauge reads the four unfiltered displacement waves. Two finer ripples affect reflection normals alone.
 
-The [rocky headlands](../pkg/gpu/desktop/headlands.blood) flank the far channel. A camera ray and its reflection query the same two height fields in world space. A bounded search approximates the first surface crossing, so narrow ridges can disappear at a grazing angle. The offshore terrain sits outside the playable area.
+The [rocky headlands](../pkg/gpu/desktop/headlands.blood) flank the far channel. The camera and its [mirror](../pkg/gpu/desktop/mirror.blood) query the same two height fields. Both the rock and the solid geometry in the reflection pass stop at mean water level. A bounded search approximates the first surface crossing, so narrow ridges can disappear at a grazing angle. The offshore terrain sits outside the playable area.
 
 At 113 seconds the player looks along the lowered bridge. A pixel near the far landing can span several steel treads. The shader integrates the visible fraction of each groove over the projected pixel. For a closer look, compare the plate seams and angled edge markings in the foreground with the far end of the same span.
 
