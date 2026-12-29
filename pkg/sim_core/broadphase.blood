@@ -1,0 +1,334 @@
+/// Deterministic Swept-CCD Broadphase combining a spatial hash grid (using the
+/// minimum-shared-cell uniqueness invariant for zero duplicate emissions) with
+/// X-axis Sort-and-Sweep for large or high-speed tunneling bodies.
+///
+/// Output `BroadphasePair` lists are canonically ordered (`min_id < max_id`,
+/// sorted ascending by `(min_id, max_id)`) so results are bit-for-bit identical
+/// regardless of input insertion order.
+namespace floki_sim_core
+
+/// Maximum spatial-hash cells a compact body may occupy before automatically
+/// routing to the exact Sort-and-Sweep lane (prevents grid explosion on terrain
+/// slabs or supersonic bullets).
+pub const BROADPHASE_MAX_CELLS_PER_BODY: u64 = 64
+
+/// Input body state for swept continuous collision detection broadphase.
+@derive(Copy, Eq)
+pub struct SweptBody {
+    pub rest_aabb: Aabb3
+    pub disp_x: f32
+    pub disp_y: f32
+    pub disp_z: f32
+    pub margin: f32
+}
+
+pub fn SweptBody.new(rest_aabb: Aabb3, disp_x: f32, disp_y: f32, disp_z: f32, margin: f32) -> SweptBody fails { Error } {
+    let _ = rest_aabb.swept(disp_x, disp_y, disp_z, margin)?
+    SweptBody { rest_aabb, disp_x, disp_y, disp_z, margin }
+}
+
+pub fn SweptBody.swept_aabb(body: SweptBody) -> Aabb3 fails { Error } {
+    body.rest_aabb.swept(body.disp_x, body.disp_y, body.disp_z, body.margin)?
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CellKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+@derive(Copy, Eq)
+priv struct CellBounds {
+    priv min_x: i64
+    priv min_y: i64
+    priv min_z: i64
+    priv max_x: i64
+    priv max_y: i64
+    priv max_z: i64
+}
+
+priv fn validate_unique_boxes(boxes: [Aabb3], budget: SolverBudget) -> () fails { Error } {
+    budget.validate()?
+    budget.check_bodies(boxes.len())?
+    let seen = Set.new<u32>()
+    for b in boxes {
+        b.validate()?
+        if !seen.insert(b.body_id) {
+            fail .DuplicateBodyId { body_id: b.body_id }
+        }
+    }
+}
+
+/// Expand all `SweptBody` records into their exact linear-trajectory swept AABBs.
+pub fn expand_swept_aabbs(bodies: [SweptBody], budget: SolverBudget) -> Vec<Aabb3> fails { Error } {
+    budget.validate()?
+    budget.check_bodies(bodies.len())?
+    let out = Vec.with_capacity<Aabb3>(bodies.len())
+    let seen = Set.new<u32>()
+    for body in bodies {
+        let swept = body.swept_aabb()?
+        if !seen.insert(swept.body_id) {
+            fail .DuplicateBodyId { body_id: swept.body_id }
+        }
+        out.push(swept)
+    }
+    out
+}
+
+priv fn choose_cell_size(boxes: [Aabb3], requested: f32) -> f64 fails { Error } {
+    if !std.f32.is_finite(requested) || requested < 0.0 {
+        fail .InvalidParam { field: "cell_size" }
+    }
+    if requested > 0.0 { return requested.to_f64() }
+    if boxes.is_empty() { return 1.0 }
+    let extents = Vec.with_capacity<f64>(boxes.len())
+    for b in boxes {
+        let ex = (b.max_x - b.min_x).to_f64()
+        let ey = (b.max_y - b.min_y).to_f64()
+        let ez = (b.max_z - b.min_z).to_f64()
+        let span = std.f64.max(ex, std.f64.max(ey, ez))
+        extents.push(span)
+    }
+    extents.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let median = extents[extents.len() / 2]
+    std.f64.max(median * 2.0, 0.25)
+}
+
+priv fn cell_coord(v: f32, inv_cell: f64) -> i64 {
+    std.f64.floor(v.to_f64() * inv_cell).to_i64()
+}
+
+priv fn compute_cell_bounds(b: Aabb3, inv_cell: f64) -> (CellBounds, u64) {
+    let min_x = cell_coord(b.min_x, inv_cell)
+    let min_y = cell_coord(b.min_y, inv_cell)
+    let min_z = cell_coord(b.min_z, inv_cell)
+    let max_x = cell_coord(b.max_x, inv_cell)
+    let max_y = cell_coord(b.max_y, inv_cell)
+    let max_z = cell_coord(b.max_z, inv_cell)
+    let dx = (max_x - min_x + 1).to_u64()
+    let dy = (max_y - min_y + 1).to_u64()
+    let dz = (max_z - min_z + 1).to_u64()
+    let bounds = CellBounds { min_x, min_y, min_z, max_x, max_y, max_z }
+    if dx > BROADPHASE_MAX_CELLS_PER_BODY || dy > BROADPHASE_MAX_CELLS_PER_BODY || dz > BROADPHASE_MAX_CELLS_PER_BODY {
+        return (bounds, BROADPHASE_MAX_CELLS_PER_BODY + 1)
+    }
+    let xy = dx * dy
+    if xy > BROADPHASE_MAX_CELLS_PER_BODY {
+        return (bounds, BROADPHASE_MAX_CELLS_PER_BODY + 1)
+    }
+    (bounds, xy * dz)
+}
+
+priv fn push_checked_pair(
+    mut pairs: Vec<BroadphasePair>,
+    a: Aabb3,
+    b: Aabb3,
+    budget: SolverBudget,
+) -> () fails { Error } {
+    budget.check_pairs(pairs.len() + 1)?
+    pairs.push(BroadphasePair.canonical(a.body_id, a.channel_mask, b.body_id, b.channel_mask)?)
+}
+
+/// Pure X-axis Sort-and-Sweep broadphase over pre-expanded `Aabb3` boxes.
+/// Enforces `budget.max_broadphase_pairs` and returns canonically sorted pairs.
+pub fn broadphase_sort_and_sweep(boxes: [Aabb3], budget: SolverBudget) -> Vec<BroadphasePair> fails { Error } {
+    validate_unique_boxes(boxes, budget)?
+    let n = boxes.len()
+    if n < 2 { return [] }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { ia, ib =>
+        let a = boxes[ia]
+        let b = boxes[ib]
+        if a.min_x < b.min_x { return .Less }
+        if a.min_x > b.min_x { return .Greater }
+        if a.body_id < b.body_id { .Less } else if a.body_id > b.body_id { .Greater } else { .Equal }
+    }
+    let pairs = Vec.new<BroadphasePair>()
+    for i in 0..n {
+        let a = boxes[order[i]]
+        for j in (i + 1)..n {
+            let b = boxes[order[j]]
+            if b.min_x > a.max_x { break }
+            if a.min_y <= b.max_y && a.max_y >= b.min_y && a.min_z <= b.max_z && a.max_z >= b.min_z {
+                push_checked_pair(mut pairs, a, b, budget)?
+            }
+        }
+    }
+    pairs.sort_by { p, q => p.cmp_order(q) }
+    pairs
+}
+
+/// Hybrid Spatial Hash + Sort-and-Sweep broadphase over pre-expanded `Aabb3` boxes.
+///
+/// Compact bodies (spanning <= 64 cells) are hashed into uniform cells and tested
+/// via the minimum-shared-cell uniqueness rule (emitting each overlapping pair
+/// exactly once with zero hash-set deduplication). Oversized or fast-swept bodies
+/// automatically route to an exact Sort-and-Sweep lane against both large and
+/// compact boxes, guaranteeing 100% recall with zero tunneling.
+/// Pass `cell_size == 0.0` to auto-select from the median body span.
+pub fn broadphase_spatial_hash(
+    boxes: [Aabb3],
+    cell_size: f32,
+    budget: SolverBudget,
+) -> Vec<BroadphasePair> fails { Error } {
+    validate_unique_boxes(boxes, budget)?
+    let n = boxes.len()
+    if n < 2 { return [] }
+
+    let h = choose_cell_size(boxes, cell_size)?
+    let inv_h = 1.0 / h
+
+    let compact_indices = Vec.new<u64>()
+    let compact_bounds = Vec.new<CellBounds>()
+    let large_indices = Vec.new<u64>()
+
+    // Sort indices by body_id first so cell bucket order is insertion-order independent.
+    let sorted_ids = Vec.with_capacity<u64>(n)
+    for i in 0..n { sorted_ids.push(i) }
+    sorted_ids.sort_by { ia, ib =>
+        if boxes[ia].body_id < boxes[ib].body_id { .Less }
+        else if boxes[ia].body_id > boxes[ib].body_id { .Greater }
+        else { .Equal }
+    }
+
+    let grid = Map.new<CellKey, Vec<u64>>()
+    let cell_keys = Vec.new<CellKey>()
+
+    for idx in sorted_ids {
+        let (bounds, count) = compute_cell_bounds(boxes[idx], inv_h)
+        if count > BROADPHASE_MAX_CELLS_PER_BODY {
+            large_indices.push(idx)
+            continue
+        }
+        let ci = compact_indices.len()
+        compact_indices.push(idx)
+        compact_bounds.push(bounds)
+
+        let x = bounds.min_x
+        while x <= bounds.max_x {
+            let y = bounds.min_y
+            while y <= bounds.max_y {
+                let z = bounds.min_z
+                while z <= bounds.max_z {
+                    let key = CellKey { x, y, z }
+                    if grid.get_view(key) is .None {
+                        cell_keys.push(key)
+                        let bucket = Vec.new<u64>()
+                        bucket.push(ci)
+                        grid.insert(key, move bucket)
+                    } else {
+                        let bucket = grid.remove(key) ?? []
+                        bucket.push(ci)
+                        grid.insert(key, move bucket)
+                    }
+                    z += 1
+                }
+                y += 1
+            }
+            x += 1
+        }
+    }
+
+    let pairs = Vec.new<BroadphasePair>()
+
+    // 1. Compact-vs-compact via spatial hash with exact minimum-shared-cell uniqueness.
+    for key in cell_keys {
+        let .Some(bucket) = grid.get_view(key) else { continue }
+        let blen = bucket.len()
+        for p in 0..blen {
+            let ca = bucket[p]
+            let ba = compact_bounds[ca]
+            let box_a = boxes[compact_indices[ca]]
+            for q in (p + 1)..blen {
+                let cb = bucket[q]
+                let bb = compact_bounds[cb]
+                let shared_x = std.num.max(ba.min_x, bb.min_x)
+                let shared_y = std.num.max(ba.min_y, bb.min_y)
+                let shared_z = std.num.max(ba.min_z, bb.min_z)
+                if key.x != shared_x || key.y != shared_y || key.z != shared_z { continue }
+                let box_b = boxes[compact_indices[cb]]
+                if box_a.overlaps(box_b) {
+                    push_checked_pair(mut pairs, box_a, box_b, budget)?
+                }
+            }
+        }
+    }
+
+    // 2. Large/fast-swept bodies via X-axis Sort-and-Sweep against large and compact sets.
+    if !large_indices.is_empty() {
+        let nl = large_indices.len()
+        large_indices.sort_by { ia, ib =>
+            let a = boxes[ia]
+            let b = boxes[ib]
+            if a.min_x < b.min_x { return .Less }
+            if a.min_x > b.min_x { return .Greater }
+            if a.body_id < b.body_id { .Less } else if a.body_id > b.body_id { .Greater } else { .Equal }
+        }
+        // 2a. Large-vs-large SAP.
+        for i in 0..nl {
+            let a = boxes[large_indices[i]]
+            for j in (i + 1)..nl {
+                let b = boxes[large_indices[j]]
+                if b.min_x > a.max_x { break }
+                if a.overlaps(b) {
+                    push_checked_pair(mut pairs, a, b, budget)?
+                }
+            }
+        }
+        // 2b. Large-vs-compact SAP (sort compact by min_x for early exit).
+        if !compact_indices.is_empty() {
+            let compact_x = compact_indices.clone()
+            compact_x.sort_by { ia, ib =>
+                let a = boxes[ia]
+                let b = boxes[ib]
+                if a.min_x < b.min_x { return .Less }
+                if a.min_x > b.min_x { return .Greater }
+                if a.body_id < b.body_id { .Less } else if a.body_id > b.body_id { .Greater } else { .Equal }
+            }
+            for li in large_indices {
+                let large_box = boxes[li]
+                for ci in compact_x {
+                    let cbox = boxes[ci]
+                    if cbox.min_x > large_box.max_x { break }
+                    if large_box.overlaps(cbox) {
+                        push_checked_pair(mut pairs, large_box, cbox, budget)?
+                    }
+                }
+            }
+        }
+    }
+
+    pairs.sort_by { p, q => p.cmp_order(q) }
+    pairs
+}
+
+/// End-to-end deterministic Swept-CCD broadphase: expands linear trajectories
+/// and executes the hybrid Spatial Hash + Sort-and-Sweep solver.
+pub fn broadphase_swept_ccd(
+    bodies: [SweptBody],
+    cell_size: f32,
+    budget: SolverBudget,
+) -> Vec<BroadphasePair> fails { Error } {
+    let swept = expand_swept_aabbs(bodies, budget)?
+    broadphase_spatial_hash(swept.view_of(), cell_size, budget)?
+}
+
+/// Reference O(N^2) brute-force oracle for cross-checking broadphase recall.
+pub fn broadphase_brute_force(boxes: [Aabb3], budget: SolverBudget) -> Vec<BroadphasePair> fails { Error } {
+    validate_unique_boxes(boxes, budget)?
+    let n = boxes.len()
+    let pairs = Vec.new<BroadphasePair>()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if boxes[i].overlaps(boxes[j]) {
+                push_checked_pair(mut pairs, boxes[i], boxes[j], budget)?
+            }
+        }
+    }
+    pairs.sort_by { p, q => p.cmp_order(q) }
+    pairs
+}

@@ -1,0 +1,226 @@
+/// Deterministic multi-GPU render farm sharding plan over `.ftake` simulation
+/// archives. Splits a contiguous tick range `[tick_start, tick_end]` into
+/// balanced disjoint slices with exact resume checkpoints, sorted required
+/// BLAKE3 chunk lists, and provable per-shard BLAKE3 manifest hashes.
+namespace floki_cache
+
+/// One disjoint contiguous slice assigned to a farm worker.
+@derive(Eq, std.Json)
+pub struct ShardSlice {
+    pub shard_index: u64
+    pub shard_count: u64
+    pub tick_start: u64
+    pub tick_end: u64
+    pub tick_count: u64
+    pub resume_checkpoint_tick: Option<u64>
+    pub required_chunk_count: u64
+    pub required_raw_bytes: u64
+    pub shard_manifest_hash: str
+}
+
+/// Complete deterministic multi-GPU farm sharding plan.
+@derive(Eq, std.Json)
+pub struct ShardPlan {
+    pub parent_manifest_hash: str
+    pub tick_start: u64
+    pub tick_end: u64
+    pub shard_count: u64
+    pub plan_hash: str
+    pub shards: Vec<ShardSlice>
+}
+
+pub fn ShardPlan.to_json(plan: ShardPlan) -> str {
+    std.json.encode(plan)
+}
+
+priv fn shard_hash(
+    parent_manifest: ChunkId,
+    shard_index: u64,
+    shard_count: u64,
+    tick_start: u64,
+    tick_end: u64,
+    resume_cp: Option<u64>,
+    required_chunks: [ChunkId],
+) -> ChunkId {
+    let buf = Vec.new<u8>()
+    buf.push_str("floki.ftake.shard.v1")
+    parent_manifest.push_bytes(mut buf)
+    buf.push_u64_le(shard_index)
+    buf.push_u64_le(shard_count)
+    buf.push_u64_le(tick_start)
+    buf.push_u64_le(tick_end)
+    match resume_cp {
+        .Some(t) => {
+            buf.push(1)
+            buf.push_u64_le(t)
+        },
+        .None => buf.push(0),
+    }
+    buf.push_u32_le(required_chunks.len().to_u32())
+    for cid in required_chunks {
+        cid.push_bytes(mut buf)
+    }
+    ChunkId.from_bytes(buf.view_of())
+}
+
+priv fn plan_aggregate_hash(parent_manifest: ChunkId, shards: [ShardSlice]) -> ChunkId {
+    let buf = Vec.new<u8>()
+    buf.push_str("floki.ftake.shard_plan.v1")
+    parent_manifest.push_bytes(mut buf)
+    buf.push_u64_le(shards.len())
+    for s in shards {
+        buf.push_str(s.shard_manifest_hash)
+    }
+    ChunkId.from_bytes(buf.view_of())
+}
+
+/// Partition inclusive range `[tick_start, tick_end]` across `shard_count`
+/// workers using only `parent_manifest_hash` (without opening chunk payloads).
+pub fn plan_shards_range(
+    parent_manifest_hash: ChunkId,
+    tick_start: u64,
+    tick_end: u64,
+    shard_count: u64,
+) -> ShardPlan fails { Error } {
+    if tick_start > tick_end { fail .InvalidParam { field: "shard.tick_range" } }
+    if shard_count == 0 { fail .InvalidParam { field: "shard.count" } }
+    let total = (tick_end - tick_start) + 1
+    if shard_count > total { fail .InvalidParam { field: "shard.count_exceeds_ticks" } }
+
+    let base = total / shard_count
+    let rem = total % shard_count
+    let shards = Vec.with_capacity<ShardSlice>(shard_count)
+    let cursor = tick_start
+
+    for idx in 0..shard_count {
+        let count = base + if idx < rem { 1 } else { 0 }
+        let s_start = cursor
+        let s_end = cursor + count - 1
+        cursor += count
+        let empty: [ChunkId; 0] = []
+        let sh = shard_hash(parent_manifest_hash, idx, shard_count, s_start, s_end, .None, empty)
+        shards.push(ShardSlice {
+            shard_index: idx,
+            shard_count,
+            tick_start: s_start,
+            tick_end: s_end,
+            tick_count: count,
+            resume_checkpoint_tick: .None,
+            required_chunk_count: 0,
+            required_raw_bytes: 0,
+            shard_manifest_hash: sh.to_hex(),
+        })
+    }
+
+    let ph = plan_aggregate_hash(parent_manifest_hash, shards.view_of())
+    ShardPlan {
+        parent_manifest_hash: parent_manifest_hash.to_hex(),
+        tick_start,
+        tick_end,
+        shard_count,
+        plan_hash: ph.to_hex(),
+        shards: move shards,
+    }
+}
+
+/// Partition an indexed `TakeArchive`'s inclusive tick range `[tick_start, tick_end]`
+/// into `shard_count` disjoint contiguous farm slices, attaching each slice's
+/// nearest resume checkpoint, exact deduplicated BLAKE3 chunk dependency set,
+/// and provable per-shard BLAKE3 manifest hash.
+pub fn plan_shards(
+    archive: TakeArchive,
+    tick_start: u64,
+    tick_end: u64,
+    shard_count: u64,
+) -> ShardPlan fails { Error } {
+    if tick_start > tick_end { fail .InvalidParam { field: "shard.tick_range" } }
+    if shard_count == 0 { fail .InvalidParam { field: "shard.count" } }
+    let total = (tick_end - tick_start) + 1
+    if shard_count > total { fail .InvalidParam { field: "shard.count_exceeds_ticks" } }
+
+    let parent_hash = archive.manifest_hash()
+    let base = total / shard_count
+    let rem = total % shard_count
+    let shards = Vec.with_capacity<ShardSlice>(shard_count)
+    let cursor = tick_start
+
+    for idx in 0..shard_count {
+        let count = base + if idx < rem { 1 } else { 0 }
+        let s_start = cursor
+        let s_end = cursor + count - 1
+        cursor += count
+
+        let resume_cp = archive.latest_checkpoint_at_or_before(s_start)
+        let resume_tick: Option<u64> = match resume_cp {
+            .Some(cp) => .Some(cp.tick),
+            .None => .None,
+        }
+
+        let seen = Set.new<ChunkId>()
+        let chunk_list = Vec.new<ChunkId>()
+        let raw_bytes: u64 = 0
+
+        if resume_cp is .Some(cp) {
+            if seen.insert(cp.chunk_id) {
+                chunk_list.push(cp.chunk_id)
+                if archive.store().record_view(cp.chunk_id) is .Some(rec) {
+                    raw_bytes += rec.raw_bytes.to_u64()
+                }
+            }
+        }
+
+        let t = s_start
+        while t <= s_end {
+            let .Some(rec) = archive.tick_record(t) else { fail .InvalidTick { tick: t } }
+            for cref in rec.channels {
+                if seen.insert(cref.chunk_id) {
+                    chunk_list.push(cref.chunk_id)
+                    raw_bytes += cref.raw_bytes
+                }
+                if cref.mode == .SparseDelta {
+                    if archive.tick_record(cref.base_tick) is .Some(base_rec) {
+                        for bref in base_rec.channels {
+                            if bref.channel == cref.channel && seen.insert(bref.chunk_id) {
+                                chunk_list.push(bref.chunk_id)
+                                raw_bytes += bref.raw_bytes
+                            }
+                        }
+                    }
+                }
+            }
+            if rec.checkpoint_chunk is .Some(cid) {
+                if seen.insert(cid) {
+                    chunk_list.push(cid)
+                    if archive.store().record_view(cid) is .Some(crec) {
+                        raw_bytes += crec.raw_bytes.to_u64()
+                    }
+                }
+            }
+            t += 1
+        }
+
+        chunk_list.sort()
+        let sh = shard_hash(parent_hash, idx, shard_count, s_start, s_end, resume_tick, chunk_list.view_of())
+        shards.push(ShardSlice {
+            shard_index: idx,
+            shard_count,
+            tick_start: s_start,
+            tick_end: s_end,
+            tick_count: count,
+            resume_checkpoint_tick: resume_tick,
+            required_chunk_count: chunk_list.len(),
+            required_raw_bytes: raw_bytes,
+            shard_manifest_hash: sh.to_hex(),
+        })
+    }
+
+    let ph = plan_aggregate_hash(parent_hash, shards.view_of())
+    ShardPlan {
+        parent_manifest_hash: parent_hash.to_hex(),
+        tick_start,
+        tick_end,
+        shard_count,
+        plan_hash: ph.to_hex(),
+        shards: move shards,
+    }
+}
