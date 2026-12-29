@@ -18,7 +18,7 @@
 
 - Declarations: `memory`, `global`, `const`, `import`, `fn`, and `export fn`.
 - Statements and expressions: typed or inferred `let` bindings, local and global reassignment (`=`, `+=`, `-=`, `*=`), `if`/`else if`/`else`, `while`, `break`, `continue`, `return`, unary `-`/`!`, binary arithmetic, bitwise, comparison, short-circuit `&&`/`||`, direct and host function calls, conversions (`to_i32`, `to_i64`, `to_f32`, `to_f64`), math intrinsics (`abs`, `sqrt`, `min`, `max`, `select`), and linear memory intrinsics (`mem_load_i32`, `mem_store_i32`, `mem_load_i64`, `mem_store_i64`, `mem_load_f32`, `mem_store_f32`, `mem_load_f64`, `mem_store_f64`, `mem_load_u8`, `mem_store_u8`, `mem_size`, `mem_grow`).
-- Produces validated `ScriptModule` values (verified by `validate_module`) with exact 1-based line and column `CompileError` diagnostics on malformed or ill-typed user mod source.
+- Produces validated `ScriptModule` values (verified by `validate_module`) with exact 1-based line and column `CompileError` diagnostics on malformed or ill-typed user mod source, adhering strictly to Blood `0.0.26` source conventions (`leading-dot`, `bare-match-variant`, `callable-type`).
 
 ## Capability-gated host sandbox and atomic hot-reload
 
