@@ -2,13 +2,38 @@
 
 Cinder is a five-second study of a wood fire. A pocket of trapped gas forces apart a check in the near log. Gas flow peaks at 2.20 seconds, frame 66 at 30 frames per second. The split stays open as the pressure falls.
 
-## Set up the exposure
+## Sample the crack at frame 66
 
 Call [`floki_render.cinder_scene(seconds)`](../pkg/render/cinder.blood) with a finite time from 0 through 5. The result is a [`floki_gpu.FilmScene`](../pkg/gpu/film.blood) in metres with Y up. Use a 16:9 gate for the intended composition. At 30 Hz the take has 150 frames indexed from 0 through 149. Exactly 5 seconds is available as an endpoint sample.
 
+Start with the [scene test](../pkg/render/cinder_tests.blood). From the repository root, run `blood --frozen test pkg/render/cinder_tests.blood --engine native`. It builds the scene without opening a device. In a Blood test that depends on `floki_core`, `floki_render` and `floki_gpu`, select one frame and size the first group of scanlines like this.
+
+```blood
+let frame = floki_core.FrameIndex { value: 66 }
+let mark = floki_core.time_at(frame, .Fps30)?
+let scene = floki_render.cinder_scene(mark.value.to_f64() / 1000000000.0)?
+let strip = floki_gpu.FilmStrip {
+    width: 1920, height: 1080, first_row: 0, rows: 64, samples: 32, seed: 701,
+}
+assert strip.pixel_count()? == 122880
+assert scene.medium.voxels.len() == 4153344
+```
+
+The scene owns its triangles and volume. A render host can pass both `scene` and `strip` to the [Windows film interface](../pkg/gpu/film_windows.blood) with its device request, validated reflection and shader module. Reuse the same scene for the remaining rows of this exposure. The final strip has 56 rows at this resolution.
+
+## Expose the take
+
 The lens starts on the end grain and moves left toward the near fissure. The focus plane reaches the vent before the crack and follows the plume during the recovery. The [firebox](../pkg/render/cinder_masonry.blood) has brick returns, a projecting lintel and an open flue. The cool directional key enters through the flue. [Forged andirons](../pkg/render/cinder_iron.blood) frame the [ash bed and clinker](../pkg/render/cinder_ash.blood). The room behind the camera closes the reflected environment.
 
-For a 180-degree shutter starting on each frame boundary, use times `(frame + (stratum + 0.5) / (2 * strata)) / 30` in floating point. Build the scene once for each shutter time and reuse it across strips. Keep the sequence seed fixed across frames and give the strata disjoint sample intervals. Average linear radiance and both raw moments with the same weights before [resolving the image](../pkg/render/film_resolve.blood). Keep exposure fixed and check the hottest core on the output transform. This library supplies no CLI command, recording or encoded movie.
+For a 180-degree shutter starting on each frame boundary, use times `(frame + (stratum + 0.5) / (2 * strata)) / 30` in floating point. Build the scene once for each shutter time. Keep the sequence seed fixed across frames and give the strata disjoint sample intervals. Average linear radiance and both raw moments with the same weights before [resolving the image](../pkg/render/film_resolve.blood). Keep exposure fixed and check the hottest core on the output transform.
+
+| Time in seconds | What to inspect |
+| --- | --- |
+| 0.30 | The end grain and chipped charcoal should hold still as the lens moves. |
+| 2.20 | The near lip should clear the ignition point. The pressure peak coincides with sample 105,600 at 48 kHz. |
+| 2.27 | Check that individual sparks tumble away from the split and cool without strobing. |
+| 3.60 | Check the cool edge of the smoke against the brickwork and look for a visible volume boundary. |
+| 4.93 | The crack should remain open as the glow falls away. |
 
 ## Follow a parcel
 
@@ -27,18 +52,28 @@ The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith, uneven
 
 [Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
 
+The clinker keeps the same exposed faces through the pulse. An analytic heat response integrates the charge released at the vent and applies a 280 ms cooling time. Heating falls off with distance. This lets the coals brighten after the crack while their dark crust stays in place.
+
 ## Film coefficients
 
 The [film grid](../pkg/gpu/film.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
 
 The optional [Slang function](../pkg/gpu/cinder_medium.blood) evaluates finer structure at each marching point. Call `cinderMedium(gas, worldMetres, seconds, cellMetres)` immediately after interpolating the grid. Supply the same time used for the scene. The function uses the film program's `textureNoise` and adds no resources. Its density corrections follow a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. A host that composes this function into the film program must compile and review the resulting source, reflection and executable together.
 
-## Check the model
+## Check the model and measure setup
 
 ```sh
 blood --frozen test pkg/physics/cinder_tests.blood pkg/physics/cinder_spark_tests.blood --engine native
-blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/cinder_tests.blood --engine native
+blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/cinder_tests.blood pkg/render/cinder_motion_tests.blood --engine native
 blood --frozen test pkg/render/cinder_wood_tests.blood pkg/render/cinder_volume_tests.blood --engine native
 ```
 
-These are CPU checks. They cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, plate closure, spark flight, framing and a few geometric sight lines. They do not measure a GPU or establish picture quality.
+These CPU checks cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, plate closure, spark flight, framing and geometric sight lines.
+
+To time setup, run the [scene benchmark](../pkg/render/cinder_bench.blood) after `blood --frozen check`.
+
+```sh
+blood --frozen --read-only-store bench pkg/render/cinder_bench.blood --samples 5
+```
+
+Each iteration constructs and releases one complete host scene at 2.20 seconds, including the medium. Report the commit, Blood version, CPU, machine load and sample distribution. Measure GPU upload, traversal, resolution and encoding separately before reporting end-to-end throughput. Review motion and colour on the decoded film.

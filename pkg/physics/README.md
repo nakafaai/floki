@@ -22,6 +22,8 @@ The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, he
 
 For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `CinderVent.sparks`. The two-stage pressure release sets the distribution of launch times. The flight model applies quadratic drag, gravity and heat loss through both faces. Run `blood --frozen test pkg/physics/cinder_spark_tests.blood --engine native` to check the cluster and the fractional final step.
 
+`cinder_afterglow(seconds)` integrates the fraction of the pressure pulse still heating nearby coals. The model uses a 280 ms cooling time. The [reference test](cinder_tests.blood) compares the closed form with a sum of individual heat deposits.
+
 ## Follow a breaking wave across a sill
 
 [Spindrift](spindrift.blood) solves one shoreward transect at 240 Hz. Build `floki_physics.spindrift.Breaker.solve()?` once and sample `at(z, seconds)` for the elevation above still water and the signed current in metres per second. Positive velocity points toward the rock wall. The strongest jet reaches its ballistic apex at 2 seconds. Run `blood --frozen test pkg/physics/spindrift_tests.blood` for the still lake, open boundary and return flow.
