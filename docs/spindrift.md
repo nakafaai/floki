@@ -13,9 +13,10 @@ let pool = floki_render.Spindrift.new()?
 let crest = pool.exposure(2.0)?
 assert crest.sun_gain.len() == 89088
 assert crest.scene.triangles[crest.sun_gain.len()].surface == .Liquid
+assert crest.foam_start == crest.sun_gain.len() && crest.foam.len() > 0
 ```
 
-For one exposure use `floki_render.spindrift_exposure(seconds)?`. The convenience function `floki_render.spindrift_scene(seconds)?` returns the [film scene](../pkg/gpu/film.blood) alone. It discards the separate sunlight multipliers.
+For one exposure use `floki_render.spindrift_exposure(seconds)?`. The convenience function `floki_render.spindrift_scene(seconds)?` returns the [film scene](../pkg/gpu/film.blood) alone. It discards the separate sunlight multipliers and foam coverage.
 
 ## Bind the daylight
 
@@ -27,12 +28,16 @@ The [light calculation](../pkg/render/spindrift_sun.blood) uses the normals on t
 
 The gain buffer omits visibility, Fresnel loss and absorption. The film consumer must bind it and transmit shadow rays through water for the complete effect. A renderer that treats every water crossing as opaque will shadow the pool floor. The geometry and gain buffer can be tested independently of that renderer.
 
+### Bind surface foam
+
+Entry `foam[i][j]` belongs to vertex `j` of triangle `foam_start + i`. An empty buffer means clear water. At a liquid hit, interpolate the three coverage values in [0, 1]. Give that fraction of the surface a rough scattering response to sun and sky. The remaining fraction transmits and reflects as water. Apply the same uncovered fraction to light passing through the interface. For fine pore detail, sample at `position.xz - foam_drift.xz` in metres. This displacement follows one tracer during the rush and return. Each resolved parcel has its own motion.
+
 ## Follow the water
 
 - The [shore-normal solver](../pkg/physics/spindrift.blood) advances the incoming pulse at 240 Hz in 20 mm columns. Hydrostatic reconstruction balances water at rest. The open sea exchanges mass and the landward wall reflects the wave. An oblique arrival delay and a winding ledge place this transect across the pool.
 - A [finite-depth spectrum](../pkg/physics/capillary.blood) rides the solved elevation and current. The [mesh](../pkg/render/spindrift_grid.blood) uses 8 mm cells near the action and continues past the camera and both banks.
 - [The breaking lip](../pkg/render/spindrift_lip.blood) samples successive launches across the sill. Local stretching thins the sheet until it opens. The two sides and exposed rims give transmission rays an exit. Detached [spray](../pkg/render/spindrift_spray.blood) follows ballistic trajectories under gravity.
-- [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. The volume of the emerging spherical cap determines how much air passes into [surface foam](../pkg/render/spindrift_foam.blood). The submerged cavity and surface cluster coexist during that transfer. Color and roughness travel with the cluster vertices. The unresolved population feeds the film volume with a normalized three-dimensional kernel.
+- [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. The volume of the emerging spherical cap feeds [surface foam](../pkg/render/spindrift_foam.blood). The largest pockets retain a small submerged cavity. Opposing vortices stretch [material lines](../pkg/render/spindrift_lace.blood) through the wake. Each line distributes its projected area across the water vertices. Optical depths add where strands overlap. Unresolved submerged air feeds the film volume with a normalized three-dimensional kernel.
 - The [rock meshes](../pkg/render/spindrift_coast.blood) extend around the camera. [Weathering](../pkg/render/spindrift_mineral.blood) combines curvature, mineral seams, grain, surface height and recent run-up. The high-water mark decays on a 3.2-second time scale. Small [calcite shells](../pkg/render/spindrift_calcite.blood) grow from the tidal band. Reflection and refraction rays see the same geometry as the lens.
 
 This is a reduced model. The long wave uses one transect. Spray, air pockets and the lip sample its motion without feeding momentum back into the bulk flow. The air volume uses a single-scattering approximation. The scene builder prepares the motion, geometry and flux on the host. The film backend owns ray traversal, shading, refraction and volume integration.
