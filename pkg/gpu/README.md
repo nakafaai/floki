@@ -62,6 +62,8 @@ The [query generator](vk_query_shader.blood) emits one Slang program for the [Vu
 
 ## Expose a linear film strip on Windows
 
+The optional [Cinder medium function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Insert `cinder_medium_slang()` after the noise definition and pass the interpolated gas, sample position in metres, shutter time in seconds and cell size in metres to `cinderMedium`. Any composed program requires its own compilation and admission review.
+
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
 
 ## Inspect hardware support on Windows
