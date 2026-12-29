@@ -10,6 +10,8 @@ For private image inspection, [the offscreen player](../desktop/README.md#inspec
 
 The [layout and input tests](desktop/input_tests.blood) and [padded row checks](desktop/readback_tests.blood) run without a graphics device. Tests that link the Windows loader run only on Windows, including refusals that return before loading a library.
 
+The [desktop constant buffer](desktop/abi.blood) holds 192 oriented instances and the 36 corners of a single bound mesh. The 64-byte instance carries the center, squared bounding radius, half extents, upper height, XYZW rotation and material. Use the same rotation for drawing and inverse ray transforms. Conservative bounds reject distant rays before testing individual box faces. The [packet tests](../render/tide_desktop_tests.blood) compare each corner, normal and bound with the scene.
+
 The [Tide Tower host](../desktop/README.md) uses a dedicated [Win64 session](desktop/session.blood). The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the [two fixed stages](desktop/shader.blood) and submits the [instanced scene](desktop/draw.blood) in one draw. The vertex and pixel stages share camera, beacon and oriented hull inputs. Shadows and water reflections consult the current scene. A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
 
 ## Compile a typed shader graph
