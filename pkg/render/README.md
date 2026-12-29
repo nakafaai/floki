@@ -10,6 +10,8 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
+[Cinder](../../docs/cinder.md) reconstructs the participating medium above two wood billets. The [vent locations](cinder_fuel.blood) follow the same growth lines as the fissures. The [volume builder](cinder_volume.blood) converts mass, temperature and power into cell-centred film coefficients.
+
 [Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
 
 [Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
