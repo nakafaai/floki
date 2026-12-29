@@ -36,6 +36,12 @@ floki rainlight render . close-pass 101 1920 32 --enable-hardware 0
 
 An incomplete directory is never a success. The image receipt records the RGBA SHA-256 after a PNG round trip, adapter identity, shader digests, exposure clocks, triangle and voxel counts, completed submissions and committed buffer peak. The peak covers Floki's explicit GPU buffer budget. Driver and host allocations are separate.
 
+At 1920 × 1080 and 128 samples per pixel the camera uses four shutter exposures. Each exposure now packs its scene once, builds both acceleration structures once and launches four disjoint tiles in a single submission. The tiles cover 273, 273, 273 and 261 scanlines. The three later tiles each update 16 bytes of camera metadata. The CPU still generates the scene per exposure and reads back the colour and moments for the complete frame. Keep that work in the timing interval.
+
+Each Rainlight submission has a 30-second fence wait. The host still needs a process deadline for the complete frame. This setting leaves the diagnostic ray query at its five-second default.
+
+Each exposure also reports `dispatches`, `uploaded_bytes`, `device_input_bytes` and `readback_bytes`. These count requested buffer ranges. They do not measure physical PCIe traffic. The [frame comparison](benchmark.md#rainlight-frame-comparison) binds the decoded image, lens, shutters, application interval and write interval to the run.
+
 A frame spans 1,600 stereo pairs at 48 kHz. The [edit clock](../pkg/cinema/rainlight.blood) slows the visible action near the splash. The shutter contracts from 144 to 72 degrees during the splash without changing the exposure midpoint. One, two or four temporal strata sample this clock. The [Foley pass](../pkg/audio/wet_wick.blood) uses the inverse clock to place impacts and the wick transient on a single 384,000-pair timeline. The receipt contains measurements of the floating point programme before the 24-bit WAV quantizer.
 
 ## Mix the recordings

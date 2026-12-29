@@ -10,9 +10,29 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
+Call [`cinder_scene(seconds)`](cinder.blood) for one [Cinder](../../docs/cinder.md) shutter sample from 0 through 5 seconds. The [vent locations](cinder_fuel.blood) follow the same growth lines as the fissures. The [volume builder](cinder_volume.blood) converts mass, temperature and power into cell-centred film coefficients.
+
+Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a checked snapshot to [measure Cinder scene construction](cinder_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
+
 [Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
 
 [Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
+
+[Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. [Run the controls](../../docs/spindrift.md#reproduce-the-controls) to check refraction, sight lines and the air-to-foam transition or measure host preparation.
+
+## Reuse a physical finish
+
+The [standard catalog](finish_catalog.blood) provides brass, enamel, oak, basalt and iron. Choose a surface response independently of the object receiving it. Grain, bevel and soil distances use metres. Each [layered face](../gpu/README.md#layered-finishes-on-the-film-camera) looks up one catalog entry. Its linear vertex colour tints the material. Use white to keep the catalog colour.
+
+```blood
+let library = floki_render.FinishCatalog.standard()
+let saved = std.json.encode(library)
+let revised = std.json.decode<floki_render.FinishCatalog>(saved)?
+revised.brass.grain_m = 0.0007
+revised.brass.retention = 0.35
+```
+
+[Round-trip tests](finish_catalog_tests.blood) check that an edit to brass leaves the other materials intact. The GPU host validates the physical ranges and mesh references before allocating device buffers. The supplied responses are adjustable starting points. Measure the actual surface for a calibrated match.
 
 ## Material calibration
 

@@ -205,6 +205,20 @@ The [CLI manifest](package.blood) declares an empty list of native symbols. Bloo
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
+## Check sunlight through a flat interface
+
+After [building and auditing the film shader](../../docs/rainlight.md), run the camera against a small grey receiver on an authorized DXR device. Pass the shader directory and the adapter index.
+
+```text
+floki sun-check . --enable-hardware 0
+```
+
+The [check](solar_check.blood) compares all 64 linear pixels in each control. Light travels through ten centimetres of tinted liquid at normal incidence. The expected red, green and blue ratios are 0.24, 0.48 and 0.96. A focused footprint triples the ratios. An opaque blocker above the water must still cast a shadow. Changing solar gain must leave illumination from the local source unchanged.
+
+The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
+
+The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
+
 ## Expose Rainlight on Windows
 
 Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` reads the [fifteen pinned recordings](../../docs/rainlight-credits.md) on the CPU and writes three stems, a stereo master and a receipt. `render` requires an explicit hardware request.
@@ -214,6 +228,16 @@ floki shader-plan film dxil
 floki shader-audit film dxil SHADER_DIR
 floki rainlight render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX
 floki rainlight sound RECORDINGS NEW_DIRECTORY
+```
+
+The render receipt includes the measured `sample` and PNG `write` span plus each exposure's `sampling` record. The application clock includes simulation, device work, readback, resolve and print. It excludes process startup and PNG storage.
+
+Use the [offline ABBA reader](abba.blood) with [independent Rainlight references and collected logs](../../docs/benchmark.md#rainlight-frame-comparison). The reader opens no device. An unreviewed trace prints a quarantined JSON report and exits 1. Keep the approved plan, trace pin, review and review file hash outside the run directory.
+
+```text
+floki abba plan APPROVAL.json IMAGES
+floki abba trace PLAN.json LEGS --plan-sha256 SHA256
+floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
 ```
 
 ## Encode a Windows test pair
@@ -338,6 +362,12 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ```
 
 Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls.
+
+## Build the Vulkan frame shader
+
+Use `floki shader-plan vk-frame spirv` for the self-contained ABI 1 source and the pinned argument order. Run `floki shader-audit vk-frame spirv DIRECTORY` on all three original files. The [Vulkan frame guide](../../docs/vulkan-frame.md#build-and-inspect-the-shader) gives the compiler identities and explains the two dispatches. Both commands are offline.
+
+Use `floki vk-frame inputs PROFILE FILE` to materialize the [calibration arguments](../../docs/vulkan-frame.md#reproduce-the-calibration-inputs). Use `floki vk-frame decode PROFILE FILE RAW_DIR OUT_DIR` to check previously captured RGBA8 offline. For a [device calibration](../../docs/vulkan-frame.md#run-a-device-calibration), `render` reserves a batch up front and `stream` measures growth on one renderer. Both require explicit hardware selection, a reserved Windows x64 adapter and a dedicated process.
 
 ## Keep guides aligned with code
 

@@ -50,6 +50,10 @@ Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
 
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. Use [render_frames](vk_frame.blood) for a bounded batch or [VkFrameRenderer](vk_frame_renderer.blood) for a stream of one extent. The [frame guide](../../docs/vulkan-frame.md) covers device ownership, [physical device identification](vk_frame_identity.blood), decoded centre layers and tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
@@ -60,7 +64,23 @@ Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with syntheti
 
 The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
 
+## Layered finishes on the film camera
+
+The [finish record](film_finish.blood) separates shared surface parameters from contact fractions at the vertices. Use a one-based `FilmTriangle.finish` into `FilmScene.finishes`. Zero selects the ordinary vertex material. A finish accepts diffuse and conductor triangles with zero `texture_scale`. Its grain size replaces that frequency. Assign adjacent faces by one-based index in `neighbours`, opposite each corner, only at bevels. Both faces must contain the same edge endpoints. Leave flat triangulation diagonals at zero.
+
+The [surface program](film_finish_program.blood) evaluates the same layers on direct and reflected paths. It estimates signed curvature from the normal field. At a shared crease it blends towards the adjoining normal within the requested radius. Four short visibility rays measure cavity occlusion. Dust favours sheltered surfaces, while the soil plane and gravity direct mud and water streaks. Liquid contact, scorch and artwork masks each have ten bits per vertex. A water film also covers the artwork.
+
+The shader changes surface normals, without moving the silhouette. Use actual geometry for larger edge profiles. The four-ray estimate can miss small occluders. Weathering uses world coordinates, so moving objects require care to avoid sliding grain. The contacts describe the current exposure. The caller retains their history.
+
+## Sunlight through water
+
+Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_solar.blood). The visibility ray keeps its direction and applies Fresnel loss at crossings. Each exit attenuates the preceding submerged segment using the liquid's linear transmittance per ten centimetres. A solid in the path blocks the light. The traversal also returns darkness if eight crossings do not resolve visibility. Use this model for separated bodies of water with outward normals.
+
+The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
+
 ## Expose a linear film strip on Windows
+
+The optional [Cinder medium function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Insert `cinder_medium_slang()` after the noise definition and pass the interpolated gas, sample position in metres, shutter time in seconds and cell size in metres to `cinderMedium`. Any composed program requires its own compilation and admission review.
 
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
 
@@ -131,6 +151,26 @@ For incremental video, call [`FrameEncoder.open(renderer, options)`](apple_strea
 2. Submit a draw, then call [`encoder.encode_frame(mut renderer, slot, force_key, mut dst)?`](apple_stream_write.blood) or `encoder.encode_pair(mut renderer, force_key, mut first, mut second)?`. Each receipt describes one Annex B access unit at the start of its destination. The slots keep separate clocks. A held image can supply another tick. Both sessions share one image for a pair.
 3. On failure neither destination changes. An attempted submission consumes a clock tick and its unique callback token. After an output limit error, provide more room for the next write, which forces a new keyframe. Exit the process if `retained_in_flight` is true. Use `encoder.close_slot(slot)?` to drain a slot before opening a fresh sequence at tick zero.
 
+### Check Metal packets on the CPU
+
+Use [`report.check_metal_packets(request)?`](apple_packet_checks.blood) to check a completed pair before handing its bytes to a consumer. This includes `matches_metal` for the device and session, then checks each tick, contiguous byte span, Annex B picture and IDR flag through the exact end of each stream. A decoder can still return all frames after losing a trailing byte. Retain the original packet lengths independently of the payload.
+
+For incremental writes, save `encoder.slot_info(slot)?` before each call. Pass the written access unit alone to `receipt.check_packet(slot, before, force_key, unit)?`. For two slots use `floki_gpu.apple_probe.check_stream_pair(receipts, before, force_key, first_unit, second_unit)?` to check the shared surface as well as both clocks. Compare any unused destination suffix separately. Keep the movie consumer, independent decode and byte comparisons as separate checks.
+
+For a Metal pair, set `request.record_sample_times = true` to retain one [Core Media timing record](apple_sample_timing.blood) in `stream.sample_times` per packet. The default retains no extra array entries. Budget for those records separately from the compressed output. Each incremental `StreamReceipt` includes its own `timing`. Save that field when serializing receipts. Earlier receipt files lack it.
+
+Each sample preserves value, timescale, flags and epoch for PTS, DTS and duration. The checks accept exact equivalent fractions and reject rounded times. An invalid sample DTS remains invalid in this record even when the packet uses DTS equal to PTS. Compare raw fields directly when identical representation matters.
+
+Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood pkg/gpu/apple_sample_timing_tests.blood --engine native` for [CPU packet controls](apple_packet_checks_tests.blood) and [timestamp tests](apple_sample_timing_tests.blood).
+
+### Exercise the renderer and encoder slots
+
 Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_stream_tests.blood --engine native` for the [two-clock hardware example](apple_stream_tests.blood) on an authorized Mac. The [failure tests](apple_stream_failure_tests.blood) use a CPU provider to check partial opens, inline callbacks and uncertain completion.
 
 Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood pkg/gpu/frame_v1_identity_tests.blood --engine native` for CPU checks of prepared bytes, validation errors and generated Metal source. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
+
+## Audit a camera exposure
+
+[FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
+
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
