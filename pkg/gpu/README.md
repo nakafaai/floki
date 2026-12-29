@@ -52,6 +52,12 @@ Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with syntheti
 
 The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
 
+## Sunlight through water
+
+Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_solar.blood). The visibility ray keeps its direction and applies Fresnel loss at crossings. Each exit attenuates the preceding submerged segment using the liquid's linear transmittance per ten centimetres. A solid in the path blocks the light. The traversal also returns darkness if eight crossings do not resolve visibility. Use this model for separated bodies of water with outward normals.
+
+The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
+
 ## Expose a linear film strip on Windows
 
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
