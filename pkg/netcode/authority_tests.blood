@@ -1,0 +1,242 @@
+namespace floki_netcode
+
+test "AuthoritativeServer and PredictiveClient converge with zero drift after knockback rewind and replay" {
+    let cfg = KinematicsConfig { tick_rate: .Fps60 }
+    let wall = floki_math.Aabb {
+        min: floki_math.vec3(5.0, 0.0, -4.0),
+        max: floki_math.vec3(6.0, 4.0, 4.0),
+    }
+    let obstacles: Vec<floki_math.Aabb> = [wall]
+    let spawn = PlayerKinematics { pos: floki_math.vec3(0.0, 0.0, 0.0) }
+
+    let srv = AuthoritativeServer.new(cfg, obstacles.clone())?
+    srv.add_player(1, spawn)?
+    let cli = PredictiveClient.new(1, cfg, spawn)?
+
+    // Client predicts 12 ticks of sprinting right (+X) and jumping on tick 3.
+    let inflight: Vec<PlayerMoveInput> = []
+    for t in 0u64..12u64 {
+        let cmd = cli.predict_input(
+            PlayerMoveInput { seq: 0, move_x: 1.0, move_z: 0.0, yaw_rad: 0.0, jump: t == 3, sprint: true },
+            obstacles.view_of(),
+        )?
+        inflight.push(cmd)
+    }
+    assert cli.pending_count() == 12
+
+    // Server processes ticks 1..6; on tick 4 server injects an unexpected knockback impulse (-4 m/s X, +3 m/s Y).
+    let ack_at_6 = AckedPlayerState { server_tick: 0, last_processed_input_seq: 0, state: spawn.clone() }
+    for i in 0u64..6u64 {
+        if i == 3 {
+            srv.apply_knockback(1, floki_math.vec3(-4.0, 3.0, 0.0))?
+        }
+        assert srv.submit_input(1, inflight[i])?
+        let acks = srv.step_tick()?
+        ack_at_6 = acks[0].1.clone()
+    }
+
+    // Client reconciles at seq 6 while inputs 7..12 remain unacknowledged in flight!
+    let rep = cli.reconcile(ack_at_6, obstacles.view_of())?
+    assert rep.corrected
+    assert rep.error_m > 0.05
+    assert rep.replayed_inputs == 6
+    assert cli.pending_count() == 6
+    assert cli.reconcile_count() == 1
+
+    // Now deliver remaining inputs 7..12 to server; server MUST arrive at bit-exact identical pose as reconciled client!
+    let final_ack = ack_at_6.clone()
+    for i in 6u64..12u64 {
+        assert srv.submit_input(1, inflight[i])?
+        let acks = srv.step_tick()?
+        final_ack = acks[0].1.clone()
+    }
+    let drift = cli.state().pos.sub(final_ack.state.pos).length()
+    let vel_drift = cli.state().vel.sub(final_ack.state.vel).length()
+    assert drift < 1.0e-12
+    assert vel_drift < 1.0e-12
+    assert cli.state().grounded == final_ack.state.grounded
+
+    // Reconciling final ack should see zero error and zero replay.
+    let rep2 = cli.reconcile(final_ack, obstacles.view_of())?
+    assert !rep2.corrected && rep2.error_m < 1.0e-12 && rep2.replayed_inputs == 0 && cli.pending_count() == 0
+
+    // Verify 240 Hz solid AABB wall clamping prevents penetration through the wall at x=5.0.
+    let cfg_240 = KinematicsConfig { tick_rate: .Hz240 }
+    let runner = PlayerKinematics { pos: floki_math.vec3(4.2, 0.0, 0.0) }
+    for seq in 1u32..=240u32 {
+        let inp = PlayerMoveInput { seq, move_x: 1.0, move_z: 0.0, yaw_rad: 0.0, jump: false, sprint: true }
+        runner = step_player_kinematics(runner, inp, cfg_240, obstacles.view_of())?
+        assert runner.pos.x + runner.half_extents.x <= wall.min.x + 1.0e-9
+    }
+    // Check floki_game bridge conversion.
+    let ctrl_in = inflight[0].to_controller_input()
+    assert ctrl_in.move_right == 1.0 && ctrl_in.sprint
+}
+
+test "Lag compensation hits a 10 m/s target rewound 120 ms while raw current tick misses and 2000 ms spoof is clamped" {
+    // 60 Hz server: 120 ms RTT = 7.2 ticks; target moves at 10 m/s along +X (1/6 m per tick).
+    // Simulate 150 ticks (2.5 seconds) so 2000 ms ago is 120 ticks back.
+    let hist = RewindHistory.new(160)?
+    let dt = 1.0 / 60.0
+    for tick in 1u64..=150u64 {
+        let t_sec = tick.to_f64() * dt
+        let x = 10.0 * t_sec
+        let yaw = 0.25 * t_sec
+        let rot = floki_math.axis_angle(floki_math.vec3(0.0, 1.0, 0.0), yaw)?
+        let pose = HitboxPose {
+            entity_id: 99,
+            center: floki_math.vec3(x, 1.0, 0.0),
+            half_extents: floki_math.vec3(0.3, 0.9, 0.3),
+            orientation: rot,
+        }
+        hist.record(HitboxSnapshot { tick, poses: [pose] })?
+    }
+
+    // At tick 150 (t = 2.50 s), target is at x = 25.0 m.
+    // 120 ms earlier (7.2 ticks earlier, client_render_tick = 142.8, t = 2.38 s), target was at x = 23.8 m!
+    let client_render_tick = 150.0 - 7.2
+    let target_x_120ms_ago = 10.0 * (client_render_tick * dt)
+    let shot_origin = floki_math.vec3(target_x_120ms_ago, 1.0, 10.0)
+    let shot_dir = floki_math.vec3(0.0, 0.0, -1.0)
+
+    // 1. Raw current-tick (0 rewind) raycast MISSES because target moved 1.2 m away to x = 25.0 (half_extent = 0.3).
+    let raw_hit = evaluate_hit_rewound(hist, shot_origin, shot_dir, 50.0, 150.0, 0.0, .None)?
+    assert raw_hit.is_none()
+
+    // 2. Lag-compensated raycast with max_rewind_ticks = 15 (250 ms) HITS cleanly at 7.2 ticks rewind!
+    let rewound_hit = evaluate_hit_rewound(hist, shot_origin, shot_dir, 50.0, client_render_tick, 15.0, .None)?
+    let .Some(hit) = rewound_hit else { fail floki_core.FlokiError.OutOfRange }
+    assert hit.entity_id == 99
+    assert !hit.clamped_by_anticheat
+    assert std.f64.abs(hit.applied_rewind_ticks - 7.2) < 1.0e-9
+    assert std.f64.abs(hit.hit_point.x - target_x_120ms_ago) < 0.05
+    assert hit.distance > 9.5 && hit.distance < 10.5
+
+    // 3. Forged 2000 ms spoofed rewind (120 ticks ago, x = 5.0 m) is clamped to 15 ticks (x = 22.5 m) -> MISSES!
+    let spoofed_tick = 150.0 - 120.0
+    let target_x_2000ms_ago = 10.0 * (spoofed_tick * dt)
+    let spoof_origin = floki_math.vec3(target_x_2000ms_ago, 1.0, 10.0)
+    let spoof_hit = evaluate_hit_rewound(hist, spoof_origin, shot_dir, 50.0, spoofed_tick, 15.0, .None)?
+    assert spoof_hit.is_none()
+
+    // If the spoofer instead aims at the clamped tick (135.0 -> x = 22.5 m) while sending spoofed_tick 30.0,
+    // anti-cheat marks clamped_by_anticheat == true and applied_rewind_ticks == 15.0.
+    let clamped_x = 10.0 * (135.0 * dt)
+    let clamped_hit = evaluate_hit_rewound(
+        hist, floki_math.vec3(clamped_x, 1.0, 10.0), shot_dir, 50.0, spoofed_tick, 15.0, .None,
+    )?
+    let .Some(ch) = clamped_hit else { fail floki_core.FlokiError.OutOfRange }
+    assert ch.clamped_by_anticheat && std.f64.abs(ch.applied_rewind_ticks - 15.0) < 1.0e-9
+
+    // 4. Forged future tick (> latest) is rejected with error.
+    assert (try evaluate_hit_rewound(hist, shot_origin, shot_dir, 50.0, 155.0, 15.0, .None)).is_err()
+}
+
+test "InterestManager enforces CellCoord tiers, strict byte budgets, and zero starvation" {
+    let cfg = InterestConfig {
+        cell_size_mm: 64_000,
+        full_rate_cells: 1,
+        half_rate_cells: 3,
+        quarter_rate_cells: 6,
+        full_weight: 4.0,
+        half_weight: 2.0,
+        quarter_weight: 1.0,
+        max_bytes_per_tick: 108, // fits exactly 3 entities per tick (3 * 36 = 108)
+        estimated_entity_bytes: 36,
+    }
+    let mgr = InterestManager.new(cfg)?
+    let viewer = floki_graph.point_mm(0, 0, 0)
+
+    // 3 FullRate (cell 0..1), 2 HalfRate (cell 2..3), 2 QuarterRate (cell 5..6), 2 Culled (cell 10).
+    let entities: Vec<EntityNetState> = [
+        EntityNetState { entity_id: 1, pos_mm: floki_graph.point_mm(10_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 2, pos_mm: floki_graph.point_mm(20_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 3, pos_mm: floki_graph.point_mm(65_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 4, pos_mm: floki_graph.point_mm(140_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 5, pos_mm: floki_graph.point_mm(200_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 6, pos_mm: floki_graph.point_mm(330_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 7, pos_mm: floki_graph.point_mm(390_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 8, pos_mm: floki_graph.point_mm(700_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+        EntityNetState { entity_id: 9, pos_mm: floki_graph.point_mm(-900_000, 0, 0), vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY, health: 100, state_flags: 0, custom_bits: 0 },
+    ]
+
+    let seen_counts = Map.new<u64, u64>()
+    for tick in 0u64..40u64 {
+        let sel = mgr.select_for_client(1, viewer, entities.view_of())?
+        assert sel.estimated_bytes <= cfg.max_bytes_per_tick
+        assert sel.selected_ids.len() == 3
+        assert sel.full_rate_count == 3 && sel.half_rate_count == 2
+        assert sel.quarter_rate_count == 2 && sel.culled_count == 2
+        if tick == 0 {
+            // On tick 0, closest FullRate entities must win immediately.
+            assert sel.selected_ids.contains(1) && sel.selected_ids.contains(2) && sel.selected_ids.contains(3)
+        }
+        for eid in sel.selected_ids {
+            assert eid != 8 && eid != 9
+            let prev = seen_counts.lookup(eid) ?? 0
+            seen_counts.insert(eid, prev + 1)
+        }
+    }
+    // Every non-culled entity (1..7) must have replicated at least once (zero starvation!),
+    // while FullRate entities replicate strictly more often than QuarterRate entities.
+    for eid in 1u64..=7u64 {
+        assert (seen_counts.lookup(eid) ?? 0) >= 1
+    }
+    assert (seen_counts.lookup(1) ?? 0) > (seen_counts.lookup(6) ?? 0)
+    assert (seen_counts.lookup(8) ?? 0) == 0 && (seen_counts.lookup(9) ?? 0) == 0
+}
+
+priv fn run_dedicated_determinism_trial(key: [u8; 32]) -> (str, u64) fails { floki_core.FlokiError } {
+    let d = DedicatedServerLoop.new(
+        KinematicsConfig { tick_rate: .Fps60 },
+        InterestConfig {},
+        [],
+        64,
+        .Some(key),
+    )?
+    d.connect_client(10, PlayerKinematics { pos: floki_math.vec3(0.0, 0.0, 0.0) })?
+    d.connect_client(20, PlayerKinematics { pos: floki_math.vec3(5.0, 0.0, 0.0) })?
+    let last_hash = ""
+    let total_packets: u64 = 0
+    for seq in 1u32..=15u32 {
+        let _ = d.submit_client_input(10, PlayerMoveInput { seq, move_x: 1.0, move_z: 0.0, yaw_rad: 0.0, jump: seq == 5, sprint: false })?
+        let _ = d.submit_client_input(20, PlayerMoveInput { seq, move_x: -0.5, move_z: 0.5, yaw_rad: 0.3, jump: false, sprint: true })?
+        let rep = d.step_tick()?
+        assert rep.outbound_packets.len() == 2
+        for pkt in rep.outbound_packets {
+            let env = NetPacketEnvelope.decode(pkt.wire_bytes.view_of(), DEDICATED_PROTOCOL_ID, .Some(key))?
+            assert env.seq == pkt.seq && env.payload.len() > 0
+            total_packets += 1
+        }
+        last_hash = rep.world_blake3_hex
+    }
+    (last_hash, total_packets)
+}
+
+test "DedicatedServerLoop runs zero-GPU deterministic ticks with identical BLAKE3 world digests" {
+    let key: [u8; 32] = [0x99u8; 32]
+    let (h1, p1) = run_dedicated_determinism_trial(key)?
+    let (h2, p2) = run_dedicated_determinism_trial(key)?
+    assert h1.len() == 64 && h1 == h2 && p1 == 30 && p2 == 30
+}
+
+test "Lag compensation SLERP-interpolates rotating OBBs at midpoint ticks accurately" {
+    // Thin plank hitbox rotating from 0 deg (aligned along X) at tick 10 to 90 deg (aligned along Z) at tick 11.
+    // At tick 10.5 (45 deg), a ray through (0.6, 0.0, -0.6) hits the 45-deg rotated plank,
+    // whereas at tick 10 (0 deg) or tick 11 (90 deg) that exact ray misses!
+    let hist = RewindHistory.new(8)?
+    let half = floki_math.vec3(1.2, 0.2, 0.1)
+    let q0 = floki_math.Quat.IDENTITY
+    let q1 = floki_math.axis_angle(floki_math.vec3(0.0, 1.0, 0.0), std.f64.HALF_PI)?
+    hist.record(HitboxSnapshot { tick: 10, poses: [HitboxPose { entity_id: 7, center: floki_math.vec3(0.0, 0.0, 0.0), half_extents: half, orientation: q0 }] })?
+    hist.record(HitboxSnapshot { tick: 11, poses: [HitboxPose { entity_id: 7, center: floki_math.vec3(0.0, 0.0, 0.0), half_extents: half, orientation: q1 }] })?
+
+    // Wait: at +45 deg around +Y, local +X (1, 0, 0) rotates to (cos45, 0, -sin45) = (+0.707, 0, -0.707).
+    let ray_origin = floki_math.vec3(0.6, 5.0, -0.6)
+    let ray_dir = floki_math.vec3(0.0, -1.0, 0.0)
+    assert evaluate_hit_rewound(hist, ray_origin, ray_dir, 20.0, 10.0, 5.0, .None)?.is_none()
+    assert evaluate_hit_rewound(hist, ray_origin, ray_dir, 20.0, 11.0, 5.0, .None)?.is_none()
+    let mid_hit = evaluate_hit_rewound(hist, ray_origin, ray_dir, 20.0, 10.5, 5.0, .None)?
+    let .Some(hit) = mid_hit else { fail floki_core.FlokiError.OutOfRange }
+    assert hit.entity_id == 7 && std.f64.abs(hit.distance - 4.8) < 0.05
+}

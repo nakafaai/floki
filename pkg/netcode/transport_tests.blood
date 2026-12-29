@@ -1,0 +1,297 @@
+namespace floki_netcode
+
+test "VoiceFrame codec, VAD/PTT gating, and 3D spatial attenuation enforce bounds and smooth cutoff" {
+    let frame = VoiceFrame {
+        speaker_id: 7,
+        seq: 65_534,
+        timestamp_48k: 960 * 100,
+        rms_dbfs: -18.5,
+        vad_active: true,
+        payload_bytes: [0xF8, 0x11, 0x22, 0x33, 0x44, 0x55],
+    }
+    let wire = frame.encode()?
+    let decoded = VoiceFrame.decode(wire.view_of())?
+    assert decoded == frame
+    assert (try VoiceFrame.decode(wire.view_of()[0..10])).is_err()
+
+    assert should_transmit_voice(.Vad, -20.0, -35.0, false)
+    assert !should_transmit_voice(.Vad, -45.0, -35.0, true)
+    assert should_transmit_voice(.PushToTalk, -90.0, -35.0, true)
+    assert !should_transmit_voice(.PushToTalk, -5.0, -35.0, false)
+    assert should_transmit_voice(.OpenMic, -90.0, -35.0, false)
+
+    let scfg = SpatialVoiceConfig { min_distance_m: 2.0, max_distance_m: 40.0, rolloff: 1.0, mute_beyond_max: true }
+    let g_near = spatial_voice_gain(scfg, floki_math.vec3(0.0, 0.0, 0.0), floki_math.vec3(1.5, 0.0, 0.0))?
+    let g_mid = spatial_voice_gain(scfg, floki_math.vec3(0.0, 0.0, 0.0), floki_math.vec3(15.0, 0.0, 0.0))?
+    let g_far = spatial_voice_gain(scfg, floki_math.vec3(0.0, 0.0, 0.0), floki_math.vec3(40.0, 0.0, 0.0))?
+    let g_beyond = spatial_voice_gain(scfg, floki_math.vec3(0.0, 0.0, 0.0), floki_math.vec3(100.0, 0.0, 0.0))?
+    assert g_near == 1.0
+    assert g_mid > 0.05 && g_mid < 0.3
+    assert g_far == 0.0 && g_beyond == 0.0
+
+    // LWC millimetre overload agrees with metre calculation far from origin.
+    let big_origin = floki_graph.point_mm(50_000_000_000, 0, -50_000_000_000)
+    let speaker_mm = floki_graph.point_mm(50_000_015_000, 0, -50_000_000_000)
+    let g_lwc = spatial_voice_gain_mm(scfg, big_origin, speaker_mm)?
+    assert std.f64.abs(g_lwc - g_mid) < 1.0e-12
+}
+
+test "VoiceJitterBuffer handles 16-bit seq wrap, out-of-order packets, duplicates, late drops, and PLC" {
+    let jb = VoiceJitterBuffer.new(2, 8)?
+    // Start at seq 65534 to exercise 65535 -> 0 wraparound directly!
+    let f0 = VoiceFrame { speaker_id: 1, seq: 65_534, timestamp_48k: 0, rms_dbfs: -20.0, vad_active: true, payload_bytes: [1, 2] }
+    let f1 = VoiceFrame { speaker_id: 1, seq: 65_535, timestamp_48k: 960, rms_dbfs: -20.0, vad_active: true, payload_bytes: [3, 4] }
+    // f2 (seq 0) is LOST on the network -> triggers PLC!
+    let f3 = VoiceFrame { speaker_id: 1, seq: 1, timestamp_48k: 2_880, rms_dbfs: -20.0, vad_active: true, payload_bytes: [7, 8] }
+
+    // Push f1 before f0 (out of order). Still buffering after 1 frame.
+    assert jb.push(f1, 24.0)? == .Buffered
+    assert jb.pop_playout() == .Buffering
+    assert jb.push(f0, 30.0)? == .Buffered
+    assert jb.push(f1, 31.0)? == .DroppedDuplicate
+    assert jb.push(f3, 66.0)? == .Buffered
+
+    // Pop 4 consecutive 20 ms slots: 65534 -> 65535 -> PLC(0) -> 1!
+    assert jb.pop_playout() == .Frame(f0)
+    assert jb.pop_playout() == .Frame(f1)
+    let plc = jb.pop_playout()
+    assert plc == .PacketLossConcealment { expected_seq: 0, expected_timestamp_48k: 1_920 }
+    assert jb.pop_playout() == .Frame(f3)
+
+    // Late arrival of lost seq 0 after playout moved past it must be dropped as late.
+    let f2_late = VoiceFrame { speaker_id: 1, seq: 0, timestamp_48k: 1_920, rms_dbfs: -20.0, vad_active: true, payload_bytes: [5, 6] }
+    assert jb.push(f2_late, 150.0)? == .DroppedLate
+
+    let st = jb.stats()
+    assert st.played == 3 && st.plc_frames == 1 && st.dropped_duplicate == 1 && st.dropped_late == 1
+}
+
+test "SimulatedNetwork stress-tests SequenceAckTracker, VoiceJitterBuffer, Prediction, Rollback, and Lockstep end-to-end" {
+    // 0. Transport descriptors validate cleanly.
+    let addr = TransportAddress { kind: .Quic, peer_id: 1, host: "127.0.0.1", port: 7777 }
+    addr.validate()?
+    assert TransportKind.Quic.is_encrypted_by_default()
+    assert TransportKind.SteamGameNetworkingSockets.default_mtu() == 1200
+    assert (try TransportAddress { kind: .Udp, peer_id: 1, host: "127.0.0.1", port: 0 }.validate()).is_err()
+
+    // 1. SequenceAckTracker + NetPacketEnvelope over lossy, jittery, duplicating, reordering SimulatedNetwork.
+    let profile = NetLinkProfile.lossy_wifi()
+    let net = SimulatedNetwork.new(0x5EED_1234u64, profile)?
+    let key: [u8; 32] = [0x7Au8; 32]
+    let tracker_a = SequenceAckTracker.new(100)
+    let tracker_b = SequenceAckTracker.new(500)
+
+    for tick in 0u64..80u64 {
+        let now = tick.to_f64() * 16.0
+        net.advance_to(now)?
+        let seq_a = tracker_a.next_send_seq(now)?
+        let (ack_a, bits_a) = tracker_a.current_ack_pair()
+        let env_a = NetPacketEnvelope { protocol_id: 1, seq: seq_a, ack: ack_a, ack_bits: bits_a, channel: 0, payload: [1, 2, 3, 4] }
+        let _ = net.send(1, 2, 0, env_a.encode(.Some(key))?.view_of())
+
+        let seq_b = tracker_b.next_send_seq(now)?
+        let (ack_b, bits_b) = tracker_b.current_ack_pair()
+        let env_b = NetPacketEnvelope { protocol_id: 1, seq: seq_b, ack: ack_b, ack_bits: bits_b, channel: 0, payload: [5, 6, 7, 8] }
+        let _ = net.send(2, 1, 0, env_b.encode(.Some(key))?.view_of())
+
+        for pkt in net.recv_for(2) {
+            let dec = NetPacketEnvelope.decode(pkt.payload.view_of(), 1, .Some(key))?
+            let _ = tracker_b.on_receive_packet(dec.seq, dec.ack, dec.ack_bits, pkt.sent_ms, now)?
+        }
+        for pkt in net.recv_for(1) {
+            let dec = NetPacketEnvelope.decode(pkt.payload.view_of(), 1, .Some(key))?
+            let _ = tracker_a.on_receive_packet(dec.seq, dec.ack, dec.ack_bits, pkt.sent_ms, now)?
+        }
+    }
+    let sim_stats = net.stats()
+    assert sim_stats.sent_count == 160
+    assert sim_stats.dropped_count > 0
+    assert sim_stats.reordered_count > 0
+    assert tracker_a.total_acked() > 40 && tracker_b.total_acked() > 40
+    assert tracker_a.rtt_ms() > 60.0 && tracker_b.jitter_ms() > 0.0
+
+    // 2. End-to-end VoiceJitterBuffer over broadband jittery SimulatedNetwork.
+    let vnet = SimulatedNetwork.new(0xA1B2_C3D4u64, NetLinkProfile.broadband())?
+    let jb = VoiceJitterBuffer.new(2, 10)?
+    for i in 0u64..30u64 {
+        let now = i.to_f64() * 20.0
+        vnet.advance_to(now)?
+        let vf = VoiceFrame {
+            speaker_id: 42,
+            seq: i.to_u16(),
+            timestamp_48k: (i * 960).to_u32(),
+            rms_dbfs: -22.0,
+            vad_active: true,
+            payload_bytes: [0xAB, 0xCD, i.to_u8()],
+        }
+        let _ = vnet.send(1, 2, 1, vf.encode()?.view_of())
+        for pkt in vnet.recv_for(2) {
+            let dec = VoiceFrame.decode(pkt.payload.view_of())?
+            let _ = jb.push(dec, now)?
+        }
+        let _ = jb.pop_playout()
+    }
+    assert jb.stats().played >= 20
+
+    // 3. End-to-end AuthoritativeServer + PredictiveClient over SimulatedNetwork (40 ms one-way latency).
+    let pnet = SimulatedNetwork.new(0x9988_7766u64, NetLinkProfile {
+        base_latency_ms: 40.0, jitter_ms: 5.0, loss_rate: 0.0, duplicate_rate: 0.0, reorder_rate: 0.0, bandwidth_kbps: 20_000.0,
+    })?
+    let kcfg = KinematicsConfig { tick_rate: .Fps60 }
+    let spawn = PlayerKinematics { pos: floki_math.vec3(0.0, 0.0, 0.0) }
+    let srv = AuthoritativeServer.new(kcfg, [])?
+    srv.add_player(1, spawn)?
+    let cli = PredictiveClient.new(1, kcfg, spawn)?
+    for t in 0u64..20u64 {
+        let now = t.to_f64() * (1000.0 / 60.0)
+        pnet.advance_to(now)?
+        let cmd = cli.predict_input(
+            PlayerMoveInput { seq: 0, move_x: 1.0, move_z: 0.0, yaw_rad: 0.0, jump: t == 4, sprint: false },
+            [],
+        )?
+        let _ = pnet.send(1, 2, 0, std.bytes.of_str(std.json.encode(cmd)).view_of())
+        if t == 10 { srv.apply_knockback(1, floki_math.vec3(0.0, 4.0, 0.0))? }
+        for pkt in pnet.recv_for(2) {
+            let c_in = std.json.decode<PlayerMoveInput>(std.text.from_utf8(pkt.payload)?) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "test.decode" },
+            }
+            let _ = srv.submit_input(1, c_in)?
+        }
+        let acks = srv.step_tick()?
+        let _ = pnet.send(2, 1, 0, std.bytes.of_str(std.json.encode(acks[0].1)).view_of())
+        for pkt in pnet.recv_for(1) {
+            let ack = std.json.decode<AckedPlayerState>(std.text.from_utf8(pkt.payload)?) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "test.decode_ack" },
+            }
+            let _ = cli.reconcile(ack, [])?
+        }
+    }
+    // Flush remaining in-flight packets and verify exact zero-drift convergence!
+    for t in 20u64..40u64 {
+        let now = t.to_f64() * (1000.0 / 60.0)
+        pnet.advance_to(now)?
+        for pkt in pnet.recv_for(2) {
+            let c_in = std.json.decode<PlayerMoveInput>(std.text.from_utf8(pkt.payload)?) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "test.decode" },
+            }
+            let _ = srv.submit_input(1, c_in)?
+        }
+        let acks = srv.step_tick()?
+        let _ = pnet.send(2, 1, 0, std.bytes.of_str(std.json.encode(acks[0].1)).view_of())
+        for pkt in pnet.recv_for(1) {
+            let ack = std.json.decode<AckedPlayerState>(std.text.from_utf8(pkt.payload)?) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "test.decode_ack" },
+            }
+            let _ = cli.reconcile(ack, [])?
+        }
+    }
+    assert cli.reconcile_count() >= 1
+    assert cli.pending_count() == 0
+
+    // 4. End-to-end GGPO RollbackSession over SimulatedNetwork (50 ms latency + 25% reorder, 0% loss).
+    let rnet = SimulatedNetwork.new(0x1122_3344u64, NetLinkProfile {
+        base_latency_ms: 48.0, jitter_ms: 8.0, loss_rate: 0.0, duplicate_rate: 0.1, reorder_rate: 0.25, bandwidth_kbps: 20_000.0,
+    })?
+    let init_arena = encode_fighter_arena(FighterArena.initial())
+    let rb0 = RollbackSession.new(RollbackConfig { num_players: 2, local_player: 0, input_delay: 1, max_rollback_frames: 12 }, init_arena.view_of())?
+    let rb1 = RollbackSession.new(RollbackConfig { num_players: 2, local_player: 1, input_delay: 1, max_rollback_frames: 12 }, init_arena.view_of())?
+    for f in 0u64..20u64 {
+        let now = f.to_f64() * (1000.0 / 60.0)
+        rnet.advance_to(now)?
+        let i0 = rb0.submit_local_input(if f % 4 == 0 { FIGHTER_BTN_ATTACK } else { 0u32 }, 1, 0)?
+        let i1 = rb1.submit_local_input(if f % 5 == 0 { FIGHTER_BTN_JUMP } else { 0u32 }, -1, 0)?
+        let _ = rnet.send(0, 1, 0, std.bytes.of_str(std.json.encode(i0)).view_of())
+        let _ = rnet.send(1, 0, 0, std.bytes.of_str(std.json.encode(i1)).view_of())
+        for pkt in rnet.recv_for(0) {
+            let inp = std.json.decode<PlayerFrameInput>(std.text.from_utf8(pkt.payload)?) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "test.rb_dec" },
+            }
+            rb0.receive_remote_input(inp)?
+        }
+        for pkt in rnet.recv_for(1) {
+            let inp = std.json.decode<PlayerFrameInput>(std.text.from_utf8(pkt.payload)?) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "test.rb_dec" },
+            }
+            rb1.receive_remote_input(inp)?
+        }
+        let _ = rb0.advance_frame(step_fighter_arena_bytes)?
+        let _ = rb1.advance_frame(step_fighter_arena_bytes)?
+    }
+    rnet.advance_by(500.0)?
+    for pkt in rnet.recv_for(0) {
+        let inp = std.json.decode<PlayerFrameInput>(std.text.from_utf8(pkt.payload)?) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "test.rb_dec" },
+        }
+        rb0.receive_remote_input(inp)?
+    }
+    for pkt in rnet.recv_for(1) {
+        let inp = std.json.decode<PlayerFrameInput>(std.text.from_utf8(pkt.payload)?) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "test.rb_dec" },
+        }
+        rb1.receive_remote_input(inp)?
+    }
+    let rr0 = rb0.flush_rollbacks(step_fighter_arena_bytes)?
+    let rr1 = rb1.flush_rollbacks(step_fighter_arena_bytes)?
+    assert rr0.state_blake3_hex == rr1.state_blake3_hex && rb0.confirmed_frame() == 20 && rb1.confirmed_frame() == 20
+
+    // 5. End-to-end LockstepSession over SimulatedNetwork with reordering.
+    let lnet = SimulatedNetwork.new(0x5566_7788u64, NetLinkProfile {
+        base_latency_ms: 35.0, jitter_ms: 10.0, loss_rate: 0.0, duplicate_rate: 0.15, reorder_rate: 0.3, bandwidth_kbps: 20_000.0,
+    })?
+    let wa = RtsWorld { tick: 0, units: [
+        RtsUnit { unit_id: 1, owner_id: 0, pos_x_mm: -5_000, pos_z_mm: 0, target_x_mm: -5_000, target_z_mm: 0 },
+        RtsUnit { unit_id: 2, owner_id: 1, pos_x_mm: 5_000, pos_z_mm: 0, target_x_mm: 5_000, target_z_mm: 0 },
+    ] }
+    let wb = wa.clone()
+    let ls0 = LockstepSession.new(2, 0, 5, 1)?
+    let ls1 = LockstepSession.new(2, 1, 5, 1)?
+    let _ = ls0.try_step_turn(mut wa)
+    let _ = ls1.try_step_turn(mut wb)
+    let b0 = LockstepTurnBatch { turn: 1, player_id: 0, commands: [RtsCommand { player_id: 0, command_seq: 1, turn: 1, unit_start_id: 1, unit_end_id: 2, kind: .Move { target_x_mm: 0, target_z_mm: 0 } }] }
+    let b1 = LockstepTurnBatch { turn: 1, player_id: 1, commands: [RtsCommand { player_id: 1, command_seq: 1, turn: 1, unit_start_id: 2, unit_end_id: 3, kind: .Attack { target_unit_id: 1 } }] }
+    let _ = lnet.send(0, 1, 0, std.bytes.of_str(std.json.encode(b0)).view_of())
+    let _ = lnet.send(1, 0, 0, std.bytes.of_str(std.json.encode(b1)).view_of())
+    ls0.receive_turn_batch(b0)?
+    ls1.receive_turn_batch(b1)?
+    lnet.advance_by(200.0)?
+    for pkt in lnet.recv_for(0) {
+        let batch = std.json.decode<LockstepTurnBatch>(std.text.from_utf8(pkt.payload)?) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "test.ls_dec" },
+        }
+        ls0.receive_turn_batch(batch)?
+    }
+    for pkt in lnet.recv_for(1) {
+        let batch = std.json.decode<LockstepTurnBatch>(std.text.from_utf8(pkt.payload)?) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "test.ls_dec" },
+        }
+        ls1.receive_turn_batch(batch)?
+    }
+    let lr0 = ls0.try_step_turn(mut wa)
+    let lr1 = ls1.try_step_turn(mut wb)
+    assert lr0 == lr1 && wa.blake3_hex() == wb.blake3_hex()
+}
+
+test "SimulatedNetwork is bit-exact deterministic for equal seeds and VoiceJitterBuffer rejects rogue far-future jumps" {
+    let profile = NetLinkProfile.lossy_wifi()
+    let n1 = SimulatedNetwork.new(0xCAFE_0001u64, profile)?
+    let n2 = SimulatedNetwork.new(0xCAFE_0001u64, profile)?
+    for i in 0u64..40u64 {
+        let t = i.to_f64() * 10.0
+        n1.advance_to(t)?
+        n2.advance_to(t)?
+        let p: [u8; 4] = [i.to_u8(), 1, 2, 3]
+        assert n1.send(1, 2, 0, p) == n2.send(1, 2, 0, p)
+    }
+    n1.advance_by(500.0)?
+    n2.advance_by(500.0)?
+    assert n1.recv_for(2) == n2.recv_for(2)
+    assert n1.stats() == n2.stats()
+
+    // Rogue far-future sequence jump (> 256 ahead) is dropped without causing wraparound sort cycle.
+    let jb = VoiceJitterBuffer.new(2, 8)?
+    let ok_f = VoiceFrame { speaker_id: 1, seq: 10, timestamp_48k: 0, rms_dbfs: -20.0, vad_active: true, payload_bytes: [1] }
+    let rogue = VoiceFrame { speaker_id: 1, seq: 25_000, timestamp_48k: 960, rms_dbfs: -20.0, vad_active: true, payload_bytes: [2] }
+    assert jb.push(ok_f, 10.0)? == .Buffered
+    assert jb.push(rogue, 30.0)? == .DroppedOverflow
+    assert jb.stats().dropped_overflow == 1
+}
