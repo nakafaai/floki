@@ -281,7 +281,7 @@ The [reference executable](dx_frame_reference.blood) calls the existing D3D12 dr
 
 ### Prepare both plans without a device
 
-Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Build the reference from the reviewed reference revision and the candidate from its own reviewed revision. Run each command from its corresponding repository root. Set `OUT` to an existing directory outside both trees and `INDEX` to the intended DXGI ordinal. Use a new directory for every plan and capture.
+Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Build the reference from the reviewed reference revision and the candidate from its own reviewed revision. Run each command from its corresponding repository root. Set `OUT` to an existing directory outside both trees and `INDEX` to the intended DXGI ordinal. Use the same boot’s independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
 
 ```sh
 blood --frozen check
@@ -292,10 +292,10 @@ blood --frozen --read-only-store build floki_cli.dx_frame_reference.main --dev -
 ```sh
 blood --frozen check
 blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
-"$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX"
+"$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
 ```
 
-Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the generated HLSL, compiler flags and three reflected DXBC programs. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
 
 ### Review before capture
 
@@ -307,7 +307,7 @@ Only with a device reservation, use separate supervised processes in this order.
 
 ```sh
 "$OUT/frame-reference.exe" capture "$OUT/ref" "$REF_PLAN" --enable-hardware default
-"$OUT/floki.exe" dx-frame capture "$OUT/new" "$NEW_PLAN" --enable-hardware "$INDEX"
+"$OUT/floki.exe" dx-frame capture "$OUT/new" "$NEW_PLAN" --enable-hardware "$INDEX" "$LUID"
 "$OUT/floki.exe" dx-frame compare "$OUT/ref" "$REF_CAPTURE" "$OUT/new" "$NEW_CAPTURE"
 ```
 
