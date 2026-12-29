@@ -1,0 +1,788 @@
+/// Archimedes marine buoyancy, submerged-triangle hydrostatics, and hydrodynamics solver
+/// for `floki_vehicle`.
+///
+/// Body coordinate frame (right-handed Y-up):
+/// - `+X` bow/forward, `+Y` deck/up, `+Z` starboard/right
+/// - Positive roll (`+X`) heels starboard down; positive pitch (`+Z`) lifts the bow
+/// - Positive rudder (`+1`) turns starboard (negative yaw about `+Y`)
+///
+/// Implements:
+/// - Wave surface sampling contract (`WaterSurfaceSample`) directly matching ocean height/normal/velocity fields
+/// - Voxel/pontoon Archimedes buoyancy (`F_b = rho_water * V_submerged * g`) applied at exact
+///   Center of Buoyancy for authentic metacentric righting moments in roll and pitch
+/// - Exact submerged-triangle waterline clipping and divergence-theorem hydrostatic integration
+/// - Quadratic anisotropic hydrodynamic hull drag, lateral keel resistance, viscous low-speed settling,
+///   and wave re-entry slamming impact damping
+/// - Submerged propeller thrust with propwash-coupled rudder steering torque
+namespace floki_vehicle
+
+/// Water surface evaluation at world horizontal coordinates `(x, z)`, matching ocean surface samples.
+@derive(Copy, Eq, std.Json)
+pub struct WaterSurfaceSample {
+    pub water_height_m: f64
+    pub water_normal: floki_math.Vec3
+    pub water_velocity: floki_math.Vec3
+}
+
+pub fn WaterSurfaceSample.calm(water_height_m: f64) -> WaterSurfaceSample {
+    WaterSurfaceSample {
+        water_height_m: water_height_m,
+        water_normal: floki_math.vec3(0.0, 1.0, 0.0),
+        water_velocity: floki_math.vec3(0.0, 0.0, 0.0),
+    }
+}
+
+/// Evaluate a sinusoidal progressive ocean gravity wave propagating along `+X` (or `-X` when `speed_mps < 0`).
+pub fn WaterSurfaceSample.plane_wave(
+    x: f64,
+    time_s: f64,
+    amplitude_m: f64,
+    wavelength_m: f64,
+    speed_mps: f64,
+    base_height_m: f64,
+) -> WaterSurfaceSample fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(time_s) || !std.f64.is_finite(amplitude_m) ||
+        amplitude_m < 0.0 || !std.f64.is_finite(wavelength_m) || wavelength_m <= 0.1 ||
+        !std.f64.is_finite(speed_mps) || !std.f64.is_finite(base_height_m) {
+        fail .Invalid { field: "marine.plane_wave" }
+    }
+    let k = (2.0 * std.f64.PI) / wavelength_m
+    let omega = k * speed_mps
+    let phase = k * x - omega * time_s
+    let (s, c) = std.f64.sin_cos(phase)
+    let height = base_height_m + amplitude_m * c
+    let dh_dx = -amplitude_m * k * s
+    let normal = floki_math.vec3(-dh_dx, 1.0, 0.0).normalized()?
+    // Deep-water Airy orbital velocity at the free surface.
+    let vel = floki_math.vec3(amplitude_m * omega * c, amplitude_m * omega * s, 0.0)
+    WaterSurfaceSample {
+        water_height_m: height,
+        water_normal: normal,
+        water_velocity: vel,
+    }
+}
+
+pub fn WaterSurfaceSample.validate(s: WaterSurfaceSample) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(s.water_height_m) || !s.water_normal.is_finite() || !s.water_velocity.is_finite() {
+        fail .Invalid { field: "marine.water_sample" }
+    }
+    let nlen = s.water_normal.length()
+    if !std.f64.is_finite(nlen) || nlen < 0.5 {
+        fail .Invalid { field: "marine.water_normal" }
+    }
+}
+
+/// One voxel/pontoon buoyancy and hydrodynamic drag cell attached to a marine hull.
+@derive(Eq, std.Json)
+pub struct BuoyancyPoint {
+    pub local_pos: floki_math.Vec3
+    pub volume_m3: f64
+    pub cell_height_m: f64
+    pub drag_area_m2: f64
+    pub drag_coeff_longitudinal: f64
+    pub drag_coeff_lateral: f64
+    pub drag_coeff_vertical: f64
+    pub slamming_damping: f64
+}
+
+pub fn BuoyancyPoint.validate(p: BuoyancyPoint) -> () fails { floki_core.FlokiError } {
+    if !p.local_pos.is_finite() { fail .Invalid { field: "marine.point.local_pos" } }
+    if !std.f64.is_finite(p.volume_m3) || p.volume_m3 <= 0.0 ||
+        !std.f64.is_finite(p.cell_height_m) || p.cell_height_m <= 0.0 ||
+        !std.f64.is_finite(p.drag_area_m2) || p.drag_area_m2 <= 0.0 {
+        fail .Invalid { field: "marine.point.geometry" }
+    }
+    if !std.f64.is_finite(p.drag_coeff_longitudinal) || p.drag_coeff_longitudinal < 0.0 ||
+        !std.f64.is_finite(p.drag_coeff_lateral) || p.drag_coeff_lateral < 0.0 ||
+        !std.f64.is_finite(p.drag_coeff_vertical) || p.drag_coeff_vertical < 0.0 ||
+        !std.f64.is_finite(p.slamming_damping) || p.slamming_damping < 0.0 {
+        fail .Invalid { field: "marine.point.drag" }
+    }
+}
+
+/// Outward-wound hull surface triangle in body coordinates for exact waterline clipping.
+@derive(Eq, std.Json)
+pub struct HullTriangle {
+    pub v0: floki_math.Vec3
+    pub v1: floki_math.Vec3
+    pub v2: floki_math.Vec3
+}
+
+pub fn HullTriangle.validate(t: HullTriangle) -> () fails { floki_core.FlokiError } {
+    if !t.v0.is_finite() || !t.v1.is_finite() || !t.v2.is_finite() {
+        fail .Invalid { field: "marine.hull_triangle" }
+    }
+}
+
+/// Integrated Archimedes hydrostatic result for clipped submerged triangles or a closed hull mesh.
+@derive(Copy, Eq, std.Json)
+pub struct SubmergedHydroResult {
+    pub submerged_volume_m3: f64
+    pub buoyancy_force_n: f64
+    pub center_of_buoyancy: floki_math.Vec3
+    pub wetted_area_m2: f64
+}
+
+priv fn sub_tri_hydro(
+    a: floki_math.Vec3,
+    b: floki_math.Vec3,
+    c: floki_math.Vec3,
+    water_height_m: f64,
+    water_density_kg_m3: f64,
+    gravity_mps2: f64,
+) -> (f64, f64, floki_math.Vec3, f64) {
+    let cross = b.sub(a).cross(c.sub(a))
+    let area = 0.5 * cross.length()
+    if area <= 1.0e-12 {
+        return (0.0, 0.0, floki_math.vec3(0.0, 0.0, 0.0), 0.0)
+    }
+    let da = std.f64.max(0.0, water_height_m - a.y)
+    let db = std.f64.max(0.0, water_height_m - b.y)
+    let dc = std.f64.max(0.0, water_height_m - c.y)
+    let d_avg = (da + db + dc) / 3.0
+    // Divergence theorem over submerged region bounded by outward normal: V_T = -d_avg * (0.5 * cross.y).
+    let vol = -d_avg * (0.5 * cross.y)
+    let fb = water_density_kg_m3 * gravity_mps2 * vol
+    let d_sum = da + db + dc
+    let cp = if d_sum > 1.0e-12 {
+        let wa = 2.0 * da + db + dc
+        let wb = da + 2.0 * db + dc
+        let wc = da + db + 2.0 * dc
+        a.scale(wa).add(b.scale(wb)).add(c.scale(wc)).scale(1.0 / (4.0 * d_sum))
+    } else {
+        a.add(b).add(c).scale(1.0 / 3.0)
+    }
+    (vol, fb, cp, area)
+}
+
+priv fn clip_edge_water(p_in: floki_math.Vec3, p_out: floki_math.Vec3, water_height_m: f64) -> floki_math.Vec3 {
+    let dy = p_out.y - p_in.y
+    if std.f64.abs(dy) < 1.0e-12 { return p_in }
+    let t = std.f64.clamp((water_height_m - p_in.y) / dy, 0.0, 1.0)
+    p_in.lerp(p_out, t)
+}
+
+/// Clip a single outward-wound world-space triangle against `y <= water_height_m` into 0, 1, or 2
+/// submerged sub-triangles and integrate exact Archimedes hydrostatic buoyancy and center of pressure.
+pub fn evaluate_submerged_triangle(
+    v0: floki_math.Vec3,
+    v1: floki_math.Vec3,
+    v2: floki_math.Vec3,
+    water_height_m: f64,
+    water_density_kg_m3: f64,
+    gravity_mps2: f64,
+) -> SubmergedHydroResult fails { floki_core.FlokiError } {
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || !std.f64.is_finite(water_height_m) ||
+        !std.f64.is_finite(water_density_kg_m3) || water_density_kg_m3 <= 0.0 ||
+        !std.f64.is_finite(gravity_mps2) || gravity_mps2 < 0.0 {
+        fail .Invalid { field: "marine.submerged_triangle" }
+    }
+    let h0 = v0.y - water_height_m
+    let h1 = v1.y - water_height_m
+    let h2 = v2.y - water_height_m
+    let b0 = h0 <= 0.0
+    let b1 = h1 <= 0.0
+    let b2 = h2 <= 0.0
+
+    let count: u64 = (if b0 { 1 } else { 0 }) + (if b1 { 1 } else { 0 }) + (if b2 { 1 } else { 0 })
+    if count == 0 {
+        return SubmergedHydroResult {
+            submerged_volume_m3: 0.0,
+            buoyancy_force_n: 0.0,
+            center_of_buoyancy: floki_math.vec3(0.0, 0.0, 0.0),
+            wetted_area_m2: 0.0,
+        }
+    }
+    if count == 3 {
+        let (vol, fb, cp, area) = sub_tri_hydro(v0, v1, v2, water_height_m, water_density_kg_m3, gravity_mps2)
+        return SubmergedHydroResult {
+            submerged_volume_m3: vol,
+            buoyancy_force_n: fb,
+            center_of_buoyancy: cp,
+            wetted_area_m2: area,
+        }
+    }
+    // Preserve cyclic vertex winding so outward normal orientation is unchanged after clipping.
+    if count == 1 {
+        let (p_sub, p_a, p_b) = if b0 {
+            (v0, v1, v2)
+        } else if b1 {
+            (v1, v2, v0)
+        } else {
+            (v2, v0, v1)
+        }
+        let c_a = clip_edge_water(p_sub, p_a, water_height_m)
+        let c_b = clip_edge_water(p_sub, p_b, water_height_m)
+        let (vol, fb, cp, area) = sub_tri_hydro(p_sub, c_a, c_b, water_height_m, water_density_kg_m3, gravity_mps2)
+        return SubmergedHydroResult {
+            submerged_volume_m3: vol,
+            buoyancy_force_n: fb,
+            center_of_buoyancy: cp,
+            wetted_area_m2: area,
+        }
+    }
+    // Two vertices submerged, one above waterline: clipped quad splits into two winding-consistent triangles.
+    let (p_top, p_l, p_r) = if !b0 {
+        (v0, v1, v2)
+    } else if !b1 {
+        (v1, v2, v0)
+    } else {
+        (v2, v0, v1)
+    }
+    let c_l = clip_edge_water(p_l, p_top, water_height_m)
+    let c_r = clip_edge_water(p_r, p_top, water_height_m)
+    let (v_a, f_a, cp_a, a_a) = sub_tri_hydro(p_l, p_r, c_r, water_height_m, water_density_kg_m3, gravity_mps2)
+    let (v_b, f_b, cp_b, a_b) = sub_tri_hydro(p_l, c_r, c_l, water_height_m, water_density_kg_m3, gravity_mps2)
+    let vol = v_a + v_b
+    let fb = f_a + f_b
+    let w_a = std.f64.abs(v_a)
+    let w_b = std.f64.abs(v_b)
+    let w_tot = w_a + w_b
+    let cp = if w_tot > 1.0e-12 {
+        cp_a.scale(w_a).add(cp_b.scale(w_b)).scale(1.0 / w_tot)
+    } else {
+        cp_a.lerp(cp_b, 0.5)
+    }
+    SubmergedHydroResult {
+        submerged_volume_m3: vol,
+        buoyancy_force_n: fb,
+        center_of_buoyancy: cp,
+        wetted_area_m2: a_a + a_b,
+    }
+}
+
+/// Evaluate exact Archimedes hydrostatic buoyancy over a closed outward-wound triangle mesh hull.
+pub fn evaluate_hull_mesh_buoyancy(
+    triangles: [HullTriangle],
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    water_height_m: f64,
+    water_density_kg_m3: f64,
+    gravity_mps2: f64,
+) -> SubmergedHydroResult fails { floki_core.FlokiError } {
+    if !position.is_finite() { fail .Invalid { field: "marine.mesh.position" } }
+    let q = orientation.normalized()?
+    let total_vol = 0.0
+    let total_fb = 0.0
+    let total_area = 0.0
+    let weighted_cb = floki_math.vec3(0.0, 0.0, 0.0)
+    for tri in triangles {
+        tri.validate()?
+        let w0 = position.add(q.rotate(tri.v0))
+        let w1 = position.add(q.rotate(tri.v1))
+        let w2 = position.add(q.rotate(tri.v2))
+        let r = evaluate_submerged_triangle(w0, w1, w2, water_height_m, water_density_kg_m3, gravity_mps2)?
+        total_vol += r.submerged_volume_m3
+        total_fb += r.buoyancy_force_n
+        total_area += r.wetted_area_m2
+        weighted_cb = weighted_cb.add(r.center_of_buoyancy.scale(r.submerged_volume_m3))
+    }
+    let vol_clamped = std.f64.max(0.0, total_vol)
+    let fb_clamped = std.f64.max(0.0, total_fb)
+    let cb = if std.f64.abs(total_vol) > 1.0e-12 {
+        weighted_cb.scale(1.0 / total_vol)
+    } else {
+        position
+    }
+    SubmergedHydroResult {
+        submerged_volume_m3: vol_clamped,
+        buoyancy_force_n: fb_clamped,
+        center_of_buoyancy: cb,
+        wetted_area_m2: total_area,
+    }
+}
+
+/// Complete marine vessel configuration combining Archimedes buoyancy cells, optional hull mesh,
+/// hydrodynamic drag/keel parameters, propeller propulsion, and rudder steering.
+@derive(Eq, std.Json)
+pub struct MarineHullConfig {
+    pub mass_kg: f64
+    pub inertia_body_kg_m2: floki_math.Vec3
+    pub water_density_kg_m3: f64 = 1025.0
+    pub gravity_mps2: f64 = 9.80665
+    pub points: Vec<BuoyancyPoint>
+    pub hull_triangles: Vec<HullTriangle>
+    pub propeller_mount: floki_math.Vec3
+    pub max_thrust_n: f64
+    pub max_reverse_thrust_n: f64
+    pub rudder_mount: floki_math.Vec3
+    pub rudder_area_m2: f64
+    pub rudder_lift_slope: f64
+    pub max_rudder_angle_rad: f64
+    pub propwash_speed_gain: f64
+    pub angular_water_damping: floki_math.Vec3
+}
+
+pub fn MarineHullConfig.validate(c: MarineHullConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(c.mass_kg) || c.mass_kg <= 0.0 {
+        fail .Invalid { field: "marine.mass_kg" }
+    }
+    if !c.inertia_body_kg_m2.is_finite() || c.inertia_body_kg_m2.x <= 0.0 ||
+        c.inertia_body_kg_m2.y <= 0.0 || c.inertia_body_kg_m2.z <= 0.0 {
+        fail .Invalid { field: "marine.inertia_body_kg_m2" }
+    }
+    if !std.f64.is_finite(c.water_density_kg_m3) || c.water_density_kg_m3 <= 0.0 ||
+        !std.f64.is_finite(c.gravity_mps2) || c.gravity_mps2 < 0.0 {
+        fail .Invalid { field: "marine.fluid_gravity" }
+    }
+    if c.points.is_empty() && c.hull_triangles.is_empty() {
+        fail .Invalid { field: "marine.buoyancy_elements" }
+    }
+    for pt in c.points { pt.validate()? }
+    for tri in c.hull_triangles { tri.validate()? }
+    if !c.propeller_mount.is_finite() || !c.rudder_mount.is_finite() ||
+        !std.f64.is_finite(c.max_thrust_n) || c.max_thrust_n < 0.0 ||
+        !std.f64.is_finite(c.max_reverse_thrust_n) || c.max_reverse_thrust_n < 0.0 ||
+        !std.f64.is_finite(c.rudder_area_m2) || c.rudder_area_m2 < 0.0 ||
+        !std.f64.is_finite(c.rudder_lift_slope) || c.rudder_lift_slope < 0.0 ||
+        !std.f64.is_finite(c.max_rudder_angle_rad) || c.max_rudder_angle_rad < 0.0 || c.max_rudder_angle_rad > 1.2 ||
+        !std.f64.is_finite(c.propwash_speed_gain) || c.propwash_speed_gain < 0.0 {
+        fail .Invalid { field: "marine.propulsion_rudder" }
+    }
+    if !c.angular_water_damping.is_finite() || c.angular_water_damping.x < 0.0 ||
+        c.angular_water_damping.y < 0.0 || c.angular_water_damping.z < 0.0 {
+        fail .Invalid { field: "marine.angular_water_damping" }
+    }
+}
+
+/// 6.5 m coastal patrol boat preset with 18 buoyancy cells, strong metacentric roll/pitch righting,
+/// high lateral keel resistance, and propwash-coupled stern rudder.
+pub fn MarineHullConfig.patrol_boat() -> MarineHullConfig {
+    let stations: [f64; 6] = [-2.75, -1.65, -0.55, 0.55, 1.65, 2.75]
+    let points: Vec<BuoyancyPoint> = []
+    for i in 0u64..6u64 {
+        let x = stations[i]
+        // Slightly tapered beam at bow and stern for realistic hull lines.
+        let beam = if i == 5 { 0.65 } else if i == 0 { 0.85 } else { 0.98 }
+        // Center keel pontoon (low vertical center + deep keel lateral drag).
+        points.push(BuoyancyPoint {
+            local_pos: floki_math.vec3(x, -0.28, 0.0),
+            volume_m3: 0.36,
+            cell_height_m: 0.85,
+            drag_area_m2: 0.55,
+            drag_coeff_longitudinal: 0.055,
+            drag_coeff_lateral: 2.60,
+            drag_coeff_vertical: 1.50,
+            slamming_damping: 0.35,
+        })
+        // Port chine pontoon.
+        points.push(BuoyancyPoint {
+            local_pos: floki_math.vec3(x, 0.02, -beam),
+            volume_m3: 0.34,
+            cell_height_m: 0.85,
+            drag_area_m2: 0.45,
+            drag_coeff_longitudinal: 0.045,
+            drag_coeff_lateral: 1.70,
+            drag_coeff_vertical: 1.40,
+            slamming_damping: 0.30,
+        })
+        // Starboard chine pontoon.
+        points.push(BuoyancyPoint {
+            local_pos: floki_math.vec3(x, 0.02, beam),
+            volume_m3: 0.34,
+            cell_height_m: 0.85,
+            drag_area_m2: 0.45,
+            drag_coeff_longitudinal: 0.045,
+            drag_coeff_lateral: 1.70,
+            drag_coeff_vertical: 1.40,
+            slamming_damping: 0.30,
+        })
+    }
+    MarineHullConfig {
+        mass_kg: 2200.0,
+        inertia_body_kg_m2: floki_math.vec3(1450.0, 5800.0, 5200.0),
+        water_density_kg_m3: 1025.0,
+        gravity_mps2: 9.80665,
+        points: points,
+        hull_triangles: [],
+        propeller_mount: floki_math.vec3(-3.0, -0.35, 0.0),
+        max_thrust_n: 9800.0,
+        max_reverse_thrust_n: 4600.0,
+        rudder_mount: floki_math.vec3(-3.2, -0.35, 0.0),
+        rudder_area_m2: 0.46,
+        rudder_lift_slope: 3.4,
+        max_rudder_angle_rad: 0.52,
+        propwash_speed_gain: 1.25,
+        angular_water_damping: floki_math.vec3(2200.0, 2800.0, 3600.0),
+    }
+}
+
+/// Helm controls for a marine vessel.
+@derive(Copy, Eq, std.Json)
+pub struct MarineControls {
+    /// Throttle command in `[-1, 1]`; `+1` full ahead, `-1` full astern.
+    pub throttle: f64 = 0.0
+    /// Rudder helm command in `[-1, 1]`; `+1` turns starboard (`+Z`), `-1` turns port (`-Z`).
+    pub rudder: f64 = 0.0
+}
+
+pub fn MarineControls.validate(c: MarineControls) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(c.throttle) || !std.f64.is_finite(c.rudder) {
+        fail .Invalid { field: "marine.controls" }
+    }
+}
+
+/// Live 6-DoF marine vessel simulation state.
+@derive(Eq, std.Json)
+pub struct MarineVessel {
+    pub config: MarineHullConfig
+    pub position: floki_math.Vec3
+    pub orientation: floki_math.Quat
+    pub linear_vel: floki_math.Vec3
+    pub angular_vel: floki_math.Vec3
+    pub prev_submersions: Vec<f64>
+    pub last_submerged_volume_m3: f64
+    pub last_buoyancy_force_n: f64
+    pub last_center_of_buoyancy: floki_math.Vec3
+    pub last_slamming_force_n: f64
+    pub sim_time_s: f64
+    pub step_count: u64
+}
+
+pub fn MarineVessel.new(
+    config: MarineHullConfig,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+) -> MarineVessel fails { floki_core.FlokiError } {
+    config.validate()?
+    if !position.is_finite() { fail .Invalid { field: "marine.position" } }
+    let q = orientation.normalized()?
+    let prev = Vec.filled<f64>(config.points.len(), 0.0)
+    MarineVessel {
+        config: config.clone(),
+        position: position,
+        orientation: q,
+        linear_vel: floki_math.vec3(0.0, 0.0, 0.0),
+        angular_vel: floki_math.vec3(0.0, 0.0, 0.0),
+        prev_submersions: prev,
+        last_submerged_volume_m3: 0.0,
+        last_buoyancy_force_n: 0.0,
+        last_center_of_buoyancy: position,
+        last_slamming_force_n: 0.0,
+        sim_time_s: 0.0,
+        step_count: 0,
+    }
+}
+
+/// Displaced water mass in kilograms (`rho_water * V_submerged`).
+pub fn MarineVessel.displaced_mass_kg(v: MarineVessel) -> f64 {
+    v.config.water_density_kg_m3 * v.last_submerged_volume_m3
+}
+
+/// Roll angle in radians (`+` starboard heeled down).
+pub fn MarineVessel.roll_rad(v: MarineVessel) -> f64 {
+    let up = v.orientation.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let right = v.orientation.rotate(floki_math.vec3(0.0, 0.0, 1.0))
+    std.f64.atan2(-right.y, up.y)
+}
+
+/// Pitch angle in radians (`+` bow pitched up).
+pub fn MarineVessel.pitch_rad(v: MarineVessel) -> f64 {
+    let fwd = v.orientation.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    std.f64.atan2(fwd.y, std.f64.hypot(fwd.x, fwd.z))
+}
+
+/// Heading angle in radians (`0` along `+X`, `+pi/2` toward starboard `+Z`).
+pub fn MarineVessel.heading_rad(v: MarineVessel) -> f64 {
+    let fwd = v.orientation.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    std.f64.atan2(fwd.z, fwd.x)
+}
+
+/// Forward speed along the hull `+X` bow axis (m/s).
+pub fn MarineVessel.forward_speed_mps(v: MarineVessel) -> f64 {
+    let fwd = v.orientation.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    v.linear_vel.dot(fwd)
+}
+
+/// Convert the vessel pose to a `floki_graph.TransformMm` Large World Coordinate transform.
+pub fn MarineVessel.to_transform_mm(v: MarineVessel) -> floki_graph.TransformMm fails { floki_core.FlokiError } {
+    if !v.position.is_finite() { fail .Invalid { field: "marine.position" } }
+    let limit = 1.0e14
+    if std.f64.abs(v.position.x) > limit || std.f64.abs(v.position.y) > limit || std.f64.abs(v.position.z) > limit {
+        fail .OutOfRange
+    }
+    let pos_mm = floki_graph.point_mm(
+        std.f64.floor(v.position.x * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(v.position.y * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(v.position.z * 1000.0 + 0.5).to_i64(),
+    )
+    let tf = floki_graph.TransformMm {
+        pos_mm: pos_mm,
+        rotation: v.orientation.normalized()?,
+        scale: floki_math.vec3(1.0, 1.0, 1.0),
+    }
+    tf.validate()?
+    tf
+}
+
+/// Resolve the vessel's current `floki_graph.CellCoord` inside a WorldPartition grid.
+pub fn MarineVessel.world_cell(v: MarineVessel, cell_size_mm: i64) -> floki_graph.CellCoord fails { floki_core.FlokiError } {
+    let tf = v.to_transform_mm()?
+    floki_graph.cell_of_point(tf.pos_mm, cell_size_mm)?
+}
+
+/// Compute a bit-exact deterministic 64-character BLAKE3 hex digest of the full marine vessel state.
+pub fn MarineVessel.blake3_hex(v: MarineVessel) -> str {
+    let buf = std.bytes.Bytes.with_capacity(224 + v.prev_submersions.len() * 8)
+    push_vec3_canonical(mut buf, v.position)
+    push_f64_canonical(mut buf, v.orientation.x)
+    push_f64_canonical(mut buf, v.orientation.y)
+    push_f64_canonical(mut buf, v.orientation.z)
+    push_f64_canonical(mut buf, v.orientation.w)
+    push_vec3_canonical(mut buf, v.linear_vel)
+    push_vec3_canonical(mut buf, v.angular_vel)
+    push_f64_canonical(mut buf, v.last_submerged_volume_m3)
+    push_f64_canonical(mut buf, v.last_buoyancy_force_n)
+    push_vec3_canonical(mut buf, v.last_center_of_buoyancy)
+    push_f64_canonical(mut buf, v.last_slamming_force_n)
+    buf.push_u64_le(v.step_count)
+    for sub in v.prev_submersions { push_f64_canonical(mut buf, sub) }
+    std.enc.hex_str(std.hash.blake3(buf.view_of()))
+}
+
+/// Step the marine vessel on calm flat water at `water_height_m`.
+pub fn MarineVessel.step_calm(
+    mut v: MarineVessel,
+    controls: MarineControls,
+    water_height_m: f64,
+    dt_s: f64,
+) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(water_height_m) { fail .Invalid { field: "marine.water_height_m" } }
+    let sample = WaterSurfaceSample.calm(water_height_m)
+    let samples: Vec<WaterSurfaceSample> = []
+    for _ in 0u64..v.config.points.len() { samples.push(sample) }
+    v.step_with_samples(controls, samples.view_of(), sample, dt_s)?
+}
+
+/// Step the marine vessel using a wave surface sampler `(x, z) -> WaterSurfaceSample`.
+pub fn MarineVessel.step_with_water(
+    mut v: MarineVessel,
+    controls: MarineControls,
+    dt_s: f64,
+    query: (f64, f64) -> WaterSurfaceSample fails E,
+) -> () fails { floki_core.FlokiError, E } {
+    let q = v.orientation.normalized()?
+    let samples: Vec<WaterSurfaceSample> = []
+    for pt in v.config.points {
+        let p_w = v.position.add(q.rotate(pt.local_pos))
+        samples.push(query(p_w.x, p_w.z)?)
+    }
+    let stern_w = v.position.add(q.rotate(v.config.propeller_mount))
+    let stern_sample = query(stern_w.x, stern_w.z)?
+    v.step_with_samples(controls, samples.view_of(), stern_sample, dt_s)?
+}
+
+/// Core 6-DoF marine buoyancy and hydrodynamics step using pre-sampled `WaterSurfaceSample` points.
+pub fn MarineVessel.step_with_samples(
+    mut v: MarineVessel,
+    controls: MarineControls,
+    samples: [WaterSurfaceSample],
+    stern_sample: WaterSurfaceSample,
+    dt_s: f64,
+) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 || dt_s > 0.1 {
+        fail .Invalid { field: "marine.dt_s" }
+    }
+    controls.validate()?
+    stern_sample.validate()?
+    let n = v.config.points.len()
+    if samples.len() != n || v.prev_submersions.len() != n {
+        fail .Invalid { field: "marine.samples_len" }
+    }
+    for i in 0u64..n { samples[i].validate()? }
+
+    let q = floki_rigid.quat_normalize(v.orientation)
+    let hull_fwd = q.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    let hull_up = q.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let hull_right = q.rotate(floki_math.vec3(0.0, 0.0, 1.0))
+
+    let rho = v.config.water_density_kg_m3
+    let g = v.config.gravity_mps2
+
+    let f_total = floki_math.vec3(0.0, -v.config.mass_kg * g, 0.0)
+    let t_total = floki_math.vec3(0.0, 0.0, 0.0)
+
+    let total_vol = 0.0
+    let total_buoy = 0.0
+    let total_slam = 0.0
+    let weighted_cb = floki_math.vec3(0.0, 0.0, 0.0)
+    let sub_sum = 0.0
+
+    // 1. Per-cell Archimedes buoyancy, quadratic anisotropic drag, keel resistance, and slamming damping.
+    for i in 0u64..n {
+        let pt = v.config.points[i]
+        let sample = samples[i]
+        let w_norm = sample.water_normal.normalized()?
+        let r_cell = q.rotate(pt.local_pos)
+        let p_cell = v.position.add(r_cell)
+
+        let half_h = 0.5 * pt.cell_height_m
+        let bottom_y = p_cell.y - half_h
+        let sub_frac = std.f64.clamp((sample.water_height_m - bottom_y) / pt.cell_height_m, 0.0, 1.0)
+        let prev_sub = v.prev_submersions[i]
+        v.prev_submersions[i] = sub_frac
+        sub_sum += sub_frac
+
+        if sub_frac <= 0.0 { continue }
+
+        let v_sub = pt.volume_m3 * sub_frac
+        let f_buoy_mag = rho * v_sub * g
+        // Submerged slice centroid sits below cell center when partially immersed.
+        let sub_center_y = bottom_y + 0.5 * sub_frac * pt.cell_height_m
+        let p_buoy = floki_math.vec3(p_cell.x, sub_center_y, p_cell.z)
+        let r_buoy = p_buoy.sub(v.position)
+
+        // Upward Archimedes buoyancy along world +Y applied at exact submerged cell centroid.
+        let f_buoy = floki_math.vec3(0.0, f_buoy_mag, 0.0)
+        f_total = f_total.add(f_buoy)
+        t_total = t_total.add(r_buoy.cross(f_buoy))
+        total_vol += v_sub
+        total_buoy += f_buoy_mag
+        weighted_cb = weighted_cb.add(p_buoy.scale(v_sub))
+
+        // Hydrodynamic relative velocity against local water current / orbital wave flow.
+        let v_cell = v.linear_vel.add(v.angular_vel.cross(r_buoy))
+        let v_rel = v_cell.sub(sample.water_velocity)
+        let v_x = v_rel.dot(hull_fwd)
+        let v_y = v_rel.dot(hull_up)
+        let v_z = v_rel.dot(hull_right)
+
+        let a_sub = pt.drag_area_m2 * sub_frac
+        // Quadratic hydrodynamic form drag plus low-speed viscous skin drag and heave wave radiation damping.
+        let lin_lon = 0.04 * rho * a_sub
+        let lin_heave = 0.42 * rho * a_sub
+        let lin_lat = 0.14 * rho * a_sub
+        let fx_drag = -0.5 * rho * pt.drag_coeff_longitudinal * a_sub * std.f64.abs(v_x) * v_x -
+            lin_lon * pt.drag_coeff_longitudinal * v_x
+        let fy_drag = -0.5 * rho * pt.drag_coeff_vertical * a_sub * std.f64.abs(v_y) * v_y -
+            lin_heave * pt.drag_coeff_vertical * v_y
+        let fz_drag = -0.5 * rho * pt.drag_coeff_lateral * a_sub * std.f64.abs(v_z) * v_z -
+            lin_lat * pt.drag_coeff_lateral * v_z
+
+        let f_drag = hull_fwd.scale(fx_drag).add(hull_up.scale(fy_drag)).add(hull_right.scale(fz_drag))
+        f_total = f_total.add(f_drag)
+        t_total = t_total.add(r_buoy.cross(f_drag))
+
+        // Wave re-entry slamming impact damping when submersion rises sharply during downward impact.
+        let dsub_dt = (sub_frac - prev_sub) / dt_s
+        let v_into_water = -v_rel.dot(w_norm)
+        if dsub_dt > 0.05 && v_into_water > 0.05 && pt.slamming_damping > 0.0 {
+            let raw_slam = pt.slamming_damping * rho * pt.drag_area_m2 * std.f64.min(dsub_dt, 8.0) * v_into_water
+            let max_slam = (0.35 * v.config.mass_kg * v_into_water) / (dt_s * n.to_f64())
+            let slam_mag = std.f64.min(raw_slam, max_slam)
+            let f_slam = w_norm.scale(slam_mag)
+            f_total = f_total.add(f_slam)
+            t_total = t_total.add(r_buoy.cross(f_slam))
+            total_slam += slam_mag
+        }
+    }
+
+    // 2. Optional submerged-triangle hull mesh hydrostatic contribution.
+    if !v.config.hull_triangles.is_empty() {
+        let mesh_h = evaluate_hull_mesh_buoyancy(
+            v.config.hull_triangles.view_of(),
+            v.position,
+            q,
+            stern_sample.water_height_m,
+            rho,
+            g,
+        )?
+        if mesh_h.buoyancy_force_n > 0.0 {
+            let f_mesh = floki_math.vec3(0.0, mesh_h.buoyancy_force_n, 0.0)
+            let r_mesh = mesh_h.center_of_buoyancy.sub(v.position)
+            f_total = f_total.add(f_mesh)
+            t_total = t_total.add(r_mesh.cross(f_mesh))
+            total_vol += mesh_h.submerged_volume_m3
+            total_buoy += mesh_h.buoyancy_force_n
+            weighted_cb = weighted_cb.add(mesh_h.center_of_buoyancy.scale(mesh_h.submerged_volume_m3))
+        }
+    }
+
+    let wetted_frac = if n > 0 { sub_sum / n.to_f64() } else if total_vol > 0.0 { 1.0 } else { 0.0 }
+
+    // 3. Wetted angular water damping (skin friction & added-mass roll/yaw/pitch damping).
+    if wetted_frac > 0.0 {
+        let w_roll = v.angular_vel.dot(hull_fwd)
+        let w_yaw = v.angular_vel.dot(hull_up)
+        let w_pitch = v.angular_vel.dot(hull_right)
+        let d_scale = std.f64.clamp(wetted_frac * 2.5, 0.0, 1.0)
+        let t_damp = hull_fwd.scale(-d_scale * v.config.angular_water_damping.x * w_roll)
+            .add(hull_up.scale(-d_scale * v.config.angular_water_damping.y * w_yaw))
+            .add(hull_right.scale(-d_scale * v.config.angular_water_damping.z * w_pitch))
+        t_total = t_total.add(t_damp)
+    }
+
+    // 4. Propeller thrust and propwash-coupled stern rudder steering.
+    let throttle = std.f64.clamp(controls.throttle, -1.0, 1.0)
+    let rudder = std.f64.clamp(controls.rudder, -1.0, 1.0)
+    let r_prop = q.rotate(v.config.propeller_mount)
+    let p_prop = v.position.add(r_prop)
+    let prop_sub = std.f64.clamp((stern_sample.water_height_m - (p_prop.y - 0.35)) / 0.50, 0.0, 1.0)
+
+    if prop_sub > 0.0 {
+        let thrust_mag = if throttle >= 0.0 {
+            throttle * v.config.max_thrust_n * prop_sub
+        } else {
+            throttle * v.config.max_reverse_thrust_n * prop_sub
+        }
+        let f_thrust = hull_fwd.scale(thrust_mag)
+        f_total = f_total.add(f_thrust)
+        t_total = t_total.add(r_prop.cross(f_thrust))
+
+        // Rudder hydrodynamic lift pushing stern port (-Z) for starboard (+1) turn.
+        let r_rud = q.rotate(v.config.rudder_mount)
+        let v_rud_world = v.linear_vel.add(v.angular_vel.cross(r_rud)).sub(stern_sample.water_velocity)
+        let v_flow_fwd = v_rud_world.dot(hull_fwd)
+        let wash = if throttle > 0.0 {
+            v.config.propwash_speed_gain * throttle *
+                std.f64.sqrt(v.config.max_thrust_n / std.f64.max(10.0, rho * std.f64.max(0.1, v.config.rudder_area_m2)))
+        } else {
+            0.0
+        }
+        let v_eff = v_flow_fwd + wash
+        let delta_r = rudder * v.config.max_rudder_angle_rad
+        if std.f64.abs(delta_r) > 1.0e-6 && std.f64.abs(v_eff) > 0.05 && v.config.rudder_area_m2 > 0.0 {
+            let cl_r = v.config.rudder_lift_slope * std.f64.sin(delta_r) * std.f64.cos(delta_r)
+            let q_rud = 0.5 * rho * v_eff * std.f64.abs(v_eff) * prop_sub
+            // Positive rudder (+1 starboard) creates portward (-hull_right) force at stern (x < 0),
+            // producing negative Y yaw torque (turning bow starboard).
+            let f_rud_lat = -q_rud * v.config.rudder_area_m2 * cl_r
+            let f_rud_drag = -0.5 * rho * v.config.rudder_area_m2 * prop_sub *
+                (0.04 + 0.9 * std.f64.sin(delta_r) * std.f64.sin(delta_r)) * std.f64.abs(v_eff) * v_eff
+            let f_rud = hull_right.scale(f_rud_lat).add(hull_fwd.scale(f_rud_drag))
+            f_total = f_total.add(f_rud)
+            t_total = t_total.add(r_rud.cross(f_rud))
+        }
+    }
+
+    // 5. 6-DoF rigid-body semi-implicit symplectic integration.
+    let inv_local = floki_math.vec3(
+        1.0 / v.config.inertia_body_kg_m2.x,
+        1.0 / v.config.inertia_body_kg_m2.y,
+        1.0 / v.config.inertia_body_kg_m2.z,
+    )
+    let i_world = floki_rigid.world_inertia(q, inv_local)
+    let i_inv = floki_rigid.world_inv_inertia(q, inv_local)
+    let gyro = v.angular_vel.cross(i_world.mul_vec(v.angular_vel))
+    let ang_accel = i_inv.mul_vec(t_total.sub(gyro))
+
+    let v_next = v.linear_vel.add(f_total.scale(dt_s / v.config.mass_kg))
+    let w_next = v.angular_vel.add(ang_accel.scale(dt_s))
+    if !v_next.is_finite() || !w_next.is_finite() {
+        fail .Invalid { field: "marine.integration_nonfinite" }
+    }
+    v.linear_vel = v_next
+    v.angular_vel = w_next
+    v.position = v.position.add(v.linear_vel.scale(dt_s))
+    v.orientation = floki_rigid.quat_integrate(q, v.angular_vel, dt_s)
+    v.last_submerged_volume_m3 = total_vol
+    v.last_buoyancy_force_n = total_buoy
+    v.last_center_of_buoyancy = if total_vol > 1.0e-12 {
+        weighted_cb.scale(1.0 / total_vol)
+    } else {
+        v.position
+    }
+    v.last_slamming_force_n = total_slam
+    v.sim_time_s += dt_s
+    v.step_count += 1
+}

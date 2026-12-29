@@ -23,7 +23,7 @@
 
 Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
-Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 30 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
+Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 31 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
@@ -189,7 +189,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 30 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace; all 25 library packages have zero host caps.
+The [workspace](workspace.blood) orders 31 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace; all 26 library packages have zero host caps.
 
 ```mermaid
 flowchart TD
@@ -216,6 +216,7 @@ flowchart TD
     pkg_engine2d["engine2d: Box2D v3 Soft Step 2D physics, chunked tilemap, sprite rig, 2D Radiance Cascades"]
     pkg_ai_nav["ai_nav: Recast/Detour NavMesh, HPA*, RVO2/ORCA crowd, RTS Flow Fields, BT/GOAP/HTN/Utility AI"]
     pkg_terrain["terrain: CDLOD heightfield, Surface Nets voxel caves, erosion/splines, foliage/wind, 2D FFT ocean, Hillaire sky/clouds"]
+    pkg_vehicle["vehicle: Pacejka MF5.2 tires, multi-wheel suspension/drivetrain, aircraft aerodynamics, Archimedes marine buoyancy"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
     pkg_render["render: CPU transport, baking, scenes"]
     pkg_verify["verify: framing, motion, provenance, ABBA"]
@@ -251,6 +252,8 @@ flowchart TD
   pkg_math --> pkg_engine2d
   pkg_graph --> pkg_ai_nav
   pkg_graph --> pkg_terrain
+  pkg_rigid --> pkg_vehicle
+  pkg_graph --> pkg_vehicle
   pkg_physics --> pkg_cinema
   pkg_rig --> pkg_cinema
   pkg_cinema --> pkg_render

@@ -1,0 +1,799 @@
+/// Multi-surface strip/panel aerodynamics and 6-DoF flight dynamics solver for `floki_vehicle`.
+///
+/// Body coordinate frame (right-handed Y-up):
+/// - `+X` nose/forward, `+Y` dorsal/up, `+Z` starboard/right wing
+/// - Positive pitch (`+Z` rotation) raises the nose
+/// - Positive roll (`+X` rotation) drops the right wing
+/// - Positive yaw (`+Y` rotation) turns the nose left (`-Z`); negative yaw turns right (`+Z`)
+///
+/// Implements:
+/// - International Standard Atmosphere (ISA) altitude air density model `rho(h)`
+/// - Pre-stall linear lift (`C_L = C_L0 + 2*pi*alpha_eff`), smooth stall peak (`alpha_stall`),
+///   post-stall flat-plate `sin(2*alpha)` lift, induced drag `C_Di = C_L^2 / (pi * AR * e)`,
+///   parasitic drag `C_D0`, and aerodynamic pitching moment `C_m`
+/// - Per-surface local airspeed `v_local = v_cm + omega x r_cp - v_wind`
+/// - Control surface deflections (left/right ailerons, elevator, rudder, flaps)
+/// - Jet and constant-power propeller thrust scaled by air density
+/// - 4th-order Runge-Kutta (RK4) 6-DoF integration with quaternion renormalization
+namespace floki_vehicle
+
+priv const ISA_RHO_SEA_LEVEL: f64 = 1.225
+priv const ISA_TEMP_SEA_LEVEL_K: f64 = 288.15
+priv const ISA_LAPSE_RATE_K_PER_M: f64 = 0.0065
+priv const ISA_GRAVITY_MPS2: f64 = 9.80665
+priv const ISA_GAS_CONST_AIR: f64 = 287.05287
+priv const ISA_TROPOPAUSE_M: f64 = 11000.0
+priv const ISA_TROPOPAUSE_TEMP_K: f64 = 216.65
+
+/// International Standard Atmosphere (ISA) air density `rho(h)` in kg/m^3.
+///
+/// Troposphere (`h <= 11,000 m`): `rho_0 * (1 - L * h / T_0)^(g / (R * L) - 1)`.
+/// Lower stratosphere (`h > 11,000 m`): isothermal exponential decay from tropopause density.
+pub fn isa_air_density(altitude_m: f64) -> f64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(altitude_m) || altitude_m < -1000.0 {
+        fail .Invalid { field: "aircraft.altitude_m" }
+    }
+    let exp_trop = ISA_GRAVITY_MPS2 / (ISA_GAS_CONST_AIR * ISA_LAPSE_RATE_K_PER_M) - 1.0
+    if altitude_m <= ISA_TROPOPAUSE_M {
+        let ratio = 1.0 - (ISA_LAPSE_RATE_K_PER_M * altitude_m) / ISA_TEMP_SEA_LEVEL_K
+        if ratio <= 0.0 { return 0.0 }
+        return ISA_RHO_SEA_LEVEL * std.f64.pow(ratio, exp_trop)
+    }
+    let trop_ratio = 1.0 - (ISA_LAPSE_RATE_K_PER_M * ISA_TROPOPAUSE_M) / ISA_TEMP_SEA_LEVEL_K
+    let rho_11 = ISA_RHO_SEA_LEVEL * std.f64.pow(trop_ratio, exp_trop)
+    let dh = altitude_m - ISA_TROPOPAUSE_M
+    let decay = std.f64.exp(-(ISA_GRAVITY_MPS2 * dh) / (ISA_GAS_CONST_AIR * ISA_TROPOPAUSE_TEMP_K))
+    std.f64.max(0.0, rho_11 * decay)
+}
+
+/// Control linkage role attached to an aerodynamic lifting surface.
+@derive(Copy, Eq, std.Json)
+pub enum ControlSurfaceKind {
+    None,
+    AileronLeft,
+    AileronRight,
+    Elevator,
+    Rudder,
+    Flap,
+}
+
+/// Airfoil polar coefficients governing pre-stall linear lift, stall break, post-stall flat-plate
+/// regime, parasitic/induced drag, and control deflection authority.
+@derive(Eq, std.Json)
+pub struct AirfoilSpec {
+    pub cl_zero: f64
+    pub lift_slope_per_rad: f64
+    pub stall_angle_rad: f64
+    pub stall_blend_rad: f64
+    pub cd_zero: f64
+    pub cd_max_flat_plate: f64
+    pub aspect_ratio: f64
+    pub oswald_efficiency: f64
+    pub cm_zero: f64
+    pub control_effectiveness: f64
+    pub max_deflection_rad: f64
+}
+
+pub fn AirfoilSpec.validate(a: AirfoilSpec) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(a.cl_zero) || !std.f64.is_finite(a.lift_slope_per_rad) || a.lift_slope_per_rad <= 0.0 {
+        fail .Invalid { field: "airfoil.lift" }
+    }
+    if !std.f64.is_finite(a.stall_angle_rad) || a.stall_angle_rad <= 0.05 || a.stall_angle_rad >= 0.85 ||
+        !std.f64.is_finite(a.stall_blend_rad) || a.stall_blend_rad <= 0.0 || a.stall_blend_rad >= a.stall_angle_rad {
+        fail .Invalid { field: "airfoil.stall" }
+    }
+    if !std.f64.is_finite(a.cd_zero) || a.cd_zero < 0.0 ||
+        !std.f64.is_finite(a.cd_max_flat_plate) || a.cd_max_flat_plate <= 0.0 ||
+        !std.f64.is_finite(a.aspect_ratio) || a.aspect_ratio <= 0.0 ||
+        !std.f64.is_finite(a.oswald_efficiency) || a.oswald_efficiency <= 0.0 || a.oswald_efficiency > 1.0 {
+        fail .Invalid { field: "airfoil.drag" }
+    }
+    if !std.f64.is_finite(a.cm_zero) || !std.f64.is_finite(a.control_effectiveness) || a.control_effectiveness < 0.0 ||
+        !std.f64.is_finite(a.max_deflection_rad) || a.max_deflection_rad < 0.0 || a.max_deflection_rad > 1.0 {
+        fail .Invalid { field: "airfoil.control" }
+    }
+}
+
+/// Cambered general-aviation main wing airfoil (`C_L = C_L0 + 2*pi*alpha_eff` pre-stall).
+pub fn AirfoilSpec.cambered_wing() -> AirfoilSpec {
+    AirfoilSpec {
+        cl_zero: 0.24,
+        lift_slope_per_rad: 2.0 * std.f64.PI,
+        stall_angle_rad: 0.2618,
+        stall_blend_rad: 0.055,
+        cd_zero: 0.018,
+        cd_max_flat_plate: 1.85,
+        aspect_ratio: 7.4,
+        oswald_efficiency: 0.80,
+        cm_zero: -0.025,
+        control_effectiveness: 0.50,
+        max_deflection_rad: 0.35,
+    }
+}
+
+/// Symmetric stabilizer / fin airfoil with higher stall margin for clean nose-down stall recovery.
+pub fn AirfoilSpec.symmetric_tail() -> AirfoilSpec {
+    AirfoilSpec {
+        cl_zero: 0.0,
+        lift_slope_per_rad: 2.0 * std.f64.PI,
+        stall_angle_rad: 0.33,
+        stall_blend_rad: 0.06,
+        cd_zero: 0.014,
+        cd_max_flat_plate: 1.80,
+        aspect_ratio: 4.2,
+        oswald_efficiency: 0.78,
+        cm_zero: 0.0,
+        control_effectiveness: 0.72,
+        max_deflection_rad: 0.45,
+    }
+}
+
+/// Evaluated aerodynamic coefficients `(C_L, C_D, C_m, stalled)` for an airfoil at `alpha_eff_rad`.
+@derive(Copy, Eq, std.Json)
+pub struct AirfoilCoeffs {
+    pub cl: f64
+    pub cd: f64
+    pub cm: f64
+    pub stalled: bool
+}
+
+/// Evaluate pre-stall linear lift, smooth stall transition, post-stall flat-plate `sin(2*alpha)`,
+/// induced drag `C_Di = C_L^2 / (pi * AR * e)`, and parasitic drag `C_D0`.
+pub fn evaluate_airfoil(spec: AirfoilSpec, alpha_eff_rad: f64) -> AirfoilCoeffs fails { floki_core.FlokiError } {
+    spec.validate()?
+    if !std.f64.is_finite(alpha_eff_rad) { fail .Invalid { field: "airfoil.alpha_eff_rad" } }
+    let abs_a = std.f64.abs(alpha_eff_rad)
+    let lo = spec.stall_angle_rad - 0.5 * spec.stall_blend_rad
+    let hi = spec.stall_angle_rad + 1.5 * spec.stall_blend_rad
+    let stall_blend = std.f64.smoothstep(lo, hi, abs_a)
+
+    let cl_lin = spec.cl_zero + spec.lift_slope_per_rad * alpha_eff_rad
+    let cl_post = 1.05 * std.f64.sin(2.0 * alpha_eff_rad)
+    let cl = cl_lin * (1.0 - stall_blend) + cl_post * stall_blend
+
+    let induced = (cl * cl) / (std.f64.PI * spec.aspect_ratio * spec.oswald_efficiency)
+    let cd_pre = spec.cd_zero + induced
+    let sin_a = std.f64.sin(alpha_eff_rad)
+    let cd_post = spec.cd_zero + spec.cd_max_flat_plate * sin_a * sin_a
+    let cd = cd_pre * (1.0 - stall_blend) + cd_post * stall_blend
+
+    // Post-stall center-of-pressure rearward shift adds mild nose-down pitching moment.
+    let cm = spec.cm_zero * (1.0 - stall_blend) - 0.08 * stall_blend * std.f64.sin(alpha_eff_rad)
+    AirfoilCoeffs { cl: cl, cd: cd, cm: cm, stalled: abs_a > spec.stall_angle_rad }
+}
+
+/// One discrete lifting or stabilizing aerodynamic panel attached to the airframe.
+@derive(Eq, std.Json)
+pub struct AeroSurface {
+    pub local_cp: floki_math.Vec3
+    pub local_normal: floki_math.Vec3
+    pub local_chord_axis: floki_math.Vec3
+    pub area_m2: f64
+    pub chord_m: f64
+    pub incidence_rad: f64
+    pub control_kind: ControlSurfaceKind
+    pub airfoil: AirfoilSpec
+}
+
+pub fn AeroSurface.validate(s: AeroSurface) -> () fails { floki_core.FlokiError } {
+    if !s.local_cp.is_finite() || !s.local_normal.is_finite() || !s.local_chord_axis.is_finite() {
+        fail .Invalid { field: "aero_surface.geometry" }
+    }
+    let n = s.local_normal.normalized()?
+    let c = s.local_chord_axis.normalized()?
+    if std.f64.abs(n.dot(c)) > 0.1 {
+        fail .Invalid { field: "aero_surface.non_orthogonal" }
+    }
+    if !std.f64.is_finite(s.area_m2) || s.area_m2 <= 0.0 ||
+        !std.f64.is_finite(s.chord_m) || s.chord_m <= 0.0 ||
+        !std.f64.is_finite(s.incidence_rad) || std.f64.abs(s.incidence_rad) > 0.5 {
+        fail .Invalid { field: "aero_surface.dimensions" }
+    }
+    s.airfoil.validate()?
+}
+
+/// Propulsion engine type determining airspeed and altitude density thrust lapse.
+@derive(Copy, Eq, std.Json)
+pub enum PropulsionKind {
+    Jet,
+    Propeller,
+}
+
+/// Engine thrust specification mounted on the airframe.
+@derive(Eq, std.Json)
+pub struct PropulsionSpec {
+    pub kind: PropulsionKind
+    pub max_thrust_n: f64
+    pub max_power_w: f64
+    pub prop_efficiency: f64
+    pub local_mount: floki_math.Vec3
+    pub local_thrust_dir: floki_math.Vec3
+}
+
+pub fn PropulsionSpec.validate(p: PropulsionSpec) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(p.max_thrust_n) || p.max_thrust_n < 0.0 ||
+        !std.f64.is_finite(p.max_power_w) || p.max_power_w < 0.0 ||
+        !std.f64.is_finite(p.prop_efficiency) || p.prop_efficiency <= 0.0 || p.prop_efficiency > 1.0 {
+        fail .Invalid { field: "aircraft.propulsion" }
+    }
+    if !p.local_mount.is_finite() || !p.local_thrust_dir.is_finite() {
+        fail .Invalid { field: "aircraft.propulsion.mount" }
+    }
+    let _ = p.local_thrust_dir.normalized()?
+}
+
+/// Pilot flight control inputs.
+@derive(Copy, Eq, std.Json)
+pub struct FlightControls {
+    pub throttle: f64 = 0.0
+    /// Elevator command in `[-1, 1]`; `+1` pitches nose up (`+Z`).
+    pub elevator: f64 = 0.0
+    /// Aileron command in `[-1, 1]`; `+1` rolls right (`+X`).
+    pub aileron: f64 = 0.0
+    /// Rudder command in `[-1, 1]`; `+1` yaws nose right (`-Y`).
+    pub rudder: f64 = 0.0
+    /// Flap deployment in `[0, 1]`.
+    pub flaps: f64 = 0.0
+}
+
+pub fn FlightControls.validate(c: FlightControls) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(c.throttle) || !std.f64.is_finite(c.elevator) ||
+        !std.f64.is_finite(c.aileron) || !std.f64.is_finite(c.rudder) || !std.f64.is_finite(c.flaps) {
+        fail .Invalid { field: "aircraft.controls" }
+    }
+}
+
+/// Per-surface evaluated aerodynamic telemetry from the most recent flight step.
+@derive(Copy, Eq, std.Json)
+pub struct AeroSample {
+    pub alpha_rad: f64
+    pub cl: f64
+    pub cd: f64
+    pub cm: f64
+    pub lift_n: f64
+    pub drag_n: f64
+    pub stalled: bool
+}
+
+pub fn AeroSample.zero() -> AeroSample {
+    AeroSample { alpha_rad: 0.0, cl: 0.0, cd: 0.0, cm: 0.0, lift_n: 0.0, drag_n: 0.0, stalled: false }
+}
+
+/// Complete rigid-body and multi-surface aerodynamic configuration for an aircraft.
+@derive(Eq, std.Json)
+pub struct AircraftConfig {
+    pub mass_kg: f64
+    pub inertia_body_kg_m2: floki_math.Vec3
+    pub gravity_mps2: f64 = 9.80665
+    pub fuselage_drag_area_m2: f64
+    pub surfaces: Vec<AeroSurface>
+    pub propulsion: PropulsionSpec
+}
+
+pub fn AircraftConfig.validate(c: AircraftConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(c.mass_kg) || c.mass_kg <= 0.0 {
+        fail .Invalid { field: "aircraft.mass_kg" }
+    }
+    if !c.inertia_body_kg_m2.is_finite() || c.inertia_body_kg_m2.x <= 0.0 ||
+        c.inertia_body_kg_m2.y <= 0.0 || c.inertia_body_kg_m2.z <= 0.0 {
+        fail .Invalid { field: "aircraft.inertia_body_kg_m2" }
+    }
+    if !std.f64.is_finite(c.gravity_mps2) || c.gravity_mps2 < 0.0 ||
+        !std.f64.is_finite(c.fuselage_drag_area_m2) || c.fuselage_drag_area_m2 < 0.0 {
+        fail .Invalid { field: "aircraft.aero_gravity" }
+    }
+    if c.surfaces.is_empty() { fail .Invalid { field: "aircraft.surfaces" } }
+    for s in c.surfaces { s.validate()? }
+    c.propulsion.validate()?
+}
+
+/// Statically stable general-aviation single-engine trainer preset.
+pub fn AircraftConfig.trainer() -> AircraftConfig {
+    let wing = AirfoilSpec.cambered_wing()
+    let tail = AirfoilSpec.symmetric_tail()
+    AircraftConfig {
+        mass_kg: 1100.0,
+        inertia_body_kg_m2: floki_math.vec3(1285.0, 2667.0, 1825.0),
+        gravity_mps2: 9.80665,
+        fuselage_drag_area_m2: 0.42,
+        surfaces: [
+            // 0: Left main wing (with left aileron)
+            AeroSurface {
+                local_cp: floki_math.vec3(-0.12, 0.20, -2.70),
+                local_normal: floki_math.vec3(0.0, 1.0, 0.0),
+                local_chord_axis: floki_math.vec3(1.0, 0.0, 0.0),
+                area_m2: 8.1,
+                chord_m: 1.50,
+                incidence_rad: 0.025,
+                control_kind: .AileronLeft,
+                airfoil: wing.clone(),
+            },
+            // 1: Right main wing (with right aileron)
+            AeroSurface {
+                local_cp: floki_math.vec3(-0.12, 0.20, 2.70),
+                local_normal: floki_math.vec3(0.0, 1.0, 0.0),
+                local_chord_axis: floki_math.vec3(1.0, 0.0, 0.0),
+                area_m2: 8.1,
+                chord_m: 1.50,
+                incidence_rad: 0.025,
+                control_kind: .AileronRight,
+                airfoil: wing.clone(),
+            },
+            // 2: Horizontal stabilizer + elevator
+            AeroSurface {
+                local_cp: floki_math.vec3(-4.50, 0.15, 0.0),
+                local_normal: floki_math.vec3(0.0, 1.0, 0.0),
+                local_chord_axis: floki_math.vec3(1.0, 0.0, 0.0),
+                area_m2: 3.2,
+                chord_m: 0.90,
+                incidence_rad: -0.018,
+                control_kind: .Elevator,
+                airfoil: tail.clone(),
+            },
+            // 3: Vertical fin + rudder
+            AeroSurface {
+                local_cp: floki_math.vec3(-4.50, 0.75, 0.0),
+                local_normal: floki_math.vec3(0.0, 0.0, 1.0),
+                local_chord_axis: floki_math.vec3(1.0, 0.0, 0.0),
+                area_m2: 1.9,
+                chord_m: 1.05,
+                incidence_rad: 0.0,
+                control_kind: .Rudder,
+                airfoil: tail.clone(),
+            },
+        ],
+        propulsion: PropulsionSpec {
+            kind: .Propeller,
+            max_thrust_n: 4200.0,
+            max_power_w: 185000.0,
+            prop_efficiency: 0.82,
+            local_mount: floki_math.vec3(1.80, 0.0, 0.0),
+            local_thrust_dir: floki_math.vec3(1.0, 0.0, 0.0),
+        },
+    }
+}
+
+/// Straight-and-level cruise trim solution solved for target speed and altitude.
+@derive(Eq, std.Json)
+pub struct TrimSolution {
+    pub pitch_rad: f64
+    pub controls: FlightControls
+    pub residual_lift_n: f64
+    pub residual_drag_n: f64
+    pub residual_pitch_nm: f64
+}
+
+/// Live 6-DoF aircraft simulation state.
+@derive(Eq, std.Json)
+pub struct Aircraft {
+    pub config: AircraftConfig
+    pub position: floki_math.Vec3
+    pub orientation: floki_math.Quat
+    pub linear_vel: floki_math.Vec3
+    pub angular_vel: floki_math.Vec3
+    pub wind_world: floki_math.Vec3
+    pub last_air_density: f64
+    pub last_thrust_n: f64
+    pub last_surface_samples: Vec<AeroSample>
+    pub sim_time_s: f64
+    pub step_count: u64
+}
+
+pub fn Aircraft.new(
+    config: AircraftConfig,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    linear_vel: floki_math.Vec3,
+) -> Aircraft fails { floki_core.FlokiError } {
+    config.validate()?
+    if !position.is_finite() || !linear_vel.is_finite() {
+        fail .Invalid { field: "aircraft.state" }
+    }
+    let q = orientation.normalized()?
+    let rho = isa_air_density(position.y)?
+    let samples: Vec<AeroSample> = []
+    for _ in 0u64..config.surfaces.len() { samples.push(AeroSample.zero()) }
+    Aircraft {
+        config: config.clone(),
+        position: position,
+        orientation: q,
+        linear_vel: linear_vel,
+        angular_vel: floki_math.vec3(0.0, 0.0, 0.0),
+        wind_world: floki_math.vec3(0.0, 0.0, 0.0),
+        last_air_density: rho,
+        last_thrust_n: 0.0,
+        last_surface_samples: samples,
+        sim_time_s: 0.0,
+        step_count: 0,
+    }
+}
+
+pub fn Aircraft.set_wind(mut a: Aircraft, wind_world: floki_math.Vec3) -> () fails { floki_core.FlokiError } {
+    if !wind_world.is_finite() { fail .Invalid { field: "aircraft.wind" } }
+    a.wind_world = wind_world
+}
+
+/// Pitch angle in radians (`+` nose up).
+pub fn Aircraft.pitch_rad(a: Aircraft) -> f64 {
+    let fwd = a.orientation.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    std.f64.atan2(fwd.y, std.f64.hypot(fwd.x, fwd.z))
+}
+
+/// Roll angle in radians (`+` right wing down).
+pub fn Aircraft.roll_rad(a: Aircraft) -> f64 {
+    let up = a.orientation.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let right = a.orientation.rotate(floki_math.vec3(0.0, 0.0, 1.0))
+    std.f64.atan2(-right.y, up.y)
+}
+
+/// Altitude above sea level (m).
+pub fn Aircraft.altitude_m(a: Aircraft) -> f64 { a.position.y }
+
+/// True airspeed magnitude (m/s).
+pub fn Aircraft.airspeed_mps(a: Aircraft) -> f64 { a.linear_vel.sub(a.wind_world).length() }
+
+/// Convert the airframe pose to a `floki_graph.TransformMm` Large World Coordinate transform.
+pub fn Aircraft.to_transform_mm(a: Aircraft) -> floki_graph.TransformMm fails { floki_core.FlokiError } {
+    if !a.position.is_finite() { fail .Invalid { field: "aircraft.position" } }
+    let limit = 1.0e14
+    if std.f64.abs(a.position.x) > limit || std.f64.abs(a.position.y) > limit || std.f64.abs(a.position.z) > limit {
+        fail .OutOfRange
+    }
+    let pos_mm = floki_graph.point_mm(
+        std.f64.floor(a.position.x * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(a.position.y * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(a.position.z * 1000.0 + 0.5).to_i64(),
+    )
+    let tf = floki_graph.TransformMm {
+        pos_mm: pos_mm,
+        rotation: a.orientation.normalized()?,
+        scale: floki_math.vec3(1.0, 1.0, 1.0),
+    }
+    tf.validate()?
+    tf
+}
+
+/// Resolve the aircraft's current `floki_graph.CellCoord` inside a WorldPartition grid.
+pub fn Aircraft.world_cell(a: Aircraft, cell_size_mm: i64) -> floki_graph.CellCoord fails { floki_core.FlokiError } {
+    let tf = a.to_transform_mm()?
+    floki_graph.cell_of_point(tf.pos_mm, cell_size_mm)?
+}
+
+/// Compute a bit-exact deterministic 64-character BLAKE3 hex digest of the full aircraft state.
+pub fn Aircraft.blake3_hex(a: Aircraft) -> str {
+    let buf = std.bytes.Bytes.with_capacity(192 + a.last_surface_samples.len() * 48)
+    push_vec3_canonical(mut buf, a.position)
+    push_f64_canonical(mut buf, a.orientation.x)
+    push_f64_canonical(mut buf, a.orientation.y)
+    push_f64_canonical(mut buf, a.orientation.z)
+    push_f64_canonical(mut buf, a.orientation.w)
+    push_vec3_canonical(mut buf, a.linear_vel)
+    push_vec3_canonical(mut buf, a.angular_vel)
+    push_f64_canonical(mut buf, a.last_air_density)
+    push_f64_canonical(mut buf, a.last_thrust_n)
+    buf.push_u64_le(a.step_count)
+    for s in a.last_surface_samples {
+        push_f64_canonical(mut buf, s.alpha_rad)
+        push_f64_canonical(mut buf, s.cl)
+        push_f64_canonical(mut buf, s.cd)
+        push_f64_canonical(mut buf, s.lift_n)
+        push_f64_canonical(mut buf, s.drag_n)
+        buf.push_byte(if s.stalled { 1 } else { 0 })
+    }
+    std.enc.hex_str(std.hash.blake3(buf.view_of()))
+}
+
+priv struct AeroEval {
+    priv force_world: floki_math.Vec3
+    priv torque_world: floki_math.Vec3
+    priv air_density: f64
+    priv thrust_n: f64
+    priv samples: Vec<AeroSample>
+}
+
+priv fn control_deflection_delta_alpha(surface: AeroSurface, controls: FlightControls) -> (f64, f64) {
+    let eff = surface.airfoil.control_effectiveness * surface.airfoil.max_deflection_rad
+    let flaps = std.f64.clamp(controls.flaps, 0.0, 1.0)
+    match surface.control_kind {
+        .None => (0.0, 0.0),
+        .AileronLeft => (std.f64.clamp(controls.aileron, -1.0, 1.0) * eff + 0.35 * flaps * eff, 0.03 * flaps),
+        .AileronRight => (-std.f64.clamp(controls.aileron, -1.0, 1.0) * eff + 0.35 * flaps * eff, 0.03 * flaps),
+        .Elevator => (-std.f64.clamp(controls.elevator, -1.0, 1.0) * eff, 0.0),
+        .Rudder => (-std.f64.clamp(controls.rudder, -1.0, 1.0) * eff, 0.0),
+        .Flap => (flaps * eff, 0.06 * flaps),
+    }
+}
+
+priv fn evaluate_propulsion(
+    prop: PropulsionSpec,
+    throttle: f64,
+    rho: f64,
+    forward_airspeed_mps: f64,
+) -> f64 {
+    let t = std.f64.clamp(throttle, 0.0, 1.0)
+    if t <= 0.0 || rho <= 0.0 { return 0.0 }
+    let sigma = rho / ISA_RHO_SEA_LEVEL
+    match prop.kind {
+        .Jet => t * prop.max_thrust_n * std.f64.pow(sigma, 0.70),
+        .Propeller => {
+            let v_eff = std.f64.max(std.f64.abs(forward_airspeed_mps), 12.0)
+            let power_thrust = (t * prop.prop_efficiency * prop.max_power_w * sigma) / v_eff
+            std.f64.min(power_thrust, t * prop.max_thrust_n * sigma)
+        },
+    }
+}
+
+priv fn evaluate_aircraft_forces(
+    config: AircraftConfig,
+    pos: floki_math.Vec3,
+    q_in: floki_math.Quat,
+    vel: floki_math.Vec3,
+    omega: floki_math.Vec3,
+    wind: floki_math.Vec3,
+    controls: FlightControls,
+) -> AeroEval fails { floki_core.FlokiError } {
+    let q = floki_rigid.quat_normalize(q_in)
+    let rho = isa_air_density(pos.y)?
+    let f_total = floki_math.vec3(0.0, -config.mass_kg * config.gravity_mps2, 0.0)
+    let t_total = floki_math.vec3(0.0, 0.0, 0.0)
+    let samples: Vec<AeroSample> = []
+
+    // Multi-surface strip/panel aerodynamic forces and moments.
+    for surface in config.surfaces {
+        let r_cp = q.rotate(surface.local_cp)
+        let fwd_w = q.rotate(surface.local_chord_axis.normalized()?)
+        let up_w = q.rotate(surface.local_normal.normalized()?)
+        let span_w = fwd_w.cross(up_w)
+
+        // Local airspeed including rotational velocity omega x r_cp and ambient wind.
+        let v_local = vel.add(omega.cross(r_cp)).sub(wind)
+        let v_forward = v_local.dot(fwd_w)
+        let v_up = v_local.dot(up_w)
+        let speed_sq = v_forward * v_forward + v_up * v_up
+        let speed = std.f64.sqrt(speed_sq)
+
+        if speed < 1.0e-4 || rho <= 0.0 {
+            samples.push(AeroSample.zero())
+            continue
+        }
+
+        let alpha = std.f64.atan2(-v_up, v_forward)
+        let (delta_alpha, extra_cd) = control_deflection_delta_alpha(surface, controls)
+        let alpha_eff = alpha + surface.incidence_rad + delta_alpha
+        let coeffs = evaluate_airfoil(surface.airfoil, alpha_eff)?
+        let cd = coeffs.cd + extra_cd
+
+        let q_dyn = 0.5 * rho * speed_sq
+        let lift_mag = q_dyn * surface.area_m2 * coeffs.cl
+        let drag_mag = q_dyn * surface.area_m2 * cd
+
+        let v_plane = fwd_w.scale(v_forward).add(up_w.scale(v_up))
+        let drag_dir = v_plane.scale(-1.0 / speed)
+        let lift_dir = fwd_w.scale(-v_up / speed).add(up_w.scale(v_forward / speed))
+
+        let f_surf = lift_dir.scale(lift_mag).add(drag_dir.scale(drag_mag))
+        let m_pitch = span_w.scale(q_dyn * surface.area_m2 * surface.chord_m * coeffs.cm)
+        f_total = f_total.add(f_surf)
+        t_total = t_total.add(r_cp.cross(f_surf)).add(m_pitch)
+
+        samples.push(AeroSample {
+            alpha_rad: alpha,
+            cl: coeffs.cl,
+            cd: cd,
+            cm: coeffs.cm,
+            lift_n: lift_mag,
+            drag_n: drag_mag,
+            stalled: coeffs.stalled,
+        })
+    }
+
+    // Fuselage parasitic drag opposing true airspeed.
+    let v_air_cm = vel.sub(wind)
+    let cm_speed = v_air_cm.length()
+    if cm_speed > 1.0e-4 && rho > 0.0 {
+        let fuse_drag = 0.5 * rho * config.fuselage_drag_area_m2 * cm_speed * cm_speed
+        f_total = f_total.sub(v_air_cm.scale(fuse_drag / cm_speed))
+    }
+
+    // Propulsion thrust at engine mount.
+    let thrust_dir_w = q.rotate(config.propulsion.local_thrust_dir.normalized()?)
+    let fwd_airspeed = v_air_cm.dot(thrust_dir_w)
+    let thrust_mag = evaluate_propulsion(config.propulsion, controls.throttle, rho, fwd_airspeed)
+    let f_thrust = thrust_dir_w.scale(thrust_mag)
+    let r_eng = q.rotate(config.propulsion.local_mount)
+    f_total = f_total.add(f_thrust)
+    t_total = t_total.add(r_eng.cross(f_thrust))
+
+    AeroEval {
+        force_world: f_total,
+        torque_world: t_total,
+        air_density: rho,
+        thrust_n: thrust_mag,
+        samples: samples,
+    }
+}
+
+/// Solve straight-and-level cruise trim `(pitch_rad, elevator, throttle)` at `speed_mps` and `altitude_m`.
+pub fn AircraftConfig.compute_level_trim(
+    config: AircraftConfig,
+    speed_mps: f64,
+    altitude_m: f64,
+) -> TrimSolution fails { floki_core.FlokiError } {
+    config.validate()?
+    if !std.f64.is_finite(speed_mps) || speed_mps <= 5.0 {
+        fail .Invalid { field: "aircraft.trim.speed_mps" }
+    }
+    let _ = isa_air_density(altitude_m)?
+    let pos = floki_math.vec3(0.0, altitude_m, 0.0)
+    let vel = floki_math.vec3(speed_mps, 0.0, 0.0)
+    let zero_v = floki_math.vec3(0.0, 0.0, 0.0)
+    let z_axis = floki_math.vec3(0.0, 0.0, 1.0)
+
+    let pitch = 0.01
+    let elev = 0.0
+    let throt = 0.55
+
+    // Alternating coordinate refinement over (pitch -> F_y=0, elevator -> M_z=0, throttle -> F_x=0).
+    for _ in 0u64..18u64 {
+        // 1. Bisect pitch in [-0.15, 0.22] to zero vertical force F_y.
+        let p_lo = -0.15
+        let p_hi = 0.22
+        for _ in 0u64..28u64 {
+            let p_mid = 0.5 * (p_lo + p_hi)
+            let q = floki_math.axis_angle(z_axis, p_mid)?
+            let ctrl = FlightControls { throttle: throt, elevator: elev }
+            let ev = evaluate_aircraft_forces(config, pos, q, vel, zero_v, zero_v, ctrl)?
+            if ev.force_world.y < 0.0 { p_lo = p_mid } else { p_hi = p_mid }
+        }
+        pitch = 0.5 * (p_lo + p_hi)
+
+        // 2. Bisect elevator in [-1.0, 1.0] to zero pitching moment M_z (elevator > 0 gives +M_z).
+        let e_lo = -1.0
+        let e_hi = 1.0
+        let q_p = floki_math.axis_angle(z_axis, pitch)?
+        for _ in 0u64..28u64 {
+            let e_mid = 0.5 * (e_lo + e_hi)
+            let ctrl = FlightControls { throttle: throt, elevator: e_mid }
+            let ev = evaluate_aircraft_forces(config, pos, q_p, vel, zero_v, zero_v, ctrl)?
+            if ev.torque_world.z < 0.0 { e_lo = e_mid } else { e_hi = e_mid }
+        }
+        elev = 0.5 * (e_lo + e_hi)
+
+        // 3. Bisect throttle in [0.0, 1.0] to zero longitudinal force F_x.
+        let t_lo = 0.0
+        let t_hi = 1.0
+        for _ in 0u64..28u64 {
+            let t_mid = 0.5 * (t_lo + t_hi)
+            let ctrl = FlightControls { throttle: t_mid, elevator: elev }
+            let ev = evaluate_aircraft_forces(config, pos, q_p, vel, zero_v, zero_v, ctrl)?
+            if ev.force_world.x < 0.0 { t_lo = t_mid } else { t_hi = t_mid }
+        }
+        throt = 0.5 * (t_lo + t_hi)
+    }
+
+    let q_final = floki_math.axis_angle(z_axis, pitch)?
+    let controls = FlightControls { throttle: throt, elevator: elev }
+    let final_ev = evaluate_aircraft_forces(config, pos, q_final, vel, zero_v, zero_v, controls)?
+    TrimSolution {
+        pitch_rad: pitch,
+        controls: controls,
+        residual_lift_n: final_ev.force_world.y,
+        residual_drag_n: final_ev.force_world.x,
+        residual_pitch_nm: final_ev.torque_world.z,
+    }
+}
+
+priv struct Rk4Deriv {
+    priv dp: floki_math.Vec3
+    priv dq: floki_math.Quat
+    priv dv: floki_math.Vec3
+    priv dw: floki_math.Vec3
+}
+
+priv fn quat_deriv(q: floki_math.Quat, w: floki_math.Vec3) -> floki_math.Quat {
+    let wq = floki_math.Quat { x: w.x, y: w.y, z: w.z, w: 0.0 }
+    let p = wq.mul(q)
+    floki_math.Quat { x: 0.5 * p.x, y: 0.5 * p.y, z: 0.5 * p.z, w: 0.5 * p.w }
+}
+
+priv fn quat_add_scaled(q: floki_math.Quat, dq: floki_math.Quat, s: f64) -> floki_math.Quat {
+    floki_rigid.quat_normalize(floki_math.Quat {
+        x: q.x + dq.x * s,
+        y: q.y + dq.y * s,
+        z: q.z + dq.z * s,
+        w: q.w + dq.w * s,
+    })
+}
+
+priv fn aircraft_deriv(
+    config: AircraftConfig,
+    inv_local: floki_math.Vec3,
+    pos: floki_math.Vec3,
+    q: floki_math.Quat,
+    vel: floki_math.Vec3,
+    omega: floki_math.Vec3,
+    wind: floki_math.Vec3,
+    controls: FlightControls,
+) -> Rk4Deriv fails { floki_core.FlokiError } {
+    let ev = evaluate_aircraft_forces(config, pos, q, vel, omega, wind, controls)?
+    let i_world = floki_rigid.world_inertia(q, inv_local)
+    let i_inv = floki_rigid.world_inv_inertia(q, inv_local)
+    let gyro = omega.cross(i_world.mul_vec(omega))
+    let dw = i_inv.mul_vec(ev.torque_world.sub(gyro))
+    Rk4Deriv {
+        dp: vel,
+        dq: quat_deriv(q, omega),
+        dv: ev.force_world.scale(1.0 / config.mass_kg),
+        dw: dw,
+    }
+}
+
+/// Advance the aircraft by `dt_s` using 4th-order Runge-Kutta (RK4) 6-DoF rigid-body integration
+/// with quaternion renormalization.
+pub fn Aircraft.step(
+    mut a: Aircraft,
+    controls: FlightControls,
+    dt_s: f64,
+) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 || dt_s > 0.1 {
+        fail .Invalid { field: "aircraft.dt_s" }
+    }
+    controls.validate()?
+
+    let inv_local = floki_math.vec3(
+        1.0 / a.config.inertia_body_kg_m2.x,
+        1.0 / a.config.inertia_body_kg_m2.y,
+        1.0 / a.config.inertia_body_kg_m2.z,
+    )
+    let p0 = a.position
+    let q0 = floki_rigid.quat_normalize(a.orientation)
+    let v0 = a.linear_vel
+    let w0 = a.angular_vel
+    let half_dt = 0.5 * dt_s
+
+    let k1 = aircraft_deriv(a.config, inv_local, p0, q0, v0, w0, a.wind_world, controls)?
+
+    let p2 = p0.add(k1.dp.scale(half_dt))
+    let q2 = quat_add_scaled(q0, k1.dq, half_dt)
+    let v2 = v0.add(k1.dv.scale(half_dt))
+    let w2 = w0.add(k1.dw.scale(half_dt))
+    let k2 = aircraft_deriv(a.config, inv_local, p2, q2, v2, w2, a.wind_world, controls)?
+
+    let p3 = p0.add(k2.dp.scale(half_dt))
+    let q3 = quat_add_scaled(q0, k2.dq, half_dt)
+    let v3 = v0.add(k2.dv.scale(half_dt))
+    let w3 = w0.add(k2.dw.scale(half_dt))
+    let k3 = aircraft_deriv(a.config, inv_local, p3, q3, v3, w3, a.wind_world, controls)?
+
+    let p4 = p0.add(k3.dp.scale(dt_s))
+    let q4 = quat_add_scaled(q0, k3.dq, dt_s)
+    let v4 = v0.add(k3.dv.scale(dt_s))
+    let w4 = w0.add(k3.dw.scale(dt_s))
+    let k4 = aircraft_deriv(a.config, inv_local, p4, q4, v4, w4, a.wind_world, controls)?
+
+    let s = dt_s / 6.0
+    let p_next = p0.add(k1.dp.add(k2.dp.scale(2.0)).add(k3.dp.scale(2.0)).add(k4.dp).scale(s))
+    let v_next = v0.add(k1.dv.add(k2.dv.scale(2.0)).add(k3.dv.scale(2.0)).add(k4.dv).scale(s))
+    let w_next = w0.add(k1.dw.add(k2.dw.scale(2.0)).add(k3.dw.scale(2.0)).add(k4.dw).scale(s))
+    let q_next = floki_rigid.quat_normalize(floki_math.Quat {
+        x: q0.x + s * (k1.dq.x + 2.0 * k2.dq.x + 2.0 * k3.dq.x + k4.dq.x),
+        y: q0.y + s * (k1.dq.y + 2.0 * k2.dq.y + 2.0 * k3.dq.y + k4.dq.y),
+        z: q0.z + s * (k1.dq.z + 2.0 * k2.dq.z + 2.0 * k3.dq.z + k4.dq.z),
+        w: q0.w + s * (k1.dq.w + 2.0 * k2.dq.w + 2.0 * k3.dq.w + k4.dq.w),
+    })
+
+    if !p_next.is_finite() || !v_next.is_finite() || !w_next.is_finite() || !q_next.is_finite() {
+        fail .Invalid { field: "aircraft.integration_nonfinite" }
+    }
+    a.position = p_next
+    a.orientation = q_next
+    a.linear_vel = v_next
+    a.angular_vel = w_next
+
+    let telemetry = evaluate_aircraft_forces(a.config, a.position, a.orientation, a.linear_vel, a.angular_vel, a.wind_world, controls)?
+    a.last_air_density = telemetry.air_density
+    a.last_thrust_n = telemetry.thrust_n
+    a.last_surface_samples = telemetry.samples
+    a.sim_time_s += dt_s
+    a.step_count += 1
+}
