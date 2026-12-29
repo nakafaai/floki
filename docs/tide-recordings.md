@@ -1,6 +1,6 @@
 # Tide Tower recording credits
 
-Tide Tower uses location recordings and recorded Foley at their original pitch. The [bank](../pkg/audio/tide_bank.blood) holds 5,460,000 stereo pairs, or 43,680,000 bytes. Keep the downloads and prepared cuts in separate directories outside the source tree and game installation. No media is bundled.
+Tide Tower uses location recordings and recorded Foley at their original pitch. The [bank](../pkg/audio/tide_bank.blood) holds 6,228,000 stereo pairs, or 49,824,000 bytes. Keep the downloads and prepared cuts in separate directories outside the source tree and game installation. No media is bundled.
 
 ## Sources
 
@@ -17,6 +17,7 @@ Each Freesound page identified its recording as [CC0 1.0](https://creativecommon
 | [`221932.mp3`](https://cdn.freesound.org/previews/221/221932_2737063-hq.mp3) | peridactyloptrix | [Continuous mechanical whir](https://freesound.org/people/peridactyloptrix/sounds/221932/) | `9b2059b67f1b1e63c15d529229fcf4d1d41af9a56b6c5364b5dcc6969d2841c6` |
 | [`796396.mp3`](https://cdn.freesound.org/previews/796/796396_1481531-hq.mp3) | richwise | [Whistling wind at marina](https://freesound.org/people/richwise/sounds/796396/) | `4e5934e6d3f449b16d47d7084e8d17629b779cb2ffa7d97ada2a1c6a29b400c6` |
 | [`530186.mp3`](https://cdn.freesound.org/previews/530/530186_1661766-hq.mp3) | felix.blume | [Wave on the rocks in Dinard (Britain, France)](https://freesound.org/people/felix.blume/sounds/530186/) | `ddfb4cf9e41d6b77b6a83a5846a4758bc2c1f809fb145a1d8ba7e612bbb01c85` |
+| [`254125.mp3`](https://cdn.freesound.org/previews/254/254125_3530854-hq.mp3) | clif_creates | [Harbor Ambience 1](https://freesound.org/people/clif_creates/sounds/254125/) | `d59316bc1e39d43cbdac7a0fad4c12083e91b27d6988e4626b0c224dcd8e917d` |
 | [`583348.mp3`](https://cdn.freesound.org/previews/583/583348_9395330-hq.mp3) | Fission9 | [Rock Splash](https://freesound.org/people/Fission9/sounds/583348/) | `b782b47618a73a019ebc6a2925053e7cf8df70ce92eff3953667bb5c14971cbc` |
 | [`843339.mp3`](https://cdn.freesound.org/previews/843/843339_16682330-hq.mp3) | loganzsound | [Concrete Breaks Several Denoised](https://freesound.org/people/loganzsound/sounds/843339/) | `62c99bed763b6c8cc7c5d75480dbf63ef35b628c7c4cc255dfbf4f71c150802f` |
 
@@ -39,6 +40,7 @@ ffmpeg -nostdin -n -v error -xerror -threads 1 -filter_threads 1 -i 521590.mp3 -
 | `plant.f32` | 221932 | 192000 | 720000 | `04319ad566fa14e2501bd5fe57de54cd99d3fcf0eacec8d862f6c67739917c79` |
 | `wind.f32` | 796396 | 60000 | 1164000 | `121836da90a228e5ec4842e21a44710bf940498824f8477ee3230d8d26fb7ea9` |
 | `surf.f32` | 530186 | 864000 | 2448000 | `dffa8f7de48692a01c27433dfb665e0eca5d1b4aa789b77614ef6dd54f367de9` |
+| `harbor.f32` | 254125 | 96000 | 864000 | `73c2af632dbd450711f42e3e653e5584f08cfebffdb572405b350af817989e0a` |
 | `splash.f32` | 583348 | 0 | 144000 | `a28174a2214a865f9b7d63831edbaf2b8941d2f4c99a87edf89a7c6d1d8e7e50` |
 | `debris.f32` | 843339 | 0 | 408000 | `3d327001a9d398e4faa51cdf0dc802fc51cd62f3cd52072e4db06b9052578310` |
 
