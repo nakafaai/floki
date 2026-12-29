@@ -60,6 +60,8 @@ The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SH
 
 The two original Floki wordmarks for [dark](assets/floki-dark.svg) and [light](assets/floki-light.svg) backgrounds use vector paths and local gradients. They contain no fonts, embedded images, scripts or external resources. Check each theme at small sizes and review both the XML and the corresponding blob pin when editing the artwork.
 
+The three film study stills ([Spindrift](assets/spindrift.png), [Cinder](assets/cinder.png), and [Patina](assets/patina.png)) are Windows DXR frames produced by the [film study pipeline](film-studies.md). Each PNG has an exact path and Git blob pin in the source inventory; updates require fresh render evidence and pin review.
+
 The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple_encode_abi.blood) declares 48 framework symbols and seven selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
 
 ## Native v1 entry points

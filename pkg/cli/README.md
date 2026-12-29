@@ -367,7 +367,7 @@ The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Obj
 
 The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. It checks both camera clocks and the first sample of each contact against the same exposure.
 
-The four [Helio previews](../../docs/helio.md) and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md) and [security policy](../../.github/SECURITY.md) at their published paths.
+The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md) and [security policy](../../.github/SECURITY.md) at their published paths.
 
 ## Review a Windows v1 frame plan
 
