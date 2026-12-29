@@ -1,14 +1,14 @@
 # Field recordings for Spindrift, Cinder and Patina
 
-Each five-second edit uses recorded sound alone. The timeline starts at zero and spans 150 frames at 30 Hz, or 240,000 stereo pairs at 48 kHz. The [cut list](../pkg/audio/field_edits.blood) sets every gain, pan, fade and offset. No take is looped, pitch-shifted or stretched.
+Each five-second edit uses recorded sound alone. The timeline starts at zero and spans 150 frames at 30 Hz, or 240,000 stereo pairs at 48 kHz. The [cut list](../pkg/audio/field_edits.blood) sets each layer's gain, stereo balance, fade and offset. No take is looped, pitch-shifted or stretched.
 
 | Film | Picture frame | Pair | Sound |
 | --- | ---: | ---: | --- |
-| Spindrift | 60 | 96,000 | The first wash drains away. A close wave in Dinard and a break on rocks in Florida crest together over a distant Brittany shore. |
+| Spindrift | 60 | 96,000 | The first wash drains away. Close water in Dinard overlaps a breaking wave in Florida and a distant Brittany shore. |
 | Cinder | 66 | 105,600 | A wet log pops between smaller wood snaps. A second fire supplies the low draught and steam from hot wood rises behind the split. |
 | Patina | 75 | 120,000 | Rain on metal and water from a drainpipe sit in front of a harbour. A separate drop on metal supplies the ring of the instrument. |
 
-These positions locate the featured contact in each edit. The metal recording includes 2,400 pairs of lead-in. It is Foley for brass. The recordist does not identify the alloy.
+These positions locate the featured contact in each edit. The metal recording includes 2,400 pairs of lead-in. The drop serves as Foley for brass. The recordist does not identify the alloy. The harbour cut ends at 17.95 seconds, before the background conversation later in the full recording.
 
 ## Recordings and rights
 
@@ -57,15 +57,46 @@ ffmpeg -nostdin -n -v error -xerror -threads 1 -filter_threads 1 -i 706466.mp3 -
 | Patina | `runnel.f32` | 787957 | 88800 | 328800 | `52cf97c42561df4d2fd781d30263e2a56f20c7c85808a368f5c97220b4c49082` |
 | Patina | `metal.f32` | 166324 | 1154274 | 1183074 | `f27defb0ab9907f6a0703bbb68a79f8f8de966223fb65da6197e6733cf49ee0b` |
 
-A different decoder build, resampler or preview revision can change the bytes. Investigate any mismatch before using a new source. Two non-overlapping cuts of the Dinard recording supply the backwash and the shallow water.
+A different decoder build, resampler or preview revision can change the bytes. Investigate any mismatch before using a new source. Two non-overlapping cuts of the Dinard recording supply the backwash and the shallow water. After verification, the mixer skips 293 pairs at the start of the surge and 5,968 pairs at the start of the hearth to align those supporting layers.
 
 ## Mix and verify
 
 1. Select `floki_audio.FieldFilm` with `.Spindrift`, `.Cinder` or `.Patina`. Iterate [field_sources](../pkg/audio/field.blood) in order. Read each `file` into a separate byte vector with a limit of `frames * 8` bytes.
-2. Pass the vectors to `floki_audio.field_track(film, files.view_of())?`. It checks the count, length, SHA-256 and sample range. Keep the two premaster stems and the master on the same clock. The master has separate gain and stereo-linked limiting, so adding the exported stems does not recover the mastered samples.
+2. Pass the vectors to `floki_audio.field_track(film, files.view_of())?`. It checks the count, length, SHA-256 and sample range. Keep the two premaster stems and the master on the same clock. The master has separate gain, stereo-linked limiting and a short emphasis around the featured contact, so adding the exported stems does not recover the mastered samples.
 3. Use `floki_audio.encode_wav(mix.master, 24)?` and the same encoder for `mix.ambience` and `mix.foley`. Record a SHA-256 for each complete WAV. `mix.peak_sample` is the editorial cue. `mix.programme` measures the float master before encoding.
 4. The delivery target is -14 LUFS integrated. Measure the encoded file again with [FFmpeg's EBU R128 scanner](https://ffmpeg.org/ffmpeg-filters.html#ebur128), require a decoded true peak below -1 dBTP and listen for clipping, codec delay and timing against picture.
 
 ```text
 ffmpeg -nostdin -hide_banner -nostats -threads 1 -i film.mp4 -map 0:a:0 -vn -af ebur128=peak=true -f null -
+```
+
+## Reference WAV files
+
+Blood 0.0.25 on Windows x64 produced the following stereo WAV files at 48 kHz and 24 bits. Each has 240,000 pairs and a 44-byte header. The SHA-256 values cover the entire file. FFmpeg 9.0.2 measured integrated loudness and estimated true peak with `ebur128=peak=true`. The -14 LUFS target applies to the master. The stems preserve their relative levels.
+
+| Film | File | LUFS | dBTP | SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| spindrift | `mix.wav` | -14.0 | -2.3 | `791656e3702d552352e6ac82e7dfb12935a6ae353acd5b30d5415b1b19ba29d3` |
+| spindrift | `ambience.wav` | -23.4 | -10.0 | `b412485ee085bd005f16245ce79ff3331cd6e98ec8fa1410ab11b54c3a3cd65d` |
+| spindrift | `foley.wav` | -15.6 | -1.4 | `916bc6e8414f0a6865173ee7a6265cd7a3ae629a29b73a62b813968b5631ab9c` |
+| cinder | `mix.wav` | -14.0 | -2.3 | `2b427ebfcba2b4a54384e328d87a95c3fa649c847499ec16c870b67b6ac9cd61` |
+| cinder | `ambience.wav` | -24.4 | -11.5 | `d94e21743e1173e644519ce41fa59305140c68552ea6b87bff9fdb408686eee5` |
+| cinder | `foley.wav` | -27.4 | -2.4 | `59fd134e0e7bdc189d5feb7f7dccdc494be1cd64845a22a64ea022a7c2043b17` |
+| patina | `mix.wav` | -14.0 | -2.3 | `458504d62c940bdb045e36bab16dc32ed3336103f9a4476903fd1adb3a2ffb48` |
+| patina | `ambience.wav` | -19.5 | -4.3 | `e9d0872d72d9273301aecf1e1e88b6f95d539e23fcc0f43c0649fcfdc3a54a09` |
+| patina | `foley.wav` | -27.7 | -1.4 | `3e7c0af68437e9bb800c172eb0ff86d9a7455af2440790e6e46129363b2964d9` |
+
+The [mastering pass](../pkg/audio/field.blood) reserves headroom for a short stereo gain change at the cue. It uses a 35 ms rise and 85 ms decay for water, and 10 ms and 8 ms for the split. Every gain trial starts from the same two stems. These measurements cover an audio-only reference encode. Recheck the delivered movie after any subsequent encode or mux.
+
+| Film | Master peak pair | Decoded peak pair | AAC LUFS | AAC dBTP |
+| --- | ---: | ---: | ---: | ---: |
+| Spindrift | 96000 | 96000 | -14.0 | -2.3 |
+| Cinder | 105600 | 105600 | -14.0 | -2.4 |
+| Patina | 120000 | 120000 | -14.0 | -2.4 |
+
+The AAC-LC test used FFmpeg 9.0.2 with a requested 512 kbit/s bitrate. Each decoded track started at zero and contained exactly 240,000 stereo pairs. Peak pair is the strongest absolute sample across the two channels.
+
+```text
+ffmpeg -nostdin -n -v error -xerror -threads 1 -filter_threads 1 -i mix.wav -map 0:a:0 -vn -c:a aac -profile:a aac_low -b:a 512k -threads 1 -movflags +faststart mix.m4a
+ffmpeg -nostdin -hide_banner -nostats -threads 1 -i mix.m4a -map 0:a:0 -vn -af ebur128=peak=true -f null -
 ```
