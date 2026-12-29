@@ -103,3 +103,33 @@ floki study patina sound takes brass-audio
 The [mixer](../pkg/cli/study_sound.blood) checks the source bytes and writes 24-bit stereo WAV files for ambience, Foley and the master. The stems precede programme mastering. Use `mix.wav` for the cut. The receipt records the principal event, stem and master hashes, the unquantized master digest and its programme measurements. Check the decoded delivery for timing, true peaks and clipping. Listen across the principal event and the head and tail of the shot.
 
 A rendered frame verifies only one instant. Inspect the complete motion, adjacent highlights, shadow continuity and synchronized sound before selecting a shot for publication.
+
+## Verify the complete take
+
+Give each frame a four-digit directory name from `0000` through `0149` under one take directory. Each must contain exactly `frame.png` and `receipt.json`. The [input reader](../pkg/cli/study_inputs.blood) also accepts the camera's empty `.0000.lock` through `.0149.lock` files beside the directories. Keep reports, alternate versions and pin files outside this tree. Use ordinary local directories and singly linked files. Keep the inputs stable during the check.
+
+From the originating job records, write the 150 lowercase SHA-256 digests of the original receipt files in display order. Use 64 ASCII characters followed by one LF for every entry, including the last. The result is 9,750 bytes with no names or byte order mark. Keep its SHA-256 separately. Generating new pins from a delivery would let a replacement file approve itself.
+
+```text
+floki study cinder sequence optics fire takes fire.pins --pins-sha256 SHA256
+```
+
+Replace `SHA256` with that separately held lowercase digest. Use the reviewed optics files and the original [field takes](field-recordings.md). The [sequence check](../pkg/cli/study_sequence.blood) reads each pinned receipt and PNG once. It requires a single study, raster, sampling budget, adapter and finish catalog throughout. Each index must own its scheduled shutter strata and its 1,600 stereo pairs. It rejects a repeated picture in either the original or converted sequence, even with a new receipt.
+
+The command runs offline. It returns a compact JSON object with `manifest` and `manifest_sha256`. Hash the exact UTF-8 bytes of the compact manifest object in the displayed field order, without the wrapper or a trailing newline. Preserve the response and its trusted digest for comparison. An independent receiver can check each field.
+
+| Field | Reproduction |
+| --- | --- |
+| `plan` | Compare with `study NAME plan`, including all source pins and the event sample. |
+| `camera`, `shutter_submissions` | Check the camera identity and compare the total with `study NAME plan WIDTH SAMPLES`. Patina can vary the number of strata from frame to frame. |
+| `pins_sha256` | Hash the original 9,750-byte pin file. |
+| `optics_sha256` | Hash the compact JSON object with `camera` from `shader-audit film dxil` followed by `display` from `study shaders`. Omit command line endings. |
+| `frame_checks_sha256` | Hash the 150 single-frame `verify` responses in order, each ending with one LF. They bind the receipt, PNG file, decoded sRGB RGBA8 and sample interval. |
+| `bt709_frames_sha256` | Hash the ordered list of 150 lowercase SHA-256 digests of converted top-down RGBA8 images, each digest followed by one LF. |
+| `stereo_pairs`, `pcm_f32le_sha256` | Compare 240,000 pairs and the `sound` receipt's digest of the master before WAV rounding. Hash interleaved left and right little-endian float32 samples. |
+
+### Transfer the display codes
+
+The [conversion](../pkg/cli/study_color.blood) preserves the camera's framing, RGB primaries and D65 white point. For each 8-bit RGB channel, divide by 255 and invert the [sRGB transfer](https://www.w3.org/TR/css-color-4/#predefined-sRGB). For a code `c` at or below 0.04045 use `L = c / 12.92`. Above that use `L = ((c + 0.055) / 1.055)^2.4`.
+
+Apply the source transfer from [ITU-R BT.709-6, item 1.2](https://www.itu.int/rec/R-REC-BT.709-6-201506-I/en). Use `4.5 L` below 0.018 and `1.099 L^0.45 - 0.099` otherwise. Multiply by 255 and round to the nearest integer, with ties upward. The resulting full-range codes map 0, 128 and 255 to 0, 115 and 255. Alpha must already be 255. The encoder converts this RGB input to limited-range BT.709 NV12 exactly once. The PNG stays unchanged.
