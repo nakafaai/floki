@@ -14,6 +14,8 @@ Use the scene from a Spindrift exposure directly. It includes the resolved foam 
 
 For a shoreline check, inspect the [swash](spindrift_shore.blood) at the moving waterline and the [fragments](spindrift_spall.blood) on the rock. Use `rock_start` and `rock_count` from the current exposure. The preceding lip grows during the break, so the first rock index can change across the shutter.
 
+The [wetting model](spindrift_mineral.blood) combines the height of the moving interface, recent run-up and capillary rise. At exposed stone vertices, `contact.liquid` gives the remaining film fraction. Submerged rock keeps its dark pigment while the free surface handles refraction. Shells and sand use separate materials.
+
 Supply the apparent solar radius and path extinction with the scene. The [camera](../gpu/README.md#atmospheric-and-liquid-transport) uses these for the same light along reflected and transmitted paths. The lamp retains its original mist density of 0.31 per metre.
 
 Use the [film studies](../../docs/film-studies.md) for a repeatable camera and audio edit. A Spindrift exposure carries incident flux on the sand and transmits direct sunlight through the water. Cinder advances the combustion volume on the same clock as its geometry. Patina accepts a complete finish catalog per shutter.

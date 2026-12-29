@@ -74,6 +74,12 @@ Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_sola
 
 The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
 
+## Water films on stone
+
+Set a stationary triangle's material to `.Mineral`. Give it a `texture_scale` from 1 to 4,096 grains per metre. Supply the liquid fraction at each corner in `contact.liquid`. Foam, artwork, scorch, bevel neighbours and finish indices must stay zero. The [upload](film_rows.blood) stores the three fractions as ten-bit values in the fourth material word.
+
+The [mineral shader](film_mineral.blood) projects three scales of slope onto the tangent plane. It fades unresolved grain into the roughness term using the projected footprint. The water fraction reduces the exposed relief. It redirects a Fresnel fraction of the diffuse sky estimate into a reflection ray. On secondary paths, the same coating attenuates the continuation. This thin film changes reflection without adding another refracting shell. Use a liquid volume for standing water.
+
 ## Light from a hot surface
 
 A triangle with `.Light` supplies linear radiance on both sides. The [film shader](film_program.blood) traces one cosine-weighted ray from each diffuse receiver. If the nearest hit emits light, its interpolated, textured radiance replaces the sky estimate for that direction. Homogeneous haze attenuates the path. On a rough conductor only the worn fraction uses this estimate. A dark surface between the receiver and the emitter prevents the contribution.
