@@ -40,4 +40,4 @@
 
 ## Verification
 
-Run `blood --frozen --read-only-store test pkg/ai_nav --release --engine native` after syncing the workspace with `blood --frozen check`.
+Run `blood --frozen --read-only-store test pkg/ai_nav --release --engine native` and `blood --frozen --read-only-store lint --json` after syncing the workspace with `blood --frozen check`.
