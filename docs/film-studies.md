@@ -133,3 +133,19 @@ The command runs offline. It returns a compact JSON object with `manifest` and `
 The [conversion](../pkg/cli/study_color.blood) preserves the camera's framing, RGB primaries and D65 white point. For each 8-bit RGB channel, divide by 255 and invert the [sRGB transfer](https://www.w3.org/TR/css-color-4/#predefined-sRGB). For a code `c` at or below 0.04045 use `L = c / 12.92`. Above that use `L = ((c + 0.055) / 1.055)^2.4`.
 
 Apply the source transfer from [ITU-R BT.709-6, item 1.2](https://www.itu.int/rec/R-REC-BT.709-6-201506-I/en). Use `4.5 L` below 0.018 and `1.099 L^0.45 - 0.099` otherwise. Multiply by 255 and round to the nearest integer, with ties upward. The resulting full-range codes map 0, 128 and 255 to 0, 115 and 255. Alpha must already be 255. The encoder converts this RGB input to limited-range BT.709 NV12 exactly once. The PNG stays unchanged.
+
+## Export the same picture to two codecs
+
+After reviewing the offline manifest, run the [Windows export](../pkg/cli/study_export.blood) in a new Windows x64 process on the approved NVIDIA adapter. Keep the two hashes separately. Use the original pin-file digest for `PINS_SHA256` and the approved `manifest_sha256` for `MANIFEST_SHA256`. The example selects adapter 0.
+
+```text
+floki study cinder export optics fire takes fire.pins --pins-sha256 PINS_SHA256 fire-movies --manifest-sha256 MANIFEST_SHA256 --enable-hardware 0
+```
+
+The parent of `fire-movies` must exist. Choose a new directory outside the inputs. The command repeats the offline check before opening [NVENC](nvenc.md#call-the-encoder). The requested ordinal must match the camera. The encoder checks both halves of the camera LUID against the enumerated adapter and the actual D3D12 device. A changed device identity, including a new LUID after a restart, stops the job. Keep the original job and adapter evidence with the take. Never edit a receipt to change its device.
+
+The [source](../pkg/cli/study_encode.blood) supplies the same full-resolution image twice in display order, first for H.264 and then HEVC. It releases each image after the second callback. Both encoders use 30/1 fps, GOP 30 and QP 18. The maximum retained picture payload is 1,244,160,000 bytes for 150 frames at 1920 × 1080. The device allocation budget is 160 MiB, the combined elementary stream limit is 96 MiB and each complete movie is limited to 112 MiB. Allow additional space for the decoder, working buffers, vector capacity and driver internals. No scaling, frame holds, shared handles or codec retries are used.
+
+Both streams must finish before the [paired mux](mux.md#consume-a-paired-encoder-report) receives two copies of the same unquantized stereo master. The [writer](../pkg/cli/study_delivery.blood) exclusively creates `h264.mov` and `hevc.mov`, verifies the complete files against a canonical replay, and hashes the actual PCM chunks from each file. It writes and rereads `receipt.json` last. Standard output gives the receipt digest, manifest digest and two movie records. Preserve an interrupted directory for diagnosis and use a new name for a retry.
+
+For [independent acceptance](mux.md#require-independent-evidence), match the saved receipt to the separately captured digest and the approved manifest. Match both movie hashes, views and field master hashes. Compare packet timestamps, fence progression, IDRs and end of stream against the two stream records. Independently decode all 150 pictures and all 240,000 stereo pairs in each MOV. Check progressive limited-range BT.709, the head, principal event and tail, and listen for clipping and sync. Lossy decoded video needs its own reference. The converted RGBA8 digest describes encoder input only.

@@ -279,6 +279,7 @@ floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-ha
 floki study patina catalog
 floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
 floki study NAME sequence SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256
+floki study NAME export SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256 OUT_DIR --manifest-sha256 SHA256 --enable-hardware INDEX
 ```
 
 Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
@@ -292,6 +293,8 @@ Only Patina accepts `--catalog`. Give the frame and mix separate new directories
 The [frame verifier](study_verify.blood) checks the camera and four display programs against the supplied optics directory. It requires a complete, opaque RGBA8 image and a nonzero adapter identity. It derives the stereo interval from the display clock, including when Patina slows its simulation.
 
 Use [`sequence`](study_sequence.blood) for the [complete take](../../docs/film-studies.md#verify-the-complete-take). It verifies all 150 pictures in order and mixes the recorded takes again. Supply the pin file and its trusted SHA-256 separately. The command writes one JSON record to standard output, opens no device and creates no files.
+
+Use [`export`](study_export.blood) on Windows x64 after approving the offline manifest. It re-verifies the pinned sequence, encodes the converted BT.709 images to H.264 and HEVC on the matching NVIDIA adapter via [`study_encode`](study_encode.blood), muxes both elementary streams with the exact unquantized 48 kHz CC0 stereo PCM master, and writes `h264.mov`, `hevc.mov`, and `receipt.json` atomically through [`study_delivery`](study_delivery.blood).
 
 ## Expose Rainlight on Windows
 
