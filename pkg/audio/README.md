@@ -2,6 +2,10 @@
 
 Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
 
+## Load the Tide Tower recordings
+
+Follow the [credits and cut list](../../docs/tide-recordings.md) to prepare eleven verified stereo takes. Use [tide_recordings](../cli/tide_sound.blood) from a filesystem host or supply a bounded reader to [TideBank.load](tide_bank.blood). The reader gets the file name and expected pair count. The bank admits only the pinned cuts.
+
 ## Mix recordings against a picture edit
 
 Use [mix_recording](recordings.blood) to add a cut to a stereo bus. In `RecordedCut`, `at` is the destination pair, `from_sample` is the source pair, and `frames` is the number of pairs. `level` is a linear multiplier before stereo balance. Pan from -1 on the left through 0 at the centre to 1 on the right. Optional attack and release lengths use the [cue window](automation.blood) and count pairs. The cut must fit completely on both sides. A bad input sample rejects the entire cut before the bus changes. Keep floating headroom until the assembled mix is mastered.
