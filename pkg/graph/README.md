@@ -10,6 +10,8 @@ An owned [frame object](game_frame.blood) applies pitch around X before roll aro
 
 Read [`TideGame.support()`](game_support.blood) or `GameFrame.support` for the stable ID and surface carrying the player's feet at the last physics step. The rendered player pose may be interpolated. The contact always comes from the authoritative simulation. A fall, retry or unavailable supporting page gives no contact. [Seam tests](game_support_tests.blood) cover both edges of the bridge and all three floor materials.
 
+Use `game.walls(cell)` at setup to fit rails and gate stops to a page. The returned list contains the original wall templates even when the page is absent. Check admission separately before drawing.
+
 ## Construct a solid
 
 Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into an indexed solid. [`box_mesh`](extrude.blood) accepts room slabs and boxes. Positions use metres. Each [mesh](mesh.blood) stores logical point and face identifiers, origin IDs, point weights, per-face styles and per-corner UVs and creases. Moving a profile knot keeps its logical identity.
