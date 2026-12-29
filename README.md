@@ -23,7 +23,7 @@
 
 Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
-Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 24 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
+Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 27 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
@@ -189,7 +189,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 24 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace; all 19 library packages have zero host caps.
+The [workspace](workspace.blood) orders 27 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace; all 22 library packages have zero host caps.
 
 ```mermaid
 flowchart TD
@@ -210,6 +210,9 @@ flowchart TD
     pkg_rig["rig: morphology, facial actions, visemes"]
     pkg_audio["audio: 48 kHz mix, BS.1770-4"]
     pkg_interop["interop: USDA, VDB, GLB, EXR, PNG, MOV"]
+    pkg_game["game: FPS/TPS controller, raycast interact, Area3D, stealth AI, replay"]
+    pkg_narrative["narrative: Ink/Yarn dialogue VM, i18n ICU plurals, RTL/LTR"]
+    pkg_hud["hud: DPI layout, GPU draw lists, MSDF text, CVD accessibility, diegetic UI"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
     pkg_render["render: CPU transport, baking, scenes"]
     pkg_verify["verify: framing, motion, provenance, ABBA"]
@@ -239,6 +242,9 @@ flowchart TD
   pkg_graph --> pkg_rig
   pkg_graph --> pkg_audio
   pkg_graph --> pkg_interop
+  pkg_audio --> pkg_game
+  pkg_core --> pkg_narrative
+  pkg_math --> pkg_hud
   pkg_physics --> pkg_cinema
   pkg_rig --> pkg_cinema
   pkg_cinema --> pkg_render
@@ -255,7 +261,7 @@ flowchart TD
   pkg_mobile_web --> pkg_cli
 ```
 
-Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [assets](pkg/assets/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [desktop](pkg/desktop/README.md), [companion](pkg/companion/README.md), [steam](pkg/steam/README.md), [mobile_web](pkg/mobile_web/README.md), and [cli](pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
+Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [assets](pkg/assets/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [game](pkg/game/README.md), [narrative](pkg/narrative/README.md), [hud](pkg/hud/README.md), [verify](pkg/verify/README.md), [desktop](pkg/desktop/README.md), [companion](pkg/companion/README.md), [steam](pkg/steam/README.md), [mobile_web](pkg/mobile_web/README.md), and [cli](pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002 (Unified Game, Cinema, and Live Companion Architecture)](docs/adr/0002-unified-game-cinema-companion.md), [measured benchmarks](docs/benchmarks.md), and [current limits](docs/limits.md).
 
