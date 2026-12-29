@@ -13,6 +13,10 @@ The [source model](../pkg/physics/cinder.blood) reconstructs the last 192 parcel
 
 The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg use [NIST wood crib data](https://www.nist.gov/el/fcd/multiple-item-transient-combustion-calorimetry/test142woodcribr1). The mass extinction coefficient of 8,700 m²/kg follows the [FDS technical reference](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.1018e6.pdf#page=113). These values set the scale of the model. The pressure history, entrainment, soot formation and oxidation rates are artistic controls. This reduced model does not predict fire safety or solve the full pressure field.
 
+## Inspect the fuel
+
+The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith, uneven growth rings and recessed radial checks. The sawn ends share their outer samples with the axial surface. Individual [charcoal plates](../pkg/render/cinder_bark.blood) close around a raised top, four chipped walls and a buried underside. Their ends stagger along the grain. The pressure pulse separates the two sides of the main fissure and exposes its incandescent bed.
+
 ## Film coefficients
 
 The [film grid](../pkg/gpu/film.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
@@ -22,7 +26,8 @@ The optional [Slang function](../pkg/gpu/cinder_medium.blood) evaluates finer st
 ## Check the model
 
 ```sh
-blood --frozen test pkg/physics/cinder_tests.blood pkg/gpu/cinder_medium_tests.blood pkg/render/cinder_volume_tests.blood --engine native
+blood --frozen test pkg/physics/cinder_tests.blood pkg/gpu/cinder_medium_tests.blood --engine native
+blood --frozen test pkg/render/cinder_wood_tests.blood pkg/render/cinder_volume_tests.blood --engine native
 ```
 
-These are CPU checks. They cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet and the volume boundary. They do not measure a GPU or establish picture quality.
+These are CPU checks. They cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, plate closure and movement of the split. They do not measure a GPU or establish picture quality.
