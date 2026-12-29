@@ -38,7 +38,7 @@ Entry `foam[i][j]` belongs to vertex `j` of triangle `foam_start + i`. An empty 
 - A [finite-depth spectrum](../pkg/physics/capillary.blood) rides the solved elevation and current. The [mesh](../pkg/render/spindrift_grid.blood) uses 8 mm cells near the action and continues past the camera and both banks.
 - [The breaking lip](../pkg/render/spindrift_lip.blood) samples successive launches across the sill. Local stretching thins the sheet until it opens. The two sides and exposed rims give transmission rays an exit. Detached [spray](../pkg/render/spindrift_spray.blood) follows ballistic trajectories under gravity.
 - [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. The volume of the emerging spherical cap feeds [surface foam](../pkg/render/spindrift_foam.blood). The largest pockets retain a small submerged cavity. Opposing vortices stretch [material lines](../pkg/render/spindrift_lace.blood) through the wake. Each line distributes its projected area across the water vertices. Optical depths add where strands overlap. Unresolved submerged air feeds the film volume with a normalized three-dimensional kernel.
-- The [rock meshes](../pkg/render/spindrift_coast.blood) extend around the camera. [Weathering](../pkg/render/spindrift_mineral.blood) combines curvature, mineral seams, grain, surface height and recent run-up. The high-water mark decays on a 3.2-second time scale. Small [calcite shells](../pkg/render/spindrift_calcite.blood) grow from the tidal band. Reflection and refraction rays see the same geometry as the lens.
+- The [rock meshes](../pkg/render/spindrift_coast.blood) extend around the camera. Each vertex shares a normal computed from the surrounding displaced faces. [Weathering](../pkg/render/spindrift_mineral.blood) combines curvature, oxide, calcite, salt and moisture. The high-water mark decays on a 3.2-second time scale. Local run-up and pores break up the tide line. Small [calcite shells](../pkg/render/spindrift_calcite.blood) grow from the tidal band. Reflection and refraction rays see the same geometry as the lens.
 
 This is a reduced model. The long wave uses one transect. Spray, air pockets and the lip sample its motion without feeding momentum back into the bulk flow. The air volume uses a single-scattering approximation. The scene builder prepares the motion, geometry and flux on the host. The film backend owns ray traversal, shading, refraction and volume integration.
 
@@ -61,6 +61,7 @@ blood pkg fetch
 blood --frozen test pkg/physics/spindrift_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_sun_tests.blood pkg/render/spindrift_air_tests.blood --engine native
 blood --frozen test pkg/render/spindrift_tests.blood pkg/render/spindrift_sight_tests.blood --engine native
+blood --frozen test pkg/render/spindrift_coast_tests.blood --engine native
 ```
 
 The [sight probes](../pkg/render/spindrift_sight_tests.blood) check actual triangle intersections along the camera path to the leading drop and through water to the bed. The other CPU controls cover water balance, bubble force balance, the transition to foam, ballistic timing, projected flux, mesh closure, framing, replay and the triangle budget.
