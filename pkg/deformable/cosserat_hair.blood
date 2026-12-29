@@ -1,0 +1,683 @@
+/// Cosserat elastic rod hair and fur simulation (Kugelstadt and Schomer 2016):
+/// - Unit-quaternion material frames (`floki_math.Quat`) per segment
+/// - Anisotropic stretch/shear + discrete Darboux bend/twist stiffness
+/// - Kinematic moving skull/skin `RootTransform` attachment
+/// - Normal and tangential aerodynamic drag
+/// - Wet-mass scaling (`wetness` in `[0, 1]`, ready for fluid coupling)
+/// - Solid obstacle `floki_sim_core` IPC barrier contact + Swept-CCD broadphase
+///   + two-way `CouplingLedger` (`PhysicsChannel.Hair`)
+namespace floki_deformable
+
+/// Kinematic skull or skin root transform driving attached hair/fur strands.
+@derive(Copy, Eq)
+pub struct RootTransform {
+    pub position: floki_math.Vec3
+    pub rotation: floki_math.Quat
+}
+
+/// Physical Cosserat rod hair/fur material and aerodynamic/wetness parameters.
+@derive(Eq)
+pub struct CosseratHairMaterial {
+    pub diameter_m: f64 = 0.002
+    pub linear_density_kg_m: f64 = 0.015
+    pub k_stretch: f64 = 800.0
+    pub k_shear: f64 = 200.0
+    pub k_bend: f64 = 0.015
+    pub k_twist: f64 = 0.025
+    pub damping_per_s: f64 = 2.0
+    pub angular_damping_per_s: f64 = 4.0
+    pub air_density_kg_m3: f64 = 1.225
+    pub drag_normal: f64 = 1.1
+    pub drag_tangent: f64 = 0.08
+    pub wet_mass_multiplier: f64 = 1.5
+}
+
+/// Per-tick diagnostics returned by `CosseratHair.step_tick`.
+@derive(Copy, Eq)
+pub struct HairStepSummary {
+    pub tick: u64
+    pub max_quat_norm_err: f64
+    pub min_obstacle_gap: f64
+    pub total_twist_rad: f64
+    pub effective_mass_kg: f64
+    pub kinetic_energy: f64
+}
+
+/// Single quaternion-framed Cosserat elastic rod hair/fur strand attached to
+/// a moving kinematic `RootTransform`.
+pub struct CosseratHair {
+    pub body_id: u32
+    pub strand_id: u32
+    pub tick: u64
+    pub local_root_pos: floki_math.Vec3
+    pub local_root_rot: floki_math.Quat
+    pub root: RootTransform
+    pub positions: Vec<floki_math.Vec3>
+    pub velocities: Vec<floki_math.Vec3>
+    pub dry_masses: Vec<f64>
+    pub orientations: Vec<floki_math.Quat>
+    pub angular_vels: Vec<floki_math.Vec3>
+    pub rest_lengths: Vec<f64>
+    pub rest_darboux: Vec<floki_math.Vec3>
+    pub material: CosseratHairMaterial
+    pub wetness: f64
+    pub barrier: floki_sim_core.BarrierParams
+    pub budget: floki_sim_core.SolverBudget
+}
+
+/// Exact Euclidean norm of a quaternion.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn quat_norm(q: floki_math.Quat) -> f64 {
+    std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+}
+
+/// Normalize quaternion `q` to exact unit length `|q| == 1.0`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn quat_normalize(q: floki_math.Quat) -> floki_math.Quat {
+    let n = quat_norm(q)
+    if !std.f64.is_finite(n) || n < 1.0e-15 {
+        return floki_math.Quat.IDENTITY
+    }
+    let inv = 1.0 / n
+    floki_math.Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// Exact SO(3) exponential map `exp(0.5 * (0, theta))` returning a unit quaternion.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn quat_exp_vec(theta: floki_math.Vec3) -> floki_math.Quat {
+    let angle = theta.length()
+    if angle < 1.0e-8 {
+        let h = 0.5 * angle
+        let s = 0.5 * (1.0 - (h * h) / 6.0)
+        return quat_normalize(floki_math.Quat {
+            x: theta.x * s,
+            y: theta.y * s,
+            z: theta.z * s,
+            w: 1.0 - 0.5 * h * h,
+        })
+    }
+    let (sin_h, cos_h) = std.f64.sin_cos(0.5 * angle)
+    let s = sin_h / angle
+    quat_normalize(floki_math.Quat {
+        x: theta.x * s,
+        y: theta.y * s,
+        z: theta.z * s,
+        w: cos_h,
+    })
+}
+
+/// Shortest-arc SO(3) logarithm returning rotation vector `theta` (`|theta| <= pi`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn quat_log_vec(q: floki_math.Quat) -> floki_math.Vec3 {
+    let u = quat_normalize(q)
+    let s = if u.w < 0.0 { -1.0 } else { 1.0 }
+    let vx = u.x * s
+    let vy = u.y * s
+    let vz = u.z * s
+    let vw = u.w * s
+    let vn = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    if vn < 1.0e-10 {
+        return floki_math.vec3(2.0 * vx, 2.0 * vy, 2.0 * vz)
+    }
+    let angle = 2.0 * std.f64.atan2(vn, vw)
+    let k = angle / vn
+    floki_math.vec3(vx * k, vy * k, vz * k)
+}
+
+/// Spherical linear interpolation between two unit quaternions (shortest arc).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn quat_slerp(a: floki_math.Quat, b: floki_math.Quat, t: f64) -> floki_math.Quat {
+    let qa = quat_normalize(a)
+    let qb = quat_normalize(b)
+    let dot = qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let d = std.f64.clamp(dot * sign, -1.0, 1.0)
+    if d > 0.9995 {
+        return quat_normalize(floki_math.Quat {
+            x: qa.x + t * (qb.x * sign - qa.x),
+            y: qa.y + t * (qb.y * sign - qa.y),
+            z: qa.z + t * (qb.z * sign - qa.z),
+            w: qa.w + t * (qb.w * sign - qa.w),
+        })
+    }
+    let theta = std.f64.acos(d)
+    let sin_th = std.f64.sin(theta)
+    let wa = std.f64.sin((1.0 - t) * theta) / sin_th
+    let wb = (std.f64.sin(t * theta) / sin_th) * sign
+    quat_normalize(floki_math.Quat {
+        x: qa.x * wa + qb.x * wb,
+        y: qa.y * wa + qb.y * wb,
+        z: qa.z * wa + qb.z * wb,
+        w: qa.w * wa + qb.w * wb,
+    })
+}
+
+/// Discrete Cosserat Darboux strain vector `omega = (2 / L_avg) * vec(conj(qa) * qb)`
+/// with shortest-arc hemisphere alignment (matching `HLSL_COSSERAT_ROD_SRC`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn eval_darboux_vector(qa: floki_math.Quat, qb: floki_math.Quat, avg_len: f64) -> floki_math.Vec3 {
+    let q_rel = qa.conjugate().mul(qb)
+    let hemi = if q_rel.w < 0.0 { -1.0 } else { 1.0 }
+    let scale = (2.0 * hemi) / std.f64.max(avg_len, 1.0e-9)
+    floki_math.vec3(q_rel.x * scale, q_rel.y * scale, q_rel.z * scale)
+}
+
+/// Build a unit quaternion rotating local `+Z` `(0, 0, 1)` onto unit direction `dir`.
+priv fn quat_from_z_dir(dir: floki_math.Vec3) -> floki_math.Quat fails { Error } {
+    let d = dir.normalized() catch { _ => fail .InvalidParam { field: "hair.local_dir" } }
+    let z = floki_math.vec3(0.0, 0.0, 1.0)
+    let dot = z.dot(d)
+    if dot > 0.999999 { return floki_math.Quat.IDENTITY }
+    if dot < -0.999999 {
+        return floki_math.Quat { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    }
+    let axis = z.cross(d)
+    quat_normalize(floki_math.Quat { x: axis.x, y: axis.y, z: axis.z, w: 1.0 + dot })
+}
+
+/// Create a straight Cosserat rod hair strand starting at `local_root_pos` in
+/// `root`'s frame and extending along `local_dir` for `segments` equal segments.
+pub fn CosseratHair.strand(
+    body_id: u32,
+    strand_id: u32,
+    segments: u64,
+    segment_len_m: f64,
+    root: RootTransform,
+    local_root_pos: floki_math.Vec3,
+    local_dir: floki_math.Vec3,
+    material: CosseratHairMaterial,
+    wetness: f64,
+    barrier: floki_sim_core.BarrierParams,
+    budget: floki_sim_core.SolverBudget,
+) -> CosseratHair fails { Error } {
+    if segments == 0 { fail .InvalidTopology { field: "hair.segments" } }
+    if !std.f64.is_finite(segment_len_m) || segment_len_m <= 0.0 {
+        fail .InvalidParam { field: "hair.segment_len_m" }
+    }
+    if !std.f64.is_finite(wetness) || wetness < 0.0 || wetness > 1.0 {
+        fail .InvalidParam { field: "hair.wetness" }
+    }
+    if !root.position.is_finite() || !local_root_pos.is_finite() || !local_dir.is_finite() {
+        fail .NonFinite { field: "hair.root" }
+    }
+    barrier.validate() catch { e => fail map_sim_err(e) }
+    budget.validate() catch { e => fail map_sim_err(e) }
+
+    let norm_root = RootTransform { position: root.position, rotation: quat_normalize(root.rotation) }
+    let local_q = quat_from_z_dir(local_dir)?
+    let world_q = quat_normalize(norm_root.rotation.mul(local_q))
+    let world_dir = world_q.rotate(floki_math.vec3(0.0, 0.0, 1.0))
+    let p0 = norm_root.position.add(norm_root.rotation.rotate(local_root_pos))
+
+    let n_pts = segments + 1
+    let positions = Vec.with_capacity<floki_math.Vec3>(n_pts)
+    let velocities = Vec.filled<floki_math.Vec3>(n_pts, vec3_zero())
+    let dry_masses = Vec.filled<f64>(n_pts, 0.0)
+    for i in 0..n_pts {
+        positions.push(p0.add(world_dir.scale(i.to_f64() * segment_len_m)))
+    }
+    let seg_mass = material.linear_density_kg_m * segment_len_m
+    for s in 0..segments {
+        dry_masses[s] += 0.5 * seg_mass
+        dry_masses[s + 1] += 0.5 * seg_mass
+    }
+
+    let orientations = Vec.filled<floki_math.Quat>(segments, world_q)
+    let angular_vels = Vec.filled<floki_math.Vec3>(segments, vec3_zero())
+    let rest_lengths = Vec.filled<f64>(segments, segment_len_m)
+    let rest_darboux = if segments > 1 {
+        Vec.filled<floki_math.Vec3>(segments - 1, vec3_zero())
+    } else {
+        []
+    }
+
+    CosseratHair {
+        body_id,
+        strand_id,
+        tick: 0,
+        local_root_pos,
+        local_root_rot: local_q,
+        root: norm_root,
+        positions,
+        velocities,
+        dry_masses,
+        orientations,
+        angular_vels,
+        rest_lengths,
+        rest_darboux,
+        material: material.clone(),
+        wetness,
+        barrier,
+        budget,
+    }
+}
+
+/// Apply an initial axial twist (radians total distributed linearly along all
+/// free segments) for testing and authoring helical curls or twist restoration.
+pub fn CosseratHair.apply_axial_twist(mut hair: CosseratHair, total_twist_rad: f64) -> () fails { Error } {
+    if !std.f64.is_finite(total_twist_rad) { fail .NonFinite { field: "hair.twist" } }
+    let ns = hair.orientations.len()
+    if ns <= 1 { return }
+    let step_angle = total_twist_rad / (ns - 1).to_f64()
+    for s in 1..ns {
+        let local_twist = quat_exp_vec(floki_math.vec3(0.0, 0.0, s.to_f64() * step_angle))
+        hair.orientations[s] = quat_normalize(hair.orientations[s].mul(local_twist))
+    }
+}
+
+/// Set strand wetness in `[0.0, 1.0]` (scales effective wet mass smoothly).
+pub fn CosseratHair.set_wetness(mut hair: CosseratHair, wetness: f64) -> () fails { Error } {
+    if !std.f64.is_finite(wetness) || wetness < 0.0 || wetness > 1.0 {
+        fail .InvalidParam { field: "hair.wetness" }
+    }
+    hair.wetness = wetness
+}
+
+/// Wetness mass multiplier `1.0 + wetness * wet_mass_multiplier`.
+pub fn CosseratHair.wet_mass_scale(hair: CosseratHair) -> f64 {
+    1.0 + hair.wetness * hair.material.wet_mass_multiplier
+}
+
+/// Total wet-scaled mass of the hair strand (kg).
+pub fn CosseratHair.effective_mass_kg(hair: CosseratHair) -> f64 {
+    let scale = hair.wet_mass_scale()
+    let m = 0.0
+    for dm in hair.dry_masses { m += dm * scale }
+    m
+}
+
+/// Measure sum of absolute inter-segment axial twist angles along the strand (rad).
+pub fn CosseratHair.total_abs_twist_rad(hair: CosseratHair) -> f64 {
+    let ns = hair.orientations.len()
+    if ns <= 1 { return 0.0 }
+    let acc = 0.0
+    for s in 0..(ns - 1) {
+        let rel = hair.orientations[s].conjugate().mul(hair.orientations[s + 1])
+        let rot = quat_log_vec(rel)
+        acc += std.f64.abs(rot.z)
+    }
+    acc
+}
+
+/// Maximum deviation `|norm(q) - 1.0|` across all segment quaternions.
+pub fn CosseratHair.max_quat_norm_error(hair: CosseratHair) -> f64 {
+    let worst = 0.0
+    for q in hair.orientations {
+        let err = std.f64.abs(quat_norm(q) - 1.0)
+        if err > worst { worst = err }
+    }
+    worst
+}
+
+/// Total translational kinetic energy of the strand (J).
+pub fn CosseratHair.kinetic_energy(hair: CosseratHair) -> f64 {
+    let scale = hair.wet_mass_scale()
+    let ke = 0.0
+    for i in 0..hair.dry_masses.len() {
+        ke += 0.5 * (hair.dry_masses[i] * scale) * vec3_len_sq(hair.velocities[i])
+    }
+    ke
+}
+
+/// Pack current strand particles into GPU-ABI `DeformableNode` records.
+pub fn CosseratHair.pack_nodes(hair: CosseratHair, dt: f64) -> Vec<DeformableNode> {
+    let n = hair.positions.len()
+    let scale = hair.wet_mass_scale()
+    let out = Vec.with_capacity<DeformableNode>(n)
+    for i in 0..n {
+        let p = hair.positions[i]
+        let v = hair.velocities[i]
+        let prev = p.sub(v.scale(dt))
+        let eff_m = hair.dry_masses[i] * scale
+        let inv_m = if i == 0 || eff_m <= 0.0 { 0.0f32 } else { (1.0 / eff_m).to_f32() }
+        out.push(DeformableNode {
+            px: p.x.to_f32(), py: p.y.to_f32(), pz: p.z.to_f32(), inv_mass: inv_m,
+            vx: v.x.to_f32(), vy: v.y.to_f32(), vz: v.z.to_f32(),
+            radius: (0.5 * hair.material.diameter_m).to_f32(),
+            ox: prev.x.to_f32(), oy: prev.y.to_f32(), oz: prev.z.to_f32(),
+            flags: if i == 0 { NODE_FLAG_PINNED } else { NODE_FLAG_FREE },
+        })
+    }
+    out
+}
+
+/// Pack current strand segments into GPU-ABI `CosseratSegment` records matching
+/// `HLSL_COSSERAT_ROD_SRC` and `MSL_DEFORMABLE_SRC`.
+pub fn CosseratHair.pack_segments(hair: CosseratHair) -> Vec<CosseratSegment> {
+    let ns = hair.orientations.len()
+    let scale = hair.wet_mass_scale().to_f32()
+    let out = Vec.with_capacity<CosseratSegment>(ns)
+    for s in 0..ns {
+        let q = quat_normalize(hair.orientations[s])
+        let k = if s < hair.rest_darboux.len() { hair.rest_darboux[s] } else { vec3_zero() }
+        out.push(CosseratSegment {
+            node_a: s.to_u32(),
+            node_b: (s + 1).to_u32(),
+            strand_id: hair.strand_id,
+            segment_idx: s.to_u32(),
+            qx: q.x.to_f32(),
+            qy: q.y.to_f32(),
+            qz: q.z.to_f32(),
+            qw: q.w.to_f32(),
+            rest_len: hair.rest_lengths[s].to_f32(),
+            kappa_x: k.x.to_f32(),
+            kappa_y: k.y.to_f32(),
+            kappa_z: k.z.to_f32(),
+            k_stretch: hair.material.k_stretch.to_f32(),
+            k_bend: hair.material.k_bend.to_f32(),
+            k_twist: hair.material.k_twist.to_f32(),
+            wet_scale: scale,
+        })
+    }
+    out
+}
+
+/// Advance `hair` by one 240 Hz tick moving root attachment smoothly from
+/// `hair.root` to `next_root`, applying gravity, anisotropic aerodynamic drag,
+/// wet-mass scaling, Cosserat stretch/shear and Darboux bend/twist XPBD
+/// projections, `floki_sim_core` IPC obstacle barrier repulsion, and two-way
+/// `CouplingLedger` (`PhysicsChannel.Hair`) impulse accounting.
+pub fn CosseratHair.step_tick(
+    mut hair: CosseratHair,
+    substeps: u32,
+    next_root: RootTransform,
+    gravity: floki_math.Vec3,
+    wind_mps: floki_math.Vec3,
+    obstacles: [SolidObstacle],
+    mut ledger: floki_sim_core.CouplingLedger,
+) -> HairStepSummary fails { Error } {
+    if substeps == 0 { fail .InvalidParam { field: "hair.substeps" } }
+    if !gravity.is_finite() || !wind_mps.is_finite() || !next_root.position.is_finite() {
+        fail .NonFinite { field: "hair.forcing" }
+    }
+
+    let dt = 1.0 / (floki_sim_core.SIM_CLOCK_HZ.to_f64() * substeps.to_f64())
+    let dt2 = dt * dt
+    let lin_keep = std.f64.exp(-hair.material.damping_per_s * dt)
+    let ang_keep = std.f64.exp(-hair.material.angular_damping_per_s * dt)
+    let tick = hair.tick + 1
+
+    let prev_root = hair.root
+    let target_root = RootTransform {
+        position: next_root.position,
+        rotation: quat_normalize(next_root.rotation),
+    }
+
+    let n_pts = hair.positions.len()
+    let ns = hair.orientations.len()
+    let wet_scale = hair.wet_mass_scale()
+
+    let inv_mass = Vec.with_capacity<f64>(n_pts)
+    for i in 0..n_pts {
+        if i == 0 {
+            inv_mass.push(0.0)
+        } else {
+            inv_mass.push(1.0 / (hair.dry_masses[i] * wet_scale))
+        }
+    }
+    let inv_inertia = Vec.with_capacity<f64>(ns)
+    for s in 0..ns {
+        if s == 0 {
+            // Segment 0 frame is clamped to the moving skull root orientation.
+            inv_inertia.push(0.0)
+        } else {
+            let l = hair.rest_lengths[s]
+            let m_seg = hair.material.linear_density_kg_m * l * wet_scale
+            let inertia = std.f64.max((m_seg * l * l) / 12.0, 1.0e-8)
+            inv_inertia.push(1.0 / inertia)
+        }
+    }
+
+    // XPBD compliances divided by dt^2.
+    let alpha_stretch = if hair.material.k_stretch > 0.0 { 1.0 / (hair.material.k_stretch * dt2) } else { 0.0 }
+    let alpha_shear = if hair.material.k_shear > 0.0 { 1.0 / (hair.material.k_shear * dt2) } else { 0.0 }
+    let alpha_bend = if hair.material.k_bend > 0.0 { 1.0 / (hair.material.k_bend * dt2) } else { 0.0 }
+    let alpha_twist = if hair.material.k_twist > 0.0 { 1.0 / (hair.material.k_twist * dt2) } else { 0.0 }
+
+    let d_hat = hair.barrier.d_hat.to_f64()
+    let kappa = hair.barrier.stiffness.to_f64()
+    let min_gap_eps = hair.barrier.min_gap_eps.to_f64() * 10.0
+
+    for sub in 0..substeps {
+        let frac_end = (sub + 1).to_f64() / substeps.to_f64()
+        let sub_frac = (sub.to_f64() / substeps.to_f64()).to_f32()
+        let sub_root_pos = prev_root.position.lerp(target_root.position, frac_end)
+        let sub_root_rot = quat_slerp(prev_root.rotation, target_root.rotation, frac_end)
+
+        let p_old = hair.positions.clone()
+        let q_old = hair.orientations.clone()
+
+        // 1. Anisotropic aerodynamic drag forces per segment distributed to endpoints.
+        let aero_forces = Vec.filled<floki_math.Vec3>(n_pts, vec3_zero())
+        for s in 0..ns {
+            let d3 = hair.orientations[s].rotate(floki_math.vec3(0.0, 0.0, 1.0))
+            let v_mid = hair.velocities[s].add(hair.velocities[s + 1]).scale(0.5)
+            let v_rel = v_mid.sub(wind_mps)
+            let v_par = d3.scale(v_rel.dot(d3))
+            let v_perp = v_rel.sub(v_par)
+            let area = hair.material.diameter_m * hair.rest_lengths[s]
+            let pref = -0.5 * hair.material.air_density_kg_m3 * area
+            let fd = v_perp.scale(pref * hair.material.drag_normal * v_perp.length())
+                .add(v_par.scale(pref * hair.material.drag_tangent * v_par.length()))
+            aero_forces[s] = aero_forces[s].add(fd.scale(0.5))
+            aero_forces[s + 1] = aero_forces[s + 1].add(fd.scale(0.5))
+        }
+
+        // 2. Predict free particle positions and segment orientations.
+        let p_pred = p_old.clone()
+        let q_pred = q_old.clone()
+        p_pred[0] = sub_root_pos.add(sub_root_rot.rotate(hair.local_root_pos))
+        q_pred[0] = quat_normalize(sub_root_rot.mul(hair.local_root_rot))
+
+        for i in 1..n_pts {
+            let v_eff = hair.velocities[i].scale(lin_keep)
+            let acc = gravity.add(aero_forces[i].scale(inv_mass[i]))
+            let dp = v_eff.scale(dt).add(acc.scale(dt2))
+            // Pre-clamp predicted step by CCD against obstacles.
+            let alpha_ccd = 1.0
+            for obs in obstacles {
+                let a = ccd_point_obstacle_toi(obs, p_old[i], dp, min_gap_eps)
+                if a < alpha_ccd { alpha_ccd = a }
+            }
+            p_pred[i] = p_old[i].add(dp.scale(alpha_ccd))
+        }
+        for s in 1..ns {
+            let w_damped = hair.angular_vels[s].scale(ang_keep)
+            q_pred[s] = quat_normalize(quat_exp_vec(w_damped.scale(dt)).mul(q_old[s]))
+        }
+
+        // 3. Broadphase obstacle culling via `floki_sim_core.broadphase_swept_ccd`.
+        let min_x = 1.0e30
+        let min_y = 1.0e30
+        let min_z = 1.0e30
+        let max_x = -1.0e30
+        let max_y = -1.0e30
+        let max_z = -1.0e30
+        for i in 0..n_pts {
+            let a = p_old[i]
+            let b = p_pred[i]
+            min_x = std.f64.min(min_x, std.f64.min(a.x, b.x))
+            min_y = std.f64.min(min_y, std.f64.min(a.y, b.y))
+            min_z = std.f64.min(min_z, std.f64.min(a.z, b.z))
+            max_x = std.f64.max(max_x, std.f64.max(a.x, b.x))
+            max_y = std.f64.max(max_y, std.f64.max(a.y, b.y))
+            max_z = std.f64.max(max_z, std.f64.max(a.z, b.z))
+        }
+        let bp_bodies = Vec.with_capacity<floki_sim_core.SweptBody>(1 + obstacles.len())
+        let strand_box = floki_sim_core.Aabb3.new(
+            min_x.to_f32(), min_y.to_f32(), min_z.to_f32(),
+            max_x.to_f32(), max_y.to_f32(), max_z.to_f32(),
+            0, floki_sim_core.CHANNEL_HAIR,
+        ) catch { e => fail map_sim_err(e) }
+        bp_bodies.push(floki_sim_core.SweptBody.new(strand_box, 0.0, 0.0, 0.0, hair.barrier.d_hat) catch {
+            e => fail map_sim_err(e),
+        })
+        for oi in 0..obstacles.len() {
+            let ob = obstacle_aabb(obstacles[oi], (oi + 1).to_u32(), hair.barrier.d_hat)?
+            bp_bodies.push(floki_sim_core.SweptBody.new(ob, 0.0, 0.0, 0.0, 0.0) catch {
+                e => fail map_sim_err(e),
+            })
+        }
+        let bp_pairs = floki_sim_core.broadphase_swept_ccd(bp_bodies.view_of(), 0.0, hair.budget) catch {
+            e => fail map_sim_err(e),
+        }
+        let active_obs: Vec<SolidObstacle> = []
+        for pair in bp_pairs {
+            if pair.min_id == 0 && pair.max_id.to_u64() >= 1 && pair.max_id.to_u64() <= obstacles.len() {
+                active_obs.push(obstacles[pair.max_id.to_u64() - 1].clone())
+            }
+        }
+
+        // 4. XPBD Cosserat rod constraint projections + IPC obstacle barrier repulsion.
+        let solver_iters: u32 = 12
+        for _ in 0..solver_iters {
+            // 4a. Stretch & shear constraints per segment.
+            for s in 0..ns {
+                let len = hair.rest_lengths[s]
+                let inv_l = 1.0 / len
+                let wa = inv_mass[s]
+                let wb = inv_mass[s + 1]
+                let wq = inv_inertia[s]
+                let d3 = q_pred[s].rotate(floki_math.vec3(0.0, 0.0, 1.0))
+                let c_ss = p_pred[s + 1].sub(p_pred[s]).scale(inv_l).sub(d3)
+
+                let c_par_s = c_ss.dot(d3)
+                let c_par = d3.scale(c_par_s)
+                let c_perp = c_ss.sub(c_par)
+
+                let pos_term = (wa + wb) * inv_l * inv_l
+                let lam_par = c_par.scale(-1.0 / (pos_term + alpha_stretch))
+                let lam_perp = c_perp.scale(-1.0 / (pos_term + wq + alpha_shear))
+                let lam_total = lam_par.add(lam_perp)
+
+                if wa > 0.0 {
+                    p_pred[s] = p_pred[s].sub(lam_total.scale(wa * inv_l))
+                }
+                if wb > 0.0 {
+                    p_pred[s + 1] = p_pred[s + 1].add(lam_total.scale(wb * inv_l))
+                }
+                if wq > 0.0 {
+                    let d_theta = d3.cross(lam_perp).scale(wq)
+                    q_pred[s] = quat_normalize(quat_exp_vec(d_theta).mul(q_pred[s]))
+                }
+            }
+
+            // 4b. Bend & twist Darboux constraints per adjacent segment pair.
+            if ns > 1 {
+                for s in 0..(ns - 1) {
+                    let l_avg = 0.5 * (hair.rest_lengths[s] + hair.rest_lengths[s + 1])
+                    let inv_l = 1.0 / l_avg
+                    let inv_l2 = inv_l * inv_l
+                    let w0 = inv_inertia[s]
+                    let w1 = inv_inertia[s + 1]
+                    if w0 == 0.0 && w1 == 0.0 { continue }
+
+                    let omega = eval_darboux_vector(q_pred[s], q_pred[s + 1], l_avg)
+                    let d_omega = omega.sub(hair.rest_darboux[s])
+
+                    let dx = -d_omega.x / ((w0 + w1) * inv_l2 + alpha_bend)
+                    let dy = -d_omega.y / ((w0 + w1) * inv_l2 + alpha_bend)
+                    let dz = -d_omega.z / ((w0 + w1) * inv_l2 + alpha_twist)
+                    let d_lam = floki_math.vec3(dx, dy, dz)
+
+                    if w0 > 0.0 {
+                        let dphi0 = d_lam.scale(-w0 * inv_l)
+                        q_pred[s] = quat_normalize(q_pred[s].mul(quat_exp_vec(dphi0)))
+                    }
+                    if w1 > 0.0 {
+                        let dphi1 = d_lam.scale(w1 * inv_l)
+                        q_pred[s + 1] = quat_normalize(q_pred[s + 1].mul(quat_exp_vec(dphi1)))
+                    }
+                }
+            }
+
+            // 4c. Solid obstacle IPC barrier repulsion + strict non-penetration projection.
+            for i in 1..n_pts {
+                for obs in active_obs {
+                    let s = eval_obstacle_sdf(obs, p_pred[i])
+                    if s.gap <= min_gap_eps {
+                        // Strict safety projection to positive barrier interior.
+                        let push = (min_gap_eps * 2.0) - s.gap
+                        p_pred[i] = p_pred[i].add(s.normal.scale(push))
+                    } else if s.gap < d_hat {
+                        let b = floki_sim_core.eval_barrier(s.gap, d_hat, kappa) catch {
+                            e => fail map_sim_err(e),
+                        }
+                        // Newton-damped outward barrier displacement along normal.
+                        let denom = (1.0 / (inv_mass[i] * dt2)) + b.hessian
+                        let step_n = (-b.gradient) / std.f64.max(denom, 1.0e-9)
+                        let clamped = std.f64.min(step_n, d_hat - s.gap)
+                        if clamped > 0.0 {
+                            p_pred[i] = p_pred[i].add(s.normal.scale(clamped))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Update velocities, angular velocities, landing brake, and 2-way CouplingLedger.
+        for i in 0..n_pts {
+            let v_new = p_pred[i].sub(p_old[i]).scale(1.0 / dt)
+            if i > 0 {
+                let m_i = hair.dry_masses[i] * wet_scale
+                for obs in active_obs {
+                    let s_now = eval_obstacle_sdf(obs, p_pred[i])
+                    let s_prev = eval_obstacle_sdf(obs, p_old[i])
+                    if s_now.gap <= 0.0 { fail .Penetrated { gap: s_now.gap } }
+                    if s_now.gap < d_hat && s_prev.gap > 0.0 {
+                        let b = floki_sim_core.eval_barrier(s_now.gap, d_hat, kappa) catch {
+                            e => fail map_sim_err(e),
+                        }
+                        let v_n = v_new.dot(s_now.normal)
+                        let brake = floki_sim_core.eval_landing_brake(
+                            s_now.gap, s_prev.gap, v_n, m_i, hair.barrier,
+                        ) catch { e => fail map_sim_err(e) }
+                        if brake.active && brake.impulse > 0.0 {
+                            v_new = v_new.add(s_now.normal.scale(brake.impulse / m_i))
+                        }
+                        let j_on_obs = s_now.normal.scale(b.gradient * dt - brake.impulse)
+                        if vec3_len_sq(j_on_obs) > 1.0e-20 {
+                            ledger.record_exchange(
+                                tick, sub_frac,
+                                .Hair, hair.body_id,
+                                obs.channel(), obs.body_id(),
+                                s_now.closest,
+                                j_on_obs,
+                                vec3_zero(),
+                            ) catch { e => fail map_sim_err(e) }
+                        }
+                    }
+                }
+            }
+            hair.positions[i] = p_pred[i]
+            hair.velocities[i] = v_new
+        }
+        for s in 0..ns {
+            let q_unit = quat_normalize(q_pred[s])
+            let dq = q_unit.mul(q_old[s].conjugate())
+            hair.angular_vels[s] = quat_log_vec(dq).scale(1.0 / dt)
+            hair.orientations[s] = q_unit
+        }
+    }
+
+    hair.root = target_root
+    hair.tick = tick
+
+    let min_gap = 1.0e30
+    for i in 0..n_pts {
+        for obs in obstacles {
+            let g = eval_obstacle_sdf(obs, hair.positions[i]).gap
+            if g < min_gap { min_gap = g }
+            if g <= 0.0 { fail .Penetrated { gap: g } }
+        }
+    }
+
+    HairStepSummary {
+        tick,
+        max_quat_norm_err: hair.max_quat_norm_error(),
+        min_obstacle_gap: min_gap,
+        total_twist_rad: hair.total_abs_twist_rad(),
+        effective_mass_kg: hair.effective_mass_kg(),
+        kinetic_energy: hair.kinetic_energy(),
+    }
+}
