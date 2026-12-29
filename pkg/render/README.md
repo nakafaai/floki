@@ -14,6 +14,8 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 [Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
 
+[Patina](../../docs/patina.md) uses the same [mesh builder](film_mesh.blood) to place a brass instrument on an oak bench. Pass a catalog and a shutter time to [patina_scene](patina.blood). Frame 75 captures a drop landing on the crystal.
+
 ## Reuse a physical finish
 
 The [standard catalog](finish_catalog.blood) provides brass, enamel, oak, basalt and iron. Choose a surface response independently of the object receiving it. Grain, bevel and soil distances use metres. Each [layered face](../gpu/README.md#layered-finishes-on-the-film-camera) looks up one catalog entry. Its linear vertex colour tints the material. Use white to keep the catalog colour.
