@@ -8,22 +8,23 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 
 [physics2d.blood](physics2d.blood) implements `PhysicsWorld2D` and `Platformer2D`:
 
-- **Exact Erin Catto Box2D v3 Soft Step solver (`Softness2D.new`):** computes `omega = 2*PI*hertz`, `a1 = 2*zeta + omega*dt`, `a2 = dt*omega*a1`, `a3 = 1 / (1 + a2)`, `bias_rate = omega / a1`, `mass_scale = a2 * a3`, and `impulse_scale = a3`, paired with non-negative normal clamping, Coulomb friction, post-position velocity relaxation, restitution, and persistent feature-ID warm-starting.
-- **Shapes and exact narrowphase:** `Circle2D`, `Capsule2D`, `Aabb2D`, `Segment2D`, and `ConvexPolygon2D` (3 to 8 vertices, CCW convexity verified with `floki_math.orient2d`), solved via 2D SAT and Sutherland-Hodgman incident-edge clipping producing 1- or 2-point `ContactManifold2D` manifolds.
-- **Swept broadphase and speculative contacts:** spatial hash broadphase expands body AABBs by `vel * dt + speculative_margin`, generating speculative contacts (`separation > 0`) so high-speed projectiles stop on thin walls without tunneling.
-- **Sleeping islands and graph-colored constraint batches:** deterministic Union-Find islands with sleep hysteresis plus greedy graph coloring assigning `color_id` to every contact and joint so no two constraints in the same color group share a dynamic body (`verify_color_batches`).
+- **Exact Erin Catto Box2D v3 Soft Step solver (`Softness2D.new`):** computes `omega = 2*PI*hertz`, `a1 = 2*zeta + omega*dt`, `a2 = dt*omega*a1`, `a3 = 1 / (1 + a2)`, `bias_rate = omega / a1`, `mass_scale = a2 * a3`, and `impulse_scale = a3`, paired with non-negative normal clamping, Coulomb friction, post-position velocity relaxation, compressive-impulse-gated restitution, and persistent feature-ID warm-starting (zeroing all contact and joint accumulators when warm-starting is disabled).
+- **Centroidal rigid-body dynamics and rotation locks:** stores `local_center` and integrates `world_center` using exact centroidal inertia (including the capsule semicircle centroid cross-term `m_circle * L * 4r / (3*PI)`) and COM-relative lever arms across contacts, impulses, and joints, reconstructing shape-origin `pos` from pose. Static bodies zero velocity and fixed-rotation bodies lock orientation and angular velocity.
+- **Shapes and exact narrowphase:** `Circle2D`, `Capsule2D`, `Aabb2D`, `Segment2D`, and `ConvexPolygon2D` (3 to 8 distinct vertices verified simple CCW convex by testing every non-incident vertex against every directed edge via `floki_math.orient2d`), solved via 2D SAT, Sutherland-Hodgman incident-edge clipping, and exact Minkowski-difference MTV separation for intersecting capsule axes.
+- **Per-substep swept broadphase and rotational TOI:** regenerates swept + rotational broadphase pairs per substep after velocity updates, runs Conservative Advancement rotational and translational TOI with bounded angular micro-stepping for fast pairs, and updates contact separations using exact finite rotation differences.
+- **Sleeping islands and graph-colored constraint batches:** deterministic Union-Find islands wake connected dynamic islands before solving closing kinematic contacts or active motorized joints, and greedy graph coloring assigns `color_id` across contacts and joints verified for uniqueness and complete coverage by `verify_color_batches`.
 - **Joints:** `RevoluteJoint2D` (2x2 linear lock with optional angular limits and motor), `DistanceJoint2D` (Soft Step spring-damper), `PrismaticJoint2D` (rail axis lock with optional limits and motor), and `WeldJoint2D`.
-- **Swept platformer controller (`Platformer2D`):** Minkowski-expanded swept AABB and slope ramp move-and-slide with coyote time, jump buffer, variable jump release, one-way semi-solid platforms with drop-through, and slope angle clamping.
-- **Bit-exact replay:** `PhysicsWorld2D.state_blake3_hex` hashes canonical IEEE-754 body, contact, and joint state for deterministic replay verification.
+- **Swept platformer controller (`Platformer2D`):** Minkowski-expanded swept AABB (rejecting zero-duration grazing corners while retaining simultaneous diagonal inward entries) and exact 6-half-space Cyrus-Beck box-vs-finite-segment slope sweep (reversal-symmetric with full endpoint footprint coverage and zero phantom ledges), plus coyote time, zero-or-positive jump buffer, variable jump release, one-way semi-solid platforms with drop-through exclusion, and slope angle clamping.
+- **Bit-exact replay (`v2`):** `PhysicsWorld2D.state_blake3_hex` hashes canonical IEEE-754 solver configuration, full body state (including `gravity_scale`, pending forces/torques, sleep timers, COM, and collision shapes), contacts, full joint parameters/impulses, and sorted warm-start cache.
 
 ## Sparse chunked tilemap and auto-tiling
 
 [tilemap.blood](tilemap.blood) implements `TileMap2D`:
 
-- Sparse 16x16 chunks indexed on signed `i64` chunk coordinates across `Collision`, `Background`, `Foreground`, `Hazard`, and `Animated` layers with automatic empty-chunk pruning and tick-driven `AnimatedTileDef` frame lookup.
+- Sparse 16x16 chunks indexed on signed `i64` chunk coordinates with overflow-safe quotient/remainder Euclidean floor division (`tile_to_chunk_coord`, valid across the full `i64` range including `std.i64.MIN`), checked neighbor offsets, automatic empty-chunk pruning, and tick-driven `AnimatedTileDef` frame lookup.
 - Exact 4-bit cardinal (`cardinal16_mask`, 16 tiles) and 8-bit Wang blob (`blob47_mask`, `blob47_gate_mask`, `blob47_index`, 47 tiles with diagonal bits gated on both adjacent cardinal neighbors) auto-tiling resolvers.
-- Greedy 2D maximal rectangle collider baking (`bake_merged_colliders` and `bake_merged_aabbs`) coalescing adjacent solid and one-way tiles per chunk while preserving exact covered area and zero overlap.
-- Canonical `.ftmap` binary serialization (`encode_ftmap` and `decode_ftmap`) sorted by `(layer, cy, cx)` with a trailing 32-byte BLAKE3 integrity digest that rejects single-bit tampering, truncation, and trailing bytes.
+- Fallible greedy 2D maximal rectangle collider baking (`bake_merged_colliders`, `bake_merged_aabbs`, and local-origin `bake_merged_colliders_relative` / `bake_merged_aabbs_relative`) coalescing adjacent solid and one-way tiles while rejecting coordinates whose floating-point edges collapse (`>= 2^53`).
+- Canonical fallible `.ftmap` binary serialization (`encode_ftmap` and `decode_ftmap`) sharing identical limits (`TILE_MAX_ANIMATED_DEFS = 65536`, `TILE_MAX_ANIMATED_FRAMES = 4096`, checked `TILE_MIN_CHUNK_COORD..=TILE_MAX_CHUNK_COORD`), sorted by `(layer, cy, cx)` with a trailing 32-byte BLAKE3 integrity digest that rejects single-bit tampering, truncation, and trailing bytes.
 
 ## Sprite batching, rational flipbooks, skeletal rigging, and pixel-perfect camera
 
@@ -31,17 +32,17 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 
 - `AtlasRegion2D`, `expand_nine_slice` (3x3 corner-preserving UV expansion with small-rect clamping), and `SpriteBatcher2D` producing Z-layer and Y-sorted `SpriteDrawBatch` runs minimizing GPU texture binds with `blake3_hex` hashing.
 - `FlipbookClip` and `FlipbookPlayer` driven by `floki_core.RationalRate` for zero-drift `Loop`, `PingPong`, and `OneShot` playback with ordered `FlipbookEvent` firing.
-- Spine-style `Skeleton2D` with hierarchical `Bone2D` parent-to-child 2x3 `Affine2D` propagation, analytical Law of Cosines 2-bone 2D IK (`solve_two_bone_ik` with bend sign, target reach clamping, and mix), and 4-weight normalized Linear Blend Skinning (`SkinnedMesh2D.deform`).
-- Pixel-perfect `Camera2D` with `Letterbox`, `IntegerPixelPerfect`, and `Expand` viewport fit modes, integer zoom, texel-grid snapping, exponential smooth follow, deadzone, velocity lookahead, deterministic squared-trauma shake, and exact `world_to_screen` / `screen_to_world` round-trips.
+- Spine-style `Skeleton2D` with hierarchical `Bone2D` parent-to-child 2x3 `Affine2D` propagation, analytical Law of Cosines 2-bone 2D IK (`solve_two_bone_ik` incorporating inherited positive uniform scale on both links and lower attachment offset angle, rejecting non-uniform or reflected scales), and overflow-safe max-scaled 4-weight normalized Linear Blend Skinning (`SkinnedMesh2D.deform`).
+- Pixel-perfect `Camera2D` with `Letterbox`, `IntegerPixelPerfect`, and `Expand` viewport fit modes, integer zoom, texel-grid snapping, exponential smooth follow, deadzone, velocity lookahead, deterministic squared-trauma shake, strict pixel-mode physical-pixel translation quantization with zero continuous shake rotation (plus explicit `allow_subpixel_shake` opt-in), and exact `world_to_screen` / `screen_to_world` round-trips.
 
 ## 2D Radiance Cascades global illumination
 
 [radiance2d.blood](radiance2d.blood) implements `RadianceScene2D` and `solve_radiance_cascades_2d`:
 
 - Emissive lights and opaque or translucent occluders (`RadianceCircle2D`, `RadianceBox2D`, and `add_tilemap_occluders` via baked `TileMap2D` colliders).
-- Exact `B = 4` geometric interval progression (`cascade_interval_start`, `cascade_interval_end`, `cascade_probe_spacing`, `cascade_ray_count`) where probe spacing doubles per axis and angular rays quadruple per cascade.
-- Exact analytic interval raymarching (`trace_interval`) returning `(radiance_rgb, transmittance_alpha)` and top-down 4-probe bilinear merging across 4 angular sub-rays (`L_out = L_near + T_near * L_far`, `T_out = T_near * T_far`).
-- Resolved `RadianceBuffer2D` with finiteness/non-negativity checks and deterministic `blake3_hex` hashing.
+- Exact `B = 4` geometric interval progression (`cascade_interval_start`, `cascade_interval_end`, `cascade_probe_spacing`, `cascade_ray_count`, `cascade_ray_count_u64`) validated in checked `u64` arithmetic against both `u32` ray limits and pixel/sample storage budgets (`RADIANCE_MAX_PIXELS`, `RADIANCE_MAX_LEVEL_SAMPLES`, `RADIANCE_MAX_TOTAL_SAMPLES`) prior to allocation.
+- Exact analytic interval raymarching (`trace_interval`) integrating Beer-Lambert volumetric optical depth over clipped translucent spans and exact nearest hits for opaque primitives so arbitrary interval splits compose identically to unsplit traces (`L_out = L_near + T_near * L_far`, `T_out = T_near * T_far`).
+- Top-down 4-probe bilinear merging across 4 angular sub-rays resolving into `RadianceBuffer2D` with finiteness/non-negativity checks and deterministic `blake3_hex` hashing.
 
 ## Verification
 
