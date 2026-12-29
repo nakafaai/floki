@@ -4,7 +4,9 @@
 
 ## Loopback Server and Routes
 
-`server.blood` binds strictly to `127.0.0.1` via Blood `std.sys.Net` and fails closed on any non-loopback bind address (`0.0.0.0`, `::`, LAN IPs) or non-loopback HTTP `Host` header (DNS rebinding guard).
+`server.blood` binds strictly to `127.0.0.1` via Blood `std.sys.Net` and fails closed on any non-loopback bind address (`0.0.0.0`, `::`, LAN IPs), missing/duplicate/non-loopback HTTP/1.1 `Host` headers (`127.0.0.1[:port]`, `localhost[:port]`, or `[::1][:port]`), whitespace before `:` in header names, unsupported `Transfer-Encoding` (`501`), conflicting/duplicate `Content-Length` (`400`), missing `Content-Length` on `POST /rpc` (`411`), non-JSON `Content-Type` on `POST /rpc` (`415`), cross-origin browser `Origin` headers on `POST /rpc` (`403`), or mismatched `CompanionServerConfig.read_only != CompanionState.read_only` at startup.
+
+`HttpFrameReader` shares one strict incremental RFC 9112 parser across single-buffer and live socket paths, enforces independent header (`16,384` bytes before `\r\n\r\n`) and body (`1,048,576` bytes) ceilings with `O(N)` delimiter scanning, applies bounded read/write deadlines via `std.sys.Poll` and monotonic `CompanionClock`, and isolates per-connection I/O failures so one disconnected or slow client never terminates `serve_listener`.
 
 | Route | Method | Content-Type | Behavior |
 | --- | --- | --- | --- |
