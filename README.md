@@ -48,6 +48,8 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 ./floki probe examples/room.json
 ./floki catalog examples/room.json
 ./floki scout examples/room.json 0 wide
+./floki help
+./floki help session --json
 ```
 
 For offline GLB, USDA, OpenVDB, mixed-precision EXR, PNG, and 24-bit WAV output on the CPU, run `./floki helio out-helio` (see [Helio](docs/helio.md)).
@@ -116,7 +118,7 @@ Floki exposes scenes to coding agents through one-shot commands (`floki session`
 ./floki daemon --stdio examples/room.json --name lab --state lab.session
 ```
 
-Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. The [seven-message MCP replay](docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See [agent sessions](docs/agent-session.md) for the full tool catalog and Blood planner API.
+Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See the official [Floki agent skill](skills/floki/SKILL.md) and [agent sessions](docs/agent-session.md) for the full tool catalog and Blood planner API.
 
 Starter prompt from a clean checkout:
 
@@ -232,6 +234,8 @@ flowchart TD
 ```
 
 Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every native adapter, shader, package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) and documented at the [device boundary](docs/source-boundary.md).
+
+Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [measured benchmarks](docs/benchmarks.md), and [current limits](docs/limits.md).
 
 ## Platforms
 
