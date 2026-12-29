@@ -209,6 +209,8 @@ The [check](solar_check.blood) compares all 64 linear pixels in each control. Li
 
 The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
 
+The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
+
 ## Expose Rainlight on Windows
 
 Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` reads the [fifteen pinned recordings](../../docs/rainlight-credits.md) on the CPU and writes three stems, a stereo master and a receipt. `render` requires an explicit hardware request.

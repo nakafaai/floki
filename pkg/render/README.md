@@ -14,6 +14,20 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 [Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
 
+## Reuse a physical finish
+
+The [standard catalog](finish_catalog.blood) provides brass, enamel, oak, basalt and iron. Choose a surface response independently of the object receiving it. Grain, bevel and soil distances use metres. Each [layered face](../gpu/README.md#layered-finishes-on-the-film-camera) looks up one catalog entry. Its linear vertex colour tints the material. Use white to keep the catalog colour.
+
+```blood
+let library = floki_render.FinishCatalog.standard()
+let saved = std.json.encode(library)
+let revised = std.json.decode<floki_render.FinishCatalog>(saved)?
+revised.brass.grain_m = 0.0007
+revised.brass.retention = 0.35
+```
+
+[Round-trip tests](finish_catalog_tests.blood) check that an edit to brass leaves the other materials intact. The GPU host validates the physical ranges and mesh references before allocating device buffers. The supplied responses are adjustable starting points. Measure the actual surface for a calibrated match.
+
 ## Material calibration
 
 Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.
