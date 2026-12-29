@@ -29,25 +29,42 @@ priv fn close_frames(ctx: QueryContext, mut work: FrameBatch) needs { Calls, Que
     release_buffers(ctx, mut work.batch.plan)
 }
 
-priv fn execute_frames(ctx: QueryContext, vk: FrameProcedures, move device: QueryDevice, mut work: FrameBatch,
-    frames: [VkFrame], layout: FrameLayout, code: [u8], capacity: u64, timeout: u64) -> VkFrameReport
-    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
-    let alignment = device.scratch_alignment.to_u64()
+priv fn initialize_frame_batch(ctx: QueryContext, mut work: FrameBatch, frames: [VkFrame], layout: FrameLayout,
+    code: [u8], capacity: u64, alignment: u64)
+    needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
     let sizes = frame_sizes(ctx, frames, layout, alignment)?
     allocate_frame(ctx, mut work.batch.plan, sizes.buffers)?
     create_frame_geometry(ctx, work.batch.plan, sizes, mut work.scene, alignment)?
     create_frame_kernel(ctx, mut work.batch.kernel, code, capacity)?
     create_commands(ctx, mut work.batch)?
     upload_meshes(work.batch.plan.buffers[VERTICES])?
+}
+
+priv fn submit_picture(ctx: QueryContext, vk: FrameProcedures, mut work: FrameBatch,
+    layout: FrameLayout, frame: VkFrame, first: bool)
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    record_picture(ctx, vk, work.batch, work.scene, layout, frame, first)?
+    let _ = frame_pressure(ctx, work.batch.plan, "frame pre-submit")?
+    queue_batch(ctx, mut work.batch)?
+}
+
+priv fn complete_image(ctx: QueryContext, mut batch: Batch, frame: VkFrame, layout: FrameLayout,
+    timeout: u64) -> VkFrameImage needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    retire_batch(ctx, mut batch, timeout)?
+    let heap = frame_pressure(ctx, batch.plan, "frame post-fence")?
+    read_frame(batch.plan.buffers[FRAME_READ], frame, layout, heap)?
+}
+
+priv fn execute_frames(ctx: QueryContext, vk: FrameProcedures, move device: QueryDevice, mut work: FrameBatch,
+    frames: [VkFrame], layout: FrameLayout, code: [u8], capacity: u64, timeout: u64) -> VkFrameReport
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    initialize_frame_batch(ctx, mut work, frames, layout, code, capacity, device.scratch_alignment.to_u64())?
     let images = Vec.with_capacity<VkFrameImage>(frames.len())
     for i in 0..frames.len() {
         let frame: view VkFrame = frames[i]
         let current = frame_layout(frame.packet, frame.items.len(), frame.lights.len())?
-        record_picture(ctx, vk, work.batch, work.scene, current, frame, i == 0)?
-        let _ = frame_pressure(ctx, work.batch.plan, "frame pre-submit")?
-        submit_queries(ctx, mut work.batch, timeout)?
-        let heap = frame_pressure(ctx, work.batch.plan, "frame post-fence")?
-        images.push(read_frame(work.batch.plan.buffers[FRAME_READ], frame, current, heap)?)
+        submit_picture(ctx, vk, mut work, current, frame, i == 0)?
+        images.push(complete_image(ctx, mut work.batch, frame, current, timeout)?)
     }
     VkFrameReport {
         device, module_digest: std.enc.hex_32(std.hash.blake3(code)),
@@ -55,8 +72,14 @@ priv fn execute_frames(ctx: QueryContext, vk: FrameProcedures, move device: Quer
     }
 }
 
-priv fn frame_session(mut owner: Owner, global: GlobalTable, scratch: u64, capacity: u64, options: QueryOptions,
-    frames: [VkFrame], layout: FrameLayout, code: [u8]) -> VkFrameReport
+priv struct FrameDriver {
+    session: QuerySession
+    properties: DeviceProperties
+    vk: FrameProcedures
+}
+
+priv fn frame_driver(mut owner: Owner, global: GlobalTable, scratch: u64, options: QueryOptions,
+    layout: FrameLayout) -> FrameDriver
     needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
     let largest: u64 = 0
     for triangles in FRAME_TRIANGLES { largest = std.num.max(largest, triangles.to_u64()) }
@@ -71,6 +94,13 @@ priv fn frame_session(mut owner: Owner, global: GlobalTable, scratch: u64, capac
     }
     frame_limits(props, layout)?
     let vk = checked_probe(try frame_procedures(session.resolver))?
+    FrameDriver { session: move session, properties: move props, vk }
+}
+
+priv fn frame_session(mut owner: Owner, global: GlobalTable, scratch: u64, capacity: u64, options: QueryOptions,
+    frames: [VkFrame], layout: FrameLayout, code: [u8]) -> VkFrameReport
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    let FrameDriver { session, vk, properties: _ } = frame_driver(mut owner, global, scratch, options, layout)?
     let work = FrameBatch { batch: Batch { plan: Reservation { cap: options.heap_cap } } }
     let result = try execute_frames(session.ctx, vk, move session.device, mut work, frames, layout, code,
         capacity, options.timeout_ns)
@@ -106,6 +136,14 @@ priv fn frame_module(module: std.ffi.Ptr<u8>, options: QueryOptions, frames: [Vk
     result?
 }
 
+priv fn frame_shader_gate(source: [u8], reflection: [u8], code: [u8]) -> floki_gpu.ShaderReceipt fails { QueryError } {
+    floki_gpu.inspect_vk_frame(source, reflection, code) catch {
+        floki_gpu.ShaderBuildError.SourceMismatch => fail .SourceMismatch,
+        floki_gpu.ShaderBuildError.MalformedReflection => fail .ReflectionMismatch,
+        _ => fail .KernelMismatch,
+    }
+}
+
 /// Render 1 to 256 same-size frames on an explicitly enabled Windows x64
 /// Vulkan adapter. Use a disposable process. Exit immediately on Pending.
 /// Every other outcome retires all acquired resources before returning.
@@ -113,22 +151,12 @@ pub fn render_frames(options: QueryOptions, frames: [VkFrame], source: [u8], ref
     -> VkFrameReport needs { Loader, Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
     options.validate()?
     let layout = frame_capacity(frames)?
-    let receipt = floki_gpu.inspect_vk_frame(source, reflection, code) catch {
-        floki_gpu.ShaderBuildError.SourceMismatch => fail .SourceMismatch,
-        floki_gpu.ShaderBuildError.MalformedReflection => fail .ReflectionMismatch,
-        _ => fail .KernelMismatch,
-    }
+    let receipt = frame_shader_gate(source, reflection, code)?
     if std.os.target() is .Windows {
-        if !(std.os.host_arch_raw() is .Some(.X86_64)) { fail .Driver { error: .UnsupportedHost } }
-        if !frame_abi() { fail .Driver { error: .AbiMismatch } }
-        let .Some(module) = Loader.open(c"vulkan-1.dll", .None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
-            fail .Driver { error: .Windows { operation: "LoadLibraryExA", code: Loader.last_error() } }
-        }
+        let module = open_frame_module()?
         let result = try frame_module(module, options, frames, layout, code)
         if result is .Err(.Pending { .. }) { return result? }
-        if Loader.release(module) == 0 {
-            fail .Driver { error: .Windows { operation: "FreeLibrary", code: Loader.last_error() } }
-        }
+        release_frame_module(module)?
         let report = result?
         if report.module_digest != receipt.artifact_digest { fail .KernelMismatch }
         report

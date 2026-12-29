@@ -88,12 +88,33 @@ The [geometry builder](../pkg/gpu/vk_frame_geometry.blood) queries sizes for eve
 
 The [decoder](../pkg/gpu/vk_frame_io.blood) checks every alpha byte and validates the centre at integer coordinates `(width / 2, height / 2)`. Each image contains top-left RGBA8, four raw layer words, depth, object ID and occlusion counts. A zero fourth word means sky, even when a real object also has ID zero. A failed batch returns no images. On `QueryError.Pending`, immediately exit the dedicated process. A queue whose retirement is uncertain must retain all referenced resources, its device and the loader.
 
+## Stream frames on one device
+
+When the frame count is unknown, open a [VkFrameRenderer](../pkg/gpu/vk_frame_renderer.blood) with the same options and audited shader files plus a fixed `floki_core.Extent`. The linear renderer owns the device, command pool, fence, memory and loader. Give it one owner and consume it with `close` on every path. The Windows x64 process and hardware admission rules are the same as for a batch.
+
+| Operation | Contract |
+| --- | --- |
+| `adapter` | Borrow the selected adapter identity. |
+| `status` | Sample local memory and report the current frame index, pending flag and completed image count. |
+| `submit` | Transfer ownership of a prepared frame. Validate its extent and limits before disturbing a previous result. Retire preceding work before replacing or reusing storage. |
+| `submit_records` | Borrow the five arguments of `VkFrame.prepare` and copy them before returning. Bad packets, camera or lamp values preserve the previous image. A bad per-object transform or surface leaves the direct Vulkan stream empty after retirement. |
+| `finish` | Wait for a submitted frame once, validate its centre and pixels and keep the result. Calling it before the first submit or after completion succeeds. |
+| `center` | Finish if necessary and return the measured centre. An empty stream returns `NoFrame`. |
+| `readback_rgba` | Reject a short slice before waiting or writing. Copy exactly `4 * width * height` bytes on success and leave the tail intact. Repeated reads reuse the completed image. |
+| `close` | Retire outstanding work without copying an unused image. Release acquired objects in dependency order. |
+
+The initial world holds one instance. On changes to the instance count the [growth path](../pkg/gpu/vk_frame_growth.blood) asks the driver about the actual new count. It replaces only undersized top-level storage, scratch and scene upload buffers. The reservation must cover both the old and new allocations at peak. Failed growth releases the replacements and leaves the original resources owned. A denial during growth leaves no readable frame. A driver or readback fault blocks further submissions.
+
+An unresolved wait returns `Execution` with `QueryError.Pending`. The [stream](../pkg/gpu/vk_frame_stream.blood) remembers that outcome. Closing it returns the pending error without a second wait or unsafe teardown. End the isolated process. This API has no public integer handle and does not replace the retained library's exports.
+
 ## Check the inputs and host on the CPU
 
 ```text
 blood pkg fetch
 blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk_frame_command_tests.blood --engine native
 ```
 
 On Windows the [native callback tests](../pkg/gpu/vk_frame_native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
