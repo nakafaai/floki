@@ -1,0 +1,435 @@
+/// Multi-cloth GPU compute batch container, slice/capacity validator,
+/// high-level job packer, TDR chunk planner, and little-endian upload codecs.
+namespace floki_cloth_xpbd
+
+/// Complete multi-cloth GPU compute dispatch payload (one resident threadgroup
+/// per `ClothXpbdJob`).
+pub struct ClothXpbdBatch {
+    pub jobs: Vec<ClothXpbdJob> = []
+    pub in_verts: Vec<ClothXpbdVert> = []
+    pub faces: Vec<ClothXpbdFace> = []
+    pub vface_offsets: Vec<u32> = []
+    pub vface_indices: Vec<u32> = []
+    pub links: Vec<ClothXpbdLink> = []
+    pub color_offsets: Vec<u32> = []
+    pub runs: Vec<ClothXpbdRun> = []
+    pub pins: Vec<ClothXpbdPin> = []
+    pub out_vert_count: u64 = 0u64
+    pub out_meta_count: u64 = 0u64
+}
+
+/// Emitted checkpoint vertices and per-checkpoint metadata from GPU or CPU batch execution.
+pub struct ClothXpbdOutput {
+    pub verts: Vec<ClothXpbdVert>
+    pub meta: Vec<ClothXpbdMeta>
+}
+
+/// One TDR-safe dispatch window bounded by `CLOTH_TDR_CHUNK_TICKS` (`960`) ticks
+/// and aligned to exact checkpoint stride boundaries.
+@derive(Copy, Eq)
+pub struct ClothChunkWindow {
+    pub start_tick: u64
+    pub end_tick: u64
+    pub ckpt_count: u64
+}
+
+/// High-level constant-forcing run descriptor for packing a `ClothPlan` into a
+/// `ClothXpbdBatch`.
+pub struct ClothRunInput {
+    pub repeat_count: u32
+    pub pins: Vec<ClothPinTarget> = []
+    pub wind_mps: ClothVec3 = CLOTH_VEC3_ZERO
+    pub torn: bool = false
+    pub snag_node: Option<u32> = .None
+}
+
+/// Compute the exact checkpoint count emitted by a job spanning `total_ticks`
+/// ticks starting at `start_tick` with stride origin `first_tick`.
+pub fn expected_checkpoint_count(
+    start_tick: u64,
+    first_tick: u64,
+    total_ticks: u64,
+    stride: u64,
+    emit_final: bool,
+) -> u64 {
+    if stride == 0u64 || start_tick < first_tick || total_ticks == 0u64 { return 0u64 }
+    let start_off = start_tick - first_tick
+    let end_off = start_off + total_ticks
+    let ckpts = (end_off / stride) - (start_off / stride)
+    if emit_final && (end_off % stride) != 0u64 { ckpts += 1u64 }
+    if ckpts == 0u64 { 1u64 } else { ckpts }
+}
+
+/// Split `[start_tick, target_tick]` into TDR-safe GPU dispatch windows of at
+/// most `chunk_ticks` (capped to `CLOTH_MAX_TICKS_PER_DISPATCH`, recommended
+/// `CLOTH_TDR_CHUNK_TICKS = 960`), aligning intermediate chunk ends on `stride`.
+pub fn plan_tdr_chunks(
+    start_tick: u64,
+    target_tick: u64,
+    first_tick: u64,
+    stride: u64,
+    chunk_ticks: u64,
+) -> Vec<ClothChunkWindow> fails { Error } {
+    if stride == 0u64 || start_tick < first_tick || target_tick < start_tick {
+        fail .InvalidBatch { field: "chunk.range" }
+    }
+    if chunk_ticks == 0u64 || chunk_ticks > CLOTH_MAX_TICKS_PER_DISPATCH.to_u64() {
+        fail .InvalidBatch { field: "chunk.ticks" }
+    }
+    let out: Vec<ClothChunkWindow> = []
+    let cursor = start_tick
+    while cursor < target_tick {
+        let raw_end = std.num.min(target_tick, cursor + chunk_ticks)
+        let end = if raw_end < target_tick {
+            let aligned = raw_end - ((raw_end - first_tick) % stride)
+            if aligned > cursor { aligned } else { raw_end }
+        } else {
+            raw_end
+        }
+        let emit_final = end == target_tick
+        let ckpts = expected_checkpoint_count(cursor, first_tick, end - cursor, stride, emit_final)
+        out.push(ClothChunkWindow { start_tick: cursor, end_tick: end, ckpt_count: ckpts })
+        cursor = end
+    }
+    out
+}
+
+/// Validate every slice bound, capacity ceiling, and scalar invariant before
+/// uploading buffers or dispatching the GPU cloth XPBD kernel.
+pub fn ClothXpbdBatch.validate(batch: ClothXpbdBatch) -> () fails { Error } {
+    if batch.jobs.is_empty() { return }
+    if batch.jobs.len() > CLOTH_MAX_JOBS {
+        fail .InvalidBatch { field: "jobs.count" }
+    }
+    if batch.out_vert_count == 0u64 || batch.out_vert_count > CLOTH_MAX_OUT_VERTS {
+        fail .InvalidBatch { field: "out_vert_count" }
+    }
+    if batch.out_meta_count == 0u64 || batch.out_meta_count > CLOTH_MAX_OUT_METAS {
+        fail .InvalidBatch { field: "out_meta_count" }
+    }
+    let nv = batch.in_verts.len()
+    let nf = batch.faces.len()
+    let nvfo = batch.vface_offsets.len()
+    let nvfi = batch.vface_indices.len()
+    let nl = batch.links.len()
+    let nco = batch.color_offsets.len()
+    let nr = batch.runs.len()
+    let np = batch.pins.len()
+
+    for job in batch.jobs {
+        if job.vert_count < 3u32 || job.vert_count > CLOTH_MAX_VERTS {
+            fail .InvalidBatch { field: "job.vert_count" }
+        }
+        if job.face_count == 0u32 || job.face_count > CLOTH_MAX_FACES {
+            fail .InvalidBatch { field: "job.face_count" }
+        }
+        if job.link_count == 0u32 || job.link_count > CLOTH_MAX_LINKS {
+            fail .InvalidBatch { field: "job.link_count" }
+        }
+        if job.color_count == 0u32 || job.color_count > CLOTH_MAX_COLORS {
+            fail .InvalidBatch { field: "job.color_count" }
+        }
+        if job.run_count == 0u32 || job.stride == 0u32
+            || job.iterations == 0u32 || job.iterations > CLOTH_MAX_ITERATIONS
+            || job.ckpt_cap == 0u32 || job.start_tick < job.first_tick {
+            fail .InvalidBatch { field: "job.params" }
+        }
+        if !std.f32.is_finite(job.grav_x) || !std.f32.is_finite(job.grav_y) || !std.f32.is_finite(job.grav_z)
+            || !std.f32.is_finite(job.keep) || !(job.dt > 0.0f32) || !std.f32.is_finite(job.dt)
+            || !(job.dt2 > 0.0f32) || !std.f32.is_finite(job.dt2)
+            || !(job.inv_3dt > 0.0f32) || !std.f32.is_finite(job.inv_3dt)
+            || !(job.tolerance_m > 0.0f32) || !std.f32.is_finite(job.tolerance_m)
+            || (job.has_floor != 0u32 && !std.f32.is_finite(job.floor_y)) {
+            fail .InvalidBatch { field: "job.scalars" }
+        }
+        let vc = job.vert_count.to_u64()
+        let fc = job.face_count.to_u64()
+        let lc = job.link_count.to_u64()
+        let cc = job.color_count.to_u64()
+        let rc = job.run_count.to_u64()
+        let cap = job.ckpt_cap.to_u64()
+
+        if job.vert_base.to_u64() + vc > nv
+            || job.state_base.to_u64() + vc > nv
+            || job.face_base.to_u64() + fc > nf
+            || job.vface_base.to_u64() + vc + 1u64 > nvfo
+            || job.vface_idx_base.to_u64() + fc * 3u64 > nvfi
+            || job.link_base.to_u64() + lc > nl
+            || job.color_base.to_u64() + cc + 1u64 > nco
+            || job.run_base.to_u64() + rc > nr
+            || job.ckpt_meta_base.to_u64() + cap > batch.out_meta_count
+            || job.ckpt_base.to_u64() + cap * vc > batch.out_vert_count {
+            fail .InvalidBatch { field: "job.slices" }
+        }
+
+        let total_ticks = 0u64
+        for r in 0..rc {
+            let run = batch.runs[job.run_base.to_u64() + r]
+            if run.repeat_count == 0u32
+                || run.pin_count > CLOTH_MAX_PINS
+                || run.pin_count > job.vert_count
+                || run.pin_base.to_u64() + run.pin_count.to_u64() > np {
+                fail .InvalidBatch { field: "run.pins" }
+            }
+            if run.snag_node != CLOTH_NO_SNAG
+                && (run.snag_node >= job.vert_count || run.pin_count == 0u32) {
+                fail .InvalidBatch { field: "run.snag" }
+            }
+            total_ticks += run.repeat_count.to_u64()
+            if total_ticks > CLOTH_MAX_TICKS_PER_DISPATCH.to_u64() {
+                fail .InvalidBatch { field: "run.ticks" }
+            }
+        }
+        if total_ticks == 0u64 {
+            fail .InvalidBatch { field: "run.empty" }
+        }
+        let ckpts = expected_checkpoint_count(
+            job.start_tick.to_u64(),
+            job.first_tick.to_u64(),
+            total_ticks,
+            job.stride.to_u64(),
+            job.emit_final != 0u32,
+        )
+        if ckpts > cap {
+            fail .InvalidBatch { field: "job.ckpt_cap" }
+        }
+    }
+}
+
+/// Append one compiled `ClothPlan`, its current `ClothState`, and its constant-forcing
+/// runs into `batch`, returning the appended job index.
+pub fn ClothXpbdBatch.push_plan_job(
+    mut batch: ClothXpbdBatch,
+    plan: ClothPlan,
+    state: ClothState,
+    runs: [ClothRunInput],
+    first_tick: u32,
+    stride: u32,
+    emit_final: bool,
+) -> u64 fails { Error } {
+    let n = plan.mesh.rest.len()
+    let nf = plan.mesh.faces.len()
+    let nl = plan.constraints.len()
+    let nc = if plan.color_offsets.len() > 1u64 { plan.color_offsets.len() - 1u64 } else { 0u64 }
+    if state.points.len() != n || state.previous.len() != n {
+        fail .InvalidBatch { field: "state.length" }
+    }
+    if runs.is_empty() || stride == 0u32 || state.tick > std.u32.MAX.to_u64() {
+        fail .InvalidBatch { field: "job.schedule" }
+    }
+    let max_pins = 0u64
+    let total_ticks = 0u64
+    for r in runs {
+        if r.repeat_count == 0u32 { fail .InvalidBatch { field: "run.repeat" } }
+        if r.pins.len() > max_pins { max_pins = r.pins.len() }
+        total_ticks += r.repeat_count.to_u64()
+    }
+    if !plan.fits_gpu_sram(max_pins) || total_ticks > CLOTH_MAX_TICKS_PER_DISPATCH.to_u64() {
+        fail .InvalidBatch { field: "job.capacity" }
+    }
+    let ckpts = expected_checkpoint_count(state.tick, first_tick.to_u64(), total_ticks, stride.to_u64(), emit_final)
+    if ckpts == 0u64 || ckpts > std.u32.MAX.to_u64() {
+        fail .InvalidBatch { field: "job.ckpts" }
+    }
+
+    let vert_base = batch.in_verts.len().to_u32()
+    let face_base = batch.faces.len().to_u32()
+    let vface_base = batch.vface_offsets.len().to_u32()
+    let vface_idx_base = batch.vface_indices.len().to_u32()
+    let link_base = batch.links.len().to_u32()
+    let color_base = batch.color_offsets.len().to_u32()
+    let run_base = batch.runs.len().to_u32()
+    let ckpt_base = batch.out_vert_count.to_u32()
+    let ckpt_meta_base = batch.out_meta_count.to_u32()
+
+    for i in 0..n {
+        let p = state.points[i]
+        let o = state.previous[i]
+        batch.in_verts.push(ClothXpbdVert {
+            px: p.x, py: p.y, pz: p.z, inv_kg: plan.inverse_kg[i],
+            ox: o.x, oy: o.y, oz: o.z, pad0: 0.0,
+        })
+    }
+    for face in plan.mesh.faces {
+        batch.faces.push(ClothXpbdFace {
+            n0: face.nodes[0].to_u32(),
+            n1: face.nodes[1].to_u32(),
+            n2: face.nodes[2].to_u32(),
+            stitch: if face.stitch { 1u32 } else { 0u32 },
+        })
+    }
+    for off in plan.vface_offsets { batch.vface_offsets.push(off) }
+    for idx in plan.vface_indices { batch.vface_indices.push(idx) }
+    for pos in 0..nl {
+        let ci = plan.color_order[pos].to_u64()
+        let c = plan.constraints[ci]
+        batch.links.push(ClothXpbdLink {
+            a: c.edge.a.to_u32(),
+            b: c.edge.b.to_u32(),
+            rest_m: c.rest_m,
+            alpha: c.alpha,
+            is_stitch: if c.edge.fibre == .Stitch { 1u32 } else { 0u32 },
+            pad0: 0u32,
+        })
+    }
+    for co in plan.color_offsets { batch.color_offsets.push(co) }
+    for r in runs {
+        let pin_base = batch.pins.len().to_u32()
+        for pin in r.pins {
+            batch.pins.push(ClothXpbdPin {
+                node: pin.node.to_u32(),
+                x: pin.at.x,
+                y: pin.at.y,
+                z: pin.at.z,
+            })
+        }
+        batch.runs.push(ClothXpbdRun {
+            repeat_count: r.repeat_count,
+            pin_base,
+            pin_count: r.pins.len().to_u32(),
+            torn: if r.torn { 1u32 } else { 0u32 },
+            wind_x: r.wind_mps.x,
+            wind_y: r.wind_mps.y,
+            wind_z: r.wind_mps.z,
+            snag_node: r.snag_node ?? CLOTH_NO_SNAG,
+        })
+    }
+
+    let dt = plan.dt
+    let dt2 = dt * dt
+    let keep = 1.0f32 / (1.0f32 + plan.material.drag_per_s * dt)
+    let (has_floor, floor_y) = match plan.material.floor_y_m {
+        .Some(y) => (1u32, y),
+        .None => (0u32, 0.0f32),
+    }
+    let job_idx = batch.jobs.len()
+    batch.jobs.push(ClothXpbdJob {
+        vert_base,
+        vert_count: n.to_u32(),
+        face_base,
+        face_count: nf.to_u32(),
+        vface_base,
+        vface_idx_base,
+        link_base,
+        link_count: nl.to_u32(),
+        color_base,
+        color_count: nc.to_u32(),
+        run_base,
+        run_count: runs.len().to_u32(),
+        state_base: vert_base,
+        ckpt_base,
+        ckpt_meta_base,
+        ckpt_cap: ckpts.to_u32(),
+        start_tick: state.tick.to_u32(),
+        first_tick,
+        stride,
+        iterations: plan.material.iterations,
+        grav_x: plan.material.gravity_mps2.x,
+        grav_y: plan.material.gravity_mps2.y,
+        grav_z: plan.material.gravity_mps2.z,
+        keep,
+        dt,
+        dt2,
+        inv_3dt: 1.0f32 / (3.0f32 * dt),
+        tolerance_m: plan.material.tolerance_m,
+        floor_y,
+        has_floor,
+        initial_torn: if state.torn { 1u32 } else { 0u32 },
+        emit_final: if emit_final { 1u32 } else { 0u32 },
+    })
+    batch.out_vert_count += ckpts * n
+    batch.out_meta_count += ckpts
+    batch.validate()?
+    job_idx
+}
+
+/// Pack `jobs` into tightly packed little-endian bytes for GPU upload.
+pub fn pack_jobs_le(jobs: [ClothXpbdJob]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(jobs.len() * CLOTH_JOB_BYTES)
+    for j in jobs {
+        for b in j.to_bytes_le() { out.push(b) }
+    }
+    out
+}
+
+/// Pack `verts` into tightly packed little-endian bytes for GPU upload.
+pub fn pack_verts_le(verts: [ClothXpbdVert]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(verts.len() * CLOTH_VERT_BYTES)
+    for v in verts {
+        for b in v.to_bytes_le() { out.push(b) }
+    }
+    out
+}
+
+/// Pack `faces` into tightly packed little-endian bytes for GPU upload.
+pub fn pack_faces_le(faces: [ClothXpbdFace]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(faces.len() * CLOTH_FACE_BYTES)
+    for f in faces {
+        for b in f.to_bytes_le() { out.push(b) }
+    }
+    out
+}
+
+/// Pack `links` into tightly packed little-endian bytes for GPU upload.
+pub fn pack_links_le(links: [ClothXpbdLink]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(links.len() * CLOTH_LINK_BYTES)
+    for lk in links {
+        for b in lk.to_bytes_le() { out.push(b) }
+    }
+    out
+}
+
+/// Pack `runs` into tightly packed little-endian bytes for GPU upload.
+pub fn pack_runs_le(runs: [ClothXpbdRun]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(runs.len() * CLOTH_RUN_BYTES)
+    for r in runs {
+        for b in r.to_bytes_le() { out.push(b) }
+    }
+    out
+}
+
+/// Pack `pins` into tightly packed little-endian bytes for GPU upload.
+pub fn pack_pins_le(pins: [ClothXpbdPin]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pins.len() * CLOTH_PIN_BYTES)
+    for p in pins {
+        for b in p.to_bytes_le() { out.push(b) }
+    }
+    out
+}
+
+/// Pack `words` into tightly packed little-endian `u32` bytes for GPU upload.
+pub fn pack_u32s_le(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 4u64)
+    for w in words { out.push_u32_le(w) }
+    out
+}
+
+/// Decode tightly packed little-endian GPU readback bytes into `ClothXpbdVert` records.
+pub fn unpack_verts_le(bytes: [u8]) -> Vec<ClothXpbdVert> fails { Error } {
+    if bytes.len() % CLOTH_VERT_BYTES != 0u64 {
+        let aligned = (bytes.len() / CLOTH_VERT_BYTES) * CLOTH_VERT_BYTES
+        fail .InvalidLength { expected: aligned, actual: bytes.len() }
+    }
+    let count = bytes.len() / CLOTH_VERT_BYTES
+    let out = Vec.with_capacity<ClothXpbdVert>(count)
+    for i in 0..count {
+        let start = i * CLOTH_VERT_BYTES
+        out.push(ClothXpbdVert.from_bytes_le(bytes[start..(start + CLOTH_VERT_BYTES)])?)
+    }
+    out
+}
+
+/// Decode tightly packed little-endian GPU readback bytes into `ClothXpbdMeta` records.
+pub fn unpack_metas_le(bytes: [u8]) -> Vec<ClothXpbdMeta> fails { Error } {
+    if bytes.len() % CLOTH_META_BYTES != 0u64 {
+        let aligned = (bytes.len() / CLOTH_META_BYTES) * CLOTH_META_BYTES
+        fail .InvalidLength { expected: aligned, actual: bytes.len() }
+    }
+    let count = bytes.len() / CLOTH_META_BYTES
+    let out = Vec.with_capacity<ClothXpbdMeta>(count)
+    for i in 0..count {
+        let start = i * CLOTH_META_BYTES
+        out.push(ClothXpbdMeta.from_bytes_le(bytes[start..(start + CLOTH_META_BYTES)])?)
+    }
+    out
+}
