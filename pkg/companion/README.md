@@ -32,8 +32,13 @@ Official Blood `0.0.26` `pkg/http` (`anomalyco/blood@v0.0.26`) currently declare
 - `hot_reload.blood` provides a content-addressed BLAKE3 `FileWatcher` and a fail-closed `HotReloadController` governing Blood `--export-rt` / `--emit dylib` module swaps (`ReloadManifest`, `ReloadSwapPlan`, symbol version validation, and deterministic rollback on ABI or state-schema mismatch).
 - `preview.blood` bridges `PreviewMode` (`NativeAndWeb`, `WebOnly`, `HeadlessTest`) onto `floki_gpu.DesktopMode` and `floki_render.Renderer` so automated tests execute deterministically without opening OS GUI windows.
 
+## Phase G6 Live Preview Proof
+
+[`g6_live_preview_proof_tests.blood`](g6_live_preview_proof_tests.blood) verifies the complete loopback `127.0.0.1:0` HTTP/1.1 + SSE + JSON-RPC 2.0 companion workflow (`GET /` 440px dark-mode zero-CDN dashboard, `GET /health`, `POST /rpc` stepping, scene summary, telemetry frame budget, spatial pin persistence and listing, `GET /events` SSE stream, RFC 9112 section 6.3 `400` vs `501` with `Connection: close`, and BLAKE3 `FileWatcher` plus fail-closed hot-reload ABI mismatch rollback).
+
 ## Running Tests
 
 ```sh
 blood --frozen --read-only-store test pkg/companion --engine native
+blood --frozen --read-only-store test --release --engine native pkg/companion/g6_live_preview_proof_tests.blood
 ```
