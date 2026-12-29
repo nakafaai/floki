@@ -1,0 +1,633 @@
+/// Phase G6 Dual Proofs for `floki_render`:
+/// 1. 10M-Instance LWC World Partition + 32-bit Visibility Buffer + 5-bin 4K
+///    D3D12-safe 2D Material Binning + Conservative Hi-Z + 16-pass FrameGraph
+///    VRAM Heap Aliasing (`>= 40%` savings with `QueueSync` / `AliasingBarrier`).
+/// 2. Psychological Horror Vertical Slice Baking (`horror_bedroom_corridor_recipe`
+///    Surface Nets meshlets + PBR KTX2 + `.fpak < 50 MB`) and Shared Visibility
+///    Buffer Rendering across ALL FOUR styles (`RetroVhsHorror`,
+///    `PhotorealOpenPbr`, `SootStorybookCel`, `OfflinePathTrace`), verifying
+///    distinct digests, zero fake-ambient leakage in `OfflinePathTrace`, and
+///    bit-exact BLAKE3 replay determinism.
+namespace floki_render
+
+priv fn g6_blake3_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+priv fn g6_verify_render_output(out: VisRenderOutput, w: u32, h: u32) -> () fails { floki_core.FlokiError } {
+    assert out.width == w && out.height == h
+    assert out.rgba8.len() == w.to_u64() * h.to_u64() * 4
+    assert out.mean_luma > 0.005 && out.mean_luma < 0.92
+    let png = encode_visbuf_png(w, h, out.rgba8.view_of())?
+    assert png.len() > 128 && png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+}
+
+priv fn g6_mean_abs_rgb_diff(a: [u8], b: [u8]) -> f64 {
+    let n = std.num.min(a.len(), b.len()) / 4
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let base = i * 4
+        let dr = std.f64.abs(a[base].to_f64() - b[base].to_f64())
+        let dg = std.f64.abs(a[base + 1].to_f64() - b[base + 1].to_f64())
+        let db = std.f64.abs(a[base + 2].to_f64() - b[base + 2].to_f64())
+        sum += (dr + dg + db) / (3.0 * 255.0)
+    }
+    sum / n.to_f64()
+}
+
+priv fn g6_build_16pass_4k_framegraph() -> FrameGraph fails { floki_core.FlokiError } {
+    let w: u32 = 3840
+    let h: u32 = 2160
+    let g = FrameGraph.new()
+
+    let shadow_atlas = g.add_resource(ResourceDesc {
+        name: "g6_shadow_atlas", kind: .Texture2D, format: .D32Float, width: 2048, height: 2048,
+    })?
+    let vis_buf = g.add_resource(ResourceDesc {
+        name: "g6_vis_buffer_32b", kind: .Texture2D, format: .R32Uint, width: w, height: h,
+    })?
+    let rev_z = g.add_resource(ResourceDesc {
+        name: "g6_depth_rev_z", kind: .Texture2D, format: .D32Float, width: w, height: h,
+    })?
+    let hiz_pyr = g.add_resource(ResourceDesc {
+        name: "g6_hiz_pyramid", kind: .Texture2D, format: .Rg32Float, width: w / 2, height: h / 2, mip_levels: 6,
+    })?
+    let shadow_mask = g.add_resource(ResourceDesc {
+        name: "g6_vsm_shadow_mask", kind: .Texture2D, format: .R16Float, width: w, height: h,
+    })?
+    let rc_far = g.add_resource(ResourceDesc {
+        name: "g6_rc_far", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let rc_near = g.add_resource(ResourceDesc {
+        name: "g6_rc_near", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let ao_raw = g.add_resource(ResourceDesc {
+        name: "g6_xegtao_raw", kind: .Texture2D, format: .R16Float, width: w, height: h,
+    })?
+    let ao_filt = g.add_resource(ResourceDesc {
+        name: "g6_xegtao_filtered", kind: .Texture2D, format: .R16Float, width: w, height: h,
+    })?
+    let bin_list = g.add_resource(ResourceDesc {
+        name: "g6_lookbin_tiles", kind: .Buffer, format: .StructuredBytes, byte_size_override: 16_777_216,
+    })?
+    let bin_args = g.add_resource(ResourceDesc {
+        name: "g6_lookbin_indirect", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536,
+    })?
+    let hdr_lit = g.add_resource(ResourceDesc {
+        name: "g6_hdr_shaded", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let motion_vec = g.add_resource(ResourceDesc {
+        name: "g6_motion_vectors", kind: .Texture2D, format: .Rg16Float, width: w, height: h,
+    })?
+    let tsr_prev = g.add_resource(ResourceDesc {
+        name: "g6_tsr_history_prev", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+        lifetime: .ExternalImported, initial_usage: .ShaderRead,
+    })?
+    let tsr_hdr = g.add_resource(ResourceDesc {
+        name: "g6_tsr_resolved", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let bloom_a = g.add_resource(ResourceDesc {
+        name: "g6_bloom_down", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let bloom_b = g.add_resource(ResourceDesc {
+        name: "g6_bloom_up", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let bloom_ready = g.add_resource(ResourceDesc {
+        name: "g6_bloom_staged", kind: .Texture2D, format: .Rgba16Float, width: w, height: h,
+    })?
+    let backbuffer = g.add_resource(ResourceDesc {
+        name: "g6_swapchain_4k", kind: .Texture2D, format: .Rgba8Unorm, width: w, height: h,
+        lifetime: .TerminalOutput, initial_usage: .Present,
+    })?
+
+    // 16 passes spanning Graphics, AsyncCompute, and Copy queues.
+    let _ = g.add_pass(PassNode {
+        name: "g6_shadow_depth",
+        queue: .Graphics,
+        reads: [],
+        writes: [PassAccess { resource: shadow_atlas, usage: .DepthWrite }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_visbuf_raster",
+        queue: .Graphics,
+        reads: [],
+        writes: [
+            PassAccess { resource: vis_buf, usage: .RenderTarget },
+            PassAccess { resource: rev_z, usage: .DepthWrite },
+        ],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_hiz_build",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: hiz_pyr, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_vsm_resolve",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: shadow_atlas, usage: .ShaderRead },
+            PassAccess { resource: hiz_pyr, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: shadow_mask, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_rc_far",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: shadow_mask, usage: .ShaderRead }],
+        writes: [PassAccess { resource: rc_far, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_rc_near",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rc_far, usage: .ShaderRead }],
+        writes: [PassAccess { resource: rc_near, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_xegtao_raw",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: ao_raw, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_xegtao_filter",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: ao_raw, usage: .ShaderRead },
+            PassAccess { resource: rev_z, usage: .DepthRead },
+        ],
+        writes: [PassAccess { resource: ao_filt, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_bin_tiles",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: vis_buf, usage: .ShaderRead }],
+        writes: [
+            PassAccess { resource: bin_list, usage: .UnorderedAccess },
+            PassAccess { resource: bin_args, usage: .UnorderedAccess },
+        ],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_lookdev_shade",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: vis_buf, usage: .ShaderRead },
+            PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: shadow_mask, usage: .ShaderRead },
+            PassAccess { resource: rc_near, usage: .ShaderRead },
+            PassAccess { resource: ao_filt, usage: .ShaderRead },
+            PassAccess { resource: bin_list, usage: .ShaderRead },
+            PassAccess { resource: bin_args, usage: .IndirectArg },
+        ],
+        writes: [PassAccess { resource: hdr_lit, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_motion_vectors",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: motion_vec, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_tsr_resolve",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: hdr_lit, usage: .ShaderRead },
+            PassAccess { resource: motion_vec, usage: .ShaderRead },
+            PassAccess { resource: tsr_prev, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: tsr_hdr, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_bloom_down",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: tsr_hdr, usage: .ShaderRead }],
+        writes: [PassAccess { resource: bloom_a, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_bloom_up",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: bloom_a, usage: .ShaderRead }],
+        writes: [PassAccess { resource: bloom_b, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_copy_staging",
+        queue: .Copy,
+        reads: [PassAccess { resource: bloom_b, usage: .CopySrc }],
+        writes: [PassAccess { resource: bloom_ready, usage: .CopyDst }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "g6_present_tonemap",
+        queue: .Graphics,
+        reads: [
+            PassAccess { resource: tsr_hdr, usage: .ShaderRead },
+            PassAccess { resource: bloom_ready, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: backbuffer, usage: .RenderTarget }],
+    })?
+    g
+}
+
+test "G6 Dual Proof 1: 10M-instance LWC World Partition, 5-bin 4K Visibility Buffer, Hi-Z, and 16-pass FrameGraph VRAM aliasing" {
+    // 1. Large World Coordinates at 1,000,000 km (1e12 mm) with sub-mm floating-origin projection.
+    let km_1m_mm: i64 = 1_000_000_000_000
+    let origin_mm = floki_graph.point_mm(km_1m_mm + 10_000, -249_999_990_000, 750_000_010_000)
+    let prop_mm = floki_graph.point_mm(origin_mm.x + 1_234, origin_mm.y - 567, origin_mm.z + 8_901)
+    let rel_m = floki_graph.to_camera_relative_m(prop_mm, origin_mm)
+    assert std.f64.abs(rel_m.x - 1.234) < 1.0e-9
+    assert std.f64.abs(rel_m.y - (-0.567)) < 1.0e-9
+    assert std.f64.abs(rel_m.z - 8.901) < 1.0e-9
+
+    let wp_cfg = floki_graph.WorldPartitionConfig {
+        cell_size_mm: 64_000,
+        load_radius_cells: 1,
+        unload_radius_cells: 2,
+        vertical_radius_cells: .Some(0),
+        max_loads_per_tick: 16,
+        max_unloads_per_tick: 16,
+    }
+    let wp = floki_graph.WorldPartition.new(wp_cfg)?
+    let origin_cell = floki_graph.cell_of_point(origin_mm, wp_cfg.cell_size_mm)?
+    let bounds = floki_graph.cell_bounds_half_open_mm(origin_cell, wp_cfg.cell_size_mm)?
+    assert bounds.contains_point(origin_mm) && bounds.contains_point(prop_mm)
+
+    let actor_id = floki_core.StableId.named(.Entity, "g6-lwc", "rover-1m-km")?
+    let reg_cell = wp.register_entity(actor_id, prop_mm)?
+    assert reg_cell == origin_cell
+
+    let tick0 = wp.tick_streaming(origin_mm)?
+    assert tick0.queued_count == 9
+    let tick1 = wp.tick_streaming(origin_mm)?
+    assert tick1.resident_count == 9
+    assert wp.cell_state(origin_cell) == .Resident
+
+    // Migrate entity across a 64 m cell boundary at 1,000,000 km and confirm deterministic CellMigration.
+    let crossed_mm = floki_graph.point_mm(origin_mm.x + 64_500, origin_mm.y, origin_mm.z)
+    let .Some(mig) = wp.migrate_entity(actor_id, crossed_mm)? else {
+        fail floki_core.FlokiError.Invalid { field: "g6.lwc.migration" }
+    }
+    assert mig.stable_id == actor_id && mig.from_cell == origin_cell && mig.to_cell.cx == origin_cell.cx + 1
+
+    // Jump 6 cells away (> unload_radius_cells) to verify hysteresis-guarded eviction.
+    let far_anchor_mm = floki_graph.point_mm(origin_mm.x + 64_000 * 6, origin_mm.y, origin_mm.z)
+    let ev0 = wp.tick_streaming(far_anchor_mm)?
+    assert !ev0.evicting.is_empty()
+    let ev1 = wp.tick_streaming(far_anchor_mm)?
+    assert !ev1.unloaded.is_empty()
+    assert wp.cell_state(origin_cell) == .Unloaded
+
+    // 2. 10,000,000-instance procedural LOD + streaming capacity accounting (100x100 tiles x 1,000 instances).
+    let inst_world = floki_graph.HierarchicalInstanceWorld.build_procedural_grid(
+        100, 100, 64.0, 1000, 8, 0xF10C_6610u64, 2048,
+    )?
+    assert inst_world.total_instance_count == 10_000_000
+    assert inst_world.tiles.len() == 10_000
+
+    let cull_cam = floki_math.vec3(0.0, 12.0, 40.0)
+    let cull_frustum = floki_graph.ViewFrustum.from_camera(
+        cull_cam,
+        floki_math.vec3(0.0, 4.0, -400.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        60.0,
+        16.0 / 9.0,
+        0.25,
+        2200.0,
+    )?
+    let lod_thresh = floki_graph.LodThresholds.new(140.0, 520.0, 1800.0)?
+    let r1 = inst_world.cull_and_classify(cull_cam, cull_frustum, lod_thresh)?
+    let r2 = inst_world.cull_and_classify(cull_cam, cull_frustum, lod_thresh)?
+
+    assert r1.total_instances == 10_000_000
+    assert r1.hero_count + r1.mid_count + r1.far_count + r1.culled_count == 10_000_000
+    assert r1.hero_count > 0 && r1.mid_count > 0 && r1.far_count > 0
+    assert r1.culled_count > 5_000_000 && r1.tiles_culled_coarse > 5_000
+    assert r1.resident_descs.len() > 0 && r1.resident_descs.len() <= 2048
+    assert r1.peak_resident_bytes == r1.resident_descs.len() * floki_graph.GPU_INSTANCE_DESC_BYTES
+    assert r1.peak_resident_bytes <= 2048 * 64
+
+    let ser1 = Vec.with_capacity<u8>(r1.peak_resident_bytes)
+    for d in r1.resident_descs {
+        d.validate()?
+        let raw = d.to_bytes_le()
+        assert raw.len() == floki_graph.GPU_INSTANCE_DESC_BYTES
+        assert floki_graph.GpuInstanceDesc.from_bytes_le(raw.view_of())? == d
+        for b in raw { ser1.push(b) }
+    }
+    let ser2 = Vec.with_capacity<u8>(r2.peak_resident_bytes)
+    for d in r2.resident_descs {
+        for b in d.to_bytes_le() { ser2.push(b) }
+    }
+    assert g6_blake3_hex(ser1.view_of()) == g6_blake3_hex(ser2.view_of())
+
+    // 3. Full 32-bit Visibility Buffer + all 5 LookBins + conservative Hi-Z occlusion at floating-origin coords.
+    let vis_scene = VisScene.new()
+    let m_pbr = vis_scene.add_material(VisMaterial {
+        name: "g6_pbr", bin: .OpenPbr, base_color: floki_math.vec3(0.65, 0.55, 0.45), roughness: 0.45,
+    })?
+    let m_vhs = vis_scene.add_material(VisMaterial {
+        name: "g6_vhs", bin: .RetroVhs, base_color: floki_math.vec3(0.30, 0.65, 0.40), roughness: 0.70,
+    })?
+    let m_cel = vis_scene.add_material(VisMaterial {
+        name: "g6_cel", bin: .SootCel, base_color: floki_math.vec3(0.80, 0.35, 0.25), roughness: 0.80,
+    })?
+    let m_hair = vis_scene.add_material(VisMaterial {
+        name: "g6_hair", bin: .Hair, base_color: floki_math.vec3(0.18, 0.14, 0.11), roughness: 0.35,
+    })?
+    let m_water = vis_scene.add_material(VisMaterial {
+        name: "g6_water", bin: .Water, base_color: floki_math.vec3(0.12, 0.42, 0.68), roughness: 0.08,
+    })?
+
+    // Place 5 separated boxes using floating-origin relative offsets around the 1M km origin.
+    let rel_boxes: [(floki_graph.PointMm, u32); 5] = [
+        (floki_graph.point_mm(origin_mm.x - 2_000, origin_mm.y, origin_mm.z - 4_200), m_pbr),
+        (floki_graph.point_mm(origin_mm.x - 1_000, origin_mm.y, origin_mm.z - 3_800), m_vhs),
+        (floki_graph.point_mm(origin_mm.x, origin_mm.y, origin_mm.z - 2_600), m_cel),
+        (floki_graph.point_mm(origin_mm.x + 1_000, origin_mm.y, origin_mm.z - 3_800), m_hair),
+        (floki_graph.point_mm(origin_mm.x + 2_000, origin_mm.y, origin_mm.z - 4_200), m_water),
+    ]
+    for entry in rel_boxes {
+        let p = floki_graph.to_camera_relative_m(entry.0, origin_mm)
+        let _ = vis_scene.add_raw_mesh(
+            vis_box_mesh(p.x.to_f32(), p.y.to_f32(), p.z.to_f32(), 0.42, 0.55, 0.20),
+            entry.1,
+        )?
+    }
+
+    let vis_cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 0.6),
+        floki_math.vec3(0.0, 0.0, -3.5),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.05,
+        0.1,
+        160,
+        90,
+    )?
+    let surf = rasterize_visibility_buffer(vis_scene, vis_cam, true)?
+    assert surf.covered_pixels > 500 && surf.covered_pixels < 160 * 90
+
+    let bins5 = classify_material_bins(surf, vis_scene.materials.view_of(), .None)?
+    assert bins5.empty_groups == 0 && bins5.wasted_invocations == 0
+    assert bins5.active_lanes == surf.covered_pixels
+    assert bins5.empty_tiles_skipped > 0
+    for b in 0u64..LOOK_BIN_COUNT {
+        assert bins5.indirect_args[b].x > 0
+        assert bins5.indirect_args[b].x <= floki_gpu.VISBUF_MAX_DISPATCH_GROUPS_PER_AXIS
+        assert bins5.indirect_args[b].y == 1 && bins5.indirect_args[b].z == 1
+        assert bins5.bin_overflow_counts[b] == 0
+    }
+
+    let hiz = HiZPyramid.build(surf)
+    assert hiz.levels.len() >= 8
+    assert hiz.levels[hiz.levels.len() - 1].width == 1 && hiz.levels[hiz.levels.len() - 1].height == 1
+    // Strictly behind center occluder at z=-2.4 (rev_z ~ 0.1/3.0 = 0.033) is occluded; closer or sky is visible.
+    assert hiz.is_occluded(0.47, 0.53, 0.44, 0.56, 0.005f32)
+    assert !hiz.is_occluded(0.47, 0.53, 0.44, 0.56, 0.08f32)
+    assert !hiz.is_occluded(0.02, 0.08, 0.02, 0.08, 0.005f32)
+
+    // 4. 4K (3840x2160) 5-bin Material Binning proving D3D12-safe <= 65535 2D IndirectDispatchArgs!
+    let w4k: u32 = 3840
+    let h4k: u32 = 2160
+    let tx4k = visbuf_tiles_for_extent(w4k)?
+    let ty4k = visbuf_tiles_for_extent(h4k)?
+    assert tx4k == 480 && ty4k == 270
+    let px4k = Vec.filled<floki_gpu.VisPixel>(w4k.to_u64() * h4k.to_u64(), floki_gpu.VisPixel.empty())
+    let sample_vp = floki_gpu.VisPixel.pack(0, 1, 0)?
+    for ty in 0u32..ty4k {
+        let row = (ty * VISBUF_TILE_SIZE).to_u64() * w4k.to_u64()
+        for tx in 0u32..tx4k {
+            px4k[row + (tx * VISBUF_TILE_SIZE).to_u64()] = sample_vp
+        }
+    }
+    let surf4k = VisBufferSurface {
+        width: w4k,
+        height: h4k,
+        tiles_x: tx4k,
+        tiles_y: ty4k,
+        scene_generation: 1,
+        pixels: move px4k,
+        depth_rev_z: [],
+        clusters_tested: 1,
+        clusters_frustum_culled: 0,
+        clusters_cone_culled: 0,
+        triangles_rasterized: 1,
+        covered_pixels: 129_600,
+    }
+    let bins4k = classify_material_bins(surf4k, vis_scene.materials.view_of(), .None)?
+    assert bins4k.total_tiles == 129_600
+    assert bins4k.bin_tiles[0].len() == 129_600
+    assert bins4k.bin_overflow_counts[0] == 0
+    assert bins4k.indirect_args[0].x == 65535
+    assert bins4k.indirect_args[0].y == 2
+    assert bins4k.indirect_args[0].z == 1
+    assert bins4k.indirect_args[0].x <= floki_gpu.VISBUF_MAX_DISPATCH_GROUPS_PER_AXIS
+    assert bins4k.indirect_args[0].y <= floki_gpu.VISBUF_MAX_DISPATCH_GROUPS_PER_AXIS
+    assert bins4k.empty_groups == 1470
+    assert bins4k.active_lanes == 129_600
+
+    // 5. 16-pass 4K FrameGraph VRAM heap aliasing (>= 40% savings with QueueSync + AliasingBarrier).
+    let fg16 = g6_build_16pass_4k_framegraph()?.compile()?
+    assert fg16.pass_names.len() == 16
+    assert fg16.culled_passes.is_empty()
+    assert fg16.vram_savings_ratio >= 0.40
+    assert fg16.aliased_peak_bytes < fg16.unaliased_transient_bytes
+    assert !fg16.queue_syncs.is_empty()
+    assert !fg16.aliasing_barriers.is_empty()
+    assert fg16.total_committed_bytes ==
+        fg16.aliased_peak_bytes + fg16.persistent_imported_bytes + fg16.terminal_output_bytes
+
+    // Exhaustively prove zero memory overlap for simultaneously live transient resources.
+    let allocs = fg16.transient_allocations.view_of()
+    for i in 0u64..allocs.len() {
+        let a: view TransientAllocation = allocs[i]
+        assert a.heap_offset % FRAMEGRAPH_DEFAULT_ALIGNMENT == 0
+        assert a.heap_offset + a.aligned_bytes <= fg16.aliased_peak_bytes
+        for j in (i + 1)..allocs.len() {
+            let b: view TransientAllocation = allocs[j]
+            if a.first_pass <= b.last_pass && b.first_pass <= a.last_pass {
+                let a_end = a.heap_offset + a.aligned_bytes
+                let b_end = b.heap_offset + b.aligned_bytes
+                assert !(a.heap_offset < b_end && b.heap_offset < a_end)
+            }
+        }
+    }
+
+    // Confirm post-pass RenderTarget -> Present transition and IndirectArg barrier.
+    let saw_present = false
+    let saw_indirect = false
+    for bar in fg16.barriers {
+        if bar.before == .RenderTarget && bar.after == .Present && bar.is_post_pass { saw_present = true }
+        if bar.after == .IndirectArg { saw_indirect = true }
+    }
+    assert saw_present && saw_indirect
+
+    // Also compile the stock 19-pass VisBuf Look-Dev FrameGraph at 4K (3840x2160).
+    let stock4k = build_visbuf_lookdev_framegraph(w4k, h4k)?.compile()?
+    assert stock4k.pass_names.len() == 19
+    assert stock4k.culled_passes.is_empty()
+    assert !stock4k.queue_syncs.is_empty() && !stock4k.aliasing_barriers.is_empty()
+    assert stock4k.aliased_peak_bytes < stock4k.unaliased_transient_bytes
+}
+
+test "G6 Dual Proof 2: Psychological horror vertical slice .fpak (< 50 MB) and 4-style VisBuf + BVH OfflinePathTrace determinism" {
+    // 1. Bake horror_bedroom_corridor_recipe -> compact < 2 KB .fpcg + Surface Nets meshlets + KTX2 PBR -> .fpak (< 50 MB).
+    let recipe = floki_assets.horror_bedroom_corridor_recipe(0xF10C_62B0u64)
+    let fpcg_bytes = floki_assets.encode_room_recipe(recipe) catch {
+        _ => fail floki_core.FlokiError.Invalid { field: "g6.horror.fpcg_encode" },
+    }
+    assert fpcg_bytes.len() > 64 && fpcg_bytes.len() < 2048
+    let decoded_recipe = floki_assets.decode_room_recipe(fpcg_bytes.view_of(), floki_assets.FPCG_DEFAULT_MAX_DECODED_BYTES) catch {
+        _ => fail floki_core.FlokiError.Invalid { field: "g6.horror.fpcg_decode" },
+    }
+    assert decoded_recipe.name == recipe.name && decoded_recipe.seed == recipe.seed
+
+    let fpak_a = floki_assets.pack_room_recipe_to_fpak(
+        recipe,
+        64,
+        floki_assets.MeshletConfig.standard(),
+        floki_assets.MeshletCodecConfig.standard(),
+    ) catch {
+        _ => fail floki_core.FlokiError.Invalid { field: "g6.horror.fpak_a" },
+    }
+    let fpak_b = floki_assets.pack_room_recipe_to_fpak(
+        recipe,
+        64,
+        floki_assets.MeshletConfig.standard(),
+        floki_assets.MeshletCodecConfig.standard(),
+    ) catch {
+        _ => fail floki_core.FlokiError.Invalid { field: "g6.horror.fpak_b" },
+    }
+    assert fpak_a.len() > 1024 && fpak_a.len() < 50 * 1024 * 1024
+    assert fpak_a[0] == 'F' && fpak_a[1] == 'P' && fpak_a[2] == 'A' && fpak_a[3] == 'K'
+    assert g6_blake3_hex(fpak_a.view_of()) == g6_blake3_hex(fpak_b.view_of())
+
+    // 2. Render shared VisBufferSurface of horror bedroom across ALL FOUR Look-Dev styles.
+    let w: u32 = 64
+    let h: u32 = 36
+    let (scene1, cam1) = build_horror_bedroom_vis_scene(w, h)?
+    let surf1 = rasterize_visibility_buffer(scene1, cam1, false)?
+    assert surf1.covered_pixels > (w.to_u64() * h.to_u64() * 80) / 100
+
+    let rc_cfg = CascadeConfig {
+        cascade_count: 3,
+        origin: floki_math.vec3(-2.4, 0.0, -3.6),
+        extent: floki_math.vec3(4.8, 2.9, 7.2),
+        base_grid_x: 4,
+        base_grid_y: 3,
+        base_grid_z: 4,
+        base_angular_side: 4,
+        base_interval_m: 0.75,
+        interval_scale: 2.4,
+        sky_radiance: floki_math.vec3(0.05, 0.08, 0.16),
+    }
+    let rc1 = RadianceCascades.build(rc_cfg, scene1.to_rc_scene())?
+
+    let vsm_cfg = VsmConfig {
+        clipmap_levels: 2,
+        base_world_span_m: 12.0,
+        depth_range_m: 28.0,
+        physical_page_budget: 128,
+        page_resolution: 64,
+    }
+    let vsm1 = VirtualShadowMap.new(vsm_cfg, scene1.lights[0].direction, cam1.target)?
+    for py in 0u32..h {
+        if (py & 3u32) != 0 { continue }
+        for px in 0u32..w {
+            if (px & 3u32) != 0 { continue }
+            let idx = py.to_u64() * w.to_u64() + px.to_u64()
+            if !surf1.pixels[idx].is_empty() {
+                if cam1.try_reconstruct_world(px, py, surf1.depth_rev_z[idx]) is .Some(wp) {
+                    let _ = vsm1.mark_visible_point(wp)
+                }
+            }
+        }
+    }
+    let _ = vsm1.allocate_requested_pages()
+    let _ = vsm1.rasterize_dirty_pages(scene1.to_vsm_casters().view_of())
+
+    let out_vhs = resolve_visbuf_style(scene1, surf1, cam1, .RetroVhsHorror, .None, .None)?
+    let out_pbr = resolve_visbuf_style(scene1, surf1, cam1, .PhotorealOpenPbr, .Some(rc1), .Some(vsm1))?
+    let out_cel = resolve_visbuf_style(scene1, surf1, cam1, .SootStorybookCel, .None, .Some(vsm1))?
+    let out_pt = resolve_visbuf_style(scene1, surf1, cam1, .OfflinePathTrace, .None, .None)?
+
+    g6_verify_render_output(out_vhs, w, h)?
+    g6_verify_render_output(out_pbr, w, h)?
+    g6_verify_render_output(out_cel, w, h)?
+    g6_verify_render_output(out_pt, w, h)?
+
+    let d_vhs = g6_blake3_hex(out_vhs.rgba8.view_of())
+    let d_pbr = g6_blake3_hex(out_pbr.rgba8.view_of())
+    let d_cel = g6_blake3_hex(out_cel.rgba8.view_of())
+    let d_pt = g6_blake3_hex(out_pt.rgba8.view_of())
+    assert d_vhs != d_pbr && d_vhs != d_cel && d_vhs != d_pt
+    assert d_pbr != d_cel && d_pbr != d_pt && d_cel != d_pt
+
+    assert g6_mean_abs_rgb_diff(out_vhs.rgba8.view_of(), out_pbr.rgba8.view_of()) > 0.03
+    assert g6_mean_abs_rgb_diff(out_pbr.rgba8.view_of(), out_cel.rgba8.view_of()) > 0.03
+    assert g6_mean_abs_rgb_diff(out_vhs.rgba8.view_of(), out_cel.rgba8.view_of()) > 0.03
+    assert g6_mean_abs_rgb_diff(out_pbr.rgba8.view_of(), out_pt.rgba8.view_of()) > 0.01
+
+    // 3. Prove zero fake-ambient and zero shadow leakage in OfflinePathTrace vs PhotorealOpenPbr.
+    let dark = VisScene.new()
+    dark.sky_zenith = floki_math.vec3(0.0, 0.0, 0.0)
+    dark.sky_horizon = floki_math.vec3(0.0, 0.0, 0.0)
+    let m_wall = dark.add_material(VisMaterial {
+        name: "dark_wall", bin: .OpenPbr, base_color: floki_math.vec3(0.95, 0.95, 0.95), roughness: 0.85,
+    })?
+    let _ = dark.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-4.0, -4.0, -1.5),
+        floki_assets.Vec3f.new(4.0, -4.0, -1.5),
+        floki_assets.Vec3f.new(4.0, 4.0, -1.5),
+        floki_assets.Vec3f.new(-4.0, 4.0, -1.5),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+        2, 2,
+    ), m_wall)?
+    // Place a bright point light strictly behind the opaque wall so zero direct light reaches the camera-facing side.
+    dark.lights.push(VisLight {
+        position: floki_math.vec3(0.0, 0.0, -2.5),
+        direction: floki_math.vec3(0.0, 0.0, 1.0),
+        color: floki_math.vec3(1.0, 1.0, 1.0),
+        intensity: 30.0,
+        is_directional: false,
+        casts_shadow: true,
+    })
+    let dark_cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 1.0),
+        floki_math.vec3(0.0, 0.0, -1.5),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0,
+        0.1,
+        16,
+        16,
+    )?
+    let dark_surf = rasterize_visibility_buffer(dark, dark_cam, false)?
+    let dark_raster = resolve_visbuf_style(dark, dark_surf, dark_cam, .PhotorealOpenPbr, .None, .None)?
+    let dark_pt = resolve_visbuf_style(dark, dark_surf, dark_cam, .OfflinePathTrace, .None, .None)?
+    assert dark_raster.mean_luma > 0.02
+    assert dark_pt.mean_luma < 1.0e-9
+
+    // 4. Bit-exact BLAKE3 replay determinism across all 4 styles on an independent second build.
+    let (scene2, cam2) = build_horror_bedroom_vis_scene(w, h)?
+    let surf2 = rasterize_visibility_buffer(scene2, cam2, false)?
+    let rc2 = RadianceCascades.build(rc_cfg, scene2.to_rc_scene())?
+    let vsm2 = VirtualShadowMap.new(vsm_cfg, scene2.lights[0].direction, cam2.target)?
+    for py in 0u32..h {
+        if (py & 3u32) != 0 { continue }
+        for px in 0u32..w {
+            if (px & 3u32) != 0 { continue }
+            let idx = py.to_u64() * w.to_u64() + px.to_u64()
+            if !surf2.pixels[idx].is_empty() {
+                if cam2.try_reconstruct_world(px, py, surf2.depth_rev_z[idx]) is .Some(wp) {
+                    let _ = vsm2.mark_visible_point(wp)
+                }
+            }
+        }
+    }
+    let _ = vsm2.allocate_requested_pages()
+    let _ = vsm2.rasterize_dirty_pages(scene2.to_vsm_casters().view_of())
+
+    assert g6_blake3_hex(resolve_visbuf_style(scene2, surf2, cam2, .RetroVhsHorror, .None, .None)?.rgba8.view_of()) == d_vhs
+    assert g6_blake3_hex(resolve_visbuf_style(scene2, surf2, cam2, .PhotorealOpenPbr, .Some(rc2), .Some(vsm2))?.rgba8.view_of()) == d_pbr
+    assert g6_blake3_hex(resolve_visbuf_style(scene2, surf2, cam2, .SootStorybookCel, .None, .Some(vsm2))?.rgba8.view_of()) == d_cel
+    assert g6_blake3_hex(resolve_visbuf_style(scene2, surf2, cam2, .OfflinePathTrace, .None, .None)?.rgba8.view_of()) == d_pt
+}

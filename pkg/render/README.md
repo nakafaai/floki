@@ -195,3 +195,12 @@ Phase G2B adds a capability-free (`caps: []`) real-time unified rendering pipeli
 - **TSR Temporal Super Resolution ([`tsr.blood`](tsr.blood), [`tsr_tests.blood`](tsr_tests.blood)):** Halton 2D sub-pixel camera jitter (`floki_math.halton2d`) aligned between projection and reconstruction, jitter-compensated `TsrMotionSample` reprojection carrying `predicted_prev_depth_rev_z` and `prev_clip_w > 0` validity over exact `0.0`-sentinel Reversed-Z depth, unified closest-depth dilation, previous-jittered depth comparison, `3x3` YCoCg neighborhood variance AABB clamping, exact zero-history bypass at `history_weight == 0.0`, and bounded contrast-adaptive sharpening.
 
 Run `blood --frozen test pkg/render/framegraph_tests.blood pkg/render/visbuf_tests.blood pkg/render/radiance_cascades_tests.blood pkg/render/vsm_tests.blood pkg/render/tsr_tests.blood --release --engine native` for the full Phase G2B CPU verification suite.
+
+## Phase G6 Dual Proofs
+
+[`g6_dual_proof_tests.blood`](g6_dual_proof_tests.blood) verifies both end-to-end Phase G6 release proofs in 100% Pure Blood:
+
+- **10M-Instance LWC + 4K Visibility Buffer + 16-Pass FrameGraph Proof:** Exercises `floki_graph` Large World Coordinates at `1,000,000 km` (`1e12` mm) with sub-mm floating-origin camera-relative projection and `WorldPartition` streaming/migration, `HierarchicalInstanceWorld` 10,000,000-instance LOD culling within bounded resident descriptor memory (`<= 128 KiB`), 5-bin `LookBin` Material Binning including 4K `3840x2160` (`129,600` tiles) D3D12-safe `<= 65535` 2D `IndirectDispatchArgs`, conservative `HiZPyramid` occlusion culling, and a 16-pass multi-queue (`Graphics`, `AsyncCompute`, `Copy`) 4K `FrameGraph` proving `>= 40%` transient VRAM heap aliasing savings with `QueueSync` fences and `AliasingBarrier` records (plus compilation of the stock 19-pass 4K VisBuf graph).
+- **Psychological Horror Vertical Slice Proof:** Bakes `floki_assets.horror_bedroom_corridor_recipe` into `< 2 KB` `.fpcg` plus Surface Nets meshlets and KTX2 PBR textures inside a deterministic `< 50 MB` `.fpak` archive, renders one shared `VisBufferSurface` across all four Look-Dev styles (`RetroVhsHorror`, `PhotorealOpenPbr`, `SootStorybookCel`, and real BVH `OfflinePathTrace`), confirms distinct pixel digests and zero fake-ambient or shadow leakage in `OfflinePathTrace`, and proves bit-exact BLAKE3 replay determinism.
+
+Run `blood --frozen --read-only-store test --release --engine native pkg/render/g6_dual_proof_tests.blood` after syncing the workspace with `blood --frozen check`.

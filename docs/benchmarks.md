@@ -1,6 +1,6 @@
 # Floki Benchmarks
 
-The table below preserves the directly measured historical CPU baseline on a single reference machine against pre-expansion commit `f0e66b1` (Blood `0.0.25`). Active `main` builds run on **Blood `0.0.26`** (`store_vintage: 33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06`, `only_blood_sources: true`); fresh Blood `0.0.26` Phase G6 / `v0.1.0` CPU and RTX 4070 Ti GPU measurements will be appended upon Phase G6 completion. For formal two-build regression comparisons (including hardware load controls, paired A-B-B-A blocks, and independent review pins), use the [ABBA benchmark protocol](benchmark.md).
+The tables below preserve the historical CPU baseline on a single reference machine against pre-expansion commit `f0e66b1` (Blood `0.0.25`) and append the directly measured **Blood `0.0.26` Phase G6 / `v0.1.0` baseline** on `21eeb94` (`store_vintage: 33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06`, `only_blood_sources: true`), including live Windows RTX 4070 Ti D3D12 hardware measurements, native and WASM binary footprints, and Phase G6 Dual Proof timings. For formal two-build regression comparisons (including hardware load controls, paired A-B-B-A blocks, and independent review pins), use the [ABBA benchmark protocol](benchmark.md).
 
 ## Historical Measurement Environment (`f0e66b1` Baseline)
 
@@ -108,3 +108,81 @@ blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood --sample
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test pkg/visibility pkg/gpu/visibility_parity_tests.blood --engine native --release --slowest 10
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test pkg/cloth_xpbd pkg/physics/cloth_xpbd_parity_tests.blood --engine native --release --slowest 10
 ```
+
+---
+
+## Blood `0.0.26` Phase G6 / `v0.1.0` Measured Baseline (`21eeb94`)
+
+All timings, binary sizes, and SHA-256 digests below were directly measured on Windows 11 Pro with an NVIDIA GeForce RTX 4070 Ti against base commit `21eeb94` (`origin/main`, 31 workspace packages, `only_blood_sources: true`, `legacy_files: []`, `grants: 37`) with `BLOOD_NO_VERDICT_CACHE=1`.
+
+### Live Measurement Environment (`21eeb94` / `v0.1.0`)
+
+| Field | Value |
+| --- | --- |
+| Base commit | `21eeb94` (`origin/main`, PR `#110` merged) |
+| Date | 2026-12-29 |
+| OS | Microsoft Windows 11 Pro (`10.0.26300`, x64) |
+| CPU | AMD Ryzen 7 5800X (8 cores, 16 threads) |
+| System RAM | 31.93 GiB (`11.63` to `13.39 GiB` free during measurements) |
+| GPU (live D3D12) | NVIDIA GeForce RTX 4070 Ti (Driver `621.47`, DXGI `adapter_index: 0`, `vendor_id: 4318`, `device_id: 10114`, `12,578,717,696` B / `11.71 GiB` VRAM, `raytracing_tier: 12` DXR 1.1, `nvenc_max_version: 209`, `codec_counts: [3, 3]`) |
+| Blood toolchain | `blood 0.0.26 (#2be6ca2d, store vintage #33f2e756)` |
+| Host concurrency note | Parallel compiler workers were active on the host (`CPU: 83%, 100%, 83%` with `12` compiler processes during D3D12 runs; `CPU: 34%` with `2` compiler processes during offline CLI runs; GPU `3%`). Formal 48-leg Rainlight ABBA was therefore **not** run because host CPU exceeded the `<= 15%` idle gate in [docs/benchmark.md](benchmark.md). |
+
+### Release Binary, WASM, and Preview Pack Footprints (`< 50 MB` Proof)
+
+Built from a synced Blood `0.0.26` store into a temporary directory outside the repository:
+
+| Artifact | Build command | Wall time | Exact bytes | Size | SHA-256 |
+| --- | --- | ---: | ---: | ---: | --- |
+| Full engine CLI (`floki-g6.exe`) | `blood --frozen --read-only-store build floki_cli.main --release` | 37.24 s (`37,237 ms`)* | `9,339,392` | `8.907 MiB` (`9.339 MB`) | `35e2aa5d92748e2c53834ccc3fb70cd4c3d612a749bd8f5083db2614f6d806f4` |
+| Native desktop player (`floki-desktop-g6.exe`) | `blood --frozen --read-only-store build floki_desktop.main --release` | 25.27 s (`25,266 ms`)* | `1,735,680` | `1.655 MiB` (`1.736 MB`) | `2284b09997114eb021635205dce0a821635d87423d6f7831c862ed4ce8219486` |
+| WebAssembly cdylib (`floki_demo.wasm`) | `blood --frozen --read-only-store build floki_mobile_web --target wasm32-unknown-unknown --emit cdylib --opt z --lto full` | 4.55 s (`4,545 ms`) | `4,404` | `4.301 KiB` | `eb64b5febdca24c579591afb5e756b6d3dd7cb24e20c5fa53e39620559465fb5` |
+| Staged WebGPU shell (`export web-wasm`) | `floki export web-wasm examples/room.json <dir> --opt z --lto full` | 93.84 ms median | `9,942` (6 files) | `9.709 KiB` | manifest `17c2d5eec5146afd92d62cf64c7ab61ba7dd598d3289b30f4fb7899f94e6d896` |
+| Staged SteamPipe preview VDFs (`steam vdf`) | `floki steam vdf <spec.json> <dir>` (`preview: true`, `uploaded: false`, 2 OS depots) | 23.25 ms median | `2,774` (4 files) | `2.709 KiB` | manifest `5905c2d9ba9900a5aa0473f7e14bdb252db7684d15d74faec0efa199b18da261` |
+| **Combined player + WASM + WebGPU + SteamPipe preview bundle** | Sum of native desktop player + `.wasm` + WebGPU stage + preview VDFs | -- | **`1,752,800`** | **`1.672 MiB` (`1.753 MB`)** | `< 50 MB` (`96.5%` headroom) |
+| **All release binaries + staged packs combined** | Sum of CLI + desktop player + `.wasm` + WebGPU stage + preview VDFs | -- | **`11,092,192`** | **`10.578 MiB` (`11.092 MB`)** | `< 50 MB` (`77.8%` headroom) |
+
+*\*CLI and desktop release build wall times include serialized local build-slot queuing while parallel workspace builds were active on the host.*
+
+### Live RTX 4070 Ti D3D12 Hardware Benchmarks (`floki bench --backend d3d12`)
+
+Measured with `floki bench examples/room.json --backend d3d12 --iterations 10` (synchronous 3-pass `floki-npr` SDF/ray-traversal + Sobel ink D3D12 submission PLUS full-frame PCIe RGBA8 CPU readback stall on every iteration; device creation, scene preparation, verification, and PNG encoding excluded):
+
+| Profile | Extent | Readback / frame | Adapter | Iters | Min (`submit_readback_ns`) | Median (`submit_readback_ns`) | Max (`submit_readback_ns`) | Derived FPS (med / peak) | Deterministic `rgba_sha256` (10/10 exact) |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `imax` (default) | `3870x2700` (`10.45 MP`) | `41.80 MB` | NVIDIA GeForce RTX 4070 Ti | 10 | `131.35 ms` (`131,349,600 ns`) | `143.05 ms` (`143,050,650 ns`) | `154.80 ms` (`154,797,600 ns`) | `6.99` / `7.61 FPS` | `eaece3505d87e29175ca9ac1dd75cdb2f1f05dd72d6f9c87f51ae38f8ce36a20` |
+| `vertical` | `1080x1920` (`2.07 MP`) | `8.29 MB` | NVIDIA GeForce RTX 4070 Ti | 10 | `18.86 ms` (`18,857,200 ns`) | `26.56 ms` (`26,564,800 ns`) | `28.62 ms` (`28,622,900 ns`) | `37.64` / `53.03 FPS` | `06af146a55104f14f86725dc3894ab66081534a67ad74c4345165ae118389cb7` |
+
+**Scope note on `120+ FPS`:** `floki bench` deliberately measures synchronous offline-parity GPU execution plus a full CPU PCIe readback stall on every frame (`~12.8` to `13.7 ns/pixel` including readback) while concurrent compiler workers held host CPU at `83-100%`. It does not measure swapchain-only interactive presentation on the 32-bit Visibility Buffer pipeline (which has zero per-frame PCIe readback stall). Interactive `120+ FPS` swapchain pacing must be measured separately on an idle device using swapchain present counters without readback stalls.
+
+### Blood `0.0.26` Offline CLI Wall Times (`21eeb94`, Release)
+
+Measured per process invocation after one untimed warm-up run (host CPU at `34%` with `2` active compiler processes):
+
+| Command | Runs | Min | Median | Max | Verification digest / notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `floki probe examples/room.json` | 5 | `9.31 ms` | `10.55 ms` | `10.95 ms` | `43.7%` faster median vs `f0e66b1` (`18.75 ms`) |
+| `floki catalog examples/room.json` | 5 | `9.12 ms` | `10.49 ms` | `11.00 ms` | `44.1%` faster median vs `f0e66b1` (`18.77 ms`) |
+| `floki scout examples/room.json 0 wide` | 5 | `9.49 ms` | `10.43 ms` | `11.14 ms` | `46.7%` faster median vs `f0e66b1` (`19.58 ms`) |
+| `floki station-audit` | 5 | `464.93 ms` | `475.17 ms` | `494.50 ms` | `13.4%` faster median vs `f0e66b1` (`548.45 ms`) |
+| `floki rain-audit` | 5 | `3,727.59 ms` | `4,212.60 ms` | `4,749.51 ms` | Elevated vs idle `f0e66b1` due to concurrent host CPU contention (`34%`) |
+| `floki helio <new-dir>` | 3 | `2,777.68 ms` | `3,299.07 ms` | `3,493.57 ms` | Exact pinned `manifest.json` SHA-256 `4efc8f50f94d65b3ea257e2e922310b70edfa4de9082dfb5e67a73acd69c3c01` (4/4 runs) |
+| `floki export web-wasm examples/room.json <dir> --opt z --lto full` | 3 | `77.82 ms` | `93.84 ms` | `125.36 ms` | `manifest_sha256` `17c2d5eec5146afd92d62cf64c7ab61ba7dd598d3289b30f4fb7899f94e6d896` (`9,942` B) |
+| `floki steam vdf <spec.json> <dir>` | 3 | `22.94 ms` | `23.25 ms` | `23.78 ms` | `manifest_sha256` `5905c2d9ba9900a5aa0473f7e14bdb252db7684d15d74faec0efa199b18da261` (`2,774` B, `preview: true`) |
+
+### Phase G6 Dual Proof Suite (`--engine native --release`, `BLOOD_NO_VERDICT_CACHE=1`)
+
+- **Command:** `blood --frozen --read-only-store test --release --engine native pkg/render/g6_dual_proof_tests.blood pkg/companion/g6_live_preview_proof_tests.blood pkg/mobile_web/g6_export_proof_tests.blood --slowest 10`
+- **Result:** `6 passed, 0 failed, 0 skipped, 0 refused` (compile + execute wall time: `16 s`)
+  - `floki_render`: Psychological horror vertical slice `.fpak` (`< 50 MB`) + 4-style VisBuf (`RetroVhsHorror`, `PhotorealOpenPbr`, `SootStorybookCel`, BVH `OfflinePathTrace`) + BLAKE3 replay determinism: `421 ms`
+  - `floki_render`: 10,000,000-instance LWC (`1,000,000 km`) + 4K `3840x2160` 5-bin D3D12-safe `<= 65535` 2D Material Binning + Hi-Z + 16-pass FrameGraph (`>= 40%` VRAM aliasing savings with `QueueSync` / `AliasingBarrier`): `72 ms`
+  - `floki_companion`: Live loopback `127.0.0.1:0` HTTP/1.1 + 440px dashboard + JSON-RPC 2.0 + SSE + RFC 9112 `400` vs `501` (`Connection: close`) + pin ledger persistence: `43 ms`
+  - `floki_mobile_web`: All 9 `ExportTarget` profiles readback SHA-256 + WebGPU shell + HiDPI backing + WASM kernel determinism: `42 ms`
+  - `floki_companion`: BLAKE3 `FileWatcher` + fail-closed hot-reload ABI mismatch rollback: `40 ms`
+  - `floki_mobile_web`: Isolated scratch-slot Console HAL certification (`XboxGdk`, `PlayStation5`, `Switch2`): `32 ms`
+
+### Cross-Platform Hardware Shader Verification Cited from `92367b3` (PR `#106`)
+
+- **Apple M3 Pro (macOS, Metal 3):** `9/9` Visibility Buffer compute pipelines (`visbuf_hiz_downsample`, `visbuf_clear_bin_counts`, `visbuf_tile_analyze`, `visbuf_build_indirect_args`, and all 5 `LookBin` resolve kernels) compiled directly on `MTLDevice` via `pkg/gpu/apple_visbuf_device_tests.blood` with `0` Metal validation errors and `0` leaks (verified on commit `92367b3`).
+- **Windows x64 (DXC `-O3 -WX`):** `18/18` Pure Blood HLSL compute kernels compiled with `0` errors and `0` warnings (verified on commit `92367b3`).
+- **Formal Rainlight ABBA Status:** Deferred until a dedicated idle PC window (`CPU <= 15%`, `GPU <= 10%`) per [docs/benchmark.md](benchmark.md).
