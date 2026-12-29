@@ -1,0 +1,326 @@
+namespace floki_gpu
+
+// One canonical SOP hull and an array of oriented instances. The same
+// records drive triangle placement, contact shading and reflections.
+pub const DESKTOP_MAX_BODIES: u64 = 192
+priv const DESK_CORNERS: u64 = 36
+priv const DESK_BYTES: u32 = 17696
+
+/// Fixed SM5 stages. All clipping, shadow filtering, ocean displacement,
+/// reflections and shading run on the hardware adapter.
+pub fn desktop_shader() -> str {
+    let code = """
+    struct Corner {
+        float4 position;
+        float4 normal;
+    };
+    struct Hull {
+        float4 centerRadius2;
+        float4 halfTop;
+        float4 rotation;
+        float4 material;
+    };
+    struct Region {
+        float4 low;
+        float4 high;
+        uint4 first;
+        uint4 second;
+    };
+    static const uint groupRows = 8;
+    struct Mount {
+        float4 anchor;
+        float4 turn;
+        float4 range;
+        float4 low;
+        float4 high;
+    };
+    Buffer<float4> machining : register(t0);
+    cbuffer Scene : register(b0) {
+        row_major float4x4 worldToClip;
+        float4 screen;
+        float4 eyeTime;
+        float4 beacon;
+        Hull bodies[192];
+        Corner unitCorners[36];
+        Region regions[24];
+        uint4 partCounts;
+        uint4 hidden[2];
+        Mount mounts[32];
+    };
+    struct Surface {
+        float4 clip : SV_Position;
+        float aboveWater : SV_ClipDistance0;
+        float3 world : TEXCOORD0;
+        float3 normal : TEXCOORD1;
+        nointerpolation float3 color : TEXCOORD2;
+        float distanceZ : TEXCOORD3;
+        nointerpolation uint instanceID : TEXCOORD4;
+        nointerpolation float kind : TEXCOORD5;
+    };
+    float3 rotateHull(float3 v, float4 q) {
+        float3 t = 2.0 * cross(q.xyz, v);
+        return v + q.w * t + cross(q.xyz, t);
+    }
+    float3 localVector(float3 v, float4 q) {
+        return rotateHull(v, float4(-q.xyz, q.w));
+    }
+    """
+    code.push("\n")
+    code.push(desk_shadows())
+    code.push("\n")
+    code.push(desk_turning())
+    code.push("\n")
+    code.push(desk_contacts())
+    code.push("\n")
+    code.push("""
+    Surface tideVertex(uint index : SV_VertexID) {
+        Surface v;
+        uint start = (uint)screen.w;
+        uint endAt = start + partCounts.x * 36u + partCounts.y * 288u + partCounts.z * 1152u;
+        [branch] if (index >= endAt) {
+            uint i = index - endAt;
+            float2 uv = float2((i << 1) & 2, i & 2);
+            v.clip = float4(uv * 2.0 - 1.0, 0.999999, 1.0);
+            v.world = float3(uv, 0.0);
+            v.aboveWater = 1.0;
+            v.normal = float3(0.0, 1.0, 0.0);
+            v.kind = 0;
+            v.color = 0.0;
+            v.distanceZ = -1.0;
+            v.instanceID = 0;
+        } else if (index >= start) {
+            v = partVertex(index - start);
+        } else {
+            Hull body = bodies[index / 36];
+            Corner p = unitCorners[index % 36];
+            float3 local = p.position.xyz * (2.0 * body.halfTop.xyz);
+            v.world = body.centerRadius2.xyz + rotateHull(local, body.rotation);
+            v.clip = projectScene(v.world);
+            v.aboveWater = passKind == 2u ? v.world.y - seaLevel : 1.0;
+            v.normal = rotateHull(p.normal.xyz, body.rotation);
+            v.kind = body.material.w;
+            v.color = body.material.rgb;
+            v.distanceZ = v.clip.w;
+            v.instanceID = index / 36;
+            if (replaced(v.instanceID)) v.clip = float4(0, 0, -1, 1);
+        }
+        return v;
+    }
+    float3 encodeSrgb(float3 c) {
+        c = saturate(c);
+        float3 curved = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+        return lerp(12.92 * c, curved, step(0.0031308, c));
+    }
+    static const float3 mist = float3(0.392, 0.488, 0.536);
+    """)
+    code.push("\n")
+    code.push(desk_lattice())
+    code.push("\n")
+    code.push(desk_materials())
+    code.push("\n")
+    code.push(desk_wear())
+    code.push("\n")
+    code.push(desk_atmosphere())
+    code.push("\n")
+    code.push(desk_dial())
+    code.push("\n")
+    code.push("""
+    uint rowAt(Region block, uint lane) {
+        uint4 indices = lane < 4 ? block.first : block.second;
+        return indices[lane & 3u];
+    }
+    bool nearRegion(float3 origin, Region block, float radius) {
+        return all(origin >= block.low.xyz - radius) && all(origin <= block.high.xyz + radius);
+    }
+    // Only the part of a neighbour above this face casts a contact shade.
+    float surfaceContact(float3 origin, float3 normal, uint owner) {
+        float obstruction = 0.0;
+        uint count = (uint)screen.z;
+        [loop] for (uint first = 0; first < count; first += groupRows) {
+            Region block = regions[first / groupRows];
+            if (!nearRegion(origin, block, 0.48)) continue;
+            [loop] for (uint lane = 0; lane < min(groupRows, count - first); ++lane) {
+                uint i = rowAt(block, lane);
+                if (i == owner || replaced(i)) continue;
+                Hull b = bodies[i];
+                if (b.halfTop.w < origin.y - 0.48) continue;
+                float3 delta = origin - b.centerRadius2.xyz;
+                // (r + 0.48)^2 <= 2*r^2 + 0.461
+                [branch] if (dot(delta, delta) < 2.0 * b.centerRadius2.w + 0.461) {
+                    float3 n = localVector(normal, b.rotation);
+                    float3 v = localVector(delta, b.rotation);
+                    float3 gap = max(abs(v) - b.halfTop.xyz, 0.0);
+                    float height = dot(abs(n), b.halfTop.xyz) - dot(n, v);
+                    float radius = clamp(0.82 * height, 0.05, 0.48);
+                    float nearby = 1.0 - smoothstep(0.0, radius, length(gap));
+                    obstruction = max(obstruction, nearby * smoothstep(0.0, 0.06, height));
+                }
+            }
+        }
+        return 1.0 - 0.63 * obstruction;
+    }
+    """)
+    code.push("\n")
+    code.push(desk_headlands())
+    code.push("\n")
+    code.push(desk_reflections())
+    code.push("\n")
+    code.push(desk_coast())
+    code.push("\n")
+    code.push("""
+    float3 opaque(Surface p, float3 dpdx, float3 dpdy, float3 eye) {
+        bool fabricated = p.instanceID >= 192u;
+        Hull hull;
+        float4 finish = 0.0;
+        [branch] if (fabricated) {
+            Part part = partAt(p.instanceID - 192u);
+            hull = partHull(part);
+            finish = part.finish;
+        } else hull = bodies[p.instanceID];
+        float3 local = localVector(p.world - hull.centerRadius2.xyz, hull.rotation);
+        float3 face = localVector(p.normal.xyz, hull.rotation);
+        float3 halfSize = hull.halfTop.xyz;
+        float2 uv = facePlane(local, face);
+        float2 size = facePlane(halfSize, face);
+        float kind = p.kind;
+        float2 spread = abs(facePlane(localVector(dpdx, hull.rotation), face))
+                      + abs(facePlane(localVector(dpdy, hull.rotation), face));
+        float footprint = max(0.0004, max(spread.x, spread.y));
+        float bevel = min(kind <= 2.0 ? 0.024 : 0.012, 0.4 * min(halfSize.x, min(halfSize.y, halfSize.z)));
+        float3 edge = max(0.0, abs(local) - (halfSize - bevel)) * sign(local);
+        float3 rounded = rotateHull(edge, hull.rotation);
+        float3 n = fabricated && hull.centerRadius2.w > 0.0 ? normalize(p.normal) :
+            normalize(rounded + p.normal.xyz * (0.001 + 0.5 * footprint));
+        float3 v = normalize(eye - p.world);
+        float3 h = normalize(v + sun);
+        float3 base = p.color;
+        float lamp = 0.0;
+        float3 dialReflection = 0.0;
+        [branch] if (kind >= 13.0 && kind <= 17.0) {
+            float3 relief;
+            base = machineSkin(local, hull.halfTop, hull.centerRadius2.w, kind, footprint, base, finish,
+                normalize(face), relief);
+            n = normalize(n + rotateHull(relief, hull.rotation));
+        }
+        [branch] if (kind == 22.0 && face.z > 0.6) {
+            // The gauge front projects 430 mm from the sampling station.
+            float height = sea(hull.centerRadius2.xz + float2(4.5, -0.43)).x;
+            float4 gauge = tideGauge(uv, footprint, base, height, beacon.w > 0.0, v, n, dialReflection);
+            base = gauge.rgb;
+            lamp = gauge.a;
+        }
+        [branch] if (kind == 1.0 || kind == 2.0 || kind == 19.0 || kind == 20.0) {
+            float2 relief;
+            [branch] if (kind == 19.0) base = brickwork(uv, footprint, base, finish.z, relief);
+            else base = stone(uv, kind, footprint, base, relief);
+            float3 slope = abs(face.y) > 0.6 ? float3(relief.x, 0.0, relief.y) :
+                (abs(face.z) > 0.6 ? float3(relief, 0.0) : float3(0.0, relief.y, relief.x));
+            n = normalize(n + rotateHull(slope, hull.rotation));
+        }
+        if (kind == 3.0) base = timber(uv, footprint, base);
+        [branch] if (kind == 21.0) base = industrialGlass(reflect(-v, n), uv, finish.z, base);
+        if (kind == 4.0) base = fittings(uv, size, footprint, base);
+        [branch] if (kind == 12.0) {
+            float2 relief;
+            base = sawnOak(uv, size, footprint, base, finish.z, relief);
+            if (abs(face.y) > 0.6) n = normalize(n + rotateHull(float3(relief.x, 0.0, relief.y), hull.rotation));
+        }
+        [branch] if ((kind == 26.0 || kind == 27.0) && face.y > 0.6) {
+            base = tread(uv, spread, base, finish.z, kind == 27.0);
+        }
+        if (kind == 18.0) {
+            float groove = bandCoverage(local.z + 0.24 * local.x, 0.016, 0.004, footprint);
+            base *= 0.69 + 0.34 * stain(uv * 119.0) - 0.39 * groove;
+        }
+        float salt = stain(uv * float2(2.4, 0.87));
+        float waterline = p.world.y - salt * 0.24;
+        float wet = 1.0 - smoothstep(-0.88, 0.12, waterline);
+        float accrual = (1.0 - smoothstep(0.04, 0.29, abs(waterline + 0.56))) * salt;
+        if (kind <= 3.0 || kind == 12.0) {
+            base = lerp(base, float3(0.11, 0.132, 0.064), 0.73 * accrual);
+            float splash = stain(p.world.xz * float2(0.58, 1.2) + salt * 0.37);
+            wet = max(wet, smoothstep(0.64, 0.88, splash) * saturate(n.y) * 0.9);
+        }
+        float metal = fabricated ? finish.y : (kind >= 4.0 ? 0.56 : 0.0);
+        float dry = fabricated ? finish.x : 0.74 - 0.51 * metal;
+        float rough = clamp(lerp(dry + 0.09 * (salt - 0.5), 0.25, wet), 0.08, 1.0);
+        base *= 1.0 - 0.33 * wet;
+        float ndv = max(0.001, dot(n, v));
+        float ndl = saturate(dot(n, sun));
+        float ndh = saturate(dot(n, h));
+        float a2 = rough * rough * rough * rough;
+        float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        float distribution = a2 / (3.14159265 * denom * denom);
+        float smith = 0.5 / max(0.001, ndl * sqrt(ndv * ndv * (1.0 - a2) + a2)
+            + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2));
+        float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metal);
+        float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
+        float3 specular = distribution * smith * fresnel;
+        float3 diffuse = (1.0 - metal) * (1.0 - fresnel) * base / 3.14159265;
+        float3 geometric = normalize(p.normal);
+        float2 access = float2(sunlight(p.world, geometric),
+            surfaceContact(p.world + 0.002 * geometric, geometric, p.instanceID));
+        [branch] if (p.distanceZ < 36.0 && access.y > 0.39) {
+            float contact = assemblyDistance(p.world + 0.0016 * geometric, geometric, p.instanceID, 0.173, false);
+            float shade = (1.0 - smoothstep(0.007, 0.173, contact)) * (1.0 - smoothstep(23.0, 36.0, p.distanceZ));
+            access.y *= 1.0 - 0.51 * shade;
+        }
+        float3 direct = (diffuse + specular) * access.x * ndl * float3(5.16, 3.842, 2.661);
+        float hemi = n.y * 0.5 + 0.5;
+        float3 fill = lerp(float3(0.096, 0.079, 0.059), float3(0.274, 0.361, 0.432), hemi);
+        float bay = saturate((eyeTime.y + 2.6) * 0.25);
+        float3 deck = float3(0.095, 0.076, 0.049) * saturate(0.57 - n.y) * bay;
+        float3 ambient = base * (fill + deck) * (1.0 - 0.38 * metal);
+        float3 viewF = f0 + (max(f0, 1.0 - rough) - f0) * pow(1.0 - saturate(ndv), 5.0);
+        float3 reflected = reflect(-v, n);
+        float3 room = lerp(float3(0.099, 0.079, 0.062), skyLight(reflected), smoothstep(-0.38, 0.1, reflected.y));
+        float3 bounce = viewF * room * (0.31 + 0.34 * wet + 0.33 * metal);
+        float3 light = (ambient + bounce + dialReflection) * access.y + direct;
+        if (kind == 23.0 || kind == 24.0) light += p.color * 0.89;
+        if (beacon.w > 0.0) {
+            float3 delta = beacon.xyz - p.world;
+            float falloff = 1.0 / (0.6 + dot(delta, delta));
+            float radiance = kind == 22.0 ? lamp * 4.0 : 7.0 * falloff * saturate(dot(n, normalize(delta)));
+            if (kind == 25.0) radiance = 5.3 + 1.7 * pow(saturate(ndv), 3.0);
+            light += float3(1.0, 0.55, 0.13) * radiance;
+        }
+        return lerp(light, mist, 1.0 - exp2(-0.000142 * p.distanceZ * p.distanceZ));
+    }
+    [earlydepthstencil]
+    float4 tidePixel(Surface p) : SV_Target {
+        bool mirror = passKind == 2u;
+        float2 uv = p.clip.xy / targetSize;
+        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        if (mirror) ndc /= mirrorScale;
+        float3 right = worldToClip[0].xyz;
+        float3 up = worldToClip[1].xyz;
+        float3 ray = normalize(worldToClip[3].xyz + ndc.x * right / dot(right, right) + ndc.y * up / dot(up, up));
+        float3 dpdx = ddx(p.world);
+        float3 dpdy = ddy(p.world);
+        float3 eye = mirror ? mirroredPoint(eyeTime.xyz) : eyeTime.xyz;
+        [branch] if (mirror && p.distanceZ < 0.0) return mirrorSky(eye, float3(ray.x, -ray.y, ray.z));
+        float3 radiance;
+        // A visible pier face can extend below the moving surface.
+        // Resolve its waterline here as well as over the far triangle.
+        bool water = p.distanceZ < 0.0;
+        if (!mirror && !water && eyeTime.y >= seaLevel && p.world.y <= seaLevel + 0.175) {
+            float3 footprint = seaFootprint(ray, length(p.world - eyeTime.xyz));
+            water = p.world.y < seaLevel + seaRelief(ray) * swell(p.world.xz, footprint).x;
+        }
+        [branch] if (water) radiance = coast(ray);
+        else radiance = opaque(p, dpdx, dpdy, eye);
+        if (mirror) return float4(radiance, length(p.world - eye));
+        float wetLens = 1.0 - smoothstep(seaLevel, -0.88, eyeTime.y);
+        radiance = lerp(radiance, float3(0.012, 0.10, 0.091) + 0.11 * radiance, wetLens);
+        float2 offset = abs(p.clip.xy - screen.xy * 0.5);
+        float inner = max(offset.x, offset.y);
+        float outer = min(offset.x, offset.y);
+        if (outer < 1.2 && inner > 3.0 && inner < 8.0) radiance = float3(0.99, 0.91, 0.68);
+        // A continuous highlight shoulder keeps glints colored on an SDR target.
+        float peak = max(radiance.r, max(radiance.g, radiance.b));
+        if (peak > 0.72) radiance *= (1.0 - 0.0784 / (peak - 0.44)) / peak;
+        return float4(encodeSrgb(radiance), 1.0);
+    }
+    """)
+    code
+}

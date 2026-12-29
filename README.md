@@ -76,7 +76,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 | [After Rain](docs/after-rain.md) | `rain-audit` follows six footsteps through a pool, a burning wick and the light cast by a fungus. Both cameras share 2,400 simulation ticks and 480,000 samples per channel. |
 | [Rainlight](docs/rainlight.md) | Trace water and fire through a macro lens on Windows DXR. Mix [field recordings and acoustic instruments](docs/rainlight-credits.md) against the eight-second camera edit. |
 | [Calibration room](examples/room.json) | `probe` reports one set, one part and two shots. The room deliberately fails the default cue quota and framing checks. [Inspect the diagnostics](pkg/cli/README.md#inspect-a-scene-without-a-gpu). |
-| [Tide Tower](docs/tide-tower.md) | Drive a drawbridge, stream a world and replay a save. Each 60 Hz game tick advances four physics steps. The host supplies the window, controls and display. |
+| [Tide Tower](docs/tide-tower.md) | Drive a drawbridge, stream a world and replay a save. Each 60 Hz game tick advances four physics steps. The [host](pkg/desktop/README.md) supplies the window, controls and display. |
 
 The audit commands print numerical reports. For image files, run the [Helio CPU regression](docs/helio.md). The [device guide](pkg/cli/README.md#render-on-a-supported-device) covers stylized frames, storyboards and benchmarking on supported hardware.
 
@@ -102,7 +102,7 @@ To try an edit, start a separate [journaled session](docs/agent-session.md). The
 
 ## Architecture
 
-The [workspace](workspace.blood) contains twelve packages. A single simulation feeds both cameras and the audio mixer. Each stage has its own tests.
+The [workspace](workspace.blood) contains thirteen packages. A single simulation feeds both cameras and the audio mixer. Each stage has its own tests.
 
 | Stage | What you can do |
 | --- | --- |
