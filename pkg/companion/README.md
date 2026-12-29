@@ -1,0 +1,37 @@
+# Floki Live Companion
+
+`floki_companion` implements the Phase G1 Agent-First Live Companion host from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) in 100% Pure Blood 0.0.26 with strictly minimal host capabilities (`[.Fs, .Stdio, .Env, .Net]` and zero `.Process` capability).
+
+## Loopback Server and Routes
+
+`server.blood` binds strictly to `127.0.0.1` via Blood `std.sys.Net` and fails closed on any non-loopback bind address (`0.0.0.0`, `::`, LAN IPs) or non-loopback HTTP `Host` header (DNS rebinding guard).
+
+| Route | Method | Content-Type | Behavior |
+| --- | --- | --- | --- |
+| `/` | `GET` | `text/html; charset=utf-8` | Self-contained dark-mode responsive (`440px` friendly) Live Inspector Dashboard (`dashboard.blood`) with inline CSS and vanilla JavaScript, zero external CDN links, and zero JS build step. |
+| `/rpc` | `POST` | `application/json; charset=utf-8` | Bevy-BRP-inspired JSON-RPC 2.0 companion protocol (`rpc.blood`). |
+| `/events` | `GET` | `text/event-stream; charset=utf-8` | Server-Sent Events stream emitting `revision`, `stepping`, `telemetry`, and `pin` updates. |
+| `/health` | `GET` | `application/json; charset=utf-8` | Deterministic companion readiness and state summary JSON. |
+
+### Upstream Blood 0.0.26 `pkg/http` Capability Note
+
+Official Blood `0.0.26` `pkg/http` (`anomalyco/blood@v0.0.26`) currently declares `.Process` in its package-level `caps` (referenced only by its internal `reactor_tests.blood`). Because Floki enforces a strict zero-`.Process` policy across all workspace packages via `floki check-dag`, `pkg/companion` serves its loopback HTTP/1.1 + SSE + JSON-RPC transport directly over Blood `std.sys.Net` without pulling `.Process` or unaudited TLS code into the workspace. Once upstream `pkg/http` narrows `.Process` to `test_caps`, `server.blood` can adopt it cleanly without relaxing Floki's capability ceiling.
+
+## Live JSON-RPC 2.0 Methods
+
+- **Stepping:** `stepping.status`, `stepping.enable`, `stepping.disable`, `stepping.step_frame`, `stepping.continue_frame`
+- **Scene and ECS Inspection:** `scene.summary`, `scene.entities`, `scene.query`
+- **Frame Budget Telemetry:** `telemetry.frame_budget` (per-pass GPU/CPU ms timings, FPS, GPU backend label, and `floki_gpu.Budget` VRAM headroom)
+- **1-Click Spatial Pin Feedback:** `feedback.pin`, `feedback.list` (captures `camera_pose`, canonical 32-hex `StableId`, 240 Hz `tick`, `severity`, and `note`, persisting atomically to `<state>.pins.json` with SHA-256 integrity verification; rejected in `--read-only` mode)
+- **Hot-Reload and Preview Status:** `reload.status`, `preview.status`, `companion.methods`
+
+## Hot-Reload and Preview Contracts
+
+- `hot_reload.blood` provides a content-addressed BLAKE3 `FileWatcher` and a fail-closed `HotReloadController` governing Blood `--export-rt` / `--emit dylib` module swaps (`ReloadManifest`, `ReloadSwapPlan`, symbol version validation, and deterministic rollback on ABI or state-schema mismatch).
+- `preview.blood` bridges `PreviewMode` (`NativeAndWeb`, `WebOnly`, `HeadlessTest`) onto `floki_gpu.DesktopMode` and `floki_render.Renderer` so automated tests execute deterministically without opening OS GUI windows.
+
+## Running Tests
+
+```sh
+blood --frozen --read-only-store test pkg/companion --engine native
+```
