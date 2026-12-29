@@ -1,0 +1,27 @@
+# Floki Multi-Platform Export, Mobile, Web WASM, and Console HAL (`floki_mobile_web`)
+
+`floki_mobile_web` is a Layer 5 host package from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) providing multi-platform target profiles, thin iOS/Android/Web host surface adapters, an NDA-clean Console HAL seam, a real Pure Blood `wasm32-unknown-unknown` cdylib entrypoint, and offline export staging under strictly minimal host capabilities (`[.Fs, .Stdio, .Env]`, zero `.Process` and zero `.Net`).
+
+## Modules
+
+- `targets.blood`: Defines `ExportTarget` (`WindowsX64`, `MacOsArm64`, `LinuxSteamDeckX64`, `IosArm64`, `AndroidArm64`, `WebWasm`, `ConsoleXboxGdk`, `ConsolePs5`, `ConsoleSwitch2`), exact Blood `0.0.26` cross-compilation triples, GPU backends (`D3D12Dxr`, `Metal3`, `Vulkan14`, `VulkanMobile`, `WebGpuWgsl`, `ConsoleD3D12Gdk`, `ConsoleNdaPrivate`), texture compression targets (`Bc7`, `Astc4x4`, `Etc1sBasis`), and deterministic `blood build` recipe generation (`--opt z --lto full` + `--emit cdylib` for WASM).
+- `ios_host.blood`: Thin iOS host contract (`Metal 3` + `ui.ios`) covering safe-area insets, multi-touch tracking (up to 10 points), haptics queueing, thermal frame-pacing step-down (`120 -> 60 -> 30` FPS), and background lifecycle suspension.
+- `android_host.blood`: Thin Android host contract (`Vulkan` + `ui.android`) covering `ANativeWindow` surface creation/destruction, swapchain generation bumps, multi-touch, gamepad axis/trigger validation, and ASTC vs ETC1S texture fallback.
+- `web_host.blood`: Thin Web host contract (`wasm32-unknown-unknown` + WebGPU WGSL + `ui.web`) plus a self-contained zero-CDN HTML5/WebGPU/WASM loader shell generator and WGSL presentation blit shader.
+- `console_hal.blood`: NDA-clean Layer 5 `ConsoleHost` service contract (`XboxGdk`, `PlayStation5`, `Switch2`) for swapchain descriptors, user profiles/save quotas, gamepad/haptics, and suspend/resume certification checks proving zero changes to Layers 0 through 4.
+- `wasm_entry.blood`: Real Pure Blood `@export` `wasm32-unknown-unknown` cdylib module (`floki_wasm_abi_version`, `floki_wasm_tick_ns`, `floki_wasm_seed_step`, `floki_wasm_probe_entry`, `floki_wasm_render_checksum`).
+- `exporter.blood`: Offline `stage_export` writer backing `floki export <target> <WORLD.json> <OUT_DIR> [--opt z|3] [--lto full|thin]` with atomic write and readback SHA-256 verification.
+
+## Compiling the WASM Target Locally
+
+Keep generated `.wasm` artifacts outside Git:
+
+```sh
+blood --frozen --read-only-store build floki_mobile_web --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o ../floki_demo.wasm
+```
+
+## Running Tests
+
+```sh
+blood --frozen --read-only-store test pkg/mobile_web --engine native
+```
