@@ -26,7 +26,7 @@ Call [`cinder_scene(seconds)`](cinder.blood) for one [Cinder](../../docs/cinder.
 
 The [fire volume](cinder_volume.blood) divides a reacting jet between two curved sheets. Each smouldering source feeds a main plume and a narrower filament. Check for a dimmer centre between the hot sheets.
 
-The [ash flakes](cinder_peel.blood) curl away from the crown along the grain. Their ridges and undersides are geometry. Check them against the glowing gaps at the crack and again after the smoke clears.
+The [ash flakes](cinder_peel.blood) curl away from the crown along the grain. Their ridges and undersides are geometry. Check them against the glowing gaps at the crack and again after the smoke clears. The [wood checks](cinder_wood_tests.blood) also verify at frame 66's first shutter exposure (`2.2125` s) that the camera sees exposed hot pockets between the split banks while the charred shoulders screen recessed embers.
 
 Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a checked snapshot to [measure Cinder scene construction](cinder_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
 

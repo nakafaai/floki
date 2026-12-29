@@ -254,6 +254,10 @@ The [check](solar_check.blood) compares all 64 linear pixels in each control. Li
 
 The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
 
+For `interface_rgb`, a [glass plane between two emitters](interface_check.blood) reflects red and transmits green. The return near normal incidence should be all green for matched media and four percent red for an index of 1.5. From below the plane, total internal reflection should show the green floor. Both emitters supply the same blue radiance. Check that the maximum channel error stays within 0.00002.
+
+For `conductor_gloss`, the same [control module](interface_check.blood) places a unit-reflectance rough conductor (`roughness = 0.295`) under a uniform white emitting ceiling, both directly visible and behind a matched crystal plane. Directly visible, the eight stratified Sobol glossy branches and the diffuse patina complement must return unit radiance; behind the crystal, where the hemisphere probe stops at the liquid boundary, the eight reflected branches alone must return `1 - 0.75 * roughness^2`, both within 0.00002.
+
 The [whitewater control](whitewater_check.blood) holds foam coverage at one, moves the air cells by 7 mm along X and 3 mm back along Z, and repeats the first exposure. The report gives the minimum and maximum green response, the mean absolute change under drift and the largest green replay error. The green response must span more than 0.01 and drift by more than 0.001 on average. All channels must replay exactly.
 
 For `mineral_reflection`, the [camera control](solar_check.blood) places black stone under a uniform emitting ceiling. A dry patch should return black. Covering the surface with water should reflect the normal-incidence fraction for an index of 1.333. The middle sample uses 512 of 1,023 levels. The report records the maximum absolute channel error across all three exposures, with the same limit.
@@ -275,6 +279,7 @@ floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-ha
 floki study patina catalog
 floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
 floki study NAME sequence SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256
+floki study NAME export SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256 OUT_DIR --manifest-sha256 SHA256 --enable-hardware INDEX
 ```
 
 Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
@@ -288,6 +293,8 @@ Only Patina accepts `--catalog`. Give the frame and mix separate new directories
 The [frame verifier](study_verify.blood) checks the camera and four display programs against the supplied optics directory. It requires a complete, opaque RGBA8 image and a nonzero adapter identity. It derives the stereo interval from the display clock, including when Patina slows its simulation.
 
 Use [`sequence`](study_sequence.blood) for the [complete take](../../docs/film-studies.md#verify-the-complete-take). It verifies all 150 pictures in order and mixes the recorded takes again. Supply the pin file and its trusted SHA-256 separately. The command writes one JSON record to standard output, opens no device and creates no files.
+
+Use [`export`](study_export.blood) on Windows x64 after approving the offline manifest. It re-verifies the pinned sequence, encodes the converted BT.709 images to H.264 and HEVC on the matching NVIDIA adapter via [`study_encode`](study_encode.blood), muxes both elementary streams with the exact unquantized 48 kHz CC0 stereo PCM master, and writes `h264.mov`, `hevc.mov`, and `receipt.json` atomically through [`study_delivery`](study_delivery.blood).
 
 ## Expose Rainlight on Windows
 
