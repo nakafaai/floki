@@ -2,6 +2,16 @@
 
 Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
 
+## Load the Tide Tower recordings
+
+Follow the [credits and cut list](../../docs/tide-recordings.md) to prepare twelve verified stereo takes. Use [tide_recordings](../cli/tide_sound.blood) from a filesystem host or supply a bounded reader to [TideBank.load](tide_bank.blood). The reader gets the file name and expected pair count. The bank admits only the pinned cuts.
+
+Create a [TideMixer](tide_mix.blood) from the current game. Render 800 stereo pairs at each successive 60 Hz wall boundary. The [listener](tide_scene.blood) faces game +Z at zero yaw. A grounded stride selects the [support material](../graph/game_support.blood) beneath the player. The quay, mill and lowered leaf carry stone, timber and steel respectively. The [contact mixer](tide_cues.blood) alternates feet and avoids each foot's previous recording. It keeps the last rotor position through pickup and waits for each lintel fragment to reach the ground.
+
+Point contacts retain direction and travel delay at emission. Pressure falls with distance beyond one metre. Travel time uses 343 m/s rounded to the nearest sample. The [continuous layers](tide_beds.blood) crossfade recorded heads and tails at the original pitch. The [keeper's motor](tide_motor.blood) follows its moving hull. A solid wall or shutter between the motor and listener attenuates and filters the recording. The transition takes 100 ms. Low pipe rails leave the direct path open.
+
+Recreate the mixer after a seek or reload. The [CPU replay](../cli/README.md#export-recorded-sound) measures the full programme and lists listening points.
+
 ## Mix recordings against a picture edit
 
 Run `floki study patina plan` to inspect the [sources and principal event](field.blood) before a mix. The [shot guide](../../docs/film-studies.md) shows how the camera interval maps to stereo pairs and how to check a delivered master.

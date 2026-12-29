@@ -4,7 +4,13 @@ Build a scene directly in Blood from geometry, layers and timed edits. The [ligh
 
 ## Run the Tide Tower simulation
 
-Use the [game API](../../docs/tide-tower.md) to advance a world with fixed ticks, stream pages by stable ID, submit input transitions and replay a saved game. Its [scheduler](game_schedule.blood) orders conflicting components. A [viewport](../render/tide_view.blood) consumes owned snapshots.
+Use the [game API](../../docs/tide-tower.md) to advance a world with fixed ticks, stream pages by stable ID, submit input transitions and replay a saved game. Its [scheduler](game_schedule.blood) orders conflicting components. A [viewport](../render/tide_view.blood) consumes owned snapshots. The desktop view can ask for [distant objects](game_distance.blood) from admitted pages outside the collision working set. These poses share the live mechanism projection. They never allocate new collision handles or enter a save.
+
+An owned [frame object](game_frame.blood) applies pitch around X before roll around Z. The game produces zero roll. The desktop view uses roll for the [rotor assembly](../render/tide_equipment.blood) in its own snapshot.
+
+Read [`TideGame.support()`](game_support.blood) or `GameFrame.support` for the stable ID and surface carrying the player's feet at the last physics step. The rendered player pose may be interpolated. The contact always comes from the authoritative simulation. A fall, retry or unavailable supporting page gives no contact. [Seam tests](game_support_tests.blood) cover both edges of the bridge and all three floor materials.
+
+Use `game.walls(cell)` at setup to fit rails and gate stops to a page. The returned list contains the original wall templates even when the page is absent. Check admission separately before drawing.
 
 ## Construct a solid
 

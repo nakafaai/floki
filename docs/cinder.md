@@ -49,9 +49,11 @@ The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg u
 
 ## Inspect the fuel
 
-The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith and branching checks that cross uneven growth rings. Only parts of the open fractures emit light. The sawn ends and axial surface share their rim, including the torn shoulder on the near end.
+Each log has a [continuous skin](../pkg/render/cinder_heart.blood). Both cuts share their outermost vertices with the bark, including the torn shoulder on the near end. Branching cracks cross uneven growth rings around an off-centre pith.
 
-Each [piece of charcoal](../pkg/render/cinder_bark.blood) closes around a raised top, four chipped walls and a buried underside. Local swelling spreads and compresses the fibres around the main fissure. The bundles continue through cross-cuts, and a drying check can end inside one piece. The surface normals follow the local tangents up to the edge of each fracture. Narrow [layers of ash](../pkg/render/cinder_peel.blood) curl away from the ridges. The pressure pulse separates the two sides of the main fissure and exposes a hot inner wall beneath a cooler rim.
+The [bark](../pkg/render/cinder_bark.blood) follows the twist of the wood around two knots. To form drying cracks, the model scatters sites in the grain and cuts a groove where the distances to the two closest sites converge. Long fibres cross several patches of char. Short [splinters and flakes](../pkg/render/cinder_peel.blood) project from the cut and bridge some of the grooves. Each has a heel, a curled top and an underside.
+
+The pressure pulse parts the banks of the main split around a fixed root. Recess depth, local air access and ash cover set the glow at each vertex. The pulse heats exposed carbon near the vent. The set of emitting triangles stays fixed as the banks move. This is a reduced surface response. Gas transport and oxidation use the separate parcel model above.
 
 [Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. Oxidation thins the carbon and returns heat to its surface. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
 
@@ -73,7 +75,7 @@ blood --frozen test pkg/render/cinder_wood_tests.blood pkg/render/cinder_volume_
 
 The [reaction tests](../pkg/physics/cinder_tests.blood) cover energy, oxygen, soot growth, the divergence of the smaller rolls and repeatable time sampling. The [medium tests](../pkg/render/cinder_volume_tests.blood) reverse the strain, distinguish fresh gas from scattering smoke and check the integral of each band. A host that grades smoke by colour should preserve blue light with high emission relative to extinction at the root.
 
-The remaining CPU checks cover the volume boundary, closure of the ash and charcoal meshes, spark flight, framing and geometric sight lines. The framing tests project gas and spark centres. Inspect the rendered exposures to judge the full width of a tongue of flame, visibility through smoke and motion blur.
+The [wood tests](../pkg/render/cinder_wood_tests.blood) follow shared edges around the split and across both cuts in the packed film geometry. They check that the lens sees the vent while the wood hides the root. Eight samples spaced 1/120 second apart check the movement, normals and material of each triangle during the release. The remaining CPU checks cover the volume boundary, ash and coal closure, spark flight and framing. Inspect the rendered exposures to judge flame width, visibility through smoke and motion blur.
 
 To time setup, run the [scene benchmark](../pkg/render/cinder_bench.blood) after `blood --frozen check`.
 

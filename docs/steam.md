@@ -2,7 +2,7 @@
 
 Use `floki steam` to prepare a Windows package and exercise the [Tide Tower simulation](tide-tower.md) on the CPU. The CLI treats executables and libraries as data. It runs the game code compiled into Floki, reads and writes local files, and returns JSON. It cannot start a process, load a Steam library, log in, select a branch, upload or publish.
 
-The [standalone CPU player](../pkg/cli/steam_entry.blood) has a separate entry point. Both entry points run the recorded route without a window or graphics device. A headless run always reports `offline: true` and `presents: 0`. Neither entry provides a Steam client.
+The [standalone CPU player](../pkg/cli/steam_entry.blood) has a separate entry point. Both entry points run the recorded route without a window or graphics device. A headless run always reports `offline: true` and `presents: 0`. Neither entry provides a Steam client. For a separate, interactive Windows build use the [desktop entry and packaging guide](../pkg/desktop/README.md). Its save and presentation receipts have their own format.
 
 ## Commands
 
@@ -67,7 +67,7 @@ tide.exe --floki-offline PIN ../standalone-run
 
 The standalone entry checks the directory against the supplied pin. The host must verify which binary it starts. Only the explicit offline form is accepted.
 
-The CPU player admits all four pages with `TideGame.install_cell`. The `arrows` layout maps W, A, S, D and E to Up, Left, Down, Right and Space. The `wasd` layout preserves the recording. Both retain timestamps, mouse motion, right-click rebinding, controller removal and reconnection. These are replayed events. Physical input needs a window host.
+The CPU player admits all four pages with `TideGame.install_cell`. The `arrows` layout maps W, A, S, D and E to Up, Left, Down, Right and Space. The `wasd` layout preserves the recording. Both retain timestamps, mouse motion, right-click rebinding, controller removal and reconnection. These are replayed events. The desktop entry accepts physical input with an explicit local launch.
 
 The [two local seats](../pkg/graph/game_replica.blood) submit movement and interaction to [one authority](../pkg/graph/game_authority.blood). Both reconcile the resulting cut and must drain their pending inputs. The game must finish at 180 seconds with 10,800 logic ticks, 43,200 physics steps, two respawns and one completion at (3, 0, 80) metres. The player checks the door, rotor, bridge, collapse and beacon. Reopening a [save](../pkg/graph/game_save.blood) replays its tape and verifies the exact schema by re-encoding it.
 
@@ -89,6 +89,14 @@ Each phase starts with a new game and a new evidence directory. Every phase reco
 
 ## Prepare a private VDF preview offline
 
+### Confirm partner access
+
+The Steam client alone cannot establish entitlement to a demo or depot. An authorized partner must complete [Valve onboarding](https://partner.steamgames.com/doc/gettingstarted/onboarding) and confirm access to the relevant products. A [demo](https://partner.steamgames.com/doc/store/application/demos) needs its own App ID associated with the base game, its own configuration and an accessible depot. Confirm that the tester has the correct package, that it contains the demo and depot, and that the Windows launch entry points to the reviewed player.
+
+Valve documents the build account permissions in [Uploading to Steam](https://partner.steamgames.com/doc/sdk/uploading). Review those grants separately from the tester's license. Confirm the [private branch](https://partner.steamgames.com/doc/store/application/branches) is password protected before assigning any build. Keep credentials and branch passwords outside manifests and logs. A local preview writes scripts. Running ContentBuilder in preview mode is a separate step that generates a manifest and logs. Neither establishes that the client installed the intended bytes.
+
+### Prepare the preview
+
 Use `preview` only with independent authorization. It reads a pinned grant, one separately approved x64 redistributable file and the pinned offline package. It performs no SDK discovery or builder invocation. Keep private identifiers, files and generated scripts outside Git and public outputs.
 
 | Grant field | Required value |
@@ -107,6 +115,8 @@ The operator must verify the association between the demo and its parent, access
 ## Client lifecycle and review
 
 The [client interface](../pkg/cli/steam_client.blood) has only an in-memory test provider here. A future authorized player host must independently verify its running executable, the approved adjacent runtime, launch context, installed build and callback thread. It must supply `SteamClient` in its own entry point. Neither Floki command line can select this service.
+
+Follow the [Steamworks API lifecycle](https://partner.steamgames.com/doc/sdk/api) in that host. Keep `steam_appid.txt` out of both the installation and working directory. Require successful initialization before reading [the running App ID](https://partner.steamgames.com/doc/api/ISteamUtils#GetAppID) and [the licensed app, build, beta and installed depots](https://partner.steamgames.com/doc/api/ISteamApps). A provider must reject a truncated depot list. Floki checks up to 256 distinct valid depot IDs and rechecks the demo launch context and absence of an override before accepting the session. Pump callbacks on the owner thread every frame and keep dispatching during idle periods. Shut down the API on exit.
 
 `steam_with_client` rejects an invalid target, a development App ID override, missing client, wrong demo, unapproved runtime or failed initialization. A successful initialization is paired with shutdown on every structured return. The subscription, demo, approved build, private beta and mounted depot must match before and after the callback. Call `steam_pump` on the initializing thread for each frame and propagate failures. A caught dispatch failure still invalidates the session. Dispatch count measures calls, not events.
 

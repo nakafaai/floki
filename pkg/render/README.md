@@ -164,7 +164,21 @@ A [static mesh collider](bake_collider.blood) may be open. The convex mode check
 
 ## Present a game frame
 
-The [Tide Tower viewport](tide_view.blood) converts a [running world](../../docs/tide-tower.md#bind-the-first-person-view) to a scene and a first-person lens. It reuses a bound unit mesh, applies an interpolated pose per object and preserves the previous placement across consecutive frames. Hosts supply their own window and presentation.
+The [Tide Tower viewport](tide_view.blood) converts a [running world](../../docs/tide-tower.md#bind-the-first-person-view) to a scene and a first-person lens. It reuses a bound unit mesh, applies an interpolated pose per object and preserves the previous placement across consecutive frames. The [desktop packet](tide_desktop.blood) uses one bound unit mesh and a reusable vector of poses with linear albedos. `TideDesktop.prepare` samples the current game time and returns its task prompt. The [Windows host](../desktop/README.md) submits `mesh()` to D3D11. The GPU expands the instances, clips the triangles, tests depth and shades the surface. Use `TideViewport.desktop` for the [harbor structures](tide_harbor.blood) and distant admitted pages. The original constructor keeps its original resident-only scene.
+
+The [desktop equipment](tide_equipment.blood) follows its parent entity in the viewport. The [geometry tests](tide_equipment_tests.blood) check wheel clearance, pickup, the keeper's working envelope and removal of an unavailable mill page. Each instance carries an XYZW unit quaternion, a conservative squared radius for ray rejection and an upper height for sunlight tests.
+
+The [desktop assembly](tide_mounts.blood) uses [manufactured parts](tide_stock.blood) on rigid mounts. The [mill deck](tide_planking.blood) reads the original floor template and lays 360 closed planks over a dark backing with staggered butt joints. Its [support tests](tide_planking_tests.blood) compare top faces and coverage with the gameplay surface and remove the draw when the page is unavailable.
+
+The [windlass](tide_windlass.blood), [maintenance bogie](tide_bogie.blood) and [pressure gauge](tide_signal.blood) use closed spindles and sleeves with a shared [axis transform](tide_lathe.blood). The [hardware checks](tide_hardware_tests.blood) project each solid onto all three collision axes, including 64 wheel positions, then replay pickup, installation and page retirement. Updating the mounts from an owned frame has a zero allocation and zero buffer-copy budget.
+
+The [bridge rig](tide_lift.blood) solves the two wire lengths from the interpolated leaf angle. The [deck, trusses and teeth](tide_leaf.blood) share the pin. The [derrick, sheaves and winding drums](tide_derrick.blood) sit on the stationary foundation. [Geometry tests](tide_lift_tests.blood) check both attachment points, the wire's tangency to the sheave, and the landing height on the recorded route.
+
+The [quay gate](tide_lock.blood) and [yard rails](tide_rails.blood) follow the collision templates. Each post, crossbar and tie has a solid profile, leaving a clear line of sight between members. [Clearance checks](tide_rails_tests.blood) use the projected extent of each rotating or cylindrical fitting.
+
+The [mill](tide_hall.blood) combines [glazed roof monitors and steam pipes](tide_monitors.blood), a [traveling crane](tide_gantry.blood) above the yard and a [tidal runner](tide_runner.blood) next to the boiler tanks. The [mill tests](tide_mill_tests.blood) check clearance, wheel immersion, saved poses and page loss. One rotation takes 8,640 physics steps. No additional clock enters a save.
+
+The [signal house](tide_terminus.blood) separates the [overhead gallery](tide_gallery.blood) from the falling lintel. Each of the three panels has its own mount driven by the original obstacle. The [clearance tests](tide_terminus_tests.blood) project each part below the 2.8 m overhead zone against a real wall or falling panel.
 
 ## Compare inline ray measurements
 

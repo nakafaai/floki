@@ -4,6 +4,54 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records. The [active driver](driver.blood) handles device sessions. The [optional Vulkan backend](vulkan/README.md) has its own build and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Play recorded desktop audio
+
+The [Windows audio host](desktop/audio.blood) shares the desktop platform boundary. It accepts explicit [local playback](../desktop/README.md#enable-local-sound) only. The [typed calls](desktop/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
+
+The [queue](desktop/audio_queue.blood) holds at most 9,600 stereo pairs. Each pump submits up to 4,800 pairs, limited by [current padding](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding). When the endpoint buffer is empty, the player uses spare packet space for up to 1,600 leading zero pairs. A full batch always takes priority. The application writes into the buffer returned by [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) and calls [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer) on the same thread. A refused mapping releases zero frames. Consume queued data only after a successful release.
+
+Run `blood --frozen test pkg/gpu/desktop/audio_tests.blood` for [CPU checks](desktop/audio_tests.blood) of opt-in, format, status codes, padding, ring wrap and packet ownership. These checks use private memory. A live endpoint needs separate verification.
+
+## Present a desktop frame
+
+For private image inspection, [the offscreen player](../desktop/README.md#inspect-the-renderer-without-a-window) uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
+
+The [layout and input tests](desktop/input_tests.blood) and [padded row checks](desktop/readback_tests.blood) run without a graphics device. Tests that link the Windows loader run only on Windows, including refusals that return before loading a library.
+
+The [session entry](desktop/session.blood) and each direct [loader call](desktop/window.blood) guard the Windows target. To inspect the Linux fallback, set `IR_OUT` to a fresh directory outside the checkout and compile the desktop entry to LLVM IR.
+
+```text
+blood --frozen build floki_desktop.main --emit ir --target x86_64-unknown-linux-gnu -o IR_OUT
+```
+
+Check each emitted module for the Linux target and the absence of imports for `LoadLibraryExW`, `GetProcAddress` and `FreeLibrary`. The output can still contain diagnostic strings and the Blood functions that reject unsupported targets. This check covers code generation only.
+
+The [desktop constant buffer](desktop/abi.blood) holds 192 oriented instances and the 36 corners of a single bound mesh. The 64-byte instance carries the center, squared bounding radius, half extents, upper height, XYZW rotation and material. Use the same rotation for drawing and inverse ray transforms. Conservative bounds reject distant rays before testing individual box faces. The [packet tests](../render/tide_desktop_tests.blood) compare each corner, normal and bound with the scene.
+
+Use [DesktopWorks](desktop/works.blood) to assemble up to 4,096 boxes, closed cylinders and hollow sleeves on 32 moving mounts. Cylinders use local Z for the spindle axis. Each mount has an independent [bounding volume hierarchy](desktop/works_tree.blood) in its local frame. A pose update preserves the compiled parts and the order of the hierarchy. The [compiler tests](desktop/works_tests.blood) exercise the capacity limit, malformed parts, subtree bounds, visibility resets and pose updates without heap allocations.
+
+Each device keeps the [content digest](desktop/works_cache.blood) of its last successful part upload. The draw maps that buffer only if the part or tree bytes change. Rotation, translation, cable length and visibility travel in the constant buffer. The world bounds of each mount let rays reject a whole assembly before reading the tree. [Reuse tests](desktop/works_cache_tests.blood) check pose changes, invalidation and scaled bounds.
+
+The [sun pass](desktop/lighting.blood) rasterizes the active parts into a 4096 × 3072 depth texture with no colour target. Its 96 × 72 m coverage stays fixed as the camera moves. The [shadow filter](desktop/shadows.blood) projects depth comparisons onto the receiving plane. A five-point search estimates separation from the blocker and sets the radius of the comparison taps, following [percentage-closer soft shadows](https://developer.download.nvidia.com/shaderlibrary/docs/shadow_PCSS.pdf). Very thin occluders and contact gaps below the 23.44 mm texel size can disappear. The [projection tests](desktop/lighting_tests.blood) check route coverage, memory layout and sampler settings.
+
+The [typed D3D11 buffer](desktop/works_upload.blood) holds five float4 rows per part and two per tree node. The same [shader resource view](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_shader_resource_view_desc) feeds both stages. The [vertex stage](desktop/turning.blood) constructs 24 sectors around a solid spindle or 48 around a hollow sleeve, including its bore and end faces. The sun, reflection and eye passes use the same triangles. The [contact queries](desktop/works_contact.blood) use circular profiles at those radii, including the bore. A replaced hull contributes to none of these passes.
+
+The [contact index](desktop/groups.blood) reserves 24 groups of eight rows. It sorts row indices by depth and horizontal position while preserving draw order for equal centers. Each group holds the union of its oriented bounds with a small allowance for single precision. The pixel shader skips groups outside the reach of surface shading or spray. A partial group reads only its occupied rows. The [index tests](desktop/groups_tests.blood) check capacity, rotation, duplicate positions and the allocation budget for a full packet.
+
+The pixel stage takes world-position derivatives before branching between solid surfaces and [water](desktop/coast.blood). The [material functions](desktop/materials.blood) resolve the projected footprint on both axes of each face. This lets steel treads, chips in the masonry and small highlights fade independently. Nearby box, cylinder and sleeve profiles contribute contact shading. Empty bores remain open to rays.
+
+Clouds, corrosion and stone sample a shared [integer lattice](desktop/lattice.blood). Each corner uses a [PCG permutation](https://jcgt.org/published/0009/03/02/paper.pdf) before interpolation. Keeping fractional weights separate from cell addresses avoids a rounding step that can select a different row at a slice boundary. Inspect the open sky above the raised bridge at 24 seconds and the upper right at 90.75 seconds for dotted curves.
+
+The [reflection pass](desktop/mirror.blood) mirrors the camera across mean water level and clips submerged faces. At 1920 × 1080 it writes linear RGB and distance to a 960 × 540 float texture. The [water lookup](desktop/reflections.blood) displaces the reflected ray over the remaining distance to a surface. It samples progressively coarser mip levels as the angular footprint broadens. A wider frustum leaves room for waves to bend the reflection. Near its outer edge the shader blends into sky lighting. The plane approximates wave reflections and cannot reveal geometry hidden from the mirrored eye. The [resize tests](desktop/mirror_tests.blood) cover one-pixel, odd and maximum dimensions.
+
+The [sky](desktop/atmosphere.blood) samples a drifting three-dimensional field on the viewing sphere. The [headlands](desktop/headlands.blood) share a bounded height search between the player and the reflected eye. The bounding volume extends from -7 m to 29 m and contains the submerged shelf. Near the cliff, the water samples its depth and horizontal gradient. Four filtered bands of wind chop perturb the reflection independently of the gauge. The same relief test clips the wet faces of the piers. The foam pass checks the height and distance of nearby solids, including moving paddles, before applying a crest and wash pattern.
+
+Each machined part carries linear colour, roughness, metalness and a stable variation seed. The mill deck maps grain, water stains and fastener marks to each board's local axes. Geometry defines the gaps between boards.
+
+The [wear model](desktop/wear.blood) samples the local solid to keep paint chips and corrosion attached to moving parts. It measures distance to a cap or bore before changing roughness at the rim. The [gauge shader](desktop/dial.blood) draws the calibrated scale and pointer inside the physical bezel.
+
+The [Tide Tower host](../desktop/README.md) uses a dedicated [Win64 session](desktop/session.blood). The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the [two fixed stages](desktop/shader.blood) and submits the [instanced scene](desktop/draw.blood) from the sun, the reflected eye and the player. The vertex and pixel stages share camera, beacon and oriented hull inputs. The sun pass submits only the solid geometry. Both colour passes add the far triangle. A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
+
 ## Compile a typed shader graph
 
 Build a [`ShaderGraph`](ir.blood) with stable node IDs and ordered input ports. Call `compile(output)` to check every node and produce an immutable instruction sequence. Source order does not affect the result. Duplicate or missing IDs, cycles, dead nodes, type mismatches and invalid constant arithmetic fail before source generation.
@@ -49,6 +97,10 @@ Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP
 ## Chain Vulkan compute passes
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
+
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. Use [render_frames](vk_frame.blood) for a bounded batch or [VkFrameRenderer](vk_frame_renderer.blood) for a stream of one extent. The [frame guide](../../docs/vulkan-frame.md) covers device ownership, [physical device identification](vk_frame_identity.blood), decoded centre layers and tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
 
 ## Check the Vulkan kernel offline
 
@@ -108,6 +160,35 @@ Publish the accumulated image only after the call succeeds. A callback error ide
 
 Both film entry points require Windows x64. With hardware enabled, a valid timeout and a Linux target, each returns `UnsupportedHost` before reading the shader or invoking a scene callback. You can still plan a shot, mix the sound and verify transferred frames on Linux.
 
+## Render a v1 scene on Windows
+
+Run `blood --frozen test pkg/gpu/dx_frame_shader_tests.blood --engine native` on Windows x64. The [offline compiler](dx_frame_compiler.blood) accepts only the pinned [HLSL](dx_frame_shader.blood) emitted in Blood. It loads the system compiler, builds `paint`, `outline` and `finishPaint` for `cs_5_1` with strict checks, level-three optimization and warnings as errors, then [reflects](dx_frame_reflection.blood) the group sizes, structured buffer strides and registers. The test compares two builds on that host. It opens no device.
+
+Open the opt-in [Blood renderer](dx_frame.blood) in a supervised process. Leave the existing driver in place for native v1 callers. The [device](dx_frame_device.blood) uses one explicit hardware adapter index, feature level 12.0 and a nonzero dedicated-memory limit. Supply the expected LUID when the adapter must match a prior observation.
+
+The [Windows frame guide](../cli/README.md#review-a-windows-v1-frame-plan) covers separate reference and candidate executables, offline input review and exact RGBA8 comparison.
+
+1. Provide `std.Unsafe`, `DxProbeWindows`, `DxComCalls`, `DxQueryCalls`, `DxEncodeCalls`, `DxComputeCalls`, `DxFrameCompiler` and `DxFrameCalls`. Call `compile_dx_frame()?` once. The result owns the reflected programs.
+2. Set `DxFrameOptions.device` to a `DxQueryRequest` with explicit hardware consent, index, buffer budget and a wait timeout from 1 to 60000 ms. Call `DxFrameRenderer.open(options, extent, shaders)?`. The [plan](dx_frame_memory.blood) reserves one upload for `max_instances` (default 32768) and three distinct targets of 32, 16 and 4 bytes per pixel. Each buffer is charged in 64 KiB units. The live DXGI limit also keeps 128 MiB free. Each image axis admits 1 through 8192. A 3870 by 2700 frame at full instance capacity needs 549,847,040 bytes of committed buffers and 591,659,008 bytes with readback. Raise the default 512 MiB request limit explicitly for this gate. Keep the live reserve in addition to that charge.
+3. Prepare the [shared draw](frame_v1_geometry.blood) with `floki_gpu.frame_v1.RenderFrame.prepare(packet, instances, scene, surfaces, lights)?`. Use `.None` with empty sidecars, or `.Some(scene)` with one surface per instance and up to eight lights. An empty light slice uses the scene lamp. Call `renderer.submit(draw)?` to wait for the prior producer and queue the three [passes](dx_frame_commands.blood). Call `renderer.finish()?` for an explicit wait.
+4. Call `renderer.readback_rgba(mut dst)?` for the tight top-down RGBA8 prefix. The first read reserves reusable staging storage of four bytes per pixel. Inspect `renderer.adapter()` and `renderer.status()?` for identity, completed serials and memory. Always consume the renderer with `DxFrameRenderer.close(move renderer)`, including after failure. Record both operation and cleanup errors. On `retained_in_flight`, exit the process without retrying. The [fence](dx_frame_queue.blood) bounds event waits only.
+
+### Inspect NV12 packing offline
+
+The [video entry](dx_frame_nv12.blood) uses the [v1 color unpacker and packing equations](frame_v1_nv12.blood). Its source and compiled program are separate from the three draw passes. Call `compile_dx_frame_video()?` with the same compiler providers as `compile_dx_frame()?`. The returned `DxFrameVideoShader` owns the reflected program. The encoder must supply the actual Y and CbCr plane offsets and pitches. An even width such as 3870 ends with two active bytes in each plane's last word.
+
+Run `blood --frozen test pkg/gpu/dx_frame_nv12_tests.blood --engine native` to check the layouts. On Windows x64 the same command also compiles and reflects the program twice without opening a device.
+
+### Open Windows video slots
+
+In an isolated Windows x64 process, add `DxNvCalls` to the renderer providers. Use a previously verified NVIDIA LUID in [DxFrameVideoOptions](dx_frame_video_memory.blood) and opt in with `allow_hardware: true`. Each video axis must be even and between 128 and 4096 pixels. Call [DxFrameEncoder.open(renderer, second, shader, options)](dx_frame_encoder.blood) with the compiled video shader. Pass `.None` for two slots at the renderer's extent or `.Some(portrait)` for a different second extent.
+
+Call `encoder.open_slot(slot, codec, fps)?` with slot 0 or 1, `H264` or `HEVC`, and 1 through 240 frames per second. Inspect `encoder.status(slot)` for its clock and optional engine count. `encoder.committed_bytes()` includes the shared scratch allocation and each open slot's texture and output buffer. `encoder.close_slot(slot)?` releases one slot. Reopening starts a new clock and fence. Always consume the owner with `DxFrameEncoder.close(move encoder)`. Report all errors and exit the process on `retained_in_flight`.
+
+Use [encode_frame](dx_frame_video_encode.blood) for one slot, `encode_pair` for two codecs from one draw, or `encode_views` for two independently submitted cameras on the same device. Each call waits for the selected draws and converts on the GPU. Only the compressed Annex B packets cross back to caller buffers. No RGBA staging buffer is required.
+
+The returned `DxEncodedPacket.length` counts the bytes written. On a partial pair, inspect `DxFrameVideoFailure.completed` for the successful peer, `additional` for later faults and `cleanup` for secondary driver errors. A short packet destination stays untouched. The next selection of each affected slot requests an IDR with headers. Reopen a broken slot. A delayed submission flushes before retirement and also requires a reopen.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.
@@ -131,6 +212,44 @@ Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensio
 For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the primary sample count and a display seed. [The schedule](film_traffic.blood) can be computed without an image. A 1920 by 1080 frame needs 22 buffers totalling 288,358,400 bytes after alignment, including 66,355,200 upload bytes and 33,177,600 readback bytes. These counts exclude the camera and driver overhead.
 
 [The reconstruction passes](film_display.blood) exchange light symmetrically between neighbouring pixels. The wider pass only filters where both samples are defocused. The glare pyramid halves each dimension with upward rounding. The last pass applies lens falloff, white balance, a highlight shoulder, the sRGB transfer and triangular dither. The readback stores an opaque RGBA8 word, a one-based index, the seed and the complement of the colour word. The study checks all four before writing a PNG. Rainlight retains its original print path for paired measurements.
+
+## Render a v1 scene on Apple silicon
+
+The [Blood renderer](apple_render.blood) is an opt-in alternative for the Apple paint passes. The [existing driver](driver.blood) still handles native v1 calls. Run on a supervised main thread with Metal 3 on Apple silicon. All names below are in `floki_gpu.apple_probe`.
+
+1. Prepare a draw with [`RenderFrame.prepare`](apple_render_geometry.blood). Pass the v1 frame packet, instance slice, optional scene, surface slice and light slice in that order. With `.None`, leave both sidecar slices empty. With `.Some(scene)`, supply one surface per instance and up to eight lights. An empty light slice uses the scene lamp. The [camera](frame_v1_camera.blood) and [shared traversal builder](frame_v1_geometry.blood) preserve object order and build a separate tree of bounds with forward escape indices. The [upload layout](frame_v1_upload.blood) binds the 672-byte globals, 128-byte items and 32-byte nodes in a single allocation.
+2. Provide `Runtime`, `Metal`, `RayMetal` and `std.Unsafe`. Open `Renderer.open(options, extent)` and immediately defer `Renderer.close(move renderer)?`. Use [`QueryOptions`](apple_query.blood) with explicit hardware consent, the probed registry ID and an optional absolute working set cap. Each axis admits 1 through 8192 pixels. The [allocator](apple_render_storage.blood) charges three distinct private targets at 32, 16 and 4 bytes per pixel, the aligned scene upload and actual page rounding. Inspect `renderer.memory()` for current usage, recommended size and charged allocations.
+3. Call `renderer.submit(frame)?`. This [commits](apple_render_commands.blood) the three passes with fences between them. The next draw waits before reusing storage. Call `renderer.finish()?` to wait explicitly. For a CPU copy, `renderer.readback_rgba(mut dst)?` waits and blits into a reusable shared buffer allocated on demand. It writes only the first `width * height * 4` bytes in top-down RGBA order. Exit the process on `StillRunning`.
+
+[`render_msl()`](apple_render_program.blood) generates the three entries in memory. The [pass table](frame_v1_shader.blood) controls the declarations and the Metal encoder. [Windows](dx_frame_shader.blood) emits HLSL from the same equations with explicit register and loop bindings. [Distance fields](frame_v1_fields.blood), [traversal](frame_v1_traversal.blood), [lighting](frame_v1_lighting.blood) and [image filters](frame_v1_filters.blood) take no external shader input.
+
+For paired hardware video, provide `Video` and `Compression` as well. Call [`renderer.encode_pair(request, draw, cancelled)`](apple_render_video.blood) once in a fresh process. Use a [Metal pair request](../../docs/videotoolbox.md#send-one-gpu-frame-to-both-codecs) with the renderer’s registry ID and extent. The request reserves encoder memory separately. The draw callback receives the next zero-based frame number. Return `.Ok(.Some(frame))` with that number in the packet, `.Ok(.None)` to cancel or `.Err(error)` for a preparation failure. The cancellation callback runs after both submissions. Return true to discard the entire result. The [scheduler](apple_encode_shared.blood) waits for both drains before the next draw. A successful report must pass `matches_metal(request)`. A failure retains the producer error and the encoder cleanup details. Exit the process if `video.retained_in_flight` is true.
+
+The [hardware tests](apple_render_video_tests.blood) show the complete call and failure paths. Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_video_tests.blood --engine native` on an authorized Mac.
+
+For incremental video, call [`FrameEncoder.open(renderer, options)`](apple_stream.blood) with the same providers, explicit hardware consent, registry ID and a per-slot frame limit of 1 through 1,000,000. Defer `FrameEncoder.close(move encoder)?`. The working limit covers two callback mailboxes and one shared BGRA image including allocation padding. Use an even width and height from 128 through 4096.
+
+1. Call `encoder.open_slot(slot, codec, fps)?` for slot 0 or 1, `floki_gpu.H264` or `floki_gpu.HEVC` and an integer rate from 1 through 240. Each successful open verifies hardware use. `encoder.slot_info(slot)?` reports the next tick and keyframe requirement. The physical engine count is unknown.
+2. Submit a draw, then call [`encoder.encode_frame(mut renderer, slot, force_key, mut dst)?`](apple_stream_write.blood) or `encoder.encode_pair(mut renderer, force_key, mut first, mut second)?`. Each receipt describes one Annex B access unit at the start of its destination. The slots keep separate clocks. A held image can supply another tick. Both sessions share one image for a pair.
+3. On failure neither destination changes. An attempted submission consumes a clock tick and its unique callback token. After an output limit error, provide more room for the next write, which forces a new keyframe. Exit the process if `retained_in_flight` is true. Use `encoder.close_slot(slot)?` to drain a slot before opening a fresh sequence at tick zero.
+
+### Check Metal packets on the CPU
+
+Use [`report.check_metal_packets(request)?`](apple_packet_checks.blood) to check a completed pair before handing its bytes to a consumer. This includes `matches_metal` for the device and session, then checks each tick, contiguous byte span, Annex B picture and IDR flag through the exact end of each stream. A decoder can still return all frames after losing a trailing byte. Retain the original packet lengths independently of the payload.
+
+For incremental writes, save `encoder.slot_info(slot)?` before each call. Pass the written access unit alone to `receipt.check_packet(slot, before, force_key, unit)?`. For two slots use `floki_gpu.apple_probe.check_stream_pair(receipts, before, force_key, first_unit, second_unit)?` to check the shared surface as well as both clocks. Compare any unused destination suffix separately. Keep the movie consumer, independent decode and byte comparisons as separate checks.
+
+For a Metal pair, set `request.record_sample_times = true` to retain one [Core Media timing record](apple_sample_timing.blood) in `stream.sample_times` per packet. The default retains no extra array entries. Budget for those records separately from the compressed output. Each incremental `StreamReceipt` includes its own `timing`. Save that field when serializing receipts. Earlier receipt files lack it.
+
+Each sample preserves value, timescale, flags and epoch for PTS, DTS and duration. The checks accept exact equivalent fractions and reject rounded times. An invalid sample DTS remains invalid in this record even when the packet uses DTS equal to PTS. Compare raw fields directly when identical representation matters.
+
+Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood pkg/gpu/apple_sample_timing_tests.blood --engine native` for [CPU packet controls](apple_packet_checks_tests.blood) and [timestamp tests](apple_sample_timing_tests.blood).
+
+### Exercise the renderer and encoder slots
+
+Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_stream_tests.blood --engine native` for the [two-clock hardware example](apple_stream_tests.blood) on an authorized Mac. The [failure tests](apple_stream_failure_tests.blood) use a CPU provider to check partial opens, inline callbacks and uncertain completion.
+
+Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood pkg/gpu/frame_v1_identity_tests.blood --engine native` for CPU checks of prepared bytes, validation errors and generated Metal source. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
 
 ## Audit a camera exposure
 

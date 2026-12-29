@@ -10,7 +10,40 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback.
 
-The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements.
+Confirm [partner access](../../docs/steam.md#confirm-partner-access) separately before preparing a private preview. A private host must supply a complete list of mounted depots and preserve the original demo launch context through shutdown. The local package and review commands cannot establish a Steam license.
+
+The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements. The [desktop package](../desktop/README.md) builds a separate Windows player with live controls and a timed reference route. Its [package checks](desktop.blood) also compare the running executable's file identity with the pinned player.
+
+The desktop executable also accepts [an explicit hardware inspection](../desktop/README.md#inspect-the-renderer-without-a-window). This command reads back images from an offscreen texture and records zero presentations.
+
+### Export recorded sound
+
+Prepare [twelve verified recordings](../../docs/tide-recordings.md) in a directory called `takes` beside your checkout. The [audio-only entry](tide_sound_entry.blood) runs the full 180-second route without a window, game package or playback device. Choose a new output directory. In the example below, both the executable and the output stay outside the checkout.
+
+```text
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.tide_audio.main -o ../tide-audio
+../tide-audio ../takes ../tower-audio
+```
+
+On Windows use `../tide-audio.exe` for the build output and invocation. Blood hosts can call [tide_recordings](tide_sound.blood) directly. The loader caps each read at eight bytes per expected stereo pair and checks the cut's SHA-256. For example, `tide.digest.wind.f32` means the wind cut differs from the trusted recording. Check its source digest, sample range and decoder settings.
+
+Open `tower-audio/mix.wav` to review the 24-bit export. These points on the [reference route](../graph/game_route.blood) help check synchronization.
+
+| Time | What to listen for |
+| --- | --- |
+| 20 to 22 s | The shutter rises. The keeper's motor becomes clearer through the opening. |
+| 49 to 56 s | A short metal click marks the rotor pickup between timber footsteps. |
+| 89 to 102 s | The winch pays out, the bridge locks and the first steel contacts ring. |
+
+The [replay](tide_sound_replay.blood) checks the game state and tape against an independent single-batch simulation. It compares all float bits and cue counts across two input schedules before the final 10 ms fade. `mix.f32` contains 8,640,000 interleaved little-endian float32 L/R pairs at 48 kHz. `receipt.json` includes the hashes of both files and BS.1770-4 measurements for the float mix.
+
+To measure the decoded WAV independently without playing it, run this from the checkout.
+
+```text
+ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=peak=true:framelog=verbose" -f null -
+```
 
 ## Prepare and check a Studio rehearsal
 
@@ -331,6 +364,44 @@ The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. I
 
 The four [Helio previews](../../docs/helio.md) and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md) and [security policy](../../.github/SECURITY.md) at their published paths.
 
+## Review a Windows v1 frame plan
+
+The [reference executable](dx_frame_reference.blood) calls the existing D3D12 driver through a [linear session](dx_frame_reference_port.blood). The [candidate](dx_frame_candidate.blood) submits the same v1 records to the [Blood renderer](../gpu/README.md#render-a-v1-scene-on-windows). Neither command changes the default driver. The workspace still links native sources.
+
+### Prepare both plans without a device
+
+Use clean Windows x64 builds with Blood 0.0.25, the same standard library, SDK, locked packages and flags. Build the reference from the reviewed reference revision and the candidate from its own reviewed revision. Run each command from its corresponding repository root. Set `OUT` to an existing directory outside both trees and `INDEX` to the intended DXGI ordinal. Use the same boot’s independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
+
+```sh
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.dx_frame_reference.main --dev -o "$OUT/frame-reference.exe"
+"$OUT/frame-reference.exe" plan "$OUT/ref-plan" default
+```
+
+```sh
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
+"$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
+```
+
+Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+
+### Review before capture
+
+1. Have an independent reviewer pin each commit, full source listing, compiler and SDK identities, build log and executable SHA-256. Verify the unchanged native sources and the reference entry’s call path. Keep each [adapter comparison plan](#compare-adapter-evidence) with its source listing.
+2. Require byte-identical `inputs.json` files. Inspect both frame plans, the candidate shader bytes and the expected control flow. Each gate must reject a read before submission and a nine-byte read after each draw without a write. Expect eight submissions, eight tight RGBA8 reads with untouched tails, stable replays and a final candidate fence of 16. Agree on these observations and transport each approved plan digest separately.
+3. Independently confirm the same physical adapter, LUID, driver and runtime. The reference chooses the supported NVIDIA adapter with the most dedicated memory. Its API exposes only a name and a memory size. Resolve any ambiguity before accepting a device match.
+
+Only with a device reservation, use separate supervised processes in this order. The first digest printed by each capture must match its approved plan before the driver opens. Preserve process output, exit codes, diagnostics and the complete directories, including failed attempts. Stop on any failure. An ambiguous reference return leaves the session untouched until process exit, even if saving the failed buffer also fails. Files ending in `.failed-buffer` contain the full destination, including any guard bytes. Exclude these from successful image comparisons. A successful close publishes `capture.json` last and prints its SHA-256. Independently freeze the reference capture before running the candidate.
+
+```sh
+"$OUT/frame-reference.exe" capture "$OUT/ref" "$REF_PLAN" --enable-hardware default
+"$OUT/floki.exe" dx-frame capture "$OUT/new" "$NEW_PLAN" --enable-hardware "$INDEX" "$LUID"
+"$OUT/floki.exe" dx-frame compare "$OUT/ref" "$REF_CAPTURE" "$OUT/new" "$NEW_CAPTURE"
+```
+
+The [CPU comparison](dx_frame_compare.blood) takes the independently recorded capture digests. It verifies the plan chain, expected inputs, adapter descriptions, program hashes, file order, sizes and completed serials. It reports every image difference, including alpha and replay failures, then exits nonzero on any mismatch. Keep every raw image and report. Never replace a failed pair with a retry. The hashes cannot prove who ran a command or which device ran it. This diagnostic covers part of the [D3D12 contract](../../docs/source-boundary.md). Video, full device parity, performance and release decisions remain separate.
+
 ## Compare adapter evidence
 
 Run this pre-removal check with a clean checkout that still contains all twelve reviewed native and shader sources. Set `EVIDENCE` to an existing review directory outside the repository for the two measurement books and the listing. The commands open regular files up to 4 MiB each and never load a device.
@@ -356,6 +427,12 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ```
 
 Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls.
+
+## Build the Vulkan frame shader
+
+Use `floki shader-plan vk-frame spirv` for the self-contained ABI 1 source and the pinned argument order. Run `floki shader-audit vk-frame spirv DIRECTORY` on all three original files. The [Vulkan frame guide](../../docs/vulkan-frame.md#build-and-inspect-the-shader) gives the compiler identities and explains the two dispatches. Both commands are offline.
+
+Use `floki vk-frame inputs PROFILE FILE` to materialize the [calibration arguments](../../docs/vulkan-frame.md#reproduce-the-calibration-inputs). Use `floki vk-frame decode PROFILE FILE RAW_DIR OUT_DIR` to check previously captured RGBA8 offline. For a [device calibration](../../docs/vulkan-frame.md#run-a-device-calibration), `render` reserves a batch up front and `stream` measures growth on one renderer. Both require explicit hardware selection, a reserved Windows x64 adapter and a dedicated process.
 
 ## Keep guides aligned with code
 

@@ -1,0 +1,123 @@
+namespace floki_gpu
+
+// Borrowed system handles. The consuming renderer close owns retirement.
+@derive(Copy)
+priv struct DxFrameHost {
+    kernel: u64
+    event: DxQueryEvent
+    dxgi: u64
+    d3d12: u64
+}
+
+priv struct DxFrameSession {
+    host: DxFrameHost
+    owner: DxQueryOwner
+    context: DxFrameDevice
+    queue: DxFrameQueue
+    budget: Budget
+    plan: DxFramePlan
+    pipelines: Vec<DxComputePipeline>
+    targets: DxFrameTargets
+    image: DxFrameImage = .Empty
+}
+
+priv fn dx_frame_open(options: DxFrameOptions, extent: floki_core.Extent, shaders: DxFrameShaders,
+    mut cleanup: DxQueryCleanup) -> DxFrameSession
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxFrameCalls, DxEncodeCalls }
+    fails { DxQueryFault } {
+    let plan = dx_frame_plan(options, extent)?
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) { fail .UnsupportedHost }
+    if !dx_query_abi() || std.mem.size_of<DxFrameSegment>() != 32 || std.mem.size_of<DxEncodeLuid>() != 8 ||
+        shaders.programs.len() != floki_gpu.frame_v1.PASSES.len() { fail .Layout }
+    let name = std.sys.utf8_to_utf16_nul("kernel32.dll")
+    let kernel = dx_query_kernel(name.view_of())?
+    errdefer dx_query_unload(kernel, 8, mut cleanup)
+    let event = dx_query_event(kernel, options.device.timeout_ms)?
+    errdefer dx_query_close_event(event, mut cleanup)
+    let dxgi = dx_load(.Dxgi) catch { error => fail .Loader { error } }
+    errdefer dx_query_unload(dxgi, 1, mut cleanup)
+    let d3d12 = dx_load(.D3d12) catch { error => fail .Loader { error } }
+    errdefer dx_query_unload(d3d12, 2, mut cleanup)
+    let owner = DxQueryOwner {}
+    errdefer dx_query_retire(move owner)
+    let context = dx_frame_device(mut owner, options, dxgi, d3d12)?
+    let device = context.device
+    let pipelines = Vec.with_capacity<DxComputePipeline>(3)
+    for pass in floki_gpu.frame_v1.PASSES {
+        pipelines.push(dx_frame_pipeline(mut owner, device, context.serialize, shaders, pass)?)
+    }
+    let queue = dx_frame_queue(mut owner, device)?
+    dx_frame_admit(context, plan.resident)?
+    let targets = dx_frame_targets(mut owner, device, plan)?
+    let host = DxFrameHost { kernel, event, dxgi, d3d12 }
+    DxFrameSession {
+        host, owner: move owner, context: move context, queue: move queue, budget: options.device.budget,
+        plan: move plan, pipelines: move pipelines, targets: move targets,
+    }
+}
+
+priv fn dx_frame_submit(mut s: DxFrameSession, frame: floki_gpu.frame_v1.RenderFrame)
+    needs { std.Unsafe, DxQueryCalls, DxComputeCalls, DxFrameCalls } fails { DxQueryFault } {
+    let device = s.context.device
+    dx_frame_wait(mut s.owner, device, s.queue, s.host.event)?
+    dx_frame_upload(s.targets.upload, s.plan, frame)?
+    dx_frame_reset(s.owner, s.queue)?
+    dx_frame_record(s.queue.work.commands, s.pipelines.view_of(), s.targets, s.plan, s.queue.serial == 0)?
+    dx_frame_execute(mut s.owner, device, mut s.queue)?
+}
+
+priv fn dx_frame_staging(mut s: DxFrameSession) -> DxQueryBuffer
+    needs { std.Unsafe, DxQueryCalls, DxFrameCalls } fails { DxQueryFault } {
+    if s.targets.readback is .Some(buffer) { return buffer }
+    let requested = s.plan.resident + s.plan.staging
+    if !s.budget.admits(requested) { fail .Budget { requested } }
+    dx_frame_admit(s.context, s.plan.staging)?
+    let mapped = dx_query_buffer(mut s.owner, s.context.device, .Readback, s.plan.rgba)?
+    dx_query_disjoint([s.targets.upload, s.targets.ground, s.targets.wash, s.targets.rgba, mapped])?
+    s.targets.readback = .Some(mapped)
+    mapped
+}
+
+// Copy straight to the borrowed destination. No second host-sized image
+// allocation and no writes to the caller's tail or on a failed mapping.
+priv fn dx_frame_read(buffer: DxQueryBuffer, mut dst: [u8])
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if dst.len < buffer.bytes { fail .InvalidSize { step: .Readback, bytes: dst.len } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let range = DxQueryRange { end: buffer.bytes }
+    let address: u64 = 0
+    dx_query_hr(.MapReadback, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, range, mut address))?
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, DxQueryRange {})
+    if address == 0 || address % 4 != 0 || address > std.u64.MAX - buffer.bytes {
+        fail .InvalidAddress { step: .MapReadback }
+    }
+    let ptr = std.ffi.Ptr.from_raw<u8>(address)
+    for i in 0..buffer.bytes { dst[i] = ptr.read_at(i) }
+}
+
+priv fn dx_frame_readback(mut s: DxFrameSession, mut dst: [u8])
+    needs { std.Unsafe, DxQueryCalls, DxFrameCalls } fails { DxQueryFault } {
+    let device = s.context.device
+    let buffer = dx_frame_staging(mut s)?
+    dx_frame_reset(s.owner, s.queue)?
+    dx_frame_copy(s.queue.work.commands, s.targets.rgba, buffer)?
+    dx_frame_execute(mut s.owner, device, mut s.queue)?
+    dx_frame_wait(mut s.owner, device, s.queue, s.host.event)?
+    dx_frame_read(buffer, mut dst)?
+}
+
+priv fn dx_frame_close(move s: DxFrameSession, mut cleanup: DxQueryCleanup)
+    needs { std.Unsafe, DxQueryCalls, DxProbeWindows, DxComCalls } fails { DxQueryFault } {
+    // Close is reachable independently of open during target lowering.
+    // Other platforms must never resolve the Windows loader for cleanup.
+    if !(std.os.target() is .Windows) { fail .UnsupportedHost }
+    let result = try dx_frame_wait(mut s.owner, s.context.device, s.queue, s.host.event)
+    cleanup.retained = s.owner.pending
+    dx_query_retire(move s.owner)
+    dx_query_unload(s.host.d3d12, 2, mut cleanup)
+    dx_query_unload(s.host.dxgi, 1, mut cleanup)
+    dx_query_close_event(s.host.event, mut cleanup)
+    dx_query_unload(s.host.kernel, 8, mut cleanup)
+    result?
+}

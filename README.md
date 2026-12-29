@@ -13,9 +13,7 @@
   <a href="#architecture">Architecture</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>
 </p>
 
-<!-- Hero film. Replace this note with the approved MP4 only after a complete decode and picture and sound review. -->
-> [!NOTE]
-> **Pre-release.** You can run the [scene checks](#examples) on a CPU today. The short film will appear here after we decode the full GPU render, review the water, fire and sound, and get final approval from the project owner.
+[Spindrift](docs/spindrift.md) · [Cinder](docs/cinder.md) · [Patina](docs/patina.md) · [Film studies](docs/film-studies.md) · [Field recordings](docs/field-recordings.md)
 
 ## Get started
 
@@ -76,7 +74,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 | [After Rain](docs/after-rain.md) | `rain-audit` follows six footsteps through a pool, a burning wick and the light cast by a fungus. Both cameras share 2,400 simulation ticks and 480,000 samples per channel. |
 | [Rainlight](docs/rainlight.md) | Trace water and fire through a macro lens on Windows DXR. Mix [field recordings and acoustic instruments](docs/rainlight-credits.md) against the eight-second camera edit. |
 | [Calibration room](examples/room.json) | `probe` reports one set, one part and two shots. The room deliberately fails the default cue quota and framing checks. [Inspect the diagnostics](pkg/cli/README.md#inspect-a-scene-without-a-gpu). |
-| [Tide Tower](docs/tide-tower.md) | Drive a drawbridge, stream a world and replay a save. Each 60 Hz game tick advances four physics steps. The host supplies the window, controls and display. |
+| [Tide Tower](docs/tide-tower.md) | Drive a drawbridge, stream a world and replay a save. Each 60 Hz game tick advances four physics steps. The [host](pkg/desktop/README.md) supplies the window, controls and display. |
 
 The audit commands print numerical reports. For image files, run the [Helio CPU regression](docs/helio.md). The [device guide](pkg/cli/README.md#render-on-a-supported-device) covers stylized frames, storyboards and benchmarking on supported hardware.
 
@@ -102,7 +100,7 @@ To try an edit, start a separate [journaled session](docs/agent-session.md). The
 
 ## Architecture
 
-The [workspace](workspace.blood) contains twelve packages. A single simulation feeds both cameras and the audio mixer. Each stage has its own tests.
+The [workspace](workspace.blood) contains thirteen packages. A single simulation feeds both cameras and the audio mixer. Each stage has its own tests.
 
 | Stage | What you can do |
 | --- | --- |
@@ -121,7 +119,7 @@ The [workspace](workspace.blood) contains twelve packages. A single simulation f
 | Windows x64 | Clang with C23 support, `lld-link`, MSVC C++ Build Tools and the Windows SDK | CPU tests and CLI. Device paths include D3D12, optional [Vulkan](pkg/gpu/vulkan/README.md) and [NVENC](docs/nvenc.md). |
 | macOS on Apple silicon | Blood arm64, Xcode Command Line Tools and the macOS SDK | [Metal](docs/apple-probe.md) and [VideoToolbox](docs/videotoolbox.md) require separate device checks. |
 
-Twelve native and shader files remain at the [device boundary](docs/source-boundary.md). Photorealistic GPU output, paired hardware encoding, packaged PC gameplay and live Roblox Studio sync each require their own validation. Roblox hosts its game runtime.
+Twelve native and shader files remain at the [device boundary](docs/source-boundary.md). Roblox hosts its game runtime.
 
 ## Development
 
@@ -129,7 +127,7 @@ See the [contributor guide](AGENTS.md) for package boundaries and device checks.
 
 The [lint configuration](blood-lint.json) enables the Blood lexicon. The [clock tests](pkg/verify/clock_properties_tests.blood) use Blood's `verify` package to compare frame and sample boundaries across rate changes. This dependency is available only in tests.
 
-CI repeats the [offline package preflight](docs/candidate.md) against the committed listing. Its software bill of materials covers the staged files, workspace packages, device adapters and locked dependencies. The twelve remaining native files keep internal acceptance on hold.
+CI repeats the [offline package preflight](docs/candidate.md) against the committed listing. Its software bill of materials covers the staged files, workspace packages, device adapters and locked dependencies.
 
 The [dependency audit](pkg/cli/dag.blood) checks package folders, manifests, capability grants and the compiler map. CI prints the modules in each cycle before invoking the validator. The [source inventory](pkg/cli/source_audit.blood) checks the committed tree. Run both from the repository root.
 

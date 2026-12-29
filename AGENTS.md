@@ -1,6 +1,6 @@
 # Working on Floki
 
-Use Blood 0.0.25 with the standard library from the same release. The [workspace](workspace.blood) lists the twelve packages in dependency order. The [lock](package.lock) records the source revision and content digest of each external package.
+Use Blood 0.0.25 with the standard library from the same release. The [workspace](workspace.blood) lists the thirteen packages in dependency order. The [lock](package.lock) records the source revision and content digest of each external package.
 
 ## Check a change
 
