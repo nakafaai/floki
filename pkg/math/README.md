@@ -4,7 +4,7 @@
 
 ## Core vectors, quaternions, and easing
 
-The [vector types](math.blood) use double precision with overflow-safe and underflow-safe scaled norms (`Vec3.length`). `axis_angle` takes radians and uses `std.f64.sin_cos` on the half angle to construct its quaternion. Use `Vec3.is_finite()` to check all three coordinates at an input boundary. A finite vector can still have zero length. Call `normalized()` when a direction is required and handle its error.
+The [vector types](math.blood) use double precision with `Vec3.length` taking the unscaled `sqrt(dot(a, a))` fast path in `[1e-150, 1e150]` and overflow-safe / underflow-safe scaled norms outside that range. `axis_angle` takes radians and uses `std.f64.sin_cos` on the half angle to construct its quaternion. Use `Vec3.is_finite()` to check all three coordinates at an input boundary. A finite vector can still have zero length. Call `normalized()` when a direction is required and handle its error.
 
 Use `Quat.IDENTITY` for a neutral rotation. The Hamilton product `a.mul(b)` applies unit rotation `b` first and `a` second. Multiplication preserves the input magnitudes without normalizing the product. `q.conjugate()` rotates in the opposite direction when `q` is a unit quaternion.
 
