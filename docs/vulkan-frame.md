@@ -94,11 +94,14 @@ When the frame count is unknown, open a [VkFrameRenderer](../pkg/gpu/vk_frame_re
 
 | Operation | Contract |
 | --- | --- |
-| `adapter` | Borrow the selected adapter identity. |
+| `adapter` | Borrow the selected adapter and queue properties. |
+| `identity` | Borrow its physical device UUID, driver UUID and optional Windows LUID and node mask. |
 | `status` | Sample local memory and report the current frame index, pending flag and completed image count. |
+| `allocations` | Copy the current requested and allocated sizes, memory type and heap of each of the seven buffers. |
 | `submit` | Transfer ownership of a prepared frame. Validate its extent and limits before disturbing a previous result. Retire preceding work before replacing or reusing storage. |
 | `submit_records` | Borrow the five arguments of `VkFrame.prepare` and copy them before returning. Bad packets, camera or lamp values preserve the previous image. A bad per-object transform or surface leaves the direct Vulkan stream empty after retirement. |
 | `finish` | Wait for a submitted frame once, validate its centre and pixels and keep the result. Calling it before the first submit or after completion succeeds. |
+| `image` | Borrow a completed image without copying. Finish first. An empty or pending stream returns `NoFrame`. |
 | `center` | Finish if necessary and return the measured centre. An empty stream returns `NoFrame`. |
 | `readback_rgba` | Reject a short slice before waiting or writing. Copy exactly `4 * width * height` bytes on success and leave the tail intact. Repeated reads reuse the completed image. |
 | `close` | Retire outstanding work without copying an unused image. Release acquired objects in dependency order. |
@@ -113,7 +116,7 @@ An unresolved wait returns `Execution` with `QueryError.Pending`. The [stream](.
 blood pkg fetch
 blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood pkg/gpu/vk_frame_identity_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk_frame_command_tests.blood --engine native
 ```
 
@@ -158,7 +161,17 @@ floki vk-frame render barriers barriers.vfi shaders candidate --enable-hardware 
 
 The [command](../pkg/cli/vk_frame_command.blood) checks the selected profile byte for byte and validates all compiler artifacts before opening Vulkan. It writes one `INDEX.rgba`, `INDEX.center` and `INDEX.png` per frame. The 16-byte centre record contains depth bits, object ID, blocked samples and ambient hits, in that order. The JSON report preserves the original packet words, shader identities, device, memory measurements, original layer words and SHA-256 digests.
 
-Both output paths reopen each PNG and compare the decoded pixels with every input byte. `decode` consumes raw captures and writes `decoded.json`. `render` writes `report.json` only after a complete batch. Reject any nonzero exit status or missing report. Check raw pixels and centre records against the independent reference, then use a second decoder as described in the manifest.
+The [device record](../pkg/gpu/vk_frame_identity.blood) uses [VkPhysicalDeviceIDProperties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html). Compare the device and driver UUIDs as hexadecimal bytes in Vulkan order. The Windows LUID and node mask are present only when the driver marks them valid. The pipeline cache UUID does not identify a physical device. Keep these machine identifiers with the private capture.
+
+Run the [streaming command](../pkg/cli/vk_frame_stream.blood) separately to measure the same inputs on a renderer that starts with capacity for one object. Keep its output directory distinct.
+
+```text
+floki vk-frame stream barriers barriers.vfi shaders stream-result --enable-hardware 0
+```
+
+The stream records the initial heap, then the pending and completed states and all seven allocations for each frame. It finishes, validates and writes each image before submitting the next. The `capacity` profile exercises repeated changes between 32,768 and one object. Compare the allocated bytes after the first and last large frames on the same renderer.
+
+All output paths reopen each PNG and compare the decoded pixels with every input byte. `decode` consumes raw captures and writes `decoded.json`. `render` and `stream` write `report.json` only after completion and teardown. A failed stream can leave partial image files. Reject any nonzero exit status or missing report. Check raw pixels and centre records against the independent reference, then use a second decoder as described in the manifest.
 
 ## Proposed comparison protocol
 
