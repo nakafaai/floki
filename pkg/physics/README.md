@@ -20,7 +20,7 @@ The [capillary solver](capillary.blood) propagates a localized impact across a f
 
 The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, heat loss and buoyant transport in metres at 240 Hz. Sample `CinderVent.plume(seconds)` at a shutter time from 0 through 5. The first parcel is at the vent and the remaining parcels are ordered by age. Run `blood --frozen test pkg/physics/cinder_tests.blood --engine native` to check conservation and replay.
 
-For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `CinderVent.sparks`. The two-stage pressure release sets the distribution of launch times. The flight model applies quadratic drag, gravity and heat loss through both faces. Run `blood --frozen test pkg/physics/cinder_spark_tests.blood --engine native` to check the cluster and the fractional final step.
+For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `CinderVent.sparks`. The two-stage pressure release sets the distribution of launch times. The flight model applies quadratic drag, gravity, surface oxidation and heat loss through both faces. Run `blood --frozen test pkg/physics/cinder_spark_tests.blood --engine native` to check the cluster and the fractional final step.
 
 `cinder_afterglow(seconds)` integrates the fraction of the pressure pulse still heating nearby coals. The model uses a 280 ms cooling time. The [reference test](cinder_tests.blood) compares the closed form with a sum of individual heat deposits.
 

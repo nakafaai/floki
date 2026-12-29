@@ -23,7 +23,7 @@ The scene owns its triangles and volume. A render host can pass both `scene` and
 
 ## Expose the take
 
-The lens starts on the end grain and moves left toward the near fissure. The focus plane reaches the vent before the crack and follows the plume during the recovery. The [firebox](../pkg/render/cinder_masonry.blood) has brick returns, a projecting lintel and an open flue. The cool directional key enters through the flue. [Forged andirons](../pkg/render/cinder_iron.blood) frame the [ash bed and clinker](../pkg/render/cinder_ash.blood). The room behind the camera closes the reflected environment.
+The lens starts on the end grain and moves left, just high enough to look across the crown. The focus plane reaches the vent before the crack and follows the plume during the recovery. The [firebox](../pkg/render/cinder_masonry.blood) has brick returns, a projecting lintel and an open flue. The cool directional key enters through the flue. [Forged andirons](../pkg/render/cinder_iron.blood) frame the [ash bed](../pkg/render/cinder_ash.blood). The room behind the camera closes the reflected environment.
 
 For the camera's centred 180-degree shutter, use times `(frame + 0.25 + (stratum + 0.5) / (2 * strata)) / 30` in floating point. Build the scene once for each shutter time. Keep the sequence seed fixed across frames and give the strata disjoint sample intervals. Average linear radiance and both raw moments with the same weights before [resolving the image](../pkg/render/film_resolve.blood). Keep exposure fixed and check the hottest core on the output transform.
 
@@ -39,20 +39,20 @@ For the camera's centred 180-degree shutter, use times `(frame + 0.25 + (stratum
 
 The [source model](../pkg/physics/cinder.blood) reconstructs the last 192 parcel ages at 240 Hz. It includes a history before the first exposure, so the first frame sees a burning fire. Each sample starts from its absolute shutter time. The order of frame requests has no effect on a later frame.
 
-1. A fissure releases preheated volatiles into a moving air stream. The [billet coordinates](../pkg/render/cinder_fuel.blood) locate the source in metres with Y up.
+1. A fissure releases preheated volatiles into a moving air stream. The [billet coordinates](../pkg/render/cinder_fuel.blood) locate a dozen outlets on the wood, including two smouldering sources. Each outlet sets a diameter, a fuel flow and a lateral exit velocity.
 2. Entrained air supplies oxygen and raises the heat capacity of the mixture. The reaction consumes available fuel and oxygen. Radiation and cooling remove energy from the gas.
-3. Buoyancy accelerates the mixture through a cross-draft and a finite-core vortex. A gust reaches each vent at a different time as it crosses the fuel bed. Hot, lean gas consumes some of its soot. The remaining carbon follows the flow.
+3. Buoyancy accelerates the mixture through a cross-draft and two interacting eddies. A gust reaches each vent at a different time as it crosses the fuel bed. Hot, lean gas consumes some of its soot. The remaining carbon follows the flow.
 4. The [medium builder](../pkg/render/cinder_volume.blood) distributes the soot and radiance over curved sections. A rich hot jet concentrates emission near the outside of its section. A cold section scatters blue-grey light and picks up a warmer tint near the hearth.
 
 The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg use [NIST wood crib data](https://www.nist.gov/el/fcd/multiple-item-transient-combustion-calorimetry/test142woodcribr1). The mass extinction coefficient of 8,700 m²/kg follows the [FDS technical reference](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.1018e6.pdf#page=113). These values set the scale of the model. The pressure history, entrainment, soot formation and oxidation rates are artistic controls. This reduced model does not predict fire safety or solve the full pressure field.
 
 ## Inspect the fuel
 
-The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith, uneven growth rings and recessed radial checks. The sawn ends share their outer samples with the axial surface. Individual [charcoal plates](../pkg/render/cinder_bark.blood) close around a raised top, four chipped walls and a buried underside. Their ends stagger along the grain. The pressure pulse separates the two sides of the main fissure and exposes a hot inner wall beneath a cooler rim. Clinker and mineral fragments sit on the displaced triangles of the ash bed.
+The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith and branching checks that cross uneven growth rings. Only parts of the open fractures emit light. The sawn ends and axial surface share their rim, including the torn shoulder on the near end. Individual [charcoal plates](../pkg/render/cinder_bark.blood) close around a raised top, four chipped walls and a buried underside. Narrow [layers of ash](../pkg/render/cinder_peel.blood) curl away from their ridges. The pressure pulse separates the two sides of the main fissure and exposes a hot inner wall beneath a cooler rim.
 
-[Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
+[Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. Oxidation thins the carbon and returns heat to its surface. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
 
-The clinker keeps the same exposed faces through the pulse. An analytic heat response integrates the charge released at the vent and applies a 280 ms cooling time. Heating falls off with distance. This lets the coals brighten after the crack while their dark crust stays in place.
+Each [fallen coal](../pkg/render/cinder_clinker.blood) has a lobed body under separate scales of mineral crust. The body and crust sit on the displaced triangles of the ash bed. Gaps between scales expose a hotter layer. An analytic heat response integrates the charge released at the vent and applies a 280 ms cooling time. Heating falls off with distance. This lets the coals brighten after the crack while their dark crust stays in place.
 
 ## Film coefficients
 
@@ -68,7 +68,7 @@ blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/cinder_tests.bl
 blood --frozen test pkg/render/cinder_wood_tests.blood pkg/render/cinder_volume_tests.blood --engine native
 ```
 
-These CPU checks cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, plate closure, spark flight, framing and geometric sight lines.
+These CPU checks cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, closure of the ash and charcoal meshes, spark flight, framing and geometric sight lines. The framing tests project gas and spark centres. Inspect the rendered exposures to judge the full width of a tongue of flame, visibility through smoke and motion blur.
 
 To time setup, run the [scene benchmark](../pkg/render/cinder_bench.blood) after `blood --frozen check`.
 
