@@ -22,6 +22,8 @@ The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, he
 
 For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `CinderVent.sparks`. The two-stage pressure release sets the distribution of launch times. The flight model applies quadratic drag, gravity and heat loss through both faces. Run `blood --frozen test pkg/physics/cinder_spark_tests.blood --engine native` to check the cluster and the fractional final step.
 
+`cinder_afterglow(seconds)` integrates the fraction of the pressure pulse still heating nearby coals. The model uses a 280 ms cooling time. The [reference test](cinder_tests.blood) compares the closed form with a sum of individual heat deposits.
+
 ## Release welded bodies at 240 Hz
 
 Use the [release solver](release.blood) alongside the room solver when the caller can supply rigid bodies, welds and measured loads. A manifest fracture declaration alone does not provide these bindings. Keep the two solvers on the same tick and store their checkpoints separately.
