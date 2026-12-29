@@ -51,3 +51,11 @@ Run `blood test pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood` to exerci
 
 Run `blood test pkg/graph/instancing_tests.blood` to verify ABI layouts, zero-copy refit hysteresis, and the 10,000,000-instance streaming cull and LOD suite.
 
+## Generic SoA ECS, non-fragmenting hierarchy, and World Partition
+
+- **Generic SoA Archetype ECS (`world_ecs.blood`):** `WorldEcs` provides generational `EntityId` handles, a `floki_core.StableId` persistence index, and `ArchetypeKey` bitmasks over `TransformMm` (`i64` millimetre Large World Coordinates plus `Quat` and `Vec3`), `BoundsMm`, `MeshRef`, `MaterialRef`, `RigidTag`, `TriggerVolume`, `WorldLight`, `AudioEmitter`, and `CustomTag` stored in separate contiguous Structure-of-Arrays columns. `WorldCommandBuffer` validates and applies deferred `Spawn`, `Despawn`, `Reparent`, and `UpdateTransform` commands atomically in deterministic `StableId` order. Existing `TideGame` (`game_ecs.blood`) APIs stay intact.
+- **Non-fragmenting relationships (`ecs_rel.blood`):** `RelIndex` (`non_fragmenting_childof`) tracks parent-child edges, ordered children, and cycle rejection outside `ArchetypeKey`, enabling hierarchical `WorldEcs.propagate_transforms` without moving child entities out of their contiguous SoA archetype chunk.
+- **Large World Coordinates World Partition (`world_partition.blood`):** `CellCoord` spatial-hash grids operate safely across `+-9.2B km` (`i64` mm) with floating-origin `to_camera_relative_m` preserving sub-millimetre precision millions of kilometres from origin. `WorldPartition` drives deterministic `CellState` (`Unloaded`, `Queued`, `Resident`, `Evicting`) hysteresis rings with bounded per-tick load and unload budgets and deterministic actor-to-cell migration (`sync_from_ecs`).
+
+Run `blood --frozen test pkg/graph/world_ecs_tests.blood pkg/graph/world_partition_tests.blood pkg/graph/game_ecs_tests.blood --engine native` to verify SoA archetype non-fragmentation, hierarchical LWC propagation, cell streaming budgets, and Tide Tower parity.
+

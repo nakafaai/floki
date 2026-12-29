@@ -1,0 +1,489 @@
+/// Large World Coordinates (`i64` mm, +-9.2B km) 3D World Partition spatial-hash
+/// cell grid, floating-origin camera-relative transform projection, hysteresis-
+/// guarded cell streaming ring manager, and deterministic actor migration.
+namespace floki_graph
+
+pub const DEFAULT_CELL_SIZE_MM: i64 = 64_000
+priv const MAX_LOAD_RADIUS_CELLS: u32 = 16
+priv const MAX_UNLOAD_RADIUS_CELLS: u32 = 32
+
+/// Integer 3D spatial partition cell address covering the full `i64` mm domain.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct CellCoord {
+    pub cx: i64
+    pub cy: i64
+    pub cz: i64
+}
+
+pub fn cell_coord(cx: i64, cy: i64, cz: i64) -> CellCoord { CellCoord { cx, cy, cz } }
+
+priv fn axis_distance_u64(a: i64, b: i64) -> u64 {
+    if a >= b {
+        a.cast_unsigned().wrapping_sub(b.cast_unsigned())
+    } else {
+        b.cast_unsigned().wrapping_sub(a.cast_unsigned())
+    }
+}
+
+/// Deterministic spatial hash over `(cx, cy, cz)` using SplitMix mixing constants.
+pub fn CellCoord.spatial_hash(c: CellCoord) -> u64 {
+    let hx = c.cx.cast_unsigned().wrapping_mul(0x9e3779b97f4a7c15)
+    let hy = c.cy.cast_unsigned().wrapping_mul(0xbf58476d1ce4e5b9)
+    let hz = c.cz.cast_unsigned().wrapping_mul(0x94d049bb133111eb)
+    std.rand.splitmix_mix(hx ^ hy.rotate_left(21) ^ hz.rotate_left(43))
+}
+
+/// Overflow-safe 3D Chebyshev distance between two cells across the full `i64` domain.
+pub fn CellCoord.chebyshev_distance(a: CellCoord, b: CellCoord) -> u64 {
+    let dx = axis_distance_u64(a.cx, b.cx)
+    let dy = axis_distance_u64(a.cy, b.cy)
+    let dz = axis_distance_u64(a.cz, b.cz)
+    std.num.max(dx, std.num.max(dy, dz))
+}
+
+/// Overflow-safe 2D horizontal (XZ) Chebyshev distance between two cells.
+pub fn CellCoord.horizontal_distance(a: CellCoord, b: CellCoord) -> u64 {
+    std.num.max(axis_distance_u64(a.cx, b.cx), axis_distance_u64(a.cz, b.cz))
+}
+
+/// Exact floor division mapping negative intervals `[-cell_size, -1]` to cell `-1`.
+pub fn floor_div_i64(value: i64, divisor: i64) -> i64 fails { floki_core.FlokiError } {
+    if divisor <= 0 { fail .Invalid { field: "world_partition.cell_size_mm" } }
+    std.i64.div_floor(value, divisor)
+}
+
+/// Map an authoritative `i64` mm point to its 3D `CellCoord`.
+pub fn cell_of_point(point_mm: PointMm, cell_size_mm: i64) -> CellCoord fails { floki_core.FlokiError } {
+    if cell_size_mm <= 0 { fail .Invalid { field: "world_partition.cell_size_mm" } }
+    CellCoord {
+        cx: std.i64.div_floor(point_mm.x, cell_size_mm),
+        cy: std.i64.div_floor(point_mm.y, cell_size_mm),
+        cz: std.i64.div_floor(point_mm.z, cell_size_mm),
+    }
+}
+
+/// Compute the `[min_mm, max_mm]` millimetre bounds of a cell with overflow guards.
+pub fn cell_bounds_mm(cell: CellCoord, cell_size_mm: i64) -> BoundsMm fails { floki_core.FlokiError } {
+    if cell_size_mm <= 0 { fail .Invalid { field: "world_partition.cell_size_mm" } }
+    let min_x = cell.cx.checked_mul(cell_size_mm) catch { _ => fail .OutOfRange }
+    let min_y = cell.cy.checked_mul(cell_size_mm) catch { _ => fail .OutOfRange }
+    let min_z = cell.cz.checked_mul(cell_size_mm) catch { _ => fail .OutOfRange }
+    let max_x = min_x.checked_add(cell_size_mm) catch { _ => fail .OutOfRange }
+    let max_y = min_y.checked_add(cell_size_mm) catch { _ => fail .OutOfRange }
+    let max_z = min_z.checked_add(cell_size_mm) catch { _ => fail .OutOfRange }
+    BoundsMm {
+        min_mm: PointMm { x: min_x, y: min_y, z: min_z },
+        max_mm: PointMm { x: max_x, y: max_y, z: max_z },
+    }
+}
+
+priv fn relative_axis_m(world_mm: i64, origin_mm: i64) -> f64 {
+    match try world_mm.checked_sub(origin_mm) {
+        .Ok(delta_mm) => delta_mm.to_f64() / 1000.0,
+        .Err(_) => (world_mm.to_f64() - origin_mm.to_f64()) / 1000.0,
+    }
+}
+
+/// Floating-origin helper converting an `i64` mm world coordinate relative to
+/// `origin_mm` into metres (`floki_math.Vec3`). Subtracting in `i64` mm before
+/// floating-point division preserves sub-millimetre precision even millions of
+/// kilometres from world origin.
+pub fn to_camera_relative_m(world_mm: PointMm, origin_mm: PointMm) -> floki_math.Vec3 {
+    floki_math.vec3(
+        relative_axis_m(world_mm.x, origin_mm.x),
+        relative_axis_m(world_mm.y, origin_mm.y),
+        relative_axis_m(world_mm.z, origin_mm.z),
+    )
+}
+
+/// Convert a full `TransformMm` into camera-relative metres, rotation, and scale.
+pub fn transform_to_camera_relative(
+    transform: TransformMm, origin_mm: PointMm,
+) -> (floki_math.Vec3, floki_math.Quat, floki_math.Vec3) {
+    (to_camera_relative_m(transform.pos_mm, origin_mm), transform.rotation, transform.scale)
+}
+
+/// Deterministic cell residency lifecycle state.
+@derive(Copy, Eq, std.Json)
+pub enum CellState {
+    Unloaded,
+    Queued,
+    Resident,
+    Evicting,
+}
+
+/// Streaming ring and budget configuration for `WorldPartition`.
+@derive(Copy, Eq, std.Json)
+pub struct WorldPartitionConfig {
+    pub cell_size_mm: i64 = DEFAULT_CELL_SIZE_MM
+    pub load_radius_cells: u32 = 2
+    pub unload_radius_cells: u32 = 3
+    pub vertical_radius_cells: Option<u32> = .None
+    pub max_loads_per_tick: u32 = 4
+    pub max_unloads_per_tick: u32 = 4
+}
+
+pub fn WorldPartitionConfig.validate(config: WorldPartitionConfig) -> () fails { floki_core.FlokiError } {
+    if config.cell_size_mm <= 0 { fail .Invalid { field: "world_partition.cell_size_mm" } }
+    if config.load_radius_cells > MAX_LOAD_RADIUS_CELLS ||
+        config.unload_radius_cells > MAX_UNLOAD_RADIUS_CELLS ||
+        config.unload_radius_cells < config.load_radius_cells {
+        fail .Invalid { field: "world_partition.radius" }
+    }
+    if config.vertical_radius_cells is .Some(vr) {
+        if vr > MAX_LOAD_RADIUS_CELLS { fail .Invalid { field: "world_partition.vertical_radius" } }
+    }
+    if config.max_loads_per_tick == 0 || config.max_unloads_per_tick == 0 {
+        fail .Invalid { field: "world_partition.budget" }
+    }
+}
+
+/// Deterministic actor boundary-crossing record.
+@derive(Copy, Eq)
+pub struct CellMigration {
+    pub stable_id: floki_core.StableId
+    pub from_cell: CellCoord
+    pub to_cell: CellCoord
+}
+
+/// Deterministic streaming transition report for one `tick_streaming` call.
+@derive(Eq, std.Json)
+pub struct StreamingTickReport {
+    pub anchor_cell: CellCoord
+    pub queued: Vec<CellCoord> = []
+    pub loaded: Vec<CellCoord> = []
+    pub evicting: Vec<CellCoord> = []
+    pub unloaded: Vec<CellCoord> = []
+    pub resident_count: u64 = 0
+    pub queued_count: u64 = 0
+    pub evicting_count: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct ScoredCell {
+    priv dist: u64
+    priv coord: CellCoord
+}
+
+priv fn cmp_scored_asc(a: ScoredCell, b: ScoredCell) -> Ordering {
+    let c = a.dist.cmp(b.dist)
+    if c != .Equal { return c }
+    a.coord.cmp(b.coord)
+}
+
+priv fn cmp_scored_desc(a: ScoredCell, b: ScoredCell) -> Ordering {
+    let c = b.dist.cmp(a.dist)
+    if c != .Equal { return c }
+    a.coord.cmp(b.coord)
+}
+
+/// Hysteresis-guarded 3D World Partition streaming manager and spatial entity registry.
+pub struct WorldPartition {
+    priv config: WorldPartitionConfig
+    priv states: Map<CellCoord, CellState> = Map.new()
+    priv entity_cells: Map<floki_core.StableId, CellCoord> = Map.new()
+    priv cell_entities: Map<CellCoord, Vec<floki_core.StableId>> = Map.new()
+    priv last_anchor: Option<CellCoord> = .None
+}
+
+pub fn WorldPartition.new(config: WorldPartitionConfig) -> WorldPartition fails { floki_core.FlokiError } {
+    config.validate()?
+    WorldPartition { config }
+}
+
+pub fn WorldPartition.config(wp: WorldPartition) -> WorldPartitionConfig { wp.config }
+pub fn WorldPartition.last_anchor(wp: WorldPartition) -> Option<CellCoord> { wp.last_anchor }
+
+pub fn WorldPartition.cell_state(wp: WorldPartition, cell: CellCoord) -> CellState {
+    wp.states.lookup(cell) ?? .Unloaded
+}
+
+pub fn WorldPartition.resident_cells(wp: WorldPartition) -> Vec<CellCoord> {
+    let out = Vec.new<CellCoord>()
+    for coord in wp.states.keys_view() {
+        if wp.states.lookup(coord) == .Some(.Resident) {
+            out.push(coord)
+        }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn within_load_ring(cfg: WorldPartitionConfig, anchor: CellCoord, cell: CellCoord) -> bool {
+    let lr = cfg.load_radius_cells.to_u64()
+    match cfg.vertical_radius_cells {
+        .None => anchor.chebyshev_distance(cell) <= lr,
+        .Some(vr) => {
+            anchor.horizontal_distance(cell) <= lr &&
+                axis_distance_u64(anchor.cy, cell.cy) <= vr.to_u64()
+        },
+    }
+}
+
+priv fn outside_unload_ring(cfg: WorldPartitionConfig, anchor: CellCoord, cell: CellCoord) -> bool {
+    let ur = cfg.unload_radius_cells.to_u64()
+    match cfg.vertical_radius_cells {
+        .None => anchor.chebyshev_distance(cell) > ur,
+        .Some(vr) => {
+            let hyst = (cfg.unload_radius_cells - cfg.load_radius_cells).to_u64()
+            let v_unload = vr.to_u64() + hyst
+            anchor.horizontal_distance(cell) > ur ||
+                axis_distance_u64(anchor.cy, cell.cy) > v_unload
+        },
+    }
+}
+
+/// Advance the deterministic streaming ring around `anchor_mm` while enforcing
+/// hysteresis (`load_radius_cells` vs `unload_radius_cells`) and per-tick load
+/// and unload budgets.
+pub fn WorldPartition.tick_streaming(
+    mut wp: WorldPartition, anchor_mm: PointMm,
+) -> StreamingTickReport fails { floki_core.FlokiError } {
+    let anchor = cell_of_point(anchor_mm, wp.config.cell_size_mm)?
+    wp.last_anchor = .Some(anchor)
+    let report = StreamingTickReport { anchor_cell: anchor }
+
+    let evicting_list = Vec.new<ScoredCell>()
+    let queued_list = Vec.new<ScoredCell>()
+    let resident_evict_candidates = Vec.new<ScoredCell>()
+
+    for coord in wp.states.keys_view() {
+        let state = wp.states.lookup(coord) ?? .Unloaded
+        let dist = anchor.chebyshev_distance(coord)
+        match state {
+            .Evicting => evicting_list.push(ScoredCell { dist, coord }),
+            .Queued => queued_list.push(ScoredCell { dist, coord }),
+            .Resident => {
+                if outside_unload_ring(wp.config, anchor, coord) {
+                    resident_evict_candidates.push(ScoredCell { dist, coord })
+                }
+            },
+            .Unloaded => {},
+        }
+    }
+
+    // Step 1: Finalize Evicting cells (re-promote if anchor returned inside load ring).
+    evicting_list.sort_by { a, b => cmp_scored_desc(a, b) }
+    let unloads_used: u32 = 0
+    for item in evicting_list {
+        if within_load_ring(wp.config, anchor, item.coord) {
+            wp.states.insert(item.coord, .Resident)
+        } else if unloads_used < wp.config.max_unloads_per_tick {
+            let _ = wp.states.remove(item.coord)
+            report.unloaded.push(item.coord)
+            unloads_used += 1
+        }
+    }
+
+    // Step 2: Promote previously Queued cells up to max_loads_per_tick (closest first).
+    queued_list.sort_by { a, b => cmp_scored_asc(a, b) }
+    let loads_used: u32 = 0
+    for item in queued_list {
+        if outside_unload_ring(wp.config, anchor, item.coord) {
+            let _ = wp.states.remove(item.coord)
+        } else if loads_used < wp.config.max_loads_per_tick {
+            wp.states.insert(item.coord, .Resident)
+            report.loaded.push(item.coord)
+            loads_used += 1
+        }
+    }
+
+    // Step 3: Enqueue Unloaded cells within load_radius_cells (closest first, bounded).
+    let lr = wp.config.load_radius_cells.to_i64()
+    let vr = match wp.config.vertical_radius_cells {
+        .Some(v) => v.to_i64(),
+        .None => lr,
+    }
+    let to_queue = Vec.new<ScoredCell>()
+    let dz = -lr
+    while dz <= lr {
+        let cz_res = try anchor.cz.checked_add(dz)
+        if cz_res is .Ok(cz) {
+            let dy = -vr
+            while dy <= vr {
+                let cy_res = try anchor.cy.checked_add(dy)
+                if cy_res is .Ok(cy) {
+                    let dx = -lr
+                    while dx <= lr {
+                        let cx_res = try anchor.cx.checked_add(dx)
+                        if cx_res is .Ok(cx) {
+                            let c = CellCoord { cx, cy, cz }
+                            if !wp.states.contains(c) {
+                                to_queue.push(ScoredCell { dist: anchor.chebyshev_distance(c), coord: c })
+                            }
+                        }
+                        dx += 1
+                    }
+                }
+                dy += 1
+            }
+        }
+        dz += 1
+    }
+    to_queue.sort_by { a, b => cmp_scored_asc(a, b) }
+    let queued_this_tick: u32 = 0
+    for item in to_queue {
+        if queued_this_tick >= wp.config.max_loads_per_tick { break }
+        wp.states.insert(item.coord, .Queued)
+        report.queued.push(item.coord)
+        queued_this_tick += 1
+    }
+
+    // Step 4: Transition Resident cells beyond unload_radius_cells to Evicting (farthest first).
+    resident_evict_candidates.sort_by { a, b => cmp_scored_desc(a, b) }
+    let evict_started: u32 = 0
+    for item in resident_evict_candidates {
+        if evict_started >= wp.config.max_unloads_per_tick { break }
+        wp.states.insert(item.coord, .Evicting)
+        report.evicting.push(item.coord)
+        evict_started += 1
+    }
+
+    // Tally deterministic residency totals.
+    for coord in wp.states.keys_view() {
+        match wp.states.lookup(coord) ?? .Unloaded {
+            .Resident => report.resident_count += 1,
+            .Queued => report.queued_count += 1,
+            .Evicting => report.evicting_count += 1,
+            .Unloaded => {},
+        }
+    }
+
+    report
+}
+
+priv fn cell_list_insert_sorted(mut list: Vec<floki_core.StableId>, id: floki_core.StableId) -> () {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < list.len() && list[lo] == id { return }
+    list.push(id)
+    let i = list.len() - 1
+    while i > lo {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[lo] = id
+}
+
+priv fn cell_list_remove_sorted(mut list: Vec<floki_core.StableId>, id: floki_core.StableId) -> () {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < list.len() && list[lo] == id {
+        let last = list.len() - 1
+        for i in lo..last {
+            list[i] = list[i + 1]
+        }
+        list.truncate(last)
+    }
+}
+
+priv fn wp_attach_entity(mut wp: WorldPartition, cell: CellCoord, id: floki_core.StableId) -> () {
+    let list = wp.cell_entities.remove(cell) ?? []
+    cell_list_insert_sorted(mut list, id)
+    wp.cell_entities.insert(cell, move list)
+}
+
+priv fn wp_detach_entity(mut wp: WorldPartition, cell: CellCoord, id: floki_core.StableId) -> () {
+    let .Some(list) = wp.cell_entities.remove(cell) else { return }
+    cell_list_remove_sorted(mut list, id)
+    if !list.is_empty() {
+        wp.cell_entities.insert(cell, move list)
+    }
+}
+
+/// Register an entity at `pos_mm` in the spatial cell grid.
+pub fn WorldPartition.register_entity(
+    mut wp: WorldPartition, stable_id: floki_core.StableId, pos_mm: PointMm,
+) -> CellCoord fails { floki_core.FlokiError } {
+    if wp.entity_cells.contains(stable_id) {
+        fail .Invalid { field: "world_partition.duplicate_entity" }
+    }
+    let cell = cell_of_point(pos_mm, wp.config.cell_size_mm)?
+    wp.entity_cells.insert(stable_id, cell)
+    wp_attach_entity(mut wp, cell, stable_id)
+    cell
+}
+
+/// Remove a registered entity from the spatial cell grid.
+pub fn WorldPartition.unregister_entity(
+    mut wp: WorldPartition, stable_id: floki_core.StableId,
+) -> Option<CellCoord> {
+    let cell = wp.entity_cells.remove(stable_id)?
+    wp_detach_entity(mut wp, cell, stable_id)
+    .Some(cell)
+}
+
+/// Update an entity's position and migrate it deterministically when it crosses
+/// a cell boundary. Returns `.Some(CellMigration)` only on boundary crossing.
+pub fn WorldPartition.migrate_entity(
+    mut wp: WorldPartition, stable_id: floki_core.StableId, new_pos_mm: PointMm,
+) -> Option<CellMigration> fails { floki_core.FlokiError } {
+    let .Some(from_cell) = wp.entity_cells.lookup(stable_id) else {
+        fail .Invalid { field: "world_partition.unknown_entity" }
+    }
+    let to_cell = cell_of_point(new_pos_mm, wp.config.cell_size_mm)?
+    if to_cell == from_cell { return .None }
+    wp_detach_entity(mut wp, from_cell, stable_id)
+    wp_attach_entity(mut wp, to_cell, stable_id)
+    wp.entity_cells.insert(stable_id, to_cell)
+    .Some(CellMigration { stable_id, from_cell, to_cell })
+}
+
+pub fn WorldPartition.cell_of_entity(wp: WorldPartition, stable_id: floki_core.StableId) -> Option<CellCoord> {
+    wp.entity_cells.lookup(stable_id)
+}
+
+/// Deterministic `StableId`-sorted list of entities currently occupying `cell`.
+pub fn WorldPartition.entities_in_cell(wp: WorldPartition, cell: CellCoord) -> Vec<floki_core.StableId> {
+    match wp.cell_entities.get_view(cell) {
+        .Some(list) => list.to_owned(),
+        .None => [],
+    }
+}
+
+/// Synchronize spatial cell membership against all entities with `TransformMm`
+/// in `WorldEcs`, returning all cell boundary crossings sorted by `StableId`.
+pub fn WorldPartition.sync_from_ecs(
+    mut wp: WorldPartition, ecs: WorldEcs,
+) -> Vec<CellMigration> fails { floki_core.FlokiError } {
+    let live_ids = Set.new<floki_core.StableId>()
+    let migrations = Vec.new<CellMigration>()
+    let tables = ecs.query_tables(ArchetypeKey.from_kind(.TransformMm))
+
+    for t_idx in tables {
+        let .Some(table) = ecs.table_view(t_idx) else { continue }
+        for row in 0..table.len() {
+            let sid = table.stable_ids[row]
+            let pos = table.world_transforms[row].pos_mm
+            let _ = live_ids.insert(sid)
+            if wp.entity_cells.contains(sid) {
+                if wp.migrate_entity(sid, pos)? is .Some(m) {
+                    migrations.push(m)
+                }
+            } else {
+                let _ = wp.register_entity(sid, pos)?
+            }
+        }
+    }
+
+    // Collect and unregister despawned entities deterministically.
+    let stale = Vec.new<floki_core.StableId>()
+    for sid in wp.entity_cells.keys_view() {
+        if !live_ids.contains(sid) { stale.push(sid) }
+    }
+    stale.sort_by { a, b => a.cmp(b) }
+    for sid in stale {
+        let _ = wp.unregister_entity(sid)
+    }
+
+    migrations.sort_by { a, b => a.stable_id.cmp(b.stable_id) }
+    migrations
+}

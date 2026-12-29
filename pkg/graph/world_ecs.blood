@@ -1,0 +1,920 @@
+/// Generic data-oriented SoA Archetype ECS with generational entity handles,
+/// `floki_core.StableId` persistence index, Large World Coordinates (`i64` mm),
+/// Flecs-inspired non-fragmenting `RelIndex` hierarchy, and deterministic
+/// deferred command buffers sorted by `StableId`.
+namespace floki_graph
+
+/// Generational runtime entity handle. Persist `floki_core.StableId` across sessions.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct EntityId {
+    pub slot: u64
+    pub generation: u64
+}
+
+/// Authoritative Large World Coordinates in integer millimetres (+-9.2B km).
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct PointMm {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub z: i64 = 0
+}
+
+pub fn point_mm(x: i64, y: i64, z: i64) -> PointMm { PointMm { x, y, z } }
+
+/// Spatial transform with `i64` mm Large World Coordinates, unit quaternion
+/// rotation, and positive finite scale.
+@derive(Eq, std.Json)
+pub struct TransformMm {
+    pub pos_mm: PointMm = PointMm {}
+    pub rotation: floki_math.Quat = floki_math.Quat.IDENTITY
+    pub scale: floki_math.Vec3 = floki_math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+pub fn TransformMm.identity() -> TransformMm { TransformMm {} }
+
+pub fn TransformMm.from_pos_mm(x: i64, y: i64, z: i64) -> TransformMm {
+    TransformMm { pos_mm: PointMm { x, y, z } }
+}
+
+priv fn validate_quat(q: floki_math.Quat) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) ||
+        !std.f64.is_finite(q.z) || !std.f64.is_finite(q.w) {
+        fail .Invalid { field: "ecs.transform.quat_nonfinite" }
+    }
+    let norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if std.f64.abs(norm2 - 1.0) > 1.0e-3 {
+        fail .Invalid { field: "ecs.transform.quat_norm" }
+    }
+}
+
+priv fn normalize_quat(q: floki_math.Quat) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let norm = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !std.f64.is_finite(norm) || norm < 1.0e-12 {
+        fail .Invalid { field: "ecs.transform.quat_zero" }
+    }
+    let inv = 1.0 / norm
+    floki_math.Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+priv fn round_mm_i64(value: f64) -> i64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(value) || std.f64.abs(value) > 9.0e18 {
+        fail .OutOfRange
+    }
+    std.f64.round(value).to_i64()
+}
+
+pub fn TransformMm.validate(t: TransformMm) -> () fails { floki_core.FlokiError } {
+    validate_quat(t.rotation)?
+    if !t.scale.is_finite() || t.scale.x <= 0.0 || t.scale.y <= 0.0 || t.scale.z <= 0.0 {
+        fail .Invalid { field: "ecs.transform.scale" }
+    }
+}
+
+/// Compose `parent` world transform with `local` child transform while preserving
+/// exact `i64` mm precision at planetary distances.
+pub fn TransformMm.compose(parent: TransformMm, local: TransformMm) -> TransformMm fails { floki_core.FlokiError } {
+    parent.validate()?
+    local.validate()?
+    let scaled_local = floki_math.vec3(
+        local.pos_mm.x.to_f64() * parent.scale.x,
+        local.pos_mm.y.to_f64() * parent.scale.y,
+        local.pos_mm.z.to_f64() * parent.scale.z,
+    )
+    let offset = parent.rotation.rotate(scaled_local)
+    let dx = round_mm_i64(offset.x)?
+    let dy = round_mm_i64(offset.y)?
+    let dz = round_mm_i64(offset.z)?
+    let wx = parent.pos_mm.x.checked_add(dx) catch { _ => fail .OutOfRange }
+    let wy = parent.pos_mm.y.checked_add(dy) catch { _ => fail .OutOfRange }
+    let wz = parent.pos_mm.z.checked_add(dz) catch { _ => fail .OutOfRange }
+    let rotation = normalize_quat(parent.rotation.mul(local.rotation))?
+    let scale = floki_math.vec3(
+        parent.scale.x * local.scale.x,
+        parent.scale.y * local.scale.y,
+        parent.scale.z * local.scale.z,
+    )
+    if !scale.is_finite() || scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 {
+        fail .Invalid { field: "ecs.transform.composed_scale" }
+    }
+    TransformMm { pos_mm: PointMm { x: wx, y: wy, z: wz }, rotation, scale }
+}
+
+/// Axis-aligned bounding box in integer millimetres.
+@derive(Copy, Eq, std.Json)
+pub struct BoundsMm {
+    pub min_mm: PointMm
+    pub max_mm: PointMm
+}
+
+pub fn BoundsMm.validate(b: BoundsMm) -> () fails { floki_core.FlokiError } {
+    if b.min_mm.x > b.max_mm.x || b.min_mm.y > b.max_mm.y || b.min_mm.z > b.max_mm.z {
+        fail .Invalid { field: "ecs.bounds.order" }
+    }
+}
+
+/// Renderable mesh asset reference component.
+@derive(Copy, Eq)
+pub struct MeshRef {
+    pub asset_id: floki_core.StableId
+    pub lod_bias: f32 = 0.0
+    pub cast_shadow: bool = true
+}
+
+pub fn MeshRef.validate(m: MeshRef) -> () fails { floki_core.FlokiError } {
+    if !std.f32.is_finite(m.lod_bias) {
+        fail .Invalid { field: "ecs.mesh.lod_bias" }
+    }
+}
+
+/// Surface material reference and visibility-buffer look-bin selector.
+@derive(Copy, Eq)
+pub struct MaterialRef {
+    pub material_id: floki_core.StableId
+    pub look_bin: u32 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum RigidMotion { Static, Kinematic, Dynamic }
+
+/// Rigid-body physics link component.
+@derive(Copy, Eq)
+pub struct RigidTag {
+    pub body_id: floki_core.StableId
+    pub motion: RigidMotion = .Static
+    pub mass_grams: u64 = 0
+}
+
+pub fn RigidTag.validate(r: RigidTag) -> () fails { floki_core.FlokiError } {
+    if r.motion == .Dynamic && r.mass_grams == 0 {
+        fail .Invalid { field: "ecs.rigid.dynamic_mass" }
+    }
+}
+
+/// Axis-aligned gameplay or audio trigger volume in millimetres.
+@derive(Copy, Eq, std.Json)
+pub struct TriggerVolume {
+    pub half_extents_mm: PointMm
+    pub channel_mask: u32 = 1
+    pub enabled: bool = true
+}
+
+pub fn TriggerVolume.validate(t: TriggerVolume) -> () fails { floki_core.FlokiError } {
+    if t.half_extents_mm.x <= 0 || t.half_extents_mm.y <= 0 || t.half_extents_mm.z <= 0 {
+        fail .Invalid { field: "ecs.trigger.extents" }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum LightKind { Point, Spot, Directional, Area }
+
+/// Analytical scene light source component for `WorldEcs`.
+@derive(Copy, Eq)
+pub struct WorldLight {
+    pub kind: LightKind = .Point
+    pub intensity_lm: f32 = 800.0
+    pub range_mm: i64 = 10_000
+    pub color_rgb: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+pub fn WorldLight.validate(l: WorldLight) -> () fails { floki_core.FlokiError } {
+    if !std.f32.is_finite(l.intensity_lm) || l.intensity_lm < 0.0 || l.range_mm <= 0 {
+        fail .Invalid { field: "ecs.light.params" }
+    }
+    for c in l.color_rgb {
+        if !std.f32.is_finite(c) || c < 0.0 {
+            fail .Invalid { field: "ecs.light.color" }
+        }
+    }
+}
+
+/// Spatial audio emitter component.
+@derive(Copy, Eq)
+pub struct AudioEmitter {
+    pub clip_id: floki_core.StableId
+    pub gain_db: f32 = 0.0
+    pub max_distance_mm: i64 = 25_000
+    pub occluded: bool = false
+}
+
+pub fn AudioEmitter.validate(a: AudioEmitter) -> () fails { floki_core.FlokiError } {
+    if !std.f32.is_finite(a.gain_db) || a.max_distance_mm <= 0 {
+        fail .Invalid { field: "ecs.audio.params" }
+    }
+}
+
+/// Domain-defined lightweight tag component (zero Tide hardcodes).
+@derive(Copy, Eq, std.Json)
+pub struct CustomTag {
+    pub tag_hash: u64
+    pub flags: u64 = 0
+}
+
+/// Registered SoA component column kinds.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub enum ComponentKind {
+    TransformMm,
+    BoundsMm,
+    MeshRef,
+    MaterialRef,
+    RigidTag,
+    TriggerVolume,
+    LightSource,
+    AudioEmitter,
+    CustomTag,
+}
+
+pub fn ComponentKind.bit(kind: ComponentKind) -> u64 {
+    match kind {
+        .TransformMm => 1 << 0,
+        .BoundsMm => 1 << 1,
+        .MeshRef => 1 << 2,
+        .MaterialRef => 1 << 3,
+        .RigidTag => 1 << 4,
+        .TriggerVolume => 1 << 5,
+        .LightSource => 1 << 6,
+        .AudioEmitter => 1 << 7,
+        .CustomTag => 1 << 8,
+    }
+}
+
+/// Bitmask key over `ComponentKind` identifying one contiguous SoA archetype table.
+/// Hierarchy edges live in `RelIndex` and never enter `ArchetypeKey`.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct ArchetypeKey {
+    pub mask: u64 = 0
+}
+
+pub fn ArchetypeKey.empty() -> ArchetypeKey { ArchetypeKey { mask: 0 } }
+
+pub fn ArchetypeKey.from_kind(kind: ComponentKind) -> ArchetypeKey {
+    ArchetypeKey { mask: kind.bit() }
+}
+
+pub fn ArchetypeKey.has(key: ArchetypeKey, kind: ComponentKind) -> bool {
+    (key.mask & kind.bit()) != 0
+}
+
+pub fn ArchetypeKey.with(key: ArchetypeKey, kind: ComponentKind) -> ArchetypeKey {
+    ArchetypeKey { mask: key.mask | kind.bit() }
+}
+
+pub fn ArchetypeKey.without(key: ArchetypeKey, kind: ComponentKind) -> ArchetypeKey {
+    ArchetypeKey { mask: key.mask & (~kind.bit()) }
+}
+
+pub fn ArchetypeKey.contains_all(key: ArchetypeKey, required: ArchetypeKey) -> bool {
+    (key.mask & required.mask) == required.mask
+}
+
+/// Contiguous Structure-of-Arrays chunk for a single `ArchetypeKey`.
+/// Columns absent from `key` remain empty (zero storage).
+pub struct ArchetypeTable {
+    pub key: ArchetypeKey
+    pub entities: Vec<EntityId> = []
+    pub stable_ids: Vec<floki_core.StableId> = []
+    pub local_transforms: Vec<TransformMm> = []
+    pub world_transforms: Vec<TransformMm> = []
+    pub bounds: Vec<BoundsMm> = []
+    pub meshes: Vec<MeshRef> = []
+    pub materials: Vec<MaterialRef> = []
+    pub rigids: Vec<RigidTag> = []
+    pub triggers: Vec<TriggerVolume> = []
+    pub lights: Vec<WorldLight> = []
+    pub audio_emitters: Vec<AudioEmitter> = []
+    pub custom_tags: Vec<CustomTag> = []
+}
+
+pub fn ArchetypeTable.len(t: ArchetypeTable) -> u64 { t.entities.len() }
+
+pub fn ArchetypeTable.is_empty(t: ArchetypeTable) -> bool { t.entities.is_empty() }
+
+/// Complete entity spawn descriptor with optional components.
+@derive(Eq)
+pub struct EntitySpec {
+    pub stable_id: floki_core.StableId
+    pub transform: Option<TransformMm> = .None
+    pub bounds: Option<BoundsMm> = .None
+    pub mesh: Option<MeshRef> = .None
+    pub material: Option<MaterialRef> = .None
+    pub rigid: Option<RigidTag> = .None
+    pub trigger: Option<TriggerVolume> = .None
+    pub light: Option<WorldLight> = .None
+    pub audio_emitter: Option<AudioEmitter> = .None
+    pub custom_tag: Option<CustomTag> = .None
+}
+
+pub fn EntitySpec.archetype_key(s: EntitySpec) -> ArchetypeKey {
+    let mask: u64 = 0
+    if s.transform.is_some() { mask |= ComponentKind.TransformMm.bit() }
+    if s.bounds.is_some() { mask |= ComponentKind.BoundsMm.bit() }
+    if s.mesh.is_some() { mask |= ComponentKind.MeshRef.bit() }
+    if s.material.is_some() { mask |= ComponentKind.MaterialRef.bit() }
+    if s.rigid.is_some() { mask |= ComponentKind.RigidTag.bit() }
+    if s.trigger.is_some() { mask |= ComponentKind.TriggerVolume.bit() }
+    if s.light.is_some() { mask |= ComponentKind.LightSource.bit() }
+    if s.audio_emitter.is_some() { mask |= ComponentKind.AudioEmitter.bit() }
+    if s.custom_tag.is_some() { mask |= ComponentKind.CustomTag.bit() }
+    ArchetypeKey { mask }
+}
+
+pub fn EntitySpec.validate(s: EntitySpec) -> () fails { floki_core.FlokiError } {
+    if s.transform is .Some(t) { t.validate()? }
+    if s.bounds is .Some(b) { b.validate()? }
+    if s.mesh is .Some(m) { m.validate()? }
+    if s.rigid is .Some(r) { r.validate()? }
+    if s.trigger is .Some(tr) { tr.validate()? }
+    if s.light is .Some(l) { l.validate()? }
+    if s.audio_emitter is .Some(a) { a.validate()? }
+}
+
+@derive(Copy, Eq)
+priv struct EntitySlot {
+    priv generation: u64 = 1
+    priv table_index: u64 = 0
+    priv row: u64 = 0
+    priv live: bool = false
+}
+
+/// Deferred deterministic structural and transform commands applied sorted by `StableId`.
+@derive(Eq)
+pub enum WorldCommand {
+    Spawn { spec: EntitySpec },
+    Despawn { stable_id: floki_core.StableId },
+    Reparent { child_id: floki_core.StableId, parent_id: Option<floki_core.StableId> },
+    UpdateTransform { stable_id: floki_core.StableId, local: TransformMm },
+}
+
+/// Reusable deferred command queue flushed deterministically in `StableId` order.
+pub struct WorldCommandBuffer {
+    priv commands: Vec<WorldCommand> = []
+}
+
+pub fn WorldCommandBuffer.new() -> WorldCommandBuffer { WorldCommandBuffer {} }
+pub fn WorldCommandBuffer.len(buf: WorldCommandBuffer) -> u64 { buf.commands.len() }
+pub fn WorldCommandBuffer.is_empty(buf: WorldCommandBuffer) -> bool { buf.commands.is_empty() }
+pub fn WorldCommandBuffer.clear(mut buf: WorldCommandBuffer) -> () { buf.commands.clear() }
+
+pub fn WorldCommandBuffer.push(mut buf: WorldCommandBuffer, move cmd: WorldCommand) -> () {
+    buf.commands.push(move cmd)
+}
+
+pub fn WorldCommandBuffer.spawn(mut buf: WorldCommandBuffer, spec: EntitySpec) -> () {
+    buf.commands.push(.Spawn { spec: spec.clone() })
+}
+
+pub fn WorldCommandBuffer.despawn(mut buf: WorldCommandBuffer, stable_id: floki_core.StableId) -> () {
+    buf.commands.push(.Despawn { stable_id })
+}
+
+pub fn WorldCommandBuffer.reparent(
+    mut buf: WorldCommandBuffer, child_id: floki_core.StableId, parent_id: Option<floki_core.StableId>,
+) -> () {
+    buf.commands.push(.Reparent { child_id, parent_id })
+}
+
+pub fn WorldCommandBuffer.update_transform(
+    mut buf: WorldCommandBuffer, stable_id: floki_core.StableId, local: TransformMm,
+) -> () {
+    buf.commands.push(.UpdateTransform { stable_id, local: local.clone() })
+}
+
+/// General-purpose SoA Archetype ECS with generational IDs, `StableId` index,
+/// and non-fragmenting parent-child relationships (`RelIndex`).
+pub struct WorldEcs {
+    priv tables: Vec<ArchetypeTable> = []
+    priv archetype_to_table: Map<ArchetypeKey, u64> = Map.new()
+    priv slots: Vec<EntitySlot> = []
+    priv free_slots: Vec<u64> = []
+    priv stable_to_entity: Map<floki_core.StableId, EntityId> = Map.new()
+    priv rel: RelIndex = RelIndex.new()
+    priv live_count: u64 = 0
+}
+
+pub fn WorldEcs.new() -> WorldEcs { WorldEcs {} }
+pub fn WorldEcs.entity_count(w: WorldEcs) -> u64 { w.live_count }
+pub fn WorldEcs.archetype_count(w: WorldEcs) -> u64 { w.tables.len() }
+
+pub fn WorldEcs.non_empty_archetype_count(w: WorldEcs) -> u64 {
+    let count: u64 = 0
+    for table in w.tables {
+        if !table.is_empty() { count += 1 }
+    }
+    count
+}
+
+pub fn WorldEcs.rel_index(w: WorldEcs) -> view RelIndex { w.rel }
+
+priv fn world_live_slot(w: WorldEcs, entity: EntityId) -> Option<EntitySlot> {
+    if entity.slot >= w.slots.len() { return .None }
+    let slot = w.slots[entity.slot]
+    if !slot.live || slot.generation != entity.generation { return .None }
+    .Some(slot)
+}
+
+pub fn WorldEcs.is_alive(w: WorldEcs, entity: EntityId) -> bool {
+    world_live_slot(w, entity).is_some()
+}
+
+pub fn WorldEcs.entity_by_stable(w: WorldEcs, id: floki_core.StableId) -> Option<EntityId> {
+    w.stable_to_entity.lookup(id)
+}
+
+pub fn WorldEcs.stable_id_of(w: WorldEcs, entity: EntityId) -> Option<floki_core.StableId> {
+    let slot = world_live_slot(w, entity)?
+    .Some(w.tables[slot.table_index].stable_ids[slot.row])
+}
+
+pub fn WorldEcs.archetype_of(w: WorldEcs, entity: EntityId) -> Option<ArchetypeKey> {
+    let slot = world_live_slot(w, entity)?
+    .Some(w.tables[slot.table_index].key)
+}
+
+pub fn WorldEcs.table_view(w: WorldEcs, index: u64) -> Option<view ArchetypeTable> {
+    w.tables.get_view(index)
+}
+
+pub fn WorldEcs.table_for_key(w: WorldEcs, key: ArchetypeKey) -> Option<view ArchetypeTable> {
+    let index = w.archetype_to_table.lookup(key)?
+    w.tables.get_view(index)
+}
+
+pub fn WorldEcs.query_tables(w: WorldEcs, required: ArchetypeKey) -> Vec<u64> {
+    let matches = Vec.new<u64>()
+    for i in 0..w.tables.len() {
+        if w.tables[i].key.contains_all(required) && !w.tables[i].is_empty() {
+            matches.push(i)
+        }
+    }
+    matches
+}
+
+pub fn WorldEcs.count_matching(w: WorldEcs, required: ArchetypeKey) -> u64 {
+    let total: u64 = 0
+    for table in w.tables {
+        if table.key.contains_all(required) { total += table.len() }
+    }
+    total
+}
+
+priv fn world_ensure_table(mut w: WorldEcs, key: ArchetypeKey) -> u64 {
+    if w.archetype_to_table.lookup(key) is .Some(existing) { return existing }
+    let index = w.tables.len()
+    w.tables.push(ArchetypeTable { key })
+    w.archetype_to_table.insert(key, index)
+    index
+}
+
+priv fn table_push_row(mut table: ArchetypeTable, entity: EntityId, spec: EntitySpec) -> u64 {
+    let row = table.entities.len()
+    table.entities.push(entity)
+    table.stable_ids.push(spec.stable_id)
+    if spec.transform is .Some(t) {
+        table.local_transforms.push(t.clone())
+        table.world_transforms.push(t.clone())
+    }
+    if spec.bounds is .Some(b) { table.bounds.push(b) }
+    if spec.mesh is .Some(m) { table.meshes.push(m) }
+    if spec.material is .Some(mat) { table.materials.push(mat) }
+    if spec.rigid is .Some(r) { table.rigids.push(r) }
+    if spec.trigger is .Some(tr) { table.triggers.push(tr) }
+    if spec.light is .Some(l) { table.lights.push(l) }
+    if spec.audio_emitter is .Some(a) { table.audio_emitters.push(a) }
+    if spec.custom_tag is .Some(tag) { table.custom_tags.push(tag) }
+    row
+}
+
+priv fn table_swap_remove(mut table: ArchetypeTable, row: u64) -> Option<EntityId> {
+    let last = table.entities.len() - 1
+    let moved: Option<EntityId> = .None
+    if row != last {
+        let swapped = table.entities[last]
+        moved = .Some(swapped)
+        table.entities[row] = swapped
+        table.stable_ids[row] = table.stable_ids[last]
+        if table.key.has(.TransformMm) {
+            let local_last = table.local_transforms[last].clone()
+            let world_last = table.world_transforms[last].clone()
+            table.local_transforms[row] = move local_last
+            table.world_transforms[row] = move world_last
+        }
+        if table.key.has(.BoundsMm) { table.bounds[row] = table.bounds[last] }
+        if table.key.has(.MeshRef) { table.meshes[row] = table.meshes[last] }
+        if table.key.has(.MaterialRef) { table.materials[row] = table.materials[last] }
+        if table.key.has(.RigidTag) { table.rigids[row] = table.rigids[last] }
+        if table.key.has(.TriggerVolume) { table.triggers[row] = table.triggers[last] }
+        if table.key.has(.LightSource) { table.lights[row] = table.lights[last] }
+        if table.key.has(.AudioEmitter) { table.audio_emitters[row] = table.audio_emitters[last] }
+        if table.key.has(.CustomTag) { table.custom_tags[row] = table.custom_tags[last] }
+    }
+    table.entities.truncate(last)
+    table.stable_ids.truncate(last)
+    if table.key.has(.TransformMm) {
+        table.local_transforms.truncate(last)
+        table.world_transforms.truncate(last)
+    }
+    if table.key.has(.BoundsMm) { table.bounds.truncate(last) }
+    if table.key.has(.MeshRef) { table.meshes.truncate(last) }
+    if table.key.has(.MaterialRef) { table.materials.truncate(last) }
+    if table.key.has(.RigidTag) { table.rigids.truncate(last) }
+    if table.key.has(.TriggerVolume) { table.triggers.truncate(last) }
+    if table.key.has(.LightSource) { table.lights.truncate(last) }
+    if table.key.has(.AudioEmitter) { table.audio_emitters.truncate(last) }
+    if table.key.has(.CustomTag) { table.custom_tags.truncate(last) }
+    moved
+}
+
+/// Spawn a new entity directly into the contiguous SoA table matching `spec.archetype_key()`.
+pub fn WorldEcs.spawn(mut w: WorldEcs, spec: EntitySpec) -> EntityId fails { floki_core.FlokiError } {
+    spec.validate()?
+    if w.stable_to_entity.contains(spec.stable_id) {
+        fail .Invalid { field: "ecs.spawn.duplicate_stable_id" }
+    }
+    let key = spec.archetype_key()
+    let table_index = world_ensure_table(mut w, key)
+    let slot_idx = w.free_slots.pop() ?? w.slots.len()
+    if slot_idx == w.slots.len() { w.slots.push(EntitySlot {}) }
+    let generation = w.slots[slot_idx].generation
+    let entity = EntityId { slot: slot_idx, generation }
+    let row = table_push_row(mut w.tables[table_index], entity, spec)
+    w.slots[slot_idx] = EntitySlot { generation, table_index, row, live: true }
+    w.stable_to_entity.insert(spec.stable_id, entity)
+    w.live_count += 1
+    entity
+}
+
+/// Despawn a live entity, compact its SoA table with swap-remove, clean up
+/// `RelIndex` edges, and advance the slot generation so stale handles fail.
+pub fn WorldEcs.despawn(mut w: WorldEcs, entity: EntityId) -> () fails { floki_core.FlokiError } {
+    let .Some(slot) = world_live_slot(w, entity) else {
+        fail .Invalid { field: "ecs.despawn.stale_entity" }
+    }
+    let stable_id = w.tables[slot.table_index].stable_ids[slot.row]
+    let moved = table_swap_remove(mut w.tables[slot.table_index], slot.row)
+    if moved is .Some(swapped) {
+        w.slots[swapped.slot].row = slot.row
+    }
+    let _ = w.stable_to_entity.remove(stable_id)
+    w.rel.remove_entity(entity)
+    w.slots[entity.slot].live = false
+    if slot.generation < std.u64.MAX {
+        w.slots[entity.slot].generation += 1
+        w.free_slots.push(entity.slot)
+    }
+    w.live_count -= 1
+}
+
+pub fn WorldEcs.despawn_by_stable(mut w: WorldEcs, id: floki_core.StableId) -> () fails { floki_core.FlokiError } {
+    let .Some(entity) = w.stable_to_entity.lookup(id) else {
+        fail .Invalid { field: "ecs.despawn.missing_stable_id" }
+    }
+    w.despawn(entity)?
+}
+
+pub fn WorldEcs.local_transform(w: WorldEcs, entity: EntityId) -> Option<TransformMm> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.TransformMm) { return .None }
+    .Some(table.local_transforms[slot.row].clone())
+}
+
+pub fn WorldEcs.world_transform(w: WorldEcs, entity: EntityId) -> Option<TransformMm> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.TransformMm) { return .None }
+    .Some(table.world_transforms[slot.row].clone())
+}
+
+pub fn WorldEcs.set_local_transform(mut w: WorldEcs, entity: EntityId, local: TransformMm) -> () fails { floki_core.FlokiError } {
+    local.validate()?
+    let .Some(slot) = world_live_slot(w, entity) else {
+        fail .Invalid { field: "ecs.transform.stale_entity" }
+    }
+    if !w.tables[slot.table_index].key.has(.TransformMm) {
+        fail .Invalid { field: "ecs.transform.missing_component" }
+    }
+    w.tables[slot.table_index].local_transforms[slot.row] = local.clone()
+    if w.rel.parent_of(entity).is_none() {
+        w.tables[slot.table_index].world_transforms[slot.row] = local.clone()
+    }
+}
+
+pub fn WorldEcs.bounds(w: WorldEcs, entity: EntityId) -> Option<BoundsMm> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.BoundsMm) { return .None }
+    .Some(table.bounds[slot.row])
+}
+
+pub fn WorldEcs.mesh(w: WorldEcs, entity: EntityId) -> Option<MeshRef> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.MeshRef) { return .None }
+    .Some(table.meshes[slot.row])
+}
+
+pub fn WorldEcs.material(w: WorldEcs, entity: EntityId) -> Option<MaterialRef> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.MaterialRef) { return .None }
+    .Some(table.materials[slot.row])
+}
+
+pub fn WorldEcs.rigid(w: WorldEcs, entity: EntityId) -> Option<RigidTag> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.RigidTag) { return .None }
+    .Some(table.rigids[slot.row])
+}
+
+pub fn WorldEcs.trigger(w: WorldEcs, entity: EntityId) -> Option<TriggerVolume> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.TriggerVolume) { return .None }
+    .Some(table.triggers[slot.row])
+}
+
+pub fn WorldEcs.light(w: WorldEcs, entity: EntityId) -> Option<WorldLight> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.LightSource) { return .None }
+    .Some(table.lights[slot.row])
+}
+
+pub fn WorldEcs.audio_emitter(w: WorldEcs, entity: EntityId) -> Option<AudioEmitter> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.AudioEmitter) { return .None }
+    .Some(table.audio_emitters[slot.row])
+}
+
+pub fn WorldEcs.custom_tag(w: WorldEcs, entity: EntityId) -> Option<CustomTag> {
+    let slot = world_live_slot(w, entity)?
+    let table: view ArchetypeTable = w.tables[slot.table_index]
+    if !table.key.has(.CustomTag) { return .None }
+    .Some(table.custom_tags[slot.row])
+}
+
+/// Non-fragmenting parent attachment: neither `child` nor `parent` moves out
+/// of its contiguous SoA archetype table.
+pub fn WorldEcs.set_parent(mut w: WorldEcs, child: EntityId, parent: EntityId) -> () fails { floki_core.FlokiError } {
+    if !w.is_alive(child) || !w.is_alive(parent) {
+        fail .Invalid { field: "ecs.rel.stale_entity" }
+    }
+    w.rel.set_parent(child, parent)?
+}
+
+pub fn WorldEcs.clear_parent(mut w: WorldEcs, child: EntityId) -> bool fails { floki_core.FlokiError } {
+    if !w.is_alive(child) {
+        fail .Invalid { field: "ecs.rel.stale_entity" }
+    }
+    w.rel.clear_parent(child)
+}
+
+pub fn WorldEcs.parent_of(w: WorldEcs, child: EntityId) -> Option<EntityId> {
+    if !w.is_alive(child) { return .None }
+    w.rel.parent_of(child)
+}
+
+pub fn WorldEcs.children_of(w: WorldEcs, parent: EntityId) -> Vec<EntityId> {
+    if !w.is_alive(parent) { return [] }
+    w.rel.children_of(parent)
+}
+
+priv struct PropEntry {
+    priv entity: EntityId
+    priv parent_world: TransformMm
+}
+
+/// Propagate hierarchical `world_transforms` across all entities having `TransformMm`
+/// without moving any entity out of its SoA archetype table. Returns the number
+/// of world transforms updated.
+pub fn WorldEcs.propagate_transforms(mut w: WorldEcs) -> u64 fails { floki_core.FlokiError } {
+    let updated: u64 = 0
+    let work = Vec.new<PropEntry>()
+
+    // Pass 1: Update root entities with TransformMm in-place inside their SoA columns.
+    for t_idx in 0..w.tables.len() {
+        if !w.tables[t_idx].key.has(.TransformMm) { continue }
+        let row_count = w.tables[t_idx].entities.len()
+        for row in 0..row_count {
+            let entity = w.tables[t_idx].entities[row]
+            if w.rel.parent_of(entity).is_some() { continue }
+            let local = w.tables[t_idx].local_transforms[row].clone()
+            w.tables[t_idx].world_transforms[row] = local.clone()
+            updated += 1
+            if w.rel.has_children(entity) {
+                work.push(PropEntry { entity, parent_world: move local })
+            }
+        }
+    }
+
+    // Also seed non-spatial root groups that have spatial descendants.
+    for root in w.rel.root_parents() {
+        let .Some(slot) = world_live_slot(w, root) else { continue }
+        if !w.tables[slot.table_index].key.has(.TransformMm) {
+            work.push(PropEntry { entity: root, parent_world: TransformMm.identity() })
+        }
+    }
+
+    // Pass 2: Breadth-first top-down propagation over RelIndex children.
+    let head: u64 = 0
+    while head < work.len() {
+        let entity = work[head].entity
+        let parent_world = work[head].parent_world.clone()
+        head += 1
+        let children = w.rel.children_of(entity)
+        for child in children {
+            let .Some(slot) = world_live_slot(w, child) else { continue }
+            let child_world = if w.tables[slot.table_index].key.has(.TransformMm) {
+                let composed = parent_world.compose(w.tables[slot.table_index].local_transforms[slot.row])?
+                w.tables[slot.table_index].world_transforms[slot.row] = composed.clone()
+                updated += 1
+                composed
+            } else {
+                parent_world.clone()
+            }
+            if w.rel.has_children(child) {
+                work.push(PropEntry { entity: child, parent_world: move child_world })
+            }
+        }
+    }
+
+    updated
+}
+
+@derive(Copy, Eq)
+priv struct IndexedCommand {
+    priv phase: u8
+    priv primary: floki_core.StableId
+    priv secondary: floki_core.StableId
+    priv index: u64
+}
+
+priv fn command_key(cmd: WorldCommand, index: u64) -> IndexedCommand {
+    let zero = floki_core.StableId { hi: 0, lo: 0 }
+    match cmd {
+        .Despawn { stable_id } => IndexedCommand { phase: 0, primary: stable_id, secondary: zero, index },
+        .Spawn { spec } => IndexedCommand { phase: 1, primary: spec.stable_id, secondary: zero, index },
+        .Reparent { child_id, parent_id } => {
+            IndexedCommand { phase: 2, primary: child_id, secondary: parent_id ?? zero, index }
+        },
+        .UpdateTransform { stable_id, .. } => IndexedCommand { phase: 3, primary: stable_id, secondary: zero, index },
+    }
+}
+
+priv fn cmp_indexed_command(a: IndexedCommand, b: IndexedCommand) -> Ordering {
+    if a.phase != b.phase { return a.phase.cmp(b.phase) }
+    let c1 = a.primary.cmp(b.primary)
+    if c1 != .Equal { return c1 }
+    let c2 = a.secondary.cmp(b.secondary)
+    if c2 != .Equal { return c2 }
+    a.index.cmp(b.index)
+}
+
+/// Validate and apply a batch of deferred commands atomically in deterministic
+/// `StableId` order (`Despawn`, `Spawn`, `Reparent`, `UpdateTransform`).
+/// A validation failure leaves `WorldEcs` completely unchanged.
+pub fn WorldEcs.apply_commands(mut w: WorldEcs, commands: [WorldCommand]) -> u64 fails { floki_core.FlokiError } {
+    if commands.is_empty() { return 0 }
+    let ordered = Vec.with_capacity<IndexedCommand>(commands.len())
+    for i in 0..commands.len() {
+        ordered.push(command_key(commands[i], i))
+    }
+    ordered.sort_by { a, b => cmp_indexed_command(a, b) }
+
+    // Reject duplicate commands targeting the same StableId in the same phase.
+    for i in 1..ordered.len() {
+        if ordered[i - 1].phase == ordered[i].phase && ordered[i - 1].primary == ordered[i].primary {
+            fail .Invalid { field: "ecs.cmd.duplicate_target" }
+        }
+    }
+
+    // Build post-despawn / post-spawn virtual existence & transform-capability sets
+    // so every error is caught before mutating `WorldEcs`.
+    let despawned = Set.new<floki_core.StableId>()
+    let spawned = Set.new<floki_core.StableId>()
+    let spawned_has_transform = Set.new<floki_core.StableId>()
+    let planned_parents = Map.new<floki_core.StableId, Option<floki_core.StableId>>()
+
+    for item in ordered {
+        match commands[item.index] {
+            .Despawn { stable_id } => {
+                if !w.stable_to_entity.contains(stable_id) {
+                    fail .Invalid { field: "ecs.cmd.despawn_missing" }
+                }
+                let _ = despawned.insert(stable_id)
+            },
+            .Spawn { spec } => {
+                spec.validate()?
+                if w.stable_to_entity.contains(spec.stable_id) && !despawned.contains(spec.stable_id) {
+                    fail .Invalid { field: "ecs.cmd.spawn_duplicate" }
+                }
+                let _ = spawned.insert(spec.stable_id)
+                if spec.transform.is_some() {
+                    let _ = spawned_has_transform.insert(spec.stable_id)
+                }
+            },
+            .Reparent { child_id, parent_id } => {
+                let child_live = spawned.contains(child_id) ||
+                    (w.stable_to_entity.contains(child_id) && !despawned.contains(child_id))
+                if !child_live { fail .Invalid { field: "ecs.cmd.reparent_missing_child" } }
+                if parent_id is .Some(pid) {
+                    if pid == child_id { fail .Invalid { field: "ecs.cmd.reparent_self" } }
+                    let parent_live = spawned.contains(pid) ||
+                        (w.stable_to_entity.contains(pid) && !despawned.contains(pid))
+                    if !parent_live { fail .Invalid { field: "ecs.cmd.reparent_missing_parent" } }
+                }
+                planned_parents.insert(child_id, parent_id)
+            },
+            .UpdateTransform { stable_id, local } => {
+                local.validate()?
+                let has_t = if spawned.contains(stable_id) {
+                    spawned_has_transform.contains(stable_id)
+                } else if !despawned.contains(stable_id) {
+                    if w.stable_to_entity.lookup(stable_id) is .Some(ent) {
+                        w.local_transform(ent).is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if !has_t { fail .Invalid { field: "ecs.cmd.transform_missing" } }
+            },
+        }
+    }
+
+    // Check planned reparent graph for cycles before applying any mutation.
+    let cycle_limit = w.live_count + spawned.len() + 2
+    for child_id in planned_parents.keys_view() {
+        let current = planned_parents.lookup(child_id) ?? .None
+        for _step in 0..cycle_limit {
+            let .Some(anc) = current else { break }
+            if anc == child_id { fail .Invalid { field: "ecs.cmd.reparent_cycle" } }
+            if planned_parents.lookup(anc) is .Some(next_parent) {
+                current = next_parent
+            } else if spawned.contains(anc) || despawned.contains(anc) {
+                current = .None
+            } else if w.stable_to_entity.lookup(anc) is .Some(anc_ent) {
+                if w.rel.parent_of(anc_ent) is .Some(p_ent) {
+                    let p_stable = w.stable_id_of(p_ent)
+                    if p_stable is .Some(ps) && !despawned.contains(ps) {
+                        current = .Some(ps)
+                    } else {
+                        current = .None
+                    }
+                } else {
+                    current = .None
+                }
+            } else {
+                current = .None
+            }
+        }
+    }
+
+    // Commit in exact deterministic StableId phase order.
+    let applied: u64 = 0
+    for item in ordered {
+        match commands[item.index] {
+            .Despawn { stable_id } => {
+                w.despawn_by_stable(stable_id)?
+                applied += 1
+            },
+            .Spawn { spec } => {
+                let _ = w.spawn(spec)?
+                applied += 1
+            },
+            .Reparent { child_id, parent_id } => {
+                let .Some(child_ent) = w.entity_by_stable(child_id) else {
+                    fail .Invalid { field: "ecs.cmd.reparent_missing_child" }
+                }
+                match parent_id {
+                    .Some(pid) => {
+                        let .Some(parent_ent) = w.entity_by_stable(pid) else {
+                            fail .Invalid { field: "ecs.cmd.reparent_missing_parent" }
+                        }
+                        w.set_parent(child_ent, parent_ent)?
+                    },
+                    .None => {
+                        let _ = w.clear_parent(child_ent)?
+                    },
+                }
+                applied += 1
+            },
+            .UpdateTransform { stable_id, local } => {
+                let .Some(ent) = w.entity_by_stable(stable_id) else {
+                    fail .Invalid { field: "ecs.cmd.transform_missing" }
+                }
+                w.set_local_transform(ent, local)?
+                applied += 1
+            },
+        }
+    }
+    applied
+}
+
+pub fn WorldCommandBuffer.flush(mut buf: WorldCommandBuffer, mut world: WorldEcs) -> u64 fails { floki_core.FlokiError } {
+    let count = world.apply_commands(buf.commands.view_of())?
+    buf.commands.clear()
+    count
+}
