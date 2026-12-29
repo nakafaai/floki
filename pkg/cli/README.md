@@ -26,7 +26,7 @@ blood --frozen --read-only-store build floki_cli.tide_audio.main -o tide-audio
 ./tide-audio TAKES NEW_RUN
 ```
 
-The [replay](tide_sound_replay.blood) compares state and tape against an independent single-batch simulation. It writes 8,640,000 stereo pairs to `mix.f32` and a 24-bit `mix.wav`. The float file is headerless little-endian L/R at 48 kHz. The final `receipt.json` includes both SHA-256 values, cue counts and a BS.1770-4 meter report for the float mix. Check the rounded WAV independently.
+The [replay](tide_sound_replay.blood) compares state and tape against an independent single-batch simulation. It checks every float bit and cue count across two input schedules before fading the last 10 ms. It writes 8,640,000 stereo pairs to `mix.f32` and a 24-bit `mix.wav`. The float file is headerless little-endian L/R at 48 kHz. The final `receipt.json` includes both SHA-256 values, cue counts and a BS.1770-4 meter report for the float mix. Check the rounded WAV independently.
 
 ## Prepare and check a Studio rehearsal
 
