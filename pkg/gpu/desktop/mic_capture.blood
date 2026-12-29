@@ -1,0 +1,267 @@
+/// Pure Blood microphone amplitude stealth capture service and offline fixture
+/// contract computing deterministic RMS dBFS, peak amplitude, noise-floor
+/// calibration, and stealth alert thresholds with zero real mic hardware needed in CI.
+namespace floki_gpu
+
+/// Audio capture backend selector across desktop operating systems and offline CI.
+@derive(Copy, Eq, std.Json)
+pub enum MicBackend {
+    WasapiLoopbackOrCapture,
+    CoreAudio,
+    PulsePipeWire,
+    OfflineFixture,
+}
+
+pub fn MicBackend.default_for_target() -> MicBackend {
+    match std.os.target() {
+        .Windows => .WasapiLoopbackOrCapture,
+        .MacOs => .CoreAudio,
+        .Linux => .PulsePipeWire,
+        _ => .OfflineFixture,
+    }
+}
+
+/// Ordered stealth noise alert tiers relative to the calibrated room floor.
+@derive(Copy, Eq, Ord, std.Json)
+pub enum MicAlertLevel {
+    Silent,
+    Whisper,
+    Audible,
+    Loud,
+}
+
+/// Configuration for `MicCapture` metering, floor calibration, and stealth alerts.
+@derive(Copy, Eq, std.Json)
+pub struct MicConfig {
+    pub backend: MicBackend = .OfflineFixture
+    pub sample_rate_hz: u32 = 48000
+    pub channels: u16 = 1
+    pub whisper_above_floor_db: f64 = 6.0
+    pub audible_above_floor_db: f64 = 16.0
+    pub loud_above_floor_db: f64 = 28.0
+    pub floor_dbfs_min: f64 = -96.0
+    pub calibration_frames: u32 = 4
+    pub muted: bool = false
+}
+
+pub fn MicConfig.validate(config: MicConfig) -> () fails { floki_core.FlokiError } {
+    if config.sample_rate_hz < 8000 || config.sample_rate_hz > 192000 {
+        fail .Invalid { field: "mic.sample_rate_hz" }
+    }
+    if config.channels < 1 || config.channels > 2 {
+        fail .Invalid { field: "mic.channels" }
+    }
+    if !std.f64.is_finite(config.whisper_above_floor_db) ||
+        !std.f64.is_finite(config.audible_above_floor_db) ||
+        !std.f64.is_finite(config.loud_above_floor_db) ||
+        !std.f64.is_finite(config.floor_dbfs_min) {
+        fail .Invalid { field: "mic.nonfinite" }
+    }
+    if config.whisper_above_floor_db <= 0.0 ||
+        config.audible_above_floor_db <= config.whisper_above_floor_db ||
+        config.loud_above_floor_db <= config.audible_above_floor_db {
+        fail .Invalid { field: "mic.threshold_order" }
+    }
+    if config.floor_dbfs_min > -24.0 || config.floor_dbfs_min < -144.0 {
+        fail .Invalid { field: "mic.floor_dbfs_min" }
+    }
+    if config.calibration_frames == 0 || config.calibration_frames > 1024 {
+        fail .Invalid { field: "mic.calibration_frames" }
+    }
+}
+
+/// Deterministic amplitude and stealth threshold reading for one PCM buffer.
+@derive(Copy, Eq, std.Json)
+pub struct MicMeterReading {
+    pub rms_linear: f64 = 0.0
+    pub peak_linear: f64 = 0.0
+    pub rms_dbfs: f64 = -96.0
+    pub peak_dbfs: f64 = -96.0
+    pub noise_floor_dbfs: f64 = -60.0
+    pub above_floor_db: f64 = 0.0
+    pub alert: MicAlertLevel = .Silent
+    pub samples_processed: u64 = 0
+    pub muted: bool = false
+}
+
+/// Convert a linear amplitude in `[0.0, 1.0]` to dBFS clamped to `[floor_dbfs, 0.0]`.
+pub fn linear_to_dbfs(linear: f64, floor_dbfs: f64) -> f64 {
+    if !std.f64.is_finite(linear) || linear <= 0.0 { return floor_dbfs }
+    let db = 20.0 * std.f64.log10(linear)
+    if !std.f64.is_finite(db) { return floor_dbfs }
+    std.f64.clamp(db, floor_dbfs, 0.0)
+}
+
+priv fn validate_pcm_samples(pcm: [f32]) -> () fails { floki_core.FlokiError } {
+    if pcm.is_empty() { fail .Invalid { field: "mic.empty_pcm" } }
+    for sample in pcm {
+        if !std.f32.is_finite(sample) || std.f32.abs(sample) > 1.0 {
+            fail .Invalid { field: "mic.pcm_sample" }
+        }
+    }
+}
+
+priv fn measure_pcm_linear(pcm: [f32]) -> (f64, f64) fails { floki_core.FlokiError } {
+    validate_pcm_samples(pcm)?
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    for sample in pcm {
+        let s = sample.to_f64()
+        let abs_s = std.f64.abs(s)
+        sum_sq += s * s
+        if abs_s > peak { peak = abs_s }
+    }
+    let rms = std.f64.sqrt(sum_sq / pcm.len().to_f64())
+    (rms, peak)
+}
+
+/// Pure Blood microphone stealth capture and meter contract.
+/// Operates identically across live PCM callbacks and deterministic offline fixtures.
+pub struct MicCapture {
+    priv config: MicConfig
+    priv noise_floor_dbfs: f64 = -60.0
+    priv calibration_sum_dbfs: f64 = 0.0
+    priv calibration_count: u32 = 0
+    priv calibrated: bool = false
+    priv muted: bool = false
+    priv total_samples: u64 = 0
+    priv last_reading: MicMeterReading
+    priv fixture_chunks: Vec<Vec<f32>> = []
+    priv fixture_cursor: u64 = 0
+}
+
+pub fn MicCapture.new(config: MicConfig) -> MicCapture fails { floki_core.FlokiError } {
+    config.validate()?
+    let initial_floor = std.f64.max(config.floor_dbfs_min, -60.0)
+    MicCapture {
+        config,
+        noise_floor_dbfs: initial_floor,
+        muted: config.muted,
+        last_reading: MicMeterReading {
+            rms_dbfs: config.floor_dbfs_min,
+            peak_dbfs: config.floor_dbfs_min,
+            noise_floor_dbfs: initial_floor,
+            muted: config.muted,
+        },
+    }
+}
+
+/// Construct a deterministic `OfflineFixture` capture stream for headless and CI tests.
+pub fn MicCapture.offline_fixture(
+    config: MicConfig, move chunks: Vec<Vec<f32>>,
+) -> MicCapture fails { floki_core.FlokiError } {
+    let cfg = config
+    cfg.backend = .OfflineFixture
+    cfg.validate()?
+    for chunk in chunks {
+        validate_pcm_samples(chunk.view_of())?
+    }
+    let cap = MicCapture.new(cfg)?
+    cap.fixture_chunks = move chunks
+    cap
+}
+
+pub fn MicCapture.backend(mic: MicCapture) -> MicBackend { mic.config.backend }
+pub fn MicCapture.config(mic: MicCapture) -> MicConfig { mic.config }
+pub fn MicCapture.noise_floor_dbfs(mic: MicCapture) -> f64 { mic.noise_floor_dbfs }
+pub fn MicCapture.is_calibrated(mic: MicCapture) -> bool { mic.calibrated }
+pub fn MicCapture.is_muted(mic: MicCapture) -> bool { mic.muted }
+pub fn MicCapture.total_samples(mic: MicCapture) -> u64 { mic.total_samples }
+pub fn MicCapture.last_reading(mic: MicCapture) -> MicMeterReading { mic.last_reading }
+
+pub fn MicCapture.set_muted(mut mic: MicCapture, muted: bool) -> () {
+    mic.muted = muted
+    mic.last_reading.muted = muted
+    if muted {
+        mic.last_reading.alert = .Silent
+        mic.last_reading.rms_linear = 0.0
+        mic.last_reading.peak_linear = 0.0
+        mic.last_reading.rms_dbfs = mic.config.floor_dbfs_min
+        mic.last_reading.peak_dbfs = mic.config.floor_dbfs_min
+        mic.last_reading.above_floor_db = 0.0
+    }
+}
+
+pub fn MicCapture.toggle_mute(mut mic: MicCapture) -> bool {
+    let next = !mic.muted
+    mic.set_muted(next)
+    next
+}
+
+pub fn MicCapture.set_noise_floor_dbfs(mut mic: MicCapture, floor_dbfs: f64) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(floor_dbfs) || floor_dbfs < mic.config.floor_dbfs_min || floor_dbfs > 0.0 {
+        fail .Invalid { field: "mic.noise_floor_dbfs" }
+    }
+    mic.noise_floor_dbfs = floor_dbfs
+    mic.calibrated = true
+}
+
+/// Feed one ambient-room PCM chunk to calibrate `noise_floor_dbfs`.
+pub fn MicCapture.calibrate_frame(mut mic: MicCapture, pcm: [f32]) -> f64 fails { floki_core.FlokiError } {
+    let (rms, _peak) = measure_pcm_linear(pcm)?
+    let dbfs = linear_to_dbfs(rms, mic.config.floor_dbfs_min)
+    mic.calibration_sum_dbfs += dbfs
+    mic.calibration_count += 1
+    mic.noise_floor_dbfs = mic.calibration_sum_dbfs / mic.calibration_count.to_f64()
+    if mic.calibration_count >= mic.config.calibration_frames {
+        mic.calibrated = true
+    }
+    mic.noise_floor_dbfs
+}
+
+/// Classify a dBFS reading against `noise_floor_dbfs` and configured alert bands.
+pub fn MicCapture.classify_dbfs(mic: MicCapture, rms_dbfs: f64) -> MicAlertLevel {
+    if mic.muted { return .Silent }
+    let delta = rms_dbfs - mic.noise_floor_dbfs
+    if delta >= mic.config.loud_above_floor_db { return .Loud }
+    if delta >= mic.config.audible_above_floor_db { return .Audible }
+    if delta >= mic.config.whisper_above_floor_db { return .Whisper }
+    .Silent
+}
+
+/// Analyze one normalized float PCM frame (`[-1.0, 1.0]`) and update stealth alert state.
+pub fn MicCapture.analyze_pcm(mut mic: MicCapture, pcm: [f32]) -> MicMeterReading fails { floki_core.FlokiError } {
+    let (rms, peak) = measure_pcm_linear(pcm)?
+    mic.total_samples += pcm.len()
+    if mic.muted {
+        let reading = MicMeterReading {
+            rms_linear: 0.0,
+            peak_linear: 0.0,
+            rms_dbfs: mic.config.floor_dbfs_min,
+            peak_dbfs: mic.config.floor_dbfs_min,
+            noise_floor_dbfs: mic.noise_floor_dbfs,
+            above_floor_db: 0.0,
+            alert: .Silent,
+            samples_processed: pcm.len(),
+            muted: true,
+        }
+        mic.last_reading = reading
+        return reading
+    }
+    let rms_dbfs = linear_to_dbfs(rms, mic.config.floor_dbfs_min)
+    let peak_dbfs = linear_to_dbfs(peak, mic.config.floor_dbfs_min)
+    let above_floor_db = std.f64.max(0.0, rms_dbfs - mic.noise_floor_dbfs)
+    let alert = mic.classify_dbfs(rms_dbfs)
+    let reading = MicMeterReading {
+        rms_linear: rms,
+        peak_linear: peak,
+        rms_dbfs,
+        peak_dbfs,
+        noise_floor_dbfs: mic.noise_floor_dbfs,
+        above_floor_db,
+        alert,
+        samples_processed: pcm.len(),
+        muted: false,
+    }
+    mic.last_reading = reading
+    reading
+}
+
+/// Consume the next chunk from an `OfflineFixture` capture stream.
+pub fn MicCapture.poll_fixture(mut mic: MicCapture) -> Option<MicMeterReading> fails { floki_core.FlokiError } {
+    if mic.fixture_cursor >= mic.fixture_chunks.len() { return .None }
+    let idx = mic.fixture_cursor
+    mic.fixture_cursor += 1
+    let chunk = mic.fixture_chunks[idx].clone()
+    .Some(mic.analyze_pcm(chunk.view_of())?)
+}

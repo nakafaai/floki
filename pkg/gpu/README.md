@@ -12,6 +12,14 @@ The [queue](desktop/audio_queue.blood) holds at most 9,600 stereo pairs. Each pu
 
 Run `blood --frozen test pkg/gpu/desktop/audio_tests.blood` for [CPU checks](desktop/audio_tests.blood) of opt-in, format, status codes, padding, ring wrap and packet ownership. These checks use private memory. A live endpoint needs separate verification.
 
+## Raw FPS pointer capture, mic stealth, and cross-OS window host
+
+- **Raw FPS input (`desktop/raw_input.blood`, `desktop/input.blood`, `desktop/calls.blood`):** `PointerMode.RightDrag` preserves Tide Tower right-drag look behavior untouched. `PointerMode.FpsRawLock` adds Pure Blood Win64 `WM_INPUT` (`0x00FF`) `RAWINPUT` / `RAWMOUSE` ABI parsing, optional `DesktopCalls` cursor clip/hide/registration slots (`ClipCursor`, `ShowCursor`, `RegisterRawInputDevices`, `GetRawInputData`, `ClientToScreen`), fractional sensitivity scaling, `DesktopEvent.RawLook`, and Escape/focus-loss auto-release safety.
+- **Microphone stealth capture (`desktop/mic_capture.blood`):** `MicCapture` supports `MicBackend` (`WasapiLoopbackOrCapture`, `CoreAudio`, `PulsePipeWire`, `OfflineFixture`), computing deterministic RMS and peak dBFS, ambient noise-floor calibration, mute silencing, and stealth `MicAlertLevel` alerts (`Silent`, `Whisper`, `Audible`, `Loud`) verified with offline PCM fixtures and zero microphone hardware in CI.
+- **Cross-OS window host contract (`desktop/platform_host.blood`):** `PlatformHostState` models `Win32Dxgi`, `MacOsMetal`, and `LinuxWaylandX11` (Steam Deck native) capabilities, DPI scale to physical swapchain extent calculation, resize generation tracking, and focus/pointer-lock lifecycle transitions.
+
+Run `blood --frozen test pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood --engine native` to verify raw mouse ABI layouts, lock safety valves, offline mic stealth classification, and cross-OS host transitions.
+
 ## Present a desktop frame
 
 For private image inspection, [the offscreen player](../desktop/README.md#inspect-the-renderer-without-a-window) uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
