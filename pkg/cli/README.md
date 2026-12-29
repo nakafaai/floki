@@ -215,6 +215,8 @@ After [building and auditing the film shader](../../docs/rainlight.md), run the 
 floki sun-check . --enable-hardware 0
 ```
 
+With a dark sky and the light sources off, an emissive ceiling illuminates a grey receiver. Its red, green and blue values must be 0.5, 0.25 and 0.125. A black sheet must remove that response. The `mesh_radiance` field reports the largest error across both controls.
+
 The [check](solar_check.blood) compares all 64 linear pixels in each control. Light travels through ten centimetres of tinted liquid at normal incidence. The expected red, green and blue ratios are 0.24, 0.48 and 0.96. A focused footprint triples the ratios. An opaque blocker above the water must still cast a shadow. Changing solar gain must leave illumination from the local source unchanged.
 
 The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
@@ -228,12 +230,14 @@ A receipt reports both display and simulation seconds. Patina slows its action a
 Choose `spindrift`, `cinder` or `patina`. The [shot guide](../../docs/film-studies.md) covers the camera, finish catalog, recording manifests and event times. Run the plan first to list the expected inputs. Rendering requires an explicit DXR device. Planning and sound work offline.
 
 ```text
-floki study NAME plan
+floki study NAME plan [WIDTH SAMPLES]
 floki study NAME sound RECORDINGS NEW_DIRECTORY
 floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX [--catalog FILE]
 floki study patina catalog
 floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
 ```
+
+Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
 
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 

@@ -14,11 +14,14 @@ Use a five-second shot to check a change to the film camera. Each scene takes a 
 floki study spindrift plan
 floki study cinder plan
 floki study patina plan
+floki study patina plan 1280 64
 ```
 
-The [plan](../pkg/cli/study.blood) lists the take names, stereo pair counts and SHA-256 digests. A plan uses no graphics device or audio files. All frame and sample indices start at zero. At 30 Hz, each frame covers 1,600 stereo pairs at 48 kHz. A 180 degree shutter opens a quarter of a frame into that interval and closes three quarters of the way through it.
+The [plan](../pkg/cli/study.blood) without dimensions lists the take names, stereo pair counts and SHA-256 digests. A plan uses no graphics device or audio files. All frame and sample indices start at zero. At 30 Hz, each frame covers 1,600 stereo pairs at 48 kHz. A 180 degree shutter opens a quarter of a frame into that interval and closes three quarters of the way through it.
 
 Patina slows the physical action around the glass strike. Its camera continues moving at display speed. The principal event coincides on both clocks. Align the recorded sound to the display frame.
+
+With a width and sample count, the [schedule](../pkg/cli/study_schedule.blood) gives one time count per frame, the total number of submissions and the number of primary camera paths. Use it to divide a shot between devices. The counts describe work and do not predict wall time.
 
 ## Read the light
 
@@ -31,7 +34,7 @@ floki study cinder render optics fire-0066 66 960 16 --enable-hardware 0
 floki study patina render optics brass-0075 75 960 16 --enable-hardware 0
 ```
 
-Supply a new output directory, a frame from 0 to 149, the width and a power of two from 1 to 128 samples per pixel. The widths are 480, 960, 1280 and 1920 at 16:9. Use 1 to 4 samples to inspect framing. Budgets of 8 or 16 divide the shutter into two equal intervals. At 32 and above the camera uses four. Every interval has a distinct range of sample indices. All frames share the same sampling seed.
+Supply a new output directory, a frame from 0 to 149, the width and a power of two from 1 to 128 samples per pixel. The widths are 480, 960, 1280 and 1920 at 16:9. Use 1 to 4 samples to inspect framing. The camera starts with one time for 1 to 4 samples, two times for 8 or 16, and four at 32 or above. Patina doubles this count while the projected droplet would move more than two pixels per interval, up to one time per sample. Each time evaluates the geometry at the midpoint of its own interval. Every interval has a distinct range of sample indices. All frames share the same sampling seed.
 
 Read `frame.png` alongside `receipt.json`. Check the study name, camera settings, shader identity, device, timing, sample ranges, geometry counts and pixel digest. Each stratum contributes to the raw colour and moments before a single resolve. The application clock includes scene generation, GPU readback and print processing. The write interval records PNG output. Use the [paired protocol](benchmark.md) for a performance comparison.
 

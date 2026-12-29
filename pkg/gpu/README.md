@@ -74,6 +74,12 @@ Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_sola
 
 The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
 
+## Light from a hot surface
+
+A triangle with `.Light` supplies linear radiance on both sides. The [film shader](film_program.blood) traces one cosine-weighted ray from each diffuse receiver. If the nearest hit emits light, its interpolated, textured radiance replaces the sky estimate for that direction. Homogeneous haze attenuates the path. On a rough conductor only the worn fraction uses this estimate. A dark surface between the receiver and the emitter prevents the contribution.
+
+This path samples visible emitters directly. It does not follow a second diffuse bounce or refract through a window. The separate camera and reflection paths still integrate the volume and traverse liquid interfaces.
+
 ## Atmospheric and liquid transport
 
 Use `sun_radius` for the tangent of the light's apparent half-angle. Zero selects parallel rays. `haze` is the homogeneous extinction in inverse metres along finite paths. The voxel volume integrates separately. A [curl field](film_vorticity.blood) displaces lookup points for combustion and tapers at the lattice bounds. This adds unresolved optical motion without changing the solved parcel history.
