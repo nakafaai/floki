@@ -6,6 +6,10 @@ Use absolute frame indices per channel. Half-open spans count stereo frames once
 
 Follow the [credits and cut list](../../docs/tide-recordings.md) to prepare eleven verified stereo takes. Use [tide_recordings](../cli/tide_sound.blood) from a filesystem host or supply a bounded reader to [TideBank.load](tide_bank.blood). The reader gets the file name and expected pair count. The bank admits only the pinned cuts.
 
+Create a [TideMixer](tide_mix.blood) from the current game. Render 800 stereo pairs at each successive 60 Hz wall boundary. The [listener](tide_scene.blood) faces game +Z at zero yaw. A grounded stride selects a separate boot contact by surface and foot. The [event mixer](tide_cues.blood) preserves the previous rotor position for pickup and waits for each lintel fragment to reach the ground. Point contacts use a one-metre pressure floor and a rounded travel time at 343 m/s.
+
+The [continuous layers](tide_beds.blood) crossfade the recorded head and tail without changing pitch. The ear approaches the channel and the moving machinery follows its current hull. These layers interpolate stereo gains over one block. The contact voices retain the direction and travel delay at emission. Recreate the mixer after a seek or reload. The [CPU replay](../cli/README.md#replay-tide-tower-offline) measures the full programme.
+
 ## Mix recordings against a picture edit
 
 Use [mix_recording](recordings.blood) to add a cut to a stereo bus. In `RecordedCut`, `at` is the destination pair, `from_sample` is the source pair, and `frames` is the number of pairs. `level` is a linear multiplier before stereo balance. Pan from -1 on the left through 0 at the centre to 1 on the right. Optional attack and release lengths use the [cue window](automation.blood) and count pairs. The cut must fit completely on both sides. A bad input sample rejects the entire cut before the bus changes. Keep floating headroom until the assembled mix is mastered.

@@ -18,6 +18,16 @@ The desktop executable also accepts [an explicit hardware inspection](../desktop
 
 To load the [Tide Tower recording pack](../../docs/tide-recordings.md) from a Blood host, call [floki_cli.tide_recordings](tide_sound.blood) with the prepared directory. Each read is limited to the expected stereo pair count times eight bytes. The loader rejects missing, oversized or changed files. Loading the pack opens no sound device and leaves the game installation untouched.
 
+Build the [audio-only entry](tide_sound_entry.blood) separately. Pass the prepared directory and a fresh output directory with an existing parent. This entry runs the 180-second reference route without a window or playback device.
+
+```text
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.tide_audio.main -o tide-audio
+./tide-audio TAKES NEW_RUN
+```
+
+The [replay](tide_sound_replay.blood) compares state and tape against an independent single-batch simulation. It writes 8,640,000 stereo pairs to `mix.f32` and a 24-bit `mix.wav`. The float file is headerless little-endian L/R at 48 kHz. The final `receipt.json` includes both SHA-256 values, cue counts and a BS.1770-4 meter report for the float mix. Check the rounded WAV independently.
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
