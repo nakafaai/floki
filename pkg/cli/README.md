@@ -251,6 +251,8 @@ The [capture loop](film_capture.blood) uses one DXR pipeline for all the exposur
 
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
+The [frame verifier](study_verify.blood) checks the camera and four display programs against the supplied optics directory. It requires a complete, opaque RGBA8 image and a nonzero adapter identity. It derives the stereo interval from the display clock, including when Patina slows its simulation.
+
 ## Expose Rainlight on Windows
 
 Use [the Rainlight guide](../../docs/rainlight.md) to prepare the reviewed DXIL program, select a frame and check the stereo timeline. Both outputs require a new directory. `sound` reads the [fifteen pinned recordings](../../docs/rainlight-credits.md) on the CPU and writes three stems, a stereo master and a receipt. `render` requires an explicit hardware request.
