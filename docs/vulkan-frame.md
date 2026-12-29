@@ -78,12 +78,25 @@ The single `main` entry has 8 by 8 by 1 lanes. Its 80-byte push block contains t
 
 Phase zero [traces](../pkg/gpu/vk_frame_traversal.blood) the primary ray, retains up to sixteen ordered translucent candidates and evaluates [ambient and direct visibility](../pkg/gpu/vk_frame_lighting.blood). The [shading pass](../pkg/gpu/vk_frame_shade.blood) records one layer per pixel. An atomic unsigned maximum selects overlapping strokes. A compute dependency precedes the [second phase](../pkg/gpu/vk_frame_resolve.blood), which reads adjacent layers and resolves the image. An offline build cannot establish rendered pixel agreement.
 
-## Check the inputs on the CPU
+## Execute a batch
+
+[render_frames](../pkg/gpu/vk_frame.blood) accepts explicit `QueryOptions`, a slice of prepared frames, and the three audited byte slices in source, reflection, module order. Hardware defaults to disabled. The caller must supply a Windows x64 process, set `allow_hardware` and give an adapter ordinal. The [device gate](../pkg/gpu/vk_query_device.blood) requires Vulkan 1.4, push descriptors, buffer addresses, acceleration structures, inline ray queries and memory budgets. The [frame limits](../pkg/gpu/vk_frame_layout.blood) also check the device's actual storage, descriptor, push and dispatch limits.
+
+A batch contains 1 to 256 frames of one extent and owns at most 512 MiB of completed RGBA. The [allocator](../pkg/gpu/vk_frame_memory.blood) reserves seven buffers before binding memory, using driver allocation sizes. The heap cap is an absolute per-heap ceiling. The [shared budget check](../pkg/gpu/vk_query_memory.blood) accounts for usage that the driver has yet to report. Each image also records the largest local heap, its usage, owned bytes and a five percent reserve.
+
+The [geometry builder](../pkg/gpu/vk_frame_geometry.blood) queries sizes for every mesh and every distinct instance count, including zero. It records the four bottom-level builds once and a fresh top-level build for each frame. Dependencies order scratch reuse and make the acceleration structures visible to the shader. The [command recorder](../pkg/gpu/vk_frame_commands.blood) clears the result and diagnostic ranges, dispatches both phases and copies two ranges into coherent host memory. Each submission has one fence and a finite wait. No following frame reuses the upload or command pool until completion.
+
+The [decoder](../pkg/gpu/vk_frame_io.blood) checks every alpha byte and validates the centre at integer coordinates `(width / 2, height / 2)`. Each image contains top-left RGBA8, four raw layer words, depth, object ID and occlusion counts. A zero fourth word means sky, even when a real object also has ID zero. A failed batch returns no images. On `QueryError.Pending`, immediately exit the dedicated process. A queue whose retirement is uncertain must retain all referenced resources, its device and the loader.
+
+## Check the inputs and host on the CPU
 
 ```text
 blood pkg fetch
 blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
 ```
+
+On Windows the [native callback tests](../pkg/gpu/vk_frame_native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
 
 ## Proposed comparison protocol
 

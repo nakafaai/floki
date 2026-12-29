@@ -52,7 +52,7 @@ Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and termi
 
 ## Prepare a Vulkan v1 frame
 
-Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. The [frame guide](../../docs/vulkan-frame.md) covers the four unit meshes, visibility masks and proposed device comparison.
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. The [frame guide](../../docs/vulkan-frame.md) explains how [render_frames](vk_frame.blood) owns device resources, decodes the centre layer and returns tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
 
 ## Check the Vulkan kernel offline
 

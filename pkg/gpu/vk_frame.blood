@@ -1,0 +1,138 @@
+namespace floki_gpu.vk_probe
+
+/// Each image owns its completed, tightly packed top-left RGBA8 rows.
+/// Compare the measured layer and pixels before drawing conclusions about
+/// device agreement. The package performs no CPU rendering.
+pub struct VkFrameImage {
+    pub packet: floki_core.FramePacket
+    pub heap: VkFrameHeap
+    pub center: VkFrameCenter
+    pub rgba: Vec<u8>
+}
+
+pub struct VkFrameReport {
+    pub device: QueryDevice
+    pub module_digest: str
+    pub allocations: Vec<QueryAllocation>
+    pub images: Vec<VkFrameImage>
+}
+
+priv struct FrameBatch {
+    batch: Batch
+    scene: FrameGeometry = FrameGeometry {}
+}
+
+priv fn close_frames(ctx: QueryContext, mut work: FrameBatch) needs { Calls, QueryCalls } fails { QueryError } {
+    close_commands(ctx, mut work.batch)?
+    release_kernel(ctx, work.batch.kernel)
+    release_frame_geometry(ctx, work.scene)
+    release_buffers(ctx, mut work.batch.plan)
+}
+
+priv fn execute_frames(ctx: QueryContext, vk: FrameProcedures, move device: QueryDevice, mut work: FrameBatch,
+    frames: [VkFrame], layout: FrameLayout, code: [u8], capacity: u64, timeout: u64) -> VkFrameReport
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    let alignment = device.scratch_alignment.to_u64()
+    let sizes = frame_sizes(ctx, frames, layout, alignment)?
+    allocate_frame(ctx, mut work.batch.plan, sizes.buffers)?
+    create_frame_geometry(ctx, work.batch.plan, sizes, mut work.scene, alignment)?
+    create_frame_kernel(ctx, mut work.batch.kernel, code, capacity)?
+    create_commands(ctx, mut work.batch)?
+    upload_meshes(work.batch.plan.buffers[VERTICES])?
+    let images = Vec.with_capacity<VkFrameImage>(frames.len())
+    for i in 0..frames.len() {
+        let frame: view VkFrame = frames[i]
+        let current = frame_layout(frame.packet, frame.items.len(), frame.lights.len())?
+        record_picture(ctx, vk, work.batch, work.scene, current, frame, i == 0)?
+        let _ = frame_pressure(ctx, work.batch.plan, "frame pre-submit")?
+        submit_queries(ctx, mut work.batch, timeout)?
+        let heap = frame_pressure(ctx, work.batch.plan, "frame post-fence")?
+        images.push(read_frame(work.batch.plan.buffers[FRAME_READ], frame, current, heap)?)
+    }
+    VkFrameReport {
+        device, module_digest: std.enc.hex_32(std.hash.blake3(code)),
+        allocations: frame_allocations(work.batch.plan), images,
+    }
+}
+
+priv fn frame_session(mut owner: Owner, global: GlobalTable, scratch: u64, capacity: u64, options: QueryOptions,
+    frames: [VkFrame], layout: FrameLayout, code: [u8]) -> VkFrameReport
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    let largest: u64 = 0
+    for triangles in FRAME_TRIANGLES { largest = std.num.max(largest, triangles.to_u64()) }
+    let geometry = QueryCapacity { vertices: 3 * largest, instances: layout.count }
+    let session = open_session(mut owner, global, scratch, options, geometry)?
+    let props = DeviceProperties {}
+    Calls.properties(session.instance.properties.raw(), session.ctx.physical, mut props)
+    if options.adapter_index != .Some(session.device.adapter_index) || props.api != session.device.device_api ||
+        props.vendor_id != session.device.vendor_id || props.device_id != session.device.device_id ||
+        props.driver != session.device.driver_version || checked_probe(try device_name(props))? != session.device.adapter_name {
+        fail invalid_query("frame adapter identity", session.device.adapter_index.to_u64())
+    }
+    frame_limits(props, layout)?
+    let vk = checked_probe(try frame_procedures(session.resolver))?
+    let work = FrameBatch { batch: Batch { plan: Reservation { cap: options.heap_cap } } }
+    let result = try execute_frames(session.ctx, vk, move session.device, mut work, frames, layout, code,
+        capacity, options.timeout_ns)
+    if result is .Err(.Pending { .. }) { return result? }
+    close_frames(session.ctx, mut work)?
+    result?
+}
+
+priv fn frame_loaded(global: GlobalTable, scratch: u64, capacity: u64, options: QueryOptions,
+    frames: [VkFrame], layout: FrameLayout, code: [u8]) -> VkFrameReport
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    let owner = new_owner(global)
+    let result = try frame_session(mut owner, global, scratch, capacity, options, frames, layout, code)
+    if result is .Err(.Pending { .. }) { return result? }
+    checked_probe(try close(mut owner))?
+    result?
+}
+
+priv fn frame_module(module: std.ffi.Ptr<u8>, options: QueryOptions, frames: [VkFrame],
+    layout: FrameLayout, code: [u8]) -> VkFrameReport
+    needs { Loader, Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    let global = checked_probe(try global_table(module))?
+    let capacity = std.num.max(HOST_BYTES, code.len())
+    let .Some(block) = Loader.allocate(0, capacity) else {
+        fail .Driver { error: .Windows { operation: "LocalAlloc", code: Loader.last_error() } }
+    }
+    let result = try frame_loaded(global, block.raw(), capacity, options, frames, layout, code)
+    // Only the synchronous API calls borrow host records. A pending
+    // submission still owns the queue, device resources and loader.
+    let freed = try release_block(block)
+    if result is .Err(.Pending { .. }) { return result? }
+    checked_probe(move freed)?
+    result?
+}
+
+/// Render 1 to 256 same-size frames on an explicitly enabled Windows x64
+/// Vulkan adapter. Use a disposable process. Exit immediately on Pending.
+/// Every other outcome retires all acquired resources before returning.
+pub fn render_frames(options: QueryOptions, frames: [VkFrame], source: [u8], reflection: [u8], code: [u8])
+    -> VkFrameReport needs { Loader, Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { QueryError } {
+    options.validate()?
+    let layout = frame_capacity(frames)?
+    let receipt = floki_gpu.inspect_vk_frame(source, reflection, code) catch {
+        floki_gpu.ShaderBuildError.SourceMismatch => fail .SourceMismatch,
+        floki_gpu.ShaderBuildError.MalformedReflection => fail .ReflectionMismatch,
+        _ => fail .KernelMismatch,
+    }
+    if std.os.target() is .Windows {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) { fail .Driver { error: .UnsupportedHost } }
+        if !frame_abi() { fail .Driver { error: .AbiMismatch } }
+        let .Some(module) = Loader.open(c"vulkan-1.dll", .None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            fail .Driver { error: .Windows { operation: "LoadLibraryExA", code: Loader.last_error() } }
+        }
+        let result = try frame_module(module, options, frames, layout, code)
+        if result is .Err(.Pending { .. }) { return result? }
+        if Loader.release(module) == 0 {
+            fail .Driver { error: .Windows { operation: "FreeLibrary", code: Loader.last_error() } }
+        }
+        let report = result?
+        if report.module_digest != receipt.artifact_digest { fail .KernelMismatch }
+        report
+    } else {
+        fail .Driver { error: .UnsupportedHost }
+    }
+}
