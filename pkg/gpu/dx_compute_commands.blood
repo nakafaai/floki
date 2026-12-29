@@ -1,0 +1,148 @@
+namespace floki_gpu
+
+priv struct DxComputeBuffers {
+    local: Vec<DxQueryBuffer>
+    upload: DxQueryBuffer
+    readback: DxQueryBuffer
+}
+
+priv fn dx_compute_buffers(mut owner: DxQueryOwner, device: DxQueryObject, plan: DxComputePlan)
+    -> DxComputeBuffers needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let local = Vec.with_capacity<DxQueryBuffer>(plan.buffers.len() + 2)
+    for b in plan.buffers {
+        local.push(dx_query_buffer(mut owner, device, .Scratch, b.bytes)?)
+    }
+    let upload = dx_query_buffer(mut owner, device, .Upload, plan.upload)?
+    let readback = dx_query_buffer(mut owner, device, .Readback, plan.readback)?
+    local.push(upload)
+    local.push(readback)
+    dx_query_disjoint(local.view_of())?
+    local.truncate(plan.buffers.len())
+    DxComputeBuffers { local, upload, readback }
+}
+
+priv fn dx_compute_upload(plan: DxComputePlan, buffer: DxQueryBuffer)
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if buffer.bytes != plan.upload { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let address: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut address))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    if address == 0 || address % 4 != 0 || address > std.u64.MAX - buffer.bytes {
+        fail .InvalidAddress { step: .MapUpload }
+    }
+    let ptr = std.ffi.MutPtr.from_raw<u32>(address)
+    let offset: u64 = 0
+    for b in plan.buffers {
+        if b.input.len() > buffer.bytes - offset { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+        for i in 0..b.input.len() / 4 {
+            ptr.write_at(offset / 4 + i, std.bytes.load_u32_le(b.input, i * 4))
+        }
+        offset += b.input.len()
+    }
+    written.end = offset
+    if offset != buffer.bytes { fail .InvalidSize { step: .Upload, bytes: offset } }
+}
+
+priv fn dx_compute_readback(buffer: DxQueryBuffer) -> Vec<u8>
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let address: u64 = 0
+    let range = DxQueryRange { end: buffer.bytes }
+    dx_query_hr(.MapReadback, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, range, mut address))?
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, DxQueryRange {})
+    if address == 0 || address % 4 != 0 || address > std.u64.MAX - buffer.bytes {
+        fail .InvalidAddress { step: .MapReadback }
+    }
+    let ptr = std.ffi.Ptr.from_raw<u32>(address)
+    let bytes = Vec.with_capacity<u8>(buffer.bytes)
+    for i in 0..buffer.bytes / 4 { bytes.push_u32_le(ptr.read_at(i)) }
+    bytes
+}
+
+priv fn dx_compute_barrier(resource: u64, before: u32, after: u32) -> DxBarrier {
+    if before == after { return dx_query_uav(resource) }
+    let transition = DxTransition { resource, subresource: std.u32.MAX, before, after }
+    DxBarrier { kind: 0, flags: 0, payload: DxBarrierPayload { transition } }
+}
+
+priv fn dx_compute_record(list: DxQueryObject, plan: DxComputePlan, buffers: DxComputeBuffers,
+    pipelines: [DxComputePipeline]) needs { std.Unsafe, DxQueryCalls, DxComputeCalls } fails { DxQueryFault } {
+    let cmd = list.address
+    let dispatch = dx_query_slot(list, 14)?
+    let copy = dx_query_slot(list, 15)?
+    let pipeline = dx_query_slot(list, 25)?
+    let barrier = dx_query_slot(list, 26)?
+    let signature = dx_query_slot(list, 29)?
+    let constants = dx_query_slot(list, 35)?
+    let srv = dx_query_slot(list, 39)?
+    let uav = dx_query_slot(list, 41)?
+    let predicate = dx_query_slot(list, 55)?
+    let close = dx_query_slot(list, 9)?
+
+    // This is the only upload region. Root descriptors below always point
+    // into distinct default heaps, even for the first read-only input.
+    let cursor: u64 = 0
+    for i in 0..plan.buffers.len() {
+        let bytes = plan.buffers[i].input.len()
+        if bytes == 0 { continue }
+        let dest = buffers.local[i].object.address
+        DxQueryCalls.barrier(barrier, cmd, 1, dx_compute_barrier(dest, DX_QUERY_UAV, DX_QUERY_COPY_DEST))
+        DxQueryCalls.copy_buffer(copy, cmd, dest, 0, buffers.upload.object.address, cursor, bytes)
+        cursor += bytes
+    }
+    if cursor != buffers.upload.bytes { fail .InvalidSize { step: .Upload, bytes: cursor } }
+
+    let current: Option<u64> = .None
+    for pass in plan.passes {
+        for j in pass.first_edge..pass.end_edge {
+            let edge = plan.edges[j]
+            let resource = buffers.local[edge.buffer].object.address
+            DxQueryCalls.barrier(barrier, cmd, 1, dx_compute_barrier(resource, edge.before, edge.after))
+        }
+        let program: view DxComputeProgram = plan.programs[pass.program]
+        if program.kernel == .Fluid(.Correct) {
+            // Correction, verification, Gather and subsequent chains are
+            // always executed, even after an early PCG convergence.
+            DxComputeCalls.predicate(predicate, cmd, 0, 0, 0)
+        }
+        if current != .Some(pass.program) {
+            let pair = pipelines[pass.program]
+            DxComputeCalls.pipeline(pipeline, cmd, pair.pipeline.address)
+            DxQueryCalls.set_root(signature, cmd, pair.signature.address)
+            current = .Some(pass.program)
+        }
+        let count = program.kernel.uniform_bytes() / 4
+        DxComputeCalls.constants(constants, cmd, 0, count.to_u32(), pass.words, 0)
+        for j in 1..program.spec.slots.len() {
+            let fp = if program.spec.slots[j].writable { uav } else { srv }
+            let address = buffers.local[pass.buffers[j - 1]].gpu
+            DxQueryCalls.set_address(fp, cmd, j.to_u32(), address)
+        }
+        DxQueryCalls.dispatch(dispatch, cmd, pass.x, pass.y, 1)
+        if program.kernel == .Direction {
+            // SetPredication snapshots a 64-bit value at execution time.
+            // EQUAL_ZERO suppresses later dispatches when both reduced
+            // words are zero. Resource transitions always execute.
+            let summary = buffers.local[pass.buffers[2]].object.address
+            DxComputeCalls.predicate(predicate, cmd, summary, 8, 0)
+        }
+    }
+
+    // Only named terminal streams are copied. The host cannot map any
+    // intermediate default-heap resource or request a mid-chain fence.
+    cursor = 0
+    for i in 0..plan.buffers.len() {
+        let b: view DxComputeBuffer = plan.buffers[i]
+        if b.output.is_none() { continue }
+        let source = buffers.local[i].object.address
+        DxQueryCalls.barrier(barrier, cmd, 1, dx_compute_barrier(source, b.state, DX_QUERY_COPY_SOURCE))
+        DxQueryCalls.copy_buffer(copy, cmd, buffers.readback.object.address, cursor, source, 0, b.bytes)
+        cursor += b.bytes
+    }
+    if cursor != buffers.readback.bytes { fail .InvalidSize { step: .Readback, bytes: cursor } }
+    dx_query_hr(.Close, DxQueryCalls.close(close, cmd))?
+}
