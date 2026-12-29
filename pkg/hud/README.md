@@ -20,7 +20,7 @@
 
 [msdf_a11y.blood](msdf_a11y.blood) implements:
 
-- `MsdfAtlas` descriptors (including a built-in proportional `basic_latin` atlas with kerning pairs), Chlumsky `msdf_screen_px_range` scaling, exact `msdf_median`/`msdf_coverage` evaluation, and greedy word-wrapping `shape_text` with alignment and RTL visual ordering.
+- `MsdfAtlas` descriptors (including a built-in proportional `basic_latin` atlas with kerning pairs), Chlumsky `msdf_screen_px_range` scaling, exact `msdf_median`/`msdf_coverage` evaluation, and greedy word-wrapping `shape_text` with Unicode UAX #9 visual-run ordering (preserving Latin/digit runs and combining-mark clusters) and unified visual-run kerning measurement across wrapping, long-word splitting, and glyph emission.
 - Linear-RGB 3x3 color-vision deficiency simulation and daltonization matrices (`Protanopia`, `Deuteranopia`, `Tritanopia`) built on `floki_math.Mat3` that preserve neutral grayscale while expanding perceptual contrast, plus high-contrast subtitle palettes and text scaling.
 
 ## Diegetic horror and general game widgets
