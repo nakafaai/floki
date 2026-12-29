@@ -50,6 +50,10 @@ Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
 
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. The [frame guide](../../docs/vulkan-frame.md) covers the four unit meshes, visibility masks and proposed device comparison.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
