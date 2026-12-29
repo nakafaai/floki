@@ -239,6 +239,8 @@ floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
 
 Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
 
+The [capture loop](film_capture.blood) uses one pipeline per frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
+
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
 ## Expose Rainlight on Windows

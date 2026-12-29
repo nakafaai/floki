@@ -36,6 +36,8 @@ floki study patina render optics brass-0075 75 960 16 --enable-hardware 0
 
 Supply a new output directory, a frame from 0 to 149, the width and a power of two from 1 to 128 samples per pixel. The widths are 480, 960, 1280 and 1920 at 16:9. Use 1 to 4 samples to inspect framing. The camera starts with one time for 1 to 4 samples, two times for 8 or 16, and four at 32 or above. Patina doubles this count while the projected droplet would move more than two pixels per interval, up to one time per sample. Each time evaluates the geometry at the midpoint of its own interval. Every interval has a distinct range of sample indices. All frames share the same sampling seed.
 
+The [shutter](../pkg/gpu/film_shutter.blood) opens the selected device once for the frame. It builds and retires a separate scene at each time. In the receipt, count one submission per time even if a large image needs several GPU dispatches. For memory planning, use the largest allocation across those times. Sum the transfers to measure traffic.
+
 Read `frame.png` alongside `receipt.json`. Check the study name, camera settings, shader identity, device, timing, sample ranges, geometry counts and pixel digest. Each stratum contributes to the raw colour and moments before a single resolve. The application clock includes scene generation, GPU readback and print processing. The write interval records PNG output. Use the [paired protocol](benchmark.md) for a performance comparison.
 
 ## Verify a transferred frame

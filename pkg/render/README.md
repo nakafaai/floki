@@ -18,6 +18,8 @@ Use the [film studies](../../docs/film-studies.md) for a repeatable camera and a
 
 Call [`cinder_scene(seconds)`](cinder.blood) for one [Cinder](../../docs/cinder.md) shutter sample from 0 through 5 seconds. The [vent locations](cinder_fuel.blood) follow the same growth lines as the fissures. The [volume builder](cinder_volume.blood) converts mass, temperature and power into cell-centred film coefficients.
 
+The [ash flakes](cinder_peel.blood) curl away from the crown along the grain. Their ridges and undersides are geometry. Check them against the glowing gaps at the crack and again after the smoke clears.
+
 Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a checked snapshot to [measure Cinder scene construction](cinder_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
 
 [Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.

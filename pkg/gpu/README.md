@@ -94,6 +94,10 @@ The [combustion function](cinder_medium.blood) refines extinction and thermal ra
 
 A [film scene](film.blood) contains smooth triangles, one extinction and emission grid, a lens frame and light inputs. The [camera compiler](film_program.blood) lowers typed scalar and vector expressions to a closed Slang program. It uses the query pipeline bindings with a separate [DXIL admission check](film_receipt.blood). [expose_windows](film_windows.blood) checks the selected adapter, allocation budget, fence and absolute pixel tags. A strip must fit both the group and sample limits. Each pixel has two tagged records in one output buffer. One holds linear RGB. The other holds the first two luminance moments and the mean defocus radius. [Readback](film_rows.blood) validates both before returning a strip to the host.
 
+For a moving subject, implement [FilmSequence](film_shutter.blood) and call `expose_shutter_windows`. Give it the first strip and a count from 1 to 128. Each phase advances the sample index by the strip's sample count. The full range must fit within 65,536 samples. `prepare` builds one scene and `receive` consumes its validated, scene-linear output. The device, root signature and pipeline stay alive for the shutter. Each phase retires its own scene buffers and fence before the next scene begins.
+
+Publish the accumulated image only after the call succeeds. A callback error identifies the phase and its cause. Discard the frame on any error. If `retained_in_flight` is true, exit the isolated process. Its submitted resources and shared device must remain live until then.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.
