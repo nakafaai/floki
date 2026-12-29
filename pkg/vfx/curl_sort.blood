@@ -1,0 +1,491 @@
+/// Analytic 3D C2-continuous quintic gradient potential noise, multi-octave
+/// divergence-free curl turbulence fields (`div(curl(psi)) == 0`), and
+/// GPU-compatible power-of-two bitonic sort network for back-to-front
+/// alpha-blended particles (`VfxSortEntry`).
+namespace floki_vfx
+
+pub const VFX_SORT_ENTRY_BYTES: u64 = 8
+pub const VFX_SORT_SENTINEL_INDEX: u32 = 0xffff_ffffu32
+pub const VFX_SORT_SENTINEL_DEPTH: f32 = -3.4028234e38f32
+pub const CURL_MAX_OCTAVES: u32 = 8
+
+/// Byte-exact 8-byte GPU particle sort entry pairing camera view-depth key
+/// with pool particle index for back-to-front alpha-blended rendering.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct VfxSortEntry {
+    pub depth_key: f32
+    pub particle_index: u32
+}
+
+/// One GPU compute dispatch stage/step `(k, j)` in a power-of-two bitonic sort
+/// network where `k = 2, 4, ..., N` and `j = k/2, k/4, ..., 1`.
+@derive(Copy, Eq, std.Json)
+pub struct BitonicSortPass {
+    pub stage_k: u32
+    pub step_j: u32
+    pub padded_count: u32
+}
+
+/// Configuration for a multi-octave 3D divergence-free curl turbulence field.
+@derive(Copy, Eq, std.Json)
+pub struct CurlNoiseConfig {
+    pub frequency: f64 = 0.75
+    pub amplitude: f64 = 2.0
+    pub octaves: u32 = 3
+    pub lacunarity: f64 = 2.0
+    pub persistence: f64 = 0.5
+    pub time_scale: f64 = 0.35
+    pub seed: u32 = 1337
+}
+
+/// Value and exact analytic partial derivatives `(d/dx, d/dy, d/dz)` of a 3D
+/// scalar potential field.
+@derive(Copy, Eq)
+pub struct PotentialSample {
+    pub value: f64
+    pub grad: floki_math.Vec3
+}
+
+pub fn CurlNoiseConfig.validate(config: CurlNoiseConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(config.frequency) || config.frequency <= 0.0 {
+        fail .Invalid { field: "curl_noise.frequency" }
+    }
+    if !std.f64.is_finite(config.amplitude) || config.amplitude < 0.0 {
+        fail .Invalid { field: "curl_noise.amplitude" }
+    }
+    if config.octaves == 0 || config.octaves > CURL_MAX_OCTAVES {
+        fail .Invalid { field: "curl_noise.octaves" }
+    }
+    if !std.f64.is_finite(config.lacunarity) || config.lacunarity <= 0.0 {
+        fail .Invalid { field: "curl_noise.lacunarity" }
+    }
+    if !std.f64.is_finite(config.persistence) || config.persistence <= 0.0 || config.persistence > 1.0 {
+        fail .Invalid { field: "curl_noise.persistence" }
+    }
+    if !std.f64.is_finite(config.time_scale) {
+        fail .Invalid { field: "curl_noise.time_scale" }
+    }
+}
+
+/// Deterministic 32-bit PCG-style lattice hash matching the HLSL and Metal 3
+/// compute shaders bit-for-bit.
+@overflow(wrap)
+pub fn hash_lattice_3d(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let h = ix.cast_unsigned() * 374761393u32 +
+        iy.cast_unsigned() * 668265263u32 +
+        iz.cast_unsigned() * 2147483647u32 +
+        seed * 1274126177u32
+    let x = (h ^ (h >> 13u32)) * 1274126177u32
+    x ^ (x >> 16u32)
+}
+
+/// Map a 32-bit hash to one of 16 symmetric cube-edge gradients with uniform
+/// length `sqrt(2)` (matching classic Perlin 3D improved noise and GPU shaders).
+priv fn lattice_gradient(ix: i32, iy: i32, iz: i32, seed: u32) -> floki_math.Vec3 {
+    let h = hash_lattice_3d(ix, iy, iz, seed) & 15u32
+    match h {
+        0 => floki_math.vec3(1.0, 1.0, 0.0),
+        1 => floki_math.vec3(-1.0, 1.0, 0.0),
+        2 => floki_math.vec3(1.0, -1.0, 0.0),
+        3 => floki_math.vec3(-1.0, -1.0, 0.0),
+        4 => floki_math.vec3(1.0, 0.0, 1.0),
+        5 => floki_math.vec3(-1.0, 0.0, 1.0),
+        6 => floki_math.vec3(1.0, 0.0, -1.0),
+        7 => floki_math.vec3(-1.0, 0.0, -1.0),
+        8 => floki_math.vec3(0.0, 1.0, 1.0),
+        9 => floki_math.vec3(0.0, -1.0, 1.0),
+        10 => floki_math.vec3(0.0, 1.0, -1.0),
+        11 => floki_math.vec3(0.0, -1.0, -1.0),
+        12 => floki_math.vec3(1.0, 1.0, 0.0),
+        13 => floki_math.vec3(-1.0, 1.0, 0.0),
+        14 => floki_math.vec3(0.0, -1.0, 1.0),
+        _ => floki_math.vec3(0.0, -1.0, -1.0),
+    }
+}
+
+priv fn quintic_fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+priv fn quintic_fade_deriv(t: f64) -> f64 {
+    let tm1 = t - 1.0
+    30.0 * t * t * tm1 * tm1
+}
+
+/// Evaluate a single-octave C2-continuous 3D quintic gradient noise scalar
+/// potential and its exact analytic spatial gradient `(d/dx, d/dy, d/dz)`.
+pub fn gradient_noise_3d_with_grad(p: floki_math.Vec3, seed: u32) -> PotentialSample {
+    let fx0 = std.f64.floor(p.x)
+    let fy0 = std.f64.floor(p.y)
+    let fz0 = std.f64.floor(p.z)
+    let ix = fx0.to_i32()
+    let iy = fy0.to_i32()
+    let iz = fz0.to_i32()
+
+    let fx = p.x - fx0
+    let fy = p.y - fy0
+    let fz = p.z - fz0
+
+    let ux = quintic_fade(fx)
+    let uy = quintic_fade(fy)
+    let uz = quintic_fade(fz)
+    let dux = quintic_fade_deriv(fx)
+    let duy = quintic_fade_deriv(fy)
+    let duz = quintic_fade_deriv(fz)
+
+    let g000 = lattice_gradient(ix, iy, iz, seed)
+    let g100 = lattice_gradient(ix + 1, iy, iz, seed)
+    let g010 = lattice_gradient(ix, iy + 1, iz, seed)
+    let g110 = lattice_gradient(ix + 1, iy + 1, iz, seed)
+    let g001 = lattice_gradient(ix, iy, iz + 1, seed)
+    let g101 = lattice_gradient(ix + 1, iy, iz + 1, seed)
+    let g011 = lattice_gradient(ix, iy + 1, iz + 1, seed)
+    let g111 = lattice_gradient(ix + 1, iy + 1, iz + 1, seed)
+
+    let v000 = g000.x * fx + g000.y * fy + g000.z * fz
+    let v100 = g100.x * (fx - 1.0) + g100.y * fy + g100.z * fz
+    let v010 = g010.x * fx + g010.y * (fy - 1.0) + g010.z * fz
+    let v110 = g110.x * (fx - 1.0) + g110.y * (fy - 1.0) + g110.z * fz
+    let v001 = g001.x * fx + g001.y * fy + g001.z * (fz - 1.0)
+    let v101 = g101.x * (fx - 1.0) + g101.y * fy + g101.z * (fz - 1.0)
+    let v011 = g011.x * fx + g011.y * (fy - 1.0) + g011.z * (fz - 1.0)
+    let v111 = g111.x * (fx - 1.0) + g111.y * (fy - 1.0) + g111.z * (fz - 1.0)
+
+    let wx0 = 1.0 - ux
+    let wy0 = 1.0 - uy
+    let wz0 = 1.0 - uz
+
+    let w000 = wx0 * wy0 * wz0
+    let w100 = ux * wy0 * wz0
+    let w010 = wx0 * uy * wz0
+    let w110 = ux * uy * wz0
+    let w001 = wx0 * wy0 * uz
+    let w101 = ux * wy0 * uz
+    let w011 = wx0 * uy * uz
+    let w111 = ux * uy * uz
+
+    let val = w000 * v000 + w100 * v100 + w010 * v010 + w110 * v110 +
+        w001 * v001 + w101 * v101 + w011 * v011 + w111 * v111
+
+    let gx_interp = w000 * g000.x + w100 * g100.x + w010 * g010.x + w110 * g110.x +
+        w001 * g001.x + w101 * g101.x + w011 * g011.x + w111 * g111.x
+    let gy_interp = w000 * g000.y + w100 * g100.y + w010 * g010.y + w110 * g110.y +
+        w001 * g001.y + w101 * g101.y + w011 * g011.y + w111 * g111.y
+    let gz_interp = w000 * g000.z + w100 * g100.z + w010 * g010.z + w110 * g110.z +
+        w001 * g001.z + w101 * g101.z + w011 * g011.z + w111 * g111.z
+
+    let dx_blend = dux * (
+        wy0 * wz0 * (v100 - v000) +
+        uy * wz0 * (v110 - v010) +
+        wy0 * uz * (v101 - v001) +
+        uy * uz * (v111 - v011)
+    )
+    let dy_blend = duy * (
+        wx0 * wz0 * (v010 - v000) +
+        ux * wz0 * (v110 - v100) +
+        wx0 * uz * (v011 - v001) +
+        ux * uz * (v111 - v101)
+    )
+    let dz_blend = duz * (
+        wx0 * wy0 * (v001 - v000) +
+        ux * wy0 * (v101 - v100) +
+        wx0 * uy * (v011 - v010) +
+        ux * uy * (v111 - v110)
+    )
+
+    PotentialSample {
+        value: val,
+        grad: floki_math.vec3(gx_interp + dx_blend, gy_interp + dy_blend, gz_interp + dz_blend),
+    }
+}
+
+/// Evaluate one channel of the multi-octave fBm vector potential `psi_k(p, t)`
+/// and its exact spatial gradient with respect to world coordinates `p`.
+priv fn eval_potential_channel(
+    config: CurlNoiseConfig,
+    p: floki_math.Vec3,
+    time: f64,
+    offset: floki_math.Vec3,
+    drift: floki_math.Vec3,
+    channel_seed: u32,
+) -> PotentialSample {
+    let total_val = 0.0
+    let gx = 0.0
+    let gy = 0.0
+    let gz = 0.0
+    let freq = config.frequency
+    let amp = config.amplitude
+    let t_shift = drift.scale(time * config.time_scale)
+
+    for oct in 0u32..config.octaves {
+        let oct_seed = channel_seed.wrapping_add(oct.wrapping_mul(1013904223u32))
+        let q = floki_math.vec3(
+            p.x * freq + offset.x + t_shift.x,
+            p.y * freq + offset.y + t_shift.y,
+            p.z * freq + offset.z + t_shift.z,
+        )
+        let s = gradient_noise_3d_with_grad(q, oct_seed)
+        total_val += amp * s.value
+        let chain = amp * freq
+        gx += chain * s.grad.x
+        gy += chain * s.grad.y
+        gz += chain * s.grad.z
+        freq *= config.lacunarity
+        amp *= config.persistence
+    }
+    PotentialSample { value: total_val, grad: floki_math.vec3(gx, gy, gz) }
+}
+
+/// Evaluate the 3D vector potential `psi(p, time) = (psi_x, psi_y, psi_z)`
+/// used to construct the divergence-free curl turbulence velocity field.
+pub fn curl_potential_3d(
+    config: CurlNoiseConfig,
+    p: floki_math.Vec3,
+    time: f64,
+) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    config.validate()?
+    if !p.is_finite() || !std.f64.is_finite(time) {
+        fail .Invalid { field: "curl_noise.input" }
+    }
+    let sx = eval_potential_channel(
+        config, p, time,
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.37, 0.53, 0.71),
+        config.seed,
+    )
+    let sy = eval_potential_channel(
+        config, p, time,
+        floki_math.vec3(31.4159265, 17.320508, 42.195),
+        floki_math.vec3(0.61, -0.43, 0.29),
+        config.seed.wrapping_add(0x9e37_79b9u32),
+    )
+    let sz = eval_potential_channel(
+        config, p, time,
+        floki_math.vec3(73.1337, 91.7713, 19.618),
+        floki_math.vec3(-0.47, 0.31, -0.59),
+        config.seed.wrapping_add(0x85eb_ca6bu32),
+    )
+    floki_math.vec3(sx.value, sy.value, sz.value)
+}
+
+/// Evaluate the exact analytic 3D divergence-free curl turbulence velocity:
+///   `v = curl(psi) = (d psi_z / dy - d psi_y / dz, d psi_x / dz - d psi_z / dx, d psi_y / dx - d psi_x / dy)`.
+/// Because every potential channel is C2-continuous across all lattice faces,
+/// `div(curl(psi)) == 0` holds identically everywhere in R^3.
+pub fn curl_noise_3d(
+    config: CurlNoiseConfig,
+    p: floki_math.Vec3,
+    time: f64,
+) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    config.validate()?
+    if !p.is_finite() || !std.f64.is_finite(time) {
+        fail .Invalid { field: "curl_noise.input" }
+    }
+    let sx = eval_potential_channel(
+        config, p, time,
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.37, 0.53, 0.71),
+        config.seed,
+    )
+    let sy = eval_potential_channel(
+        config, p, time,
+        floki_math.vec3(31.4159265, 17.320508, 42.195),
+        floki_math.vec3(0.61, -0.43, 0.29),
+        config.seed.wrapping_add(0x9e37_79b9u32),
+    )
+    let sz = eval_potential_channel(
+        config, p, time,
+        floki_math.vec3(73.1337, 91.7713, 19.618),
+        floki_math.vec3(-0.47, 0.31, -0.59),
+        config.seed.wrapping_add(0x85eb_ca6bu32),
+    )
+    floki_math.vec3(
+        sz.grad.y - sy.grad.z,
+        sx.grad.z - sz.grad.x,
+        sy.grad.x - sx.grad.y,
+    )
+}
+
+/// Evaluate 3D curl noise via central finite differences of `curl_potential_3d`
+/// for independent cross-validation against the analytic curl.
+pub fn curl_noise_3d_fd(
+    config: CurlNoiseConfig,
+    p: floki_math.Vec3,
+    time: f64,
+    eps: f64,
+) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(eps) || eps <= 0.0 {
+        fail .Invalid { field: "curl_noise.eps" }
+    }
+    let inv_2h = 0.5 / eps
+    let px_p = curl_potential_3d(config, floki_math.vec3(p.x + eps, p.y, p.z), time)?
+    let px_m = curl_potential_3d(config, floki_math.vec3(p.x - eps, p.y, p.z), time)?
+    let py_p = curl_potential_3d(config, floki_math.vec3(p.x, p.y + eps, p.z), time)?
+    let py_m = curl_potential_3d(config, floki_math.vec3(p.x, p.y - eps, p.z), time)?
+    let pz_p = curl_potential_3d(config, floki_math.vec3(p.x, p.y, p.z + eps), time)?
+    let pz_m = curl_potential_3d(config, floki_math.vec3(p.x, p.y, p.z - eps), time)?
+
+    let dpsi_z_dy = (py_p.z - py_m.z) * inv_2h
+    let dpsi_y_dz = (pz_p.y - pz_m.y) * inv_2h
+    let dpsi_x_dz = (pz_p.x - pz_m.x) * inv_2h
+    let dpsi_z_dx = (px_p.z - px_m.z) * inv_2h
+    let dpsi_y_dx = (px_p.y - px_m.y) * inv_2h
+    let dpsi_x_dy = (py_p.x - py_m.x) * inv_2h
+
+    floki_math.vec3(dpsi_z_dy - dpsi_y_dz, dpsi_x_dz - dpsi_z_dx, dpsi_y_dx - dpsi_x_dy)
+}
+
+/// Numerically measure `div(curl(psi)) = dvx/dx + dvy/dy + dvz/dz` via central
+/// finite differences of step `eps` to prove incompressibility across 3D probes.
+pub fn curl_noise_divergence(
+    config: CurlNoiseConfig,
+    p: floki_math.Vec3,
+    time: f64,
+    eps: f64,
+) -> f64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(eps) || eps <= 0.0 {
+        fail .Invalid { field: "curl_noise.eps" }
+    }
+    let inv_2h = 0.5 / eps
+    let vx_p = curl_noise_3d(config, floki_math.vec3(p.x + eps, p.y, p.z), time)?
+    let vx_m = curl_noise_3d(config, floki_math.vec3(p.x - eps, p.y, p.z), time)?
+    let vy_p = curl_noise_3d(config, floki_math.vec3(p.x, p.y + eps, p.z), time)?
+    let vy_m = curl_noise_3d(config, floki_math.vec3(p.x, p.y - eps, p.z), time)?
+    let vz_p = curl_noise_3d(config, floki_math.vec3(p.x, p.y, p.z + eps), time)?
+    let vz_m = curl_noise_3d(config, floki_math.vec3(p.x, p.y, p.z - eps), time)?
+    (vx_p.x - vx_m.x) * inv_2h + (vy_p.y - vy_m.y) * inv_2h + (vz_p.z - vz_m.z) * inv_2h
+}
+
+pub fn VfxSortEntry.to_bytes_le(entry: VfxSortEntry) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VFX_SORT_ENTRY_BYTES)
+    out.push_u32_le(std.f32.to_bits(entry.depth_key))
+    out.push_u32_le(entry.particle_index)
+    out
+}
+
+pub fn VfxSortEntry.from_bytes_le(bytes: [u8]) -> VfxSortEntry fails { floki_core.FlokiError } {
+    if bytes.len != VFX_SORT_ENTRY_BYTES {
+        fail .Invalid { field: "vfx_sort_entry.length" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(depth_bits) = r.u32_le() else { fail .Invalid { field: "vfx_sort_entry.length" } }
+    let .Some(particle_index) = r.u32_le() else { fail .Invalid { field: "vfx_sort_entry.length" } }
+    let depth_key = std.f32.from_bits(depth_bits)
+    if !std.f32.is_finite(depth_key) {
+        fail .Invalid { field: "vfx_sort_entry.depth_key" }
+    }
+    VfxSortEntry { depth_key, particle_index }
+}
+
+/// Smallest power of two `>= n` (returns `0` for `n == 0`, fails `.OutOfRange`
+/// if `n > 2^30`).
+pub fn next_power_of_two(n: u64) -> u64 fails { floki_core.FlokiError } {
+    if n == 0 { return 0 }
+    if n > (1u64 << 30u64) { fail .OutOfRange }
+    let p: u64 = 1
+    while p < n { p = p << 1u64 }
+    p
+}
+
+/// Exact GPU bitonic sort pass schedule `(k = 2, 4, ..., N; j = k/2, ..., 1)`
+/// matching `vfx_bitonic_sort_step` compute dispatches.
+pub fn bitonic_sort_schedule(count: u64) -> Vec<BitonicSortPass> fails { floki_core.FlokiError } {
+    if count <= 1 { return [] }
+    let padded = next_power_of_two(count)?
+    let passes = Vec.new<BitonicSortPass>()
+    let k: u64 = 2
+    while k <= padded {
+        let j = k >> 1u64
+        while j >= 1 {
+            passes.push(BitonicSortPass {
+                stage_k: k.to_u32(),
+                step_j: j.to_u32(),
+                padded_count: padded.to_u32(),
+            })
+            j = j >> 1u64
+        }
+        k = k << 1u64
+    }
+    passes
+}
+
+/// Strict total order for back-to-front (descending depth) particle sorting.
+/// Padding sentinels (`particle_index == VFX_SORT_SENTINEL_INDEX`) always sort
+/// after every real particle. Equal depths break ties by ascending `particle_index`.
+pub fn sort_entry_comes_before_desc(a: VfxSortEntry, b: VfxSortEntry) -> bool {
+    let a_sent = a.particle_index == VFX_SORT_SENTINEL_INDEX
+    let b_sent = b.particle_index == VFX_SORT_SENTINEL_INDEX
+    if a_sent != b_sent { return !a_sent }
+    if a.depth_key != b.depth_key { return a.depth_key > b.depth_key }
+    a.particle_index < b.particle_index
+}
+
+/// Execute one GPU-equivalent bitonic compare-and-swap pass `(stage_k, step_j)`
+/// in place over a power-of-two array of `VfxSortEntry`.
+pub fn bitonic_sort_step(
+    mut entries: Vec<VfxSortEntry>,
+    stage_k: u32,
+    step_j: u32,
+) -> () fails { floki_core.FlokiError } {
+    let n = entries.len()
+    if n == 0 || (n & (n - 1)) != 0 {
+        fail .Invalid { field: "bitonic_sort.power_of_two" }
+    }
+    let k = stage_k.to_u64()
+    let j = step_j.to_u64()
+    if k < 2 || k > n || (k & (k - 1)) != 0 || j == 0 || j >= k || (j & (j - 1)) != 0 {
+        fail .Invalid { field: "bitonic_sort.stage_step" }
+    }
+    for i in 0u64..n {
+        let ixj = i ^ j
+        if ixj > i {
+            let want_desc = (i & k) == 0
+            let a = entries[i]
+            let b = entries[ixj]
+            let a_before = sort_entry_comes_before_desc(a, b)
+            let swap = if want_desc { !a_before } else { a_before }
+            if swap {
+                entries[i] = b
+                entries[ixj] = a
+            }
+        }
+    }
+}
+
+/// Sort `entries` back-to-front (descending `depth_key`) using the exact
+/// GPU-compatible bitonic sort network, padding arbitrary non-power-of-two
+/// counts with sentinels and rejecting NaN, Inf, or reserved sentinel indices.
+pub fn bitonic_sort_particles(entries: [VfxSortEntry]) -> Vec<VfxSortEntry> fails { floki_core.FlokiError } {
+    let count = entries.len
+    for i in 0u64..count {
+        let e = entries[i]
+        if !std.f32.is_finite(e.depth_key) {
+            fail .Invalid { field: "bitonic_sort.depth_key" }
+        }
+        if e.particle_index == VFX_SORT_SENTINEL_INDEX {
+            fail .Invalid { field: "bitonic_sort.sentinel_index" }
+        }
+    }
+    if count == 0 { return [] }
+    if count == 1 { return [entries[0]] }
+
+    let padded = next_power_of_two(count)?
+    let work = Vec.with_capacity<VfxSortEntry>(padded)
+    for i in 0u64..count {
+        work.push(entries[i])
+    }
+    for _ in count..padded {
+        work.push(VfxSortEntry {
+            depth_key: VFX_SORT_SENTINEL_DEPTH,
+            particle_index: VFX_SORT_SENTINEL_INDEX,
+        })
+    }
+
+    let schedule = bitonic_sort_schedule(count)?
+    for pass in schedule {
+        bitonic_sort_step(mut work, pass.stage_k, pass.step_j)?
+    }
+    work.truncate(count)
+    work
+}
