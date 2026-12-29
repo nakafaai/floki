@@ -76,7 +76,9 @@ priv fn compare(plan_text: str, rows: [str], review_text: str)
 }
 ```
 
-Use `std.json.encode` with the [record types](../pkg/verify/abba.blood) in Blood 0.0.25. Bound reads before allocation to 16 KiB per plan, 12 MiB per general run, 16 MiB per extended desktop run and 2 KiB per review. The [decoders](../pkg/verify/abba_json.blood) check row counts and byte limits before building the timing vectors and reject noncanonical encodings. Strip any line terminator outside the record. The trace hashes the UTF-8 bytes of `floki.abba.trace.v1`, a line feed, the encoded plan, then a line feed and the encoded run for each ordinal, with no trailing newline. A change to a threshold, span or load sample invalidates the review.
+Use `std.json.encode` with the [record types](../pkg/verify/abba.blood) in Blood 0.0.25. Bound reads before allocation to 16 KiB per plan, `plan.run_byte_limit()` per run and 2 KiB per review. The [decoders](../pkg/verify/abba_json.blood) check row counts and byte limits before building the timing vectors and reject noncanonical encodings. The general run limit is 12 MiB. Only a complete extended desktop sequence can exceed it. Allow 432 bytes per presentation for one sample and three spans, plus 1.5 MiB for loads and metadata, up to 15 MiB in total. Keep the larger of that allowance and the general limit.
+
+Strip any line terminator outside the record. The trace hashes the UTF-8 bytes of `floki.abba.trace.v1`, a line feed, the encoded plan, then a line feed and the encoded run for each ordinal, with no trailing newline. A change to a threshold, span or load sample invalidates the review.
 
 A failed, skipped or partial capture still occupies its ordinal. Preserve its pins, unique log and quality. For an unavailable trace, set all three timestamps to zero and supply empty spans, loads, samples and output. Those runs prevent comparison. An invalid shape, wrong pin or broken order raises `floki_core.FlokiError`. An audit that rejects a push cannot be resumed. Keep the original records and diagnose the failure.
 
