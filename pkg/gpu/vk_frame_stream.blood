@@ -1,0 +1,153 @@
+namespace floki_gpu.vk_probe
+
+/// Errors before admission leave the previous result accessible. A failed
+/// queue or unproved retirement prevents all further submissions.
+@derive(Eq, Show)
+pub enum VkFrameFailure {
+    Execution { error: QueryError },
+    WrongExtent,
+    NoFrame,
+    ShortBuffer { available: u64, required: u64 },
+    Failed,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VkFrameStatus {
+    pub frame: Option<u32>
+    pub completed: u64
+    pub pending: bool
+    pub heap: VkFrameHeap
+}
+
+priv enum FrameStage {
+    Empty,
+    Submitted { frame: VkFrame, layout: FrameLayout },
+    Ready { image: VkFrameImage },
+    Failed,
+    Unretired { wait: i32, status: i32 },
+}
+
+priv struct FrameStream {
+    driver: FrameDriver
+    work: FrameBatch
+    extent: floki_core.Extent
+    timeout: u64
+    measured_count: u64
+    stage: FrameStage = .Empty
+    completed: u64 = 0
+}
+
+priv fn check_frame_stream(s: FrameStream) fails { VkFrameFailure } {
+    if s.stage is .Unretired { wait, status } { fail .Execution { error: .Pending { wait, status } } }
+    if s.stage is .Failed { fail .Failed }
+}
+
+priv fn frame_stream_failure(mut s: FrameStream, move error: QueryError) -> VkFrameFailure {
+    if error is .Pending { wait, status } {
+        s.stage = .Unretired { wait, status }
+    } else {
+        s.stage = .Failed
+    }
+    .Execution { error }
+}
+
+priv fn stream_status(s: FrameStream) -> VkFrameStatus
+    needs { QueryCalls, std.Unsafe } fails { VkFrameFailure } {
+    check_frame_stream(s)?
+    let sample = heap_snapshot(s.driver.session.ctx) catch { error => fail .Execution { error } }
+    let heap = frame_heap(s.work.batch.plan, sample) catch { error => fail .Execution { error } }
+    let index: Option<u32> = match s.stage {
+        .Submitted { frame, .. } => .Some(frame.packet.frame),
+        .Ready { image } => .Some(image.packet.frame),
+        _ => .None,
+    }
+    VkFrameStatus { frame: index, completed: s.completed, pending: s.work.batch.pending, heap }
+}
+
+priv fn finish_stream(mut s: FrameStream)
+    needs { Calls, QueryCalls, std.Unsafe } fails { VkFrameFailure } {
+    check_frame_stream(s)?
+    let .Submitted { frame, layout } = s.stage else { return }
+    let result = try complete_image(s.driver.session.ctx, mut s.work.batch, frame, layout, s.timeout)
+    let image = match move result {
+        .Ok(value) => value,
+        .Err(error) => fail frame_stream_failure(mut s, move error),
+    }
+    s.completed += 1
+    s.stage = .Ready { image }
+}
+
+priv fn fit_frame(mut s: FrameStream, layout: FrameLayout)
+    needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    let alignment = s.driver.session.device.scratch_alignment.to_u64()
+    let ctx: view QueryContext = s.driver.session.ctx
+    let sizes = frame_growth_sizes(ctx, s.work.batch.plan, layout, alignment, s.measured_count)?
+    grow_frame(ctx, mut s.work, sizes, alignment)?
+    s.measured_count = layout.count
+}
+
+priv fn admit_frame(mut s: FrameStream, packet: floki_core.FramePacket, count: u64, lights: u64) -> FrameLayout
+    needs { Calls, QueryCalls, std.Unsafe } fails { VkFrameFailure } {
+    check_frame_stream(s)?
+    if packet.width != s.extent.width || packet.height != s.extent.height { fail .WrongExtent }
+    if count > s.driver.session.device.max_instances || s.completed == std.u64.MAX ||
+        (s.work.batch.pending && s.completed == std.u64.MAX - 1) {
+        fail .Execution { error: .Capacity { resource: "frame stream" } }
+    }
+    let layout = frame_layout(packet, count, lights) catch {
+        error => fail .Execution { error },
+    }
+    frame_limits(s.driver.properties, layout) catch { error => fail .Execution { error } }
+    finish_stream(mut s)?
+    // From here on a late failure cannot expose the previous image.
+    s.stage = .Empty
+    fit_frame(mut s, layout) catch {
+        error => {
+            if error is .Budget { .. } { fail .Execution { error } }
+            fail frame_stream_failure(mut s, move error)
+        },
+    }
+    layout
+}
+
+priv fn queue_frame(mut s: FrameStream, move frame: VkFrame, move layout: FrameLayout)
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { VkFrameFailure } {
+    submit_picture(s.driver.session.ctx, s.driver.vk, mut s.work, layout, frame, s.completed == 0) catch {
+        error => fail frame_stream_failure(mut s, move error),
+    }
+    s.stage = .Submitted { frame, layout }
+}
+
+priv fn submit_stream(mut s: FrameStream, move frame: VkFrame)
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { VkFrameFailure } {
+    let layout = admit_frame(mut s, frame.packet, frame.items.len(), frame.lights.len())?
+    queue_frame(mut s, move frame, move layout)?
+}
+
+priv fn submit_frame_records(mut s: FrameStream, packet: floki_core.FramePacket, objects: [floki_core.InstanceRecord],
+    scene: Option<floki_gpu.SceneParams>, surfaces: [floki_gpu.Surface], lights: [floki_gpu.GpuLightRecord])
+    needs { Calls, QueryCalls, VkTransfers, VkFrameCalls, std.Unsafe } fails { VkFrameFailure } {
+    check_frame_stream(s)?
+    let frame = frame_header(packet, objects.len(), scene, surfaces.len(), lights) catch {
+        error => fail .Execution { error },
+    }
+    let layout = admit_frame(mut s, packet, objects.len(), frame.lights.len())?
+    frame_objects(mut frame, objects, surfaces) catch { error => fail .Execution { error } }
+    queue_frame(mut s, move frame, move layout)?
+}
+
+priv fn stream_image(s: FrameStream) -> view VkFrameImage fails { VkFrameFailure } {
+    let .Ready { image } = s.stage else { fail .NoFrame }
+    image
+}
+
+priv fn read_stream(mut s: FrameStream, mut dst: [u8])
+    needs { Calls, QueryCalls, std.Unsafe } fails { VkFrameFailure } {
+    check_frame_stream(s)?
+    if s.stage is .Empty { fail .NoFrame }
+    let required = 4 * s.extent.width.to_u64() * s.extent.height.to_u64()
+    if dst.len() < required { fail .ShortBuffer { available: dst.len(), required } }
+    finish_stream(mut s)?
+    let image = stream_image(s)?
+    for i in 0..required { dst[i] = image.rgba[i] }
+}
