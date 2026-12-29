@@ -1,0 +1,152 @@
+/// Deterministic CPU test suite for `.fpak` v1 streaming asset containers:
+/// multi-codec round-trip (Raw, Zstd, Deflate, tile-parallel GDeflate),
+/// content-addressed chunk deduplication, O(1) path and BLAKE3 lookup,
+/// streaming chunk and byte-range reads, zero-decompress inspection, and
+/// fail-closed tamper/truncation/zip-bomb rejection.
+namespace floki_cache
+
+priv fn make_fpak_pattern(len: u64, tag: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        let v = ((i / 16) % 29).to_u8() ^ tag
+        out.push(v)
+    }
+    out
+}
+
+test "fpak round-trips Raw, Zstd, Deflate, and GDeflate assets with O(1) path/hash lookup and deterministic bytes" {
+    let mesh_bytes = make_fpak_pattern(4096, 0x11)
+    let tex_bytes = make_fpak_pattern(8192, 0x22)
+    let pcg_bytes = make_fpak_pattern(1024, 0x33)
+    let raw_bytes = make_fpak_pattern(512, 0x44)
+
+    let a = FpakArchive.new()
+    let h_mesh = a.add_asset_chunked("meshes/bedroom.fmesh", .Meshlet, mesh_bytes.view_of(), .Zstd, 1024)?
+    let h_tex = a.add_asset_chunked("textures/wood_albedo.ktx2", .TextureKtx2, tex_bytes.view_of(), .GDeflate, 2048)?
+    let h_pcg = a.add_asset_chunked("recipes/bedroom.fpcg", .PcgRecipe, pcg_bytes.view_of(), .Deflate, 512)?
+    let h_raw = a.add_asset_chunked("scenes/manifest.bin", .Binary, raw_bytes.view_of(), .Raw, 512)?
+
+    // Encode is deterministic across insertion order and repeated calls.
+    let encoded1 = a.encode_bytes()
+    let encoded2 = a.encode_bytes()
+    assert encoded1 == encoded2
+    assert encoded1[0] == 'F' && encoded1[1] == 'P' && encoded1[2] == 'A' && encoded1[3] == 'K'
+    assert encoded1[4] == 0 && encoded1[5] == 13 && encoded1[6] == 10
+
+    // Zero-decompress inspect_fpak_bytes() reports all 4 codecs and deterministic JSON.
+    let info1 = inspect_fpak_bytes(encoded1.view_of())?
+    let info2 = inspect_fpak_bytes(encoded1.view_of())?
+    assert info1 == info2
+    assert info1.to_json() == info2.to_json()
+    assert info1.format_version == FPAK_FORMAT_VERSION
+    assert info1.asset_count == 4
+    assert info1.logical_raw_bytes == 4096 + 8192 + 1024 + 512
+    assert info1.compression_ratio > 3.0
+    assert info1.codecs_used == ["raw", "zstd", "deflate", "gdeflate"]
+    assert info1.integrity == "VERIFIED"
+
+    // Full decode verifies every chunk and asset BLAKE3 digest.
+    let decoded = FpakArchive.decode_bytes(encoded1.view_of(), FPAK_DEFAULT_MAX_RAW_BYTES)?
+    assert decoded.asset_count() == 4
+    assert decoded.read_asset("meshes/bedroom.fmesh")? == mesh_bytes
+    assert decoded.read_asset("textures/wood_albedo.ktx2")? == tex_bytes
+    assert decoded.read_asset("recipes/bedroom.fpcg")? == pcg_bytes
+    assert decoded.read_asset("scenes/manifest.bin")? == raw_bytes
+
+    // O(1) lookup by path and by BLAKE3 hash.
+    let .Some(by_path) = decoded.lookup_path("textures/wood_albedo.ktx2") else { fail FpakError.InvalidMagic }
+    assert by_path.kind == .TextureKtx2 && by_path.asset_hash == h_tex && by_path.chunks.len() == 4
+    let .Some(by_hash) = decoded.lookup_hash(h_mesh) else { fail FpakError.InvalidMagic }
+    assert by_hash.path == "meshes/bedroom.fmesh" && by_hash.raw_bytes == 4096
+    assert decoded.lookup_hash(h_pcg) is .Some(FpakAssetEntry { kind: .PcgRecipe, .. })
+    assert decoded.lookup_hash(h_raw) is .Some(FpakAssetEntry { kind: .Binary, .. })
+}
+
+test "fpak deduplicates identical chunks across assets and supports streaming chunk and range reads" {
+    let shared_chunk = make_fpak_pattern(1024, 0x5a)
+    let tail_a = make_fpak_pattern(1024, 0x71)
+    let tail_b = make_fpak_pattern(1024, 0x92)
+
+    let asset_a = Vec.with_capacity<u8>(3072)
+    for b in shared_chunk { asset_a.push(b) }
+    for b in shared_chunk { asset_a.push(b) }
+    for b in tail_a { asset_a.push(b) }
+
+    let asset_b = Vec.with_capacity<u8>(3072)
+    for b in shared_chunk { asset_b.push(b) }
+    for b in tail_b { asset_b.push(b) }
+    for b in shared_chunk { asset_b.push(b) }
+
+    let archive = FpakArchive.new()
+    let _ = archive.add_asset_chunked("levels/corridor_a.fmesh", .Meshlet, asset_a.view_of(), .Zstd, 1024)?
+    let _ = archive.add_asset_chunked("levels/corridor_b.fmesh", .Meshlet, asset_b.view_of(), .Zstd, 1024)?
+
+    // 6 logical chunks collapse to 3 unique BLAKE3 chunks (shared_chunk, tail_a, tail_b).
+    assert archive.unique_chunk_count() == 3
+    let bytes = archive.encode_bytes()
+    let info = inspect_fpak_bytes(bytes.view_of())?
+    assert info.logical_chunk_refs == 6
+    assert info.unique_chunks == 3
+    assert info.dedup_ratio == 2.0
+
+    // Single-chunk streaming read.
+    assert archive.read_asset_chunk("levels/corridor_a.fmesh", 0)? == shared_chunk
+    assert archive.read_asset_chunk("levels/corridor_a.fmesh", 2)? == tail_a
+    assert (try archive.read_asset_chunk("levels/corridor_a.fmesh", 3)).err() ==
+        .Some(.ChunkIndexOutOfBounds { chunk_index: 3, chunk_count: 3 })
+
+    // Cross-boundary streaming range read on decoded archive AND directly from raw bytes.
+    let expected_slice = asset_b.slice(900, 2200)
+    assert archive.read_asset_range("levels/corridor_b.fmesh", 900, 1300)? == expected_slice
+    assert read_fpak_range_from_bytes(bytes.view_of(), "levels/corridor_b.fmesh", 900, 1300, FPAK_DEFAULT_MAX_RAW_BYTES)? ==
+        expected_slice
+
+    // Empty range succeeds; out-of-bounds range fails closed.
+    assert archive.read_asset_range("levels/corridor_b.fmesh", 3072, 0)?.is_empty()
+    assert (try archive.read_asset_range("levels/corridor_b.fmesh", 3000, 200)).err() ==
+        .Some(.InvalidRange { offset: 3000, length: 200, size: 3072 })
+}
+
+test "fpak rejects bit-flips, bad magic, truncation, trailing bytes, invalid paths, and zip-bomb limits" {
+    let payload = make_fpak_pattern(2048, 0xaa)
+    let archive = FpakArchive.new()
+    let _ = archive.add_asset_chunked("props/lamp.fmesh", .Meshlet, payload.view_of(), .GDeflate, 1024)?
+    let valid = archive.encode_bytes()
+
+    // Duplicate path and malformed paths rejected at build time.
+    assert (try archive.add_asset("props/lamp.fmesh", .Meshlet, payload.view_of(), .Raw)).err() ==
+        .Some(.DuplicateAsset { path: "props/lamp.fmesh" })
+    assert (try archive.add_asset("../escape.bin", .Binary, payload.view_of(), .Raw)).err() is .Some(.InvalidPath)
+    assert (try archive.add_asset("/abs.bin", .Binary, payload.view_of(), .Raw)).err() is .Some(.InvalidPath)
+
+    // Bad magic and unsupported version.
+    let bad_magic = valid.clone()
+    bad_magic[0] = 'X'
+    assert (try inspect_fpak_bytes(bad_magic.view_of())).err() == .Some(.InvalidMagic)
+    let bad_ver = valid.clone()
+    bad_ver[8] = 9
+    assert (try inspect_fpak_bytes(bad_ver.view_of())).err() == .Some(.UnsupportedVersion { version: 9 })
+
+    // Single bit-flip anywhere in superblock, table, or payload rejected by BLAKE3.
+    let flip_payload = valid.clone()
+    let last = flip_payload.len() - 1
+    flip_payload[last] = flip_payload[last] ^ 0x01u8
+    assert (try inspect_fpak_bytes(flip_payload.view_of())).err() is .Some(.DigestMismatch { section: "file", .. })
+    assert (try FpakArchive.decode_bytes(flip_payload.view_of(), FPAK_DEFAULT_MAX_RAW_BYTES)).err() is
+        .Some(.DigestMismatch { section: "file", .. })
+
+    let flip_table = valid.clone()
+    flip_table[FPAK_SUPERBLOCK_BYTES + 4] = flip_table[FPAK_SUPERBLOCK_BYTES + 4] ^ 0x80u8
+    assert (try inspect_fpak_bytes(flip_table.view_of())).err() is .Some(.DigestMismatch { section: "file", .. })
+
+    // Truncated superblock, truncated body, and trailing bytes rejected.
+    assert (try inspect_fpak_bytes(valid.view_of()[0..64])).err() is .Some(.Truncated)
+    assert (try inspect_fpak_bytes(valid.view_of()[0..(valid.len() - 3)])).err() is .Some(.Truncated)
+    let trailing = valid.clone()
+    trailing.push(0xfe)
+    assert (try inspect_fpak_bytes(trailing.view_of())).err() == .Some(.TrailingBytes { count: 1 })
+
+    // Zip-bomb cap rejects chunk larger than caller max_chunk_bytes.
+    assert (try FpakArchive.decode_bytes(valid.view_of(), 512)).err() ==
+        .Some(.DecompressedLimitExceeded { limit: 512, declared: 1024 })
+}

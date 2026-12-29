@@ -1,0 +1,1089 @@
+/// Chunked `.fpak` v1 BLAKE3-verified streaming asset container.
+///
+/// Stores logical game and cinema assets addressed by canonical path and
+/// `AssetKind`, split into fixed-stride BLAKE3 content-addressed chunks with
+/// `Raw`, `Zstd`, `Deflate`, and tile-parallel `GDeflate`-compatible block
+/// framing via `std.compress`. Supports O(1) path and hash lookup, streaming
+/// single-chunk and byte-range reads, and zero-decompress `inspect_fpak_bytes()`.
+namespace floki_cache
+
+/// Canonical 7-byte `.fpak` magic (`"FPAK\0\r\n"`).
+pub const FPAK_MAGIC: [u8; 7] = ['F', 'P', 'A', 'K', 0, 13, 10]
+pub const FPAK_ENDIAN_LITTLE: u8 = 1
+pub const FPAK_FORMAT_VERSION: u32 = 1
+pub const FPAK_SUPERBLOCK_BYTES: u64 = 128
+pub const FPAK_DEFAULT_CHUNK_BYTES: u32 = 65536
+pub const FPAK_MIN_CHUNK_BYTES: u32 = 256
+pub const FPAK_MAX_CHUNK_BYTES: u32 = 16 * 1024 * 1024
+pub const FPAK_DEFAULT_MAX_RAW_BYTES: u64 = 64 * 1024 * 1024
+
+pub const FPAK_GDEFLATE_TILE_BYTES: u64 = 65536
+priv const FPAK_GDEFLATE_HEADER_BYTES: u64 = 16
+priv const FPAK_GDEFLATE_MAGIC: [u8; 4] = ['G', 'D', 'F', 'L']
+
+/// Logical asset kind stored in a `.fpak` container.
+@derive(Copy, Eq, Ord, Hash, std.Show, std.Json)
+pub enum AssetKind {
+    Meshlet,
+    TextureKtx2,
+    PcgRecipe,
+    Material,
+    Audio,
+    Shader,
+    Scene,
+    Binary,
+}
+
+pub fn AssetKind.code(kind: AssetKind) -> u8 {
+    match kind {
+        .Meshlet => 1,
+        .TextureKtx2 => 2,
+        .PcgRecipe => 3,
+        .Material => 4,
+        .Audio => 5,
+        .Shader => 6,
+        .Scene => 7,
+        .Binary => 8,
+    }
+}
+
+pub fn AssetKind.from_code(code: u8) -> AssetKind fails { FpakError } {
+    match code {
+        1 => .Meshlet,
+        2 => .TextureKtx2,
+        3 => .PcgRecipe,
+        4 => .Material,
+        5 => .Audio,
+        6 => .Shader,
+        7 => .Scene,
+        8 => .Binary,
+        _ => fail .CorruptStream { detail: "fpak.asset_kind" },
+    }
+}
+
+pub fn AssetKind.name(kind: AssetKind) -> str {
+    match kind {
+        .Meshlet => "meshlet",
+        .TextureKtx2 => "texture_ktx2",
+        .PcgRecipe => "pcg_recipe",
+        .Material => "material",
+        .Audio => "audio",
+        .Shader => "shader",
+        .Scene => "scene",
+        .Binary => "binary",
+    }
+}
+
+/// Per-chunk compression codec tag for `.fpak` blocks.
+@derive(Copy, Eq, Ord, Hash, std.Show, std.Json)
+pub enum FpakCodec {
+    Raw,
+    Zstd,
+    Deflate,
+    GDeflate,
+}
+
+pub fn FpakCodec.code(codec: FpakCodec) -> u8 {
+    match codec {
+        .Raw => 0,
+        .Zstd => 1,
+        .Deflate => 2,
+        .GDeflate => 3,
+    }
+}
+
+pub fn FpakCodec.from_code(code: u8) -> FpakCodec fails { FpakError } {
+    match code {
+        0 => .Raw,
+        1 => .Zstd,
+        2 => .Deflate,
+        3 => .GDeflate,
+        _ => fail .UnsupportedCodec { codec: code },
+    }
+}
+
+pub fn FpakCodec.name(codec: FpakCodec) -> str {
+    match codec {
+        .Raw => "raw",
+        .Zstd => "zstd",
+        .Deflate => "deflate",
+        .GDeflate => "gdeflate",
+    }
+}
+
+/// Error conditions returned by `.fpak` container encoding, decoding, and streaming reads.
+@derive(Eq, std.Show)
+pub enum FpakError {
+    InvalidMagic,
+    UnsupportedVersion { version: u32 },
+    UnsupportedEndianness { endianness: u8 },
+    UnsupportedCodec { codec: u8 },
+    Truncated { field: str },
+    TrailingBytes { count: u64 },
+    DecompressedLimitExceeded { limit: u64, declared: u64 },
+    CorruptStream { detail: str },
+    ChecksumMismatch { expected: u32, actual: u32 },
+    DigestMismatch { section: str, expected: str, actual: str },
+    ChunkNotFound { chunk_id: str },
+    AssetNotFound { path: str },
+    DuplicateAsset { path: str },
+    InvalidPath { path: str },
+    InvalidRange { offset: u64, length: u64, size: u64 },
+    ChunkIndexOutOfBounds { chunk_index: u32, chunk_count: u32 },
+    InvalidParam { field: str },
+}
+
+/// Metadata entry for one logical asset inside an `.fpak` archive.
+@derive(Eq)
+pub struct FpakAssetEntry {
+    pub path: str
+    pub path_hash: u64
+    pub kind: AssetKind
+    pub asset_hash: ChunkId
+    pub raw_bytes: u64
+    pub chunk_size: u32
+    pub chunks: Vec<ChunkId>
+}
+
+/// One deduplicated compressed chunk record stored inside an `.fpak` archive.
+@derive(Eq)
+pub struct FpakChunkRecord {
+    pub id: ChunkId
+    pub codec: FpakCodec
+    pub raw_bytes: u32
+    pub stored_bytes: u32
+    pub crc32c: u32
+    pub payload: Vec<u8>
+}
+
+/// Per-asset summary emitted by zero-decompress `inspect_fpak_bytes()`.
+@derive(Eq, std.Json)
+pub struct FpakAssetSummary {
+    pub path: str
+    pub kind: str
+    pub asset_hash: str
+    pub raw_bytes: u64
+    pub chunk_size: u32
+    pub chunk_count: u64
+}
+
+/// Deterministic zero-decompress inspection report produced directly from
+/// `.fpak` superblock, asset table, and chunk table metadata.
+@derive(Eq, std.Json)
+pub struct FpakInspection {
+    pub format_version: u32
+    pub asset_count: u64
+    pub unique_chunks: u64
+    pub logical_chunk_refs: u64
+    pub logical_raw_bytes: u64
+    pub unique_raw_bytes: u64
+    pub stored_payload_bytes: u64
+    pub total_archive_bytes: u64
+    pub dedup_ratio: f64
+    pub compression_ratio: f64
+    pub table_hash: str
+    pub file_hash: str
+    pub codecs_used: Vec<str>
+    pub assets: Vec<FpakAssetSummary>
+    pub integrity: str
+}
+
+pub fn FpakInspection.to_json(info: FpakInspection) -> str {
+    std.json.encode(info)
+}
+
+@derive(Copy, Eq)
+priv struct FpakChunkTableRow {
+    priv id: ChunkId
+    priv codec: FpakCodec
+    priv raw_bytes: u32
+    priv stored_bytes: u32
+    priv crc32c: u32
+    priv data_offset: u64
+}
+
+@derive(Eq)
+priv struct FpakSuperblock {
+    priv version: u32
+    priv flags: u16
+    priv asset_table_offset: u64
+    priv asset_table_len: u64
+    priv chunk_table_offset: u64
+    priv chunk_table_len: u64
+    priv chunk_data_offset: u64
+    priv chunk_data_len: u64
+    priv table_hash: ChunkId
+    priv file_hash: ChunkId
+}
+
+priv fn validate_asset_path(path: str) -> () fails { FpakError } {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") {
+        fail .InvalidPath { path: path.clone() }
+    }
+    for ch in path.chars() {
+        if ch == '\\' || ch == 0 || ch < 0x20u32 || ch == 0x7fu32 {
+            fail .InvalidPath { path: path.clone() }
+        }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            fail .InvalidPath { path: path.clone() }
+        }
+    }
+}
+
+/// Deterministic 64-bit path hash used for fast O(1) index lookup.
+pub fn fpak_path_hash(path: str) -> u64 {
+    std.hash.xxh64(path, 0x4650_414b_0001u64)
+}
+
+priv fn encode_gdeflate_block(raw: [u8]) -> Vec<u8> fails { FpakError } {
+    if raw.len() > std.u32.MAX.to_u64() {
+        fail .DecompressedLimitExceeded { limit: std.u32.MAX.to_u64(), declared: raw.len() }
+    }
+    let tile_bytes = FPAK_GDEFLATE_TILE_BYTES
+    let tile_count: u64 = if raw.is_empty() { 1 } else { (raw.len() + tile_bytes - 1) / tile_bytes }
+    if tile_count > 65535 {
+        fail .InvalidParam { field: "gdeflate.tile_count" }
+    }
+    let tile_lens = Vec.with_capacity<u32>(tile_count)
+    let tile_data = Vec.new<u8>()
+    for t in 0u64..tile_count {
+        let start = t * tile_bytes
+        let end = std.num.min(start + tile_bytes, raw.len())
+        let tile = if start < end { raw[start..end] } else { raw[0..0] }
+        let comp = std.compress.deflate.deflate(tile)
+        if comp.len() > std.u32.MAX.to_u64() {
+            fail .CorruptStream { detail: "gdeflate.tile_overflow" }
+        }
+        tile_lens.push(comp.len().to_u32())
+        for b in comp { tile_data.push(b) }
+    }
+    let crc = std.hash.crc32c(raw)
+    let out = Vec.with_capacity<u8>(FPAK_GDEFLATE_HEADER_BYTES + tile_count * 4 + tile_data.len())
+    for m in FPAK_GDEFLATE_MAGIC { out.push(m) }
+    out.push_u16_le(tile_count.to_u16())
+    out.push(16) // log2(65536)
+    out.push(0)
+    out.push_u32_le(raw.len().to_u32())
+    out.push_u32_le(crc)
+    for tl in tile_lens { out.push_u32_le(tl) }
+    for b in tile_data { out.push(b) }
+    out
+}
+
+priv fn decode_gdeflate_block(encoded: [u8], expected_raw_len: u64, max_raw_bytes: u64) -> Vec<u8> fails { FpakError } {
+    if encoded.len() < FPAK_GDEFLATE_HEADER_BYTES {
+        fail .Truncated { field: "gdeflate.header" }
+    }
+    for i in 0u64..4 {
+        if encoded[i] != FPAK_GDEFLATE_MAGIC[i] {
+            fail .CorruptStream { detail: "gdeflate.magic" }
+        }
+    }
+    let r = std.bytes.Reader.new(encoded[4..encoded.len()])
+    let .Some(tile_count_u16) = r.u16_le() else { fail .Truncated { field: "gdeflate.tile_count" } }
+    let .Some(tile_log2) = r.u8() else { fail .Truncated { field: "gdeflate.tile_log2" } }
+    let .Some(flags) = r.u8() else { fail .Truncated { field: "gdeflate.flags" } }
+    let .Some(declared_u32) = r.u32_le() else { fail .Truncated { field: "gdeflate.raw_len" } }
+    let .Some(expected_crc) = r.u32_le() else { fail .Truncated { field: "gdeflate.crc" } }
+    if tile_count_u16 == 0 || tile_log2 != 16 || flags != 0 {
+        fail .CorruptStream { detail: "gdeflate.header_fields" }
+    }
+    let declared = declared_u32.to_u64()
+    if declared > max_raw_bytes {
+        fail .DecompressedLimitExceeded { limit: max_raw_bytes, declared }
+    }
+    if declared != expected_raw_len {
+        fail .CorruptStream { detail: "gdeflate.raw_len_mismatch" }
+    }
+    let tile_count = tile_count_u16.to_u64()
+    let tile_lens = Vec.with_capacity<u64>(tile_count)
+    for _ in 0u64..tile_count {
+        let .Some(tl) = r.u32_le() else { fail .Truncated { field: "gdeflate.tile_len" } }
+        tile_lens.push(tl.to_u64())
+    }
+    let out = Vec.with_capacity<u8>(declared)
+    for t in 0u64..tile_count {
+        let .Some(slice) = r.take(tile_lens[t]) else { fail .Truncated { field: "gdeflate.tile_data" } }
+        let rem = if declared >= out.len() { declared - out.len() } else { 0 }
+        let tile_limit = std.num.min(FPAK_GDEFLATE_TILE_BYTES, rem)
+        let inflated = std.compress.deflate.inflate_raw(slice, tile_limit) catch {
+            _ => fail .CorruptStream { detail: "gdeflate.inflate" },
+        }
+        for b in inflated { out.push(b) }
+    }
+    if !r.is_empty() {
+        fail .TrailingBytes { count: r.remaining() }
+    }
+    if out.len() != declared {
+        fail .CorruptStream { detail: "gdeflate.decoded_len" }
+    }
+    let actual_crc = std.hash.crc32c(out.view_of())
+    if actual_crc != expected_crc {
+        fail .ChecksumMismatch { expected: expected_crc, actual: actual_crc }
+    }
+    out
+}
+
+/// Encode one `.fpak` chunk payload using the requested `FpakCodec`.
+pub fn encode_fpak_chunk(raw: [u8], codec: FpakCodec) -> Vec<u8> fails { FpakError } {
+    if raw.len() > std.u32.MAX.to_u64() {
+        fail .DecompressedLimitExceeded { limit: std.u32.MAX.to_u64(), declared: raw.len() }
+    }
+    match codec {
+        .Raw => {
+            let out = Vec.with_capacity<u8>(raw.len())
+            for b in raw { out.push(b) }
+            out
+        },
+        .Zstd => std.compress.zstd.compress(raw),
+        .Deflate => std.compress.deflate.deflate(raw),
+        .GDeflate => encode_gdeflate_block(raw)?,
+    }
+}
+
+/// Decode and CRC-32C/BLAKE3 verify one `.fpak` chunk payload under `max_raw_bytes`.
+pub fn decode_fpak_chunk(
+    payload: [u8],
+    codec: FpakCodec,
+    expected_raw_bytes: u32,
+    expected_crc32c: u32,
+    expected_id: ChunkId,
+    max_raw_bytes: u64,
+) -> Vec<u8> fails { FpakError } {
+    let declared = expected_raw_bytes.to_u64()
+    if declared > max_raw_bytes {
+        fail .DecompressedLimitExceeded { limit: max_raw_bytes, declared }
+    }
+    let decoded = match codec {
+        .Raw => {
+            if payload.len() < declared { fail .Truncated { field: "fpak.raw_chunk" } }
+            if payload.len() > declared { fail .TrailingBytes { count: payload.len() - declared } }
+            let out = Vec.with_capacity<u8>(declared)
+            for b in payload { out.push(b) }
+            out
+        },
+        .Zstd => std.compress.zstd.decompress(payload, declared) catch {
+            _ => fail .CorruptStream { detail: "fpak.zstd_decode" },
+        },
+        .Deflate => std.compress.deflate.inflate_raw(payload, declared) catch {
+            _ => fail .CorruptStream { detail: "fpak.deflate_decode" },
+        },
+        .GDeflate => decode_gdeflate_block(payload, declared, max_raw_bytes)?,
+    }
+    if decoded.len() != declared {
+        fail .CorruptStream { detail: "fpak.chunk_len_mismatch" }
+    }
+    let actual_crc = std.hash.crc32c(decoded.view_of())
+    if actual_crc != expected_crc32c {
+        fail .ChecksumMismatch { expected: expected_crc32c, actual: actual_crc }
+    }
+    let actual_id = ChunkId.from_bytes(decoded.view_of())
+    if actual_id != expected_id {
+        fail .DigestMismatch {
+            section: "fpak.chunk",
+            expected: expected_id.to_hex(),
+            actual: actual_id.to_hex(),
+        }
+    }
+    decoded
+}
+
+priv fn push_fpak_str(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn read_fpak_str(mut r: std.bytes.Reader, field: str) -> str fails { FpakError } {
+    let .Some(len_u32) = r.u32_le() else { fail .Truncated { field: field.clone() } }
+    let .Some(slice) = r.take(len_u32.to_u64()) else { fail .Truncated { field: field.clone() } }
+    std.text.from_utf8_slice(slice) catch { _ => fail .CorruptStream { detail: field.clone() } }
+}
+
+priv fn read_fpak_chunk_id(mut r: std.bytes.Reader, field: str) -> ChunkId fails { FpakError } {
+    let .Some(slice) = r.take(CHUNK_ID_BYTES) else { fail .Truncated { field: field.clone() } }
+    ChunkId.from_slice(slice) catch { _ => fail .Truncated { field: field.clone() } }
+}
+
+priv fn compute_fpak_file_hash(prefix96: [u8], body: [u8]) -> ChunkId {
+    let h = std.hash.Blake3.new()
+    h.update(prefix96)
+    h.update(body)
+    ChunkId { bytes: h.finish() }
+}
+
+priv fn compute_fpak_table_hash(asset_table: [u8], chunk_table: [u8]) -> ChunkId {
+    let h = std.hash.Blake3.new()
+    h.update(asset_table)
+    h.update(chunk_table)
+    ChunkId { bytes: h.finish() }
+}
+
+priv fn encode_asset_table(assets: [FpakAssetEntry]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(assets.len().to_u32())
+    for a in assets {
+        push_fpak_str(mut out, a.path)
+        out.push_u64_le(a.path_hash)
+        out.push(a.kind.code())
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        a.asset_hash.push_bytes(mut out)
+        out.push_u64_le(a.raw_bytes)
+        out.push_u32_le(a.chunk_size)
+        out.push_u32_le(a.chunks.len().to_u32())
+        for cid in a.chunks {
+            cid.push_bytes(mut out)
+        }
+    }
+    out
+}
+
+priv fn decode_asset_table(bytes: [u8]) -> Vec<FpakAssetEntry> fails { FpakError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(count_u32) = r.u32_le() else { fail .Truncated { field: "fpak.asset_count" } }
+    let count = count_u32.to_u64()
+    let out = Vec.with_capacity<FpakAssetEntry>(count)
+    let seen = Set.new<str>()
+    for _ in 0u64..count {
+        let path = read_fpak_str(mut r, "fpak.asset.path")?
+        validate_asset_path(path)?
+        if !seen.insert(path.clone()) {
+            fail .DuplicateAsset { path }
+        }
+        let .Some(path_hash) = r.u64_le() else { fail .Truncated { field: "fpak.asset.path_hash" } }
+        if path_hash != fpak_path_hash(path) {
+            fail .CorruptStream { detail: "fpak.asset.path_hash" }
+        }
+        let .Some(kind_code) = r.u8() else { fail .Truncated { field: "fpak.asset.kind" } }
+        let kind = AssetKind.from_code(kind_code)?
+        let .Some(p0) = r.u8() else { fail .Truncated { field: "fpak.asset.pad" } }
+        let .Some(p1) = r.u8() else { fail .Truncated { field: "fpak.asset.pad" } }
+        let .Some(p2) = r.u8() else { fail .Truncated { field: "fpak.asset.pad" } }
+        if p0 != 0 || p1 != 0 || p2 != 0 {
+            fail .CorruptStream { detail: "fpak.asset.pad" }
+        }
+        let asset_hash = read_fpak_chunk_id(mut r, "fpak.asset.hash")?
+        let .Some(raw_bytes) = r.u64_le() else { fail .Truncated { field: "fpak.asset.raw_bytes" } }
+        let .Some(chunk_size) = r.u32_le() else { fail .Truncated { field: "fpak.asset.chunk_size" } }
+        if chunk_size < FPAK_MIN_CHUNK_BYTES || chunk_size > FPAK_MAX_CHUNK_BYTES {
+            fail .InvalidParam { field: "fpak.asset.chunk_size" }
+        }
+        let .Some(chunk_count_u32) = r.u32_le() else { fail .Truncated { field: "fpak.asset.chunk_count" } }
+        let chunk_count = chunk_count_u32.to_u64()
+        let expected_chunks: u64 = if raw_bytes == 0 {
+            1
+        } else {
+            (raw_bytes + chunk_size.to_u64() - 1) / chunk_size.to_u64()
+        }
+        if chunk_count != expected_chunks {
+            fail .CorruptStream { detail: "fpak.asset.chunk_count" }
+        }
+        let chunks = Vec.with_capacity<ChunkId>(chunk_count)
+        for _ in 0u64..chunk_count {
+            chunks.push(read_fpak_chunk_id(mut r, "fpak.asset.chunk_id")?)
+        }
+        out.push(FpakAssetEntry {
+            path,
+            path_hash,
+            kind,
+            asset_hash,
+            raw_bytes,
+            chunk_size,
+            chunks: move chunks,
+        })
+    }
+    if !r.is_empty() {
+        fail .TrailingBytes { count: r.remaining() }
+    }
+    out
+}
+
+priv fn parse_fpak_superblock(bytes: [u8]) -> FpakSuperblock fails { FpakError } {
+    if bytes.len() < FPAK_SUPERBLOCK_BYTES {
+        fail .Truncated { field: "fpak.superblock" }
+    }
+    for i in 0u64..7 {
+        if bytes[i] != FPAK_MAGIC[i] { fail .InvalidMagic }
+    }
+    let endian = bytes[7]
+    if endian != FPAK_ENDIAN_LITTLE {
+        fail .UnsupportedEndianness { endianness: endian }
+    }
+    let r = std.bytes.Reader.new(bytes[8..FPAK_SUPERBLOCK_BYTES])
+    let .Some(version) = r.u32_le() else { fail .Truncated { field: "fpak.version" } }
+    if version != FPAK_FORMAT_VERSION { fail .UnsupportedVersion { version } }
+    let .Some(flags) = r.u16_le() else { fail .Truncated { field: "fpak.flags" } }
+    if flags != 0 { fail .CorruptStream { detail: "fpak.flags" } }
+    let .Some(reserved) = r.u16_le() else { fail .Truncated { field: "fpak.reserved" } }
+    if reserved != 0 { fail .CorruptStream { detail: "fpak.reserved" } }
+    let .Some(asset_table_offset) = r.u64_le() else { fail .Truncated { field: "fpak.asset_table_offset" } }
+    let .Some(asset_table_len) = r.u64_le() else { fail .Truncated { field: "fpak.asset_table_len" } }
+    let .Some(chunk_table_offset) = r.u64_le() else { fail .Truncated { field: "fpak.chunk_table_offset" } }
+    let .Some(chunk_table_len) = r.u64_le() else { fail .Truncated { field: "fpak.chunk_table_len" } }
+    let .Some(chunk_data_offset) = r.u64_le() else { fail .Truncated { field: "fpak.chunk_data_offset" } }
+    let .Some(chunk_data_len) = r.u64_le() else { fail .Truncated { field: "fpak.chunk_data_len" } }
+    let table_hash = read_fpak_chunk_id(mut r, "fpak.table_hash")?
+    let file_hash = read_fpak_chunk_id(mut r, "fpak.file_hash")?
+
+    let total = bytes.len()
+    if asset_table_offset != FPAK_SUPERBLOCK_BYTES {
+        fail .CorruptStream { detail: "fpak.asset_table_offset" }
+    }
+    let at_end = std.u64.checked_add(asset_table_offset, asset_table_len) catch {
+        _ => fail .CorruptStream { detail: "fpak.bounds" },
+    }
+    if at_end > total || chunk_table_offset != at_end {
+        fail .Truncated { field: "fpak.asset_table" }
+    }
+    let ct_end = std.u64.checked_add(chunk_table_offset, chunk_table_len) catch {
+        _ => fail .CorruptStream { detail: "fpak.bounds" },
+    }
+    if ct_end > total || chunk_data_offset != ct_end {
+        fail .Truncated { field: "fpak.chunk_table" }
+    }
+    let cd_end = std.u64.checked_add(chunk_data_offset, chunk_data_len) catch {
+        _ => fail .CorruptStream { detail: "fpak.bounds" },
+    }
+    if cd_end > total { fail .Truncated { field: "fpak.chunk_data" } }
+    if cd_end < total { fail .TrailingBytes { count: total - cd_end } }
+
+    let actual_file_hash = compute_fpak_file_hash(bytes[0..96], bytes[FPAK_SUPERBLOCK_BYTES..total])
+    if actual_file_hash != file_hash {
+        fail .DigestMismatch {
+            section: "file",
+            expected: file_hash.to_hex(),
+            actual: actual_file_hash.to_hex(),
+        }
+    }
+
+    let at_slice = bytes[asset_table_offset..at_end]
+    let ct_slice = bytes[chunk_table_offset..ct_end]
+    let actual_table_hash = compute_fpak_table_hash(at_slice, ct_slice)
+    if actual_table_hash != table_hash {
+        fail .DigestMismatch {
+            section: "tables",
+            expected: table_hash.to_hex(),
+            actual: actual_table_hash.to_hex(),
+        }
+    }
+
+    FpakSuperblock {
+        version,
+        flags,
+        asset_table_offset,
+        asset_table_len,
+        chunk_table_offset,
+        chunk_table_len,
+        chunk_data_offset,
+        chunk_data_len,
+        table_hash,
+        file_hash,
+    }
+}
+
+priv fn parse_fpak_chunk_table(table_bytes: [u8], chunk_data_len: u64) -> Vec<FpakChunkTableRow> fails { FpakError } {
+    let r = std.bytes.Reader.new(table_bytes)
+    let .Some(count_u32) = r.u32_le() else { fail .Truncated { field: "fpak.chunk_table.count" } }
+    let count = count_u32.to_u64()
+    if r.remaining() != count * 56 {
+        fail .CorruptStream { detail: "fpak.chunk_table.size" }
+    }
+    let rows = Vec.with_capacity<FpakChunkTableRow>(count)
+    for _ in 0u64..count {
+        let id = read_fpak_chunk_id(mut r, "fpak.chunk_table.id")?
+        let .Some(codec_code) = r.u8() else { fail .Truncated { field: "fpak.chunk_table.codec" } }
+        let codec = FpakCodec.from_code(codec_code)?
+        let .Some(p0) = r.u8() else { fail .Truncated { field: "fpak.chunk_table.pad" } }
+        let .Some(p1) = r.u8() else { fail .Truncated { field: "fpak.chunk_table.pad" } }
+        let .Some(p2) = r.u8() else { fail .Truncated { field: "fpak.chunk_table.pad" } }
+        if p0 != 0 || p1 != 0 || p2 != 0 {
+            fail .CorruptStream { detail: "fpak.chunk_table.pad" }
+        }
+        let .Some(raw_bytes) = r.u32_le() else { fail .Truncated { field: "fpak.chunk_table.raw_bytes" } }
+        let .Some(stored_bytes) = r.u32_le() else { fail .Truncated { field: "fpak.chunk_table.stored_bytes" } }
+        let .Some(crc32c) = r.u32_le() else { fail .Truncated { field: "fpak.chunk_table.crc32c" } }
+        let .Some(data_offset) = r.u64_le() else { fail .Truncated { field: "fpak.chunk_table.offset" } }
+        let end = std.u64.checked_add(data_offset, stored_bytes.to_u64()) catch {
+            _ => fail .CorruptStream { detail: "fpak.chunk_table.offset_overflow" },
+        }
+        if end > chunk_data_len {
+            fail .Truncated { field: "fpak.chunk_table.bounds" }
+        }
+        rows.push(FpakChunkTableRow { id, codec, raw_bytes, stored_bytes, crc32c, data_offset })
+    }
+    rows
+}
+
+/// Content-addressed chunked `.fpak` v1 streaming asset archive with O(1)
+/// path and BLAKE3 lookup, automatic chunk deduplication, and range streaming.
+pub struct FpakArchive {
+    priv assets: Vec<FpakAssetEntry>
+    priv path_index: Map<str, u64>
+    priv hash_index: Map<ChunkId, u64>
+    priv chunk_order: Vec<ChunkId>
+    priv chunks: Map<ChunkId, FpakChunkRecord>
+}
+
+pub fn FpakArchive.new() -> FpakArchive {
+    FpakArchive {
+        assets: Vec.new<FpakAssetEntry>(),
+        path_index: Map.new<str, u64>(),
+        hash_index: Map.new<ChunkId, u64>(),
+        chunk_order: Vec.new<ChunkId>(),
+        chunks: Map.new<ChunkId, FpakChunkRecord>(),
+    }
+}
+
+pub fn FpakArchive.asset_count(a: FpakArchive) -> u64 { a.assets.len() }
+pub fn FpakArchive.unique_chunk_count(a: FpakArchive) -> u64 { a.chunk_order.len() }
+pub fn FpakArchive.assets(a: FpakArchive) -> [FpakAssetEntry] { a.assets.view_of() }
+
+/// O(1) lookup of an asset entry by canonical logical path.
+pub fn FpakArchive.lookup_path(a: FpakArchive, path: str) -> Option<view FpakAssetEntry> {
+    let .Some(idx) = a.path_index.lookup(path) else { return .None }
+    a.assets.get_view(idx)
+}
+
+/// O(1) lookup of the first asset entry matching a full-asset BLAKE3 digest.
+pub fn FpakArchive.lookup_hash(a: FpakArchive, asset_hash: ChunkId) -> Option<view FpakAssetEntry> {
+    let .Some(idx) = a.hash_index.lookup(asset_hash) else { return .None }
+    a.assets.get_view(idx)
+}
+
+/// Add a logical asset to the archive using default 64 KiB chunk stride and `codec`.
+pub fn FpakArchive.add_asset(
+    mut a: FpakArchive,
+    path: str,
+    kind: AssetKind,
+    data: [u8],
+    codec: FpakCodec,
+) -> ChunkId fails { FpakError } {
+    a.add_asset_chunked(path, kind, data, codec, FPAK_DEFAULT_CHUNK_BYTES)?
+}
+
+/// Add a logical asset split into fixed-stride `chunk_size` BLAKE3 chunks.
+/// Identical chunks automatically deduplicate with zero additional payload bytes.
+pub fn FpakArchive.add_asset_chunked(
+    mut a: FpakArchive,
+    path: str,
+    kind: AssetKind,
+    data: [u8],
+    codec: FpakCodec,
+    chunk_size: u32,
+) -> ChunkId fails { FpakError } {
+    validate_asset_path(path)?
+    if a.path_index.contains(path) {
+        fail .DuplicateAsset { path: path.clone() }
+    }
+    if chunk_size < FPAK_MIN_CHUNK_BYTES || chunk_size > FPAK_MAX_CHUNK_BYTES {
+        fail .InvalidParam { field: "chunk_size" }
+    }
+
+    let asset_hash = ChunkId.from_bytes(data)
+    let stride = chunk_size.to_u64()
+    let chunk_count: u64 = if data.is_empty() { 1 } else { (data.len() + stride - 1) / stride }
+    let chunk_ids = Vec.with_capacity<ChunkId>(chunk_count)
+
+    for c in 0u64..chunk_count {
+        let start = c * stride
+        let end = std.num.min(start + stride, data.len())
+        let slice = if start < end { data[start..end] } else { data[0..0] }
+        let cid = ChunkId.from_bytes(slice)
+        if a.chunks.get_view(cid) is .Some(existing) {
+            if existing.raw_bytes.to_u64() != slice.len() {
+                fail .CorruptStream { detail: "fpak.chunk_len_collision" }
+            }
+        } else {
+            let encoded = encode_fpak_chunk(slice, codec)?
+            let stored_bytes = encoded.len().to_u32()
+            let crc = std.hash.crc32c(slice)
+            a.chunk_order.push(cid)
+            a.chunks.insert(cid, FpakChunkRecord {
+                id: cid,
+                codec,
+                raw_bytes: slice.len().to_u32(),
+                stored_bytes,
+                crc32c: crc,
+                payload: move encoded,
+            })
+        }
+        chunk_ids.push(cid)
+    }
+
+    let idx = a.assets.len()
+    a.assets.push(FpakAssetEntry {
+        path: path.clone(),
+        path_hash: fpak_path_hash(path),
+        kind,
+        asset_hash,
+        raw_bytes: data.len(),
+        chunk_size,
+        chunks: move chunk_ids,
+    })
+    a.path_index.insert(path.clone(), idx)
+    if !a.hash_index.contains(asset_hash) {
+        a.hash_index.insert(asset_hash, idx)
+    }
+    asset_hash
+}
+
+/// Decompress and BLAKE3-verify a single chunk by `ChunkId`.
+pub fn FpakArchive.read_chunk(a: FpakArchive, id: ChunkId, max_raw_bytes: u64) -> Vec<u8> fails { FpakError } {
+    let .Some(rec) = a.chunks.get_view(id) else {
+        fail .ChunkNotFound { chunk_id: id.to_hex() }
+    }
+    decode_fpak_chunk(rec.payload.view_of(), rec.codec, rec.raw_bytes, rec.crc32c, rec.id, max_raw_bytes)?
+}
+
+/// Streaming read of one verified chunk `chunk_index` of `path` without touching sibling chunks.
+pub fn FpakArchive.read_asset_chunk(a: FpakArchive, path: str, chunk_index: u32) -> Vec<u8> fails { FpakError } {
+    let .Some(entry) = a.lookup_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let idx = chunk_index.to_u64()
+    if idx >= entry.chunks.len() {
+        fail .ChunkIndexOutOfBounds { chunk_index, chunk_count: entry.chunks.len().to_u32() }
+    }
+    a.read_chunk(entry.chunks[idx], FPAK_DEFAULT_MAX_RAW_BYTES)?
+}
+
+/// Streaming byte-range read `[offset, offset + length)` decompressing ONLY the
+/// chunks overlapping the requested range.
+pub fn FpakArchive.read_asset_range(
+    a: FpakArchive,
+    path: str,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> fails { FpakError } {
+    let .Some(entry) = a.lookup_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let end = std.u64.checked_add(offset, length) catch {
+        _ => fail .InvalidRange { offset, length, size: entry.raw_bytes },
+    }
+    if end > entry.raw_bytes {
+        fail .InvalidRange { offset, length, size: entry.raw_bytes }
+    }
+    if length == 0 {
+        return Vec.new<u8>()
+    }
+    let stride = entry.chunk_size.to_u64()
+    let first_chunk = offset / stride
+    let last_chunk = (end - 1) / stride
+    let out = Vec.with_capacity<u8>(length)
+    for c in first_chunk..=last_chunk {
+        let chunk_data = a.read_chunk(entry.chunks[c], FPAK_DEFAULT_MAX_RAW_BYTES)?
+        let chunk_start = c * stride
+        let local_start = if offset > chunk_start { offset - chunk_start } else { 0 }
+        let local_end = std.num.min(chunk_data.len(), end - chunk_start)
+        for i in local_start..local_end {
+            out.push(chunk_data[i])
+        }
+    }
+    out
+}
+
+/// Read, reconstruct, and verify the full asset payload and full-asset BLAKE3 digest.
+pub fn FpakArchive.read_asset(a: FpakArchive, path: str) -> Vec<u8> fails { FpakError } {
+    let .Some(entry) = a.lookup_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let data = a.read_asset_range(path, 0, entry.raw_bytes)?
+    let actual = ChunkId.from_bytes(data.view_of())
+    if actual != entry.asset_hash {
+        fail .DigestMismatch {
+            section: "fpak.asset",
+            expected: entry.asset_hash.to_hex(),
+            actual: actual.to_hex(),
+        }
+    }
+    data
+}
+
+/// Deterministically serialize this `.fpak` v1 archive into canonical little-endian bytes.
+pub fn FpakArchive.encode_bytes(a: FpakArchive) -> Vec<u8> {
+    // Sort assets canonically by path so archive bytes are independent of insertion order.
+    let sorted_assets = a.assets.clone()
+    sorted_assets.sort_by { x, y =>
+        if x.path < y.path { .Less }
+        else if x.path > y.path { .Greater }
+        else { .Equal }
+    }
+    let asset_table = encode_asset_table(sorted_assets.view_of())
+
+    let chunk_table = Vec.with_capacity<u8>(4 + a.chunk_order.len() * 56)
+    let chunk_data = Vec.new<u8>()
+    chunk_table.push_u32_le(a.chunk_order.len().to_u32())
+
+    for cid in a.chunk_order {
+        let .Some(rec) = a.chunks.get_view(cid) else { continue }
+        let data_offset = chunk_data.len()
+        rec.id.push_bytes(mut chunk_table)
+        chunk_table.push(rec.codec.code())
+        chunk_table.push(0)
+        chunk_table.push(0)
+        chunk_table.push(0)
+        chunk_table.push_u32_le(rec.raw_bytes)
+        chunk_table.push_u32_le(rec.stored_bytes)
+        chunk_table.push_u32_le(rec.crc32c)
+        chunk_table.push_u64_le(data_offset)
+        for b in rec.payload { chunk_data.push(b) }
+    }
+
+    let table_hash = compute_fpak_table_hash(asset_table.view_of(), chunk_table.view_of())
+    let asset_table_offset = FPAK_SUPERBLOCK_BYTES
+    let asset_table_len = asset_table.len()
+    let chunk_table_offset = asset_table_offset + asset_table_len
+    let chunk_table_len = chunk_table.len()
+    let chunk_data_offset = chunk_table_offset + chunk_table_len
+    let chunk_data_len = chunk_data.len()
+
+    let prefix96 = Vec.with_capacity<u8>(96)
+    for m in FPAK_MAGIC { prefix96.push(m) }
+    prefix96.push(FPAK_ENDIAN_LITTLE)
+    prefix96.push_u32_le(FPAK_FORMAT_VERSION)
+    prefix96.push_u16_le(0)
+    prefix96.push_u16_le(0)
+    prefix96.push_u64_le(asset_table_offset)
+    prefix96.push_u64_le(asset_table_len)
+    prefix96.push_u64_le(chunk_table_offset)
+    prefix96.push_u64_le(chunk_table_len)
+    prefix96.push_u64_le(chunk_data_offset)
+    prefix96.push_u64_le(chunk_data_len)
+    table_hash.push_bytes(mut prefix96)
+
+    let body = Vec.with_capacity<u8>(asset_table_len + chunk_table_len + chunk_data_len)
+    for b in asset_table { body.push(b) }
+    for b in chunk_table { body.push(b) }
+    for b in chunk_data { body.push(b) }
+
+    let file_hash = compute_fpak_file_hash(prefix96.view_of(), body.view_of())
+
+    let out = Vec.with_capacity<u8>(FPAK_SUPERBLOCK_BYTES + body.len())
+    for b in prefix96 { out.push(b) }
+    file_hash.push_bytes(mut out)
+    for b in body { out.push(b) }
+    out
+}
+
+/// Zero-decompress `.fpak` v1 inspection: verifies the 128-byte superblock,
+/// whole-file BLAKE3, table BLAKE3, asset table, and chunk table metadata
+/// without decompressing any chunk payloads.
+pub fn inspect_fpak_bytes(bytes: [u8]) -> FpakInspection fails { FpakError } {
+    let sb = parse_fpak_superblock(bytes)?
+    let at_slice = bytes[sb.asset_table_offset..(sb.asset_table_offset + sb.asset_table_len)]
+    let ct_slice = bytes[sb.chunk_table_offset..(sb.chunk_table_offset + sb.chunk_table_len)]
+    let assets = decode_asset_table(at_slice)?
+    let rows = parse_fpak_chunk_table(ct_slice, sb.chunk_data_len)?
+
+    let chunk_map = Map.new<ChunkId, FpakChunkTableRow>()
+    let unique_raw_bytes: u64 = 0
+    let stored_payload_bytes: u64 = 0
+    let codec_flags = Vec.filled<bool>(4, false)
+
+    for row in rows {
+        if chunk_map.contains(row.id) {
+            fail .CorruptStream { detail: "fpak.duplicate_chunk_id" }
+        }
+        chunk_map.insert(row.id, row)
+        unique_raw_bytes += row.raw_bytes.to_u64()
+        stored_payload_bytes += row.stored_bytes.to_u64()
+        codec_flags[row.codec.code().to_u64()] = true
+    }
+
+    let logical_chunk_refs: u64 = 0
+    let logical_raw_bytes: u64 = 0
+    let summaries = Vec.with_capacity<FpakAssetSummary>(assets.len())
+
+    for asset in assets {
+        let sum_raw: u64 = 0
+        for cid in asset.chunks {
+            let .Some(row) = chunk_map.lookup(cid) else {
+                fail .ChunkNotFound { chunk_id: cid.to_hex() }
+            }
+            logical_chunk_refs += 1
+            sum_raw += row.raw_bytes.to_u64()
+        }
+        if sum_raw != asset.raw_bytes {
+            fail .CorruptStream { detail: "fpak.asset_chunk_sum" }
+        }
+        logical_raw_bytes += asset.raw_bytes
+        summaries.push(FpakAssetSummary {
+            path: asset.path.clone(),
+            kind: asset.kind.name(),
+            asset_hash: asset.asset_hash.to_hex(),
+            raw_bytes: asset.raw_bytes,
+            chunk_size: asset.chunk_size,
+            chunk_count: asset.chunks.len(),
+        })
+    }
+
+    let all_codecs: [FpakCodec; 4] = [.Raw, .Zstd, .Deflate, .GDeflate]
+    let codecs_used = Vec.new<str>()
+    for i in 0u64..4 {
+        if codec_flags[i] {
+            codecs_used.push(all_codecs[i].name())
+        }
+    }
+
+    let dedup_ratio = if unique_raw_bytes > 0 {
+        logical_raw_bytes.to_f64() / unique_raw_bytes.to_f64()
+    } else {
+        1.0
+    }
+    let compression_ratio = if stored_payload_bytes > 0 {
+        logical_raw_bytes.to_f64() / stored_payload_bytes.to_f64()
+    } else {
+        1.0
+    }
+
+    FpakInspection {
+        format_version: sb.version,
+        asset_count: summaries.len(),
+        unique_chunks: rows.len(),
+        logical_chunk_refs,
+        logical_raw_bytes,
+        unique_raw_bytes,
+        stored_payload_bytes,
+        total_archive_bytes: bytes.len(),
+        dedup_ratio,
+        compression_ratio,
+        table_hash: sb.table_hash.to_hex(),
+        file_hash: sb.file_hash.to_hex(),
+        codecs_used: move codecs_used,
+        assets: move summaries,
+        integrity: "VERIFIED",
+    }
+}
+
+/// Streaming byte-range read directly from an encoded `.fpak` buffer: validates
+/// headers and tables, locates `path`, and decompresses ONLY the chunks overlapping
+/// `[offset, offset + length)` without decoding unrelated assets or chunks.
+pub fn read_fpak_range_from_bytes(
+    bytes: [u8],
+    path: str,
+    offset: u64,
+    length: u64,
+    max_chunk_bytes: u64,
+) -> Vec<u8> fails { FpakError } {
+    let sb = parse_fpak_superblock(bytes)?
+    let at_slice = bytes[sb.asset_table_offset..(sb.asset_table_offset + sb.asset_table_len)]
+    let ct_slice = bytes[sb.chunk_table_offset..(sb.chunk_table_offset + sb.chunk_table_len)]
+    let data_slice = bytes[sb.chunk_data_offset..(sb.chunk_data_offset + sb.chunk_data_len)]
+    let assets = decode_asset_table(at_slice)?
+    let rows = parse_fpak_chunk_table(ct_slice, sb.chunk_data_len)?
+
+    let target_hash = fpak_path_hash(path)
+    let found: Option<u64> = .None
+    for i in 0u64..assets.len() {
+        if assets[i].path_hash == target_hash && assets[i].path == path {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let entry = assets[idx]
+    let end = std.u64.checked_add(offset, length) catch {
+        _ => fail .InvalidRange { offset, length, size: entry.raw_bytes },
+    }
+    if end > entry.raw_bytes {
+        fail .InvalidRange { offset, length, size: entry.raw_bytes }
+    }
+    if length == 0 {
+        return Vec.new<u8>()
+    }
+
+    let row_map = Map.new<ChunkId, FpakChunkTableRow>()
+    for row in rows { row_map.insert(row.id, row) }
+
+    let stride = entry.chunk_size.to_u64()
+    let first_chunk = offset / stride
+    let last_chunk = (end - 1) / stride
+    let out = Vec.with_capacity<u8>(length)
+    for c in first_chunk..=last_chunk {
+        let cid = entry.chunks[c]
+        let .Some(row) = row_map.lookup(cid) else {
+            fail .ChunkNotFound { chunk_id: cid.to_hex() }
+        }
+        let c_slice = data_slice[row.data_offset..(row.data_offset + row.stored_bytes.to_u64())]
+        let decoded = decode_fpak_chunk(c_slice, row.codec, row.raw_bytes, row.crc32c, row.id, max_chunk_bytes)?
+        let chunk_start = c * stride
+        let local_start = if offset > chunk_start { offset - chunk_start } else { 0 }
+        let local_end = std.num.min(decoded.len(), end - chunk_start)
+        for j in local_start..local_end {
+            out.push(decoded[j])
+        }
+    }
+    out
+}
+
+/// Decode and fully BLAKE3-verify every asset and chunk in a `.fpak` v1 archive.
+pub fn FpakArchive.decode_bytes(bytes: [u8], max_chunk_bytes: u64) -> FpakArchive fails { FpakError } {
+    let sb = parse_fpak_superblock(bytes)?
+    let at_slice = bytes[sb.asset_table_offset..(sb.asset_table_offset + sb.asset_table_len)]
+    let ct_slice = bytes[sb.chunk_table_offset..(sb.chunk_table_offset + sb.chunk_table_len)]
+    let data_slice = bytes[sb.chunk_data_offset..(sb.chunk_data_offset + sb.chunk_data_len)]
+    let assets = decode_asset_table(at_slice)?
+    let rows = parse_fpak_chunk_table(ct_slice, sb.chunk_data_len)?
+
+    let chunk_order = Vec.with_capacity<ChunkId>(rows.len())
+    let chunks = Map.new<ChunkId, FpakChunkRecord>()
+    for row in rows {
+        if chunks.contains(row.id) {
+            fail .CorruptStream { detail: "fpak.duplicate_chunk_id" }
+        }
+        let start = row.data_offset
+        let end = start + row.stored_bytes.to_u64()
+        let payload_slice = data_slice[start..end]
+        // Verify every chunk decompresses under max_chunk_bytes and matches CRC-32C + BLAKE3.
+        let _ = decode_fpak_chunk(payload_slice, row.codec, row.raw_bytes, row.crc32c, row.id, max_chunk_bytes)?
+        let payload = Vec.with_capacity<u8>(payload_slice.len())
+        for b in payload_slice { payload.push(b) }
+        chunk_order.push(row.id)
+        chunks.insert(row.id, FpakChunkRecord {
+            id: row.id,
+            codec: row.codec,
+            raw_bytes: row.raw_bytes,
+            stored_bytes: row.stored_bytes,
+            crc32c: row.crc32c,
+            payload: move payload,
+        })
+    }
+
+    let path_index = Map.new<str, u64>()
+    let hash_index = Map.new<ChunkId, u64>()
+    for i in 0u64..assets.len() {
+        let sum_raw: u64 = 0
+        for cid in assets[i].chunks {
+            let .Some(rec) = chunks.get_view(cid) else {
+                fail .ChunkNotFound { chunk_id: cid.to_hex() }
+            }
+            sum_raw += rec.raw_bytes.to_u64()
+        }
+        if sum_raw != assets[i].raw_bytes {
+            fail .CorruptStream { detail: "fpak.asset_chunk_sum" }
+        }
+        path_index.insert(assets[i].path.clone(), i)
+        if !hash_index.contains(assets[i].asset_hash) {
+            hash_index.insert(assets[i].asset_hash, i)
+        }
+    }
+
+    let archive = FpakArchive {
+        assets: move assets,
+        path_index: move path_index,
+        hash_index: move hash_index,
+        chunk_order: move chunk_order,
+        chunks: move chunks,
+    }
+    // Verify full-asset BLAKE3 digests across all reconstructed assets.
+    for i in 0u64..archive.assets.len() {
+        let _ = archive.read_asset(archive.assets[i].path)?
+    }
+    archive
+}
