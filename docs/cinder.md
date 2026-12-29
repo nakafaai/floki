@@ -40,10 +40,10 @@ For a 180-degree shutter centred in each frame, use times `(frame + 0.25 + (stra
 The [source model](../pkg/physics/cinder.blood) reconstructs the last 192 parcel ages at 240 Hz. It includes a history before the first exposure, so the first frame sees a burning fire. Each sample starts from its absolute shutter time. The order of frame requests has no effect on a later frame.
 
 1. A fissure releases preheated volatiles into a moving air stream. The [billet coordinates](../pkg/render/cinder_fuel.blood) locate a dozen outlets on the wood, including two smouldering sources. Each outlet sets a diameter, a fuel flow and a lateral exit velocity.
-2. Entrained air supplies oxygen and raises the heat capacity of the mixture. The reaction consumes available fuel and oxygen. Radiation and cooling remove energy from the gas.
-3. Buoyancy accelerates the mixture through a cross-draft and two interacting eddies. A gust reaches each vent at a different time as it crosses the fuel bed. Hot, lean gas consumes some of its soot. The remaining carbon follows the flow.
-4. The [medium builder](../pkg/render/cinder_volume.blood) distributes soot and radiance over curved sections. It intersects each grid row with the rotated bounds of the section before evaluating the kernel. A rich jet concentrates emission along two stretched edges. The thinnest sections use four samples across each cell to reduce changes in optical mass during motion.
-5. In the two smouldering streams, a fraction of the soot curls away from the rising plume into a narrower filament. The two parts share the original extinction and light. The cool gas scatters blue-grey light and picks up a warmer tint near the hearth.
+2. Entrained air supplies oxygen and raises the heat capacity of the mixture. The reaction consumes fuel and oxygen. Blue emission follows the power released in fresh gas. As more of the charge burns, soot forms and its thermal radiation becomes dominant. Smouldering wood releases soot from the start.
+3. Buoyancy carries the gas through the cross-draft. Two smaller rolls travel up through the larger eddies, changing both the velocity of the gas and the rate at which it entrains air. All outlets sample those rolls at the same world position and time. Radiation and cooling remove heat. Hot, lean gas consumes some of its soot.
+4. The [medium builder](../pkg/render/cinder_volume.blood) distributes soot and radiance over curved sections. A rich jet burns along two exposed lips around a dimmer centre. Strain moves energy between the lips while preserving the integral across the section. The thinnest sections use four samples across each cell to reduce changes in optical mass during motion.
+5. Two smouldering outlets on opposite sides of the fire release cool smoke. A fraction of the soot curls away from each rising plume into a narrower filament. The two parts share the original extinction and light. The cool gas scatters blue-grey light and picks up a warmer tint near the hearth.
 
 The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg use [NIST wood crib data](https://www.nist.gov/el/fcd/multiple-item-transient-combustion-calorimetry/test142woodcribr1). The mass extinction coefficient of 8,700 m²/kg follows the [FDS technical reference](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.1018e6.pdf#page=113). These values set the scale of the model. The pressure history, entrainment, soot formation and oxidation rates are artistic controls. This reduced model does not predict fire safety or solve the full pressure field.
 
@@ -51,7 +51,7 @@ The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg u
 
 The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith and branching checks that cross uneven growth rings. Only parts of the open fractures emit light. The sawn ends and axial surface share their rim, including the torn shoulder on the near end.
 
-Each [piece of charcoal](../pkg/render/cinder_bark.blood) closes around a raised top, four chipped walls and a buried underside. Fibre bundles continue through cross-cuts. A drying check can end inside one piece. The surface normals follow the local tangents up to the edge of each fracture. Narrow [layers of ash](../pkg/render/cinder_peel.blood) curl away from the ridges. The pressure pulse separates the two sides of the main fissure and exposes a hot inner wall beneath a cooler rim.
+Each [piece of charcoal](../pkg/render/cinder_bark.blood) closes around a raised top, four chipped walls and a buried underside. Local swelling spreads and compresses the fibres around the main fissure. The bundles continue through cross-cuts, and a drying check can end inside one piece. The surface normals follow the local tangents up to the edge of each fracture. Narrow [layers of ash](../pkg/render/cinder_peel.blood) curl away from the ridges. The pressure pulse separates the two sides of the main fissure and exposes a hot inner wall beneath a cooler rim.
 
 [Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. Oxidation thins the carbon and returns heat to its surface. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
 
@@ -71,7 +71,9 @@ blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/cinder_tests.bl
 blood --frozen test pkg/render/cinder_wood_tests.blood pkg/render/cinder_volume_tests.blood --engine native
 ```
 
-These CPU checks cover energy and oxygen, repeatable time sampling, spectral response, integration of a curved packet, the volume boundary, closure of the ash and charcoal meshes, spark flight, framing and geometric sight lines. The framing tests project gas and spark centres. Inspect the rendered exposures to judge the full width of a tongue of flame, visibility through smoke and motion blur.
+The [reaction tests](../pkg/physics/cinder_tests.blood) cover energy, oxygen, soot growth, the divergence of the smaller rolls and repeatable time sampling. The [medium tests](../pkg/render/cinder_volume_tests.blood) reverse the strain, distinguish fresh gas from scattering smoke and check the integral of each band. A host that grades smoke by colour should preserve blue light with high emission relative to extinction at the root.
+
+The remaining CPU checks cover the volume boundary, closure of the ash and charcoal meshes, spark flight, framing and geometric sight lines. The framing tests project gas and spark centres. Inspect the rendered exposures to judge the full width of a tongue of flame, visibility through smoke and motion blur.
 
 To time setup, run the [scene benchmark](../pkg/render/cinder_bench.blood) after `blood --frozen check`.
 
