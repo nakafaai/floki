@@ -25,10 +25,10 @@
 
 [i18n.blood](i18n.blood) provides `I18nCatalog` and `LocaleTable`:
 
-- BCP-47 locale normalization and fallback chain resolution (for example `id-ID` -> `id` -> `en`).
-- CLDR/ICU integer cardinal plural rules (`Zero`, `One`, `Two`, `Few`, `Many`, `Other`) across English, Indonesian/Malay/CJK, French, Russian/Ukrainian, Polish, Arabic, and Hebrew.
+- BCP-47 locale normalization with RFC 5646 display casing (`zh-Hant-TW`), case-insensitive lookup keys, and fallback chain resolution (for example `zh-hant-TW` -> `zh-Hant` -> `zh` -> `en`).
+- CLDR/ICU integer cardinal plural rules (`Zero`, `One`, `Two`, `Few`, `Many`, `Other`) with trap-free unsigned magnitude handling across `i64.MIN`, French million multiples (`Many`), and distinct Russian/Ukrainian (`Many`) vs Serbian/Croatian/Bosnian (`Other`) rules.
 - Named `{var}` placeholder interpolation with `{{` and `}}` escaping.
-- Unicode bidirectional (`LeftToRight` / `RightToLeft`) run segmentation and visual ordering for mixed Arabic, Hebrew, digit, and Latin strings.
+- Unicode UAX #9 bidirectional (`LeftToRight` / `RightToLeft`) paragraph detection (treating Arabic-Indic digits `U+0660..U+0669` as weak `AN`), W/N/I embedding-level resolution, L2 visual run ordering, and combining-mark cluster preservation.
 
 ## Verification
 

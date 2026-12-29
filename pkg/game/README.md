@@ -8,7 +8,7 @@
 
 - Smooth FPS and TPS camera rig using `Quat`, `Mat4`, `perspective_reversed_z_infinite`, and Gribb-Hartmann `Frustum` extraction, with obstacle-clamped wall-peek lean and TPS spring-arm collision pull-in.
 - Exponential crouch eye-height transition with a standing ceiling clearance check against world AABB colliders.
-- Velocity-coupled procedural head-bob, stamina sprint with exhaustion hysteresis, battery-draining `FlashlightCone` (`Frustum.intersects_cone` ready), and deterministic sub-stepped capsule-vs-AABB collision sweep with ground sliding.
+- Velocity-coupled procedural head-bob, stamina sprint with exhaustion hysteresis, battery-draining `FlashlightCone` (`Frustum.intersects_cone` ready), authoritative `max_interact_reach_m`, and analytical swept-capsule-vs-AABB collision with earliest time-of-impact resolution and slide planes (preventing thin-wall tunneling at arbitrary displacement speeds).
 
 ## Raycast interaction and stateful props
 
@@ -24,7 +24,7 @@
 
 [stealth_ai.blood](stealth_ai.blood) provides:
 
-- `Area3D` and `AreaTracker` for deterministic `Enter`, `Stay`, and `Exit` events over `Box`, `OrientedBox`, and `Sphere` volumes with channel masks, repeatable or one-shot modes, and an `floki_graph.TriggerVolume` bridge.
+- `Area3D` and `AreaTracker` for deterministic `Enter`, `Stay`, and `Exit` events over `Box`, `OrientedBox`, and `Sphere` volumes with channel masks, sorted simultaneous-entrant `OneShot` single-fire guarantees, and an `floki_graph.TriggerVolume` bridge.
 - Spatial acoustic propagation using `floki_audio.SoundPoint`, inverse-square distance attenuation, and ray-cast per-wall dB occlusion loss.
 - Capability-free microphone stealth integration (`Silent`, `Whisper`, `Audible`, `Loud`) driving acoustic perception and suspicion accumulation.
 - `StalkerAgent` finite state machine (`Patrol`, `Investigate`, `Search`, `Chase`, `Retreat`) with wall-occluded sight cones modulated by crouch, hide-spot concealment, and flashlight visibility boost.
@@ -33,8 +33,9 @@
 
 [replay.blood](replay.blood) ties controller, interaction world, triggers, and AI into `GameSession`:
 
-- `GameSaveV1` serializes canonical JSON state pinned by a 32-byte BLAKE3 digest and rejects single-byte tampering.
-- `InputReplayLog` records fixed-step `InputFrame` sequences and verifies bit-exact state convergence (`final_hash_a == final_hash_b`) across independent runs and mid-run save/restore splits.
+- `GameSaveV1` serializes canonical JSON state pinned by a 32-byte BLAKE3 digest and canonical `world_geometry_hash`, rejecting single-byte tampering and mismatched collision geometry.
+- `GameSession.step` validates all frame inputs up front (including authoritative interaction reach and vehicle kinematics), executes atomically via staged commit, and applies hide-spot concealment and peek clamps immediately on entry ticks before stalker vision.
+- `InputReplayLog` records fixed-step `InputFrame` sequences bound to `world_geometry_hash` and verifies bit-exact state convergence (`final_hash_a == final_hash_b`) across independent runs and mid-run save/restore splits.
 
 ## Verification
 
