@@ -16,14 +16,14 @@ The [source model](../pkg/physics/cinder.blood) reconstructs the last 192 parcel
 
 1. A fissure releases preheated volatiles into a moving air stream. The [billet coordinates](../pkg/render/cinder_fuel.blood) locate the source in metres with Y up.
 2. Entrained air supplies oxygen and raises the heat capacity of the mixture. The reaction consumes available fuel and oxygen. Radiation and cooling remove energy from the gas.
-3. Buoyancy accelerates the mixture through a cross-draft and a finite-core vortex. Hot, lean gas consumes some of its soot. The remaining carbon follows the flow.
+3. Buoyancy accelerates the mixture through a cross-draft and a finite-core vortex. A gust reaches each vent at a different time as it crosses the fuel bed. Hot, lean gas consumes some of its soot. The remaining carbon follows the flow.
 4. The [medium builder](../pkg/render/cinder_volume.blood) distributes the soot and radiance over curved sections. A rich hot jet concentrates emission near the outside of its section. A cold section scatters blue-grey light and picks up a warmer tint near the hearth.
 
 The effective heat release of 16.8 MJ/kg and oxygen consumption of 1.244 kg/kg use [NIST wood crib data](https://www.nist.gov/el/fcd/multiple-item-transient-combustion-calorimetry/test142woodcribr1). The mass extinction coefficient of 8,700 m²/kg follows the [FDS technical reference](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.1018e6.pdf#page=113). These values set the scale of the model. The pressure history, entrainment, soot formation and oxidation rates are artistic controls. This reduced model does not predict fire safety or solve the full pressure field.
 
 ## Inspect the fuel
 
-The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith, uneven growth rings and recessed radial checks. The sawn ends share their outer samples with the axial surface. Individual [charcoal plates](../pkg/render/cinder_bark.blood) close around a raised top, four chipped walls and a buried underside. Their ends stagger along the grain. The pressure pulse separates the two sides of the main fissure and exposes its incandescent bed.
+The [heartwood](../pkg/render/cinder_heart.blood) has an off-centre pith, uneven growth rings and recessed radial checks. The sawn ends share their outer samples with the axial surface. Individual [charcoal plates](../pkg/render/cinder_bark.blood) close around a raised top, four chipped walls and a buried underside. Their ends stagger along the grain. The pressure pulse separates the two sides of the main fissure and exposes a hot inner wall beneath a cooler rim. Clinker and mineral fragments sit on the displaced triangles of the ash bed.
 
 [Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. The [spark geometry](../pkg/render/cinder_spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
 
