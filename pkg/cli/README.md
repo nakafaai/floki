@@ -241,6 +241,7 @@ floki study NAME sound RECORDINGS NEW_DIRECTORY
 floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX [--catalog FILE]
 floki study patina catalog
 floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
+floki study NAME sequence SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256
 ```
 
 Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
@@ -252,6 +253,8 @@ The [capture loop](film_capture.blood) uses one DXR pipeline for all the exposur
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
 The [frame verifier](study_verify.blood) checks the camera and four display programs against the supplied optics directory. It requires a complete, opaque RGBA8 image and a nonzero adapter identity. It derives the stereo interval from the display clock, including when Patina slows its simulation.
+
+Use [`sequence`](study_sequence.blood) for the [complete take](../../docs/film-studies.md#verify-the-complete-take). It verifies all 150 pictures in order and mixes the recorded takes again. Supply the pin file and its trusted SHA-256 separately. The command writes one JSON record to standard output, opens no device and creates no files.
 
 ## Expose Rainlight on Windows
 
