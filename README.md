@@ -23,7 +23,7 @@
 
 Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
-Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI and stdio MCP server. The repository is 100% Pure Blood across all 20 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
+Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 21 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
 ## Get started
 
@@ -111,11 +111,12 @@ Planning, audio mixing, and receipt verification run offline on any host; frame 
 
 ## Agent workflow
 
-Floki exposes scenes to coding agents through one-shot commands (`floki session`) and a warm stdio MCP server (`floki daemon --stdio`). Both run in-process on a validated world with no subprocesses, network sockets, or GPU allocation, and support both tested MCP profiles: [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) (`server/discover`, `tools/list`, `tools/call`) and [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) (`initialize`, `notifications/initialized`, `tools/call`).
+Floki exposes scenes to coding agents through one-shot commands (`floki session`), a warm stdio MCP server (`floki daemon --stdio`), and a loopback `127.0.0.1` Live Companion server (`floki daemon --preview`). The stdio path runs in-process on a validated world with no subprocesses, network sockets, or GPU allocation, and supports both tested MCP profiles: [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) (`server/discover`, `tools/list`, `tools/call`) and [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) (`initialize`, `notifications/initialized`, `tools/call`).
 
 ```sh
 ./floki daemon --stdio examples/room.json --name lab --read-only
 ./floki daemon --stdio examples/room.json --name lab --state lab.session
+./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
 ```
 
 Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See the official [Floki agent skill](skills/floki/SKILL.md) and [agent sessions](docs/agent-session.md) for the full tool catalog and Blood planner API.
@@ -188,7 +189,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 20 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `cli` and `desktop` hold host capabilities (`Fs`, `Stdio`, `Env`); all 18 library packages have zero host caps.
+The [workspace](workspace.blood) orders 21 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop` (`Fs`, `Stdio`, `Env`), `companion` (`Fs`, `Stdio`, `Env`, `Net`), and `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace; all 18 library packages have zero host caps.
 
 ```mermaid
 flowchart TD
@@ -213,9 +214,10 @@ flowchart TD
     pkg_verify["verify: framing, motion, provenance, ABBA"]
   end
 
-  subgraph hosts["Host entry packages (Fs, Stdio, Env)"]
-    pkg_cli["cli: commands, MCP daemon, workspace audits"]
+  subgraph hosts["Host entry packages (Fs, Stdio, Env; Net for companion and cli)"]
     pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
+    pkg_companion["companion: loopback 127.0.0.1 HTTP/RPC/SSE inspector and preview host"]
+    pkg_cli["cli: commands, MCP and preview daemon, workspace audits"]
   end
 
   pkg_core --> pkg_math
@@ -240,11 +242,12 @@ flowchart TD
   pkg_render --> pkg_verify
   pkg_audio --> pkg_verify
   pkg_interop --> pkg_verify
-  pkg_verify --> pkg_cli
   pkg_verify --> pkg_desktop
+  pkg_verify --> pkg_companion
+  pkg_companion --> pkg_cli
 ```
 
-Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [cli](pkg/cli/README.md), and [desktop](pkg/desktop/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
+Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [verify](pkg/verify/README.md), [desktop](pkg/desktop/README.md), [companion](pkg/companion/README.md), and [cli](pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002 (Unified Game, Cinema, and Live Companion Architecture)](docs/adr/0002-unified-game-cinema-companion.md), [measured benchmarks](docs/benchmarks.md), and [current limits](docs/limits.md).
 

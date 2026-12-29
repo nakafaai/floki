@@ -1,0 +1,326 @@
+namespace floki_companion
+
+priv const MAX_HEADER_BYTES: u64 = 16384
+
+@derive(Eq, std.Json)
+pub struct CompanionServerConfig {
+    pub bind_host: str = LOOPBACK_HOST
+    pub port: u16 = DEFAULT_PORT
+    pub max_requests: u64 = 0
+    pub read_only: bool = false
+    pub ledger_path: str = ""
+    pub mode: PreviewMode = .WebOnly
+}
+
+@derive(Eq, std.Json)
+pub struct CompanionServerReceipt {
+    pub ok: bool
+    pub bind_host: str
+    pub port: u16
+    pub url: str
+    pub mode: str
+    pub session: str
+    pub handled_requests: u64
+    pub pins_recorded: u64
+    pub read_only: bool
+}
+
+@derive(Eq)
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub host: str
+    pub content_type: str
+    pub content_length: u64
+    pub body: str
+}
+
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    pub body: str
+    pub cache_control: str = "no-store"
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 { return .None }
+    for i in 0..data.len() - 3 {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn split_target(target: str) -> (str, str) {
+    let idx = target.find("?") catch { NotFound { .. } => return (target.clone(), "") }
+    (target[0..idx].clone(), target[idx + 1..target.len()].clone())
+}
+
+/// Parse one bounded HTTP/1.1 request message. Rejects malformed request lines,
+/// oversized payloads, path traversal, and invalid Content-Length headers.
+pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { floki_core.FlokiError } {
+    let .Some(header_end) = find_header_end(raw) else {
+        fail .Invalid { field: "http.headers_incomplete" }
+    }
+    if header_end > MAX_HEADER_BYTES { fail .OutOfRange }
+    let head_text = std.text.from_utf8_slice(raw[0..header_end]) catch {
+        _ => fail .Invalid { field: "http.headers_utf8" },
+    }
+    let lines = head_text.split("\r\n")
+    if lines.is_empty() { fail .Invalid { field: "http.request_line" } }
+    let start = lines[0].split(" ")
+    if start.len() != 3 || !(start[2] == "HTTP/1.1" || start[2] == "HTTP/1.0") {
+        fail .Invalid { field: "http.request_line" }
+    }
+    let method = start[0].clone()
+    let target = start[1].clone()
+    if !target.starts_with("/") || target.contains("..") || target.contains("\0") {
+        fail .Invalid { field: "http.target" }
+    }
+    let (path, query) = split_target(target)
+    let host = ""
+    let content_type = ""
+    let content_length: u64 = 0
+    let seen_len = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { _ => fail .Invalid { field: "http.header" } }
+        let key = std.text.ascii_lower_str(line[0..colon].trim())
+        let val = line[colon + 1..line.len()].trim()
+        if key == "host" {
+            host = val.clone()
+        } else if key == "content-type" {
+            content_type = val.clone()
+        } else if key == "content-length" {
+            if seen_len { fail .Invalid { field: "http.duplicate_content_length" } }
+            seen_len = true
+            content_length = std.num.parse_u64(val) catch { _ => fail .Invalid { field: "http.content_length" } }
+            if content_length > MAX_BODY_BYTES { fail .OutOfRange }
+        }
+    }
+    let body_start = header_end + 4
+    let avail = raw.len() - body_start
+    if avail < content_length { fail .Invalid { field: "http.body_incomplete" } }
+    let body_end = if seen_len { body_start + content_length } else { raw.len() }
+    if body_end - body_start > MAX_BODY_BYTES { fail .OutOfRange }
+    let body = std.text.from_utf8_slice(raw[body_start..body_end]) catch {
+        _ => fail .Invalid { field: "http.body_utf8" },
+    }
+    HttpRequest { method, target, path, query, host, content_type, content_length, body }
+}
+
+/// Encode an HttpResponse into exact HTTP/1.1 wire bytes.
+pub fn encode_http_response(resp: HttpResponse) -> Vec<u8> {
+    let body_bytes = std.bytes.of_str(resp.body)
+    let out = std.bytes.Bytes.with_capacity(body_bytes.len() + 256)
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    out.push_str("Content-Type: ${resp.content_type}\r\n")
+    out.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    out.push_str("Cache-Control: ${resp.cache_control}\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn json_response(status: u16, reason: str, body: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        reason: reason.clone(),
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+        cache_control: "no-store",
+    }
+}
+
+/// Route one parsed loopback HTTP request across /, /rpc, /events, and /health.
+pub fn route_request(
+    mut state: CompanionState, mut host: PreviewHost, ledger_path: str, bound_port: u16, req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs } {
+    if !validate_host_header(req.host, bound_port) {
+        return json_response(403, "Forbidden",
+            "{\"ok\":false,\"error\":\"non-loopback Host header rejected\",\"fix\":\"Connect strictly through 127.0.0.1 or localhost.\"}")
+    }
+    match req.path {
+        "/" => {
+            if req.method != "GET" {
+                return json_response(405, "Method Not Allowed",
+                    "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Use GET / to load the Live Inspector Dashboard.\"}")
+            }
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/html; charset=utf-8",
+                body: render_dashboard(state, host),
+                cache_control: "no-store",
+            }
+        },
+        "/health" => {
+            if req.method != "GET" {
+                return json_response(405, "Method Not Allowed",
+                    "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Use GET /health to inspect companion status.\"}")
+            }
+            let status = state.health(host.config.mode, bound_port)
+            json_response(200, "OK", std.json.encode(status))
+        },
+        "/events" => {
+            if req.method != "GET" {
+                return json_response(405, "Method Not Allowed",
+                    "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Use GET /events for SSE event streaming.\"}")
+            }
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/event-stream; charset=utf-8",
+                body: state.format_sse_snapshot(),
+                cache_control: "no-cache",
+            }
+        },
+        "/rpc" => {
+            if req.method != "POST" {
+                return json_response(405, "Method Not Allowed",
+                    "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Send JSON-RPC 2.0 requests via POST /rpc.\"}")
+            }
+            let reply = dispatch_rpc_persisted(mut state, mut host, ledger_path, req.body)
+            json_response(200, "OK", reply)
+        },
+        _ => json_response(404, "Not Found",
+            "{\"ok\":false,\"error\":\"route not found\",\"fix\":\"Use GET /, GET /health, GET /events, or POST /rpc.\"}"),
+    }
+}
+
+/// Bind a TCP listener strictly on 127.0.0.1 (rejects non-loopback fail-closed).
+/// Pass port 0 to let the OS assign an ephemeral loopback port.
+pub fn bind_loopback(bind_host: str, port: u16)
+    -> (std.os.Fd, u16) needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    validate_bind_host(bind_host)?
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener)?
+    (move listener, actual_port)
+}
+
+priv fn read_http_message(conn: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, floki_core.FlokiError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let expected_total: Option<u64> = .None
+    loop {
+        let prev = raw.len()
+        let n = std.sys.Net.recv(conn, mut raw)?
+        if n == 0 { break }
+        if raw.len() == prev { break }
+        if raw.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES { fail .OutOfRange }
+        if expected_total.is_none() {
+            if find_header_end(raw.view_of()) is .Some(end_idx) {
+                let head_text = std.text.from_utf8_slice(raw.view_of()[0..end_idx]) catch {
+                    _ => fail .Invalid { field: "http.headers_utf8" },
+                }
+                let cl: u64 = 0
+                for line in head_text.split("\r\n") {
+                    if (try line.find(":")) is .Ok(colon) {
+                        let key = std.text.ascii_lower_str(line[0..colon].trim())
+                        if key == "content-length" {
+                            cl = std.num.parse_u64(line[colon + 1..line.len()].trim()) catch {
+                                _ => fail .Invalid { field: "http.content_length" },
+                            }
+                            if cl > MAX_BODY_BYTES { fail .OutOfRange }
+                        }
+                    }
+                }
+                expected_total = .Some(end_idx + 4 + cl)
+            }
+        }
+        if expected_total is .Some(need) && raw.len() >= need { break }
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+/// Accept and process exactly one HTTP/1.1 connection on an already bound loopback listener.
+pub fn serve_once(
+    listener: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost, ledger_path: str,
+) -> () needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let raw = read_http_message(conn) catch {
+        floki_core.FlokiError.OutOfRange => {
+            let resp = json_response(413, "Payload Too Large",
+                "{\"ok\":false,\"error\":\"payload exceeds 1 MiB\",\"fix\":\"Keep request bodies at or below 1,048,576 bytes.\"}")
+            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
+            return
+        },
+        floki_core.FlokiError.Invalid { field } => {
+            let resp = json_response(400, "Bad Request",
+                "{\"ok\":false,\"error\":${std.json.encode(field)},\"fix\":\"Send a valid HTTP/1.1 request with Content-Length.\"}")
+            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
+            return
+        },
+        _ => ?,
+    }
+    let req = parse_http_request(raw.view_of()) catch {
+        floki_core.FlokiError.OutOfRange => {
+            let resp = json_response(413, "Payload Too Large",
+                "{\"ok\":false,\"error\":\"payload exceeds 1 MiB\",\"fix\":\"Keep request bodies at or below 1,048,576 bytes.\"}")
+            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
+            return
+        },
+        _ => {
+            let resp = json_response(400, "Bad Request",
+                "{\"ok\":false,\"error\":\"malformed HTTP request\",\"fix\":\"Send a valid HTTP/1.1 request targeting /, /health, /events, or /rpc.\"}")
+            std.sys.Net.send(conn, encode_http_response(resp).view_of())?
+            return
+        },
+    }
+    let resp = route_request(mut state, mut host, ledger_path, bound_port, req)
+    std.sys.Net.send(conn, encode_http_response(resp).view_of())?
+}
+
+/// Emit one deterministic JSON readiness line on stdout and serve requests on
+/// an already-bound loopback listener until max_requests (if nonzero) is reached.
+pub fn serve_listener(
+    listener: std.os.Fd, bound_port: u16, config: CompanionServerConfig,
+    mut state: CompanionState, mut host: PreviewHost,
+) -> CompanionServerReceipt needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, floki_core.FlokiError } {
+    validate_bind_host(config.bind_host)?
+    if !config.ledger_path.is_empty() {
+        let _ = state.load_pin_ledger(config.ledger_path)?
+    }
+    let _ = host.start()
+    let url = "http://${config.bind_host}:$bound_port"
+    let ready = "{\"ok\":true,\"event\":\"companion.ready\",\"url\":${std.json.encode(url)},\"port\":$bound_port,\"mode\":${std.json.encode(preview_mode_label(host.config.mode))},\"session\":${std.json.encode(state.session)},\"revision\":${state.revision},\"read_only\":${state.read_only}}\n"
+    std.sys.Stdio.write_out(ready)?
+    let handled: u64 = 0
+    loop {
+        if config.max_requests > 0 && handled >= config.max_requests { break }
+        serve_once(listener, bound_port, mut state, mut host, config.ledger_path)?
+        handled += 1
+    }
+    let _ = host.stop()
+    CompanionServerReceipt {
+        ok: true,
+        bind_host: config.bind_host.clone(),
+        port: bound_port,
+        url,
+        mode: preview_mode_label(host.config.mode),
+        session: state.session.clone(),
+        handled_requests: handled,
+        pins_recorded: state.pins.len(),
+        read_only: state.read_only,
+    }
+}
+
+/// Bind 127.0.0.1, emit one deterministic JSON readiness line on stdout,
+/// serve companion HTTP/1.1 + SSE + JSON-RPC requests, and shut down cleanly.
+pub fn serve_loopback(
+    config: CompanionServerConfig, mut state: CompanionState, mut host: PreviewHost,
+) -> CompanionServerReceipt needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, floki_core.FlokiError } {
+    validate_bind_host(config.bind_host)?
+    let (listener, bound_port) = bind_loopback(config.bind_host, config.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_listener(listener, bound_port, config, mut state, mut host)?
+}
