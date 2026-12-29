@@ -207,6 +207,8 @@ These Windows diagnostics produce no frames. Check for exit 0 and a matching dev
 
 ## Check sunlight through a flat interface
 
+The same command checks full aeration from both sides of the water. Read `foam_shadow` for the residual direct light under the patch and `foam_radiance` for the maximum error in the lit surface response. Both quantities are errors in linear light.
+
 After [building and auditing the film shader](../../docs/rainlight.md), run the camera against a small grey receiver on an authorized DXR device. Pass the shader directory and the adapter index.
 
 ```text

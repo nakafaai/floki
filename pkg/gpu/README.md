@@ -74,6 +74,14 @@ Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_sola
 
 The water solver supplies the ratio of focused to flat irradiance in `FilmVertex.sun_gain` on the receiving mesh. The default is one. Values from zero through 64 scale the directional source independently of the local lamp, diffuse sky and surface pigment. The host rejects invalid gains before upload. This separation lets a refracted footprint move across a fixed material.
 
+## Atmospheric and liquid transport
+
+Use `sun_radius` for the tangent of the light's apparent half-angle. Zero selects parallel rays. `haze` is the homogeneous extinction in inverse metres along finite paths. The voxel volume integrates separately. A [curl field](film_vorticity.blood) displaces lookup points for combustion and tapers at the lattice bounds. This adds unresolved optical motion without changing the solved parcel history.
+
+For each liquid triangle, supply a coverage from zero to one in each vertex's `foam` field. [The camera](film_surface_light.blood) stores three ten-bit fractions in the fourth material word. Solid surfaces reserve that word for their finish table. A moving pattern follows the horizontal tracer displacement in `foam_drift` (X and Z in metres). Pores inside the patch trade transmission and specular response for diffuse scatter. Full coverage blocks the direct shadow ray. Clear water retains the focused sunlight from the receiver.
+
+Header rows 8 and 9 store the two offsets in their fourth components. Row 10 carries the extinction. The integer part of row 11's fourth component enables transmission and the fractional part supplies the solar radius. [Packing tests](dx_query_foam_tests.blood) cover the extremes, wrong material kinds and invalid floats.
+
 ## Expose a linear film strip on Windows
 
 The [combustion function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Set `FilmVolume.combustion_s` to the shutter time in seconds for a combustion volume. The fourth component of header row 7 holds time plus one. Zero preserves the unmodulated grid. Both primary and reflected rays use the same flow field. [Cinder](../../docs/cinder.md) supplies a worked example.

@@ -25,7 +25,7 @@ The scene owns its triangles and volume. A render host can pass both `scene` and
 
 The lens starts on the end grain and moves left toward the near fissure. The focus plane reaches the vent before the crack and follows the plume during the recovery. The [firebox](../pkg/render/cinder_masonry.blood) has brick returns, a projecting lintel and an open flue. The cool directional key enters through the flue. [Forged andirons](../pkg/render/cinder_iron.blood) frame the [ash bed and clinker](../pkg/render/cinder_ash.blood). The room behind the camera closes the reflected environment.
 
-For a 180-degree shutter starting on each frame boundary, use times `(frame + (stratum + 0.5) / (2 * strata)) / 30` in floating point. Build the scene once for each shutter time. Keep the sequence seed fixed across frames and give the strata disjoint sample intervals. Average linear radiance and both raw moments with the same weights before [resolving the image](../pkg/render/film_resolve.blood). Keep exposure fixed and check the hottest core on the output transform.
+For the camera's centred 180-degree shutter, use times `(frame + 0.25 + (stratum + 0.5) / (2 * strata)) / 30` in floating point. Build the scene once for each shutter time. Keep the sequence seed fixed across frames and give the strata disjoint sample intervals. Average linear radiance and both raw moments with the same weights before [resolving the image](../pkg/render/film_resolve.blood). Keep exposure fixed and check the hottest core on the output transform.
 
 | Time in seconds | What to inspect |
 | --- | --- |
@@ -58,7 +58,7 @@ The clinker keeps the same exposed faces through the pulse. An analytic heat res
 
 The [film grid](../pkg/gpu/film.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
 
-The [film program](../pkg/gpu/film_program.blood) evaluates [fine structure](../pkg/gpu/cinder_medium.blood) immediately after grid interpolation on primary and reflected paths. The scene sets `combustion_s` to the shutter time. The density correction follows a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. Use the [film study](film-studies.md) to compare the first flash at frame 66 with the later flakes at frame 68.
+The [film program](../pkg/gpu/film_program.blood) displaces the lookup with a [curl field](../pkg/gpu/film_vorticity.blood) and evaluates [fine structure](../pkg/gpu/cinder_medium.blood) after grid interpolation on primary and reflected paths. The scene sets `combustion_s` to the shutter time. The density correction follows a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. Use the [film study](film-studies.md) to compare the first flash at frame 66 with the later flakes at frame 68.
 
 ## Check the model and measure setup
 
