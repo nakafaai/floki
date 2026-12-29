@@ -9,6 +9,7 @@ pub const VSM_VIRTUAL_RESOLUTION: u32 = 16384
 pub const VSM_PAGE_SIZE: u32 = 128
 pub const VSM_PAGES_PER_AXIS: u32 = 128
 pub const VSM_PAGE_TABLE_LEN: u64 = 16384
+pub const VSM_NORMAL_BIAS_M: f64 = 0.015
 
 /// Configuration for a Virtual Shadow Map clipmap hierarchy.
 @derive(Copy, Eq, std.Json)
@@ -86,8 +87,18 @@ pub struct VsmAllocStats {
     pub newly_allocated: u64
     pub cache_hits: u64
     pub lru_evictions: u64
+    pub budget_overflow_pages: u64
     pub resident_pages: u64
     pub pool_vram_bytes: u64
+}
+
+/// Detailed PCF shadow evaluation result exposing clipmap residency and fallback status.
+@derive(Copy, Eq, std.Json)
+pub struct VsmShadowSample {
+    pub visibility: f64
+    pub level_used: Option<u32>
+    pub complete_footprint: bool
+    pub fell_back_to_missing: bool
 }
 
 /// Complete Virtual Shadow Map clipmap page table & bounded LRU physical page pool.
@@ -183,17 +194,71 @@ priv fn vsm_project_level(lvl: VsmClipmapLevel, world_pos: floki_math.Vec3) -> (
     (u, v, z)
 }
 
-/// Select the finest clipmap level covering `world_pos` and mark its virtual page requested.
+priv fn vsm_apply_normal_bias(world_pos: floki_math.Vec3, normal: floki_math.Vec3) -> floki_math.Vec3 {
+    let n_len = normal.length()
+    if n_len > 1e-6 && std.f64.is_finite(n_len) {
+        world_pos.add(normal.scale(VSM_NORMAL_BIAS_M / n_len))
+    } else {
+        world_pos
+    }
+}
+
+/// Mark ALL virtual pages touched by the exact normal-biased receiver position
+/// and 3x3 PCF filter footprint (`[-rad, 0, +rad]^2` texels) in the finest
+/// covering clipmap level, matching `sample_pcf` identically.
+pub fn VirtualShadowMap.mark_visible_receiver(
+    mut vsm: VirtualShadowMap,
+    world_pos: floki_math.Vec3,
+    normal: floki_math.Vec3,
+    filter_radius_texels: f64,
+) -> Vec<VsmPageCoord> {
+    if !world_pos.is_finite() { return [] }
+    let biased_pos = vsm_apply_normal_bias(world_pos, normal)
+    let virt_f = VSM_VIRTUAL_RESOLUTION.to_f64()
+    let max_t = VSM_VIRTUAL_RESOLUTION.to_i64() - 1
+    let page_res = vsm.config.page_resolution
+    let rad = std.f64.max(0.0, filter_radius_texels)
+
+    for li in 0u64..vsm.levels.len() {
+        let (u, v, z) = vsm_project_level(vsm.levels[li], biased_pos)
+        if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 && z >= 0.0 && z <= 1.0 {
+            let ppa = vsm.levels[li].pages_per_axis
+            let cx = u * virt_f - 0.5
+            let cy = v * virt_f - 0.5
+            let offsets: [f64; 3] = [-rad, 0.0, rad]
+            let marked = Vec.new<VsmPageCoord>()
+            for oy in offsets {
+                for ox in offsets {
+                    let tx = std.num.clamp(std.f64.round(cx + ox).to_i64(), 0i64, max_t).to_u32()
+                    let ty = std.num.clamp(std.f64.round(cy + oy).to_i64(), 0i64, max_t).to_u32()
+                    let px = tx / page_res
+                    let py = ty / page_res
+                    let slot = py.to_u64() * ppa.to_u64() + px.to_u64()
+                    vsm.levels[li].requested[slot] = 1
+                    let coord = VsmPageCoord { clipmap_level: li.to_u32(), page_x: px, page_y: py }
+                    if !marked.contains(coord) {
+                        marked.push(coord)
+                    }
+                }
+            }
+            return marked
+        }
+    }
+    []
+}
+
+/// Select the finest clipmap level covering `world_pos`, mark its page and `+-1`
+/// texel boundary neighborhood requested, and return the center virtual page coordinate.
 pub fn VirtualShadowMap.mark_visible_point(mut vsm: VirtualShadowMap, world_pos: floki_math.Vec3) -> Option<VsmPageCoord> {
     if !world_pos.is_finite() { return .None }
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+    let _ = vsm.mark_visible_receiver(world_pos, zero, 1.0)
     for li in 0u64..vsm.levels.len() {
         let (u, v, z) = vsm_project_level(vsm.levels[li], world_pos)
         if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 && z >= 0.0 && z <= 1.0 {
             let ppa = vsm.levels[li].pages_per_axis
             let px = std.num.min(ppa - 1, std.f64.floor(u * ppa.to_f64()).to_u32())
             let py = std.num.min(ppa - 1, std.f64.floor(v * ppa.to_f64()).to_u32())
-            let slot = py.to_u64() * ppa.to_u64() + px.to_u64()
-            vsm.levels[li].requested[slot] = 1
             return .Some(VsmPageCoord { clipmap_level: li.to_u32(), page_x: px, page_y: py })
         }
     }
@@ -219,72 +284,91 @@ pub fn VirtualShadowMap.physical_slot(vsm: VirtualShadowMap, coord: VsmPageCoord
     if entry == 0 { .None } else { .Some(entry - 1) }
 }
 
-/// Allocate physical pool pages for all demand-marked virtual pages using exact
-/// LRU eviction when the physical pool reaches `config.physical_page_budget`.
+/// Two-pass LRU physical pool allocator:
+///   Pass 1 pins ALL currently resident requested pages first (preserving hits
+///   regardless of coordinate sort order).
+///   Pass 2 allocates misses strictly from free slots or unpinned LRU victims,
+///   pinning each allocation and reporting `budget_overflow_pages` without
+///   thrashing pages already demanded in the same frame.
 pub fn VirtualShadowMap.allocate_requested_pages(mut vsm: VirtualShadowMap) -> VsmAllocStats {
     let req_count: u64 = 0
     let newly_alloc: u64 = 0
     let hits: u64 = 0
     let evictions: u64 = 0
+    let overflow_pages: u64 = 0
     let page_texels = vsm.config.page_resolution.to_u64() * vsm.config.page_resolution.to_u64()
     let budget = vsm.config.physical_page_budget.to_u64()
+    let pinned = Vec.filled<bool>(budget, false)
+    let misses = Vec.new<(u64, u64, VsmPageCoord)>()
 
+    // Pass 1: Pin every resident requested page before any eviction can occur.
     for li in 0u64..vsm.levels.len() {
         let ppa = vsm.levels[li].pages_per_axis
         let table_len = vsm.levels[li].requested.len()
         for slot in 0u64..table_len {
             if vsm.levels[li].requested[slot] == 0 { continue }
             req_count += 1
-            let px = (slot % ppa.to_u64()).to_u32()
-            let py = (slot / ppa.to_u64()).to_u32()
-            let coord = VsmPageCoord { clipmap_level: li.to_u32(), page_x: px, page_y: py }
-
             let cur_entry = vsm.levels[li].page_table[slot]
             if cur_entry != 0 {
                 let phys_idx = (cur_entry - 1).to_u64()
                 vsm.physical_pool[phys_idx].last_used_frame = vsm.frame_index
+                pinned[phys_idx] = true
                 hits += 1
-                continue
-            }
-
-            // Need a physical page: either grow pool within budget or evict exact LRU slot.
-            let assigned: u64 = 0
-            if vsm.physical_pool.len() < budget {
-                assigned = vsm.physical_pool.len()
-                vsm.physical_pool.push(VsmPhysicalPage {
-                    owner: .Some(coord),
-                    last_used_frame: vsm.frame_index,
-                    dirty: true,
-                    depths: Vec.filled<f32>(page_texels, 1.0f32),
-                })
             } else {
-                // Find the least recently used physical slot (deterministic lowest index tie-break).
-                let victim: u64 = 0
-                let oldest_frame = vsm.physical_pool[0].last_used_frame
-                for pi in 1u64..vsm.physical_pool.len() {
-                    if vsm.physical_pool[pi].last_used_frame < oldest_frame {
-                        oldest_frame = vsm.physical_pool[pi].last_used_frame
-                        victim = pi
-                    }
-                }
-                if vsm.physical_pool[victim].owner is .Some(old_coord) {
-                    let old_ppa = vsm.levels[old_coord.clipmap_level.to_u64()].pages_per_axis.to_u64()
-                    let old_slot = old_coord.page_y.to_u64() * old_ppa + old_coord.page_x.to_u64()
-                    vsm.levels[old_coord.clipmap_level.to_u64()].page_table[old_slot] = 0
-                }
-                vsm.physical_pool[victim].owner = .Some(coord)
-                vsm.physical_pool[victim].last_used_frame = vsm.frame_index
-                vsm.physical_pool[victim].dirty = true
-                for ti in 0u64..vsm.physical_pool[victim].depths.len() {
-                    vsm.physical_pool[victim].depths[ti] = 1.0f32
-                }
-                assigned = victim
-                evictions += 1
-                vsm.total_evictions += 1
+                let px = (slot % ppa.to_u64()).to_u32()
+                let py = (slot / ppa.to_u64()).to_u32()
+                misses.push((li, slot, VsmPageCoord { clipmap_level: li.to_u32(), page_x: px, page_y: py }))
             }
+        }
+    }
 
+    // Pass 2: Allocate misses from free pool slots or unpinned LRU victims only.
+    for miss in misses {
+        let li = miss.0
+        let slot = miss.1
+        let coord = miss.2
+        if vsm.physical_pool.len() < budget {
+            let assigned = vsm.physical_pool.len()
+            vsm.physical_pool.push(VsmPhysicalPage {
+                owner: .Some(coord),
+                last_used_frame: vsm.frame_index,
+                dirty: true,
+                depths: Vec.filled<f32>(page_texels, 1.0f32),
+            })
+            pinned[assigned] = true
             vsm.levels[li].page_table[slot] = (assigned + 1).to_u32()
             newly_alloc += 1
+        } else {
+            let victim_opt: Option<u64> = .None
+            let oldest_frame: u64 = std.u64.MAX
+            for pi in 0u64..vsm.physical_pool.len() {
+                if pinned[pi] { continue }
+                let lf = vsm.physical_pool[pi].last_used_frame
+                if victim_opt.is_none() || lf < oldest_frame {
+                    oldest_frame = lf
+                    victim_opt = .Some(pi)
+                }
+            }
+            let .Some(victim) = victim_opt else {
+                overflow_pages += 1
+                continue
+            }
+            if vsm.physical_pool[victim].owner is .Some(old_coord) {
+                let old_ppa = vsm.levels[old_coord.clipmap_level.to_u64()].pages_per_axis.to_u64()
+                let old_slot = old_coord.page_y.to_u64() * old_ppa + old_coord.page_x.to_u64()
+                vsm.levels[old_coord.clipmap_level.to_u64()].page_table[old_slot] = 0
+            }
+            vsm.physical_pool[victim].owner = .Some(coord)
+            vsm.physical_pool[victim].last_used_frame = vsm.frame_index
+            vsm.physical_pool[victim].dirty = true
+            for ti in 0u64..vsm.physical_pool[victim].depths.len() {
+                vsm.physical_pool[victim].depths[ti] = 1.0f32
+            }
+            pinned[victim] = true
+            vsm.levels[li].page_table[slot] = (victim + 1).to_u32()
+            newly_alloc += 1
+            evictions += 1
+            vsm.total_evictions += 1
         }
     }
 
@@ -294,6 +378,7 @@ pub fn VirtualShadowMap.allocate_requested_pages(mut vsm: VirtualShadowMap) -> V
         newly_allocated: newly_alloc,
         cache_hits: hits,
         lru_evictions: evictions,
+        budget_overflow_pages: overflow_pages,
         resident_pages: vsm.physical_pool.len(),
         pool_vram_bytes: pool_bytes,
     }
@@ -438,7 +523,8 @@ pub fn VirtualShadowMap.rasterize_dirty_pages(mut vsm: VirtualShadowMap, casters
     rasterized
 }
 
-/// Sample one virtual texel `(tx, ty)` in clipmap `level`, returning `.Some(depth)` if its page is resident.
+/// Sample one virtual texel `(tx, ty)` in clipmap `level`, returning `.Some(depth)`
+/// ONLY when its backing physical page is resident AND clean (`!dirty`).
 priv fn vsm_fetch_virtual_texel(vsm: VirtualShadowMap, level: u64, tx: i64, ty: i64) -> Option<f32> {
     let max_t = VSM_VIRTUAL_RESOLUTION.to_i64() - 1
     let cx = std.num.clamp(tx, 0i64, max_t).to_u32()
@@ -452,25 +538,22 @@ priv fn vsm_fetch_virtual_texel(vsm: VirtualShadowMap, level: u64, tx: i64, ty: 
     let entry = lvl.page_table[py.to_u64() * lvl.pages_per_axis.to_u64() + px.to_u64()]
     if entry == 0 { return .None }
     let phys_idx = (entry - 1).to_u64()
+    if vsm.physical_pool[phys_idx].dirty { return .None }
     .Some(vsm.physical_pool[phys_idx].depths[ly * page_res.to_u64() + lx])
 }
 
 /// Evaluate Percentage-Closer Filtered (PCF) soft shadow visibility in `[0.0, 1.0]`
 /// at `world_pos` using a 9-tap (3x3) kernel with normal-offset and depth bias
-/// across the finest resident VSM clipmap level.
-pub fn VirtualShadowMap.sample_pcf(
+/// across the finest clipmap level whose entire 3x3 footprint is resident and clean.
+/// Falls back to coarser clipmap levels or explicit missing-data lit fallback (`1.0`).
+pub fn VirtualShadowMap.sample_pcf_detailed(
     vsm: VirtualShadowMap,
     world_pos: floki_math.Vec3,
     normal: floki_math.Vec3,
     depth_bias: f64,
     filter_radius_texels: f64,
-) -> f64 {
-    let n_len = normal.length()
-    let biased_pos = if n_len > 1e-6 {
-        world_pos.add(normal.scale(0.015 / n_len))
-    } else {
-        world_pos
-    }
+) -> VsmShadowSample {
+    let biased_pos = vsm_apply_normal_bias(world_pos, normal)
     let virt_f = VSM_VIRTUAL_RESOLUTION.to_f64()
     let rad = std.f64.max(0.0, filter_radius_texels)
 
@@ -481,30 +564,50 @@ pub fn VirtualShadowMap.sample_pcf(
         }
         let cx = u * virt_f - 0.5
         let cy = v * virt_f - 0.5
-        let base_tx = std.f64.round(cx).to_i64()
-        let base_ty = std.f64.round(cy).to_i64()
-        if vsm_fetch_virtual_texel(vsm, li, base_tx, base_ty).is_none() {
-            continue
-        }
 
         let lit: f64 = 0.0
-        let taps: f64 = 0.0
+        let all_ready = true
         let offsets: [f64; 3] = [-rad, 0.0, rad]
         for oy in offsets {
             for ox in offsets {
                 let tx = std.f64.round(cx + ox).to_i64()
                 let ty = std.f64.round(cy + oy).to_i64()
-                if vsm_fetch_virtual_texel(vsm, li, tx, ty) is .Some(stored_z) {
-                    if z - depth_bias <= stored_z.to_f64() {
-                        lit += 1.0
-                    }
-                    taps += 1.0
+                match vsm_fetch_virtual_texel(vsm, li, tx, ty) {
+                    .Some(stored_z) => {
+                        if z - depth_bias <= stored_z.to_f64() {
+                            lit += 1.0
+                        }
+                    },
+                    .None => {
+                        all_ready = false
+                    },
                 }
             }
         }
-        if taps > 0.0 {
-            return lit / taps
+        if all_ready {
+            return VsmShadowSample {
+                visibility: lit / 9.0,
+                level_used: .Some(li.to_u32()),
+                complete_footprint: true,
+                fell_back_to_missing: false,
+            }
         }
     }
-    1.0
+    VsmShadowSample {
+        visibility: 1.0,
+        level_used: .None,
+        complete_footprint: false,
+        fell_back_to_missing: true,
+    }
+}
+
+/// Evaluate Percentage-Closer Filtered (PCF) soft shadow visibility in `[0.0, 1.0]`.
+pub fn VirtualShadowMap.sample_pcf(
+    vsm: VirtualShadowMap,
+    world_pos: floki_math.Vec3,
+    normal: floki_math.Vec3,
+    depth_bias: f64,
+    filter_radius_texels: f64,
+) -> f64 {
+    vsm.sample_pcf_detailed(world_pos, normal, depth_bias, filter_radius_texels).visibility
 }
