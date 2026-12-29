@@ -16,6 +16,8 @@ The CLI never launches packaged executables. See [Tide Tower packages and Steam 
 
 The desktop executable also accepts [an explicit hardware inspection](../desktop/README.md#inspect-the-renderer-without-a-window). This command reads back images from an offscreen texture and records zero presentations.
 
+To load the [Tide Tower recording pack](../../docs/tide-recordings.md) from a Blood host, call [floki_cli.tide_recordings](tide_sound.blood) with the prepared directory. Each read is limited to the expected stereo pair count times eight bytes. The loader rejects missing, oversized or changed files. Loading the pack opens no sound device and leaves the game installation untouched.
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
