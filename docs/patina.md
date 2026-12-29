@@ -19,6 +19,8 @@ The [bench](../pkg/render/patina_bench.blood), [shed and jetty](../pkg/render/pa
 
 ## Physical checks
 
+Pass display seconds to `patina_scene`. The lens moves in real time. The action slows to one tenth speed for 240 ms on either side of contact, then returns smoothly to the original timeline. [patina_clock](../pkg/render/patina.blood) maps display time to simulation time for the rain, needle and material response. Both clocks agree at the first instant, the glass strike and the last instant.
+
 The main contact occurs at 2.5 seconds, frame 75 at 30 Hz and stereo pair 120,000 at 48 kHz. The [drop model](../pkg/render/patina_rain.blood) uses ballistic flight and a damped surface oscillation. The footprint follows the volume of a spherical cap. The retained drop loses the volume of nine satellites at separation. A small clearance separates the water and glass ray intersections.
 
 [Tests](../pkg/render/patina_tests.blood) check volume at 81 instants, focus, event timing, angular decay and the presence of the crystal, ink, brass and water. Run them alongside the Rainlight regression to cover the [shared mesh builder](../pkg/render/film_mesh.blood).
