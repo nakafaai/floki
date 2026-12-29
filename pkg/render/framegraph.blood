@@ -1,0 +1,846 @@
+/// Frostbite-inspired declarative FrameGraph DAG planner, dead-pass culler,
+/// exact resource transition barrier synthesizer, and interval-liveness
+/// transient VRAM heap aliaser in 100% Pure Blood (`caps: []`).
+namespace floki_render
+
+pub const FRAMEGRAPH_DEFAULT_ALIGNMENT: u64 = 65536
+
+/// GPU texture or buffer backing format for FrameGraph resources.
+@derive(Copy, Eq, std.Json)
+pub enum ResourceFormat {
+    R32Uint,
+    D32Float,
+    Rg32Float,
+    R16Float,
+    Rg16Float,
+    Rgba8Unorm,
+    Rgba16Float,
+    StructuredBytes,
+}
+
+pub fn ResourceFormat.bytes_per_texel(fmt: ResourceFormat) -> u64 {
+    match fmt {
+        .R32Uint => 4,
+        .D32Float => 4,
+        .Rg32Float => 8,
+        .R16Float => 2,
+        .Rg16Float => 4,
+        .Rgba8Unorm => 4,
+        .Rgba16Float => 8,
+        .StructuredBytes => 1,
+    }
+}
+
+/// Dimension class of a FrameGraph resource.
+@derive(Copy, Eq, std.Json)
+pub enum ResourceKind {
+    Texture2D,
+    Texture3D,
+    Buffer,
+}
+
+/// Explicit GPU resource access state for barrier synthesis.
+@derive(Copy, Eq, std.Json)
+pub enum ResourceUsage {
+    Undefined,
+    RenderTarget,
+    DepthWrite,
+    DepthRead,
+    ShaderRead,
+    UnorderedAccess,
+    CopySrc,
+    CopyDst,
+    IndirectArg,
+    Present,
+}
+
+/// Target hardware execution queue for a render pass.
+@derive(Copy, Eq, std.Json)
+pub enum QueueKind {
+    Graphics,
+    AsyncCompute,
+    Copy,
+}
+
+/// Lifetime policy governing heap aliasing and dead-pass reachability.
+@derive(Copy, Eq, std.Json)
+pub enum ResourceLifetime {
+    Transient,
+    ExternalImported,
+    TerminalOutput,
+}
+
+/// Declarative GPU resource descriptor owned by a `FrameGraph`.
+@derive(Eq, std.Json)
+pub struct ResourceDesc {
+    pub name: str
+    pub kind: ResourceKind = .Texture2D
+    pub format: ResourceFormat = .Rgba16Float
+    pub width: u32 = 1
+    pub height: u32 = 1
+    pub depth_or_layers: u32 = 1
+    pub mip_levels: u32 = 1
+    pub byte_size_override: u64 = 0
+    pub alignment_bytes: u64 = FRAMEGRAPH_DEFAULT_ALIGNMENT
+    pub lifetime: ResourceLifetime = .Transient
+    pub initial_usage: ResourceUsage = .Undefined
+}
+
+priv fn fg_is_power_of_two(n: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+priv fn fg_align_up(value: u64, align: u64) -> u64 {
+    if align <= 1 { return value }
+    let rem = value % align
+    if rem == 0 { value } else { value + (align - rem) }
+}
+
+priv fn fg_mip_dim(base: u32, mip: u32) -> u64 {
+    if mip >= 32 { return 1 }
+    let shifted = base >> mip
+    if shifted == 0 { 1 } else { shifted.to_u64() }
+}
+
+pub fn ResourceDesc.validate(desc: ResourceDesc) -> () fails { floki_core.FlokiError } {
+    if desc.name.trim().is_empty() {
+        fail .Invalid { field: "framegraph.resource.name" }
+    }
+    if desc.alignment_bytes < 256 || !fg_is_power_of_two(desc.alignment_bytes) {
+        fail .Invalid { field: "framegraph.resource.alignment" }
+    }
+    if desc.kind == .Buffer {
+        if desc.byte_size_override == 0 {
+            fail .Invalid { field: "framegraph.buffer.size" }
+        }
+        return
+    }
+    if desc.width == 0 || desc.height == 0 || desc.depth_or_layers == 0 || desc.mip_levels == 0 || desc.mip_levels > 16 {
+        fail .Invalid { field: "framegraph.texture.extent" }
+    }
+    if desc.format == .StructuredBytes {
+        fail .Invalid { field: "framegraph.texture.format" }
+    }
+}
+
+/// Compute exact raw byte footprint across all mip levels / slices (before heap alignment).
+pub fn ResourceDesc.raw_byte_size(desc: ResourceDesc) -> u64 {
+    if desc.kind == .Buffer {
+        return desc.byte_size_override
+    }
+    let bpp = desc.format.bytes_per_texel()
+    let total: u64 = 0
+    for m in 0u32..desc.mip_levels {
+        let mw = fg_mip_dim(desc.width, m)
+        let mh = fg_mip_dim(desc.height, m)
+        let md = if desc.kind == .Texture3D {
+            fg_mip_dim(desc.depth_or_layers, m)
+        } else {
+            desc.depth_or_layers.to_u64()
+        }
+        total += mw * mh * md * bpp
+    }
+    total
+}
+
+/// Compute heap-aligned byte footprint for transient VRAM allocation.
+pub fn ResourceDesc.aligned_byte_size(desc: ResourceDesc) -> u64 {
+    fg_align_up(desc.raw_byte_size(), desc.alignment_bytes)
+}
+
+/// Single resource access edge declared by a `PassNode`.
+@derive(Copy, Eq, std.Json)
+pub struct PassAccess {
+    pub resource: u32
+    pub usage: ResourceUsage
+}
+
+/// Declarative render pass node in a `FrameGraph`.
+@derive(Eq, std.Json)
+pub struct PassNode {
+    pub name: str
+    pub queue: QueueKind = .Graphics
+    pub reads: Vec<PassAccess> = []
+    pub writes: Vec<PassAccess> = []
+    pub has_side_effect: bool = false
+}
+
+/// Synthesized GPU state transition or UAV execution/memory barrier.
+@derive(Copy, Eq, std.Json)
+pub struct ResourceBarrier {
+    pub resource: u32
+    pub before: ResourceUsage
+    pub after: ResourceUsage
+    pub from_pass: Option<u32>
+    pub to_pass: u32
+    pub is_uav_barrier: bool
+}
+
+/// Computed transient VRAM heap placement for one live transient resource.
+@derive(Eq, std.Json)
+pub struct TransientAllocation {
+    pub resource: u32
+    pub name: str
+    pub first_pass: u32
+    pub last_pass: u32
+    pub raw_bytes: u64
+    pub aligned_bytes: u64
+    pub heap_offset: u64
+}
+
+/// Compiled, topologically ordered, dead-pass-culled FrameGraph schedule with
+/// exact resource barriers and interval-aliased transient VRAM heap offsets.
+@derive(Eq, std.Json)
+pub struct CompiledFrameGraph {
+    pub execution_order: Vec<u32>
+    pub pass_names: Vec<str>
+    pub pass_queues: Vec<QueueKind>
+    pub culled_passes: Vec<str>
+    pub barriers: Vec<ResourceBarrier>
+    pub transient_allocations: Vec<TransientAllocation>
+    pub unaliased_transient_bytes: u64
+    pub aliased_peak_bytes: u64
+    pub vram_savings_bytes: u64
+    pub vram_savings_ratio: f64
+}
+
+/// Declarative FrameGraph builder.
+pub struct FrameGraph {
+    pub resources: Vec<ResourceDesc>
+    pub passes: Vec<PassNode>
+    priv resource_names: Set<str>
+    priv pass_names: Set<str>
+}
+
+pub fn FrameGraph.new() -> FrameGraph {
+    FrameGraph {
+        resources: [],
+        passes: [],
+        resource_names: Set.new<str>(),
+        pass_names: Set.new<str>(),
+    }
+}
+
+pub fn FrameGraph.add_resource(mut g: FrameGraph, desc: ResourceDesc) -> u32 fails { floki_core.FlokiError } {
+    desc.validate()?
+    if g.resource_names.contains(desc.name) {
+        fail .Invalid { field: "framegraph.resource.duplicate" }
+    }
+    let id = g.resources.len().to_u32()
+    let _ = g.resource_names.insert(desc.name.clone())
+    g.resources.push(desc.clone())
+    id
+}
+
+priv fn fg_valid_read_usage(u: ResourceUsage) -> bool {
+    match u {
+        .ShaderRead | .DepthRead | .CopySrc | .IndirectArg | .UnorderedAccess | .Present => true,
+        _ => false,
+    }
+}
+
+priv fn fg_valid_write_usage(u: ResourceUsage) -> bool {
+    match u {
+        .RenderTarget | .DepthWrite | .UnorderedAccess | .CopyDst | .Present => true,
+        _ => false,
+    }
+}
+
+pub fn FrameGraph.add_pass(mut g: FrameGraph, pass: PassNode) -> u32 fails { floki_core.FlokiError } {
+    if pass.name.trim().is_empty() {
+        fail .Invalid { field: "framegraph.pass.name" }
+    }
+    if g.pass_names.contains(pass.name) {
+        fail .Invalid { field: "framegraph.pass.duplicate" }
+    }
+    let rcount = g.resources.len()
+    let seen_read = Set.new<u32>()
+    let seen_write = Set.new<u32>()
+    for acc in pass.reads {
+        if acc.resource.to_u64() >= rcount { fail .Invalid { field: "framegraph.pass.read_handle" } }
+        if !fg_valid_read_usage(acc.usage) { fail .Invalid { field: "framegraph.pass.read_usage" } }
+        if !seen_read.insert(acc.resource) { fail .Invalid { field: "framegraph.pass.duplicate_read" } }
+    }
+    for acc in pass.writes {
+        if acc.resource.to_u64() >= rcount { fail .Invalid { field: "framegraph.pass.write_handle" } }
+        if !fg_valid_write_usage(acc.usage) { fail .Invalid { field: "framegraph.pass.write_usage" } }
+        if !seen_write.insert(acc.resource) { fail .Invalid { field: "framegraph.pass.duplicate_write" } }
+        if seen_read.contains(acc.resource) {
+            // In-place read-modify-write requires matching state (e.g. UnorderedAccess or RenderTarget/DepthWrite).
+            for r_acc in pass.reads {
+                if r_acc.resource == acc.resource && r_acc.usage != acc.usage {
+                    fail .Invalid { field: "framegraph.pass.conflicting_rw_usage" }
+                }
+            }
+        }
+    }
+    let id = g.passes.len().to_u32()
+    let _ = g.pass_names.insert(pass.name.clone())
+    g.passes.push(pass.clone())
+    id
+}
+
+priv fn fg_add_edge(mut adj: Vec<Vec<u64>>, mut rev: Vec<Vec<u64>>, mut in_deg: Vec<u64>, u: u64, v: u64) {
+    if u == v { return }
+    if !adj[u].contains(v) {
+        adj[u].push(v)
+        rev[v].push(u)
+        in_deg[v] += 1
+    }
+}
+
+priv fn fg_intervals_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+/// Compile `FrameGraph`: build RAW/WAR/WAW dependency edges, run deterministic
+/// Kahn topological sort (rejecting cycles), perform backward reachability
+/// dead-pass culling from terminal outputs and side-effect passes, synthesize
+/// exact transition and UAV barriers, and pack live transient resources into
+/// shared aligned VRAM heap offsets via first-fit interval coloring.
+pub fn FrameGraph.compile(g: FrameGraph) -> CompiledFrameGraph fails { floki_core.FlokiError } {
+    let n = g.passes.len()
+    let rcount = g.resources.len()
+    if n == 0 {
+        return CompiledFrameGraph {
+            execution_order: [],
+            pass_names: [],
+            pass_queues: [],
+            culled_passes: [],
+            barriers: [],
+            transient_allocations: [],
+            unaliased_transient_bytes: 0,
+            aliased_peak_bytes: 0,
+            vram_savings_bytes: 0,
+            vram_savings_ratio: 0.0,
+        }
+    }
+
+    let writers_of = Vec.with_capacity<Vec<u64>>(rcount)
+    let readers_of = Vec.with_capacity<Vec<u64>>(rcount)
+    for _ in 0u64..rcount {
+        writers_of.push([])
+        readers_of.push([])
+    }
+    for pi in 0u64..n {
+        for acc in g.passes[pi].writes {
+            writers_of[acc.resource.to_u64()].push(pi)
+        }
+        for acc in g.passes[pi].reads {
+            readers_of[acc.resource.to_u64()].push(pi)
+        }
+    }
+
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    let rev = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n {
+        adj.push([])
+        rev.push([])
+    }
+    let in_deg = Vec.filled<u64>(n, 0)
+
+    for ri in 0u64..rcount {
+        let ws = writers_of[ri].view_of()
+        let rs = readers_of[ri].view_of()
+        if ws.len() == 0 { continue }
+
+        // WAW ordering among sequential writers of the same resource.
+        for wi in 1u64..ws.len() {
+            fg_add_edge(mut adj, mut rev, mut in_deg, ws[wi - 1], ws[wi])
+        }
+
+        if ws.len() == 1 {
+            // Single-writer SSA resource: writer strictly precedes every reader regardless of declaration order.
+            let w = ws[0]
+            for r in rs {
+                if r != w {
+                    fg_add_edge(mut adj, mut rev, mut in_deg, w, r)
+                }
+            }
+        } else {
+            // Multi-writer resource: bind each reader to the latest prior writer (or first writer if declared earlier)
+            // and add WAR edges to the next writer so reads observe the intended version.
+            for r in rs {
+                let prev_slot: Option<u64> = .None
+                for wi in 0u64..ws.len() {
+                    if ws[wi] < r {
+                        prev_slot = .Some(wi)
+                    } else {
+                        break
+                    }
+                }
+                match prev_slot {
+                    .Some(wi) => {
+                        fg_add_edge(mut adj, mut rev, mut in_deg, ws[wi], r)
+                        if wi + 1 < ws.len() && ws[wi + 1] != r {
+                            fg_add_edge(mut adj, mut rev, mut in_deg, r, ws[wi + 1])
+                        }
+                    },
+                    .None => {
+                        if ws[0] != r {
+                            fg_add_edge(mut adj, mut rev, mut in_deg, ws[0], r)
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    // Deterministic Kahn topological sort picking the smallest ready pass index.
+    let topo = Vec.with_capacity<u64>(n)
+    let emitted = Vec.filled<bool>(n, false)
+    for _ in 0u64..n {
+        let picked: Option<u64> = .None
+        for pi in 0u64..n {
+            if !emitted[pi] && in_deg[pi] == 0 {
+                picked = .Some(pi)
+                break
+            }
+        }
+        let .Some(u) = picked else {
+            fail .Invalid { field: "framegraph.cycle" }
+        }
+        emitted[u] = true
+        topo.push(u)
+        for v in adj[u] {
+            in_deg[v] -= 1
+        }
+    }
+
+    // Backward reachability dead-pass culling from terminal output writers and side-effect passes.
+    let live = Vec.filled<bool>(n, false)
+    let stack = Vec.new<u64>()
+    for pi in 0u64..n {
+        let is_root = g.passes[pi].has_side_effect
+        if !is_root {
+            for acc in g.passes[pi].writes {
+                if g.resources[acc.resource.to_u64()].lifetime == .TerminalOutput {
+                    is_root = true
+                    break
+                }
+            }
+        }
+        if is_root {
+            live[pi] = true
+            stack.push(pi)
+        }
+    }
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        for pred in rev[cur] {
+            if !live[pred] {
+                live[pred] = true
+                stack.push(pred)
+            }
+        }
+    }
+
+    let execution_order = Vec.new<u32>()
+    let pass_names = Vec.new<str>()
+    let pass_queues = Vec.new<QueueKind>()
+    let culled_passes = Vec.new<str>()
+    for pi in topo {
+        if live[pi] {
+            execution_order.push(pi.to_u32())
+            pass_names.push(g.passes[pi].name.clone())
+            pass_queues.push(g.passes[pi].queue)
+        } else {
+            culled_passes.push(g.passes[pi].name.clone())
+        }
+    }
+
+    // Exact transition & UAV barrier synthesis plus transient liveness intervals.
+    let cur_state = Vec.with_capacity<ResourceUsage>(rcount)
+    let last_writer_or_user = Vec.filled<Option<u32>>(rcount, .None)
+    let first_use = Vec.filled<Option<u32>>(rcount, .None)
+    let last_use = Vec.filled<Option<u32>>(rcount, .None)
+    for ri in 0u64..rcount {
+        cur_state.push(g.resources[ri].initial_usage)
+    }
+
+    let barriers = Vec.new<ResourceBarrier>()
+    for exec_idx_u64 in 0u64..execution_order.len() {
+        let exec_idx = exec_idx_u64.to_u32()
+        let pass_id = execution_order[exec_idx_u64].to_u64()
+        let pass: view PassNode = g.passes[pass_id]
+
+        // Collect deduplicated resource accesses for this pass (reads first, then writes not already listed).
+        let handled = Set.new<u32>()
+        for acc in pass.reads {
+            let r = acc.resource
+            let ru = r.to_u64()
+            let _ = handled.insert(r)
+            if first_use[ru].is_none() { first_use[ru] = .Some(exec_idx) }
+            last_use[ru] = .Some(exec_idx)
+            if cur_state[ru] != acc.usage {
+                barriers.push(ResourceBarrier {
+                    resource: r,
+                    before: cur_state[ru],
+                    after: acc.usage,
+                    from_pass: last_writer_or_user[ru],
+                    to_pass: exec_idx,
+                    is_uav_barrier: false,
+                })
+                cur_state[ru] = acc.usage
+            } else if cur_state[ru] == .UnorderedAccess && last_writer_or_user[ru].is_some() {
+                barriers.push(ResourceBarrier {
+                    resource: r,
+                    before: .UnorderedAccess,
+                    after: .UnorderedAccess,
+                    from_pass: last_writer_or_user[ru],
+                    to_pass: exec_idx,
+                    is_uav_barrier: true,
+                })
+            }
+            last_writer_or_user[ru] = .Some(exec_idx)
+        }
+        for acc in pass.writes {
+            let r = acc.resource
+            let ru = r.to_u64()
+            if handled.contains(r) { continue }
+            if first_use[ru].is_none() { first_use[ru] = .Some(exec_idx) }
+            last_use[ru] = .Some(exec_idx)
+            if cur_state[ru] != acc.usage {
+                barriers.push(ResourceBarrier {
+                    resource: r,
+                    before: cur_state[ru],
+                    after: acc.usage,
+                    from_pass: last_writer_or_user[ru],
+                    to_pass: exec_idx,
+                    is_uav_barrier: false,
+                })
+                cur_state[ru] = acc.usage
+            } else if cur_state[ru] == .UnorderedAccess && last_writer_or_user[ru].is_some() {
+                barriers.push(ResourceBarrier {
+                    resource: r,
+                    before: .UnorderedAccess,
+                    after: .UnorderedAccess,
+                    from_pass: last_writer_or_user[ru],
+                    to_pass: exec_idx,
+                    is_uav_barrier: true,
+                })
+            }
+            last_writer_or_user[ru] = .Some(exec_idx)
+        }
+    }
+
+    // Interval-liveness transient VRAM heap aliasing (first-fit interval coloring).
+    let transients = Vec.new<TransientAllocation>()
+    let unaliased_total: u64 = 0
+    for ri in 0u64..rcount {
+        let desc: view ResourceDesc = g.resources[ri]
+        if desc.lifetime != .Transient { continue }
+        let .Some(fp) = first_use[ri] else { continue }
+        let .Some(lp) = last_use[ri] else { continue }
+        let raw = desc.raw_byte_size()
+        let aligned = desc.aligned_byte_size()
+        unaliased_total += aligned
+        transients.push(TransientAllocation {
+            resource: ri.to_u32(),
+            name: desc.name.clone(),
+            first_pass: fp,
+            last_pass: lp,
+            raw_bytes: raw,
+            aligned_bytes: aligned,
+            heap_offset: 0,
+        })
+    }
+
+    // Sort descending by aligned size (deterministic tie-break by first_pass, then resource ID).
+    let order = Vec.with_capacity<u64>(transients.len())
+    for i in 0u64..transients.len() { order.push(i) }
+    order.sort_by { ia, ib =>
+        let a: view TransientAllocation = transients[ia]
+        let b: view TransientAllocation = transients[ib]
+        if a.aligned_bytes > b.aligned_bytes { .Less }
+        else if a.aligned_bytes < b.aligned_bytes { .Greater }
+        else if a.first_pass < b.first_pass { .Less }
+        else if a.first_pass > b.first_pass { .Greater }
+        else if a.resource < b.resource { .Less }
+        else if a.resource > b.resource { .Greater }
+        else { .Equal }
+    }
+
+    let placed = Vec.with_capacity<u64>(transients.len())
+    let peak_bytes: u64 = 0
+    for idx in order {
+        let cur_res = transients[idx].resource
+        let cur_first = transients[idx].first_pass
+        let cur_last = transients[idx].last_pass
+        let cur_aligned = transients[idx].aligned_bytes
+        let align = g.resources[cur_res.to_u64()].alignment_bytes
+        let conflicts = Vec.new<(u64, u64)>()
+        for pidx in placed {
+            let other: view TransientAllocation = transients[pidx]
+            if fg_intervals_overlap(cur_first, cur_last, other.first_pass, other.last_pass) {
+                conflicts.push((other.heap_offset, other.heap_offset + other.aligned_bytes))
+            }
+        }
+        conflicts.sort_by { x, y =>
+            if x.0 < y.0 { .Less }
+            else if x.0 > y.0 { .Greater }
+            else if x.1 < y.1 { .Less }
+            else if x.1 > y.1 { .Greater }
+            else { .Equal }
+        }
+        let cand: u64 = 0
+        for blk in conflicts {
+            let aligned_cand = fg_align_up(cand, align)
+            if aligned_cand + cur_aligned <= blk.0 {
+                cand = aligned_cand
+                break
+            }
+            if blk.1 > cand {
+                cand = blk.1
+            }
+        }
+        let final_offset = fg_align_up(cand, align)
+        transients[idx].heap_offset = final_offset
+        let end_off = final_offset + cur_aligned
+        if end_off > peak_bytes { peak_bytes = end_off }
+        placed.push(idx)
+    }
+
+    let savings_bytes = if unaliased_total > peak_bytes { unaliased_total - peak_bytes } else { 0 }
+    let savings_ratio = if unaliased_total > 0 {
+        savings_bytes.to_f64() / unaliased_total.to_f64()
+    } else {
+        0.0
+    }
+
+    CompiledFrameGraph {
+        execution_order: move execution_order,
+        pass_names: move pass_names,
+        pass_queues: move pass_queues,
+        culled_passes: move culled_passes,
+        barriers: move barriers,
+        transient_allocations: move transients,
+        unaliased_transient_bytes: unaliased_total,
+        aliased_peak_bytes: peak_bytes,
+        vram_savings_bytes: savings_bytes,
+        vram_savings_ratio: savings_ratio,
+    }
+}
+
+/// Construct the canonical Phase G2B unified Visibility-Buffer + Hi-Z + VSM +
+/// 3D Radiance Cascades + Material Binning + Look-Dev + XeGTAO + TSR FrameGraph.
+pub fn build_visbuf_lookdev_framegraph(width: u32, height: u32) -> FrameGraph fails { floki_core.FlokiError } {
+    if width < 16 || height < 16 {
+        fail .Invalid { field: "framegraph.extent" }
+    }
+    let g = FrameGraph.new()
+    let half_w = std.num.max(1u32, width / 2)
+    let half_h = std.num.max(1u32, height / 2)
+    let tiles_x = (width + 7) / 8
+    let tiles_y = (height + 7) / 8
+    let tile_count = tiles_x.to_u64() * tiles_y.to_u64()
+
+    // Stage 1-2: Visibility Buffer + Reversed-Z Depth + Hi-Z Pyramid + VSM Page Pool.
+    let vis_buf = g.add_resource(ResourceDesc {
+        name: "vis_buffer_32b", kind: .Texture2D, format: .R32Uint, width, height,
+    })?
+    let rev_z = g.add_resource(ResourceDesc {
+        name: "depth_reversed_z", kind: .Texture2D, format: .D32Float, width, height,
+    })?
+    let hiz_pyr = g.add_resource(ResourceDesc {
+        name: "hiz_depth_pyramid", kind: .Texture2D, format: .Rg32Float, width: half_w, height: half_h, mip_levels: 6,
+    })?
+    let vsm_atlas_dim: u32 = if width >= 1280 || height >= 720 {
+        2048
+    } else if width >= 512 || height >= 288 {
+        1024
+    } else {
+        512
+    }
+    let vsm_req_bytes = std.num.max(65536u64, tile_count * 128)
+    let vsm_page_req = g.add_resource(ResourceDesc {
+        name: "vsm_page_requests", kind: .Buffer, format: .StructuredBytes, byte_size_override: vsm_req_bytes,
+    })?
+    let vsm_phys_atlas = g.add_resource(ResourceDesc {
+        name: "vsm_physical_pages", kind: .Texture2D, format: .D32Float, width: vsm_atlas_dim, height: vsm_atlas_dim,
+    })?
+    let vsm_shadow_mask = g.add_resource(ResourceDesc {
+        name: "vsm_shadow_mask", kind: .Texture2D, format: .R16Float, width, height,
+    })?
+
+    // Stage 3: 3D Radiance Cascades probe cascades (far-to-near merged).
+    let rc_cascade_far = g.add_resource(ResourceDesc {
+        name: "rc_cascade_far", kind: .Texture3D, format: .Rgba16Float, width: 64, height: 64, depth_or_layers: 32,
+    })?
+    let rc_cascade_mid = g.add_resource(ResourceDesc {
+        name: "rc_cascade_mid", kind: .Texture3D, format: .Rgba16Float, width: 64, height: 64, depth_or_layers: 32,
+    })?
+    let rc_cascade_near = g.add_resource(ResourceDesc {
+        name: "rc_cascade_near", kind: .Texture3D, format: .Rgba16Float, width: 64, height: 64, depth_or_layers: 32,
+    })?
+
+    // Stage 4: Material Binning + XeGTAO contact AO + Motion Vectors.
+    let bin_tiles = g.add_resource(ResourceDesc {
+        name: "lookbin_tile_lists", kind: .Buffer, format: .StructuredBytes,
+        byte_size_override: std.num.max(65536u64, tile_count * 16 * 5),
+    })?
+    let bin_indirect = g.add_resource(ResourceDesc {
+        name: "lookbin_indirect_args", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536,
+    })?
+    let xegtao_raw = g.add_resource(ResourceDesc {
+        name: "xegtao_horizon_raw", kind: .Texture2D, format: .R16Float, width, height,
+    })?
+    let xegtao_filtered = g.add_resource(ResourceDesc {
+        name: "xegtao_filtered", kind: .Texture2D, format: .R16Float, width, height,
+    })?
+    let motion_vec = g.add_resource(ResourceDesc {
+        name: "motion_vectors", kind: .Texture2D, format: .Rg16Float, width, height,
+    })?
+
+    // Stage 5-7: HDR Look-Dev Shaded -> TSR Super-Resolution -> Post/Tonemap -> Backbuffer.
+    let hdr_shaded = g.add_resource(ResourceDesc {
+        name: "hdr_lookdev_shaded", kind: .Texture2D, format: .Rgba16Float, width, height,
+    })?
+    let tsr_history_in = g.add_resource(ResourceDesc {
+        name: "tsr_history_prev", kind: .Texture2D, format: .Rgba16Float, width, height,
+        lifetime: .ExternalImported, initial_usage: .ShaderRead,
+    })?
+    let tsr_resolved = g.add_resource(ResourceDesc {
+        name: "tsr_resolved_hdr", kind: .Texture2D, format: .Rgba16Float, width, height,
+    })?
+    let bloom_scratch = g.add_resource(ResourceDesc {
+        name: "bloom_pyramid_scratch", kind: .Texture2D, format: .Rgba16Float, width, height, mip_levels: 4,
+    })?
+    let backbuffer = g.add_resource(ResourceDesc {
+        name: "swapchain_backbuffer", kind: .Texture2D, format: .Rgba8Unorm, width, height,
+        lifetime: .TerminalOutput, initial_usage: .Undefined,
+    })?
+
+    // Passes (deliberately multi-stage so early transients alias with late transients).
+    let _ = g.add_pass(PassNode {
+        name: "visbuf_raster",
+        queue: .Graphics,
+        reads: [],
+        writes: [
+            PassAccess { resource: vis_buf, usage: .RenderTarget },
+            PassAccess { resource: rev_z, usage: .DepthWrite },
+        ],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "hiz_downsample",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: hiz_pyr, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "vsm_mark_pages",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: hiz_pyr, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: vsm_page_req, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "vsm_raster_pages",
+        queue: .Graphics,
+        reads: [PassAccess { resource: vsm_page_req, usage: .ShaderRead }],
+        writes: [PassAccess { resource: vsm_phys_atlas, usage: .DepthWrite }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "vsm_pcf_resolve",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: vsm_phys_atlas, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: vsm_shadow_mask, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "rc_trace_far",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: vsm_shadow_mask, usage: .ShaderRead }],
+        writes: [PassAccess { resource: rc_cascade_far, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "rc_merge_mid",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rc_cascade_far, usage: .ShaderRead }],
+        writes: [PassAccess { resource: rc_cascade_mid, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "rc_merge_near",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rc_cascade_mid, usage: .ShaderRead }],
+        writes: [PassAccess { resource: rc_cascade_near, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "xegtao_horizon",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: xegtao_raw, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "xegtao_denoise",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: xegtao_raw, usage: .ShaderRead },
+            PassAccess { resource: rev_z, usage: .DepthRead },
+        ],
+        writes: [PassAccess { resource: xegtao_filtered, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "visbuf_material_binning",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: vis_buf, usage: .ShaderRead }],
+        writes: [
+            PassAccess { resource: bin_tiles, usage: .UnorderedAccess },
+            PassAccess { resource: bin_indirect, usage: .UnorderedAccess },
+        ],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "motion_vector_pass",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [PassAccess { resource: motion_vec, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "lookdev_shade_resolve",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: vis_buf, usage: .ShaderRead },
+            PassAccess { resource: rev_z, usage: .DepthRead },
+            PassAccess { resource: bin_tiles, usage: .ShaderRead },
+            PassAccess { resource: bin_indirect, usage: .IndirectArg },
+            PassAccess { resource: vsm_shadow_mask, usage: .ShaderRead },
+            PassAccess { resource: rc_cascade_near, usage: .ShaderRead },
+            PassAccess { resource: xegtao_filtered, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: hdr_shaded, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "tsr_temporal_upscale",
+        queue: .AsyncCompute,
+        reads: [
+            PassAccess { resource: hdr_shaded, usage: .ShaderRead },
+            PassAccess { resource: tsr_history_in, usage: .ShaderRead },
+            PassAccess { resource: motion_vec, usage: .ShaderRead },
+            PassAccess { resource: rev_z, usage: .DepthRead },
+        ],
+        writes: [PassAccess { resource: tsr_resolved, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "post_bloom_extract",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: tsr_resolved, usage: .ShaderRead }],
+        writes: [PassAccess { resource: bloom_scratch, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "display_tonemap_present",
+        queue: .Graphics,
+        reads: [
+            PassAccess { resource: tsr_resolved, usage: .ShaderRead },
+            PassAccess { resource: bloom_scratch, usage: .ShaderRead },
+        ],
+        writes: [PassAccess { resource: backbuffer, usage: .Present }],
+    })?
+
+    g
+}

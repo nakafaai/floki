@@ -1,0 +1,163 @@
+namespace floki_render
+
+test "FrameGraph topologically sorts out-of-order passes, culls dead passes, and honors side effects" {
+    let g = FrameGraph.new()
+    let r_vis = g.add_resource(ResourceDesc { name: "vis", format: .R32Uint, width: 640, height: 360 })?
+    let r_dead = g.add_resource(ResourceDesc { name: "dead_debug_buf", format: .Rgba16Float, width: 640, height: 360 })?
+    let r_side = g.add_resource(ResourceDesc { name: "telemetry_buf", kind: .Buffer, format: .StructuredBytes, byte_size_override: 65536 })?
+    let r_out = g.add_resource(ResourceDesc {
+        name: "backbuffer", format: .Rgba8Unorm, width: 640, height: 360, lifetime: .TerminalOutput,
+    })?
+
+    // Declare consumer BEFORE producer to prove Kahn topological sort reorders them.
+    let _ = g.add_pass(PassNode {
+        name: "shade_to_out",
+        queue: .Graphics,
+        reads: [PassAccess { resource: r_vis, usage: .ShaderRead }],
+        writes: [PassAccess { resource: r_out, usage: .Present }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "dead_debug_pass",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: r_vis, usage: .ShaderRead }],
+        writes: [PassAccess { resource: r_dead, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "telemetry_side_effect",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: r_vis, usage: .ShaderRead }],
+        writes: [PassAccess { resource: r_side, usage: .UnorderedAccess }],
+        has_side_effect: true,
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "vis_raster",
+        queue: .Graphics,
+        reads: [],
+        writes: [PassAccess { resource: r_vis, usage: .RenderTarget }],
+    })?
+
+    let compiled = g.compile()?
+    assert compiled.pass_names.len() == 3
+    assert compiled.pass_names[0] == "vis_raster"
+    assert compiled.pass_names[1] == "shade_to_out"
+    assert compiled.pass_names[2] == "telemetry_side_effect"
+    assert compiled.culled_passes == ["dead_debug_pass"]
+
+    // Verify exact synthesized transition barrier on vis_buf (Undefined -> RenderTarget -> ShaderRead).
+    let saw_rt = false
+    let saw_sr = false
+    for b in compiled.barriers {
+        if b.resource == r_vis && b.before == .Undefined && b.after == .RenderTarget && b.to_pass == 0 {
+            saw_rt = true
+        }
+        if b.resource == r_vis && b.before == .RenderTarget && b.after == .ShaderRead &&
+            b.from_pass == .Some(0) && b.to_pass == 1 {
+            saw_sr = true
+        }
+    }
+    assert saw_rt && saw_sr
+}
+
+test "FrameGraph rejects direct and indirect dependency cycles" {
+    let g = FrameGraph.new()
+    let r1 = g.add_resource(ResourceDesc { name: "r1", format: .Rgba16Float, width: 128, height: 128 })?
+    let r2 = g.add_resource(ResourceDesc { name: "r2", format: .Rgba16Float, width: 128, height: 128 })?
+    let _ = g.add_pass(PassNode {
+        name: "pass_a",
+        reads: [PassAccess { resource: r2, usage: .ShaderRead }],
+        writes: [PassAccess { resource: r1, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "pass_b",
+        reads: [PassAccess { resource: r1, usage: .ShaderRead }],
+        writes: [PassAccess { resource: r2, usage: .UnorderedAccess }],
+    })?
+    assert (try g.compile()).err() == .Some(.Invalid { field: "framegraph.cycle" })
+
+    // 3-node cycle A -> B -> C -> A.
+    let g3 = FrameGraph.new()
+    let a = g3.add_resource(ResourceDesc { name: "a", format: .R32Uint, width: 64, height: 64 })?
+    let b = g3.add_resource(ResourceDesc { name: "b", format: .R32Uint, width: 64, height: 64 })?
+    let c = g3.add_resource(ResourceDesc { name: "c", format: .R32Uint, width: 64, height: 64 })?
+    let _ = g3.add_pass(PassNode { name: "pa", reads: [PassAccess { resource: c, usage: .ShaderRead }], writes: [PassAccess { resource: a, usage: .UnorderedAccess }] })?
+    let _ = g3.add_pass(PassNode { name: "pb", reads: [PassAccess { resource: a, usage: .ShaderRead }], writes: [PassAccess { resource: b, usage: .UnorderedAccess }] })?
+    let _ = g3.add_pass(PassNode { name: "pc", reads: [PassAccess { resource: b, usage: .ShaderRead }], writes: [PassAccess { resource: c, usage: .UnorderedAccess }] })?
+    assert (try g3.compile()).err() == .Some(.Invalid { field: "framegraph.cycle" })
+}
+
+test "FrameGraph transient VRAM heap aliaser achieves >= 40% peak VRAM savings on full VisBuf + VSM + RC + TSR graph with zero aliasing hazards" {
+    let g = build_visbuf_lookdev_framegraph(1920, 1080)?
+    let compiled = g.compile()?
+
+    assert compiled.culled_passes.is_empty()
+    assert compiled.pass_names.len() == 16
+    assert compiled.pass_names[0] == "visbuf_raster"
+    assert compiled.pass_names[15] == "display_tonemap_present"
+    assert compiled.transient_allocations.len() == 17
+    assert compiled.unaliased_transient_bytes > 0
+    assert compiled.aliased_peak_bytes < compiled.unaliased_transient_bytes
+
+    // Prove >= 40% peak VRAM savings on the full unified VisBuf + Hi-Z + VSM + RC + Look-Dev + TSR frame graph.
+    assert compiled.vram_savings_ratio >= 0.40
+
+    // Exhaustively prove zero memory overlap for any two transient resources with overlapping liveness intervals.
+    let allocs = compiled.transient_allocations.view_of()
+    for i in 0u64..allocs.len() {
+        let a: view TransientAllocation = allocs[i]
+        assert a.heap_offset % FRAMEGRAPH_DEFAULT_ALIGNMENT == 0
+        assert a.aligned_bytes % FRAMEGRAPH_DEFAULT_ALIGNMENT == 0
+        assert a.heap_offset + a.aligned_bytes <= compiled.aliased_peak_bytes
+        for j in (i + 1)..allocs.len() {
+            let b: view TransientAllocation = allocs[j]
+            let time_overlap = a.first_pass <= b.last_pass && b.first_pass <= a.last_pass
+            if time_overlap {
+                let a_end = a.heap_offset + a.aligned_bytes
+                let b_end = b.heap_offset + b.aligned_bytes
+                let mem_overlap = a.heap_offset < b_end && b.heap_offset < a_end
+                assert !mem_overlap
+            }
+        }
+    }
+
+    // Confirm IndirectArg and Present barriers were synthesized.
+    let saw_indirect = false
+    let saw_present = false
+    for bar in compiled.barriers {
+        if bar.after == .IndirectArg { saw_indirect = true }
+        if bar.after == .Present { saw_present = true }
+    }
+    assert saw_indirect && saw_present
+}
+
+test "FrameGraph emits UAV barrier for back-to-back unordered-access passes on the same resource" {
+    let g = FrameGraph.new()
+    let uav = g.add_resource(ResourceDesc { name: "uav_accum", format: .Rgba16Float, width: 256, height: 256 })?
+    let out = g.add_resource(ResourceDesc { name: "out", format: .Rgba8Unorm, width: 256, height: 256, lifetime: .TerminalOutput })?
+    let _ = g.add_pass(PassNode {
+        name: "uav_init",
+        queue: .AsyncCompute,
+        reads: [],
+        writes: [PassAccess { resource: uav, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "uav_refine",
+        queue: .AsyncCompute,
+        reads: [PassAccess { resource: uav, usage: .UnorderedAccess }],
+        writes: [PassAccess { resource: uav, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(PassNode {
+        name: "copy_out",
+        queue: .Graphics,
+        reads: [PassAccess { resource: uav, usage: .ShaderRead }],
+        writes: [PassAccess { resource: out, usage: .Present }],
+    })?
+    let compiled = g.compile()?
+    assert compiled.pass_names == ["uav_init", "uav_refine", "copy_out"]
+    let saw_uav_barrier = false
+    for b in compiled.barriers {
+        if b.resource == uav && b.is_uav_barrier && b.from_pass == .Some(0) && b.to_pass == 1 {
+            saw_uav_barrier = true
+        }
+    }
+    assert saw_uav_barrier
+}

@@ -465,7 +465,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 94 direct grants across the 27 workspace packages (including the `render -> assets` Phase G2B meshlet and PCG grant), rejects cycles, and exercises eleven negative controls.
 
 ## Build the Vulkan frame shader
 

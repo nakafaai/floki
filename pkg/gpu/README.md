@@ -266,3 +266,9 @@ Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_re
 [FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
 
 [Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+
+## Visibility Buffer GPU ABI and compute shaders
+
+[`visbuf_shaders.blood`](visbuf_shaders.blood) defines the byte-exact `@repr(C)` GPU ABI records (`VisPixel`, `IndirectDispatchArgs`, `VisBufTileEntry`, `VisBufResolveUniforms`, and `VisBufBlasHandoff` matching `floki_graph.GpuBlasRefitJob`), derives C11, HLSL, and Metal ABI headers via Blood `abi`, and generates Pure Blood HLSL (`cs_6_0` and `cs_6_6`) and Metal 3 compute shaders for Hi-Z Reversed-Z downsampling (`visbuf_hiz_downsample`), `8x8` tile material binning (`visbuf_tile_analyze`, `visbuf_build_indirect_args`), and the three unified Look-Dev resolve kernels (`visbuf_resolve_openpbr`, `visbuf_resolve_retro_vhs`, `visbuf_resolve_soot_cel`).
+
+Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine native` to verify bit-packing, ABI header derivation, zero-copy VRAM handoff validation, and deterministic HLSL and Metal shader generation offline.

@@ -1,0 +1,431 @@
+/// Temporal Super Resolution (TSR) upscaling seam in 100% Pure Blood (`caps: []`).
+///
+/// Features:
+/// - Deterministic Halton 2D sub-pixel camera jitter (`floki_math.halton2d`)
+///   and reversed-Z projection jitter matrix offset.
+/// - Per-pixel motion-vector generation from Reversed-Z depth and previous-frame
+///   view-projection matrix (`prev_view_proj * inv_curr_view_proj`).
+/// - Reversible YCoCg color space transform and `3x3` neighborhood mean/variance
+///   AABB clamping (Salvi variance clipping) preventing temporal ghosting.
+/// - Depth and velocity disocclusion detection with immediate history reset.
+/// - Sub-pixel jitter-aware upscaling accumulation and bounded RCAS-style
+///   contrast-adaptive sharpening resolve.
+namespace floki_render
+
+/// Configuration governing TSR temporal accumulation, clamping, disocclusion, and sharpening.
+@derive(Copy, Eq, std.Json)
+pub struct TsrConfig {
+    pub render_width: u32
+    pub render_height: u32
+    pub display_width: u32
+    pub display_height: u32
+    pub jitter_phases: u64 = 16
+    pub history_weight: f64 = 0.88
+    pub variance_gamma: f64 = 1.15
+    pub depth_disocclusion_ratio: f64 = 0.08
+    pub velocity_disocclusion_uv: f64 = 0.03
+    pub sharpness: f64 = 0.35
+}
+
+pub fn TsrConfig.validate(config: TsrConfig) -> () fails { floki_core.FlokiError } {
+    if config.render_width == 0 || config.render_height == 0 ||
+        config.display_width < config.render_width || config.display_height < config.render_height {
+        fail .Invalid { field: "tsr.extent" }
+    }
+    if config.jitter_phases == 0 || config.jitter_phases > 64 {
+        fail .Invalid { field: "tsr.jitter_phases" }
+    }
+    if !std.f64.is_finite(config.history_weight) || config.history_weight < 0.0 || config.history_weight >= 1.0 {
+        fail .Invalid { field: "tsr.history_weight" }
+    }
+    if !std.f64.is_finite(config.variance_gamma) || config.variance_gamma < 0.25 || config.variance_gamma > 4.0 {
+        fail .Invalid { field: "tsr.variance_gamma" }
+    }
+    if !std.f64.is_finite(config.depth_disocclusion_ratio) || config.depth_disocclusion_ratio <= 0.0 {
+        fail .Invalid { field: "tsr.depth_disocclusion_ratio" }
+    }
+    if !std.f64.is_finite(config.velocity_disocclusion_uv) || config.velocity_disocclusion_uv <= 0.0 {
+        fail .Invalid { field: "tsr.velocity_disocclusion_uv" }
+    }
+    if !std.f64.is_finite(config.sharpness) || config.sharpness < 0.0 || config.sharpness > 1.0 {
+        fail .Invalid { field: "tsr.sharpness" }
+    }
+}
+
+/// Deterministic Halton 2D sub-pixel camera jitter in `[-0.5, +0.5)` render-pixel units.
+pub fn tsr_jitter_offset(frame_index: u64, phase_count: u64) -> floki_math.Vec2 {
+    let phases = if phase_count == 0 { 16 } else { phase_count }
+    let h = floki_math.halton2d((frame_index % phases) + 1)
+    floki_math.Vec2 { x: h.x - 0.5, y: h.y - 0.5 }
+}
+
+/// Apply sub-pixel camera jitter `(jx, jy)` (render pixels) to a right-handed
+/// perspective projection matrix (supporting both standard and Reversed-Z).
+pub fn tsr_jitter_projection(
+    proj: floki_math.Mat4,
+    jitter_px: floki_math.Vec2,
+    render_width: u32,
+    render_height: u32,
+) -> floki_math.Mat4 fails { floki_core.FlokiError } {
+    if render_width == 0 || render_height == 0 {
+        fail .Invalid { field: "tsr.jitter.extent" }
+    }
+    let dx = 2.0 * jitter_px.x / render_width.to_f64()
+    let dy = -2.0 * jitter_px.y / render_height.to_f64()
+    floki_math.Mat4 {
+        r0: floki_math.Vec4 { x: proj.r0.x, y: proj.r0.y, z: proj.r0.z - dx, w: proj.r0.w },
+        r1: floki_math.Vec4 { x: proj.r1.x, y: proj.r1.y, z: proj.r1.z - dy, w: proj.r1.w },
+        r2: proj.r2,
+        r3: proj.r3,
+    }
+}
+
+/// Compute screen-space motion vectors `(prev_uv - curr_uv)` from a Reversed-Z
+/// depth buffer, current inverse view-projection matrix, and previous view-projection matrix.
+pub fn tsr_compute_motion_vectors(
+    depth_rev_z: [f32],
+    width: u32,
+    height: u32,
+    inv_curr_view_proj: floki_math.Mat4,
+    prev_view_proj: floki_math.Mat4,
+) -> Vec<floki_math.Vec2> fails { floki_core.FlokiError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || depth_rev_z.len() != w * h {
+        fail .Invalid { field: "tsr.motion.shape" }
+    }
+    let out = Vec.with_capacity<floki_math.Vec2>(w * h)
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    for y in 0u64..h {
+        let curr_v = (y.to_f64() + 0.5) / hf
+        let ndc_y = 1.0 - 2.0 * curr_v
+        for x in 0u64..w {
+            let curr_u = (x.to_f64() + 0.5) / wf
+            let ndc_x = 2.0 * curr_u - 1.0
+            let rz = depth_rev_z[y * w + x].to_f64()
+            if rz <= 1e-6 {
+                out.push(floki_math.Vec2 { x: 0.0, y: 0.0 })
+                continue
+            }
+            let clip_curr = floki_math.Vec4 { x: ndc_x, y: ndc_y, z: rz, w: 1.0 }
+            let world_h = inv_curr_view_proj.transform(clip_curr)
+            if std.f64.abs(world_h.w) < 1e-12 {
+                out.push(floki_math.Vec2 { x: 0.0, y: 0.0 })
+                continue
+            }
+            let world_p = floki_math.vec3(world_h.x / world_h.w, world_h.y / world_h.w, world_h.z / world_h.w)
+            match floki_math.project_point(prev_view_proj, world_p) {
+                .Some(prev_ndc) => {
+                    out.push(floki_math.Vec2 { x: prev_ndc.x - curr_u, y: prev_ndc.y - curr_v })
+                },
+                .None => {
+                    out.push(floki_math.Vec2 { x: 0.0, y: 0.0 })
+                },
+            }
+        }
+    }
+    out
+}
+
+/// Reversible linear RGB to YCoCg transform for variance AABB clamping.
+pub fn tsr_rgb_to_ycocg(c: floki_math.Vec3) -> floki_math.Vec3 {
+    let y = 0.25 * c.x + 0.50 * c.y + 0.25 * c.z
+    let co = 0.50 * c.x - 0.50 * c.z
+    let cg = -0.25 * c.x + 0.50 * c.y - 0.25 * c.z
+    floki_math.vec3(y, co, cg)
+}
+
+/// Reversible YCoCg to linear RGB transform.
+pub fn tsr_ycocg_to_rgb(ycc: floki_math.Vec3) -> floki_math.Vec3 {
+    let r = ycc.x + ycc.y - ycc.z
+    let g = ycc.x + ycc.z
+    let b = ycc.x - ycc.y - ycc.z
+    floki_math.vec3(std.f64.max(0.0, r), std.f64.max(0.0, g), std.f64.max(0.0, b))
+}
+
+priv fn tsr_clamp_v3(v: floki_math.Vec3, lo: floki_math.Vec3, hi: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(
+        std.f64.clamp(v.x, lo.x, hi.x),
+        std.f64.clamp(v.y, lo.y, hi.y),
+        std.f64.clamp(v.z, lo.z, hi.z),
+    )
+}
+
+priv fn tsr_sample_bilinear_rgb(buf: [floki_math.Vec3], w: u64, h: u64, u: f64, v: f64) -> floki_math.Vec3 {
+    let fx = std.f64.clamp(u, 0.0, 1.0) * w.to_f64() - 0.5
+    let fy = std.f64.clamp(v, 0.0, 1.0) * h.to_f64() - 0.5
+    let x0_i = std.f64.floor(fx).to_i64()
+    let y0_i = std.f64.floor(fy).to_i64()
+    let tx = std.f64.clamp(fx - x0_i.to_f64(), 0.0, 1.0)
+    let ty = std.f64.clamp(fy - y0_i.to_f64(), 0.0, 1.0)
+    let max_x = (w - 1).to_i64()
+    let max_y = (h - 1).to_i64()
+    let x0 = std.num.clamp(x0_i, 0i64, max_x).to_u64()
+    let x1 = std.num.clamp(x0_i + 1, 0i64, max_x).to_u64()
+    let y0 = std.num.clamp(y0_i, 0i64, max_y).to_u64()
+    let y1 = std.num.clamp(y0_i + 1, 0i64, max_y).to_u64()
+
+    let c00 = buf[y0 * w + x0]
+    let c10 = buf[y0 * w + x1]
+    let c01 = buf[y1 * w + x0]
+    let c11 = buf[y1 * w + x1]
+    let top = c00.lerp(c10, tx)
+    let bot = c01.lerp(c11, tx)
+    top.lerp(bot, ty)
+}
+
+priv fn tsr_sample_nearest_f32(buf: [f32], w: u64, h: u64, u: f64, v: f64) -> f64 {
+    let ix = std.num.clamp(std.f64.floor(u * w.to_f64()).to_i64(), 0i64, (w - 1).to_i64()).to_u64()
+    let iy = std.num.clamp(std.f64.floor(v * h.to_f64()).to_i64(), 0i64, (h - 1).to_i64()).to_u64()
+    buf[iy * w + ix].to_f64()
+}
+
+priv fn tsr_sample_nearest_vec2(buf: [floki_math.Vec2], w: u64, h: u64, u: f64, v: f64) -> floki_math.Vec2 {
+    let ix = std.num.clamp(std.f64.floor(u * w.to_f64()).to_i64(), 0i64, (w - 1).to_i64()).to_u64()
+    let iy = std.num.clamp(std.f64.floor(v * h.to_f64()).to_i64(), 0i64, (h - 1).to_i64()).to_u64()
+    buf[iy * w + ix]
+}
+
+/// Output frame and telemetry produced by one `TsrState.resolve` step.
+pub struct TsrResolveResult {
+    pub display_width: u32
+    pub display_height: u32
+    pub color: Vec<floki_math.Vec3>
+    pub disoccluded_pixels: u64
+    pub clamped_pixels: u64
+}
+
+/// Persistent temporal history state for TSR upscaling across frames.
+pub struct TsrState {
+    pub config: TsrConfig
+    pub frame_index: u64
+    pub history_valid: bool
+    pub history_color: Vec<floki_math.Vec3>
+    pub prev_depth_rev_z: Vec<f32>
+    pub prev_motion: Vec<floki_math.Vec2>
+}
+
+pub fn TsrState.new(config: TsrConfig) -> TsrState fails { floki_core.FlokiError } {
+    config.validate()?
+    let disp_count = config.display_width.to_u64() * config.display_height.to_u64()
+    let ren_count = config.render_width.to_u64() * config.render_height.to_u64()
+    TsrState {
+        config,
+        frame_index: 0,
+        history_valid: false,
+        history_color: Vec.filled<floki_math.Vec3>(disp_count, floki_math.vec3(0.0, 0.0, 0.0)),
+        prev_depth_rev_z: Vec.filled<f32>(ren_count, 0.0f32),
+        prev_motion: Vec.filled<floki_math.Vec2>(ren_count, floki_math.Vec2 { x: 0.0, y: 0.0 }),
+    }
+}
+
+/// Reset temporal history explicitly (e.g. on camera cut).
+pub fn TsrState.reset(mut state: TsrState) {
+    state.history_valid = false
+}
+
+/// Resolve one jittered render-resolution frame into display resolution using
+/// motion-vector history reprojection, `3x3` YCoCg variance AABB clamping,
+/// depth/velocity disocclusion history reset, and bounded contrast-adaptive sharpening.
+pub fn TsrState.resolve(
+    mut state: TsrState,
+    current_color: [floki_math.Vec3],
+    current_depth_rev_z: [f32],
+    motion_vectors: [floki_math.Vec2],
+    jitter_px: floki_math.Vec2,
+) -> TsrResolveResult fails { floki_core.FlokiError } {
+    let rw = state.config.render_width.to_u64()
+    let rh = state.config.render_height.to_u64()
+    let dw = state.config.display_width.to_u64()
+    let dh = state.config.display_height.to_u64()
+    let ren_len = rw * rh
+    if current_color.len() != ren_len || current_depth_rev_z.len() != ren_len || motion_vectors.len() != ren_len {
+        fail .Invalid { field: "tsr.resolve.shape" }
+    }
+
+    let accum = Vec.with_capacity<floki_math.Vec3>(dw * dh)
+    let disoccluded: u64 = 0
+    let clamped_count: u64 = 0
+    let gamma = state.config.variance_gamma
+    let base_hist_w = state.config.history_weight
+    let depth_ratio_lim = state.config.depth_disocclusion_ratio
+    let vel_lim = state.config.velocity_disocclusion_uv
+    let scale_x = dw.to_f64() / rw.to_f64()
+    let scale_y = dh.to_f64() / rh.to_f64()
+    let upscaling = scale_x > 1.01 || scale_y > 1.01
+
+    for oy in 0u64..dh {
+        let out_v = (oy.to_f64() + 0.5) / dh.to_f64()
+        let ry_f = out_v * rh.to_f64()
+        for ox in 0u64..dw {
+            let out_u = (ox.to_f64() + 0.5) / dw.to_f64()
+            let rx_f = out_u * rw.to_f64()
+
+            // Jitter-compensated continuous coordinate in render-pixel index space:
+            // render pixel (rx, ry) sampled the scene at (rx + 0.5 + jx, ry + 0.5 + jy).
+            let src_x_f = rx_f - 0.5 - jitter_px.x
+            let src_y_f = ry_f - 0.5 - jitter_px.y
+            let rx_c = std.num.clamp(std.f64.round(src_x_f).to_i64(), 0i64, (rw - 1).to_i64())
+            let ry_c = std.num.clamp(std.f64.round(src_y_f).to_i64(), 0i64, (rh - 1).to_i64())
+
+            // Compute 3x3 render-space neighborhood YCoCg moments (m1, m2) and jitter-weighted current sample.
+            let m1 = floki_math.vec3(0.0, 0.0, 0.0)
+            let m2 = floki_math.vec3(0.0, 0.0, 0.0)
+            let sample_sum = floki_math.vec3(0.0, 0.0, 0.0)
+            let sample_w_sum: f64 = 0.0
+            let nearest_dist2: f64 = 1e9
+
+            for ky in -1i64..=1i64 {
+                let ny = std.num.clamp(ry_c + ky, 0i64, (rh - 1).to_i64()).to_u64()
+                for kx in -1i64..=1i64 {
+                    let nx = std.num.clamp(rx_c + kx, 0i64, (rw - 1).to_i64()).to_u64()
+                    let c = current_color[ny * rw + nx]
+                    let ycc = tsr_rgb_to_ycocg(c)
+                    m1 = m1.add(ycc)
+                    m2 = m2.add(floki_math.vec3(ycc.x * ycc.x, ycc.y * ycc.y, ycc.z * ycc.z))
+
+                    let dx = src_x_f - nx.to_f64()
+                    let dy = src_y_f - ny.to_f64()
+                    let d2 = dx * dx + dy * dy
+                    if d2 < nearest_dist2 { nearest_dist2 = d2 }
+                    // Tight Gaussian splat kernel so samples landing near this sub-pixel contribute sharply.
+                    let w = std.f64.exp(-4.0 * d2)
+                    sample_sum = sample_sum.add(c.scale(w))
+                    sample_w_sum += w
+                }
+            }
+
+            let cur_rgb = if sample_w_sum > 1e-12 {
+                sample_sum.scale(1.0 / sample_w_sum)
+            } else {
+                current_color[ry_c.to_u64() * rw + rx_c.to_u64()]
+            }
+
+            let mean = m1.scale(1.0 / 9.0)
+            let var_x = std.f64.max(0.0, m2.x / 9.0 - mean.x * mean.x)
+            let var_y = std.f64.max(0.0, m2.y / 9.0 - mean.y * mean.y)
+            let var_z = std.f64.max(0.0, m2.z / 9.0 - mean.z * mean.z)
+            let sigma = floki_math.vec3(std.f64.sqrt(var_x), std.f64.sqrt(var_y), std.f64.sqrt(var_z))
+            let aabb_min = mean.sub(sigma.scale(gamma))
+            let aabb_max = mean.add(sigma.scale(gamma))
+
+            if !state.history_valid {
+                accum.push(cur_rgb)
+                disoccluded += 1
+                continue
+            }
+
+            // Pick dilated closest-depth motion vector in 3x3 render neighborhood (prevents moving silhouette halo).
+            let best_rz: f64 = -1.0
+            let mv = floki_math.Vec2 { x: 0.0, y: 0.0 }
+            let cur_rz: f64 = current_depth_rev_z[ry_c.to_u64() * rw + rx_c.to_u64()].to_f64()
+            for ky in -1i64..=1i64 {
+                let ny = std.num.clamp(ry_c + ky, 0i64, (rh - 1).to_i64()).to_u64()
+                for kx in -1i64..=1i64 {
+                    let nx = std.num.clamp(rx_c + kx, 0i64, (rw - 1).to_i64()).to_u64()
+                    let z_n = current_depth_rev_z[ny * rw + nx].to_f64()
+                    if z_n > best_rz {
+                        best_rz = z_n
+                        mv = motion_vectors[ny * rw + nx]
+                    }
+                }
+            }
+
+            let prev_u = out_u + mv.x
+            let prev_v = out_v + mv.y
+            if prev_u < 0.0 || prev_u >= 1.0 || prev_v < 0.0 || prev_v >= 1.0 {
+                accum.push(cur_rgb)
+                disoccluded += 1
+                continue
+            }
+
+            // Depth & velocity disocclusion check -> immediate history reset when geometry changed.
+            let prev_rz = tsr_sample_nearest_f32(state.prev_depth_rev_z.view_of(), rw, rh, prev_u, prev_v)
+            let depth_scale = std.f64.max(std.f64.max(cur_rz, prev_rz), 1e-4)
+            let depth_diff = std.f64.abs(cur_rz - prev_rz) / depth_scale
+            let prev_mv = tsr_sample_nearest_vec2(state.prev_motion.view_of(), rw, rh, prev_u, prev_v)
+            let vel_diff = std.f64.hypot(mv.x - prev_mv.x, mv.y - prev_mv.y)
+
+            if depth_diff > depth_ratio_lim || vel_diff > vel_lim {
+                accum.push(cur_rgb)
+                disoccluded += 1
+                continue
+            }
+
+            let hist_rgb = tsr_sample_bilinear_rgb(state.history_color.view_of(), dw, dh, prev_u, prev_v)
+            let hist_ycc = tsr_rgb_to_ycocg(hist_rgb)
+            let clamped_ycc = tsr_clamp_v3(hist_ycc, aabb_min, aabb_max)
+            if clamped_ycc.sub(hist_ycc).length() > 1e-5 {
+                clamped_count += 1
+            }
+            let clamped_hist = tsr_ycocg_to_rgb(clamped_ycc)
+
+            // When upscaling, weight current frame stronger when its jittered sample hits this exact output sub-pixel.
+            let hist_w = if upscaling {
+                let hit_conf = std.f64.exp(-6.0 * nearest_dist2)
+                std.f64.clamp(base_hist_w * (1.0 - 0.55 * hit_conf) + 0.35 * (1.0 - hit_conf), 0.30, 0.95)
+            } else {
+                base_hist_w
+            }
+            accum.push(clamped_hist.lerp(cur_rgb, 1.0 - hist_w))
+        }
+    }
+
+    // Store unsharpened temporal accumulation as next frame's stable history.
+    state.history_color = accum.clone()
+    state.prev_depth_rev_z = Vec.with_capacity<f32>(ren_len)
+    for d in current_depth_rev_z { state.prev_depth_rev_z.push(d) }
+    state.prev_motion = Vec.with_capacity<floki_math.Vec2>(ren_len)
+    for m in motion_vectors { state.prev_motion.push(m) }
+    state.history_valid = true
+    state.frame_index += 1
+
+    // Bounded RCAS-style contrast-adaptive sharpening pass (clamped to local cross min/max).
+    let sharp = state.config.sharpness
+    if sharp <= 1e-5 {
+        return TsrResolveResult {
+            display_width: state.config.display_width,
+            display_height: state.config.display_height,
+            color: move accum,
+            disoccluded_pixels: disoccluded,
+            clamped_pixels: clamped_count,
+        }
+    }
+
+    let out_color = Vec.with_capacity<floki_math.Vec3>(dw * dh)
+    for y in 0u64..dh {
+        let ym = if y == 0 { 0 } else { y - 1 }
+        let yp = if y + 1 >= dh { dh - 1 } else { y + 1 }
+        for x in 0u64..dw {
+            let xm = if x == 0 { 0 } else { x - 1 }
+            let xp = if x + 1 >= dw { dw - 1 } else { x + 1 }
+            let c = accum[y * dw + x]
+            let n = accum[ym * dw + x]
+            let s = accum[yp * dw + x]
+            let w_p = accum[y * dw + xm]
+            let e = accum[y * dw + xp]
+            let avg = n.add(s).add(w_p).add(e).scale(0.25)
+            let sharpened = c.add(c.sub(avg).scale(sharp))
+            let lo = floki_math.vec3(
+                std.f64.min(c.x, std.f64.min(std.f64.min(n.x, s.x), std.f64.min(w_p.x, e.x))),
+                std.f64.min(c.y, std.f64.min(std.f64.min(n.y, s.y), std.f64.min(w_p.y, e.y))),
+                std.f64.min(c.z, std.f64.min(std.f64.min(n.z, s.z), std.f64.min(w_p.z, e.z))),
+            )
+            let hi = floki_math.vec3(
+                std.f64.max(c.x, std.f64.max(std.f64.max(n.x, s.x), std.f64.max(w_p.x, e.x))),
+                std.f64.max(c.y, std.f64.max(std.f64.max(n.y, s.y), std.f64.max(w_p.y, e.y))),
+                std.f64.max(c.z, std.f64.max(std.f64.max(n.z, s.z), std.f64.max(w_p.z, e.z))),
+            )
+            out_color.push(tsr_clamp_v3(sharpened, lo, hi))
+        }
+    }
+
+    TsrResolveResult {
+        display_width: state.config.display_width,
+        display_height: state.config.display_height,
+        color: move out_color,
+        disoccluded_pixels: disoccluded,
+        clamped_pixels: clamped_count,
+    }
+}
