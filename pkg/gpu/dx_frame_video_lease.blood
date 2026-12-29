@@ -1,0 +1,112 @@
+namespace floki_gpu
+
+// These COM references and the video queue outlive any one renderer. The
+// encoder never opens a shared handle or creates a second D3D12 device.
+priv struct DxFrameVideoGpu {
+    context: DxFrameDevice
+    refs: DxEncodeOwner
+    device: DxEncodeObject
+    identity: u64
+    memory: DxFrameVideoMemory
+    owner: DxQueryOwner
+    queue: DxFrameQueue
+    pipeline: DxComputePipeline
+    scratch: DxQueryBuffer
+    failed: bool = false
+}
+
+priv fn dx_frame_video_hold(mut refs: DxEncodeOwner, object: DxQueryObject)
+    -> DxEncodeObject needs { std.Unsafe, DxComCalls } fails { DxQueryFault } {
+    let add = dx_query_slot(object, 1)?
+    let item = dx_own(.CreateDevice, object.address) catch { _ => fail DxQueryFault.InvalidObject { step: object.step } }
+    let _ = DxComCalls.ref_count(add, object.address)
+    dx_encode_keep(mut refs, move item)
+}
+
+// Only the canonical IUnknown pointer is comparable when renderers use
+// different interface pointers. QueryInterface returns an owned reference.
+priv fn dx_frame_video_identity(device: DxQueryObject)
+    -> DxComRef needs { std.Unsafe, DxComCalls } fails { DxQueryFault } {
+    let raw: u64 = 0
+    dx_query_hr(.Device, DxComCalls.query(dx_query_slot(device, 0)?, device.address, dx_unknown_iid(), mut raw))?
+    dx_own(.QueryIdentity, raw) catch { _ => fail DxQueryFault.InvalidObject { step: .Device } }
+}
+
+priv fn dx_frame_video_refs(mut refs: DxEncodeOwner, context: DxFrameDevice)
+    -> (DxEncodeObject, u64) needs { std.Unsafe, DxComCalls } fails { DxFrameVideoFault } {
+    let _ = dx_frame_video_hold(mut refs, context.adapter) catch { error => fail .Device { error } }
+    let device = dx_frame_video_hold(mut refs, context.device) catch { error => fail .Device { error } }
+    let unknown = dx_frame_video_identity(context.device) catch { error => fail .Device { error } }
+    let identity = dx_encode_keep(mut refs, move unknown).address
+    (device, identity)
+}
+
+priv fn dx_frame_video_attach(context: DxFrameDevice, extents: [floki_core.Extent; 2],
+    shader: DxFrameVideoShader, options: DxFrameVideoOptions) -> DxFrameVideoGpu
+    needs { std.Unsafe, DxComCalls, DxFrameCalls, DxQueryCalls, DxEncodeCalls } fails { DxFrameVideoFault } {
+    let refs = DxEncodeOwner {}
+    errdefer dx_encode_release(mut refs)
+    let (device, identity) = dx_frame_video_refs(mut refs, context)?
+    let memory = dx_frame_video_memory(device, extents, options.budget) catch { error => fail .Encoder { error } }
+    let owner = DxQueryOwner {}
+    errdefer dx_query_retire(move owner)
+    let pipeline = dx_frame_create_pipeline(mut owner, context.device, context.serialize, dx_frame_video_roots(),
+        shader.code()) catch { error => fail .Device { error } }
+    let queue = dx_frame_queue(mut owner, context.device) catch { error => fail .Device { error } }
+    dx_frame_admit(context, memory.committed) catch { error => fail .Device { error } }
+    let scratch = dx_query_buffer(mut owner, context.device, .Scratch, memory.scratch) catch {
+        error => fail .Device { error }
+    }
+    DxFrameVideoGpu {
+        context: context.clone(), refs: move refs, device, identity, memory: move memory,
+        owner: move owner, queue: move queue, pipeline, scratch,
+    }
+}
+
+priv fn dx_frame_video_check(gpu: DxFrameVideoGpu, session: DxFrameSession, slot: u32)
+    needs { std.Unsafe, DxComCalls } fails { DxFrameVideoFault } {
+    if slot >= 2 { fail .InvalidSlot { slot } }
+    if gpu.failed || gpu.owner.pending { fail .Failed }
+    dx_frame_blocked(session) catch { error => fail .Frame { error } }
+    if session.image is .Empty { fail .Frame { error: DxFrameFailure { cause: .NoFrame } } }
+    if session.plan.extent != gpu.memory.views[slot.to_u64()].planes.extent { fail .WrongExtent { slot } }
+    if session.context.identity.luid != gpu.context.identity.luid { fail .WrongDevice }
+    let device = session.context.device
+    if device.address == gpu.device.address { return }
+    let unknown = dx_frame_video_identity(device) catch { error => fail .Device { error } }
+    let DxComRef { address, release, table: _, origin: _ } = move unknown
+    let _ = DxComCalls.ref_count(release.raw(), address)
+    if address != gpu.identity { fail .WrongDevice }
+}
+
+priv fn dx_frame_video_source(s: DxFrameSession, planes: DxFramePlanes, texture: u64, second: Option<u64>)
+    -> DxFrameConversion fails { DxFrameVideoFault } {
+    let .Ready { producer, .. } = s.image else { fail .Frame { error: DxFrameFailure { cause: .NoFrame } } }
+    if s.owner.pending || producer == 0 || producer > s.queue.serial || s.plan.extent != planes.extent { fail .Failed }
+    DxFrameConversion { upload: s.targets.upload, rgba: s.targets.rgba, planes: planes.clone(), texture, second }
+}
+
+priv fn dx_frame_video_submit(mut gpu: DxFrameVideoGpu, views: [DxFrameConversion], event: DxQueryEvent)
+    needs { std.Unsafe, DxQueryCalls, DxFrameCalls, DxComputeCalls, DxEncodeCalls } fails { DxQueryFault } {
+    let device = gpu.context.device
+    dx_frame_admit(gpu.context, 0)?
+    // No reset or subsequent encode after a failed list. A pending owner
+    // also keeps the borrowed upload and RGBA allocations alive on failure.
+    errdefer { gpu.failed = true }
+    dx_frame_reset(gpu.owner, gpu.queue)?
+    dx_frame_video_record(gpu.queue.work.commands, gpu.pipeline, gpu.scratch, views, gpu.queue.serial == 0)?
+    dx_frame_execute(mut gpu.owner, device, mut gpu.queue)?
+    dx_frame_wait(mut gpu.owner, device, gpu.queue, event)?
+}
+
+priv fn dx_frame_video_retain(mut session: DxFrameSession) {
+    session.image = .Failed
+    session.owner.pending = true
+}
+
+priv fn dx_frame_video_detach(move gpu: DxFrameVideoGpu, mut log: DxEncodeLog) needs { DxComCalls } {
+    if gpu.owner.pending || log.armed { log.retained = true }
+    if log.retained { return }
+    dx_query_retire(move gpu.owner)
+    dx_encode_release(mut gpu.refs)
+}
