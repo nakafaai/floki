@@ -18,6 +18,10 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
 
+### Vulkan compute calls
+
+The [Vulkan compute executor](../pkg/gpu/vk_compute.blood) reuses the query device and its checked budgets. [Transfer commands](../pkg/gpu/vk_compute_commands.blood) use the existing indirect-call capability. The [reviewed identities](../pkg/gpu/vk_compute_artifact.blood) cover the Slang source, reflection bytes and complete SPIR-V module. Rebuild and compare all three whenever a generator or compiler changes. The device check and its comparison limits are in the [compute guide](vulkan-compute.md).
+
 ### Windows compute calls
 
 The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existing loader and the existing indirect-call grant. The [device module](../pkg/gpu/dx_compute_device.blood) adds typed calls for pipeline binding, root constants and predication. The [shader pins](../pkg/gpu/dx_compute_pins.blood) cover the emitted source, Slang reflection and DXIL. Validate offline and inspect final readbacks separately before adopting a changed program.

@@ -1,0 +1,117 @@
+namespace floki_gpu.vk_probe
+
+// vkCmdCopyBuffer is the only additional device entry point. Query-only
+// sessions need neither this symbol nor the extra capability.
+pub extern service VkTransfers {
+    @indirect
+    fn copy_buffer(addr: u64, commands: Commands, source: BufferHandle, destination: BufferHandle,
+        count: u32, @ptr regions: [CopyRegion])
+}
+
+priv struct Transfers {
+    copy: std.ffi.CFn<fn(Commands, BufferHandle, BufferHandle, u32, std.ffi.Ptr<CopyRegion>) -> ()>
+}
+
+priv fn transfers(r: Resolver) -> Transfers needs { Calls, std.Unsafe } fails { Error } {
+    Transfers { copy: resolve_proc(r, c"vkCmdCopyBuffer")? }
+}
+
+priv const DESCRIPTOR_UNIFORM: u32 = 6
+priv const STAGE_TRANSFER: u32 = 0x1000
+priv const TRANSFER_READ: u32 = 0x800
+priv const TRANSFER_WRITE: u32 = 0x1000
+priv const UNIFORM_READ: u32 = 0x8
+
+priv struct ComputeBatch {
+    batch: Batch
+    kernels: Vec<QueryPipeline> = []
+    recorded: u64 = 0
+}
+
+priv fn close_compute(ctx: QueryContext, mut work: ComputeBatch) needs { Calls, QueryCalls } fails { QueryError } {
+    close_commands(ctx, mut work.batch)?
+    for i in 0..work.kernels.len() {
+        release_kernel(ctx, work.kernels[work.kernels.len() - 1 - i])
+    }
+    work.kernels.clear()
+    release_buffers(ctx, mut work.batch.plan)
+}
+
+priv fn compute_entry_name(kernel: VkKernel) -> std.ffi.CStr {
+    match kernel {
+        .FlipScatter | .FlipProduct | .FlipCorrect | .FlipGather => c"flokiFlip",
+        .PyroReaction | .PyroBuoyancy | .PyroPressure => c"flokiPyro",
+        .Bake => c"flokiBake",
+        .Projection | .Diffuse => c"flokiCompute",
+    }
+}
+
+priv fn prepare_kernel(ctx: QueryContext, mut kernel: QueryPipeline, program: VkProgram,
+    first: VkDispatch, capacity: u64) needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    kernel.module = create_shader(ctx, program.spirv.view_of(), capacity)?
+    let bindings: [Binding; 6] = [Binding { slot: 0, descriptor: DESCRIPTOR_UNIFORM }; 6]
+    for i in 0..first.bindings.len() {
+        bindings[i + 1] = Binding { slot: first.bindings[i].slot, descriptor: DESCRIPTOR_BUFFER }
+    }
+    assemble_kernel(ctx, mut kernel, bindings[0..first.bindings.len() + 1], compute_entry_name(program.kernel))?
+}
+
+priv fn record_step(ctx: QueryContext, work: ComputeBatch, plan: ComputePlan, step: VkDispatch, index: u64)
+    needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    let host = HostRecords { base: ctx.scratch }
+    let commands = work.batch.commands
+    let kernel = work.kernels[plan.pipeline[index]]
+    let buffer = work.batch.plan.buffers[LOCAL].handle.raw
+    let writes: [DescriptorWrite; 6] = [DescriptorWrite { slot: 0, descriptor: DESCRIPTOR_UNIFORM }; 6]
+    writes[0].buffer = store_record(mut host, DescriptorBuffer {
+        buffer, offset: index * REGION_ALIGN, size: step.uniforms.len(),
+    })?
+    for i in 0..step.bindings.len() {
+        let binding = step.bindings[i]
+        let id = binding.buffer.to_u64()
+        let info = DescriptorBuffer { buffer, offset: plan.offsets[id], size: plan.sizes[id] }
+        writes[i + 1] = DescriptorWrite {
+            slot: binding.slot, descriptor: DESCRIPTOR_BUFFER, buffer: store_record(mut host, info)?,
+        }
+    }
+    let count = step.bindings.len() + 1
+    QueryCalls.bind_pipeline(ctx.vk.bind_pipeline.raw(), commands, COMPUTE, kernel.pipeline)
+    QueryCalls.push(ctx.vk.push.raw(), commands, COMPUTE, kernel.layout, 0, count.to_u32(), writes[0..count])
+    QueryCalls.dispatch(ctx.vk.dispatch.raw(), commands, step.groups[0], step.groups[1], step.groups[2])
+}
+
+// One primary command buffer. The compute dependency is global because
+// a later pass may consume any earlier result, including one skipped by
+// the previous pass. Its execution scope also orders ping-pong reuse.
+priv fn record_compute(ctx: QueryContext, transfer: Transfers, mut work: ComputeBatch, plan: ComputePlan,
+    chain: VkChain, cancel: VkProgress -> bool) -> bool
+    needs { QueryCalls, VkTransfers, std.Unsafe } fails { QueryError } {
+    if work.batch.closed || work.batch.pending || work.recorded != 0 { fail .Driver { error: .StillInUse } }
+    let commands = work.batch.commands
+    let local = work.batch.plan.buffers[LOCAL].handle
+    let upload = work.batch.plan.buffers[UPLOAD].handle
+    query_result("vkBeginCommandBuffer", QueryCalls.begin(ctx.vk.begin.raw(), commands, CommandBegin {}))?
+    dependency(ctx, commands, STAGE_HOST, HOST_WRITE, STAGE_TRANSFER, TRANSFER_READ)
+    VkTransfers.copy_buffer(transfer.copy.raw(), commands, upload, local, plan.uploads.len().to_u32(), plan.uploads.view_of())
+    dependency(ctx, commands, STAGE_TRANSFER, TRANSFER_WRITE, STAGE_COMPUTE, UNIFORM_READ | SHADER_READ | SHADER_WRITE)
+    for i in 0..chain.dispatches.len() {
+        if cancel(VkProgress { recorded: i }) { return false }
+        if i != 0 {
+            dependency(ctx, commands, STAGE_COMPUTE, SHADER_WRITE, STAGE_COMPUTE, SHADER_READ | SHADER_WRITE)
+        }
+        record_step(ctx, work, plan, chain.dispatches[i], i)?
+        work.recorded += 1
+    }
+    if !plan.downloads.is_empty() {
+        // An in-place pass can leave some initial words untouched.
+        // Include both the original upload and all shader writes.
+        dependency(ctx, commands, STAGE_COMPUTE | STAGE_TRANSFER, SHADER_WRITE | TRANSFER_WRITE,
+            STAGE_TRANSFER, TRANSFER_READ)
+        let download = work.batch.plan.buffers[DOWNLOAD].handle
+        VkTransfers.copy_buffer(transfer.copy.raw(), commands, local, download,
+            plan.downloads.len().to_u32(), plan.downloads.view_of())
+        dependency(ctx, commands, STAGE_TRANSFER, TRANSFER_WRITE, STAGE_HOST, HOST_READ)
+    }
+    query_result("vkEndCommandBuffer", QueryCalls.end(ctx.vk.end.raw(), commands))?
+    true
+}
