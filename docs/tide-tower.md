@@ -1,6 +1,6 @@
 # Tide Tower simulation
 
-Tide Tower is a deterministic simulation for a host application. The player opens a lock, collects a rotor, lowers a drawbridge, crosses a channel and lights the beacon beyond a falling lintel. The library provides simulation, input, recovery and a first-person scene. A host supplies the OS window, event pump, presentation and storage.
+Tide Tower is a deterministic simulation for a host application. The player opens a lock, collects a rotor, lowers a drawbridge, crosses a channel and lights the beacon beyond a falling lintel. The library provides simulation, input, recovery and a first-person scene. The [Windows desktop host](../pkg/desktop/README.md) supplies the OS window, event pump, D3D11 presentation and storage. The library remains usable with other hosts.
 
 ## Drive the world
 
@@ -44,6 +44,12 @@ Use `game.current()` for an exact snapshot. Use `game.frame()` for interpolation
 Create a [viewport](../pkg/render/tide_view.blood) once per presentation stream. Frame indices must strictly increase and their rational time must match the game wall time. Rebuild the viewport after loading a save. The scene uses the resident boxes and stable identities from the [interpolated frame](../pkg/graph/game_frame.blood). The bridge rotates about its pin. The eye is 1.55 m above the player's feet. Game +Z maps to camera-space -Z at zero yaw, with +X to the right. Mask 1 selects the environment and mask 2 selects the player hull. The first-person lens sees mask 1.
 
 Use [picking, rasterization or buffer packing](../pkg/render/README.md#scene-v2-reference) on the returned scene. Consecutive captures preserve previous poses by ID. A new page, skipped frame or respawn starts with no inherited motion for affected objects. Count a presentation only when the host confirms completion. Producing a scene or packet alone gives no display or performance evidence.
+
+### Desktop environment
+
+The [desktop viewport](../pkg/render/tide_view.blood) adds [closed harbor structures](../pkg/render/tide_harbor.blood) beyond the traversable envelope. Distant wharves and mechanisms remain visible using [admitted page templates](../pkg/graph/game_distance.blood). The normal snapshots still govern nearby poses, including the rotating bridge and the falling lintel. An unavailable distant page contributes neither a replacement hull nor scenery.
+
+The [hardware shader](../pkg/gpu/desktop/shader.blood) uses the displayed boxes for direct shadows and water reflections. The channel uses directional waves with gravity-dependent phase speeds and analytic slopes, following the [GPU Gems water model](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-1-effective-water-simulation-physical-models). The surface and contact foam are visual approximations. The playable crossing uses the game's original deck support and fall rules. The player supplies no audio.
 
 ## Replay and restore
 

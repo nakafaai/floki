@@ -31,6 +31,8 @@ For path tracing, select 40 or more distinct increasing frame indices. Include t
 
 ### Interactive route
 
+The [Windows desktop player](../pkg/desktop/README.md#capture-the-reference-route) records a raw timing trace and reopens its actual save. Plan the count before launching. A timing trace alone does not establish a recorded comparison. Keep the pinned builds, calibrated clock, external load samples and independent review with the run. The player emits [the actual stage intervals](../pkg/desktop/stages.blood) separately. Its three spans per presentation plus four other spans can exceed the current comparison limit of 4,096. Preserve the full trace and reject an over-limit import. Never thin the run or replace separate active periods with one continuous span.
+
 Call `AbbaRoute.capture(game, saved)?` on the completed game and its actual save bytes. It reopens the save, runs the reference route and checks the input tape and state bytes. Keep the 60 Hz simulation independent of the display. Set `presentations` to the planned number of completed presentations, from 600 to 32,768. Leave `frames` and `seeds` empty. Use the same presentation contract in every leg.
 
 For each confirmed presentation, record the ordinal, zero seed, input acquisition, work start, ready and actual presentation times. Keep work starts and completions in strictly increasing order. Cover the entire 180-second interval after warm-up, with a completion within one second of each end. The report separates ready time, queue delay, input-to-present and gaps between presentations. A simulated tick, scene packet or submitted buffer cannot confirm a display event.

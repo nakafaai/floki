@@ -10,7 +10,7 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback.
 
-The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements.
+The CLI never launches packaged executables. See [Tide Tower packages and Steam delivery checks](../../docs/steam.md) for the standalone CPU entry, VDF preview and client evidence requirements. The [desktop package](../desktop/README.md) builds a separate Windows player with live controls and a timed reference route. Its [package checks](desktop.blood) also compare the running executable's file identity with the pinned player.
 
 ## Prepare and check a Studio rehearsal
 

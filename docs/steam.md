@@ -2,7 +2,7 @@
 
 Use `floki steam` to prepare a Windows package and exercise the [Tide Tower simulation](tide-tower.md) on the CPU. The CLI treats executables and libraries as data. It runs the game code compiled into Floki, reads and writes local files, and returns JSON. It cannot start a process, load a Steam library, log in, select a branch, upload or publish.
 
-The [standalone CPU player](../pkg/cli/steam_entry.blood) has a separate entry point. Both entry points run the recorded route without a window or graphics device. A headless run always reports `offline: true` and `presents: 0`. Neither entry provides a Steam client.
+The [standalone CPU player](../pkg/cli/steam_entry.blood) has a separate entry point. Both entry points run the recorded route without a window or graphics device. A headless run always reports `offline: true` and `presents: 0`. Neither entry provides a Steam client. For a separate, interactive Windows build use the [desktop entry and packaging guide](../pkg/desktop/README.md). Its save and presentation receipts have their own format.
 
 ## Commands
 
@@ -67,7 +67,7 @@ tide.exe --floki-offline PIN ../standalone-run
 
 The standalone entry checks the directory against the supplied pin. The host must verify which binary it starts. Only the explicit offline form is accepted.
 
-The CPU player admits all four pages with `TideGame.install_cell`. The `arrows` layout maps W, A, S, D and E to Up, Left, Down, Right and Space. The `wasd` layout preserves the recording. Both retain timestamps, mouse motion, right-click rebinding, controller removal and reconnection. These are replayed events. Physical input needs a window host.
+The CPU player admits all four pages with `TideGame.install_cell`. The `arrows` layout maps W, A, S, D and E to Up, Left, Down, Right and Space. The `wasd` layout preserves the recording. Both retain timestamps, mouse motion, right-click rebinding, controller removal and reconnection. These are replayed events. The desktop entry accepts physical input with an explicit local launch.
 
 The [two local seats](../pkg/graph/game_replica.blood) submit movement and interaction to [one authority](../pkg/graph/game_authority.blood). Both reconcile the resulting cut and must drain their pending inputs. The game must finish at 180 seconds with 10,800 logic ticks, 43,200 physics steps, two respawns and one completion at (3, 0, 80) metres. The player checks the door, rotor, bridge, collapse and beacon. Reopening a [save](../pkg/graph/game_save.blood) replays its tape and verifies the exact schema by re-encoding it.
 

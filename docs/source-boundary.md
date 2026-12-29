@@ -9,7 +9,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 | `abi` | [Core](../pkg/core/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. |
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
-| `verify` | [Verification tests](../pkg/verify/package.blood) | Generate and shrink clock inputs and compare them with independent arithmetic. Only the test target depends on this package. |
+| `verify` | [Verification](../pkg/verify/package.blood) and [desktop tests](../pkg/desktop/package.blood) | Generate and shrink clock inputs and compare them with independent arithmetic. Check the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
 
 ### Why some operations stay local
 
@@ -17,6 +17,10 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.25. The [lock](../package
 - **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** The `audio` package requests filesystem access. The Floki mixer operates on memory and leaves file access to the CLI. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+
+### Windows desktop host
+
+The [desktop package](../pkg/desktop/package.blood) is a separate application root with filesystem, argument and standard stream access. It imports the [package verification API](../pkg/cli/desktop.blood) and the [GPU service](../pkg/gpu/desktop/calls.blood). The system loader uses fixed DLL names and the System32 search flag. The Win32 and D3D11 calls use the reviewed indirect-call grant. No additional C or C++ source, import library, third-party SDK or external shader file is required. Review the [in-memory shader source](../pkg/gpu/desktop/shader.blood) and the runtime bytecode hashes with the driver and display trace. These stages serve the desktop player only. Existing native adapter grants and parity obligations still apply.
 
 ### Apple host calls
 

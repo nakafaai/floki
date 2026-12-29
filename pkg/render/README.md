@@ -124,7 +124,7 @@ A [static mesh collider](bake_collider.blood) may be open. The convex mode check
 
 ## Present a game frame
 
-The [Tide Tower viewport](tide_view.blood) converts a [running world](../../docs/tide-tower.md#bind-the-first-person-view) to a scene and a first-person lens. It reuses a bound unit mesh, applies an interpolated pose per object and preserves the previous placement across consecutive frames. Hosts supply their own window and presentation.
+The [Tide Tower viewport](tide_view.blood) converts a [running world](../../docs/tide-tower.md#bind-the-first-person-view) to a scene and a first-person lens. It reuses a bound unit mesh, applies an interpolated pose per object and preserves the previous placement across consecutive frames. The [desktop packet](tide_desktop.blood) uses one bound unit mesh and a reusable vector of poses with linear albedos. `TideDesktop.prepare` samples the current game time and returns its task prompt. The [Windows host](../desktop/README.md) submits `mesh()` to D3D11. The GPU expands the instances, clips the triangles, tests depth and shades the surface. Use `TideViewport.desktop` for the [harbor structures](tide_harbor.blood) and distant admitted pages. The original constructor keeps its original resident-only scene.
 
 ## Compare inline ray measurements
 
