@@ -1,0 +1,841 @@
+/// Tetrahedral volume-preserving solid soft bodies (muscle, flesh, rubber,
+/// foliage, jelly) using Smith et al. (2018) Stable Neo-Hookean 3D finite
+/// elements (`Young's modulus` Pa, `Poisson's ratio`, `density` kg/m^3, exact
+/// deformation gradient `F`, `J = det(F)`, shifted Lame parameters `mu`/`lambda`)
+/// with strict inversion protection (`det(F) > 0`), Implicit Backward Euler
+/// matrix-free SPD Projected-Newton PCG integration, `floki_sim_core` IPC
+/// obstacle barriers, and two-way `CouplingLedger` (`PhysicsChannel.SoftBody`).
+namespace floki_deformable
+
+/// Column-major 3x3 double-precision matrix for exact FEM kinematics.
+@derive(Eq)
+pub struct Mat3 {
+    pub c0: floki_math.Vec3
+    pub c1: floki_math.Vec3
+    pub c2: floki_math.Vec3
+}
+
+pub fn Mat3.from_cols(c0: floki_math.Vec3, c1: floki_math.Vec3, c2: floki_math.Vec3) -> Mat3 {
+    Mat3 { c0, c1, c2 }
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 {
+        c0: floki_math.vec3(1.0, 0.0, 0.0),
+        c1: floki_math.vec3(0.0, 1.0, 0.0),
+        c2: floki_math.vec3(0.0, 0.0, 1.0),
+    }
+}
+
+pub fn Mat3.mul_vec(m: Mat3, v: floki_math.Vec3) -> floki_math.Vec3 {
+    m.c0.scale(v.x).add(m.c1.scale(v.y)).add(m.c2.scale(v.z))
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        c0: a.mul_vec(b.c0),
+        c1: a.mul_vec(b.c1),
+        c2: a.mul_vec(b.c2),
+    }
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        c0: floki_math.vec3(m.c0.x, m.c1.x, m.c2.x),
+        c1: floki_math.vec3(m.c0.y, m.c1.y, m.c2.y),
+        c2: floki_math.vec3(m.c0.z, m.c1.z, m.c2.z),
+    }
+}
+
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.c0.dot(m.c1.cross(m.c2))
+}
+
+pub fn Mat3.cofactor(m: Mat3) -> Mat3 {
+    Mat3 {
+        c0: m.c1.cross(m.c2),
+        c1: m.c2.cross(m.c0),
+        c2: m.c0.cross(m.c1),
+    }
+}
+
+pub fn Mat3.inverse(m: Mat3) -> Mat3 fails { Error } {
+    let d = m.det()
+    if !std.f64.is_finite(d) || std.f64.abs(d) < 1.0e-15 {
+        fail .InvalidTopology { field: "mat3.singular" }
+    }
+    let inv_d = 1.0 / d
+    let ct = m.cofactor().transpose()
+    Mat3 {
+        c0: ct.c0.scale(inv_d),
+        c1: ct.c1.scale(inv_d),
+        c2: ct.c2.scale(inv_d),
+    }
+}
+
+pub fn Mat3.frobenius_sq(m: Mat3) -> f64 {
+    m.c0.dot(m.c0) + m.c1.dot(m.c1) + m.c2.dot(m.c2)
+}
+
+pub fn Mat3.double_dot(a: Mat3, b: Mat3) -> f64 {
+    a.c0.dot(b.c0) + a.c1.dot(b.c1) + a.c2.dot(b.c2)
+}
+
+/// Physical isotropic Neo-Hookean solid material parameters.
+@derive(Copy, Eq)
+pub struct TetMaterial {
+    pub youngs_modulus_pa: f64
+    pub poissons_ratio: f64
+    pub density_kg_m3: f64
+    pub damping_per_s: f64 = 0.5
+}
+
+/// Exact Lame parameters `(mu, lambda)` derived from `(E, nu)`.
+pub fn TetMaterial.lame_params(mat: TetMaterial) -> (f64, f64) fails { Error } {
+    if !std.f64.is_finite(mat.youngs_modulus_pa) || !std.f64.is_finite(mat.poissons_ratio) ||
+        !std.f64.is_finite(mat.density_kg_m3) || !std.f64.is_finite(mat.damping_per_s) {
+        fail .NonFinite { field: "tet_material" }
+    }
+    if mat.youngs_modulus_pa <= 0.0 || mat.density_kg_m3 <= 0.0 || mat.damping_per_s < 0.0 {
+        fail .InvalidParam { field: "tet_material.positive" }
+    }
+    if mat.poissons_ratio <= -0.99 || mat.poissons_ratio >= 0.4995 {
+        fail .InvalidParam { field: "tet_material.poissons_ratio" }
+    }
+    let e = mat.youngs_modulus_pa
+    let nu = mat.poissons_ratio
+    let mu = e / (2.0 * (1.0 + nu))
+    let lambda = (e * nu) / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    (mu, lambda)
+}
+
+/// Compiled tetrahedral element in double precision with cached `Dm_inv` and `V_rest`.
+@derive(Eq)
+pub struct TetCell {
+    pub n0: u64
+    pub n1: u64
+    pub n2: u64
+    pub n3: u64
+    pub dm_inv: Mat3
+    pub rest_volume: f64
+    pub mu: f64
+    pub lambda: f64
+}
+
+/// Evaluated Stable Neo-Hookean element kinematics, energy, and nodal forces.
+pub struct TetEval {
+    pub f: Mat3
+    pub cof: Mat3
+    pub det_f: f64
+    pub energy: f64
+    pub force0: floki_math.Vec3
+    pub force1: floki_math.Vec3
+    pub force2: floki_math.Vec3
+    pub force3: floki_math.Vec3
+}
+
+/// Per-tick diagnostics returned by `TetSoftBody.step_tick`.
+@derive(Copy, Eq)
+pub struct TetStepSummary {
+    pub tick: u64
+    pub rest_volume: f64
+    pub current_volume: f64
+    pub volume_ratio: f64
+    pub min_det_f: f64
+    pub inverted_tets: u64
+    pub elastic_energy: f64
+    pub kinetic_energy: f64
+}
+
+/// 3D tetrahedral Stable Neo-Hookean solid soft body with `floki_sim_core`
+/// barrier contact and two-way `CouplingLedger` impulse emission.
+pub struct TetSoftBody {
+    pub body_id: u32
+    pub tick: u64
+    pub positions: Vec<floki_math.Vec3>
+    pub velocities: Vec<floki_math.Vec3>
+    pub masses: Vec<f64>
+    pub tets: Vec<TetCell>
+    pub material: TetMaterial
+    pub rest_volume: f64
+    pub barrier: floki_sim_core.BarrierParams
+    pub budget: floki_sim_core.SolverBudget
+    pub node_radius_m: f64
+}
+
+/// Evaluate exact Smith et al. (2018) Stable Neo-Hookean deformation gradient
+/// `F = Ds * Dm_inv`, `J = det(F)`, elastic energy `W = V_rest * Psi(F)`, and
+/// conservative nodal forces `(f0, f1, f2, f3)` summing identically to zero.
+pub fn eval_tet_neohookean(
+    tet: TetCell,
+    x0: floki_math.Vec3,
+    x1: floki_math.Vec3,
+    x2: floki_math.Vec3,
+    x3: floki_math.Vec3,
+) -> TetEval {
+    let ds = Mat3.from_cols(x1.sub(x0), x2.sub(x0), x3.sub(x0))
+    let f = ds.mul(tet.dm_inv)
+    let cof = f.cofactor()
+    let j = f.det()
+
+    let mu_s = tet.mu
+    let lam_s = tet.lambda + tet.mu
+    let alpha = 1.0 + mu_s / lam_s
+    let ic = f.frobenius_sq()
+    let j_shift = j - alpha
+    let rest_shift = 1.0 - alpha
+
+    let psi = 0.5 * mu_s * (ic - 3.0) + 0.5 * lam_s * (j_shift * j_shift - rest_shift * rest_shift)
+    let scale_j = lam_s * j_shift
+    let pk1 = Mat3 {
+        c0: f.c0.scale(mu_s).add(cof.c0.scale(scale_j)),
+        c1: f.c1.scale(mu_s).add(cof.c1.scale(scale_j)),
+        c2: f.c2.scale(mu_s).add(cof.c2.scale(scale_j)),
+    }
+
+    let dm_inv_t = tet.dm_inv.transpose()
+    let h = pk1.mul(dm_inv_t)
+    let neg_v = -tet.rest_volume
+    let f1 = h.c0.scale(neg_v)
+    let f2 = h.c1.scale(neg_v)
+    let f3 = h.c2.scale(neg_v)
+    let f0 = vec3_neg(f1.add(f2).add(f3))
+
+    TetEval {
+        f,
+        cof,
+        det_f: j,
+        energy: tet.rest_volume * psi,
+        force0: f0,
+        force1: f1,
+        force2: f2,
+        force3: f3,
+    }
+}
+
+priv fn make_tet_cell(
+    positions: [floki_math.Vec3],
+    n0: u64,
+    n1: u64,
+    n2: u64,
+    n3: u64,
+    mu: f64,
+    lambda: f64,
+) -> TetCell fails { Error } {
+    let x0 = positions[n0]
+    let dm = Mat3.from_cols(positions[n1].sub(x0), positions[n2].sub(x0), positions[n3].sub(x0))
+    let vol = dm.det() / 6.0
+    if !std.f64.is_finite(vol) || vol <= 1.0e-12 {
+        fail .InvalidTopology { field: "tet.positive_volume" }
+    }
+    let dm_inv = dm.inverse()?
+    TetCell { n0, n1, n2, n3, dm_inv, rest_volume: vol, mu, lambda }
+}
+
+/// Construct a conformal parity-alternating 5-tet-per-hex tetrahedral solid
+/// cube grid of dimensions `(nx, ny, nz)` cells with verified `V_rest > 0`.
+pub fn TetSoftBody.cube_grid(
+    body_id: u32,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    size_xyz: floki_math.Vec3,
+    origin_min: floki_math.Vec3,
+    material: TetMaterial,
+    barrier: floki_sim_core.BarrierParams,
+    budget: floki_sim_core.SolverBudget,
+) -> TetSoftBody fails { Error } {
+    if nx == 0 || ny == 0 || nz == 0 {
+        fail .InvalidTopology { field: "tet_cube.dims" }
+    }
+    if !size_xyz.is_finite() || !origin_min.is_finite() ||
+        size_xyz.x <= 0.0 || size_xyz.y <= 0.0 || size_xyz.z <= 0.0 {
+        fail .InvalidParam { field: "tet_cube.size" }
+    }
+    let (mu, lambda) = material.lame_params()?
+    barrier.validate() catch { e => fail map_sim_err(e) }
+    budget.validate() catch { e => fail map_sim_err(e) }
+
+    let sx = nx + 1
+    let sy = ny + 1
+    let sz = nz + 1
+    let dx = size_xyz.x / nx.to_f64()
+    let dy = size_xyz.y / ny.to_f64()
+    let dz = size_xyz.z / nz.to_f64()
+
+    let positions = Vec.with_capacity<floki_math.Vec3>(sx * sy * sz)
+    for iz in 0..sz {
+        for iy in 0..sy {
+            for ix in 0..sx {
+                positions.push(floki_math.vec3(
+                    origin_min.x + ix.to_f64() * dx,
+                    origin_min.y + iy.to_f64() * dy,
+                    origin_min.z + iz.to_f64() * dz,
+                ))
+            }
+        }
+    }
+
+    let tets = Vec.with_capacity<TetCell>(nx * ny * nz * 5)
+    let total_vol = 0.0
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let v000 = (iz * sy + iy) * sx + ix
+                let v100 = (iz * sy + iy) * sx + (ix + 1)
+                let v010 = (iz * sy + (iy + 1)) * sx + ix
+                let v110 = (iz * sy + (iy + 1)) * sx + (ix + 1)
+                let v001 = ((iz + 1) * sy + iy) * sx + ix
+                let v101 = ((iz + 1) * sy + iy) * sx + (ix + 1)
+                let v011 = ((iz + 1) * sy + (iy + 1)) * sx + ix
+                let v111 = ((iz + 1) * sy + (iy + 1)) * sx + (ix + 1)
+
+                let quads: [(u64, u64, u64, u64); 5] = if ((ix + iy + iz) % 2) == 0 {
+                    [
+                        (v100, v110, v000, v101),
+                        (v010, v000, v110, v011),
+                        (v001, v011, v101, v000),
+                        (v111, v101, v011, v110),
+                        (v000, v110, v011, v101),
+                    ]
+                } else {
+                    [
+                        (v000, v100, v010, v001),
+                        (v110, v010, v100, v111),
+                        (v101, v001, v111, v100),
+                        (v011, v111, v001, v010),
+                        (v100, v111, v010, v001),
+                    ]
+                }
+                for q in quads {
+                    let cell = make_tet_cell(positions.view_of(), q.0, q.1, q.2, q.3, mu, lambda)?
+                    total_vol += cell.rest_volume
+                    tets.push(move cell)
+                }
+            }
+        }
+    }
+
+    let n = positions.len()
+    let masses = Vec.filled<f64>(n, 0.0)
+    for tet in tets {
+        let share = 0.25 * material.density_kg_m3 * tet.rest_volume
+        masses[tet.n0] += share
+        masses[tet.n1] += share
+        masses[tet.n2] += share
+        masses[tet.n3] += share
+    }
+    let velocities = Vec.filled<floki_math.Vec3>(n, vec3_zero())
+
+    TetSoftBody {
+        body_id,
+        tick: 0,
+        positions,
+        velocities,
+        masses,
+        tets,
+        material,
+        rest_volume: total_vol,
+        barrier,
+        budget,
+        node_radius_m: 0.002,
+    }
+}
+
+/// Pack soft-body nodes into GPU-ABI `DeformableNode` records.
+pub fn TetSoftBody.pack_nodes(body: TetSoftBody, dt: f64) -> Vec<DeformableNode> {
+    let n = body.positions.len()
+    let out = Vec.with_capacity<DeformableNode>(n)
+    for i in 0..n {
+        let p = body.positions[i]
+        let v = body.velocities[i]
+        let prev = p.sub(v.scale(dt))
+        let inv_m = if body.masses[i] > 0.0 { (1.0 / body.masses[i]).to_f32() } else { 0.0f32 }
+        out.push(DeformableNode {
+            px: p.x.to_f32(), py: p.y.to_f32(), pz: p.z.to_f32(), inv_mass: inv_m,
+            vx: v.x.to_f32(), vy: v.y.to_f32(), vz: v.z.to_f32(), radius: body.node_radius_m.to_f32(),
+            ox: prev.x.to_f32(), oy: prev.y.to_f32(), oz: prev.z.to_f32(), flags: NODE_FLAG_FREE,
+        })
+    }
+    out
+}
+
+/// Pack tetrahedral elements into GPU-ABI `TetElement` records matching
+/// `HLSL_TET_NEO_HOOKEAN_SRC` and `MSL_DEFORMABLE_SRC`.
+pub fn TetSoftBody.pack_elements(body: TetSoftBody) -> Vec<TetElement> {
+    let out = Vec.with_capacity<TetElement>(body.tets.len())
+    for tet in body.tets {
+        let d = tet.dm_inv
+        out.push(TetElement {
+            n0: tet.n0.to_u32(), n1: tet.n1.to_u32(), n2: tet.n2.to_u32(), n3: tet.n3.to_u32(),
+            dm_inv_00: d.c0.x.to_f32(), dm_inv_01: d.c1.x.to_f32(), dm_inv_02: d.c2.x.to_f32(),
+            dm_inv_10: d.c0.y.to_f32(), dm_inv_11: d.c1.y.to_f32(), dm_inv_12: d.c2.y.to_f32(),
+            dm_inv_20: d.c0.z.to_f32(), dm_inv_21: d.c1.z.to_f32(), dm_inv_22: d.c2.z.to_f32(),
+            rest_volume: tet.rest_volume.to_f32(),
+            mu: tet.mu.to_f32(),
+            lambda: tet.lambda.to_f32(),
+        })
+    }
+    out
+}
+
+/// Measure total current signed volume, minimum `det(F)`, and inverted tet count.
+pub fn TetSoftBody.volume_metrics(body: TetSoftBody) -> (f64, f64, u64) {
+    let vol = 0.0
+    let min_j = 1.0e30
+    let inv: u64 = 0
+    for tet in body.tets {
+        let ev = eval_tet_neohookean(
+            tet,
+            body.positions[tet.n0],
+            body.positions[tet.n1],
+            body.positions[tet.n2],
+            body.positions[tet.n3],
+        )
+        vol += tet.rest_volume * ev.det_f
+        if ev.det_f < min_j { min_j = ev.det_f }
+        if ev.det_f <= 0.0 { inv += 1 }
+    }
+    (vol, min_j, inv)
+}
+
+/// Evaluate total kinetic energy of the tetrahedral soft body.
+pub fn TetSoftBody.kinetic_energy(body: TetSoftBody) -> f64 {
+    let ke = 0.0
+    for i in 0..body.masses.len() {
+        ke += 0.5 * body.masses[i] * vec3_len_sq(body.velocities[i])
+    }
+    ke
+}
+
+/// Evaluate center of mass of the tetrahedral soft body.
+pub fn TetSoftBody.center_of_mass(body: TetSoftBody) -> floki_math.Vec3 {
+    let total_m = 0.0
+    let acc = vec3_zero()
+    for i in 0..body.masses.len() {
+        total_m += body.masses[i]
+        acc = acc.add(body.positions[i].scale(body.masses[i]))
+    }
+    if total_m > 0.0 { acc.scale(1.0 / total_m) } else { vec3_zero() }
+}
+
+/// Cached per-tet linearizations for exact SPD matrix-free Hessian-vector products.
+priv struct TetCache {
+    priv cof: Mat3
+    priv j_guard_hess: f64
+}
+
+priv const TET_VOL_GUARD_D_HAT: f64 = 0.25
+
+priv fn eval_tet_ip_and_grad(
+    body: TetSoftBody,
+    x: [floki_math.Vec3],
+    x_tilde: [floki_math.Vec3],
+    dt: f64,
+    obstacles: [SolidObstacle],
+    mut grad: Vec<floki_math.Vec3>,
+    mut diag_h: Vec<f64>,
+    mut caches: Vec<TetCache>,
+) -> (f64, f64, f64) fails { Error } {
+    let n = x.len()
+    let inv_dt2 = 1.0 / (dt * dt)
+    let e_inertia = 0.0
+    let e_elastic = 0.0
+    let e_barrier = 0.0
+
+    for i in 0..n {
+        let diff = x[i].sub(x_tilde[i])
+        let w = body.masses[i] * inv_dt2
+        e_inertia += 0.5 * w * vec3_len_sq(diff)
+        grad[i] = diff.scale(w)
+        diag_h[i] = w
+    }
+
+    caches.clear()
+    let nt = body.tets.len()
+    for ti in 0..nt {
+        let tet = body.tets[ti]
+        let ev = eval_tet_neohookean(tet, x[tet.n0], x[tet.n1], x[tet.n2], x[tet.n3])
+        if !std.f64.is_finite(ev.det_f) || ev.det_f <= 1.0e-5 {
+            fail .InvertedTet { tet_idx: ti, det_f: ev.det_f }
+        }
+        e_elastic += ev.energy
+        // Gradient is `-force`.
+        grad[tet.n0] = grad[tet.n0].sub(ev.force0)
+        grad[tet.n1] = grad[tet.n1].sub(ev.force1)
+        grad[tet.n2] = grad[tet.n2].sub(ev.force2)
+        grad[tet.n3] = grad[tet.n3].sub(ev.force3)
+
+        // Smooth C2 inversion-prevention barrier via `floki_sim_core.eval_barrier`
+        // strictly active only when J < 0.25 (zero effect in normal regime).
+        let guard_h = 0.0
+        if ev.det_f < TET_VOL_GUARD_D_HAT {
+            let k_guard = (tet.lambda + tet.mu) * tet.rest_volume * 0.25
+            let gb = floki_sim_core.eval_barrier(ev.det_f, TET_VOL_GUARD_D_HAT, k_guard) catch {
+                e => fail map_sim_err(e),
+            }
+            e_elastic += gb.energy
+            guard_h = gb.hessian
+            let dm_inv_t = tet.dm_inv.transpose()
+            let dj_mat = ev.cof.mul(dm_inv_t)
+            let g1 = dj_mat.c0.scale(gb.gradient)
+            let g2 = dj_mat.c1.scale(gb.gradient)
+            let g3 = dj_mat.c2.scale(gb.gradient)
+            let g0 = vec3_neg(g1.add(g2).add(g3))
+            grad[tet.n0] = grad[tet.n0].add(g0)
+            grad[tet.n1] = grad[tet.n1].add(g1)
+            grad[tet.n2] = grad[tet.n2].add(g2)
+            grad[tet.n3] = grad[tet.n3].add(g3)
+        }
+
+        // Accumulate positive diagonal preconditioner weights for PCG.
+        let dm_norm2 = tet.dm_inv.frobenius_sq()
+        let h_tet = tet.rest_volume * (tet.mu + (tet.lambda + tet.mu) * ev.cof.frobenius_sq() / 3.0) * dm_norm2 +
+            guard_h * ev.cof.frobenius_sq() * dm_norm2 / 3.0
+        diag_h[tet.n0] += h_tet
+        diag_h[tet.n1] += h_tet
+        diag_h[tet.n2] += h_tet
+        diag_h[tet.n3] += h_tet
+
+        caches.push(TetCache { cof: ev.cof, j_guard_hess: guard_h })
+    }
+
+    let d_hat = body.barrier.d_hat.to_f64()
+    let kappa = body.barrier.stiffness.to_f64()
+    for i in 0..n {
+        for obs in obstacles {
+            let s = eval_obstacle_sdf(obs, x[i])
+            if s.gap <= 0.0 { fail .Penetrated { gap: s.gap } }
+            if s.gap < d_hat {
+                let b = floki_sim_core.eval_barrier(s.gap, d_hat, kappa) catch { e => fail map_sim_err(e) }
+                e_barrier += b.energy
+                grad[i] = grad[i].add(s.normal.scale(b.gradient))
+                diag_h[i] += b.hessian
+            }
+        }
+    }
+
+    (e_inertia + e_elastic + e_barrier, e_elastic, e_barrier)
+}
+
+/// Exact strictly symmetric positive-definite Gauss-Newton + IPC Barrier
+/// Hessian-vector product `out = H_spd * v` for PCG inner linear solves.
+priv fn apply_tet_hessian_vec(
+    body: TetSoftBody,
+    x: [floki_math.Vec3],
+    v: [floki_math.Vec3],
+    dt: f64,
+    obstacles: [SolidObstacle],
+    caches: [TetCache],
+    mut out: Vec<floki_math.Vec3>,
+) -> () fails { Error } {
+    let n = x.len()
+    let inv_dt2 = 1.0 / (dt * dt)
+    for i in 0..n {
+        out[i] = v[i].scale(body.masses[i] * inv_dt2)
+    }
+
+    let nt = body.tets.len()
+    for ti in 0..nt {
+        let tet = body.tets[ti]
+        let cache = caches[ti]
+        let d_ds = Mat3.from_cols(
+            v[tet.n1].sub(v[tet.n0]),
+            v[tet.n2].sub(v[tet.n0]),
+            v[tet.n3].sub(v[tet.n0]),
+        )
+        let df = d_ds.mul(tet.dm_inv)
+        let dj = cache.cof.double_dot(df)
+
+        let mu_s = tet.mu
+        let lam_s = tet.lambda + tet.mu
+        let vol_coeff = lam_s * dj + (cache.j_guard_hess / tet.rest_volume) * dj
+        let dp = Mat3 {
+            c0: df.c0.scale(mu_s).add(cache.cof.c0.scale(vol_coeff)),
+            c1: df.c1.scale(mu_s).add(cache.cof.c1.scale(vol_coeff)),
+            c2: df.c2.scale(mu_s).add(cache.cof.c2.scale(vol_coeff)),
+        }
+
+        let dm_inv_t = tet.dm_inv.transpose()
+        let dh = dp.mul(dm_inv_t)
+        let h1 = dh.c0.scale(tet.rest_volume)
+        let h2 = dh.c1.scale(tet.rest_volume)
+        let h3 = dh.c2.scale(tet.rest_volume)
+        let h0 = vec3_neg(h1.add(h2).add(h3))
+
+        out[tet.n0] = out[tet.n0].add(h0)
+        out[tet.n1] = out[tet.n1].add(h1)
+        out[tet.n2] = out[tet.n2].add(h2)
+        out[tet.n3] = out[tet.n3].add(h3)
+    }
+
+    let d_hat = body.barrier.d_hat.to_f64()
+    let kappa = body.barrier.stiffness.to_f64()
+    for i in 0..n {
+        for obs in obstacles {
+            let s = eval_obstacle_sdf(obs, x[i])
+            if s.gap > 0.0 && s.gap < d_hat {
+                let b = floki_sim_core.eval_barrier(s.gap, d_hat, kappa) catch { e => fail map_sim_err(e) }
+                let proj = s.normal.dot(v[i])
+                out[i] = out[i].add(s.normal.scale(b.hessian * proj))
+            }
+        }
+    }
+}
+
+/// Jacobi-preconditioned Conjugate Gradient solver for `H_spd * p = -grad`.
+priv fn solve_tet_pcg(
+    body: TetSoftBody,
+    x: [floki_math.Vec3],
+    grad: [floki_math.Vec3],
+    diag_h: [f64],
+    dt: f64,
+    obstacles: [SolidObstacle],
+    caches: [TetCache],
+    max_iters: u32,
+) -> Vec<floki_math.Vec3> fails { Error } {
+    let n = x.len()
+    let p_sol = Vec.filled<floki_math.Vec3>(n, vec3_zero())
+    let r = Vec.with_capacity<floki_math.Vec3>(n)
+    let z = Vec.with_capacity<floki_math.Vec3>(n)
+    let d = Vec.with_capacity<floki_math.Vec3>(n)
+    let hd = Vec.filled<floki_math.Vec3>(n, vec3_zero())
+
+    let rz = 0.0
+    let r0_norm2 = 0.0
+    for i in 0..n {
+        let ri = vec3_neg(grad[i])
+        let zi = ri.scale(1.0 / std.f64.max(diag_h[i], 1.0e-9))
+        r.push(ri)
+        z.push(zi)
+        d.push(zi)
+        rz += ri.dot(zi)
+        r0_norm2 += vec3_len_sq(ri)
+    }
+    if r0_norm2 < 1.0e-22 || rz <= 0.0 { return p_sol }
+    let tol2 = r0_norm2 * 1.0e-8
+
+    for _ in 0..max_iters {
+        apply_tet_hessian_vec(body, x, d.view_of(), dt, obstacles, caches, mut hd)?
+        let dhd = 0.0
+        for i in 0..n { dhd += d[i].dot(hd[i]) }
+        if dhd <= 1.0e-24 { break }
+        let alpha = rz / dhd
+        let r_norm2 = 0.0
+        let rz_new = 0.0
+        for i in 0..n {
+            p_sol[i] = p_sol[i].add(d[i].scale(alpha))
+            r[i] = r[i].sub(hd[i].scale(alpha))
+            z[i] = r[i].scale(1.0 / std.f64.max(diag_h[i], 1.0e-9))
+            r_norm2 += vec3_len_sq(r[i])
+            rz_new += r[i].dot(z[i])
+        }
+        if r_norm2 <= tol2 || rz_new <= 1.0e-26 { break }
+        let beta = rz_new / rz
+        for i in 0..n {
+            d[i] = z[i].add(d[i].scale(beta))
+        }
+        rz = rz_new
+    }
+    p_sol
+}
+
+/// Advance `body` by one 240 Hz tick using Implicit Backward Euler Projected-Newton
+/// PCG with strict inversion protection (`det(F) > 0`), `floki_sim_core`
+/// swept-CCD broadphase + logarithmic barriers + analytical landing brake,
+/// and symmetric two-way `CouplingLedger` (`PhysicsChannel.SoftBody`) records.
+pub fn TetSoftBody.step_tick(
+    mut body: TetSoftBody,
+    substeps: u32,
+    gravity: floki_math.Vec3,
+    obstacles: [SolidObstacle],
+    mut ledger: floki_sim_core.CouplingLedger,
+) -> TetStepSummary fails { Error } {
+    if substeps == 0 { fail .InvalidParam { field: "tet_soft.substeps" } }
+    if !gravity.is_finite() { fail .NonFinite { field: "tet_soft.gravity" } }
+
+    let dt = 1.0 / (floki_sim_core.SIM_CLOCK_HZ.to_f64() * substeps.to_f64())
+    let drag_keep = std.f64.exp(-body.material.damping_per_s * dt)
+    let tick = body.tick + 1
+    let n = body.positions.len()
+    let last_elastic = 0.0
+
+    for sub in 0..substeps {
+        let x_old = body.positions.clone()
+        let x_tilde = Vec.with_capacity<floki_math.Vec3>(n)
+        for i in 0..n {
+            let vd = body.velocities[i].scale(drag_keep)
+            x_tilde.push(x_old[i].add(vd.scale(dt)).add(gravity.scale(dt * dt)))
+        }
+
+        // Broadphase obstacle culling via `floki_sim_core.broadphase_swept_ccd`.
+        let min_x = 1.0e30
+        let min_y = 1.0e30
+        let min_z = 1.0e30
+        let max_x = -1.0e30
+        let max_y = -1.0e30
+        let max_z = -1.0e30
+        for i in 0..n {
+            let p = x_old[i]
+            let q = x_tilde[i]
+            min_x = std.f64.min(min_x, std.f64.min(p.x, q.x))
+            min_y = std.f64.min(min_y, std.f64.min(p.y, q.y))
+            min_z = std.f64.min(min_z, std.f64.min(p.z, q.z))
+            max_x = std.f64.max(max_x, std.f64.max(p.x, q.x))
+            max_y = std.f64.max(max_y, std.f64.max(p.y, q.y))
+            max_z = std.f64.max(max_z, std.f64.max(p.z, q.z))
+        }
+        let bp_bodies = Vec.with_capacity<floki_sim_core.SweptBody>(1 + obstacles.len())
+        let self_box = floki_sim_core.Aabb3.new(
+            min_x.to_f32(), min_y.to_f32(), min_z.to_f32(),
+            max_x.to_f32(), max_y.to_f32(), max_z.to_f32(),
+            0, floki_sim_core.CHANNEL_SOFT_BODY,
+        ) catch { e => fail map_sim_err(e) }
+        bp_bodies.push(floki_sim_core.SweptBody.new(self_box, 0.0, 0.0, 0.0, body.barrier.d_hat) catch {
+            e => fail map_sim_err(e),
+        })
+        for oi in 0..obstacles.len() {
+            let ob = obstacle_aabb(obstacles[oi], (oi + 1).to_u32(), body.barrier.d_hat)?
+            bp_bodies.push(floki_sim_core.SweptBody.new(ob, 0.0, 0.0, 0.0, 0.0) catch {
+                e => fail map_sim_err(e),
+            })
+        }
+        let bp_pairs = floki_sim_core.broadphase_swept_ccd(bp_bodies.view_of(), 0.0, body.budget) catch {
+            e => fail map_sim_err(e),
+        }
+        let active_obs: Vec<SolidObstacle> = []
+        for pair in bp_pairs {
+            if pair.min_id == 0 && pair.max_id.to_u64() >= 1 && pair.max_id.to_u64() <= obstacles.len() {
+                active_obs.push(obstacles[pair.max_id.to_u64() - 1].clone())
+            }
+        }
+
+        let x = x_old.clone()
+        let grad = Vec.filled<floki_math.Vec3>(n, vec3_zero())
+        let diag_h = Vec.filled<f64>(n, 1.0)
+        let caches = Vec.with_capacity<TetCache>(body.tets.len())
+        let x_cand = x.clone()
+        let grad_cand = Vec.filled<floki_math.Vec3>(n, vec3_zero())
+        let diag_cand = Vec.filled<f64>(n, 1.0)
+        let caches_cand = Vec.with_capacity<TetCache>(body.tets.len())
+
+        let (e_curr, ee_curr, _) = eval_tet_ip_and_grad(
+            body, x.view_of(), x_tilde.view_of(), dt, active_obs.view_of(),
+            mut grad, mut diag_h, mut caches,
+        )?
+        last_elastic = ee_curr
+
+        for _ in 0..10 {
+            let g2 = 0.0
+            for gi in grad { g2 += vec3_len_sq(gi) }
+            if g2 < 1.0e-12 { break }
+
+            let p_dir = solve_tet_pcg(
+                body, x.view_of(), grad.view_of(), diag_h.view_of(),
+                dt, active_obs.view_of(), caches.view_of(), 24,
+            )?
+            let directional = 0.0
+            for i in 0..n { directional += grad[i].dot(p_dir[i]) }
+            if directional >= 0.0 {
+                // Fallback to steepest scaled descent if PCG direction is non-descent.
+                directional = 0.0
+                for i in 0..n {
+                    p_dir[i] = grad[i].scale(-1.0 / std.f64.max(diag_h[i], 1.0e-9))
+                    directional += grad[i].dot(p_dir[i])
+                }
+                if directional >= 0.0 { break }
+            }
+
+            // Clamp step size with obstacle CCD TOI before line search.
+            let min_gap = body.barrier.min_gap_eps.to_f64() * 10.0
+            let alpha_ccd = 1.0
+            for i in 0..n {
+                for obs in active_obs {
+                    let a = ccd_point_obstacle_toi(obs, x[i], p_dir[i], min_gap)
+                    if a < alpha_ccd { alpha_ccd = a }
+                }
+            }
+            let alpha = std.f64.min(1.0, 0.9 * alpha_ccd)
+            let accepted = false
+            for _ in 0..18 {
+                if alpha < 1.0e-9 { break }
+                for i in 0..n { x_cand[i] = x[i].add(p_dir[i].scale(alpha)) }
+                let res = try eval_tet_ip_and_grad(
+                    body, x_cand.view_of(), x_tilde.view_of(), dt, active_obs.view_of(),
+                    mut grad_cand, mut diag_cand, mut caches_cand,
+                )
+                let .Ok((e_next, ee_next, _)) = res else {
+                    alpha *= 0.5
+                    continue
+                }
+                if e_next <= e_curr + 1.0e-4 * alpha * directional {
+                    for i in 0..n {
+                        x[i] = x_cand[i]
+                        grad[i] = grad_cand[i]
+                        diag_h[i] = diag_cand[i]
+                    }
+                    caches = caches_cand.clone()
+                    e_curr = e_next
+                    last_elastic = ee_next
+                    accepted = true
+                    break
+                }
+                alpha *= 0.5
+            }
+            if !accepted { break }
+        }
+
+        // Velocity update + passive landing brake + two-way CouplingLedger (`Channel.SoftBody`).
+        let sub_frac = (sub.to_f64() / substeps.to_f64()).to_f32()
+        let d_hat = body.barrier.d_hat.to_f64()
+        let kappa = body.barrier.stiffness.to_f64()
+
+        for i in 0..n {
+            let v_new = x[i].sub(x_old[i]).scale(1.0 / dt)
+            for obs in active_obs {
+                let s_now = eval_obstacle_sdf(obs, x[i])
+                let s_prev = eval_obstacle_sdf(obs, x_old[i])
+                if s_now.gap > 0.0 && s_now.gap < d_hat && s_prev.gap > 0.0 {
+                    let b = floki_sim_core.eval_barrier(s_now.gap, d_hat, kappa) catch { e => fail map_sim_err(e) }
+                    let v_n = v_new.dot(s_now.normal)
+                    let brake = floki_sim_core.eval_landing_brake(
+                        s_now.gap, s_prev.gap, v_n, body.masses[i], body.barrier,
+                    ) catch { e => fail map_sim_err(e) }
+                    if brake.active && brake.impulse > 0.0 {
+                        v_new = v_new.add(s_now.normal.scale(brake.impulse / body.masses[i]))
+                    }
+                    let j_on_obs = s_now.normal.scale(b.gradient * dt - brake.impulse)
+                    if vec3_len_sq(j_on_obs) > 1.0e-20 {
+                        ledger.record_exchange(
+                            tick, sub_frac,
+                            .SoftBody, body.body_id,
+                            obs.channel(), obs.body_id(),
+                            s_now.closest,
+                            j_on_obs,
+                            vec3_zero(),
+                        ) catch { e => fail map_sim_err(e) }
+                    }
+                }
+            }
+            body.positions[i] = x[i]
+            body.velocities[i] = v_new
+        }
+    }
+
+    body.tick = tick
+    let (curr_vol, min_j, inv_count) = body.volume_metrics()
+    if inv_count > 0 {
+        fail .InvertedTet { tet_idx: 0, det_f: min_j }
+    }
+
+    TetStepSummary {
+        tick,
+        rest_volume: body.rest_volume,
+        current_volume: curr_vol,
+        volume_ratio: curr_vol / body.rest_volume,
+        min_det_f: min_j,
+        inverted_tets: inv_count,
+        elastic_energy: last_elastic,
+        kinetic_energy: body.kinetic_energy(),
+    }
+}
