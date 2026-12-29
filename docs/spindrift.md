@@ -32,16 +32,32 @@ The gain buffer omits visibility, Fresnel loss and absorption. The film consumer
 - The [shore-normal solver](../pkg/physics/spindrift.blood) advances the incoming pulse at 240 Hz in 20 mm columns. Hydrostatic reconstruction balances water at rest. The open sea exchanges mass and the landward wall reflects the wave. An oblique arrival delay and a winding ledge place this transect across the pool.
 - A [finite-depth spectrum](../pkg/physics/capillary.blood) rides the solved elevation and current. The [mesh](../pkg/render/spindrift_grid.blood) uses 8 mm cells near the action and continues past the camera and both banks.
 - [The breaking lip](../pkg/render/spindrift_lip.blood) samples successive launches across the sill. Local stretching thins the sheet until it opens. The two sides and exposed rims give transmission rays an exit. Detached [spray](../pkg/render/spindrift_spray.blood) follows ballistic trajectories under gravity.
-- [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. [Entrained bubbles](../pkg/render/spindrift_foam.blood) have inward liquid normals. Surfaced clusters follow the water triangles. The unresolved population feeds the film volume with a normalized three-dimensional kernel.
-- The [rock meshes](../pkg/render/spindrift_coast.blood) extend around the camera. [Weathering](../pkg/render/spindrift_mineral.blood) combines curvature, mineral seams, grain, surface height and recent run-up. The high-water mark decays on a 3.2-second time scale. Reflection and refraction rays see the same geometry as the lens.
+- [Air pockets](../pkg/physics/spindrift_air.blood) follow the current while their downward impulse relaxes toward a buoyant rise. The volume of the emerging spherical cap determines how much air passes into [surface foam](../pkg/render/spindrift_foam.blood). The submerged cavity and surface cluster coexist during that transfer. Color and roughness travel with the cluster vertices. The unresolved population feeds the film volume with a normalized three-dimensional kernel.
+- The [rock meshes](../pkg/render/spindrift_coast.blood) extend around the camera. [Weathering](../pkg/render/spindrift_mineral.blood) combines curvature, mineral seams, grain, surface height and recent run-up. The high-water mark decays on a 3.2-second time scale. Small [calcite shells](../pkg/render/spindrift_calcite.blood) grow from the tidal band. Reflection and refraction rays see the same geometry as the lens.
 
 This is a reduced model. The long wave uses one transect. Spray, air pockets and the lip sample its motion without feeding momentum back into the bulk flow. The air volume uses a single-scattering approximation. The scene builder prepares the motion, geometry and flux on the host. The film backend owns ray traversal, shading, refraction and volume integration.
 
-## Check the controls
+## Inspect a sequence
+
+| Time | What to inspect |
+| --- | --- |
+| 0.30 s | Follow sunlight through the clear surface to the sand. Check that the pigment stays fixed while the highlights move. |
+| 2.00 s | Look for a distinct leading drop above the folded lip. Check its motion on both sides of frame 60. |
+| 2.65 s | Inspect the surface lace and submerged bubbles. Watch for bright flashes when a new pocket plunges. |
+| 3.42 s | Follow surviving foam back toward the sill as the current reverses. |
+| 4.93 s | Check the exposed wet edges and the focus on the bed. |
+
+## Reproduce the controls
+
+Use Blood 0.0.25 from the repository root. Fetch the locked dependencies before the first frozen run.
 
 ```sh
+blood pkg fetch
 blood --frozen test pkg/physics/spindrift_tests.blood --engine native
-blood --frozen test pkg/render/spindrift_sun_tests.blood pkg/render/spindrift_air_tests.blood pkg/render/spindrift_tests.blood --engine native
+blood --frozen test pkg/render/spindrift_sun_tests.blood pkg/render/spindrift_air_tests.blood --engine native
+blood --frozen test pkg/render/spindrift_tests.blood pkg/render/spindrift_sight_tests.blood --engine native
 ```
 
-The CPU controls check water balance, the return current, bubble force balance, ballistic timing, projected flux, mesh boundaries, camera framing and the floor prefix. They do not establish device performance, picture quality, audio quality or release readiness.
+The [sight probes](../pkg/render/spindrift_sight_tests.blood) check actual triangle intersections along the camera path to the leading drop and through water to the bed. The other CPU controls cover water balance, bubble force balance, the transition to foam, ballistic timing, projected flux, mesh closure, framing, replay and the triangle budget.
+
+Run `blood --frozen bench pkg/render/spindrift_bench.blood --samples 6` to [measure preparation of the crest](../pkg/render/spindrift_bench.blood). Each measured step builds the triangle stream, light samples and air volume at 2.00 seconds. The pool is prepared outside the loop. This measures host work only. Device performance, picture quality and audio need separate checks.

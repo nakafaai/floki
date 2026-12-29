@@ -14,7 +14,7 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 [Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
 
-[Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. Run `blood --frozen test pkg/render/spindrift_sun_tests.blood` for the flat interface, moving caustic and energy controls.
+[Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. [Run the controls](../../docs/spindrift.md#reproduce-the-controls) to check refraction, sight lines and the air-to-foam transition or measure host preparation.
 
 ## Material calibration
 
