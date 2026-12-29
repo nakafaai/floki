@@ -277,7 +277,7 @@ The four [Helio previews](../../docs/helio.md) and the [dark](../../docs/assets/
 
 ## Review a Windows v1 frame plan
 
-The [reference executable](dx_frame_reference.blood) calls the existing D3D12 driver. The [candidate](dx_frame_candidate.blood) submits the same v1 records to the [Blood renderer](../gpu/README.md#render-a-v1-scene-on-windows). Neither command changes the default driver. The workspace still links native sources.
+The [reference executable](dx_frame_reference.blood) calls the existing D3D12 driver through a [linear session](dx_frame_reference_port.blood). The [candidate](dx_frame_candidate.blood) submits the same v1 records to the [Blood renderer](../gpu/README.md#render-a-v1-scene-on-windows). Neither command changes the default driver. The workspace still links native sources.
 
 ### Prepare both plans without a device
 
@@ -303,7 +303,7 @@ Both commands record the [native input words](dx_frame_inputs.blood) and print t
 2. Require byte-identical `inputs.json` files. Inspect both frame plans, the candidate shader bytes and the expected control flow. Each gate must reject a read before submission and a nine-byte read after each draw without a write. Expect eight submissions, eight tight RGBA8 reads with untouched tails, stable replays and a final candidate fence of 16. Agree on these observations and transport each approved plan digest separately.
 3. Independently confirm the same physical adapter, LUID, driver and runtime. The reference chooses the supported NVIDIA adapter with the most dedicated memory. Its API exposes only a name and a memory size. Resolve any ambiguity before accepting a device match.
 
-Only with a device reservation, use separate supervised processes in this order. The first digest printed by each capture must match its approved plan before the driver opens. Preserve process output, exit codes, diagnostics and the complete directories, including failed attempts. Stop on any failure. A successful close publishes `capture.json` last and prints its SHA-256. Independently freeze the reference capture before running the candidate.
+Only with a device reservation, use separate supervised processes in this order. The first digest printed by each capture must match its approved plan before the driver opens. Preserve process output, exit codes, diagnostics and the complete directories, including failed attempts. Stop on any failure. An ambiguous reference return leaves the session untouched until process exit, even if saving the failed buffer also fails. A successful close publishes `capture.json` last and prints its SHA-256. Independently freeze the reference capture before running the candidate.
 
 ```sh
 "$OUT/frame-reference.exe" capture "$OUT/ref" "$REF_PLAN" --enable-hardware default
