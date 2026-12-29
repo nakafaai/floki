@@ -30,6 +30,8 @@ The pixel stage takes world-position derivatives before branching between solid 
 
 Each machined part carries linear colour, roughness, metalness and a stable variation seed. The mill deck maps grain, water stains and fastener marks to each board's local axes. Geometry defines the gaps between boards.
 
+The [wear model](desktop/wear.blood) samples the local solid to keep paint chips and corrosion attached to moving parts. It measures distance to a cap or bore before changing roughness at the rim. The [gauge shader](desktop/dial.blood) draws the calibrated scale and pointer inside the physical bezel.
+
 The [Tide Tower host](../desktop/README.md) uses a dedicated [Win64 session](desktop/session.blood). The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the [two fixed stages](desktop/shader.blood) and submits the [instanced scene](desktop/draw.blood) in one draw. The vertex and pixel stages share camera, beacon and oriented hull inputs. Shadows and water reflections consult the current scene. A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
 
 ## Compile a typed shader graph
