@@ -248,6 +248,7 @@ flowchart TD
   pkg_physics --> pkg_cinema
   pkg_rig --> pkg_cinema
   pkg_cinema --> pkg_render
+  pkg_assets --> pkg_render
   pkg_gpu --> pkg_render
   pkg_render --> pkg_verify
   pkg_audio --> pkg_verify

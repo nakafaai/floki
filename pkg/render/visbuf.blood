@@ -1,0 +1,1891 @@
+/// Unified 32-bit Visibility Buffer, Tile-Based Reversed-Z Rasterizer,
+/// Conservative Hi-Z Depth Mipchain, WickedEngine-Style Material Binning
+/// (`LookBin` + `IndirectDispatchArgs`), XeGTAO Horizon Contact AO, OKLCH Cel
+/// Shading, Zero-Copy `BlasRefitPlanner` Handoff, and 3-Style Look-Dev Shading
+/// (`PhotorealOpenPbr`, `RetroVhsHorror`, `SootStorybookCel`) in 100% Pure Blood
+/// (`caps: []`).
+namespace floki_render
+
+pub const VISBUF_TILE_SIZE: u32 = 8
+pub const LOOK_BIN_COUNT: u64 = 5
+
+/// Material shading bin eliminating GPU warp divergence during deferred resolve.
+@derive(Copy, Eq, std.Json)
+pub enum LookBin {
+    OpenPbr,
+    RetroVhs,
+    SootCel,
+    Hair,
+    Water,
+}
+
+pub fn LookBin.index(bin: LookBin) -> u32 {
+    match bin {
+        .OpenPbr => floki_gpu.VISBUF_BIN_OPEN_PBR,
+        .RetroVhs => floki_gpu.VISBUF_BIN_RETRO_VHS,
+        .SootCel => floki_gpu.VISBUF_BIN_SOOT_CEL,
+        .Hair => floki_gpu.VISBUF_BIN_HAIR,
+        .Water => floki_gpu.VISBUF_BIN_WATER,
+    }
+}
+
+pub fn LookBin.from_index(idx: u32) -> Option<LookBin> {
+    match idx {
+        0 => .Some(.OpenPbr),
+        1 => .Some(.RetroVhs),
+        2 => .Some(.SootCel),
+        3 => .Some(.Hair),
+        4 => .Some(.Water),
+        _ => .None,
+    }
+}
+
+/// Top-level Look-Dev rendering style evaluated from the same Visibility Buffer.
+@derive(Copy, Eq, std.Json)
+pub enum LookDevStyle {
+    PhotorealOpenPbr,
+    RetroVhsHorror,
+    SootStorybookCel,
+    OfflinePathTrace,
+}
+
+/// Scene material referenced by `VisPixel.material_slot()`.
+pub struct VisMaterial {
+    pub name: str
+    pub bin: LookBin = .OpenPbr
+    pub base_color: floki_math.Vec3
+    pub roughness: f64 = 0.6
+    pub metallic: f64 = 0.0
+    pub emission: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub pbr_graph: Option<floki_assets.PbrGraph> = .None
+    pub uv_scale: f64 = 0.45
+    pub seed: u64 = 1
+}
+
+/// One meshlet draw cluster (`<= 256` vertices and `<= 256` local triangles)
+/// packing directly into a 32-bit `VisPixel`.
+pub struct VisCluster {
+    pub cluster_id: u32
+    pub material_slot: u32
+    pub header: floki_assets.MeshletHeader
+    pub positions: Vec<floki_math.Vec3>
+    pub normals: Vec<floki_math.Vec3>
+    pub triangles: Vec<(u8, u8, u8)>
+}
+
+/// Directional, point, or spotlight source shared across all Look-Dev styles.
+@derive(Eq)
+pub struct VisLight {
+    pub position: floki_math.Vec3
+    pub direction: floki_math.Vec3
+    pub color: floki_math.Vec3
+    pub intensity: f64
+    pub is_directional: bool = false
+    pub is_spot: bool = false
+    pub inner_cos: f64 = 0.92
+    pub outer_cos: f64 = 0.72
+    pub casts_shadow: bool = true
+}
+
+/// Infinite Reversed-Z camera built on `floki_math.perspective_reversed_z_infinite`.
+pub struct VisCamera {
+    pub eye: floki_math.Vec3
+    pub target: floki_math.Vec3
+    pub up: floki_math.Vec3
+    pub fov_y_rad: f64
+    pub near_m: f64
+    pub width: u32
+    pub height: u32
+    pub view: floki_math.Mat4
+    pub proj: floki_math.Mat4
+    pub view_proj: floki_math.Mat4
+    pub inv_view_proj: floki_math.Mat4
+    pub frustum: floki_math.Frustum
+    pub forward: floki_math.Vec3
+    pub right: floki_math.Vec3
+    pub cam_up: floki_math.Vec3
+    pub tan_half_x: f64
+    pub tan_half_y: f64
+}
+
+pub fn VisCamera.new(
+    eye: floki_math.Vec3,
+    target: floki_math.Vec3,
+    up: floki_math.Vec3,
+    fov_y_rad: f64,
+    near_m: f64,
+    width: u32,
+    height: u32,
+) -> VisCamera fails { floki_core.FlokiError } {
+    if width == 0 || height == 0 { fail .Invalid { field: "vis_camera.extent" } }
+    let aspect = width.to_f64() / height.to_f64()
+    let view = floki_math.look_at(eye, target, up)?
+    let proj = floki_math.perspective_reversed_z_infinite(fov_y_rad, aspect, near_m)?
+    let view_proj = proj.mul(view)
+    let inv_view_proj = view_proj.inverse()?
+    let frustum = floki_math.Frustum.from_view_projection(view_proj)?
+    let forward = target.sub(eye).normalized()?
+    let right = forward.cross(up).normalized()?
+    let cam_up = right.cross(forward).normalized()?
+    let tan_half_y = std.f64.tan(fov_y_rad * 0.5)
+    let tan_half_x = tan_half_y * aspect
+    VisCamera {
+        eye, target, up, fov_y_rad, near_m, width, height,
+        view, proj, view_proj, inv_view_proj, frustum,
+        forward, right, cam_up, tan_half_x, tan_half_y,
+    }
+}
+
+/// Primary ray through screen pixel coordinate `(sx, sy)` (top-left origin).
+pub fn VisCamera.pixel_ray(cam: VisCamera, sx: f64, sy: f64) -> (floki_math.Vec3, floki_math.Vec3) {
+    let ndc_x = (2.0 * sx / cam.width.to_f64()) - 1.0
+    let ndc_y = 1.0 - (2.0 * sy / cam.height.to_f64())
+    let dir_raw = cam.forward
+        .add(cam.right.scale(ndc_x * cam.tan_half_x))
+        .add(cam.cam_up.scale(ndc_y * cam.tan_half_y))
+    let len = std.f64.max(dir_raw.length(), 1e-12)
+    (cam.eye, dir_raw.scale(1.0 / len))
+}
+
+/// Reconstruct exact world-space position from pixel `(px, py)` and infinite Reversed-Z depth.
+pub fn VisCamera.reconstruct_world(cam: VisCamera, px: u32, py: u32, rev_z: f32) -> floki_math.Vec3 {
+    let rz = std.f64.max(rev_z.to_f64(), 1e-6)
+    let z_axial = cam.near_m / rz
+    let ndc_x = (2.0 * (px.to_f64() + 0.5) / cam.width.to_f64()) - 1.0
+    let ndc_y = 1.0 - (2.0 * (py.to_f64() + 0.5) / cam.height.to_f64())
+    cam.eye
+        .add(cam.forward.scale(z_axial))
+        .add(cam.right.scale(ndc_x * cam.tan_half_x * z_axial))
+        .add(cam.cam_up.scale(ndc_y * cam.tan_half_y * z_axial))
+}
+
+/// Reconstruct view-space position (right-handed, -Z forward) from pixel `(px, py)` and Reversed-Z depth.
+pub fn VisCamera.reconstruct_view(cam: VisCamera, px: u32, py: u32, rev_z: f32) -> floki_math.Vec3 {
+    let rz = std.f64.max(rev_z.to_f64(), 1e-6)
+    let z_axial = cam.near_m / rz
+    let ndc_x = (2.0 * (px.to_f64() + 0.5) / cam.width.to_f64()) - 1.0
+    let ndc_y = 1.0 - (2.0 * (py.to_f64() + 0.5) / cam.height.to_f64())
+    floki_math.vec3(ndc_x * cam.tan_half_x * z_axial, ndc_y * cam.tan_half_y * z_axial, -z_axial)
+}
+
+/// Unified meshlet scene rendered through the Visibility Buffer across all styles.
+pub struct VisScene {
+    pub materials: Vec<VisMaterial>
+    pub clusters: Vec<VisCluster>
+    pub lights: Vec<VisLight>
+    pub sky_zenith: floki_math.Vec3
+    pub sky_horizon: floki_math.Vec3
+}
+
+pub fn VisScene.new() -> VisScene {
+    VisScene {
+        materials: [],
+        clusters: [],
+        lights: [],
+        sky_zenith: floki_math.vec3(0.015, 0.025, 0.055),
+        sky_horizon: floki_math.vec3(0.045, 0.070, 0.130),
+    }
+}
+
+pub fn VisScene.add_material(mut scene: VisScene, mat: VisMaterial) -> u32 fails { floki_core.FlokiError } {
+    if scene.materials.len() > floki_gpu.VISBUF_MAX_MATERIAL_SLOT.to_u64() {
+        fail .OutOfRange
+    }
+    let id = scene.materials.len().to_u32()
+    scene.materials.push(VisMaterial {
+        name: mat.name.clone(),
+        bin: mat.bin,
+        base_color: mat.base_color,
+        roughness: mat.roughness,
+        metallic: mat.metallic,
+        emission: mat.emission,
+        pbr_graph: mat.pbr_graph.clone(),
+        uv_scale: mat.uv_scale,
+        seed: mat.seed,
+    })
+    id
+}
+
+/// Clusterize a `floki_assets.RawMesh` into `<= 256`-vertex / `<= 256`-triangle
+/// meshlets and append each cluster to the `VisScene`.
+pub fn VisScene.add_raw_mesh(mut scene: VisScene, raw: floki_assets.RawMesh, material_slot: u32) -> u64 fails { floki_core.FlokiError } {
+    if material_slot.to_u64() >= scene.materials.len() {
+        fail .Invalid { field: "vis_scene.material_slot" }
+    }
+    let meshlets = floki_assets.build_meshlets(raw, floki_assets.MeshletConfig.standard()) catch {
+        _ => fail .Invalid { field: "vis_scene.meshlet_build" },
+    }
+    let added: u64 = 0
+    for hdr in meshlets.headers {
+        let next_id = scene.clusters.len() + 1
+        if next_id > floki_gpu.VISBUF_MAX_INSTANCE_ID.to_u64() {
+            fail .OutOfRange
+        }
+        let v_off = hdr.vertex_offset.to_u64()
+        let v_cnt = hdr.vertex_count.to_u64()
+        let t_off = hdr.triangle_offset.to_u64()
+        let t_cnt = hdr.triangle_count.to_u64()
+        let pos = Vec.with_capacity<floki_math.Vec3>(v_cnt)
+        let nrm = Vec.with_capacity<floki_math.Vec3>(v_cnt)
+        for vi in 0u64..v_cnt {
+            let g_idx = meshlets.meshlet_vertices[v_off + vi].to_u64()
+            pos.push(meshlets.positions[g_idx].to_vec3())
+            nrm.push(meshlets.normals[g_idx].to_vec3())
+        }
+        let tris = Vec.with_capacity<(u8, u8, u8)>(t_cnt)
+        for ti in 0u64..t_cnt {
+            let i0 = meshlets.meshlet_triangles[t_off + ti * 3]
+            let i1 = meshlets.meshlet_triangles[t_off + ti * 3 + 1]
+            let i2 = meshlets.meshlet_triangles[t_off + ti * 3 + 2]
+            tris.push((i0, i1, i2))
+        }
+        scene.clusters.push(VisCluster {
+            cluster_id: next_id.to_u32(),
+            material_slot,
+            header: hdr,
+            positions: move pos,
+            normals: move nrm,
+            triangles: move tris,
+        })
+        added += 1
+    }
+    added
+}
+
+/// Export all scene meshlets and lights into a Radiance Cascades `RcScene`.
+pub fn VisScene.to_rc_scene(scene: VisScene) -> RcScene {
+    let tris = Vec.new<RcTriangle>()
+    for cl in scene.clusters {
+        let mat: view VisMaterial = scene.materials[cl.material_slot.to_u64()]
+        for t in cl.triangles {
+            let p0 = cl.positions[t.0.to_u64()]
+            let p1 = cl.positions[t.1.to_u64()]
+            let p2 = cl.positions[t.2.to_u64()]
+            let gn = p1.sub(p0).cross(p2.sub(p0))
+            let glen = gn.length()
+            if glen <= 1e-9 { continue }
+            tris.push(RcTriangle {
+                v0: p0,
+                v1: p1,
+                v2: p2,
+                normal: gn.scale(1.0 / glen),
+                albedo: mat.base_color,
+                emission: mat.emission,
+                double_sided: true,
+            })
+        }
+    }
+    let bounce_lights = Vec.new<RcBounceLight>()
+    let emissives = Vec.new<RcEmissiveSphere>()
+    for lt in scene.lights {
+        if !lt.is_directional {
+            bounce_lights.push(RcBounceLight {
+                position: lt.position,
+                color: lt.color,
+                intensity: lt.intensity,
+            })
+            emissives.push(RcEmissiveSphere {
+                center: lt.position,
+                radius: 0.16,
+                radiance: lt.color.scale(lt.intensity * 1.4),
+            })
+        }
+    }
+    RcScene { triangles: move tris, emissives: move emissives, lights: move bounce_lights }
+}
+
+/// Export all scene meshlet triangles as VSM shadow casters.
+pub fn VisScene.to_vsm_casters(scene: VisScene) -> Vec<VsmCasterTri> {
+    let out = Vec.new<VsmCasterTri>()
+    for cl in scene.clusters {
+        for t in cl.triangles {
+            out.push(VsmCasterTri {
+                v0: cl.positions[t.0.to_u64()],
+                v1: cl.positions[t.1.to_u64()],
+                v2: cl.positions[t.2.to_u64()],
+            })
+        }
+    }
+    out
+}
+
+/// Zero-copy VRAM `BlasRefitPlanner` to Visibility Buffer GPU dispatch handoff.
+/// Strictly enforces zero host readback bytes and `BLAS_FLAG_ZERO_COPY_VRAM`.
+pub fn visbuf_blas_refit_handoff(plan: floki_graph.TlasRefitPlan) -> Vec<floki_gpu.VisBufBlasHandoff> fails { floki_core.FlokiError } {
+    if plan.host_readback_bytes != 0 {
+        fail .Invalid { field: "visbuf.blas.host_readback_forbidden" }
+    }
+    let out = Vec.with_capacity<floki_gpu.VisBufBlasHandoff>(plan.jobs.len())
+    for job in plan.jobs {
+        job.validate()?
+        let h = floki_gpu.VisBufBlasHandoff {
+            blas_id: job.blas_id,
+            buffer_id_lo: job.buffer_id_lo,
+            buffer_id_hi: job.buffer_id_hi,
+            action_kind: job.action_kind,
+            dirty_vertex_start: job.dirty_vertex_start,
+            dirty_vertex_count: job.dirty_vertex_count,
+            total_vertex_count: job.total_vertex_count,
+            topology_version: job.topology_version,
+            vram_offset_lo: job.vram_offset_lo,
+            vram_offset_hi: job.vram_offset_hi,
+            refit_streak: job.refit_streak,
+            flags: job.flags,
+        }
+        h.validate()?
+        out.push(h)
+    }
+    out
+}
+
+// --- Tile-Based 32-Bit Visibility Buffer Rasterizer (Reversed-Z) ---
+
+/// Rasterized 32-bit Visibility Buffer (`4 B/px`) + `f32` Reversed-Z depth surface.
+pub struct VisBufferSurface {
+    pub width: u32
+    pub height: u32
+    pub tiles_x: u32
+    pub tiles_y: u32
+    pub pixels: Vec<floki_gpu.VisPixel>
+    pub depth_rev_z: Vec<f32>
+    pub clusters_tested: u64
+    pub clusters_frustum_culled: u64
+    pub clusters_cone_culled: u64
+    pub triangles_rasterized: u64
+    pub covered_pixels: u64
+}
+
+priv fn vis_edge_2d(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Clip a view-space triangle (right-handed, -Z forward) against the near plane `z_view <= -near_m`.
+priv fn vis_clip_near_view(
+    v0: floki_math.Vec3,
+    v1: floki_math.Vec3,
+    v2: floki_math.Vec3,
+    near_m: f64,
+) -> Vec<(floki_math.Vec3, floki_math.Vec3, floki_math.Vec3)> {
+    let plane_z = -near_m
+    let poly_in: [floki_math.Vec3; 3] = [v0, v1, v2]
+    let poly_out = Vec.with_capacity<floki_math.Vec3>(4)
+    for i in 0u64..3u64 {
+        let a = poly_in[i]
+        let b = poly_in[(i + 1) % 3]
+        let a_in = a.z <= plane_z
+        let b_in = b.z <= plane_z
+        if a_in {
+            poly_out.push(a)
+        }
+        if a_in != b_in {
+            let denom = b.z - a.z
+            let t = if std.f64.abs(denom) > 1e-12 { std.f64.clamp((plane_z - a.z) / denom, 0.0, 1.0) } else { 0.0 }
+            poly_out.push(a.lerp(b, t))
+        }
+    }
+    let out = Vec.with_capacity<(floki_math.Vec3, floki_math.Vec3, floki_math.Vec3)>(2)
+    if poly_out.len() == 3 {
+        out.push((poly_out[0], poly_out[1], poly_out[2]))
+    } else if poly_out.len() == 4 {
+        out.push((poly_out[0], poly_out[1], poly_out[2]))
+        out.push((poly_out[0], poly_out[2], poly_out[3]))
+    }
+    out
+}
+
+priv fn vis_project_view_pt(cam: VisCamera, vp: floki_math.Vec3) -> (f64, f64, f64) {
+    let clip = cam.proj.transform(floki_math.Vec4 { x: vp.x, y: vp.y, z: vp.z, w: 1.0 })
+    let inv_w = 1.0 / std.f64.max(clip.w, 1e-9)
+    let sx = (0.5 + 0.5 * clip.x * inv_w) * cam.width.to_f64()
+    let sy = (0.5 - 0.5 * clip.y * inv_w) * cam.height.to_f64()
+    let rev_z = clip.z * inv_w
+    (sx, sy, rev_z)
+}
+
+/// Rasterize `scene` through `camera` into an `8x8` tile-binned 32-bit Visibility Buffer
+/// with `f32` infinite Reversed-Z depth, frustum sphere culling, and meshlet normal-cone culling.
+pub fn rasterize_visibility_buffer(
+    scene: VisScene,
+    camera: VisCamera,
+    enable_backface_cull: bool,
+) -> VisBufferSurface fails { floki_core.FlokiError } {
+    let w = camera.width
+    let h = camera.height
+    let w_u64 = w.to_u64()
+    let h_u64 = h.to_u64()
+    let tiles_x = (w + VISBUF_TILE_SIZE - 1) / VISBUF_TILE_SIZE
+    let tiles_y = (h + VISBUF_TILE_SIZE - 1) / VISBUF_TILE_SIZE
+    let px_count = w_u64 * h_u64
+    let pixels = Vec.filled<floki_gpu.VisPixel>(px_count, floki_gpu.VisPixel.empty())
+    let depth = Vec.filled<f32>(px_count, 0.0f32)
+
+    let clusters_tested: u64 = 0
+    let clusters_frustum_culled: u64 = 0
+    let clusters_cone_culled: u64 = 0
+    let triangles_rasterized: u64 = 0
+    let cam_pos_f32 = floki_assets.Vec3f.from_vec3(camera.eye)
+
+    for cl in scene.clusters {
+        clusters_tested += 1
+        let center = floki_math.vec3(
+            cl.header.bound_center_x.to_f64(),
+            cl.header.bound_center_y.to_f64(),
+            cl.header.bound_center_z.to_f64(),
+        )
+        let radius = cl.header.bound_radius.to_f64()
+        if !camera.frustum.intersects_sphere(center, radius) {
+            clusters_frustum_culled += 1
+            continue
+        }
+        if enable_backface_cull && cl.header.is_backface_culled(cam_pos_f32) {
+            clusters_cone_culled += 1
+            continue
+        }
+
+        // Transform all cluster vertices once into view space.
+        let v_view = Vec.with_capacity<floki_math.Vec3>(cl.positions.len())
+        for p in cl.positions {
+            let vh = camera.view.transform(floki_math.Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+            v_view.push(floki_math.vec3(vh.x, vh.y, vh.z))
+        }
+
+        for ti in 0u64..cl.triangles.len() {
+            let tri = cl.triangles[ti]
+            let a = v_view[tri.0.to_u64()]
+            let b = v_view[tri.1.to_u64()]
+            let c = v_view[tri.2.to_u64()]
+            // Quick reject if all 3 vertices lie behind the near plane.
+            if a.z > -camera.near_m && b.z > -camera.near_m && c.z > -camera.near_m {
+                continue
+            }
+            let vis_px = floki_gpu.VisPixel.pack(cl.material_slot, cl.cluster_id, ti.to_u32())?
+            let clipped = vis_clip_near_view(a, b, c, camera.near_m)
+            for sub in clipped {
+                let (x0, y0, rz0) = vis_project_view_pt(camera, sub.0)
+                let (x1, y1, rz1) = vis_project_view_pt(camera, sub.1)
+                let (x2, y2, rz2) = vis_project_view_pt(camera, sub.2)
+
+                let area = vis_edge_2d(x0, y0, x1, y1, x2, y2)
+                if std.f64.abs(area) < 1e-6 { continue }
+                // In top-left screen coords (Y down), vis_edge_2d(v0, v1, v2) is positive for CCW front-facing triangles.
+                if enable_backface_cull && area < 0.0 { continue }
+                let inv_area = 1.0 / area
+                let sign = if area > 0.0 { 1.0 } else { -1.0 }
+
+                let min_x = std.f64.min(x0, std.f64.min(x1, x2))
+                let max_x = std.f64.max(x0, std.f64.max(x1, x2))
+                let min_y = std.f64.min(y0, std.f64.min(y1, y2))
+                let max_y = std.f64.max(y0, std.f64.max(y1, y2))
+                if max_x < 0.0 || min_x >= w.to_f64() || max_y < 0.0 || min_y >= h.to_f64() {
+                    continue
+                }
+
+                let ix0 = std.f64.floor(std.f64.max(0.0, min_x)).to_u32()
+                let ix1 = std.num.min(w - 1, std.f64.floor(std.f64.max(0.0, max_x)).to_u32())
+                let iy0 = std.f64.floor(std.f64.max(0.0, min_y)).to_u32()
+                let iy1 = std.num.min(h - 1, std.f64.floor(std.f64.max(0.0, max_y)).to_u32())
+
+                let tx0 = ix0 / VISBUF_TILE_SIZE
+                let tx1 = ix1 / VISBUF_TILE_SIZE
+                let ty0 = iy0 / VISBUF_TILE_SIZE
+                let ty1 = iy1 / VISBUF_TILE_SIZE
+                triangles_rasterized += 1
+
+                // Tile-based 8x8 traversal matching GPU tile-binning geometry.
+                for ty in ty0..=ty1 {
+                    let py_start = std.num.max(iy0, ty * VISBUF_TILE_SIZE)
+                    let py_end = std.num.min(iy1, (ty + 1) * VISBUF_TILE_SIZE - 1)
+                    for tx in tx0..=tx1 {
+                        let px_start = std.num.max(ix0, tx * VISBUF_TILE_SIZE)
+                        let px_end = std.num.min(ix1, (tx + 1) * VISBUF_TILE_SIZE - 1)
+                        for py in py_start..=py_end {
+                            let sy = py.to_f64() + 0.5
+                            let row_off = py.to_u64() * w_u64
+                            for px in px_start..=px_end {
+                                let sx = px.to_f64() + 0.5
+                                let w0 = vis_edge_2d(x1, y1, x2, y2, sx, sy)
+                                let w1 = vis_edge_2d(x2, y2, x0, y0, sx, sy)
+                                let w2 = vis_edge_2d(x0, y0, x1, y1, sx, sy)
+                                if w0 * sign >= -1e-7 && w1 * sign >= -1e-7 && w2 * sign >= -1e-7 {
+                                    // Reversed-Z (near / -z_view) is strictly linear in screen space!
+                                    let b0 = w0 * inv_area
+                                    let b1 = w1 * inv_area
+                                    let b2 = w2 * inv_area
+                                    let rz = (b0 * rz0 + b1 * rz1 + b2 * rz2).to_f32()
+                                    let idx = row_off + px.to_u64()
+                                    if rz > depth[idx] {
+                                        depth[idx] = rz
+                                        pixels[idx] = vis_px
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let covered: u64 = 0
+    for vp in pixels {
+        if !vp.is_empty() { covered += 1 }
+    }
+
+    VisBufferSurface {
+        width: w,
+        height: h,
+        tiles_x,
+        tiles_y,
+        pixels: move pixels,
+        depth_rev_z: move depth,
+        clusters_tested,
+        clusters_frustum_culled,
+        clusters_cone_culled,
+        triangles_rasterized,
+        covered_pixels: covered,
+    }
+}
+
+// --- Conservative Hi-Z Reversed-Z Depth Pyramid ---
+
+/// One mip level of a conservative min/max Reversed-Z depth pyramid.
+pub struct HiZMipLevel {
+    pub width: u32
+    pub height: u32
+    pub min_z: Vec<f32>
+    pub max_z: Vec<f32>
+}
+
+/// Complete Hi-Z Reversed-Z mipchain from full resolution down to `1x1`.
+pub struct HiZPyramid {
+    pub levels: Vec<HiZMipLevel>
+}
+
+/// Build the full conservative min/max Reversed-Z Hi-Z mipchain (handling odd
+/// parent dimensions by including the extra trailing column/row).
+pub fn HiZPyramid.build(surface: VisBufferSurface) -> HiZPyramid {
+    let levels = Vec.new<HiZMipLevel>()
+    let cur_w = surface.width
+    let cur_h = surface.height
+    levels.push(HiZMipLevel {
+        width: cur_w,
+        height: cur_h,
+        min_z: surface.depth_rev_z.clone(),
+        max_z: surface.depth_rev_z.clone(),
+    })
+
+    while cur_w > 1 || cur_h > 1 {
+        let prev_idx = levels.len() - 1
+        let src_w = levels[prev_idx].width
+        let src_h = levels[prev_idx].height
+        let dst_w = std.num.max(1u32, src_w / 2)
+        let dst_h = std.num.max(1u32, src_h / 2)
+        let next_min = Vec.with_capacity<f32>(dst_w.to_u64() * dst_h.to_u64())
+        let next_max = Vec.with_capacity<f32>(dst_w.to_u64() * dst_h.to_u64())
+
+        for y in 0u32..dst_h {
+            let sy0 = y * 2
+            let extra_y: u32 = if (src_h & 1u32) != 0 && y + 1 == dst_h { 1 } else { 0 }
+            let dy_lim = 2 + extra_y
+            for x in 0u32..dst_w {
+                let sx0 = x * 2
+                let extra_x: u32 = if (src_w & 1u32) != 0 && x + 1 == dst_w { 1 } else { 0 }
+                let dx_lim = 2 + extra_x
+                let mn: f32 = 1.0f32
+                let mx: f32 = 0.0f32
+                for dy in 0u32..dy_lim {
+                    let py = std.num.min(sy0 + dy, src_h - 1).to_u64()
+                    for dx in 0u32..dx_lim {
+                        let px = std.num.min(sx0 + dx, src_w - 1).to_u64()
+                        let s_idx = py * src_w.to_u64() + px
+                        let v_min = levels[prev_idx].min_z[s_idx]
+                        let v_max = levels[prev_idx].max_z[s_idx]
+                        if v_min < mn { mn = v_min }
+                        if v_max > mx { mx = v_max }
+                    }
+                }
+                next_min.push(mn)
+                next_max.push(mx)
+            }
+        }
+        levels.push(HiZMipLevel {
+            width: dst_w,
+            height: dst_h,
+            min_z: move next_min,
+            max_z: move next_max,
+        })
+        cur_w = dst_w
+        cur_h = dst_h
+    }
+    HiZPyramid { levels: move levels }
+}
+
+/// Conservative Reversed-Z Hi-Z occlusion query: returns `true` ONLY when an
+/// object covering screen UV rect `[min_u, max_u] x [min_v, max_v]` with closest
+/// Reversed-Z depth `nearest_rev_z` is strictly behind every occluder in that footprint.
+pub fn HiZPyramid.is_occluded(
+    hiz: HiZPyramid,
+    min_u: f64,
+    max_u: f64,
+    min_v: f64,
+    max_v: f64,
+    nearest_rev_z: f32,
+) -> bool {
+    if hiz.levels.is_empty() { return false }
+    let u0 = std.f64.clamp(min_u, 0.0, 1.0)
+    let u1 = std.f64.clamp(max_u, 0.0, 1.0)
+    let v0 = std.f64.clamp(min_v, 0.0, 1.0)
+    let v1 = std.f64.clamp(max_v, 0.0, 1.0)
+    if u1 < u0 || v1 < v0 { return false }
+
+    let w0 = hiz.levels[0].width.to_f64()
+    let h0 = hiz.levels[0].height.to_f64()
+    let span_px = std.f64.max((u1 - u0) * w0, (v1 - v0) * h0)
+    let mip: u64 = 0
+    let s = span_px
+    while s > 2.0 && mip + 1 < hiz.levels.len() {
+        s *= 0.5
+        mip += 1
+    }
+
+    let lvl: view HiZMipLevel = hiz.levels[mip]
+    let x0 = std.num.min(lvl.width - 1, std.f64.floor(u0 * lvl.width.to_f64()).to_u32())
+    let x1 = std.num.min(lvl.width - 1, std.f64.floor(u1 * lvl.width.to_f64()).to_u32())
+    let y0 = std.num.min(lvl.height - 1, std.f64.floor(v0 * lvl.height.to_f64()).to_u32())
+    let y1 = std.num.min(lvl.height - 1, std.f64.floor(v1 * lvl.height.to_f64()).to_u32())
+
+    let conservative_min_z: f32 = 1.0f32
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let z = lvl.min_z[y.to_u64() * lvl.width.to_u64() + x.to_u64()]
+            if z < conservative_min_z { conservative_min_z = z }
+        }
+    }
+    // Reversed-Z: smaller value is farther from camera; strictly behind all occluders when nearest_rev_z < min_z.
+    nearest_rev_z < conservative_min_z
+}
+
+// --- WickedEngine-Style Material Binning & Indirect Dispatch ---
+
+/// Per-`LookBin` compacted tile lists and `IndirectDispatchArgs` proving zero
+/// wasted shade invocations on empty or other-bin tiles.
+pub struct MaterialBinDispatch {
+    pub bin_tiles: Vec<Vec<floki_gpu.VisBufTileEntry>>
+    pub indirect_args: [floki_gpu.IndirectDispatchArgs; 5]
+    pub total_tiles: u64
+    pub empty_tiles_skipped: u64
+    pub active_tile_invocations: u64
+    pub wasted_invocations: u64
+}
+
+/// Classify all `8x8` screen tiles of `surface` into the five `LookBin` tile lists
+/// and emit exact `IndirectDispatchArgs` per bin.
+pub fn classify_material_bins(
+    surface: VisBufferSurface,
+    materials: [VisMaterial],
+    bin_override: Option<LookBin>,
+) -> MaterialBinDispatch {
+    let bin_tiles = Vec.with_capacity<Vec<floki_gpu.VisBufTileEntry>>(LOOK_BIN_COUNT)
+    for _ in 0u64..LOOK_BIN_COUNT {
+        bin_tiles.push([])
+    }
+    let w = surface.width
+    let h = surface.height
+    let w_u64 = w.to_u64()
+    let total_tiles = surface.tiles_x.to_u64() * surface.tiles_y.to_u64()
+    let empty_tiles: u64 = 0
+
+    for ty in 0u32..surface.tiles_y {
+        for tx in 0u32..surface.tiles_x {
+            let masks_lo: [u32; 5] = [0u32; 5]
+            let masks_hi: [u32; 5] = [0u32; 5]
+            let any_covered = false
+            for ly in 0u32..VISBUF_TILE_SIZE {
+                let py = ty * VISBUF_TILE_SIZE + ly
+                if py >= h { continue }
+                let row = py.to_u64() * w_u64
+                for lx in 0u32..VISBUF_TILE_SIZE {
+                    let px = tx * VISBUF_TILE_SIZE + lx
+                    if px >= w { continue }
+                    let vp = surface.pixels[row + px.to_u64()]
+                    if vp.is_empty() { continue }
+                    any_covered = true
+                    let bin_idx: u64 = match bin_override {
+                        .Some(b) => b.index().to_u64(),
+                        .None => {
+                            let ms = vp.material_slot().to_u64()
+                            if ms < materials.len() { materials[ms].bin.index().to_u64() } else { 0 }
+                        },
+                    }
+                    let bit_idx = ly * VISBUF_TILE_SIZE + lx
+                    if bit_idx < 32 {
+                        masks_lo[bin_idx] |= 1u32 << bit_idx
+                    } else {
+                        masks_hi[bin_idx] |= 1u32 << (bit_idx - 32)
+                    }
+                }
+            }
+            if !any_covered {
+                empty_tiles += 1
+                continue
+            }
+            for b in 0u64..LOOK_BIN_COUNT {
+                if (masks_lo[b] | masks_hi[b]) != 0 {
+                    bin_tiles[b].push(floki_gpu.VisBufTileEntry {
+                        tile_xy: floki_gpu.VisBufTileEntry.pack_xy(tx, ty),
+                        pixel_mask_lo: masks_lo[b],
+                        pixel_mask_hi: masks_hi[b],
+                        bin_id: b.to_u32(),
+                    })
+                }
+            }
+        }
+    }
+
+    let args: [floki_gpu.IndirectDispatchArgs; 5] = [
+        floki_gpu.IndirectDispatchArgs { x: bin_tiles[0].len().to_u32(), y: 1, z: 1 },
+        floki_gpu.IndirectDispatchArgs { x: bin_tiles[1].len().to_u32(), y: 1, z: 1 },
+        floki_gpu.IndirectDispatchArgs { x: bin_tiles[2].len().to_u32(), y: 1, z: 1 },
+        floki_gpu.IndirectDispatchArgs { x: bin_tiles[3].len().to_u32(), y: 1, z: 1 },
+        floki_gpu.IndirectDispatchArgs { x: bin_tiles[4].len().to_u32(), y: 1, z: 1 },
+    ]
+    let active_inv: u64 = 0
+    for b in 0u64..LOOK_BIN_COUNT { active_inv += bin_tiles[b].len() }
+
+    MaterialBinDispatch {
+        bin_tiles: move bin_tiles,
+        indirect_args: args,
+        total_tiles,
+        empty_tiles_skipped: empty_tiles,
+        active_tile_invocations: active_inv,
+        wasted_invocations: 0,
+    }
+}
+
+// --- Surface Reconstruction, XeGTAO, OKLCH, and 3-Style Look-Dev Resolve ---
+
+priv struct VisReconstructedPixel {
+    priv valid: bool
+    priv world_pos: floki_math.Vec3
+    priv normal: floki_math.Vec3
+    priv albedo: floki_math.Vec3
+    priv emission: floki_math.Vec3
+    priv roughness: f64
+    priv metallic: f64
+    priv material_slot: u32
+    priv cluster_id: u32
+}
+
+priv fn vis_triplanar_uv(p: floki_math.Vec3, n: floki_math.Vec3, scale: f64) -> (f32, f32) {
+    let ax = std.f64.abs(n.x)
+    let ay = std.f64.abs(n.y)
+    let az = std.f64.abs(n.z)
+    let (u, v) = if ay >= ax && ay >= az {
+        (p.x * scale, p.z * scale)
+    } else if ax >= az {
+        (p.z * scale, p.y * scale)
+    } else {
+        (p.x * scale, p.y * scale)
+    }
+    let fu = u - std.f64.floor(u)
+    let fv = v - std.f64.floor(v)
+    (fu.to_f32(), fv.to_f32())
+}
+
+priv fn vis_reconstruct_surface_buffer(
+    scene: VisScene,
+    surface: VisBufferSurface,
+    camera: VisCamera,
+) -> Vec<VisReconstructedPixel> {
+    let w = surface.width
+    let h = surface.height
+    let n_px = w.to_u64() * h.to_u64()
+    let zero_v = floki_math.vec3(0.0, 0.0, 0.0)
+    let out = Vec.with_capacity<VisReconstructedPixel>(n_px)
+
+    for py in 0u32..h {
+        let row = py.to_u64() * w.to_u64()
+        for px in 0u32..w {
+            let idx = row + px.to_u64()
+            let vp = surface.pixels[idx]
+            if vp.is_empty() {
+                out.push(VisReconstructedPixel {
+                    valid: false, world_pos: zero_v, normal: floki_math.vec3(0.0, 1.0, 0.0),
+                    albedo: zero_v, emission: zero_v, roughness: 1.0, metallic: 0.0,
+                    material_slot: 0, cluster_id: 0,
+                })
+                continue
+            }
+            let mat_slot = vp.material_slot()
+            let cid = vp.instance_id()
+            let tid = vp.triangle_id()
+            let cl: view VisCluster = scene.clusters[cid.to_u64() - 1]
+            let tri = cl.triangles[tid.to_u64()]
+            let p0 = cl.positions[tri.0.to_u64()]
+            let p1 = cl.positions[tri.1.to_u64()]
+            let p2 = cl.positions[tri.2.to_u64()]
+            let n0 = cl.normals[tri.0.to_u64()]
+            let n1 = cl.normals[tri.1.to_u64()]
+            let n2 = cl.normals[tri.2.to_u64()]
+
+            // Exact perspective-correct world point & barycentric normal directly from the 32-bit VisPixel.
+            let (ray_o, ray_d) = camera.pixel_ray(px.to_f64() + 0.5, py.to_f64() + 0.5)
+            let world_pos = camera.reconstruct_world(px, py, surface.depth_rev_z[idx])
+            let e1 = p1.sub(p0)
+            let e2 = p2.sub(p0)
+            let h_vec = ray_d.cross(e2)
+            let det = e1.dot(h_vec)
+            let smooth_n = n0
+            if std.f64.abs(det) > 1e-12 {
+                let inv_det = 1.0 / det
+                let s_vec = ray_o.sub(p0)
+                let bu = std.f64.clamp(inv_det * s_vec.dot(h_vec), 0.0, 1.0)
+                let q_vec = s_vec.cross(e1)
+                let bv = std.f64.clamp(inv_det * ray_d.dot(q_vec), 0.0, 1.0 - bu)
+                let bw = 1.0 - bu - bv
+                let t_hit = inv_det * e2.dot(q_vec)
+                if t_hit > 0.0 && std.f64.is_finite(t_hit) {
+                    world_pos = ray_o.add(ray_d.scale(t_hit))
+                }
+                let raw_n = n0.scale(bw).add(n1.scale(bu)).add(n2.scale(bv))
+                let nlen = raw_n.length()
+                if nlen > 1e-9 { smooth_n = raw_n.scale(1.0 / nlen) }
+            }
+            // Orient normal consistently toward the camera eye for interior room surfaces.
+            if smooth_n.dot(ray_d) > 0.0 {
+                smooth_n = smooth_n.scale(-1.0)
+            }
+
+            let mat: view VisMaterial = scene.materials[mat_slot.to_u64()]
+            let albedo = mat.base_color
+            let rough = mat.roughness
+            let metal = mat.metallic
+            if mat.pbr_graph is .Some(graph) {
+                let (tu, tv) = vis_triplanar_uv(world_pos, smooth_n, mat.uv_scale)
+                let sample = floki_assets.eval_pbr(graph, tu, tv, mat.seed)
+                albedo = floki_math.vec3(sample.r.to_f64(), sample.g.to_f64(), sample.b.to_f64())
+                rough = std.f64.clamp(sample.roughness.to_f64(), 0.06, 0.98)
+                metal = std.f64.clamp(sample.metallic.to_f64(), 0.0, 1.0)
+                // Subtle procedural height-gradient normal perturbation scaled down on rough matte surfaces to avoid moire.
+                let bump_gain = 0.14 + 0.30 * (1.0 - rough)
+                let su = floki_assets.eval_pbr(graph, tu + 0.015f32, tv, mat.seed)
+                let sv = floki_assets.eval_pbr(graph, tu, tv + 0.015f32, mat.seed)
+                let dhu = (su.height - sample.height).to_f64() * bump_gain
+                let dhv = (sv.height - sample.height).to_f64() * bump_gain
+                let ref_axis = if std.f64.abs(smooth_n.y) < 0.9 { floki_math.vec3(0.0, 1.0, 0.0) } else { floki_math.vec3(1.0, 0.0, 0.0) }
+                let tang = smooth_n.cross(ref_axis)
+                let tlen = tang.length()
+                if tlen > 1e-6 {
+                    let t_u = tang.scale(1.0 / tlen)
+                    let b_u = smooth_n.cross(t_u)
+                    let bumped = smooth_n.sub(t_u.scale(dhu)).sub(b_u.scale(dhv))
+                    let blen = bumped.length()
+                    if blen > 1e-6 { smooth_n = bumped.scale(1.0 / blen) }
+                }
+            }
+
+            out.push(VisReconstructedPixel {
+                valid: true,
+                world_pos,
+                normal: smooth_n,
+                albedo,
+                emission: mat.emission,
+                roughness: rough,
+                metallic: metal,
+                material_slot: mat_slot,
+                cluster_id: cid,
+            })
+        }
+    }
+    out
+}
+
+/// Real XeGTAO multi-direction horizon-based screen-space contact AO operating
+/// directly on the Reversed-Z depth buffer (Jimenez 2016 analytical hemisphere integral).
+pub fn compute_xegtao_contact_ao(
+    surface: VisBufferSurface,
+    camera: VisCamera,
+    normals_world: [floki_math.Vec3],
+    radius_m: f64,
+) -> Vec<f64> {
+    let w = surface.width
+    let h = surface.height
+    let w_u64 = w.to_u64()
+    let h_u64 = h.to_u64()
+    let ao_out = Vec.filled<f64>(w_u64 * h_u64, 1.0)
+    let world_radius = std.f64.max(radius_m, 0.08)
+    let focal_px = 0.5 * h.to_f64() / camera.tan_half_y
+
+    for py in 0u32..h {
+        let row = py.to_u64() * w_u64
+        for px in 0u32..w {
+            let idx = row + px.to_u64()
+            if surface.pixels[idx].is_empty() { continue }
+            let rz = surface.depth_rev_z[idx]
+            if rz <= 1e-6f32 { continue }
+
+            let v_pos = camera.reconstruct_view(px, py, rz)
+            let z_dist = std.f64.max(-v_pos.z, 0.05)
+            let view_dir = v_pos.scale(-1.0 / std.f64.max(v_pos.length(), 1e-9))
+
+            // Transform world normal into camera view space.
+            let nw = normals_world[idx]
+            let n_view = floki_math.vec3(
+                nw.dot(camera.right),
+                nw.dot(camera.cam_up),
+                -nw.dot(camera.forward),
+            )
+            let nlen = n_view.length()
+            let nv = if nlen > 1e-6 { n_view.scale(1.0 / nlen) } else { floki_math.vec3(0.0, 0.0, 1.0) }
+
+            let screen_r = std.f64.clamp(world_radius * focal_px / z_dist, 3.0, 22.0)
+            // Deterministic spatial rotation hash (zero temporal flicker).
+            let h_bits = ((px.to_u64() * 73856093u64) ^ (py.to_u64() * 19349663u64)) & 0x3ffu64
+            let rot_angle = (h_bits.to_f64() / 1024.0) * std.f64.PI
+
+            let dir_count: u32 = 4
+            let step_count: u32 = 4
+            let vis_sum: f64 = 0.0
+
+            for d in 0u32..dir_count {
+                let phi = rot_angle + (d.to_f64() / dir_count.to_f64()) * std.f64.PI
+                let (sin_p, cos_p) = std.f64.sin_cos(phi)
+                let slice_dir = floki_math.vec3(cos_p, -sin_p, 0.0)
+                let ortho_dir = slice_dir.sub(view_dir.scale(slice_dir.dot(view_dir)))
+                let axis = slice_dir.cross(view_dir)
+                let axis_len = axis.length()
+                let proj_n = if axis_len > 1e-6 {
+                    let a_unit = axis.scale(1.0 / axis_len)
+                    nv.sub(a_unit.scale(nv.dot(a_unit)))
+                } else {
+                    nv
+                }
+                let proj_n_len = std.f64.max(proj_n.length(), 1e-6)
+                let sign_n = if ortho_dir.dot(proj_n) >= 0.0 { 1.0 } else { -1.0 }
+                let cos_n = std.f64.clamp(proj_n.dot(view_dir) / proj_n_len, -1.0, 1.0)
+                let n_angle = sign_n * std.f64.acos(cos_n)
+
+                let max_cos_pos = std.f64.cos(std.f64.min(n_angle + std.f64.HALF_PI, std.f64.PI))
+                let max_cos_neg = std.f64.cos(std.f64.min(-n_angle + std.f64.HALF_PI, std.f64.PI))
+
+                for step in 1u32..=step_count {
+                    let frac_r = (step.to_f64() / step_count.to_f64()) * screen_r
+                    let off_x = cos_p * frac_r
+                    let off_y = sin_p * frac_r
+
+                    // Positive direction sample.
+                    let sx_p = std.num.clamp(std.f64.round(px.to_f64() + off_x).to_i64(), 0i64, (w - 1).to_i64()).to_u32()
+                    let sy_p = std.num.clamp(std.f64.round(py.to_f64() + off_y).to_i64(), 0i64, (h - 1).to_i64()).to_u32()
+                    let rz_p = surface.depth_rev_z[sy_p.to_u64() * w_u64 + sx_p.to_u64()]
+                    if rz_p > 1e-6f32 {
+                        let s_pos = camera.reconstruct_view(sx_p, sy_p, rz_p)
+                        let diff = s_pos.sub(v_pos)
+                        let dist = diff.length()
+                        if dist > 1e-4 && dist < world_radius * 2.2 {
+                            let h_cos = diff.dot(view_dir) / dist
+                            let falloff = std.f64.clamp(1.0 - (dist / (world_radius * 2.2)), 0.0, 1.0)
+                            let weighted = max_cos_pos + (h_cos - max_cos_pos) * falloff
+                            if weighted > max_cos_pos { max_cos_pos = weighted }
+                        }
+                    }
+
+                    // Negative direction sample.
+                    let sx_n = std.num.clamp(std.f64.round(px.to_f64() - off_x).to_i64(), 0i64, (w - 1).to_i64()).to_u32()
+                    let sy_n = std.num.clamp(std.f64.round(py.to_f64() - off_y).to_i64(), 0i64, (h - 1).to_i64()).to_u32()
+                    let rz_n = surface.depth_rev_z[sy_n.to_u64() * w_u64 + sx_n.to_u64()]
+                    if rz_n > 1e-6f32 {
+                        let s_pos = camera.reconstruct_view(sx_n, sy_n, rz_n)
+                        let diff = s_pos.sub(v_pos)
+                        let dist = diff.length()
+                        if dist > 1e-4 && dist < world_radius * 2.2 {
+                            let h_cos = diff.dot(view_dir) / dist
+                            let falloff = std.f64.clamp(1.0 - (dist / (world_radius * 2.2)), 0.0, 1.0)
+                            let weighted = max_cos_neg + (h_cos - max_cos_neg) * falloff
+                            if weighted > max_cos_neg { max_cos_neg = weighted }
+                        }
+                    }
+                }
+
+                let h1 = std.f64.min(n_angle + std.f64.HALF_PI, std.f64.acos(std.f64.clamp(max_cos_pos, -1.0, 1.0)))
+                let h2 = std.f64.max(n_angle - std.f64.HALF_PI, -std.f64.acos(std.f64.clamp(max_cos_neg, -1.0, 1.0)))
+                let i1 = 0.25 * (-std.f64.cos(2.0 * h1 - n_angle) + std.f64.cos(n_angle) + 2.0 * h1 * std.f64.sin(n_angle))
+                let i2 = 0.25 * (-std.f64.cos(2.0 * h2 - n_angle) + std.f64.cos(n_angle) + 2.0 * h2 * std.f64.sin(n_angle))
+                vis_sum += proj_n_len * (i1 + i2)
+            }
+
+            ao_out[idx] = std.f64.clamp(vis_sum / dir_count.to_f64(), 0.12, 1.0)
+        }
+    }
+    ao_out
+}
+
+// --- Exact Bjorn Ottosson OKLCH <-> Linear sRGB for Soot Storybook Cel ---
+
+priv fn vis_signed_cbrt(x: f64) -> f64 {
+    if x >= 0.0 { std.f64.pow(x, 1.0 / 3.0) } else { -std.f64.pow(-x, 1.0 / 3.0) }
+}
+
+/// Convert linear sRGB to perceptual OKLCH `(L, C, h_rad)`.
+pub fn vis_linear_rgb_to_oklch(c: floki_math.Vec3) -> floki_math.Vec3 {
+    let r = std.f64.max(0.0, c.x)
+    let g = std.f64.max(0.0, c.y)
+    let b = std.f64.max(0.0, c.z)
+    let l = vis_signed_cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = vis_signed_cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = vis_signed_cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let big_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    let b_lab = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    let chroma = std.f64.hypot(a, b_lab)
+    let hue = std.f64.atan2(b_lab, a)
+    floki_math.vec3(big_l, chroma, hue)
+}
+
+/// Convert perceptual OKLCH `(L, C, h_rad)` back to clamped linear sRGB.
+pub fn vis_oklch_to_linear_rgb(lch: floki_math.Vec3) -> floki_math.Vec3 {
+    let a = lch.y * std.f64.cos(lch.z)
+    let b_lab = lch.y * std.f64.sin(lch.z)
+    let l_ = lch.x + 0.3963377774 * a + 0.2158037573 * b_lab
+    let m_ = lch.x - 0.1055613458 * a - 0.0638541728 * b_lab
+    let s_ = lch.x - 0.0894841775 * a - 1.2914855480 * b_lab
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    floki_math.vec3(std.f64.max(0.0, r), std.f64.max(0.0, g), std.f64.max(0.0, b))
+}
+
+priv fn vis_aces_ch(x: f64) -> f64 {
+    let v = std.f64.max(0.0, x)
+    std.f64.clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0)
+}
+
+priv fn vis_aces_tonemap(c: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(vis_aces_ch(c.x), vis_aces_ch(c.y), vis_aces_ch(c.z))
+}
+
+priv fn vis_linearize_rev_z(near_m: f64, rz: f64) -> f64 {
+    if rz > 1e-6 { near_m / rz } else { 40.0 }
+}
+
+priv fn vis_bayer4x4(x: u32, y: u32) -> f64 {
+    let table: [f64; 16] = [
+        0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0,
+        12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0,
+        3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0,
+        15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0,
+    ]
+    table[(((y & 3u32) << 2u32) | (x & 3u32)).to_u64()]
+}
+
+priv fn vis_hash_f64(a: u64, b: u64) -> f64 {
+    let m = std.rand.splitmix_mix(a.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ b.wrapping_mul(0xbf58_476d_1ce4_e5b9u64))
+    ((m >> 40u64) & 0xff_ffffu64).to_f64() / 16777215.0
+}
+
+priv fn vis_sky_color(scene: VisScene, dir: floki_math.Vec3, style: LookDevStyle) -> floki_math.Vec3 {
+    let t = std.f64.clamp(dir.y * 0.5 + 0.5, 0.0, 1.0)
+    let base = scene.sky_horizon.lerp(scene.sky_zenith, t)
+    match style {
+        .PhotorealOpenPbr | .OfflinePathTrace => {
+            // Subtle cool moon glow through open windows.
+            let moon_dir = floki_math.vec3(0.85, 0.35, -0.35)
+            let mlen = moon_dir.length()
+            let align = std.f64.max(0.0, dir.dot(moon_dir.scale(1.0 / mlen)))
+            let halo = std.f64.pow(align, 18.0) * 1.4
+            base.add(floki_math.vec3(0.45, 0.62, 0.95).scale(halo))
+        },
+        .RetroVhsHorror => base.scale(0.55).add(floki_math.vec3(0.01, 0.025, 0.02)),
+        .SootStorybookCel => floki_math.vec3(0.11, 0.14, 0.24).lerp(floki_math.vec3(0.05, 0.06, 0.12), t),
+    }
+}
+
+priv fn vis_sample_rgb_clamped(buf: [floki_math.Vec3], w: u32, h: u32, x_f: f64, y: u32) -> floki_math.Vec3 {
+    let x0_i = std.f64.floor(x_f).to_i64()
+    let tx = std.f64.clamp(x_f - x0_i.to_f64(), 0.0, 1.0)
+    let max_x = (w - 1).to_i64()
+    let x0 = std.num.clamp(x0_i, 0i64, max_x).to_u64()
+    let x1 = std.num.clamp(x0_i + 1, 0i64, max_x).to_u64()
+    let row = y.to_u64() * w.to_u64()
+    buf[row + x0].lerp(buf[row + x1], tx)
+}
+
+/// Complete rendered output from one Visibility Buffer Look-Dev resolve pass.
+pub struct VisRenderOutput {
+    pub style: LookDevStyle
+    pub width: u32
+    pub height: u32
+    pub linear_rgb: Vec<floki_math.Vec3>
+    pub rgba8: Vec<u8>
+    pub tiles_shaded: u64
+    pub mean_luma: f64
+}
+
+priv fn vis_rgba8_from_linear(linear: [floki_math.Vec3]) -> (Vec<u8>, f64) {
+    let rgba = Vec.with_capacity<u8>(linear.len() * 4)
+    let luma_sum: f64 = 0.0
+    for c in linear {
+        let r = std.f64.clamp(c.x, 0.0, 1.0)
+        let g = std.f64.clamp(c.y, 0.0, 1.0)
+        let b = std.f64.clamp(c.z, 0.0, 1.0)
+        luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        rgba.push(color.to_srgb_u8_f64(r))
+        rgba.push(color.to_srgb_u8_f64(g))
+        rgba.push(color.to_srgb_u8_f64(b))
+        rgba.push(255)
+    }
+    let mean = if linear.len() > 0 { luma_sum / linear.len().to_f64() } else { 0.0 }
+    (rgba, mean)
+}
+
+/// Evaluate one Look-Dev style (`PhotorealOpenPbr`, `RetroVhsHorror`, or
+/// `SootStorybookCel`) directly from a shared rasterized 32-bit `VisBufferSurface`,
+/// using real 3D Radiance Cascades GI, VSM PCF shadows, and XeGTAO contact AO.
+pub fn resolve_visbuf_style(
+    scene: VisScene,
+    surface: VisBufferSurface,
+    camera: VisCamera,
+    style: LookDevStyle,
+    rc: Option<view RadianceCascades>,
+    vsm: Option<view VirtualShadowMap>,
+) -> VisRenderOutput fails { floki_core.FlokiError } {
+    let w = surface.width
+    let h = surface.height
+    let w_u64 = w.to_u64()
+    let h_u64 = h.to_u64()
+    let n_px = w_u64 * h_u64
+
+    let style_bin: LookBin = match style {
+        .PhotorealOpenPbr | .OfflinePathTrace => .OpenPbr,
+        .RetroVhsHorror => .RetroVhs,
+        .SootStorybookCel => .SootCel,
+    }
+    let bins = classify_material_bins(surface, scene.materials.view_of(), .Some(style_bin))
+    let bin_idx = style_bin.index().to_u64()
+    let active_tiles = bins.bin_tiles[bin_idx].view_of()
+
+    // Reconstruct per-pixel surface attributes from the 32-bit Visibility Buffer.
+    let gbuf = vis_reconstruct_surface_buffer(scene, surface, camera)
+    let normals_world = Vec.with_capacity<floki_math.Vec3>(n_px)
+    for g in gbuf { normals_world.push(g.normal) }
+
+    // Build lightweight shadow BVH for accurate point-light direct shadows alongside VSM.
+    let rc_scene_shadow = scene.to_rc_scene()
+    let shadow_bvh = rc_build_bvh(rc_scene_shadow.triangles.view_of())
+
+    // Precompute sky background for uncovered Visibility Buffer pixels (`VisPixel.is_empty()`).
+    let linear_out = Vec.with_capacity<floki_math.Vec3>(n_px)
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let (_, rdir) = camera.pixel_ray(px.to_f64() + 0.5, py.to_f64() + 0.5)
+            linear_out.push(vis_sky_color(scene, rdir, style))
+        }
+    }
+
+    // Compute real XeGTAO contact AO on the Reversed-Z depth buffer (used by Soot Cel and OpenPBR crevices).
+    let ao_buf = compute_xegtao_contact_ao(surface, camera, normals_world.view_of(), 0.42)
+
+    // Evaluate ONLY active binned tiles and ONLY active bits inside each 8x8 tile mask!
+    for tile in active_tiles {
+        let base_x = tile.tile_x() * VISBUF_TILE_SIZE
+        let base_y = tile.tile_y() * VISBUF_TILE_SIZE
+        for bit in 0u32..64u32 {
+            let active = if bit < 32 {
+                ((tile.pixel_mask_lo >> bit) & 1u32) != 0
+            } else {
+                ((tile.pixel_mask_hi >> (bit - 32)) & 1u32) != 0
+            }
+            if !active { continue }
+            let px = base_x + (bit & 7u32)
+            let py = base_y + (bit >> 3u32)
+            if px >= w || py >= h { continue }
+            let idx = py.to_u64() * w_u64 + px.to_u64()
+            let s: view VisReconstructedPixel = gbuf[idx]
+            if !s.valid { continue }
+
+            let wo_raw = camera.eye.sub(s.world_pos)
+            let view_dist = std.f64.max(wo_raw.length(), 1e-4)
+            let wo = wo_raw.scale(1.0 / view_dist)
+            let ao = ao_buf[idx]
+
+            match style {
+                .PhotorealOpenPbr | .OfflinePathTrace => {
+                    let pbr_mat = PbrMaterial {
+                        base_color: floki_math.vec3(
+                            std.f64.clamp(s.albedo.x, 0.0, 1.0),
+                            std.f64.clamp(s.albedo.y, 0.0, 1.0),
+                            std.f64.clamp(s.albedo.z, 0.0, 1.0),
+                        ),
+                        roughness: std.f64.clamp(s.roughness, 0.05, 0.99),
+                        metallic: std.f64.clamp(s.metallic, 0.0, 1.0),
+                        emission: s.emission,
+                    }
+                    let frame = PbrFrame.from_normal(s.normal)?
+                    let rad = s.emission
+
+                    // 3D Radiance Cascades GI indirect bounce (modulated by contact AO).
+                    let gi_irr = match rc {
+                        .Some(field) => field.sample_irradiance(s.world_pos.add(s.normal.scale(0.03)), s.normal),
+                        .None => floki_math.vec3(0.08, 0.09, 0.12),
+                    }
+                    let diff_gi = rc_mul_v3(s.albedo, gi_irr).scale((1.0 - s.metallic) * ao / std.f64.PI)
+                    rad = rad.add(diff_gi)
+                    // Subtle cool ambient floor so deep shadows remain legible with realistic crevice AO.
+                    rad = rad.add(rc_mul_v3(s.albedo, floki_math.vec3(0.025, 0.032, 0.048)).scale(ao))
+
+                    let p_bias = s.world_pos.add(s.normal.scale(0.015))
+                    for lt in scene.lights {
+                        if lt.is_directional {
+                            let l_dir = lt.direction.scale(-1.0)
+                            let l_len = l_dir.length()
+                            if l_len <= 1e-6 { continue }
+                            let wi = l_dir.scale(1.0 / l_len)
+                            let ndotl = s.normal.dot(wi)
+                            if ndotl <= 0.0 { continue }
+                            let vis_shadow: f64 = if lt.casts_shadow {
+                                match vsm {
+                                    .Some(vsm_map) => vsm_map.sample_pcf(s.world_pos, s.normal, 0.008, 2.5),
+                                    .None => if rc_any_occluder(rc_scene_shadow.triangles.view_of(), shadow_bvh.view_of(), p_bias, wi, 0.01, 20.0) { 0.0 } else { 1.0 },
+                                }
+                            } else {
+                                1.0
+                            }
+                            if vis_shadow > 1e-4 {
+                                let bsdf = pbr_mat.evaluate(frame, wo, wi)?
+                                rad = rad.add(rc_mul_v3(bsdf.value(), lt.color).scale(lt.intensity * ndotl * vis_shadow))
+                            }
+                        } else {
+                            let to_l = lt.position.sub(p_bias)
+                            let d2 = to_l.dot(to_l)
+                            if d2 < 1e-6 { continue }
+                            let d = std.f64.sqrt(d2)
+                            let wi = to_l.scale(1.0 / d)
+                            let ndotl = s.normal.dot(wi)
+                            if ndotl <= 0.0 { continue }
+                            let spot_f: f64 = if lt.is_spot {
+                                let cos_a = wi.scale(-1.0).dot(lt.direction)
+                                std.f64.smoothstep(lt.outer_cos, lt.inner_cos, cos_a)
+                            } else {
+                                1.0
+                            }
+                            if spot_f <= 1e-4 { continue }
+                            let vis_s: f64 = if lt.casts_shadow &&
+                                rc_any_occluder(rc_scene_shadow.triangles.view_of(), shadow_bvh.view_of(), p_bias, wi, 0.02, std.f64.max(0.02, d - 0.14)) {
+                                0.06
+                            } else {
+                                1.0
+                            }
+                            let bsdf = pbr_mat.evaluate(frame, wo, wi)?
+                            let atten = lt.intensity * spot_f * vis_s / std.f64.max(d2, 0.12)
+                            rad = rad.add(rc_mul_v3(bsdf.value(), lt.color).scale(atten * ndotl))
+                        }
+                    }
+
+                    // Subtle volumetric moonlight dust shaft near the East window (x > 0.6).
+                    let beam_x = std.f64.clamp((s.world_pos.x + 0.5) / 3.0, 0.0, 1.0)
+                    let beam_z = std.f64.exp(-0.45 * (s.world_pos.z - 0.8) * (s.world_pos.z - 0.8))
+                    let haze = beam_x * beam_z * std.f64.clamp(view_dist * 0.035, 0.0, 0.18)
+                    rad = rad.add(floki_math.vec3(0.22, 0.34, 0.60).scale(haze))
+
+                    linear_out[idx] = vis_aces_tonemap(rad.scale(1.15))
+                },
+                .RetroVhsHorror => {
+                    // Handheld narrow-beam flashlight anchored slightly right/below camera eye.
+                    let flash_pos = camera.eye.add(camera.right.scale(0.18)).sub(camera.cam_up.scale(0.14))
+                    let flash_dir = camera.forward.add(camera.right.scale(-0.04)).sub(camera.cam_up.scale(0.04))
+                    let fdir = flash_dir.scale(1.0 / std.f64.max(flash_dir.length(), 1e-6))
+
+                    let to_f = flash_pos.sub(s.world_pos)
+                    let f_dist = std.f64.max(to_f.length(), 0.15)
+                    let wi_f = to_f.scale(1.0 / f_dist)
+                    let cos_cone = wi_f.scale(-1.0).dot(fdir)
+                    let cone = std.f64.smoothstep(0.76, 0.96, cos_cone)
+                    let core = std.f64.smoothstep(0.92, 0.995, cos_cone) * 0.55
+                    let ndotl_f = std.f64.max(0.08, s.normal.dot(wi_f))
+                    let atten_f = (cone + core) / (1.0 + 0.16 * f_dist * f_dist)
+
+                    // Volumetric flashlight cone air scatter + cool camcorder night-vision floor.
+                    let vol_beam = cone * std.f64.clamp(f_dist * 0.055, 0.0, 0.22)
+                    let flash_rgb = floki_math.vec3(1.45, 1.38, 1.08).scale(atten_f * ndotl_f * 1.65)
+                    let night_ambient = floki_math.vec3(0.025, 0.042, 0.038).scale(ao)
+
+                    // Dim bedside lamp contribution in VHS style (greenish-amber low-light tape look).
+                    let lamp_rgb = s.emission.scale(0.75)
+                    for lt in scene.lights {
+                        if !lt.is_directional {
+                            let d2 = lt.position.sub(s.world_pos).dot(lt.position.sub(s.world_pos))
+                            let ldir = lt.position.sub(s.world_pos).scale(1.0 / std.f64.sqrt(std.f64.max(d2, 0.05)))
+                            let nl = std.f64.max(0.0, s.normal.dot(ldir))
+                            lamp_rgb = lamp_rgb.add(lt.color.scale(lt.intensity * 0.22 * nl / std.f64.max(d2, 0.25)))
+                        }
+                    }
+
+                    let raw_c = rc_mul_v3(s.albedo, night_ambient.add(flash_rgb).add(lamp_rgb))
+                        .add(floki_math.vec3(0.18, 0.20, 0.16).scale(vol_beam))
+                        .add(s.emission.scale(0.55))
+                    // Camcorder compressed dynamic range + slightly desaturated sickly green-teal midtones.
+                    let mapped = vis_aces_tonemap(raw_c)
+                    let luma = 0.2126 * mapped.x + 0.7152 * mapped.y + 0.0722 * mapped.z
+                    let graded = floki_math.vec3(
+                        std.f64.lerp(luma, mapped.x, 0.72) * 0.94,
+                        std.f64.lerp(luma, mapped.y, 0.78) * 1.03,
+                        std.f64.lerp(luma, mapped.z, 0.68) * 0.90,
+                    )
+                    linear_out[idx] = graded
+                },
+                .SootStorybookCel => {
+                    // Key light + warm hearth bounce + XeGTAO contact AO -> OKLCH quantized cel bands.
+                    let key_accum: f64 = 0.0
+                    let hearth_rgb = floki_math.vec3(0.0, 0.0, 0.0)
+                    for lt in scene.lights {
+                        if lt.is_directional {
+                            let wi = lt.direction.scale(-1.0)
+                            let wlen = wi.length()
+                            if wlen > 1e-6 {
+                                let ndl = std.f64.max(0.0, s.normal.dot(wi.scale(1.0 / wlen)))
+                                let sh: f64 = match vsm {
+                                    .Some(vsm_map) => vsm_map.sample_pcf(s.world_pos, s.normal, 0.005, 2.0),
+                                    .None => 1.0,
+                                }
+                                key_accum += ndl * (0.28 + 0.72 * sh) * 0.75
+                            }
+                        } else {
+                            let to_l = lt.position.sub(s.world_pos)
+                            let d2 = std.f64.max(to_l.dot(to_l), 0.16)
+                            let d = std.f64.sqrt(d2)
+                            let ndl = std.f64.max(0.0, s.normal.dot(to_l.scale(1.0 / d)))
+                            let w_glow = lt.intensity * (0.35 + 0.65 * ndl) / (1.0 + 0.45 * d2)
+                            key_accum += w_glow * 0.55
+                            hearth_rgb = hearth_rgb.add(floki_math.vec3(1.0, 0.56, 0.24).scale(w_glow * 0.32))
+                        }
+                    }
+
+                    // Convert base albedo to OKLCH and quantize into 4 storybook gouache cel bands
+                    // with rich twilight-soot shadow depth and warm hearth highlight separation.
+                    let lit_factor = std.f64.clamp((0.12 + key_accum * 0.72) * ao, 0.04, 1.25)
+                    let pre_rgb = s.albedo.scale(lit_factor).add(hearth_rgb.scale(ao * 0.95)).add(s.emission.scale(0.90))
+                    let lch = vis_linear_rgb_to_oklch(vis_aces_tonemap(pre_rgb))
+                    let bands: f64 = 4.0
+                    let band_i = std.f64.floor(std.f64.clamp(lch.x, 0.0, 0.999) * bands)
+                    let q_l = (band_i + 0.32) / bands
+                    // Warm golden-amber shift in upper hearth-lit bands, cool soot-indigo shift in shadow bands.
+                    let warm_shift = if band_i >= 2.0 { 0.10 } else { -0.16 }
+                    let q_c = std.f64.clamp(lch.y * (if band_i >= 2.0 { 1.32 } else { 0.92 }), 0.0, 0.34)
+                    let cel_rgb = vis_oklch_to_linear_rgb(floki_math.vec3(std.f64.clamp(q_l * (0.48 + 0.52 * ao), 0.03, 0.94), q_c, lch.z + warm_shift))
+                    let shadow_tint = floki_math.vec3(0.045, 0.055, 0.125).scale((1.0 - q_l) * 0.65)
+                    let paper = 0.94 + 0.09 * (vis_hash_f64(px.to_u64() / 2, py.to_u64() / 2) - 0.5)
+                    linear_out[idx] = floki_math.vec3(
+                        std.f64.clamp((cel_rgb.x + shadow_tint.x) * paper, 0.0, 1.0),
+                        std.f64.clamp((cel_rgb.y + shadow_tint.y) * paper, 0.0, 1.0),
+                        std.f64.clamp((cel_rgb.z + shadow_tint.z) * paper, 0.0, 1.0),
+                    )
+                },
+            }
+        }
+    }
+
+    // Style-specific screen-space post-processing stages.
+    let final_rgb = match style {
+        .RetroVhsHorror => {
+            // VHS horizontal tracking jitter + RGB lateral chromatic aberration + Bayer dither posterization + CRT scanlines & vignette.
+            let post = Vec.with_capacity<floki_math.Vec3>(n_px)
+            let wf = w.to_f64()
+            let hf = h.to_f64()
+            for py in 0u32..h {
+                let v = (py.to_f64() + 0.5) / hf
+                // Classic VHS horizontal jitter stronger in a subtle tracking band near y in [0.80, 0.90].
+                let track_band = std.f64.exp(-((v - 0.85) * (v - 0.85)) / 0.0012)
+                let line_hash = (vis_hash_f64(py.to_u64(), 0x5648_5331u64) - 0.5) * 2.0
+                let jitter_px = std.f64.sin(v * 34.0) * 0.65 + line_hash * (0.45 + 4.8 * track_band)
+                let scanline = if (py & 1u32) == 0 { 1.0 } else { 0.78 }
+
+                for px in 0u32..w {
+                    let u = (px.to_f64() + 0.5) / wf
+                    let cx = u * 2.0 - 1.0
+                    let cy = v * 2.0 - 1.0
+                    let radial2 = cx * cx + cy * cy
+                    let ca_px = 1.4 + 2.6 * radial2
+
+                    let base_x = px.to_f64() + jitter_px
+                    let sr = vis_sample_rgb_clamped(linear_out.view_of(), w, h, base_x + ca_px, py).x
+                    let sg = vis_sample_rgb_clamped(linear_out.view_of(), w, h, base_x, py).y
+                    let sb = vis_sample_rgb_clamped(linear_out.view_of(), w, h, base_x - ca_px, py).z
+
+                    // 4x4 Bayer ordered dither posterization (12 retro levels) + tape static grain.
+                    let dither = (vis_bayer4x4(px, py) - 0.5) / 12.0
+                    let grain = (vis_hash_f64(px.to_u64() + 17, py.to_u64() * 31 + 7) - 0.5) * (0.045 + 0.14 * track_band)
+                    let qr = std.f64.floor(std.f64.clamp(sr + dither + grain, 0.0, 1.0) * 12.0 + 0.5) / 12.0
+                    let qg = std.f64.floor(std.f64.clamp(sg + dither + grain, 0.0, 1.0) * 12.0 + 0.5) / 12.0
+                    let qb = std.f64.floor(std.f64.clamp(sb + dither + grain, 0.0, 1.0) * 12.0 + 0.5) / 12.0
+
+                    let vignette = std.f64.clamp(1.0 - 0.44 * radial2, 0.12, 1.0)
+                    let mult = scanline * vignette
+                    post.push(floki_math.vec3(qr * mult, qg * mult, qb * mult))
+                }
+            }
+            move post
+        },
+        .SootStorybookCel => {
+            // Depth, normal, and material-slot discontinuity hand-inked soot contour pass.
+            let inked = linear_out.clone()
+            let ink_col = floki_math.vec3(0.025, 0.022, 0.036)
+            for py in 1u32..(h - 1) {
+                let row = py.to_u64() * w_u64
+                for px in 1u32..(w - 1) {
+                    let idx = row + px.to_u64()
+                    let c_g: view VisReconstructedPixel = gbuf[idx]
+                    let r_idx = idx + 1
+                    let l_idx = idx - 1
+                    let u_idx = idx - w_u64
+                    let d_idx = idx + w_u64
+
+                    let z_c = surface.depth_rev_z[idx].to_f64()
+                    let z_r = surface.depth_rev_z[r_idx].to_f64()
+                    let z_l = surface.depth_rev_z[l_idx].to_f64()
+                    let z_u = surface.depth_rev_z[u_idx].to_f64()
+                    let z_d = surface.depth_rev_z[d_idx].to_f64()
+                    let dc = vis_linearize_rev_z(camera.near_m, z_c)
+                    let rel_depth_edge = (std.f64.abs(vis_linearize_rev_z(camera.near_m, z_r) - dc) +
+                        std.f64.abs(vis_linearize_rev_z(camera.near_m, z_l) - dc) +
+                        std.f64.abs(vis_linearize_rev_z(camera.near_m, z_u) - dc) +
+                        std.f64.abs(vis_linearize_rev_z(camera.near_m, z_d) - dc)) / std.f64.max(dc, 0.5)
+
+                    let norm_edge: f64 = 0.0
+                    let mat_edge = false
+                    if c_g.valid {
+                        for nb in [r_idx, l_idx, u_idx, d_idx] {
+                            let ng: view VisReconstructedPixel = gbuf[nb]
+                            if !ng.valid {
+                                norm_edge += 1.0
+                            } else {
+                                norm_edge += std.f64.max(0.0, 1.0 - c_g.normal.dot(ng.normal))
+                                if ng.material_slot != c_g.material_slot { mat_edge = true }
+                            }
+                        }
+                    }
+
+                    let edge_strength = std.f64.clamp(
+                        std.f64.smoothstep(0.14, 0.34, rel_depth_edge) +
+                        std.f64.smoothstep(0.45, 0.95, norm_edge) * 0.85 +
+                        (if mat_edge { 0.45 } else { 0.0 }),
+                        0.0,
+                        1.0,
+                    )
+                    if edge_strength > 0.05 {
+                        inked[idx] = inked[idx].lerp(ink_col, edge_strength * 0.92)
+                    }
+                }
+            }
+            move inked
+        },
+        _ => move linear_out,
+    }
+
+    let (rgba8, mean_luma) = vis_rgba8_from_linear(final_rgb.view_of())
+    VisRenderOutput {
+        style,
+        width: w,
+        height: h,
+        linear_rgb: move final_rgb,
+        rgba8: move rgba8,
+        tiles_shaded: active_tiles.len(),
+        mean_luma,
+    }
+}
+
+// --- Pure Blood Lossless RGBA8 PNG Encoder (zero extra dependencies, caps: []) ---
+
+priv fn vis_png_chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_str(name)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// Encode tightly packed RGBA8 pixels into standard non-interlaced PNG bytes.
+pub fn encode_visbuf_png(width: u32, height: u32, rgba8: [u8]) -> Vec<u8> fails { floki_core.FlokiError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || rgba8.len() != w * h * 4 {
+        fail .Invalid { field: "visbuf.png.shape" }
+    }
+    let stride = w * 4
+    let raw = std.bytes.Bytes.with_capacity((stride + 1) * h)
+    for y in 0u64..h {
+        raw.push_byte(0)
+        raw.push_bytes(rgba8[y * stride..(y + 1) * stride])
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+
+    let out = std.bytes.Bytes.with_capacity(64 + compressed.len())
+    out.push_u64_be(0x89504e470d0a1a0au64)
+    vis_png_chunk(mut out, "IHDR", ihdr.view_of())
+    vis_png_chunk(mut out, "IDAT", compressed.view_of())
+    let empty: Vec<u8> = []
+    vis_png_chunk(mut out, "IEND", empty.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Canonical Procedural Horror Bedroom Scene (built on floki_assets) ---
+
+priv fn vis_box_mesh(cx: f32, cy: f32, cz: f32, hx: f32, hy: f32, hz: f32) -> floki_assets.RawMesh {
+    let positions = Vec.with_capacity<floki_assets.Vec3f>(24)
+    let normals = Vec.with_capacity<floki_assets.Vec3f>(24)
+    let indices = Vec.with_capacity<u32>(36)
+    let faces: [(floki_assets.Vec3f, [floki_assets.Vec3f; 4]); 6] = [
+        // +Y top
+        (floki_assets.Vec3f.new(0.0, 1.0, 0.0), [
+            floki_assets.Vec3f.new(cx - hx, cy + hy, cz + hz),
+            floki_assets.Vec3f.new(cx + hx, cy + hy, cz + hz),
+            floki_assets.Vec3f.new(cx + hx, cy + hy, cz - hz),
+            floki_assets.Vec3f.new(cx - hx, cy + hy, cz - hz),
+        ]),
+        // -Y bottom
+        (floki_assets.Vec3f.new(0.0, -1.0, 0.0), [
+            floki_assets.Vec3f.new(cx - hx, cy - hy, cz - hz),
+            floki_assets.Vec3f.new(cx + hx, cy - hy, cz - hz),
+            floki_assets.Vec3f.new(cx + hx, cy - hy, cz + hz),
+            floki_assets.Vec3f.new(cx - hx, cy - hy, cz + hz),
+        ]),
+        // +Z front
+        (floki_assets.Vec3f.new(0.0, 0.0, 1.0), [
+            floki_assets.Vec3f.new(cx - hx, cy - hy, cz + hz),
+            floki_assets.Vec3f.new(cx + hx, cy - hy, cz + hz),
+            floki_assets.Vec3f.new(cx + hx, cy + hy, cz + hz),
+            floki_assets.Vec3f.new(cx - hx, cy + hy, cz + hz),
+        ]),
+        // -Z back
+        (floki_assets.Vec3f.new(0.0, 0.0, -1.0), [
+            floki_assets.Vec3f.new(cx + hx, cy - hy, cz - hz),
+            floki_assets.Vec3f.new(cx - hx, cy - hy, cz - hz),
+            floki_assets.Vec3f.new(cx - hx, cy + hy, cz - hz),
+            floki_assets.Vec3f.new(cx + hx, cy + hy, cz - hz),
+        ]),
+        // +X right
+        (floki_assets.Vec3f.new(1.0, 0.0, 0.0), [
+            floki_assets.Vec3f.new(cx + hx, cy - hy, cz + hz),
+            floki_assets.Vec3f.new(cx + hx, cy - hy, cz - hz),
+            floki_assets.Vec3f.new(cx + hx, cy + hy, cz - hz),
+            floki_assets.Vec3f.new(cx + hx, cy + hy, cz + hz),
+        ]),
+        // -X left
+        (floki_assets.Vec3f.new(-1.0, 0.0, 0.0), [
+            floki_assets.Vec3f.new(cx - hx, cy - hy, cz - hz),
+            floki_assets.Vec3f.new(cx - hx, cy - hy, cz + hz),
+            floki_assets.Vec3f.new(cx - hx, cy + hy, cz + hz),
+            floki_assets.Vec3f.new(cx - hx, cy + hy, cz - hz),
+        ]),
+    ]
+    for f in faces {
+        let base = positions.len().to_u32()
+        for corner in f.1 {
+            positions.push(corner)
+            normals.push(f.0)
+        }
+        indices.push(base)
+        indices.push(base + 1)
+        indices.push(base + 2)
+        indices.push(base)
+        indices.push(base + 2)
+        indices.push(base + 3)
+    }
+    floki_assets.RawMesh { positions: move positions, normals: move normals, indices: move indices }
+}
+
+priv fn vis_quad_mesh(
+    p0: floki_assets.Vec3f,
+    p1: floki_assets.Vec3f,
+    p2: floki_assets.Vec3f,
+    p3: floki_assets.Vec3f,
+    n: floki_assets.Vec3f,
+    seg_u: u32,
+    seg_v: u32,
+) -> floki_assets.RawMesh {
+    let positions = Vec.new<floki_assets.Vec3f>()
+    let normals = Vec.new<floki_assets.Vec3f>()
+    let indices = Vec.new<u32>()
+    let ax_u = p1.sub(p0)
+    let ax_v = p3.sub(p0)
+    let cols = seg_u + 1
+    for iv in 0u32..=seg_v {
+        let fv = iv.to_f32() / seg_v.to_f32()
+        for iu in 0u32..=seg_u {
+            let fu = iu.to_f32() / seg_u.to_f32()
+            positions.push(p0.add(ax_u.scale(fu)).add(ax_v.scale(fv)))
+            normals.push(n)
+        }
+    }
+    for iv in 0u32..seg_v {
+        for iu in 0u32..seg_u {
+            let a = iv * cols + iu
+            let b = a + 1
+            let c = (iv + 1) * cols + iu
+            let d = c + 1
+            indices.push(a)
+            indices.push(b)
+            indices.push(d)
+            indices.push(a)
+            indices.push(d)
+            indices.push(c)
+        }
+    }
+    floki_assets.RawMesh { positions: move positions, normals: move normals, indices: move indices }
+}
+
+/// Build the canonical procedural Horror Bedroom scene directly from
+/// `floki_assets.horror_bedroom_corridor_recipe`, adding grounded bedroom
+/// furniture (bed, mattress, pillow, nightstand, desk, window mullions, door
+/// frame, and warm emissive lantern core) for the unified 3-style Look-Dev proof.
+pub fn build_horror_bedroom_vis_scene(width: u32, height: u32) -> (VisScene, VisCamera) fails { floki_core.FlokiError } {
+    let recipe = floki_assets.horror_bedroom_corridor_recipe(0xF10C_62B0u64)
+    let scene = VisScene.new()
+
+    let m_floor = scene.add_material(VisMaterial {
+        name: "floor_wood", bin: .OpenPbr, base_color: floki_math.vec3(0.24, 0.16, 0.10),
+        roughness: 0.56, metallic: 0.0, pbr_graph: .Some(recipe.floor_mat.clone()), uv_scale: 0.35, seed: recipe.seed,
+    })?
+    let m_wall = scene.add_material(VisMaterial {
+        name: "wall_plaster", bin: .OpenPbr, base_color: floki_math.vec3(0.50, 0.47, 0.42),
+        roughness: 0.84, metallic: 0.0, pbr_graph: .Some(recipe.wall_mat.clone()), uv_scale: 0.30, seed: recipe.seed ^ 101,
+    })?
+    let m_ceiling = scene.add_material(VisMaterial {
+        name: "ceiling_tile", bin: .OpenPbr, base_color: floki_math.vec3(0.45, 0.44, 0.41),
+        roughness: 0.88, metallic: 0.0, pbr_graph: .Some(recipe.ceiling_mat.clone()), uv_scale: 0.32, seed: recipe.seed ^ 202,
+    })?
+    let m_trim = scene.add_material(VisMaterial {
+        name: "dark_wood_furniture", bin: .OpenPbr, base_color: floki_math.vec3(0.16, 0.11, 0.075),
+        roughness: 0.46, metallic: 0.0, pbr_graph: .Some(recipe.trim_mat.clone()), uv_scale: 0.65, seed: recipe.seed ^ 303,
+    })?
+    let m_rust = scene.add_material(VisMaterial {
+        name: "rusted_iron", bin: .OpenPbr, base_color: floki_math.vec3(0.36, 0.28, 0.22),
+        roughness: 0.42, metallic: 0.72, pbr_graph: .Some(recipe.props[0].material.clone()), uv_scale: 1.2, seed: recipe.seed ^ 404,
+    })?
+    let m_fabric_bed = scene.add_material(VisMaterial {
+        name: "worn_quilt", bin: .OpenPbr, base_color: floki_math.vec3(0.36, 0.15, 0.14),
+        roughness: 0.88, metallic: 0.0,
+        pbr_graph: .Some(floki_assets.PbrGraph {
+            nodes: [.WornFabric { weave_freq: 18.0, base_r: 0.42, base_g: 0.16, base_b: 0.15, wear_amount: 0.40, roughness: 0.88 }],
+            root: 0,
+        }),
+        uv_scale: 0.9, seed: recipe.seed ^ 505,
+    })?
+    let m_pillow = scene.add_material(VisMaterial {
+        name: "linen_pillow", bin: .OpenPbr, base_color: floki_math.vec3(0.72, 0.68, 0.60),
+        roughness: 0.90, metallic: 0.0, uv_scale: 1.0, seed: recipe.seed ^ 606,
+    })?
+    let m_lantern_glow = scene.add_material(VisMaterial {
+        name: "warm_lantern_bulb", bin: .OpenPbr, base_color: floki_math.vec3(1.0, 0.82, 0.50),
+        roughness: 0.20, metallic: 0.0, emission: floki_math.vec3(6.5, 4.1, 1.8), uv_scale: 1.0, seed: 7,
+    })?
+
+    let hw = recipe.width_m * 0.5
+    let hd = recipe.depth_m * 0.5
+    let rh = recipe.height_m
+
+    // Architectural room shell built with crisp per-surface materials & real window cutout on East wall (+X).
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-hw, 0.0, hd),
+        floki_assets.Vec3f.new(hw, 0.0, hd),
+        floki_assets.Vec3f.new(hw, 0.0, -hd),
+        floki_assets.Vec3f.new(-hw, 0.0, -hd),
+        floki_assets.Vec3f.new(0.0, 1.0, 0.0), 8, 12,
+    ), m_floor)?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-hw, rh, -hd),
+        floki_assets.Vec3f.new(hw, rh, -hd),
+        floki_assets.Vec3f.new(hw, rh, hd),
+        floki_assets.Vec3f.new(-hw, rh, hd),
+        floki_assets.Vec3f.new(0.0, -1.0, 0.0), 8, 12,
+    ), m_ceiling)?
+    // North back wall (-Z) with inset corridor doorway alcove on the right side (x in [0.5, 1.5], y in [0, 2.15]).
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-hw, 0.0, -hd),
+        floki_assets.Vec3f.new(0.55, 0.0, -hd),
+        floki_assets.Vec3f.new(0.55, rh, -hd),
+        floki_assets.Vec3f.new(-hw, rh, -hd),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0), 6, 6,
+    ), m_wall)?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(1.50, 0.0, -hd),
+        floki_assets.Vec3f.new(hw, 0.0, -hd),
+        floki_assets.Vec3f.new(hw, rh, -hd),
+        floki_assets.Vec3f.new(1.50, rh, -hd),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0), 4, 6,
+    ), m_wall)?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(0.55, 2.15, -hd),
+        floki_assets.Vec3f.new(1.50, 2.15, -hd),
+        floki_assets.Vec3f.new(1.50, rh, -hd),
+        floki_assets.Vec3f.new(0.55, rh, -hd),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0), 3, 2,
+    ), m_wall)?
+    // Slightly ajar wooden bedroom door inside the North doorway!
+    let _ = scene.add_raw_mesh(vis_box_mesh(0.55, 1.075, -hd + 0.04, 0.05, 1.075, 0.08), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(1.50, 1.075, -hd + 0.04, 0.05, 1.075, 0.08), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(1.025, 2.17, -hd + 0.04, 0.54, 0.05, 0.08), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(0.96, 1.06, -hd - 0.14, 0.42, 1.06, 0.03), m_trim)?
+    // Dark corridor backdrop behind the ajar doorway.
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(0.3, 0.0, -hd - 1.4),
+        floki_assets.Vec3f.new(1.8, 0.0, -hd - 1.4),
+        floki_assets.Vec3f.new(1.8, rh, -hd - 1.4),
+        floki_assets.Vec3f.new(0.3, rh, -hd - 1.4),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0), 2, 2,
+    ), m_wall)?
+
+    // West wall (-X, interior normal +X).
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(-hw, 0.0, hd),
+        floki_assets.Vec3f.new(-hw, 0.0, -hd),
+        floki_assets.Vec3f.new(-hw, rh, -hd),
+        floki_assets.Vec3f.new(-hw, rh, hd),
+        floki_assets.Vec3f.new(1.0, 0.0, 0.0), 10, 6,
+    ), m_wall)?
+
+    // East wall (+X, interior normal -X) with real moonlit window cutout z in [-1.6, -0.2], y in [0.95, 2.15].
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(hw, 0.0, -hd),
+        floki_assets.Vec3f.new(hw, 0.0, -1.6),
+        floki_assets.Vec3f.new(hw, rh, -1.6),
+        floki_assets.Vec3f.new(hw, rh, -hd),
+        floki_assets.Vec3f.new(-1.0, 0.0, 0.0), 4, 6,
+    ), m_wall)?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(hw, 0.0, -0.2),
+        floki_assets.Vec3f.new(hw, 0.0, hd),
+        floki_assets.Vec3f.new(hw, rh, hd),
+        floki_assets.Vec3f.new(hw, rh, -0.2),
+        floki_assets.Vec3f.new(-1.0, 0.0, 0.0), 6, 6,
+    ), m_wall)?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(hw, 0.0, -1.6),
+        floki_assets.Vec3f.new(hw, 0.0, -0.2),
+        floki_assets.Vec3f.new(hw, 0.95, -0.2),
+        floki_assets.Vec3f.new(hw, 0.95, -1.6),
+        floki_assets.Vec3f.new(-1.0, 0.0, 0.0), 4, 3,
+    ), m_wall)?
+    let _ = scene.add_raw_mesh(vis_quad_mesh(
+        floki_assets.Vec3f.new(hw, 2.15, -1.6),
+        floki_assets.Vec3f.new(hw, 2.15, -0.2),
+        floki_assets.Vec3f.new(hw, rh, -0.2),
+        floki_assets.Vec3f.new(hw, rh, -1.6),
+        floki_assets.Vec3f.new(-1.0, 0.0, 0.0), 4, 2,
+    ), m_wall)?
+    // Window sill, frame, and cross mullions (casts recognizable shadow cross!).
+    let _ = scene.add_raw_mesh(vis_box_mesh(hw - 0.05, 0.94, -0.90, 0.10, 0.04, 0.76), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(hw - 0.03, 2.16, -0.90, 0.08, 0.04, 0.76), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(hw - 0.03, 1.55, -0.90, 0.03, 0.60, 0.03), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(hw - 0.03, 1.55, -0.90, 0.03, 0.03, 0.70), m_trim)?
+
+    // Baseboards along North, West, and East walls.
+    let _ = scene.add_raw_mesh(vis_box_mesh(-0.92, 0.07, -hd + 0.02, 1.48, 0.07, 0.02), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(-hw + 0.02, 0.07, 0.0, 0.02, 0.07, hd), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(hw - 0.02, 0.07, 0.0, 0.02, 0.07, hd), m_trim)?
+
+    // Bed frame + crimson worn quilt mattress + headboard + pillow against West/North side.
+    let _ = scene.add_raw_mesh(vis_box_mesh(-0.45, 0.22, -2.35, 0.72, 0.14, 1.05), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(-0.45, 0.68, -3.38, 0.74, 0.42, 0.05), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(-0.45, 0.44, -2.32, 0.68, 0.13, 0.98), m_fabric_bed)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(-0.45, 0.62, -3.05, 0.44, 0.07, 0.22), m_pillow)?
+
+    // Wooden bedside nightstand directly beneath `bedside_lamp` SDF prop from horror_bedroom_corridor_recipe.
+    let _ = scene.add_raw_mesh(vis_box_mesh(-1.60, 0.30, -2.40, 0.30, 0.30, 0.28), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(-1.60, 0.62, -2.40, 0.34, 0.03, 0.32), m_trim)?
+
+    // Wooden table / desk on the East side beneath the moonlit window.
+    let _ = scene.add_raw_mesh(vis_box_mesh(1.70, 0.74, -0.90, 0.42, 0.035, 0.68), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(1.34, 0.36, -1.50, 0.035, 0.36, 0.035), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(2.04, 0.36, -1.50, 0.035, 0.36, 0.035), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(1.34, 0.36, -0.30, 0.035, 0.36, 0.035), m_trim)?
+    let _ = scene.add_raw_mesh(vis_box_mesh(2.04, 0.36, -0.30, 0.035, 0.36, 0.035), m_trim)?
+
+    // Bake both procedural SDF props (`bedside_lamp` and `hall_radiator`) directly from `horror_bedroom_corridor_recipe`!
+    for pi in 0u64..recipe.props.len() {
+        let prop: view floki_assets.RoomProp = recipe.props[pi]
+        let res = prop.bake_res.to_u32()
+        let prop_raw = floki_assets.bake_sdf_mesh(
+            prop.sdf,
+            floki_assets.Vec3f.new(-0.55, -0.55, -0.55),
+            floki_assets.Vec3f.new(0.55, 0.55, 0.55),
+            res, res, res,
+        ) catch { _ => fail .Invalid { field: "vis_scene.sdf_prop" } }
+        let (sy, cy) = std.f32.sin_cos(prop.yaw_rad)
+        let moved_pos = Vec.with_capacity<floki_assets.Vec3f>(prop_raw.positions.len())
+        let moved_nrm = Vec.with_capacity<floki_assets.Vec3f>(prop_raw.normals.len())
+        let p_pos = if pi == 1 { floki_assets.Vec3f.new(2.05, 0.38, -2.45) } else { prop.pos }
+        for vi in 0u64..prop_raw.positions.len() {
+            let lp = prop_raw.positions[vi]
+            moved_pos.push(floki_assets.Vec3f.new(
+                (lp.x * cy - lp.z * sy) * prop.scale + p_pos.x,
+                lp.y * prop.scale + p_pos.y,
+                (lp.x * sy + lp.z * cy) * prop.scale + p_pos.z,
+            ))
+            let ln = prop_raw.normals[vi]
+            moved_nrm.push(floki_assets.Vec3f.new(ln.x * cy - ln.z * sy, ln.y, ln.x * sy + ln.z * cy)
+                .normalized_or(floki_assets.Vec3f.new(0.0, 1.0, 0.0)))
+        }
+        let _ = scene.add_raw_mesh(floki_assets.RawMesh {
+            positions: move moved_pos,
+            normals: move moved_nrm,
+            indices: move prop_raw.indices,
+        }, m_rust)?
+    }
+
+    // Glowing warm lantern core inside the bedside lamp bowl!
+    let _ = scene.add_raw_mesh(vis_box_mesh(-1.60, 1.05, -2.40, 0.085, 0.085, 0.085), m_lantern_glow)?
+
+    // Scene lights shared by ALL three Look-Dev styles:
+    // 1) Cool blue moonlight streaming through the East window cutout.
+    let moon_dir = floki_math.vec3(-0.82, -0.45, -0.35).normalized()?
+    scene.lights.push(VisLight {
+        position: floki_math.vec3(5.0, 3.0, 0.2),
+        direction: moon_dir,
+        color: floki_math.vec3(0.42, 0.60, 1.0),
+        intensity: 2.8,
+        is_directional: true,
+        casts_shadow: true,
+    })
+    // 2) Warm amber bedside lantern illuminating the nightstand, bed, and walls (drives warm RC GI bounce!).
+    scene.lights.push(VisLight {
+        position: floki_math.vec3(-1.55, 1.15, -2.35),
+        direction: floki_math.vec3(0.0, -1.0, 0.0),
+        color: floki_math.vec3(1.0, 0.58, 0.22),
+        intensity: 6.8,
+        is_directional: false,
+        casts_shadow: true,
+    })
+    // 3) Subtle cool hallway rim light peeking through the ajar North door.
+    scene.lights.push(VisLight {
+        position: floki_math.vec3(1.15, 1.85, -3.95),
+        direction: floki_math.vec3(0.0, -0.3, 1.0),
+        color: floki_math.vec3(0.48, 0.66, 0.92),
+        intensity: 1.8,
+        is_directional: false,
+        casts_shadow: true,
+    })
+
+    // First-person horror viewpoint looking diagonally across bed, warm lantern, moonlit window, desk, and ajar door.
+    let camera = VisCamera.new(
+        floki_math.vec3(-1.35, 1.52, 2.15),
+        floki_math.vec3(0.28, 1.02, -2.10),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.02,
+        0.12,
+        width,
+        height,
+    )?
+
+    (scene, camera)
+}

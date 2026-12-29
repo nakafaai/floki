@@ -1,0 +1,737 @@
+/// 3D Radiance Cascades Global Illumination (Alexander Sannikov's interval-probe
+/// radiance field hierarchy) in 100% Pure Blood (`caps: []`).
+///
+/// Features:
+/// - Multi-cascade 3D spatial probe grid with geometric probe spacing scaling (`2^c`)
+///   and octahedral angular ray count scaling (`4^c`) over contiguous non-overlapping
+///   ray intervals `[t_near(c), t_far(c)]`.
+/// - Deterministic BVH-accelerated ray-interval tracing against triangle geometry,
+///   emissive volumes, and single-bounce direct diffuse lighting storing
+///   `(radiance: Vec3, transmittance_alpha: f64)` per probe ray.
+/// - Exact top-down far-to-near cascade merging
+///   (`Radiance_combined = Radiance_near + Radiance_far * Alpha_near`,
+///    `Alpha_combined = Alpha_near * Alpha_far`)
+///   with trilinear spatial + angular bilinear interpolation.
+/// - Zero stochastic noise (100% deterministic across runs) and exact white-furnace
+///   energy conservation.
+namespace floki_render
+
+/// Single ray-interval radiance and transmittance record stored per probe direction.
+@derive(Copy, Eq, std.Json)
+pub struct RcRayInterval {
+    pub radiance: floki_math.Vec3
+    pub transmittance_alpha: f64
+}
+
+/// Configuration for a multi-cascade 3D Radiance Cascades hierarchy.
+@derive(Eq, std.Json)
+pub struct CascadeConfig {
+    pub cascade_count: u32 = 3
+    pub origin: floki_math.Vec3 = floki_math.Vec3 { x: -3.0, y: 0.0, z: -4.0 }
+    pub extent: floki_math.Vec3 = floki_math.Vec3 { x: 6.0, y: 3.0, z: 8.0 }
+    pub base_grid_x: u32 = 6
+    pub base_grid_y: u32 = 4
+    pub base_grid_z: u32 = 6
+    pub base_angular_side: u32 = 4
+    pub base_interval_m: f64 = 0.65
+    pub interval_scale: f64 = 2.5
+    pub sky_radiance: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn CascadeConfig.validate(config: CascadeConfig) -> () fails { floki_core.FlokiError } {
+    if config.cascade_count == 0 || config.cascade_count > 6 {
+        fail .Invalid { field: "rc.cascade_count" }
+    }
+    if !config.origin.is_finite() || !config.extent.is_finite() || !config.sky_radiance.is_finite() {
+        fail .Invalid { field: "rc.nonfinite" }
+    }
+    if config.extent.x <= 1e-4 || config.extent.y <= 1e-4 || config.extent.z <= 1e-4 {
+        fail .Invalid { field: "rc.extent" }
+    }
+    if config.base_grid_x < 2 || config.base_grid_y < 2 || config.base_grid_z < 2 {
+        fail .Invalid { field: "rc.base_grid" }
+    }
+    if config.base_angular_side < 2 || config.base_angular_side > 16 {
+        fail .Invalid { field: "rc.base_angular_side" }
+    }
+    if !std.f64.is_finite(config.base_interval_m) || config.base_interval_m <= 1e-4 {
+        fail .Invalid { field: "rc.base_interval_m" }
+    }
+    if !std.f64.is_finite(config.interval_scale) || config.interval_scale < 1.25 {
+        fail .Invalid { field: "rc.interval_scale" }
+    }
+    if config.sky_radiance.x < 0.0 || config.sky_radiance.y < 0.0 || config.sky_radiance.z < 0.0 {
+        fail .Invalid { field: "rc.sky_radiance" }
+    }
+}
+
+/// Compute the exact non-overlapping `[t_near, t_far]` ray interval for cascade `level`.
+pub fn CascadeConfig.interval_bounds(config: CascadeConfig, level: u32) -> (f64, f64) {
+    let t_near: f64 = 0.0
+    let span = config.base_interval_m
+    for _ in 0u32..level {
+        t_near += span
+        span *= config.interval_scale
+    }
+    (t_near, t_near + span)
+}
+
+/// Triangle surface primitive participating in Radiance Cascades tracing.
+@derive(Eq)
+pub struct RcTriangle {
+    pub v0: floki_math.Vec3
+    pub v1: floki_math.Vec3
+    pub v2: floki_math.Vec3
+    pub normal: floki_math.Vec3
+    pub albedo: floki_math.Vec3
+    pub emission: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub double_sided: bool = true
+}
+
+/// Spherical emissive light volume (finite radius produces natural penumbra softening).
+@derive(Copy, Eq)
+pub struct RcEmissiveSphere {
+    pub center: floki_math.Vec3
+    pub radius: f64
+    pub radiance: floki_math.Vec3
+}
+
+/// Point light illuminating diffuse RC geometry hits for genuine colored indirect bounce.
+@derive(Copy, Eq)
+pub struct RcBounceLight {
+    pub position: floki_math.Vec3
+    pub color: floki_math.Vec3
+    pub intensity: f64
+}
+
+/// Scene input consumed by `RadianceCascades.build`.
+pub struct RcScene {
+    pub triangles: Vec<RcTriangle> = []
+    pub emissives: Vec<RcEmissiveSphere> = []
+    pub lights: Vec<RcBounceLight> = []
+}
+
+@derive(Copy)
+priv struct RcBvhNode {
+    priv bounds: floki_math.Aabb
+    priv skip: u64
+    priv tri_index: u64
+}
+
+priv const RC_INTERNAL: u64 = std.u64.MAX
+
+priv fn rc_min_v3(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z))
+}
+
+priv fn rc_max_v3(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z))
+}
+
+priv fn rc_mul_v3(a: floki_math.Vec3, b: floki_math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+priv fn rc_tri_aabb(t: RcTriangle) -> floki_math.Aabb {
+    let mn = rc_min_v3(t.v0, rc_min_v3(t.v1, t.v2))
+    let mx = rc_max_v3(t.v0, rc_max_v3(t.v1, t.v2))
+    let eps = floki_math.vec3(1e-5, 1e-5, 1e-5)
+    floki_math.Aabb { min: mn.sub(eps), max: mx.add(eps) }
+}
+
+priv fn rc_build_bvh_rec(mut tree: Vec<RcBvhNode>, move leaves: Vec<RcBvhNode>) {
+    if leaves.is_empty() { return }
+    let at = tree.len()
+    if leaves.len() == 1 {
+        tree.push(RcBvhNode { bounds: leaves[0].bounds, skip: at + 1, tri_index: leaves[0].tri_index })
+        return
+    }
+    let box_b = leaves[0].bounds
+    for lf in leaves {
+        box_b.min = rc_min_v3(box_b.min, lf.bounds.min)
+        box_b.max = rc_max_v3(box_b.max, lf.bounds.max)
+    }
+    let span = box_b.max.sub(box_b.min)
+    let axis: u32 = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 }
+    leaves.sort_by { a, b =>
+        let ca = if axis == 0 { a.bounds.min.x + a.bounds.max.x } else if axis == 1 { a.bounds.min.y + a.bounds.max.y } else { a.bounds.min.z + a.bounds.max.z }
+        let cb = if axis == 0 { b.bounds.min.x + b.bounds.max.x } else if axis == 1 { b.bounds.min.y + b.bounds.max.y } else { b.bounds.min.z + b.bounds.max.z }
+        if ca < cb { .Less } else if ca > cb { .Greater } else { a.tri_index.cmp(b.tri_index) }
+    }
+    tree.push(RcBvhNode { bounds: box_b, skip: at + 2 * leaves.len() - 1, tri_index: RC_INTERNAL })
+    let mid = leaves.len() / 2
+    let left = leaves.slice(0, mid)
+    let right = leaves.slice(mid, leaves.len())
+    rc_build_bvh_rec(mut tree, move left)
+    rc_build_bvh_rec(mut tree, move right)
+}
+
+priv fn rc_build_bvh(tris: [RcTriangle]) -> Vec<RcBvhNode> {
+    let leaves = Vec.with_capacity<RcBvhNode>(tris.len())
+    for i in 0u64..tris.len() {
+        leaves.push(RcBvhNode { bounds: rc_tri_aabb(tris[i]), skip: 0, tri_index: i })
+    }
+    let tree = Vec.with_capacity<RcBvhNode>(tris.len() * 2 + 1)
+    rc_build_bvh_rec(mut tree, move leaves)
+    tree
+}
+
+priv fn rc_inv_comp(d: f64) -> f64 {
+    if std.f64.abs(d) > 1e-14 { 1.0 / d } else if d < 0.0 { -1e14 } else { 1e14 }
+}
+
+priv fn rc_slab_hit(origin: floki_math.Vec3, inv_dir: floki_math.Vec3, b: floki_math.Aabb, t_min: f64, t_max: f64) -> bool {
+    let tx0 = (b.min.x - origin.x) * inv_dir.x
+    let tx1 = (b.max.x - origin.x) * inv_dir.x
+    let ty0 = (b.min.y - origin.y) * inv_dir.y
+    let ty1 = (b.max.y - origin.y) * inv_dir.y
+    let tz0 = (b.min.z - origin.z) * inv_dir.z
+    let tz1 = (b.max.z - origin.z) * inv_dir.z
+    let t_enter = std.f64.max(t_min, std.f64.max(std.f64.min(tx0, tx1), std.f64.max(std.f64.min(ty0, ty1), std.f64.min(tz0, tz1))))
+    let t_exit = std.f64.min(t_max, std.f64.min(std.f64.max(tx0, tx1), std.f64.min(std.f64.max(ty0, ty1), std.f64.max(tz0, tz1))))
+    t_exit >= t_enter
+}
+
+priv fn rc_ray_tri(origin: floki_math.Vec3, dir: floki_math.Vec3, t: RcTriangle, t_min: f64, t_max: f64) -> Option<f64> {
+    let e1 = t.v1.sub(t.v0)
+    let e2 = t.v2.sub(t.v0)
+    let h = dir.cross(e2)
+    let det = e1.dot(h)
+    if std.f64.abs(det) < 1e-12 { return .None }
+    if !t.double_sided && det < 0.0 { return .None }
+    let inv_det = 1.0 / det
+    let s = origin.sub(t.v0)
+    let u = inv_det * s.dot(h)
+    if u < -1e-9 || u > 1.0 + 1e-9 { return .None }
+    let q = s.cross(e1)
+    let v = inv_det * dir.dot(q)
+    if v < -1e-9 || u + v > 1.0 + 1e-9 { return .None }
+    let dist = inv_det * e2.dot(q)
+    if dist >= t_min && dist <= t_max { .Some(dist) } else { .None }
+}
+
+priv fn rc_ray_sphere(origin: floki_math.Vec3, dir: floki_math.Vec3, sph: RcEmissiveSphere, t_min: f64, t_max: f64) -> Option<f64> {
+    let oc = origin.sub(sph.center)
+    let b = oc.dot(dir)
+    let c = oc.dot(oc) - sph.radius * sph.radius
+    let disc = b * b - c
+    if disc < 0.0 { return .None }
+    let s = std.f64.sqrt(disc)
+    let t0 = -b - s
+    if t0 >= t_min && t0 <= t_max { return .Some(t0) }
+    let t1 = -b + s
+    if t1 >= t_min && t1 <= t_max { return .Some(t1) }
+    .None
+}
+
+priv fn rc_any_occluder(
+    tris: [RcTriangle],
+    bvh: [RcBvhNode],
+    origin: floki_math.Vec3,
+    dir: floki_math.Vec3,
+    t_min: f64,
+    t_max: f64,
+) -> bool {
+    let inv = floki_math.vec3(rc_inv_comp(dir.x), rc_inv_comp(dir.y), rc_inv_comp(dir.z))
+    let j: u64 = 0
+    while j < bvh.len() {
+        let node = bvh[j]
+        if !rc_slab_hit(origin, inv, node.bounds, t_min, t_max) {
+            j = node.skip
+            continue
+        }
+        j += 1
+        if node.tri_index != RC_INTERNAL {
+            if rc_ray_tri(origin, dir, tris[node.tri_index], t_min, t_max).is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Octahedral equal-area-style directional decode `(u, v) in [0, 1]^2 -> (unit_dir, solid_angle_weight)`.
+pub fn rc_octahedral_direction(u: f64, v: f64) -> (floki_math.Vec3, f64) {
+    let fx = u * 2.0 - 1.0
+    let fy = v * 2.0 - 1.0
+    let z = 1.0 - std.f64.abs(fx) - std.f64.abs(fy)
+    let px = fx
+    let py = fy
+    if z < 0.0 {
+        let sx = if fx >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if fy >= 0.0 { 1.0 } else { -1.0 }
+        px = (1.0 - std.f64.abs(fy)) * sx
+        py = (1.0 - std.f64.abs(fx)) * sy
+    }
+    let raw = floki_math.vec3(px, py, z)
+    let len = std.f64.max(raw.length(), 1e-12)
+    let unit_dir = raw.scale(1.0 / len)
+    // Exact Jacobian dOmega / (du dv) on the octahedral projection is proportional to 1 / |raw|^3.
+    let weight = 1.0 / (len * len * len)
+    (unit_dir, weight)
+}
+
+/// Octahedral encode `unit_dir -> (u, v) in [0, 1]^2`.
+pub fn rc_octahedral_encode(dir: floki_math.Vec3) -> floki_math.Vec2 {
+    let l1 = std.f64.abs(dir.x) + std.f64.abs(dir.y) + std.f64.abs(dir.z)
+    if l1 <= 1e-12 { return floki_math.Vec2 { x: 0.5, y: 0.5 } }
+    let ox = dir.x / l1
+    let oy = dir.y / l1
+    let oz = dir.z / l1
+    if oz < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let nx = (1.0 - std.f64.abs(oy)) * sx
+        let ny = (1.0 - std.f64.abs(ox)) * sy
+        ox = nx
+        oy = ny
+    }
+    floki_math.Vec2 { x: ox * 0.5 + 0.5, y: oy * 0.5 + 0.5 }
+}
+
+/// One resolved cascade level in a 3D Radiance Cascades hierarchy.
+pub struct CascadeLevel {
+    pub level: u32
+    pub grid_x: u32
+    pub grid_y: u32
+    pub grid_z: u32
+    pub angular_side: u32
+    pub t_near: f64
+    pub t_far: f64
+    pub raw_intervals: Vec<RcRayInterval>
+    pub merged_intervals: Vec<RcRayInterval>
+}
+
+pub fn CascadeLevel.ray_count_per_probe(lvl: CascadeLevel) -> u64 {
+    lvl.angular_side.to_u64() * lvl.angular_side.to_u64()
+}
+
+pub fn CascadeLevel.probe_count(lvl: CascadeLevel) -> u64 {
+    lvl.grid_x.to_u64() * lvl.grid_y.to_u64() * lvl.grid_z.to_u64()
+}
+
+priv fn rc_probe_world_pos(config: CascadeConfig, gx: u32, gy: u32, gz: u32, ix: u32, iy: u32, iz: u32) -> floki_math.Vec3 {
+    let ux = (ix.to_f64() + 0.5) / gx.to_f64()
+    let uy = (iy.to_f64() + 0.5) / gy.to_f64()
+    let uz = (iz.to_f64() + 0.5) / gz.to_f64()
+    floki_math.vec3(
+        config.origin.x + ux * config.extent.x,
+        config.origin.y + uy * config.extent.y,
+        config.origin.z + uz * config.extent.z,
+    )
+}
+
+priv fn rc_interval_index(lvl: CascadeLevel, ix: u32, iy: u32, iz: u32, iu: u32, iv: u32) -> u64 {
+    let gx = lvl.grid_x.to_u64()
+    let gy = lvl.grid_y.to_u64()
+    let side = lvl.angular_side.to_u64()
+    let probe_idx = (iz.to_u64() * gy + iy.to_u64()) * gx + ix.to_u64()
+    let dir_idx = iv.to_u64() * side + iu.to_u64()
+    probe_idx * (side * side) + dir_idx
+}
+
+priv fn rc_trace_interval(
+    scene: RcScene,
+    bvh: [RcBvhNode],
+    origin: floki_math.Vec3,
+    dir: floki_math.Vec3,
+    t_near: f64,
+    t_far: f64,
+    sky: floki_math.Vec3,
+    is_top: bool,
+) -> RcRayInterval {
+    let start_t = if t_near < 1e-4 { 1e-4 } else { t_near }
+    let best_t = t_far + 1.0
+    let hit_rad = floki_math.vec3(0.0, 0.0, 0.0)
+    let hit_any = false
+
+    // Test emissive light spheres first.
+    for sph in scene.emissives {
+        if rc_ray_sphere(origin, dir, sph, start_t, t_far) is .Some(t_hit) {
+            if t_hit < best_t {
+                best_t = t_hit
+                hit_rad = sph.radiance
+                hit_any = true
+            }
+        }
+    }
+
+    // Test BVH triangles strictly inside [start_t, min(t_far, best_t)].
+    let best_tri: Option<u64> = .None
+    let tri_limit = std.f64.min(t_far, best_t)
+    let inv = floki_math.vec3(rc_inv_comp(dir.x), rc_inv_comp(dir.y), rc_inv_comp(dir.z))
+    let j: u64 = 0
+    while j < bvh.len() {
+        let node = bvh[j]
+        if !rc_slab_hit(origin, inv, node.bounds, start_t, tri_limit) {
+            j = node.skip
+            continue
+        }
+        j += 1
+        if node.tri_index != RC_INTERNAL {
+            if rc_ray_tri(origin, dir, scene.triangles[node.tri_index], start_t, tri_limit) is .Some(t_hit) {
+                if t_hit < best_t {
+                    best_t = t_hit
+                    tri_limit = t_hit
+                    best_tri = .Some(node.tri_index)
+                    hit_any = true
+                }
+            }
+        }
+    }
+
+    if best_tri is .Some(ti) {
+        let tri: view RcTriangle = scene.triangles[ti]
+        let p_hit = origin.add(dir.scale(best_t))
+        let n = if tri.double_sided && tri.normal.dot(dir) > 0.0 { tri.normal.scale(-1.0) } else { tri.normal }
+        let out_rad = tri.emission
+        let p_bias = p_hit.add(n.scale(2e-3))
+
+        // Direct bounce from scene point lights (with shadow visibility check).
+        for lt in scene.lights {
+            let to_l = lt.position.sub(p_bias)
+            let d2 = to_l.dot(to_l)
+            if d2 < 1e-6 { continue }
+            let d = std.f64.sqrt(d2)
+            let l_dir = to_l.scale(1.0 / d)
+            let ndotl = n.dot(l_dir)
+            if ndotl <= 0.0 { continue }
+            if !rc_any_occluder(scene.triangles.view_of(), bvh, p_bias, l_dir, 1e-3, d - 2e-3) {
+                let atten = lt.intensity / std.f64.max(d2, 0.08)
+                let diff = rc_mul_v3(tri.albedo, lt.color).scale(atten * ndotl / std.f64.PI)
+                out_rad = out_rad.add(diff)
+            }
+        }
+        // Direct bounce from emissive spheres so colored walls bounce sphere emitters too.
+        for sph in scene.emissives {
+            let to_s = sph.center.sub(p_bias)
+            let d2 = to_s.dot(to_s)
+            if d2 <= sph.radius * sph.radius { continue }
+            let d = std.f64.sqrt(d2)
+            let s_dir = to_s.scale(1.0 / d)
+            let ndotl = n.dot(s_dir)
+            if ndotl <= 0.0 { continue }
+            let vis_end = std.f64.max(1e-3, d - sph.radius - 2e-3)
+            if !rc_any_occluder(scene.triangles.view_of(), bvh, p_bias, s_dir, 1e-3, vis_end) {
+                let solid_angle = std.f64.min(2.0 * std.f64.PI, std.f64.PI * sph.radius * sph.radius / d2)
+                let diff = rc_mul_v3(tri.albedo, sph.radiance).scale(solid_angle * ndotl / std.f64.PI)
+                out_rad = out_rad.add(diff)
+            }
+        }
+        return RcRayInterval { radiance: out_rad, transmittance_alpha: 0.0 }
+    }
+
+    if hit_any {
+        return RcRayInterval { radiance: hit_rad, transmittance_alpha: 0.0 }
+    }
+
+    if is_top {
+        RcRayInterval { radiance: sky, transmittance_alpha: 1.0 }
+    } else {
+        RcRayInterval { radiance: floki_math.vec3(0.0, 0.0, 0.0), transmittance_alpha: 1.0 }
+    }
+}
+
+/// Bilinearly sample a far cascade probe's angular octahedral table around `(u, v)`.
+priv fn rc_sample_probe_angular_bilinear(
+    lvl: CascadeLevel,
+    ix: u32,
+    iy: u32,
+    iz: u32,
+    u: f64,
+    v: f64,
+) -> RcRayInterval {
+    let side = lvl.angular_side
+    let fu = std.f64.clamp(u, 0.0, 1.0) * side.to_f64() - 0.5
+    let fv = std.f64.clamp(v, 0.0, 1.0) * side.to_f64() - 0.5
+    let u0_i = std.f64.floor(fu).to_i64()
+    let v0_i = std.f64.floor(fv).to_i64()
+    let tx = std.f64.clamp(fu - u0_i.to_f64(), 0.0, 1.0)
+    let ty = std.f64.clamp(fv - v0_i.to_f64(), 0.0, 1.0)
+    let max_i = (side - 1).to_i64()
+    let u0 = std.num.clamp(u0_i, 0i64, max_i).to_u32()
+    let u1 = std.num.clamp(u0_i + 1, 0i64, max_i).to_u32()
+    let v0 = std.num.clamp(v0_i, 0i64, max_i).to_u32()
+    let v1 = std.num.clamp(v0_i + 1, 0i64, max_i).to_u32()
+
+    let s00 = lvl.merged_intervals[rc_interval_index(lvl, ix, iy, iz, u0, v0)]
+    let s10 = lvl.merged_intervals[rc_interval_index(lvl, ix, iy, iz, u1, v0)]
+    let s01 = lvl.merged_intervals[rc_interval_index(lvl, ix, iy, iz, u0, v1)]
+    let s11 = lvl.merged_intervals[rc_interval_index(lvl, ix, iy, iz, u1, v1)]
+
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+
+    let rad = s00.radiance.scale(w00)
+        .add(s10.radiance.scale(w10))
+        .add(s01.radiance.scale(w01))
+        .add(s11.radiance.scale(w11))
+    let alpha = s00.transmittance_alpha * w00 + s10.transmittance_alpha * w10 +
+        s01.transmittance_alpha * w01 + s11.transmittance_alpha * w11
+    RcRayInterval { radiance: rad, transmittance_alpha: alpha }
+}
+
+/// Complete built 3D Radiance Cascades GI field ready for O(1) surface irradiance queries.
+pub struct RadianceCascades {
+    pub config: CascadeConfig
+    pub cascades: Vec<CascadeLevel>
+    priv base_dirs: Vec<floki_math.Vec3>
+    priv base_weights: Vec<f64>
+}
+
+/// Build and merge all 3D Radiance Cascades deterministically from `scene`.
+pub fn RadianceCascades.build(config: CascadeConfig, scene: RcScene) -> RadianceCascades fails { floki_core.FlokiError } {
+    config.validate()?
+    let bvh = rc_build_bvh(scene.triangles.view_of())
+    let count = config.cascade_count
+    let cascades = Vec.with_capacity<CascadeLevel>(count.to_u64())
+
+    // Step 1: Trace non-overlapping ray intervals for every cascade level.
+    for c in 0u32..count {
+        let gx = std.num.max(2u32, config.base_grid_x >> c)
+        let gy = std.num.max(2u32, config.base_grid_y >> c)
+        let gz = std.num.max(2u32, config.base_grid_z >> c)
+        let side = config.base_angular_side << c
+        let (t_near, t_far) = config.interval_bounds(c)
+        let is_top = c + 1 == count
+        let total_entries = gx.to_u64() * gy.to_u64() * gz.to_u64() * side.to_u64() * side.to_u64()
+        let raw = Vec.with_capacity<RcRayInterval>(total_entries)
+
+        // Precompute octahedral directions for this cascade's angular resolution.
+        let dirs = Vec.with_capacity<floki_math.Vec3>(side.to_u64() * side.to_u64())
+        for iv in 0u32..side {
+            let v = (iv.to_f64() + 0.5) / side.to_f64()
+            for iu in 0u32..side {
+                let u = (iu.to_f64() + 0.5) / side.to_f64()
+                let (d, _) = rc_octahedral_direction(u, v)
+                dirs.push(d)
+            }
+        }
+
+        for iz in 0u32..gz {
+            for iy in 0u32..gy {
+                for ix in 0u32..gx {
+                    let pos = rc_probe_world_pos(config, gx, gy, gz, ix, iy, iz)
+                    for d in dirs {
+                        raw.push(rc_trace_interval(scene, bvh.view_of(), pos, d, t_near, t_far, config.sky_radiance, is_top))
+                    }
+                }
+            }
+        }
+        let merged = raw.clone()
+        cascades.push(CascadeLevel {
+            level: c,
+            grid_x: gx,
+            grid_y: gy,
+            grid_z: gz,
+            angular_side: side,
+            t_near,
+            t_far,
+            raw_intervals: move raw,
+            merged_intervals: move merged,
+        })
+    }
+
+    // Step 2: Top-down far-to-near cascade merging with trilinear spatial +
+    // angular bilinear interpolation:
+    //   Radiance_combined = Radiance_near + Radiance_far * Alpha_near
+    //   Alpha_combined    = Alpha_near * Alpha_far
+    if count >= 2 {
+        let c_idx = (count - 1).to_u64()
+        while c_idx > 0 {
+            c_idx -= 1
+            let near_gx = cascades[c_idx].grid_x
+            let near_gy = cascades[c_idx].grid_y
+            let near_gz = cascades[c_idx].grid_z
+            let near_side = cascades[c_idx].angular_side
+            let far_gx = cascades[c_idx + 1].grid_x
+            let far_gy = cascades[c_idx + 1].grid_y
+            let far_gz = cascades[c_idx + 1].grid_z
+            let total = cascades[c_idx].raw_intervals.len()
+            let next_merged = Vec.with_capacity<RcRayInterval>(total)
+
+            for iz in 0u32..near_gz {
+                for iy in 0u32..near_gy {
+                    for ix in 0u32..near_gx {
+                        let pos = rc_probe_world_pos(config, near_gx, near_gy, near_gz, ix, iy, iz)
+                        // Continuous probe coordinates inside cascade c + 1.
+                        let fx = ((pos.x - config.origin.x) / config.extent.x) * far_gx.to_f64() - 0.5
+                        let fy = ((pos.y - config.origin.y) / config.extent.y) * far_gy.to_f64() - 0.5
+                        let fz = ((pos.z - config.origin.z) / config.extent.z) * far_gz.to_f64() - 0.5
+                        let x0_i = std.f64.floor(fx).to_i64()
+                        let y0_i = std.f64.floor(fy).to_i64()
+                        let z0_i = std.f64.floor(fz).to_i64()
+                        let tx = std.f64.clamp(fx - x0_i.to_f64(), 0.0, 1.0)
+                        let ty = std.f64.clamp(fy - y0_i.to_f64(), 0.0, 1.0)
+                        let tz = std.f64.clamp(fz - z0_i.to_f64(), 0.0, 1.0)
+                        let x0 = std.num.clamp(x0_i, 0i64, (far_gx - 1).to_i64()).to_u32()
+                        let x1 = std.num.clamp(x0_i + 1, 0i64, (far_gx - 1).to_i64()).to_u32()
+                        let y0 = std.num.clamp(y0_i, 0i64, (far_gy - 1).to_i64()).to_u32()
+                        let y1 = std.num.clamp(y0_i + 1, 0i64, (far_gy - 1).to_i64()).to_u32()
+                        let z0 = std.num.clamp(z0_i, 0i64, (far_gz - 1).to_i64()).to_u32()
+                        let z1 = std.num.clamp(z0_i + 1, 0i64, (far_gz - 1).to_i64()).to_u32()
+
+                        let corners: [(u32, u32, u32, f64); 8] = [
+                            (x0, y0, z0, (1.0 - tx) * (1.0 - ty) * (1.0 - tz)),
+                            (x1, y0, z0, tx * (1.0 - ty) * (1.0 - tz)),
+                            (x0, y1, z0, (1.0 - tx) * ty * (1.0 - tz)),
+                            (x1, y1, z0, tx * ty * (1.0 - tz)),
+                            (x0, y0, z1, (1.0 - tx) * (1.0 - ty) * tz),
+                            (x1, y0, z1, tx * (1.0 - ty) * tz),
+                            (x0, y1, z1, (1.0 - tx) * ty * tz),
+                            (x1, y1, z1, tx * ty * tz),
+                        ]
+
+                        for iv in 0u32..near_side {
+                            for iu in 0u32..near_side {
+                                let near_iv = cascades[c_idx].raw_intervals[rc_interval_index(cascades[c_idx], ix, iy, iz, iu, iv)]
+                                if near_iv.transmittance_alpha <= 1e-12 {
+                                    // Hard near occlusion: Alpha_near == 0 blocks all far radiance cleanly.
+                                    next_merged.push(RcRayInterval {
+                                        radiance: near_iv.radiance,
+                                        transmittance_alpha: 0.0,
+                                    })
+                                    continue
+                                }
+
+                                // Average the 2x2 child angular cone in cascade c + 1 using bilinear lookup
+                                // at the 4 sub-quadrant centers across all 8 trilinear spatial probes.
+                                let sub_u0 = (iu.to_f64() + 0.25) / near_side.to_f64()
+                                let sub_u1 = (iu.to_f64() + 0.75) / near_side.to_f64()
+                                let sub_v0 = (iv.to_f64() + 0.25) / near_side.to_f64()
+                                let sub_v1 = (iv.to_f64() + 0.75) / near_side.to_f64()
+                                let sub_uvs: [(f64, f64); 4] = [
+                                    (sub_u0, sub_v0), (sub_u1, sub_v0),
+                                    (sub_u0, sub_v1), (sub_u1, sub_v1),
+                                ]
+
+                                let far_rad = floki_math.vec3(0.0, 0.0, 0.0)
+                                let far_alpha: f64 = 0.0
+                                for corner in corners {
+                                    let w = corner.3
+                                    if w <= 0.0 { continue }
+                                    let c_rad = floki_math.vec3(0.0, 0.0, 0.0)
+                                    let c_alpha: f64 = 0.0
+                                    for suv in sub_uvs {
+                                        let sample = rc_sample_probe_angular_bilinear(
+                                            cascades[c_idx + 1], corner.0, corner.1, corner.2, suv.0, suv.1,
+                                        )
+                                        c_rad = c_rad.add(sample.radiance.scale(0.25))
+                                        c_alpha += sample.transmittance_alpha * 0.25
+                                    }
+                                    far_rad = far_rad.add(c_rad.scale(w))
+                                    far_alpha += c_alpha * w
+                                }
+
+                                next_merged.push(RcRayInterval {
+                                    radiance: near_iv.radiance.add(far_rad.scale(near_iv.transmittance_alpha)),
+                                    transmittance_alpha: near_iv.transmittance_alpha * far_alpha,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            cascades[c_idx].merged_intervals = move next_merged
+        }
+    }
+
+    // Cache cascade 0 octahedral unit directions and exact solid-angle Jacobian weights.
+    let s0 = config.base_angular_side
+    let base_dirs = Vec.with_capacity<floki_math.Vec3>(s0.to_u64() * s0.to_u64())
+    let base_weights = Vec.with_capacity<f64>(s0.to_u64() * s0.to_u64())
+    for iv in 0u32..s0 {
+        let v = (iv.to_f64() + 0.5) / s0.to_f64()
+        for iu in 0u32..s0 {
+            let u = (iu.to_f64() + 0.5) / s0.to_f64()
+            let (d, w) = rc_octahedral_direction(u, v)
+            base_dirs.push(d)
+            base_weights.push(w)
+        }
+    }
+
+    RadianceCascades {
+        config: config.clone(),
+        cascades: move cascades,
+        base_dirs: move base_dirs,
+        base_weights: move base_weights,
+    }
+}
+
+/// Query cosine-weighted diffuse hemisphere irradiance `E(world_pos, normal)`
+/// via trilinear spatial interpolation across Cascade 0 probes.
+/// A uniform unit radiance field `L = (1, 1, 1)` returns exact irradiance `PI * (1, 1, 1)`.
+pub fn RadianceCascades.sample_irradiance(
+    rc: RadianceCascades,
+    world_pos: floki_math.Vec3,
+    normal: floki_math.Vec3,
+) -> floki_math.Vec3 {
+    let n_len = normal.length()
+    if !std.f64.is_finite(n_len) || n_len < 1e-12 {
+        return floki_math.vec3(0.0, 0.0, 0.0)
+    }
+    let n = normal.scale(1.0 / n_len)
+    let c0: view CascadeLevel = rc.cascades[0]
+    let gx = c0.grid_x
+    let gy = c0.grid_y
+    let gz = c0.grid_z
+    let side = c0.angular_side.to_u64()
+    let rays = side * side
+
+    let fx = ((world_pos.x - rc.config.origin.x) / rc.config.extent.x) * gx.to_f64() - 0.5
+    let fy = ((world_pos.y - rc.config.origin.y) / rc.config.extent.y) * gy.to_f64() - 0.5
+    let fz = ((world_pos.z - rc.config.origin.z) / rc.config.extent.z) * gz.to_f64() - 0.5
+    let x0_i = std.f64.floor(fx).to_i64()
+    let y0_i = std.f64.floor(fy).to_i64()
+    let z0_i = std.f64.floor(fz).to_i64()
+    let tx = std.f64.clamp(fx - x0_i.to_f64(), 0.0, 1.0)
+    let ty = std.f64.clamp(fy - y0_i.to_f64(), 0.0, 1.0)
+    let tz = std.f64.clamp(fz - z0_i.to_f64(), 0.0, 1.0)
+
+    let x0 = std.num.clamp(x0_i, 0i64, (gx - 1).to_i64()).to_u32()
+    let x1 = std.num.clamp(x0_i + 1, 0i64, (gx - 1).to_i64()).to_u32()
+    let y0 = std.num.clamp(y0_i, 0i64, (gy - 1).to_i64()).to_u32()
+    let y1 = std.num.clamp(y0_i + 1, 0i64, (gy - 1).to_i64()).to_u32()
+    let z0 = std.num.clamp(z0_i, 0i64, (gz - 1).to_i64()).to_u32()
+    let z1 = std.num.clamp(z0_i + 1, 0i64, (gz - 1).to_i64()).to_u32()
+
+    let corners: [(u32, u32, u32, f64); 8] = [
+        (x0, y0, z0, (1.0 - tx) * (1.0 - ty) * (1.0 - tz)),
+        (x1, y0, z0, tx * (1.0 - ty) * (1.0 - tz)),
+        (x0, y1, z0, (1.0 - tx) * ty * (1.0 - tz)),
+        (x1, y1, z0, tx * ty * (1.0 - tz)),
+        (x0, y0, z1, (1.0 - tx) * (1.0 - ty) * tz),
+        (x1, y0, z1, tx * (1.0 - ty) * tz),
+        (x0, y1, z1, (1.0 - tx) * ty * tz),
+        (x1, y1, z1, tx * ty * tz),
+    ]
+
+    let gx_u = gx.to_u64()
+    let gy_u = gy.to_u64()
+    let rad_sum = floki_math.vec3(0.0, 0.0, 0.0)
+    let weight_sum: f64 = 0.0
+
+    for ri in 0u64..rays {
+        let cos_theta = rc.base_dirs[ri].dot(n)
+        if cos_theta <= 0.0 { continue }
+        let dw = cos_theta * rc.base_weights[ri]
+        weight_sum += dw
+
+        let dir_rad = floki_math.vec3(0.0, 0.0, 0.0)
+        for corner in corners {
+            let sw = corner.3
+            if sw <= 0.0 { continue }
+            let probe_idx = (corner.2.to_u64() * gy_u + corner.1.to_u64()) * gx_u + corner.0.to_u64()
+            let iv = c0.merged_intervals[probe_idx * rays + ri]
+            dir_rad = dir_rad.add(iv.radiance.scale(sw))
+        }
+        rad_sum = rad_sum.add(dir_rad.scale(dw))
+    }
+
+    if weight_sum <= 1e-12 {
+        return floki_math.vec3(0.0, 0.0, 0.0)
+    }
+    rad_sum.scale(std.f64.PI / weight_sum)
+}
