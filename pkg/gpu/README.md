@@ -76,6 +76,10 @@ The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 devic
 
 ## Inspect hardware support on Apple silicon
 
+Prepare a Metal draw with [`apple_probe.RenderFrame.prepare`](apple_render_geometry.blood). Pass the v1 frame packet, instance slice, optional scene, surface slice and light slice in that order. With `.None`, leave both sidecar slices empty. With `.Some(scene)`, supply one surface per instance and up to eight lights. An empty light slice uses the scene lamp. The [camera](apple_render_camera.blood) and traversal builder run before device access. They preserve the submission order of objects and build a separate tree of bounds with forward escape indices.
+
+Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood --engine native` to check byte offsets, camera inversion, bounds and traversal on the CPU.
+
 Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a separate H.264 sample encode. The [CLI](../cli/README.md#inspect-an-apple-device) can then check the ray calibration on that same registry ID. CPU callback tests and offline shader inspection open no device.
 
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
