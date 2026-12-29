@@ -6,6 +6,8 @@ namespace floki_mobile_web
 
 pub const CONSOLE_MIN_SAVE_QUOTA_BYTES: u64 = 65536
 pub const CONSOLE_MAX_HAPTIC_DURATION_MS: u32 = 10000
+pub const CONSOLE_CERT_SLOT_PREFIX: str = "__floki_cert_scratch_"
+pub const CONSOLE_CERT_DEFAULT_SLOT: str = "__floki_cert_scratch_0.sav"
 
 @derive(Copy, Eq, std.Json)
 pub enum ConsolePlatform {
@@ -126,14 +128,25 @@ pub fn valid_console_save_slot(slot: str) -> bool {
     true
 }
 
+/// Certification tests MUST write ONLY into explicitly isolated disposable
+/// scratch slots (`__floki_cert_scratch_*.sav`) and NEVER into user save slots.
+pub fn valid_console_cert_slot(slot: str) -> bool {
+    valid_console_save_slot(slot) &&
+        slot.starts_with(CONSOLE_CERT_SLOT_PREFIX) &&
+        slot.ends_with(".sav") &&
+        slot.len() > CONSOLE_CERT_SLOT_PREFIX.len() + 4
+}
+
 /// Layer 5 Console HAL service contract implemented by private NDA platform
 /// adapters (`XboxGdk`, `PlayStation5`, `Switch2`) without modifying Layers 0-4.
 pub service ConsoleHost {
     fn platform() -> ConsolePlatform
     fn swapchain_desc() -> ConsoleSwapchainDesc
     fn active_user() -> ConsoleUserProfile fails { floki_core.FlokiError }
+    fn save_exists(slot: str) -> bool
     fn save_write(slot: str, payload: [u8]) -> u64 fails { floki_core.FlokiError }
     fn save_read(slot: str) -> Vec<u8> fails { floki_core.FlokiError }
+    fn save_delete(slot: str) -> () fails { floki_core.FlokiError }
     fn poll_gamepad(slot: u32) -> ConsoleGamepadInput
     fn send_haptics(cmd: ConsoleHapticCommand) -> () fails { floki_core.FlokiError }
     fn power_state() -> ConsolePowerState
@@ -144,33 +157,41 @@ pub service ConsoleHost {
 @derive(Eq, std.Json)
 pub struct ConsoleCertReport {
     pub platform: ConsolePlatform
+    pub scratch_slot: str
+    pub scratch_slot_cleaned: bool
     pub passed: bool
     pub checks_passed: u64
     pub checks_total: u64
     pub failures: Vec<str>
-    pub zero_layer0_to_4_changes: bool
+    /// Honest provenance note: Layer 0-4 isolation is enforced statically by
+    /// `floki check-dag` and `floki audit-source`, never claimed unchecked at runtime.
+    pub layer0_to_4_isolation_policy: str
 }
 
 /// Static integration checklist included when staging console exports.
 pub fn console_certification_checklist(platform: ConsolePlatform) -> Vec<str> {
     let label = platform.label()
     [
-        "[$label] Bind Layer 5 private NDA plugin implementing floki_mobile_web.ConsoleHost with 0% changes to Layers 0-4.",
+        "[$label] Bind Layer 5 private NDA plugin implementing floki_mobile_web.ConsoleHost; verify Layer 0-4 isolation via floki check-dag and floki audit-source.",
         "[$label] Verify ConsoleSwapchainDesc (2-3 buffers, 30/60/120 Hz pacing, HDR10/VRR contract).",
         "[$label] Verify signed-in ConsoleUserProfile handle and bounded per-user save quota (>= 64 KiB).",
-        "[$label] Verify atomic save write/readback SHA-256 parity and clean rejection of path traversal or quota overflow.",
+        "[$label] Verify atomic save write/readback SHA-256 parity in an isolated scratch slot (__floki_cert_scratch_*.sav) with cleanup and rejection of path traversal or quota overflow.",
         "[$label] Verify gamepad disconnect handling and bounded haptics motor duration (<= 10,000 ms).",
         "[$label] Verify Constrained -> Suspended -> Resuming -> Active lifecycle without losing user context or save integrity.",
     ]
 }
 
-/// Execute the full NDA-clean Console HAL certification suite against any
-/// `ConsoleHost` implementation (live NDA plugin or deterministic test host).
-pub fn run_console_certification_suite() -> ConsoleCertReport needs { ConsoleHost } {
+/// Execute the NDA-clean Console HAL certification suite against any
+/// `ConsoleHost` implementation using an isolated disposable scratch slot.
+/// Aborts BEFORE any save write if user/quota validation fails or if the
+/// scratch slot is already occupied, and cleans up the scratch slot on exit.
+pub fn run_console_certification_suite_in_slot(scratch_slot: str) -> ConsoleCertReport needs { ConsoleHost } {
     let platform = ConsoleHost.platform()
     let failures: Vec<str> = []
     let passed: u64 = 0
     let total: u64 = 6
+    let wrote_scratch = false
+    let scratch_cleaned = true
 
     // 1. Swapchain contract.
     if (try ConsoleHost.swapchain_desc().validate()).is_ok() {
@@ -179,10 +200,18 @@ pub fn run_console_certification_suite() -> ConsoleCertReport needs { ConsoleHos
         failures.push("cert.swapchain_invalid")
     }
 
-    // 2. Signed-in active user & save quota.
+    // 2. Signed-in active user & save quota (MUST succeed before any save writes).
     let user_opt = try ConsoleHost.active_user()
+    let user_quota: u64 = 0
     let user_ok = match user_opt {
-        .Ok(profile) => (try profile.validate()).is_ok(),
+        .Ok(profile) => {
+            if (try profile.validate()).is_ok() {
+                user_quota = profile.save_quota_bytes
+                true
+            } else {
+                false
+            }
+        },
         .Err(_) => false,
     }
     if user_ok {
@@ -191,19 +220,29 @@ pub fn run_console_certification_suite() -> ConsoleCertReport needs { ConsoleHos
         failures.push("cert.user_profile_invalid")
     }
 
-    // 3. Save write/readback round-trip + invalid slot rejection.
+    // 3. Isolated disposable scratch-slot write/readback + invalid slot rejection.
     let probe_bytes = std.bytes.of_str("floki-console-cert-save-v1")
-    let write_res = try ConsoleHost.save_write("cert_slot_0.sav", probe_bytes.view_of())
-    let read_res = try ConsoleHost.save_read("cert_slot_0.sav")
-    let bad_slot = try ConsoleHost.save_write("../escape.sav", probe_bytes.view_of())
-    let save_ok = match (write_res, read_res) {
-        (.Ok(written), .Ok(back)) => written == probe_bytes.len() && back == probe_bytes && bad_slot.is_err(),
-        _ => false,
-    }
-    if save_ok {
-        passed += 1
+    let slot_safe = valid_console_cert_slot(scratch_slot)
+    if !slot_safe {
+        failures.push("cert.scratch_slot_invalid")
+    } else if !user_ok || probe_bytes.len() > user_quota {
+        failures.push("cert.save_aborted_invalid_user_or_quota")
+    } else if ConsoleHost.save_exists(scratch_slot) {
+        failures.push("cert.scratch_slot_occupied")
     } else {
-        failures.push("cert.save_roundtrip_failed")
+        let write_res = try ConsoleHost.save_write(scratch_slot, probe_bytes.view_of())
+        if write_res.is_ok() { wrote_scratch = true }
+        let read_res = try ConsoleHost.save_read(scratch_slot)
+        let bad_slot = try ConsoleHost.save_write("../escape.sav", probe_bytes.view_of())
+        let save_ok = match (write_res, read_res) {
+            (.Ok(written), .Ok(back)) => written == probe_bytes.len() && back == probe_bytes && bad_slot.is_err(),
+            _ => false,
+        }
+        if save_ok {
+            passed += 1
+        } else {
+            failures.push("cert.save_roundtrip_failed")
+        }
     }
 
     // 4. Gamepad poll & bounded haptics command.
@@ -234,23 +273,41 @@ pub fn run_console_certification_suite() -> ConsoleCertReport needs { ConsoleHos
         failures.push("cert.suspend_resume_failed")
     }
 
-    // 6. Save integrity preserved after suspend/resume cycle.
-    let post_resume_ok = match (try ConsoleHost.save_read("cert_slot_0.sav")) {
-        .Ok(back) => back == probe_bytes,
-        .Err(_) => false,
-    }
-    if post_resume_ok {
-        passed += 1
+    // 6. Save integrity preserved after suspend/resume cycle, followed by scratch cleanup.
+    if wrote_scratch {
+        let post_resume_ok = match (try ConsoleHost.save_read(scratch_slot)) {
+            .Ok(back) => back == probe_bytes,
+            .Err(_) => false,
+        }
+        if post_resume_ok {
+            passed += 1
+        } else {
+            failures.push("cert.post_resume_save_corrupted")
+        }
+        let cleaned = (try ConsoleHost.save_delete(scratch_slot)).is_ok() &&
+            !ConsoleHost.save_exists(scratch_slot)
+        scratch_cleaned = cleaned
+        if !cleaned {
+            failures.push("cert.scratch_cleanup_failed")
+        }
     } else {
-        failures.push("cert.post_resume_save_corrupted")
+        failures.push("cert.post_resume_save_skipped")
     }
 
     ConsoleCertReport {
         platform,
-        passed: failures.is_empty() && passed == total,
+        scratch_slot: scratch_slot.clone(),
+        scratch_slot_cleaned: scratch_cleaned,
+        passed: failures.is_empty() && passed == total && scratch_cleaned,
         checks_passed: passed,
         checks_total: total,
         failures,
-        zero_layer0_to_4_changes: true,
+        layer0_to_4_isolation_policy: "enforced statically by floki check-dag and floki audit-source",
     }
+}
+
+/// Execute the NDA-clean Console HAL certification suite in the default
+/// isolated disposable scratch slot (`__floki_cert_scratch_0.sav`).
+pub fn run_console_certification_suite() -> ConsoleCertReport needs { ConsoleHost } {
+    run_console_certification_suite_in_slot(CONSOLE_CERT_DEFAULT_SLOT)
 }
