@@ -89,6 +89,10 @@ In an isolated Windows x64 process, add `DxNvCalls` to the renderer providers. U
 
 Call `encoder.open_slot(slot, codec, fps)?` with slot 0 or 1, `H264` or `HEVC`, and 1 through 240 frames per second. Inspect `encoder.status(slot)` for its clock and optional engine count. `encoder.committed_bytes()` includes the shared scratch allocation and each open slot's texture and output buffer. `encoder.close_slot(slot)?` releases one slot. Reopening starts a new clock and fence. Always consume the owner with `DxFrameEncoder.close(move encoder)`. Report all errors and exit the process on `retained_in_flight`.
 
+Use [encode_frame](dx_frame_video_encode.blood) for one slot, `encode_pair` for two codecs from one draw, or `encode_views` for two independently submitted cameras on the same device. Each call waits for the selected draws and converts on the GPU. Only the compressed Annex B packets cross back to caller buffers. No RGBA staging buffer is required.
+
+The returned `DxEncodedPacket.length` counts the bytes written. On a partial pair, inspect `DxFrameVideoFailure.completed` for the successful peer, `additional` for later faults and `cleanup` for secondary driver errors. A short packet destination stays untouched. The next selection of each affected slot requests an IDR with headers. Reopen a broken slot. A delayed submission flushes before retirement and also requires a reopen.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.

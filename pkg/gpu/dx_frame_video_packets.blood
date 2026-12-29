@@ -1,0 +1,123 @@
+namespace floki_gpu
+
+// Output is staged only after the video engine reports completion. The
+// bytes here are compressed access units, never the source frame or planes.
+priv struct DxFrameVideoBatch {
+    completed: [Option<DxEncodedPacket>; 2] = [.None; 2]
+    bytes: [Vec<u8>; 2] = [[], []]
+    primary: Option<DxFrameVideoFault> = .None
+    additional: Vec<DxFrameVideoFault> = []
+    cleanup: Vec<DxEncodeFault> = []
+    armed: bool = false
+    retained: bool = false
+}
+
+priv fn dx_frame_video_note(mut batch: DxFrameVideoBatch, move cause: DxFrameVideoFault) {
+    if batch.primary.is_none() { batch.primary = .Some(move cause) }
+    else { batch.additional.push(move cause) }
+}
+
+priv fn dx_frame_video_record_log(mut batch: DxFrameVideoBatch, log: DxEncodeLog, slot: DxFrameVideoSlot) {
+    if log.primary is .Some(error) { dx_frame_video_note(mut batch, .Encoder { error }) }
+    for error in log.errors { batch.cleanup.push(error) }
+    if log.retained || slot.session.blocked || slot.session.retired != slot.session.submitted { batch.retained = true }
+}
+
+priv fn dx_frame_video_send(api: DxEncodeApi, host: DxEncodeHost, gpu: DxFrameVideoGpu,
+    mut slot: DxFrameVideoSlot, stream: u32, key: bool, mut batch: DxFrameVideoBatch)
+    -> bool needs { std.Unsafe, DxEncodeCalls } {
+    let frame = slot.session.submitted
+    let sync = DxEncodeSync {
+        ready: gpu.queue.work.fence.address, value: gpu.queue.serial, done: slot.done.address, require_idr: key,
+    }
+    let request = dx_frame_video_request(gpu.memory, slot.codec, slot.fps)
+    let result = try dx_encode_submit_picture(api, request, host, mut slot.session, stream, frame, sync)
+    match result {
+        .Ok(ready) => ready,
+        .Err(error) => {
+            if error is .Driver { step: .Picture, .. } { slot.broken = true }
+            let log = DxEncodeLog { primary: .Some(error) }
+            dx_encode_unmap(api, mut slot.session, stream, frame, mut log)
+            dx_frame_video_record_log(mut batch, log, slot)
+            false
+        },
+    }
+}
+
+// One wait event serves the two slots in sequence. An armed registration
+// after a timeout cannot be reused. A peer already complete can still drain.
+priv fn dx_frame_video_receive(api: DxEncodeApi, host: DxEncodeHost, gpu: DxFrameVideoGpu,
+    mut slot: DxFrameVideoSlot, stream: u32, ready: bool, key: bool, capacity: u64, mut batch: DxFrameVideoBatch)
+    needs { std.Unsafe, DxEncodeCalls } {
+    let frame = slot.session.retired
+    if frame == slot.session.submitted { return }
+    let log = DxEncodeLog { armed: batch.armed }
+    if !ready {
+        // NEED_MORE_INPUT owns its mappings. Flush the accepted picture
+        // before any lock. This synchronous slot must then be reopened.
+        dx_encode_note(mut log, .Delay { stream, frame })
+        dx_frame_video_end(api, stream, mut slot, mut log)
+    }
+    let request = dx_frame_video_request(gpu.memory, slot.codec, slot.fps)
+    let output = dx_encode_stream(request, gpu.context.identity.luid, stream)
+    let total: u64 = 0
+    if !slot.session.blocked {
+        dx_encode_retire_picture(api, request, gpu.device, slot.done, host, stream, key,
+            mut slot.session, mut output, mut total, mut log)
+    }
+    batch.armed = log.armed
+    dx_frame_video_record_log(mut batch, log, slot)
+    if log.primary is .Some(error) {
+        if error is .Driver { step: .Lock, .. } { slot.broken = true }
+        return
+    }
+    if output.metadata.packets.len() != 1 || total != output.bytes.len() {
+        dx_frame_video_note(mut batch, .Encoder { error: .BadPacket { stream, frame } })
+        return
+    }
+    let packet = output.metadata.packets[0]
+    if total > capacity {
+        dx_frame_video_note(mut batch, .ShortBuffer { slot: stream, available: capacity, required: total })
+        return
+    }
+    batch.completed[stream.to_u64()] = .Some(packet)
+    batch.bytes[stream.to_u64()] = move output.bytes
+}
+
+priv fn dx_frame_video_packets(mut video: DxFrameVideo, selected: [bool; 2], force: bool, capacity: [u64; 2])
+    -> DxFrameVideoBatch needs { std.Unsafe, DxEncodeCalls } {
+    let batch = DxFrameVideoBatch {}
+    let ready = [false; 2]
+    let key = [false; 2]
+    // Submit both sessions before either lock, even on a partial send.
+    for i in 0..2 {
+        if !selected[i] { continue }
+        key[i] = force || video.slots[i].needs_idr || video.slots[i].session.submitted == 0
+        ready[i] = dx_frame_video_send(video.runtime.api, video.runtime.host, video.gpu,
+            mut video.slots[i], i.to_u32(), key[i], mut batch)
+    }
+    for i in 0..2 {
+        if !selected[i] { continue }
+        dx_frame_video_receive(video.runtime.api, video.runtime.host, video.gpu, mut video.slots[i],
+            i.to_u32(), ready[i], key[i], capacity[i], mut batch)
+    }
+    if batch.retained || batch.armed { video.retained = true }
+    for i in 0..2 {
+        if selected[i] { video.slots[i].needs_idr = batch.primary.is_some() }
+    }
+    move batch
+}
+
+priv fn dx_frame_video_publish(batch: DxFrameVideoBatch, index: u64, mut dst: [u8]) {
+    let data = batch.bytes[index].view_of()
+    for i in 0..data.len { dst[i] = data[i] }
+}
+
+priv fn dx_frame_video_result(move batch: DxFrameVideoBatch)
+    -> [Option<DxEncodedPacket>; 2] fails { DxFrameVideoFailure } {
+    let .Some(cause) = move batch.primary else { return batch.completed }
+    fail DxFrameVideoFailure {
+        cause: move cause, completed: batch.completed, additional: move batch.additional, cleanup: move batch.cleanup,
+        retained_in_flight: batch.retained || batch.armed,
+    }
+}
