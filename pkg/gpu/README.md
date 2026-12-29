@@ -102,6 +102,16 @@ For incremental video, call [`FrameEncoder.open(renderer, options)`](apple_strea
 2. Submit a draw, then call [`encoder.encode_frame(mut renderer, slot, force_key, mut dst)?`](apple_stream_write.blood) or `encoder.encode_pair(mut renderer, force_key, mut first, mut second)?`. Each receipt describes one Annex B access unit at the start of its destination. The slots keep separate clocks. A held image can supply another tick. Both sessions share one image for a pair.
 3. On failure neither destination changes. An attempted submission consumes a clock tick and its unique callback token. After an output limit error, provide more room for the next write, which forces a new keyframe. Exit the process if `retained_in_flight` is true. Use `encoder.close_slot(slot)?` to drain a slot before opening a fresh sequence at tick zero.
 
+### Check Metal packets on the CPU
+
+Use [`report.check_metal_packets(request)?`](apple_packet_checks.blood) to check a completed pair before handing its bytes to a consumer. This includes `matches_metal` for the device and session, then checks each tick, contiguous byte span, Annex B picture and IDR flag through the exact end of each stream. A decoder can still return all frames after losing a trailing byte. Retain the original packet lengths independently of the payload.
+
+For incremental writes, save `encoder.slot_info(slot)?` before each call. Pass the written access unit alone to `receipt.check_packet(slot, before, force_key, unit)?`. For two slots use `floki_gpu.apple_probe.check_stream_pair(receipts, before, force_key, first_unit, second_unit)?` to check the shared surface as well as both clocks. Compare any unused destination suffix separately. Keep the movie consumer, independent decode and byte comparisons as separate checks.
+
+Run `blood --frozen test pkg/gpu/apple_packet_checks_tests.blood --engine native` for [CPU packet controls](apple_packet_checks_tests.blood).
+
+### Exercise the renderer and encoder slots
+
 Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_stream_tests.blood --engine native` for the [two-clock hardware example](apple_stream_tests.blood) on an authorized Mac. The [failure tests](apple_stream_failure_tests.blood) use a CPU provider to check partial opens, inline callbacks and uncertain completion.
 
 Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_render_storage_tests.blood --engine native` for CPU checks. On an authorized Mac, `MTL_DEBUG_LAYER=1 blood --frozen test pkg/gpu/apple_render_device_tests.blood --engine native` checks odd extents, buffer growth and six comparisons with the native room fixture. The comparisons use both implementations in one process. Independent builds and full device evidence remain necessary for [adapter review](../../docs/source-boundary.md#compare-a-replacement).
