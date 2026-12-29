@@ -108,6 +108,8 @@ When the frame count is unknown, open a [VkFrameRenderer](../pkg/gpu/vk_frame_re
 
 The initial world holds one instance. On changes to the instance count the [growth path](../pkg/gpu/vk_frame_growth.blood) asks the driver about the actual new count. It replaces only undersized top-level storage, scratch and scene upload buffers. The reservation must cover both the old and new allocations at peak. Failed growth releases the replacements and leaves the original resources owned. A denial during growth leaves no readable frame. A driver or readback fault blocks further submissions.
 
+The [upload layout](../pkg/gpu/vk_frame_layout.blood) packs the five storage regions first at offsets divisible by 256. The 64-byte hardware instances follow the last lamp at a 16-byte-aligned address. With one lamp, growing from one object to two increases the upload request from 1,136 to 1,200 bytes. Use the actual memory requirement and heap for the admission check. The [growth test](../pkg/gpu/vk_frame_growth_tests.blood) exercises a 2,048-byte allocation on the non-primary heap and verifies both sides of that boundary. These sizes describe the test driver. The hardware result must be measured separately.
+
 An unresolved wait returns `Execution` with `QueryError.Pending`. The [stream](../pkg/gpu/vk_frame_stream.blood) remembers that outcome. Closing it returns the pending error without a second wait or unsafe teardown. End the isolated process. This API has no public integer handle and does not replace the retained library's exports.
 
 ## Check the inputs and host on the CPU
@@ -116,7 +118,7 @@ An unresolved wait returns `Execution` with `QueryError.Pending`. The [stream](.
 blood pkg fetch
 blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood pkg/gpu/vk_frame_identity_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood pkg/gpu/vk_frame_identity_tests.blood pkg/gpu/vk_frame_growth_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk_frame_command_tests.blood --engine native
 ```
 
