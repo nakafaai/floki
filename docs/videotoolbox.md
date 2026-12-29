@@ -1,6 +1,13 @@
-# Encode two camera views with VideoToolbox
+# Encode two streams with VideoToolbox
 
-[`floki_gpu.encode_apple`](../pkg/gpu/apple_encode_host.blood) returns two hardware-encoded elementary streams in camera order. Each camera has its own dimensions, codec, clock and GOP. The encoder requires an Apple silicon Mac running macOS 15 or later, a Metal 3 device and explicit permission. The [Apple diagnostic](apple-probe.md) and [renderer](../pkg/gpu/driver.blood) have separate entry points.
+Choose an [entry point](../pkg/gpu/apple_encode_host.blood) according to who owns the pixels. Both return two hardware-encoded elementary streams in slot order. Use an Apple silicon Mac running macOS 15 or later with a Metal 3 device and explicit permission.
+
+| Input | Call | Output |
+| --- | --- | --- |
+| `.MetalPair` | `floki_gpu.encode_apple_metal(request)` | Two encodes of one renderer-owned GPU image. Both sessions share one BGRA IOSurface per frame. |
+| `.Nv12Upload` (default) | `floki_gpu.encode_apple(request, mut source)` | Two independent camera views. The CPU packs RGBA8 into NV12 for Metal upload. |
+
+The entry point must agree with `request.input`. A mismatch fails before device access. Neither path switches input formats on failure.
 
 A default [request](../pkg/gpu/apple_encode.blood) fails at `Disabled` before opening a device or asking for pixels. A failed job returns no streams. Run one job on the main thread of a disposable process. The host should supervise the process because a synchronous framework call can block.
 
@@ -24,23 +31,37 @@ pub fn main() -> u8 {
 }
 ```
 
-For an authorized job, set `allow_hardware` explicitly. Call `request.validate()?` before reading source data. It checks the request and returns an estimated working size in bytes without opening a device. Device admission happens separately in `encode_apple`.
+For an authorized job, set `allow_hardware` explicitly. Call `request.validate()?` before reading source data. It checks the request and returns an estimated working size in bytes without opening a device. Both entry points repeat validation before device admission.
 
 | Request field | Contract |
 | --- | --- |
 | `views` | Two `AppleView` records. Width and height must each be even and between 128 and 4096 inclusive. Defaults are 3870 × 2700 and 1080 × 1920. |
 | `codecs` | Two [codec IDs](../pkg/gpu/driver.blood). Both default to `H264`. Use `[floki_gpu.H264, floki_gpu.HEVC]` for mixed output. |
 | `views[i].frames` | 1 through 1,000,000. The default pair has 240 frames per view. |
-| `fps_num`, `fps_den` per view | 1 through 240 frames per second with denominator 1 through 100,000. Default 30/1. Supply 30000 and 1001 for fractional timing. |
+| `fps_num`, `fps_den` per view | 1 through 240 frames per second. Default 30/1. Metal pairs require denominator 1. Uploads accept denominators through 100,000, including 30000/1001. |
 | `gop` per view | 1 through 10,000 frames. Default 30. Frame zero and every GOP boundary must be IDRs. |
-| `expected_registry_id` | Optional nonzero Metal registry ID. The system default device must match. This identifies the upload device. VideoToolbox reports hardware use separately. |
-| `single_session` | Set true to finish camera 0 before opening camera 1. Default false requests concurrent sessions. |
-| `working_limit_bytes` | Default 512 MiB. The [preflight](../pkg/gpu/apple_encode_frame.blood) charges three padded NV12 images, the packed CPU image, Metal upload buffer, RGBA source and callback storage per active view. |
+| `expected_registry_id` | Nonzero Metal registry ID from the [Apple diagnostic](apple-probe.md). Required for a Metal pair, optional for uploads. The system default device must match. VideoToolbox reports hardware use separately. |
+| `single_session` | Keep false for Metal pairs. Set true for serial uploads to finish camera 0 before opening camera 1. |
+| `working_limit_bytes` | Default 512 MiB. The [preflight](../pkg/gpu/apple_encode_frame.blood) charges one BGRA image and two mailboxes for a Metal pair. For uploads it charges three padded NV12 images, the packed CPU image, Metal upload buffer, RGBA source and callback storage per active view. |
 | `output_limit_bytes` | Combined payload limit for both elementary streams, 1 through 4,294,967,296 bytes. Default 1 GiB. |
 
-The working estimate uses the sum for concurrent admission and the larger view for explicit serial operation. The host also checks available Metal working space and the maximum buffer size. Extra page alignment reported for live surfaces and upload buffers consumes the remaining allowance. Budget separately for encoder internals, pooled resources, temporary compressed samples, packet records and vector capacity.
+For uploads, the estimate uses the sum for concurrent admission and the larger view for explicit serial operation. The host checks available Metal working space and maximum buffer size. Extra page alignment reported for live surfaces and upload buffers consumes the remaining allowance. Budget separately for renderer allocations, pipeline and encoder internals, pooled resources, temporary compressed samples, packet records and vector capacity.
 
-## Supply camera pixels
+## Send one GPU frame to both codecs
+
+Set `input: .MetalPair`, `expected_registry_id: .Some(id)`, `views: [view, view]` and `codecs: [floki_gpu.H264, floki_gpu.HEVC]`. Both views must agree on extent, frame count, integer frame rate and GOP. A busy second session fails before the first frame request. This path requires both hardware sessions at once.
+
+Provide a layer for [`floki_gpu.AppleMetalSource`](../pkg/gpu/apple_encode.blood) alongside the five Apple services shown above. The [device test](../pkg/gpu/apple_surface_device_tests.blood) is a complete example using a separate producer queue. A v1 [renderer handle](../pkg/gpu/driver.blood) is an opaque token. Only a renderer that owns the Metal objects can supply this API directly.
+
+1. In `frame(index, extent, registry_id)`, submit the producer command and return `.Some(AppleMetalFrame { buffer, producer, extent, frame: index })`, or return `.None` to cancel. Use live, borrowed Objective-C references represented by `std.ffi.Ptr<u8>`. A fabricated or expired pointer can crash the process before any selector check. Keep both objects alive and the buffer immutable until the next frame request or return. The renderer owns its allocations, autorelease scope and outstanding producer work.
+2. The buffer must use private storage and contain tightly packed, top-down display-referred BT.709 RGBA8 starting at offset zero. Supply the actual committed command buffer with retained references enabled. Both objects must belong to the selected device. The [consumer](../pkg/gpu/apple_encode_metal.blood) waits for successful producer completion even when the queues differ. Never alias the source heap region while it is being read.
+3. The [typed transfer graph](../pkg/gpu/apple_encode_program.blood) normalizes the three byte codes and writes opaque alpha. Metal writes logical RGBA to a `BGRA8Unorm` texture backed by a checked, nonplanar `32BGRA` pixel buffer from session 0. No video frame is mapped, read back or uploaded by the encoder. The command and Core Video texture wrapper stay live through GPU completion.
+4. The [session settings](../pkg/gpu/apple_encode_config.blood) match the v1 hardware path. Use H.264 High or HEVC Main, real time, no frame reordering, quality 0.90, integer expected rate and a two-second maximum key interval. Force frame zero and each requested GOP boundary independently. Primaries, transfer and matrix are BT.709 session properties. The encoder leaves the input image attachments alone.
+5. The [pair scheduler](../pkg/gpu/apple_encode_shared.blood) retains the same completed image separately for each slot, submits both, then calls `cancelled(index)` before draining. Return true to discard the whole job. No subsequent frame is requested until both sessions have completed that pair. Each session has its own token, callback, sample and release.
+
+Use `report.matches_metal(request)` when only a Metal source is acceptable. The common [stream checks](../pkg/gpu/encode_receipt.blood) used by `report.matches(request)` and the [movie adapter](mux.md#consume-a-paired-encoder-report) require the requested input mode. For a Metal pair they also require simultaneous sessions, one pending packet per slot and matching IOSurface IDs. The receipt cannot prove the origin of the GPU bytes. Independently decode and inspect the streams.
+
+## Supply independent camera pixels
 
 Implement `AppleEncodeSource.rgba` and return a tightly packed, top-down RGBA8 vector in display-referred BT.709. Every alpha value must be 255. Return `.None` to cancel the pair. Both indices start at zero. [`AppleEncodePattern`](../pkg/gpu/apple_encode.blood) supplies distinct red and blue fields, a moving band and a 20-bit counter along the bottom for diagnostics.
 
@@ -48,7 +69,7 @@ The [scheduler](../pkg/gpu/apple_encode_pair.blood) visits camera 0 then camera 
 
 If creating or preparing the second session returns encoder unavailable now (`-12915`), the host disposes of that partial session before requesting pixels. It finishes camera 0 and retries camera 1 once. `report.single_session` records the resulting schedule. `fallback_status` is zero for a requested schedule or `-12915` for this retry. Unsupported formats, configuration failures, failed hardware checks and failures after submission abort the job. No software encoder is selected. Two open sessions do not establish the number of physical encoder engines.
 
-## Follow one frame
+### Follow one upload
 
 1. The [shared converter](../pkg/gpu/encode_nv12.blood) computes limited-range BT.709 luma per pixel, averages chroma over each centered 2 × 2 block before rounding, and interleaves Cb and Cr. It fills alignment padding with neutral values.
 2. The [surface checks](../pkg/gpu/apple_encode_surface.blood) require a VideoToolbox pool with IOSurface-backed video-range NV12 (`420v`), two planes, matching dimensions and valid pitches. Active inputs must have distinct surface IDs and pixel references.
@@ -72,7 +93,7 @@ Use `report.streams[i].bytes` with its `metadata`. Serialize the latter with `st
 | `peak_in_flight`, `worker_callbacks` | Maximum unretired submissions for the view and accepted deliveries made off the submitting thread. |
 | `packets[n].offset`, `length` | One complete access unit within this stream. Byte offsets start at zero and the adjacent ranges cover the entire vector. |
 | `frame`, `pts`, `dts`, `duration` | Frame number `n`. PTS and DTS equal `n * fps_den`. Duration equals `fps_den` in the same 1/`fps_num` second units as [NVENC](nvenc.md). |
-| `idr`, `surface_id`, `gpu_generation` | IDR observed in the NALs, source IOSurface ID and completed upload identifier `(stream << 32) + frame + 1`. Surface IDs can recur after retirement. |
+| `idr`, `surface_id`, `gpu_generation` | IDR observed in the NALs, source IOSurface ID and submission identifier `(stream << 32) + frame + 1`. A Metal pair shares the surface ID and has distinct submission identifiers. IDs can recur after retirement. |
 
 For a 30000/1001 view the first three PTS values are 0, 1001 and 2002. Frame 30 starts at 30030 ticks. Core Media can reduce equivalent fractions. Invalid DTS means presentation order when reordering is disabled. A numeric DTS must equal PTS exactly. Reject rounded times and nonzero epochs.
 
@@ -90,8 +111,19 @@ Use the repository root and select the CPU files explicitly. The full GPU suite 
 blood pkg fetch --offline
 blood --frozen check
 blood --frozen --read-only-store test pkg/gpu/apple_encode_frame_tests.blood pkg/gpu/apple_encode_surface_tests.blood pkg/gpu/apple_encode_packet_tests.blood pkg/gpu/apple_encode_sequence_tests.blood pkg/gpu/apple_encode_mailbox_tests.blood pkg/gpu/apple_encode_pair_tests.blood pkg/gpu/apple_encode_failure_tests.blood pkg/gpu/apple_encode_parity_tests.blood --engine native --dev
+blood --frozen --read-only-store test pkg/gpu/apple_encode_program_tests.blood pkg/gpu/apple_encode_metal_tests.blood --engine native --dev
 ```
 
 The [admission and time tests](../pkg/gpu/apple_encode_frame_tests.blood), [surface tests](../pkg/gpu/apple_encode_surface_tests.blood) and [NVENC parity check](../pkg/gpu/apple_encode_parity_tests.blood) run on CPU data. The [packet](../pkg/gpu/apple_encode_packet_tests.blood) and [sequence tests](../pkg/gpu/apple_encode_sequence_tests.blood) use [synthetic header vectors](../pkg/gpu/apple_encode_vectors_tests.blood). The [callback tests](../pkg/gpu/apple_encode_mailbox_tests.blood) exercise typed C calls over local storage. The [pair](../pkg/gpu/apple_encode_pair_tests.blood) and [failure tests](../pkg/gpu/apple_encode_failure_tests.blood) use a [CPU layer](../pkg/gpu/apple_encode_fixture_tests.blood) in place of framework operations.
 
-An offline arm64 build checks code generation for the [bindings](../pkg/gpu/apple_encode_abi.blood). Physical qualification still requires SDK linkage and a separately authorized Apple silicon run. Record the OS, SDK, hardware property, registry ID, schedule and both sidecars. Exercise mixed codecs, different extents, multiple GOPs, serial operation, cancellation and repeated jobs under Metal API Validation. Decode each output through its last frame and verify its timing, visible crop, color, counter and camera identity. Measure throughput only on a complete live job.
+The [graph tests](../pkg/gpu/apple_encode_program_tests.blood) cover every byte code on each channel. [Metal pair controls](../pkg/gpu/apple_encode_metal_tests.blood) check admission, ownership, failure, cancellation and quarantine without opening a device.
+
+On an authorized Apple silicon device, run this test in its own process with Metal API Validation enabled.
+
+```sh
+MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test pkg/gpu/apple_surface_device_tests.blood --engine native --dev --show-output
+```
+
+The test stages two 192-pixel scanlines once and assembles four private frames with Metal blits. It checks the public hardware path, both streams and two GOPs without a debugger. The staged rows are test inputs. A separate [adapter comparison](source-boundary.md#compare-a-replacement) needs independent executable identities, renderer provenance, raw traces, exact input and decoded pixels, and reviewer approval.
+
+Record the OS, SDK, hardware properties, registry ID, schedule and both sidecars. Exercise wide and portrait jobs, both codecs, cancellation and repeated runs. Test serial mode separately with uploads. Decode each output through its last frame and verify its timing, visible crop, color and content. Measure throughput only on a complete live job.

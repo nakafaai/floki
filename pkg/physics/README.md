@@ -24,6 +24,12 @@ For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `C
 
 `cinder_afterglow(seconds)` integrates the fraction of the pressure pulse still heating nearby coals. The model uses a 280 ms cooling time. The [reference test](cinder_tests.blood) compares the closed form with a sum of individual heat deposits.
 
+## Follow a breaking wave across a sill
+
+[Spindrift](spindrift.blood) solves one shoreward transect at 240 Hz. Build `floki_physics.spindrift.Breaker.solve()?` once and sample `at(z, seconds)` for the elevation above still water and the signed current in metres per second. Positive velocity points toward the rock wall. The strongest jet reaches its ballistic apex at 2 seconds. Run `blood --frozen test pkg/physics/spindrift_tests.blood` for the still lake, open boundary and return flow.
+
+[Air pockets](spindrift_air.blood) use the same local clock and current. `Pocket.surfaced(age)` gives the fraction of the bubble volume that has emerged on its return. The [shot guide](../../docs/spindrift.md) describes the water surface, optical boundaries and film inputs.
+
 ## Release welded bodies at 240 Hz
 
 Use the [release solver](release.blood) alongside the room solver when the caller can supply rigid bodies, welds and measured loads. A manifest fracture declaration alone does not provide these bindings. Keep the two solvers on the same tick and store their checkpoints separately.

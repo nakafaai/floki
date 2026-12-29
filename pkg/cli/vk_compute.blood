@@ -1,0 +1,127 @@
+namespace floki_cli
+
+priv fn vk_compute_selection(args: [str]) -> Option<u32> {
+    if args.len != 5 || args[0] != "device-compute" || args[1] != "vulkan" ||
+        args[2].trim().is_empty() || args[2].starts_with("-") || args[3] != "--enable-hardware" {
+        return .None
+    }
+    let ordinal = adapter_ordinal(args[4])?
+    if ordinal >= 256 { return .None }
+    .Some(ordinal)
+}
+
+priv fn vk_gas_files(directory: str) -> Vec<floki_gpu.vk_probe.VkProgram>
+    needs { std.sys.Fs } fails { floki_core.FlokiError } {
+    let programs = Vec.new<floki_gpu.vk_probe.VkProgram>()
+    let kernels: [floki_gpu.vk_probe.VkKernel; 3] = [.PyroReaction, .PyroBuoyancy, .PyroPressure]
+    for kernel in kernels {
+        let plan = shader_plan(kernel.name(), "spirv")?
+        let source = offline_file(std.path.join(directory, plan.input), 65536)?
+        if source.view_of() != std.bytes.of_str(plan.source).view_of() { fail .Invalid { field: "compute.source" } }
+        let reflection = offline_file(std.path.join(directory, plan.reflection), 1048576)?
+        let code = offline_file(std.path.join(directory, plan.artifact), 65536)?
+        programs.push(floki_gpu.vk_probe.VkProgram {
+            kernel, source: std.bytes.Bytes.into_vec(move source),
+            reflection: std.bytes.Bytes.into_vec(move reflection), spirv: std.bytes.Bytes.into_vec(move code),
+        })
+    }
+    move programs
+}
+
+@derive(Copy, std.Json)
+priv struct VkAgreement {
+    words: u64
+    exact: u64
+    max_scaled_error: f64
+}
+
+priv fn vk_check_stream(mut check: VkAgreement, data: [u8], rows: [[f32; 4]]) fails { floki_core.FlokiError } {
+    if check.words > data.len / 4 || rows.len > (data.len / 4 - check.words) / 4 {
+        fail .Invalid { field: "compute.length" }
+    }
+    for row in rows {
+        for value in row {
+            let at = 4 * check.words
+            let word = std.bytes.load_u32_le(data, at)
+            let actual = std.f32.from_bits(word).to_f64()
+            let expected = value.to_f64()
+            let scale = std.f64.max(1.0, std.f64.abs(expected))
+            let error = std.f64.abs(actual - expected) / scale
+            if !(error <= 2e-6) { fail .Invalid { field: "compute.stream.$at" } }
+            if value.to_bits() == word { check.exact += 1 }
+            check.max_scaled_error = std.f64.max(check.max_scaled_error, error)
+            check.words += 1
+        }
+    }
+}
+
+priv fn vk_agreement(sample: PyroCalibration, data: [u8]) -> VkAgreement fails { floki_core.FlokiError } {
+    let end = 64 * sample.burn.links.len()
+    let control = vk_words([0x3faaaaab, 0, 0, 0, 0xbfaaaaab, 0, 0, 0])
+    if data.len != end + 32 || data[end..] != control.view_of() { fail .Invalid { field: "compute.control" } }
+    let check = VkAgreement { words: 0, exact: 0, max_scaled_error: 0.0 }
+    let gas = data[0..end]
+    vk_check_stream(mut check, gas, sample.raised.scalars)?
+    vk_check_stream(mut check, gas, sample.raised.motion)?
+    vk_check_stream(mut check, gas, sample.pressure.scalars)?
+    vk_check_stream(mut check, gas, sample.pressure.motion)?
+    if check.words * 4 != end { fail .Invalid { field: "compute.length" } }
+    check.words += 8
+    check.exact += 8
+    check
+}
+
+@derive(std.Json)
+priv struct VkComputeObservation {
+    backend: str
+    adapter: floki_gpu.vk_probe.QueryDevice
+    stats: floki_gpu.vk_probe.VkStats
+    shaders: Vec<floki_gpu.vk_probe.VkIdentity>
+    allocations: Vec<floki_gpu.vk_probe.QueryAllocation>
+    heaps: Vec<floki_gpu.vk_probe.QueryHeap>
+    agreement: VkAgreement
+    sha256: str
+    words: Vec<u32>
+}
+
+priv fn vk_compute_observation(index: u32, directory: str) -> VkComputeObservation
+    needs { std.sys.Fs, std.Unsafe, floki_gpu.vk_probe.Loader, floki_gpu.vk_probe.Calls,
+        floki_gpu.vk_probe.QueryCalls, floki_gpu.vk_probe.VkTransfers } fails { floki_core.FlokiError } {
+    let options = floki_gpu.vk_probe.QueryOptions { allow_hardware: true, adapter_index: .Some(index) }
+    options.validate() catch { _ => fail .Invalid { field: "compute.adapter" } }
+    let programs = vk_gas_files(directory)?
+    let sample = pyro_calibration()?
+    let chain = vk_gas_chain(sample, move programs)?
+    let result = floki_gpu.vk_probe.compute(options, chain) { _p => false } catch {
+        error => fail .Unsupported { feature: "Vulkan compute $error" },
+    }
+    let .Complete { report } = result else { fail .Invalid { field: "compute.cancelled" } }
+    let raw = report.readback.view_of()
+    let agreement = vk_agreement(sample, raw)?
+    let words = Vec.with_capacity<u32>(agreement.words)
+    for i in 0..agreement.words { words.push(std.bytes.load_u32_le(raw, 4 * i)) }
+    let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
+    VkComputeObservation {
+        backend: "vulkan-compute", adapter: move report.device, stats: report.stats,
+        shaders: move report.programs, allocations: move report.allocations,
+        heaps: move report.heaps, agreement, sha256, words,
+    }
+}
+
+// Never retry a pending submission or report a partial readback.
+priv fn vk_compute_command(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, floki_gpu.vk_probe.Loader, floki_gpu.vk_probe.Calls,
+        floki_gpu.vk_probe.QueryCalls, floki_gpu.vk_probe.VkTransfers } {
+    let .Some(index) = vk_compute_selection(args) else { return usage(args) }
+    let message = try {
+        output(std.json.encode(vk_compute_observation(index, args[2])?))?
+        return 0
+    } catch {
+        floki_core.FlokiError.Unsupported { feature } => feature.clone(),
+        floki_core.FlokiError.Invalid { field } => field.clone(),
+        floki_core.FlokiError.OutOfRange => "out of range",
+        std.sys.IoError { .. } => "cannot write compute report",
+    }
+    std.sys.Stdio.eprintln("Vulkan compute failed: $message")
+    1
+}

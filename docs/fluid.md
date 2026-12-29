@@ -91,4 +91,4 @@ Names in parentheses are the corresponding `FlipDispatch` fields. Face arrays co
 | `Correct` | 0, 1, 5, 6 | Apply the uploaded pressure gradient in place. Compare 5 with `corrected` |
 | `Gather` | 0, 3, 4, 5 | Update slot 3 in place. Compare with `gathered`. Its first XYZ now holds the displacement in metres for swept collision |
 
-The CPU currently owns the iterative pressure solve, time-step decision, collision tracing, packet transport, surface film, reseeding and state commit. The emitted passes support offline comparison. Device submission, GPU numerical parity, Apple compilation and hardware performance remain unverified. No GPU runtime is selected by this package.
+The physics package selects no GPU runtime. Its dispatch helper supplies the CPU pressure reference for isolated comparisons. The [Windows compute queue](direct-compute.md#flip) instead builds the right-hand side and solves the pressure system on the GPU, then checks corrected flux and gathers markers. Time-step selection, collision tracing, packet transport, surface film, reseeding and state commit remain outside that submission. Check numerical agreement on the intended adapter.

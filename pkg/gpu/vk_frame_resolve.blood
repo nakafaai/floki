@@ -1,0 +1,134 @@
+namespace floki_gpu
+
+// The first phase orders competing motion strokes by integer maximum.
+// Only the second phase samples neighbouring layers and resolves RGBA8.
+priv fn vk_strokes() -> str {
+    """
+    uint4 sampleLayer(int2 xy, FramePacket f) {
+        int2 p = clamp(xy, int2(0), int2(f.width, f.height) - 1);
+        return layers[uint(p.y) * f.width + uint(p.x)];
+    }
+
+    // Pack the nearest stroke first, then its opacity, then a stable instance tie
+    // breaker. Integer max is order independent even for overlapping movers.
+    uint depthKey(float depth) {
+        return uint(clamp(2048.0 - 96.0 * log2(max(depth, 1e-6)), 1.0, 4095.0));
+    }
+
+    void trailInk(int2 xy, FramePacket f, uint4 layer) {
+        if (layer.w == 0u) return;
+        Surface s = surfaces[layer.w - 1u];
+        float2 v = float2(s.velocity_x, s.velocity_y);
+        float speed = length(v);
+        if (speed < 1.5 || s.ink <= 0.0) return;
+        float reach = min(24.0, speed * 0.7);
+        int steps = int(ceil(reach));
+        uint key = depthKey(asfloat(layer.x)) << 20;
+        [loop] for (int j = 1; j <= steps; ++j) {
+            float u = float(j) / float(steps);
+            int2 dst = xy - int2(round(v * (reach * u / speed)));
+            if (any(uint2(dst) >= uint2(f.width, f.height))) continue;
+            uint alpha = uint(round(31.0 * saturate(s.ink * speed / 12.0) * (1.0 - u * 0.89)));
+            if (alpha == 0u) continue;
+            InterlockedMax(pixels[uint(dst.y) * f.width + uint(dst.x)], key | (alpha << 15) | (layer.w - 1u));
+        }
+    }
+    """
+}
+
+priv fn vk_resolve() -> str {
+    """
+    // Only the completed first dispatch is sampled, including when a stroke crosses
+    // a workgroup boundary. Reject background trails behind a nearer occluder.
+    uint paint(int2 xy, FramePacket f, SceneParams sc, uint seed) {
+        uint4 center = sampleLayer(xy, f);
+        float depth = asfloat(center.x);
+        float3 normal = unpackColor(center.y) * 2.0 - 1.0;
+        float3 ink = float3(sc.ink_r, sc.ink_g, sc.ink_b);
+        float3 c = unpackColor(center.z);
+        float3 soot = float3(20, 12, 10) / 255.0;
+        ink = lerp(ink, soot * soot, saturate(1.5 * (sc.warm_r - sc.warm_b)));
+        float width = 0.0;
+        uint inkGroup = 0u;
+        float2 motion = float2(sc.pan_x, sc.pan_y);
+        if (center.w != 0u) {
+            inkGroup = objects[center.w - 1u].flags >> ${INK_GROUP_SHIFT}u;
+            Surface s = surfaces[center.w - 1u];
+            width = sc.line_width * s.ink;
+            motion += float2(s.velocity_x, s.velocity_y);
+        }
+        float wobble = noise(float2(xy) * float2(0.034, 0.072), f.seed_low);
+        int radius = int(clamp(round(width * (1.04 + wobble * 0.48)), 1.0, 24.0));
+        float edge = 0.0;
+        float blur = saturate(abs(depth - sc.focus_m) / max(depth, 0.01)) * sc.aperture;
+        float3 wash = c;
+        float weight = 1.0;
+        [unroll] for (int k = 0; k < 4; ++k) {
+            int2 delta = int2((k == 0) - (k == 1), (k == 2) - (k == 3));
+            uint4 neighbor = sampleLayer(xy + radius * delta, f);
+            float relative = abs(depth - asfloat(neighbor.x)) / max(depth, 0.001);
+            float bend = 1.0 - dot(normal, unpackColor(neighbor.y) * 2.0 - 1.0);
+            float contour = max(smoothstep(0.018, 0.065, relative), smoothstep(0.09, 0.46, bend));
+            if (center.w != neighbor.w) {
+                // Only join adjacent pieces. Preserve occlusion and the outer silhouette.
+                bool joined = false;
+                if (inkGroup != 0u && neighbor.w != 0u && relative < 0.035)
+                    joined = (objects[neighbor.w - 1u].flags >> ${INK_GROUP_SHIFT}u) == inkGroup;
+                contour = select(joined, contour * 0.18, 1.0);
+                if (neighbor.w != 0u && surfaces[neighbor.w - 1u].ink <= 0.0) contour = 0.0;
+            } else {
+                contour *= 0.64 / sqrt(float(radius));
+            }
+            edge = max(edge, contour);
+            if (blur >= 0.5) {
+                uint4 tap = sampleLayer(xy + int(round(blur)) * delta, f);
+                if (asfloat(tap.x) <= depth * 1.04) {
+                    wash += unpackColor(tap.z);
+                    weight += 1.0;
+                }
+            }
+        }
+        c = wash / weight;
+        float line = saturate(edge * saturate(width * 1.45) * sc.ink_a);
+        c = lerp(c, ink, line / (1.0 + 0.13 * blur));
+        float speed = length(motion);
+        if (speed > 0.5) {
+            float2 trail = motion * min(1.0, 96.0 / speed);
+            [unroll] for (int j = 1; j <= 5; ++j) {
+                uint4 tap = sampleLayer(xy + int2(round(trail * (0.16 * float(j)))), f);
+                if (asfloat(tap.x) > depth * 1.025) continue;
+                c = lerp(c, unpackColor(tap.z), (0.22 - 0.025 * float(j)) * saturate(speed / 10.0));
+            }
+        }
+        uint strokeKey = pixels[uint(xy.y) * f.width + uint(xy.x)];
+        if (all(bool3(width > 0.0, (strokeKey >> 20) > depthKey(depth), (strokeKey & 32767u) + 1u != center.w))) {
+            float alpha = float((strokeKey >> 15) & 31u) / 31.0;
+            c = lerp(c, ink, alpha * sc.ink_a * (0.32 + 0.31 * wobble));
+        }
+        float grain = random01(seed) - 0.5;
+        c *= 1.0 + sc.paper_contrast * (0.19 * grain + 0.18 * (wobble - 0.5));
+        return packColor(sqrt(saturate(c))) | 0xff000000u;
+    }
+    """
+}
+
+priv fn vk_frame_entry() -> str {
+    """
+    [shader("compute")]
+    [numthreads($SHADER_GROUP_EDGE, $SHADER_GROUP_EDGE, 1)]
+    void main(uint3 id : SV_DispatchThreadID) {
+        FramePacket f = frames[0];
+        if (any(id.xy >= uint2(f.width, f.height)) || f.version != ${floki_core.ABI_VERSION}u) return;
+        uint index = id.y * f.width + id.x;
+        uint seed = mixBits(index ^ f.seed_low) ^ f.seed_high;
+        SceneParams sc = scenes[0];
+        if (dispatch.phase == 0u) {
+            uint4 layer = shade(id.xy, f, sc);
+            layers[index] = layer;
+            trailInk(int2(id.xy), f, layer);
+        } else {
+            pixels[index] = paint(int2(id.xy), f, sc, seed);
+        }
+    }
+    """
+}

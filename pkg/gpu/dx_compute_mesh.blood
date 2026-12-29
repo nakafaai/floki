@@ -1,0 +1,165 @@
+namespace floki_gpu
+
+priv fn dx_compute_unit(row: [f32; 4], lanes: u64) -> bool {
+    let squared: f64 = 0.0
+    for i in 0..lanes { squared += row[i].to_f64() * row[i].to_f64() }
+    std.f64.abs(squared - 1.0) <= 2e-5
+}
+
+// The per-vertex stream has no four-weight truncation. A joint may occur
+// once per vertex and the pivot must be among the largest contributors.
+priv fn dx_compute_influences(p: DxSkinInput, joints: u64) -> (Vec<u8>, Vec<u8>) fails { DxComputeError } {
+    let ranges = Vec.with_capacity<u8>(p.ranges.len() * 16)
+    let weights = Vec.with_capacity<u8>(p.weights.len() * 8)
+    let seen = Vec.filled(joints, p.ranges.len())
+    let cursor: u64 = 0
+    for i in 0..p.ranges.len() {
+        let row = p.ranges[i]
+        let count = row[1].to_u64()
+        if row[0].to_u64() != cursor || count == 0 || count > joints || cursor + count > p.weights.len() ||
+            row[2].to_u64() >= joints || row[3] != 0 || !dx_compute_unit(p.vertices[2 * i + 1], 3) {
+            fail .Invalid { field: "skin.range" }
+        }
+        let sum: f64 = 0.0
+        let peak: f64 = 0.0
+        let pivot: f64 = 0.0
+        for j in cursor..cursor + count {
+            let item = p.weights[j]
+            let slot = item[0].to_u64()
+            let weight = std.f32.from_bits(item[1]).to_f64()
+            if slot >= joints || seen[slot] == i || !(weight > 0.0 && weight <= 1.0) {
+                fail .Invalid { field: "skin.influence" }
+            }
+            seen[slot] = i
+            if item[0] == row[2] { pivot = weight }
+            peak = std.f64.max(peak, weight)
+            sum += weight
+            weights.push_u32_le(item[0])
+            weights.push_u32_le(item[1])
+        }
+        if pivot != peak || std.f64.abs(sum - 1.0) > 2e-6 { fail .Invalid { field: "skin.pivot" } }
+        for word in row { ranges.push_u32_le(word) }
+        cursor += count
+    }
+    if cursor != p.weights.len() { fail .Invalid { field: "skin.weights" } }
+    (ranges, weights)
+}
+
+@derive(Copy)
+priv struct DxComputeMesh {
+    buffer: u64
+    count: u64
+}
+
+priv fn dx_compute_skin(mut plan: DxComputePlan, move packet: DxSkinInput) -> DxComputeMesh fails { DxComputeError } {
+    let joints = packet.rest.len() / 2
+    let count = packet.ranges.len()
+    if joints == 0 || joints > DX_COMPUTE_MAX_GROUPS * 64 || count == 0 || count > DX_COMPUTE_MAX_GROUPS * 64 ||
+        packet.rest.len() != 2 * joints || packet.pose.len() != 2 * joints ||
+        packet.vertices.len() != 2 * count || packet.weights.len() > 0x20000000 {
+        fail .Invalid { field: "skin.layout" }
+    }
+    for i in 0..joints {
+        if !dx_compute_unit(packet.rest[i * 2], 4) || !dx_compute_unit(packet.pose[i * 2], 4) ||
+            packet.rest[i * 2 + 1][3] != 0.0 || packet.pose[i * 2 + 1][3] != 0.0 {
+            fail .Invalid { field: "skin.joint" }
+        }
+    }
+    let (indices, influences) = dx_compute_influences(packet, joints)?
+    let rest = dx_compute_initial(mut plan, dx_compute_rows(packet.rest)?)
+    let pose = dx_compute_initial(mut plan, dx_compute_rows(packet.pose)?)
+    let vertices = dx_compute_initial(mut plan, dx_compute_rows(packet.vertices)?)
+    let ranges = dx_compute_initial(mut plan, move indices)
+    let weights = dx_compute_initial(mut plan, move influences)
+    let palette = dx_compute_storage(mut plan, joints * 32)
+    let buffer = dx_compute_storage(mut plan, count * 32)
+    dx_compute_stage(mut plan, .Palette, [joints.to_u32(), 0, 0, 0], [rest, pose, palette])?
+    dx_compute_stage(mut plan, .Deform, [count.to_u32(), 0, 0, 0], [vertices, ranges, weights, palette, buffer])?
+    plan.buffers[buffer].output = .Some(.Vertices)
+    DxComputeMesh { buffer, count }
+}
+
+priv fn dx_compute_facets_buffer(mut plan: DxComputePlan, count: u64, mesh: Option<DxComputeMesh>,
+    move blockers: DxBlockers) -> u64 fails { DxComputeError } {
+    match move blockers {
+        .Static(bytes) => {
+            if bytes.len() != std.num.max(16, 48 * count) || !dx_compute_finite(bytes) {
+                fail .Invalid { field: "bake.facets" }
+            }
+            let slots = Set.new<u32>()
+            for i in 0..count {
+                let id = dx_compute_float(bytes, i * 12 + 3)
+                if id < 1.0 || id > 65536.0 || id != id.floor() || !slots.insert(id.to_u32()) {
+                    fail .Invalid { field: "bake.slot" }
+                }
+            }
+            dx_compute_initial(mut plan, move bytes)
+        },
+        .Skinned(rows) => {
+            let .Some(skin) = mesh else { fail .Invalid { field: "bake.mesh" } }
+            if count == 0 || rows.len() != count { fail .Invalid { field: "bake.indices" } }
+            let bytes = Vec.with_capacity<u8>(16 * count)
+            let ids = Set.new<u32>()
+            for t in rows {
+                if t[0].to_u64() >= skin.count || t[1].to_u64() >= skin.count || t[2].to_u64() >= skin.count ||
+                    t[0] == t[1] || t[0] == t[2] || t[1] == t[2] || t[3] == 0 || t[3] > 65536 ||
+                    !ids.insert(t[3]) { fail .Invalid { field: "bake.triangle" } }
+                for v in t { bytes.push_u32_le(v) }
+            }
+            // Once consumed by the blocker pass, vertices are intermediate.
+            plan.buffers[skin.buffer].output = .None
+            let indices = dx_compute_initial(mut plan, move bytes)
+            let facets = dx_compute_storage(mut plan, 48 * count)
+            dx_compute_stage(mut plan, .Facets, [count.to_u32(), 0, 0, 0], [skin.buffer, indices, facets])?
+            facets
+        },
+    }
+}
+
+priv fn dx_compute_unit3(bytes: [u8], start: u64) -> bool {
+    let norm: f64 = 0.0
+    for k in 0..3 {
+        let v = dx_compute_float(bytes, start + k)
+        norm += v * v
+    }
+    std.f64.abs(norm - 1.0) <= 2e-5
+}
+
+priv fn dx_compute_bake(mut plan: DxComputePlan, move packet: DxBakeInput, mesh: Option<DxComputeMesh>)
+    fails { DxComputeError } {
+    let h = packet.header
+    let n = h[0].to_u64()
+    let count = h[1].to_u64()
+    let rays = h[2].to_u64()
+    if n == 0 || n > 262144 || count > 65536 || rays == 0 || rays > 256 || h[3] > 1 ||
+        n * count * (rays + 3) > 268435456 || packet.receivers.len() != n * 128 ||
+        packet.hemisphere.len() != rays * 16 || !dx_compute_finite(packet.receivers) ||
+        !dx_compute_finite(packet.hemisphere) { fail .Invalid { field: "bake.layout" } }
+    for i in 0..rays {
+        if !dx_compute_unit3(packet.hemisphere, i * 4) || dx_compute_float(packet.hemisphere, i * 4 + 2) <= 0.0 {
+            fail .Invalid { field: "bake.sample" }
+        }
+    }
+    for i in 0..n {
+        let base = i * 32
+        let slot = dx_compute_float(packet.receivers, base + 3)
+        if slot == 0.0 { continue }
+        let bias = dx_compute_float(packet.receivers, base + 7)
+        let radius = dx_compute_float(packet.receivers, base + 11)
+        let roughness = dx_compute_float(packet.receivers, base + 19)
+        let metallic = dx_compute_float(packet.receivers, base + 23)
+        if slot < 1.0 || slot > 65536.0 || slot != slot.floor() || bias <= 0.0 || radius <= bias ||
+            radius > 1000000.0 || roughness < 0.0 || roughness > 1.0 || metallic < 0.0 || metallic > 1.0 {
+            fail .Invalid { field: "bake.receiver" }
+        }
+        for k in 1..8 {
+            if !dx_compute_unit3(packet.receivers, base + k * 4) { fail .Invalid { field: "bake.frame" } }
+        }
+    }
+    let receivers = dx_compute_initial(mut plan, move packet.receivers)
+    let hemisphere = dx_compute_initial(mut plan, move packet.hemisphere)
+    let facets = dx_compute_facets_buffer(mut plan, count, mesh, move packet.blockers)?
+    let texels = dx_compute_storage(mut plan, n * 16)
+    dx_compute_stage(mut plan, .Bake, h, [receivers, facets, hemisphere, texels])?
+    plan.buffers[texels].output = .Some(.Texels)
+}

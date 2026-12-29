@@ -1,0 +1,276 @@
+namespace floki_gpu.vk_probe
+
+/// One non-overlapping region of the device-local storage allocation.
+/// Initial data covers the entire region or is empty for a write target.
+pub struct VkBuffer {
+    pub bytes: u64
+    pub initial: Vec<u8> = []
+}
+
+/// The buffer is a zero-based index into VkChain.buffers. Use actual set
+/// zero slot numbers, skipping holes. Uniform slot zero is automatic.
+@derive(Copy, Eq)
+pub struct VkBinding {
+    pub slot: u32
+    pub buffer: u32
+}
+
+pub struct VkDispatch {
+    pub kernel: VkKernel
+    pub uniforms: Vec<u8>
+    pub groups: [u32; 3]
+    pub bindings: Vec<VkBinding>
+}
+
+/// Ranges are concatenated in request order by one terminal copy. Offsets
+/// are relative to the selected logical buffer and must be word-aligned.
+@derive(Copy, Eq)
+pub struct VkRead {
+    pub buffer: u32
+    pub offset: u64 = 0
+    pub bytes: u64
+}
+
+pub struct VkChain {
+    pub programs: Vec<VkProgram>
+    pub buffers: Vec<VkBuffer>
+    pub dispatches: Vec<VkDispatch>
+    pub readback: Vec<VkRead> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VkStats {
+    pub dispatches: u64 = 0
+    pub groups: u64 = 0
+    pub resident_bytes: u64 = 0
+    pub upload_bytes: u64 = 0
+    pub readback_bytes: u64 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct CopyRegion {
+    source: u64
+    destination: u64
+    bytes: u64
+}
+
+// The common arena satisfies all core alignment requirements. Hardware
+// admission also checks the actual range, alignment and descriptor limits.
+priv const REGION_ALIGN: u64 = 256
+priv const MAX_RESIDENT: u64 = 768 * MIB
+priv const MAX_LOGICAL: u64 = 512 * MIB
+priv const MAX_VALIDATION: u64 = 128 * MIB
+
+priv struct ComputePlan {
+    stats: VkStats = VkStats {}
+    offsets: [u64; 32] = [0; 32]
+    sizes: [u64; 32] = [0; 32]
+    uploads: Vec<CopyRegion> = []
+    downloads: Vec<CopyRegion> = []
+    pipeline: Vec<u64> = []
+    first_use: Vec<u64>
+}
+
+@derive(Copy)
+priv struct BufferState {
+    contents: Contents = .Unused
+    written: bool = false
+    // Zero denotes an initial upload. A generation records the originating
+    // dispatch plus one. In-place pressure correction keeps the MAC pair
+    // together, including when both fields originally came from the host.
+    generation: u64 = 0
+}
+
+priv fn plan_upload(mut plan: ComputePlan, destination: u64, bytes: u64) {
+    plan.uploads.push(CopyRegion { source: plan.stats.upload_bytes, destination, bytes })
+    plan.stats.upload_bytes += bytes
+}
+
+priv fn layout_buffers(chain: VkChain, mut plan: ComputePlan) fails { QueryError } {
+    let n = chain.dispatches.len()
+    if n == 0 || n > 256 || chain.buffers.is_empty() || chain.buffers.len() > 32 || chain.readback.len() > 32 {
+        fail .Capacity { resource: "compute chain" }
+    }
+    plan.stats.dispatches = n
+    let at = n * REGION_ALIGN
+    for i in 0..chain.buffers.len() {
+        let b: view VkBuffer = chain.buffers[i]
+        if b.bytes == 0 || b.bytes > MAX_LOGICAL || b.bytes % 4 != 0 ||
+            (!b.initial.is_empty() && b.initial.len() != b.bytes) { fail invalid_query("storage buffer", i) }
+        let padded = ((b.bytes + REGION_ALIGN - 1) / REGION_ALIGN) * REGION_ALIGN
+        if padded > MAX_RESIDENT - at { fail .Capacity { resource: "device-local storage" } }
+        plan.offsets[i] = at
+        plan.sizes[i] = b.bytes
+        at += padded
+    }
+    plan.stats.resident_bytes = at
+}
+
+priv fn check_flip_ranges(data: [u8], header: [u8]) fails { QueryError } {
+    let per_cell = header_word(header, 24)
+    let markers = header_word(header, 16)
+    let cursor: u64 = 0
+    for i in 0..(data.len() / 4) {
+        let start = header_word(data, 4 * i) & 0x7fffffff
+        if start == 0 { continue }
+        if start != cursor + 1 || cursor + per_cell > markers { fail invalid_query("FLIP range", i) }
+        cursor += per_cell
+    }
+    if cursor != markers { fail invalid_query("FLIP marker coverage", cursor) }
+}
+
+priv fn check_links(data: [u8], rows: u64) fails { QueryError } {
+    for i in 0..rows {
+        for j in 0..6 {
+            let neighbor = header_word(data, 32 * i + 4 * j)
+            if neighbor >= rows && neighbor < 0xfffffffd { fail invalid_query("Pyro link", i) }
+        }
+        if header_word(data, 32 * i + 28) != 0 { fail invalid_query("Pyro link padding", i) }
+    }
+}
+
+// One use per logical buffer in a dispatch. Independent input/output
+// generations cannot alias. Only reviewed in-place operations use Update.
+priv fn bind_slots(chain: VkChain, step: VkDispatch, shape: Shape, mut states: [BufferState; 32])
+    -> [u64; 8] fails { QueryError } {
+    if step.bindings.len() != shape.slots.len() { fail invalid_query("binding count", step.bindings.len()) }
+    let ids: [u64; 8] = [std.u64.MAX; 8]
+    let used: [bool; 32] = [false; 32]
+    for binding in step.bindings {
+        let slot = binding.slot.to_u64()
+        let id = binding.buffer.to_u64()
+        if slot == 0 || slot >= 8 || ids[slot] != std.u64.MAX || id >= chain.buffers.len() || used[id] {
+            fail invalid_query("binding", slot)
+        }
+        used[id] = true
+        ids[slot] = id
+    }
+    for spec in shape.slots {
+        let slot = spec.slot.to_u64()
+        let id = ids[slot]
+        if id == std.u64.MAX || chain.buffers[id].bytes != spec.bytes { fail invalid_query("descriptor range", slot) }
+        let state = states[id]
+        if state.contents != .Unused && state.contents != spec.contents { fail invalid_query("buffer role", id) }
+        if spec.flow != .Write && !state.written && chain.buffers[id].initial.is_empty() {
+            fail invalid_query("read before write", id)
+        }
+        if spec.contents == .Ranges && step.kernel == .FlipScatter {
+            check_flip_ranges(chain.buffers[id].initial.view_of(), step.uniforms.view_of())?
+        }
+        if spec.contents == .Links && state.contents == .Unused {
+            check_links(chain.buffers[id].initial.view_of(), spec.bytes / 32)?
+        }
+        states[id].contents = spec.contents
+    }
+    ids
+}
+
+priv fn advance_chain(chain: VkChain, index: u64, shape: Shape, mut states: [BufferState; 32])
+    fails { QueryError } {
+    let step: view VkDispatch = chain.dispatches[index]
+    let ids = bind_slots(chain, step, shape, mut states)?
+    let generation = index + 1
+    match step.kernel {
+        .PyroReaction | .PyroBuoyancy | .PyroPressure => {
+            let origin = states[ids[1]].generation
+            if origin != states[ids[2]].generation { fail invalid_query("Pyro generation", index) }
+            if origin != 0 {
+                let prior: view VkDispatch = chain.dispatches[origin - 1]
+                if header_word(prior.uniforms.view_of(), 8) != header_word(step.uniforms.view_of(), 8) ||
+                    header_word(prior.uniforms.view_of(), 12) != header_word(step.uniforms.view_of(), 12) {
+                    fail invalid_query("Pyro tick", index)
+                }
+                if step.kernel == .PyroPressure {
+                    for b in prior.bindings {
+                        if b.slot == 3 && b.buffer.to_u64() != ids[3] { fail invalid_query("Pyro stencil", index) }
+                    }
+                }
+            }
+        },
+        .FlipCorrect | .FlipGather => {
+            let origin = states[ids[5]].generation
+            if origin != 0 {
+                let scatter: view VkDispatch = chain.dispatches[origin - 1]
+                if scatter.uniforms != step.uniforms { fail invalid_query("FLIP window", index) }
+                // Use the cells or markers belonging to this scatter even
+                // if another window happens to have exactly the same shape.
+                let shared: u32 = if step.kernel == .FlipCorrect { 1 } else { 3 }
+                for b in scatter.bindings {
+                    if b.slot == shared && ids[shared.to_u64()] != b.buffer.to_u64() {
+                        fail invalid_query("FLIP source", index)
+                    }
+                }
+            }
+            if step.kernel == .FlipGather {
+                if states[ids[4]].generation != origin { fail invalid_query("FLIP generation", index) }
+                // Gather replaces position with displacement. It cannot
+                // become a new scatter position without the host sweep.
+                states[ids[3]].contents = .Displacement
+            } else { generation = origin }
+        },
+        .FlipScatter | .FlipProduct | .Bake | .Projection | .Diffuse => (),
+    }
+    for spec in shape.slots {
+        if spec.flow == .Read { continue }
+        let id = ids[spec.slot.to_u64()]
+        states[id].written = true
+        states[id].generation = generation
+    }
+}
+
+priv fn plan_downloads(chain: VkChain, states: [BufferState; 32], mut plan: ComputePlan) fails { QueryError } {
+    for i in 0..chain.buffers.len() {
+        if states[i].contents == .Unused { fail invalid_query("unused buffer", i) }
+        if !chain.buffers[i].initial.is_empty() { plan_upload(mut plan, plan.offsets[i], chain.buffers[i].bytes) }
+    }
+    for read in chain.readback {
+        let id = read.buffer.to_u64()
+        if id >= chain.buffers.len() || !states[id].written || read.bytes == 0 ||
+            read.offset % 4 != 0 || read.bytes % 4 != 0 || read.offset > chain.buffers[id].bytes ||
+            read.bytes > chain.buffers[id].bytes - read.offset { fail invalid_query("validation range", id) }
+        if read.bytes > MAX_VALIDATION - plan.stats.readback_bytes { fail .Capacity { resource: "validation bytes" } }
+        plan.downloads.push(CopyRegion {
+            source: plan.offsets[id] + read.offset, destination: plan.stats.readback_bytes, bytes: read.bytes,
+        })
+        plan.stats.readback_bytes += read.bytes
+    }
+}
+
+priv fn compute_plan(chain: VkChain) -> ComputePlan fails { QueryError } {
+    let count = chain.programs.len()
+    if count == 0 || count > 10 { fail .Capacity { resource: "compute programs" } }
+    let plan = ComputePlan { first_use: Vec.filled<u64>(count, std.u64.MAX) }
+    layout_buffers(chain, mut plan)?
+    let states: [BufferState; 32] = [BufferState {}; 32]
+    for i in 0..chain.dispatches.len() {
+        let step: view VkDispatch = chain.dispatches[i]
+        let program = for j in 0..count {
+            if chain.programs[j].kernel == step.kernel { break j }
+        } else { fail invalid_query("missing compute program", i) }
+        if plan.first_use[program] == std.u64.MAX { plan.first_use[program] = i }
+        plan.pipeline.push(program)
+        let shape = compute_shape(step.kernel, step.uniforms.view_of())?
+        if shape.groups != step.groups { fail invalid_query("dispatch groups", i) }
+        plan.stats.groups += step.groups[0].to_u64() * step.groups[1].to_u64()
+        if plan.stats.groups > 4194304 { fail .Capacity { resource: "compute groups" } }
+        advance_chain(chain, i, shape, mut states)?
+        plan_upload(mut plan, i * REGION_ALIGN, step.uniforms.len())
+    }
+    for i in 0..count {
+        if plan.first_use[i] == std.u64.MAX { fail invalid_query("unused or duplicate compute program", i) }
+    }
+    plan_downloads(chain, states, mut plan)?
+    plan
+}
+
+priv fn inspect_chain(chain: VkChain) -> ComputePlan fails { QueryError } {
+    let plan = compute_plan(chain)?
+    for program in chain.programs { let _ = program.inspect()? }
+    plan
+}
+
+/// Pure admission for an offline host. No DLL, device or platform service.
+pub fn VkChain.validate(chain: VkChain) -> VkStats fails { QueryError } {
+    inspect_chain(chain)?.stats
+}

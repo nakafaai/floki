@@ -1,0 +1,131 @@
+namespace floki_gpu.vk_probe
+
+/// Cancellation is cooperative. A submitted batch is polled only after
+/// its fence retires. Cancellation never releases in-flight resources.
+@derive(Copy, Eq, Show)
+pub struct VkProgress {
+    pub recorded: u64 = 0
+    pub submitted: bool = false
+}
+
+pub struct VkReport {
+    pub device: QueryDevice
+    pub stats: VkStats
+    pub programs: Vec<VkIdentity>
+    pub allocations: Vec<QueryAllocation>
+    pub heaps: Vec<QueryHeap>
+    pub readback: Vec<u8>
+}
+
+pub enum VkOutcome {
+    Complete { report: VkReport },
+    Cancelled { progress: VkProgress },
+}
+
+priv fn run_chain(ctx: QueryContext, transfer: Transfers, move device: QueryDevice,
+    mut work: ComputeBatch, plan: ComputePlan, chain: VkChain, capacity: u64, timeout: u64,
+    cancel: VkProgress -> bool) -> VkOutcome needs { Calls, QueryCalls, VkTransfers, std.Unsafe } fails { QueryError } {
+    if cancel(VkProgress {}) { return .Cancelled { progress: VkProgress {} } }
+    allocate_compute(ctx, mut work.batch.plan, plan.stats)?
+    for i in 0..chain.programs.len() {
+        if cancel(VkProgress {}) { return .Cancelled { progress: VkProgress {} } }
+        // Adopt each partially populated pipeline before the first create.
+        work.kernels.push(QueryPipeline {})
+        prepare_kernel(ctx, mut work.kernels[i], chain.programs[i], chain.dispatches[plan.first_use[i]], capacity)?
+    }
+    create_commands(ctx, mut work.batch)?
+    stage_compute(work.batch.plan.buffers[UPLOAD], chain)?
+    if !record_compute(ctx, transfer, mut work, plan, chain, cancel)? {
+        return .Cancelled { progress: VkProgress { recorded: work.recorded } }
+    }
+    let _ = check_budget(work.batch.plan, heap_snapshot(ctx)?, "compute pre-submit")?
+    let progress = VkProgress { recorded: work.recorded }
+    if cancel(progress) { return .Cancelled { progress } }
+    submit_queries(ctx, mut work.batch, timeout)?
+    progress.submitted = true
+    if cancel(progress) { return .Cancelled { progress } }
+    let heaps = check_budget(work.batch.plan, heap_snapshot(ctx)?, "compute post-fence")?
+    let readback = read_compute(work.batch.plan.buffers[DOWNLOAD], plan.stats.readback_bytes)?
+    let programs = [reviewed_program(p.kernel) for p in chain.programs]
+    let report = VkReport {
+        device, stats: plan.stats, programs, allocations: compute_allocations(work.batch.plan), heaps, readback,
+    }
+    .Complete { report }
+}
+
+priv fn compute_session(mut owner: Owner, global: GlobalTable, scratch: u64, capacity: u64,
+    options: QueryOptions, chain: VkChain, plan: ComputePlan, cancel: VkProgress -> bool) -> VkOutcome
+    needs { Calls, QueryCalls, VkTransfers, std.Unsafe } fails { QueryError } {
+    let session = open_session(mut owner, global, scratch, options, QueryCapacity {})?
+    let transfer = checked_probe(try transfers(session.resolver))?
+    let props = DeviceProperties {}
+    Calls.properties(session.instance.properties.raw(), session.ctx.physical, mut props)
+    if options.adapter_index != .Some(session.device.adapter_index) || props.api != session.device.device_api ||
+        props.vendor_id != session.device.vendor_id || props.device_id != session.device.device_id ||
+        props.driver != session.device.driver_version || checked_probe(try device_name(props))? != session.device.adapter_name {
+        fail invalid_query("compute adapter identity", session.device.adapter_index.to_u64())
+    }
+    check_compute_limits(props, chain)?
+    let work = ComputeBatch { batch: Batch { plan: Reservation { cap: options.heap_cap } } }
+    let result = try run_chain(session.ctx, transfer, move session.device, mut work, plan, chain,
+        capacity, options.timeout_ns, cancel)
+    if result is .Err(.Pending { .. }) { return result? }
+    close_compute(session.ctx, mut work)?
+    result?
+}
+
+priv fn compute_loaded(global: GlobalTable, scratch: u64, capacity: u64, options: QueryOptions,
+    chain: VkChain, plan: ComputePlan, cancel: VkProgress -> bool) -> VkOutcome
+    needs { Calls, QueryCalls, VkTransfers, std.Unsafe } fails { QueryError } {
+    let owner = new_owner(global)
+    let result = try compute_session(mut owner, global, scratch, capacity, options, chain, plan, cancel)
+    if result is .Err(.Pending { .. }) { return result? }
+    checked_probe(try close(mut owner))?
+    result?
+}
+
+priv fn compute_module(module: std.ffi.Ptr<u8>, options: QueryOptions, chain: VkChain, plan: ComputePlan,
+    cancel: VkProgress -> bool) -> VkOutcome
+    needs { Loader, Calls, QueryCalls, VkTransfers, std.Unsafe } fails { QueryError } {
+    let global = checked_probe(try global_table(module))?
+    let capacity = HOST_BYTES
+    for program in chain.programs { capacity = std.num.max(capacity, program.spirv.len()) }
+    let .Some(block) = Loader.allocate(0, capacity) else {
+        fail .Driver { error: .Windows { operation: "LocalAlloc", code: Loader.last_error() } }
+    }
+    let result = try compute_loaded(global, block.raw(), capacity, options, chain, plan, cancel)
+    // All Vulkan calls using this host block have returned, including
+    // vkQueueSubmit. A pending queue still owns its device and module.
+    let freed = try release_block(block)
+    if result is .Err(.Pending { .. }) { return result? }
+    checked_probe(move freed)?
+    result?
+}
+
+/// Windows x64, one explicitly selected Vulkan 1.4 query-capable adapter.
+/// Run in a disposable process and exit immediately on QueryError.Pending.
+/// A successful fence proves retirement. Compare readback to a separately
+/// prepared reference before claiming numerical parity.
+pub fn compute(options: QueryOptions, chain: VkChain, cancel: VkProgress -> bool) -> VkOutcome
+    needs { Loader, Calls, QueryCalls, VkTransfers, std.Unsafe } fails { QueryError } {
+    options.validate()?
+    if cancel(VkProgress {}) { return .Cancelled { progress: VkProgress {} } }
+    let plan = inspect_chain(chain)?
+    if std.os.target() is .Windows {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) { fail .Driver { error: .UnsupportedHost } }
+        if !query_abi() || std.mem.size_of<CopyRegion>() != 24 || std.mem.align_of<CopyRegion>() != 8 {
+            fail .Driver { error: .AbiMismatch }
+        }
+        let .Some(module) = Loader.open(c"vulkan-1.dll", .None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            fail .Driver { error: .Windows { operation: "LoadLibraryExA", code: Loader.last_error() } }
+        }
+        let result = try compute_module(module, options, chain, plan, cancel)
+        if result is .Err(.Pending { .. }) { return result? }
+        if Loader.release(module) == 0 {
+            fail .Driver { error: .Windows { operation: "FreeLibrary", code: Loader.last_error() } }
+        }
+        result?
+    } else {
+        fail .Driver { error: .UnsupportedHost }
+    }
+}
