@@ -223,6 +223,8 @@ The `finishes` section compares the mean linear response of dry enamel against c
 
 ## Reproduce a five-second film study
 
+A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
+
 Choose `spindrift`, `cinder` or `patina`. The [shot guide](../../docs/film-studies.md) covers the camera, finish catalog, recording manifests and event times. Run the plan first to list the expected inputs. Rendering requires an explicit DXR device. Planning and sound work offline.
 
 ```text
@@ -230,6 +232,7 @@ floki study NAME plan
 floki study NAME sound RECORDINGS NEW_DIRECTORY
 floki study NAME render SHADER_DIR NEW_DIRECTORY FRAME WIDTH SAMPLES --enable-hardware INDEX [--catalog FILE]
 floki study patina catalog
+floki study NAME verify SHADER_DIR FRAME_DIR --receipt-sha256 SHA256
 ```
 
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.

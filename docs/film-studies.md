@@ -18,6 +18,8 @@ floki study patina plan
 
 The [plan](../pkg/cli/study.blood) lists the take names, stereo pair counts and SHA-256 digests. A plan uses no graphics device or audio files. All frame and sample indices start at zero. At 30 Hz, each frame covers 1,600 stereo pairs at 48 kHz. A 180 degree shutter opens a quarter of a frame into that interval and closes three quarters of the way through it.
 
+Patina slows the physical action around the glass strike. Its camera continues moving at display speed. The principal event coincides on both clocks. Align the recorded sound to the display frame.
+
 ## Read the light
 
 Prepare the [film shader](../pkg/gpu/README.md) with the matching compiler. Check its source, reflection and executable together. Choose a hardware adapter from the local inventory. The examples below use adapter 0.
@@ -32,6 +34,16 @@ floki study patina render optics brass-0075 75 960 16 --enable-hardware 0
 Supply a new output directory, a frame from 0 to 149, the width and a power of two from 1 to 128 samples per pixel. The widths are 480, 960, 1280 and 1920 at 16:9. Use 1 to 4 samples to inspect framing. Budgets of 8 or 16 divide the shutter into two equal intervals. At 32 and above the camera uses four. Every interval has a distinct range of sample indices. All frames share the same sampling seed.
 
 Read `frame.png` alongside `receipt.json`. Check the study name, camera settings, shader identity, device, timing, sample ranges, geometry counts and pixel digest. Each stratum contributes to the raw colour and moments before a single resolve. The application clock includes scene generation, GPU readback and print processing. The write interval records PNG output. Use the [paired protocol](benchmark.md) for a performance comparison.
+
+## Verify a transferred frame
+
+Keep the SHA-256 of `receipt.json` in the originating job record. Give the receiver that pin separately. The [offline verifier](../pkg/cli/study_verify.blood) checks the selected shot, display and simulation clocks, sample intervals, shader files, transfer sizes, PNG dimensions and decoded RGBA digest. It rejects missing dispatches and incomplete readbacks.
+
+```text
+floki study patina verify optics brass-0075 --receipt-sha256 SHA256
+```
+
+Replace `SHA256` with the lowercase digest of the original file, including its exact bytes. A successful response names the first stereo pair and the length of the frame. It establishes consistency with the supplied pin. Keep the original job, its device evidence and the visual review separately.
 
 ## Change one finish
 

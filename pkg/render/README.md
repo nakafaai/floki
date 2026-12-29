@@ -10,6 +10,8 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 ## Build a scene for hardware exposure
 
+Use the scene from a Spindrift exposure directly. It includes the resolved foam weights and the horizontal drift used by the optical layer. The separate arrays let a host inspect the transport without reading a device buffer.
+
 Supply the apparent solar radius and path extinction with the scene. The [camera](../gpu/README.md#atmospheric-and-liquid-transport) uses these for the same light along reflected and transmitted paths. The lamp retains its original mist density of 0.31 per metre.
 
 Use the [film studies](../../docs/film-studies.md) for a repeatable camera and audio edit. A Spindrift exposure carries incident flux on the sand and transmits direct sunlight through the water. Cinder advances the combustion volume on the same clock as its geometry. Patina accepts a complete finish catalog per shutter.
