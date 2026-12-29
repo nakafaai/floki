@@ -72,7 +72,7 @@ ffmpeg -nostdin -hide_banner -nostats -threads 1 -i film.mp4 -map 0:a:0 -vn -af 
 
 ## Reference WAV files
 
-Blood 0.0.25 on Windows x64 produced the following stereo WAV files at 48 kHz and 24 bits. Each has 240,000 pairs and a 44-byte header. The SHA-256 values cover the entire file. FFmpeg 9.0.2 measured integrated loudness and estimated true peak with `ebur128=peak=true`. The -14 LUFS target applies to the master. The stems preserve their relative levels.
+The historical reference WAV digests below were generated on Windows x64 (originally recorded under Blood 0.0.25 and deterministic under Blood 0.0.26) as stereo 48 kHz, 24-bit WAV files. Each has 240,000 pairs and a 44-byte header. The SHA-256 values cover the entire file. FFmpeg 9.0.2 measured integrated loudness and estimated true peak with `ebur128=peak=true`. The -14 LUFS target applies to the master. The stems preserve their relative levels.
 
 | Film | File | LUFS | dBTP | SHA-256 |
 | --- | --- | ---: | ---: | --- |

@@ -413,7 +413,7 @@ Both commands record the [native input words](dx_frame_inputs.blood) and print t
 
 ### Review before capture
 
-1. Have an independent reviewer pin each commit, full source listing, compiler and SDK identities, build log and executable SHA-256. Verify the unchanged native sources and the reference entry’s call path. Keep each [adapter comparison plan](#compare-adapter-evidence) with its source listing.
+1. Have an independent reviewer pin each commit, full source listing, compiler and SDK identities, build log and executable SHA-256. Confirm `only_blood_sources: true` on post-retirement Pure Blood checkouts (or verify the unchanged historical native sources when replaying a pre-retirement baseline). Keep each [adapter comparison plan](#compare-adapter-evidence) with its source listing.
 2. Require byte-identical `inputs.json` files. Inspect both frame plans, the candidate shader bytes and the expected control flow. Each gate must reject a read before submission and a nine-byte read after each draw without a write. Expect eight submissions, eight tight RGBA8 reads with untouched tails, stable replays and a final candidate fence of 16. Agree on these observations and transport each approved plan digest separately.
 3. Independently confirm the same physical adapter, LUID, driver and runtime. The reference chooses the supported NVIDIA adapter with the most dedicated memory. Its API exposes only a name and a memory size. Resolve any ambiguity before accepting a device match.
 

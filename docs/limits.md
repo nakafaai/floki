@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-This document states what Floki ships and cannot do today at the `714e91a` baseline (`only_blood_sources: true`, 20 workspace packages, Blood `0.0.26`). For the shipped four-phase cinema physics decomposition see [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md); for the active unified game, cinema, and live companion expansion (Phases G0 through G6) see [ADR 0002](adr/0002-unified-game-cinema-companion.md).
+This document states what Floki ships and what remains open at the `8103f01` baseline (`only_blood_sources: true`, 29 workspace packages, Blood `0.0.26`). For the shipped four-phase cinema physics decomposition see [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md); for the unified game, cinema, live companion, and all-genre architecture (Phases G0 through G10) see [ADR 0002](adr/0002-unified-game-cinema-companion.md).
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
@@ -11,29 +11,36 @@ This document states what Floki ships and cannot do today at the `714e91a` basel
 
 All Phase 2 through Phase 4 Pure Blood libraries from [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md) have landed as `caps: []` workspace packages with CPU verification suites and offline C11/HLSL/Metal shader generation:
 
-- **Shipped as verified `caps: []` libraries (`714e91a`):**
+- **Shipped as verified `caps: []` Layer 0-4 libraries (`8103f01`):**
+  - `pkg/math`: Double-precision and GPU `f32` AAA mathematical core (`Mat3`, equilibrated `Mat4.inverse`, scaled Jacobi 3x3 SVD and polar decomposition, `DualQuat`, Reversed-Z infinite `Frustum`, `Obb`, `Triangle`, scale-normalized `GJK+EPA`, three-tier exact `orient2d`/`orient3d`, splines, Morton 3D, Halton/Owen-scrambled Sobol, `So3`/`Se3`, 3D `PGA`, and sparse CSR `PCG`).
   - `pkg/sim_core`: 240 Hz multi-physics bus, sparse 8x8x8 Brick SDF Atlas, Swept-CCD BVH, logarithmic IPC barrier primitives, conservative two-way `CouplingLedger`, and `@budget` checks.
-  - `pkg/cache`: `.ftake` v1 BLAKE3 content-addressed tick container, zero-copy take branching, zero-solver `inspect_bytes()`, and multi-GPU shard planning.
+  - `pkg/cache`: `.ftake` v1 BLAKE3 content-addressed tick container, chunked `.fpak` v1 streaming asset container, zero-copy take branching, zero-solver `inspect_bytes()`, and multi-GPU shard planning.
+  - `pkg/assets`: Quantized meshlet codec (`<= 256` vertices/triangles, `< 5` bpv on smooth grids, backface normal cones, C11/HLSL/Metal ABI), KTX2/Basis `ETC1S`/`UASTC` parser/transcoder descriptor ABI, and deterministic SDF/PBR `.fpcg` procedural room/material graphs.
   - `pkg/deformable`: Dual-mode `cloth_xpbd` + Barrier-IPC anti-interpenetration cloth and tearing, Neo-Hookean tetrahedral soft bodies, and Cosserat rod hair/fur.
   - `pkg/rigid`: Broadphase/island sleeping, SI/XPBD joints, bonded stress-tensor fracture, and debris contact emission aligned to 48 kHz audio.
   - `pkg/continuum`: Sparse 8x8x8 APIC/FLIP liquid, MLS-MPM snow/mud/sand, and sparse Pyro combustion with `CouplingLedger` exchange.
-  - `pkg/graph`: `BlasRefitPlanner` (`blas_refit.blood`) for zero-copy VRAM refit schedules and `HierarchicalInstanceWorld` (`instancing.blood`) verified at 10,000,000 procedural instances in bounded CPU memory.
-- **Remaining integration gaps (tracked in ADR 0002 Phases G1-G6):**
-  - **Not yet wired end-to-end into the real-time interactive renderer:** The Tide Tower desktop player still renders via its D3D11 instanced box path rather than driving `pkg/sim_core`, `pkg/deformable`, `pkg/rigid`, `pkg/continuum`, and `BlasRefitPlanner` live inside a real-time D3D12/Vulkan/Metal Visibility Buffer FrameGraph (tracked in **Phase G2B**).
+  - `pkg/graph`: Generic SoA Archetype `WorldEcs` with Flecs-style non-fragmenting `RelIndex`, atomic `StableId`-sorted `WorldCommandBuffer`, exact `WorldAffineMm` 3x3 propagation, Large World Coordinates (`i64` mm) `WorldPartition` streaming, `BlasRefitPlanner`, and `HierarchicalInstanceWorld` verified at 10,000,000 procedural instances.
+  - `pkg/render` + `pkg/gpu`: Declarative `FrameGraph` DAG planner with dead-pass culling, barrier synthesis, and `>= 40%` transient VRAM heap aliasing; 32-bit Visibility Buffer + conservative Hi-Z + WickedEngine-style `LookBin` dispatch across Photoreal OpenPBR, Retro VHS Horror, and Soot Storybook Cel (`XeGTAO` + OKLCH); 3D Radiance Cascades GI; 16384x16384 LRU Virtual Shadow Maps; YCoCg variance-clipped TSR; plus Pure Blood HLSL (`cs_6_0`/`cs_6_6`) and Metal 3 VisBuf compute shaders.
+  - `pkg/game`, `pkg/narrative`, `pkg/hud`: FPS/TPS controller, raycast interaction, `Area3D` triggers, stealth AI, BLAKE3 save/replay; Ink/Yarn-style branching `StoryDirector` + BCP-47/CLDR/RTL `i18n`; DPI flex HUD layout, GPU draw lists, MSDF text, CVD Machado/Vienot accessibility, and diegetic widgets.
+  - `pkg/engine2d` and `pkg/ai_nav`: Box2D v3 Soft Step 2D physics, chunked tilemap/Wang blob auto-tiling, 2D skeletal IK/LBS, and 2D Radiance Cascades GI; Recast/Detour NavMesh + HPA*, RVO2/ORCA crowd avoidance, 10k-unit RTS Flow Fields, and Blackboard/BT/GOAP/HTN/Utility AI/Smart Objects/Perception.
+- **Shipped as Layer 5 host packages (`8103f01`):**
+  - `pkg/companion` (`caps: [.Fs, .Stdio, .Env, .Net]`): RFC 9112 loopback `127.0.0.1` HTTP/1.1 + SSE + 14 JSON-RPC 2.0 methods, dark-mode `440px` live web inspector, SHA-256 pin ledger, BLAKE3 hot-reload contract, and `floki daemon --preview`.
+  - `pkg/desktop` + `pkg/gpu/desktop`: Preserves Tide Tower right-drag mode while adding Win64 `WM_INPUT` raw FPS mouse lock, `MicCapture` stealth RMS/dBFS alerts, and `Win32Dxgi`/`MacOsMetal`/`LinuxWaylandX11` cross-OS host contracts.
+  - `pkg/steam` & `pkg/mobile_web`: `@indirect` 24-symbol Valve `steam_api_flat.h` loader + SteamPipe `.vdf` generator (`floki steam vdf`), 9 export targets (`Windows`, `macOS`, `Linux/Steam Deck`, `iOS`, `Android`, `Web WASM`, NDA-clean `ConsoleHost` HAL), real `wasm32-unknown-unknown` cdylib export, and `floki export`.
+- **Remaining integration gaps (tracked in ADR 0002 Phases G6 and G8-G10):**
+  - **Tide Tower desktop runtime still uses D3D11 instanced boxes:** The Tide Tower interactive window has not yet been switched over to drive `pkg/sim_core`, `pkg/deformable`, `pkg/rigid`, `pkg/continuum`, and `BlasRefitPlanner` live through a native D3D12/Vulkan/Metal Visibility Buffer FrameGraph swapchain.
   - **Film study physics remain reduced models:** [Spindrift](spindrift.md) uses a 1D shore-normal transect with one-way spray/bubble sampling and single-scattering air volume; [Cinder](cinder.md) uses a reduced parcel combustion model; [Patina](patina.md) uses analytical capillary drop spreading.
   - **`pkg/physics` legacy solvers remain:** `RoomEffects` and ABI 1 serialized world preflight still route through `pkg/physics` rather than full GPU-coupled `pkg/sim_core` pipelines.
 
-## 3. Game Engine, Live Companion, and Multi-Platform Gaps (Tracked in ADR 0002 G1-G6)
+## 3. Remaining Roadmap Phases (Tracked in ADR 0002 G6 and G8-G10)
 
-The following capabilities from [ADR 0002](adr/0002-unified-game-cinema-companion.md) are **not yet shipped** at `714e91a`:
+The following capabilities from [ADR 0002](adr/0002-unified-game-cinema-companion.md) remain in progress beyond `8103f01`:
 
-- **No Live Companion (`pkg/companion`, Phase G1):** `floki daemon --stdio` is headless only; there is no `floki daemon --preview` native GPU viewport, local `127.0.0.1` Blood `pkg/http` web inspector, live frame-stepping RPC, one-click `pin_feedback`, or `--export-rt`/`--emit dylib` hot-reload host yet.
-- **No tiny-footprint asset/PCG pipeline (`pkg/assets` + `.fpak`, Phase G2A):** There is no quantized meshlet codec (`< 5` bpv), KTX2/Basis `ETC1S`/`UASTC` parser/descriptor ABI, procedural SDF/PBR operator graph, or chunked `.fpak` asset pack yet.
-- **No unified 32-bit Visibility Buffer + Material Binning FrameGraph (`pkg/render` + `pkg/gpu`, Phase G2B):** Photoreal OpenPBR/ReSTIR, Retro VHS/CRT Horror, Soot Storybook Cel/XeGTAO, and offline path tracing do not yet share a unified FrameGraph DAG with transient VRAM heap aliasing and `LookBin` dispatch.
-- **Tide-specific ECS and desktop input (`pkg/graph` + `pkg/desktop`, Phase G3):** `pkg/graph/game_ecs.blood` hardcodes Tide Tower `GameKind` variants and lacks Flecs-style non-fragmenting `RelIndex` relationships and World Partition cell streaming; `pkg/gpu/desktop/input.blood` uses right-mouse drag instead of raw `WM_INPUT` FPS mouse lock, lacks microphone amplitude stealth capture, and does not yet host native macOS Metal or Linux/Steam Deck Wayland/X11 windows.
-- **No general gameplay, branching narrative, or diegetic HUD libraries (`pkg/game`, `pkg/narrative`, `pkg/hud`, Phase G4):** FPS/TPS interaction controllers, `Area3D` trigger volumes, AI stalker sight/hearing/stealth, declarative branching dialogue graphs, and GPU-ready 2D/diegetic UI (menus, subtitles, SMS phone, CCTV) are not shipped yet.
-- **No live Steamworks Flat C API provider or mobile/web export host (`pkg/steam`, `pkg/mobile_web`, `floki export`, Phase G5):** `floki_verify.SteamClient` has only an in-memory test provider (no live `@indirect` calls into `steam_api64.dll` / `libsteam_api.*`), and there is no unified `floki export <target>` for iOS, Android, Web WASM/WebGPU, or Console HAL seam yet.
-- **No playable episodic horror vertical slice or formal idle Rainlight ABBA evidence yet (Phase G6):** Formal `Rainlight` ABBA measurement (`0/48` legs) requires an idle Windows reference host (`CPU <= 15%`, `GPU <= 10%`); public GitHub Releases and live Steam uploads remain held for explicit owner authorization.
+- **Phase G6 Dual Proofs and Formal Hardware Benchmarks:** End-to-end playable psychological horror vertical slice (`< 50 MB` build, `120+ FPS` RTX 4070 Ti proof, live Companion Web Inspector capture, Web WASM bundle proof, offline Steam pack), 10M-instance World Partition + Visibility Buffer benchmark, and formal idle `Rainlight` ABBA measurement (`0/48` legs; requires an idle Windows reference host with `CPU <= 15%` and `GPU <= 10%`).
+- **Phase G8 Open-World Expansion (`pkg/terrain`, `pkg/vehicle`, `pkg/vfx`):** CDLOD heightfield + voxel caves + hydraulic/thermal erosion + foliage + FFT ocean + Hillaire atmospheric sky/clouds; Pacejka combined-slip vehicle/aircraft/marine dynamics; GPU compute particles/ribbons/decals colliding with Depth Buffer and Brick SDF Atlas.
+- **Phase G9 Multiplayer, Scripting, and Cross-Package AAA Upgrades (`pkg/netcode`, `pkg/scripting`):** Authoritative client-server + GGPO rollback + RTS lockstep netcode; sandboxed WASM/bytecode UGC scripting; Motion Matching/FABRIK in `pkg/rig`; DSP/HRTF/adaptive music in `pkg/audio`; FastCDC binary delta patching in `pkg/cache`; CPU/GPU frame profiler in `pkg/verify`.
+- **Phase G10 Spatial XR and 7-Genre Proof Suite (`pkg/xr`):** Layer 5 OpenXR 1.1 `@indirect` `openxr_loader` (instanced stereo, foveation, hand tracking, haptics) and unified 7-genre executable proof suite.
+- **External Distribution Holds:** Live Steam Store uploads and paid external service spend remain held for explicit owner authorization.
 
 ## 4. Hardware, GPU Backend, and Toolchain Boundaries
 

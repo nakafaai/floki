@@ -1,6 +1,6 @@
 ---
 name: floki
-description: Build, inspect, edit, and audit 3D worlds, 240 Hz simulations, DXR film studies, and stdio MCP sessions with Floki on Blood 0.0.26. Use when running floki CLI commands, verifying DAG/source/docs gates, driving floki daemon --stdio with expectedRev and opId, planning or rendering opt-in spindrift/cinder/patina studies, or importing pkg/visibility and pkg/cloth_xpbd via package.lock.
+description: Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.26. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.
 ---
 
 # Floki
@@ -54,7 +54,7 @@ Run from the Floki repository root. Keep generated executables, manifests, and a
    ./floki check-docs <changed-paths.txt>
    blood --frozen --read-only-store lint --json
    ```
-   Done when `check-dag` passes all workspace packages, `audit-source` passes with zero unexpected files, `check-docs` passes, and `lint --json` reports zero errors and zero warnings.
+   Done when `check-dag` passes all workspace packages, `audit-source` reports `only_blood_sources: true` with `legacy_files: []`, `check-docs` passes, and `lint --json` reports zero errors and zero warnings.
 
 ## Agent sessions and stdio MCP server
 
@@ -70,13 +70,14 @@ Floki edits validated ABI 1 worlds in memory without mutating the source JSON fi
 ./floki session examples/room.json --name lab --state lab.session --rev 1 --op-id undo --restore before
 ```
 
-### Warm stdio MCP server
+### Warm stdio MCP server and Live Companion preview
 
-Launch one process per project. Standard output carries newline-delimited JSON-RPC 2.0 responses only:
+Launch one process per project. Standard output carries newline-delimited JSON-RPC 2.0 responses only (`--stdio`), or a single readiness JSON line followed by a strict `127.0.0.1` HTTP/1.1 + SSE + JSON-RPC 2.0 Live Inspector (`--preview`):
 
 ```sh
 ./floki daemon --stdio examples/room.json --name lab --read-only
 ./floki daemon --stdio examples/room.json --name lab --state lab.session
+./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
 ```
 
 Two MCP protocol profiles are supported:
@@ -136,8 +137,9 @@ Keep `pkg/visibility` and `pkg/cloth_xpbd` free of host capabilities (`caps: []`
 
 ## Further reading
 
-- Architecture roadmap: [docs/adr/0001-coupled-pure-blood-cinema-architecture.md](../../docs/adr/0001-coupled-pure-blood-cinema-architecture.md)
+- Cinema physics architecture (shipped): [docs/adr/0001-coupled-pure-blood-cinema-architecture.md](../../docs/adr/0001-coupled-pure-blood-cinema-architecture.md)
+- Unified game, cinema, and live companion architecture: [docs/adr/0002-unified-game-cinema-companion.md](../../docs/adr/0002-unified-game-cinema-companion.md)
 - Measured performance: [docs/benchmarks.md](../../docs/benchmarks.md)
 - Current capabilities and gaps: [docs/limits.md](../../docs/limits.md)
 - Complete CLI command reference: [pkg/cli/README.md](../../pkg/cli/README.md)
-- Native adapter boundary and 107-case parity matrix: [docs/source-boundary.md](../../docs/source-boundary.md)
+- Pure Blood source boundary and retired adapter archive: [docs/source-boundary.md](../../docs/source-boundary.md)
