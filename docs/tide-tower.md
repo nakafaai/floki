@@ -57,6 +57,8 @@ The [hardware shader](../pkg/gpu/desktop/shader.blood) uses the displayed boxes 
 
 The [water shader](../pkg/gpu/desktop/coast.blood) filters each wave along its direction of travel. Small ripples fade as the viewing angle falls and the pixel covers more water. Foam follows wave height, slope and distance to the nearest solid. The gauge reads the four unfiltered displacement waves. Two finer ripples affect reflection normals alone.
 
+The [rocky headlands](../pkg/gpu/desktop/headlands.blood) flank the far channel. A camera ray and its reflection query the same two height fields in world space. A bounded search approximates the first surface crossing, so narrow ridges can disappear at a grazing angle. The offshore terrain sits outside the playable area.
+
 At 113 seconds the player looks along the lowered bridge. A pixel near the far landing can span several steel treads. The shader integrates the visible fraction of each groove over the projected pixel. For a closer look, compare the plate seams and angled edge markings in the foreground with the far end of the same span.
 
 The [surface shader](../pkg/gpu/desktop/materials.blood) evaluates masonry courses, timber, seams and fittings in each body's local coordinates. Its rounded edge normals affect highlights while the admitted boxes still define silhouettes, collisions and shadow rays. The lamp emits through the lantern housing only after the beacon is active. The [windowless inspection](../pkg/desktop/README.md#inspect-the-renderer-without-a-window) uses the same materials on a hardware texture. Its saved views support inspection of individual cuts. Presentation and motion still need a separate interactive run.
