@@ -98,6 +98,47 @@ blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_test
 
 On Windows the [native callback tests](../pkg/gpu/vk_frame_native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
 
+## Reproduce the calibration inputs
+
+The [calibration builder](../pkg/gpu/vk_frame_calibration.blood) prepares the following batches. Each has one extent. The first eleven profiles use 257 by 173 pixels.
+
+| Profile | Frames | Variation |
+| --- | ---: | --- |
+| `submits` | 5 | Empty, default box, default pair, scene, lit |
+| `barriers` | 3 | Two identical wall inputs, then empty |
+| `shadow` | 6 | Clear, blocked, partial, non-casting, distant, foreground |
+| `glass` | 9 | Tint, ordering, hidden panes, alpha and opaque controls |
+| `motion` | 6 | Forward, repeated, reversed and hidden trails |
+| `ambient` | 8 | Contact occlusion, pan, velocity, ink, paint and paper |
+| `ink` | 8 | Contour groups, creases and depth discontinuities |
+| `clock` | 4 | Nanosecond rollover, flicker and defocus |
+| `meshes` | 17 | Eleven shapes, lamp counts, alpha |
+| `falloff` | 6 | Light distance and falloff exponent |
+| `capacity` | 7 | Four full 32,768-object frames interleaved with one object |
+| `wide` | 3 | 3870 by 2700 |
+| `portrait` | 3 | 1080 by 1920 |
+
+Use a fresh destination for each command. The first two commands below run offline. The second requires three complete, previously captured raw frames named `0.rgba`, `1.rgba` and `2.rgba` in `reference-raw`.
+
+```text
+floki vk-frame inputs barriers barriers.vfi
+floki vk-frame decode barriers barriers.vfi reference-raw decoded
+```
+
+The [file writer](../pkg/cli/vk_frame_output.blood) preserves the actual little-endian v1 arguments before any host normalization. The four-byte signature is ASCII `VFI1`. Each subsequent record starts with four u32 words giving the record length including this header, method (0 default, 1 scene, 2 lit), object count and explicit lamp count. Then come the 32-byte packet and all 32-byte objects. Methods 1 and 2 add one 176-byte camera and one 96-byte surface per object. Method 2 also appends its 48-byte lamps. No padding or trailing data is permitted. Frame order is file order. The [case manifest](vulkan-frame-cases.md) lists the expected digests.
+
+### Run a device calibration
+
+Only run this command in a dedicated process with a reserved adapter. Replace `0` with its approved Vulkan ordinal. Supply the original compiler artifacts under `shaders` and use a new directory for the result.
+
+```text
+floki vk-frame render barriers barriers.vfi shaders candidate --enable-hardware 0
+```
+
+The [command](../pkg/cli/vk_frame_command.blood) checks the selected profile byte for byte and validates all compiler artifacts before opening Vulkan. It writes one `INDEX.rgba`, `INDEX.center` and `INDEX.png` per frame. The 16-byte centre record contains depth bits, object ID, blocked samples and ambient hits, in that order. The JSON report preserves the original packet words, shader identities, device, memory measurements, original layer words and SHA-256 digests.
+
+Both output paths reopen each PNG and compare the decoded pixels with every input byte. `decode` consumes raw captures and writes `decoded.json`. `render` writes `report.json` only after a complete batch. Reject any nonzero exit status or missing report. Check raw pixels and centre records against the independent reference, then use a second decoder as described in the manifest.
+
 ## Proposed comparison protocol
 
-Use the [versioned Vulkan case manifest](vulkan-frame-cases.md) for the original DLL reference, strict compiler controls, 41 ordered cases, fixed inputs, independent image decode and normalization rules. Its SHA-256 is `ab53703176f269bdcb700db8e5ddb792776df6853ad5606f65bbad948e989cdc`. All 41 cases remain open. The common engineering baseline predates the candidate. A formal comparison requires a separately reviewed integrated pre-removal inventory, one matching plan across all 107 cases, and independent review of the reference book and raw traces.
+Use the [versioned Vulkan case manifest](vulkan-frame-cases.md) for the original DLL reference, strict compiler controls, 41 ordered cases, fixed inputs, independent image decode and normalization rules. Its SHA-256 is `a885ffe38e1d41ddef98ba34e4b6dd9e50fe88d52d13bdb90cd4ad6815a71a87`. All 41 cases remain open. The common engineering baseline predates the candidate. A formal comparison requires a separately reviewed integrated pre-removal inventory, one matching plan across all 107 cases, and independent review of the reference book and raw traces.
