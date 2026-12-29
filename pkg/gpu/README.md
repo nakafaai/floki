@@ -8,6 +8,8 @@ The [GPU manifest](package.blood) uses the Blood `abi` package to derive HLSL de
 
 For private image inspection, [the offscreen player](../desktop/README.md#inspect-the-renderer-without-a-window) uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
 
+The [layout and input tests](desktop/input_tests.blood) and [padded row checks](desktop/readback_tests.blood) run without a graphics device. Tests that link the Windows loader run only on Windows, including refusals that return before loading a library.
+
 The [Tide Tower host](../desktop/README.md) uses a dedicated [Win64 session](desktop/session.blood). The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the [two fixed stages](desktop/shader.blood) and submits the [instanced scene](desktop/draw.blood) in one draw. The vertex and pixel stages share camera, beacon and oriented hull inputs. Shadows and water reflections consult the current scene. A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
 
 ## Compile a typed shader graph
