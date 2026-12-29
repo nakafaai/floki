@@ -1,6 +1,6 @@
-# ADR 0002: Unified Game, Cinema, and Live Companion Architecture (27-Package Forever DAG)
+# ADR 0002: Unified Game, Cinema, and Live Companion Architecture (6-Layer Extensible DAG; 35+ Package G0-G10 Roadmap)
 
-Floki expands from its 20-package `714e91a` baseline (`only_blood_sources: true`, Blood `0.0.26`) into a permanent 6-layer, 27-package, 100% Pure Blood engine serving offline VFX cinema, stylized episodic horror games, and photoreal open-world AAA games from one shared scene, simulation, visibility, and asset pipeline. We lock this 27-package DAG contract and its capability boundaries now so Phases G1 through G6 can execute in parallel across disjoint packages without rewriting the core or breaking downstream `package.lock` consumers such as `nakafaai/studio`.
+Floki expands from its 20-package `714e91a` baseline (`only_blood_sources: true`, Blood `0.0.26`) into a permanent 6-layer, 100% Pure Blood engine DAG serving offline VFX cinema, 2D/2.5D games, stylized episodic horror games, multiplayer and vehicular sims, XR experiences, and photoreal open-world AAA games from one shared scene, simulation, visibility, and asset pipeline. **27 packages is the Phase G0-G6 milestone target and 35 packages is the Phase G0-G10 all-genre milestone target; neither is a fixed ceiling.** What this ADR locks permanently is the 6-layer provider-first DAG architecture and its capability boundaries so Phases G1 through G10 can execute in parallel across disjoint packages, and future domain packages (36+) can extend Layers 0 through 5 cleanly without rewriting Layers 0 through 3 or breaking downstream `package.lock` consumers such as `nakafaai/studio`.
 
 ## Context: Verified Live Baseline at `714e91a`
 
@@ -23,23 +23,23 @@ Four architectural gaps prevent Floki from shipping general-purpose stylized and
 3. **Tide-specific ECS and desktop input:** `pkg/graph/game_ecs.blood` hardcodes `GameKind` variants for Tide Tower without Flecs-style non-fragmenting parent-child relationships or World Partition cell streaming; `pkg/gpu/desktop/input.blood` uses right-mouse drag rather than raw FPS `WM_INPUT` mouse lock, microphone stealth capture, and cross-OS window host contracts.
 4. **No general gameplay, narrative, HUD, live Steam Flat API, or multi-platform export host:** Building episodic horror or multi-platform games requires clean Layer 4 directors (`game`, `narrative`, `hud`) and Layer 5 thin hosts (`companion`, `steam` via Valve `steam_api_flat.h`, and `mobile_web` + Console HAL under `floki export <target>`).
 
-## Decision: Permanent 6-Layer, 27-Package Pure Blood Forever DAG
+## Decision: Permanent 6-Layer Pure Blood DAG (27-Package G0-G6 and 35-Package G0-G10 Milestone Targets)
 
-Floki preserves all 20 existing packages and adds exactly 7 modular packages (`assets`, `game`, `narrative`, `hud`, `companion`, `steam`, `mobile_web`) in strict provider-first topological order.
+Floki preserves all 20 existing packages, adds 7 modular packages (`assets`, `game`, `narrative`, `hud`, `companion`, `steam`, `mobile_web`) to reach the **27-package Phase G0-G6 milestone target**, and adds 8 approved all-genre Pure Blood packages (`engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, `xr`) across Phases G7 through G10 to reach the **35-package Phase G0-G10 milestone target**. Neither 27 nor 35 is a fixed upper bound on the engine workspace.
 
 ### Layer & Capability Contract
 
-- **Layers 0 through 4 + `pkg/verify` (22 packages):** MUST declare `caps: []` with zero host I/O, zero FFI, and zero `std.Unsafe` (except `pkg/gpu`, which remains the sole Layer 3 GPU driver boundary linking OS system libraries and reviewed `@indirect` / callback symbols with zero C/C++/ObjC/shader source files).
-- **Layer 5 Thin Hosts (5 packages: `desktop`, `companion`, `steam`, `mobile_web`, `cli`):** Declare explicit minimal host capabilities in `package.blood`, enforced by `floki check-dag` and pinned by Git blob SHA-1 in `pkg/cli/source_audit.blood`. No workspace package may declare `.Process` (`scripts/compile_slang.blood` remains the sole standalone process-capable build helper).
+- **Layers 0 through 4 + `pkg/verify` (22 packages at G0-G6, 29 packages at G0-G10, plus any future Layer 0-4 domain packages):** MUST declare `caps: []` with zero host I/O, zero FFI, and zero `std.Unsafe` (except `pkg/gpu`, which remains the sole Layer 3 GPU driver boundary linking OS system libraries and reviewed `@indirect` / callback symbols with zero C/C++/ObjC/shader source files).
+- **Layer 5 Thin Hosts (5 packages at G0-G6: `desktop`, `companion`, `steam`, `mobile_web`, `cli`; 6 packages at G0-G10 adding `xr`; plus any future Layer 5 host adapters):** Declare explicit minimal host capabilities in `package.blood`, enforced by `floki check-dag` and pinned by Git blob SHA-1 in `pkg/cli/source_audit.blood`. No workspace package may declare `.Process` (`scripts/compile_slang.blood` remains the sole standalone process-capable build helper).
 - **100.00% Pure `.blood` invariant:** Zero `.c`, `.cc`, `.cpp`, `.h`, `.m`, `.mm`, `.hlsl`, `.metal`, `.slang`, `.rs`, `.py`, `.js`, or `.ts` source files may enter Git. `floki audit-source` MUST report `only_blood_sources: true` and `legacy_files: []` on every commit.
 - **Downstream `package.lock` stability:** `pkg/visibility`, `pkg/cloth_xpbd`, `pkg/sim_core`, `pkg/deformable`, and existing `TideGame` public APIs stay backward-compatible for `nakafaai/studio` and all existing tests.
 
-### Complete 27-Package Provider-First DAG Order
+### Complete 35-Package Provider-First DAG Order (27 G0-G6 + 8 G7-G10 Milestones)
 
 | # | Package | Layer | Host Caps | Status | Responsibility |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | `pkg/core` | Layer 0 | `[]` | Live | `StableId`, rational 240 Hz / 48 kHz clocks, deterministic seeds, FFI scalar ABI |
-| 2 | `pkg/math` | Layer 0 | `[]` | Live | `f64` cameras, SIMD/0-ULP vectors, matrices, quaternions, bounds |
+| 2 | `pkg/math` | Layer 0 | `[]` | Live | `f64` cameras, reversed-Z frustums, `Mat3`/`Mat4`/SVD/polar, dual quats, OBB/GJK/EPA, exact predicates, splines/Morton/Sobol, Lie `SO(3)`/`SE(3)`, 3D PGA, CSR PCG |
 | 3 | `pkg/visibility` | Layer 0 | `[]` | Live | Canonical 3D visibility ABI and GPU shaders (`nakafaai/studio` pinned) |
 | 4 | `pkg/cloth_xpbd` | Layer 0 | `[]` | Live | Deterministic 0-ULP graph-colored GPU cloth XPBD (`nakafaai/studio` pinned) |
 | 5 | `pkg/sim_core` | Layer 2 | `[]` | Live | Shared 240 Hz multi-physics bus, Brick SDF Atlas, Swept-CCD BVH, IPC barriers, momentum ledger |
@@ -65,6 +65,14 @@ Floki preserves all 20 existing packages and adds exactly 7 modular packages (`a
 | 25 | `pkg/steam` | Layer 5 host | `[.Fs, .Stdio, .Env]` (Steam `@indirect`) | New (G5) | Pure Blood `@indirect` FFI to `steam_api_flat.h` (`steam_api64.dll`/`libsteam_api.*`), `SteamClient` live provider, SteamPipe `.vdf` |
 | 26 | `pkg/mobile_web` | Layer 5 host | `[.Fs, .Stdio, .Env]` | New (G5) | Multi-platform thin adapters (iOS Metal/`ui.ios`, Android Vulkan/`ui.android`, Web WASM/WebGPU/`ui.web`) + Console HAL seam |
 | 27 | `pkg/cli` | Layer 5 host | `[.Fs, .Stdio, .Env]` (+ loopback companion opts) | Live + G1/G5 | Unified CLI, MCP stdio/preview daemon, `floki export <target>`, `floki steam`, workspace DAG/source/doc audits |
+| 28 | `pkg/engine2d` | Layer 4 | `[]` | Planned (G7) | 2D/2.5D tilemaps, sprite/atlas batching, 2D skeletal animation, deterministic 2D collision/physics, pixel-crisp cameras |
+| 29 | `pkg/ai_nav` | Layer 4 | `[]` | Planned (G7) | Voxel navmesh generation, hierarchical A*/Funnel pathfinding, RVO/ORCA crowd avoidance, behavior trees and GOAP |
+| 30 | `pkg/terrain` | Layer 3 | `[]` | Planned (G8) | Clipmap/CDLOD streaming heightfields, virtual-texture splatting, procedural erosion/foliage scatter, LWC collision tiles |
+| 31 | `pkg/vehicle` | Layer 4 | `[]` | Planned (G8) | 240 Hz wheeled, tracked, flight, and watercraft dynamics: suspension, tire friction, drivetrain, aerodynamics |
+| 32 | `pkg/vfx` | Layer 3 | `[]` | Planned (G8) | Deterministic GPU particle systems, ribbon trails, volumetric decals, and procedural shader-graph effects |
+| 33 | `pkg/netcode` | Layer 4 | `[]` | Planned (G9) | Rollback netcode, deterministic lockstep ledger, bit-packed snapshot delta compression, lag compensation, interest filtering |
+| 34 | `pkg/scripting` | Layer 4 | `[]` | Planned (G9) | Sandboxed deterministic gameplay scripting, hot-reloadable data-driven state graphs, capability-free mod/rule evaluation |
+| 35 | `pkg/xr` | Layer 5 host | `[.Fs, .Stdio, .Env]` (OpenXR `@indirect`) | Planned (G10) | Thin OpenXR stereoscopic host adapter: 6-DoF head/hand tracking, dual-eye foveated swapchains, spatial anchors |
 
 ### Architecture Diagram: 6-Layer Forever DAG
 
@@ -145,6 +153,13 @@ flowchart TD
   mobile --> cli
 ```
 
+### Extensibility Beyond 35 Packages (36+ Domain Packages and Consumer Repositories)
+
+The 35-package table above defines the **Phase G0-G6 (27 packages) and Phase G0-G10 (35 packages) milestone targets, NOT a fixed ceiling**. The architectural contract that remains permanent is the 6-layer acyclic DAG topology, zero-capability (`caps: []`) purity across Layers 0 through 4, explicit minimal capabilities at Layer 5, and `only_blood_sources: true`.
+
+- **Adding G7-G10 and future engine domain packages (36+):** The 8 approved Phase G7-G10 all-genre packages (`pkg/engine2d`, `pkg/ai_nav`, `pkg/terrain`, `pkg/vehicle`, `pkg/vfx`, `pkg/netcode`, `pkg/scripting`, `pkg/xr`) and any future 36+ domain subsystems extend Layers 0 through 5 cleanly by adding reviewed provider-first entries to `workspace.blood`, `pkg/cli/dag.blood` (alongside `pkg/cli/dag_manifest.blood` and `pkg/cli/dag_tests.blood`), and `pkg/cli/source_audit.blood`. None of these additions require rewriting Layers 0 through 3 (`core`, `math`, `graph`, `sim_core`, `assets`, `gpu`, `render`).
+- **Separate consumer repositories for games and films:** Individual games, episodic vertical slices, and cinema films live in separate consumer repositories (such as `nakafaai/studio` and title-specific game repositories) that pin and import `nakafaai/floki` via `package.lock`. Core Floki houses reusable engine packages and compact calibration examples, keeping title assets and game scripts cleanly decoupled from the engine workspace.
+
 ### Multi-Platform Target & Console HAL Contract
 
 Because Layers 0 through 4 declare `caps: []`, one game project compiles across seven targets through `floki export <target>` using Blood `0.0.26` cross-compilation (`--target TRIPLE --opt z --lto full`):
@@ -189,11 +204,11 @@ With `#60` through `#87` merged at `714e91a`, the three remaining open items fro
 2. **Interactive Tide Tower + live Steamworks depot verification (`S3`):** Absorbed directly into Phase G5 (`pkg/steam` Flat C API + SteamPipe `.vdf` manifest generation) and Phase G6 offline/private package verification.
 3. **Public GitHub Release tag and final `S1-S4` release evidence:** Absorbed into Phase G6; public external publication (GitHub Release tags, live Steam store uploads, paid audio spend) remains held for explicit owner authorization.
 
-## Execution Phases (G0 through G6)
+## Execution Phases (G0 through G10)
 
 | Phase | Packages | Exit Gate |
 | --- | --- | --- |
-| **G0** | `docs/adr/0002-unified-game-cinema-companion.md`, `docs/limits.md`, `README.md` | `check`, `lint`, `audit-source`, `check-dag`, `check-docs`, full test suite green |
+| **G0** | `docs/adr/0002-unified-game-cinema-companion.md`, `docs/limits.md`, `README.md`, `pkg/math` AAA core | `check`, `lint`, `audit-source`, `check-dag`, `check-docs`, full test suite green |
 | **G1** | `pkg/companion`, `pkg/cli` (`daemon --preview`) | Live `127.0.0.1` `pkg/http` RPC/SSE/WS dashboard, stepping, `pin_feedback`, hot-reload contract tests |
 | **G2A** | `pkg/assets`, `pkg/cache` (`.fpak`) | Meshlet `< 5` bpv tests, KTX2/Basis ABI tests, procedural SDF/PBR bake tests, BLAKE3 `.fpak` round-trip |
 | **G3** | `pkg/graph`, `pkg/desktop`, `pkg/gpu/desktop` | Non-fragmenting `RelIndex` ECS, `i64` mm World Partition, `WM_INPUT` raw mouse lock, mic stealth, cross-OS host contracts, 100% `TideGame` parity |
@@ -201,6 +216,10 @@ With `#60` through `#87` merged at `714e91a`, the three remaining open items fro
 | **G4** | `pkg/game`, `pkg/narrative`, `pkg/hud` | `caps: []` FPS/interact/trigger/AI/stealth, branching narrative director, diegetic SMS/CCTV/HUD draw-list suites |
 | **G5** | `pkg/steam`, `pkg/mobile_web`, `pkg/cli` (`floki export`) | Pure Blood `@indirect` `steam_api_flat.h` provider + `.vdf` pack, iOS/Android/WASM/Console HAL adapters, real `.wasm` size proof |
 | **G6** | `examples/` + `pkg/verify` | Playable *Fears to Fathom*-class horror vertical slice (`< 50 MB`, `120+ FPS` RTX, WASM demo, Steam offline pack) + 10M-instance AAA benchmark + visual proof report |
+| **G7** | `pkg/engine2d`, `pkg/ai_nav` | Deterministic 2D/2.5D tilemap/sprite/rig/physics suites + voxel navmesh, A*/Funnel, RVO/ORCA crowd, behavior/GOAP verification |
+| **G8** | `pkg/terrain`, `pkg/vehicle`, `pkg/vfx` | Clipmap/CDLOD LWC terrain streaming, 240 Hz vehicle suspension/tire/aero tests, GPU-driven deterministic VFX particle/ribbon/decal suites |
+| **G9** | `pkg/netcode`, `pkg/scripting` | Deterministic rollback/lockstep snapshot delta sync tests + sandboxed capability-free scripting and hot-reloadable state-graph verification |
+| **G10** | `pkg/xr`, `pkg/cli` | Pure Blood OpenXR `@indirect` thin host adapter, stereo dual-eye swapchain and pose tracking verification without modifying Layers 0 through 4 |
 
 ## Considered Options
 
@@ -210,11 +229,11 @@ With `#60` through `#87` merged at `714e91a`, the three remaining open items fro
 ### Option B: Build a separate game engine repository decoupled from Floki cinema
 - **Why rejected:** Duplicates `i64` mm world transforms, 240 Hz coupled physics (`sim_core`, `rigid`, `deformable`, `continuum`), spatial acoustics, and Pure Blood D3D12/Vulkan/Metal backends, causing asset and shader divergence between films and interactive games.
 
-### Option C: Unified 6-Layer 27-Package Pure Blood Forever DAG (Chosen)
-- **Why chosen:** Preserves 100% of existing cinema/physics investments and `nakafaai/studio` `package.lock` stability, enforces strict acyclic `caps: []` library boundaries via `floki check-dag`, and scales from KB-MB episodic horror and Web WASM to 10M-instance AAA worlds and VFX films on one Visibility Buffer and asset pipeline.
+### Option C: Unified 6-Layer Extensible Pure Blood DAG with 27-Package G0-G6 and 35-Package G0-G10 Milestones (Chosen)
+- **Why chosen:** Preserves 100% of existing cinema/physics investments and `nakafaai/studio` `package.lock` stability, enforces strict acyclic `caps: []` library boundaries via `floki check-dag`, lets Phase G7-G10 packages and future domain packages (36+) plug into Layers 0 through 5 without rewriting Layers 0 through 3, and scales from KB-MB 2D/episodic horror and Web WASM to multiplayer, XR, 10M-instance AAA worlds, and VFX films on one Visibility Buffer and asset pipeline.
 
 ## Consequences
 
-- Every new package added in Phases G1 through G5 MUST update `workspace.blood`, `pkg/cli/dag.blood`, `pkg/cli/dag_manifest.blood`, `pkg/cli/dag_tests.blood`, `pkg/cli/source_audit.blood`, `pkg/cli/source_audit_tests.blood`, `.github/workflows/ci.yml`, `README.md`, and its own `pkg/<name>/README.md` in the same pull request.
+- Every new package added in Phases G1 through G10 or in future 36+ domain extensions MUST update `workspace.blood`, `pkg/cli/dag.blood`, `pkg/cli/dag_manifest.blood`, `pkg/cli/dag_tests.blood`, `pkg/cli/source_audit.blood`, `pkg/cli/source_audit_tests.blood`, `.github/workflows/ci.yml`, `README.md`, and its own `pkg/<name>/README.md` in the same pull request.
 - Any external Blood package pinned to `package.lock` (such as official `http` for `pkg/companion`) MUST be reviewed, locked with `blood pkg lock`, pinned by Git blob in `source_audit.blood`, and reflected in `candidate_package.blood` and CI checks.
-- `docs/limits.md` remains the authoritative honest ledger distinguishing shipped verified capabilities from in-progress G1-G6 deliverables.
+- `docs/limits.md` remains the authoritative honest ledger distinguishing shipped verified capabilities from in-progress G1-G10 deliverables.
