@@ -20,6 +20,8 @@ The [capillary solver](capillary.blood) propagates a localized impact across a f
 
 The [Cinder vent model](cinder.blood) tracks oxygen-limited combustion, soot, heat loss and buoyant transport in metres at 240 Hz. Sample `CinderVent.plume(seconds)` at a shutter time from 0 through 5. The first parcel is at the vent and the remaining parcels are ordered by age. Run `blood --frozen test pkg/physics/cinder_tests.blood --engine native` to check conservation and replay.
 
+For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `CinderVent.sparks`. The two-stage pressure release sets the distribution of launch times. The flight model applies quadratic drag, gravity and heat loss through both faces. Run `blood --frozen test pkg/physics/cinder_spark_tests.blood --engine native` to check the cluster and the fractional final step.
+
 ## Release welded bodies at 240 Hz
 
 Use the [release solver](release.blood) alongside the room solver when the caller can supply rigid bodies, welds and measured loads. A manifest fracture declaration alone does not provide these bindings. Keep the two solvers on the same tick and store their checkpoints separately.
