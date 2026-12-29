@@ -1,0 +1,131 @@
+/// Verification suite for Pure Blood Win32 `WM_INPUT` raw mouse ABI,
+/// sensitivity scaling, cursor lock/clip/hide safety, and cross-OS host state.
+namespace floki_gpu
+
+test "Win64 raw input ABI structs match WinUser.h byte sizes and parse relative vs absolute packets" {
+    assert raw_input_layout()
+    assert std.mem.size_of<DeskPoint>() == 8
+    assert std.mem.size_of<RawInputDevice>() == 16
+    assert std.mem.size_of<RawInputHeader>() == 24
+    assert std.mem.size_of<RawMouse>() == 24
+    assert std.mem.size_of<RawMousePacket>() == 48
+
+    let rel_bytes = encode_raw_mouse_packet(-37, 19, MOUSE_MOVE_RELATIVE, 0x0001, 0)
+    assert rel_bytes.len() == 48
+    let .Some(rel) = parse_raw_mouse_packet(rel_bytes.view_of())? else {
+        fail floki_core.FlokiError.OutOfRange
+    }
+    assert rel.dx == -37 && rel.dy == 19 && rel.button_flags == 1 && !rel.is_absolute
+
+    // Absolute digitizer/RDP packet flags is_absolute and never injects relative FPS spin.
+    let abs_bytes = encode_raw_mouse_packet(32767, 16384, MOUSE_MOVE_ABSOLUTE, 0, 0)
+    let .Some(abs_sample) = parse_raw_mouse_packet(abs_bytes.view_of())? else {
+        fail floki_core.FlokiError.OutOfRange
+    }
+    assert abs_sample.is_absolute && abs_sample.dx == 32767
+
+    // Non-mouse raw input header (e.g. RIM_TYPEKEYBOARD == 1) returns None cleanly.
+    let kb_bytes = Vec.filled<u8>(40, 0)
+    kb_bytes[0] = 1
+    kb_bytes[4] = 40
+    assert parse_raw_mouse_packet(kb_bytes.view_of())?.is_none()
+
+    // Truncated packets and mismatched dw_size fail cleanly.
+    assert (try parse_raw_mouse_packet(rel_bytes.view_of()[0..23])).is_err()
+    assert (try parse_raw_mouse_packet(rel_bytes.view_of()[0..44])).is_err()
+}
+
+test "FpsRawLock scales sensitivity with sub-pixel accumulation and auto-releases on Esc or focus loss" {
+    let cfg = RawMouseConfig {
+        mode: .FpsRawLock,
+        sensitivity_x: 0.5,
+        sensitivity_y: 0.5,
+        invert_y: true,
+        escape_unlocks: true,
+        max_delta_per_packet: 1000,
+    }
+    let state = RawPointerState.new(.FpsRawLock)
+    let extent = floki_core.Extent { width: 1920, height: 1080 }
+
+    // Cannot lock while unfocused or minimized.
+    let denied = state.lock(false, extent)
+    assert !state.locked && !denied.clip_to_client && !denied.hide_cursor
+    let denied_min = state.lock(true, floki_core.Extent { width: 0, height: 0 })
+    assert !state.locked && !denied_min.register_raw_mouse
+
+    // Lock succeeds when focused with non-zero extent.
+    let engaged = state.lock(true, extent)
+    assert state.locked && engaged.register_raw_mouse && engaged.clip_to_client && engaged.hide_cursor
+
+    // Fractional sensitivity 0.5 accumulates across two 1-count packets without dropping motion.
+    let events = Vec.new<DesktopEvent>()
+    let p1 = encode_raw_mouse_packet(1, 3, MOUSE_MOVE_RELATIVE, 0, 0)
+    state.route_raw_packet(cfg, p1.view_of(), mut events)?
+    assert events.len() == 1 && events[0] == .RawLook { dx: 0, dy: -1 }
+    state.route_raw_packet(cfg, p1.view_of(), mut events)?
+    assert events.len() == 2 && events[1] == .RawLook { dx: 1, dy: -2 }
+
+    // Absolute packets are ignored during FpsRawLock.
+    let abs_p = encode_raw_mouse_packet(5000, 5000, MOUSE_MOVE_ABSOLUTE, 0, 0)
+    state.route_raw_packet(cfg, abs_p.view_of(), mut events)?
+    assert events.len() == 2
+
+    // Pressing Escape immediately releases clip + cursor hide safety valve.
+    let esc_actions = state.on_key(cfg, 0x1b, true)
+    assert !state.locked && esc_actions.release_clip && esc_actions.show_cursor
+    state.route_raw_packet(cfg, p1.view_of(), mut events)?
+    assert events.len() == 2
+
+    // Re-lock, then lose focus: auto-releases clip and restores cursor immediately.
+    let relock = state.lock(true, extent)
+    assert state.locked && !relock.register_raw_mouse && relock.clip_to_client && relock.hide_cursor
+    let lost = state.on_focus_or_extent(false, extent)
+    assert !state.locked && lost.release_clip && lost.show_cursor
+
+    // Invalid sensitivity or max_delta fails validation.
+    let bad_cfg = RawMouseConfig { mode: .FpsRawLock, sensitivity_x: 0.0 }
+    assert (try bad_cfg.validate()).is_err()
+}
+
+test "PlatformHostState covers Win32Dxgi, MacOsMetal, and LinuxWaylandX11 DPI, swapchain, and lock" {
+    assert HostPlatform.Win32Dxgi.capabilities().default_mic_backend == .WasapiLoopbackOrCapture
+    assert HostPlatform.MacOsMetal.capabilities().default_mic_backend == .CoreAudio
+    let linux_caps = HostPlatform.LinuxWaylandX11.capabilities()
+    assert linux_caps.default_mic_backend == .PulsePipeWire
+    assert linux_caps.supports_wayland_relative_pointer && linux_caps.supports_steam_deck_gamepad
+
+    // Open a Linux/Steam Deck Wayland/X11 host at 1280x800 @ 1.5x DPI -> 1920x1200 physical.
+    let host = PlatformHostState.open(PlatformHostConfig {
+        platform: .LinuxWaylandX11,
+        title: "Floki Horror Slice",
+        logical_extent: floki_core.Extent { width: 1280, height: 800 },
+        dpi_scale: 1.5,
+        pointer_mode: .FpsRawLock,
+        raw_mouse: RawMouseConfig { mode: .FpsRawLock, sensitivity_x: 1.0, sensitivity_y: 1.0 },
+    })?
+    assert host.scale().physical_extent == floki_core.Extent { width: 1920, height: 1200 }
+    assert host.swapchain().generation == 1 && !host.swapchain().needs_recreate
+
+    // Engage pointer lock, route raw look, then resize DPI to 2.0 -> swapchain recreate generation 2.
+    let lock_out = host.apply_event(.PointerLockRequested(true))?
+    assert host.is_pointer_locked() && lock_out.pointer_actions.hide_cursor
+    let look_out = host.apply_event(.RawMouseDelta { dx: 18, dy: -9 })?
+    assert look_out.events == [.RawLook { dx: 18, dy: -9 }]
+
+    let dpi_out = host.apply_event(.DpiChanged(2.0))?
+    assert dpi_out.swapchain_recreate_needed
+    assert host.swapchain().extent == floki_core.Extent { width: 2560, height: 1600 }
+    assert host.swapchain().generation == 2
+    host.acknowledge_swapchain_resize()
+    assert !host.swapchain().needs_recreate
+
+    // Focus loss releases pointer lock and suppresses raw look until refocused and relocked.
+    let blur = host.apply_event(.FocusChanged(false))?
+    assert !host.is_focused() && !host.is_pointer_locked() && blur.pointer_actions.show_cursor
+    let ignored = host.apply_event(.RawMouseDelta { dx: 50, dy: 50 })?
+    assert ignored.events.is_empty()
+
+    // Close releases cleanly and rejects further events as closed.
+    let closed = host.apply_event(.CloseRequested)?
+    assert closed.closed && host.is_closed()
+}
