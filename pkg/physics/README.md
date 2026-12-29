@@ -28,7 +28,7 @@ For [airborne flakes](cinder_spark.blood), pass a stable `floki_core.Seed` to `C
 
 [Spindrift](spindrift.blood) solves one shoreward transect at 240 Hz. Build `floki_physics.spindrift.Breaker.solve()?` once and sample `at(z, seconds)` for the elevation above still water and the signed current in metres per second. Positive velocity points toward the rock wall. The strongest jet reaches its ballistic apex at 2 seconds. Run `blood --frozen test pkg/physics/spindrift_tests.blood` for the still lake, open boundary and return flow.
 
-[Air pockets](spindrift_air.blood) use the same local clock and current. The [shot guide](../../docs/spindrift.md) describes the water surface, optical boundaries and film inputs.
+[Air pockets](spindrift_air.blood) use the same local clock and current. `Pocket.surfaced(age)` gives the fraction of the bubble volume that has emerged on its return. The [shot guide](../../docs/spindrift.md) describes the water surface, optical boundaries and film inputs.
 
 ## Release welded bodies at 240 Hz
 
