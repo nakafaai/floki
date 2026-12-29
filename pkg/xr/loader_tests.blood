@@ -1,0 +1,227 @@
+namespace floki_xr
+
+priv fn loader_trace(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn synthetic_xr_loader_binary(tag: str) -> Vec<u8> {
+    let out = Vec.filled<u8>(512, 0)
+    out[0] = 'M'
+    out[1] = 'Z'
+    for i in 0..tag.len() {
+        if i + 4 < 512 { out[i + 4] = tag.byte(i) }
+    }
+    out
+}
+
+priv layer MockXrDynamicLoader(tamper_on_open: bool, drop_export: str): XrDynamicLoader
+    needs { std.sys.Fs, std.sys.Stdio } {
+    fn open_absolute(canonical_path: str, platform: XrPlatform) -> u64 fails { Error } {
+        loader_trace("open:${platform.library_name()}:$canonical_path")
+        if tamper_on_open {
+            // Simulate a TOCTOU swap occurring while the OS loader opens the library.
+            let swapped = synthetic_xr_loader_binary("tampered-after-precheck")
+            std.sys.Fs.write(canonical_path, swapped) catch {
+                std.sys.IoError { .. } => fail .Blocked { reason: "mock TOCTOU write failed" },
+            }
+        }
+        0xFACE0001
+    }
+    fn lookup(module: u64, symbol: str) -> u64 {
+        if module != 0xFACE0001 || symbol.is_empty() || symbol == drop_export { return 0 }
+        0x4000 + symbol.len()
+    }
+    fn close(module: u64) -> () fails { Error } {
+        if module != 0xFACE0001 { fail .Invalid { field: "xr.close" } }
+        loader_trace("close")
+    }
+}
+
+priv layer XrTestEnv(runtime_json_env: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "XR_RUNTIME_JSON" && !runtime_json_env.is_empty() {
+            return .Some(runtime_json_env.clone())
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "XR_RUNTIME_JSON" && !runtime_json_env.is_empty() {
+            let b = std.bytes.Bytes.new()
+            b.push_str(runtime_json_env)
+            return .Some(b)
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "floki-xr-test" }
+}
+
+test "XrPlatform metadata and canonical_loader_path reject bare names, traversal, wildcards, and NUL bytes" {
+    assert XrPlatform.WindowsX64.library_name() == "openxr_loader.dll"
+    assert XrPlatform.MacOsArm64.library_name() == "libopenxr_loader.dylib"
+    assert XrPlatform.LinuxX64.library_name() == "libopenxr_loader.so"
+    assert XrPlatform.AndroidArm64.library_name() == "libopenxr_loader.so"
+    assert WIN_VERIFIED_LOAD_FLAGS == 0x00000900
+
+    assert canonical_loader_path("/usr/lib/x86_64-linux-gnu/libopenxr_loader.so")? ==
+        "/usr/lib/x86_64-linux-gnu/libopenxr_loader.so"
+    assert canonical_loader_path("C:\\Program Files\\OpenXR\\openxr_loader.dll")? ==
+        "C:\\Program Files\\OpenXR\\openxr_loader.dll"
+
+    for bad in [
+        "",
+        "openxr_loader.dll",
+        "libopenxr_loader.so",
+        "libopenxr_loader.dylib",
+        "./libopenxr_loader.so",
+        "../libopenxr_loader.so",
+        "bin/openxr_loader.dll",
+        "/usr/lib/../lib/libopenxr_loader.so",
+        "/usr/./lib/libopenxr_loader.so",
+        "//server/share/openxr_loader.dll",
+        "\\\\server\\share\\openxr_loader.dll",
+        "C:openxr_loader.dll",
+        "C:\\OpenXR\\..\\openxr_loader.dll",
+        "/usr/lib/libopenxr_*.so",
+        "/usr/lib/libopenxr_?.so",
+        "/usr/lib/libopenxr_loader.so\0evil",
+        "/usr/lib/libopenxr_loader.so/",
+        " /usr/lib/libopenxr_loader.so",
+    ] {
+        assert (try canonical_loader_path(bad)).is_err()
+    }
+}
+
+test "verify_loader_library and load_xr_library enforce SHA-256, reject symlinks, and catch TOCTOU swaps" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, MockXrDynamicLoader(false, "") } {
+        let trusted_bin = synthetic_xr_loader_binary("trusted-openxr-1.1")
+        let cwd_bin = synthetic_xr_loader_binary("attacker-cwd-copy")
+        let trusted_sha = floki_verify.origin_digest(trusted_bin.view_of())
+        let cwd_sha = floki_verify.origin_digest(cwd_bin.view_of())
+
+        std.sys.Fs.make_dir_all("/opt/openxr/lib")?
+        std.sys.Fs.write("/opt/openxr/lib/libopenxr_loader.so", trusted_bin)?
+        std.sys.Fs.write("libopenxr_loader.so", cwd_bin)?
+        std.sys.Fs.symlink("/opt/openxr/lib/libopenxr_loader.so", "/opt/openxr/lib/alias.so")?
+
+        assert verify_loader_library("/opt/openxr/lib/libopenxr_loader.so", trusted_sha)? == 512
+
+        // Bare filename fails closed BEFORE open_absolute is ever called.
+        let bare_res: Option<u64> = try {
+            let lib = load_xr_library("libopenxr_loader.so", cwd_sha, .LinuxX64)?
+            unload_xr_library(move lib)?
+            1u64
+        }
+        assert bare_res.is_none()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        // Symlink and SHA-256 mismatch fail closed before open_absolute.
+        let sym_res: Option<u64> = try verify_loader_library("/opt/openxr/lib/alias.so", trusted_sha)
+        let sha_res: Option<u64> = try verify_loader_library("/opt/openxr/lib/libopenxr_loader.so", cwd_sha)
+        let bad_sha_res: Option<u64> = try verify_loader_library("/opt/openxr/lib/libopenxr_loader.so", "not-a-sha")
+        assert sym_res.is_none() && sha_res.is_none() && bad_sha_res.is_none()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        // Verified absolute path opens, resolves all exports, and unloads cleanly.
+        let loaded = load_xr_library("/opt/openxr/lib/libopenxr_loader.so", trusted_sha, .LinuxX64)?
+        assert loaded.loader_path == "/opt/openxr/lib/libopenxr_loader.so"
+        assert loaded.loader_sha256 == trusted_sha
+        assert loaded.module_handle() == 0xFACE0001
+        assert loaded.dispatch.all_resolved()
+        unload_xr_library(move loaded)?
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "open:libopenxr_loader.so:/opt/openxr/lib/libopenxr_loader.so\nclose\n"
+    }
+
+    // TOCTOU swap during open MUST fail closed AND immediately close the opened module via errdefer!
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, MockXrDynamicLoader(true, "") } {
+        let orig_bin = synthetic_xr_loader_binary("original-openxr-1.1")
+        let orig_sha = floki_verify.origin_digest(orig_bin.view_of())
+        std.sys.Fs.make_dir_all("/opt/openxr/lib")?
+        std.sys.Fs.write("/opt/openxr/lib/libopenxr_loader.so", orig_bin)?
+        let res: Option<u64> = try {
+            let lib = load_xr_library("/opt/openxr/lib/libopenxr_loader.so", orig_sha, .LinuxX64)?
+            unload_xr_library(move lib)?
+            1u64
+        }
+        assert res.is_none()
+        let trace = std.sys.Stdio.Capture.stderr_text()?
+        assert trace == "open:libopenxr_loader.so:/opt/openxr/lib/libopenxr_loader.so\nclose\n"
+    }
+
+    // Missing required bootstrap export (`xrGetInstanceProcAddr`) closes module via errdefer.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, MockXrDynamicLoader(false, SYM_XR_GET_INSTANCE_PROC_ADDR) } {
+        let bin = synthetic_xr_loader_binary("missing-proc-addr")
+        let sha = floki_verify.origin_digest(bin.view_of())
+        std.sys.Fs.make_dir_all("/opt/openxr/lib")?
+        std.sys.Fs.write("/opt/openxr/lib/libopenxr_loader.so", bin)?
+        let res: Option<u64> = try {
+            let lib = load_xr_library("/opt/openxr/lib/libopenxr_loader.so", sha, .LinuxX64)?
+            unload_xr_library(move lib)?
+            1u64
+        }
+        assert res.is_none()
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "open:libopenxr_loader.so:/opt/openxr/lib/libopenxr_loader.so\nclose\n"
+    }
+}
+
+test "parse_active_runtime_json and discover_active_runtime validate Khronos manifests strictly" {
+    let valid_linux = """
+        {
+            "file_format_version": "1.0.0",
+            "runtime": {
+                "name": "Monado OpenXR",
+                "library_path": "/usr/lib/x86_64-linux-gnu/libopenxr_monado.so",
+                "api_version": "1.1.0"
+            }
+        }
+        """
+    let m = parse_active_runtime_json(valid_linux)?
+    assert m.file_format_version == "1.0.0"
+    assert m.library_path == "/usr/lib/x86_64-linux-gnu/libopenxr_monado.so"
+    assert m.name == .Some("Monado OpenXR")
+    assert m.api_version == .Some("1.1.0")
+
+    let valid_win = """
+        {
+            "file_format_version": "1.0.0",
+            "runtime": {
+                "library_path": "C:\\\\Program Files\\\\SteamVR\\\\bin\\\\win64\\\\vrclient_x64.dll"
+            }
+        }
+        """
+    let mw = parse_active_runtime_json(valid_win)?
+    assert mw.library_path == "C:\\Program Files\\SteamVR\\bin\\win64\\vrclient_x64.dll"
+    assert mw.name.is_none() && mw.api_version.is_none()
+
+    // Reject traversal, bare names, bad format version, trailing tokens, and malformed JSON.
+    for bad_json in [
+        "",
+        "[]",
+        "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"/usr/lib/a.so\"}} trailing",
+        "{\"file_format_version\":\"2.0.0\",\"runtime\":{\"library_path\":\"/usr/lib/a.so\"}}",
+        "{\"file_format_version\":\"1.0\",\"runtime\":{\"library_path\":\"/usr/lib/a.so\"}}",
+        "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"libopenxr_monado.so\"}}",
+        "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"/usr/lib/../etc/evil.so\"}}",
+        "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"./relative.so\"}}",
+        "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"/usr/lib/a.so\",\"name\":\"\"}}",
+        "{\"file_format_version\":\"1.0.0\",\"runtime\":{\"library_path\":\"/usr/lib/a.so\",\"api_version\":\"2.0.0\"}}",
+    ] {
+        assert (try parse_active_runtime_json(bad_json)).is_err()
+    }
+
+    // discover_active_runtime honors XR_RUNTIME_JSON and rejects traversal overrides.
+    provide { std.sys.MemFs, XrTestEnv("/etc/xdg/openxr/1/custom_runtime.json") } {
+        std.sys.Fs.make_dir_all("/etc/xdg/openxr/1")?
+        std.sys.write_text("/etc/xdg/openxr/1/custom_runtime.json", valid_linux)?
+        let discovered = discover_active_runtime("/etc/xdg/openxr/1/active_runtime.json")?
+        assert discovered.name == .Some("Monado OpenXR")
+    }
+    provide { std.sys.MemFs, XrTestEnv("../evil_runtime.json") } {
+        let bad_env: Option<ActiveRuntimeManifest> = try discover_active_runtime("/etc/xdg/openxr/1/active_runtime.json")
+        assert bad_env.is_none()
+    }
+}
