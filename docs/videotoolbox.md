@@ -59,7 +59,7 @@ Provide a layer for [`floki_gpu.AppleMetalSource`](../pkg/gpu/apple_encode.blood
 4. The [session settings](../pkg/gpu/apple_encode_config.blood) match the v1 hardware path. Use H.264 High or HEVC Main, real time, no frame reordering, quality 0.90, integer expected rate and a two-second maximum key interval. Force frame zero and each requested GOP boundary independently. Primaries, transfer and matrix are BT.709 session properties. The encoder leaves the input image attachments alone.
 5. The [pair scheduler](../pkg/gpu/apple_encode_shared.blood) retains the same completed image separately for each slot, submits both, then calls `cancelled(index)` before draining. Return true to discard the whole job. No subsequent frame is requested until both sessions have completed that pair. Each session has its own token, callback, sample and release.
 
-Require `report.matches_metal(request)` before consuming a Metal pair. This adds the input mode, simultaneous schedule, one pending packet per slot and matching IOSurface IDs to the ordinary [stream checks](../pkg/gpu/encode_receipt.blood). The receipt cannot prove the origin of the GPU bytes. Independently decode and inspect the streams.
+Use `report.matches_metal(request)` when only a Metal source is acceptable. The common [stream checks](../pkg/gpu/encode_receipt.blood) used by `report.matches(request)` and the [movie adapter](mux.md#consume-a-paired-encoder-report) require the requested input mode. For a Metal pair they also require simultaneous sessions, one pending packet per slot and matching IOSurface IDs. The receipt cannot prove the origin of the GPU bytes. Independently decode and inspect the streams.
 
 ## Supply independent camera pixels
 

@@ -42,6 +42,18 @@ Use the [texture kernel](bake_slang.blood) with `floki shader-plan bake TARGET`.
 
 Slots are exact positive integers in binary32. Zero denotes unused space. The [host packet](../render/bake_dispatch.blood) enforces the cell limits, prefilters blockers by coverage and mask, and supplies a dummy row for an empty blocker view while keeping its count zero. The kernel writes zero to unoccupied texels. Its signed subarea test assigns a shared edge to one triangle. Plane depth uses the supplied unit sample, with both bias and radius included. Rounding near edges and channel thresholds still needs explicit comparison with the CPU plate.
 
+## Run resident DirectCompute passes
+
+Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP, Pyro, skinning and baking. The [DirectCompute guide](../../docs/direct-compute.md) covers packet layouts, GPU pressure solving, skinned blockers, the final readback and the independent CPU oracle. The queue checks shader model 6.6 without requiring DXR. The existing [ray query](../../docs/dxr-query.md) still checks DXR separately.
+
+## Chain Vulkan compute passes
+
+Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
+
+## Prepare a Vulkan v1 frame
+
+Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecars and pack hardware instances without a graphics device. Use [render_frames](vk_frame.blood) for a bounded batch or [VkFrameRenderer](vk_frame_renderer.blood) for a stream of one extent. The [frame guide](../../docs/vulkan-frame.md) covers device ownership, [physical device identification](vk_frame_identity.blood), decoded centre layers and tightly packed RGBA8. Hardware requires an explicitly selected Windows x64 adapter and a dedicated process.
+
 ## Check the Vulkan kernel offline
 
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.

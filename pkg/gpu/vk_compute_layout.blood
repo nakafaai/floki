@@ -1,0 +1,151 @@
+namespace floki_gpu.vk_probe
+
+// Access describes the instructions of the reviewed module, not just
+// RWStructuredBuffer in the declaration. Scatter only reads particles.
+// Gather only reads the MAC fields. Correct reads and updates its field.
+@derive(Copy, Eq)
+priv enum Flow { Read, Write, Update }
+
+@derive(Copy, Eq)
+priv enum Contents {
+    Unused, Cells, Ranges, Markers, Prior, Field, Potential, Product, Displacement,
+    Scalars, Motion, Stencil, Pressure, Links, Receivers, Facets, Hemisphere, Texels, Pixels,
+}
+
+@derive(Copy)
+priv struct Slot {
+    slot: u32
+    bytes: u64
+    contents: Contents
+    flow: Flow = .Read
+}
+
+priv struct Shape {
+    groups: [u32; 3]
+    slots: Vec<Slot>
+}
+
+priv fn header_word(header: [u8], offset: u64) -> u64 {
+    std.bytes.load_u32_le(header, offset).to_u64()
+}
+
+priv fn linear_groups(n: u64) -> [u32; 3] {
+    [((n + 63) / 64).to_u32(), 1, 1]
+}
+
+// The generated index is tid.x + 65536 * tid.y. All full rows must
+// have exactly 1024 groups, including the row before a short final row.
+priv fn flip_shape(kernel: VkKernel, header: [u8]) -> Shape fails { QueryError } {
+    if header.len() != 64 { fail invalid_query("FlipConstants", header.len()) }
+    let x = header_word(header, 0)
+    let y = header_word(header, 4)
+    let z = header_word(header, 8)
+    if x == 0 || x > 128 || y == 0 || y > 128 || z == 0 || z > 128 {
+        fail invalid_query("FLIP grid", 0)
+    }
+    let cells = x * y * z
+    let markers = header_word(header, 16)
+    let per_cell = header_word(header, 24)
+    let y_base = (x + 1) * y * z
+    let z_base = y_base + x * (y + 1) * z
+    let faces = z_base + x * y * (z + 1)
+    if header_word(header, 12) != cells || header_word(header, 20) != faces ||
+        per_cell == 0 || per_cell > 8 || markers > per_cell * cells || markers % per_cell != 0 ||
+        header_word(header, 28) != y_base || header_word(header, 56) != z_base || header_word(header, 60) != 0 {
+        fail invalid_query("FLIP counts", markers)
+    }
+    for i in 8..14 {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(header, i * 4))
+        if !std.f32.is_finite(v) || ((i == 11 || i == 13) && v <= 0.0) ||
+            (i == 12 && (v < 0.0 || v > 1.0)) { fail invalid_query("FLIP constants", i) }
+    }
+    let grid = Slot { slot: 1, bytes: 16 * cells, contents: .Cells }
+    let ranges = Slot { slot: 2, bytes: 4 * cells, contents: .Ranges }
+    // Vulkan disallows empty descriptors. With zero markers the ranges
+    // must all be empty and the caller supplies one inert 32-byte row.
+    let particles = Slot { slot: 3, bytes: 32 * std.num.max(1, markers), contents: .Markers }
+    let prior = Slot { slot: 4, bytes: 4 * faces, contents: .Prior }
+    let field = Slot { slot: 5, bytes: 4 * faces, contents: .Field }
+    let potential = Slot { slot: 6, bytes: 4 * cells, contents: .Potential }
+    let n: u64 = match kernel {
+        .FlipProduct => cells,
+        .FlipGather => markers,
+        _ => faces,
+    }
+    if n == 0 { fail invalid_query("empty FLIP dispatch", 0) }
+    let count = (n + 63) / 64
+    let groups: [u32; 3] = [std.num.min(count, 1024).to_u32(), ((count + 1023) / 1024).to_u32(), 1]
+    let slots: Vec<Slot> = match kernel {
+        .FlipScatter => [grid, ranges, particles, Slot { flow: .Write, ..prior }, Slot { flow: .Write, ..field }],
+        .FlipProduct => [grid, ranges, potential, Slot { slot: 7, bytes: cells * 4, contents: .Product, flow: .Write }],
+        .FlipCorrect => [grid, Slot { flow: .Update, ..field }, potential],
+        .FlipGather => [Slot { flow: .Update, ..particles }, prior, field],
+        _ => fail .KernelMismatch,
+    }
+    Shape { groups, slots }
+}
+
+priv fn pyro_shape(kernel: VkKernel, header: [u8]) -> Shape fails { QueryError } {
+    if header.len() != 16 { fail invalid_query("PyroHeader", header.len()) }
+    let n = header_word(header, 0)
+    let pass: u64 = match kernel {
+        .PyroReaction => 1,
+        .PyroBuoyancy => 2,
+        .PyroPressure => 3,
+        _ => fail .KernelMismatch,
+    }
+    if n == 0 || n > 262144 || header_word(header, 4) != pass { fail invalid_query("Pyro layout", n) }
+    let a = Slot { slot: 1, bytes: n * 16, contents: if pass == 3 { .Stencil } else { .Scalars } }
+    let b = Slot { slot: 2, bytes: n * 16, contents: if pass == 3 { .Pressure } else { .Motion } }
+    let slots: Vec<Slot> = [a, b]
+    if pass == 3 { slots.push(Slot { slot: 3, bytes: n * 32, contents: .Links }) }
+    slots.push(Slot { slot: 4, flow: .Write, ..a })
+    slots.push(Slot { slot: 5, flow: .Write, ..b })
+    Shape { groups: linear_groups(n), slots }
+}
+
+priv fn bake_shape(header: [u8]) -> Shape fails { QueryError } {
+    if header.len() != 16 { fail invalid_query("BakeHeader", header.len()) }
+    let n = header_word(header, 0)
+    let blockers = header_word(header, 4)
+    let rays = header_word(header, 8)
+    if n == 0 || n > 262144 || blockers > 65536 || rays == 0 || rays > 256 ||
+        header_word(header, 12) > 1 || n * (rays + 3) * blockers > 268435456 {
+        fail invalid_query("bake layout", n)
+    }
+    Shape { groups: linear_groups(n), slots: [
+        Slot { slot: 1, bytes: 128 * n, contents: .Receivers },
+        Slot { slot: 2, bytes: std.num.max(16, 48 * blockers), contents: .Facets },
+        Slot { slot: 3, bytes: 16 * rays, contents: .Hemisphere },
+        Slot { slot: 4, bytes: 16 * n, contents: .Texels, flow: .Write },
+    ] }
+}
+
+priv fn shading_shape(kernel: VkKernel, header: [u8]) -> Shape fails { QueryError } {
+    let size: u64 = if kernel == .Diffuse { 96 } else { 176 }
+    if header.len() != size { fail invalid_query("FlokiUniforms", header.len()) }
+    let x = header_word(header, 0)
+    let y = header_word(header, 4)
+    if x == 0 || y == 0 || x > 65535 * 8 || y > 65535 * 8 || x * y > MAX_LOGICAL / 16 ||
+        header_word(header, 8) != 0 || header_word(header, 12) != 0 {
+        fail invalid_query("shader extent", 0)
+    }
+    let slots: Vec<Slot> = []
+    if kernel == .Diffuse { slots.push(Slot { slot: 1, bytes: x * y * 16, contents: .Pixels }) }
+    slots.push(Slot { slot: 2, bytes: x * y * 16, contents: .Pixels, flow: .Write })
+    Shape { groups: [((x + 7) / 8).to_u32(), ((y + 7) / 8).to_u32(), 1], slots }
+}
+
+priv fn compute_shape(kernel: VkKernel, header: [u8]) -> Shape fails { QueryError } {
+    match kernel {
+        .FlipScatter | .FlipProduct | .FlipCorrect | .FlipGather => flip_shape(kernel, header)?,
+        .PyroReaction | .PyroBuoyancy | .PyroPressure => pyro_shape(kernel, header)?,
+        .Bake => bake_shape(header)?,
+        .Diffuse | .Projection => shading_shape(kernel, header)?,
+    }
+}
+
+/// Derive the only valid group dimensions from the packed host constants.
+pub fn VkKernel.groups(kernel: VkKernel, uniforms: [u8]) -> [u32; 3] fails { QueryError } {
+    compute_shape(kernel, uniforms)?.groups
+}

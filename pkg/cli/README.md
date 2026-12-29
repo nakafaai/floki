@@ -179,6 +179,14 @@ For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit 
 
 The [ray query plan](ray_files.blood) reads the same source for all three targets. Run `floki shader-plan query TARGET` with `spirv`, `dxil` or `msl`, compile the result and run `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline), [DXIL](../../docs/dxr-query.md#cli-example) and [Metal](../../docs/metal-query.md#emit-and-verify-offline) examples.
 
+## Run a Windows compute diagnostic
+
+Use `floki direct-compute plan` to emit all 19 Slang build plans and `floki direct-compute audit DIRECTORY` to inspect the resulting files. `floki direct-compute oracle CASE` prints CPU reference words and the planned buffer and dispatch counts. Choose `all`, `flip`, `pyro`, `skin` or `bake`. The [DirectCompute guide](../../docs/direct-compute.md) gives the build sequence and comparison tolerances.
+
+Only `floki direct-compute run CASE DIRECTORY --enable-hardware INDEX` opens the selected DXGI adapter. Run it in a disposable process. The combined case keeps pressure vectors, intermediate gas fields and skinned bake blockers on the device. An error exits without a partial result. The GPU package uses the existing indirect-call grant. Its `verify` dependency is test-only.
+
+The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell gas input. Compile the reaction, buoyancy and pressure programs for SPIR-V, then run `floki device-compute vulkan DIRECTORY --enable-hardware INDEX`. It validates four gas streams and a two-cell pressure control after one submission. Use the ordinal from the Vulkan probe.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
@@ -316,6 +324,12 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ```
 
 Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), rejects cycles and exercises eight negative controls.
+
+## Build the Vulkan frame shader
+
+Use `floki shader-plan vk-frame spirv` for the self-contained ABI 1 source and the pinned argument order. Run `floki shader-audit vk-frame spirv DIRECTORY` on all three original files. The [Vulkan frame guide](../../docs/vulkan-frame.md#build-and-inspect-the-shader) gives the compiler identities and explains the two dispatches. Both commands are offline.
+
+Use `floki vk-frame inputs PROFILE FILE` to materialize the [calibration arguments](../../docs/vulkan-frame.md#reproduce-the-calibration-inputs). Use `floki vk-frame decode PROFILE FILE RAW_DIR OUT_DIR` to check previously captured RGBA8 offline. For a [device calibration](../../docs/vulkan-frame.md#run-a-device-calibration), `render` reserves a batch up front and `stream` measures growth on one renderer. Both require explicit hardware selection, a reserved Windows x64 adapter and a dedicated process.
 
 ## Keep guides aligned with code
 
