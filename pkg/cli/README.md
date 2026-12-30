@@ -382,6 +382,8 @@ The [reader](provenance_files.blood) expects an immutable directory. It rejects 
 
 Follow the [offline package guide](../../docs/candidate.md) to stage the executable, licenses, guides, lock and three examples. Run `floki candidate-plan TREE REVISION STAGE --ledger-sha256 SHA256` for the deterministic inventory. Exit 0 means the CPU preflight passed. Check `status` and `holds` separately. Replay the independently pinned evidence with `floki audit-candidate TREE REVISION STAGE --ledger-sha256 SHA256 EVIDENCE REVIEW --reviewed-sha256 SHA256`. An audit on hold exits 1. Neither command authorizes publication.
 
+For a Pure Blood tree, leave the retired adapter digests out of the review index and the two adapter comparison files out of `EVIDENCE`. The [candidate tests](candidate_evidence_tests.blood) check each exclusion independently. All four recorded device proofs remain required.
+
 ## Audit source types and package grants
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
