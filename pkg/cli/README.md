@@ -131,6 +131,10 @@ Run `floki torture list C50` to inspect a [progressive seam case](torture_fractu
 
 The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
 
+## Frame six measured contacts
+
+The [shutter](showcase_physics.blood) samples four odd ticks per 30 Hz frame. Each four-second view follows one simulated event. The [sail](showcase_physics_sail.blood) separates on the inspection bed and the [fender](showcase_physics_fender.blood) recoils under the platen. The [bow](showcase_physics_ocean.blood) rides a displaced spectral grid. The [tire](showcase_physics_wheel.blood) takes its load and traction from the front suspension. The final two views follow the [cargo bonds](showcase_physics_cargo.blood) and [water drops](showcase_physics_spray.blood).
+
 ## Check a two-camera fracture
 
 Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station_report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
