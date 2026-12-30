@@ -20,9 +20,13 @@ Only uncut geometric occluders use `solid: true`. Other supports need painted co
 
 ## Ordering covered hits
 
-The ink upload retains the 20-word header, 12-word triangle records and path offsets. Immediately after the path offsets, each triangle has seven private words. The first six encode three signed 64-bit lower coefficients in low-word-first order. The last is a conservative upper error in the same units. The tile directory remains addressed by header word 18.
+The ink upload retains the 20-word header, 12-word triangle records and path offsets. The path offsets are followed by one depth line per triangle, then three signed edge equations per triangle. Each line uses six words for three signed 64-bit lower coefficients in low-word-first order and one word for the conservative upper error. The tile directory remains addressed by header word 18.
 
-For each original triangle, the packer encloses the plane equation in binary64 with outward rounding. For the unnormalized camera ray through a sample, reciprocal forward depth is affine in the two integer eighth-pixel coordinates. The shared compute and inline ray query code evaluates `(c + x * a + y * b) / 2^48` with integer pairs. A direct hit wins only if its lower bound exceeds all competing slots' upper bounds. Coverage, sidedness and clips still decide which triangles participate. Off-support silhouette strokes still use their nearest boundary depth.
+The three edge equations test the original ray against the triangle in either winding. An interval containing zero admits both incident sides. Opposite certified signs exclude an outside ray. Both hardware candidates and the replay of triangles touching a boundary tile use this test, so rounding in the initial intersection cannot widen an outside edge.
+
+For each original triangle, the packer encloses the plane equation in binary64 with outward rounding. For the unnormalized camera ray through a sample, reciprocal forward depth is affine in the two integer eighth-pixel coordinates. The shared compute and inline ray query code evaluates the line with integer pairs. A direct hit wins only if its lower bound exceeds all competing slots' upper bounds. Coverage, sidedness and clips still decide which triangles participate. Off-support silhouette strokes still use their nearest boundary depth.
+
+The high bit of the depth error word selects eight additional fractional bits for representable lines. After evaluating the exact sample coordinate, the device rounds the lower endpoint down and the upper endpoint up to the common `2^48` scale. Steep lines retain the original scale when the finer coefficients would exceed the signed range. An interval that cannot be represented stays unresolved.
 
 An error word of zero means the plane cannot certify a comparison. Overlapping ranges across different charts, including true coincidences, produce evidence bit 30, no selected slot or witness, a miss depth and no bound paint. Explicitly authored shared seams retain their tie rule. Bit 31 continues to indicate accepted paint. Read the witness from the low 30 bits. The stored floating-point depth remains the measured hit in metres.
 
