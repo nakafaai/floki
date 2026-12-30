@@ -20,6 +20,7 @@ pub struct Hub {
     priv control_url: str = ""
     priv media_url: str = ""
     priv secure: bool
+    priv require_grant: bool
     priv handled: u64 = 0
     priv invalidated: bool = false
 }
@@ -58,7 +59,7 @@ pub fn Hub.new(config: CompanionServerConfig, move state: CompanionState, move h
     let lease = ControlLease.new<floki_interop.FrameKey>(scope, move actions)
     Hub {
         config: config.clone(), index: move index, scope: move scope, state: move state, host: move host,
-        ledger: move ledger, policy: move policy, lease: move lease, secure,
+        ledger: move ledger, policy: move policy, lease: move lease, secure, require_grant: secure,
     }
 }
 
@@ -73,7 +74,9 @@ pub fn Hub.issue(mut hub: Hub, subject: str, role: AccessRole, profile: GrantPro
     let request = GrantRequest {
         scope: hub.scope.clone(), role, rights: move rights, subject: subject.clone(), lifetime_seconds,
     }
-    hub.ledger.issue(profile, request)?
+    let issued = hub.ledger.issue(profile, request)?
+    hub.require_grant = true
+    issued
 }
 
 pub fn Hub.revoke(mut hub: Hub, grant: str) fails { AccessError } {
@@ -117,13 +120,13 @@ pub fn Hub.take_reset(mut hub: Hub) -> Option<ControlReset> {
 
 priv fn hub_authorize(mut hub: Hub, grant: str, proof: BrowserProof, right: AccessRight, epoch: Option<u64> = .None)
     needs { CompanionClock } fails { AccessError } {
-    if (hub.state.read_only || hub.config.read_only) && access_mutates(right) { fail .Forbidden }
+    if (hub.state.read_only || hub.config.read_only || hub.invalidated) && access_mutates(right) { fail .Forbidden }
     let request = AccessRequest { scope: hub.scope.clone(), grant_id: grant.clone(), right, lease_epoch: epoch }
     hub.ledger.authorize_browser(hub.policy, request, proof, mut hub.lease)?
 }
 
 priv fn hub_live(mut hub: Hub, grant: str, right: AccessRight) -> bool needs { CompanionClock } {
-    if (hub.state.read_only || hub.config.read_only) && access_mutates(right) { return false }
+    if (hub.state.read_only || hub.config.read_only || hub.invalidated) && access_mutates(right) { return false }
     let .Ok(now) = try access_now(mut hub.ledger) else { return false }
     let .Ok(token) = try access_token(hub.ledger, now, hub.policy, hub.scope, grant, right) else { return false }
     !access_local(token.claims.role)
@@ -142,42 +145,72 @@ priv fn subscribe(mut hub: Hub, conn: http.ConnId, grant: str, cursor: u64)
     true
 }
 
-priv fn send_events(state: CompanionState, mut viewer: Subscription) needs { http.SseHub } {
+priv struct PendingEvent {
+    priv cursor: u64
+    priv frame: http.SseFrame
+}
+
+priv struct Outbox {
+    priv conn: http.ConnId
+    priv cursor: u64
+    priv events: Vec<PendingEvent>
+}
+
+priv fn collect_events(state: CompanionState, viewer: Subscription) -> Vec<PendingEvent> {
     let newest = state.next_event_id - 1
     let oldest = if state.events.is_empty() { state.next_event_id } else { state.events[0].id }
     if viewer.cursor > newest || viewer.cursor < oldest - 1 {
         let reset = http.SseFrame {
             event: "reset", id: "$newest", data: "{\"reason\":\"resync_required\",\"cursor\":\"$newest\"}",
         }
-        if http.SseHub.push_to(viewer.conn, reset) { viewer.cursor = newest }
-        return
+        return [PendingEvent { cursor: newest, frame: move reset }]
     }
-    let sent: u64 = 0
+    let pending = Vec.new<PendingEvent>()
+    if viewer.cursor == newest { return pending }
     for event in state.events {
         if event.id <= viewer.cursor { continue }
         let frame = http.SseFrame { event: event.kind.clone(), id: "${event.id}", data: event.payload.clone() }
-        if !http.SseHub.push_to(viewer.conn, frame) { break }
-        viewer.cursor = event.id
-        sent += 1
-        if sent >= 16 { break }
+        pending.push(PendingEvent { cursor: event.id, frame: move frame })
+        if pending.len() == 16 { break }
     }
+    pending
 }
 
-priv fn hub_tick(mut hub: Hub) needs { http.SseHub, CompanionClock } {
+priv fn prepare_events(mut hub: Hub) -> Vec<Outbox> needs { http.SseHub, CompanionClock } {
     if (try hub.ledger.refresh_control(hub.policy, mut hub.lease)).is_err() { hub.lease.stop(.Revoked) }
     let viewers = std.mem.replace(mut hub.viewers, [])
+    let pending = Vec.new<Outbox>()
     for viewer in viewers {
-        let trusted_local = !hub.secure && viewer.grant.is_empty()
+        let trusted_local = !hub.require_grant && viewer.grant.is_empty()
         if !trusted_local && !hub_live(mut hub, viewer.grant, .Status) {
             http.SseHub.unsubscribe_all(viewer.conn)
             continue
         }
-        let next = viewer.clone()
-        send_events(hub.state, mut next)
-        hub.viewers.push(move next)
+        let events = collect_events(hub.state, viewer)
+        if !events.is_empty() { pending.push(Outbox { conn: viewer.conn, cursor: viewer.cursor, events: move events }) }
+        hub.viewers.push(viewer.clone())
     }
     let now = CompanionClock.now_ns()
     hub.tickets.retain { ticket => ticket.expires_ns > now }
+    pending
+}
+
+// push_to wakes the reactor. Blood requires the caller to release tracked
+// mutexes first. Advance only through frames accepted by the bounded queue.
+priv fn hub_tick(shared: std.sync.Shared<std.sync.Mutex<Hub>>) needs { http.SseHub, CompanionClock } {
+    let pending = std.sync.Shared.with_mutex(shared, { mut hub => prepare_events(mut hub) })
+    for batch in pending {
+        let cursor = batch.cursor
+        for item in batch.events {
+            if !http.SseHub.push_to(batch.conn, item.frame) { break }
+            cursor = item.cursor
+        }
+        std.sync.Shared.with_mutex(shared, { mut hub =>
+            for viewer in mut hub.viewers {
+                if viewer.conn == batch.conn && viewer.cursor == batch.cursor { viewer.cursor = cursor }
+            }
+        })
+    }
 }
 
 priv fn close_peer(mut hub: Hub, conn: http.ConnId) needs { http.SseHub } {

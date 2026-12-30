@@ -17,7 +17,7 @@ priv fn companion_routes(mut routes: http.RouterBuilder) fails { http.RouteConfl
     routes.add(.Get, "/health", ROUTE_HEALTH)?
     routes.add_stream(.Get, "/events", ROUTE_LEGACY_EVENTS)?
     routes.add_with_plan(.Post, "/rpc", ROUTE_RPC, .Buffer { max_bytes: .Some(MAX_BODY_BYTES) })?
-    routes.add(.Get, "/v1/sessions", ROUTE_SESSIONS)?
+    let _ = CompanionDiscovery.Http.Routes.register(mut routes, ROUTE_SESSIONS)?
     routes.add(.Post, "/v1/session", ROUTE_COOKIE)?
     routes.add_stream(.Get, "/v1/s/{id}/snapshot", ROUTE_SNAPSHOT)?
     routes.add_stream(.Get, "/v1/s/{id}/events", ROUTE_EVENTS)?
@@ -102,7 +102,7 @@ priv fn request_ingress(req: http.Request) -> Ingress fails { AccessError } {
 priv fn reject_request(req: http.Request) -> Option<http.Response> {
     if req.head.chunked { return .Some(http.Response.status(501)) }
     if req.head.content_length > MAX_BODY_BYTES { return .Some(http.Response.status(413)) }
-    if req.route_id == ROUTE_CONTROL && req.head.content_length > MAX_CONTROL_BYTES {
+    if (req.route_id == ROUTE_CONTROL || req.route_id == ROUTE_COOKIE) && req.head.content_length > MAX_CONTROL_BYTES {
         return .Some(http.Response.status(413))
     }
     if req.method() == .Post {
@@ -139,7 +139,7 @@ priv fn stream_events(mut hub: Hub, meta: http.RequestMeta, client: Ingress, que
 priv fn legacy_call(mut hub: Hub, req: http.Request, client: Ingress) -> http.Outcome
     needs { std.sys.Fs, CompanionClock } fails { AccessError } {
     let body = std.text.from_utf8_slice(req.body_bytes()) catch { _ => fail .Scope }
-    if !client.grant.is_empty() || hub.secure {
+    if !client.grant.is_empty() || hub.require_grant || hub.invalidated {
         let frame = std.json.decode<RpcRequestFrame>(body) catch { _ => fail .Scope }
         let right: AccessRight = match frame.method {
             "stepping.enable" | "stepping.disable" | "stepping.step_frame" | "stepping.continue_frame" => .Step,
@@ -147,7 +147,8 @@ priv fn legacy_call(mut hub: Hub, req: http.Request, client: Ingress) -> http.Ou
             "stepping.status" | "preview.status" | "companion.methods" | "rpc.discover" => .Status,
             _ => .Inspect,
         }
-        hub_authorize(mut hub, client.grant, client.proof, right)?
+        if hub.invalidated && access_mutates(right) { fail .Forbidden }
+        if !client.grant.is_empty() || hub.require_grant { hub_authorize(mut hub, client.grant, client.proof, right)? }
     }
     let tick = hub.state.stepping.tick
     let response = dispatch_rpc_persisted(mut hub.state, mut hub.host, hub.config.ledger_path, body)
@@ -155,14 +156,36 @@ priv fn legacy_call(mut hub: Hub, req: http.Request, client: Ingress) -> http.Ou
     json_reply(200, move response)
 }
 
-priv fn session_cookie(mut hub: Hub, client: Ingress) -> http.Outcome needs { CompanionClock } fails { AccessError } {
-    if !hub.secure || client.cookie || client.proof.origins.is_empty() || client.proof.csrf.len() != 1 {
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GrantExchange {
+    priv bearer: str
+}
+
+priv fn session_cookie(mut hub: Hub, client: Ingress, body: [u8]) -> http.Outcome needs { CompanionClock } fails { AccessError } {
+    if !hub.secure || client.proof.origins.len() != 1 || client.proof.csrf.len() != 1 || body.len() > MAX_CONTROL_BYTES {
         fail .Forbidden
     }
-    hub_authorize(mut hub, client.grant, client.proof, .Status)?
-    let value: view str = client.bearer.expose()
+    // A replacement file may arrive with a stale cookie. Only the new
+    // grant and its own CSRF proof can authorize the new session.
+    let bearer = if client.cookie || client.grant.is_empty() {
+        let exchange = std.json.decode_bytes<GrantExchange>(body) catch { _ => fail .InvalidGrant }
+        std.Redacted.new(exchange.bearer)
+    } else {
+        if !std.bytes.eq(body, "{}") { fail .InvalidGrant }
+        client.bearer.clone()
+    }
+    let value: view str = bearer.expose()
+    if value.is_empty() || value.len() > 4096 { fail .InvalidGrant }
+    hub_authorize(mut hub, floki_verify.origin_digest(value), client.proof, .Status)?
     let cookie = http.Cookie.format("__Host-floki", value, http.CookieOptions { same_site: .Strict }) ?? fail .InvalidGrant
     .Reply(http.Response.status(204).with_header("Set-Cookie", cookie))
+}
+
+priv fn login_response() -> http.Outcome {
+    let .Ok(page) = try sign_in_page() else { return .Reply(http.Response.status(500)) }
+    .Reply(http.Response.text(200, html.Html.into_str(move page)).with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", sign_in_policy()))
 }
 
 priv fn handle_route(mut hub: Hub, meta: http.RequestMeta, req: http.Request)
@@ -175,10 +198,12 @@ priv fn handle_route(mut hub: Hub, meta: http.RequestMeta, req: http.Request)
     }
     if !client.fetch_site.is_empty() && client.fetch_site != "none" && !client.proof.same_origin_fetch { fail .Origin }
     if client.cookie && !hub.secure { fail .WrongChannel }
-    // Local command-line compatibility is confined to the cleartext
-    // loopback inspector. The secure profile always requires a grant.
-    let local = !hub.secure && client.grant.is_empty() && req.route_id <= ROUTE_RPC
-    if !local && req.route_id != ROUTE_SOCKET {
+    if req.route_id == ROUTE_COOKIE { return session_cookie(mut hub, client, req.body_bytes())? }
+    if req.route_id == ROUTE_INDEX && hub.secure && (client.grant.is_empty() ||
+        (client.cookie && !hub_live(mut hub, client.grant, .Status))) { return login_response() }
+    // Never fall back to the unauthenticated inspector after minting a grant.
+    let local = !hub.require_grant && client.grant.is_empty() && req.route_id <= ROUTE_RPC
+    if !local {
         let right: AccessRight = if req.route_id == ROUTE_SNAPSHOT || req.route_id == ROUTE_MEDIA { .Pixels } else { .Status }
         hub_authorize(mut hub, client.grant, client.proof, right)?
     }
@@ -186,25 +211,26 @@ priv fn handle_route(mut hub: Hub, meta: http.RequestMeta, req: http.Request)
         req.param(0) != .Some(hub.scope.session.clone()) { fail .Scope }
     match req.route_id {
         ROUTE_INDEX => {
-            let page = render_dashboard(hub.state, hub.host)
+            let inspect = local || hub_live(mut hub, client.grant, .Inspect)
+            let pin = !hub.state.read_only && !hub.invalidated && (local || hub_live(mut hub, client.grant, .Pin))
+            let .Ok(document) = try dashboard_document(hub.state, hub.host, inspect, pin, local && !hub.invalidated) else {
+                return .Reply(http.Response.status(500))
+            }
+            let page = html.Html.into_str(move document)
             .Reply(http.Response.text(200, move page).with_content_type("text/html; charset=utf-8")
                 .with_header("Content-Security-Policy", "${dashboard_policy()}; frame-ancestors 'none'"))
         },
         ROUTE_HEALTH => .Reply(http.Response.json(200, hub.state.health(hub.host.config.mode, hub.config.port))),
         ROUTE_LEGACY_EVENTS | ROUTE_EVENTS => stream_events(mut hub, meta, client, req.query())?,
         ROUTE_RPC => {
-            if local && !client.fetch_site.is_empty() && (client.proof.origins.len() != 1 || !client.proof.same_origin_fetch) {
+            if local && (!client.fetch_site.is_empty() || !client.proof.origins.is_empty()) &&
+                (client.proof.origins.len() != 1 || !client.proof.same_origin_fetch ||
+                    req.header("X-Floki-Client") != .Some("inspector-v1")) {
                 fail .Origin
             }
             legacy_call(mut hub, req, client)?
         },
-        ROUTE_SESSIONS => {
-            let id = std.json.encode(hub.scope)
-            let revision = hub.state.revision
-            let cursor = hub.state.next_event_id - 1
-            json_reply(200, "{\"version\":1,\"sessions\":[{\"scope\":$id,\"revision\":\"$revision\",\"controlOrigin\":${std.json.encode(hub.control_url)},\"mediaOrigin\":${std.json.encode(hub.media_url)},\"cursor\":\"$cursor\",\"readOnly\":${hub.state.read_only}}]}")
-        },
-        ROUTE_COOKIE => session_cookie(mut hub, client)?,
+        ROUTE_SESSIONS => .Reply(directory_response(hub, req)),
         ROUTE_SNAPSHOT | ROUTE_MEDIA => hub_media(mut hub, meta.conn_id, client.grant, req.route_id == ROUTE_SNAPSHOT)?,
         ROUTE_SOCKET => .Reply(http.Response.status(426)),
         ROUTE_CONTROL => {
@@ -226,10 +252,10 @@ priv layer CompanionExchange(shared: std.sync.Shared<std.sync.Mutex<Hub>>, handl
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let request = req
-        std.sync.Shared.with_mutex(shared, { mut hub =>
+        let (response, stop) = std.sync.Shared.with_mutex(shared, { mut hub =>
             hub.handled += 1
-            if hub.config.max_requests > 0 && hub.handled >= hub.config.max_requests { handle.shutdown() }
-            handle_route(mut hub, meta, request) catch {
+            let stop = hub.config.max_requests > 0 && hub.handled >= hub.config.max_requests
+            let response = handle_route(mut hub, meta, request) catch {
                 AccessError.Limit => .Reply(http.Response.status(429)),
                 AccessError.Lease => .Reply(http.Response.status(409)),
                 AccessError.Scope => .Reply(http.Response.status(400)),
@@ -237,7 +263,10 @@ priv layer CompanionExchange(shared: std.sync.Shared<std.sync.Mutex<Hub>>, handl
                     AccessError.Expired | AccessError.Revoked | AccessError.ClockRegression | AccessError.WrongChannel |
                     AccessError.Forbidden => .Reply(http.Response.status(403)),
             }
+            (move response, stop)
         })
+        if stop { handle.shutdown() }
+        response
     }
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -258,7 +287,7 @@ priv layer CompanionExchange(shared: std.sync.Shared<std.sync.Mutex<Hub>>, handl
 priv layer CompanionTicker(shared: std.sync.Shared<std.sync.Mutex<Hub>>): http.Ticker
     needs { http.SseHub, CompanionClock } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
-        std.sync.Shared.with_mutex(shared, { mut hub => hub_tick(mut hub) })
+        hub_tick(shared)
         .Continue
     }
 }
