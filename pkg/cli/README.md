@@ -8,6 +8,12 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+## Audit a workspace change
+
+Run [the workspace checks](../../README.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. An import in the other direction would create a cycle. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
+
+Use `git diff --name-only --no-renames BASE...HEAD > changed.txt` with the review base in place of `BASE`, then run `./floki check-docs changed.txt`. A change to the CLI needs this guide. A change to the dependency lock needs the root guide. See [the guide selection rules](doc_gate.blood) for other paths.
+
 ## Record a decision and replay both outcomes
 
 Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `escape` does not exist. The command records the player's route and an alternate decision at the same seed. It restores a checkpoint in each simulation and checks the resulting state against continuous play. The JSON response includes `plan_sha256`. Keep this value separately from the directory.
