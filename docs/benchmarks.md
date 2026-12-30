@@ -2,19 +2,19 @@
 
 See [ADR 0004](adr/0004-gpu-unified-physics.md) for the device residency contract and the evidence required to add a solver result.
 
-## Reproduce the v0.2.0 physics checks
+## Reproduce the physics checks
 
 The [catalog](../pkg/verify/torture_plan.blood) defines 160 cases. Each run advances a five-second clock at 240 Hz. One CPU pass through every case advances 192,000 ticks. Intact twins, corrupted inputs and other controls run separately. A case number in either GPU column means that a physical GPU completed the dispatches and the returned history passed the reader. A shader compile, a buffer produced on the CPU or a rendered view of that buffer does not count as a device solve.
 
 | Solver | Full CPU trajectories | RTX 4070 Ti, D3D12 | M3 Pro, Metal |
 | --- | --- | --- | --- |
 | [Sheet and drape](../pkg/cli/torture_cloth.blood), [folds and layered fabrics](../pkg/cli/torture_layer_patterns_tests.blood), [impact](../pkg/cli/torture_impact_tests.blood) and [tearing](../pkg/cli/torture_tear_tests.blood) | C01 through C61 | C01 and C43 | C01 and C43 |
-| [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | CPU only | CPU only |
+| [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | S01 | No measurement |
 | [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 | O01 |
-| [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | CPU only | CPU only |
+| [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | V01 and V02 | No measurement |
 | [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I07 | I07 |
-| [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | CPU only | CPU only |
-| [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | CPU only | CPU only |
+| [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | R01 and R07 | No measurement |
+| [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | E01 and E02 | No measurement |
 
 Run these from the workspace with the matching Blood 0.0.26 standard library. The first test command excludes all device cases. The second requires a reserved supported device and selects its native backend.
 
@@ -23,12 +23,29 @@ blood pkg fetch
 blood --frozen check
 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_*_tests.blood
 blood --frozen --read-only-store test --release --engine native --show-output --tag hardware \
-  pkg/cli/torture_device_tests.blood pkg/cli/torture_resident_tests.blood pkg/cli/particle_device_tests.blood
+  pkg/cli/torture_device_tests.blood pkg/cli/torture_resident_tests.blood \
+  pkg/cli/torture_dynamics_device_tests.blood pkg/cli/particle_device_tests.blood
 ```
 
 The [particle tests](../pkg/cli/particle_device_tests.blood) exercise pool saturation, expiry, reuse and collision on both devices. They cover 36 dispatches over three ticks plus 12 for a collision with one death and two births. These short tests are separate from E01 through E08.
 
 ### Device observations
+
+The [dynamics tests](../pkg/cli/torture_dynamics_device_tests.blood) added after [v0.2.0](https://github.com/nakafaai/floki/releases/tag/v0.2.0) ran at [`e6bcb72`](https://github.com/nakafaai/floki/commit/e6bcb72c71f6f1550c2fac1aa19b7999421380fd). The table shows the D3D12 dispatch and fence counts on an RTX 4070 Ti with driver 621.47. The device retained its state for all 1,200 ticks of each case.
+
+| Case | Dispatches | Fences | First observed event |
+| --- | ---: | ---: | --- |
+| S01 | 3,600 | 29 | Rebound on tick 145 |
+| R01 | 1,200 | 10 | Support contact on tick 1 |
+| R07 | 1,200 | 10 | Lintel bond breaks on tick 28 |
+| V01 | 1,200 | 10 | Drive force falls from a peak on tick 2 |
+| V02 | 1,200 | 10 | Braking force falls from a peak on tick 29 |
+| E01 | 6,000 | 48 | Leading edge crosses 1.2 m on tick 77 |
+| E02 | 2,400 | 19 | Hot smoke reaches 0.4 m on tick 118 |
+
+S01 compares each node with an independent trajectory. Both rigid stacks reproduce every integer state byte. The vehicle reader reconstructs contact from the chassis and wheel histories. The [transport kernels](../pkg/continuum/README.md#compute-contract) reduce liquid and gas observations on the GPU. Each observation matches the reference, as does each byte of the final field. Changing one mass unit at tick 601 fails both readers even when the final fields remain intact.
+
+### Earlier device observations
 
 At [`1c97eae`](https://github.com/nakafaai/floki/commit/1c97eae89ec54d28e1c925ce968afd4eb9a4bf28), both backends reproduced all 1,200 scalar checkpoints of C01. The 300-vertex sheet first touched the sphere on tick 231. The decoded FCS1 stream contained 17,404,800 bytes with SHA-256 `e07663c2ea2d74004eedea80d5d656056ec0ed414ca76669851fa4588d658497`. The two drivers grouped the work differently. These timings describe one capture per device and cannot establish a relative speed.
 
