@@ -18,6 +18,8 @@ Run `floki torture list` for the ordered JSON catalog of [physics cases](../veri
 
 The [geometric checks](torture_cloth_sweeps.blood) sweep nonincident vertices and edges over linear tick paths. The [controls](torture_cloth_tests.blood) accept the untouched sheet and reject a folded corner passing through an interior face, even when both endpoints are clear. These CPU checks cover the 1 mm penetration limit, strain, pin motion, mass and profile symmetry. Tearing, self-contact response and device measurements require separate tests.
 
+During each active tick the [contact measurement](torture_cloth_metrics.blood) includes both endpoints and the moving triangle faces between them. The solver subdivides each linear path until a sampled depth is within 0.00001 mm of the peak. A separate geometric bound must certify the 1 mm limit. An interval still unresolved after 16 subdivisions fails verification.
+
 ## Built-in module help
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
