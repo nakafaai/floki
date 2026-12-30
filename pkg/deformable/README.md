@@ -12,6 +12,12 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 - **Tetrahedral soft bodies (`tet_soft.blood`):** 3D Stable Neo-Hookean FEM (`Young's modulus` Pa, `Poisson's ratio`, density `kg/m^3`, deformation gradient `F`, `J = det(F)`, shifted Lame parameters `mu`/`lambda`) with implicit projected-Newton integration, strict inversion protection (`det(F) > 0`), volume preservation, and `floki_sim_core` barrier contact + two-way `CouplingImpulse` emission on `PhysicsChannel.SoftBody`.
 - **Cosserat elastic rod hair and fur (`cosserat_hair.blood`):** unit-quaternion Cosserat rod segments with stretch/shear and Darboux bend/twist stiffness, kinematic moving root attachment, aerodynamic drag, wetness mass scaling, solid obstacle barrier contact, and two-way `CouplingImpulse` emission on `PhysicsChannel.Hair`.
 
+## Drive a tetrahedral recovery trial
+
+[`TetDynamics`](tet_kernels.blood) uses the Stable Neo-Hookean element law from [`tet_soft.blood`](tet_soft.blood), lumped mass, damped symplectic Euler, unilateral tool contact and equal and opposite normal impulses at matched material samples. This explicit integrator is separate from the projected Newton solver in `TetSoftBody.step_tick`. Contacts here are frictionless and require corresponding material samples.
+
+[`TetBatch`](tet_kernels_pack.blood) packs the rest elements, node boundaries, ordered corner incidence and tick inputs for [`tet_solver_source`](tet_kernels_source.blood). Dispatch `floki_tet_force` per element, then `floki_tet_predict` and `floki_tet_resolve` per node with a barrier between stages. Copy each resolved state before reuse. Check the returned positions, velocities, impulses and clocks against the reference before accepting device output.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
