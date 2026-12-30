@@ -17,6 +17,26 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 - **Swept platformer controller (`Platformer2D`):** Minkowski-expanded swept AABB (rejecting zero-duration grazing corners while retaining simultaneous diagonal inward entries) and exact 6-half-space Cyrus-Beck box-vs-finite-segment slope sweep (reversal-symmetric with full endpoint footprint coverage and zero phantom ledges), plus coyote time, zero-or-positive jump buffer, variable jump release, one-way semi-solid platforms with drop-through exclusion, and slope angle clamping.
 - **Bit-exact replay (`v2`):** `PhysicsWorld2D.state_blake3_hex` hashes canonical IEEE-754 solver configuration, full body state (including `gravity_scale`, pending forces/torques, sleep timers, COM, and collision shapes), contacts, full joint parameters/impulses, and sorted warm-start cache.
 
+### Contact island compute recipe
+
+[Island inputs](island_kernels.blood) pack the centered, rotation-locked disks, one optional symmetric capsule and center-to-center distance joints used by the eight island trials. This frictionless, zero-gravity recipe supports a stationary wall or a rotating pivot. The CPU oracle is `PhysicsWorld2D.step` at 240 Hz.
+
+[The HLSL and Metal generators](island_kernels_source.blood) share the entry `floki_islands_step`. Dispatch one 64-lane group per tick. The opening sweep and buffer transfers use multiple lanes. One lane advances dependent microsteps in stable constraint order.
+
+| Binding | Little-endian layout |
+| --- | --- |
+| `t0` / Metal 0 | Rebind one 32-byte drive row per tick. It holds the clock, orbital velocity, hub or chain impulse in velocity units, link cut and pivot brake. |
+| `t1` / Metal 1 | Immutable 3,200-byte world with 16 header words, 33 body slots and 32 joint slots. |
+| `u0` / Metal 2 | 1,200 consecutive 5,200-byte rows. Order writes before the next dispatch reads the previous row. Retain all 6,240,000 bytes until completion. |
+
+| Operation | Device work | [Row checks](island_kernels_verify.blood) |
+| --- | --- | --- |
+| Drive and collision | Apply inputs, bound continuous approach, project onto finite capsule axes, collect speculative pairs | Tick, fault, microstep bounds, position, angle, velocity and contact geometry |
+| Components and constraints | Label dynamic components, wake them, assign colors and match cached features | Island and constraint counts, labels, endpoint order, color and 64-bit feature ID |
+| Dynamics | Warm start, solve normal and spring impulses, integrate, relax, update sleep and cache | Separation, impulses, approach velocity, sleep timers and flags |
+
+Each output row contains eight header words, 33 twelve-word bodies, 64 twelve-word contacts and 32 four-word joints. Unused slots are zero. `check_island_frame` compares a supplied row with the matching CPU tick, rejects missing or poisoned output and enforces a 0.5 mm position bound. The dispatch owner must separately establish adapter identity, synchronization and device execution.
+
 ## Sparse chunked tilemap and auto-tiling
 
 [tilemap.blood](tilemap.blood) implements `TileMap2D`:
