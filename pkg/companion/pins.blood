@@ -1,0 +1,173 @@
+namespace floki_companion
+
+priv fn resolve_pin_target(state: CompanionState, raw_target: str) -> (str, str) fails { floki_core.FlokiError } {
+    let clean = raw_target.trim()
+    if clean.is_empty() { fail .Invalid { field: "feedback.target" } }
+    let low = std.text.ascii_lower_str(clean)
+    for entity in state.entities {
+        if entity.stable_id == low || entity.id == clean {
+            return (entity.stable_id.clone(), entity.id.clone())
+        }
+    }
+    fail .Invalid { field: "feedback.target" }
+}
+
+priv fn prepare_pin(
+    state: CompanionState, target: str, note: str, severity: str = "info",
+    pose_override: Option<CameraPose> = .None, tick_override: Option<u64> = .None,
+) -> FeedbackPin fails { floki_core.FlokiError } {
+    if state.read_only { fail .Unsupported { feature: "companion.read_only" } }
+    if state.pins.len() >= MAX_PINS { fail .OutOfRange }
+    let clean_note = note.trim()
+    if clean_note.is_empty() || clean_note.len() > MAX_NOTE_BYTES || clean_note.contains("\0") {
+        fail .Invalid { field: "feedback.note" }
+    }
+    let sev = if severity.is_empty() { "info" } else { severity.trim() }
+    if !valid_severity(sev) { fail .Invalid { field: "feedback.severity" } }
+    let (stable_id, label) = resolve_pin_target(state, target)?
+    let pose = pose_override ?? state.camera_pose
+    if !pose.pos.is_finite() || !pose.target.is_finite() || !(pose.focal_mm >= 1.0 && pose.focal_mm <= 1000.0) ||
+        std.f64.abs(pose.roll_deg) > 360.0 {
+        fail .Invalid { field: "feedback.camera_pose" }
+    }
+    let tick = tick_override ?? state.stepping.tick
+    let time_ns = floki_core.time_at(floki_core.FrameIndex { value: tick }, .Hz240)?.value
+    let seq = state.pins.len() + 1
+    let pin_id = companion_stable_id(.Operation, state.session, "pin-$seq")?
+    let canonical = "${state.session}|${state.revision}|$seq|$tick|$stable_id|$sev|$clean_note|${std.json.encode(pose)}"
+    let pin = FeedbackPin {
+        pin_id,
+        sequence: seq,
+        session: state.session.clone(),
+        revision: state.revision,
+        tick,
+        time_ns,
+        target_stable_id: stable_id,
+        target_label: label,
+        camera_pose: pose,
+        severity: sev.clone(),
+        note: clean_note.clone(),
+        digest: companion_digest(canonical),
+    }
+    pin
+}
+
+priv fn publish_pin(mut state: CompanionState, pin: FeedbackPin) {
+    state.pins.push(pin.clone())
+    state.emit_event("pin", "{\"pin_id\":${std.json.encode(pin.pin_id)},\"sequence\":${pin.sequence},\"revision\":${pin.revision}}")
+}
+
+/// In-memory sessions have no sidecar. Durable callers use commit_pin.
+pub fn CompanionState.pin_feedback(
+    mut state: CompanionState, target: str, note: str, severity: str = "info",
+    pose_override: Option<CameraPose> = .None, tick_override: Option<u64> = .None,
+) -> FeedbackPin fails { floki_core.FlokiError } {
+    let pin = prepare_pin(state, target, note, severity, pose_override, tick_override)?
+    publish_pin(mut state, pin)
+    pin
+}
+
+pub fn CompanionState.list_pins(state: CompanionState, severity: str = "", limit: u64 = 256)
+    -> Vec<FeedbackPin> {
+    let cap = if limit == 0 || limit > MAX_PINS { 256 } else { limit }
+    let sev = severity.trim()
+    let out = Vec.new<FeedbackPin>()
+    for pin in state.pins {
+        if !sev.is_empty() && pin.severity != sev { continue }
+        out.push(pin.clone())
+        if out.len() >= cap { break }
+    }
+    out
+}
+
+/// Encode the current pin ledger with a deterministic SHA-256 content digest.
+priv fn encode_ledger(state: CompanionState, move pins: Vec<FeedbackPin>) -> str {
+    let body = PinLedger {
+        version: LEDGER_VERSION,
+        session: state.session.clone(),
+        world_digest: state.world_digest.clone(),
+        pins: move pins,
+        ledger_sha256: "",
+    }
+    let digest = companion_digest(std.json.encode(body))
+    body.ledger_sha256 = digest
+    std.json.encode(body)
+}
+
+pub fn CompanionState.encode_pin_ledger(state: CompanionState) -> str {
+    encode_ledger(state, state.pins.clone())
+}
+
+priv fn persist_ledger(path: str, payload: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    if payload.len() > MAX_BODY_BYTES { fail .OutOfRange }
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    staged.write_all(payload) catch {
+        error => {
+            std.sys.AtomicFile.abort(move staged)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+    let saved = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BODY_BYTES)?
+    if (saved.to_str() ?? "") != payload { fail .Invalid { field: "pin_ledger.readback" } }
+}
+
+// A concurrent writer or an ambiguous post-rename failure requires a reload.
+// Never overwrite a sidecar the current writer has not observed.
+priv fn commit_pin(mut state: CompanionState, pin: FeedbackPin, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    if state.read_only { fail .Unsupported { feature: "companion.read_only" } }
+    if path.is_empty() {
+        publish_pin(mut state, pin)
+        return
+    }
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail .Invalid { field: "pin_ledger.busy" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(path)? {
+        let prior = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BODY_BYTES)?
+        if (prior.to_str() ?? "") != state.encode_pin_ledger() { fail .Invalid { field: "pin_ledger.changed" } }
+    } else if !state.pins.is_empty() {
+        fail .Invalid { field: "pin_ledger.missing" }
+    }
+    let candidate = state.pins.clone()
+    candidate.push(pin.clone())
+    persist_ledger(path, encode_ledger(state, move candidate))?
+    publish_pin(mut state, pin)
+}
+
+/// Persist the deterministic pin ledger atomically alongside the session journal.
+pub fn CompanionState.save_pin_ledger(state: CompanionState, path: str)
+    -> () needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    if path.is_empty() { return }
+    if state.read_only { fail .Unsupported { feature: "companion.read_only" } }
+    persist_ledger(path, state.encode_pin_ledger())?
+}
+
+/// Load and integrity-verify an existing pin ledger into CompanionState.
+pub fn CompanionState.load_pin_ledger(mut state: CompanionState, path: str)
+    -> u64 needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    if path.is_empty() || !std.sys.Fs.exists(path)? { return 0 }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BODY_BYTES)?
+    let text = raw.to_str() catch { _ => fail .Invalid { field: "pin_ledger.utf8" } }
+    let ledger = std.json.decode<PinLedger>(text) catch { _ => fail .Invalid { field: "pin_ledger.json" } }
+    if ledger.version != LEDGER_VERSION || ledger.session != state.session || ledger.world_digest != state.world_digest {
+        fail .Invalid { field: "pin_ledger.header" }
+    }
+    let expected = ledger.ledger_sha256.clone()
+    let check = ledger.clone()
+    check.ledger_sha256 = ""
+    if companion_digest(std.json.encode(check)) != expected {
+        fail .Invalid { field: "pin_ledger.digest" }
+    }
+    if ledger.pins.len() > MAX_PINS { fail .OutOfRange }
+    for i in 0..ledger.pins.len() {
+        let pin = ledger.pins[i]
+        if pin.sequence != i + 1 || pin.session != state.session || pin.note.len() > MAX_NOTE_BYTES ||
+            !valid_severity(pin.severity) || pin.pin_id != companion_stable_id(.Operation, state.session, "pin-${i + 1}")? {
+            fail .Invalid { field: "pin_ledger.entry" }
+        }
+    }
+    state.pins = ledger.pins
+    state.pins.len()
+}
