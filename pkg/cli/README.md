@@ -36,6 +36,10 @@ During each active tick the [contact measurement](torture_cloth_metrics.blood) i
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `proof`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters with units and ranges, commands, and one verified example. The `--json` option returns the same structured `HelpTopic` record. An unknown topic exits 2 and includes a `"fix"` field in JSON mode.
 
+## Measure an elastic drape over a moving form
+
+[C02 through C12](torture_drape.blood) load a woven sheet from above. Air support leaves a net downward acceleration of 0.7 m/s². Moving forms make frictional contact until release at tick 961. Compare all 1,200 ticks against the [swept contact checks](torture_drape_ccd.blood), including paths whose endpoints are clear. Each vertex retains position, previous position, contact and the absolute tick in [the feedback stream](../cloth_xpbd/drape.blood).
+
 ## Replay the signal house escape
 
 In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
