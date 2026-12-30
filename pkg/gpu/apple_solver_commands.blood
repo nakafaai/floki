@@ -1,0 +1,115 @@
+namespace floki_gpu.apple_probe
+
+priv fn solver_pass(command: Object, plan: floki_gpu.SolverPlan, storage: SolverStorage,
+    samples: Option<SolverSamples>, first: u64, pass: u64) -> floki_gpu.SolverDispatch
+    needs { Runtime, Metal, RayMetal, SolverCounters } fails { ProbeError } {
+    let index = pass - first
+    let enc = solver_encoder(command, samples, index)?
+    selectors(enc, [c"endEncoding"])?
+    defer Metal.end(enc)
+    selectors(enc, [
+        c"setComputePipelineState:", c"setBuffer:offset:atIndex:", c"dispatchThreadgroups:threadsPerThreadgroup:",
+        c"waitForFence:", c"updateFence:",
+    ])?
+    // The previous command buffer has already retired at a batch boundary.
+    if index != 0 { Metal.await_fence(enc, storage.fence) }
+    let p = plan.passes[pass]
+    RayMetal.bind_pipeline(enc, storage.pipelines[p.program])
+    for i in p.first..p.end {
+        let v = plan.bindings[i]
+        RayMetal.bind_buffer(enc, storage.buffers[v.buffer], v.offset, v.slot)
+    }
+    let groups = Size { width: p.grid.x.to_u64(), height: p.grid.y.to_u64(), depth: p.grid.z.to_u64() }
+    let threads = Size { width: SOLVER_WIDTH, height: 1, depth: 1 }
+    if samples is .Some(s) && s.mode == .Dispatch {
+        selectors(enc, [c"sampleCountersInBuffer:atSampleIndex:withBarrier:"])?
+        SolverCounters.sample(enc, s.buffer, 2 * index, true)
+    }
+    RayMetal.dispatch(enc, move groups, move threads)
+    if samples is .Some(s) && s.mode == .Dispatch {
+        SolverCounters.sample(enc, s.buffer, 2 * index + 1, true)
+    }
+    Metal.update(enc, storage.fence)
+    floki_gpu.SolverDispatch { pass, program: p.program, tick: p.tick, grid: p.grid, barrier: true }
+}
+
+// A checkpoint owns a distinct byte range in staging. Its fence orders
+// the copy before the next compute pass can reuse a live list or counters.
+priv fn solver_copy(command: Object, storage: SolverStorage, outputs: [floki_gpu.SolverOutput])
+    needs { Runtime, Metal } fails { ProbeError } {
+    let .Some(enc) = Metal.encoder(command) else { fail .Missing { at: .Encoder } }
+    selectors(enc, [c"endEncoding"])?
+    defer Metal.end(enc)
+    selectors(enc, [c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", c"waitForFence:", c"updateFence:"])?
+    Metal.await_fence(enc, storage.fence)
+    for part in outputs {
+        Metal.copy(enc, storage.buffers[part.buffer], 0, storage.staging.object, part.offset, part.bytes)
+    }
+    Metal.update(enc, storage.fence)
+}
+
+priv struct SolverTrace {
+    dispatches: Vec<floki_gpu.SolverDispatch>
+    next_output: u64 = 0
+    completed: u64 = 0
+    ticks: Vec<u64> = []
+    first: Option<ClockAnchor> = .None
+}
+
+priv fn solver_record(command: Object, plan: floki_gpu.SolverPlan, storage: SolverStorage,
+    samples: Option<SolverSamples>, first: u64, end: u64, mut trace: SolverTrace)
+    needs { Runtime, Metal, RayMetal, SolverCounters } fails { ProbeError } {
+    selectors(command, [c"blitCommandEncoder", c"encodeSignalEvent:value:"])?
+    for pass in first..end {
+        let event = solver_pass(command, plan, storage, samples, first, pass)?
+        trace.dispatches.push(event)
+        let next = solver_checkpoint(plan.outputs(), trace.next_output, pass)
+        if next > trace.next_output {
+            solver_copy(command, storage, plan.outputs()[trace.next_output..next])?
+            trace.next_output = next
+        }
+    }
+}
+
+priv fn solver_completion(submitted: u64, signaled: u64) fails { floki_gpu.SolverError } {
+    // This shared event is private to the submission. A later signal cannot
+    // have overtaken us because only one command is in flight.
+    if signaled != submitted { fail .Incomplete }
+}
+
+priv fn solver_batch(host: QueryDevice, plan: floki_gpu.SolverPlan, storage: SolverStorage,
+    samples: Option<SolverSamples>, scale: MachTimebase, mut cost: Reservation,
+    mut trace: SolverTrace, mut timing: SolverTiming)
+    needs { Runtime, Metal, RayMetal, SolverCounters, std.Unsafe } fails { ProbeError, floki_gpu.SolverError } {
+    let .Some(pool) = Runtime.push() else { fail .Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let first = trace.completed
+    let end = first + std.num.min(SOLVER_BATCH, plan.dispatch_count() - first)
+    let begin = SolverCounters.now()
+    let command = owned_command(host.queue)?
+    defer Runtime.release(command)
+    solver_record(command, plan, storage, samples, first, end, mut trace)?
+    SolverCounters.signal(command, host.gate, end)
+    sample_usage(mut cost, memory_sample(host.memory), .Dispatch)?
+    timing.encode_ns += solver_elapsed(scale, begin, SolverCounters.now())?
+    if first == 0 && samples.is_some() { trace.first = .Some(solver_anchor(host.memory.device, scale)?) }
+    let wait = SolverCounters.now()
+    Metal.commit(command)
+    render_wait(command)?
+    let signaled = Metal.signaled(host.gate)
+    solver_completion(end, signaled)?
+    trace.completed = signaled
+    timing.wait_ns += solver_elapsed(scale, wait, SolverCounters.now())?
+    if samples is .Some(s) { solver_resolve(s, end - first, mut trace.ticks)? }
+    sample_usage(mut cost, memory_sample(host.memory), .Completion)?
+}
+
+priv fn solver_clocks(mut trace: SolverTrace, last: ClockAnchor) fails { floki_gpu.SolverError } {
+    let .Some(first) = trace.first else { fail .Timing { pass: 0 } }
+    let hz = solver_frequency(first, last)?
+    if trace.ticks.len() != trace.dispatches.len() * 2 { fail .Timing { pass: 0 } }
+    for i in 0..trace.dispatches.len() {
+        let clock = solver_clock(first, last, hz, i, trace.ticks[2 * i], trace.ticks[2 * i + 1])?
+        trace.dispatches[i].clock = .Some(clock)
+    }
+}
