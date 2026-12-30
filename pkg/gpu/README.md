@@ -277,9 +277,7 @@ Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine n
 
 [Solver plans](solver_dispatch.blood) own the initial bytes, shader source, ordered dispatches, bindings and readback ranges for one submission. Use `solver_sentinel(target, false, budget)` with `.Dxil` or `.MetalSource` to exercise 67 nonzero integers in two groups of 64. Each lane squares one value, reads its mirror and adds a lane term. The destination starts filled with `0xa5`. The control with `altered = true` changes the multiplier on the mirrored term from 17 to 19.
 
-Call `plan.validate(budget)` with the current budget before recording. Borrow `plan.buffers()` for the complete initial uploads. For each pass in `plan.passes()`, select `plan.kernels()[pass.program]` and bind `plan.bindings()[pass.first..pass.end]`. Slots 0 through 2 are constants, 3 through 5 are inputs and 6 through 13 are storage. Metal uses the slot directly. D3D12 numbers each class from zero.
-
-Order all storage accesses after every dispatch. Copy each output after its specified pass and barrier, then wait for completion before mapping. Record raw device clock ticks and frequency when available. Use `.None` for an unavailable clock. Keep compiler, device and driver records alongside the completion.
+Call `plan.validate(budget)` with the current budget before recording. Bind each pass's slices and order all storage accesses after every dispatch. Copy each output after its specified pass and barrier, then wait for completion before mapping. Record raw device clock ticks and frequency when available. Use `.None` for an unavailable clock. Keep compiler, device and driver records alongside the completion.
 
 `plan.verify(completion)` checks the selected recipe, including the changed arithmetic on a control run. Apply `solver_verify_sentinel(completion.readback)` separately to both runs. The unchanged program must pass and the control must fail. [CPU tests](solver_dispatch_tests.blood) check these contracts without submitting device work.
 
