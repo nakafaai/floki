@@ -1,0 +1,190 @@
+namespace floki_gpu.apple_probe
+
+/// The two outer reads bracket mach_absolute_time and Metal's paired sample.
+/// cpu and gpu retain the original MTLTimestamp values without unit conversion.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SolverAnchor {
+    pub perf_before_ns: u64
+    pub mach_before: u64
+    pub cpu: u64
+    pub gpu: u64
+    pub mach_after: u64
+    pub perf_after_ns: u64
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SolverTicks {
+    pub start: u64
+    pub end: u64
+}
+
+/// One committed command buffer covering [first, end). Its shared event
+/// signals fence. completed is the value observed after waitUntilCompleted.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SolverBatch {
+    pub first: u64
+    pub end: u64
+    pub fence: u64
+    pub completed: u64
+    pub submit_ns: u64
+    pub wait_start_ns: u64
+    pub wait_end_ns: u64
+    pub device_start_ns: Option<u64> = .None
+    pub device_end_ns: Option<u64> = .None
+    pub before: Option<SolverAnchor> = .None
+    pub after: Option<SolverAnchor> = .None
+    pub ticks: Vec<SolverTicks> = []
+}
+
+/// All host endpoints use std.perf.now_ns(). Only a complete set of mapped
+/// batch intervals can supply calibrated device spans for a run.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SolverTimeline {
+    pub upload_start_ns: u64
+    pub upload_end_ns: u64
+    pub readback_start_ns: u64
+    pub readback_end_ns: u64
+    pub sampling: SolverSampling
+    pub mach_numer: u32
+    pub mach_denom: u32
+    pub frequency: Option<u64> = .None
+    pub calibrated: bool = false
+    pub batches: Vec<SolverBatch>
+}
+
+priv fn solver_duration(start: u64, end: u64) -> u64 fails { ProbeError } {
+    if start == 0 || end <= start || end == std.u64.MAX { fail .Invalid { at: .Timestamp } }
+    end - start
+}
+
+// The host clock and Mach clock need not share an epoch. Maintain the
+// interval of possible perf times for the FIRST paired CPU stamp. Each
+// later sample constrains that same interval, even across a scheduling gap.
+@derive(Copy)
+priv struct ClockFit {
+    first: ClockAnchor
+    last: ClockAnchor
+    mach_units: bool
+    earliest: u64
+    latest: u64
+}
+
+priv fn solver_fit(scale: MachTimebase, previous: Option<ClockFit>, raw: SolverAnchor)
+    -> ClockFit fails { ProbeError } {
+    let point = clock_anchor(scale, raw.mach_before, raw.mach_after, raw.cpu, raw.gpu)?
+    let mach_units = raw.cpu >= raw.mach_before && raw.cpu <= raw.mach_after
+    let low = solver_elapsed(scale, 0, raw.mach_before)?
+    let high = solver_elapsed(scale, 0, raw.mach_after)?
+    // Allow one Mach quantum plus integer nanosecond conversion error.
+    let resolution = (scale.numer.to_u64() - 1) / scale.denom.to_u64() + 2
+    if raw.perf_before_ns <= resolution || raw.perf_after_ns < raw.perf_before_ns ||
+        raw.perf_after_ns > std.u64.MAX - resolution || point.cpu_ns == 0 {
+        fail .Invalid { at: .Timestamp }
+    }
+    let left = point.cpu_ns - low
+    let right = high - point.cpu_ns
+    if left > std.u64.MAX - raw.perf_before_ns || right > raw.perf_after_ns + resolution {
+        fail .Invalid { at: .Timestamp }
+    }
+    let earliest = raw.perf_before_ns + left - resolution
+    let latest = raw.perf_after_ns + resolution - right
+    if earliest > latest { fail .Invalid { at: .Timestamp } }
+    let .Some(fit) = previous else {
+        return ClockFit { first: point, last: point, mach_units, earliest, latest }
+    }
+    if mach_units != fit.mach_units || point.cpu_ns <= fit.last.cpu_ns || point.gpu <= fit.last.gpu {
+        fail .Invalid { at: .Timestamp }
+    }
+    let delta = point.cpu_ns - fit.first.cpu_ns
+    if delta > std.u64.MAX - fit.latest { fail .Invalid { at: .Timestamp } }
+    let lower = std.num.max(earliest, fit.earliest + delta)
+    let upper = std.num.min(latest, fit.latest + delta)
+    if lower > upper { fail .Invalid { at: .Timestamp } }
+    ClockFit { first: fit.first, last: point, mach_units, earliest: lower - delta, latest: upper - delta }
+}
+
+// Use the two anchors local to this submission. Subtract the raw epochs
+// before multiplying. Never reconstruct an endpoint from prior durations
+// or the rounded, run-wide frequency stored in SolverClock.
+priv fn solver_offset(first: ClockAnchor, last: ClockAnchor, tick: u64, pass: u64)
+    -> u64 fails { floki_gpu.SolverError } {
+    if tick < first.gpu || tick > last.gpu || last.gpu <= first.gpu || last.cpu_ns <= first.cpu_ns {
+        fail .Timing { pass }
+    }
+    let product = std.u64.mul_wide(tick - first.gpu, last.cpu_ns - first.cpu_ns)
+    let (ns, _) = std.u64.div_rem_wide(product, last.gpu - first.gpu) catch { _ => fail .Timing { pass } }
+    ns
+}
+
+priv fn solver_device_span(mut batch: SolverBatch, fit: ClockFit, first: ClockAnchor, last: ClockAnchor)
+    -> bool fails { floki_gpu.SolverError } {
+    let pass = batch.first
+    let base = first.cpu_ns - fit.first.cpu_ns
+    let start = base + solver_offset(first, last, batch.ticks[0].start, pass)?
+    let end = base + solver_offset(first, last, batch.ticks[batch.ticks.len() - 1].end, pass)?
+    // The fit has already checked latest + (last.cpu_ns - fit.first.cpu_ns).
+    // An impossible window is an error. If uncertainty alone crosses a
+    // boundary, preserve the raw observations and withhold both endpoints.
+    if end < start || end - start > batch.wait_end_ns - batch.submit_ns ||
+        fit.latest + start < batch.submit_ns || fit.earliest + end > batch.wait_end_ns {
+        fail .Timing { pass }
+    }
+    if end == start || fit.earliest + start < batch.submit_ns || fit.latest + end > batch.wait_end_ns {
+        return false
+    }
+    let origin = fit.earliest + (fit.latest - fit.earliest) / 2
+    batch.device_start_ns = .Some(origin + start)
+    batch.device_end_ns = .Some(origin + end)
+    true
+}
+
+priv fn solver_clocks(mut timeline: SolverTimeline, mut events: Vec<floki_gpu.SolverDispatch>)
+    fails { ProbeError, floki_gpu.SolverError } {
+    let _ = solver_duration(timeline.upload_start_ns, timeline.upload_end_ns)?
+    let _ = solver_duration(timeline.readback_start_ns, timeline.readback_end_ns)?
+    let scale = MachTimebase { numer: timeline.mach_numer, denom: timeline.mach_denom }
+    let previous = timeline.upload_end_ns
+    let next: u64 = 0
+    let fit: Option<ClockFit> = .None
+    for b in timeline.batches {
+        if b.first != next || b.end <= b.first || b.end - b.first > SOLVER_BATCH || b.end > events.len() || b.fence != b.end ||
+            b.completed != b.fence { fail .Incomplete }
+        if b.submit_ns < previous || b.wait_start_ns < b.submit_ns || b.wait_end_ns <= b.wait_start_ns {
+            fail .Timing { pass: next }
+        }
+        next = b.end
+        if timeline.sampling == .Unavailable {
+            if b.before.is_some() || b.after.is_some() || !b.ticks.is_empty() { fail .Timing { pass: b.first } }
+            previous = b.wait_end_ns
+            continue
+        }
+        let .Some(before) = b.before else { fail .Timing { pass: b.first } }
+        let .Some(after) = b.after else { fail .Timing { pass: b.first } }
+        if before.perf_before_ns < previous || before.perf_after_ns > b.submit_ns || after.perf_before_ns < b.wait_end_ns ||
+            b.ticks.len() != b.end - b.first { fail .Timing { pass: b.first } }
+        fit = .Some(solver_fit(scale, fit, before)?)
+        fit = .Some(solver_fit(scale, fit, after)?)
+        previous = after.perf_after_ns
+    }
+    if next == 0 || next != events.len() || previous > timeline.readback_start_ns { fail .Incomplete }
+    let .Some(measured) = fit else { return }
+    let hz = solver_frequency(measured.first, measured.last)?
+    timeline.frequency = .Some(hz)
+    timeline.calibrated = true
+    for b in mut timeline.batches {
+        let .Some(a) = b.before else { fail .Timing { pass: b.first } }
+        let .Some(z) = b.after else { fail .Timing { pass: b.first } }
+        let first = clock_anchor(scale, a.mach_before, a.mach_after, a.cpu, a.gpu)?
+        let last = clock_anchor(scale, z.mach_before, z.mach_after, z.cpu, z.gpu)?
+        for i in b.first..b.end {
+            let pair = b.ticks[i - b.first]
+            let clock = solver_clock(first, last, hz, i, pair.start, pair.end)?
+            events[i].clock = .Some(clock)
+        }
+        if !solver_device_span(mut b, measured, first, last)? { timeline.calibrated = false }
+    }
+}

@@ -14,11 +14,15 @@ Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `
 
 Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof_command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
 
-Choose `fps-horror`, `metroidvania`, `rts-city`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
+
+## Compare a resident cloth run
+
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture_device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture_timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.
 
 ## Check a moving sphere against a pinned sheet
 
@@ -94,6 +98,10 @@ In the [district simulation](proof_delta.blood), the player places a work distri
 ## Inspect a forest take
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
+
+## Compare a torn seam with an intact sheet
+
+The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
 
 ## Check a two-camera fracture
 
@@ -316,11 +324,23 @@ For `mineral_reflection`, the [camera control](solar_check.blood) places black s
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
+## Take off and meet the patrol boat
+
+The [trainer](proof_convoy.blood) accelerates on four wheels. Its gear transfers road impulses into the aircraft. Pull up at tick 221 and ease at tick 372. Hold the starboard aileron for 132 ticks at tick 504 or delay the turn until tick 792. At the first abeam crossing, the aircraft must be airborne and unstalled, at least 6 m high, within 4 m horizontally and within 12.5 m of the vessel. Seed 4197 reaches the corridor at tick 1,165. The late turn misses it.
+
+Each [scene](proof_convoy_scene.blood) records the flight controls, wheel loads, camera and the displaced sea under the moving hull and propeller. Restore the ground roll, climb and approach from ticks 160, 480 and 960 to check each remaining input sequence against the full take.
+
 ## Follow a tow release with two cameras
 
 [The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
 
+## Check contact after the release
+
+The [hawser solver](proof_beacon_contact.blood) sweeps the tension spans, fitted braid and free eye against both moving vessels at 240 Hz. Contact transfers linear and angular impulse. The [clearance tests](proof_beacon_contact_tests.blood) cover each tick and all four shutter samples of every frame on the release and hold routes.
+
 ## Reproduce a five-second film study
+
+The [camera](film_camera.blood) checks each readback against [the strip's total dispatch groups](../gpu/film.blood). Each tile rounds up separately, including when a strip has an odd width. The absolute pixel indices still cover the requested rows exactly once.
 
 A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
 
@@ -375,7 +395,7 @@ floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 -
 
 ## Mix the recorded harbor cues
 
-The [sound mixer](showcase_sound.blood) places the machinery, water and Foley stems on the same 48 kHz stereo clock as the rescue. At frame 270, the hook and relay meet at stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the float master for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
+The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
 
 ## Encode a Windows test pair
 
@@ -443,6 +463,8 @@ Follow the [offline package guide](../../docs/candidate.md) to stage the executa
 For a Pure Blood tree, leave the retired adapter digests out of the review index and the two adapter comparison files out of `EVIDENCE`. The [candidate tests](candidate_evidence_tests.blood) check each exclusion independently. All four recorded device proofs remain required.
 
 ## Audit source types and package grants
+
+The [source inventory](source_audit.blood) pins the GPU manifest, including the [Metal counter and event calls](../../docs/source-boundary.md#apple-host-calls). The inventory checks which calls a build may use. A timing report still needs samples from the target device.
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 

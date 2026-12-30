@@ -4,6 +4,26 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Run a solver on Direct3D 12
+
+On Win64, pass a sealed DXIL [solver plan](solver_dispatch.blood) and a [`DxQueryRequest`](dx_query.blood) to [`solver_windows(request, plan)`](dx_solver_dispatch.blood). Select the reserved hardware adapter by index, set a buffer budget and a timeout from 1 to 60,000 milliseconds, and explicitly set `allow_hardware`. The default request refuses execution. The compute device must support Shader Model 6.6.
+
+The [compiler](dx_solver_compiler.blood) loads the x64 DXC and validator from Windows SDK 10.0.22621.0 under the registered Windows Kits root. It compiles each selected entry in memory with `-T cs_6_6 -O3 -WX` and no include handler. [Reflection](dx_solver_reflection.blood) checks the group dimensions, resource names, registers, constant sizes and structured strides before device creation. The completion records BLAKE3 digests of the source, DXIL and reflection bytes.
+
+Sentinel and particle kernels use `-Ges` and 64 by 1 by 1 groups. Their [descriptor tables](dx_solver_views.blood) map slots 0 through 2 to b0 through b2, 3 through 5 to t0 through t2 and 6 through 13 to u0 through u7. Constant views start on 256-byte boundaries and round up to a multiple of 256 bytes. Structured views expose only their selected elements.
+
+For [resident cloth](solver_cloth.blood), supply [`sphere_hlsl_source()`](../cloth_xpbd/sphere.blood) to `solver_cloth` in the input packet. DXC uses `-Gis` for IEEE strictness. Each tick dispatches one 128 by 1 by 1 group. Slots 0 through 9 bind t0 through t9 and slots 10 through 12 bind u0 through u2. Only t0 changes each tick, selecting one 128-byte job. The remaining buffers stay resident so the next tick can read the previous vertices and fault status. The [command list](dx_solver_commands.blood) orders every dispatch with a global UAV barrier. After the last barrier it copies the complete histories of vertices, metadata and contact flags in that order.
+
+[`DxSolverCalibration`](dx_solver_timing.blood) pairs the queue counter with the CPU performance counter and records both frequencies. Each dispatch stores GPU ticks around the dispatch and its barrier. Divide the tick difference by the queue frequency for seconds. Checkpoint copies fall outside these intervals. The committed buffer count in bytes includes the aligned timestamp tail, which is removed from the returned readback after fence completion. Run in an isolated process and exit if a device failure reports `retained_in_flight`. The device may still reference those resources.
+
+Run the [sentinel test](dx_solver_dispatch_tests.blood) only with adapter 0 reserved. It executes both kernels, checks all 67 words of each readback and requires the original reference to reject the altered result.
+
+```text
+blood --frozen --read-only-store test --release --engine native pkg/gpu/dx_solver_dispatch_tests.blood --tag hardware
+```
+
+For CPU checks, use `--skip-tag hardware` with the dispatch tests and the [compiler](dx_solver_compiler_tests.blood), [reflection](dx_solver_reflection_tests.blood), [descriptor](dx_solver_views_tests.blood), [recording](dx_solver_commands_tests.blood) and [timestamp](dx_solver_timing_tests.blood) tests. Windows compiler checks require the SDK and open no adapter.
+
 ## Play recorded desktop audio
 
 The [Windows audio host](desktop/audio.blood) shares the desktop platform boundary. It accepts explicit [local playback](../desktop/README.md#enable-local-sound) only. The [typed calls](desktop/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
@@ -102,6 +122,12 @@ Slots are exact positive integers in binary32. Zero denotes unused space. The [h
 
 Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP, Pyro, skinning and baking. The [DirectCompute guide](../../docs/direct-compute.md) covers packet layouts, GPU pressure solving, skinned blockers, the final readback and the independent CPU oracle. The queue checks shader model 6.6 without requiring DXR. The existing [ray query](../../docs/dxr-query.md) still checks DXR separately.
 
+## Plan resident cloth contact
+
+Pass one packed `SolverCloth` template and a [sphere shader](../cloth_xpbd/sphere.blood) to [`solver_cloth`](solver_cloth.blood). The 15 by 20 sheet accepts 1 to 1,200 consecutive sphere records, starting one tick after the template's start tick. Record one group of 128 threads per tick. Rebind `t0` to its 128-byte job row, keep `t1` through `t9` and `u0` through `u2` resident and order storage writes after every dispatch. Metal uses indices 0 through 12 in the same order.
+
+Copy all three histories after the final barrier. For zero-based tick row `i`, the vertex, metadata and contact byte offsets within their respective ranges are `9600 * i`, `32 * i` and `1200 * i`. Validate completion and compare every row with the independent CPU reference. The [planning tests](solver_cloth_tests.blood) check bindings, admission and record integrity without using a device.
+
 ## Chain Vulkan compute passes
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
@@ -115,6 +141,23 @@ Use [VkFrame.prepare](vk_frame_scene.blood) to validate a camera and its sidecar
 The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets of [Slang reflection](npr_layout.blood) must agree with the HLSL declarations derived from Blood records. The inspector checks dispatch dimensions, resource bindings, [SPIR-V](npr_spirv.blood) member offsets, array strides and ray queries, plus the member names, scalar types, offsets and stride in each DXC resource listing. The [build program](../../scripts/compile_slang.blood) compiles the returned C assertions against the native header and runs DXV on the binary.
 
 Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with synthetic inputs. Follow the [Vulkan build guide](vulkan/README.md) to check actual compiler outputs on a Windows build host. Neither step opens a device.
+
+## Run a solver on Apple silicon
+
+On the main thread, provide `std.Unsafe`, then `floki_gpu.apple_probe.Runtime`, `Metal`, `RayMetal` and `SolverCounters` from that namespace. Call [`apple_probe.run_solver(options, plan)`](apple_solver_dispatch.blood) with a sealed `.MetalSource` [plan](solver_dispatch.blood). Use [`QueryOptions`](apple_query.blood) to grant hardware access, select the expected registry ID of the default device and cap total Metal memory in bytes. Access defaults to disabled. The recorder checks Metal 3 support and the live budget, compiles the plan's in-memory source with safe math and creates one pipeline per entry. Each program identifies that source by digest and byte count. The reflection digest is empty.
+
+The [recorder](apple_solver_commands.blood) checks each kernel's threadgroup width against the device and pipeline limits. Sentinel and particle kernels use 64 lanes and retain their original bindings, including 256-byte-aligned particle uniforms. [Shared buffers](apple_solver_storage.blood) stay resident across batches of up to 128 passes. Each pass after the first waits for the preceding fence, including across command buffers. The recorder stages each requested checkpoint before another pass can overwrite its source. A private shared event signals the cumulative dispatch count. Only a completed command with the expected event value permits readback.
+
+For [resident cloth](solver_cloth.blood), supply the exact [`sphere_metal_source()`](../cloth_xpbd/sphere.blood) in `SolverCloth` and call `solver_cloth(.MetalSource, move input, budget)`. The [compiler](apple_query_metal.blood) requests precise FP32 functions in addition to safe math. The pinned shader disables contraction. Each tick dispatches one 128-lane group. Slot 0 advances by one 128-byte job row, while slots 1 through 12 keep their full buffers. After the last tick, one blit encoder copies all vertex, metadata and contact histories in that order. Use `plan.outputs()` to locate the three ranges in the verified readback. A full 1,200-tick run occupies 12,998,400 readback bytes.
+
+Use `report.completion` for the verified bytes, program identities and ordered dispatches. [Counter collection](apple_solver_counters.blood) prefers compute stage boundaries, then dispatch boundaries. Each available clock records raw GPU ticks and a frequency calibrated with paired CPU and GPU samples. Unsupported counters leave `clock` empty. A failed sample or command fails the run. [Host timings](apple_solver_timing.blood) report nanoseconds separately. The wait includes submission and GPU completion, so adding GPU time to it double counts work. `buffer_bytes` charges allocated Metal buffers and `peak_bytes` is sampled total usage including the baseline.
+
+After `blood pkg fetch` and `blood --frozen check`, run the [dispatch controls](apple_solver_dispatch_tests.blood) and [clock controls](apple_solver_timing_tests.blood) with `BLOOD_NO_VERDICT_CACHE=1`. The second command requires an authorized Apple silicon device. It checks all 67 sentinel words, rejects the altered arithmetic against the original reference and checks a checkpoint followed by 128 overwrites. Run it in a dedicated process. The storage test compares live Metal allocations against a warmed baseline after successful releases and late budget failures.
+
+```sh
+blood --frozen --read-only-store test --release --engine native pkg/gpu/apple_solver_dispatch_tests.blood pkg/gpu/apple_solver_timing_tests.blood -k "Metal solver CPU"
+blood --frozen --read-only-store test --release --engine native pkg/gpu/apple_solver_dispatch_tests.blood -k "Metal solver device"
+```
 
 ## Check inline ray queries
 
@@ -157,6 +200,8 @@ On a liquid face, leave `texture_scale` at zero for the smooth interface. A posi
 Header rows 8 and 9 store the two offsets in their fourth components. Row 10 carries the extinction. The integer part of row 11's fourth component enables transmission and the fractional part supplies the solar radius. [Packing tests](dx_query_foam_tests.blood) cover the extremes, wrong material kinds and invalid floats.
 
 ## Expose a linear film strip on Windows
+
+Call [`scene.transfer(strip, budget)`](film.blood) before requesting a device. It checks the lens, geometry, material assignments, volume and sensor layout. The returned `FilmTransfer` separates tile count, thread groups, upload traffic, device input and readback bytes. Its aligned buffer total is a lower bound on allocation. The driver supplies acceleration structure and scratch requirements during submission.
 
 The [combustion function](cinder_medium.blood) refines extinction and thermal radiance using the film program's world-space noise. Set `FilmVolume.combustion_s` to the shutter time in seconds for a combustion volume. The fourth component of header row 7 holds time plus one. Zero preserves the unmodulated grid. Both primary and reflected rays use the same flow field. [Cinder](../../docs/cinder.md) supplies a worked example.
 
@@ -219,7 +264,14 @@ Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensio
 
 ## Develop the exposed image
 
-For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the primary sample count and a display seed. [The schedule](film_traffic.blood) can be computed without an image. A 1920 by 1080 frame needs 22 buffers totalling 288,358,400 bytes after alignment, including 66,355,200 upload bytes and 33,177,600 readback bytes. These counts exclude the camera and driver overhead.
+For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the total primary samples per pixel and a display seed. Four phases at eight samples per pixel give `samples: 32`. [The schedule](film_traffic.blood) can be computed without an image. Both sizes below use 22 buffers. The committed bytes include aligned upload and readback storage and exclude the camera and driver overhead.
+
+| Sensor | Upload bytes | Readback bytes | Committed bytes |
+| --- | ---: | ---: | ---: |
+| 1920 by 1080 | 66,355,200 | 33,177,600 | 288,358,400 |
+| 3840 by 2160 | 265,420,800 | 132,710,400 | 1,150,615,552 |
+
+For 3840 by 2160, raise the default 512 MiB limit explicitly. For example, set `DxQueryRequest.budget.limit_bytes` to 2,147,483,648 on a device with enough headroom and use the same budget for `plan` and `compute_windows`. Account for current usage and reserves. Each full-resolution pass uses 64,800 by 2 groups of 64 threads. Both rows index the same image, including filter taps across the middle scanline. The eight glare reductions and seven expansions use one row of groups each. Rebuild and [verify the film shaders offline](../../docs/film-studies.md) before capture.
 
 [The reconstruction passes](film_display.blood) exchange light symmetrically between neighbouring pixels. The wider pass only filters where both samples are defocused. The glare pyramid halves each dimension with upward rounding. The last pass applies lens falloff, white balance, a highlight shoulder, the sRGB transfer and triangular dither. The readback stores an opaque RGBA8 word, a one-based index, the seed and the complement of the colour word. The study checks all four before writing a PNG. Rainlight retains its original print path for paired measurements.
 
@@ -265,10 +317,40 @@ Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_re
 
 [FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
 
-[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines, at most 65,535 groups of 64 pixels and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+
+A strip can cover up to 8,388,480 pixels and 67,108,864 primary paths per shutter phase. For a full 3840 by 2160 sensor use `first_row: 0` and `rows: 2160`. Four samples per phase take two dispatches and eight take four. Either choice totals 129,600 groups and 265,420,800 readback bytes per phase. For other widths, count the final partial group of each tile separately. The camera budget also covers the scene, acceleration structures and scratch storage.
 
 ## Visibility Buffer GPU ABI and compute shaders
 
 [`visbuf_shaders.blood`](visbuf_shaders.blood) defines the byte-exact `@repr(C)` GPU ABI records (`VisPixel`, `IndirectDispatchArgs`, `VisBufTileEntry`, 80-byte `VisBufResolveUniforms`, and `VisBufBlasHandoff` matching `floki_graph.GpuBlasRefitJob`), derives C11, HLSL, and Metal ABI headers via Blood `abi`, and generates Pure Blood HLSL (`cs_6_0` and `cs_6_6`) and Metal 3 compute shaders with exact mathematical and binding parity for Hi-Z Reversed-Z downsampling (`visbuf_hiz_downsample`), per-frame counter clearing (`visbuf_clear_bin_counts`), `8x8` tile material binning (`visbuf_tile_analyze`, `visbuf_build_indirect_args` emitting D3D12-safe 2D `<= 65535` dispatch grids with capacity clamping and overflow counters), and all five `LookBin` resolve kernels (`visbuf_resolve_openpbr`, `visbuf_resolve_retro_vhs`, `visbuf_resolve_soot_cel`, `visbuf_resolve_hair`, `visbuf_resolve_water`) routed explicitly via `visbuf_resolve_entry_for_bin` with cancellation-free GGX, unit light directions, row-parity scanlines, OKLCH cel quantization, and explicit per-bin base offsets.
 
 Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine native` to verify bit-packing, 2D dispatch grids, shader math, ABI header derivation, zero-copy VRAM handoff validation, and deterministic HLSL and Metal 3 shader parity offline. On an authorized Apple silicon Mac, run `blood --frozen test pkg/gpu/apple_visbuf_device_tests.blood --engine native` to compile the generated Metal 3 library and construct all nine compute pipeline states directly on `MTLDevice`.
+
+## Plan and verify solver dispatches
+
+[Solver plans](solver_dispatch.blood) own the initial bytes, shader source, ordered dispatches, bindings and readback ranges for one submission. Use `solver_sentinel(target, false, budget)` with `.Dxil` or `.MetalSource` to exercise 67 nonzero integers in two groups of 64. Each lane squares one value, reads its mirror and adds a lane term. The destination starts filled with `0xa5`. The control with `altered = true` changes the multiplier on the mirrored term from 17 to 19.
+
+Call `plan.validate(budget)` with the current budget before recording. Bind each pass's slices and order all storage accesses after every dispatch. Copy each output after its specified pass and barrier, then wait for completion before mapping. Record raw device clock ticks and frequency when available. Use `.None` for an unavailable clock. Keep compiler, device and driver records alongside the completion.
+
+`plan.verify(completion)` checks the selected recipe, including the changed arithmetic on a control run. Apply `solver_verify_sentinel(completion.readback)` separately to both runs. The unchanged program must pass and the control must fail. [CPU tests](solver_dispatch_tests.blood) check these contracts without submitting device work.
+
+```sh
+blood pkg fetch
+blood --frozen check
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native pkg/gpu/solver_dispatch_tests.blood
+```
+
+### Submit a particle batch
+
+Select `each_tick` when the order of every free slot matters. A full history checks each untouched stack entry against the preceding tick, even when a child consumes the entry. A final-only capture proves the order of newly released slots and the initial free stack if earlier ticks never spawned a particle. It cannot reconstruct an older stack after unrecorded births and deaths.
+
+Use `solver_particles(target, move input, budget)` with a `SolverParticles` packet. Supply the complete [particle shader](../vfx/vfx_shaders.blood) from `vfx_hlsl_source()` for `.Dxil` or `vfx_metal_source()` for `.MetalSource`. The planner checks the byte count and BLAKE3 digest of the entire translation unit. Generate both targets at one revision when refreshing the pins. Exercise pool exhaustion, expiry, slot reuse and child creation on both devices before accepting new pins.
+
+Start with `vfx_initial_counters(N, seed)`. Pack little-endian emitter and camera records in tick order, 320 and 144 bytes per tick respectively. Tick indices must be consecutive. Supply the upload's 64-byte nodes, scalar voxels and either one reversed depth image or one image per tick. Keep brick coordinates in strictly increasing signed XYZ order. The tag of brick `i` is its first voxel index, `512 * i`. Pass empty vectors for unused inputs. The planner provides valid minimum-size bindings. Set `draw_vertices` to zero for six vertices per instance.
+
+The graph shares one pool, keeps constant views 256-byte aligned and binds a separate 32-byte sort record for each bitonic step. Each tick emits, simulates, compacts, emits children, prepares keys, runs every sort step and builds indirect arguments. A single slot needs no sort step. The two live lists exchange roles after every tick. Jobs, sorted entries, draw arguments and dispatch arguments have distinct storage even when they share registers.
+
+`plan.outputs()` lists nine ranges per captured tick in order. They contain counters, free stack, live output, particles, auxiliary records, events, sorted entries, draw arguments and dispatch arguments. Each `offset` is a destination byte offset. Each `after` is a zero-based dispatch ordinal. The default captures the final tick. Set `each_tick` to capture every tick before its storage is reused. Restore storage access after intermediate copies. Inspect only active records. Completion checks cover the live and free partition, sort order, paired event slots, surviving lanes, child counts and indirect arguments. Both events in a pair refer to the original slot. Compaction pushes dead slots onto the free stack in lane order. Children pop them in reverse order and follow the survivors in the live list. The verifier checks this order even when only the final tick is captured. A zero trigger means no child request. Compare simulation results separately with the domain oracle.
+
+A batch accepts at most 1,048,576 dispatches. Each buffer, the combined upload and the packed readback must each fit in 4 GiB. `plan.committed_bytes()` includes 64 KiB placement rounding for the resources and two staging allocations. The backend must also check its actual limits and account for pipelines, descriptors, timing storage and other live allocations.

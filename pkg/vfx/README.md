@@ -87,6 +87,12 @@ After the producing barrier, copy into staging memory, wait for the submission f
 
 Read exactly two events per simulated input lane, including new primaries. That lane count is final live plus deaths minus children. Event kinds are 0 empty, 1 expired, 2 brick, 3 analytic and 4 depth. The first record carries expiry or SDF and the second carries depth. Each includes the original slot, child trigger (0 none, 1 death, 2 collision), corrected position, normal, incoming normal speed, outgoing velocity and incoming minus outgoing velocity. Multiply that difference by particle mass to recover the target impulse. Associate events with the submitted tick, even if a child already reused the slot.
 
+### Run a resident emitter
+
+Use [`particle_input`](dispatch.blood) to pack a fresh pool with an explicit capacity, seed, tick count, step duration and vertex count. Supply one camera, depth image and collider atlas for the batch. The emitter clock advances before each spawn. Pass the result to [`solver_particles`](../gpu/solver_dispatch.blood) for the same shader target. Request `each_tick` when a comparison needs the intermediate slot lists and event records. Final-only readback omits those earlier frames.
+
+The [hardware comparisons](../cli/particle_device_tests.blood) check saturation, retirement, child activation, slot reuse and sorted draw order against a scalar run. They include a separate analytic impact and reject changed shader input.
+
 ## Verification
 
 Run the CPU suite from the workspace root.

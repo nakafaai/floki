@@ -1,0 +1,193 @@
+namespace floki_gpu
+
+// Each descriptor table holds one bounded view, so a change of alias, tick,
+// sort step or depth slice never mutates descriptors referenced by earlier work.
+@repr(C)
+@derive(Copy)
+priv struct DxSolverRange {
+    kind: u32
+    count: u32 = 1
+    register: u32
+    space: u32 = 0
+    offset: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DxSolverHeap {
+    kind: u32 = 0
+    count: u32
+    flags: u32 = 1
+    node: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DxSolverCbv {
+    location: u64
+    bytes: u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DxSolverSrv {
+    format: u32 = 0
+    dimension: u32 = 1
+    mapping: u32 = 5768
+    first: u64
+    count: u32
+    stride: u32
+    flags: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct DxSolverUav {
+    format: u32 = 0
+    dimension: u32 = 1
+    first: u64
+    count: u32
+    stride: u32
+    counter_offset: u64 = 0
+    flags: u32 = 0
+}
+
+priv fn dx_solver_abi() -> bool {
+    std.mem.size_of<DxSolverCbv>() == 16 && std.mem.size_of<DxSolverSrv>() == 40 &&
+        std.mem.size_of<DxSolverUav>() == 40 && std.mem.size_of<DxSolverRange>() == 20 &&
+        std.mem.size_of<DxSolverHeap>() == 16 && std.mem.size_of<DxSolverQueryHeap>() == 12
+}
+
+// Slots before t0 are constants. Reflection and root serialization must
+// agree on these boundaries even when the first slot is a structured SRV.
+@derive(Copy, Eq)
+priv struct DxSolverRegisters {
+    first_srv: u64
+    first_uav: u64
+    count: u64
+}
+
+priv fn dx_solver_registers(kernel: SolverKernel) -> DxSolverRegisters {
+    if kernel == .Cloth { return DxSolverRegisters { first_srv: 0, first_uav: 10, count: 13 } }
+    DxSolverRegisters { first_srv: 3, first_uav: 6, count: 14 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dx_solver_range(registers: DxSolverRegisters, slot: u64) -> DxSolverRange {
+    if slot < registers.first_srv { return DxSolverRange { kind: 2, register: slot.to_u32() } }
+    if slot < registers.first_uav {
+        return DxSolverRange { kind: 0, register: (slot - registers.first_srv).to_u32() }
+    }
+    DxSolverRange { kind: 1, register: (slot - registers.first_uav).to_u32() }
+}
+
+// The table union arm overlays the existing Win64 parameter record with
+// a count at byte 8 and pointer at 16. One root table per absolute slot.
+priv fn dx_solver_signature(mut owner: DxQueryOwner, device: DxQueryObject, serialize: u64, registers: DxSolverRegisters)
+    -> DxQueryObject needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let stride = std.mem.size_of<DxSolverRange>()
+    let parameters = arena.alloc_bytes(registers.count * std.mem.size_of<DxQueryParameter>(), 8)
+    let ranges = arena.alloc_bytes(registers.count * stride, 4)
+    let table = std.ffi.MutPtr.from_raw<DxQueryParameter>(parameters)
+    let descriptors = std.ffi.MutPtr.from_raw<DxSolverRange>(ranges)
+    for i in 0..registers.count {
+        descriptors.write_at(i, dx_solver_range(registers, i))
+        table.write_at(i, DxQueryParameter { kind: 0, shader_register: 1, unused: ranges + stride * i })
+    }
+    let raw: u64 = 0
+    let root = DxQueryRoot { parameters, count: registers.count.to_u32() }
+    let hr = DxQueryCalls.serialize(serialize, root, 1, mut raw, 0)
+    let blob = dx_query_adopt(mut owner, .Serialize, hr, raw)?
+    dx_query_signature(mut owner, device, blob)?
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DxSolverView {
+    buffer: u64
+    offset: u64
+    bytes: u64
+}
+
+priv struct DxSolverViews {
+    unique: Vec<DxSolverView> = []
+    indices: Vec<u32> = []
+}
+
+// The buffer's kind and structured stride are immutable. Reuse descriptors
+// for views that recur across sort stages, ticks and live-list swaps.
+priv fn dx_solver_views(plan: SolverPlan) -> DxSolverViews fails { SolverError } {
+    let views = DxSolverViews {}
+    let seen = Map.new<DxSolverView, u32>()
+    for v in plan.bindings {
+        let key = DxSolverView { buffer: v.buffer, offset: v.offset, bytes: v.bytes }
+        if seen.lookup(key) is .Some(index) {
+            views.indices.push(index)
+            continue
+        }
+        if views.unique.len() >= 1000000 { fail .Size }
+        let index = views.unique.len().to_u32()
+        seen.insert(key, index)
+        views.unique.push(key)
+        views.indices.push(index)
+    }
+    views
+}
+
+@derive(Copy)
+priv struct DxSolverTable {
+    heap: u64
+    gpu: u64
+    increment: u64
+}
+
+priv fn dx_solver_bindings(mut owner: DxQueryOwner, device: DxQueryObject, plan: SolverPlan,
+    views: DxSolverViews, buffers: DxComputeBuffers)
+    -> DxSolverTable needs { std.Unsafe, DxSolverCalls } fails { DxQueryFault } {
+    let iid = DxGuid { low: 0x8efb471d, mid: 0x616c, high: 0x4f49, tail: [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51] }
+    let raw: u64 = 0
+    let desc = DxSolverHeap { count: views.unique.len().to_u32() }
+    let hr = DxSolverCalls.heap(dx_query_slot(device, 14)?, device.address, desc, iid, mut raw)
+    let heap = dx_query_adopt(mut owner, .Device, hr, raw)?
+    let increment = DxSolverCalls.increment(dx_query_slot(device, 15)?, device.address, 0).to_u64()
+    let cpu: u64 = 0
+    let gpu: u64 = 0
+    // Win64 returns both handles through caller-owned storage after this.
+    let _ = DxSolverCalls.handle(dx_query_slot(heap, 9)?, raw, mut cpu)
+    let _ = DxSolverCalls.handle(dx_query_slot(heap, 10)?, raw, mut gpu)
+    let span = increment * views.unique.len()
+    if cpu == 0 || gpu == 0 || increment == 0 || cpu > std.u64.MAX - span || gpu > std.u64.MAX - span {
+        fail .InvalidAddress { step: .Device }
+    }
+    dx_solver_descriptors(device, plan, views, buffers, cpu, increment)?
+    DxSolverTable { heap: raw, gpu, increment }
+}
+
+priv fn dx_solver_descriptors(device: DxQueryObject, plan: SolverPlan, views: DxSolverViews,
+    buffers: DxComputeBuffers, cpu: u64, increment: u64)
+    needs { std.Unsafe, DxSolverCalls } fails { DxQueryFault } {
+    let cbv = dx_query_slot(device, 17)?
+    let srv = dx_query_slot(device, 18)?
+    let uav = dx_query_slot(device, 19)?
+    for i in 0..views.unique.len() {
+        let v = views.unique[i]
+        let resource = buffers.local[v.buffer]
+        let shape: view SolverBuffer = plan.buffers[v.buffer]
+        let dest = cpu + i * increment
+        let first = v.offset / shape.stride
+        let count = (v.bytes / shape.stride).to_u32()
+        let stride = shape.stride.to_u32()
+        match shape.kind {
+            .Constant => {
+                let location = resource.gpu + v.offset
+                let bytes = ((v.bytes + 255) / 256 * 256).to_u32()
+                DxSolverCalls.cbv(cbv, device.address, DxSolverCbv { location, bytes }, dest)
+            },
+            .Input => DxSolverCalls.srv(srv, device.address, resource.object.address,
+                DxSolverSrv { first, count, stride }, dest),
+            .Storage => DxSolverCalls.uav(uav, device.address, resource.object.address, 0,
+                DxSolverUav { first, count, stride }, dest),
+        }
+    }
+}
