@@ -45,7 +45,7 @@ Compare `gap.lower_m` with the required clearance. The closest observed pose has
 
 ## Check a bearing or attachment
 
-Use [RigidFrame.carry_box](contact/faces.blood) to place a part with the same transform as the camera and its targets. `Obb3D.half` holds half the local dimensions in metres. Obtain the actual face with `face_rim`. Its [SurfaceId](contact/clearance.blood) names the owner, the piece including its offset, and one face bit. Bits 1, 2, 4, 8, 16 and 32 are local −X, +X, −Y, +Y, −Z and +Z. Rotation carries those axes into the world.
+Use one [rigid frame](frame.blood) for the assembly. Call [RigidFrame.carry_box](contact/faces.blood) to place a part with the same transform as the camera and its targets. `Obb3D.half` holds half the local dimensions in metres. Obtain the actual face with `face_rim`. Its [SurfaceId](contact/clearance.blood) names the owner, the piece including its offset, and one face bit. Bits 1, 2, 4, 8, 16 and 32 are local −X, +X, −Y, +Y, −Z and +Z. Rotation carries those axes into the world.
 
 ```blood
 let pad = floki_math.box_joint(board, top, foot, underside)?
