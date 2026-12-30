@@ -19,6 +19,10 @@ Wire `std.Unsafe`, `WinXrLoader`, `XrDynamicLoader.Windows`, `OpenXrRawCalls`, `
 
 Call `runtime.close()` on every exit. Match the result by move. On `.Ok(())`, the runtime and module are released. On `.Err(pending)`, inspect `pending.error` and retain the linear `PendingClose` value. After the failure is resolved, call `pending.retry()` under the same loader, renderer and dispatch services and handle its result in the same way. Keep the device and renderer alive until close succeeds. The same procedure applies to an owner returned by failed initialization.
 
+Before file identity confirmation or export lookup, the [loader](loader.blood) takes ownership of the new module reference. If a check fails and closing the module also fails, `pending.error` reports the close failure and `pending.loader_issue()` retains the verification or filesystem error. Retrying this owner only closes the module. If rollback succeeds immediately, `open_d3d11` raises the original error.
+
+For direct loader users, `load_xr_library` and its Windows, macOS and Linux helpers return `Result<XrLoadedLibrary, PendingUnload>` after ordinary failures are handled. Their matching unload functions return `Result<(), PendingUnload>`. Match either result by move. On `.Err(pending)`, retain the owner, inspect `pending.error` and the optional `pending.cause`, then call `pending.retry()` under the same `XrDynamicLoader` provider. Use the `.Windows`, `.MacOs` or `.Linux` layer with the corresponding OS loader service for a platform helper. A successful close releases this reference. Other references may keep the library loaded.
+
 A failed GPU wait stops teardown before any session children are destroyed. A failed destroy keeps the remaining handles for retry. Recovery also waits for GPU completion and can be retried after a teardown error. Successful destroys are never replayed. The [loader tests](loader_tests.blood) exercise failed instance destruction at close and during setup. [Lifecycle tests](lifecycle_tests.blood) cover failed completion, session teardown, frame ordering, pulse retries and runtimes without hand tracking.
 
 ## Tracking and timing
