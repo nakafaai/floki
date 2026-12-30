@@ -86,7 +86,7 @@ Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.26 an
 
 Delays below one sample interpolate the current input and previous stored sample, solving the current feedback contribution directly. At zero delay the wet gain is `1 / (1 - feedback)`. HRTF history covers the maximum lateral delay for the configured head radius and sound speed, including the Hermite interpolation taps.
 
-Equal-power layer ramps interpolate squared gains. When a new section interrupts a fade, its outgoing mix includes all sections audible at that sample. Their gains freeze at the trigger while each stem keeps playing. Stingers keep their own weight ramp.
+Equal-power layer ramps interpolate squared gains. When a new section interrupts a fade, its outgoing mix includes all sections audible at the trigger sample, even if the request was queued earlier. Their gains freeze at the trigger while each stem keeps playing. A zero-length fade switches immediately at that sample. Stingers keep their own weight ramp.
 
 Each `Next` grid chooses the first rounded sample strictly after the current sample. The sequencer uses the exact binary value of the supplied BPM and rounds each absolute boundary once, with half samples rounded up. Construction and block processing return `OutOfRange` if a required future beat, bar or phrase cannot fit the `u64` sample clock.
 
