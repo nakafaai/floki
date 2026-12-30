@@ -30,7 +30,7 @@ The [C43 CPU fixture](../cli/torture_tear.blood) pulls a 20 by 28 sheet by 35 mm
 
 ### Planar IPC solve
 
-[`planar_seam_hlsl` and `planar_seam_metal`](ipc_kernels.blood) generate the same `floki_ipc_planar_seam` operation. Each dispatch advances one 1/480 s substep with one 128-lane group. Rebind only the job row, issue a storage barrier after each pass and retain both outputs across command batches. Use strict floating point and disable fast math. The two pin targets are the midpoint from the tick start and the drive endpoint. Both coordinates in the sheet plane remain free on all unpinned vertices.
+[`planar_seam_hlsl` and `planar_seam_metal`](ipc_kernels.blood) generate the same `floki_ipc_planar_seam` operation. Each dispatch advances one 1/480 s substep with one group of **128 × 1 × 1** threads. HLSL declares this size and Metal requires the host to supply it. Both kernels stride by 128 and reduce all 128 contributions. Rebind only the job row, issue a storage barrier after each pass and retain both outputs across command batches. Use strict floating point and disable fast math. The two pin targets are the midpoint from the tick start and the drive endpoint. Both coordinates in the sheet plane remain free on all unpinned vertices.
 
 | Buffer | HLSL | Metal | Bytes per element | Elements |
 | --- | --- | --- | ---: | ---: |
@@ -53,9 +53,23 @@ The vertical displacement is limited to one eighth of a pitch. Opposite contact 
 
 ### Reading the two substeps
 
-Pass the original unloaded sheet and the concatenated node and trace histories (57,446,400 bytes) to [`planar_seam_read`](ipc_kernels_read.blood). Read every zero-based dispatch in order. The returned `tick` and `substep` are one-based. Each node stores its displacement from rest after edits, velocity, mass, displacement before edits and index. The decoder restores world positions in the xz plane. `history.positions` and `history.velocities` precede fracture. Only the birth sample populates `opened` and `released`. Masses and right-side tip IDs describe the state carried into the next dispatch.
+Create one [`PlanarSeamReader.new(cloth)`](ipc_kernels_replay.blood) from the unloaded sheet for each strength. Pass the concatenated node and trace histories (57,446,400 bytes) to `reader.read(raw, step)` in order from step 0 through 2,399. Call `reader.finish(raw)` on the same bytes to verify completeness and recover the maximum position, velocity and tension errors. A failed read invalidates the run. For a single diagnostic, `planar_seam_read(cloth, raw, step)` checks the entire prefix through that step. Repeating this diagnostic for every step would repeat the reference solve.
+
+The [decoder](ipc_kernels_read.blood) returns one-based `tick` and `substep` values. Each node stores its displacement from rest after edits, velocity, mass, displacement before edits and index. The decoder restores world positions in the xz plane. `history.positions` and `history.velocities` precede fracture. Only the birth sample populates `opened` and `released`. Masses and right-side tip IDs describe the state carried into the next dispatch.
 
 The trace holds the clock, fault, vertex and birth counts, accepted iterations, backtracks, squared gradient at the last search and peak barrier energy. It records all 27 tensions in N/m, with zero for detached edges. Each new endpoint contributes a 48-byte event and two opposite 64-byte impulses. Accumulate these records once. A failed dispatch, invalid geometry, corrupt padding, inconsistent feedback or unsupported fracture invalidates the run. The [decoder tests](ipc_kernels_read_tests.blood) use native fracture records and corrupt individual fields to verify rejection.
+
+### Trajectory verification
+
+After readback, the reader advances [`IpcCloth.step_tick`](ipc_cloth.blood) independently in binary64 from the same analytic drive. It compares every vertex before and after each split, the time of each topology change and the force on every intact seam. The reference supplies no device inputs or returned vertex values. Account for this CPU work under verification time.
+
+| Phase | Maximum position error | Maximum velocity error | Maximum tension error |
+| --- | ---: | ---: | ---: |
+| Unloaded, ticks 1 through 99 | 0 | 0 | 0 |
+| Intact or released | 0.3 µm | 0.12 mm/s | 0.000016 N/m |
+| Detached with grips still held | 3 µm | 1.5 mm/s | 0 |
+
+These are absolute limits for the C43 fixture. Position and velocity use Euclidean distance. The larger recoil limits apply only once the reference has separate lips. Detached edges always require zero tension. The [replay checks](ipc_kernels_replay_tests.blood) reject changes to the preceding feedback and enforce ordered reads. The final hashes bind the checked rows to the supplied bytes. Recomputing a hash after changing an interior vertex still leaves that vertex subject to the independent trajectory check.
 
 ## Offline verification
 

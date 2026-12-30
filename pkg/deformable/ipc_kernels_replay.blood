@@ -1,0 +1,157 @@
+namespace floki_deformable
+
+/// Maximum absolute errors against the independent binary64 trajectory.
+@derive(Copy, Eq)
+pub struct PlanarSeamErrors {
+    pub position_m: f64 = 0.0
+    pub velocity_mps: f64 = 0.0
+    pub tension_n_m: f64 = 0.0
+}
+
+/// Post-dispatch verification only. The reference advances from its own
+/// state and the analytic grip path, never from a readback vertex.
+pub struct PlanarSeamReader {
+    priv rest: IpcCloth
+    priv reference: IpcCloth
+    priv ledger: floki_sim_core.CouplingLedger
+    priv step: u64 = 0
+    priv failed: bool = false
+    priv errors: PlanarSeamErrors = PlanarSeamErrors {}
+    priv nodes: std.crypto.Sha256
+    priv trace: std.crypto.Sha256
+    priv previous: Vec<u8> = []
+}
+
+pub fn PlanarSeamReader.new(cloth: IpcCloth) -> PlanarSeamReader fails { Error } {
+    check_planar_rest(cloth)?
+    let ledger = floki_sim_core.CouplingLedger.new(cloth.budget) catch { e => fail map_sim_err(e) }
+    let reference = cloth.clone()
+    reference.capture_substeps = true
+    PlanarSeamReader {
+        rest: cloth.clone(), reference, ledger,
+        nodes: std.crypto.Sha256.new(), trace: std.crypto.Sha256.new(),
+    }
+}
+
+priv fn advance_planar_reference(mut reader: PlanarSeamReader) fails { Error } {
+    let tick = reader.step / 2 + 1
+    let pins = Vec.with_capacity<IpcClothPin>(56)
+    if tick < 436 {
+        let pull = planar_drive(tick)
+        for row in 0u64..28 {
+            for col in [0u64, 19] {
+                let node = 20 * row + col
+                let dx = if col == 0 { -pull } else { pull }
+                let target = reader.rest.positions[node].add(floki_math.vec3(dx, 0.0, 0.0))
+                pins.push(IpcClothPin { node, target })
+            }
+        }
+    }
+    let summary = reader.reference.step_tick(2, vec3_zero(), pins.view_of(), [], mut reader.ledger)?
+    if summary.tick != tick || summary.crossings != 0 || reader.reference.history.len() != 2 {
+        fail .SolverDiverged { step: reader.step }
+    }
+}
+
+// Compare every vertex in world space, including post-edit copies. The
+// loaded sheet and the receding free lips have different error scales.
+priv fn compare_planar_nodes(position: [floki_math.Vec3], velocity: [floki_math.Vec3],
+    expected_position: [floki_math.Vec3], expected_velocity: [floki_math.Vec3],
+    max_position: f64, max_velocity: f64, mut errors: PlanarSeamErrors) fails { Error } {
+    if position.len != expected_position.len || velocity.len != expected_velocity.len {
+        fail .InvalidTopology { field: "seam.reference_count" }
+    }
+    for i in 0..position.len {
+        let dp = position[i].sub(expected_position[i]).length()
+        let dv = velocity[i].sub(expected_velocity[i]).length()
+        if !(dp <= max_position && dv <= max_velocity) {
+            fail .InvalidParam { field: "seam.motion.$i" }
+        }
+        errors.position_m = std.f64.max(errors.position_m, dp)
+        errors.velocity_mps = std.f64.max(errors.velocity_mps, dv)
+    }
+}
+
+priv fn check_planar_sample(rest: IpcCloth, expected: IpcSubstep, sample: PlanarSeamSample,
+    mut errors: PlanarSeamErrors) fails { Error } {
+    let unloaded = sample.tick < 100
+    let detached = expected.positions.len() > rest.positions.len()
+    let recoil = detached && sample.tick < 436
+    let actual = sample.history
+    let max_position: f64 = if unloaded { 0.0 } else if recoil { 3.0e-6 } else { 3.0e-7 }
+    let max_velocity: f64 = if unloaded { 0.0 } else if recoil { 1.5e-3 } else { 1.2e-4 }
+    compare_planar_nodes(actual.positions.view_of(), actual.velocities.view_of(), expected.positions.view_of(),
+        expected.velocities.view_of(), max_position, max_velocity, mut errors)?
+    compare_planar_nodes(actual.opened.view_of(), actual.released.view_of(), expected.opened.view_of(),
+        expected.released.view_of(), max_position, max_velocity, mut errors)?
+    if (sample.iterations < 14) != (sample.gradient_squared < 1.0e-12f32.to_f64()) ||
+        (unloaded && (sample.iterations != 0 || sample.gradient_squared != 0.0)) {
+        fail .InvalidParam { field: "seam.convergence" }
+    }
+    if sample.iterations == 0 {
+        for i in 0..actual.velocities.len() {
+            let pin = sample.tick < 436 && i < 560 && (i % 20 == 0 || i % 20 == 19)
+            if !pin && actual.velocities[i] != vec3_zero() { fail .InvalidParam { field: "seam.stationary" } }
+        }
+    }
+    if detached { return }
+    for k in 0..rest.seams.len() {
+        let seam = rest.seams[k]
+        let normal = planar_normal(expected.positions.view_of(), seam)
+        let load = if unloaded { 0.0 } else { seam_load(rest, expected.positions.view_of(), seam, normal) }
+        let delta = std.f64.abs(sample.tension[k] - load)
+        if !(delta <= 1.6e-5) || (unloaded && delta != 0.0) {
+            fail .InvalidParam { field: "seam.reference_load" }
+        }
+        errors.tension_n_m = std.f64.max(errors.tension_n_m, delta)
+    }
+}
+
+/// Read the next zero-based substep. A failed or out-of-order read invalidates
+/// the stream. Return only measured values, including the first substep and
+/// both sides of any topology change.
+pub fn PlanarSeamReader.read(mut reader: PlanarSeamReader, raw: [u8], step: u64) -> PlanarSeamSample fails { Error } {
+    if reader.failed { fail .InvalidParam { field: "seam.failed" } }
+    reader.failed = true
+    if step != reader.step { fail .InvalidParam { field: "seam.sequence" } }
+    let sample = decode_planar_step(reader.rest, raw, step)?
+    let width = PLANAR_SEAM_CAPACITY * PLANAR_SEAM_NODE_BYTES
+    // The velocity check used the preceding row. It must still be the row
+    // we accepted, even if a caller swaps the borrowed buffer between calls.
+    if step != 0 && !std.bytes.eq(reader.previous.view_of(), raw[(step - 1) * width..step * width]) {
+        fail .InvalidParam { field: "seam.changed_feedback" }
+    }
+    if step % 2 == 0 { advance_planar_reference(mut reader)? }
+    check_planar_sample(reader.rest, reader.reference.history[step % 2], sample, mut reader.errors)?
+    let start = PLANAR_SEAM_STEPS * width + step * PLANAR_SEAM_TRACE_BYTES
+    reader.previous.clear()
+    reader.previous.push_bytes(raw[step * width..(step + 1) * width])
+    reader.nodes.update(reader.previous.view_of())
+    reader.trace.update(raw[start..start + PLANAR_SEAM_TRACE_BYTES])
+    reader.step += 1
+    reader.failed = false
+    sample
+}
+
+/// Bind the accepted rows to the exact final histories even when the caller
+/// changes buffers between reads. Hashes alone cannot establish motion.
+pub fn PlanarSeamReader.finish(move reader: PlanarSeamReader, raw: [u8]) -> PlanarSeamErrors fails { Error } {
+    if reader.failed || reader.step != PLANAR_SEAM_STEPS || raw.len != PLANAR_SEAM_BYTES {
+        fail .InvalidParam { field: "seam.incomplete" }
+    }
+    let at = PLANAR_SEAM_STEPS * PLANAR_SEAM_CAPACITY * PLANAR_SEAM_NODE_BYTES
+    if reader.nodes.finish() != std.crypto.sha256(raw[0..at]) ||
+        reader.trace.finish() != std.crypto.sha256(raw[at..raw.len]) {
+        fail .InvalidParam { field: "seam.changed" }
+    }
+    reader.errors
+}
+
+/// Diagnose one row by checking its complete prefix. Use a single
+/// PlanarSeamReader to verify a run in linear time.
+pub fn planar_seam_read(cloth: IpcCloth, raw: [u8], step: u64) -> PlanarSeamSample fails { Error } {
+    if step >= PLANAR_SEAM_STEPS { fail .InvalidParam { field: "seam.step" } }
+    let reader = PlanarSeamReader.new(cloth)?
+    for i in 0..step { let _ = reader.read(raw, i)? }
+    reader.read(raw, step)?
+}
