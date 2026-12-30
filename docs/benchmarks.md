@@ -6,11 +6,11 @@ The [catalog](../pkg/verify/torture_plan.blood) defines 160 cases. Each run adva
 
 | Solver | Full CPU trajectories | RTX 4070 Ti, D3D12 | M3 Pro, Metal |
 | --- | --- | --- | --- |
-| [Sheet and drape](../pkg/cli/torture_cloth.blood), [folds and layered fabrics](../pkg/cli/torture_layer_patterns_tests.blood), [impact](../pkg/cli/torture_impact_tests.blood) and [tearing](../pkg/cli/torture_tear_tests.blood) | C01 through C61 | C01 and C43 | C01 |
+| [Sheet and drape](../pkg/cli/torture_cloth.blood), [folds and layered fabrics](../pkg/cli/torture_layer_patterns_tests.blood), [impact](../pkg/cli/torture_impact_tests.blood) and [tearing](../pkg/cli/torture_tear_tests.blood) | C01 through C61 | C01 and C43 | C01 and C43 |
 | [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | CPU only | CPU only |
-| [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 | CPU only |
+| [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 | O01 |
 | [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | CPU only | CPU only |
-| [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I07 | CPU only |
+| [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I07 | I07 |
 | [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | CPU only | CPU only |
 | [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | CPU only | CPU only |
 
@@ -34,6 +34,8 @@ At [`1c97eae`](https://github.com/nakafaai/floki/commit/1c97eae89ec54d28e1c925ce
 | --- | --- | --- |
 | Windows x64, RTX 4070 Ti, driver 621.47 | One calibrated C01 batch | 630,343,680 ns on the device |
 | macOS 27.2.1, Apple M3 Pro, 14 GPU cores | Ten calibrated C01 batches | 1,374,989,624 ns in device intervals and 1,411,613,833 ns from first submit to final wait |
+
+On the M3 Pro, the [Metal run at `9b61115`](https://github.com/nakafaai/floki/commit/9b611155a1d8ce1c5c3b5ca202027127bf5b19a3) also passed the [resident tests](../pkg/cli/torture_resident_tests.blood). The reader checked 1,200 ticks of I07 and O01 and both substeps of every C43 tick. The weaker seam split 28 vertices on the second substep of tick 106. The stronger seam stayed intact. The position errors below come from the RTX run.
 
 On the RTX 4070 Ti, the [resident tests](../pkg/cli/torture_resident_tests.blood) recorded all 1,200 ticks of the following workloads. Each batch ended with a completed fence. C43 uses two substeps per tick. The two runs share the same rest geometry. Only the strength changes.
 

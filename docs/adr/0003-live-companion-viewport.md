@@ -63,7 +63,7 @@ The hub and GPU workers have separate failure domains. The producer owns thread-
 
 ## Repository map
 
-Names below locate responsibilities. Entries marked `+` are planned after C1. The show rename replaces the current Studio root. Keep the existing `studio_*` package identities through migration. A title substitutes its own slug and dependency pins.
+Names below locate responsibilities. Entries marked `+` are planned after C1. The show repository is now `nakafaai/neneksukahati`. Keep the existing `studio_*` package identities through migration. A title substitutes its own slug and dependency pins.
 
 ```text
 repos/
@@ -85,7 +85,7 @@ repos/
       gpu/{driver,dx_frame_video_encode,dx_encode_packet,apple_stream,apple_stream_write}.blood
       + gpu/{video_receipt,viewport_tap}.blood  + verify/viewport_properties_tests.blood
       mobile_web/{web_host,wasm_entry,exporter}.blood
-  neneksukahati/                         + successor name for studio/
+  neneksukahati/                         formerly studio/
     workspace.blood  package.lock  shows/sukahati/{assets,references,seasons/s01}/
     engine/{story_contract,directing,stage,casting,locations,prefabs,wardrobe}/
     engine/{character,entities,manifestations,world_props,world_nature}/
@@ -225,7 +225,7 @@ Compare state hashes, action logs, replay, focus, controller routing, takeover, 
 
 ### C4 | Independent episode, remote and scale gates
 
-- **Nenek Sukahati** follows accepted [Studio #613](https://github.com/nakafaai/studio/pull/613) and the Tahap 2C production and 2D entry contracts. Keep EpisodeId, direction, casting, wardrobe and story choices with the show. Pin and test a fresh external consumer. Compare a typed episode across cuts, both authored 43:30 and 9:16 gates, depth, ownership, reflections, safe areas, contacts, cloth and authorized audio. Preserve 0 LSB for structural moves. Investigate every intentional difference, retain SSIM of at least 0.85 and require native 1:1 review. Preserve existing anatomy, planted-defect, platform and show checks.
+- **Nenek Sukahati** follows accepted [Nenek Sukahati #613](https://github.com/nakafaai/neneksukahati/pull/613) and the Tahap 2C production and 2D entry contracts. Keep EpisodeId, direction, casting, wardrobe and story choices with the show. Pin and test a fresh external consumer. Compare a typed episode across cuts, both authored 43:30 and 9:16 gates, depth, ownership, reflections, safe areas, contacts, cloth and authorized audio. Preserve 0 LSB for structural moves. Investigate every intentional difference, retain SSIM of at least 0.85 and require native 1:1 review. Preserve existing anatomy, planted-defect, platform and show checks.
 - **Remote** requires a second device, authenticated direct native TLS, local bypass tests, expired and revoked grants, wrong audience, hostile labels, cross-project evidence denial, read-only stepping, upgrade denial, slow readers and action flooding. Fail closed on loss of trust. Admit viewing first, then personal review and finally leased play on measured links. No production trust claim follows from experimental success.
 - **Scale and production protection** require two projects, two agents, a phone and a stalled viewer. Request a 4K job during play. Prove immediate input neutralization, complete device drain, zero preview submissions under exclusivity, identical offline outputs, no dropped frames, timing within the control range and safe resumption.
 - **Website and optional web edition** keep independent pins and parity gates. The public site never brokers private sessions. A separately requested web title needs its own pure WASM closure, verified assets, WebGPU device recovery, bounded memory, replay and offline restart. It is independent of native release and episode review.

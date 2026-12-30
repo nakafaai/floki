@@ -21,7 +21,7 @@ Three structural pressures motivate a clean four-phase decomposition:
 
 1. **Monolithic physics ownership.** `pkg/physics` currently bundles 101 files covering room fields, FLIP liquid windows, sparse Pyro gas, SDF brick atlases, point contact barriers, welded rigid-body release, cloth panels, hair guides, film-study reduced models (`spindrift`, `cinder`, `capillary`, `drop_sheet`, `wick`), and `RoomEffects` CPU staging. Adding high-density GPU rigid fracture, Barrier-IPC deformable tearing, tetrahedral soft bodies, and unified MLS-MPM/APIC/FLIP/Pyro continuum solvers directly inside `pkg/physics` would create tangled compile graphs, duplicate collision structures, and prevent downstream repositories from consuming clean, narrow packages.
 2. **CPU-staged coupling and opaque checkpoints.** `RoomEffects` coordinates room water, local FLIP, textiles, and Pyro on the CPU by cloning state at tick boundaries, and each solver serializes an independent checkpoint blob without a shared indexed container for random-access inspection, mid-sim resume, or multi-GPU sharding.
-3. **Host-boundary migration and cross-repo consumers.** Twelve pinned native files remain until all 107 adapter parity cases (including Apple Metal 33/33 on Apple silicon) pass independent review. Meanwhile, `nakafaai/studio` (*Nenek Sukahati*, *Soot Storybook*) already pins `pkg/visibility` via `package.lock` and consumes canonical `caps: []` Pure Blood packages (`pkg/visibility`, `pkg/cloth_xpbd`), so all future Floki refactoring must preserve backward-compatible package boundaries.
+3. **Host-boundary migration and cross-repo consumers.** Twelve pinned native files remain until all 107 adapter parity cases (including Apple Metal 33/33 on Apple silicon) pass independent review. Meanwhile, `nakafaai/neneksukahati` (formerly `nakafaai/studio`) already pins `pkg/visibility` via `package.lock` and consumes canonical `caps: []` Pure Blood packages (`pkg/visibility`, `pkg/cloth_xpbd`), so all future Floki refactoring must preserve backward-compatible package boundaries.
 
 ## Decision: Permanent Four-Phase Pure Blood Cinema Architecture
 
@@ -62,7 +62,7 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
 
 - **`pkg/continuum` (`caps: []`, workspace member 20):** Unified sparse 8x8x8 brick APIC/FLIP liquid, Hu et al. SIGGRAPH 2018 MLS-MPM elastoplastic solids (snow with 3x3 SVD clamping, wet mud and sand with Drucker-Prager friction yield, Neo-Hookean elastic solids), and sparse Pyro combustion/smoke with two-way `floki_sim_core.CouplingLedger` Newton's 3rd Law exchange, OpenVDB-ready sparse brick iteration, Pure Blood C11/HLSL/Metal shaders, and BLAKE3-verified bit-exact `ContinuumCheckpoint` restore.
 - **Zero-Copy in-VRAM Acceleration Structure Refit (`pkg/graph/blas_refit.blood`):** Maps resident VRAM `SimBufferHandle` buffers directly into 48-byte `@repr(C)` `GpuBlasRefitJob` schedules with coalesced dirty vertex spans, hysteresis-guarded `Refit` vs `Rebuild` selection (immediate `Rebuild` on topology mutations such as cloth tearing or rigid fracture), and zero host readback (`host_readback_bytes == 0`).
-- **10M-Instance LOD Worlds (`pkg/graph/instancing.blood`):** `GpuInstanceDesc` (64-byte `@repr(C)` ABI), 3-tier chunked hierarchical LOD (`HeroFull`, `MidMesh`, `FarImpostor`) backed by compact `VirtualInstanceTile` descriptors, and Pure Blood HLSL/Metal culling shaders (`floki_instanced_cull_lod`) verified at 10,000,000 procedural instances in bounded resident memory while preserving 100% backward compatibility with `nakafaai/studio` (`pkg/visibility`, `pkg/cloth_xpbd`, and stable ABI records).
+- **10M-Instance LOD Worlds (`pkg/graph/instancing.blood`):** `GpuInstanceDesc` (64-byte `@repr(C)` ABI), 3-tier chunked hierarchical LOD (`HeroFull`, `MidMesh`, `FarImpostor`) backed by compact `VirtualInstanceTile` descriptors, and Pure Blood HLSL/Metal culling shaders (`floki_instanced_cull_lod`) verified at 10,000,000 procedural instances in bounded resident memory while preserving 100% backward compatibility with `nakafaai/neneksukahati` (`pkg/visibility`, `pkg/cloth_xpbd`, and stable ABI records).
 
 ## Implementation Status Summary (20 Workspace Members)
 
@@ -154,7 +154,7 @@ flowchart TD
   subgraph hosts["Host Edge and Downstream Consumers"]
     t_cli["cli: commands, floki help, JSON fix hints, stdio MCP, farm sharding"]
     t_desk["desktop: interactive player"]
-    t_studio["nakafaai/studio (external via package.lock)"]
+    t_studio["nakafaai/neneksukahati (external via package.lock)"]
   end
 
   t_core --> t_math
@@ -214,12 +214,12 @@ flowchart TD
 - **Why rejected:** Floki's core guarantee is one deterministic Pure Blood codebase from 240 Hz simulation through 48 kHz audio and GPU rendering, with explicit `@budget` and `caps: []` boundaries verified by `floki audit-source` and `floki check-dag`.
 
 ### Option C: Decoupled 4-Phase Pure Blood DAG (`sim_core`, `cache`, `deformable`, `rigid`, `continuum`) (Chosen)
-- **Pros:** Strict acyclic dependency order, zero host capabilities across every simulation and cache package, clean separation of fast-path `pkg/cloth_xpbd` from cinema Barrier-IPC cloth, shared GPU SDF/BVH/momentum bus preventing duplicate collision structures, and non-breaking compatibility for `nakafaai/studio`.
+- **Pros:** Strict acyclic dependency order, zero host capabilities across every simulation and cache package, clean separation of fast-path `pkg/cloth_xpbd` from cinema Barrier-IPC cloth, shared GPU SDF/BVH/momentum bus preventing duplicate collision structures, and non-breaking compatibility for `nakafaai/neneksukahati`.
 - **Cons:** Requires disciplined ABI versioning on `pkg/sim_core` and `.ftake`, plus staged updates to `workspace.blood`, `pkg/cli/dag.blood`, and `pkg/cli/source_audit.blood` as each phase lands.
 
 ## Consequences
 
 - **Strict DAG discipline:** Every new package (`pkg/sim_core`, `pkg/cache`, `pkg/deformable`, `pkg/rigid`, `pkg/continuum`) must declare `caps: []`, register its explicit dependency grants in `pkg/cli/dag.blood`, and pin its `package.blood` blob in `pkg/cli/source_audit.blood`.
 - **No shortcuts on native retirement:** Phase 1 records the exact 12-file boundary honestly. Removing any native file requires the complete 107-case parity check (`floki audit-parity`) across Vulkan (41), D3D12 (33), and Apple Metal (33).
-- **Backward compatibility with `nakafaai/studio`:** `pkg/visibility` and `pkg/cloth_xpbd` remain standalone leaf libraries with `caps: []` and zero dependencies on `pkg/sim_core`, `pkg/physics`, or host packages. Downstream repositories pinned via `package.lock` continue to compile and pass bit-exact parity without disruption across Phases 2 through 4.
+- **Backward compatibility with `nakafaai/neneksukahati`:** `pkg/visibility` and `pkg/cloth_xpbd` remain standalone leaf libraries with `caps: []` and zero dependencies on `pkg/sim_core`, `pkg/physics`, or host packages. Downstream repositories pinned via `package.lock` continue to compile and pass bit-exact parity without disruption across Phases 2 through 4.
 - **Honest capability reporting:** Until each phase lands and passes hardware and CPU verification, `docs/limits.md` explicitly tracks unimplemented capabilities rather than projecting future phases as shipped features.
