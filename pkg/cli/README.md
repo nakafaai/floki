@@ -6,6 +6,8 @@ Build [the CLI](../../README.md#get-started) once from the workspace root. Use `
 
 The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world. See [ADR 0001](../../docs/adr/0001-coupled-pure-blood-cinema-architecture.md), the [Floki agent skill](../../skills/floki/SKILL.md), [measured benchmarks](../../docs/benchmarks.md), and [current limits](../../docs/limits.md).
 
+The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
+
 ## Built-in module help
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
@@ -381,6 +383,8 @@ The [reader](provenance_files.blood) expects an immutable directory. It rejects 
 ## Check an internal package
 
 Follow the [offline package guide](../../docs/candidate.md) to stage the executable, licenses, guides, lock and three examples. Run `floki candidate-plan TREE REVISION STAGE --ledger-sha256 SHA256` for the deterministic inventory. Exit 0 means the CPU preflight passed. Check `status` and `holds` separately. Replay the independently pinned evidence with `floki audit-candidate TREE REVISION STAGE --ledger-sha256 SHA256 EVIDENCE REVIEW --reviewed-sha256 SHA256`. An audit on hold exits 1. Neither command authorizes publication.
+
+For a Pure Blood tree, leave the retired adapter digests out of the review index and the two adapter comparison files out of `EVIDENCE`. The [candidate tests](candidate_evidence_tests.blood) check each exclusion independently. All four recorded device proofs remain required.
 
 ## Audit source types and package grants
 

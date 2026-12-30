@@ -2,6 +2,8 @@
 
 `floki_companion` implements the Phase G1 Agent-First Live Companion host from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) in 100% Pure Blood 0.0.26 with strictly minimal host capabilities (`[.Fs, .Stdio, .Env, .Net]` and zero `.Process` capability).
 
+The [scene projection](companion.blood) uses [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to enumerate the surfaces and props for each set. The identifiers in the scene tree still derive from the session, set and object IDs.
+
 ## Loopback Server and Routes
 
 `server.blood` implements a restricted definite-length HTTP/1.1 loopback RPC transport bound strictly to `127.0.0.1` via Blood `std.sys.Net`. It accepts only bodyless or explicit `Content-Length` requests (closing every connection with `Connection: close`) and fails closed on any non-loopback bind address (`0.0.0.0`, `::`, LAN IPs), missing/duplicate/non-loopback HTTP/1.1 `Host` headers (`127.0.0.1[:port]`, `localhost[:port]`, or `[::1][:port]`), whitespace before `:` in header names, conflicting/duplicate `Content-Length` (`400` + close), malformed `Transfer-Encoding`, duplicate `chunked` coding, or any `Transfer-Encoding` whose final coding is not `chunked` (`400` + close per RFC 9112 section 6.3), valid `chunked`-terminated `Transfer-Encoding` declined by this definite-length transport without a section 7.1 chunk decoder (`501` + close), missing `Content-Length` on `POST /rpc` (`411`), non-JSON `Content-Type` on `POST /rpc` (`415`), cross-origin browser `Origin` headers on `POST /rpc` (`403`), or mismatched `CompanionServerConfig.read_only != CompanionState.read_only` at startup.

@@ -1,5 +1,7 @@
 # Media verification
 
+The [room check](preflight.blood) runs [`floki_graph.world.build_room`](../graph/README.md#build-a-room) twice, compares the results and reports the texture, prop and decal counts from the geometry audit.
+
 [Audit both camera movies](../../docs/mux.md#require-independent-evidence) through the last decoded picture and sample before accepting a pair.
 
 Use [preflight](preflight.blood) to inspect a scene before producing media. The default profile requires four tension cues per part. Choose `preflight_with_profile(world, .Neutral)` for productions without a cue quota. Both profiles evaluate the shot clock, rooms, poses, framing and every authored audio cue. A missing measurement is distinct from a pass.
