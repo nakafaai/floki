@@ -27,28 +27,47 @@
   <strong>Emulsion Rescue</strong> · Follow the searchlight across the swell · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K + sound</a>
 </p>
 
+### Physics
+
 <table>
   <tr>
     <td align="center" valign="top" width="33%">
-      <img src="docs/assets/floki-signal.webp" width="260" alt="A searchlight sweeps between two rescue boats below a lighthouse at sunset."><br>
-      <strong>Emulsion Rescue</strong><br>
-      <sub>Two boats share a towline.</sub><br>
-      <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K + sound</a> · <a href="docs/showcase.md#emulsion-rescue">Transcript</a>
+      <img src="docs/assets/physics/cloth-tear.webp" width="260" alt="A red and gold weave splits along the seam as the clamps pull apart."><br>
+      <strong>Cloth tear</strong>
     </td>
     <td align="center" valign="top" width="33%">
-      <img src="docs/assets/floki-press.webp" width="260" alt="A steel press squeezes a translucent amber block between polished plates."><br>
-      <strong>Studio Press</strong><br>
-      <sub>Rubber flexes and rebounds.</sub><br>
-      <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4">4K + sound</a> · <a href="docs/showcase.md#studio-press">Transcript</a>
+      <img src="docs/assets/physics/studio-press.webp" width="260" alt="A steel die presses a tall amber sample flat. It expands sideways, then springs upright."><br>
+      <strong>Studio Press</strong>
     </td>
     <td align="center" valign="top" width="33%">
-      <img src="docs/assets/floki-warden.webp" width="260" alt="A masked courier in a red scarf ducks beneath a swinging block beside a painted winch."><br>
-      <strong>Ink Harbor</strong><br>
-      <sub>A courier ducks a swinging block.</sub><br>
-      <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4">4K + sound</a> · <a href="docs/showcase.md#ink-harbor">Transcript</a>
+      <img src="docs/assets/physics/ocean-bow.webp" width="260" alt="The bow of a twin-hulled boat pitches into a swell and throws up spray."><br>
+      <strong>Bow wave</strong>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <img src="docs/assets/physics/vehicle-brake.webp" width="260" alt="A wheel slides under hard braking as the steel skid throws sparks behind it."><br>
+      <strong>Wheel lock</strong>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="docs/assets/physics/rigid-break.webp" width="260" alt="A falling load breaks a stone span and scatters chips onto the floor."><br>
+      <strong>Span fracture</strong>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="docs/assets/physics/spray-fan.webp" width="260" alt="A bright fan of water hits the catch plate and scatters into beads."><br>
+      <strong>Spray impact</strong>
     </td>
   </tr>
 </table>
+
+[How the six studies work](docs/showcase.md#physics-studies) · [Capture a chapter](pkg/cli/README.md#capture-a-physics-preview) · [Original press film in 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4)
+
+### Ink Harbor
+
+<p align="center">
+  <a href="docs/showcase.md#ink-harbor"><img src="docs/assets/floki-warden.webp" width="800" alt="A masked courier in a red scarf ducks beneath a swinging block beside a painted winch."></a><br>
+  Two dodges for every turn of the winch · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4">4K + sound</a>
+</p>
 
 - **One clock for picture and sound.** A 240 Hz simulation shares its timeline with the camera and 48 kHz stereo mix.
 - **Reproducible shots.** Replay a decision from its seed, inspect the camera at a cut and compare the resulting frames.
