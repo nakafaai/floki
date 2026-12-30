@@ -1,0 +1,384 @@
+/// Indexed cloth uses the same multiplier, sweep order and convergence
+/// test as the two-row strip. A compiled pattern is immutable. The
+/// checkpoint holds every inertial degree of freedom, independent of view.
+namespace floki_deformable
+
+/// A public tick is always 1/240 s. Substeps resolve an impact at the
+/// floor before a falling seam can move an entire edge through it.
+pub const CLOTH_SUBSTEPS: u64 = 4
+
+priv fn cloth_dt() -> f32 {
+    floki_core.simulation_time_s(1).to_f32() / CLOTH_SUBSTEPS.to_f32()
+}
+
+@derive(Copy, Eq)
+pub enum ClothFibre { Warp, Bias, Bend, Stitch }
+
+@derive(Copy, Eq)
+pub struct ClothEdge {
+    pub a: u64
+    pub b: u64
+    pub fibre: ClothFibre
+}
+
+@derive(Copy, Eq)
+pub struct ClothFace {
+    pub nodes: [u64; 3]
+    pub stitch: bool = false
+}
+
+pub struct ClothMesh {
+    pub rest: Vec<math.Vec3> = []
+    pub faces: Vec<ClothFace> = []
+    pub edges: Vec<ClothEdge> = []
+}
+
+@derive(Copy, Eq)
+pub struct ClothConstraint {
+    pub edge: ClothEdge
+    pub rest_m: f32
+    /// XPBD compliance divided by the square of the substep duration.
+    pub alpha: f32
+}
+
+@derive(Copy, Eq)
+pub struct ClothPin {
+    pub node: u64
+    pub at: math.Vec3
+}
+
+@derive(Eq)
+pub struct ClothState {
+    pub tick: u64
+    pub points: Vec<math.Vec3>
+    /// The preceding substep, including the floor's friction response.
+    pub previous: Vec<math.Vec3>
+    pub torn: bool = false
+    pub extension_m: f32 = 0.0
+    pub residual_m: f32 = 0.0
+    pub floor_contacts: u64 = 0
+    pub active_constraints: u64 = 0
+}
+
+pub struct ClothSolve {
+    pub mesh: ClothMesh
+    pub constraints: Vec<ClothConstraint>
+    /// Permutation of `constraints` into vertex-disjoint color buckets from `floki_cloth_xpbd`.
+    pub color_order: Vec<u32>
+    pub color_offsets: Vec<u32>
+    /// Ascending face-index CSR per vertex from `floki_cloth_xpbd` for zero-atomic wind gather.
+    pub vface_offsets: Vec<u32>
+    pub vface_indices: Vec<u32>
+    pub inverse_kg: Vec<f32>
+    pub cloth: ClothStrip
+}
+
+/// The hardware driver can consume the same external input and constraints.
+/// A pin list always describes the current tick, including every rail eye.
+pub struct ClothForcing {
+    pub pins: Vec<ClothPin> = []
+    pub wind_mps: math.Vec3 = math.Vec3.ZERO
+    pub torn: bool = false
+}
+
+pub struct ClothScratch {
+    // The logical size survives a clear or a change of execution engine.
+    // A vector's spare capacity is an allocator detail.
+    pub constraint_count: u64
+    pub links: Vec<StripLink>
+    pub color_offsets: Vec<u32>
+    pub pinned_edges: Vec<u32>
+    pub weights: Vec<f32>
+    pub forces: Vec<math.Vec3>
+    pub start: Vec<math.Vec3>
+    pub cached_pins: Vec<u64>
+    pub cached_torn: bool = false
+    pub links_ready: bool = false
+}
+
+pub fn ClothSolve.scratch(plan: ClothSolve) -> ClothScratch {
+    let n = plan.inverse_kg.len()
+    let forces = Vec.with_capacity<math.Vec3>(n)
+    for _ in 0..n { forces.push(math.Vec3.ZERO) }
+    ClothScratch {
+        constraint_count: plan.constraints.len(),
+        links: Vec.with_capacity<StripLink>(plan.constraints.len()),
+        color_offsets: Vec.with_capacity<u32>(plan.color_offsets.len()),
+        pinned_edges: Vec.with_capacity<u32>(plan.constraints.len()),
+        weights: plan.inverse_kg.clone(),
+        start: forces.clone(), forces,
+        cached_pins: Vec.with_capacity<u64>(n),
+    }
+}
+
+/// Lump one third of each triangle's areal mass at each vertex. Structural
+/// and diagonal edges remain distinct from bending and breakable stitches.
+pub fn compile_cloth_mesh(move mesh: ClothMesh, fabric: ClothStrip) -> ClothSolve fails { ClothFault } {
+    let n = mesh.rest.len()
+    if n < 3 || n > 65535 || mesh.faces.is_empty() || mesh.edges.is_empty()
+        || fabric.iterations == 0 || fabric.iterations > 64 { fail .InvalidResolution }
+    for value in [fabric.mass_kg, fabric.length_m, fabric.width_m, fabric.tolerance_m] {
+        if !(value > 0.0) || !std.f32.is_finite(value) { fail .InvalidMaterial }
+    }
+    for value in [fabric.drag_per_s, fabric.stretch_m_per_n, fabric.shear_m_per_n] {
+        if !(value >= 0.0) || !std.f32.is_finite(value) { fail .InvalidMaterial }
+    }
+    if !fabric.gravity_mps2.is_finite() || (fabric.floor_y_m is .Some(y) && !std.f32.is_finite(y)) { fail .InvalidMaterial }
+    let mass = Vec.with_capacity<f32>(n)
+    for p in mesh.rest {
+        if !p.is_finite() { fail .InvalidMaterial }
+        mass.push(0.0)
+    }
+    let area = 0.0f32
+    for face in mesh.faces {
+        for node in face.nodes { if node >= n { fail .InvalidResolution } }
+        let a = mesh.rest[face.nodes[0]]
+        let b = mesh.rest[face.nodes[1]]
+        let c = mesh.rest[face.nodes[2]]
+        let size = b.sub(a).cross(c.sub(a)).length() * 0.5
+        if !(size > 0.0) || !std.f32.is_finite(size) { fail .InvalidMaterial }
+        for node in face.nodes { mass[node] += size / 3.0 }
+        area += size
+    }
+    for m in mut mass {
+        if m <= 0.0 { fail .InvalidMaterial }
+        m = area / (fabric.mass_kg * m)
+        if !(m > 0.0) || !std.f32.is_finite(m) { fail .InvalidMaterial }
+    }
+    let dt = cloth_dt()
+    let constraints = Vec.with_capacity<ClothConstraint>(mesh.edges.len())
+    let seen = Set.new<u64>()
+    for edge in mesh.edges {
+        if edge.a >= n || edge.b >= n || edge.a == edge.b { fail .InvalidResolution }
+        let key = std.num.min(edge.a, edge.b) * n + std.num.max(edge.a, edge.b)
+        if !seen.insert(key) { fail .InvalidResolution }
+        let rest_m = mesh.rest[edge.a].distance(mesh.rest[edge.b])
+        let compliance = match edge.fibre {
+            .Warp | .Stitch => fabric.stretch_m_per_n
+            .Bias => fabric.shear_m_per_n
+            .Bend => fabric.shear_m_per_n * 8.0
+        }
+        let alpha = compliance / (dt * dt)
+        if !(rest_m > 0.0) || !std.f32.is_finite(rest_m + alpha + mass[edge.a] + mass[edge.b]) {
+            fail .InvalidMaterial
+        }
+        constraints.push(ClothConstraint { edge, rest_m, alpha })
+    }
+    let floki_constraints = Vec.with_capacity<floki_cloth_xpbd.ClothConstraint>(constraints.len())
+    for c in constraints {
+        let fibre = match c.edge.fibre {
+            .Warp => floki_cloth_xpbd.ClothFibre.Warp,
+            .Bias => floki_cloth_xpbd.ClothFibre.Bias,
+            .Bend => floki_cloth_xpbd.ClothFibre.Bend,
+            .Stitch => floki_cloth_xpbd.ClothFibre.Stitch,
+        }
+        floki_constraints.push(floki_cloth_xpbd.ClothConstraint {
+            edge: floki_cloth_xpbd.ClothEdge { a: c.edge.a, b: c.edge.b, fibre },
+            rest_m: c.rest_m,
+            alpha: c.alpha,
+        })
+    }
+    let floki_faces = Vec.with_capacity<floki_cloth_xpbd.ClothFaceTopology>(mesh.faces.len())
+    for face in mesh.faces {
+        floki_faces.push(floki_cloth_xpbd.ClothFaceTopology { nodes: face.nodes, stitch: face.stitch })
+    }
+    let coloring = floki_cloth_xpbd.color_cloth_constraints(n, floki_constraints.view_of())
+    let vf = floki_cloth_xpbd.build_vertex_faces(n, floki_faces.view_of())
+    ClothSolve {
+        mesh, constraints,
+        color_order: move coloring.order, color_offsets: move coloring.color_offsets,
+        vface_offsets: move vf.offsets, vface_indices: move vf.indices,
+        inverse_kg: mass, cloth: fabric,
+    }
+}
+
+pub fn ClothSolve.start(
+    plan: ClothSolve, tick: u64, velocity_mps: math.Vec3, angular_rad_s: math.Vec3, origin: math.Vec3,
+) -> ClothState fails { ClothFault } {
+    if (try floki_core.simulation_sample_48k(tick)).is_err() { fail .InvalidClock }
+    if !velocity_mps.is_finite() || !angular_rad_s.is_finite() || !origin.is_finite() { fail .InvalidState { tick } }
+    let dt = cloth_dt()
+    let previous = Vec.with_capacity<math.Vec3>(plan.mesh.rest.len())
+    for p in plan.mesh.rest {
+        if plan.cloth.floor_y_m is .Some(y) && p.y < y { fail .BelowFloor { tick } }
+        let v = velocity_mps.add(angular_rad_s.cross(p.sub(origin)))
+        if !v.is_finite() { fail .InvalidState { tick } }
+        previous.push(p.sub(v.scale(dt)))
+    }
+    ClothState { tick, previous, points: plan.mesh.rest.clone() }
+}
+
+@inline(always)
+priv fn cloth_vec3_len(v: math.Vec3) -> f32 {
+    std.f32.sqrt(((v.x * v.x) + (v.y * v.y)) + (v.z * v.z))
+}
+
+// Air pressure acts normal to the instantaneous triangle, with equal
+// load at the three corners. A reversed winding gives the same force.
+priv fn mesh_wind(state: StripState, plan: ClothSolve, input: ClothForcing, mut forces: Vec<math.Vec3>, dt: f32) -> bool {
+    let zero_wind = input.wind_mps == math.Vec3.ZERO
+    if zero_wind {
+        let moved = for i in 0..state.points.len() {
+            if state.points[i] != state.previous[i] { break true }
+        } else { false }
+        if !moved { return false }
+    }
+    for f in mut forces { f = math.Vec3.ZERO }
+    let inv_3dt = 1.0 / (3.0 * dt)
+    for face in plan.mesh.faces {
+        if input.torn && face.stitch { continue }
+        let n0 = face.nodes[0]
+        let n1 = face.nodes[1]
+        let n2 = face.nodes[2]
+        let a = state.points[n0]
+        let b = state.points[n1]
+        let c = state.points[n2]
+        let pa = state.previous[n0]
+        let pb = state.previous[n1]
+        let pc = state.previous[n2]
+        if zero_wind && a == pa && b == pb && c == pc { continue }
+        let normal = b.sub(a).cross(c.sub(a))
+        let area2 = cloth_vec3_len(normal)
+        if area2 <= 0.0 { continue }
+        let travel = a.sub(pa).add(b.sub(pb)).add(c.sub(pc))
+        let speed = input.wind_mps.sub(travel.scale(inv_3dt)).dot(normal) / area2
+        let per_node = normal.scale(1.225 * speed * std.f32.abs(speed) / 12.0)
+        forces[n0] = forces[n0].add(per_node)
+        forces[n1] = forces[n1].add(per_node)
+        forces[n2] = forces[n2].add(per_node)
+    }
+    true
+}
+
+priv fn same_pin_nodes(cached: [u64], pins: [ClothPin]) -> bool {
+    if cached.len() != pins.len() { return false }
+    for i in 0..cached.len() {
+        if cached[i] != pins[i].node { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn mesh_links(
+    plan: ClothSolve, state: ClothState, input: ClothForcing, mut work: ClothScratch,
+) fails { ClothFault } {
+    let n = plan.inverse_kg.len()
+    let tick = state.tick
+    if input.pins.len() > n { fail .InvalidState { tick } }
+    if work.links_ready && work.cached_torn == input.torn && same_pin_nodes(work.cached_pins.view_of(), input.pins.view_of()) {
+        for pin in input.pins {
+            if !pin.at.is_finite() { fail .InvalidState { tick } }
+            if plan.cloth.floor_y_m is .Some(y) && pin.at.y < y { fail .BelowFloor { tick } }
+        }
+        return
+    }
+    work.links_ready = false
+    for i in 0..n { work.weights[i] = plan.inverse_kg[i] }
+    work.cached_pins.clear()
+    for pin in input.pins {
+        if pin.node >= n || work.weights[pin.node] == 0.0 || !pin.at.is_finite() { fail .InvalidState { tick } }
+        if plan.cloth.floor_y_m is .Some(y) && pin.at.y < y { fail .BelowFloor { tick } }
+        work.weights[pin.node] = 0.0
+        work.cached_pins.push(pin.node)
+    }
+    work.links.clear()
+    work.color_offsets.clear()
+    work.pinned_edges.clear()
+    work.color_offsets.push(0u32)
+    let num_colors = if plan.color_offsets.len() > 1u64 { plan.color_offsets.len() - 1u64 } else { 0u64 }
+    for col in 0..num_colors {
+        let start = plan.color_offsets[col].to_u64()
+        let end = plan.color_offsets[col + 1u64].to_u64()
+        for pos in start..end {
+            let ci = plan.color_order[pos].to_u64()
+            let c = plan.constraints[ci]
+            let edge = c.edge
+            if input.torn && edge.fibre == .Stitch { continue }
+            let wa = work.weights[edge.a]
+            let wb = work.weights[edge.b]
+            if wa == 0.0 && wb == 0.0 {
+                work.pinned_edges.push(ci.to_u32())
+                continue
+            }
+            let denom = (wa + wb) + c.alpha
+            let inv_denom = floki_cloth_xpbd.precompute_inv_denom(wa, wb, c.alpha)
+            work.links.push(StripLink {
+                a: edge.a.to_u32(), b: edge.b.to_u32(), rest: c.rest_m, alpha: c.alpha, wa, wb,
+                denom, inv_denom,
+            })
+        }
+        work.color_offsets.push(work.links.len().to_u32())
+    }
+    work.cached_torn = input.torn
+    work.links_ready = true
+}
+
+/// The caller discards the attempted state on failure. A successful step
+/// shares the strip solver's residual limit, floor and integration clock.
+pub fn ClothSolve.advance(
+    plan: ClothSolve, mut state: ClothState, input: ClothForcing, mut work: ClothScratch,
+) fails { ClothFault } {
+    let n = plan.inverse_kg.len()
+    if state.points.len() != n || state.previous.len() != n || work.weights.len() != n || work.forces.len() != n
+        || work.start.len() != n || work.constraint_count != plan.constraints.len() { fail .InvalidResolution }
+    if (try floki_core.simulation_sample_48k(state.tick)).is_err() { fail .InvalidClock }
+    let tick = state.tick + 1
+    if !input.wind_mps.is_finite() || (state.torn && !input.torn) { fail .InvalidState { tick } }
+    mesh_links(plan, state, input, mut work)?
+    let dt = cloth_dt()
+    let dt2 = dt * dt
+    let keep = 1.0 / (1.0 + plan.cloth.drag_per_s * dt)
+    let gravity = plan.cloth.gravity_mps2
+    let grav_step = gravity.scale(dt2)
+    for pin in input.pins { work.start[pin.node] = state.points[pin.node] }
+    let next = StripState {
+        tick, points: std.mem.replace(mut state.points, []), previous: std.mem.replace(mut state.previous, []), unforced: false,
+    }
+    let floor_contacts = 0u64
+    for step in 1..=CLOTH_SUBSTEPS {
+        let has_wind = mesh_wind(next, plan, input, mut work.forces, dt)
+        if has_wind {
+            for i in 0..n {
+                let p = next.points[i]
+                let travel = p.sub(next.previous[i]).scale(keep)
+                next.previous[i] = p
+                let accel = gravity.add(work.forces[i].scale(work.weights[i]))
+                next.points[i] = p.add(travel).add(accel.scale(dt2))
+            }
+        } else {
+            for i in 0..n {
+                let p = next.points[i]
+                let travel = p.sub(next.previous[i]).scale(keep)
+                next.previous[i] = p
+                next.points[i] = p.add(travel).add(grav_step)
+            }
+        }
+        for pin in input.pins {
+            next.points[pin.node] = if step == CLOTH_SUBSTEPS { pin.at } else {
+                work.start[pin.node].lerp(pin.at, step.to_f32() / CLOTH_SUBSTEPS.to_f32())
+            }
+        }
+        solve_colored_links(plan.cloth, mut work.links, work.color_offsets.view_of(), mut next)?
+        measure_colored_links(plan.cloth, work.links.view_of(), mut next)?
+        floor_contacts = 0
+        for i in 0..n {
+            let p = next.points[i]
+            if !p.is_finite() { fail .InvalidState { tick } }
+            if plan.cloth.floor_y_m is .Some(y) && p.y <= y {
+                floor_contacts += 1
+                let slide = p.sub(next.previous[i])
+                next.previous[i] = p.sub(math.Vec3.new(slide.x, 0.0, slide.z).scale(0.94))
+            }
+        }
+    }
+    for ci in work.pinned_edges {
+        let c = plan.constraints[ci.to_u64()]
+        let edge = c.edge
+        let span_m = next.points[edge.a].distance(next.points[edge.b])
+        if !(std.f32.abs(span_m - c.rest_m) <= plan.cloth.tolerance_m) { fail .Overextended { tick, span_m } }
+    }
+    state = ClothState {
+        tick, points: move next.points, previous: move next.previous, torn: input.torn,
+        extension_m: next.extension_m, residual_m: next.residual_m, floor_contacts, active_constraints: work.links.len(),
+    }
+}

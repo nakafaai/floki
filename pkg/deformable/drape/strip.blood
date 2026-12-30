@@ -1,0 +1,386 @@
+/// A two-row cloth strip in world metres. The two corners on the seam are
+/// kinematic. The hem and every interior station carry inertia. Each panel
+/// can fold about its neighbour, with separate warp/weft and shear response.
+namespace floki_deformable
+
+@derive(Copy, Eq, Show)
+pub enum ClothFault {
+    InvalidClock,
+    InvalidMaterial,
+    InvalidResolution,
+    Overextended { tick: u64, span_m: f32 },
+    BelowFloor { tick: u64 },
+    InvalidState { tick: u64 },
+    Unconverged { tick: u64, residual_m: f32 },
+}
+
+@derive(Copy, Eq)
+pub struct ClothStrip {
+    /// Full seam length, at least the largest distance between grips.
+    pub length_m: f32
+    pub width_m: f32
+    pub mass_kg: f32
+    /// Compliance in m/N for a square of material. Zero is inextensible.
+    pub stretch_m_per_n: f32 = 0.00004
+    pub shear_m_per_n: f32 = 0.002
+    pub drag_per_s: f32 = 3.0
+    pub gravity_mps2: math.Vec3 = math.Vec3.new(0.0, -9.81, 0.0)
+    /// Optional frictionless plane. The initial hanging strip must clear it.
+    pub floor_y_m: Option<f32> = .None
+    /// Use 2..64 panels with a solve budget of 1..64 passes per tick.
+    pub panels: u64 = 12
+    pub iterations: u64 = 16
+    /// Residual limit, independent of the stretch allowed by the material.
+    pub tolerance_m: f32 = 0.001
+}
+
+@derive(Eq)
+pub struct ClothFrame {
+    pub grip: GripPose
+    /// Both rails run from A to B. Connect corresponding vertices to draw
+    /// panels, projecting these same world points into each camera.
+    pub seam: Vec<math.Vec3>
+    pub hem: Vec<math.Vec3>
+    /// Max |length - rest| and max |length - rest + alpha * lambda|.
+    /// Compliant material may stretch even when its solve has converged.
+    pub extension_m: f32
+    pub residual_m: f32
+}
+
+@derive(Copy)
+priv struct StripLink {
+    priv a: u32
+    priv b: u32
+    priv rest: f32
+    priv wa: f32
+    priv wb: f32
+    priv alpha: f32
+    priv denom: f32
+    priv inv_denom: f32 = 0.0
+    priv lambda: f32 = 0.0
+}
+
+priv struct StripState {
+    priv tick: u64
+    priv points: Vec<math.Vec3>
+    priv previous: Vec<math.Vec3>
+    priv unforced: bool
+    priv extension_m: f32 = 0.0
+    priv residual_m: f32 = 0.0
+}
+
+/// One track per continuous take. All prior positions and the two pins
+/// belong to that take, independent of which camera asks for a frame.
+pub struct ClothTrack {
+    pub strip: ClothStrip
+    pub path: GripPath
+    pub links: Vec<StripLink>
+    pub checkpoints: Vec<StripState>
+    pub cursor: StripState
+}
+
+priv fn ClothStrip.validate(s: ClothStrip, path: GripPath) fails { ClothFault } {
+    if s.panels < 2 || s.panels > 64 || s.iterations == 0 || s.iterations > 64 { fail .InvalidResolution }
+    for value in [s.length_m, s.width_m, s.mass_kg, s.tolerance_m] {
+        if !std.f32.is_finite(value) || value <= 0.0 { fail .InvalidMaterial }
+    }
+    for value in [s.stretch_m_per_n, s.shear_m_per_n, s.drag_per_s] {
+        if !std.f32.is_finite(value) || value < 0.0 { fail .InvalidMaterial }
+    }
+    if !std.f32.is_finite(s.gravity_mps2.length_sq()) { fail .InvalidMaterial }
+    if s.floor_y_m is .Some(y) && !std.f32.is_finite(y) { fail .InvalidMaterial }
+    // Both endpoints use the same interpolation fraction. By convexity
+    // maximum separation and minimum height occur at keys.
+    for key in path.keys {
+        let span_m = key.a.distance(key.b)
+        if span_m > s.length_m { fail .Overextended { tick: key.tick, span_m } }
+        if s.floor_y_m is .Some(y) && (key.a.y < y || key.b.y < y) { fail .BelowFloor { tick: key.tick } }
+    }
+}
+
+// Start at rest with equal links, even for an odd number of panels. Solve
+// sin(n h) / sin(h) = chord / link for the half angle h of a regular
+// polygonal arc. Slack bows out of the hanging plane without shortening
+// the fabric, compressing its first tick or prescribing an oscillation.
+priv fn strip_arc_angle(n: f64, fraction: f64) -> f64 {
+    if fraction >= 1.0 { return 0.0 }
+    let low = 0.0f64
+    let high = 3.141592653589793 / n
+    for _ in 0..40u64 {
+        let h = (low + high) * 0.5
+        if std.f64.sin(n * h) > fraction * n * std.f64.sin(h) { low = h } else { high = h }
+    }
+    (low + high) * 0.5
+}
+
+priv fn cloth_at_rest(s: ClothStrip, key: GripKey) -> StripState fails { ClothFault } {
+    let n = s.panels
+    let chord = key.b.sub(key.a)
+    let along = chord.normalize_or_zero()
+    let down = if std.f32.abs(along.y) < 0.9999 { math.Vec3.NEG_Y } else { math.Vec3.Z }
+    let bow = along.cross(down).normalize_or_zero()
+    let drop = bow.cross(along).scale(s.width_m)
+    let h = strip_arc_angle(n.to_f64(), chord.length().to_f64() / s.length_m.to_f64())
+    let radius = if h == 0.0 { 0.0f64 } else { s.length_m.to_f64() / (2.0 * n.to_f64() * std.f64.sin(h)) }
+    let base = std.f64.cos(n.to_f64() * h)
+    let mid = key.a.lerp(key.b, 0.5)
+    let points = Vec.with_capacity<math.Vec3>(2 * (n + 1))
+    points.push(key.a)
+    for i in 1..n {
+        if h == 0.0 {
+            points.push(key.a.lerp(key.b, i.to_f32() / n.to_f32()))
+            continue
+        }
+        let theta = (2.0 * i.to_f64() - n.to_f64()) * h
+        let run = radius * std.f64.sin(theta)
+        let sag = radius * (std.f64.cos(theta) - base)
+        points.push(mid.add(along.scale(run.to_f32())).add(bow.scale(sag.to_f32())))
+    }
+    points.push(key.b)
+    for i in 0..=n {
+        let hem = points[i].add(drop)
+        if s.floor_y_m is .Some(y) && (points[i].y < y || hem.y < y) { fail .BelowFloor { tick: key.tick } }
+        points.push(hem)
+    }
+    StripState { tick: key.tick, previous: points.clone(), points, unforced: s.gravity_mps2 == math.Vec3.ZERO }
+}
+
+// Each corner receives one quarter of each incident panel's mass. The
+// kinematic corners have zero inverse mass in every constraint.
+priv fn strip_inverse_mass(s: ClothStrip, i: u64) -> f32 {
+    if i == 0 || i == s.panels { return 0.0 }
+    let corner = i == s.panels + 1 || i == 2 * s.panels + 1
+    let share = if corner { 4.0f32 } else { 2.0f32 }
+    share * s.panels.to_f32() / s.mass_kg
+}
+
+priv fn strip_links(s: ClothStrip) -> Vec<StripLink> fails { ClothFault } {
+    let row = s.panels + 1
+    let dx = s.length_m / s.panels.to_f32()
+    let dy = s.width_m
+    let dt = floki_core.simulation_time_s(1).to_f32()
+    let diagonal = std.f32.sqrt(dx * dx + dy * dy)
+    let warp = s.stretch_m_per_n * (2.0 * dx / dy) / (dt * dt)
+    let weft = s.stretch_m_per_n * (dy / dx) / (dt * dt)
+    // Under a small shear strain g the two diagonals change length by
+    // +/- g * dx * dy / diagonal. Match their combined elastic energy
+    // to the panel's area times g squared / (2 * shear compliance).
+    let shear = s.shear_m_per_n * (2.0 / (dx / dy + dy / dx)) / (dt * dt)
+    let links = Vec.with_capacity<StripLink>(5 * s.panels + 1)
+    for i in 0..row {
+        let j = i + row
+        let alpha = if i == 0 || i == s.panels { 2.0 * weft } else { weft }
+        let wa = strip_inverse_mass(s, i)
+        let wb = strip_inverse_mass(s, j)
+        links.push(StripLink { a: i.to_u32(), b: j.to_u32(), rest: dy, alpha, wa, wb, denom: wa + wb + alpha })
+        if i == s.panels { continue }
+        for (a, b, rest, compliance) in [
+            (i, i + 1, dx, warp), (j, j + 1, dx, warp),
+            (i, j + 1, diagonal, shear), (j, i + 1, diagonal, shear),
+        ] {
+            let lwa = strip_inverse_mass(s, a)
+            let lwb = strip_inverse_mass(s, b)
+            links.push(StripLink {
+                a: a.to_u32(), b: b.to_u32(), rest, alpha: compliance, wa: lwa, wb: lwb,
+                denom: lwa + lwb + compliance,
+            })
+        }
+    }
+    for link in links {
+        let denominator = link.denom
+        if !(link.rest > 0.0 && denominator > 0.0) || !std.f32.is_finite(link.rest)
+            || !std.f32.is_finite(denominator) { fail .InvalidMaterial }
+    }
+    links
+}
+
+// Macklin, Mueller and Chentanez, XPBD (2016), equations 17 and 18.
+// Accumulate a separate multiplier per constraint within this tick only.
+// A forward and reverse sweep alternate the Gauss-Seidel ordering.
+@inline(always)
+priv fn solve_one_link(
+    mut links: Vec<StripLink>, i: u64, mut points: Vec<math.Vec3>, tick: u64,
+) fails { ClothFault } {
+    let link = links[i]
+    let ia = link.a.to_u64()
+    let ib = link.b.to_u64()
+    let pa = points[ia]
+    let pb = points[ib]
+    let delta = pb.sub(pa)
+    let length = delta.length()
+    if !(length > 0.0) || !std.f32.is_finite(length) { fail .InvalidState { tick } }
+    let impulse = (link.rest - length - link.alpha * link.lambda) / link.denom
+    links[i].lambda = link.lambda + impulse
+    let correction = delta.scale(impulse / length)
+    if link.wa > 0.0 { points[ia] = pa.sub(correction.scale(link.wa)) }
+    if link.wb > 0.0 { points[ib] = pb.add(correction.scale(link.wb)) }
+}
+
+priv fn solve_strip_links(
+    s: ClothStrip, mut links: Vec<StripLink>, mut state: StripState,
+) fails { ClothFault } {
+    for link in mut links { link.lambda = 0.0 }
+    let count = links.len()
+    let tick = state.tick
+    let (has_floor, floor_y) = match s.floor_y_m {
+        .Some(y) => (true, y)
+        .None => (false, 0.0f32)
+    }
+    for pass in 0..s.iterations {
+        if pass % 2 == 0 {
+            for i in 0..count {
+                solve_one_link(mut links, i, mut state.points, tick)?
+            }
+        } else {
+            let i = count
+            while i > 0u64 {
+                i -= 1u64
+                solve_one_link(mut links, i, mut state.points, tick)?
+            }
+        }
+        // Unilateral frictionless contact. Only project a violation. Pins
+        // were checked against this plane before the initial state was built.
+        if has_floor {
+            for p in mut state.points { if p.y < floor_y { p.y = floor_y } }
+        }
+    }
+}
+
+priv fn measure_strip(s: ClothStrip, links: [StripLink], mut state: StripState) fails { ClothFault } {
+    state.extension_m = 0.0
+    state.residual_m = 0.0
+    for link in links {
+        let length = state.points[link.a.to_u64()].distance(state.points[link.b.to_u64()])
+        let error = length - link.rest
+        let residual = std.f32.abs(error + link.alpha * link.lambda)
+        if !(length > 0.0) || !std.f32.is_finite(residual) { fail .InvalidState { tick: state.tick } }
+        state.extension_m = std.num.max(state.extension_m, std.f32.abs(error))
+        state.residual_m = std.num.max(state.residual_m, residual)
+    }
+    if state.residual_m > s.tolerance_m { fail .Unconverged { tick: state.tick, residual_m: state.residual_m } }
+}
+
+@inline(always)
+priv fn solve_one_colored_link(
+    mut links: Vec<StripLink>, i: u64, mut points: Vec<math.Vec3>, tick: u64,
+) fails { ClothFault } {
+    let link = links[i]
+    let ia = link.a.to_u64()
+    let ib = link.b.to_u64()
+    let pa = points[ia]
+    let pb = points[ib]
+    let delta = pb.sub(pa)
+    let length = cloth_vec3_len(delta)
+    if !(length > 0.0) || !std.f32.is_finite(length) { fail .InvalidState { tick } }
+    let impulse = ((link.rest - length) - (link.alpha * link.lambda)) * link.inv_denom
+    links[i].lambda = link.lambda + impulse
+    let correction = delta.scale(impulse / length)
+    if link.wa > 0.0 { points[ia] = pa.sub(correction.scale(link.wa)) }
+    if link.wb > 0.0 { points[ib] = pb.add(correction.scale(link.wb)) }
+}
+
+/// Deterministic graph-colored forward XPBD sweep matching `floki_cloth_xpbd` GPU kernels at 0 ULP.
+priv fn solve_colored_links(
+    s: ClothStrip, mut links: Vec<StripLink>, color_offsets: [u32], mut state: StripState,
+) fails { ClothFault } {
+    for link in mut links { link.lambda = 0.0 }
+    let tick = state.tick
+    let (has_floor, floor_y) = match s.floor_y_m {
+        .Some(y) => (true, y)
+        .None => (false, 0.0f32)
+    }
+    let num_colors = if color_offsets.len() > 1u64 { color_offsets.len() - 1u64 } else { 0u64 }
+    for _ in 0..s.iterations {
+        for c in 0..num_colors {
+            let start = color_offsets[c].to_u64()
+            let end = color_offsets[c + 1u64].to_u64()
+            for i in start..end {
+                solve_one_colored_link(mut links, i, mut state.points, tick)?
+            }
+        }
+        if has_floor {
+            for p in mut state.points { if p.y < floor_y { p.y = floor_y } }
+        }
+    }
+}
+
+priv fn measure_colored_links(s: ClothStrip, links: [StripLink], mut state: StripState) fails { ClothFault } {
+    state.extension_m = 0.0
+    state.residual_m = 0.0
+    for link in links {
+        let pa = state.points[link.a.to_u64()]
+        let pb = state.points[link.b.to_u64()]
+        let length = cloth_vec3_len(pa.sub(pb))
+        let error = length - link.rest
+        let residual = std.f32.abs(error + (link.alpha * link.lambda))
+        if !(length > 0.0) || !std.f32.is_finite(residual) { fail .InvalidState { tick: state.tick } }
+        state.extension_m = std.num.max(state.extension_m, std.f32.abs(error))
+        state.residual_m = std.num.max(state.residual_m, residual)
+    }
+    if state.residual_m > s.tolerance_m { fail .Unconverged { tick: state.tick, residual_m: state.residual_m } }
+}
+
+priv fn step_strip(
+    s: ClothStrip, pins: GripKey, mut links: Vec<StripLink>, mut state: StripState,
+) fails { ClothFault } {
+    state.tick = pins.tick
+    // Rounding the initial polygon to f32 must never launch a wave in
+    // an unloaded strip. After the first move even a hold has inertia.
+    if state.unforced && pins.a == state.points[0] && pins.b == state.points[s.panels] { return }
+    state.unforced = false
+    let dt = floki_core.simulation_time_s(1).to_f32()
+    let fall = s.gravity_mps2.scale(dt * dt)
+    let keep = 1.0 / (1.0 + s.drag_per_s * dt)
+    for i in 0..state.points.len() {
+        let at = state.points[i]
+        let travel = at.sub(state.previous[i]).scale(keep)
+        state.previous[i] = at
+        state.points[i] = if i == 0 { pins.a } else if i == s.panels { pins.b } else { at.add(travel).add(fall) }
+    }
+    solve_strip_links(s, mut links, mut state)?
+    measure_strip(s, links.view_of(), mut state)?
+}
+
+/// Build once per take. Offer and settled are GripKeys in material order.
+/// Here the giver's left hand is opposite the receiver's right.
+///     let path = GripPath.handover(offer, take_tick, release_tick, settled)?
+///     let cloth = ClothTrack.new(strip, path)?
+///     let frame = cloth.sample(tick)?
+pub fn ClothTrack.new(strip: ClothStrip, move path: GripPath) -> ClothTrack fails { ClothFault } {
+    strip.validate(path)?
+    let links = strip_links(strip)?
+    let start = cloth_at_rest(strip, path.keys[0])?
+    measure_strip(strip, links.view_of(), mut start)?
+    ClothTrack { strip, path, links, checkpoints: [start.clone()], cursor: move start }
+}
+
+/// Replay from the closest earlier state, retaining inertia across jumps.
+/// A failed tick cannot become a checkpoint. Callers own the returned
+/// vertices, so projecting or editing one crop cannot affect the others.
+pub fn ClothTrack.sample(mut track: ClothTrack, tick: u64) -> ClothFrame fails { ClothFault } {
+    let .Ok(grip) = try track.path.sample(tick) else { fail .InvalidClock }
+    if tick != track.cursor.tick {
+        let first = track.path.keys[0].tick
+        let stride = floki_core.SIMULATION_HZ
+        let index = std.num.min((tick - first) / stride, track.checkpoints.len() - 1)
+        let state = if track.cursor.tick > track.checkpoints[index].tick && track.cursor.tick < tick {
+            track.cursor.clone()
+        } else {
+            track.checkpoints[index].clone()
+        }
+        while state.tick < tick {
+            let pins = grip_pins_at(track.path, state.tick + 1)
+            step_strip(track.strip, pins, mut track.links, mut state)?
+            let elapsed = state.tick - first
+            if elapsed % stride == 0 && elapsed / stride == track.checkpoints.len() {
+                track.checkpoints.push(state.clone())
+            }
+        }
+        track.cursor = move state
+    }
+    let row = track.strip.panels + 1
+    ClothFrame {
+        grip, seam: track.cursor.points.slice(0, row), hem: track.cursor.points.slice(row, row * 2),
+        extension_m: track.cursor.extension_m, residual_m: track.cursor.residual_m,
+    }
+}
