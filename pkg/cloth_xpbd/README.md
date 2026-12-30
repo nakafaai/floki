@@ -12,6 +12,18 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, zero `std.Uns
 - **Bit-exact CPU oracle and exact-orbit fast-forward (`cpu_oracle.blood`):** `compile_cloth_plan`, zero-allocation `ClothPlan.step_cpu`, packed batch oracle `simulate_batch_cpu`, bitwise hashing (`cloth_state_bits_hash`), and steady-state checkpoint orbit fast-forward (`detect_checkpoint_orbit`, `fast_forward_checkpoints`).
 - **Canonical GPU shader sources (`shaders.blood`):** `CLOTH_BUFFERS_C_HEADER`, `CLOTH_BUFFERS_HLSL_HEADER`, `HLSL_CLOTH_XPBD_SRC` (entry `floki_cloth_xpbd_step`, supporting `-D FLOKI_CLOTH_WAVE_OPS=1` on `cs_6_0` and scalar fallback on `cs_5_1`/`cs_6_0`, 0-ULP IEEE-754 `sqrt`/`div`, <= 32 KiB groupshared SRAM link cache), and `MSL_CLOTH_XPBD_SRC` (standalone Metal 3 compute translation unit).
 
+## Resident sphere contact
+
+[The sphere builders](sphere.blood) enable contact in the [canonical kernels](shaders.blood). Use `sphere_hlsl_source()` with strict arithmetic and wave operations or `sphere_metal_source()` with safe math and precise functions. Both use the entry `floki_cloth_xpbd_step`. Dispatch one group of 128 threads for each tick, then order storage writes before the next dispatch.
+
+Bind the nine stock input buffers at t0 through t8 or Metal indices 0 through 8. Add a 32-byte sphere per tick at t9 or index 9. Each little-endian record holds seven binary32 values (centre XYZ, radius and displacement XYZ per substep) followed by a uint32 enable flag. Bind the full vertex, metadata and uint32 contact outputs at u0 through u2 or indices 10 through 12.
+
+Each dispatch sees one 128-byte job. For zero-based row `i` and vertex count `n`, use `ckpt_base = i * n`, `ckpt_meta_base = i` and one checkpoint. Row zero reads the initial state. Later rows read the previous checkpoint. All rows retain the original inverse masses, including at the pins.
+
+After four substeps the solver records the pre-contact extension and residual. For an enabled sphere, each unpinned vertex strictly inside is projected onto the surface. The response removes inward motion relative to the moving surface and preserves tangential motion. A contact flag of one marks projection. Zero means no projection. Reject a faulted batch before consuming any state. A vertex at the exact centre has no defined normal and raises an invalid-state fault.
+
+The stock exports leave sphere contact disabled and retain their original bindings and zero inverse mass in checkpoints. Conditional sections change their source digests. Keep published pins paired with their original revision. Rebuild and review both translation units before updating any source pins.
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:
