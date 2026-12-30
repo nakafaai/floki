@@ -45,6 +45,8 @@ Compare `gap.lower_m` with the required clearance. The closest observed pose has
 
 ## Check a bearing or attachment
 
+For a measured drawing, call [Obb3D.corners](contact/separation.blood) with the absolute piece number. Start at `piece_offset` and visit three slots for a doorway or one for a solid. Skip missing pieces. Bits 1, 2 and 4 of the vertex index select the positive local X, Y and Z sides. Pass all eight rotated world positions to [Aabb.from_points](sdf.blood) for the tight axis-aligned extents in metres. The [doorway test](contact/separation_tests.blood) leaves the opening empty and measures an offset lintel.
+
 Use one [rigid frame](frame.blood) for the assembly. Call [RigidFrame.carry_box](contact/faces.blood) to place a part with the same transform as the camera and its targets. `Obb3D.half` holds half the local dimensions in metres. Obtain the actual face with `face_rim`. Its [SurfaceId](contact/clearance.blood) names the owner, the piece including its offset, and one face bit. Bits 1, 2, 4, 8, 16 and 32 are local −X, +X, −Y, +Y, −Z and +Z. Rotation carries those axes into the world.
 
 ```blood
