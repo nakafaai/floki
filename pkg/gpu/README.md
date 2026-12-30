@@ -16,10 +16,10 @@ For [resident cloth](solver/cloth.blood), supply [`sphere_hlsl_source()`](../clo
 
 [`DxSolverCalibration`](solver/direct3d/timing.blood) pairs the queue counter with the CPU performance counter and records both frequencies. Each dispatch stores GPU ticks around the dispatch and its barrier. Divide the tick difference by the queue frequency for seconds. Checkpoint copies fall outside these intervals. The committed buffer count in bytes includes the aligned timestamp tail, which is removed from the returned readback after fence completion. Run in an isolated process and exit if a device failure reports `retained_in_flight`. The device may still reference those resources.
 
-Run the [sentinel test](solver/direct3d/dispatch_tests.blood) only with adapter 0 reserved. It executes both kernels, checks all 67 words of each readback and requires the original reference to reject the altered result.
+Reserve adapter 0 before running the [sentinel test](solver/direct3d/dispatch_tests.blood). It executes both kernels, checks all 67 words of each readback and requires the original reference to reject the altered result. The [cycle test](solver/cycle_tests.blood) binds two distinct input ranges to the same entry in one tick. Both backends must reproduce the combined 67-word reference.
 
 ```text
-blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/direct3d/dispatch_tests.blood --tag hardware
+blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/direct3d/dispatch_tests.blood pkg/gpu/solver/cycle_tests.blood --tag hardware
 ```
 
 For CPU checks, use `--skip-tag hardware` with the dispatch tests and the [compiler](solver/direct3d/compiler_tests.blood), [reflection](solver/direct3d/reflection_tests.blood), [descriptor](solver/direct3d/views_tests.blood), [recording](solver/direct3d/commands_tests.blood) and [timestamp](solver/direct3d/timing_tests.blood) tests. Windows compiler checks require the SDK and open no adapter.
@@ -152,11 +152,11 @@ For [resident cloth](solver/cloth.blood), supply the exact [`sphere_metal_source
 
 Use `report.completion` for the verified bytes, program identities and ordered dispatches. [Counter collection](solver/metal/counters.blood) prefers compute stage boundaries, then dispatch boundaries. Each available clock records raw GPU ticks and a frequency calibrated with paired CPU and GPU samples. Unsupported counters leave `clock` empty. A failed sample or command fails the run. [Host timings](solver/metal/timing.blood) report nanoseconds separately. The wait includes submission and GPU completion, so adding GPU time to it double counts work. `buffer_bytes` charges allocated Metal buffers and `peak_bytes` is sampled total usage including the baseline.
 
-After `blood pkg fetch` and `blood --frozen check`, run the [dispatch controls](solver/metal/dispatch_tests.blood) and [clock controls](solver/metal/timing_tests.blood) with `BLOOD_NO_VERDICT_CACHE=1`. The second command requires an authorized Apple silicon device. It checks all 67 sentinel words, rejects the altered arithmetic against the original reference and checks a checkpoint followed by 128 overwrites. Run it in a dedicated process. The storage test compares live Metal allocations against a warmed baseline after successful releases and late budget failures.
+After `blood pkg fetch` and `blood --frozen check`, run the [dispatch controls](solver/metal/dispatch_tests.blood) and [clock controls](solver/metal/timing_tests.blood) with `BLOOD_NO_VERDICT_CACHE=1`. Use `--skip-tag hardware` for CPU-only runs. The second command requires an authorized Apple silicon device. It checks all 67 sentinel words, rejects the altered arithmetic against the original reference and checks a checkpoint followed by 128 overwrites. Run it in a dedicated process. The storage test compares live Metal allocations against a warmed baseline after successful releases and late budget failures.
 
 ```sh
-blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/metal/dispatch_tests.blood pkg/gpu/solver/metal/timing_tests.blood -k "Metal solver CPU"
-blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/metal/dispatch_tests.blood -k "Metal solver device"
+blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/metal/dispatch_tests.blood pkg/gpu/solver/metal/timing_tests.blood pkg/gpu/solver/cycle_tests.blood --skip-tag hardware
+blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/metal/dispatch_tests.blood pkg/gpu/solver/cycle_tests.blood --tag hardware
 ```
 
 ## Check inline ray queries
