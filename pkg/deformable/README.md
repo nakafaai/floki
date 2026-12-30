@@ -47,6 +47,12 @@ After fracture, each lip is a graph of x against z with slope bounded by 0.2 / 0
 
 The vertical displacement is limited to one eighth of a pitch. Opposite contact can therefore involve only faces touching the same seam row. Inside the barrier band the tangential mismatch is limited to 0.2 times the transverse gap. Under the gradient bound the nonvertical edges recede from the gap. The solver groups coincident vertex-face and edge-edge terms by row, projects onto neighbouring vertical edges and counts each opposed vertical pair once. The [native contact test](ipc_kernels_tests.blood) compares energy, force and curvature against the ungrouped CPU evaluation. This domain excludes folds, obstacles, mixed seam strengths and gliding contact. Device execution and timing require separate backend validation.
 
+### Reading the two substeps
+
+Pass the original unloaded sheet and the concatenated node and trace histories (57,446,400 bytes) to [`planar_seam_read`](ipc_kernels_read.blood). Read every zero-based dispatch in order. The returned `tick` and `substep` are one-based. Each node stores its displacement from rest after edits, velocity, mass, displacement before edits and index. The decoder restores world positions in the xz plane. `history.positions` and `history.velocities` precede fracture. Only the birth sample populates `opened` and `released`. Masses and right-side tip IDs describe the state carried into the next dispatch.
+
+The trace holds the clock, fault, vertex and birth counts, accepted iterations, backtracks, squared gradient at the last search and peak barrier energy. It records all 27 tensions in N/m, with zero for detached edges. Each new endpoint contributes a 48-byte event and two opposite 64-byte impulses. Accumulate these records once. A failed dispatch, invalid geometry, corrupt padding, inconsistent feedback or unsupported fracture invalidates the run. The [decoder tests](ipc_kernels_read_tests.blood) use native fracture records and corrupt individual fields to verify rejection.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
