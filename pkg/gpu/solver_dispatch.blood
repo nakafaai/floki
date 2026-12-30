@@ -302,6 +302,10 @@ priv fn solver_hex(value: str) -> bool {
     nonzero
 }
 
+// A DXBC header, one directory entry, a part header and the smallest
+// dx_query_program body. The recorder still validates the actual module.
+priv const SOLVER_MIN_DXIL_BYTES: u64 = 32 + 4 + 8 + 28
+
 priv fn solver_programs(plan: SolverPlan, programs: [DxComputeIdentity]) fails { SolverError } {
     if programs.len() != plan.kernels.len() { fail .Identity }
     for i in 0..programs.len() {
@@ -312,7 +316,8 @@ priv fn solver_programs(plan: SolverPlan, programs: [DxComputeIdentity]) fails {
             if p.artifact_digest != plan.source_digest || p.artifact_bytes != plan.source.len() ||
                 (!p.reflection_digest.is_empty() && !solver_hex(p.reflection_digest)) { fail .Identity }
         } else if !solver_hex(p.artifact_digest) || !solver_hex(p.reflection_digest) ||
-            p.artifact_bytes == 0 || p.artifact_bytes > 67108864 || p.artifact_digest == p.source_digest {
+            p.artifact_bytes < SOLVER_MIN_DXIL_BYTES || p.artifact_bytes % 4 != 0 ||
+            p.artifact_bytes > 67108864 || p.artifact_digest == p.source_digest {
             fail .Identity
         }
     }
@@ -502,6 +507,18 @@ priv fn solver_emitter(row: [u8], layout: ParticleLayout, frame: u64, nodes: u64
     }
 }
 
+// The shader binary-searches the brick directory as signed XYZ, even
+// though its three coordinate fields are uploaded as two's-complement u32.
+priv fn solver_brick_order(nodes: [u8], at: u64) -> bool {
+    for axis in 0u64..3 {
+        let word = at + axis * 4
+        let previous = std.bytes.load_u32_le(nodes, word - 64).cast_signed()
+        let current = std.bytes.load_u32_le(nodes, word).cast_signed()
+        if previous != current { return previous < current }
+    }
+    false
+}
+
 priv fn solver_layout(input: SolverParticles) -> ParticleLayout fails { SolverError } {
     let ticks = input.emitters.len() / 320
     if ticks == 0 || ticks > 1048576 || ticks * 320 != input.emitters.len() || ticks * 144 != input.cameras.len() ||
@@ -538,8 +555,10 @@ priv fn solver_layout(input: SolverParticles) -> ParticleLayout fails { SolverEr
         if !dx_compute_finite(nodes[i * 64 + 16..i * 64 + 64]) { fail .Input }
     }
     // All frames use the same uploaded brick directory and voxel storage.
+    let first = binary_word(rows, 104)
     for i in 0..input.voxels.len() / 2048 {
-        if binary_word(nodes, (binary_word(rows, 104) + i) * 64 + 12) != 512 * i { fail .Input }
+        let at = (first + i) * 64
+        if binary_word(nodes, at + 12) != 512 * i || (i != 0 && !solver_brick_order(nodes, at)) { fail .Input }
     }
     if !dx_compute_finite(input.cameras) || !dx_compute_finite(input.voxels) { fail .Input }
     for i in 0..input.depths.len() / 4 {
@@ -752,6 +771,100 @@ priv fn solver_slots(plan: SolverPlan, raw: [u8], base: u64, mut marks: Vec<u8>,
     }
 }
 
+// An expiry terminates simulation immediately. A killing impact can only
+// have one hit, but a survivor may hit both a surface and the depth image.
+// Zero flags mean the previous state was not captured for a dead lane.
+priv fn solver_event_pair(pair: [u8], flags: u64, survives: bool) -> u64 fails { SolverError } {
+    let first = binary_word(pair, 0)
+    let second = binary_word(pair, 64)
+    let trigger = binary_word(pair, 8)
+    let depth_trigger = binary_word(pair, 72)
+    if first > 3 || (second != 0 && second != 4) || (first == 0 && trigger != 0) ||
+        (second == 0 && depth_trigger != 0) || !dx_compute_finite(pair[12..64]) ||
+        !dx_compute_finite(pair[76..128]) { fail .Readback }
+    if first == 1 {
+        if survives || second != 0 || trigger > 1 || (flags != 0 && (trigger == 1) != ((flags & 64) != 0)) {
+            fail .Readback
+        }
+        return 0
+    }
+    let surface = first > 1
+    let depth = second == 4
+    let hits: u64 = 0
+    if surface { hits += 1 }
+    if depth { hits += 1 }
+    if (trigger != 0 && trigger != 2) || (depth_trigger != 0 && depth_trigger != 2) ||
+        (surface && depth && trigger != depth_trigger) || (!survives && hits != 1) { fail .Readback }
+    if flags != 0 && hits != 0 {
+        if (surface && (flags & 8) == 0) || (depth && (flags & 4) == 0) ||
+            survives != ((flags & 16) == 0) || (trigger == 2 || depth_trigger == 2) != ((flags & 32) != 0) {
+            fail .Readback
+        }
+    }
+    hits
+}
+
+// Compact walks lanes in order, then Children fills the tail of the live
+// list. A child can immediately reuse its parent's slot. Only the live
+// prefix describes survivors of this simulation.
+priv fn solver_events(plan: SolverPlan, raw: [u8], base: u64, mut marks: Vec<u8>,
+    frame: u64, lanes: u64, spawned: u64, survivors: u64) fails { SolverError } {
+    let row = plan.buffers[0].initial.view_of()[frame * 512..frame * 512 + 320]
+    let alive = plan.outputs[base + 2].offset
+    let events = plan.outputs[base + 5].offset
+    let kept: u64 = 0
+    let contacts: u64 = 0
+    let triggers: [u64; 3] = [0; 3]
+    for lane in 0..lanes {
+        let at = events + 128 * lane
+        let slot = binary_word(raw, at + 4)
+        if slot >= marks.len() || marks[slot] == 0 || slot != binary_word(raw, at + 68) { fail .Readback }
+        marks[slot] = 0
+        let survives = kept < survivors && slot == binary_word(raw, alive + kept * 4)
+        if survives { kept += 1 }
+
+        // Newly emitted particles pop the free stack after all old lanes.
+        // Old lanes keep their birth flags, including children with no rules.
+        let primary = lane >= lanes - spawned
+        if frame == 0 && slot != lane { fail .Readback }
+        if base > 0 {
+            let previous = base - 9
+            let source = if primary { plan.outputs[previous + 1].offset + 4 * (marks.len() - 1 - lane) }
+                else { plan.outputs[previous + 2].offset + lane * 4 }
+            if slot != binary_word(raw, source) { fail .Readback }
+        }
+        let flags = if primary { binary_word(row, 12) }
+            else if base > 0 { binary_word(raw, plan.outputs[base - 9 + 3].offset + slot * 96 + 64) }
+            else if survives { binary_word(raw, plan.outputs[base + 3].offset + slot * 96 + 64) }
+            else { 0u64 } // Final snapshot only, and the original particle died.
+
+        contacts += solver_event_pair(raw[at..at + 128], flags, survives)?
+        triggers[binary_word(raw, at + 8)] += 1
+        triggers[binary_word(raw, at + 72)] += 1
+    }
+    let counts = plan.outputs[base].offset
+    if kept != survivors || contacts != binary_word(raw, counts + 28) { fail .Readback }
+    let children = solver_child_count(row, plan.buffers[3].initial, triggers, marks.len() - survivors)
+    if children != binary_word(raw, counts + 24) { fail .Readback }
+}
+
+// Counting requests by trigger avoids walking all rules for every event.
+// At most 2^31 events times a u32 rule count fits in u64. Clamp each sum
+// to the free stack after deaths, just as Compact caps the child jobs.
+priv fn solver_child_count(row: [u8], nodes: [u8], triggers: [u64; 3], capacity: u64) -> u64 {
+    if capacity == 0 || (triggers[1] == 0 && triggers[2] == 0) { return 0 }
+    let first = binary_word(row, 308)
+    let count: u64 = 0
+    for i in 0..binary_word(row, 312) {
+        let at = 64 * (first + i)
+        let kind = binary_word(nodes, at)
+        if kind != 1 && kind != 2 { continue }
+        count += triggers[kind] * binary_word(nodes, at + 8)
+        if count >= capacity { return capacity }
+    }
+    count
+}
+
 priv fn solver_snapshots(plan: SolverPlan, raw: [u8]) fails { SolverError } {
     let n = plan.buffers[7].bytes / 4
     let marks = Vec.filled<u8>(n, 0)
@@ -773,20 +886,11 @@ priv fn solver_snapshots(plan: SolverPlan, raw: [u8]) fails { SolverError } {
             ((frame == 0 || snapshot > 0) && prior + spawned != lanes) { fail .Readback }
         prior = live
         solver_slots(plan, raw, base, mut marks, live, free)?
-        let contacts: u64 = 0
-        for i in 0..lanes * 2 {
-            let at = plan.outputs[base + 5].offset + i * 64
-            let kind = binary_word(raw, at)
-            if kind > 4 || (kind != 0 && (kind == 4) != (i % 2 == 1)) ||
-                binary_word(raw, at + 4) >= n || binary_word(raw, at + 8) > 2 ||
-                !dx_compute_finite(raw[at + 12..at + 64]) { fail .Readback }
-            if kind > 1 { contacts += 1 }
-        }
+        solver_events(plan, raw, base, mut marks, frame, lanes, spawned, live - children)?
         let draw = plan.outputs[base + 7].offset
         let args = plan.outputs[base + 8].offset
         let grid = IndirectDispatchArgs.for_tile_count((live + 63) / 64) catch { _ => fail .Readback }
-        if contacts != binary_word(raw, part.offset + 28) ||
-            binary_word(raw, draw) != (if vertices == 0 { 6u64 } else { vertices }) ||
+        if binary_word(raw, draw) != (if vertices == 0 { 6u64 } else { vertices }) ||
             binary_word(raw, draw + 4) != live || binary_word(raw, draw + 8) != 0 || binary_word(raw, draw + 12) != 0 ||
             binary_word(raw, args) != grid.x.to_u64() || binary_word(raw, args + 4) != grid.y.to_u64() ||
             binary_word(raw, args + 8) != 1 { fail .Readback }
