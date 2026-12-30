@@ -10,6 +10,18 @@
 - **Two-way multi-physics coupling ledger (`coupling.blood`):** `PhysicsChannel` (`Rigid`, `Cloth`, `SoftBody`, `Hair`, `Fluid`, `Pyro`, `Terrain`), symmetric `CouplingLedger.record_exchange`, strict Newton's 3rd Law `verify_conservation`, per-channel momentum aggregation (`channel_transfers`), and canonically sorted 48 kHz Foley onset event emission (`audio_onset_events`).
 - **Pure Blood GPU kernel exports (`shaders.blood`):** standalone C11 header (`SIM_CORE_C_HEADER`), HLSL ABI header (`HLSL_SIM_CORE_ABI_HEADER`), Direct3D 12 `cs_5_1`/`cs_6_0` compute kernels (`HLSL_BROADPHASE_EXPAND_SRC`, `HLSL_BARRIER_EVAL_SRC`), and Metal 3 compute translation unit (`MSL_SIM_CORE_SRC`).
 
+## Sweep a contact candidate
+
+For one 240 Hz tick, give [`pack_sweep`](swept/features.blood) a sequence of `SweepFeature` records in ascending ID order. A feature has one point, two edge endpoints or three triangle vertices. Each `SweepVertex` stores its start and full-tick displacement in metres. The 80-byte little-endian record holds the ID, channel mask and vertex count followed by three six-float slots. Unused slots are zero. Components must be finite and at most 4,096 m in magnitude.
+
+[`lbvh_source`](swept/broadphase.blood) emits a stackless broadphase for existing swept `Aabb3` records. The device reduces scene bounds, sorts 63-bit Morton keys with the stable ID as a tie breaker, builds and refits a radix tree and walks skip links. Each unordered overlap produces one `BroadphasePair` in ascending ID order. A second merge sort orders the list. An exhausted pair budget invalidates the search.
+
+[`swept_source`](swept/advance.blood) adds prediction, conservative advancement and unit barrier evaluation. Pass `false` for HLSL or `true` for Metal. Prediction encloses both endpoints of every vertex and pads each side by half the 10 mm barrier width plus an allowance for coordinate rounding. Point against triangle and edge against edge are the participating feature pairs. Other combinations have status `SWEEP_EXCLUDED` and supply no separation evidence.
+
+The device bounds separation by projection and limits the step by the fastest relative vertex motion. A 0.1 mm clearance, a 0.9 safety factor and a progress floor keep the reported fraction conservative. The floor stops advancement at the last accepted fraction. Initial contact without a positive safe step, nonfinite results and exhaustion of 200 rounds reject the tick. Each [48-byte observation](swept/features.blood) records the pair's local fraction, lower gap bound and unit barrier derivatives at that bound. The batch fraction is the minimum over participating pairs. This is a collision query. It does not resolve an intersection or apply a response impulse.
+
+The [double-precision distance reference](swept/reference.blood) and [exhaustive pair checks](swept/hierarchy_tests.blood) run offline. Source generation and reference tests alone establish no device result. See the [residency contract](../../docs/adr/0004-gpu-unified-physics.md).
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:
