@@ -9,11 +9,11 @@ The [catalog](../pkg/verify/torture_plan.blood) defines 160 cases. Each run adva
 | Solver | Full CPU trajectories | RTX 4070 Ti, D3D12 | M3 Pro, Metal |
 | --- | --- | --- | --- |
 | [Sheet and drape](../pkg/cli/torture_cloth.blood), [folds and layered fabrics](../pkg/cli/torture_layer_patterns_tests.blood), [impact](../pkg/cli/torture_impact_tests.blood) and [tearing](../pkg/cli/torture_tear_tests.blood) | C01 through C61 | C01 and C43 | C01 and C43 |
-| [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | S01 | No measurement |
-| [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 | O01 |
-| [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | V01 and V02 | No measurement |
-| [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I07 | I07 |
-| [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | R01 and R07 | No measurement |
+| [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | S01 through S59 | No measurement |
+| [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 through O08 | O01 |
+| [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | V01 through V08 | No measurement |
+| [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I01 through I08 | I07 |
+| [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | R01 through R08 | No measurement |
 | [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | E01 and E02 | No measurement |
 
 Run these from the workspace with the matching Blood 0.0.26 standard library. The first test command excludes all device cases. The second requires a reserved supported device and selects its native backend.
@@ -28,6 +28,21 @@ blood --frozen --read-only-store test --release --engine native --show-output --
 ```
 
 The [particle tests](../pkg/cli/particle_device_tests.blood) exercise pool saturation, expiry, reuse and collision on both devices. They cover 36 dispatches over three ticks plus 12 for a collision with one death and two births. These short tests are separate from E01 through E08.
+
+### Command sweep on D3D12
+
+At [`f119237`](https://github.com/nakafaai/floki/commit/f119237141de47fec8609d829627f726a9a1517b), the [CLI](../pkg/cli/torture_run.blood) completed each of the 95 catalog cases in the D3D12 column plus the C43 intact control on an RTX 4070 Ti with driver 621.47. The readers verified all 1,200 ticks of each run, covering 284,400 dispatches in 2,298 completed batches. The runs returned 10,240,639,232 bytes in total. The largest single history was S59 at 1,574,400,000 bytes.
+
+With an authorized DXGI adapter 0, build and run a case from the checkout on Windows.
+
+```powershell
+blood --frozen --read-only-store build floki_cli.main --release -o floki.exe
+.\floki.exe torture run I04 d3d12 --enable-hardware 0
+.\floki.exe torture run O06 d3d12 --enable-hardware 0
+.\floki.exe torture run C43 d3d12 --enable-hardware 0 --strong
+```
+
+Check `observation.event_tick` and `observation.readback_bytes` in the returned JSON. The [island checks](../pkg/cli/torture_resident_tests.blood) observed I04 sleep on tick 313, I05 wake on tick 156 and I06 impact on tick 17. O06 recorded a crest on tick 206 and returned 315,187,200 bytes. C43 opened on tick 106. Its intact control returned a null event. For Metal, substitute `metal --enable-hardware default` on an Apple silicon host. The Metal column records earlier measurements at the revisions below.
 
 ### Device observations
 
