@@ -28,9 +28,15 @@ An error word of zero means the plane cannot certify a comparison. Overlapping r
 
 ## Physical silhouette edges
 
-The paint footprint still uses the authored radius and the nearest projected segment. To compare it with another covered hit, the packer projects both world endpoints using the camera basis and bounds reciprocal depth along the projected line. The kernels evaluate that line at the original sample, then clamp the result to the endpoint bounds. A singular line retains the full endpoint range. A packet with paths stores one edge offset per triangle before the tile links. Only triangles supporting opaque silhouettes allocate the 33-word record, shared by every stroke on that triangle.
+The paint footprint uses the authored radius and the nearest projected segment. To compare it with another covered hit, the packer projects both world endpoints using the camera basis and bounds reciprocal depth along the projected line. The kernels evaluate that line at the original sample, then clamp the result to the endpoint bounds. A singular line retains the full endpoint range. A packet with paths stores one edge offset per triangle before the tile links. Only triangles supporting opaque silhouettes allocate the 36-word record. All strokes on a triangle share its three 11-word edge records and three vertex keys.
 
-For an actual common edge, mark the owning triangle with `VIS_TRI_SEAM_OWNER << i` and its neighbor with `VIS_TRI_SEAM_MATE << j`. Local indices 0, 1 and 2 select AB, BC and CA. The endpoints must match in world coordinates in either direction. A missing match gives no priority. Marking both sides as owners, marking a single chart twice, or declaring a third incident face on the same segment fails the upload. A silhouette tie is resolved only when both strokes selected that declared edge. An unrelated competing chart still blocks acceptance.
+For an actual common edge, mark the owning triangle with `VIS_TRI_SEAM_OWNER << i` and its neighbor with `VIS_TRI_SEAM_MATE << j`. Local indices 0, 1 and 2 select AB, BC and CA. The endpoints must match in world coordinates in either direction. A missing match gives no priority. Marking both sides as owners, marking a single chart twice, or declaring a third incident face on the same segment fails the upload.
+
+An interior silhouette tie requires both strokes to select that declared edge. At a clamped endpoint, two incident triangles can select different edges. They may share priority only at the identical world vertex if every incident declaration agrees on both charts and their roles. An unmatched claim, conflicting junction or undeclared vertex gives no endpoint priority. A third competing chart still blocks acceptance.
+
+## Retaining samples between ink batches
+
+The low two raster control bits still select clear and visibility. Leave the other bits at zero for ordinary resolves. For covered scenes, the upper bits can index a per-operation directory appended to the ink packet. A nonzero entry points to the packed tile origin, column count, row count and row-major triples of destination, source and matte addresses. Addresses refer to words after the witness and probe region of the evidence buffer. Zero disables history. Bit 31 on a destination starts a fresh lifetime. Each tracked pixel stores one active flag and four premultiplied RGBA8 values. Keep source, destination and matte storage distinct, synchronize writes between dispatches, and invalidate the affected tiles on clears, target reuse or external writes.
 
 ## Offline verification
 
