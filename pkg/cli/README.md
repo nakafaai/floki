@@ -549,6 +549,8 @@ Structured JSON error responses include an additive, deterministic `"fix"` strin
 
 [S01 through S59](torture_soft.blood) run for 1,200 ticks at 240 Hz. Moving tools, bending forces, torque, paired contact and thin strata load tetrahedral meshes of up to 41,000 nodes. The [measurements](torture_soft_metrics.blood) include signed volume in m³, minimum deformation determinant, elastic plus kinetic energy in joules, peak displacement so far and current maximum distance from rest in millimetres. Each [state record](torture_soft_record.blood) stores one 32-byte little-endian row per node. Seven binary32 values give XYZ displacement in metres, normal impulse in N·s and XYZ velocity in metres per second. A `u32` tick closes the row.
 
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_soft_loads_tests.blood` after the frozen check to repeat the [full CPU sweep](torture_soft_loads_tests.blood). The tests check the state size at every tick and require one measured event per case. At tick 1,200 the farthest node must have recovered more than half of the largest displacement reached during the run.
+
 ## Inspect an offline asset pack
 
 Try `./floki provenance examples` on the [three original calibration fixtures](../../docs/provenance.md). Run `./floki provenance DIRECTORY` to validate the ledger, file coverage, raw bytes and declared origins. This inspection exits 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
