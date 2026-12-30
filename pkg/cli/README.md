@@ -519,6 +519,8 @@ The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compile
 
 The [layer trials](torture_layer.blood) cover C13 through C34 and C52 through C61. Keep CPU advances and device readback in separate runs. Use [the batch layout](torture_layer_device.blood) for up to 32 ticks at once and verify each row against [the observed strain and clearance](torture_layer_metrics.blood) before advancing.
 
+Start the cuff at rest. Carry the last verified row into each new batch and let the measured reactions establish the first contact. The [continuity tests](torture_layer_tests.blood) reject an injected speed, a preset contact time and a changed row between the solve and the recording.
+
 ## Compare adapter evidence
 
 After retiring all twelve native files (`only_blood_sources: true`), `floki parity-plan` outputs an empty source and target list bound to the tree listing digest, and `floki audit-parity` refuses vacuous comparisons on empty plans. To audit a historical pre-retirement 12-source checkout, run `parity-plan` and `audit-parity` from that pre-retirement revision with `EVIDENCE` pointing outside the repository. The commands open regular files up to 4 MiB each and never load a device.
