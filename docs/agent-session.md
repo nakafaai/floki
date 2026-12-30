@@ -62,6 +62,8 @@ A connection processes one request at a time. Closing stdin ends it. The daemon 
 
 ## Viewport methods
 
+The [Windows live reviewer](../pkg/companion/README.md#review-a-production-still-on-windows) keeps an immutable picture receipt and replay for each retained exposure. Keep its original scope. After a restart, a fresh `session.describe` gives the new scope for edits and scene deltas. For `feedback.since`, `feedback.get`, `replay.receipt` and `evidence.get`, the local agent can also address an earlier scope that this project and session still retain. The host verifies the ordered journal prefix for those pictures, including operations that left the scene unchanged. Each scope has its own feedback cursor. A note on an older frame retains that frame revision even when saved after a newer edit.
+
 The trusted local daemon accepts direct JSON-RPC requests and MCP tools with the same names. The [Blood MCP catalog](../pkg/cli/preview_catalog.blood) publishes the input and output schemas. Request IDs identify transport messages. Operation IDs identify durable edits. A notification never performs a mutation.
 
 ```jsonl

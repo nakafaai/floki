@@ -26,13 +26,40 @@ The role defaults to `viewer`. A viewer can read status and pixels. A `reviewer`
 
 The [issuer](grants.blood) signs grants using the operator-selected `ed25519` or `hs256` profile and verifies the algorithm, issuer, audience, type, scope and lifetime before admission. Fresh signing keys are wiped. The [ledger](access_policy.blood) retains a digest of the signed bearer, a separate CSRF digest and the spent exchange ID. Grants expire within 15 minutes. A fresh launch creates a new incarnation. Revoke a grant through the trusted hub API. Four independently keyed tables and per-grant GCRA limits bound admission, control, pins and media.
 
+## Review a production still on Windows
+
+Reserve the D3D12 adapter first. Use a private, local, writable directory for the state and a fresh grant file. From the reviewed repository root, start the exact executable approved by the build owner. Supply its full path and lowercase SHA-256 digest. The executable and the reviewed package lock are checked before the [device worker](../cli/companion/producer.blood) starts.
+
+```powershell
+& $approvedExe daemon --preview examples/room.json --name lab --port 0 --web-only --state "$private/lab" --grant-file "$private/review.json" --grant-role reviewer --enable-hardware d3d12 --build-sha256 $approvedSha256
+```
+
+Open the printed loopback origin in Chrome and choose the new grant file. The [live panel](live/panel.blood) authenticates requests in memory, subscribes to metadata with the last event ID and checks both the PNG and the decoded RGBA digest. The private page supports stills for the first part at 1032 by 720 pixels and 60 frames per second. It opens no game input lease. The uncredentialed shell contains no project data.
+
+Use the timeline or step buttons to inspect the cut at frames 59 and 60 in the example. Edit the same state through a [local session](../../docs/agent-session.md#viewport-methods). A/B compares different revisions at the same shot and frame. Select a retained picture or click a pixel to hold the picture while reviewing. **Follow latest** returns to the newest verified result.
+
+The [picker](live/picking.blood) resolves an unambiguous authored box using the original camera and packed transforms. Unknown geometry and rounded edge hits cannot establish a target. Coverage and transparency can make a result ambiguous. The browser sends the displayed position and size. The host chooses the target, records its world hit, and computes a lossless crop around the source footprint with a 32-pixel margin. A save is idempotent by author and operation ID. The [feedback ledger](live/feedback.blood) uses the displayed revision for the source and checks the current revision when committing.
+
+### Restart and failure
+
+Keep the original world, lock, journal, `<state>.viewport.json`, `<state>.viewport.json.frames/` and `<state>.review-pins.json` together. The [archive](live/archive.blood) retains raw readbacks, PNGs, camera and slot data under opaque receipt IDs. Older unpinned stills may expire after 16 entries. The hard limit is 128 pictures. A full history that cannot safely retire an entry holds the last verified picture.
+
+Stop the worker before releasing the device. Restart from the same world and state using a new grant file. A new process rotates the scope and reports a recovery gap. It reads the previous verified image, checks the exact input prefix and replays the committed journal. The replacement becomes current only after successful readback and index verification. If the candidate executable fails validation, relaunch the last approved executable with its original digest. Never reuse the old bearer or share this state with another project.
+
+A failed candidate leaves the previous picture intact. Repair the journal from the committed bytes or restart with a compatible worker. A changed world source invalidates the running scope. No HTTP request can select an executable, write the world or change the device. Read-only mode accepts no seeks or writes and keeps newly rendered pixels in memory.
+
 ## Transport
 
 The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It rejects duplicate or conflicting headers, unrecognized authorities and unsupported request framing. Headers are limited to 16 KiB, JSON requests to 1 MiB and controls to 8 KiB. Use explicit Content-Length with JSON POSTs. A paused reader retains only its own cursor. The [G6 server](server.blood) keeps its finite compatibility harness for tests and existing embedders.
 
 | Method and target | Response or operation |
 | --- | --- |
-| `GET /` | [Strict HTML dashboard](dashboard.blood) with hashed scripts and styles, no external assets or unsafe dynamic markup. |
+| `GET /` | [Strict HTML dashboard](dashboard.blood) or the live grant chooser in the device profile. |
+| `GET /review` | Static [live review page](viewport_panel.blood) in the device profile. |
+| `GET /v1/s/{id}/review` | Scoped frame metadata, permissions, revisions and authorized pin summaries. |
+| `POST /v1/s/{id}/review` | Acknowledge a paint, resolve a pick or commit a spatial pin. Requires an exact Origin and CSRF proof. |
+| `GET /v1/s/{id}/pictures/{receipt}` | Immutable PNG for an authorized retained exposure. |
+| `GET /v1/s/{id}/crops/{pin}` | Reproduce and verify the crop from the pinned readback. |
 | `GET /health` | Readiness, session and revision. |
 | `POST /rpc` | Existing [JSON-RPC 2.0](rpc.blood) inspection, stepping, telemetry and feedback methods. |
 | `GET /events` | Persistent metadata-only SSE with replay. |
@@ -50,7 +77,7 @@ The optional [stream listeners](stream_ports.blood) each have two workers and se
 
 ## Producer and recovery
 
-For a validated world, [build the scene projection](companion.blood) and supply the matching session, revision and project digest. Use [MediaFrame.from_rgba](media.blood) for lossless RGBA input. The interop encoder writes PNG and Blood image checks the decoded dimensions and every byte. Publish with `Hub.publish`. Call `Hub.displayed` only after a trusted presentation. Reject late completions and increment the epoch across a seek. The [review panel](viewport_panel.blood) exposes intent events and a strict CSP. Chrome and live framebuffer parity are separate device work.
+For a validated world, [build the scene projection](companion.blood) and supply the matching session, revision and project digest. Use [MediaFrame.from_rgba](media.blood) for lossless RGBA input. The interop encoder writes PNG and Blood image checks the decoded dimensions and every byte. Publish with `Hub.publish`. Call `Hub.displayed` only after a trusted presentation. Reject late completions and increment the epoch across a seek. The [review panel](viewport_panel.blood) exposes intent events and a strict CSP. The live still profile uses the same component, with same-origin connections enabled. Native game HUD capture and motion belong to C3.
 
 With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomically and reads it back before publishing a pin. Existing G6 pins keep their original representation. A viewport pin requires an acknowledged frame and records its displayed exposure, full-image crop, digest, camera, author and source tick. The bounded [viewport index](viewport_index.blood) stores validated reference metadata in `<state>.viewport.json`. It keeps up to 128 evidence and replay records. Neither a reference nor a successful request establishes visual approval.
 

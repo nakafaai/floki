@@ -158,6 +158,16 @@ Run those checks with the checksum-pinned Linux release on the same Git tree. Th
 
 The tests cover native loopback HTTPS, WSS, HTTP/2 streaming across receive windows, SSE replay and gaps, revocation, hostile HTML, kernel changes and exact PNG round trips with synthetic input. C2-B retains the real GPU producer, matching Chrome presentation and crop comparison. Keep remote admission, production rendering, release decisions and human approval separate.
 
+### C2-B implementation boundary
+
+The [Windows review profile](../../pkg/companion/README.md#review-a-production-still-on-windows) opts in to D3D12 under an operator reservation. The [CLI](../../pkg/cli/companion/producer.blood) verifies the approved executable digest and reviewed lock, owns the device on the entry thread and supplies a single staged picture at a time. The [HTTP reactor](../../pkg/companion/listener.blood) takes ownership of the bound listener and optional TLS identity. Only requests, validated pictures and metadata cross the hub mutex. No capability or package edge changes for this profile.
+
+The source is immutable during a run. Writers serialize whole requests against the journal, including replay before mutation. The [producer](../../pkg/companion/live/producer.blood) stages the complete world and evaluates the normal production path at the requested absolute frame. It rechecks the input bytes, journal and request epoch before committing. A new review process checks the exact prefix of normalized operation and reply digests. Until its replacement verifies, the previous checkpoint remains authoritative. The operator controls executable replacement across process restarts. No socket can initiate a build, swap a DLL or authorize a worker.
+
+The [private panel](../../pkg/companion/live/panel.blood) verifies a still before painting and reports the canvas digest under a per-window ordinal. This is a cooperative presentation acknowledgement. Independent evidence requires comparing the entire browser pixel buffer against the matching [retained readback](../../pkg/companion/live/archive.blood). [Spatial feedback](../../pkg/companion/live/feedback.blood) binds an earlier acknowledged exposure to its original projection, target and crop even if a newer revision has become current. The historical scope remains usable for its retained evidence and feedback. Mutations still require the active scope.
+
+C2-B covers the lossless still path on Windows, first part, IMAX view, 60 fps scene clock. The D3D12 device backend name includes NVENC, but this path submits no encoder work. The native title loop, motion codecs, Steam, remote admission and visual approval remain separate gates.
+
 ## Session, time and spatial evidence
 
 1. A durable commit and readback advances `acceptedRev`. Validate locks, assets, ABI and schema before staging. Retire affected resources and apply changes at a safe tick or shot boundary. The first successful result advances `appliedRev`. A per-viewer presentation acknowledgement advances `displayedRev`. Keep the last good picture and its original key on failure.

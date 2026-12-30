@@ -263,6 +263,8 @@ Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a war
 
 Run `./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only` for the [loopback inspector](../companion/README.md). Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
 
+For a [live production still on Windows](../companion/README.md#review-a-production-still-on-windows), supply `--enable-hardware d3d12 --build-sha256 HEX` with `--web-only`, a persistent state and a new grant file. Use the reviewed executable from the repository root and reserve the adapter before starting. The [worker](companion/producer.blood) shares the offline scene request, graphics submission, readback and verification path. It leaves motion encoding and the native game loop disabled.
+
 The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 
 Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
