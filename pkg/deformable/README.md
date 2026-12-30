@@ -77,6 +77,12 @@ After readback, the reader advances [`IpcCloth.step_tick`](ipc_cloth.blood) inde
 
 These are absolute limits for the C43 fixture. Position and velocity use Euclidean distance. The larger recoil limits apply only once the reference has separate lips. Detached edges always require zero tension. The [replay checks](ipc_kernels_replay_tests.blood) reject changes to the preceding feedback and enforce ordered reads. The final hashes bind the checked rows to the supplied bytes. Recomputing a hash after changing an interior vertex still leaves that vertex subject to the independent trajectory check.
 
+## Drive a tetrahedral recovery trial
+
+[`TetDynamics`](tet_kernels.blood) uses the Stable Neo-Hookean element law from [`tet_soft.blood`](tet_soft.blood), lumped mass, damped symplectic Euler, unilateral tool contact and equal and opposite normal impulses at matched material samples. This explicit integrator is separate from the projected Newton solver in `TetSoftBody.step_tick`. Contacts here are frictionless and require corresponding material samples.
+
+[`TetBatch`](tet_kernels_pack.blood) packs the rest elements, node boundaries, ordered corner incidence and tick inputs for [`tet_solver_source`](tet_kernels_source.blood). Dispatch `floki_tet_force` per element, then `floki_tet_predict` and `floki_tet_resolve` per node with a barrier between stages. Copy each resolved state before reuse. Check the returned positions, velocities, impulses and clocks against the reference before accepting device output.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
