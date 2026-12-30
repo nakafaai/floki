@@ -1,0 +1,147 @@
+namespace floki_cli
+
+priv fn preview_request(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":${std.json.encode(method)},\"params\":$params}"
+}
+
+priv fn preview_tool_request(name: str, params: str) -> str {
+    let call = MCP_TEST_DISCOVER.replace("server/discover", "tools/call")
+    call.replace("\"_meta\"", "\"name\":${std.json.encode(name)},\"arguments\":$params,\"_meta\"")
+}
+
+test "agent methods share one revision, scope and durable idempotency key across both protocols" {
+    let world = provide { std.sys.Host } { session_example()? }
+    provide { std.sys.MemFs } {
+        let session = AgentSession.new("lab", world)?
+        let connection = McpConnection {}
+        let state = "journal"
+        let describe = preview_request("session.describe", "{}")
+        let first = mcp_message(mut connection, mut session, state, describe)?
+        let result = std.json.Cursor.new(first).field("result")?
+        let scope = result.field("scope")?.decode<floki_interop.ViewportScope>()?
+        assert scope.session == "lab" && scope.project == session.base
+        assert result.field("displayed")?.kind()? == .Null
+        let scope_json = std.json.encode(scope)
+        let args = "{\"scope\":$scope_json,\"expectedRev\":\"0\",\"opId\":\"edit\",\"changes\":[{\"path\":\"/exposure\",\"unit\":\"EV\",\"value\":1}]}"
+        let edit = preview_request("scene.edit", args)
+        let silent = edit.replace("\"id\":7,", "")
+        assert mcp_message(mut connection, mut session, state, silent)?.is_empty() && session.revision == 0
+        let response = mcp_message(mut connection, mut session, state, edit)?
+        let receipt = std.json.Cursor.new(response).field("result")?.decode<SessionReply>()?
+        assert receipt.ok && receipt.revision == 1 && session.records.len() == 1
+        let changed = args.replace("\"value\":1", "\"value\":2")
+        let conflict = mcp_message(mut connection, mut session, state, preview_request("scene.edit", changed))?
+        assert conflict.contains("op_id_conflict") && session.revision == 1
+        let fresh = AgentSession.new("lab", world)?
+        session_resume(mut fresh, state)?
+        let later = changed.replace("\"edit\"", "\"later\"").replace("\"expectedRev\":\"0\"", "\"expectedRev\":\"1\"")
+        let second = mcp_message(mut connection, mut fresh, state, preview_request("scene.edit", later))?
+        assert second.contains("\"revision\":2") && fresh.revision == 2
+        let retry = mcp_message(mut connection, mut fresh, state, preview_tool_request("scene.edit", args))?
+        assert std.json.Cursor.new(retry).field("result")?.field("structuredContent")?.decode<SessionReply>()? == receipt
+        assert fresh.revision == 2 && fresh.records.len() == 2
+        let next = "{\"scope\":$scope_json,\"baseRev\":\"0\",\"cursor\":\"0\",\"limit\":1}"
+        let diff = mcp_message(mut connection, mut fresh, state, preview_request("scene.diff", next))?
+        let page = std.json.Cursor.new(diff).field("result")?.decode<floki_interop.DeltaPage<floki_interop.SceneChange>>()?
+        assert page.more && page.cursor.value == 1 && page.changes.len() == 1 && page.changes[0].units == "EV"
+        assert page.changes[0].path == "/exposure" && page.rev.value == 1 && page.digest == receipt.digest
+        let gap = next.replace("\"cursor\":\"0\"", "\"cursor\":\"1\"")
+        assert agent_execute(mut fresh, state, "scene.diff", gap)?.code == "resync_required"
+        assert agent_execute(mut fresh, state, "scene.diff", next.replace("lab", "other"))?.code == "scope_mismatch"
+        let missing = "{\"scope\":$scope_json,\"id\":\"unavailable\"}"
+        for name in ["feedback.get", "evidence.get", "replay.receipt"] {
+            assert agent_execute(mut fresh, state, name, missing)?.code == "frame_expired"
+        }
+        let viewer = AgentSession.new("lab", world, true)?
+        assert agent_execute(mut viewer, "", "scene.edit", args)?.code == "forbidden"
+    }
+}
+
+test "scene pages honor both budgets and require a new base after restore" {
+    let world = provide { std.sys.Host } { session_example()? }
+    provide { std.sys.MemFs } {
+        let session = AgentSession.new("lab", world)?
+        let agent = agent_open(session, "")?
+        assert session.apply(session_op(0, "save", .Save { name: "original" })).ok
+        for i in 0..64 {
+            assert session.apply(exposure_edit(i, "edit-$i", (i % 5).to_f64())).ok
+        }
+        let query = floki_interop.SceneDiff { scope: agent.scope.clone(), base_rev: .{ value: 0 }, cursor: .{ value: 0 } }
+        let total: u64 = 0
+        loop {
+            let response = agent_execute(mut session, "", "scene.diff", std.json.encode(query))?
+            assert response.ok && response.data.len() <= 4096
+            let page = std.json.decode<floki_interop.DeltaPage<floki_interop.SceneChange>>(response.data)?
+            assert page.changes.len() > 0 && page.changes.len() <= 32
+            total += page.changes.len()
+            assert total == page.cursor.value && total <= 64
+            query.cursor = page.cursor
+            query.base_rev = page.rev
+            if !page.more { break }
+        }
+        assert total == 64
+        assert session.apply(session_op(64, "restore", .Restore { name: "original" })).ok
+        assert agent_execute(mut session, "", "scene.diff", std.json.encode(query))?.code == "resync_required"
+    }
+}
+
+test "the local agent resolves a verified producer index, durable pin, replay and opaque evidence" {
+    provide { std.sys.Host, floki_companion.CompanionClock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("session")?
+        let world = session_example()?
+        let s = AgentSession.new("lab", world)?
+        let state = floki_companion.CompanionState.new("lab", world)?
+        let target = state.entities[0].stable_id.clone()
+        let host = floki_companion.PreviewHost.new(floki_companion.PreviewConfig { mode: .HeadlessTest })?
+        let config = floki_companion.CompanionServerConfig {
+            mode: .HeadlessTest, port: 4781, project: s.base.clone(), applied_digest: s.digest(),
+            ledger_path: floki_companion.pin_ledger_path(path), viewport_path: floki_companion.viewport_index_path(path),
+        }
+        let hub = floki_companion.Hub.new(config, move state, move host, floki_companion.ProjectActions { buttons: [] }, true)?
+        let scope = hub.scope()
+        let key = floki_interop.FrameKey {
+            project: scope.project.clone(), session: scope.session.clone(), incarnation: scope.incarnation.clone(),
+            build: "native", view_id: "main", applied_rev: .{ value: 0 }, epoch: .{ value: 1 },
+            sequence: .{ value: 1 }, request: .{ value: 1 },
+        }
+        let receipt = floki_interop.FrameReceiptRef {
+            key: key.clone(), receipt_id: "still", layer: "beauty", source: .{ width: 1, height: 1 },
+            absolute_frame: .{ value: 0 }, fps_num: 30, fps_den: 1,
+        }
+        let frame = floki_companion.MediaFrame.from_rgba(receipt, [1, 2, 3, 255])?
+        let digest = frame.digest.clone()
+        hub.publish(move frame)?
+        hub.displayed(key)?
+        let replay = floki_interop.ReplayReceipt {
+            id: "run", frame: key.clone(), first_input: .{ value: 1 }, end_input: .{ value: 5 },
+            engine: "floki", lock_digest: digest.clone(), asset_digest: digest.clone(), seed: .{ value: 8 },
+            op_id: "one", state_digest: digest.clone(), backend: "test", evidence_id: "still", first_divergence: .None,
+        }
+        hub.record_replay(replay.clone())?
+        let grant = hub.issue("reviewer", .Reviewer, .Hs256, 60)?
+        let proof = floki_companion.BrowserProof {
+            hosts: ["127.0.0.1:4781"], origins: ["https://127.0.0.1:4781"], csrf: [grant.csrf.clone()],
+        }
+        let pin = "{\"op\":\"pin\",\"observed\":${std.json.encode(key)},\"target\":\"$target\",\"note\":\"check\",\"severity\":\"info\"}"
+        assert (try hub.control(std.Redacted.new(grant.grant_id.clone()), proof, pin)).is_err()
+        let pinned = hub.control(grant.token, proof, pin)?
+        let pin_id = std.json.Cursor.new(pinned).field("pinId")?.as_str()?
+        let info = agent_execute(mut s, path, "session.describe", "{}")?
+        let description = std.json.decode<floki_interop.SessionDescription>(info.data)?
+        description.check(description.scope)?
+        assert description.displayed == key && description.feedback_cursor.value == 1
+        let bound = std.json.encode(description.scope)
+        let since = agent_execute(mut s, path, "feedback.since", "{\"scope\":$bound,\"cursor\":\"0\"}")?
+        assert since.ok && since.data.contains(pin_id)
+        let get = agent_execute(mut s, path, "feedback.get", "{\"scope\":$bound,\"id\":\"$pin_id\"}")?
+        assert get.ok && std.json.decode<floki_interop.FeedbackDetail>(get.data)?.crop_digest == digest
+        let evidence = agent_execute(mut s, path, "evidence.get", "{\"scope\":$bound,\"id\":\"still\"}")?
+        assert evidence.ok && std.json.decode<floki_interop.ViewportEvidence>(evidence.data)?.digest == digest
+        let run = agent_execute(mut s, path, "replay.receipt", "{\"scope\":$bound,\"id\":\"run\"}")?
+        assert run.ok && std.json.decode<floki_interop.ReplayReceipt>(run.data)? == replay
+        std.sys.write_text(config.viewport_path, "{}")?
+        assert agent_execute(mut s, path, "session.describe", "{}")?.code == "resync_required"
+    }
+}
