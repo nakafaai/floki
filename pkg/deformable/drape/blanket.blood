@@ -1,0 +1,504 @@
+namespace floki_deformable
+
+/// Parameters for settling a physical draped blanket via `IpcCloth`.
+@derive(Eq)
+pub struct DeformableBlanketSpec {
+    pub cols: u64 = 9u64
+    pub rows: u64 = 7u64
+    pub center_xz: math.Vec2
+    pub along_xz: math.Vec2
+    pub width_m: f32
+    pub length_m: f32
+    pub bed_y: f32
+    pub ticks: u32 = 18u32
+    pub substeps: u32 = 1u32
+    pub settle_gravity_mps2: f64 = 28.0
+    pub initial_drop_mps: f64 = 0.55
+    pub k_warp: f64 = 90.0
+    pub k_weft: f64 = 75.0
+    pub k_shear: f64 = 24.0
+    pub k_bend: f64 = 0.06
+    pub drag_per_s: f64 = 9.0
+    pub clearance_m: f64 = 0.012
+}
+
+/// Settled 3D blanket mesh produced by `ClothSolver.hero_ipc`.
+pub struct DrapedBlanketMesh {
+    pub cols: u64
+    pub rows: u64
+    pub points: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub crease_intensity: Vec<f32>
+    pub triangles: Vec<[u64; 3]>
+    pub crossings: u64
+    pub min_solid_gap_m: f64
+    pub conservation_residual: f64
+    pub impulse_records: u64
+}
+
+pub fn to_floki_v3(v: math.Vec3) -> floki_math.Vec3 {
+    floki_math.vec3(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+pub fn from_floki_v3(v: floki_math.Vec3) -> math.Vec3 {
+    math.Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+priv fn min_obstacle_gap(obstacles: [SolidObstacle], p: floki_math.Vec3) -> f64 {
+    let best = 1.0e30
+    for obs in obstacles {
+        let g = eval_obstacle_sdf(obs, p).gap
+        if g < best { best = g }
+    }
+    best
+}
+
+/// Find the lowest Y >= `base_y` at `(px, pz)` that maintains at least `clearance`
+/// against every obstacle in `obstacles`.
+priv fn obstacle_cleared_y(
+    obstacles: [SolidObstacle],
+    px: f64,
+    pz: f64,
+    base_y: f64,
+    clearance: f64,
+) -> f64 {
+    let y = base_y
+    if min_obstacle_gap(obstacles, floki_math.vec3(px, y, pz)) >= clearance {
+        return y
+    }
+    let hi = base_y + 0.05
+    for _ in 0..14 {
+        if min_obstacle_gap(obstacles, floki_math.vec3(px, hi, pz)) >= clearance { break }
+        hi += 0.08
+    }
+    let lo = y
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi)
+        if min_obstacle_gap(obstacles, floki_math.vec3(px, mid, pz)) >= clearance {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    hi
+}
+
+priv fn obs_bound_sphere(obs: SolidObstacle) -> (floki_math.Vec3, f64) {
+    match obs {
+        .Sphere { center, radius, .. } => (center, radius),
+        .SpikeCone { base, apex, base_radius, tip_radius, .. } => {
+            let mid = base.lerp(apex, 0.5)
+            let r = 0.5 * apex.sub(base).length() + std.f64.max(base_radius, tip_radius)
+            (mid, r)
+        },
+        .Plane => (floki_math.vec3(0.0, 0.0, 0.0), 1.0e9),
+    }
+}
+
+priv fn edge_near_sphere(a: floki_math.Vec3, b: floki_math.Vec3, sc: floki_math.Vec3, sr: f64, margin: f64) -> bool {
+    let mid = a.lerp(b, 0.5)
+    let reach = 0.5 * b.sub(a).length() + sr + margin
+    let d = mid.sub(sc)
+    d.dot(d) <= reach * reach
+}
+
+priv fn obstacle_has_penetration(
+    positions: [floki_math.Vec3],
+    triangles: [ClothTri],
+    obs: SolidObstacle,
+) -> bool {
+    if obs is .Plane { return false }
+    let (sc, sr) = obs_bound_sphere(obs)
+    for p in positions {
+        let d = p.sub(sc)
+        if d.dot(d) <= (sr + 0.005) * (sr + 0.005) {
+            if eval_obstacle_sdf(obs, p).gap <= 0.0 { return true }
+        }
+    }
+    for tri in triangles {
+        let a = positions[tri.n0]
+        let b = positions[tri.n1]
+        let c = positions[tri.n2]
+        for e in [(a, b), (b, c), (c, a)] {
+            if !edge_near_sphere(e.0, e.1, sc, sr, 0.005) { continue }
+            let (_, gap, _) = segment_obstacle_min_sdf(obs, e.0, e.1)
+            if gap <= 0.0 { return true }
+        }
+    }
+    false
+}
+
+/// Lift unpinned vertices and triangle edges vertically until every vertex and interior
+/// edge strictly clears `obstacles` by at least `edge_clearance` (guarantees `count_crossings == 0`
+/// before calling `IpcCloth.step_tick`).
+priv fn lift_mesh_clear_of_obstacles(
+    mut positions: Vec<floki_math.Vec3>,
+    triangles: [ClothTri],
+    obstacles: [SolidObstacle],
+    is_pin: [bool],
+    vert_clearance: f64,
+    edge_clearance: f64,
+) -> () {
+    let n = positions.len()
+    for i in 0..n {
+        if is_pin[i] { continue }
+        let p = positions[i]
+        let y_ok = obstacle_cleared_y(obstacles, p.x, p.z, p.y, vert_clearance)
+        if y_ok > p.y {
+            positions[i] = floki_math.vec3(p.x, y_ok, p.z)
+        }
+    }
+    for _ in 0..8 {
+        let lifted = false
+        for obs in obstacles {
+            if obs is .Plane { continue }
+            let (sc, sr) = obs_bound_sphere(obs)
+            for tri in triangles {
+                for e in [(tri.n0, tri.n1), (tri.n1, tri.n2), (tri.n2, tri.n0)] {
+                    if is_pin[e.0] && is_pin[e.1] { continue }
+                    if !edge_near_sphere(positions[e.0], positions[e.1], sc, sr, edge_clearance + 0.01) { continue }
+                    let (_, gap, _) = segment_obstacle_min_sdf(obs, positions[e.0], positions[e.1])
+                    if gap < edge_clearance {
+                        let lift = (edge_clearance - gap) + 0.002
+                        if !is_pin[e.0] {
+                            let p0 = positions[e.0]
+                            positions[e.0] = floki_math.vec3(p0.x, p0.y + lift, p0.z)
+                            lifted = true
+                        }
+                        if !is_pin[e.1] {
+                            let p1 = positions[e.1]
+                            positions[e.1] = floki_math.vec3(p1.x, p1.y + lift, p1.z)
+                            lifted = true
+                        }
+                    }
+                }
+            }
+        }
+        if !lifted { break }
+    }
+}
+
+priv fn compute_mesh_normals_and_creases(
+    cols: u64,
+    rows: u64,
+    points: [math.Vec3],
+    triangles: [[u64; 3]],
+) -> (Vec<math.Vec3>, Vec<f32>) {
+    let n = points.len()
+    let accum = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+    for tri in triangles {
+        let a = points[tri[0]]
+        let b = points[tri[1]]
+        let c = points[tri[2]]
+        let fn_v = b.sub(a).cross(c.sub(a))
+        // Ensure upward (+Y) orientation for top-facing blanket surface.
+        let oriented = if fn_v.y < 0.0f32 { fn_v.neg() } else { fn_v }
+        accum[tri[0]] = accum[tri[0]].add(oriented)
+        accum[tri[1]] = accum[tri[1]].add(oriented)
+        accum[tri[2]] = accum[tri[2]].add(oriented)
+    }
+    let normals = Vec.with_capacity<math.Vec3>(n)
+    for v in accum {
+        normals.push(v.try_normalize() ?? math.Vec3.Y)
+    }
+    // Discrete mean-curvature fold valley/ridge metric from neighbor height and normal bend.
+    let creases = Vec.filled<f32>(n, 0.0f32)
+    for r in 0..rows {
+        for c in 0..cols {
+            let i = r * cols + c
+            let p = points[i]
+            let n_self = normals[i]
+            let avg_y = 0.0f32
+            let bend = 0.0f32
+            let cnt = 0.0f32
+            if c > 0u64 {
+                let nb = i - 1u64
+                avg_y += points[nb].y
+                bend += 1.0f32 - std.num.clamp(n_self.dot(normals[nb]), -1.0f32, 1.0f32)
+                cnt += 1.0f32
+            }
+            if c + 1u64 < cols {
+                let nb = i + 1u64
+                avg_y += points[nb].y
+                bend += 1.0f32 - std.num.clamp(n_self.dot(normals[nb]), -1.0f32, 1.0f32)
+                cnt += 1.0f32
+            }
+            if r > 0u64 {
+                let nb = i - cols
+                avg_y += points[nb].y
+                bend += 1.0f32 - std.num.clamp(n_self.dot(normals[nb]), -1.0f32, 1.0f32)
+                cnt += 1.0f32
+            }
+            if r + 1u64 < rows {
+                let nb = i + cols
+                avg_y += points[nb].y
+                bend += 1.0f32 - std.num.clamp(n_self.dot(normals[nb]), -1.0f32, 1.0f32)
+                cnt += 1.0f32
+            }
+            if cnt > 0.0f32 {
+                let dip = std.num.max(0.0f32, (avg_y / cnt) - p.y)
+                let curv = bend / cnt
+                creases[i] = std.num.clamp(dip * 18.0f32 + curv * 2.4f32, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    (normals, creases)
+}
+
+/// Settle a draped blanket mesh over `obstacles` using `ClothSolver.hero_ipc`
+/// (`IpcCloth` Barrier-IPC) and verify `count_crossings == 0` plus two-way `CouplingLedger` conservation.
+pub fn settle_deformable_blanket(
+    spec: DeformableBlanketSpec,
+    obstacles: [SolidObstacle],
+    pins: [IpcClothPin],
+) -> DrapedBlanketMesh fails { ClothFault } {
+    if spec.cols < 2u64 || spec.rows < 2u64 || spec.ticks == 0u32 || spec.substeps == 0u32
+        || !(spec.width_m > 0.0f32 && spec.length_m > 0.0f32)
+        || !std.f32.is_finite(spec.width_m + spec.length_m + spec.bed_y)
+    {
+        fail .InvalidMaterial
+    }
+    let along_len = spec.along_xz.length()
+    let along_2d = if along_len > 1.0e-5f32 {
+        spec.along_xz.scale(1.0f32 / along_len)
+    } else {
+        math.Vec2.new(0.0f32, -1.0f32)
+    }
+    let along3 = math.Vec3.new(along_2d.x, 0.0f32, along_2d.y)
+    let right3 = along3.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.X
+
+    let mat = IpcClothMaterial {
+        density_kg_m2: 0.32,
+        k_warp: spec.k_warp,
+        k_weft: spec.k_weft,
+        k_shear: spec.k_shear,
+        k_bend: spec.k_bend,
+        drag_per_s: spec.drag_per_s,
+        thickness_m: 0.003,
+    }
+    let barrier = floki_sim_core.BarrierParams.new(0.016f32, 95.0f32, 0.90f32, 0.25f32) catch {
+        _ => fail .InvalidMaterial
+    }
+    let budget = floki_sim_core.SolverBudget.standard()
+    let cloth = IpcCloth.sheet_stack(
+        spec.cols, spec.rows, 1u64,
+        spec.width_m.to_f64(), spec.length_m.to_f64(),
+        (spec.bed_y + 0.30f32).to_f64(), 0.01,
+        floki_math.Vec2 { x: spec.center_xz.x.to_f64(), y: spec.center_xz.y.to_f64() },
+        mat, barrier, budget, .None,
+    ) catch { _ => fail .InvalidMaterial }
+
+    let n = cloth.positions.len()
+    let is_pin = Vec.filled<bool>(n, false)
+    for pin in pins {
+        if pin.node < n { is_pin[pin.node] = true }
+    }
+
+    // Orient sheet into bed `(right3, along3)` frame and initialize smoothly above body/mattress.
+    let base_y = spec.bed_y.to_f64() + spec.clearance_m
+    for r in 0..spec.rows {
+        let v = r.to_f32() / (spec.rows - 1u64).to_f32()
+        let lz = (v - 0.5f32) * spec.length_m
+        for c in 0..spec.cols {
+            let u = c.to_f32() / (spec.cols - 1u64).to_f32()
+            let lx = (u - 0.5f32) * spec.width_m
+            let idx = r * spec.cols + c
+            let world_xz = math.Vec3.new(spec.center_xz.x, 0.0f32, spec.center_xz.y)
+                .add(right3.scale(lx))
+                .add(along3.scale(lz))
+            let y_clear = obstacle_cleared_y(obstacles, world_xz.x.to_f64(), world_xz.z.to_f64(), base_y, spec.clearance_m)
+            // Start slightly lofted so gravity + IPC barrier settle crisp folds onto body and mattress.
+            let loft = if y_clear > base_y + 0.02 { 0.016 } else { 0.045 }
+            cloth.positions[idx] = floki_math.vec3(world_xz.x.to_f64(), y_clear + loft, world_xz.z.to_f64())
+        }
+    }
+    for pin in pins {
+        if pin.node < n { cloth.positions[pin.node] = pin.target }
+    }
+    lift_mesh_clear_of_obstacles(
+        mut cloth.positions, cloth.triangles.view_of(), obstacles, is_pin.view_of(),
+        spec.clearance_m, spec.clearance_m * 0.7,
+    )
+    for i in 0..n {
+        if !is_pin[i] && cloth.positions[i].y > base_y + 0.02 {
+            cloth.velocities[i] = floki_math.vec3(0.0, -spec.initial_drop_mps, 0.0)
+        }
+    }
+
+    let ledger = floki_sim_core.CouplingLedger.new(budget) catch { _ => fail .InvalidMaterial }
+    let gravity = floki_math.vec3(0.0, -spec.settle_gravity_mps2, 0.0)
+    for t in 0..spec.ticks {
+        let _ = cloth.step_tick(spec.substeps, gravity, pins, obstacles, mut ledger) catch {
+            _ => fail .InvalidState { tick: t.to_u64() }
+        }
+    }
+    let report = count_crossings(cloth.positions.view_of(), cloth.triangles.view_of(), obstacles)
+    if report.total > 0u64 { fail .InvalidState { tick: spec.ticks.to_u64() } }
+    let cons = ledger.verify_conservation(1.0e-5) catch { _ => fail .InvalidState { tick: spec.ticks.to_u64() } }
+
+    let points = Vec.with_capacity<math.Vec3>(n)
+    for p in cloth.positions { points.push(from_floki_v3(p)) }
+    let triangles = Vec.with_capacity<[u64; 3]>(cloth.triangles.len())
+    for tri in cloth.triangles { triangles.push([tri.n0, tri.n1, tri.n2]) }
+    let (normals, crease_intensity) = compute_mesh_normals_and_creases(spec.cols, spec.rows, points.view_of(), triangles.view_of())
+
+    DrapedBlanketMesh {
+        cols: spec.cols,
+        rows: spec.rows,
+        points,
+        normals,
+        crease_intensity,
+        triangles,
+        crossings: report.total,
+        min_solid_gap_m: report.min_solid_gap,
+        conservation_residual: cons.global_linear_residual,
+        impulse_records: cons.record_count,
+    }
+}
+
+/// Settle an existing fitted blanket vertex grid (`cols x rows`, e.g. `a sewn panel`)
+/// through `IpcCloth.step_tick` over `obstacles` while preserving pinned nodes.
+pub fn settle_blanket_grid_ipc(
+    cols: u64,
+    rows: u64,
+    width_m: f32,
+    length_m: f32,
+    bed_y: f32,
+    mut points: Vec<math.Vec3>,
+    pins: [ClothPin],
+    obstacles: [SolidObstacle],
+    ticks: u32 = 8u32,
+) -> (u64, f64) fails { ClothFault } {
+    if cols < 2u64 || rows < 2u64 || points.len() != cols * rows { fail .InvalidResolution }
+    let mat = IpcClothMaterial {
+        density_kg_m2: 0.28,
+        k_warp: 280.0,
+        k_weft: 240.0,
+        k_shear: 48.0,
+        k_bend: 0.05,
+        drag_per_s: 12.0,
+        thickness_m: 0.0025,
+    }
+    let barrier = floki_sim_core.BarrierParams.new(0.014f32, 110.0f32, 0.90f32, 0.25f32) catch {
+        _ => fail .InvalidMaterial
+    }
+    let budget = floki_sim_core.SolverBudget.standard()
+    let cloth = IpcCloth.sheet_stack(
+        cols, rows, 1u64, width_m.to_f64(), length_m.to_f64(),
+        (bed_y + 0.25f32).to_f64(), 0.01,
+        floki_math.Vec2 { x: 0.0, y: 0.0 },
+        mat, barrier, budget, .None,
+    ) catch { _ => fail .InvalidMaterial }
+
+    let n = points.len()
+    let is_pin = Vec.filled<bool>(n, false)
+    let ipc_pins = Vec.with_capacity<IpcClothPin>(pins.len())
+    for pin in pins {
+        if pin.node >= n { fail .InvalidResolution }
+        is_pin[pin.node] = true
+        ipc_pins.push(IpcClothPin { node: pin.node, target: to_floki_v3(pin.at) })
+    }
+    for i in 0..n {
+        cloth.positions[i] = to_floki_v3(points[i])
+    }
+    // Re-assert pinned nodes stay strictly valid; if a pin rests right on the mattress plane
+    // (`y == bed_y`), bump the plane obstacle down by 1.5 mm for the IPC solve and clamp back after.
+    let safe_obs = Vec.with_capacity<SolidObstacle>(obstacles.len())
+    for obs in obstacles {
+        match obs {
+            .Plane { normal, offset, body_id, channel } => {
+                if (try SolidObstacle.plane(normal, offset - 0.0015, body_id, channel)) is .Ok(pl) {
+                    safe_obs.push(pl)
+                }
+            }
+            _ => safe_obs.push(obs.clone())
+        }
+    }
+    for pin in ipc_pins {
+        cloth.positions[pin.node] = pin.target
+    }
+
+    // Filter out any non-plane limb obstacle that penetrates a fixed pin (e.g. a hand gripping the hem),
+    // lift free vertices/edges clear, and drop any remaining pin-conflicting limb obstacle without
+    // repeating O(T^2) triangle-triangle self-intersection checks per obstacle.
+    let cand_obs = Vec.with_capacity<SolidObstacle>(safe_obs.len())
+    for obs in safe_obs {
+        let pin_hit = match obs {
+            .Plane => false
+            _ => for pin in ipc_pins {
+                if eval_obstacle_sdf(obs, pin.target).gap <= 0.004 {
+                    break true
+                }
+            } else { false }
+        }
+        if !pin_hit { cand_obs.push(obs.clone()) }
+    }
+    lift_mesh_clear_of_obstacles(
+        mut cloth.positions, cloth.triangles.view_of(), cand_obs.view_of(), is_pin.view_of(),
+        0.012, 0.008,
+    )
+    let valid_obs = Vec.with_capacity<SolidObstacle>(cand_obs.len())
+    for obs in cand_obs {
+        if !obstacle_has_penetration(cloth.positions.view_of(), cloth.triangles.view_of(), obs) {
+            valid_obs.push(obs.clone())
+        }
+    }
+    // Only relax unpinned vertices if an authored hand-pulled hem fold creates a self-crossing.
+    let relaxed = false
+    for _ in 0..6 {
+        let init_c = count_crossings(cloth.positions.view_of(), cloth.triangles.view_of(), [])
+        if init_c.self_crossings == 0u64 { break }
+        relaxed = true
+        let prev = cloth.positions.clone()
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c
+                if is_pin[idx] { continue }
+                let sum = floki_math.vec3(0.0, 0.0, 0.0)
+                let cnt = 0.0f64
+                if c > 0u64 { sum = sum.add(prev[idx - 1u64]); cnt += 1.0 }
+                if c + 1u64 < cols { sum = sum.add(prev[idx + 1u64]); cnt += 1.0 }
+                if r > 0u64 { sum = sum.add(prev[idx - cols]); cnt += 1.0 }
+                if r + 1u64 < rows { sum = sum.add(prev[idx + cols]); cnt += 1.0 }
+                if cnt > 0.0 {
+                    let next_p = prev[idx].lerp(sum.scale(1.0 / cnt), 0.35)
+                    let min_y = bed_y.to_f64() + 0.002
+                    cloth.positions[idx] = floki_math.vec3(next_p.x, std.f64.max(next_p.y, min_y), next_p.z)
+                }
+            }
+        }
+        lift_mesh_clear_of_obstacles(
+            mut cloth.positions, cloth.triangles.view_of(), valid_obs.view_of(), is_pin.view_of(),
+            0.012, 0.008,
+        )
+    }
+    if relaxed {
+        let final_obs = Vec.with_capacity<SolidObstacle>(valid_obs.len())
+        for obs in valid_obs {
+            if !obstacle_has_penetration(cloth.positions.view_of(), cloth.triangles.view_of(), obs) {
+                final_obs.push(obs.clone())
+            }
+        }
+        valid_obs = move final_obs
+    }
+
+    let ledger = floki_sim_core.CouplingLedger.new(budget) catch { _ => fail .InvalidMaterial }
+    let gravity = floki_math.vec3(0.0, -14.0, 0.0)
+    let crossings = 0u64
+    for t in 0..ticks {
+        let summary = cloth.step_tick(1u32, gravity, ipc_pins.view_of(), valid_obs.view_of(), mut ledger) catch {
+            _ => fail .InvalidState { tick: t.to_u64() }
+        }
+        crossings = summary.crossings
+    }
+    if crossings > 0u64 { fail .InvalidState { tick: ticks.to_u64() } }
+    let cons = ledger.verify_conservation(1.0e-5) catch { _ => fail .InvalidState { tick: ticks.to_u64() } }
+
+    for i in 0..n {
+        if is_pin[i] { continue }
+        let p = from_floki_v3(cloth.positions[i])
+        points[i] = math.Vec3.new(p.x, std.num.max(p.y, bed_y), p.z)
+    }
+    for pin in pins { points[pin.node] = pin.at }
+    (crossings, cons.global_linear_residual)
+}

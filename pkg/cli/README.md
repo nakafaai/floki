@@ -10,7 +10,7 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Audit a workspace change
 
-Run [the workspace checks](../../README.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. An import in the other direction would create a cycle. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
+Run [the workspace checks](../../docs/production-guide.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. Both `graph` and `rig` also consume `ink` directly for projection and guide math. The dependency check rejects reverse imports and any device dependency in those paths. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
 
 Use `git diff --name-only --no-renames BASE...HEAD > changed.txt` with the review base in place of `BASE`, then run `./floki check-docs changed.txt`. A change to the CLI needs this guide. A change to the dependency lock needs the root guide. See [the guide selection rules](doc_gate.blood) for other paths.
 
@@ -754,7 +754,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 145 direct grants across the 36 workspace packages (including `companion -> interop`, `engine2d -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 147 direct grants across the 36 workspace packages (including `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
 
 ## Build the Vulkan frame shader
 

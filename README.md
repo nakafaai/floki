@@ -99,7 +99,7 @@ See the [film transcripts and recording credits](docs/showcase.md) and [producti
 | Area | Packages and guides |
 | --- | --- |
 | Simulation | [Rigid bodies](pkg/rigid/README.md), [deformation](pkg/deformable/README.md), [vehicles](pkg/vehicle/README.md), [terrain and water](pkg/terrain/README.md) |
-| Animation | [Rigs](pkg/rig/README.md), [cameras](pkg/cinema/README.md), [vector drawing](pkg/ink/README.md) |
+| Animation | [Rigs](pkg/rig/README.md), [cameras](pkg/cinema/README.md), [vector drawing](pkg/ink/README.md), [hair and cloth](docs/production-guide.md#keep-contact-stable-when-the-camera-moves) |
 | Rendering | [GPU execution](pkg/gpu/README.md), [lighting and visibility](pkg/render/README.md), [film development](docs/film-studies.md) |
 | Sound and delivery | [Audio](pkg/audio/README.md), [interchange](pkg/interop/README.md), [MOV files](docs/mux.md) |
 | Tools | [Companion](pkg/companion/README.md), [agent sessions](docs/agent-session.md), [verification](pkg/verify/README.md) |
