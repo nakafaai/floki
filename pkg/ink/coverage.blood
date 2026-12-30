@@ -10,6 +10,9 @@ pub struct Coverage {
     pub words: Vec<u32>
     priv directory: u64
     priv clip: u32 = 0
+    priv next_path: u64 = 0
+    priv edge_end: u64
+    priv has_table: bool
 }
 
 pub fn Coverage.new(scene: floki_visibility.Vis3dScene, paths: u64) -> Coverage fails { Error } {
@@ -19,10 +22,11 @@ pub fn Coverage.new(scene: floki_visibility.Vis3dScene, paths: u64) -> Coverage 
     scene.validate() catch { _ => fail .Support }
     let directory = HEADER_WORDS + TRIANGLE_WORDS * n
     let cam = scene.camera
+    let .Some((right, up, forward)) = cam.reciprocal_basis() else { fail .Support }
     let columns = (cam.width.to_u64() + 15) / 16
     let rows = (cam.height.to_u64() + 15) / 16
     let tile_base = directory + paths
-    let start = tile_base + 2 * columns * rows
+    let start = tile_base + 3 * columns * rows
     if start > 0x3fff_ffff { fail .Support }
     let words = Vec.filled<u32>(start, 0)
     words[18] = tile_base.to_u32()
@@ -43,44 +47,124 @@ pub fn Coverage.new(scene: floki_visibility.Vis3dScene, paths: u64) -> Coverage 
             row.parent_id
         }
         words[base] = parent
-        words[base + 1] = scene.tri_meta[i].flags
+        let flags = scene.tri_meta[i].flags
+        words[base + 1] = flags & 0x7fff_ffff
+        // Every hit on this plane has the same facing relative to the eye.
+        // Store it once so silhouette and glass paths without a ray query
+        // observe the same sidedness, even through a reflected camera.
+        if (flags & floki_visibility.VIS_TRI_FRONT_ONLY) != 0 {
+            let v = i * 9
+            let a = floki_visibility.Vis3dVec3.new(scene.vertices[v], scene.vertices[v+1], scene.vertices[v+2])
+            let b = floki_visibility.Vis3dVec3.new(scene.vertices[v+3], scene.vertices[v+4], scene.vertices[v+5])
+            let d = floki_visibility.Vis3dVec3.new(scene.vertices[v+6], scene.vertices[v+7], scene.vertices[v+8])
+            if b.sub(a).cross(d.sub(a)).dot(a.sub(cam.eye())) >= 0.0 { words[base+1] |= 0x80000000 }
+        }
         words[base + 2] = slot
         for j in 0u64..3 {
             let v = i * 9 + j * 3
             let p = floki_visibility.Vis3dVec3.new(
                 scene.vertices[v], scene.vertices[v + 1], scene.vertices[v + 2],
             ).sub(cam.eye())
-            let z = p.dot(cam.forward())
+            let z = p.dot(forward)
             let k = base + 3 + j * 3
-            words[k] = (p.dot(cam.right()) * cam.focal + cam.centre * z).to_bits()
-            words[k + 1] = (cam.horizon * z - p.dot(cam.up()) * cam.focal).to_bits()
+            words[k] = (p.dot(right) * cam.focal + cam.centre * z).to_bits()
+            words[k + 1] = (cam.horizon * z - p.dot(up) * cam.focal).to_bits()
             words[k + 2] = z.to_bits()
         }
     }
-    Coverage { words: move words, directory }
+    let c = Coverage { words: move words, directory, edge_end: start, has_table: scene.surfaces.len() != 0 }
+    for i in 0..n {
+        if (scene.tri_meta[i].flags & floki_visibility.VIS_TRI_BOUND) == 0 { continue }
+        let v = HEADER_WORDS + i * TRIANGLE_WORDS + 3
+        for edge in 0u64..3 {
+            let a = projected_vertex(c.words.view_of(), v + edge * 3)
+            let b = projected_vertex(c.words.view_of(), v + ((edge + 1) % 3) * 3)
+            bin_boundary(mut c, i.to_u32(), a, b, cam.near_m, rows)?
+        }
+    }
+    c.edge_end = c.words.len()
+    c
 }
 
-/// The directory has a coverage list and an outline list per 16x16 tile.
+priv fn projected_vertex(words: [u32], v: u64) -> floki_visibility.Vis3dVec3 {
+    floki_visibility.Vis3dVec3.new(std.f32.from_bits(words[v]),
+        std.f32.from_bits(words[v+1]), std.f32.from_bits(words[v+2]))
+}
+
+// Walk tile rows, never all tiles in the projected bounding box. Keep one
+// reference per triangle in a touched tile, including near-plane crossings.
+// This is an edge index only. All sample tests run on the device.
+priv fn bin_boundary(
+    mut c: Coverage, tri: u32, a: floki_visibility.Vis3dVec3, b: floki_visibility.Vis3dVec3,
+    near_m: f32, rows: u64,
+) fails { Error } {
+    if a.z < near_m && b.z < near_m { return }
+    let p = a
+    let q = b
+    if p.z < near_m { p = a.add(b.sub(a).scale((near_m-a.z)/(b.z-a.z))); p.z = near_m }
+    if q.z < near_m { q = b.add(a.sub(b).scale((near_m-b.z)/(a.z-b.z))); q.z = near_m }
+    let ax = p.x / p.z
+    let ay = p.y / p.z
+    let bx = q.x / q.z
+    let by = q.y / q.z
+    if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) || !std.f32.is_finite(bx)
+        || !std.f32.is_finite(by) { fail .Support }
+    let stride = c.words[19].to_u64()
+    let base = c.words[18].to_u64()
+    let low = std.num.min(ay, by)
+    let high = std.num.max(ay, by)
+    if high < 0.0 || low >= rows.to_f32() * 16.0 { return }
+    let y0 = std.f32.clamp(low / 16.0, 0.0, rows.to_f32()).to_u64()
+    let y1 = std.f32.clamp(high / 16.0 + 1.0, 0.0, rows.to_f32()).to_u64()
+    for y in y0..y1 {
+        let x0 = ax
+        let x1 = bx
+        if by != ay {
+            let top = y.to_f32() * 16.0
+            x0 = ax + (bx-ax) * std.f32.clamp((top-ay)/(by-ay), 0.0, 1.0)
+            x1 = ax + (bx-ax) * std.f32.clamp((top+16.0-ay)/(by-ay), 0.0, 1.0)
+        }
+        let left = std.f32.clamp(std.num.min(x0, x1) / 16.0, 0.0, stride.to_f32()).to_u64()
+        let right = std.f32.clamp(std.num.max(x0, x1) / 16.0 + 1.0, 0.0, stride.to_f32()).to_u64()
+        for x in left..right {
+            let tile = base + 3 * (y * stride + x) + 2
+            let head = c.words[tile].to_u64()
+            if head != 0 && c.words[head + 1] == tri { continue }
+            if c.words.len() > 0x3fff_fffd { fail .Support }
+            c.link(tile, tri)
+        }
+    }
+}
+
+/// The directory indexes coverage, outline and boundary lists per 16x16 tile.
 /// Keep the original patch range on each path. Storage scales with tiles
 /// touched by a mark, independent of the number of folds in its chart.
 pub fn Coverage.begin_path(
     mut c: Coverage, index: u64, tag: floki_visibility.DepthTag, op: u32,
     even_odd: u32, bounds: [u32; 4], segments: u32,
 ) -> bool fails { Error } {
-    if index >= c.words[4].to_u64() { fail .Support }
+    if index != c.next_path || index >= c.words[4].to_u64() || c.words.len() != c.edge_end || op > 6 {
+        fail .Support
+    }
     if op == 2 {
         if c.clip == 0 { fail .Support }
         c.clip = c.words[c.clip.to_u64()]
+        c.next_path += 1
         return false
     }
     let clip = op == 1 || op == 3
-    if !clip && tag.binding == 0 && tag.coverage == 0 { return false }
+    if !clip && tag.binding == 0 && tag.coverage == 0 {
+        c.next_path += 1
+        return false
+    }
     let count = tag.coverage >> 4
     let role = tag.coverage & 15
-    if !clip && (tag.mode == 0 || tag.binding == 0 || tag.thing_id == 0 || count == 0
+    if !clip && (!c.has_table || tag.mode != floki_visibility.VIS_MODE_DEPTH_ID
+        || tag.binding == 0 || tag.thing_id == 0 || count == 0
         || role < 1 || role > 5 || tag.binding.to_u64() + count.to_u64() - 1 > c.words[7].to_u64()) {
         fail .Support
     }
+    if role == 3 && (!std.f32.is_finite(tag.depth_bias) || tag.depth_bias < 0.0) { fail .Support }
     let opaque = !clip && role != 2 && role != 5
     let outline = role == 3 && tag.depth_bias > 0.0
     let need = c.words.len() + 14 + segments.to_u64() * 4
@@ -116,13 +200,15 @@ pub fn Coverage.begin_path(
         let stride = c.words[19].to_u64()
         for y in bounds[1].to_u64()..bounds[3].to_u64() {
             for x in bounds[0].to_u64()..bounds[2].to_u64() {
-                let tile = start + 2 * (y * stride + x)
+                let tile = start + 3 * (y * stride + x)
                 c.link(tile, path)
                 if outline { c.link(tile + 1, path) }
             }
         }
     }
     c.words[path.to_u64() + 13] = c.words.len().to_u32()
+    c.edge_end = need
+    c.next_path += 1
     true
 }
 
@@ -141,5 +227,5 @@ pub fn Coverage.edge(mut c: Coverage, x0: f32, y0: f32, x1: f32, y1: f32) {
 }
 
 pub fn Coverage.balanced(c: Coverage) -> bool {
-    c.clip == 0
+    c.clip == 0 && c.words.len() == c.edge_end && c.next_path == c.words[4].to_u64()
 }
