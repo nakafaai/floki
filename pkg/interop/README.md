@@ -4,6 +4,14 @@ Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its 
 
 The [GLB](glb_world.blood) and [USDA](usda.blood) exporters accept the same room recipes. Both use [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to place props and surfaces before conversion.
 
+## Live viewport contracts
+
+Freeze the [frame key and receipt](viewport.blood) at presentation. Its project, session incarnation, build, applied revision, epoch, view, request and sequence identify the picture. Keep the stream guard outside saved simulation state. Advance it on every seek, rollback or reconfiguration and reject completions for another epoch or request. [JSON counters](viewport_wire.blood) are unsigned decimal strings, including for values above the browser's safe integer range.
+
+Use `FrameReceiptRef.partition()` for the half-open 240 Hz tick and 48 kHz sample intervals of an absolute exposure. For a pick, supply the matching full source extent, crop, rotation and painted rectangle in backing pixels. `pick` rejects bars, samples the centre and retains the outward-rounded source footprint. Resolve only against evidence for the frozen request. Refine a scaled or ambiguous pick on the original lossless layer at 1:1. A miss remains a miss.
+
+Run `blood --frozen test pkg/interop/viewport_tests.blood pkg/interop/viewport_wire_tests.blood` for CPU-only identity, projection, clock and serialization checks.
+
 ## Rotations
 
 The [BVH adapter](bvh.blood) uses the [double-precision quaternion product](../math/README.md) to compose a parent rotation with each local pose. The conjugate removes a unit parent rotation when returning to local space. The [Euler conversion](gltf_bvh.blood) applies channels in the declared order.
