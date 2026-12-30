@@ -37,7 +37,7 @@ Insert a storage barrier after each pass. Read back the entire liquid after gath
 * Each 80-byte liquid row holds tick, ID, milligrams, grid mass at the matching node index, XYZ position, volume ratio, XYZ velocity and a row-major 3 by 3 affine matrix. Subtract one grid unit from each position coordinate to place the tank origin. Positions, velocities, affine rates and grid masses use 12 fractional bits in units of cells, cells per tick, inverse ticks and particle masses. The volume ratio uses 14 fractional bits.
 * Each 32-byte plume row holds tick, ID, fuel, smoke, excess temperature, upward velocity, burned fuel and vented material. Densities have 16 fractional bits in kg/m³. Temperature has eight fractional bits in kelvin above 300 K. Velocity has 12 fractional bits in cells per tick.
 
-Compiling these sources checks the offline interface. Device evidence requires a completed dispatch history and verification of every returned row.
+The [trial observer](../cli/torture_continuum_metrics.blood) reads the raw rows after every tick. E01 records the first crossing of a plane 1.2 m from the left tank wall. E02 records the first cell at or above 0.4 m with both smoke and a temperature at least 10 K above ambient. The particle counter includes all liquid IDs from tick one. The plume has zero particles and 65,536 fixed cells. [Regression tests](../cli/torture_continuum_tests.blood) pin the CPU reference including every state digest. Compiling these sources checks the offline interface. Device evidence requires a completed dispatch history and verification of every returned row.
 
 ## Offline verification
 
