@@ -24,6 +24,79 @@ After four substeps the solver records the pre-contact extension and residual. F
 
 The stock exports leave sphere contact disabled and retain their original bindings and zero inverse mass in checkpoints. Conditional sections change their source digests. Keep published pins paired with their original revision. Rebuild and review both translation units before updating any source pins.
 
+## Tiled drapes
+
+[The drape solver](drape.blood) advances a rectangular, perimeter-clamped
+sheet at 240 Hz. It retains full XYZ positions and Verlet history. The
+clock, uniform nodal mass, reference lengths, compliance, drag and effective
+weight belong to the fabric. The C02 through C12 fixtures load the warp
+and both bias directions in tension. A carrier air load reduces the net
+downward acceleration to 0.7 m/s². Positions are relative to the frame.
+
+Each prediction is followed by three Jacobi iterations on the eight
+immediate neighbours. For a constraint of length `l` and rest length `r`,
+the multiplier increment is `0.25 * (r - l - alpha * lambda) / (w + alpha)`.
+Here `w` is the number of free endpoints and `alpha` is compliance times
+particle mass divided by the squared time step. Both endpoints gather the
+same increment along opposite unit directions. Multipliers start at zero
+each tick. Positions and velocities persist across ticks.
+
+[Contact](drape_contact.blood) uses the upper intersection of a vertical
+ray with each solid, with a skin of 14% of the grid spacing. The staircase and
+peaks use 22% to cover a riser and the distance from a cell centre to a
+conical support between samples. These are
+top-loading tests. The projection acts along the loading axis and the
+friction limit is 0.22 times the correction. The roller crown, yawing
+ellipsoid and separating peaks have distinct local surface velocities.
+This model requires approach from above. It cannot resolve a sheet
+threaded through a solid or a lateral collision with an overhang.
+
+| Form | Tool and drive |
+| --- | --- |
+| 2 | Rounded box with two slopes for a corner-first drop |
+| 3 | Tapered mast underneath a lowering frame |
+| 4 | Tilted cylinder rolling uphill |
+| 5 | Crossed capsule rails withdrawing along the diagonal |
+| 6 | Saddle with a stretching perimeter across the valley |
+| 7 | Triaxial ellipsoid yawing under the clamp |
+| 8 | Five stair treads with vertical risers and a rounded leading nose |
+| 9 | Conical peaks moving apart |
+| 10 | Torus with an open centre for gravity sag |
+| 11 | Circular arch with a bevelled keystone sweeping under the cloth |
+| 12 | Vault with five ribs alternating in height |
+
+### Device contract
+
+[The two source builders](drape_shaders.blood) emit the entire solver.
+Use `drape_hlsl_source()` with strict arithmetic or `drape_metal_source()`
+with safe math. Dispatch `floki_drape_step` once per tick with 64 threads
+along X and a grid of `ceil(columns / 8)` by `ceil(rows / 8)` by 1 groups.
+Each tile starts with a three-cell halo. Three synchronized gathers
+contract the valid region from 14 by 14 to 8 by 8. Only the interior is
+written. No workgroup reads another workgroup's in-flight results.
+
+| D3D12 | Metal | Buffer |
+| --- | --- | --- |
+| t0 | 3 | One 128-byte job at byte offset `128 * row` |
+| t1 | 4 | Initial feedback, 32 bytes per vertex |
+| u0 | 6 | All chunk results, 32 bytes per vertex per tick |
+
+A job starts with six little-endian uint32 values for absolute tick,
+zero-based chunk row, form, columns, rows and contact enablement. The next
+19 binary32 values are pitch, mass in kg, axial and bias rest lengths,
+axial and shear alpha, velocity retention, gravitational displacement,
+skin, tool centre XYZ, yaw cosine and sine, support spacing or rib offset,
+surface displacement XZ, angular increment and frame stretch. Seven
+reserved uint32 words are zero.
+
+A feedback row contains position XYZ, absolute uint32 tick, previous XYZ
+and a uint32 contact flag. Coordinates are little-endian binary32 metres.
+The initial tick is zero. Initialize history to 0xff and issue a storage
+barrier between successive ticks. After at most 64 ticks carry the last
+complete row into the next chunk. Reject any missing tick, non-finite
+coordinate or flag outside 0 and 1. Source identity and offline compilation
+are separate from device execution and numerical parity.
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:

@@ -1,0 +1,223 @@
+namespace floki_cloth_xpbd
+
+// Scalar fields keep StructuredBuffer and Metal layouts identical. The
+// three ping-pong arrays consume 2 * 196 * 48 = 18,816 shared bytes.
+priv const DRAPE_TYPES: str = """
+struct DrapeJob {
+    uint tick, row, form, columns, rows, enabled;
+    float pitch, massKg, warp, bias, alpha, shear, retain, gravityStep, skin;
+    float cx, cy, cz, cosine, sine, span, slipX, slipZ, turn, stretch;
+    uint spare[7];
+};
+struct DrapeVertex {
+    float x, y, z;
+    uint tick;
+    float ox, oy, oz;
+    uint hit;
+};
+float arc_height(float radius, float square) {
+    PRECISE float h = radius * radius - square;
+    if (h < 0.0f) return -10.0f;
+    return cloth_sqrt_exact(h) - radius;
+}
+float cap_height(float x, float z, float a, float b, float radius) {
+    PRECISE float dx = max(0.0f, abs(x) - a);
+    PRECISE float dz = max(0.0f, abs(z) - b);
+    return arc_height(radius, dx * dx + dz * dz);
+}
+float tool_height(uint form, float x, float z, float span) {
+    PRECISE float u = abs(x);
+    PRECISE float v = abs(z);
+    if (form == 2u) return cap_height(x,z,0.089f,0.073f,0.087f) + 0.05f*x + 0.04f*z - 0.0076f;
+    if (form == 3u) {
+        PRECISE float r2 = u*u + v*v;
+        return r2 <= 0.0225f ? -0.24f*cloth_sqrt_exact(r2) : -10.0f;
+    }
+    if (form == 4u) return v <= 0.16f ? arc_height(0.155f,x*x) + 0.035f*z - 0.0056f : -10.0f;
+    if (form == 5u) return max(cap_height(x,z,0.185f,0.0f,0.075f),cap_height(x,z,0.0f,0.185f,0.075f));
+    if (form == 6u) return 0.45f*z*z - 0.52f*x*x - 0.01152f + cap_height(x,z,0.16f,0.16f,0.08f);
+    if (form == 7u) return arc_height(0.094f,0.20f*x*x + 0.64f*z*z);
+    if (form == 8u) {
+        PRECISE float tread = x < -0.105f ? -0.012f : x < -0.035f ? -0.009f : x < 0.035f ? -0.006f : x < 0.105f ? -0.003f : 0.0f;
+        return tread + cap_height(x,z,0.175f,0.14f,0.085f);
+    }
+    if (form == 9u) {
+        PRECISE float d = u - span;
+        PRECISE float r = cloth_sqrt_exact(d*d + z*z);
+        return r <= 0.13f ? -0.26f*r : -10.0f;
+    }
+    if (form == 10u) {
+        PRECISE float radial = cloth_sqrt_exact(x*x + z*z) - 0.145f;
+        return arc_height(0.075f,radial*radial);
+    }
+    if (form == 11u) {
+        if (v > 0.12f) return -10.0f;
+        PRECISE float key = max(0.0f,u - 0.026f);
+        return arc_height(0.36f,x*x) - min(0.003f,0.09f*key);
+    }
+    PRECISE float endGap = max(0.0f,v-0.225f);
+    PRECISE float evenRib = min(v,abs(v - 0.18f));
+    PRECISE float oddRib = v - 0.09f;
+    PRECISE float ribs = max(arc_height(0.042f,evenRib*evenRib) + span,arc_height(0.042f,oddRib*oddRib) - span);
+    return arc_height(0.31f,x*x) + max(-0.012f,ribs) + arc_height(0.052f,endGap*endGap);
+}
+
+DrapeVertex finish_drape(DrapeJob job, DrapeVertex old, float3 p, bool fixedNode) {
+    DrapeVertex result = { p.x, p.y, p.z, job.tick, old.x, old.y, old.z, 0u };
+    if (fixedNode || job.enabled == 0u) return result;
+    PRECISE float qx = p.x - job.cx;
+    PRECISE float qz = p.z - job.cz;
+    PRECISE float x = job.cosine*qx + job.sine*qz;
+    PRECISE float z = job.cosine*qz - job.sine*qx;
+    PRECISE float y = (job.cy + tool_height(job.form,x,z,job.span)) + job.skin;
+    if (p.y >= y) return result;
+    PRECISE float bound = 0.22f*(y-p.y);
+    PRECISE float slide = job.form == 9u && qx < 0.0f ? -job.slipX : job.slipX;
+    PRECISE float dx = (slide - job.turn*qz) - (p.x-old.x);
+    PRECISE float dz = (job.slipZ + job.turn*qx) - (p.z-old.z);
+    PRECISE float speed = cloth_sqrt_exact(dx*dx + dz*dz);
+    PRECISE float grip = speed > bound ? cloth_div_exact(bound,speed) : 1.0f;
+    result.ox -= dx * grip;
+    result.oz -= dz * grip;
+    result.y = y;
+    result.hit = 1u;
+    return result;
+}
+"""
+
+priv const DRAPE_DX_ENTRY: str = """
+StructuredBuffer<DrapeJob> jobs : register(t0);
+StructuredBuffer<DrapeVertex> initial : register(t1);
+RWStructuredBuffer<DrapeVertex> history : register(u0);
+groupshared float4 coords[392];
+groupshared float4 axial[392];
+groupshared float4 diagonal[392];
+#define SYNC_TILE() GroupMemoryBarrierWithGroupSync()
+[numthreads(64, 1, 1)]
+void floki_drape_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+"""
+
+priv const DRAPE_METAL_ENTRY: str = """
+#define SYNC_TILE() threadgroup_barrier(mem_flags::mem_threadgroup)
+kernel void floki_drape_step(
+    device const DrapeJob *jobs [[buffer(3)]],
+    device const DrapeVertex *initial [[buffer(4)]],
+    device DrapeVertex *history [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float4 coords[392];
+    threadgroup float4 axial[392];
+    threadgroup float4 diagonal[392];
+"""
+
+priv const DRAPE_BODY: str = """
+    DrapeJob job = jobs[0];
+    uint count = job.columns * job.rows;
+    uint base = count * job.row;
+    uint prev = job.row == 0u ? 0u : base - count;
+    uint2 origin = group.xy * 8u;
+    for (uint i = lane; i < 196u; i += 64u) {
+        uint2 tile = uint2(i % 14u, i / 14u);
+        uint2 upper = uint2(job.columns - 1u, job.rows - 1u);
+        uint2 xy = min(upper, max(origin + tile, uint2(3u,3u)) - 3u);
+        uint node = xy.y * job.columns + xy.x;
+        DrapeVertex old;
+        if (job.row == 0u) old = initial[node];
+        else old = history[prev + node];
+        bool pin = xy.x == 0u || xy.y == 0u || xy.x == upper.x || xy.y == upper.y;
+        PRECISE float3 p = float3(old.x, old.y, old.z);
+        if (!pin) {
+            PRECISE float3 velocity = p - float3(old.ox, old.oy, old.oz);
+            p = p + velocity * job.retain;
+            p.y -= job.gravityStep;
+        } else if (job.form == 6u) {
+            PRECISE float z = (float(xy.y) - 0.5f * float(upper.y)) * job.pitch;
+            p.z = z * (1.0f + job.stretch);
+        }
+        coords[i] = float4(p, pin ? 0.0f : 1.0f);
+        axial[i] = float4(0.0f,0.0f,0.0f,0.0f);
+        diagonal[i] = float4(0.0f,0.0f,0.0f,0.0f);
+    }
+    SYNC_TILE();
+
+    // Each pass contracts the valid region by one cell in both axes.
+    // Every thread reaches every barrier, including partial boundary tiles.
+    const int offsets[8] = { -1, 1, -14, 14, -15, 15, -13, 13 };
+    for (uint pass = 0u; pass < 3u; ++pass) {
+        uint src = (pass & 1u) * 196u;
+        uint dst = 196u - src;
+        uint side = 12u - 2u * pass;
+        for (uint index = lane; index < side * side; index += 64u) {
+            uint i = (pass + 1u) * 15u + index % side + 14u * (index / side);
+            PRECISE float4 a = coords[src + i];
+            PRECISE float4 yarn = axial[src + i];
+            PRECISE float4 shear = diagonal[src + i];
+            PRECISE float3 delta = float3(0.0f,0.0f,0.0f);
+            if (a.w != 0.0f) {
+                for (uint k = 0u; k < 8u; ++k) {
+                    PRECISE float4 b = coords[src + uint(int(i) + offsets[k])];
+                    PRECISE float3 d = a.xyz - b.xyz;
+                    PRECISE float len = cloth_sqrt_exact(((d.x*d.x) + (d.y*d.y)) + (d.z*d.z));
+                    PRECISE float rest = k < 4u ? job.warp : job.bias;
+                    PRECISE float alpha = k < 4u ? job.alpha : job.shear;
+                    PRECISE float lambda = k < 4u ? yarn[k & 3u] : shear[k & 3u];
+                    PRECISE float impulse = cloth_div_exact(((rest-len)-alpha*lambda)*0.25f, (1.0f+b.w)+alpha);
+                    if (k < 4u) yarn[k] = lambda + impulse;
+                    else shear[k & 3u] = lambda + impulse;
+                    delta = delta + d * cloth_div_exact(impulse,len);
+                }
+            }
+            coords[dst + i] = float4(a.xyz + delta,a.w);
+            axial[dst + i] = yarn;
+            diagonal[dst + i] = shear;
+        }
+        SYNC_TILE();
+    }
+    uint2 cell = uint2(lane % 8u, lane / 8u);
+    uint2 xy = origin + cell;
+    if (xy.x >= job.columns || xy.y >= job.rows) return;
+    uint node = xy.y * job.columns + xy.x;
+    DrapeVertex old;
+    if (job.row == 0u) old = initial[node];
+    else old = history[prev + node];
+    PRECISE float4 solved = coords[196u + 45u + cell.x + 14u * cell.y];
+    DrapeVertex outputVertex = finish_drape(job,old,solved.xyz,solved.w == 0.0f);
+    if (old.tick + 1u != job.tick || old.hit > 1u || !cloth_vec3_finite(solved.x,solved.y,solved.z))
+        outputVertex.hit = 0xffffffffu;
+    history[base + node] = outputVertex;
+}
+"""
+
+// Reuse the stock arithmetic unit verbatim. Missing boundaries invalidate
+// the translation unit and the pinned source tests.
+priv fn drape_arithmetic(src: str, start: str, stop: str) -> str {
+    let a = src.find(start) ?? src.len()
+    let b = src.find_from(stop, a) ?? src.len()
+    src[a..b].clone()
+}
+
+/// Strict cs_6_0. Bind a single row of jobs at t0, starting vertices at
+/// t1, and all chunk history at u0. Order writes after every dispatch.
+pub fn drape_hlsl_source() -> str {
+    let source = "#define PRECISE precise\n#define ASUINT(x) asuint(x)\n#define ASFLOAT(x) asfloat(x)\n"
+    source.push(drape_arithmetic(HLSL_CLOTH_XPBD_SRC, "bool cloth_is_finite(", "[numthreads("))
+    source.push(DRAPE_TYPES)
+    source.push("\n")
+    source.push(DRAPE_DX_ENTRY)
+    source.push("\n")
+    source.push(DRAPE_BODY)
+    source
+}
+
+/// Metal 3. Use a 64 by 1 by 1 threadgroup and slots 3, 4 and 6.
+pub fn drape_metal_source() -> str {
+    let source = "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n#include <metal_stdlib>\n"
+    source.push("using namespace metal;\n#define PRECISE\n#define ASUINT(x) as_type<uint>(x)\n#define ASFLOAT(x) as_type<float>(x)\n")
+    source.push(drape_arithmetic(MSL_CLOTH_XPBD_SRC, "inline bool cloth_is_finite(", "#if defined(FLOKI_CLOTH_SPHERE)"))
+    source.push(DRAPE_TYPES)
+    source.push("\n")
+    source.push(DRAPE_METAL_ENTRY)
+    source.push("\n")
+    source.push(DRAPE_BODY)
+    source
+}
