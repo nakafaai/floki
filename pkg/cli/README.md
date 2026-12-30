@@ -258,6 +258,10 @@ These Windows diagnostics produce no frames. Check for exit 0 and a matching dev
 
 In [The last signal](showcase_beacon.blood), the camera follows a braided hawser through a storm swell. At tick 2,160 the tug releases its hook and a searchlight finds the second vessel. Both camera heads use the [same recorded motion](showcase_beacon_motion.blood) at 240 Hz. The 26 mm and 32 mm lenses each open to f/4. Each frame averages four shutter samples in linear light. The sea combines the recorded swell with shorter wind waves, bow displacement and [spray](showcase_beacon_spray.blood) from earlier hull motion. One directly sampled spherical light transfers the key to a hooded lamp. The wheelhouse panes use the transmissive interface at an index of 1.515.
 
+## Follow the release from the wheelhouse
+
+The tug coxswain reaches for the hook release and turns to check the cutter. Its pilot shields their eyes when the searchlight arrives. [Both pilots](showcase_beacon_crew.blood) brace against the recorded deck motion, with two-bone arm solves for wheel and lever contact. A wind-driven [cloud bank](showcase_beacon_storm.blood) surrounds the strait. Short wind waves break up reflections, and the [bow crests](showcase_beacon_surf.blood) respond to the motion of each hull relative to the water. A chart light, emergency strip and storm lanterns light the cabins.
+
 ## Check sunlight through a flat interface
 
 The same command checks full aeration from both sides of the water. Read `foam_shadow` for the residual direct light under the patch and `foam_radiance` for the maximum error in the lit surface response. Both quantities are errors in linear light.
