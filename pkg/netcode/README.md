@@ -27,6 +27,10 @@ The predictor accepts only increasing server ticks and nondecreasing input seque
 - **GGPO rollback (`RollbackSession`, `FighterArena`, `step_fighter_arena_bytes`):** configurable player count, input delay, and max rollback window backed by a circular serialized state + BLAKE3 digest ring buffer, remote input prediction, out-of-order/late misprediction rollback and deterministic replay, and live confirmed-frame `DesyncReport` detection.
 - **10k-unit fixed-point RTS lockstep (`LockstepSession`, `RtsWorld`, `RtsCommand`, `RtsUnit`):** integer `i64` mm unit movement and simultaneous combat using exact `std.u64.isqrt` distance math, canonical `(player_id, command_seq)` turn sorting independent of network arrival order, clean stalling on missing peer batches, ownership enforcement, and per-turn BLAKE3 consensus hashes verified on 10,000 units.
 
+An input that changes an unreplayable frame returns `OutOfRange` and sets `requires_resync()`. Restart all peers with `RollbackSession.from_checkpoint` at the agreed frame and state. The configured delay starts with neutral inputs again. When a gap reaches the rollback window plus two frames, advancement stalls before overwriting history. Matching late inputs can still close the gap.
+
+The prediction lookback is the rollback window plus input delay plus `MAX_INPUT_DELAY_FRAMES`. Inputs are kept for one rollback window beyond that lookback. Remote inputs can lead by at most the rollback window plus delay. Both sessions retain the last `CHECKSUM_HISTORY` digests. Expired checksums return `OutOfRange` on verification. Lockstep accepts command delays and future turns up to `CHECKSUM_HISTORY` turns ahead.
+
 RTS commands address half-open ID ranges even in shuffled or sparse storage. The v2 consensus digests include player collision extents in the dedicated world and movement speed, damage and attack range in the RTS world. Peers must use the same digest version.
 
 ## Opus VoIP jitter buffer, transport descriptors, and network simulator
@@ -35,6 +39,8 @@ RTS commands address half-open ID ranges even in shuffled or sparse storage. The
 
 - **Opus VoIP and spatial audio (`VoiceFrame`, `VoiceJitterBuffer`, `SpatialVoiceConfig`):** 20 ms 48 kHz (`960`-sample) packet codec, VAD/PTT/OpenMic gating, smooth-cutoff 3D spatial voice attenuation (both metre and `floki_graph.PointMm` LWC coordinates), and an adaptive 16-bit wraparound-safe jitter buffer with late/duplicate/far-future rejection and missing-frame `PacketLossConcealment` signaling.
 - **Transport abstraction and simulator (`TransportKind`, `TransportAddress`, `NetLinkProfile`, `SimulatedNetwork`):** descriptors for `Udp`, `Quic`, `SteamGameNetworkingSockets`, `WebRtcDataChannel`, and `Loopback`, plus a deterministic `floki_core.Seed`-driven network simulator modeling latency, jitter, packet loss, duplication, reordering, and per-peer bandwidth pacing.
+
+Sequence numbers separated by exactly half the 16-bit range are unordered. The receiver rejects these as stale without advancing its ACK window. After a target delay of consecutive misses with an empty voice queue, playout pauses to refill. Already concealed frames remain late. Payloads are opaque encoded bytes. The buffer signals concealment to the caller and performs no Opus or PCM processing.
 
 ## Verification
 
