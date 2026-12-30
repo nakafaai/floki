@@ -138,6 +138,8 @@ The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio. Th
 
 ### Development
 
+To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
+
 Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
