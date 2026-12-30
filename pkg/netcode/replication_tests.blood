@@ -1,0 +1,219 @@
+namespace floki_netcode
+
+priv fn replica_entity(id: u64) -> EntityNetState {
+    EntityNetState {
+        entity_id: id, pos_mm: floki_graph.point_mm(0, 0, 0),
+        vel_mm_s: [0, 0, 0], rot: floki_math.Quat.IDENTITY,
+        health: 100, state_flags: 0, custom_bits: 0,
+    }
+}
+
+priv fn replica_server(config: InterestConfig) -> DedicatedServerLoop fails { floki_core.FlokiError } {
+    let server = DedicatedServerLoop.new(KinematicsConfig {}, config, [], 4, .None)?
+    server.connect_client(1, PlayerKinematics {})?
+    server
+}
+
+priv fn delivered_snapshot(
+    mut server: DedicatedServerLoop, mut peer: DedicatedSnapshotPeer, budget: u64,
+) -> WorldSnapshot fails { floki_core.FlokiError } {
+    let report = server.step_tick()?
+    assert report.outbound_packets.len() == 1
+    let packet = report.outbound_packets[0]
+    assert packet.client_id == 1 && packet.wire_bytes.len() <= budget
+    let .Some(ack) = peer.receive_snapshot(packet.wire_bytes.view_of(), report.tick.to_f64())? else {
+        fail .OutOfRange
+    }
+    assert server.receive_snapshot_ack(1, ack.view_of())?
+    let .Some(snapshot) = peer.snapshot() else { fail .OutOfRange }
+    assert snapshot.tick == report.tick && snapshot.entities.len() == packet.replicated_entity_count
+    snapshot.to_owned()
+}
+
+test "Dedicated deltas survive lost snapshots, lost ACKs, tampering and reordered delivery" {
+    let key: [u8; 32] = [7u8; 32]
+    let server = DedicatedServerLoop.new(KinematicsConfig {}, InterestConfig {}, [], 4, .Some(key))?
+    server.connect_client(1, PlayerKinematics {})?
+    let peer = DedicatedSnapshotPeer.new(1, .Some(key), 1000.0)?
+    let actor = replica_entity(2)
+    server.set_world_entities([actor.clone()])
+    let first = delivered_snapshot(mut server, mut peer, DEFAULT_MTU_BYTES)?
+    actor.health = 90
+    server.set_world_entities([actor.clone()])
+    let lost = server.step_tick()?
+    actor.custom_bits = 42
+    server.set_world_entities([actor.clone()])
+    let third = server.step_tick()?
+    let wire = third.outbound_packets[0].wire_bytes.clone()
+    let env = NetPacketEnvelope.decode(wire.view_of(), DEDICATED_PROTOCOL_ID, .Some(key))?
+    assert (try decode_snapshot_delta(.None, env.payload.view_of())).is_err()
+    let decoded = decode_snapshot_delta(.Some(first.clone()), env.payload.view_of())?
+    assert decoded.tick == 3 && decoded.entities[1] == actor
+    let .Some(ack3) = peer.receive_snapshot(wire.view_of(), 3.0)? else { fail floki_core.FlokiError.OutOfRange }
+    assert peer.receive_snapshot(wire.view_of(), 3.0)? == .Some(ack3.clone())
+    assert peer.receive_snapshot(lost.outbound_packets[0].wire_bytes.view_of(), 3.0)?.is_none()
+    let .Some(current) = peer.snapshot() else { fail floki_core.FlokiError.OutOfRange }
+    assert current.to_owned() == decoded
+    let corrupt = ack3.clone()
+    corrupt[0] = corrupt[0] ^ 1
+    assert (try server.receive_snapshot_ack(1, corrupt.view_of())).is_err()
+    assert (try server.receive_snapshot_ack(2, ack3.view_of())).is_err()
+    actor.pos_mm.x = 50
+    server.set_world_entities([actor.clone()])
+    let fourth = server.step_tick()?
+    let wire4 = fourth.outbound_packets[0].wire_bytes.clone()
+    let env4 = NetPacketEnvelope.decode(wire4.view_of(), DEDICATED_PROTOCOL_ID, .Some(key))?
+    assert decode_snapshot_delta(.Some(first), env4.payload.view_of())?.entities[1] == actor
+    let .Some(ack4) = peer.receive_snapshot(wire4.view_of(), 4.0)? else { fail floki_core.FlokiError.OutOfRange }
+    assert server.receive_snapshot_ack(1, ack4.view_of())?
+    assert !server.receive_snapshot_ack(1, ack3.view_of())?
+    assert !server.receive_snapshot_ack(1, ack4.view_of())?
+    let fifth = delivered_snapshot(mut server, mut peer, DEFAULT_MTU_BYTES)?
+    assert fifth.tick == 5 && fifth.entities[1] == actor
+}
+
+test "A peer missing the acknowledged baseline recovers with a bounded full snapshot" {
+    let server = replica_server(InterestConfig {})?
+    let original = DedicatedSnapshotPeer.new(1, .None, 1000.0)?
+    let _ = delivered_snapshot(mut server, mut original, DEFAULT_MTU_BYTES)?
+    let fresh = DedicatedSnapshotPeer.new(1, .None, 1000.0)?
+    let actor = replica_entity(2)
+    for i in 0u64..SNAPSHOT_HISTORY {
+        actor.custom_bits = i.to_u32()
+        server.set_world_entities([actor.clone()])
+        let report = server.step_tick()?
+        let wire = report.outbound_packets[0].wire_bytes.view_of()
+        assert (try fresh.receive_snapshot(wire, i.to_f64())).is_err()
+        assert fresh.snapshot().is_none()
+    }
+    let full = delivered_snapshot(mut server, mut fresh, DEFAULT_MTU_BYTES)?
+    assert full.tick == SNAPSHOT_HISTORY + 2 && full.entities[1] == actor
+    let delta = delivered_snapshot(mut server, mut fresh, DEFAULT_MTU_BYTES)?
+    assert delta.entities == full.entities
+}
+
+test "Budget deferral holds visible entities while despawns and spatial culls remove them" {
+    let server = replica_server(InterestConfig { max_bytes_per_tick: 108, estimated_entity_bytes: 108 })?
+    let peer = DedicatedSnapshotPeer.new(1, .None, 1000.0)?
+    let actor = replica_entity(2)
+    server.set_world_entities([actor.clone()])
+    let first = delivered_snapshot(mut server, mut peer, 108)?
+    assert first.entities.len() == 1 && first.entities[0].entity_id == 1
+    let second = delivered_snapshot(mut server, mut peer, 108)?
+    assert second.entities.len() == 2 && second.entities[1] == actor
+    actor.health -= 1
+    server.set_world_entities([actor.clone()])
+    let third = delivered_snapshot(mut server, mut peer, 108)?
+    assert third.entities == second.entities
+    let fourth = delivered_snapshot(mut server, mut peer, 108)?
+    assert fourth.entities.len() == 2 && fourth.entities[1] == actor
+    server.set_world_entities([])
+    let fifth = delivered_snapshot(mut server, mut peer, 108)?
+    assert fifth.entities.len() == 1 && fifth.entities[0].entity_id == 1
+    server.set_world_entities([actor.clone()])
+    let _ = delivered_snapshot(mut server, mut peer, 108)?
+    assert delivered_snapshot(mut server, mut peer, 108)?.entities.len() == 2
+    actor.pos_mm.x = std.i64.MAX
+    server.set_world_entities([actor])
+    let culled = delivered_snapshot(mut server, mut peer, 108)?
+    assert culled.entities.len() == 1 && culled.entities[0].entity_id == 1
+}
+
+test "The dedicated MTU counts the encoded ID gaps, kinematics, envelope and integrity tag" {
+    let server = replica_server(InterestConfig {})?
+    let peer = DedicatedSnapshotPeer.new(1, .None, 1000.0)?
+    let player = replica_entity(1)
+    player.state_flags = 1
+    let unbounded = WorldSnapshot { tick: 1, origin_mm: player.pos_mm, entities: [player] }
+    let actors: Vec<EntityNetState> = []
+    for i in 1u64..=32u64 {
+        let actor = replica_entity(1 + 16_385 * i)
+        actor.pos_mm = floki_graph.point_mm(10_000, 10_000, 10_000)
+        actor.vel_mm_s = [10_000, 10_000, 10_000]
+        actors.push(actor.clone())
+        unbounded.entities.push(actor)
+    }
+    let example = NetPacketEnvelope {
+        protocol_id: DEDICATED_PROTOCOL_ID, seq: 1, ack: 0, ack_bits: 0, has_ack: false,
+        channel: 0, payload: encode_snapshot_delta(.None, unbounded)?,
+    }.encode(.None)?
+    assert example.len() == 1210 && example.len() > DEFAULT_MTU_BYTES
+    server.set_world_entities(move actors)
+    let first = delivered_snapshot(mut server, mut peer, DEFAULT_MTU_BYTES)?
+    assert first.entities.len() == 32
+    let second = delivered_snapshot(mut server, mut peer, DEFAULT_MTU_BYTES)?
+    assert second.entities == unbounded.entities
+}
+
+test "Fragmented full recovery stays within the tick budget across a lost fragment and lost receipt" {
+    let budget: u64 = 64
+    let server = replica_server(InterestConfig { max_bytes_per_tick: budget })?
+    let peer = DedicatedSnapshotPeer.new(1, .None, 1000.0)?
+    let first = server.step_tick()?
+    let wire = first.outbound_packets[0].wire_bytes.view_of()
+    assert wire.len <= budget
+    let envelope = NetPacketEnvelope.decode(wire, DEDICATED_PROTOCOL_ID, .None)?
+    let count = std.bytes.load_u16_le(envelope.payload.view_of(), 10).to_u64()
+    assert count > 1
+    // Lose the first fragment and the first receipt. The peer must never
+    // publish a partial world and must acknowledge the complete repeat.
+    let receipts: u64 = 0
+    for i in 1u64..=(count * 2) {
+        let report = server.step_tick()?
+        assert report.outbound_packets.len() == 1
+        let packet = report.outbound_packets[0]
+        assert packet.wire_bytes.len() <= budget
+        let receipt = peer.receive_snapshot(packet.wire_bytes.view_of(), i.to_f64())?
+        if i < count { assert peer.snapshot().is_none() }
+        if receipt is .Some(bytes) {
+            assert i == count || i == count * 2
+            let .Some(snapshot) = peer.snapshot() else { fail floki_core.FlokiError.OutOfRange }
+            assert snapshot.tick == 1 && snapshot.entities.len() == 1
+            receipts += 1
+            if receipts == 2 { assert server.receive_snapshot_ack(1, bytes.view_of())? }
+        }
+    }
+    assert receipts == 2
+    let resumed = delivered_snapshot(mut server, mut peer, budget)?
+    assert resumed.tick == count * 2 + 2 && resumed.entities.len() == 1
+}
+
+test "Invalid worlds preserve all outbound sessions, authoritative inputs and the prior tick" {
+    let server = replica_server(InterestConfig {})?
+    server.connect_client(2, PlayerKinematics {})?
+    let peer = DedicatedSnapshotPeer.new(1, .None, 1000.0)?
+    let first = server.step_tick()?
+    let .Some(ack) = peer.receive_snapshot(first.outbound_packets[0].wire_bytes.view_of(), 1.0)? else {
+        fail floki_core.FlokiError.OutOfRange
+    }
+    assert server.receive_snapshot_ack(1, ack.view_of())?
+    assert server.submit_client_input(1, PlayerMoveInput { seq: 1, move_x: 1.0 })?
+    server.set_world_entities([replica_entity(1)])
+    assert (try server.step_tick()).is_err()
+    assert server.tick() == 1 && server.rewind_history().latest_tick() == .Some(1)
+    let invalid = replica_entity(3)
+    invalid.rot = floki_math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    server.set_world_entities([invalid])
+    assert (try server.step_tick()).is_err()
+    assert server.tick() == 1 && server.rewind_history().latest_tick() == .Some(1)
+    server.set_world_entities([])
+    let next = server.step_tick()?
+    assert next.tick == 2 && next.outbound_packets.len() == 2 && next.acked_states.len() == 2
+    assert next.acked_states[0].1.last_processed_input_seq == 1 && next.acked_states[0].1.state.pos.x > 0.0
+    assert next.outbound_packets[0].client_id == 1 && next.outbound_packets[1].client_id == 2
+    let resumed = next.outbound_packets[0].wire_bytes.view_of()
+    let envelope = NetPacketEnvelope.decode(resumed, DEDICATED_PROTOCOL_ID, .None)?
+    assert (try decode_snapshot_delta(.None, envelope.payload.view_of())).is_err()
+    assert peer.receive_snapshot(resumed, 2.0)?.is_some()
+    let .Some(snapshot) = peer.snapshot() else { fail floki_core.FlokiError.OutOfRange }
+    assert snapshot.tick == 2 && snapshot.entities[0].custom_bits == 1
+}
+
+test "Failed interest selection preserves the next priority winner" {
+    let manager = InterestManager.new(InterestConfig { max_bytes_per_tick: 100, estimated_entity_bytes: 100 })?
+    let viewer = floki_graph.point_mm(0, 0, 0)
+    let rows: Vec<EntityNetState> = [replica_entity(1), replica_entity(2)]
+    assert manager.select_for_client(1, viewer, rows.view_of())?.selected_ids == [1u64]
+    assert (try manager.select_for_client(1, viewer, [replica_entity(1), replica_entity(1)])).is_err()
+    assert manager.select_for_client(1, viewer, rows.view_of())?.selected_ids == [2u64]
+}

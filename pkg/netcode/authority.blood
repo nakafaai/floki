@@ -405,7 +405,8 @@ pub fn AuthoritativeServer.submit_input(
 pub fn AuthoritativeServer.step_tick(
     mut s: AuthoritativeServer,
 ) -> Vec<(u64, AckedPlayerState)> fails { floki_core.FlokiError } {
-    s.tick += 1
+    let next_tick = s.tick.checked_add(1) catch { _ => fail .OutOfRange }
+    let next_players = Map.new<u64, ServerPlayerSlot>()
     let ids = Vec.with_capacity<u64>(s.players.len())
     for id in s.players.keys_view() {
         ids.push(id)
@@ -413,7 +414,7 @@ pub fn AuthoritativeServer.step_tick(
     ids.sort()
     let acks = Vec.with_capacity<(u64, AckedPlayerState)>(ids.len())
     for id in ids {
-        let .Some(slot) = s.players.remove(id) else { continue }
+        let .Some(slot) = s.players.lookup(id) else { fail .OutOfRange }
         if slot.has_impulse {
             slot.state.vel = slot.state.vel.add(slot.pending_impulse)
             if slot.pending_impulse.y > 0.0 {
@@ -436,13 +437,15 @@ pub fn AuthoritativeServer.step_tick(
         }
         slot.state = step_player_kinematics(slot.state, cmd, s.cfg, s.obstacles.view_of())?
         let ack = AckedPlayerState {
-            server_tick: s.tick,
+            server_tick: next_tick,
             last_processed_input_seq: slot.last_processed_seq,
             state: slot.state.clone(),
         }
         acks.push((id, ack))
-        s.players.insert(id, move slot)
+        next_players.insert(id, move slot)
     }
+    s.players = move next_players
+    s.tick = next_tick
     acks
 }
 
@@ -872,6 +875,7 @@ pub struct InterestSelection {
 priv struct PriorityCandidate {
     priv entity_id: u64
     priv priority: f64
+    priv index: u64
 }
 
 priv fn cmp_candidate_desc(a: PriorityCandidate, b: PriorityCandidate) -> Ordering {
@@ -917,95 +921,81 @@ pub fn InterestManager.classify(
     (tier, dist)
 }
 
-/// Update accumulated priorities for `client_id` and select the highest-priority
-/// non-culled entities fitting strictly inside `max_bytes_per_tick`.
-/// Selected entities reset their accumulator; deferred entities retain theirs so
-/// medium-distance actors never starve permanently.
+priv struct InterestRanking {
+    priv candidates: Vec<PriorityCandidate> = []
+    priv priorities: Map<u64, f64> = Map.new()
+    priv full: u64 = 0
+    priv half: u64 = 0
+    priv quarter: u64 = 0
+    priv culled: u64 = 0
+}
+
+/// Rebuild priorities from visible entities only. The previous ranking stays
+/// intact until validation and the caller's bandwidth decision both succeed.
+priv fn rank_interest(
+    m: InterestManager, client_id: u64, viewer: floki_graph.PointMm, entities: [EntityNetState],
+) -> InterestRanking fails { floki_core.FlokiError } {
+    let ranking = InterestRanking {}
+    let seen = Set.new<u64>()
+    for i in 0u64..entities.len {
+        let id = entities[i].entity_id
+        if !seen.insert(id) { fail .Invalid { field: "interest.duplicate_entity_id" } }
+        let (tier, distance) = m.classify(viewer, entities[i].pos_mm)?
+        let weight = match tier {
+            .Culled => {
+                ranking.culled += 1
+                continue
+            },
+            .FullRate => {
+                ranking.full += 1
+                m.cfg.full_weight
+            },
+            .HalfRate => {
+                ranking.half += 1
+                m.cfg.half_weight
+            },
+            .QuarterRate => {
+                ranking.quarter += 1
+                m.cfg.quarter_weight
+            },
+        }
+        let previous = match m.client_priorities.get_view(client_id) {
+            .Some(priorities) => priorities.lookup(id) ?? 0.0,
+            .None => 0.0,
+        }
+        let priority = previous + weight / (1.0 + distance.to_f64())
+        ranking.priorities.insert(id, priority)
+        ranking.candidates.push(PriorityCandidate { entity_id: id, priority, index: i })
+    }
+    ranking.candidates.sort_by { a, b => cmp_candidate_desc(a, b) }
+    ranking
+}
+
+/// Select using the configured per-entity estimate. The dedicated loop also
+/// measures complete encoded packets before committing priority resets.
 pub fn InterestManager.select_for_client(
     mut m: InterestManager,
     client_id: u64,
     viewer_pos_mm: floki_graph.PointMm,
     entities: [EntityNetState],
 ) -> InterestSelection fails { floki_core.FlokiError } {
-    let prios = m.client_priorities.remove(client_id) ?? Map.new<u64, f64>()
-    let live_ids = Set.new<u64>()
-    let candidates: Vec<PriorityCandidate> = []
-    let full_count: u64 = 0
-    let half_count: u64 = 0
-    let quarter_count: u64 = 0
-    let culled_count: u64 = 0
-
-    let seen_in_call = Set.new<u64>()
-    for e in entities {
-        if !seen_in_call.insert(e.entity_id) {
-            fail .Invalid { field: "interest.duplicate_entity_id" }
-        }
-        let (tier, cell_dist) = m.classify(viewer_pos_mm, e.pos_mm)?
-        match tier {
-            .Culled => {
-                let _ = prios.remove(e.entity_id)
-                culled_count += 1
-            },
-            .FullRate => {
-                let _ = live_ids.insert(e.entity_id)
-                full_count += 1
-                let prev = prios.lookup(e.entity_id) ?? 0.0
-                let factor = 1.0 / (1.0 + cell_dist.to_f64())
-                let acc = prev + m.cfg.full_weight * factor
-                prios.insert(e.entity_id, acc)
-                candidates.push(PriorityCandidate { entity_id: e.entity_id, priority: acc })
-            },
-            .HalfRate => {
-                let _ = live_ids.insert(e.entity_id)
-                half_count += 1
-                let prev = prios.lookup(e.entity_id) ?? 0.0
-                let factor = 1.0 / (1.0 + cell_dist.to_f64())
-                let acc = prev + m.cfg.half_weight * factor
-                prios.insert(e.entity_id, acc)
-                candidates.push(PriorityCandidate { entity_id: e.entity_id, priority: acc })
-            },
-            .QuarterRate => {
-                let _ = live_ids.insert(e.entity_id)
-                quarter_count += 1
-                let prev = prios.lookup(e.entity_id) ?? 0.0
-                let factor = 1.0 / (1.0 + cell_dist.to_f64())
-                let acc = prev + m.cfg.quarter_weight * factor
-                prios.insert(e.entity_id, acc)
-                candidates.push(PriorityCandidate { entity_id: e.entity_id, priority: acc })
-            },
-        }
+    let ranked = rank_interest(m, client_id, viewer_pos_mm, entities)?
+    let count = std.num.min(ranked.candidates.len(), m.cfg.max_bytes_per_tick / m.cfg.estimated_entity_bytes)
+    let selected = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        let id = ranked.candidates[i].entity_id
+        selected.push(id)
+        ranked.priorities.insert(id, 0.0)
     }
-
-    // Prune priorities for despawned entities.
-    let stale: Vec<u64> = []
-    for k in prios.keys_view() {
-        if !live_ids.contains(k) { stale.push(k) }
-    }
-    for k in stale {
-        let _ = prios.remove(k)
-    }
-
-    candidates.sort_by { a, b => cmp_candidate_desc(a, b) }
-    let selected: Vec<u64> = []
-    let used_bytes: u64 = 0
-    for c in candidates {
-        if used_bytes + m.cfg.estimated_entity_bytes <= m.cfg.max_bytes_per_tick {
-            selected.push(c.entity_id)
-            used_bytes += m.cfg.estimated_entity_bytes
-            prios.insert(c.entity_id, 0.0)
-        }
-    }
-    let deferred_count = candidates.len() - selected.len()
-    m.client_priorities.insert(client_id, move prios)
-
+    m.client_priorities.insert(client_id, move ranked.priorities)
     InterestSelection {
         selected_ids: move selected,
-        full_rate_count: full_count,
-        half_rate_count: half_count,
-        quarter_rate_count: quarter_count,
-        culled_count,
-        deferred_count,
-        estimated_bytes: used_bytes,
+        full_rate_count: ranked.full,
+        half_rate_count: ranked.half,
+        quarter_rate_count: ranked.quarter,
+        culled_count: ranked.culled,
+        deferred_count: ranked.candidates.len() - count,
+        estimated_bytes: count * m.cfg.estimated_entity_bytes,
     }
 }
 
@@ -1027,11 +1017,6 @@ pub struct DedicatedTickReport {
     pub outbound_packets: Vec<DedicatedOutboundPacket>
 }
 
-priv struct DedicatedClientSession {
-    priv client_id: u64
-    priv ack_tracker: SequenceAckTracker
-    priv last_snapshot: Option<WorldSnapshot> = .None
-}
 
 /// Zero-GPU headless dedicated server loop uniting authoritative kinematics,
 /// lag-compensation hitbox recording, spatial interest management, delta snapshot
@@ -1041,7 +1026,7 @@ pub struct DedicatedServerLoop {
     priv rewind: RewindHistory
     priv interest: InterestManager
     priv world_entities: Vec<EntityNetState> = []
-    priv clients: Map<u64, DedicatedClientSession> = Map.new()
+    priv clients: Vec<DedicatedClientSession> = []
     priv mac_key: Option<[u8; 32]> = .None
 }
 
@@ -1052,6 +1037,9 @@ pub fn DedicatedServerLoop.new(
     rewind_capacity: u64,
     mac_key: Option<[u8; 32]>,
 ) -> DedicatedServerLoop fails { floki_core.FlokiError } {
+    if interest_cfg.max_bytes_per_tick <= ENVELOPE_HEADER_BYTES + FRAGMENT_HEADER_BYTES {
+        fail .Invalid { field: "dedicated.packet_budget" }
+    }
     let server = AuthoritativeServer.new(kin_cfg, move obstacles)?
     let rewind = RewindHistory.new(rewind_capacity)?
     let interest = InterestManager.new(interest_cfg)?
@@ -1065,10 +1053,8 @@ pub fn DedicatedServerLoop.connect_client(
     mut d: DedicatedServerLoop, client_id: u64, spawn: PlayerKinematics,
 ) -> () fails { floki_core.FlokiError } {
     d.server.add_player(client_id, spawn)?
-    d.clients.insert(client_id, DedicatedClientSession {
-        client_id,
-        ack_tracker: SequenceAckTracker.new(1),
-    })
+    d.clients.push(DedicatedClientSession { client_id })
+    d.clients.sort_by { a, b => a.client_id.cmp(b.client_id) }
 }
 
 pub fn DedicatedServerLoop.set_world_entities(
@@ -1093,13 +1079,9 @@ pub fn DedicatedServerLoop.world_blake3_hex(d: DedicatedServerLoop) -> str {
     buf.push_str("floki.netcode.dedicated.v2\0")
     buf.push_u64_le(d.server.tick())
 
-    let client_ids: Vec<u64> = []
-    for id in d.clients.keys_view() {
-        client_ids.push(id)
-    }
-    client_ids.sort()
-    buf.push_u64_le(client_ids.len())
-    for id in client_ids {
+    buf.push_u64_le(d.clients.len())
+    for client in d.clients {
+        let id = client.client_id
         buf.push_u64_le(id)
         if d.server.player_state(id) is .Some(st) {
             buf.push_u64_le(canonical_f64_bits(st.pos.x))
@@ -1144,9 +1126,10 @@ pub fn DedicatedServerLoop.world_blake3_hex(d: DedicatedServerLoop) -> str {
 pub fn DedicatedServerLoop.step_tick(
     mut d: DedicatedServerLoop,
 ) -> DedicatedTickReport fails { floki_core.FlokiError } {
-    let acked = d.server.step_tick()?
-    let tick = d.server.tick()
-    let now_ms = (tick.to_f64() * 1000.0) / d.server.config().tick_rate.hz().to_f64()
+    // Prepare all client plans before consuming pending inputs or history.
+    let server = d.server.clone()
+    let acked = server.step_tick()?
+    let tick = server.tick()
 
     // Build combined entity list (players + world entities) and record hitboxes.
     let all_entities = d.world_entities.clone()
@@ -1175,61 +1158,22 @@ pub fn DedicatedServerLoop.step_tick(
             orientation: st.orientation(),
         })
     }
+    let _ = sort_and_validate_entities(all_entities.view_of())?
+    let plans = Vec.with_capacity<ReplicationPlan>(d.clients.len())
+    for client in d.clients {
+        let .Some(player) = server.player_state(client.client_id) else { fail .OutOfRange }
+        plans.push(plan_replication(
+            client, d.interest, tick, player.position_mm(), all_entities.view_of(), d.mac_key,
+        )?)
+    }
     d.rewind.record(HitboxSnapshot { tick, poses: move hitbox_poses })?
-
-    let entity_lookup = Map.new<u64, EntityNetState>()
-    for e in all_entities {
-        entity_lookup.insert(e.entity_id, e.clone())
+    d.server = move server
+    let outbound = Vec.with_capacity<DedicatedOutboundPacket>(plans.len())
+    let index: u64 = 0
+    for plan in move plans {
+        outbound.push(commit_replication(mut d.clients[index], mut d.interest, move plan))
+        index += 1
     }
-
-    let client_ids: Vec<u64> = []
-    for cid in d.clients.keys_view() {
-        client_ids.push(cid)
-    }
-    client_ids.sort()
-
-    let outbound: Vec<DedicatedOutboundPacket> = []
-    for cid in client_ids {
-        let .Some(session) = d.clients.remove(cid) else { continue }
-        let viewer_mm = match d.server.player_state(cid) {
-            .Some(st) => st.position_mm(),
-            .None => floki_graph.point_mm(0, 0, 0),
-        }
-        let sel = d.interest.select_for_client(cid, viewer_mm, all_entities.view_of())?
-        let filtered: Vec<EntityNetState> = Vec.with_capacity(sel.selected_ids.len())
-        for eid in sel.selected_ids {
-            if entity_lookup.get_view(eid) is .Some(ent) {
-                filtered.push(ent.to_owned())
-            }
-        }
-        let snap = WorldSnapshot { tick, origin_mm: viewer_mm, entities: move filtered }
-        let delta_payload = encode_snapshot_delta(session.last_snapshot, snap)?
-        let seq = session.ack_tracker.next_send_seq(now_ms)?
-        let (has_ack, ack_seq, ack_bits) = match session.ack_tracker.current_ack_state() {
-            .Some((a, b)) => (true, a, b),
-            .None => (false, 0u16, 0u64),
-        }
-        let env = NetPacketEnvelope {
-            protocol_id: DEDICATED_PROTOCOL_ID,
-            seq,
-            has_ack,
-            ack: ack_seq,
-            ack_bits,
-            channel: 0,
-            payload: move delta_payload,
-        }
-        let wire = env.encode(d.mac_key)?
-        let rep_count = snap.entities.len()
-        session.last_snapshot = .Some(move snap)
-        outbound.push(DedicatedOutboundPacket {
-            client_id: cid,
-            seq,
-            wire_bytes: move wire,
-            replicated_entity_count: rep_count,
-        })
-        d.clients.insert(cid, move session)
-    }
-
     let digest = d.world_blake3_hex()
     DedicatedTickReport {
         tick,
