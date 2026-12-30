@@ -11,7 +11,7 @@
 ![A searchlight sweeps between two rescue boats below a lighthouse at sunset.](docs/assets/floki-signal.webp)
 
 **Emulsion Rescue** · A taut towline links two boats riding different waves.<br>
-2.67 s loop · [4K with sound in Releases](https://github.com/nakafaai/floki/releases) · [Picture and sound transcript](docs/showcase.md#emulsion-rescue)
+2.67 s loop · [Download 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4) · [Picture and sound transcript](docs/showcase.md#emulsion-rescue)
 
 <p align="center">
   <a href="https://studio.nakafa.com">Website</a>&nbsp;·&nbsp;<a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>&nbsp;·&nbsp;<a href="#agent-workflow">Agent&nbsp;workflow</a>&nbsp;·&nbsp;<a href="#gpu-backends">GPU&nbsp;backends</a>&nbsp;·&nbsp;<a href="#architecture">Architecture</a>&nbsp;·&nbsp;<a href="#platforms">Platforms</a>
@@ -155,7 +155,7 @@ See the [device guide](pkg/cli/README.md#render-on-a-supported-device) for singl
 ![A steel press squeezes a translucent amber block between polished plates.](docs/assets/floki-press.webp)
 
 **Studio Press** · Watch the sides of the rubber fender bow under load and spring back as the press lifts.<br>
-2.67 s loop · [4K with sound in Releases](https://github.com/nakafaai/floki/releases) · [Picture and sound transcript](docs/showcase.md#studio-press)
+2.67 s loop · [Download 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4) · [Picture and sound transcript](docs/showcase.md#studio-press)
 
 ## Architecture
 
@@ -338,7 +338,7 @@ See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECU
 ![A masked courier in a red scarf ducks beneath a swinging block beside a painted winch.](docs/assets/floki-warden.webp)
 
 **Ink Harbor** · The courier slips under the block twice for every turn of the winch.<br>
-2.67 s loop · [4K with sound in Releases](https://github.com/nakafaai/floki/releases) · [Picture and sound transcript](docs/showcase.md#ink-harbor)
+2.67 s loop · [Download 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4) · [Picture and sound transcript](docs/showcase.md#ink-harbor)
 
 ## License
 
