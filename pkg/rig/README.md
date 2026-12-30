@@ -68,4 +68,6 @@ Use unique joint IDs in a consistent order across all frames of a database or sa
 
 The 2D weights retain the original sample indices. An exact vertex query assigns that sample the full weight. A knot on an existing edge splits the edge into adjacent segments. During construction, ambiguous circumcircle tests use exact integer arithmetic on the supplied binary coordinates. Queries select a triangle by its edge orientations before normalizing the weights. Exterior queries project onto the hull and clamp at its corners. Line and hull projections measure from adjacent endpoints. When cancellation or overflow would distort the ratios, the sampler computes areas or projections in a common integer unit before converting the weights to floating point.
 
-Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction, FABRIK convergence and zero-slide stance locking.
+When three knots contribute, `BlendSpace2D.sample` blends them in decreasing weight order. Ties use ascending X, then Y. The strongest influence sets the dual-quaternion hemisphere, and spherical interpolation combines the two strongest rotations first. Both paths retain the third weight, even just inside an edge.
+
+Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction and rotation near edges, FABRIK convergence and zero-slide stance locking.
