@@ -1,0 +1,196 @@
+namespace floki_companion
+
+/// One bounded, nonblocking socket for control. Never hold the Hub mutex
+/// across handshake, poll, TLS flush, partial writes or a waiting reader.
+priv fn peer_ready(mut poll: std.sys.Poller, raw: i32, write: bool, until: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { return false }
+    let want = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: 1 }, want) catch { std.sys.IoError { .. } => return false }
+    let events = Vec.new<std.sys.PollEvent>()
+    let ready = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) ?? 0
+    ready > 0
+}
+
+priv fn control_tls(move fd: std.os.Fd, identity: tls.TlsServer, mut poll: std.sys.Poller, until: u64)
+    -> Option<http.Duplex> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let random = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    if random.len() != 32 {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let seed = tls.array32(random.view_of())
+    let initial = tls.io.Handshake.server_manual(identity, move fd, seed)
+    std.mem.volatile_zero(mut seed)
+    loop (hs: tls.io.Handshake = move initial) {
+        let advanced = try hs.advance()
+        let .Ok(step) = move advanced else { return .None }
+        match move step {
+            .Waiting(next) => {
+                if !peer_ready(mut poll, next.borrow_fd().raw_fd(), next.wants_write(), until) {
+                    next.close()
+                    return .None
+                }
+                continue(next)
+            },
+            .Open(stream) => {
+                if stream.alpn() is .Some(protocol) && protocol != "http/1.1" {
+                    stream.close()
+                    return .None
+                }
+                break .Some(http.Duplex.from_tls(http.ConnId { slot: 1, gen: 1 }, move stream, std.bytes.Bytes.new()))
+            },
+        }
+    }
+}
+
+priv enum PeerStep { NeedRead, Processed, Close }
+
+priv fn peer_step(shared: std.sync.Shared<std.sync.Mutex<Hub>>, authority: str, mut peer: ControlPeer,
+    bytes: [u8], mut used: u64, mut output: std.bytes.Bytes) -> PeerStep
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, CompanionClock } {
+    if peer.grant.is_empty() {
+        let .Some(end) = find_header_end_from(bytes, 0) else {
+            if bytes.len() < MAX_HEADER_WIRE_BYTES { return .NeedRead }
+            return .Close
+        }
+        used = end + 4
+        if used > MAX_HEADER_WIRE_BYTES || used > bytes.len() { return .Close }
+        let raw = bytes[0..used]
+        let admission = std.sync.Shared.with_mutex(shared, { mut hub =>
+            try upgrade_control(mut hub, authority, raw, mut output)
+        })
+        let .Ok(grant) = admission else {
+            output.clear()
+            output.push_str("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            return .Close
+        }
+        peer.grant = grant
+        return .Processed
+    }
+    match http.ws_decode_frame(bytes, MAX_CONTROL_BYTES) {
+        .Incomplete => .NeedRead,
+        .Frame { frame, consumed } => {
+            used = consumed
+            let keep = std.sync.Shared.with_mutex(shared, { mut hub => peer_frame(mut hub, mut peer, frame, mut output) })
+            if keep { .Processed } else { .Close }
+        },
+        bad => {
+            let code: u16 = if bad is .TooLarge { 1009 } else { 1002 }
+            let _ = socket_close_code(mut output, code)
+            .Close
+        },
+    }
+}
+
+priv fn run_control_stream(move initial: http.Duplex, mut poll: std.sys.Poller, authority: str,
+    shared: std.sync.Shared<std.sync.Mutex<Hub>>, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, CompanionClock } {
+    let peer = ControlPeer {}
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let closing = false
+    let until = deadline
+    let raw = initial.fd()
+    loop (stream: http.Duplex = move initial) {
+        if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() {
+            stream.close()
+            break
+        }
+        if offset < tx.len() {
+            let (next, flow) = stream.write(tx.view_range(offset, tx.len()))
+            match flow {
+                .Moved { n } if n > 0 => offset += n,
+                .Blocked => if !peer_ready(mut poll, raw, true, until) {
+                    next.close()
+                    break
+                },
+                _ => {
+                    next.close()
+                    break
+                },
+            }
+            continue(next)
+        }
+        if stream.wants_write() {
+            let (next, status) = stream.flush()
+            if status is .Failed || (status is .Pending && !peer_ready(mut poll, raw, true, until)) {
+                next.close()
+                break
+            }
+            continue(next)
+        }
+        if closing {
+            stream.close()
+            break
+        }
+        offset = 0
+        tx.clear()
+        let used: u64 = 0
+        let step = peer_step(shared, authority, mut peer, rx.view_of(), mut used, mut tx)
+        if !(step is .NeedRead) {
+            if used > 0 {
+                let left = rx.len() - used
+                rx.copy_within(0, used, left)
+                rx.truncate(left)
+            }
+            closing = step is .Close
+            until = http.read_deadline(std.sys.Clock.now(), 5000)
+            continue(stream)
+        }
+        let (next, flow) = stream.read(mut rx, 4096)
+        match flow {
+            .Moved => {},
+            .Blocked => if !peer_ready(mut poll, raw, next.wants_write(), until) {
+                next.close()
+                break
+            },
+            _ => {
+                next.close()
+                break
+            },
+        }
+        continue(next)
+    }
+    rx.zeroize()
+    tx.zeroize()
+    std.sync.Shared.with_mutex(shared, { mut hub => drop_controller(mut hub, peer.grant, peer.epoch) })
+}
+
+priv fn control_socket(move fd: std.os.Fd, identity: Option<tls.TlsServer>, authority: str,
+    shared: std.sync.Shared<std.sync.Mutex<Hub>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, CompanionClock } {
+    let poll = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        },
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let armed = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    if armed.is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let stream = match identity {
+        .Some(server) => {
+            let opened = control_tls(move fd, server, mut poll, deadline)
+            let .Some(socket) = move opened else { return }
+            move socket
+        },
+        .None => http.Duplex.from_fd(http.ConnId { slot: 1, gen: 1 }, move fd, std.bytes.Bytes.new()),
+    }
+    run_control_stream(move stream, mut poll, authority, shared, deadline)
+}

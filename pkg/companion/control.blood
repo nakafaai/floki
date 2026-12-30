@@ -1,0 +1,137 @@
+namespace floki_companion
+
+priv const MAX_CONTROL_BYTES: u64 = 8192
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "snake_case", deny_unknown_fields)
+priv enum ControlMessage {
+    Lease { observed: floki_interop.FrameKey, duration_ms: u64 },
+    Input { epoch: floki_interop.ViewportCounter, sequence: floki_interop.ViewportCounter,
+        observed: floki_interop.FrameKey, input: PlayInput },
+    Present { epoch: floki_interop.ViewportCounter, ordinal: floki_interop.ViewportCounter,
+        observed: floki_interop.FrameKey },
+    Release { epoch: floki_interop.ViewportCounter },
+    Seek { frame: floki_interop.ViewportCounter },
+    Pin { observed: floki_interop.FrameKey, target: str, note: str, severity: str },
+    Ticket,
+}
+
+priv fn control_right(command: ControlMessage) -> AccessRight {
+    match command {
+        .Lease | .Ticket => .RequestControl,
+        .Input | .Release | .Present => .Input,
+        .Pin => .Pin,
+        .Seek => .Seek,
+    }
+}
+
+priv fn control_epoch(command: ControlMessage) -> Option<u64> {
+    match command {
+        .Input { epoch, .. } | .Release { epoch } | .Present { epoch, .. } => .Some(epoch.value),
+        _ => .None,
+    }
+}
+
+priv struct UpgradeTicket {
+    priv digest: std.Redacted<[u8; 32]>
+    priv grant: str
+    priv expires_ns: u64
+}
+
+priv fn issue_ticket(mut hub: Hub, grant: str) -> str needs { CompanionClock, std.sys.Random } fails { AccessError } {
+    if hub.tickets.len() >= 64 { fail .Limit }
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail .InvalidGrant }
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    if bytes.len() != 32 { fail .InvalidGrant }
+    let ticket = std.enc.hex_str(bytes.view_of())
+    hub.tickets.push(UpgradeTicket {
+        digest: std.Redacted.new(std.crypto.sha256(ticket)), grant: grant.clone(),
+        expires_ns: CompanionClock.now_ns().saturating_add(15_000_000_000),
+    })
+    "{\"ticket\":\"$ticket\",\"protocol\":\"floki.v1\"}"
+}
+
+priv fn consume_ticket(mut hub: Hub, value: str, host: str, origin: str, expected_host: str)
+    -> str needs { CompanionClock } fails { AccessError } {
+    if host != expected_host || origin != hub.ledger.origin.origin { fail .Origin }
+    if value.len() != 64 { fail .InvalidGrant }
+    let digest = std.crypto.sha256(value)
+    for i in 0..hub.tickets.len() {
+        if !hub.tickets[i].digest.eq_bytes(digest) { continue }
+        let ticket = hub.tickets.remove(i) catch { _ => fail .InvalidGrant }
+        if CompanionClock.now_ns() >= ticket.expires_ns { fail .Expired }
+        if !hub_live(mut hub, ticket.grant, .RequestControl) { fail .Forbidden }
+        return ticket.grant
+    }
+    fail .InvalidGrant
+}
+
+priv fn current_frame(hub: Hub, key: floki_interop.FrameKey) -> bool {
+    let .Some(frame) = hub.frames.get_view(0) else { return false }
+    frame.receipt.key == key
+}
+
+priv fn play_ticket(hub: Hub, grant: str, epoch: u64) -> ControlTicket {
+    ControlTicket { scope: hub.scope.clone(), grant_id: grant.clone(), epoch }
+}
+
+priv fn control_apply(mut hub: Hub, grant: str, command: ControlMessage) -> str
+    needs { CompanionClock, std.sys.Fs, std.sys.Random } fails { AccessError } {
+    let right = control_right(command)
+    if !hub_live(mut hub, grant, right) { fail .Forbidden }
+    match command {
+        .Lease { observed, duration_ms } => {
+            if hub.invalidated || duration_ms == 0 || duration_ms > MAX_CONTROL_NS / NS_PER_MS || !current_frame(hub, observed) {
+                fail .Lease
+            }
+            let ticket = hub.lease.acquire(grant, observed.clone(), duration_ms * NS_PER_MS) catch { _ => fail .Lease }
+            "{\"epoch\":\"${ticket.epoch}\"}"
+        },
+        .Input { epoch, sequence, observed, input } => {
+            let action = ControlAction<floki_interop.FrameKey> {
+                ticket: play_ticket(hub, grant, epoch.value), sequence: sequence.value, observed: observed.clone(), input,
+            }
+            let ready = hub.actions.len() < 128
+            let accepted = submit_control(hub.ledger, mut hub.lease, action, ready) catch { _ => fail .Lease }
+            hub.actions.push(accepted)
+            "{\"accepted\":\"${sequence.value}\"}"
+        },
+        .Present { epoch, ordinal, observed } => {
+            if !current_frame(hub, observed) { fail .Lease }
+            let ticket = play_ticket(hub, grant, epoch.value)
+            hub.lease.present(ticket, ordinal.value, observed.clone()) catch { _ => fail .Lease }
+            "{\"presented\":\"${ordinal.value}\"}"
+        },
+        .Release { epoch } => {
+            let ticket = play_ticket(hub, grant, epoch.value)
+            let _ = hub.lease.check(ticket) catch { _ => fail .Lease }
+            hub.lease.stop(.Blur)
+            "{\"released\":true}"
+        },
+        .Seek { frame } => {
+            if hub.lease.ticket.is_some() { fail .Lease }
+            let _ = hub.state.seek_frame(frame.value) catch { _ => fail .Scope }
+            hub.frames.clear()
+            "{\"requestedFrame\":\"${frame.value}\"}"
+        },
+        .Pin { observed, target, note, severity } => {
+            let pin = viewport_pin(hub, grant, observed, target, note, severity)?
+            commit_pin(mut hub.state, pin, hub.config.ledger_path) catch { _ => fail .Limit }
+            "{\"pinId\":\"${pin.pin_id}\",\"sequence\":\"${pin.sequence}\"}"
+        },
+        .Ticket => issue_ticket(mut hub, grant)?,
+    }
+}
+
+/// Authenticate the bearer itself even when embedded outside the reactor.
+/// A grant ID is an internal lookup key and has no standalone authority.
+pub fn Hub.control(mut hub: Hub, bearer: std.Redacted<str>, proof: BrowserProof, body: str) -> str
+    needs { CompanionClock, std.sys.Fs, std.sys.Random } fails { AccessError } {
+    if body.len() > MAX_CONTROL_BYTES { fail .Limit }
+    let raw: view str = bearer.expose()
+    if raw.is_empty() || raw.len() > 4096 { fail .InvalidGrant }
+    let grant = floki_verify.origin_digest(raw)
+    let command = std.json.decode<ControlMessage>(body) catch { _ => fail .Scope }
+    hub_authorize(mut hub, grant, proof, control_right(command), control_epoch(command))?
+    control_apply(mut hub, grant, command)?
+}

@@ -1,0 +1,189 @@
+namespace floki_companion
+
+priv fn test_hub(port: u16, secure: bool, read_only: bool = false) -> Hub
+    needs { std.sys.Random, std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, std.Malformed, AccessError } {
+    let (state, host) = test_companion_pair(read_only)?
+    let config = CompanionServerConfig { port, mode: .HeadlessTest, read_only }
+    let actions = ProjectActions { buttons: [.Forward, .Left], stick: true }
+    let hub = Hub.new(config, move state, move host, move actions, secure)?
+    hub.publish(media_test_frame(hub.scope())?)?
+    hub
+}
+
+priv fn grant_proof(hub: Hub, credential: SessionCredential) -> BrowserProof {
+    BrowserProof {
+        hosts: [hub.ledger.origin.host.clone()], origins: [hub.ledger.origin.origin.clone()],
+        csrf: [credential.csrf.clone()],
+    }
+}
+
+test "authenticated control sequences bind to one issued ticket, one displayed exposure and one rate budget" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, true)?
+        let grant = hub.issue("player", .Playtester, .Ed25519, 60)?
+        let proof = grant_proof(hub, grant)
+        let key = std.json.encode(media_test_receipt(hub.scope()).key)
+        let ticket = hub.control(grant.token, proof, r#"{"op":"ticket"}"#)?
+        let secret = std.json.Cursor.new(ticket).field("ticket")?.as_str()?
+        assert (try consume_ticket(mut hub, secret, proof.hosts[0], "null", proof.hosts[0])).is_err()
+        assert (try consume_ticket(mut hub, secret, proof.hosts[0], proof.origins[0], proof.hosts[0])).ok() == .Some(grant.grant_id.clone())
+        assert (try consume_ticket(mut hub, secret, proof.hosts[0], proof.origins[0], proof.hosts[0])).is_err()
+        let lease = "{\"op\":\"lease\",\"observed\":$key,\"duration_ms\":30000}"
+        assert hub.control(grant.token, proof, lease)?.contains("\"epoch\":\"1\"")
+        let down = "{\"op\":\"input\",\"epoch\":\"1\",\"sequence\":\"1\",\"observed\":$key,\"input\":{\"action\":\"button\",\"button\":\"forward\",\"down\":true}}"
+        assert hub.control(grant.token, proof, down)?.contains("accepted")
+        assert (try hub.control(grant.token, proof, down)).is_err()
+        assert hub.take_input().len() == 1
+        let gap = down.replace("\"sequence\":\"1\",\"observed\"", "\"sequence\":\"3\",\"observed\"")
+        assert (try hub.control(grant.token, proof, gap)).is_err()
+        let .Some(reset) = hub.take_reset() else { fail AccessError.Lease }
+        assert reset.release == [.Forward] && reset.reason == .SequenceGap
+        assert (try hub.revoke(grant.grant_id)).is_ok()
+        assert (try hub.control(grant.token, proof, lease)).is_err()
+    }
+}
+
+test "read only overrides grants for pins seeks leases and upgrades" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, true, true)?
+        let grant = hub.issue("viewer", .Reviewer, .Hs256, 60)?
+        let proof = grant_proof(hub, grant)
+        for right in [AccessRight.Pin, .Seek, .RequestControl, .Input, .Step] {
+            assert (try hub_authorize(mut hub, grant.grant_id, proof, right)).err() == .Some(.Forbidden)
+        }
+        let count = hub.state.next_event_id
+        assert (try hub.control(grant.token, proof, r#"{"op":"seek","frame":"1"}"#)).is_err()
+        assert (try hub.state.seek_frame(1)).is_err()
+        assert hub.state.next_event_id == count && hub.state.stepping.frame == 0
+    }
+}
+
+test "SSE resumes after the exact cursor, resets gaps and stops delivery on revocation" {
+    provide { std.sys.Host, CompanionClock.Live, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 4 }) } {
+        let hub = test_hub(4781, true)?
+        let grant = hub.issue("viewer", .Viewer, .Hs256, 60)?
+        let conn = http.ConnId { slot: 1, gen: 1 }
+        assert subscribe(mut hub, conn, grant.grant_id, 1)
+        let shared = std.sync.Shared.new_mutex<Hub>(move hub)
+        defer std.sync.Shared.release_mutex(move shared)
+        hub_tick(shared)
+        let initial = http.SseHub.drain_pending()
+        assert initial.len() == 1 && initial[0].frame.id == "2" && initial[0].frame.event == "frame"
+        hub_tick(shared)
+        assert http.SseHub.drain_pending().is_empty()
+        std.sync.Shared.with_mutex(shared, { mut active =>
+            for _ in 0..MAX_EVENTS + 2 { active.state.emit_event("test", "{}") }
+        })
+        hub_tick(shared)
+        let reset = http.SseHub.drain_pending()
+        assert reset.len() == 1 && reset[0].frame.event == "reset"
+        let revoked = std.sync.Shared.with_mutex(shared, { mut active =>
+            active.state.emit_event("test", "{}")
+            try active.revoke(grant.grant_id)
+        })
+        assert revoked.is_ok()
+        hub_tick(shared)
+        let empty = std.sync.Shared.with_mutex(shared, { mut active => active.viewers.is_empty() })
+        assert empty && http.SseHub.drain_pending().is_empty()
+    }
+}
+
+test "credential framing never joins duplicates or accepts a grant id as a bearer" {
+    let input = "Host: 127.0.0.1:4781\r\nAuthorization: Bearer abc\r\nOrigin: https://127.0.0.1:4781\r\n"
+    assert ingress(input)?.grant == floki_verify.origin_digest("abc")
+    for extra in ["HOST: hidden", "origin: null", "Authorization: Bearer abc", "Cookie: __Host-floki=abc",
+        "Last-Event-ID: 001", "Last-Event-ID: 1\r\nLast-Event-ID: 2", "Transfer-Encoding: chunked"] {
+        assert (try ingress("$input$extra\r\n")).is_err()
+    }
+}
+
+priv fn hub_client_get(port: u16, path: str, headers: str) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let socket = http.Socket.from_fd(move fd)?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    defer socket.close_before(deadline)
+    socket.write_all("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n${headers}Connection: close\r\n\r\n", deadline)?
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 65536 && socket.read(mut bytes, 4096, deadline)? != 0 {}
+    bytes
+}
+
+priv fn hub_sse_resume(port: u16, headers: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let socket = http.Socket.from_fd(move fd)?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+    defer socket.close_before(deadline)
+    socket.write_all("GET /v1/s/lab/events?cursor=0 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n${headers}Last-Event-ID: 1\r\n\r\n", deadline)?
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 16384 && socket.read(mut bytes, 4096, deadline)? != 0 {
+        let response = bytes.to_str()?
+        if response.contains("photo1") {
+            return response.starts_with("HTTP/1.1 200") && response.contains("text/event-stream") &&
+                response.contains("id: 2") && !response.contains("id: 1")
+        }
+    }
+    false
+}
+
+priv fn hub_client_run(port: u16, token: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.Malformed } {
+    let stalled = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move stalled)
+    std.sys.Net.send(stalled, "GET /health HTTP/1.1\r\nHost: ")?
+    let headers = "Origin: http://127.0.0.1:$port\r\nAuthorization: Bearer $token\r\n"
+    let unauthorized = hub_client_get(port, "/v1/sessions", "")?
+    if !unauthorized.to_str()?.starts_with("HTTP/1.1 403") { return false }
+    if !hub_sse_resume(port, headers)? { return false }
+    let reply = hub_client_get(port, "/v1/sessions", headers)?
+    if !reply.to_str()?.contains("\"session\":\"lab\"") { return false }
+    for path in ["snapshot", "media"] {
+        let raw = hub_client_get(port, "/v1/s/lab/$path", headers)?
+        let bytes = raw.view_of()
+        let .Some(end) = find_header_end_from(bytes, 0) else { return false }
+        let head = std.text.from_utf8_slice(bytes[0..end])?
+        if !head.starts_with("HTTP/1.1 200") || !std.text.ascii_lower_str(head).contains("transfer-encoding: chunked") ||
+            std.text.ascii_lower_str(head).contains("content-length:") { return false }
+        let marker = if path == "media" { "FLVP" } else { "PNG" }
+        if std.bytes.find(bytes, end, bytes.len(), marker) >= bytes.len() { return false }
+    }
+    true
+}
+
+test "native reactor isolates a stalled header reader while authorized peers read PNG and chunked records" {
+    provide { std.sys.Host, std.os.Libc, CompanionClock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (server, handle) = http.BoundServer.bind(companion_server_config(CompanionServerConfig { port: 0 }))?
+        defer handle.release()
+        let port = handle.port()
+        let hub = test_hub(port, false) catch {
+            error => {
+                server.close()
+                fail error
+            },
+        }
+        let grant = hub.issue("viewer", .Viewer, .Ed25519, 90) catch {
+            error => {
+                server.close()
+                fail error
+            },
+        }
+        let shared = std.sync.Shared.new_mutex<Hub>(move hub)
+        defer std.sync.Shared.release_mutex(move shared)
+        let token: view str = grant.token.expose()
+        let auth = token.to_owned()
+        let client_handle = handle.share()
+        defer client_handle.release()
+        let ok = scope {
+            let client = fork {
+                let success = hub_client_run(port, auth) ?? false
+                client_handle.shutdown()
+                success
+            }
+            let ran: Option<()> = try run_bound(move server, handle, shared, .None)
+            let success = std.tasks.Task.join(move client)?
+            ran.is_some() && success
+        }
+        assert ok
+    }
+}

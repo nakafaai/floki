@@ -49,7 +49,7 @@ The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-rep
   - **Windows x64:** Supports D3D12/DXR 1.1 (feature level 12.0, `ID3D12Device5`, DXR Tier 1.1+, SM 6.6+), DirectCompute (SM 6.6), discrete Vulkan 1.4 compute/ray queries, NVIDIA NVENC dual-codec MOV export, and the D3D11/WASAPI Tide Tower desktop player.
   - **macOS (Apple silicon, macOS 15+):** Supports Pure Blood Metal 3 and VideoToolbox probes, queries, rendering, and encoding. Intel macOS is cross-compile only.
   - **Linux x86-64:** CPU verification, CLI audits, and offline shader planning/auditing; native Linux Vulkan/Wayland desktop windowing is tracked in Phase G3.
-- **External shader compiler required for hardware runs:** `pkg/cli` declares zero process-spawning capability. Compiling emitted Slang plans to DXIL, SPIR-V, or MSL requires external `slangc` (and `dxv`/`dxc` on Windows for DXIL) installed on the build host, followed by offline `floki shader-audit` / `floki direct-compute audit` / `floki study shaders`.
+- **External shader compiler required for hardware runs:** The CLI does not launch shader compilers. Its Process grant covers the upstream HTTP manifests. Compiling emitted Slang plans to DXIL, SPIR-V, or MSL requires external `slangc` (and `dxv`/`dxc` on Windows for DXIL) installed on the build host, followed by offline `floki shader-audit` / `floki direct-compute audit` / `floki study shaders`.
 
 ## 5. Serialized World JSON, Agent Session, and DCC Interchange Limits
 

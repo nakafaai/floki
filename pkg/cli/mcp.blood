@@ -3,17 +3,12 @@ namespace floki_cli
 priv const MCP_MODERN: str = "2026-07-28"
 priv const MCP_LEGACY: str = "2025-11-25"
 priv const MCP_SERVER: str = r#"{"name":"floki","version":"session-v1"}"#
-priv const MCP_TOOLS: str = r#"{"tools":{}}"#
 priv const MCP_VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 priv const MCP_CAPS_KEY: str = "io.modelcontextprotocol/clientCapabilities"
 priv const MCP_INFO_KEY: str = "io.modelcontextprotocol/clientInfo"
 
-@derive(Copy, Eq)
-priv enum LegacyPhase { New, Negotiated, Ready }
-
-@derive(Copy)
 priv struct McpConnection {
-    priv legacy: LegacyPhase = .New
+    priv protocol: Option<mcp.Session> = .None
     priv calls: u64 = 0
 }
 
@@ -68,89 +63,119 @@ priv fn mcp_client(info: std.json.Cursor) -> bool fails { std.json.Bad } {
     mcp_object(info, [])? && !info.field("name")?.as_str()?.is_empty() && !info.field("version")?.as_str()?.is_empty()
 }
 
-priv fn mcp_initialize(mut conn: McpConnection, id: str, params: std.json.Cursor) -> str fails { std.json.Bad } {
-    if conn.legacy != .New { return mcp_error(id, -32600, "Already initialized") }
-    if !mcp_object(params, ["protocolVersion", "clientInfo", "capabilities", "_meta"])? ||
-        params.field("protocolVersion")?.as_str()?.is_empty() || !mcp_client(params.field("clientInfo")?)? ||
-        !mcp_object(params.field("capabilities")?, [])? { return mcp_parameters(id) }
-    conn.legacy = .Negotiated
-    mcp_result(id, "\"protocolVersion\":\"$MCP_LEGACY\",\"capabilities\":$MCP_TOOLS,\"serverInfo\":$MCP_SERVER", false)
-}
-
-priv fn mcp_notify(mut conn: McpConnection, frame: McpFrame) {
-    // All operations finish before the next request is dispatched. A late
-    // notifications/cancelled has no pending RPC to cancel and must never
-    // cancel an unrelated session job that happens to use the same name.
-    if frame.method != "notifications/initialized" || conn.legacy != .Negotiated { return }
+// The native MCP session owns negotiation, the validated tool catalog,
+// pending calls, metadata and response generation. Floki additionally
+// requires the initialized notification and closed request objects.
+priv fn mcp_guard(protocol: mcp.Session, frame: McpFrame, session: AgentSession)
+    -> Option<str> fails { std.json.Bad } {
     let params = std.json.Cursor.new(frame.params)
-    if mcp_object(params, ["_meta"]) ?? false { conn.legacy = .Ready }
-}
-
-priv fn mcp_request(mut conn: McpConnection, mut session: AgentSession, state: str, frame: McpFrame)
-    -> str needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, floki_core.FlokiError } {
     let id = frame.id
-    let params = std.json.Cursor.new(frame.params)
-    if params.kind()? != .Object { return mcp_parameters(id) }
+    if params.kind()? != .Object { return .Some(mcp_parameters(id)) }
     let modern = false
     if params.get_field("_meta")? is .Some(meta) {
-        if !mcp_object(meta, [])? { return mcp_parameters(id) }
+        if !mcp_object(meta, [])? { return .Some(mcp_parameters(id)) }
         if meta.get_field(MCP_VERSION_KEY)? is .Some(tag) {
             let version = tag.as_str()?
-            if !mcp_object(meta.field(MCP_CAPS_KEY)?, [])? { return mcp_parameters(id) }
-            if version != MCP_MODERN { return mcp_version_error(id, version) }
-            if meta.get_field(MCP_INFO_KEY)? is .Some(client) && !mcp_client(client)? { return mcp_parameters(id) }
+            if !mcp_object(meta.field(MCP_CAPS_KEY)?, [])? { return .Some(mcp_parameters(id)) }
+            if version != MCP_MODERN { return .Some(mcp_version_error(id, version)) }
+            if meta.get_field(MCP_INFO_KEY)? is .Some(client) && !mcp_client(client)? { return .Some(mcp_parameters(id)) }
             modern = true
         } else if meta.get_field(MCP_CAPS_KEY)?.is_some() || meta.get_field(MCP_INFO_KEY)?.is_some() {
-            return mcp_parameters(id)
+            return .Some(mcp_parameters(id))
         }
     }
-    if !modern {
-        if frame.method == "initialize" { return mcp_initialize(mut conn, id, params)? }
-        if frame.method == "ping" {
-            if !mcp_object(params, ["_meta"])? { return mcp_parameters(id) }
-            return mcp_result(id, "", false)
-        }
-        if frame.method == "server/discover" { return mcp_parameters(id) }
-        if conn.legacy == .New { return mcp_error(id, -32602, "Initialize or supply per-request MCP metadata") }
-        if conn.legacy != .Ready { return mcp_error(id, -32600, "Expected notifications/initialized") }
+    if !modern && frame.method == "initialize" {
+        if !(protocol.phase() is .Uninitialized) { return .Some(mcp_error(id, -32600, "Already initialized")) }
+        if !mcp_object(params, ["protocolVersion", "clientInfo", "capabilities", "_meta"])? ||
+            params.field("protocolVersion")?.as_str()?.is_empty() || !mcp_client(params.field("clientInfo")?)? ||
+            !mcp_object(params.field("capabilities")?, [])? { return .Some(mcp_parameters(id)) }
+        return .None
     }
-    match frame.method {
-        "server/discover" => {
-            if !mcp_object(params, ["_meta"])? { return mcp_parameters(id) }
-            mcp_result(id, "\"supportedVersions\":${mcp_versions()},\"capabilities\":$MCP_TOOLS", true, true)
+    if !modern && frame.method != "ping" {
+        if frame.method == "server/discover" { return .Some(mcp_parameters(id)) }
+        if protocol.phase() is .Uninitialized {
+            return .Some(mcp_error(id, -32602, "Initialize or supply per-request MCP metadata"))
+        }
+        if !(protocol.phase() is .Ready) { return .Some(mcp_error(id, -32600, "Expected notifications/initialized")) }
+    }
+    if frame.method == "tools/call" {
+        if !mcp_object(params, ["_meta", "name", "arguments"])? { return .Some(mcp_parameters(id)) }
+        let name = params.field("name")?.as_str()?
+        let writing = if session_tool(name) is .Some(tool) { tool.writes } else { name == "scene.edit" }
+        if session.read_only && writing {
+            let reply = std.json.encode(session_reject(session, "forbidden", "Read-only session"))
+            let result = "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply)}}],\"structuredContent\":$reply,\"isError\":true"
+            return .Some(mcp_result(id, result, modern))
+        }
+    } else if frame.method == "server/discover" || frame.method == "tools/list" || frame.method == "ping" {
+        if !mcp_object(params, ["_meta"])? { return .Some(mcp_parameters(id)) }
+    } else {
+        return .Some(mcp_error(id, -32601, "Method not found"))
+    }
+    .None
+}
+
+priv fn agent_tool_result(method: str, reply: SessionReply) -> mcp.Tool.Result fails { mcp.Error } {
+    let result = if preview_description(method).is_empty() || !reply.ok || method == "scene.edit" {
+        mcp.Tool.Result.structured(reply)?
+    } else {
+        let data = mcp.JsonObject.parse(reply.data)?
+        mcp.Tool.Result { content: [.Text(method.clone())], structured: .Some(move data) }
+    }
+    if !reply.ok { result.status = .Error }
+    result
+}
+
+priv fn local_agent_call(mut s: AgentSession, state: str, mut calls: u64, method: str, input: str)
+    -> SessionReply needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, floki_core.FlokiError } {
+    if calls >= 4096 { return session_reject(s, "quota", "Tool call budget exhausted for this connection") }
+    calls += 1
+    agent_execute(mut s, state, method, input)?
+}
+
+priv fn mcp_outbound(mut protocol: mcp.Session, frame: McpFrame) -> str {
+    let messages = protocol.take_outbound()
+    if frame.id.is_empty() { return "" }
+    if messages.len() != 1 { return mcp_error(frame.id, -32603, "Unexpected MCP response count") }
+    let parsed = try jsonrpc.parse_message_bytes(messages[0].bytes.view_of())
+    let .Ok(.Response(response)) = parsed else { return mcp_error(frame.id, -32603, "Invalid MCP response") }
+    match response.outcome {
+        .Error { error } => mcp_error(frame.id, error.code.to_i64(), error.message),
+        .Result { raw } => {
+            // Keep the original integer lexeme and the v1 explicit false
+            // flag even when MCP omits its default on a successful call.
+            let body = if frame.method == "tools/call" && (std.json.Cursor.new(raw).get_field("isError") ?? .None).is_none() {
+                "{\"isError\":false,${raw[1..raw.len()]}"
+            } else { raw.clone() }
+            "{\"jsonrpc\":\"2.0\",\"id\":${frame.id},\"result\":$body}"
         },
-        "tools/list" => {
-            if !mcp_object(params, ["_meta"])? { return mcp_parameters(id) }
-            let definitions = Vec.new<SessionDefinition>()
-            for tool in session_tools() {
-                if !session.read_only || !tool.writes { definitions.push(session_definition(tool)) }
-            }
-            mcp_result(id, "\"tools\":${std.json.encode(definitions)}", modern, true)
-        },
-        "tools/call" => mcp_call(mut conn, mut session, state, id, params, modern)?,
-        _ => mcp_error(id, -32601, "Method not found"),
     }
 }
 
-priv fn mcp_call(mut conn: McpConnection, mut session: AgentSession, state: str, id: str, params: std.json.Cursor, modern: bool)
+priv fn mcp_dispatch(mut protocol: mcp.Session, mut calls: u64, mut s: AgentSession, state: str, frame: McpFrame, text: str)
     -> str needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, floki_core.FlokiError } {
-    if !mcp_object(params, ["_meta", "name", "arguments"])? { return mcp_parameters(id) }
-    let name = params.field("name")?.as_str()?
-    if session_tool(name).is_none() { return mcp_error(id, -32602, "Unknown tool") }
-    let arguments = "{}"
-    if params.get_field("arguments")? is .Some(args) {
-        if args.kind()? != .Object { return mcp_parameters(id) }
-        arguments = std.text.from_utf8_slice(args.raw()?)?
+    if frame.id.is_empty() {
+        if frame.method == "notifications/initialized" && mcp_object(std.json.Cursor.new(frame.params), ["_meta"])? {
+            let _ = protocol.feed(text)
+            let _ = protocol.take_outbound()
+        }
+        return ""
     }
-    let reply = if conn.calls >= 4096 {
-        session_reject(session, "quota", "Tool call budget exhausted for this connection")
+    if mcp_guard(protocol, frame, s)? is .Some(error) { return error }
+    // pkg/jsonrpc owns i64 and string IDs. Larger legacy decimal IDs
+    // are opaque strings inside this synchronous, one-call session.
+    let parsed: Option<i64> = try std.num.parse_i64(frame.id)
+    let input = if frame.id.starts_with("\"") || parsed.is_some() {
+        text.clone()
     } else {
-        conn.calls += 1
-        session_execute(mut session, state, name, arguments)?
+        "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(frame.id)},\"method\":${std.json.encode(frame.method)},\"params\":${frame.params}}"
     }
-    let body = std.json.encode(reply)
-    let content = "[{\"type\":\"text\",\"text\":${std.json.encode(body)}}]"
-    mcp_result(id, "\"content\":$content,\"structuredContent\":$body,\"isError\":${!reply.ok}", modern)
+    if protocol.feed(input) is .Some(.CallTool(call)) {
+        let reply = local_agent_call(mut s, state, mut calls, call.name, call.arguments_raw)?
+        let result = agent_tool_result(call.name, reply) catch { _ => fail .Invalid { field: "mcp.result" } }
+        if protocol.reply_tool(call.id, move result) != .Queued { fail .Invalid { field: "mcp.reply" } }
+    }
+    mcp_outbound(mut protocol, frame)
 }
 
 priv fn mcp_id(raw: str) -> bool {
@@ -170,13 +195,20 @@ priv fn mcp_message(mut conn: McpConnection, mut session: AgentSession, state: s
     if !outer.at_end() { return mcp_error("null", -32700, "Parse error") }
     let frame = std.json.decode<McpFrame>(text) catch { std.json.Bad { .. } => return mcp_error("null", -32600, "Invalid request") }
     if frame.jsonrpc != "2.0" { return mcp_error("null", -32600, "Invalid JSON-RPC version") }
-    if frame.id.is_empty() {
-        mcp_notify(mut conn, frame)
-        return ""
+    if !frame.id.is_empty() && !mcp_id(frame.id) { return mcp_error("null", -32600, "Expected string or integer id") }
+    if !preview_description(frame.method).is_empty() {
+        if frame.id.is_empty() { return "" }
+        let .Ok(.Request(request)) = try jsonrpc.parse_message(text) else { return mcp_parameters(frame.id) }
+        let reply = local_agent_call(mut session, state, mut conn.calls, request.method, request.params ?? "{}")?
+        return preview_rpc(request, reply) catch { jsonrpc.Error { .. } => return mcp_error(frame.id, -32603, "Invalid agent reply") }
     }
-    if !mcp_id(frame.id) { return mcp_error("null", -32600, "Expected string or integer id") }
-    mcp_request(mut conn, mut session, state, frame) catch {
-        std.json.Bad { .. } => mcp_parameters(frame.id),
+    let protocol = if conn.protocol.take() is .Some(native) { native } else {
+        preview_mcp(session.read_only) catch { _ => fail .Invalid { field: "mcp.catalog" } }
+    }
+    let output = mcp_dispatch(mut protocol, mut conn.calls, mut session, state, frame, text) catch {
+        std.json.Bad { .. } => if frame.id.is_empty() { "" } else { mcp_parameters(frame.id) },
         _ => ?,
     }
+    conn.protocol = .Some(move protocol)
+    output
 }

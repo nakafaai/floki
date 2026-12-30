@@ -1,0 +1,109 @@
+namespace floki_companion
+
+/// The upgrade ticket is carried as a second offered subprotocol. Only
+/// floki.v1 is selected or returned. Credentials never enter the target.
+priv struct ControlPeer {
+    priv grant: str = ""
+    priv epoch: Option<u64> = .None
+    priv fragmented: bool = false
+    priv message: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv frames: ratelimit.AtomicLimiter = ratelimit.AtomicLimiter.new(ratelimit.Config.per_second(240, 64))
+}
+
+priv fn upgrade_header(raw: [u8], head: http.RequestHead, name: str) -> str fails { AccessError } {
+    let span = http.header(raw, head, name) catch { _ => fail .Scope }
+    let start = span.off.to_u64()
+    let end = start + span.len.to_u64()
+    if end > raw.len() { fail .Scope }
+    std.text.from_utf8_slice(raw[start..end]) catch { _ => fail .Scope }
+}
+
+priv fn upgrade_control(mut hub: Hub, authority: str, raw: [u8], mut reply: std.bytes.Bytes)
+    -> str needs { CompanionClock, std.sys.Clock } fails { AccessError } {
+    let head = http.parse_head(raw, raw.len()) catch { _ => fail .Scope }
+    if head.method != .Get || head.minor != 1 || !head.upgrade || head.content_length != 0 || head.chunked ||
+        head.expect_continue || head.header_count > 64 || http.target(raw, head) != "/v1/s/${hub.scope.session}/control" {
+        fail .Scope
+    }
+    let start = head.headers.off.to_u64()
+    let end = start + head.headers.len.to_u64()
+    if end > raw.len() { fail .Scope }
+    let client = ingress(raw[start..end])?
+    if client.proof.hosts.len() != 1 || client.proof.origins.len() != 1 ||
+        client.fetch_site == "cross-site" || (client.cookie && !hub.secure) { fail .Origin }
+    if std.text.ascii_lower_str(upgrade_header(raw, head, "Upgrade")?) != "websocket" ||
+        upgrade_header(raw, head, "Sec-WebSocket-Version")? != "13" { fail .Scope }
+    let key = upgrade_header(raw, head, "Sec-WebSocket-Key")?
+    if http.websocket_accept_key(key).is_empty() { fail .Scope }
+    let protocols = upgrade_header(raw, head, "Sec-WebSocket-Protocol")?.split(",")
+    if protocols.len() != 2 || protocols[0].trim() != "floki.v1" { fail .Scope }
+    let grant = consume_ticket(mut hub, protocols[1].trim(), client.proof.hosts[0], client.proof.origins[0], authority)?
+    if !client.grant.is_empty() && client.grant != grant { fail .WrongChannel }
+    // Decline all offered extensions. The frame reader requires RSV bits zero.
+    let fields = "Sec-WebSocket-Protocol: floki.v1\r\nCache-Control: no-store\r\n"
+    if !http.write_websocket_upgrade(mut reply, key, fields, http.date_header(std.sys.Clock.wall())) { fail .Scope }
+    grant
+}
+
+priv fn peer_command(mut hub: Hub, mut peer: ControlPeer, body: str) -> str
+    needs { CompanionClock, std.sys.Fs, std.sys.Random } fails { AccessError } {
+    let command = std.json.decode<ControlMessage>(body) catch { _ => fail .Scope }
+    match command {
+        .Lease => {
+            if peer.epoch.is_some() { fail .Lease }
+            let .Some(token) = hub.ledger.tokens.get_view(peer.grant) else { fail .InvalidGrant }
+            if !token.budgets.upgrades.allow(CompanionClock.now_ns()) { fail .Limit }
+        },
+        .Present | .Release | .Input => {
+            if peer.epoch.is_none() || peer.epoch != control_epoch(command) { fail .Lease }
+        },
+        .Pin | .Seek | .Ticket => fail .Forbidden,
+    }
+    let reply = control_apply(mut hub, peer.grant, command)?
+    if command is .Lease { peer.epoch = .Some(hub.lease.epoch) }
+    if command is .Release { peer.epoch = .None }
+    reply
+}
+
+priv fn drop_controller(mut hub: Hub, grant: str, epoch: Option<u64>) {
+    if hub.lease.ticket is .Some(holder) && holder.grant_id == grant && epoch == .Some(holder.epoch) {
+        hub.lease.stop(.Disconnect)
+    }
+}
+
+priv fn socket_close_code(mut output: std.bytes.Bytes, code: u16) -> bool {
+    http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_CLOSE, [(code >> 8).to_u8(), (code & 255).to_u8()], .None)
+    false
+}
+
+priv fn peer_frame(mut hub: Hub, mut peer: ControlPeer, frame: http.WsFrame, mut output: std.bytes.Bytes)
+    -> bool needs { CompanionClock, std.sys.Fs, std.sys.Random } {
+    if !frame.masked { return socket_close_code(mut output, 1002) }
+    if !peer.frames.allow(CompanionClock.now_ns()) || !hub_live(mut hub, peer.grant, .RequestControl) {
+        return socket_close_code(mut output, 1008)
+    }
+    match frame.opcode {
+        http.WS_OPCODE_CLOSE => {
+            http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+            return false
+        },
+        http.WS_OPCODE_PING => {
+            http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+            return true
+        },
+        http.WS_OPCODE_PONG => return true,
+        http.WS_OPCODE_TEXT => if peer.fragmented { return socket_close_code(mut output, 1002) },
+        http.WS_OPCODE_CONTINUATION => if !peer.fragmented { return socket_close_code(mut output, 1002) },
+        _ => return socket_close_code(mut output, 1003),
+    }
+    if frame.payload.len() > MAX_CONTROL_BYTES - peer.message.len() { return socket_close_code(mut output, 1009) }
+    peer.message.push_bytes(frame.payload.view_of())
+    peer.fragmented = !frame.fin
+    if !frame.fin { return true }
+    let body = peer.message.to_str() catch { std.Malformed { .. } => return socket_close_code(mut output, 1007) }
+    let result = try peer_command(mut hub, mut peer, body)
+    peer.message.clear()
+    let .Ok(reply) = result else { return socket_close_code(mut output, 1008) }
+    http.ws_encode_frame_into(mut output, true, http.WS_OPCODE_TEXT, reply, .None)
+    true
+}

@@ -126,6 +126,8 @@ Floki exposes scenes to coding agents through one-shot commands (`floki session`
 ./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
 ```
 
+[Companion](pkg/companion/README.md) serves HTTP/1.1, persistent SSE, PNG and framed media with optional native TLS 1.3, WSS and HTTP/2 listeners. The [agent protocol](docs/agent-session.md#viewport-methods) distinguishes accepted revisions, applied scenes and displayed evidence. Blood 0.0.26 cryptography is pre-alpha and unaudited. Keep this profile on private loopback. See [ADR 0003](docs/adr/0003-live-companion-viewport.md) for the separate GPU and Chrome gates.
+
 Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See the official [Floki agent skill](skills/floki/SKILL.md) and [agent sessions](docs/agent-session.md) for the full tool catalog and Blood planner API.
 
 Starter prompt from a clean checkout:
@@ -201,7 +203,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 36 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web`, `xr` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace. All 30 library packages have zero host caps.
+The [workspace](workspace.blood) orders 36 Blood packages with 144 direct grants and [19 pinned Blood 0.0.26 dependencies](package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -238,7 +240,7 @@ flowchart TD
     pkg_verify["verify: framing, motion, provenance, ABBA"]
   end
 
-  subgraph hosts["Host entry packages (Fs, Stdio, Env; Net for companion and cli)"]
+  subgraph hosts["Host entry packages (network access only for companion and cli)"]
     pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
     pkg_companion["companion: loopback 127.0.0.1 HTTP/RPC/SSE inspector and preview host"]
     pkg_steam["steam: Pure Blood @indirect Steamworks Flat C API and SteamPipe .vdf"]
@@ -289,6 +291,7 @@ flowchart TD
   pkg_interop --> pkg_verify
   pkg_verify --> pkg_desktop
   pkg_verify --> pkg_companion
+  pkg_interop --> pkg_companion
   pkg_verify --> pkg_steam
   pkg_verify --> pkg_mobile_web
   pkg_verify --> pkg_xr

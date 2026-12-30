@@ -50,13 +50,14 @@ pub fn FileWatcher.tracked_count(w: FileWatcher) -> u64 { w.paths.len() }
 pub fn FileWatcher.poll(mut w: FileWatcher)
     -> Vec<FileChange> needs { std.sys.Fs } fails { std.sys.IoError } {
     let changes = Vec.new<FileChange>()
-    let next_gen = w.generation + 1
+    let staged = w.stamps.clone()
+    let next_gen = w.generation.saturating_add(1)
     for path in w.paths {
         let exists = std.sys.Fs.exists(path)?
         let prior = w.stamps.lookup(path)
         if !exists {
             if prior is .Some(prev) {
-                let _ = w.stamps.remove(path)
+                let _ = staged.remove(path)
                 changes.push(FileChange {
                     path: path.clone(),
                     kind: .Removed,
@@ -72,7 +73,7 @@ pub fn FileWatcher.poll(mut w: FileWatcher)
         let size = raw.len()
         match prior {
             .None => {
-                w.stamps.insert(path.clone(), FileStamp { path: path.clone(), bytes: size, blake3_hex: hash.clone(), generation: next_gen })
+                staged.insert(path.clone(), FileStamp { path: path.clone(), bytes: size, blake3_hex: hash.clone(), generation: next_gen })
                 changes.push(FileChange {
                     path: path.clone(),
                     kind: .Added,
@@ -83,7 +84,7 @@ pub fn FileWatcher.poll(mut w: FileWatcher)
             },
             .Some(prev) => {
                 if prev.blake3_hex != hash || prev.bytes != size {
-                    w.stamps.insert(path.clone(), FileStamp { path: path.clone(), bytes: size, blake3_hex: hash.clone(), generation: next_gen })
+                    staged.insert(path.clone(), FileStamp { path: path.clone(), bytes: size, blake3_hex: hash.clone(), generation: next_gen })
                     changes.push(FileChange {
                         path: path.clone(),
                         kind: .Modified,
@@ -95,7 +96,10 @@ pub fn FileWatcher.poll(mut w: FileWatcher)
             },
         }
     }
-    if !changes.is_empty() { w.generation = next_gen }
+    if !changes.is_empty() {
+        w.stamps = move staged
+        w.generation = next_gen
+    }
     changes
 }
 
@@ -232,7 +236,7 @@ pub fn HotReloadController.plan_swap(ctrl: HotReloadController, candidate: Reloa
             expected_symbols: required,
         }
     }
-    if candidate.abi_version != HOT_RELOAD_ABI_VERSION {
+    if candidate.abi_version != HOT_RELOAD_ABI_VERSION || candidate.blood_toolchain != "0.0.26" {
         return ReloadSwapPlan {
             decision: .RejectAbiMismatch,
             previous_generation: prev_gen,
@@ -327,4 +331,86 @@ pub fn HotReloadController.rollback(mut ctrl: HotReloadController) -> ReloadSwap
         reason: ctrl.last_reason.clone(),
         expected_symbols: required_reload_symbols(),
     }
+}
+
+/// A notification invalidates input assumptions only. Poll all tracked
+/// files after an overflow, a failed read or a missed kernel notification.
+/// The scanner commits its new generation only after every read succeeds.
+pub linear struct InputWatch {
+    priv kernel: Option<watch.Watch>
+    priv files: FileWatcher
+    priv retry: bool
+    priv rescan: schedule.Driver
+    priv next_scan_ns: u64
+}
+
+pub fn InputWatch.open(root: str, paths: [str]) -> InputWatch
+    needs { std.sys.Fs, std.sys.Clock } fails { floki_core.FlokiError, std.sys.IoError } {
+    let files = FileWatcher.new(paths)?
+    let kernel = watch.Watch.open(watch.Config.new()) catch {
+        _ => return InputWatch.fallback(move files)?,
+    }
+    if kernel.attach(root).is_none() {
+        watch.Watch.close(move kernel)
+        return InputWatch.fallback(move files)?
+    }
+    errdefer watch.Watch.close(move kernel)
+    let _ = files.poll()?
+    let now = std.sys.Clock.now()
+    InputWatch {
+        kernel: .Some(move kernel), files: move files, retry: false,
+        rescan: schedule.spaced(5_000_000_000).start_at(now), next_scan_ns: now.saturating_add(5_000_000_000),
+    }
+}
+
+pub fn InputWatch.fallback(move files: FileWatcher) -> InputWatch
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = files.poll()?
+    InputWatch {
+        kernel: .None, files: move files, retry: false,
+        rescan: schedule.spaced(250_000_000).start_at(std.sys.Clock.now()), next_scan_ns: 0,
+    }
+}
+
+pub fn InputWatch.native(w: InputWatch) -> bool { w.kernel.is_some() }
+
+priv fn matches_baseline(w: InputWatch, path: str, expected: str) -> bool {
+    let .Some(stamp) = w.files.stamps.lookup(path) else { return false }
+    expected.is_empty() || stamp.blake3_hex == expected
+}
+
+pub fn InputWatch.close(move w: InputWatch) needs { std.sys.Fs } {
+    let InputWatch { kernel, files: _, retry: _, rescan: _, next_scan_ns: _ } = move w
+    if move kernel is .Some(k) { watch.Watch.close(move k) }
+}
+
+pub fn InputWatch.poll(mut w: InputWatch, wait_ms: u64 = 0)
+    -> Vec<FileChange> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let dirty = w.retry || now >= w.next_scan_ns
+    let current = std.mem.replace(mut w.kernel, .None)
+    if move current is .Some(k) {
+        let events = Vec.new<watch.Event>()
+        let overflow = Vec.new<watch.Overflow>()
+        let result = try k.next_batch(mut events, wait_ms)
+        if k.take_overflow(mut overflow) > 0 {
+            let _ = k.rescan()
+            dirty = true
+        }
+        if result.is_err() || k.count() == 0 {
+            watch.Watch.close(move k)
+            w.rescan = schedule.spaced(250_000_000).start_at(now)
+            dirty = true
+        } else {
+            let parked = std.mem.replace(mut w.kernel, .Some(move k))
+            if move parked is .Some(old) { watch.Watch.close(move old) }
+            dirty = dirty || !events.is_empty()
+        }
+    }
+    if !dirty { return [] }
+    w.retry = true
+    let changes = w.files.poll()?
+    w.retry = false
+    if w.rescan.step(now, 0, .None) is .Continue { next_at_ns, .. } { w.next_scan_ns = next_at_ns }
+    changes
 }

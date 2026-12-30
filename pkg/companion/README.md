@@ -1,70 +1,68 @@
 # Floki Live Companion
 
-`floki_companion` implements the Phase G1 Agent-First Live Companion host from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) in 100% Pure Blood 0.0.26 with strictly minimal host capabilities (`[.Fs, .Stdio, .Env, .Net]` and zero `.Process` capability).
+Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-live-companion-viewport.md) Companion on IPv4 loopback. A [hub](hub.blood) owns one session incarnation, a bounded event history, a control lease and a retained exposure. A native producer publishes the image. An unconnected daemon can inspect a world but has no picture to serve.
 
-The [scene projection](companion.blood) uses [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to enumerate the surfaces and props for each set. The identifiers in the scene tree still derive from the session, set and object IDs.
+**Private experimental use only.** Blood 0.0.26 marks its TLS, JWT and cryptography pre-alpha and unaudited. This includes the WebSocket handshake. Keep credentials, keys and session files in a private local directory. Do not expose a server on another network or install a test root as system trust.
 
-## Live viewport contracts
-
-[ADR 0003](../../docs/adr/0003-live-companion-viewport.md) separates the disconnected C1 components from C2 transport integration and later device gates.
-
-The [control lease](control_lease.blood) admits a single controller per session incarnation. The host supplies the project action list and the last presented key. C2 instantiates `ControlLease<K>` with the [interop frame key](../interop/viewport.blood) after the direct package grant. Only an authenticated presentation acknowledgement advances the observed key. The server orders press and release edges by ticket epoch and sequence, reserves queue space and supplies the rate decision at the sampled monotonic time.
-
-Poll deadlines even during silence. The ticket expires at the deadline, with a five-minute ceiling per grant. Stop on focus loss, hidden tab, lost pointer lock, reload, disconnect or revocation. Queue saturation, sequence gaps and rate refusal also force neutral input. Drain `take_reset` through the priority path, release all listed buttons and centre axes before acquiring another ticket. The local owner can take over immediately and must explicitly enable remote control again.
-
-### Access policy
-
-The [authorization ledger](access_policy.blood) checks role, verified grant, host, session and active lease on each operation. Only trusted local ingress can use agent and operator grants. A read-only host blocks stepping, input, pins and other mutations. Recheck a silent controller with `refresh_control` on heartbeats and policy changes. A revoked or expired controller loses held input.
-
-The trusted host supplies four independent random SipKeys for the bounded session, token, spent-exchange and revocation tables. Only tests use fixed keys. A verified exchange carries a short monotonic deadline of at most 15 minutes. Keep spent IDs and revocations until expiry. The ledger takes ownership of the supplied CSRF bytes, stores a digest and wipes the key. Pin the exact configured HTTPS authority. Mutations and upgrades require matching Origin and CSRF proof. A read without Origin needs an explicit same-origin Fetch Metadata signal.
-
-These are disconnected contracts. The current loopback routes below do not enforce this policy. C2 must supply verified claims and time from native Blood JWT, crypto and TLS, apply the policy to every route and bind action admission to the official rate limiter.
-
-### Disconnected review panel
-
-[`ViewportPanel.render`](viewport_panel.blood) returns a document and its required Content-Security-Policy header. Use `.Hashes` for constant inline resources or supply a fresh per-response 128-bit nonce. The component has no route, external resources or network connection. Its exclusive 4K state disables controls before media setup.
-
-The browser bindings consume trusted `floki:picture`, `floki:hit` and `floki:reset` events. They emit `floki:request` intents for seek, lossless still, paint, pick and pin. The future adapter must bind them to authenticated frame receipts, matching camera and time, and verified target IDs. A canvas paint does not certify physical presentation. WebCodecs accepts complete H.264 Annex B units, with PNG for stills, A/B and 1:1 inspection. C2 moves the document onto sealed `html.strict` contexts and tests it in Chrome.
-
-Run `blood --frozen test pkg/companion/control_lease_tests.blood pkg/companion/access_policy_tests.blood pkg/companion/viewport_panel_tests.blood --engine native` to check the contracts, generated markup and CSP on the CPU.
-
-## Loopback Server and Routes
-
-`server.blood` implements a restricted definite-length HTTP/1.1 loopback RPC transport bound strictly to `127.0.0.1` via Blood `std.sys.Net`. It accepts only bodyless or explicit `Content-Length` requests (closing every connection with `Connection: close`) and fails closed on any non-loopback bind address (`0.0.0.0`, `::`, LAN IPs), missing/duplicate/non-loopback HTTP/1.1 `Host` headers (`127.0.0.1[:port]`, `localhost[:port]`, or `[::1][:port]`), whitespace before `:` in header names, conflicting/duplicate `Content-Length` (`400` + close), malformed `Transfer-Encoding`, duplicate `chunked` coding, or any `Transfer-Encoding` whose final coding is not `chunked` (`400` + close per RFC 9112 section 6.3), valid `chunked`-terminated `Transfer-Encoding` declined by this definite-length transport without a section 7.1 chunk decoder (`501` + close), missing `Content-Length` on `POST /rpc` (`411`), non-JSON `Content-Type` on `POST /rpc` (`415`), cross-origin browser `Origin` headers on `POST /rpc` (`403`), or mismatched `CompanionServerConfig.read_only != CompanionState.read_only` at startup.
-
-`HttpFrameReader` shares one strict incremental RFC 9112 parser across single-buffer and live socket paths, enforces independent header (`16,384` bytes before `\r\n\r\n`) and body (`1,048,576` bytes) ceilings with `O(N)` delimiter scanning, applies bounded read/write deadlines via `std.sys.Poll` and monotonic `CompanionClock`, and isolates per-connection I/O failures so one disconnected or slow client never terminates `serve_listener`.
-
-| Route | Method | Content-Type | Behavior |
-| --- | --- | --- | --- |
-| `/` | `GET` | `text/html; charset=utf-8` | Self-contained dark-mode responsive (`440px` friendly) Live Inspector Dashboard (`dashboard.blood`) with inline CSS and vanilla JavaScript, zero external CDN links, and zero JS build step. |
-| `/rpc` | `POST` | `application/json; charset=utf-8` | Bevy-BRP-inspired JSON-RPC 2.0 companion protocol (`rpc.blood`). |
-| `/events` | `GET` | `text/event-stream; charset=utf-8` | Server-Sent Events stream emitting `revision`, `stepping`, `telemetry`, and `pin` updates. |
-| `/health` | `GET` | `application/json; charset=utf-8` | Deterministic companion readiness and state summary JSON. |
-
-### Upstream Blood 0.0.26 `pkg/http` Capability Note
-
-The [Blood 0.0.26 HTTP manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/package.blood) declares `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`. Both `server_tests.blood` and `reactor_tests.blood` reference Process. Floki currently permits only Fs, Stdio, Env and Net in this host. C2 requires a reviewed capability and lock change, including the HTTP TLS provider and watcher dependencies. Moving Process alone would still leave Clock, Random and Scheduler to handle. Upstream marks its TLS and cryptography pre-alpha and unaudited. Keep the product private and experimental.
-
-## Live JSON-RPC 2.0 Methods
-
-- **Stepping:** `stepping.status`, `stepping.enable`, `stepping.disable`, `stepping.step_frame`, `stepping.continue_frame`
-- **Scene and ECS Inspection:** `scene.summary`, `scene.entities`, `scene.query`
-- **Frame Budget Telemetry:** `telemetry.frame_budget` (per-pass GPU/CPU ms timings, FPS, GPU backend label, and `floki_gpu.Budget` VRAM headroom)
-- **1-Click Spatial Pin Feedback:** `feedback.pin`, `feedback.list` (captures `camera_pose`, canonical 32-hex `StableId`, 240 Hz `tick`, `severity`, and `note`, persisting atomically to `<state>.pins.json` with SHA-256 integrity verification; rejected in `--read-only` mode)
-- **Hot-Reload and Preview Status:** `reload.status`, `preview.status`, `companion.methods`
-
-## Hot-Reload and Preview Contracts
-
-- `hot_reload.blood` provides a content-addressed BLAKE3 `FileWatcher` and a fail-closed `HotReloadController` governing Blood `--export-rt` / `--emit dylib` module swaps (`ReloadManifest`, `ReloadSwapPlan`, symbol version validation, and deterministic rollback on ABI or state-schema mismatch).
-- `preview.blood` bridges `PreviewMode` (`NativeAndWeb`, `WebOnly`, `HeadlessTest`) onto `floki_gpu.DesktopMode` and `floki_render.Renderer` so automated tests execute deterministically without opening OS GUI windows.
-
-## Phase G6 Live Preview Proof
-
-[`g6_live_preview_proof_tests.blood`](g6_live_preview_proof_tests.blood) verifies the complete loopback `127.0.0.1:0` HTTP/1.1 + SSE + JSON-RPC 2.0 companion workflow (`GET /` 440px dark-mode zero-CDN dashboard, `GET /health`, `POST /rpc` stepping, scene summary, telemetry frame budget, spatial pin persistence and listing, `GET /events` SSE stream, RFC 9112 section 6.3 `400` vs `501` with `Connection: close`, and BLAKE3 `FileWatcher` plus fail-closed hot-reload ABI mismatch rollback).
-
-## Running Tests
+## Start a session
 
 ```sh
-blood --frozen --read-only-store test pkg/companion --engine native
-blood --frozen --read-only-store test --release --engine native pkg/companion/g6_live_preview_proof_tests.blood
+./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only
 ```
+
+The readiness line reports the actual port. Every listener binds to `127.0.0.1`. Port zero requests a free port. The local inspector keeps the legacy routes usable without a grant on the default uncredentialed loopback profile. Grant-protected sessions require authentication for project data on every route.
+
+To enable TLS, provide a matching PEM chain and key. Use a leaf with a subject alternative name for `127.0.0.1` and provision the corresponding trust anchor in the test client. The daemon creates the specified grant file exclusively. A pre-existing file prevents startup.
+
+```sh
+./floki daemon --preview examples/room.json --name lab --state lab.session --port 4781 --web-only \
+  --tls-chain chain.pem --tls-key key.pem --grant-file new-grant.json \
+  --grant-role reviewer --grant-profile ed25519 --control-port 4782 --media-port 4783
+```
+
+The grant file holds `origin`, `bearer` and `csrf`. Keep all three out of URLs, logs and source control. The TLS inspector accepts it at the exact origin. A native client sends `Authorization: Bearer <token>` and the matching `Origin`. A browser may exchange it at `POST /v1/session` with `X-Floki-CSRF` for a Secure, HttpOnly, SameSite=Strict cookie. Mutations need that same CSRF proof and exactly one expected origin. A browser read without Origin must carry same-origin Fetch Metadata. The hub ignores forwarded identity.
+
+The role defaults to `viewer`. A viewer can read status and pixels. A `reviewer` can also inspect, seek and pin. A `playtester` can request control and submit project-approved game actions. Browser roles never get local editing, arbitrary execution, export or publication. A read-only session refuses all mutations, including stepping, seeking, input and pin writes. Use the [stdio agent](../../docs/agent-session.md#viewport-methods) for journal edits.
+
+The [issuer](grants.blood) signs grants using the operator-selected `ed25519` or `hs256` profile and verifies the algorithm, issuer, audience, type, scope and lifetime before admission. Fresh signing keys are wiped. The [ledger](access_policy.blood) retains a digest of the signed bearer, a separate CSRF digest and the spent exchange ID. Grants expire within 15 minutes. A fresh launch creates a new incarnation. Revoke a grant through the trusted hub API. Four independently keyed tables and per-grant GCRA limits bound admission, control, pins and media.
+
+## Transport
+
+The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It rejects duplicate or conflicting headers, unrecognized authorities and unsupported request framing. Headers are limited to 16 KiB, JSON requests to 1 MiB and controls to 8 KiB. Use explicit Content-Length with JSON POSTs. A paused reader retains only its own cursor. The [G6 server](server.blood) keeps its finite compatibility harness for tests and existing embedders.
+
+| Method and target | Response or operation |
+| --- | --- |
+| `GET /` | [Strict HTML dashboard](dashboard.blood) with hashed scripts and styles, no external assets or unsafe dynamic markup. |
+| `GET /health` | Readiness, session and revision. |
+| `POST /rpc` | Existing [JSON-RPC 2.0](rpc.blood) inspection, stepping, telemetry and feedback methods. |
+| `GET /events` | Persistent metadata-only SSE with replay. |
+| `GET /v1/sessions` | Authorized scope, revision, cursor, read-only state and optional stream origins. |
+| `GET /v1/s/{id}/snapshot` | Binary PNG, receipt and image digest. Returns 204 before publication. |
+| `GET /v1/s/{id}/media` | [Wire v1](../interop/README.md#media-records-v1) Config, Still and End records. HTTP/1.1 uses chunked transfer. |
+| `GET /v1/s/{id}/events` | SSE with a decimal `Last-Event-ID` or initial `?cursor=`. A gap emits `reset`. Describe the session again. |
+| `POST /v1/s/{id}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin` and `ticket` operations. |
+
+The optional [stream listeners](stream_ports.blood) each have two workers and separate deadlines. Blood 0.0.26's TLS HTTP/1.1 reactor returns 501 on Upgrade. Use the advertised control origin for WebSocket and the media origin for HTTP/2. Neither optional service binds unless requested.
+
+- [WebSocket](websocket.blood) uses the same control path on `--control-port`. First request `{"op":"ticket"}` by authenticated POST. Offer `floki.v1` and the single-use 15-second ticket as the two subprotocols. Only `floki.v1` is echoed. The server verifies the stream authority and original page origin, declines all extensions, requires client masking and handles continuation, ping, pong and close.
+- [HTTP/2](h2_media.blood) requires TLS and negotiated `h2` on `--media-port`. The two bodyless GET routes serve snapshots and media. Each connection supports eight streams. Only send up to available flow credit. A receiver must release the credit after consuming the bytes.
+- [Controls](control_lease.blood) bind to the exact observed key and lease epoch. The first input sequence is 1. Gaps, queue and rate denial, loss of focus, revocation, timeout, reload and disconnect release controls. Drain `take_reset` before accepting new actions. A game host supplies its allowed actions. The inspector alone has no game action list.
+
+## Producer and recovery
+
+For a validated world, [build the scene projection](companion.blood) and supply the matching session, revision and project digest. Use [MediaFrame.from_rgba](media.blood) for lossless RGBA input. The interop encoder writes PNG and Blood image checks the decoded dimensions and every byte. Publish with `Hub.publish`. Call `Hub.displayed` only after a trusted presentation. Reject late completions and increment the epoch across a seek. The [review panel](viewport_panel.blood) exposes intent events and a strict CSP. Chrome and live framebuffer parity are separate device work.
+
+With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomically and reads it back before publishing a pin. Existing G6 pins keep their original representation. A viewport pin requires an acknowledged frame and records its displayed exposure, full-image crop, digest, camera, author and source tick. The bounded [viewport index](viewport_index.blood) stores validated reference metadata in `<state>.viewport.json`. It keeps up to 128 evidence and replay records. Neither a reference nor a successful request establishes visual approval.
+
+[InputWatch](hot_reload.blood) watches the source directory through the native Blood watch backend. Overflow, invalidated handles and read failures force a rescan. The fallback uses a scheduled content check. The first watch scan must match the bytes loaded by the CLI. A detected change stops control, blocks writes and emits `invalidated` once. The existing producer remains intact until a replacement is validated. The watcher does not load arbitrary code.
+
+## Verification
+
+Run the following checks after fetching the [locked packages](../../package.lock). The socket tests create local ephemeral listeners, private test identities and a process-local trust root. The [G6 proof](g6_live_preview_proof_tests.blood), [HTTP peers](hub_tests.blood), [grant exchange and stream backpressure](ingress_tests.blood), [TLS](tls_tests.blood), [WSS](websocket_tests.blood), [HTTP/2](h2_media_tests.blood) and [property tests](viewport_properties_tests.blood) use CPU fixtures.
+
+```sh
+blood --frozen check
+blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/companion
+```
+
+The [source inventory](../../docs/source-boundary.md) records the package capabilities. The Process grant reaches the upstream HTTP packages only through the reviewed CLI and Companion host edges. The daemon runs no subprocess.

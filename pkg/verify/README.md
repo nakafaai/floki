@@ -54,6 +54,12 @@ The [receipt API](torture_receipt.blood) checks one case and backend at a time.
 4. Bind the independent `review.json` to `run.digest()` for the canonical `run.json`. Check the reviewer and control artifacts through a trusted channel. Call `audit.push(run, move trace, quality, review)` in ordinal order starting at zero. Retain every failed attempt and its failure count. A failed series cannot yield statistics. Call `TortureAudit.finish(move audit)` after all planned repeats. The report includes raw stage distributions, memory peaks and error distributions per attempt.
 5. Give `check_torture_matrix(release, reports)` a separately approved `TortureRelease` and all 480 accepted reports. Freeze its revision, source tree, lock digest and one `TorturePairPin` per case and backend before capture. Keep `release.digest()` with the approving party. Match the private audit identity to each planned digest. Across the three backends, `reference.physical_digest()` binds the geometry, parameters, event sequence, counts, topology and metric bands. Kernel schedules, state encoding, bit-exact state hashes, compiler, binary, driver and adapter may differ by target and remain pinned by each plan. A digest binds data but cannot authenticate a collector or prove kernel coverage. Inspect the captured operations, raw states and independent controls before approval. The [receipt tests](torture_receipt_tests.blood) exercise the schema offline. They supply no device measurements or comparative speed claims.
 
+## Viewport properties
+
+[Generated cases](viewport_properties_tests.blood) use Blood verify to vary binary payloads, chunk boundaries, epoch limits and rotated crops. They compare pixel centres with an independent doubled-coordinate calculation. The [companion properties](../companion/viewport_properties_tests.blood) exercise the release queue, signed grant scopes and capability ceilings without adding host permissions to this package.
+
+Run `blood --frozen test pkg/verify/viewport_properties_tests.blood pkg/companion/viewport_properties_tests.blood --engine native` to reproduce the fixed seeds. No graphics device is required.
+
 ## Deterministic CPU/GPU frame profiler
 
 [FrameProfiler](profiler.blood) records hierarchical per-lane scopes (`CpuMain`, `CpuWorker(u32)`, `GpuGraphics`, `GpuAsyncCompute`, `GpuCopy`) with nanosecond timestamps, exact exclusive self-time vs inclusive-time accounting, fail-closed validation on mismatched or unclosed zones, GPU pass queue-latency correlation (`record_gpu_pass`), and memory/VRAM counters (`ProfileCounter`).

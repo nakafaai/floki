@@ -1,0 +1,143 @@
+namespace floki_companion
+
+/// Operator-selected signing profile. The received header never selects a key.
+@derive(Copy, Eq)
+pub enum GrantProfile { Ed25519, Hs256 }
+
+priv const GRANT_ISSUER: str = "floki-companion"
+priv const GRANT_TYPE: str = "floki-session+jwt"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GrantPayload {
+    priv iss: str
+    priv aud: str
+    priv sub: str
+    priv jti: str
+    priv iat: i64
+    priv exp: i64
+    priv scope: CompanionScope
+    priv role: AccessRole
+    priv rights: Vec<AccessRight>
+}
+
+pub struct GrantRequest {
+    pub scope: CompanionScope
+    pub subject: str
+    pub role: AccessRole
+    pub rights: Vec<AccessRight>
+    pub lifetime_seconds: u64
+}
+
+pub struct SessionCredential {
+    pub token: std.Redacted<str>
+    pub csrf: std.Redacted<str>
+    pub grant_id: str
+    pub expires_ns: u64
+}
+
+priv fn grant_ceiling(p: GrantPayload) fails { AccessError } {
+    if !p.scope.valid() || !companion_identifier(p.sub) || !floki_verify.valid_reference(p.jti, 64) ||
+        p.iat <= 0 || p.exp <= p.iat || p.exp - p.iat > 900 ||
+        p.rights.is_empty() || p.rights.len() > 16 || access_local(p.role) { fail .InvalidGrant }
+    let seen = Vec.new<AccessRight>()
+    for right in p.rights {
+        if !p.role.allows(right) || seen.contains(right) { fail .Forbidden }
+        seen.push(right)
+    }
+}
+
+priv fn grant_sign(payload: GrantPayload, key: jwt.SigningKey) -> std.Redacted<str> fails { AccessError } {
+    grant_ceiling(payload)?
+    let header = jwt.Header.with_typ(key.algorithm(), GRANT_TYPE)
+    let compact = jwt.sign_typed(header, payload, key) catch { _ => fail .InvalidGrant }
+    std.Redacted.new(move compact)
+}
+
+// Authenticate a compact grant once at admission. Its entire signed byte
+// sequence is the bearer secret. Neither the subject nor jti is a credential.
+priv fn grant_verify(compact: std.Redacted<str>, key: jwt.VerifyingKey, origin: BrowserOrigin,
+    scope: CompanionScope, wall_seconds: i64, now_ns: u64) -> (VerifiedClaims, str) fails { AccessError } {
+    if wall_seconds <= 0 { fail .InvalidGrant }
+    let algorithm = key.algorithm()
+    if algorithm != .HS256 && algorithm != .EdDSA { fail .InvalidGrant }
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(algorithm),
+        now: wall_seconds, issuer: .Some(GRANT_ISSUER), audience: .Some(origin.origin.clone()),
+        required_typ: .Some(GRANT_TYPE), require_sub: true, require_jti: true,
+        require_iat: true, reject_future_iat: true,
+        limits: jwt.Limits { max_token_bytes: 4096, max_header_bytes: 256, max_payload_bytes: 2048 },
+    }
+    let raw: view str = compact.expose()
+    let verified = jwt.verify_typed<GrantPayload>(raw, key, policy) catch { _ => fail .InvalidGrant }
+    let p = verified.payload
+    grant_ceiling(p)?
+    if p.scope != scope { fail .Scope }
+    if p.exp <= wall_seconds || p.iat > wall_seconds { fail .Expired }
+    let remaining = (p.exp - wall_seconds).to_u64() * 1_000_000_000
+    if now_ns > std.u64.MAX - remaining { fail .Expired }
+    let claims = VerifiedClaims {
+        scope: p.scope.clone(), grant_id: floki_verify.origin_digest(raw), subject: p.sub.clone(),
+        role: p.role, rights: p.rights.clone(), expires_ns: now_ns + remaining,
+    }
+    (claims, p.jti.clone())
+}
+
+priv fn signed_exchange(mut ledger: AccessLedger, payload: GrantPayload, signing: jwt.SigningKey,
+    verify_key: jwt.VerifyingKey, csrf_key: std.crypto.Secret<[u8; 32]>, wall_seconds: i64)
+    -> SessionCredential needs { CompanionClock, crypto.Crypto } fails { AccessError } {
+    let token = grant_sign(payload, signing)?
+    let now = access_now(mut ledger)?
+    let (claims, exchange) = grant_verify(token, verify_key, ledger.origin, payload.scope, wall_seconds, now)?
+    let raw: view str = token.expose()
+    let csrf = crypto.hmac.sha256(csrf_key.expose_bytes(), raw) catch { _ => fail .InvalidGrant }
+    defer std.mem.volatile_zero(mut csrf)
+    let result = SessionCredential {
+        token: move token, csrf: std.Redacted.new(std.enc.hex_str(csrf)),
+        grant_id: claims.grant_id.clone(), expires_ns: claims.expires_ns,
+    }
+    ledger.exchange(move claims, std.Redacted.new(move exchange), mut csrf)?
+    result
+}
+
+priv fn grant_issue(mut ledger: AccessLedger, profile: GrantProfile, payload: GrantPayload,
+    seed: std.crypto.Secret<[u8; 32]>, csrf_key: std.crypto.Secret<[u8; 32]>, now: i64)
+    -> SessionCredential needs { CompanionClock, crypto.Crypto } fails { AccessError } {
+    let signing = match profile {
+        .Ed25519 => jwt.SigningKey.ed25519_seed(seed.expose_bytes()) catch { _ => fail .InvalidGrant },
+        .Hs256 => jwt.SigningKey.hs256(seed.expose_bytes()) catch { _ => fail .InvalidGrant },
+    }
+    defer signing.wipe()
+    let verifier = match profile {
+        .Ed25519 => {
+            let secret = crypto.ed25519.SecretKey.from_bytes(seed.expose_bytes()) catch { _ => fail .InvalidGrant }
+            defer crypto.ed25519.SecretKey.wipe(move secret)
+            let public = secret.public_key() catch { _ => fail .InvalidGrant }
+            jwt.VerifyingKey.ed25519_from_array(public.to_bytes())
+        },
+        .Hs256 => jwt.VerifyingKey.hs256(seed.expose_bytes()) catch { _ => fail .InvalidGrant },
+    }
+    defer verifier.wipe()
+    signed_exchange(mut ledger, payload, signing, verifier, csrf_key, now)?
+}
+
+/// Mint on the trusted local channel only. Fresh independent keys and jti
+/// per admission. Forget the signing material immediately after verification.
+pub fn AccessLedger.issue(mut ledger: AccessLedger, profile: GrantProfile, request: GrantRequest)
+    -> SessionCredential needs { CompanionClock, std.sys.Random, std.sys.Clock } fails { AccessError } {
+    ledger.prune()?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if request.lifetime_seconds == 0 || request.lifetime_seconds > 900 || now <= 0 { fail .InvalidGrant }
+    let id = std.sys.Random.bytes(32) catch { _ => fail .InvalidGrant }
+    if id.len() != 32 { fail .InvalidGrant }
+    let payload = GrantPayload {
+        iss: GRANT_ISSUER, aud: ledger.origin.origin.clone(), sub: request.subject.clone(),
+        iat: now, exp: now + request.lifetime_seconds.to_i64(), jti: std.enc.hex_str(id.view_of()),
+        scope: request.scope.clone(), role: request.role, rights: request.rights.clone(),
+    }
+    let seed = std.crypto.Secret.ed25519_keygen() catch { _ => fail .InvalidGrant }
+    defer std.crypto.Secret.wipe(move seed)
+    let csrf = std.crypto.Secret.ed25519_keygen() catch { _ => fail .InvalidGrant }
+    defer std.crypto.Secret.wipe(move csrf)
+    provide { crypto.Unaudited } { grant_issue(mut ledger, profile, payload, seed, csrf, now)? }
+}

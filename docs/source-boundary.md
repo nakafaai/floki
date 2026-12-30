@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of four packages from this release. Each uses `source: .Blood` with an empty host capability grant.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of 19 official packages from this release at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Direct imports use `source: .Blood`. All 30 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -10,12 +10,19 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
 | `verify` | [Clock tests](../pkg/verify/package.blood), [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) and [desktop tests](../pkg/desktop/package.blood) | Exercise clock arithmetic, FLIP group indexing, rounded buffer budgets and the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
+| `html`, `crypto`, `jwt`, `ratelimit`, `image` | [Companion](../pkg/companion/package.blood) | Sealed markup, grants, budgets and pixel validation. Empty grants. |
+| `jsonrpc`, `mcp` | [CLI](../pkg/cli/package.blood) | Agent messages and catalog. Empty grants. |
+| `http`, `http.tls` | Companion | Clock, Fs, Net, Process, Random and Scheduler match the tagged manifests. CLI passes these capabilities plus Env and Stdio to Companion. The daemon runs no subprocesses. |
+| `tls`, `tls.io`, `schedule` | Companion | Fs for trust roots, Fs and Net for records, Clock for schedules. |
+| `watch`, `walk`, `git.config` | Companion via watch | Clock, Env and Fs for watch. Only Env and Fs reach walk. Both have upstream FFI declarations and zero C sources. The Git config parser has no capabilities. |
+
+Companion also imports `verify` only in tests. The only transitive workspace grant is `watch -> walk`. The [DAG check](../pkg/cli/dag_manifest.blood) rejects Process propagation beyond the two HTTP packages and CLI's Companion edge. The [source inventory](../pkg/cli/source_audit.blood) pins the exact manifests and lock. Blood's cryptography, WebSocket handshake and TLS remain unaudited pre-alpha facilities for private experiments.
 
 [Ink](../pkg/ink/README.md) binds both words of a scoped [core](../pkg/core/README.md) identifier to a [visibility](../pkg/visibility/README.md) chart. Its [manifest](../pkg/ink/package.blood) grants no host capabilities. Visibility remains independent of core, and the surface binding uses the existing 32-byte depth tag.
 
 ### Why some operations stay local
 
-- **Image interchange.** Floki keeps its own [PNG profile](../pkg/interop/README.md) rather than depending on Blood's `image` package so RGBA output stays preserved under bounded decompression from `std.compress.deflate` with zero extra module dependencies.
+- **Image interchange.** Interop keeps its [PNG profile](../pkg/interop/README.md) with bounded decompression and no new imports. Companion can compare lossless output with the independent Blood `image` decoder.
 - **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** Floki's audio mixer stays local for 48 kHz studio mixes, BS.1770 metering and zero-I/O memory operation, leaving file access to host entries. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.

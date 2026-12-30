@@ -1,0 +1,265 @@
+namespace floki_companion
+
+/// One authoritative producer and revision per hub. The OS listener and
+/// every peer borrow this state. No network I/O runs under the writer lock.
+pub struct Hub {
+    priv config: CompanionServerConfig
+    priv scope: CompanionScope
+    priv state: CompanionState
+    priv index: ViewportIndex
+    priv last_key: Option<floki_interop.FrameKey> = .None
+    priv host: PreviewHost
+    priv ledger: AccessLedger
+    priv policy: AccessPolicy
+    priv lease: ControlLease<floki_interop.FrameKey>
+    priv actions: Vec<PlayInput> = []
+    priv frames: Vec<MediaFrame> = []
+    priv streams: Map<u64, MediaCursor> = Map.new()
+    priv viewers: Vec<Subscription> = []
+    priv tickets: Vec<UpgradeTicket> = []
+    priv control_url: str = ""
+    priv media_url: str = ""
+    priv secure: bool
+    priv require_grant: bool
+    priv handled: u64 = 0
+    priv invalidated: bool = false
+}
+
+pub fn Hub.new(config: CompanionServerConfig, move state: CompanionState, move host: PreviewHost,
+    move actions: ProjectActions, secure: bool) -> Hub needs { std.sys.Random, std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError, AccessError } {
+    validate_server_config(config, state)?
+    if config.port == 0 { fail .Host }
+    let authority = "${LOOPBACK_HOST}:${config.port}"
+    let origin = if secure {
+        BrowserOrigin.new("https://$authority")?
+    } else {
+        BrowserOrigin { origin: "http://$authority", host: authority.clone() }
+    }
+    let id = std.sys.Random.bytes(16) catch { _ => fail .InvalidGrant }
+    if id.len() != 16 { fail .InvalidGrant }
+    let scope = CompanionScope {
+        project: if config.project.is_empty() { state.world_digest.clone() } else { config.project.clone() },
+        session: state.session.clone(), incarnation: std.enc.hex_str(id.view_of()),
+    }
+    let index = ViewportIndex {
+        scope: .{ project: scope.project.clone(), session: scope.session.clone(), incarnation: scope.incarnation.clone() },
+        applied_rev: .{ value: state.revision }, world_digest: state.world_digest.clone(),
+        applied_digest: if config.applied_digest.is_empty() { state.world_digest.clone() } else { config.applied_digest.clone() },
+    }
+    index.check()?
+    let ledger = AccessLedger.new(move origin)?
+    let policy = AccessPolicy {
+        rights: [.Pixels, .Status, .Inspect, .Seek, .Pin, .RequestControl, .Input],
+        read_only: state.read_only,
+    }
+    ledger.set_session(scope, policy.clone())?
+    let _ = state.load_pin_ledger(config.ledger_path)?
+    let _ = host.start()
+    let lease = ControlLease.new<floki_interop.FrameKey>(scope, move actions)
+    Hub {
+        config: config.clone(), index: move index, scope: move scope, state: move state, host: move host,
+        ledger: move ledger, policy: move policy, lease: move lease, secure, require_grant: secure,
+    }
+}
+
+pub fn Hub.scope(hub: Hub) -> CompanionScope { hub.scope.clone() }
+
+pub fn Hub.issue(mut hub: Hub, subject: str, role: AccessRole, profile: GrantProfile, lifetime_seconds: u64)
+    -> SessionCredential needs { CompanionClock, std.sys.Clock, std.sys.Random } fails { AccessError } {
+    let rights = Vec.new<AccessRight>()
+    for right in hub.policy.rights {
+        if role.allows(right) && hub.policy.allows(right) { rights.push(right) }
+    }
+    let request = GrantRequest {
+        scope: hub.scope.clone(), role, rights: move rights, subject: subject.clone(), lifetime_seconds,
+    }
+    let issued = hub.ledger.issue(profile, request)?
+    hub.require_grant = true
+    issued
+}
+
+pub fn Hub.revoke(mut hub: Hub, grant: str) fails { AccessError } {
+    hub.ledger.revoke(grant, mut hub.lease)?
+    hub.tickets.retain { ticket => ticket.grant != grant }
+}
+
+pub fn Hub.publish(mut hub: Hub, move frame: MediaFrame) needs { std.sys.Fs } fails { AccessError } {
+    let key = frame.receipt.key
+    if hub.invalidated || key.project != hub.scope.project || key.session != hub.scope.session ||
+        key.incarnation != hub.scope.incarnation || key.applied_rev.value != hub.state.revision { fail .Scope }
+    if hub.last_key is .Some(old) {
+        if key.epoch < old.epoch || (key.epoch == old.epoch &&
+            (hub.frames.is_empty() || key.sequence <= old.sequence || key.build != old.build || key.request != old.request ||
+                key.view_id != old.view_id)) { fail .Scope }
+    }
+    let next = hub.index.clone()
+    add_evidence(mut next, frame)?
+    checkpoint_index(hub, next)?
+    if hub.last_key is .Some(prior) && prior.epoch != key.epoch { hub.lease.stop(.Reload) }
+    hub.index = move next
+    hub.last_key = .Some(key.clone())
+    let metadata = "{\"receipt\":${std.json.encode(frame.receipt)},\"sha256\":${std.json.encode(frame.digest)}}"
+    hub.frames.clear()
+    hub.frames.push(move frame)
+    hub.state.emit_event("frame", metadata)
+}
+
+pub fn Hub.take_input(mut hub: Hub) -> Vec<PlayInput> {
+    if hub.lease.reset.is_some() {
+        hub.actions.clear()
+        return []
+    }
+    std.mem.replace(mut hub.actions, [])
+}
+
+pub fn Hub.take_reset(mut hub: Hub) -> Option<ControlReset> {
+    if hub.lease.reset.is_some() { hub.actions.clear() }
+    hub.lease.take_reset()
+}
+
+priv fn hub_authorize(mut hub: Hub, grant: str, proof: BrowserProof, right: AccessRight, epoch: Option<u64> = .None)
+    needs { CompanionClock } fails { AccessError } {
+    if (hub.state.read_only || hub.config.read_only || hub.invalidated) && access_mutates(right) { fail .Forbidden }
+    let request = AccessRequest { scope: hub.scope.clone(), grant_id: grant.clone(), right, lease_epoch: epoch }
+    hub.ledger.authorize_browser(hub.policy, request, proof, mut hub.lease)?
+}
+
+priv fn hub_live(mut hub: Hub, grant: str, right: AccessRight) -> bool needs { CompanionClock } {
+    if (hub.state.read_only || hub.config.read_only || hub.invalidated) && access_mutates(right) { return false }
+    let .Ok(now) = try access_now(mut hub.ledger) else { return false }
+    let .Ok(token) = try access_token(hub.ledger, now, hub.policy, hub.scope, grant, right) else { return false }
+    !access_local(token.claims.role)
+}
+
+priv struct Subscription {
+    priv conn: http.ConnId
+    priv grant: str
+    priv cursor: u64
+}
+
+priv fn subscribe(mut hub: Hub, conn: http.ConnId, grant: str, cursor: u64)
+    -> bool needs { http.SseHub } {
+    if hub.viewers.len() >= 64 || !http.SseHub.subscribe(conn, hub.scope.incarnation) { return false }
+    hub.viewers.push(Subscription { conn, grant: grant.clone(), cursor })
+    true
+}
+
+priv struct PendingEvent {
+    priv cursor: u64
+    priv frame: http.SseFrame
+}
+
+priv struct Outbox {
+    priv conn: http.ConnId
+    priv cursor: u64
+    priv events: Vec<PendingEvent>
+}
+
+priv fn collect_events(state: CompanionState, viewer: Subscription) -> Vec<PendingEvent> {
+    let newest = state.next_event_id - 1
+    let oldest = if state.events.is_empty() { state.next_event_id } else { state.events[0].id }
+    if viewer.cursor > newest || viewer.cursor < oldest - 1 {
+        let reset = http.SseFrame {
+            event: "reset", id: "$newest", data: "{\"reason\":\"resync_required\",\"cursor\":\"$newest\"}",
+        }
+        return [PendingEvent { cursor: newest, frame: move reset }]
+    }
+    let pending = Vec.new<PendingEvent>()
+    if viewer.cursor == newest { return pending }
+    for event in state.events {
+        if event.id <= viewer.cursor { continue }
+        let frame = http.SseFrame { event: event.kind.clone(), id: "${event.id}", data: event.payload.clone() }
+        pending.push(PendingEvent { cursor: event.id, frame: move frame })
+        if pending.len() == 16 { break }
+    }
+    pending
+}
+
+priv fn prepare_events(mut hub: Hub) -> Vec<Outbox> needs { http.SseHub, CompanionClock } {
+    if (try hub.ledger.refresh_control(hub.policy, mut hub.lease)).is_err() { hub.lease.stop(.Revoked) }
+    let viewers = std.mem.replace(mut hub.viewers, [])
+    let pending = Vec.new<Outbox>()
+    for viewer in viewers {
+        let trusted_local = !hub.require_grant && viewer.grant.is_empty()
+        if !trusted_local && !hub_live(mut hub, viewer.grant, .Status) {
+            http.SseHub.unsubscribe_all(viewer.conn)
+            continue
+        }
+        let events = collect_events(hub.state, viewer)
+        if !events.is_empty() { pending.push(Outbox { conn: viewer.conn, cursor: viewer.cursor, events: move events }) }
+        hub.viewers.push(viewer.clone())
+    }
+    let now = CompanionClock.now_ns()
+    hub.tickets.retain { ticket => ticket.expires_ns > now }
+    pending
+}
+
+// push_to wakes the reactor. Blood requires the caller to release tracked
+// mutexes first. Advance only through frames accepted by the bounded queue.
+priv fn hub_tick(shared: std.sync.Shared<std.sync.Mutex<Hub>>) needs { http.SseHub, CompanionClock } {
+    let pending = std.sync.Shared.with_mutex(shared, { mut hub => prepare_events(mut hub) })
+    for batch in pending {
+        let cursor = batch.cursor
+        for item in batch.events {
+            if !http.SseHub.push_to(batch.conn, item.frame) { break }
+            cursor = item.cursor
+        }
+        std.sync.Shared.with_mutex(shared, { mut hub =>
+            for viewer in mut hub.viewers {
+                if viewer.conn == batch.conn && viewer.cursor == batch.cursor { viewer.cursor = cursor }
+            }
+        })
+    }
+}
+
+priv fn close_peer(mut hub: Hub, conn: http.ConnId) needs { http.SseHub } {
+    let _ = hub.streams.remove(conn.raw())
+    hub.viewers.retain { viewer => viewer.conn != conn }
+    http.SseHub.unsubscribe_all(conn)
+}
+
+priv struct MediaAccess {
+    priv cursor: MediaCursor
+    priv mime: str
+    priv receipt: str
+    priv digest: str
+}
+
+priv fn open_media(hub: Hub, grant: str, snapshot: bool) -> Option<MediaAccess>
+    needs { CompanionClock } fails { AccessError } {
+    let .Some(frame) = hub.frames.get_view(0) else { return .None }
+    let .Some(token) = hub.ledger.tokens.get_view(grant) else { fail .InvalidGrant }
+    let weight = 1 + frame.wire_bytes().len() / 1_048_576
+    if !token.budgets.media.allow_n(CompanionClock.now_ns(), weight) { fail .Limit }
+    .Some(MediaAccess {
+        cursor: MediaCursor { key: frame.receipt.key.clone(), grant: grant.clone(), snapshot },
+        mime: if snapshot { "image/png" } else { "application/vnd.floki.viewport.v1" },
+        receipt: frame.receipt.receipt_id.clone(), digest: frame.digest.clone(),
+    })
+}
+
+priv fn hub_media(mut hub: Hub, conn: http.ConnId, grant: str, snapshot: bool) -> http.Outcome
+    needs { CompanionClock } fails { AccessError } {
+    if hub.streams.len() >= 64 { return .Reply(http.Response.status(503)) }
+    let .Some(opened) = open_media(hub, grant, snapshot)? else { return .Reply(http.Response.status(204)) }
+    let .Ok(head) = try http.ResponseHead.ok().with_content_type(opened.mime) else { return .Abort }
+    if (try head.headers.set("X-Floki-Receipt", opened.receipt)).is_err() ||
+        (try head.headers.set("X-Floki-Sha256", opened.digest)).is_err() { return .Abort }
+    hub.streams.insert(conn.raw(), opened.cursor)
+    .Pull { head: move head, flight: http.FlightId.new(conn.raw()) }
+}
+
+priv fn pull_media(mut hub: Hub, mut cursor: MediaCursor, mut out: std.bytes.Bytes, credit: u64) -> http.PullStep
+    needs { CompanionClock } {
+    if !hub_live(mut hub, cursor.grant, .Pixels) { return .Abort }
+    let .Some(frame) = hub.frames.get_view(0) else { return .Abort }
+    media_pull(mut cursor, frame, mut out, credit)
+}
+
+priv fn pull_frame(mut hub: Hub, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { CompanionClock } {
+    let .Some(cursor) = hub.streams.remove(id) else { return .Abort }
+    let step = pull_media(mut hub, mut cursor, mut out, 16_384)
+    if step == .More { hub.streams.insert(id, move cursor) }
+    step
+}

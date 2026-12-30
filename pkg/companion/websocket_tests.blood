@@ -1,0 +1,118 @@
+namespace floki_companion
+
+priv fn control_upgrade_request(port: u16, ticket: str) -> str {
+    "GET /v1/s/lab/control HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://127.0.0.1:4781\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: floki.v1, $ticket\r\n\r\n"
+}
+
+priv fn control_test_ticket(mut hub: Hub) -> str
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, CompanionClock } fails { AccessError, std.json.Bad } {
+    let grant = hub.issue("player", .Playtester, .Ed25519, 60)?
+    let proof = grant_proof(hub, grant)
+    let reply = hub.control(grant.token, proof, r#"{"op":"ticket"}"#)?
+    std.json.Cursor.new(reply).field("ticket")?.as_str()?
+}
+
+test "upgrade consumes exactly one ticket only for the expected authority origin and subprotocol" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, true)?
+        let ticket = control_test_ticket(mut hub)?
+        let request = control_upgrade_request(4782, ticket)
+        let reply = std.bytes.Bytes.new()
+        let authority = "127.0.0.1:4782"
+        for bad in [request.replace("4782", "4781"), request.replace("https:", "http:"),
+            request.replace("floki.v1", "unknown"), request.replace("websocket", "wrong"),
+            request.replace("Upgrade: websocket", "Upgrade: websocket\r\nHost: other"),
+            request.replace("/lab/", "/unrelated/"), request.replace("control HTTP", "control?ticket=1 HTTP")] {
+            assert (try upgrade_control(mut hub, authority, bad, mut reply)).is_err()
+        }
+        let grant = upgrade_control(mut hub, authority, request, mut reply)?
+        assert reply.to_str()?.contains("101 Switching Protocols") && !reply.to_str()?.contains(ticket)
+        assert !grant.is_empty() && (try upgrade_control(mut hub, authority, request, mut reply)).is_err()
+        let peer = ControlPeer { grant }
+        let unmasked = http.WsFrame { fin: true, opcode: http.WS_OPCODE_TEXT, payload: [] }
+        reply.clear()
+        assert !peer_frame(mut hub, mut peer, unmasked, mut reply)
+        assert std.bytes.eq(reply.view_of(), [136, 2, 3, 234])
+        reply.clear()
+        let broken = http.WsFrame { fin: true, opcode: http.WS_OPCODE_CONTINUATION, payload: [], masked: true }
+        assert !peer_frame(mut hub, mut peer, broken, mut reply)
+        assert std.bytes.eq(reply.view_of(), [136, 2, 3, 234])
+    }
+}
+
+priv fn test_wss_client(port: u16, root: Vec<u8>, request: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.Malformed } {
+    let roots = tls.TrustStore.new()
+    if (try roots.insert_der(root.view_of())).is_err() { return false }
+    let .Ok(name) = try tls.ServerName.parse("127.0.0.1") else { return false }
+    let cfg = tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        error => {
+            std.sys.Net.close_quiet(move fd)
+            fail error
+        },
+    }
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, [3; 32], std.sys.Clock.wall())
+    let deadline = http.read_deadline(std.sys.Clock.now(), 6000)
+    let socket = http.Socket.handshake(move hs, deadline)?
+    defer socket.close_before(deadline)
+    socket.write_all(request, deadline)?
+    socket.flush(deadline)?
+    let response = std.bytes.Bytes.new()
+    while response.len() < 16384 && socket.read(mut response, 4096, deadline)? > 0 {
+        let .Some(end) = find_header_end_from(response.view_of(), 0) else { continue }
+        if !response.to_str_range(0, end)?.starts_with("HTTP/1.1 101") { return false }
+        let expected = std.bytes.Bytes.new()
+        http.ws_encode_frame_into(mut expected, true, http.WS_OPCODE_PONG, "ping", .None)
+        http.ws_encode_frame_into(mut expected, true, http.WS_OPCODE_TEXT, r#"{"epoch":"1"}"#, .None)
+        http.ws_encode_frame_into(mut expected, true, http.WS_OPCODE_TEXT, r#"{"accepted":"1"}"#, .None)
+        http.ws_encode_frame_into(mut expected, true, http.WS_OPCODE_CLOSE, [3, 232], .None)
+        if response.len() >= end + 4 + expected.len() {
+            return std.bytes.eq(response.view_range(end + 4, response.len()), expected.view_of())
+        }
+    }
+    false
+}
+
+test "native WSS preserves pipelined frames, handles fragmented text and ping, then releases controls on close" {
+    provide { std.sys.Host, CompanionClock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (options, root) = test_stream_keys(dir.join("chain.pem")?, dir.join("key.pem")?)?
+        let sockets = open_port(.Controls, .Some(0), options)?
+        defer close_port(move sockets)
+        let port = bound_test_port(sockets)?
+        assert port_url(sockets) == "wss://127.0.0.1:$port"
+        let (bound, handle) = http.BoundServer.bind(companion_server_config(CompanionServerConfig { port: 0 }))?
+        defer bound.close()
+        defer handle.release()
+        let hub = test_hub(4781, true)?
+        let ticket = control_test_ticket(mut hub)?
+        let key = std.json.encode(media_test_receipt(hub.scope()).key)
+        let request = std.bytes.Bytes.new()
+        request.push_str(control_upgrade_request(port, ticket))
+        http.ws_encode_frame_into(mut request, false, http.WS_OPCODE_TEXT, "{\"op\":\"lease\",", .Some([1; 4]))
+        http.ws_encode_frame_into(mut request, true, http.WS_OPCODE_PING, "ping", .Some([2; 4]))
+        let rest = "\"observed\":$key,\"duration_ms\":30000}"
+        http.ws_encode_frame_into(mut request, true, http.WS_OPCODE_CONTINUATION, rest, .Some([3; 4]))
+        let down = "{\"op\":\"input\",\"epoch\":\"1\",\"sequence\":\"1\",\"observed\":$key,\"input\":{\"action\":\"button\",\"button\":\"forward\",\"down\":true}}"
+        http.ws_encode_frame_into(mut request, true, http.WS_OPCODE_TEXT, down, .Some([4; 4]))
+        http.ws_encode_frame_into(mut request, true, http.WS_OPCODE_CLOSE, [3, 232], .Some([5; 4]))
+        let shared = std.sync.Shared.new_mutex<Hub>(move hub)
+        defer std.sync.Shared.release_mutex(move shared)
+        let ok = scope {
+            let first = fork { port_worker(sockets, false, handle, shared) }
+            let second = fork { port_worker(sockets, true, handle, shared) }
+            let received = test_wss_client(port, root, request.view_of()) ?? false
+            handle.shutdown()
+            let a = std.tasks.Task.join_ok(move first)
+            let b = std.tasks.Task.join_ok(move second)
+            received && a && b
+        }
+        assert ok
+        let reset = std.sync.Shared.with_mutex(shared, { mut active => active.take_reset() })
+        let .Some(stopped) = reset else { fail AccessError.Lease }
+        assert stopped.reason == .Disconnect && stopped.release == [.Forward]
+    }
+}

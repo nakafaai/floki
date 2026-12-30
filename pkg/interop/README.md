@@ -6,7 +6,7 @@ The [GLB](glb_world.blood) and [USDA](usda.blood) exporters accept the same room
 
 ## Live viewport contracts
 
-[ADR 0003](../../docs/adr/0003-live-companion-viewport.md) defines the producer, media and review boundaries. The C1 implementation is CPU-only and disconnected.
+[ADR 0003](../../docs/adr/0003-live-companion-viewport.md) defines the producer, media and review boundaries. [Companion](../companion/README.md) consumes these CPU-only contracts in its authenticated loopback transports.
 
 Freeze the [frame key and receipt](viewport.blood) at presentation. Its project, session incarnation, build, applied revision, epoch, view, request and sequence identify the picture. Keep the stream guard outside saved simulation state. Advance it on every seek, rollback or reconfiguration and reject completions for another epoch or request. [JSON counters](viewport_wire.blood) are unsigned decimal strings, including for values above the browser's safe integer range.
 
@@ -18,13 +18,13 @@ The [binary codec](viewport_wire.blood) writes `FLVP`, version 1 (u8), kind (u8)
 
 Start with Config. Each track starts at or above its configured sequence. Use independent increasing sequences for motion, stills and audio. Start motion with an IDR and require another after a sequence gap. After Discontinuity require a new Config with a higher epoch before any further data. End closes the stream. `ViewportDecoder.read` advances the offset by reference and returns at most one owned record. Drain coalesced bytes before passing the next chunk at offset zero. Discard a failed decoder. Call `finish` at EOF.
 
-The limits are 4 KiB of JSON, 4 MiB per H.264 access unit, 64 MiB per PNG, 256 KiB of stereo PCM and 16,777,216 decoded pixels. C2 must also check codec dimensions and the actual IDR against producer evidence before decoding. The framing tests use synthetic bytes.
+The limits are 4 KiB of JSON, 4 MiB per H.264 access unit, 64 MiB per PNG, 256 KiB of stereo PCM and 16,777,216 decoded pixels. Companion checks PNG dimensions and RGBA bytes with the independent Blood image decoder. Motion producers still need an IDR check against their encoded access units. The framing tests use synthetic bytes.
 
 ### Agent requests
 
 The [typed method and params](viewport_delta.blood) cover `session.describe`, `scene.diff`, `feedback.since`, `feedback.get`, `replay.receipt` and `evidence.get`. A delta cursor is the last event consumed. Pass the returned `rev` as the next scene `baseRev`, even halfway through a revision. Stop at `more: false`. Every result page fits both 32 changes and 4 KiB of compact JSON. A null change value removes a field. On `resync_required`, describe the bound session again and recover a scoped snapshot before applying more changes.
 
-The writer verifies `opId` and `expectedRev` against durable records using normalized operation bytes. An identical retry receives the original commit. A conflicting reuse fails. Lookup IDs refer to authorized records, never filesystem paths. These CPU contracts stay in `caps: []`. C2 adds the direct Companion grant for interop and binds the types to official Blood JSON-RPC and MCP.
+The writer verifies `opId` and `expectedRev` against durable records using normalized operation bytes. An identical retry receives the original commit. A conflicting reuse fails. Lookup IDs refer to authorized records, never filesystem paths. These CPU contracts stay in `caps: []`. The [agent adapter](../cli/preview_agent.blood) binds these types to official Blood JSON-RPC and MCP.
 
 Run `blood --frozen test pkg/interop/viewport_tests.blood pkg/interop/viewport_wire_tests.blood pkg/interop/viewport_delta_tests.blood` for the CPU contracts.
 

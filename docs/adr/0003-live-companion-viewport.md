@@ -1,7 +1,7 @@
 # ADR 0003 | Live Companion viewport for native Steam games, Floki VFX and Nenek Sukahati cinema
 
 **Decision date** 30 December 2026
-**Status** Architecture selected for implementation. C1 supplies disconnected CPU contracts. Live integration, device evidence and release approval have separate gates.
+**Status** C2-A integrates the native loopback transports and agent protocol. Live framebuffer comparison, device evidence and release approval have separate gates.
 
 ## Decision
 
@@ -132,13 +132,31 @@ Use [the release source](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f9
 
 ### Dependency boundary
 
-The [workspace](../../workspace.blood), [grant list](../../pkg/cli/dag.blood), [manifest checker](../../pkg/cli/dag_manifest.blood) and [source policy](../../pkg/cli/source_audit.blood) govern imports. C1 preserves 36 members, 128 direct workspace grants, the four [locked packages](../../package.lock) and every capability ceiling. [Interop](../../pkg/interop/package.blood) keeps `caps: []` with core, math and graph. [Companion](../../pkg/companion/package.blood) retains core, math, graph, gpu, render and verify. Its runtime ceiling remains Fs, Stdio, Env and Net. A test-only Scheduler or a transitive package never grants a runtime import.
+The [workspace](../../workspace.blood), [grant list](../../pkg/cli/dag.blood), [manifest checker](../../pkg/cli/dag_manifest.blood) and [source policy](../../pkg/cli/source_audit.blood) govern imports. The merged C1 base has 36 members, 143 direct workspace grants, the four [locked packages](../../package.lock) and every capability ceiling. [Interop](../../pkg/interop/package.blood) keeps `caps: []` with core, math and graph. [Companion](../../pkg/companion/package.blood) retains core, math, graph, gpu, render and verify. At C1 the runtime ceiling was Fs, Stdio, Env and Net. The host grants below supersede that baseline.
 
-C2 starts from the accepted [#136](https://github.com/nakafaai/floki/pull/136) tree. Add the direct `companion -> interop` edge and instantiate `ControlLease<FrameKey>` there. Pin official dependencies with `source: .Blood` and explicit grants for direct and transitive access, including `walk` FFI. Review `workspace.blood`, each consuming manifest, `package.lock`, DAG controls, source blob pins, [candidate inventory](../../pkg/cli/candidate_package.blood), docs and CI together. Recompute the graph on that base. Preserve `only_blood_sources: true` and `legacy_files: []`.
+C2-A starts from [#175](https://github.com/nakafaai/floki/pull/175), including #136 and C1. The single new workspace edge `companion -> interop` brings the count to 144. All 30 libraries keep empty caps. [The lock](../../package.lock) pins 19 packages, including the transitive `watch -> walk -> git.config` chain. The workspace grants walk Env, Fs and FFI. Watch and walk declare no C sources or libraries.
 
-**Capability gap.** The tagged HTTP and HTTP TLS manifests declare Process. [Server tests](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/server_tests.blood) and [reactor tests](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/reactor_tests.blood) use it. The current [negative controls](../../pkg/cli/dag_tests.blood) reject that grant. Moving it to upstream test caps alone leaves Clock, Random and Scheduler. Review the minimum host and transitive grant changes explicitly, including any CLI propagation. Reject unnecessary process execution in the daemon. If the compiler or graph cannot express the approved closure, record the exact refusal and keep the affected feature disabled until that boundary is resolved. Never silently widen a pure package, vendor protocol files or weaken the audit.
+**Reviewed host capabilities.** The HTTP and HTTP TLS manifests require Clock, Fs, Net, Process, Random and Scheduler. Only Companion and CLI add those to their host ceilings. Process passes from CLI to Companion and from Companion to those two official HTTP packages only. The daemon never spawns a process. Manifest checks reject other recipients, extra capabilities and duplicates. Source audit pins all manifest bytes and the lock. Only `verify` is test-only. The private experiment carries the full upstream pre-alpha and unaudited cryptography warning.
 
 C3 reviews the private `cli -> desktop` composition, including the desktop host caps and FFI. Desktop remains independent of networking. Neither game logic nor the public website imports Companion. Keep GPU ownership and native FFI in their reviewed hosts.
+
+### C2-A implementation boundary
+
+C2-A adds the [session hub](../../pkg/companion/hub.blood), [HTTP reactor](../../pkg/companion/connections.blood), [media framing](../../pkg/companion/media.blood), [input watcher](../../pkg/companion/hot_reload.blood), [credential issuer](../../pkg/companion/grants.blood) and [agent protocol](../../pkg/cli/preview_agent.blood). All listeners bind to IPv4 loopback. The standalone preview starts with no published exposure. An HTTP 204 and a null displayed revision are the expected results until a native producer supplies verified bytes and acknowledges presentation.
+
+The [operator guide](../../pkg/companion/README.md) lists the optional ports and trust model. The primary server runs native HTTP/1.1 with optional TLS 1.3. On this tag, TLS Upgrade through `BoundServer.run_tls` returns 501 by design. A separately accepted [control socket](../../pkg/companion/control_stream.blood) drives `tls.io.Handshake` and `http.Duplex`, preserving unread frames through the 101 response. A separately accepted [media socket](../../pkg/companion/h2_media.blood) requires positive ALPN selection of `h2`. A stalled reader has its own cursor and deadline. Avoid signaling the SSE reactor while holding the hub mutex.
+
+The [viewport index](../../pkg/companion/viewport_index.blood) records the producer incarnation, applied scene digest, last acknowledged frame and bounded evidence and replay references. The [durable pin path](../../pkg/companion/pins.blood) verifies the sidecar before notifying readers. An unframed legacy pin cannot prove a displayed exposure. Stdio offers the six scoped read methods and `scene.edit`. Both [MCP and JSON-RPC](../../pkg/cli/mcp.blood) use the existing journal for retry identity and atomic commit. [Generated framing tests](../../pkg/verify/viewport_properties_tests.blood) stay in the pure verifier. [Lease and JWT properties](../../pkg/companion/viewport_properties_tests.blood) live in Companion to avoid introducing a reverse dependency.
+
+All selected packages compile on Windows with the tagged toolchain. The Windows command-line interface reports the following host restriction when asked to run a rewrite.
+
+```json
+{"ok":false,"error":"usage","message":"`blood rewrite` requires Linux or macOS on a live filesystem","committed":[]}
+```
+
+Run those checks with the checksum-pinned Linux release on the same Git tree. This host restriction does not require replacing a runtime package.
+
+The tests cover native loopback HTTPS, WSS, HTTP/2 streaming across receive windows, SSE replay and gaps, revocation, hostile HTML, kernel changes and exact PNG round trips with synthetic input. C2-B retains the real GPU producer, matching Chrome presentation and crop comparison. Keep remote admission, production rendering, release decisions and human approval separate.
 
 ## Session, time and spatial evidence
 
@@ -211,7 +229,7 @@ Use Blood 0.0.26, the frozen graph, an isolated store, fresh verdicts, lexicon l
 
 ### C2 | Real picture, reviewed packages and durable feedback
 
-Start shared integration on the accepted #136 base. Wire all native packages above, review capabilities and prove real TLS, HTTP/2 streaming, RFC 6455 controls, SSE recovery, JWT denial, CSRF, revocation, per-grant rate bounds and multi-peer isolation. Test the legacy read-only and pin paths too. Keep remote exposure disabled until the separate C4 gate.
+C2-A builds on the accepted #136 base. Wire all native packages above, review capabilities and prove real TLS, HTTP/2 streaming, RFC 6455 controls, SSE recovery, JWT denial, CSRF, revocation, per-grant rate bounds and multi-peer isolation. Test the legacy read-only and pin paths too. Keep remote exposure disabled until the separate C4 gate.
 
 Use complete committed inputs and kernel watch invalidation. Stage changes transactionally. For code, an authorized build owner provides a pinned worker executable. Restore a compatible checkpoint and replay into a replacement worker. Validate the first frame before cutover. Report restart gaps and recover the last verified build on failure. Blood's ELF and Mach-O host export guidance provides no Windows DLL swap proof. Manifest checks alone cannot authorize an in-process swap.
 

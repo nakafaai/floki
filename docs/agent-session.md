@@ -20,15 +20,16 @@ Run these commands from the workspace root with a built Floki CLI. The example u
 
 The two queries return 50 mm and 35 mm. Saving preserves revision 0. The batch advances it to 1. Restoring advances it to 2 with the original content digest. An edit without `--state` lasts for the current process only. Neither mode rewrites the world file.
 
-`--call TOOL JSON` exposes the same operations as MCP. Pass the JSON as one argument. Use `--read-only` to deny all writes, including checkpoints and job transitions. A read-only process given a journal requires it to exist and reads one consistent snapshot at startup.
+`--call TOOL JSON` and MCP expose the native session operations and the [viewport methods](#viewport-methods). Pass the JSON as one argument. Use `--read-only` to deny all writes, including checkpoints and job transitions. A read-only process given a journal requires it to exist and reads one consistent snapshot at startup.
 
 ```sh
+./floki session examples/room.json --name lab --state lab.session --call session.describe '{}'
 ./floki session examples/room.json --name lab --state lab.session --call floki_catalog '{"session":"lab","expectedRev":2}'
 ./floki session examples/room.json --name lab --state lab.session --call floki_inspect '{"session":"lab","expectedRev":2,"part":0,"timeNs":375000000,"view":"imax","x":1935,"y":1350}'
 ./floki session examples/room.json --name lab --state lab.session --call floki_measure '{"session":"lab","expectedRev":2}'
 ```
 
-Every tool returns `ok`, `code`, `session`, `revision`, `digest` and a `data` object; when `ok` is `false`, the reply also includes an actionable `fix` string naming the concrete recovery step. Exit status 0 indicates success, 1 indicates an execution or QA failure and 2 indicates incorrect CLI usage. Invalid startup inputs and I/O errors go to stderr. Standalone `session --api SEARCH` prints the registry directly and needs no world, and `floki help session --json` / `floki help daemon --json` provide compact offline references.
+Every native session tool returns `ok`, `code`, `session`, `revision`, `digest` and a `data` object; when `ok` is `false`, the reply also includes an actionable `fix` string naming the concrete recovery step. Exit status 0 indicates success, 1 indicates an execution or QA failure and 2 indicates incorrect CLI usage. Invalid startup inputs and I/O errors go to stderr. Standalone `session --api SEARCH` prints the registry directly and needs no world, and `floki help session --json` / `floki help daemon --json` provide compact offline references.
 
 ## Keep a session warm
 
@@ -59,13 +60,37 @@ Use a string or integer request ID. Each [stdio](https://modelcontextprotocol.io
 
 A connection processes one request at a time. Closing stdin ends it. The daemon reads the world once, while an embedding host can call `serve_session` again with the same in-memory session. A fresh process needs the original world plus `--state` to resume. The name identifies a project within the host. Anyone with access to the pipe has the host's granted permissions. Use a private working directory and trusted launcher.
 
+## Viewport methods
+
+The trusted local daemon accepts direct JSON-RPC requests and MCP tools with the same names. The [Blood MCP catalog](../pkg/cli/preview_catalog.blood) publishes the input and output schemas. Request IDs identify transport messages. Operation IDs identify durable edits. A notification never performs a mutation.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"session.describe","params":{}}
+```
+
+Copy the returned `scope` object into subsequent requests. It contains the base project digest, session and incarnation. Without a producer the scope identifies the local journal and the applied and displayed revisions are null. A producer supplies a fresh incarnation through the [viewport index](../pkg/companion/viewport_index.blood). A changed scope requires a new description. The host derives the index and pin sidecar paths from `--state`. No request accepts an evidence path.
+
+| Method | Parameters and result |
+| --- | --- |
+| `session.describe` | Send an empty object or the exact scope. Read capabilities, revision clocks, displayed frame and both cursors. |
+| `scene.diff` | Send `scope`, `baseRev` and `cursor`. Each item carries a stable ID, path, field, units and normalized value. |
+| `feedback.since` | Send `scope` and the independent feedback cursor. Only scoped viewport pins have exposure summaries. |
+| `feedback.get` | Send `scope` and the pin `id` to resolve its receipt, crop digest, camera and provenance. |
+| `replay.receipt` | Send `scope` and a replay `id` for the recorded input interval and any first divergence. |
+| `evidence.get` | Send `scope` and an evidence `id` for its receipt, digest and byte count. Missing proof returns `frame_expired`. |
+| `scene.edit` | Send `scope`, `expectedRev`, `opId` and the same changes as `floki_edit`. Read-only sessions omit it from discovery and reject direct attempts. |
+
+Viewport counters are unsigned decimal **strings**. For the first scene page use `"baseRev":"0"` and `"cursor":"0"`. Both page methods accept optional integer `limit` and `maxBytes`. A compact page contains at most 32 entries and 4096 bytes including the continuation. Advance to the returned `cursor` and use the returned `rev` as `baseRev` even within a revision. Stop when `more` is false. A restore invalidates the incremental base. On `resync_required` describe again and use the scene catalog and queries to rebuild a current snapshot.
+
+A matching retry returns its original revision and digest after later edits or journal replay. Reusing an operation ID with different normalized content fails. The [agent integration tests](../pkg/cli/preview_agent_tests.blood) cover both transports and the explicit distinction between accepted edits, applied scenes and displayed evidence.
+
 ## Commit safely
 
 Ask `floki_session` for the project name, base digest, current revision, limits, snapshots and latest job. The counters `operations`, `plannedFrames` and `requestBytes` include completed work and cancellations. `floki_api` accepts a case-sensitive `search` string. An empty string lists all permitted operations, schemas and field ranges.
 
-Each tool's `inputSchema.examples[0]` contains a sample argument object for the bundled room at revision zero. Substitute your session and current revision before sending it. The restore example assumes you saved `before`. The job examples refer to a job started with the example ID `floki_job_start`. Choose a fresh `opId` for each new action.
+Each `floki_` tool's `inputSchema.examples[0]` contains a sample argument object for the bundled room at revision zero. Substitute your session and current revision before sending it. The restore example assumes you saved `before`. The job examples refer to a job started with the example ID `floki_job_start`. Choose a fresh `opId` for each new action.
 
-Every tool except `floki_session` and `floki_api` requires `session` and `expectedRev`. Changes to session state also require an `opId`. Use 1 to 64 ASCII letters, digits, underscores or hyphens for names and operation IDs.
+Every `floki_` tool except `floki_session` and `floki_api` requires `session` and `expectedRev`. Changes to session state also require an `opId`. Use 1 to 64 ASCII letters, digits, underscores or hyphens for names and operation IDs.
 
 - `floki_plan` validates a `changes` array without modifying the session. `floki_edit` commits the complete batch or leaves all fields untouched. Each path may occur once. Indices start at zero. Unknown keys, wrong units, invalid cameras and out-of-range numbers fail.
 - Retry an uncertain write with the original `opId`, revision and equivalent normalized operation, using a new JSON-RPC ID. The original receipt is returned even if the scene has since advanced. Reusing the key for different content returns `op_id_conflict`.
