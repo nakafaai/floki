@@ -73,6 +73,10 @@ After readback, the reader advances [`IpcCloth.step_tick`](ipc_cloth.blood) inde
 
 These are absolute limits for the C43 fixture. Position and velocity use Euclidean distance. The larger recoil limits apply only once the reference has separate lips. Detached edges always require zero tension. The [replay checks](ipc_kernels_replay_tests.blood) reject changes to the preceding feedback and enforce ordered reads. The final hashes bind the checked rows to the supplied bytes. Recomputing a hash after changing an interior vertex still leaves that vertex subject to the independent trajectory check.
 
+## Open a panel along a seam
+
+The [planar membrane](fracture_panel.blood) tracks strain and mass as each edge opens. Adjacent broken edges share a tip. The [history reader](fracture_panel_stream.blood) checks each transfer in order, including the first split, the crack front and the intact twin under the same load.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
