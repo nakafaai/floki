@@ -28,6 +28,9 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 | `t0` / Metal 0 | Rebind one 32-byte drive row per tick. It holds the clock, orbital velocity, hub or chain impulse in velocity units, link cut and pivot brake. |
 | `t1` / Metal 1 | Immutable 3,200-byte world with 16 header words, 33 body slots and 32 joint slots. Word 28 selects the body whose approach to disk zero is measured. Zero disables the probe. |
 | `u0` / Metal 2 | 1,200 consecutive 5,216-byte rows. Order writes before the next dispatch reads the previous row. Retain all 6,259,200 bytes until completion. |
+| `u1` / Metal 3 | One 16-byte vector for each of the 33 body slots. Carry rounding residuals for both coordinates and the rotation, with a zero fourth word. |
+
+The [integrator](island_kernels_source.blood) keeps the low part of each pose when adding a small step to a large coordinate. The normal component of the residual enters the contact gap after the radii have been subtracted. This preserves the sign of a narrow gap along a row of touching disks. Each dispatch reads the previous residual on the device. Only the normal history rows go to the observer.
 
 | Operation | Device work | [Row checks](island_kernels_verify.blood) |
 | --- | --- | --- |
