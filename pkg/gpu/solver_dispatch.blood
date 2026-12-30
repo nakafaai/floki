@@ -2,10 +2,14 @@ namespace floki_gpu
 
 /// Closed entry points. A plan owns one translation unit, shared across every tick.
 @derive(Copy, Eq)
-pub enum SolverKernel { Sentinel, Emit, Simulate, Compact, Children, PrepareSort, Bitonic, Indirect, Cloth }
+pub enum SolverKernel { Sentinel, Emit, Simulate, Compact, Children, PrepareSort, Bitonic, Indirect, Cloth, Seam }
 
 pub fn SolverKernel.threads_x(kernel: SolverKernel) -> u32 {
-    if kernel == .Cloth { 128 } else { 64 }
+    if kernel == .Cloth || kernel == .Seam { 128 } else { 64 }
+}
+
+pub fn SolverKernel.strict(kernel: SolverKernel) -> bool {
+    kernel == .Cloth || solver_recipe(kernel).is_some()
 }
 
 pub fn SolverKernel.entry(kernel: SolverKernel) -> str {
@@ -19,6 +23,7 @@ pub fn SolverKernel.entry(kernel: SolverKernel) -> str {
         .Bitonic => "vfx_bitonic_sort_step",
         .Indirect => "vfx_build_indirect_draw",
         .Cloth => "floki_cloth_xpbd_step",
+        .Seam => "floki_ipc_planar_seam",
     }
 }
 
@@ -32,8 +37,8 @@ priv struct SolverBuffer {
     initial: Vec<u8>
 }
 
-/// Metal slots are absolute. Cloth uses t0..9 and u0..2. The other recipes
-/// subtract 0, 3 or 6 for D3D12 b, t or u registers.
+/// Metal slots are absolute. Each translation unit defines where its
+/// structured inputs and writable storage begin in that slot space.
 @derive(Copy, Eq)
 priv struct SolverBinding {
     slot: u64
@@ -147,7 +152,14 @@ priv fn solver_buffer(kind: SolverKind, stride: u64, move initial: Vec<u8>) -> S
 }
 
 priv fn solver_bindings(plan: SolverPlan) fails { SolverError } {
-    if plan.passes.is_empty() || plan.outputs.is_empty() { fail .Schedule }
+    if plan.passes.is_empty() || plan.outputs.is_empty() || plan.kernels.is_empty() { fail .Schedule }
+    if solver_recipe(plan.kernels[0]) is .Some(recipe) {
+        solver_recipe_schedule(recipe, plan)?
+    } else {
+        for kernel in plan.kernels {
+            if solver_recipe(kernel).is_some() { fail .Schedule }
+        }
+    }
     for b in plan.buffers {
         if b.stride == 0 || b.stride % 4 != 0 || b.bytes % b.stride != 0 { fail .Size }
         if b.initial.len() != b.bytes { fail .Uninitialized }
@@ -165,6 +177,7 @@ priv fn solver_bindings(plan: SolverPlan) fails { SolverError } {
         let buffers: u64 = 0
         let first_slot: u64 = 0
         let kernel = plan.kernels[p.program]
+        let registers = dx_solver_registers(kernel)
         if kernel == .Cloth && (p.end - p.first != 13 || p.grid.x != 1 || p.grid.y != 1) { fail .Schedule }
         for i in p.first..p.end {
             let v = plan.bindings[i]
@@ -174,10 +187,9 @@ priv fn solver_bindings(plan: SolverPlan) fails { SolverError } {
             if (buffers & bit) != 0 { fail .Alias }
             buffers |= bit
             let b: view SolverBuffer = plan.buffers[v.buffer]
-            let kind: SolverKind = if kernel == .Cloth {
-                if v.slot >= 13 || v.slot != v.buffer { fail .Binding }
-                if v.slot < 10 { .Input } else { .Storage }
-            } else if v.slot < 3 { .Constant } else if v.slot < 6 { .Input } else { .Storage }
+            if v.slot >= registers.count || (kernel == .Cloth && v.slot != v.buffer) { fail .Binding }
+            let kind: SolverKind = if v.slot < registers.first_srv { .Constant }
+                else if v.slot < registers.first_uav { .Input } else { .Storage }
             if b.kind != kind || v.bytes == 0 || v.offset > b.bytes || v.bytes > b.bytes - v.offset ||
                 v.offset % b.stride != 0 || v.bytes % b.stride != 0 { fail .Binding }
             if kind == .Constant && (v.offset % 256 != 0 || v.bytes > 65536 ||
@@ -209,6 +221,7 @@ priv fn solver_writes(kernel: SolverKernel, slot: u64) -> bool {
         .PrepareSort | .Bitonic => slot == 13,
         .Indirect => slot == 7 || slot == 8,
         .Cloth => slot >= 10 && slot <= 12,
+        .Seam => slot == 4 || slot == 5,
     }
 }
 
@@ -286,6 +299,12 @@ pub fn SolverPlan.validate(plan: SolverPlan, budget: Budget) fails { SolverError
             solver_hash(std.bytes.of_str(plan.source)) != plan.source_digest { fail .Source }
     } else if plan.kernels[0] == .Cloth {
         if solver_cloth_source(plan.target, plan.source)? != plan.source_digest { fail .Source }
+    } else if solver_recipe(plan.kernels[0]) is .Some(recipe) {
+        if solver_recipe_source(recipe, plan.target, plan.source)? != plan.source_digest { fail .Source }
+        solver_recipe_uploads(recipe, plan.buffers.view_of())?
+        for b in plan.buffers {
+            if b.kind == .Storage && !solver_poison(b.initial) { fail .Uninitialized }
+        }
     } else if solver_particle_source(plan.target, plan.source)? != plan.source_digest { fail .Source }
     solver_bindings(plan)?
     if solver_digest(plan) != plan.digest { fail .Identity }
@@ -358,6 +377,8 @@ pub fn SolverPlan.verify(plan: SolverPlan, result: SolverCompletion) fails { Sol
         solver_values(result.readback, plan.source == solver_source(plan.target, true))?
     } else if plan.kernels[0] == .Cloth {
         solver_cloth_readback(plan, result.readback)?
+    } else if solver_recipe(plan.kernels[0]) is .Some(recipe) {
+        solver_recipe_readback(recipe, plan, result.readback)?
     } else {
         solver_snapshots(plan, result.readback)?
     }
@@ -640,7 +661,7 @@ priv fn solver_particle_pass(mut plan: SolverPlan, layout: ParticleLayout, frame
     let kernel = plan.kernels[program]
     let grid = match kernel {
         .PrepareSort | .Bitonic => layout.sort_grid,
-        .Compact | .Indirect | .Cloth => IndirectDispatchArgs { x: 1, y: 1, z: 1 },
+        .Compact | .Indirect | .Cloth | .Seam => IndirectDispatchArgs { x: 1, y: 1, z: 1 },
         .Emit | .Simulate | .Children | .Sentinel => layout.grid,
     }
     let first = plan.bindings.len()
