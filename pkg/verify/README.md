@@ -32,6 +32,10 @@ Use [torture_case](torture_plan.blood) for one exact ID or `torture_catalog()` f
 
 Freeze the initial mesh or state bytes, contact assignments, solver parameters, independent reference and build before collection. Bind their digests in `TorturePlan`. Keep the SHA-256 of the canonical Blood JSON from `plan.digest()` with the approving party. A matching recipe does not establish that a solver ran. The position and depth ceilings scale with lattice pitch and use millimetres. Strain and relative errors are fractions. Check convergence independently before approving a reference.
 
+Use the [independent geometry checks](torture_metrics.blood) on linearly moving primitives in a common metre frame within 10 km of the origin. Filter adjacent primitives and permitted contacts separately. The swept tests conservatively count touches, including coplanar contact, with a 0.1 nanometre separation margin. An unresolved interval fails verification. Use `swept_clearance_m` for the moving sphere and convert its signed gap with `penetration_mm`. The [controls](torture_metrics_tests.blood) include clear endpoints with an intervening crossing.
+
+Collect one column per entry of `torture_metrics(family)` in order. Each column has one value per tick. The wheel order is front left, front right, rear left, rear right. Supply an independent `TortureBand` for each column. Discrete counts and tick values must match exactly. Other errors may reach the approved absolute bound in the metric's units plus the case relative fraction times the reference magnitude. Zero references remain in the absolute distribution only. Quantiles use nearest ranks.
+
 ## Deterministic CPU/GPU frame profiler
 
 [FrameProfiler](profiler.blood) records hierarchical per-lane scopes (`CpuMain`, `CpuWorker(u32)`, `GpuGraphics`, `GpuAsyncCompute`, `GpuCopy`) with nanosecond timestamps, exact exclusive self-time vs inclusive-time accounting, fail-closed validation on mismatched or unclosed zones, GPU pass queue-latency correlation (`record_gpu_pass`), and memory/VRAM counters (`ProfileCounter`).
