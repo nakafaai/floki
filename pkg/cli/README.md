@@ -42,7 +42,7 @@ In the [signal house](proof_harbor.blood), the player crosses a flooded room beh
 
 ## Replay decisions through a camera
 
-The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
+The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
 
 ## Replay Tide Tower offline
 
