@@ -26,9 +26,41 @@ Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-m
 
 The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_resident_tests.blood pkg/cli/torture_timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture_resident.blood) check every returned row. The [timeline](torture_timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
 
+The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
+
+## Run a physics case on a device
+
+Select one backend and one adapter for each [run](torture_run.blood). On Windows, `floki torture run I07 d3d12 --enable-hardware 0` selects DXGI adapter 0. On Apple silicon, `floki torture run I07 metal --enable-hardware default` selects the default Metal device. Append `--strong` only for the intact C43 control. An unsupported case or a rejected device ends the command without a host fallback.
+
+| Cases | What the reader measures |
+| --- | --- |
+| C01 and C43 | Sheet contact and seam opening, with an intact twin for C43 |
+| S01 through S59 | Resolved node positions, velocities and contact response |
+| I01 through I08 and O01 through O08 | Island contact, sea surface and vessel motion |
+| R01 through R08 | Stacked body motion, support loads and bond failure |
+| V01 through V08 | Tire traction and suspension response |
+| E01 and E02 | Dam front arrival and plume rise from all 1,200 observations |
+
+The [memory budget](torture_run.blood) allows 512 MiB for solver work and accounts for large histories separately. Tetrahedral cases retain 32 bytes per node per tick. S59 alone returns 1,574,400,000 bytes for 41,000 nodes. O06 retains 1,200 rows with a 256 by 256 surface and 128 vessel words per row. Each copy takes 315,187,200 bytes. The ocean budget covers the initial upload, device storage and readback. Leave room on the host for the returned copy while the staging buffer is live.
+
+The [benchmark table](../../docs/benchmarks.md#reproduce-the-physics-checks) lists the cases measured on each device.
+
+The command writes one JSON record after the queue retires and the physical reader accepts the history. It includes the adapter, program identities, dispatch counters, submission timeline, SHA-256 of the returned bytes and the observed event tick. The strong seam has no split, so its event tick is null. A missing calibration digest means the complete run could not be mapped to the host clock. A single observation cannot establish comparative performance.
+
+## Verify device motion and final fields
+
+After `blood --frozen check`, run the [packet checks](torture_dynamics_tests.blood) on any host. The second command requires an available D3D12 or Metal device.
+
+```sh
+blood --frozen --read-only-store test --release --engine native pkg/cli/torture_dynamics_tests.blood
+blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/torture_dynamics_device_tests.blood
+```
+
+The [device tests](torture_dynamics_device_tests.blood) compare each resolved S01 node against the reference and every R01 and R07 body against the integer solve. The V01 and V02 readers reconstruct wheel contact and measure the first response from all 1,200 ticks. E01 and E02 compare [measurements](../continuum/README.md#compute-contract) at all 1,200 ticks and every byte of the final field. E01 measures the first crossing of a plane 1.2 m into the tank. E02 measures the first hot smoke at 0.4 m. Each test alters a single mass unit at tick 601 and requires the reader to reject that copy even with a correct final field. The independent replays run after device completion and never supply state to the next dispatch.
 
 ## Compare a resident cloth run
 
@@ -513,6 +545,31 @@ The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and c
 
 The [spray camera](showcase_physics_spray.blood) retreats inside the E03 jet. Every active slot becomes a water sphere with a five millimetre radius. The [catch bench](showcase_physics_spray_bed.blood) uses the solver’s collision plane. Aperture, focus and the true size of those spheres control passage between the two middle columns. Side diffusers and curved tubes in the [optical bay](showcase_physics_lab.blood) register in the reflected and refracted paths. Only moving droplets seed the unresolved mist. The camera accelerates as the jets reach their final rows, then shifts focus to the beads that settle on the plate. A [full trajectory check](showcase_physics_fan_tests.blood) measures pupil clearance, projected radius and blur at every exposure.
 
+### Capture a physics preview
+
+Use `showcase physics tile` to photograph a single chapter at 800 × 450. Each output keeps the source frame number, including the first frame. The camera steps by two source frames for each new exposure. A full chapter yields 60 distinct frames over four seconds at 15 fps. For a five-second slow-motion study, display the same exposures at 12 fps.
+
+```sh
+floki showcase physics plan loads.json
+floki showcase physics tile loads.json --plan-sha256 PLAN optics frames 120 60 16 --enable-hardware 0
+floki showcase physics check loads.json --plan-sha256 PLAN optics frames 120 --receipt-sha256 RECEIPT
+```
+
+Use the digest printed by `plan` and the receipt digest from the first output row. Choose an even starting frame, a positive count within one chapter, an existing output directory and 16 samples per pixel. The four shutter phases each cover the entire gate in one DXR submission. A version 4 receipt identifies a preview. The master conformer accepts only full-resolution negatives.
+
+| First frame | Study |
+| ---: | --- |
+| 0 | C43. A sewn coupon opens under tension. |
+| 120 | S01 variation. A lubricated rubber sample compresses between steel dies. |
+| 240 | O08. A launch cuts across the swell. |
+| 360 | V02. A steel witness shoe marks braking slip beside the tire. |
+| 480 | R07. A loaded span loses its bonds. |
+| 600 | E03. Jets scatter against the catch plate. |
+
+The [sliding press](showcase_tile_press.blood) uses the S01 mesh topology with a narrower specimen and a free base in the horizontal plane. The reduced incompressible elastic model couples axial compression to lateral expansion. The platen closes from a clear gap to 50 mm, holds and retracts. The specimen rings down under its own restoring force. Its receipt hashes the new stroke history. The original bonded S01 trial and its audit remain independent. The brake shoe and hot chips visualize slip without applying a second force to the wheel.
+
+### Capture a rescue frame
+
 Here is a single frame of the rescue. Replace `PLAN`, `RECEIPT`, `SOUND` and `MANIFEST` with the respective SHA-256 values. Use an existing frame directory, the five reviewed shader binaries and their sources and reflections in `optics`, and both directories of [credited recordings](../../docs/showcase/CREDITS.md). The last operand on each hardware command selects the DXGI adapter.
 
 ```sh
@@ -650,9 +707,17 @@ The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Obj
 
 The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. It checks both camera clocks and the first sample of each contact against the same exposure.
 
-The [three animated loops](../../docs/showcase.md#continuous-loops) each have an exact WebP path and Git blob pin. To replace one, inspect the decoded 4K master and the preview across frame 79 into frame 0, verify all 80 pictures and the endless repeat setting, then compare `git hash-object -- docs/assets/floki-signal.webp` with the corresponding entry in [the source inventory](source_audit.blood). Use the matching filename for each film. The audit rejects swapped pins and unknown paths.
+The [three animated loops](../../docs/showcase.md#continuous-loops) each have an exact WebP path and Git blob pin. To replace one, inspect the decoded 4K master and the preview across frame 79 into frame 0, verify all 80 pictures and the endless repeat setting, then compare `git hash-object -- docs/assets/floki-signal.webp` with the corresponding entry in [the source inventory](source_audit.blood). Use the matching filename for each film. The audit rejects swapped pins and unknown paths. Apply the same review to all 60 frames of each [physics study](../../docs/showcase.md#physics-studies), including the start of the next trial.
 
 The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
+
+### Source standards
+
+Run `./floki check-standards tree.txt` from the same clean checkout. The [source audit](source_audit.blood) validates the inventory before it reads the listed Blood files from disk. It reports the file and folder counts and a sorted list of size findings. A public test declaration reports its line number in `observed`. Any finding produces a nonzero exit.
+
+Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them.
+
+To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings.
 
 ## Review a Windows v1 frame plan
 
