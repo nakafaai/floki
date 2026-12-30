@@ -522,6 +522,15 @@ floki showcase cinema conform take --plan-sha256 PLAN optics frames sound --soun
 floki showcase cinema export manifest.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0
 ```
 
+To publish a continuous [excerpt](showcase_excerpt.blood), capture only its original frame numbers in a fresh directory at 32 samples per pixel. Pass the same `--excerpt FIRST COUNT` on both commands. Use at least 20 frames and a multiple of ten to fit the loudness meter and closed encoder groups. Omitting the selector requires the entire film.
+
+For example, frames 230 through 309 include the release at frame 270. Conform checks the original simulation ticks, all four exposures and the full recording manifest. It selects stereo pairs 368,000 through 495,999, applies a 10 ms taper at each end and measures the excerpt at -14 LUFS. The movie starts at zero while the manifest keeps the original frame and sample numbers.
+
+```sh
+floki showcase cinema conform take --plan-sha256 PLAN optics frames sound --sound-sha256 SOUND excerpt.json --excerpt 230 80
+floki showcase cinema export excerpt.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0 --excerpt 230 80
+```
+
 ## Mix the recorded harbor cues
 
 The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
