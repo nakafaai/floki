@@ -8,6 +8,14 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+## Record a decision and replay both outcomes
+
+Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `escape` does not exist. The command records the player's route and an alternate decision at the same seed. It restores a checkpoint in each simulation and checks the resulting state against continuous play. The JSON response includes `plan_sha256`. Keep this value separately from the directory.
+
+Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof_command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
+
+Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
@@ -22,7 +30,7 @@ During each active tick the [contact measurement](torture_cloth_metrics.blood) i
 
 ## Built-in module help
 
-Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
+Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `proof`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters with units and ranges, commands, and one verified example. The `--json` option returns the same structured `HelpTopic` record. An unknown topic exits 2 and includes a `"fix"` field in JSON mode.
 
 ## Replay the signal house escape
 
@@ -150,6 +158,10 @@ Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a war
 Run `./floki daemon --preview examples/room.json --name lab [--state FILE] [--read-only] [--port PORT] [--web-only]` to start the Phase G1 [Live Companion](../companion/README.md) bound strictly to `127.0.0.1`. It emits one JSON readiness line on stdout and serves the dark-mode responsive inspector (`GET /`), Bevy-BRP-inspired JSON-RPC 2.0 stepping/scene/telemetry/pin protocol (`POST /rpc`), SSE event stream (`GET /events`), and readiness status (`GET /health`). Pass `--port 0` for an ephemeral loopback port, `--web-only` to run headless without opening a native window, and `--read-only` to enforce a single read-only state across server config and RPC dispatch so `feedback.pin` never writes to disk.
 
 Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
+
+## Stop the ferry winch
+
+At the [ferry winch](proof_warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof_warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
 
 ## Migrate a mouth pose
 
@@ -308,9 +320,19 @@ For `mineral_reflection`, the [camera control](solar_check.blood) places black s
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
+## Take off and meet the patrol boat
+
+The [trainer](proof_convoy.blood) accelerates on four wheels. Its gear transfers road impulses into the aircraft. Pull up at tick 221 and ease at tick 372. Hold the starboard aileron for 132 ticks at tick 504 or delay the turn until tick 792. At the first abeam crossing, the aircraft must be airborne and unstalled, at least 6 m high, within 4 m horizontally and within 12.5 m of the vessel. Seed 4197 reaches the corridor at tick 1,165. The late turn misses it.
+
+Each [scene](proof_convoy_scene.blood) records the flight controls, wheel loads, camera and the displaced sea under the moving hull and propeller. Restore the ground roll, climb and approach from ticks 160, 480 and 960 to check each remaining input sequence against the full take.
+
 ## Follow a tow release with two cameras
 
 [The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
+
+## Check contact after the release
+
+The [hawser solver](proof_beacon_contact.blood) sweeps the tension spans, fitted braid and free eye against both moving vessels at 240 Hz. Contact transfers linear and angular impulse. The [clearance tests](proof_beacon_contact_tests.blood) cover each tick and all four shutter samples of every frame on the release and hold routes.
 
 ## Reproduce a five-second film study
 
@@ -367,13 +389,17 @@ floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 -
 
 ## Mix the recorded harbor cues
 
-The [sound mixer](showcase_sound.blood) places the machinery, water and Foley stems on the same 48 kHz stereo clock as the rescue. At frame 270, the hook and relay meet at stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the float master for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
+The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
 
 ## Encode a Windows test pair
 
 Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
 
 Invalid arguments return 2 before device selection. A hardware, write or verification failure returns 1. Treat any partial directory as diagnostic data. Keep it separate from a fresh retry. Exit 0 still requires independent decoding before judging the result.
+
+## Assemble a 4K showcase master
+
+The [delivery path](showcase_delivery.blood) checks the [ordered frame list](showcase_delivery_input.blood), the adapter identity and the stereo PCM digest before encoding. The 18, 24 and 35 second cuts use 540, 720 and 1,050 frames at 3,840 × 2,160. Each frame accounts for 1,600 stereo pairs at 48 kHz. The [encoder](showcase_delivery_encode.blood) processes groups of ten frames and checks the H.264 packet order across groups. The [movie writer](showcase_delivery_movie.blood) rereads the QuickTime master and verifies the PCM bytes. Decode the distribution copy separately to check picture and sound together.
 
 ## Inspect an Apple device
 
