@@ -16,6 +16,15 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 - **Tetrahedral soft bodies (`tet_soft.blood`):** 3D Stable Neo-Hookean FEM (`Young's modulus` Pa, `Poisson's ratio`, density `kg/m^3`, deformation gradient `F`, `J = det(F)`, shifted Lame parameters `mu`/`lambda`) with implicit projected-Newton integration, strict inversion protection (`det(F) > 0`), volume preservation, and `floki_sim_core` barrier contact + two-way `CouplingImpulse` emission on `PhysicsChannel.SoftBody`.
 - **Cosserat elastic rod hair and fur (`cosserat_hair.blood`):** unit-quaternion Cosserat rod segments with stretch/shear and Darboux bend/twist stiffness, kinematic moving root attachment, aerodynamic drag, wetness mass scaling, solid obstacle barrier contact, and two-way `CouplingImpulse` emission on `PhysicsChannel.Hair`.
 
+## Check curved fabric and strands
+
+Build [bending hinges](bend/hinges.blood) from oriented triangle pairs with material coordinates. The squared normal chord measures the change from each rest fold. The exact gradient includes the change in the edge frame. [Sparse blocks](bend/stiffness.blood) and the matrix-free product use the positive semidefinite Gauss-Newton approximation. A collapsed face invalidates the evaluation.
+
+[Winding queries](untangle/winding.blood) use signed solid angles near an oriented surface and area dipoles in the far field. A threshold of 0.5 assumes a closed, outward-oriented mesh. The [contour reference](untangle/contours.blood) handles transverse intersections between nonadjacent triangles. It excludes coplanar overlap.
+
+[Strand packing](hair/layout.blood) sorts by decreasing segment count with input order breaking ties. Supply root targets in original input order. The [binary64 reference](hair/reference.blood) projects stretch, shear, bend and twist, clamps against skin planes and applies Coulomb impulses to neighboring lanes. That adjacency models a bundle with known neighbors.
+
+
 ## Solve transverse cloth contact
 
 A [layer grid](layer.blood) tracks normal motion on registered material charts. Fixed folds and opposing panels share a contact normal. The solve preserves sheet ordering and limits stretch on each link. It assumes correspondence in the tangent plane, so it cannot model arbitrary sliding. The [device kernels](layer_kernels.blood) advance one tick at a time and preserve the last completed state across batches.

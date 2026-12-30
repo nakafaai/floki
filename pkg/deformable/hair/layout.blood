@@ -1,0 +1,434 @@
+/// Length-sorted warp-lane SoA Cosserat elastic rod hair and fur
+/// worker (Kugelstadt and Schomer 2016).
+///
+/// Layout:
+/// - Strands are sorted by segment count and grouped into blocks of `lanes`
+///   strands. Each block reserves a row range starting at `off[block]`.
+/// - Every packed component lives at
+///   `((off[block] + row) * C + c) * lanes + lane`
+///   so the `lanes` strands of one block are contiguous for each row and
+///   component (warp-lane coalesced SoA).
+/// - Unit-quaternion Darboux bend/twist, wetness mass multiplier, skin contact
+///   plane guards, and Coulomb inter-fiber shear friction are evaluated on the
+///   packed layout.
+/// - The deterministic binary64 CPU oracle mirrors `cosserat_hair.blood` so
+///   that single-strand, friction-free, plane-free steps match the reference
+///   solver.
+namespace floki_deformable
+
+/// Component counts for the packed warp-lane SoA buffers.
+pub const HAIR_WARP_POSITION_COMPONENTS: u64 = 3
+pub const HAIR_WARP_VELOCITY_COMPONENTS: u64 = 3
+pub const HAIR_WARP_ORIENTATION_COMPONENTS: u64 = 4
+pub const HAIR_WARP_ANGULAR_COMPONENTS: u64 = 3
+pub const HAIR_WARP_REST_LENGTH_COMPONENTS: u64 = 1
+pub const HAIR_WARP_DARBOUX_COMPONENTS: u64 = 3
+pub const HAIR_WARP_MASS_COMPONENTS: u64 = 1
+
+/// Lane-coalesced strand block index:
+/// `((off_block + row) * components + component) * lanes + lane`.
+pub fn warp_lane_index(
+    off_block: u64,
+    row: u64,
+    component: u64,
+    components: u64,
+    lanes: u64,
+    lane: u64,
+) -> u64 {
+    ((off_block + row) * components + component) * lanes + lane
+}
+
+/// Skin contact plane guard. Active particles must remain on the positive side
+/// `dot(normal, p) - offset >= clearance_m`.
+@derive(Copy, Eq)
+pub struct HairSkinPlane {
+    pub normal: floki_math.Vec3
+    pub offset: f64
+    pub clearance_m: f64 = 0.0
+}
+
+/// Coulomb inter-fiber shear friction parameters.
+@derive(Copy, Eq)
+pub struct HairCoulombFriction {
+    pub coefficient: f64 = 0.0
+    pub contact_margin_m: f64 = 0.0
+    pub normal_stiffness_n_m: f64 = 50.0
+}
+
+/// Per-strand metadata in sorted block-lane order.
+pub struct WarpLaneStrand {
+    pub original_id: u32
+    pub body_id: u32
+    pub strand_id: u32
+    pub segments: u32
+    pub block: u32
+    pub lane: u32
+    pub local_root_pos: floki_math.Vec3
+    pub local_root_rot: floki_math.Quat
+    pub root: RootTransform
+    pub material: CosseratHairMaterial
+    pub wetness: f64
+    pub tick: u64
+    pub barrier: floki_sim_core.BarrierParams
+    pub budget: floki_sim_core.SolverBudget
+}
+
+/// Packed warp-lane SoA hair state with deterministic CPU oracle.
+pub struct WarpLaneHair {
+    pub lanes: u32
+    pub block_offsets: Vec<u64>
+    pub block_rows: Vec<u64>
+    pub block_strand_starts: Vec<u64>
+    pub block_strand_counts: Vec<u64>
+    pub strands: Vec<WarpLaneStrand>
+    pub positions: Vec<f64>
+    pub velocities: Vec<f64>
+    pub dry_masses: Vec<f64>
+    pub orientations: Vec<f64>
+    pub angular_vels: Vec<f64>
+    pub rest_lengths: Vec<f64>
+    pub rest_darboux: Vec<f64>
+}
+
+/// Per-tick warp-lane hair summary mirroring `HairStepSummary`.
+@derive(Copy, Eq)
+pub struct HairGpuStepSummary {
+    pub tick: u64
+    pub max_quat_norm_err: f64
+    pub min_skin_gap: f64
+    pub total_twist_rad: f64
+    pub effective_mass_kg: f64
+    pub kinetic_energy: f64
+}
+
+priv fn hair_zero() -> floki_math.Vec3 {
+    floki_math.vec3(0.0, 0.0, 0.0)
+}
+
+priv fn hair_get_vec3(data: [f64], off: u64, row: u64, components: u64, lanes: u64, lane: u64) -> floki_math.Vec3 {
+    let i0 = warp_lane_index(off, row, 0, components, lanes, lane)
+    let i1 = warp_lane_index(off, row, 1, components, lanes, lane)
+    let i2 = warp_lane_index(off, row, 2, components, lanes, lane)
+    floki_math.vec3(data[i0], data[i1], data[i2])
+}
+
+priv fn hair_set_vec3(
+    mut data: Vec<f64>,
+    off: u64,
+    row: u64,
+    components: u64,
+    lanes: u64,
+    lane: u64,
+    v: floki_math.Vec3,
+) {
+    data[warp_lane_index(off, row, 0, components, lanes, lane)] = v.x
+    data[warp_lane_index(off, row, 1, components, lanes, lane)] = v.y
+    data[warp_lane_index(off, row, 2, components, lanes, lane)] = v.z
+}
+
+priv fn hair_get_quat(data: [f64], off: u64, row: u64, lanes: u64, lane: u64) -> floki_math.Quat {
+    let i0 = warp_lane_index(off, row, 0, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    let i1 = warp_lane_index(off, row, 1, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    let i2 = warp_lane_index(off, row, 2, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    let i3 = warp_lane_index(off, row, 3, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    floki_math.Quat { x: data[i0], y: data[i1], z: data[i2], w: data[i3] }
+}
+
+priv fn hair_set_quat(
+    mut data: Vec<f64>,
+    off: u64,
+    row: u64,
+    lanes: u64,
+    lane: u64,
+    q: floki_math.Quat,
+) {
+    data[warp_lane_index(off, row, 0, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.x
+    data[warp_lane_index(off, row, 1, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.y
+    data[warp_lane_index(off, row, 2, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.z
+    data[warp_lane_index(off, row, 3, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.w
+}
+
+priv fn hair_get_scalar(data: [f64], off: u64, row: u64, lanes: u64, lane: u64) -> f64 {
+    data[warp_lane_index(off, row, 0, HAIR_WARP_MASS_COMPONENTS, lanes, lane)]
+}
+
+priv fn hair_set_scalar(mut data: Vec<f64>, off: u64, row: u64, lanes: u64, lane: u64, value: f64) {
+    data[warp_lane_index(off, row, 0, HAIR_WARP_MASS_COMPONENTS, lanes, lane)] = value
+}
+
+priv fn hair_lanes_ok(lanes: u32) -> bool {
+    lanes >= 1 && lanes <= 64
+}
+
+/// Pack Cosserat strands into length-sorted warp-lane blocks.
+pub fn pack_warp_lane_hair(strands: [CosseratHair], lanes: u32) -> WarpLaneHair fails { Error } {
+    if !hair_lanes_ok(lanes) { fail .InvalidParam { field: "hair.lanes" } }
+    let n = strands.len()
+    if n == 0 || n > 4194240 { fail .InvalidTopology { field: "hair.strands" } }
+    for hair in strands {
+        let segments = hair.orientations.len()
+        let n_pts = segments + 1
+        if segments == 0 || segments > 4096 || hair.positions.len() != n_pts || hair.velocities.len() != n_pts ||
+            hair.dry_masses.len() != n_pts || hair.angular_vels.len() != segments ||
+            hair.rest_lengths.len() != segments ||
+            (segments > 1 && hair.rest_darboux.len() != segments - 1) ||
+            (segments == 1 && !hair.rest_darboux.is_empty()) {
+            fail .InvalidTopology { field: "hair.strand_lengths" }
+        }
+        if !std.f64.is_finite(hair.wetness) || hair.wetness < 0.0 || hair.wetness > 1.0 ||
+            !std.f64.is_finite(hair.material.diameter_m) || hair.material.diameter_m <= 0.0 ||
+            !std.f64.is_finite(hair.material.linear_density_kg_m) || hair.material.linear_density_kg_m <= 0.0 {
+            fail .InvalidParam { field: "hair.material" }
+        }
+        if !hair.root.position.is_finite() || !hair.local_root_pos.is_finite() {
+            fail .NonFinite { field: "hair.root" }
+        }
+        if hair.tick != strands[0].tick || hair.tick == std.u64.MAX { fail .ClockOverflow }
+        for m in hair.dry_masses {
+            if !std.f64.is_finite(m) || m <= 0.0 { fail .InvalidParam { field: "hair.mass" } }
+        }
+        for q in hair.orientations { check_hair_rotation(q)? }
+        check_hair_rotation(hair.root.rotation)?
+        check_hair_rotation(hair.local_root_rot)?
+        for v in hair.angular_vels { if !v.is_finite() { fail .NonFinite { field: "hair.omega" } } }
+        for v in hair.rest_darboux { if !v.is_finite() { fail .NonFinite { field: "hair.rest" } } }
+        for p in hair.positions {
+            if !p.is_finite() { fail .NonFinite { field: "hair.positions" } }
+        }
+        for v in hair.velocities {
+            if !v.is_finite() { fail .NonFinite { field: "hair.velocities" } }
+        }
+        for l in hair.rest_lengths {
+            if !std.f64.is_finite(l) || l <= 0.0 { fail .InvalidParam { field: "hair.rest_length" } }
+        }
+    }
+    let order = Vec.with_capacity<u32>(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    order.sort_by { ia, ib =>
+        let sa = strands[ia.to_u64()].orientations.len()
+        let sb = strands[ib.to_u64()].orientations.len()
+        if sa > sb { .Less } else if sa < sb { .Greater } else { ia.cmp(ib) }
+    }
+    let lanes_u64 = lanes.to_u64()
+    let block_count = (n + lanes_u64 - 1) / lanes_u64
+    let block_offsets = Vec.with_capacity<u64>(block_count)
+    let block_rows = Vec.with_capacity<u64>(block_count)
+    let block_starts = Vec.with_capacity<u64>(block_count)
+    let block_counts = Vec.with_capacity<u64>(block_count)
+    let total_rows = 0u64
+    for b in 0..block_count {
+        let start = b * lanes_u64
+        let count = std.num.min(lanes_u64, n - start)
+        let max_segments = 0u64
+        for k in start..start + count {
+            let seg = strands[order[k].to_u64()].orientations.len()
+            if seg > max_segments { max_segments = seg }
+        }
+        let rows = max_segments + 1
+        block_offsets.push(total_rows)
+        block_rows.push(rows)
+        block_starts.push(start)
+        block_counts.push(count)
+        total_rows += rows
+    }
+    let total_slots = total_rows * lanes_u64
+    if total_slots > 16777216 { fail .InvalidParam { field: "hair.slots" } }
+    let positions = Vec.filled<f64>(total_slots * HAIR_WARP_POSITION_COMPONENTS, 0.0)
+    let velocities = Vec.filled<f64>(total_slots * HAIR_WARP_VELOCITY_COMPONENTS, 0.0)
+    let dry_masses = Vec.filled<f64>(total_slots * HAIR_WARP_MASS_COMPONENTS, 0.0)
+    let orientations = Vec.filled<f64>(total_slots * HAIR_WARP_ORIENTATION_COMPONENTS, 0.0)
+    let angular_vels = Vec.filled<f64>(total_slots * HAIR_WARP_ANGULAR_COMPONENTS, 0.0)
+    let rest_lengths = Vec.filled<f64>(total_slots * HAIR_WARP_REST_LENGTH_COMPONENTS, 0.0)
+    let rest_darboux = Vec.filled<f64>(total_slots * HAIR_WARP_DARBOUX_COMPONENTS, 0.0)
+    let meta = Vec.with_capacity<WarpLaneStrand>(n)
+    for k in 0..n {
+        let original = order[k].to_u64()
+        let hair = strands[original]
+        let segments = hair.orientations.len()
+        let n_pts = segments + 1
+        let block = k / lanes_u64
+        let lane = k % lanes_u64
+        let off = block_offsets[block]
+        meta.push(WarpLaneStrand {
+            original_id: original.to_u32(),
+            body_id: hair.body_id,
+            strand_id: hair.strand_id,
+            segments: segments.to_u32(),
+            block: block.to_u32(),
+            lane: lane.to_u32(),
+            local_root_pos: hair.local_root_pos,
+            local_root_rot: hair.local_root_rot,
+            root: hair.root,
+            material: hair.material.clone(),
+            wetness: hair.wetness,
+            tick: hair.tick,
+            barrier: hair.barrier,
+            budget: hair.budget,
+        })
+        for row in 0..n_pts {
+            let p = hair.positions[row]
+            let v = hair.velocities[row]
+            hair_set_vec3(mut positions, off, row, HAIR_WARP_POSITION_COMPONENTS, lanes_u64, lane, p)
+            hair_set_vec3(mut velocities, off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes_u64, lane, v)
+            hair_set_scalar(mut dry_masses, off, row, lanes_u64, lane, hair.dry_masses[row])
+        }
+        for row in 0..segments {
+            let q = hair.orientations[row]
+            let w = hair.angular_vels[row]
+            hair_set_quat(mut orientations, off, row, lanes_u64, lane, q)
+            hair_set_vec3(mut angular_vels, off, row, HAIR_WARP_ANGULAR_COMPONENTS, lanes_u64, lane, w)
+            hair_set_scalar(mut rest_lengths, off, row, lanes_u64, lane, hair.rest_lengths[row])
+        }
+        if segments > 1 {
+            for row in 0..segments - 1 {
+                let kappa = hair.rest_darboux[row]
+                hair_set_vec3(mut rest_darboux, off, row, HAIR_WARP_DARBOUX_COMPONENTS, lanes_u64, lane, kappa)
+            }
+        }
+    }
+    WarpLaneHair {
+        lanes,
+        block_offsets,
+        block_rows,
+        block_strand_starts: block_starts,
+        block_strand_counts: block_counts,
+        strands: meta,
+        positions,
+        velocities,
+        dry_masses,
+        orientations,
+        angular_vels,
+        rest_lengths,
+        rest_darboux,
+    }
+}
+
+/// Read a packed position component.
+pub fn WarpLaneHair.position_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.positions.view_of(), off, row, HAIR_WARP_POSITION_COMPONENTS, lanes, lane)
+}
+
+/// Read a packed velocity component.
+pub fn WarpLaneHair.velocity_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane)
+}
+
+/// Read a packed segment orientation.
+pub fn WarpLaneHair.orientation_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Quat {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_quat(hair.orientations.view_of(), off, row, lanes, lane)
+}
+
+/// Read a packed segment angular velocity.
+pub fn WarpLaneHair.angular_velocity_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.angular_vels.view_of(), off, row, HAIR_WARP_ANGULAR_COMPONENTS, lanes, lane)
+}
+
+/// Read a packed rest length.
+pub fn WarpLaneHair.rest_length_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair.rest_lengths[warp_lane_index(off, row, 0, HAIR_WARP_REST_LENGTH_COMPONENTS, lanes, lane)]
+}
+
+/// Read a packed rest Darboux curvature.
+pub fn WarpLaneHair.rest_darboux_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.rest_darboux.view_of(), off, row, HAIR_WARP_DARBOUX_COMPONENTS, lanes, lane)
+}
+
+/// Wetness mass multiplier `1 + wetness * wet_mass_multiplier`.
+pub fn WarpLaneHair.wet_mass_scale(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    1.0 + strand.wetness * strand.material.wet_mass_multiplier
+}
+
+/// Effective wet-scaled mass of one packed strand in kg.
+pub fn WarpLaneHair.effective_mass_kg(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    let scale = hair.wet_mass_scale(sorted_index)
+    let n_pts = strand.segments.to_u64() + 1
+    let m = 0.0
+    for row in 0..n_pts {
+        m += hair_get_scalar(hair.dry_masses.view_of(), off, row, lanes, lane) * scale
+    }
+    m
+}
+
+/// Sum of absolute inter-segment axial twist angles for one packed strand.
+pub fn WarpLaneHair.total_abs_twist_rad(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let ns = strand.segments.to_u64()
+    if ns <= 1 { return 0.0 }
+    let acc = 0.0
+    for s in 0..(ns - 1) {
+        let qa = hair.orientation_at(sorted_index, s)
+        let qb = hair.orientation_at(sorted_index, s + 1)
+        let rel = qa.conjugate().mul(qb)
+        let rot = quat_log_vec(rel)
+        acc += std.f64.abs(rot.z)
+    }
+    acc
+}
+
+/// Maximum quaternion norm error across all active segment orientations.
+pub fn WarpLaneHair.max_quat_norm_error(hair: WarpLaneHair) -> f64 {
+    let worst = 0.0
+    for si in 0..hair.strands.len() {
+        let strand: view WarpLaneStrand = hair.strands[si]
+        for s in 0..strand.segments.to_u64() {
+            let q = hair.orientation_at(si, s)
+            let err = std.f64.abs(quat_norm(q) - 1.0)
+            if err > worst { worst = err }
+        }
+    }
+    worst
+}
+
+/// Total translational kinetic energy of one packed strand in joules.
+pub fn WarpLaneHair.kinetic_energy(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    let scale = hair.wet_mass_scale(sorted_index)
+    let n_pts = strand.segments.to_u64() + 1
+    let ke = 0.0
+    for row in 0..n_pts {
+        let m = hair_get_scalar(hair.dry_masses.view_of(), off, row, lanes, lane)
+        let v = hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane)
+        ke += 0.5 * (m * scale) * v.dot(v)
+    }
+    ke
+}
+
+
+priv fn check_hair_rotation(q: floki_math.Quat) fails { Error } {
+    let n = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w
+    if !std.f64.is_finite(n) || std.f64.abs(n - 1.0) > 1e-6 {
+        fail .InvalidParam { field: "hair.rotation" }
+    }
+}

@@ -1,0 +1,489 @@
+namespace floki_deformable
+
+/// HLSL Shader Model 6.6 and Metal 3 MSL entry names.
+pub const HAIR_HLSL_PROFILE: str = "cs_6_6"
+pub const HAIR_HLSL_PREDICT_ENTRY: str = "floki_hair_predict"
+pub const HAIR_HLSL_SOLVE_ENTRY: str = "floki_hair_solve"
+pub const HAIR_HLSL_INTEGRATE_ENTRY: str = "floki_hair_integrate"
+pub const HAIR_HLSL_FRICTION_ENTRY: str = "floki_hair_coulomb_friction"
+pub const HAIR_MSL_PREDICT_ENTRY: str = "floki_hair_predict"
+pub const HAIR_MSL_SOLVE_ENTRY: str = "floki_hair_solve"
+pub const HAIR_MSL_INTEGRATE_ENTRY: str = "floki_hair_integrate"
+pub const HAIR_MSL_FRICTION_ENTRY: str = "floki_hair_coulomb_friction"
+
+priv const HAIR_TYPES: str = """
+// Floki length-sorted warp-lane Cosserat hair ABI.
+// Layout: ((off[block] + row) * C + c) * lanes + lane.
+struct HairPass {
+    uint block_count;
+    uint strand_count;
+    uint lanes;
+    uint iterations;
+    float dt;
+    float gravity_x;
+    float gravity_y;
+    float gravity_z;
+    float wind_x;
+    float wind_y;
+    float wind_z;
+    float friction_mu;
+    float friction_margin;
+    float friction_stiffness;
+    float pad0;
+    float pad1;
+    uint plane_count;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+};
+struct HairPlane {
+    float nx; float ny; float nz; float offset;
+    float clearance; float pad0; float pad1; float pad2;
+};
+struct HairStrand {
+    uint block;
+    uint lane;
+    uint segments;
+    uint points;
+    float wetness;
+    float wet_multiplier;
+    float diameter;
+    float linear_density;
+    float k_stretch;
+    float k_shear;
+    float k_bend;
+    float k_twist;
+    float damping;
+    float angular_damping;
+    float air_density;
+    float drag_normal;
+    float drag_tangent;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+struct HairBlock {
+    uint off;
+    uint rows;
+    uint start;
+    uint count;
+};
+"""
+
+priv const HAIR_FUNCS: str = """
+// Lane-coalesced strand block address.
+uint hair_lane_index(uint off_block, uint row, uint component, uint components, uint lanes, uint lane) {
+    return ((off_block + row) * components + component) * lanes + lane;
+}
+float4 hair_quat_mul(float4 a, float4 b) {
+    return float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+}
+float4 hair_quat_conj(float4 a) {
+    return float4(-a.x, -a.y, -a.z, a.w);
+}
+float4 hair_quat_normalize(float4 q) {
+    float n = sqrt(dot(q, q));
+    if (!(n > 1.0e-15f)) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    return q / n;
+}
+float4 hair_quat_exp(float3 theta) {
+    float angle = length(theta);
+    if (angle < 1.0e-8f) {
+        float h = 0.5f * angle;
+        float s = 0.5f * (1.0f - (h * h) / 6.0f);
+        return hair_quat_normalize(float4(theta * s, 1.0f - 0.5f * h * h));
+    }
+    float half_angle = 0.5f * angle;
+    float s = sin(half_angle) / angle;
+    return hair_quat_normalize(float4(theta * s, cos(half_angle)));
+}
+float3 hair_quat_log(float4 q) {
+    float4 u = hair_quat_normalize(q);
+    float s = u.w < 0.0f ? -1.0f : 1.0f;
+    float3 v = u.xyz * s;
+    float vw = u.w * s;
+    float vn = length(v);
+    if (vn < 1.0e-10f) return 2.0f * v;
+    float angle = 2.0f * atan2(vn, vw);
+    return v * (angle / vn);
+}
+float3 hair_quat_rotate_z(float4 q) {
+    return float3(
+        2.0f * (q.x * q.z + q.w * q.y),
+        2.0f * (q.y * q.z - q.w * q.x),
+        1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+}
+float3 hair_darboux(float4 qa, float4 qb, float avg_len) {
+    float4 rel = hair_quat_mul(hair_quat_conj(qa), qb);
+    float hemi = rel.w < 0.0f ? -1.0f : 1.0f;
+    float scale = (2.0f * hemi) / max(avg_len, 1.0e-9f);
+    return rel.xyz * scale;
+}
+float hair_wet_mass_scale(float wetness, float multiplier) {
+    return 1.0f + wetness * multiplier;
+}
+float3 hair_skin_plane_guard(float3 p, float3 n, float offset, float clearance) {
+    float gap = dot(n, p) - offset;
+    if (gap < clearance) return p + n * (clearance - gap);
+    return p;
+}
+float3 hair_coulomb_friction(float3 v_rel, float3 normal, float mu, float j_n, float m_eff) {
+    float v_n = dot(v_rel, normal);
+    float3 v_t = v_rel - normal * v_n;
+    float vt = length(v_t);
+    if (!(vt > 1.0e-14f) || !(j_n > 0.0f)) return float3(0.0f, 0.0f, 0.0f);
+    float j_t = min(m_eff * vt, mu * j_n);
+    return -v_t * (j_t / vt);
+}
+"""
+
+priv const HAIR_PREDICT_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count) return;
+    HairStrand s = strands[block * job.lanes + lane];
+    uint off = b.off;
+    float wet_scale = hair_wet_mass_scale(s.wetness, s.wet_multiplier);
+    for (uint row = 0u; row < b.rows; ++row) {
+        uint ip0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint ip1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint ip2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        float3 p = float3(positions[ip0], positions[ip1], positions[ip2]);
+        float3 v = float3(velocities[ip0], velocities[ip1], velocities[ip2]);
+        uint iq0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+        uint iq1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+        uint iq2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+        uint iq3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+        float4 q = float4(orientations[iq0], orientations[iq1], orientations[iq2], orientations[iq3]);
+        uint im = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+        float inv_m = row == 0u ? 0.0f : 1.0f / max(dry_masses[im] * wet_scale, 1.0e-12f);
+        float3 wind = float3(job.wind_x, job.wind_y, job.wind_z);
+        float3 gravity = float3(job.gravity_x, job.gravity_y, job.gravity_z);
+        float3 dir = hair_quat_rotate_z(q);
+        float3 v_rel = v - wind;
+        float3 v_par = dir * dot(v_rel, dir);
+        float3 v_perp = v_rel - v_par;
+        float3 drag = v_perp * (-0.5f * s.air_density * s.diameter * s.drag_normal * length(v_perp))
+            + v_par * (-0.5f * s.air_density * s.diameter * s.drag_tangent * length(v_par));
+        float3 p_pred = p + job.dt * v + job.dt * job.dt * (gravity + drag * inv_m);
+        if (row > 0u) {
+            for (uint pi = 0u; pi < job.plane_count; ++pi) {
+                HairPlane pl = planes[pi];
+                p_pred = hair_skin_plane_guard(p_pred, float3(pl.nx, pl.ny, pl.nz), pl.offset, pl.clearance);
+            }
+        }
+        float3 w = float3(angular_vels[ip0], angular_vels[ip1], angular_vels[ip2]);
+        float4 q_pred = hair_quat_normalize(hair_quat_mul(hair_quat_exp(w * job.dt), q));
+        uint op0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint op1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint op2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        uint oq0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+        uint oq1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+        uint oq2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+        uint oq3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+        predicted_positions[op0] = p_pred.x;
+        predicted_positions[op1] = p_pred.y;
+        predicted_positions[op2] = p_pred.z;
+        predicted_orientations[oq0] = q_pred.x;
+        predicted_orientations[oq1] = q_pred.y;
+        predicted_orientations[oq2] = q_pred.z;
+        predicted_orientations[oq3] = q_pred.w;
+    }
+"""
+
+priv const HAIR_SOLVE_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count) return;
+    HairStrand s = strands[block * job.lanes + lane];
+    uint off = b.off;
+    float wet_scale = hair_wet_mass_scale(s.wetness, s.wet_multiplier);
+    for (uint iter = 0u; iter < job.iterations; ++iter) {
+        for (uint row = 0u; row + 1u < b.rows; ++row) {
+            uint a0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+            uint a1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+            uint a2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+            uint b0 = hair_lane_index(off, row + 1u, 0u, 3u, job.lanes, lane);
+            uint b1 = hair_lane_index(off, row + 1u, 1u, 3u, job.lanes, lane);
+            uint b2 = hair_lane_index(off, row + 1u, 2u, 3u, job.lanes, lane);
+            uint qa0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+            uint qa1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+            uint qa2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+            uint qa3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+            uint qb0 = hair_lane_index(off, row + 1u, 0u, 4u, job.lanes, lane);
+            uint qb1 = hair_lane_index(off, row + 1u, 1u, 4u, job.lanes, lane);
+            uint qb2 = hair_lane_index(off, row + 1u, 2u, 4u, job.lanes, lane);
+            uint qb3 = hair_lane_index(off, row + 1u, 3u, 4u, job.lanes, lane);
+            uint il = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+            uint im0 = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+            uint im1 = hair_lane_index(off, row + 1u, 0u, 1u, job.lanes, lane);
+            float3 p0 = float3(predicted_positions[a0], predicted_positions[a1], predicted_positions[a2]);
+            float3 p1 = float3(predicted_positions[b0], predicted_positions[b1], predicted_positions[b2]);
+            float4 q0 = float4(predicted_orientations[qa0], predicted_orientations[qa1],
+                predicted_orientations[qa2], predicted_orientations[qa3]);
+            float4 q1 = float4(predicted_orientations[qb0], predicted_orientations[qb1],
+                predicted_orientations[qb2], predicted_orientations[qb3]);
+            float rest_len = max(rest_lengths[il], 1.0e-6f);
+            float inv_l = 1.0f / rest_len;
+            float w0 = row == 0u ? 0.0f : 1.0f / max(dry_masses[im0] * wet_scale, 1.0e-12f);
+            float w1 = 1.0f / max(dry_masses[im1] * wet_scale, 1.0e-12f);
+            float3 d3 = hair_quat_rotate_z(q0);
+            float3 c_ss = (p1 - p0) * inv_l - d3;
+            float3 c_par = d3 * dot(c_ss, d3);
+            float3 c_perp = c_ss - c_par;
+            float pos_term = (w0 + w1) * inv_l * inv_l;
+            float3 lam_par = c_par * (-1.0f / max(pos_term + s.k_stretch, 1.0e-9f));
+            float3 lam_perp = c_perp * (-1.0f / max(pos_term + s.k_shear, 1.0e-9f));
+            float3 lam = lam_par + lam_perp;
+            if (w0 > 0.0f) p0 -= lam * (w0 * inv_l);
+            p1 += lam * (w1 * inv_l);
+            float3 dtheta = cross(d3, lam_perp) * (s.k_bend * inv_l);
+            q0 = hair_quat_normalize(hair_quat_mul(hair_quat_exp(dtheta), q0));
+            float avg_l = 0.5f * (rest_len + rest_len);
+            float3 omega = hair_darboux(q0, q1, avg_l);
+            float3 d_omega = omega;
+            float3 torque = float3(s.k_bend * d_omega.x, s.k_bend * d_omega.y, s.k_twist * d_omega.z);
+            q0 = hair_quat_normalize(hair_quat_mul(hair_quat_exp(torque * inv_l), q0));
+            q1 = hair_quat_normalize(hair_quat_mul(q1, hair_quat_exp(-torque * inv_l)));
+            if (row > 0u) {
+                for (uint pi = 0u; pi < job.plane_count; ++pi) {
+                    HairPlane pl = planes[pi];
+                    float3 n = float3(pl.nx, pl.ny, pl.nz);
+                    p0 = hair_skin_plane_guard(p0, n, pl.offset, pl.clearance);
+                    p1 = hair_skin_plane_guard(p1, n, pl.offset, pl.clearance);
+                }
+            }
+            predicted_positions[a0] = p0.x;
+            predicted_positions[a1] = p0.y;
+            predicted_positions[a2] = p0.z;
+            predicted_positions[b0] = p1.x;
+            predicted_positions[b1] = p1.y;
+            predicted_positions[b2] = p1.z;
+            predicted_orientations[qa0] = q0.x;
+            predicted_orientations[qa1] = q0.y;
+            predicted_orientations[qa2] = q0.z;
+            predicted_orientations[qa3] = q0.w;
+            predicted_orientations[qb0] = q1.x;
+            predicted_orientations[qb1] = q1.y;
+            predicted_orientations[qb2] = q1.z;
+            predicted_orientations[qb3] = q1.w;
+        }
+    }
+"""
+
+priv const HAIR_INTEGRATE_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count) return;
+    HairStrand s = strands[block * job.lanes + lane];
+    uint off = b.off;
+    float inv_dt = 1.0f / max(job.dt, 1.0e-12f);
+    for (uint row = 0u; row < b.rows; ++row) {
+        uint ip0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint ip1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint ip2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        uint iq0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+        uint iq1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+        uint iq2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+        uint iq3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+        float3 p = float3(predicted_positions[ip0], predicted_positions[ip1], predicted_positions[ip2]);
+        float3 old = float3(positions[ip0], positions[ip1], positions[ip2]);
+        float3 v = (p - old) * inv_dt;
+        for (uint pi = 0u; pi < job.plane_count; ++pi) {
+            HairPlane pl = planes[pi];
+            float3 n = float3(pl.nx, pl.ny, pl.nz);
+            float gap = dot(n, p) - pl.offset;
+            if (gap <= pl.clearance + 1.0e-9f) {
+                float vn = dot(v, n);
+                if (vn < 0.0f) v -= n * vn;
+            }
+        }
+        float4 q = float4(predicted_orientations[iq0], predicted_orientations[iq1],
+            predicted_orientations[iq2], predicted_orientations[iq3]);
+        float4 q_unit = hair_quat_normalize(q);
+        float4 dq = hair_quat_mul(q_unit, hair_quat_conj(float4(
+            orientations[iq0], orientations[iq1], orientations[iq2], orientations[iq3])));
+        float3 w = hair_quat_log(dq) * inv_dt;
+        out_velocities[ip0] = v.x;
+        out_velocities[ip1] = v.y;
+        out_velocities[ip2] = v.z;
+        out_angular_vels[ip0] = w.x;
+        out_angular_vels[ip1] = w.y;
+        out_angular_vels[ip2] = w.z;
+        out_orientations[iq0] = q_unit.x;
+        out_orientations[iq1] = q_unit.y;
+        out_orientations[iq2] = q_unit.z;
+        out_orientations[iq3] = q_unit.w;
+    }
+"""
+
+priv const HAIR_FRICTION_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count || (lane & 1u) != 0u || lane + 1u >= b.count) return;
+    if (job.friction_mu <= 0.0f) return;
+    HairStrand sa = strands[block * job.lanes + lane];
+    HairStrand sb = strands[block * job.lanes + lane + 1u];
+    uint off = b.off;
+    float wet_a = hair_wet_mass_scale(sa.wetness, sa.wet_multiplier);
+    float wet_b = hair_wet_mass_scale(sb.wetness, sb.wet_multiplier);
+    float contact = 0.5f * (sa.diameter + sb.diameter) + job.friction_margin;
+    uint rows = min(b.rows, min(sa.points, sb.points));
+    for (uint row = 0u; row + 1u < rows; ++row) {
+        uint a0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint a1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint a2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        uint b0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane + 1u);
+        uint b1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane + 1u);
+        uint b2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane + 1u);
+        uint c0 = hair_lane_index(off, row + 1u, 0u, 3u, job.lanes, lane);
+        uint c1 = hair_lane_index(off, row + 1u, 1u, 3u, job.lanes, lane);
+        uint c2 = hair_lane_index(off, row + 1u, 2u, 3u, job.lanes, lane);
+        uint d0 = hair_lane_index(off, row + 1u, 0u, 3u, job.lanes, lane + 1u);
+        uint d1 = hair_lane_index(off, row + 1u, 1u, 3u, job.lanes, lane + 1u);
+        uint d2 = hair_lane_index(off, row + 1u, 2u, 3u, job.lanes, lane + 1u);
+        float3 pa0 = float3(predicted_positions[a0], predicted_positions[a1], predicted_positions[a2]);
+        float3 pa1 = float3(predicted_positions[c0], predicted_positions[c1], predicted_positions[c2]);
+        float3 pb0 = float3(predicted_positions[b0], predicted_positions[b1], predicted_positions[b2]);
+        float3 pb1 = float3(predicted_positions[d0], predicted_positions[d1], predicted_positions[d2]);
+        float3 mid_a = 0.5f * (pa0 + pa1);
+        float3 mid_b = 0.5f * (pb0 + pb1);
+        float3 diff = mid_b - mid_a;
+        float dist = length(diff);
+        if (!(dist < contact) || !(dist > 1.0e-9f)) continue;
+        float3 n = diff / dist;
+        float3 va = float3(out_velocities[a0], out_velocities[a1], out_velocities[a2]);
+        float3 vb = float3(out_velocities[b0], out_velocities[b1], out_velocities[b2]);
+        float3 v_rel = vb - va;
+        uint ima = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+        uint imb = hair_lane_index(off, row, 0u, 1u, job.lanes, lane + 1u);
+        float inv_a = 1.0f / max(dry_masses[ima] * wet_a, 1.0e-12f);
+        float inv_b = 1.0f / max(dry_masses[imb] * wet_b, 1.0e-12f);
+        float m_eff = 1.0f / (inv_a + inv_b);
+        float j_n = job.friction_stiffness * (contact - dist) * job.dt;
+        float3 j_t = hair_coulomb_friction(v_rel, n, job.friction_mu, j_n, m_eff);
+        float3 impulse = n * j_n + j_t;
+        out_velocities[a0] -= impulse.x * inv_a;
+        out_velocities[a1] -= impulse.y * inv_a;
+        out_velocities[a2] -= impulse.z * inv_a;
+        out_velocities[b0] += impulse.x * inv_b;
+        out_velocities[b1] += impulse.y * inv_b;
+        out_velocities[b2] += impulse.z * inv_b;
+    }
+"""
+
+/// HLSL SM 6.6 source for warp-lane predict, solve, integrate, and friction.
+pub fn hair_hlsl_source() -> str {
+    std.text.join([
+        "// Floki warp-lane length-sorted Cosserat hair (HLSL SM 6.6, cs_6_6).\n",
+        HAIR_TYPES,
+        HAIR_FUNCS,
+        "\ncbuffer HairConstants : register(b0) { HairPass job; };\n",
+        "StructuredBuffer<HairBlock> blocks : register(t0);\n",
+        "StructuredBuffer<HairStrand> strands : register(t1);\n",
+        "StructuredBuffer<HairPlane> planes : register(t2);\n",
+        "StructuredBuffer<float> positions : register(t3);\n",
+        "StructuredBuffer<float> velocities : register(t4);\n",
+        "StructuredBuffer<float> dry_masses : register(t5);\n",
+        "StructuredBuffer<float> orientations : register(t6);\n",
+        "StructuredBuffer<float> angular_vels : register(t7);\n",
+        "StructuredBuffer<float> rest_lengths : register(t8);\n",
+        "RWStructuredBuffer<float> predicted_positions : register(u0);\n",
+        "RWStructuredBuffer<float> predicted_orientations : register(u1);\n",
+        "RWStructuredBuffer<float> out_velocities : register(u2);\n",
+        "RWStructuredBuffer<float> out_angular_vels : register(u3);\n",
+        "RWStructuredBuffer<float> out_orientations : register(u4);\n",
+        "\n[numthreads(64, 1, 1)]\nvoid floki_hair_predict(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_PREDICT_BODY,
+        "\n}\n[numthreads(64, 1, 1)]\nvoid floki_hair_solve(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_SOLVE_BODY,
+        "\n}\n[numthreads(64, 1, 1)]\nvoid floki_hair_integrate(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_INTEGRATE_BODY,
+        "\n}\n[numthreads(64, 1, 1)]\nvoid floki_hair_coulomb_friction(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_FRICTION_BODY,
+        "\n}\n",
+    ], "\n")
+}
+
+/// Metal 3 MSL source for warp-lane predict, solve, integrate, and friction.
+pub fn hair_metal_source() -> str {
+    std.text.join([
+        "// Floki warp-lane length-sorted Cosserat hair (Metal 3 MSL).\n",
+        "#include <metal_stdlib>\nusing namespace metal;\n",
+        HAIR_TYPES,
+        HAIR_FUNCS,
+        "\nkernel void floki_hair_predict(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const HairPlane* planes [[buffer(3)]],\n",
+        "    device const float* positions [[buffer(4)]],\n",
+        "    device const float* velocities [[buffer(5)]],\n",
+        "    device const float* dry_masses [[buffer(6)]],\n",
+        "    device const float* orientations [[buffer(7)]],\n",
+        "    device const float* angular_vels [[buffer(8)]],\n",
+        "    device const float* rest_lengths [[buffer(9)]],\n",
+        "    device float* predicted_positions [[buffer(10)]],\n",
+        "    device float* predicted_orientations [[buffer(11)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_PREDICT_BODY,
+        "\n}\n",
+        "kernel void floki_hair_solve(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const HairPlane* planes [[buffer(3)]],\n",
+        "    device const float* dry_masses [[buffer(6)]],\n",
+        "    device const float* rest_lengths [[buffer(9)]],\n",
+        "    device float* predicted_positions [[buffer(10)]],\n",
+        "    device float* predicted_orientations [[buffer(11)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_SOLVE_BODY,
+        "\n}\n",
+        "kernel void floki_hair_integrate(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const HairPlane* planes [[buffer(3)]],\n",
+        "    device const float* positions [[buffer(4)]],\n",
+        "    device const float* orientations [[buffer(7)]],\n",
+        "    device const float* predicted_positions [[buffer(10)]],\n",
+        "    device const float* predicted_orientations [[buffer(11)]],\n",
+        "    device float* out_velocities [[buffer(12)]],\n",
+        "    device float* out_angular_vels [[buffer(13)]],\n",
+        "    device float* out_orientations [[buffer(14)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_INTEGRATE_BODY,
+        "\n}\n",
+        "kernel void floki_hair_coulomb_friction(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const float* dry_masses [[buffer(6)]],\n",
+        "    device const float* predicted_positions [[buffer(10)]],\n",
+        "    device float* out_velocities [[buffer(12)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_FRICTION_BODY,
+        "\n}\n",
+    ], "\n")
+}
