@@ -49,7 +49,11 @@
 
 Bind the drive, spectrum and hull at `t0..2` (Metal 3 to 5) as 16-byte vectors. Rebind the next 32-byte drive at each tick. The two spectrum vectors per mode hold the complex seed, angular frequency, reciprocal wave number and horizontal wave vector. The hull uses 21 vectors. Storage slots `u0..2` (Metal 6 to 8) hold complex rows (88 bytes per node), the surface (48 bytes per node) and frame history. A frame contains 128 little-endian binary32 words followed by N² row-major binary32 elevations. The first 32 words hold the clock, vessel, residual and controls. The other 96 hold eight probes covering the hull, stern, centre and two periodic images.
 
-The [ocean trials](../cli/torture_ocean.blood) advance 1,200 ticks at 240 Hz. O01 uses a 2,000 kg hull at 0.5 m static draft. O02 crosses the tile boundary. O03 through O06 encounter head, beam, following and oblique waves. O07 moves ballast to starboard and O08 drives a raised bow back into the water. The [packed verifier](../cli/torture_ocean_device.blood) checks each returned elevation, probe and six-axis step against the double-precision model at the previous returned pose. The binary32 inverse uses a 2 micrometre convergence bound. [Generator tests](ocean_kernels_tests.blood) check layouts and shared arithmetic. Hardware execution and timing require separate device records.
+The [ocean trials](../cli/torture_ocean.blood) advance 1,200 ticks at 240 Hz. O01 uses a 2,000 kg hull at 0.5 m static draft. O02 crosses the tile boundary. O03 through O06 encounter head, beam, following and oblique waves. O07 moves ballast to starboard and O08 drives a raised bow back into the water.
+
+Each trial retains the original catalog entry and spectrum. Before accepting a CPU frame, the [recorder](../cli/torture_ocean_record.blood) checks every elevation against the solve, samples the surface again and repeats the hull step from the last verified pose. The [packed verifier](../cli/torture_ocean_device.blood) checks each returned elevation, probe and six-axis step at the previous returned pose. It also integrates a separate double-precision trajectory from launch. This bounds accumulated motion even when the error in each step is small. The attitude tolerance uses the catalog position budget at a 2.5 m lever arm.
+
+The binary32 inverse uses a convergence bound of 2 micrometres. [Generator tests](ocean_kernels_tests.blood) check layouts and shared arithmetic. Hardware execution and timing require separate device records.
 
 ## Hillaire (2020) atmospheric sky, volumetric clouds, and ephemeris
 
