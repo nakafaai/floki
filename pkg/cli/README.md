@@ -32,6 +32,12 @@ The [binary history tests](torture_history_tests.blood) exercise the press, whee
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
 
+## Run a physics case on a device
+
+Select one backend and one adapter for each [run](torture_run.blood). On Windows, `floki torture run I07 d3d12 --enable-hardware 0` selects DXGI adapter 0. On Apple silicon, `floki torture run I07 metal --enable-hardware default` selects the default Metal device. Use `C01` for the sheet, `C43` for the opening seam, `I01` through `I08` for contact islands or `O01` through `O08` for the spectral ocean. Append `--strong` only for the intact C43 control. An unsupported case or a rejected device ends the command without a host fallback.
+
+The command writes one JSON record after the queue retires and the physical reader accepts the history. It includes the adapter, program identities, dispatch counters, submission timeline, SHA-256 of the returned bytes and the observed event tick. The strong seam has no split, so its event tick is null. A missing calibration digest means the complete run could not be mapped to the host clock. A single observation cannot establish comparative performance.
+
 ## Compare a resident cloth run
 
 Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture_device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture_timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.
