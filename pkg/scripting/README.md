@@ -26,6 +26,8 @@ Expression trees are limited to 64 levels, including left-associated arithmetic.
 
 ## Capability-gated host sandbox and atomic hot-reload
 
+Both `ModSlot.load` and `call_export_transactional` check declared host signatures. Before publishing events or story changes, a transaction checks its commands together with those already queued in [the world](../graph/world_ecs.blood). A conflicting target rejects the transaction and preserves the earlier queue, VM state and story. The audit log retains the attempted calls. Flush the queue against the same world before applying unrelated changes.
+
 [host_abi.blood](host_abi.blood) bridges sandboxed scripts to engine world state with zero ambient authority:
 
 - **Capability bitmask (`ScriptHostCaps`):** explicit opt-in permissions (`CAP_NONE`, `CAP_READ_ENTITY`, `CAP_MOVE_ENTITY`, `CAP_EMIT_GAME_EVENT`, `CAP_NARRATIVE_READ`, `CAP_NARRATIVE_WRITE`, `CAP_SPAWN_DECAL_EVENT`, `CAP_RNG`) with zero filesystem, network, process, or raw pointer surface. Every host import checks its capability bit first and fails deterministically with `ScriptError.CapabilityDenied { cap }` without mutating world state.
