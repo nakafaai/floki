@@ -113,6 +113,10 @@ The specified tensile load reaches its threshold at tick 120 (0.5 seconds). Rele
 
 Run `blood --frozen test pkg/cli/helio_tests.blood` for replay, motion, audio timing, both camera gates, malformed data and existing-directory rejection.
 
+## Operate the harbor gate together
+
+In the [two-player relay](proof_relay.blood), each operator walks to a winch. Both must hold it for the gate to open and the boat to pass. The [transport tests](proof_peers_tests.blood) run a real TCP listener and two clients on the loopback interface. Each client supplies 150 controls and checks the confirmed state at tick 1,200. A [separate simulation](proof_relay_link.blood) delays and reorders packets to test corrections and stale input rejection. Loopback does not measure internet latency.
+
 ## Edit a scene or serve an agent
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
