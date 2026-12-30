@@ -45,7 +45,13 @@ The prediction lookback is the rollback window plus input delay plus `MAX_INPUT_
 
 ## Voice and transport simulation
 
-[Voice and transport](transport.blood) provides transmission gating, spatial attenuation and framing for opaque 20 ms voice packets at 48 kHz. `VoiceJitterBuffer` signals missing frames to the caller for concealment. After a target delay of consecutive misses with an empty queue, playout pauses to refill. The receiver checks the 32-bit sample clock before the 16-bit sequence window so concealed frames remain late across a sequence wrap. During refill, a jump beyond the reorder window requires two consecutive packets from the same speaker with matching forward sequence and sample clocks. The first is discarded as a probe. Use a fresh buffer for a different speaker, a reset clock or a gap of half the 32-bit sample range or more. The package performs no Opus or PCM processing.
+[Voice and transport](transport.blood) provides transmission gating, spatial attenuation and framing for opaque 20 ms voice packets at 48 kHz. The package performs no Opus or PCM processing.
+
+Use one `VoiceJitterBuffer` per speaker. Advance the 16-bit sequence by one and the 32-bit sample timestamp by 960 for each 20 ms slot, including skipped slots. Both counters wrap independently. The receiver derives packet distance from the sample clock and checks that the sequence agrees modulo 65,536. Only initial buffering allows an earlier arrival to move the start of playback back within the 256-frame reorder window.
+
+Call `pop_playout()` every 20 ms. Playback and packet loss concealment each advance one slot. Concealment is a signal to the caller. After a target delay of consecutive misses with an empty queue, playout pauses to refill. A `Buffering` decision leaves the clock in place.
+
+During initial buffering, playback or refill, a forward jump beyond 256 frames requires two consecutive packets. The first returns `DroppedOverflow` and leaves the queue intact. The second must match the next slot on the same speaker's timeline. It replaces the queue before duplicate detection and starts a fresh delay, even when its sequence matches a queued packet from an earlier cycle. Use a fresh buffer for a different speaker, a reset clock or a jump of half the 32-bit sample range or more. The [voice regressions](transport_tests.blood) exercise recovery, reordering and loss across both counter wraps.
 
 `TransportKind` and `TransportAddress` describe endpoints. `SimulatedNetwork` uses a deterministic seed for latency, jitter, loss, duplication, reordering and bandwidth pacing. These are offline tests without a live transport backend.
 
