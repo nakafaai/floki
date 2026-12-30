@@ -1,0 +1,305 @@
+namespace floki_gpu
+
+// One combined upload, one packed readback and separate resources. Charge
+// the common conservative 64 KiB placement even for a shared-memory device.
+// Bound each length before adding. At most 64 resources fit in the alias mask.
+priv fn solver_charge(sizes: [u64], readback: u64, budget: Budget) -> u64 fails { SolverError } {
+    if sizes.is_empty() || sizes.len() > 64 { fail .Size }
+    let upload: u64 = 0
+    let total: u64 = 0
+    for bytes in sizes {
+        total += dx_query_aligned(.Scratch, bytes, DX_QUERY_PLACEMENT) catch { _ => fail .Size }
+        upload += bytes
+    }
+    total += dx_query_aligned(.Upload, upload, DX_QUERY_PLACEMENT) catch { _ => fail .Size }
+    total += dx_query_aligned(.Readback, readback, DX_QUERY_PLACEMENT) catch { _ => fail .Size }
+    if !budget.admits(total) { fail .Budget { requested: total } }
+    total
+}
+
+priv fn solver_buffer(kind: SolverKind, stride: u64, move initial: Vec<u8>) -> SolverBuffer {
+    let bytes = initial.len()
+    SolverBuffer { kind, stride, bytes, initial }
+}
+
+priv fn solver_bindings(plan: SolverPlan) fails { SolverError } {
+    if plan.passes.is_empty() || plan.outputs.is_empty() || plan.kernels.is_empty() { fail .Schedule }
+    if solver_recipe(plan.kernels[0]) is .Some(recipe) {
+        solver_recipe_schedule(recipe, plan)?
+    } else {
+        for kernel in plan.kernels {
+            if solver_recipe(kernel).is_some() { fail .Schedule }
+        }
+    }
+    for b in plan.buffers {
+        if b.stride == 0 || b.stride % 4 != 0 || b.bytes % b.stride != 0 { fail .Size }
+        if b.initial.len() != b.bytes { fail .Uninitialized }
+    }
+    let next: u64 = 0
+    let output: u64 = 0
+    let offset: u64 = 0
+    let written: u64 = 0
+    for index in 0..plan.passes.len() {
+        let p = plan.passes[index]
+        if p.program >= plan.kernels.len() || p.first != next || p.end <= next || p.end > plan.bindings.len() ||
+            p.grid.x == 0 || p.grid.x > 65535 || p.grid.y == 0 || p.grid.y > 65535 || p.grid.z != 1 {
+            fail .Schedule
+        }
+        let buffers: u64 = 0
+        let first_slot: u64 = 0
+        let kernel = plan.kernels[p.program]
+        let registers = dx_solver_registers(kernel)
+        if kernel == .Cloth && (p.end - p.first != 13 || p.grid.x != 1 || p.grid.y != 1) { fail .Schedule }
+        for i in p.first..p.end {
+            let v = plan.bindings[i]
+            if v.slot < first_slot || v.slot >= 14 || v.buffer >= plan.buffers.len() { fail .Binding }
+            first_slot = v.slot + 1
+            let bit = 1u64 << v.buffer
+            if (buffers & bit) != 0 { fail .Alias }
+            buffers |= bit
+            let b: view SolverBuffer = plan.buffers[v.buffer]
+            if v.slot >= registers.count || (kernel == .Cloth && v.slot != v.buffer) { fail .Binding }
+            let kind: SolverKind = if v.slot < registers.first_srv { .Constant }
+                else if v.slot < registers.first_uav { .Input } else { .Storage }
+            if b.kind != kind || v.bytes == 0 || v.offset > b.bytes || v.bytes > b.bytes - v.offset ||
+                v.offset % b.stride != 0 || v.bytes % b.stride != 0 { fail .Binding }
+            if kind == .Constant && (v.offset % 256 != 0 || v.bytes > 65536 ||
+                (v.bytes + 255) / 256 * 256 > b.bytes - v.offset) { fail .Binding }
+            if kind == .Storage && solver_writes(kernel, v.slot) { written |= bit }
+        }
+        next = p.end
+        while output < plan.outputs.len() && plan.outputs[output].after == index {
+            let part = plan.outputs[output]
+            if part.buffer >= plan.buffers.len() || part.bytes != plan.buffers[part.buffer].bytes ||
+                part.offset != offset || (written & (1u64 << part.buffer)) == 0 { fail .Readback }
+            offset += part.bytes
+            output += 1
+        }
+    }
+    if next != plan.bindings.len() || output != plan.outputs.len() || offset != plan.readback_bytes {
+        fail .Schedule
+    }
+}
+
+// Stream the initial contents and fixed-width records once. A binding change
+// matters even when the source, entry point and number of groups are identical.
+priv fn solver_digest(plan: SolverPlan) -> str {
+    let hash = std.hash.Blake3.new()
+    let row = Vec.with_capacity<u8>(128)
+    row.push_str("floki.solver.1")
+    row.push(if plan.target == .Dxil { 1 } else { 2 })
+    row.push_str(plan.source_digest)
+    row.push_u64_le(plan.kernels.len())
+    for kernel in plan.kernels {
+        let name = kernel.entry()
+        row.push_u64_le(name.len())
+        row.push_str(name)
+    }
+    row.push_u64_le(plan.buffers.len())
+    for b in plan.buffers {
+        row.push(match b.kind { .Constant => 0, .Input => 1, .Storage => 2 })
+        row.push_u64_le(b.stride)
+        row.push_u64_le(b.bytes)
+        hash.update(row.view_of())
+        row.clear()
+        hash.update(b.initial.view_of())
+    }
+    row.push_u64_le(plan.passes.len())
+    for p in plan.passes {
+        row.push_u64_le(p.program)
+        row.push_u64_le(p.tick)
+        row.push_u32_le(p.grid.x)
+        row.push_u32_le(p.grid.y)
+        row.push_u32_le(p.grid.z)
+        row.push_u64_le(p.first)
+        row.push_u64_le(p.end)
+        hash.update(row.view_of())
+        row.clear()
+    }
+    row.push_u64_le(plan.bindings.len())
+    for v in plan.bindings {
+        row.push_u64_le(v.slot)
+        row.push_u64_le(v.buffer)
+        row.push_u64_le(v.offset)
+        row.push_u64_le(v.bytes)
+        hash.update(row.view_of())
+        row.clear()
+    }
+    row.push_u64_le(plan.outputs.len())
+    for o in plan.outputs {
+        row.push_u64_le(o.buffer)
+        row.push_u64_le(o.after)
+        row.push_u64_le(o.offset)
+        row.push_u64_le(o.bytes)
+        hash.update(row.view_of())
+        row.clear()
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn solver_hash(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+priv fn solver_seal(move plan: SolverPlan) -> SolverPlan fails { SolverError } {
+    solver_bindings(plan)?
+    plan.digest = solver_digest(plan)
+    plan
+}
+
+/// Recheck at submission against the live budget, before allocating device memory.
+pub fn SolverPlan.validate(plan: SolverPlan, budget: Budget) fails { SolverError } {
+    let sizes = [b.bytes for b in plan.buffers]
+    if solver_charge(sizes, plan.readback_bytes, budget)? != plan.committed { fail .Size }
+    if plan.target == .Spirv || plan.kernels.is_empty() { fail .Source }
+    if plan.kernels[0] == .Sentinel {
+        if (plan.source != solver_source(plan.target, false) && plan.source != solver_source(plan.target, true)) ||
+            solver_hash(std.bytes.of_str(plan.source)) != plan.source_digest { fail .Source }
+    } else if plan.kernels[0] == .Cloth {
+        if solver_cloth_source(plan.target, plan.source)? != plan.source_digest { fail .Source }
+    } else if solver_recipe(plan.kernels[0]) is .Some(recipe) {
+        if solver_recipe_source(recipe, plan.target, plan.source)? != plan.source_digest { fail .Source }
+        solver_recipe_uploads(recipe, plan.buffers.view_of())?
+        let layout = solver_recipe_layout_from_buffers(recipe, plan.buffers.view_of())?
+        if layout.resources.len() != plan.buffers.len() { fail .Size }
+        for index in 0..plan.buffers.len() {
+            let b: view SolverBuffer = plan.buffers[index]
+            let r: view SolverResource = layout.resources[index]
+            if b.kind == .Storage && !r.supplied && !solver_poison(b.initial) { fail .Uninitialized }
+        }
+    } else if solver_particle_source(plan.target, plan.source)? != plan.source_digest { fail .Source }
+    solver_bindings(plan)?
+    if solver_digest(plan) != plan.digest { fail .Identity }
+}
+
+priv fn solver_hex(value: str) -> bool {
+    if value.len() != 64 { return false }
+    let nonzero = false
+    for i in 0u64..64 {
+        let c = value.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+        if c != '0' { nonzero = true }
+    }
+    nonzero
+}
+
+// A DXBC header, one directory entry, a part header and the smallest
+// dx_query_program body. The recorder still validates the actual module.
+priv const SOLVER_MIN_DXIL_BYTES: u64 = 32 + 4 + 8 + 28
+
+priv fn solver_programs(plan: SolverPlan, programs: [DxComputeIdentity]) fails { SolverError } {
+    if programs.len() != plan.kernels.len() { fail .Identity }
+    for i in 0..programs.len() {
+        let p: view DxComputeIdentity = programs[i]
+        let entry = plan.kernels[i].entry()
+        if p.program != entry || p.entry != entry || p.source_digest != plan.source_digest { fail .Identity }
+        if plan.target == .MetalSource {
+            if p.artifact_digest != plan.source_digest || p.artifact_bytes != plan.source.len() ||
+                (!p.reflection_digest.is_empty() && !solver_hex(p.reflection_digest)) { fail .Identity }
+        } else if !solver_hex(p.artifact_digest) || !solver_hex(p.reflection_digest) ||
+            p.artifact_bytes < SOLVER_MIN_DXIL_BYTES || p.artifact_bytes % 4 != 0 ||
+            p.artifact_bytes > 67108864 || p.artifact_digest == p.source_digest {
+            fail .Identity
+        }
+    }
+}
+
+priv fn solver_history(plan: SolverPlan, events: [SolverDispatch]) fails { SolverError } {
+    if events.len() != plan.passes.len() { fail .Schedule }
+    let frequency: u64 = 0
+    let last: u64 = 0
+    for i in 0..events.len() {
+        let event: view SolverDispatch = events[i]
+        let p = plan.passes[i]
+        if event.pass != i || event.program != p.program || event.tick != p.tick ||
+            event.grid != p.grid || !event.barrier { fail .Schedule }
+        if event.clock is .Some(clock) {
+            if clock.frequency == 0 || (frequency != 0 && clock.frequency != frequency) ||
+                clock.start < last || clock.end <= clock.start { fail .Timing { pass: i } }
+            frequency = clock.frequency
+            last = clock.end
+        }
+    }
+}
+
+/// Validate evidence after the queue signals. Module admission, actual device
+/// clocks and readback after completion are the recorder's responsibility.
+pub fn SolverPlan.verify(plan: SolverPlan, result: SolverCompletion) fails { SolverError } {
+    if result.fault is .Some(fault) { fail .Device(fault) }
+    if result.target != plan.target || result.plan_digest != plan.digest { fail .Identity }
+    if result.submitted == 0 || result.completed < result.submitted || result.completed == std.u64.MAX {
+        fail .Incomplete
+    }
+    solver_programs(plan, result.programs)?
+    solver_history(plan, result.dispatches)?
+    if result.readback.len() != plan.readback_bytes || result.readback_digest != solver_hash(result.readback) {
+        fail .Readback
+    }
+    if plan.kernels[0] == .Sentinel {
+        solver_values(result.readback, plan.source == solver_source(plan.target, true))?
+    } else if plan.kernels[0] == .Cloth {
+        solver_cloth_readback(plan, result.readback)?
+    } else if solver_recipe(plan.kernels[0]) is .Some(recipe) {
+        solver_recipe_readback(recipe, plan, result.readback)?
+    } else {
+        solver_snapshots(plan, result.readback)?
+    }
+}
+
+priv fn solver_source(target: ShaderTarget, altered: bool) -> str {
+    let source = if target == .Dxil {
+        """
+StructuredBuffer<uint> values : register(t0);
+RWStructuredBuffer<uint> answers : register(u0);
+[numthreads(64, 1, 1)]
+void solver_sentinel(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+"""
+    } else {
+        """
+#include <metal_stdlib>
+using namespace metal;
+kernel void solver_sentinel(const device uint* values [[buffer(3)]],
+                            device uint* answers [[buffer(6)]],
+                            uint i [[thread_position_in_grid]]) {
+"""
+    }
+    let factor = if altered { "19u" } else { "17u" }
+    source.push("\n    if (i >= 67u) return;\n    uint x = values[i];\n")
+    source.push("    answers[i] = x * x + values[66u - i] * $factor + i * 5u;\n}\n")
+    source
+}
+
+pub fn solver_sentinel(target: ShaderTarget, altered: bool, budget: Budget) -> SolverPlan fails { SolverError } {
+    if target == .Spirv { fail .Source }
+    let committed = solver_charge([268, 268], 268, budget)?
+    let source = solver_source(target, altered)
+    let source_digest = solver_hash(std.bytes.of_str(source))
+    let values = Vec.with_capacity<u8>(268)
+    for i in 0u32..67 { values.push_u32_le(3 * i + 11) }
+    solver_seal(SolverPlan {
+        target, source, source_digest, committed, kernels: [.Sentinel],
+        buffers: [solver_buffer(.Input, 4, move values), solver_buffer(.Storage, 4, Vec.filled<u8>(268, 0xa5))],
+        passes: [SolverPass { program: 0, tick: 0, grid: IndirectDispatchArgs { x: 2, y: 1, z: 1 }, first: 0, end: 2 }],
+        bindings: [
+            SolverBinding { slot: 3, buffer: 0, offset: 0, bytes: 268 },
+            SolverBinding { slot: 6, buffer: 1, offset: 0, bytes: 268 },
+        ],
+        outputs: [SolverOutput { buffer: 1, after: 0, offset: 0, bytes: 268 }],
+        readback_bytes: 268,
+    })?
+}
+
+// Closed form for the nonzero arithmetic progression. Independent of the
+// uploaded bytes, shader indexing and actual result of the reverse gather.
+priv fn solver_values(readback: [u8], altered: bool) fails { SolverError } {
+    if readback.len() != 268 { fail .Readback }
+    for i in 0u64..67 {
+        let expected = 9 * i * i + 20 * i + 3674
+        if altered { expected += 418 - 6 * i }
+        if binary_word(readback, i * 4) != expected { fail .Value { word: i } }
+    }
+}
+
+/// This reference always rejects the deliberately changed program's output.
+pub fn solver_verify_sentinel(readback: [u8]) fails { SolverError } {
+    solver_values(readback, false)?
+}
