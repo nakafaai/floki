@@ -99,6 +99,10 @@ Run `./floki forge example beam` to print the calibration input and `./floki stu
 
 In the [district simulation](proof_delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof_delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof_delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
 
+## Watch the district crossing
+
+The [district shot](showcase_play_delta.blood) follows a closing drawbridge, traffic diversion and construction. The [10,000 foil couriers](showcase_play_delta_couriers.blood) use the recorded positions on the harbor plan. Fixed flight levels separate couriers sharing a location. The vertical spacing belongs to the view and has no effect on travel time or staffing.
+
 ## Inspect a forest take
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
