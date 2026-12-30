@@ -87,6 +87,10 @@ To measure the decoded WAV independently without playing it, run this from the c
 ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=peak=true:framelog=verbose" -f null -
 ```
 
+## Check the hull against a spectral sea
+
+The [ocean trials](torture_ocean.blood) couple a 128 m periodic FFT tile to a four-pontoon vessel at 240 Hz for five seconds. Each tick records the full elevation grid, six-axis hull state and eight samples on the displaced surface. The [checks](torture_ocean_metrics.blood) cover conjugate pairs, direct Fourier evaluation, displaced mass, heave, roll, restoring forces, continuity across the tile boundary and the time of each physical event.
+
 ## Run the wheel contact trials
 
 V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture_vehicle_record.blood) preserves the observations for replay.
@@ -103,13 +107,13 @@ In the [district simulation](proof_delta.blood), the player places a work distri
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
 
-## Compare a torn seam with an intact sheet
-
-The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
-
 ## Compare progressive tears
 
 Run `floki torture list C50` to inspect a [progressive seam case](torture_fracture.blood). The eight cases C44 through C51 pair a small-strain membrane with a stronger twin under identical motion. The [observations](torture_fracture_record.blood) distinguish the first broken edge from a fully separated panel. The cuff uses unrolled coordinates.
+
+## Compare a torn seam with an intact sheet
+
+The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
 
 ## Check a two-camera fracture
 
@@ -548,10 +552,6 @@ Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedu
 ```
 
 The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
-
-## Check the hull against a spectral sea
-
-The [ocean trials](torture_ocean.blood) couple a 128 m periodic FFT tile to a four-pontoon vessel at 240 Hz for five seconds. Each tick records the full elevation grid, six-axis hull state and eight samples on the displaced surface. The [checks](torture_ocean_metrics.blood) cover conjugate pairs, direct Fourier evaluation, displaced mass, heave, roll, restoring forces, continuity across the tile boundary and the time of each physical event.
 
 ## Compare adapter evidence
 

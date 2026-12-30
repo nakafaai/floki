@@ -26,6 +26,10 @@ Set `capture_substeps` to retain converged positions and velocities in `history`
 
 The [C43 CPU fixture](../cli/torture_tear.blood) pulls a 20 by 28 sheet by 35 mm across a 19/28 m span. The nominal strain is 5.16%. With a warp stiffness of 64 N/m, the two half-cell triangles predict 1.65 N/m at uniform extension. The paired strengths are 0.8 and 3.6 N/m. The [calibration tests](../cli/torture_tear_tests.blood) compare two substeps per tick with four on the same pin path through tick 125. Both resolutions open the weaker seam at tick 106. Check the 10% limit locally on both sides of the split. Nominal extension alone misses the transient peak. The [fracture checks](../cli/torture_tear_fracture.blood) verify connectivity and conservation. The [independent sweeps](../cli/torture_tear_sweeps.blood) retain the [verifier's 0.1 nm contact margin](../verify/torture_metrics.blood) for vertex-face and edge-edge motion.
 
+### Open a panel along a seam
+
+The [planar membrane](fracture_panel.blood) tracks strain and mass as each edge opens. Adjacent broken edges share a tip. The [history reader](fracture_panel_stream.blood) checks each transfer in order, including the first split, the crack front and the intact twin under the same load.
+
 ### Planar seam inputs
 
 [`planar_seam_upload`](ipc_kernels_upload.blood) accepts the initial C43 sheet at either strength. It validates the complete rest mesh, material, contact parameters, masses and zero velocities before indexing any faces. It rejects a previous solve, a folded sheet or a mixed-strength seam. The four little-endian arrays contain 2,400 substep jobs, 560 rest nodes, 1,026 faces and 560 incident-face lists. Both jobs for a tick carry the same absolute grip target. Pinning ends at tick 436. The [packing tests](ipc_kernels_upload_tests.blood) check every drive sample and all incidences.
@@ -72,10 +76,6 @@ After readback, the reader advances [`IpcCloth.step_tick`](ipc_cloth.blood) inde
 | Detached with grips still held | 3 µm | 1.5 mm/s | 0 |
 
 These are absolute limits for the C43 fixture. Position and velocity use Euclidean distance. The larger recoil limits apply only once the reference has separate lips. Detached edges always require zero tension. The [replay checks](ipc_kernels_replay_tests.blood) reject changes to the preceding feedback and enforce ordered reads. The final hashes bind the checked rows to the supplied bytes. Recomputing a hash after changing an interior vertex still leaves that vertex subject to the independent trajectory check.
-
-## Open a panel along a seam
-
-The [planar membrane](fracture_panel.blood) tracks strain and mass as each edge opens. Adjacent broken edges share a tip. The [history reader](fracture_panel_stream.blood) checks each transfer in order, including the first split, the crack front and the intact twin under the same load.
 
 ## Offline verification
 
