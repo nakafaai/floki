@@ -1,0 +1,166 @@
+namespace floki_deformable
+
+// Three 16-byte SRVs, one 16-byte UAV. Input poses include t=0. The first
+// vertex of each pose attains the lowest Z (validated before dispatch).
+// A device barrier after each dispatch publishes a complete stencil to
+// the next tick. No simultaneous reads and writes to the same slice.
+priv const IMPACT_KERNEL: str = """
+#if IMPACT_METAL
+#include <metal_stdlib>
+using namespace metal;
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+#endif
+
+struct ImpactSite { float x, y, kg; uint pinned; };
+struct ImpactPoint { float x, y, z; uint tick; };
+struct ImpactSample { float offset, speed, reaction; uint tick; };
+struct ImpactPass {
+    uint width, height, vertices, tick;
+    uint first;
+    float pitch, warp, weft;
+};
+
+float2 impact_clip(float2 interval, float a, float b) {
+    if (a > 0.0f && b > 0.0f) interval.y = -1.0f;
+    else if (a > 0.0f) interval.x = max(interval.x, a/(a-b));
+    else if (b > 0.0f) interval.y = min(interval.y, a/(a-b));
+    return interval;
+}
+
+float impact_low(float a, float b, float c) { return min(a, min(b,c)); }
+float impact_high(float a, float b, float c) { return max(a, max(b,c)); }
+
+float2 impact_axis(float2 w, float nx, float ny, ImpactSite v, float r,
+                   ImpactPoint a, ImpactPoint b, ImpactPoint c, ImpactPoint d, ImpactPoint e, ImpactPoint f) {
+    float span = r*impact_high(abs(nx),abs(ny),abs(nx+ny));
+    float x = nx*v.x+ny*v.y;
+    float l = nx*a.x+ny*a.y, m = nx*b.x+ny*b.y, n = nx*c.x+ny*c.y;
+    float p = nx*d.x+ny*d.y, q = nx*e.x+ny*e.y, s = nx*f.x+ny*f.y;
+    w = impact_clip(w, impact_low(l,m,n)-(x+span), impact_low(p,q,s)-(x+span));
+    return impact_clip(w, x-span-impact_high(l,m,n), x-span-impact_high(p,q,s));
+}
+
+float2 impact_window(ImpactSite v, float r, ImpactPoint a, ImpactPoint b,
+                     ImpactPoint c, ImpactPoint d, ImpactPoint e, ImpactPoint f) {
+    float2 w = float2(0.0f,1.0f);
+    w = impact_clip(w, impact_low(a.x,b.x,c.x)-(v.x+r), impact_low(d.x,e.x,f.x)-(v.x+r));
+    w = impact_clip(w, v.x-r-impact_high(a.x,b.x,c.x), v.x-r-impact_high(d.x,e.x,f.x));
+    if (w.y < w.x) return w;
+    w = impact_clip(w, impact_low(a.y,b.y,c.y)-(v.y+r), impact_low(d.y,e.y,f.y)-(v.y+r));
+    w = impact_clip(w, v.y-r-impact_high(a.y,b.y,c.y), v.y-r-impact_high(d.y,e.y,f.y));
+    if (w.y < w.x) return w;
+    float h = v.x-v.y;
+    w = impact_clip(w, impact_low(a.x-a.y,b.x-b.y,c.x-c.y)-(h+r),
+                       impact_low(d.x-d.y,e.x-e.y,f.x-f.y)-(h+r));
+    w = impact_clip(w, h-r-impact_high(a.x-a.y,b.x-b.y,c.x-c.y),
+                       h-r-impact_high(d.x-d.y,e.x-e.y,f.x-f.y));
+    if (w.y < w.x) return w;
+    w = impact_axis(w, a.y-b.y, b.x-a.x, v,r,a,b,c,d,e,f);
+    return impact_axis(w, d.y-e.y, e.x-d.x, v,r,a,b,c,d,e,f);
+}
+
+float impact_project(float predicted, float bound, float pitch) {
+    if (bound >= predicted + 0.08f*pitch) return predicted;
+    float target = (bound - predicted)/pitch;
+    float lo = 0.0f, hi = 0.08f;
+    for (uint j = 0u; j < 26u; ++j) {
+        float mid = (lo + hi)*0.5f;
+        float u = mid/0.08f;
+        float om = 1.0f-u;
+        float gradient = 0.04f*om*(2.0f*log(u) - om/u);
+        if (mid-target+gradient > 0.0f) hi = mid;
+        else lo = mid;
+    }
+    return min(predicted, bound-hi*pitch);
+}
+
+#if IMPACT_METAL
+kernel void floki_impact_step(
+    constant ImpactPass& job [[buffer(0)]],
+    device const ImpactSite* sites [[buffer(3)]],
+    device const ImpactPoint* drives [[buffer(4)]],
+    device const ImpactSample* initial [[buffer(5)]],
+    device ImpactSample* history [[buffer(6)]],
+    uint i [[thread_position_in_grid]]) {
+#else
+cbuffer ImpactConstants : register(b0) { ImpactPass job; };
+StructuredBuffer<ImpactSite> sites : register(t0);
+StructuredBuffer<ImpactPoint> drives : register(t1);
+StructuredBuffer<ImpactSample> initial : register(t2);
+RWStructuredBuffer<ImpactSample> history : register(u0);
+
+[numthreads(64, 1, 1)]
+void floki_impact_step(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+#endif
+    uint n = job.width * job.height;
+    if (i >= n || n > 62000u || job.width < 3u || job.height < 3u ||
+        job.vertices == 0u || job.vertices > 192u || job.vertices%3u != 0u ||
+        job.first < 1u || job.tick < job.first || job.tick-job.first >= 32u || job.tick > 1200u) return;
+    uint base = (job.tick-job.first)*n;
+    uint firstPose = (job.tick-1u)*job.vertices;
+    uint lastPose = job.tick*job.vertices;
+    ImpactSite v = sites[i];
+    ImpactSample last;
+    if (base == 0u) last = initial[i];
+    else last = history[base-n+i];
+    bool rim = i%job.width == 0u || i%job.width+1u == job.width ||
+               i < job.width || i+job.width >= n;
+    float h = last.offset;
+    bool ok = last.tick == job.tick-1u && isfinite(h) && isfinite(last.speed) &&
+              isfinite(last.reaction) && last.reaction >= 0.0f &&
+              v.pinned == (rim ? 1u : 0u) && v.kg > 0.0f && isfinite(v.kg) &&
+              isfinite(v.x) && isfinite(v.y) && drives[firstPose].tick == job.tick-1u &&
+              drives[lastPose].tick == job.tick;
+    float predicted = 0.0f;
+    if (!rim) {
+        float warp, weft;
+        if (base == 0u) {
+            warp = (initial[i-1u].offset-h) + (initial[i+1u].offset-h);
+            weft = (initial[i-job.width].offset-h) + (initial[i+job.width].offset-h);
+        } else {
+            uint p = base-n+i;
+            warp = (history[p-1u].offset-h) + (history[p+1u].offset-h);
+            weft = (history[p-job.width].offset-h) + (history[p+job.width].offset-h);
+        }
+        predicted = h + last.speed*(0.84f/240.0f) + job.warp*warp + job.weft*weft;
+    } else {
+        ok = ok && h == 0.0f && last.speed == 0.0f && last.reaction == 0.0f;
+    }
+    float result = predicted;
+    if (min(drives[firstPose].z, drives[lastPose].z) <= max(h,predicted) + 0.08f*job.pitch) {
+        float bound = 3.4e38f;
+        for (uint j = 0u; j < job.vertices; j += 3u) {
+            ImpactPoint a = drives[firstPose+j], b = drives[firstPose+j+1u], c = drives[firstPose+j+2u];
+            ImpactPoint d = drives[lastPose+j], e = drives[lastPose+j+1u], f = drives[lastPose+j+2u];
+            float2 w = impact_window(v, 1.0003f*job.pitch, a,b,c,d,e,f);
+            if (w.y < w.x) continue;
+            float gap = impact_low(a.z,b.z,c.z)-h;
+            if (w.x == 0.0f && gap <= 0.0f) ok = false;
+            float t = gap >= 0.0f ? w.y : w.x;
+            if (t > 0.0f) bound = min(bound, impact_low(d.z,e.z,f.z) + gap*((1.0f-t)/t));
+        }
+        result = impact_project(predicted,bound,job.pitch);
+        ok = ok && result < bound && (!rim || result == 0.0f);
+    }
+    ImpactSample state;
+    state.offset = result;
+    state.speed = (result-h)*240.0f;
+    state.reaction = (predicted-result)*(57600.0f*v.kg);
+    state.tick = ok && isfinite(state.speed) && isfinite(state.reaction) ? job.tick : 0xffffffffu;
+    history[base+i] = state;
+}
+"""
+
+pub fn impact_hlsl_source() -> str {
+    let source = "#define IMPACT_METAL 0\n"
+    source.push(IMPACT_KERNEL)
+    source
+}
+
+pub fn impact_metal_source() -> str {
+    let source = "#define IMPACT_METAL 1\n"
+    source.push(IMPACT_KERNEL)
+    source
+}
