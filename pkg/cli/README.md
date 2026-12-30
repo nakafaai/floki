@@ -28,6 +28,11 @@ The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its 
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
 
+## Check fabric reference controls
+
+The [controls](fabric/controls_tests.blood) isolate a lateral tip deflection with negligible bending stiffness, switch strand friction and wet mass independently and compare tetrahedron queries with analytic inside and outside cases. The [binary64 readers](fabric/parity_tests.blood) evaluate physical observations after the solve. They never supply missing device values.
+
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
