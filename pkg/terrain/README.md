@@ -29,8 +29,9 @@
 
 [ocean.blood](ocean.blood) provides:
 
-- **Radix-2 Cooley-Tukey 1D/2D FFT (`Complex`, `fft_1d`, `ifft_1d`, `fft_2d`, `ifft_2d`):** Double-precision power-of-two spectral transforms achieving `< 1e-11` round-trip error and exact Parseval energy conservation.
-- **Tessendorf (2001) Phillips Ocean (`OceanConfig`, `OceanSpectrum`, `OceanGrid`, `OceanSample`):** Finite-depth dispersion `omega(k) = sqrt(g * |k| * tanh(|k| * depth))`, Hermitian-symmetric time evolution (`|Im| < 1e-9`), spectral gradients for exact unit normals, choppy horizontal displacement, Jacobian determinant whitecap foam folding, orbital fluid velocities, and periodic fixed-point-inverted buoyancy sampling (`sample_buoyancy`).
+- **Fourier transforms.** `fft_1d` and `fft_2d` use the negative exponential for the forward transform. The inverse uses the positive exponential and normalizes by the sample count. [Ocean tests](ocean_tests.blood) compare complex inputs against direct sums, round trips and Parseval energy.
+- **Displaced surface.** `OceanSpectrum.evaluate` evolves a deterministic Phillips spectrum using finite-depth dispersion. With positive choppiness a cosine height mode has negative sine displacement along its wave vector, concentrating foam near compressed crests. `OceanGrid.disp_x` and `disp_z` are unscaled. Multiply by `choppiness` once for world displacement. Velocities and `OceanSample.displacement_xz` already include that scale. Grid normals come from the displaced tangents and the signed horizontal Jacobian controls foam.
+- **Buoyancy.** `OceanGrid.sample_buoyancy` inverts the periodic bilinear displacement with a damped Newton solve. It requires a local positive Jacobian and a world-space residual within `64 * f64 epsilon * domain_size_m`. Singular or folded patches and nonconvergence return `FlokiError.Invalid`. A successful local solve does not establish global uniqueness in breaking waves. Returned normals are normalized interpolations of the spectral vertex normals.
 
 ## Hillaire (2020) atmospheric sky, volumetric clouds, and ephemeris
 
