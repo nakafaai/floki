@@ -57,13 +57,27 @@ test "Metal solver CPU admission honors consent, target, live budget and per-res
     }
 }
 
-test "Metal solver CPU rejects short 1D groups and overlapping or misaligned shared spans" {
+test "Metal solver CPU admits the exact width for every kernel and rejects short devices and pipelines" {
     let limits = Size { width: 64, height: 1, depth: 1 }
-    solver_threads(limits, 64)?
-    assert (try solver_threads(limits, 63)).is_err()
-    assert (try solver_threads(Size { width: 63, ..limits }, 128)).is_err()
-    assert (try solver_threads(Size { height: 0, ..limits }, 128)).is_err()
-    assert (try solver_threads(Size { depth: 0, ..limits }, 128)).is_err()
+    let wide = Size { width: 128, height: 1, depth: 1 }
+    let regular: [floki_gpu.SolverKernel; 8] = [
+        .Sentinel, .Emit, .Simulate, .Compact, .Children, .PrepareSort, .Bitonic, .Indirect,
+    ]
+    for kernel in regular {
+        assert solver_threads(kernel, limits, 64)? == limits
+        assert solver_threads(kernel, wide, 512)? == limits
+        assert (try solver_threads(kernel, limits, 63)).is_err()
+        assert (try solver_threads(kernel, Size { width: 63, ..limits }, 128)).is_err()
+    }
+    assert solver_threads(.Cloth, wide, 128)? == wide
+    assert (try solver_threads(.Cloth, limits, 128)).err() == .Some(.Invalid { at: .Pipeline })
+    assert (try solver_threads(.Cloth, Size { width: 127, ..wide }, 512)).is_err()
+    assert (try solver_threads(.Cloth, wide, 127)).is_err()
+    assert (try solver_threads(.Cloth, Size { height: 0, ..wide }, 128)).is_err()
+    assert (try solver_threads(.Cloth, Size { depth: 0, ..wide }, 128)).is_err()
+}
+
+test "Metal solver CPU rejects overlapping or misaligned shared spans" {
     let spans = [Mapping { base: 4096, bytes: 512 }, Mapping { base: 5120, bytes: 32 }]
     solver_span(spans, Mapping { base: 4608, bytes: 512 })?
     for span in [
@@ -77,6 +91,7 @@ test "Metal solver CPU rejects short 1D groups and overlapping or misaligned sha
 test "Metal solver CPU binds the exact in-memory program and groups packed checkpoint copies by producer" {
     let a = floki_gpu.solver_sentinel(.MetalSource, false, solver_budget())?
     let b = floki_gpu.solver_sentinel(.MetalSource, true, solver_budget())?
+    assert solver_math(a) == .Safe && solver_math(b) == .Safe
     let entry = a.kernels()[0].entry()
     let original = solver_identity(a, entry)
     let changed = solver_identity(b, entry)
@@ -191,6 +206,103 @@ test "Metal solver device releases shared storage on success and late allocation
                 assert RayMetal.current(device) <= warm
             }
         }
+    }
+}
+
+namespace floki_gpu
+
+// Use the planner's validated geometry fixtures. Neither source-free graph
+// is admissible for submission, including on an authorized device.
+priv fn apple_cloth_graph(start: u32, ticks: u64) -> SolverPlan fails { SolverError } {
+    cloth_graph(.MetalSource, cloth_fixture(start, ticks), "", solver_test_budget())?
+}
+
+priv fn apple_particle_graph() -> SolverPlan fails { SolverError } {
+    solver_particle_graph(.MetalSource, solver_test_input(5, 2), "", solver_test_budget())?
+}
+
+test "Metal solver CPU rejects poisoned or faulted cloth after the command boundary" {
+    let plan = apple_cloth_graph(960, 129)?
+    let raw = cloth_rest(plan)
+    solver_cloth_readback(plan, raw)?
+    let meta = plan.outputs()[1].offset + 128 * 32
+    let contact = plan.outputs()[2].offset + (128 * 300 + 142) * 4
+    let vertex = (128u64 * 300 + 142) * 32
+    for offset in [meta + 24, contact, vertex + 4] {
+        let word: u32 = if offset == vertex + 4 { 0x7fc00000 } else { 1 }
+        raw.put_u32_le(offset, word)
+        assert (try solver_cloth_readback(plan, raw)).err() == .Some(.Readback)
+        raw.put_u32_le(offset, 0)
+    }
+    solver_cloth_readback(plan, raw)?
+    raw.put_u32_le(raw.len() - 4, std.u32.MAX)
+    assert (try solver_cloth_readback(plan, raw)).err() == .Some(.Readback)
+}
+
+namespace floki_gpu.apple_probe
+
+test "Metal solver CPU walks the resident cloth schedule across ten batches and stages only the final histories" {
+    let plan = floki_gpu.apple_cloth_graph(0, 1200)?
+    let memory = MemorySample { limit: 536870912, current: 0, max_buffer: 134217728 }
+    let rejected = try {
+        let _ = solver_preflight(plan, memory)?
+        false
+    } catch {
+        floki_gpu.SolverError.Source => true, _ => ?,
+    }
+    assert rejected && solver_math(plan) == .Precise
+    let completed: u64 = 0
+    let copies: u64 = 0
+    for batch in 0u64..10 {
+        let window = solver_window(plan, completed)
+        assert window.first == 128 * batch && window.end == std.num.min(1200u64, 128 * (batch + 1))
+        for pass in window.first..window.end {
+            let p = plan.passes[pass]
+            assert p.tick == pass + 1 && p.grid == floki_gpu.IndirectDispatchArgs { x: 1, y: 1, z: 1 }
+            assert plan.kernels()[p.program] == .Cloth
+            assert p.end - p.first == 13
+            for slot in 0u64..13 {
+                let v = plan.bindings[p.first + slot]
+                assert v.slot == slot && v.buffer == slot
+                if slot == 0 {
+                    assert v.offset == 128 * pass && v.bytes == 128
+                } else {
+                    assert v.offset == 0 && v.bytes == plan.buffers[slot].bytes
+                }
+            }
+            copies = solver_checkpoint(plan.outputs(), copies, pass)
+            assert copies == (if pass == 1199 { 3u64 } else { 0u64 })
+        }
+        completed = window.end
+    }
+    assert completed == 1200 && copies == 3
+    let sizes = [11520000u64, 38400, 1440000]
+    let offset: u64 = 0
+    for i in 0..copies {
+        let part = plan.outputs()[i]
+        assert part.buffer == 10 + i && part.offset == offset && part.bytes == sizes[i]
+        offset += part.bytes
+    }
+    assert offset == 12998400 && offset == plan.readback_bytes
+}
+
+test "Metal solver CPU preserves particle uniform slices and per-tick checkpoints" {
+    let plan = floki_gpu.apple_particle_graph()?
+    assert solver_math(plan) == .Safe && plan.kernels().len() == 7
+    assert (try plan.validate(floki_gpu.Budget {
+        current_bytes: 0, reserve_bytes: 0, limit_bytes: 536870912,
+    })).err() == .Some(.Source)
+    let window = solver_window(plan, 0)
+    assert window.first == 0 && window.end == 24
+    let copies: u64 = 0
+    for i in window.first..window.end {
+        let p = plan.passes[i]
+        for v in plan.bindings.view_of()[p.first..p.end] {
+            if v.slot < 3 { assert v.offset % 256 == 0 }
+            if v.slot == 0 { assert v.offset == 512 * (i / 12) }
+        }
+        copies = solver_checkpoint(plan.outputs(), copies, i)
+        assert copies == 9 * ((i + 1) / 12)
     }
 }
 
