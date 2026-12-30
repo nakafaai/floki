@@ -1,0 +1,306 @@
+namespace floki_gpu
+
+/// One packed ClothXpbdBatch job and one 32-byte sphere per emitted tick.
+/// Only the domain package builds the shader. No solver dependency is needed.
+pub struct SolverCloth {
+    pub source: str
+    pub job: Vec<u8>
+    pub in_verts: Vec<u8>
+    pub faces: Vec<u8>
+    pub vface_offsets: Vec<u8>
+    pub vface_indices: Vec<u8>
+    pub links: Vec<u8>
+    pub color_offsets: Vec<u8>
+    pub runs: Vec<u8>
+    pub pins: Vec<u8>
+    pub spheres: Vec<u8>
+}
+
+// The C01 fixture has 15 columns, 20 rows and 66 fixed boundary vertices.
+priv const CLOTH_NODES: u64 = 300
+priv const CLOTH_TICKS: u64 = 1200
+priv const CLOTH_STRIDES: [u64; 13] = [128, 32, 16, 4, 4, 24, 4, 32, 16, 32, 32, 32, 4]
+
+priv fn solver_cloth_source(target: ShaderTarget, source: str) -> str fails { SolverError } {
+    let (size, digest) = match target {
+        .Dxil => (49797u64, "80be75025047114a504efe6c99569be7fc1f11f1578ed1a8c9eccb8295e857e7"),
+        .MetalSource => (39648u64, "c3721b2b04f92685cbf025e9683ddba5b60953631c9a7d277a43e35b431abfe8"),
+        .Spirv => fail .Source,
+    }
+    if source.len() != size || solver_hash(std.bytes.of_str(source)) != digest { fail .Source }
+    digest
+}
+
+priv fn cloth_pinned(v: u64) -> bool {
+    v < 15 || v >= 285 || v % 15 == 0 || v % 15 == 14
+}
+
+priv fn cloth_scalar(bytes: [u8], offset: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, offset))
+}
+
+priv fn cloth_job(input: SolverCloth) -> u64 fails { SolverError } {
+    let job = input.job.view_of()
+    let ticks = input.spheres.len() / 32
+    if job.len() != 128 || ticks == 0 || ticks > CLOTH_TICKS || input.spheres.len() != ticks * 32 { fail .Size }
+    let faces = binary_word(job, 12)
+    let links = binary_word(job, 28)
+    let colors = binary_word(job, 36)
+    if binary_word(job, 4) != CLOTH_NODES || faces == 0 || faces > 768 || links == 0 || links > 2304 ||
+        colors == 0 || colors > 128 || input.in_verts.len() != CLOTH_NODES * 32 ||
+        input.faces.len() != faces * 16 || input.vface_offsets.len() != (CLOTH_NODES + 1) * 4 ||
+        input.vface_indices.len() != faces * 12 || input.links.len() != links * 24 ||
+        input.color_offsets.len() != (colors + 1) * 4 || input.runs.len() != 32 || input.pins.len() != 66 * 16 {
+        fail .Size
+    }
+    // All arrays are tightly packed at base zero. Only the builder can
+    // assign state feedback and destination offsets in the expanded rows.
+    for offset in [0u64, 8, 16, 20, 24, 32, 40, 48, 52, 56, 68, 112, 116, 120] {
+        if binary_word(job, offset) != 0 { fail .Input }
+    }
+    let dt = (1.0f32 / 240.0f32) / 4.0f32
+    let keep = cloth_scalar(job, 92)
+    if binary_word(job, 44) != 1 || binary_word(job, 60) != 1 || binary_word(job, 64) + ticks > CLOTH_TICKS ||
+        binary_word(job, 72) != 1 || binary_word(job, 76) == 0 || binary_word(job, 76) > 64 ||
+        !dx_compute_finite(job[80..112]) || keep <= 0.0 || keep > 1.0 || cloth_scalar(job, 96) != dt ||
+        cloth_scalar(job, 100) != dt * dt || cloth_scalar(job, 104) != 1.0f32 / (3.0f32 * dt) ||
+        cloth_scalar(job, 108) <= 0.0 || binary_word(job, 124) != 1 { fail .Input }
+    let run = input.runs.view_of()
+    if binary_word(run, 0) != 1 || binary_word(run, 8) != 66 || binary_word(run, 28) != 0xffffffff { fail .Input }
+    for offset in [4u64, 12, 16, 20, 24] {
+        if binary_word(run, offset) != 0 { fail .Input }
+    }
+    ticks
+}
+
+priv fn cloth_vertices(verts: [u8], pins: [u8]) fails { SolverError } {
+    if !dx_compute_finite(verts) { fail .Input }
+    for v in 0..CLOTH_NODES {
+        if cloth_scalar(verts, v * 32 + 12) <= 0.0 || binary_word(verts, v * 32 + 28) != 0 { fail .Input }
+    }
+    let seen: [bool; 300] = [false; 300]
+    for i in 0..pins.len() / 16 {
+        let v = binary_word(pins, i * 16)
+        if v >= CLOTH_NODES || !cloth_pinned(v) || seen[v] { fail .Input }
+        seen[v] = true
+        let target = pins[i * 16 + 4..i * 16 + 16]
+        let at = v * 32
+        if !std.bytes.eq(target, verts[at..at + 12]) || !std.bytes.eq(target, verts[at + 16..at + 28]) {
+            fail .Input
+        }
+    }
+}
+
+// Strictly increasing incident lists, distinct triangle corners and exactly
+// three incidences per face together exclude duplicate or missing entries.
+priv fn cloth_faces(faces: [u8], offsets: [u8], indices: [u8]) fails { SolverError } {
+    let count = faces.len() / 16
+    if binary_word(offsets, 0) != 0 || binary_word(offsets, CLOTH_NODES * 4) != count * 3 { fail .Input }
+    for i in 0..count {
+        let at = i * 16
+        let a = binary_word(faces, at)
+        let b = binary_word(faces, at + 4)
+        let c = binary_word(faces, at + 8)
+        if a >= CLOTH_NODES || b >= CLOTH_NODES || c >= CLOTH_NODES || a == b || b == c || c == a ||
+            binary_word(faces, at + 12) != 0 { fail .Input }
+    }
+    for v in 0..CLOTH_NODES {
+        let first = binary_word(offsets, v * 4)
+        let end = binary_word(offsets, v * 4 + 4)
+        if first >= end || end > count * 3 { fail .Input }
+        for i in first..end {
+            let face = binary_word(indices, i * 4)
+            if face >= count || (i > first && face <= binary_word(indices, i * 4 - 4)) { fail .Input }
+            let at = face * 16
+            if v != binary_word(faces, at) && v != binary_word(faces, at + 4) &&
+                v != binary_word(faces, at + 8) { fail .Input }
+        }
+    }
+}
+
+priv fn cloth_links(links: [u8], colors: [u8], verts: [u8]) fails { SolverError } {
+    let count = links.len() / 24
+    if binary_word(colors, 0) != 0 || binary_word(colors, colors.len() - 4) != count { fail .Input }
+    let seen: [u32; 300] = [0; 300]
+    for color in 1..colors.len() / 4 {
+        let first = binary_word(colors, color * 4 - 4)
+        let end = binary_word(colors, color * 4)
+        if first >= end || end > count { fail .Input }
+        for i in first..end {
+            let at = i * 24
+            let a = binary_word(links, at)
+            let b = binary_word(links, at + 4)
+            if a >= CLOTH_NODES || b >= CLOTH_NODES || a == b || seen[a] == color.to_u32() ||
+                seen[b] == color.to_u32() { fail .Input }
+            seen[a] = color.to_u32()
+            seen[b] = color.to_u32()
+            let rest = cloth_scalar(links, at + 8)
+            let alpha = cloth_scalar(links, at + 12)
+            let sum = cloth_scalar(verts, 32 * a + 12) + cloth_scalar(verts, 32 * b + 12)
+            if !(rest > 0.0 && alpha >= 0.0) || !std.f32.is_finite(sum + alpha + rest) ||
+                binary_word(links, at + 16) != 0 || binary_word(links, at + 20) != 0 { fail .Input }
+        }
+    }
+    for v in 0..CLOTH_NODES {
+        if !cloth_pinned(v) && seen[v] == 0 { fail .Input }
+    }
+}
+
+// Input tick 1 advances from start_tick 0. Sphere displacement is for
+// one substep. The sphere stops at 240 and releases the cloth at 961.
+priv fn cloth_motion(spheres: [u8], start_tick: u64) fails { SolverError } {
+    for row in 0..spheres.len() / 32 {
+        let tick = start_tick + row + 1
+        let y = (-1.975 + std.num.min(tick, 240).to_f64() / 240.0).to_f32()
+        let dy = if tick <= 240 { (1.0f32 / 240.0f32) / 4.0f32 } else { 0.0f32 }
+        let enabled: u64 = if tick < 961 { 1 } else { 0 }
+        let at = row * 32
+        if binary_word(spheres, at) != 0 || binary_word(spheres, at + 4) != y.to_bits().to_u64() ||
+            binary_word(spheres, at + 8) != 0 || binary_word(spheres, at + 12) != 0x3f800000 ||
+            binary_word(spheres, at + 16) != 0 || binary_word(spheres, at + 20) != dy.to_bits().to_u64() ||
+            binary_word(spheres, at + 24) != 0 || binary_word(spheres, at + 28) != enabled { fail .Input }
+    }
+}
+
+priv fn cloth_jobs(job: [u8], ticks: u64) -> Vec<u8> {
+    let rows = Vec.with_capacity<u8>(ticks * 128)
+    let start = binary_word(job, 64)
+    for i in 0..ticks {
+        rows.push_bytes(job)
+        rows.put_u32_le(i * 128 + 52, (i * CLOTH_NODES).to_u32())
+        rows.put_u32_le(i * 128 + 56, i.to_u32())
+        rows.put_u32_le(i * 128 + 64, (start + i).to_u32())
+    }
+    rows
+}
+
+priv fn cloth_schedule(mut plan: SolverPlan, ticks: u64, start: u64) {
+    for i in 0..ticks {
+        let first = plan.bindings.len()
+        for slot in 0..plan.buffers.len() {
+            let offset = if slot == 0 { i * 128 } else { 0u64 }
+            let bytes = if slot == 0 { 128u64 } else { plan.buffers[slot].bytes }
+            plan.bindings.push(SolverBinding { slot, buffer: slot, offset, bytes })
+        }
+        let end = plan.bindings.len()
+        plan.passes.push(SolverPass {
+            program: 0, tick: start + i + 1, grid: IndirectDispatchArgs { x: 1, y: 1, z: 1 }, first, end,
+        })
+    }
+    let offset: u64 = 0
+    for buffer in 10..plan.buffers.len() {
+        let bytes = plan.buffers[buffer].bytes
+        plan.outputs.push(SolverOutput { buffer, after: ticks - 1, offset, bytes })
+        offset += bytes
+    }
+}
+
+priv fn cloth_graph(target: ShaderTarget, move packet: SolverCloth, move source_digest: str, budget: Budget)
+    -> SolverPlan fails { SolverError } {
+    let ticks = cloth_job(packet)?
+    let start = binary_word(packet.job, 64)
+    cloth_vertices(packet.in_verts, packet.pins)?
+    cloth_faces(packet.faces, packet.vface_offsets, packet.vface_indices)?
+    cloth_links(packet.links, packet.color_offsets, packet.in_verts)?
+    cloth_motion(packet.spheres, start)?
+
+    // The job bounds all factors before any multiplication or allocation.
+    let count = ticks * CLOTH_NODES
+    let readback_bytes = 36 * count + 32 * ticks
+    let sizes: [u64; 13] = [
+        128 * ticks, packet.in_verts.len(), packet.faces.len(), packet.vface_offsets.len(),
+        packet.vface_indices.len(), packet.links.len(), packet.color_offsets.len(), packet.runs.len(),
+        packet.pins.len(), packet.spheres.len(), count * 32, ticks * 32, count * 4,
+    ]
+    let committed = solver_charge(sizes, readback_bytes, budget)?
+    let SolverCloth {
+        source, job, in_verts, faces, vface_offsets, vface_indices, links, color_offsets, runs, pins, spheres,
+    } = move packet
+    let buffers = Vec.with_capacity<SolverBuffer>(13)
+    let inputs: Vec<Vec<u8>> = [cloth_jobs(job, ticks), in_verts, faces, vface_offsets, vface_indices, links,
+        color_offsets, runs, pins, spheres]
+    for bytes in move inputs {
+        let stride = CLOTH_STRIDES[buffers.len()]
+        buffers.push(solver_buffer(.Input, stride, move bytes))
+    }
+    // A missed write leaves a non-finite float or an out-of-range word.
+    for slot in 10u64..13 {
+        buffers.push(solver_buffer(.Storage, CLOTH_STRIDES[slot], Vec.filled<u8>(sizes[slot], 0xff)))
+    }
+    let plan = SolverPlan {
+        target, source, source_digest, kernels: [.Cloth], buffers, committed, readback_bytes,
+        passes: Vec.with_capacity<SolverPass>(ticks), bindings: Vec.with_capacity<SolverBinding>(ticks * 13),
+        outputs: Vec.with_capacity<SolverOutput>(3),
+    }
+    cloth_schedule(mut plan, ticks, start)
+    solver_seal(move plan)?
+}
+
+/// Creates a resident C01 batch with one 128-lane group per tick. The entire
+/// ordered vertex, summary and flag histories are staged after the final barrier.
+pub fn solver_cloth(target: ShaderTarget, move input: SolverCloth, budget: Budget) -> SolverPlan fails { SolverError } {
+    let digest = solver_cloth_source(target, input.source)?
+    cloth_graph(target, move input, move digest, budget)?
+}
+
+priv fn cloth_active_links(links: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..links.len() / 24 {
+        if !cloth_pinned(binary_word(links, i * 24)) || !cloth_pinned(binary_word(links, i * 24 + 4)) {
+            count += 1
+        }
+    }
+    count
+}
+
+// A projected binary32 point need not lie exactly one metre from the
+// centre after rounding. Bound rounding in the length, reciprocal, scale
+// and projection. These necessary conditions cannot certify parity. The
+// host compares the original bytes with the independent CPU trace.
+priv fn cloth_contact_valid(state: [u8], sphere: [u8], hit: u64) -> bool {
+    if binary_word(sphere, 28) == 0 { return hit == 0 }
+    let x = cloth_scalar(state, 0)
+    let y = cloth_scalar(state, 4) - cloth_scalar(sphere, 4)
+    let z = cloth_scalar(state, 8)
+    let distance = std.f32.sqrt(((x * x) + (y * y)) + (z * z))
+    if !std.f32.is_finite(distance) { return false }
+    if hit == 0 { return distance >= 1.0 }
+    if hit != 1 || std.f32.abs(distance - 1.0f32) > 8.0f32 * std.f32.EPSILON { return false }
+    let vx = x - cloth_scalar(state, 16)
+    let vy = (cloth_scalar(state, 4) - cloth_scalar(state, 20)) - cloth_scalar(sphere, 20)
+    let vz = z - cloth_scalar(state, 24)
+    let outward = ((vx * x) + (vy * y)) + (vz * z)
+    let scale = 1.0f32 + std.f32.abs(vx) + std.f32.abs(vy) + std.f32.abs(vz)
+    std.f32.is_finite(scale) && std.f32.is_finite(outward) && outward >= -16.0f32 * std.f32.EPSILON * scale
+}
+
+priv fn solver_cloth_readback(plan: SolverPlan, raw: [u8]) fails { SolverError } {
+    if raw.len() != plan.readback_bytes { fail .Readback }
+    let initial = plan.buffers[1].initial.view_of()
+    let spheres = plan.buffers[9].initial.view_of()
+    let active = cloth_active_links(plan.buffers[5].initial)
+    let tolerance = cloth_scalar(plan.buffers[0].initial, 108)
+    for i in 0..plan.passes.len() {
+        let at = plan.outputs[1].offset + i * 32
+        let meta = raw[at..at + 32]
+        let extension = cloth_scalar(meta, 16)
+        let residual = cloth_scalar(meta, 20)
+        if binary_word(meta, 0) != plan.passes[i].tick || binary_word(meta, 4) != 0 ||
+            binary_word(meta, 8) != 0 || binary_word(meta, 12) != active ||
+            !std.f32.is_finite(extension) || extension < 0.0 || !(residual >= 0.0 && residual <= tolerance) ||
+            binary_word(meta, 24) != 0 || binary_word(meta, 28) != 0 { fail .Readback }
+        let sphere = spheres[i * 32..i * 32 + 32]
+        for v in 0..CLOTH_NODES {
+            let index = i * CLOTH_NODES + v
+            let hit = binary_word(raw, plan.outputs[2].offset + index * 4)
+            let state = raw[index * 32..index * 32 + 32]
+            let original = initial[v * 32..v * 32 + 32]
+            if cloth_pinned(v) {
+                if hit != 0 || !std.bytes.eq(state, original) { fail .Readback }
+            } else if binary_word(state, 12) != binary_word(original, 12) || binary_word(state, 28) != 0 ||
+                !dx_compute_finite(state) || !cloth_contact_valid(state, sphere, hit) {
+                fail .Readback
+            }
+        }
+    }
+}
