@@ -271,9 +271,12 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 git ls-tree -r --full-tree HEAD > tree.txt
 ./floki audit-source tree.txt
+./floki check-standards tree.txt
 blood --frozen --read-only-store lint
 blood --frozen --read-only-store test pkg/core
 ```
+
+Check the size limits in a clean checkout. For a change review, save the [previous ceilings](../pkg/cli/standards/limits.blood) with `git show BASE:pkg/cli/standards/limits.blood > previous.blood`, replacing `BASE` with the review base. Run `./floki check-standards tree.txt previous.blood` to reject raised ceilings as well as overgrown modules and folders.
 
 Set `BLOOD_NO_VERDICT_CACHE=1` for fresh verdicts. Full `blood --frozen --read-only-store test` on Windows or macOS selects hardware tests, so target individual packages on hosts without a reserved GPU.
 

@@ -711,6 +711,14 @@ The [three animated loops](../../docs/showcase.md#continuous-loops) each have an
 
 The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
 
+### Source standards
+
+Run `./floki check-standards tree.txt` from the same clean checkout. The [source audit](source_audit.blood) validates the inventory before it reads the listed Blood files from disk. It reports the file and folder counts and a sorted list of size findings. A public test declaration reports its line number in `observed`. Any finding produces a nonzero exit.
+
+Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them.
+
+To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings.
+
 ## Review a Windows v1 frame plan
 
 The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The legacy C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.

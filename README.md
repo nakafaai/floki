@@ -22,27 +22,7 @@
 
 ## Showcase
 
-### Games
-
-<table>
-  <tr>
-    <td align="center">
-      <a href="docs/showcase.md#ink-harbor"><img src="docs/assets/floki-warden.webp" width="800" alt="A masked courier in a red scarf ducks beneath a swinging block beside a painted winch."></a><br>
-      <strong>Ink Harbor</strong> · Two dodges for every turn of the winch · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4">4K MP4 with sound</a>
-    </td>
-  </tr>
-</table>
-
-### Cinema & Stylized
-
-<table>
-  <tr>
-    <td align="center">
-      <a href="docs/showcase.md#emulsion-rescue"><img src="docs/assets/floki-signal.webp" width="800" alt="A lighthouse beam sweeps over the towline between two boats in heavy swells."></a><br>
-      <strong>Emulsion Rescue</strong> · Follow the searchlight across the swell · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K MP4 with sound</a>
-    </td>
-  </tr>
-</table>
+Watch the courier duck under the winch in [Ink Harbor](docs/showcase.md#ink-harbor) ([4K MP4 with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4)) or follow a searchlight across the swell in [Emulsion Rescue](docs/showcase.md#emulsion-rescue) ([4K MP4 with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4)).
 
 - **One clock for picture and sound.** A 240 Hz simulation shares its timeline with the camera and 48 kHz stereo mix.
 - **Reproducible shots.** Replay a decision from its seed, inspect the camera at a cut and compare the resulting frames.
@@ -50,6 +30,36 @@
 - **Agent editing.** Change a scene through the CLI or MCP and replay the edit from the session journal.
 
 ## Get started
+
+### Start with a coding agent
+
+Paste this prompt into Codex, Claude Code, Antigravity, or OpenCode to bootstrap Floki, connect the read-only MCP daemon, and run separate CPU and GPU proofs. Read [docs/agent-quickstart.md](docs/agent-quickstart.md) for the full agent tutorial and command reference.
+
+```text
+Bootstrap Floki from https://github.com/nakafaai/floki and follow docs/agent-quickstart.md and AGENTS.md. Run each proof below in order and report exact commands with observed local output after each step.
+
+## 1. Toolchain and workspace
+Check for Blood 0.0.26 with its matching standard library. Install Blood 0.0.26 first if missing. Clone nakafaai/floki, then run `blood pkg fetch` and `blood --frozen check`.
+
+## 2. Build the CLI
+Run `blood --frozen --read-only-store build floki_cli.main --dev -o floki`. On Windows, pass `-o floki.exe` and run `.\floki.exe` in the next steps.
+
+## 3. MCP inspection
+Start `./floki daemon --stdio examples/room.json --name lab --read-only`. Query the room over MCP and report the live cameras and entities returned.
+
+## 4. Procedural shot audit
+Run `./floki station-audit` on the procedural Kestrel shot. Confirm that the separation ticks and camera checks pass.
+
+## 5. GPU physics and render
+Ask for my explicit device permission before running hardware commands unless I already granted it. If this host has no supported GPU, stop here and report CPU-only evidence.
+- On Windows D3D12, run `./floki torture run E01 d3d12 --enable-hardware 0`.
+- On Apple silicon Metal, run `./floki torture run E01 metal --enable-hardware default`.
+- Run `./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0` and report the device adapter, output path, and frame verification.
+
+Ground every claim in fresh local output. State clearly when any hardware proof is skipped on this host.
+```
+
+### Run the checks yourself
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the matching standard library. The first test runs on the CPU and checks when two solar wings separate from an orbiting station.
 
@@ -128,7 +138,7 @@ The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio. Th
 
 ### Development
 
-Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
+Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 
