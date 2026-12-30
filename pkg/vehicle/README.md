@@ -51,7 +51,7 @@ All three domains use Floki's right-handed Y-up body frame.
 - Pontoons use submerged cell volumes, anisotropic drag and entry damping. Closed, outward-wound meshes integrate signed vertical columns for volume and all three first moments. Upward buoyancy acts at the displaced-volume centroid. Mixed hulls add the two contributions, so model distinct volumes.
 - `step_with_water` samples the three corners and three edge midpoints of each triangle. Four subtriangles approximate the wave with piecewise-linear height and flow. Subdivide the hull to resolve shorter waves. `step_with_samples` accepts one sample per pontoon followed by optional groups of six per triangle (A, B, C, AB, BC, CA). Without these groups the stern sample defines uniform mesh water.
 - Mesh resistance uses dynamic pressure on leading panels. The relative velocity at each clipped centroid accounts for local water flow, hull translation and hull rotation. Newly wet area adds normal momentum flux estimated from the previous depth on the local tangent plane. This is a panel approximation without skin friction or a wake solver.
-- Both representations support wetted angular damping, submerged propeller thrust and a propwash-coupled stern rudder.
+- Both representations support wetted angular damping, submerged propeller thrust and a propwash-coupled stern rudder. Drag, water entry and angular damping share one impulse limit based on their work relative to the water and the hull’s translational and rotational inertia.
 
 ## Replay
 
