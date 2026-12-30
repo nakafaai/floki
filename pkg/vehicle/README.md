@@ -52,6 +52,20 @@ The [observer](../cli/torture_vehicle_metrics.blood) reconstructs the rays, damp
 
 The 26 series contain longitudinal and lateral force in N, slip ratio, slip angle in radians, normal load in N and stop errors for each wheel, followed by horizontal path length in metres and translational kinetic energy in joules. Path length starts at brake application or power cut for V02 and V04 to V06, otherwise at launch. It freezes at the first speed below 0.1 m/s on a rolling start. A trial still moving reports distance so far. The [binary trace](../cli/torture_vehicle_record.blood) retains the full pose, velocity, gearbox, wheel phase, contact and tire histories for each tick.
 
+### Packed wheeled solver
+
+[Generated HLSL and Metal](vehicle_kernels.blood) specialize the same sport sedan, asphalt compound, four mounts, limited-slip rear axle and eight driving scenarios. The entry `floki_vehicle_step` runs one 64-thread group per tick. Lane zero advances the coupled chassis. Each tick solves the four wheel reactions and clutch together before advancing the chassis.
+
+| D3D12 | Metal buffer | Contents in little-endian binary32 words |
+| --- | --- | --- |
+| `t0` | 3 | Bind one 8-word row per tick with tick, case number, seconds per tick, throttle, brake, steer, wheel count and frame width |
+| `t1` | 4 | Immutable 120-word starting state |
+| `u0` | 6 | 1,200 consecutive 120-word results, 576,000 bytes total |
+
+A frame has a 24-word header and four 24-word wheel records. The header includes time, identity, gear, engine, fault, chassis pose and twist and control echoes. The wheel records include contact and strut state, tire response, spin, steering and assistance flags. Tick one reads the initial state. Later ticks read the preceding history row after a write barrier. The kernel queries the road, solves the struts, contact forces, spin and transmission, then integrates the full chassis twist and rotation.
+
+The [reader](../cli/torture_vehicle_device.blood) checks each complete frame in order and runs the same physical checks as the CPU observer. The [packed tests](../cli/torture_vehicle_device_tests.blood) round CPU frames to binary32 to test the protocol. Device execution and numerical comparisons require separate backend captures.
+
 ## Multi-surface aircraft aerodynamics and 6-DoF RK4 flight dynamics
 
 [aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`).
