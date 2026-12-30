@@ -54,6 +54,8 @@ The 26 series contain longitudinal and lateral force in N, slip ratio, slip angl
 
 ### Packed wheeled solver
 
+The [recorder](../cli/torture_vehicle_record.blood) checks the catalog recipe, starting state and sedan configuration before packing or accepting a step. Each observation binds the contact topology, state identity, source and all 26 values. Reference export verifies the complete history and requires a CPU run.
+
 [Generated HLSL and Metal](vehicle_kernels.blood) specialize the same sport sedan, asphalt compound, four mounts, limited-slip rear axle and eight driving scenarios. The entry `floki_vehicle_step` runs one 64-thread group per tick. Lane zero advances the coupled chassis. Each tick solves the four wheel reactions and clutch together before advancing the chassis.
 
 | D3D12 | Metal buffer | Contents in little-endian binary32 words |
