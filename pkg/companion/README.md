@@ -18,7 +18,13 @@ The trusted host supplies four independent random SipKeys for the bounded sessio
 
 These are disconnected contracts. The current loopback routes below do not enforce this policy. C2 must supply verified claims and time from native Blood JWT, crypto and TLS, apply the policy to every route and bind action admission to the official rate limiter.
 
-Run `blood --frozen test pkg/companion/control_lease_tests.blood pkg/companion/access_policy_tests.blood --engine native` to exercise simulated monotonic time, seeded input traces and authorization.
+### Disconnected review panel
+
+[`ViewportPanel.render`](viewport_panel.blood) returns a document and its required Content-Security-Policy header. Use `.Hashes` for constant inline resources or supply a fresh per-response 128-bit nonce. The component has no route, external resources or network connection. Its exclusive 4K state disables controls before media setup.
+
+The browser bindings consume trusted `floki:picture`, `floki:hit` and `floki:reset` events. They emit `floki:request` intents for seek, lossless still, paint, pick and pin. The future adapter must bind them to authenticated frame receipts, matching camera and time, and verified target IDs. A canvas paint does not certify physical presentation. WebCodecs accepts complete H.264 Annex B units, with PNG for stills, A/B and 1:1 inspection. C2 moves the document onto sealed `html.strict` contexts and tests it in Chrome.
+
+Run `blood --frozen test pkg/companion/control_lease_tests.blood pkg/companion/access_policy_tests.blood pkg/companion/viewport_panel_tests.blood --engine native` to check the contracts, generated markup and CSP on the CPU.
 
 ## Loopback Server and Routes
 
