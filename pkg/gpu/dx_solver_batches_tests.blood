@@ -1,0 +1,110 @@
+namespace floki_gpu
+
+// Reuse two descriptors across arbitrarily many dispatches. Put one
+// checkpoint after each complete tick so boundary copies are observable.
+priv fn dx_solver_test_plan(count: u64, width: u64) -> SolverPlan fails { SolverError } {
+    let budget = solver_test_budget()
+    let plan = solver_sentinel(.Dxil, false, budget)?
+    let input = plan.bindings[0]
+    let storage = plan.bindings[1]
+    let pass = plan.passes[0]
+    plan.passes.clear()
+    plan.bindings.clear()
+    plan.outputs.clear()
+    for i in 0..count {
+        plan.passes.push(SolverPass { tick: 17 + i / width, first: 2 * i, end: 2 * i + 2, ..pass })
+        plan.bindings.push(input)
+        plan.bindings.push(storage)
+        if (i + 1) % width == 0 || i + 1 == count {
+            plan.outputs.push(SolverOutput { buffer: 1, after: i, offset: i / width * 268, bytes: 268 })
+        }
+    }
+    plan.readback_bytes = plan.outputs.len() * 268
+    plan.committed = solver_charge([268, 268], plan.readback_bytes, budget)?
+    solver_seal(move plan)?
+}
+
+test "D3D12 packs whole ticks up to 128 passes and rejects missing, rewound and oversized ticks" {
+    let cloth = cloth_test_graph(cloth_fixture(0, 1200))?
+    let batches = dx_solver_windows(cloth)?
+    assert batches.len() == 10 && batches[9] == DxSolverWindow { first: 1152, end: 1200 }
+    let plan = dx_solver_test_plan(129, 129)?
+    assert (try dx_solver_windows(plan)).err() == .Some(.Schedule)
+    plan.passes[128].tick = 18
+    assert dx_solver_windows(plan)? == [DxSolverWindow { first: 0, end: 128 }, DxSolverWindow { first: 128, end: 129 }]
+    for tick in [16u64, 19, std.u64.MAX] {
+        plan.passes[128].tick = tick
+        assert (try dx_solver_windows(plan)).err() == .Some(.Schedule)
+    }
+    plan.passes.clear()
+    assert (try dx_solver_windows(plan)).err() == .Some(.Schedule)
+}
+
+priv fn dx_solver_check_recording(count: u64, width: u64, expected: u64)
+    needs { std.Unsafe, DxComputeTraceCalls, DxSolverTraceCalls, DxQueryCalls, DxComputeCalls, DxSolverCalls }
+    fails { SolverError, DxQueryFault } {
+    let plan = dx_solver_test_plan(count, width)?
+    let windows = dx_solver_windows(plan)?
+    assert windows.len() == expected
+    let views = dx_solver_views(plan)?
+    let packing = dx_solver_packing(plan.readback_bytes, count, plan.committed, solver_test_budget())?
+    let commands = DxSolverCommands {
+        signature: 200, pipelines: [201], queries: 202, packing,
+        table: DxSolverTable { heap: 203, gpu: 0x123400000000, increment: 32 },
+    }
+    let buffers = dx_solver_trace_buffers(plan, packing.bytes)
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let log = std.ffi.MutPtr.from_raw<DxTraceLog>(arena.alloc_bytes(std.mem.size_of<DxTraceLog>(), 8))
+    let data = arena.alloc_bytes(2048 * 48, 8)
+    let entries = std.ffi.Ptr.from_raw<[u64; 6]>(data)
+    let table = dx_solver_trace_table_slots(mut arena)
+    std.ffi.MutPtr.from_raw<u64>(table.raw()).write_at(9, DxSolverTraceCalls.close().raw())
+    let list = DxQueryObject { step: .Commands, address: log.raw(), table }
+    let recording = DxSolverRecording { events: Vec.with_capacity<SolverDispatch>(count) }
+    for window in windows {
+        let passes = window.end - window.first
+        assert passes > 0 && passes <= 128 && window.first % width == 0
+        assert window.end == count || passes == (128 / width) * width
+        log.write(DxTraceLog { data })
+        dx_solver_record(list, plan, buffers, views.indices.view_of(), commands, window, mut recording)?
+        let cursor: u64 = if window.first == 0 { 5 } else { 0 }
+        assert entries.read_at(cursor) == [28, 1, 203, 0, 0, 0]
+        assert entries.read_at(cursor + 1) == [29, 200, 0, 0, 0, 0]
+        cursor += 2
+        for i in window.first..window.end {
+            let query = 2 * (i - window.first)
+            assert entries.read_at(cursor + 3) == [53, 202, 2, query, 0, 0]
+            assert entries.read_at(cursor + 4) == [14, 2, 1, 1, 0, 0]
+            assert entries.read_at(cursor + 5) == [26, 0, 2, 0, 0, 1]
+            assert entries.read_at(cursor + 6) == [53, 202, 2, query + 1, 0, 0]
+            cursor += 7
+            if (i + 1) % width == 0 || i + 1 == count {
+                assert entries.read_at(cursor) == [26, 101, 0, 8, 2048, 1]
+                assert entries.read_at(cursor + 1) == [15, 191, i / width * 268, 101, 0, 268]
+                assert entries.read_at(cursor + 2) == [26, 101, 0, 2048, 8, 1]
+                cursor += 3
+            }
+        }
+        assert entries.read_at(cursor) == [54, 202, 2, passes * 2, 191, packing.offset + window.first * 16]
+        assert entries.read_at(cursor + 1) == [9, 0, 0, 0, 0, 0]
+        assert log.read().count == cursor + 2
+    }
+    assert recording.output == plan.outputs.len()
+    solver_history(plan, recording.events)?
+    assert (try dx_solver_record(list, plan, buffers, views.indices.view_of(), commands, windows[0], mut recording)) ==
+        .Err(.Layout)
+}
+
+test "D3D12 records resident feedback once and resolves only issued queries even on a short final list" {
+    provide { std.Unsafe } {
+        provide { DxComputeTraceCalls, DxSolverTraceCalls, DxQueryCalls, DxComputeCalls, DxSolverCalls } {
+            dx_solver_check_recording(127, 1, 1)?
+            dx_solver_check_recording(128, 1, 1)?
+            dx_solver_check_recording(129, 1, 2)?
+            dx_solver_check_recording(2400, 2, 19)?
+            dx_solver_check_recording(3600, 3, 29)?
+            dx_solver_check_recording(12000, 10, 100)?
+        }
+    }
+}
