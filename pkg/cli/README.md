@@ -157,6 +157,10 @@ Run `blood --frozen test pkg/cli/helio_tests.blood` for replay, motion, audio ti
 
 In the [two-player relay](proof_relay.blood), each operator walks to a winch. Both must hold it for the gate to open and the boat to pass. The [transport tests](proof_peers_tests.blood) run a real TCP listener and two clients on the loopback interface. Each client supplies 150 controls and checks the confirmed state at tick 1,200. A [separate simulation](proof_relay_link.blood) delays and reorders packets to test corrections and stale input rejection. Loopback does not measure internet latency.
 
+## Place recorded sound at a contact
+
+The [game edit](showcase_sound_play.blood) reads each action in the seven saved takes. The [physics edit](showcase_sound_physics.blood) places the six impacts at the measured ticks of each shot. Each 240 Hz tick spans 200 stereo pairs at 48 kHz. Keep the four recorded stems with the mixed programme when checking the release frame.
+
 ## Edit a scene or serve an agent
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
