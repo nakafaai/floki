@@ -1,0 +1,136 @@
+namespace floki_companion
+
+/// Only GET without a request body is legal here. The separate ALPN
+/// listener checks its own authority and the grant's original web origin.
+priv fn h2_admit(mut hub: Hub, authority: str, headers: Vec<http.H2Field>)
+    -> Option<MediaAccess> needs { CompanionClock } fails { AccessError } {
+    let path = http.h2_text(headers, ":path") catch { _ => fail .Scope }
+    if !hub.secure || (http.h2_text(headers, ":scheme") ?? "") != "https" ||
+        (http.h2_text(headers, ":method") ?? "") != "GET" ||
+        (http.h2_text(headers, ":authority") ?? "") != authority { fail .Host }
+    let raw = std.bytes.Bytes.new()
+    defer raw.zeroize()
+    raw.push_str("host: ${hub.ledger.origin.host}\r\n")
+    for field in headers {
+        if field.name.is_empty() { fail .InvalidGrant }
+        if field.name[0] == ':' { continue }
+        if field.named("host") || field.named("content-length") || field.named("te") { fail .InvalidGrant }
+        raw.push_bytes(field.name.view_of())
+        raw.push_str(": ")
+        raw.push_bytes(field.value.view_of())
+        raw.push_str("\r\n")
+        if raw.len() > MAX_HEADER_WIRE_BYTES { fail .Limit }
+    }
+    let client = ingress(raw.view_of())?
+    if client.fetch_site == "cross-site" { fail .Origin }
+    hub_authorize(mut hub, client.grant, client.proof, .Pixels)?
+    let snapshot = path == "/v1/s/${hub.scope.session}/snapshot"
+    if !snapshot && path != "/v1/s/${hub.scope.session}/media" { fail .Scope }
+    open_media(hub, client.grant, snapshot)?
+}
+
+priv struct H2Media {
+    priv id: u32
+    priv reader: MediaCursor
+}
+
+priv fn h2_start(mut socket: http.H2Socket, id: u32, mut readers: Vec<H2Media>,
+    admission: Result<Option<MediaAccess>, AccessError>) fails { http.H2Error } {
+    let status = match admission {
+        .Ok(.Some(_)) => "200",
+        .Ok(.None) => "204",
+        .Err(.Limit) => "429",
+        .Err(.Scope) => "400",
+        .Err => "403",
+    }
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", status), http.H2Field.new("cache-control", "no-store"),
+        http.H2Field.new("x-content-type-options", "nosniff")]
+    let .Ok(.Some(opened)) = admission else {
+        socket.send_headers(id, move fields, true)?
+        return
+    }
+    fields.push(http.H2Field.new("content-type", opened.mime))
+    fields.push(http.H2Field.new("x-floki-receipt", opened.receipt))
+    fields.push(http.H2Field.new("x-floki-sha256", opened.digest))
+    socket.send_headers(id, move fields, false)?
+    readers.push(H2Media { id, reader: opened.cursor.clone() })
+}
+
+priv fn h2_send_ready(mut socket: http.H2Socket, shared: std.sync.Shared<std.sync.Mutex<Hub>>,
+    mut readers: Vec<H2Media>) -> bool needs { CompanionClock } fails { http.H2Error } {
+    let pending = std.mem.replace(mut readers, [])
+    let progress = false
+    for item in pending {
+        let id = item.id
+        if !socket.has_stream(id) { continue }
+        let credit = socket.send_credit(id)
+        if credit <= 0 || socket.queued_out(id) != 0 {
+            readers.push(item.clone())
+            continue
+        }
+        let next = item.clone()
+        let chunk = std.bytes.Bytes.new()
+        let step = std.sync.Shared.with_mutex(shared, { mut hub =>
+            pull_media(mut hub, mut next.reader, mut chunk, credit.to_u64())
+        })
+        if step == .Abort {
+            socket.reset(id, .Cancel)
+            continue
+        }
+        socket.send_data(id, chunk.view_of(), step == .Done)?
+        if step == .More { readers.push(move next) }
+        progress = true
+    }
+    progress
+}
+
+priv fn stream_h2(mut socket: http.H2Socket, authority: str, shared: std.sync.Shared<std.sync.Mutex<Hub>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CompanionClock } fails { http.FetchError, http.H2Error } {
+    let readers = Vec.new<H2Media>()
+    let until = http.read_deadline(std.sys.Clock.now(), 5000)
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        let wrote = false
+        // At most eight 16 KiB chunks per reader before servicing input.
+        for _ in 0..8 {
+            if !h2_send_ready(mut socket, shared, mut readers)? { break }
+            socket.flush(until)?
+            wrote = true
+        }
+        if wrote { until = http.read_deadline(std.sys.Clock.now(), 5000) }
+        let read_until = if wrote && !readers.is_empty() { http.read_deadline(std.sys.Clock.now(), 1) } else { until }
+        match socket.poll_stream(read_until)? {
+            .Eof => return,
+            .Progress | .Timeout => continue,
+            .Event(.Headers { stream, headers, end_stream }) => {
+                if !end_stream || readers.len() >= 8 {
+                    socket.reset(stream, .RefusedStream)
+                    continue
+                }
+                let admission = std.sync.Shared.with_mutex(shared, { mut hub => try h2_admit(mut hub, authority, headers) })
+                h2_start(mut socket, stream, mut readers, admission)?
+            },
+            .Event(.Reset { stream, .. }) => readers.retain { item => item.id != stream },
+            .Event(.Data { stream, .. }) | .Event(.Trailers { stream, .. }) |
+                .Event(.Informational { stream, .. }) => socket.reset(stream, .Protocol),
+            .Event(.GoAway) => return,
+        }
+    }
+}
+
+priv fn h2_socket(move fd: std.os.Fd, identity: tls.TlsServer, authority: str,
+    shared: std.sync.Shared<std.sync.Mutex<Hub>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, CompanionClock } {
+    let config = http.H2Config.streaming()
+    config.max_streams = 8
+    config.max_header_list = MAX_HEADER_WIRE_BYTES
+    config.max_header_fields = 64
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let accepted = http.accept_tls(move fd, identity, config, deadline) catch { _ => return }
+    match move accepted {
+        .Http1(peer) => peer.close(),
+        .Http2(peer) => {
+            defer peer.close()
+            let _: Option<()> = try stream_h2(mut peer, authority, shared)
+        },
+    }
+}
