@@ -2,6 +2,8 @@
 
 Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its exact stereo sample interval and resume an interrupted write.
 
+The [GLB](glb_world.blood) and [USDA](usda.blood) exporters accept the same room recipes. Both use [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to place props and surfaces before conversion.
+
 ## Rotations
 
 The [BVH adapter](bvh.blood) uses the [double-precision quaternion product](../math/README.md) to compose a parent rotation with each local pose. The conjugate removes a unit parent rotation when returning to local space. The [Euler conversion](gltf_bvh.blood) applies channels in the declared order.
