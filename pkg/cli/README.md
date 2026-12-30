@@ -720,7 +720,7 @@ Run `./floki check-standards tree.txt` from the same clean checkout. The [source
 
 Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them.
 
-To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings.
+To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits.
 
 ## Review a Windows v1 frame plan
 
