@@ -1,5 +1,9 @@
 # Floki Live Companion
 
+## Open an offline plan
+
+[plan_document(plan, cut_m)](plan/panel.blood) returns a single self-contained HTML string with an interactive [drawing](plan/drawing.blood). The [plan guide](../../docs/scene-plan.md) covers the command and typed inputs. Source labels and the measurement record pass through the locked HTML package. The page uses native controls and CSS 3D without scripts, credentials, a session, an HTTP listener or an external resource. It carries the measured geometry and source identifiers. Share it only where those data are intended to go.
+
 Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-live-companion-viewport.md) Companion on IPv4 loopback. A [hub](hub.blood) owns one session incarnation, a bounded event history, a control lease and a retained exposure. A native producer publishes the image. An unconnected daemon can inspect a world but has no picture to serve.
 
 **Private experimental use only.** Blood 0.0.26 marks its TLS, JWT and cryptography pre-alpha and unaudited. This includes the WebSocket handshake. Keep credentials, keys and session files in a private local directory. Do not expose a server on another network or install a test root as system trust.
