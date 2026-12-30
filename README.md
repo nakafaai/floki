@@ -221,7 +221,7 @@ flowchart TD
     pkg_terrain["terrain: CDLOD heightfield, Surface Nets voxel caves, erosion/splines, foliage/wind, 2D FFT ocean, Hillaire sky/clouds"]
     pkg_vehicle["vehicle: Pacejka MF5.2 tires, multi-wheel suspension/drivetrain, aircraft aerodynamics, Archimedes marine buoyancy"]
     pkg_vfx["vfx: GPU compute particles, 3D curl noise, bitonic sort, ribbons/beams, projected decals"]
-    pkg_netcode["netcode: bit-packed delta snapshots, authoritative prediction/rewind, GGPO rollback, 10k RTS lockstep, Opus VoIP"]
+    pkg_netcode["netcode: bit-packed delta snapshots, authoritative prediction/rewind, GGPO rollback, 10k RTS lockstep, 20 ms voice packet framing and playout"]
     pkg_scripting["scripting: sandboxed deterministic bytecode VM, script DSL compiler, capability-gated host ABI, atomic hot-reload"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
     pkg_render["render: CPU transport, baking, scenes"]

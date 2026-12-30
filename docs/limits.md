@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-This document states what Floki ships and what remains open at the `8103f01` baseline (`only_blood_sources: true`, 29 workspace packages, Blood `0.0.26`). For the shipped four-phase cinema physics decomposition see [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md); for the unified game, cinema, live companion, and all-genre architecture (Phases G0 through G10) see [ADR 0002](adr/0002-unified-game-cinema-companion.md).
+Floki has 36 [workspace packages](../workspace.blood) on Blood 0.0.26. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
@@ -32,19 +32,19 @@ All Phase 2 through Phase 4 Pure Blood libraries from [ADR 0001](adr/0001-couple
   - **Film study physics remain reduced models:** [Spindrift](spindrift.md) uses a 1D shore-normal transect with one-way spray/bubble sampling and single-scattering air volume; [Cinder](cinder.md) uses a reduced parcel combustion model; [Patina](patina.md) uses analytical capillary drop spreading.
   - **`pkg/physics` legacy solvers remain:** `RoomEffects` and ABI 1 serialized world preflight still route through `pkg/physics` rather than full GPU-coupled `pkg/sim_core` pipelines.
 
-## 3. Remaining Roadmap Phases (Tracked in ADR 0002 G6 and G8-G10)
+## 3. Runtime and verification coverage
 
-The following capabilities from [ADR 0002](adr/0002-unified-game-cinema-companion.md) remain in progress beyond `8103f01`:
+The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-replay-both-outcomes) replay the original and alternate decisions, including checkpoint restoration. The [showcases](showcase.md) photograph the primary routes. A deterministic replay supplies no evidence about live network latency, headset tracking or desktop frame rate.
 
-- **Phase G6 Dual Proofs and Formal Hardware Benchmarks:** End-to-end playable psychological horror vertical slice (`< 50 MB` build, `120+ FPS` RTX 4070 Ti proof, live Companion Web Inspector capture, Web WASM bundle proof, offline Steam pack), 10M-instance World Partition + Visibility Buffer benchmark, and formal idle `Rainlight` ABBA measurement (`0/48` legs; requires an idle Windows reference host with `CPU <= 15%` and `GPU <= 10%`).
-- **Phase G8 Open-World Expansion (`pkg/terrain`, `pkg/vehicle`, `pkg/vfx`):** CDLOD heightfield + voxel caves + hydraulic/thermal erosion + foliage + FFT ocean + Hillaire atmospheric sky/clouds; Pacejka combined-slip vehicle/aircraft/marine dynamics; GPU compute particles/ribbons/decals colliding with Depth Buffer and Brick SDF Atlas.
-- **Phase G9 Multiplayer, Scripting, and Cross-Package AAA Upgrades (`pkg/netcode`, `pkg/scripting`):** Authoritative client-server + GGPO rollback + RTS lockstep netcode; sandboxed WASM/bytecode UGC scripting; Motion Matching/FABRIK in `pkg/rig`; DSP/HRTF/adaptive music in `pkg/audio`; FastCDC binary delta patching in `pkg/cache`; CPU/GPU frame profiler in `pkg/verify`.
-- **Phase G10 Spatial XR and 7-Genre Proof Suite (`pkg/xr`):** Layer 5 OpenXR 1.1 `@indirect` `openxr_loader` (instanced stereo, foveation, hand tracking, haptics) and unified 7-genre executable proof suite.
-- **External Distribution Holds:** Live Steam Store uploads and paid external service spend remain held for explicit owner authorization.
+- [Terrain](../pkg/terrain/README.md), [vehicles](../pkg/vehicle/README.md) and [effects](../pkg/vfx/README.md) have separate simulation and rendering paths. See the [device matrix](benchmarks.md) for the exact cases tested on physical hardware.
+- [Netcode](../pkg/netcode/README.md) accepts datagrams and encoded voice packets from its host. The host supplies transport, capture, encoding and decoding. The co-op example simulates loss and reordering locally.
+- [Scripting](../pkg/scripting/README.md) runs inside its declared capabilities. [Ink](../pkg/ink/README.md) binds paths to fitted surfaces. The host supplies the graphics device.
+- The [OpenXR host](../pkg/xr/README.md) targets Windows x64 with an application-supplied D3D11 renderer and a compatible runtime. The two co-op views use ordinary cameras. They do not measure headset performance.
+- The [internal candidate audit](candidate.md) requires independent comparisons, rollback evidence and private platform access. A source release or a successful CI preflight cannot authorize an installation, a store upload or an external service purchase.
 
 ## 4. Hardware, GPU Backend, and Toolchain Boundaries
 
-- **Explicit hardware opt-in required:** All GPU execution (`device-probe`, `device-query`, `device-compute`, `device-encode`, `direct-compute run`, `study render/print-check/export`, `rainlight render`, `sun-check`, `vk-frame render/stream`, `dx-frame capture`) is disabled by default and requires `--enable-hardware <adapter>` in a fresh disposable process. Unresolved GPU fence retirement (`retained_in_flight` / `WorkerUnproven`) requires exiting the process immediately rather than retrying in-process.
+- **Explicit hardware opt-in required:** All GPU execution (`device-probe`, `device-query`, `device-compute`, `device-encode`, `direct-compute run`, `study render/print-check/export`, `showcase capture/export`, `rainlight render`, `sun-check`, `vk-frame render/stream`, `dx-frame capture`) is disabled by default and requires `--enable-hardware <adapter>` in a fresh disposable process. Unresolved GPU fence retirement (`retained_in_flight` / `WorkerUnproven`) requires exiting the process immediately rather than retrying in-process.
 - **Platform-specific GPU availability:**
   - **Windows x64:** Supports D3D12/DXR 1.1 (feature level 12.0, `ID3D12Device5`, DXR Tier 1.1+, SM 6.6+), DirectCompute (SM 6.6), discrete Vulkan 1.4 compute/ray queries, NVIDIA NVENC dual-codec MOV export, and the D3D11/WASAPI Tide Tower desktop player.
   - **macOS (Apple silicon, macOS 15+):** Supports Pure Blood Metal 3 and VideoToolbox probes, queries, rendering, and encoding. Intel macOS is cross-compile only.

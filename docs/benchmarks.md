@@ -1,5 +1,55 @@
 # Floki Benchmarks
 
+## Reproduce the v0.2.0 physics checks
+
+The [catalog](../pkg/verify/torture_plan.blood) defines 160 cases. Each run advances a five-second clock at 240 Hz. One CPU pass through every case advances 192,000 ticks. Intact twins, corrupted inputs and other controls run separately. A case number in either GPU column means that a physical GPU completed the dispatches and the returned history passed the reader. A shader compile, a buffer produced on the CPU or a rendered view of that buffer does not count as a device solve.
+
+| Solver | Full CPU trajectories | RTX 4070 Ti, D3D12 | M3 Pro, Metal |
+| --- | --- | --- | --- |
+| [Sheet and drape](../pkg/cli/torture_cloth.blood), [folds and layered fabrics](../pkg/cli/torture_layer_patterns_tests.blood), [impact](../pkg/cli/torture_impact_tests.blood) and [tearing](../pkg/cli/torture_tear_tests.blood) | C01 through C61 | C01 and C43 | C01 |
+| [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | CPU only | CPU only |
+| [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 | CPU only |
+| [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | CPU only | CPU only |
+| [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I07 | CPU only |
+| [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | CPU only | CPU only |
+| [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | CPU only | CPU only |
+
+Run these from the workspace with the matching Blood 0.0.26 standard library. The first test command excludes all device cases. The second requires a reserved supported device and selects its native backend.
+
+```sh
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_*_tests.blood
+blood --frozen --read-only-store test --release --engine native --show-output --tag hardware \
+  pkg/cli/torture_device_tests.blood pkg/cli/torture_resident_tests.blood pkg/cli/particle_device_tests.blood
+```
+
+The [particle tests](../pkg/cli/particle_device_tests.blood) exercise pool saturation, expiry, reuse and collision on both devices. They cover 36 dispatches over three ticks plus 12 for a collision with one death and two births. These short tests are separate from E01 through E08.
+
+### Device observations
+
+At [`1c97eae`](https://github.com/nakafaai/floki/commit/1c97eae89ec54d28e1c925ce968afd4eb9a4bf28), both backends reproduced all 1,200 scalar checkpoints of C01. The 300-vertex sheet first touched the sphere on tick 231. The decoded FCS1 stream contained 17,404,800 bytes with SHA-256 `e07663c2ea2d74004eedea80d5d656056ec0ed414ca76669851fa4588d658497`. The two drivers grouped the work differently. These timings describe one capture per device and cannot establish a relative speed.
+
+| Host | Measured scope | Result |
+| --- | --- | --- |
+| Windows x64, RTX 4070 Ti, driver 621.47 | One calibrated C01 batch | 630,343,680 ns on the device |
+| macOS 27.2.1, Apple M3 Pro, 14 GPU cores | Ten calibrated C01 batches | 1,374,989,624 ns in device intervals and 1,411,613,833 ns from first submit to final wait |
+
+On the RTX 4070 Ti, the [resident tests](../pkg/cli/torture_resident_tests.blood) recorded all 1,200 ticks of the following workloads. Each batch ended with a completed fence. C43 uses two substeps per tick. The two runs share the same rest geometry. Only the strength changes.
+
+| Case | Dispatches | Batches | Observation |
+| --- | ---: | ---: | --- |
+| I07 | 1,200 | 10 | Wall impact on tick 3 |
+| O01 | 3,600 | 29 | Equilibrium check on tick 1 |
+| C43, weaker seam | 2,400 | 19 | Seam opens on tick 106. Peak position error 2.783 µm |
+| C43, stronger seam | 2,400 | 19 | Seam remains intact. Peak position error 0.0763 µm |
+
+An earlier intact-seam run failed at substep 897. Using 28 cells per metre and 480 substeps per second directly in the [shader](../pkg/deformable/ipc_kernels.blood) avoided reciprocals of rounded intervals. The corrected run passed the same 0.30 µm position limit.
+
+The [independent comparison protocol](benchmark.md) requires paired runs, an idle host and review of the outputs. The [internal candidate audit](candidate.md) remains on hold. It requires four reviewed comparisons, a compatible rollback installation and access to a private asset destination. The source and film release documents the observed results without claiming a deployment or a speedup.
+
+## Earlier measurements
+
 The tables below preserve the historical CPU baseline on a single reference machine against pre-expansion commit `f0e66b1` (Blood `0.0.25`) and append the directly measured **Blood `0.0.26` Phase G6 / `v0.1.0` baseline** on `21eeb94` (`store_vintage: 33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06`, `only_blood_sources: true`), including live Windows RTX 4070 Ti D3D12 hardware measurements, native and WASM binary footprints, and Phase G6 Dual Proof timings. For formal two-build regression comparisons (including hardware load controls, paired A-B-B-A blocks, and independent review pins), use the [ABBA benchmark protocol](benchmark.md).
 
 ## Historical Measurement Environment (`f0e66b1` Baseline)
