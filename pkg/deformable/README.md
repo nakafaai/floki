@@ -4,6 +4,12 @@
 
 It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std.Unsafe`, building directly on `abi`, `floki_core`, `floki_math`, `floki_sim_core` (IPC barrier, swept-CCD broadphase, and two-way momentum coupling ledger), and `floki_cloth_xpbd` (0-ULP fast mode) with zero solver duplication.
 
+## Bound an overlapping volume solve
+
+[Divide a mesh into patches](schwarz/partition.blood) before allocating its dense rest system. Each of at most 16 patches owns up to 16 vertices. Its remaining slots hold neighbours, for a total of 32 nodes per patch. A smaller requested width also reduces the number of vertices a patch can own. A vertex has one owner even when it participates in several solves.
+
+Each vertex contributes three scalar equations. At the maximum supported size, the 768 by 768 matrix stores 589,824 double-precision coefficients, or 4,718,592 bytes. This figure covers the dense matrix alone. The constructor rejects out-of-range dimensions before multiplying them. [Boundary tests](schwarz/partition_tests.blood) exercise the largest admitted allocation and the first rejected size. An independent [64-vertex control](schwarz/reference_tests.blood) compares residuals of the two-level and diagonal preconditioners.
+
 ## Resolve thin moving obstacles
 
 [Impact sheets](impact.blood) keep two material coordinates fixed and solve transverse displacement under tension. Test the triangle sweep across the entire step. Both endpoints can be clear even when the tool passed through the sheet. The [device kernels](impact_kernels.blood) read the preceding displacements, velocities and reactions and return one ordered record for every site.
