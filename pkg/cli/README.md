@@ -34,7 +34,20 @@ Run `floki torture list` for the ordered JSON catalog of [physics cases](../veri
 
 ## Run a physics case on a device
 
-Select one backend and one adapter for each [run](torture_run.blood). On Windows, `floki torture run I07 d3d12 --enable-hardware 0` selects DXGI adapter 0. On Apple silicon, `floki torture run I07 metal --enable-hardware default` selects the default Metal device. Use `C01` for the sheet, `C43` for the opening seam, `I01` through `I08` for contact islands or `O01` through `O08` for the spectral ocean. Append `--strong` only for the intact C43 control. An unsupported case or a rejected device ends the command without a host fallback.
+Select one backend and one adapter for each [run](torture_run.blood). On Windows, `floki torture run I07 d3d12 --enable-hardware 0` selects DXGI adapter 0. On Apple silicon, `floki torture run I07 metal --enable-hardware default` selects the default Metal device. Append `--strong` only for the intact C43 control. An unsupported case or a rejected device ends the command without a host fallback.
+
+| Cases | What the reader measures |
+| --- | --- |
+| C01 and C43 | Sheet contact and seam opening, with an intact twin for C43 |
+| S01 through S59 | Resolved node positions, velocities and contact response |
+| I01 through I08 and O01 through O08 | Island contact, sea surface and vessel motion |
+| R01 through R08 | Stacked body motion, support loads and bond failure |
+| V01 through V08 | Tire traction and suspension response |
+| E01 and E02 | Dam front arrival and plume rise from all 1,200 observations |
+
+Tetrahedral cases reserve 32 bytes per node per tick for the returned history in addition to the 512 MiB solver allowance. S59 alone returns 1,574,400,000 bytes for 41,000 nodes. Leave room on the host for the returned copy while the staging buffer is live.
+
+The [benchmark table](../../docs/benchmarks.md#reproduce-the-physics-checks) lists the cases measured on each device.
 
 The command writes one JSON record after the queue retires and the physical reader accepts the history. It includes the adapter, program identities, dispatch counters, submission timeline, SHA-256 of the returned bytes and the observed event tick. The strong seam has no split, so its event tick is null. A missing calibration digest means the complete run could not be mapped to the host clock. A single observation cannot establish comparative performance.
 
