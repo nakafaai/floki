@@ -43,6 +43,20 @@ Compare `gap.lower_m` with the required clearance. The closest observed pose has
 
 [Collision geometry and exact predicates](geometry.blood) provide `Obb` (containment, closest point, support, uninflated 15-axis SAT `intersects_obb` and `intersects_obb_with_slop` with rounding bounds proportional only to accumulated terms), `Triangle` (scale-invariant normal, area, `barycentric`, `barycentric_checked`, collapsed-edge-safe Voronoi `closest_point`, and relative-parallelism Moller-Trumbore `ray_intersect`), scale-invariant `ConvexHull` GJK/EPA (`gjk_intersect` ranking supports in translated, power-of-two scaled frames with exact rounding-band tie resolution and returning `Separated`, `Intersecting`, or `Indeterminate`, and `epa_penetration` / `epa_penetration_with_limit` validating seed witnesses against the supplied hulls, simplex rank, outward winding, and non-negative support gaps), and three-tier adaptive exact `orient2d` / `orient2d_checked` and `orient3d` / `orient3d_checked` predicates combining underflow/subnormal-guarded fast floating-point filters, exponent-scaled Shewchuk expansions on exact `TwoDiff` pairs, and an exact arbitrary-precision signed integer fallback across all finite binary64 scales.
 
+## Check a bearing or attachment
+
+Use [RigidFrame.carry_box](contact/faces.blood) to place a part with the same transform as the camera and its targets. `Obb3D.half` holds half the local dimensions in metres. Obtain the actual face with `face_rim`. Its [SurfaceId](contact/clearance.blood) names the owner, the piece including its offset, and one face bit. Bits 1, 2, 4, 8, 16 and 32 are local −X, +X, −Y, +Y, −Z and +Z. Rotation carries those axes into the world.
+
+```blood
+let rim = foot.face_rim(underside)?
+let pad = floki_math.box_bearing(board, top, rim)?
+let seated = pad.fits(0.000002)
+```
+
+[box_bearing](contact/bearing.blood) measures the entire convex rim, ordered around the perimeter in either direction, with 3 to 256 distinct corners. A turned vessel may supply its actual bearing ring. Check the rest of the object separately for penetration and movement. Positive `max_gap_m` measures lift. Negative `min_gap_m` measures intrusion. Negative `edge_margin_m` measures overhang. See [placement tests](contact/bearing_tests.blood) for working examples on rotated boards and doorway pieces.
+
+For a seated patch, call [pad.load](contact/loads.blood) with the masses and their centres in world coordinates, the acceleration vector in m/s² and the same tolerance. Include the mass of the carrier. For an unfastened base, `can_rest` checks the friction coefficient and the required inset of the line of action from each edge. For a fixed attachment, inspect tension, compression, shear and the reaction moment about the pad centroid. The [load tests](contact/load_tests.blood) cover a shelf, a wall bracket and a ceiling. This static single-patch calculation reports demand. Fastener capacity and load sharing among independent brackets require separate data.
+
 ## Splines, Morton 3D coding, and low-discrepancy sampling
 
 [Curves and sampling](curves_sampling.blood) provide `CubicBezier3` (evaluation, tangent, de Casteljau subdivision, arc length), centripetal `CatmullRom3` evaluated around local knot origins with exact clamped interior endpoints, clamped uniform de Boor `BSpline3`, `BicubicBezierPatch` (`eval`, `partial_u`, `partial_v`, `normal`), 21-bit-per-axis 63-bit 3D Z-order coding (`MORTON3_MAX_COORD`, `MORTON3_MAX_CODE`, checked `morton3_encode_checked` / `morton3_decode_checked` / `morton3_from_unit_checked`, and truncating `morton3_encode` / `morton3_decode` / `morton3_from_unit`), strictly-below-one `halton` / `halton2d` / `halton3d`, and Joe-Kuo Gray-code Sobol (`SOBOL_MAX_DIMS`, checked `sobol_checked` / `sobol_scrambled_checked`, and wrapping `sobol` / `sobol_scrambled`).
