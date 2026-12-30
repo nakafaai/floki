@@ -60,7 +60,7 @@ The [motion tests](retarget_tests.blood), [contact tests](contacts_tests.blood) 
 [Motion matching and IK](motion_matching.blood) adds four zero-capability locomotion subsystems:
 
 - **Motion matching (`MotionDatabase`):** stores 29-dimensional normalized pose and future trajectory features (root velocity, future 0.2s/0.4s/0.6s positions and facing directions, foot positions, foot velocities and contact flags) with weighted Euclidean scoring, continuation bias against frame thrashing, two-level AABB accelerated nearest-neighbor search (`search_best_frame`), and canonical BLAKE3 pose hashing (`pose_blake3`).
-- **Inertialization (`Inertializer`):** critically damped spring-damper pose transitions guaranteeing C1 continuity (matching both pose and velocity at `dt = 0`) across cuts without double-evaluating outgoing clips.
+- **Inertialization (`Inertializer`)** matches pose and velocity at a cut without evaluating the outgoing clip again. Pass world angular velocities in radians per second and the target pose at the evaluation time. The spring tracks the rotation vector of the relative orientation and converts its derivative to world angular velocity using the SO(3) left Jacobian.
 - **1D and 2D blend spaces (`BlendSpace1D`, `BlendSpace2D`):** sorted 1D parameter interpolation and Bowyer-Watson Delaunay-triangulated 2D barycentric interpolation with convex-hull boundary edge projection and exact unit weight sums, blending bone transforms with `Quat.slerp` or `DualQuat.blend`.
 - **FABRIK multi-bone IK and foot locking (`solve_fabrik`, `FootLockState`):** iterative multi-bone inverse kinematics with pole-vector swivel, hinge plane and cone bend constraints, paired with terrain-aware hysteresis foot locking and smoothstep contact blending.
 
