@@ -1,0 +1,560 @@
+namespace floki_engine2d
+
+priv const ISLAND_HLSL: str = """
+#define F(x) asfloat(x)
+#define U(x) asuint(x)
+#define LOOP [loop]
+#define SHARED groupshared
+#define SYNC GroupMemoryBarrierWithGroupSync()
+#define INIT_SYNC AllMemoryBarrierWithGroupSync()
+StructuredBuffer<uint> drive : register(t0);
+StructuredBuffer<uint> recipe : register(t1);
+RWStructuredBuffer<uint> history : register(u0);
+"""
+
+priv const ISLAND_METAL: str = """
+#include <metal_stdlib>
+using namespace metal;
+#pragma METAL fp contract(off)
+#define F(x) as_type<float>(x)
+#define U(x) as_type<uint>(x)
+#define LOOP
+#define SHARED threadgroup
+#define SYNC threadgroup_barrier(mem_flags::mem_threadgroup)
+#define INIT_SYNC threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)
+"""
+
+priv const ISLAND_HLSL_ENTRY: str = """
+[numthreads(64,1,1)]
+void floki_islands_step(uint lane : SV_GroupIndex) {
+"""
+
+priv const ISLAND_METAL_ENTRY: str = """
+kernel void floki_islands_step(
+    const device uint* drive [[buffer(0)]],
+    const device uint* recipe [[buffer(1)]],
+    device uint* history [[buffer(2)]],
+    uint lane [[thread_index_in_threadgroup]]) {
+"""
+
+priv const ISLAND_SHARED: str = """
+SHARED Disk bodies[33];
+SHARED Edge edges[64];
+SHARED Link joints[32];
+SHARED uint4 cache[64];
+SHARED uint root[33], masks[33], slot[33], awake[33];
+SHARED uint fault, nc, groups, colors, subcount;
+SHARED float fraction[64];
+SHARED float minSleep[33];
+"""
+
+priv const ISLAND_GEOMETRY: str = """
+struct Disk {
+    float2 p, v, axis, shift;
+    float angle, spin, r, im, drag, timer;
+    uint kind, asleep, island;
+};
+struct Edge {
+    uint a, b, color, feature;
+    float2 n, hit;
+    float gap, impulse, vn0, rotation;
+};
+struct Link {
+    uint a, b, color;
+    float rest, hz, zeta, impulse;
+};
+struct Gap {
+    float2 normal;
+    float gap;
+    uint feature;
+};
+float2 perp(float2 v) { return float2(-v.y, v.x); }
+float2 turn(float2 v, float rad) { return cos(rad) * v + sin(rad) * perp(v); }
+float2 unit_axis(float2 v) {
+    float len = length(v);
+    return len > 1e-12f ? v / len : float2(1.0f, 0.0f);
+}
+Gap separation(Disk a, Disk b, float t) {
+    float2 delta = b.p - a.p + (b.v - a.v) * t;
+    Gap result;
+    result.feature = 256u;
+    if (a.kind + b.kind != 0u) {
+        float2 axis = (a.kind != 0u) ? turn(a.axis, a.angle + a.spin * t) : turn(b.axis, b.angle + b.spin * t);
+        float side = a.kind != 0u ? 1.0f : -1.0f;
+        float projection = side * dot(delta, axis) / dot(axis, axis);
+        delta -= side * clamp(projection, -1.0f, 1.0f) * axis;
+        result.feature = 1024u + (projection <= -1.0f ? 1u : (projection >= 1.0f ? 2u : 3u));
+    }
+    result.gap = length(delta) - (a.r + b.r);
+    result.normal = unit_axis(delta);
+    return result;
+}
+float sweep_speed(Disk a, Disk b) {
+    return abs(a.spin) * (a.r + length(a.axis)) + abs(b.spin) * (b.r + length(b.axis));
+}
+// The measured pair closes along its normal (two rows or a wall), or
+// the second face pivots about a fixed center. Signed distance remains
+// directed even if a free projectile would clear the far face in one step.
+float first_touch(Disk a, Disk b, float2 n, float h) {
+    float2 d = b.p - a.p;
+    float2 v = b.v - a.v;
+    float radius = a.r + b.r;
+    float time = 0.0f;
+    if (dot(d,n) > radius && dot(d + h*v, turn(n,h*b.spin)) <= radius) {
+        float lo = 0.0f, hi = h;
+        LOOP for (uint it = 0u; it < 24u; ++it) {
+            float mid = 0.5f * (lo + hi);
+            if (dot(d + mid*v, turn(n,mid*b.spin)) > radius) lo = mid;
+            else hi = mid;
+        }
+        time = hi;
+    }
+    return time;
+}
+float advance_limit(Disk a, Disk b, float dt, float full) {
+    float arc = sweep_speed(a,b);
+    float feature = min(a.r, b.r);
+    float2 v = b.v - a.v;
+    float limit = dt;
+    if (arc * dt > 0.25f * feature || length(v) * dt > 0.5f * feature) {
+        float t = 0.0f;
+        LOOP for (uint k = 0u; k < 64u; ++k) {
+            Gap g = separation(a,b,t);
+            if (g.gap <= 0.0001f) break;
+            float closing = max(0.0f, -dot(v, g.normal)) + arc;
+            if (closing <= 1e-12f) { t = dt; break; }
+            t += max((g.gap - 0.00005f) / closing, 1e-9f * dt);
+            if (t >= dt) break;
+        }
+        if (t > 1e-5f * full && t < dt) limit = t;
+    }
+    return limit;
+}
+float3 softness(float hz, float zeta, float h) {
+    float omega = 6.28318530718f * hz;
+    float a1 = 2.0f * zeta + omega * h;
+    float a2 = h * omega * a1;
+    return float3(omega / a1, a2 / (1.0f + a2), 1.0f / (1.0f + a2));
+}
+"""
+
+priv const ISLAND_INPUT: str = """
+    uint tick = drive[0], count = recipe[0], links = recipe[1];
+    if (tick == 0u || tick > 1200u) return;
+    uint row = (tick - 1u) * 1304u;
+    uint prior = tick > 1u ? row - 1304u : 0u;
+    uint substeps = recipe[2], solve = recipe[3], relax = recipe[4];
+    uint orbit = drive[1];
+    float full = F(recipe[13]) / float(substeps);
+    uint partner = recipe[28];
+    float impact = 0.0f, splitAt = 0.0f, lastH = 0.0f;
+    LOOP for (uint q = lane; q < 1304u; q += 64u) history[row + q] = 0u;
+    if (lane == 0u) {
+        fault = 0u;
+        subcount = 0u;
+        nc = 0u;
+        if (count < 2u || count > 33u || links > 32u || orbit * 2u > count || orbit > 16u ||
+            substeps < 1u || substeps > 16u || solve < 1u || solve > 16u || relax > 2u ||
+            recipe[14] != 1304u || recipe[15] != 1200u || partner >= count || drive[5] > 1u || drive[6] > 1u ||
+            drive[7] != 0u || !(full > 0.0f)) fault = 1u;
+        if (tick > 1u) {
+            nc = history[prior + 3u];
+            if (history[prior] != tick - 1u || history[prior + 1u] != 0u ||
+                history[prior + 2u] != count || nc > 64u || history[prior + 4u] > links) fault = 2u;
+        }
+    }
+    INIT_SYNC;
+    if (tick > 1u) links = history[prior + 4u];
+    if (lane == 0u && drive[5] > links) fault = 1u;
+    links = min(links - min(links,drive[5]),32u);
+    count = min(count,33u);
+    if (lane < count) {
+        uint p = 16u + lane * 16u, old = prior + 8u + lane * 12u;
+        Disk a;
+        a.p = float2(F(recipe[p]), F(recipe[p+1u]));
+        a.v = float2(F(recipe[p+2u]), F(recipe[p+3u]));
+        a.angle = F(recipe[p+4u]);
+        a.spin = F(recipe[p+5u]);
+        a.r = F(recipe[p+6u]);
+        a.axis = float2(F(recipe[p+7u]), F(recipe[p+8u]));
+        a.shift = float2(0.0f,0.0f);
+        a.im = F(recipe[p+9u]);
+        a.drag = F(recipe[p+10u]);
+        a.kind = recipe[p+11u];
+        a.island = 0xffffffffu;
+        a.timer = 0.0f;
+        a.asleep = 0u;
+        if (tick > 1u) {
+            a.p = float2(F(history[old]), F(history[old+1u]));
+            a.v = float2(F(history[old+2u]), F(history[old+3u]));
+            a.angle = F(history[old+4u]);
+            a.spin = F(history[old+5u]);
+            a.timer = F(history[old+6u]);
+            a.asleep = history[old+7u];
+        }
+        if (lane < orbit * 2u) a.v = float2(F(drive[2]),F(drive[3])) * (lane < orbit ? 1.0f : -1.0f);
+        if (lane == 0u && F(drive[4]) != 0.0f) {
+            a.v.x += F(drive[4]);
+            a.asleep = 0u;
+            a.timer = 0.0f;
+        }
+        if (lane == 1u && drive[6] != 0u) a.spin = 0.0f;
+        bodies[lane] = a;
+    }
+    if (lane < links) {
+        uint j = 544u + lane * 8u;
+        Link l;
+        l.a = recipe[j];
+        l.b = recipe[j+1u];
+        l.rest = F(recipe[j+2u]);
+        l.hz = F(recipe[j+3u]);
+        l.zeta = F(recipe[j+4u]);
+        l.color = 0u;
+        l.impulse = tick == 1u ? 0.0f : F(history[prior + 1172u + lane * 4u + 3u]);
+        joints[lane] = l;
+    }
+    if (lane < nc) {
+        uint at = prior + 404u + lane * 12u;
+        cache[lane] = uint4(history[at],history[at+1u],history[at+3u],history[at+9u]);
+    }
+    SYNC;
+"""
+
+priv const ISLAND_SWEEP: str = """
+    // Each lane checks a row of the triangular pair matrix on the opening
+    // sweep. One lane advances dependent microsteps in stable color order.
+    float limit = full;
+    if (lane < count) {
+        Disk a = bodies[lane];
+        a.v /= 1.0f + full * a.drag;
+        LOOP for (uint b = lane + 1u; b < count; ++b) {
+            Disk other = bodies[b];
+            other.v /= 1.0f + full * other.drag;
+            limit = min(limit, advance_limit(a, other, full, full));
+        }
+    }
+    fraction[lane] = limit;
+    SYNC;
+    if (lane == 0u) {
+        bool clearStart = false;
+        if (partner > 0u && partner < count) {
+            Gap startGap = separation(bodies[0], bodies[partner], 0.0f);
+            clearStart = startGap.gap > F(recipe[9]);
+        }
+        LOOP for (uint id = 0u; id < links; ++id) {
+            Link l = joints[id];
+            if (l.a >= count || l.b >= count || l.a == l.b) fault = 3u;
+        }
+        LOOP for (uint sub = 0u; sub < substeps && fault == 0u; ++sub) {
+            float remain = full;
+            LOOP for (uint micro = 0u; micro < 64u; ++micro) {
+                float h = remain;
+                if (sub == 0u && micro == 0u) {
+                    LOOP for (uint r = 0u; r < count; ++r) h = min(h, fraction[r]);
+                } else if (micro < 63u) {
+                    LOOP for (uint x = 0u; x < count; ++x) {
+                        Disk a = bodies[x];
+                        a.v /= 1.0f + remain * a.drag;
+                        LOOP for (uint y = x + 1u; y < count; ++y) {
+                            Disk b = bodies[y];
+                            b.v /= 1.0f + remain * b.drag;
+                            h = min(h, advance_limit(a,b,remain,full));
+                        }
+                    }
+                }
+                LOOP for (uint bodyId = 0u; bodyId < count; ++bodyId) {
+                    if (bodies[bodyId].asleep == 0u) bodies[bodyId].v /= 1.0f + bodies[bodyId].drag * h;
+                }
+"""
+
+priv const ISLAND_GRAPH: str = """
+                ++subcount;
+                lastH = h;
+                float elapsed = float(sub) * full + (full - remain);
+                if (h < remain && splitAt == 0.0f) splitAt = elapsed + h;
+                uint probe = 64u;
+                float crossing = 0.0f;
+                uint oldCount = nc;
+                nc = 0u;
+                groups = 0u;
+                colors = 0u;
+                LOOP for (uint init = 0u; init < count; ++init) {
+                    root[init] = init;
+                    slot[init] = 0xffffffffu;
+                    masks[init] = 0u;
+                    awake[init] = 0u;
+                }
+                // Enumerate in canonical pair order. The only possible
+                // dynamic constraints here are disks and distance links.
+                LOOP for (uint ai = 0u; ai < count; ++ai) {
+                    Disk a = bodies[ai];
+                    LOOP for (uint bi = ai + 1u; bi < count; ++bi) {
+                        Disk b = bodies[bi];
+                        Gap g = separation(a,b,0.0f);
+                        float speed = length(b.v-a.v) + sweep_speed(a,b);
+                        if (g.gap > F(recipe[9]) + h * speed) continue;
+                        bool linked = false;
+                        LOOP for (uint left = 0u; left < links; ++left) {
+                            Link l = joints[left];
+                            if ((l.a == ai && l.b == bi) || (l.a == bi && l.b == ai)) linked = true;
+                        }
+                        if (linked) continue;
+                        if (nc >= 64u) { fault = 4u; continue; }
+                        Edge e;
+                        e.a = ai; e.b = bi; e.n = g.normal;
+                        e.gap = g.gap; e.feature = g.feature; e.color = 0u;
+                        e.hit = a.kind == 0u ? a.p + e.n * (a.r + 0.5f * e.gap) :
+                                              b.p - e.n * (b.r + 0.5f * e.gap);
+                        e.rotation = dot(e.n, b.spin * perp(e.hit-b.p) - a.spin * perp(e.hit-a.p));
+                        e.vn0 = dot(e.n,b.v-a.v) + e.rotation;
+                        if (clearStart && impact == 0.0f && ai == 0u && bi == partner && e.vn0 < 0.0f) {
+                            probe = nc;
+                            crossing = first_touch(a,b,e.n,h);
+                        }
+                        e.impulse = 0.0f;
+                        if (g.gap <= 0.001f) {
+                            LOOP for (uint warmId = 0u; warmId < oldCount; ++warmId) {
+                                uint4 x = cache[warmId];
+                                if (x.x == ai && x.y == bi && x.z == e.feature) e.impulse = F(x.w);
+                            }
+                        }
+                        edges[nc] = e;
+                        ++nc;
+                    }
+                }
+                // Stable labels and contacts-first greedy edge coloring.
+                LOOP for (uint edgeId = 0u; edgeId < nc + links; ++edgeId) {
+                    uint a, b;
+                    if (edgeId < nc) { a = edges[edgeId].a; b = edges[edgeId].b; }
+                    else { a = joints[edgeId-nc].a; b = joints[edgeId-nc].b; }
+                    bool da = bodies[a].kind == 0u, db = bodies[b].kind == 0u;
+                    if (da && db && root[a] != root[b]) {
+                        uint hi = max(root[a],root[b]), lo = min(root[a],root[b]);
+                        LOOP for (uint member = 0u; member < count; ++member) if (root[member] == hi) root[member] = lo;
+                    }
+                    uint mask = masks[a] | masks[b];
+                    uint color = 0u;
+                    LOOP for (; color < 32u; ++color) if ((mask & (1u << color)) == 0u) break;
+                    if (color == 32u) { fault = 5u; break; }
+                    colors = max(colors, color + 1u);
+                    if (da) masks[a] |= 1u << color;
+                    if (db) masks[b] |= 1u << color;
+                    if (edgeId < nc) edges[edgeId].color = color;
+                    else joints[edgeId-nc].color = color;
+                }
+                LOOP for (uint groupId = 0u; groupId < count; ++groupId) {
+                    if (bodies[groupId].kind != 0u) continue;
+                    if (slot[root[groupId]] == 0xffffffffu) { slot[root[groupId]] = groups; ++groups; }
+                    bodies[groupId].island = slot[root[groupId]];
+                    if (bodies[groupId].asleep == 0u) awake[root[groupId]] = 1u;
+                }
+                LOOP for (uint wakeId = 0u; wakeId < nc; ++wakeId) {
+                    Edge e = edges[wakeId];
+                    Disk a = bodies[e.a], b = bodies[e.b];
+                    if ((a.kind == 2u || b.kind == 2u) && (e.gap <= 0.0f || e.vn0 + e.gap/h <= 0.001f))
+                        awake[root[a.kind == 0u ? e.a : e.b]] = 1u;
+                }
+                LOOP for (uint activeId = 0u; activeId < count; ++activeId) {
+                    if (bodies[activeId].asleep != 0u && awake[root[activeId]] != 0u) {
+                        bodies[activeId].asleep = 0u;
+                        bodies[activeId].timer = 0.0f;
+                    }
+                }
+"""
+
+priv const ISLAND_SOLVE: str = """
+                float3 soft = softness(F(recipe[10]),F(recipe[11]),h);
+                // Warm start, velocity iterations, pose integration, then
+                // unbiased relaxation. Fixed rotations and zero friction
+                // remove all angular effective-mass and tangent terms.
+                LOOP for (uint passId = 0u; passId <= solve + relax; ++passId) {
+                    bool warm = passId == 0u;
+                    bool biased = passId <= solve;
+                    LOOP for (uint color = 0u; color < colors; ++color) {
+                        LOOP for (uint contactId = 0u; contactId < nc; ++contactId) {
+                            Edge e = edges[contactId];
+                            if (e.color != color) continue;
+                            Disk a = bodies[e.a], b = bodies[e.b];
+                            if (a.asleep != 0u && b.asleep != 0u) continue;
+                            float delta = e.impulse;
+                            if (!warm) {
+                                float vn = dot(e.n, b.v-a.v) + e.rotation;
+                                float inv = 1.0f / (a.im + b.im);
+                                if (e.gap > 0.0f) {
+                                    delta = biased ? -inv * (vn + e.gap / h) :
+                                        (e.gap <= 1e-6f && e.impulse > 0.0f ? -inv * vn : 0.0f);
+                                } else if (biased) {
+                                    float bias = max(soft.x * e.gap, -F(recipe[12]));
+                                    delta = (e.gap >= -1e-6f || e.vn0 < -F(recipe[12])) ?
+                                        -inv * (vn + bias) : -soft.y * inv * (vn + bias) - soft.z * e.impulse;
+                                } else delta = -inv * vn;
+                                float next = max(e.impulse + delta, 0.0f);
+                                delta = next - e.impulse;
+                                edges[contactId].impulse = next;
+                            }
+                            bodies[e.a].v -= e.n * delta * a.im;
+                            bodies[e.b].v += e.n * delta * b.im;
+                        }
+                        LOOP for (uint linkId = 0u; linkId < links; ++linkId) {
+                            Link l = joints[linkId];
+                            if (l.color != color) continue;
+                            Disk a = bodies[l.a], b = bodies[l.b];
+                            if (a.asleep != 0u && b.asleep != 0u) continue;
+                            float2 axis = unit_axis(b.p-a.p);
+                            float delta = l.impulse;
+                            if (!warm) {
+                                float3 s = biased ? softness(l.hz,l.zeta,h) : float3(0.0f,1.0f,0.0f);
+                                float rate = dot(b.v-a.v,axis);
+                                delta = -s.y * (rate + s.x * (length(b.p-a.p)-l.rest)) / (a.im + b.im) - s.z * l.impulse;
+                                joints[linkId].impulse += delta;
+                            }
+                            bodies[l.a].v -= axis * delta * a.im;
+                            bodies[l.b].v += axis * delta * b.im;
+                        }
+                    }
+                    if (passId == solve) {
+                        LOOP for (uint moveId = 0u; moveId < nc; ++moveId) {
+                            Edge e = edges[moveId];
+                            Disk a = bodies[e.a], b = bodies[e.b];
+                            float2 ra = e.hit - a.p, rb = e.hit - b.p;
+                            float2 na = turn(ra, a.spin*h), nb = turn(rb, b.spin*h);
+                            edges[moveId].gap += dot((b.v-a.v)*h + ((nb-rb)-(na-ra)), e.n);
+                            edges[moveId].rotation = dot(e.n, b.spin * perp(nb) - a.spin * perp(na));
+                        }
+                        LOOP for (uint poseId = 0u; poseId < count; ++poseId) {
+                            bodies[poseId].shift = float2(0.0f,0.0f);
+                            if (bodies[poseId].asleep != 0u) continue;
+                            bodies[poseId].shift = h * bodies[poseId].v;
+                            bodies[poseId].p += bodies[poseId].shift;
+                            bodies[poseId].angle += h * bodies[poseId].spin;
+                        }
+                    }
+                }
+                if (probe < nc && crossing > 0.0f) {
+                    if (edges[probe].impulse > 0.0f) impact = float(tick-1u)*F(recipe[13]) + elapsed + crossing;
+                }
+                LOOP for (uint cacheId = 0u; cacheId < nc; ++cacheId) {
+                    Edge e = edges[cacheId];
+                    cache[cacheId] = uint4(e.a,e.b,e.feature,U(e.impulse));
+                }
+                remain -= h;
+                if (remain <= 1e-12f * full || fault != 0u) break;
+            }
+        }
+    }
+    if (lane == 0u && fault == 0u && recipe[5] != 0u) {
+        LOOP for (uint resetId = 0u; resetId < count; ++resetId) minSleep[resetId] = 1e20f;
+        LOOP for (uint timeId = 0u; timeId < count; ++timeId) {
+            Disk a = bodies[timeId];
+            if (a.kind != 0u) continue;
+            bool slow = dot(a.v,a.v) <= F(recipe[7])*F(recipe[7]) && abs(a.spin) <= F(recipe[8]);
+            float timer = slow ? a.timer + F(recipe[13]) : 0.0f;
+            bodies[timeId].timer = timer;
+            minSleep[a.island] = min(minSleep[a.island],timer);
+        }
+        LOOP for (uint sleepId = 0u; sleepId < count; ++sleepId) {
+            if (bodies[sleepId].kind != 0u) continue;
+            if (minSleep[bodies[sleepId].island] >= F(recipe[6])) {
+                bodies[sleepId].asleep = 1u;
+                bodies[sleepId].v = float2(0.0f,0.0f);
+                bodies[sleepId].spin = 0.0f;
+            }
+        }
+    }
+    SYNC;
+"""
+
+priv const ISLAND_OUTPUT: str = """
+    if (fault != 0u) {
+        if (lane == 0u) history[row + 1u] = fault;
+        return;
+    }
+    if (lane == 0u) {
+        history[row] = tick;
+        history[row+1u] = fault;
+        history[row+2u] = count;
+        history[row+3u] = nc;
+        history[row+4u] = links;
+        history[row+5u] = groups;
+        history[row+6u] = colors;
+        history[row+7u] = subcount;
+        history[row+1300u] = U(impact);
+        history[row+1301u] = U(splitAt);
+        history[row+1302u] = U(lastH);
+        history[row+1303u] = impact > 0.0f ? partner : 0u;
+    }
+    if (lane < count) {
+        uint at = row + 8u + lane * 12u;
+        Disk a = bodies[lane];
+        history[at] = U(a.p.x);
+        history[at+1u] = U(a.p.y);
+        history[at+2u] = U(a.v.x);
+        history[at+3u] = U(a.v.y);
+        history[at+4u] = U(a.angle);
+        history[at+5u] = U(a.spin);
+        history[at+6u] = U(a.timer);
+        history[at+7u] = a.asleep;
+        history[at+8u] = a.island;
+        history[at+9u] = lane;
+        history[at+10u] = U(a.shift.x);
+        history[at+11u] = U(a.shift.y);
+    }
+    if (lane < nc) {
+        uint at = row + 404u + lane * 12u;
+        Edge e = edges[lane];
+        history[at] = e.a;
+        history[at+1u] = e.b;
+        history[at+2u] = e.color;
+        history[at+3u] = e.feature;
+        history[at+4u] = U(e.n.x);
+        history[at+5u] = U(e.n.y);
+        history[at+6u] = U(e.hit.x);
+        history[at+7u] = U(e.hit.y);
+        history[at+8u] = U(e.gap);
+        history[at+9u] = U(e.impulse);
+        history[at+10u] = U(e.vn0);
+        history[at+11u] = bodies[e.a].kind != 0u ? 0x80000000u : 0u;
+    }
+    if (lane < links) {
+        uint at = row + 1172u + lane * 4u;
+        Link l = joints[lane];
+        history[at] = l.a;
+        history[at+1u] = l.b;
+        history[at+2u] = l.color;
+        history[at+3u] = U(l.impulse);
+    }
+}
+"""
+
+// Both languages lower the same bounded disk and capsule solve. Metal
+// threadgroup arrays are local to the kernel, HLSL declares them globally.
+priv fn island_source(metal: bool) -> str {
+    let source = if metal { ISLAND_METAL } else { ISLAND_HLSL }
+    source.push("\n")
+    source.push(ISLAND_GEOMETRY)
+    source.push("\n")
+    if metal {
+        source.push(ISLAND_METAL_ENTRY)
+        source.push("\n")
+        source.push(ISLAND_SHARED)
+    } else {
+        source.push(ISLAND_SHARED)
+        source.push("\n")
+        source.push(ISLAND_HLSL_ENTRY)
+    }
+    source.push("\n")
+    source.push(ISLAND_INPUT)
+    source.push("\n")
+    source.push(ISLAND_SWEEP)
+    source.push("\n")
+    source.push(ISLAND_GRAPH)
+    source.push("\n")
+    source.push(ISLAND_SOLVE)
+    source.push("\n")
+    source.push(ISLAND_OUTPUT)
+    source.push("\n")
+    source
+}
+
+pub fn island_hlsl_source() -> str { island_source(false) }
+pub fn island_metal_source() -> str { island_source(true) }

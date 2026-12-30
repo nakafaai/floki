@@ -1,0 +1,510 @@
+namespace floki_cli
+
+// The last signal. All world and lens motion uses metres, seconds and a
+// right-handed frame with +X forward, +Y up and +Z to starboard.
+priv const BEACON_TICKS: u64 = 4320
+priv const BEACON_SAVE: u64 = 1920
+priv const BEACON_HOOK: u64 = 2160
+
+// The skipper brings the engine up, then either trips or holds the hook
+// under load. The same reduction in power follows both decisions.
+priv fn beacon_inputs(seed: u64, alternate: bool) -> Vec<ProofInput> {
+    [
+        ProofInput { tick: 0, actor: 1, action: "throttle", x: 540 + (seed % 21).to_i64() },
+        ProofInput { tick: 1440, actor: 1, action: "throttle", x: 900 },
+        ProofInput { tick: BEACON_HOOK, actor: 1, action: if alternate { "hold" } else { "release" } },
+        ProofInput { tick: 2400, actor: 1, action: "throttle", x: 180 },
+    ]
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct BeaconSea {
+    offset_m: f64
+    swell_m: f64 = 0.68
+    swell_length_m: f64 = 34.0
+    chop_m: f64 = 0.19
+    chop_length_m: f64 = 12.0
+}
+
+// Two deep-water trains running against X and Z. Transform both orbital
+// velocities and surface slopes into world space before adding them.
+priv fn beacon_water(sea: BeaconSea, x: f64, z: f64, seconds: f64)
+    -> floki_vehicle.WaterSurfaceSample fails { floki_core.FlokiError } {
+    let gravity = 9.80665 / (2.0 * std.f64.PI)
+    let a = floki_vehicle.WaterSurfaceSample.plane_wave(x + sea.offset_m, seconds,
+        sea.swell_m, sea.swell_length_m, -std.f64.sqrt(gravity * sea.swell_length_m), 0.0)?
+    let b = floki_vehicle.WaterSurfaceSample.plane_wave(z - sea.offset_m, seconds,
+        sea.chop_m, sea.chop_length_m, -std.f64.sqrt(gravity * sea.chop_length_m), 0.0)?
+    floki_vehicle.WaterSurfaceSample {
+        water_height_m: a.water_height_m + b.water_height_m,
+        water_normal: floki_math.vec3(a.water_normal.x / a.water_normal.y, 1.0,
+            b.water_normal.x / b.water_normal.y).normalized()?,
+        water_velocity: floki_math.vec3(a.water_velocity.x, a.water_velocity.y + b.water_velocity.y,
+            b.water_velocity.x),
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct BeaconPoint {
+    position_m: floki_math.Vec3
+    velocity_m_s: floki_math.Vec3
+}
+
+priv fn beacon_mount(hull: floki_vehicle.MarineVessel, x: f64, y: f64) -> BeaconPoint {
+    let arm = hull.orientation.rotate(floki_math.vec3(x, y, 0.0))
+    BeaconPoint { position_m: hull.position.add(arm), velocity_m_s: hull.linear_vel.add(hull.angular_vel.cross(arm)) }
+}
+
+@derive(Eq, std.Json)
+priv struct BeaconRig {
+    eye: BeaconPoint
+    aim: BeaconPoint
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BeaconWorld {
+    seed: u64
+    sea: BeaconSea
+    tug: floki_vehicle.MarineVessel
+    casualty: floki_vehicle.MarineVessel
+    line: Vec<BeaconPoint>
+    chase: BeaconRig
+    reveal: BeaconRig
+    throttle: f64 = 0.0
+    released_n: f64 = 0.0
+    next_input: u64 = 0
+}
+
+priv fn beacon_boat(sea: BeaconSea, x: f64) -> floki_vehicle.MarineVessel fails { floki_core.FlokiError } {
+    let water = beacon_water(sea, x, 0.0, 0.0)?
+    let hull = floki_vehicle.MarineVessel.new(floki_vehicle.MarineHullConfig.patrol_boat(),
+        floki_math.vec3(x, water.water_height_m + 0.21, 0.0), floki_math.Quat.IDENTITY)?
+    hull.linear_vel = floki_math.vec3(4.0, water.water_velocity.y, 0.0)
+    hull
+}
+
+priv fn beacon_start(seed: u64) -> BeaconWorld fails { floki_core.FlokiError } {
+    let stream = floki_core.Seed { state: seed }
+    let sea = BeaconSea { offset_m: stream.unit() * 2.0 }
+    let tug = beacon_boat(sea, 18.6)?
+    let casualty = beacon_boat(sea, 0.0)?
+    let bow = beacon_mount(casualty, 3.0, 0.68)
+    let hook = beacon_mount(tug, -3.0, 0.68)
+    let line = Vec.filled<BeaconPoint>(7, bow)
+    for i in 1..6 {
+        let u = i.to_f64() / 6.0
+        line[i] = BeaconPoint { position_m: bow.position_m.lerp(hook.position_m, u),
+            velocity_m_s: bow.velocity_m_s.lerp(hook.velocity_m_s, u) }
+    }
+    line[6] = hook
+    let low = BeaconPoint { position_m: floki_math.vec3(4.6, 1.08, 2.4), velocity_m_s: casualty.linear_vel }
+    let boom = BeaconPoint { position_m: floki_math.vec3(12.0, 4.5, 21.0), velocity_m_s: casualty.linear_vel }
+    BeaconWorld {
+        seed, sea, tug, casualty, chase: BeaconRig { eye: low, aim: line[2] },
+        reveal: BeaconRig { eye: boom, aim: line[2] }, line: move line,
+    }
+}
+
+// Six 2 m elements, each with a unilateral axial spring (N/m) and dashpot
+// (N s/m). Forces are evaluated together before any velocity changes.
+@budget(max_heap_allocs: 0)
+priv fn beacon_load(a: BeaconPoint, b: BeaconPoint) -> floki_math.Vec3 {
+    let delta = b.position_m.sub(a.position_m)
+    let length = delta.length()
+    if length <= 2.0 { return floki_math.vec3(0.0, 0.0, 0.0) }
+    let axis = delta.scale(1.0 / length)
+    let speed = b.velocity_m_s.sub(a.velocity_m_s).dot(axis)
+    axis.scale(std.f64.max(0.0, 26000.0 * (length - 2.0) + 160.0 * speed))
+}
+
+priv fn beacon_inverse_inertia(hull: floki_vehicle.MarineVessel) -> floki_rigid.Mat3 {
+    let inertia = hull.config.inertia_body_kg_m2
+    floki_rigid.world_inv_inertia(hull.orientation,
+        floki_math.vec3(1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z))
+}
+
+priv fn beacon_impulse(mut hull: floki_vehicle.MarineVessel, point: floki_math.Vec3, impulse: floki_math.Vec3) {
+    let inverse = beacon_inverse_inertia(hull)
+    let moment = point.sub(hull.position).cross(impulse)
+    hull.linear_vel = hull.linear_vel.add(impulse.scale(1.0 / hull.config.mass_kg))
+    hull.angular_vel = hull.angular_vel.add(inverse.mul_vec(moment))
+}
+
+// A floating hawser with 4 kg effective mass per node. The freed eye
+// carries its own momentum. Immersion adds buoyancy and water drag.
+priv fn beacon_drift(point: BeaconPoint, force: floki_math.Vec3, sea: BeaconSea, seconds: f64)
+    -> BeaconPoint fails { floki_core.FlokiError } {
+    let p = point.position_m
+    let water = beacon_water(sea, p.x, p.z, seconds)?
+    let wet = std.f64.clamp((water.water_height_m - p.y + 0.04) / 0.08, 0.0, 1.0)
+    let relative = water.water_velocity.sub(point.velocity_m_s)
+    let drag = relative.scale(4.0 * wet * relative.length())
+    let weight = floki_math.vec3(0.0, 9.80665 * (5.0 * wet - BEACON_NODE_KG), 0.0)
+    let v = point.velocity_m_s.add(force.add(drag).add(weight).scale(floki_physics.DT / BEACON_NODE_KG))
+    if !v.is_finite() { fail .Invalid { field: "beacon.hawser" } }
+    BeaconPoint { position_m: p.add(v.scale(floki_physics.DT)), velocity_m_s: v }
+}
+
+priv fn beacon_pin(mut w: BeaconWorld) {
+    w.line[0] = beacon_mount(w.casualty, 3.0, 0.68)
+    if w.released_n == 0.0 { w.line[6] = beacon_mount(w.tug, -3.0, 0.68) }
+}
+
+priv fn beacon_step(mut w: BeaconWorld) fails { floki_core.FlokiError } {
+    let seconds = w.tug.step_count.to_f64() * floki_physics.DT
+    let sea = w.sea
+    let bow = beacon_local(w.casualty, w.line.view_of())
+    let stern = beacon_local(w.tug, w.line.view_of())
+    let forward = floki_math.vec3(1.0, 0.0, 0.0)
+    let before = w.tug.orientation.conjugate().rotate(w.casualty.orientation.rotate(forward))
+    let tail = w.line[6].position_m.sub(w.line[5].position_m)
+    let pull = beacon_load(w.line[0], w.line[1])
+    beacon_impulse(mut w.casualty, w.line[0].position_m, pull.scale(floki_physics.DT))
+    for i in 1..6 {
+        let next = beacon_load(w.line[i], w.line[i + 1])
+        w.line[i] = beacon_drift(w.line[i], next.sub(pull), sea, seconds)?
+        pull = next
+    }
+    if w.released_n == 0.0 {
+        beacon_impulse(mut w.tug, w.line[6].position_m, pull.scale(-floki_physics.DT))
+    } else {
+        w.line[6] = beacon_drift(w.line[6], pull.scale(-1.0), sea, seconds)?
+        beacon_socket(mut w.line, tail)
+    }
+    let helm = floki_vehicle.MarineControls { throttle: w.throttle }
+    w.tug.step_with_water(helm, floki_physics.DT, { x, z => beacon_water(sea, x, z, seconds)? })?
+    w.casualty.step_with_water(floki_vehicle.MarineControls {}, floki_physics.DT,
+        { x, z => beacon_water(sea, x, z, seconds)? })?
+    beacon_pin(mut w)
+    let after = w.tug.orientation.conjugate().rotate(w.casualty.orientation.rotate(forward))
+    beacon_contact(mut w.casualty, mut w.line, bow, false, w.released_n > 0.0, forward, forward)
+    beacon_contact(mut w.tug, mut w.line, stern, true, w.released_n > 0.0, before, after)
+    // Impulses change both mount velocities before the next strain solve.
+    beacon_pin(mut w)
+}
+
+// Critically damped tracking heads. Both stay on the starboard side
+// and run continuously, including when the other camera is on screen.
+priv fn beacon_follow(point: BeaconPoint, goal: floki_math.Vec3, rate: f64) -> BeaconPoint {
+    let a = goal.sub(point.position_m).scale(rate * rate).sub(point.velocity_m_s.scale(2.0 * rate))
+    let v = point.velocity_m_s.add(a.scale(floki_physics.DT))
+    BeaconPoint { position_m: point.position_m.add(v.scale(floki_physics.DT)), velocity_m_s: v }
+}
+
+priv fn beacon_track(mut w: BeaconWorld) {
+    let t = w.tug.step_count.to_f64() / 240.0
+    let rise = floki_math.ease(.Hermite, t / 8.5)
+    let push = floki_math.ease(.Hermite, (t - 9.0) / 9.0)
+    let wheel = beacon_mount(w.tug, 0.0, 1.65).position_m
+    let start = floki_math.vec3(w.casualty.position.x + 4.6, 1.20, w.casualty.position.z + 2.4)
+    let finish = w.tug.position.add(floki_math.vec3(-4.2, 1.95, 4.8))
+    w.chase.eye = beacon_follow(w.chase.eye, start.lerp(finish, rise), 7.0)
+    w.chase.aim = beacon_follow(w.chase.aim, w.line[2].position_m.lerp(wheel, rise), 9.0)
+    let target = beacon_mount(w.casualty, 0.0, 1.2).position_m
+    let boom = floki_math.vec3(12.0, 4.5, 21.0).lerp(floki_math.vec3(5.5, 2.0, 8.0), push)
+    w.reveal.eye = beacon_follow(w.reveal.eye, w.casualty.position.add(boom), 6.0)
+    w.reveal.aim = beacon_follow(w.reveal.aim, target.lerp(w.line[0].position_m, 1.0 - push)
+        .add(floki_math.vec3(7.5 * (1.0 - push), 0.0, 0.0)), 7.0)
+}
+
+priv struct BeaconCamera {
+    shot: floki_graph.ShotManifest
+    optics: floki_cinema.OpticalCamera
+}
+
+priv fn beacon_camera(rig: BeaconRig, reveal: bool) -> BeaconCamera fails { floki_core.FlokiError } {
+    let shot = floki_graph.ShotManifest {
+        id: if reveal { "reveal" } else { "chase" }, set_id: "strait",
+        start_ns: 0, end_ns: 18000000000,
+        camera: floki_graph.CameraSpec {
+            pos: rig.eye.position_m, target: rig.aim.position_m,
+            end_pos: .None, end_target: .None, aim_id: if reveal { "casualty" } else { "wheelhouse" },
+            focal_mm: if reveal { 32.0 } else { 26.0 }, roll_deg: 0.0, move_kind: "hold",
+            move_timing: floki_graph.MoveTiming { onset_sec: 0.0, dur_sec: 0.0, hold_sec: 18.0 },
+        },
+        v_frame: floki_graph.VerticalFrameSpec { mode: "center", x0: 0.5, x1: 0.5, fov_boost_deg: 0.0 },
+        actors: [], physics: [], tension: [],
+    }
+    let optics = floki_cinema.OpticalCamera.new(shot,
+        floki_cinema.Optics { aperture_fstop: 4.0, exposure_ev: -0.5 })?
+    BeaconCamera { shot, optics }
+}
+
+@derive(std.Json)
+priv struct BeaconLens {
+    rig: BeaconRig
+    right: floki_math.Vec3
+    up: floki_math.Vec3
+    forward: floki_math.Vec3
+    focal_mm: f64
+    focus_m: f64
+    aperture_radius_m: f64
+    fov_y_rad: f64
+    exposure_ev: f64
+    lens_sha256: str
+}
+
+priv fn beacon_axis(v: floki_math.Vec3) -> [f32; 3] { [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()] }
+
+priv fn beacon_lens(camera: BeaconCamera, rig: BeaconRig, time: floki_core.TimeNs, tick: u64, seed: u64)
+    -> BeaconLens fails { floki_core.FlokiError } {
+    let state = floki_graph.SceneSnapshot {
+        part_index: 0, shot_index: 0, set_index: 0, t_ns: time.value, local_ns: time.value, tick, seed,
+        camera_pos: rig.eye.position_m, camera_target: rig.aim.position_m, vertical_x: 0.5, fov_boost_deg: 0.0,
+    }
+    let frame = camera.optics.sample(state, .None)?
+    let m = frame.cameras.view_matrix
+    let right = floki_math.vec3(m.r0.x, m.r0.y, m.r0.z)
+    let up = floki_math.vec3(m.r1.x, m.r1.y, m.r1.z)
+    let forward = floki_math.vec3(-m.r2.x, -m.r2.y, -m.r2.z)
+    let lens = floki_gpu.FilmLens {
+        eye: beacon_axis(frame.eye), forward: beacon_axis(forward), right: beacon_axis(right), up: beacon_axis(up),
+        half_tan: std.f64.tan(frame.imax.fov_y_rad * 0.5).to_f32(),
+        focus: frame.cameras.focus_dist_m.to_f32(), aperture: frame.imax.pupil_radius_m.to_f32(),
+    }
+    BeaconLens {
+        rig: rig.clone(), right, up, forward, focal_mm: frame.imax.focal_mm, focus_m: frame.cameras.focus_dist_m,
+        aperture_radius_m: frame.imax.pupil_radius_m, fov_y_rad: frame.imax.fov_y_rad,
+        exposure_ev: frame.exposure_ev, lens_sha256: film_lens_digest(lens),
+    }
+}
+
+@derive(std.Json)
+priv struct BeaconHull {
+    position_m: floki_math.Vec3
+    orientation: floki_math.Quat
+    velocity_m_s: floki_math.Vec3
+    angular_rad_s: floki_math.Vec3
+    buoyancy_n: f64
+    slam_n: f64
+    water: floki_vehicle.WaterSurfaceSample
+}
+
+priv fn beacon_hull(hull: floki_vehicle.MarineVessel, sea: BeaconSea) -> BeaconHull fails { floki_core.FlokiError } {
+    let p = hull.position
+    BeaconHull {
+        position_m: p, orientation: hull.orientation, velocity_m_s: hull.linear_vel, angular_rad_s: hull.angular_vel,
+        buoyancy_n: hull.last_buoyancy_force_n, slam_n: hull.last_slamming_force_n,
+        water: beacon_water(sea, p.x, p.z, hull.step_count.to_f64() * floki_physics.DT)?,
+    }
+}
+
+@derive(std.Json)
+priv struct BeaconCue {
+    kind: str
+    sample: u64
+    source_m: floki_math.Vec3
+}
+
+@derive(std.Json)
+priv struct BeaconFrame {
+    frame: u64
+    tick: u64
+    seed: u64
+    time_ns: i64
+    first_stereo_pair: u64
+    stereo_pairs: u64
+    open_ns: i64
+    close_ns: i64
+    samples_ns: Vec<i64>
+    chase: BeaconLens
+    reveal: BeaconLens
+    active: str
+    sea: BeaconSea
+    tug: BeaconHull
+    casualty: BeaconHull
+    throttle: f64
+    action: str
+    line: Vec<BeaconPoint>
+    tension_n: Vec<f64>
+    hook_m: floki_math.Vec3
+    hook_n: f64
+    released_n: f64
+    wheelhouse_m: floki_math.Vec3
+    wheelhouse_cd: f64
+    beacon_m: floki_math.Vec3
+    beam_target_m: floki_math.Vec3
+    beacon_cd: f64
+    cues: Vec<BeaconCue>
+}
+
+// Commands act on the leading tick. The hook microswitch powers the
+// stabilized searchlight. A slack line cannot produce a release edit.
+priv fn beacon_command(mut w: BeaconWorld, inputs: [ProofInput]) -> str fails { floki_core.FlokiError } {
+    if w.next_input == inputs.len() { return "" }
+    let input: view ProofInput = inputs[w.next_input]
+    if input.tick != w.tug.step_count { return "" }
+    match input.action {
+        "throttle" => w.throttle = input.x.to_f64() / 1000.0,
+        "release" => {
+            let force = beacon_load(w.line[5], w.line[6]).length()
+            if !(force > 0.0) { fail .Invalid { field: "beacon.slack" } }
+            w.released_n = force
+        },
+        "hold" => {},
+        _ => fail .Invalid { field: "beacon.command" },
+    }
+    w.next_input += 1
+    input.action.clone()
+}
+
+priv fn beacon_frame(w: BeaconWorld, action: str, chase: BeaconCamera, reveal: BeaconCamera)
+    -> BeaconFrame fails { floki_core.FlokiError } {
+    let tick = w.tug.step_count
+    let frame = tick / 8
+    let rate = floki_core.TickRate.Fps30.rational()
+    let span = rate.frame(floki_core.FrameIndex { value: frame })?
+    let time = rate.time_at(floki_core.FrameIndex { value: frame })?
+    let end = rate.time_at(floki_core.FrameIndex { value: frame + 1 })?
+    let sample = floki_audio.contact_sample(tick, 0.0)?
+    if tick != span.ticks.start || tick != w.casualty.step_count || sample != span.samples.start {
+        fail .Invalid { field: "beacon.clock" }
+    }
+    let open = w.released_n > 0.0
+    let shot = if open { reveal.shot.clone() } else { chase.shot.clone() }
+    if open { shot.start_ns = 9000000000 } else if tick < BEACON_HOOK { shot.end_ns = 9000000000 }
+    let shutter = floki_cinema.Shutter { samples: 4 }.window(time, end, shot)?
+    let samples_ns = Vec.new<i64>()
+    for i in 0..shutter.samples { samples_ns.push(shutter.sample(i)?.time.value) }
+    let hook = beacon_mount(w.tug, -3.0, 0.68).position_m
+    let light = beacon_mount(w.tug, -0.8, 3.2).position_m
+    let cues = Vec.new<BeaconCue>()
+    if action == "throttle" {
+        cues.push(BeaconCue { kind: "engine", sample, source_m: beacon_mount(w.tug, -2.0, 0.0).position_m })
+    } else if action == "release" {
+        cues.push(BeaconCue { kind: "hook", sample, source_m: hook })
+        cues.push(BeaconCue { kind: "relay", sample, source_m: light })
+    }
+    let tension = Vec.new<f64>()
+    for i in 0..6 { tension.push(beacon_load(w.line[i], w.line[i + 1]).length()) }
+    BeaconFrame {
+        frame, tick, seed: w.seed, time_ns: time.value, first_stereo_pair: sample, stereo_pairs: span.samples.end - sample,
+        open_ns: shutter.open_ns, close_ns: shutter.close_ns, samples_ns: move samples_ns,
+        chase: beacon_lens(chase, w.chase, time, tick, w.seed)?,
+        reveal: beacon_lens(reveal, w.reveal, time, tick, w.seed)?,
+        active: shot.id.clone(), sea: w.sea, tug: beacon_hull(w.tug, w.sea)?, casualty: beacon_hull(w.casualty, w.sea)?,
+        throttle: w.throttle, action: action.clone(), line: w.line.clone(),
+        hook_m: hook, hook_n: if open { 0.0 } else { tension[5] }, tension_n: move tension, released_n: w.released_n,
+        wheelhouse_m: beacon_mount(w.tug, 0.0, 1.65).position_m, wheelhouse_cd: 90.0,
+        beacon_m: light, beam_target_m: beacon_mount(w.casualty, 0.0, 1.2).position_m,
+        beacon_cd: if open { 18000.0 } else { 0.0 }, cues: move cues,
+    }
+}
+
+priv struct BeaconRoll {
+    frames: Vec<ProofFrame> = []
+    events: Vec<ProofEvent> = []
+}
+
+priv fn beacon_roll(mut w: BeaconWorld, inputs: [ProofInput], end: u64, mut roll: BeaconRoll)
+    fails { floki_core.FlokiError } {
+    let chase = beacon_camera(w.chase, false)?
+    let reveal = beacon_camera(w.reveal, true)?
+    while w.tug.step_count < end {
+        let action = beacon_command(mut w, inputs)?
+        let f = beacon_frame(w, action, chase, reveal)?
+        if action == "release" || action == "hold" {
+            roll.events.push(ProofEvent { tick: f.tick, actor: 1, kind: action.clone(),
+                value: std.f64.round(f.tension_n[5]).to_i64() })
+        }
+        for cue in f.cues {
+            roll.events.push(ProofEvent { tick: f.tick, actor: 1, kind: cue.kind.clone(), value: cue.sample.to_i64() })
+        }
+        roll.frames.push(ProofFrame { tick: f.tick, state: std.json.encode(f) })
+        for _ in 0..8 {
+            beacon_step(mut w)?
+            beacon_track(mut w)
+        }
+    }
+}
+
+priv fn beacon_restore(bytes: [u8]) -> BeaconWorld fails { floki_core.FlokiError } {
+    let json = std.text.from_utf8_slice(bytes) catch { _ => fail .Invalid { field: "beacon.utf8" } }
+    let w = std.json.decode<BeaconWorld>(json) catch { _ => fail .Invalid { field: "beacon.checkpoint" } }
+    if w.tug.step_count != BEACON_SAVE || w.casualty.step_count != BEACON_SAVE ||
+        w.next_input != 2 || w.line.len() != 7 || w.released_n != 0.0 || std.json.encode(w) != json {
+        fail .Invalid { field: "beacon.restore" }
+    }
+    w
+}
+
+priv fn proof_beacon(seed: u64, inputs: [ProofInput]) -> ProofTake fails { floki_core.FlokiError } {
+    proof_inputs_check(inputs, BEACON_TICKS)?
+    // Only the hook decision can vary in this recorded exercise. Match the
+    // complete program before advancing either vessel, including unused axes.
+    if inputs.len() != 4 || beacon_inputs(seed, inputs[2].action == "hold").view_of() != inputs {
+        fail .Invalid { field: "beacon.inputs" }
+    }
+    let w = beacon_start(seed)?
+    let main = BeaconRoll {}
+    beacon_roll(mut w, inputs, BEACON_SAVE, mut main)?
+    let checkpoint = std.bytes.of_str(std.json.encode(w))
+    let frames = main.frames.len()
+    let events = main.events.len()
+    beacon_roll(mut w, inputs, BEACON_TICKS, mut main)?
+
+    let saved = beacon_restore(checkpoint.view_of())?
+    let replay = BeaconRoll {}
+    beacon_roll(mut saved, inputs, BEACON_TICKS, mut replay)?
+    if main.frames.view_of()[frames..main.frames.len()] != replay.frames.view_of() ||
+        main.events.view_of()[events..main.events.len()] != replay.events.view_of() {
+        fail .Invalid { field: "beacon.replay" }
+    }
+    let take = ProofTake {
+        ticks: BEACON_TICKS, checkpoint_tick: BEACON_SAVE, checkpoint: move checkpoint,
+        events: move main.events, frames: move main.frames,
+        result: std.json.encode(w), resumed_result: std.json.encode(saved),
+    }
+    check_proof_take(take, inputs)?
+    take
+}
+
+// Conform against the specified picture and stereo-pair boundaries. Check
+// the recorded values independently of the rational clock used to write them.
+priv fn beacon_conform(take: ProofTake, alternate: bool) fails { floki_core.FlokiError } {
+    for i in 0..take.frames.len() {
+        let f = std.json.decode<BeaconFrame>(take.frames[i].state) catch { _ => fail .Invalid { field: "beacon.frame" } }
+        let lit = !alternate && i >= 270
+        if f.frame != i || f.tick != i * 8 || f.time_ns != (i * 1000000000 / 30).to_i64() ||
+            f.first_stereo_pair != i * 1600 || f.stereo_pairs != 1600 {
+            fail .Invalid { field: "beacon.interval" }
+        }
+        if f.active != (if lit { "reveal" } else { "chase" }) || (f.beacon_cd > 0.0) != lit ||
+            (f.released_n > 0.0) != lit || (lit && f.hook_n != 0.0) || (i == 269 && !(f.hook_n > 0.0)) {
+            fail .Invalid { field: "beacon.edit" }
+        }
+        for cue in f.cues {
+            if cue.sample != i * 1600 { fail .Invalid { field: "beacon.cue" } }
+        }
+    }
+}
+
+priv fn check_beacon(take: ProofTake, alternate: bool) fails { floki_core.FlokiError } {
+    if take.ticks != BEACON_TICKS || take.checkpoint_tick != BEACON_SAVE {
+        fail .Invalid { field: "beacon.length" }
+    }
+    let saved = beacon_restore(take.checkpoint.view_of())?
+    let inputs = beacon_inputs(saved.seed, alternate)
+    check_proof_take(take, inputs.view_of())?
+    beacon_conform(take, alternate)?
+
+    // Rebuild the prefix from the seed. Signed zeros compare equal as
+    // floats but produce different checkpoint and replay bytes.
+    let world = beacon_start(saved.seed)?
+    let expected = BeaconRoll {}
+    beacon_roll(mut world, inputs.view_of(), BEACON_SAVE, mut expected)?
+    if !std.bytes.eq(std.json.encode(world), take.checkpoint.view_of()) {
+        fail .Invalid { field: "beacon.prefix" }
+    }
+    beacon_roll(mut world, inputs.view_of(), BEACON_TICKS, mut expected)?
+    if expected.events != take.events || expected.frames != take.frames || std.json.encode(world) != take.result {
+        fail .Invalid { field: "beacon.take" }
+    }
+    let separation = world.tug.position.sub(world.casualty.position).length()
+    if world.tug.step_count != 4320 || world.casualty.step_count != 4320 ||
+        world.next_input != 4 || !(world.casualty.position.x > 20.0) ||
+        (alternate && !(separation > 12.0 && separation < 21.0)) || (!alternate && !(separation > 21.0)) {
+        fail .Invalid { field: "beacon.outcome" }
+    }
+}

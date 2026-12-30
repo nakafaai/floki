@@ -8,13 +8,61 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+## Record a decision and replay both outcomes
+
+Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `escape` does not exist. The command records the player's route and an alternate decision at the same seed. It restores a checkpoint in each simulation and checks the resulting state against continuous play. The JSON response includes `plan_sha256`. Keep this value separately from the directory.
+
+Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof_command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
+
+Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+
+## Verify resident solver histories
+
+The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_resident_tests.blood pkg/cli/torture_timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture_resident.blood) check every returned row. The [timeline](torture_timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
+
+## Inspect a physics benchmark
+
+Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
+
+## Compare a resident cloth run
+
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture_device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture_timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.
+
+## Check a moving sphere against a pinned sheet
+
+[Case C01](torture_cloth.blood) clamps the perimeter of a 15 by 20 sheet with 50 mm spacing. At 240 Hz the CPU reference advances four XPBD substeps per tick, then projects free vertices against a frictionless sphere. The sphere rises for 240 ticks and leaves at tick 961. Each of the 1,200 records preserves position, Verlet history, velocity, inverse mass, contact, solver metadata, sphere input and topology identity.
+
+The [geometric checks](torture_cloth_sweeps.blood) sweep nonincident vertices and edges over linear tick paths. The [controls](torture_cloth_tests.blood) accept the untouched sheet and reject a folded corner passing through an interior face, even when both endpoints are clear. These CPU checks cover the 1 mm penetration limit, strain, pin motion, mass and profile symmetry. Tearing, self-contact response and device measurements require separate tests.
+
+During each active tick the [contact measurement](torture_cloth_metrics.blood) includes both endpoints and the moving triangle faces between them. The solver subdivides each linear path until a sampled depth is within 0.00001 mm of the peak. A separate geometric bound must certify the 1 mm limit. An interval still unresolved after 16 subdivisions fails verification.
+
 ## Built-in module help
 
-Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
+Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `proof`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters with units and ranges, commands, and one verified example. The `--json` option returns the same structured `HelpTopic` record. An unknown topic exits 2 and includes a `"fix"` field in JSON mode.
+
+## Measure an elastic drape over a moving form
+
+[C02 through C12](torture_drape.blood) load a woven sheet from above. Air support leaves a net downward acceleration of 0.7 m/s². Moving forms make frictional contact until release at tick 961. Compare all 1,200 ticks against the [swept contact checks](torture_drape_ccd.blood), including paths whose endpoints are clear. Each vertex retains position, previous position, contact and the absolute tick in [the feedback stream](../cloth_xpbd/drape.blood).
+
+## Replay the signal house escape
+
+In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
+
+## Replay decisions through a camera
+
+The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
 
 ## Replay Tide Tower offline
 
 Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
+
+## Return through the aqueduct
+
+The [aqueduct route](proof_aqueduct.blood) uses held movement and separate jump and use presses. Pick up the boots to clear the gate, cross the chunk boundary and light the beacon. Without the pickup, the moving gate blocks the crossing. The [checkpoint tests](proof_aqueduct_tests.blood) reload the tile map and player at tick 800 and replay the final 400 ticks, including the return across the seam.
+
+## Follow the harbor crossing
+
+The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the runway to the escort. The [four exposure times](showcase_play_convoy_shutter.blood) resolve the decision, bank and rendezvous between the 30 Hz knots. The trainer uses recorded thrust to set propeller pitch, with a 2,110 rpm governor for shaft rotation. The [escort](showcase_play_convoy_escort.blood) runs on the same displaced water surface as its wake.
 
 ## Stage multi-platform exports offline
 
@@ -55,17 +103,49 @@ To measure the decoded WAV independently without playing it, run this from the c
 ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=peak=true:framelog=verbose" -f null -
 ```
 
+## Check the hull against a spectral sea
+
+The [ocean trials](torture_ocean.blood) couple a 128 m periodic FFT tile to a four-pontoon vessel at 240 Hz for five seconds. Each tick records the full elevation grid, six-axis hull state and eight samples on the displaced surface. The [checks](torture_ocean_metrics.blood) cover conjugate pairs, direct Fourier evaluation, displaced mass, heave, roll, restoring forces, continuity across the tile boundary and the time of each physical event.
+
+## Run the wheel contact trials
+
+V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture_vehicle_record.blood) preserves the observations for replay.
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
+
+## Reroute a district workforce
+
+In the [district simulation](proof_delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof_delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof_delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
+
+## Watch the district crossing
+
+The [district shot](showcase_play_delta.blood) follows a closing drawbridge, traffic diversion and construction. The [10,000 foil couriers](showcase_play_delta_couriers.blood) use the recorded positions on the harbor plan. Fixed flight levels separate couriers sharing a location. The vertical spacing belongs to the view and has no effect on travel time or staffing.
 
 ## Inspect a forest take
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
 
+## Compare progressive tears
+
+Run `floki torture list C50` to inspect a [progressive seam case](torture_fracture.blood). The eight cases C44 through C51 pair a small-strain membrane with a stronger twin under identical motion. The [observations](torture_fracture_record.blood) distinguish the first broken edge from a fully separated panel. The cuff uses unrolled coordinates.
+
+## Compare a torn seam with an intact sheet
+
+The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
+
+## Frame six measured contacts
+
+The [shutter](showcase_physics.blood) samples four odd ticks per 30 Hz frame. Each four-second view follows one simulated event. The [sail](showcase_physics_sail.blood) separates on the inspection bed and the [fender](showcase_physics_fender.blood) recoils under the platen. The [bow](showcase_physics_ocean.blood) rides a displaced spectral grid. The [tire](showcase_physics_wheel.blood) takes its load and traction from the front suspension. The final two views follow the [cargo bonds](showcase_physics_cargo.blood) and [water drops](showcase_physics_spray.blood).
+
 ## Check a two-camera fracture
 
 Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station_report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
+
+## Check a fast crossing
+
+The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through a tensioned sheet. [Independent sweeps](torture_impact_sweeps.blood) examine the passage between samples. Preserve the actual last row of each [device batch](torture_impact_device.blood) as the next input. Each batch covers up to 32 ticks.
 
 ## Inspect a scene without a GPU
 
@@ -93,6 +173,10 @@ Run `blood --frozen test pkg/cli/sop_identity_tests.blood` to compare a refined 
 
 Run `blood --frozen test pkg/cli/light_plate_tests.blood` to project a small emissive solid through GLB, the [CPU path tracer](../render/README.md#cpu-materials-and-light-transport), a mixed-precision EXR and the compositor. The test checks linear values above one before the preview curve.
 
+## Measure a change of contact islands
+
+The [2D island trials](torture_islands.blood) simulate eight worlds for five seconds each at 240 Hz. [Independent checks](torture_islands_metrics.blood) traverse the contact and joint graphs, track feature IDs and check each color batch for conflicting writes. The worlds include two opposing orbits, a closing bridge, a cut link, collective sleep, a wake impulse, a rotating capsule, a 40 m/s projectile and a 32-spoke hub. Compare impact times with continuous relative travel or the root of the swept blade distance. [Replay data](torture_islands_record.blood) binds each tick to the drive, body states, topology and impulses. The [device input](torture_islands_device.blood) contains the drive and the unsolved world.
+
 ## Reproduce the Helio CPU regression
 
 Run `./floki helio out-helio` with a **new directory**. The [recipe](helio.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.
@@ -109,6 +193,14 @@ The specified tensile load reaches its threshold at tick 120 (0.5 seconds). Rele
 
 Run `blood --frozen test pkg/cli/helio_tests.blood` for replay, motion, audio timing, both camera gates, malformed data and existing-directory rejection.
 
+## Operate the harbor gate together
+
+In the [two-player relay](proof_relay.blood), each operator walks to a winch. Both must hold it for the gate to open and the boat to pass. The [transport tests](proof_peers_tests.blood) run a real TCP listener and two clients on the loopback interface. Each client supplies 150 controls and checks the confirmed state at tick 1,200. A [separate simulation](proof_relay_link.blood) delays and reorders packets to test corrections and stale input rejection. Loopback does not measure internet latency.
+
+## Place recorded sound at a contact
+
+The [game edit](showcase_sound_play.blood) reads each action in the seven saved takes. The [physics edit](showcase_sound_physics.blood) places the six impacts at the measured ticks of each shot. Each 240 Hz tick spans 200 stereo pairs at 48 kHz. Keep the four recorded stems with the mixed programme when checking the release frame.
+
 ## Edit a scene or serve an agent
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
@@ -118,6 +210,14 @@ Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a war
 Run `./floki daemon --preview examples/room.json --name lab [--state FILE] [--read-only] [--port PORT] [--web-only]` to start the Phase G1 [Live Companion](../companion/README.md) bound strictly to `127.0.0.1`. It emits one JSON readiness line on stdout and serves the dark-mode responsive inspector (`GET /`), Bevy-BRP-inspired JSON-RPC 2.0 stepping/scene/telemetry/pin protocol (`POST /rpc`), SSE event stream (`GET /events`), and readiness status (`GET /health`). Pass `--port 0` for an ephemeral loopback port, `--web-only` to run headless without opening a native window, and `--read-only` to enforce a single read-only state across server config and RPC dispatch so `feedback.pin` never writes to disk.
 
 Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
+
+## Stop the ferry winch
+
+At the [ferry winch](proof_warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof_warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
+
+## Check spray, ribbons and decals
+
+[E03 through E08](torture_effects.blood) advance 1,200 ticks at 240 Hz. Four pools launch one droplet per site through a fan jet, stepped reversed depth, a sparse distance field and a turbulent wall. Each record retains position, velocity, age and contact impulses per unit mass. Two overlapping ribbons change draw order and composite color. A moving panel occludes a projected decal. The trace records emitted and retired counts, mass balance and the first measured impact, order change or occlusion.
 
 ## Migrate a mouth pose
 
@@ -232,6 +332,10 @@ Only `floki direct-compute run CASE DIRECTORY --enable-hardware INDEX` opens the
 
 The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell gas input. Compile the reaction, buoyancy and pressure programs for SPIR-V, then run `floki device-compute vulkan DIRECTORY --enable-hardware INDEX`. It validates four gas streams and a two-cell pressure control after one submission. Use the ordinal from the Vulkan probe.
 
+## Measure a guided cargo collapse
+
+[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
@@ -249,6 +353,14 @@ The [ray query diagnostic](ray_command.blood) accepts `floki device-query vulkan
 The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.26 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
+
+## Light a rescue at sea
+
+In [The last signal](showcase_beacon.blood), the camera follows a braided hawser through a storm swell. At tick 2,160 the tug releases its hook and a searchlight finds the second vessel. Both camera heads use the [same recorded motion](showcase_beacon_motion.blood) at 240 Hz. The 26 mm and 32 mm lenses each open to f/4. Each frame averages four shutter samples in linear light. The sea combines the recorded swell with shorter wind waves, bow displacement and [spray](showcase_beacon_spray.blood) from earlier hull motion. One directly sampled spherical light transfers the key to a hooded lamp. The wheelhouse panes use the transmissive interface at an index of 1.515.
+
+## Follow the release from the wheelhouse
+
+The tug coxswain reaches for the hook release and turns to check the cutter. Its pilot shields their eyes when the searchlight arrives. [Both pilots](showcase_beacon_crew.blood) brace against the recorded deck motion, with two-bone arm solves for wheel and lever contact. A wind-driven [cloud bank](showcase_beacon_storm.blood) surrounds the strait. Short wind waves break up reflections, and the [bow crests](showcase_beacon_surf.blood) respond to the motion of each hull relative to the water. A chart light, emergency strip and storm lanterns light the cabins.
 
 ## Check sunlight through a flat interface
 
@@ -275,6 +387,20 @@ The [whitewater control](whitewater_check.blood) holds foam coverage at one, mov
 For `mineral_reflection`, the [camera control](solar_check.blood) places black stone under a uniform emitting ceiling. A dry patch should return black. Covering the surface with water should reflect the normal-incidence fraction for an index of 1.333. The middle sample uses 512 of 1,023 levels. The report records the maximum absolute channel error across all three exposures, with the same limit.
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
+
+## Take off and meet the patrol boat
+
+The [trainer](proof_convoy.blood) accelerates on four wheels. Its gear transfers road impulses into the aircraft. Pull up at tick 221 and ease at tick 372. Hold the starboard aileron for 132 ticks at tick 504 or delay the turn until tick 792. At the first abeam crossing, the aircraft must be airborne and unstalled, at least 6 m high, within 4 m horizontally and within 12.5 m of the vessel. Seed 4197 reaches the corridor at tick 1,165. The late turn misses it.
+
+Each [scene](proof_convoy_scene.blood) records the flight controls, wheel loads, camera and the displaced sea under the moving hull and propeller. Restore the ground roll, climb and approach from ticks 160, 480 and 960 to check each remaining input sequence against the full take.
+
+## Follow a tow release with two cameras
+
+[The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
+
+## Check contact after the release
+
+The [hawser solver](proof_beacon_contact.blood) sweeps the tension spans, fitted braid and free eye against both moving vessels at 240 Hz. Contact transfers linear and angular impulse. The [clearance tests](proof_beacon_contact_tests.blood) cover each tick and all four shutter samples of every frame on the release and hold routes.
 
 ## Reproduce a five-second film study
 
@@ -331,11 +457,54 @@ floki abba trace PLAN.json LEGS --plan-sha256 SHA256
 floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
 ```
 
+## Photograph a replay
+
+The [showcase command](showcase_command.blood) takes one of three edits. The input and the SHA-256 printed for it belong together.
+
+| Edit | Input | Plan |
+| --- | --- | --- |
+| `cinema` | A `cinema` proof directory | Use the `plan.json` digest from `floki proof run cinema`. |
+| `physics` | A new file containing six measured histories | `floki showcase physics plan loads.json` |
+| `play` | The parent of seven proof directories named by genre | `floki showcase play plan routes` |
+
+For `play`, record all seven genres with the same seed. The [edit reader](showcase_story.blood) replays both routes for each genre. It photographs 150 frames per chapter, including the two co-op views at the same instant and frames 195 through 344 of the rescue. Develop each player's half separately before joining the two 1,920 × 2,160 pictures row by row.
+
+The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and checks every state against the [measured contacts](showcase_contacts.blood). The [scene adapters](showcase_adapters.blood) read the fender, swell, tire, cargo and spray from these trials. The four shutter samples fall on the odd ticks of each eight-tick frame.
+
+Here is a single frame of the rescue. Replace `PLAN`, `RECEIPT`, `SOUND` and `MANIFEST` with the respective SHA-256 values. Use an existing frame directory, the five reviewed shader binaries and their sources and reflections in `optics`, and both directories of [credited recordings](../../docs/showcase/CREDITS.md). The last operand on each hardware command selects the DXGI adapter.
+
+```sh
+floki showcase cinema sound take --plan-sha256 PLAN tide field sound
+floki showcase cinema capture take --plan-sha256 PLAN optics frames 270 1 32 --enable-hardware 0
+floki showcase cinema check take --plan-sha256 PLAN optics frames 270 --receipt-sha256 RECEIPT
+```
+
+After the frame directory, [capture](showcase_capture.blood) expects the first frame, count and samples per pixel (16 or 32). Use disjoint ranges to resume. Each shutter phase submits four bands of 540 rows. Frame numbers, sample indices and lens coordinates stay global. Store the printed frame records outside `frames`. Every numbered directory must contain exactly `receipt.json` and `frame.rgba`. The [shutter check](showcase_review.blood) rebuilds the scene for each time, verifies the [scene digest](showcase_scene.blood), shader identities and transfer counts, and reads every opaque pixel.
+
+With the complete sequence, [conform](showcase_master.blood) checks the picture, edit and exact stereo mix and prints the digest of a new manifest. [Export](showcase_export.blood) checks the inputs again before encoding on the same adapter. Preserve `master/h264.mov` with its stereo PCM and receipt.
+
+```sh
+floki showcase cinema conform take --plan-sha256 PLAN optics frames sound --sound-sha256 SOUND manifest.json
+floki showcase cinema export manifest.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0
+```
+
+## Mix the recorded harbor cues
+
+The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
+
 ## Encode a Windows test pair
 
 Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
 
 Invalid arguments return 2 before device selection. A hardware, write or verification failure returns 1. Treat any partial directory as diagnostic data. Keep it separate from a fresh retry. Exit 0 still requires independent decoding before judging the result.
+
+## Assemble a 4K showcase master
+
+The [delivery path](showcase_delivery.blood) checks the [ordered frame list](showcase_delivery_input.blood), the adapter identity and the stereo PCM digest before encoding. The 18, 24 and 35 second cuts use 540, 720 and 1,050 frames at 3,840 × 2,160. Each frame accounts for 1,600 stereo pairs at 48 kHz. The [encoder](showcase_delivery_encode.blood) processes groups of ten frames and checks the H.264 packet order across groups. The [movie writer](showcase_delivery_movie.blood) rereads the QuickTime master and verifies the PCM bytes. Decode the distribution copy separately to check picture and sound together.
+
+## Follow a dam break and rising plume
+
+[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effect_kernels.blood) at each step for exact comparisons.
 
 ## Inspect an Apple device
 
@@ -375,6 +544,12 @@ Structured JSON error responses include an additive, deterministic `"fix"` strin
 - MCP JSON-RPC 2.0 protocol errors (`error.data.fix`)
 - `floki candidate-plan` / `floki audit-candidate` preflight failures (`"fix"` beside `"holds"`)
 - `floki help <unknown> --json` errors (`"fix"` beside `"available"`)
+
+## Check elastic recovery
+
+[S01 through S59](torture_soft.blood) run for 1,200 ticks at 240 Hz. Moving tools, bending forces, torque, paired contact and thin strata load tetrahedral meshes of up to 41,000 nodes. The [measurements](torture_soft_metrics.blood) include signed volume in m³, minimum deformation determinant, elastic plus kinetic energy in joules, peak displacement so far and current maximum distance from rest in millimetres. Each [state record](torture_soft_record.blood) stores one 32-byte little-endian row per node. Seven binary32 values give XYZ displacement in metres, normal impulse in N·s and XYZ velocity in metres per second. A `u32` tick closes the row.
+
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_soft_loads_tests.blood` after the frozen check to repeat the [full CPU sweep](torture_soft_loads_tests.blood). The tests check the state size at every tick and require one measured event per case. At tick 1,200 the farthest node must have recovered more than half of the largest displacement reached during the run.
 
 ## Inspect an offline asset pack
 
@@ -447,6 +622,12 @@ Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedu
 
 The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
 
+## Check contact between folded panels
+
+The [layer trials](torture_layer.blood) cover C13 through C34 and C52 through C61. Keep CPU advances and device readback in separate runs. Use [the batch layout](torture_layer_device.blood) for up to 32 ticks at once and verify each row against [the observed strain and clearance](torture_layer_metrics.blood) before advancing.
+
+Start the cuff at rest. Carry the last verified row into each new batch and let the measured reactions establish the first contact. The [continuity tests](torture_layer_tests.blood) reject an injected speed, a preset contact time and a changed row between the solve and the recording.
+
 ## Compare adapter evidence
 
 After retiring all twelve native files (`only_blood_sources: true`), `floki parity-plan` outputs an empty source and target list bound to the tree listing digest, and `floki audit-parity` refuses vacuous comparisons on empty plans. To audit a historical pre-retirement 12-source checkout, run `parity-plan` and `audit-parity` from that pre-retirement revision with `EVIDENCE` pointing outside the repository. The commands open regular files up to 4 MiB each and never load a device.
@@ -473,7 +654,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 128 direct grants across the 36 workspace packages (including `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises eleven negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 143 direct grants across the 36 workspace packages (including `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises eleven negative controls.
 
 ## Build the Vulkan frame shader
 

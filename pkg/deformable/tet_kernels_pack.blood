@@ -1,0 +1,132 @@
+namespace floki_deformable
+
+/// Immutable inputs for a consecutive run. All buffers are little-endian.
+/// A fresh run starts at rest. Subsequent batches take the exact last
+/// resolved state rather than a reconstruction from world coordinates.
+pub struct TetBatch {
+    pub nodes: Vec<u8>
+    pub cells: Vec<u8>
+    pub incidence: Vec<u8>
+    pub constants: Vec<u8>
+    pub state: Vec<u8>
+    priv pin: [u8; 32]
+}
+
+priv fn tet_pin(batch: TetBatch) -> [u8; 32] {
+    let digest = std.hash.Blake3.new()
+    let sizes = Vec.with_capacity<u8>(40)
+    for count in [batch.nodes.len(), batch.cells.len(), batch.incidence.len(), batch.constants.len(), batch.state.len()] {
+        sizes.push_u64_le(count)
+    }
+    digest.update(sizes.view_of())
+    digest.update(batch.nodes.view_of())
+    digest.update(batch.cells.view_of())
+    digest.update(batch.incidence.view_of())
+    digest.update(batch.constants.view_of())
+    digest.update(batch.state.view_of())
+    digest.finish()
+}
+
+pub fn TetBatch.validate(batch: TetBatch) fails { Error } {
+    let n = batch.nodes.len() / 64
+    let m = batch.cells.len() / 64
+    if n == 0 || m == 0 || n * 64 != batch.nodes.len() || m * 64 != batch.cells.len() ||
+        batch.state.len() != 32 * n || batch.incidence.len() != 16 * m ||
+        batch.constants.is_empty() || batch.constants.len() % 256 != 0 || tet_pin(batch) != batch.pin {
+        fail .InvalidTopology { field: "tet.upload" }
+    }
+}
+
+priv fn tet_floats(mut out: Vec<u8>, values: [f64]) fails { Error } {
+    for v in values {
+        let f = v.to_f32()
+        if !std.f32.is_finite(f) { fail .NonFinite { field: "tet.upload" } }
+        push_f32_le(mut out, f)
+    }
+}
+
+priv fn tet_constants(sim: TetDynamics, drives: [TetDrive], dt: f64) -> Vec<u8> fails { Error } {
+    if drives.len == 0 || drives.len > 1200 || sim.body.tick > 1200 - drives.len ||
+        !std.f64.is_finite(dt) || dt.to_f32() <= 0.0 {
+        fail .InvalidParam { field: "tet.batch" }
+    }
+    let out = Vec.with_capacity<u8>(256 * drives.len)
+    for i in 0..drives.len {
+        let d = drives[i]
+        out.push_u32_le(sim.rest.len().to_u32())
+        out.push_u32_le(sim.body.tets.len().to_u32())
+        out.push_u32_le((sim.body.tick + i + 1).to_u32())
+        out.push_u32_le(if d.enabled { 1 } else { 0 })
+        tet_floats(mut out, [dt, 1.0 / (1.0 + sim.body.material.damping_per_s * dt),
+            d.stroke_m, d.acceleration, d.carriage_m])?
+        for _ in 0u64..55 { out.push_u32_le(0) }
+    }
+    out
+}
+
+// Prefix sums plus stable scatter guarantee the same corner visitation
+// order as the scalar assembly. No atomics or per-node element search.
+pub fn TetDynamics.batch(sim: TetDynamics, drives: [TetDrive], dt: f64, move state: Vec<u8>)
+    -> TetBatch fails { Error } {
+    let n = sim.rest.len()
+    let m = sim.body.tets.len()
+    if n > 4194240 || m > 4194240 || n == 0 || m == 0 || state.len() != n * 32 ||
+        sim.body.positions.len() != n || sim.body.velocities.len() != n || sim.body.masses.len() != n ||
+        sim.impulse_ns.len() != n || sim.boundary.len() != n {
+        fail .InvalidTopology { field: "tet.counts" }
+    }
+    let reader = std.bytes.Reader.new(state.view_of())
+    for i in 0..n {
+        let v = tet_sample(mut reader, sim.body.tick)?
+        if sim.rest[i].add(v.offset) != sim.body.positions[i] || v.velocity != sim.body.velocities[i] ||
+            v.impulse != sim.impulse_ns[i] || (sim.body.tick == 0 && (v.offset != vec3_zero() || v.impulse != 0.0)) {
+            fail .InvalidParam { field: "tet.initial_state" }
+        }
+    }
+    let constants = tet_constants(sim, drives, dt)?
+    let cells = Vec.with_capacity<u8>(m * 64)
+    let nodes = Vec.with_capacity<u8>(n * 64)
+    let offsets = Vec.filled<u64>(n + 1, 0)
+    for t in sim.body.pack_elements() {
+        t.validate()?
+        for k in [t.n0, t.n1, t.n2, t.n3] {
+            if k.to_u64() >= n { fail .InvalidTopology { field: "tet.indices" } }
+            offsets[k.to_u64() + 1] += 1
+            cells.push_u32_le(k)
+        }
+        // Stream the production TetElement layout into a single upload.
+        for value in [t.dm_inv_00, t.dm_inv_01, t.dm_inv_02, t.dm_inv_10, t.dm_inv_11,
+            t.dm_inv_12, t.dm_inv_20, t.dm_inv_21, t.dm_inv_22, t.rest_volume, t.mu, t.lambda] {
+            push_f32_le(mut cells, value)
+        }
+    }
+    for i in 0..n {
+        if offsets[i + 1] == 0 { fail .InvalidTopology { field: "tet.orphan" } }
+        offsets[i + 1] += offsets[i]
+        let b: view TetBoundary = sim.boundary[i]
+        let pair = b.partner != std.u64.MAX
+        if !std.f64.is_finite(sim.body.masses[i]) || sim.body.masses[i] <= 0.0 ||
+            (pair && (b.partner >= n || b.partner == i || sim.boundary[b.partner].partner != i)) {
+            fail .InvalidTopology { field: "tet.boundary" }
+        }
+        let gap = if pair { sim.rest[b.partner].sub(sim.rest[i]).dot(b.axis) } else { b.station_m }
+        nodes.push_u32_le(offsets[i].to_u32())
+        nodes.push_u32_le(offsets[i + 1].to_u32())
+        nodes.push_u32_le(if pair { b.partner.to_u32() } else { std.u32.MAX })
+        nodes.push_u32_le(if b.fixed { 1 } else { 0 })
+        tet_floats(mut nodes, [b.normal.x, b.normal.y, b.normal.z, b.clearance_m,
+            b.load.x, b.load.y, b.load.z, 1.0 / sim.body.masses[i], b.axis.x, b.axis.y, b.axis.z, gap])?
+    }
+    let incidence = Vec.filled<u8>(16 * m, 0)
+    let corner = 0u32
+    for t in sim.body.tets {
+        for k in [t.n0, t.n1, t.n2, t.n3] {
+            incidence.put_u32_le(4 * offsets[k], corner)
+            offsets[k] += 1
+            corner += 1
+        }
+    }
+    let batch = TetBatch { nodes, cells, incidence, constants, state, pin: [0; 32] }
+    batch.pin = tet_pin(batch)
+    batch
+}

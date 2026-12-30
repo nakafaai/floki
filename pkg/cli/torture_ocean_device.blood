@@ -1,0 +1,181 @@
+namespace floki_cli
+
+priv struct OceanInput {
+    priv drives: Vec<u8>
+    priv spectrum: Vec<u8>
+    priv hull: Vec<u8>
+    priv rows_bytes: u64
+    priv grid_bytes: u64
+    priv history_bytes: u64
+}
+
+// Only the immutable initial spectrum, hull and open-loop controls cross
+// the upload boundary. In particular no query or FFT has run here.
+priv fn ocean_input_buffers(trial: OceanTrial) -> OceanInput fails { floki_core.FlokiError } {
+    if trial.phase != .Ready || trial.vessel.step_count != 0 || !trial.steps.is_empty() ||
+        trial.spec != floki_verify.torture_case(trial.spec.id.code())? ||
+        trial.initial_sha256 != floki_verify.origin_digest(ocean_initial(trial)?.view_of()) ||
+        trial.parameters_sha256 != floki_verify.origin_digest(ocean_parameters(trial)?.view_of()) {
+        fail .Invalid { field: "ocean.input" }
+    }
+    let spec = trial.spec
+    let sea = trial.spectrum
+    let drives = std.bytes.Bytes.with_capacity(32 * spec.ticks)
+    for tick in 1..=spec.ticks {
+        let d = ocean_drive(spec, tick)
+        ocean_quad(mut drives, tick.to_f64(), spec.columns.to_f64(), spec.hz.to_f64(), spec.id.number.to_f64())
+        ocean_quad(mut drives, d.throttle, d.shift, d.time, sea.config.choppiness)
+    }
+    let spectrum = std.bytes.Bytes.with_capacity(32 * spec.points)
+    for i in 0..spec.points {
+        let inverse = if sea.k_len[i] > 0.0 { 1.0 / sea.k_len[i] } else { 0.0 }
+        ocean_quad(mut spectrum, sea.h0[i].re, sea.h0[i].im, sea.omega[i], inverse)
+        ocean_quad(mut spectrum, sea.kx[i], sea.kz[i], 0.0, 0.0)
+    }
+    let hull = std.bytes.Bytes.with_capacity(336)
+    let v = trial.vessel
+    let c = v.config
+    let q = v.orientation
+    ocean_vector(mut hull, v.position, 0.0)
+    ocean_quad(mut hull, q.x, q.y, q.z, q.w)
+    ocean_vector(mut hull, v.linear_vel, 0.0)
+    ocean_vector(mut hull, v.angular_vel, 0.0)
+    for depth in v.prev_submersions { hull.push_u32_le(depth.to_f32().to_bits()) }
+    ocean_vector(mut hull, c.inertia_body_kg_m2, c.mass_kg)
+    ocean_quad(mut hull, c.water_density_kg_m3, c.gravity_mps2, c.max_thrust_n, 0.0)
+    ocean_vector(mut hull, c.angular_water_damping, 0.0)
+    ocean_vector(mut hull, c.propeller_mount, 0.0)
+    for p in c.points {
+        ocean_vector(mut hull, p.local_pos, p.volume_m3)
+        ocean_quad(mut hull, p.cell_height_m, p.drag_area_m2, p.slamming_damping, 0.0)
+        ocean_quad(mut hull, p.drag_coeff_longitudinal, p.drag_coeff_vertical, p.drag_coeff_lateral, 0.0)
+    }
+    OceanInput {
+        drives: std.bytes.Bytes.into_vec(move drives), spectrum: std.bytes.Bytes.into_vec(move spectrum),
+        hull: std.bytes.Bytes.into_vec(move hull), rows_bytes: spec.points * 88, grid_bytes: spec.points * 48,
+        history_bytes: spec.ticks * 4 * (128 + spec.points),
+    }
+}
+
+priv fn ocean_word(frame: [u8], index: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(frame, 4 * index)).to_f64()
+}
+
+priv fn ocean_read_vector(data: [f64], i: u64) -> floki_math.Vec3 {
+    floki_math.vec3(data[i], data[i + 1], data[i + 2])
+}
+
+priv fn ocean_read_probe(data: [f64], i: u64) -> floki_terrain.OceanSample {
+    floki_terrain.OceanSample {
+        height: data[i], displacement_xz: floki_math.Vec2 { x: data[i + 1], y: data[i + 2] },
+        jacobian: data[i + 3], normal: ocean_read_vector(data, i + 4), foam: data[i + 7],
+        velocity: ocean_read_vector(data, i + 8),
+    }
+}
+
+priv fn ocean_attitude_error(v: floki_vehicle.MarineVessel, expected: floki_vehicle.MarineVessel) -> f64 {
+    let q = v.orientation
+    let delta = floki_math.Quat { x: q.x - expected.orientation.x, y: q.y - expected.orientation.y,
+        z: q.z - expected.orientation.z, w: q.w - expected.orientation.w }
+    delta.norm()
+}
+
+priv fn ocean_response(v: floki_vehicle.MarineVessel, expected: floki_vehicle.MarineVessel)
+    fails { floki_core.FlokiError } {
+    if !ocean_near(ocean_attitude_error(v, expected), 0.0, 0.000005) ||
+        !ocean_near(v.position.sub(expected.position).length(), 0.0, 0.00001) ||
+        !ocean_near(v.linear_vel.sub(expected.linear_vel).length(), 0.0, 0.00005) ||
+        !ocean_near(v.angular_vel.sub(expected.angular_vel).length(), 0.0, 0.00005) ||
+        !ocean_near(v.last_center_of_buoyancy.sub(expected.last_center_of_buoyancy).length(), 0.0, 0.00005) ||
+        !ocean_near(v.last_slamming_force_n, expected.last_slamming_force_n, 1.0) ||
+        v.last_slamming_force_n < 0.0 || v.last_submerged_volume_m3 < 0.0 {
+        fail .Invalid { field: "ocean.response" }
+    }
+}
+
+// The step check alone resets its error budget every tick. Also bound
+// the whole trajectory from launch, using the catalog position budget
+// at the 2.5 m stern (rotation angle is twice the quaternion chord to
+// first order). Velocity budgets use the same scales over one second.
+priv fn ocean_drift(v: floki_vehicle.MarineVessel, reference: floki_vehicle.MarineVessel,
+    spec: floki_verify.TortureCase) fails { floki_core.FlokiError } {
+    let distance = spec.limits.position_mm * 0.001
+    let angle = distance / 2.5
+    if !ocean_near(v.position.sub(reference.position).length(), 0.0, distance) ||
+        !ocean_near(ocean_attitude_error(v, reference), 0.0, 0.5 * angle) ||
+        !ocean_near(v.linear_vel.sub(reference.linear_vel).length(), 0.0, distance) ||
+        !ocean_near(v.angular_vel.sub(reference.angular_vel).length(), 0.0, angle) {
+        fail .Invalid { field: "ocean.drift" }
+    }
+}
+
+// Verification runs after the fence. Sample the full precision tile at
+// both poses before installing returned heights. Only the independent
+// trajectory consumes the unrounded probes, never the device state.
+priv fn ocean_readback(mut trial: OceanTrial, frame: [u8]) -> Vec<u8> fails { floki_core.FlokiError } {
+    if !trial.device && !trial.steps.is_empty() { fail .Invalid { field: "ocean.backend" } }
+    let d = ocean_prepare(mut trial)?
+    let spec = trial.spec
+    let tick = trial.previous.step_count + 1
+    if frame.len != (128 + spec.points) * 4 { fail .Invalid { field: "ocean.frame" } }
+    let data = Vec.with_capacity<f64>(128)
+    for i in 0..128 {
+        let value = ocean_word(frame, i)
+        if !std.f64.is_finite(value) { fail .Invalid { field: "ocean.poison" } }
+        data.push(value)
+    }
+    if data[0] != tick.to_f64() || data[1] != spec.columns.to_f64() || data[2] != spec.hz.to_f64() ||
+        data[3] != spec.id.number.to_f64() || data[27] < 0.0 ||
+        data[28] != d.throttle.to_f32().to_f64() || data[29] != d.shift.to_f32().to_f64() ||
+        data[30] != d.time.to_f32().to_f64() || data[31] != trial.spectrum.config.choppiness.to_f32().to_f64() {
+        fail .Invalid { field: "ocean.header" }
+    }
+    let grid = trial.spectrum.evaluate(d.time)?
+    let probes = ocean_queries(trial.previous, grid)?
+    let reference_probes = ocean_queries(trial.trajectory, grid)?
+    ocean_integrate(mut trial.trajectory, reference_probes.view_of(), d, spec.hz)?
+    for i in 0..spec.points {
+        let height = ocean_word(frame, 128 + i)
+        if !ocean_near(height, grid.heights[i], 0.000005) { fail .Invalid { field: "ocean.height" } }
+        grid.heights[i] = height
+    }
+    grid.max_imag_residual = data[27]
+    trial.samples.clear()
+    for i in 0..8 {
+        let at = 32 + 12 * i
+        let actual = ocean_read_probe(data.view_of(), at)
+        let reference = probes[i]
+        if data[at + 11] != i.to_f64() || !ocean_near(actual.height, reference.height, 0.000005) ||
+            !ocean_near(actual.displacement_xz.x, reference.displacement_xz.x, 0.000005) ||
+            !ocean_near(actual.displacement_xz.y, reference.displacement_xz.y, 0.000005) ||
+            !ocean_near(actual.velocity.sub(reference.velocity).length(), 0.0, 0.00001) ||
+            !ocean_near(actual.normal.sub(reference.normal).length(), 0.0, 0.00001) ||
+            !ocean_near(actual.jacobian, reference.jacobian, 0.00001) ||
+            !ocean_near(actual.foam, reference.foam, 0.00001) {
+            fail .Invalid { field: "ocean.probe" }
+        }
+        trial.samples.push(move actual)
+    }
+    let oracle = trial.previous.clone()
+    ocean_integrate(mut oracle, trial.samples.view_of(), d, spec.hz)?
+    let v = trial.previous.clone()
+    v.step_count = tick
+    v.sim_time_s = d.time
+    v.position = ocean_read_vector(data.view_of(), 4)
+    v.last_slamming_force_n = data[7]
+    v.orientation = floki_math.Quat { x: data[8], y: data[9], z: data[10], w: data[11] }
+    v.linear_vel = ocean_read_vector(data.view_of(), 12)
+    v.last_submerged_volume_m3 = data[15]
+    v.angular_vel = ocean_read_vector(data.view_of(), 16)
+    v.last_buoyancy_force_n = data[19]
+    for i in 0..4 {
+        if data[20 + i] < 0.0 || data[20 + i] > 1.0 { fail .Invalid { field: "ocean.submersion" } }
+        v.prev_submersions[i] = data[20 + i]
+    }
+    v.last_center_of_buoyancy = ocean_read_vector(data.view_of(), 24)
+    ocean_response(v, oracle)?
+    ocean_drift(v, trial.trajectory, spec)?
+    trial.vessel = move v
+    trial.device = true
+    ocean_append(mut trial, grid, frame)?
+}

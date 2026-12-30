@@ -1,0 +1,166 @@
+namespace floki_cli
+
+// A fence describes an actual command buffer, never a reconstructed
+// per-dispatch start time. Adjacent steps in that buffer share the window.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TrialWindow {
+    priv first: u64
+    priv end: u64
+    priv fence: u64
+    priv completed: u64
+    priv submit_ns: u64
+    priv wait_start_ns: u64
+    priv wait_end_ns: u64
+    priv device_start_ns: Option<u64> = .None
+    priv device_end_ns: Option<u64> = .None
+}
+
+priv struct TrialTiming {
+    priv spans: Vec<floki_verify.TortureSpan>
+    priv windows: Vec<TrialWindow>
+    priv calibration_sha256: Option<str> = .None
+}
+
+// The raw timeline includes the calibration brackets. Keep all of it even
+// when only some batches can be mapped to the monotonic host clock.
+priv fn trial_timing(upload: (u64, u64), readback: (u64, u64), move windows: Vec<TrialWindow>,
+    passes: u64, submitted: u64, completed: u64, raw: str) -> TrialTiming fails { floki_core.FlokiError } {
+    if windows.is_empty() || upload.0 == 0 || upload.1 <= upload.0 ||
+        readback.1 <= readback.0 || raw.is_empty() { fail .Invalid { field: "timing.transfer" } }
+    let previous = upload.1
+    let next = 0u64
+    let fence = 0u64
+    let observed = 0u64
+    let calibrated = true
+    for b in windows {
+        if b.first != next || b.end <= b.first || b.end > passes ||
+            b.fence <= fence || b.completed < b.fence || b.completed == std.u64.MAX || b.completed < observed {
+            fail .Invalid { field: "timing.batch" }
+        }
+        if b.submit_ns < previous || b.wait_start_ns < b.submit_ns || b.wait_end_ns <= b.wait_start_ns ||
+            b.wait_end_ns > readback.0 { fail .Invalid { field: "timing.order" } }
+        if b.device_start_ns.is_some() != b.device_end_ns.is_some() {
+            fail .Invalid { field: "timing.pair" }
+        }
+        if b.device_start_ns is .Some(start) {
+            let end = b.device_end_ns ?? 0
+            if start < b.submit_ns || end <= start || end > b.wait_end_ns {
+                fail .Invalid { field: "timing.execution" }
+            }
+        } else {
+            calibrated = false
+        }
+        next = b.end
+        fence = b.fence
+        observed = b.completed
+        previous = b.wait_end_ns
+    }
+    if next != passes || fence != submitted || observed != completed {
+        fail .Invalid { field: "timing.completion" }
+    }
+    let spans = Vec.new<floki_verify.TortureSpan>()
+    spans.push(floki_verify.TortureSpan { stage: .Upload, start_ns: upload.0, end_ns: upload.1 })
+    for b in windows {
+        let wait = floki_verify.TortureSpan { stage: .Wait, start_ns: b.wait_start_ns, end_ns: b.wait_end_ns }
+        if calibrated {
+            let execution = floki_verify.TortureSpan {
+                stage: .Device, fence: .Some(b.fence),
+                start_ns: b.device_start_ns ?? 0, end_ns: b.device_end_ns ?? 0,
+            }
+            if execution.start_ns <= wait.start_ns {
+                spans.push(execution)
+                spans.push(wait)
+            } else {
+                spans.push(wait)
+                spans.push(execution)
+            }
+        } else {
+            spans.push(wait)
+        }
+    }
+    spans.push(floki_verify.TortureSpan { stage: .Readback, start_ns: readback.0, end_ns: readback.1 })
+    TrialTiming {
+        spans, windows: move windows,
+        calibration_sha256: if calibrated { .Some(floki_verify.origin_digest(std.bytes.of_str(raw))) } else { .None },
+    }
+}
+
+priv fn dx_trial_timing(t: floki_gpu.DxSolverTimeline, result: floki_gpu.SolverCompletion)
+    -> TrialTiming fails { floki_core.FlokiError } {
+    let count = result.dispatches.len()
+    if result.target != .Dxil || t.batches.is_empty() || count == 0 ||
+        t.upload_end_ns <= t.upload_start_ns || t.readback_end_ns <= t.readback_start_ns {
+        fail .Invalid { field: "timing.queue" }
+    }
+    let hz = t.batches[0].before.calibration.frequency
+    let last = 0u64
+    let next = 0u64
+    let windows = Vec.with_capacity<TrialWindow>(t.batches.len())
+    for i in 0..t.batches.len() {
+        let b: view floki_gpu.DxSolverBatch = t.batches[i]
+        if b.first != next || b.end <= b.first || b.end > count || b.valid_bits != 64 ||
+            b.before.calibration.frequency != hz || hz == 0 {
+            fail .Invalid { field: "timing.range" }
+        }
+        if t.batches.len() > 1 && (b.end - b.first > 128 || b.fence != i + 1 || b.completed != b.fence ||
+            (next > 0 && result.dispatches[next - 1].tick == result.dispatches[next].tick)) {
+            fail .Invalid { field: "timing.retirement" }
+        }
+        let upload = if i == 0 { t.upload_end_ns - t.upload_start_ns } else { 0u64 }
+        let readback = if b.end == count { t.readback_end_ns - t.readback_start_ns } else { 0u64 }
+        if b.upload_ns != upload || b.readback_ns != readback { fail .Invalid { field: "timing.copy" } }
+        for index in b.first..b.end {
+            let event: view floki_gpu.SolverDispatch = result.dispatches[index]
+            let .Some(clock) = event.clock else { fail .Invalid { field: "timing.counter" } }
+            if event.pass != index || clock.frequency != hz || clock.end <= clock.start || clock.start < last ||
+                (index == b.first && clock.start != b.gpu_start) {
+                fail .Invalid { field: "timing.frequency" }
+            }
+            last = clock.end
+        }
+        if last != b.gpu_end || b.uncertainty_ns.is_some() != b.device_start_ns.is_some() ||
+            (b.device_start_ns.is_some() && b.after.is_none()) {
+            fail .Invalid { field: "timing.anchor" }
+        }
+        windows.push(TrialWindow {
+            first: b.first, end: b.end, fence: b.fence, completed: b.completed,
+            submit_ns: b.submit_ns, wait_start_ns: b.wait_start_ns, wait_end_ns: b.wait_end_ns,
+            device_start_ns: b.device_start_ns, device_end_ns: b.device_end_ns,
+        })
+        next = b.end
+    }
+    trial_timing((t.upload_start_ns, t.upload_end_ns), (t.readback_start_ns, t.readback_end_ns),
+        move windows, count, result.submitted, result.completed, std.json.encode(t))?
+}
+
+priv fn metal_trial_timing(t: floki_gpu.apple_probe.SolverTimeline, result: floki_gpu.SolverCompletion)
+    -> TrialTiming fails { floki_core.FlokiError } {
+    if result.target != .MetalSource { fail .Invalid { field: "timing.metal" } }
+    let windows = Vec.new<TrialWindow>()
+    for b in t.batches {
+        if b.end <= b.first || b.end > result.dispatches.len() || b.fence != b.end ||
+            (b.first > 0 && result.dispatches[b.first - 1].tick == result.dispatches[b.first].tick) ||
+            b.completed != b.fence || b.ticks.len() != b.end - b.first ||
+            b.before.is_none() || b.after.is_none() { fail .Invalid { field: "timing.samples" } }
+        for i in b.first..b.end {
+            let .Some(clock) = result.dispatches[i].clock else { fail .Invalid { field: "timing.counter" } }
+            let pair = b.ticks[i - b.first]
+            if t.frequency != .Some(clock.frequency) || clock.frequency == 0 ||
+                pair.start != clock.start || pair.end != clock.end || pair.end <= pair.start {
+                fail .Invalid { field: "timing.ticks" }
+            }
+        }
+        // Use the two local anchors for this command buffer. The run-wide
+        // frequency is metadata and cannot reconstruct local device spans.
+        windows.push(TrialWindow {
+            first: b.first, end: b.end, fence: b.fence, completed: b.completed,
+            submit_ns: b.submit_ns, wait_start_ns: b.wait_start_ns, wait_end_ns: b.wait_end_ns,
+            device_start_ns: b.device_start_ns, device_end_ns: b.device_end_ns,
+        })
+    }
+    let timing = trial_timing((t.upload_start_ns, t.upload_end_ns), (t.readback_start_ns, t.readback_end_ns),
+        move windows, result.dispatches.len(), result.submitted, result.completed, std.json.encode(t))?
+    if timing.calibration_sha256.is_some() != t.calibrated { fail .Invalid { field: "timing.mapping" } }
+    timing
+}

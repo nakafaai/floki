@@ -4,6 +4,10 @@
 
 It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std.Unsafe`, building directly on `abi`, `floki_core`, `floki_math`, `floki_sim_core` (IPC barrier, swept-CCD broadphase, and two-way momentum coupling ledger), and `floki_cloth_xpbd` (0-ULP fast mode) with zero solver duplication.
 
+## Resolve thin moving obstacles
+
+[Impact sheets](impact.blood) keep two material coordinates fixed and solve transverse displacement under tension. Test the triangle sweep across the entire step. Both endpoints can be clear even when the tool passed through the sheet. The [device kernels](impact_kernels.blood) read the preceding displacements, velocities and reactions and return one ordered record for every site.
+
 ## Exports
 
 - **Cross-backend GPU ABI (`abi.blood`):** `@repr(C) @derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)` records with exact 4-byte scalar layouts and little-endian codecs: `DeformableNode` (48 B), `TetElement` (64 B), `CosseratSegment` (64 B), `TearEvent` (48 B), and `DeformableDispatchParams` (48 B), alongside `c_header()`, `hlsl_header()`, and `metal_header()`.
@@ -11,6 +15,81 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 - **Dual-mode cloth and physical tearing (`ipc_cloth.blood`):** `ClothMode` (`FastXpbd0Ulp` delegating directly to `floki_cloth_xpbd` with 0-ULP parity, and `HeroBarrierIpc`), anisotropic Baraff-Witkin stretch/shear + discrete dihedral bending, `floki_sim_core` logarithmic barrier + swept-CCD broadphase + continuous time-of-impact (`ccd_toi`) step clamping, independent `count_crossings` verifier, and mass/momentum-conserving edge tearing emitting `TearEvent` and `CouplingImpulse` records.
 - **Tetrahedral soft bodies (`tet_soft.blood`):** 3D Stable Neo-Hookean FEM (`Young's modulus` Pa, `Poisson's ratio`, density `kg/m^3`, deformation gradient `F`, `J = det(F)`, shifted Lame parameters `mu`/`lambda`) with implicit projected-Newton integration, strict inversion protection (`det(F) > 0`), volume preservation, and `floki_sim_core` barrier contact + two-way `CouplingImpulse` emission on `PhysicsChannel.SoftBody`.
 - **Cosserat elastic rod hair and fur (`cosserat_hair.blood`):** unit-quaternion Cosserat rod segments with stretch/shear and Darboux bend/twist stiffness, kinematic moving root attachment, aerodynamic drag, wetness mass scaling, solid obstacle barrier contact, and two-way `CouplingImpulse` emission on `PhysicsChannel.Hair`.
+
+## Solve transverse cloth contact
+
+A [layer grid](layer.blood) tracks normal motion on registered material charts. Fixed folds and opposing panels share a contact normal. The solve preserves sheet ordering and limits stretch on each link. It assumes correspondence in the tangent plane, so it cannot model arbitrary sliding. The [device kernels](layer_kernels.blood) advance one tick at a time and preserve the last completed state across batches.
+
+## Physical seam tearing
+
+[`IpcCloth.step_tick`](ipc_cloth.blood) solves at 240 Hz. Every substep interpolates pins from their positions at the start of the tick. The solver checks the prescribed segment before the Newton solve, including motion between clear endpoints. If continuous collision detection cannot certify the full pin path, the tick fails with `ipc_cloth.pin_path`. The solver computes swept bounds and contact margins in binary64, then rounds the bounds outward for the binary32 [sort-and-sweep pass](../sim_core/broadphase.blood). The crossing count at tick boundaries computes fresh bounds from the current vertices.
+
+Each substep measures the separating force from both incident triangles **before** changing any edge. An edge breaks only when the mean outward force divided by its rest length strictly exceeds its strength in N/m. A crack advances from an exposed tip along the ordered seam strip. Both faces of an intact edge keep their shared vertices. A loaded run bounded by intact edges at both ends is tested again on the next substep.
+
+Each failed edge emits at least one [`TearEvent`](abi.blood). Each appended vertex has one event and one pair of opposite [coupling impulses](../sim_core/coupling.blood). The solver validates the full fracture batch before changing connectivity or the caller's ledger.
+
+At each tip the solver starts from the right face and follows the surviving hinges incident to that vertex. This keeps the connected faces together when the sheet bends across the seam plane.
+
+Set `capture_substeps` to retain converged positions and velocities in `history` for the latest successful tick. A sample with a split also holds the positions and velocities immediately after opening. Capture is off by default. A failed tick restores vertex state, connectivity, event IDs and the incoming ledger, even after an earlier substep opened a seam. The [regression tests](ipc_cloth_tests.blood) cover a bent strip, crossing layers, ledger exhaustion and a retry from the original pin positions.
+
+The [C43 CPU fixture](../cli/torture_tear.blood) pulls a 20 by 28 sheet by 35 mm across a 19/28 m span. The nominal strain is 5.16%. With a warp stiffness of 64 N/m, the two half-cell triangles predict 1.65 N/m at uniform extension. The paired strengths are 0.8 and 3.6 N/m. The [calibration tests](../cli/torture_tear_tests.blood) compare two substeps per tick with four on the same pin path through tick 125. Both resolutions open the weaker seam at tick 106. Check the 10% limit locally on both sides of the split. Nominal extension alone misses the transient peak. The [fracture checks](../cli/torture_tear_fracture.blood) verify connectivity and conservation. The [independent sweeps](../cli/torture_tear_sweeps.blood) retain the [verifier's 0.1 nm contact margin](../verify/torture_metrics.blood) for vertex-face and edge-edge motion.
+
+### Open a panel along a seam
+
+The [planar membrane](fracture_panel.blood) tracks strain and mass as each edge opens. Adjacent broken edges share a tip. The [history reader](fracture_panel_stream.blood) checks each transfer in order, including the first split, the crack front and the intact twin under the same load.
+
+### Planar seam inputs
+
+[`planar_seam_upload`](ipc_kernels_upload.blood) accepts the initial C43 sheet at either strength. It validates the complete rest mesh, material, contact parameters, masses and zero velocities before indexing any faces. It rejects a previous solve, a folded sheet or a mixed-strength seam. The four little-endian arrays contain 2,400 substep jobs, 560 rest nodes, 1,026 faces and 560 incident-face lists. Both jobs for a tick carry the same absolute grip target. Pinning ends at tick 436. The [packing tests](ipc_kernels_upload_tests.blood) check every drive sample and all incidences.
+
+### Planar IPC solve
+
+[`planar_seam_hlsl` and `planar_seam_metal`](ipc_kernels.blood) generate the same `floki_ipc_planar_seam` operation. Each dispatch advances one 1/480 s substep with one group of **128 × 1 × 1** threads. HLSL declares this size and Metal requires the host to supply it. Both kernels stride by 128 and reduce all 128 contributions. The admitted grid and clock use exactly 28 cells per metre and 480 substeps per second. The shader uses these integer scales for the strain, inertial term and velocity to avoid taking reciprocals of rounded single-precision intervals. Rebind only the job row, issue a storage barrier after each pass and retain both outputs across command batches. Use strict floating point and disable fast math. The two pin targets are the midpoint from the tick start and the drive endpoint. Both coordinates in the sheet plane remain free on all unpinned vertices.
+
+| Buffer | HLSL | Metal | Bytes per element | Elements |
+| --- | --- | --- | ---: | ---: |
+| jobs | t0 | 0 | 64 | 2,400, one bound at a time |
+| rest_nodes | t1 | 1 | 32 | 560 |
+| faces | t2 | 2 | 16 | 1,026 |
+| incidence | t3 | 3 | 32 | 560 |
+| out_nodes | u0 | 4 | 32 | 588 per substep |
+| out_trace | u1 | 5 | 4 | 1,280 per substep |
+
+The group uses 28,368 bytes of shared storage. It predicts damped motion, gathers incident Baraff-Witkin gradients and minimizes inertia, elastic and logarithmic contact energies with up to 14 diagonally preconditioned iterations. Each search starts at 0.85 times the safe step and allows 18 Armijo trials. During contact, up to 32 conservative advances use the maximum endpoint speed on each side, including the neighbours along the lip. This accounts for a fast endpoint leaving contact while its neighbour is still inside the barrier. The shader computes energy differences from changes in strain to retain small signals in binary32.
+
+A planar hinge has zero bending gradient and contributes its diagonal until detached. A fixed reduction tree and a bounded prefix over 28 endpoints avoid atomic accumulation. The prefix uses the full pre-edit load sample. A through-cut redirects right-side face indices, removes the seam hinges, halves each shared mass and gives both tips the same velocity and opposite 5 µm offsets. A partial cut fails.
+
+**Contact domain.** Each intact patch is a rectangle in material coordinates. The shader requires the Frobenius norm of the displacement gradient on every triangle to be at most 0.2. Integrating along any straight segment bounds distances below by 0.8 times their rest values. This excludes inversions and keeps disjoint features on one patch at least 0.8 pitch divided by √2 apart. In the zero-gravity plane, all other forces, pins and contact normals also lie in that plane.
+
+After fracture, each lip is a graph of x against z with slope bounded by 0.2 / 0.8. For each corresponding pair, let `b = Δx - 0.25 |Δz|`. Interpolation preserves the lower bound on b along the lip. The minimum distance between the two patches is at least `min(b) / sqrt(1 + 0.25²)` by the slope bound. Requiring b above 1.04 times the contact floor also protects the full linear sweep because the gradient norm and the absolute value are convex. A trial outside the bounds is halved. Exhaustion or an invalid starting state reports a fault.
+
+The vertical displacement is limited to one eighth of a pitch. Opposite contact can therefore involve only faces touching the same seam row. Inside the barrier band the tangential mismatch is limited to 0.2 times the transverse gap. Under the gradient bound the nonvertical edges recede from the gap. The solver groups coincident vertex-face and edge-edge terms by row, projects onto neighbouring vertical edges and counts each opposed vertical pair once. The [native contact test](ipc_kernels_tests.blood) compares energy, force and curvature against the ungrouped CPU evaluation. This domain excludes folds, obstacles, mixed seam strengths and gliding contact. Device execution and timing require separate backend validation.
+
+### Reading the two substeps
+
+Create one [`PlanarSeamReader.new(cloth)`](ipc_kernels_replay.blood) from the unloaded sheet for each strength. Pass the concatenated node and trace histories (57,446,400 bytes) to `reader.read(raw, step)` in order from step 0 through 2,399. Call `reader.finish(raw)` on the same bytes to verify completeness and recover the maximum position, velocity and tension errors. A failed read invalidates the run. For a single diagnostic, `planar_seam_read(cloth, raw, step)` checks the entire prefix through that step. Repeating this diagnostic for every step would repeat the reference solve.
+
+The [decoder](ipc_kernels_read.blood) returns one-based `tick` and `substep` values. Each node stores its displacement from rest after edits, velocity, mass, displacement before edits and index. The decoder restores world positions in the xz plane. `history.positions` and `history.velocities` precede fracture. Only the birth sample populates `opened` and `released`. Masses and right-side tip IDs describe the state carried into the next dispatch.
+
+The trace holds the clock, fault, vertex and birth counts, accepted iterations, backtracks, squared gradient at the last search and peak barrier energy. It records all 27 tensions in N/m, with zero for detached edges. Each new endpoint contributes a 48-byte event and two opposite 64-byte impulses. Accumulate these records once. A failed dispatch, invalid geometry, corrupt padding, inconsistent feedback or unsupported fracture invalidates the run. The [decoder tests](ipc_kernels_read_tests.blood) use native fracture records and corrupt individual fields to verify rejection.
+
+### Trajectory verification
+
+After readback, the reader advances [`IpcCloth.step_tick`](ipc_cloth.blood) independently in binary64 from the same analytic drive. It compares every vertex before and after each split, the time of each topology change and the force on every intact seam. The reference supplies no device inputs or returned vertex values. Account for this CPU work under verification time.
+
+| Phase | Maximum position error | Maximum velocity error | Maximum tension error |
+| --- | ---: | ---: | ---: |
+| Unloaded, ticks 1 through 99 | 0 | 0 | 0 |
+| Intact or released | 0.3 µm | 0.12 mm/s | 0.000016 N/m |
+| Detached with grips still held | 3 µm | 1.5 mm/s | 0 |
+
+These are absolute limits for the C43 fixture. Position and velocity use Euclidean distance. The larger recoil limits apply only once the reference has separate lips. Detached edges always require zero tension. The [replay checks](ipc_kernels_replay_tests.blood) reject changes to the preceding feedback and enforce ordered reads. The final hashes bind the checked rows to the supplied bytes. Recomputing a hash after changing an interior vertex still leaves that vertex subject to the independent trajectory check.
+
+## Drive a tetrahedral recovery trial
+
+[`TetDynamics`](tet_kernels.blood) uses the Stable Neo-Hookean element law from [`tet_soft.blood`](tet_soft.blood), lumped mass, damped symplectic Euler, unilateral tool contact and equal and opposite normal impulses at matched material samples. This explicit integrator is separate from the projected Newton solver in `TetSoftBody.step_tick`. Contacts here are frictionless and require corresponding material samples.
+
+[`TetBatch`](tet_kernels_pack.blood) packs the rest elements, node boundaries, ordered corner incidence and tick inputs for [`tet_solver_source`](tet_kernels_source.blood). Dispatch `floki_tet_force` per element, then `floki_tet_predict` and `floki_tet_resolve` per node with a barrier between stages. Copy each resolved state before reuse. Check the returned positions, velocities, impulses and clocks against the reference before accepting device output.
 
 ## Offline verification
 
