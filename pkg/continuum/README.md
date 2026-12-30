@@ -12,6 +12,33 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 - **Unified 240 Hz APIC/FLIP and MLS-MPM solver (`mpm_apic.blood`):** APIC/FLIP liquid with sparse pressure projection, free-surface handling, buoyancy, drag, and two-way `floki_sim_core.CouplingLedger` Newton's 3rd Law impulse exchange with rigid bodies and cloth; plus MLS-MPM snow (3x3 SVD singular-value clamping), wet mud and sand (Drucker-Prager yield projection), and Neo-Hookean elastic solids with `det(F) > 0` clamping and machine-precision linear momentum conservation.
 - **Sparse Pyro solver and BLAKE3 checkpoints (`pyro.blood`):** sparse `8x8x8` brick smoke and fire solver with semi-Lagrangian and clamped MacCormack advection, thermal buoyancy, vorticity confinement, combustion heat release, OpenVDB-ready sorted sparse brick iteration, and bit-exact BLAKE3-verified `ContinuumCheckpoint` serialization and restore.
 
+## Bounded liquid and fire trials
+
+The [dam](effect_kernels_dam.blood) and [plume](effect_kernels_plume.blood) have fixed domains and a 1,200-tick clock at 240 Hz. Their integer layouts allow exact CPU replay. Call `DamBreak.new()` or `RisingPlume.new()`, advance with `step_tick()` and inspect `particles()` or `cells()`. A step beyond five seconds fails. These specializations have their own feedback layouts. The sparse world and checkpoint layouts above remain separate.
+
+The dam starts with 32 by 48 by 16 water particles at 25 mm pitch. Gravity loads a closed gate for 48 ticks, then its lower edge rises one 50 mm grid row every six ticks. The liquid uses the quadratic spline and nonnegative pressure law from the MPM solver with a 36 kPa bulk modulus, zero viscosity and pure APIC transfer. A 48 by 32 by 16 grid includes the support halo. Each particle sends exactly 4,096 integer mass units to its 27-node stencil. The grid integrates gravity and slip boundaries before the return transfer reconstructs the full affine velocity and updates volume.
+
+The plume fills a 32 by 64 by 32 volume at 25 mm pitch. A circular bottom burner injects fuel and smoke, heats the gas and entrains it at 0.6 m/s until tick 564. The bounded solver uses the Pyro ignition, burn, heat release, soot, buoyancy and cooling coefficients. It transports fuel, smoke and excess heat by upward face flux and lateral diffusion with insulated sides and an open top. Only vertical velocity is evolved. Each cell reports the fuel burned and the mass vented through the top so a reader can balance the tracer budget independently.
+
+### Compute contract
+
+Use [`effect_hlsl_source(plume)` or `effect_metal_source(plume)`](effect_kernels.blood) with `false` for the dam and `true` for the plume. Dispatch 64 threads per group along X. Each row contains little-endian signed 32-bit words. Site IDs run from zero with X fastest, then Y, then Z. The tick begins at zero and advances in the kernel. Bind storage at Metal slots 6 and 7 or HLSL u0 and u1 respectively.
+
+| Entry | Groups | First buffer | Second buffer |
+| --- | ---: | --- | --- |
+| `floki_dam_clear` | 384 | Unbound | Clear 24,576 nodes of 16 bytes |
+| `floki_dam_scatter` | 384 | Read liquid | Accumulate node mass and momentum atomically |
+| `floki_dam_grid` | 384 | Read tick | Normalize and update node velocities |
+| `floki_dam_gather` | 384 | Update liquid in place | Read nodes |
+| `floki_plume_step` | 1,024 | Read prior cells | Write next cells |
+
+Insert a storage barrier after each pass. Read back the entire liquid after gather or the entire plume output after each step, then swap the two plume buffers. At a chunk boundary carry only the last completed state. Sixteen ticks require 30 MiB of liquid readback or 32 MiB of plume readback.
+
+* Each 80-byte liquid row holds tick, ID, milligrams, grid mass at the matching node index, XYZ position, volume ratio, XYZ velocity and a row-major 3 by 3 affine matrix. Subtract one grid unit from each position coordinate to place the tank origin. Positions, velocities, affine rates and grid masses use 12 fractional bits in units of cells, cells per tick, inverse ticks and particle masses. The volume ratio uses 14 fractional bits.
+* Each 32-byte plume row holds tick, ID, fuel, smoke, excess temperature, upward velocity, burned fuel and vented material. Densities have 16 fractional bits in kg/m³. Temperature has eight fractional bits in kelvin above 300 K. Velocity has 12 fractional bits in cells per tick.
+
+The [trial observer](../cli/torture_continuum_metrics.blood) reads the raw rows after every tick. E01 records the first crossing of a plane 1.2 m from the left tank wall. E02 records the first cell at or above 0.4 m with both smoke and a temperature at least 10 K above ambient. The particle counter includes all liquid IDs from tick one. The plume has zero particles and 65,536 fixed cells. [Regression tests](../cli/torture_continuum_tests.blood) pin the CPU reference including every state digest. Compiling these sources checks the offline interface. Device evidence requires a completed dispatch history and verification of every returned row.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:

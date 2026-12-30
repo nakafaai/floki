@@ -443,6 +443,10 @@ Invalid arguments return 2 before device selection. A hardware, write or verific
 
 The [delivery path](showcase_delivery.blood) checks the [ordered frame list](showcase_delivery_input.blood), the adapter identity and the stereo PCM digest before encoding. The 18, 24 and 35 second cuts use 540, 720 and 1,050 frames at 3,840 × 2,160. Each frame accounts for 1,600 stereo pairs at 48 kHz. The [encoder](showcase_delivery_encode.blood) processes groups of ten frames and checks the H.264 packet order across groups. The [movie writer](showcase_delivery_movie.blood) rereads the QuickTime master and verifies the PCM bytes. Decode the distribution copy separately to check picture and sound together.
 
+## Follow a dam break and rising plume
+
+[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effect_kernels.blood) at each step for exact comparisons.
+
 ## Inspect an Apple device
 
 On an authorized arm64 Mac, run each check in a dedicated process on its main thread.
