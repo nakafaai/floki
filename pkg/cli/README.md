@@ -155,6 +155,10 @@ Run `./floki daemon --preview examples/room.json --name lab [--state FILE] [--re
 
 Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
 
+## Stop the ferry winch
+
+At the [ferry winch](proof_warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof_warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
+
 ## Migrate a mouth pose
 
 Save the following input as `pose.json` and run `./floki migrate-visemes pose.json`. The command prints a [migration manifest](../rig/README.md#import-a-tagged-viseme-pose) and leaves the input unchanged.
