@@ -37,7 +37,7 @@ An input that changes an unreplayable frame returns `OutOfRange` and sets `requi
 
 The prediction lookback is the rollback window plus input delay plus `MAX_INPUT_DELAY_FRAMES`. Inputs are kept for one rollback window beyond that lookback. Remote inputs can lead by at most the rollback window plus delay. Both sessions retain the last `CHECKSUM_HISTORY` digests. Expired checksums return `OutOfRange` on verification. Lockstep accepts command delays and future turns up to `CHECKSUM_HISTORY` turns ahead.
 
-`LockstepSession` stalls for missing batches and orders commands by player and sequence. RTS commands address half-open ID ranges even in shuffled or sparse storage. The v2 consensus digests include player collision extents in the dedicated world and movement speed, damage and attack range in the RTS world. Peers must use the same digest version.
+`LockstepSession` stalls for missing batches and orders commands by player and sequence. RTS commands address half-open ID ranges even in shuffled or sparse storage. The v2 dedicated digest includes movement configuration, ordered obstacle bounds, the last processed sequence and each player's complete pose, including collision extents. Queued inputs and packet delivery order stay outside the committed world. The v2 RTS digest includes movement speed, damage and attack range. Peers must use the same digest version.
 
 ## Voice and transport simulation
 
