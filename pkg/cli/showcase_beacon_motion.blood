@@ -1,0 +1,139 @@
+namespace floki_cli
+
+// One sample reads two neighbouring knots from an already verified take.
+// Keep both sides of the cut on the same tracking head for the interpolation.
+priv struct SignalKey {
+    tug: BeaconHull
+    casualty: BeaconHull
+    rig: BeaconRig
+    line: Vec<BeaconPoint>
+}
+
+priv struct SignalPose {
+    origin: floki_math.Vec3
+    turn: floki_math.Quat
+    velocity: floki_math.Vec3
+    spin: floki_math.Vec3
+    slam: f64
+}
+
+priv fn signal_at(h: SignalPose, x: f64, y: f64, z: f64) -> floki_math.Vec3 {
+    h.origin.add(h.turn.rotate(floki_math.vec3(x, y, z)))
+}
+
+priv fn signal_mount(h: SignalPose, x: f64, y: f64) -> BeaconPoint {
+    let arm = h.turn.rotate(floki_math.vec3(x, y, 0.0))
+    BeaconPoint { position_m: h.origin.add(arm), velocity_m_s: h.velocity.add(h.spin.cross(arm)) }
+}
+
+priv struct SignalMotion {
+    seed: u64
+    time_ns: i64
+    seconds: f64
+    sea: BeaconSea
+    tug: SignalPose
+    casualty: SignalPose
+    line: [BeaconPoint; 7]
+    lens: floki_gpu.FilmLens
+    wheelhouse_cd: f64
+    beacon_cd: f64
+    throttle: f64
+}
+
+priv fn signal_frame(take: ProofTake, frame: u64) -> BeaconFrame fails { floki_core.FlokiError } {
+    let f = std.json.decode<BeaconFrame>(take.frames[frame].state) catch { _ => fail .Invalid { field: "signal.frame" } }
+    if f.frame != frame || f.tick != frame * 8 || take.frames[frame].tick != f.tick ||
+        f.time_ns != (frame * 1000000000 / 30).to_i64() || f.samples_ns.len() != 4 || f.line.len() != 7 ||
+        f.active != (if f.released_n > 0.0 { "reveal" } else { "chase" }) ||
+        (f.beacon_cd > 0.0) != (f.released_n > 0.0) {
+        fail .Invalid { field: "signal.state" }
+    }
+    f
+}
+
+priv fn signal_next(take: ProofTake, f: BeaconFrame, reveal: bool) -> SignalKey fails { floki_core.FlokiError } {
+    if f.frame + 1 < take.frames.len() {
+        let n = signal_frame(take, f.frame + 1)?
+        if n.seed != f.seed || n.sea != f.sea { fail .Invalid { field: "signal.adjacent" } }
+        let rig = if reveal { n.reveal.rig.clone() } else { n.chase.rig.clone() }
+        return SignalKey { tug: move n.tug, casualty: move n.casualty, rig: move rig, line: move n.line }
+    }
+    let w = std.json.decode<BeaconWorld>(take.result) catch { _ => fail .Invalid { field: "signal.terminal" } }
+    if w.seed != f.seed || w.sea != f.sea || w.tug.step_count != BEACON_TICKS ||
+        w.casualty.step_count != BEACON_TICKS || w.line.len() != 7 {
+        fail .Invalid { field: "signal.terminal" }
+    }
+    let rig = if reveal { w.reveal.clone() } else { w.chase.clone() }
+    SignalKey { tug: beacon_hull(w.tug, w.sea)?, casualty: beacon_hull(w.casualty, w.sea)?,
+        rig: move rig, line: move w.line }
+}
+
+// Cubic Hermite in metres. The derivative is also used for launch speeds
+// and the load on each strand, including the first free flight of the eye.
+@budget(max_heap_allocs: 0)
+priv fn signal_track(a: BeaconPoint, b: BeaconPoint, u: f64) -> BeaconPoint {
+    let v = 1.0 - u
+    let span = b.position_m.sub(a.position_m)
+    let tangent = a.velocity_m_s.scale(v).sub(b.velocity_m_s.scale(u))
+    let point = a.position_m.add(span.scale(u * u * (1.0 + 2.0 * v))).add(tangent.scale(u * v / 30.0))
+    let velocity = span.scale(180.0 * u * v).add(a.velocity_m_s.scale(v * (1.0 - 3.0 * u)))
+        .add(b.velocity_m_s.scale(u * (3.0 * u - 2.0)))
+    BeaconPoint { position_m: point, velocity_m_s: velocity }
+}
+
+// The derivative of a unit quaternion with world angular velocity w
+// is (0,w) q / 2. Follow the short hemisphere and normalize the cubic.
+priv fn signal_rotation_control(h: BeaconHull, scale: f64, seconds: f64) -> floki_math.Quat {
+    let rate = h.angular_rad_s.scale(0.5 * seconds)
+    floki_math.Quat { x: rate.x, y: rate.y, z: rate.z, w: scale }.mul(h.orientation)
+}
+
+priv fn signal_pose(a: BeaconHull, b: BeaconHull, u: f64) -> SignalPose fails { floki_core.FlokiError } {
+    let p = signal_track(BeaconPoint { position_m: a.position_m, velocity_m_s: a.velocity_m_s },
+        BeaconPoint { position_m: b.position_m, velocity_m_s: b.velocity_m_s }, u)
+    let v = 1.0 - u
+    let sign: f64 = if a.orientation.dot(b.orientation) < 0.0 { -1.0 } else { 1.0 }
+    let start = signal_rotation_control(a, v * v * (1.0 + 2.0 * u), u * v * v / 30.0)
+    let finish = signal_rotation_control(b, sign * u * u * (1.0 + 2.0 * v), -sign * v * u * u / 30.0)
+    let turn = floki_math.Quat { x: start.x + finish.x, y: start.y + finish.y,
+        z: start.z + finish.z, w: start.w + finish.w }.normalized()?
+    SignalPose { origin: p.position_m, turn, velocity: p.velocity_m_s, spin: a.angular_rad_s.lerp(b.angular_rad_s, u),
+        slam: a.slam_n * v + b.slam_n * u }
+}
+
+priv fn signal_camera(a: BeaconRig, b: BeaconRig, u: f64, time_ns: i64, reveal: bool, seed: u64)
+    -> floki_gpu.FilmLens fails { floki_core.FlokiError } {
+    let rig = BeaconRig { eye: signal_track(a.eye, b.eye, u), aim: signal_track(a.aim, b.aim, u) }
+    let time = floki_core.TimeNs { value: time_ns }
+    let tick = floki_core.frame_at(time, .Hz240)?.value
+    let lens = beacon_lens(beacon_camera(rig, reveal)?, rig, time, tick, seed)?
+    // DXR multiplies the horizontal ray coordinate by width / height.
+    // Keep the focused vertical gate intact on the 16:9 master.
+    floki_gpu.FilmLens { eye: beacon_axis(rig.eye.position_m), right: beacon_axis(lens.right),
+        up: beacon_axis(lens.up), forward: beacon_axis(lens.forward), focus: lens.focus_m.to_f32(),
+        aperture: lens.aperture_radius_m.to_f32(), half_tan: std.f64.tan(lens.fov_y_rad * 0.5).to_f32() }
+}
+
+priv fn signal_motion(take: ProofTake, frame: u64, sample: u64) -> SignalMotion fails { floki_core.FlokiError } {
+    if take.ticks != BEACON_TICKS || take.frames.len() != BEACON_TICKS / 8 ||
+        frame >= take.frames.len() || sample >= 4 { fail .OutOfRange }
+    let f = signal_frame(take, frame)?
+    let reveal = f.active == "reveal"
+    let n = signal_next(take, f, reveal)?
+    let end = ((frame + 1) * 1000000000 / 30).to_i64()
+    let time_ns = f.samples_ns[sample]
+    let window = floki_cinema.ShutterWindow { open_ns: f.open_ns, close_ns: f.close_ns, samples: 4 }
+    if f.open_ns < f.time_ns || f.close_ns > end || window.sample(sample)?.time.value != time_ns {
+        fail .Invalid { field: "signal.shutter" }
+    }
+    let u = (time_ns - f.time_ns).to_f64() / (end - f.time_ns).to_f64()
+    let tug = signal_pose(f.tug, n.tug, u)?
+    let casualty = signal_pose(f.casualty, n.casualty, u)?
+    let line = [signal_mount(casualty, 3.0, 0.68); 7]
+    for i in 1..7 { line[i] = signal_track(f.line[i], n.line[i], u) }
+    if !reveal { line[6] = signal_mount(tug, -3.0, 0.68) }
+    let rig = if reveal { f.reveal.rig.clone() } else { f.chase.rig.clone() }
+    SignalMotion { seed: f.seed, time_ns, seconds: time_ns.to_f64() * 1.0e-9, sea: f.sea, tug, casualty, line,
+        lens: signal_camera(rig, n.rig, u, time_ns, reveal, f.seed)?, wheelhouse_cd: f.wheelhouse_cd,
+        beacon_cd: f.beacon_cd, throttle: f.throttle }
+}
