@@ -1,0 +1,208 @@
+namespace floki_cli
+
+@derive(Eq)
+priv struct TrialRequest {
+    code: str
+    strong: bool
+    device: DeviceSelection
+}
+
+// A run always names the backend and adapter. Reject trailing tokens and
+// malformed consent before constructing a plan or touching a driver.
+priv fn trial_request(args: [str]) -> Option<TrialRequest> {
+    if (args.len != 6 && args.len != 7) || args[0] != "torture" || args[1] != "run" ||
+        args[2].is_empty() || args[2].starts_with("-") || args[4] != "--enable-hardware" {
+        return .None
+    }
+    let strong = args.len == 7
+    if strong && (args[2] != "C43" || args[6] != "--strong") { return .None }
+    let device: DeviceSelection = match args[3] {
+        "d3d12" => .Dxgi(adapter_ordinal(args[5])?),
+        "metal" if args[5] == "default" => .Metal,
+        _ => return .None,
+    }
+    .Some(TrialRequest { code: args[2].clone(), strong, device })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TrialCounter {
+    tick: u64
+    program: u64
+    start: u64
+    end: u64
+    frequency: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TrialObservation {
+    code: str
+    strong: bool
+    ticks: u64
+    hz: u64
+    event: str
+    event_tick: Option<u64>
+    plan_digest: str
+    readback_sha256: str
+    readback_bytes: u64
+    programs: Vec<floki_gpu.DxComputeIdentity>
+    counters: Vec<TrialCounter>
+    submitted: u64
+    completed: u64
+    calibration_sha256: Option<str>
+}
+
+priv fn trial_observation(spec: floki_verify.TortureCase, strong: bool, plan: floki_gpu.SolverPlan,
+    result: floki_gpu.SolverCompletion, timing: TrialTiming)
+    -> TrialObservation fails { floki_core.FlokiError, floki_gpu.SolverError } {
+    let code = spec.id.code()
+    let bytes = result.readback.view_of()
+    let first: Option<u64> = .None
+    if code == "C01" {
+        let trial = cloth_start(spec)?
+        cloth_history(trial, plan, result)?
+        for _ in 0..spec.ticks { let _ = cloth_decode(mut trial, bytes)? }
+        first = .Some(trial.first_contact)
+    } else {
+        plan.verify(result)?
+        if code == "C43" {
+            let (tick, _) = resident_seam(spec, bytes, strong)?
+            first = tick
+        } else if spec.solver == .Mpm || spec.solver == .Pyro {
+            let rows = plan.transport(bytes)?
+            first = .Some(transport_event(spec, rows.view_of())?)
+        } else {
+            first = .Some(resident_feedback(spec, bytes)?)
+        }
+    }
+    if strong {
+        if code != "C43" || first.is_some() { fail .Invalid { field: "trial.twin" } }
+    } else {
+        let .Some(tick) = first else { fail .Invalid { field: "trial.missing_event" } }
+        if tick < spec.event.first_tick || tick > spec.event.last_tick {
+            fail .Invalid { field: "trial.event" }
+        }
+    }
+    let counters = Vec.with_capacity<TrialCounter>(result.dispatches.len())
+    for pass in result.dispatches {
+        let .Some(c) = pass.clock else { fail .Invalid { field: "trial.counter" } }
+        counters.push(TrialCounter {
+            tick: pass.tick, program: pass.program, start: c.start, end: c.end, frequency: c.frequency,
+        })
+    }
+    TrialObservation {
+        code, strong, ticks: spec.ticks, hz: spec.hz, event: spec.event.kind.clone(), event_tick: first,
+        plan_digest: result.plan_digest.clone(), readback_sha256: floki_verify.origin_digest(bytes),
+        readback_bytes: bytes.len, programs: result.programs.clone(), counters,
+        submitted: result.submitted, completed: result.completed, calibration_sha256: timing.calibration_sha256.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct WindowsTrial {
+    backend: str
+    adapter: floki_gpu.DxComputeAdapter
+    committed_bytes: u64
+    timeline: floki_gpu.DxSolverTimeline
+    observation: TrialObservation
+}
+
+@derive(std.Json)
+priv struct MetalTrial {
+    backend: str
+    registry_id: u64
+    adapter_name: str
+    baseline_bytes: u64
+    peak_bytes: u64
+    timeline: floki_gpu.apple_probe.SolverTimeline
+    observation: TrialObservation
+}
+
+// The FEM reader retains one copy of each node per tick. The spectral
+// solver also initializes and updates the complete surface history on the
+// device. Count its upload, storage and readback in addition to the 512 MiB
+// workspace. The planner still charges the exact aligned allocation sizes.
+priv fn trial_budget(spec: floki_verify.TortureCase) -> floki_gpu.Budget fails { floki_core.FlokiError } {
+    let limit = 536870912u64
+    if spec.solver == .Fem {
+        if spec.ticks != 1200 || spec.points == 0 || spec.points > 41000 {
+            fail .Invalid { field: "trial.history" }
+        }
+        limit += spec.ticks * resident_stride(spec)?
+    } else if spec.solver == .Marine {
+        if spec.ticks != 1200 || spec.points == 0 || spec.points > 256 * 256 {
+            fail .Invalid { field: "trial.history" }
+        }
+        limit += 3 * spec.ticks * resident_stride(spec)?
+    }
+    floki_gpu.Budget { limit_bytes: limit, current_bytes: 0, reserve_bytes: 0 }
+}
+
+priv fn trial_run(request: TrialRequest) -> str
+    needs { std.Unsafe, floki_gpu.GpuHost, floki_gpu.DxSolverCalls, floki_gpu.apple_probe.SolverCounters }
+    fails { floki_core.FlokiError, floki_gpu.SolverError } {
+    let spec = floki_verify.torture_case(request.code)?
+    let budget = trial_budget(spec)?
+    if request.device is .Dxgi(index) && std.os.target() is .Windows {
+        let options = floki_gpu.DxQueryRequest { allow_hardware: true, adapter_index: index, budget }
+        let plan = resident_plan(spec, .Dxil, options.budget, request.strong)?
+        let report = floki_gpu.solver_windows_batched(options, plan) catch {
+            e => fail .Unsupported { feature: "D3D12 $e" },
+        }
+        if report.adapter.index != index { fail .Invalid { field: "trial.adapter" } }
+        let timing = dx_trial_timing(report.timeline, report.completion)?
+        let observation = trial_observation(spec, request.strong, plan, report.completion, timing)?
+        return std.json.encode(WindowsTrial {
+            backend: "d3d12", adapter: report.adapter, committed_bytes: report.committed_bytes,
+            timeline: move report.timeline, observation,
+        })
+    }
+    if request.device == .Metal && std.os.target() is .MacOs {
+        let options = floki_gpu.apple_probe.QueryOptions { allow_hardware: true }
+        let plan = resident_plan(spec, .MetalSource, budget, request.strong)?
+        let report = floki_gpu.apple_probe.run_solver(options, plan) catch {
+            floki_gpu.SolverError.Source => fail .Source,
+            floki_gpu.SolverError.Size => fail .Size,
+            floki_gpu.SolverError.Input => fail .Input,
+            floki_gpu.SolverError.Binding => fail .Binding,
+            floki_gpu.SolverError.Alias => fail .Alias,
+            floki_gpu.SolverError.Uninitialized => fail .Uninitialized,
+            floki_gpu.SolverError.Schedule => fail .Schedule,
+            floki_gpu.SolverError.Identity => fail .Identity,
+            floki_gpu.SolverError.Incomplete => fail .Incomplete,
+            floki_gpu.SolverError.Readback => fail .Readback,
+            floki_gpu.SolverError.Budget { requested } => fail .Budget { requested },
+            floki_gpu.SolverError.Device(fault) => fail .Device(fault),
+            floki_gpu.SolverError.Timing { pass } => fail .Timing { pass },
+            floki_gpu.SolverError.Value { word } => fail .Value { word },
+            e => fail .Unsupported { feature: "Metal $e" },
+        }
+        let timing = metal_trial_timing(report.timeline, report.completion)?
+        let observation = trial_observation(spec, request.strong, plan, report.completion, timing)?
+        return std.json.encode(MetalTrial {
+            backend: "metal", registry_id: report.registry_id, adapter_name: move report.adapter_name,
+            baseline_bytes: report.baseline_bytes, peak_bytes: report.peak_bytes,
+            timeline: move report.timeline, observation,
+        })
+    }
+    fail .Unsupported { feature: "trial backend on this platform" }
+}
+
+priv fn trial_command(args: [str]) -> u8
+    needs { std.sys.Stdio, std.Unsafe, floki_gpu.GpuHost, floki_gpu.DxSolverCalls, floki_gpu.apple_probe.SolverCounters } {
+    let .Some(request) = trial_request(args) else { return usage(args) }
+    let message = try {
+        let report = trial_run(request)?
+        output(report)?
+        return 0
+    } catch {
+        floki_core.FlokiError.Invalid { field } => "invalid: $field",
+        floki_core.FlokiError.Unsupported { feature } => feature.clone(),
+        floki_core.FlokiError.OutOfRange => "out of range",
+        std.sys.IoError { .. } => "cannot write observation",
+        e => "solver $e",
+    }
+    std.sys.Stdio.eprintln("physics trial failed: $message")
+    1
+}

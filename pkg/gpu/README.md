@@ -377,9 +377,24 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 [`solver_seam`](solver_seam.blood) accepts the two C43 planar seam drives (0.8 and 3.6 N/m) with the unloaded 20 by 28 mesh. A 128-lane group advances each of 2,400 ordered substeps. Only the 64-byte job view changes. The two job digests fix the grid spacing at 1/28 m and the step at 1/480 s. Stage all 45,158,400 node bytes followed by 12,288,000 trace bytes after the final barrier.
 
-[`solver_islands`](solver_islands.blood) binds 1,200 consecutive 32-byte drives to `t0`, a 3,200-byte immutable world to `t1` and 6,259,200 bytes of history to `u0`. The Metal slots are 0 to 2. A 64-lane group advances one tick. Read 1,304 words per frame after the final barrier. Compare the observed timing, geometry and contact colors with an independent reference.
+[`solver_islands`](solver_islands.blood) binds 1,200 consecutive 32-byte drives to `t0`, a 3,200-byte immutable world to `t1`, 6,259,200 bytes of history to `u0` and 528 bytes of pose residuals to `u1`. Metal uses slots 0 through 3 in that order. A 64-lane group advances one tick. Order both writes before the next tick, including across command lists. The residuals stay on the device. Read 1,304 history words per frame after the final barrier and compare the observed timing, geometry and contact colors with an independent reference.
 
 [`solver_ocean`](solver_ocean.blood) takes immutable drive, spectrum and hull buffers. Each of 1,200 ticks uses the same 32-byte drive view for N row groups, N column groups and one vessel group, with 64 lanes and a storage barrier per pass. Metal slots 3 to 8 correspond to `t0` through `t2` and `u0` through `u2`. Stage the history after pass 3,600. Each frame has 128 binary32 words plus N² heights. At N = 256 the readback contains 315,187,200 bytes.
+
+### Record material and vehicle motion
+
+The [host packers](../cli/torture_dynamics.blood) construct plans for `.Dxil` and `.MetalSource` from the same initial conditions. Supply the complete source from the domain package. The planner checks its identity before it accepts the input. Run `plan.validate(budget)` again against the live device budget.
+
+| Plan | Resident state and order | Observation |
+| --- | --- | --- |
+| [`solver_tet`](solver_tet.blood) | A 256-byte control row advances the force, predict and resolve stages. The node-to-corner list visits every element corner once. | Each resolved node occupies 32 bytes. A continuation uses the absolute tick of the first row. |
+| [`solver_pile`](solver_pile.blood) | One thread per independent support graph predicts the bodies from bottom to top and transfers loads in reverse order. | Each body occupies 32 bytes. Observe the link flags and shear demand together. |
+| [`solver_vehicle`](solver_vehicle.blood) | Each 32-byte drive controls a four-wheel chassis. The shader reads the world on the first tick and its preceding result thereafter. | One 576,000-byte history contains all 1,200 chassis and tire records. |
+| [`solver_dam` and `solver_plume`](solver_continuum.blood) | The dam clears the lattice, scatters, projects grid velocities and gathers. The plume alternates two gas fields. | The final 24,576 liquid points or 65,536 gas cells precede 1,200 rows of [transport observations](solver_transport.blood). |
+
+Use `plan.transport(result.readback.view_of())` after `plan.verify(result)` to obtain one [transport sample](../continuum/README.md#compute-contract) per tick. The dam reports particle and grid inventories plus the leading edge. The plume reports the fuel and soot balance, peak temperature above ambient and the highest hot, smoky layer. A missing lane, a stale tick or a change in the total without a matching source or sink rejects the history.
+
+For tetrahedra and piles, pass `true` as the fourth argument to retain the state after each tick. An endpoint costs one frame. A history costs one frame per tick, including the last. Both recorders copy each requested frame after its write barrier and keep the original device allocation for the next tick. Insufficient staging space rejects the plan before execution.
 
 ### Submit a particle batch
 
