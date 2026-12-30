@@ -453,6 +453,37 @@ floki abba trace PLAN.json LEGS --plan-sha256 SHA256
 floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
 ```
 
+## Photograph a replay
+
+The [showcase command](showcase_command.blood) takes one of three edits. The input and the SHA-256 printed for it belong together.
+
+| Edit | Input | Plan |
+| --- | --- | --- |
+| `cinema` | A `cinema` proof directory | Use the `plan.json` digest from `floki proof run cinema`. |
+| `physics` | A new file containing six measured histories | `floki showcase physics plan loads.json` |
+| `play` | The parent of seven proof directories named by genre | `floki showcase play plan routes` |
+
+For `play`, record all seven genres with the same seed. The [edit reader](showcase_story.blood) replays both routes for each genre. It photographs 150 frames per chapter, including the two co-op views at the same instant and frames 195 through 344 of the rescue. Develop each player's half separately before joining the two 1,920 × 2,160 pictures row by row.
+
+The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and checks every state against the [measured contacts](showcase_contacts.blood). The [scene adapters](showcase_adapters.blood) read the fender, swell, tire, cargo and spray from these trials. The four shutter samples fall on the odd ticks of each eight-tick frame.
+
+Here is a single frame of the rescue. Replace `PLAN`, `RECEIPT`, `SOUND` and `MANIFEST` with the respective SHA-256 values. Use an existing frame directory, the five reviewed shader binaries and their sources and reflections in `optics`, and both directories of [credited recordings](../../docs/showcase/CREDITS.md). The last operand on each hardware command selects the DXGI adapter.
+
+```sh
+floki showcase cinema sound take --plan-sha256 PLAN tide field sound
+floki showcase cinema capture take --plan-sha256 PLAN optics frames 270 1 32 --enable-hardware 0
+floki showcase cinema check take --plan-sha256 PLAN optics frames 270 --receipt-sha256 RECEIPT
+```
+
+After the frame directory, [capture](showcase_capture.blood) expects the first frame, count and samples per pixel (16 or 32). Use disjoint ranges to resume. Each shutter phase submits four bands of 540 rows. Frame numbers, sample indices and lens coordinates stay global. Store the printed frame records outside `frames`. Every numbered directory must contain exactly `receipt.json` and `frame.rgba`. The [shutter check](showcase_review.blood) rebuilds the scene for each time, verifies the [scene digest](showcase_scene.blood), shader identities and transfer counts, and reads every opaque pixel.
+
+With the complete sequence, [conform](showcase_master.blood) checks the picture, edit and exact stereo mix and prints the digest of a new manifest. [Export](showcase_export.blood) checks the inputs again before encoding on the same adapter. Preserve `master/h264.mov` with its stereo PCM and receipt.
+
+```sh
+floki showcase cinema conform take --plan-sha256 PLAN optics frames sound --sound-sha256 SOUND manifest.json
+floki showcase cinema export manifest.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0
+```
+
 ## Mix the recorded harbor cues
 
 The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.

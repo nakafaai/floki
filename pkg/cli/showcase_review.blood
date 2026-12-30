@@ -1,0 +1,97 @@
+namespace floki_cli
+
+// Rebuild the scene at the recorded shutter instant. The receipt is a
+// measurement to check against that scene, never the source of the pose.
+priv fn showcase_exposure(e: FilmExposure, scene: floki_gpu.FilmScene, strip: floki_gpu.FilmStrip,
+    at_ns: i64, pin: str) fails { floki_core.FlokiError } {
+    let seconds = at_ns.to_f64() * 1.0e-9
+    let bits = std.f64.to_bits(seconds)
+    if e.screen_s != seconds || e.simulation_s != seconds || e.sampling.screen_bits != bits ||
+        e.sampling.simulation_bits != bits || e.sampling.sample_start != strip.sample_start ||
+        e.sampling.samples != strip.samples || e.sampling.lens_sha256 != film_lens_digest(scene.lens) ||
+        e.triangles != scene.triangles.len() || e.voxels != scene.medium.voxels.len() ||
+        e.flame_w != 0.0 || e.peak_kelvin != 0.0 || (e.submissions != 1 && e.submissions != SHOWCASE_BANDS) {
+        fail .Invalid { field: "showcase.exposure" }
+    }
+    let budget = floki_gpu.Budget { limit_bytes: SHOWCASE_GPU_BYTES, current_bytes: 0, reserve_bytes: 0 }
+    // Equal-height bands share a layout. Count repeated uploads and
+    // readbacks, while the peak records only one live allocation.
+    let band = strip
+    if e.submissions == SHOWCASE_BANDS { band.rows = SHOWCASE_ROWS }
+    if band.rows.to_u64() * e.submissions != strip.rows.to_u64() { fail .Invalid { field: "showcase.rows" } }
+    let io = scene.transfer(band, budget) catch { _ => fail .Invalid { field: "showcase.transfer" } }
+    if e.dispatches != io.dispatches * e.submissions || e.device_input_bytes != io.device_input_bytes * e.submissions ||
+        e.uploaded_bytes != io.uploaded_bytes * e.submissions || e.readback_bytes != io.readback_bytes * e.submissions ||
+        e.peak_buffer_bytes < io.io_bytes || !budget.admits(e.peak_buffer_bytes) ||
+        pin != showcase_scene_pin(scene) {
+        fail .Invalid { field: "showcase.scene" }
+    }
+}
+
+priv fn showcase_frame_check(mut story: ShowcaseStory, plan: str, optics: StudyOptics, frame: u64,
+    negative: ShowcaseNegative) fails { floki_core.FlokiError } {
+    let r: view FilmReceipt = negative.camera
+    let pair = story_pair(story.film, frame)
+    let count = if pair { 8u64 } else { 4u64 }
+    let version = if pair { 3u64 } else { 2u64 }
+    if negative.version != version || negative.plan_sha256 != plan || r.frame != frame ||
+        frame >= story_count(story.film) || negative.tick != frame * 8 || negative.first_stereo_pair != frame * 1600 ||
+        negative.exposure_ev != -0.5 || negative.frame_sha256 != story_state(story, frame)? ||
+        negative.scene_sha256.len() != count || negative.times_ns.len() != count || r.exposures.len() != count ||
+        !floki_verify.valid_reference(r.rgba_sha256, 64) { fail .Invalid { field: "showcase.negative.$frame" } }
+    if r.sample.index != frame || r.sample.seed != FILM_SEED.to_u64() || r.sample.input_ns != 0 ||
+        r.sample.present_ns != 0 || r.sample.start_ns >= r.sample.ready_ns || r.sample.ready_ns > r.write.start_ns ||
+        r.write.stage != .Write || r.write.start_ns >= r.write.end_ns { fail .Invalid { field: "showcase.time.$frame" } }
+    let request = FilmRequest {
+        frame, raster: r.raster, samples: r.samples_per_pixel, strata: .Some(SHOWCASE_PHASES), adapter: r.adapter.index,
+    }
+    let strip = showcase_strip(request, pair)?
+    request.raster.width = strip.width
+    if r.backend != "dxr" || r.adapter.tier < 11 || r.adapter.shader_model < 0x66 ||
+        r.adapter.vendor_id != 0x10de || r.adapter.device_id == 0 ||
+        (r.adapter.luid_low == 0 && r.adapter.luid_high == 0) ||
+        std.json.encode(r.shader) != std.json.encode(optics.camera) || !same_camera(negative.development.adapter, r.adapter) ||
+        !print_matches(negative.development, development_settings(request), optics.display.view_of()) {
+        fail .Invalid { field: "showcase.optics.$frame" }
+    }
+    for i in 0..count {
+        let phase = i % 4
+        let (scene, ns) = story_scene(mut story, frame, phase, i / 4)?
+        if i > 0 && r.exposures[i].submissions != r.exposures[0].submissions { fail .Invalid { field: "showcase.bands" } }
+        if negative.times_ns[i] != ns { fail .Invalid { field: "showcase.shutter.$frame" } }
+        if i >= 4 && (negative.times_ns[phase] != ns || negative.scene_sha256[i] == negative.scene_sha256[phase]) {
+            fail .Invalid { field: "showcase.relay" }
+        }
+        strip.sample_start = phase.to_u32() * strip.samples
+        showcase_exposure(r.exposures[i], scene, strip, ns, negative.scene_sha256[i])?
+    }
+}
+
+priv fn showcase_review(mut story: ShowcaseStory, plan: str, optics: StudyOptics, root: str,
+    frame: u64, expected: Option<str>) -> (ShowcaseDeliveryFrame, u32)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let folder = std.path.join(root, "$frame")
+    let before = std.sys.Fs.lstat(folder)?
+    candidate_directory(folder, ["frame.rgba", "receipt.json"], [])?
+    let raw = candidate_text(std.path.join(folder, "receipt.json"), 1048576)?
+    let source = floki_verify.origin_digest(raw)
+    if expected.is_some() && expected != .Some(source.clone()) { fail .Invalid { field: "showcase.receipt.$frame" } }
+    let n = std.json.decode<ShowcaseNegative>(raw) catch { _ => fail .Invalid { field: "showcase.record.$frame" } }
+    if std.json.encode(n) != raw { fail .Invalid { field: "showcase.canonical.$frame" } }
+    showcase_frame_check(mut story, plan, optics, frame, n)?
+    let camera: view FilmReceipt = n.camera
+    let size = 3840u64 * 2160 * 4
+    let bytes = proof_file(folder, "frame.rgba", size, camera.rgba_sha256)?
+    if bytes.len() != size { fail .Invalid { field: "showcase.length.$frame" } }
+    let pixels = bytes.view_of()
+    for i in 0..(size / 4) {
+        if pixels[i * 4 + 3] != 255 { fail .Invalid { field: "showcase.alpha.$frame" } }
+    }
+    let _ = proof_file(folder, "receipt.json", 1048576, source)?
+    if std.sys.Fs.lstat(folder)? != before { fail .Invalid { field: "showcase.changed.$frame" } }
+    (ShowcaseDeliveryFrame {
+        frame, first_tick: n.tick, first_stereo_pair: n.first_stereo_pair, raster: camera.raster,
+        adapter: camera.adapter, fence_value: n.development.fence_value,
+        source_sha256: move source, rgba_sha256: camera.rgba_sha256.clone(),
+    }, camera.samples_per_pixel)
+}

@@ -1,4 +1,6 @@
-# The last signal | Recording credits
+# Showcase recording credits
+
+## The Last Signal
 
 The 18-second rescue uses twelve recordings. Close water gives way to machinery. A warehouse gate supplies the weight of the hook and a small metal latch supplies the relay click. Four other recordings form the original found-object percussion score. Each strike plays at its recorded pitch and speed. The score is an arrangement of individual acoustic impacts. There are no synthesized sounds or excerpts from existing music.
 
@@ -23,7 +25,19 @@ On 30 December 2026 each linked Freesound page identified its recording as [CC0 
 
 The [Tide Tower source table](../tide-recordings.md#sources) and [cut table](../tide-recordings.md#prepare-the-pack) give the MP3 and prepared SHA-256 values for nine takes. Use the [field sources](../field-recordings.md#recordings-and-rights) and [field cuts](../field-recordings.md#prepare-the-takes) for `breakers.f32`, `surge.f32` and `metal.f32`. The source pins identify the exact preview bytes. Original uploads may use a different format. Keep the two sets of headerless 48 kHz float32 L/R cuts in separate directories outside the checkout. Verify each preview and the entire prepared cut before using a shorter region. Stop on any mismatch.
 
-## Edit
+## Load and Release and Seven Ways Through the Harbor
+
+The six physical shots use the [measured contact times](../../pkg/cli/showcase_contacts.blood) for the sheet, press, vessel, wheel, cargo and spray. The [sound edit](../../pkg/cli/showcase_sound_physics.blood) sets each impact against its own four-second interval. The [seven-genre edit](../../pkg/cli/showcase_sound_play.blood) takes its cues from the same primary routes as the picture. The hook and relay meet at stereo pair 1,560,000 in this cut. Both scores use original arrangements of recorded hits.
+
+Three more CC0 recordings supply the split, falling cargo and spray. The [field recording table](../field-recordings.md#recordings-and-rights) and [Tide Tower source table](../tide-recordings.md#sources) give the preview pins and preparation steps.
+
+| Prepared take | Recordist and recording | Stereo pairs | SHA-256 of the prepared take |
+| --- | --- | ---: | --- |
+| `split.f32` | mltrig, [Fire with wet wood.wav](https://freesound.org/people/mltrig/sounds/220786/) | 240,000 | `3bf4732aa5835a3a027e4d2db14d5d30f5bcba6f35c639379e445bcc40da3b09` |
+| `debris.f32` | loganzsound, [Concrete Breaks Several Denoised](https://freesound.org/people/loganzsound/sounds/843339/) | 408,000 | `3d327001a9d398e4faa51cdf0dc802fc51cd62f3cd52072e4db06b9052578310` |
+| `splash.f32` | Fission9, [Rock Splash](https://freesound.org/people/Fission9/sounds/583348/) | 144,000 | `a28174a2214a865f9b7d63831edbaf2b8941d2f4c99a87edf89a7c6d1d8e7e50` |
+
+## The Last Signal edit
 
 Count stereo pairs from zero. At 30 fps each picture frame occupies 1,600 pairs. The engine starts at frame 0, gains power at frame 180 (288,000) and falls back at frame 300 (480,000). The loaded hook trips and powers the relay at frame 270, tick 2,160, pair 432,000. The edit aligns the gate peak at source pair 122,302 and the latch peak at 155,030 to that same pair. It omits the over-range section near the start of the gate recording.
 
