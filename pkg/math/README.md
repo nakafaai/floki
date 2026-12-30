@@ -58,6 +58,10 @@ For a seated patch, call [pad.load](contact/loads.blood) with the masses and the
 
 ## Splines, Morton 3D coding, and low-discrepancy sampling
 
+For a turned profile, [UniformCubic](profile.blood) takes the previous, start, end and next radius shares. Repeat the boundary value for a missing neighbour. Compute `u` from the two station heights. Use `span.at(u)` for the drawing and `span.range(radius_m, 0.0)?` for the continuous radial limits in metres. Convert `max_u` back to a station with the same interval. The [profile tests](profile_tests.blood) show a vessel whose widest point falls between knots.
+
+For an inclined axis and a unit measuring direction, pass the projected radial scale and the signed axial advance across the span. The range measures `scale * profile(u) + axial_delta * u` relative to the span origin. Evaluate both signs of the radial scale to cover the opposite sides of the surface. The extrema describe the continuous cubic in double precision. Include the drawing's rounding tolerance in a contact check.
+
 [Curves and sampling](curves_sampling.blood) provide `CubicBezier3` (evaluation, tangent, de Casteljau subdivision, arc length), centripetal `CatmullRom3` evaluated around local knot origins with exact clamped interior endpoints, clamped uniform de Boor `BSpline3`, `BicubicBezierPatch` (`eval`, `partial_u`, `partial_v`, `normal`), 21-bit-per-axis 63-bit 3D Z-order coding (`MORTON3_MAX_COORD`, `MORTON3_MAX_CODE`, checked `morton3_encode_checked` / `morton3_decode_checked` / `morton3_from_unit_checked`, and truncating `morton3_encode` / `morton3_decode` / `morton3_from_unit`), strictly-below-one `halton` / `halton2d` / `halton3d`, and Joe-Kuo Gray-code Sobol (`SOBOL_MAX_DIMS`, checked `sobol_checked` / `sobol_scrambled_checked`, and wrapping `sobol` / `sobol_scrambled`).
 
 ## Lie algebra, 3D PGA, and sparse CSR PCG
