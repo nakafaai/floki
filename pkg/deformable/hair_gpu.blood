@@ -1,0 +1,1315 @@
+/// GPU-ready length-sorted warp-lane SoA Cosserat elastic rod hair and fur
+/// worker (Kugelstadt and Schomer 2016).
+///
+/// Layout:
+/// - Strands are sorted by segment count and grouped into blocks of `lanes`
+///   strands. Each block reserves a row range starting at `off[block]`.
+/// - Every packed component lives at
+///   `((off[block] + row) * C + c) * lanes + lane`
+///   so the `lanes` strands of one block are contiguous for each row and
+///   component (warp-lane coalesced SoA).
+/// - Unit-quaternion Darboux bend/twist, wetness mass multiplier, skin contact
+///   plane guards, and Coulomb inter-fiber shear friction are evaluated on the
+///   packed layout.
+/// - The deterministic binary64 CPU oracle mirrors `cosserat_hair.blood` so
+///   that single-strand, friction-free, plane-free steps match the reference
+///   solver.
+namespace floki_deformable
+
+/// Component counts for the packed warp-lane SoA buffers.
+pub const HAIR_WARP_POSITION_COMPONENTS: u64 = 3
+pub const HAIR_WARP_VELOCITY_COMPONENTS: u64 = 3
+pub const HAIR_WARP_ORIENTATION_COMPONENTS: u64 = 4
+pub const HAIR_WARP_ANGULAR_COMPONENTS: u64 = 3
+pub const HAIR_WARP_REST_LENGTH_COMPONENTS: u64 = 1
+pub const HAIR_WARP_DARBOUX_COMPONENTS: u64 = 3
+pub const HAIR_WARP_MASS_COMPONENTS: u64 = 1
+
+/// Lane-coalesced strand block index:
+/// `((off_block + row) * components + component) * lanes + lane`.
+pub fn warp_lane_index(
+    off_block: u64,
+    row: u64,
+    component: u64,
+    components: u64,
+    lanes: u64,
+    lane: u64,
+) -> u64 {
+    ((off_block + row) * components + component) * lanes + lane
+}
+
+/// Skin contact plane guard. Active particles must remain on the positive side
+/// `dot(normal, p) - offset >= clearance_m`.
+@derive(Copy, Eq)
+pub struct HairSkinPlane {
+    pub normal: floki_math.Vec3
+    pub offset: f64
+    pub clearance_m: f64 = 0.0
+}
+
+/// Coulomb inter-fiber shear friction parameters.
+@derive(Copy, Eq)
+pub struct HairCoulombFriction {
+    pub coefficient: f64 = 0.0
+    pub contact_margin_m: f64 = 0.0
+    pub normal_stiffness_n_m: f64 = 50.0
+}
+
+/// Per-strand metadata in sorted block-lane order.
+pub struct WarpLaneStrand {
+    pub original_id: u32
+    pub body_id: u32
+    pub strand_id: u32
+    pub segments: u32
+    pub block: u32
+    pub lane: u32
+    pub local_root_pos: floki_math.Vec3
+    pub local_root_rot: floki_math.Quat
+    pub root: RootTransform
+    pub material: CosseratHairMaterial
+    pub wetness: f64
+    pub tick: u64
+    pub barrier: floki_sim_core.BarrierParams
+    pub budget: floki_sim_core.SolverBudget
+}
+
+/// Packed warp-lane SoA hair state with deterministic CPU oracle.
+pub struct WarpLaneHair {
+    pub lanes: u32
+    pub block_offsets: Vec<u64>
+    pub block_rows: Vec<u64>
+    pub block_strand_starts: Vec<u64>
+    pub block_strand_counts: Vec<u64>
+    pub strands: Vec<WarpLaneStrand>
+    pub positions: Vec<f64>
+    pub velocities: Vec<f64>
+    pub dry_masses: Vec<f64>
+    pub orientations: Vec<f64>
+    pub angular_vels: Vec<f64>
+    pub rest_lengths: Vec<f64>
+    pub rest_darboux: Vec<f64>
+}
+
+/// Per-tick warp-lane hair summary mirroring `HairStepSummary`.
+@derive(Copy, Eq)
+pub struct HairGpuStepSummary {
+    pub tick: u64
+    pub max_quat_norm_err: f64
+    pub min_skin_gap: f64
+    pub total_twist_rad: f64
+    pub effective_mass_kg: f64
+    pub kinetic_energy: f64
+}
+
+priv fn hair_zero() -> floki_math.Vec3 {
+    floki_math.vec3(0.0, 0.0, 0.0)
+}
+
+priv fn hair_get_vec3(data: [f64], off: u64, row: u64, components: u64, lanes: u64, lane: u64) -> floki_math.Vec3 {
+    let i0 = warp_lane_index(off, row, 0, components, lanes, lane)
+    let i1 = warp_lane_index(off, row, 1, components, lanes, lane)
+    let i2 = warp_lane_index(off, row, 2, components, lanes, lane)
+    floki_math.vec3(data[i0], data[i1], data[i2])
+}
+
+priv fn hair_set_vec3(
+    mut data: Vec<f64>,
+    off: u64,
+    row: u64,
+    components: u64,
+    lanes: u64,
+    lane: u64,
+    v: floki_math.Vec3,
+) {
+    data[warp_lane_index(off, row, 0, components, lanes, lane)] = v.x
+    data[warp_lane_index(off, row, 1, components, lanes, lane)] = v.y
+    data[warp_lane_index(off, row, 2, components, lanes, lane)] = v.z
+}
+
+priv fn hair_get_quat(data: [f64], off: u64, row: u64, lanes: u64, lane: u64) -> floki_math.Quat {
+    let i0 = warp_lane_index(off, row, 0, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    let i1 = warp_lane_index(off, row, 1, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    let i2 = warp_lane_index(off, row, 2, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    let i3 = warp_lane_index(off, row, 3, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)
+    floki_math.Quat { x: data[i0], y: data[i1], z: data[i2], w: data[i3] }
+}
+
+priv fn hair_set_quat(
+    mut data: Vec<f64>,
+    off: u64,
+    row: u64,
+    lanes: u64,
+    lane: u64,
+    q: floki_math.Quat,
+) {
+    data[warp_lane_index(off, row, 0, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.x
+    data[warp_lane_index(off, row, 1, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.y
+    data[warp_lane_index(off, row, 2, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.z
+    data[warp_lane_index(off, row, 3, HAIR_WARP_ORIENTATION_COMPONENTS, lanes, lane)] = q.w
+}
+
+priv fn hair_get_scalar(data: [f64], off: u64, row: u64, lanes: u64, lane: u64) -> f64 {
+    data[warp_lane_index(off, row, 0, HAIR_WARP_MASS_COMPONENTS, lanes, lane)]
+}
+
+priv fn hair_set_scalar(mut data: Vec<f64>, off: u64, row: u64, lanes: u64, lane: u64, value: f64) {
+    data[warp_lane_index(off, row, 0, HAIR_WARP_MASS_COMPONENTS, lanes, lane)] = value
+}
+
+priv fn hair_lanes_ok(lanes: u32) -> bool {
+    lanes >= 1 && lanes <= 64
+}
+
+/// Pack Cosserat strands into length-sorted warp-lane blocks.
+pub fn pack_warp_lane_hair(strands: [CosseratHair], lanes: u32) -> WarpLaneHair fails { Error } {
+    if !hair_lanes_ok(lanes) { fail .InvalidParam { field: "hair.lanes" } }
+    let n = strands.len()
+    if n == 0 { fail .InvalidTopology { field: "hair.strands" } }
+    for hair in strands {
+        let segments = hair.orientations.len()
+        let n_pts = segments + 1
+        if segments == 0 || hair.positions.len() != n_pts || hair.velocities.len() != n_pts ||
+            hair.dry_masses.len() != n_pts || hair.angular_vels.len() != segments ||
+            hair.rest_lengths.len() != segments ||
+            (segments > 1 && hair.rest_darboux.len() != segments - 1) ||
+            (segments == 1 && !hair.rest_darboux.is_empty()) {
+            fail .InvalidTopology { field: "hair.strand_lengths" }
+        }
+        if !std.f64.is_finite(hair.wetness) || hair.wetness < 0.0 || hair.wetness > 1.0 ||
+            !std.f64.is_finite(hair.material.diameter_m) || hair.material.diameter_m <= 0.0 ||
+            !std.f64.is_finite(hair.material.linear_density_kg_m) || hair.material.linear_density_kg_m <= 0.0 {
+            fail .InvalidParam { field: "hair.material" }
+        }
+        if !hair.root.position.is_finite() || !hair.local_root_pos.is_finite() {
+            fail .NonFinite { field: "hair.root" }
+        }
+        for p in hair.positions {
+            if !p.is_finite() { fail .NonFinite { field: "hair.positions" } }
+        }
+        for v in hair.velocities {
+            if !v.is_finite() { fail .NonFinite { field: "hair.velocities" } }
+        }
+        for l in hair.rest_lengths {
+            if !std.f64.is_finite(l) || l <= 0.0 { fail .InvalidParam { field: "hair.rest_length" } }
+        }
+    }
+    let order = Vec.with_capacity<u32>(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    order.sort_by { ia, ib =>
+        let sa = strands[ia.to_u64()].orientations.len()
+        let sb = strands[ib.to_u64()].orientations.len()
+        if sa > sb { .Less } else if sa < sb { .Greater } else { ia.cmp(ib) }
+    }
+    let lanes_u64 = lanes.to_u64()
+    let block_count = (n + lanes_u64 - 1) / lanes_u64
+    let block_offsets = Vec.with_capacity<u64>(block_count)
+    let block_rows = Vec.with_capacity<u64>(block_count)
+    let block_starts = Vec.with_capacity<u64>(block_count)
+    let block_counts = Vec.with_capacity<u64>(block_count)
+    let total_rows = 0u64
+    for b in 0..block_count {
+        let start = b * lanes_u64
+        let count = std.num.min(lanes_u64, n - start)
+        let max_segments = 0u64
+        for k in start..start + count {
+            let seg = strands[order[k].to_u64()].orientations.len()
+            if seg > max_segments { max_segments = seg }
+        }
+        let rows = max_segments + 1
+        block_offsets.push(total_rows)
+        block_rows.push(rows)
+        block_starts.push(start)
+        block_counts.push(count)
+        total_rows += rows
+    }
+    let total_slots = total_rows * lanes_u64
+    let positions = Vec.filled<f64>(total_slots * HAIR_WARP_POSITION_COMPONENTS, 0.0)
+    let velocities = Vec.filled<f64>(total_slots * HAIR_WARP_VELOCITY_COMPONENTS, 0.0)
+    let dry_masses = Vec.filled<f64>(total_slots * HAIR_WARP_MASS_COMPONENTS, 0.0)
+    let orientations = Vec.filled<f64>(total_slots * HAIR_WARP_ORIENTATION_COMPONENTS, 0.0)
+    let angular_vels = Vec.filled<f64>(total_slots * HAIR_WARP_ANGULAR_COMPONENTS, 0.0)
+    let rest_lengths = Vec.filled<f64>(total_slots * HAIR_WARP_REST_LENGTH_COMPONENTS, 0.0)
+    let rest_darboux = Vec.filled<f64>(total_slots * HAIR_WARP_DARBOUX_COMPONENTS, 0.0)
+    let meta = Vec.with_capacity<WarpLaneStrand>(n)
+    for k in 0..n {
+        let original = order[k].to_u64()
+        let hair = strands[original]
+        let segments = hair.orientations.len()
+        let n_pts = segments + 1
+        let block = k / lanes_u64
+        let lane = k % lanes_u64
+        let off = block_offsets[block]
+        meta.push(WarpLaneStrand {
+            original_id: original.to_u32(),
+            body_id: hair.body_id,
+            strand_id: hair.strand_id,
+            segments: segments.to_u32(),
+            block: block.to_u32(),
+            lane: lane.to_u32(),
+            local_root_pos: hair.local_root_pos,
+            local_root_rot: hair.local_root_rot,
+            root: hair.root,
+            material: hair.material.clone(),
+            wetness: hair.wetness,
+            tick: hair.tick,
+            barrier: hair.barrier,
+            budget: hair.budget,
+        })
+        for row in 0..n_pts {
+            let p = hair.positions[row]
+            let v = hair.velocities[row]
+            hair_set_vec3(mut positions, off, row, HAIR_WARP_POSITION_COMPONENTS, lanes_u64, lane, p)
+            hair_set_vec3(mut velocities, off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes_u64, lane, v)
+            hair_set_scalar(mut dry_masses, off, row, lanes_u64, lane, hair.dry_masses[row])
+        }
+        for row in 0..segments {
+            let q = hair.orientations[row]
+            let w = hair.angular_vels[row]
+            hair_set_quat(mut orientations, off, row, lanes_u64, lane, q)
+            hair_set_vec3(mut angular_vels, off, row, HAIR_WARP_ANGULAR_COMPONENTS, lanes_u64, lane, w)
+            hair_set_scalar(mut rest_lengths, off, row, lanes_u64, lane, hair.rest_lengths[row])
+        }
+        if segments > 1 {
+            for row in 0..segments - 1 {
+                let kappa = hair.rest_darboux[row]
+                hair_set_vec3(mut rest_darboux, off, row, HAIR_WARP_DARBOUX_COMPONENTS, lanes_u64, lane, kappa)
+            }
+        }
+    }
+    WarpLaneHair {
+        lanes,
+        block_offsets,
+        block_rows,
+        block_strand_starts: block_starts,
+        block_strand_counts: block_counts,
+        strands: meta,
+        positions,
+        velocities,
+        dry_masses,
+        orientations,
+        angular_vels,
+        rest_lengths,
+        rest_darboux,
+    }
+}
+
+/// Read a packed position component.
+pub fn WarpLaneHair.position_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.positions.view_of(), off, row, HAIR_WARP_POSITION_COMPONENTS, lanes, lane)
+}
+
+/// Read a packed velocity component.
+pub fn WarpLaneHair.velocity_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane)
+}
+
+/// Read a packed segment orientation.
+pub fn WarpLaneHair.orientation_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Quat {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_quat(hair.orientations.view_of(), off, row, lanes, lane)
+}
+
+/// Read a packed segment angular velocity.
+pub fn WarpLaneHair.angular_velocity_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.angular_vels.view_of(), off, row, HAIR_WARP_ANGULAR_COMPONENTS, lanes, lane)
+}
+
+/// Read a packed rest length.
+pub fn WarpLaneHair.rest_length_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair.rest_lengths[warp_lane_index(off, row, 0, HAIR_WARP_REST_LENGTH_COMPONENTS, lanes, lane)]
+}
+
+/// Read a packed rest Darboux curvature.
+pub fn WarpLaneHair.rest_darboux_at(hair: WarpLaneHair, sorted_index: u64, row: u64) -> floki_math.Vec3 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    hair_get_vec3(hair.rest_darboux.view_of(), off, row, HAIR_WARP_DARBOUX_COMPONENTS, lanes, lane)
+}
+
+/// Wetness mass multiplier `1 + wetness * wet_mass_multiplier`.
+pub fn WarpLaneHair.wet_mass_scale(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    1.0 + strand.wetness * strand.material.wet_mass_multiplier
+}
+
+/// Effective wet-scaled mass of one packed strand in kg.
+pub fn WarpLaneHair.effective_mass_kg(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    let scale = hair.wet_mass_scale(sorted_index)
+    let n_pts = strand.segments.to_u64() + 1
+    let m = 0.0
+    for row in 0..n_pts {
+        m += hair_get_scalar(hair.dry_masses.view_of(), off, row, lanes, lane) * scale
+    }
+    m
+}
+
+/// Sum of absolute inter-segment axial twist angles for one packed strand.
+pub fn WarpLaneHair.total_abs_twist_rad(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let ns = strand.segments.to_u64()
+    if ns <= 1 { return 0.0 }
+    let acc = 0.0
+    for s in 0..(ns - 1) {
+        let qa = hair.orientation_at(sorted_index, s)
+        let qb = hair.orientation_at(sorted_index, s + 1)
+        let rel = qa.conjugate().mul(qb)
+        let rot = quat_log_vec(rel)
+        acc += std.f64.abs(rot.z)
+    }
+    acc
+}
+
+/// Maximum quaternion norm error across all active segment orientations.
+pub fn WarpLaneHair.max_quat_norm_error(hair: WarpLaneHair) -> f64 {
+    let worst = 0.0
+    for si in 0..hair.strands.len() {
+        let strand: view WarpLaneStrand = hair.strands[si]
+        for s in 0..strand.segments.to_u64() {
+            let q = hair.orientation_at(si, s)
+            let err = std.f64.abs(quat_norm(q) - 1.0)
+            if err > worst { worst = err }
+        }
+    }
+    worst
+}
+
+/// Total translational kinetic energy of one packed strand in joules.
+pub fn WarpLaneHair.kinetic_energy(hair: WarpLaneHair, sorted_index: u64) -> f64 {
+    let strand: view WarpLaneStrand = hair.strands[sorted_index]
+    let off = hair.block_offsets[strand.block.to_u64()]
+    let lanes = hair.lanes.to_u64()
+    let lane = strand.lane.to_u64()
+    let scale = hair.wet_mass_scale(sorted_index)
+    let n_pts = strand.segments.to_u64() + 1
+    let ke = 0.0
+    for row in 0..n_pts {
+        let m = hair_get_scalar(hair.dry_masses.view_of(), off, row, lanes, lane)
+        let v = hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane)
+        ke += 0.5 * (m * scale) * v.dot(v)
+    }
+    ke
+}
+
+priv fn hair_validate_planes(planes: [HairSkinPlane]) fails { Error } {
+    for plane in planes {
+        let n2 = plane.normal.dot(plane.normal)
+        if !plane.normal.is_finite() || !std.f64.is_finite(plane.offset) ||
+            !std.f64.is_finite(plane.clearance_m) || plane.clearance_m < 0.0 {
+            fail .InvalidParam { field: "hair.skin_plane" }
+        }
+        if std.f64.abs(n2 - 1.0) > 1.0e-6 { fail .InvalidParam { field: "hair.skin_plane_normal" } }
+    }
+}
+
+priv fn hair_validate_friction(friction: HairCoulombFriction) fails { Error } {
+    if !std.f64.is_finite(friction.coefficient) || friction.coefficient < 0.0 ||
+        !std.f64.is_finite(friction.contact_margin_m) || friction.contact_margin_m < 0.0 ||
+        !std.f64.is_finite(friction.normal_stiffness_n_m) || friction.normal_stiffness_n_m < 0.0 {
+        fail .InvalidParam { field: "hair.friction" }
+    }
+}
+
+priv fn hair_apply_skin_planes(
+    p: floki_math.Vec3,
+    planes: [HairSkinPlane],
+) -> floki_math.Vec3 {
+    let out = p
+    for plane in planes {
+        let gap = plane.normal.dot(out) - plane.offset
+        if gap < plane.clearance_m {
+            out = out.add(plane.normal.scale(plane.clearance_m - gap))
+        }
+    }
+    out
+}
+
+priv fn hair_substep_strand(
+    mut positions: Vec<floki_math.Vec3>,
+    mut velocities: Vec<floki_math.Vec3>,
+    dry_masses: [f64],
+    mut orientations: Vec<floki_math.Quat>,
+    mut angular_vels: Vec<floki_math.Vec3>,
+    rest_lengths: [f64],
+    rest_darboux: [floki_math.Vec3],
+    material: CosseratHairMaterial,
+    wetness: f64,
+    local_root_pos: floki_math.Vec3,
+    local_root_rot: floki_math.Quat,
+    prev_root: RootTransform,
+    target_root: RootTransform,
+    frac_end: f64,
+    dt: f64,
+    gravity: floki_math.Vec3,
+    wind_mps: floki_math.Vec3,
+    skin_planes: [HairSkinPlane],
+) {
+    let dt2 = dt * dt
+    let lin_keep = std.f64.exp(-material.damping_per_s * dt)
+    let ang_keep = std.f64.exp(-material.angular_damping_per_s * dt)
+    let n_pts = positions.len()
+    let ns = orientations.len()
+    let wet_scale = 1.0 + wetness * material.wet_mass_multiplier
+
+    let inv_mass = Vec.with_capacity<f64>(n_pts)
+    for i in 0..n_pts {
+        if i == 0 {
+            inv_mass.push(0.0)
+        } else {
+            inv_mass.push(1.0 / (dry_masses[i] * wet_scale))
+        }
+    }
+    let inv_inertia = Vec.with_capacity<f64>(ns)
+    for s in 0..ns {
+        if s == 0 {
+            inv_inertia.push(0.0)
+        } else {
+            let l = rest_lengths[s]
+            let m_seg = material.linear_density_kg_m * l * wet_scale
+            let inertia = std.f64.max((m_seg * l * l) / 12.0, 1.0e-8)
+            inv_inertia.push(1.0 / inertia)
+        }
+    }
+    let alpha_stretch = if material.k_stretch > 0.0 { 1.0 / (material.k_stretch * dt2) } else { 0.0 }
+    let alpha_shear = if material.k_shear > 0.0 { 1.0 / (material.k_shear * dt2) } else { 0.0 }
+    let alpha_bend = if material.k_bend > 0.0 { 1.0 / (material.k_bend * dt2) } else { 0.0 }
+    let alpha_twist = if material.k_twist > 0.0 { 1.0 / (material.k_twist * dt2) } else { 0.0 }
+
+    let sub_root_pos = prev_root.position.lerp(target_root.position, frac_end)
+    let sub_root_rot = quat_slerp(prev_root.rotation, target_root.rotation, frac_end)
+
+    let p_old = positions.clone()
+    let q_old = orientations.clone()
+
+    let aero_forces = Vec.filled<floki_math.Vec3>(n_pts, hair_zero())
+    for s in 0..ns {
+        let d3 = orientations[s].rotate(floki_math.vec3(0.0, 0.0, 1.0))
+        let v_mid = velocities[s].add(velocities[s + 1]).scale(0.5)
+        let v_rel = v_mid.sub(wind_mps)
+        let v_par = d3.scale(v_rel.dot(d3))
+        let v_perp = v_rel.sub(v_par)
+        let area = material.diameter_m * rest_lengths[s]
+        let pref = -0.5 * material.air_density_kg_m3 * area
+        let fd = v_perp.scale(pref * material.drag_normal * v_perp.length())
+            .add(v_par.scale(pref * material.drag_tangent * v_par.length()))
+        aero_forces[s] = aero_forces[s].add(fd.scale(0.5))
+        aero_forces[s + 1] = aero_forces[s + 1].add(fd.scale(0.5))
+    }
+
+    let p_pred = p_old.clone()
+    let q_pred = q_old.clone()
+    p_pred[0] = sub_root_pos.add(sub_root_rot.rotate(local_root_pos))
+    q_pred[0] = quat_normalize(sub_root_rot.mul(local_root_rot))
+    for i in 1..n_pts {
+        let v_eff = velocities[i].scale(lin_keep)
+        let acc = gravity.add(aero_forces[i].scale(inv_mass[i]))
+        let dp = v_eff.scale(dt).add(acc.scale(dt2))
+        p_pred[i] = p_old[i].add(dp.scale(1.0))
+    }
+    for s in 1..ns {
+        let w_damped = angular_vels[s].scale(ang_keep)
+        q_pred[s] = quat_normalize(quat_exp_vec(w_damped.scale(dt)).mul(q_old[s]))
+    }
+
+    for _ in 0..12 {
+        for s in 0..ns {
+            let len = rest_lengths[s]
+            let inv_l = 1.0 / len
+            let wa = inv_mass[s]
+            let wb = inv_mass[s + 1]
+            let wq = inv_inertia[s]
+            let d3 = q_pred[s].rotate(floki_math.vec3(0.0, 0.0, 1.0))
+            let c_ss = p_pred[s + 1].sub(p_pred[s]).scale(inv_l).sub(d3)
+            let c_par_s = c_ss.dot(d3)
+            let c_par = d3.scale(c_par_s)
+            let c_perp = c_ss.sub(c_par)
+            let pos_term = (wa + wb) * inv_l * inv_l
+            let lam_par = c_par.scale(-1.0 / (pos_term + alpha_stretch))
+            let lam_perp = c_perp.scale(-1.0 / (pos_term + wq + alpha_shear))
+            let lam_total = lam_par.add(lam_perp)
+            if wa > 0.0 { p_pred[s] = p_pred[s].sub(lam_total.scale(wa * inv_l)) }
+            if wb > 0.0 { p_pred[s + 1] = p_pred[s + 1].add(lam_total.scale(wb * inv_l)) }
+            if wq > 0.0 {
+                let d_theta = d3.cross(lam_perp).scale(wq)
+                q_pred[s] = quat_normalize(quat_exp_vec(d_theta).mul(q_pred[s]))
+            }
+        }
+        if ns > 1 {
+            for s in 0..(ns - 1) {
+                let l_avg = 0.5 * (rest_lengths[s] + rest_lengths[s + 1])
+                let inv_l = 1.0 / l_avg
+                let inv_l2 = inv_l * inv_l
+                let w0 = inv_inertia[s]
+                let w1 = inv_inertia[s + 1]
+                if w0 == 0.0 && w1 == 0.0 { continue }
+                let omega = eval_darboux_vector(q_pred[s], q_pred[s + 1], l_avg)
+                let d_omega = omega.sub(rest_darboux[s])
+                let dx = -d_omega.x / ((w0 + w1) * inv_l2 + alpha_bend)
+                let dy = -d_omega.y / ((w0 + w1) * inv_l2 + alpha_bend)
+                let dz = -d_omega.z / ((w0 + w1) * inv_l2 + alpha_twist)
+                let d_lam = floki_math.vec3(dx, dy, dz)
+                if w0 > 0.0 {
+                    let dphi0 = d_lam.scale(-w0 * inv_l)
+                    q_pred[s] = quat_normalize(q_pred[s].mul(quat_exp_vec(dphi0)))
+                }
+                if w1 > 0.0 {
+                    let dphi1 = d_lam.scale(w1 * inv_l)
+                    q_pred[s + 1] = quat_normalize(q_pred[s + 1].mul(quat_exp_vec(dphi1)))
+                }
+            }
+        }
+        for i in 1..n_pts {
+            p_pred[i] = hair_apply_skin_planes(p_pred[i], skin_planes)
+        }
+    }
+
+    for i in 0..n_pts {
+        let v_new = p_pred[i].sub(p_old[i]).scale(1.0 / dt)
+        let v_clamped = v_new
+        for plane in skin_planes {
+            let gap = plane.normal.dot(p_pred[i]) - plane.offset
+            if gap <= plane.clearance_m + 1.0e-9 {
+                let vn = v_clamped.dot(plane.normal)
+                if vn < 0.0 { v_clamped = v_clamped.sub(plane.normal.scale(vn)) }
+            }
+        }
+        positions[i] = p_pred[i]
+        velocities[i] = v_clamped
+    }
+    for s in 0..ns {
+        let q_unit = quat_normalize(q_pred[s])
+        let dq = q_unit.mul(q_old[s].conjugate())
+        angular_vels[s] = quat_log_vec(dq).scale(1.0 / dt)
+        orientations[s] = q_unit
+    }
+}
+
+/// Apply Coulomb inter-fiber shear friction between adjacent lanes in each
+/// block. Equal and opposite impulses conserve pairwise momentum; tangential
+/// impulse magnitude is bounded by `mu * j_n`.
+pub fn WarpLaneHair.apply_coulomb_friction(
+    mut hair: WarpLaneHair,
+    dt: f64,
+    friction: HairCoulombFriction,
+) -> () fails { Error } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 { fail .InvalidParam { field: "hair.friction_dt" } }
+    hair_validate_friction(friction)?
+    if friction.coefficient <= 0.0 { return }
+    let lanes = hair.lanes.to_u64()
+    for b in 0..hair.block_strand_counts.len() {
+        let count = hair.block_strand_counts[b]
+        if count < 2 { continue }
+        let off = hair.block_offsets[b]
+        for lane in 0..count - 1 {
+            let ia = b * lanes + lane
+            let ib = ia + 1
+            let sa: view WarpLaneStrand = hair.strands[ia]
+            let sb: view WarpLaneStrand = hair.strands[ib]
+            let seg_a = sa.segments.to_u64()
+            let seg_b = sb.segments.to_u64()
+            let rows = std.num.min(seg_a, seg_b)
+            let wet_a = 1.0 + sa.wetness * sa.material.wet_mass_multiplier
+            let wet_b = 1.0 + sb.wetness * sb.material.wet_mass_multiplier
+            let radius = 0.5 * (sa.material.diameter_m + sb.material.diameter_m)
+            let contact = radius + friction.contact_margin_m
+            let lane_a = sa.lane.to_u64()
+            let lane_b = sb.lane.to_u64()
+            for row in 0..rows {
+                let pa0 = hair_get_vec3(hair.positions.view_of(), off, row, HAIR_WARP_POSITION_COMPONENTS, lanes, lane_a)
+                let pa1 = hair_get_vec3(hair.positions.view_of(), off, row + 1, HAIR_WARP_POSITION_COMPONENTS, lanes, lane_a)
+                let pb0 = hair_get_vec3(hair.positions.view_of(), off, row, HAIR_WARP_POSITION_COMPONENTS, lanes, lane_b)
+                let pb1 = hair_get_vec3(hair.positions.view_of(), off, row + 1, HAIR_WARP_POSITION_COMPONENTS, lanes, lane_b)
+                let mid_a = pa0.add(pa1).scale(0.5)
+                let mid_b = pb0.add(pb1).scale(0.5)
+                let diff = mid_b.sub(mid_a)
+                let dist = diff.length()
+                if !(dist < contact) { continue }
+                let normal = if dist > 1.0e-12 { diff.scale(1.0 / dist) } else { floki_math.vec3(0.0, 1.0, 0.0) }
+                let va0 = hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_a)
+                let va1 = hair_get_vec3(hair.velocities.view_of(), off, row + 1, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_a)
+                let vb0 = hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_b)
+                let vb1 = hair_get_vec3(hair.velocities.view_of(), off, row + 1, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_b)
+                let ma0 = hair_get_scalar(hair.dry_masses.view_of(), off, row, lanes, lane_a)
+                let ma1 = hair_get_scalar(hair.dry_masses.view_of(), off, row + 1, lanes, lane_a)
+                let mb0 = hair_get_scalar(hair.dry_masses.view_of(), off, row, lanes, lane_b)
+                let mb1 = hair_get_scalar(hair.dry_masses.view_of(), off, row + 1, lanes, lane_b)
+                let inv_a0 = if row == 0 { 0.0 } else { 1.0 / (ma0 * wet_a) }
+                let inv_a1 = 1.0 / (ma1 * wet_a)
+                let inv_b0 = if row == 0 { 0.0 } else { 1.0 / (mb0 * wet_b) }
+                let inv_b1 = 1.0 / (mb1 * wet_b)
+                let inv_sum = inv_a0 + inv_a1 + inv_b0 + inv_b1
+                if !(inv_sum > 0.0) { continue }
+                let m_eff = 4.0 / inv_sum
+                let v_mid_a = va0.add(va1).scale(0.5)
+                let v_mid_b = vb0.add(vb1).scale(0.5)
+                let v_rel = v_mid_b.sub(v_mid_a)
+                let v_n = v_rel.dot(normal)
+                let pen = contact - dist
+                let j_n = m_eff * std.f64.max(0.0, -v_n) + friction.normal_stiffness_n_m * pen * dt
+                if !(j_n > 0.0) { continue }
+                let v_t = v_rel.sub(normal.scale(v_n))
+                let vt = v_t.length()
+                if !(vt > 1.0e-14) { continue }
+                let j_t_max = friction.coefficient * j_n
+                let j_t_mag = std.f64.min(m_eff * vt, j_t_max)
+                let j_t = v_t.scale(-j_t_mag / vt)
+                let impulse_b = normal.scale(j_n).add(j_t)
+                let impulse_a = impulse_b.scale(-1.0)
+                hair_set_vec3(
+                    mut hair.velocities, off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_a,
+                    va0.add(impulse_a.scale(0.5 * inv_a0)),
+                )
+                hair_set_vec3(
+                    mut hair.velocities, off, row + 1, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_a,
+                    va1.add(impulse_a.scale(0.5 * inv_a1)),
+                )
+                hair_set_vec3(
+                    mut hair.velocities, off, row, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_b,
+                    vb0.add(impulse_b.scale(0.5 * inv_b0)),
+                )
+                hair_set_vec3(
+                    mut hair.velocities, off, row + 1, HAIR_WARP_VELOCITY_COMPONENTS, lanes, lane_b,
+                    vb1.add(impulse_b.scale(0.5 * inv_b1)),
+                )
+            }
+        }
+    }
+}
+
+/// Advance all packed warp-lane strands by one 240 Hz tick. When `skin_planes`
+/// is empty and `friction.coefficient` is zero, each strand follows the exact
+/// `CosseratHair.step_tick` arithmetic with no obstacles.
+pub fn WarpLaneHair.step_tick(
+    mut hair: WarpLaneHair,
+    substeps: u32,
+    next_roots: [RootTransform],
+    gravity: floki_math.Vec3,
+    wind_mps: floki_math.Vec3,
+    skin_planes: [HairSkinPlane],
+    friction: HairCoulombFriction,
+) -> HairGpuStepSummary fails { Error } {
+    if substeps == 0 { fail .InvalidParam { field: "hair.substeps" } }
+    if !gravity.is_finite() || !wind_mps.is_finite() {
+        fail .NonFinite { field: "hair.forcing" }
+    }
+    if next_roots.len() != hair.strands.len() {
+        fail .InvalidLength { expected: hair.strands.len(), actual: next_roots.len() }
+    }
+    hair_validate_planes(skin_planes)?
+    hair_validate_friction(friction)?
+    let targets = Vec.with_capacity<RootTransform>(next_roots.len())
+    for i in 0..next_roots.len() {
+        let r = next_roots[i]
+        if !r.position.is_finite() { fail .NonFinite { field: "hair.next_root" } }
+        targets.push(RootTransform { position: r.position, rotation: quat_normalize(r.rotation) })
+    }
+    let dt = 1.0 / (floki_sim_core.SIM_CLOCK_HZ.to_f64() * substeps.to_f64())
+    let lane_count = hair.lanes.to_u64()
+    for sub in 0..substeps {
+        let frac_end = (sub + 1).to_f64() / substeps.to_f64()
+        for si in 0..hair.strands.len() {
+            let strand: view WarpLaneStrand = hair.strands[si]
+            let segments = strand.segments.to_u64()
+            let n_pts = segments + 1
+            let block = strand.block.to_u64()
+            let off = hair.block_offsets[block]
+            let lane = strand.lane.to_u64()
+            let local_root_pos = strand.local_root_pos
+            let local_root_rot = strand.local_root_rot
+            let prev_root = strand.root
+            let target_root = targets[si]
+            let wetness = strand.wetness
+            let positions = Vec.with_capacity<floki_math.Vec3>(n_pts)
+            let velocities = Vec.with_capacity<floki_math.Vec3>(n_pts)
+            let dry_masses = Vec.with_capacity<f64>(n_pts)
+            let orientations = Vec.with_capacity<floki_math.Quat>(segments)
+            let angular_vels = Vec.with_capacity<floki_math.Vec3>(segments)
+            let rest_lengths = Vec.with_capacity<f64>(segments)
+            let darboux_count = if segments > 1 { segments - 1 } else { 0 }
+            let rest_darboux = Vec.with_capacity<floki_math.Vec3>(darboux_count)
+            for row in 0..n_pts {
+                positions.push(hair_get_vec3(hair.positions.view_of(), off, row, HAIR_WARP_POSITION_COMPONENTS, lane_count, lane))
+                velocities.push(hair_get_vec3(hair.velocities.view_of(), off, row, HAIR_WARP_VELOCITY_COMPONENTS, lane_count, lane))
+                dry_masses.push(hair_get_scalar(hair.dry_masses.view_of(), off, row, lane_count, lane))
+            }
+            for row in 0..segments {
+                orientations.push(hair_get_quat(hair.orientations.view_of(), off, row, lane_count, lane))
+                angular_vels.push(hair_get_vec3(hair.angular_vels.view_of(), off, row, HAIR_WARP_ANGULAR_COMPONENTS, lane_count, lane))
+                rest_lengths.push(hair.rest_lengths[warp_lane_index(off, row, 0, HAIR_WARP_REST_LENGTH_COMPONENTS, lane_count, lane)])
+            }
+            for row in 0..darboux_count {
+                rest_darboux.push(hair_get_vec3(hair.rest_darboux.view_of(), off, row, HAIR_WARP_DARBOUX_COMPONENTS, lane_count, lane))
+            }
+            hair_substep_strand(
+                mut positions, mut velocities, dry_masses.view_of(), mut orientations, mut angular_vels,
+                rest_lengths.view_of(), rest_darboux.view_of(), strand.material, wetness,
+                local_root_pos, local_root_rot, prev_root, target_root, frac_end, dt, gravity, wind_mps,
+                skin_planes,
+            )
+            for row in 0..n_pts {
+                let p = positions[row]
+                let v = velocities[row]
+                hair_set_vec3(mut hair.positions, off, row, HAIR_WARP_POSITION_COMPONENTS, lane_count, lane, p)
+                hair_set_vec3(mut hair.velocities, off, row, HAIR_WARP_VELOCITY_COMPONENTS, lane_count, lane, v)
+            }
+            for row in 0..segments {
+                let q = orientations[row]
+                let w = angular_vels[row]
+                hair_set_quat(mut hair.orientations, off, row, lane_count, lane, q)
+                hair_set_vec3(mut hair.angular_vels, off, row, HAIR_WARP_ANGULAR_COMPONENTS, lane_count, lane, w)
+            }
+        }
+        if friction.coefficient > 0.0 {
+            hair.apply_coulomb_friction(dt, friction)?
+        }
+    }
+    for si in 0..hair.strands.len() {
+        let target = targets[si]
+        hair.strands[si].root = target
+        hair.strands[si].tick += 1u64
+    }
+    let tick = hair.strands[0].tick
+    let max_quat = hair.max_quat_norm_error()
+    let min_gap = 1.0e30
+    if !skin_planes.is_empty() {
+        for si in 0..hair.strands.len() {
+            let strand: view WarpLaneStrand = hair.strands[si]
+            let n_pts = strand.segments.to_u64() + 1
+            for row in 0..n_pts {
+                let p = hair.position_at(si, row)
+                for plane in skin_planes {
+                    let g = plane.normal.dot(p) - plane.offset
+                    if g < min_gap { min_gap = g }
+                }
+            }
+        }
+    }
+    let twist = 0.0
+    let mass = 0.0
+    let ke = 0.0
+    for si in 0..hair.strands.len() {
+        twist += hair.total_abs_twist_rad(si)
+        mass += hair.effective_mass_kg(si)
+        ke += hair.kinetic_energy(si)
+    }
+    HairGpuStepSummary {
+        tick,
+        max_quat_norm_err: max_quat,
+        min_skin_gap: min_gap,
+        total_twist_rad: twist,
+        effective_mass_kg: mass,
+        kinetic_energy: ke,
+    }
+}
+
+/// HLSL Shader Model 6.6 and Metal 3 MSL entry names.
+pub const HAIR_HLSL_PROFILE: str = "cs_6_6"
+pub const HAIR_HLSL_PREDICT_ENTRY: str = "floki_hair_predict"
+pub const HAIR_HLSL_SOLVE_ENTRY: str = "floki_hair_solve"
+pub const HAIR_HLSL_INTEGRATE_ENTRY: str = "floki_hair_integrate"
+pub const HAIR_HLSL_FRICTION_ENTRY: str = "floki_hair_coulomb_friction"
+pub const HAIR_MSL_PREDICT_ENTRY: str = "floki_hair_predict"
+pub const HAIR_MSL_SOLVE_ENTRY: str = "floki_hair_solve"
+pub const HAIR_MSL_INTEGRATE_ENTRY: str = "floki_hair_integrate"
+pub const HAIR_MSL_FRICTION_ENTRY: str = "floki_hair_coulomb_friction"
+
+priv const HAIR_TYPES: str = """
+// Floki length-sorted warp-lane Cosserat hair ABI.
+// Layout: ((off[block] + row) * C + c) * lanes + lane.
+struct HairPass {
+    uint block_count;
+    uint strand_count;
+    uint lanes;
+    uint iterations;
+    float dt;
+    float gravity_x;
+    float gravity_y;
+    float gravity_z;
+    float wind_x;
+    float wind_y;
+    float wind_z;
+    float friction_mu;
+    float friction_margin;
+    float friction_stiffness;
+    float pad0;
+    float pad1;
+    uint plane_count;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+};
+struct HairPlane {
+    float nx; float ny; float nz; float offset;
+    float clearance; float pad0; float pad1; float pad2;
+};
+struct HairStrand {
+    uint block;
+    uint lane;
+    uint segments;
+    uint points;
+    float wetness;
+    float wet_multiplier;
+    float diameter;
+    float linear_density;
+    float k_stretch;
+    float k_shear;
+    float k_bend;
+    float k_twist;
+    float damping;
+    float angular_damping;
+    float air_density;
+    float drag_normal;
+    float drag_tangent;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+struct HairBlock {
+    uint off;
+    uint rows;
+    uint start;
+    uint count;
+};
+"""
+
+priv const HAIR_FUNCS: str = """
+// Lane-coalesced strand block address.
+uint hair_lane_index(uint off_block, uint row, uint component, uint components, uint lanes, uint lane) {
+    return ((off_block + row) * components + component) * lanes + lane;
+}
+float4 hair_quat_mul(float4 a, float4 b) {
+    return float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+}
+float4 hair_quat_conj(float4 a) {
+    return float4(-a.x, -a.y, -a.z, a.w);
+}
+float4 hair_quat_normalize(float4 q) {
+    float n = sqrt(dot(q, q));
+    if (!(n > 1.0e-15f)) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    return q / n;
+}
+float4 hair_quat_exp(float3 theta) {
+    float angle = length(theta);
+    if (angle < 1.0e-8f) {
+        float h = 0.5f * angle;
+        float s = 0.5f * (1.0f - (h * h) / 6.0f);
+        return hair_quat_normalize(float4(theta * s, 1.0f - 0.5f * h * h));
+    }
+    float half_angle = 0.5f * angle;
+    float s = sin(half_angle) / angle;
+    return hair_quat_normalize(float4(theta * s, cos(half_angle)));
+}
+float3 hair_quat_log(float4 q) {
+    float4 u = hair_quat_normalize(q);
+    float s = u.w < 0.0f ? -1.0f : 1.0f;
+    float3 v = u.xyz * s;
+    float vw = u.w * s;
+    float vn = length(v);
+    if (vn < 1.0e-10f) return 2.0f * v;
+    float angle = 2.0f * atan2(vn, vw);
+    return v * (angle / vn);
+}
+float3 hair_quat_rotate_z(float4 q) {
+    return float3(
+        2.0f * (q.x * q.z + q.w * q.y),
+        2.0f * (q.y * q.z - q.w * q.x),
+        1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+}
+float3 hair_darboux(float4 qa, float4 qb, float avg_len) {
+    float4 rel = hair_quat_mul(hair_quat_conj(qa), qb);
+    float hemi = rel.w < 0.0f ? -1.0f : 1.0f;
+    float scale = (2.0f * hemi) / max(avg_len, 1.0e-9f);
+    return rel.xyz * scale;
+}
+float hair_wet_mass_scale(float wetness, float multiplier) {
+    return 1.0f + wetness * multiplier;
+}
+float3 hair_skin_plane_guard(float3 p, float3 n, float offset, float clearance) {
+    float gap = dot(n, p) - offset;
+    if (gap < clearance) return p + n * (clearance - gap);
+    return p;
+}
+float3 hair_coulomb_friction(float3 v_rel, float3 normal, float mu, float j_n, float m_eff) {
+    float v_n = dot(v_rel, normal);
+    float3 v_t = v_rel - normal * v_n;
+    float vt = length(v_t);
+    if (!(vt > 1.0e-14f) || !(j_n > 0.0f)) return float3(0.0f, 0.0f, 0.0f);
+    float j_t = min(m_eff * vt, mu * j_n);
+    return -v_t * (j_t / vt);
+}
+"""
+
+priv const HAIR_PREDICT_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count) return;
+    HairStrand s = strands[block * job.lanes + lane];
+    uint off = b.off;
+    float wet_scale = hair_wet_mass_scale(s.wetness, s.wet_multiplier);
+    for (uint row = 0u; row < b.rows; ++row) {
+        uint ip0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint ip1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint ip2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        float3 p = float3(positions[ip0], positions[ip1], positions[ip2]);
+        float3 v = float3(velocities[ip0], velocities[ip1], velocities[ip2]);
+        uint iq0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+        uint iq1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+        uint iq2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+        uint iq3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+        float4 q = float4(orientations[iq0], orientations[iq1], orientations[iq2], orientations[iq3]);
+        uint im = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+        float inv_m = row == 0u ? 0.0f : 1.0f / max(dry_masses[im] * wet_scale, 1.0e-12f);
+        float3 wind = float3(job.wind_x, job.wind_y, job.wind_z);
+        float3 gravity = float3(job.gravity_x, job.gravity_y, job.gravity_z);
+        float3 dir = hair_quat_rotate_z(q);
+        float3 v_rel = v - wind;
+        float3 v_par = dir * dot(v_rel, dir);
+        float3 v_perp = v_rel - v_par;
+        float3 drag = v_perp * (-0.5f * s.air_density * s.diameter * s.drag_normal * length(v_perp))
+            + v_par * (-0.5f * s.air_density * s.diameter * s.drag_tangent * length(v_par));
+        float3 p_pred = p + job.dt * v + job.dt * job.dt * (gravity + drag * inv_m);
+        if (row > 0u) {
+            for (uint pi = 0u; pi < job.plane_count; ++pi) {
+                HairPlane pl = planes[pi];
+                p_pred = hair_skin_plane_guard(p_pred, float3(pl.nx, pl.ny, pl.nz), pl.offset, pl.clearance);
+            }
+        }
+        float3 w = float3(angular_vels[ip0], angular_vels[ip1], angular_vels[ip2]);
+        float4 q_pred = hair_quat_normalize(hair_quat_mul(hair_quat_exp(w * job.dt), q));
+        uint op0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint op1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint op2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        uint oq0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+        uint oq1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+        uint oq2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+        uint oq3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+        predicted_positions[op0] = p_pred.x;
+        predicted_positions[op1] = p_pred.y;
+        predicted_positions[op2] = p_pred.z;
+        predicted_orientations[oq0] = q_pred.x;
+        predicted_orientations[oq1] = q_pred.y;
+        predicted_orientations[oq2] = q_pred.z;
+        predicted_orientations[oq3] = q_pred.w;
+    }
+"""
+
+priv const HAIR_SOLVE_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count) return;
+    HairStrand s = strands[block * job.lanes + lane];
+    uint off = b.off;
+    float wet_scale = hair_wet_mass_scale(s.wetness, s.wet_multiplier);
+    for (uint iter = 0u; iter < job.iterations; ++iter) {
+        for (uint row = 0u; row + 1u < b.rows; ++row) {
+            uint a0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+            uint a1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+            uint a2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+            uint b0 = hair_lane_index(off, row + 1u, 0u, 3u, job.lanes, lane);
+            uint b1 = hair_lane_index(off, row + 1u, 1u, 3u, job.lanes, lane);
+            uint b2 = hair_lane_index(off, row + 1u, 2u, 3u, job.lanes, lane);
+            uint qa0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+            uint qa1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+            uint qa2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+            uint qa3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+            uint qb0 = hair_lane_index(off, row + 1u, 0u, 4u, job.lanes, lane);
+            uint qb1 = hair_lane_index(off, row + 1u, 1u, 4u, job.lanes, lane);
+            uint qb2 = hair_lane_index(off, row + 1u, 2u, 4u, job.lanes, lane);
+            uint qb3 = hair_lane_index(off, row + 1u, 3u, 4u, job.lanes, lane);
+            uint il = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+            uint im0 = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+            uint im1 = hair_lane_index(off, row + 1u, 0u, 1u, job.lanes, lane);
+            float3 p0 = float3(predicted_positions[a0], predicted_positions[a1], predicted_positions[a2]);
+            float3 p1 = float3(predicted_positions[b0], predicted_positions[b1], predicted_positions[b2]);
+            float4 q0 = float4(predicted_orientations[qa0], predicted_orientations[qa1],
+                predicted_orientations[qa2], predicted_orientations[qa3]);
+            float4 q1 = float4(predicted_orientations[qb0], predicted_orientations[qb1],
+                predicted_orientations[qb2], predicted_orientations[qb3]);
+            float rest_len = max(rest_lengths[il], 1.0e-6f);
+            float inv_l = 1.0f / rest_len;
+            float w0 = row == 0u ? 0.0f : 1.0f / max(dry_masses[im0] * wet_scale, 1.0e-12f);
+            float w1 = 1.0f / max(dry_masses[im1] * wet_scale, 1.0e-12f);
+            float3 d3 = hair_quat_rotate_z(q0);
+            float3 c_ss = (p1 - p0) * inv_l - d3;
+            float3 c_par = d3 * dot(c_ss, d3);
+            float3 c_perp = c_ss - c_par;
+            float pos_term = (w0 + w1) * inv_l * inv_l;
+            float3 lam_par = c_par * (-1.0f / max(pos_term + s.k_stretch, 1.0e-9f));
+            float3 lam_perp = c_perp * (-1.0f / max(pos_term + s.k_shear, 1.0e-9f));
+            float3 lam = lam_par + lam_perp;
+            if (w0 > 0.0f) p0 -= lam * (w0 * inv_l);
+            p1 += lam * (w1 * inv_l);
+            float3 dtheta = cross(d3, lam_perp) * (s.k_bend * inv_l);
+            q0 = hair_quat_normalize(hair_quat_mul(hair_quat_exp(dtheta), q0));
+            float avg_l = 0.5f * (rest_len + rest_len);
+            float3 omega = hair_darboux(q0, q1, avg_l);
+            float3 d_omega = omega;
+            float3 torque = float3(s.k_bend * d_omega.x, s.k_bend * d_omega.y, s.k_twist * d_omega.z);
+            q0 = hair_quat_normalize(hair_quat_mul(hair_quat_exp(torque * inv_l), q0));
+            q1 = hair_quat_normalize(hair_quat_mul(q1, hair_quat_exp(-torque * inv_l)));
+            if (row > 0u) {
+                for (uint pi = 0u; pi < job.plane_count; ++pi) {
+                    HairPlane pl = planes[pi];
+                    float3 n = float3(pl.nx, pl.ny, pl.nz);
+                    p0 = hair_skin_plane_guard(p0, n, pl.offset, pl.clearance);
+                    p1 = hair_skin_plane_guard(p1, n, pl.offset, pl.clearance);
+                }
+            }
+            predicted_positions[a0] = p0.x;
+            predicted_positions[a1] = p0.y;
+            predicted_positions[a2] = p0.z;
+            predicted_positions[b0] = p1.x;
+            predicted_positions[b1] = p1.y;
+            predicted_positions[b2] = p1.z;
+            predicted_orientations[qa0] = q0.x;
+            predicted_orientations[qa1] = q0.y;
+            predicted_orientations[qa2] = q0.z;
+            predicted_orientations[qa3] = q0.w;
+            predicted_orientations[qb0] = q1.x;
+            predicted_orientations[qb1] = q1.y;
+            predicted_orientations[qb2] = q1.z;
+            predicted_orientations[qb3] = q1.w;
+        }
+    }
+"""
+
+priv const HAIR_INTEGRATE_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count) return;
+    HairStrand s = strands[block * job.lanes + lane];
+    uint off = b.off;
+    float inv_dt = 1.0f / max(job.dt, 1.0e-12f);
+    for (uint row = 0u; row < b.rows; ++row) {
+        uint ip0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint ip1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint ip2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        uint iq0 = hair_lane_index(off, row, 0u, 4u, job.lanes, lane);
+        uint iq1 = hair_lane_index(off, row, 1u, 4u, job.lanes, lane);
+        uint iq2 = hair_lane_index(off, row, 2u, 4u, job.lanes, lane);
+        uint iq3 = hair_lane_index(off, row, 3u, 4u, job.lanes, lane);
+        float3 p = float3(predicted_positions[ip0], predicted_positions[ip1], predicted_positions[ip2]);
+        float3 old = float3(positions[ip0], positions[ip1], positions[ip2]);
+        float3 v = (p - old) * inv_dt;
+        for (uint pi = 0u; pi < job.plane_count; ++pi) {
+            HairPlane pl = planes[pi];
+            float3 n = float3(pl.nx, pl.ny, pl.nz);
+            float gap = dot(n, p) - pl.offset;
+            if (gap <= pl.clearance + 1.0e-9f) {
+                float vn = dot(v, n);
+                if (vn < 0.0f) v -= n * vn;
+            }
+        }
+        float4 q = float4(predicted_orientations[iq0], predicted_orientations[iq1],
+            predicted_orientations[iq2], predicted_orientations[iq3]);
+        float4 q_unit = hair_quat_normalize(q);
+        float4 dq = hair_quat_mul(q_unit, hair_quat_conj(float4(
+            orientations[iq0], orientations[iq1], orientations[iq2], orientations[iq3])));
+        float3 w = hair_quat_log(dq) * inv_dt;
+        out_velocities[ip0] = v.x;
+        out_velocities[ip1] = v.y;
+        out_velocities[ip2] = v.z;
+        out_angular_vels[ip0] = w.x;
+        out_angular_vels[ip1] = w.y;
+        out_angular_vels[ip2] = w.z;
+        out_orientations[iq0] = q_unit.x;
+        out_orientations[iq1] = q_unit.y;
+        out_orientations[iq2] = q_unit.z;
+        out_orientations[iq3] = q_unit.w;
+    }
+"""
+
+priv const HAIR_FRICTION_BODY: str = """
+    uint tid = lane_id;
+    uint lane = tid % job.lanes;
+    uint block = tid / job.lanes;
+    if (block >= job.block_count) return;
+    HairBlock b = blocks[block];
+    if (lane >= b.count || (lane & 1u) != 0u || lane + 1u >= b.count) return;
+    if (job.friction_mu <= 0.0f) return;
+    HairStrand sa = strands[block * job.lanes + lane];
+    HairStrand sb = strands[block * job.lanes + lane + 1u];
+    uint off = b.off;
+    float wet_a = hair_wet_mass_scale(sa.wetness, sa.wet_multiplier);
+    float wet_b = hair_wet_mass_scale(sb.wetness, sb.wet_multiplier);
+    float contact = 0.5f * (sa.diameter + sb.diameter) + job.friction_margin;
+    uint rows = min(b.rows, min(sa.points, sb.points));
+    for (uint row = 0u; row + 1u < rows; ++row) {
+        uint a0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane);
+        uint a1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane);
+        uint a2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane);
+        uint b0 = hair_lane_index(off, row, 0u, 3u, job.lanes, lane + 1u);
+        uint b1 = hair_lane_index(off, row, 1u, 3u, job.lanes, lane + 1u);
+        uint b2 = hair_lane_index(off, row, 2u, 3u, job.lanes, lane + 1u);
+        uint c0 = hair_lane_index(off, row + 1u, 0u, 3u, job.lanes, lane);
+        uint c1 = hair_lane_index(off, row + 1u, 1u, 3u, job.lanes, lane);
+        uint c2 = hair_lane_index(off, row + 1u, 2u, 3u, job.lanes, lane);
+        uint d0 = hair_lane_index(off, row + 1u, 0u, 3u, job.lanes, lane + 1u);
+        uint d1 = hair_lane_index(off, row + 1u, 1u, 3u, job.lanes, lane + 1u);
+        uint d2 = hair_lane_index(off, row + 1u, 2u, 3u, job.lanes, lane + 1u);
+        float3 pa0 = float3(predicted_positions[a0], predicted_positions[a1], predicted_positions[a2]);
+        float3 pa1 = float3(predicted_positions[c0], predicted_positions[c1], predicted_positions[c2]);
+        float3 pb0 = float3(predicted_positions[b0], predicted_positions[b1], predicted_positions[b2]);
+        float3 pb1 = float3(predicted_positions[d0], predicted_positions[d1], predicted_positions[d2]);
+        float3 mid_a = 0.5f * (pa0 + pa1);
+        float3 mid_b = 0.5f * (pb0 + pb1);
+        float3 diff = mid_b - mid_a;
+        float dist = length(diff);
+        if (!(dist < contact) || !(dist > 1.0e-9f)) continue;
+        float3 n = diff / dist;
+        float3 va = float3(out_velocities[a0], out_velocities[a1], out_velocities[a2]);
+        float3 vb = float3(out_velocities[b0], out_velocities[b1], out_velocities[b2]);
+        float3 v_rel = vb - va;
+        uint ima = hair_lane_index(off, row, 0u, 1u, job.lanes, lane);
+        uint imb = hair_lane_index(off, row, 0u, 1u, job.lanes, lane + 1u);
+        float inv_a = 1.0f / max(dry_masses[ima] * wet_a, 1.0e-12f);
+        float inv_b = 1.0f / max(dry_masses[imb] * wet_b, 1.0e-12f);
+        float m_eff = 1.0f / (inv_a + inv_b);
+        float j_n = job.friction_stiffness * (contact - dist) * job.dt;
+        float3 j_t = hair_coulomb_friction(v_rel, n, job.friction_mu, j_n, m_eff);
+        float3 impulse = n * j_n + j_t;
+        out_velocities[a0] -= impulse.x * inv_a;
+        out_velocities[a1] -= impulse.y * inv_a;
+        out_velocities[a2] -= impulse.z * inv_a;
+        out_velocities[b0] += impulse.x * inv_b;
+        out_velocities[b1] += impulse.y * inv_b;
+        out_velocities[b2] += impulse.z * inv_b;
+    }
+"""
+
+/// HLSL SM 6.6 source for warp-lane predict, solve, integrate, and friction.
+pub fn hair_hlsl_source() -> str {
+    std.text.join([
+        "// Floki warp-lane length-sorted Cosserat hair (HLSL SM 6.6, cs_6_6).\n",
+        HAIR_TYPES,
+        HAIR_FUNCS,
+        "\ncbuffer HairConstants : register(b0) { HairPass job; };\n",
+        "StructuredBuffer<HairBlock> blocks : register(t0);\n",
+        "StructuredBuffer<HairStrand> strands : register(t1);\n",
+        "StructuredBuffer<HairPlane> planes : register(t2);\n",
+        "StructuredBuffer<float> positions : register(t3);\n",
+        "StructuredBuffer<float> velocities : register(t4);\n",
+        "StructuredBuffer<float> dry_masses : register(t5);\n",
+        "StructuredBuffer<float> orientations : register(t6);\n",
+        "StructuredBuffer<float> angular_vels : register(t7);\n",
+        "StructuredBuffer<float> rest_lengths : register(t8);\n",
+        "RWStructuredBuffer<float> predicted_positions : register(u0);\n",
+        "RWStructuredBuffer<float> predicted_orientations : register(u1);\n",
+        "RWStructuredBuffer<float> out_velocities : register(u2);\n",
+        "RWStructuredBuffer<float> out_angular_vels : register(u3);\n",
+        "RWStructuredBuffer<float> out_orientations : register(u4);\n",
+        "\n[numthreads(64, 1, 1)]\nvoid floki_hair_predict(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_PREDICT_BODY,
+        "\n}\n[numthreads(64, 1, 1)]\nvoid floki_hair_solve(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_SOLVE_BODY,
+        "\n}\n[numthreads(64, 1, 1)]\nvoid floki_hair_integrate(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_INTEGRATE_BODY,
+        "\n}\n[numthreads(64, 1, 1)]\nvoid floki_hair_coulomb_friction(uint3 tid : SV_DispatchThreadID) {\n",
+        "    uint lane_id = tid.x;\n",
+        HAIR_FRICTION_BODY,
+        "\n}\n",
+    ], "\n")
+}
+
+/// Metal 3 MSL source for warp-lane predict, solve, integrate, and friction.
+pub fn hair_metal_source() -> str {
+    std.text.join([
+        "// Floki warp-lane length-sorted Cosserat hair (Metal 3 MSL).\n",
+        "#include <metal_stdlib>\nusing namespace metal;\n",
+        HAIR_TYPES,
+        HAIR_FUNCS,
+        "\nkernel void floki_hair_predict(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const HairPlane* planes [[buffer(3)]],\n",
+        "    device const float* positions [[buffer(4)]],\n",
+        "    device const float* velocities [[buffer(5)]],\n",
+        "    device const float* dry_masses [[buffer(6)]],\n",
+        "    device const float* orientations [[buffer(7)]],\n",
+        "    device const float* angular_vels [[buffer(8)]],\n",
+        "    device const float* rest_lengths [[buffer(9)]],\n",
+        "    device float* predicted_positions [[buffer(10)]],\n",
+        "    device float* predicted_orientations [[buffer(11)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_PREDICT_BODY,
+        "\n}\n",
+        "kernel void floki_hair_solve(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const HairPlane* planes [[buffer(3)]],\n",
+        "    device const float* dry_masses [[buffer(6)]],\n",
+        "    device const float* rest_lengths [[buffer(9)]],\n",
+        "    device float* predicted_positions [[buffer(10)]],\n",
+        "    device float* predicted_orientations [[buffer(11)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_SOLVE_BODY,
+        "\n}\n",
+        "kernel void floki_hair_integrate(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const HairPlane* planes [[buffer(3)]],\n",
+        "    device const float* positions [[buffer(4)]],\n",
+        "    device const float* orientations [[buffer(7)]],\n",
+        "    device const float* predicted_positions [[buffer(10)]],\n",
+        "    device const float* predicted_orientations [[buffer(11)]],\n",
+        "    device float* out_velocities [[buffer(12)]],\n",
+        "    device float* out_angular_vels [[buffer(13)]],\n",
+        "    device float* out_orientations [[buffer(14)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_INTEGRATE_BODY,
+        "\n}\n",
+        "kernel void floki_hair_coulomb_friction(\n",
+        "    constant HairPass& job [[buffer(0)]],\n",
+        "    device const HairBlock* blocks [[buffer(1)]],\n",
+        "    device const HairStrand* strands [[buffer(2)]],\n",
+        "    device const float* dry_masses [[buffer(6)]],\n",
+        "    device const float* predicted_positions [[buffer(10)]],\n",
+        "    device float* out_velocities [[buffer(12)]],\n",
+        "    uint lane_id [[thread_position_in_grid]]) {\n",
+        HAIR_FRICTION_BODY,
+        "\n}\n",
+    ], "\n")
+}
