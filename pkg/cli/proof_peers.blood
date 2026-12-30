@@ -1,0 +1,188 @@
+namespace floki_cli
+
+/// TCP carries both operators' real commands and acknowledgments. The
+/// impairment model runs on the remote command stream inside each peer.
+/// A session uses one absolute deadline, even for partial reads.
+priv const RELAY_TIMEOUT_NS: u64 = 15_000_000_000
+priv const RELAY_CONFIRMATION: u64 = 66
+
+priv fn relay_remaining(deadline: u64) -> u64 fails { floki_core.FlokiError } {
+    let now = std.perf.now_ns()
+    if now >= deadline { fail .Invalid { field: "relay.timeout" } }
+    deadline - now
+}
+
+priv fn relay_wait(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    let events = Vec.with_capacity<std.sys.PollEvent>(1)
+    loop {
+        let wait = relay_remaining(deadline)?
+        if std.sys.Poll.wait(mut poller, mut events, .Some(wait))? > 0 { return }
+        if !poller.was_interrupted() { fail .Invalid { field: "relay.timeout" } }
+    }
+}
+
+priv fn relay_accept(listener: std.os.Fd, deadline: u64)
+    -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    loop {
+        relay_wait(listener, .Readable, deadline)?
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => return move fd,
+            .Err(err) => if err.kind != .WouldBlock { fail err.clone() },
+        }
+    }
+}
+
+priv fn relay_read(fd: std.os.Fd, count: u64, deadline: u64)
+    -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    let buf = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let _ = relay_remaining(deadline)?
+        let left = count - buf.len()
+        match try std.sys.Net.recv_upto(fd, mut buf, left) {
+            .Ok(0) => fail .Invalid { field: "relay.eof" },
+            .Ok(_) => {},
+            .Err(err) => {
+                if err.kind != .WouldBlock { fail err.clone() }
+                relay_wait(fd, .Readable, deadline)?
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn relay_write(fd: std.os.Fd, wire: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    let tx = std.bytes.Bytes.with_capacity(wire.len)
+    tx.push_bytes(wire)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let _ = relay_remaining(deadline)?
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(0) => fail .Invalid { field: "relay.disconnected" },
+            .Ok(n) => sent += n,
+            .Err(err) => {
+                if err.kind != .WouldBlock { fail err.clone() }
+                relay_wait(fd, .Writable, deadline)?
+            },
+        }
+    }
+}
+
+priv fn relay_confirmation(tick: u64, digest: str) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(RELAY_CONFIRMATION)
+    bytes.push_u16_le(tick.to_u16())
+    bytes.push_str(digest)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn relay_request(fd: std.os.Fd, seed: u64, tick: u64, actor: u64, expected: Vec<u8>, deadline: u64)
+    -> ProofInput needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    let wire = relay_read(fd, RELAY_PACKET + RELAY_CONFIRMATION, deadline)?
+    if wire.slice(RELAY_PACKET, wire.len()) != expected {
+        fail .Invalid { field: "relay.peer_confirmation" }
+    }
+    relay_unpack(wire.view_of()[0..RELAY_PACKET], seed, tick, actor)?
+}
+
+/// The caller owns the explicitly bound listener and closes it after one
+/// session. Either station may connect first. The host never supplies a
+/// missing input or discloses a digest before both clients commit to it.
+priv fn relay_host(listener: std.os.Fd, seed: u64)
+    -> (Vec<ProofInput>, ProofTake) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    let deadline = std.perf.now_ns() + RELAY_TIMEOUT_NS
+    std.sys.Net.set_nonblocking(listener, true)?
+    let first = relay_accept(listener, deadline)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = relay_accept(listener, deadline)?
+    defer std.sys.Net.close_quiet(move second)
+    let actor = relay_read(first, 1, deadline)?[0].to_u64()
+    if (actor != 1 && actor != 2) || relay_read(second, 1, deadline)?[0].to_u64() != 3 - actor {
+        fail .Invalid { field: "relay.stations" }
+    }
+    let inputs: Vec<ProofInput> = []
+    let game = relay_game(relay_start(seed))?
+    while game.world.tick < RELAY_TICKS {
+        let tick = game.world.tick
+        let expected = relay_confirmation(tick, relay_digest(game.world))
+        let a = relay_request(first, seed, tick, actor, expected, deadline)?
+        let b = relay_request(second, seed, tick, 3 - actor, expected, deadline)?
+        if actor == 1 { relay_block(mut game, a, b)? } else { relay_block(mut game, b, a)? }
+        relay_write(first, relay_pack(seed, b)?, deadline)?
+        relay_write(second, relay_pack(seed, a)?, deadline)?
+        if actor == 1 {
+            inputs.push(move a)
+            inputs.push(move b)
+        } else {
+            inputs.push(move b)
+            inputs.push(move a)
+        }
+    }
+    let final_ack = relay_confirmation(game.world.tick, relay_digest(game.world))
+    if relay_read(first, RELAY_CONFIRMATION, deadline)? != final_ack ||
+        relay_read(second, RELAY_CONFIRMATION, deadline)? != final_ack {
+        fail .Invalid { field: "relay.final_confirmation" }
+    }
+    let take = relay_finish(game, inputs)?
+    relay_write(first, final_ack, deadline)?
+    relay_write(second, final_ack, deadline)?
+    (move inputs, move take)
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayReceipt {
+    priv actor: u64
+    priv confirmed_tick: u64
+    priv state_blake3: str
+    priv events: Vec<ProofEvent>
+    priv result: str
+}
+
+/// One station supplies only its own stream. All other movement and button
+/// state must arrive from the host, including the final consensus barrier.
+priv fn relay_client(target: std.sys.SocketAddr, seed: u64, actor: u64, inputs: [ProofInput])
+    -> RelayReceipt needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, floki_core.FlokiError } {
+    if actor < 1 || actor > 2 || inputs.len != RELAY_TICKS / RELAY_STRIDE {
+        fail .Invalid { field: "relay.station" }
+    }
+    for i in 0..inputs.len {
+        let _ = relay_unpack(relay_pack(seed, inputs[i])?, seed, i * RELAY_STRIDE, actor)?
+    }
+    let deadline = std.perf.now_ns() + RELAY_TIMEOUT_NS
+    let fd = std.sys.Net.connect(target, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let session = relay_session(relay_start(seed), (actor - 1).to_u8())?
+    let events: Vec<ProofEvent> = []
+    for input in inputs {
+        let tick = input.tick
+        let request = std.bytes.Bytes.new()
+        if tick == 0 { request.push_byte(actor.to_u8()) }
+        request.push_bytes(relay_pack(seed, input)?)
+        request.push_bytes(relay_confirmation(session.confirmed_frame(), session.current_blake3_hex()))
+        relay_write(fd, request.view_of(), deadline)?
+        let wire = relay_read(fd, RELAY_PACKET, deadline)?
+        let remote = relay_unpack(wire, seed, tick, 3 - actor)?
+        let route = relay_route(seed, remote)?
+        for frame in tick..(tick + RELAY_STRIDE) {
+            relay_receive(mut session, relay_sample(input, frame), route, mut events)?
+        }
+        if session.confirmed_frame() != tick + RELAY_STRIDE {
+            fail .Invalid { field: "relay.unconfirmed" }
+        }
+    }
+    let digest = session.current_blake3_hex()
+    let ack = relay_confirmation(session.confirmed_frame(), digest)
+    relay_write(fd, ack, deadline)?
+    if relay_read(fd, RELAY_CONFIRMATION, deadline)? != ack {
+        fail .Invalid { field: "relay.host_confirmation" }
+    }
+    RelayReceipt {
+        actor, confirmed_tick: session.confirmed_frame(), state_blake3: move digest,
+        events: move events, result: std.json.encode(relay_world(session.current_state_bytes())?),
+    }
+}

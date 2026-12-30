@@ -1,0 +1,364 @@
+namespace floki_cli
+
+priv const RELAY_TICKS: u64 = 1200
+priv const RELAY_SAVE: u64 = 480
+priv const RELAY_STRIDE: u64 = 8
+priv const RELAY_LIFT: u64 = 120
+
+/// Each ordered pair of controls is held for eight 240 Hz ticks. The seed
+/// varies the length of the approach in whole 125 mm sections of quay.
+priv fn relay_inputs(seed: u64, alternate: bool) -> Vec<ProofInput> {
+    let inputs: Vec<ProofInput> = []
+    let stop = 512 + (seed % 8) * RELAY_STRIDE
+    for i in 0..(RELAY_TICKS / RELAY_STRIDE) {
+        let tick = i * RELAY_STRIDE
+        for actor in 1u64..=2 {
+            let toward: i64 = if actor == 1 { 1 } else { -1 }
+            let hold = if actor == 1 { tick >= 600 && tick < 1120 } else {
+                !alternate && tick >= 640 && tick < 960
+            }
+            let x = if tick < stop { toward } else if tick >= 1120 { -toward } else { 0 }
+            inputs.push(ProofInput { tick, actor, action: if hold { "hold" } else { "move" }, x })
+        }
+    }
+    inputs
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayWorld {
+    priv seed: u64
+    priv tick: u64 = 0
+    priv west: floki_netcode.PlayerKinematics
+    priv east: floki_netcode.PlayerKinematics
+    priv west_held: bool = false
+    priv east_held: bool = false
+    priv lift: u64 = 0
+    priv engagements: u64 = 0
+    priv boat_mm: i64 = -8000
+}
+
+priv fn relay_start(seed: u64) -> RelayWorld {
+    let x = 10.0 + (seed % 8).to_f64() * 0.125
+    RelayWorld {
+        seed,
+        west: floki_netcode.PlayerKinematics { pos: floki_math.vec3(-x, 0.0, 0.0) },
+        east: floki_netcode.PlayerKinematics { pos: floki_math.vec3(x, 0.0, 0.0) },
+    }
+}
+
+priv fn relay_config() -> floki_netcode.KinematicsConfig {
+    floki_netcode.KinematicsConfig {
+        tick_rate: .Hz240, max_walk_speed: 3.75, ground_accel: 225.0, ground_friction: 0.0,
+    }
+}
+
+priv fn relay_bytes(world: RelayWorld) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(world))
+}
+
+priv fn relay_world(bytes: [u8]) -> RelayWorld fails { floki_core.FlokiError } {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail .Invalid { field: "relay.utf8" } }
+    std.json.decode<RelayWorld>(text) catch { _ => fail .Invalid { field: "relay.world" } }
+}
+
+priv fn relay_move(sample: floki_netcode.PlayerFrameInput) -> floki_netcode.PlayerMoveInput {
+    floki_netcode.PlayerMoveInput { seq: (sample.frame + 1).to_u32(), move_x: sample.axis_x.to_f64() }
+}
+
+/// Each winch has its own reach test. The lock takes half a second to
+/// lift. A two metre boat waits at the sill until the gate clears it.
+priv fn relay_lock(mut world: RelayWorld, west: bool, east: bool) {
+    let engaged = world.west_held && world.east_held
+    world.west_held = west && std.f64.abs(world.west.pos.x + 2.0) <= 0.25
+    world.east_held = east && std.f64.abs(world.east.pos.x - 2.0) <= 0.25
+    if world.west_held && world.east_held {
+        if !engaged { world.engagements += 1 }
+        if world.lift < RELAY_LIFT { world.lift += 1 }
+    } else if world.lift > 0 && (world.boat_mm <= -1000 || world.boat_mm >= 1000) {
+        world.lift -= 1
+    }
+    if world.boat_mm != -1000 || world.lift == RELAY_LIFT { world.boat_mm += 10 }
+    world.tick += 1
+}
+
+/// Rollback restores both poses and the lock, including progress through
+/// the sill. The authority independently queues and steps its two players.
+priv fn relay_predict(bytes: [u8], samples: [floki_netcode.PlayerFrameInput])
+    -> Vec<u8> fails { floki_core.FlokiError } {
+    let world = relay_world(bytes)?
+    let config = relay_config()
+    world.west = floki_netcode.step_player_kinematics(world.west, relay_move(samples[0]), config, [])?
+    world.east = floki_netcode.step_player_kinematics(world.east, relay_move(samples[1]), config, [])?
+    relay_lock(mut world, samples[0].buttons == 1, samples[1].buttons == 1)
+    relay_bytes(world)
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayView {
+    priv actor: u64
+    priv confirmed_tick: u64
+    priv eye: floki_math.Vec3
+    priv target: floki_math.Vec3
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayScene {
+    priv world: RelayWorld
+    priv views: Vec<RelayView>
+}
+
+priv fn relay_view(actor: u64, session: floki_netcode.RollbackSession)
+    -> RelayView fails { floki_core.FlokiError } {
+    let world = relay_world(session.current_state_bytes())?
+    let x = if actor == 1 { world.west.pos.x } else { world.east.pos.x }
+    RelayView {
+        actor, confirmed_tick: session.confirmed_frame(),
+        eye: floki_math.vec3(x, 1.65, 0.0),
+        target: floki_math.vec3(0.0, 0.75, world.boat_mm.to_f64() / 1000.0),
+    }
+}
+
+priv struct RelayGame {
+    priv world: RelayWorld
+    priv server: floki_netcode.AuthoritativeServer
+    priv west: floki_netcode.RollbackSession
+    priv east: floki_netcode.RollbackSession
+    priv events: Vec<ProofEvent> = []
+    priv frames: Vec<ProofFrame> = []
+    priv checkpoint: Vec<u8> = []
+    priv previous_press: Option<floki_netcode.PlayerFrameInput> = .None
+}
+
+priv fn relay_session(world: RelayWorld, player: u8)
+    -> floki_netcode.RollbackSession fails { floki_core.FlokiError } {
+    let config = floki_netcode.RollbackConfig { local_player: player, input_delay: 0 }
+    let bytes = relay_bytes(world)
+    let session = floki_netcode.RollbackSession.new(config, bytes)?
+    if world.tick == 0 { return move session }
+    floki_netcode.RollbackSession.from_checkpoint(session, world.tick, bytes)?
+}
+
+priv fn relay_game(world: RelayWorld) -> RelayGame fails { floki_core.FlokiError } {
+    let server = floki_netcode.AuthoritativeServer.new(relay_config(), [])?
+    server.add_player(1, world.west)?
+    server.add_player(2, world.east)?
+    RelayGame {
+        world: world.clone(), server: move server,
+        west: relay_session(world, 0)?, east: relay_session(world, 1)?,
+    }
+}
+
+priv fn relay_changes(before: RelayWorld, after: RelayWorld, mut events: Vec<ProofEvent>) {
+    let tick = before.tick
+    if before.west_held != after.west_held {
+        events.push(ProofEvent { tick, actor: 1, kind: if after.west_held { "hold" } else { "release" } })
+    }
+    if before.east_held != after.east_held {
+        events.push(ProofEvent { tick, actor: 2, kind: if after.east_held { "hold" } else { "release" } })
+    }
+    if before.engagements != after.engagements {
+        events.push(ProofEvent { tick, actor: 0, kind: "engaged" })
+    }
+    if before.lift < RELAY_LIFT && after.lift == RELAY_LIFT {
+        events.push(ProofEvent { tick, actor: 0, kind: "open" })
+    }
+    if before.boat_mm < 1000 && after.boat_mm >= 1000 {
+        events.push(ProofEvent { tick, actor: 0, kind: "passed" })
+    }
+    if before.lift > 0 && after.lift == 0 {
+        events.push(ProofEvent { tick, actor: 0, kind: "closed" })
+    }
+}
+
+priv fn relay_step(mut game: RelayGame, west: floki_netcode.PlayerFrameInput, east: floki_netcode.PlayerFrameInput)
+    fails { floki_core.FlokiError } {
+    let tick = game.world.tick
+    if tick == 640 { game.previous_press = .Some(east) }
+    // Resubmit the captured movement sequence to the authority. The winch
+    // buttons are read separately from the current frame below.
+    if tick == 1088 {
+        let .Some(stale) = game.previous_press else { fail .Invalid { field: "relay.missing_press" } }
+        if game.server.submit_input(2, relay_move(stale))? { fail .Invalid { field: "relay.stale" } }
+        game.events.push(ProofEvent { tick, actor: 2, kind: "stale_rejected", value: stale.frame.to_i64() })
+    }
+    if !game.server.submit_input(1, relay_move(west))? || !game.server.submit_input(2, relay_move(east))? {
+        fail .Invalid { field: "relay.sequence" }
+    }
+    let acks = game.server.step_tick()?
+    if acks.len() != 2 || acks[0].0 != 1 || acks[1].0 != 2 ||
+        acks[0].1.last_processed_input_seq.to_u64() != tick + 1 ||
+        acks[1].1.last_processed_input_seq.to_u64() != tick + 1 {
+        fail .Invalid { field: "relay.ack" }
+    }
+    let before = game.world.clone()
+    game.world.west = acks[0].1.state.clone()
+    game.world.east = acks[1].1.state.clone()
+    relay_lock(mut game.world, west.buttons == 1, east.buttons == 1)
+    relay_changes(before, game.world, mut game.events)
+}
+
+priv fn relay_block(mut game: RelayGame, west: ProofInput, east: ProofInput)
+    fails { floki_core.FlokiError } {
+    let tick = game.world.tick
+    if tick == RELAY_SAVE { game.checkpoint = relay_bytes(game.world) }
+    let scene = RelayScene {
+        world: game.world.clone(), views: [relay_view(1, game.west)?, relay_view(2, game.east)?],
+    }
+    game.frames.push(ProofFrame { tick, state: std.json.encode(scene) })
+    let to_west = relay_route(game.world.seed, east)?
+    let to_east = relay_route(game.world.seed, west)?
+    for frame in tick..(tick + RELAY_STRIDE) {
+        let a = relay_sample(west, frame)
+        let b = relay_sample(east, frame)
+        relay_step(mut game, a, b)?
+        relay_receive(mut game.west, a, to_west, mut game.events)?
+        relay_receive(mut game.east, b, to_east, mut game.events)?
+    }
+    let digest = relay_digest(game.world)
+    relay_agree(game.west, game.world.tick, digest)?
+    relay_agree(game.east, game.world.tick, digest)?
+    if game.world.tick == RELAY_TICKS {
+        game.events.push(ProofEvent { tick: RELAY_TICKS - 1, actor: 0, kind: "confirmed", value: RELAY_TICKS.to_i64() })
+    }
+}
+
+priv fn relay_play(mut game: RelayGame, inputs: [ProofInput]) fails { floki_core.FlokiError } {
+    if inputs.len != (RELAY_TICKS - game.world.tick) / RELAY_STRIDE * 2 {
+        fail .Invalid { field: "relay.length" }
+    }
+    for i in 0..(inputs.len / 2) {
+        let tick = game.world.tick
+        let seed = game.world.seed
+        let west = relay_unpack(relay_pack(seed, inputs[2 * i])?, seed, tick, 1)?
+        let east = relay_unpack(relay_pack(seed, inputs[2 * i + 1])?, seed, tick, 2)?
+        relay_block(mut game, west, east)?
+    }
+}
+
+priv fn relay_finish(game: RelayGame, inputs: [ProofInput]) -> ProofTake fails { floki_core.FlokiError } {
+    let saved = relay_world(game.checkpoint)?
+    if saved.tick != RELAY_SAVE || saved.seed != game.world.seed || relay_bytes(saved) != game.checkpoint {
+        fail .Invalid { field: "relay.checkpoint" }
+    }
+    let resumed = relay_game(saved)?
+    let index = RELAY_SAVE / RELAY_STRIDE
+    relay_play(mut resumed, inputs[(index * 2)..inputs.len])?
+    let suffix = [event.clone() for event in game.events if event.tick >= RELAY_SAVE]
+    if resumed.events != suffix || resumed.frames != game.frames.slice(index, game.frames.len()) ||
+        resumed.world != game.world {
+        fail .Invalid { field: "relay.replay" }
+    }
+    let take = ProofTake {
+        ticks: RELAY_TICKS, checkpoint_tick: RELAY_SAVE, checkpoint: game.checkpoint.clone(),
+        frames: game.frames.clone(), events: game.events.clone(),
+        result: std.json.encode(game.world), resumed_result: std.json.encode(resumed.world),
+    }
+    check_proof_take(take, inputs)?
+    take
+}
+
+priv fn proof_relay(seed: u64, inputs: [ProofInput]) -> ProofTake fails { floki_core.FlokiError } {
+    proof_inputs_check(inputs, RELAY_TICKS)?
+    let game = relay_game(relay_start(seed))?
+    relay_play(mut game, inputs)?
+    relay_finish(game, inputs)?
+}
+
+/// Independent evidence for the scripted approach, hold and retreat. At
+/// 3.75 m/s the operators cover 1/64 m per tick. The four acceleration
+/// steps cost 1.5 ticks, recovered on braking. Samples are eight apart.
+priv fn relay_expected(seed: u64, tick: u64, alternate: bool) -> RelayWorld {
+    let stop = 512 + seed % 8 * 8
+    let world = relay_start(seed)
+    world.tick = tick
+    let x: f64 = 2.0
+    let speed: f64 = 0.0
+    if tick == 0 {
+        x = world.east.pos.x
+    } else if tick <= stop {
+        x = world.east.pos.x - (tick.to_f64() - 1.5) / 64.0
+        speed = 3.75
+    } else if tick > 1120 {
+        x += ((tick - 1120).to_f64() - 1.5) / 64.0
+        speed = -3.75
+    }
+    world.west.pos.x = -x
+    world.east.pos.x = x
+    world.west.vel.x = speed
+    world.east.vel.x = -speed
+    world.west_held = tick > 600 && tick <= 1120
+    world.boat_mm += std.num.min(tick, 700).to_i64() * 10
+    if !alternate && tick > 640 {
+        world.east_held = tick <= 960
+        world.engagements = 1
+        world.lift = std.num.min(tick - 640, 120) - std.num.min(std.num.max(tick, 960) - 960, 120)
+        if tick > 759 { world.boat_mm += (tick - 759).to_i64() * 10 }
+    }
+    world
+}
+
+priv fn relay_expected_events(seed: u64, alternate: bool) -> Vec<ProofEvent> {
+    let stop = 512 + seed % 8 * 8
+    let events = [
+        ProofEvent { tick: stop, actor: 1, kind: "loss" },
+        ProofEvent { tick: stop + 1, actor: 1, kind: "reordered", value: stop.to_i64() },
+        ProofEvent { tick: stop + 1, actor: 2, kind: "corrected", value: 1 },
+        ProofEvent { tick: 600, actor: 1, kind: "hold" },
+    ]
+    if !alternate {
+        events.push(ProofEvent { tick: 640, actor: 2, kind: "hold" })
+        events.push(ProofEvent { tick: 640, actor: 0, kind: "engaged" })
+    }
+    events.push(ProofEvent { tick: 642, actor: 2, kind: "reordered", value: 640 })
+    if !alternate {
+        events.push(ProofEvent { tick: 642, actor: 1, kind: "corrected", value: 2 })
+        events.push(ProofEvent { tick: 759, actor: 0, kind: "open" })
+        events.push(ProofEvent { tick: 958, actor: 0, kind: "passed" })
+        events.push(ProofEvent { tick: 960, actor: 2, kind: "release" })
+        events.push(ProofEvent { tick: 1079, actor: 0, kind: "closed" })
+    }
+    events.push(ProofEvent { tick: 1088, actor: 2, kind: "stale_rejected", value: 640 })
+    events.push(ProofEvent { tick: 1120, actor: 1, kind: "release" })
+    events.push(ProofEvent { tick: 1199, actor: 0, kind: "confirmed", value: 1200 })
+    events
+}
+
+priv fn check_relay(take: ProofTake, alternate: bool) fails { floki_core.FlokiError } {
+    let saved = relay_world(take.checkpoint)?
+    let seed = saved.seed
+    let inputs = relay_inputs(seed, alternate)
+    check_proof_take(take, inputs)?
+    if take.ticks != RELAY_TICKS || take.checkpoint_tick != RELAY_SAVE ||
+        saved != relay_expected(seed, RELAY_SAVE, alternate) || relay_bytes(saved) != take.checkpoint ||
+        take.events != relay_expected_events(seed, alternate) {
+        fail .Invalid { field: "relay.evidence" }
+    }
+    for frame in take.frames {
+        let scene = std.json.decode<RelayScene>(frame.state) catch { _ => fail .Invalid { field: "relay.scene" } }
+        if scene.world != relay_expected(seed, frame.tick, alternate) || scene.views.len() != 2 ||
+            std.json.encode(scene) != frame.state {
+            fail .Invalid { field: "relay.frame" }
+        }
+        for i in 0..scene.views.len() {
+            let camera = scene.views[i]
+            let x = if i == 0 { scene.world.west.pos.x } else { scene.world.east.pos.x }
+            if camera.actor != i + 1 || camera.confirmed_tick != frame.tick ||
+                camera.eye != floki_math.vec3(x, 1.65, 0.0) ||
+                camera.target != floki_math.vec3(0.0, 0.75, scene.world.boat_mm.to_f64() / 1000.0) {
+                fail .Invalid { field: "relay.view" }
+            }
+        }
+    }
+    let final_world = relay_world(std.bytes.of_str(take.result))?
+    if final_world != relay_expected(seed, RELAY_TICKS, alternate) || std.json.encode(final_world) != take.result {
+        fail .Invalid { field: "relay.outcome" }
+    }
+    // Signed zeros compare equal as numbers but yield distinct confirmed
+    // bytes. Compare the entire recorded take with a fresh simulation.
+    if take != proof_relay(seed, inputs)? {
+        fail .Invalid { field: "relay.confirmed_bytes" }
+    }
+}
