@@ -134,6 +134,21 @@ The [NPR inspector](npr_dxil.blood) checks a separate, fixed kernel. Both sets o
 
 Run `blood --frozen test pkg/gpu/npr_tests.blood` for parser tests with synthetic inputs. Follow the [Vulkan build guide](vulkan/README.md) to check actual compiler outputs on a Windows build host. Neither step opens a device.
 
+## Run a solver on Apple silicon
+
+On the main thread, provide `std.Unsafe`, then `floki_gpu.apple_probe.Runtime`, `Metal`, `RayMetal` and `SolverCounters` from that namespace. Call [`apple_probe.run_solver(options, plan)`](apple_solver_dispatch.blood) with a sealed `.MetalSource` [plan](solver_dispatch.blood). Use [`QueryOptions`](apple_query.blood) to grant hardware access, select the expected registry ID of the default device and cap total Metal memory in bytes. Access defaults to disabled. The recorder checks Metal 3 support and the live budget, compiles the plan's in-memory source with safe math and creates one pipeline per entry. Each program identifies that source by digest and byte count. The reflection digest is empty.
+
+The [recorder](apple_solver_commands.blood) binds Metal slots 0 through 13 directly, including the plan's 256-byte-aligned uniform offsets, and dispatches 64 threads along X per group. It fences each compute encoder and copies each requested checkpoint into its packed range before another pass can overwrite the source. [Shared buffers](apple_solver_storage.blood) stay resident across batches of up to 128 passes. A private shared event signals the cumulative dispatch count. Only a completed command with the expected event value permits readback.
+
+Use `report.completion` for the verified bytes, program identities and ordered dispatches. [Counter collection](apple_solver_counters.blood) prefers compute stage boundaries, then dispatch boundaries. Each available clock records raw GPU ticks and a frequency calibrated with paired CPU and GPU samples. Unsupported counters leave `clock` empty. A failed sample or command fails the run. [Host timings](apple_solver_timing.blood) report nanoseconds separately. The wait includes submission and GPU completion, so adding GPU time to it double counts work. `buffer_bytes` charges allocated Metal buffers and `peak_bytes` is sampled total usage including the baseline.
+
+After `blood pkg fetch` and `blood --frozen check`, run the [dispatch controls](apple_solver_dispatch_tests.blood) and [clock controls](apple_solver_timing_tests.blood) with `BLOOD_NO_VERDICT_CACHE=1`. The second command requires an authorized Apple silicon device. It checks all 67 sentinel words, rejects the altered arithmetic against the original reference and checks a checkpoint followed by 128 overwrites. Run it in a dedicated process. The storage test compares live Metal allocations against a warmed baseline after successful releases and late budget failures.
+
+```sh
+blood --frozen --read-only-store test --release --engine native pkg/gpu/apple_solver_dispatch_tests.blood pkg/gpu/apple_solver_timing_tests.blood -k "Metal solver CPU"
+blood --frozen --read-only-store test --release --engine native pkg/gpu/apple_solver_dispatch_tests.blood -k "Metal solver device"
+```
+
 ## Check inline ray queries
 
 The [query generator](vk_query_shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2_query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.

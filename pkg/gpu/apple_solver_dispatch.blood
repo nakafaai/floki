@@ -1,0 +1,131 @@
+namespace floki_gpu.apple_probe
+
+priv const SOLVER_WIDTH: u64 = 64
+priv const SOLVER_BATCH: u64 = 128
+
+priv fn solver_preflight(plan: floki_gpu.SolverPlan, memory: MemorySample) -> Reservation
+    fails { ProbeError, floki_gpu.SolverError } {
+    if plan.target != .MetalSource { fail .Source }
+    plan.validate(floki_gpu.Budget {
+        limit_bytes: memory.limit, current_bytes: memory.current, reserve_bytes: 0,
+    })?
+    let cost = Reservation { baseline: memory.current, peak: memory.current }
+    for b in plan.buffers { admit_buffer(cost, memory, .Buffer, b.bytes)? }
+    admit_buffer(cost, memory, .Output, plan.readback_bytes)?
+    cost
+}
+
+priv fn solver_threads(limits: Size, pipeline_limit: u64) fails { ProbeError } {
+    if limits.width < SOLVER_WIDTH || limits.height == 0 || limits.depth == 0 || pipeline_limit < SOLVER_WIDTH {
+        fail .Invalid { at: .Pipeline }
+    }
+}
+
+priv fn solver_identity(plan: floki_gpu.SolverPlan, entry: str) -> floki_gpu.DxComputeIdentity {
+    // MSL is the admitted artifact. Metal does not return the compiled bytes.
+    floki_gpu.DxComputeIdentity {
+        program: entry.clone(), entry: entry.clone(), source_digest: plan.source_digest.clone(),
+        reflection_digest: "", artifact_digest: plan.source_digest.clone(), artifact_bytes: plan.source.len(),
+    }
+}
+
+priv fn solver_checkpoint(outputs: [floki_gpu.SolverOutput], first: u64, pass: u64) -> u64 {
+    let end = first
+    while end < outputs.len() && outputs[end].after == pass { end += 1 }
+    end
+}
+
+/// Evidence for one synchronous, verified submission to the system Metal device.
+pub struct SolverReport {
+    pub registry_id: u64
+    pub adapter_name: str
+    pub baseline_bytes: u64
+    pub buffer_bytes: u64
+    pub peak_bytes: u64
+    pub timing: SolverTiming
+    pub completion: floki_gpu.SolverCompletion
+}
+
+priv fn solver_session(options: QueryOptions, plan: floki_gpu.SolverPlan, scale: MachTimebase)
+    -> SolverReport needs { Runtime, Metal, RayMetal, SolverCounters, std.Unsafe }
+    fails { ProbeError, floki_gpu.SolverError } {
+    let .Some(pool) = Runtime.push() else { fail .Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let .Some(device) = Metal.device() else { fail .UnsupportedDevice }
+    defer Runtime.release(device)
+    selectors(device, [
+        c"supportsFamily:", c"registryID", c"name", c"maxThreadsPerThreadgroup", c"maxBufferLength",
+        c"recommendedMaxWorkingSetSize", c"currentAllocatedSize", c"newBufferWithLength:options:",
+        c"newCommandQueue", c"newFence", c"newSharedEvent", c"newLibraryWithSource:options:error:",
+        c"newComputePipelineStateWithFunction:error:",
+    ])?
+    if !Metal.supports(device, METAL_3) { fail .UnsupportedDevice }
+    let registry_id = Metal.registry_id(device)
+    if registry_id == 0 { fail .Invalid { at: .Device } }
+    if options.registry_id is .Some(expected) && expected != registry_id {
+        fail .Registry { expected, actual: registry_id }
+    }
+    let name = device_adapter_name(device)?
+    let adapter_name = std.text.from_utf8_slice(name) catch { _ => fail .Invalid { at: .Device } }
+    let memory = MetalMemory { device, cap: options.working_set_cap }
+    let cost = solver_preflight(plan, memory_sample(memory))?
+    let .Some(queue) = Metal.queue(device) else { fail .Missing { at: .Queue } }
+    defer Runtime.release(queue)
+    selectors(queue, [c"commandBuffer"])?
+    let .Some(gate) = Metal.event(device) else { fail .Missing { at: .Event } }
+    defer Runtime.release(gate)
+    selectors(gate, [c"signaledValue"])?
+    if Metal.signaled(gate) != 0 { fail .Invalid { at: .Event } }
+    let host = QueryDevice { memory, queue, gate }
+    let submitted = plan.dispatch_count()
+    let samples = solver_samples(device, std.num.min(submitted, SOLVER_BATCH))?
+    defer release_samples(samples)
+    let sampling = match samples { .None => SolverSampling.Unavailable, .Some(s) => s.mode }
+    let timing = SolverTiming { sampling }
+    let storage = solver_storage(memory, mut cost, plan.readback_bytes)?
+    defer release_solver(storage)
+    let compile = SolverCounters.now()
+    let programs = solver_compile(device, plan, mut storage)?
+    timing.compile_ns = solver_elapsed(scale, compile, SolverCounters.now())?
+    let upload = SolverCounters.now()
+    solver_upload(memory, mut cost, plan, mut storage)?
+    timing.upload_ns = solver_elapsed(scale, upload, SolverCounters.now())?
+    let trace = SolverTrace { dispatches: Vec.with_capacity<floki_gpu.SolverDispatch>(submitted) }
+    while trace.completed < submitted {
+        solver_batch(host, plan, storage, samples, scale, mut cost, mut trace, mut timing)?
+    }
+    if samples.is_some() { solver_clocks(mut trace, solver_anchor(device, scale)?)? }
+    if trace.next_output != plan.outputs().len() { fail .Readback }
+    let read = SolverCounters.now()
+    let readback = solver_readback(storage.staging, plan.readback_bytes)?
+    timing.readback_ns = solver_elapsed(scale, read, SolverCounters.now())?
+    let verify = SolverCounters.now()
+    let readback_digest = std.enc.hex_32(std.hash.blake3(readback.view_of()))
+    let completion = floki_gpu.SolverCompletion {
+        target: .MetalSource, plan_digest: plan.digest().to_owned(), submitted, completed: trace.completed,
+        programs, dispatches: move trace.dispatches, readback, readback_digest,
+    }
+    plan.verify(completion)?
+    timing.verify_ns = solver_elapsed(scale, verify, SolverCounters.now())?
+    SolverReport {
+        registry_id, adapter_name, baseline_bytes: cost.baseline, buffer_bytes: cost.owned,
+        peak_bytes: cost.peak, timing, completion,
+    }
+}
+
+/// Supply consent and, optionally, the expected registry ID and an absolute
+/// working set cap. Only a sealed Metal plan can enter the native recorder.
+pub fn run_solver(options: QueryOptions, plan: floki_gpu.SolverPlan) -> SolverReport
+    needs { Runtime, Metal, RayMetal, SolverCounters, std.Unsafe } fails { ProbeError, floki_gpu.SolverError } {
+    options.validate()?
+    if std.os.target() is .MacOs {
+        if std.os.host_arch_raw() != .Some(.Aarch64) { fail .UnsupportedHost }
+        render_owner()?
+        check_layout()?
+        let start = SolverCounters.now()
+        let scale = solver_timebase()?
+        let report = solver_session(options, plan, scale)?
+        report.timing.wall_ns = solver_elapsed(scale, start, SolverCounters.now())?
+        report
+    } else { fail .UnsupportedHost }
+}
