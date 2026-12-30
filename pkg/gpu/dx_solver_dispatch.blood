@@ -21,6 +21,8 @@ priv struct DxSolverWork {
     modules: Vec<DxSolverModule>
     packing: DxSolverPacking
     views: DxSolverViews
+    windows: Vec<DxSolverWindow>
+    batched: bool
 }
 
 priv struct DxSolverResult {
@@ -31,7 +33,8 @@ priv struct DxSolverResult {
 }
 
 priv fn dx_solver_execute(mut owner: DxQueryOwner, request: DxQueryRequest, plan: SolverPlan, work: DxSolverWork,
-    kernel: u64, dxgi: u64, d3d12: u64, event: DxQueryEvent)
+    kernel: u64, dxgi: u64, d3d12: u64, event: DxQueryEvent,
+    reset: (DxQueryOwner, DxFrameQueue) -> Result<(), DxQueryFault>)
     -> DxSolverResult needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxSolverCalls }
     fails { DxQueryFault } {
     let (device, adapter, serialize) = dx_compute_device(mut owner, request.adapter_index, dxgi, d3d12)?
@@ -41,31 +44,44 @@ priv fn dx_solver_execute(mut owner: DxQueryOwner, request: DxQueryRequest, plan
         let pso = dx_query_pipeline(mut owner, device, signature, module.code.view_of())?
         pipelines.push(pso.address)
     }
-    let submission = dx_compute_submission(mut owner, device)?
+    let submission = dx_solver_queue(mut owner, device)?
     let packing = work.packing
-    let queries = dx_solver_queries(mut owner, device, packing.count)?
+    let slots = dx_solver_query_slots(work.windows.view_of(), packing)?
+    let queries = dx_solver_queries(mut owner, device, slots)?
     let buffers = dx_solver_buffers(mut owner, device, plan, packing.bytes)?
     let table = dx_solver_bindings(mut owner, device, plan, work.views, buffers)?
     let upload_start_ns = std.perf.now_ns()
     dx_solver_upload(plan, buffers.upload)?
     let upload_end_ns = std.perf.now_ns()
     let commands = DxSolverCommands { signature: signature.address, pipelines, table, queries: queries.address, packing }
-    let events = dx_solver_record(submission.commands, plan, buffers, work.views.indices.view_of(), commands)?
-    let before = dx_solver_calibrate(submission.queue, kernel)?
-    let queue = dx_query_submit_observed(mut owner, device, submission, event, true)?
-    // The opening calibration supplies the required raw tick frequency.
-    // Without an independent closing sample only the host span is known.
-    let after = (try dx_solver_calibrate(submission.queue, kernel)).ok()
+    let recording = DxSolverRecording { events: Vec.with_capacity<SolverDispatch>(plan.dispatch_count()) }
+    let observations = Vec.with_capacity<DxSolverObservation>(work.windows.len())
+    for window in work.windows {
+        if window.first != 0 { reset(owner, submission)? }
+        dx_solver_record(submission.work.commands, plan, buffers, work.views.indices.view_of(), commands, window, mut recording)?
+        let before = dx_solver_calibrate(submission.work.queue, kernel)?
+        let queue = if work.batched {
+            dx_solver_submit(mut owner, device, mut submission, event)?
+        } else {
+            dx_query_submit_observed(mut owner, device, submission.work, event, true)?
+        }
+        // A missing closing sample cannot supply a host projection.
+        let after = (try dx_solver_calibrate(submission.work.queue, kernel)).ok()
+        observations.push(DxSolverObservation { window, before, after, queue })
+    }
+    if owner.pending || recording.output != plan.outputs.len() { fail .Layout }
     let readback_start_ns = std.perf.now_ns()
     let bytes = dx_compute_readback(buffers.readback)?
     let readback_end_ns = std.perf.now_ns()
     let capture = DxSolverCapture {
-        upload_start_ns, upload_end_ns, readback_start_ns, readback_end_ns, before, after, queue,
+        upload_start_ns, upload_end_ns, readback_start_ns, readback_end_ns, observations,
     }
+    let DxSolverRecording { events, output: _ } = move recording
     DxSolverResult { adapter, capture, events, bytes }
 }
 
-priv fn dx_solver_hardware(request: DxQueryRequest, plan: SolverPlan, work: DxSolverWork, mut cleanup: DxQueryCleanup)
+priv fn dx_solver_hardware(request: DxQueryRequest, plan: SolverPlan, work: DxSolverWork, mut cleanup: DxQueryCleanup,
+    reset: (DxQueryOwner, DxFrameQueue) -> Result<(), DxQueryFault>)
     -> DxSolverResult needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxSolverCalls }
     fails { DxQueryFault } {
     dx_query_timeout(request.timeout_ms)?
@@ -81,7 +97,7 @@ priv fn dx_solver_hardware(request: DxQueryRequest, plan: SolverPlan, work: DxSo
     let d3d12 = dx_load(.D3d12) catch { error => fail .Loader { error } }
     defer dx_query_unload(d3d12, 2, mut cleanup)
     let owner = DxQueryOwner {}
-    let result = try dx_solver_execute(mut owner, request, plan, work, kernel, dxgi, d3d12, event)
+    let result = try dx_solver_execute(mut owner, request, plan, work, kernel, dxgi, d3d12, event, reset)
     cleanup.retained = owner.pending
     dx_query_retire(move owner)
     result?
@@ -90,18 +106,24 @@ priv fn dx_solver_hardware(request: DxQueryRequest, plan: SolverPlan, work: DxSo
 priv fn dx_solver_report(plan: SolverPlan, work: DxSolverWork, move result: DxSolverResult)
     -> DxSolverReport fails { SolverError } {
     let DxSolverResult { adapter, capture, events, bytes } = move result
-    let calibration = capture.before.calibration
+    if capture.observations.is_empty() || capture.observations.len() != work.windows.len() { fail .Incomplete }
+    for i in 0..work.windows.len() {
+        let observed: view DxSolverObservation = capture.observations[i]
+        if observed.window != work.windows[i] { fail .Schedule }
+    }
+    let calibration = capture.observations[0].before.calibration
+    let final_queue = capture.observations[capture.observations.len() - 1].queue
     if bytes.len() != work.packing.bytes { fail .Readback }
     dx_solver_clocks(mut events, bytes.view_of()[work.packing.offset..], calibration.frequency)?
     bytes.truncate(plan.readback_bytes)
     let readback_digest = solver_hash(bytes)
     let programs = [module.identity.clone() for module in work.modules]
     let completion = SolverCompletion {
-        target: .Dxil, plan_digest: plan.digest.clone(), submitted: capture.queue.fence, completed: capture.queue.completed,
+        target: .Dxil, plan_digest: plan.digest.clone(), submitted: final_queue.fence, completed: final_queue.completed,
         programs, dispatches: events, readback: bytes, readback_digest,
     }
     plan.verify(completion)?
-    let timeline = dx_solver_timeline(move capture, completion.dispatches.view_of())?
+    let timeline = dx_solver_timeline(move capture, completion.dispatches.view_of(), work.batched)?
     DxSolverReport { adapter, calibration, timeline, committed_bytes: work.packing.committed, completion }
 }
 
@@ -111,20 +133,40 @@ priv fn dx_solver_report(plan: SolverPlan, work: DxSolverWork, move result: DxSo
 pub fn solver_windows(request: DxQueryRequest, plan: SolverPlan) -> DxSolverReport
     needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCompiler, DxSolverCalls }
     fails { DxSolverFailure } {
+    // The single-list API has no allocator-reset capability.
+    dx_solver_run(request, plan, false, { _, _ => .Err(.Layout) })?
+}
+
+/// Submit whole ticks in windows of at most 128 dispatches. The timeout
+/// applies to each fence. As for solver_windows, exit the isolated process
+/// on retained_in_flight. No partial completion is returned on failure.
+pub fn solver_windows_batched(request: DxQueryRequest, plan: SolverPlan) -> DxSolverReport
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCompiler, DxSolverCalls, DxFrameCalls }
+    fails { DxSolverFailure } {
+    dx_solver_run(request, plan, true, { owner, queue => try dx_frame_reset(owner, queue) })?
+}
+
+priv fn dx_solver_run(request: DxQueryRequest, plan: SolverPlan, batched: bool,
+    reset: (DxQueryOwner, DxFrameQueue) -> Result<(), DxQueryFault>)
+    -> DxSolverReport needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCompiler, DxSolverCalls }
+    fails { DxSolverFailure } {
     if !request.allow_hardware { fail .Disabled }
     if plan.target != .Dxil { fail .Plan { error: .Source } }
     plan.validate(request.budget) catch { error => fail .Plan { error } }
     let packing = dx_solver_packing(plan.readback_bytes, plan.dispatch_count(), plan.committed_bytes(), request.budget) catch {
         error => fail .Plan { error }
     }
+    let windows = if batched {
+        dx_solver_windows(plan) catch { error => fail .Plan { error } }
+    } else { Vec.filled<DxSolverWindow>(1, DxSolverWindow { first: 0, end: plan.dispatch_count() }) }
     let modules = dx_solver_compile(plan) catch { failure => fail .Compile { failure } }
     for pass in plan.passes {
         dx_solver_match(plan, pass, modules[pass.program].layout) catch { error => fail .Plan { error } }
     }
     let views = dx_solver_views(plan) catch { error => fail .Plan { error } }
-    let work = DxSolverWork { modules, packing, views }
+    let work = DxSolverWork { modules, packing, views, windows, batched }
     let cleanup = DxQueryCleanup {}
-    let result = try dx_solver_hardware(request, plan, work, mut cleanup)
+    let result = try dx_solver_hardware(request, plan, work, mut cleanup, reset)
     let finished = dx_query_finish(move result, cleanup) catch { failure => fail .Device { failure } }
     dx_solver_report(plan, work, move finished) catch { error => fail .Readback { error } }
 }
