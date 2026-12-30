@@ -1,27 +1,29 @@
 # Wheeled vehicles, aircraft flight dynamics, and Archimedes marine vessels
 
-`floki_vehicle` is a Layer 3 zero-capability (`caps: []`) Pure Blood library for land, air, and marine 6-DoF vehicle dynamics built on `floki_core`, `floki_math`, `floki_rigid`, and `floki_graph`. All modules use double-precision (`f64`) rigid-body integration, validate physical parameters strictly with `floki_core.FlokiError`, export `floki_graph.TransformMm` / `CellCoord` world-partition poses, and produce bit-exact BLAKE3 replay digests.
+`floki_vehicle` is a [Layer 4](../../docs/adr/0002-unified-game-cinema-companion.md) Pure Blood library with no host capabilities. Its procedural APIs integrate wheeled chassis, aircraft and vessels in double precision. They use `floki_core`, `floki_math`, `floki_rigid` and `floki_graph` for errors, geometry, rigid-body operations and world-partition poses.
+
+Callers supply the step duration, controls and environmental samples. The tests exercise 240 Hz stepping and longer flight and marine trajectories at 120 Hz. Tracked vehicles are outside this package’s scope. The [game driving controller](../game/interact.blood) uses its own bicycle model.
 
 ## Coordinate convention
 
-All vehicle domains share Floki's right-handed Y-up body frame:
+All three domains use Floki's right-handed Y-up body frame.
 
 - `+X` forward (nose / bow), `+Y` up (roof / dorsal / deck), `+Z` right (starboard).
-- Positive pitch (`+Z`) raises the nose/bow; positive roll (`+X`) drops the right/starboard side; positive yaw (`+Y`) turns left (`-Z`), and negative yaw turns right/starboard (`+Z`).
+- Positive pitch (`+Z`) raises the nose or bow. Positive roll (`+X`) drops the right side. Positive yaw (`+Y`) turns left (`-Z`), and negative yaw turns right (`+Z`).
 
 ## Pacejka MF5.2 / PAC2002 combined-slip tire model
 
-[tire.blood](tire.blood) implements pure-slip and combined-slip tire forces (`TireParams`, `TireContactState`, `TireForces`, `SurfaceKind`):
+[tire.blood](tire.blood) implements pure-slip and combined-slip tire forces (`TireParams`, `TireContactState`, `TireForces`, `SurfaceKind`).
 
 - Pure longitudinal `F_x0(kappa, F_z)` and pure lateral `F_y0(alpha, F_z)` Magic Formula curves with vertical load sensitivity `mu(F_z)` and surface friction/rolling-resistance multipliers (`Asphalt`, `WetAsphalt`, `Gravel`, `Snow`, `Ice`).
 - PAC2002 cosine combined-slip weighting (`G_xa`, `G_yk`) paired with strict friction-ellipse enforcement (`sqrt((F_x/D_x)^2 + (F_y/D_y)^2) <= 1.0`).
-- Exponential relaxation-length transient slip lag and low-speed velocity floor (`v_denom = max(|v_x|, low_speed_epsilon_mps)`) for zero-oscillation braking to standstill, plus pneumatic-trail self-aligning torque `M_z`.
+- Exponential relaxation-length transient slip lag and low-speed velocity floor (`v_denom = max(|v_x|, low_speed_epsilon_mps)`) for braking near standstill, plus pneumatic-trail self-aligning torque `M_z`.
 - Both shape factors must be in `(0, 2]` so the pure curves retain the sign of slip. An axis with at most `1e-12 N` of grip transmits no combined force, including viscous damping.
-- Presets: `TireParams.sport_asphalt()`, `TireParams.offroad_allterrain()`, and `TireParams.drift_street()`.
+- The three presets are `TireParams.sport_asphalt()`, `TireParams.offroad_allterrain()`, and `TireParams.drift_street()`.
 
 ## Multi-wheel suspension, drivetrain, differential, and ABS/TCS/ESC
 
-[wheeled.blood](wheeled.blood) provides a 6-DoF N-wheel vehicle solver (`WheeledVehicleConfig`, `WheelSpec`, `WheelState`, `DrivetrainConfig`, `DifferentialKind`, `VehicleInput`, `WheeledVehicle`, `GroundSample`):
+[wheeled.blood](wheeled.blood) provides a 6-DoF N-wheel vehicle solver (`WheeledVehicleConfig`, `WheelSpec`, `WheelState`, `DrivetrainConfig`, `DifferentialKind`, `VehicleInput`, `WheeledVehicle`, `GroundSample`).
 
 - Arbitrary N-wheel topologies with presets for 4-wheel RWD sedan (`sport_sedan_4w`), 6x6 truck (`truck_6x6`), 8x8 armored carrier (`armored_8x8`), and 2-wheel motorcycle (`motorcycle_2w`).
 - Asymmetric bump/rebound spring-damper struts, progressive bump-stops, axle anti-roll bars, and Ackermann steering geometry (`atan(L / (R +/- W/2))`).
@@ -31,7 +33,7 @@ All vehicle domains share Floki's right-handed Y-up body frame:
 
 ## Multi-surface aircraft aerodynamics and 6-DoF RK4 flight dynamics
 
-[aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`):
+[aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`).
 
 - International Standard Atmosphere (`isa_air_density`) covering troposphere lapse and lower-stratosphere exponential decay.
 - Local panel airspeed `v_local = v_cm + omega x r_cp - v_wind`, exact angle of attack `alpha = atan2(-v_up, v_forward)`, pre-stall `2*pi` linear lift slope, smooth stall break, post-stall flat-plate `sin(2*alpha)` lift, induced drag `C_L^2 / (pi * AR * e)`, parasitic drag `C_D0`, and control surface deflections (ailerons, elevator, rudder, flaps).
@@ -40,18 +42,24 @@ All vehicle domains share Floki's right-handed Y-up body frame:
 
 ## Archimedes marine buoyancy and hydrodynamics
 
-[marine.blood](marine.blood) provides pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`):
+[marine.blood](marine.blood) provides pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`).
 
 - Wave surface abstraction (`WaterSurfaceSample` with height, normal, and orbital velocity) plus progressive gravity-wave helper (`plane_wave`).
 - Pontoons use submerged cell volumes, anisotropic drag and entry damping. Closed, outward-wound meshes integrate signed vertical columns for volume and all three first moments. Upward buoyancy acts at the displaced-volume centroid. Mixed hulls add the two contributions, so model distinct volumes.
 - `step_with_water` samples the three corners and three edge midpoints of each triangle. Four subtriangles approximate the wave with piecewise-linear height and flow. Subdivide the hull to resolve shorter waves. `step_with_samples` accepts one sample per pontoon followed by optional groups of six per triangle (A, B, C, AB, BC, CA). Without these groups the stern sample defines uniform mesh water.
-- Mesh resistance uses leading-panel dynamic pressure at the clipped centroid, relative to local water velocity including the hull’s angular motion. Newly wet area adds normal momentum flux estimated from the previous depth on the local tangent plane. This is a panel approximation without skin friction or a wake solver.
+- Mesh resistance uses dynamic pressure on leading panels. The relative velocity at each clipped centroid accounts for local water flow, hull translation and hull rotation. Newly wet area adds normal momentum flux estimated from the previous depth on the local tangent plane. This is a panel approximation without skin friction or a wake solver.
 - Both representations support wetted angular damping, submerged propeller thrust and a propwash-coupled stern rudder.
+
+## Replay
+
+[replay.blood](replay.blood) defines a versioned BLAKE3 identity for each vehicle domain. The digest includes the ordered configuration, simulation clock, motion, controller state, wind, contact history and telemetry as applicable. It encodes binary64 values in little-endian order and normalizes signed zero. Version 2 changes the previous digest values. Record control inputs, terrain and water samples separately to reproduce future steps.
 
 ## Verification
 
-Run the vehicle unit and physics verification suite after syncing the workspace with `blood --frozen check`:
+From the workspace root, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results and run the native vehicle suite.
 
 ```sh
-blood --frozen --read-only-store test pkg/vehicle --release --engine native
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store test --release --engine native pkg/vehicle
 ```
