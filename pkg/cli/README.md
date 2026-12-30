@@ -8,6 +8,14 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+## Record a decision and replay both outcomes
+
+Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `escape` does not exist. The command records the player's route and an alternate decision at the same seed. It restores a checkpoint in each simulation and checks the resulting state against continuous play. The JSON response includes `plan_sha256`. Keep this value separately from the directory.
+
+Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof_command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
+
+Choose `fps-horror`, `metroidvania`, `rts-city`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
@@ -22,7 +30,7 @@ During each active tick the [contact measurement](torture_cloth_metrics.blood) i
 
 ## Built-in module help
 
-Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
+Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `proof`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters with units and ranges, commands, and one verified example. The `--json` option returns the same structured `HelpTopic` record. An unknown topic exits 2 and includes a `"fix"` field in JSON mode.
 
 ## Replay the signal house escape
 
