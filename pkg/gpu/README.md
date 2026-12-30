@@ -265,7 +265,9 @@ Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_re
 
 [FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
 
-[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines, at most 65,535 groups of 64 pixels and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+
+A strip can cover up to 8,388,480 pixels and 67,108,864 primary paths per shutter phase. For a full 3840 by 2160 sensor use `first_row: 0` and `rows: 2160`. Four samples per phase take two dispatches and eight take four. Either choice totals 129,600 groups and 265,420,800 readback bytes per phase. For other widths, count the final partial group of each tile separately. The camera budget also covers the scene, acceleration structures and scratch storage.
 
 ## Visibility Buffer GPU ABI and compute shaders
 
