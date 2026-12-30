@@ -49,11 +49,126 @@ test "film strip intervals and group capacity are checked without overflowing" {
     assert (try s.pixel_count()).is_err()
     s.samples = 1
     s.rows = 512
+    assert s.pixel_count()? == 4194304
+    s.rows = 1024
     assert (try s.pixel_count()).is_err()
+    s.rows = 1023
+    assert s.pixel_count()? == 8380416
     s.rows = 511
     assert s.pixel_count()? == 4186112
     s.width = std.u32.MAX
     assert (try s.pixel_count()).is_err()
+}
+
+// Inspect the actual packed camera headers without allocating a readback.
+// Each dispatch has separate colour and moment planes at its UAV offset.
+priv fn check_film_tiles(scene: FilmScene, strip: FilmStrip, layout: DxQueryLayout) needs { std.Unsafe } {
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let base = arena.alloc_bytes(layout.upload, 16)
+    film_pack(base, layout, scene, strip, 2048)
+    let rows = std.ffi.Ptr.from_raw<[u32; 4]>(base + layout.rays)
+    assert rows.read_at(1) == [strip.sample_start, strip.samples, strip.seed, 1]
+    let headers = std.ffi.Ptr.from_raw<[u32; 4]>(base + layout.device_input)
+    let start: u64 = 0
+    let groups: u64 = 0
+    let width = strip.width.to_u64()
+    for i in 0..(1 + (layout.upload - layout.device_input) / 16) {
+        let tile = if i == 0 { rows.read_at(0) } else { headers.read_at(i - 1) }
+        let span = tile[3].to_u64()
+        assert tile[0] == strip.width && tile[1] == strip.height && span > 0 && span % width == 0
+        assert tile[2].to_u64() * width == strip.first_row.to_u64() * width + start
+        assert span <= 65535 * 64 && span * strip.samples.to_u64() <= 16777216
+        assert span == std.num.min(layout.tile_pixels, layout.output / 32 - start)
+        groups += (span + 63) / 64
+        start += span
+    }
+    assert groups == layout.groups.to_u64()
+    assert start == width * strip.rows.to_u64() && start * 32 == layout.output
+}
+
+test "a full 4K shutter exposes four consecutive phases at four or eight samples" {
+    let scene = film_test_plate()
+    let budget = Budget { current_bytes: 0, reserve_bytes: 0, limit_bytes: 2147483648 }
+    for samples in [4u32, 8] {
+        let first = FilmStrip { width: 3840, height: 2160, first_row: 0, rows: 2160, samples, seed: 493 }
+        assert first.pixel_count()? == 8294400
+        film_intervals(first, 4)?
+        for i in 0..4 {
+            let strip = film_phase(first, i.to_u32())
+            assert strip.sample_start == i.to_u32() * samples
+            let layout = film_layout(scene, strip, budget)?
+            assert layout.groups == 129600 && layout.output == 265420800
+            assert layout.tile_pixels == (if samples == 4 { 4193280 } else { 2096640 })
+            assert layout.device_input == 576 && layout.upload == (if samples == 4 { 592 } else { 624 })
+            assert dx_query_io_bytes(layout)? == 530972672
+            provide { std.Unsafe } { check_film_tiles(scene, strip, layout) }
+        }
+        first.samples = 9
+        assert (try first.pixel_count()).is_err()
+    }
+}
+
+test "a narrow last ray tile skips padded lanes and preserves absolute pixel tags" {
+    let scene = film_test_plate()
+    let strip = FilmStrip { width: 3837, height: 2160, first_row: 3, rows: 2157, samples: 1, seed: 493 }
+    let layout = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    assert layout.groups.to_u64() > (strip.pixel_count()? + 63) / 64
+    let first = 3837u64 * 1093
+    let last = 3837u64 * (2157 - 1093)
+    assert layout.groups == strip.group_count()?
+    assert strip.group_count()?.to_u64() == (first + 63) / 64 + (last + 63) / 64
+    assert (try FilmStrip { samples: 0, ..strip }.group_count()).is_err()
+    provide { std.Unsafe } { check_film_tiles(scene, strip, layout) }
+    let program = film_slang()
+    assert program.contains("if (lane >= tile.w) return;")
+    assert program.contains("uint pixel = lane + tile.z * tile.x;")
+    assert program.contains("hits[tile.w + lane] = ")
+}
+
+test "4K camera command recording replaces each header and advances by both output planes" {
+    let scene = film_test_plate()
+    let strip = FilmStrip { width: 3840, height: 2160, first_row: 0, rows: 2160, samples: 8, seed: 493 }
+    let layout = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    provide { std.Unsafe } {
+        provide { DxComputeTraceCalls, DxQueryCalls } {
+            let arena = std.arena.SlabArena.new()
+            defer std.arena.SlabArena.free(move arena)
+            let log = std.ffi.MutPtr.from_raw<DxTraceLog>(arena.alloc_bytes(std.mem.size_of<DxTraceLog>(), 8))
+            log.write(DxTraceLog { data: arena.alloc_bytes(2048 * 48, 8) })
+            let list = DxQueryObject { step: .Commands, address: log.raw(), table: dx_trace_compute_table(mut arena) }
+            let buffers = DxQueryBuffers {
+                upload: dx_trace_compute_buffer(1, layout.upload), source: dx_trace_compute_buffer(2, layout.device_input),
+                blas: dx_trace_compute_buffer(3, 0), tlas: dx_trace_compute_buffer(4, 0), scratch: dx_trace_compute_buffer(5, 0),
+                hits: dx_trace_compute_buffer(6, layout.output), readback: dx_trace_compute_buffer(7, layout.output),
+            }
+            film_dispatch(list, buffers, layout)?
+            assert log.read().count == 17
+            let events = std.ffi.Ptr.from_raw<[u64; 6]>(log.read().data)
+            for i in 0..4 {
+                let at = i * 5
+                if i != 0 {
+                    assert events.read_at(at - 3) == [26, 102, 0, 0x40, 0x400, 1]
+                    assert events.read_at(at - 2) == [15, 102, 112, 101, 576 + (i - 1) * 16, 16]
+                    assert events.read_at(at - 1) == [26, 102, 0, 0x400, 0x40, 1]
+                }
+                assert events.read_at(at) == [41, 2, buffers.hits.gpu + 32 * 3840 * 546 * i, 0, 0, 0]
+                let groups: u64 = if i == 3 { 31320 } else { 32760 }
+                assert events.read_at(at + 1) == [14, groups, 1, 1, 0, 0]
+            }
+        }
+    }
+}
+
+test "a full 4K camera layout bounds the individual dispatch, independent of the total" {
+    let layout = DxQueryLayout {
+        instances: 48, rays: 112, device_input: 576, upload: 592, tile_pixels: 4193280,
+        output: 265420800, groups: 129600,
+    }
+    assert film_tile_layout(layout)
+    layout.tile_pixels = 8294400
+    layout.upload = layout.device_input
+    assert !film_tile_layout(layout)
 }
 
 test "film layout accounts for every vertex instance record voxel and output row" {

@@ -262,7 +262,14 @@ Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensio
 
 ## Develop the exposed image
 
-For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the primary sample count and a display seed. [The schedule](film_traffic.blood) can be computed without an image. A 1920 by 1080 frame needs 22 buffers totalling 288,358,400 bytes after alignment, including 66,355,200 upload bytes and 33,177,600 readback bytes. These counts exclude the camera and driver overhead.
+For the [film studies](../../docs/film-studies.md), use [FilmDevelopment](film_development.blood) with the linear pixel average and the first two luminance moments from the entire shutter. Give it the total primary samples per pixel and a display seed. Four phases at eight samples per pixel give `samples: 32`. [The schedule](film_traffic.blood) can be computed without an image. Both sizes below use 22 buffers. The committed bytes include aligned upload and readback storage and exclude the camera and driver overhead.
+
+| Sensor | Upload bytes | Readback bytes | Committed bytes |
+| --- | ---: | ---: | ---: |
+| 1920 by 1080 | 66,355,200 | 33,177,600 | 288,358,400 |
+| 3840 by 2160 | 265,420,800 | 132,710,400 | 1,150,615,552 |
+
+For 3840 by 2160, raise the default 512 MiB limit explicitly. For example, set `DxQueryRequest.budget.limit_bytes` to 2,147,483,648 on a device with enough headroom and use the same budget for `plan` and `compute_windows`. Account for current usage and reserves. Each full-resolution pass uses 64,800 by 2 groups of 64 threads. Both rows index the same image, including filter taps across the middle scanline. The eight glare reductions and seven expansions use one row of groups each. Rebuild and [verify the film shaders offline](../../docs/film-studies.md) before capture.
 
 [The reconstruction passes](film_display.blood) exchange light symmetrically between neighbouring pixels. The wider pass only filters where both samples are defocused. The glare pyramid halves each dimension with upward rounding. The last pass applies lens falloff, white balance, a highlight shoulder, the sRGB transfer and triangular dither. The readback stores an opaque RGBA8 word, a one-based index, the seed and the complement of the colour word. The study checks all four before writing a PNG. Rainlight retains its original print path for paired measurements.
 
@@ -308,7 +315,9 @@ Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_re
 
 [FilmSamples](film.blood) reports the actual upload and readback ranges, explicit local scene storage and dispatch count in addition to the peak committed allocation. Keep all four quantities with the [camera receipt](../../docs/rainlight.md). A mapped upload has no second device-local input allocation. Its bytes count once per submission. An output includes both colour and guide moments.
 
-[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+[Tile dispatch](film_dispatch.blood) keeps geometry, the instance and shader rows in a single default-heap buffer throughout one exposure. Each dispatch covers whole scanlines, at most 65,535 groups of 64 pixels and at most 16,777,216 primary paths. Extra 16-byte headers update the same camera row after a resource transition. The output ranges are disjoint. A single copy returns the colour and moment planes for every tile after the last dispatch. The separate diagnostic query still reads the upload buffer directly.
+
+A strip can cover up to 8,388,480 pixels and 67,108,864 primary paths per shutter phase. For a full 3840 by 2160 sensor use `first_row: 0` and `rows: 2160`. Four samples per phase take two dispatches and eight take four. Either choice totals 129,600 groups and 265,420,800 readback bytes per phase. For other widths, count the final partial group of each tile separately. The camera budget also covers the scene, acceleration structures and scratch storage.
 
 ## Visibility Buffer GPU ABI and compute shaders
 
