@@ -7,8 +7,6 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/nakafaai/floki/releases/tag/v0.2.0"><img alt="Floki v0.2.0" src="https://img.shields.io/badge/Floki-v0.2.0-2563eb?style=flat-square&amp;labelColor=1e40af"></a>
-  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square&amp;labelColor=9f1239"></a>
   <a href="docs/source-boundary.md"><img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25_Pure_Blood-991b1b?style=flat-square"></a>
   <a href="#platforms"><img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-047857?style=flat-square"></a>
   <a href="#license"><img alt="MIT or Apache-2.0" src="https://img.shields.io/badge/MIT_%2F_Apache--2.0-4f46e5?style=flat-square"></a>
