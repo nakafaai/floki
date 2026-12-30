@@ -2,13 +2,15 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of 19 official packages from this release at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Direct imports use `source: .Blood`. All 30 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Direct imports use `source: .Blood`. All 30 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
-| `abi` | [Core](../pkg/core/package.blood), [Visibility](../pkg/visibility/package.blood), [Cloth XPBD](../pkg/cloth_xpbd/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. The standalone [visibility shaders](../pkg/visibility/shaders.blood) and [cloth XPBD shaders](../pkg/cloth_xpbd/shaders.blood) live in Pure Blood and add zero native files. |
+| `abi` | [Core](../pkg/core/package.blood), [Ink](../pkg/ink/package.blood), [Visibility](../pkg/visibility/package.blood), [Cloth XPBD](../pkg/cloth_xpbd/package.blood) and [GPU](../pkg/gpu/package.blood) | Derive declarations from the scalar records shared with native code. The standalone [visibility shaders](../pkg/visibility/shaders.blood) and [cloth XPBD shaders](../pkg/cloth_xpbd/shaders.blood) live in Pure Blood and add zero native files. |
+| `audio` | [Audio](../pkg/audio/package.blood) and [Interop](../pkg/interop/package.blood) | Mix PCM and encode AAC packets without giving the codec filesystem access. |
+| `math` | [Math](../pkg/math/package.blood), [Ink](../pkg/ink/package.blood), [Engine2D](../pkg/engine2d/package.blood) and [Audio](../pkg/audio/package.blood) | Evaluate camera transforms, vector geometry, glyph curves and signal processing. |
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
-| `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
+| `color` | [Core](../pkg/core/package.blood) and [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
 | `verify` | [Clock tests](../pkg/verify/package.blood), [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) and [desktop tests](../pkg/desktop/package.blood) | Exercise clock arithmetic, FLIP group indexing, rounded buffer budgets and the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
 | `html`, `crypto`, `jwt`, `ratelimit`, `image` | [Companion](../pkg/companion/package.blood) | Sealed markup, grants, budgets and pixel validation. Empty grants. |
 | `jsonrpc`, `mcp` | [CLI](../pkg/cli/package.blood) | Agent messages and catalog. Empty grants. |

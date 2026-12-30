@@ -201,17 +201,23 @@ flowchart LR
   audit --> out
 ```
 
+### Compose a vector shot
+
+Choose the delivery gate with `floki_math.LensPair`. The two gates share one camera and focus plane. Pass the font bytes to [FontFace.parse](pkg/engine2d/font/sfnt.blood) and record outlines on a [Canvas2D](pkg/ink/canvas/canvas.blood). Use `StaticRunStyle` to describe a retained group. The encoder keeps the clip, mask and surface bindings with the recorded paths.
+
+For sound, supply the impulse responses to `floki_audio.RoomIrBank`. A host can encode a stereo buffer with [encode_aac_delivery_track](pkg/interop/container/aac.blood) or split an `AacPlan` into disjoint packet ranges. Put each range in its original slot before calling `finish`. The host controls file access and task scheduling.
+
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 36 Blood packages with 144 direct grants and [19 pinned Blood 0.0.26 dependencies](package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](workspace.blood) orders 36 Blood packages with 145 direct grants and [21 pinned Blood 0.0.26 dependencies](package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
   subgraph libs["Library packages (zero host caps)"]
     pkg_core["core: seeds, rational clocks, FFI"]
-    pkg_math["math: f64 cameras and transforms"]
+    pkg_math["math: cameras, lens pairs and contact geometry"]
     pkg_visibility["visibility: 3D visibility ABI and GPU shaders"]
-    pkg_ink["ink: scoped paths and surface bindings"]
+    pkg_ink["ink: retained paths, groups, clips and surface bindings"]
     pkg_cloth_xpbd["cloth_xpbd: 0-ULP graph-colored GPU cloth XPBD"]
     pkg_sim_core["sim_core: 240 Hz coupled multi-physics bus and IPC barrier"]
     pkg_cache["cache: .ftake simulation and .fpak streaming asset containers"]
@@ -223,12 +229,12 @@ flowchart TD
     pkg_graph["graph: solids, stages, ECS world, BLAS refit, 10M-instance LOD"]
     pkg_physics["physics: 240 Hz fluid, fire, cloth, fracture"]
     pkg_rig["rig: morphology, facial actions, visemes"]
-    pkg_audio["audio: 48 kHz mix, BS.1770-4"]
-    pkg_interop["interop: USDA, VDB, GLB, EXR, PNG, MOV"]
+    pkg_audio["audio: 48 kHz mix, impulse responses, BS.1770-4"]
+    pkg_interop["interop: USDA, VDB, GLB, EXR, PNG, MOV, AAC and MP4"]
     pkg_game["game: FPS/TPS controller, raycast interact, Area3D, stealth AI, replay"]
     pkg_narrative["narrative: Ink/Yarn dialogue VM, i18n ICU plurals, RTL/LTR"]
     pkg_hud["hud: DPI layout, GPU draw lists, MSDF text, CVD accessibility, diegetic UI"]
-    pkg_engine2d["engine2d: Box2D v3 Soft Step 2D physics, chunked tilemap, sprite rig, 2D Radiance Cascades"]
+    pkg_engine2d["engine2d: SFNT shaping, physics, tilemaps, sprites and 2D Radiance Cascades"]
     pkg_ai_nav["ai_nav: Recast/Detour NavMesh, HPA*, RVO2/ORCA crowd, RTS Flow Fields, BT/GOAP/HTN/Utility AI"]
     pkg_terrain["terrain: CDLOD heightfield, Surface Nets voxel caves, erosion/splines, foliage/wind, 2D FFT ocean, Hillaire sky/clouds"]
     pkg_vehicle["vehicle: Pacejka MF5.2 tires, multi-wheel suspension/drivetrain, aircraft aerodynamics, Archimedes marine buoyancy"]
@@ -271,6 +277,7 @@ flowchart TD
   pkg_core --> pkg_narrative
   pkg_math --> pkg_hud
   pkg_math --> pkg_engine2d
+  pkg_ink --> pkg_engine2d
   pkg_graph --> pkg_ai_nav
   pkg_graph --> pkg_terrain
   pkg_rigid --> pkg_vehicle

@@ -1,0 +1,484 @@
+/// W3C SVG filter lowering (`apply_filter`) and `finish()` painterly stack lowering
+/// (`emit_finish_stack`, `emit_finish_bake`, `emit_finish_apply`) for `Compiler`.
+namespace floki_ink
+
+/// Apply `filter` to `src_surf` strictly within `work_box` scaled by active `xf`, returning the filtered surface.
+priv fn apply_filter(mut st: Compiler, src_surf: u32, filter: FilterKind, work_box: TileBox, xf: Affine2D) -> u32 {
+    let _ = flush_batch(mut st)
+    let (sx, sy) = affine_scale_xy(xf, st.scale_x, st.scale_y)
+    let avg_scale = (sx + sy) * 0.5f32
+    match filter {
+        .None => src_surf
+        .Blur { sigma, linear_rgb } => {
+            let dst = alloc_full_surf(mut st)
+            let op = GpuSceneOp.zero(OP_GAUSSIAN_BLUR)
+            op.dst_surf = dst
+            op.src_surf = src_surf
+            op.arg0 = if linear_rgb { 1u32 } else { 0u32 }
+            op.f0 = sigma * avg_scale
+            set_op_box(mut op, work_box)
+            st.ops.push(op)
+            free_full_surf(mut st, src_surf)
+            dst
+        }
+        .DropShadow { dx, dy, sigma, r, g, b, a } => {
+            let dst = alloc_full_surf(mut st)
+            let op = GpuSceneOp.zero(OP_DROP_SHADOW)
+            op.dst_surf = dst
+            op.src_surf = src_surf
+            op.f0 = dx * sx
+            op.f1 = dy * sy
+            op.f2 = r
+            op.f3 = g
+            op.f4 = b
+            op.f5 = a
+            op.f6 = sigma * avg_scale
+            set_op_box(mut op, work_box)
+            st.ops.push(op)
+            free_full_surf(mut st, src_surf)
+            dst
+        }
+        .Displace { freq_x, freq_y, octaves, seed, scale } => {
+            let map_s = alloc_full_surf(mut st)
+            let n_op = GpuSceneOp.zero(OP_FRACTAL_NOISE_CM)
+            n_op.dst_surf = map_s
+            n_op.arg0 = octaves
+            n_op.arg1 = seed.to_u32()
+            n_op.arg2 = 0u32
+            n_op.arg3 = 0u32
+            n_op.f0 = freq_x / sx
+            n_op.f1 = freq_y / sy
+            set_op_box(mut n_op, work_box)
+            st.ops.push(n_op)
+
+            let dst = alloc_full_surf(mut st)
+            let d_op = GpuSceneOp.zero(OP_DISPLACE)
+            d_op.dst_surf = dst
+            d_op.src_surf = src_surf
+            d_op.aux_surf = map_s
+            d_op.arg0 = 3u32
+            d_op.arg1 = 3u32
+            d_op.f0 = scale * avg_scale
+            set_op_box(mut d_op, work_box)
+            st.ops.push(d_op)
+
+            free_full_surf(mut st, map_s)
+            free_full_surf(mut st, src_surf)
+            dst
+        }
+        .FinishGrain => apply_paper_filter(mut st, src_surf, GRAIN)
+        .FinishWash => apply_paper_filter(mut st, src_surf, WASH)
+        .FinishMottle => apply_paper_filter(mut st, src_surf, MOTTLE)
+    }
+}
+
+/// A paper layer uses the same seeded lattice for standalone filters,
+/// direct composition and retained plates. Frequencies are per canvas unit.
+@derive(Copy)
+priv struct PaperLayer {
+    octaves: u32
+    seed: u32
+    preset: u32
+    stitch: bool
+    freq_x: f32
+    freq_y: f32
+    blend: BlendMode
+    opacity: f32
+}
+
+priv const GRAIN: PaperLayer = PaperLayer {
+    octaves: 2, seed: 3, preset: 1, stitch: true, freq_x: 0.9, freq_y: 0.9,
+    blend: .Overlay, opacity: 0.10,
+}
+priv const WASH: PaperLayer = PaperLayer {
+    octaves: 3, seed: 12, preset: 2, stitch: false, freq_x: 0.0035, freq_y: 0.05,
+    blend: .SoftLight, opacity: 0.04,
+}
+priv const MOTTLE: PaperLayer = PaperLayer {
+    octaves: 4, seed: 31, preset: 3, stitch: false, freq_x: 0.012, freq_y: 0.012,
+    blend: .Normal, opacity: 1.0,
+}
+
+priv fn PaperLayer.noise(layer: PaperLayer, dst: u32, sx: f32, sy: f32) -> GpuSceneOp {
+    let op = GpuSceneOp.zero(OP_FRACTAL_NOISE_CM)
+    op.dst_surf = dst
+    op.arg0 = layer.octaves
+    op.arg1 = layer.seed
+    op.arg2 = layer.preset
+    op.arg3 = if layer.stitch { 1u32 } else { 0u32 }
+    op.f0 = layer.freq_x / sx
+    op.f1 = layer.freq_y / sy
+    op
+}
+
+priv fn apply_paper_filter(mut st: Compiler, src: u32, layer: PaperLayer) -> u32 {
+    let dst = alloc_full_surf(mut st)
+    st.ops.push(layer.noise(dst, st.scale_x, st.scale_y))
+    free_full_surf(mut st, src)
+    dst
+}
+
+priv fn paper_scale(st: Compiler, w: f32, h: f32) -> (f32, f32) {
+    let sx = st.out_w.to_f32() / (if w > 1.0f32 { w } else { 1.0f32 })
+    let sy = st.out_h.to_f32() / (if h > 1.0f32 { h } else { 1.0f32 })
+    (sx, sy)
+}
+
+priv fn emit_vignette(mut st: Compiler, target: u32, vig: f32, w: f32, h: f32, vp_sx: f32, vp_sy: f32) -> () {
+    let vig_xf = Affine2D.scale(vp_sx, vp_sy)
+    let vig_rect = rect_verbs(0.0f32, 0.0f32, w, h)
+    let vig_fill = PaintFill.RadialGrad {
+        cx: 0.5f32,
+        cy: 0.46f32,
+        r: 0.75f32,
+        fx: 0.5f32,
+        fy: 0.46f32,
+        user_space: false,
+        spread: .Pad,
+        dither: true,
+        xf: Affine2D.identity(),
+        stops: [
+            GradientStop.from_hex(0.45f32, 0x03040cu32, 0.0f32),
+            GradientStop.from_hex(1.0f32, 0x03040cu32, 0.82f32),
+        ],
+    }
+    let full_b = tile_box_full(st.out_w, st.out_h)
+    let _ = emit_verbs(mut st, Canvas2D.new(0.0f32, 0.0f32), target, vig_rect.view_of(), (0.0f32, 0.0f32, w, h), vig_xf, vig_fill, vig, false, full_b)
+}
+
+/// Mottle, wash and grain are painted in that order, then vignette.
+priv fn emit_finish_stack(mut st: Compiler, target_surf: u32, mottle: f32, vig: f32, w: f32, h: f32) -> () {
+    let _ = flush_batch(mut st)
+    let (sx, sy) = paper_scale(st, w, h)
+    for layer in [PaperLayer { opacity: mottle, ..MOTTLE }, WASH, GRAIN] {
+        if !(layer.opacity > 1.0e-4f32) { continue }
+        let src = alloc_full_surf(mut st)
+        st.ops.push(layer.noise(src, sx, sy))
+        let blit = GpuSceneOp.zero(OP_BLIT_COMPOSITE)
+        blit.dst_surf = target_surf
+        blit.src_surf = src
+        blit.arg0 = layer.blend.to_u32()
+        blit.f0 = layer.opacity
+        st.ops.push(blit)
+        free_full_surf(mut st, src)
+    }
+    if vig > 1.0e-4f32 {
+        emit_vignette(mut st, target_surf, vig, w, h, sx, sy)
+    }
+}
+
+/// Bake the original premultiplied RGBA8 surfaces. Composite opacity only
+/// at the blit, except for the vignette whose strength is in its paint.
+priv fn emit_finish_bake(
+    mut st: Compiler,
+    slot_wash: u32,
+    slot_grain: u32,
+    slot_vig: u32,
+    slot_mottle: i32,
+    mottle: f32,
+    vig: f32,
+    w: f32,
+    h: f32,
+) -> () {
+    let _ = flush_batch(mut st)
+    let (sx, sy) = paper_scale(st, w, h)
+    let tmp = alloc_full_surf(mut st)
+    if slot_mottle >= 0i32 && mottle > 1.0e-4f32 {
+        st.ops.push(MOTTLE.noise(tmp, sx, sy))
+        save_finish_plate(mut st, tmp, slot_mottle.to_u32())
+    }
+    st.ops.push(WASH.noise(tmp, sx, sy))
+    save_finish_plate(mut st, tmp, slot_wash)
+    st.ops.push(GRAIN.noise(tmp, sx, sy))
+    save_finish_plate(mut st, tmp, slot_grain)
+
+    let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+    clr.dst_surf = tmp
+    st.ops.push(clr)
+    emit_vignette(mut st, tmp, vig, w, h, sx, sy)
+    let _ = flush_batch(mut st)
+    save_finish_plate(mut st, tmp, slot_vig)
+    free_full_surf(mut st, tmp)
+}
+
+priv fn save_finish_plate(mut st: Compiler, src: u32, slot: u32) -> () {
+    let op = GpuSceneOp.zero(OP_SAVE_PLATE)
+    op.src_surf = src
+    op.arg0 = slot
+    st.ops.push(op)
+}
+
+priv fn blit_finish_plate(mut st: Compiler, target: u32, slot: u32, blend: BlendMode, opacity: f32) -> () {
+    let op = GpuSceneOp.zero(OP_BLIT_PLATE)
+    op.dst_surf = target
+    op.arg0 = slot
+    op.arg1 = blend.to_u32()
+    op.f0 = opacity
+    st.ops.push(op)
+}
+
+/// Match the direct stack and keep the three full-frame plates adjacent
+/// for the fused Metal and D3D12 video kernels.
+priv fn emit_finish_apply(
+    mut st: Compiler,
+    target_surf: u32,
+    slot_wash: u32,
+    slot_grain: u32,
+    slot_vig: u32,
+    slot_mottle: i32,
+    mottle: f32,
+    vig: f32,
+) -> () {
+    let _ = flush_batch(mut st)
+    if slot_mottle >= 0i32 && mottle > 1.0e-4f32 {
+        blit_finish_plate(mut st, target_surf, slot_mottle.to_u32(), MOTTLE.blend, mottle)
+    }
+    blit_finish_plate(mut st, target_surf, slot_wash, WASH.blend, WASH.opacity)
+    blit_finish_plate(mut st, target_surf, slot_grain, GRAIN.blend, GRAIN.opacity)
+    if vig > 1.0e-4f32 {
+        blit_finish_plate(mut st, target_surf, slot_vig, .Normal, 1.0f32)
+    }
+}
+
+/// Composite an isolated surface `layer_surf` back onto `parent_surf` strictly within its tight dirty tile box!
+priv fn finish_isolated(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    plan: PlateCompilePlan,
+    layer_surf: u32,
+    parent_surf: u32,
+    clear_op_idx: i64,
+    raw_dirty: TileBox,
+    xf: Affine2D,
+    opacity: f32,
+    blend: BlendMode,
+    clip_id: i32,
+    mask_id: i32,
+    filter: FilterKind,
+    coverage_clip: bool = false,
+    coverage_first: u64 = 0,
+) -> TileBox {
+    let flushed = flush_batch(mut st)
+    let coverage_limit = st.paths.len()
+    if coverage_clip { emit_inline_clip_pop(mut st, tile_box_none()) }
+    let dirty = tile_box_union(raw_dirty, flushed)
+    let tc = (st.out_w + 15u32) / 16u32
+    let tr = (st.out_h + 15u32) / 16u32
+    let (f_pad, f_full) = filter_tile_pad(st, filter, xf)
+    let work_box = if f_full {
+        tile_box_full(st.out_w, st.out_h)
+    } else {
+        tile_box_pad_clamped(dirty, f_pad, tc, tr)
+    }
+
+    if tile_box_is_empty(work_box) {
+        if clear_op_idx >= 0i64 && clear_op_idx.to_u64() + 1u64 == st.ops.len() {
+            let _ = st.ops.pop() catch { NotFound { .. } => GpuSceneOp.zero(OP_CLEAR_SURF) }
+        } else if clear_op_idx >= 0i64 && clear_op_idx.to_u64() < st.ops.len() {
+            st.ops[clear_op_idx.to_u64()].dst_surf = 0xFFFF_FFFFu32
+        }
+        free_full_surf(mut st, layer_surf)
+        return tile_box_none()
+    }
+
+    if clear_op_idx >= 0i64 {
+        let idx = clear_op_idx.to_u64()
+        let fused = (filter is .None)
+            && idx + 2u64 == st.ops.len()
+            && st.ops[idx + 1u64].opcode == OP_RASTER_BATCH
+            && st.ops[idx + 1u64].dst_surf == layer_surf
+            && st.ops[idx + 1u64].tx0 == work_box.x0
+            && st.ops[idx + 1u64].ty0 == work_box.y0
+            && st.ops[idx + 1u64].tx1 == work_box.x1
+            && st.ops[idx + 1u64].ty1 == work_box.y1
+        if fused {
+            let r_op = st.ops[idx + 1u64]
+            r_op.arg2 = 1u32
+            st.ops[idx] = r_op
+            let _ = st.ops.pop() catch { NotFound { .. } => GpuSceneOp.zero(OP_CLEAR_SURF) }
+        } else if idx < st.ops.len() {
+            st.ops[idx].tx0 = work_box.x0
+            st.ops[idx].ty0 = work_box.y0
+            st.ops[idx].tx1 = work_box.x1
+            st.ops[idx].ty1 = work_box.y1
+        }
+    }
+
+    let work = apply_filter(mut st, layer_surf, filter, work_box, xf)
+    let comp_box = work_box
+
+    if clip_id >= 0i32 && clip_id.to_u64() < canvas.clips.len() {
+        let clip_surf = alloc_full_surf(mut st)
+        begin_raster(mut st, clip_surf, true)
+        let cd = canvas.clips[clip_id.to_u64()]
+        let _ = emit_verbs(
+            mut st,
+            canvas,
+            clip_surf,
+            cd.verbs.view_of(),
+            (0.0f32, 0.0f32, 1.0f32, 1.0f32),
+            xf,
+            .Solid { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+            1.0f32,
+            cd.even_odd,
+            comp_box,
+        )
+        let clip_box = flush_batch(mut st)
+        let tight_box = tile_box_intersect(comp_box, clip_box)
+        if tile_box_is_empty(tight_box) {
+            free_full_surf(mut st, clip_surf)
+            free_full_surf(mut st, work)
+            return tile_box_none()
+        }
+        if mask_id < 0i32 {
+            let blit = GpuSceneOp.zero(OP_BLIT_COMPOSITE)
+            blit.dst_surf = parent_surf
+            blit.src_surf = work
+            blit.aux_surf = clip_surf
+            blit.arg0 = blend.to_u32()
+            blit.arg2 = 1u32
+            blit.f0 = opacity
+            set_op_box(mut blit, tight_box)
+            st.ops.push(blit)
+            free_full_surf(mut st, clip_surf)
+            free_full_surf(mut st, work)
+            return tight_box
+        }
+        let clipped = alloc_full_surf(mut st)
+        let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+        clr.dst_surf = clipped
+        set_op_box(mut clr, tight_box)
+        st.ops.push(clr)
+        let blit_c = GpuSceneOp.zero(OP_BLIT_COMPOSITE)
+        blit_c.dst_surf = clipped
+        blit_c.src_surf = work
+        blit_c.aux_surf = clip_surf
+        blit_c.arg0 = 0u32
+        blit_c.arg2 = 1u32
+        blit_c.f0 = 1.0f32
+        set_op_box(mut blit_c, tight_box)
+        st.ops.push(blit_c)
+        free_full_surf(mut st, clip_surf)
+        free_full_surf(mut st, work)
+        work = clipped
+        comp_box = tight_box
+    }
+
+    if mask_id >= 0i32 && mask_id.to_u64() < canvas.masks.len() {
+        // A retained color plate has no per-lane winding. Keep the
+        // original mask brushes when the source has physical coverage.
+        let bound = for i in coverage_first..coverage_limit {
+            if st.paths[i].vis_binding != 0 { break true }
+        } else { false }
+        if !bound && lookup_mask_plate_hit(st, canvas, plan, mask_id, xf, st.out_w, st.out_h) is .Some((slot, use_aff, inv_rel, mbox, is_lum)) {
+            let eff_box = tile_box_intersect(comp_box, mbox)
+            if tile_box_is_empty(eff_box) {
+                free_full_surf(mut st, work)
+                return tile_box_none()
+            }
+            let blit = GpuSceneOp.zero(OP_BLIT_COMPOSITE)
+            blit.dst_surf = parent_surf
+            blit.src_surf = work
+            blit.aux_surf = slot
+            blit.arg0 = blend.to_u32()
+            blit.arg1 = if use_aff { 1u32 } else { 0u32 }
+            blit.arg2 = if is_lum { 4u32 } else { 3u32 }
+            blit.f0 = opacity
+            blit.f1 = inv_rel.sx
+            blit.f2 = inv_rel.kx
+            blit.f3 = inv_rel.tx
+            blit.f4 = inv_rel.ky
+            blit.f5 = inv_rel.sy
+            blit.f6 = inv_rel.ty
+            set_op_box(mut blit, eff_box)
+            st.ops.push(blit)
+            free_full_surf(mut st, work)
+            return eff_box
+        }
+        let mask_surf = alloc_full_surf(mut st)
+        let m_clr_idx = st.ops.len()
+        let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+        clr.dst_surf = mask_surf
+        set_op_box(mut clr, comp_box)
+        st.ops.push(clr)
+        let md = canvas.masks[mask_id.to_u64()]
+        let mask_cull = CullRect {
+            x0: (comp_box.x0 * 16u32).to_f32() - 1.0f32,
+            y0: (comp_box.y0 * 16u32).to_f32() - 1.0f32,
+            x1: (comp_box.x1 * 16u32).to_f32() + 1.0f32,
+            y1: (comp_box.y1 * 16u32).to_f32() + 1.0f32,
+        }
+        let start = st.paths.len()
+        let m_dirty = compile_ops(mut st, canvas, plan, md.ordered(), mask_surf, xf, mask_cull, comp_box, !md.luminance)
+        let _ = flush_batch(mut st)
+        if bound && solid_mask_pass(st, m_clr_idx + 1, mask_surf, start) {
+            st.coverage_masks.push(CoverageMask {
+                first: coverage_first, limit: coverage_limit, start, end: st.paths.len(), luminance: md.luminance,
+            })
+        }
+        let eff_box = tile_box_intersect(comp_box, m_dirty)
+        if tile_box_is_empty(eff_box) {
+            if m_clr_idx + 1u64 == st.ops.len() {
+                let _ = st.ops.pop() catch { NotFound { .. } => GpuSceneOp.zero(OP_CLEAR_SURF) }
+            }
+            free_full_surf(mut st, mask_surf)
+            free_full_surf(mut st, work)
+            return tile_box_none()
+        }
+        let m_fused = m_clr_idx + 2u64 == st.ops.len()
+            && st.ops[m_clr_idx + 1u64].opcode == OP_RASTER_BATCH
+            && st.ops[m_clr_idx + 1u64].dst_surf == mask_surf
+            && st.ops[m_clr_idx + 1u64].tx0 <= eff_box.x0
+            && st.ops[m_clr_idx + 1u64].ty0 <= eff_box.y0
+            && st.ops[m_clr_idx + 1u64].tx1 >= eff_box.x1
+            && st.ops[m_clr_idx + 1u64].ty1 >= eff_box.y1
+        if m_fused {
+            let r_op = st.ops[m_clr_idx + 1u64]
+            r_op.arg2 = 1u32
+            st.ops[m_clr_idx] = r_op
+            let _ = st.ops.pop() catch { NotFound { .. } => GpuSceneOp.zero(OP_CLEAR_SURF) }
+        } else if m_clr_idx < st.ops.len() {
+            st.ops[m_clr_idx].tx0 = eff_box.x0
+            st.ops[m_clr_idx].ty0 = eff_box.y0
+            st.ops[m_clr_idx].tx1 = eff_box.x1
+            st.ops[m_clr_idx].ty1 = eff_box.y1
+        }
+        let blit = GpuSceneOp.zero(OP_BLIT_COMPOSITE)
+        blit.dst_surf = parent_surf
+        blit.src_surf = work
+        blit.aux_surf = mask_surf
+        blit.arg0 = blend.to_u32()
+        blit.arg2 = if md.luminance { 2u32 } else { 1u32 }
+        blit.f0 = opacity
+        set_op_box(mut blit, eff_box)
+        st.ops.push(blit)
+        free_full_surf(mut st, mask_surf)
+        free_full_surf(mut st, work)
+        return eff_box
+    }
+
+    let blit = GpuSceneOp.zero(OP_BLIT_COMPOSITE)
+    blit.dst_surf = parent_surf
+    blit.src_surf = work
+    blit.arg0 = blend.to_u32()
+    blit.arg2 = 0u32
+    blit.f0 = opacity
+    set_op_box(mut blit, comp_box)
+    st.ops.push(blit)
+    free_full_surf(mut st, work)
+    comp_box
+}
+
+/// Only a normal vector pass can be replayed as a stack of solid
+/// brushes. Intermediate filter surfaces have their own compositor.
+priv fn solid_mask_pass(st: Compiler, first: u64, target: u32, start: u64) -> bool {
+    for i in first..st.ops.len() {
+        let op = st.ops[i]
+        if op.opcode != OP_RASTER_BATCH || op.dst_surf != target { return false }
+    }
+    for i in start..st.paths.len() {
+        let p = st.paths[i]
+        if p.flags > PATH_FLAG_PUSH_CLIP_INV || p.paint_mode != PAINT_SOLID || p.vis_binding != 0 { return false }
+    }
+    true
+}

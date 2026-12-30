@@ -1,0 +1,556 @@
+/// 200 Hz acoustic feature extractor (YIN F0 pitch, Levinson-Durbin order-14 LPC
+/// + Aberth-Ehrlich F1/F2/F3 formants, 4-8 kHz sibilance, plosive flux, breath probability, 12 MFCCs)
+/// plus 3D room-volume / wall-material / doorway-occlusion parameterization for `audio.Convolver`.
+namespace floki_audio
+
+pub const ANALYSIS_SR: u32 = 16_000u32
+pub const HOP_SAMPLES: u64 = 80u64
+pub const WIN_SAMPLES: u64 = 400u64
+pub const ACOUSTIC_FFT: u64 = 512u64
+pub const LPC_ORDER: u64 = 14u64
+
+/// 3D room acoustics profile derived from room volume, wall material, and doorway occlusion.
+@derive(Copy, Eq)
+pub struct RoomAcousticProfile {
+    pub rt60_sec: f32
+    pub wet_mix: f32
+    pub pre_delay_ms: f32
+    pub lp_cutoff_hz: f32
+    pub stereo_pan: f32
+}
+
+/// Derive physically grounded convolution parameters from 3D room geometry & doorway occlusion
+/// (keeping the narrator strictly dry at `wet_mix = 0.0` on the narration route).
+pub fn room_acoustics_from_3d(
+    volume_m3: f32,
+    wall_absorption: f32,
+    doorway_occlusion: f32,
+    source_world: math.Vec3,
+    listener_world: math.Vec3,
+    listener_right: math.Vec3,
+    is_narrator: bool,
+) -> RoomAcousticProfile {
+    if is_narrator {
+        return RoomAcousticProfile {
+            rt60_sec: 0.0f32,
+            wet_mix: 0.0f32,
+            pre_delay_ms: 0.0f32,
+            lp_cutoff_hz: 18000.0f32,
+            stereo_pan: 0.0f32,
+        }
+    }
+    let vol = if volume_m3 > 4.0f32 { volume_m3 } else { 4.0f32 }
+    let abs_w = if wall_absorption < 0.05f32 { 0.05f32 } else if wall_absorption > 0.95f32 { 0.95f32 } else { wall_absorption }
+    let occ = if doorway_occlusion < 0.0f32 { 0.0f32 } else if doorway_occlusion > 1.0f32 { 1.0f32 } else { doorway_occlusion }
+    // Sabine approximation: RT60 ~ 0.161 * V / (A_surface * absorption)
+    let surface_area = 6.0f32 * std.f64.pow(vol.to_f64(), 0.6666667f64).to_f32()
+    let rt60_raw = 0.161f32 * vol / (surface_area * abs_w)
+    let rt60 = if rt60_raw < 0.12f32 { 0.12f32 } else if rt60_raw > 2.4f32 { 2.4f32 } else { rt60_raw }
+
+    let (dist, pan, lp) = sound_path_3d(source_world, listener_world, listener_right, occ)
+    let wet = 0.12f32 + (rt60 * 0.14f32) + (dist * 0.025f32) + (occ * 0.18f32)
+    let wet_clamped = if wet > 0.55f32 { 0.55f32 } else { wet }
+    let pre_delay_ms = (dist / 0.343f32) + 8.0f32
+    RoomAcousticProfile {
+        rt60_sec: rt60,
+        wet_mix: wet_clamped,
+        pre_delay_ms,
+        lp_cutoff_hz: lp,
+        stereo_pan: pan,
+    }
+}
+
+/// Direct propagation is identical inside and outside. Only a closed
+/// room has a volume and an absorption-derived decay time.
+pub fn sound_path_3d(
+    source_world: math.Vec3, listener_world: math.Vec3, listener_right: math.Vec3, occ: f32,
+) -> (f32, f32, f32) {
+    let rel = math.Vec3.new(
+        source_world.x - listener_world.x,
+        source_world.y - listener_world.y,
+        source_world.z - listener_world.z,
+    )
+    let dist = std.f32.sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z)
+    let pan = if dist > 1.0e-4f32 {
+        let dot = (rel.x * listener_right.x + rel.y * listener_right.y + rel.z * listener_right.z) / dist
+        if dot < -0.85f32 { -0.85f32 } else if dot > 0.85f32 { 0.85f32 } else { dot }
+    } else {
+        0.0f32
+    }
+    let lp_air = 16000.0f32 / (1.0f32 + dist * 0.18f32)
+    let lp_occ = lp_air * (1.0f32 - occ * 0.78f32)
+    let lp = if lp_occ < 900.0f32 { 900.0f32 } else { lp_occ }
+    (dist, pan, lp)
+}
+
+/// The director chooses the listener once for the room. Camera zoom and
+/// the output aspect do not enter the audio path.
+@derive(Copy, Eq)
+pub struct RoomListener {
+    pub at: math.Vec3
+    pub right: math.Vec3
+    pub volume_m3: f32
+    pub absorption: f32
+    pub window_m2: f32
+    pub clear_m2: f32
+}
+
+@derive(Copy, Eq)
+pub enum RoomRoute { Interior, Window, Narrator }
+
+@derive(Copy, Eq, Show)
+pub enum RoomFault { Geometry, Orientation, Opening, Source, Clock, Recording }
+
+@derive(Copy, Eq)
+pub struct RoomPath {
+    pub profile: RoomAcousticProfile
+    pub gain_db: f64
+}
+
+/// A clear opening carries direct sound. Cloth reduces the direct path
+/// while the room still receives the diffuse part of a recorded source.
+pub fn RoomListener.path(
+    ear: RoomListener, source: math.Vec3, route: RoomRoute,
+) -> RoomPath fails { RoomFault } {
+    if !ear.at.is_finite() || !(ear.volume_m3 > 0.0) || !std.f32.is_finite(ear.volume_m3)
+        || !(ear.absorption > 0.0 && ear.absorption <= 1.0) { fail .Geometry }
+    if !ear.right.is_finite() { fail .Orientation }
+    let .Some(right) = ear.right.try_normalize() else { fail .Orientation }
+    if !(ear.window_m2 > 0.0) || !std.f32.is_finite(ear.window_m2)
+        || !(ear.clear_m2 >= 0.0 && ear.clear_m2 <= ear.window_m2) { fail .Opening }
+    let distance = source.distance(ear.at)
+    if !source.is_finite() || !std.f32.is_finite(distance) { fail .Source }
+    let blocked = if route == .Window { 1.0 - ear.clear_m2 / ear.window_m2 } else { 0.0f32 }
+    let profile = room_acoustics_from_3d(
+        ear.volume_m3, ear.absorption, blocked, source, ear.at, right, route == .Narrator,
+    )
+    let gain_db = if route == .Narrator {
+        0.0f64
+    } else {
+        let direct = (1.0 - blocked.to_f64() * 0.8) / std.num.max(1.0f64, distance.to_f64())
+        20.0 * std.f64.log10(direct)
+    }
+    RoomPath { profile, gain_db }
+}
+
+/// A curtain moving between known opening areas. Sampling by absolute
+/// time keeps seeks and separate editions on the same smooth transition.
+pub fn RoomListener.curtain_at(
+    ear: RoomListener, to_m2: f32, t: f64, start: f64, end: f64,
+) -> RoomListener fails { RoomFault } {
+    if !std.f64.is_finite(t) || !std.f64.is_finite(start) || !std.f64.is_finite(end)
+        || end <= start || !std.f64.is_finite(end - start) { fail .Clock }
+    if !(ear.window_m2 > 0.0) || !std.f32.is_finite(ear.window_m2)
+        || !(ear.clear_m2 >= 0.0 && ear.clear_m2 <= ear.window_m2)
+        || !(to_m2 >= 0.0 && to_m2 <= ear.window_m2) { fail .Opening }
+    if t <= start { return ear }
+    if t >= end { return RoomListener { clear_m2: to_m2, ..ear } }
+    let u = ((t - start) / (end - start)).to_f32()
+    let k = u * u * (3.0 - 2.0 * u)
+    RoomListener { clear_m2: ear.clear_m2 + k * (to_m2 - ear.clear_m2), ..ear }
+}
+
+/// One 200 Hz (5 ms) acoustic analysis frame of the source recording.
+pub struct AcousticFrame {
+    pub t: f64
+    pub rms_db: f32
+    pub f0_hz: f32
+    pub f0_conf: f32
+    pub f1_hz: f32
+    pub f2_hz: f32
+    pub f3_hz: f32
+    pub sibilance: f32
+    pub plosive_flux: f32
+    pub breath_prob: f32
+    pub mfcc: Vec<f32>
+}
+
+/// Reusable per-call scratch buffers avoiding 900+ MiB of temporary `Vec<f64>` churn in `extract_acoustics_pcm`.
+priv struct AcousticScratch {
+    yin_diff: Vec<f64>
+    yin_cmndf: Vec<f64>
+    lpc_pre: Vec<f64>
+    lpc_r: Vec<f64>
+    lpc_a: Vec<f64>
+    lpc_prev: Vec<f64>
+    lpc_rr: Vec<f64>
+    lpc_ri: Vec<f64>
+    lpc_cands: Vec<f64>
+    power_spec: Vec<f64>
+    mel_log: Vec<f64>
+}
+
+priv fn acoustic_scratch_new(bins: u64) -> AcousticScratch {
+    AcousticScratch {
+        yin_diff: Vec.filled<f64>(214u64, 0.0f64),
+        yin_cmndf: Vec.filled<f64>(214u64, 0.0f64),
+        lpc_pre: Vec.filled<f64>(WIN_SAMPLES, 0.0f64),
+        lpc_r: Vec.filled<f64>(LPC_ORDER + 1u64, 0.0f64),
+        lpc_a: Vec.filled<f64>(LPC_ORDER + 1u64, 0.0f64),
+        lpc_prev: Vec.filled<f64>(LPC_ORDER + 1u64, 0.0f64),
+        lpc_rr: Vec.filled<f64>(LPC_ORDER, 0.0f64),
+        lpc_ri: Vec.filled<f64>(LPC_ORDER, 0.0f64),
+        lpc_cands: Vec.with_capacity<f64>(LPC_ORDER),
+        power_spec: Vec.filled<f64>(bins, 0.0f64),
+        mel_log: Vec.filled<f64>(26u64, 0.0f64),
+    }
+}
+
+/// YIN pitch estimator returning `(f0_hz, confidence)` over `[75..420 Hz]` at 16 kHz.
+priv fn yin_pitch(pcm: [f32], start: u64, flen: u64, mut sc: AcousticScratch) -> (f32, f32) {
+    let min_lag: u64 = 38u64  // 16000 / 420
+    let max_lag_raw = flen / 2u64
+    let max_lag: u64 = if max_lag_raw < 213u64 { max_lag_raw } else { 213u64 }
+    if max_lag <= min_lag + 2u64 { return (0.0f32, 0.0f32) }
+    let half = flen - max_lag
+
+    sc.yin_diff[0] = 0.0f64
+    for tau in 1..=max_lag {
+        let sum: f64 = 0.0f64
+        for j in 0..half {
+            let d = pcm[start + j].to_f64() - pcm[start + j + tau].to_f64()
+            sum += d * d
+        }
+        sc.yin_diff[tau] = sum
+    }
+
+    sc.yin_cmndf[0] = 1.0f64
+    let running: f64 = 0.0f64
+    for tau in 1..=max_lag {
+        running += sc.yin_diff[tau]
+        if running > 1.0e-12f64 {
+            sc.yin_cmndf[tau] = sc.yin_diff[tau] * tau.to_f64() / running
+        } else {
+            sc.yin_cmndf[tau] = 1.0f64
+        }
+    }
+
+    let best_tau = min_lag
+    let best_val = sc.yin_cmndf[min_lag]
+    let found = for tau in min_lag..max_lag {
+        let cur = sc.yin_cmndf[tau]
+        if cur < 0.22f64 && cur <= sc.yin_cmndf[tau + 1u64] {
+            best_tau = tau
+            best_val = cur
+            break true
+        }
+        if cur < best_val {
+            best_val = cur
+            best_tau = tau
+        }
+    } else {
+        false
+    }
+    if !found && sc.yin_cmndf[max_lag] < best_val {
+        best_val = sc.yin_cmndf[max_lag]
+        best_tau = max_lag
+    }
+
+    let refined = if best_tau > min_lag && best_tau < max_lag {
+        let a = sc.yin_cmndf[best_tau - 1u64]
+        let b = sc.yin_cmndf[best_tau]
+        let c = sc.yin_cmndf[best_tau + 1u64]
+        let denom = 2.0f64 * (2.0f64 * b - a - c)
+        if std.f64.abs(denom) > 1.0e-12f64 { best_tau.to_f64() + (a - c) / denom } else { best_tau.to_f64() }
+    } else {
+        best_tau.to_f64()
+    }
+    let conf = clamp_f64(1.0f64 - best_val, 0.0f64, 1.0f64).to_f32()
+    let f0 = if conf > 0.35f32 && refined > 1.0f64 { (16000.0f64 / refined).to_f32() } else { 0.0f32 }
+    (f0, conf)
+}
+
+/// Levinson-Durbin order-14 autocorrelation LPC writing `sc.lpc_a[0..=order]` (`a[0] = 1.0`).
+priv fn levinson_durbin_inplace(mut sc: AcousticScratch, order: u64) -> () {
+    for i in 0..=order {
+        sc.lpc_a[i] = 0.0f64
+        sc.lpc_prev[i] = 0.0f64
+    }
+    sc.lpc_a[0] = 1.0f64
+    if sc.lpc_r[0] <= 1.0e-15f64 { return }
+    let err = sc.lpc_r[0]
+    for m in 1..=order {
+        let acc = sc.lpc_r[m]
+        for j in 1..m { acc += sc.lpc_a[j] * sc.lpc_r[m - j] }
+        let denom = if err > 1.0e-15f64 { err } else { 1.0e-15f64 }
+        let k = clamp_f64(-acc / denom, -0.995f64, 0.995f64)
+        for j in 0..=m { sc.lpc_prev[j] = sc.lpc_a[j] }
+        sc.lpc_a[m] = k
+        for j in 1..m { sc.lpc_a[j] = sc.lpc_prev[j] + k * sc.lpc_prev[m - j] }
+        err = err * (1.0f64 - k * k)
+        if err <= 1.0e-15f64 { break }
+    }
+}
+
+/// Aberth-Ehrlich complex polynomial root finder for LPC formant extraction.
+priv fn lpc_formants(pcm: [f32], start: u64, n: u64, win: [f32], mut sc: AcousticScratch) -> (f32, f32, f32) {
+    sc.lpc_pre[0] = (pcm[start] * win[0]).to_f64()
+    for i in 1..n {
+        sc.lpc_pre[i] = ((pcm[start + i] - 0.97f32 * pcm[start + i - 1u64]) * win[i]).to_f64()
+    }
+    for lag in 0..=LPC_ORDER {
+        let s: f64 = 0.0f64
+        for i in 0..(n - lag) { s += sc.lpc_pre[i] * sc.lpc_pre[i + lag] }
+        sc.lpc_r[lag] = s
+    }
+    if sc.lpc_r[0] < 1.0e-10f64 { return (500.0f32, 1500.0f32, 2500.0f32) }
+    sc.lpc_r[0] = sc.lpc_r[0] * 1.0001f64
+    levinson_durbin_inplace(mut sc, LPC_ORDER)
+
+    let deg = LPC_ORDER
+    for k in 0..deg {
+        let ang = 2.0f64 * PI_F64 * (k.to_f64() + 0.17f64) / deg.to_f64()
+        sc.lpc_rr[k] = 0.85f64 * std.f64.cos(ang)
+        sc.lpc_ri[k] = 0.85f64 * std.f64.sin(ang)
+    }
+
+    for _it in 0..24u64 {
+        let max_step: f64 = 0.0f64
+        for i in 0..deg {
+            let zr = sc.lpc_rr[i]
+            let zi = sc.lpc_ri[i]
+            let pr = sc.lpc_a[0]
+            let pi = 0.0f64
+            let dpr = 0.0f64
+            let dpi = 0.0f64
+            for c in 1..=deg {
+                let ndpr = dpr * zr - dpi * zi + pr
+                let ndpi = dpr * zi + dpi * zr + pi
+                dpr = ndpr
+                dpi = ndpi
+                let npr = pr * zr - pi * zi + sc.lpc_a[c]
+                let npi = pr * zi + pi * zr
+                pr = npr
+                pi = npi
+            }
+            let pnorm = std.f64.sqrt(pr * pr + pi * pi)
+            if pnorm < 1.0e-12f64 { continue }
+            let dnorm2 = dpr * dpr + dpi * dpi
+            if dnorm2 <= 1.0e-30f64 { continue }
+            let rat_r = (pr * dpr + pi * dpi) / dnorm2
+            let rat_i = (pi * dpr - pr * dpi) / dnorm2
+
+            let sr_sum = 0.0f64
+            let si_sum = 0.0f64
+            for j in 0..deg {
+                if i == j { continue }
+                let dr = zr - sc.lpc_rr[j]
+                let di = zi - sc.lpc_ri[j]
+                let d2 = dr * dr + di * di
+                if d2 > 1.0e-30f64 {
+                    sr_sum += dr / d2
+                    si_sum -= di / d2
+                }
+            }
+            let den_r = 1.0f64 - (rat_r * sr_sum - rat_i * si_sum)
+            let den_i = -(rat_r * si_sum + rat_i * sr_sum)
+            let den2 = den_r * den_r + den_i * den_i
+            if den2 > 1.0e-30f64 {
+                let st_r = (rat_r * den_r + rat_i * den_i) / den2
+                let st_i = (rat_i * den_r - rat_r * den_i) / den2
+                sc.lpc_rr[i] -= st_r
+                sc.lpc_ri[i] -= st_i
+                let sn = std.f64.sqrt(st_r * st_r + st_i * st_i)
+                if sn > max_step { max_step = sn }
+            }
+        }
+        if max_step < 1.0e-8f64 { break }
+    }
+
+    sc.lpc_cands.clear()
+    for k in 0..deg {
+        if sc.lpc_ri[k] <= 0.0f64 { continue }
+        let mag = std.f64.sqrt(sc.lpc_rr[k] * sc.lpc_rr[k] + sc.lpc_ri[k] * sc.lpc_ri[k])
+        if mag < 0.5f64 || mag > 0.9999f64 { continue }
+        let freq = std.f64.atan2(sc.lpc_ri[k], sc.lpc_rr[k]) * 16000.0f64 / (2.0f64 * PI_F64)
+        let bw = -0.5f64 * (16000.0f64 / (2.0f64 * PI_F64)) * std.f64.ln(mag)
+        if freq >= 180.0f64 && freq <= 4500.0f64 && bw < 550.0f64 {
+            sc.lpc_cands.push(freq)
+        }
+    }
+    // Insertion sort candidates ascending.
+    for i in 1..sc.lpc_cands.len() {
+        let key = sc.lpc_cands[i]
+        let j = i
+        while j > 0u64 && sc.lpc_cands[j - 1u64] > key {
+            sc.lpc_cands[j] = sc.lpc_cands[j - 1u64]
+            j -= 1u64
+        }
+        sc.lpc_cands[j] = key
+    }
+
+    let f1: f64 = 500.0f64
+    for i in 0..sc.lpc_cands.len() {
+        if sc.lpc_cands[i] >= 200.0f64 && sc.lpc_cands[i] <= 1100.0f64 { f1 = sc.lpc_cands[i]; break }
+    }
+    let f2: f64 = 1500.0f64
+    for i in 0..sc.lpc_cands.len() {
+        if sc.lpc_cands[i] > f1 + 180.0f64 && sc.lpc_cands[i] >= 700.0f64 && sc.lpc_cands[i] <= 2900.0f64 { f2 = sc.lpc_cands[i]; break }
+    }
+    let f3: f64 = 2500.0f64
+    for i in 0..sc.lpc_cands.len() {
+        if sc.lpc_cands[i] > f2 + 220.0f64 && sc.lpc_cands[i] >= 1800.0f64 && sc.lpc_cands[i] <= 4200.0f64 { f3 = sc.lpc_cands[i]; break }
+    }
+    (f1.to_f32(), f2.to_f32(), f3.to_f32())
+}
+
+/// Extract 200 Hz acoustic frames (YIN F0, LPC-14 F1/F2/F3, sibilance, plosive flux, breath, 12 MFCCs)
+/// from mono PCM at `sample_rate` using Blood's `audio.fft_radix2_inplace` + `audio.PolyphaseResampler`.
+pub fn extract_acoustics_pcm(mono: [f32], sample_rate: u32) -> Vec<AcousticFrame> {
+    if mono.len() == 0u64 || sample_rate == 0u32 { return [] }
+    let pcm_16k: Vec<f32> = if sample_rate == ANALYSIS_SR {
+        let copy: Vec<f32> = Vec.with_capacity<f32>(mono.len())
+        for i in 0..mono.len() { copy.push(mono[i]) }
+        copy
+    } else {
+        let inter: Vec<f32> = Vec.with_capacity<f32>(mono.len() * 2u64)
+        for i in 0..mono.len() { inter.push(mono[i]); inter.push(mono[i]) }
+        let rs = resample_stereo_polyphase(inter.view_of(), sample_rate, ANALYSIS_SR)
+        let n16 = rs.frames()
+        let out16: Vec<f32> = Vec.with_capacity<f32>(n16)
+        for i in 0..n16 { out16.push(rs.samples[i * 2u64]) }
+        out16
+    }
+    if pcm_16k.len() < WIN_SAMPLES { return [] }
+
+    let win: Vec<f32> = Vec.with_capacity<f32>(WIN_SAMPLES)
+    for i in 0..WIN_SAMPLES {
+        let w = 0.54f64 - 0.46f64 * std.f64.cos(2.0f64 * PI_F64 * i.to_f64() / (WIN_SAMPLES - 1u64).to_f64())
+        win.push(w.to_f32())
+    }
+
+    let bins = ACOUSTIC_FFT / 2u64 + 1u64
+    let num_frames = (pcm_16k.len() - WIN_SAMPLES) / HOP_SAMPLES + 1u64
+    let frames: Vec<AcousticFrame> = Vec.with_capacity<AcousticFrame>(num_frames)
+    let prev_mag: Vec<f32> = Vec.filled<f32>(bins, 0.0f32)
+    let recent_rms: Vec<f32> = [-90.0f32, -90.0f32, -90.0f32, -90.0f32, -90.0f32, -90.0f32]
+
+    let fft_re: Vec<f32> = Vec.filled<f32>(ACOUSTIC_FFT, 0.0f32)
+    let fft_im: Vec<f32> = Vec.filled<f32>(ACOUSTIC_FFT, 0.0f32)
+    let sc = acoustic_scratch_new(bins)
+
+    // 26-band triangular Mel filterbank centers over [80..7600 Hz] + precomputed 12x26 DCT cosines.
+    let mel_lo = 2595.0f64 * std.f64.log10(1.0f64 + 80.0f64 / 700.0f64)
+    let mel_hi = 2595.0f64 * std.f64.log10(1.0f64 + 7600.0f64 / 700.0f64)
+    let mel_pts: Vec<f64> = Vec.with_capacity<f64>(28u64)
+    for i in 0..28u64 {
+        let m = mel_lo + (mel_hi - mel_lo) * (i.to_f64() / 27.0f64)
+        let hz = 700.0f64 * (std.f64.pow(10.0f64, m / 2595.0f64) - 1.0f64)
+        mel_pts.push(hz * ACOUSTIC_FFT.to_f64() / 16000.0f64)
+    }
+    let dct_cos: Vec<f64> = Vec.with_capacity<f64>(12u64 * 26u64)
+    for c in 0..12u64 {
+        for m in 0..26u64 {
+            dct_cos.push(std.f64.cos(PI_F64 * (c + 1u64).to_f64() * (m.to_f64() + 0.5f64) / 26.0f64))
+        }
+    }
+
+    for f in 0..num_frames {
+        let start = f * HOP_SAMPLES
+        let t = (start.to_f64() + WIN_SAMPLES.to_f64() * 0.5f64) / 16000.0f64
+        let energy: f64 = 0.0f64
+        for i in 0..WIN_SAMPLES {
+            let s = pcm_16k[start + i].to_f64()
+            energy += s * s
+            fft_re[i] = pcm_16k[start + i] * win[i]
+            fft_im[i] = 0.0f32
+        }
+        for i in WIN_SAMPLES..ACOUSTIC_FFT {
+            fft_re[i] = 0.0f32
+            fft_im[i] = 0.0f32
+        }
+        let rms_db = (10.0f64 * std.f64.log10(energy / WIN_SAMPLES.to_f64() + 1.0e-12f64)).to_f32()
+        audio.fft_radix2_inplace(mut fft_re, mut fft_im, ACOUSTIC_FFT)
+
+        let total_pow = 1.0e-12f64
+        let sib_pow = 0.0f64
+        let breath_pow = 0.0f64
+        let hf_flux = 0.0f64
+        let geo_log = 0.0f64
+        let arith_sum = 0.0f64
+        let flat_cnt: u64 = 0u64
+
+        for k in 0..bins {
+            let fre = fft_re[k].to_f64()
+            let fim = fft_im[k].to_f64()
+            let p = fre * fre + fim * fim
+            sc.power_spec[k] = p
+            let mag = std.f64.sqrt(p).to_f32()
+            if k >= 3u64 && k <= 250u64 { total_pow += p }
+            if k >= 128u64 && k <= 250u64 { sib_pow += p }
+            if k >= 22u64 && k <= 102u64 {
+                breath_pow += p
+                geo_log += std.f64.ln(p + 1.0e-12f64)
+                arith_sum += p + 1.0e-12f64
+                flat_cnt += 1u64
+            }
+            if k >= 48u64 && k <= 250u64 && mag > prev_mag[k] {
+                hf_flux += (mag - prev_mag[k]).to_f64()
+            }
+            prev_mag[k] = mag
+        }
+
+        let audible = clamp_f64((rms_db.to_f64() + 55.0f64) / 18.0f64, 0.0f64, 1.0f64)
+        let sibilance = clamp_f64((sib_pow / total_pow) * 2.2f64 * audible, 0.0f64, 1.0f64).to_f32()
+
+        let min_prev = recent_rms[0]
+        for ri in 1..6u64 { if recent_rms[ri] < min_prev { min_prev = recent_rms[ri] } }
+        let rise_db = if rms_db > min_prev { (rms_db - min_prev).to_f64() } else { 0.0f64 }
+        let flux_norm = clamp_f64(hf_flux / (std.f64.sqrt(total_pow) + 0.05f64) * 0.45f64, 0.0f64, 1.0f64)
+        let plosive_flux = if rms_db > -45.0f32 {
+            clamp_f64(flux_norm * clamp_f64(rise_db / 12.0f64, 0.0f64, 1.0f64), 0.0f64, 1.0f64).to_f32()
+        } else {
+            0.0f32
+        }
+        recent_rms[f % 6u64] = rms_db
+
+        let (f0_hz, f0_conf) = if rms_db > -55.0f32 { yin_pitch(pcm_16k.view_of(), start, WIN_SAMPLES, mut sc) } else { (0.0f32, 0.0f32) }
+        let (f1_hz, f2_hz, f3_hz) = if rms_db > -58.0f32 { lpc_formants(pcm_16k.view_of(), start, WIN_SAMPLES, win.view_of(), mut sc) } else { (450.0f32, 1450.0f32, 2500.0f32) }
+
+        let flatness = if flat_cnt > 0u64 && arith_sum > 1.0e-12f64 {
+            clamp_f64(std.f64.exp(geo_log / flat_cnt.to_f64()) / (arith_sum / flat_cnt.to_f64()), 0.0f64, 1.0f64)
+        } else { 0.0f64 }
+        let mid_ratio = clamp_f64(breath_pow / total_pow, 0.0f64, 1.0f64)
+        let breath_gate = if rms_db >= -56.0f32 && rms_db <= -22.0f32 {
+            1.0f64 - clamp_f64(std.f64.abs(rms_db.to_f64() + 38.0f64) / 18.0f64, 0.0f64, 1.0f64)
+        } else { 0.0f64 }
+        let breath_prob = if f0_conf < 0.48f32 && sibilance < 0.35f32 {
+            clamp_f64(breath_gate * (0.45f64 * flatness + 0.55f64 * mid_ratio) * 2.2f64, 0.0f64, 1.0f64).to_f32()
+        } else { 0.0f32 }
+
+        for m in 0..26u64 {
+            let left = mel_pts[m]
+            let center = mel_pts[m + 1u64]
+            let right = mel_pts[m + 2u64]
+            let s = 1.0e-10f64
+            let k_lo = if left > 0.0f64 { std.f64.floor(left).to_u64() } else { 0u64 }
+            let k_hi_raw = std.f64.ceil(right).to_u64()
+            let k_hi = if k_hi_raw < bins { k_hi_raw } else { bins }
+            for k in k_lo..k_hi {
+                let kf = k.to_f64()
+                if kf > left && kf < center {
+                    let denom = if center - left > 1.0e-6f64 { center - left } else { 1.0e-6f64 }
+                    s += sc.power_spec[k] * ((kf - left) / denom)
+                } else if kf >= center && kf < right {
+                    let denom = if right - center > 1.0e-6f64 { right - center } else { 1.0e-6f64 }
+                    s += sc.power_spec[k] * ((right - kf) / denom)
+                }
+            }
+            sc.mel_log[m] = std.f64.ln(s)
+        }
+        let mfcc: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        for c in 0..12u64 {
+            let s = 0.0f64
+            let base = c * 26u64
+            for m in 0..26u64 {
+                s += sc.mel_log[m] * dct_cos[base + m]
+            }
+            mfcc.push(s.to_f32())
+        }
+
+        frames.push(AcousticFrame {
+            t, rms_db, f0_hz, f0_conf, f1_hz, f2_hz, f3_hz, sibilance, plosive_flux, breath_prob, mfcc,
+        })
+    }
+    frames
+}

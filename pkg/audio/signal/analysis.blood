@@ -1,0 +1,137 @@
+/// Stereo resampling, room sends and continuous delivery measurements.
+namespace floki_audio
+
+/// Master limiter lookahead window in milliseconds.
+pub const MASTER_LIMITER_LOOKAHEAD_MS: f64 = 9.0
+
+/// Detect clicks, unexpected silence and clipping after limiter preroll.
+pub const GLITCH_CLICK_RATIO: f64 = 430.0
+pub const GLITCH_CLICK_FLOOR: f64 = 0.01
+pub const GLITCH_SILENT_AMP: f64 = 0.00001 // -100 dBFS
+pub const GLITCH_SILENCE_MIN_S: f64 = 0.001
+pub const GLITCH_FULL_SCALE: f64 = 0.99
+
+/// Typed errors raised by `floki_audio`.
+@derive(Eq)
+pub enum DspError {
+    BentAudioForbidden { detail: str },
+    InvalidFormat { detail: str },
+    Codec { detail: str },
+}
+
+/// Bandlimited polyphase Blackman-sinc stereo resampler (`pkg/audio.PolyphaseResampler`),
+/// preserving anti-aliasing cutoff scaling for decimation ratios.
+pub fn resample_stereo_polyphase(interleaved: [f32], in_sr: u32, out_sr: u32) -> audio.Buffer {
+    let in_frames = interleaved.len() / 2u64
+    let out_frames = audio.resampled_frames(in_frames, in_sr, out_sr)
+    let out: Vec<f32> = Vec.with_capacity<f32>(out_frames * 2u64)
+    let rs = audio.PolyphaseResampler.new(in_sr, out_sr)
+    for i in 0..out_frames {
+        let (l, r) = rs.sample_stereo(interleaved, 0u64, in_frames, i)
+        out.push(l)
+        out.push(r)
+    }
+    audio.Buffer { sample_rate: out_sr, samples: out }
+}
+
+/// Apply true-stereo room convolution reverb (`audio.StereoConvolver`) ONLY to story scenes,
+/// normalizing the IR pair by `irnorm=2:irlink=1` (`max(L2_L, L2_R) = 1.0`) so wet sends never
+/// overshoot into booming cathedral gain. Enforces a dry narration route.
+pub fn apply_scene_room_reverb(
+    dry: audio.Buffer,
+    ir_l: [f32],
+    ir_r: [f32],
+    wet_mix: f32,
+    is_narrator: bool,
+) -> audio.Buffer {
+    let frames = dry.frames()
+    if is_narrator || wet_mix <= 0.0 || ir_l.len() == 0u64 || ir_r.len() == 0u64 {
+        return audio.Buffer { sample_rate: dry.sample_rate, samples: dry.samples.clone() }
+    }
+    let wet = if wet_mix > 1.0 { 1.0 } else { wet_mix }
+    let (n_ir_l, n_ir_r) = normalize_ir_l2_pair(ir_l, ir_r)
+    let in_l: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let in_r: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        in_l.push(dry.samples[i * 2u64])
+        in_r.push(dry.samples[i * 2u64 + 1u64])
+    }
+    let conv = audio.StereoConvolver.from_stereo(n_ir_l.view_of(), n_ir_r.view_of(), 1024u64)
+    let wet_buf = conv.process_buffer(in_l.view_of(), in_r.view_of(), false)
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+    for i in 0..frames {
+        let idx = i * 2u64
+        let wl = if idx < wet_buf.samples.len() { wet_buf.samples[idx] } else { 0.0 }
+        let wr = if idx + 1u64 < wet_buf.samples.len() { wet_buf.samples[idx + 1u64] } else { 0.0 }
+        out.push(in_l[i] + wl * wet)
+        out.push(in_r[i] + wr * wet)
+    }
+    audio.Buffer { sample_rate: dry.sample_rate, samples: out }
+}
+
+/// Summary of detected audio discontinuities.
+@derive(Copy, Eq)
+pub struct GlitchAudit {
+    pub clipped_runs: u64
+    pub silent_runs: u64
+    pub max_abs_sample: f32
+    pub skipped_lead_frames: u64
+}
+
+/// Audit a delivered stereo buffer for clipping (`>= 0.99`) and digital silence (`< -100 dBFS`
+/// for `>= 1 ms`), skipping the master limiter lookahead silence at `t = 0`.
+pub fn audit_glitches(buf: audio.Buffer, skip_lead_ms: f64) -> GlitchAudit {
+    let frames = buf.frames()
+    let sr = buf.sample_rate.to_f64()
+    let skip_frames = if skip_lead_ms <= 0.0 { 0u64 } else { (sr * skip_lead_ms / 1000.0).to_u64() }
+    let min_silent_frames = (sr * GLITCH_SILENCE_MIN_S).to_u64()
+
+    let clipped_runs: u64 = 0u64
+    let in_clip = false
+    let silent_runs: u64 = 0u64
+    let silent_streak: u64 = 0u64
+    let max_abs: f32 = 0.0
+
+    for i in 0..frames {
+        let al = std.f32.abs(buf.samples[i * 2u64])
+        let ar = std.f32.abs(buf.samples[i * 2u64 + 1u64])
+        let peak = if al > ar { al } else { ar }
+        if peak > max_abs { max_abs = peak }
+
+        if peak.to_f64() >= GLITCH_FULL_SCALE {
+            if !in_clip {
+                clipped_runs += 1u64
+                in_clip = true
+            }
+        } else {
+            in_clip = false
+        }
+
+        if i >= skip_frames {
+            if peak.to_f64() < GLITCH_SILENT_AMP {
+                silent_streak += 1u64
+            } else {
+                if silent_streak >= min_silent_frames {
+                    silent_runs += 1u64
+                }
+                silent_streak = 0u64
+            }
+        }
+    }
+    if silent_streak >= min_silent_frames {
+        silent_runs += 1u64
+    }
+
+    GlitchAudit {
+        clipped_runs,
+        silent_runs,
+        max_abs_sample: max_abs,
+        skipped_lead_frames: skip_frames,
+    }
+}
+
+/// Run BS.1770-4 loudness, true-peak, LRA, and click/seam QA via `pkg/audio.analyze_qa`.
+pub fn run_bs1770_qa(buf: audio.Buffer) -> audio.QaReport {
+    audio.analyze_qa(buf, MASTER_TARGET_LUFS.to_f32(), 1.5, -1.0)
+}
