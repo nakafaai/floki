@@ -385,7 +385,7 @@ floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 -
 
 ## Mix the recorded harbor cues
 
-The [sound mixer](showcase_sound.blood) places the machinery, water and Foley stems on the same 48 kHz stereo clock as the rescue. At frame 270, the hook and relay meet at stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the float master for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
+The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
 
 ## Encode a Windows test pair
 
