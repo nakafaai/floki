@@ -4,6 +4,24 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Sweep fitted limbs against moving solids
+
+Dispatch [rig_clearance](rig_clearance.blood) in groups of 64. Use one
+`RigSweep` per forbidden pair, in metres relative to the obstacle. Each
+endpoint stores xyz and radius. Each box stores its half extents and an
+upper bound on nonlinear displacement during the tick. Supply the job
+count in b0, jobs in t0 and results in u0. Metal uses buffers 2, 0 and 1
+respectively. The two backends share one kernel.
+
+Accept only `RigSweepResult.clear()`. Status 1 reports a penetrating time
+and bone station, 2 an unresolved interval and 3 invalid input. For a
+unit box and radius 0.1, a stationary vertical segment at x=1.2 clears.
+Moving that segment to x=-1.2 in one tick crosses the box at t=0.5.
+At x=1.1 the numerical guard requires refinement. A negative radius is
+invalid. Check the [host layout](rig_clearance_tests.blood) with
+`blood --frozen test pkg/gpu -k "rig clearance"` and compare those four
+cases on the target device before accepting dispatch evidence.
+
 ## Play recorded desktop audio
 
 The [Windows audio host](desktop/audio.blood) shares the desktop platform boundary. It accepts explicit [local playback](../desktop/README.md#enable-local-sound) only. The [typed calls](desktop/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
