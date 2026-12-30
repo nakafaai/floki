@@ -18,7 +18,13 @@ Start with Config. Start motion with an IDR. Use independent increasing sequence
 
 The limits are 4 KiB of JSON, 4 MiB per H.264 access unit, 64 MiB per PNG, 256 KiB of stereo PCM and 16,777,216 decoded pixels. C2 must also check codec dimensions and the actual IDR against producer evidence before decoding. The framing tests use synthetic bytes.
 
-Run `blood --frozen test pkg/interop/viewport_tests.blood pkg/interop/viewport_wire_tests.blood` for CPU-only identity, projection, clock and serialization checks.
+### Agent requests
+
+The [typed method and params](viewport_delta.blood) cover `session.describe`, `scene.diff`, `feedback.since`, `feedback.get`, `replay.receipt` and `evidence.get`. A delta cursor is the last event consumed. Pass the returned `rev` as the next scene `baseRev`, even halfway through a revision. Stop at `more: false`. Every result page fits both 32 changes and 4 KiB of compact JSON. A null change value removes a field. On `resync_required`, describe the bound session again and recover a scoped snapshot before applying more changes.
+
+The writer verifies `opId` and `expectedRev` against durable records using normalized operation bytes. An identical retry receives the original commit. A conflicting reuse fails. Lookup IDs refer to authorized records, never filesystem paths. These CPU contracts stay in `caps: []`. C2 adds the direct Companion grant for interop and binds the types to official Blood JSON-RPC and MCP.
+
+Run `blood --frozen test pkg/interop/viewport_tests.blood pkg/interop/viewport_wire_tests.blood pkg/interop/viewport_delta_tests.blood` for the CPU contracts.
 
 ## Rotations
 
