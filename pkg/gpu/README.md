@@ -272,3 +272,17 @@ Run `blood --frozen test pkg/gpu/apple_render_frame_tests.blood pkg/gpu/apple_re
 [`visbuf_shaders.blood`](visbuf_shaders.blood) defines the byte-exact `@repr(C)` GPU ABI records (`VisPixel`, `IndirectDispatchArgs`, `VisBufTileEntry`, 80-byte `VisBufResolveUniforms`, and `VisBufBlasHandoff` matching `floki_graph.GpuBlasRefitJob`), derives C11, HLSL, and Metal ABI headers via Blood `abi`, and generates Pure Blood HLSL (`cs_6_0` and `cs_6_6`) and Metal 3 compute shaders with exact mathematical and binding parity for Hi-Z Reversed-Z downsampling (`visbuf_hiz_downsample`), per-frame counter clearing (`visbuf_clear_bin_counts`), `8x8` tile material binning (`visbuf_tile_analyze`, `visbuf_build_indirect_args` emitting D3D12-safe 2D `<= 65535` dispatch grids with capacity clamping and overflow counters), and all five `LookBin` resolve kernels (`visbuf_resolve_openpbr`, `visbuf_resolve_retro_vhs`, `visbuf_resolve_soot_cel`, `visbuf_resolve_hair`, `visbuf_resolve_water`) routed explicitly via `visbuf_resolve_entry_for_bin` with cancellation-free GGX, unit light directions, row-parity scanlines, OKLCH cel quantization, and explicit per-bin base offsets.
 
 Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine native` to verify bit-packing, 2D dispatch grids, shader math, ABI header derivation, zero-copy VRAM handoff validation, and deterministic HLSL and Metal 3 shader parity offline. On an authorized Apple silicon Mac, run `blood --frozen test pkg/gpu/apple_visbuf_device_tests.blood --engine native` to compile the generated Metal 3 library and construct all nine compute pipeline states directly on `MTLDevice`.
+
+## Plan and verify solver dispatches
+
+[Solver plans](solver_dispatch.blood) own the initial bytes, shader source, ordered dispatches, bindings and readback ranges for one submission. Use `solver_sentinel(target, false, budget)` with `.Dxil` or `.MetalSource` to exercise 67 nonzero integers in two groups of 64. Each lane squares one value, reads its mirror and adds a lane term. The destination starts filled with `0xa5`. The control with `altered = true` changes the multiplier on the mirrored term from 17 to 19.
+
+Call `plan.validate(budget)` with the current budget before recording. Bind each pass's slices and order all storage accesses after every dispatch. Copy each output after its specified pass and barrier, then wait for completion before mapping. Record raw device clock ticks and frequency when available. Use `.None` for an unavailable clock. Keep compiler, device and driver records alongside the completion.
+
+`plan.verify(completion)` checks the selected recipe, including the changed arithmetic on a control run. Apply `solver_verify_sentinel(completion.readback)` separately to both runs. The unchanged program must pass and the control must fail. [CPU tests](solver_dispatch_tests.blood) check these contracts without submitting device work.
+
+```sh
+blood pkg fetch
+blood --frozen check
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native pkg/gpu/solver_dispatch_tests.blood
+```
