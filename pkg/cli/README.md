@@ -60,6 +60,14 @@ Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. 
 
 The [aqueduct route](proof_aqueduct.blood) uses held movement and separate jump and use presses. Pick up the boots to clear the gate, cross the chunk boundary and light the beacon. Without the pickup, the moving gate blocks the crossing. The [checkpoint tests](proof_aqueduct_tests.blood) reload the tile map and player at tick 800 and replay the final 400 ticks, including the return across the seam.
 
+The [root bridge](showcase_play_walk.blood) keeps its two spans at the recorded walking height. The [thorn](showcase_play_briar.blood) follows both edges of the moving gate. The [exposure sampler](showcase_play_vault.blood) steps the physics between saved poses so the closing stroke lands at tick 125. Only the camera follow uses a smoothed path. The tracking shutter spans ticks 4.25 to 5.25 in each eight-tick frame. Its four sample centers are 4.375, 4.625, 4.875 and 5.125 ticks. The [traveler's wick](showcase_play_lantern.blood) moves with the hand while light from the flowers scatters through the grove.
+
+The [winter crossing](showcase_play_delta.blood) keeps 10,000 individual folded couriers on their recorded routes. The two sides use copper and blued metal. The exposed roofs take snow while the moving foils stay clear. On the island, the [furnace](showcase_play_delta_foundry.blood) sends a drifting plume through an open grate. Each bascule carries its own row of hooded signal lamps. A centred 22.5 degree survey shutter holds individual routes in focus across the industrial apron. A [fractured ice shelf](showcase_play_delta_winter.blood) leaves a clear channel between the banks.
+
+The two [lock keepers](showcase_play_relay.blood) look through separate 1920 by 2160 sensors. Both confirmed views track the same [heron launch](showcase_play_launch.blood) from opposite banks. The paper lanterns and folded feathers use the engraving stock, with indigo crosshatching on warm paper. The gate rises only while both controls engage. The west keeper sees the wider gate and the east keeper has a closer view of the launch. The two shutters share the same four survey times.
+
+The [flight camera](showcase_play_convoy_shutter.blood) also uses the 45 degree tracking shutter. Each sample follows the rigid bodies through the actual bank and rendezvous while the camera sweeps across the [forested bank](showcase_play_foothill.blood).
+
 ## Follow the harbor crossing
 
 The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the runway to the escort. The [four exposure times](showcase_play_convoy_shutter.blood) resolve the decision, bank and rendezvous between the 30 Hz knots. The trainer uses recorded thrust to set propeller pitch, with a 2,110 rpm governor for shaft rotation. The [escort](showcase_play_convoy_escort.blood) runs on the same displaced water surface as its wake.
@@ -109,6 +117,8 @@ The [ocean trials](torture_ocean.blood) couple a 128 m periodic FFT tile to a fo
 
 ## Run the wheel contact trials
 
+The [braking camera](showcase_physics_wheel.blood) tracks the contact on a dry test lane beside the [pit gallery](showcase_physics_track.blood). The [pressed arch](showcase_physics_mudguard.blood) follows chassis pitch. The [forged spokes](showcase_physics_spokes.blood) stop with the axle while the car can still slide. The tread and sidewall sample the unloaded rubber at matching angular stations, so the grain follows the compressed contact patch.
+
 V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture_vehicle_record.blood) preserves the observations for replay.
 
 ## Prepare and check a Studio rehearsal
@@ -129,6 +139,8 @@ Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). T
 
 ## Compare progressive tears
 
+The [C43 loom](showcase_physics_sail.blood) exposes the same 28 pairs of torn vertices as the cloth trial. The [madder pattern](showcase_physics_madder.blood) is woven into seven warp and weft bundles per solver cell. A rest chart fixes the fine canvas relief to the yarns as the sheet recoils. Short [frayed ends](showcase_physics_selvedge.blood) appear only at a measured opening. They add no mass or constraint to the solver.
+
 Run `floki torture list C50` to inspect a [progressive seam case](torture_fracture.blood). The eight cases C44 through C51 pair a small-strain membrane with a stronger twin under identical motion. The [observations](torture_fracture_record.blood) distinguish the first broken edge from a fully separated panel. The cuff uses unrolled coordinates.
 
 ## Compare a torn seam with an intact sheet
@@ -137,7 +149,11 @@ The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apar
 
 ## Frame six measured contacts
 
-The [shutter](showcase_physics.blood) samples four odd ticks per 30 Hz frame. Each four-second view follows one simulated event. The [sail](showcase_physics_sail.blood) separates on the inspection bed and the [fender](showcase_physics_fender.blood) recoils under the platen. The [bow](showcase_physics_ocean.blood) rides a displaced spectral grid. The [tire](showcase_physics_wheel.blood) takes its load and traction from the front suspension. The final two views follow the [cargo bonds](showcase_physics_cargo.blood) and [water drops](showcase_physics_spray.blood).
+The [shutter](showcase_physics.blood) samples four odd ticks per 30 Hz frame. Each four-second view follows one simulated event. The [sail](showcase_physics_sail.blood) separates on the inspection bed and the [fender](showcase_physics_fender.blood) recoils under the platen. The [white studio](showcase_physics_studio.blood) shows the lower surface of the moving ram and the fixed anvil in one view. The clear rubber uses the measured tetrahedral boundary. Trapped air follows [the local deformation](showcase_physics_inclusions.blood) as optical detail without adding simulated mass or pressure. The [bow](showcase_physics_ocean.blood) rides a displaced spectral grid. Its [survey cabin](showcase_physics_catamaran.blood), winch and timber deck follow the same rigid transform. The camera holds a level horizon as the hull drops into a [limestone passage](showcase_physics_karst.blood) between [palm islands](showcase_physics_isle.blood). The [twin wakes](showcase_physics_catwake.blood) use velocity relative to each wet buoyancy cell. Surface ridges, foam and their slopes remain outside the one-metre contact bands. These features affect rays through the shallows without changing the wave samples used to compute hull motion. The karst cliffs share normals at the wraparound seam. Layered crowns grow from the ledges and catch coastal haze at their own depth. The [tire](showcase_physics_wheel.blood) takes its load and traction from the front suspension. The final two views follow the [cargo bonds](showcase_physics_cargo.blood) and [water drops](showcase_physics_spray.blood).
+
+The [quarry rig](showcase_physics_masonry.blood) carries a [stone mosaic](showcase_physics_marquetry.blood) across the R07 span. Each slider owns its tiles. The camera records the first loss of a bond and the first floor impulse for each free tip, including contacts between exposures. The [chalk plume](showcase_physics_dust.blood) models the visible scatter from these impulses. Its expansion and settling never feed back into the pile. The [stone arcade](showcase_physics_arcade.blood) sits behind the full range of the guideways. The paving stops short of the contact slab. Behind the arcade, the [terraced quarry](showcase_physics_bench.blood) exposes dipped mineral bands and broken stone along each upper lip.
+
+The [inlaid borders](showcase_physics_inlay.blood) stop at the edge of their stone. The [bronze ways](showcase_physics_moulding.blood) guide the four centre columns between the carved capitals. Broken keys and landings also launch [small chips](showcase_physics_spalls.blood) outside the span. These follow gravity through one damped rebound as a secondary effect.
 
 ## Check a two-camera fracture
 
@@ -362,6 +378,8 @@ In [The last signal](showcase_beacon.blood), the camera follows a braided hawser
 
 The tug coxswain reaches for the hook release and turns to check the cutter. Its pilot shields their eyes when the searchlight arrives. [Both pilots](showcase_beacon_crew.blood) brace against the recorded deck motion, with two-bone arm solves for wheel and lever contact. A wind-driven [cloud bank](showcase_beacon_storm.blood) surrounds the strait. Short wind waves break up reflections, and the [bow crests](showcase_beacon_surf.blood) respond to the motion of each hull relative to the water. A chart light, emergency strip and storm lanterns light the cabins.
 
+The cinema cut runs under the basalt stacks and [coast light](showcase_beacon_headland.blood). The playable cut crosses an ironworks under a [suspended ore road](showcase_beacon_viaduct.blood). A silver print records the toothed skyline, arc lamps and [raked funnels](showcase_beacon_foundry.blood). Both use the same measured tow positions and hook event. [Material coordinates](showcase_beacon_fitting.blood) follow each hull, socket and line strand through the swell.
+
 ## Check sunlight through a flat interface
 
 The same command checks full aeration from both sides of the water. Read `foam_shadow` for the residual direct light under the patch and `foam_radiance` for the maximum error in the lit surface response. Both quantities are errors in linear light.
@@ -459,6 +477,20 @@ floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 -
 
 ## Photograph a replay
 
+The [trainer](showcase_play_convoy_trainer.blood) banks over a glacial reservoir under a moving cloud layer. The [cirque](showcase_play_alpine.blood) and [wooded shore](showcase_play_foothill.blood) share the world coordinates of the runway and the hull. The camera rises as the tracks converge. Its [blown hood](showcase_play_convoy_hood.blood) has separate air and glass interfaces. Two rows of [painted chevrons](showcase_play_convoy_service.blood) follow the curved wing skin ahead of the working ailerons.
+
+The [delta](showcase_play_delta.blood) keeps east to the right as the focus moves from the muster, across the channel and into the yard. The copper and blue bows identify the two fleets. Twelve [net lofts](showcase_play_delta_loft.blood) stand along the dry margins of the recorded routes. The [broken shore](showcase_play_shore.blood) extends below the tide.
+
+The [aqueduct](showcase_play_arcade.blood) places the player between a near fern bank and three ridges of firs. The camera tracks the recorded vault. [Lanterns](showcase_play_lantern.blood) swing from the ironwork and light the walking plane through [drifting mist](showcase_play_valley.blood).
+
+The [spring ferry](showcase_play_court.blood) uses the recorded deck, water and lifting gate in an inked sandstone basin. The [courier’s mantle](showcase_play_mantle.blood) follows the spine through the dodge. The [gauntlet](showcase_play_mask.blood) places the tip of its striking plate on the collision sphere. The [brake pin and semaphore](showcase_play_winch.blood) follow the successful or missed contact through the same interval.
+
+The first-person take supplies the eye, aim, latch, pursuer and flood height for a [motel at night](showcase_play_house.blood). The [flashlight](showcase_play_watch.blood) follows the sight line. A [curved CRT](showcase_play_motel_tv.blood) loses sync above the register. The amber pilot and brass lever follow the release, and the glazed sash rises to the height of the moving collision plane. The camera looks through the blinds and the next room to the [flooded street](showcase_play_motel_street.blood).
+
+The [edit](showcase_story.blood) selects a lighting model and print response for each cut. The game reel moves through tape, ink, gouache, winter, daylight, engraving and a silver print. Both co-op views use the same print with separate exposure and development buffers. The physical experiments use individual responses for textile, press, water, tire, impact and spray. The continuous cinema reel uses natural lighting and emulsion. The [frame verifier](showcase_review.blood) derives the expected stock from the edit and checks the development record before replaying the shutter.
+
+The [scene digest](showcase_scene.blood) covers the lighting model, lens, lamps, cloud layer, mesh, material coordinates, finishes and medium at each shutter sample. Keep the original plan pin when changing the lighting. Generate new pictures and receipts for the revised scene.
+
 The [showcase command](showcase_command.blood) takes one of three edits. The input and the SHA-256 printed for it belong together.
 
 | Edit | Input | Plan |
@@ -469,7 +501,9 @@ The [showcase command](showcase_command.blood) takes one of three edits. The inp
 
 For `play`, record all seven genres with the same seed. The [edit reader](showcase_story.blood) replays both routes for each genre. It photographs 150 frames per chapter, including the two co-op views at the same instant and frames 195 through 344 of the rescue. Develop each player's half separately before joining the two 1,920 × 2,160 pictures row by row.
 
-The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and checks every state against the [measured contacts](showcase_contacts.blood). The [scene adapters](showcase_adapters.blood) read the fender, swell, tire, cargo and spray from these trials. The four shutter samples fall on the odd ticks of each eight-tick frame.
+The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and checks every state against the [measured contacts](showcase_contacts.blood). The [scene adapters](showcase_adapters.blood) read the fender, swell, tire, cargo and spray from these trials. The first four chapters expose the odd ticks of each eight-tick frame. For the falling stone and spray a [high-speed shutter](showcase_physics_flash.blood) opens for 1/3840 s at the middle tick. Its four samples interpolate between adjacent verified positions. A release, landing, emission or retirement takes effect on its measured tick. Particle interpolation preserves slot identity across changes to the live count.
+
+The [spray camera](showcase_physics_spray.blood) retreats inside the E03 jet. Every active slot becomes a water sphere with a five millimetre radius. The [catch bench](showcase_physics_spray_bed.blood) uses the solver’s collision plane. Aperture, focus and the true size of those spheres control passage between the two middle columns. Side diffusers and curved tubes in the [optical bay](showcase_physics_lab.blood) register in the reflected and refracted paths. Only moving droplets seed the unresolved mist. The camera accelerates as the jets reach their final rows, then shifts focus to the beads that settle on the plate. A [full trajectory check](showcase_physics_fan_tests.blood) measures pupil clearance, projected radius and blur at every exposure.
 
 Here is a single frame of the rescue. Replace `PLAN`, `RECEIPT`, `SOUND` and `MANIFEST` with the respective SHA-256 values. Use an existing frame directory, the five reviewed shader binaries and their sources and reflections in `optics`, and both directories of [credited recordings](../../docs/showcase/CREDITS.md). The last operand on each hardware command selects the DXGI adapter.
 
