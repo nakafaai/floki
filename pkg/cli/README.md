@@ -16,6 +16,10 @@ Run `floki torture list` for the ordered JSON catalog of [physics cases](../veri
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
 
+## Replay the signal house escape
+
+In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
+
 ## Replay Tide Tower offline
 
 Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
