@@ -353,6 +353,10 @@ floki abba trace PLAN.json LEGS --plan-sha256 SHA256
 floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
 ```
 
+## Mix the recorded harbor cues
+
+The [sound mixer](showcase_sound.blood) places the machinery, water and Foley stems on the same 48 kHz stereo clock as the rescue. At frame 270, the hook and relay meet at stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the float master for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
+
 ## Encode a Windows test pair
 
 Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
