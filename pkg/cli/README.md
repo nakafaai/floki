@@ -8,6 +8,10 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+## Inspect a physics benchmark
+
+Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
+
 ## Built-in module help
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
@@ -469,7 +473,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 126 direct grants across the 35 workspace packages (including `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises eleven negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 141 direct grants across the 35 workspace packages (including `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises eleven negative controls.
 
 ## Build the Vulkan frame shader
 
