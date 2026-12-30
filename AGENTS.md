@@ -19,3 +19,17 @@ For a guide change, check the linked example against its source and run it when 
 - Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. The [standalone Vulkan builder](scripts/compile_slang.blood) owns process execution. Update its Git blob pin in the source policy after reviewing changes. Keep host I/O at the edge.
 - Preserve the public `floki_core` clocks, seed stream, record layouts and `floki_math` double-precision camera conventions. Test independent expected values at cuts, overflow boundaries and projection edges.
 - Maintain `only_blood_sources: true` with zero native or shader source files (`legacy_files: []`). Review every change to package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, or `scripts/compile_slang.blood` against the [source boundary inventory](docs/source-boundary.md). Keep generated binaries, toolchain paths, credentials and machine-specific settings outside Git. Run device checks only with explicit access.
+
+## Blood style and size ratchet
+
+### Module size
+Keep new and newly split `.blood` modules at a soft target of `250-500` non-doc lines and a hard ceiling of `<= 800` non-doc lines. Split by domain concept or merge hotspot into deep modules with colocated `*_tests.blood` exercising the public surface. Never slice files mechanically for line count.
+
+### Shrink-only ratchet
+Pre-existing files above `800` non-doc lines and pre-existing folders above `25` non-test `.blood` files carry explicit shrink-only ceilings in the Pure Blood source audit. Before expanding a file or folder above its ceiling, extract the area you touch into a focused module and lower or remove the ceiling.
+
+### Folder shape and naming
+Organize internal splits in plain subfolders without fake subpackages. Fold `3+` `x_*` files into `x/`. Aim for `~15` non-test `.blood` files per folder and keep new or compliant folders at `<= 25`. Keep `util/`, `misc/`, `helpers/`, `common/`, `foo/foo.blood`, and 2-4 letter C-style file prefixes out of the tree.
+
+### Idiomatic Blood 0.0.26
+Keep `blood-lint.json` at `{"lexicon": true}` with zero warnings. Write explicit `pub` and `priv` visibility, `.len()`, leading-dot variants like `.Some(x)`, and `Owner.Companion` names without trailing semicolons. Prefer `Option<T>` and `std.NonMaxU32` over sentinels, keep `@derive(Copy)` at `<= 64 B`, and take read-only slice parameters (`[T]`, `[u8]`, `str`). Place `@budget(max_heap_allocs: 0)` only on `priv` test helpers and keep `*_tests.blood` free of `pub` declarations.
