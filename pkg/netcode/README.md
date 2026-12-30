@@ -33,7 +33,9 @@ A dedicated budget must exceed the combined 28-byte envelope and 26-byte fragmen
 
 [Peer simulation](rollback_lockstep.blood) includes a serialized two-player fighter arena and a fixed-point RTS world. `RollbackSession` predicts missing inputs by repeating the most recent confirmed sample or using neutral input. Late corrections replay from a retained state.
 
-An input that changes an unreplayable frame returns `OutOfRange` and sets `requires_resync()`. Restart all peers with `RollbackSession.from_checkpoint` at the agreed frame and state. The configured delay starts with neutral inputs again. When a gap reaches the rollback window plus two frames, advancement stalls before overwriting history. Matching late inputs can still close the gap.
+Call `submit_local_input` before each `advance_frame`, including during the initial delay. Submit neutral input explicitly for idle frames. A missing submission returns `rollback.missing_local_input` without consuming the frame. Supply the sample and retry.
+
+An input that changes an unreplayable frame returns `OutOfRange` and sets `requires_resync()`. Restart every peer with `RollbackSession.from_checkpoint(previous, frame, initial_state)` from its preceding session at the agreed frame and state. Each restart increments `generation()` and restarts the delay with neutral inputs. Carry the entire `PlayerFrameInput` on the wire, including its generation. Other generations are rejected before any input is recorded. Use `RollbackSession.new` only for a new connection with no traffic from previous sessions. When a remote gap reaches the rollback window plus two frames, advancement stalls before overwriting history. Matching late inputs can still close the gap.
 
 The prediction lookback is the rollback window plus input delay plus `MAX_INPUT_DELAY_FRAMES`. Inputs are kept for one rollback window beyond that lookback. Remote inputs can lead by at most the rollback window plus delay. Both sessions retain the last `CHECKSUM_HISTORY` digests. Expired checksums return `OutOfRange` on verification. Lockstep accepts command delays and future turns up to `CHECKSUM_HISTORY` turns ahead.
 
@@ -41,7 +43,7 @@ The prediction lookback is the rollback window plus input delay plus `MAX_INPUT_
 
 ## Voice and transport simulation
 
-[Voice and transport](transport.blood) provides transmission gating, spatial attenuation and framing for opaque 20 ms voice packets at 48 kHz. `VoiceJitterBuffer` signals missing frames to the caller for concealment. After a target delay of consecutive misses with an empty queue, playout pauses to refill. Already concealed frames remain late. The package performs no Opus or PCM processing.
+[Voice and transport](transport.blood) provides transmission gating, spatial attenuation and framing for opaque 20 ms voice packets at 48 kHz. `VoiceJitterBuffer` signals missing frames to the caller for concealment. After a target delay of consecutive misses with an empty queue, playout pauses to refill. Already concealed frames remain late. During refill, a jump beyond the reorder window requires two consecutive packets from the same speaker with matching forward sequence and sample clocks. The first is discarded as a probe. Use a fresh buffer for a different speaker, a reset clock or a gap of half the 32-bit sample range or more. The package performs no Opus or PCM processing.
 
 `TransportKind` and `TransportAddress` describe endpoints. `SimulatedNetwork` uses a deterministic seed for latency, jitter, loss, duplication, reordering and bandwidth pacing. These are offline tests without a live transport backend.
 
