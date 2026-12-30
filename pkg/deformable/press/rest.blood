@@ -1,0 +1,167 @@
+namespace floki_deformable
+
+/// Geometry, mass and constitutive coefficients that stay fixed for a stroke.
+pub struct PressSolid {
+    priv nodes: Vec<floki_math.Vec3>
+    priv mass: Vec<f64>
+    priv bond: Vec<f64>
+    priv tets: Vec<TetCell>
+    priv colors: Vec<u32>
+    priv surface: Vec<u8>
+    priv domain: Vec<u8>
+    priv material: TetMaterial
+    priv volume: f64
+}
+
+pub const PRESS_MAX_CELLS: u64 = 1280
+pub const PRESS_MAX_SKIN: u64 = 4096
+pub const PRESS_MAX_TICKS: u64 = 1920
+pub const PRESS_MAX_SWEEPS: u64 = 24
+priv const PRESS_DT: f64 = 1.0 / 240.0
+
+priv fn press_edges(tets: [TetCell], nodes: u64) -> Vec<SchwarzEdge> {
+    let edges = Vec.new<SchwarzEdge>()
+    let seen = Vec.filled<bool>(nodes * nodes, false)
+    for t in tets {
+        let c = [t.n0, t.n1, t.n2, t.n3]
+        for j in 1..4 {
+            for i in 0..j {
+                let a = std.num.min(c[i], c[j])
+                let b = std.num.max(c[i], c[j])
+                let index = a * nodes + b
+                if seen[index] { continue }
+                seen[index] = true
+                edges.push(SchwarzEdge { a, b })
+            }
+        }
+    }
+    edges
+}
+
+priv fn press_gradients(m: Mat3) -> [[f64; 3]; 4] {
+    [
+        [-(m.c0.x + m.c0.y + m.c0.z), -(m.c1.x + m.c1.y + m.c1.z), -(m.c2.x + m.c2.y + m.c2.z)],
+        [m.c0.x, m.c1.x, m.c2.x],
+        [m.c0.y, m.c1.y, m.c2.y],
+        [m.c0.z, m.c1.z, m.c2.z],
+    ]
+}
+
+// Only the rest Hessian is static. Local and coarse solves both use
+// inertia, the shear and dilation tangents at identity, and grip springs.
+priv fn press_stiffness(tets: [TetCell], mass: [f64], bond: [f64]) -> SchwarzSystem fails { Error } {
+    let n = mass.len()
+    let system = SchwarzSystem.new(n * 3)?
+    for v in 0..n {
+        for a in 0..3 {
+            let k = if a == 1 { 0.0 } else { bond[v] }
+            system.set(v * 3 + a, v * 3 + a, mass[v] / (PRESS_DT * PRESS_DT) + k)?
+        }
+    }
+    for t in tets {
+        let nodes = [t.n0, t.n1, t.n2, t.n3]
+        let gradients = press_gradients(t.dm_inv)
+        for i in 0..4 {
+            let u = gradients[i]
+            for j in 0..=i {
+                let v = gradients[j]
+                let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+                for a in 0..3 {
+                    for b in 0..3 {
+                        if i == j && b > a { continue }
+                        let r = 3 * nodes[i] + a
+                        let c = 3 * nodes[j] + b
+                        let shear = if a == b { dot } else { 0.0 }
+                        let k = t.rest_volume * (t.mu * (shear + u[b] * v[a]) + t.lambda * u[a] * v[b])
+                        system.add(r, c, k)?
+                        if r != c { system.add(c, r, k)? }
+                    }
+                }
+            }
+        }
+    }
+    system
+}
+
+priv fn press_surface(mesh: FiniteCellGpuMesh) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(32 * mesh.skin_vertices)
+    for i in 0..mesh.skin_vertices {
+        let t = mesh.skin_tet[i].to_u64()
+        for k in 0..4 { bytes.push_u32_le(mesh.tet_corners[4 * t + k]) }
+        for k in 0..4 { push_f32_le(mut bytes, mesh.skin_barycentric[4 * i + k]) }
+    }
+    bytes
+}
+
+// The cell embedding lumps density equally at the eight corners. Check
+// the supplied image against that rule before forming the inertia terms.
+priv fn press_mass(mesh: FiniteCellGpuMesh, density: f64) -> Vec<f64> fails { Error } {
+    let mass = Vec.filled<f64>(mesh.virtual_nodes, 0.0)
+    for c in 0..mesh.occupied_cells {
+        let share = density * mesh.cell_fraction[c].to_f64() * mesh.cell_volume_m3[c].to_f64() / 8.0
+        for k in 0..8 { mass[mesh.cell_corners[8 * c + k]] += share }
+    }
+    for i in 0..mesh.virtual_nodes {
+        let measured = mesh.node_mass_kg[i].to_f64()
+        if !std.f64.is_finite(mass[i]) || std.f64.abs(mass[i] - measured) > 5.0e-7 * measured {
+            fail .InvalidParam { field: "press.density" }
+        }
+        mass[i] = measured
+    }
+    mass
+}
+
+/// Each cell corner has a different parity color. Vertices of one color
+/// never share an element and can relax simultaneously without atomics.
+pub fn PressSolid.embed(mesh: FiniteCellGpuMesh, material: TetMaterial, grip: f64)
+    -> PressSolid fails { Error } {
+    if mesh.virtual_nodes > SCHWARZ_MAX_VERTICES || mesh.tets > PRESS_MAX_CELLS ||
+        mesh.skin_vertices > PRESS_MAX_SKIN || !std.f64.is_finite(grip) || grip < 0.0 {
+        fail .InvalidParam { field: "press.bounds" }
+    }
+    mesh.validate()?
+    let (mu, lambda) = material.lame_params()?
+    if !(lambda > 0.0) || !std.f32.is_finite(lambda.to_f32()) || !std.f32.is_finite(mu.to_f32()) {
+        fail .InvalidParam { field: "press.material" }
+    }
+    let mass = press_mass(mesh, material.density_kg_m3)?
+    let n = mesh.virtual_nodes
+    let nodes = Vec.with_capacity<floki_math.Vec3>(n)
+    let colors = Vec.with_capacity<u32>(n)
+    let sx = mesh.lattice.cells_x + 1
+    let sy = mesh.lattice.cells_y + 1
+    let low = mesh.node_rest_y[0]
+    let high = low
+    for i in 0..n {
+        let index = mesh.node_grid_index[i].to_u64()
+        let x = index % sx
+        let y = (index / sx) % sy
+        let z = index / (sx * sy)
+        colors.push(((x & 1) | ((y & 1) << 1) | ((z & 1) << 2)).to_u32())
+        nodes.push(cell_stored_point(mesh, i))
+        if mesh.node_rest_y[i] < low { low = mesh.node_rest_y[i] }
+        if mesh.node_rest_y[i] > high { high = mesh.node_rest_y[i] }
+    }
+    let bond = Vec.filled<f64>(n, 0.0)
+    let k = grip * mu * mesh.lattice.cell_size_m
+    if !std.f32.is_finite(k.to_f32()) { fail .NonFinite { field: "press.grip" } }
+    for i in 0..n {
+        if mesh.node_rest_y[i] == low || mesh.node_rest_y[i] == high { bond[i] = k.to_f32().to_f64() }
+    }
+    let volume = 0.0
+    let tets = Vec.with_capacity<TetCell>(mesh.tets)
+    for i in 0..mesh.tets {
+        let c = mesh.tet_corners[4 * i..4 * i + 4]
+        let t = make_tet_cell(nodes.view_of(), c[0].to_u64(), c[1].to_u64(), c[2].to_u64(), c[3].to_u64(), mu, lambda)?
+        t.rest_volume = mesh.tet_rest_volume_m3[i].to_f64()
+        tet_gpu_element(t).validate()?
+        volume += t.rest_volume
+        tets.push(move t)
+    }
+    let edges = press_edges(tets.view_of(), n)
+    let plan = schwarz_partition(nodes.view_of(), edges.view_of(), SCHWARZ_MAX_PATCH_NODES)?
+    let system = press_stiffness(tets.view_of(), mass.view_of(), bond.view_of())?
+    let patches = SchwarzPreconditioner.build(move plan, system, nodes.view_of())?.pack_gpu()?
+    let domain = patches.to_bytes_le()?
+    PressSolid { nodes, mass, bond, tets, colors, surface: press_surface(mesh), domain, material, volume }
+}
