@@ -22,6 +22,10 @@ Set `capture_substeps` to retain converged positions and velocities in `history`
 
 The [C43 CPU fixture](../cli/torture_tear.blood) pulls a 20 by 28 sheet by 35 mm across a 19/28 m span. The nominal strain is 5.16%. With a warp stiffness of 64 N/m, the two half-cell triangles predict 1.65 N/m at uniform extension. The paired strengths are 0.8 and 3.6 N/m. To [calibrate the fixture](../cli/torture_tear_tests.blood), compare two substeps per tick with four near rupture. Check the 10% limit locally on both sides of the split. Nominal extension alone misses the transient peak. The [fracture checks](../cli/torture_tear_fracture.blood) verify connectivity and conservation, and [independent sweeps](../cli/torture_tear_sweeps.blood) check vertex-face and edge-edge motion.
 
+### Planar seam inputs
+
+[`planar_seam_upload`](ipc_kernels_upload.blood) accepts the initial C43 sheet at either strength. It validates the complete rest mesh, material, contact parameters, masses and zero velocities before indexing any faces. It rejects a previous solve, a folded sheet or a mixed-strength seam. The four little-endian arrays contain 2,400 substep jobs, 560 rest nodes, 1,026 faces and 560 incident-face lists. Both jobs for a tick carry the same absolute grip target. Pinning ends at tick 436. The [packing tests](ipc_kernels_upload_tests.blood) check every drive sample and all incidences.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
