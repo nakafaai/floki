@@ -64,4 +64,6 @@ The [motion tests](retarget_tests.blood), [contact tests](contacts_tests.blood) 
 - **1D and 2D blend spaces (`BlendSpace1D`, `BlendSpace2D`):** sorted 1D parameter interpolation and Bowyer-Watson Delaunay-triangulated 2D barycentric interpolation with convex-hull boundary edge projection and exact unit weight sums, blending bone transforms with `Quat.slerp` or `DualQuat.blend`.
 - **FABRIK multi-bone IK and foot locking (`solve_fabrik`, `FootLockState`):** iterative multi-bone inverse kinematics with pole-vector swivel, hinge plane and cone bend constraints, paired with terrain-aware hysteresis foot locking and smoothstep contact blending.
 
+Use unique joint IDs in a consistent order across all frames of a database or samples of a blend space. Collinear 2D points interpolate between adjacent samples along the line, retaining the original sample indices. A released foot finishes fading its previous anchor before a fresh contact can replant it.
+
 Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction, FABRIK convergence and zero-slide stance locking.
