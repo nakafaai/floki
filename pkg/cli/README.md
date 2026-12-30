@@ -278,6 +278,8 @@ The `finishes` section compares the mean linear response of dry enamel against c
 
 ## Reproduce a five-second film study
 
+The [camera](film_camera.blood) checks each readback against [the strip's total dispatch groups](../gpu/film.blood). Each tile rounds up separately, including when a strip has an odd width. The absolute pixel indices still cover the requested rows exactly once.
+
 A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
 
 Choose `spindrift`, `cinder` or `patina`. The [shot guide](../../docs/film-studies.md) covers the camera, finish catalog, recording manifests and event times. Run the plan first to list the expected inputs. Rendering requires an explicit DXR device. Planning and sound work offline.
