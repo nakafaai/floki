@@ -13,6 +13,60 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 - **Bonded stress-tensor fracture (`fracture.blood`):** pre-fractured bonded compounds connected by 6-DOF weld `FractureBond` links with material presets (`Concrete`, `Wood`, `Stone`, `Glass`), compressive/tensile/shear/torque yield criteria preserving structural equilibrium under gravity, momentum-conserving shard separation, and `FractureEvent` records.
 - **Persistent deterministic debris chips (`debris.blood`):** stateless Philox-4x32-10 counter-based RNG spawning persistent 64-bit debris chip IDs with contiguous lineage spans, `SolverBudget`-bounded spawning, ballistic bounce integration, and `std.i64.MAX` lifetime upon settling.
 
+## Guided pile dynamics
+
+`PileScene` models 0.25 m rigid cubes in frictionless guides at 240 Hz. The
+guides lock rotation and out-of-plane motion. Use `RigidWorld` for free
+six-degree-of-freedom bodies. Each step resolves unilateral face contacts
+from the bottom up and transfers impulses in reverse order. A block on two
+level faces splits its load between them. The solver retains both support
+IDs when one carries the rounding remainder.
+
+| Case | Fixture and measured response |
+| --- | --- |
+| R01 | A sliding foot leaves a 32-block tower unsupported. The upper course drops onto the floor. |
+| R02 | Withdrawing a plate drops the keystone of an eight-course pyramid. Adjacent blocks take the load. |
+| R03 | Sliding gates open under 256 vertical hopper channels of 16 bodies each. Stepped throats give different fall distances. |
+| R04 | Sixteen stacks repeat masses of 1, 2, 4 and 8 kg. The loose caps strike from 0.5 m above. |
+| R05 | A tilted rack accelerates in the ramp frame and reaches its stops at 0.4 m/s. |
+| R06 | Paired shutters withdraw under the 48 two-block sections of a bridge. The deck falls onto the catch bed. |
+| R07 | Four stone cantilevers span two piers. Each falling striker loads a tip weld. When the trial shear exceeds 800 N the tip separates, retaining the incoming momentum. |
+| R08 | A seeded fracture spray sets launch offsets for 128 guided impact shoes. Each hit wakes the contacted sleeping island. |
+
+`PileScene.batch` returns the initial upload. The immutable input starts
+with four little-endian words for case, bodies per guide group, body count
+and drive release tick. Each body contributes eight more for z, kg, two
+one-based support IDs local to the group, plate height, opening tick, shear
+limit in newtons and x stop. Zero denotes an absent support or stop.
+
+The resident state stores eight signed little-endian 32-bit words per body
+in the same order. They hold tick, x, y, x velocity, y velocity, normal
+impulse, flags and trial shear impulse. Divide positions by 23,040,000 for
+metres, velocities by 96,000 for m/s and impulses by 96,000 for N s. Divide
+the shear impulse by 400 for mean force in newtons over the tick. The flag
+bits from low to high denote floor, first and second supports, intact and
+broken links, sleeping, plate and end stop. Tick zero is the initial
+configuration. Tick `t` ends at `t / 240` seconds.
+
+### Resident pile dispatch
+
+`pile_source(false)` emits HLSL for `cs_6_0`. `pile_source(true)` emits Metal.
+Both use entry `floki_pile_step`. Call `scene.validate_batch(batch)` against
+the original scene before upload. Bind the input as a read-only array of
+32-bit words at `t0` or Metal buffer 3, and the state as a writable array
+at `u0` or Metal buffer 6. Dispatch `batch.groups` groups of 64 threads
+along x once per tick. Each lane owns its entire contact graph. Order
+writes before the snapshot copy and the next dispatch. Keep the state
+resident between steps. A missing lane leaves a stale clock.
+
+The CPU and both generated kernels integrate the drives, resolve face
+contacts, transmit the reactions, test shear and propagate wake along
+the contacted chain. They take no host-solved tick data. Check each
+snapshot with `scene.unpack` and compare against the approved CPU state
+and geometry checks. The largest snapshot occupies 131,072 bytes. Stream
+snapshots in tick order to bound host memory. Shader generation and
+offline compilation do not establish device parity.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
