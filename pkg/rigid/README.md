@@ -68,6 +68,40 @@ snapshots in tick order to bound host memory. The [resident plan](../gpu/solver_
 can retain all 1,200 snapshots with `solver_pile(target, move input, budget, true)`. The [device tests](../cli/torture_dynamics_device_tests.blood)
 compare each captured tower and lintel state with its independent reference.
 
+## Convex rigid contact
+
+[ContactScene](contact/scene.blood) packs oriented boxes in metres,
+kilograms and seconds at 240 Hz. Piece order defines stable IDs. A zero
+mass fixes a body. Positive [weld limits](contact/fracture.blood) join a
+piece to its successor. Separate chains can contain up to 32 pieces each.
+A missing link terminates a chain. A fixed piece cannot carry a link.
+
+The [device program](contact/program.blood) appends five entries to the
+shared Morton broadphase. It predicts swept bounds, intersects the time
+intervals on 15 box axes and uses [GJK and EPA](contact/convex.blood)
+for the support envelope. Angular speed times the corner radius bounds
+rotation within the tick. The envelope can produce early contacts. One
+point represents each touching pair. The [impulse solver](contact/constraints.blood)
+uses a normal accumulator and a Coulomb disk. One device lane assigns
+colors in sorted pair order. Contact impulses run in parallel within
+each color. A saturated color mask or unresolved simplex faults the run.
+
+For each cut, the solver sums the force and moment needed to bring the
+prefix to the whole chain's rigid velocity. The Euclidean norm of the
+tension, compression, shear and moment divided by their individual limits
+must exceed one to split. Forces are in N and moments in N m. All cuts use
+the same intact motion. Each surviving component then advances with its
+own linear and angular momentum. The first broken tick stays in the link
+record. A link load is a tick average, with no fractional audio onset.
+This path covers boxes and chain bonds. The guided piles above use their
+own contact law and program.
+
+The geometry follows [van den Bergen's treatment of convex support maps](https://graphics.stanford.edu/courses/cs468-01-fall/Papers/van-den-bergen.pdf).
+[Catto's sequential impulses](https://box2d.org/files/ErinCatto_SequentialImpulses_GDC2006.pdf)
+describe the accumulated impulse clamp. The weld criterion uses Floki's
+[combined stress law](fracture.blood), with independently computed cut
+loads in the [beam reference](reference/welds_tests.blood).
+
 ## Offline verification
 
 The [contact references](reference/impulses_tests.blood) exercise stack
