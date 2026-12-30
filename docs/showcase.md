@@ -22,7 +22,7 @@ At frame 270, the same recorded tick drives the hook, relay and mechanical accen
 | Time | Case | Picture and sound | First contact or change, local tick |
 | --- | --- | --- | ---: |
 | 0:00 | C43 | The weave pulls apart along its red seam. A short crack cuts through the wind. | 106 |
-| 0:04 | S01 | A press squeezes a rubber fender. Metal rings against the low motor as the rubber compresses and springs back. | 120 |
+| 0:04 | S01 | A press squeezes a clear amber rubber fender against a polished anvil. Metal rings against the low motor as the rubber compresses and springs back. | 120 |
 | 0:08 | O08 | A tilted bow enters the water. A surge passes under the hull. | 93 |
 | 0:12 | V02 | The brake engages. The wheel slows against the deck with a sharp scrape. | 29 |
 | 0:16 | R07 | A weight breaks the span between two supports. The sound of falling debris follows the first break. | 28 |
@@ -36,11 +36,11 @@ The [six simulations](../pkg/cli/showcase_contacts.blood) supply 960 consecutive
 
 | Time | Recording | Picture and sound |
 | --- | --- | --- |
-| 0:00 | [First-person horror](../pkg/cli/proof_harbor.blood) | A flashlight searches the flooded signal house. A latch clicks, the shutter rises and wind pours in. |
-| 0:05 | [Action RPG](../pkg/cli/proof_warden.blood) | The operator ducks the swinging weight and strikes the brake. A metal hit, a key and the sound of the winch mark the route across. |
+| 0:00 | [First-person horror](../pkg/cli/proof_harbor.blood) | A flashlight searches a flooded motel lobby. A latch clicks and the glazed door rises as the TV flickers. |
+| 0:05 | [Action RPG](../pkg/cli/proof_warden.blood) | The masked courier ducks the travelling weight and strikes the spring ferry’s brake. A metal hit, a key and the sound of the winch mark the route across. |
 | 0:10 | [Metroidvania](../pkg/cli/proof_aqueduct.blood) | A runner finds the boots, vaults a moving gate, lights the beacon and returns. Knocks mark the landings. |
 | 0:15 | [Strategy](../pkg/cli/proof_delta.blood) | A bridge closes. The workforce changes course and construction starts on the far side. A chain pulls against the wind. |
-| 0:20 | [Vehicles and flight](../pkg/cli/proof_convoy.blood) | The engine climbs as a trainer lifts off, banks over the water and meets its escort. |
+| 0:20 | [Vehicles and flight](../pkg/cli/proof_convoy.blood) | A trainer takes off and banks over a glacial reservoir to meet its escort. The propeller rises above the wind. |
 | 0:25 | [Co-op](../pkg/cli/proof_relay.blood) | Two operators hold separate controls. Two clicks engage the lock. The launch passes before the barrier closes. |
 | 0:30 | [Cinema](../pkg/cli/proof_beacon.blood) | The camera returns to the tow. The chain and latch meet the searchlight at 0:32.500. |
 
