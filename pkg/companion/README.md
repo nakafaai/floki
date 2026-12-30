@@ -10,7 +10,15 @@ The [control lease](control_lease.blood) admits a single controller per session 
 
 Poll deadlines even during silence. The ticket expires at the deadline, with a five-minute ceiling per grant. Stop on focus loss, hidden tab, lost pointer lock, reload, disconnect or revocation. Queue saturation, sequence gaps and rate refusal also force neutral input. Drain `take_reset` through the priority path, release all listed buttons and centre axes before acquiring another ticket. The local owner can take over immediately and must explicitly enable remote control again.
 
-Run `blood --frozen test pkg/companion/control_lease_tests.blood --engine native` to exercise simulated monotonic time and seeded input traces.
+### Access policy
+
+The [authorization ledger](access_policy.blood) checks role, verified grant, host, session and active lease on each operation. Only trusted local ingress can use agent and operator grants. A read-only host blocks stepping, input, pins and other mutations. Recheck a silent controller with `refresh_control` on heartbeats and policy changes. A revoked or expired controller loses held input.
+
+The trusted host supplies four independent random SipKeys for the bounded session, token, spent-exchange and revocation tables. Only tests use fixed keys. A verified exchange carries a short monotonic deadline of at most 15 minutes. Keep spent IDs and revocations until expiry. The ledger takes ownership of the supplied CSRF bytes, stores a digest and wipes the key. Pin the exact configured HTTPS authority. Mutations and upgrades require matching Origin and CSRF proof. A read without Origin needs an explicit same-origin Fetch Metadata signal.
+
+These are disconnected contracts. The current loopback routes below do not enforce this policy. C2 must supply verified claims and time from native Blood JWT, crypto and TLS, apply the policy to every route and bind action admission to the official rate limiter.
+
+Run `blood --frozen test pkg/companion/control_lease_tests.blood pkg/companion/access_policy_tests.blood --engine native` to exercise simulated monotonic time, seeded input traces and authorization.
 
 ## Loopback Server and Routes
 
@@ -27,7 +35,7 @@ Run `blood --frozen test pkg/companion/control_lease_tests.blood --engine native
 
 ### Upstream Blood 0.0.26 `pkg/http` Capability Note
 
-Official Blood `0.0.26` `pkg/http` (`anomalyco/blood@v0.0.26`) currently declares `.Process` in its package-level `caps` (referenced only by its internal `reactor_tests.blood`). Because Floki enforces a strict zero-`.Process` policy across all workspace packages via `floki check-dag`, `pkg/companion` serves its loopback HTTP/1.1 + SSE + JSON-RPC transport directly over Blood `std.sys.Net` without pulling `.Process` or unaudited TLS code into the workspace. Once upstream `pkg/http` narrows `.Process` to `test_caps`, `server.blood` can adopt it cleanly without relaxing Floki's capability ceiling.
+The [Blood 0.0.26 HTTP manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/package.blood) declares `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`. Both `server_tests.blood` and `reactor_tests.blood` reference Process. Floki currently permits only Fs, Stdio, Env and Net in this host. C2 requires a reviewed capability and lock change, including the HTTP TLS provider and watcher dependencies. Moving Process alone would still leave Clock, Random and Scheduler to handle. Upstream marks its TLS and cryptography pre-alpha and unaudited. Keep the product private and experimental.
 
 ## Live JSON-RPC 2.0 Methods
 

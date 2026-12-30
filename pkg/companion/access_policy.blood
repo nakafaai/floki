@@ -1,0 +1,261 @@
+namespace floki_companion
+
+@derive(Copy, Eq, std.Show)
+pub enum AccessRole { Viewer, Reviewer, Playtester, LocalAgent, LocalOperator }
+
+@derive(Copy, Eq, std.Show)
+pub enum AccessRight {
+    Pixels, Status, Inspect, Seek, Pin, RequestControl, Input, Step, Edit, Evidence,
+    Register, Revoke, ReserveDevice, Execute, Export, Publish,
+}
+
+pub fn AccessRole.allows(role: AccessRole, right: AccessRight) -> bool {
+    match right {
+        .Pixels | .Status => true,
+        .Inspect | .Seek | .Pin => role == .Reviewer || role == .LocalAgent,
+        .RequestControl | .Input => role == .Playtester,
+        .Step | .Edit | .Evidence => role == .LocalAgent,
+        .Register | .Revoke | .ReserveDevice => role == .LocalOperator,
+        .Execute | .Export | .Publish => false,
+    }
+}
+
+priv fn access_mutates(right: AccessRight) -> bool {
+    match right {
+        .Pixels | .Status | .Inspect | .Evidence => false,
+        .Seek | .Pin | .RequestControl | .Input | .Step | .Edit | .Register | .Revoke |
+        .ReserveDevice | .Execute | .Export | .Publish => true,
+    }
+}
+
+pub struct AccessPolicy {
+    pub rights: Vec<AccessRight>
+    pub read_only: bool = false
+}
+
+pub fn AccessPolicy.allows(policy: AccessPolicy, right: AccessRight) -> bool {
+    (!policy.read_only || !access_mutates(right)) && policy.rights.contains(right)
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum AccessError {
+    Origin, Host, Csrf, Scope, InvalidGrant, Limit, AlreadyUsed, Expired, Revoked,
+    ClockRegression, WrongChannel, Forbidden, Lease,
+}
+
+/// Trusted operator configuration. The exact serialized HTTPS origin is the
+/// only source of the expected authority. Ignore all forwarded identity.
+pub struct BrowserOrigin {
+    priv origin: str
+    priv host: str
+}
+
+pub fn BrowserOrigin.new(origin: str) -> BrowserOrigin fails { AccessError } {
+    if origin.len() > 320 || !origin.starts_with("https://") { fail .Origin }
+    let url = std.url.parse(origin) catch { _ => fail .Origin }
+    if url.origin() != origin || url.host.is_empty() || url.host.contains("*") ||
+        url.host.ends_with(".") || url.port == .Some(0) { fail .Origin }
+    BrowserOrigin { origin: origin.clone(), host: origin[8..origin.len()].clone() }
+}
+
+/// Preserve individual field occurrences at the HTTP edge. Never join
+/// duplicates or derive the expected origin from an incoming Host field.
+pub struct BrowserProof {
+    pub hosts: Vec<str>
+    pub origins: Vec<str>
+    pub csrf: Vec<std.Redacted<str>>
+    pub upgrade: bool = false
+    pub same_origin_fetch: bool = false
+}
+
+priv fn browser_check(origin: BrowserOrigin, proof: BrowserProof, right: AccessRight,
+    expected: std.Redacted<[u8; 32]>) fails { AccessError } {
+    if proof.hosts.len() != 1 || proof.hosts[0] != origin.host { fail .Host }
+    let protected = access_mutates(right) || proof.upgrade
+    // Same-origin subresource GETs can lack Origin. Only admit that case
+    // with an explicit same-origin Fetch Metadata signal on a read.
+    if proof.origins.is_empty() {
+        if protected || !proof.same_origin_fetch { fail .Origin }
+    } else if proof.origins.len() != 1 || proof.origins[0] != origin.origin {
+        fail .Origin
+    }
+    if !protected && proof.csrf.is_empty() { return }
+    if proof.csrf.len() != 1 { fail .Csrf }
+    let value: view str = proof.csrf[0].expose()
+    if value.len() != 64 { fail .Csrf }
+    let raw: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut raw)
+    let size = std.enc.hex_decode(value, mut raw) catch { _ => fail .Csrf }
+    if size != 32 || !expected.eq_bytes(std.crypto.sha256(raw)) { fail .Csrf }
+}
+
+/// Only the trusted verifier constructs claims after signature, issuer,
+/// audience, channel and calendar checks. expires_ns is the locally clamped
+/// monotonic deadline. These types deliberately have no JSON decoder.
+pub struct VerifiedClaims {
+    pub scope: CompanionScope
+    pub grant_id: str
+    pub subject: str
+    pub role: AccessRole
+    pub rights: Vec<AccessRight>
+    pub expires_ns: u64
+}
+
+pub struct AccessRequest {
+    pub scope: CompanionScope
+    pub grant_id: str
+    pub right: AccessRight
+    pub lease_epoch: Option<u64> = .None
+}
+
+priv struct AccessSession {
+    priv scope: CompanionScope
+    priv policy: AccessPolicy
+}
+
+priv struct AccessToken {
+    priv claims: VerifiedClaims
+    priv csrf_digest: std.Redacted<[u8; 32]>
+}
+
+/// One bounded ledger per hub. Each incarnation has its own policy even
+/// when two projects have the same human-facing session name.
+pub struct AccessLedger {
+    priv origin: BrowserOrigin
+    priv sessions: std.SecureMap<str, AccessSession>
+    priv tokens: std.SecureMap<str, AccessToken>
+    priv exchanges: std.SecureMap<str, u64>
+    priv revoked: std.SecureMap<str, u64>
+    priv last_ns: u64 = 0
+}
+
+pub const MAX_ACCESS_SESSIONS: u64 = 256
+pub const MAX_ACCESS_GRANTS: u64 = 4096
+pub const MAX_ACCESS_NS: u64 = 900_000_000_000
+
+/// Supply four independent, unpredictable SipKeys from the trusted host.
+/// The deterministic constructor permits tests without a Random grant.
+pub fn AccessLedger.with_keys(move origin: BrowserOrigin, keys: [std.crypto.SipKey; 4]) -> AccessLedger {
+    AccessLedger {
+        origin: move origin,
+        sessions: std.SecureMap.with_key(keys[0]), tokens: std.SecureMap.with_key(keys[1]),
+        exchanges: std.SecureMap.with_key(keys[2]), revoked: std.SecureMap.with_key(keys[3]),
+    }
+}
+
+pub fn AccessLedger.set_session(mut ledger: AccessLedger, scope: CompanionScope, move policy: AccessPolicy)
+    fails { AccessError } {
+    if !scope.valid() { fail .Scope }
+    if ledger.sessions.get_view(scope.incarnation) is .Some(existing) {
+        if existing.scope != scope { fail .Scope }
+    } else if ledger.sessions.len() >= MAX_ACCESS_SESSIONS {
+        fail .Limit
+    }
+    ledger.sessions.insert(scope.incarnation.clone(), AccessSession { scope: scope.clone(), policy: move policy })
+}
+
+priv fn access_now(mut ledger: AccessLedger) -> u64 needs { CompanionClock } fails { AccessError } {
+    let now = CompanionClock.now_ns()
+    if now < ledger.last_ns { fail .ClockRegression }
+    ledger.last_ns = now
+    now
+}
+
+/// Retain tombstones for the whole signed lifetime. When full, refuse new
+/// exchanges instead of evicting any unexpired revocation or spent ID.
+pub fn AccessLedger.prune(mut ledger: AccessLedger) needs { CompanionClock } fails { AccessError } {
+    let now = access_now(mut ledger)?
+    ledger.tokens.retain { _, token => now < token.claims.expires_ns }
+    ledger.exchanges.retain { _, expires => now < expires }
+    ledger.revoked.retain { _, expires => now < expires }
+}
+
+/// Exchange a previously verified one-use ID under the single writer.
+/// Caller supplies freshly generated CSRF key bytes. Secret.from_mut wipes
+/// the caller's storage, and the linear heap slot is wiped on every exit.
+pub fn AccessLedger.exchange(mut ledger: AccessLedger, move claims: VerifiedClaims,
+    exchange_id: std.Redacted<str>, mut csrf: [u8; 32]) needs { CompanionClock } fails { AccessError } {
+    let secret = std.crypto.Secret.from_mut(mut csrf)
+    defer std.crypto.Secret.wipe(move secret)
+    let now = access_now(mut ledger)?
+    if now >= claims.expires_ns { fail .Expired }
+    if claims.expires_ns - now > MAX_ACCESS_NS ||
+        !companion_identifier(claims.grant_id) || !companion_identifier(claims.subject) ||
+        !floki_verify.valid_reference(exchange_id.expose(), 64) || claims.rights.is_empty() ||
+        claims.rights.len() > 32 || std.crypto.ct_eq(secret.expose_bytes(), [0; 32]) { fail .InvalidGrant }
+    let .Some(session) = ledger.sessions.get_view(claims.scope.incarnation) else { fail .Scope }
+    if session.scope != claims.scope { fail .Scope }
+    if ledger.revoked.contains(claims.grant_id) { fail .Revoked }
+    let raw: view str = exchange_id.expose()
+    let id = floki_verify.origin_digest(raw)
+    if ledger.exchanges.contains(id) || ledger.tokens.contains(claims.grant_id) { fail .AlreadyUsed }
+    if ledger.exchanges.len() >= MAX_ACCESS_GRANTS ||
+        ledger.tokens.len() + ledger.revoked.len() >= MAX_ACCESS_GRANTS { fail .Limit }
+    let digest = std.Redacted.new(std.crypto.sha256(secret.expose_bytes()))
+    ledger.exchanges.insert(move id, claims.expires_ns)
+    let grant = claims.grant_id.clone()
+    ledger.tokens.insert(move grant, AccessToken { claims: move claims, csrf_digest: move digest })
+}
+
+pub fn AccessLedger.revoke<K>(mut ledger: AccessLedger, grant_id: str, mut lease: ControlLease<K>)
+    fails { AccessError } {
+    if ledger.revoked.contains(grant_id) { return }
+    let .Some(token) = ledger.tokens.remove(grant_id) else { fail .InvalidGrant }
+    ledger.revoked.insert(grant_id.clone(), token.claims.expires_ns)
+    lease.revoke(token.claims.scope, grant_id)
+}
+
+priv fn access_token(ledger: AccessLedger, now: u64, host: AccessPolicy, scope: CompanionScope,
+    grant_id: str, right: AccessRight) -> view AccessToken from { ledger } fails { AccessError } {
+    if !companion_identifier(grant_id) || !scope.valid() { fail .InvalidGrant }
+    if ledger.revoked.contains(grant_id) { fail .Revoked }
+    let .Some(token) = ledger.tokens.get_view(grant_id) else { fail .InvalidGrant }
+    let claims: view VerifiedClaims = token.claims
+    if now >= claims.expires_ns { fail .Expired }
+    if claims.scope != scope { fail .Scope }
+    let .Some(session) = ledger.sessions.get_view(scope.incarnation) else { fail .Scope }
+    if session.scope != scope { fail .Scope }
+    if !claims.role.allows(right) || !claims.rights.contains(right) ||
+        !host.allows(right) || !session.policy.allows(right) { fail .Forbidden }
+    token
+}
+
+priv fn access_local(role: AccessRole) -> bool {
+    role == .LocalAgent || role == .LocalOperator
+}
+
+/// Recheck on policy changes and every host heartbeat, even if a controller
+/// is silent. The trusted lease determines which grant can lose control.
+pub fn AccessLedger.refresh_control<K>(mut ledger: AccessLedger, host: AccessPolicy, mut lease: ControlLease<K>)
+    needs { CompanionClock } fails { AccessError } {
+    if lease.ticket.is_none() { return }
+    let _ = lease.poll() catch { _ => fail .Lease }
+    errdefer { lease.stop(.Revoked) }
+    let .Some(ticket) = lease.ticket else { fail .Lease }
+    let now = access_now(mut ledger)?
+    let _ = access_token(ledger, now, host, ticket.scope, ticket.grant_id, .Input)?
+}
+
+/// Call on every browser action and subscription renewal. Authorization
+/// inputs come from the verified connection, never a request-body identity.
+pub fn AccessLedger.authorize_browser<K>(mut ledger: AccessLedger, host: AccessPolicy, request: AccessRequest,
+    proof: BrowserProof, mut lease: ControlLease<K>) needs { CompanionClock } fails { AccessError } {
+    let now = access_now(mut ledger)?
+    let token: view AccessToken = access_token(ledger, now, host, request.scope, request.grant_id, request.right)?
+    if access_local(token.claims.role) { fail .WrongChannel }
+    browser_check(ledger.origin, proof, request.right, token.csrf_digest)?
+    if request.right == .Input {
+        let .Some(epoch) = request.lease_epoch else { fail .Lease }
+        let ticket = ControlTicket { scope: request.scope.clone(), grant_id: request.grant_id.clone(), epoch }
+        let _ = lease.check(ticket) catch { _ => fail .Lease }
+    }
+}
+
+/// Separate trusted local ingress. No browser role or play lease is valid
+/// on the agent/operator channel.
+pub fn AccessLedger.authorize_local(mut ledger: AccessLedger, host: AccessPolicy, request: AccessRequest)
+    needs { CompanionClock } fails { AccessError } {
+    let now = access_now(mut ledger)?
+    let token: view AccessToken = access_token(ledger, now, host, request.scope, request.grant_id, request.right)?
+    if !access_local(token.claims.role) { fail .WrongChannel }
+}
