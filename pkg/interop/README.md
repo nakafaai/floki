@@ -10,6 +10,14 @@ Freeze the [frame key and receipt](viewport.blood) at presentation. Its project,
 
 Use `FrameReceiptRef.partition()` for the half-open 240 Hz tick and 48 kHz sample intervals of an absolute exposure. For a pick, supply the matching full source extent, crop, rotation and painted rectangle in backing pixels. `pick` rejects bars, samples the centre and retains the outward-rounded source footprint. Resolve only against evidence for the frozen request. Refine a scaled or ambiguous pick on the original lossless layer at 1:1. A miss remains a miss.
 
+### Media records v1
+
+The [binary codec](viewport_wire.blood) writes `FLVP`, version 1 (u8), kind (u8), flags (u16), JSON byte count (u32), then payload byte count (u32). Integers are big endian. Follow those 16 bytes with UTF-8 metadata and the exact binary payload. Flag 1 is an IDR on a motion frame. Reject all other flag bits. Kinds 1 through 6 are Config, Frame, Still, Audio, Discontinuity and End.
+
+Start with Config. Start motion with an IDR. Use independent increasing sequences for motion, stills and audio. After Discontinuity require a new Config with a higher epoch before any further data. End closes the stream. `ViewportDecoder.read` advances the offset by reference and returns at most one owned record. Drain coalesced bytes before passing the next chunk at offset zero. Discard a failed decoder. Call `finish` at EOF.
+
+The limits are 4 KiB of JSON, 4 MiB per H.264 access unit, 64 MiB per PNG, 256 KiB of stereo PCM and 16,777,216 decoded pixels. C2 must also check codec dimensions and the actual IDR against producer evidence before decoding. The framing tests use synthetic bytes.
+
 Run `blood --frozen test pkg/interop/viewport_tests.blood pkg/interop/viewport_wire_tests.blood` for CPU-only identity, projection, clock and serialization checks.
 
 ## Rotations

@@ -35,3 +35,286 @@ impl std.Json for ViewportCounter {
         fail std.json.Bad { at: 0, field: .None, expected: "decimal u64", found: .Missing }
     }
 }
+
+pub const MAX_VIEWPORT_METADATA: u32 = 4096
+pub const MAX_VIEWPORT_MOTION: u32 = 4 * 1024 * 1024
+pub const MAX_VIEWPORT_STILL: u32 = 64 * 1024 * 1024
+pub const MAX_VIEWPORT_AUDIO: u32 = 256 * 1024
+pub const MAX_VIEWPORT_PIXELS: u64 = 4096 * 4096
+priv const VIEWPORT_PREFIX: u64 = 16
+priv const VIEWPORT_IDR: u16 = 1
+
+@derive(Copy, Eq, std.Show)
+pub enum ViewportWireError {
+    Magic, Version, Kind, Flags, MetadataLimit, PayloadLimit, Metadata, Extent,
+    ConfigRequired, ConfigMismatch, DiscontinuityRequired, StaleEpoch, StaleSequence,
+    KeyframeRequired, Partial, Ended, Failed, Offset,
+}
+
+@derive(Copy, Eq)
+pub enum ViewportKind { Config, Frame, Still, Audio, Discontinuity, End }
+
+priv fn viewport_kind_tag(kind: ViewportKind) -> u8 {
+    match kind { .Config => 1, .Frame => 2, .Still => 3, .Audio => 4, .Discontinuity => 5, .End => 6 }
+}
+
+priv fn viewport_payload_limit(kind: ViewportKind) -> u32 {
+    match kind {
+        .Config | .Discontinuity | .End => 0,
+        .Frame => MAX_VIEWPORT_MOTION,
+        .Still => MAX_VIEWPORT_STILL,
+        .Audio => MAX_VIEWPORT_AUDIO,
+    }
+}
+
+/// The prefix is always 16 bytes. header_bytes counts only the following
+/// metadata. In v1 all unassigned flag bits are mandatory to understand.
+@derive(Copy, Eq)
+pub struct ViewportHeader {
+    pub kind: ViewportKind
+    pub flags: u16
+    pub header_bytes: u32
+    pub payload_bytes: u32
+}
+
+pub fn ViewportHeader.check(h: ViewportHeader) fails { ViewportWireError } {
+    if h.flags != 0 && (h.kind != .Frame || h.flags != VIEWPORT_IDR) { fail .Flags }
+    if h.header_bytes == 0 || h.header_bytes > MAX_VIEWPORT_METADATA { fail .MetadataLimit }
+    let limit = viewport_payload_limit(h.kind)
+    if h.payload_bytes > limit || (limit != 0 && h.payload_bytes == 0) { fail .PayloadLimit }
+}
+
+pub fn ViewportHeader.parse(bytes: [u8]) -> ViewportHeader fails { ViewportWireError } {
+    if bytes.len < VIEWPORT_PREFIX { fail .Partial }
+    let r = std.bytes.Reader.new(bytes[0..VIEWPORT_PREFIX])
+    let .Some(magic) = r.take(4) else { fail .Partial }
+    if !std.bytes.eq(magic, b"FLVP") { fail .Magic }
+    if r.u8() != .Some(1) { fail .Version }
+    let kind: ViewportKind = match r.u8() ?? 0 {
+        1 => .Config, 2 => .Frame, 3 => .Still, 4 => .Audio, 5 => .Discontinuity, 6 => .End,
+        _ => fail .Kind,
+    }
+    let .Some(flags) = r.u16_be() else { fail .Partial }
+    let .Some(header_bytes) = r.u32_be() else { fail .Partial }
+    let .Some(payload_bytes) = r.u32_be() else { fail .Partial }
+    let h = ViewportHeader { kind, flags, header_bytes, payload_bytes }
+    h.check()?
+    h
+}
+
+pub fn ViewportHeader.encode_into(h: ViewportHeader, mut out: std.bytes.Bytes) fails { ViewportWireError } {
+    h.check()?
+    out.push_bytes(b"FLVP")
+    out.push_byte(1)
+    out.push_byte(viewport_kind_tag(h.kind))
+    out.push_u16_be(h.flags)
+    out.push_u32_be(h.header_bytes)
+    out.push_u32_be(h.payload_bytes)
+}
+
+/// The video profile is fixed for an epoch. Stills are always lossless PNG.
+/// Audio is interleaved stereo signed 16-bit little-endian PCM at 48 kHz.
+@derive(Copy, Eq, std.Json)
+pub enum ViewportCodec { H264AnnexB, Png }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct ViewportMetadata {
+    pub key: FrameKey
+    pub config_id: str
+    pub codec: ViewportCodec
+    pub color: str
+    pub width: u32
+    pub height: u32
+    pub pts: ViewportCounter
+    pub dts: ViewportCounter
+    pub duration: ViewportCounter
+    pub timescale: u32
+}
+
+priv fn viewport_metadata(h: ViewportHeader, m: ViewportMetadata) fails { ViewportWireError } {
+    m.key.check() catch { _ => fail .Metadata }
+    if !viewport_id(m.config_id) || !viewport_id(m.color) || m.timescale == 0 { fail .Metadata }
+    if m.width == 0 || m.height == 0 || m.width > 16384 || m.height > 16384 ||
+        m.width.to_u64() * m.height.to_u64() > MAX_VIEWPORT_PIXELS { fail .Extent }
+    if m.pts.value > std.u64.MAX - m.duration.value || m.dts.value > std.u64.MAX - m.duration.value {
+        fail .Metadata
+    }
+    match h.kind {
+        .Config | .Discontinuity | .End => {
+            if m.duration.value != 0 { fail .Metadata }
+        },
+        .Audio => {
+            if m.timescale != 48000 || h.payload_bytes % 4 != 0 ||
+                m.duration.value != (h.payload_bytes / 4).to_u64() { fail .Metadata }
+        },
+        .Frame => {
+            if m.codec != .H264AnnexB || m.duration.value == 0 { fail .Metadata }
+        },
+        .Still => {
+            if m.codec != .Png { fail .Metadata }
+        },
+    }
+}
+
+// One shared ordering contract for both directions. An old configuration
+// remains as an epoch high-water mark across a discontinuity.
+priv struct ViewportOrder {
+    priv config: Option<ViewportMetadata> = .None
+    priv active: bool = false
+    priv ended: bool = false
+    priv last_frame: Option<u64> = .None
+    priv last_still: Option<u64> = .None
+    priv last_audio: Option<u64> = .None
+}
+
+priv fn viewport_before_body(order: ViewportOrder, kind: ViewportKind) fails { ViewportWireError } {
+    if order.ended { fail .Ended }
+    if !order.active && kind != .Config { fail .ConfigRequired }
+    if order.active && kind == .Config { fail .DiscontinuityRequired }
+}
+
+priv fn viewport_next_sequence(mut last: Option<u64>, next: u64) fails { ViewportWireError } {
+    if last is .Some(previous) {
+        if next <= previous { fail .StaleSequence }
+    }
+    last = .Some(next)
+}
+
+priv fn viewport_same_stream(a: FrameKey, b: FrameKey) -> bool {
+    a.project == b.project && a.session == b.session && a.incarnation == b.incarnation &&
+        a.view_id == b.view_id
+}
+
+priv fn viewport_match_config(config: ViewportMetadata, h: ViewportHeader, m: ViewportMetadata)
+    fails { ViewportWireError } {
+    if !viewport_same_stream(config.key, m.key) { fail .ConfigMismatch }
+    if h.kind == .Config {
+        if m.key.epoch <= config.key.epoch { fail .StaleEpoch }
+        return
+    }
+    if m.key.epoch != config.key.epoch || m.key.build != config.key.build ||
+        m.key.request != config.key.request || m.key.applied_rev != config.key.applied_rev ||
+        m.config_id != config.config_id || m.color != config.color { fail .ConfigMismatch }
+    if h.kind != .Still && (m.width != config.width || m.height != config.height || m.codec != config.codec) {
+        fail .ConfigMismatch
+    }
+    if h.kind == .Frame && m.timescale != config.timescale { fail .ConfigMismatch }
+}
+
+priv fn viewport_admit(mut order: ViewportOrder, h: ViewportHeader, m: ViewportMetadata)
+    fails { ViewportWireError } {
+    viewport_before_body(order, h.kind)?
+    viewport_metadata(h, m)?
+    if order.config is .Some(config) { viewport_match_config(config, h, m)? }
+    match h.kind {
+        .Config => {
+            order.config = .Some(m.clone())
+            order.active = true
+            order.last_frame = .None
+            order.last_still = .None
+            order.last_audio = .None
+        },
+        .Frame => {
+            if order.last_frame.is_none() && h.flags != VIEWPORT_IDR { fail .KeyframeRequired }
+            viewport_next_sequence(mut order.last_frame, m.key.sequence.value)?
+        },
+        .Still => viewport_next_sequence(mut order.last_still, m.key.sequence.value)?,
+        .Audio => viewport_next_sequence(mut order.last_audio, m.key.sequence.value)?,
+        .Discontinuity => { order.active = false },
+        .End => { order.ended = true },
+    }
+}
+
+pub struct ViewportEncoder {
+    priv order: ViewportOrder
+}
+
+pub fn ViewportEncoder.new() -> ViewportEncoder { ViewportEncoder { order: .{} } }
+
+/// Append one complete record. The bounded scratch buffer dies before
+/// returning. Only grow the output once all length and order checks pass.
+pub fn ViewportEncoder.write(mut encoder: ViewportEncoder, kind: ViewportKind, flags: u16,
+    metadata: ViewportMetadata, payload: [u8], mut out: std.bytes.Bytes) fails { ViewportWireError } {
+    if payload.len > viewport_payload_limit(kind).to_u64() { fail .PayloadLimit }
+    provide { std.mem.Arena } {
+        let scratch = std.slice.new<u8>(MAX_VIEWPORT_METADATA.to_u64(), 0)
+        let at: u64 = 0
+        std.Json.to_json(metadata, mut scratch, mut at)
+        if at > MAX_VIEWPORT_METADATA.to_u64() { fail .MetadataLimit }
+        let h = ViewportHeader { kind, flags, header_bytes: at.to_u32(), payload_bytes: payload.len.to_u32() }
+        h.check()?
+        viewport_admit(mut encoder.order, h, metadata)?
+        h.encode_into(mut out)?
+        out.push_bytes(scratch[0..at])
+    }
+    out.push_bytes(payload)
+}
+
+pub struct ViewportRecord {
+    pub header: ViewportHeader
+    pub metadata: ViewportMetadata
+    pub payload: std.bytes.Bytes
+}
+
+/// At most one incomplete record. Read the fixed prefix, then bounded JSON,
+/// then collect the payload only after checking dimensions and stream order.
+pub struct ViewportDecoder {
+    priv order: ViewportOrder
+    priv pending: std.bytes.Bytes
+    priv header: Option<ViewportHeader>
+    priv metadata: Option<ViewportMetadata>
+    priv failed: bool
+}
+
+pub fn ViewportDecoder.new() -> ViewportDecoder {
+    ViewportDecoder {
+        order: .{}, pending: std.bytes.Bytes.with_capacity(VIEWPORT_PREFIX),
+        header: .None, metadata: .None, failed: false,
+    }
+}
+
+priv fn viewport_collect(mut pending: std.bytes.Bytes, bytes: [u8], mut offset: u64, need: u64) -> bool {
+    let count = std.num.min(need - pending.len(), bytes.len - offset)
+    pending.push_bytes(bytes[offset..offset + count])
+    offset += count
+    pending.len() == need
+}
+
+/// Return at most one owned record per call, leaving any coalesced suffix at
+/// offset. A malformed record poisons the stream. Never scan forward for magic.
+pub fn ViewportDecoder.read(mut d: ViewportDecoder, bytes: [u8], mut offset: u64)
+    -> Option<ViewportRecord> fails { ViewportWireError } {
+    if d.failed { fail .Failed }
+    if offset > bytes.len { fail .Offset }
+    if offset == bytes.len { return .None }
+    errdefer { d.failed = true }
+    if d.order.ended { fail .Ended }
+    if d.header.is_none() {
+        if !viewport_collect(mut d.pending, bytes, mut offset, VIEWPORT_PREFIX) { return .None }
+        let h = ViewportHeader.parse(d.pending.view_of())?
+        viewport_before_body(d.order, h.kind)?
+        d.header = .Some(h)
+        d.pending.clear()
+    }
+    let .Some(h) = d.header else { fail .Failed }
+    if d.metadata.is_none() {
+        if !viewport_collect(mut d.pending, bytes, mut offset, h.header_bytes.to_u64()) { return .None }
+        let m = std.json.decode_bytes<ViewportMetadata>(d.pending.view_of()) catch { _ => fail .Metadata }
+        viewport_admit(mut d.order, h, m)?
+        d.metadata = .Some(move m)
+        d.pending.clear()
+    }
+    if !viewport_collect(mut d.pending, bytes, mut offset, h.payload_bytes.to_u64()) { return .None }
+    let .Some(metadata) = std.mem.replace(mut d.metadata, .None) else { fail .Failed }
+    d.header = .None
+    let payload = if h.payload_bytes == 0 { std.bytes.Bytes.new() } else { std.mem.take(mut d.pending) }
+    .Some(ViewportRecord { header: h, metadata: move metadata, payload: move payload })
+}
+
+/// A clean stream ends explicitly. A cut at a record boundary can otherwise
+/// make a lost final frame indistinguishable from normal completion.
+pub fn ViewportDecoder.finish(d: ViewportDecoder) fails { ViewportWireError } {
+    if d.failed { fail .Failed }
+    if !d.order.ended || d.header.is_some() || !d.pending.is_empty() { fail .Partial }
+}
