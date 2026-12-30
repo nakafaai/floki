@@ -4,6 +4,41 @@ The rig builds body geometry, expression controls and speech poses for the rende
 
 The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and cosine values in double precision. Rotations compose with the [Hamilton product](../math/README.md). A rotation about one axis stores the sine of the half angle in that component and the cosine in the scalar component.
 
+## Keep a wrist planted through a turn
+
+Pass an [ElbowArc](elbow.blood) to `solve_elbow_arc` with the union of
+admissible swivel intervals and a callback returning the smallest signed
+gap among all forbidden pairs. Use metres and radians. The previous limb
+transports the pole. With no history, the requested pole defines zero.
+An interval crossing the seam starts above its end. Equal bounds lock
+the elbow. The wrist stays fixed even below world zero.
+
+The callback must bound gap changes by elbow displacement plus
+`deformation` times angular travel. Include garment ease in the gap.
+For successive samples, pass the bound on relative travel per normalized
+tick to `sweep_clearance`. Treat a blocked or unresolved result as a
+failed solve. Use the [GPU sweep](rig_clearance.blood) for device
+batches. Run `blood --frozen test pkg/rig -k elbow` for the
+[scalar fixtures](elbow_tests.blood).
+
+## Sweep fitted limbs against moving solids
+
+Dispatch [rig_clearance](rig_clearance.blood) in groups of 64. Use one
+`RigSweep` per forbidden pair, in metres relative to the obstacle. Each
+endpoint stores xyz and radius. Each box stores its half extents and an
+upper bound on nonlinear displacement during the tick. Supply the job
+count in b0, jobs in t0 and results in u0. Metal uses buffers 2, 0 and 1
+respectively. The two backends share one kernel.
+
+Accept only `RigSweepResult.clear()`. Status 1 reports a penetrating time
+and bone station, 2 an unresolved interval and 3 invalid input. For a
+unit box and radius 0.1, a stationary vertical segment at x=1.2 clears.
+Moving that segment to x=-1.2 in one tick crosses the box at t=0.5.
+At x=1.1 the numerical guard requires refinement. A negative radius is
+invalid. Check the [host layout](rig_clearance_tests.blood) with
+`blood --frozen test pkg/rig -k "rig clearance"` and compare those four
+cases on the target device before accepting dispatch evidence.
+
 ## Material calibration
 
 Garments, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood). The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast. Explicit fabric and accessory colors select named chromatic controls.

@@ -23,7 +23,7 @@
 
 Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
-Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 35 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
+Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 36 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
 When importing [the graph package](pkg/graph/README.md#build-a-room), use `floki_graph.world.build_room` and `floki_graph.world.audit` for room geometry. Both are part of `floki_graph`, including when another package brings it in through a Git dependency.
 
@@ -191,7 +191,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 35 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web`, `xr` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace; all 29 library packages have zero host caps.
+The [workspace](workspace.blood) orders 36 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web`, `xr` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace. All 30 library packages have zero host caps.
 
 ```mermaid
 flowchart TD
@@ -199,6 +199,7 @@ flowchart TD
     pkg_core["core: seeds, rational clocks, FFI"]
     pkg_math["math: f64 cameras and transforms"]
     pkg_visibility["visibility: 3D visibility ABI and GPU shaders"]
+    pkg_ink["ink: scoped paths and surface bindings"]
     pkg_cloth_xpbd["cloth_xpbd: 0-ULP graph-colored GPU cloth XPBD"]
     pkg_sim_core["sim_core: 240 Hz coupled multi-physics bus and IPC barrier"]
     pkg_cache["cache: .ftake simulation and .fpak streaming asset containers"]
@@ -239,6 +240,8 @@ flowchart TD
   pkg_core --> pkg_math
   pkg_core --> pkg_gpu
   pkg_visibility --> pkg_gpu
+  pkg_visibility --> pkg_ink
+  pkg_core --> pkg_ink
   pkg_math --> pkg_sim_core
   pkg_sim_core --> pkg_cache
   pkg_cache --> pkg_assets
@@ -284,7 +287,7 @@ flowchart TD
   pkg_mobile_web --> pkg_cli
 ```
 
-Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [assets](pkg/assets/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [game](pkg/game/README.md), [narrative](pkg/narrative/README.md), [hud](pkg/hud/README.md), [engine2d](pkg/engine2d/README.md), [ai_nav](pkg/ai_nav/README.md), [terrain](pkg/terrain/README.md), [vehicle](pkg/vehicle/README.md), [vfx](pkg/vfx/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [verify](pkg/verify/README.md), [desktop](pkg/desktop/README.md), [companion](pkg/companion/README.md), [steam](pkg/steam/README.md), [mobile_web](pkg/mobile_web/README.md), [xr](pkg/xr/README.md), and [cli](pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
+Package guides: [core](pkg/core/README.md), [math](pkg/math/README.md), [visibility](pkg/visibility/README.md), [ink](pkg/ink/README.md), [cloth_xpbd](pkg/cloth_xpbd/README.md), [sim_core](pkg/sim_core/README.md), [cache](pkg/cache/README.md), [assets](pkg/assets/README.md), [deformable](pkg/deformable/README.md), [rigid](pkg/rigid/README.md), [continuum](pkg/continuum/README.md), [graph](pkg/graph/README.md), [physics](pkg/physics/README.md) ([fluid](docs/fluid.md), [volumes](docs/volumes.md)), [rig](pkg/rig/README.md), [cinema](pkg/cinema/README.md) ([compositing](docs/compositing.md)), [audio](pkg/audio/README.md), [gpu](pkg/gpu/README.md), [render](pkg/render/README.md) ([indirect light](docs/indirect.md)), [interop](pkg/interop/README.md) ([profiles](docs/interop.md)), [game](pkg/game/README.md), [narrative](pkg/narrative/README.md), [hud](pkg/hud/README.md), [engine2d](pkg/engine2d/README.md), [ai_nav](pkg/ai_nav/README.md), [terrain](pkg/terrain/README.md), [vehicle](pkg/vehicle/README.md), [vfx](pkg/vfx/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [verify](pkg/verify/README.md), [desktop](pkg/desktop/README.md), [companion](pkg/companion/README.md), [steam](pkg/steam/README.md), [mobile_web](pkg/mobile_web/README.md), [xr](pkg/xr/README.md), and [cli](pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002 (Unified Game, Cinema, and Live Companion Architecture)](docs/adr/0002-unified-game-cinema-companion.md), [measured benchmarks](docs/benchmarks.md), and [current limits](docs/limits.md).
 

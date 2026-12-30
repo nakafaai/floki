@@ -1,0 +1,771 @@
+namespace floki_ink
+
+/// Vector raster ABI, paint evaluation, winding, clips and premultiplied resolve.
+priv const HLSL_RASTER: str = r#"
+struct VecSegment {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    uint path_idx;
+};
+
+struct VecRichPath {
+    float4 local_x;
+    float4 local_y;
+    float4 tint;
+    float4 ends;
+    uint radius_bits;
+    uint paint_mode;
+    uint spread;
+    uint dither;
+    uint tile_x0;
+    uint tile_y0;
+    uint tile_x1;
+    uint tile_y1;
+    uint even_odd;
+    uint tex_base;
+    uint tex_pitch;
+    uint tex_w;
+    uint tex_h;
+    uint seg_start;
+    uint seg_count;
+    uint flags;
+    float4 depth_plane;
+    uint thing_id;
+    uint depth_mode;
+    uint vis_binding;
+    uint vis_coverage;
+};
+
+cbuffer KernelParams : register(b0) {
+    uint p0; uint p1; uint p2; uint p3;
+    uint p4; uint p5; uint p6; uint p7;
+    float f0; float f1; float f2; float f3;
+    float f4; float f5; float f6; float f7;
+    float f8; float f9; float f10; float f11;
+    uint bin_base; uint path_base;
+};
+
+StructuredBuffer<uint> v_ink : register(t5);
+RWStructuredBuffer<uint> v_evidence : register(u5);
+StructuredBuffer<VecSegment> v_segs : register(t0);
+StructuredBuffer<VecRichPath> v_paths : register(t1);
+StructuredBuffer<uint> v_pixels : register(t2);
+StructuredBuffer<uint> v_tile_off : register(t3);
+StructuredBuffer<uint> v_tile_paths : register(t4);
+StructuredBuffer<uint> v_noise_lattice : register(t5);
+Texture2D<float4> v_tex0 : register(t6);
+Texture2D<float4> v_tex1 : register(t7);
+// Only the raster kernels read v_vis_thing (4x MSAA ThingIdTex) on t7 alongside v_tex0 (DepthTex) on t6.
+Texture2D<uint4> v_vis_thing : register(t7);
+Texture2D<float4> v_tex2 : register(t8);
+StructuredBuffer<float2> v_noise_grad : register(t9);
+// Only the noise kernel reads v_noise_grad. The finish kernels bind t9 as a texture.
+Texture2D<float4> v_vignette : register(t9);
+Texture2D<float4> v_caption : register(t10);
+StructuredBuffer<float> video_lut : register(t11);
+
+RWTexture2D<float4> v_out_tex : register(u0);
+RWTexture2D<float> v_out_y : register(u1);
+RWTexture2D<float2> v_out_uv : register(u2);
+RWStructuredBuffer<uint> v_out_pixels : register(u3);
+
+static float4 unpack_u8x4(uint v) {
+#ifdef FLOKI_WAVE_OPS
+    // Round each texel before interpolation. Factoring 1/255 out of
+    // the neighbour difference shifts half-byte ties in pattern fills.
+    float4 bytes = float4((v.xxxx >> uint4(0u, 8u, 16u, 24u)) & 255u);
+    return mad(bytes, 1.0f / 255.0f, 0.0f);
+#else
+    return float4(
+        (float)(v & 255u) / 255.0f,
+        (float)((v >> 8u) & 255u) / 255.0f,
+        (float)((v >> 16u) & 255u) / 255.0f,
+        (float)((v >> 24u) & 255u) / 255.0f
+    );
+#endif
+}
+
+static uint pack_u8x4(float4 c) {
+    float4 k = clamp(c, 0.0f, 1.0f);
+    uint r = (uint)floor(k.r * 255.0f + 0.5f);
+    uint g = (uint)floor(k.g * 255.0f + 0.5f);
+    uint b = (uint)floor(k.b * 255.0f + 0.5f);
+    uint a = (uint)floor(k.a * 255.0f + 0.5f);
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+static float4 quantize_rgba8(float4 c) {
+    return floor(clamp(c, 0.0f, 1.0f) * 255.0f + 0.5f) / 255.0f;
+}
+
+static float srgb_to_lin(float c) {
+    float k = max(c, 0.0f);
+    return (k <= 0.04045f) ? (k / 12.92f) : pow((k + 0.055f) / 1.055f, 2.4f);
+}
+
+static float lin_to_srgb(float c) {
+    float k = clamp(c, 0.0f, 1.0f);
+    return (k <= 0.0031308f) ? (k * 12.92f) : (1.055f * pow(k, 1.0f / 2.4f) - 0.055f);
+}
+
+static float grad_spread(float t, uint method) {
+    float res = clamp(t, 0.0f, 1.0f);
+    if (method == 1u) { res = 1.0f - abs(frac(t * 0.5f) * 2.0f - 1.0f); }
+    else if (method == 2u) { res = frac(t); }
+    return res;
+}
+
+// Use explicit mad in wave paint math. DXC can propagate precise
+// through the branch that selects paint, splitting the original fused
+// edge intersection and changing coverage at inclusive MSAA boundaries.
+static float eval_gradient(float2 p, float4 ends, float radius, uint mode) {
+    float2 v = p - ends.xy;
+    float2 d = ends.zw - ends.xy;
+    float res = 1.0f;
+    if (mode == 1u) {
+        float dd = dot(d, d);
+        res = (dd > 1e-12f) ? (dot(v, d) / dd) : 1.0f;
+    } else {
+#ifdef FLOKI_WAVE_OPS
+        float k = max(mad(radius, radius, -dot(d, d)), 1e-12f);
+        float b = dot(v, d);
+        float root = sqrt(max(mad(b, b, k * dot(v, v)), 0.0f));
+#else
+        float k = max(radius * radius - dot(d, d), 1e-12f);
+        float b = dot(v, d);
+        float root = sqrt(max(b * b + k * dot(v, v), 0.0f));
+#endif
+        res = (b > 0.0f) ? (dot(v, v) / max(root + b, 1e-12f)) : ((root - b) / k);
+    }
+    return res;
+}
+
+static float bayer_threshold(float2 pixel) {
+    uint2 p = (uint2)pixel;
+    uint rank = 0u;
+    [unroll]
+    for (uint i = 0u; i < 3u; i++) {
+        rank = (rank << 2u) | (((p.y >> i) & 1u) << 1u) | ((p.x >> i) & 1u);
+    }
+#ifdef FLOKI_WAVE_OPS
+    float centered = mad((float)rank + 0.5f, 1.0f / 64.0f, -0.5f);
+    return centered * (1.0f / 255.0f);
+#else
+    return ((float)(rank + 0.5f) / 64.0f - 0.5f) / 255.0f;
+#endif
+}
+
+static float4 fetch_texel(VecRichPath path, int2 p) {
+    uint2 dims = uint2(max(path.tex_w, 1u), max(path.tex_h, 1u));
+    uint2 uv = (uint2)clamp(p, int2(0, 0), int2((int)dims.x - 1, (int)dims.y - 1));
+    if (path.paint_mode == 3u) {
+        int2 m = p - (int2)floor((float2)p / (float2)dims) * (int2)dims;
+        uv = (uint2)clamp(m, int2(0, 0), int2((int)dims.x - 1, (int)dims.y - 1));
+    }
+    return unpack_u8x4(v_pixels[path.tex_base + uv.y * path.tex_pitch + uv.x]);
+}
+
+static float4 sample_pattern(VecRichPath path, float2 uv) {
+#ifdef FLOKI_WAVE_OPS
+    float2 p = mad(uv, float2(path.tex_w, path.tex_h), -0.5f);
+#else
+    float2 p = uv * float2((float)path.tex_w, (float)path.tex_h) - 0.5f;
+#endif
+    int2 base = (int2)floor(p);
+    float2 f = frac(p);
+#ifdef FLOKI_WAVE_OPS
+    float4 tl = fetch_texel(path, base);
+    float4 tr = fetch_texel(path, base + int2(1, 0));
+    float4 bl = fetch_texel(path, base + int2(0, 1));
+    float4 br = fetch_texel(path, base + int2(1, 1));
+    float4 a = mad(f.x, tr - tl, tl);
+    float4 b = mad(f.x, br - bl, bl);
+    return mad(f.y, b - a, a);
+#else
+    float4 a = lerp(fetch_texel(path, base), fetch_texel(path, base + int2(1, 0)), f.x);
+    float4 b = lerp(fetch_texel(path, base + int2(0, 1)), fetch_texel(path, base + int2(1, 1)), f.x);
+    return lerp(a, b, f.y);
+#endif
+}
+
+#ifdef FLOKI_WAVE_OPS
+// Each 16-bit gradient stop has a high and a low byte row. These are
+// the rounding points in the original FXC instructions. DXC otherwise
+// moves the 1/257 factor through lerp and into tint, changing 8-bit ties.
+static float4 lut_pair(VecRichPath path, uint x) {
+    uint index = path.tex_base + min(x, max(path.tex_w, 1u) - 1u);
+    uint v = v_pixels[index];
+    float4 high = float4((v.xxxx >> uint4(0u, 8u, 16u, 24u)) & 255u);
+    float4 low = unpack_u8x4(v_pixels[index + (path.tex_h > 1u ? path.tex_pitch : 0u)]);
+    return mad(high, 256.0f / 255.0f, low);
+}
+
+static float4 gradient_color(VecRichPath path, uint left, uint right, float f) {
+    float4 a = lut_pair(path, left) * (1.0f / 257.0f);
+    float4 delta = mad(lut_pair(path, right), 1.0f / 257.0f, -a);
+    return mad(f, delta, a);
+}
+#else
+static float4 sample_lut16(VecRichPath path, int x) {
+    return (fetch_texel(path, int2(x, 0)) * 256.0f + fetch_texel(path, int2(x, 1))) / 257.0f;
+}
+#endif
+
+static float4 eval_paint(VecRichPath path, float2 pos) {
+    uint mode = path.paint_mode;
+    float4 c = path.tint;
+    float4 out_col = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (mode == 3u) {
+        float3 q = float3(pos, 1.0f);
+        float2 uv = float2(dot(path.local_x.xyz, q), dot(path.local_y.xyz, q));
+        out_col = sample_pattern(path, uv) * c.a;
+    } else {
+        if (mode != 0u) {
+            float3 q = float3(pos, 1.0f);
+            float2 uv = float2(dot(path.local_x.xyz, q), dot(path.local_y.xyz, q));
+            float rad = asfloat(path.radius_bits);
+            float t = grad_spread(eval_gradient(uv, path.ends, rad, mode), path.spread) * 255.0f;
+            int left = (int)floor(t);
+            int right = min(left + 1, 255);
+#ifdef FLOKI_WAVE_OPS
+            c *= gradient_color(path, left, right, frac(t));
+#else
+            c *= lerp(sample_lut16(path, left), sample_lut16(path, right), frac(t));
+#endif
+        }
+#ifdef FLOKI_WAVE_OPS
+        // The scalar path rounds premultiplication before adding dither.
+        float4 premul = float4(mad(c.rgb, c.a, 0.0f), c.a);
+#else
+        float4 premul = float4(c.rgb * c.a, c.a);
+#endif
+        float d = (mode != 0u && path.dither != 0u) ? bayer_threshold(pos) : 0.0f;
+        out_col = clamp(premul + d.xxxx, 0.0f, 1.0f);
+    }
+    return out_col;
+}
+
+struct GsSeg {
+    float ylo;
+    float yhi;
+    float x_at_ylo;
+    float slope;
+    float xlo;
+    float xhi;
+    int dir;
+};
+
+static float3 unpremul(float4 c) {
+    return (c.a <= 1e-6f) ? float3(0.0f, 0.0f, 0.0f) : clamp(c.rgb / max(c.a, 1e-6f), 0.0f, 1.0f);
+}
+
+static float color_dodge_ch(float cb, float cs) {
+    float res = min(1.0f, cb / max(1.0f - cs, 1e-6f));
+    if (cb <= 0.0f) { res = 0.0f; }
+    else if (cs >= 1.0f) { res = 1.0f; }
+    return res;
+}
+
+static float color_burn_ch(float cb, float cs) {
+    float res = 1.0f - min(1.0f, (1.0f - cb) / max(cs, 1e-6f));
+    if (cb >= 1.0f) { res = 1.0f; }
+    else if (cs <= 0.0f) { res = 0.0f; }
+    return res;
+}
+
+static float hard_light_ch(float cb, float cs) {
+    float s2 = 2.0f * cs - 1.0f;
+    return (cs <= 0.5f) ? (cb * (2.0f * cs)) : (cb + s2 - cb * s2);
+}
+
+static float soft_light_ch(float cb, float cs) {
+    float d = (cb <= 0.25f) ? (((16.0f * cb - 12.0f) * cb + 4.0f) * cb) : sqrt(max(cb, 0.0f));
+    return (cs <= 0.5f) ? (cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb)) : (cb + (2.0f * cs - 1.0f) * (d - cb));
+}
+
+static float3 blend_rgb(float3 cb, float3 cs, uint mode) {
+    float3 res = cs;
+    if (mode == 1u) { res = cb * cs; }
+    else if (mode == 2u) { res = cb + cs - cb * cs; }
+    else if (mode == 3u) { res = float3(hard_light_ch(cs.r, cb.r), hard_light_ch(cs.g, cb.g), hard_light_ch(cs.b, cb.b)); }
+    else if (mode == 4u) { res = min(cb, cs); }
+    else if (mode == 5u) { res = max(cb, cs); }
+    else if (mode == 6u) { res = float3(color_dodge_ch(cb.r, cs.r), color_dodge_ch(cb.g, cs.g), color_dodge_ch(cb.b, cs.b)); }
+    else if (mode == 7u) { res = float3(color_burn_ch(cb.r, cs.r), color_burn_ch(cb.g, cs.g), color_burn_ch(cb.b, cs.b)); }
+    else if (mode == 8u) { res = float3(hard_light_ch(cb.r, cs.r), hard_light_ch(cb.g, cs.g), hard_light_ch(cb.b, cs.b)); }
+    else if (mode == 9u) { res = float3(soft_light_ch(cb.r, cs.r), soft_light_ch(cb.g, cs.g), soft_light_ch(cb.b, cs.b)); }
+    return res;
+}
+
+static float4 blend_sample(float4 dst, float4 col, uint blend_mode) {
+    float4 res = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (blend_mode == 0u) {
+        res = quantize_rgba8(col + (1.0f - col.a) * dst);
+    } else if (blend_mode == 10u) {
+        res = quantize_rgba8(min(dst + col, float4(1.0f, 1.0f, 1.0f, 1.0f)));
+    } else {
+        float3 b = blend_rgb(unpremul(dst), unpremul(col), blend_mode);
+        float3 rgb = col.rgb * (1.0f - dst.a) + dst.rgb * (1.0f - col.a) + b * col.a * dst.a;
+        float a = col.a + dst.a * (1.0f - col.a);
+        res = quantize_rgba8(float4(rgb, a));
+    }
+    return res;
+}
+
+static void accum_gs_seg(GsSeg s, float2 pos, inout int w0, inout int w1, inout int w2, inout int w3) {
+    if (pos.y + 1.0f <= s.ylo || pos.y >= s.yhi) return;
+    if (s.xlo > pos.x + 0.875f) return;
+    if (s.xhi <= pos.x + 0.125f) {
+        float qy0 = pos.y + 0.125f; if (s.ylo <= qy0 && qy0 < s.yhi) w0 += s.dir;
+        float qy1 = pos.y + 0.375f; if (s.ylo <= qy1 && qy1 < s.yhi) w1 += s.dir;
+        float qy2 = pos.y + 0.625f; if (s.ylo <= qy2 && qy2 < s.yhi) w2 += s.dir;
+        float qy3 = pos.y + 0.875f; if (s.ylo <= qy3 && qy3 < s.yhi) w3 += s.dir;
+    } else {
+        float qy0 = pos.y + 0.125f;
+        if (s.ylo <= qy0 && qy0 < s.yhi && clamp(s.x_at_ylo + (qy0 - s.ylo) * s.slope, s.xlo, s.xhi) <= pos.x + 0.375f) w0 += s.dir;
+        float qy1 = pos.y + 0.375f;
+        if (s.ylo <= qy1 && qy1 < s.yhi && clamp(s.x_at_ylo + (qy1 - s.ylo) * s.slope, s.xlo, s.xhi) <= pos.x + 0.875f) w1 += s.dir;
+        float qy2 = pos.y + 0.625f;
+        if (s.ylo <= qy2 && qy2 < s.yhi && clamp(s.x_at_ylo + (qy2 - s.ylo) * s.slope, s.xlo, s.xhi) <= pos.x + 0.125f) w2 += s.dir;
+        float qy3 = pos.y + 0.875f;
+        if (s.ylo <= qy3 && qy3 < s.yhi && clamp(s.x_at_ylo + (qy3 - s.ylo) * s.slope, s.xlo, s.xhi) <= pos.x + 0.625f) w3 += s.dir;
+    }
+}
+
+static void accum_vert_seg(float sx, float sy0, float sy1, float2 pos, inout int w0, inout int w1, inout int w2, inout int w3) {
+    float ylo = min(sy0, sy1);
+    float yhi = max(sy0, sy1);
+    float dy = yhi - ylo;
+    if (dy <= 0.0f || pos.y + 1.0f <= ylo || pos.y >= yhi || sx > pos.x + 0.875f) return;
+    int dir = (sy1 > sy0) ? 1 : -1;
+    float qy0 = pos.y + 0.125f;
+    float qy1 = pos.y + 0.375f;
+    float qy2 = pos.y + 0.625f;
+    float qy3 = pos.y + 0.875f;
+    if (sx <= pos.x + 0.125f) {
+        if (ylo <= qy0 && qy0 < yhi) w0 += dir;
+        if (ylo <= qy1 && qy1 < yhi) w1 += dir;
+        if (ylo <= qy2 && qy2 < yhi) w2 += dir;
+        if (ylo <= qy3 && qy3 < yhi) w3 += dir;
+    } else {
+        if (ylo <= qy0 && qy0 < yhi && sx <= pos.x + 0.375f) w0 += dir;
+        if (ylo <= qy1 && qy1 < yhi && sx <= pos.x + 0.875f) w1 += dir;
+        if (ylo <= qy3 && qy3 < yhi && sx <= pos.x + 0.625f) w3 += dir;
+    }
+}
+
+static void accum_raw_seg(VecSegment s, float2 pos, inout int w0, inout int w1, inout int w2, inout int w3) {
+    float ylo = min(s.y0, s.y1);
+    float yhi = max(s.y0, s.y1);
+    float dy = yhi - ylo;
+    if (dy <= 0.0f || pos.y + 1.0f <= ylo || pos.y >= yhi) return;
+    float xlo = min(s.x0, s.x1);
+    if (xlo > pos.x + 0.875f) return;
+    float a = (s.y0 < s.y1) ? s.x0 : s.x1;
+    float b = (s.y0 < s.y1) ? s.x1 : s.x0;
+    GsSeg gs = (GsSeg)0;
+    gs.ylo = ylo; gs.yhi = yhi; gs.x_at_ylo = a; gs.slope = (a == b) ? 0.0f : ((b - a) / dy);
+    gs.xlo = xlo; gs.xhi = max(s.x0, s.x1); gs.dir = (s.y1 > s.y0) ? 1 : -1;
+    accum_gs_seg(gs, pos, w0, w1, w2, w3);
+}
+
+groupshared GsSeg gs_tile_segs[256];
+groupshared uint gs_tile_seg_cnt[2];
+
+// The segment directory stores one signed winding per MSAA sample row. A
+// changing row fits four signed bytes per pixel unless it needs full int32.
+static int4 load_backdrop(uint tag, uint value, uint row) {
+    int4 winding = int4(asint(value), asint(value), asint(value), asint(value));
+    if ((tag & 0x80000000u) != 0u) {
+        uint p = v_tile_off[value + row];
+        winding = int4(asint(p << 24u), asint(p << 16u), asint(p << 8u), asint(p)) >> 24;
+    } else if ((tag & 0x40000000u) != 0u) {
+        uint at = value + row * 4u;
+        winding = asint(uint4(v_tile_off[at], v_tile_off[at + 1u], v_tile_off[at + 2u], v_tile_off[at + 3u]));
+    }
+    return winding;
+}
+
+inline uint apply_vis3d_gate(VecRichPath path, float2 pos, uint hit, float4 depths, uint4 slots,
+    uint4 witnesses, uint pi) {
+    uint keep = 0u;
+    const float2 offs[4] = { float2(0.375f,0.125f), float2(0.875f,0.375f),
+        float2(0.125f,0.625f), float2(0.625f,0.875f) };
+    [loop] for (uint j = 0u; j < 4u; ++j) {
+        uint bit = 1u << j;
+        if ((hit & bit) == 0u) continue;
+        float z = depths[j];
+        if (path.vis_binding != 0u || path.vis_coverage != 0u) {
+            if ((witnesses[j] & 0x40000000u) != 0u) continue;
+            uint witness = witnesses[j] & 0x3fffffffu;
+            uint role = path.vis_coverage & 15u;
+            if (pi >= v_ink[4]) continue;
+            uint mark = v_ink[20u + 12u*v_ink[7] + pi];
+            bool own = role >= 1u && role <= 4u && path.vis_binding != 0u && witness >= path.vis_binding &&
+                witness - path.vis_binding < (path.vis_coverage >> 4u) && path.thing_id != 0u &&
+                path.thing_id == slots[j] && z > 0.0f && z < 1.0e30f;
+            if (ink_accept_mask(v_ink,mark,pos + offs[j],z,own)) keep |= bit;
+        } else {
+            float2 sp = pos + offs[j];
+            float inv_z = path.depth_plane.x * sp.x + path.depth_plane.y * sp.y + path.depth_plane.z;
+            if (inv_z > 1.0e-6f && (slots[j] == 0u || 1.0f / inv_z <= z + path.depth_plane.w)) keep |= bit;
+        }
+    }
+    return keep;
+}
+
+// The upper clear bits optionally index the host's per-operation directory.
+// Each scissored tile names its destination, source and matte. A new
+// destination has no readable predecessor even if its memory was reused.
+static uint3 ink_history_tile(uint operation, uint2 px) {
+    uint3 result = uint3(0u,0u,0u);
+    uint table = 0u;
+    if (operation != 0u) table = v_ink[operation];
+    if (table != 0u) {
+        uint origin = v_ink[table];
+        uint x = (px.x >> 4u) - (origin & 65535u);
+        uint y = (px.y >> 4u) - (origin >> 16u);
+        uint stride = v_ink[table+1u];
+        if (x < stride && y < v_ink[table+2u]) {
+            uint i = table + 3u + 3u * (y * stride + x);
+            result = uint3(v_ink[i],v_ink[i+1u],v_ink[i+2u]);
+        }
+    }
+    return result;
+}
+
+static uint ink_history_pixel(uint tile, uint2 px) {
+    uint base = tile & 0x7fffffffu;
+    return base == 0u ? 0u : base + 5u * (16u * (px.y & 15u) + (px.x & 15u));
+}
+
+// The simple entry specializes this body without shared memory, barriers or
+// atomics. Both entries use identical paint, clipping, blending and resolve.
+static void raster_tile(uint3 gid, uint3 tg_id, uint3 gtid, bool complex_paths) {
+    uint width = p0; uint height = p1; uint sub_tile_cols = p2; uint tx0 = p3;
+    uint ty0 = p4; uint clear_first = p5 & 1u; bool vis_active = (p5 & 2u) != 0u;
+    uint tile_off_base = p6; uint tile_paths_base = p7;
+    // Uniform across all 256 threads in this 16x16 tile -> safe uniform early exit!
+    uint tid = tg_id.x + tg_id.y * sub_tile_cols;
+    uint t_beg = tile_paths_base + v_tile_off[tile_off_base + tid];
+    uint t_end = tile_paths_base + v_tile_off[tile_off_base + tid + 1u];
+    uint2 px = uint2(tx0 * 16u + gid.x, ty0 * 16u + gid.y);
+    bool in_bounds = (px.x < width && px.y < height);
+    uint tile_history = 0u;
+    if (vis_active) tile_history = ink_history_tile(p5 >> 2u, (uint2(tx0,ty0) + tg_id.xy) * 16u).x;
+    bool fresh = (tile_history & 0x80000000u) != 0u;
+    if (t_beg == t_end && !fresh) {
+        if (in_bounds && clear_first != 0u) {
+            v_out_tex[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
+
+    float4 init = (!in_bounds || clear_first != 0u) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : v_out_tex[px];
+    float4 samples[4] = { init, init, init, init };
+    bool uniform_px = true;
+    uint history = ink_history_pixel(tile_history, px);
+    bool continued = false;
+    if (in_bounds && history != 0u && !fresh && clear_first == 0u) {
+        continued = v_evidence[history] != 0u;
+        if (continued) {
+            [unroll] for (uint j = 0u; j < 4u; ++j) samples[j] = unpack_u8x4(v_evidence[history+1u+j]);
+            uniform_px = false;
+        }
+    }
+
+    float2 pos = float2((float)px.x, (float)px.y);
+    float tile_x0 = (float)((tx0 + tg_id.x) * 16u);
+    float tile_x1 = tile_x0 + 16.0f;
+    float tile_y0 = (float)((ty0 + tg_id.y) * 16u);
+    float tile_y1 = tile_y0 + 16.0f;
+    uint lid = gtid.y * 16u + gtid.x;
+    uint address = (px.y*width + px.x)*4u;
+    uint4 witnesses = uint4(0u,0u,0u,0u);
+    uint probe = 0u;
+    uint painted = 0u;
+    bool transparent = false;
+    if (vis_active && in_bounds) {
+        probe = ink_probe(v_ink,px);
+        [unroll] for (uint j = 0u; j < 4u; ++j) witnesses[j] = v_evidence[address+j];
+    }
+    uint clip_stack = 0xFu;
+    uint group_hit = 0u;
+    uint gs_parity = 0u;
+
+    for (uint ti = t_beg; ti < t_end; ti++) {
+        uint pi = v_tile_paths[ti];
+        VecRichPath path = v_paths[pi];
+        uint op_kind = path.flags & 0xFu;
+        if (op_kind == 2u) {
+            clip_stack >>= 4u;
+            continue;
+        }
+        if (op_kind == 6u) {
+            group_hit = 0u;
+            continue;
+        }
+        uint cur_clip = clip_stack & 0xFu;
+        int w0 = 0; int w1 = 0; int w2 = 0; int w3 = 0;
+
+        uint edge_count = path.seg_count;
+        uint indices = 0u;
+        if (complex_paths && bin_base != 0u && edge_count > 16u) {
+            uint table = v_tile_off[bin_base + (pi - path_base)];
+            if (table != 0u) {
+                uint tile = (ty0 + tg_id.y - path.tile_y0) * (path.tile_x1 - path.tile_x0)
+                          + (tx0 + tg_id.x - path.tile_x0);
+                uint record = v_tile_off[table + tile];
+                if (record == 0u || record == 0xffffffffu) {
+                    // A zero hit still pushes an empty clip or resets a group.
+                    w0 = w1 = w2 = w3 = (record == 0u) ? 0 : 1;
+                    edge_count = 0u;
+                } else {
+                    uint tag = v_tile_off[record];
+                    int4 initial = load_backdrop(tag, v_tile_off[record + 1u], gtid.y);
+                    w0 = initial.x; w1 = initial.y; w2 = initial.z; w3 = initial.w;
+                    edge_count = tag & 0x3fffffffu;
+                    indices = record + 2u;
+                }
+            }
+        }
+        if (!complex_paths || edge_count <= 16u) {
+            // Uniform small/medium-path fast path: 0 threadgroup barriers, 0 atomics, L1 broadcast!
+            if (path.seg_count == 2u) {
+                VecSegment s0 = v_segs[path.seg_start];
+                VecSegment s1 = v_segs[path.seg_start + 1u];
+                if (s0.x0 == s0.x1 && s1.x0 == s1.x1) {
+                    float y0lo = min(s0.y0, s0.y1);
+                    float y0hi = max(s0.y0, s0.y1);
+                    float y1lo = min(s1.y0, s1.y1);
+                    float y1hi = max(s1.y0, s1.y1);
+                    int d0 = (s0.y1 > s0.y0) ? 1 : -1;
+                    int d1 = (s1.y1 > s1.y0) ? 1 : -1;
+                    float rx0 = min(s0.x0, s1.x0);
+                    float rx1 = max(s0.x0, s1.x0);
+                    if (y0lo == y1lo && y0hi == y1hi && y0hi > y0lo && d0 == -d1 && rx0 < rx1
+                        && rx0 <= tile_x0 && tile_x1 <= rx1 && y0lo <= tile_y0 && tile_y1 <= y0hi) {
+                        w0 = 1; w1 = 1; w2 = 1; w3 = 1;
+                    } else if (in_bounds && cur_clip != 0u) {
+                        accum_vert_seg(s0.x0, s0.y0, s0.y1, pos, w0, w1, w2, w3);
+                        accum_vert_seg(s1.x0, s1.y0, s1.y1, pos, w0, w1, w2, w3);
+                    }
+                } else if (in_bounds && cur_clip != 0u) {
+                    accum_raw_seg(s0, pos, w0, w1, w2, w3);
+                    accum_raw_seg(s1, pos, w0, w1, w2, w3);
+                }
+            } else if (in_bounds && cur_clip != 0u) {
+                for (uint k = 0u; k < edge_count; k++) {
+                    uint id = (indices != 0u) ? v_tile_off[indices + k] : path.seg_start + k;
+                    accum_raw_seg(v_segs[id], pos, w0, w1, w2, w3);
+                }
+            }
+        } else {
+            for (uint base = 0u; base < edge_count; base += 256u) {
+                uint p_slot = gs_parity;
+                if (lid == 0u) {
+                    gs_tile_seg_cnt[p_slot] = 0u;
+                }
+                GroupMemoryBarrierWithGroupSync();
+
+                uint off_s = base + lid;
+                GsSeg gs = (GsSeg)0;
+                bool keep = false;
+                if (off_s < edge_count) {
+                    uint id = (indices != 0u) ? v_tile_off[indices + off_s] : path.seg_start + off_s;
+                    VecSegment s = v_segs[id];
+                    float ylo = min(s.y0, s.y1);
+                    float yhi = max(s.y0, s.y1);
+                    float dy = yhi - ylo;
+                    if (dy > 0.0f && yhi > tile_y0 && ylo < tile_y1 && min(s.x0, s.x1) <= tile_x1) {
+                        float a = (s.y0 < s.y1) ? s.x0 : s.x1;
+                        float b = (s.y0 < s.y1) ? s.x1 : s.x0;
+                        keep = true;
+                        gs.ylo = ylo; gs.yhi = yhi; gs.x_at_ylo = a; gs.slope = (a == b) ? 0.0f : ((b - a) / dy);
+                        gs.xlo = min(a, b); gs.xhi = max(a, b); gs.dir = (s.y1 > s.y0) ? 1 : -1;
+                    }
+                }
+#ifdef FLOKI_WAVE_OPS
+                // One reservation per nonempty wave, independent of lane count.
+                // All lanes execute both intrinsics, including a partial tail.
+                uint rank = WavePrefixCountBits(keep);
+                uint active = WaveActiveCountBits(keep);
+                uint start = 0u;
+                if (WaveIsFirstLane() && active != 0u) {
+                    InterlockedAdd(gs_tile_seg_cnt[p_slot], active, start);
+                }
+                start = WaveReadLaneFirst(start);
+                if (keep) gs_tile_segs[start + rank] = gs;
+#else
+                if (keep) {
+                    uint slot = 0u;
+                    InterlockedAdd(gs_tile_seg_cnt[p_slot], 1u, slot);
+                    gs_tile_segs[slot] = gs;
+                }
+#endif
+                GroupMemoryBarrierWithGroupSync();
+
+                uint n_act = gs_tile_seg_cnt[p_slot];
+                if (in_bounds && n_act > 0u && cur_clip != 0u) {
+                    for (uint k = 0u; k < n_act; k++) {
+                        accum_gs_seg(gs_tile_segs[k], pos, w0, w1, w2, w3);
+                    }
+                }
+                gs_parity ^= 1u;
+            }
+        }
+
+        if (path.even_odd != 0u) {
+            w0 &= 1; w1 &= 1; w2 &= 1; w3 &= 1;
+        }
+        if (op_kind == 1u) {
+            uint m = (w0 != 0 ? 1u : 0u) | (w1 != 0 ? 2u : 0u) | (w2 != 0 ? 4u : 0u) | (w3 != 0 ? 8u : 0u);
+            clip_stack = (clip_stack << 4u) | (cur_clip & m);
+        } else if (op_kind == 3u) {
+            uint m = (w0 == 0 ? 1u : 0u) | (w1 == 0 ? 2u : 0u) | (w2 == 0 ? 4u : 0u) | (w3 == 0 ? 8u : 0u);
+            clip_stack = (clip_stack << 4u) | (cur_clip & m);
+        } else {
+            if (op_kind == 4u) { group_hit = 0u; }
+            if (in_bounds && cur_clip != 0u) {
+                uint hit = ((w0 != 0 ? 1u : 0u) | (w1 != 0 ? 2u : 0u) | (w2 != 0 ? 4u : 0u) | (w3 != 0 ? 8u : 0u)) & cur_clip;
+                if ((path.vis_coverage & 15u) == 5u) {
+                    if (vis_active && hit != 0u) transparent = true;
+                    hit = 0u;
+                } else if (vis_active && path.depth_mode != 0u && hit != 0u) {
+                    hit = apply_vis3d_gate(path, pos, hit, v_tex0[px], v_vis_thing[px], witnesses, pi);
+                } else if (path.vis_binding != 0u || path.vis_coverage != 0u) {
+                    hit = 0u;
+                }
+                if (op_kind == 4u) {
+                    group_hit = hit;
+                } else if (op_kind == 5u) {
+                    hit &= ~group_hit;
+                    group_hit |= hit;
+                }
+                if (hit != 0u) {
+                    float4 raw_col = eval_paint(path, pos + 0.5f);
+                    if (vis_active && raw_col.a > 0.0f) {
+                        if (path.depth_mode != 0u) painted |= hit;
+                        if (probe != 0u && pi < v_ink[4]) v_evidence[probe+pi] |= hit;
+                    }
+                    uint bmode = (path.flags >> 4u) & 0xFu;
+                    if (bmode == 0u) {
+                        float4 col = quantize_rgba8(raw_col);
+                        float inv_a = 1.0f - col.a;
+                        if (hit == 0xFu && col.a >= 0.9999f) {
+                            samples[0] = col; samples[1] = col; samples[2] = col; samples[3] = col;
+                            uniform_px = true;
+                        } else if (hit == 0xFu && uniform_px) {
+                            float4 res = quantize_rgba8(col + inv_a * samples[0]);
+                            samples[0] = res; samples[1] = res; samples[2] = res; samples[3] = res;
+                        } else {
+                            uniform_px = false;
+                            if ((hit & 1u) != 0u) samples[0] = quantize_rgba8(col + inv_a * samples[0]);
+                            if ((hit & 2u) != 0u) samples[1] = quantize_rgba8(col + inv_a * samples[1]);
+                            if ((hit & 4u) != 0u) samples[2] = quantize_rgba8(col + inv_a * samples[2]);
+                            if ((hit & 8u) != 0u) samples[3] = quantize_rgba8(col + inv_a * samples[3]);
+                        }
+                    } else {
+                        float4 col = (bmode == 10u || raw_col.a >= 0.5f) ? quantize_rgba8(raw_col) : raw_col;
+                        if (hit == 0xFu && uniform_px) {
+                            float4 res = blend_sample(samples[0], col, bmode);
+                            samples[0] = res; samples[1] = res; samples[2] = res; samples[3] = res;
+                        } else {
+                            uniform_px = false;
+                            if ((hit & 1u) != 0u) samples[0] = blend_sample(samples[0], col, bmode);
+                            if ((hit & 2u) != 0u) samples[1] = blend_sample(samples[1], col, bmode);
+                            if ((hit & 4u) != 0u) samples[2] = blend_sample(samples[2], col, bmode);
+                            if ((hit & 8u) != 0u) samples[3] = blend_sample(samples[3], col, bmode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Replay the complete tile in decreasing depth order. A peel takes
+    // constant storage and cannot truncate nested transparent layers.
+    if (in_bounds && transparent) {
+        const float2 offsets[4] = { float2(0.375f,0.125f), float2(0.875f,0.375f),
+            float2(0.125f,0.625f), float2(0.625f,0.875f) };
+        float4 opaque = v_tex0[px];
+        [unroll] for (uint j = 0u; j < 4u; ++j) {
+            float2 sp = pos + offsets[j];
+            float last = 1.0e30f;
+            uint previous = 0u;
+            for (uint peel = t_beg; peel < t_end; ++peel) {
+                float next_z = 0.0f;
+                uint chosen = t_end;
+                for (uint k = t_beg; k < t_end; ++k) {
+                    uint pi = v_tile_paths[k];
+                    VecRichPath layer = v_paths[pi];
+                    if ((layer.vis_coverage & 15u) != 5u || layer.vis_binding == 0u || pi >= v_ink[4]) continue;
+                    uint mark = v_ink[20u + 12u*v_ink[7] + pi];
+                    if (mark == 0u || !ink_contains(v_ink,mark,sp)) continue;
+                    if (ink_mask(v_ink,mark,sp) <= 0.0f) continue;
+                    float z = 1.0e30f;
+                    for (uint p = 0u; p < (layer.vis_coverage >> 4u); ++p) {
+                        uint t = layer.vis_binding - 1u + p;
+                        if (t < v_ink[7] && v_ink[22u + t*12u] == layer.thing_id)
+                            z = min(z,ink_depth(v_ink,t,sp));
+                    }
+                    if (z >= opaque[j] || z > last || (z == last && k <= previous)) continue;
+                    if (z > next_z) { next_z = z; chosen = k; }
+                }
+                if (chosen == t_end) break;
+                last = next_z;
+                previous = chosen;
+                uint pi = v_tile_paths[chosen];
+                VecRichPath path = v_paths[pi];
+                float4 raw = eval_paint(path, pos + 0.5f);
+                uint mode = (path.flags >> 4u) & 15u;
+                float4 col = (mode == 0u || mode == 10u || raw.a >= 0.5f) ? quantize_rgba8(raw) : raw;
+                samples[j] = blend_sample(samples[j], col, mode);
+                uniform_px = false;
+                if (raw.a > 0.0f) {
+                    painted |= 1u << j;
+                    if (probe != 0u) v_evidence[probe+pi] |= 1u << j;
+                }
+            }
+        }
+    }
+    if (in_bounds && vis_active && painted != 0u) {
+        [unroll] for (uint j = 0u; j < 4u; ++j) {
+            if ((painted & (1u << j)) != 0u) v_evidence[address+j] = witnesses[j] | 0x80000000u;
+        }
+    }
+    if (in_bounds && history != 0u) {
+        // A matte can use its original lanes without activating history
+        // in ordinary unbound paint on the same target.
+        v_evidence[history] = continued || painted != 0u ? 1u : 0u;
+        [unroll] for (uint j = 0u; j < 4u; ++j) v_evidence[history+1u+j] = pack_u8x4(samples[j]);
+    }
+    if (in_bounds) {
+        if (uniform_px) {
+            v_out_tex[px] = samples[0];
+        } else {
+            v_out_tex[px] = (samples[0] + samples[1] + samples[2] + samples[3]) * 0.25f;
+        }
+    }
+}
+
+[numthreads(16, 16, 1)]
+void rich_path_raster(uint3 gid : SV_DispatchThreadID, uint3 tg_id : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    raster_tile(gid, tg_id, gtid, true);
+}
+
+[numthreads(16, 16, 1)]
+void rich_path_raster_simple(uint3 gid : SV_DispatchThreadID, uint3 tg_id : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    raster_tile(gid, tg_id, gtid, false);
+}
+
+
+"#
+
+pub fn hlsl_raster() -> str {
+    let source = ""
+    source.push(floki_visibility.COVERAGE_MATH)
+    source.push(HLSL_RASTER)
+    source
+}

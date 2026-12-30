@@ -10,12 +10,42 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, zero `std.Uns
 - **4x MSAA rotated grid (`abi.blood`):** `VIS_MSAA4_OFFSETS` (`(0.375, 0.125)`, `(0.875, 0.375)`, `(0.125, 0.625)`, `(0.625, 0.875)`), sub-sample coordinate helpers, and 4-bit coverage mask helpers shared across all GPU backends and CPU oracles.
 - **Analytical perspective `1/z` math (`abi.blood`):** `DepthPlane.from_const_depth`, `DepthPlane.from_plane`, `DepthPlane.from_beam`, `DepthTag.eval_inv_z`, `DepthTag.eval_z`, `DepthTag.passes_sample`, and `DepthTag.gate_msaa4`.
 - **Scene builders and CPU oracle (`scene.blood`):** `Vis3dScene` tightly packed `f32x3` triangle streams (`push_tri`, `push_quad`, `push_poly`, `push_box`, `push_ellipsoid`, `push_capsule`), binary upload packers, and a deterministic CPU Moller-Trumbore reference tracer (`trace_ray`, `trace_pixel_msaa4`).
-- **Canonical GPU shader sources (`shaders.blood`):** `HLSL_RAYQUERY_CS65` (`cs_6_5`, entry `floki_vis_rayquery`), `HLSL_FALLBACK_CS51` (`cs_5_1`, entry `floki_vis_fallback`), and `MSL_FALLBACK_KERNEL` (Metal 3 compute, entry `floki_vis_fallback`).
+- **GPU entry points (`shaders.blood`)** Assemble the shared coverage library with `hlsl_visibility(true)`, `hlsl_visibility(false)` or `metal_visibility()` before compiling the respective kernel bodies. `HLSL_RAYQUERY_CS65` (`cs_6_5`, entry `floki_vis_rayquery`), `HLSL_FALLBACK_CS51` (`cs_5_1`, entry `floki_vis_fallback`), and `MSL_FALLBACK_KERNEL` (Metal 3 compute, entry `floki_vis_fallback`).
+
+## Fitted surfaces
+
+[SurfaceTable](surface.blood) assigns dense slots in unsigned (hi, lo) order. Build the camera-independent scene with parent IDs and bind one contiguous primitive range per chart. Binding rejects duplicate names, gaps, overlaps, mismatched parents and invalid ranges before modifying metadata. Share the table across camera views with identical topology. Record `surfaces.digest()` with each readback.
+
+Only uncut geometric occluders use `solid: true`. Other supports need painted coverage. Give separate folds of one chart disjoint patch ranges. Use `table.tag(id, first, count, role)` for a zero-based absolute triangle range. At byte 16 the tag holds the chart slot. At byte 24 the binding is the first triangle plus one. At byte 28 the upper 28 bits hold the count and the low nibble selects fill (1), detail (2), silhouette (3), seam (4) or transparency (5). A hit witness is the triangle index plus one. Slot and witness zero both mean miss. An analytical depth comparison never accepts a path solely on matching IDs.
+
+## Ordering covered hits
+
+The ink upload retains the 20-word header, 12-word triangle records and path offsets. The path offsets are followed by one depth line per triangle, then three signed edge equations per triangle. Each line uses six words for three signed 64-bit lower coefficients in low-word-first order and one word for the conservative upper error. The tile directory remains addressed by header word 18.
+
+The three edge equations test the original ray against the triangle in either winding. An interval containing zero admits both incident sides. Opposite certified signs exclude an outside ray. Both hardware candidates and the replay of triangles touching a boundary tile use this test, so rounding in the initial intersection cannot widen an outside edge.
+
+For each original triangle, the packer encloses the plane equation in binary64 with outward rounding. For the unnormalized camera ray through a sample, reciprocal forward depth is affine in the two integer eighth-pixel coordinates. The shared compute and inline ray query code evaluates the line with integer pairs. A direct hit wins only if its lower bound exceeds all competing slots' upper bounds. Coverage, sidedness and clips still decide which triangles participate. Off-support silhouette strokes still use their nearest boundary depth.
+
+The high bit of the depth error word selects eight additional fractional bits for representable lines. After evaluating the exact sample coordinate, the device rounds the lower endpoint down and the upper endpoint up to the common `2^48` scale. Steep lines retain the original scale when the finer coefficients would exceed the signed range. An interval that cannot be represented stays unresolved.
+
+An error word of zero means the plane cannot certify a comparison. Overlapping ranges across different charts, including true coincidences, produce evidence bit 30, no selected slot or witness, a miss depth and no bound paint. Explicitly authored shared seams retain their tie rule. Bit 31 continues to indicate accepted paint. Read the witness from the low 30 bits. The stored floating-point depth remains the measured hit in metres.
+
+## Physical silhouette edges
+
+The paint footprint uses the authored radius and the nearest projected segment. To compare it with another covered hit, the packer projects both world endpoints using the camera basis and bounds reciprocal depth along the projected line. The kernels evaluate that line at the original sample, then clamp the result to the endpoint bounds. A singular line retains the full endpoint range. A packet with paths stores one edge offset per triangle before the tile links. Only triangles supporting opaque silhouettes allocate the 36-word record. All strokes on a triangle share its three 11-word edge records and three vertex keys.
+
+For an actual common edge, mark the owning triangle with `VIS_TRI_SEAM_OWNER << i` and its neighbor with `VIS_TRI_SEAM_MATE << j`. Local indices 0, 1 and 2 select AB, BC and CA. The endpoints must match in world coordinates in either direction. A missing match gives no priority. Marking both sides as owners, marking a single chart twice, or declaring a third incident face on the same segment fails the upload.
+
+An interior silhouette tie requires both strokes to select that declared edge. At a clamped endpoint, two incident triangles can select different edges. They may share priority only at the identical world vertex if every incident declaration agrees on both charts and their roles. An unmatched claim, conflicting junction or undeclared vertex gives no endpoint priority. A third competing chart still blocks acceptance.
+
+## Retaining samples between ink batches
+
+The low two raster control bits still select clear and visibility. Leave the other bits at zero for ordinary resolves. For covered scenes, the upper bits can index a per-operation directory appended to the ink packet. A nonzero entry points to the packed tile origin, column count, row count and row-major triples of destination, source and matte addresses. Addresses refer to words after the witness and probe region of the evidence buffer. Zero disables history. Bit 31 on a destination starts a fresh lifetime. Each tracked pixel stores one active flag and four premultiplied RGBA8 values. Keep source, destination and matte storage distinct, synchronize writes between dispatches, and invalidate the affected tiles on clears, target reuse or external writes.
 
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:
 
 ```sh
-blood --frozen test pkg/visibility
+blood --frozen test pkg/ink pkg/visibility
 ```

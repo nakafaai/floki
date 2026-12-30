@@ -1,0 +1,183 @@
+namespace floki_gpu
+
+// Only these closed recipes have a per-row drive, immutable inputs and a
+// final readback. The particle network and XPBD have separate protocols.
+@derive(Copy, Eq)
+priv enum SolverRecipe { Seam, Islands, Ocean }
+
+priv fn solver_recipe(kernel: SolverKernel) -> Option<SolverRecipe> {
+    match kernel {
+        .Seam => .Some(.Seam),
+        .Islands => .Some(.Islands),
+        .OceanRows | .OceanColumns | .OceanVessel => .Some(.Ocean),
+        .Sentinel | .Emit | .Simulate | .Compact | .Children | .PrepareSort | .Bitonic | .Indirect | .Cloth => .None,
+    }
+}
+
+priv struct SolverResource {
+    name: str
+    stride: u64
+    bytes: u64
+    output: bool = false
+}
+
+priv struct SolverStage {
+    kernel: SolverKernel
+    groups: u32 = 1
+    slots: Vec<u64>
+}
+
+priv struct SolverLayout {
+    row_bytes: u64
+    substeps: u64 = 1
+    resources: Vec<SolverResource>
+    stages: Vec<SolverStage>
+}
+
+// Register names do not depend on the resolution. Size a real graph only
+// after decoding the first row and bounding the axis before multiplication.
+priv fn solver_recipe_layout(recipe: SolverRecipe, axis: u64 = 8) -> SolverLayout {
+    match recipe {
+        .Seam => seam_layout(),
+        .Islands => islands_layout(),
+        .Ocean => ocean_layout(axis),
+    }
+}
+
+// SHA-256 pins the domain generator. Recorder and receipt identities still
+// use the same BLAKE3 of the exact admitted translation unit as every plan.
+priv fn solver_recipe_source(recipe: SolverRecipe, target: ShaderTarget, source: str) -> str fails { SolverError } {
+    let (size, sha) = match recipe {
+        .Seam => seam_pin(target)?,
+        .Islands => islands_pin(target)?,
+        .Ocean => ocean_pin(target)?,
+    }
+    if source.len() != size || std.enc.hex_32(std.crypto.sha256(source)) != sha { fail .Source }
+    solver_hash(std.bytes.of_str(source))
+}
+
+priv fn solver_recipe_uploads(recipe: SolverRecipe, buffers: [SolverBuffer]) fails { SolverError } {
+    match recipe {
+        .Seam => seam_uploads(buffers)?,
+        .Islands => islands_uploads(buffers)?,
+        .Ocean => ocean_uploads(buffers)?,
+    }
+}
+
+priv fn solver_recipe_readback(recipe: SolverRecipe, plan: SolverPlan, raw: [u8]) fails { SolverError } {
+    match recipe {
+        .Seam => seam_readback(plan, raw)?,
+        .Islands => islands_readback(plan, raw)?,
+        .Ocean => ocean_readback(plan, raw)?,
+    }
+}
+
+priv fn solver_poison(bytes: [u8]) -> bool {
+    if bytes.len % 8 != 0 { return false }
+    for i in 0..bytes.len / 8 {
+        if std.bytes.load_u64_le(bytes, i * 8) != std.u64.MAX { return false }
+    }
+    true
+}
+
+priv fn solver_zero(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
+// Storage always starts poisoned and stays resident between dispatches.
+// The first input advances once per substep, even with multiple stages.
+priv fn solver_recipe_graph(recipe: SolverRecipe, target: ShaderTarget, move source: str, move source_digest: str,
+    move uploads: Vec<Vec<u8>>, budget: Budget) -> SolverPlan fails { SolverError } {
+    let buffers = Vec.new<SolverBuffer>()
+    if uploads.is_empty() { fail .Size }
+    let axis = if recipe == .Ocean { ocean_axis(uploads[0])? } else { 1u64 }
+    let layout = solver_recipe_layout(recipe, axis)
+    let registers = dx_solver_registers(layout.stages[0].kernel)
+    let inputs = registers.first_uav - registers.first_srv
+    if uploads.len() != inputs { fail .Size }
+    for data in move uploads {
+        let resource: view SolverResource = layout.resources[buffers.len()]
+        if data.len() != resource.bytes { fail .Size }
+        buffers.push(solver_buffer(.Input, resource.stride, move data))
+    }
+    solver_recipe_uploads(recipe, buffers.view_of())?
+    let sizes = [r.bytes for r in layout.resources]
+    let rows = 1200 * layout.substeps
+    let passes = rows * layout.stages.len()
+    let outputs = Vec.new<SolverOutput>()
+    let readback_bytes: u64 = 0
+    for buffer in inputs..sizes.len() {
+        if !layout.resources[buffer].output { continue }
+        outputs.push(SolverOutput { buffer, after: passes - 1, offset: readback_bytes, bytes: sizes[buffer] })
+        readback_bytes += sizes[buffer]
+    }
+    let committed = solver_charge(sizes, readback_bytes, budget)?
+    for buffer in inputs..sizes.len() {
+        let stride = layout.resources[buffer].stride
+        buffers.push(solver_buffer(.Storage, stride, Vec.filled<u8>(sizes[buffer], 0xff)))
+    }
+    let plan = SolverPlan {
+        target, source, source_digest, buffers, outputs, committed, readback_bytes,
+        kernels: [s.kernel for s in layout.stages],
+        passes: Vec.with_capacity<SolverPass>(passes),
+        bindings: Vec.with_capacity<SolverBinding>(passes * sizes.len()),
+    }
+    for row in 0..rows {
+        for program in 0..layout.stages.len() {
+            let stage: view SolverStage = layout.stages[program]
+            let first = plan.bindings.len()
+            for slot in stage.slots {
+                let buffer = slot - registers.first_srv
+                let offset = if buffer == 0 { row * layout.row_bytes } else { 0u64 }
+                let bytes = if buffer == 0 { layout.row_bytes } else { sizes[buffer] }
+                plan.bindings.push(SolverBinding { slot, buffer, offset, bytes })
+            }
+            plan.passes.push(SolverPass {
+                program, tick: 1 + row / layout.substeps, grid: IndirectDispatchArgs { x: stage.groups, y: 1, z: 1 },
+                first, end: plan.bindings.len(),
+            })
+        }
+    }
+    solver_seal(move plan)?
+}
+
+// Check the recorded view of each pass by ordinal. A recomputed digest
+// cannot authorize an earlier drive, a partial history or an extra entry.
+priv fn solver_recipe_schedule(recipe: SolverRecipe, plan: SolverPlan) fails { SolverError } {
+    if plan.buffers.is_empty() { fail .Size }
+    let axis = if recipe == .Ocean { ocean_axis(plan.buffers[0].initial)? } else { 1u64 }
+    let layout = solver_recipe_layout(recipe, axis)
+    let programs = layout.stages.len()
+    let per_tick = programs * layout.substeps
+    let registers = dx_solver_registers(layout.stages[0].kernel)
+    if plan.kernels.len() != programs || plan.passes.len() != 1200 * per_tick ||
+        plan.buffers.len() != layout.resources.len() { fail .Schedule }
+    let output: u64 = 0
+    for i in 0..layout.resources.len() {
+        let r: view SolverResource = layout.resources[i]
+        let b: view SolverBuffer = plan.buffers[i]
+        if b.bytes != r.bytes || b.stride != r.stride { fail .Size }
+        if !r.output { continue }
+        if output >= plan.outputs.len() || plan.outputs[output].buffer != i ||
+            plan.outputs[output].after != plan.passes.len() - 1 { fail .Readback }
+        output += 1
+    }
+    if output != plan.outputs.len() { fail .Readback }
+    for index in 0..plan.passes.len() {
+        let pass = plan.passes[index]
+        let program = index % programs
+        let stage: view SolverStage = layout.stages[program]
+        if pass.program != program || plan.kernels[program] != stage.kernel || pass.tick != 1 + index / per_tick ||
+            pass.grid.x != stage.groups || pass.grid.y != 1 || pass.end > plan.bindings.len() ||
+            pass.first >= pass.end || pass.end - pass.first != stage.slots.len() { fail .Schedule }
+        for j in 0..stage.slots.len() {
+            let v = plan.bindings[pass.first + j]
+            let buffer = stage.slots[j] - registers.first_srv
+            if v.slot != stage.slots[j] || v.buffer != buffer { fail .Binding }
+            if buffer == 0 {
+                if v.bytes != layout.row_bytes || v.offset != (index / programs) * layout.row_bytes { fail .Binding }
+            } else if v.offset != 0 || v.bytes != layout.resources[buffer].bytes { fail .Binding }
+        }
+    }
+}
