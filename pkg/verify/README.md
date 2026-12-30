@@ -26,6 +26,12 @@ For [Rainlight frame comparisons](../../docs/benchmark.md#rainlight-frame-compar
 
 Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut boundaries, PCM duration, channel swaps, offline Tide Tower package admission ([desktop.blood](desktop.blood), [tide_sound.blood](tide_sound.blood), [steam_package.blood](steam_package.blood)) and policy checks. Both leaf program roots (`pkg/cli` and `pkg/desktop`) share these verification modules directly without depending on each other.
 
+## Physics case plans and evidence
+
+Use [torture_case](torture_plan.blood) for one exact ID or `torture_catalog()` for all 160 recipes in order. The families cover cloth, tetrahedral solids, ocean and vessel coupling, vehicles, 2D islands, rigid piles and effects. Each row specifies the setup and drive, lattice dimensions, contact group count, clock and first event window. Ticks start at one. Both ends of the window are inclusive. The release tick marks removal of the drive. The [catalog tests](torture_plan_tests.blood) check the family boundaries and the largest workloads.
+
+Freeze the initial mesh or state bytes, contact assignments, solver parameters, independent reference and build before collection. Bind their digests in `TorturePlan`. Keep the SHA-256 of the canonical Blood JSON from `plan.digest()` with the approving party. A matching recipe does not establish that a solver ran. The position and depth ceilings scale with lattice pitch and use millimetres. Strain and relative errors are fractions. Check convergence independently before approving a reference.
+
 ## Deterministic CPU/GPU frame profiler
 
 [FrameProfiler](profiler.blood) records hierarchical per-lane scopes (`CpuMain`, `CpuWorker(u32)`, `GpuGraphics`, `GpuAsyncCompute`, `GpuCopy`) with nanosecond timestamps, exact exclusive self-time vs inclusive-time accounting, fail-closed validation on mismatched or unclosed zones, GPU pass queue-latency correlation (`record_gpu_pass`), and memory/VRAM counters (`ProfileCounter`).
