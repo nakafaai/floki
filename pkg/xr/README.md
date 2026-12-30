@@ -1,19 +1,35 @@
-# Floki OpenXR 1.1 Runtime Host (`floki_xr`)
+# OpenXR stereo sessions
 
-`floki_xr` is a Layer 5 thin host package implementing the Khronos OpenXR 1.1 C ABI, hardened dynamic loader, asymmetric stereo Reversed-Z rendering math, Variable Rate Shading (VRS) foveation, and 6-DoF/26-joint hand-tracking session runtime in 100% Pure Blood `0.0.26` with zero C/C++ wrapper files and strictly minimal host capabilities (`[.Fs, .Stdio, .Env]`).
+`floki_xr` is a Pure Blood OpenXR 1.1 host. The live path targets Windows x64 and [XR_KHR_D3D11_enable](https://registry.khronos.org/OpenXR/specs/1.1/html/xrspec.html#XR_KHR_D3D11_enable). The application supplies a D3D11 device and renders the two eye images. Linux and macOS have loader utilities and CPU tests. They have no graphics binding in this package.
 
-## Modules
+## Connect a renderer
 
-- `openxr_abi.blood`: Exact Khronos OpenXR 1.1 `XrVersion` packing (`XR_API_VERSION_1_0`, `XR_API_VERSION_1_1`), `XrResult` status and error codes (`0..9`, `-1..-51`, OpenXR 1.1 permission/dependency codes), `XrStructureType` constants (`XR_TYPE_HAPTIC_VIBRATION = 13`, `XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT = 1000051001`, etc.), 64-bit `@repr(C)` structs deriving `abi.C` with layout assertions (`openxr_abi_layout_valid`, `openxr_c_header`), 16 `@indirect` FFI bindings (`OpenXrRawCalls`, `OpenXrDispatch`, `OpenXrCalls.Indirect`, `OpenXrCalls.Checked`), and the swappable `OpenXrBackend` trait.
-- `loader.blood`: Hardened dynamic loader for `openxr_loader.dll` (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`), `libopenxr_loader.dylib`, and `libopenxr_loader.so` (`dlopen` with `RTLD_NOW | RTLD_LOCAL`). Enforces canonical absolute paths (rejecting bare names, relative paths, `..`, wildcards, UNC paths, and NUL/control bytes), verifies `nlink == 1`, file ID, size bounds, and SHA-256 before open with post-open TOCTOU identity confirmation, manages the OS module via `linear struct XrLoadedLibrary`, and strictly parses Khronos `active_runtime.json` manifests (`parse_active_runtime_json`, `discover_active_runtime`).
-- `stereo_foveated.blood`: Asymmetric OpenXR tangent-frustum Reversed-Z infinite perspective projection (`z = -near -> 1.0`, `z -> -inf -> 0.0`, matching `floki_math.perspective_reversed_z_infinite`), floating-origin LWC `i64` mm stereo view builder (`StereoEyeView`, `StereoFrameViews`, `build_stereo_views`), provably conservative single-pass instanced stereo union culling frustum (`build_stereo_union_frustum`), fixed and eye-tracked Variable Rate Shading rate maps (`VrsShadingRate`, `FoveatedConfig`, `FoveatedGrid`, `build_vrs_rate_map`) achieving `>= 45%` peripheral pixel-shading savings while preserving native `1x1` foveal resolution, and `HeadsetProfile` presets (`quest3`, `vision_pro`, `steamvr_index`).
-- `session_tracking.blood`: Complete Khronos OpenXR 1.1 session state machine (`XrSessionState`, `XrSessionDriver`, `XrFrameTiming`), frame pacing/drop/reprojection diagnostics, `LossPending` recovery, 6-DoF HMD and motion controller structs, all 26 `XR_EXT_hand_tracking` joints (`XrHandJoint`, `XrHandSkeleton`) with biomechanical bone-length validation and real-time pinch (with hysteresis), grip curl, and pointing-ray gesture recognition, safety-clamped `XrHapticPulse` -> `XrHapticVibration` conversion, LWC `i64` mm `XrSpatialAnchor` persistence bridged to `floki_graph.PointMm`, and deterministic `MockOpenXrRuntime` with 60-frame BLAKE3 telemetry verification.
+Implement [StereoRenderer](swapchains.blood) in the host. In `select_device`, return an ID3D11Device on the runtime's adapter LUID, the actual feature level and the DXGI color formats the renderer accepts. Retain the device and immediate context through session destruction. The host checks these declarations against the runtime requirements and picks the first common format in runtime order. The runtime validates the device at session creation.
 
-## Running Verification
+In `render`, use the supplied left and right ID3D11Texture2D pointers, asymmetric views and per-eye rate maps for the requested display time. Submit graphics work on the bound device before returning. The texture pointers are borrowed only during this call. The renderer is responsible for translating the rate maps to supported hardware features. Drawing at full resolution is valid.
+
+Wire `std.Unsafe`, `WinXrLoader`, `OpenXrRawCalls`, `NativeResources`, `OpenXrRawSink.Indirect`, `ResourceCalls.Indirect`, your renderer and filesystem access at the application's FFI root. The [runtime owner](runtime.blood) binds the checked core dispatch internally. Code that previously implemented a pure `OpenXrBackend` trait should supply Blood call layers instead. The [CPU recorder](recording_tests.blood) and [resource recorder](resource_calls_tests.blood) show these interfaces.
+
+1. Call `open_d3d11` with an absolute loader path, trusted SHA-256, app name, profile, positive near distance in metres and world origin in millimetres. Register `defer runtime.close()?` immediately. The linear owner keeps the module loaded through instance destruction. [Loader checks](loader.blood) cover file identity, size and digest. The optional JSON discovery utility accepts absolute runtime library paths and does not search the Windows registry.
+2. Pump `runtime.poll_events()` while the application is active. The first state event is IDLE. READY starts the session. While `runtime.running()`, call `runtime.step_frame(mode, estimated_work_ns)` even when no layer is visible. The runtime supplies the stereo extents, blend mode and view poses. Each eye uses a separate single-layer swapchain and array index zero. The returned projection metadata has no live pointer into temporary submission storage.
+3. For input, `runtime.queue_haptic` selects the owned left or right vibration path. The simple controller action set is attached on every session creation. The right-hand tracker is optional and requires both extension and system support. Controller poses in the tests are constructed data. `XrSpatialAnchor` stores a world-space coordinate record, with no runtime persistence service.
+4. STOPPING ends the session. On LOSS_PENDING call `runtime.recover_lost_session()` and resume polling for the replacement's IDLE event. Recovery queries the system and graphics requirements again, recreates the space and swapchains, attaches the instance's action set and recreates the optional tracker. On EXITING, instance loss or unrecoverable image errors, leave the loop and close. A direct close destroys the session in any state.
+
+## Tracking and timing
+
+[Signed tangent spans](stereo_foveated.blood) preserve horizontal and vertical FOV flips. Missing position or orientation validity suppresses projection. Valid poses can still be used without the corresponding tracked bits. The driver interprets one gaze UV as a ray through a 90 degree square centered between the eyes, then projects it separately for each eye. Use `FoveationMode.GazePose` to pass a validated tracking-space gaze pose to the driver. `stereo_gaze_modes` projects its forward ray at infinity. The application supplies gaze data. A standalone rate map takes eye-local UV and protects every tile intersecting the inner disk.
+
+The aggressive preset's 45% threshold is an analytical estimate from tile areas and shading footprints on the test profiles. Actual GPU savings require a device benchmark. `step_frame` simulates work against the predicted display period. `XrSessionDriver.step_observed_frame` accepts sample, start and submission timestamps in the same XrTime domain. The legacy `motion_to_photon_ns` field estimates sample-to-predicted-display time. Neither path measures photons, compositor drops or actual reprojection. `previous_frame_discarded` records a qualified begin result separately from the current frame's estimated deadline miss.
+
+## CPU verification
+
+From the repository root with Blood 0.0.26, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results.
 
 ```sh
+blood pkg fetch
 blood --frozen check
-blood --frozen --read-only-store lint pkg/xr --json
 blood --frozen --read-only-store test --release --engine native pkg/xr
-# On Linux/macOS CI, all Blood 0.0.26 rewrite passes (including leading-dot error variants such as `.XrCallFailed` in session_tracking.blood) must report zero pending edits.
+blood --frozen --read-only-store lint pkg/xr
 ```
+
+[Session tests](session_tracking_tests.blood) drive the production backend through recording layers. They inspect nested projection pointers during submission, acquisition and release order, rollback, event ownership, timing and telemetry. A hand-encoded lifecycle stream checks telemetry serialization on every platform. The 60-frame digest is pinned on Windows because the procedural input includes platform trigonometry. [Loader tests](loader_tests.blood) use synthetic bytes and MemFs. These checks do not load a device runtime or measure headset behavior. [ABI declarations](openxr_abi.blood) include layout checks and a C header emitter for a subset of records. [Graphics and action records](runtime_abi.blood) have separate size checks.
