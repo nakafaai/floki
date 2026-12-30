@@ -67,6 +67,10 @@ ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=pea
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
 
+## Reroute a district workforce
+
+In the [district simulation](proof_delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof_delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof_delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
+
 ## Inspect a forest take
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
