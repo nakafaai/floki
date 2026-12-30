@@ -1,6 +1,6 @@
 # Floki Live Companion
 
-`floki_companion` implements the Phase G1 Agent-First Live Companion host from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) in 100% Pure Blood 0.0.26 with strictly minimal host capabilities (`[.Fs, .Stdio, .Env, .Net]` and zero `.Process` capability).
+`floki_companion` implements the Phase G1 Agent-First Live Companion host from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) in 100% Pure Blood 0.0.26 with the [reviewed private host grants](../../docs/source-boundary.md).
 
 The [scene projection](companion.blood) uses [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to enumerate the surfaces and props for each set. The identifiers in the scene tree still derive from the session, set and object IDs.
 
@@ -43,7 +43,7 @@ Run `blood --frozen test pkg/companion/control_lease_tests.blood pkg/companion/a
 
 ### Upstream Blood 0.0.26 `pkg/http` Capability Note
 
-The [Blood 0.0.26 HTTP manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/package.blood) declares `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`. Both `server_tests.blood` and `reactor_tests.blood` reference Process. Floki currently permits only Fs, Stdio, Env and Net in this host. C2 requires a reviewed capability and lock change, including the HTTP TLS provider and watcher dependencies. Moving Process alone would still leave Clock, Random and Scheduler to handle. Upstream marks its TLS and cryptography pre-alpha and unaudited. Keep the product private and experimental.
+The [Blood 0.0.26 HTTP manifest](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/package.blood) declares `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`. Both `server_tests.blood` and `reactor_tests.blood` reference Process. Only CLI and Companion have this ceiling plus Env and Stdio. The DAG permits passing Process only from CLI to Companion and from Companion to the two tagged HTTP packages. The daemon does not execute programs. Upstream marks its TLS and cryptography pre-alpha and unaudited. Keep the product private and experimental.
 
 ## Live JSON-RPC 2.0 Methods
 

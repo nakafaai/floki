@@ -191,7 +191,7 @@ flowchart LR
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 36 Blood packages as a strict DAG, backed by four pinned Blood 0.0.26 packages in [package.lock](package.lock) (`abi`, `timeline`, `color`, and test-only `verify`). Only `desktop`, `steam`, `mobile_web`, `xr` (`Fs`, `Stdio`, `Env`) and `companion`, `cli` (`Fs`, `Stdio`, `Env`, `Net`) hold host capabilities, with zero `.Process` capability across the workspace. All 30 library packages have zero host caps.
+The [workspace](workspace.blood) orders 36 Blood packages with 144 direct grants and [19 pinned Blood 0.0.26 dependencies](package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -228,7 +228,7 @@ flowchart TD
     pkg_verify["verify: framing, motion, provenance, ABBA"]
   end
 
-  subgraph hosts["Host entry packages (Fs, Stdio, Env; Net for companion and cli)"]
+  subgraph hosts["Host entry packages (network access only for companion and cli)"]
     pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
     pkg_companion["companion: loopback 127.0.0.1 HTTP/RPC/SSE inspector and preview host"]
     pkg_steam["steam: Pure Blood @indirect Steamworks Flat C API and SteamPipe .vdf"]
@@ -279,6 +279,7 @@ flowchart TD
   pkg_interop --> pkg_verify
   pkg_verify --> pkg_desktop
   pkg_verify --> pkg_companion
+  pkg_interop --> pkg_companion
   pkg_verify --> pkg_steam
   pkg_verify --> pkg_mobile_web
   pkg_verify --> pkg_xr
