@@ -1,0 +1,176 @@
+namespace floki_companion
+
+/// Only trusted local configuration can specify paths. Both files are
+/// operator-owned and must be rotated together on listener restart.
+pub struct ListenerOptions {
+    pub chain_file: str = ""
+    pub key_file: str = ""
+    pub credential_file: str = ""
+    pub source_file: str = ""
+    pub role: AccessRole = .Viewer
+    pub profile: GrantProfile = .Ed25519
+}
+
+pub fn ListenerOptions.check(options: ListenerOptions) fails { floki_core.FlokiError } {
+    if options.chain_file.is_empty() != options.key_file.is_empty() ||
+        (!options.key_file.is_empty() && options.credential_file.is_empty()) || access_local(options.role) {
+        fail .Invalid { field: "companion.credentials" }
+    }
+}
+
+pub fn listener_identity(chain: [u8], key: [u8], move protocols: Vec<str>) -> tls.TlsServer
+    fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(chain, key, ["localhost"])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: move protocols })?
+}
+
+priv fn load_identity(options: ListenerOptions, move protocols: Vec<str>) -> tls.TlsServer
+    needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    let chain = std.sys.Fs.read_regular_bounded_nofollow(options.chain_file, 262144)?
+    let secret = std.sys.Fs.read_regular_bounded_nofollow(options.key_file, 65536)?
+    let key = std.bytes.Bytes.into_vec(move secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    listener_identity(chain.view_of(), key.view_of(), move protocols) catch {
+        _ => fail .Invalid { field: "companion.identity" },
+    }
+}
+
+priv fn write_credential(path: str, origin: str, credential: SessionCredential)
+    needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    let token: view str = credential.token.expose()
+    let csrf: view str = credential.csrf.expose()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("{\"origin\":\"${origin}\",\"bearer\":\"")
+    bytes.push_str(token)
+    bytes.push_str("\",\"csrf\":\"")
+    bytes.push_str(csrf)
+    bytes.push_str("\"}\n")
+    let data = std.bytes.Bytes.into_vec(move bytes)
+    defer std.crypto.Wipe.wipe_in_place(mut data)
+    std.sys.Fs.write_all(file, data.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn watch_source(path: str, handle: http.ServerHandle, shared: std.sync.Shared<std.sync.Mutex<Hub>>)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if path.is_empty() { return }
+    let root = std.path.parent(path) ?? "."
+    let watcher = InputWatch.open(root, [path.clone()]) catch {
+        _ => {
+            std.sync.Shared.with_mutex(shared, { mut hub => invalidate_input(mut hub) })
+            return
+        },
+    }
+    defer InputWatch.close(move watcher)
+    while !handle.is_stopping() && !handle.is_done() {
+        let changed = match try watcher.poll() {
+            .Ok(batch) => !batch.is_empty(),
+            .Err => true,
+        }
+        if changed {
+            std.sync.Shared.with_mutex(shared, { mut hub => invalidate_input(mut hub) })
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+priv fn invalidate_input(mut hub: Hub) {
+    if hub.invalidated { return }
+    hub.invalidated = true
+    hub.lease.stop(.Reload)
+    hub.state.emit_event("invalidated", "{\"restartRequired\":true}")
+}
+
+priv fn companion_server_config(config: CompanionServerConfig) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: http.LOOPBACK, port: config.port, max_conns: 64, tick_ms: .Some(25), drain_ms: 500,
+        handshake_timeout_ms: config.read_timeout_ms,
+        config: http.Config {
+            max_head: MAX_HEADER_WIRE_BYTES, max_body: MAX_BODY_BYTES, max_headers: 64,
+            idle_ms: config.read_timeout_ms, write_ms: config.write_timeout_ms, linger_ms: 100,
+        },
+    }
+}
+
+priv fn run_bound(move server: http.BoundServer, handle: http.ServerHandle,
+    shared: std.sync.Shared<std.sync.Mutex<Hub>>, move identity: Option<tls.TlsServer>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, CompanionClock }
+    fails { floki_core.FlokiError } {
+    let key = std.crypto.SipKey.random() catch {
+        _ => {
+            server.close()
+            if move identity is .Some(server_key) { tls.TlsServer.close(move server_key) }
+            fail .Invalid { field: "companion.entropy" }
+        },
+    }
+    let limits = http.SseHubConfig { max_topics: 1, max_topics_per_conn: 1, max_pending_per_conn: 32 }
+    provide { http.SseHub.MemoryWithKey(key, limits), http.WorkerLane.None, http.PipeLane.None,
+        CompanionExchange(shared, handle), CompanionTicker(shared) } {
+        match move identity {
+            .None => server.run() catch { _ => fail .Invalid { field: "companion.listener" } },
+            .Some(server_key) => server.run_tls(move server_key) catch { _ => fail .Invalid { field: "companion.tls" } },
+        }
+    }
+}
+
+priv fn prepare_listener(config: CompanionServerConfig, move state: CompanionState, move host: PreviewHost,
+    options: ListenerOptions) -> Hub needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, CompanionClock }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let secure = !options.chain_file.is_empty()
+    let hub = Hub.new(config, move state, move host, ProjectActions { buttons: [] }, secure) catch { _ => fail .Invalid { field: "companion.hub" } }
+    let origin = hub.ledger.origin.origin.clone()
+    if !options.credential_file.is_empty() {
+        let credential = hub.issue("operator", options.role, options.profile, 900) catch { _ => fail .Invalid { field: "companion.grant" } }
+        write_credential(options.credential_file, origin, credential)?
+    }
+    std.sys.Stdio.write_out("{\"ok\":true,\"event\":\"companion.ready\",\"url\":\"$origin\",\"port\":${config.port},\"mode\":\"${preview_mode_label(config.mode)}\",\"session\":\"${hub.scope.session}\",\"revision\":${hub.state.revision},\"read_only\":${config.read_only}}\n")?
+    hub
+}
+
+/// Native concurrent listener. The daemon owns one hub and one poll
+/// reactor. Data producers can use the same Hub API before publication.
+pub fn serve_hub(config: CompanionServerConfig, move state: CompanionState, move host: PreviewHost, options: ListenerOptions)
+    -> CompanionServerReceipt needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, std.tasks.Tasks, CompanionClock }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    validate_server_config(config, state)?
+    options.check()?
+    let (server, handle) = http.BoundServer.bind(companion_server_config(config))?
+    defer handle.release()
+    let bound = config.clone()
+    bound.port = handle.port()
+    let identity: Option<tls.TlsServer> = if options.chain_file.is_empty() { .None } else {
+        .Some(load_identity(options, ["http/1.1"]) catch {
+            error => {
+                server.close()
+                fail error
+            },
+        })
+    }
+    let hub = prepare_listener(bound, move state, move host, options) catch {
+        error => {
+            server.close()
+            if move identity is .Some(server_key) { tls.TlsServer.close(move server_key) }
+            fail error
+        },
+    }
+    let shared = std.sync.Shared.new_mutex<Hub>(move hub)
+    defer std.sync.Shared.release_mutex(move shared)
+    let path = options.source_file.clone()
+    scope {
+        let worker = fork { watch_source(path, handle, shared) }
+        let result = try run_bound(move server, handle, shared, move identity)
+        let _ = std.tasks.Task.join(move worker) catch { _ => fail .Invalid { field: "companion.watcher" } }
+        result?
+    }
+    std.sync.Shared.with_mutex(shared, { mut live =>
+        let _ = live.host.stop()
+        CompanionServerReceipt {
+            ok: true, bind_host: LOOPBACK_HOST, port: bound.port, url: live.ledger.origin.origin.clone(),
+            mode: preview_mode_label(bound.mode), session: live.state.session.clone(), handled_requests: live.handled,
+            pins_recorded: live.state.pins.len(), read_only: live.state.read_only,
+        }
+    })
+}
