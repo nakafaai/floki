@@ -320,6 +320,10 @@ The `finishes` section compares the mean linear response of dry enamel against c
 
 [The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
 
+## Check contact after the release
+
+The [hawser solver](proof_beacon_contact.blood) sweeps the tension spans, fitted braid and free eye against both moving vessels at 240 Hz. Contact transfers linear and angular impulse. The [clearance tests](proof_beacon_contact_tests.blood) cover each tick and all four shutter samples of every frame on the release and hold routes.
+
 ## Reproduce a five-second film study
 
 A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
