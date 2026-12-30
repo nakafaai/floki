@@ -1,0 +1,1319 @@
+/// Implicit Projected-Newton and Vertex Block Descent (Chen et al. SIGGRAPH
+/// 2024) tetrahedral soft-body solver kernels with Smith et al. (2018) Stable
+/// Neo-Hookean elasticity, strict `det(F) > 0` inversion protection, and the
+/// C2 logarithmic IPC contact barrier `-(u - 1)^2 ln(u)` (Li et al. 2020).
+///
+/// One shared Pure Blood shader body emits both Direct3D 12 HLSL SM 6.6 and
+/// Metal 3 MSL compute kernels. The file also carries a deterministic binary64
+/// CPU reference oracle for the Studio Press 200 mm to 50 mm crush and rebound,
+/// including every accepted sweep energy so strict per-iteration decrease is
+/// machine-checked without a GPU.
+namespace floki_deformable
+
+/// Direct3D 12 compute profile targeted by the emitted VBD kernels.
+pub const VBD_HLSL_PROFILE: str = "cs_6_6"
+
+/// Workgroup lane count for every emitted VBD kernel.
+pub const VBD_THREADGROUP_SIZE: u32 = 64
+
+/// Entry point names shared by the HLSL and Metal emitters.
+pub const VBD_PREDICT_ENTRY: str = "floki_vbd_predict"
+pub const VBD_VERTEX_ENTRY: str = "floki_vbd_vertex"
+pub const VBD_BARRIER_ENTRY: str = "floki_vbd_barrier"
+pub const VBD_TET_ENERGY_ENTRY: str = "floki_vbd_tet_energy"
+pub const VBD_VELOCITY_ENTRY: str = "floki_vbd_velocity"
+
+/// Scalar GPU record sizes in bytes (all 16-byte aligned).
+pub const VBD_CONFIG_BYTES: u64 = 64
+pub const VBD_NODE_BYTES: u64 = 48
+pub const VBD_TET_BYTES: u64 = 64
+pub const VBD_PLANE_BYTES: u64 = 32
+pub const VBD_BARRIER_SAMPLE_BYTES: u64 = 32
+pub const VBD_TET_REPORT_BYTES: u64 = 32
+
+/// Normalized determinant threshold where the C2 volumetric guard activates.
+pub const VBD_GUARD_FRACTION: f64 = 0.25
+
+/// Dimensionless multiplier of `(lambda + mu) * rest_volume` for the guard.
+pub const VBD_GUARD_SCALE: f64 = 0.25
+
+/// Shared scalar record declarations emitted into both shader languages.
+priv const VBD_TYPES: str = """
+struct VbdConfig {
+    uint node_count, tet_count, plane_count, color;
+    float dt, d_hat, contact_stiffness, guard_fraction;
+    float gravity_x, gravity_y, gravity_z, damping;
+    float guard_scale, gap_min, max_alpha, reserved;
+};
+struct VbdNode {
+    float px, py, pz, mass;
+    float vx, vy, vz, bond;
+    float rx, ry, rz;
+    uint flags;
+};
+struct VbdTet {
+    uint n0, n1, n2, n3;
+    float inv00, inv01, inv02, inv10, inv11, inv12, inv20, inv21, inv22;
+    float rest_volume, mu, lambda;
+};
+struct VbdPlane {
+    float nx, ny, nz, offset;
+    float stiffness, d_hat, pad0, pad1;
+};
+struct VbdBarrierSample {
+    float gap, energy, gradient, hessian;
+    uint active, fault, pad0, pad1;
+};
+struct VbdTetReport {
+    float energy, det_f, guard_energy, rest_volume;
+    uint inverted, guard_active, cell, pad0;
+};
+struct VbdLocalEval {
+    float energy, guard_energy, det_f;
+    float gx, gy, gz;
+    float h00, h01, h02, h11, h12, h22;
+};
+struct VbdTetEnergy {
+    float energy, det_f, guard_energy, psi;
+};
+struct VbdSolve {
+    float x, y, z;
+    uint ok;
+};
+"""
+
+// Arithmetic shared verbatim by HLSL SM 6.6 and Metal 3 MSL.
+// VBD_BITS is the only backend macro: asuint in HLSL, as_type<uint> in MSL.
+priv const VBD_CORE: str = """
+bool vbd_finite(float x) {
+    return (VBD_BITS(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+float4 vbd_unit_barrier(float u) {
+    float om = 1.0f - u;
+    float lnu = log(u);
+    float b = -(om * om) * lnu;
+    float bp = om * ((2.0f * lnu) - (om / u));
+    float bpp = (-2.0f * lnu) + ((om * (1.0f + 3.0f * u)) / (u * u));
+    return float4(b, bp, bpp, 1.0f);
+}
+
+VbdBarrierSample vbd_barrier_eval(float gap, float d_hat, float stiffness) {
+    VbdBarrierSample o;
+    o.gap = gap;
+    o.energy = 0.0f;
+    o.gradient = 0.0f;
+    o.hessian = 0.0f;
+    o.active = 0u;
+    o.fault = 0u;
+    o.pad0 = 0u;
+    o.pad1 = 0u;
+    if (!vbd_finite(gap) || !vbd_finite(d_hat) || !vbd_finite(stiffness) ||
+        !(d_hat > 0.0f) || !(stiffness > 0.0f)) {
+        o.fault = 2u;
+        return o;
+    }
+    if (gap <= 0.0f) {
+        o.fault = 1u;
+        return o;
+    }
+    float u = gap / d_hat;
+    if (u < 1.0f) {
+        float4 terms = vbd_unit_barrier(u);
+        float inv_d = 1.0f / d_hat;
+        o.energy = stiffness * terms.x;
+        o.gradient = stiffness * inv_d * terms.y;
+        o.hessian = stiffness * inv_d * inv_d * terms.z;
+        o.active = 1u;
+    }
+    return o;
+}
+
+float3 vbd_basis(VbdTet tet, uint corner) {
+    float3 row0 = float3(tet.inv00, tet.inv01, tet.inv02);
+    float3 row1 = float3(tet.inv10, tet.inv11, tet.inv12);
+    float3 row2 = float3(tet.inv20, tet.inv21, tet.inv22);
+    if (corner == 0u) return -(row0 + row1 + row2);
+    if (corner == 1u) return row0;
+    if (corner == 2u) return row1;
+    return row2;
+}
+
+VbdLocalEval vbd_tet_corner(float3 p0, float3 p1, float3 p2, float3 p3,
+    VbdTet tet, uint corner, float guard_fraction, float guard_scale) {
+    VbdLocalEval e;
+    float3 ds0 = p1 - p0;
+    float3 ds1 = p2 - p0;
+    float3 ds2 = p3 - p0;
+    float3 f0 = ds0 * tet.inv00 + ds1 * tet.inv10 + ds2 * tet.inv20;
+    float3 f1 = ds0 * tet.inv01 + ds1 * tet.inv11 + ds2 * tet.inv21;
+    float3 f2 = ds0 * tet.inv02 + ds1 * tet.inv12 + ds2 * tet.inv22;
+    float3 c0 = cross(f1, f2);
+    float3 c1 = cross(f2, f0);
+    float3 c2 = cross(f0, f1);
+    float det = dot(f0, c0);
+    float ic = dot(f0, f0) + dot(f1, f1) + dot(f2, f2);
+    float mu = tet.mu;
+    float lam_s = tet.lambda + mu;
+    float alpha = 1.0f + mu / lam_s;
+    float shift = det - alpha;
+    float rest_shift = 1.0f - alpha;
+    float psi = 0.5f * mu * (ic - 3.0f) + 0.5f * lam_s * (shift * shift - rest_shift * rest_shift);
+    float energy = tet.rest_volume * psi;
+    float3 b = vbd_basis(tet, corner);
+    float3 fb = f0 * b.x + f1 * b.y + f2 * b.z;
+    float3 cb = c0 * b.x + c1 * b.y + c2 * b.z;
+    float3 grad = tet.rest_volume * (mu * fb + lam_s * shift * cb);
+    float iso = tet.rest_volume * mu * dot(b, b);
+    float vol = tet.rest_volume * lam_s;
+    float gx = grad.x;
+    float gy = grad.y;
+    float gz = grad.z;
+    float h00 = iso + vol * cb.x * cb.x;
+    float h01 = vol * cb.x * cb.y;
+    float h02 = vol * cb.x * cb.z;
+    float h11 = iso + vol * cb.y * cb.y;
+    float h12 = vol * cb.y * cb.z;
+    float h22 = iso + vol * cb.z * cb.z;
+    float guard_energy = 0.0f;
+    if (det < guard_fraction) {
+        if (det <= 0.0f) {
+            guard_energy = 3.0e38f;
+            gx = 0.0f;
+            gy = 0.0f;
+            gz = 0.0f;
+            h00 = 1.0e30f;
+            h01 = 0.0f;
+            h02 = 0.0f;
+            h11 = 1.0e30f;
+            h12 = 0.0f;
+            h22 = 1.0e30f;
+        } else {
+            float4 bt = vbd_unit_barrier(det / guard_fraction);
+            float kg = guard_scale * lam_s * tet.rest_volume;
+            guard_energy = kg * bt.x;
+            float dg = kg * bt.y / guard_fraction;
+            gx += dg * cb.x;
+            gy += dg * cb.y;
+            gz += dg * cb.z;
+            float dh = kg * bt.z / (guard_fraction * guard_fraction);
+            h00 += dh * cb.x * cb.x;
+            h01 += dh * cb.x * cb.y;
+            h02 += dh * cb.x * cb.z;
+            h11 += dh * cb.y * cb.y;
+            h12 += dh * cb.y * cb.z;
+            h22 += dh * cb.z * cb.z;
+        }
+    }
+    e.energy = energy + guard_energy;
+    e.guard_energy = guard_energy;
+    e.det_f = det;
+    e.gx = gx;
+    e.gy = gy;
+    e.gz = gz;
+    e.h00 = h00;
+    e.h01 = h01;
+    e.h02 = h02;
+    e.h11 = h11;
+    e.h12 = h12;
+    e.h22 = h22;
+    return e;
+}
+
+VbdTetEnergy vbd_tet_energy(float3 p0, float3 p1, float3 p2, float3 p3,
+    VbdTet tet, float guard_fraction, float guard_scale) {
+    VbdTetEnergy o;
+    float3 ds0 = p1 - p0;
+    float3 ds1 = p2 - p0;
+    float3 ds2 = p3 - p0;
+    float3 f0 = ds0 * tet.inv00 + ds1 * tet.inv10 + ds2 * tet.inv20;
+    float3 f1 = ds0 * tet.inv01 + ds1 * tet.inv11 + ds2 * tet.inv21;
+    float3 f2 = ds0 * tet.inv02 + ds1 * tet.inv12 + ds2 * tet.inv22;
+    float3 c0 = cross(f1, f2);
+    float det = dot(f0, c0);
+    float ic = dot(f0, f0) + dot(f1, f1) + dot(f2, f2);
+    float mu = tet.mu;
+    float lam_s = tet.lambda + mu;
+    float alpha = 1.0f + mu / lam_s;
+    float shift = det - alpha;
+    float rest_shift = 1.0f - alpha;
+    float psi = 0.5f * mu * (ic - 3.0f) + 0.5f * lam_s * (shift * shift - rest_shift * rest_shift);
+    float energy = tet.rest_volume * psi;
+    float guard_energy = 0.0f;
+    if (det < guard_fraction) {
+        if (det <= 0.0f) {
+            guard_energy = 3.0e38f;
+        } else {
+            float4 bt = vbd_unit_barrier(det / guard_fraction);
+            guard_energy = guard_scale * lam_s * tet.rest_volume * bt.x;
+        }
+    }
+    o.energy = energy + guard_energy;
+    o.det_f = det;
+    o.guard_energy = guard_energy;
+    o.psi = psi;
+    return o;
+}
+
+VbdSolve vbd_solve_symmetric(float h00, float h01, float h02, float h11, float h12, float h22,
+    float bx, float by, float bz) {
+    VbdSolve o;
+    o.x = 0.0f;
+    o.y = 0.0f;
+    o.z = 0.0f;
+    o.ok = 0u;
+    float jitter = 0.0f;
+    for (uint attempt = 0u; attempt < 6u; ++attempt) {
+        float a00 = h00 + jitter;
+        float a11 = h11 + jitter;
+        float a22 = h22 + jitter;
+        if (a00 > 0.0f) {
+            float l00 = sqrt(a00);
+            float l10 = h01 / l00;
+            float l20 = h02 / l00;
+            float d11 = a11 - l10 * l10;
+            if (d11 > 0.0f) {
+                float l11 = sqrt(d11);
+                float l21 = (h12 - l20 * l10) / l11;
+                float d22 = a22 - l20 * l20 - l21 * l21;
+                if (d22 > 0.0f) {
+                    float l22 = sqrt(d22);
+                    float y0 = bx / l00;
+                    float y1 = (by - l10 * y0) / l11;
+                    float y2 = (bz - l20 * y0 - l21 * y1) / l22;
+                    float x2 = y2 / l22;
+                    float x1 = (y1 - l21 * x2) / l11;
+                    float x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+                    o.x = x0;
+                    o.y = x1;
+                    o.z = x2;
+                    o.ok = 1u;
+                    return o;
+                }
+            }
+        }
+        float scale = 1.0f + abs(h00) + abs(h11) + abs(h22);
+        jitter = (jitter == 0.0f) ? 1.0e-5f * scale : jitter * 10.0f;
+    }
+    return o;
+}
+"""
+
+priv const VBD_PREDICT_BODY: str = """
+    if (i >= cfg.node_count) return;
+    VbdNode node = nodes[i];
+    float3 x = float3(node.px, node.py, node.pz);
+    float3 v = float3(node.vx, node.vy, node.vz);
+    float3 g = float3(cfg.gravity_x, cfg.gravity_y, cfg.gravity_z);
+    float keep = 1.0f / (1.0f + cfg.damping * cfg.dt);
+    float3 predicted_x = x + cfg.dt * v * keep + cfg.dt * cfg.dt * g;
+    float3 projected = predicted_x;
+    for (uint p = 0u; p < cfg.plane_count; ++p) {
+        VbdPlane pl = planes[p];
+        float3 n = float3(pl.nx, pl.ny, pl.nz);
+        float gap = dot(n, projected) - pl.offset;
+        if (gap < cfg.gap_min) {
+            projected += n * (cfg.gap_min - gap);
+        }
+    }
+    history[i] = float4(x, 0.0f);
+    predicted[i] = float4(predicted_x, 0.0f);
+    node.px = projected.x;
+    node.py = projected.y;
+    node.pz = projected.z;
+    nodes[i] = node;
+"""
+
+priv const VBD_VERTEX_BODY: str = """
+    if (i >= cfg.node_count) return;
+    if (cfg.color != 0xffffffffu && node_color[i] != cfg.color) return;
+    VbdNode node = nodes[i];
+    if ((node.flags & 1u) != 0u) return;
+    float4 pred4 = predicted[i];
+    float3 xt = float3(pred4.x, pred4.y, pred4.z);
+    float3 xi = float3(node.px, node.py, node.pz);
+    float inv_dt2 = 1.0f / (cfg.dt * cfg.dt);
+    float weight = node.mass * inv_dt2;
+    float3 diff = xi - xt;
+    float3 g = weight * diff;
+    float h00 = weight;
+    float h01 = 0.0f;
+    float h02 = 0.0f;
+    float h11 = weight;
+    float h12 = 0.0f;
+    float h22 = weight;
+    float local_energy = 0.5f * weight * dot(diff, diff);
+    if (node.bond > 0.0f) {
+        float bx = xi.x - node.rx;
+        float bz = xi.z - node.rz;
+        g.x += node.bond * bx;
+        g.z += node.bond * bz;
+        h00 += node.bond;
+        h22 += node.bond;
+        local_energy += 0.5f * node.bond * (bx * bx + bz * bz);
+    }
+    for (uint p = 0u; p < cfg.plane_count; ++p) {
+        VbdPlane pl = planes[p];
+        float3 n = float3(pl.nx, pl.ny, pl.nz);
+        float gap = dot(n, xi) - pl.offset;
+        if (!vbd_finite(gap) || gap <= 0.0f) return;
+        if (gap < pl.d_hat) {
+            float inv_d = 1.0f / pl.d_hat;
+            float4 bt = vbd_unit_barrier(gap * inv_d);
+            float kappa = pl.stiffness;
+            g += (kappa * inv_d * bt.y) * n;
+            float kh = kappa * inv_d * inv_d * bt.z;
+            h00 += kh * pl.nx * pl.nx;
+            h01 += kh * pl.nx * pl.ny;
+            h02 += kh * pl.nx * pl.nz;
+            h11 += kh * pl.ny * pl.ny;
+            h12 += kh * pl.ny * pl.nz;
+            h22 += kh * pl.nz * pl.nz;
+            local_energy += kappa * bt.x;
+        }
+    }
+    uint begin = incidence_ptr[i];
+    uint end = incidence_ptr[i + 1u];
+    for (uint k = begin; k < end; ++k) {
+        uint packed = incidence[k];
+        uint ti = packed >> 2u;
+        uint corner = packed & 3u;
+        VbdTet tet = tets[ti];
+        float3 p0 = float3(nodes[tet.n0].px, nodes[tet.n0].py, nodes[tet.n0].pz);
+        float3 p1 = float3(nodes[tet.n1].px, nodes[tet.n1].py, nodes[tet.n1].pz);
+        float3 p2 = float3(nodes[tet.n2].px, nodes[tet.n2].py, nodes[tet.n2].pz);
+        float3 p3 = float3(nodes[tet.n3].px, nodes[tet.n3].py, nodes[tet.n3].pz);
+        if (tet.n0 == i) p0 = xi;
+        if (tet.n1 == i) p1 = xi;
+        if (tet.n2 == i) p2 = xi;
+        if (tet.n3 == i) p3 = xi;
+        VbdLocalEval ev = vbd_tet_corner(p0, p1, p2, p3, tet, corner, cfg.guard_fraction, cfg.guard_scale);
+        if (!(ev.det_f > 0.0f) || !vbd_finite(ev.det_f)) return;
+        g.x += ev.gx;
+        g.y += ev.gy;
+        g.z += ev.gz;
+        h00 += ev.h00;
+        h01 += ev.h01;
+        h02 += ev.h02;
+        h11 += ev.h11;
+        h12 += ev.h12;
+        h22 += ev.h22;
+        local_energy += ev.energy;
+    }
+    VbdSolve sol = vbd_solve_symmetric(h00, h01, h02, h11, h12, h22, -g.x, -g.y, -g.z);
+    if (sol.ok == 0u) return;
+    float3 step = float3(sol.x, sol.y, sol.z);
+    float slope = dot(g, step);
+    if (!(slope < 0.0f)) return;
+    float alpha = (cfg.max_alpha > 0.0f && cfg.max_alpha < 1.0f) ? cfg.max_alpha : 1.0f;
+    for (uint search = 0u; search < 24u; ++search) {
+        float3 trial = xi + alpha * step;
+        bool feasible = true;
+        float3 td = trial - xt;
+        float energy = 0.5f * weight * dot(td, td);
+        if (node.bond > 0.0f) {
+            float bx = trial.x - node.rx;
+            float bz = trial.z - node.rz;
+            energy += 0.5f * node.bond * (bx * bx + bz * bz);
+        }
+        for (uint p = 0u; p < cfg.plane_count; ++p) {
+            VbdPlane pl = planes[p];
+            float3 n = float3(pl.nx, pl.ny, pl.nz);
+            float gap = dot(n, trial) - pl.offset;
+            if (!vbd_finite(gap) || gap <= 0.0f) {
+                feasible = false;
+                break;
+            }
+            if (gap < pl.d_hat) {
+                VbdBarrierSample sample = vbd_barrier_eval(gap, pl.d_hat, pl.stiffness);
+                if (sample.fault != 0u) {
+                    feasible = false;
+                    break;
+                }
+                energy += sample.energy;
+            }
+        }
+        if (feasible) {
+            for (uint k = begin; k < end; ++k) {
+                uint packed = incidence[k];
+                uint ti = packed >> 2u;
+                VbdTet tet = tets[ti];
+                float3 p0 = float3(nodes[tet.n0].px, nodes[tet.n0].py, nodes[tet.n0].pz);
+                float3 p1 = float3(nodes[tet.n1].px, nodes[tet.n1].py, nodes[tet.n1].pz);
+                float3 p2 = float3(nodes[tet.n2].px, nodes[tet.n2].py, nodes[tet.n2].pz);
+                float3 p3 = float3(nodes[tet.n3].px, nodes[tet.n3].py, nodes[tet.n3].pz);
+                if (tet.n0 == i) p0 = trial;
+                if (tet.n1 == i) p1 = trial;
+                if (tet.n2 == i) p2 = trial;
+                if (tet.n3 == i) p3 = trial;
+                VbdTetEnergy te = vbd_tet_energy(p0, p1, p2, p3, tet, cfg.guard_fraction, cfg.guard_scale);
+                if (!(te.det_f > 0.0f) || !vbd_finite(te.det_f)) {
+                    feasible = false;
+                    break;
+                }
+                energy += te.energy;
+            }
+        }
+        if (feasible && energy < local_energy + 1.0e-4f * alpha * slope) {
+            node.px = trial.x;
+            node.py = trial.y;
+            node.pz = trial.z;
+            nodes[i] = node;
+            return;
+        }
+        alpha *= 0.5f;
+    }
+"""
+
+priv const VBD_BARRIER_BODY: str = """
+    if (i >= cfg.node_count) return;
+    float4 q = queries[i];
+    samples[i] = vbd_barrier_eval(q.x, q.y, q.z);
+"""
+
+priv const VBD_TET_ENERGY_BODY: str = """
+    if (i >= cfg.tet_count) return;
+    VbdTet tet = tets[i];
+    VbdNode a = nodes[tet.n0];
+    VbdNode b = nodes[tet.n1];
+    VbdNode c = nodes[tet.n2];
+    VbdNode d = nodes[tet.n3];
+    VbdTetEnergy te = vbd_tet_energy(
+        float3(a.px, a.py, a.pz), float3(b.px, b.py, b.pz),
+        float3(c.px, c.py, c.pz), float3(d.px, d.py, d.pz),
+        tet, cfg.guard_fraction, cfg.guard_scale);
+    VbdTetReport rep;
+    rep.energy = te.energy;
+    rep.det_f = te.det_f;
+    rep.guard_energy = te.guard_energy;
+    rep.rest_volume = tet.rest_volume;
+    rep.inverted = (te.det_f <= 0.0f) ? 1u : 0u;
+    rep.guard_active = (te.guard_energy > 0.0f) ? 1u : 0u;
+    rep.cell = i;
+    rep.pad0 = 0u;
+    reports[i] = rep;
+"""
+
+priv const VBD_VELOCITY_BODY: str = """
+    if (i >= cfg.node_count) return;
+    VbdNode node = nodes[i];
+    float4 old4 = history[i];
+    float inv_dt = 1.0f / cfg.dt;
+    node.vx = (node.px - old4.x) * inv_dt;
+    node.vy = (node.py - old4.y) * inv_dt;
+    node.vz = (node.pz - old4.z) * inv_dt;
+    nodes[i] = node;
+"""
+
+priv const VBD_HLSL_BINDINGS: str = """
+cbuffer VbdConfigBuffer : register(b0) { VbdConfig cfg; };
+RWStructuredBuffer<VbdNode> nodes : register(u0);
+RWStructuredBuffer<float4> predicted : register(u1);
+RWStructuredBuffer<float4> history : register(u2);
+RWStructuredBuffer<VbdBarrierSample> samples : register(u3);
+RWStructuredBuffer<VbdTetReport> reports : register(u4);
+StructuredBuffer<uint> node_color : register(t0);
+StructuredBuffer<VbdTet> tets : register(t1);
+StructuredBuffer<uint> incidence_ptr : register(t2);
+StructuredBuffer<uint> incidence : register(t3);
+StructuredBuffer<VbdPlane> planes : register(t4);
+StructuredBuffer<float4> queries : register(t5);
+#define VBD_BITS(x) asuint(x)
+"""
+
+/// Direct3D 12 HLSL SM 6.6 compute translation unit for all five VBD entry points.
+pub fn vbd_tet_hlsl_source() -> str {
+    let source = """
+// Floki deformable VBD tet GPU kernels (Direct3D 12 HLSL cs_6_6).
+/// Shared body: VBD_CORE + VBD_PREDICT_BODY + VBD_VERTEX_BODY + VBD_BARRIER_BODY
+/// + VBD_TET_ENERGY_BODY + VBD_VELOCITY_BODY.
+"""
+    source.push(VBD_TYPES)
+    source.push("\n")
+    source.push(VBD_HLSL_BINDINGS)
+    source.push("\n")
+    source.push(VBD_CORE)
+    source.push("\n[numthreads(64, 1, 1)]\nvoid floki_vbd_predict(uint3 tid : SV_DispatchThreadID) {\n    uint i = tid.x;")
+    source.push(VBD_PREDICT_BODY)
+    source.push("\n}\n[numthreads(64, 1, 1)]\nvoid floki_vbd_vertex(uint3 tid : SV_DispatchThreadID) {\n    uint i = tid.x;")
+    source.push(VBD_VERTEX_BODY)
+    source.push("\n}\n[numthreads(64, 1, 1)]\nvoid floki_vbd_barrier(uint3 tid : SV_DispatchThreadID) {\n    uint i = tid.x;")
+    source.push(VBD_BARRIER_BODY)
+    source.push("\n}\n[numthreads(64, 1, 1)]\nvoid floki_vbd_tet_energy(uint3 tid : SV_DispatchThreadID) {\n    uint i = tid.x;")
+    source.push(VBD_TET_ENERGY_BODY)
+    source.push("\n}\n[numthreads(64, 1, 1)]\nvoid floki_vbd_velocity(uint3 tid : SV_DispatchThreadID) {\n    uint i = tid.x;")
+    source.push(VBD_VELOCITY_BODY)
+    source.push("\n}\n")
+    source
+}
+
+/// Metal 3 MSL compute translation unit for all five VBD entry points.
+pub fn vbd_tet_metal_source() -> str {
+    let source = """
+// Floki deformable VBD tet GPU kernels (Metal 3 MSL).
+// Shared body: VBD_CORE + VBD_PREDICT_BODY + VBD_VERTEX_BODY + VBD_BARRIER_BODY
+// + VBD_TET_ENERGY_BODY + VBD_VELOCITY_BODY.
+#include <metal_stdlib>
+using namespace metal;
+#define VBD_BITS(x) as_type<uint>(x)
+"""
+    source.push(VBD_TYPES)
+    source.push("\n")
+    source.push(VBD_CORE)
+    source.push("\nkernel void floki_vbd_predict(\n")
+    source.push("    constant VbdConfig& cfg [[buffer(0)]],\n")
+    source.push("    device VbdNode* nodes [[buffer(1)]],\n")
+    source.push("    device float4* predicted [[buffer(2)]],\n")
+    source.push("    device float4* history [[buffer(3)]],\n")
+    source.push("    device const VbdPlane* planes [[buffer(4)]],\n")
+    source.push("    uint i [[thread_position_in_grid]]) {")
+    source.push(VBD_PREDICT_BODY)
+    source.push("\n}\nkernel void floki_vbd_vertex(\n")
+    source.push("    constant VbdConfig& cfg [[buffer(0)]],\n")
+    source.push("    device VbdNode* nodes [[buffer(1)]],\n")
+    source.push("    device const float4* predicted [[buffer(2)]],\n")
+    source.push("    device const VbdTet* tets [[buffer(3)]],\n")
+    source.push("    device const uint* incidence_ptr [[buffer(4)]],\n")
+    source.push("    device const uint* incidence [[buffer(5)]],\n")
+    source.push("    device const VbdPlane* planes [[buffer(6)]],\n")
+    source.push("    device const uint* node_color [[buffer(7)]],\n")
+    source.push("    uint i [[thread_position_in_grid]]) {")
+    source.push(VBD_VERTEX_BODY)
+    source.push("\n}\nkernel void floki_vbd_barrier(\n")
+    source.push("    constant VbdConfig& cfg [[buffer(0)]],\n")
+    source.push("    device const float4* queries [[buffer(1)]],\n")
+    source.push("    device VbdBarrierSample* samples [[buffer(2)]],\n")
+    source.push("    uint i [[thread_position_in_grid]]) {")
+    source.push(VBD_BARRIER_BODY)
+    source.push("\n}\nkernel void floki_vbd_tet_energy(\n")
+    source.push("    constant VbdConfig& cfg [[buffer(0)]],\n")
+    source.push("    device const VbdNode* nodes [[buffer(1)]],\n")
+    source.push("    device const VbdTet* tets [[buffer(2)]],\n")
+    source.push("    device VbdTetReport* reports [[buffer(3)]],\n")
+    source.push("    uint i [[thread_position_in_grid]]) {")
+    source.push(VBD_TET_ENERGY_BODY)
+    source.push("\n}\nkernel void floki_vbd_velocity(\n")
+    source.push("    constant VbdConfig& cfg [[buffer(0)]],\n")
+    source.push("    device VbdNode* nodes [[buffer(1)]],\n")
+    source.push("    device const float4* history [[buffer(2)]],\n")
+    source.push("    uint i [[thread_position_in_grid]]) {")
+    source.push(VBD_VELOCITY_BODY)
+    source.push("\n}\n")
+    source
+}
+
+/// Deterministic Studio Press oracle options: 200 mm cube crushed to 50 mm.
+@derive(Eq)
+pub struct VbdOracleConfig {
+    pub cells_per_axis: u64 = 4
+    pub size_m: f64 = 0.2
+    pub youngs_modulus_pa: f64 = 60000.0
+    pub poissons_ratio: f64 = 0.4994
+    pub density_kg_m3: f64 = 1000.0
+    pub contact_margin_m: f64 = 0.002
+    pub contact_stiffness_j: f64 = 100.0
+    pub platen_bond_scale: f64 = 8.0
+    pub crush_steps: u64 = 20
+    pub rebound_steps: u64 = 20
+    pub max_sweeps_per_step: u64 = 12
+    pub energy_tolerance: f64 = 1.0e-6
+    pub dt_s: f64 = 0.004166666666666667
+    pub bottom_clearance_m: f64 = 0.001
+    pub final_top_platen_m: f64 = 0.0524
+}
+
+/// One measured crush or rebound step of the deterministic VBD oracle.
+@derive(Eq)
+pub struct VbdOracleStep {
+    pub step_index: u64
+    pub crushing: bool
+    pub platen_top_m: f64
+    pub height_m: f64
+    pub mid_width_m: f64
+    pub edge_width_m: f64
+    pub volume_ratio: f64
+    pub min_det_f: f64
+    pub max_det_f: f64
+    pub sweeps: u64
+    pub initial_energy: f64
+    pub final_energy: f64
+    pub strict_decrease: bool
+}
+
+/// Complete machine-checkable trace of the 200 mm to 50 mm crush and rebound.
+pub struct VbdCompressionReport {
+    pub nodes: u64,
+    pub tets: u64,
+    pub rest_volume_m3: f64,
+    pub rest_height_m: f64,
+    pub steps: Vec<VbdOracleStep>,
+    pub crush: VbdOracleStep,
+    pub rebound: VbdOracleStep,
+    pub crushed_positions: Vec<floki_math.Vec3>,
+    pub rebound_positions: Vec<floki_math.Vec3>,
+    pub crush_width_by_layer_m: Vec<f64>,
+    pub crush_layer_rest_y_m: Vec<f64>,
+    pub total_iterations: u64,
+    pub strict_energy_decrease: bool,
+}
+
+priv struct VbdOracleState {
+    rest: Vec<floki_math.Vec3>,
+    x: Vec<floki_math.Vec3>,
+    velocity: Vec<floki_math.Vec3>,
+    mass: Vec<f64>,
+    bond: Vec<f64>,
+    tets: Vec<TetCell>,
+    offsets: Vec<u64>,
+    incidence: Vec<u64>,
+    rest_volume: f64,
+    cells: u64,
+    size: f64,
+}
+
+@derive(Eq)
+priv struct VbdLocalEval {
+    energy: f64,
+    det_f: f64,
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    h00: f64,
+    h01: f64,
+    h02: f64,
+    h11: f64,
+    h12: f64,
+    h22: f64,
+}
+
+priv fn vbd_unit_barrier_f64(u: f64) -> (f64, f64, f64) {
+    let om = 1.0 - u
+    let lnu = std.f64.ln(u)
+    let b = -(om * om) * lnu
+    let bp = om * (2.0 * lnu - om / u)
+    let bpp = -2.0 * lnu + (om * (1.0 + 3.0 * u)) / (u * u)
+    (b, bp, bpp)
+}
+
+priv fn vbd_basis_vector(dm_inv: Mat3, corner: u64) -> floki_math.Vec3 {
+    let row0 = floki_math.vec3(dm_inv.c0.x, dm_inv.c1.x, dm_inv.c2.x)
+    let row1 = floki_math.vec3(dm_inv.c0.y, dm_inv.c1.y, dm_inv.c2.y)
+    let row2 = floki_math.vec3(dm_inv.c0.z, dm_inv.c1.z, dm_inv.c2.z)
+    if corner == 0 {
+        row0.add(row1).add(row2).scale(-1.0)
+    } else if corner == 1 {
+        row0
+    } else if corner == 2 {
+        row1
+    } else {
+        row2
+    }
+}
+
+priv fn vbd_tet_corner_local(
+    tet: TetCell,
+    p0: floki_math.Vec3,
+    p1: floki_math.Vec3,
+    p2: floki_math.Vec3,
+    p3: floki_math.Vec3,
+    corner: u64,
+) -> VbdLocalEval {
+    let ds = Mat3.from_cols(p1.sub(p0), p2.sub(p0), p3.sub(p0))
+    let f = ds.mul(tet.dm_inv)
+    let cof = f.cofactor()
+    let j = f.det()
+    let mu = tet.mu
+    let lam_s = tet.lambda + tet.mu
+    let alpha = 1.0 + mu / lam_s
+    let shift = j - alpha
+    let rest_shift = 1.0 - alpha
+    let ic = f.frobenius_sq()
+    let psi = 0.5 * mu * (ic - 3.0) + 0.5 * lam_s * (shift * shift - rest_shift * rest_shift)
+    let energy = tet.rest_volume * psi
+    let b = vbd_basis_vector(tet.dm_inv, corner)
+    let fb = f.mul_vec(b)
+    let cb = cof.mul_vec(b)
+    let grad = fb.scale(mu).add(cb.scale(lam_s * shift)).scale(tet.rest_volume)
+    let iso = tet.rest_volume * mu * b.dot(b)
+    let vol = tet.rest_volume * lam_s
+    let gx = grad.x
+    let gy = grad.y
+    let gz = grad.z
+    let h00 = iso + vol * cb.x * cb.x
+    let h01 = vol * cb.x * cb.y
+    let h02 = vol * cb.x * cb.z
+    let h11 = iso + vol * cb.y * cb.y
+    let h12 = vol * cb.y * cb.z
+    let h22 = iso + vol * cb.z * cb.z
+    let energy_out = energy
+    if j < VBD_GUARD_FRACTION {
+        if j <= 0.0 {
+            energy_out += 1.0e30
+        } else {
+            let (bval, bp, bpp) = vbd_unit_barrier_f64(j / VBD_GUARD_FRACTION)
+            let kg = VBD_GUARD_SCALE * lam_s * tet.rest_volume
+            energy_out += kg * bval
+            let dg = kg * bp / VBD_GUARD_FRACTION
+            gx += dg * cb.x
+            gy += dg * cb.y
+            gz += dg * cb.z
+            let dh = kg * bpp / (VBD_GUARD_FRACTION * VBD_GUARD_FRACTION)
+            h00 += dh * cb.x * cb.x
+            h01 += dh * cb.x * cb.y
+            h02 += dh * cb.x * cb.z
+            h11 += dh * cb.y * cb.y
+            h12 += dh * cb.y * cb.z
+            h22 += dh * cb.z * cb.z
+        }
+    }
+    VbdLocalEval {
+        energy: energy_out,
+        det_f: j,
+        gx,
+        gy,
+        gz,
+        h00,
+        h01,
+        h02,
+        h11,
+        h12,
+        h22,
+    }
+}
+
+priv fn vbd_tet_energy_f64(
+    tet: TetCell,
+    p0: floki_math.Vec3,
+    p1: floki_math.Vec3,
+    p2: floki_math.Vec3,
+    p3: floki_math.Vec3,
+) -> (f64, f64) {
+    let ds = Mat3.from_cols(p1.sub(p0), p2.sub(p0), p3.sub(p0))
+    let f = ds.mul(tet.dm_inv)
+    let j = f.det()
+    let mu = tet.mu
+    let lam_s = tet.lambda + tet.mu
+    let alpha = 1.0 + mu / lam_s
+    let shift = j - alpha
+    let rest_shift = 1.0 - alpha
+    let ic = f.frobenius_sq()
+    let psi = 0.5 * mu * (ic - 3.0) + 0.5 * lam_s * (shift * shift - rest_shift * rest_shift)
+    let energy = tet.rest_volume * psi
+    if j <= 0.0 {
+        (energy + 1.0e30, j)
+    } else if j < VBD_GUARD_FRACTION {
+        let (bval, _, _) = vbd_unit_barrier_f64(j / VBD_GUARD_FRACTION)
+        let kg = VBD_GUARD_SCALE * lam_s * tet.rest_volume
+        (energy + kg * bval, j)
+    } else {
+        (energy, j)
+    }
+}
+
+priv fn vbd_contact_energy(y: f64, top: f64, config: VbdOracleConfig) -> f64 {
+    let sum = 0.0
+    let gap_bottom = y + config.bottom_clearance_m
+    let gap_top = top - y
+    if gap_bottom <= 0.0 || gap_top <= 0.0 { return 1.0e30 }
+    if gap_bottom < config.contact_margin_m {
+        let u = gap_bottom / config.contact_margin_m
+        let (b, _, _) = vbd_unit_barrier_f64(u)
+        sum += config.contact_stiffness_j * b
+    }
+    if gap_top < config.contact_margin_m {
+        let u = gap_top / config.contact_margin_m
+        let (b, _, _) = vbd_unit_barrier_f64(u)
+        sum += config.contact_stiffness_j * b
+    }
+    sum
+}
+
+priv fn vbd_gather_position(
+    state: VbdOracleState,
+    node: u64,
+    moving: u64,
+    moving_position: floki_math.Vec3,
+) -> floki_math.Vec3 {
+    if node == moving { moving_position } else { state.x[node] }
+}
+
+priv fn vbd_vertex_local_energy(
+    state: VbdOracleState,
+    predicted: [floki_math.Vec3],
+    dt: f64,
+    top: f64,
+    config: VbdOracleConfig,
+    i: u64,
+    xi: floki_math.Vec3,
+) -> f64 {
+    let inv_dt2 = 1.0 / (dt * dt)
+    let diff = xi.sub(predicted[i])
+    let energy = 0.5 * state.mass[i] * inv_dt2 * diff.dot(diff) +
+        0.5 * state.bond[i] * ((xi.x - state.rest[i].x) * (xi.x - state.rest[i].x) +
+            (xi.z - state.rest[i].z) * (xi.z - state.rest[i].z)) +
+        vbd_contact_energy(xi.y, top, config)
+    let total = energy
+    let begin = state.offsets[i]
+    let end = state.offsets[i + 1]
+    for k in begin..end {
+        let packed = state.incidence[k]
+        let ti = packed >> 2
+        let tet = state.tets[ti]
+        let p0 = vbd_gather_position(state, tet.n0, i, xi)
+        let p1 = vbd_gather_position(state, tet.n1, i, xi)
+        let p2 = vbd_gather_position(state, tet.n2, i, xi)
+        let p3 = vbd_gather_position(state, tet.n3, i, xi)
+        let (tet_energy, det_f) = vbd_tet_energy_f64(tet, p0, p1, p2, p3)
+        if !(det_f > 0.0) { return 1.0e30 }
+        total += tet_energy
+    }
+    total
+}
+
+priv fn vbd_vertex_update(
+    mut state: VbdOracleState,
+    predicted: [floki_math.Vec3],
+    dt: f64,
+    top: f64,
+    config: VbdOracleConfig,
+    i: u64,
+) -> bool {
+    let inv_dt2 = 1.0 / (dt * dt)
+    let weight = state.mass[i] * inv_dt2
+    let xi = state.x[i]
+    let diff = xi.sub(predicted[i])
+    let g = diff.scale(weight)
+    let h00 = weight
+    let h01 = 0.0
+    let h02 = 0.0
+    let h11 = weight
+    let h12 = 0.0
+    let h22 = weight
+    let local_energy = 0.5 * weight * diff.dot(diff)
+    let gx = g.x
+    let gy = g.y
+    let gz = g.z
+    let bond = state.bond[i]
+    if bond > 0.0 {
+        let dx = xi.x - state.rest[i].x
+        let dz = xi.z - state.rest[i].z
+        gx += bond * dx
+        gz += bond * dz
+        h00 += bond
+        h22 += bond
+        local_energy += 0.5 * bond * (dx * dx + dz * dz)
+    }
+    let gap_bottom = xi.y + config.bottom_clearance_m
+    let gap_top = top - xi.y
+    if gap_bottom <= 0.0 || gap_top <= 0.0 { return false }
+    if gap_bottom < config.contact_margin_m {
+        let inv_d = 1.0 / config.contact_margin_m
+        let (bval, bp, bpp) = vbd_unit_barrier_f64(gap_bottom * inv_d)
+        let kappa = config.contact_stiffness_j
+        gy += kappa * inv_d * bp
+        h11 += kappa * inv_d * inv_d * bpp
+        local_energy += kappa * bval
+    }
+    if gap_top < config.contact_margin_m {
+        let inv_d = 1.0 / config.contact_margin_m
+        let (bval, bp, bpp) = vbd_unit_barrier_f64(gap_top * inv_d)
+        let kappa = config.contact_stiffness_j
+        gy -= kappa * inv_d * bp
+        h11 += kappa * inv_d * inv_d * bpp
+        local_energy += kappa * bval
+    }
+    let begin = state.offsets[i]
+    let end = state.offsets[i + 1]
+    for k in begin..end {
+        let packed = state.incidence[k]
+        let ti = packed >> 2
+        let corner = packed & 3
+        let tet = state.tets[ti]
+        let p0 = vbd_gather_position(state, tet.n0, i, xi)
+        let p1 = vbd_gather_position(state, tet.n1, i, xi)
+        let p2 = vbd_gather_position(state, tet.n2, i, xi)
+        let p3 = vbd_gather_position(state, tet.n3, i, xi)
+        let ev = vbd_tet_corner_local(tet, p0, p1, p2, p3, corner)
+        if !(ev.det_f > 0.0) || !std.f64.is_finite(ev.det_f) { return false }
+        gx += ev.gx
+        gy += ev.gy
+        gz += ev.gz
+        h00 += ev.h00
+        h01 += ev.h01
+        h02 += ev.h02
+        h11 += ev.h11
+        h12 += ev.h12
+        h22 += ev.h22
+        local_energy += ev.energy
+    }
+    let (solved, dx) = vbd_solve3_f64(h00, h01, h02, h11, h12, h22, -gx, -gy, -gz)
+    if !solved { return false }
+    let slope = gx * dx.x + gy * dx.y + gz * dx.z
+    if !(slope < 0.0) { return false }
+    let alpha = 1.0
+    for _ in 0..24 {
+        let trial = xi.add(dx.scale(alpha))
+        let tb = trial.y + config.bottom_clearance_m
+        let tt = top - trial.y
+        let feasible = tb > 0.0 && tt > 0.0 && std.f64.is_finite(tb) && std.f64.is_finite(tt)
+        let energy = if feasible {
+            vbd_vertex_local_energy(state, predicted, dt, top, config, i, trial)
+        } else {
+            1.0e30
+        }
+        if feasible && energy < local_energy + 1.0e-4 * alpha * slope {
+            state.x[i] = trial
+            return true
+        }
+        alpha *= 0.5
+    }
+    false
+}
+
+priv fn vbd_solve3_f64(
+    h00: f64,
+    h01: f64,
+    h02: f64,
+    h11: f64,
+    h12: f64,
+    h22: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> (bool, floki_math.Vec3) {
+    let jitter = 0.0
+    for _ in 0..6 {
+        let a00 = h00 + jitter
+        let a11 = h11 + jitter
+        let a22 = h22 + jitter
+        if a00 > 0.0 {
+            let l00 = std.f64.sqrt(a00)
+            let l10 = h01 / l00
+            let l20 = h02 / l00
+            let d11 = a11 - l10 * l10
+            if d11 > 0.0 {
+                let l11 = std.f64.sqrt(d11)
+                let l21 = (h12 - l20 * l10) / l11
+                let d22 = a22 - l20 * l20 - l21 * l21
+                if d22 > 0.0 {
+                    let l22 = std.f64.sqrt(d22)
+                    let y0 = bx / l00
+                    let y1 = (by - l10 * y0) / l11
+                    let y2 = (bz - l20 * y0 - l21 * y1) / l22
+                    let x2 = y2 / l22
+                    let x1 = (y1 - l21 * x2) / l11
+                    let x0 = (y0 - l10 * x1 - l20 * x2) / l00
+                    return (true, floki_math.vec3(x0, x1, x2))
+                }
+            }
+        }
+        let scale = 1.0 + std.f64.abs(h00) + std.f64.abs(h11) + std.f64.abs(h22)
+        jitter = if jitter == 0.0 { 1.0e-6 * scale } else { jitter * 10.0 }
+    }
+    (false, floki_math.vec3(0.0, 0.0, 0.0))
+}
+
+priv fn vbd_total_energy(
+    state: VbdOracleState,
+    predicted: [floki_math.Vec3],
+    dt: f64,
+    top: f64,
+    config: VbdOracleConfig,
+) -> (f64, f64, f64, f64) {
+    let inv_dt2 = 1.0 / (dt * dt)
+    let energy = 0.0
+    for i in 0..state.x.len() {
+        let diff = state.x[i].sub(predicted[i])
+        energy += 0.5 * state.mass[i] * inv_dt2 * diff.dot(diff)
+        if state.bond[i] > 0.0 {
+            let dx = state.x[i].x - state.rest[i].x
+            let dz = state.x[i].z - state.rest[i].z
+            energy += 0.5 * state.bond[i] * (dx * dx + dz * dz)
+        }
+        energy += vbd_contact_energy(state.x[i].y, top, config)
+    }
+    let min_det = 1.0e30
+    let max_det = -1.0e30
+    let volume = 0.0
+    for tet in state.tets {
+        let ev = vbd_tet_energy_f64(
+            tet,
+            state.x[tet.n0],
+            state.x[tet.n1],
+            state.x[tet.n2],
+            state.x[tet.n3],
+        )
+        energy += ev.0
+        volume += tet.rest_volume * ev.1
+        if ev.1 < min_det { min_det = ev.1 }
+        if ev.1 > max_det { max_det = ev.1 }
+    }
+    (energy, min_det, max_det, volume)
+}
+
+priv fn vbd_layer_widths(state: VbdOracleState) -> Vec<f64> {
+    let layers = state.cells + 1
+    let min_x = Vec.filled<f64>(layers, 1.0e30)
+    let max_x = Vec.filled<f64>(layers, -1.0e30)
+    let spacing = state.size / state.cells.to_f64()
+    for i in 0..state.x.len() {
+        let raw = state.rest[i].y / spacing
+        let layer = std.f64.round(raw).to_u64()
+        if layer >= layers { continue }
+        let x = state.x[i].x
+        if x < min_x[layer] { min_x[layer] = x }
+        if x > max_x[layer] { max_x[layer] = x }
+    }
+    let widths = Vec.with_capacity<f64>(layers)
+    for layer in 0..layers {
+        widths.push(max_x[layer] - min_x[layer])
+    }
+    widths
+}
+
+priv fn vbd_width_pair(widths: [f64]) -> (f64, f64) {
+    let mid = 0.0
+    let edge = 0.0
+    let last = widths.len - 1
+    for k in 0..widths.len() {
+        let w = widths[k]
+        if k == 0 || k == last {
+            if w > edge { edge = w }
+        } else if w > mid {
+            mid = w
+        }
+    }
+    (mid, edge)
+}
+
+/// Run the deterministic fixed-4x4x4-cube VBD reference oracle through a
+/// 200 mm to 50 mm crush and a return rebound, recording energy per sweep.
+pub fn vbd_compression_oracle(config: VbdOracleConfig) -> VbdCompressionReport fails { Error } {
+    if config.cells_per_axis < 2 || config.cells_per_axis > 8 ||
+        !std.f64.is_finite(config.size_m) || config.size_m <= 0.0 ||
+        !std.f64.is_finite(config.youngs_modulus_pa) || config.youngs_modulus_pa <= 0.0 ||
+        !std.f64.is_finite(config.poissons_ratio) ||
+        config.poissons_ratio <= -0.99 || config.poissons_ratio >= 0.4995 ||
+        !std.f64.is_finite(config.density_kg_m3) || config.density_kg_m3 <= 0.0 ||
+        !std.f64.is_finite(config.contact_margin_m) || config.contact_margin_m <= 0.0 ||
+        !std.f64.is_finite(config.contact_stiffness_j) || config.contact_stiffness_j <= 0.0 ||
+        !std.f64.is_finite(config.platen_bond_scale) || config.platen_bond_scale < 0.0 ||
+        config.crush_steps == 0 || config.rebound_steps == 0 ||
+        config.max_sweeps_per_step == 0 ||
+        !std.f64.is_finite(config.energy_tolerance) || config.energy_tolerance <= 0.0 ||
+        !std.f64.is_finite(config.dt_s) || config.dt_s <= 0.0 ||
+        !std.f64.is_finite(config.bottom_clearance_m) || config.bottom_clearance_m < 0.0 ||
+        !std.f64.is_finite(config.final_top_platen_m) ||
+        config.final_top_platen_m <= config.bottom_clearance_m {
+        fail .InvalidParam { field: "vbd_oracle.config" }
+    }
+    let material = TetMaterial {
+        youngs_modulus_pa: config.youngs_modulus_pa,
+        poissons_ratio: config.poissons_ratio,
+        density_kg_m3: config.density_kg_m3,
+        damping_per_s: 0.0,
+    }
+    let barrier = floki_sim_core.BarrierParams.new(
+        config.contact_margin_m.to_f32(),
+        config.contact_stiffness_j.to_f32(),
+        0.0,
+        1.0,
+    ) catch { e => fail map_sim_err(e) }
+    let budget = floki_sim_core.SolverBudget.standard()
+    let body = TetSoftBody.cube_grid(
+        4001,
+        config.cells_per_axis,
+        config.cells_per_axis,
+        config.cells_per_axis,
+        floki_math.vec3(config.size_m, config.size_m, config.size_m),
+        floki_math.vec3(0.0, 0.0, 0.0),
+        material,
+        barrier,
+        budget,
+    )?
+    let n = body.positions.len()
+    let nt = body.tets.len()
+    let (mu, lambda_unused) = material.lame_params()?
+    let _ = lambda_unused
+    let spacing = config.size_m / config.cells_per_axis.to_f64()
+    let bond_k = config.platen_bond_scale * mu * spacing
+    let bond = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let rest_y = body.positions[i].y
+        if std.f64.abs(rest_y) <= 1.0e-12 ||
+            std.f64.abs(rest_y - config.size_m) <= 1.0e-12 {
+            bond[i] = bond_k
+        }
+    }
+    let offsets = Vec.filled<u64>(n + 1, 0)
+    for tet in body.tets {
+        offsets[tet.n0 + 1] += 1
+        offsets[tet.n1 + 1] += 1
+        offsets[tet.n2 + 1] += 1
+        offsets[tet.n3 + 1] += 1
+    }
+    for i in 0..n { offsets[i + 1] += offsets[i] }
+    let incidence = Vec.filled<u64>(4 * nt, 0)
+    let cursor = offsets.clone()
+    for ti in 0..nt {
+        let tet = body.tets[ti]
+        let corners: [u64; 4] = [tet.n0, tet.n1, tet.n2, tet.n3]
+        for corner in 0..4u64 {
+            let node = corners[corner]
+            let at = cursor[node]
+            incidence[at] = (ti << 2) | corner
+            cursor[node] = at + 1
+        }
+    }
+    let state = VbdOracleState {
+        rest: body.positions.clone(),
+        x: body.positions.clone(),
+        velocity: Vec.filled<floki_math.Vec3>(n, floki_math.vec3(0.0, 0.0, 0.0)),
+        mass: body.masses.clone(),
+        bond,
+        tets: body.tets.clone(),
+        offsets,
+        incidence,
+        rest_volume: body.rest_volume,
+        cells: config.cells_per_axis,
+        size: config.size_m,
+    }
+    let initial_top = config.size_m + config.bottom_clearance_m
+    let final_top = config.final_top_platen_m
+    let total_steps = config.crush_steps + config.rebound_steps
+    let steps = Vec.with_capacity<VbdOracleStep>(total_steps)
+    let predicted = Vec.filled<floki_math.Vec3>(n, floki_math.vec3(0.0, 0.0, 0.0))
+    let total_iterations = 0u64
+    let strict_energy = true
+    let crushed_positions = Vec.new<floki_math.Vec3>()
+    let rebound_positions = Vec.new<floki_math.Vec3>()
+    let crush_widths = Vec.new<f64>()
+    let crush_layers = Vec.new<f64>()
+    let gap_min = 1.0e-5
+    for step in 1..=total_steps {
+        let crushing = step <= config.crush_steps
+        let top = if crushing {
+            initial_top + (final_top - initial_top) * (step.to_f64() / config.crush_steps.to_f64())
+        } else {
+            let r = (step - config.crush_steps).to_f64() / config.rebound_steps.to_f64()
+            final_top + (initial_top - final_top) * r
+        }
+        let x_old = state.x.clone()
+        for i in 0..n {
+            predicted[i] = x_old[i].add(state.velocity[i].scale(config.dt_s))
+        }
+        for i in 0..n {
+            let p = predicted[i]
+            let y = p.y
+            let y_bottom = if y + config.bottom_clearance_m < gap_min {
+                gap_min - config.bottom_clearance_m
+            } else {
+                y
+            }
+            let y_top = if top - y_bottom < gap_min { top - gap_min } else { y_bottom }
+            state.x[i] = floki_math.vec3(p.x, y_top, p.z)
+        }
+        let (initial_energy, min_initial, max_initial, volume_initial) = vbd_total_energy(
+            state, predicted.view_of(), config.dt_s, top, config,
+        )
+        if !(min_initial > 0.0) { fail .InvertedTet { tet_idx: 0, det_f: min_initial } }
+        if !std.f64.is_finite(initial_energy) {
+            fail .NonFinite { field: "vbd_oracle.initial_energy" }
+        }
+        let energy_prev = initial_energy
+        let sweeps = 0u64
+        let min_det = min_initial
+        let max_det = max_initial
+        let volume = volume_initial
+        let step_strict = true
+        for _ in 0..config.max_sweeps_per_step {
+            let accepted = false
+            for i in 0..n {
+                if vbd_vertex_update(mut state, predicted.view_of(), config.dt_s, top, config, i) {
+                    accepted = true
+                }
+            }
+            let (energy_now, min_now, max_now, volume_now) = vbd_total_energy(
+                state, predicted.view_of(), config.dt_s, top, config,
+            )
+            if !(min_now > 0.0) { fail .InvertedTet { tet_idx: 0, det_f: min_now } }
+            if !std.f64.is_finite(energy_now) {
+                fail .NonFinite { field: "vbd_oracle.energy" }
+            }
+            if accepted && energy_now < energy_prev {
+                let decrease = energy_prev - energy_now
+                energy_prev = energy_now
+                sweeps += 1
+                min_det = min_now
+                max_det = max_now
+                volume = volume_now
+                total_iterations += 1
+                if decrease < config.energy_tolerance * (1.0 + std.f64.abs(energy_now)) {
+                    break
+                }
+            } else {
+                if accepted { step_strict = false }
+                min_det = min_now
+                max_det = max_now
+                volume = volume_now
+                break
+            }
+        }
+        if !step_strict { strict_energy = false }
+        for i in 0..n {
+            state.velocity[i] = state.x[i].sub(x_old[i]).scale(1.0 / config.dt_s)
+        }
+        let widths = vbd_layer_widths(state)
+        let (mid_width, edge_width) = vbd_width_pair(widths.view_of())
+        let lowest_y = 1.0e30
+        let highest_y = -1.0e30
+        for p in state.x {
+            if p.y < lowest_y { lowest_y = p.y }
+            if p.y > highest_y { highest_y = p.y }
+        }
+        let height = highest_y - lowest_y
+        let report = VbdOracleStep {
+            step_index: step,
+            crushing,
+            platen_top_m: top,
+            height_m: height,
+            mid_width_m: mid_width,
+            edge_width_m: edge_width,
+            volume_ratio: volume / state.rest_volume,
+            min_det_f: min_det,
+            max_det_f: max_det,
+            sweeps,
+            initial_energy,
+            final_energy: energy_prev,
+            strict_decrease: step_strict,
+        }
+        steps.push(report)
+        if step == config.crush_steps {
+            crushed_positions.append_move(state.x.clone())
+            crush_widths.append_move(widths)
+            for k in 0..(config.cells_per_axis + 1) {
+                crush_layers.push(k.to_f64() * spacing)
+            }
+        }
+        if step == total_steps {
+            rebound_positions.append_move(state.x.clone())
+        }
+    }
+    let crush_step = steps[config.crush_steps - 1].clone()
+    let rebound_step = steps[total_steps - 1].clone()
+    VbdCompressionReport {
+        nodes: n,
+        tets: nt,
+        rest_volume_m3: state.rest_volume,
+        rest_height_m: config.size_m,
+        steps,
+        crush: crush_step,
+        rebound: rebound_step,
+        crushed_positions,
+        rebound_positions,
+        crush_width_by_layer_m: crush_widths,
+        crush_layer_rest_y_m: crush_layers,
+        total_iterations,
+        strict_energy_decrease: strict_energy,
+    }
+}

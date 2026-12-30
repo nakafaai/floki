@@ -1,0 +1,1101 @@
+/// Two-Level Additive Schwarz GPU preconditioner (Dryja & Widlund 1987;
+/// Wu, Wang & Wang SIGGRAPH 2022) for vector-valued SPD soft-body systems.
+///
+/// Free vertices are partitioned into overlapping spatial patches of at most
+/// 32 nodes. Each patch owns an exact local Cholesky block solve of up to 96
+/// DOFs, and the coarse level solves a 6-DOF-per-patch rigid translation and
+/// rotation system (`B^T A B`). Flat aligned input buffers and Direct3D 12 HLSL
+/// SM 6.6 plus Metal 3 MSL emitters perform the block solves in shared memory.
+namespace floki_deformable
+
+/// Maximum nodes in one overlapping spatial patch.
+pub const SCHWARZ_MAX_PATCH_NODES: u64 = 32
+
+/// Maximum degrees of freedom in one patch (three per node).
+pub const SCHWARZ_PATCH_DOF: u64 = 96
+
+/// Packed lower-triangle words in one fixed-stride patch matrix block.
+pub const SCHWARZ_PATCH_PACKED_WORDS: u64 = 4656
+
+/// Rigid translation and rotation coarse DOFs per patch.
+pub const SCHWARZ_COARSE_DOFS_PER_PATCH: u64 = 6
+
+/// Maximum patches supported by the shared-memory coarse kernel.
+pub const SCHWARZ_MAX_PATCHES: u64 = 16
+
+/// Maximum coarse DOFs in shared memory (six per patch).
+pub const SCHWARZ_COARSE_DOF_MAX: u64 = 96
+
+/// Workgroup size shared by the Schwarz compute kernels.
+pub const SCHWARZ_THREADGROUP_SIZE: u32 = 64
+
+/// Entry point names shared by HLSL and Metal emitters.
+pub const SCHWARZ_PATCH_ENTRY: str = "floki_schwarz_patch_solve"
+pub const SCHWARZ_COARSE_ENTRY: str = "floki_schwarz_coarse_solve"
+pub const SCHWARZ_GATHER_ENTRY: str = "floki_schwarz_gather"
+
+/// One undirected graph edge of the free-vertex adjacency.
+@derive(Copy, Eq)
+pub struct SchwarzEdge {
+    pub a: u64
+    pub b: u64
+}
+
+/// Dense row-major symmetric positive-definite scalar system (`3 * vertices`).
+pub struct SchwarzSystem {
+    pub dofs: u64
+    pub values: Vec<f64>,
+}
+
+/// One overlapping patch: ordered local nodes plus its owned core subset.
+pub struct SchwarzPatch {
+    pub nodes: Vec<u64>,
+    pub owned: Vec<u64>,
+}
+
+/// Deterministic spatial patch partition of all free vertices.
+pub struct SchwarzPatchPlan {
+    pub vertex_count: u64,
+    pub max_patch_nodes: u64,
+    pub patches: Vec<SchwarzPatch>,
+    pub owner_patch: Vec<u32>,
+}
+
+/// One patch Cholesky block with both uploaded matrix and factored lower form.
+pub struct SchwarzPatchBlock {
+    pub dofs: u64,
+    pub matrix_lower: Vec<f64>,
+    pub factor_lower: Vec<f64>,
+}
+
+/// Two-level additive Schwarz preconditioner with exact patch and coarse solves.
+pub struct SchwarzPreconditioner {
+    pub plan: SchwarzPatchPlan,
+    pub positions: Vec<floki_math.Vec3>,
+    pub blocks: Vec<SchwarzPatchBlock>,
+    pub centroids: Vec<floki_math.Vec3>,
+    pub basis: Vec<f64>,
+    pub coarse_dof: u64,
+    pub coarse_matrix_lower: Vec<f64>,
+    pub coarse_factor_lower: Vec<f64>,
+}
+
+/// Flat aligned GPU upload buffers for the three Schwarz compute entry points.
+pub struct SchwarzGpuBuffers {
+    pub node_count: u32,
+    pub patch_count: u32,
+    pub coarse_dof: u32,
+    pub patch_nodes: Vec<u32>,
+    pub patch_sizes: Vec<u32>,
+    pub patch_matrix: Vec<f32>,
+    pub membership_ptr: Vec<u32>,
+    pub membership_patch: Vec<u32>,
+    pub membership_local: Vec<u32>,
+    pub node_positions: Vec<f32>,
+    pub patch_centroids: Vec<f32>,
+    pub node_owner_patch: Vec<u32>,
+    pub owned_ptr: Vec<u32>,
+    pub owned_nodes: Vec<u32>,
+    pub coarse_matrix: Vec<f32>,
+}
+
+/// Result of a preconditioned or Jacobi CG run.
+pub struct SchwarzPcgResult {
+    pub iterations: u64,
+    pub initial_residual: f64,
+    pub final_residual: f64,
+    pub residual_history: Vec<f64>,
+    pub solution: Vec<f64>,
+    pub converged: bool,
+}
+
+/// Allocate a zero dense SPD system of `dofs` scalar equations.
+pub fn SchwarzSystem.new(dofs: u64) -> SchwarzSystem fails { Error } {
+    if dofs == 0 || dofs > 1_000_000 {
+        fail .InvalidParam { field: "schwarz.dofs" }
+    }
+    SchwarzSystem { dofs, values: Vec.filled<f64>(dofs * dofs, 0.0) }
+}
+
+/// Write one matrix entry after bounds validation.
+pub fn SchwarzSystem.set(mut system: SchwarzSystem, row: u64, col: u64, value: f64) -> () fails { Error } {
+    if row >= system.dofs || col >= system.dofs || !std.f64.is_finite(value) {
+        fail .InvalidParam { field: "schwarz.matrix" }
+    }
+    system.values[row * system.dofs + col] = value
+}
+
+/// Add to one matrix entry after bounds validation.
+pub fn SchwarzSystem.add(mut system: SchwarzSystem, row: u64, col: u64, value: f64) -> () fails { Error } {
+    if row >= system.dofs || col >= system.dofs || !std.f64.is_finite(value) {
+        fail .InvalidParam { field: "schwarz.matrix" }
+    }
+    let at = row * system.dofs + col
+    system.values[at] += value
+}
+
+/// Read one matrix entry.
+pub fn SchwarzSystem.get(system: SchwarzSystem, row: u64, col: u64) -> f64 {
+    system.values[row * system.dofs + col]
+}
+
+priv fn schwarz_patch_index(i: u64, j: u64) -> u64 {
+    i * (i + 1) / 2 + j
+}
+
+/// Partition free vertices into deterministic overlapping spatial patches.
+/// Each patch has at most `max_patch_nodes` (<= 32) nodes with a unique owned
+/// core and a one-ring overlapping halo.
+pub fn schwarz_partition(
+    positions: [floki_math.Vec3],
+    edges: [SchwarzEdge],
+    max_patch_nodes: u64,
+) -> SchwarzPatchPlan fails { Error } {
+    let n = positions.len()
+    if n == 0 || max_patch_nodes == 0 || max_patch_nodes > SCHWARZ_MAX_PATCH_NODES {
+        fail .InvalidParam { field: "schwarz.partition" }
+    }
+    for p in positions {
+        if !p.is_finite() { fail .NonFinite { field: "schwarz.position" } }
+    }
+    let adjacency = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0..n { adjacency.push(Vec.new<u64>()) }
+    for e in edges {
+        if e.a >= n || e.b >= n || e.a == e.b {
+            fail .InvalidTopology { field: "schwarz.edge" }
+        }
+        adjacency[e.a].push(e.b)
+        adjacency[e.b].push(e.a)
+    }
+    for v in 0..n { adjacency[v].sort() }
+    let owner = Vec.filled<u32>(n, 0xffff_ffffu32)
+    let patches = Vec.with_capacity<SchwarzPatch>(n / std.num.max(1, max_patch_nodes / 2) + 1)
+    let core_limit = std.num.max(1, max_patch_nodes / 2)
+    for seed in 0..n {
+        if owner[seed] != 0xffff_ffffu32 { continue }
+        let patch_index = patches.len().to_u32()
+        let core = Vec.with_capacity<u64>(core_limit)
+        let queue = Vec.with_capacity<u64>(core_limit)
+        owner[seed] = patch_index
+        core.push(seed)
+        queue.push(seed)
+        let head = 0u64
+        while core.len() < core_limit && head < queue.len() {
+            let v = queue[head]
+            head += 1
+            for nb in adjacency[v] {
+                if core.len() >= core_limit { break }
+                if owner[nb] == 0xffff_ffffu32 {
+                    owner[nb] = patch_index
+                    core.push(nb)
+                    queue.push(nb)
+                }
+            }
+        }
+        // Disconnected or sparse graphs still fill bounded spatial chunks by
+        // nearest unowned distance with deterministic index tie-breaking.
+        while core.len() < core_limit {
+            let best = 0xffff_ffffu64
+            let best_d = 1.0e300
+            let seed_pos = positions[seed]
+            for cand in 0..n {
+                if owner[cand] != 0xffff_ffffu32 { continue }
+                let d = positions[cand].sub(seed_pos).dot(positions[cand].sub(seed_pos))
+                if d < best_d {
+                    best_d = d
+                    best = cand
+                }
+            }
+            if best == 0xffff_ffffu64 { break }
+            owner[best] = patch_index
+            core.push(best)
+        }
+        core.sort()
+        let halo_capacity = max_patch_nodes - core.len()
+        let halo = Vec.new<u64>()
+        if halo_capacity > 0 {
+            let candidates = Vec.new<u64>()
+            for v in core {
+                for nb in adjacency[v] {
+                    if core.contains(nb) || candidates.contains(nb) { continue }
+                    candidates.push(nb)
+                }
+            }
+            candidates.sort()
+            let take = std.num.min(candidates.len(), halo_capacity)
+            for k in 0..take { halo.push(candidates[k]) }
+        }
+        let nodes = Vec.with_capacity<u64>(core.len() + halo.len())
+        for v in core { nodes.push(v) }
+        for v in halo { nodes.push(v) }
+        patches.push(SchwarzPatch { nodes, owned: core })
+    }
+    for v in 0..n {
+        if owner[v] == 0xffff_ffffu32 {
+            fail .InvalidTopology { field: "schwarz.owner" }
+        }
+    }
+    SchwarzPatchPlan {
+        vertex_count: n,
+        max_patch_nodes,
+        patches,
+        owner_patch: owner,
+    }
+}
+
+priv fn schwarz_factor_packed(move lower: Vec<f64>, n: u64) -> Vec<f64> fails { Error } {
+    for col in 0..n {
+        for k in 0..col {
+            let lk = lower[schwarz_patch_index(col, k)]
+            lower[schwarz_patch_index(col, col)] -= lk * lk
+        }
+        let pivot_sq = lower[schwarz_patch_index(col, col)]
+        if !std.f64.is_finite(pivot_sq) || pivot_sq <= 1.0e-18 {
+            fail .InvalidParam { field: "schwarz.cholesky" }
+        }
+        let pivot = std.f64.sqrt(pivot_sq)
+        lower[schwarz_patch_index(col, col)] = pivot
+        for row in col + 1..n {
+            let mut_sum = lower[schwarz_patch_index(row, col)]
+            for k in 0..col {
+                mut_sum -= lower[schwarz_patch_index(row, k)] * lower[schwarz_patch_index(col, k)]
+            }
+            lower[schwarz_patch_index(row, col)] = mut_sum / pivot
+        }
+    }
+    lower
+}
+
+priv fn schwarz_solve_packed(lower: [f64], n: u64, rhs: [f64]) -> Vec<f64> {
+    let solution = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let mut_sum = rhs[i]
+        for j in 0..i {
+            mut_sum -= lower[schwarz_patch_index(i, j)] * solution[j]
+        }
+        solution[i] = mut_sum / lower[schwarz_patch_index(i, i)]
+    }
+    for ii in 1..=n {
+        let i = n - ii
+        let mut_sum = solution[i]
+        for j in i + 1..n {
+            mut_sum -= lower[schwarz_patch_index(j, i)] * solution[j]
+        }
+        solution[i] = mut_sum / lower[schwarz_patch_index(i, i)]
+    }
+    solution
+}
+
+/// Build the exact local Cholesky blocks and the 6-DOF coarse rigid-patch space.
+pub fn SchwarzPreconditioner.build(
+    move plan: SchwarzPatchPlan,
+    system: SchwarzSystem,
+    positions: [floki_math.Vec3],
+) -> SchwarzPreconditioner fails { Error } {
+    let n = plan.vertex_count
+    if n == 0 || positions.len() != n || system.dofs != 3 * n ||
+        plan.owner_patch.len() != n ||
+        plan.patches.len() > SCHWARZ_MAX_PATCHES {
+        fail .InvalidParam { field: "schwarz.build" }
+    }
+    let patch_count = plan.patches.len()
+    let blocks = Vec.with_capacity<SchwarzPatchBlock>(patch_count)
+    for patch in plan.patches {
+        let patch_nodes = patch.nodes.len()
+        if patch_nodes == 0 || patch_nodes > SCHWARZ_MAX_PATCH_NODES || patch.owned.is_empty() {
+            fail .InvalidTopology { field: "schwarz.patch" }
+        }
+        let m = 3 * patch_nodes
+        let matrix_lower = Vec.with_capacity<f64>(m * (m + 1) / 2)
+        for i in 0..patch_nodes {
+            let gi = patch.nodes[i]
+            for a in 0..3 {
+                for j in 0..=i {
+                    let gj = patch.nodes[j]
+                    let upper = if j == i { a } else { 2 }
+                    for b in 0..=upper {
+                        matrix_lower.push(system.get(3 * gi + a, 3 * gj + b))
+                    }
+                }
+            }
+        }
+        let factor_lower = schwarz_factor_packed(move matrix_lower.clone(), m)?
+        blocks.push(SchwarzPatchBlock { dofs: m, matrix_lower, factor_lower })
+    }
+
+    let centroids = Vec.with_capacity<floki_math.Vec3>(patch_count)
+    for patch in plan.patches {
+        let sum = floki_math.vec3(0.0, 0.0, 0.0)
+        for v in patch.owned { sum = sum.add(positions[v]) }
+        centroids.push(sum.scale(1.0 / patch.owned.len().to_f64()))
+    }
+    let coarse_dof = SCHWARZ_COARSE_DOFS_PER_PATCH * patch_count
+    if coarse_dof > SCHWARZ_COARSE_DOF_MAX {
+        fail .InvalidParam { field: "schwarz.coarse_dof" }
+    }
+    let basis = Vec.filled<f64>(n * 18, 0.0)
+    for v in 0..n {
+        let p = plan.owner_patch[v].to_u64()
+        let r = positions[v].sub(centroids[p])
+        let base = v * 18
+        for axis in 0..3 {
+            basis[base + axis * 3 + axis] = 1.0
+        }
+        // Rotation columns: e_axis x r.
+        basis[base + 3 * 3 + 0] = 0.0
+        basis[base + 3 * 3 + 1] = -r.z
+        basis[base + 3 * 3 + 2] = r.y
+        basis[base + 4 * 3 + 0] = r.z
+        basis[base + 4 * 3 + 1] = 0.0
+        basis[base + 4 * 3 + 2] = -r.x
+        basis[base + 5 * 3 + 0] = -r.y
+        basis[base + 5 * 3 + 1] = r.x
+        basis[base + 5 * 3 + 2] = 0.0
+    }
+    // B (3n x coarse_dof), then AB = A B, then coarse = B^T AB.
+    let m = system.dofs
+    let bmat = Vec.filled<f64>(m * coarse_dof, 0.0)
+    for v in 0..n {
+        let p = plan.owner_patch[v].to_u64()
+        let base = v * 18
+        for a in 0..3 {
+            let row = 3 * v + a
+            for d in 0..6 {
+                bmat[row * coarse_dof + 6 * p + d] = basis[base + d * 3 + a]
+            }
+        }
+    }
+    let ab = Vec.filled<f64>(m * coarse_dof, 0.0)
+    for row in 0..m {
+        for col in 0..coarse_dof {
+            let sum = 0.0
+            for k in 0..m {
+                let a = system.values[row * m + k]
+                if a != 0.0 { sum += a * bmat[k * coarse_dof + col] }
+            }
+            ab[row * coarse_dof + col] = sum
+        }
+    }
+    let coarse_dense = Vec.filled<f64>(coarse_dof * coarse_dof, 0.0)
+    for row in 0..coarse_dof {
+        for col in 0..=row {
+            let sum = 0.0
+            for k in 0..m {
+                sum += bmat[k * coarse_dof + row] * ab[k * coarse_dof + col]
+            }
+            coarse_dense[row * coarse_dof + col] = sum
+            coarse_dense[col * coarse_dof + row] = sum
+        }
+    }
+    let max_diag = 1.0e-12
+    for d in 0..coarse_dof {
+        let v = std.f64.abs(coarse_dense[d * coarse_dof + d])
+        if v > max_diag { max_diag = v }
+    }
+    let regularization = 1.0e-9 * max_diag
+    for d in 0..coarse_dof {
+        coarse_dense[d * coarse_dof + d] += regularization
+    }
+    let coarse_matrix_lower = Vec.with_capacity<f64>(coarse_dof * (coarse_dof + 1) / 2)
+    for i in 0..coarse_dof {
+        for j in 0..=i {
+            coarse_matrix_lower.push(coarse_dense[i * coarse_dof + j])
+        }
+    }
+    let coarse_factor_lower = schwarz_factor_packed(move coarse_matrix_lower.clone(), coarse_dof)?
+    SchwarzPreconditioner {
+        plan,
+        positions: positions.to_vec(),
+        blocks,
+        centroids,
+        basis,
+        coarse_dof,
+        coarse_matrix_lower,
+        coarse_factor_lower,
+    }
+}
+
+/// Apply the two-level additive Schwarz preconditioner to a residual vector.
+pub fn SchwarzPreconditioner.apply(preconditioner: SchwarzPreconditioner, residual: [f64]) -> Vec<f64> {
+    let dofs = preconditioner.plan.vertex_count * 3
+    let output = Vec.filled<f64>(dofs, 0.0)
+    let patch_count = preconditioner.plan.patches.len()
+    for p in 0..patch_count {
+        let patch = preconditioner.plan.patches[p]
+        let block = preconditioner.blocks[p]
+        let m = block.dofs
+        let rhs = Vec.with_capacity<f64>(m)
+        for local in 0..patch.nodes.len() {
+            let v = patch.nodes[local]
+            rhs.push(residual[3 * v])
+            rhs.push(residual[3 * v + 1])
+            rhs.push(residual[3 * v + 2])
+        }
+        let solution = schwarz_solve_packed(block.factor_lower.view_of(), m, rhs.view_of())
+        for local in 0..patch.nodes.len() {
+            let v = patch.nodes[local]
+            output[3 * v] += solution[3 * local]
+            output[3 * v + 1] += solution[3 * local + 1]
+            output[3 * v + 2] += solution[3 * local + 2]
+        }
+    }
+    let n = preconditioner.plan.vertex_count
+    let coarse_rhs = Vec.filled<f64>(preconditioner.coarse_dof, 0.0)
+    for v in 0..n {
+        let p = preconditioner.plan.owner_patch[v].to_u64()
+        let base = v * 18
+        let rx = residual[3 * v]
+        let ry = residual[3 * v + 1]
+        let rz = residual[3 * v + 2]
+        for d in 0..6 {
+            coarse_rhs[6 * p + d] += preconditioner.basis[base + d * 3] * rx +
+                preconditioner.basis[base + d * 3 + 1] * ry +
+                preconditioner.basis[base + d * 3 + 2] * rz
+        }
+    }
+    let coarse_solution = schwarz_solve_packed(
+        preconditioner.coarse_factor_lower.view_of(),
+        preconditioner.coarse_dof,
+        coarse_rhs.view_of(),
+    )
+    for v in 0..n {
+        let p = preconditioner.plan.owner_patch[v].to_u64()
+        let base = v * 18
+        for a in 0..3 {
+            let sum = 0.0
+            for d in 0..6 {
+                sum += preconditioner.basis[base + d * 3 + a] * coarse_solution[6 * p + d]
+            }
+            output[3 * v + a] += sum
+        }
+    }
+    output
+}
+
+priv fn schwarz_pad_u32(move values: Vec<u32>) -> Vec<u32> {
+    while values.len() % 4 != 0 { values.push(0u32) }
+    move values
+}
+
+priv fn schwarz_pad_f32(move values: Vec<f32>) -> Vec<f32> {
+    while values.len() % 4 != 0 { values.push(0.0f32) }
+    move values
+}
+
+/// Pack the preconditioner into flat aligned GPU upload buffers.
+pub fn SchwarzPreconditioner.pack_gpu(preconditioner: SchwarzPreconditioner) -> SchwarzGpuBuffers fails { Error } {
+    let n = preconditioner.plan.vertex_count
+    let patch_count = preconditioner.plan.patches.len()
+    if patch_count > SCHWARZ_MAX_PATCHES {
+        fail .InvalidParam { field: "schwarz.gpu_patches" }
+    }
+    let patch_nodes = Vec.filled<u32>(patch_count * SCHWARZ_MAX_PATCH_NODES, 0xffff_ffffu32)
+    let patch_sizes = Vec.filled<u32>(patch_count, 0u32)
+    let patch_matrix = Vec.filled<f32>(patch_count * SCHWARZ_PATCH_PACKED_WORDS, 0.0f32)
+    for p in 0..patch_count {
+        let patch = preconditioner.plan.patches[p]
+        let block = preconditioner.blocks[p]
+        patch_sizes[p] = patch.nodes.len().to_u32()
+        for local in 0..patch.nodes.len() {
+            patch_nodes[p * SCHWARZ_MAX_PATCH_NODES + local] = patch.nodes[local].to_u32()
+        }
+        let base = p * SCHWARZ_PATCH_PACKED_WORDS
+        for k in 0..block.matrix_lower.len() {
+            let value = block.matrix_lower[k].to_f32()
+            if !std.f32.is_finite(value) { fail .NonFinite { field: "schwarz.matrix" } }
+            patch_matrix[base + k] = value
+        }
+    }
+    let counts = Vec.filled<u32>(n, 0u32)
+    for p in 0..patch_count {
+        let patch = preconditioner.plan.patches[p]
+        for local in 0..patch.nodes.len() {
+            counts[patch.nodes[local]] += 1
+        }
+    }
+    let membership_ptr = Vec.with_capacity<u32>(n + 1)
+    membership_ptr.push(0u32)
+    for v in 0..n { membership_ptr.push(membership_ptr[v] + counts[v]) }
+    let total_memberships = membership_ptr[n].to_u64()
+    let membership_patch = Vec.filled<u32>(total_memberships, 0u32)
+    let membership_local = Vec.filled<u32>(total_memberships, 0u32)
+    let cursor = Vec.with_capacity<u32>(n)
+    for v in 0..n { cursor.push(membership_ptr[v]) }
+    for p in 0..patch_count {
+        let patch = preconditioner.plan.patches[p]
+        for local in 0..patch.nodes.len() {
+            let v = patch.nodes[local]
+            let at = cursor[v]
+            membership_patch[at] = p.to_u32()
+            membership_local[at] = local.to_u32()
+            cursor[v] = at + 1
+        }
+    }
+    let node_positions = Vec.with_capacity<f32>(n * 4)
+    let node_owner_patch = Vec.with_capacity<u32>(n)
+    for v in 0..n {
+        let pos = preconditioner.positions[v]
+        node_positions.push(pos.x.to_f32())
+        node_positions.push(pos.y.to_f32())
+        node_positions.push(pos.z.to_f32())
+        node_positions.push(0.0f32)
+        node_owner_patch.push(preconditioner.plan.owner_patch[v])
+    }
+    let patch_centroids = Vec.with_capacity<f32>(patch_count * 4)
+    let owned_ptr = Vec.with_capacity<u32>(patch_count + 1)
+    let owned_nodes = Vec.with_capacity<u32>(n)
+    owned_ptr.push(0u32)
+    for p in 0..patch_count {
+        let c = preconditioner.centroids[p]
+        patch_centroids.push(c.x.to_f32())
+        patch_centroids.push(c.y.to_f32())
+        patch_centroids.push(c.z.to_f32())
+        patch_centroids.push(0.0f32)
+        for v in preconditioner.plan.patches[p].owned {
+            owned_nodes.push(v.to_u32())
+        }
+        owned_ptr.push(owned_nodes.len().to_u32())
+    }
+    let coarse_matrix = Vec.filled<f32>(SCHWARZ_PATCH_PACKED_WORDS, 0.0f32)
+    for k in 0..preconditioner.coarse_matrix_lower.len() {
+        let value = preconditioner.coarse_matrix_lower[k].to_f32()
+        if !std.f32.is_finite(value) { fail .NonFinite { field: "schwarz.coarse_matrix" } }
+        coarse_matrix[k] = value
+    }
+    let buffers = SchwarzGpuBuffers {
+        node_count: n.to_u32(),
+        patch_count: patch_count.to_u32(),
+        coarse_dof: preconditioner.coarse_dof.to_u32(),
+        patch_nodes: schwarz_pad_u32(patch_nodes),
+        patch_sizes: schwarz_pad_u32(patch_sizes),
+        patch_matrix: schwarz_pad_f32(patch_matrix),
+        membership_ptr: schwarz_pad_u32(membership_ptr),
+        membership_patch: schwarz_pad_u32(membership_patch),
+        membership_local: schwarz_pad_u32(membership_local),
+        node_positions: schwarz_pad_f32(node_positions),
+        patch_centroids: schwarz_pad_f32(patch_centroids),
+        node_owner_patch: schwarz_pad_u32(node_owner_patch),
+        owned_ptr: schwarz_pad_u32(owned_ptr),
+        owned_nodes: schwarz_pad_u32(owned_nodes),
+        coarse_matrix: schwarz_pad_f32(coarse_matrix),
+    }
+    buffers.validate()?
+    buffers
+}
+
+/// Validate alignment, bounds, counts and finite values of the upload buffers.
+pub fn SchwarzGpuBuffers.validate(buffers: SchwarzGpuBuffers) -> () fails { Error } {
+    let n = buffers.node_count.to_u64()
+    let p = buffers.patch_count.to_u64()
+    if n == 0 || p == 0 || p > SCHWARZ_MAX_PATCHES ||
+        buffers.coarse_dof.to_u64() != p * SCHWARZ_COARSE_DOFS_PER_PATCH ||
+        buffers.coarse_dof.to_u64() > SCHWARZ_COARSE_DOF_MAX {
+        fail .InvalidParam { field: "schwarz.gpu_counts" }
+    }
+    let lengths: [u64; 15] = [
+        buffers.patch_nodes.len(), buffers.patch_sizes.len(), buffers.patch_matrix.len(),
+        buffers.membership_ptr.len(), buffers.membership_patch.len(), buffers.membership_local.len(),
+        buffers.node_positions.len(), buffers.patch_centroids.len(), buffers.node_owner_patch.len(),
+        buffers.owned_ptr.len(), buffers.owned_nodes.len(), buffers.coarse_matrix.len(),
+        0, 0, 0,
+    ]
+    for len in lengths {
+        if len % 4 != 0 { fail .InvalidTopology { field: "schwarz.alignment" } }
+    }
+    if buffers.patch_nodes.len() != p * SCHWARZ_MAX_PATCH_NODES ||
+        buffers.patch_sizes.len() < p ||
+        buffers.patch_matrix.len() != p * SCHWARZ_PATCH_PACKED_WORDS ||
+        buffers.membership_ptr.len() < n + 1 ||
+        buffers.node_positions.len() != n * 4 ||
+        buffers.patch_centroids.len() != p * 4 ||
+        buffers.node_owner_patch.len() < n ||
+        buffers.owned_ptr.len() < p + 1 ||
+        buffers.owned_nodes.len() < n ||
+        buffers.coarse_matrix.len() != SCHWARZ_PATCH_PACKED_WORDS {
+        fail .InvalidTopology { field: "schwarz.gpu_lengths" }
+    }
+    for i in 0..p {
+        if buffers.patch_sizes[i].to_u64() == 0 ||
+            buffers.patch_sizes[i].to_u64() > SCHWARZ_MAX_PATCH_NODES {
+            fail .InvalidParam { field: "schwarz.gpu_patch_size" }
+        }
+        for local in 0..buffers.patch_sizes[i].to_u64() {
+            if buffers.patch_nodes[i * SCHWARZ_MAX_PATCH_NODES + local].to_u64() >= n {
+                fail .InvalidTopology { field: "schwarz.gpu_patch_node" }
+            }
+        }
+    }
+    for i in 0..n {
+        if buffers.node_owner_patch[i].to_u64() >= p {
+            fail .InvalidTopology { field: "schwarz.gpu_owner" }
+        }
+    }
+    if buffers.membership_ptr[n] > buffers.membership_patch.len() ||
+        buffers.membership_ptr[n] > buffers.membership_local.len() {
+        fail .InvalidTopology { field: "schwarz.gpu_membership" }
+    }
+    for i in 0..buffers.patch_matrix.len() {
+        if !std.f32.is_finite(buffers.patch_matrix[i]) {
+            fail .NonFinite { field: "schwarz.patch_matrix" }
+        }
+    }
+    for i in 0..buffers.coarse_matrix.len() {
+        if !std.f32.is_finite(buffers.coarse_matrix[i]) {
+            fail .NonFinite { field: "schwarz.coarse_matrix" }
+        }
+    }
+}
+
+priv fn schwarz_matvec(system: SchwarzSystem, vector: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(system.dofs)
+    let m = system.dofs
+    for row in 0..m {
+        let sum = 0.0
+        let base = row * m
+        for col in 0..m {
+            sum += system.values[base + col] * vector[col]
+        }
+        out.push(sum)
+    }
+    out
+}
+
+priv fn schwarz_dot(a: [f64], b: [f64]) -> f64 {
+    let sum = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn schwarz_solve_jacobi(system: SchwarzSystem, r: [f64]) -> Vec<f64> {
+    let m = system.dofs
+    let z = Vec.with_capacity<f64>(m)
+    for i in 0..m {
+        let d = std.f64.max(system.values[i * m + i], 1.0e-12)
+        z.push(r[i] / d)
+    }
+    z
+}
+
+/// Jacobi-preconditioned CG on the supplied SPD system.
+pub fn schwarz_pcg_jacobi(
+    system: SchwarzSystem,
+    rhs: [f64],
+    max_iterations: u64,
+    relative_tolerance: f64,
+) -> SchwarzPcgResult fails { Error } {
+    let m = system.dofs
+    if rhs.len() != m || max_iterations == 0 || !std.f64.is_finite(relative_tolerance) ||
+        relative_tolerance <= 0.0 {
+        fail .InvalidParam { field: "schwarz.pcg" }
+    }
+    let x = Vec.filled<f64>(m, 0.0)
+    let r = Vec.with_capacity<f64>(m)
+    for i in 0..m { r.push(rhs[i]) }
+    let r0 = std.f64.sqrt(schwarz_dot(r.view_of(), r.view_of()))
+    let history = Vec.with_capacity<f64>(max_iterations + 1)
+    history.push(r0)
+    if r0 <= relative_tolerance {
+        return SchwarzPcgResult {
+            iterations: 0,
+            initial_residual: r0,
+            final_residual: r0,
+            residual_history: history,
+            solution: x,
+            converged: true,
+        }
+    }
+    let z = schwarz_solve_jacobi(system, r.view_of())
+    let p = z.clone()
+    let rz = schwarz_dot(r.view_of(), z.view_of())
+    let iterations = 0u64
+    let final_residual = r0
+    let converged = false
+    let tolerance = r0 * relative_tolerance
+    for step in 1..=max_iterations {
+        let ap = schwarz_matvec(system, p.view_of())
+        let pap = schwarz_dot(p.view_of(), ap.view_of())
+        if !(pap > 0.0) || !std.f64.is_finite(pap) {
+            fail .SolverDiverged { step }
+        }
+        let alpha = rz / pap
+        for i in 0..m {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+        }
+        let norm = std.f64.sqrt(schwarz_dot(r.view_of(), r.view_of()))
+        history.push(norm)
+        iterations = step
+        final_residual = norm
+        if norm <= tolerance {
+            converged = true
+            break
+        }
+        let z_new = schwarz_solve_jacobi(system, r.view_of())
+        let rz_new = schwarz_dot(r.view_of(), z_new.view_of())
+        let beta = rz_new / rz
+        for i in 0..m { p[i] = z_new[i] + beta * p[i] }
+        rz = rz_new
+    }
+    SchwarzPcgResult {
+        iterations,
+        initial_residual: r0,
+        final_residual,
+        residual_history: history,
+        solution: x,
+        converged,
+    }
+}
+
+/// Two-level additive Schwarz preconditioned CG on the supplied SPD system.
+pub fn schwarz_pcg_solve(
+    system: SchwarzSystem,
+    rhs: [f64],
+    preconditioner: SchwarzPreconditioner,
+    max_iterations: u64,
+    relative_tolerance: f64,
+) -> SchwarzPcgResult fails { Error } {
+    let m = system.dofs
+    if rhs.len() != m || max_iterations == 0 || !std.f64.is_finite(relative_tolerance) ||
+        relative_tolerance <= 0.0 {
+        fail .InvalidParam { field: "schwarz.pcg" }
+    }
+    let x = Vec.filled<f64>(m, 0.0)
+    let r = Vec.with_capacity<f64>(m)
+    for i in 0..m { r.push(rhs[i]) }
+    let r0 = std.f64.sqrt(schwarz_dot(r.view_of(), r.view_of()))
+    let history = Vec.with_capacity<f64>(max_iterations + 1)
+    history.push(r0)
+    if r0 <= relative_tolerance {
+        return SchwarzPcgResult {
+            iterations: 0,
+            initial_residual: r0,
+            final_residual: r0,
+            residual_history: history,
+            solution: x,
+            converged: true,
+        }
+    }
+    let z = preconditioner.apply(r.view_of())
+    let p = z.clone()
+    let rz = schwarz_dot(r.view_of(), z.view_of())
+    let iterations = 0u64
+    let final_residual = r0
+    let converged = false
+    let tolerance = r0 * relative_tolerance
+    for step in 1..=max_iterations {
+        let ap = schwarz_matvec(system, p.view_of())
+        let pap = schwarz_dot(p.view_of(), ap.view_of())
+        if !(pap > 0.0) || !std.f64.is_finite(pap) {
+            fail .SolverDiverged { step }
+        }
+        let alpha = rz / pap
+        for i in 0..m {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+        }
+        let norm = std.f64.sqrt(schwarz_dot(r.view_of(), r.view_of()))
+        history.push(norm)
+        iterations = step
+        final_residual = norm
+        if norm <= tolerance {
+            converged = true
+            break
+        }
+        let z_new = preconditioner.apply(r.view_of())
+        let rz_new = schwarz_dot(r.view_of(), z_new.view_of())
+        let beta = rz_new / rz
+        for i in 0..m { p[i] = z_new[i] + beta * p[i] }
+        rz = rz_new
+    }
+    SchwarzPcgResult {
+        iterations,
+        initial_residual: r0,
+        final_residual,
+        residual_history: history,
+        solution: x,
+        converged,
+    }
+}
+
+/// Shared scalar record declarations emitted into both shader languages.
+priv const SCHWARZ_TYPES: str = """
+struct SchwarzConfig {
+    uint node_count, patch_count, coarse_dof, reserved;
+};
+"""
+
+priv const SCHWARZ_CORE: str = """
+float schwarz_lower(uint i, uint j) {
+    return float(i * (i + 1u) / 2u + j);
+}
+"""
+
+priv const SCHWARZ_PATCH_BODY: str = """
+    if (patch >= cfg.patch_count) return;
+    SCHWARZ_GROUP float s[4656];
+    SCHWARZ_GROUP float rhs[96];
+    uint dof = 3u * patch_sizes[patch];
+    uint matrix_base = patch * 4656u;
+    for (uint k = tid; k < 4656u; k += 64u) {
+        s[k] = patch_matrix[matrix_base + k];
+    }
+    for (uint k = tid; k < dof; k += 64u) {
+        uint node = patch_nodes[patch * 32u + (k / 3u)];
+        uint axis = k % 3u;
+        float4 rr = residual[node];
+        rhs[k] = (axis == 0u) ? rr.x : ((axis == 1u) ? rr.y : rr.z);
+    }
+    SCHWARZ_SYNC;
+    for (uint col = 0u; col < dof; ++col) {
+        if (tid == 0u) {
+            uint diagIndex = col * (col + 1u) / 2u + col;
+            float diag = s[diagIndex];
+            s[diagIndex] = (diag > 0.0f) ? sqrt(diag) : 1.0e-20f;
+        }
+        SCHWARZ_SYNC;
+        float pivot = s[col * (col + 1u) / 2u + col];
+        for (uint r = col + 1u + tid; r < dof; r += 64u) {
+            uint at = r * (r + 1u) / 2u + col;
+            s[at] = s[at] / pivot;
+        }
+        SCHWARZ_SYNC;
+        for (uint r = col + 1u + tid; r < dof; r += 64u) {
+            float lrk = s[r * (r + 1u) / 2u + col];
+            for (uint j = col + 1u; j <= r; ++j) {
+                s[r * (r + 1u) / 2u + j] = s[r * (r + 1u) / 2u + j] -
+                    lrk * s[j * (j + 1u) / 2u + col];
+            }
+        }
+        SCHWARZ_SYNC;
+    }
+    if (tid == 0u) {
+        for (uint i = 0u; i < dof; ++i) {
+            float sum = rhs[i];
+            for (uint j = 0u; j < i; ++j) {
+                sum -= s[i * (i + 1u) / 2u + j] * rhs[j];
+            }
+            rhs[i] = sum / s[i * (i + 1u) / 2u + i];
+        }
+        for (uint ii = dof; ii > 0u; --ii) {
+            uint i = ii - 1u;
+            float sum = rhs[i];
+            for (uint j = i + 1u; j < dof; ++j) {
+                sum -= s[j * (j + 1u) / 2u + i] * rhs[j];
+            }
+            rhs[i] = sum / s[i * (i + 1u) / 2u + i];
+        }
+    }
+    SCHWARZ_SYNC;
+    for (uint k = tid; k < dof; k += 64u) {
+        patch_solution[patch * 96u + k] = rhs[k];
+    }
+"""
+
+priv const SCHWARZ_COARSE_BODY: str = """
+    if (group != 0u) return;
+    SCHWARZ_GROUP float s[4656];
+    SCHWARZ_GROUP float rhs[96];
+    uint dof = cfg.coarse_dof;
+    for (uint k = tid; k < 4656u; k += 64u) {
+        s[k] = coarse_matrix[k];
+    }
+    for (uint k = tid; k < dof; k += 64u) {
+        uint patch = k / 6u;
+        uint axis = k % 6u;
+        float4 centre = patch_centroids[patch];
+        float sum = 0.0f;
+        uint begin = owned_ptr[patch];
+        uint end = owned_ptr[patch + 1u];
+        for (uint e = begin; e < end; ++e) {
+            uint node = owned_nodes[e];
+            float4 pos = node_positions[node];
+            float4 rv = residual[node];
+            float rx = pos.x - centre.x;
+            float ry = pos.y - centre.y;
+            float rz = pos.z - centre.z;
+            float bx = 0.0f;
+            float by = 0.0f;
+            float bz = 0.0f;
+            if (axis == 0u) { bx = 1.0f; }
+            else if (axis == 1u) { by = 1.0f; }
+            else if (axis == 2u) { bz = 1.0f; }
+            else if (axis == 3u) { by = -rz; bz = ry; }
+            else if (axis == 4u) { bx = rz; bz = -rx; }
+            else { bx = -ry; by = rx; }
+            sum += bx * rv.x + by * rv.y + bz * rv.z;
+        }
+        rhs[k] = sum;
+    }
+    SCHWARZ_SYNC;
+    for (uint col = 0u; col < dof; ++col) {
+        if (tid == 0u) {
+            uint diagIndex = col * (col + 1u) / 2u + col;
+            float diag = s[diagIndex];
+            s[diagIndex] = (diag > 0.0f) ? sqrt(diag) : 1.0e-20f;
+        }
+        SCHWARZ_SYNC;
+        float pivot = s[col * (col + 1u) / 2u + col];
+        for (uint r = col + 1u + tid; r < dof; r += 64u) {
+            uint at = r * (r + 1u) / 2u + col;
+            s[at] = s[at] / pivot;
+        }
+        SCHWARZ_SYNC;
+        for (uint r = col + 1u + tid; r < dof; r += 64u) {
+            float lrk = s[r * (r + 1u) / 2u + col];
+            for (uint j = col + 1u; j <= r; ++j) {
+                s[r * (r + 1u) / 2u + j] = s[r * (r + 1u) / 2u + j] -
+                    lrk * s[j * (j + 1u) / 2u + col];
+            }
+        }
+        SCHWARZ_SYNC;
+    }
+    if (tid == 0u) {
+        for (uint i = 0u; i < dof; ++i) {
+            float sum = rhs[i];
+            for (uint j = 0u; j < i; ++j) {
+                sum -= s[i * (i + 1u) / 2u + j] * rhs[j];
+            }
+            rhs[i] = sum / s[i * (i + 1u) / 2u + i];
+        }
+        for (uint ii = dof; ii > 0u; --ii) {
+            uint i = ii - 1u;
+            float sum = rhs[i];
+            for (uint j = i + 1u; j < dof; ++j) {
+                sum -= s[j * (j + 1u) / 2u + i] * rhs[j];
+            }
+            rhs[i] = sum / s[i * (i + 1u) / 2u + i];
+        }
+    }
+    SCHWARZ_SYNC;
+    for (uint node = tid; node < cfg.node_count; node += 64u) {
+        uint patch = node_owner_patch[node];
+        float4 centre = patch_centroids[patch];
+        float4 pos = node_positions[node];
+        float rx = pos.x - centre.x;
+        float ry = pos.y - centre.y;
+        float rz = pos.z - centre.z;
+        uint b = patch * 6u;
+        float tx = rhs[b + 0u];
+        float ty = rhs[b + 1u];
+        float tz = rhs[b + 2u];
+        float ax = rhs[b + 3u];
+        float ay = rhs[b + 4u];
+        float az = rhs[b + 5u];
+        float ux = tx + (ay * rz - az * ry);
+        float uy = ty + (az * rx - ax * rz);
+        float uz = tz + (ax * ry - ay * rx);
+        coarse_solution[node] = float4(ux, uy, uz, 0.0f);
+    }
+"""
+
+priv const SCHWARZ_GATHER_BODY: str = """
+    if (i >= cfg.node_count) return;
+    uint begin = membership_ptr[i];
+    uint end = membership_ptr[i + 1u];
+    float4 coarse = coarse_solution[i];
+    float zx = coarse.x;
+    float zy = coarse.y;
+    float zz = coarse.z;
+    for (uint k = begin; k < end; ++k) {
+        uint patch = membership_patch[k];
+        uint local = membership_local[k];
+        uint base = patch * 96u + local * 3u;
+        zx += patch_solution[base + 0u];
+        zy += patch_solution[base + 1u];
+        zz += patch_solution[base + 2u];
+    }
+    z_out[i] = float4(zx, zy, zz, 0.0f);
+"""
+
+priv const SCHWARZ_HLSL_BINDINGS: str = """
+cbuffer SchwarzConfigBuffer : register(b0) { SchwarzConfig cfg; };
+StructuredBuffer<float4> residual : register(t0);
+StructuredBuffer<uint> patch_nodes : register(t1);
+StructuredBuffer<uint> patch_sizes : register(t2);
+StructuredBuffer<float> patch_matrix : register(t3);
+StructuredBuffer<uint> membership_ptr : register(t4);
+StructuredBuffer<uint> membership_patch : register(t5);
+StructuredBuffer<uint> membership_local : register(t6);
+StructuredBuffer<float> coarse_matrix : register(t7);
+StructuredBuffer<uint> owned_ptr : register(t8);
+StructuredBuffer<uint> owned_nodes : register(t9);
+StructuredBuffer<float4> node_positions : register(t10);
+StructuredBuffer<float4> patch_centroids : register(t11);
+StructuredBuffer<uint> node_owner_patch : register(t12);
+RWStructuredBuffer<float> patch_solution : register(u0);
+RWStructuredBuffer<float4> coarse_solution : register(u1);
+RWStructuredBuffer<float4> z_out : register(u2);
+#define SCHWARZ_GROUP groupshared
+#define SCHWARZ_SYNC GroupMemoryBarrierWithGroupSync()
+"""
+
+/// Direct3D 12 HLSL SM 6.6 translation unit for the two-level Schwarz kernels.
+pub fn schwarz_hlsl_source() -> str {
+    let source = """
+// Floki deformable two-level additive Schwarz preconditioner (Direct3D 12 cs_6_6).
+// Shared body: SCHWARZ_CORE + SCHWARZ_PATCH_BODY + SCHWARZ_COARSE_BODY + SCHWARZ_GATHER_BODY.
+"""
+    source.push(SCHWARZ_TYPES)
+    source.push("\n")
+    source.push(SCHWARZ_HLSL_BINDINGS)
+    source.push("\n")
+    source.push(SCHWARZ_CORE)
+    source.push("\n[numthreads(64, 1, 1)]\nvoid floki_schwarz_patch_solve(uint3 gid : SV_GroupThreadID, uint3 bid : SV_GroupID) {\n    uint tid = gid.x;\n    uint patch = bid.x;")
+    source.push(SCHWARZ_PATCH_BODY)
+    source.push("\n}\n[numthreads(64, 1, 1)]\nvoid floki_schwarz_coarse_solve(uint3 gid : SV_GroupThreadID, uint3 bid : SV_GroupID) {\n    uint tid = gid.x;\n    uint group = bid.x;")
+    source.push(SCHWARZ_COARSE_BODY)
+    source.push("\n}\n[numthreads(64, 1, 1)]\nvoid floki_schwarz_gather(uint3 gid : SV_DispatchThreadID) {\n    uint i = gid.x;")
+    source.push(SCHWARZ_GATHER_BODY)
+    source.push("\n}\n")
+    source
+}
+
+/// Metal 3 MSL translation unit for the two-level Schwarz kernels.
+pub fn schwarz_metal_source() -> str {
+    let source = """
+// Floki deformable two-level additive Schwarz preconditioner (Metal 3 MSL).
+// Shared body: SCHWARZ_CORE + SCHWARZ_PATCH_BODY + SCHWARZ_COARSE_BODY + SCHWARZ_GATHER_BODY.
+#include <metal_stdlib>
+using namespace metal;
+#define SCHWARZ_GROUP threadgroup
+#define SCHWARZ_SYNC threadgroup_barrier(mem_flags::mem_threadgroup)
+"""
+    source.push(SCHWARZ_TYPES)
+    source.push("\n")
+    source.push(SCHWARZ_CORE)
+    source.push("\nkernel void floki_schwarz_patch_solve(\n")
+    source.push("    constant SchwarzConfig& cfg [[buffer(0)]],\n")
+    source.push("    device const float4* residual [[buffer(1)]],\n")
+    source.push("    device const uint* patch_nodes [[buffer(2)]],\n")
+    source.push("    device const uint* patch_sizes [[buffer(3)]],\n")
+    source.push("    device const float* patch_matrix [[buffer(4)]],\n")
+    source.push("    device float* patch_solution [[buffer(5)]],\n")
+    source.push("    uint tid [[thread_index_in_threadgroup]],\n")
+    source.push("    uint patch [[threadgroup_position_in_grid]]) {")
+    source.push(SCHWARZ_PATCH_BODY)
+    source.push("\n}\nkernel void floki_schwarz_coarse_solve(\n")
+    source.push("    constant SchwarzConfig& cfg [[buffer(0)]],\n")
+    source.push("    device const float4* residual [[buffer(1)]],\n")
+    source.push("    device const float* coarse_matrix [[buffer(2)]],\n")
+    source.push("    device const uint* owned_ptr [[buffer(3)]],\n")
+    source.push("    device const uint* owned_nodes [[buffer(4)]],\n")
+    source.push("    device const float4* node_positions [[buffer(5)]],\n")
+    source.push("    device const float4* patch_centroids [[buffer(6)]],\n")
+    source.push("    device const uint* node_owner_patch [[buffer(7)]],\n")
+    source.push("    device float4* coarse_solution [[buffer(8)]],\n")
+    source.push("    uint tid [[thread_index_in_threadgroup]],\n")
+    source.push("    uint group [[threadgroup_position_in_grid]]) {")
+    source.push(SCHWARZ_COARSE_BODY)
+    source.push("\n}\nkernel void floki_schwarz_gather(\n")
+    source.push("    constant SchwarzConfig& cfg [[buffer(0)]],\n")
+    source.push("    device const uint* membership_ptr [[buffer(1)]],\n")
+    source.push("    device const uint* membership_patch [[buffer(2)]],\n")
+    source.push("    device const uint* membership_local [[buffer(3)]],\n")
+    source.push("    device const float* patch_solution [[buffer(4)]],\n")
+    source.push("    device const float4* coarse_solution [[buffer(5)]],\n")
+    source.push("    device float4* z_out [[buffer(6)]],\n")
+    source.push("    uint i [[thread_position_in_grid]]) {")
+    source.push(SCHWARZ_GATHER_BODY)
+    source.push("\n}\n")
+    source
+}
