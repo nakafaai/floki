@@ -93,7 +93,7 @@ Read exactly two events per simulated input lane, including new primaries. That 
 
 ### Run a resident emitter
 
-Use [`particle_input`](dispatch.blood) to pack a fresh pool with an explicit capacity, seed, tick count, step duration and vertex count. Supply one camera, depth image and collider atlas for the batch. The emitter clock advances before each spawn. Pass the result to [`solver_particles`](../gpu/solver_dispatch.blood) for the same shader target. Request `each_tick` when a comparison needs the intermediate slot lists and event records. Final-only readback omits those earlier frames.
+Use [`particle_input`](dispatch.blood) to pack a fresh pool with an explicit capacity, seed, tick count, step duration and vertex count. Supply one camera, depth image and collider atlas for the batch. The emitter clock advances before each spawn. Pass the result to [`solver_particles`](../gpu/solver/dispatch.blood) for the same shader target. Request `each_tick` when a comparison needs the intermediate slot lists and event records. Final-only readback omits those earlier frames.
 
 The [hardware comparisons](../cli/particle_device_tests.blood) check saturation, retirement, child activation, slot reuse and sorted draw order against a scalar run. They include a separate analytic impact and reject changed shader input.
 
