@@ -70,6 +70,11 @@ compare each captured tower and lintel state with its independent reference.
 
 ## Offline verification
 
+The [contact references](reference/impulses_tests.blood) exercise stack
+settling, angular momentum and sliding. The [bond tests](reference/thresholds_tests.blood)
+check shear and tension on both sides of yield. These helpers exist only
+in tests. They never supply state to a solver submission.
+
 Run the CPU torture suite without a GPU or host capabilities:
 
 ```sh

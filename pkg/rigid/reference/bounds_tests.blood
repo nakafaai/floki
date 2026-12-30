@@ -1,0 +1,703 @@
+namespace floki_rigid
+
+priv const REFERENCE_BROADPHASE_MORTON_MASK: u32 = 1023
+
+/// Maximum resident rigid bodies per LBVH frame (2^17 = 131,072 > 100,000).
+priv const REFERENCE_BROADPHASE_MAX_BODIES: u32 = 131072
+
+/// Collision filter masks matching `floki_sim_core` channel bits.
+priv const REFERENCE_BROADPHASE_RIGID_MASK: u32 = 0x41
+priv const REFERENCE_BROADPHASE_TERRAIN_MASK: u32 = 0x7f
+/// `float4` aligned SoA state for every rigid body. `position.w` carries
+/// inverse mass; `linear_velocity.w`/`angular_velocity.w` carry damping; the
+/// three `inv_inertia_rowN` lanes hold world-space rows of `R * diag(inv_i) *
+/// R^T`; `sleep_flags` holds `(flags, sleeping, sleep_ticks, island_id)`.
+@derive(Eq)
+priv struct ReferenceRigidBodySoA {
+    priv position: Vec<[f32; 4]>
+    priv orientation: Vec<[f32; 4]>
+    priv linear_velocity: Vec<[f32; 4]>
+    priv angular_velocity: Vec<[f32; 4]>
+    priv inv_inertia_row0: Vec<[f32; 4]>
+    priv inv_inertia_row1: Vec<[f32; 4]>
+    priv inv_inertia_row2: Vec<[f32; 4]>
+    priv sleep_flags: Vec<[u32; 4]>
+}
+
+priv fn ReferenceRigidBodySoA.new() -> ReferenceRigidBodySoA {
+    ReferenceRigidBodySoA {
+        position: Vec.new<[f32; 4]>(),
+        orientation: Vec.new<[f32; 4]>(),
+        linear_velocity: Vec.new<[f32; 4]>(),
+        angular_velocity: Vec.new<[f32; 4]>(),
+        inv_inertia_row0: Vec.new<[f32; 4]>(),
+        inv_inertia_row1: Vec.new<[f32; 4]>(),
+        inv_inertia_row2: Vec.new<[f32; 4]>(),
+        sleep_flags: Vec.new<[u32; 4]>(),
+    }
+}
+
+priv fn ReferenceRigidBodySoA.len(soa: ReferenceRigidBodySoA) -> u64 {
+    soa.position.len()
+}
+
+priv fn ReferenceRigidBodySoA.push(
+    mut soa: ReferenceRigidBodySoA,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    linear_vel: floki_math.Vec3,
+    angular_vel: floki_math.Vec3,
+    inv_mass: f64,
+    inv_inertia_local: floki_math.Vec3,
+    linear_damping: f64,
+    angular_damping: f64,
+    flags: u32,
+    sleeping: bool,
+    sleep_ticks: u32,
+    island_id: u32,
+) {
+    let q = quat_normalize(orientation)
+    let world_inv = world_inv_inertia(q, inv_inertia_local)
+    soa.position.push([
+        position.x.to_f32(), position.y.to_f32(), position.z.to_f32(), inv_mass.to_f32(),
+    ])
+    soa.orientation.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()])
+    soa.linear_velocity.push([
+        linear_vel.x.to_f32(), linear_vel.y.to_f32(), linear_vel.z.to_f32(), linear_damping.to_f32(),
+    ])
+    soa.angular_velocity.push([
+        angular_vel.x.to_f32(), angular_vel.y.to_f32(), angular_vel.z.to_f32(), angular_damping.to_f32(),
+    ])
+    soa.inv_inertia_row0.push([
+        world_inv.c0.x.to_f32(), world_inv.c1.x.to_f32(), world_inv.c2.x.to_f32(), 0.0f32,
+    ])
+    soa.inv_inertia_row1.push([
+        world_inv.c0.y.to_f32(), world_inv.c1.y.to_f32(), world_inv.c2.y.to_f32(), 0.0f32,
+    ])
+    soa.inv_inertia_row2.push([
+        world_inv.c0.z.to_f32(), world_inv.c1.z.to_f32(), world_inv.c2.z.to_f32(), 0.0f32,
+    ])
+    let body_flags = if sleeping { flags | RIGID_FLAG_SLEEPING } else { flags }
+    soa.sleep_flags.push([
+        body_flags, if sleeping { 1u32 } else { 0u32 }, sleep_ticks, island_id,
+    ])
+}
+
+/// Pack every body of an existing `RigidWorld` into the reference SoA layout.
+priv fn ReferenceRigidBodySoA.from_rigid_world(world: RigidWorld) -> ReferenceRigidBodySoA {
+    let soa = ReferenceRigidBodySoA.new()
+    for b in world.bodies {
+        let kind_flag = match b.kind {
+            .Dynamic => RIGID_FLAG_DYNAMIC,
+            .Static => RIGID_FLAG_STATIC,
+            .Kinematic => RIGID_FLAG_KINEMATIC,
+        }
+        let flags = if b.is_shard { kind_flag | RIGID_FLAG_SHARD } else { kind_flag }
+        soa.push(
+            b.position, b.orientation, b.linear_vel, b.angular_vel,
+            b.inv_mass, b.inv_inertia_local,
+            b.linear_damping, b.angular_damping,
+            flags, b.sleeping, 0u32, ISLAND_ID_STATIC,
+        )
+    }
+    soa
+}
+
+/// `float4` aligned SoA shape and material data paired with `ReferenceRigidBodySoA`.
+/// `half_extents` holds `(hx, hy, hz, bounding_radius)` for boxes/spheres/
+/// capsules and `(nx, ny, nz, offset)` for planes. `shape_params` holds
+/// `(shape_kind, collide_mask, material_id, combine_rule)`.
+@derive(Eq)
+priv struct ReferenceShapeSoA {
+    priv half_extents: Vec<[f32; 4]>
+    priv shape_params: Vec<[u32; 4]>
+    priv surface: Vec<[f32; 4]>
+}
+
+priv fn ReferenceShapeSoA.new() -> ReferenceShapeSoA {
+    ReferenceShapeSoA {
+        half_extents: Vec.new<[f32; 4]>(),
+        shape_params: Vec.new<[u32; 4]>(),
+        surface: Vec.new<[f32; 4]>(),
+    }
+}
+
+priv fn ReferenceShapeSoA.len(shapes: ReferenceShapeSoA) -> u64 {
+    shapes.half_extents.len()
+}
+
+priv fn ReferenceShapeSoA.push(
+    mut shapes: ReferenceShapeSoA,
+    shape_kind: u32,
+    extents: [f32; 4],
+    collide_mask: u32,
+    combine_rule: u32,
+    friction: f64,
+    restitution: f64,
+    density: f64,
+    angular_damping: f64,
+) {
+    shapes.half_extents.push(extents)
+    shapes.shape_params.push([shape_kind, collide_mask, 0u32, combine_rule])
+    shapes.surface.push([
+        friction.to_f32(), restitution.to_f32(), density.to_f32(), angular_damping.to_f32(),
+    ])
+}
+
+/// Pack every shape of an existing `RigidWorld` into the reference shape SoA layout.
+priv fn ReferenceShapeSoA.from_rigid_world(world: RigidWorld) -> ReferenceShapeSoA {
+    let shapes = ReferenceShapeSoA.new()
+    for b in world.bodies {
+        match b.shape {
+            .Sphere { radius } => {
+                shapes.push(
+                    SHAPE_KIND_SPHERE,
+                    [radius.to_f32(), radius.to_f32(), radius.to_f32(), radius.to_f32()],
+                    REFERENCE_BROADPHASE_RIGID_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+            .Box { half_extents } => {
+                let r = half_extents.length()
+                shapes.push(
+                    SHAPE_KIND_BOX,
+                    [half_extents.x.to_f32(), half_extents.y.to_f32(), half_extents.z.to_f32(), r.to_f32()],
+                    REFERENCE_BROADPHASE_RIGID_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+            .ConvexHull { bounding_radius, .. } => {
+                let r = bounding_radius
+                shapes.push(
+                    SHAPE_KIND_CONVEX_HULL,
+                    [r.to_f32(), r.to_f32(), r.to_f32(), r.to_f32()],
+                    REFERENCE_BROADPHASE_RIGID_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+            .StaticPlane { normal, offset } => {
+                shapes.push(
+                    SHAPE_KIND_STATIC_PLANE,
+                    [normal.x.to_f32(), normal.y.to_f32(), normal.z.to_f32(), offset.to_f32()],
+                    REFERENCE_BROADPHASE_TERRAIN_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+        }
+    }
+    shapes
+}
+
+/// Structure-of-Arrays AABB buffer fed by the swept-AABB kernel and consumed
+/// by the Morton builder and LBVH overlap query.
+@derive(Eq)
+priv struct ReferenceBroadphaseAabbSoA {
+    priv min_x: Vec<f32>
+    priv min_y: Vec<f32>
+    priv min_z: Vec<f32>
+    priv max_x: Vec<f32>
+    priv max_y: Vec<f32>
+    priv max_z: Vec<f32>
+    priv body_index: Vec<u32>
+    priv collide_mask: Vec<u32>
+}
+
+priv fn ReferenceBroadphaseAabbSoA.new() -> ReferenceBroadphaseAabbSoA {
+    ReferenceBroadphaseAabbSoA {
+        min_x: Vec.new<f32>(),
+        min_y: Vec.new<f32>(),
+        min_z: Vec.new<f32>(),
+        max_x: Vec.new<f32>(),
+        max_y: Vec.new<f32>(),
+        max_z: Vec.new<f32>(),
+        body_index: Vec.new<u32>(),
+        collide_mask: Vec.new<u32>(),
+    }
+}
+
+priv fn ReferenceBroadphaseAabbSoA.len(aabbs: ReferenceBroadphaseAabbSoA) -> u64 {
+    aabbs.min_x.len()
+}
+
+priv fn ReferenceBroadphaseAabbSoA.push(
+    mut aabbs: ReferenceBroadphaseAabbSoA,
+    lo: floki_math.Vec3,
+    hi: floki_math.Vec3,
+    body_index: u32,
+    collide_mask: u32,
+) {
+    aabbs.min_x.push(lo.x.to_f32())
+    aabbs.min_y.push(lo.y.to_f32())
+    aabbs.min_z.push(lo.z.to_f32())
+    aabbs.max_x.push(hi.x.to_f32())
+    aabbs.max_y.push(hi.y.to_f32())
+    aabbs.max_z.push(hi.z.to_f32())
+    aabbs.body_index.push(body_index)
+    aabbs.collide_mask.push(collide_mask)
+}
+
+/// Interleave low 10 bits of `value` into every third bit (Morton part1by2).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_morton_split_by_3(value: u32) -> u32 {
+    let x = value & 0x3ffu32
+    let a = (x | (x << 16u32)) & 0x0300_00ffu32
+    let b = (a | (a << 8u32)) & 0x0300_f00fu32
+    let c = (b | (b << 4u32)) & 0x030c_30c3u32
+    (c | (c << 2u32)) & 0x0924_9249u32
+}
+
+/// Encode a 30-bit 3D Morton code with X in bit 0, Y in bit 1, Z in bit 2.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_morton3d_10(x: u32, y: u32, z: u32) -> u32 {
+    let sx = reference_morton_split_by_3(x)
+    let sy = reference_morton_split_by_3(y)
+    let sz = reference_morton_split_by_3(z)
+    sx | (sy << 1u32) | (sz << 2u32)
+}
+
+/// Monotonic ordered-uint encoding of an IEEE-754 f32 so reference kernels can use
+/// atomic min/max on AABB and LBVH node bounds identically on HLSL and Metal.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_float_ordered(value: f32) -> u32 {
+    let bits = std.f32.to_bits(value)
+    if (bits & 0x8000_0000u32) != 0u32 { ~bits } else { bits | 0x8000_0000u32 }
+}
+
+/// Inverse of `reference_float_ordered`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_ordered_float(ordered: u32) -> f32 {
+    if (ordered & 0x8000_0000u32) != 0u32 {
+        std.f32.from_bits(ordered & 0x7fff_ffffu32)
+    } else {
+        std.f32.from_bits(~ordered)
+    }
+}
+
+/// Quantize `value` within `[min, min + extent]` to a 10-bit Morton coordinate.
+/// `inv_extent` is `1.0 / extent`; degenerate extents map to zero.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_morton_quantize(value: f64, min: f64, inv_extent: f64) -> u32 {
+    if !std.f64.is_finite(inv_extent) || inv_extent <= 0.0 { return 0u32 }
+    let t = std.f64.clamp((value - min) * inv_extent, 0.0, 1.0)
+    let scaled = std.f64.clamp(std.f64.floor(t * REFERENCE_BROADPHASE_MORTON_MASK.to_f64()), 0.0, REFERENCE_BROADPHASE_MORTON_MASK.to_f64())
+    scaled.to_u32()
+}
+
+/// Sorted Morton key pairing the 30-bit code with its owning body index.
+@derive(Copy, Eq, Ord)
+priv struct ReferenceMortonKey {
+    priv code: u32
+    priv body: u32
+}
+
+/// 32-byte reference LBVH node: leaf nodes carry `left = 0xffffffff` and `right =
+/// body_index`; internal nodes carry `left`/`right` child node indices.
+@repr(C)
+@derive(Copy, Eq)
+priv struct ReferenceLbvhNode {
+    priv min_x: f32
+    priv min_y: f32
+    priv min_z: f32
+    priv left: u32
+    priv max_x: f32
+    priv max_y: f32
+    priv max_z: f32
+    priv right: u32
+}
+
+/// Canonical broadphase overlap pair (`body_a < body_b`).
+@derive(Copy, Eq, Ord)
+priv struct ReferenceBroadphasePair {
+    priv body_a: u32
+    priv body_b: u32
+}
+
+/// Deterministic LBVH tree built from sorted Morton keys.
+@derive(Eq)
+priv struct ReferenceLbvhTree {
+    priv nodes: Vec<ReferenceLbvhNode>
+    priv parents: Vec<u32>
+    priv root: u32
+    priv leaf_count: u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_clz32(x: u32) -> u32 {
+    let n: u32 = 0
+    let bit = 0x8000_0000u32
+    while n < 32u32 {
+        if (x & bit) != 0u32 { break }
+        n += 1u32
+        bit = bit >> 1u32
+    }
+    n
+}
+
+/// Common leading bits of two 64-bit keys `(code << 32) | body` (0..64).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_common_prefix(a: ReferenceMortonKey, b: ReferenceMortonKey) -> u32 {
+    if a.code != b.code { return reference_clz32(a.code ^ b.code) }
+    if a.body != b.body { return 32u32 + reference_clz32(a.body ^ b.body) }
+    64u32
+}
+
+/// Deterministically sort Morton keys ascending by `(code, body)`.
+priv fn reference_sort_morton_keys(move keys: Vec<ReferenceMortonKey>) -> Vec<ReferenceMortonKey> {
+    keys.sort()
+    keys
+}
+
+/// Find the first leaf in `[0, pivot]` sharing at least `prefix` leading bits
+/// with `keys[pivot]`.
+priv fn reference_scan_range_lo(keys: [ReferenceMortonKey], pivot: u64, prefix: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = pivot
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if reference_common_prefix(keys[mid], keys[pivot]) >= prefix {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+/// Find the last leaf in `[pivot, n - 1]` sharing at least `prefix` leading
+/// bits with `keys[pivot]`.
+priv fn reference_scan_range_hi(keys: [ReferenceMortonKey], pivot: u64, prefix: u32) -> u64 {
+    let lo: u64 = pivot
+    let hi: u64 = keys.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if reference_common_prefix(keys[mid], keys[pivot]) >= prefix {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+/// Boundary leaf index between the two children of range `[lo, hi]` (`lo < hi`).
+priv fn reference_split_boundary(keys: [ReferenceMortonKey], lo: u64, hi: u64) -> u64 {
+    let delta = reference_common_prefix(keys[lo], keys[hi])
+    let left: u64 = lo
+    let right: u64 = hi
+    while left < right {
+        let mid = (left + right + 1) / 2
+        if reference_common_prefix(keys[lo], keys[mid]) > delta {
+            left = mid
+        } else {
+            right = mid - 1
+        }
+    }
+    left
+}
+
+/// Build the deterministic LBVH from sorted Morton keys and swept AABBs.
+/// Internal nodes are indexed by their split boundary (`0..n-2`), leaves by
+/// `n - 1 + leaf_index`, exactly matching the HLSL SM 6.6 / MSL kernels.
+priv fn reference_lbvh_build(keys: [ReferenceMortonKey], aabbs: ReferenceBroadphaseAabbSoA) -> ReferenceLbvhTree {
+    let n = keys.len()
+    if n == 0 {
+        return ReferenceLbvhTree {
+            nodes: Vec.new<ReferenceLbvhNode>(),
+            parents: Vec.new<u32>(),
+            root: 0u32,
+            leaf_count: 0u32,
+        }
+    }
+    let node_count = 2 * n - 1
+    let empty_node = ReferenceLbvhNode {
+        min_x: 3.4028235e38f32, min_y: 3.4028235e38f32, min_z: 3.4028235e38f32,
+        left: 0xffff_ffffu32,
+        max_x: -3.4028235e38f32, max_y: -3.4028235e38f32, max_z: -3.4028235e38f32,
+        right: 0xffff_ffffu32,
+    }
+    let nodes = Vec.filled<ReferenceLbvhNode>(node_count, empty_node)
+    let parents = Vec.filled<u32>(node_count, 0u32)
+    let leaf_base = n - 1
+
+    for i in 0..n {
+        let body = keys[i].body.to_u64()
+        let leaf_id = leaf_base + i
+        nodes[leaf_id] = ReferenceLbvhNode {
+            min_x: aabbs.min_x[body],
+            min_y: aabbs.min_y[body],
+            min_z: aabbs.min_z[body],
+            left: 0xffff_ffffu32,
+            max_x: aabbs.max_x[body],
+            max_y: aabbs.max_y[body],
+            max_z: aabbs.max_z[body],
+            right: keys[i].body,
+        }
+    }
+
+    if n == 1 {
+        parents[0] = 0u32
+        return ReferenceLbvhTree { nodes: move nodes, parents: move parents, root: 0u32, leaf_count: 1u32 }
+    }
+
+    // Each internal node owns the boundary between leaf i and leaf i + 1.
+    for i in 0..(n - 1) {
+        let delta = reference_common_prefix(keys[i], keys[i + 1])
+        let lo = reference_scan_range_lo(keys, i, delta)
+        let hi = reference_scan_range_hi(keys, i, delta)
+        let left_child = if lo == i { leaf_base + lo } else { reference_split_boundary(keys, lo, i) }
+        let right_child = if i + 1 == hi { leaf_base + i + 1 } else { reference_split_boundary(keys, i + 1, hi) }
+        nodes[i].left = left_child.to_u32()
+        nodes[i].right = right_child.to_u32()
+        parents[left_child] = i.to_u32()
+        parents[right_child] = i.to_u32()
+    }
+
+    let root = reference_split_boundary(keys, 0, n - 1)
+    parents[root] = root.to_u32()
+
+    // Propagate leaf AABBs up every parent chain (mirrors parent-pass kernel).
+    for i in 0..n {
+        let leaf_id = (leaf_base + i).to_u32()
+        let body = keys[i].body.to_u64()
+        let lx = aabbs.min_x[body]
+        let ly = aabbs.min_y[body]
+        let lz = aabbs.min_z[body]
+        let hx = aabbs.max_x[body]
+        let hy = aabbs.max_y[body]
+        let hz = aabbs.max_z[body]
+        let p = parents[leaf_id.to_u64()]
+        while true {
+            let pi = p.to_u64()
+            if lx < nodes[pi].min_x { nodes[pi].min_x = lx }
+            if ly < nodes[pi].min_y { nodes[pi].min_y = ly }
+            if lz < nodes[pi].min_z { nodes[pi].min_z = lz }
+            if hx > nodes[pi].max_x { nodes[pi].max_x = hx }
+            if hy > nodes[pi].max_y { nodes[pi].max_y = hy }
+            if hz > nodes[pi].max_z { nodes[pi].max_z = hz }
+            if pi == root { break }
+            p = parents[pi]
+        }
+    }
+
+    ReferenceLbvhTree {
+        nodes: move nodes,
+        parents: move parents,
+        root: root.to_u32(),
+        leaf_count: n.to_u32(),
+    }
+}
+
+/// Build sorted Morton keys for every body using scene bounds and the exact
+/// quantization used by the reference Morton kernel.
+priv fn reference_build_morton_keys(
+    aabbs: ReferenceBroadphaseAabbSoA,
+    min_x: f64, min_y: f64, min_z: f64,
+    max_x: f64, max_y: f64, max_z: f64,
+) -> Vec<ReferenceMortonKey> {
+    let n = aabbs.len()
+    let inv_x = if max_x > min_x { 1.0 / (max_x - min_x) } else { 0.0 }
+    let inv_y = if max_y > min_y { 1.0 / (max_y - min_y) } else { 0.0 }
+    let inv_z = if max_z > min_z { 1.0 / (max_z - min_z) } else { 0.0 }
+    let keys = Vec.with_capacity<ReferenceMortonKey>(n)
+    for i in 0..n {
+        let cx = 0.5 * (aabbs.min_x[i].to_f64() + aabbs.max_x[i].to_f64())
+        let cy = 0.5 * (aabbs.min_y[i].to_f64() + aabbs.max_y[i].to_f64())
+        let cz = 0.5 * (aabbs.min_z[i].to_f64() + aabbs.max_z[i].to_f64())
+        let qx = reference_morton_quantize(cx, min_x, inv_x)
+        let qy = reference_morton_quantize(cy, min_y, inv_y)
+        let qz = reference_morton_quantize(cz, min_z, inv_z)
+        keys.push(ReferenceMortonKey { code: reference_morton3d_10(qx, qy, qz), body: aabbs.body_index[i] })
+    }
+    keys
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_aabb_overlap(
+    aabbs: ReferenceBroadphaseAabbSoA,
+    i: u64,
+    j: u64,
+) -> bool {
+    aabbs.min_x[i] <= aabbs.max_x[j] && aabbs.max_x[i] >= aabbs.min_x[j] &&
+        aabbs.min_y[i] <= aabbs.max_y[j] && aabbs.max_y[i] >= aabbs.min_y[j] &&
+        aabbs.min_z[i] <= aabbs.max_z[j] && aabbs.max_z[i] >= aabbs.min_z[j]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reference_node_overlaps_leaf(
+    tree: ReferenceLbvhTree,
+    aabbs: ReferenceBroadphaseAabbSoA,
+    node_id: u32,
+    leaf_i: u64,
+) -> bool {
+    let node = tree.nodes[node_id.to_u64()]
+    aabbs.min_x[leaf_i] <= node.max_x && aabbs.max_x[leaf_i] >= node.min_x &&
+        aabbs.min_y[leaf_i] <= node.max_y && aabbs.max_y[leaf_i] >= node.min_y &&
+        aabbs.min_z[leaf_i] <= node.max_z && aabbs.max_z[leaf_i] >= node.min_z
+}
+
+/// Stackless parent-link LBVH overlap query mirroring the reference traversal.
+/// Emits canonical pairs sorted ascending by `(body_a, body_b)`.
+priv fn reference_lbvh_overlap_pairs(
+    tree: ReferenceLbvhTree,
+    aabbs: ReferenceBroadphaseAabbSoA,
+) -> Vec<ReferenceBroadphasePair> {
+    let pairs = Vec.new<ReferenceBroadphasePair>()
+    let n = aabbs.len()
+    if n < 2 || tree.leaf_count == 0u32 { return pairs }
+    for leaf_i in 0..n {
+        let self_body = aabbs.body_index[leaf_i]
+        let self_mask = aabbs.collide_mask[leaf_i]
+        let prev = 0xffff_ffffu32
+        let cur = tree.root
+        let done = false
+        while !done {
+            let node = tree.nodes[cur.to_u64()]
+            if node.left == 0xffff_ffffu32 {
+                let other_body = node.right
+                let other_i = other_body.to_u64()
+                if other_body > self_body && other_i < n {
+                    if (self_mask & aabbs.collide_mask[other_i]) != 0u32 &&
+                        reference_aabb_overlap(aabbs, leaf_i, other_i) {
+                        pairs.push(ReferenceBroadphasePair { body_a: self_body, body_b: other_body })
+                    }
+                }
+                if cur == tree.root {
+                    done = true
+                } else {
+                    prev = cur
+                    cur = tree.parents[cur.to_u64()]
+                }
+            } else if prev == node.right {
+                if cur == tree.root {
+                    done = true
+                } else {
+                    prev = cur
+                    cur = tree.parents[cur.to_u64()]
+                }
+            } else if prev == node.left {
+                let right = node.right
+                if reference_node_overlaps_leaf(tree, aabbs, right, leaf_i) {
+                    prev = cur
+                    cur = right
+                } else if cur == tree.root {
+                    done = true
+                } else {
+                    prev = cur
+                    cur = tree.parents[cur.to_u64()]
+                }
+            } else {
+                let left = node.left
+                if reference_node_overlaps_leaf(tree, aabbs, left, leaf_i) {
+                    prev = cur
+                    cur = left
+                } else {
+                    let right = node.right
+                    if reference_node_overlaps_leaf(tree, aabbs, right, leaf_i) {
+                        prev = cur
+                        cur = right
+                    } else if cur == tree.root {
+                        done = true
+                    } else {
+                        prev = cur
+                        cur = tree.parents[cur.to_u64()]
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort()
+    pairs
+}
+
+/// Brute-force O(n^2) AABB overlap oracle for differential verification of the
+/// LBVH query on small test scenes.
+priv fn reference_aabb_overlap_pairs_oracle(aabbs: ReferenceBroadphaseAabbSoA) -> Vec<ReferenceBroadphasePair> {
+    let pairs = Vec.new<ReferenceBroadphasePair>()
+    let n = aabbs.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = aabbs.body_index[i]
+            let b = aabbs.body_index[j]
+            if (aabbs.collide_mask[i] & aabbs.collide_mask[j]) == 0u32 { continue }
+            if reference_aabb_overlap(aabbs, i, j) {
+                if a < b {
+                    pairs.push(ReferenceBroadphasePair { body_a: a, body_b: b })
+                } else {
+                    pairs.push(ReferenceBroadphasePair { body_a: b, body_b: a })
+                }
+            }
+        }
+    }
+    pairs.sort()
+    pairs
+}
+test "Morton LBVH broadphase pairs match brute force oracle and SoA layout matches RigidWorld" {
+    assert REFERENCE_BROADPHASE_MAX_BODIES >= 100000u32
+    assert reference_morton3d_10(0u32, 0u32, 0u32) == 0u32
+    assert reference_morton3d_10(1u32, 0u32, 0u32) == 1u32
+    assert reference_morton3d_10(0u32, 1u32, 0u32) == 2u32
+    assert reference_morton3d_10(0u32, 0u32, 1u32) == 4u32
+    assert reference_morton3d_10(2u32, 0u32, 0u32) == 8u32
+    assert reference_morton3d_10(1023u32, 1023u32, 1023u32) == 0x3fff_ffffu32
+    assert reference_ordered_float(reference_float_ordered(-12.5f32)) == -12.5f32
+    assert reference_float_ordered(-2.0f32) < reference_float_ordered(-1.0f32)
+    assert reference_float_ordered(1.0f32) < reference_float_ordered(2.0f32)
+
+    let aabbs = ReferenceBroadphaseAabbSoA.new()
+    for ix in 0..6 {
+        for iy in 0..3 {
+            for iz in 0..4 {
+                let x = ix.to_f64() * 0.9 + iy.to_f64() * 0.15
+                let y = iy.to_f64() * 0.8
+                let z = iz.to_f64() * 0.85
+                let lo = floki_math.vec3(x - 0.45, y - 0.35, z - 0.4)
+                let hi = floki_math.vec3(x + 0.45, y + 0.35, z + 0.4)
+                let body_idx = aabbs.len().to_u32()
+                aabbs.push(lo, hi, body_idx, REFERENCE_BROADPHASE_RIGID_MASK)
+            }
+        }
+    }
+    let n = aabbs.len()
+    let sx_min = aabbs.min_x[0].to_f64()
+    let sy_min = aabbs.min_y[0].to_f64()
+    let sz_min = aabbs.min_z[0].to_f64()
+    let sx_max = aabbs.max_x[0].to_f64()
+    let sy_max = aabbs.max_y[0].to_f64()
+    let sz_max = aabbs.max_z[0].to_f64()
+    for i in 0..n {
+        if aabbs.min_x[i].to_f64() < sx_min { sx_min = aabbs.min_x[i].to_f64() }
+        if aabbs.min_y[i].to_f64() < sy_min { sy_min = aabbs.min_y[i].to_f64() }
+        if aabbs.min_z[i].to_f64() < sz_min { sz_min = aabbs.min_z[i].to_f64() }
+        if aabbs.max_x[i].to_f64() > sx_max { sx_max = aabbs.max_x[i].to_f64() }
+        if aabbs.max_y[i].to_f64() > sy_max { sy_max = aabbs.max_y[i].to_f64() }
+        if aabbs.max_z[i].to_f64() > sz_max { sz_max = aabbs.max_z[i].to_f64() }
+    }
+    let keys = reference_build_morton_keys(aabbs, sx_min, sy_min, sz_min, sx_max, sy_max, sz_max)
+    let sorted = reference_sort_morton_keys(move keys)
+    let tree = reference_lbvh_build(sorted.view_of(), aabbs)
+    assert tree.nodes.len() == 2 * n - 1 && tree.leaf_count == n.to_u32()
+    let lbvh_pairs = reference_lbvh_overlap_pairs(tree, aabbs)
+    let oracle_pairs = reference_aabb_overlap_pairs_oracle(aabbs)
+    assert lbvh_pairs == oracle_pairs
+    assert lbvh_pairs.len() > 10
+
+    let rw = RigidWorld.new(
+        floki_math.vec3(0.0, -9.81, 0.0),
+        floki_core.Seed { state: 17 },
+        RigidConfig {},
+        floki_sim_core.SolverBudget.standard(),
+    )?
+    let mat = RigidMaterial { restitution: 0.2, friction: 0.5, density: 1000.0, combine_rule: .Average }
+    let _ = rw.add_box(.Dynamic, floki_math.vec3(0.5, 0.3, 0.2), floki_math.vec3(1.0, 2.0, 3.0), floki_math.Quat.IDENTITY, 4.0, mat)?
+    let _ = rw.add_sphere(.Static, 0.4, floki_math.vec3(-1.0, 0.0, 0.0), 0.0, mat)?
+    let soa = ReferenceRigidBodySoA.from_rigid_world(rw)
+    let shapes = ReferenceShapeSoA.from_rigid_world(rw)
+    assert soa.len() == 2 && shapes.len() == 2
+    assert soa.position[0][0] == 1.0f32 && soa.position[0][3] == 0.25f32
+    assert soa.orientation[0][3] == 1.0f32
+    let wi = world_inv_inertia(rw.bodies[0].orientation, rw.bodies[0].inv_inertia_local)
+    assert std.f32.abs(soa.inv_inertia_row0[0][0] - wi.c0.x.to_f32()) < 1.0e-6f32
+    assert std.f32.abs(soa.inv_inertia_row1[0][1] - wi.c1.y.to_f32()) < 1.0e-6f32
+    assert soa.sleep_flags[1][0] == RIGID_FLAG_STATIC
+    assert shapes.shape_params[0][0] == SHAPE_KIND_BOX && shapes.shape_params[1][0] == SHAPE_KIND_SPHERE
+}
