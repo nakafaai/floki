@@ -4,6 +4,14 @@
 
 It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std.Unsafe`, building directly on `abi`, `floki_core`, `floki_math`, `floki_sim_core` (IPC barrier, swept-CCD broadphase, and two-way momentum coupling ledger), and `floki_cloth_xpbd` (0-ULP fast mode) with zero solver duplication.
 
+## Embed a closed surface
+
+Start with an outward-facing [triangle surface](cell/surface.blood). Each shell must close around every vertex. The volume calculation checks indices and orientation before summing signed volumes around a local origin. [Cover the mesh](cell/lattice.blood) with cubic cells and select one to eight samples per axis. The limit of 128 cells on each axis and two million cells in total includes padding.
+
+The [embedding](cell/embedding.blood) assigns a separate node to each connected solid at a shared corner. It examines the eight adjacent cells and stores only the participating components. Five tetrahedra fill each occupied cell. The sampled volume fraction scales their rest volumes and the mass distributed to the corners.
+
+Call `FiniteCellGpuMesh.validate` before using a supplied mesh. The [layout checks](cell/layout.blood) verify all 24 arrays, including their zero padding, then reconstruct the skin with both sets of weights. The [embedding tests](cell/embedding_tests.blood) include a sphere with shared poles, a 200 mm cube and two disconnected solids that touch the same grid edge.
+
 ## Bound an overlapping volume solve
 
 [Divide a mesh into patches](schwarz/partition.blood) before allocating its dense rest system. Each of at most 16 patches owns up to 16 vertices. Its remaining slots hold neighbours, for a total of 32 nodes per patch. A smaller requested width also reduces the number of vertices a patch can own. A vertex has one owner even when it participates in several solves.

@@ -1,0 +1,384 @@
+namespace floki_deformable
+
+/// Number of 32-bit words in one GPU alignment quantum (16 bytes).
+pub const FINITE_CELL_ALIGNMENT_WORDS: u64 = 4
+
+/// Sentinel virtual-node identifier used for absent correlations.
+pub const FINITE_CELL_UNUSED: u32 = 0xffff_ffffu32
+
+priv fn finite_cell_pad_f32(move values: Vec<f32>) -> Vec<f32> {
+    while values.len() % FINITE_CELL_ALIGNMENT_WORDS != 0 { values.push(0.0f32) }
+    move values
+}
+
+priv fn finite_cell_pad_u32(move values: Vec<u32>) -> Vec<u32> {
+    while values.len() % FINITE_CELL_ALIGNMENT_WORDS != 0 { values.push(0u32) }
+    move values
+}
+
+priv const FINITE_CELL_EVEN_TETS: [[u32; 4]; 5] = [
+    [1, 3, 0, 5],
+    [2, 0, 3, 6],
+    [4, 6, 5, 0],
+    [7, 5, 6, 3],
+    [0, 3, 6, 5],
+]
+
+priv const FINITE_CELL_ODD_TETS: [[u32; 4]; 5] = [
+    [0, 1, 2, 4],
+    [3, 2, 1, 7],
+    [5, 4, 7, 1],
+    [6, 7, 4, 2],
+    [1, 7, 2, 4],
+]
+
+priv fn finite_cell_barycentric(
+    p: floki_math.Vec3,
+    a: floki_math.Vec3,
+    b: floki_math.Vec3,
+    c: floki_math.Vec3,
+    d: floki_math.Vec3,
+) -> (f64, f64, f64, f64, f64) {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = d.sub(a)
+    let pv = p.sub(a)
+    let det = v0.dot(v1.cross(v2))
+    if std.f64.abs(det) <= 1.0e-24 { return (0.0, 0.0, 0.0, 0.0, -1.0) }
+    let w1 = pv.dot(v1.cross(v2)) / det
+    let w2 = v0.dot(pv.cross(v2)) / det
+    let w3 = v0.dot(v1.cross(pv)) / det
+    let w0 = 1.0 - w1 - w2 - w3
+    let lowest = std.f64.min(std.f64.min(w0, w1), std.f64.min(w2, w3))
+    (w0, w1, w2, w3, lowest)
+}
+
+/// Embed `surface` inside its regular finite-cell lattice and build the flat
+/// GPU-aligned SoA image with virtual-node splitting and skin embedding.
+pub fn FiniteCellGpuMesh.build(
+    surface: FiniteCellSurface,
+    lattice: FiniteCellLattice,
+    density_kg_m3: f64,
+) -> FiniteCellGpuMesh fails { Error } {
+    let _ = surface.volume()?
+    if !std.f64.is_finite(density_kg_m3) || density_kg_m3 <= 0.0 {
+        fail .InvalidParam { field: "finite_cell.density" }
+    }
+    let fractions = cell_sample(surface, lattice)?
+    let (components, cell_component_by_lattice) = cell_components(lattice, fractions.view_of())?
+    let total_lattice_cells = fractions.len()
+    let nx = lattice.cells_x
+    let ny = lattice.cells_y
+    let nz = lattice.cells_z
+    let h = lattice.cell_size_m
+    let h3 = h * h * h
+
+    // Inspect at most eight neighbours per corner. The offsets point into
+    // a contiguous list of only the components that actually touch it.
+    let sx = nx + 1
+    let sy = ny + 1
+    let sz = nz + 1
+    let grid_nodes = sx * sy * sz
+    let offsets = Vec.with_capacity<u32>(grid_nodes + 1)
+    let touching = Vec.with_capacity<u32>(8)
+    let node_grid_index = Vec.with_capacity<u32>(grid_nodes)
+    let node_component = Vec.with_capacity<u32>(grid_nodes)
+    let node_rest_x = Vec.with_capacity<f64>(grid_nodes)
+    let node_rest_y = Vec.with_capacity<f64>(grid_nodes)
+    let node_rest_z = Vec.with_capacity<f64>(grid_nodes)
+    let node_mass = Vec.new<f64>()
+    let virtual_splits = 0u64
+    for gz in 0..sz {
+        for gy in 0..sy {
+            for gx in 0..sx {
+                let grid_index = finite_cell_grid_corner(gx, gy, gz, sx, sy)
+                let gx_lo = if gx > 0 { gx - 1 } else { 0 }
+                let gx_hi = std.num.min(gx, nx - 1)
+                let gy_lo = if gy > 0 { gy - 1 } else { 0 }
+                let gy_hi = std.num.min(gy, ny - 1)
+                let gz_lo = if gz > 0 { gz - 1 } else { 0 }
+                let gz_hi = std.num.min(gz, nz - 1)
+                touching.clear()
+                offsets.push(node_component.len().to_u32())
+                for iz in gz_lo..=gz_hi {
+                    for iy in gy_lo..=gy_hi {
+                        for ix in gx_lo..=gx_hi {
+                            let at = finite_cell_cell_linear(ix, iy, iz, nx, ny)
+                            let id = cell_component_by_lattice[at]
+                            if id != FINITE_CELL_UNUSED && !touching.contains(id) { touching.push(id) }
+                        }
+                    }
+                }
+                touching.sort()
+                if touching.len() > 1 { virtual_splits += touching.len() - 1 }
+                for id in touching {
+                    node_grid_index.push(grid_index.to_u32())
+                    node_component.push(id)
+                    node_rest_x.push(lattice.origin.x + gx.to_f64() * h)
+                    node_rest_y.push(lattice.origin.y + gy.to_f64() * h)
+                    node_rest_z.push(lattice.origin.z + gz.to_f64() * h)
+                    node_mass.push(0.0)
+                }
+            }
+        }
+    }
+    offsets.push(node_component.len().to_u32())
+    let virtual_nodes = node_grid_index.len()
+    if virtual_nodes == 0 { fail .InvalidTopology { field: "finite_cell.no_nodes" } }
+
+    // Occupied-cell SoA, corner virtual nodes, lumped mass and five-tet subcells.
+    let cell_ordinal_by_lattice = Vec.filled<u32>(total_lattice_cells, FINITE_CELL_UNUSED)
+    let cell_lattice_index = Vec.with_capacity<u32>(total_lattice_cells)
+    let cell_center_x = Vec.new<f32>()
+    let cell_center_y = Vec.new<f32>()
+    let cell_center_z = Vec.new<f32>()
+    let cell_fraction_out = Vec.new<f32>()
+    let cell_volume_out = Vec.new<f32>()
+    let cell_component_out = Vec.new<u32>()
+    let cell_corners = Vec.new<u32>()
+    let tet_cell = Vec.new<u32>()
+    let tet_corners = Vec.new<u32>()
+    let tet_rest_volume = Vec.new<f32>()
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let linear = finite_cell_cell_linear(ix, iy, iz, nx, ny)
+                let fraction = fractions[linear]
+                if fraction <= 0.0 { continue }
+                let component = cell_component_by_lattice[linear]
+                let ordinal = cell_fraction_out.len()
+                cell_ordinal_by_lattice[linear] = ordinal.to_u32()
+                cell_lattice_index.push(linear.to_u32())
+                cell_center_x.push((lattice.origin.x + (ix.to_f64() + 0.5) * h).to_f32())
+                cell_center_y.push((lattice.origin.y + (iy.to_f64() + 0.5) * h).to_f32())
+                cell_center_z.push((lattice.origin.z + (iz.to_f64() + 0.5) * h).to_f32())
+                cell_fraction_out.push(fraction.to_f32())
+                cell_volume_out.push(h3.to_f32())
+                cell_component_out.push(component)
+                let corner_base = cell_corners.len()
+                for c in 0..8u64 {
+                    let dx = c & 1u64
+                    let dy = (c >> 1u64) & 1u64
+                    let dz = (c >> 2u64) & 1u64
+                    let grid_index = finite_cell_grid_corner(ix + dx, iy + dy, iz + dz, sx, sy)
+                    let start = offsets[grid_index].to_u64()
+                    let end = offsets[grid_index + 1].to_u64()
+                    let at = start
+                    while at < end && node_component[at] != component { at += 1 }
+                    if at == end { fail .InvalidTopology { field: "finite_cell.corner_lookup" } }
+                    let node_id = at.to_u32()
+                    cell_corners.push(node_id)
+                    node_mass[node_id.to_u64()] += fraction * h3 * density_kg_m3 / 8.0
+                }
+                let parity_even = ((ix + iy + iz) % 2) == 0
+                for local_tet in 0..5u64 {
+                    let corners = if parity_even {
+                        FINITE_CELL_EVEN_TETS[local_tet]
+                    } else {
+                        FINITE_CELL_ODD_TETS[local_tet]
+                    }
+                    let n0 = cell_corners[corner_base + corners[0].to_u64()]
+                    let n1 = cell_corners[corner_base + corners[1].to_u64()]
+                    let n2 = cell_corners[corner_base + corners[2].to_u64()]
+                    let n3 = cell_corners[corner_base + corners[3].to_u64()]
+                    tet_cell.push(ordinal.to_u32())
+                    tet_corners.push(n0)
+                    tet_corners.push(n1)
+                    tet_corners.push(n2)
+                    tet_corners.push(n3)
+                    let p0 = floki_math.vec3(
+                        node_rest_x[n0.to_u64()], node_rest_y[n0.to_u64()], node_rest_z[n0.to_u64()],
+                    )
+                    let p1 = floki_math.vec3(
+                        node_rest_x[n1.to_u64()], node_rest_y[n1.to_u64()], node_rest_z[n1.to_u64()],
+                    )
+                    let p2 = floki_math.vec3(
+                        node_rest_x[n2.to_u64()], node_rest_y[n2.to_u64()], node_rest_z[n2.to_u64()],
+                    )
+                    let p3 = floki_math.vec3(
+                        node_rest_x[n3.to_u64()], node_rest_y[n3.to_u64()], node_rest_z[n3.to_u64()],
+                    )
+                    let e1 = p1.sub(p0)
+                    let e2 = p2.sub(p0)
+                    let e3 = p3.sub(p0)
+                    let geometric = e1.dot(e2.cross(e3)) / 6.0
+                    if !std.f64.is_finite(geometric) || geometric <= 1.0e-18 { fail .InvalidTopology { field: "finite_cell.tet" } }
+                    tet_rest_volume.push((fraction * geometric).to_f32())
+                }
+            }
+        }
+    }
+    let occupied_cells = cell_fraction_out.len()
+    let tets = tet_cell.len()
+
+    // Skin-to-cell trilinear and barycentric embedding weights.
+    let skin_cell = Vec.new<u32>()
+    let skin_rest_x = Vec.new<f32>()
+    let skin_rest_y = Vec.new<f32>()
+    let skin_rest_z = Vec.new<f32>()
+    let skin_trilinear = Vec.new<f32>()
+    let skin_tet = Vec.new<u32>()
+    let skin_barycentric = Vec.new<f32>()
+    for vertex in surface.positions {
+        let fx = (vertex.x - lattice.origin.x) / h
+        let fy = (vertex.y - lattice.origin.y) / h
+        let fz = (vertex.z - lattice.origin.z) / h
+        let base_x = std.f64.floor(fx).to_i64()
+        let base_y = std.f64.floor(fy).to_i64()
+        let base_z = std.f64.floor(fz).to_i64()
+        let chosen = FINITE_CELL_UNUSED
+        let chosen_fraction = -1.0
+        let chosen_ix = 0u64
+        let chosen_iy = 0u64
+        let chosen_iz = 0u64
+        for dz in -1i64..=1i64 {
+            for dy in -1i64..=1i64 {
+                for dx in -1i64..=1i64 {
+                    let ix = base_x + dx
+                    let iy = base_y + dy
+                    let iz = base_z + dz
+                    if ix < 0 || iy < 0 || iz < 0 ||
+                        ix >= nx.to_i64() || iy >= ny.to_i64() || iz >= nz.to_i64() { continue }
+                    let ux = ix.to_u64()
+                    let uy = iy.to_u64()
+                    let uz = iz.to_u64()
+                    let lx = fx - ix.to_f64()
+                    let ly = fy - iy.to_f64()
+                    let lz = fz - iz.to_f64()
+                    if lx < -1.0e-6 || lx > 1.0 + 1.0e-6 ||
+                        ly < -1.0e-6 || ly > 1.0 + 1.0e-6 ||
+                        lz < -1.0e-6 || lz > 1.0 + 1.0e-6 { continue }
+                    let linear = finite_cell_cell_linear(ux, uy, uz, nx, ny)
+                    let fraction = fractions[linear]
+                    if fraction > chosen_fraction {
+                        chosen = linear.to_u32()
+                        chosen_fraction = fraction
+                        chosen_ix = ux
+                        chosen_iy = uy
+                        chosen_iz = uz
+                    }
+                }
+            }
+        }
+        if chosen == FINITE_CELL_UNUSED || chosen_fraction <= 0.0 {
+            fail .InvalidTopology { field: "finite_cell.skin_cell" }
+        }
+        let ordinal_u32 = cell_ordinal_by_lattice[chosen.to_u64()]
+        if ordinal_u32 == FINITE_CELL_UNUSED {
+            fail .InvalidTopology { field: "finite_cell.skin_ordinal" }
+        }
+        let cell_ordinal = ordinal_u32.to_u64()
+        let lx = std.f64.clamp(fx - chosen_ix.to_f64(), 0.0, 1.0)
+        let ly = std.f64.clamp(fy - chosen_iy.to_f64(), 0.0, 1.0)
+        let lz = std.f64.clamp(fz - chosen_iz.to_f64(), 0.0, 1.0)
+        let w0x = 1.0 - lx
+        let w0y = 1.0 - ly
+        let w0z = 1.0 - lz
+        let weights: [f64; 8] = [
+            w0x * w0y * w0z,
+            lx * w0y * w0z,
+            w0x * ly * w0z,
+            lx * ly * w0z,
+            w0x * w0y * lz,
+            lx * w0y * lz,
+            w0x * ly * lz,
+            lx * ly * lz,
+        ]
+        for w in weights { skin_trilinear.push(w.to_f32()) }
+        skin_cell.push(cell_ordinal.to_u32())
+        skin_rest_x.push(vertex.x.to_f32())
+        skin_rest_y.push(vertex.y.to_f32())
+        skin_rest_z.push(vertex.z.to_f32())
+
+        // Barycentric embedding inside the five-tet decomposition of the cell.
+        let tet_base = cell_ordinal * 5
+        let best_tet = 0u64
+        let best_lowest = -1.0e30
+        let best_w0 = 0.0
+        let best_w1 = 0.0
+        let best_w2 = 0.0
+        let best_w3 = 1.0
+        for local_tet in 0..5u64 {
+            let tet_index = tet_base + local_tet
+            let n0 = tet_corners[tet_index * 4]
+            let n1 = tet_corners[tet_index * 4 + 1]
+            let n2 = tet_corners[tet_index * 4 + 2]
+            let n3 = tet_corners[tet_index * 4 + 3]
+            let p0 = floki_math.vec3(node_rest_x[n0.to_u64()], node_rest_y[n0.to_u64()], node_rest_z[n0.to_u64()])
+            let p1 = floki_math.vec3(node_rest_x[n1.to_u64()], node_rest_y[n1.to_u64()], node_rest_z[n1.to_u64()])
+            let p2 = floki_math.vec3(node_rest_x[n2.to_u64()], node_rest_y[n2.to_u64()], node_rest_z[n2.to_u64()])
+            let p3 = floki_math.vec3(node_rest_x[n3.to_u64()], node_rest_y[n3.to_u64()], node_rest_z[n3.to_u64()])
+            let (w0, w1, w2, w3, lowest) = finite_cell_barycentric(vertex, p0, p1, p2, p3)
+            if lowest > best_lowest {
+                best_lowest = lowest
+                best_tet = tet_index
+                best_w0 = w0
+                best_w1 = w1
+                best_w2 = w2
+                best_w3 = w3
+            }
+            if lowest >= -1.0e-6 { break }
+        }
+        if best_lowest < -1.0e-6 {
+            fail .InvalidTopology { field: "finite_cell.skin_barycentric" }
+        }
+        let c0 = std.f64.max(best_w0, 0.0)
+        let c1 = std.f64.max(best_w1, 0.0)
+        let c2 = std.f64.max(best_w2, 0.0)
+        let c3 = std.f64.max(best_w3, 0.0)
+        let sum = c0 + c1 + c2 + c3
+        if sum <= 0.0 { fail .InvalidTopology { field: "finite_cell.skin_weights" } }
+        skin_tet.push(best_tet.to_u32())
+        skin_barycentric.push((c0 / sum).to_f32())
+        skin_barycentric.push((c1 / sum).to_f32())
+        skin_barycentric.push((c2 / sum).to_f32())
+        skin_barycentric.push((c3 / sum).to_f32())
+    }
+
+    let node_mass_f32 = Vec.with_capacity<f32>(virtual_nodes)
+    for m in node_mass { node_mass_f32.push(m.to_f32()) }
+    let node_rest_f32_x = Vec.with_capacity<f32>(virtual_nodes)
+    let node_rest_f32_y = Vec.with_capacity<f32>(virtual_nodes)
+    let node_rest_f32_z = Vec.with_capacity<f32>(virtual_nodes)
+    for k in 0..virtual_nodes {
+        node_rest_f32_x.push(node_rest_x[k].to_f32())
+        node_rest_f32_y.push(node_rest_y[k].to_f32())
+        node_rest_f32_z.push(node_rest_z[k].to_f32())
+    }
+
+    let mesh = FiniteCellGpuMesh {
+        lattice,
+        occupied_cells,
+        virtual_nodes,
+        components,
+        virtual_splits,
+        tets,
+        skin_vertices: surface.positions.len(),
+        cell_lattice_index: finite_cell_pad_u32(move cell_lattice_index),
+        cell_center_x: finite_cell_pad_f32(move cell_center_x),
+        cell_center_y: finite_cell_pad_f32(move cell_center_y),
+        cell_center_z: finite_cell_pad_f32(move cell_center_z),
+        cell_fraction: finite_cell_pad_f32(move cell_fraction_out),
+        cell_volume_m3: finite_cell_pad_f32(move cell_volume_out),
+        cell_component: finite_cell_pad_u32(move cell_component_out),
+        cell_corners: finite_cell_pad_u32(move cell_corners),
+        node_grid_index: finite_cell_pad_u32(move node_grid_index),
+        node_component: finite_cell_pad_u32(move node_component),
+        node_mass_kg: finite_cell_pad_f32(move node_mass_f32),
+        node_rest_x: finite_cell_pad_f32(move node_rest_f32_x),
+        node_rest_y: finite_cell_pad_f32(move node_rest_f32_y),
+        node_rest_z: finite_cell_pad_f32(move node_rest_f32_z),
+        tet_cell: finite_cell_pad_u32(move tet_cell),
+        tet_corners: finite_cell_pad_u32(move tet_corners),
+        tet_rest_volume_m3: finite_cell_pad_f32(move tet_rest_volume),
+        skin_cell: finite_cell_pad_u32(move skin_cell),
+        skin_rest_x: finite_cell_pad_f32(move skin_rest_x),
+        skin_rest_y: finite_cell_pad_f32(move skin_rest_y),
+        skin_rest_z: finite_cell_pad_f32(move skin_rest_z),
+        skin_trilinear_weights: finite_cell_pad_f32(move skin_trilinear),
+        skin_tet: finite_cell_pad_u32(move skin_tet),
+        skin_barycentric: finite_cell_pad_f32(move skin_barycentric),
+    }
+    mesh.validate()?
+    mesh
+}
