@@ -223,7 +223,9 @@ Run `./floki session --api focal_mm` to discover fields. Try `./floki session ex
 
 Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the [Blood planner](planner.blood).
 
-Run `./floki daemon --preview examples/room.json --name lab [--state FILE] [--read-only] [--port PORT] [--web-only]` to start the Phase G1 [Live Companion](../companion/README.md) bound strictly to `127.0.0.1`. It emits one JSON readiness line on stdout and serves the dark-mode responsive inspector (`GET /`), Bevy-BRP-inspired JSON-RPC 2.0 stepping/scene/telemetry/pin protocol (`POST /rpc`), SSE event stream (`GET /events`), and readiness status (`GET /health`). Pass `--port 0` for an ephemeral loopback port, `--web-only` to run headless without opening a native window, and `--read-only` to enforce a single read-only state across server config and RPC dispatch so `feedback.pin` never writes to disk.
+Run `./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only` for the [loopback inspector](../companion/README.md). Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
+
+The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 
 Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
 
