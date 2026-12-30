@@ -37,6 +37,20 @@
 - **Inverse precision.** The solver propagates coordinate roundoff through each row of the inverse Jacobian. If a rest coordinate could lie on a grid line within that axis's estimated error and solver tolerance, it checks the neighbouring cell as well. If the estimated error exceeds `sqrt(f64 epsilon)` of a grid cell on either axis, it returns `FlokiError.Invalid` with field `ocean.sample_buoyancy.ill_conditioned`. Folded or singular patches and stalled solves have separate error fields. A successful local solve does not establish global uniqueness in breaking waves.
 - **Spectral samples.** `OceanSample.jacobian` interpolates the signed spectral vertex determinants. `OceanSample.normal` interpolates the spectral normals and normalizes the result. A coarse grid can yield a valid bilinear inverse at a crest where the spectral Jacobian is negative and the normal points down.
 
+### Coupled ocean compute passes
+
+[ocean_kernels.blood](ocean_kernels.blood) exports `ocean_hlsl()` and `ocean_metal()`. Each returns one translation unit for a periodic 128 m tile with 8 to 256 samples per axis, in powers of two. Use 64 lanes per group and a storage barrier between consecutive passes, including between ticks. The four-pontoon fixture has a centred rudder, forward thrust and a moving centre of mass for the ballast trial.
+
+| Entry | Groups | Reads | Writes |
+| --- | --- | --- | --- |
+| `floki_ocean_rows` | N | Tick drive and initial Fourier modes | Eleven unnormalised row transforms |
+| `floki_ocean_columns` | N | Tick drive and rows | Height, displacement, normal, orbital velocity, Jacobian, foam, imaginary residual and frame heights |
+| `floki_ocean_vessel` | 1 | Tick drive, hull, surface and previous frame | Transformed water probes, submersions, buoyancy, slamming and updated position, orientation and velocities |
+
+Bind the drive, spectrum and hull at `t0..2` (Metal 3 to 5) as 16-byte vectors. Rebind the next 32-byte drive at each tick. The two spectrum vectors per mode hold the complex seed, angular frequency, reciprocal wave number and horizontal wave vector. The hull uses 21 vectors. Storage slots `u0..2` (Metal 6 to 8) hold complex rows (88 bytes per node), the surface (48 bytes per node) and frame history. A frame contains 128 little-endian binary32 words followed by N² row-major binary32 elevations. The first 32 words hold the clock, vessel, residual and controls. The other 96 hold eight probes covering the hull, stern, centre and two periodic images.
+
+The [ocean trials](../cli/torture_ocean.blood) advance 1,200 ticks at 240 Hz. O01 uses a 2,000 kg hull at 0.5 m static draft. O02 crosses the tile boundary. O03 through O06 encounter head, beam, following and oblique waves. O07 moves ballast to starboard and O08 drives a raised bow back into the water. The [packed verifier](../cli/torture_ocean_device.blood) checks each returned elevation, probe and six-axis step against the double-precision model at the previous returned pose. The binary32 inverse uses a 2 micrometre convergence bound. [Generator tests](ocean_kernels_tests.blood) check layouts and shared arithmetic. Hardware execution and timing require separate device records.
+
 ## Hillaire (2020) atmospheric sky, volumetric clouds, and ephemeris
 
 [atmosphere.blood](atmosphere.blood) provides:
