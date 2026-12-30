@@ -533,6 +533,30 @@ floki showcase cinema conform take --plan-sha256 PLAN optics frames sound --soun
 floki showcase cinema export excerpt.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0 --excerpt 230 80
 ```
 
+## Photograph one continuous loop
+
+Each [cycle](showcase_loop.blood) lasts 80 frames at 30 fps. Four shutter samples per picture follow a 240 Hz clock. Frame 79 leads straight into the next period. The last exposure precedes the first by the same interval as every other pair.
+
+The shutter opens around the middle of each frame. It spans 5.625 degrees for fine ink outlines, 22.5 degrees for the press and 45 degrees for the night rescue. The ram and the rubber interpolate between the same two solver states. The tow uses velocities from the surrounding 240 Hz knots.
+
+| Film | Input | Motion |
+| --- | --- | --- |
+| `harbor-loop` | `action-rpg` proof directory | The [courier](showcase_loop_harbor.blood) ducks on both passes of a suspended block. The drum makes one turn while the pennants and water follow the wind. |
+| `press-loop` | `loads.json` from `showcase physics plan` | The [press](showcase_loop_press.blood) settles the S01 specimen through three strokes. The fourth stroke must return every vertex to the same position and velocity within 1 nm and 10 nm/s. |
+| `signal-loop` | `cinema` proof directory | The [moored boats](showcase_loop_tow.blood) pull on six segments of rope. The [searchlight](showcase_loop_signal.blood) sweeps through a full turn while spray travels across the join. |
+
+Choose a film and use its input for both `plan` and `sound`. The plan binds the source and all 640 states. Use the printed digest for `PLAN` below. The [sound edit](showcase_loop_sound.blood) overlaps the ends of the recorded ambience for half a second and limits the mix with a full period of history and lookahead. Each master holds 128,000 stereo pairs at 48 kHz.
+
+```sh
+floki showcase harbor-loop plan action-rpg
+floki showcase harbor-loop sound action-rpg --plan-sha256 PLAN tide field sound
+floki showcase harbor-loop capture action-rpg --plan-sha256 PLAN optics frames 0 80 32 --enable-hardware 0
+floki showcase harbor-loop conform action-rpg --plan-sha256 PLAN optics frames sound --sound-sha256 SOUND manifest.json
+floki showcase harbor-loop export manifest.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0
+```
+
+Use the shader directory and empty frame directory described above. Substitute the digests printed by `sound` and `conform` for `SOUND` and `MANIFEST`. Capture can resume in disjoint ranges. All 80 frames must use 32 samples per pixel on the same adapter. The commands reject `--excerpt` for loops.
+
 ## Mix the recorded harbor cues
 
 The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
