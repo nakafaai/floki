@@ -1,52 +1,68 @@
 # Wheeled vehicles, aircraft flight dynamics, and Archimedes marine vessels
 
-`floki_vehicle` is a Layer 3 zero-capability (`caps: []`) Pure Blood library for land, air, and marine 6-DoF vehicle dynamics built on `floki_core`, `floki_math`, `floki_rigid`, and `floki_graph`. All modules use double-precision (`f64`) rigid-body integration, validate physical parameters strictly with `floki_core.FlokiError`, export `floki_graph.TransformMm` / `CellCoord` world-partition poses, and produce bit-exact BLAKE3 replay digests.
+`floki_vehicle` is a [Layer 4](../../docs/adr/0002-unified-game-cinema-companion.md) Pure Blood library with no host capabilities. Its procedural APIs integrate wheeled chassis, aircraft and vessels in double precision. They use `floki_core`, `floki_math`, `floki_rigid` and `floki_graph` for errors, geometry, rigid-body operations and world-partition poses.
+
+Callers supply the step duration, controls and environmental samples. The tests exercise 240 Hz stepping and longer flight and marine trajectories at 120 Hz. Tracked vehicles are outside this package’s scope. The [game driving controller](../game/interact.blood) uses its own bicycle model.
 
 ## Coordinate convention
 
-All vehicle domains share Floki's right-handed Y-up body frame:
+All three domains use Floki's right-handed Y-up body frame.
 
 - `+X` forward (nose / bow), `+Y` up (roof / dorsal / deck), `+Z` right (starboard).
-- Positive pitch (`+Z`) raises the nose/bow; positive roll (`+X`) drops the right/starboard side; positive yaw (`+Y`) turns left (`-Z`), and negative yaw turns right/starboard (`+Z`).
+- Positive pitch (`+Z`) raises the nose or bow. Positive roll (`+X`) drops the right side. Positive yaw (`+Y`) turns left (`-Z`), and negative yaw turns right (`+Z`).
 
 ## Pacejka MF5.2 / PAC2002 combined-slip tire model
 
-[tire.blood](tire.blood) implements pure-slip and combined-slip tire forces (`TireParams`, `TireContactState`, `TireForces`, `SurfaceKind`):
+[tire.blood](tire.blood) implements pure-slip and combined-slip tire forces (`TireParams`, `TireContactState`, `TireForces`, `SurfaceKind`).
 
 - Pure longitudinal `F_x0(kappa, F_z)` and pure lateral `F_y0(alpha, F_z)` Magic Formula curves with vertical load sensitivity `mu(F_z)` and surface friction/rolling-resistance multipliers (`Asphalt`, `WetAsphalt`, `Gravel`, `Snow`, `Ice`).
 - PAC2002 cosine combined-slip weighting (`G_xa`, `G_yk`) paired with strict friction-ellipse enforcement (`sqrt((F_x/D_x)^2 + (F_y/D_y)^2) <= 1.0`).
-- Exponential relaxation-length transient slip lag and low-speed velocity floor (`v_denom = max(|v_x|, low_speed_epsilon_mps)`) for zero-oscillation braking to standstill, plus pneumatic-trail self-aligning torque `M_z`.
-- Presets: `TireParams.sport_asphalt()`, `TireParams.offroad_allterrain()`, and `TireParams.drift_street()`.
+- Exponential relaxation-length transient slip lag and low-speed velocity floor (`v_denom = max(|v_x|, low_speed_epsilon_mps)`) for braking near standstill, plus pneumatic-trail self-aligning torque `M_z`.
+- Both shape factors must be in `(0, 2]` so the pure curves retain the sign of slip. An axis with at most `1e-12 N` of grip transmits no combined force, including viscous damping.
+- The three presets are `TireParams.sport_asphalt()`, `TireParams.offroad_allterrain()`, and `TireParams.drift_street()`.
 
 ## Multi-wheel suspension, drivetrain, differential, and ABS/TCS/ESC
 
-[wheeled.blood](wheeled.blood) provides a 6-DoF N-wheel vehicle solver (`WheeledVehicleConfig`, `WheelSpec`, `WheelState`, `DrivetrainConfig`, `DifferentialKind`, `VehicleInput`, `WheeledVehicle`, `GroundSample`):
+[wheeled.blood](wheeled.blood) provides a 6-DoF N-wheel vehicle solver (`WheeledVehicleConfig`, `WheelSpec`, `WheelState`, `DrivetrainConfig`, `DifferentialKind`, `VehicleInput`, `WheeledVehicle`, `GroundSample`).
 
 - Arbitrary N-wheel topologies with presets for 4-wheel RWD sedan (`sport_sedan_4w`), 6x6 truck (`truck_6x6`), 8x8 armored carrier (`armored_8x8`), and 2-wheel motorcycle (`motorcycle_2w`).
 - Asymmetric bump/rebound spring-damper struts, progressive bump-stops, axle anti-roll bars, and Ackermann steering geometry (`atan(L / (R +/- W/2))`).
-- Piecewise-linear RPM torque curve, implicitly-damped clutch, automatic/manual multi-gear transmission with shift hysteresis, `Open` / `LimitedSlip` / `Locked` differentials, and unconditionally stable semi-implicit wheel angular inertia integration.
-- Per-wheel ABS anti-lock brake modulation, TCS traction-slip throttle/brake intervention, ESC yaw-rate differential braking, and arbitrary `floki_math.Vec3 -> GroundSample` terrain callbacks or pre-sampled batches.
+- Piecewise-linear RPM torque curve, implicitly-damped clutch, automatic/manual multi-gear transmission with shift hysteresis, `Open` / `LimitedSlip` / `Locked` differentials, and semi-implicit wheel spin. Limited-slip coupling uses bounded implicit pair impulses. Locked wheels share a momentum-weighted axle speed before phase integration.
+- The clutch and driven wheels solve together. Transmission efficiency follows signed power at the final mean driven-wheel speed, including rollback in either gear direction. At zero speed the gearbox can hold the axle within the two directional torque bounds without transmitting power. The engine’s idle and redline limits apply after the coupling solve.
+- Each loaded tire uses a share of chassis mass and rotational inertia to bound the longitudinal impulse at rolling speed, including after the tire force peak.
+- ABS limits brake torque, TCS measures driven slip along travel, and ESC selects wheels by braking moment in forward and reverse. The final longitudinal force uses the remaining friction ellipse at the evaluated lateral force. Its reaction drives wheel spin. Rolling resistance acts once on the chassis.
+- Terrain callbacks and pre-sampled batches supply a local tangent plane per strut. Compression rate includes the rotating strut direction. Rejected steps preserve the vehicle state.
 
 ## Multi-surface aircraft aerodynamics and 6-DoF RK4 flight dynamics
 
-[aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`):
+[aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`).
 
 - International Standard Atmosphere (`isa_air_density`) covering troposphere lapse and lower-stratosphere exponential decay.
 - Local panel airspeed `v_local = v_cm + omega x r_cp - v_wind`, exact angle of attack `alpha = atan2(-v_up, v_forward)`, pre-stall `2*pi` linear lift slope, smooth stall break, post-stall flat-plate `sin(2*alpha)` lift, induced drag `C_L^2 / (pi * AR * e)`, parasitic drag `C_D0`, and control surface deflections (ailerons, elevator, rudder, flaps).
 - Jet and constant-power propeller thrust lapse with altitude, straight-and-level cruise trim solver (`compute_level_trim`), and 4th-order Runge-Kutta (RK4) 6-DoF integration with quaternion renormalization.
+- Trim refines pitch, elevator and throttle in still air until the coupled force and moment residuals converge. It rejects solutions whose net force or torque magnitude exceeds `1e-7` of weight or weight times one metre, respectively. It does not adjust lateral controls.
+- The trainer tests distinguish a nose-down pitch response from recovery. At 120 and 240 Hz they start recovery with both main wings stalled, restore cruise airspeed under power and check both wings for three seconds after returning to trim.
 
 ## Archimedes marine buoyancy and hydrodynamics
 
-[marine.blood](marine.blood) provides pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`):
+[marine.blood](marine.blood) provides pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`).
 
 - Wave surface abstraction (`WaterSurfaceSample` with height, normal, and orbital velocity) plus progressive gravity-wave helper (`plane_wave`).
-- Archimedes buoyancy `F_b = rho_water * V_submerged * g` applied at the live Center of Buoyancy for authentic metacentric roll and pitch righting torque, paired with exact waterline triangle clipping (`evaluate_submerged_triangle`, `evaluate_hull_mesh_buoyancy`).
-- Quadratic anisotropic hull drag with strong lateral keel resistance, wave re-entry slamming impact damping, wetted angular damping, and submerged propeller thrust with propwash-coupled stern rudder steering.
+- Pontoons use submerged cell volumes, anisotropic drag and entry damping. Closed, outward-wound meshes use signed tetrahedra when the entire hull lies below the lowest water sample. Partial immersion uses signed vertical columns for volume and all three first moments. Upward buoyancy acts at the displaced-volume centroid. Mixed hulls add the two contributions, so model distinct volumes.
+- `step_with_water` samples the three corners and three edge midpoints of each triangle. [Water mesh integration](water_mesh.blood) triangulates the projected samples into one piecewise-linear height field shared by overlapping panels. The sweep sorts horizontal coordinates and resolves turns with exact orientation signs before omitting triangles too thin to distinguish at projection precision. Panel bounds and edge clipping allow for rotation roundoff. Volume and buoyancy moments use the shared water surface even for steep walls, so raising water above an already submerged column adds no displacement. Subdivide the hull to resolve shorter waves. `step_with_samples` accepts one sample per pontoon followed by optional groups of six per triangle (A, B, C, AB, BC, CA). Repeated horizontal locations must agree on height. Without these groups the stern sample defines uniform mesh water.
+- Mesh resistance uses dynamic pressure on leading panels. If a panel’s projected area can lose half or more of its precision, the solver clips its four subtriangles directly in 3D for wetted area, drag and entry. This uses only the panel’s six samples and counts wall pressure once even if the horizontal projection disappears. The relative velocity at each clipped centroid accounts for local water flow, hull translation and hull rotation. Newly wet area adds normal momentum flux estimated from the previous depth on the local tangent plane. This is a panel approximation without skin friction or a wake solver.
+- Both representations support wetted angular damping, submerged propeller thrust and a propwash-coupled stern rudder. Drag, water entry and angular damping share one impulse limit based on their work relative to the water and the hull’s translational and rotational inertia.
+
+## Replay
+
+[replay.blood](replay.blood) defines a versioned BLAKE3 identity for each vehicle domain. The digest includes the ordered configuration, simulation clock, motion, controller state, wind, contact history and telemetry as applicable. It encodes binary64 values in little-endian order and normalizes signed zero. Version 2 changes the previous digest values. Record control inputs, terrain and water samples separately to reproduce future steps.
 
 ## Verification
 
-Run the vehicle unit and physics verification suite after syncing the workspace with `blood --frozen check`:
+From the workspace root, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results and run the native vehicle suite.
 
 ```sh
-blood --frozen --read-only-store test pkg/vehicle --release --engine native
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store test --release --engine native pkg/vehicle
 ```

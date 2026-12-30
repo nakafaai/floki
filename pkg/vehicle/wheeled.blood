@@ -890,48 +890,6 @@ pub fn WheeledVehicle.world_cell(v: WheeledVehicle, cell_size_mm: i64) -> floki_
     floki_graph.cell_of_point(tf.pos_mm, cell_size_mm)?
 }
 
-priv fn push_f64_canonical(mut buf: std.bytes.Bytes, x: f64) {
-    let c = if x == 0.0 { 0.0 } else { x }
-    buf.push_u64_le(std.f64.to_bits(c))
-}
-
-priv fn push_vec3_canonical(mut buf: std.bytes.Bytes, v: floki_math.Vec3) {
-    push_f64_canonical(mut buf, v.x)
-    push_f64_canonical(mut buf, v.y)
-    push_f64_canonical(mut buf, v.z)
-}
-
-/// Compute a bit-exact deterministic 64-character BLAKE3 hex digest of the full vehicle state.
-pub fn WheeledVehicle.blake3_hex(v: WheeledVehicle) -> str {
-    let buf = std.bytes.Bytes.with_capacity(256 + v.wheels.len() * 80)
-    push_vec3_canonical(mut buf, v.position)
-    push_f64_canonical(mut buf, v.orientation.x)
-    push_f64_canonical(mut buf, v.orientation.y)
-    push_f64_canonical(mut buf, v.orientation.z)
-    push_f64_canonical(mut buf, v.orientation.w)
-    push_vec3_canonical(mut buf, v.linear_vel)
-    push_vec3_canonical(mut buf, v.angular_vel)
-    push_f64_canonical(mut buf, v.engine_rpm)
-    buf.push_u32_le(v.current_gear.cast_unsigned())
-    push_f64_canonical(mut buf, v.shift_cooldown_s)
-    push_f64_canonical(mut buf, v.tcs_throttle_cut)
-    buf.push_u64_le(v.step_count)
-    for w in v.wheels {
-        buf.push_byte(if w.grounded { 1 } else { 0 })
-        push_f64_canonical(mut buf, w.compression_m)
-        push_f64_canonical(mut buf, w.suspension_force_n)
-        push_f64_canonical(mut buf, w.steer_angle_rad)
-        push_f64_canonical(mut buf, w.angular_vel_rad_s)
-        push_f64_canonical(mut buf, w.slip_ratio)
-        push_f64_canonical(mut buf, w.slip_angle_rad)
-        push_f64_canonical(mut buf, w.tire_forces.longitudinal_force_n)
-        push_f64_canonical(mut buf, w.tire_forces.lateral_force_n)
-        buf.push_byte(if w.abs_active { 1 } else { 0 })
-        buf.push_byte(if w.tcs_active { 1 } else { 0 })
-    }
-    std.enc.hex_str(std.hash.blake3(buf.view_of()))
-}
-
 /// Step the wheeled vehicle on a flat horizontal surface at `ground_y_m`.
 pub fn WheeledVehicle.step_flat(
     mut v: WheeledVehicle,
@@ -969,6 +927,243 @@ priv fn project_onto_plane_unit(dir: floki_math.Vec3, normal: floki_math.Vec3, f
     if std.f64.is_finite(len) && len > 1.0e-9 { proj.scale(1.0 / len) } else { fallback }
 }
 
+priv struct WheelContact {
+    priv forward: floki_math.Vec3
+    priv right: floki_math.Vec3
+    priv state: TireContactState
+    priv forces: TireForces
+    priv direction: f64
+    priv drive_slip: f64
+}
+
+// Linearized contact at fixed lateral force. The longitudinal interval is
+// the remaining ellipse chord. Solving on it keeps the reaction used by
+// the chassis identical to the angular impulse applied to the wheel.
+@derive(Copy)
+priv struct SpinBalance {
+    priv omega: f64
+    priv inertia_rate: f64
+    priv drive: f64
+    priv radius: f64
+    priv force: f64
+    priv stiffness: f64
+    priv capacity: f64
+}
+
+priv fn SpinBalance.force_at(s: SpinBalance, omega: f64) -> f64 {
+    std.f64.clamp(s.force + s.stiffness * (omega - s.omega), -s.capacity, s.capacity)
+}
+
+priv fn SpinBalance.torque_at(s: SpinBalance, omega: f64) -> f64 {
+    s.inertia_rate * (omega - s.omega) - s.drive + s.radius * s.force_at(omega)
+}
+
+// At the rolling boundary both sides of the contact have the same speed.
+// The chassis gains compliance * fx while the rim loses R^2 * fx / (I/dt).
+// Solve the three brake regimes (positive spin, held, negative spin) there.
+priv fn SpinBalance.rolling_force(s: SpinBalance, brake: f64, speed: f64, compliance: f64) -> f64 {
+    let free = s.inertia_rate * s.omega + s.drive
+    let stopped_force = -speed / compliance
+    let stopped_torque = free - s.radius * stopped_force
+    if std.f64.abs(stopped_torque) <= brake { return stopped_force }
+    let signed_brake = if stopped_torque > 0.0 { brake } else { -brake }
+    (s.radius * (free - signed_brake) - s.inertia_rate * speed) /
+        (s.radius * s.radius + s.inertia_rate * compliance)
+}
+
+priv fn SpinBalance.solve(s: SpinBalance, brake: f64, speed: f64, compliance: f64) -> (f64, f64) {
+    // The torque required to stop also gives the sign of a passive brake.
+    let stop = s.torque_at(0.0)
+    let torque = s.drive + std.f64.clamp(stop, -brake, brake)
+    let delta = (torque - s.radius * s.force) / (s.inertia_rate + s.radius * s.stiffness)
+    let candidate = if std.f64.abs(stop) <= brake { 0.0 } else { s.omega + delta }
+    let fx = s.force_at(candidate)
+    if fx != 0.0 {
+        // Past the slip peak the tangent can be flat. Limit the impulse
+        // itself, then recompute the brake reaction with that same force.
+        let rolling = s.rolling_force(brake, speed, compliance)
+        fx = std.f64.clamp(fx, std.f64.min(0.0, rolling), std.f64.max(0.0, rolling))
+    }
+    let momentum_rate = s.inertia_rate * s.omega + s.drive - s.radius * fx
+    let net = momentum_rate - std.f64.clamp(momentum_rate, -brake, brake)
+    (net / s.inertia_rate, fx)
+}
+
+// Apply equal and opposite angular impulses after external torques. Each
+// viscous pair solves J = dt * damping * (omega_i' - omega_j') implicitly.
+priv fn couple_axles(
+    config: WheeledVehicleConfig,
+    mut wheels: Vec<WheelState>,
+    drive_per_wheel: f64,
+    dt_s: f64,
+) {
+    let drive = config.drivetrain
+    if drive.differential == .Open { return }
+    for i in 0..wheels.len() {
+        let spec = config.wheels[i]
+        if !spec.is_driven { continue }
+        if drive.differential == .Locked {
+            // One common speed for the entire axle, including dual wheels.
+            let first = true
+            let inertia = 0.0
+            let momentum = 0.0
+            for j in 0..wheels.len() {
+                let other = config.wheels[j]
+                if !other.is_driven || other.axle_index != spec.axle_index { continue }
+                if j < i {
+                    first = false
+                    break
+                }
+                inertia += other.inertia_kg_m2
+                momentum += other.inertia_kg_m2 * wheels[j].angular_vel_rad_s
+            }
+            if !first { continue }
+            for j in i..wheels.len() {
+                if config.wheels[j].is_driven && config.wheels[j].axle_index == spec.axle_index {
+                    wheels[j].angular_vel_rad_s = momentum / inertia
+                }
+            }
+            continue
+        }
+        let limit = dt_s * (drive.lsd_locking_bias * 2.0 * std.f64.abs(drive_per_wheel) + 150.0)
+        let coupling = dt_s * drive.lsd_viscous_damping_nm_s_per_rad
+        for j in (i + 1)..wheels.len() {
+            let other = config.wheels[j]
+            if !other.is_driven || other.axle_index != spec.axle_index { continue }
+            let delta = wheels[i].angular_vel_rad_s - wheels[j].angular_vel_rad_s
+            let inverse_inertia = 1.0 / spec.inertia_kg_m2 + 1.0 / other.inertia_kg_m2
+            let impulse = std.f64.clamp(coupling * delta / (1.0 + coupling * inverse_inertia), -limit, limit)
+            wheels[i].angular_vel_rad_s -= impulse / spec.inertia_kg_m2
+            wheels[j].angular_vel_rad_s += impulse / other.inertia_kg_m2
+        }
+    }
+}
+
+priv struct WheelLoad {
+    priv spin: SpinBalance
+    priv brake: f64
+    priv handbrake: f64
+    priv abs_target: f64
+    priv speed: f64
+    priv compliance: f64
+}
+
+// Every trial starts at the same wheel state. Only the converged response
+// will contribute tire forces to the chassis or advance wheel phase.
+priv fn axle_response(
+    config: WheeledVehicleConfig,
+    loads: [WheelLoad],
+    mut wheels: Vec<WheelState>,
+    drive_per_wheel: f64,
+    dt_s: f64,
+) -> f64 {
+    for i in 0..loads.len() {
+        let load = loads[i]
+        let spin = load.spin
+        if config.wheels[i].is_driven { spin.drive = drive_per_wheel }
+        let brake = load.brake
+        wheels[i].abs_active = false
+        if load.abs_target != 0.0 {
+            let direction = if load.speed > 0.0 { 1.0 } else { -1.0 }
+            let available = std.f64.max(0.0, -direction * spin.torque_at(load.abs_target))
+            if brake > available {
+                brake = available
+                wheels[i].abs_active = true
+            }
+        }
+        let (omega, fx) = spin.solve(brake + load.handbrake, load.speed, load.compliance)
+        wheels[i].angular_vel_rad_s = omega
+        wheels[i].tire_forces.longitudinal_force_n = fx
+    }
+    couple_axles(config, mut wheels, drive_per_wheel, dt_s)
+    let sum = 0.0
+    for i in 0..wheels.len() {
+        if config.wheels[i].is_driven { sum += wheels[i].angular_vel_rad_s }
+    }
+    sum
+}
+
+// Refer axle torque and speed to the gearbox input. For clutch torque C
+// and axle torque A in this frame, loss is (C - A) * shaft_speed.
+// Positive final speed selects the lower torque endpoint, negative speed
+// the upper. At zero speed the entire interval is admissible.
+priv fn solve_transmission(
+    config: WheeledVehicleConfig,
+    loads: [WheelLoad],
+    mut wheels: Vec<WheelState>,
+    ratio_per_wheel: f64,
+    engine_free: f64,
+    stiffness: f64,
+    dt_s: f64,
+) -> f64 fails { floki_core.FlokiError } {
+    let d = config.drivetrain
+    let gain = stiffness / (1.0 + stiffness * dt_s / d.engine_inertia_kg_m2)
+    let limit = d.clutch_max_torque_nm
+    let eta = d.drivetrain_efficiency
+    let lo = -limit / eta
+    let hi = limit / eta
+    let lo_error = 0.0
+    let hi_error = 0.0
+    let lo_speed = 0.0
+    let hi_speed = 0.0
+    let torque: f64 = 0.0
+    let iteration: u64 = 0
+    while lo < hi {
+        let sum = axle_response(config, loads, mut wheels, torque * ratio_per_wheel, dt_s)
+        if stiffness == 0.0 { return 0.0 }
+        let speed = sum * ratio_per_wheel
+        let clutch = std.f64.clamp(gain * (engine_free - speed), -limit, limit)
+        let reduced = clutch * eta
+        let increased = clutch / eta
+        let lower = std.f64.min(reduced, increased)
+        let upper = std.f64.max(reduced, increased)
+        let target = if speed > 0.0 { lower } else if speed < 0.0 { upper } else {
+            std.f64.clamp(torque, lower, upper)
+        }
+        let error = torque - target
+        let magnitude = std.f64.max(std.f64.abs(torque), std.f64.abs(target))
+        if !std.f64.is_finite(magnitude) || !std.f64.is_finite(speed) {
+            fail .Invalid { field: "vehicle.transmission" }
+        }
+        if std.f64.abs(error) <= 16.0 * std.f64.EPSILON * magnitude { return clutch }
+        if error < 0.0 {
+            lo = torque
+            lo_error = error
+            lo_speed = speed
+        } else {
+            hi = torque
+            hi_error = error
+            hi_speed = speed
+        }
+        // The torque residual jumps when the shaft stops. Interpolate
+        // speed across that jump, then test the resulting torque against
+        // the same clutch interval and loaded wheel response as any trial.
+        let midpoint = lo + 0.5 * (hi - lo)
+        let next = if iteration == 0 {
+            target
+        } else if iteration < 8 && lo_error < 0.0 && hi_error > 0.0 {
+            let fraction = if lo_speed < 0.0 && hi_speed > 0.0 {
+                -lo_speed / (hi_speed - lo_speed)
+            } else {
+                -lo_error / (hi_error - lo_error)
+            }
+            lo + (hi - lo) * fraction
+        } else {
+            midpoint
+        }
+        // After the zero trial the bracket is one-sided. Each subsequent
+        // bisection either removes a representable endpoint or proves the
+        // two are adjacent, regardless of the initial efficiency ratio.
+        if iteration > 0 {
+            if !(next > lo && next < hi) { next = midpoint }
+            if next == lo || next == hi { return clutch }
+        }
+        torque = next
+        iteration += 1
+    }
+    fail .Invalid { field: "vehicle.transmission_convergence" }
+}
+
 /// Core 6-DoF wheeled vehicle solver step using pre-sampled per-wheel `GroundSample` contacts.
 pub fn WheeledVehicle.step_with_samples(
     mut v: WheeledVehicle,
@@ -986,6 +1181,18 @@ pub fn WheeledVehicle.step_with_samples(
     }
     for i in 0u64..n { samples[i].validate()? }
 
+    let max_gear = v.config.drivetrain.gear_ratios.len().to_i32()
+    let requested_gear = input.manual_gear ?? v.current_gear
+    if requested_gear < -1 || requested_gear > max_gear {
+        fail .Invalid { field: "vehicle.manual_gear" }
+    }
+    if v.step_count == std.u64.MAX || !std.f64.is_finite(v.sim_time_s + dt_s) { fail .OutOfRange }
+
+    // Stage dynamic fields only. Commit after every contact and integration succeeds.
+    let wheels = v.wheels.clone()
+    let gear = v.current_gear
+    let cooldown = v.shift_cooldown_s
+    let throttle_cut = v.tcs_throttle_cut
     let throttle = std.f64.clamp(input.throttle, 0.0, 1.0)
     let brake = std.f64.clamp(input.brake, 0.0, 1.0)
     let steer = std.f64.clamp(input.steer, -1.0, 1.0)
@@ -1010,7 +1217,7 @@ pub fn WheeledVehicle.step_with_samples(
         normals.push(g_norm)
 
         let steer_ang = ackermann_steer_angle(spec, steer, v.config.wheelbase_m, v.config.track_width_m)
-        v.wheels[i].steer_angle_rad = steer_ang
+        wheels[i].steer_angle_rad = steer_ang
         if spec.is_steered && spec.local_mount.x >= 0.0 {
             steered_sum += steer_ang
             steered_count += 1
@@ -1021,97 +1228,144 @@ pub fn WheeledVehicle.step_with_samples(
         let p_ground = floki_math.vec3(p_mount.x, samples[i].height_m, p_mount.z)
         let denom = chassis_up.dot(g_norm)
         let max_reach = spec.rest_length_m + spec.radius_m
-        v.wheels[i].prev_compression_m = v.wheels[i].compression_m
+        wheels[i].prev_compression_m = wheels[i].compression_m
 
         if denom > 0.15 {
             let dist = p_mount.sub(p_ground).dot(g_norm) / denom
             if dist < max_reach {
                 let comp = max_reach - dist
                 let v_mount = v.linear_vel.add(v.angular_vel.cross(r_mount))
-                let v_comp = -v_mount.dot(chassis_up)
+                // Differentiate n dot (mount - distance * up - plane_point) = 0.
+                let up_rate = v.angular_vel.cross(chassis_up)
+                let v_comp = (dist * up_rate.dot(g_norm) - v_mount.dot(g_norm)) / denom
                 let f_spring = spec.spring_stiffness_n_per_m * comp
                 if comp > spec.max_travel_m {
                     f_spring += spec.bump_stop_stiffness_n_per_m * (comp - spec.max_travel_m)
                 }
                 let damp = if v_comp >= 0.0 { spec.bump_damping_n_s_per_m } else { spec.rebound_damping_n_s_per_m }
                 raw_susp[i] = f_spring + damp * v_comp
-                v.wheels[i].grounded = true
-                v.wheels[i].compression_m = comp
-                v.wheels[i].compression_vel_mps = v_comp
-                v.wheels[i].contact_point_world = p_mount.sub(chassis_up.scale(dist))
+                wheels[i].grounded = true
+                wheels[i].compression_m = comp
+                wheels[i].compression_vel_mps = v_comp
+                wheels[i].contact_point_world = p_mount.sub(chassis_up.scale(dist))
             } else {
-                v.wheels[i].grounded = false
-                v.wheels[i].compression_m = 0.0
-                v.wheels[i].compression_vel_mps = 0.0
-                v.wheels[i].contact_point_world = p_mount.sub(chassis_up.scale(max_reach))
+                wheels[i].grounded = false
+                wheels[i].compression_m = 0.0
+                wheels[i].compression_vel_mps = 0.0
+                wheels[i].contact_point_world = p_mount.sub(chassis_up.scale(max_reach))
             }
         } else {
-            v.wheels[i].grounded = false
-            v.wheels[i].compression_m = 0.0
-            v.wheels[i].compression_vel_mps = 0.0
-            v.wheels[i].contact_point_world = p_mount.sub(chassis_up.scale(max_reach))
+            wheels[i].grounded = false
+            wheels[i].compression_m = 0.0
+            wheels[i].compression_vel_mps = 0.0
+            wheels[i].contact_point_world = p_mount.sub(chassis_up.scale(max_reach))
         }
     }
 
     // 2. Anti-roll bars (sway bar force transfer across paired axle wheels).
     for arb in v.config.anti_roll_bars {
-        if v.wheels[arb.left_wheel].grounded || v.wheels[arb.right_wheel].grounded {
-            let diff = v.wheels[arb.left_wheel].compression_m - v.wheels[arb.right_wheel].compression_m
+        if wheels[arb.left_wheel].grounded || wheels[arb.right_wheel].grounded {
+            let diff = wheels[arb.left_wheel].compression_m - wheels[arb.right_wheel].compression_m
             let f_arb = arb.stiffness_n_per_m * diff
             arb_forces[arb.left_wheel] += f_arb
             arb_forces[arb.right_wheel] -= f_arb
         }
     }
     for i in 0u64..n {
-        v.wheels[i].anti_roll_force_n = arb_forces[i]
-        v.wheels[i].suspension_force_n = if v.wheels[i].grounded {
+        wheels[i].anti_roll_force_n = arb_forces[i]
+        wheels[i].suspension_force_n = if wheels[i].grounded {
             std.f64.max(0.0, raw_susp[i] + arb_forces[i])
         } else {
             0.0
         }
     }
 
-    // 3. TCS evaluation from driven wheel longitudinal slip.
+    // 3. Use local travel to interpret signed tire slip. At rest the selected
+    // gear defines launch direction. Never classify a locked tire as wheelspin.
     let dt_cfg = v.config.drivetrain
+    let contacts: Vec<WheelContact> = []
     let max_driven_slip = 0.0
-    for i in 0u64..n {
-        v.wheels[i].tcs_active = false
-        if v.config.wheels[i].is_driven && v.wheels[i].grounded && v.wheels[i].slip_ratio > max_driven_slip {
-            max_driven_slip = v.wheels[i].slip_ratio
+    for i in 0..n {
+        let spec = v.config.wheels[i]
+        let g_norm = normals[i]
+        let fz = wheels[i].suspension_force_n
+        // Steered wheel heading & right vectors projected onto ground tangent plane.
+        let (sin_s, cos_s) = std.f64.sin_cos(wheels[i].steer_angle_rad)
+        let local_fwd = chassis_fwd.scale(cos_s).add(chassis_right.scale(sin_s))
+        let wheel_fwd = project_onto_plane_unit(local_fwd, g_norm, chassis_fwd)
+        let wheel_right_raw = wheel_fwd.cross(g_norm)
+        let wheel_right = if wheel_right_raw.length() > 1.0e-9 {
+            wheel_right_raw.scale(1.0 / wheel_right_raw.length())
+        } else {
+            chassis_right
         }
+
+        let r_cp = wheels[i].contact_point_world.sub(v.position)
+        let v_cp = v.linear_vel.add(v.angular_vel.cross(r_cp))
+        let v_x = v_cp.dot(wheel_fwd)
+        let v_y = v_cp.dot(wheel_right)
+
+        let contact = TireContactState {
+            normal_load_n: fz,
+            longitudinal_vel_mps: v_x,
+            lateral_vel_mps: v_y,
+            wheel_angular_vel_rad_s: wheels[i].angular_vel_rad_s,
+            wheel_radius_m: spec.radius_m,
+            camber_rad: 0.0,
+            surface: samples[i].surface,
+            surface_friction_scale: samples[i].friction_scale,
+            prev_slip_ratio: wheels[i].slip_ratio,
+            prev_slip_angle_rad: wheels[i].slip_angle_rad,
+            dt_s: dt_s,
+        }
+        let tf = evaluate_tire(spec.tire, contact)?
+
+        let direction = if v_x < 0.0 || (v_x == 0.0 && requested_gear == -1) { -1.0 } else { 1.0 }
+        let spin_speed = contact.wheel_angular_vel_rad_s * spec.radius_m
+        let instant = direction * (spin_speed - v_x) / std.f64.max(std.f64.abs(v_x), spec.tire.low_speed_epsilon_mps)
+        let drive_slip = std.f64.min(instant, direction * tf.slip_ratio)
+        if spec.is_driven && wheels[i].grounded {
+            max_driven_slip = std.f64.max(max_driven_slip, drive_slip)
+        }
+        contacts.push(WheelContact {
+            forward: wheel_fwd,
+            right: wheel_right,
+            state: contact,
+            forces: tf,
+            direction: direction,
+            drive_slip: drive_slip,
+        })
     }
     if dt_cfg.tcs_enabled && throttle > 0.05 && max_driven_slip > dt_cfg.tcs_slip_threshold {
         let excess = max_driven_slip - dt_cfg.tcs_slip_threshold
-        v.tcs_throttle_cut = std.f64.clamp(excess / (dt_cfg.tcs_slip_threshold + 0.15), 0.0, 0.85)
+        throttle_cut = std.f64.clamp(excess / (dt_cfg.tcs_slip_threshold + 0.15), 0.0, 0.85)
     } else {
-        v.tcs_throttle_cut = std.f64.max(0.0, v.tcs_throttle_cut - 4.0 * dt_s)
+        throttle_cut = std.f64.max(0.0, throttle_cut - 4.0 * dt_s)
     }
 
     // 4. Gearbox shifting (manual or automatic with hysteresis cooldown) and engine + clutch torque.
-    v.shift_cooldown_s = std.f64.max(0.0, v.shift_cooldown_s - dt_s)
-    let max_gear = dt_cfg.gear_ratios.len().to_i32()
+    cooldown = std.f64.max(0.0, cooldown - dt_s)
     if input.manual_gear is .Some(req_gear) {
-        if req_gear < -1 || req_gear > max_gear { fail .Invalid { field: "vehicle.manual_gear" } }
-        if req_gear != v.current_gear {
-            v.current_gear = req_gear
-            v.shift_cooldown_s = dt_cfg.shift_duration_s
+        if req_gear != gear {
+            gear = req_gear
+            cooldown = dt_cfg.shift_duration_s
         }
-    } else if dt_cfg.automatic_transmission && v.shift_cooldown_s <= 0.0 && v.current_gear >= 1 {
-        if v.engine_rpm >= dt_cfg.upshift_rpm && v.current_gear < max_gear && throttle > 0.10 {
-            v.current_gear += 1
-            v.shift_cooldown_s = dt_cfg.shift_duration_s
-        } else if v.engine_rpm <= dt_cfg.downshift_rpm && v.current_gear > 1 {
-            v.current_gear -= 1
-            v.shift_cooldown_s = dt_cfg.shift_duration_s
+    } else if dt_cfg.automatic_transmission && cooldown <= 0.0 && gear >= 1 {
+        if v.engine_rpm >= dt_cfg.upshift_rpm && gear < max_gear && throttle > 0.10 {
+            gear += 1
+            cooldown = dt_cfg.shift_duration_s
+        } else if v.engine_rpm <= dt_cfg.downshift_rpm && gear > 1 {
+            gear -= 1
+            cooldown = dt_cfg.shift_duration_s
         }
     }
 
-    let gear_ratio = if v.current_gear == 0 {
+    let gear_ratio = if gear == 0 {
         0.0
-    } else if v.current_gear == -1 {
+    } else if gear == -1 {
         dt_cfg.reverse_ratio
     } else {
-        dt_cfg.gear_ratios[(v.current_gear - 1).to_u64()]
+        dt_cfg.gear_ratios[(gear - 1).to_u64()]
     }
     let total_ratio = gear_ratio * dt_cfg.final_drive_ratio
 
@@ -1119,15 +1373,15 @@ pub fn WheeledVehicle.step_with_samples(
     let driven_count: u64 = 0
     for i in 0u64..n {
         if v.config.wheels[i].is_driven {
-            driven_omega_sum += v.wheels[i].angular_vel_rad_s
+            driven_omega_sum += wheels[i].angular_vel_rad_s
             driven_count += 1
         }
     }
     let driven_omega_avg = if driven_count > 0 { driven_omega_sum / driven_count.to_f64() } else { 0.0 }
-    let shift_blend = if v.shift_cooldown_s > 0.0 { 0.25 } else { 1.0 }
+    let shift_blend = if cooldown > 0.0 { 0.25 } else { 1.0 }
     let clutch_engage = std.f64.clamp(1.0 - clutch_pedal, 0.0, 1.0) * shift_blend
 
-    let eff_throttle = throttle * (1.0 - v.tcs_throttle_cut) * shift_blend
+    let eff_throttle = throttle * (1.0 - throttle_cut) * shift_blend
     let idle_omega = dt_cfg.idle_rpm * RPM_TO_RAD_PER_SEC
     let redline_omega = dt_cfg.redline_rpm * RPM_TO_RAD_PER_SEC
     let omega_eng = std.f64.clamp(v.engine_rpm * RPM_TO_RAD_PER_SEC, idle_omega, redline_omega)
@@ -1137,62 +1391,11 @@ pub fn WheeledVehicle.step_with_samples(
     let tau_ebrake = (1.0 - eff_throttle) * dt_cfg.engine_braking_nm * std.f64.max(0.0, rpm_frac)
     let tau_eng_net = tau_comb - tau_ebrake
 
-    // Implicitly-damped clutch coupling for unconditional stability at any sub-step dt.
-    // Disengage automatic launch clutch at zero throttle below idle speed so the idle-RPM floor
-    // never injects phantom forward creep torque when parked or braking to a stop.
-    let tau_clutch = 0.0
-    let omega_trans_raw = driven_omega_avg * total_ratio
-    let auto_idle_decouple = dt_cfg.automatic_transmission && throttle <= 0.01 && omega_trans_raw <= idle_omega
-    if std.f64.abs(total_ratio) > 1.0e-6 && driven_count > 0 && clutch_engage > 1.0e-6 && !auto_idle_decouple {
-        let omega_trans = std.f64.max(idle_omega * 0.5, omega_trans_raw)
-        let alpha_c = (clutch_engage * dt_cfg.clutch_stiffness * dt_s) / dt_cfg.engine_inertia_kg_m2
-        let omega_free = omega_eng + (tau_eng_net / dt_cfg.engine_inertia_kg_m2) * dt_s
-        let omega_coupled = (omega_free + alpha_c * omega_trans) / (1.0 + alpha_c)
-        let raw_clutch = tau_eng_net - dt_cfg.engine_inertia_kg_m2 * (omega_coupled - omega_eng) / dt_s
-        tau_clutch = std.f64.clamp(raw_clutch, -dt_cfg.clutch_max_torque_nm, dt_cfg.clutch_max_torque_nm)
-    }
-    let omega_eng_next = std.f64.clamp(
-        omega_eng + ((tau_eng_net - tau_clutch) / dt_cfg.engine_inertia_kg_m2) * dt_s,
-        idle_omega,
-        redline_omega,
-    )
-    v.engine_rpm = omega_eng_next * RAD_PER_SEC_TO_RPM
-
-    // 5. Differential torque split (Open / LimitedSlip / Locked) across driven wheels/axles.
-    let drive_torques = Vec.filled<f64>(n, 0.0)
-    let total_wheel_torque = tau_clutch * total_ratio * dt_cfg.drivetrain_efficiency
-    if driven_count > 0 {
-        let base_share = total_wheel_torque / driven_count.to_f64()
-        for i in 0u64..n {
-            if v.config.wheels[i].is_driven { drive_torques[i] = base_share }
-        }
-        // Apply axle-level differential torque bias between left/right driven wheels on the same axle.
-        for i in 0u64..n {
-            if !v.config.wheels[i].is_driven { continue }
-            for j in (i + 1)..n {
-                if !v.config.wheels[j].is_driven { continue }
-                if v.config.wheels[i].axle_index != v.config.wheels[j].axle_index { continue }
-                match dt_cfg.differential {
-                    .Open => {},
-                    .LimitedSlip => {
-                        let dw = v.wheels[i].angular_vel_rad_s - v.wheels[j].angular_vel_rad_s
-                        let axle_t = std.f64.abs(drive_torques[i] + drive_torques[j])
-                        let limit = dt_cfg.lsd_locking_bias * axle_t + 150.0
-                        let transfer = std.f64.clamp(dw * dt_cfg.lsd_viscous_damping_nm_s_per_rad, -limit, limit)
-                        drive_torques[i] -= transfer
-                        drive_torques[j] += transfer
-                    },
-                    .Locked => {
-                        let dw = v.wheels[i].angular_vel_rad_s - v.wheels[j].angular_vel_rad_s
-                        let stiff = std.f64.max(dt_cfg.lsd_viscous_damping_nm_s_per_rad * 4.0, 400.0)
-                        let transfer = dw * stiff
-                        drive_torques[i] -= transfer
-                        drive_torques[j] += transfer
-                    },
-                }
-            }
-        }
-    }
+    // 5. Disengage the automatic launch clutch below idle at zero demand.
+    let engine_free = omega_eng + (tau_eng_net / dt_cfg.engine_inertia_kg_m2) * dt_s
+    let ratio_per_wheel = if driven_count > 0 { total_ratio / driven_count.to_f64() } else { 0.0 }
+    let idle_release = dt_cfg.automatic_transmission && throttle <= 0.01 && driven_omega_avg * total_ratio <= idle_omega
+    let stiffness = if ratio_per_wheel == 0.0 || idle_release { 0.0 } else { clutch_engage * dt_cfg.clutch_stiffness }
 
     // 6. ESC desired yaw rate feedback (differential outer/inner wheel braking).
     let v_fwd = v.linear_vel.dot(chassis_fwd)
@@ -1211,14 +1414,26 @@ pub fn WheeledVehicle.step_with_samples(
                 dt_cfg.max_brake_torque_nm * 0.40,
             )
             for i in 0u64..n {
-                // yaw_err > 0 (excess left yaw): brake right-side wheels (`z > 0`) to yaw nose right.
-                // yaw_err < 0 (excess right yaw): brake left-side wheels (`z < 0`) to yaw nose left.
-                if (yaw_err > 0.0 && v.config.wheels[i].local_mount.z > 0.05) ||
-                    (yaw_err < 0.0 && v.config.wheels[i].local_mount.z < -0.05) {
+                let patch = contacts[i]
+                let r = wheels[i].contact_point_world.sub(v.position)
+                let moment = -patch.direction * r.cross(patch.forward).dot(chassis_up)
+                if patch.forces.peak_longitudinal_n > 0.0 && yaw_err * moment < 0.0 {
                     esc_brakes[i] = brake_cmd
                 }
             }
         }
+    }
+
+    let inv_local = floki_math.vec3(
+        1.0 / v.config.inertia_body_kg_m2.x,
+        1.0 / v.config.inertia_body_kg_m2.y,
+        1.0 / v.config.inertia_body_kg_m2.z,
+    )
+    let i_world = floki_rigid.world_inertia(q, inv_local)
+    let i_world_inv = floki_rigid.world_inv_inertia(q, inv_local)
+    let loaded: f64 = 0.0
+    for wheel in wheels {
+        if wheel.suspension_force_n > 0.0 { loaded += 1.0 }
     }
 
     // 7. Per-wheel Pacejka tire evaluation, ABS/TCS brake modulation, spin integration, and 6-DoF forces.
@@ -1234,116 +1449,74 @@ pub fn WheeledVehicle.step_with_samples(
     let downforce = 0.5 * v.config.air_density_kg_m3 * v.config.aero_downforce_coeff * v_fwd * v_fwd
     f_total = f_total.sub(chassis_up.scale(downforce))
 
+    let loads = Vec.with_capacity<WheelLoad>(n)
     for i in 0u64..n {
         let spec = v.config.wheels[i]
-        let g_norm = normals[i]
-        let fz = v.wheels[i].suspension_force_n
-        v.wheels[i].abs_active = false
-        v.wheels[i].esc_brake_nm = esc_brakes[i]
-
-        // Steered wheel heading & right vectors projected onto ground tangent plane.
-        let (sin_s, cos_s) = std.f64.sin_cos(v.wheels[i].steer_angle_rad)
-        let local_fwd = chassis_fwd.scale(cos_s).add(chassis_right.scale(sin_s))
-        let wheel_fwd = project_onto_plane_unit(local_fwd, g_norm, chassis_fwd)
-        let wheel_right_raw = wheel_fwd.cross(g_norm)
-        let wheel_right = if wheel_right_raw.length() > 1.0e-9 {
-            wheel_right_raw.scale(1.0 / wheel_right_raw.length())
-        } else {
-            chassis_right
+        wheels[i].esc_brake_nm = esc_brakes[i]
+        let patch = contacts[i]
+        let wheel_fwd = patch.forward
+        let r_cp = wheels[i].contact_point_world.sub(v.position)
+        let v_x = patch.state.longitudinal_vel_mps
+        let tf_out = patch.forces.clone()
+        let dx = tf_out.peak_longitudinal_n
+        let dy = tf_out.peak_lateral_n
+        let ny = if dy > 1.0e-12 { tf_out.lateral_force_n / dy } else { 0.0 }
+        let remaining = std.f64.sqrt(std.f64.max(0.0, 1.0 - ny * ny))
+        let spin = SpinBalance {
+            omega: wheels[i].angular_vel_rad_s,
+            inertia_rate: spec.inertia_kg_m2 / dt_s,
+            drive: 0.0,
+            radius: spec.radius_m,
+            force: tf_out.longitudinal_force_n,
+            stiffness: tire_longitudinal_spin_stiffness(spec.tire, patch.state)?,
+            capacity: if dx > 1.0e-12 { dx * remaining } else { 0.0 },
         }
 
-        let r_cp = v.wheels[i].contact_point_world.sub(v.position)
-        let v_cp = v.linear_vel.add(v.angular_vel.cross(r_cp))
-        let v_x = v_cp.dot(wheel_fwd)
-        let v_y = v_cp.dot(wheel_right)
-
-        let contact = TireContactState {
-            normal_load_n: fz,
-            longitudinal_vel_mps: v_x,
-            lateral_vel_mps: v_y,
-            wheel_angular_vel_rad_s: v.wheels[i].angular_vel_rad_s,
-            wheel_radius_m: spec.radius_m,
-            camber_rad: 0.0,
-            surface: samples[i].surface,
-            surface_friction_scale: samples[i].friction_scale,
-            prev_slip_ratio: v.wheels[i].slip_ratio,
-            prev_slip_angle_rad: v.wheels[i].slip_angle_rad,
-            dt_s: dt_s,
+        let brake_torque = brake * dt_cfg.max_brake_torque_nm * spec.brake_bias + esc_brakes[i]
+        wheels[i].tcs_active = dt_cfg.tcs_enabled && spec.is_driven && wheels[i].grounded &&
+            patch.drive_slip > dt_cfg.tcs_slip_threshold
+        if wheels[i].tcs_active {
+            let excess = patch.drive_slip - dt_cfg.tcs_slip_threshold
+            brake_torque += std.f64.clamp(excess * 1800.0, 0.0, dt_cfg.max_brake_torque_nm * 0.25)
         }
-        let tf = evaluate_tire(spec.tire, contact)?
+        // ABS releases torque against the trial drive, never assigning speed.
+        let abs_target = if dt_cfg.abs_enabled && brake_torque > 0.0 && wheels[i].grounded && std.f64.abs(v_x) > 1.0 {
+            v_x * (1.0 - dt_cfg.abs_slip_threshold) / spec.radius_m
+        } else { 0.0 }
+        // Give each loaded contact an equal share of chassis mass and
+        // inertia for its impulse bound. Averaging the resulting twists
+        // cannot increase their total kinetic energy (convexity).
+        let lever = r_cp.cross(wheel_fwd)
+        let inverse_mass = 1.0 / v.config.mass_kg + lever.dot(i_world_inv.mul_vec(lever))
+        loads.push(WheelLoad {
+            spin: spin,
+            brake: brake_torque,
+            handbrake: handbrake * dt_cfg.max_handbrake_torque_nm * spec.handbrake_bias,
+            abs_target: abs_target,
+            speed: v_x,
+            compliance: loaded * dt_s * inverse_mass,
+        })
+        wheels[i].slip_ratio = tf_out.slip_ratio
+        wheels[i].slip_angle_rad = tf_out.slip_angle_rad
+        wheels[i].tire_forces = tf_out
+    }
 
-        // Service brake + handbrake + ESC + TCS + ABS modulation.
-        let brake_torque = brake * dt_cfg.max_brake_torque_nm * spec.brake_bias
-        if dt_cfg.abs_enabled && brake > 0.01 && v.wheels[i].grounded && std.f64.abs(v_x) > 1.0 {
-            let v_denom = std.f64.max(std.f64.abs(v_x), spec.tire.low_speed_epsilon_mps)
-            let inst_kappa = (v.wheels[i].angular_vel_rad_s * spec.radius_m - v_x) / v_denom
-            let min_kappa = std.f64.min(tf.slip_ratio, inst_kappa)
-            if min_kappa < -dt_cfg.abs_slip_threshold {
-                let rel = std.f64.clamp(1.0 + (min_kappa + dt_cfg.abs_slip_threshold) / 0.08, 0.0, 1.0)
-                brake_torque *= rel
-                v.wheels[i].abs_active = true
-            }
-        }
-        let tcs_brake = 0.0
-        if dt_cfg.tcs_enabled && spec.is_driven && v.wheels[i].grounded && tf.slip_ratio > dt_cfg.tcs_slip_threshold {
-            let excess = tf.slip_ratio - dt_cfg.tcs_slip_threshold
-            tcs_brake = std.f64.clamp(excess * 1800.0, 0.0, dt_cfg.max_brake_torque_nm * 0.25)
-            v.wheels[i].tcs_active = true
-        }
-        let total_brake_mag = brake_torque + handbrake * dt_cfg.max_handbrake_torque_nm * spec.handbrake_bias +
-            esc_brakes[i] + tcs_brake
-
-        // Unconditionally stable semi-implicit wheel spin integration.
-        let k_spin = if v.wheels[i].grounded { tire_longitudinal_spin_stiffness(spec.tire, contact)? } else { 0.0 }
-        let denom_i = spec.inertia_kg_m2 + dt_s * spec.radius_m * k_spin
-        let omega_old = v.wheels[i].angular_vel_rad_s
-        let net_drive = drive_torques[i] - spec.radius_m * (tf.longitudinal_force_n + tf.rolling_resistance_n)
-        let omega_pre = omega_old + (dt_s * net_drive) / denom_i
-
-        // Brake torque strictly opposes rotation without reversing sign across zero.
-        let d_omega_brake = (total_brake_mag / spec.inertia_kg_m2) * dt_s
-        let omega_next = if std.f64.abs(omega_pre) <= d_omega_brake {
-            0.0
-        } else if omega_pre > 0.0 {
-            omega_pre - d_omega_brake
-        } else {
-            omega_pre + d_omega_brake
-        }
-
-        // ABS anti-lock floor: while forward speed is significant and handbrake is off, keep wheel rolling.
-        if dt_cfg.abs_enabled && brake > 0.01 && handbrake < 0.05 && v.wheels[i].grounded && v_x > 1.2 {
-            let min_omega = (v_x * (1.0 - dt_cfg.abs_slip_threshold * 1.15)) / spec.radius_m
-            if omega_next < min_omega {
-                omega_next = min_omega
-                v.wheels[i].abs_active = true
-            }
-        }
-
-        // Effective longitudinal reaction consistent with damped spin step.
-        let fx_eff = tf.longitudinal_force_n + k_spin * (omega_next - omega_old) * 0.5
-        let fx_clamped = if tf.peak_longitudinal_n > 0.0 {
-            std.f64.clamp(fx_eff, -tf.peak_longitudinal_n, tf.peak_longitudinal_n)
-        } else {
-            0.0
-        }
-        let tf_out = TireForces {
-            longitudinal_force_n: fx_clamped,
-            lateral_force_n: tf.lateral_force_n,
-            aligning_torque_nm: tf.aligning_torque_nm,
-            rolling_resistance_n: tf.rolling_resistance_n,
-            slip_ratio: tf.slip_ratio,
-            slip_angle_rad: tf.slip_angle_rad,
-            peak_longitudinal_n: tf.peak_longitudinal_n,
-            peak_lateral_n: tf.peak_lateral_n,
-            friction_circle_ratio: tf.friction_circle_ratio,
-        }
-
-        v.wheels[i].angular_vel_rad_s = omega_next
-        v.wheels[i].spin_angle_rad += omega_next * dt_s
-        v.wheels[i].slip_ratio = tf_out.slip_ratio
-        v.wheels[i].slip_angle_rad = tf_out.slip_angle_rad
-
-        if v.wheels[i].grounded && fz > 0.0 {
+    let clutch = solve_transmission(v.config, loads.view_of(), mut wheels, ratio_per_wheel, engine_free, stiffness, dt_s)?
+    let engine = engine_free - clutch * dt_s / dt_cfg.engine_inertia_kg_m2
+    let next_rpm = std.f64.clamp(engine, idle_omega, redline_omega) * RAD_PER_SEC_TO_RPM
+    for i in 0..n {
+        let fz = wheels[i].suspension_force_n
+        if wheels[i].grounded && fz > 0.0 {
+            let g_norm = normals[i]
+            let wheel_fwd = contacts[i].forward
+            let wheel_right = contacts[i].right
+            let r_cp = wheels[i].contact_point_world.sub(v.position)
+            let tf_out = wheels[i].tire_forces
+            let dx = tf_out.peak_longitudinal_n
+            let dy = tf_out.peak_lateral_n
+            let nx = if dx > 1.0e-12 { tf_out.longitudinal_force_n / dx } else { 0.0 }
+            let ny = if dy > 1.0e-12 { tf_out.lateral_force_n / dy } else { 0.0 }
+            wheels[i].tire_forces.friction_circle_ratio = std.f64.min(1.0, std.f64.hypot(nx, ny))
             let f_normal = g_norm.scale(fz)
             let f_lon = wheel_fwd.scale(tf_out.longitudinal_force_n - tf_out.rolling_resistance_n)
             let f_lat = wheel_right.scale(tf_out.lateral_force_n)
@@ -1351,44 +1524,30 @@ pub fn WheeledVehicle.step_with_samples(
             f_total = f_total.add(f_wheel)
             t_total = t_total.add(r_cp.cross(f_wheel)).add(g_norm.scale(tf_out.aligning_torque_nm))
         }
-        v.wheels[i].tire_forces = tf_out
-    }
-
-    // Enforce exact locked-differential angular momentum conservation across paired driven axles.
-    if dt_cfg.differential == .Locked {
-        for i in 0u64..n {
-            if !v.config.wheels[i].is_driven { continue }
-            for j in (i + 1)..n {
-                if !v.config.wheels[j].is_driven { continue }
-                if v.config.wheels[i].axle_index != v.config.wheels[j].axle_index { continue }
-                let ii = v.config.wheels[i].inertia_kg_m2
-                let ij = v.config.wheels[j].inertia_kg_m2
-                let w_shared = (ii * v.wheels[i].angular_vel_rad_s + ij * v.wheels[j].angular_vel_rad_s) / (ii + ij)
-                v.wheels[i].angular_vel_rad_s = w_shared
-                v.wheels[j].angular_vel_rad_s = w_shared
-            }
+        wheels[i].spin_angle_rad += wheels[i].angular_vel_rad_s * dt_s
+        if !std.f64.is_finite(wheels[i].spin_angle_rad) {
+            fail .Invalid { field: "vehicle.spin_angle_rad" }
         }
     }
 
     // 8. 6-DoF rigid-body semi-implicit symplectic integration using floki_rigid inertia helpers.
-    let inv_local = floki_math.vec3(
-        1.0 / v.config.inertia_body_kg_m2.x,
-        1.0 / v.config.inertia_body_kg_m2.y,
-        1.0 / v.config.inertia_body_kg_m2.z,
-    )
-    let i_world = floki_rigid.world_inertia(q, inv_local)
-    let i_world_inv = floki_rigid.world_inv_inertia(q, inv_local)
     let gyro = v.angular_vel.cross(i_world.mul_vec(v.angular_vel))
     let ang_accel = i_world_inv.mul_vec(t_total.sub(gyro))
 
     let v_next = v.linear_vel.add(f_total.scale(dt_s / v.config.mass_kg))
     let w_next = v.angular_vel.add(ang_accel.scale(dt_s))
-    if !v_next.is_finite() || !w_next.is_finite() {
+    let position = v.position.add(v_next.scale(dt_s))
+    if !v_next.is_finite() || !w_next.is_finite() || !position.is_finite() || !std.f64.is_finite(next_rpm) {
         fail .Invalid { field: "vehicle.integration_nonfinite" }
     }
     v.linear_vel = v_next
     v.angular_vel = w_next
-    v.position = v.position.add(v.linear_vel.scale(dt_s))
+    v.position = position
+    v.wheels = move wheels
+    v.current_gear = gear
+    v.shift_cooldown_s = cooldown
+    v.tcs_throttle_cut = throttle_cut
+    v.engine_rpm = next_rpm
     v.orientation = floki_rigid.quat_integrate(q, v.angular_vel, dt_s)
     v.sim_time_s += dt_s
     v.step_count += 1
