@@ -1,0 +1,576 @@
+/// Compiler translating a rich `Canvas2D` vector/filter/mask/pattern/blend scene into a flat,
+/// zero-recursion `CompiledScene` with:
+/// - In-shader 4x MSAA clip stack (`PUSH_CLIP` / `PUSH_CLIP_INV` / `POP_CLIP`, zero offscreen clip blits!)
+/// - Active screen-space clip-box frustum culling (`CullRect`)
+/// - Alpha-only mask redundancy pruning (exact Porter-Duff `dst.a == 1.0` invariant)
+/// - Lazy on-demand deduplicated pattern baking & gradient LUT deduplication
+/// - Optional retained VRAM `StaticRun` plate baking & hitting (`compile_canvas_with_plates`)
+namespace floki_ink
+
+/// Construct a non-isolated pass-through `GroupFrame` on `surf` at `(xf, cull, clip_box, clip_depth)`.
+priv fn passthrough_frame(
+    surf: u32,
+    xf: Affine2D,
+    cull: CullRect,
+    clip_box: TileBox,
+    clip_depth: u32,
+    depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none(),
+) -> GroupFrame {
+    GroupFrame {
+        target_surf: surf, parent_surf: surf, xf, isolated: false, clear_op_idx: -1i64,
+        dirty: tile_box_none(), opacity: 1.0f32, blend: .Normal, clip_id: -1i32, mask_id: -1i32,
+        filter: .None, cull, clip_tile_box: clip_box, inline_clip_depth: clip_depth,
+        inline_clip_pops: 0u32, inline_clip_start: -1i64, inline_clip_seg_start: 0u32,
+        depth_tag,
+    }
+}
+
+/// Out-of-line slow `.Path` handler for isolated paths (`needs_iso`) and opaque fill+stroke
+/// opacity/blend pairs (`GROUP_RESET` + stroke + fill), keeping `compile_ops` low-spill.
+@inline(never)
+priv fn compile_path_slow(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    plan: PlateCompilePlan,
+    verbs: [PathVerb],
+    fill: PaintFill,
+    stroke: Option<StrokeStyle>,
+    even_odd: bool,
+    opacity: f32,
+    eff_blend: BlendMode,
+    clip_id: i32,
+    mask_id: i32,
+    filter: FilterKind,
+    pxf: Affine2D,
+    needs_iso: bool,
+    alpha_only: bool,
+    mut top: GroupFrame,
+) -> () {
+    let bounds = verbs_local_bounds(verbs)
+    if filter is .None {
+        let (lx0, ly0, lx1, ly1) = bounds
+        let pad = path_stroke_pad(stroke, pxf)
+        if !bounds_hit_rect(lx0, ly0, lx1, ly1, pxf, pad, top.cull) {
+            if needs_iso && top.inline_clip_depth == 0u32 {
+                let fb = flush_batch(mut st)
+                top.dirty = tile_box_union(top.dirty, fb)
+            }
+            return
+        }
+    }
+    let has_fill = !(fill is .None)
+    if needs_iso {
+        let fb = flush_batch(mut st)
+        top.dirty = tile_box_union(top.dirty, fb)
+        let l = alloc_full_surf(mut st)
+        let clr_idx = st.ops.len().to_i64()
+        let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+        clr.dst_surf = l
+        st.ops.push(clr)
+        let emit_box = if !(filter is .None) {
+            tile_box_full(st.out_w, st.out_h)
+        } else {
+            top.clip_tile_box
+        }
+        let no_disp = alpha_only && !(filter is .Displace)
+        let eff_tag = if alpha_only { floki_visibility.DepthTag.none() } else { top.depth_tag }
+        let coverage_first = st.paths.len()
+        let coverage_clip = eff_tag.binding != 0 && clip_id >= 0 && clip_id.to_u64() < canvas.clips.len()
+        if coverage_clip { emit_coverage_clip(mut st, canvas.clips[clip_id.to_u64()], pxf, emit_box) }
+        let p_box = tile_box_none()
+        if has_fill {
+            p_box = emit_verbs_flags(
+                mut st, canvas, l, verbs, bounds, pxf,
+                fill, no_disp, 1.0f32, even_odd, emit_box, PATH_FLAG_DRAW, eff_tag,
+            )
+        }
+        if stroke is .Some(s) {
+            p_box = tile_box_union(
+                p_box,
+                emit_stroke_verbs_flags(
+                    mut st, canvas, l, verbs, bounds, pxf,
+                    s, no_disp, 1.0f32, emit_box, PATH_FLAG_DRAW, eff_tag,
+                ),
+            )
+        }
+        let cbox = finish_isolated(
+            mut st, canvas, plan, l, top.target_surf, clr_idx, p_box,
+            pxf, opacity, eff_blend, clip_id, mask_id, filter, coverage_clip, coverage_first,
+        )
+        top.dirty = tile_box_union(top.dirty, cbox)
+        return
+    }
+
+    // Non-isolated opaque fill+stroke pair (`use_group_pair`): GROUP_RESET + stroke + fill.
+    let dst = top.target_surf
+    let emit_box = top.clip_tile_box
+    let no_disp = alpha_only && eff_blend == .Normal
+    let eff_tag = if alpha_only { floki_visibility.DepthTag.none() } else { top.depth_tag }
+    let reset_idx = emit_inline_group_reset(mut st, dst, emit_box)
+    let gflags = pack_path_flags(PATH_FLAG_GROUP_MEMBER, eff_blend)
+    let p_box = tile_box_none()
+    if stroke is .Some(s) {
+        p_box = tile_box_union(
+            p_box,
+            emit_stroke_verbs_flags(
+                mut st, canvas, dst, verbs, bounds, pxf,
+                s, no_disp, opacity, emit_box, gflags, eff_tag,
+            ),
+        )
+    }
+    if has_fill {
+        p_box = tile_box_union(
+            p_box,
+            emit_verbs_flags(
+                mut st, canvas, dst, verbs, bounds, pxf,
+                fill, no_disp, opacity, even_odd, emit_box, gflags, eff_tag,
+            ),
+        )
+    }
+    if tile_box_is_empty(p_box) {
+        st.paths.truncate(reset_idx)
+    } else {
+        set_path_box(mut st.paths[reset_idx], p_box)
+    }
+    top.dirty = tile_box_union(top.dirty, p_box)
+}
+
+/// Out-of-line cold `.BakePlate` handler.
+@cold
+priv fn compile_bake_plate_op(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    slot: u32,
+    bops: [CanvasOp],
+    mut top: GroupFrame,
+) -> () {
+    let fb = flush_batch(mut st)
+    top.dirty = tile_box_union(top.dirty, fb)
+    let tmp = alloc_full_surf(mut st)
+    let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+    clr.dst_surf = tmp
+    st.ops.push(clr)
+    let full_cull = cull_rect_full(st.out_w.to_f32(), st.out_h.to_f32())
+    let full_box = tile_box_full(st.out_w, st.out_h)
+    let _ = compile_ops(mut st, canvas, PlateCompilePlan.disabled(), dense_order(bops), tmp, top.xf, full_cull, full_box, false)
+    let _ = flush_batch(mut st)
+    let sv = GpuSceneOp.zero(OP_SAVE_PLATE)
+    sv.src_surf = tmp
+    sv.arg0 = slot
+    st.ops.push(sv)
+    free_full_surf(mut st, tmp)
+}
+
+/// Out-of-line cold `.BlitPlate` handler.
+@cold
+priv fn compile_blit_plate_op(
+    mut st: Compiler,
+    slot: u32,
+    blend: BlendMode,
+    opacity: f32,
+    replace: bool,
+    inv_xf: Affine2D,
+    use_affine: bool,
+    denominator: Option<math.Vec3>,
+    sx0: f32,
+    sy0: f32,
+    sx1: f32,
+    sy1: f32,
+    mut top: GroupFrame,
+) -> () {
+    let fb = flush_batch(mut st)
+    top.dirty = tile_box_union(top.dirty, fb)
+    let op = GpuSceneOp.zero(OP_BLIT_PLATE)
+    op.dst_surf = top.target_surf
+    op.arg0 = slot
+    op.arg1 = if replace { BLEND_REPLACE } else { blend.to_u32() }
+    op.arg2 = if use_affine { 1u32 } else { 0u32 }
+    op.f0 = opacity
+    op.f1 = inv_xf.sx
+    op.f2 = inv_xf.kx
+    op.f3 = inv_xf.tx
+    op.f4 = inv_xf.ky
+    op.f5 = inv_xf.sy
+    op.f6 = inv_xf.ty
+    if denominator is .Some(row) {
+        let .Some(mapping) = plate_in_raster(inv_xf, row, top.xf) else { return }
+        op.arg2 = 2
+        op.f1 = mapping.x.x
+        op.f2 = mapping.x.y
+        op.f3 = mapping.x.z
+        op.f4 = mapping.y.x
+        op.f5 = mapping.y.y
+        op.f6 = mapping.y.z
+        op.f7 = mapping.w.x
+        op.arg3 = mapping.w.y.to_bits()
+        op.f0 = mapping.w.z
+    }
+    if !replace && sx1 > sx0 && sy1 > sy0 {
+        let r = transform_bounds_rect(sx0, sy0, sx1, sy1, top.xf, 2.0f32)
+        if cull_rect_is_empty(r) { return }
+        let tc = (st.out_w + 15u32) / 16u32
+        let tr = (st.out_h + 15u32) / 16u32
+        let x0_f = std.f32.floor(r.x0 / 16.0f32)
+        let y0_f = std.f32.floor(r.y0 / 16.0f32)
+        let x1_f = std.f32.floor(r.x1 / 16.0f32) + 1.0f32
+        let y1_f = std.f32.floor(r.y1 / 16.0f32) + 1.0f32
+        let bx0 = if x0_f <= 0.0f32 { 0u32 } else if x0_f >= tc.to_f32() { tc } else { x0_f.to_u32() }
+        let by0 = if y0_f <= 0.0f32 { 0u32 } else if y0_f >= tr.to_f32() { tr } else { y0_f.to_u32() }
+        let bx1 = if x1_f <= 0.0f32 { 0u32 } else if x1_f >= tc.to_f32() { tc } else { x1_f.to_u32() }
+        let by1 = if y1_f <= 0.0f32 { 0u32 } else if y1_f >= tr.to_f32() { tr } else { y1_f.to_u32() }
+        let sbox = tile_box_intersect(TileBox { x0: bx0, y0: by0, x1: bx1, y1: by1 }, top.clip_tile_box)
+        if tile_box_is_empty(sbox) { return }
+        set_op_box(mut op, sbox)
+        top.dirty = tile_box_union(top.dirty, sbox)
+    } else {
+        top.dirty = tile_box_full(st.out_w, st.out_h)
+    }
+    st.ops.push(op)
+}
+
+/// Compile a sequence of `CanvasOp` onto `root_surf` starting with affine transform `root_xf`,
+/// active screen culling rect `root_cull`, and tile clamp `root_clip_box`.
+@overflow(wrap)
+priv fn compile_ops(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    plan: PlateCompilePlan,
+    ops: PaintOrder,
+    root_surf: u32,
+    root_xf: Affine2D,
+    root_cull: CullRect,
+    root_clip_box: TileBox,
+    alpha_only: bool,
+    root_depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none(),
+) -> TileBox {
+    // A mask, static run or baked plate can compile inside an open group.
+    // Preserve its caller's frames, including on extra or missing pops.
+    let first = st.group_stack.len()
+    let init_tag = if alpha_only { floki_visibility.DepthTag.none() } else { root_depth_tag }
+    let top = passthrough_frame(root_surf, root_xf, root_cull, root_clip_box, 0u32, init_tag)
+
+    let skip_depth: u64 = 0u64
+    let skip_ops: u64 = 0u64
+    let last_opaque_idx: i64 = -1i64
+    for cur_oi in 0..ops.len() {
+        let op = ops.at(cur_oi)
+        if skip_ops > 0u64 {
+            skip_ops -= 1u64
+            continue
+        }
+        if skip_depth > 0u64 {
+            match op {
+                .PushGroup => { skip_depth += 1u64 }
+                .PopGroup => { skip_depth -= 1u64 }
+                _ => ()
+            }
+            continue
+        }
+        match op {
+            .PushGroup { style: raw_style } => {
+                let (sd, so) = compile_push_group(
+                    mut st, canvas, plan, ops, cur_oi, raw_style,
+                    mut top, alpha_only, mut last_opaque_idx,
+                )
+                skip_depth = sd
+                skip_ops = so
+            }
+            .PopGroup => {
+                last_opaque_idx = -1i64
+                compile_pop_group(mut st, canvas, plan, first, mut top)
+            }
+            .Path { verbs, fill, stroke, even_odd, opacity, blend, clip_id, mask_id, filter, xf } => {
+                let has_fill = !(fill is .None)
+                let has_stroke = stroke is .Some(_)
+                if !has_fill && !has_stroke && clip_id < 0i32 && mask_id < 0i32 && (filter is .None) {
+                    last_opaque_idx = -1i64
+                    continue
+                }
+                let eff_blend = if alpha_only && blend != .Normal && blend != .PlusLighter
+                    && (filter is .None) && opacity >= 0.9999f32
+                {
+                    BlendMode.Normal
+                } else {
+                    blend
+                }
+                let is_opaque_solid = alpha_only && !even_odd && opacity >= 0.9999f32
+                    && eff_blend == .Normal && clip_id < 0i32 && mask_id < 0i32 && (filter is .None)
+                    && is_identity_xf(xf) && paint_fill_is_opaque(fill)
+                let pxf = Affine2D.concat(top.xf, xf)
+                let can_direct = path_can_inline_direct(fill, stroke, opacity, eff_blend, clip_id, mask_id, filter)
+                let use_group_pair = can_direct && has_fill && has_stroke && (opacity < 0.9999f32 || eff_blend != .Normal)
+                if !can_direct || use_group_pair {
+                    compile_path_slow(
+                        mut st, canvas, plan, verbs.view_of(), fill, stroke, even_odd,
+                        opacity, eff_blend, clip_id, mask_id, filter, pxf,
+                        !can_direct, alpha_only, mut top,
+                    )
+                    last_opaque_idx = if is_opaque_solid { cur_oi.to_i64() } else { -1i64 }
+                    continue
+                }
+                let bounds = verbs_local_bounds(verbs.view_of())
+                let (lx0, ly0, lx1, ly1) = bounds
+                let pad = path_stroke_pad(stroke, pxf)
+                if !bounds_hit_rect(lx0, ly0, lx1, ly1, pxf, pad, top.cull) {
+                    last_opaque_idx = if is_opaque_solid { cur_oi.to_i64() } else { -1i64 }
+                    continue
+                }
+                let no_disp = alpha_only && eff_blend == .Normal
+                let eff_tag = if alpha_only { floki_visibility.DepthTag.none() } else { top.depth_tag }
+                let pflags = pack_path_flags(PATH_FLAG_DRAW, eff_blend)
+                let p_box = tile_box_none()
+                if has_fill {
+                    p_box = emit_verbs_flags(
+                        mut st, canvas, top.target_surf, verbs.view_of(), bounds, pxf,
+                        fill, no_disp, opacity, even_odd, top.clip_tile_box, pflags, eff_tag,
+                    )
+                }
+                if stroke is .Some(s) {
+                    p_box = tile_box_union(
+                        p_box,
+                        emit_stroke_verbs_flags(
+                            mut st, canvas, top.target_surf, verbs.view_of(), bounds, pxf,
+                            s, no_disp, opacity, top.clip_tile_box, pflags, eff_tag,
+                        ),
+                    )
+                }
+                top.dirty = tile_box_union(top.dirty, p_box)
+                last_opaque_idx = if is_opaque_solid { cur_oi.to_i64() } else { -1i64 }
+            }
+            .StaticRun { key, opaque, stub_only: _, blend, opacity, ops: sops } => {
+                last_opaque_idx = -1i64
+                let run_dirty = compile_static_run_op(
+                    mut st, canvas, plan, key, opaque, blend, opacity, sops.view_of(), top, alpha_only,
+                )
+                top.dirty = tile_box_union(top.dirty, run_dirty)
+            }
+            .Finish { mottle, vig, w, h } => {
+                last_opaque_idx = -1i64
+                emit_finish_stack(mut st, top.target_surf, mottle, vig, w, h)
+                top.dirty = tile_box_full(st.out_w, st.out_h)
+            }
+            .SavePlate { slot } => {
+                last_opaque_idx = -1i64
+                let fb = flush_batch(mut st)
+                top.dirty = tile_box_union(top.dirty, fb)
+                let sop = GpuSceneOp.zero(OP_SAVE_PLATE)
+                sop.src_surf = top.target_surf
+                sop.arg0 = slot
+                st.ops.push(sop)
+            }
+            .BakePlate { slot, ops: bops } => {
+                last_opaque_idx = -1i64
+                compile_bake_plate_op(mut st, canvas, slot, bops.view_of(), mut top)
+            }
+            .BlitPlate { slot, blend, opacity, replace, inv_xf, use_affine, denominator, sx0, sy0, sx1, sy1 } => {
+                last_opaque_idx = -1i64
+                compile_blit_plate_op(
+                    mut st, slot, blend, opacity, replace, inv_xf, use_affine, denominator, sx0, sy0, sx1, sy1, mut top,
+                )
+            }
+            .FinishBake { slot_wash, slot_grain, slot_vig, slot_mottle, mottle, vig, w, h } => {
+                last_opaque_idx = -1i64
+                emit_finish_bake(mut st, slot_wash, slot_grain, slot_vig, slot_mottle, mottle, vig, w, h)
+            }
+            .FinishApply { slot_wash, slot_grain, slot_vig, slot_mottle, mottle, vig } => {
+                last_opaque_idx = -1i64
+                emit_finish_apply(mut st, top.target_surf, slot_wash, slot_grain, slot_vig, slot_mottle, mottle, vig)
+                top.dirty = tile_box_full(st.out_w, st.out_h)
+            }
+            .ContactAo { radius_m, max_depth_delta_m, strength, same_id_weight, actor_receive_scale, ink_r, ink_g, ink_b } => {
+                last_opaque_idx = -1i64
+                let fb = flush_batch(mut st)
+                top.dirty = tile_box_union(top.dirty, fb)
+                if strength > 1.0e-5f32 && radius_m > 1.0e-4f32 {
+                    let ao_op = GpuSceneOp.zero(OP_CONTACT_AO)
+                    ao_op.dst_surf = top.target_surf
+                    ao_op.f0 = radius_m
+                    ao_op.f1 = max_depth_delta_m
+                    ao_op.f2 = strength
+                    ao_op.f3 = same_id_weight
+                    ao_op.f4 = actor_receive_scale
+                    ao_op.f5 = ink_r
+                    ao_op.f6 = ink_g
+                    ao_op.f7 = ink_b
+                    st.ops.push(ao_op)
+                    top.dirty = tile_box_full(st.out_w, st.out_h)
+                }
+            }
+        }
+    }
+    let tail = flush_batch(mut st)
+    let root_dirty = if st.group_stack.len() == first { top.dirty } else { st.group_stack[first].dirty }
+    st.group_stack.truncate(first)
+    tile_box_union(root_dirty, tail)
+}
+
+/// Compile `canvas` rendered through `view_xf` with retained VRAM `StaticRun` plate plan `plan`,
+/// reusing `scratch` buffers (`tile_counts`, group stack, stroke buffers, and pattern/LUT dedup
+/// tables) across frames for zero per-frame scratch churn and 100% bit-identical output.
+pub fn compile_canvas_with_plates_scratch(
+    canvas: Canvas2D,
+    out_w: u32,
+    out_h: u32,
+    view_xf: Affine2D,
+    plan: PlateCompilePlan,
+    mut scratch: CompileScratch,
+) -> (CompiledScene, Vec<(u64, PlateSlotInfo)>) {
+    compile_scene(canvas, out_w, out_h, view_xf, plan, mut scratch, false)
+}
+
+/// Only PreviewPlan can request unbinned geometry. It keeps that scene
+/// private until every original raster batch has its complete tile tables.
+priv fn compile_scene(
+    canvas: Canvas2D, out_w: u32, out_h: u32, view_xf: Affine2D,
+    plan: PlateCompilePlan, mut scratch: CompileScratch, defer_tiles: bool,
+) -> (CompiledScene, Vec<(u64, PlateSlotInfo)>) {
+    let sx = std.f32.sqrt(view_xf.sx * view_xf.sx + view_xf.ky * view_xf.ky)
+    let sy = std.f32.sqrt(view_xf.kx * view_xf.kx + view_xf.sy * view_xf.sy)
+    let scale_x = if sx > 1.0e-4f32 { sx } else { 1.0f32 }
+    let scale_y = if sy > 1.0e-4f32 { sy } else { 1.0f32 }
+    let st = compiler_from_scratch(out_w, out_h, scale_x, scale_y, canvas.patterns.len(), mut scratch)
+    st.defer_tiles = defer_tiles
+
+    let clr0 = GpuSceneOp.zero(OP_CLEAR_SURF)
+    clr0.dst_surf = 0u32
+    st.ops.push(clr0)
+    let full_cull = cull_rect_full(out_w.to_f32(), out_h.to_f32())
+    let full_box = tile_box_full(out_w, out_h)
+    let _ = compile_ops(
+        mut st, canvas, plan, dense_order(canvas.ops.view_of()), 0u32, view_xf, full_cull, full_box, false,
+    )
+    let _ = flush_batch(mut st)
+
+    // Skip dead surf-0 writes (`OP_CLEAR_SURF` + full-screen `ART_INK` backdrop from `world_apply_view_to_canvas`)
+    // whenever a full-screen `OP_BLIT_PLATE(BLEND_REPLACE, op=1.0)` overwrites all of surf 0 before surf 0 is ever read!
+    let dead_end: u64 = 0u64
+    let found_replace = false
+    for oi in 0..st.ops.len() {
+        let op = st.ops[oi]
+        if op.dst_surf == 0xFFFF_FFFFu32 { continue }
+        let reads_s0 = ((op.opcode == OP_BLIT_COMPOSITE || op.opcode == OP_GAUSSIAN_BLUR
+            || op.opcode == OP_DISPLACE || op.opcode == OP_DROP_SHADOW
+            || op.opcode == OP_COPY_SURF_TO_PIXELS || op.opcode == OP_SAVE_PLATE)
+            && (op.src_surf == 0u32 || (op.opcode == OP_BLIT_COMPOSITE && (op.arg2 == 1u32 || op.arg2 == 2u32) && op.aux_surf == 0u32)))
+            || (op.opcode == OP_CONTACT_AO && op.dst_surf == 0u32)
+        if reads_s0 { break }
+        if op.opcode == OP_BLIT_PLATE && op.dst_surf == 0u32 && op.arg1 == BLEND_REPLACE && op.f0 >= 0.9999f32 {
+            let covers_full = (op.tx1 == 0u32 && op.ty1 == 0u32)
+                || (op.tx0 == 0u32 && op.ty0 == 0u32 && op.tx1 >= full_box.x1 && op.ty1 >= full_box.y1)
+            if covers_full {
+                dead_end = oi
+                found_replace = true
+                break
+            }
+        }
+        if op.dst_surf == 0u32 && (op.opcode == OP_BLIT_PLATE || op.opcode == OP_BLIT_COMPOSITE) { break }
+    }
+    if found_replace {
+        for oi in 0..dead_end {
+            if st.ops[oi].dst_surf == 0u32
+                && (st.ops[oi].opcode == OP_CLEAR_SURF || st.ops[oi].opcode == OP_RASTER_BATCH)
+            {
+                st.ops[oi].dst_surf = 0xFFFF_FFFFu32
+            }
+        }
+    } else if st.ops.len() >= 2u64 && st.ops[0].opcode == OP_CLEAR_SURF && st.ops[0].dst_surf == 0u32 {
+        let op1 = st.ops[1]
+        let covers_full = (op1.tx1 == 0u32 && op1.ty1 == 0u32)
+            || (op1.tx0 == 0u32 && op1.ty0 == 0u32 && op1.tx1 >= full_box.x1 && op1.ty1 >= full_box.y1)
+        if op1.opcode == OP_RASTER_BATCH && op1.dst_surf == 0u32 && covers_full {
+            let r1 = op1
+            r1.arg2 = 1u32
+            st.ops[1] = r1
+            st.ops[0].dst_surf = 0xFFFF_FFFFu32
+        }
+    }
+
+    // Keep the pattern prefix length so a fixed scene can bake its textures once.
+    let pattern_ops = 0u32
+    if !st.baked_pats.is_empty() {
+        let main_len = st.ops.len()
+        let no_plan = PlateCompilePlan.disabled()
+        let n_used = st.baked_pats.len()
+        for ui in 0..n_used {
+            let bp = st.baked_pats[ui]
+            let p = canvas.patterns[bp.source_id]
+            let psurf = alloc_custom_surf(mut st, bp.tex_w, bp.tex_h)
+            let p_clr_idx = st.ops.len()
+            let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+            clr.dst_surf = psurf
+            st.ops.push(clr)
+            let pxf = Affine2D.scale(bp.tex_w.to_f32() / p.width, bp.tex_h.to_f32() / p.height)
+            let pcull = cull_rect_full(bp.tex_w.to_f32(), bp.tex_h.to_f32())
+            let pbox = tile_box_full(bp.tex_w, bp.tex_h)
+            let _ = compile_ops(
+                mut st, canvas, no_plan, dense_order(p.ops.view_of()), psurf, pxf, pcull, pbox, false,
+            )
+            let _ = flush_batch(mut st)
+            if p_clr_idx + 2u64 == st.ops.len()
+                && st.ops[p_clr_idx + 1u64].opcode == OP_RASTER_BATCH
+                && st.ops[p_clr_idx + 1u64].dst_surf == psurf
+                && st.ops[p_clr_idx + 1u64].tx0 == 0u32
+                && st.ops[p_clr_idx + 1u64].ty0 == 0u32
+                && st.ops[p_clr_idx + 1u64].tx1 >= pbox.x1
+                && st.ops[p_clr_idx + 1u64].ty1 >= pbox.y1
+            {
+                let rp = st.ops[p_clr_idx + 1u64]
+                rp.arg2 = 1u32
+                st.ops[p_clr_idx] = rp
+                let _ = st.ops.pop() catch { NotFound { .. } => GpuSceneOp.zero(OP_CLEAR_SURF) }
+            }
+            let cpy = GpuSceneOp.zero(OP_COPY_SURF_TO_PIXELS)
+            cpy.src_surf = psurf
+            cpy.arg0 = bp.tex_base
+            cpy.arg1 = bp.tex_w
+            cpy.arg2 = bp.tex_h
+            st.ops.push(cpy)
+        }
+        let total_ops = st.ops.len()
+        if total_ops > main_len {
+            pattern_ops = (total_ops - main_len).to_u32()
+            let reordered: Vec<GpuSceneOp> = Vec.with_capacity<GpuSceneOp>(total_ops)
+            for i in main_len..total_ops { reordered.push(st.ops[i].clone()) }
+            for i in 0..main_len { reordered.push(st.ops[i].clone()) }
+            st.ops = move reordered
+        }
+    }
+
+    let (scene, plates) = compiler_finish_to_scratch(move st, mut scratch)
+    scene.pattern_ops = pattern_ops
+    (move scene, move plates)
+}
+
+/// Compile `canvas` rendered through `view_xf` with retained VRAM `StaticRun` plate plan `plan`.
+/// Returns `(CompiledScene, newly_baked_plates)` where `newly_baked_plates` contains every slot baked on this frame.
+pub fn compile_canvas_with_plates(
+    canvas: Canvas2D,
+    out_w: u32,
+    out_h: u32,
+    view_xf: Affine2D,
+    plan: PlateCompilePlan,
+) -> (CompiledScene, Vec<(u64, PlateSlotInfo)>) {
+    let scratch = CompileScratch.new()
+    compile_canvas_with_plates_scratch(canvas, out_w, out_h, view_xf, plan, mut scratch)
+}
+
+/// Compile `canvas` rendered through `view_xf` reusing `scratch` across frames (bit-identical to `compile_canvas`).
+pub fn compile_canvas_scratch(
+    canvas: Canvas2D,
+    out_w: u32,
+    out_h: u32,
+    view_xf: Affine2D,
+    mut scratch: CompileScratch,
+) -> CompiledScene {
+    let (sc, _) = compile_canvas_with_plates_scratch(
+        canvas, out_w, out_h, view_xf, PlateCompilePlan.disabled(), mut scratch,
+    )
+    sc
+}
+
+/// Compile `canvas` rendered through `view_xf` into a flat, zero-recursion `CompiledScene`
+/// with in-shader 4x MSAA clip stack, active clip-box culling, and deduped lazy pattern baking.
+pub fn compile_canvas(canvas: Canvas2D, out_w: u32, out_h: u32, view_xf: Affine2D) -> CompiledScene {
+    let (sc, _) = compile_canvas_with_plates(canvas, out_w, out_h, view_xf, PlateCompilePlan.disabled())
+    sc
+}

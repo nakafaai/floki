@@ -1,0 +1,214 @@
+/// Edge lists for the four sample rows in each pixel of a 16 px tile strip.
+/// Crossing edges keep their original floating-point endpoints. Only edges
+/// whose entire X range is to the left contribute to the integer backdrop.
+namespace floki_ink
+
+priv const NO_LINK: u32 = std.u32.MAX
+priv const BIN_PACKED: u32 = 0x80000000u32
+priv const BIN_WIDE: u32 = 0x40000000u32
+priv const BIN_FULL: u32 = 0xffffffffu32
+
+@derive(Copy)
+priv struct SegmentTile {
+    edge: u32 = NO_LINK
+    event: u32 = NO_LINK
+    count: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct TileEdge {
+    id: u32
+    next: u32
+}
+
+@derive(Copy)
+priv struct WindEvent {
+    first: u32
+    past: u32
+    direction: i32
+    next: u32
+}
+
+priv struct SegmentBins {
+    tiles: Vec<SegmentTile> = []
+    edges: Vec<TileEdge> = []
+    events: Vec<WindEvent> = []
+}
+
+/// Exact half-open sample interval. The Y sample centers are 0.125, 0.375,
+/// 0.625 and 0.875. No floating-point line intersections move to the CPU.
+@inline
+priv fn sample_boundary(y: f32, start: u32, end: u32) -> u32 {
+    if y <= start.to_f32() * 0.25f32 { return start }
+    if y >= end.to_f32() * 0.25f32 { return end }
+    std.f32.ceil(y * 4.0f32 - 0.5f32).to_u32()
+}
+
+/// For each affected Y strip, queue local edge indices and exactly one
+/// winding change at the first tile completely to the right of that edge.
+priv fn scatter_segments(mut bins: SegmentBins, p: GpuRichPath, segments: [GpuSegment], width: u32) -> bool {
+    let count = width.to_u64() * (p.tile_y1 - p.tile_y0).to_u64()
+    let max_links = 16u64 * p.seg_count.to_u64() + 4u64 * count
+    bins.tiles.clear()
+    bins.edges.clear()
+    bins.events.clear()
+    bins.tiles.reserve(count)
+    for _ in 0u64..count { bins.tiles.push(SegmentTile {}) }
+    let y0 = p.tile_y0 * 64u32
+    let y1 = p.tile_y1 * 64u32
+    let begin = p.seg_start.to_u64()
+    let past = begin + p.seg_count.to_u64()
+    for id in begin..past {
+        let s = segments[id]
+        if !std.f32.is_finite(s.y0) || !std.f32.is_finite(s.y1)
+            || !std.f32.is_finite(s.x0) || !std.f32.is_finite(s.x1) { return false }
+        let lo = sample_boundary(std.num.min(s.y0, s.y1), y0, y1)
+        let hi = sample_boundary(std.num.max(s.y0, s.y1), y0, y1)
+        if lo >= hi { continue }
+        let left = std.num.min(s.x0, s.x1)
+        let right = std.num.max(s.x0, s.x1)
+        let first = std.num.max(p.tile_x0, clamp_tile(left, p.tile_x1))
+        if first >= p.tile_x1 { continue }
+        let after = if right <= 0.0f32 { p.tile_x0 }
+            else if right >= p.tile_x1.to_f32() * 16.0f32 { p.tile_x1 }
+            else { std.num.max(p.tile_x0, std.f32.ceil(right / 16.0f32).to_u32()) }
+        let first_y = lo / 64u32
+        let last_y = (hi - 1u32) / 64u32
+        // Reject unhelpful Cartesian expansion of enormous diagonal edges.
+        // The unchanged raw shader handles this path, including every clip.
+        let cost = (last_y - first_y + 1u32).to_u64() * (after - first + 1u32).to_u64()
+        if bins.edges.len() + bins.events.len() + cost > max_links { return false }
+        for ty in first_y..=last_y {
+            let row = (ty - p.tile_y0) * width
+            for tx in first..after {
+                let i = (row + tx - p.tile_x0).to_u64()
+                let next = bins.tiles[i].edge
+                bins.tiles[i].edge = bins.edges.len().to_u32()
+                bins.tiles[i].count += 1u32
+                bins.edges.push(TileEdge { id: id.to_u32(), next })
+            }
+            if after == p.tile_x1 { continue }
+            let i = (row + after - p.tile_x0).to_u64()
+            let next = bins.tiles[i].event
+            bins.tiles[i].event = bins.events.len().to_u32()
+            bins.events.push(WindEvent {
+                first: if ty == first_y { lo % 64u32 } else { 0u32 },
+                past: if ty == last_y { hi - ty * 64u32 } else { 64u32 },
+                direction: if s.y1 > s.y0 { 1i32 } else { -1i32 }, next,
+            })
+        }
+    }
+    true
+}
+
+priv struct WindRow {
+    delta: [i32; 64] = [0i32; 64]
+    changes: u32 = 0u32
+    format: u32 = 0u32
+    value: u32 = 0u32
+}
+
+@inline
+priv fn change_wind(mut row: WindRow, at: u32, dir: i32) {
+    if at == 64u32 { return }
+    let i = at.to_u64()
+    let before = row.delta[i]
+    let after = before + dir
+    row.delta[i] = after
+    if at == 0u32 { return }
+    if before == 0i32 { row.changes += 1u32 }
+    if after == 0i32 { row.changes -= 1u32 }
+}
+
+/// Uniform rows carry a signed winding directly. Other rows share one table
+/// until the next event. Wide windings never saturate into a signed byte.
+priv fn write_wind(mut row: WindRow, mut words: Vec<u32>) {
+    if row.changes == 0u32 {
+        row.format = 0u32
+        row.value = row.delta[0].to_u32()
+        return
+    }
+    row.value = words.len().to_u32()
+    row.format = BIN_PACKED
+    let wind = 0i32
+    for i in 0u64..16u64 {
+        let word = 0u32
+        for k in 0u64..4u64 {
+            wind += row.delta[i * 4u64 + k]
+            if wind < -128i32 || wind > 127i32 {
+                words.truncate(row.value.to_u64())
+                row.format = BIN_WIDE
+                let full = 0i32
+                for d in row.delta {
+                    full += d
+                    words.push(full.to_u32())
+                }
+                return
+            }
+            word |= (wind.to_u32() & 255u32) << (k * 8u64).to_u32()
+        }
+        words.push(word)
+    }
+}
+
+/// A tile header is empty (0), fully covered (BIN_FULL), or a pointer to
+/// [format | edge_count, winding or row offset, absolute segment ids...].
+/// Preserve the original ascending order of integer winding contributions.
+priv fn write_tile(
+    bins: SegmentBins, tile: SegmentTile, even_odd: bool, mut row: WindRow, mut words: Vec<u32>,
+) -> u32 {
+    if tile.event != NO_LINK {
+        let j = tile.event
+        while j != NO_LINK {
+            let ev = bins.events[j.to_u64()]
+            change_wind(mut row, ev.first, ev.direction)
+            change_wind(mut row, ev.past, -ev.direction)
+            j = ev.next
+        }
+        write_wind(mut row, mut words)
+    }
+    if tile.count == 0u32 && row.format == 0u32 {
+        if row.value == 0u32 || (even_odd && (row.value & 1u32) == 0u32) { return 0u32 }
+        return BIN_FULL
+    }
+    let ptr = words.len().to_u32()
+    words.push(row.format | tile.count)
+    words.push(row.value)
+    let n = tile.count.to_u64()
+    for _ in 0u64..n { words.push(0u32) }
+    let at = words.len()
+    let j = tile.edge
+    while j != NO_LINK {
+        let link = bins.edges[j.to_u64()]
+        at -= 1u64
+        words[at] = link.id
+        j = link.next
+    }
+    ptr
+}
+
+priv fn append_path_bins(
+    mut bins: SegmentBins, p: GpuRichPath, segments: [GpuSegment], mut words: Vec<u32>,
+) -> u32 {
+    if p.seg_count <= 16u32 || p.tile_x0 >= p.tile_x1 || p.tile_y0 >= p.tile_y1 { return 0u32 }
+    let width = p.tile_x1 - p.tile_x0
+    let height = p.tile_y1 - p.tile_y0
+    let area = width.to_u64() * height.to_u64()
+    if p.seg_count >= BIN_WIDE || area > 1048576u64 || p.tile_y1 > 1048576u32 { return 0u32 }
+    if area < 4u64 || area * p.seg_count.to_u64() < 512u64 { return 0u32 }
+    if !scatter_segments(mut bins, p, segments, width) { return 0u32 }
+    let start = words.len()
+    // Header, at most one full backdrop + record per tile, then local indices.
+    if start + area * 67u64 + bins.edges.len() >= std.u32.MAX.to_u64() { return 0u32 }
+    words.reserve(area + bins.edges.len())
+    for _ in 0u64..area { words.push(0u32) }
+    for y in 0u32..height {
+        let row = WindRow {}
+        for x in 0u32..width {
+            let i = (y * width + x).to_u64()
+            let ptr = write_tile(bins, bins.tiles[i], p.even_odd != 0u32, mut row, mut words)
+            words[start + i] = ptr
+        }
+    }
+    start.to_u32()
+}

@@ -1,0 +1,162 @@
+/// Disperse closed contour chains into disjoint 128 px scissors after projection
+/// and stroke expansion. A cell sees one compound paint with the original fill
+/// rule, gradient transform, blend and opacity, even when its contours overlap.
+namespace floki_ink
+
+priv const CELL_TILES: u32 = 8u32
+
+@derive(Copy)
+priv struct ContourSpan {
+    start: u32
+    end: u32
+    next: u32
+}
+
+@derive(Copy)
+priv struct ContourCell {
+    box: TileBox
+    head: u32
+    tail: u32
+    count: u32
+}
+
+priv struct ContourGrid {
+    cells: Vec<ContourCell> = []
+    spans: Vec<ContourSpan> = []
+    ordered: Vec<GpuSegment> = []
+}
+
+@inline
+priv fn clamp_tile(x: f32, limit: u32) -> u32 {
+    if x <= 0.0f32 { return 0u32 }
+    if x >= limit.to_f32() * 16.0f32 { return limit }
+    (x / 16.0f32).to_u32()
+}
+
+/// Horizontal edges are absent in the raster ABI. A continuous chain returning
+/// to its starting Y has exactly zero net winding beyond its X extent, for
+/// every sample Y. Closing a chain early on a repeated Y is safe for the same
+/// reason. Preserve the unsplit path on discontinuities or excessive fanout.
+priv fn collect_contours(
+    mut grid: ContourGrid, edges: [GpuSegment], clip: TileBox, cols: u32,
+) -> bool {
+    let cx0 = clip.x0 / CELL_TILES
+    let cy0 = clip.y0 / CELL_TILES
+    let start = 0u64
+    let copies = 0u64
+    while start < edges.len() {
+        let first = edges[start]
+        let x0 = first.x0
+        let y0 = first.y0
+        let x1 = x0
+        let y1 = y0
+        let y = first.y0
+        let end = start
+        while end < edges.len() {
+            let e = edges[end]
+            if e.y0 != y || !std.f32.is_finite(e.x0) || !std.f32.is_finite(e.x1)
+                || !std.f32.is_finite(e.y1) { return false }
+            x0 = std.num.min(x0, std.num.min(e.x0, e.x1))
+            x1 = std.num.max(x1, std.num.max(e.x0, e.x1))
+            y0 = std.num.min(y0, e.y1)
+            y1 = std.num.max(y1, e.y1)
+            y = e.y1
+            end += 1u64
+            if y == first.y0 { break }
+        }
+        if y != first.y0 { return false }
+        let lo = start
+        start = end
+        if x1 < 0.0f32 || y1 < 0.0f32 { continue }
+        let b = tile_box_intersect(clip, TileBox {
+            x0: clamp_tile(x0, clip.x1), y0: clamp_tile(y0, clip.y1),
+            x1: clamp_tile(x1, clip.x1) + 1u32, y1: clamp_tile(y1, clip.y1) + 1u32,
+        })
+        if tile_box_is_empty(b) { continue }
+        let gx0 = b.x0 / CELL_TILES
+        let gx1 = (b.x1 - 1u32) / CELL_TILES
+        let gy0 = b.y0 / CELL_TILES
+        let gy1 = (b.y1 - 1u32) / CELL_TILES
+        copies += (end - lo) * (gx1 - gx0 + 1u32).to_u64() * (gy1 - gy0 + 1u32).to_u64()
+        if copies > edges.len() * 2u64 { return false }
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                let idx = ((gy - cy0) * cols + gx - cx0).to_u64()
+                let cell = grid.cells[idx]
+                let part = tile_box_intersect(b, TileBox {
+                    x0: gx * CELL_TILES, x1: (gx + 1u32) * CELL_TILES,
+                    y0: gy * CELL_TILES, y1: (gy + 1u32) * CELL_TILES,
+                })
+                let next = grid.spans.len().to_u32()
+                if cell.count == 0u32 { cell.head = next }
+                else { grid.spans[cell.tail.to_u64()].next = next }
+                cell.box = tile_box_union(cell.box, part)
+                cell.tail = next
+                cell.count += (end - lo).to_u32()
+                grid.cells[idx] = cell
+                grid.spans.push(ContourSpan { start: lo.to_u32(), end: end.to_u32(), next: std.u32.MAX })
+            }
+        }
+    }
+    true
+}
+
+@inline(never)
+priv fn partition_contours(
+    mut grid: ContourGrid, path: GpuRichPath, mut paths: Vec<GpuRichPath>, mut segments: Vec<GpuSegment>,
+) -> bool {
+    let kind = path.flags & 15u32
+    if kind != PATH_FLAG_DRAW && kind != PATH_FLAG_GROUP_MEMBER { return false }
+    let clip = TileBox { x0: path.tile_x0, y0: path.tile_y0, x1: path.tile_x1, y1: path.tile_y1 }
+    if tile_box_is_empty(clip) { return false }
+    let cols = (clip.x1 - 1u32) / CELL_TILES - clip.x0 / CELL_TILES + 1u32
+    let rows = (clip.y1 - 1u32) / CELL_TILES - clip.y0 / CELL_TILES + 1u32
+    let size = cols.to_u64() * rows.to_u64()
+    if size < 2u64 || size > 16384u64 { return false }
+    grid.cells.clear()
+    grid.spans.clear()
+    grid.ordered.clear()
+    grid.cells.reserve(size)
+    let empty = ContourCell { box: tile_box_none(), head: 0u32, tail: 0u32, count: 0u32 }
+    for _ in 0u64..size { grid.cells.push(empty) }
+    let base = path.seg_start.to_u64()
+    if !collect_contours(mut grid, segments.view_of()[base..], clip, cols) { return false }
+
+    let cells = 0u64
+    let work = 0u64
+    let copies = 0u64
+    for cell in grid.cells {
+        if cell.count == 0u32 { continue }
+        cells += 1u64
+        copies += cell.count.to_u64()
+        work += (cell.box.x1 - cell.box.x0).to_u64() * (cell.box.y1 - cell.box.y0).to_u64() * cell.count.to_u64()
+    }
+    let original = (clip.x1 - clip.x0).to_u64() * (clip.y1 - clip.y0).to_u64() * path.seg_count.to_u64()
+    if cells < 2u64 || work >= original / 2u64 || base + copies > std.u32.MAX.to_u64() { return false }
+
+    grid.ordered.reserve(copies)
+    paths.reserve(cells)
+    for cell in grid.cells {
+        if cell.count == 0u32 { continue }
+        let index = paths.len().to_u32()
+        let part = path.clone()
+        set_path_box(mut part, cell.box)
+        part.seg_start = (base + grid.ordered.len()).to_u32()
+        part.seg_count = cell.count
+        paths.push(move part)
+        let id = cell.head
+        while id != std.u32.MAX {
+            let span = grid.spans[id.to_u64()]
+            for e in segments.view_of()[base + span.start.to_u64()..base + span.end.to_u64()] {
+                let copy = e
+                copy.path_idx = index
+                grid.ordered.push(copy)
+            }
+            id = span.next
+        }
+    }
+    segments.truncate(base)
+    segments.reserve(copies)
+    for edge in grid.ordered { segments.push(edge) }
+    true
+}

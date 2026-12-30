@@ -1,0 +1,425 @@
+/// ISO-BMFF `+faststart` BT.709 MP4 Muxer & Reader.
+/// - `ftyp` (`isom` / `iso2` / `avc1` / `mp41`)
+/// - `moov` strictly before `mdat` (`+faststart`)
+/// - Video track: `avc1` + `avcC` + `colr` (`nclx` 1/1/1/0 BT.709 TV limited range) + `pasp` (1:1)
+/// - Audio track: `mp4a` + `esds` (512 kbps AAC-LC `AudioSpecificConfig`) + `edts`/`elst` (`media_time = 1024`)
+namespace floki_interop
+
+pub const VIDEO_SAMPLE_DURATION: u32 = 1000u32
+
+/// Typed errors raised during Pure-Blood ISO-BMFF MP4 muxing or validation.
+@derive(Copy, Eq)
+pub enum Mp4Error {
+    EmptyStream,
+    InvalidParams,
+    MissingParameterSets,
+    InvalidAccessUnit,
+    Truncated,
+}
+
+/// One Annex-B H.264 access unit handed to the Pure-Blood MP4 muxer.
+pub struct H264AccessUnit {
+    pub annex_b: Vec<u8>
+    pub is_keyframe: bool
+}
+
+/// Find the next Annex-B start code (`00 00 01` or `00 00 00 01`) at or after `min_i`
+/// using SIMD `std.bytes.find_byte` scanning for `0x01`, returning `(sc_start, body_start)`.
+@overflow(wrap)
+pub fn find_next_annex_b_start_code(data: [u8], min_i: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    if min_i > n || n - min_i < 3u64 { return .None }
+    let pos = min_i + 2u64
+    while pos < n {
+        let hit = std.bytes.find_byte(data, pos, n, 1u8)
+        if hit >= n || hit < 2u64 { return .None }
+        if data[hit - 1u64] == 0u8 && data[hit - 2u64] == 0u8 {
+            let i = hit - 2u64
+            let sc_start = if i > min_i && data[i - 1u64] == 0u8 { i - 1u64 } else { i }
+            return .Some((sc_start, hit + 1u64))
+        }
+        if n - hit <= 3u64 { return .None }
+        pos = hit + 3u64
+    }
+    .None
+}
+
+/// Scan an Annex-B byte slice into `(body_start, body_end)` non-empty NALU spans using
+/// SIMD start-code search without copying any NALU payload bytes.
+pub fn scan_annex_b_nalu_spans(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let cur = find_next_annex_b_start_code(data, 0u64)
+    while cur is .Some(pair) {
+        let (_, body_start) = pair
+        let next = find_next_annex_b_start_code(data, body_start)
+        let body_end = match next {
+            .Some((next_sc, _)) => next_sc
+            .None => data.len()
+        }
+        if body_end > body_start {
+            out.push((body_start, body_end))
+        }
+        cur = next
+    }
+    out
+}
+
+/// Convert one Annex-B H.264 access unit directly into AVCC length-prefixed NALUs appended to
+/// `dst` with zero intermediate `Vec<u8>` allocations, capturing the first SPS and PPS seen.
+/// Returns `(sample_bytes_written, is_idr)`.
+@overflow(wrap)
+pub fn append_annex_b_avcc(
+    data: [u8],
+    mut sps: Vec<u8>,
+    mut pps: Vec<u8>,
+    mut dst: Vec<u8>,
+) -> (u64, bool) fails { Mp4Error } {
+    let start_len = dst.len()
+    let is_idr = false
+    let cur = find_next_annex_b_start_code(data, 0u64)
+    while cur is .Some(pair) {
+        let (_, body_start) = pair
+        let next = find_next_annex_b_start_code(data, body_start)
+        let body_end = match next {
+            .Some((next_sc, _)) => next_sc
+            .None => data.len()
+        }
+        if body_end > body_start {
+            let nal = data[body_start..body_end]
+            if nal.len() < 2u64 {
+                dst.truncate(start_len)
+                fail .InvalidAccessUnit
+            }
+            let kind = nal[0] & 31u8
+            if kind == 7u8 {
+                if sps.len() == 0u64 { sps.push_bytes(nal) }
+            } else if kind == 8u8 {
+                if pps.len() == 0u64 { pps.push_bytes(nal) }
+            } else if kind != 9u8 {
+                if kind == 5u8 { is_idr = true }
+                dst.push_u32_be(nal.len().to_u32())
+                dst.push_bytes(nal)
+            }
+        }
+        cur = next
+    }
+    let sample_len = dst.len() - start_len
+    if sample_len == 0u64 { fail .InvalidAccessUnit }
+    (sample_len, is_idr)
+}
+
+/// Split an Annex-B byte slice into individual NAL units (excluding `00 00 01` / `00 00 00 01` start codes).
+@overflow(wrap)
+pub fn split_annex_b_nalus(data: [u8]) -> Vec<Vec<u8>> {
+    let spans = scan_annex_b_nalu_spans(data)
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(spans.len())
+    for k in 0..spans.len() {
+        let (body_start, body_end) = spans[k]
+        let nal: Vec<u8> = Vec.with_capacity<u8>(body_end - body_start)
+        nal.push_bytes(data[body_start..body_end])
+        out.push(nal)
+    }
+    out
+}
+
+/// Mux an audio-only AAC-LC `.m4a` / `.mp4` container (`+faststart`, `esds`, `edts/elst`) so
+/// Apple CoreAudio (`afconvert`) and Symphonia can decode and verify `engine/media/aac.blood` directly.
+pub fn mux_aac_m4a_bytes(aac: EncodedAacTrack) -> Vec<u8> fails { Mp4Error } {
+    if aac.packets.len() == 0u64 { fail .EmptyStream }
+    let sizes: Vec<u32> = Vec.with_capacity<u32>(aac.packets.len())
+    let payload_len: u64 = 0u64
+    for i in 0..aac.packets.len() {
+        let sz = aac.packets[i].len().to_u32()
+        sizes.push(sz)
+        payload_len += sz.to_u64()
+    }
+    let total_audio_dur = (aac.packets.len().to_u32()) * AAC_FRAME_SAMPLES
+    let visible_dur = aac.expected_samples.to_u32()
+
+    let ftyp = mp4_file_type()
+    let stsd = build_audio_stsd(aac.sample_rate, aac.channels, aac.audio_specific_config.view_of(), aac.bitrate)
+    let smhd = mp4_full_box("smhd", 0u8, 0u32, [0u8, 0u8, 0u8, 0u8])
+    let dinf = build_dinf()
+    let hdlr = build_hdlr("soun", "SoundHandler")
+    let mdhd = build_mdhd(aac.sample_rate, total_audio_dur)
+    let tkhd = build_tkhd(1u32, visible_dur, 0x0100u16, 0u32, 0u32)
+    let edts = build_edts(visible_dur, aac.encoder_delay)
+    let mvhd = build_mvhd(aac.sample_rate, visible_dur, 2u32)
+
+    // Pass 1: measure moov length with placeholder chunk offset 0.
+    let stbl0 = build_single_chunk_stbl(stsd.view_of(), aac.packets.len().to_u32(), .Aac, sizes.view_of(), [], 0u32)
+    let minf0_b: Vec<u8> = []
+    push_slice(mut minf0_b, smhd.view_of())
+    push_slice(mut minf0_b, dinf.view_of())
+    push_slice(mut minf0_b, stbl0.view_of())
+    let minf0 = mp4_box("minf", minf0_b.view_of())
+    let mdia0_b: Vec<u8> = []
+    push_slice(mut mdia0_b, mdhd.view_of())
+    push_slice(mut mdia0_b, hdlr.view_of())
+    push_slice(mut mdia0_b, minf0.view_of())
+    let mdia0 = mp4_box("mdia", mdia0_b.view_of())
+    let trak0_b: Vec<u8> = []
+    push_slice(mut trak0_b, tkhd.view_of())
+    push_slice(mut trak0_b, edts.view_of())
+    push_slice(mut trak0_b, mdia0.view_of())
+    let trak0 = mp4_box("trak", trak0_b.view_of())
+    let moov0_b: Vec<u8> = []
+    push_slice(mut moov0_b, mvhd.view_of())
+    push_slice(mut moov0_b, trak0.view_of())
+    let moov0 = mp4_box("moov", moov0_b.view_of())
+
+    // Pass 2: exact chunk offset right past `ftyp + moov + mdat_header(8)` (`+faststart`).
+    let audio_offset = (ftyp.len() + moov0.len() + 8u64).to_u32()
+    let stbl = build_single_chunk_stbl(stsd.view_of(), aac.packets.len().to_u32(), .Aac, sizes.view_of(), [], audio_offset)
+    let minf_b: Vec<u8> = []
+    push_slice(mut minf_b, smhd.view_of())
+    push_slice(mut minf_b, dinf.view_of())
+    push_slice(mut minf_b, stbl.view_of())
+    let minf = mp4_box("minf", minf_b.view_of())
+    let mdia_b: Vec<u8> = []
+    push_slice(mut mdia_b, mdhd.view_of())
+    push_slice(mut mdia_b, hdlr.view_of())
+    push_slice(mut mdia_b, minf.view_of())
+    let mdia = mp4_box("mdia", mdia_b.view_of())
+    let trak_b: Vec<u8> = []
+    push_slice(mut trak_b, tkhd.view_of())
+    push_slice(mut trak_b, edts.view_of())
+    push_slice(mut trak_b, mdia.view_of())
+    let trak = mp4_box("trak", trak_b.view_of())
+    let moov_b: Vec<u8> = []
+    push_slice(mut moov_b, mvhd.view_of())
+    push_slice(mut moov_b, trak.view_of())
+    let moov = mp4_box("moov", moov_b.view_of())
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(ftyp.len() + moov.len() + 8u64 + payload_len)
+    push_slice(mut out, ftyp.view_of())
+    push_slice(mut out, moov.view_of())
+    push_u32_be(mut out, (8u64 + payload_len).to_u32())
+    push_slice(mut out, std.bytes.of_str("mdat").view_of())
+    for i in 0..aac.packets.len() {
+        push_slice(mut out, aac.packets[i].view_of())
+    }
+    out
+}
+
+priv fn build_delivery_moov(
+    mvhd: [u8],
+    vmhd: [u8],
+    dinf: [u8],
+    v_hdlr: [u8],
+    v_mdhd: [u8],
+    v_tkhd: [u8],
+    v_stsd: [u8],
+    v_count: u32,
+    v_sizes: [u32],
+    v_sync: [u32],
+    v_off: u32,
+    has_audio: bool,
+    a_stsd: [u8],
+    a_mdhd: [u8],
+    a_tkhd: [u8],
+    a_edts: [u8],
+    a_pkt_count: u32,
+    a_sizes: [u32],
+    a_off: u32,
+) -> Vec<u8> {
+    let v_stbl = build_single_chunk_stbl(v_stsd, v_count, .Avc, v_sizes, v_sync, v_off)
+    let v_minf_b: Vec<u8> = []
+    push_slice(mut v_minf_b, vmhd)
+    push_slice(mut v_minf_b, dinf)
+    push_slice(mut v_minf_b, v_stbl.view_of())
+    let v_minf = mp4_box("minf", v_minf_b.view_of())
+    let v_mdia_b: Vec<u8> = []
+    push_slice(mut v_mdia_b, v_mdhd)
+    push_slice(mut v_mdia_b, v_hdlr)
+    push_slice(mut v_mdia_b, v_minf.view_of())
+    let v_mdia = mp4_box("mdia", v_mdia_b.view_of())
+    let v_trak_b: Vec<u8> = []
+    push_slice(mut v_trak_b, v_tkhd)
+    push_slice(mut v_trak_b, v_mdia.view_of())
+    let v_trak = mp4_box("trak", v_trak_b.view_of())
+
+    let moov_b: Vec<u8> = []
+    push_slice(mut moov_b, mvhd)
+    push_slice(mut moov_b, v_trak.view_of())
+
+    if has_audio {
+        let smhd = mp4_full_box("smhd", 0u8, 0u32, [0u8, 0u8, 0u8, 0u8])
+        let a_hdlr = build_hdlr("soun", "SoundHandler")
+        let a_stbl = build_single_chunk_stbl(a_stsd, a_pkt_count, .Aac, a_sizes, [], a_off)
+        let a_minf_b: Vec<u8> = []
+        push_slice(mut a_minf_b, smhd.view_of())
+        push_slice(mut a_minf_b, dinf)
+        push_slice(mut a_minf_b, a_stbl.view_of())
+        let a_minf = mp4_box("minf", a_minf_b.view_of())
+        let a_mdia_b: Vec<u8> = []
+        push_slice(mut a_mdia_b, a_mdhd)
+        push_slice(mut a_mdia_b, a_hdlr.view_of())
+        push_slice(mut a_mdia_b, a_minf.view_of())
+        let a_mdia = mp4_box("mdia", a_mdia_b.view_of())
+        let a_trak_b: Vec<u8> = []
+        push_slice(mut a_trak_b, a_tkhd)
+        push_slice(mut a_trak_b, a_edts)
+        push_slice(mut a_trak_b, a_mdia.view_of())
+        let a_trak = mp4_box("trak", a_trak_b.view_of())
+        push_slice(mut moov_b, a_trak.view_of())
+    }
+    mp4_box("moov", moov_b.view_of())
+}
+
+/// Mux Annex-B H.264 video frames + optional Pure-Blood 512 kbps AAC-LC audio into a
+/// `+faststart` BT.709 TV limited-range ISO-BMFF MP4 (`colr` 1/1/1/0, `pasp` 1:1, `esds`, `elst`).
+pub fn mux_delivery_mp4_bytes(
+    width: u32,
+    height: u32,
+    fps: u32,
+    video_frames: [H264AccessUnit],
+    aac_opt: Option<EncodedAacTrack>,
+) -> Vec<u8> fails { Mp4Error } {
+    if video_frames.len() == 0u64 { fail .EmptyStream }
+    if width < 2u32 || height < 2u32 || fps == 0u32 { fail .InvalidParams }
+
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    let video_payload: Vec<u8> = []
+    let video_sizes: Vec<u32> = Vec.with_capacity<u32>(video_frames.len())
+    let video_sync: Vec<u32> = []
+
+    for idx in 0..video_frames.len() {
+        let (sample_len, is_idr) = append_annex_b_avcc(
+            video_frames[idx].annex_b.view_of(),
+            mut sps,
+            mut pps,
+            mut video_payload,
+        )?
+        if is_idr { video_sync.push((idx + 1u64).to_u32()) }
+        video_sizes.push(sample_len.to_u32())
+    }
+    let video_payload_len = video_payload.len()
+    if sps.len() < 4u64 || pps.len() < 2u64 { fail .MissingParameterSets }
+
+    let timescale = fps * VIDEO_SAMPLE_DURATION
+    let video_dur = video_frames.len().to_u32() * VIDEO_SAMPLE_DURATION
+    let avcc_payload = build_avcc_payload(sps.view_of(), pps.view_of())
+    let v_stsd = build_video_stsd(width, height, avcc_payload.view_of())
+    let vmhd = mp4_full_box("vmhd", 0u8, 1u32, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let dinf = build_dinf()
+    let v_hdlr = build_hdlr("vide", "VideoHandler")
+    let v_mdhd = build_mdhd(timescale, video_dur)
+    let v_tkhd = build_tkhd(1u32, video_dur, 0u16, width, height)
+
+    let has_audio = aac_opt is .Some(_)
+    let next_tid: u32 = if has_audio { 3u32 } else { 2u32 }
+    let mvhd = build_mvhd(timescale, video_dur, next_tid)
+    let ftyp = mp4_file_type()
+
+    let a_sizes: Vec<u32> = []
+    let audio_payload_len: u64 = 0u64
+    let a_stsd: Vec<u8> = []
+    let a_mdhd: Vec<u8> = []
+    let a_tkhd: Vec<u8> = []
+    let a_edts: Vec<u8> = []
+    let a_pkt_count: u32 = 0u32
+
+    if aac_opt is .Some(aac) {
+        a_pkt_count = aac.packets.len().to_u32()
+        for i in 0..aac.packets.len() {
+            let sz = aac.packets[i].len().to_u32()
+            a_sizes.push(sz)
+            audio_payload_len += sz.to_u64()
+        }
+        a_stsd = build_audio_stsd(aac.sample_rate, aac.channels, aac.audio_specific_config.view_of(), aac.bitrate)
+        a_mdhd = build_mdhd(aac.sample_rate, a_pkt_count * AAC_FRAME_SAMPLES)
+        a_tkhd = build_tkhd(2u32, video_dur, 0x0100u16, 0u32, 0u32)
+        let seg_dur = ((aac.expected_samples * timescale.to_u64()) / aac.sample_rate.to_u64()).to_u32()
+        a_edts = build_edts(seg_dur, aac.encoder_delay)
+    }
+
+    let moov0 = build_delivery_moov(
+        mvhd.view_of(), vmhd.view_of(), dinf.view_of(), v_hdlr.view_of(),
+        v_mdhd.view_of(), v_tkhd.view_of(), v_stsd.view_of(), video_frames.len().to_u32(),
+        video_sizes.view_of(), video_sync.view_of(), 0u32,
+        has_audio, a_stsd.view_of(), a_mdhd.view_of(), a_tkhd.view_of(), a_edts.view_of(),
+        a_pkt_count, a_sizes.view_of(), 0u32,
+    )
+    let v_offset = (ftyp.len() + moov0.len() + 8u64).to_u32()
+    let a_offset = (v_offset.to_u64() + video_payload_len).to_u32()
+    let moov = build_delivery_moov(
+        mvhd.view_of(), vmhd.view_of(), dinf.view_of(), v_hdlr.view_of(),
+        v_mdhd.view_of(), v_tkhd.view_of(), v_stsd.view_of(), video_frames.len().to_u32(),
+        video_sizes.view_of(), video_sync.view_of(), v_offset,
+        has_audio, a_stsd.view_of(), a_mdhd.view_of(), a_tkhd.view_of(), a_edts.view_of(),
+        a_pkt_count, a_sizes.view_of(), a_offset,
+    )
+
+    let total_payload = video_payload_len + audio_payload_len
+    let out: Vec<u8> = Vec.with_capacity<u8>(ftyp.len() + moov.len() + 8u64 + total_payload)
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    out.push_u32_be((8u64 + total_payload).to_u32())
+    out.push_bytes(std.bytes.of_str("mdat").view_of())
+    out.push_bytes(video_payload.view_of())
+    if aac_opt is .Some(aac) {
+        for i in 0..aac.packets.len() {
+            out.push_bytes(aac.packets[i].view_of())
+        }
+    }
+    out
+}
+
+/// Top-level MP4 box summary parsed directly in pure Blood for `+faststart` verification.
+@derive(Copy, Eq)
+pub struct Mp4LayoutCheck {
+    pub has_ftyp: bool
+    pub moov_offset: u64
+    pub mdat_offset: u64
+    pub faststart_ok: bool
+}
+
+/// Inspect top-level ISO-BMFF boxes and verify `+faststart` (`moov < mdat`).
+@overflow(wrap)
+pub fn inspect_mp4_layout(bytes: [u8]) -> Mp4LayoutCheck fails { Mp4Error } {
+    let pos: u64 = 0u64
+    let has_ftyp = false
+    let moov_off: u64 = 0u64
+    let mdat_off: u64 = 0u64
+    let saw_moov = false
+    let saw_mdat = false
+
+    while pos + 8u64 <= bytes.len() {
+        let sz32 = (bytes[pos].to_u32() << 24u32)
+            | (bytes[pos + 1u64].to_u32() << 16u32)
+            | (bytes[pos + 2u64].to_u32() << 8u32)
+            | bytes[pos + 3u64].to_u32()
+        let box_sz: u64 = if sz32 == 1u32 {
+            if pos + 16u64 > bytes.len() { fail .Truncated }
+            let hi = (bytes[pos + 8u64].to_u32() << 24u32)
+                | (bytes[pos + 9u64].to_u32() << 16u32)
+                | (bytes[pos + 10u64].to_u32() << 8u32)
+                | bytes[pos + 11u64].to_u32()
+            let lo = (bytes[pos + 12u64].to_u32() << 24u32)
+                | (bytes[pos + 13u64].to_u32() << 16u32)
+                | (bytes[pos + 14u64].to_u32() << 8u32)
+                | bytes[pos + 15u64].to_u32()
+            (hi.to_u64() << 32u64) | lo.to_u64()
+        } else {
+            sz32.to_u64()
+        }
+        if box_sz < 8u64 || pos + box_sz > bytes.len() { fail .Truncated }
+        let t0 = bytes[pos + 4u64]
+        let t1 = bytes[pos + 5u64]
+        let t2 = bytes[pos + 6u64]
+        let t3 = bytes[pos + 7u64]
+        if t0 == 102u8 && t1 == 116u8 && t2 == 121u8 && t3 == 112u8 { has_ftyp = true } // ftyp
+        if t0 == 109u8 && t1 == 111u8 && t2 == 111u8 && t3 == 118u8 { saw_moov = true; moov_off = pos } // moov
+        if t0 == 109u8 && t1 == 100u8 && t2 == 97u8 && t3 == 116u8 { saw_mdat = true; mdat_off = pos } // mdat
+        pos += box_sz
+    }
+
+    Mp4LayoutCheck {
+        has_ftyp,
+        moov_offset: moov_off,
+        mdat_offset: mdat_off,
+        faststart_ok: has_ftyp && saw_moov && saw_mdat && moov_off < mdat_off,
+    }
+}
