@@ -535,6 +535,8 @@ floki showcase cinema export excerpt.json --manifest-sha256 MANIFEST frames soun
 
 Each [cycle](showcase_loop.blood) lasts 80 frames at 30 fps. Four shutter samples per picture follow a 240 Hz clock. Frame 79 leads straight into the next period. The last exposure precedes the first by the same interval as every other pair.
 
+The shutter opens around the middle of each frame. It spans 5.625 degrees for fine ink outlines, 22.5 degrees for the press and 45 degrees for the night rescue. The ram and the rubber interpolate between the same two solver states. The tow uses velocities from the surrounding 240 Hz knots.
+
 | Film | Input | Motion |
 | --- | --- | --- |
 | `harbor-loop` | `action-rpg` proof directory | The [courier](showcase_loop_harbor.blood) ducks on both passes of a suspended block. The drum makes one turn while the pennants and water follow the wind. |
