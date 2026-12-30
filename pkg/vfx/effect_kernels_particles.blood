@@ -1,0 +1,330 @@
+namespace floki_vfx
+
+/// Every site emits once. Its immutable launch state is separate from the
+/// resident solver state, so neither the host nor the shader needs a replay
+/// of the other solver's trajectory.
+@derive(Copy)
+priv struct EffectSite {
+    birth: u32
+    lifetime: f32
+    origin: floki_math.Vec3
+    velocity: floki_math.Vec3
+}
+
+@derive(Copy)
+priv struct EffectMotion {
+    position: floki_math.Vec3
+    velocity: floki_math.Vec3
+}
+
+pub struct EffectParticles {
+    priv launch: EffectBatch
+    priv pool: ParticlePool
+    priv sites: Vec<EffectSite>
+    priv previous: Vec<EffectMotion>
+    priv emitter: EmitterConfig
+    priv atlas: VfxBrickSdfAtlas
+    priv camera: ReversedZDepthBuffer
+    priv recipe: EffectRecipe
+    priv launched: u64 = 0
+    priv retired: u64 = 0
+    priv report: VfxStepReport
+}
+
+priv fn effect_site(r: EffectRecipe, i: u64, noise: f64) -> EffectSite fails { floki_core.FlokiError } {
+    let col = i % r.columns
+    let row = (i / r.columns) % r.rows
+    let layer = i / (r.columns * r.rows)
+    let x = col.to_f64() + 0.5 - 0.5 * r.columns.to_f64()
+    let y = row.to_f64() + 0.5 - 0.5 * r.rows.to_f64()
+    let pitch = r.pitch
+    let speed = r.speed
+    let (origin, velocity) = match r.number {
+        3 => {
+            // A bank of upward-canted jets. The opening fans out in X.
+            let dir = floki_math.vec3(0.012 * x, 0.125 + 0.006 * y + 0.05 * noise, 1.0).normalized()?
+            (floki_math.vec3(x * pitch, 0.48, -3.0 + y * pitch), dir.scale(speed))
+        },
+        4 => {
+            // Looking down -Z. The two landings at 3.2 and 4 m share a riser at x=0.
+            (floki_math.vec3(x * pitch, y * pitch, -2.0 - 0.1 * noise), floki_math.vec3(0.0, 0.0, -speed))
+        },
+        5 => {
+            // Equal-area latitude bands, staggered rings, eight radial shells.
+            let z = 2.0 * y / r.rows.to_f64()
+            let angle = std.f64.TAU * (x + 0.5 * (row % 2).to_f64() + 0.2 * noise) / r.columns.to_f64()
+            let t = std.f64.sqrt(1.0 - z * z)
+            let radial = floki_math.vec3(t * std.f64.cos(angle), t * std.f64.sin(angle), z)
+            (radial.scale(0.6 + layer.to_f64() * pitch), radial.scale(-speed))
+        },
+        6 => {
+            let p = floki_math.vec3(x * pitch, y * pitch, 1.34 + layer.to_f64() * pitch)
+            (p, floki_math.vec3(0.0, 0.0, -speed))
+        },
+        _ => fail .Invalid { field: "effects.particle_recipe" },
+    }
+    // A longer lived fraction continues through the coast phase. All
+    // lifetimes exceed the emission interval, so slot i always names site i.
+    let ticks = if i % 8 == 0 { 900.5 } else { 452.5 + std.f64.floor(noise * 80.0) }
+    EffectSite {
+        birth: (1 + i * (r.release_tick - 1) / r.points()).to_u32(),
+        lifetime: (ticks / r.hz.to_f64()).to_f32(), origin, velocity,
+    }
+}
+
+priv fn effect_atlas(r: EffectRecipe) -> VfxBrickSdfAtlas fails { floki_core.FlokiError } {
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+    let atlas = VfxBrickSdfAtlas.new(zero, r.pitch * 0.5, 0.125f32, floki_sim_core.SolverBudget.standard())?
+    if r.number == 5 {
+        // Only allocate bricks touched by a narrow shell. Central differences
+        // and trilinear interpolation both fit inside the four-cell margin.
+        for z in -16i32..16 {
+            for y in -16i32..16 {
+                for x in -16i32..16 {
+                    let p = floki_math.vec3(x.to_f64(), y.to_f64(), z.to_f64())
+                    let d = p.length() * atlas.cell_size - 0.14
+                    if std.f64.abs(d) <= 4.0 * atlas.cell_size { atlas.set_voxel(x, y, z, d.to_f32())? }
+                }
+            }
+        }
+    } else if r.number == 3 || r.number == 6 {
+        let n = if r.number == 3 { floki_math.vec3(0.0, 1.0, 0.0) } else { floki_math.vec3(0.0, 0.0, 1.0) }
+        atlas.add_analytic_collider(.Plane { plane: floki_math.Plane.from_normal_point(n, zero)? })
+    }
+    atlas
+}
+
+priv fn effect_forces(r: EffectRecipe) -> VfxForceStack {
+    if r.number == 3 { return VfxForceStack {} }
+    let forces = VfxForceStack { gravity: floki_math.vec3(0.0, 0.0, if r.number == 4 { -9.81 } else { 0.0 }) }
+    if r.number == 6 {
+        forces.vortices.push(VortexField {
+            origin: floki_math.vec3(0.0, 0.0, 0.0), axis: floki_math.vec3(0.0, 0.0, 1.0),
+            tangential_strength: 1.25, radial_pull: 0.25, core_radius: 0.25,
+        })
+        forces.curl_noise = .Some(CurlNoiseConfig {
+            frequency: 1.0, amplitude: 0.35, octaves: 2, time_scale: 0.75, seed: r.seed,
+        })
+    }
+    forces
+}
+
+pub fn EffectParticles.new(r: EffectRecipe) -> EffectParticles fails { floki_core.FlokiError } {
+    r.validate()?
+    let seed = floki_core.Seed { state: r.seed.to_u64() }
+    let camera = ReversedZDepthBuffer.from_camera(128, 128, floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 0.0, -1.0), floki_math.vec3(0.0, 1.0, 0.0), std.f64.PI * 0.5, 0.125)?
+    if r.number == 4 {
+        for y in 0u32..camera.height {
+            for x in 0u32..camera.width {
+                camera.set_depth(x, y, if x < 64 { 0.125f32 / 3.2f32 } else { 0.125f32 / 4.0f32 })?
+            }
+        }
+    }
+    let sites = Vec.with_capacity<EffectSite>(r.points())
+    let stream = r.seed.to_u64()
+    for i in 0..r.points() {
+        let (next, noise) = vfx_rng_unit(stream)
+        sites.push(effect_site(r, i, noise)?)
+        stream = next
+    }
+    let atlas = effect_atlas(r)?
+    let emitter = EmitterConfig {
+        spawn_rate_hz: 0.0, forces: effect_forces(r), particle_radius: 0.005,
+        restitution: 0.55, friction: 0.15, collide_sdf: r.number != 4, collide_depth: r.number == 4,
+    }
+    let launch = effect_particle_launch(r, sites.view_of(), emitter, atlas, camera)
+    EffectParticles {
+        previous: [EffectMotion { position: site.origin, velocity: site.velocity } for site in sites],
+        recipe: r, launch, sites, camera, atlas, emitter,
+        pool: ParticlePool.new(r.points().to_u32(), seed)?,
+        report: VfxStepReport { spawned: 0, sub_spawned: 0, killed: 0, alive_count: 0, collisions: [] },
+    }
+}
+
+pub fn EffectParticles.advance(mut p: EffectParticles) fails { floki_core.FlokiError } {
+    let tick = p.pool.tick_index + 1
+    let r = p.recipe
+    if tick > 1200 { fail .OutOfRange }
+    if tick == r.release_tick && r.number == 6 {
+        p.emitter.forces.vortices.clear()
+        p.emitter.forces.curl_noise = .None
+    }
+    let before = p.launched
+    while p.launched < p.sites.len() && p.sites[p.launched].birth.to_u64() == tick {
+        let site = p.sites[p.launched]
+        let flags = if r.number == 4 { PARTICLE_FLAG_COLLIDE_DEPTH } else { PARTICLE_FLAG_COLLIDE_SDF }
+        let .Some(slot) = p.pool.spawn_custom(site.origin, site.velocity, site.lifetime.to_f64(),
+            2.0 * p.emitter.particle_radius, flags) else { fail .OutOfRange }
+        if slot.to_u64() != p.launched { fail .Invalid { field: "effects.slot" } }
+        p.launched += 1
+    }
+    for slot in p.pool.alive_list() {
+        let q = p.pool.particles[slot.to_u64()]
+        p.previous[slot.to_u64()] = EffectMotion { position: q.position(), velocity: q.velocity() }
+    }
+    let report = p.pool.step_dual_collision(p.emitter, 1.0 / r.hz.to_f64(), p.atlas, p.camera)?
+    if report.spawned != 0 || report.sub_spawned != 0 { fail .Invalid { field: "effects.unplanned" } }
+    report.spawned = (p.launched - before).to_u32()
+    p.retired += report.killed.to_u64()
+    p.report = move report
+}
+
+// Analytic receiver checks are independent of both packed field interpolation
+// and camera reconstruction. These distances are in metres.
+priv fn effect_clearance(number: u64, pos: floki_math.Vec3) -> f64 {
+    match number {
+        3 => pos.y,
+        4 => pos.z + (if pos.x < 0.0 { 3.2 } else { 4.0 }),
+        5 => pos.length() - 0.14,
+        _ => pos.z,
+    }
+}
+
+// Integrate independently in metres from the previous live state. For
+// impacts, undo the measured velocity transfer before testing the swept
+// endpoint. The signed distance check uses the original sphere, never its
+// sampled grid. A stepped depth contact snaps to the sampled pixel center.
+priv fn effect_flight(p: EffectParticles, i: u64, q: GpuParticle, transfer: floki_math.Vec3, hit: bool)
+    fails { floki_core.FlokiError } {
+    let source = p.previous[i]
+    let n = p.recipe.number
+    let dt = 1.0 / p.recipe.hz.to_f64()
+    let before = q.velocity().add(transfer)
+    let end = source.position.add(before.scale(dt))
+    let accel = p.emitter.forces.gravity
+    let driven = n == 6 && p.pool.tick_index < p.recipe.release_tick
+    // Cross-check a rotating subset of the turbulent flow with the separate
+    // double-precision vector potential. Check displacement on every site.
+    if !driven || (i + p.pool.tick_index) % 128 == 0 || hit {
+        if driven {
+            let .Some(curl) = p.emitter.forces.curl_noise else { fail .Invalid { field: "effects.curl" } }
+            let at = source.position
+            let axis = floki_math.vec3(0.0, 0.0, 1.0)
+            let radial = floki_math.vec3(at.x, at.y, 0.0)
+            let swirl = axis.cross(radial).scale(1.25).sub(radial.scale(0.25))
+            accel = swirl.scale(1.0 / (radial.dot(radial) + 0.0625))
+                .add(curl_noise_3d(curl, at, p.pool.tick_index.to_f64() * dt)?)
+        }
+        if before.sub(source.velocity.add(accel.scale(dt))).length() > 0.00001 {
+            fail .Invalid { field: "effects.momentum" }
+        }
+    }
+    let distance = q.position().sub(end).length()
+    if !hit {
+        if distance > 0.00001 { fail .Invalid { field: "effects.flight" } }
+        return
+    }
+    let r = if n == 4 { 0.0 } else { p.emitter.particle_radius }
+    let gap = effect_clearance(n, end) - r
+    let previous = effect_clearance(n, source.position) - r
+    if gap > 0.00025 || previous < -0.00025 ||
+        (n == 4 && distance > 0.05 - gap) || (n != 4 && std.f64.abs(distance + gap - 0.0001) > 0.0004) {
+        fail .Invalid { field: "effects.sweep" }
+    }
+}
+
+priv fn effect_contact(p: EffectParticles, hit: VfxCollisionEvent, q: GpuParticle) -> u32
+    fails { floki_core.FlokiError } {
+    let n = p.recipe.number
+    let r = p.emitter.particle_radius
+    let normal = match n {
+        3 => floki_math.vec3(0.0, 1.0, 0.0),
+        5 => hit.position.normalized()?,
+        _ => floki_math.vec3(0.0, 0.0, 1.0),
+    }
+    let kind = match hit.kind { .BrickSdf => 2u32, .Analytic => 3u32, .DepthBuffer => 4u32 }
+    let expected = match n { 4 => 4u32, 5 => 2u32, _ => 3u32 }
+    let before = q.velocity().add(hit.velocity_transfer)
+    let inward = before.dot(hit.normal)
+    let tangent = before.sub(hit.normal.scale(inward))
+    let out = tangent.scale(1.0 - p.emitter.friction).sub(hit.normal.scale(inward * p.emitter.restitution))
+    if kind != expected || hit.tick_index != p.pool.tick_index || hit.position != q.position() ||
+        !hit.normal.is_finite() || !hit.velocity_transfer.is_finite() || !std.f64.is_finite(hit.impact_speed) ||
+        hit.normal.dot(normal) < 0.995 || std.f64.abs(hit.normal.length() - 1.0) > 0.00001 ||
+        std.f64.abs(effect_clearance(n, hit.position) - r) > 0.00025 ||
+        !(hit.impact_speed > 0.0) || std.f64.abs(hit.impact_speed + inward) > 0.00001 ||
+        out.sub(q.velocity()).length() > 0.00001 {
+        fail .Invalid { field: "effects.impact" }
+    }
+    kind
+}
+
+// Per site, sixteen little-endian words: tick, status, age, position XYZ,
+// velocity XYZ, contact normal XYZ, inward speed and velocity transfer XYZ.
+// Status 0 waits for emission, 1 flies, 2..4 name a hit and 5 has expired.
+pub fn EffectParticles.frame(p: EffectParticles) -> EffectFrame fails { floki_core.FlokiError } {
+    let tick = p.pool.tick_index
+    let count = p.recipe.points()
+    let bytes = Vec.with_capacity<u8>(count * 64)
+    let alive = 0u64
+    let emitted = 0u64
+    let retired = 0u64
+    let contacts = 0u64
+    let mass = 0.0
+    let radius = p.emitter.particle_radius
+    let clearance = if p.recipe.number == 4 { 0.0 } else { radius }
+    let per_drop = 1000.0 * 4.0 * std.f64.PI * radius * radius * radius / 3.0
+    for i in 0..count {
+        let q = p.pool.particles[i]
+        let site = p.sites[i]
+        let birth = site.birth.to_u64()
+        if tick == birth { emitted += 1 }
+        let age = if tick < birth { 0.0 } else { (tick - birth + 1).to_f64() / p.recipe.hz.to_f64() }
+        let expired = age >= site.lifetime.to_f64()
+        if expired { retired += 1 }
+        let active = tick >= birth && !expired
+        if active != q.is_alive() { fail .Invalid { field: "effects.lifetime" } }
+        bytes.push_u32_le(tick.to_u32())
+        if !active {
+            bytes.push_u32_le(if expired { 5 } else { 0 })
+            for _ in 0..14 { bytes.push_u32_le(0) }
+            continue
+        }
+        let collided = (q.flags & PARTICLE_FLAG_COLLIDED_THIS_STEP) != 0
+        if alive >= p.pool.alive_list().len || p.pool.alive_list()[alive].to_u64() != i ||
+            !q.position().is_finite() || !q.velocity().is_finite() || !std.f32.is_finite(q.age) ||
+            std.f64.abs(q.age.to_f64() - age) > 0.00005 || q.lifetime != site.lifetime ||
+            q.size != (radius * 2.0).to_f32() || q.color_a != 1.0f32 ||
+            effect_clearance(p.recipe.number, q.position()) < clearance - 0.0005 {
+            fail .Invalid { field: "effects.particle" }
+        }
+        let status = 1u32
+        if collided {
+            if contacts >= p.report.collisions.len() || p.report.collisions[contacts].particle_index.to_u64() != i {
+                fail .Invalid { field: "effects.contact_order" }
+            }
+            status = effect_contact(p, p.report.collisions[contacts], q)?
+        }
+        let transfer = if collided { p.report.collisions[contacts].velocity_transfer } else { floki_math.vec3(0.0, 0.0, 0.0) }
+        effect_flight(p, i, q, transfer, collided)?
+        bytes.push_u32_le(status)
+        push_f32_le(mut bytes, q.age)
+        effect_xyz(mut bytes, q.position())
+        effect_xyz(mut bytes, q.velocity())
+        if collided {
+            let hit = p.report.collisions[contacts]
+            effect_xyz(mut bytes, hit.normal)
+            push_f32_le(mut bytes, hit.impact_speed.to_f32())
+            effect_xyz(mut bytes, hit.velocity_transfer)
+            contacts += 1
+        } else {
+            for _ in 0..7 { bytes.push_u32_le(0) }
+        }
+        let a = 0.5 * q.size.to_f64()
+        mass += 1000.0 * 4.0 * std.f64.PI * a * a * a / 3.0
+        alive += 1
+    }
+    if contacts != p.report.collisions.len() || emitted != p.report.spawned.to_u64() ||
+        alive != p.report.alive_count.to_u64() || alive != p.pool.alive_count().to_u64() ||
+        retired != p.retired || alive + retired != p.launched || alive + p.pool.free_count().to_u64() != count {
+        fail .Invalid { field: "effects.balance" }
+    }
+    let expected_mass = (p.launched - retired).to_f64() * per_drop
+    let error = std.f64.abs(mass - expected_mass)
+    if error > 0.000001 * expected_mass { fail .Invalid { field: "effects.transport" } }
+    EffectFrame {
+        state: bytes, contacts, emitted, retired: p.report.killed.to_u64(), alive,
+        event: contacts != 0, transport_error_kg: error,
+    }
+}
