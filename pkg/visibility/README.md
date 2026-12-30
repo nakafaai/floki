@@ -18,10 +18,18 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, zero `std.Uns
 
 Only uncut geometric occluders use `solid: true`. Other supports need painted coverage. Give separate folds of one chart disjoint patch ranges. Use `table.tag(id, first, count, role)` for a zero-based absolute triangle range. At byte 16 the tag holds the chart slot. At byte 24 the binding is the first triangle plus one. At byte 28 the upper 28 bits hold the count and the low nibble selects fill (1), detail (2), silhouette (3), seam (4) or transparency (5). A hit witness is the triangle index plus one. Slot and witness zero both mean miss. An analytical depth comparison never accepts a path solely on matching IDs.
 
+## Ordering covered hits
+
+The ink upload retains the 20-word header, 12-word triangle records and path offsets. Immediately after the path offsets, each triangle has seven private words. The first six encode three signed 64-bit lower coefficients in low-word-first order. The last is a conservative upper error in the same units. The tile directory remains addressed by header word 18.
+
+For each original triangle, the packer encloses the plane equation in binary64 with outward rounding. For the unnormalized camera ray through a sample, reciprocal forward depth is affine in the two integer eighth-pixel coordinates. The shared compute and inline ray query code evaluates `(c + x * a + y * b) / 2^48` with integer pairs. A direct hit wins only if its lower bound exceeds all competing slots' upper bounds. Coverage, sidedness and clips still decide which triangles participate. Off-support silhouette strokes still use their nearest boundary depth.
+
+An error word of zero means the plane cannot certify a comparison. Overlapping ranges across different charts, including true coincidences, produce evidence bit 30, no selected slot or witness, a miss depth and no bound paint. Explicitly authored shared seams retain their tie rule. Bit 31 continues to indicate accepted paint. Read the witness from the low 30 bits. The stored floating-point depth remains the measured hit in metres.
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:
 
 ```sh
-blood --frozen test pkg/visibility
+blood --frozen test pkg/ink pkg/visibility
 ```
