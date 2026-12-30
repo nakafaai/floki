@@ -6,7 +6,8 @@
 
 [terrain.blood](terrain.blood) provides:
 
-- **Heightfield.** `TerrainHeightfield.from_cell` uses integer millimetre bounds from `floki_graph.CellCoord`. Both tile endpoints are valid for `sample_height_strict`. Internal grid lines belong to the cell on the positive side and the outer edge belongs to the last cell. `HoleMask` cutouts return `.None`. `sample_height` clamps and interpolates bilinearly. `sample_gradient` and `sample_normal` use central differences, quadratic boundary stencils and a secant on two-sample axes. Independent tiles agree for a shared quadratic surface. Arbitrary sampled terrain can still need neighbouring height data.
+- **Heightfield.** `TerrainHeightfield.from_cell` uses integer millimetre bounds from `floki_graph.CellCoord`. Both tile endpoints are valid for `sample_height_strict`. Internal grid lines belong to the positive side, accounting for world-coordinate roundoff. The last cell owns the outer edge. `HoleMask` cutouts return `.None`. `sample_height` clamps and interpolates bilinearly.
+- **Slopes and normals.** `sample_gradient` and `sample_normal` use central differences and quadratic boundary stencils. For a common quadratic surface, derivatives agree across neighbouring tiles when each has at least three samples along the differentiated axis. Two samples give a secant. For example, the secants of `x²` on `[-1, 0]` and `[0, 1]` are -1 and +1. General terrain can need neighbouring samples for matching normals.
 - **CDLOD quadtree.** `CdlodQuadtree` builds height bounds and hole flags. `CdlodSelection` provides frustum and distance selection, partial quadrants and per-node morph factors. A renderer must stitch shared edges and apply hole cutouts to its triangles.
 - **Voxel Cave & Overhang Field (`VoxelCaveField`, `CaveMesh`, `extract_surface_nets`):** 3D signed-distance density volume supporting smooth and sharp CSG operations (`carve_sphere`, `carve_capsule_tunnel`, `carve_box`, `add_stalactite_column`) and a Surface Nets iso-surface extractor placing each active cell vertex at the mean of its sign-changing edge zero-crossings and emitting consistently oriented triangles for overhanging ceilings (`normal.y < -0.5`) and cave floors (`normal.y > 0.5`).
 
@@ -22,7 +23,7 @@
 
 [foliage.blood](foliage.blood) provides:
 
-- **Scatter and culling.** `FoliageScatterField.scatter` combines Halton seeds with Bridson Poisson-disc sampling and filters by spacing, altitude, slope, moisture and cave holes. `ExclusionMask` expands circle and spline radii by half a cell diagonal before marking vertices, then checks the candidate's surrounding corners. This conservative buffer can reject nearby points outside the outline. The output consists of instance records partitioned into chunks for frustum culling and distance-based LOD and fade.
+- **Scatter and culling.** `FoliageScatterField.scatter` combines Halton seeds with Bridson Poisson-disc sampling and filters by spacing, altitude, slope, moisture and cave holes. `ExclusionMask` expands circle and spline radii by half a cell diagonal with an allowance for world-coordinate rounding, then checks the candidate's surrounding corners. This conservative buffer can reject nearby points outside the outline. The output consists of instance records partitioned into chunks for frustum culling and distance-based LOD and fade.
 - **Hierarchical Wind Sway (`WindField`, `WindDisplacement`):** Travelling directional gust wave and sinusoidal curl turbulence separating quadratic cantilever trunk bending (`(h/H)^2`), secondary branch sway, and high-frequency leaf flutter, anchored cleanly to zero at `height_ratio == 0.0`.
 
 ## Tessendorf Phillips-spectrum 2D FFT ocean and buoyancy
