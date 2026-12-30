@@ -541,7 +541,7 @@ The shutter opens around the middle of each frame. It spans 5.625 degrees for fi
 | --- | --- | --- |
 | `harbor-loop` | `action-rpg` proof directory | The [courier](showcase_loop_harbor.blood) ducks on both passes of a suspended block. The drum makes one turn while the pennants and water follow the wind. |
 | `press-loop` | `loads.json` from `showcase physics plan` | The [press](showcase_loop_press.blood) settles the S01 specimen through three strokes. The fourth stroke must return every vertex to the same position and velocity within 1 nm and 10 nm/s. |
-| `signal-loop` | `cinema` proof directory | The [moored boats](showcase_loop_tow.blood) pull on six segments of rope. The [searchlight](showcase_loop_signal.blood) sweeps through a full turn while spray travels across the join. |
+| `signal-loop` | `cinema` proof directory | The [moored boats](showcase_loop_tow.blood) pull on six segments of rope. The [searchlight](showcase_loop_signal.blood) sweeps through a full turn while spray travels across the join. The plan binds the orbit and lens to the tow at each tick. |
 
 Choose a film and use its input for both `plan` and `sound`. The plan binds the source and all 640 states. Use the printed digest for `PLAN` below. The [sound edit](showcase_loop_sound.blood) overlaps the ends of the recorded ambience for half a second and limits the mix with a full period of history and lookahead. Each master holds 128,000 stereo pairs at 48 kHz.
 
