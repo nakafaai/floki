@@ -316,6 +316,12 @@ For `mineral_reflection`, the [camera control](solar_check.blood) places black s
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
+## Take off and meet the patrol boat
+
+The [trainer](proof_convoy.blood) accelerates on four wheels. Its gear transfers road impulses into the aircraft. Pull up at tick 221 and ease at tick 372. Hold the starboard aileron for 132 ticks at tick 504 or delay the turn until tick 792. At the first abeam crossing, the aircraft must be airborne and unstalled, at least 6 m high, within 4 m horizontally and within 12.5 m of the vessel. Seed 4197 reaches the corridor at tick 1,165. The late turn misses it.
+
+Each [scene](proof_convoy_scene.blood) records the flight controls, wheel loads, camera and the displaced sea under the moving hull and propeller. Restore the ground roll, climb and approach from ticks 160, 480 and 960 to check each remaining input sequence against the full take.
+
 ## Follow a tow release with two cameras
 
 [The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
