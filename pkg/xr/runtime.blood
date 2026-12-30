@@ -1,0 +1,165 @@
+namespace floki_xr
+
+/// Windows x64 OpenXR entry point. The caller implements StereoRenderer and
+/// provides the raw services at its FFI root. No module or table escapes.
+pub bundle D3D11Host = { XrDynamicLoader, OpenXrRawSink, std.Unsafe, StereoRenderer }
+
+pub linear struct XrRuntime {
+    priv library: XrLoadedLibrary
+    priv dispatch: OpenXrDispatch
+    priv backend: OpenXrBackend
+    priv driver: XrSessionDriver
+}
+
+priv fn bootstrap(
+    base: OpenXrDispatch, mut driver: XrSessionDriver, mut backend: OpenXrBackend, app_name: str,
+) -> OpenXrDispatch needs { XrHost } fails { Error } {
+    // A loader export is needed for rollback even if xrGetInstanceProcAddr
+    // fails on the very first instance-scoped function.
+    if !base.bootstrap_resolved() || base.destroy_instance == 0 {
+        fail .Missing { resource: "OpenXR loader bootstrap and destroy exports" }
+    }
+    let app = XrApplicationInfo.from_names(app_name, 1, "Floki", 1, XR_API_VERSION_1_1)?
+    driver.instance = backend.create_instance(XrInstanceCreateInfo { application_info: app })?
+    resolve_instance_dispatch(base, driver.instance, backend.hands) catch {
+        err => {
+            backend.destroy_instance(driver.instance)?
+            driver.instance = 0
+            fail err
+        },
+    }
+}
+
+priv linear enum Retained {
+    Runtime(XrRuntime)
+    Module(PendingUnload)
+}
+
+/// An initialization or teardown failure with a live owner. The only
+/// operation on this owner is to retry cleanup under the same host services.
+pub linear struct PendingClose {
+    pub error: Error
+    priv owner: Retained
+}
+
+priv fn pending_unload(move pending: PendingUnload) -> PendingClose {
+    let error = pending.error.clone()
+    PendingClose { error, owner: .Module(move pending) }
+}
+
+/// The post-open check that initiated a failed loader rollback, if any.
+pub fn PendingClose.loader_issue(pending: PendingClose) -> Option<LoaderIssue> {
+    match pending.owner {
+        .Module(unload) => unload.cause.clone(),
+        .Runtime(_) => .None,
+    }
+}
+
+/// Open a pinned loader and start a D3D11 session. Ordinary failures unwind
+/// fully. An unconfirmed destruction returns the retained owner to the caller.
+pub fn open_d3d11(
+    path: str, expected_sha256: str, app_name: str, profile: HeadsetProfile,
+    near_m: f64, world_origin_mm: floki_graph.PointMm,
+) -> Result<XrRuntime, PendingClose> needs { std.sys.Fs, D3D11Host, ResourceCalls } fails { Error, std.sys.IoError } {
+    let driver = XrSessionDriver.new(profile, near_m, world_origin_mm)?
+    let loaded = load_xr_library(path, expected_sha256, .WindowsX64)?
+    let library = match move loaded {
+        .Ok(verified) => move verified,
+        .Err(pending) => return .Err(pending_unload(move pending)),
+    }
+    let dispatch = library.dispatch.clone()
+    let owner = XrRuntime { library: move library, dispatch, backend: OpenXrBackend {}, driver }
+    match try start_runtime(mut owner, app_name) {
+        .Ok(_) => .Ok(move owner),
+        .Err(err) => {
+            if owner.backend.instance != 0 {
+                return .Err(PendingClose { error: move err, owner: .Runtime(move owner) })
+            }
+            match move release_module(move owner) {
+                .Ok(_) => fail err,
+                .Err(pending) => .Err(move pending),
+            }
+        },
+    }
+}
+
+priv fn start_runtime(mut owner: XrRuntime, app_name: str) needs { D3D11Host, ResourceCalls } fails { Error } {
+    let table = provide { OpenXrCalls.Checked(owner.dispatch) } {
+        bootstrap(owner.dispatch, mut owner.driver, mut owner.backend, app_name)?
+    }
+    owner.dispatch = table
+    provide { OpenXrCalls.Checked(owner.dispatch) } {
+        finish_initialization(mut owner.driver, mut owner.backend)?
+    }
+}
+
+pub fn XrRuntime.state(runtime: XrRuntime) -> XrSessionState {
+    runtime.driver.state
+}
+
+pub fn XrRuntime.running(runtime: XrRuntime) -> bool {
+    runtime.driver.session_running
+}
+
+pub fn XrRuntime.poll_events(mut runtime: XrRuntime) -> u64 needs { D3D11Host, ResourceCalls } fails { Error } {
+    provide { OpenXrCalls.Checked(runtime.dispatch) } {
+        runtime.driver.poll_events(mut runtime.backend)?
+    }
+}
+
+pub fn XrRuntime.recover_lost_session(mut runtime: XrRuntime) needs { D3D11Host, ResourceCalls } fails { Error } {
+    provide { OpenXrCalls.Checked(runtime.dispatch) } {
+        runtime.driver.recover_lost_session(mut runtime.backend)?
+    }
+}
+
+/// Drive one paced frame. The supplied work estimate affects diagnostics only.
+pub fn XrRuntime.step_frame(
+    mut runtime: XrRuntime, mode: FoveationMode, estimated_work_ns: i64,
+) -> XrFrameOutput needs { D3D11Host, ResourceCalls } fails { Error } {
+    provide { OpenXrCalls.Checked(runtime.dispatch) } {
+        runtime.driver.step_frame(mut runtime.backend, mode, estimated_work_ns)?
+    }
+}
+
+pub fn XrRuntime.queue_haptic(
+    mut runtime: XrRuntime, side: XrHandSide, duration_ns: i64, frequency_hz: f32, amplitude: f32,
+) fails { Error } {
+    let actions = runtime.backend.actions
+    runtime.driver.queue_haptic(XrHapticPulse {
+        side, duration_ns, frequency_hz, amplitude, action_handle: actions.vibration,
+        subaction_path: if side == .Left { actions.left } else { actions.right },
+    })?
+}
+
+// After XR teardown, retries need only the loader reference.
+priv fn release_module(move owner: XrRuntime) -> Result<(), PendingClose> needs { XrDynamicLoader } {
+    let XrRuntime { library, dispatch: _, backend: _, driver: _ } = move owner
+    match move unload_xr_library(move library) {
+        .Ok(_) => .Ok(()),
+        .Err(pending) => .Err(pending_unload(move pending)),
+    }
+}
+
+pub fn XrRuntime.close(move runtime: XrRuntime) -> Result<(), PendingClose> needs { D3D11Host, ResourceCalls } {
+    if runtime.backend.instance != 0 {
+        let shutdown = provide { OpenXrCalls.Checked(runtime.dispatch) } {
+            try runtime.driver.shutdown(mut runtime.backend)
+        }
+        if shutdown is .Err(err) {
+            return .Err(PendingClose { error: move err, owner: .Runtime(move runtime) })
+        }
+    }
+    release_module(move runtime)
+}
+
+pub fn PendingClose.retry(move pending: PendingClose) -> Result<(), PendingClose> needs { D3D11Host, ResourceCalls } {
+    let PendingClose { error: _, owner } = move pending
+    match move owner {
+        .Runtime(runtime) => runtime.close(),
+        .Module(unload) => match move PendingUnload.retry(move unload) {
+            .Ok(_) => .Ok(()),
+            .Err(retained) => .Err(pending_unload(move retained)),
+        },
+    }
+}
