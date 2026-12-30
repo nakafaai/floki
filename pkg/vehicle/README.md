@@ -33,6 +33,57 @@ All three domains use Floki's right-handed Y-up body frame.
 - ABS limits brake torque, TCS measures driven slip along travel, and ESC selects wheels by braking moment in forward and reverse. The final longitudinal force uses the remaining friction ellipse at the evaluated lateral force. Its reaction drives wheel spin. Rolling resistance acts once on the chassis.
 - Terrain callbacks and pre-sampled batches supply a local tangent plane per strut. Compression rate includes the rotating strut direction. Rejected steps preserve the vehicle state.
 
+## Four-wheel traction trials
+
+[Vehicle trials](../cli/torture_vehicle.blood) start the production sport sedan at static sag with synchronized rolling speeds. Each recipe advances 1,200 ticks at 240 Hz with four ground queries per tick. The road is fixed in world coordinates. The chassis and wheel mounts determine which tires encounter ice, the bank and the kerb.
+
+| ID | Input | Required response |
+| --- | --- | --- |
+| V01 | Throttle from rest | Rear traction and forward travel after release |
+| V02 | Brake from 18 m/s with ABS off | Front lock, then a stop within the dry braking bound |
+| V03 | Reverse at -3 m/s, then ease the throttle | Negative rear traction and increasing backward speed |
+| V04 | Cut throttle at tick 72 | Engine braking and a loss of kinetic energy |
+| V05 | Brake with the left tires on ice | Split braking force and yaw |
+| V06 | Steer while braking | A loaded tire develops braking and cornering slip together |
+| V07 | Turn on a 7% cross slope | Positive heading and travel down the bank |
+| V08 | Cross a 200 mm left kerb | Bump stop engagement, front lift and reloading |
+
+The [observer](../cli/torture_vehicle_metrics.blood) reconstructs the rays, damper rates, anti-roll forces, relaxed slip, friction ellipse and chassis impulse from the preceding state. A compressed bump stop is legal. A stop error means the measured load or travel contradicts the spring and damper law. [Response checks](../cli/torture_vehicle_response.blood) use the first decline after a substantial traction peak, or the first lost front-left contact after a stop strike in V08.
+
+The 26 series contain longitudinal and lateral force in N, slip ratio, slip angle in radians, normal load in N and stop errors for each wheel, followed by horizontal path length in metres and translational kinetic energy in joules. Path length starts at brake application or power cut for V02 and V04 to V06, otherwise at launch. It freezes at the first speed below 0.1 m/s on a rolling start. A trial still moving reports distance so far. The [binary trace](../cli/torture_vehicle_record.blood) retains the full pose, velocity, gearbox, wheel phase, contact and tire histories for each tick.
+
+The [reaction checks](../cli/torture_vehicle_reactions.blood) reconstruct the combined-slip curve from normalized forces and apply the ellipse, wheel inertia and rolling limit. They use final shaft speed to recover the clutch torque, undo the limited-slip transfer in each rear wheel and verify the angular impulse against the brake and ABS limits. Opposite forces that cancel on the chassis must still agree with the individual contact laws.
+
+### Numerical comparison
+
+CPU verification retains the exact binary64 state digest for each tick. For the shared physical reference, the [absolute terms](../cli/torture_vehicle_record.blood) describe local binary32 resolution near zero. The relative limit remains 0.001. Tick, event, wheel topology and stop errors remain exact.
+
+| Channel | Absolute term, rounded for display | Scale |
+| --- | --- | --- |
+| Slip ratio and angle | 4.77 × 10⁻⁷ in ratio or radians | Eight binary32 unit roundoffs for rim speed, projection and filtering |
+| Longitudinal and lateral force | 0.0443 N and 0.0311 N | Nominal small-slip slopes plus creep |
+| Strut load | 0.189 N | Mount length, stop and bar stiffness, rebound damping |
+| Travel | 0.0000119 m | Two position samples at the 100 m travel scale |
+| Energy | 0.00143 J | Translational kinetic energy at the 2 m/s regularization speed |
+
+The [binary32 controls](../cli/torture_vehicle_device_tests.blood) independently evaluate the first V05 ice contact from the initial buffers, rotated straight-line projections, endpoint subtraction and low-speed energy. The rounded-trace tests separately exercise the readback protocol. These checks do not measure error accumulated by a GPU trajectory.
+
+### Packed wheeled solver
+
+The [recorder](../cli/torture_vehicle_record.blood) checks the catalog recipe, starting state and sedan configuration before packing or accepting a step. Each observation binds the contact topology, state identity, source and all 26 values. Reference export verifies the complete history and requires a CPU run.
+
+[Generated HLSL and Metal](vehicle_kernels.blood) specialize the same sport sedan, asphalt compound, four mounts, limited-slip rear axle and eight driving scenarios. The entry `floki_vehicle_step` runs one 64-thread group per tick. Lane zero advances the coupled chassis. Each tick solves the four wheel reactions and clutch together before advancing the chassis.
+
+| D3D12 | Metal buffer | Contents in little-endian binary32 words |
+| --- | --- | --- |
+| `t0` | 3 | Bind one 8-word row per tick with tick, case number, seconds per tick, throttle, brake, steer, wheel count and frame width |
+| `t1` | 4 | Immutable 120-word starting state |
+| `u0` | 6 | 1,200 consecutive 120-word results, 576,000 bytes total |
+
+A frame has a 24-word header and four 24-word wheel records. The header includes time, identity, gear, engine, fault, chassis pose and twist and control echoes. The wheel records include contact and strut state, tire response, spin, steering and assistance flags. Tick one reads the initial state. Later ticks read the preceding history row after a write barrier. The kernel queries the road, solves the struts, contact forces, spin and transmission, then integrates the full chassis twist and rotation.
+
+The [reader](../cli/torture_vehicle_device.blood) checks each complete frame in order and runs the same physical checks as the CPU observer. The [packed tests](../cli/torture_vehicle_device_tests.blood) round CPU frames to binary32 to test the protocol. Device execution and numerical comparisons require separate backend captures.
+
 ## Multi-surface aircraft aerodynamics and 6-DoF RK4 flight dynamics
 
 [aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`).
