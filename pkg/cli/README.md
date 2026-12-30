@@ -39,7 +39,7 @@ blood --frozen --read-only-store test --release --engine native pkg/cli/torture_
 blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/torture_dynamics_device_tests.blood
 ```
 
-The [device tests](torture_dynamics_device_tests.blood) compare each resolved S01 node against the reference and every R01 and R07 body against the integer solve. The V01 and V02 readers reconstruct wheel contact and measure the first response from all 1,200 ticks. E01 and E02 compare every byte of the final field. The independent replays run after device completion and never supply state to the next dispatch.
+The [device tests](torture_dynamics_device_tests.blood) compare each resolved S01 node against the reference and every R01 and R07 body against the integer solve. The V01 and V02 readers reconstruct wheel contact and measure the first response from all 1,200 ticks. E01 and E02 compare [measurements](../continuum/README.md#compute-contract) at all 1,200 ticks and every byte of the final field. E01 measures the first crossing of a plane 1.2 m into the tank. E02 measures the first hot smoke at 0.4 m. Each test alters a single mass unit at tick 601 and requires the reader to reject that copy even with a correct final field. The independent replays run after device completion and never supply state to the next dispatch.
 
 ## Compare a resident cloth run
 
