@@ -268,7 +268,11 @@ priv fn solver_seal(move plan: SolverPlan) -> SolverPlan fails { SolverError } {
 pub fn SolverPlan.validate(plan: SolverPlan, budget: Budget) fails { SolverError } {
     let sizes = [b.bytes for b in plan.buffers]
     if solver_charge(sizes, plan.readback_bytes, budget)? != plan.committed { fail .Size }
-    if plan.target == .Spirv || solver_hash(std.bytes.of_str(plan.source)) != plan.source_digest { fail .Source }
+    if plan.target == .Spirv || plan.kernels.is_empty() { fail .Source }
+    if plan.kernels[0] == .Sentinel {
+        if (plan.source != solver_source(plan.target, false) && plan.source != solver_source(plan.target, true)) ||
+            solver_hash(std.bytes.of_str(plan.source)) != plan.source_digest { fail .Source }
+    } else if solver_particle_source(plan.target, plan.source)? != plan.source_digest { fail .Source }
     solver_bindings(plan)?
     if solver_digest(plan) != plan.digest { fail .Identity }
 }
@@ -333,6 +337,8 @@ pub fn SolverPlan.verify(plan: SolverPlan, result: SolverCompletion) fails { Sol
     }
     if plan.kernels[0] == .Sentinel {
         solver_values(result.readback, plan.source == solver_source(plan.target, true))?
+    } else {
+        solver_snapshots(plan, result.readback)?
     }
 }
 
@@ -394,4 +400,379 @@ priv fn solver_values(readback: [u8], altered: bool) fails { SolverError } {
 /// This reference always rejects the deliberately changed program's output.
 pub fn solver_verify_sentinel(readback: [u8]) fails { SolverError } {
     solver_values(readback, false)?
+}
+
+/// Little-endian records produced by the particle domain. Cameras and emitters
+/// are packed by tick. A single depth image may be shared across the batch.
+pub struct SolverParticles {
+    pub source: str
+    pub counters: [u32; 10]
+    pub emitters: Vec<u8>
+    pub cameras: Vec<u8>
+    pub nodes: Vec<u8>
+    pub depths: Vec<u8>
+    pub voxels: Vec<u8>
+    pub draw_vertices: u32 = 0
+    pub each_tick: bool = false
+}
+
+// Pin the full generated units, including ABI declarations and every entry.
+// Refresh both from the same reviewed generator when a shader changes.
+priv fn solver_particle_source(target: ShaderTarget, source: str) -> str fails { SolverError } {
+    let (size, digest) = match target {
+        .Dxil => (39611u64, "cf2986446bd4222447d9b99f2cf5943646208da11092e6b61bfa5025dbc4a66a"),
+        .MetalSource => (64300u64, "28bf8318573dd017f77d4e096235243325cd3deb81815c357c1db207ae13038c"),
+        .Spirv => fail .Source,
+    }
+    if source.len() != size || solver_hash(std.bytes.of_str(source)) != digest { fail .Source }
+    digest
+}
+
+priv struct ParticleLayout {
+    count: u64
+    padded: u64
+    ticks: u64
+    first_tick: u64
+    depth_bytes: u64
+    steps: u64
+    grid: IndirectDispatchArgs
+    sort_grid: IndirectDispatchArgs
+}
+
+priv fn solver_grid(count: u64) -> IndirectDispatchArgs fails { SolverError } {
+    if count == 0 || count > 1073741824 { fail .Size }
+    IndirectDispatchArgs.for_tile_count((count + 63) / 64) catch { _ => fail .Size }
+}
+
+// Check every address-bearing uniform, including the end of the last brick.
+// All u32 fields are widened before summation. Reads are from a 320-byte row.
+priv fn solver_emitter(row: [u8], layout: ParticleLayout, frame: u64, nodes: u64, voxels: u64)
+    fails { SolverError } {
+    let flags = binary_word(row, 12)
+    if binary_word(row, 0) != layout.count || binary_word(row, 4) > layout.count ||
+        binary_word(row, 8) != layout.first_tick + frame || (flags & 1) == 0 || flags > 127 ||
+        binary_word(row, 132) != layout.grid.x.to_u64() || binary_word(row, 220) > 8 ||
+        binary_word(row, 316) != 0 || dx_compute_float(row, 4) <= 0.0 ||
+        !dx_compute_finite(row[16..96]) || !dx_compute_finite(row[144..208]) ||
+        !dx_compute_finite(row[224..256]) || !dx_compute_finite(row[264..284]) { fail .Input }
+    let width = binary_word(row, 96)
+    let height = binary_word(row, 100)
+    if (width == 0) != (height == 0) || width * height > 0xffffffff ||
+        width * height * 4 != layout.depth_bytes { fail .Input }
+    let shape = binary_word(row, 256)
+    let surface = binary_word(row, 260)
+    let triangles = binary_word(row, 284)
+    if shape > 4 || surface > 1 || (shape == 4) != (triangles > 0) || triangles != binary_word(row, 288) {
+        fail .Input
+    }
+    let draws: u64 = match shape {
+        0 => 2,
+        1 => 3 - surface,
+        2 => 4,
+        3 => 5 - surface,
+        _ => 3,
+    }
+    if (flags & 2) != 0 { draws += 3 }
+    if binary_word(row, 120) != draws + 6 { fail .Input }
+    for i in 72u64..77 {
+        if binary_word(row, i * 4) > binary_word(row, (i + 1) * 4) { fail .Input }
+    }
+    let collider = binary_word(row, 112)
+    let brick = binary_word(row, 104)
+    let bricks = binary_word(row, 108)
+    if binary_word(row, 308) + binary_word(row, 312) != collider ||
+        collider + binary_word(row, 116) != brick || brick + bricks != nodes || bricks * 512 != voxels {
+        fail .Input
+    }
+}
+
+priv fn solver_layout(input: SolverParticles) -> ParticleLayout fails { SolverError } {
+    let ticks = input.emitters.len() / 320
+    if ticks == 0 || ticks > 1048576 || ticks * 320 != input.emitters.len() || ticks * 144 != input.cameras.len() ||
+        input.nodes.len() % 64 != 0 || input.nodes.len() / 64 > 0xffffffff ||
+        input.voxels.len() % 2048 != 0 || input.voxels.len() / 4 > 0xffffffff { fail .Size }
+    let count = input.counters[1].to_u64()
+    let grid = solver_grid(count)?
+    if input.counters[0] != 0 || (input.counters[2] | input.counters[3]) == 0 { fail .Input }
+    for i in 4u64..10 {
+        if input.counters[i] != 0 { fail .Input }
+    }
+    let padded: u64 = 1
+    let levels: u64 = 0
+    while padded < count {
+        padded *= 2
+        levels += 1
+    }
+    let steps = levels * (levels + 1) / 2
+    if ticks * (6 + steps) > 1048576 { fail .Size }
+    let rows = input.emitters.view_of()
+    let pixels = binary_word(rows, 96) * binary_word(rows, 100)
+    if pixels > 0xffffffff { fail .Size }
+    let depth_bytes = pixels * 4
+    if input.depths.len() != depth_bytes && input.depths.len() != depth_bytes * ticks { fail .Size }
+    let layout = ParticleLayout {
+        count, padded, ticks, first_tick: binary_word(rows, 8), depth_bytes, steps, grid, sort_grid: solver_grid(padded)?,
+    }
+    for frame in 0..ticks {
+        let row = rows[frame * 320..frame * 320 + 320]
+        solver_emitter(row, layout, frame, input.nodes.len() / 64, input.voxels.len() / 4)?
+    }
+    let nodes = input.nodes.view_of()
+    for i in 0..nodes.len() / 64 {
+        if !dx_compute_finite(nodes[i * 64 + 16..i * 64 + 64]) { fail .Input }
+    }
+    // All frames use the same uploaded brick directory and voxel storage.
+    for i in 0..input.voxels.len() / 2048 {
+        if binary_word(nodes, (binary_word(rows, 104) + i) * 64 + 12) != 512 * i { fail .Input }
+    }
+    if !dx_compute_finite(input.cameras) || !dx_compute_finite(input.voxels) { fail .Input }
+    for i in 0..input.depths.len() / 4 {
+        let z = dx_compute_float(input.depths, i)
+        if !(z >= 0.0 && z <= 1.0) { fail .Input }
+    }
+    layout
+}
+
+priv fn solver_constants(rows: [u8], size: u64, pitch: u64) -> SolverBuffer {
+    let count = rows.len() / size
+    let bytes = Vec.filled<u8>(pitch * count, 0)
+    for i in 0..count { bytes.copy_from_slice(i * pitch, rows, i * size, size) }
+    solver_buffer(.Constant, 4, move bytes)
+}
+
+// Prepare and Indirect use row zero. The remaining rows encode the complete
+// sorting network once, with a different immutable view for every (k, j).
+priv fn solver_sort_constants(layout: ParticleLayout, vertices: u32) -> SolverBuffer {
+    let bytes = Vec.filled<u8>((1 + layout.steps) * 256, 0)
+    let k: u64 = 2
+    let j: u64 = 1
+    for i in 0..layout.steps + 1 {
+        let start = i * 256
+        bytes.put_u32_le(start, layout.count.to_u32())
+        bytes.put_u32_le(start + 4, layout.padded.to_u32())
+        bytes.put_u32_le(start + 16, layout.sort_grid.x)
+        bytes.put_u32_le(start + 20, vertices)
+        if i == 0 { continue }
+        bytes.put_u32_le(start + 8, k.to_u32())
+        bytes.put_u32_le(start + 12, j.to_u32())
+        j /= 2
+        if j == 0 {
+            k *= 2
+            j = k / 2
+        }
+    }
+    solver_buffer(.Constant, 4, move bytes)
+}
+
+priv fn solver_pool(sizes: [u64], counters: [u32; 10]) -> Vec<SolverBuffer> {
+    let n = counters[1].to_u64()
+    let state = Vec.with_capacity<u8>(40)
+    for word in counters { state.push_u32_le(word) }
+    let free = Vec.with_capacity<u8>(4 * n)
+    let particles = Vec.filled<u8>(96 * n, 0)
+    for i in 0..n {
+        free.push_u32_le((n - i - 1).to_u32())
+        // GpuParticle.dead() has white RGB, zero alpha and identity rotation.
+        for at in [32u64, 36, 40, 92] { particles.put_u32_le(96 * i + at, 0x3f800000) }
+    }
+    [
+        solver_buffer(.Storage, 4, move state),
+        solver_buffer(.Storage, 4, move free),
+        solver_buffer(.Storage, 4, Vec.filled<u8>(sizes[8], 0)),
+        solver_buffer(.Storage, 96, move particles),
+        solver_buffer(.Storage, 16, Vec.filled<u8>(sizes[10], 0)),
+        solver_buffer(.Storage, 64, Vec.filled<u8>(sizes[11], 0)),
+        solver_buffer(.Storage, 4, Vec.filled<u8>(sizes[12], 0)),
+        solver_buffer(.Storage, 8, Vec.filled<u8>(sizes[13], 0)),
+        solver_buffer(.Storage, 8, Vec.filled<u8>(sizes[14], 0xa5)),
+        solver_buffer(.Storage, 16, Vec.filled<u8>(16, 0xa5)),
+        solver_buffer(.Storage, 12, Vec.filled<u8>(12, 0xa5)),
+    ]
+}
+
+// Physical indices 0..13 follow the first tick's Metal slots. Swapping the
+// two live lists never changes the three independent alias allocations.
+priv fn solver_particle_buffer(kernel: SolverKernel, frame: u64, slot: u64) -> u64 {
+    if kernel == .Indirect && slot == 7 { return 15 }
+    if kernel == .Indirect && slot == 8 { return 16 }
+    if (kernel == .PrepareSort || kernel == .Bitonic) && slot == 13 { return 14 }
+    if frame % 2 == 1 && (slot == 8 || slot == 12) { return 20 - slot }
+    slot
+}
+
+priv fn solver_particle_pass(mut plan: SolverPlan, layout: ParticleLayout, frame: u64,
+    program: u64, step: u64, slots: [u64]) {
+    let kernel = plan.kernels[program]
+    let grid = match kernel {
+        .PrepareSort | .Bitonic => layout.sort_grid,
+        .Compact | .Indirect => IndirectDispatchArgs { x: 1, y: 1, z: 1 },
+        .Emit | .Simulate | .Children | .Sentinel => layout.grid,
+    }
+    let first = plan.bindings.len()
+    for slot in slots {
+        let buffer = solver_particle_buffer(kernel, frame, slot)
+        let size = plan.buffers[buffer].bytes
+        let (offset, bytes) = match slot {
+            0 => (512 * frame, 320u64),
+            1 => (256 * frame, 144u64),
+            2 => (256 * step, 32u64),
+            4 if layout.depth_bytes != 0 && size != layout.depth_bytes =>
+                (frame * layout.depth_bytes, layout.depth_bytes),
+            _ => (0u64, size),
+        }
+        plan.bindings.push(SolverBinding { slot, buffer, offset, bytes })
+    }
+    let end = plan.bindings.len()
+    plan.passes.push(SolverPass { program, grid, tick: layout.first_tick + frame, first, end })
+}
+
+priv fn solver_particle_schedule(mut plan: SolverPlan, layout: ParticleLayout, each_tick: bool) {
+    let indirect = plan.kernels.len() - 1
+    let offset: u64 = 0
+    for frame in 0..layout.ticks {
+        solver_particle_pass(mut plan, layout, frame, 0, 0, [0, 3, 6, 7, 8, 9, 10])
+        solver_particle_pass(mut plan, layout, frame, 1, 0, [0, 1, 3, 4, 5, 6, 8, 9, 10, 11])
+        solver_particle_pass(mut plan, layout, frame, 2, 0, [0, 3, 6, 7, 8, 9, 11, 12, 13])
+        solver_particle_pass(mut plan, layout, frame, 3, 0, [0, 3, 6, 7, 9, 10, 11, 12, 13])
+        solver_particle_pass(mut plan, layout, frame, 4, 0, [1, 2, 6, 9, 12, 13])
+        for step in 0..layout.steps { solver_particle_pass(mut plan, layout, frame, 5, step + 1, [2, 13]) }
+        solver_particle_pass(mut plan, layout, frame, indirect, 0, [0, 2, 6, 7, 8])
+        if !each_tick && frame + 1 != layout.ticks { continue }
+        let after = plan.passes.len() - 1
+        let alive = solver_particle_buffer(.Children, frame, 12)
+        for buffer in [6u64, 7, alive, 9, 10, 11, 14, 15, 16] {
+            let bytes = plan.buffers[buffer].bytes
+            plan.outputs.push(SolverOutput { buffer, after, offset, bytes })
+            offset += bytes
+        }
+    }
+}
+
+priv fn solver_particle_graph(target: ShaderTarget, move input: SolverParticles, move source_digest: str,
+    budget: Budget) -> SolverPlan fails { SolverError } {
+    let layout = solver_layout(input)?
+    let n = layout.count
+    let p = layout.padded
+    let snapshots = if input.each_tick { layout.ticks } else { 1u64 }
+    // With at most 2^30 slots and 2^20 ticks these products fit in u64.
+    let readback_bytes = snapshots * (68 + 248 * n + 8 * p)
+    let sizes: [u64; 17] = [
+        512 * layout.ticks, 256 * layout.ticks, 256 * (1 + layout.steps),
+        std.num.max(64, input.nodes.len()), std.num.max(4, input.depths.len()), std.num.max(4, input.voxels.len()),
+        40, 4 * n, 4 * n, 96 * n, 16 * n, 128 * n, 4 * n, 8 * n, 8 * p, 16, 12,
+    ]
+    let committed = solver_charge(sizes, readback_bytes, budget)?
+    let SolverParticles { source, counters, emitters, cameras, nodes, depths, voxels, draw_vertices, each_tick } = move input
+    if nodes.is_empty() { nodes = Vec.filled<u8>(64, 0) }
+    if depths.is_empty() { depths = Vec.filled<u8>(4, 0) }
+    if voxels.is_empty() { voxels = Vec.filled<u8>(4, 0) }
+    let buffers = Vec.with_capacity<SolverBuffer>(17)
+    buffers.push(solver_constants(emitters, 320, 512))
+    buffers.push(solver_constants(cameras, 144, 256))
+    buffers.push(solver_sort_constants(layout, draw_vertices))
+    buffers.push(solver_buffer(.Input, 64, move nodes))
+    buffers.push(solver_buffer(.Input, 4, move depths))
+    buffers.push(solver_buffer(.Input, 4, move voxels))
+    buffers.append_move(solver_pool(sizes, counters))
+    let kernels: Vec<SolverKernel> = [.Emit, .Simulate, .Compact, .Children, .PrepareSort]
+    if layout.steps != 0 { kernels.push(.Bitonic) }
+    kernels.push(.Indirect)
+    let plan = SolverPlan {
+        target, source, source_digest, kernels, buffers, committed, readback_bytes,
+        passes: Vec.with_capacity<SolverPass>(layout.ticks * (6 + layout.steps)),
+        bindings: Vec.with_capacity<SolverBinding>(layout.ticks * (46 + 2 * layout.steps)),
+        outputs: Vec.with_capacity<SolverOutput>(9 * snapshots),
+    }
+    solver_particle_schedule(mut plan, layout, each_tick)
+    solver_seal(move plan)?
+}
+
+/// Creates a fresh, empty pool. All ticks share resident storage and a single
+/// sort network. The host supplies only packed domain data and a pinned unit.
+pub fn solver_particles(target: ShaderTarget, move input: SolverParticles, budget: Budget)
+    -> SolverPlan fails { SolverError } {
+    let digest = solver_particle_source(target, input.source)?
+    solver_particle_graph(target, move input, move digest, budget)?
+}
+
+// The recorder copies complete buffers. Inspect only active slots, event
+// lanes and sort keys. A particle domain oracle evaluates the physical solve.
+priv fn solver_slots(plan: SolverPlan, raw: [u8], base: u64, mut marks: Vec<u8>,
+    live: u64, free: u64) fails { SolverError } {
+    let stack = plan.outputs[base + 1].offset
+    let alive = plan.outputs[base + 2].offset
+    let particles = plan.outputs[base + 3].offset
+    let auxiliary = plan.outputs[base + 4].offset
+    let entries = plan.outputs[base + 6]
+    for i in 0..marks.len() { marks[i] = 0 }
+    for i in 0..free {
+        let slot = binary_word(raw, stack + i * 4)
+        if slot >= marks.len() || marks[slot] != 0 { fail .Readback }
+        marks[slot] = 1
+    }
+    for i in 0..live {
+        let slot = binary_word(raw, alive + i * 4)
+        if slot >= marks.len() || marks[slot] != 0 { fail .Readback }
+        marks[slot] = 2
+        let p = particles + slot * 96
+        let a = auxiliary + slot * 16
+        if (binary_word(raw, p + 64) & 1) == 0 || !dx_compute_finite(raw[p..p + 64]) ||
+            !dx_compute_finite(raw[p + 80..p + 96]) || !dx_compute_finite(raw[a..a + 16]) { fail .Readback }
+    }
+    for i in 0..entries.bytes / 8 {
+        let at = entries.offset + i * 8
+        let slot = binary_word(raw, at + 4)
+        if i >= live {
+            if slot != 0xffffffff { fail .Readback }
+            continue
+        }
+        let depth = dx_compute_float(raw, at / 4)
+        if slot >= marks.len() || marks[slot] != 2 || !std.f64.is_finite(depth) { fail .Readback }
+        marks[slot] = 3
+        if i > 0 {
+            let previous = dx_compute_float(raw, at / 4 - 2)
+            if depth > previous || (depth == previous && slot < binary_word(raw, at - 4)) { fail .Readback }
+        }
+    }
+}
+
+priv fn solver_snapshots(plan: SolverPlan, raw: [u8]) fails { SolverError } {
+    let n = plan.buffers[7].bytes / 4
+    let marks = Vec.filled<u8>(n, 0)
+    let vertices = binary_word(plan.buffers[2].initial, 20)
+    let prior: u64 = 0
+    for snapshot in 0..plan.outputs.len() / 9 {
+        let base = snapshot * 9
+        let part = plan.outputs[base]
+        let frame = plan.passes[part.after].tick - plan.passes[0].tick
+        let live = binary_word(raw, part.offset)
+        let free = binary_word(raw, part.offset + 4)
+        let spawned = binary_word(raw, part.offset + 16)
+        let deaths = binary_word(raw, part.offset + 20)
+        let children = binary_word(raw, part.offset + 24)
+        if live + free != n || children > live || deaths > n { fail .Readback }
+        let lanes = live + deaths - children
+        let requested = binary_word(plan.buffers[0].initial, frame * 512 + 4)
+        if lanes > n || spawned > lanes || spawned != std.num.min(requested, n - (lanes - spawned)) ||
+            ((frame == 0 || snapshot > 0) && prior + spawned != lanes) { fail .Readback }
+        prior = live
+        solver_slots(plan, raw, base, mut marks, live, free)?
+        let contacts: u64 = 0
+        for i in 0..lanes * 2 {
+            let at = plan.outputs[base + 5].offset + i * 64
+            let kind = binary_word(raw, at)
+            if kind > 4 || (kind != 0 && (kind == 4) != (i % 2 == 1)) ||
+                binary_word(raw, at + 4) >= n || binary_word(raw, at + 8) > 2 ||
+                !dx_compute_finite(raw[at + 12..at + 64]) { fail .Readback }
+            if kind > 1 { contacts += 1 }
+        }
+        let draw = plan.outputs[base + 7].offset
+        let args = plan.outputs[base + 8].offset
+        let grid = IndirectDispatchArgs.for_tile_count((live + 63) / 64) catch { _ => fail .Readback }
+        if contacts != binary_word(raw, part.offset + 28) ||
+            binary_word(raw, draw) != (if vertices == 0 { 6u64 } else { vertices }) ||
+            binary_word(raw, draw + 4) != live || binary_word(raw, draw + 8) != 0 || binary_word(raw, draw + 12) != 0 ||
+            binary_word(raw, args) != grid.x.to_u64() || binary_word(raw, args + 4) != grid.y.to_u64() ||
+            binary_word(raw, args + 8) != 1 { fail .Readback }
+    }
 }
