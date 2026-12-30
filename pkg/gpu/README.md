@@ -104,9 +104,9 @@ Use the [CLI build plans](../cli/README.md#prepare-and-audit-an-offline-compute-
 
 Use a new directory per compilation. Two distinct programs can share an interface. The receipt identifies the supplied bytes and cannot prove that a given compiler produced them together. Keep the toolchain version and independent validator results. DXIL needs DXV, and generated Metal source still needs an Apple build. No device is opened.
 
-## Sparse continuum checks
+## Sparse continuum plans
 
-The [admission checks](continuum/admission.blood) validate signed tile adjacency and point or gas uploads. The [endpoint reader](continuum/observations.blood) checks identity, mass and relevant pressure or tracer budgets. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/gpu/continuum` to exercise damaged links, lost smoke, invalid venting and false combustion reports.
+Use [`solver_sparse`](solver/sparse.blood) with the matching [generated program and domain](../continuum/README.md#resident-sparse-continuum). Each tick has 110 dispatches for liquid, four for MLS-MPM or three for combustion. Liquid reuses 12 programs. [The recipe](continuum/recipe.blood) binds immutable tiles at slot 3, mutable state at 6 and a persistent fault word at 7. Slots 8 through 11 hold scratch and grid outputs. The [reader](continuum/observations.blood) checks the terminal field, identity, mass and relevant pressure or tracer budgets. Only the DXIL and Metal source targets are admitted.
 
 ## Bake normals and occlusion offline
 

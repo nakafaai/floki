@@ -14,11 +14,13 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 
 ## Resident sparse continuum
 
-The [Blood input packer](resident/topology.blood) describes 1 to 64 disjoint or adjacent 8 × 8 × 8 bricks for 1 to 1,200 ticks at 240 Hz. The [generated programs](resident/program.blood) use a separate layout from the E01 and E02 catalog trials. This revision provides the programs and offline checks. The sparse recorder connection and device qualification are still pending.
+The [Blood API](resident/topology.blood) advances one medium on a fixed set of 1 to 64 disjoint or adjacent 8 × 8 × 8 bricks for 1 to 1,200 ticks at 240 Hz. Select [the generated source](resident/program.blood) and a matching `SparsePhase` in [the sealed solver](../gpu/solver/sparse.blood). The checked examples in [fixtures_tests.blood](../cli/continuum/fixtures_tests.blood) construct all three inputs. These are procedural API calls. The world JSON and the E01 and E02 trials below keep their own contracts.
 
 1. Choose unique brick coordinates in −4096 through 4095 and a pitch of 0.01 through 1 m. Include every particle's quadratic support for its entire trajectory and the positive pressure faces. An unallocated gas face is closed except at the top, where outward flow vents. The domain stays sparse throughout the run.
 2. Call `SparseDomain.encode(medium, particle_count)`. Each 40-byte record includes signed coordinates, counts, pitch, FLIP weight and six neighbor slots. Pass zero particles for fire. Within each brick X advances first, then Y, then Z.
 3. Append 1 to 65,536 [points](resident/particle.blood) in ID order with `point.encode(mut state)?`, or one `CombustionCell` per node with `cell.encode(id, mut state)?`. Start at tick zero. Positions use metres, velocities m/s, masses kg, rest volumes m³ and affine rates s⁻¹. Use identity deformation and a plastic volume ratio of one for undeformed points. Liquid has material 0. Snow, wet mud, dry sand and rubber use 1, 2, 3 and 4 respectively.
+4. Call `floki_gpu.solver_sparse(target, move input, budget)?` with `.Dxil` or `.MetalSource`. The [device tests](../cli/continuum/device_tests.blood) submit that plan with `solver_windows_batched` or `apple_probe.run_solver`. Each stage depends on the preceding storage barrier. The host supplies no intermediate state. SPIR-V is unsupported by this recorder.
+5. Read the terminal state using `plan.outputs()` after `plan.verify(completion)?`. A 4-byte fault word follows the point or gas rows. Particle runs also return 32 bytes per grid node and liquid adds 16 bytes per pressure row. These are endpoints. Multi-tick execution checks clock continuity at the endpoint and pass order throughout the run. It does not record every intermediate field.
 
 ### Equations and limits
 
@@ -32,7 +34,13 @@ The [two-level pressure solve](resident/multigrid.blood) uses forward divergence
 
 ### Numerical verification
 
-The [independent checks](../cli/continuum/oracle_tests.blood) reconstruct the 3D contraction, affine moments, diagonal stress and return maps, signed boundary crossings and open vent. The contraction requires both L² residual and divergence below 1% of their initial norms and nonzero coarse correction. The general endpoint reader allows a 5% relative norm and 10⁻⁵ m/s absolute RMS floor. Deposited mass error is bounded by 27 half-quanta per particle plus one part per million for FP32 conversion. Test-only double-precision [pressure](reference/pressure_tests.blood), [transfer](reference/transfer_tests.blood), [material](reference/plasticity_tests.blood) and [gas](reference/combustion_tests.blood) calculations never generate device state.
+The [independent checks](../cli/continuum/oracle_tests.blood) reconstruct the 3D contraction, affine moments, diagonal stress and return maps, signed boundary crossings and open vent. The contraction requires both L² residual and divergence below 1% of their initial norms and nonzero coarse correction. The general endpoint reader allows a 5% relative norm and 10⁻⁵ m/s absolute RMS floor. Deposited mass error is bounded by 27 half-quanta per particle plus one part per million for FP32 conversion. The device controls include reversed particle order, missing support, overflowing scatter, unstable transport and rehashed corrupt endpoints. Test-only double-precision [pressure](reference/pressure_tests.blood), [transfer](reference/transfer_tests.blood), [material](reference/plasticity_tests.blood) and [gas](reference/combustion_tests.blood) calculations never generate device state.
+
+With exclusive access to the selected device after the workspace check, run the matching native test below. A compiler result alone establishes no device behavior.
+
+```sh
+blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood
+```
 
 ## Bounded liquid and fire trials
 

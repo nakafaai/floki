@@ -22,9 +22,9 @@ Run `floki proof replay escape --plan-sha256 SHA256` using that value in place o
 
 Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
-## Sparse continuum checks
+## Sparse continuum tests
 
-The [independent reference](continuum/oracle_tests.blood) resolves a 4 × 4 × 4 contracting volume across a signed brick boundary. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/continuum` after the workspace check. The CPU test checks the fixture's mass, symmetry and support. Device evidence requires a separate run with the [resident sparse programs](../continuum/README.md#resident-sparse-continuum).
+The [native device checks](continuum/device_tests.blood) exercise sparse liquid, solid and combustion endpoints outside the E01 and E02 catalog. With device access, run `blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood` after the frozen workspace check. On a CPU-only host, use `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/continuum` for the [plan controls](continuum/fixtures_tests.blood) and [analytic reference](continuum/oracle_tests.blood). The [continuum guide](../continuum/README.md#resident-sparse-continuum) describes field units, tolerances and the fixed allocation limits.
 
 ## Verify resident solver histories
 
