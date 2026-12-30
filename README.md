@@ -209,7 +209,7 @@ For sound, supply the impulse responses to `floki_audio.RoomIrBank`. A host can 
 
 ### Workspace dependency graph
 
-The [workspace](workspace.blood) orders 36 Blood packages with 144 direct grants and [19 pinned Blood 0.0.26 dependencies](package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](workspace.blood) orders 36 Blood packages with 145 direct grants and [21 pinned Blood 0.0.26 dependencies](package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
