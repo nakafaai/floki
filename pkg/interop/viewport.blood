@@ -1,0 +1,243 @@
+namespace floki_interop
+
+@derive(Copy, Eq, std.Show)
+pub enum ViewportError {
+    Identity, Revision, Exhausted, Rectangle, OutsideImage, FrameExpired, NoTarget, InvalidHit,
+}
+
+// IDs travel in receipts and deltas. They are opaque and never interpreted
+// as paths, URLs, commands or labels.
+priv fn viewport_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+/// Identifies one immutable exposure, including the particular seek that won.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct FrameKey {
+    pub project: str
+    pub session: str
+    pub incarnation: str
+    pub build: str
+    pub applied_rev: ViewportCounter
+    pub epoch: ViewportCounter
+    pub view_id: str
+    pub request: ViewportCounter
+    pub sequence: ViewportCounter
+}
+
+pub fn FrameKey.check(key: FrameKey) fails { ViewportError } {
+    if !viewport_id(key.project) || !viewport_id(key.session) || !viewport_id(key.incarnation) ||
+        !viewport_id(key.build) || !viewport_id(key.view_id) || key.epoch.value == 0 { fail .Identity }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct RevisionTriple {
+    pub accepted_rev: ViewportCounter
+    pub applied_rev: ViewportCounter
+    pub displayed_rev: ViewportCounter
+}
+
+pub fn RevisionTriple.check(revisions: RevisionTriple, displayed: FrameKey) fails { ViewportError } {
+    displayed.check()?
+    if revisions.accepted_rev < revisions.applied_rev || revisions.applied_rev < revisions.displayed_rev ||
+        revisions.displayed_rev != displayed.applied_rev { fail .Revision }
+}
+
+/// Scope one guard to a session incarnation and view. Keep it outside the
+/// producer checkpoint. Rollback and seek each consume a fresh epoch.
+pub linear struct StreamEpoch {
+    priv scope: FrameKey
+}
+
+pub fn StreamEpoch.new(initial: FrameKey) -> StreamEpoch fails { ViewportError } {
+    initial.check()?
+    StreamEpoch { scope: initial.clone() }
+}
+
+pub fn StreamEpoch.close(move stream: StreamEpoch) {
+    let StreamEpoch { scope: _ } = stream
+}
+
+pub fn StreamEpoch.counter(stream: StreamEpoch) -> ViewportCounter {
+    stream.scope.epoch
+}
+
+pub fn StreamEpoch.advance(mut stream: StreamEpoch) -> ViewportCounter fails { ViewportError } {
+    if stream.scope.epoch.value == std.u64.MAX { fail .Exhausted }
+    stream.scope.epoch.value += 1
+    stream.counter()
+}
+
+pub fn StreamEpoch.accepts(stream: StreamEpoch, key: FrameKey, request: u64) -> bool {
+    let s: view FrameKey = stream.scope
+    key.epoch == s.epoch && key.request.value == request && key.project == s.project &&
+        key.session == s.session && key.incarnation == s.incarnation && key.view_id == s.view_id
+}
+
+/// Top-left origin, half-open integer edges, all in backing pixels.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ViewportRect {
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+}
+
+pub fn ViewportRect.contains(rect: ViewportRect, x: u32, y: u32) -> bool {
+    x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1
+}
+
+priv fn viewport_rect_fits(rect: ViewportRect, size: floki_core.Extent) -> bool {
+    rect.x0 < rect.x1 && rect.y0 < rect.y1 && rect.x1 <= size.width && rect.y1 <= size.height
+}
+
+@derive(Copy, Eq)
+pub enum ViewportRotation { None, Clockwise, HalfTurn, Counterclockwise }
+
+/// The host freezes the actual painted rectangle after layout and the
+/// original-resolution crop after pan/zoom, alongside the exposure.
+@derive(Copy, Eq)
+pub struct ViewportTransform {
+    pub source: floki_core.Extent
+    pub crop: ViewportRect
+    pub display: ViewportRect
+    pub rotation: ViewportRotation = .None
+}
+
+@derive(Copy, Eq)
+pub struct SourcePixel {
+    pub x: u32
+    pub y: u32
+    pub footprint: ViewportRect
+    pub center: floki_math.Vec2
+}
+
+priv fn viewport_center(source: floki_core.Extent, x: u32, y: u32) -> floki_math.Vec2 {
+    floki_math.Vec2 {
+        x: (x.to_f64() + 0.5) / source.width.to_f64(),
+        y: (y.to_f64() + 0.5) / source.height.to_f64(),
+    }
+}
+
+// Centre sample floor((i + 1/2) * span / count), with the multiply
+// widened before adding half a span. Round footprint edges outwards.
+priv fn viewport_axis(i: u32, count: u32, low: u32, high: u32) -> (u32, u32, u32) {
+    let span = (high - low).to_u64()
+    let scale = count.to_u64()
+    let start = i.to_u64() * span
+    let center = low + ((start + span / 2) / scale).to_u32()
+    let first = low + (start / scale).to_u32()
+    let end = low + ((start + span - 1) / scale + 1).to_u32()
+    (center, first, end)
+}
+
+pub fn ViewportTransform.unmap(t: ViewportTransform, x: u32, y: u32) -> SourcePixel fails { ViewportError } {
+    let d = t.display
+    let c = t.crop
+    if !viewport_rect_fits(c, t.source) || d.x0 >= d.x1 || d.y0 >= d.y1 { fail .Rectangle }
+    if !d.contains(x, y) { fail .OutsideImage }
+    let w = d.x1 - d.x0
+    let h = d.y1 - d.y0
+    let dx = x - d.x0
+    let dy = y - d.y0
+    let (u, v, cols, rows) = match t.rotation {
+        .None => (dx, dy, w, h),
+        .Clockwise => (dy, w - 1 - dx, h, w),
+        .HalfTurn => (w - 1 - dx, h - 1 - dy, w, h),
+        .Counterclockwise => (h - 1 - dy, dx, h, w),
+    }
+    let (sx, x0, x1) = viewport_axis(u, cols, c.x0, c.x1)
+    let (sy, y0, y1) = viewport_axis(v, rows, c.y0, c.y1)
+    SourcePixel {
+        x: sx, y: sy, footprint: ViewportRect { x0, y0, x1, y1 },
+        center: viewport_center(t.source, sx, sy),
+    }
+}
+
+/// Resolve the opaque receipt only under the key's authorization scope.
+/// The producer retains camera, generation tables, provenance and pixels.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct FrameReceiptRef {
+    pub key: FrameKey
+    pub receipt_id: str
+    pub layer: str
+    pub source: floki_core.Extent
+    pub absolute_frame: ViewportCounter
+    pub fps_num: u32
+    pub fps_den: u32
+}
+
+pub fn FrameReceiptRef.partition(r: FrameReceiptRef) -> floki_core.FramePartition fails { floki_core.FlokiError } {
+    let rate = floki_core.RationalRate.new(r.fps_num.to_u64(), r.fps_den.to_u64())?
+    rate.frame(floki_core.FrameIndex { value: r.absolute_frame.value })?
+}
+
+pub fn FrameReceiptRef.check(r: FrameReceiptRef) fails { ViewportError } {
+    r.key.check()?
+    if !viewport_id(r.receipt_id) || !viewport_id(r.layer) || (try r.partition()).is_err() { fail .Identity }
+    if r.source.width == 0 || r.source.height == 0 { fail .Rectangle }
+}
+
+@derive(Eq)
+pub struct PixelPickRequest {
+    pub frame: FrameReceiptRef
+    pub pixel: SourcePixel
+}
+
+pub fn FrameReceiptRef.pick(r: FrameReceiptRef, transform: ViewportTransform, x: u32, y: u32)
+    -> PixelPickRequest fails { ViewportError } {
+    r.check()?
+    if r.source != transform.source { fail .Rectangle }
+    PixelPickRequest { frame: r.clone(), pixel: transform.unmap(x, y)? }
+}
+
+/// Only the producer can resolve slots through the retained generation.
+/// A background miss has no hit. A mirror owns its own surface even when
+/// the reflected subject is present.
+@derive(Eq)
+pub struct PixelPickHit {
+    pub request: PixelPickRequest
+    pub surface: floki_core.StableId
+    pub reflected_subject: Option<floki_core.StableId> = .None
+    pub instance: Option<floki_core.StableId> = .None
+    pub world_hit: Option<floki_math.Vec3> = .None
+    pub primitive: Option<u64> = .None
+    pub barycentrics: Option<floki_math.Vec3> = .None
+    pub multisample: bool = false
+    pub transparent: bool = false
+}
+
+pub fn PixelPickHit.ambiguous(hit: PixelPickHit) -> bool {
+    hit.multisample || hit.transparent
+}
+
+pub fn PixelPickRequest.resolve(request: PixelPickRequest, move evidence: Option<PixelPickHit>)
+    -> PixelPickHit fails { ViewportError } {
+    let .Some(hit) = move evidence else { fail .NoTarget }
+    if hit.request != request { fail .FrameExpired }
+    request.frame.check()?
+    let pixel = request.pixel
+    let source = request.frame.source
+    if !viewport_rect_fits(pixel.footprint, source) || !pixel.footprint.contains(pixel.x, pixel.y) ||
+        pixel.center != viewport_center(source, pixel.x, pixel.y) { fail .InvalidHit }
+    let zero = floki_core.StableId { hi: 0, lo: 0 }
+    if hit.surface == zero || hit.reflected_subject == .Some(zero) || hit.instance == .Some(zero) { fail .NoTarget }
+    if hit.world_hit is .Some(p) {
+        if !p.is_finite() { fail .InvalidHit }
+    }
+    if hit.barycentrics is .Some(b) {
+        if hit.primitive.is_none() || !b.is_finite() || b.x < 0.0 || b.y < 0.0 || b.z < 0.0 ||
+            b.x > 1.0 || b.y > 1.0 || b.z > 1.0 ||
+            std.f64.abs(b.x + b.y + b.z - 1.0) > 1e-6 { fail .InvalidHit }
+    }
+    hit
+}
