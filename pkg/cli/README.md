@@ -83,6 +83,10 @@ To measure the decoded WAV independently without playing it, run this from the c
 ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=peak=true:framelog=verbose" -f null -
 ```
 
+## Run the wheel contact trials
+
+V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture_vehicle_record.blood) preserves the observations for replay.
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
