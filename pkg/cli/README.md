@@ -280,6 +280,10 @@ For `mineral_reflection`, the [camera control](solar_check.blood) places black s
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
+## Follow a tow release with two cameras
+
+[The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
+
 ## Reproduce a five-second film study
 
 A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
