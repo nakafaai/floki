@@ -6,6 +6,9 @@ pub const SNAPSHOT_HISTORY: u64 = 64
 priv const SNAPSHOT_CHANNEL: u8 = 0
 priv const SNAPSHOT_ACK_CHANNEL: u8 = 1
 priv const SNAPSHOT_FRAGMENT_CHANNEL: u8 = 2
+// The dedicated envelope supplies protocol and channel discrimination.
+// All eight identity bytes in its fragment header belong to the snapshot tick.
+priv const SNAPSHOT_FRAGMENT_DOMAIN: str = "FLKSNAP2\0"
 // A full header takes at most 297 bits. A full record takes at most 554
 // including a 10-byte ID gap, three 10-byte offsets and three 5-byte speeds.
 priv const MAX_FULL_BYTES: u64 = 38 + 70 * MAX_SNAPSHOT_ENTITIES
@@ -47,6 +50,7 @@ priv struct DedicatedClientSession {
     priv acknowledged_tick: u64 = 0
     priv fragments: Vec<Vec<u8>> = []
     priv next_fragment: u64 = 0
+    priv invalidated: Set<u64> = Set.new()
 }
 
 /// A single connection's receiving state. Only complete, validated snapshots
@@ -56,6 +60,8 @@ pub struct DedicatedSnapshotPeer {
     priv mac_key: Option<[u8; 32]>
     priv received: SnapshotHistory = SnapshotHistory {}
     priv assembler: FragmentAssembler
+    priv latest_payload: Vec<u8> = []
+    priv latest_receipt: Vec<u8> = []
 }
 
 pub fn DedicatedSnapshotPeer.new(
@@ -94,11 +100,22 @@ pub fn DedicatedSnapshotPeer.receive_snapshot(
 ) -> Option<Vec<u8>> fails { floki_core.FlokiError } {
     if wire.len > DEFAULT_MTU_BYTES || !std.f64.is_finite(now_ms) { fail .OutOfRange }
     let env = NetPacketEnvelope.decode(wire, DEDICATED_PROTOCOL_ID, peer.mac_key)?
-    if env.has_ack { fail .Invalid { field: "snapshot.channel" } }
+    if env.has_ack || env.ack != 0 || env.ack_bits != 0 { fail .Invalid { field: "snapshot.channel" } }
+    let fragment_tick: u64 = 0
     let payload = if env.channel == SNAPSHOT_FRAGMENT_CHANNEL {
-        let .Some(full) = peer.assembler.push_fragment(env.payload.view_of(), now_ms, peer.mac_key)? else {
+        let wire_fragment = env.payload.view_of()
+        if wire_fragment.len < FRAGMENT_HEADER_BYTES { fail .Invalid { field: "fragment.size" } }
+        fragment_tick = std.bytes.load_u64_le(wire_fragment, 0)
+        if fragment_tick == 0 { fail .Invalid { field: "snapshot.fragment_tick" } }
+        if peer.snapshot() is .Some(previous) && fragment_tick < previous.tick { return .None }
+        // Only one logical transfer is in progress. Never let a late tail
+        // evict a newer partial assembly, including across 32-bit wrap.
+        if !peer.assembler.inflight.is_empty() && peer.assembler.inflight[0].message_id > fragment_tick {
             return .None
         }
+        let .Some(full) = receive_fragment(
+            mut peer.assembler, wire_fragment, now_ms, peer.mac_key, SNAPSHOT_FRAGMENT_DOMAIN,
+        )? else { return .None }
         full
     } else if env.channel == SNAPSHOT_CHANNEL {
         move env.payload
@@ -106,26 +123,30 @@ pub fn DedicatedSnapshotPeer.receive_snapshot(
         fail .Invalid { field: "snapshot.channel" }
     }
     let reader = BitReader.from_bytes(payload.view_of())
-    let baseline: Option<WorldSnapshot> = match read_snapshot_baseline(mut reader)? {
-        .Some(tick) => {
-            if env.channel == SNAPSHOT_FRAGMENT_CHANNEL { fail .Invalid { field: "snapshot.fragment_delta" } }
-            snapshot_at(peer.received, tick)
-        },
-        .None => .None,
+    let (expected, tick) = read_snapshot_header(mut reader)?
+    if fragment_tick != 0 && (expected.is_some() || tick != fragment_tick) {
+        fail .Invalid { field: "snapshot.fragment_tick" }
     }
-    let snapshot = decode_snapshot_delta(baseline, payload.view_of())?
-    let tick = snapshot.tick
     if tick == 0 || (env.channel == SNAPSHOT_CHANNEL && env.seq != snapshot_seq(tick)) {
         fail .Invalid { field: "snapshot.sequence" }
     }
+    // Applying a delta may evict its own baseline. Classify exact repeats
+    // and older ticks using the validated message before any history lookup.
     if peer.snapshot() is .Some(previous) {
         if tick < previous.tick { return .None }
         if tick == previous.tick {
-            if previous.to_owned() != snapshot { fail .Invalid { field: "snapshot.conflicting_tick" } }
-            return .Some(snapshot_receipt(peer, tick)?)
+            if peer.latest_payload != payload { fail .Invalid { field: "snapshot.conflicting_tick" } }
+            return .Some(peer.latest_receipt.clone())
         }
     }
+    let baseline: Option<WorldSnapshot> = match expected {
+        .Some(base) => snapshot_at(peer.received, base),
+        .None => .None,
+    }
+    let snapshot = decode_snapshot_body(mut reader, baseline, expected, tick)?
     let receipt = snapshot_receipt(peer, tick)?
+    peer.latest_payload = move payload
+    peer.latest_receipt = receipt.clone()
     remember_snapshot(mut peer.received, move snapshot)
     .Some(move receipt)
 }
@@ -161,6 +182,7 @@ pub fn DedicatedServerLoop.receive_snapshot_ack(
 priv struct ReplicationPlan {
     priv packet: DedicatedOutboundPacket
     priv snapshot: Option<WorldSnapshot> = .None
+    priv invalidated: Set<u64> = Set.new()
     priv priorities: Map<u64, f64> = Map.new()
     priv fragments: Vec<Vec<u8>> = []
 }
@@ -181,7 +203,7 @@ priv fn snapshot_packet(
 /// Selection means "refresh". A visible entity keeps its last transmitted
 /// fields until selected again. Only removal or interest culling drops its ID.
 priv fn refreshed_snapshot(
-    sent: SnapshotHistory, ranked: InterestRanking, entities: [EntityNetState],
+    client: DedicatedClientSession, ranked: InterestRanking, entities: [EntityNetState],
     tick: u64, viewer: floki_graph.PointMm, count: u64,
 ) -> WorldSnapshot {
     let refreshed = Set.new<u64>()
@@ -191,9 +213,10 @@ priv fn refreshed_snapshot(
         let _ = refreshed.insert(candidate.entity_id)
         rows.push(entities[candidate.index].clone())
     }
-    if latest_snapshot(sent) is .Some(previous) {
+    if latest_snapshot(client.sent) is .Some(previous) {
         for e in previous.entities {
-            if ranked.priorities.contains(e.entity_id) && !refreshed.contains(e.entity_id) {
+            if ranked.priorities.contains(e.entity_id) && !client.invalidated.contains(e.entity_id) &&
+                !refreshed.contains(e.entity_id) {
                 rows.push(e.clone())
             }
         }
@@ -210,35 +233,42 @@ priv fn plan_replication(
 ) -> ReplicationPlan fails { floki_core.FlokiError } {
     let id = client.client_id
     let budget = std.num.min(interest.cfg.max_bytes_per_tick, DEFAULT_MTU_BYTES)
+    let ranked = rank_interest(interest, id, viewer, entities)?
     if !client.fragments.is_empty() {
         let .Some(last) = latest_snapshot(client.sent) else { fail .OutOfRange }
+        // Keep the transmitted history immutable for delta decoding. Once
+        // an ID disappears, only a fresh sample can restore that row.
+        let invalidated = client.invalidated.clone()
+        for row in last.entities {
+            if !ranked.priorities.contains(row.entity_id) {
+                let _ = invalidated.insert(row.entity_id)
+            }
+        }
         let packet = snapshot_packet(
             id, tick, last.entities.len(), SNAPSHOT_FRAGMENT_CHANNEL,
             client.fragments[client.next_fragment].clone(), budget, key,
         )?
-        return ReplicationPlan { packet }
+        return ReplicationPlan { packet, invalidated, priorities: move ranked.priorities }
     }
-
-    let ranked = rank_interest(interest, id, viewer, entities)?
     let baseline = snapshot_at(client.sent, client.acknowledged_tick)
     let limit = std.num.max(1, budget / interest.cfg.estimated_entity_bytes)
     let count = std.num.min(limit, ranked.candidates.len())
     let low: u64 = if count == 0 { 0 } else { 1 }
     let high = count
-    let snapshot = refreshed_snapshot(client.sent, ranked, entities, tick, viewer, count)
+    let snapshot = refreshed_snapshot(client, ranked, entities, tick, viewer, count)
     let payload = encode_snapshot_delta(baseline, snapshot)?
     // Always service the highest priority record. Even with a continuous
     // stream of delayed receipts it must either fit or start a full transfer.
     while payload.len() + ENVELOPE_HEADER_BYTES > budget && count > 1 {
         high = count - 1
         count = (low + high + 1) / 2
-        snapshot = refreshed_snapshot(client.sent, ranked, entities, tick, viewer, count)
+        snapshot = refreshed_snapshot(client, ranked, entities, tick, viewer, count)
         payload = encode_snapshot_delta(baseline, snapshot)?
     }
     low = count
     while low < high {
         let trial = (low + high + 1) / 2
-        let candidate = refreshed_snapshot(client.sent, ranked, entities, tick, viewer, trial)
+        let candidate = refreshed_snapshot(client, ranked, entities, tick, viewer, trial)
         let encoded = encode_snapshot_delta(baseline, candidate)?
         if encoded.len() + ENVELOPE_HEADER_BYTES > budget {
             high = trial - 1
@@ -258,8 +288,8 @@ priv fn plan_replication(
     if payload.len() + ENVELOPE_HEADER_BYTES > budget {
         payload = encode_snapshot_delta(.None, snapshot)?
         if payload.len() + ENVELOPE_HEADER_BYTES > budget {
-            fragments = fragment_payload(
-                (tick & 0xFFFF_FFFF).to_u32(), payload.view_of(), budget - ENVELOPE_HEADER_BYTES, key,
+            fragments = encode_fragments(
+                tick, payload.view_of(), budget - ENVELOPE_HEADER_BYTES, key, SNAPSHOT_FRAGMENT_DOMAIN,
             )?
             channel = SNAPSHOT_FRAGMENT_CHANNEL
             payload = fragments[0].clone()
@@ -277,9 +307,10 @@ priv fn plan_replication(
 priv fn commit_replication(
     mut client: DedicatedClientSession, mut interest: InterestManager, move plan: ReplicationPlan,
 ) -> DedicatedOutboundPacket {
+    interest.client_priorities.insert(client.client_id, move plan.priorities)
+    client.invalidated = move plan.invalidated
     if plan.snapshot is .Some(snapshot) {
         remember_snapshot(mut client.sent, move snapshot)
-        interest.client_priorities.insert(client.client_id, move plan.priorities)
         client.fragments = move plan.fragments
         client.next_fragment = 0
     }
