@@ -6,6 +6,8 @@ The [GLB](glb_world.blood) and [USDA](usda.blood) exporters accept the same room
 
 ## Live viewport contracts
 
+[ADR 0003](../../docs/adr/0003-live-companion-viewport.md) defines the producer, media and review boundaries. The C1 implementation is CPU-only and disconnected.
+
 Freeze the [frame key and receipt](viewport.blood) at presentation. Its project, session incarnation, build, applied revision, epoch, view, request and sequence identify the picture. Keep the stream guard outside saved simulation state. Advance it on every seek, rollback or reconfiguration and reject completions for another epoch or request. [JSON counters](viewport_wire.blood) are unsigned decimal strings, including for values above the browser's safe integer range.
 
 Use `FrameReceiptRef.partition()` for the half-open 240 Hz tick and 48 kHz sample intervals of an absolute exposure. For a pick, supply the matching full source extent, crop, rotation and painted rectangle in backing pixels. `pick` rejects bars, samples the centre and retains the outward-rounded source footprint. Resolve only against evidence for the frozen request. Refine a scaled or ambiguous pick on the original lossless layer at 1:1. A miss remains a miss.

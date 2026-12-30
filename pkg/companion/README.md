@@ -6,6 +6,8 @@ The [scene projection](companion.blood) uses [`floki_graph.world.build_room`](..
 
 ## Live viewport contracts
 
+[ADR 0003](../../docs/adr/0003-live-companion-viewport.md) separates the disconnected C1 components from C2 transport integration and later device gates.
+
 The [control lease](control_lease.blood) admits a single controller per session incarnation. The host supplies the project action list and the last presented key. C2 instantiates `ControlLease<K>` with the [interop frame key](../interop/viewport.blood) after the direct package grant. Only an authenticated presentation acknowledgement advances the observed key. The server orders press and release edges by ticket epoch and sequence, reserves queue space and supplies the rate decision at the sampled monotonic time.
 
 Poll deadlines even during silence. The ticket expires at the deadline, with a five-minute ceiling per grant. Stop on focus loss, hidden tab, lost pointer lock, reload, disconnect or revocation. Queue saturation, sequence gaps and rate refusal also force neutral input. Drain `take_reset` through the priority path, release all listed buttons and centre axes before acquiring another ticket. The local owner can take over immediately and must explicitly enable remote control again.
