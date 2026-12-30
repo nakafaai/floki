@@ -2,7 +2,6 @@
 /// Independent stereo packets share an immutable table.
 /// - Hoisted SIMD `f64x4` `|v|^0.75 = sqrt(x) * sqrt(sqrt(x))` outside gain binary search
 /// - Zero per-iteration heap allocations & zero `LoopTrap` bounds checks (`requires` + fixed arrays)
-/// - Multi-core packet encoding via `std.tasks.par_for_chunks_mut`
 /// - Deterministic `encoder_delay = 1024` samples (`edts/elst` `media_time = 1024`)
 namespace floki_interop
 
@@ -18,6 +17,7 @@ pub const AAC_MAX_QUANT: i32 = 8191i32
 pub enum AacError {
     InvalidClock { fps: u32, frames: u32 },
     UnsupportedSampleRate { sample_rate: u32 },
+    InvalidPackets,
 }
 
 /// Complete encoded AAC-LC elementary stream ready to mux into ISO-BMFF `mp4a` / `esds` / `elst`.
@@ -455,61 +455,60 @@ priv fn encode_stereo_packet_at(
     BitWriter.finish(move w)
 }
 
-/// Encode a 48 kHz interleaved stereo `audio.Buffer` into a complete 512 kbps AAC-LC stream
-/// trimmed to `frames * (48_000 / fps)` with deterministic 1024-sample priming delay (`elst = 1024`),
-/// parallelized across CPU cores via `std.tasks.Tasks` (`PoolTasks` or `Tasks.Deterministic`).
-pub fn encode_aac_delivery_track(
-    buf: audio.Buffer,
-    fps: u32,
-    frames: u32,
-) -> EncodedAacTrack needs { std.tasks.Tasks } fails { AacError } {
-    if buf.sample_rate != AAC_SAMPLE_RATE {
-        fail .UnsupportedSampleRate { sample_rate: buf.sample_rate }
+/// Immutable transform tables and the exact edit clock for a whole track.
+/// Any worker can encode a disjoint window from the same PCM. Packet zero
+/// includes the priming block, even when a window is encoded out of order.
+pub struct AacPlan {
+    tables: AacTables
+    expected_samples: u64
+    count: u64
+}
+
+pub fn AacPlan.new(sample_rate: u32, fps: u32, frames: u32) -> AacPlan fails { AacError } {
+    if sample_rate != AAC_SAMPLE_RATE { fail .UnsupportedSampleRate { sample_rate } }
+    if fps == 0 || frames == 0 || AAC_SAMPLE_RATE % fps != 0 { fail .InvalidClock { fps, frames } }
+    let expected_samples = frames.to_u64() * (AAC_SAMPLE_RATE / fps).to_u64()
+    let size = AAC_FRAME_SAMPLES.to_u64()
+    let count = (expected_samples + AAC_ENCODER_DELAY.to_u64() + size - 1) / size
+    AacPlan { tables: build_aac_tables(), expected_samples, count }
+}
+
+pub fn AacPlan.packet_count(plan: AacPlan) -> u64 { plan.count }
+
+pub fn AacPlan.encode(plan: AacPlan, pcm: [f32], first: u64, mut packets: [Vec<u8>])
+    requires first <= plan.count && packets.len() <= plan.count - first && pcm.len() % 2 == 0
+{
+    let samples = std.num.min(plan.expected_samples, pcm.len() / 2)
+    let scratch = WorkerScratch.new()
+    for i in 0..packets.len() {
+        let start = (first + i) * AAC_FRAME_SAMPLES.to_u64()
+        packets[i] = encode_stereo_packet_at(start, pcm, samples, AAC_ENCODER_DELAY.to_u64(), plan.tables, mut scratch)
     }
-    if fps == 0u32 || frames == 0u32 || (AAC_SAMPLE_RATE % fps) != 0u32 {
-        fail .InvalidClock { fps, frames }
+}
+
+/// A missing chunk must never be treated as silence.
+pub fn AacPlan.finish(plan: AacPlan, move packets: Vec<Vec<u8>>) -> EncodedAacTrack fails { AacError } {
+    if packets.len() != plan.count { fail .InvalidPackets }
+    for packet in packets {
+        if packet.is_empty() { fail .InvalidPackets }
     }
-    let samples_per_frame = (AAC_SAMPLE_RATE / fps).to_u64()
-    let expected_samples = frames.to_u64() * samples_per_frame
-    let delay = AAC_ENCODER_DELAY.to_u64()
-    let total_needed = expected_samples + delay
-    let num_packets = (total_needed + 1023u64) / 1024u64
-
-    let src_frames = buf.frames()
-    let copy_len = if expected_samples < src_frames { expected_samples } else { src_frames }
-    let src_s = buf.samples.view_of()
-
-    let tbl = build_aac_tables()
-    let packets: Vec<Vec<u8>> = Vec.filled<Vec<u8>>(num_packets, [])
-
-    if num_packets >= 8u64 {
-        let workers = std.tasks.Tasks.width()
-        let w_safe = if workers > 0u64 { workers } else { 1u64 }
-        let chunk_len = (num_packets + w_safe - 1u64) / w_safe
-        let c_safe = if chunk_len > 0u64 { chunk_len } else { 1u64 }
-        std.tasks.par_for_chunks_mut(mut packets.items.slice_mut(0u64, num_packets), c_safe) { ci, mut slot_slice =>
-            let sc = WorkerScratch.new()
-            let p_start = ci * c_safe
-            for j in 0..slot_slice.len() {
-                let p = p_start + j
-                slot_slice[j] = encode_stereo_packet_at(p * 1024u64, src_s, copy_len, delay, tbl, mut sc)
-            }
-        }
-    } else {
-        let sc = WorkerScratch.new()
-        for p in 0..num_packets {
-            packets[p] = encode_stereo_packet_at(p * 1024u64, src_s, copy_len, delay, tbl, mut sc)
-        }
-    }
-
-    let asc: Vec<u8> = [0x11u8, 0x90u8]
     EncodedAacTrack {
-        audio_specific_config: asc,
+        audio_specific_config: [0x11u8, 0x90u8],
         encoder_delay: AAC_ENCODER_DELAY,
         sample_rate: AAC_SAMPLE_RATE,
-        channels: 2u16,
+        channels: 2,
         bitrate: DELIVERY_AAC_BITRATE,
-        expected_samples,
-        packets,
+        expected_samples: plan.expected_samples,
+        packets: move packets,
     }
+}
+
+/// Encode locally with no scheduler. Parallel hosts partition the same plan.
+pub fn encode_aac_delivery_track(buf: audio.Buffer, fps: u32, frames: u32) -> EncodedAacTrack fails { AacError } {
+    let plan = AacPlan.new(buf.sample_rate, fps, frames)?
+    if buf.samples.len() % 2 != 0 { fail .InvalidPackets }
+    let count = plan.packet_count()
+    let packets = Vec.filled<Vec<u8>>(count, [])
+    plan.encode(buf.samples.view_of(), 0, mut packets.items.slice_mut(0, count))
+    plan.finish(move packets)?
 }
