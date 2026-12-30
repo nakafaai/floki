@@ -332,6 +332,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 ### Submit a particle batch
 
+Select `each_tick` when the order of every free slot matters. A full history checks each untouched stack entry against the preceding tick, even when a child consumes the entry. A final-only capture proves the order of newly released slots and the initial free stack if earlier ticks never spawned a particle. It cannot reconstruct an older stack after unrecorded births and deaths.
+
 Use `solver_particles(target, move input, budget)` with a `SolverParticles` packet. Supply the complete [particle shader](../vfx/vfx_shaders.blood) from `vfx_hlsl_source()` for `.Dxil` or `vfx_metal_source()` for `.MetalSource`. The planner checks the byte count and BLAKE3 digest of the entire translation unit. Generate both targets at one revision when refreshing the pins. Exercise pool exhaustion, expiry, slot reuse and child creation on both devices before accepting new pins.
 
 Start with `vfx_initial_counters(N, seed)`. Pack little-endian emitter and camera records in tick order, 320 and 144 bytes per tick respectively. Tick indices must be consecutive. Supply the upload's 64-byte nodes, scalar voxels and either one reversed depth image or one image per tick. Keep brick coordinates in strictly increasing signed XYZ order. The tag of brick `i` is its first voxel index, `512 * i`. Pass empty vectors for unused inputs. The planner provides valid minimum-size bindings. Set `draw_vertices` to zero for six vertices per instance.
