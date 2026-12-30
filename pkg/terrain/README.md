@@ -6,8 +6,8 @@
 
 [terrain.blood](terrain.blood) provides:
 
-- **Large World Coordinates heightfield (`TerrainHeightfield`, `HoleMask`):** `i64` millimetre origin bridged to `floki_graph.CellCoord` (`from_cell`, `origin_relative_to`), cave-mouth cutout mask (`carve_hole_circle`, `sample_height_strict`), exact bilinear elevation interpolation (`sample_height`), analytical central-difference gradients and unit normals (`sample_gradient`, `sample_normal`, `sample_slope_rad`), and local `[min_y, max_y]` bounds (`local_bounds`, `world_aabb`).
-- **Filip Strugar CDLOD Quadtree (`CdlodQuadtree`, `CdlodNode`, `CdlodSelection`):** Bottom-up min/max height mip hierarchy with `floki_math.Frustum` AABB culling, distance-dependent LOD selection with partial-quadrant coverage, and continuous smooth morph bands `[morph_start, morph_end]` (`morph_k in [0.0, 1.0]`, `eval_morph_k`) eliminating LOD popping and T-junction cracking.
+- **Heightfield.** `TerrainHeightfield.from_cell` uses integer millimetre bounds from `floki_graph.CellCoord`. Both tile endpoints are valid for `sample_height_strict`. Internal grid lines belong to the cell on the positive side and the outer edge belongs to the last cell. `HoleMask` cutouts return `.None`. `sample_height` clamps and interpolates bilinearly. `sample_gradient` and `sample_normal` use central differences, quadratic boundary stencils and a secant on two-sample axes. Independent tiles agree for a shared quadratic surface. Arbitrary sampled terrain can still need neighbouring height data.
+- **CDLOD quadtree.** `CdlodQuadtree` builds height bounds and hole flags. `CdlodSelection` provides frustum and distance selection, partial quadrants and per-node morph factors. A renderer must stitch shared edges and apply hole cutouts to its triangles.
 - **Voxel Cave & Overhang Field (`VoxelCaveField`, `CaveMesh`, `extract_surface_nets`):** 3D signed-distance density volume supporting smooth and sharp CSG operations (`carve_sphere`, `carve_capsule_tunnel`, `carve_box`, `add_stalactite_column`) and a Surface Nets iso-surface extractor placing each active cell vertex at the mean of its sign-changing edge zero-crossings and emitting consistently oriented triangles for overhanging ceilings (`normal.y < -0.5`) and cave floors (`normal.y > 0.5`).
 
 ## Hydraulic erosion, thermal talus relaxation, and road/river splines
@@ -18,11 +18,11 @@
 - **Thermal Talus Erosion (`ThermalErosionConfig`, `erode_thermal`):** Double-buffered Musgrave 8-connected slope relaxation lowering slopes above `tan(talus_angle) * step_distance` while strictly conserving total terrain volume (`|sum(h_after) - sum(h_before)| < 1e-6`).
 - **Road & River Spline Carving (`TerrainSpline`, `SplineCarveKind`, `carve_spline`):** Evaluates `floki_math.CatmullRom3` curves to grade flat road carriageways with smoothstep embankments and carve recessed parabolic river channels with monotonic downstream bed enforcement.
 
-## GPU-instanced foliage scatter and hierarchical wind
+## Foliage instances and hierarchical wind
 
 [foliage.blood](foliage.blood) provides:
 
-- **Blue-noise ecological scatter (`FoliageSpecies`, `BiomeRule`, `ExclusionMask`, `FoliageScatterField`):** Deterministic Bridson Poisson-disc + `floki_math.halton2d` placement honoring minimum spacing, altitude, slope, moisture/water proximity, cave holes, and spline/circle exclusion masks, partitioned into `floki_graph.CellCoord` chunks with `floki_math.Frustum` + distance-band LOD culling and density fade.
+- **Scatter and culling.** `FoliageScatterField.scatter` combines Halton seeds with Bridson Poisson-disc sampling and filters by spacing, altitude, slope, moisture and cave holes. `ExclusionMask` expands circle and spline radii by half a cell diagonal before marking vertices, then checks the candidate's surrounding corners. This conservative buffer can reject nearby points outside the outline. The output consists of instance records partitioned into chunks for frustum culling and distance-based LOD and fade.
 - **Hierarchical Wind Sway (`WindField`, `WindDisplacement`):** Travelling directional gust wave and sinusoidal curl turbulence separating quadratic cantilever trunk bending (`(h/H)^2`), secondary branch sway, and high-frequency leaf flutter, anchored cleanly to zero at `height_ratio == 0.0`.
 
 ## Tessendorf Phillips-spectrum 2D FFT ocean and buoyancy
