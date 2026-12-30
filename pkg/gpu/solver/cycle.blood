@@ -1,0 +1,125 @@
+namespace floki_gpu
+
+/// Maximum number of dispatches behind one completion fence. Both recorders
+/// keep all substeps of an observed recipe tick in the same submission.
+pub const SOLVER_BATCH_PASSES: u64 = 128
+
+// Resolve each stage once, before expanding a tick history. Bindings here
+// describe the first row. Their offsets stay relative to the substep row.
+priv struct SolverCycle {
+    rows: u64
+    kernels: Vec<SolverKernel>
+    passes: Vec<SolverPass>
+    bindings: Vec<SolverBinding>
+}
+
+priv fn solver_layout_slot(layout: SolverLayout, slot: u64) -> u64 fails { SolverError } {
+    for i in 0..layout.resources.len() {
+        if layout.resources[i].slot == slot { return i }
+    }
+    fail .Schedule
+}
+
+// A row of zero selects an invariant buffer, e.g. a table of sort controls.
+// Check the last row by division so even an invalid extent cannot wrap.
+priv fn solver_cycle_binding(layout: SolverLayout, rows: u64, slot: u64, offset: u64)
+    -> SolverBinding fails { SolverError } {
+    let buffer = solver_layout_slot(layout, slot)?
+    let r: view SolverResource = layout.resources[buffer]
+    let width = if r.row == 0 { r.bytes } else { r.row }
+    let bytes = if r.view == 0 { width } else { r.view }
+    if r.stride == 0 || bytes == 0 || width % r.stride != 0 || offset % r.stride != 0 ||
+        bytes % r.stride != 0 || offset > width || bytes > width - offset ||
+        (r.row != 0 && rows > r.bytes / r.row) { fail .Binding }
+    if r.kind == .Constant && (offset % 256 != 0 || r.row % 256 != 0 || bytes > 65536 ||
+        (bytes + 255) / 256 * 256 > width - offset) { fail .Binding }
+    SolverBinding { slot, buffer, offset, bytes }
+}
+
+priv fn solver_cycle(layout: SolverLayout) -> SolverCycle fails { SolverError } {
+    let count = layout.stages.len()
+    if layout.ticks == 0 || count == 0 || layout.substeps == 0 ||
+        layout.substeps > SOLVER_BATCH_PASSES / count ||
+        layout.ticks - 1 > std.u64.MAX - layout.first_tick ||
+        layout.ticks > std.u64.MAX / (layout.substeps * count * 14) { fail .Schedule }
+    if layout.ping_pong {
+        if layout.resources.len() < 2 { fail .Binding }
+        let a: view SolverResource = layout.resources[0]
+        let b: view SolverResource = layout.resources[1]
+        if a.kind != .Storage || b.kind != .Storage || a.bytes != b.bytes || a.stride != b.stride ||
+            a.row != b.row || a.view != b.view { fail .Binding }
+    }
+    let cycle = SolverCycle {
+        rows: layout.ticks * layout.substeps,
+        kernels: Vec.with_capacity<SolverKernel>(count),
+        passes: Vec.with_capacity<SolverPass>(count),
+        bindings: Vec.with_capacity<SolverBinding>(count * layout.resources.len()),
+    }
+    let first_use = Vec.with_capacity<u64>(count)
+    for ordinal in 0..count {
+        let s: view SolverStage = layout.stages[ordinal]
+        if s.groups == 0 || s.groups > 65535 || s.slots.is_empty() || s.slots.len() > 14 ||
+            (!s.offsets.is_empty() && s.offsets.len() != s.slots.len()) { fail .Schedule }
+        let program = 0u64
+        while program < cycle.kernels.len() && cycle.kernels[program] != s.kernel { program += 1 }
+        if program == cycle.kernels.len() {
+            first_use.push(ordinal)
+            cycle.kernels.push(s.kernel)
+        } else if layout.stages[first_use[program]].slots != s.slots { fail .Binding }
+        let first = cycle.bindings.len()
+        for i in 0..s.slots.len() {
+            let slot = s.slots[i]
+            if slot >= 14 || (i != 0 && s.slots[i - 1] >= slot) { fail .Binding }
+            let offset = if s.offsets.is_empty() { 0u64 } else { s.offsets[i] }
+            cycle.bindings.push(solver_cycle_binding(layout, cycle.rows, slot, offset)?)
+        }
+        cycle.passes.push(SolverPass {
+            program, tick: layout.first_tick, grid: IndirectDispatchArgs { x: s.groups, y: 1, z: 1 },
+            first, end: cycle.bindings.len(),
+        })
+    }
+    cycle
+}
+
+priv fn solver_row_pass(layout: SolverLayout, cycle: SolverCycle, row: u64, ordinal: u64) -> SolverPass {
+    let p = cycle.passes[ordinal]
+    p.first += row * cycle.bindings.len()
+    p.end += row * cycle.bindings.len()
+    p.tick += row / layout.substeps
+    p
+}
+
+priv fn solver_row_binding(layout: SolverLayout, v: SolverBinding, row: u64) -> SolverBinding {
+    let binding = v
+    binding.offset += layout.resources[v.buffer].row * row
+    if layout.ping_pong && v.buffer < 2 { binding.buffer = v.buffer ^ (row & 1) }
+    binding
+}
+
+priv fn solver_expand(layout: SolverLayout, cycle: SolverCycle, mut plan: SolverPlan) {
+    plan.kernels = cycle.kernels.clone()
+    plan.passes = Vec.with_capacity<SolverPass>(cycle.rows * cycle.passes.len())
+    plan.bindings = Vec.with_capacity<SolverBinding>(cycle.rows * cycle.bindings.len())
+    for row in 0..cycle.rows {
+        for i in 0..cycle.passes.len() { plan.passes.push(solver_row_pass(layout, cycle, row, i)) }
+        for v in cycle.bindings { plan.bindings.push(solver_row_binding(layout, v, row)) }
+    }
+}
+
+// Rebuild the canonical first-use order and compare without materializing
+// a second history. A resealed plan may not change slots, clocks or views.
+priv fn solver_check_cycle(layout: SolverLayout, plan: SolverPlan) fails { SolverError } {
+    let cycle = solver_cycle(layout)?
+    if plan.kernels != cycle.kernels || plan.passes.len() != cycle.rows * cycle.passes.len() ||
+        plan.bindings.len() != cycle.rows * cycle.bindings.len() { fail .Schedule }
+    for row in 0..cycle.rows {
+        for i in 0..cycle.passes.len() {
+            let p = plan.passes[row * cycle.passes.len() + i]
+            if p != solver_row_pass(layout, cycle, row, i) { fail .Schedule }
+        }
+        for i in 0..cycle.bindings.len() {
+            let v = plan.bindings[row * cycle.bindings.len() + i]
+            if v != solver_row_binding(layout, cycle.bindings[i], row) { fail .Binding }
+        }
+    }
+}
