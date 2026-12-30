@@ -24,6 +24,21 @@ Use `Quat.IDENTITY` for a neutral rotation. The Hamilton product `a.mul(b)` appl
 
 ## Signed distances, collision geometry, and exact predicates
 
+For sightlines, construct `math.Ray.new(eye, target.sub(eye))` from the world camera. [ContactShape.ray_depth](contact/depth.blood) returns the first hit in metres for a box, capsule or finite triangle. A hit blocks the target when its depth is strictly less than `eye.distance(target)`. An eye inside a solid gives zero. A miss returns `.None`. Handle invalid geometry as an error before drawing the frame.
+
+[Oriented walls](contact/solids.blood) share the same jambs and lintel for rays, direct light and limb contact. Use `Obb3D.wall_with_doorway` with a finite, nonzero rotation. For carved furniture, supply hollow centres in world metres and half extents along the furniture axes. A flush face must reproduce the registered centre when transformed back to world coordinates. [Aperture tests](contact/aperture_tests.blood) distinguish a through cut from a thin backing.
+
+[Box separation](contact/separation.blood) measures the gap between oriented solids in metres. A positive value means separation, zero means tangency and a negative value gives the signed penetration. At a corner the distance includes every separated coordinate. For a doorway the result is the minimum over the solid pieces. Test support against the intended bearing face as well, since touching a side cannot carry a vertical load.
+
+Use a [hinge sweep](contact/hinge.blood) to check a moving part against each stationary obstacle. Supply a closed reference box with its full thickness and a world pivot. Angles are absolute offsets from that reference. Positive rotation about +Y carries +X toward -Z. Keep both angles within one turn of zero and the total travel within one turn. Reversing the angles checks the closing stroke.
+
+```blood
+let arc = floki_math.HingeArc { pivot, start_rad: 0.0, end_rad: std.f64.PI * 0.5 }
+let gap = floki_math.sweep_hinged_box(leaf, arc, obstacle, 1e-6)?
+```
+
+Compare `gap.lower_m` with the required clearance. The closest observed pose has distance `gap.witness_m` at `gap.angle_rad`. The two distances differ by at most the requested tolerance. Use a tighter tolerance to resolve a threshold between them. An unresolved interval fails with `.Unresolved`. The [tests](contact/hinge_tests.blood) include a thin obstruction between two clear poses and a tilted assembly with an offset pivot.
+
 [Signed distance primitives](sdf.blood) define `Aabb`, `Ray`, `Capsule`, `Sdf`, and CSG operators (`smooth_min`, `intersection`, `difference`).
 
 [Collision geometry and exact predicates](geometry.blood) provide `Obb` (containment, closest point, support, uninflated 15-axis SAT `intersects_obb` and `intersects_obb_with_slop` with rounding bounds proportional only to accumulated terms), `Triangle` (scale-invariant normal, area, `barycentric`, `barycentric_checked`, collapsed-edge-safe Voronoi `closest_point`, and relative-parallelism Moller-Trumbore `ray_intersect`), scale-invariant `ConvexHull` GJK/EPA (`gjk_intersect` ranking supports in translated, power-of-two scaled frames with exact rounding-band tie resolution and returning `Separated`, `Intersecting`, or `Indeterminate`, and `epa_penetration` / `epa_penetration_with_limit` validating seed witnesses against the supplied hulls, simplex rank, outward winding, and non-negative support gaps), and three-tier adaptive exact `orient2d` / `orient2d_checked` and `orient3d` / `orient3d_checked` predicates combining underflow/subnormal-guarded fast floating-point filters, exponent-scaled Shewchuk expansions on exact `TwoDiff` pairs, and an exact arbitrary-precision signed integer fallback across all finite binary64 scales.
