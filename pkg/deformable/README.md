@@ -18,6 +18,8 @@ Call `FiniteCellGpuMesh.validate` before using a supplied mesh. The [layout chec
 
 Each vertex contributes three scalar equations. At the maximum supported size, the 768 by 768 matrix stores 589,824 double-precision coefficients, or 4,718,592 bytes. This figure covers the dense matrix alone. The constructor rejects out-of-range dimensions before multiplying them. [Boundary tests](schwarz/partition_tests.blood) exercise the largest admitted allocation and the first rejected size. An independent [64-vertex control](schwarz/reference_tests.blood) compares residuals of the two-level and diagonal preconditioners.
 
+[Assemble both levels](schwarz/assembly.blood) from the symmetric rest operator. Each core needs three non-collinear positions to represent its three translations and three rotations. The coarse matrix is the projection onto those modes. Both levels are uploaded as lower triangles with [checked membership](schwarz/packing.blood). The [projection tests](schwarz/packing_tests.blood) compare strain energy in both coordinate systems and reject inconsistent membership, ownership and padding.
+
 ## Check a volume press
 
 The [serial reference](press/reference_tests.blood) compresses a 200 mm cube between two platens, then releases it. It evaluates inertia, elastic strain and contact energy in double precision for each trial vertex. The [compression tests](press/compression_tests.blood) inspect each accepted sweep, compare the local derivative and curvature with finite differences, and measure volume, width and height independently. The reference runs only in tests.

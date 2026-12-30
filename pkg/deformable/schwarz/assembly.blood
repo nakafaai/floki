@@ -1,13 +1,12 @@
 namespace floki_deformable
 
-/// One patch Cholesky block with both uploaded matrix and factored lower form.
-pub struct SchwarzPatchBlock {
+// Unfactored lower triangle in local vertex order.
+priv struct SchwarzPatchBlock {
     priv dofs: u64,
     priv matrix_lower: Vec<f64>,
-    priv factor_lower: Vec<f64>,
 }
 
-/// Two-level additive Schwarz preconditioner with exact patch and coarse solves.
+/// Assemble the two levels at rest. Device kernels factor the uploaded lower triangles.
 pub struct SchwarzPreconditioner {
     priv plan: SchwarzPatchPlan,
     priv positions: Vec<floki_math.Vec3>,
@@ -16,37 +15,29 @@ pub struct SchwarzPreconditioner {
     priv basis: Vec<f64>,
     priv coarse_dof: u64,
     priv coarse_matrix_lower: Vec<f64>,
-    priv coarse_factor_lower: Vec<f64>,
 }
 
 priv fn schwarz_patch_index(i: u64, j: u64) -> u64 {
     i * (i + 1) / 2 + j
 }
 
-priv fn schwarz_factor_packed(move lower: Vec<f64>, n: u64) -> Vec<f64> fails { Error } {
-    for col in 0..n {
-        for k in 0..col {
-            let lk = lower[schwarz_patch_index(col, k)]
-            lower[schwarz_patch_index(col, col)] -= lk * lk
-        }
-        let pivot_sq = lower[schwarz_patch_index(col, col)]
-        if !std.f64.is_finite(pivot_sq) || pivot_sq <= 1.0e-18 {
-            fail .InvalidParam { field: "schwarz.cholesky" }
-        }
-        let pivot = std.f64.sqrt(pivot_sq)
-        lower[schwarz_patch_index(col, col)] = pivot
-        for row in col + 1..n {
-            let mut_sum = lower[schwarz_patch_index(row, col)]
-            for k in 0..col {
-                mut_sum -= lower[schwarz_patch_index(row, k)] * lower[schwarz_patch_index(col, k)]
-            }
-            lower[schwarz_patch_index(row, col)] = mut_sum / pivot
-        }
+// A patch needs three non-collinear positions for six independent rigid modes.
+priv fn schwarz_rigid_core(patch: SchwarzPatch, positions: [floki_math.Vec3]) fails { Error } {
+    let origin = positions[patch.owned[0]]
+    let far = origin.sub(origin)
+    for v in patch.owned {
+        let d = positions[v].sub(origin)
+        if d.dot(d) > far.dot(far) { far = d }
     }
-    lower
+    for v in patch.owned {
+        let d = positions[v].sub(origin)
+        let area = far.cross(d)
+        if area.dot(area) > 1e-12 * far.dot(far) * d.dot(d) { return }
+    }
+    fail .InvalidTopology { field: "schwarz.rigid_rank" }
 }
 
-/// Build the exact local Cholesky blocks and the 6-DOF coarse rigid-patch space.
+/// Assemble principal submatrices and the six rigid modes owned by each patch.
 pub fn SchwarzPreconditioner.build(
     move plan: SchwarzPatchPlan,
     system: SchwarzSystem,
@@ -61,9 +52,20 @@ pub fn SchwarzPreconditioner.build(
     for pos in positions {
         if !pos.is_finite() { fail .NonFinite { field: "schwarz.position" } }
     }
+    for i in 0..system.dofs {
+        if !(system.values[i * system.dofs + i] > 0.0) {
+            fail .InvalidParam { field: "schwarz.diagonal" }
+        }
+        for j in 0..i {
+            if system.values[i * system.dofs + j] != system.values[j * system.dofs + i] {
+                fail .InvalidParam { field: "schwarz.symmetry" }
+            }
+        }
+    }
     let patch_count = plan.patches.len()
     let blocks = Vec.with_capacity<SchwarzPatchBlock>(patch_count)
     for patch in plan.patches {
+        schwarz_rigid_core(patch, positions)?
         let patch_nodes = patch.nodes.len()
         if patch_nodes == 0 || patch_nodes > SCHWARZ_MAX_PATCH_NODES || patch.owned.is_empty() {
             fail .InvalidTopology { field: "schwarz.patch" }
@@ -82,14 +84,14 @@ pub fn SchwarzPreconditioner.build(
                 }
             }
         }
-        let factor_lower = schwarz_factor_packed(move matrix_lower.clone(), m)?
-        blocks.push(SchwarzPatchBlock { dofs: m, matrix_lower, factor_lower })
+        blocks.push(SchwarzPatchBlock { dofs: m, matrix_lower })
     }
 
     let centroids = Vec.with_capacity<floki_math.Vec3>(patch_count)
     for patch in plan.patches {
         let sum = floki_math.vec3(0.0, 0.0, 0.0)
         for v in patch.owned { sum = sum.add(positions[v]) }
+        if !sum.is_finite() { fail .NonFinite { field: "schwarz.center" } }
         centroids.push(sum.scale(1.0 / patch.owned.len().to_f64()))
     }
     let coarse_dof = SCHWARZ_COARSE_DOFS_PER_PATCH * patch_count
@@ -115,57 +117,34 @@ pub fn SchwarzPreconditioner.build(
         basis[base + 5 * 3 + 1] = r.x
         basis[base + 5 * 3 + 2] = 0.0
     }
-    // B (3n x coarse_dof), then AB = A B, then coarse = B^T AB.
-    let m = system.dofs
-    let bmat = Vec.filled<f64>(m * coarse_dof, 0.0)
-    for v in 0..n {
+    // Each row of B uses six columns at its owner. Accumulate B^T A B
+    // directly into the stored triangle, without either dense product.
+    let coarse_matrix_lower = Vec.filled<f64>(coarse_dof * (coarse_dof + 1) / 2, 0.0)
+    for row in 0..system.dofs {
+        let v = row / 3
         let p = plan.owner_patch[v].to_u64()
-        let base = v * 18
-        for a in 0..3 {
-            let row = 3 * v + a
-            for d in 0..6 {
-                bmat[row * coarse_dof + 6 * p + d] = basis[base + d * 3 + a]
+        for col in 0..system.dofs {
+            let a = system.values[row * system.dofs + col]
+            if a == 0.0 { continue }
+            let w = col / 3
+            let q = plan.owner_patch[w].to_u64()
+            if q > p { continue }
+            for left in 0..6 {
+                let x = basis[18 * v + 3 * left + row % 3]
+                if x == 0.0 { continue }
+                let i = 6 * p + left
+                for right in 0..6 {
+                    let j = 6 * q + right
+                    if j > i { break }
+                    let y = basis[18 * w + 3 * right + col % 3]
+                    coarse_matrix_lower[schwarz_patch_index(i, j)] += x * a * y
+                }
             }
         }
     }
-    let ab = Vec.filled<f64>(m * coarse_dof, 0.0)
-    for row in 0..m {
-        for col in 0..coarse_dof {
-            let sum = 0.0
-            for k in 0..m {
-                let a = system.values[row * m + k]
-                if a != 0.0 { sum += a * bmat[k * coarse_dof + col] }
-            }
-            ab[row * coarse_dof + col] = sum
-        }
+    for x in coarse_matrix_lower {
+        if !std.f64.is_finite(x) { fail .NonFinite { field: "schwarz.coarse" } }
     }
-    let coarse_dense = Vec.filled<f64>(coarse_dof * coarse_dof, 0.0)
-    for row in 0..coarse_dof {
-        for col in 0..=row {
-            let sum = 0.0
-            for k in 0..m {
-                sum += bmat[k * coarse_dof + row] * ab[k * coarse_dof + col]
-            }
-            coarse_dense[row * coarse_dof + col] = sum
-            coarse_dense[col * coarse_dof + row] = sum
-        }
-    }
-    let max_diag = 1.0e-12
-    for d in 0..coarse_dof {
-        let v = std.f64.abs(coarse_dense[d * coarse_dof + d])
-        if v > max_diag { max_diag = v }
-    }
-    let regularization = 1.0e-9 * max_diag
-    for d in 0..coarse_dof {
-        coarse_dense[d * coarse_dof + d] += regularization
-    }
-    let coarse_matrix_lower = Vec.with_capacity<f64>(coarse_dof * (coarse_dof + 1) / 2)
-    for i in 0..coarse_dof {
-        for j in 0..=i {
-            coarse_matrix_lower.push(coarse_dense[i * coarse_dof + j])
-        }
-    }
-    let coarse_factor_lower = schwarz_factor_packed(move coarse_matrix_lower.clone(), coarse_dof)?
     SchwarzPreconditioner {
         plan,
         positions: positions.to_vec(),
@@ -174,6 +153,5 @@ pub fn SchwarzPreconditioner.build(
         basis,
         coarse_dof,
         coarse_matrix_lower,
-        coarse_factor_lower,
     }
 }
