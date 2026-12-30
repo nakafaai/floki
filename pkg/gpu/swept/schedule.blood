@@ -1,0 +1,179 @@
+namespace floki_gpu
+
+// All dimensions are bounded before computing offsets, dispatch sizes or
+// allocation charges. Sorting uses one invocation per live record and one
+// global dependency per merge level. The last run always lands at offset 0.
+priv fn sweep_limits(bodies: u64, capacity: u64) fails { SolverError } {
+    if bodies == 0 || bodies > 131072 || capacity == 0 || capacity > 1048576 { fail .Size }
+}
+
+priv fn sweep_levels(size: u64) -> u64 {
+    let levels = 0u64
+    let run = 1u64
+    while run < size {
+        run *= 2
+        levels += 1
+    }
+    levels
+}
+
+priv fn sweep_groups(size: u64) -> u32 {
+    ((size + 63) / 64).to_u32()
+}
+
+priv fn lbvh_controls(bodies: u64, capacity: u64) -> Vec<u8> {
+    let keys = sweep_levels(bodies)
+    let pairs = sweep_levels(capacity)
+    let data = Vec.with_capacity<u8>(16 * (1 + keys + pairs))
+    data.push_u32_le(bodies.to_u32())
+    data.push_u32_le(capacity.to_u32())
+    data.push_u32_le(((keys % 2) * bodies).to_u32())
+    data.push_u32_le(((pairs % 2) * capacity).to_u32())
+    for size in [bodies, capacity] {
+        let levels = sweep_levels(size)
+        for level in 0..levels {
+            data.push_u32_le(bodies.to_u32())
+            data.push_u32_le(capacity.to_u32())
+            data.push_u32_le((1u64 << level).to_u32())
+            data.push_u32_le((((levels - level) % 2) * size).to_u32())
+        }
+    }
+    data
+}
+
+priv fn lbvh_resources(bodies: u64, capacity: u64) -> Vec<SolverResource> {
+    let levels = sweep_levels(bodies) + sweep_levels(capacity)
+    let nodes = 2 * bodies - 1
+    [
+        SolverResource { name: "sweep", slot: 3, stride: 16, bytes: 16 * (1 + levels), view: 16,
+            kind: .Input, supplied: true },
+        SolverResource { name: "counts", slot: 10, stride: 4, bytes: 64,
+            kind: .Storage, supplied: true, output: true },
+        SolverResource { name: "boxes", slot: 6, stride: 32, bytes: 32 * bodies, kind: .Storage, supplied: true },
+        SolverResource { name: "keys", slot: 7, stride: 16, bytes: 32 * bodies, kind: .Storage },
+        SolverResource { name: "nodes", slot: 8, stride: 32, bytes: 32 * nodes, kind: .Storage },
+        SolverResource { name: "bounds", slot: 9, stride: 4, bytes: 32 * nodes, kind: .Storage },
+        SolverResource { name: "pairs", slot: 11, stride: 16, bytes: 32 * capacity, kind: .Storage, output: true },
+    ]
+}
+
+priv fn lbvh_stages(bodies: u64, capacity: u64) -> Vec<SolverStage> {
+    let groups = sweep_groups(bodies)
+    let candidates = sweep_groups(capacity)
+    let stages = Vec.new<SolverStage>()
+    stages.push(SolverStage { kernel: .Sweep(.Reset), slots: [3, 10] })
+    stages.push(SolverStage { kernel: .Sweep(.Scene), groups, slots: [3, 6, 10] })
+    stages.push(SolverStage { kernel: .Sweep(.Morton), groups, slots: [3, 6, 7, 10] })
+    let offset = 16u64
+    for _ in 0..sweep_levels(bodies) {
+        stages.push(SolverStage { kernel: .Sweep(.MergeKeys), groups, slots: [3, 7], offsets: [offset, 0] })
+        offset += 16
+    }
+    stages.push(SolverStage { kernel: .Sweep(.Build), groups: sweep_groups(2 * bodies - 1), slots: [3, 6, 7, 8, 9] })
+    stages.push(SolverStage { kernel: .Sweep(.Refit), groups, slots: [3, 8, 9] })
+    stages.push(SolverStage { kernel: .Sweep(.Pairs), groups, slots: [3, 6, 8, 9, 10, 11] })
+    for _ in 0..sweep_levels(capacity) {
+        stages.push(SolverStage { kernel: .Sweep(.MergePairs), groups: candidates, slots: [3, 10, 11],
+            offsets: [offset, 0, 0] })
+        offset += 16
+    }
+    stages.push(SolverStage { kernel: .Sweep(.Publish), groups: candidates, slots: [3, 10, 11] })
+    stages
+}
+
+priv fn sweep_layout(recipe: SolverRecipe, shape: SolverShape) -> SolverLayout {
+    let bodies = shape.bodies
+    let capacity = shape.width
+    let broad = lbvh_resources(bodies, capacity)
+    let stages = lbvh_stages(bodies, capacity)
+    if recipe == .Hierarchy { return SolverLayout { ticks: 1, resources: broad, stages } }
+
+    // Predict into the resident boxes. The caller supplies motion only.
+    broad[2].supplied = false
+    let resources = Vec.new<SolverResource>()
+    for r in move broad {
+        if r.slot == 6 {
+            resources.push(SolverResource { name: "motion", slot: 4, stride: 4, bytes: 80 * bodies,
+                kind: .Input, supplied: true })
+        }
+        resources.push(move r)
+    }
+    resources.push(SolverResource { name: "observations", slot: 12, stride: 4, bytes: 48 * capacity,
+        kind: .Storage, output: true })
+    resources.push(SolverResource { name: "positions", slot: 13, stride: 4, bytes: 48 * bodies,
+        kind: .Storage, output: true })
+    let ordered = Vec.new<SolverStage>()
+    ordered.push(SolverStage { kernel: .Sweep(.Predict), groups: sweep_groups(bodies), slots: [3, 4, 6] })
+    for stage in move stages { ordered.push(move stage) }
+    let groups = sweep_groups(capacity)
+    ordered.push(SolverStage { kernel: .Sweep(.Shorten), groups, slots: [3, 4, 10, 11, 12] })
+    ordered.push(SolverStage { kernel: .Sweep(.Barrier), groups, slots: [3, 10, 12] })
+    ordered.push(SolverStage { kernel: .Sweep(.Positions), groups: sweep_groups(bodies), slots: [3, 4, 10, 13] })
+    SolverLayout { ticks: 1, resources, stages: ordered }
+}
+
+priv fn sweep_pin(recipe: SolverRecipe, target: ShaderTarget) -> (u64, str) fails { SolverError } {
+    if recipe == .Hierarchy {
+        return match target {
+            .Dxil => (14530, "d707661c6f6b6cd218ea72597330c6200c3cdd3ef21747a6920f2e6fd60df225"),
+            .MetalSource => (15469, "09780e1c98fd8bac0ba04b081468fafb22803fb9ad570e96e6cf8ddc540d9317"),
+            .Spirv => fail .Source,
+        }
+    }
+    match target {
+        .Dxil => (23776, "f4fa9e9e93c956fa0e74f97d2b9bd5cc732f6c5fe642b35bd8ed54f2870df13f"),
+        .MetalSource => (25098, "cf24a0a2b9b65fcbd39ad2134c698888e097883c010ed8fced291f7cfc15bd02"),
+        .Spirv => fail .Source,
+    }
+}
+
+priv fn sweep_shape(controls: [u8]) -> SolverShape fails { SolverError } {
+    if controls.len() < 16 { fail .Size }
+    let bodies = solver_word(controls, 0)
+    let capacity = solver_word(controls, 1)
+    sweep_limits(bodies, capacity)?
+    if controls != lbvh_controls(bodies, capacity).view_of() { fail .Input }
+    SolverShape { bodies, width: capacity, ticks: 1 }
+}
+
+priv fn sweep_float(data: [u8], word: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, 4 * word))
+}
+
+priv fn sweep_uploads(recipe: SolverRecipe, buffers: [SolverBuffer]) fails { SolverError } {
+    if buffers.len() < 3 { fail .Size }
+    let shape = sweep_shape(buffers[0].initial.view_of())?
+    let header = buffers[1].initial.view_of()
+    if header.len() != 64 || !solver_zero(header) { fail .Input }
+    let data = buffers[2].initial.view_of()
+    let ids = Set.new<u64>()
+    if recipe == .Hierarchy {
+        if data.len() != shape.bodies * 32 { fail .Size }
+        for i in 0..shape.bodies {
+            let at = i * 8
+            if !ids.insert(solver_word(data, at + 3)) { fail .Input }
+            let mask = solver_word(data, at + 7)
+            if mask == 0 || mask > 127 { fail .Input }
+            for j in 0..3 {
+                let lo = sweep_float(data, at + j)
+                let hi = sweep_float(data, at + j + 4)
+                if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || lo > hi ||
+                    lo < -1.0e15 || hi > 1.0e15 { fail .Input }
+            }
+        }
+        return
+    }
+    if data.len() != shape.bodies * 80 { fail .Size }
+    for i in 0..shape.bodies {
+        let at = i * 20
+        if i > 0 && solver_word(data, at) <= solver_word(data, at - 20) { fail .Input }
+        let tag = solver_word(data, at + 1)
+        let size = tag & 255
+        if size == 0 || size > 3 || tag >> 8u64 == 0 || tag >> 8u64 > 127 { fail .Input }
+        for j in 0..18 {
+            let value = sweep_float(data, at + 2 + j)
+            if !std.f32.is_finite(value) || std.f32.abs(value) > 4096.0 { fail .Input }
+            if j >= size * 6 && solver_word(data, at + 2 + j) != 0 { fail .Input }
+        }
+    }
+}
