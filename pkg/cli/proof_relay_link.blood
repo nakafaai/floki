@@ -1,0 +1,145 @@
+namespace floki_cli
+
+/// Eight byte seed, two byte tick, one byte station and three control bits.
+/// The same packet carries a held command on TCP or a sample on the
+/// deterministic link. Unused bits must be zero.
+priv const RELAY_PACKET: u64 = 12
+
+priv fn relay_pack(seed: u64, input: ProofInput) -> Vec<u8> fails { floki_core.FlokiError } {
+    if input.actor < 1 || input.actor > 2 || input.tick >= RELAY_TICKS ||
+        input.y != 0 || input.z != 0 ||
+        (input.action != "move" && input.action != "hold") ||
+        (input.action == "hold" && input.x != 0) {
+        fail .Invalid { field: "relay.control" }
+    }
+    let writer = floki_netcode.BitWriter.new()
+    writer.write_u64_le(seed)
+    writer.write_u16_le(input.tick.to_u16())
+    writer.write_u8(input.actor.to_u8())
+    writer.write_ranged_i64(input.x, -1, 1)?
+    writer.write_bool(input.action == "hold")
+    floki_netcode.BitWriter.finish(move writer)
+}
+
+priv fn relay_unpack(packet: [u8], seed: u64, tick: u64, actor: u64)
+    -> ProofInput fails { floki_core.FlokiError } {
+    let input = relay_decode(packet, seed, actor)?
+    if input.tick != tick { fail .Invalid { field: "relay.tick" } }
+    input
+}
+
+priv fn relay_decode(packet: [u8], seed: u64, actor: u64) -> ProofInput fails { floki_core.FlokiError } {
+    if packet.len != RELAY_PACKET { fail .Invalid { field: "relay.packet" } }
+    let reader = floki_netcode.BitReader.from_bytes(packet)
+    let session_seed = reader.read_u64_le()?
+    let tick = reader.read_u16_le()?.to_u64()
+    if session_seed != seed ||
+        reader.read_u8()?.to_u64() != actor || actor < 1 || actor > 2 || tick >= RELAY_TICKS {
+        fail .Invalid { field: "relay.header" }
+    }
+    let x = reader.read_ranged_i64(-1, 1)?
+    let held = reader.read_bool()?
+    reader.verify_eof()?
+    if held && x != 0 { fail .Invalid { field: "relay.moving_winch" } }
+    ProofInput { tick, actor, action: if held { "hold" } else { "move" }, x }
+}
+
+priv fn relay_sample(input: ProofInput, frame: u64) -> floki_netcode.PlayerFrameInput {
+    floki_netcode.PlayerFrameInput {
+        frame, player_id: (input.actor - 1).to_u8(), axis_x: input.x.to_i16(),
+        buttons: if input.action == "hold" { 1 } else { 0 },
+    }
+}
+
+priv struct RelayArrival {
+    priv at: u64
+    priv sample: floki_netcode.PlayerFrameInput
+    priv reordered: bool
+}
+
+priv struct RelayRoute {
+    priv lost: Option<u64> = .None
+    priv arrivals: Vec<RelayArrival> = []
+}
+
+/// Impair only the stream of remote inputs. Each eight tick window drains
+/// before consensus, so the checkpoint has no hidden in-flight packets.
+/// The west stop is lost and resent behind its successor. The east winch
+/// command takes the reorder path and arrives after two newer samples.
+priv fn relay_route(seed: u64, remote: ProofInput) -> RelayRoute fails { floki_core.FlokiError } {
+    let net = floki_netcode.SimulatedNetwork.new(seed, floki_netcode.NetLinkProfile {})?
+    let route = RelayRoute {}
+    let sender = remote.actor
+    let receiver = 3 - sender
+    let retry: Vec<u8> = []
+    let newest = remote.tick
+    for frame in remote.tick..(remote.tick + RELAY_STRIDE) {
+        let drop = sender == 1 && frame == 512 + (seed % 8) * RELAY_STRIDE
+        let reorder = sender == 2 && frame == 640
+        net.set_route_profile(sender, receiver, floki_netcode.NetLinkProfile {
+            loss_rate: if drop { 1.0 } else { 0.0 },
+            reorder_rate: if reorder { 1.0 } else { 0.0 },
+        })?
+        let input = remote.clone()
+        input.tick = frame
+        let payload = relay_pack(seed, input)?
+        if !net.send(sender, receiver, 0, payload) {
+            route.lost = .Some(frame)
+            retry = move payload
+        } else if !retry.is_empty() {
+            if !net.send(sender, receiver, 0, retry) { fail .Invalid { field: "relay.retry" } }
+            retry.clear()
+        }
+        net.advance_by(1000.0 / 240.0)?
+        for packet in net.recv_for(receiver) {
+            let decoded = relay_decode(packet.payload, seed, sender)?
+            route.arrivals.push(RelayArrival {
+                at: frame, sample: relay_sample(decoded, decoded.tick), reordered: decoded.tick < newest,
+            })
+            newest = std.num.max(newest, decoded.tick)
+        }
+    }
+    if route.arrivals.len() != RELAY_STRIDE || net.in_flight_count() != 0 {
+        fail .Invalid { field: "relay.incomplete" }
+    }
+    route
+}
+
+priv fn relay_receive(
+    mut session: floki_netcode.RollbackSession, local: floki_netcode.PlayerFrameInput,
+    route: RelayRoute, mut events: Vec<ProofEvent>,
+) fails { floki_core.FlokiError } {
+    let tick = local.frame
+    let actor = 2 - local.player_id.to_u64()
+    let _ = session.submit_local_input(local.buttons, local.axis_x, 0)?
+    if route.lost == .Some(tick) {
+        events.push(ProofEvent { tick, actor, kind: "loss" })
+    }
+    for arrival in route.arrivals {
+        if arrival.at != tick { continue }
+        let sample = arrival.sample
+        sample.generation = session.generation()
+        session.receive_remote_input(sample)?
+        if arrival.reordered {
+            events.push(ProofEvent { tick, actor, kind: "reordered", value: sample.frame.to_i64() })
+        }
+    }
+    let report = session.advance_frame(relay_predict)?
+    if report.rolled_back_from.is_some() {
+        events.push(ProofEvent {
+            tick, actor: local.player_id.to_u64() + 1, kind: "corrected", value: report.replay_frames.to_i64(),
+        })
+    }
+}
+
+priv fn relay_digest(world: RelayWorld) -> str {
+    std.enc.hex_str(std.hash.blake3(relay_bytes(world)))
+}
+
+priv fn relay_agree(session: floki_netcode.RollbackSession, tick: u64, digest: str)
+    fails { floki_core.FlokiError } {
+    if session.confirmed_frame() != tick || session.current_frame() != tick ||
+        session.verify_remote_checksum(tick, digest)?.is_some() {
+        fail .Invalid { field: "relay.consensus" }
+    }
+}
