@@ -18,6 +18,8 @@ The [winding index](winding.blood) groups long contours by 16-pixel strip. Keep 
 
 Use `floki_visibility.hlsl_visibility(ray_query)` or `floki_visibility.metal_visibility()` for depth and `hlsl_raster()` or `metal_raster()` for color. Supply the immutable coverage buffer on D3D12 t2 for visibility and t5 for raster, with the evidence UAV at u5 in both. On Metal the buffer pair uses 3 and 4 for visibility and 6 and 7 for raster. Allocate four evidence words per pixel plus one word per path per selected pixel. The first four coverage words select x, y, width and height in pixels for per-path masks. Zero extent disables per-path recording.
 
+For covered paths, [chart bounds](face_blocks.blood) enclose consecutive groups of 16 triangles. They enclose both windings of the signed edge tests and the projected endpoints used by outline ink. A degenerate projection keeps the whole group. Partial groups and groups overlapping the sample still run the individual depth and edge tests in source order. The rectangle can exclude work but never supplies depth or coverage.
+
 The low 30 bits of each evidence word identify the one-based hit primitive. Bit 30 flags an undeclared equal-depth overlap and bit 31 records accepted physical paint. The probe tail uses original path indices and four-bit sample masks. Read before clearing. The separate one-sample owner texture retains the original parent for ambient occlusion.
 
 For isolated layers that share covered samples across dispatches, see [retaining samples between ink batches](../visibility/README.md#retaining-samples-between-ink-batches). Reserve the optional per-target color region after all probe words. Zero upper control bits require no extra allocation.

@@ -42,6 +42,10 @@ An interior silhouette tie requires both strokes to select that declared edge. A
 
 The low two raster control bits still select clear and visibility. Leave the other bits at zero for ordinary resolves. For covered scenes, the upper bits can index a per-operation directory appended to the ink packet. A nonzero entry points to the packed tile origin, column count, row count and row-major triples of destination, source and matte addresses. Addresses refer to words after the witness and probe region of the evidence buffer. Zero disables history. Bit 31 on a destination starts a fresh lifetime. Each tracked pixel stores one active flag and four premultiplied RGBA8 values. Keep source, destination and matte storage distinct, synchronize writes between dispatches, and invalidate the affected tiles on clears, target reuse or external writes.
 
+## Support ranges
+
+When paths are present, each complete group of 16 triangles has four binary32 bounds immediately after the final signed edge equation, before the outline offsets. Word 18 continues to locate the tile directory. The lower corner and upper corner enclose the projection of all member triangles. The shaders expand this rectangle by the brush radius for silhouettes. They skip only complete groups inside a brush's support interval. The final partial group has no bounds. Use matching versions of the ink writer and the visibility reader.
+
 ## Winding lookup for covered paths
 
 Build coverage with [Floki ink](../ink/README.md) at the same revision as the visibility shaders. When bit 31 of path word 13 is clear, the low bits address the original edge array. When the bit is set, they address a row directory. Subtract the path's first tile row from the sample tile row and read two adjacent offsets. Those offsets delimit all potential crossings for that strip, including edges already to the left of the sample.
