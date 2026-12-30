@@ -20,6 +20,10 @@ Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-m
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
 
+## Compare a resident cloth run
+
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture_device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture_timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.
+
 ## Check a moving sphere against a pinned sheet
 
 [Case C01](torture_cloth.blood) clamps the perimeter of a 15 by 20 sheet with 50 mm spacing. At 240 Hz the CPU reference advances four XPBD substeps per tick, then projects free vertices against a frictionless sphere. The sphere rises for 240 ticks and leaves at tick 961. Each of the 1,200 records preserves position, Verlet history, velocity, inverse mass, contact, solver metadata, sphere input and topology identity.
