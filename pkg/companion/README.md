@@ -4,6 +4,14 @@
 
 The [scene projection](companion.blood) uses [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to enumerate the surfaces and props for each set. The identifiers in the scene tree still derive from the session, set and object IDs.
 
+## Live viewport contracts
+
+The [control lease](control_lease.blood) admits a single controller per session incarnation. The host supplies the project action list and the last presented key. C2 instantiates `ControlLease<K>` with the [interop frame key](../interop/viewport.blood) after the direct package grant. Only an authenticated presentation acknowledgement advances the observed key. The server orders press and release edges by ticket epoch and sequence, reserves queue space and supplies the rate decision at the sampled monotonic time.
+
+Poll deadlines even during silence. The ticket expires at the deadline, with a five-minute ceiling per grant. Stop on focus loss, hidden tab, lost pointer lock, reload, disconnect or revocation. Queue saturation, sequence gaps and rate refusal also force neutral input. Drain `take_reset` through the priority path, release all listed buttons and centre axes before acquiring another ticket. The local owner can take over immediately and must explicitly enable remote control again.
+
+Run `blood --frozen test pkg/companion/control_lease_tests.blood --engine native` to exercise simulated monotonic time and seeded input traces.
+
 ## Loopback Server and Routes
 
 `server.blood` implements a restricted definite-length HTTP/1.1 loopback RPC transport bound strictly to `127.0.0.1` via Blood `std.sys.Net`. It accepts only bodyless or explicit `Content-Length` requests (closing every connection with `Connection: close`) and fails closed on any non-loopback bind address (`0.0.0.0`, `::`, LAN IPs), missing/duplicate/non-loopback HTTP/1.1 `Host` headers (`127.0.0.1[:port]`, `localhost[:port]`, or `[::1][:port]`), whitespace before `:` in header names, conflicting/duplicate `Content-Length` (`400` + close), malformed `Transfer-Encoding`, duplicate `chunked` coding, or any `Transfer-Encoding` whose final coding is not `chunked` (`400` + close per RFC 9112 section 6.3), valid `chunked`-terminated `Transfer-Encoding` declined by this definite-length transport without a section 7.1 chunk decoder (`501` + close), missing `Content-Length` on `POST /rpc` (`411`), non-JSON `Content-Type` on `POST /rpc` (`415`), cross-origin browser `Origin` headers on `POST /rpc` (`403`), or mismatched `CompanionServerConfig.read_only != CompanionState.read_only` at startup.
