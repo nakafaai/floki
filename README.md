@@ -318,7 +318,7 @@ blood --frozen --read-only-store test pkg/core
 
 Set `BLOOD_NO_VERDICT_CACHE=1` for fresh verdicts. Full `blood --frozen --read-only-store test` on Windows or macOS selects hardware tests, so target individual packages on hosts without a reserved GPU.
 
-[Linux CI](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`drop-batches`, `attribute-syntax`, `leading-dot`, `bare-match-variant`, `namespace-semicolon`, `explicit-visibility`, `callable-type`), standalone shader builder, [DAG](pkg/cli/dag.blood), [source audit](pkg/cli/source_audit.blood), [guide coverage](pkg/cli/README.md#keep-guides-aligned-with-code), lint (`schema_version` 1), and CPU tests. Keep matching guides updated in the same pull request, and keep generated reports outside Git.
+[Linux CI](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`drop-batches`, `attribute-syntax`, `leading-dot`, `bare-match-variant`, `namespace-semicolon`, `explicit-visibility`, `callable-type`), standalone shader builder, [DAG](pkg/cli/dag.blood), [source audit](pkg/cli/source_audit.blood), [guide coverage](pkg/cli/README.md#keep-guides-aligned-with-code), lint (`schema_version` 1), and the full CPU suite with `blood --frozen --read-only-store test --release --engine native --slowest 12`. The optimized runner executes the complete 1,200-tick recovery tests, including the 41,000-node mesh. Keep matching guides updated in the same pull request, and keep generated reports outside Git.
 
 See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
