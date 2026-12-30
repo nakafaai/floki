@@ -1,0 +1,189 @@
+namespace floki_deformable
+
+/// An exhaustive local repair patch. Only connectivity is supplied, so a
+/// previously empty pair can acquire a cut during relaxation.
+pub fn contour_upload(positions: [floki_math.Vec3], triangles: [WindingTriangle],
+    params: UntangleParams, sweeps: u64) -> Vec<Vec<u8>> fails { Error } {
+    if positions.len() < 6 || positions.len() > 192 || triangles.len() > 64 || sweeps == 0 || sweeps > 1200 ||
+        params.shrink_stiffness < 0.0 || params.separation_stiffness < 0.0 || params.max_step_m <= 0.0 ||
+        params.link_eps_m <= 0.0 || params.step_scale <= 0.0 {
+        fail .InvalidParam { field: "contour.patch" }
+    }
+    let pairs = Vec.with_capacity<u8>(2048)
+    for i in 0..triangles.len() {
+        let a = triangles[i]
+        if a.n0.to_u64() >= positions.len() || a.n1.to_u64() >= positions.len() || a.n2.to_u64() >= positions.len() ||
+            a.n0 == a.n1 || a.n0 == a.n2 || a.n1 == a.n2 { fail .InvalidTopology { field: "contour.face" } }
+        for j in i+1..triangles.len() {
+            let b = triangles[j]
+            if winding_tris_share_vertex(a,b) { continue }
+            if pairs.len() == 2048 { fail .InvalidTopology { field: "contour.capacity" } }
+            for v in [a.n0, a.n1, a.n2, i.to_u32(), b.n0, b.n1, b.n2, j.to_u32()] { pairs.push_u32_le(v) }
+        }
+    }
+    if pairs.is_empty() { fail .InvalidTopology { field: "contour.empty" } }
+    let jobs = Vec.with_capacity<u8>(256 * sweeps)
+    for tick in 1..=sweeps {
+        for value in [positions.len(), pairs.len() / 32, tick] { jobs.push_u32_le(value.to_u32()) }
+        for value in [params.link_eps_m, params.shrink_stiffness, params.separation_stiffness,
+            params.step_scale, params.max_step_m] { fabric_float(mut jobs, value)? }
+        fabric_pad(mut jobs)
+    }
+    let state = Vec.with_capacity<u8>(positions.len() * 16)
+    for p in positions { fabric_vector(mut state, p, 0.0)? }
+    [jobs, pairs, state]
+}
+
+priv const PATCH_TYPES: str = """
+struct FabricJob {
+    uint vertices; uint pairs; uint tick; float eps;
+    float shrink; float separation; float step_scale; float limit;
+};
+struct FacePair { uint4 a; uint4 b; };
+struct Cut { float4 start; float4 end; float4 normal_a; float4 normal_b; };
+struct Reaction { float4 a[3]; float4 b[3]; };
+
+float2 clip_interval(float3 projection, float3 heights) {
+    float2 interval = float2(1e30f, -1e30f);
+    for (uint i = 0; i < 3; ++i) {
+        uint j = (i+1u)%3u;
+        float a = heights[i];
+        float b = heights[j];
+        if (abs(a) > 1e-7f && (a*b >= 0.0f || abs(b) <= 1e-7f)) continue;
+        float v = projection[i];
+        if (abs(a) > 1e-7f) v += (projection[j]-v) * (a/(a-b));
+        interval = float2(min(interval.x,v), max(interval.y,v));
+    }
+    return interval;
+}
+bool connected(Cut a, Cut b, float eps) {
+    return min(min(distance(a.start.xyz,b.start.xyz),distance(a.start.xyz,b.end.xyz)),
+               min(distance(a.end.xyz,b.start.xyz),distance(a.end.xyz,b.end.xyz))) <= eps;
+}
+float3 patch_weights(float3 p, float3 a, float3 b, float3 c) {
+    float3 n = cross(b-a,c-a);
+    float3 areas = float3(dot(cross(b-p,c-p),n), dot(cross(c-p,a-p),n), dot(cross(a-p,b-p),n));
+    return areas / dot(n,n);
+}
+"""
+
+priv const PATCH_INTERSECT: str = """
+    uint i = tid.x;
+    if (i >= job.pairs) return;
+    FacePair pair = pairs[i];
+    float3 a = positions[pair.a.x].xyz;
+    float3 b = positions[pair.a.y].xyz;
+    float3 c = positions[pair.a.z].xyz;
+    float3 d = positions[pair.b.x].xyz;
+    float3 e = positions[pair.b.y].xyz;
+    float3 f = positions[pair.b.z].xyz;
+    float3 na = cross(b-a,c-a);
+    float3 nb = cross(e-d,f-d);
+    bool valid = min(length(na),length(nb)) > 1e-10f;
+    na /= max(length(na),1e-10f);
+    nb /= max(length(nb),1e-10f);
+    float3 axis = cross(na,nb);
+    float norm = length(axis);
+    Cut cut;
+    cut.start = float4(0,0,0,0);
+    cut.end = float4(0,0,0,valid ? float(job.tick) : -1.0f);
+    cut.normal_a = float4(na,0);
+    cut.normal_b = float4(nb,0);
+    if (norm > 1e-6f && valid) {
+        float3 t = axis / norm;
+        float3 base = a + cross(t,na) * (dot(d-a,nb)/norm);
+        float2 ra = clip_interval(float3(dot(a-base,t),dot(b-base,t),dot(c-base,t)),
+                                  float3(dot(a-d,nb),dot(b-d,nb),dot(c-d,nb)));
+        float2 rb = clip_interval(float3(dot(d-base,t),dot(e-base,t),dot(f-base,t)),
+                                  float3(dot(d-a,na),dot(e-a,na),dot(f-a,na)));
+        float lo = max(ra.x,rb.x);
+        float hi = min(ra.y,rb.y);
+        if (hi-lo > 1e-7f) {
+            cut.start = float4(base + lo*t, hi-lo);
+            cut.end.xyz = base + hi*t;
+        }
+    }
+    cuts[i] = cut;
+"""
+
+// Each thread finds the connected component of its own segment using a
+// bounded bit set. It never races another thread to assign a shared label.
+priv const PATCH_REACT: str = """
+    uint i = tid.x;
+    if (i >= job.pairs) return;
+    Cut own = cuts[i];
+    float3 fa = float3(0,0,0);
+    float3 fb = fa;
+    float3 wa = fa;
+    float3 wb = fa;
+    if (own.start.w > 0.0f) {
+        uint visited[2] = {0u,0u};
+        uint queue[64];
+        queue[0] = i;
+        visited[i/32u] = 1u << (i%32u);
+        uint count = 1u;
+        float total = 0.0f;
+        float3 center_sum = float3(0,0,0);
+        for (uint head = 0u; head < count; ++head) {
+            Cut s = cuts[queue[head]];
+            total += s.start.w;
+            center_sum += (s.start.xyz + s.end.xyz) * (0.5f * s.start.w);
+            for (uint j = 0; j < job.pairs; ++j) {
+                uint bit = 1u << (j%32u);
+                if ((visited[j/32u] & bit) != 0u) continue;
+                Cut other = cuts[j];
+                if (other.start.w > 0 && connected(s,other,job.eps)) {
+                    queue[count++] = j;
+                    visited[j/32u] |= bit;
+                }
+            }
+        }
+        float3 mid = 0.5f * (own.start.xyz + own.end.xyz);
+        float3 shrink = (center_sum/total-mid) * (job.shrink * own.start.w / total);
+        float3 separate = (own.normal_b.xyz-own.normal_a.xyz) * (job.separation * own.start.w);
+        fa = shrink + separate;
+        fb = shrink - separate;
+        FacePair pair = pairs[i];
+        wa = patch_weights(mid,positions[pair.a.x].xyz,positions[pair.a.y].xyz,positions[pair.a.z].xyz);
+        wb = patch_weights(mid,positions[pair.b.x].xyz,positions[pair.b.y].xyz,positions[pair.b.z].xyz);
+    }
+    Reaction result;
+    for (uint j = 0; j < 3; ++j) {
+        result.a[j] = float4(fa * wa[j], own.end.w);
+        result.b[j] = float4(fb * wb[j], own.end.w);
+    }
+    reactions[i] = result;
+"""
+
+priv const PATCH_GATHER: str = """
+    uint v = tid.x;
+    if (v >= job.vertices) return;
+    float3 force = float3(0,0,0);
+    float4 state = positions[v];
+    bool valid = state.w == float(job.tick-1u);
+    for (uint i = 0; i < job.pairs; ++i) {
+        FacePair pair = pairs[i];
+        Reaction result = reactions[i];
+        valid = valid && result.a[0].w == float(job.tick);
+        for (uint j = 0; j < 3; ++j) {
+            if (pair.a[j] == v) force += result.a[j].xyz;
+            if (pair.b[j] == v) force += result.b[j].xyz;
+        }
+    }
+    float scale = min(job.step_scale, job.limit / max(length(force),1e-20f));
+    positions[v] = float4(state.xyz + force*scale, valid ? float(job.tick) : -1.0f);
+    forces[v] = float4(force,float(v));
+"""
+
+pub fn contour_program(metal: bool) -> str {
+    let program = FabricProgram {
+        types: PATCH_TYPES, constants: "ContourConstants", writable: 1,
+        names: ["pairs","positions","cuts","reactions","forces"],
+        buffers: ["FacePair","float4","Cut","Reaction","float4"],
+    }
+    fabric_source(program, metal, [
+        FabricEntry { name: "floki_untangle_intersect", slots: [1,2,3], body: PATCH_INTERSECT },
+        FabricEntry { name: "floki_untangle_contour_force", slots: [1,2,3,4], body: PATCH_REACT },
+        FabricEntry { name: "floki_untangle_gather_force", slots: [1,2,4,5], body: PATCH_GATHER },
+    ])
+}
