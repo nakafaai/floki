@@ -95,6 +95,10 @@ In the [district simulation](proof_delta.blood), the player places a work distri
 
 Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). The [CPU report](rain_report.blood) checks the Reed performance, liquid and fuel balances, indirect lighting at a fixed point in both views and the entire stereo track. The output is a JSON record. This check creates no images or media files.
 
+## Compare a torn seam with an intact sheet
+
+The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
+
 ## Check a two-camera fracture
 
 Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station_report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
