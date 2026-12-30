@@ -120,6 +120,12 @@ Slots are exact positive integers in binary32. Zero denotes unused space. The [h
 
 Use [`DxComputeBatch`](dx_compute.blood) to plan a Windows compute list for FLIP, Pyro, skinning and baking. The [DirectCompute guide](../../docs/direct-compute.md) covers packet layouts, GPU pressure solving, skinned blockers, the final readback and the independent CPU oracle. The queue checks shader model 6.6 without requiring DXR. The existing [ray query](../../docs/dxr-query.md) still checks DXR separately.
 
+## Plan resident cloth contact
+
+Pass one packed `SolverCloth` template and a [sphere shader](../cloth_xpbd/sphere.blood) to [`solver_cloth`](solver_cloth.blood). The 15 by 20 sheet accepts 1 to 1,200 consecutive sphere records, starting one tick after the template's start tick. Record one group of 128 threads per tick. Rebind `t0` to its 128-byte job row, keep `t1` through `t9` and `u0` through `u2` resident and order storage writes after every dispatch. Metal uses indices 0 through 12 in the same order.
+
+Copy all three histories after the final barrier. For zero-based tick row `i`, the vertex, metadata and contact byte offsets within their respective ranges are `9600 * i`, `32 * i` and `1200 * i`. Validate completion and compare every row with the independent CPU reference. The [planning tests](solver_cloth_tests.blood) check bindings, admission and record integrity without using a device.
+
 ## Chain Vulkan compute passes
 
 Use [VkChain](vk_compute_plan.blood) to plan typed storage, dispatches and terminal reads. The [Vulkan compute guide](../../docs/vulkan-compute.md) explains how to compile the modules, check input generations and observe a compact gas field. The [executor](vk_compute.blood) keeps one device-local allocation resident between passes.
