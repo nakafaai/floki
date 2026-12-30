@@ -996,6 +996,83 @@ priv fn cmp_indexed_command(a: IndexedCommand, b: IndexedCommand) -> Ordering {
     a.index.cmp(b.index)
 }
 
+// Overlay only the changed bindings. A removed stable ID has no old links or
+// components, even if a replacement with that ID is spawned in this batch.
+priv struct CommandHierarchy {
+    priv removed: Set<floki_core.StableId> = Set.new()
+    priv parents: Map<floki_core.StableId, Option<floki_core.StableId>> = Map.new()
+    priv locals: Map<floki_core.StableId, TransformMm> = Map.new()
+}
+
+priv fn command_parent(w: WorldEcs, plan: CommandHierarchy, id: floki_core.StableId)
+    -> Option<floki_core.StableId> {
+    if plan.parents.lookup(id) is .Some(parent) { return parent }
+    if plan.removed.contains(id) { return .None }
+    let entity = w.entity_by_stable(id)?
+    let parent = w.rel.parent_of(entity)?
+    let stable = w.stable_id_of(parent)?
+    if plan.removed.contains(stable) { return .None }
+    .Some(stable)
+}
+
+priv fn command_local(w: WorldEcs, plan: CommandHierarchy, id: floki_core.StableId) -> Option<TransformMm> {
+    if plan.locals.get_view(id) is .Some(local) { return .Some(local.to_owned()) }
+    if plan.removed.contains(id) { return .None }
+    w.local_transform(w.entity_by_stable(id)?)
+}
+
+// A pending entry is on the current ancestry path. A completed entry carries
+// the same exact affine map used by propagation, including through groups.
+priv struct CommandWalk {
+    priv path: Vec<floki_core.StableId> = []
+    priv seen: Map<floki_core.StableId, Option<WorldAffineMm>> = Map.new()
+}
+
+priv fn check_command_path(
+    w: WorldEcs, plan: CommandHierarchy, mut walk: CommandWalk, start: floki_core.StableId,
+) fails { floki_core.FlokiError } {
+    let current: Option<floki_core.StableId> = .Some(start)
+    let affine = WorldAffineMm.identity()
+    while current is .Some(id) {
+        if walk.seen.get_view(id) is .Some(entry) {
+            let .Some(done) = entry else { fail .Invalid { field: "ecs.cmd.reparent_cycle" } }
+            affine = done.clone()
+            break
+        }
+        walk.seen.insert(id, .None)
+        walk.path.push(id)
+        current = command_parent(w, plan, id)
+    }
+    while (try walk.path.pop()) is .Ok(id) {
+        if command_local(w, plan, id) is .Some(local) {
+            affine = affine.compose(local)?
+            let _ = world_affine_to_trs_approx(affine)?
+        }
+        walk.seen.insert(id, .Some(affine.clone()))
+    }
+}
+
+priv fn check_command_hierarchy(w: WorldEcs, plan: CommandHierarchy) fails { floki_core.FlokiError } {
+    let walk = CommandWalk {}
+    // Pure group cycles must fail even when there is no spatial descendant.
+    for id in plan.parents.keys_view() { check_command_path(w, plan, mut walk, id)? }
+    for id in plan.locals.keys_view() { check_command_path(w, plan, mut walk, id)? }
+    // A changed ancestor can invalidate a descendant with no command of its own.
+    for table in w.tables {
+        if !table.key.has(.TransformMm) { continue }
+        for row in 0..table.entities.len() {
+            let id = table.stable_ids[row]
+            if plan.removed.contains(id) || walk.seen.contains(id) { continue }
+            if w.rel.parent_of(table.entities[row]).is_none() {
+                let affine = WorldAffineMm.from_transform(table.local_transforms[row])?
+                let _ = world_affine_to_trs_approx(affine)?
+            } else {
+                check_command_path(w, plan, mut walk, id)?
+            }
+        }
+    }
+}
+
 priv fn prepare_commands(w: WorldEcs, commands: [WorldCommand])
     -> Vec<IndexedCommand> fails { floki_core.FlokiError } {
     if commands.is_empty() { return [] }
@@ -1014,10 +1091,8 @@ priv fn prepare_commands(w: WorldEcs, commands: [WorldCommand])
 
     // Build post-despawn / post-spawn virtual existence & transform-capability sets
     // so every error is caught before mutating `WorldEcs`.
-    let despawned = Set.new<floki_core.StableId>()
+    let plan = CommandHierarchy {}
     let spawned = Set.new<floki_core.StableId>()
-    let spawned_has_transform = Set.new<floki_core.StableId>()
-    let planned_parents = Map.new<floki_core.StableId, Option<floki_core.StableId>>()
 
     for item in ordered {
         match commands[item.index] {
@@ -1025,81 +1100,40 @@ priv fn prepare_commands(w: WorldEcs, commands: [WorldCommand])
                 if !w.stable_to_entity.contains(stable_id) {
                     fail .Invalid { field: "ecs.cmd.despawn_missing" }
                 }
-                let _ = despawned.insert(stable_id)
+                let _ = plan.removed.insert(stable_id)
             },
             .Spawn { spec } => {
                 spec.validate()?
                 if spec.transform is .Some(t) {
                     let _ = WorldAffineMm.from_transform(t)?
+                    plan.locals.insert(spec.stable_id, t.clone())
                 }
-                if w.stable_to_entity.contains(spec.stable_id) && !despawned.contains(spec.stable_id) {
+                if w.stable_to_entity.contains(spec.stable_id) && !plan.removed.contains(spec.stable_id) {
                     fail .Invalid { field: "ecs.cmd.spawn_duplicate" }
                 }
                 let _ = spawned.insert(spec.stable_id)
-                if spec.transform.is_some() {
-                    let _ = spawned_has_transform.insert(spec.stable_id)
-                }
             },
             .Reparent { child_id, parent_id } => {
                 let child_live = spawned.contains(child_id) ||
-                    (w.stable_to_entity.contains(child_id) && !despawned.contains(child_id))
+                    (w.stable_to_entity.contains(child_id) && !plan.removed.contains(child_id))
                 if !child_live { fail .Invalid { field: "ecs.cmd.reparent_missing_child" } }
                 if parent_id is .Some(pid) {
                     if pid == child_id { fail .Invalid { field: "ecs.cmd.reparent_self" } }
                     let parent_live = spawned.contains(pid) ||
-                        (w.stable_to_entity.contains(pid) && !despawned.contains(pid))
+                        (w.stable_to_entity.contains(pid) && !plan.removed.contains(pid))
                     if !parent_live { fail .Invalid { field: "ecs.cmd.reparent_missing_parent" } }
                 }
-                planned_parents.insert(child_id, parent_id)
+                plan.parents.insert(child_id, parent_id)
             },
             .UpdateTransform { stable_id, local } => {
                 let _ = WorldAffineMm.from_transform(local)?
-                let has_t = if spawned.contains(stable_id) {
-                    spawned_has_transform.contains(stable_id)
-                } else if !despawned.contains(stable_id) {
-                    if w.stable_to_entity.lookup(stable_id) is .Some(ent) {
-                        w.local_transform(ent).is_some()
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-                if !has_t { fail .Invalid { field: "ecs.cmd.transform_missing" } }
+                if command_local(w, plan, stable_id).is_none() { fail .Invalid { field: "ecs.cmd.transform_missing" } }
+                plan.locals.insert(stable_id, local.clone())
             },
         }
     }
 
-    // Check planned reparent graph for cycles before applying any mutation.
-    let cycle_limit = w.live_count + spawned.len() + 2
-    for child_id in planned_parents.keys_view() {
-        let current = planned_parents.lookup(child_id) ?? .None
-        let reached_root = for _step in 0..cycle_limit {
-            let .Some(anc) = current else { break true }
-            if anc == child_id { fail .Invalid { field: "ecs.cmd.reparent_cycle" } }
-            if planned_parents.lookup(anc) is .Some(next_parent) {
-                current = next_parent
-            } else if spawned.contains(anc) || despawned.contains(anc) {
-                current = .None
-            } else if w.stable_to_entity.lookup(anc) is .Some(anc_ent) {
-                if w.rel.parent_of(anc_ent) is .Some(p_ent) {
-                    let p_stable = w.stable_id_of(p_ent)
-                    if p_stable is .Some(ps) && !despawned.contains(ps) {
-                        current = .Some(ps)
-                    } else {
-                        current = .None
-                    }
-                } else {
-                    current = .None
-                }
-            } else {
-                current = .None
-            }
-        } else {
-            false
-        }
-        if !reached_root { fail .Invalid { field: "ecs.cmd.reparent_cycle" } }
-    }
+    check_command_hierarchy(w, plan)?
     ordered
 }
 
