@@ -52,6 +52,22 @@ The [observer](../cli/torture_vehicle_metrics.blood) reconstructs the rays, damp
 
 The 26 series contain longitudinal and lateral force in N, slip ratio, slip angle in radians, normal load in N and stop errors for each wheel, followed by horizontal path length in metres and translational kinetic energy in joules. Path length starts at brake application or power cut for V02 and V04 to V06, otherwise at launch. It freezes at the first speed below 0.1 m/s on a rolling start. A trial still moving reports distance so far. The [binary trace](../cli/torture_vehicle_record.blood) retains the full pose, velocity, gearbox, wheel phase, contact and tire histories for each tick.
 
+The [reaction checks](../cli/torture_vehicle_reactions.blood) reconstruct the combined-slip curve from normalized forces and apply the ellipse, wheel inertia and rolling limit. They use final shaft speed to recover the clutch torque, undo the limited-slip transfer in each rear wheel and verify the angular impulse against the brake and ABS limits. Opposite forces that cancel on the chassis must still agree with the individual contact laws.
+
+### Numerical comparison
+
+CPU verification retains the exact binary64 state digest for each tick. For the shared physical reference, the [absolute terms](../cli/torture_vehicle_record.blood) describe local binary32 resolution near zero. The relative limit remains 0.001. Tick, event, wheel topology and stop errors remain exact.
+
+| Channel | Absolute term, rounded for display | Scale |
+| --- | --- | --- |
+| Slip ratio and angle | 4.77 × 10⁻⁷ in ratio or radians | Eight binary32 unit roundoffs for rim speed, projection and filtering |
+| Longitudinal and lateral force | 0.0443 N and 0.0311 N | Nominal small-slip slopes plus creep |
+| Strut load | 0.189 N | Mount length, stop and bar stiffness, rebound damping |
+| Travel | 0.0000119 m | Two position samples at the 100 m travel scale |
+| Energy | 0.00143 J | Translational kinetic energy at the 2 m/s regularization speed |
+
+The [binary32 controls](../cli/torture_vehicle_device_tests.blood) independently evaluate the first V05 ice contact from the initial buffers, rotated straight-line projections, endpoint subtraction and low-speed energy. The rounded-trace tests separately exercise the readback protocol. These checks do not measure error accumulated by a GPU trajectory.
+
 ### Packed wheeled solver
 
 The [recorder](../cli/torture_vehicle_record.blood) checks the catalog recipe, starting state and sedan configuration before packing or accepting a step. Each observation binds the contact topology, state identity, source and all 26 values. Reference export verifies the complete history and requires a CPU run.

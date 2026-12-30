@@ -1,0 +1,163 @@
+namespace floki_cli
+
+// Tangent of the relaxed, combined-slip tire before the wheel impulse.
+// Keep the two evaluations in force units. No production tire or spin
+// evaluator participates in this check.
+@derive(Copy)
+priv struct VehicleTangent {
+    priv vx: f64
+    priv force: f64 = 0.0
+    priv slope: f64 = 0.0
+    priv capacity: f64 = 0.0
+}
+
+priv fn vehicle_magic(x: f64, b: f64, c: f64, e: f64) -> f64 {
+    let z = b * x
+    std.f64.sin(c * std.f64.atan((1.0 - e) * z + e * std.f64.atan(z)))
+}
+
+// Both cross-slip exponents of the pinned sport compound are one.
+// cos(atan(x)) = 1/sqrt(1+x*x) lets the observer work in normalized
+// ellipse coordinates and project both axes together before checking Fy.
+priv fn vehicle_combined(p: floki_vehicle.TireParams, k: f64, a: f64, dx: f64, dy: f64,
+    creep_x: f64, creep_y: f64) -> (f64, f64) {
+    let cross_x = p.r_bx1 * a / std.f64.hypot(1.0, p.r_bx2 * k)
+    let cross_y = p.r_by1 * k / std.f64.hypot(1.0, p.r_by2 * a)
+    let x = if dx > 1e-12 {
+        vehicle_magic(k, p.bx, p.cx, p.ex) / std.f64.hypot(1.0, cross_x) + creep_x / dx
+    } else { 0.0 }
+    let y = if dy > 1e-12 {
+        vehicle_magic(a, p.by, p.cy, p.ey) / std.f64.hypot(1.0, cross_y) + creep_y / dy
+    } else { 0.0 }
+    let length = std.f64.max(1.0, std.f64.hypot(x, y))
+    (dx * x / length, dy * y / length)
+}
+
+priv fn vehicle_tangent(trial: VehicleTrial, i: u64, vx: f64, vy: f64, dx: f64, dy: f64,
+    retained: f64) -> VehicleTangent fails { floki_core.FlokiError } {
+    let w = trial.car.wheels[i]
+    let s = trial.previous.config.wheels[i]
+    let p = s.tire
+    let speed = std.f64.hypot(vx, vy)
+    let damping = p.low_speed_damping_n_s_per_m * std.f64.max(0.0, 1.0 - speed / p.low_speed_epsilon_mps)
+    let rim = trial.previous.wheels[i].angular_vel_rad_s * s.radius_m
+    let delta = rim - vx
+    let (fx, fy) = vehicle_combined(p, w.slip_ratio, w.slip_angle_rad, dx, dy, damping * delta, -damping * vy)
+    if std.f64.abs(w.tire_forces.lateral_force_n - fy) > vehicle_force_error(trial.source, dy) {
+        fail .Invalid { field: "vehicle.lateral_law[$i]" }
+    }
+    // A +0.05 rad/s perturbation changes only the longitudinal steady
+    // slip. Apply the same surviving deflection to both endpoints.
+    let divisor = std.f64.max(std.f64.abs(vx), p.low_speed_epsilon_mps)
+    let high = delta + 0.05 * s.radius_m
+    let change = std.f64.clamp(high / divisor, -10.0, 10.0) - std.f64.clamp(delta / divisor, -10.0, 10.0)
+    let (upper, _) = vehicle_combined(p, w.slip_ratio + (1.0 - retained) * change, w.slip_angle_rad,
+        dx, dy, damping * high, -damping * vy)
+    let ny = if dy > 1e-12 { fy / dy } else { 0.0 }
+    VehicleTangent {
+        vx, force: fx, slope: std.f64.max(0.0, (upper - fx) / 0.05),
+        capacity: dx * std.f64.sqrt(std.f64.max(0.0, 1.0 - ny * ny)),
+    }
+}
+
+// CPU force residuals are evaluated in binary64. For binary32 observations
+// account for arithmetic in the normalized tire curve and creep term.
+priv fn vehicle_force_error(source: VehicleSource, peak: f64) -> f64 {
+    if source == .Cpu { 1e-7 } else { 32.0 * (1.0 / 8388608.0) * std.f64.max(peak, 1.0) + 0.001 }
+}
+
+// Reconstruct the actuator limit at the ABS target, before imposing
+// passive braking. A released brake must have actually hit that limit.
+priv fn vehicle_brake(trial: VehicleTrial, i: u64, tangent: VehicleTangent,
+    drive: f64, demand: f64) -> f64 fails { floki_core.FlokiError } {
+    let cfg = trial.previous.config.drivetrain
+    let s = trial.previous.config.wheels[i]
+    let w = trial.car.wheels[i]
+    let limit = demand
+    if cfg.abs_enabled && demand > 0.0 && w.grounded && std.f64.abs(tangent.vx) > 1.0 {
+        let target = tangent.vx * (1.0 - cfg.abs_slip_threshold) / s.radius_m
+        let delta = target - trial.previous.wheels[i].angular_vel_rad_s
+        let force = std.f64.clamp(tangent.force + tangent.slope * delta, -tangent.capacity, tangent.capacity)
+        let torque = drive - s.inertia_kg_m2 * trial.spec.hz.to_f64() * delta - s.radius_m * force
+        let available = if tangent.vx < 0.0 { -torque } else { torque }
+        limit = std.f64.clamp(available, 0.0, demand)
+    }
+    if w.abs_active != (limit < demand) { fail .Invalid { field: "vehicle.abs[$i]" } }
+    limit
+}
+
+// The implicit limited-slip transfer equals damping times the *final*
+// speed difference, clipped by the locking torque. Undo the two opposite
+// impulses before testing each wheel against its own passive brake.
+priv fn vehicle_reaction(trial: VehicleTrial, i: u64, tangent: VehicleTangent, forward: floki_math.Vec3, axle: f64, demand: f64)
+    fails { floki_core.FlokiError } {
+    let old = trial.previous
+    let v = trial.car
+    let cfg = old.config.drivetrain
+    let s = old.config.wheels[i]
+    let w = v.wheels[i]
+    let rate = s.inertia_kg_m2 * trial.spec.hz.to_f64()
+    let drive = if s.is_driven { axle } else { 0.0 }
+    let transfer = 0.0
+    if s.is_driven {
+        let limit = 2.0 * cfg.lsd_locking_bias * std.f64.abs(axle) + 150.0
+        let other = if i == 2 { 3u64 } else { 2u64 }
+        let delta = w.angular_vel_rad_s - v.wheels[other].angular_vel_rad_s
+        transfer = std.f64.clamp(cfg.lsd_viscous_damping_nm_s_per_rad * delta, -limit, limit)
+    }
+    let brake = vehicle_brake(trial, i, tangent, drive, demand)?
+    let before = old.wheels[i].angular_vel_rad_s
+    let momentum = rate * before + drive - w.tire_forces.longitudinal_force_n * s.radius_m
+    let expected = std.f64.max(0.0, momentum - brake) + std.f64.min(0.0, momentum + brake)
+    let actual = rate * w.angular_vel_rad_s + transfer
+    if std.f64.abs(actual - expected) > 0.05 {
+        fail .Invalid { field: "vehicle.angular_impulse[$i]" }
+    }
+    vehicle_longitudinal(trial, i, tangent, forward, drive, brake)?
+}
+
+// The longitudinal output includes the implicit spin reaction. Eliminate the free wheel speed from
+// the two linear equations, then project onto the ellipse chord and the
+// rolling boundary of the chassis plus wheel.
+priv fn vehicle_longitudinal(trial: VehicleTrial, i: u64, tangent: VehicleTangent, forward: floki_math.Vec3,
+    drive: f64, brake: f64) fails { floki_core.FlokiError } {
+    let v = trial.previous
+    let s = v.config.wheels[i]
+    let w = trial.car.wheels[i]
+    if w.suspension_force_n == 0.0 { return }
+    let rate = s.inertia_kg_m2 * trial.spec.hz.to_f64()
+    let rim = s.radius_m
+    let prior = v.wheels[i].angular_vel_rad_s
+    let free = rate * prior + drive
+    let intercept = tangent.force - tangent.slope * prior
+    let stop = rim * std.f64.clamp(intercept, -tangent.capacity, tangent.capacity) - free
+    let torque = std.f64.clamp(stop, -brake, brake)
+    let change = if std.f64.abs(stop) <= brake { -prior } else {
+        (drive + torque - rim * tangent.force) / (rate + rim * tangent.slope)
+    }
+    let unconstrained = if std.f64.abs(stop) <= brake { intercept } else {
+        (rate * tangent.force + tangent.slope * (drive + torque)) / (rate + rim * tangent.slope)
+    }
+    let force = std.f64.clamp(unconstrained, -tangent.capacity, tangent.capacity)
+    let offset = w.contact_point_world.sub(v.position)
+    let lever = v.orientation.conjugate().rotate(offset.cross(forward))
+    let body = v.config.inertia_body_kg_m2
+    let inverse = 1.0 / v.config.mass_kg + lever.x * lever.x / body.x +
+        lever.y * lever.y / body.y + lever.z * lever.z / body.z
+    let loaded: f64 = 0.0
+    for wheel in trial.car.wheels {
+        if wheel.suspension_force_n > 0.0 { loaded += 1.0 }
+    }
+    let compliance = loaded * inverse / trial.spec.hz.to_f64()
+    let hold = -tangent.vx / compliance
+    let boundary_brake = std.f64.clamp(free - rim * hold, -brake, brake)
+    let rolling = (rim * (free - boundary_brake) - rate * tangent.vx) / (rim * rim + rate * compliance)
+    let expected = std.f64.clamp(force, std.f64.min(0.0, rolling), std.f64.max(0.0, rolling))
+    // The differenced tangent uses two tire forces 0.05 rad/s apart.
+    // Carry their individual uncertainty through the spin correction.
+    let error = vehicle_force_error(trial.source, w.tire_forces.peak_longitudinal_n)
+    let tolerance = error * (1.0 + 2.0 * std.f64.abs(change) / 0.05)
+    if std.f64.abs(w.tire_forces.longitudinal_force_n - expected) > tolerance {
+        fail .Invalid { field: "vehicle.longitudinal_law[$i]" }
+    }
+}
