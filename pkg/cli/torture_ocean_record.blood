@@ -1,0 +1,198 @@
+namespace floki_cli
+
+priv fn ocean_initial(trial: OceanTrial) -> Vec<u8> fails { floki_core.FlokiError } {
+    if trial.vessel.step_count != 0 { fail .Invalid { field: "ocean.started" } }
+    ocean_check_fixture(trial)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("FOI1")
+    out.push_str(std.json.encode(trial.vessel))
+    for i in 0..trial.spec.points {
+        out.push_u64_le(trial.spectrum.h0[i].re.to_bits())
+        out.push_u64_le(trial.spectrum.h0[i].im.to_bits())
+        out.push_u64_le(trial.spectrum.omega[i].to_bits())
+        out.push_u64_le(trial.spectrum.kx[i].to_bits())
+        out.push_u64_le(trial.spectrum.kz[i].to_bits())
+        out.push_u64_le(trial.spectrum.k_len[i].to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ocean_parameters(trial: OceanTrial) -> Vec<u8> fails { floki_core.FlokiError } {
+    if trial.vessel.step_count != 0 { fail .Invalid { field: "ocean.started" } }
+    ocean_check_fixture(trial)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("FOP1")
+    out.push_str(std.json.encode(trial.spec))
+    out.push_str(std.json.encode(trial.spectrum.config))
+    out.push_u64_le(trial.carrier)
+    for tick in 1..=trial.spec.ticks {
+        let d = ocean_drive(trial.spec, tick)
+        out.push_u64_le(d.time.to_bits())
+        out.push_u64_le(d.throttle.to_bits())
+        out.push_u64_le(d.shift.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ocean_quad(mut out: std.bytes.Bytes, a: f64, b: f64, c: f64, d: f64) {
+    out.push_u32_le(a.to_f32().to_bits())
+    out.push_u32_le(b.to_f32().to_bits())
+    out.push_u32_le(c.to_f32().to_bits())
+    out.push_u32_le(d.to_f32().to_bits())
+}
+
+priv fn ocean_vector(mut out: std.bytes.Bytes, v: floki_math.Vec3, w: f64) {
+    ocean_quad(mut out, v.x, v.y, v.z, w)
+}
+
+// 32 words of clock, rigid state, submersion history and drive, followed
+// by eight 12-word probes, then N^2 uncompressed row-major heights.
+// Numeric observations use the original solver precision before encoding.
+priv fn ocean_bytes(trial: OceanTrial, grid: floki_terrain.OceanGrid) -> Vec<u8> {
+    let v = trial.vessel
+    let d = ocean_drive(trial.spec, v.step_count)
+    let out = std.bytes.Bytes.with_capacity(4 * (128 + trial.spec.points))
+    ocean_quad(mut out, v.step_count.to_f64(), trial.spec.columns.to_f64(),
+        trial.spec.hz.to_f64(), trial.spec.id.number.to_f64())
+    ocean_vector(mut out, v.position, v.last_slamming_force_n)
+    let q = v.orientation
+    ocean_quad(mut out, q.x, q.y, q.z, q.w)
+    ocean_vector(mut out, v.linear_vel, v.last_submerged_volume_m3)
+    ocean_vector(mut out, v.angular_vel, v.last_buoyancy_force_n)
+    for f in v.prev_submersions { out.push_u32_le(f.to_f32().to_bits()) }
+    ocean_vector(mut out, v.last_center_of_buoyancy, grid.max_imag_residual)
+    ocean_quad(mut out, d.throttle, d.shift, d.time, grid.config.choppiness)
+    for i in 0..8 {
+        let p = trial.samples[i]
+        ocean_quad(mut out, p.height, p.displacement_xz.x, p.displacement_xz.y, p.jacobian)
+        ocean_vector(mut out, p.normal, p.foam)
+        ocean_vector(mut out, p.velocity, i.to_f64())
+    }
+    for h in grid.heights { out.push_u32_le(h.to_f32().to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Re-query the solved surface at the last verified pose and repeat just the
+// four-column integration. Do not run a second FFT or accept a rounded match
+// for CPU data, even on the last tick where no later solve observes it.
+priv fn ocean_verify_cpu(mut trial: OceanTrial, grid: floki_terrain.OceanGrid)
+    fails { floki_core.FlokiError } {
+    let count = trial.spec.points
+    if grid.config != trial.spectrum.config || grid.heights != trial.elevations ||
+        grid.max_imag_residual != trial.residual || grid.disp_x.len() != count ||
+        grid.disp_z.len() != count || grid.normals.len() != count || grid.velocities.len() != count ||
+        grid.jacobian.len() != count || grid.foam.len() != count || trial.previous != trial.trajectory {
+        fail .Invalid { field: "ocean.snapshot" }
+    }
+    let probes = ocean_queries(trial.trajectory, grid)?
+    if probes != trial.samples { fail .Invalid { field: "ocean.samples" } }
+    let drive = ocean_drive(trial.spec, trial.steps.len() + 1)
+    ocean_integrate(mut trial.trajectory, probes.view_of(), drive, trial.spec.hz)?
+    if trial.vessel != trial.trajectory { fail .Invalid { field: "ocean.cpu_response" } }
+    trial.elevations.clear()
+}
+
+priv fn ocean_record(mut trial: OceanTrial) -> Vec<u8> fails { floki_core.FlokiError } {
+    let tick = trial.vessel.step_count
+    if trial.phase != .Advanced || tick != trial.steps.len() + 1 || trial.samples.len() != 8 {
+        fail .Invalid { field: "ocean.pending" }
+    }
+    trial.phase = .Rejected
+    if trial.device { fail .Invalid { field: "ocean.backend" } }
+    ocean_check_fixture(trial)?
+    let .Some(grid) = std.mem.replace(mut trial.grid, .None) else { fail .Invalid { field: "ocean.grid" } }
+    if grid.heights.len() != trial.spec.points || grid.time_s != tick.to_f64() / trial.spec.hz.to_f64() {
+        fail .Invalid { field: "ocean.clock" }
+    }
+    ocean_verify_cpu(mut trial, grid)?
+    ocean_append(mut trial, grid, [])?
+}
+
+priv fn ocean_append(mut trial: OceanTrial, grid: floki_terrain.OceanGrid, frame: [u8])
+    -> Vec<u8> fails { floki_core.FlokiError } {
+    let tick = trial.vessel.step_count
+    // Both CPU and device records enter the same append path. Bind the
+    // witness layout here even when the caller later restores the old pin.
+    if trial.topology_sha256 != ocean_topology(trial.fixture.spec) {
+        fail .Invalid { field: "ocean.topology" }
+    }
+    let values = ocean_metrics(trial, grid)?
+    let event = ocean_event(trial)
+    let window = trial.spec.event
+    if (event && (tick < window.first_tick || tick > window.last_tick)) ||
+        (!event && trial.event_tick == 0 && tick >= window.last_tick) {
+        fail .Invalid { field: "ocean.event" }
+    }
+    let bytes = ocean_bytes(trial, grid)
+    if trial.device && bytes.view_of() != frame { fail .Invalid { field: "ocean.packing" } }
+    trial.steps.push(floki_verify.TortureIdentity {
+        tick, points: grid.heights.len(), state_bytes: bytes.len(),
+        topology_sha256: trial.topology_sha256.clone(),
+        state_sha256: .Some(floki_verify.origin_digest(bytes.view_of())),
+        event: if event { .Some(window.kind.clone()) } else { .None },
+    })
+    for i in 0..values.len() { trial.series[i].values.push(values[i]) }
+    if event { trial.event_tick = tick }
+    trial.phase = .Ready
+    bytes
+}
+
+priv fn ocean_identity(trial: OceanTrial) -> floki_verify.TortureIdentity fails { floki_core.FlokiError } {
+    if trial.phase != .Ready || trial.steps.is_empty() { fail .Invalid { field: "ocean.no_tick" } }
+    trial.steps[trial.steps.len() - 1].clone()
+}
+
+priv fn ocean_reference(trial: OceanTrial) -> floki_verify.TortureReference fails { floki_core.FlokiError } {
+    ocean_check_fixture(trial)?
+    if trial.device || trial.phase != .Ready || trial.steps.len() != trial.spec.ticks || trial.event_tick == 0 ||
+        trial.vessel != trial.trajectory || trial.vessel.step_count != trial.spec.ticks {
+        fail .Invalid { field: "ocean.reference" }
+    }
+    let origin = ocean_start(trial.spec)?
+    if trial.initial_sha256 != origin.initial_sha256 || trial.parameters_sha256 != origin.parameters_sha256 ||
+        trial.topology_sha256 != origin.topology_sha256 {
+        fail .Invalid { field: "ocean.origin" }
+    }
+    let bands = Vec.new<floki_verify.TortureBand>()
+    for i in 0..trial.steps.len() {
+        let row: view floki_verify.TortureIdentity = trial.steps[i]
+        if row.tick != i + 1 || row.points != origin.spec.points || row.topology_sha256 != origin.topology_sha256 {
+            fail .Invalid { field: "ocean.history" }
+        }
+    }
+    for column in trial.series {
+        let absolute = match column.metric {
+            .WrongRestoringSigns => 0.0,
+            .DisplacedKg => 0.2,
+            .HeaveM => 0.0005,
+            .RollRad => 0.00025,
+            _ => 0.000005,
+        }
+        bands.push(floki_verify.TortureBand { expected: column.clone(), absolute })
+    }
+    floki_verify.TortureReference {
+        id: trial.spec.id, initial_sha256: trial.initial_sha256.clone(),
+        parameters_sha256: trial.parameters_sha256.clone(),
+        steps: trial.steps.clone(), bands, kernel: .None,
+    }
+}
+
+priv fn ocean_controls(trial: OceanTrial) -> floki_verify.TortureControls fails { floki_core.FlokiError } {
+    ocean_check_fixture(trial)?
+    let control = ocean_start(trial.spec)?
+    ocean_advance(mut control)?
+    let .Some(grid) = std.mem.replace(mut control.grid, .None) else { fail .Invalid { field: "ocean.grid" } }
+    let _ = ocean_metrics(control, grid)?
+    let clear = ocean_bytes(control, grid)
+    let index = (7919 + trial.spec.seed) % trial.spec.points
+    grid.heights[index] += 0.01
+    let defect = ocean_bytes(control, grid)
+    // Both the independent Fourier witness and the full capture must fail.
+    if (try ocean_metrics(control, grid)).is_ok() { fail .Invalid { field: "ocean.dft_control" } }
+    control.grid = .Some(move grid)
+    if (try ocean_record(mut control)).is_ok() { fail .Invalid { field: "ocean.control" } }
+    floki_verify.TortureControls {
+        clear_sha256: floki_verify.origin_digest(clear.view_of()),
+        defect_sha256: floki_verify.origin_digest(defect.view_of()), no_tear_sha256: .None,
+    }
+}
