@@ -487,6 +487,10 @@ Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedu
 
 The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
 
+## Check the hull against a spectral sea
+
+The [ocean trials](torture_ocean.blood) couple a 128 m periodic FFT tile to a four-pontoon vessel at 240 Hz for five seconds. Each tick records the full elevation grid, six-axis hull state and eight samples on the displaced surface. The [checks](torture_ocean_metrics.blood) cover conjugate pairs, direct Fourier evaluation, displaced mass, heave, roll, restoring forces, continuity across the tile boundary and the time of each physical event.
+
 ## Compare adapter evidence
 
 After retiring all twelve native files (`only_blood_sources: true`), `floki parity-plan` outputs an empty source and target list bound to the tree listing digest, and `floki audit-parity` refuses vacuous comparisons on empty plans. To audit a historical pre-retirement 12-source checkout, run `parity-plan` and `audit-parity` from that pre-retirement revision with `EVIDENCE` pointing outside the repository. The commands open regular files up to 4 MiB each and never load a device.
