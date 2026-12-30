@@ -187,6 +187,15 @@ test "SimulatedNetwork stress-tests SequenceAckTracker, VoiceJitterBuffer, Predi
     }
     assert cli.reconcile_count() >= 1
     assert cli.pending_count() == 0
+    // Stop the simulation clock, then deliver the final idle corrections.
+    pnet.advance_to(1000.0)?
+    for pkt in pnet.recv_for(1) {
+        let ack = std.json.decode<AckedPlayerState>(std.text.from_utf8(pkt.payload)?) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "test.final_ack" },
+        }
+        let _ = cli.reconcile(ack, [])?
+    }
+    assert srv.player_state(1) == .Some(cli.state())
 
     // 4. End-to-end GGPO RollbackSession over SimulatedNetwork (50 ms latency + 25% reorder, 0% loss).
     let rnet = SimulatedNetwork.new(0x1122_3344u64, NetLinkProfile {
@@ -294,4 +303,274 @@ test "SimulatedNetwork is bit-exact deterministic for equal seeds and VoiceJitte
     assert jb.push(ok_f, 10.0)? == .Buffered
     assert jb.push(rogue, 30.0)? == .DroppedOverflow
     assert jb.stats().dropped_overflow == 1
+}
+
+test "Voice re-primes after a sustained latency step without replaying concealed frames" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    let frame = VoiceFrame {
+        speaker_id: 1, seq: 65_532, timestamp_48k: 0, rms_dbfs: -20.0, vad_active: true, payload_bytes: [1],
+    }
+    assert buffer.push(frame, 0.0)? == .Buffered
+    frame.seq += 1
+    frame.timestamp_48k = 960
+    assert buffer.push(frame, 20.0)? == .Buffered
+    assert buffer.pop_playout() is .Frame
+    assert buffer.pop_playout() == .Frame(frame.clone())
+    // The packet for each deadline now arrives one playout call too late.
+    for i in 2u32..14u32 {
+        frame.seq = 65_532u16.wrapping_add(i.to_u16())
+        frame.timestamp_48k = i * VOICE_SAMPLES_PER_FRAME
+        let decision = buffer.pop_playout()
+        let arrival = (i + 2).to_f64() * VOICE_FRAME_DURATION_MS.to_f64()
+        let outcome = buffer.push(frame, arrival)?
+        if i < 4 {
+            assert decision == .PacketLossConcealment {
+                expected_seq: frame.seq, expected_timestamp_48k: frame.timestamp_48k,
+            }
+            assert outcome == .DroppedLate
+        } else {
+            assert outcome == .Buffered
+            if i < 6 {
+                assert decision == .Buffering
+            } else {
+                let .Frame(played) = decision else { fail floki_core.FlokiError.OutOfRange }
+                assert played.seq == (i - 6).to_u16()
+                assert played.timestamp_48k == (i - 2) * VOICE_SAMPLES_PER_FRAME
+            }
+        }
+    }
+    let stats = buffer.stats()
+    assert stats.played == 10 && stats.plc_frames == 2 && stats.dropped_late == 2
+    assert stats.buffered == 2
+}
+
+priv fn voice_sample(index: u32) -> VoiceFrame {
+    VoiceFrame {
+        speaker_id: 1, seq: (index & 0xFFFF).to_u16(),
+        timestamp_48k: index.wrapping_mul(VOICE_SAMPLES_PER_FRAME),
+        rms_dbfs: -20.0, vad_active: true, payload_bytes: [1],
+    }
+}
+
+test "Voice recovery validates a new stream beyond the reorder window after sustained loss" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    assert buffer.push(voice_sample(0), 0.0)? == .Buffered
+    assert buffer.push(voice_sample(1), 20.0)? == .Buffered
+    assert buffer.pop_playout() == .Frame(voice_sample(0))
+    assert buffer.pop_playout() == .Frame(voice_sample(1))
+    for i in 2u32..4u32 {
+        assert buffer.pop_playout() == .PacketLossConcealment {
+            expected_seq: i.to_u16(), expected_timestamp_48k: i * VOICE_SAMPLES_PER_FRAME,
+        }
+    }
+    for _ in 4u32..261u32 { assert buffer.pop_playout() == .Buffering }
+    assert buffer.push(voice_sample(3), 5200.0)? == .DroppedLate
+    assert buffer.push(voice_sample(20_000), 5201.0)? == .DroppedOverflow
+    assert buffer.stats().buffered == 0 && buffer.pop_playout() == .Buffering
+    for i in 261u32..271u32 {
+        let _ = buffer.push(voice_sample(i), i.to_f64() * 20.0)?
+        let decision = buffer.pop_playout()
+        if i >= 263 {
+            assert decision == .Frame(voice_sample(i - 1))
+        }
+    }
+    assert buffer.stats().plc_frames == 2 && buffer.stats().played >= 10
+    assert buffer.push(voice_sample(2), 5420.0)? == .DroppedLate
+}
+
+test "Voice recovery checks speaker and clock and rejects a concealed sequence after full wrap" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    assert buffer.push(voice_sample(0), 0.0)? == .Buffered
+    assert buffer.push(voice_sample(1), 20.0)? == .Buffered
+    assert buffer.pop_playout() == .Frame(voice_sample(0))
+    assert buffer.pop_playout() == .Frame(voice_sample(1))
+    assert buffer.pop_playout() is .PacketLossConcealment
+    assert buffer.pop_playout() is .PacketLossConcealment
+    let wrong_speaker = voice_sample(262)
+    wrong_speaker.speaker_id = 2
+    let bad_time = voice_sample(262)
+    bad_time.timestamp_48k += 1
+    assert buffer.push(voice_sample(261), 5220.0)? == .DroppedOverflow
+    assert buffer.push(wrong_speaker, 5240.0)? == .DroppedOverflow
+    assert buffer.push(bad_time, 5241.0)? == .DroppedOverflow
+    assert buffer.pop_playout() == .Buffering && buffer.stats().buffered == 0
+
+    let cycle: u32 = 65_536
+    let resumed = cycle.to_f64() * 20.0
+    let _ = buffer.push(voice_sample(cycle), resumed)?
+    assert buffer.push(voice_sample(cycle + 1), resumed + 20.0)? == .Buffered
+    assert buffer.push(voice_sample(cycle + 2), resumed + 40.0)? == .Buffered
+    assert buffer.pop_playout() == .Frame(voice_sample(cycle + 1))
+    assert buffer.pop_playout() == .Frame(voice_sample(cycle + 2))
+    // Both have seq 3. Only the new packet belongs to this playout epoch.
+    assert buffer.push(voice_sample(3), resumed + 59.0)? == .DroppedLate
+    assert buffer.push(voice_sample(cycle + 3), resumed + 60.0)? == .Buffered
+    assert buffer.pop_playout() == .Frame(voice_sample(cycle + 3))
+}
+
+test "Voice can finish initial priming after losing a full reorder window" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    assert buffer.push(voice_sample(0), 0.0)? == .Buffered
+    for _ in 0u32..=256u32 { assert buffer.pop_playout() == .Buffering }
+
+    // One far packet cannot discard a valid anchor. The next one confirms
+    // the forward jump and becomes the first sample in the new queue.
+    assert buffer.push(voice_sample(257), 5140.0)? == .DroppedOverflow
+    assert buffer.stats().buffered == 1 && buffer.pop_playout() == .Buffering
+    assert buffer.push(voice_sample(258), 5160.0)? == .Buffered
+    assert buffer.stats().buffered == 1 && buffer.pop_playout() == .Buffering
+    for i in 259u32..269u32 {
+        assert buffer.push(voice_sample(i), i.to_f64() * 20.0)? == .Buffered
+        assert buffer.pop_playout() == .Frame(voice_sample(i - 1))
+    }
+    let stats = buffer.stats()
+    assert stats.played == 10 && stats.plc_frames == 0 && stats.dropped_late == 1
+    assert stats.dropped_overflow == 1 && stats.dropped_duplicate == 0
+}
+
+test "Voice confirms recovery even when playout moves the reorder window between arrivals" {
+    for start in [0u32, 65_534u32, std.u32.MAX / VOICE_SAMPLES_PER_FRAME] {
+        for misses in [0u32, 1u32, 2u32] {
+            let buffer = VoiceJitterBuffer.new(2, 8)?
+            assert buffer.push(voice_sample(start), 0.0)? == .Buffered
+            assert buffer.push(voice_sample(start + 256), 5139.0)? == .Buffered
+            assert buffer.push(voice_sample(start + 257), 5140.0)? == .DroppedOverflow
+            assert buffer.pop_playout() == .Frame(voice_sample(start))
+            for _ in 0u32..misses { assert buffer.pop_playout() is .PacketLossConcealment }
+            // The next sample is now 257, 256 or 255 slots from the cursor.
+            let now = if misses == 0 { 5164.0 } else { 5146.0 + misses.to_f64() * 20.0 }
+            assert buffer.push(voice_sample(start + 258), now)? == .Buffered
+            assert buffer.stats().buffered == 1 && buffer.pop_playout() == .Buffering
+            assert buffer.push(voice_sample(start + 256), now + 1.0)? == .DroppedLate
+            for i in 259u32..269u32 {
+                assert buffer.push(voice_sample(start + i), now + (i - 258).to_f64() * 20.0)? == .Buffered
+                assert buffer.pop_playout() == .Frame(voice_sample(start + i - 1))
+            }
+            assert buffer.stats().plc_frames == misses.to_u64()
+            assert buffer.stats().dropped_late == 2 && buffer.stats().dropped_overflow == 1
+        }
+    }
+}
+
+test "Voice refuses a confirmation after the expected sample was already concealed" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    assert buffer.push(voice_sample(0), 0.0)? == .Buffered
+    assert buffer.push(voice_sample(256), 5139.0)? == .Buffered
+    assert buffer.push(voice_sample(257), 5140.0)? == .DroppedOverflow
+    assert buffer.pop_playout() == .Frame(voice_sample(0))
+    for _ in 1u32..256u32 { assert buffer.pop_playout() is .PacketLossConcealment }
+    assert buffer.pop_playout() == .Frame(voice_sample(256))
+    assert buffer.pop_playout() is .PacketLossConcealment
+    assert buffer.pop_playout() is .PacketLossConcealment
+    assert buffer.push(voice_sample(258), 10306.0)? == .DroppedLate
+    assert buffer.stats().buffered == 0
+}
+
+test "Voice refill cannot mix a queued packet with a new sequence cycle" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    assert buffer.push(voice_sample(0), 0.0)? == .Buffered
+    assert buffer.push(voice_sample(1), 20.0)? == .Buffered
+    assert buffer.pop_playout() == .Frame(voice_sample(0))
+    assert buffer.pop_playout() == .Frame(voice_sample(1))
+    for i in 2u32..4u32 {
+        assert buffer.pop_playout() == .PacketLossConcealment {
+            expected_seq: i.to_u16(), expected_timestamp_48k: i * VOICE_SAMPLES_PER_FRAME,
+        }
+    }
+    assert buffer.push(voice_sample(5), 100.0)? == .Buffered
+    assert buffer.pop_playout() == .Buffering
+
+    // The sequence aliases the expected 4 and then the queued 5. Their
+    // sample timestamps place both arrivals a full sequence cycle later.
+    let first: u32 = 65_540
+    let now = first.to_f64() * 20.0
+    let probe = buffer.push(voice_sample(first), now)?
+    assert buffer.pop_playout() == .Buffering
+    assert probe == .DroppedOverflow && buffer.stats().buffered == 1
+    assert buffer.push(voice_sample(first + 1), now + 20.0)? == .Buffered
+    assert buffer.pop_playout() == .Buffering
+    assert buffer.push(voice_sample(5), now + 21.0)? == .DroppedLate
+    for i in 2u32..12u32 {
+        assert buffer.push(voice_sample(first + i), now + i.to_f64() * 20.0)? == .Buffered
+        assert buffer.pop_playout() == .Frame(voice_sample(first + i - 1))
+    }
+    let stats = buffer.stats()
+    assert stats.plc_frames == 2 && stats.played == 12 && stats.buffered == 1
+    assert stats.dropped_late == 2 && stats.dropped_duplicate == 0
+}
+
+test "Voice uses the same reorder boundary and complete clock for every queue phase" {
+    let buffer = VoiceJitterBuffer.new(2, 2)?
+    assert buffer.push(voice_sample(256), 0.0)? == .Buffered
+    // A genuine early arrival can extend the priming queue by the whole
+    // window. Neither a jump nor a malformed neighbour can displace it.
+    assert buffer.push(voice_sample(0), 20.0)? == .Buffered
+    assert buffer.push(voice_sample(257), 40.0)? == .DroppedOverflow
+    let bad_seq = voice_sample(1)
+    bad_seq.seq = 2
+    let bad_clock = voice_sample(1)
+    bad_clock.timestamp_48k += 1
+    let outsider = voice_sample(1)
+    outsider.speaker_id = 2
+    assert buffer.push(bad_seq, 41.0)? == .DroppedOverflow
+    assert buffer.push(bad_clock, 42.0)? == .DroppedOverflow
+    assert buffer.push(outsider, 43.0)? == .DroppedOverflow
+    assert buffer.stats().buffered == 2
+    assert buffer.pop_playout() == .Frame(voice_sample(0))
+    assert buffer.push(voice_sample(257), 44.0)? == .Buffered
+    assert buffer.push(voice_sample(257), 45.0)? == .DroppedDuplicate
+    assert buffer.push(voice_sample(0), 46.0)? == .DroppedLate
+    assert buffer.push(bad_seq, 47.0)? == .DroppedOverflow
+    assert buffer.push(bad_clock, 48.0)? == .DroppedOverflow
+    assert buffer.push(outsider, 49.0)? == .DroppedOverflow
+    for i in 1u32..256u32 {
+        assert buffer.pop_playout() == .PacketLossConcealment {
+            expected_seq: i.to_u16(), expected_timestamp_48k: i * VOICE_SAMPLES_PER_FRAME,
+        }
+    }
+    assert buffer.pop_playout() == .Frame(voice_sample(256))
+    assert buffer.pop_playout() == .Frame(voice_sample(257))
+    assert buffer.stats().plc_frames == 255 && buffer.stats().played == 3
+}
+
+test "Voice preserves out-of-order frames and isolated loss across both clock wraps" {
+    let buffer = VoiceJitterBuffer.new(2, 8)?
+    let early = voice_sample(0)
+    early.seq = 65_535
+    early.timestamp_48k = 0u32.wrapping_sub(VOICE_SAMPLES_PER_FRAME)
+    let later = voice_sample(0)
+    assert buffer.push(later, 0.0)? == .Buffered
+    assert buffer.push(early, 10.0)? == .Buffered
+    assert buffer.push(early, 15.0)? == .DroppedDuplicate
+    assert buffer.pop_playout() == .Frame(early.clone())
+    assert buffer.push(early, 20.0)? == .DroppedLate
+    assert buffer.push(voice_sample(3), 60.0)? == .Buffered
+    assert buffer.push(voice_sample(2), 61.0)? == .Buffered
+    assert buffer.pop_playout() == .Frame(later)
+    assert buffer.pop_playout() == .PacketLossConcealment { expected_seq: 1, expected_timestamp_48k: 960 }
+    assert buffer.pop_playout() == .Frame(voice_sample(2))
+    assert buffer.pop_playout() == .Frame(voice_sample(3))
+    assert buffer.stats().plc_frames == 1
+}
+
+test "Voice validates the next recovery sample against the probe at the signed clock boundary" {
+    // The first jump is forward by less than half the timestamp space.
+    // The second arrival is just one frame beyond that valid first sample.
+    let last_forward = (std.u32.MAX / 2) / VOICE_SAMPLES_PER_FRAME
+    for start in [0u32, std.u32.MAX / VOICE_SAMPLES_PER_FRAME] {
+        let buffer = VoiceJitterBuffer.new(2, 8)?
+        assert buffer.push(voice_sample(start), 0.0)? == .Buffered
+        let probe = start + last_forward
+        let now = last_forward.to_f64() * 20.0
+        assert buffer.push(voice_sample(probe), now)? == .DroppedOverflow
+        let mismatch = voice_sample(probe + 1)
+        mismatch.seq = mismatch.seq.wrapping_add(1)
+        assert buffer.push(mismatch, now + 10.0)? == .DroppedOverflow
+        assert buffer.stats().buffered == 1
+        assert buffer.push(voice_sample(probe + 1), now + 20.0)? == .Buffered
+        assert buffer.pop_playout() == .Buffering
+        assert buffer.push(voice_sample(probe + 2), now + 40.0)? == .Buffered
+        assert buffer.pop_playout() == .Frame(voice_sample(probe + 1))
+        assert buffer.pop_playout() == .Frame(voice_sample(probe + 2))
+    }
 }

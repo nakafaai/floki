@@ -249,3 +249,178 @@ test "RollbackSession rejects conflicting inputs and window overflow, and RtsWor
     assert sparse.units[0].pos_x_mm == 120
     assert sparse.units[1].pos_x_mm == 5000 && !sparse.units[1].moving
 }
+
+test "RTS commands honor shuffled interior IDs and exact half-open ranges" {
+    let units: Vec<RtsUnit> = []
+    for id in [1u32, 3u32, 2u32, 4u32] {
+        units.push(RtsUnit {
+            unit_id: id, owner_id: 0, pos_x_mm: 0, pos_z_mm: 0, target_x_mm: 0, target_z_mm: 0,
+        })
+    }
+    let world = RtsWorld { units: units.clone() }
+    let cmd = RtsCommand {
+        player_id: 0, command_seq: 1, turn: 0, unit_start_id: 3, unit_end_id: 4,
+        kind: .Move { target_x_mm: 100, target_z_mm: -20 },
+    }
+    world.apply_commands([cmd])
+    assert world.units[1].moving && world.units[1].target_x_mm == 100 && world.units[1].target_z_mm == -20
+    cmd.kind = .Attack { target_unit_id: 4 }
+    world.apply_commands([cmd])
+    assert world.units[1].attack_target_id == 4
+    cmd.kind = .Stop
+    world.apply_commands([cmd])
+    assert !world.units[1].moving && world.units[1].attack_target_id == 0
+    assert world.units[0] == units[0] && world.units[2] == units[2] && world.units[3] == units[3]
+}
+
+test "Idle RTS consensus includes speed, attack damage and range independently" {
+    let unit = RtsUnit { unit_id: 1, owner_id: 0, pos_x_mm: 0, pos_z_mm: 0, target_x_mm: 0, target_z_mm: 0 }
+    let world = RtsWorld { units: [unit] }
+    let reference = world.blake3_hex()
+    world.units[0].speed_mm_per_tick = 150
+    assert world.blake3_hex() != reference
+    world.units[0] = unit
+    world.units[0].attack_damage += 1
+    assert world.blake3_hex() != reference
+    world.units[0] = unit
+    world.units[0].attack_range_mm += 1
+    assert world.blake3_hex() != reference
+    world.units[0] = unit
+    assert world.blake3_hex() == reference
+}
+
+test "Unreplayable corrections cannot confirm a predicted branch, even on retry" {
+    let initial = encode_fighter_arena(FighterArena.initial())
+    let cfg = RollbackConfig { input_delay: 0, max_rollback_frames: 3 }
+    let late = RollbackSession.new(cfg, initial.view_of())?
+    let reference = RollbackSession.new(cfg, initial.view_of())?
+    let correction = PlayerFrameInput { player_id: 1, frame: 0, axis_x: -1 }
+    for f in 0u64..5u64 {
+        let _ = reference.submit_local_input(0, 1, 0)?
+        let _ = late.submit_local_input(0, 1, 0)?
+        let _ = late.advance_frame(step_fighter_arena_bytes)?
+        if f == 0 {
+            reference.receive_remote_input(correction)?
+        } else {
+            let neutral = PlayerFrameInput { player_id: 1, frame: f }
+            reference.receive_remote_input(neutral)?
+            late.receive_remote_input(neutral)?
+        }
+        let _ = reference.advance_frame(step_fighter_arena_bytes)?
+    }
+    assert reference.confirmed_frame() == 5 && late.confirmed_frame() == 0
+    let _ = late.submit_local_input(0, 0, 0)?
+    assert (try late.advance_frame(step_fighter_arena_bytes)).is_err()
+    assert !late.requires_resync()
+    let predicted = late.current_state_bytes().to_vec()
+    let count = late.retained_input_count()
+    for _ in 0u64..2u64 {
+        assert (try late.receive_remote_input(correction)) == .Err(.OutOfRange)
+        assert late.retained_input_count() == count && late.requires_resync()
+        let report = late.flush_rollbacks(step_fighter_arena_bytes)?
+        assert report.confirmed_frame == 0 && report.replay_frames == 0
+        assert late.confirmed_blake3_hex(5).is_none()
+        assert late.current_state_bytes().to_vec() == predicted
+        assert report.state_blake3_hex != reference.current_blake3_hex()
+    }
+    assert (try late.advance_frame(step_fighter_arena_bytes)).is_err()
+    let resumed = RollbackSession.from_checkpoint(late, 5, reference.current_state_bytes())?
+    assert !resumed.requires_resync() && resumed.confirmed_frame() == 5
+    assert resumed.confirmed_blake3_hex(5) == reference.confirmed_blake3_hex(5)
+    let next = PlayerFrameInput { player_id: 1, frame: 5, axis_x: 1 }
+    reference.receive_remote_input(next)?
+    next.generation = resumed.generation()
+    resumed.receive_remote_input(next)?
+    let _ = resumed.submit_local_input(0, 0, 0)?
+    let _ = reference.submit_local_input(0, 0, 0)?
+    assert resumed.advance_frame(step_fighter_arena_bytes)? == reference.advance_frame(step_fighter_arena_bytes)?
+}
+
+test "Long peer sessions bound input and checksum history and replay at the inclusive window edge" {
+    let cfg = RollbackConfig { input_delay: 2, max_rollback_frames: 3 }
+    let initial = encode_fighter_arena(FighterArena.initial())
+    let rb = RollbackSession.new(cfg, initial.view_of())?
+    let lock = LockstepSession.new(2, 0, 1, 0)?
+    let world = RtsWorld {}
+    let frames = CHECKSUM_HISTORY * 16
+    let retained = cfg.max_rollback_frames * 2 + cfg.input_delay + MAX_INPUT_DELAY_FRAMES
+    for f in 0u64..frames {
+        let _ = rb.submit_local_input(0, 1, 0)?
+        rb.receive_remote_input(PlayerFrameInput { player_id: 1, frame: f + cfg.input_delay, axis_x: -1 })?
+        let report = rb.advance_frame(step_fighter_arena_bytes)?
+        assert report.confirmed_frame == f + 1
+        assert rb.retained_input_count() <= (retained + cfg.input_delay) * 2
+        let _ = lock.queue_local_commands([])?
+        lock.receive_turn_batch(LockstepTurnBatch { turn: f, player_id: 1, commands: [] })?
+        assert lock.try_step_turn(mut world) is .Executed
+    }
+    let expired = frames - CHECKSUM_HISTORY
+    assert rb.confirmed_blake3_hex(expired).is_none() && rb.confirmed_blake3_hex(expired + 1).is_some()
+    assert (try rb.verify_remote_checksum(expired, "")).is_err()
+    assert lock.turn_blake3_hex(expired - 1).is_none() && lock.turn_blake3_hex(expired).is_some()
+    assert (try lock.verify_peer_turn_hash(expired - 1, "")).is_err()
+    assert (try rb.receive_remote_input(PlayerFrameInput { player_id: 1, frame: 0 })).is_err()
+    assert (try rb.receive_remote_input(PlayerFrameInput { player_id: 1, frame: std.u64.MAX })).is_err()
+    assert (try lock.receive_turn_batch(LockstepTurnBatch {
+        turn: frames + CHECKSUM_HISTORY + 1, player_id: 1, commands: [],
+    })).is_err()
+    assert !rb.requires_resync()
+    let first = frames + cfg.input_delay
+    for _ in 0u64..(cfg.input_delay + cfg.max_rollback_frames) {
+        let _ = rb.submit_local_input(0, 0, 0)?
+        let _ = rb.advance_frame(step_fighter_arena_bytes)?
+    }
+    rb.receive_remote_input(PlayerFrameInput { player_id: 1, frame: first, axis_x: 1 })?
+    let replay = rb.flush_rollbacks(step_fighter_arena_bytes)?
+    assert replay.rolled_back_from == .Some(first) && replay.replay_frames == cfg.max_rollback_frames
+    assert replay.confirmed_frame == first + 1
+}
+
+test "Restart rejects delayed previous-session samples before confirming the same frame" {
+    let state = encode_fighter_arena(FighterArena.initial())
+    let a = RollbackConfig { local_player: 0, input_delay: 0 }
+    let b = RollbackConfig { local_player: 1, input_delay: 0 }
+    let prior = RollbackSession.new(b, state.view_of())?
+    let stale = prior.submit_local_input(0, 1, 0)?
+    let original = RollbackSession.new(a, state.view_of())?
+    let left = RollbackSession.from_checkpoint(original, 0, state.view_of())?
+    let right = RollbackSession.from_checkpoint(prior, 0, state.view_of())?
+    let neutral = left.submit_local_input(0, 0, 0)?
+    let current = right.submit_local_input(0, -1, 0)?
+    let count = left.retained_input_count()
+    assert current.generation == 1 && stale.generation == 0
+    assert (try left.receive_remote_input(stale)) == .Err(.Invalid { field: "rollback.generation" })
+    let encoded = std.json.encode(current)
+    assert std.json.decode<PlayerFrameInput>(encoded)? == current
+    assert left.retained_input_count() == count && !left.requires_resync()
+    left.receive_remote_input(current)?
+    right.receive_remote_input(neutral)?
+    assert left.advance_frame(step_fighter_arena_bytes)? == right.advance_frame(step_fighter_arena_bytes)?
+    assert left.confirmed_frame() == 1 && right.confirmed_frame() == 1
+    assert decode_fighter_arena(left.current_state_bytes())?.p1.x_mm == 1915
+    assert left.confirmed_blake3_hex(1) == right.confirmed_blake3_hex(1)
+    let again = RollbackSession.from_checkpoint(left, 0, state.view_of())?
+    assert again.generation() == 2 && (try again.receive_remote_input(current)).is_err()
+    assert again.retained_input_count() == 0
+}
+
+test "Missing local submission cannot strand a rollback frame at zero or positive delay" {
+    let initial = encode_fighter_arena(FighterArena.initial())
+    for delay in [0u64, 2u64] {
+        let config = RollbackConfig { input_delay: delay, max_rollback_frames: 3 }
+        let peer = RollbackSession.new(config, initial.view_of())?
+        for frame in 0u64..8u64 {
+            peer.receive_remote_input(PlayerFrameInput { player_id: 1, frame: frame + delay })?
+            let before = peer.current_blake3_hex()
+            let count = peer.retained_input_count()
+            assert (try peer.advance_frame(step_fighter_arena_bytes)) == .Err(.Invalid { field: "rollback.missing_local_input" })
+            assert peer.current_frame() == frame && peer.confirmed_frame() == frame
+            assert peer.current_blake3_hex() == before && peer.retained_input_count() == count
+            assert !peer.requires_resync() && peer.predicted_frames() == 0
+            let sample = peer.submit_local_input(0, 1, 0)?
+            assert sample.frame == frame + delay
+            let result = peer.advance_frame(step_fighter_arena_bytes)?
+            assert result.frame == frame + 1 && result.confirmed_frame == frame + 1
+        }
+    }
+}
