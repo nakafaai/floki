@@ -16,7 +16,7 @@
 
 - **Hydraulic erosion.** `erode_hydraulic` uses deterministic droplets, a radial erosion brush and bilinear deposition. Expiry and evaporation deposit the remaining sediment at the last interior position. Reaching any edge exports the load. `HydraulicErosionReport` records summed elevation changes in metres. Within rounding error, `total_eroded = total_deposited + total_exported`. Multiply by the cell area to convert the ledger to cubic metres.
 - **Thermal erosion.** `erode_thermal` redistributes material along eight neighbour directions. Each transfer uses the smaller of the donor and receiver weights, limiting aggregate motion at either end to the relaxation fraction of its largest excess over the local talus threshold. The report measures the residual in the sum of elevations.
-- **Road & River Spline Carving (`TerrainSpline`, `SplineCarveKind`, `carve_spline`):** Evaluates `floki_math.CatmullRom3` curves to grade flat road carriageways with smoothstep embankments and carve recessed parabolic river channels with monotonic downstream bed enforcement.
+- **Road and river splines.** `sample_spline_polyline` includes both terminal controls. `carve_spline` grades road decks and shoulders or cuts parabolic channels. With `enforce_monotonic_bed`, existing depressions constrain the excavated bed downstream along the sampled polyline. The solver lowers the contributing grid edges of every crossed cell. This can deepen a channel beyond its nominal depth and affect corners outside a narrow outline. The report includes these extra cuts.
 
 ## Foliage instances and hierarchical wind
 
