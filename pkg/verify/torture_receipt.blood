@@ -101,7 +101,7 @@ priv fn SplitHistory.apply(mut history: SplitHistory, spec: TortureCase, step: T
         fail .Invalid { field: "torture.missing_split" }
     }
     for split in step.splits {
-        if split.a >= spec.points || split.b >= spec.points || split.a == split.b ||
+        if split.seam > std.u32.MAX.to_u64() || split.a >= spec.points || split.b >= spec.points || split.a == split.b ||
             (split.duplicate_a.is_none() && split.duplicate_b.is_none()) ||
             !history.seams.insert(split.seam) ||
             !history.edges.insert((std.num.min(split.a, split.b), std.num.max(split.a, split.b))) {
@@ -119,6 +119,7 @@ priv fn check_workload(plan: TorturePlan, reference: TortureReference) fails { f
     }
     let occurred = false
     let split_ticks = 0u64
+    let topologies = Set.new<str>()
     let particles = 0u64
     let impact = 0u64
     let required = torture_metrics(spec.id.family)
@@ -145,6 +146,11 @@ priv fn check_workload(plan: TorturePlan, reference: TortureReference) fails { f
             occurred = true
         }
         history.apply(spec, step)?
+        // IPC only appends vertices. A split can never restore any earlier mesh.
+        if spec.solver == .Tear && (i == 0 || !step.splits.is_empty()) &&
+            !topologies.insert(step.topology_sha256.clone()) {
+            fail .Invalid { field: "torture.restored_topology" }
+        }
         if !step.splits.is_empty() { split_ticks += 1 }
         if step.fragments_added > 0 {
             if i == 0 || !occurred || (spec.solver != .Fracture && spec.solver != .Debris) ||
@@ -165,11 +171,22 @@ priv fn check_workload(plan: TorturePlan, reference: TortureReference) fails { f
         if step.emitted > 4294967295 - particles || step.retired > particles + step.emitted {
             fail .Invalid { field: "torture.particle_count" }
         }
-        particles = particles + step.emitted - step.retired
+        let available = particles + step.emitted
+        if spec.solver == .Particles && step.event.is_some() && available == 0 {
+            fail .Invalid { field: "torture.empty_impact" }
+        }
+        particles = available - step.retired
         for column in reference.bands {
             let value = column.expected.values[i]
             if column.expected.metric == .Particles && value != particles.to_f64() {
                 fail .Invalid { field: "torture.particles" }
+            }
+            if column.expected.metric == .TimeOfImpactS {
+                if !impact_sample(step.tick, spec.hz, value) ||
+                    (spec.event.kind == "impact" && ((!occurred && value != 0.0) ||
+                        (step.event.is_some() && value == 0.0))) {
+                    fail .Invalid { field: "torture.impact_time" }
+                }
             }
             if column.expected.metric == .ImpactTick {
                 if spec.event.kind == "impact" {
@@ -342,13 +359,75 @@ priv fn check_device(reference: TortureReference, run: TortureRun) -> bool fails
     false
 }
 
+@derive(Copy)
+priv struct BatchWindow {
+    priv fence: u64
+    priv submitted_ns: u64
+    priv confirmed_ns: u64
+}
+
+// A single observation can cover several submitted fences. The first
+// counter that reaches each fence bounds its execution, even when the
+// host samples the same completed value again later.
+priv fn batch_window(ticks: [TortureTick], mut cursor: u64, index: u64, fence: u64)
+    -> BatchWindow fails { floki_core.FlokiError } {
+    while cursor <= index {
+        let .Some(sample) = ticks[cursor].dispatch else { fail .Invalid { field: "torture.dispatch" } }
+        if sample.completed >= fence {
+            let submitted_ns = ticks[index].start_ns
+            let confirmed_ns = ticks[cursor].end_ns
+            if submitted_ns >= confirmed_ns { fail .Invalid { field: "torture.future_completion" } }
+            return BatchWindow { fence, submitted_ns, confirmed_ns }
+        }
+        cursor += 1
+    }
+    fail .Invalid { field: "torture.completion" }
+}
+
+priv fn check_batch_spans(spans: [TortureSpan], batches: [BatchWindow], calibrated: bool)
+    fails { floki_core.FlokiError } {
+    let execution = 0u64
+    let pending = 0u64
+    for span in spans {
+        match span.stage {
+            .Device => {
+                if !calibrated || execution >= batches.len { fail .Invalid { field: "torture.extra_execution" } }
+                let batch = batches[execution]
+                if span.fence != .Some(batch.fence) || span.start_ns < batch.submitted_ns ||
+                    span.end_ns > batch.confirmed_ns {
+                    fail .Invalid { field: "torture.execution[$execution]" }
+                }
+                execution += 1
+            },
+            .Wait => {
+                // A timer may include command submission. It must still
+                // overlap an outstanding batch, including for grouped waits.
+                while pending < batches.len && batches[pending].confirmed_ns <= span.start_ns { pending += 1 }
+                if pending == batches.len || batches[pending].submitted_ns >= span.end_ns {
+                    fail .Invalid { field: "torture.wait" }
+                }
+            },
+            .Readback => {
+                // A later valid copy cannot excuse an earlier read.
+                if pending == batches.len || span.start_ns < batches[pending].confirmed_ns {
+                    fail .Invalid { field: "torture.early_readback" }
+                }
+            },
+            .Cold | .Warmup | .CpuSolve | .Upload | .Verify | .Render | .Encode => (),
+        }
+    }
+    if calibrated && execution != batches.len { fail .Invalid { field: "torture.missing_execution" } }
+}
+
 priv fn check_ticks(reference: TortureReference, run: TortureRun, ticks: [TortureTick],
     warm_end: u64, verify_start: u64, calibrated: bool) fails { floki_core.FlokiError } {
     let previous = warm_end
     let completed = warm_end
     let fence = 0u64
     let completed_fence = 0u64
-    let span = 0u64
+    let observation = 0u64
+    let batches = Vec.new<BatchWindow>()
+    let cpu_span = 0u64
     let changed = false
     for i in 0..ticks.len {
         let t = ticks[i]
@@ -360,7 +439,8 @@ priv fn check_ticks(reference: TortureReference, run: TortureRun, ticks: [Tortur
         if reference.kernel is .Some(kernel) {
             let .Some(d) = t.dispatch else { fail .Invalid { field: "torture.dispatch[$i]" } }
             if d.groups != kernel.groups || d.operations_sha256 != kernel.operations_sha256 ||
-                d.fence == 0 || d.fence < fence || d.completed < d.fence || d.completed < completed_fence ||
+                d.fence == 0 || d.fence < fence || d.completed == std.u64.MAX ||
+                d.completed < d.fence || d.completed < completed_fence ||
                 t.end_ns < completed || d.readback_sha256 != t.state_sha256 {
                 fail .Invalid { field: "torture.readback[$i]" }
             }
@@ -368,15 +448,8 @@ priv fn check_ticks(reference: TortureReference, run: TortureRun, ticks: [Tortur
                 if t.start_ns != previous || t.end_ns != completed || d.completed != completed_fence {
                     fail .Invalid { field: "torture.batch[$i]" }
                 }
-            } else if calibrated {
-                while span < run.spans.len() && run.spans[span].stage != .Device { span += 1 }
-                if span == run.spans.len() { fail .Invalid { field: "torture.missing_execution" } }
-                let execution = run.spans[span]
-                if execution.fence != .Some(d.fence) || execution.start_ns < t.start_ns ||
-                    execution.end_ns > t.end_ns {
-                    fail .Invalid { field: "torture.execution[$i]" }
-                }
-                span += 1
+            } else {
+                batches.push(batch_window(ticks, mut observation, i, d.fence)?)
             }
             completed_fence = d.completed
             fence = d.fence
@@ -384,20 +457,17 @@ priv fn check_ticks(reference: TortureReference, run: TortureRun, ticks: [Tortur
             // A batch can share submission and completion timestamps.
             previous = t.start_ns
         } else {
-            while span < run.spans.len() && (run.spans[span].stage != .CpuSolve ||
-                run.spans[span].end_ns <= t.start_ns) { span += 1 }
-            if t.dispatch.is_some() || span == run.spans.len() || t.start_ns < run.spans[span].start_ns ||
-                t.end_ns > run.spans[span].end_ns {
+            while cpu_span < run.spans.len() && (run.spans[cpu_span].stage != .CpuSolve ||
+                run.spans[cpu_span].end_ns <= t.start_ns) { cpu_span += 1 }
+            if t.dispatch.is_some() || cpu_span == run.spans.len() || t.start_ns < run.spans[cpu_span].start_ns ||
+                t.end_ns > run.spans[cpu_span].end_ns {
                 fail .Invalid { field: "torture.cpu_tick[$i]" }
             }
             previous = t.end_ns
         }
     }
-    if calibrated {
-        while span < run.spans.len() {
-            if run.spans[span].stage == .Device { fail .Invalid { field: "torture.extra_execution" } }
-            span += 1
-        }
+    if reference.kernel.is_some() {
+        check_batch_spans(run.spans.view_of(), batches.view_of(), calibrated)?
     }
     if !changed && (run.id.family == .Cloth || run.id.family == .Soft) {
         fail .Invalid { field: "torture.unchanged" }
@@ -424,7 +494,6 @@ priv fn stage_totals(reference: TortureReference, run: TortureRun, ticks: [Tortu
     let waited = false
     let read = false
     let verified = false
-    let timed = false
     let rendered = false
     let verify_start = run.end_ns
     let work_end = spans[1].end_ns
@@ -457,7 +526,6 @@ priv fn stage_totals(reference: TortureReference, run: TortureRun, ticks: [Tortu
             },
             .Device => {
                 read = false
-                timed = true
                 device_end = s.end_ns
                 gpu_clock && uploaded && s.start_ns >= upload_end && !verified
             },
@@ -498,7 +566,7 @@ priv fn stage_totals(reference: TortureReference, run: TortureRun, ticks: [Tortu
         totals[slot].1 += s.end_ns - s.start_ns
         ends[slot] = s.end_ns
     }
-    if !verified || (cpu && !solved) || (!cpu && !read) || timed != gpu_clock {
+    if !verified || (cpu && !solved) || (!cpu && !read) {
         fail .Invalid { field: "torture.coverage" }
     }
     if !cpu {
