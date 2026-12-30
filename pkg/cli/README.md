@@ -28,6 +28,19 @@ The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its 
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
 
+## Rigid contact fixtures
+
+The [analytical checks](rigid/experiments_tests.blood) use a 10-cube
+tower, a glancing collision, two five-piece beams and an array of 50,000
+independent pairs. The beam striker transfers 3 N s to the center.
+Each inner link carries 288 N. At 287 N both links must fail and at 289 N
+both must survive. The tower must stay within 10 mm of rest at all 240 ticks
+and be asleep for the last 60. Position and velocity checks use absolute
+tolerances of 0.00002 m and 0.00002 m/s unless stated. The load tolerance
+is 0.001 N. An off-center impact checks angular momentum about the origin.
+Rotated bars with overlapping world bounds and a 0.1 m separating gap
+supply the narrowphase control.
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.

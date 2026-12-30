@@ -359,6 +359,16 @@ A strip can cover up to 8,388,480 pixels and 67,108,864 primary paths per shutte
 
 Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine native` to verify bit-packing, 2D dispatch grids, shader math, ABI header derivation, zero-copy VRAM handoff validation, and deterministic HLSL and Metal 3 shader parity offline. On an authorized Apple silicon Mac, run `blood --frozen test pkg/gpu/apple_visbuf_device_tests.blood --engine native` to compile the generated Metal 3 library and construct all nine compute pipeline states directly on `MTLDevice`.
 
+## Rigid contact data
+
+The [scene validator](rigid/admission.blood) checks clock bounds, chain
+spans, normalized quaternions and per-color controls before dispatch.
+The [frame validator](rigid/receipt.blood) reads the 128-byte piece rows,
+16 hierarchy counters and 64-byte contact rows in order. Stale clocks,
+overlapping colors, reordered IDs, excess friction and a healed fracture
+are errors. The [negative controls](rigid/receipt_tests.blood) exercise
+these checks without a device.
+
 ## Plan and verify solver dispatches
 
 [Solver plans](solver_dispatch.blood) own the initial bytes, shader source, ordered dispatches, bindings and readback ranges for one submission. Use `solver_sentinel(target, false, budget)` with `.Dxil` or `.MetalSource` to exercise 67 nonzero integers in two groups of 64. Each lane squares one value, reads its mirror and adds a lane term. The destination starts filled with `0xa5`. The control with `altered = true` changes the multiplier on the mirrored term from 17 to 19.
