@@ -12,6 +12,19 @@ Read [`TideGame.support()`](game_support.blood) or `GameFrame.support` for the s
 
 Use `game.walls(cell)` at setup to fit rails and gate stops to a page. The returned list contains the original wall templates even when the page is absent. Check admission separately before drawing.
 
+## Build a room
+
+The [room builder](world.blood) lives in `floki_graph.world` so the same declarations work in this workspace and in a consumer that pins `pkg/graph` by Git revision. Update old `floki_world` references to `floki_graph.world`. The serialized recipe and the generated geometry are unchanged.
+
+Given a `floki_graph.SetRoom` called `room`, build the geometry once and audit the result against the recipe.
+
+~~~blood
+let geometry = floki_graph.world.build_room(room)?
+let gate = floki_graph.world.audit(room, geometry)
+~~~
+
+The [room tests](graph_tests.blood) compare repeated builds and exercise the texture and clutter requirements.
+
 ## Construct a solid
 
 Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into an indexed solid. [`box_mesh`](extrude.blood) accepts room slabs and boxes. Positions use metres. Each [mesh](mesh.blood) stores logical point and face identifiers, origin IDs, point weights, per-face styles and per-corner UVs and creases. Moving a profile knot keeps its logical identity.

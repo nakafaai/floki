@@ -1,0 +1,253 @@
+namespace floki_cli
+
+priv fn cloth_boundary(spec: floki_verify.TortureCase, i: u64) -> bool {
+    i < spec.columns || i >= spec.points - spec.columns || i % spec.columns == 0 || i % spec.columns == spec.columns - 1
+}
+
+// Alternating diagonals give reflected halves matching lumped masses.
+// Both biases resist shear. Only one diagonal per quad is a surface edge.
+priv fn cloth_mesh(spec: floki_verify.TortureCase) -> floki_cloth_xpbd.ClothMeshSpec {
+    let mesh = floki_cloth_xpbd.ClothMeshSpec {}
+    let width = spec.columns
+    for row in 0..spec.rows {
+        for col in 0..width {
+            let a = row * width + col
+            let b = a + 1
+            let c = a + width
+            let d = c + 1
+            let x = (col.to_f64() - (width - 1).to_f64() * 0.5) * spec.pitch_m
+            let z = (row.to_f64() - (spec.rows - 1).to_f64() * 0.5) * spec.pitch_m
+            mesh.rest.push(floki_cloth_xpbd.ClothVec3.new(x.to_f32(), 0.0, z.to_f32()))
+            if col + 1 < width {
+                mesh.edges.push(floki_cloth_xpbd.ClothEdge { a, b, fibre: .Warp })
+            }
+            if row + 1 < spec.rows {
+                mesh.edges.push(floki_cloth_xpbd.ClothEdge { a, b: c, fibre: .Warp })
+            }
+            if col + 2 < width {
+                mesh.edges.push(floki_cloth_xpbd.ClothEdge { a, b: a + 2, fibre: .Bend })
+            }
+            if row + 2 < spec.rows {
+                mesh.edges.push(floki_cloth_xpbd.ClothEdge { a, b: a + 2 * width, fibre: .Bend })
+            }
+            if col + 1 == width || row + 1 == spec.rows {
+                continue
+            }
+            mesh.edges.push(floki_cloth_xpbd.ClothEdge { a, b: d, fibre: .Bias })
+            mesh.edges.push(floki_cloth_xpbd.ClothEdge { a: b, b: c, fibre: .Bias })
+            if (row + col) % 2 == 0 {
+                mesh.faces.push(floki_cloth_xpbd.ClothFaceTopology { nodes: [a, c, d] })
+                mesh.faces.push(floki_cloth_xpbd.ClothFaceTopology { nodes: [a, d, b] })
+            } else {
+                mesh.faces.push(floki_cloth_xpbd.ClothFaceTopology { nodes: [a, c, b] })
+                mesh.faces.push(floki_cloth_xpbd.ClothFaceTopology { nodes: [b, c, d] })
+            }
+        }
+    }
+    mesh
+}
+
+@derive(Copy)
+priv struct ClothSphere {
+    priv center: floki_cloth_xpbd.ClothVec3
+    priv radius: f32
+    priv delta: floki_cloth_xpbd.ClothVec3
+    priv enabled: bool
+}
+
+// At 50 mm pitch a 1 m tool has a nominal diagonal sagitta of 0.625 mm.
+// The crown stops half a pitch above rest, clear of the clamped perimeter.
+priv fn cloth_sphere(spec: floki_verify.TortureCase, tick: u64) -> ClothSphere {
+    let speed = spec.speed_mps
+    let rise = speed * std.num.min(tick, spec.hz).to_f64() / spec.hz.to_f64()
+    let dy = if tick > 0 && tick <= spec.hz {
+        speed / spec.hz.to_f64() / floki_cloth_xpbd.CLOTH_SUBSTEPS.to_f64()
+    } else {
+        0.0
+    }
+    let y = -1.975 + rise
+    ClothSphere {
+        center: floki_cloth_xpbd.ClothVec3.new(0.0, y.to_f32(), 0.0), radius: 1.0,
+        delta: floki_cloth_xpbd.ClothVec3.new(0.0, dy.to_f32(), 0.0), enabled: tick < spec.event.release_tick,
+    }
+}
+
+// Frictionless unilateral projection after the four internal substeps.
+// Preserve tangential motion. Discard only closing relative normal speed.
+// Previous is the Verlet history sample one substep behind.
+priv fn cloth_contact(sphere: ClothSphere,
+    mut p: floki_cloth_xpbd.ClothVec3, mut previous: floki_cloth_xpbd.ClothVec3) -> u32 fails { floki_core.FlokiError } {
+    if !sphere.enabled {
+        return 0
+    }
+    let q = p.sub(sphere.center)
+    let length = q.length()
+    if length >= sphere.radius {
+        return 0
+    }
+    if !(length > 0.0) {
+        fail .Invalid { field: "cloth.normal" }
+    }
+    let n = q.scale(1.0 / length)
+    let v = p.sub(previous)
+    let closing = std.num.min(0.0f32, v.sub(sphere.delta).dot(n))
+    let corrected = v.sub(n.scale(closing))
+    p = sphere.center.add(n.scale(sphere.radius))
+    previous = p.sub(corrected)
+    1
+}
+
+@derive(Copy, Eq)
+priv enum ClothSource { Fresh, Cpu, Readback }
+
+priv struct ClothTrial {
+    priv spec: floki_verify.TortureCase
+    priv plan: floki_cloth_xpbd.ClothPlan
+    priv forcing: floki_cloth_xpbd.ClothForcing
+    priv state: floki_cloth_xpbd.ClothState
+    priv scratch: floki_cloth_xpbd.ClothScratch
+    priv contacts: Vec<u32>
+    priv edges: Vec<[u64; 2]>
+    priv motion: Vec<floki_verify.TortureMotion>
+    priv topology: [u8; 32] = [0; 32]
+    priv initial_sha256: str = ""
+    priv parameters_sha256: str = ""
+    priv active: u64
+    priv steps: Vec<floki_verify.TortureIdentity> = []
+    priv series: Vec<floki_verify.TortureSeries> = []
+    priv first_contact: u64 = 0
+    priv settled_ticks: u64 = 0
+    priv source: ClothSource = .Fresh
+    priv failed: bool = false
+}
+
+priv fn cloth_start(spec: floki_verify.TortureCase) -> ClothTrial fails { floki_core.FlokiError } {
+    if spec != floki_verify.torture_case("C01")? {
+        fail .Invalid { field: "cloth.recipe" }
+    }
+    let mesh = cloth_mesh(spec)
+    let forcing = floki_cloth_xpbd.ClothForcing {}
+    for i in 0..spec.points {
+        if cloth_boundary(spec, i) {
+            forcing.pins.push(floki_cloth_xpbd.ClothPinTarget { node: i, at: mesh.rest[i] })
+        }
+    }
+    let material = floki_cloth_xpbd.ClothMaterial {
+        mass_kg: 0.2, shear_m_per_n: 0.004, drag_per_s: 15.0,
+        tick_hz: spec.hz.to_u32(), iterations: 16, tolerance_m: 0.0005,
+    }
+    let plan = try {
+        floki_cloth_xpbd.compile_cloth_plan(move mesh, material)?
+    } catch {
+        _ => fail .Invalid { field: "cloth.compile" }
+    }
+    let zero = floki_cloth_xpbd.CLOTH_VEC3_ZERO
+    let state = try {
+        plan.start(0, zero, zero, zero)?
+    } catch {
+        _ => fail .Invalid { field: "cloth.initial" }
+    }
+    let scratch = plan.scratch()
+    let edges = cloth_edges(plan.mesh)
+    let active = 0u64
+    for edge in plan.mesh.edges {
+        if !cloth_boundary(spec, edge.a) || !cloth_boundary(spec, edge.b) { active += 1 }
+    }
+    let trial = ClothTrial {
+        spec: spec.clone(), plan, forcing, state, scratch, contacts: Vec.filled<u32>(spec.points, 0),
+        edges, active, motion: [],
+    }
+    trial.motion = cloth_control_motion(trial, false)
+    for metric in floki_verify.torture_metrics(.Cloth) {
+        trial.series.push(floki_verify.TortureSeries { metric, values: Vec.with_capacity<f64>(spec.ticks) })
+    }
+    let batch = cloth_batch(trial)?
+    trial.topology = floki_verify.proof_slice(cloth_topology(batch).view_of())
+    let initial = cloth_initial(trial)?
+    let parameters = cloth_parameters(trial)?
+    trial.initial_sha256 = floki_verify.origin_digest(initial.view_of())
+    trial.parameters_sha256 = floki_verify.origin_digest(parameters.view_of())
+    trial
+}
+
+priv fn cloth_batch(trial: ClothTrial) -> floki_cloth_xpbd.ClothXpbdBatch fails { floki_core.FlokiError } {
+    if trial.failed || trial.state.tick >= trial.spec.ticks {
+        fail .Invalid { field: "cloth.complete" }
+    }
+    let batch = floki_cloth_xpbd.ClothXpbdBatch {}
+    let run = floki_cloth_xpbd.ClothRunInput { repeat_count: 1, pins: trial.forcing.pins.clone() }
+    let _ = try {
+        batch.push_plan_job(trial.plan, trial.state, [move run], 0, 1, true)?
+    } catch {
+        _ => fail .Invalid { field: "cloth.batch" }
+    }
+    batch
+}
+
+priv fn cloth_advance(mut trial: ClothTrial) fails { floki_core.FlokiError } {
+    cloth_begin(mut trial, .Cpu)?
+    trial.plan.step_cpu(mut trial.state, trial.forcing, mut trial.scratch) catch {
+        error => fail .Invalid { field: "cloth.step.$error" },
+    }
+    let sphere = cloth_sphere(trial.spec, trial.state.tick)
+    for i in 0..trial.spec.points {
+        if cloth_boundary(trial.spec, i) {
+            continue
+        }
+        trial.contacts[i] = cloth_contact(sphere, mut trial.state.points[i], mut trial.state.previous[i])?
+    }
+}
+
+priv fn cloth_begin(mut trial: ClothTrial, source: ClothSource) fails { floki_core.FlokiError } {
+    if trial.failed || trial.state.tick >= trial.spec.ticks ||
+        (trial.source != .Fresh && trial.source != source) {
+        fail .Invalid { field: "cloth.sequence" }
+    }
+    trial.failed = true
+    trial.source = source
+}
+
+priv fn cloth_record(mut trial: ClothTrial) -> Vec<u8> fails { floki_core.FlokiError } {
+    cloth_observe(mut trial)?
+    let bytes = cloth_bytes(trial)?
+    let tick = trial.state.tick
+    trial.steps.push(floki_verify.TortureIdentity {
+        tick, points: trial.spec.points, state_bytes: bytes.len(),
+        topology_sha256: std.enc.hex_32(trial.topology),
+        state_sha256: .Some(floki_verify.origin_digest(bytes.view_of())),
+        event: if tick == trial.first_contact { .Some(trial.spec.event.kind.clone()) } else { .None },
+    })
+    trial.failed = false
+    bytes
+}
+
+priv fn cloth_step(mut trial: ClothTrial) -> Vec<u8> fails { floki_core.FlokiError } {
+    cloth_advance(mut trial)?
+    cloth_record(mut trial)?
+}
+
+// Consume post-contact feedback only. Never fill missing readback from a
+// CPU solve. The caller must compare the exact state pins with the approved
+// CPU reference and verify dispatches, fence completion and sentinel data.
+priv fn cloth_readback(mut trial: ClothTrial, verts: [floki_cloth_xpbd.ClothXpbdVert],
+    meta: floki_cloth_xpbd.ClothXpbdMeta, contacts: [u32]) -> Vec<u8> fails { floki_core.FlokiError } {
+    cloth_begin(mut trial, .Readback)?
+    if meta.fault_code != 0 || meta.fault_tick != 0 || meta.torn != 0 || meta.floor_contacts != 0 ||
+        meta.tick.to_u64() != trial.state.tick + 1 || verts.len != trial.spec.points || contacts.len != verts.len {
+        fail .Invalid { field: "cloth.readback" }
+    }
+    for i in 0..verts.len {
+        let v = verts[i]
+        if v.inv_kg != trial.plan.inverse_kg[i] || std.f32.to_bits(v.pad0) != 0 {
+            fail .Invalid { field: "cloth.feedback" }
+        }
+        trial.state.points[i] = floki_cloth_xpbd.ClothVec3.new(v.px, v.py, v.pz)
+        trial.state.previous[i] = floki_cloth_xpbd.ClothVec3.new(v.ox, v.oy, v.oz)
+        trial.contacts[i] = contacts[i]
+    }
+    trial.state.tick = meta.tick.to_u64()
+    trial.state.extension_m = meta.extension_m
+    trial.state.residual_m = meta.residual_m
+    trial.state.active_constraints = meta.active_constraints.to_u64()
+    cloth_record(mut trial)?
+}
