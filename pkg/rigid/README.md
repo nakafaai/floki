@@ -48,6 +48,25 @@ bits from low to high denote floor, first and second supports, intact and
 broken links, sleeping, plate and end stop. Tick zero is the initial
 configuration. Tick `t` ends at `t / 240` seconds.
 
+### Resident pile dispatch
+
+`pile_source(false)` emits HLSL for `cs_6_0`. `pile_source(true)` emits Metal.
+Both use entry `floki_pile_step`. Call `scene.validate_batch(batch)` against
+the original scene before upload. Bind the input as a read-only array of
+32-bit words at `t0` or Metal buffer 3, and the state as a writable array
+at `u0` or Metal buffer 6. Dispatch `batch.groups` groups of 64 threads
+along x once per tick. Each lane owns its entire contact graph. Order
+writes before the snapshot copy and the next dispatch. Keep the state
+resident between steps. A missing lane leaves a stale clock.
+
+The CPU and both generated kernels integrate the drives, resolve face
+contacts, transmit the reactions, test shear and propagate wake along
+the contacted chain. They take no host-solved tick data. Check each
+snapshot with `scene.unpack` and compare against the approved CPU state
+and geometry checks. The largest snapshot occupies 131,072 bytes. Stream
+snapshots in tick order to bound host memory. Shader generation and
+offline compilation do not establish device parity.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
