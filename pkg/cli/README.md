@@ -45,7 +45,7 @@ Select one backend and one adapter for each [run](torture_run.blood). On Windows
 | V01 through V08 | Tire traction and suspension response |
 | E01 and E02 | Dam front arrival and plume rise from all 1,200 observations |
 
-Tetrahedral cases reserve 32 bytes per node per tick for the returned history in addition to the 512 MiB solver allowance. S59 alone returns 1,574,400,000 bytes for 41,000 nodes. Leave room on the host for the returned copy while the staging buffer is live.
+The [memory budget](torture_run.blood) allows 512 MiB for solver work and accounts for large histories separately. Tetrahedral cases retain 32 bytes per node per tick. S59 alone returns 1,574,400,000 bytes for 41,000 nodes. O06 retains 1,200 rows with a 256 by 256 surface and 128 vessel words per row. Each copy takes 315,187,200 bytes. The ocean budget covers the initial upload, device storage and readback. Leave room on the host for the returned copy while the staging buffer is live.
 
 The [benchmark table](../../docs/benchmarks.md#reproduce-the-physics-checks) lists the cases measured on each device.
 
