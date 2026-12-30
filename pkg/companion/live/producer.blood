@@ -1,0 +1,252 @@
+namespace floki_companion
+
+/// Only the trusted CLI can supply device observations. No RPC accepts a
+/// byte buffer, an executable path or an externally constructed proof.
+pub shareable service PictureSource default PictureSource.Disabled {
+    fn run(shared: std.sync.Shared<std.sync.Mutex<Hub>>)
+}
+
+pub layer PictureSource.Disabled: PictureSource {
+    fn run(_shared: std.sync.Shared<std.sync.Mutex<Hub>>) {}
+}
+
+pub struct DrawRequest {
+    pub scope: CompanionScope
+    pub epoch: u64
+    pub frame: u64
+    pub index_path: str
+    pub read_only: bool
+}
+
+pub struct ProductionSample {
+    pub build: str
+    pub lock_digest: str
+    pub adapter: str
+    pub backend: str
+    pub revision: u64
+    pub applied_digest: str
+    pub end_input: u64
+    pub op_id: str
+    pub elapsed: u64
+    pub identity: floki_verify.FrameIdentity
+}
+
+pub struct StagedPicture {
+    priv record: RetainedPicture
+    priv state: CompanionState
+    priv image: MediaFrame
+}
+
+priv struct PaintedView {
+    priv grant: str
+    priv view_id: str
+    priv receipts: Vec<str> = []
+    priv ordinal: u64
+}
+
+priv struct ReviewState {
+    priv active: bool = false
+    priv stopping: bool = false
+    priv epoch: u64 = 1
+    priv attempted: u64 = 0
+    priv wanted: u64 = 0
+    priv accepted: u64 = 0
+    priv phase: str = "starting"
+    priv views: Vec<PaintedView> = []
+}
+
+// One absolute 60 fps clock for sampling, HUD stepping and camera cuts.
+// The final shot's end is exclusive. Never clamp an out-of-range request.
+pub fn review_length(world: floki_graph.WorldManifest) -> u64 fails { floki_core.FlokiError } {
+    let .Some(part) = world.parts.get_view(0) else { fail .Invalid { field: "review.part" } }
+    if part.shots.is_empty() { fail .Invalid { field: "review.shots" } }
+    let end = part.shots[part.shots.len() - 1].end_ns
+    if end <= 0 { fail .Invalid { field: "review.duration" } }
+    let last = floki_core.frame_at(floki_core.TimeNs { value: end - 1 }, .Fps60)?
+    if last.value >= 4_294_967_295 { fail .OutOfRange }
+    last.value + 1
+}
+
+pub fn stage_picture(demand: DrawRequest, world: floki_graph.WorldManifest, req: floki_render.RenderRequest,
+    renderer: floki_render.NprRenderer, sample: ProductionSample, rgba: [u8]) -> StagedPicture
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if demand.epoch == 0 || demand.frame >= review_length(world)? ||
+        !photo_digest(sample.build) || !photo_digest(sample.lock_digest) || !photo_digest(sample.applied_digest) ||
+        sample.identity.rgba_sha256 != floki_verify.origin_digest(rgba) || sample.identity.extent != req.output ||
+        sample.identity.part_index != 0 || sample.identity.t_ns != req.exposure.state.t_ns ||
+        sample.identity.part_id != world.parts[0].id || renderer.device != req.device {
+        fail .Invalid { field: "review.input" }
+    }
+    let next = CompanionState.new(demand.scope.session, world, false, sample.revision, sample.backend)?
+    let at = next.seek_frame(demand.frame)?
+    next.read_only = demand.read_only
+    next.pin_project = demand.scope.project.clone()
+    if sample.identity.shot_id != next.active_shot || sample.identity.t_ns != at.time_ns ||
+        sample.identity.manifest_sha256 != next.world_digest || req.exposure.state.tick != at.tick {
+        fail .Invalid { field: "review.time" }
+    }
+    let rate = floki_core.RationalRate.new(60, 1)?
+    let span = rate.frame(floki_core.FrameIndex { value: demand.frame })?
+    let key = floki_interop.FrameKey {
+        project: demand.scope.project.clone(), session: demand.scope.session.clone(),
+        incarnation: demand.scope.incarnation.clone(), build: sample.build.clone(),
+        applied_rev: .{ value: sample.revision }, epoch: .{ value: demand.epoch },
+        view_id: "imax", request: .{ value: demand.epoch }, sequence: .{ value: demand.epoch },
+    }
+    let record = ExposureProof {
+        key: move key, frame: .{ value: demand.frame }, identity: sample.identity.clone(),
+        lock_digest: sample.lock_digest.clone(), applied_digest: sample.applied_digest.clone(),
+        seed: .{ value: world.seed }, end_input: .{ value: sample.end_input }, op_id: sample.op_id.clone(),
+        adapter: sample.adapter.clone(), backend: sample.backend.clone(), submit_readback_ns: .{ value: sample.elapsed },
+        camera: next.camera_pose, projection: req.exposure.cameras.imax.clone(),
+        tick_start: .{ value: span.ticks.start }, tick_end: .{ value: span.ticks.end },
+        sample_start: .{ value: span.samples.start }, sample_end: .{ value: span.samples.end },
+        slots: exposure_slots(demand.scope.session, req, renderer)?,
+    }
+    let raw = std.json.encode(record)
+    let receipt = exposure_reference(record, companion_digest(raw))
+    let image = MediaFrame.from_rgba(receipt, rgba)?
+    let retained = retained_picture(record, image)
+    check_picture(retained, demand.scope.project, demand.scope.session)?
+    if !demand.read_only { save_exposure(demand.index_path, raw, image, rgba)? }
+    StagedPicture { record: move retained, state: move next, image: move image }
+}
+
+// The writer persists an index for each verified exposure. At boot we
+// retain the previous scopes without claiming their pixels were just shown.
+priv fn start_review(mut hub: Hub) needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if hub.config.viewport_path.is_empty() || hub.config.project.is_empty() || hub.state.pin_project != hub.scope.project {
+        fail .Invalid { field: "review.persistence" }
+    }
+    hub.review.active = true
+    hub.review.accepted = hub.state.revision
+    hub.require_grant = true
+    let .Some(previous) = load_viewport_index(hub.config.viewport_path)? else { return }
+    if previous.scope.project != hub.scope.project || previous.scope.session != hub.scope.session ||
+        previous.applied_rev.value > hub.state.revision { fail .Invalid { field: "review.project" } }
+    let .Some(book) = previous.review else { return }
+    let item = book.pictures[book.pictures.len() - 1]
+    let path = hub.config.viewport_path
+    let _ = load_exposure(path, item) catch { _ => fail .Invalid { field: "review.provenance" } }
+    let raw = retained_rgba(path, item) catch { _ => fail .Invalid { field: "review.pixels" } }
+    let png = retained_png(path, item) catch { _ => fail .Invalid { field: "review.png" } }
+    let image = MediaFrame.from_rgba(item.evidence.receipt, raw.view_of())?
+    if !std.bytes.eq(png.view_of(), image.png_bytes()) { fail .Invalid { field: "review.png" } }
+    hub.review.wanted = image.receipt.absolute_frame.value
+    hub.review.phase = "recovering"
+    hub.frames.push(move image)
+    hub.index.review = .Some(book.clone())
+    hub.state.emit_event("recovery", "{\"previous\":${std.json.encode(item.evidence.id)},\"gap\":true}")
+}
+
+pub fn Hub.review_stopped(hub: Hub) -> bool {
+    !hub.review.active || hub.review.stopping || hub.invalidated
+}
+
+priv fn request_frame(mut hub: Hub, absolute: u64) -> u64 fails { AccessError } {
+    if hub.review_stopped() || hub.review.epoch == std.u64.MAX { fail .Scope }
+    let length = review_length(hub.state.world) catch { _ => fail .Scope }
+    if absolute >= length { fail .Scope }
+    hub.review.epoch += 1
+    hub.review.wanted = absolute
+    hub.review.phase = "pending"
+    hub.lease.stop(.Reload)
+    hub.actions.clear()
+    hub.review.epoch
+}
+
+pub fn Hub.next_picture(mut hub: Hub, changed: bool) -> Option<DrawRequest> {
+    if hub.review_stopped() { return .None }
+    if changed && (try request_frame(mut hub, hub.review.wanted)).is_err() {
+        hub.review.phase = "exhausted"
+        hub.review.stopping = true
+        return .None
+    }
+    if hub.review.attempted == hub.review.epoch { return .None }
+    hub.review.attempted = hub.review.epoch
+    hub.review.phase = "drawing"
+    .Some(DrawRequest {
+        scope: hub.scope.clone(), epoch: hub.review.epoch, frame: hub.review.wanted,
+        index_path: hub.config.viewport_path.clone(), read_only: hub.state.read_only,
+    })
+}
+
+pub fn Hub.accept_revision(mut hub: Hub, demand: DrawRequest, revision: u64) -> bool {
+    if hub.review_stopped() || demand.epoch != hub.review.epoch || revision < hub.review.accepted ||
+        demand.scope != hub.scope { return false }
+    hub.review.accepted = revision
+    true
+}
+
+pub fn Hub.hold_picture(mut hub: Hub, epoch: u64, reason: str) {
+    if hub.review_stopped() || hub.review.epoch != epoch || hub.review.phase == "held" { return }
+    hub.review.phase = "held"
+    hub.state.emit_event("held", "{\"epoch\":\"$epoch\",\"reason\":${std.json.encode(reason)}}")
+}
+
+// Keep immutable receipts from older incarnations and never silently evict
+// a pinned source. A bounded history is independent of the SSE cursor.
+priv fn retained_by_pin(state: CompanionState, id: str) -> bool {
+    for pin in state.pins {
+        if pin.exposure is .Some(p) && p.provenance_id == id { return true }
+    }
+    false
+}
+
+priv fn append_picture(mut index: ViewportIndex, state: CompanionState, picture: RetainedPicture)
+    -> Option<RetainedPicture> fails { AccessError } {
+    let book = index.review.take() ?? ReviewArchive { pictures: [] }
+    let removed: Option<RetainedPicture> = .None
+    if book.pictures.len() >= 16 {
+        for i in 0..book.pictures.len() - 1 {
+            let item = book.pictures[i]
+            if retained_by_pin(state, item.evidence.id) || index.displayed == .Some(item.evidence.receipt.key.clone()) { continue }
+            let old = book.pictures.remove(i) catch { _ => fail .Scope }
+            index.evidence.retain { e => e.id != old.evidence.id }
+            index.replays.retain { r => r.evidence_id != old.evidence.id }
+            removed = .Some(move old)
+            break
+        }
+    }
+    if book.pictures.len() >= MAX_RETAINED_PICTURES { fail .Limit }
+    book.pictures.push(picture.clone())
+    index.review = .Some(move book)
+    index.evidence.push(picture.evidence.clone())
+    index.replays.push(picture.replay.clone())
+    removed
+}
+
+pub fn Hub.apply_picture(mut hub: Hub, move prepared: StagedPicture) -> Option<RetainedPicture>
+    needs { std.sys.Fs } fails { AccessError } {
+    let key = prepared.image.receipt.key
+    if hub.review_stopped() || hub.review.phase != "drawing" || key.epoch.value != hub.review.epoch ||
+        key.applied_rev.value != hub.review.accepted || key.incarnation != hub.scope.incarnation ||
+        key.project != hub.scope.project || key.session != hub.scope.session ||
+        prepared.state.read_only != hub.state.read_only || prepared.state.stepping.frame != hub.review.wanted {
+        fail .Scope
+    }
+    let next = hub.index.clone()
+    next.applied_rev = key.applied_rev
+    next.world_digest = prepared.state.world_digest.clone()
+    next.applied_digest = prepared.record.replay.state_digest.clone()
+    let retired = append_picture(mut next, hub.state, prepared.record)?
+    checkpoint_index(hub, next)?
+    // No fallible work remains after the durable readback. Preserve peers,
+    // monotone event IDs, and feedback committed during the render.
+    let revision_changed = hub.state.revision != prepared.state.revision
+    let StagedPicture { record, state, image } = move prepared
+    state.pins = std.mem.replace(mut hub.state.pins, [])
+    state.events = std.mem.replace(mut hub.state.events, [])
+    state.next_event_id = hub.state.next_event_id
+    if revision_changed {
+        state.emit_event("revision", "{\"revision\":${state.revision},\"digest\":${std.json.encode(state.world_digest)}}")
+    }
+    state.emit_event("frame", "{\"receipt\":${std.json.encode(record.evidence.receipt)},\"sha256\":${std.json.encode(record.evidence.digest)}}")
+    hub.state = move state
+    hub.index = move next
+    hub.last_key = .Some(image.receipt.key.clone())
+    hub.frames.clear()
+    hub.frames.push(move image)
+    hub.review.phase = "ready"
+    retired
+}
