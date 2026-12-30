@@ -6,25 +6,47 @@
   </picture>
 </h1>
 
+<p align="center">
+  <a href="https://github.com/nakafaai/floki/releases/tag/v0.2.0"><img alt="Floki v0.2.0" src="https://img.shields.io/badge/Floki-v0.2.0-black"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-black"></a>
+  <a href="docs/source-boundary.md"><img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25_Pure_Blood-black"></a>
+  <a href="#platforms"><img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-black"></a>
+  <a href="#license"><img alt="MIT or Apache-2.0" src="https://img.shields.io/badge/MIT_%2F_Apache--2.0-black"></a>
+</p>
+
 <p align="center"><strong>Agent-native procedural 3D, simulation, GPU rendering, and recorded sound in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
-
-![A searchlight sweeps between two rescue boats below a lighthouse at sunset.](docs/assets/floki-signal.webp)
-
-**Emulsion Rescue** · A taut towline links two boats riding different waves.<br>
-2.67 s loop · [Download 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4) · [Picture and sound transcript](docs/showcase.md#emulsion-rescue)
 
 <p align="center">
   <a href="https://studio.nakafa.com">Website</a>&nbsp;·&nbsp;<a href="#get-started">Get&nbsp;started</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>&nbsp;·&nbsp;<a href="#agent-workflow">Agent&nbsp;workflow</a>&nbsp;·&nbsp;<a href="#gpu-backends">GPU&nbsp;backends</a>&nbsp;·&nbsp;<a href="#architecture">Architecture</a>&nbsp;·&nbsp;<a href="#platforms">Platforms</a>
 </p>
 
 <p align="center">
-  <a href="docs/spindrift.md"><img src="docs/assets/spindrift.png" alt="Spindrift: shallow-water wave crest, ballistic spray, and refracted sunlight caustics rendered with Floki DXR" width="100%"></a><br>
-  <sub><strong><a href="docs/spindrift.md">Spindrift</a></strong> · Shallow-water wave crossing a rock sill, ballistic spray, foam transport, and refracted caustics (frame 60, Windows DXR)</sub>
+  <a href="docs/showcase.md#emulsion-rescue"><img src="docs/assets/floki-signal.webp" width="800" alt="A lighthouse beam sweeps over the towline between two boats in heavy swells."></a><br>
+  <strong>Emulsion Rescue</strong> · Follow the searchlight across the swell. · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K + sound</a>
 </p>
 
-| <a href="docs/cinder.md"><img src="docs/assets/cinder.png" alt="Cinder: pressurized wood split, buoyant flame plume, smoke, and sparks rendered with Floki DXR" width="100%"></a> | <a href="docs/patina.md"><img src="docs/assets/patina.png" alt="Patina: macro water drop and micro-beads on a brass ship's compass rendered with Floki DXR" width="100%"></a> |
-| :---: | :---: |
-| <sub>**[Cinder](docs/cinder.md)** · Wood split, reactive flame plume, smoke, and cooling sparks (frame 68, Windows DXR)</sub> | <sub>**[Patina](docs/patina.md)** · Macro water drop and ejected beads on a brass ship's compass (frame 80, Windows DXR)</sub> |
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <img src="docs/assets/floki-signal.webp" width="260" alt="A searchlight sweeps between two rescue boats below a lighthouse at sunset."><br>
+      <strong>Emulsion Rescue</strong><br>
+      <sub>Two boats share a towline.</sub><br>
+      <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K + sound</a> · <a href="docs/showcase.md#emulsion-rescue">Transcript</a>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="docs/assets/floki-press.webp" width="260" alt="A steel press squeezes a translucent amber block between polished plates."><br>
+      <strong>Studio Press</strong><br>
+      <sub>Rubber flexes and rebounds.</sub><br>
+      <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4">4K + sound</a> · <a href="docs/showcase.md#studio-press">Transcript</a>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="docs/assets/floki-warden.webp" width="260" alt="A masked courier in a red scarf ducks beneath a swinging block beside a painted winch."><br>
+      <strong>Ink Harbor</strong><br>
+      <sub>A courier ducks a swinging block.</sub><br>
+      <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4">4K + sound</a> · <a href="docs/showcase.md#ink-harbor">Transcript</a>
+    </td>
+  </tr>
+</table>
 
 Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). One deterministic timeline pairs a 240 Hz simulation clock with exact rational frame rates and 48 kHz stereo audio so cameras, CPU audits, GPU renderers, and mixes agree on every cut and contact.
 
@@ -151,11 +173,6 @@ Shader generation, reflection auditing, scene packing, and CPU tests run offline
 | Apple Metal 3 and VideoToolbox | macOS on Apple silicon | [Metal and VideoToolbox probe](docs/apple-probe.md), [Metal ray queries](docs/metal-query.md), [paired VideoToolbox encoding](docs/videotoolbox.md), [Pure Blood Metal v1 renderer](pkg/gpu/README.md#render-a-v1-scene-on-apple-silicon). |
 
 See the [device guide](pkg/cli/README.md#render-on-a-supported-device) for single-frame renders, storyboards, and benchmarks, plus [MOV muxing](docs/mux.md), [two-camera sharding](docs/shards.md), [ABBA review](docs/benchmark.md), and the offline [Roblox Studio bridge](docs/roblox-bridge.md).
-
-![A steel press squeezes a translucent amber block between polished plates.](docs/assets/floki-press.webp)
-
-**Studio Press** · Watch the sides of the rubber fender bow under load and spring back as the press lifts.<br>
-2.67 s loop · [Download 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4) · [Picture and sound transcript](docs/showcase.md#studio-press)
 
 ## Architecture
 
@@ -334,11 +351,6 @@ Set `BLOOD_NO_VERDICT_CACHE=1` for fresh verdicts. Full `blood --frozen --read-o
 [Linux CI](.github/workflows/ci.yml) verifies the Blood archive checksum, store vintage, source conventions (`drop-batches`, `attribute-syntax`, `leading-dot`, `bare-match-variant`, `namespace-semicolon`, `explicit-visibility`, `callable-type`), standalone shader builder, [DAG](pkg/cli/dag.blood), [source audit](pkg/cli/source_audit.blood), [guide coverage](pkg/cli/README.md#keep-guides-aligned-with-code), lint (`schema_version` 1), and the full CPU suite with `blood --frozen --read-only-store test --release --engine native --slowest 12`. The optimized runner executes the complete 1,200-tick recovery tests, including the 41,000-node mesh. Keep matching guides updated in the same pull request, and keep generated reports outside Git.
 
 See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
-
-![A masked courier in a red scarf ducks beneath a swinging block beside a painted winch.](docs/assets/floki-warden.webp)
-
-**Ink Harbor** · The courier slips under the block twice for every turn of the winch.<br>
-2.67 s loop · [Download 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4) · [Picture and sound transcript](docs/showcase.md#ink-harbor)
 
 ## License
 
