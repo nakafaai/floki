@@ -1,0 +1,1599 @@
+/// 100% Pure Blood GPU-resident broadphase for `floki_rigid` (ADR 0004 P-GPU-4):
+/// - Structure-of-Arrays rigid body state with `float4` aligned positions,
+///   quaternions, linear/angular velocities, inverse mass/inertia tensors, and
+///   sleep flags (131,072 body capacity, 100,000+ active bodies)
+/// - 30-bit Morton-3D quantization (10 bits per axis) and deterministic LBVH
+///   construction over sorted `(morton, body)` keys with stackless parent-link
+///   traversal (zero recursion, zero dynamic stack in GPU kernels)
+/// - Swept AABB computation, scene-bounds reduction, and canonical overlap pair
+///   emission matching the authored HLSL SM 6.6 and Metal 3 MSL compute sources
+namespace floki_rigid
+
+/// Compute threadgroup width shared by the broadphase kernels.
+pub const GPU_BROADPHASE_THREADGROUP_SIZE: u32 = 64
+
+/// Authored HLSL target profile for the GPU broadphase kernels.
+pub const GPU_BROADPHASE_HLSL_PROFILE: str = "cs_6_6"
+
+/// Bits of Morton code reserved per spatial axis (30 usable code bits).
+pub const GPU_BROADPHASE_MORTON_BITS: u32 = 10
+
+/// Largest quantized Morton coordinate per axis (`2^10 - 1`).
+pub const GPU_BROADPHASE_MORTON_MASK: u32 = 1023
+
+/// Maximum resident rigid bodies per LBVH frame (2^17 = 131,072 > 100,000).
+pub const GPU_BROADPHASE_MAX_BODIES: u32 = 131072
+
+/// Collision filter masks matching `floki_sim_core` channel bits.
+pub const GPU_BROADPHASE_RIGID_MASK: u32 = 0x41
+pub const GPU_BROADPHASE_TERRAIN_MASK: u32 = 0x7f
+
+/// Shape discriminator for the GPU broadphase shape SoA (0..3 match `abi.blood`).
+pub const GPU_SHAPE_KIND_CAPSULE: u32 = 4
+
+/// HLSL SM 6.6 entry points emitted by `gpu_broadphase_hlsl_source`.
+pub const GPU_BROADPHASE_HLSL_ENTRY_SWEEP: str = "floki_broadphase_sweep_aabb"
+pub const GPU_BROADPHASE_HLSL_ENTRY_BOUNDS: str = "floki_broadphase_scene_bounds"
+pub const GPU_BROADPHASE_HLSL_ENTRY_MORTON: str = "floki_broadphase_morton_keys"
+pub const GPU_BROADPHASE_HLSL_ENTRY_SORT: str = "floki_broadphase_bitonic_sort"
+pub const GPU_BROADPHASE_HLSL_ENTRY_BUILD: str = "floki_broadphase_lbvh_build"
+pub const GPU_BROADPHASE_HLSL_ENTRY_LB_BOUNDS: str = "floki_broadphase_lbvh_bounds"
+pub const GPU_BROADPHASE_HLSL_ENTRY_QUERY: str = "floki_broadphase_query_pairs"
+
+/// Metal 3 MSL entry points emitted by `gpu_broadphase_metal_source`.
+pub const GPU_BROADPHASE_MSL_ENTRY_SWEEP: str = "floki_broadphase_sweep_aabb"
+pub const GPU_BROADPHASE_MSL_ENTRY_BOUNDS: str = "floki_broadphase_scene_bounds"
+pub const GPU_BROADPHASE_MSL_ENTRY_MORTON: str = "floki_broadphase_morton_keys"
+pub const GPU_BROADPHASE_MSL_ENTRY_SORT: str = "floki_broadphase_bitonic_sort"
+pub const GPU_BROADPHASE_MSL_ENTRY_BUILD: str = "floki_broadphase_lbvh_build"
+pub const GPU_BROADPHASE_MSL_ENTRY_LB_BOUNDS: str = "floki_broadphase_lbvh_bounds"
+pub const GPU_BROADPHASE_MSL_ENTRY_QUERY: str = "floki_broadphase_query_pairs"
+
+/// `float4` aligned SoA state for every rigid body. `position.w` carries
+/// inverse mass; `linear_velocity.w`/`angular_velocity.w` carry damping; the
+/// three `inv_inertia_rowN` lanes hold world-space rows of `R * diag(inv_i) *
+/// R^T`; `sleep_flags` holds `(flags, sleeping, sleep_ticks, island_id)`.
+@derive(Eq)
+pub struct GpuRigidBodySoA {
+    pub position: Vec<[f32; 4]>
+    pub orientation: Vec<[f32; 4]>
+    pub linear_velocity: Vec<[f32; 4]>
+    pub angular_velocity: Vec<[f32; 4]>
+    pub inv_inertia_row0: Vec<[f32; 4]>
+    pub inv_inertia_row1: Vec<[f32; 4]>
+    pub inv_inertia_row2: Vec<[f32; 4]>
+    pub sleep_flags: Vec<[u32; 4]>
+}
+
+pub fn GpuRigidBodySoA.new() -> GpuRigidBodySoA {
+    GpuRigidBodySoA {
+        position: Vec.new<[f32; 4]>(),
+        orientation: Vec.new<[f32; 4]>(),
+        linear_velocity: Vec.new<[f32; 4]>(),
+        angular_velocity: Vec.new<[f32; 4]>(),
+        inv_inertia_row0: Vec.new<[f32; 4]>(),
+        inv_inertia_row1: Vec.new<[f32; 4]>(),
+        inv_inertia_row2: Vec.new<[f32; 4]>(),
+        sleep_flags: Vec.new<[u32; 4]>(),
+    }
+}
+
+pub fn GpuRigidBodySoA.len(soa: GpuRigidBodySoA) -> u64 {
+    soa.position.len()
+}
+
+pub fn GpuRigidBodySoA.push(
+    mut soa: GpuRigidBodySoA,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    linear_vel: floki_math.Vec3,
+    angular_vel: floki_math.Vec3,
+    inv_mass: f64,
+    inv_inertia_local: floki_math.Vec3,
+    linear_damping: f64,
+    angular_damping: f64,
+    flags: u32,
+    sleeping: bool,
+    sleep_ticks: u32,
+    island_id: u32,
+) {
+    let q = quat_normalize(orientation)
+    let world_inv = world_inv_inertia(q, inv_inertia_local)
+    soa.position.push([
+        position.x.to_f32(), position.y.to_f32(), position.z.to_f32(), inv_mass.to_f32(),
+    ])
+    soa.orientation.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()])
+    soa.linear_velocity.push([
+        linear_vel.x.to_f32(), linear_vel.y.to_f32(), linear_vel.z.to_f32(), linear_damping.to_f32(),
+    ])
+    soa.angular_velocity.push([
+        angular_vel.x.to_f32(), angular_vel.y.to_f32(), angular_vel.z.to_f32(), angular_damping.to_f32(),
+    ])
+    soa.inv_inertia_row0.push([
+        world_inv.c0.x.to_f32(), world_inv.c1.x.to_f32(), world_inv.c2.x.to_f32(), 0.0f32,
+    ])
+    soa.inv_inertia_row1.push([
+        world_inv.c0.y.to_f32(), world_inv.c1.y.to_f32(), world_inv.c2.y.to_f32(), 0.0f32,
+    ])
+    soa.inv_inertia_row2.push([
+        world_inv.c0.z.to_f32(), world_inv.c1.z.to_f32(), world_inv.c2.z.to_f32(), 0.0f32,
+    ])
+    let body_flags = if sleeping { flags | RIGID_FLAG_SLEEPING } else { flags }
+    soa.sleep_flags.push([
+        body_flags, if sleeping { 1u32 } else { 0u32 }, sleep_ticks, island_id,
+    ])
+}
+
+/// Pack every body of an existing `RigidWorld` into the GPU SoA layout.
+pub fn GpuRigidBodySoA.from_rigid_world(world: RigidWorld) -> GpuRigidBodySoA {
+    let soa = GpuRigidBodySoA.new()
+    for b in world.bodies {
+        let kind_flag = match b.kind {
+            .Dynamic => RIGID_FLAG_DYNAMIC,
+            .Static => RIGID_FLAG_STATIC,
+            .Kinematic => RIGID_FLAG_KINEMATIC,
+        }
+        let flags = if b.is_shard { kind_flag | RIGID_FLAG_SHARD } else { kind_flag }
+        soa.push(
+            b.position, b.orientation, b.linear_vel, b.angular_vel,
+            b.inv_mass, b.inv_inertia_local,
+            b.linear_damping, b.angular_damping,
+            flags, b.sleeping, 0u32, ISLAND_ID_STATIC,
+        )
+    }
+    soa
+}
+
+/// `float4` aligned SoA shape and material data paired with `GpuRigidBodySoA`.
+/// `half_extents` holds `(hx, hy, hz, bounding_radius)` for boxes/spheres/
+/// capsules and `(nx, ny, nz, offset)` for planes. `shape_params` holds
+/// `(shape_kind, collide_mask, material_id, combine_rule)`.
+@derive(Eq)
+pub struct GpuShapeSoA {
+    pub half_extents: Vec<[f32; 4]>
+    pub shape_params: Vec<[u32; 4]>
+    pub surface: Vec<[f32; 4]>
+}
+
+pub fn GpuShapeSoA.new() -> GpuShapeSoA {
+    GpuShapeSoA {
+        half_extents: Vec.new<[f32; 4]>(),
+        shape_params: Vec.new<[u32; 4]>(),
+        surface: Vec.new<[f32; 4]>(),
+    }
+}
+
+pub fn GpuShapeSoA.len(shapes: GpuShapeSoA) -> u64 {
+    shapes.half_extents.len()
+}
+
+pub fn GpuShapeSoA.push(
+    mut shapes: GpuShapeSoA,
+    shape_kind: u32,
+    extents: [f32; 4],
+    collide_mask: u32,
+    combine_rule: u32,
+    friction: f64,
+    restitution: f64,
+    density: f64,
+    angular_damping: f64,
+) {
+    shapes.half_extents.push(extents)
+    shapes.shape_params.push([shape_kind, collide_mask, 0u32, combine_rule])
+    shapes.surface.push([
+        friction.to_f32(), restitution.to_f32(), density.to_f32(), angular_damping.to_f32(),
+    ])
+}
+
+/// Pack every shape of an existing `RigidWorld` into the GPU shape SoA layout.
+pub fn GpuShapeSoA.from_rigid_world(world: RigidWorld) -> GpuShapeSoA {
+    let shapes = GpuShapeSoA.new()
+    for b in world.bodies {
+        match b.shape {
+            .Sphere { radius } => {
+                shapes.push(
+                    SHAPE_KIND_SPHERE,
+                    [radius.to_f32(), radius.to_f32(), radius.to_f32(), radius.to_f32()],
+                    GPU_BROADPHASE_RIGID_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+            .Box { half_extents } => {
+                let r = half_extents.length()
+                shapes.push(
+                    SHAPE_KIND_BOX,
+                    [half_extents.x.to_f32(), half_extents.y.to_f32(), half_extents.z.to_f32(), r.to_f32()],
+                    GPU_BROADPHASE_RIGID_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+            .ConvexHull { bounding_radius, .. } => {
+                let r = bounding_radius
+                shapes.push(
+                    SHAPE_KIND_CONVEX_HULL,
+                    [r.to_f32(), r.to_f32(), r.to_f32(), r.to_f32()],
+                    GPU_BROADPHASE_RIGID_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+            .StaticPlane { normal, offset } => {
+                shapes.push(
+                    SHAPE_KIND_STATIC_PLANE,
+                    [normal.x.to_f32(), normal.y.to_f32(), normal.z.to_f32(), offset.to_f32()],
+                    GPU_BROADPHASE_TERRAIN_MASK, b.material.combine_rule.code(),
+                    b.material.friction, b.material.restitution, b.material.density, b.angular_damping,
+                )
+            },
+        }
+    }
+    shapes
+}
+
+/// Structure-of-Arrays AABB buffer fed by the swept-AABB kernel and consumed
+/// by the Morton builder and LBVH overlap query.
+@derive(Eq)
+pub struct GpuBroadphaseAabbSoA {
+    pub min_x: Vec<f32>
+    pub min_y: Vec<f32>
+    pub min_z: Vec<f32>
+    pub max_x: Vec<f32>
+    pub max_y: Vec<f32>
+    pub max_z: Vec<f32>
+    pub body_index: Vec<u32>
+    pub collide_mask: Vec<u32>
+}
+
+pub fn GpuBroadphaseAabbSoA.new() -> GpuBroadphaseAabbSoA {
+    GpuBroadphaseAabbSoA {
+        min_x: Vec.new<f32>(),
+        min_y: Vec.new<f32>(),
+        min_z: Vec.new<f32>(),
+        max_x: Vec.new<f32>(),
+        max_y: Vec.new<f32>(),
+        max_z: Vec.new<f32>(),
+        body_index: Vec.new<u32>(),
+        collide_mask: Vec.new<u32>(),
+    }
+}
+
+pub fn GpuBroadphaseAabbSoA.len(aabbs: GpuBroadphaseAabbSoA) -> u64 {
+    aabbs.min_x.len()
+}
+
+pub fn GpuBroadphaseAabbSoA.push(
+    mut aabbs: GpuBroadphaseAabbSoA,
+    lo: floki_math.Vec3,
+    hi: floki_math.Vec3,
+    body_index: u32,
+    collide_mask: u32,
+) {
+    aabbs.min_x.push(lo.x.to_f32())
+    aabbs.min_y.push(lo.y.to_f32())
+    aabbs.min_z.push(lo.z.to_f32())
+    aabbs.max_x.push(hi.x.to_f32())
+    aabbs.max_y.push(hi.y.to_f32())
+    aabbs.max_z.push(hi.z.to_f32())
+    aabbs.body_index.push(body_index)
+    aabbs.collide_mask.push(collide_mask)
+}
+
+/// Interleave low 10 bits of `value` into every third bit (Morton part1by2).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn gpu_morton_split_by_3(value: u32) -> u32 {
+    let x = value & 0x3ffu32
+    let a = (x | (x << 16u32)) & 0x0300_00ffu32
+    let b = (a | (a << 8u32)) & 0x0300_f00fu32
+    let c = (b | (b << 4u32)) & 0x030c_30c3u32
+    (c | (c << 2u32)) & 0x0924_9249u32
+}
+
+/// Encode a 30-bit 3D Morton code with X in bit 0, Y in bit 1, Z in bit 2.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn gpu_morton3d_10(x: u32, y: u32, z: u32) -> u32 {
+    let sx = gpu_morton_split_by_3(x)
+    let sy = gpu_morton_split_by_3(y)
+    let sz = gpu_morton_split_by_3(z)
+    sx | (sy << 1u32) | (sz << 2u32)
+}
+
+/// Monotonic ordered-uint encoding of an IEEE-754 f32 so GPU kernels can use
+/// atomic min/max on AABB and LBVH node bounds identically on HLSL and Metal.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn gpu_float_ordered(value: f32) -> u32 {
+    let bits = std.f32.to_bits(value)
+    if (bits & 0x8000_0000u32) != 0u32 { ~bits } else { bits | 0x8000_0000u32 }
+}
+
+/// Inverse of `gpu_float_ordered`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn gpu_ordered_float(ordered: u32) -> f32 {
+    if (ordered & 0x8000_0000u32) != 0u32 {
+        std.f32.from_bits(ordered & 0x7fff_ffffu32)
+    } else {
+        std.f32.from_bits(~ordered)
+    }
+}
+
+/// Quantize `value` within `[min, min + extent]` to a 10-bit Morton coordinate.
+/// `inv_extent` is `1.0 / extent`; degenerate extents map to zero.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn gpu_morton_quantize(value: f64, min: f64, inv_extent: f64) -> u32 {
+    if !std.f64.is_finite(inv_extent) || inv_extent <= 0.0 { return 0u32 }
+    let t = std.f64.clamp((value - min) * inv_extent, 0.0, 1.0)
+    let scaled = std.f64.clamp(std.f64.floor(t * GPU_BROADPHASE_MORTON_MASK.to_f64()), 0.0, GPU_BROADPHASE_MORTON_MASK.to_f64())
+    scaled.to_u32()
+}
+
+/// Sorted Morton key pairing the 30-bit code with its owning body index.
+@derive(Copy, Eq, Ord)
+pub struct GpuMortonKey {
+    pub code: u32
+    pub body: u32
+}
+
+/// 32-byte GPU LBVH node: leaf nodes carry `left = 0xffffffff` and `right =
+/// body_index`; internal nodes carry `left`/`right` child node indices.
+@repr(C)
+@derive(Copy, Eq)
+pub struct GpuLbvhNode {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub left: u32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    pub right: u32
+}
+
+/// Canonical broadphase overlap pair (`body_a < body_b`).
+@derive(Copy, Eq, Ord)
+pub struct GpuBroadphasePair {
+    pub body_a: u32
+    pub body_b: u32
+}
+
+/// Deterministic LBVH tree built from sorted Morton keys.
+@derive(Eq)
+pub struct GpuLbvhTree {
+    pub nodes: Vec<GpuLbvhNode>
+    pub parents: Vec<u32>
+    pub root: u32
+    pub leaf_count: u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn gpu_clz32(x: u32) -> u32 {
+    let n: u32 = 0
+    let bit = 0x8000_0000u32
+    while n < 32u32 {
+        if (x & bit) != 0u32 { break }
+        n += 1u32
+        bit = bit >> 1u32
+    }
+    n
+}
+
+/// Common leading bits of two 64-bit keys `(code << 32) | body` (0..64).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn gpu_common_prefix(a: GpuMortonKey, b: GpuMortonKey) -> u32 {
+    if a.code != b.code { return gpu_clz32(a.code ^ b.code) }
+    if a.body != b.body { return 32u32 + gpu_clz32(a.body ^ b.body) }
+    64u32
+}
+
+/// Deterministically sort Morton keys ascending by `(code, body)`.
+pub fn gpu_sort_morton_keys(move keys: Vec<GpuMortonKey>) -> Vec<GpuMortonKey> {
+    keys.sort()
+    keys
+}
+
+/// Number of leading zero bits helper exposed for HLSL/Metal parity checks.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn gpu_morton_common_prefix(a: GpuMortonKey, b: GpuMortonKey) -> u32 {
+    gpu_common_prefix(a, b)
+}
+
+/// Find the first leaf in `[0, pivot]` sharing at least `prefix` leading bits
+/// with `keys[pivot]`.
+priv fn gpu_scan_range_lo(keys: [GpuMortonKey], pivot: u64, prefix: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = pivot
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if gpu_common_prefix(keys[mid], keys[pivot]) >= prefix {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+/// Find the last leaf in `[pivot, n - 1]` sharing at least `prefix` leading
+/// bits with `keys[pivot]`.
+priv fn gpu_scan_range_hi(keys: [GpuMortonKey], pivot: u64, prefix: u32) -> u64 {
+    let lo: u64 = pivot
+    let hi: u64 = keys.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if gpu_common_prefix(keys[mid], keys[pivot]) >= prefix {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+/// Boundary leaf index between the two children of range `[lo, hi]` (`lo < hi`).
+priv fn gpu_split_boundary(keys: [GpuMortonKey], lo: u64, hi: u64) -> u64 {
+    let delta = gpu_common_prefix(keys[lo], keys[hi])
+    let left: u64 = lo
+    let right: u64 = hi
+    while left < right {
+        let mid = (left + right + 1) / 2
+        if gpu_common_prefix(keys[lo], keys[mid]) > delta {
+            left = mid
+        } else {
+            right = mid - 1
+        }
+    }
+    left
+}
+
+/// Build the deterministic LBVH from sorted Morton keys and swept AABBs.
+/// Internal nodes are indexed by their split boundary (`0..n-2`), leaves by
+/// `n - 1 + leaf_index`, exactly matching the HLSL SM 6.6 / MSL kernels.
+pub fn gpu_lbvh_build(keys: [GpuMortonKey], aabbs: GpuBroadphaseAabbSoA) -> GpuLbvhTree {
+    let n = keys.len()
+    if n == 0 {
+        return GpuLbvhTree {
+            nodes: Vec.new<GpuLbvhNode>(),
+            parents: Vec.new<u32>(),
+            root: 0u32,
+            leaf_count: 0u32,
+        }
+    }
+    let node_count = 2 * n - 1
+    let empty_node = GpuLbvhNode {
+        min_x: 3.4028235e38f32, min_y: 3.4028235e38f32, min_z: 3.4028235e38f32,
+        left: 0xffff_ffffu32,
+        max_x: -3.4028235e38f32, max_y: -3.4028235e38f32, max_z: -3.4028235e38f32,
+        right: 0xffff_ffffu32,
+    }
+    let nodes = Vec.filled<GpuLbvhNode>(node_count, empty_node)
+    let parents = Vec.filled<u32>(node_count, 0u32)
+    let leaf_base = n - 1
+
+    for i in 0..n {
+        let body = keys[i].body.to_u64()
+        let leaf_id = leaf_base + i
+        nodes[leaf_id] = GpuLbvhNode {
+            min_x: aabbs.min_x[body],
+            min_y: aabbs.min_y[body],
+            min_z: aabbs.min_z[body],
+            left: 0xffff_ffffu32,
+            max_x: aabbs.max_x[body],
+            max_y: aabbs.max_y[body],
+            max_z: aabbs.max_z[body],
+            right: keys[i].body,
+        }
+    }
+
+    if n == 1 {
+        parents[0] = 0u32
+        return GpuLbvhTree { nodes: move nodes, parents: move parents, root: 0u32, leaf_count: 1u32 }
+    }
+
+    // Each internal node owns the boundary between leaf i and leaf i + 1.
+    for i in 0..(n - 1) {
+        let delta = gpu_common_prefix(keys[i], keys[i + 1])
+        let lo = gpu_scan_range_lo(keys, i, delta)
+        let hi = gpu_scan_range_hi(keys, i, delta)
+        let left_child = if lo == i { leaf_base + lo } else { gpu_split_boundary(keys, lo, i) }
+        let right_child = if i + 1 == hi { leaf_base + i + 1 } else { gpu_split_boundary(keys, i + 1, hi) }
+        nodes[i].left = left_child.to_u32()
+        nodes[i].right = right_child.to_u32()
+        parents[left_child] = i.to_u32()
+        parents[right_child] = i.to_u32()
+    }
+
+    let root = gpu_split_boundary(keys, 0, n - 1)
+    parents[root] = root.to_u32()
+
+    // Propagate leaf AABBs up every parent chain (mirrors parent-pass kernel).
+    for i in 0..n {
+        let leaf_id = (leaf_base + i).to_u32()
+        let body = keys[i].body.to_u64()
+        let lx = aabbs.min_x[body]
+        let ly = aabbs.min_y[body]
+        let lz = aabbs.min_z[body]
+        let hx = aabbs.max_x[body]
+        let hy = aabbs.max_y[body]
+        let hz = aabbs.max_z[body]
+        let p = parents[leaf_id.to_u64()]
+        while true {
+            let pi = p.to_u64()
+            if lx < nodes[pi].min_x { nodes[pi].min_x = lx }
+            if ly < nodes[pi].min_y { nodes[pi].min_y = ly }
+            if lz < nodes[pi].min_z { nodes[pi].min_z = lz }
+            if hx > nodes[pi].max_x { nodes[pi].max_x = hx }
+            if hy > nodes[pi].max_y { nodes[pi].max_y = hy }
+            if hz > nodes[pi].max_z { nodes[pi].max_z = hz }
+            if pi == root { break }
+            p = parents[pi]
+        }
+    }
+
+    GpuLbvhTree {
+        nodes: move nodes,
+        parents: move parents,
+        root: root.to_u32(),
+        leaf_count: n.to_u32(),
+    }
+}
+
+/// Build sorted Morton keys for every body using scene bounds and the exact
+/// quantization used by the GPU Morton kernel.
+pub fn gpu_build_morton_keys(
+    aabbs: GpuBroadphaseAabbSoA,
+    min_x: f64, min_y: f64, min_z: f64,
+    max_x: f64, max_y: f64, max_z: f64,
+) -> Vec<GpuMortonKey> {
+    let n = aabbs.len()
+    let inv_x = if max_x > min_x { 1.0 / (max_x - min_x) } else { 0.0 }
+    let inv_y = if max_y > min_y { 1.0 / (max_y - min_y) } else { 0.0 }
+    let inv_z = if max_z > min_z { 1.0 / (max_z - min_z) } else { 0.0 }
+    let keys = Vec.with_capacity<GpuMortonKey>(n)
+    for i in 0..n {
+        let cx = 0.5 * (aabbs.min_x[i].to_f64() + aabbs.max_x[i].to_f64())
+        let cy = 0.5 * (aabbs.min_y[i].to_f64() + aabbs.max_y[i].to_f64())
+        let cz = 0.5 * (aabbs.min_z[i].to_f64() + aabbs.max_z[i].to_f64())
+        let qx = gpu_morton_quantize(cx, min_x, inv_x)
+        let qy = gpu_morton_quantize(cy, min_y, inv_y)
+        let qz = gpu_morton_quantize(cz, min_z, inv_z)
+        keys.push(GpuMortonKey { code: gpu_morton3d_10(qx, qy, qz), body: aabbs.body_index[i] })
+    }
+    keys
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn gpu_aabb_overlap(
+    aabbs: GpuBroadphaseAabbSoA,
+    i: u64,
+    j: u64,
+) -> bool {
+    aabbs.min_x[i] <= aabbs.max_x[j] && aabbs.max_x[i] >= aabbs.min_x[j] &&
+        aabbs.min_y[i] <= aabbs.max_y[j] && aabbs.max_y[i] >= aabbs.min_y[j] &&
+        aabbs.min_z[i] <= aabbs.max_z[j] && aabbs.max_z[i] >= aabbs.min_z[j]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn gpu_node_overlaps_leaf(
+    tree: GpuLbvhTree,
+    aabbs: GpuBroadphaseAabbSoA,
+    node_id: u32,
+    leaf_i: u64,
+) -> bool {
+    let node = tree.nodes[node_id.to_u64()]
+    aabbs.min_x[leaf_i] <= node.max_x && aabbs.max_x[leaf_i] >= node.min_x &&
+        aabbs.min_y[leaf_i] <= node.max_y && aabbs.max_y[leaf_i] >= node.min_y &&
+        aabbs.min_z[leaf_i] <= node.max_z && aabbs.max_z[leaf_i] >= node.min_z
+}
+
+/// Stackless parent-link LBVH overlap query mirroring the GPU traversal.
+/// Emits canonical pairs sorted ascending by `(body_a, body_b)`.
+pub fn gpu_lbvh_overlap_pairs(
+    tree: GpuLbvhTree,
+    aabbs: GpuBroadphaseAabbSoA,
+) -> Vec<GpuBroadphasePair> {
+    let pairs = Vec.new<GpuBroadphasePair>()
+    let n = aabbs.len()
+    if n < 2 || tree.leaf_count == 0u32 { return pairs }
+    for leaf_i in 0..n {
+        let self_body = aabbs.body_index[leaf_i]
+        let self_mask = aabbs.collide_mask[leaf_i]
+        let prev = 0xffff_ffffu32
+        let cur = tree.root
+        let done = false
+        while !done {
+            let node = tree.nodes[cur.to_u64()]
+            if node.left == 0xffff_ffffu32 {
+                let other_body = node.right
+                let other_i = other_body.to_u64()
+                if other_body > self_body && other_i < n {
+                    if (self_mask & aabbs.collide_mask[other_i]) != 0u32 &&
+                        gpu_aabb_overlap(aabbs, leaf_i, other_i) {
+                        pairs.push(GpuBroadphasePair { body_a: self_body, body_b: other_body })
+                    }
+                }
+                if cur == tree.root {
+                    done = true
+                } else {
+                    prev = cur
+                    cur = tree.parents[cur.to_u64()]
+                }
+            } else if prev == node.right {
+                if cur == tree.root {
+                    done = true
+                } else {
+                    prev = cur
+                    cur = tree.parents[cur.to_u64()]
+                }
+            } else if prev == node.left {
+                let right = node.right
+                if gpu_node_overlaps_leaf(tree, aabbs, right, leaf_i) {
+                    prev = cur
+                    cur = right
+                } else if cur == tree.root {
+                    done = true
+                } else {
+                    prev = cur
+                    cur = tree.parents[cur.to_u64()]
+                }
+            } else {
+                let left = node.left
+                if gpu_node_overlaps_leaf(tree, aabbs, left, leaf_i) {
+                    prev = cur
+                    cur = left
+                } else {
+                    let right = node.right
+                    if gpu_node_overlaps_leaf(tree, aabbs, right, leaf_i) {
+                        prev = cur
+                        cur = right
+                    } else if cur == tree.root {
+                        done = true
+                    } else {
+                        prev = cur
+                        cur = tree.parents[cur.to_u64()]
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort()
+    pairs
+}
+
+/// Brute-force O(n^2) AABB overlap oracle for differential verification of the
+/// LBVH query on small test scenes.
+pub fn gpu_aabb_overlap_pairs_oracle(aabbs: GpuBroadphaseAabbSoA) -> Vec<GpuBroadphasePair> {
+    let pairs = Vec.new<GpuBroadphasePair>()
+    let n = aabbs.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = aabbs.body_index[i]
+            let b = aabbs.body_index[j]
+            if (aabbs.collide_mask[i] & aabbs.collide_mask[j]) == 0u32 { continue }
+            if gpu_aabb_overlap(aabbs, i, j) {
+                if a < b {
+                    pairs.push(GpuBroadphasePair { body_a: a, body_b: b })
+                } else {
+                    pairs.push(GpuBroadphasePair { body_a: b, body_b: a })
+                }
+            }
+        }
+    }
+    pairs.sort()
+    pairs
+}
+
+/// Compute a swept AABB in CPU oracle form matching `floki_broadphase_sweep_aabb`.
+pub fn gpu_swept_aabb(
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    linear_vel: floki_math.Vec3,
+    shape_kind: u32,
+    extents: [f32; 4],
+    dt: f64,
+    margin: f64,
+) -> (floki_math.Vec3, floki_math.Vec3) {
+    let p0 = position
+    let p1 = position.add(linear_vel.scale(dt))
+    let ex = extents[0].to_f64()
+    let ey = extents[1].to_f64()
+    let ez = extents[2].to_f64()
+    if shape_kind == SHAPE_KIND_BOX {
+        let rot = quat_to_mat3(orientation)
+        let he = floki_math.vec3(ex, ey, ez)
+        ex = std.f64.abs(rot.c0.x) * he.x + std.f64.abs(rot.c1.x) * he.y + std.f64.abs(rot.c2.x) * he.z
+        ey = std.f64.abs(rot.c0.y) * he.x + std.f64.abs(rot.c1.y) * he.y + std.f64.abs(rot.c2.y) * he.z
+        ez = std.f64.abs(rot.c0.z) * he.x + std.f64.abs(rot.c1.z) * he.y + std.f64.abs(rot.c2.z) * he.z
+    } else if shape_kind == GPU_SHAPE_KIND_CAPSULE {
+        let r = extents[0].to_f64()
+        let h = extents[1].to_f64()
+        let axis = orientation.rotate(floki_math.vec3(0.0, 1.0, 0.0)).scale(h)
+        ex = std.f64.abs(axis.x) + r
+        ey = std.f64.abs(axis.y) + r
+        ez = std.f64.abs(axis.z) + r
+    } else if shape_kind == SHAPE_KIND_STATIC_PLANE {
+        let inf = 1.0e5
+        ex = inf
+        ey = inf
+        ez = inf
+    }
+    let ext = floki_math.vec3(ex + margin, ey + margin, ez + margin)
+    let lo = floki_math.vec3(
+        std.f64.min(p0.x, p1.x) - ext.x,
+        std.f64.min(p0.y, p1.y) - ext.y,
+        std.f64.min(p0.z, p1.z) - ext.z,
+    )
+    let hi = floki_math.vec3(
+        std.f64.max(p0.x, p1.x) + ext.x,
+        std.f64.max(p0.y, p1.y) + ext.y,
+        std.f64.max(p0.z, p1.z) + ext.z,
+    )
+    (lo, hi)
+}
+
+/// Authored HLSL SM 6.6 compute source for the 100% GPU rigid broadphase.
+/// GPU LBVH node bounds are stored as monotonic ordered u32 bits (`rw_node_min`
+/// and `rw_node_max`, three lanes per node) so parent-chain AABB propagation
+/// uses native interlocked min/max without float-order races.
+pub const GPU_BROADPHASE_HLSL_SRC: str = """
+// Floki 100% GPU rigid broadphase kernels, HLSL Compute Shader Profile cs_6_6.
+// Capacity: 131072 bodies (2^17), 64-thread threadgroups, zero CPU readback.
+// Pipeline: sweep_aabb -> scene_bounds -> morton_keys -> bitonic_sort passes ->
+// lbvh_build -> lbvh_bounds -> query_pairs.
+
+struct GpuMortonKey { uint code; uint body; };
+struct GpuBroadphasePair { uint body_a; uint body_b; };
+struct GpuLbvhLinks { uint left; uint right; };
+
+cbuffer BroadphaseCbuf : register(b0) {
+    uint body_count;
+    uint sort_count;
+    uint sort_k;
+    uint sort_j;
+    uint pair_capacity;
+    float dt;
+    float margin;
+    uint flags;
+};
+
+StructuredBuffer<float4> in_position : register(t0);
+StructuredBuffer<float4> in_orientation : register(t1);
+StructuredBuffer<float4> in_linear_velocity : register(t2);
+StructuredBuffer<float4> in_angular_velocity : register(t3);
+StructuredBuffer<float4> in_shape_extents : register(t4);
+StructuredBuffer<uint4> in_shape_params : register(t5);
+StructuredBuffer<uint4> in_sleep_flags : register(t6);
+
+RWStructuredBuffer<float4> rw_aabb_min : register(u0);
+RWStructuredBuffer<float4> rw_aabb_max : register(u1);
+RWStructuredBuffer<uint2> rw_aabb_meta : register(u2);
+RWStructuredBuffer<uint> rw_scene_bounds : register(u3);
+RWStructuredBuffer<GpuMortonKey> rw_keys : register(u4);
+RWStructuredBuffer<GpuLbvhLinks> rw_links : register(u5);
+RWStructuredBuffer<uint> rw_parents : register(u6);
+RWStructuredBuffer<GpuBroadphasePair> rw_pairs : register(u7);
+RWStructuredBuffer<uint> rw_pair_count : register(u8);
+RWStructuredBuffer<uint> rw_node_min : register(u9);
+RWStructuredBuffer<uint> rw_node_max : register(u10);
+
+static uint float_to_ordered(float v) {
+    uint bits = asuint(v);
+    return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+}
+
+static float ordered_to_float(uint ordered) {
+    return asfloat(((ordered & 0x80000000u) != 0u) ? (ordered & 0x7fffffffu) : ~ordered);
+}
+
+static float3 quat_rotate(float4 q, float3 v) {
+    float3 xyz = q.xyz;
+    float3 t = 2.0f * cross(xyz, v);
+    return v + q.w * t + cross(xyz, t);
+}
+
+static uint clz32(uint x) {
+    return (x == 0u) ? 32u : (31u - firstbithigh(x));
+}
+
+static uint common_prefix(GpuMortonKey a, GpuMortonKey b) {
+    if (a.code != b.code) return clz32(a.code ^ b.code);
+    if (a.body != b.body) return 32u + clz32(a.body ^ b.body);
+    return 64u;
+}
+
+static bool key_less(GpuMortonKey a, GpuMortonKey b) {
+    if (a.code != b.code) return a.code < b.code;
+    return a.body < b.body;
+}
+
+static uint split3(uint value) {
+    uint x = value & 0x3ffu;
+    x = (x | (x << 16u)) & 0x030000ffu;
+    x = (x | (x << 8u)) & 0x0300f00fu;
+    x = (x | (x << 4u)) & 0x030c30c3u;
+    x = (x | (x << 2u)) & 0x09249249u;
+    return x;
+}
+
+static uint morton3d10(uint x, uint y, uint z) {
+    return split3(x) | (split3(y) << 1u) | (split3(z) << 2u);
+}
+
+static uint quantize_morton(float value, float min_value, float inv_extent) {
+    if (!(inv_extent > 0.0f)) return 0u;
+    float t = saturate((value - min_value) * inv_extent);
+    return (uint)floor(t * 1023.0f);
+}
+
+static bool node_overlaps(uint node_id, float3 qlo, float3 qhi) {
+    uint base = node_id * 3u;
+    float3 lo = float3(
+        ordered_to_float(rw_node_min[base + 0u]),
+        ordered_to_float(rw_node_min[base + 1u]),
+        ordered_to_float(rw_node_min[base + 2u])
+    );
+    float3 hi = float3(
+        ordered_to_float(rw_node_max[base + 0u]),
+        ordered_to_float(rw_node_max[base + 1u]),
+        ordered_to_float(rw_node_max[base + 2u])
+    );
+    return qlo.x <= hi.x && qhi.x >= lo.x &&
+           qlo.y <= hi.y && qhi.y >= lo.y &&
+           qlo.z <= hi.z && qhi.z >= lo.z;
+}
+
+static uint scan_range_lo(uint pivot, uint prefix) {
+    uint lo = 0u;
+    uint hi = pivot;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (common_prefix(rw_keys[mid], rw_keys[pivot]) >= prefix) hi = mid;
+        else lo = mid + 1u;
+    }
+    return lo;
+}
+
+static uint scan_range_hi(uint pivot, uint prefix) {
+    uint lo = pivot;
+    uint hi = body_count - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (common_prefix(rw_keys[mid], rw_keys[pivot]) >= prefix) lo = mid;
+        else hi = mid - 1u;
+    }
+    return lo;
+}
+
+static uint split_boundary(uint range_lo, uint range_hi) {
+    GpuMortonKey first = rw_keys[range_lo];
+    uint delta = common_prefix(first, rw_keys[range_hi]);
+    uint left = range_lo;
+    uint right = range_hi;
+    while (left < right) {
+        uint mid = (left + right + 1u) >> 1u;
+        if (common_prefix(first, rw_keys[mid]) > delta) left = mid;
+        else right = mid - 1u;
+    }
+    return left;
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_sweep_aabb(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= body_count) return;
+    float4 pos = in_position[idx];
+    float4 q = in_orientation[idx];
+    float4 vel = in_linear_velocity[idx];
+    float4 ext4 = in_shape_extents[idx];
+    uint4 sp = in_shape_params[idx];
+    uint4 sf = in_sleep_flags[idx];
+    bool sleeping = ((sf.x & 4u) != 0u) || (sf.y != 0u);
+    float3 p0 = pos.xyz;
+    float3 p1 = p0 + (sleeping ? float3(0.0f, 0.0f, 0.0f) : vel.xyz * dt);
+    uint kind = sp.x;
+    float3 ext = float3(ext4.w, ext4.w, ext4.w);
+    if (kind == 1u) {
+        float3 he = ext4.xyz;
+        float3 wx = quat_rotate(q, float3(1.0f, 0.0f, 0.0f));
+        float3 wy = quat_rotate(q, float3(0.0f, 1.0f, 0.0f));
+        float3 wz = quat_rotate(q, float3(0.0f, 0.0f, 1.0f));
+        wx = abs(wx); wy = abs(wy); wz = abs(wz);
+        ext = wx * he.x + wy * he.y + wz * he.z;
+    } else if (kind == 4u) {
+        float radius = ext4.x;
+        float half_height = ext4.y;
+        float3 axis = quat_rotate(q, float3(0.0f, 1.0f, 0.0f)) * half_height;
+        ext = abs(axis) + float3(radius, radius, radius);
+    } else if (kind == 3u) {
+        ext = float3(1.0e5f, 1.0e5f, 1.0e5f);
+    }
+    float m = margin;
+    float3 lo = min(p0, p1) - ext - float3(m, m, m);
+    float3 hi = max(p0, p1) + ext + float3(m, m, m);
+    rw_aabb_min[idx] = float4(lo, 0.0f);
+    rw_aabb_max[idx] = float4(hi, 0.0f);
+    rw_aabb_meta[idx] = uint2(idx, sp.y);
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_scene_bounds(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= body_count) return;
+    float4 lo = rw_aabb_min[idx];
+    float4 hi = rw_aabb_max[idx];
+    InterlockedMin(rw_scene_bounds[0], float_to_ordered(lo.x));
+    InterlockedMin(rw_scene_bounds[1], float_to_ordered(lo.y));
+    InterlockedMin(rw_scene_bounds[2], float_to_ordered(lo.z));
+    InterlockedMax(rw_scene_bounds[3], float_to_ordered(hi.x));
+    InterlockedMax(rw_scene_bounds[4], float_to_ordered(hi.y));
+    InterlockedMax(rw_scene_bounds[5], float_to_ordered(hi.z));
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_morton_keys(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= body_count) return;
+    float4 lo = rw_aabb_min[idx];
+    float4 hi = rw_aabb_max[idx];
+    float3 center = 0.5f * (lo.xyz + hi.xyz);
+    float min_x = ordered_to_float(rw_scene_bounds[0]);
+    float min_y = ordered_to_float(rw_scene_bounds[1]);
+    float min_z = ordered_to_float(rw_scene_bounds[2]);
+    float max_x = ordered_to_float(rw_scene_bounds[3]);
+    float max_y = ordered_to_float(rw_scene_bounds[4]);
+    float max_z = ordered_to_float(rw_scene_bounds[5]);
+    float inv_x = (max_x > min_x) ? (1.0f / (max_x - min_x)) : 0.0f;
+    float inv_y = (max_y > min_y) ? (1.0f / (max_y - min_y)) : 0.0f;
+    float inv_z = (max_z > min_z) ? (1.0f / (max_z - min_z)) : 0.0f;
+    uint qx = quantize_morton(center.x, min_x, inv_x);
+    uint qy = quantize_morton(center.y, min_y, inv_y);
+    uint qz = quantize_morton(center.z, min_z, inv_z);
+    GpuMortonKey key;
+    key.code = morton3d10(qx, qy, qz);
+    key.body = idx;
+    rw_keys[idx] = key;
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_bitonic_sort(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= sort_count) return;
+    uint partner = idx ^ sort_j;
+    if (partner <= idx || partner >= sort_count) return;
+    GpuMortonKey a = rw_keys[idx];
+    GpuMortonKey b = rw_keys[partner];
+    bool ascending = ((idx & sort_k) == 0u);
+    bool swap = ascending ? key_less(b, a) : key_less(a, b);
+    if (swap) {
+        rw_keys[idx] = b;
+        rw_keys[partner] = a;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_lbvh_build(uint3 gid : SV_DispatchThreadID) {
+    uint n = body_count;
+    if (n == 0u) return;
+    uint total_nodes = 2u * n - 1u;
+    uint idx = gid.x;
+    if (idx >= total_nodes) return;
+    if (n == 1u) {
+        uint only_body = rw_keys[0].body;
+        rw_links[0] = GpuLbvhLinks(0xffffffffu, only_body);
+        rw_parents[0] = 0u;
+        float4 lo0 = rw_aabb_min[only_body];
+        float4 hi0 = rw_aabb_max[only_body];
+        rw_node_min[0] = float_to_ordered(lo0.x);
+        rw_node_min[1] = float_to_ordered(lo0.y);
+        rw_node_min[2] = float_to_ordered(lo0.z);
+        rw_node_max[0] = float_to_ordered(hi0.x);
+        rw_node_max[1] = float_to_ordered(hi0.y);
+        rw_node_max[2] = float_to_ordered(hi0.z);
+        if (idx == 0u) rw_scene_bounds[6] = 0u;
+        return;
+    }
+    if (idx >= n - 1u) {
+        uint leaf = idx - (n - 1u);
+        uint body = rw_keys[leaf].body;
+        float4 lo = rw_aabb_min[body];
+        float4 hi = rw_aabb_max[body];
+        rw_links[idx] = GpuLbvhLinks(0xffffffffu, body);
+        uint base = idx * 3u;
+        rw_node_min[base + 0u] = float_to_ordered(lo.x);
+        rw_node_min[base + 1u] = float_to_ordered(lo.y);
+        rw_node_min[base + 2u] = float_to_ordered(lo.z);
+        rw_node_max[base + 0u] = float_to_ordered(hi.x);
+        rw_node_max[base + 1u] = float_to_ordered(hi.y);
+        rw_node_max[base + 2u] = float_to_ordered(hi.z);
+        return;
+    }
+    uint delta = common_prefix(rw_keys[idx], rw_keys[idx + 1u]);
+    uint range_lo = scan_range_lo(idx, delta);
+    uint range_hi = scan_range_hi(idx, delta);
+    uint left_child = (range_lo == idx) ? (n - 1u + range_lo) : split_boundary(range_lo, idx);
+    uint right_child = (idx + 1u == range_hi) ? (n - 1u + idx + 1u) : split_boundary(idx + 1u, range_hi);
+    rw_links[idx] = GpuLbvhLinks(left_child, right_child);
+    rw_parents[left_child] = idx;
+    rw_parents[right_child] = idx;
+    uint base = idx * 3u;
+    rw_node_min[base + 0u] = 0xffffffffu;
+    rw_node_min[base + 1u] = 0xffffffffu;
+    rw_node_min[base + 2u] = 0xffffffffu;
+    rw_node_max[base + 0u] = 0u;
+    rw_node_max[base + 1u] = 0u;
+    rw_node_max[base + 2u] = 0u;
+    if (idx == 0u) {
+        uint root = split_boundary(0u, n - 1u);
+        rw_parents[root] = root;
+        rw_scene_bounds[6] = root;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_lbvh_bounds(uint3 gid : SV_DispatchThreadID) {
+    uint n = body_count;
+    uint leaf = gid.x;
+    if (leaf >= n) return;
+    uint body = rw_keys[leaf].body;
+    float4 lo = rw_aabb_min[body];
+    float4 hi = rw_aabb_max[body];
+    uint olo_x = float_to_ordered(lo.x);
+    uint olo_y = float_to_ordered(lo.y);
+    uint olo_z = float_to_ordered(lo.z);
+    uint ohi_x = float_to_ordered(hi.x);
+    uint ohi_y = float_to_ordered(hi.y);
+    uint ohi_z = float_to_ordered(hi.z);
+    uint leaf_node = (n - 1u) + leaf;
+    uint p = rw_parents[leaf_node];
+    while (true) {
+        uint base = p * 3u;
+        InterlockedMin(rw_node_min[base + 0u], olo_x);
+        InterlockedMin(rw_node_min[base + 1u], olo_y);
+        InterlockedMin(rw_node_min[base + 2u], olo_z);
+        InterlockedMax(rw_node_max[base + 0u], ohi_x);
+        InterlockedMax(rw_node_max[base + 1u], ohi_y);
+        InterlockedMax(rw_node_max[base + 2u], ohi_z);
+        uint parent = rw_parents[p];
+        if (parent == p) break;
+        p = parent;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void floki_broadphase_query_pairs(uint3 gid : SV_DispatchThreadID) {
+    uint n = body_count;
+    uint leaf = gid.x;
+    if (leaf >= n || n < 2u) return;
+    uint self_body = rw_keys[leaf].body;
+    float4 qlo4 = rw_aabb_min[self_body];
+    float4 qhi4 = rw_aabb_max[self_body];
+    float3 qlo = qlo4.xyz;
+    float3 qhi = qhi4.xyz;
+    uint self_mask = rw_aabb_meta[self_body].y;
+    uint root = rw_scene_bounds[6];
+    uint prev = 0xffffffffu;
+    uint cur = root;
+    bool done = false;
+    while (!done) {
+        GpuLbvhLinks links = rw_links[cur];
+        if (links.left == 0xffffffffu) {
+            uint other = links.right;
+            if (other > self_body && other < n) {
+                if ((self_mask & rw_aabb_meta[other].y) != 0u) {
+                    float4 olo = rw_aabb_min[other];
+                    float4 ohi = rw_aabb_max[other];
+                    if (qlo.x <= ohi.x && qhi.x >= olo.x &&
+                        qlo.y <= ohi.y && qhi.y >= olo.y &&
+                        qlo.z <= ohi.z && qhi.z >= olo.z) {
+                        uint slot;
+                        InterlockedAdd(rw_pair_count[0], 1u, slot);
+                        if (slot < pair_capacity) {
+                            GpuBroadphasePair pair;
+                            pair.body_a = self_body;
+                            pair.body_b = other;
+                            rw_pairs[slot] = pair;
+                        }
+                    }
+                }
+            }
+            if (cur == root) done = true;
+            else {
+                prev = cur;
+                cur = rw_parents[cur];
+            }
+        } else if (prev == links.right) {
+            if (cur == root) done = true;
+            else {
+                prev = cur;
+                cur = rw_parents[cur];
+            }
+        } else if (prev == links.left) {
+            uint right = links.right;
+            if (node_overlaps(right, qlo, qhi)) {
+                prev = cur;
+                cur = right;
+            } else if (cur == root) done = true;
+            else {
+                prev = cur;
+                cur = rw_parents[cur];
+            }
+        } else {
+            uint left = links.left;
+            if (node_overlaps(left, qlo, qhi)) {
+                prev = cur;
+                cur = left;
+            } else {
+                uint right = links.right;
+                if (node_overlaps(right, qlo, qhi)) {
+                    prev = cur;
+                    cur = right;
+                } else if (cur == root) done = true;
+                else {
+                    prev = cur;
+                    cur = rw_parents[cur];
+                }
+            }
+        }
+    }
+}
+"""
+
+/// Authored Metal 3 MSL compute source for the 100% GPU rigid broadphase.
+pub const GPU_BROADPHASE_MSL_SRC: str = """
+// Floki 100% GPU rigid broadphase kernels, Metal 3 Shading Language.
+// Capacity: 131072 bodies (2^17), 64-thread threadgroups, zero CPU readback.
+#include <metal_stdlib>
+using namespace metal;
+
+struct GpuMortonKey { uint code; uint body; };
+struct GpuBroadphasePair { uint body_a; uint body_b; };
+struct GpuLbvhLinks { uint left; uint right; };
+
+struct BroadphaseParams {
+    uint body_count;
+    uint sort_count;
+    uint sort_k;
+    uint sort_j;
+    uint pair_capacity;
+    float dt;
+    float margin;
+    uint flags;
+};
+
+static inline uint float_to_ordered(float v) {
+    uint bits = as_type<uint>(v);
+    return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+}
+
+static inline float ordered_to_float(uint ordered) {
+    return as_type<float>(((ordered & 0x80000000u) != 0u) ? (ordered & 0x7fffffffu) : ~ordered);
+}
+
+static inline float3 quat_rotate(float4 q, float3 v) {
+    float3 xyz = q.xyz;
+    float3 t = 2.0f * cross(xyz, v);
+    return v + q.w * t + cross(xyz, t);
+}
+
+static inline float3 abs3(float3 v) {
+    return float3(fabs(v.x), fabs(v.y), fabs(v.z));
+}
+
+static inline uint clz32(uint x) {
+    return (x == 0u) ? 32u : clz(x);
+}
+
+static inline uint common_prefix(GpuMortonKey a, GpuMortonKey b) {
+    if (a.code != b.code) return clz32(a.code ^ b.code);
+    if (a.body != b.body) return 32u + clz32(a.body ^ b.body);
+    return 64u;
+}
+
+static inline bool key_less(GpuMortonKey a, GpuMortonKey b) {
+    if (a.code != b.code) return a.code < b.code;
+    return a.body < b.body;
+}
+
+static inline uint split3(uint value) {
+    uint x = value & 0x3ffu;
+    x = (x | (x << 16u)) & 0x030000ffu;
+    x = (x | (x << 8u)) & 0x0300f00fu;
+    x = (x | (x << 4u)) & 0x030c30c3u;
+    x = (x | (x << 2u)) & 0x09249249u;
+    return x;
+}
+
+static inline uint morton3d10(uint x, uint y, uint z) {
+    return split3(x) | (split3(y) << 1u) | (split3(z) << 2u);
+}
+
+static inline uint quantize_morton(float value, float min_value, float inv_extent) {
+    if (!(inv_extent > 0.0f)) return 0u;
+    float t = saturate((value - min_value) * inv_extent);
+    return (uint)floor(t * 1023.0f);
+}
+
+static inline bool node_overlaps(
+    device atomic_uint* node_min,
+    device atomic_uint* node_max,
+    uint node_id,
+    float3 qlo,
+    float3 qhi
+) {
+    uint base = node_id * 3u;
+    float3 lo = float3(
+        ordered_to_float(atomic_load_explicit(&node_min[base + 0u], memory_order_relaxed)),
+        ordered_to_float(atomic_load_explicit(&node_min[base + 1u], memory_order_relaxed)),
+        ordered_to_float(atomic_load_explicit(&node_min[base + 2u], memory_order_relaxed))
+    );
+    float3 hi = float3(
+        ordered_to_float(atomic_load_explicit(&node_max[base + 0u], memory_order_relaxed)),
+        ordered_to_float(atomic_load_explicit(&node_max[base + 1u], memory_order_relaxed)),
+        ordered_to_float(atomic_load_explicit(&node_max[base + 2u], memory_order_relaxed))
+    );
+    return qlo.x <= hi.x && qhi.x >= lo.x &&
+           qlo.y <= hi.y && qhi.y >= lo.y &&
+           qlo.z <= hi.z && qhi.z >= lo.z;
+}
+
+static inline uint scan_range_lo(
+    device const GpuMortonKey* keys,
+    uint pivot,
+    uint prefix
+) {
+    uint lo = 0u;
+    uint hi = pivot;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (common_prefix(keys[mid], keys[pivot]) >= prefix) hi = mid;
+        else lo = mid + 1u;
+    }
+    return lo;
+}
+
+static inline uint scan_range_hi(
+    device const GpuMortonKey* keys,
+    uint pivot,
+    uint prefix,
+    uint n
+) {
+    uint lo = pivot;
+    uint hi = n - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1u) >> 1u;
+        if (common_prefix(keys[mid], keys[pivot]) >= prefix) lo = mid;
+        else hi = mid - 1u;
+    }
+    return lo;
+}
+
+static inline uint split_boundary(
+    device const GpuMortonKey* keys,
+    uint range_lo,
+    uint range_hi
+) {
+    GpuMortonKey first = keys[range_lo];
+    uint delta = common_prefix(first, keys[range_hi]);
+    uint left = range_lo;
+    uint right = range_hi;
+    while (left < right) {
+        uint mid = (left + right + 1u) >> 1u;
+        if (common_prefix(first, keys[mid]) > delta) left = mid;
+        else right = mid - 1u;
+    }
+    return left;
+}
+
+kernel void floki_broadphase_sweep_aabb(
+    device const float4* in_position [[buffer(1)]],
+    device const float4* in_orientation [[buffer(2)]],
+    device const float4* in_linear_velocity [[buffer(3)]],
+    device const float4* in_shape_extents [[buffer(5)]],
+    device const uint4* in_shape_params [[buffer(6)]],
+    device const uint4* in_sleep_flags [[buffer(7)]],
+    device float4* rw_aabb_min [[buffer(8)]],
+    device float4* rw_aabb_max [[buffer(9)]],
+    device uint2* rw_aabb_meta [[buffer(10)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.body_count) return;
+    float4 pos = in_position[idx];
+    float4 q = in_orientation[idx];
+    float4 vel = in_linear_velocity[idx];
+    float4 ext4 = in_shape_extents[idx];
+    uint4 sp = in_shape_params[idx];
+    uint4 sf = in_sleep_flags[idx];
+    bool sleeping = ((sf.x & 4u) != 0u) || (sf.y != 0u);
+    float3 p0 = pos.xyz;
+    float3 p1 = p0 + (sleeping ? float3(0.0f) : vel.xyz * params.dt);
+    uint kind = sp.x;
+    float3 ext = float3(ext4.w);
+    if (kind == 1u) {
+        float3 he = ext4.xyz;
+        float3 wx = abs3(quat_rotate(q, float3(1.0f, 0.0f, 0.0f)));
+        float3 wy = abs3(quat_rotate(q, float3(0.0f, 1.0f, 0.0f)));
+        float3 wz = abs3(quat_rotate(q, float3(0.0f, 0.0f, 1.0f)));
+        ext = wx * he.x + wy * he.y + wz * he.z;
+    } else if (kind == 4u) {
+        float radius = ext4.x;
+        float half_height = ext4.y;
+        float3 axis = quat_rotate(q, float3(0.0f, 1.0f, 0.0f)) * half_height;
+        ext = abs3(axis) + float3(radius);
+    } else if (kind == 3u) {
+        ext = float3(1.0e5f);
+    }
+    float m = params.margin;
+    float3 lo = min(p0, p1) - ext - float3(m);
+    float3 hi = max(p0, p1) + ext + float3(m);
+    rw_aabb_min[idx] = float4(lo, 0.0f);
+    rw_aabb_max[idx] = float4(hi, 0.0f);
+    rw_aabb_meta[idx] = uint2(idx, sp.y);
+}
+
+kernel void floki_broadphase_scene_bounds(
+    device const float4* rw_aabb_min [[buffer(8)]],
+    device const float4* rw_aabb_max [[buffer(9)]],
+    device atomic_uint* rw_scene_bounds [[buffer(11)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.body_count) return;
+    float4 lo = rw_aabb_min[idx];
+    float4 hi = rw_aabb_max[idx];
+    atomic_fetch_min_explicit(&rw_scene_bounds[0], float_to_ordered(lo.x), memory_order_relaxed);
+    atomic_fetch_min_explicit(&rw_scene_bounds[1], float_to_ordered(lo.y), memory_order_relaxed);
+    atomic_fetch_min_explicit(&rw_scene_bounds[2], float_to_ordered(lo.z), memory_order_relaxed);
+    atomic_fetch_max_explicit(&rw_scene_bounds[3], float_to_ordered(hi.x), memory_order_relaxed);
+    atomic_fetch_max_explicit(&rw_scene_bounds[4], float_to_ordered(hi.y), memory_order_relaxed);
+    atomic_fetch_max_explicit(&rw_scene_bounds[5], float_to_ordered(hi.z), memory_order_relaxed);
+}
+
+kernel void floki_broadphase_morton_keys(
+    device const float4* rw_aabb_min [[buffer(8)]],
+    device const float4* rw_aabb_max [[buffer(9)]],
+    device atomic_uint* rw_scene_bounds [[buffer(11)]],
+    device GpuMortonKey* rw_keys [[buffer(12)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.body_count) return;
+    float4 lo = rw_aabb_min[idx];
+    float4 hi = rw_aabb_max[idx];
+    float3 center = 0.5f * (lo.xyz + hi.xyz);
+    float min_x = ordered_to_float(atomic_load_explicit(&rw_scene_bounds[0], memory_order_relaxed));
+    float min_y = ordered_to_float(atomic_load_explicit(&rw_scene_bounds[1], memory_order_relaxed));
+    float min_z = ordered_to_float(atomic_load_explicit(&rw_scene_bounds[2], memory_order_relaxed));
+    float max_x = ordered_to_float(atomic_load_explicit(&rw_scene_bounds[3], memory_order_relaxed));
+    float max_y = ordered_to_float(atomic_load_explicit(&rw_scene_bounds[4], memory_order_relaxed));
+    float max_z = ordered_to_float(atomic_load_explicit(&rw_scene_bounds[5], memory_order_relaxed));
+    float inv_x = (max_x > min_x) ? (1.0f / (max_x - min_x)) : 0.0f;
+    float inv_y = (max_y > min_y) ? (1.0f / (max_y - min_y)) : 0.0f;
+    float inv_z = (max_z > min_z) ? (1.0f / (max_z - min_z)) : 0.0f;
+    uint qx = quantize_morton(center.x, min_x, inv_x);
+    uint qy = quantize_morton(center.y, min_y, inv_y);
+    uint qz = quantize_morton(center.z, min_z, inv_z);
+    GpuMortonKey key;
+    key.code = morton3d10(qx, qy, qz);
+    key.body = idx;
+    rw_keys[idx] = key;
+}
+
+kernel void floki_broadphase_bitonic_sort(
+    device GpuMortonKey* rw_keys [[buffer(12)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.sort_count) return;
+    uint partner = idx ^ params.sort_j;
+    if (partner <= idx || partner >= params.sort_count) return;
+    GpuMortonKey a = rw_keys[idx];
+    GpuMortonKey b = rw_keys[partner];
+    bool ascending = ((idx & params.sort_k) == 0u);
+    bool swap = ascending ? key_less(b, a) : key_less(a, b);
+    if (swap) {
+        rw_keys[idx] = b;
+        rw_keys[partner] = a;
+    }
+}
+
+kernel void floki_broadphase_lbvh_build(
+    device const float4* rw_aabb_min [[buffer(8)]],
+    device const float4* rw_aabb_max [[buffer(9)]],
+    device atomic_uint* rw_scene_bounds [[buffer(11)]],
+    device const GpuMortonKey* rw_keys [[buffer(12)]],
+    device GpuLbvhLinks* rw_links [[buffer(13)]],
+    device uint* rw_parents [[buffer(14)]],
+    device atomic_uint* rw_node_min [[buffer(17)]],
+    device atomic_uint* rw_node_max [[buffer(18)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    uint n = params.body_count;
+    if (n == 0u) return;
+    uint total_nodes = 2u * n - 1u;
+    if (idx >= total_nodes) return;
+    if (n == 1u) {
+        uint only_body = rw_keys[0].body;
+        rw_links[0] = GpuLbvhLinks{ 0xffffffffu, only_body };
+        rw_parents[0] = 0u;
+        float4 lo0 = rw_aabb_min[only_body];
+        float4 hi0 = rw_aabb_max[only_body];
+        atomic_store_explicit(&rw_node_min[0], float_to_ordered(lo0.x), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_min[1], float_to_ordered(lo0.y), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_min[2], float_to_ordered(lo0.z), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_max[0], float_to_ordered(hi0.x), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_max[1], float_to_ordered(hi0.y), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_max[2], float_to_ordered(hi0.z), memory_order_relaxed);
+        if (idx == 0u) atomic_store_explicit(&rw_scene_bounds[6], 0u, memory_order_relaxed);
+        return;
+    }
+    if (idx >= n - 1u) {
+        uint leaf = idx - (n - 1u);
+        uint body = rw_keys[leaf].body;
+        float4 lo = rw_aabb_min[body];
+        float4 hi = rw_aabb_max[body];
+        rw_links[idx] = GpuLbvhLinks{ 0xffffffffu, body };
+        uint base = idx * 3u;
+        atomic_store_explicit(&rw_node_min[base + 0u], float_to_ordered(lo.x), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_min[base + 1u], float_to_ordered(lo.y), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_min[base + 2u], float_to_ordered(lo.z), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_max[base + 0u], float_to_ordered(hi.x), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_max[base + 1u], float_to_ordered(hi.y), memory_order_relaxed);
+        atomic_store_explicit(&rw_node_max[base + 2u], float_to_ordered(hi.z), memory_order_relaxed);
+        return;
+    }
+    uint delta = common_prefix(rw_keys[idx], rw_keys[idx + 1u]);
+    uint range_lo = scan_range_lo(rw_keys, idx, delta);
+    uint range_hi = scan_range_hi(rw_keys, idx, delta, params.body_count);
+    uint left_child = (range_lo == idx) ? (n - 1u + range_lo) : split_boundary(rw_keys, range_lo, idx);
+    uint right_child = (idx + 1u == range_hi) ? (n - 1u + idx + 1u) : split_boundary(rw_keys, idx + 1u, range_hi);
+    rw_links[idx] = GpuLbvhLinks{ left_child, right_child };
+    rw_parents[left_child] = idx;
+    rw_parents[right_child] = idx;
+    uint base = idx * 3u;
+    atomic_store_explicit(&rw_node_min[base + 0u], 0xffffffffu, memory_order_relaxed);
+    atomic_store_explicit(&rw_node_min[base + 1u], 0xffffffffu, memory_order_relaxed);
+    atomic_store_explicit(&rw_node_min[base + 2u], 0xffffffffu, memory_order_relaxed);
+    atomic_store_explicit(&rw_node_max[base + 0u], 0u, memory_order_relaxed);
+    atomic_store_explicit(&rw_node_max[base + 1u], 0u, memory_order_relaxed);
+    atomic_store_explicit(&rw_node_max[base + 2u], 0u, memory_order_relaxed);
+    if (idx == 0u) {
+        uint root = split_boundary(rw_keys, 0u, params.body_count - 1u);
+        rw_parents[root] = root;
+        atomic_store_explicit(&rw_scene_bounds[6], root, memory_order_relaxed);
+    }
+}
+
+kernel void floki_broadphase_lbvh_bounds(
+    device const float4* rw_aabb_min [[buffer(8)]],
+    device const float4* rw_aabb_max [[buffer(9)]],
+    device const GpuMortonKey* rw_keys [[buffer(12)]],
+    device const uint* rw_parents [[buffer(14)]],
+    device atomic_uint* rw_node_min [[buffer(17)]],
+    device atomic_uint* rw_node_max [[buffer(18)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint leaf [[thread_position_in_grid]]
+) {
+    uint n = params.body_count;
+    if (leaf >= n) return;
+    uint body = rw_keys[leaf].body;
+    float4 lo = rw_aabb_min[body];
+    float4 hi = rw_aabb_max[body];
+    uint olo_x = float_to_ordered(lo.x);
+    uint olo_y = float_to_ordered(lo.y);
+    uint olo_z = float_to_ordered(lo.z);
+    uint ohi_x = float_to_ordered(hi.x);
+    uint ohi_y = float_to_ordered(hi.y);
+    uint ohi_z = float_to_ordered(hi.z);
+    uint leaf_node = (n - 1u) + leaf;
+    uint p = rw_parents[leaf_node];
+    while (true) {
+        uint base = p * 3u;
+        atomic_fetch_min_explicit(&rw_node_min[base + 0u], olo_x, memory_order_relaxed);
+        atomic_fetch_min_explicit(&rw_node_min[base + 1u], olo_y, memory_order_relaxed);
+        atomic_fetch_min_explicit(&rw_node_min[base + 2u], olo_z, memory_order_relaxed);
+        atomic_fetch_max_explicit(&rw_node_max[base + 0u], ohi_x, memory_order_relaxed);
+        atomic_fetch_max_explicit(&rw_node_max[base + 1u], ohi_y, memory_order_relaxed);
+        atomic_fetch_max_explicit(&rw_node_max[base + 2u], ohi_z, memory_order_relaxed);
+        uint parent = rw_parents[p];
+        if (parent == p) break;
+        p = parent;
+    }
+}
+
+kernel void floki_broadphase_query_pairs(
+    device const float4* rw_aabb_min [[buffer(8)]],
+    device const float4* rw_aabb_max [[buffer(9)]],
+    device const uint2* rw_aabb_meta [[buffer(10)]],
+    device atomic_uint* rw_scene_bounds [[buffer(11)]],
+    device const GpuMortonKey* rw_keys [[buffer(12)]],
+    device const GpuLbvhLinks* rw_links [[buffer(13)]],
+    device const uint* rw_parents [[buffer(14)]],
+    device GpuBroadphasePair* rw_pairs [[buffer(15)]],
+    device atomic_uint* rw_pair_count [[buffer(16)]],
+    device atomic_uint* rw_node_min [[buffer(17)]],
+    device atomic_uint* rw_node_max [[buffer(18)]],
+    constant BroadphaseParams& params [[buffer(0)]],
+    uint leaf [[thread_position_in_grid]]
+) {
+    uint n = params.body_count;
+    if (leaf >= n || n < 2u) return;
+    uint self_body = rw_keys[leaf].body;
+    float4 qlo4 = rw_aabb_min[self_body];
+    float4 qhi4 = rw_aabb_max[self_body];
+    float3 qlo = qlo4.xyz;
+    float3 qhi = qhi4.xyz;
+    uint self_mask = rw_aabb_meta[self_body].y;
+    uint root = atomic_load_explicit(&rw_scene_bounds[6], memory_order_relaxed);
+    uint prev = 0xffffffffu;
+    uint cur = root;
+    bool done = false;
+    while (!done) {
+        GpuLbvhLinks links = rw_links[cur];
+        if (links.left == 0xffffffffu) {
+            uint other = links.right;
+            if (other > self_body && other < n) {
+                if ((self_mask & rw_aabb_meta[other].y) != 0u) {
+                    float4 olo = rw_aabb_min[other];
+                    float4 ohi = rw_aabb_max[other];
+                    if (qlo.x <= ohi.x && qhi.x >= olo.x &&
+                        qlo.y <= ohi.y && qhi.y >= olo.y &&
+                        qlo.z <= ohi.z && qhi.z >= olo.z) {
+                        uint slot = atomic_fetch_add_explicit(&rw_pair_count[0], 1u, memory_order_relaxed);
+                        if (slot < params.pair_capacity) {
+                            GpuBroadphasePair pair;
+                            pair.body_a = self_body;
+                            pair.body_b = other;
+                            rw_pairs[slot] = pair;
+                        }
+                    }
+                }
+            }
+            if (cur == root) done = true;
+            else {
+                prev = cur;
+                cur = rw_parents[cur];
+            }
+        } else if (prev == links.right) {
+            if (cur == root) done = true;
+            else {
+                prev = cur;
+                cur = rw_parents[cur];
+            }
+        } else if (prev == links.left) {
+            uint right = links.right;
+            if (node_overlaps(rw_node_min, rw_node_max, right, qlo, qhi)) {
+                prev = cur;
+                cur = right;
+            } else if (cur == root) done = true;
+            else {
+                prev = cur;
+                cur = rw_parents[cur];
+            }
+        } else {
+            uint left = links.left;
+            if (node_overlaps(rw_node_min, rw_node_max, left, qlo, qhi)) {
+                prev = cur;
+                cur = left;
+            } else {
+                uint right = links.right;
+                if (node_overlaps(rw_node_min, rw_node_max, right, qlo, qhi)) {
+                    prev = cur;
+                    cur = right;
+                } else if (cur == root) done = true;
+                else {
+                    prev = cur;
+                    cur = rw_parents[cur];
+                }
+            }
+        }
+    }
+}
+"""
+
+/// Emit the authored HLSL SM 6.6 broadphase compute translation unit.
+pub fn gpu_broadphase_hlsl_source() -> str {
+    GPU_BROADPHASE_HLSL_SRC.trim()
+}
+
+/// Emit the authored Metal 3 MSL broadphase compute translation unit.
+pub fn gpu_broadphase_metal_source() -> str {
+    GPU_BROADPHASE_MSL_SRC.trim()
+}
