@@ -16,7 +16,7 @@ Use `FrameReceiptRef.partition()` for the half-open 240 Hz tick and 48 kHz sampl
 
 The [binary codec](viewport_wire.blood) writes `FLVP`, version 1 (u8), kind (u8), flags (u16), JSON byte count (u32), then payload byte count (u32). Integers are big endian. Follow those 16 bytes with UTF-8 metadata and the exact binary payload. Flag 1 is an IDR on a motion frame. Reject all other flag bits. Kinds 1 through 6 are Config, Frame, Still, Audio, Discontinuity and End.
 
-Start with Config. Start motion with an IDR. Use independent increasing sequences for motion, stills and audio. After Discontinuity require a new Config with a higher epoch before any further data. End closes the stream. `ViewportDecoder.read` advances the offset by reference and returns at most one owned record. Drain coalesced bytes before passing the next chunk at offset zero. Discard a failed decoder. Call `finish` at EOF.
+Start with Config. Each track starts at or above its configured sequence. Use independent increasing sequences for motion, stills and audio. Start motion with an IDR and require another after a sequence gap. After Discontinuity require a new Config with a higher epoch before any further data. End closes the stream. `ViewportDecoder.read` advances the offset by reference and returns at most one owned record. Drain coalesced bytes before passing the next chunk at offset zero. Discard a failed decoder. Call `finish` at EOF.
 
 The limits are 4 KiB of JSON, 4 MiB per H.264 access unit, 64 MiB per PNG, 256 KiB of stereo PCM and 16,777,216 decoded pixels. C2 must also check codec dimensions and the actual IDR against producer evidence before decoding. The framing tests use synthetic bytes.
 
