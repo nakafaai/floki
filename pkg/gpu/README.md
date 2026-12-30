@@ -345,6 +345,14 @@ blood --frozen check
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native pkg/gpu/solver_dispatch_tests.blood
 ```
 
+### Submit a seam, island or ocean history
+
+[`solver_seam`](solver_seam.blood) accepts the two C43 planar seam drives (0.8 and 3.6 N/m) with the unloaded 20 by 28 mesh. A 128-lane group advances each of 2,400 ordered substeps. Only the 64-byte job view changes. Stage all 45,158,400 node bytes followed by 12,288,000 trace bytes after the final barrier.
+
+[`solver_islands`](solver_islands.blood) binds 1,200 consecutive 32-byte drives to `t0`, a 3,200-byte immutable world to `t1` and 6,259,200 bytes of history to `u0`. The Metal slots are 0 to 2. A 64-lane group advances one tick. Read 1,304 words per frame after the final barrier. Compare the observed timing, geometry and contact colors with an independent reference.
+
+[`solver_ocean`](solver_ocean.blood) takes immutable drive, spectrum and hull buffers. Each of 1,200 ticks uses the same 32-byte drive view for N row groups, N column groups and one vessel group, with 64 lanes and a storage barrier per pass. Metal slots 3 to 8 correspond to `t0` through `t2` and `u0` through `u2`. Stage the history after pass 3,600. Each frame has 128 binary32 words plus N² heights. At N = 256 the readback contains 315,187,200 bytes.
+
 ### Submit a particle batch
 
 Select `each_tick` when the order of every free slot matters. A full history checks each untouched stack entry against the preceding tick, even when a child consumes the entry. A final-only capture proves the order of newly released slots and the initial free stack if earlier ticks never spawned a particle. It cannot reconstruct an older stack after unrecorded births and deaths.
