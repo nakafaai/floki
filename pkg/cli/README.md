@@ -513,6 +513,31 @@ The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and c
 
 The [spray camera](showcase_physics_spray.blood) retreats inside the E03 jet. Every active slot becomes a water sphere with a five millimetre radius. The [catch bench](showcase_physics_spray_bed.blood) uses the solver’s collision plane. Aperture, focus and the true size of those spheres control passage between the two middle columns. Side diffusers and curved tubes in the [optical bay](showcase_physics_lab.blood) register in the reflected and refracted paths. Only moving droplets seed the unresolved mist. The camera accelerates as the jets reach their final rows, then shifts focus to the beads that settle on the plate. A [full trajectory check](showcase_physics_fan_tests.blood) measures pupil clearance, projected radius and blur at every exposure.
 
+### Capture a physics preview
+
+Use `showcase physics tile` to photograph a single chapter at 800 × 450. Each output keeps the source frame number, including the first frame. The camera steps by two source frames for each new exposure. A full chapter yields 60 distinct frames over four seconds at 15 fps. For a five-second slow-motion study, display the same exposures at 12 fps.
+
+```sh
+floki showcase physics plan loads.json
+floki showcase physics tile loads.json --plan-sha256 PLAN optics frames 120 60 16 --enable-hardware 0
+floki showcase physics check loads.json --plan-sha256 PLAN optics frames 120 --receipt-sha256 RECEIPT
+```
+
+Use the digest printed by `plan` and the receipt digest from the first output row. Choose an even starting frame, a positive count within one chapter, an existing output directory and 16 samples per pixel. The four shutter phases each cover the entire gate in one DXR submission. A version 4 receipt identifies a preview. The master conformer accepts only full-resolution negatives.
+
+| First frame | Study |
+| ---: | --- |
+| 0 | C43. A sewn coupon opens under tension. |
+| 120 | S01 variation. A lubricated rubber sample compresses between steel dies. |
+| 240 | O08. A launch cuts across the swell. |
+| 360 | V02. A steel witness shoe marks braking slip beside the tire. |
+| 480 | R07. A loaded span loses its bonds. |
+| 600 | E03. Jets scatter against the catch plate. |
+
+The [sliding press](showcase_tile_press.blood) uses the S01 mesh topology with a narrower specimen and a free base in the horizontal plane. The reduced incompressible elastic model couples axial compression to lateral expansion. The platen closes from a clear gap to 50 mm, holds and retracts. The specimen rings down under its own restoring force. Its receipt hashes the new stroke history. The original bonded S01 trial and its audit remain independent. The brake shoe and hot chips visualize slip without applying a second force to the wheel.
+
+### Capture a rescue frame
+
 Here is a single frame of the rescue. Replace `PLAN`, `RECEIPT`, `SOUND` and `MANIFEST` with the respective SHA-256 values. Use an existing frame directory, the five reviewed shader binaries and their sources and reflections in `optics`, and both directories of [credited recordings](../../docs/showcase/CREDITS.md). The last operand on each hardware command selects the DXGI adapter.
 
 ```sh
@@ -650,7 +675,7 @@ The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Obj
 
 The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. It checks both camera clocks and the first sample of each contact against the same exposure.
 
-The [three animated loops](../../docs/showcase.md#continuous-loops) each have an exact WebP path and Git blob pin. To replace one, inspect the decoded 4K master and the preview across frame 79 into frame 0, verify all 80 pictures and the endless repeat setting, then compare `git hash-object -- docs/assets/floki-signal.webp` with the corresponding entry in [the source inventory](source_audit.blood). Use the matching filename for each film. The audit rejects swapped pins and unknown paths.
+The [three animated loops](../../docs/showcase.md#continuous-loops) each have an exact WebP path and Git blob pin. To replace one, inspect the decoded 4K master and the preview across frame 79 into frame 0, verify all 80 pictures and the endless repeat setting, then compare `git hash-object -- docs/assets/floki-signal.webp` with the corresponding entry in [the source inventory](source_audit.blood). Use the matching filename for each film. The audit rejects swapped pins and unknown paths. Apply the same review to all 60 frames of each [physics study](../../docs/showcase.md#physics-studies), including the start of the next trial.
 
 The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
 

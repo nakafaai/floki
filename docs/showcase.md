@@ -18,7 +18,22 @@ The ram descends between copper collars. A steel impact marks first contact at 0
 
 The courier ducks twice under a suspended block while the painted drum turns once. A scuff precedes each crossing. The latch sounds at 1.00 and 2.33 seconds. Behind the gate, wind moves the sails, pennants and water.
 
-The three longer programs below use the same worlds. Their transcripts describe the complete edits.
+## Physics studies
+
+The [six previews](../README.md#physics) show what happens at contact. Each plays 60 forward exposures in five seconds. The camera samples the four-second experiment every 16 simulation ticks. The high-speed shutter for stone and spray keeps particles sharp through the impact. A tear or a broken bond stays broken until the study restarts.
+
+| Study | What to watch |
+| --- | --- |
+| [Cloth tear](assets/physics/cloth-tear.webp) | The red seam parts before the camera pulls back to reveal the grips. |
+| [Studio Press](assets/physics/studio-press.webp) | A 200 mm specimen flattens to 50 mm. The sides double in width and the rubber rebounds past its resting height. |
+| [Bow wave](assets/physics/ocean-bow.webp) | Two hulls meet the same swell at different times. |
+| [Wheel lock](assets/physics/vehicle-brake.webp) | The tire slows while the road still runs beneath it. A steel shoe traces the slip in sparks. |
+| [Span fracture](assets/physics/rigid-break.webp) | The load breaks the span. Look for fragments moving away from each impact. |
+| [Spray impact](assets/physics/spray-fan.webp) | Droplets cross the light, hit the deck and bounce. |
+
+The [preview camera](../pkg/cli/README.md#capture-a-physics-preview) uses DXR at 800 × 450 with 16 samples per pixel. The press integrates a single axial mode on the host. Horizontal stretch follows from volume conservation. The [original 4K film](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4) uses a bonded fender and a shorter stroke. The rescue and courier previews run at half speed for a closer look.
+
+The transcripts below cover the three longer films with sound.
 
 ## The Last Signal
 
