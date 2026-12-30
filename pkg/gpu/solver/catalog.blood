@@ -1,71 +1,5 @@
 namespace floki_gpu
 
-// Each recipe binds a fixed set of resources and an ordered tick schedule.
-// The particle network and XPBD have separate protocols.
-@derive(Copy, Eq)
-priv enum SolverRecipe { Seam, Islands, Ocean, TetSoft, PileRigid, DamFluid, PlumePyro, Vehicle }
-
-priv fn solver_recipe(kernel: SolverKernel) -> Option<SolverRecipe> {
-    match kernel {
-        .Seam => .Some(.Seam),
-        .Islands => .Some(.Islands),
-        .OceanRows | .OceanColumns | .OceanVessel => .Some(.Ocean),
-        .TetForce | .TetPredict | .TetResolve => .Some(.TetSoft),
-        .PileStep => .Some(.PileRigid),
-        .DamClear | .DamScatter | .DamGrid | .DamGather | .DamObserve => .Some(.DamFluid),
-        .PlumeStep | .PlumeObserve => .Some(.PlumePyro),
-        .VehicleStep => .Some(.Vehicle),
-        .Sentinel | .Emit | .Simulate | .Compact | .Children | .PrepareSort | .Bitonic | .Indirect | .Cloth => .None,
-    }
-}
-
-priv struct SolverResource {
-    name: str
-    slot: u64
-    stride: u64
-    bytes: u64
-    kind: SolverKind
-    supplied: bool = false
-    output: bool = false
-    row: u64 = 0
-    view: u64 = 0
-}
-
-priv struct SolverStage {
-    kernel: SolverKernel
-    groups: u32 = 1
-    slots: Vec<u64>
-}
-
-priv struct SolverLayout {
-    ticks: u64 = 1200
-    first_tick: u64 = 1
-    substeps: u64 = 1
-    ping_pong: bool = false
-    resources: Vec<SolverResource>
-    stages: Vec<SolverStage>
-}
-
-@derive(Copy)
-priv struct SolverShape {
-    axis: u64 = 8
-    nodes: u64 = 1
-    cells: u64 = 1
-    ticks: u64 = 1200
-    first_tick: u64 = 1
-    bodies: u64 = 1
-    width: u64 = 1
-}
-
-priv fn solver_word(bytes: [u8], word: u64) -> u64 {
-    binary_word(bytes, word * 4)
-}
-
-priv fn solver_signed_word(bytes: [u8], word: u64) -> i64 {
-    let value = binary_word(bytes, word * 4)
-    if value > 2147483647 { value.to_i64() - 4294967296 } else { value.to_i64() }
-}
-
 priv fn solver_recipe_shape_layout(recipe: SolverRecipe, shape: SolverShape) -> SolverLayout {
     match recipe {
         .Seam => seam_layout(),
@@ -159,13 +93,6 @@ priv fn solver_recipe_supplied(layout: SolverLayout) -> u64 {
     count
 }
 
-priv fn solver_layout_slot(layout: SolverLayout, slot: u64) -> u64 fails { SolverError } {
-    for i in 0..layout.resources.len() {
-        if layout.resources[i].slot == slot { return i }
-    }
-    fail .Schedule
-}
-
 priv fn solver_recipe_name(recipe: SolverRecipe, slot: u64) -> str {
     let layout = solver_recipe_layout(recipe)
     for i in 0..layout.resources.len() {
@@ -224,19 +151,6 @@ priv fn solver_recipe_readback(recipe: SolverRecipe, plan: SolverPlan, raw: [u8]
     }
 }
 
-priv fn solver_poison(bytes: [u8]) -> bool {
-    if bytes.len % 8 != 0 { return false }
-    for i in 0..bytes.len / 8 {
-        if std.bytes.load_u64_le(bytes, i * 8) != std.u64.MAX { return false }
-    }
-    true
-}
-
-priv fn solver_zero(bytes: [u8]) -> bool {
-    for b in bytes { if b != 0 { return false } }
-    true
-}
-
 // A snapshot is taken after the last stage of its tick. A single resident
 // state can be observed at each barrier without rebinding the next input.
 priv fn solver_recipe_outputs(recipe: SolverRecipe, layout: SolverLayout, every_tick: bool)
@@ -267,10 +181,8 @@ priv fn solver_recipe_graph(recipe: SolverRecipe, target: ShaderTarget, move sou
     let layout = solver_recipe_shape_layout(recipe, shape)
     let supplied = solver_recipe_supplied(layout)
     if uploads.len() != supplied { fail .Size }
-    let rows = layout.ticks * layout.substeps
-    if rows == 0 || layout.substeps == 0 || layout.stages.is_empty() { fail .Size }
+    let cycle = solver_cycle(layout)?
     let sizes = [r.bytes for r in layout.resources]
-    let passes = rows * layout.stages.len()
     let outputs = solver_recipe_outputs(recipe, layout, every_tick)?
     let last = outputs[outputs.len() - 1]
     let readback_bytes = last.offset + last.bytes
@@ -288,35 +200,11 @@ priv fn solver_recipe_graph(recipe: SolverRecipe, target: ShaderTarget, move sou
         if resource.supplied || resource.kind != .Storage { fail .Size }
         buffers.push(solver_buffer(.Storage, resource.stride, Vec.filled<u8>(resource.bytes, 0xff)))
     }
-    let kernels = Vec.with_capacity<SolverKernel>(layout.stages.len())
-
-    for program in 0..layout.stages.len() { kernels.push(layout.stages[program].kernel) }
     let plan = SolverPlan {
-        target, source, source_digest, buffers, outputs, committed, readback_bytes, kernels,
-        passes: Vec.with_capacity<SolverPass>(passes),
-        bindings: Vec.with_capacity<SolverBinding>(passes * layout.resources.len()),
+        target, source, source_digest, buffers, outputs, committed, readback_bytes,
+        kernels: [], passes: [], bindings: [],
     }
-    for row in 0..rows {
-        for program in 0..layout.stages.len() {
-            let stage: view SolverStage = layout.stages[program]
-            let first = plan.bindings.len()
-            for slot in stage.slots {
-                let resource_index = solver_layout_slot(layout, slot)?
-                let resource: view SolverResource = layout.resources[resource_index]
-                let buffer = if layout.ping_pong && resource_index < 2 { resource_index ^ (row & 1) } else { resource_index }
-                let offset = if resource.row != 0 { row * resource.row } else { 0u64 }
-                let bytes = if resource.row != 0 {
-                    if resource.view != 0 { resource.view } else { resource.bytes }
-                } else { resource.bytes }
-                plan.bindings.push(SolverBinding { slot, buffer, offset, bytes })
-            }
-            plan.passes.push(SolverPass {
-                program, tick: layout.first_tick + row / layout.substeps,
-                grid: IndirectDispatchArgs { x: stage.groups, y: 1, z: 1 },
-                first, end: plan.bindings.len(),
-            })
-        }
-    }
+    solver_expand(layout, cycle, mut plan)
     solver_seal(move plan)?
 }
 
@@ -325,39 +213,13 @@ priv fn solver_recipe_graph(recipe: SolverRecipe, target: ShaderTarget, move sou
 priv fn solver_recipe_schedule(recipe: SolverRecipe, plan: SolverPlan) fails { SolverError } {
     if plan.buffers.is_empty() { fail .Size }
     let layout = solver_recipe_layout_from_buffers(recipe, plan.buffers.view_of())?
-    let programs = layout.stages.len()
-    let rows = layout.ticks * layout.substeps
-    if programs == 0 || rows == 0 || layout.substeps == 0 { fail .Schedule }
-    if plan.kernels.len() != programs || plan.passes.len() != rows * programs ||
-        plan.buffers.len() != layout.resources.len() { fail .Schedule }
+    if plan.buffers.len() != layout.resources.len() { fail .Schedule }
+    solver_check_cycle(layout, plan)?
     let history = (recipe == .TetSoft || recipe == .PileRigid) && plan.outputs.len() > 1
     if plan.outputs != solver_recipe_outputs(recipe, layout, history)? { fail .Readback }
     for i in 0..layout.resources.len() {
         let r: view SolverResource = layout.resources[i]
         let b: view SolverBuffer = plan.buffers[i]
         if b.bytes != r.bytes || b.stride != r.stride || b.kind != r.kind { fail .Size }
-    }
-    for index in 0..plan.passes.len() {
-        let pass = plan.passes[index]
-        let row = index / programs
-        let program = index % programs
-        let stage: view SolverStage = layout.stages[program]
-        if pass.program != program || plan.kernels[program] != stage.kernel ||
-            pass.tick != layout.first_tick + row / layout.substeps ||
-            pass.grid.x != stage.groups || pass.grid.y != 1 || pass.end > plan.bindings.len() ||
-            pass.first >= pass.end || pass.end - pass.first != stage.slots.len() { fail .Schedule }
-        for j in 0..stage.slots.len() {
-            let slot = stage.slots[j]
-            let v = plan.bindings[pass.first + j]
-            let resource_index = solver_layout_slot(layout, slot)?
-            let resource: view SolverResource = layout.resources[resource_index]
-            let buffer = if layout.ping_pong && resource_index < 2 { resource_index ^ (row & 1) } else { resource_index }
-            if v.slot != slot || v.buffer != buffer { fail .Binding }
-            let offset = if resource.row != 0 { row * resource.row } else { 0u64 }
-            let bytes = if resource.row != 0 {
-                if resource.view != 0 { resource.view } else { resource.bytes }
-            } else { resource.bytes }
-            if v.offset != offset || v.bytes != bytes { fail .Binding }
-        }
     }
 }
