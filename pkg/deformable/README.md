@@ -44,7 +44,7 @@ The [planar membrane](fracture_panel.blood) tracks strain and mass as each edge 
 
 ### Planar IPC solve
 
-[`planar_seam_hlsl` and `planar_seam_metal`](ipc_kernels.blood) generate the same `floki_ipc_planar_seam` operation. Each dispatch advances one 1/480 s substep with one group of **128 × 1 × 1** threads. HLSL declares this size and Metal requires the host to supply it. Both kernels stride by 128 and reduce all 128 contributions. Rebind only the job row, issue a storage barrier after each pass and retain both outputs across command batches. Use strict floating point and disable fast math. The two pin targets are the midpoint from the tick start and the drive endpoint. Both coordinates in the sheet plane remain free on all unpinned vertices.
+[`planar_seam_hlsl` and `planar_seam_metal`](ipc_kernels.blood) generate the same `floki_ipc_planar_seam` operation. Each dispatch advances one 1/480 s substep with one group of **128 × 1 × 1** threads. HLSL declares this size and Metal requires the host to supply it. Both kernels stride by 128 and reduce all 128 contributions. The admitted grid and clock use exactly 28 cells per metre and 480 substeps per second. The shader uses these integer scales for the strain, inertial term and velocity to avoid taking reciprocals of rounded single-precision intervals. Rebind only the job row, issue a storage barrier after each pass and retain both outputs across command batches. Use strict floating point and disable fast math. The two pin targets are the midpoint from the tick start and the drive endpoint. Both coordinates in the sheet plane remain free on all unpinned vertices.
 
 | Buffer | HLSL | Metal | Bytes per element | Elements |
 | --- | --- | --- | ---: | ---: |

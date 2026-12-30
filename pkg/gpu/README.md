@@ -351,7 +351,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 ### Submit a seam, island or ocean history
 
-[`solver_seam`](solver_seam.blood) accepts the two C43 planar seam drives (0.8 and 3.6 N/m) with the unloaded 20 by 28 mesh. A 128-lane group advances each of 2,400 ordered substeps. Only the 64-byte job view changes. Stage all 45,158,400 node bytes followed by 12,288,000 trace bytes after the final barrier.
+[`solver_seam`](solver_seam.blood) accepts the two C43 planar seam drives (0.8 and 3.6 N/m) with the unloaded 20 by 28 mesh. A 128-lane group advances each of 2,400 ordered substeps. Only the 64-byte job view changes. The two job digests fix the grid spacing at 1/28 m and the step at 1/480 s. Stage all 45,158,400 node bytes followed by 12,288,000 trace bytes after the final barrier.
 
 [`solver_islands`](solver_islands.blood) binds 1,200 consecutive 32-byte drives to `t0`, a 3,200-byte immutable world to `t1` and 6,259,200 bytes of history to `u0`. The Metal slots are 0 to 2. A 64-lane group advances one tick. Read 1,304 words per frame after the final barrier. Compare the observed timing, geometry and contact colors with an independent reference.
 
