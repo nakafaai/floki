@@ -18,9 +18,15 @@ Run `floki torture list` for the ordered JSON catalog of [physics cases](../veri
 
 The [geometric checks](torture_cloth_sweeps.blood) sweep nonincident vertices and edges over linear tick paths. The [controls](torture_cloth_tests.blood) accept the untouched sheet and reject a folded corner passing through an interior face, even when both endpoints are clear. These CPU checks cover the 1 mm penetration limit, strain, pin motion, mass and profile symmetry. Tearing, self-contact response and device measurements require separate tests.
 
+During each active tick the [contact measurement](torture_cloth_metrics.blood) includes both endpoints and the moving triangle faces between them. The solver subdivides each linear path until a sampled depth is within 0.00001 mm of the peak. A separate geometric bound must certify the 1 mm limit. An interval still unresolved after 16 subdivisions fails verification.
+
 ## Built-in module help
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
+
+## Replay the signal house escape
+
+In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
 
 ## Replay Tide Tower offline
 
@@ -68,6 +74,10 @@ ffmpeg -nostdin -hide_banner -nostats -i ../tower-audio/mix.wav -af "ebur128=pea
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
+
+## Reroute a district workforce
+
+In the [district simulation](proof_delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof_delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof_delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
 
 ## Inspect a forest take
 
@@ -286,6 +296,10 @@ For `mineral_reflection`, the [camera control](solar_check.blood) places black s
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
+## Follow a tow release with two cameras
+
+[The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
+
 ## Reproduce a five-second film study
 
 A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
@@ -338,6 +352,10 @@ floki abba plan APPROVAL.json IMAGES
 floki abba trace PLAN.json LEGS --plan-sha256 SHA256
 floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 --trace-sha256 SHA256 --review-sha256 SHA256
 ```
+
+## Mix the recorded harbor cues
+
+The [sound mixer](showcase_sound.blood) places the machinery, water and Foley stems on the same 48 kHz stereo clock as the rescue. At frame 270, the hook and relay meet at stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the float master for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
 
 ## Encode a Windows test pair
 

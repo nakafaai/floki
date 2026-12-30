@@ -1,0 +1,138 @@
+namespace floki_cli
+
+priv const DELTA_UNITS: u64 = 10_000
+priv const DELTA_TURN: u64 = 8
+
+priv fn delta_unit(index: u64, x: i64, z: i64) -> floki_netcode.RtsUnit {
+    floki_netcode.RtsUnit {
+        unit_id: (index + 1).to_u32(), owner_id: (index / 5000).to_u16(),
+        pos_x_mm: x, pos_z_mm: z, target_x_mm: x, target_z_mm: z, speed_mm_per_tick: 70,
+    }
+}
+
+priv fn delta_muster(seed: u64) -> floki_netcode.RtsWorld {
+    let stream = floki_core.Seed { state: seed }
+    let units = Vec.with_capacity<floki_netcode.RtsUnit>(DELTA_UNITS)
+    for i in 0..DELTA_UNITS {
+        let x = 1500 + (i % 100) * 100 + stream.next() % 80
+        let z = 21000 + (i / 100) * 100 + stream.next() % 80
+        units.push(delta_unit(i, x.to_i64(), z.to_i64()))
+    }
+    floki_netcode.RtsWorld { units: move units }
+}
+
+priv fn delta_positions(world: floki_netcode.RtsWorld) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(4 * world.units.len())
+    for unit in world.units {
+        bytes.push_u16_le(unit.pos_x_mm.to_u16())
+        bytes.push_u16_le(unit.pos_z_mm.to_u16())
+    }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct DeltaWork {
+    priv north: u64 = 0
+    priv direct: u64 = 0
+    priv assigned: u64 = 0
+    priv working: u64 = 0
+    priv worker_ticks: u64 = 0
+}
+
+@derive(Copy)
+priv struct DeltaWorker {
+    priv crossed: bool = false
+    priv assigned: bool = false
+}
+
+priv struct DeltaOrders {
+    priv first: Vec<floki_netcode.RtsCommand> = []
+    priv second: Vec<floki_netcode.RtsCommand> = []
+    priv workers: Vec<DeltaWorker> = Vec.filled<DeltaWorker>(DELTA_UNITS, DeltaWorker {})
+    priv flow: Vec<floki_ai_nav.FlowUnit> = []
+    priv work: DeltaWork = DeltaWork {}
+}
+
+// Each peer issues orders for its own division. Flow predicts just one turn
+// from the committed positions. Only RtsWorld integrates the 240 Hz clock.
+priv fn delta_steer(mut orders: DeltaOrders, world: floki_netcode.RtsWorld,
+    field: floki_ai_nav.FlowField, district: DeltaPlot) fails { floki_core.FlokiError } {
+    orders.first.clear()
+    orders.second.clear()
+    orders.flow.clear()
+    for unit in world.units {
+        let position = floki_ai_nav.v2(unit.pos_x_mm.to_f64() / 1000.0, unit.pos_z_mm.to_f64() / 1000.0)
+        if field.is_world_blocked(position) { fail .Invalid { field: "delta.water" } }
+        orders.flow.push(floki_ai_nav.FlowUnit { position })
+    }
+    let _ = floki_ai_nav.step_flow_units(field, mut orders.flow, 16.2, DELTA_TURN.to_f64() / 240.0)?
+    orders.work.working = 0
+    for i in 0..world.units.len() {
+        let unit = world.units[i]
+        if !orders.workers[i].crossed && unit.pos_x_mm >= 30000 {
+            // At most 560 mm can be covered in a turn, so this sample must
+            // still be on the span, even for the fastest crossing.
+            if unit.pos_x_mm >= 36000 { fail .Invalid { field: "delta.crossing" } }
+            if unit.pos_z_mm < 12000 { orders.work.north += 1 } else { orders.work.direct += 1 }
+            orders.workers[i].crossed = true
+        }
+        if orders.workers[i].assigned {
+            if !unit.moving { orders.work.working += 1 }
+            continue
+        }
+        let target = orders.flow[i].position
+        let x = (target.x * 1000.0 + 0.5).to_i64()
+        let z = (target.y * 1000.0 + 0.5).to_i64()
+        if field.integration_at(unit.pos_x_mm.to_u64() / 1000, unit.pos_z_mm.to_u64() / 1000) == 0 {
+            // Fill the site in arrival order, breaking simultaneous arrivals
+            // by stable unit ID. The last leg stays inside the district.
+            if !orders.workers[i].crossed { fail .Invalid { field: "delta.arrival" } }
+            let slot = orders.work.assigned
+            x = (district.x * 1000 + (slot % 100) * 100 + 50).to_i64()
+            z = (district.z * 1000 + (slot / 100) * 100 + 50).to_i64()
+            orders.workers[i].assigned = true
+            orders.work.assigned += 1
+        }
+        let command = floki_netcode.RtsCommand {
+            player_id: unit.owner_id, turn: world.tick / DELTA_TURN, command_seq: unit.unit_id,
+            unit_start_id: unit.unit_id, unit_end_id: unit.unit_id + 1,
+            kind: .Move { target_x_mm: x, target_z_mm: z },
+        }
+        if unit.owner_id == 0 { orders.first.push(command) } else { orders.second.push(command) }
+    }
+}
+
+priv struct DeltaPeers {
+    priv first: floki_netcode.LockstepSession
+    priv second: floki_netcode.LockstepSession
+    priv replica: floki_netcode.RtsWorld
+}
+
+// The sessions have zero input delay and no pending commands at a save.
+// Session turns are relative to the connection. World ticks are absolute.
+priv fn delta_peers(world: floki_netcode.RtsWorld) -> DeltaPeers fails { floki_core.FlokiError } {
+    DeltaPeers {
+        first: floki_netcode.LockstepSession.new(2, 0, DELTA_TURN, 0)?,
+        second: floki_netcode.LockstepSession.new(2, 1, DELTA_TURN, 0)?,
+        replica: world.clone(),
+    }
+}
+
+priv fn delta_advance(mut peers: DeltaPeers, mut world: floki_netcode.RtsWorld,
+    orders: DeltaOrders) -> str fails { floki_core.FlokiError } {
+    let left = peers.first.queue_local_commands(orders.first.view_of())?
+    let right = peers.second.queue_local_commands(orders.second.view_of())?
+    peers.first.receive_turn_batch(right)?
+    peers.second.receive_turn_batch(left)?
+    let .Executed { turn, commands_applied, ticks_executed, state_blake3_hex } =
+        peers.first.try_step_turn(mut world) else { fail .Invalid { field: "delta.stall" } }
+    let remote = peers.second.try_step_turn(mut peers.replica)
+    let .Executed { state_blake3_hex: peer_hash, .. } = remote else {
+        fail .Invalid { field: "delta.peer_stall" }
+    }
+    if ticks_executed != DELTA_TURN || commands_applied != orders.first.len() + orders.second.len() ||
+        peers.first.verify_peer_turn_hash(turn, peer_hash)?.is_some() {
+        fail .Invalid { field: "delta.consensus" }
+    }
+    state_blake3_hex
+}
