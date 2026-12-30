@@ -12,6 +12,12 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, zero `std.Uns
 - **Scene builders and CPU oracle (`scene.blood`):** `Vis3dScene` tightly packed `f32x3` triangle streams (`push_tri`, `push_quad`, `push_poly`, `push_box`, `push_ellipsoid`, `push_capsule`), binary upload packers, and a deterministic CPU Moller-Trumbore reference tracer (`trace_ray`, `trace_pixel_msaa4`).
 - **Canonical GPU shader sources (`shaders.blood`):** `HLSL_RAYQUERY_CS65` (`cs_6_5`, entry `floki_vis_rayquery`), `HLSL_FALLBACK_CS51` (`cs_5_1`, entry `floki_vis_fallback`), and `MSL_FALLBACK_KERNEL` (Metal 3 compute, entry `floki_vis_fallback`).
 
+## Fitted surfaces
+
+[SurfaceTable](surface.blood) assigns dense slots in unsigned (hi, lo) order. Build the camera-independent scene with parent IDs and bind one contiguous primitive range per chart. Binding rejects duplicate names, gaps, overlaps, mismatched parents and invalid ranges before modifying metadata. Share the table across camera views with identical topology. Record `surfaces.digest()` with each readback.
+
+Only uncut geometric occluders use `solid: true`. Other supports need painted coverage. Give separate folds of one chart disjoint patch ranges. Use `table.tag(id, first, count, role)` for a zero-based absolute triangle range. At byte 16 the tag holds the chart slot. At byte 24 the binding is the first triangle plus one. At byte 28 the upper 28 bits hold the count and the low nibble selects fill (1), detail (2), silhouette (3), seam (4) or transparency (5). A hit witness is the triangle index plus one. Slot and witness zero both mean miss. An analytical depth comparison never accepts a path solely on matching IDs.
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:
