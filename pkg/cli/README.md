@@ -135,6 +135,10 @@ The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apar
 
 Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station_report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
 
+## Check a fast crossing
+
+The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through a tensioned sheet. [Independent sweeps](torture_impact_sweeps.blood) examine the passage between samples. Preserve the actual last row of each [device batch](torture_impact_device.blood) as the next input. Each batch covers up to 32 ticks.
+
 ## Inspect a scene without a GPU
 
 ```sh
