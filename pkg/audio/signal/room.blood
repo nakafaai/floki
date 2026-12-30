@@ -1,0 +1,408 @@
+/// Prepare energy-normalized impulses, convolve full sends and measure active speech.
+namespace floki_audio
+
+/// Canonical voice leveling targets, dBFS.
+pub const VOICE_SPEECH_DBFS: f64 = -19.0f64
+pub const VOICE_HUSH_DBFS: f64 = -22.5f64
+pub const VOICE_LOUD_DBFS: f64 = -14.0f64
+
+/// Trailing breath fade on every voice take.
+pub const VOICE_BREATH_OUT_SEC: f64 = 0.22f64
+
+/// Default voice high-pass corner, Hz.
+pub const VOICE_DEFAULT_HP_HZ: f64 = 70.0f64
+
+/// Place a recording on the existing full-length room send. Do not cut
+/// the impulse at a camera cut or restart the recording when a door moves.
+/// Preserve the onset, fades, authored filter ceiling and score buses.
+pub fn place_room_recording(
+    mut cue: MixCue, listener: RoomListener, source: math.Vec3, route: RoomRoute,
+) -> () fails { RoomFault } {
+    let bus = resolve_cue_bus(cue)
+    if cue.buffer.sample_rate != SAMPLE_RATE || cue.buffer.samples.is_empty()
+        || cue.buffer.samples.len() % 2 != 0 || !cue.buffer.all_finite() || !std.f64.is_finite(cue.gain_db)
+        || !std.f64.is_finite(cue.at_sec) || !std.f64.is_finite(cue.from_sec) || !std.f64.is_finite(cue.dur_sec)
+        || cue.at_sec < 0.0 || cue.from_sec < 0.0 || cue.dur_sec <= 0.0
+        || cue.from_sec * SAMPLE_RATE.to_f64() >= cue.buffer.frames().to_f64()
+        || !std.f64.is_finite(cue.lp_hz) || !std.f64.is_finite(cue.room_wet_db)
+        || !std.f32.is_finite(cue.room_wet) || bus == .Music || bus == .Sting
+        || (route != .Narrator && !cue.room_name.is_empty() && cue.room_name != "room")
+        || (route == .Narrator) != cue.is_narrator || (route == .Narrator && bus != .Voice) {
+        fail .Recording
+    }
+    let path = listener.path(source, route)?
+    cue.pan = path.profile.stereo_pan
+    if route == .Narrator {
+        cue.room_name = ""
+        cue.room_wet_db = -99.0
+        cue.room_wet = 0.0
+        return
+    }
+    cue.gain_db += path.gain_db
+    let air = path.profile.lp_cutoff_hz.to_f64()
+    cue.lp_hz = if cue.lp_hz > 20.0 { std.num.min(cue.lp_hz, air) } else { air }
+    let authored = resolve_cue_wet_db(cue)
+    let wet = 20.0 * std.f64.log10(path.profile.wet_mix.to_f64())
+    cue.room_name = "room"
+    cue.room_wet_db = if authored > -60.0 { std.num.min(authored, wet) } else { wet }
+    cue.room_wet = 0.0
+}
+
+/// Compute `max(L2(ir_l), L2(ir_r))` where `L2(x) = sqrt(sum(x[i]^2))`.
+/// Under FFmpeg `afir=irnorm=2:irlink=1`, every prepared room IR has `ir_l2_norm_max <= 1.0`.
+pub fn ir_l2_norm_max(ir_l: [f32], ir_r: [f32]) -> f64 {
+    let el: f64 = 0.0f64
+    let er: f64 = 0.0f64
+    for i in 0..ir_l.len() {
+        let v = ir_l[i].to_f64()
+        el += v * v
+    }
+    for i in 0..ir_r.len() {
+        let v = ir_r[i].to_f64()
+        er += v * v
+    }
+    let emax = if el > er { el } else { er }
+    std.f64.sqrt(emax)
+}
+
+/// Scale stereo IR channels in place to unit max-channel L2 norm (`afir=irnorm=2:irlink=1`).
+pub fn normalize_ir_l2_pair(ir_l: [f32], ir_r: [f32]) -> (Vec<f32>, Vec<f32>) {
+    let norm = ir_l2_norm_max(ir_l, ir_r)
+    let scale = if norm > 1.0e-12f64 { (1.0f64 / norm).to_f32() } else { 1.0f32 }
+    let out_l: Vec<f32> = Vec.with_capacity<f32>(ir_l.len())
+    let out_r: Vec<f32> = Vec.with_capacity<f32>(ir_r.len())
+    for i in 0..ir_l.len() { out_l.push(ir_l[i] * scale) }
+    for i in 0..ir_r.len() { out_r.push(ir_r[i] * scale) }
+    (move out_l, move out_r)
+}
+
+/// Prepare a sliced stereo room impulse in three steps.
+/// 1) Clamp length to `dur_sec` at `buf.sample_rate`,
+/// 2) Linear fade-out over the last 40% (`0.6 * dur .. dur`),
+/// 3) Energy-normalize with `irnorm=2:irlink=1` (`max(L2_L, L2_R) = 1.0`).
+pub fn prepare_room_ir(buf: audio.Buffer, dur_sec: f64) -> (Vec<f32>, Vec<f32>) {
+    let frames = buf.frames()
+    if frames == 0u64 {
+        return ([], [])
+    }
+    let sr_f = if buf.sample_rate > 0u32 { buf.sample_rate.to_f64() } else { SAMPLE_RATE.to_f64() }
+    let cap_n = if dur_sec > 0.01f64 { std.f64.round(dur_sec * sr_f).to_u64() } else { frames }
+    let n = if cap_n < frames { cap_n } else { frames }
+    if n == 0u64 {
+        return ([], [])
+    }
+    let fade_start = std.f64.round(n.to_f64() * 0.6f64).to_u64()
+    let fade_len = if n > fade_start { (n - fade_start).to_f64() } else { 1.0f64 }
+    let ir_l: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ir_r: Vec<f32> = Vec.with_capacity<f32>(n)
+    let el: f64 = 0.0f64
+    let er: f64 = 0.0f64
+    for i in 0..n {
+        let g = if i >= fade_start {
+            let u = 1.0f64 - (i - fade_start).to_f64() / fade_len
+            if u > 0.0f64 { u } else { 0.0f64 }
+        } else {
+            1.0f64
+        }
+        let l = (buf.samples[i * 2u64].to_f64() * g).to_f32()
+        let r = (buf.samples[i * 2u64 + 1u64].to_f64() * g).to_f32()
+        el += l.to_f64() * l.to_f64()
+        er += r.to_f64() * r.to_f64()
+        ir_l.push(l)
+        ir_r.push(r)
+    }
+    let emax = if el > er { el } else { er }
+    let norm = std.f64.sqrt(emax)
+    if norm > 1.0e-12f64 {
+        let inv = (1.0f64 / norm).to_f32()
+        for i in 0..n {
+            ir_l[i] = ir_l[i] * inv
+            ir_r[i] = ir_r[i] * inv
+        }
+    }
+    (move ir_l, move ir_r)
+}
+
+/// Convolve one full-timeline room send bus with its prepared IR, apply `pre_sec` pre-delay,
+/// `lp_hz` low-pass, and `hp_hz` high-pass, and sum additively into `dst_bus`.
+/// Convolves strictly across the active non-zero span plus full IR tail (`[first..last + ir_len]`)
+/// so every word and foley strike decays naturally with zero mid-tail truncation.
+pub fn convolve_room_bus_into(
+    send_bus: [f32],
+    ir_l: [f32],
+    ir_r: [f32],
+    pre_sec: f64,
+    lp_hz: f64,
+    hp_hz: f64,
+    mut dst_bus: [f32],
+) -> () {
+    let frames = send_bus.len() / 2u64
+    if frames == 0u64 || ir_l.len() == 0u64 || ir_r.len() == 0u64 { return }
+    let first_nz = frames
+    let last_nz: u64 = 0u64
+    for i in 0..frames {
+        let sl = send_bus[i * 2u64]
+        let sr = send_bus[i * 2u64 + 1u64]
+        if sl != 0.0f32 || sr != 0.0f32 {
+            if first_nz == frames { first_nz = i }
+            last_nz = i
+        }
+    }
+    if first_nz == frames { return }
+
+    let pre_f = if pre_sec > 0.0f64 { std.f64.round(pre_sec * SAMPLE_RATE.to_f64()).to_u64() } else { 0u64 }
+    let active_end_raw = last_nz + 1u64 + ir_l.len()
+    let max_in_frames = if frames > pre_f { frames - pre_f } else { 0u64 }
+    if first_nz >= max_in_frames { return }
+    let active_end = if active_end_raw < max_in_frames { active_end_raw } else { max_in_frames }
+    let span = active_end - first_nz
+    if span == 0u64 { return }
+
+    let in_l: Vec<f32> = Vec.with_capacity<f32>(span)
+    let in_r: Vec<f32> = Vec.with_capacity<f32>(span)
+    for k in 0..span {
+        let idx = (first_nz + k) * 2u64
+        in_l.push(send_bus[idx])
+        in_r.push(send_bus[idx + 1u64])
+    }
+    let conv = audio.StereoConvolver.from_stereo(ir_l, ir_r, 4096u64)
+    let wet = conv.process_buffer(in_l.view_of(), in_r.view_of(), false)
+    let wet_len = wet.samples.len()
+    if lp_hz > 20.0f64 {
+        filter_lowpass_inplace(mut wet.samples.items.slice_mut(0u64, wet_len), SAMPLE_RATE, lp_hz)
+    }
+    if hp_hz > 20.0f64 {
+        filter_highpass_inplace(mut wet.samples.items.slice_mut(0u64, wet_len), SAMPLE_RATE, hp_hz)
+    }
+    let dst_off = (first_nz + pre_f) * 2u64
+    let avail = if dst_bus.len() > dst_off { dst_bus.len() - dst_off } else { 0u64 }
+    let copy_n = if wet_len < avail { wet_len } else { avail }
+    if copy_n > 0u64 {
+        mix_add_inplace_simd(
+            mut dst_bus[dst_off..(dst_off + copy_n)],
+            wet.samples.view_of()[0u64..copy_n],
+        )
+    }
+}
+
+/// Measure active-speech mean RMS level in dBFS:
+/// strips leading silence `< -45 dBFS` and interior silent runs `>= 0.15 s` below `-45 dBFS`,
+/// returning `-20.0` if no active frame exceeds the threshold.
+pub fn measure_active_mean_db(buf: audio.Buffer) -> f64 {
+    let frames = buf.frames()
+    let sr = if buf.sample_rate > 0u32 { buf.sample_rate } else { SAMPLE_RATE }
+    let win = (sr / 100u32).to_u64() // 10 ms frames
+    if win == 0u64 || frames < win { return -20.0f64 }
+    let n_bins = frames / win
+    let thr_pow = db_to_lin(-45.0f64) * db_to_lin(-45.0f64)
+    let inv = 1.0f64 / (win.to_f64() * 2.0f64)
+
+    let bin_pow: Vec<f64> = Vec.with_capacity<f64>(n_bins)
+    let first_active = n_bins
+    for b in 0..n_bins {
+        let base = b * win * 2u64
+        let sq: f64 = 0.0f64
+        for k in 0..(win * 2u64) {
+            let v = buf.samples[base + k].to_f64()
+            sq += v * v
+        }
+        let pw = sq * inv
+        bin_pow.push(pw)
+        if first_active == n_bins && pw >= thr_pow {
+            first_active = b
+        }
+    }
+    if first_active == n_bins { return -20.0f64 }
+
+    // Exclude any contiguous silent run `>= 15` bins (`0.15 s`) below `-45 dBFS`.
+    let sum_pw: f64 = 0.0f64
+    let kept: u64 = 0u64
+    let i = first_active
+    while i < n_bins {
+        if bin_pow[i] >= thr_pow {
+            sum_pw += bin_pow[i]
+            kept += 1u64
+            i += 1u64
+        } else {
+            let j = i
+            while j < n_bins && bin_pow[j] < thr_pow { j += 1u64 }
+            if j - i < 15u64 && j < n_bins {
+                for k in i..j {
+                    sum_pw += bin_pow[k]
+                    kept += 1u64
+                }
+            }
+            i = j
+        }
+    }
+    if kept == 0u64 { return -20.0f64 }
+    10.0f64 * std.f64.log10(sum_pw / kept.to_f64() + 1.0e-12f64)
+}
+
+/// Spoken delivery loudness class.
+@derive(Copy, Eq)
+pub enum VoiceManner {
+    Speech,
+    Whisper,
+    Loud,
+}
+
+/// Target voice take gain, dB.
+pub fn voice_take_gain_db(
+    buf: audio.Buffer,
+    manner: VoiceManner,
+    heard_gain_db: f64,
+) -> f64 {
+    let target = match manner {
+        .Whisper => VOICE_HUSH_DBFS
+        .Loud => VOICE_LOUD_DBFS
+        .Speech => VOICE_SPEECH_DBFS
+    }
+    let mean = measure_active_mean_db(buf)
+    clamp_f64(target - mean + heard_gain_db, -18.0f64, 18.0f64)
+}
+
+/// The ambient bed and non-voice room return share the same detector.
+/// Both start at sample zero. An absent bus has an empty slice.
+pub fn sidechain_broadband_under_voice_inplace(
+    mut bed: [f32],
+    mut wet: [f32],
+    voice: [f32],
+    sample_rate: u32,
+    p: CompressorParams,
+) -> () {
+    let bed_frames = bed.len() / 2u64
+    let wet_frames = wet.len() / 2u64
+    let frames = if bed_frames > wet_frames { bed_frames } else { wet_frames }
+    if frames == 0u64 { return }
+    let detector = prepare_compressor(p)
+    let sr = sample_rate.to_f64()
+    let atk_c = std.f64.exp(-1.0f64 / (p.attack_ms * 0.001f64 * sr))
+    let rel_c = std.f64.exp(-1.0f64 / (p.release_ms * 0.001f64 * sr))
+    let env: f64 = 0.0f64
+    for i in 0..frames {
+        let idx = i * 2u64
+        let kl = voice[idx].to_f64()
+        let kr = voice[idx + 1u64].to_f64()
+        let key_s = std.f64.sqrt(0.5f64 * (kl * kl + kr * kr))
+        let c = if key_s > env { atk_c } else { rel_c }
+        env = c * env + (1.0f64 - c) * key_s
+        let g = compressor_gain_prepared(env, detector).to_f32()
+        if i < bed_frames {
+            bed[idx] = bed[idx] * g
+            bed[idx + 1u64] = bed[idx + 1u64] * g
+        }
+        if i < wet_frames {
+            wet[idx] = wet[idx] * g
+            wet[idx + 1u64] = wet[idx + 1u64] * g
+        }
+    }
+}
+
+/// Zero-allocation in-place 3-band LR4 (`250 / 3500 Hz`) mid-pocket + broadband voice-keyed
+/// sidechain.
+pub fn sidechain_3band_under_voice_inplace(
+    mut target: [f32],
+    voice: [f32],
+    sample_rate: u32,
+    p_mid: CompressorParams,
+    p_all: CompressorParams,
+) -> () {
+    let frames = target.len() / 2u64
+    if frames == 0u64 { return }
+    let sr = sample_rate.to_f64()
+    let mid_detector = prepare_compressor(p_mid)
+    let all_detector = prepare_compressor(p_all)
+    let atk_m = std.f64.exp(-1.0f64 / (p_mid.attack_ms * 0.001f64 * sr))
+    let rel_m = std.f64.exp(-1.0f64 / (p_mid.release_ms * 0.001f64 * sr))
+    let atk_a = std.f64.exp(-1.0f64 / (p_all.attack_ms * 0.001f64 * sr))
+    let rel_a = std.f64.exp(-1.0f64 / (p_all.release_ms * 0.001f64 * sr))
+
+    let lp1_la = Biquad.lowpass(250.0f64, sr)
+    let lp1_lb = Biquad.lowpass(250.0f64, sr)
+    let hp1_la = Biquad.highpass(250.0f64, sr)
+    let hp1_lb = Biquad.highpass(250.0f64, sr)
+    let ap_l = Biquad.allpass_lr2(3500.0f64, sr)
+    let lp2_la = Biquad.lowpass(3500.0f64, sr)
+    let lp2_lb = Biquad.lowpass(3500.0f64, sr)
+    let hp2_la = Biquad.highpass(3500.0f64, sr)
+    let hp2_lb = Biquad.highpass(3500.0f64, sr)
+
+    let lp1_ra = Biquad.lowpass(250.0f64, sr)
+    let lp1_rb = Biquad.lowpass(250.0f64, sr)
+    let hp1_ra = Biquad.highpass(250.0f64, sr)
+    let hp1_rb = Biquad.highpass(250.0f64, sr)
+    let ap_r = Biquad.allpass_lr2(3500.0f64, sr)
+    let lp2_ra = Biquad.lowpass(3500.0f64, sr)
+    let lp2_rb = Biquad.lowpass(3500.0f64, sr)
+    let hp2_ra = Biquad.highpass(3500.0f64, sr)
+    let hp2_rb = Biquad.highpass(3500.0f64, sr)
+
+    let env_m: f64 = 0.0f64
+    let env_a: f64 = 0.0f64
+    for i in 0..frames {
+        let idx = i * 2u64
+        let kl = voice[idx].to_f64()
+        let kr = voice[idx + 1u64].to_f64()
+        let key_s = std.f64.sqrt(0.5f64 * (kl * kl + kr * kr))
+        let cm = if key_s > env_m { atk_m } else { rel_m }
+        let ca = if key_s > env_a { atk_a } else { rel_a }
+        env_m = cm * env_m + (1.0f64 - cm) * key_s
+        env_a = ca * env_a + (1.0f64 - ca) * key_s
+        let gm = compressor_gain_prepared(env_m, mid_detector)
+        let ga = compressor_gain_prepared(env_a, all_detector)
+
+        let xl = target[idx].to_f64()
+        let xr = target[idx + 1u64].to_f64()
+        let lo_l = ap_l.step(lp1_lb.step(lp1_la.step(xl)))
+        let mh_l = hp1_lb.step(hp1_la.step(xl))
+        let mid_l = lp2_lb.step(lp2_la.step(mh_l))
+        let hi_l = hp2_lb.step(hp2_la.step(mh_l))
+        let lo_r = ap_r.step(lp1_rb.step(lp1_ra.step(xr)))
+        let mh_r = hp1_rb.step(hp1_ra.step(xr))
+        let mid_r = lp2_rb.step(lp2_ra.step(mh_r))
+        let hi_r = hp2_rb.step(hp2_ra.step(mh_r))
+        target[idx] = ((lo_l + mid_l * gm + hi_l) * ga).to_f32()
+        target[idx + 1u64] = ((lo_r + mid_r * gm + hi_r) * ga).to_f32()
+    }
+}
+
+/// Apply smooth `RIDE_RAMP_SEC` (`0.25 s`) linear-in-dB closing lift from `at_sec` to EOF.
+pub fn apply_closing_lift_inplace(
+    mut samples: [f32],
+    sample_rate: u32,
+    at_sec: f64,
+    db: f64,
+) -> () {
+    let frames = samples.len() / 2u64
+    if db <= 0.01f64 || at_sec <= 0.0f64 || frames == 0u64 || sample_rate == 0u32 { return }
+    let sr = sample_rate.to_f64()
+    let start_f = std.f64.round(at_sec * sr).to_u64()
+    if start_f >= frames { return }
+    let ramp_f = std.f64.round(RIDE_RAMP_SEC * sr)
+    let inv_ramp = if ramp_f > 1.0f64 { 1.0f64 / ramp_f } else { 1.0f64 }
+    let full_g = db_to_lin(db).to_f32()
+    for i in start_f..frames {
+        let df = (i - start_f).to_f64()
+        let g = if df < ramp_f {
+            db_to_lin(db * (df * inv_ramp)).to_f32()
+        } else {
+            full_g
+        }
+        let idx = i * 2u64
+        samples[idx] = samples[idx] * g
+        samples[idx + 1u64] = samples[idx + 1u64] * g
+    }
+}
+
+/// Mirror `apply_closing_lift_inplace` onto a 10 ms dBFS telemetry envelope (`music`/`rest`/`voice`).
+pub fn apply_closing_lift_env_inplace(mut env_10ms: [f64], at_sec: f64, db: f64) -> () {
+    if db <= 0.01f64 || at_sec <= 0.0f64 || env_10ms.len() == 0u64 { return }
+    let start_i = std.f64.round(at_sec * 100.0f64).to_u64()
+    if start_i >= env_10ms.len() { return }
+    for i in start_i..env_10ms.len() {
+        let dt = (i - start_i).to_f64() * 0.01f64
+        let u = if dt < RIDE_RAMP_SEC { dt / RIDE_RAMP_SEC } else { 1.0f64 }
+        env_10ms[i] = env_10ms[i] + db * u
+    }
+}
