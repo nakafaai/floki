@@ -10,6 +10,17 @@ Run `blood --frozen test pkg/ink pkg/visibility` for the CPU contract. Device va
 
 Pass a [probe](../visibility/evidence.blood) as the optional third argument to `Coverage.new(scene, paths, probe)` for per-path masks. The default records only the four witnesses per pixel. The constructor writes the [version 1 evidence header](../visibility/README.md#read-four-samples-per-pixel) before the path directory. Reserve `Evidence.word_count()` words for the proof, followed by any color history. Use the same packet for both passes.
 
+For a compiled canvas, [pack the frame](compiler/covered_frame.blood) in one call. Supply its fitted geometry at the same camera extent and a probe in output pixels. The empty probe disables per-path capture.
+
+```blood
+let packet = scene.coverage_upload(geometry, probe)?
+let (history, words) = floki_ink.SampleHistory.from_upload(packet.view_of(), version)?
+```
+
+Use the negotiated evidence version. Allocate `words` 32-bit elements for the entire evidence buffer. This includes the [sample history](compiler/sample_history.blood) for tiles that cross bound raster batches. For each raster or composite at index `i`, use `history.operation(i, scene.ops.len())` as the directory index in the upper 30 control bits. Keep the two low bits for clear and visibility. Preserve operation order and synchronize every write before a dependent dispatch. The prefix stays readable when an offscreen surface is cleared or reused.
+
+Run `blood --frozen test pkg/ink/compiler/covered_frame_tests.blood --engine native` to check two adjacent tiles, both mask channels, scissored writes and rejected packets. These fixtures inspect the upload and allocation plan on the CPU. Execution and pixel equivalence require a device.
+
 Build [Coverage](coverage.blood) from the same compiled path order and expanded segments used for color. Call `begin_path` for every path including clips, append each accepted edge, then check `balanced()`. Keep the resulting words resident through visibility and the final raster. Each 16 by 16 tile has independent coverage, outline and triangle-edge chains. The edge chain recovers hits lost to floating-point cancellation on projected boundaries. Each triangle carries three signed edge equations computed from its original world vertices and camera ray. The device evaluates their enclosing fixed-point intervals on the eighth-pixel grid. It checks every direct hit and replays every candidate in a touched boundary tile with the same equations before testing clips, winding and forward depth. The comparison has no distance bias. Primitives outside the authored patch stay ineligible, even when two folds share a chart. The camera, slot and clip directory belongs to a single gate. An out-of-order path or incorrect segment count invalidates the upload.
 
 For an isolated solid vector mask, supply each normal brush's premultiplied channel and alpha as `MaskPaint` to `begin_path`. Keep clips in the same stream. After all paths, call `attach_mask(first, limit, start, end)` with the half-open source and mask ranges. The isolated compositor applies a resolved mask texel. Keep the four mask windings separate through every brush, then resolve each mask once. A zero texel contributes no depth. A partially transmitting texel needs the backing color under every covered source sample. The original compositor applies the tint after each source sample passes its own depth and clip checks. Inline geometric cutouts continue to test each lane independently.

@@ -1,0 +1,185 @@
+namespace floki_ink
+
+// Each 16 by 16 tile stores an active flag and four premultiplied RGBA8
+// words per pixel. The high address bit starts a fresh target lifetime.
+priv const FRESH_TILE: u32 = 0x8000_0000
+priv const TILE_WORDS: u64 = 256 * 5
+priv const MAX_PACKET_WORDS: u64 = 0x3fff_ffff
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct SampleHistory {
+    priv base: u32 = 0
+    priv count: u32 = 0
+}
+
+/// Return the operation control index for the original unsliced op stream.
+/// A zero index disables history in the raster and composite shaders.
+pub fn SampleHistory.operation(history: SampleHistory, index: u64, operations: u64) -> u32 {
+    if operations != history.count.to_u64() || index >= operations { return 0 }
+    history.base + index.to_u32()
+}
+
+/// Read a completed coverage upload. The result gives the operation
+/// directory and total evidence allocation including retained samples.
+pub fn SampleHistory.from_upload(words: [u32], version: u32) -> (SampleHistory, u64) fails { Error } {
+    let evidence = floki_visibility.Evidence.from_header(words, version) catch { _ => fail .Support }
+    let size = words.len()
+    if size < HEADER_WORDS || size > MAX_PACKET_WORDS { fail .Support }
+    let prefix = evidence.word_count()
+    let columns = (words[5].to_u64() + 15) / 16
+    let rows = (words[6].to_u64() + 15) / 16
+    let paths_end = HEADER_WORDS + TRIANGLE_WORDS * words[7].to_u64() + words[4].to_u64()
+    let tiles_end = words[18].to_u64() + 3 * columns * rows
+    if words[19].to_u64() != columns || words[18].to_u64() < paths_end || tiles_end > size { fail .Support }
+    if words[4] == 0 { return (SampleHistory {}, prefix) }
+    let end = size - 3
+    if end < tiles_end { fail .Support }
+    let base = words[end]
+    let count = words[end + 1]
+    let extra = words[end + 2].to_u64()
+    if base == 0 && count == 0 && extra == 0 { return (SampleHistory {}, prefix) }
+    if base.to_u64() < tiles_end || count == 0 || base.to_u64() + count.to_u64() > end
+        || extra % TILE_WORDS != 0 || prefix + extra > MAX_PACKET_WORDS { fail .Support }
+    (SampleHistory { base, count }, prefix + extra)
+}
+
+// Assign dense indices to tiles shared by different bound batches.
+// Several marks in one batch already share live registers on the device.
+priv fn shared_tiles(scene: CompiledScene, grid: TileBox) -> (Vec<u32>, u64) fails { Error } {
+    let tiles = Vec.filled<u32>(grid.x1.to_u64() * grid.y1.to_u64(), 0)
+    for i in 0..scene.ops.len() {
+        let op = scene.ops[i]
+        if op.opcode != OP_RASTER_BATCH { continue }
+        let first = op.arg0.to_u64()
+        let end = first + op.arg1.to_u64()
+        if end > scene.paths.len() { fail .Support }
+        let batch = i.to_u32() + 1
+        for j in first..end {
+            let path = scene.paths[j]
+            if path.vis_binding == 0 { continue }
+            if path.tile_x1 > grid.x1 || path.tile_y1 > grid.y1 { fail .Support }
+            for y in path.tile_y0..path.tile_y1 {
+                for x in path.tile_x0..path.tile_x1 {
+                    let tile = (y * grid.x1 + x).to_u64()
+                    if tiles[tile] == 0 { tiles[tile] = batch }
+                    else if tiles[tile] != batch { tiles[tile] = std.u32.MAX }
+                }
+            }
+        }
+    }
+    let count = 0u64
+    for i in 0..tiles.len() {
+        if tiles[i] == std.u32.MAX {
+            count += 1
+            tiles[i] = count.to_u32()
+        } else { tiles[i] = 0 }
+    }
+    (move tiles, count)
+}
+
+priv fn source_tile(slots: [u32], count: u64, surface: u32, tile: u64) -> u32 {
+    let index = surface.to_u64() * count + tile
+    if index >= slots.len() || (slots[index] & FRESH_TILE) != 0 { return 0 }
+    slots[index]
+}
+
+priv fn mark_brushes(
+    mut active: [u32], scene: CompiledScene, channels: [MaskChannel], grid: TileBox, op: GpuSceneOp, stamp: u32,
+) {
+    for j in op.arg0.to_u64()..(op.arg0.to_u64() + op.arg1.to_u64()) {
+        let path = scene.paths[j]
+        if path.vis_binding == 0 && channels[j] == .Outside { continue }
+        for y in path.tile_y0..std.num.min(grid.y1, path.tile_y1) {
+            for x in path.tile_x0..std.num.min(grid.x1, path.tile_x1) {
+                active[(y * grid.x1 + x).to_u64()] = stamp
+            }
+        }
+    }
+}
+
+// A child surface cannot clobber its parent. Invalidate previous color
+// only on the tiles written by a clear, filter or external plate.
+priv fn append_history(mut words: Vec<u32>, scene: CompiledScene, channels: [MaskChannel]) fails { Error } {
+    if scene.paths.is_empty() { return }
+    let grid = tile_box_full(scene.width, scene.height)
+    let base = words.len()
+    let n = scene.ops.len()
+    if grid.x1 > 65535 || grid.y1 > 65535 || base + n + 3 > MAX_PACKET_WORDS { fail .Support }
+    let (tiles, count) = shared_tiles(scene, grid)?
+    if count == 0 {
+        for _ in 0..3 { words.push(0) }
+        return
+    }
+    if scene.surfs.len() > MAX_PACKET_WORDS / count { fail .Support }
+    let evidence = floki_visibility.Evidence.from_header(
+        words.view_of(), floki_visibility.EVIDENCE_VERSION,
+    ) catch { _ => fail .Support }
+    let next = evidence.word_count()
+    let slots = Vec.filled<u32>(count * scene.surfs.len(), 0)
+    let active = Vec.filled<u32>(tiles.len(), 0)
+    for _ in 0..n { words.push(0) }
+    for i in 0..n {
+        let op = scene.ops[i]
+        if op.opcode == OP_COPY_SURF_TO_PIXELS || op.opcode == OP_SAVE_PLATE
+            || op.dst_surf.to_u64() >= scene.surfs.len() { continue }
+        let target = scene.surfs[op.dst_surf.to_u64()]
+        if target.width != scene.width || target.height != scene.height { continue }
+        let area = dispatch_tiles(op, grid)
+        if tile_box_is_empty(area) { continue }
+        let raster = op.opcode == OP_RASTER_BATCH
+        let composite = op.opcode == OP_BLIT_COMPOSITE && op.arg2 <= 2
+        let stamp = i.to_u32() + 1
+        if raster {
+            mark_brushes(mut active.items.slice_mut(0, active.len()), scene, channels, grid, op, stamp)
+        }
+        let start = words.len()
+        let stride = area.x1 - area.x0
+        let height = area.y1 - area.y0
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let cell = (y * grid.x1 + x).to_u64()
+                let key = tiles[cell]
+                if key == 0 { continue }
+                let tile = key.to_u64() - 1
+                let index = op.dst_surf.to_u64() * count + tile
+                if !raster && !composite {
+                    slots[index] |= FRESH_TILE
+                    continue
+                }
+                let dst = slots[index]
+                if raster && op.arg2 != 0 { dst |= FRESH_TILE }
+                let src = if composite { source_tile(slots.view_of(), count, op.src_surf, tile) } else { 0u32 }
+                let mask = if composite && op.arg2 != 0 {
+                    source_tile(slots.view_of(), count, op.aux_surf, tile)
+                } else { 0u32 }
+                if active[cell] != stamp && src == 0 && (dst == 0 || (dst & FRESH_TILE) != 0) {
+                    slots[index] = dst
+                    continue
+                }
+                if (dst & 0x7fff_ffff) == 0 {
+                    if next + TILE_WORDS > MAX_PACKET_WORDS { fail .Support }
+                    dst = next.to_u32() | FRESH_TILE
+                    next += TILE_WORDS
+                }
+                if words.len() == start {
+                    let entries = 3 * stride.to_u64() * height.to_u64()
+                    if start + 3 + entries + 3 > MAX_PACKET_WORDS { fail .Support }
+                    words[base + i] = start.to_u32()
+                    words.push(area.x0 | (area.y0 << 16))
+                    words.push(stride)
+                    words.push(height)
+                    for _ in 0..entries { words.push(0) }
+                }
+                let at = start + 3 + 3 * ((y - area.y0) * stride + x - area.x0).to_u64()
+                words[at] = dst
+                words[at + 1] = src
+                words[at + 2] = mask
+                slots[index] = dst & 0x7fff_ffff
+            }
+        }
+    }
+    words.push(base.to_u32())
+    words.push(n.to_u32())
+    words.push((next - evidence.word_count()).to_u32())
+}
