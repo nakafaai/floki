@@ -12,6 +12,12 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
 
+## Check a moving sphere against a pinned sheet
+
+[Case C01](torture_cloth.blood) clamps the perimeter of a 15 by 20 sheet with 50 mm spacing. At 240 Hz the CPU reference advances four XPBD substeps per tick, then projects free vertices against a frictionless sphere. The sphere rises for 240 ticks and leaves at tick 961. Each of the 1,200 records preserves position, Verlet history, velocity, inverse mass, contact, solver metadata, sphere input and topology identity.
+
+The [geometric checks](torture_cloth_sweeps.blood) sweep nonincident vertices and edges over linear tick paths. The [controls](torture_cloth_tests.blood) accept the untouched sheet and reject a folded corner passing through an interior face, even when both endpoints are clear. These CPU checks cover the 1 mm penetration limit, strain, pin motion, mass and profile symmetry. Tearing, self-contact response and device measurements require separate tests.
+
 ## Built-in module help
 
 Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a world or opening a GPU. Available topics are `overview`, `physics`, `visibility`, `cloth`, `study`, `session`, `daemon`, `export`, and `audit`. Plain text prints a compact summary, parameters (with units and ranges), commands, and one verified example; `--json` returns the same structured `HelpTopic` record. Passing an unknown topic exits 2 (and emits a JSON error object with `"fix"` when `--json` is supplied).
