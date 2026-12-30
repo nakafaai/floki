@@ -33,6 +33,25 @@ All three domains use Floki's right-handed Y-up body frame.
 - ABS limits brake torque, TCS measures driven slip along travel, and ESC selects wheels by braking moment in forward and reverse. The final longitudinal force uses the remaining friction ellipse at the evaluated lateral force. Its reaction drives wheel spin. Rolling resistance acts once on the chassis.
 - Terrain callbacks and pre-sampled batches supply a local tangent plane per strut. Compression rate includes the rotating strut direction. Rejected steps preserve the vehicle state.
 
+## Four-wheel traction trials
+
+[Vehicle trials](../cli/torture_vehicle.blood) start the production sport sedan at static sag with synchronized rolling speeds. Each recipe advances 1,200 ticks at 240 Hz with four ground queries per tick. The road is fixed in world coordinates. The chassis and wheel mounts determine which tires encounter ice, the bank and the kerb.
+
+| ID | Input | Required response |
+| --- | --- | --- |
+| V01 | Throttle from rest | Rear traction and forward travel after release |
+| V02 | Brake from 18 m/s with ABS off | Front lock, then a stop within the dry braking bound |
+| V03 | Reverse at -3 m/s, then ease the throttle | Negative rear traction and increasing backward speed |
+| V04 | Cut throttle at tick 72 | Engine braking and a loss of kinetic energy |
+| V05 | Brake with the left tires on ice | Split braking force and yaw |
+| V06 | Steer while braking | A loaded tire develops braking and cornering slip together |
+| V07 | Turn on a 7% cross slope | Positive heading and travel down the bank |
+| V08 | Cross a 200 mm left kerb | Bump stop engagement, front lift and reloading |
+
+The [observer](../cli/torture_vehicle_metrics.blood) reconstructs the rays, damper rates, anti-roll forces, relaxed slip, friction ellipse and chassis impulse from the preceding state. A compressed bump stop is legal. A stop error means the measured load or travel contradicts the spring and damper law. [Response checks](../cli/torture_vehicle_response.blood) use the first decline after a substantial traction peak, or the first lost front-left contact after a stop strike in V08.
+
+The 26 series contain longitudinal and lateral force in N, slip ratio, slip angle in radians, normal load in N and stop errors for each wheel, followed by horizontal path length in metres and translational kinetic energy in joules. Path length starts at brake application or power cut for V02 and V04 to V06, otherwise at launch. It freezes at the first speed below 0.1 m/s on a rolling start. A trial still moving reports distance so far. The [binary trace](../cli/torture_vehicle_record.blood) retains the full pose, velocity, gearbox, wheel phase, contact and tire histories for each tick.
+
 ## Multi-surface aircraft aerodynamics and 6-DoF RK4 flight dynamics
 
 [aircraft.blood](aircraft.blood) provides strip/panel aerodynamics and RK4 flight integration (`AirfoilSpec`, `AeroSurface`, `PropulsionSpec`, `FlightControls`, `AircraftConfig`, `Aircraft`).
