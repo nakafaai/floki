@@ -26,16 +26,27 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 | Binding | Little-endian layout |
 | --- | --- |
 | `t0` / Metal 0 | Rebind one 32-byte drive row per tick. It holds the clock, orbital velocity, hub or chain impulse in velocity units, link cut and pivot brake. |
-| `t1` / Metal 1 | Immutable 3,200-byte world with 16 header words, 33 body slots and 32 joint slots. |
-| `u0` / Metal 2 | 1,200 consecutive 5,200-byte rows. Order writes before the next dispatch reads the previous row. Retain all 6,240,000 bytes until completion. |
+| `t1` / Metal 1 | Immutable 3,200-byte world with 16 header words, 33 body slots and 32 joint slots. Word 28 selects the body whose approach to disk zero is measured. Zero disables the probe. |
+| `u0` / Metal 2 | 1,200 consecutive 5,216-byte rows. Order writes before the next dispatch reads the previous row. Retain all 6,259,200 bytes until completion. |
 
 | Operation | Device work | [Row checks](island_kernels_verify.blood) |
 | --- | --- | --- |
-| Drive and collision | Apply inputs, bound continuous approach, project onto finite capsule axes, collect speculative pairs | Tick, fault, microstep bounds, position, angle, velocity and contact geometry |
+| Drive and collision | Apply inputs, bound continuous approach, project onto finite capsule axes, bisect the first loaded crossing | Tick, fault, exact microstep count, split, time of impact, position, angle, velocity and contact geometry |
 | Components and constraints | Label dynamic components, wake them, assign colors and match cached features | Island and constraint counts, labels, endpoint order, color and 64-bit feature ID |
 | Dynamics | Warm start, solve normal and spring impulses, integrate, relax, update sleep and cache | Separation, impulses, approach velocity, sleep timers and flags |
 
-Each output row contains eight header words, 33 twelve-word bodies, 64 twelve-word contacts and 32 four-word joints. Unused slots are zero. `check_island_frame` compares a supplied row with the matching CPU tick, rejects missing or poisoned output and enforces a 0.5 mm position bound. The dispatch owner must separately establish adapter identity, synchronization and device execution.
+Each output row contains eight header words, 33 twelve-word bodies, 64 twelve-word contacts, 32 four-word joints and four timing words. Unused slots are zero. Header word 7 counts the microsteps. Body words 10 and 11 hold the last microstep's displacement in metres for recovering contact anchors.
+
+| Zero-based word | Measured value |
+| --- | --- |
+| 1300 | Absolute time of impact in binary32 seconds, zero without a new impact |
+| 1301 | First conservative split in binary32 seconds from the start of the tick, zero without a split |
+| 1302 | Duration of the last microstep in binary32 seconds |
+| 1303 | Unsigned partner ID on impact, zero otherwise |
+
+Pass the independent pre-step crossing and partner in `IslandImpact2D` to `check_island_frame` alongside the CPU tick and the row. The two fast capsule impacts require one extra microstep. The slower opposed rows meet within their ordinary substep. The checker enforces a 0.5 mm position bound and a 5 microsecond timing bound.
+
+[Readback](island_kernels_readback.blood) consumes ordered rows in a separate observation world. [The trial](../cli/torture_islands_device.blood) records the decoded FIS1 state followed by the complete raw row. A rejected row closes that trial. CPU references require their own CPU solve. The dispatch owner must separately establish adapter identity, synchronization and device execution.
 
 ## Sparse chunked tilemap and auto-tiling
 
