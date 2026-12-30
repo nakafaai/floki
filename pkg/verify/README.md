@@ -30,6 +30,8 @@ Run `blood --frozen test pkg/verify` to exercise the CPU reference cameras, cut 
 
 [FrameProfiler](profiler.blood) records hierarchical per-lane scopes (`CpuMain`, `CpuWorker(u32)`, `GpuGraphics`, `GpuAsyncCompute`, `GpuCopy`) with nanosecond timestamps, exact exclusive self-time vs inclusive-time accounting, fail-closed validation on mismatched or unclosed zones, GPU pass queue-latency correlation (`record_gpu_pass`), and memory/VRAM counters (`ProfileCounter`).
 
-Completed frames are stored in a bounded ring buffer (`FrameProfileSnapshot`) supporting exact nearest-rank percentile summaries (`min`, `p50`, `p95`, `p99`, `max`, `mean` via `zone_stats` and `frame_stats`), frame-budget violation detection against 120 FPS (`8.33 ms`), 60 FPS (`16.67 ms`) or per-zone limits (`detect_budget_violations`), and canonical Chrome Trace Event Format JSON export (`export_chrome_trace_json`) for `chrome://tracing` and Perfetto.
+Supply CPU and GPU timestamps on a common calibrated nanosecond clock. `record_gpu_pass` requires `cpu_submit_ns <= gpu_start_ns <= gpu_end_ns` before it opens a zone. The caller handles device counter wrap and clock calibration.
+
+The bounded frame history (`FrameProfileSnapshot`) supports exact integer nearest-rank percentiles and floating-point means via `zone_stats` and `frame_stats`. Use `detect_budget_violations` for 120 FPS, 60 FPS or per-zone limits. `export_chrome_trace_json` writes Chrome Trace Event Format JSON with a `u64` thread ID so worker IDs plus one remain distinct from the main thread (zero).
 
 Run `blood --frozen test pkg/verify/profiler_tests.blood` to verify nested self-time invariants, stack error rejection, percentile accuracy, budget alerts, ring-buffer wraparound and Chrome Trace JSON decoding.
