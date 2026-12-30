@@ -25,6 +25,16 @@ On 30 December 2026 each linked Freesound page identified its recording as [CC0 
 
 The [Tide Tower source table](../tide-recordings.md#sources) and [cut table](../tide-recordings.md#prepare-the-pack) give the MP3 and prepared SHA-256 values for nine takes. Use the [field sources](../field-recordings.md#recordings-and-rights) and [field cuts](../field-recordings.md#prepare-the-takes) for `breakers.f32`, `surge.f32` and `metal.f32`. The source pins identify the exact preview bytes. Original uploads may use a different format. Keep the two sets of headerless 48 kHz float32 L/R cuts in separate directories outside the checkout. Verify each preview and the entire prepared cut before using a shorter region. Stop on any mismatch.
 
+## Loop recordings
+
+The [loop edit](../../pkg/cli/showcase_loop_sound.blood) lists every source offset, length, gain and pan. The [percussion cuts](../../pkg/cli/showcase_sound_score.blood) identify the original strikes. All offsets count stereo pairs at 48 kHz. Each mix overlaps the last 24,000 pairs of its ambience with the first 24,000 pairs.
+
+| Loop | Recordings |
+| --- | --- |
+| Emulsion Rescue | Surf, wind, plant, chain, latch, steel, planks and metal |
+| Studio Press | Wind, plant, steel, planks and metal |
+| Ink Harbor | Surf, wind, chain, stone, latch, planks, steel and metal |
+
 ## Load and Release and Seven Ways Through the Harbor
 
 The six physical shots use the [measured contact times](../../pkg/cli/showcase_contacts.blood) for the sheet, press, vessel, wheel, cargo and spray. The [sound edit](../../pkg/cli/showcase_sound_physics.blood) sets each impact against its own four-second interval. The [seven-genre edit](../../pkg/cli/showcase_sound_play.blood) takes its cues from the same primary routes as the picture. The hook and relay meet at stereo pair 1,560,000 in this cut. Both scores use original arrangements of recorded hits.

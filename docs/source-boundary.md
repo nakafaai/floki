@@ -67,6 +67,8 @@ The two original Floki wordmarks for [dark](assets/floki-dark.svg) and [light](a
 
 The three film study stills ([Spindrift](assets/spindrift.png), [Cinder](assets/cinder.png), and [Patina](assets/patina.png)) are Windows DXR frames produced by the [film study pipeline](film-studies.md). Each PNG has an exact path and Git blob pin in the source inventory; updates require fresh render evidence and pin review.
 
+The [continuous loops](showcase.md#continuous-loops) have three more pins, one for each animated WebP. The [rescue](assets/floki-signal.webp), [press](assets/floki-press.webp) and [harbor](assets/floki-warden.webp) previews each carry 80 pictures. Review the final frame into the first on both the preview and the 4K film before updating a pin. The MP4s and their checksums live in [Releases](https://github.com/nakafaai/floki/releases).
+
 The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple_encode_abi.blood) declares 48 framework symbols and seven selectors in the reviewed GPU manifest. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
 
 ## Pure Blood v1 driver boundary
@@ -81,9 +83,9 @@ The historical 107-case parity comparator ([parity_plan.blood](../pkg/cli/parity
 | D3D12 | 33 | Sixteen host calls, ten common controls, five video cases, balanced COM ownership and failed HRESULT handling. |
 | Metal | 33 | Sixteen host calls, ten common controls, five video cases, callback execution on another thread and balanced object lifetimes. |
 
-### Historical pre-retirement parity protocol (completed)
+### Compare a replacement
 
-The numbered workflow below records the completed 107-case parity protocol used to verify and retire the twelve legacy files on pre-retirement checkouts. Active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
+This historical procedure covered 107 cases before Floki retired its twelve native source files. Active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
 
 1. Keep the full UTF-8 output of `git ls-tree` byte for byte. Preserve line endings when transferring it between machines. The plan digest covers the compact Blood JSON encoding of the plan, including the listing digest, ordered source grants and cases. Use the printed digest directly.
 2. Run the existing binary and a distinct replacement build from the same reviewed inputs. Capture device identity, driver, runtime, toolchain, build flags, compiler output and relevant validation messages. Keep the fixed environment separate from the binary and the selected implementation.

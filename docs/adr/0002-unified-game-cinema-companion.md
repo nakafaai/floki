@@ -1,6 +1,6 @@
 # ADR 0002: Unified Game, Cinema, and Live Companion Architecture (6-Layer Extensible DAG; 35+ Package G0-G10 Roadmap)
 
-Floki expands from its 20-package `714e91a` baseline (`only_blood_sources: true`, Blood `0.0.26`) into a permanent 6-layer, 100% Pure Blood engine DAG serving offline VFX cinema, 2D/2.5D games, stylized episodic horror games, multiplayer and vehicular sims, XR experiences, and photoreal open-world AAA games from one shared scene, simulation, visibility, and asset pipeline. **27 packages is the Phase G0-G6 milestone target and 35 packages is the Phase G0-G10 all-genre milestone target; neither is a fixed ceiling.** What this ADR locks permanently is the 6-layer provider-first DAG architecture and its capability boundaries so Phases G1 through G10 can execute in parallel across disjoint packages, and future domain packages (36+) can extend Layers 0 through 5 cleanly without rewriting Layers 0 through 3 or breaking downstream `package.lock` consumers such as `nakafaai/studio`.
+Floki expands from its 20-package `714e91a` baseline (`only_blood_sources: true`, Blood `0.0.26`) into a permanent 6-layer, 100% Pure Blood engine DAG serving offline VFX cinema, 2D/2.5D games, stylized episodic horror games, multiplayer and vehicular sims, XR experiences, and photoreal open-world AAA games from one shared scene, simulation, visibility, and asset pipeline. **27 packages is the Phase G0-G6 milestone target and 35 packages is the Phase G0-G10 all-genre milestone target; neither is a fixed ceiling.** What this ADR locks permanently is the 6-layer provider-first DAG architecture and its capability boundaries so Phases G1 through G10 can execute in parallel across disjoint packages, and future domain packages (36+) can extend Layers 0 through 5 cleanly without rewriting Layers 0 through 3 or breaking downstream `package.lock` consumers such as `nakafaai/neneksukahati` (formerly `nakafaai/studio`).
 
 ## Context: Verified Live Baseline at `714e91a`
 
@@ -32,7 +32,7 @@ Floki preserves all 20 existing packages, adds 7 modular packages (`assets`, `ga
 - **Layers 0 through 4 + `pkg/verify` (22 packages at G0-G6, 29 packages at G0-G10, plus any future Layer 0-4 domain packages):** MUST declare `caps: []` with zero host I/O, zero FFI, and zero `std.Unsafe` (except `pkg/gpu`, which remains the sole Layer 3 GPU driver boundary linking OS system libraries and reviewed `@indirect` / callback symbols with zero C/C++/ObjC/shader source files).
 - **Layer 5 Thin Hosts (5 packages at G0-G6: `desktop`, `companion`, `steam`, `mobile_web`, `cli`; 6 packages at G0-G10 adding `xr`; plus any future Layer 5 host adapters):** Declare explicit minimal host capabilities in `package.blood`, enforced by `floki check-dag` and pinned by Git blob SHA-1 in `pkg/cli/source_audit.blood`. No workspace package may declare `.Process` (`scripts/compile_slang.blood` remains the sole standalone process-capable build helper).
 - **100.00% Pure `.blood` invariant:** Zero `.c`, `.cc`, `.cpp`, `.h`, `.m`, `.mm`, `.hlsl`, `.metal`, `.slang`, `.rs`, `.py`, `.js`, or `.ts` source files may enter Git. `floki audit-source` MUST report `only_blood_sources: true` and `legacy_files: []` on every commit.
-- **Downstream `package.lock` stability:** `pkg/visibility`, `pkg/cloth_xpbd`, `pkg/sim_core`, `pkg/deformable`, and existing `TideGame` public APIs stay backward-compatible for `nakafaai/studio` and all existing tests.
+- **Downstream `package.lock` stability:** `pkg/visibility`, `pkg/cloth_xpbd`, `pkg/sim_core`, `pkg/deformable`, and existing `TideGame` public APIs stay backward-compatible for `nakafaai/neneksukahati` and all existing tests.
 
 ### Complete 35-Package Provider-First DAG Order (27 G0-G6 + 8 G7-G10 Milestones)
 
@@ -40,8 +40,8 @@ Floki preserves all 20 existing packages, adds 7 modular packages (`assets`, `ga
 | ---: | --- | --- | --- | --- | --- |
 | 1 | `pkg/core` | Layer 0 | `[]` | Live | `StableId`, rational 240 Hz / 48 kHz clocks, deterministic seeds, FFI scalar ABI |
 | 2 | `pkg/math` | Layer 0 | `[]` | Live | `f64` cameras, reversed-Z frustums, `Mat3`/`Mat4`/SVD/polar, dual quats, OBB/GJK/EPA, exact predicates, splines/Morton/Sobol, Lie `SO(3)`/`SE(3)`, 3D PGA, CSR PCG |
-| 3 | `pkg/visibility` | Layer 0 | `[]` | Live | Canonical 3D visibility ABI and GPU shaders (`nakafaai/studio` pinned) |
-| 4 | `pkg/cloth_xpbd` | Layer 0 | `[]` | Live | Deterministic 0-ULP graph-colored GPU cloth XPBD (`nakafaai/studio` pinned) |
+| 3 | `pkg/visibility` | Layer 0 | `[]` | Live | Canonical 3D visibility ABI and GPU shaders (`nakafaai/neneksukahati` pinned) |
+| 4 | `pkg/cloth_xpbd` | Layer 0 | `[]` | Live | Deterministic 0-ULP graph-colored GPU cloth XPBD (`nakafaai/neneksukahati` pinned) |
 | 5 | `pkg/sim_core` | Layer 2 | `[]` | Live | Shared 240 Hz multi-physics bus, Brick SDF Atlas, Swept-CCD BVH, IPC barriers, momentum ledger |
 | 6 | `pkg/cache` | Layer 0 | `[]` | Live + G2A | `.ftake` BLAKE3 simulation container + chunked `.fpak` streaming asset archive |
 | 7 | `pkg/assets` | Layer 3 | `[]` | New (G2A) | Quantized meshlets (`< 5` bpv, cone cull), KTX2/Basis UASTC/ETC1S ABI, procedural SDF/PBR operator graph |
@@ -158,7 +158,7 @@ flowchart TD
 The 35-package table above defines the **Phase G0-G6 (27 packages) and Phase G0-G10 (35 packages) milestone targets, NOT a fixed ceiling**. The architectural contract that remains permanent is the 6-layer acyclic DAG topology, zero-capability (`caps: []`) purity across Layers 0 through 4, explicit minimal capabilities at Layer 5, and `only_blood_sources: true`.
 
 - **Adding G7-G10 and future engine domain packages (36+):** The 8 approved Phase G7-G10 all-genre packages (`pkg/engine2d`, `pkg/ai_nav`, `pkg/terrain`, `pkg/vehicle`, `pkg/vfx`, `pkg/netcode`, `pkg/scripting`, `pkg/xr`) and any future 36+ domain subsystems extend Layers 0 through 5 cleanly by adding reviewed provider-first entries to `workspace.blood`, `pkg/cli/dag.blood` (alongside `pkg/cli/dag_manifest.blood` and `pkg/cli/dag_tests.blood`), and `pkg/cli/source_audit.blood`. None of these additions require rewriting Layers 0 through 3 (`core`, `math`, `graph`, `sim_core`, `assets`, `gpu`, `render`).
-- **Separate consumer repositories for games and films:** Individual games, episodic vertical slices, and cinema films live in separate consumer repositories (such as `nakafaai/studio` and title-specific game repositories) that pin and import `nakafaai/floki` via `package.lock`. Core Floki houses reusable engine packages and compact calibration examples, keeping title assets and game scripts cleanly decoupled from the engine workspace.
+- **Separate consumer repositories for games and films:** Individual games, episodic vertical slices, and cinema films live in separate consumer repositories (such as `nakafaai/neneksukahati` and title-specific game repositories) that pin and import `nakafaai/floki` via `package.lock`. Core Floki houses reusable engine packages and compact calibration examples, keeping title assets and game scripts cleanly decoupled from the engine workspace.
 
 ### Multi-Platform Target & Console HAL Contract
 
@@ -230,7 +230,7 @@ With `#60` through `#87` merged at `714e91a`, the three remaining open items fro
 - **Why rejected:** Duplicates `i64` mm world transforms, 240 Hz coupled physics (`sim_core`, `rigid`, `deformable`, `continuum`), spatial acoustics, and Pure Blood D3D12/Vulkan/Metal backends, causing asset and shader divergence between films and interactive games.
 
 ### Option C: Unified 6-Layer Extensible Pure Blood DAG with 27-Package G0-G6 and 35-Package G0-G10 Milestones (Chosen)
-- **Why chosen:** Preserves 100% of existing cinema/physics investments and `nakafaai/studio` `package.lock` stability, enforces strict acyclic `caps: []` library boundaries via `floki check-dag`, lets Phase G7-G10 packages and future domain packages (36+) plug into Layers 0 through 5 without rewriting Layers 0 through 3, and scales from KB-MB 2D/episodic horror and Web WASM to multiplayer, XR, 10M-instance AAA worlds, and VFX films on one Visibility Buffer and asset pipeline.
+- **Why chosen:** Preserves 100% of existing cinema/physics investments and `nakafaai/neneksukahati` `package.lock` stability, enforces strict acyclic `caps: []` library boundaries via `floki check-dag`, lets Phase G7-G10 packages and future domain packages (36+) plug into Layers 0 through 5 without rewriting Layers 0 through 3, and scales from KB-MB 2D/episodic horror and Web WASM to multiplayer, XR, 10M-instance AAA worlds, and VFX films on one Visibility Buffer and asset pipeline.
 
 ## Consequences
 

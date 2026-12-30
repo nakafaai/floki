@@ -2,6 +2,24 @@
 
 Each film uses a 3840 × 2160 camera at 30 frames per second. Eight simulation ticks and 1,600 stereo pairs fit exactly inside one picture. Times in the transcripts below start at zero. The films have no dialogue. Their scores use recorded metal, wood, stone and water. The [recording credits](showcase/CREDITS.md) list the sources, permissions and cut points.
 
+## Continuous loops
+
+Each loop runs for 80 frames at 30 fps. Floki traces 32 samples per pixel over four shutter times at 3840 × 2160. The soundtrack runs for 128,000 stereo pairs, exactly 125 AAC blocks. The last picture leads into the next period without repeating the opening picture. The [loop commands](../pkg/cli/README.md#photograph-one-continuous-loop) reproduce the motion from a verified input.
+
+### Emulsion Rescue
+
+The rescue boats ride two crossing wave trains. A rotating lamp sweeps through the sea mist and lights the tow halfway through its turn. The hardware on the line rattles at 1.33 seconds. Spray thrown before the join lands in the next period.
+
+### Studio Press
+
+The ram descends between copper collars. A steel impact marks first contact at 0.67 seconds. The rubber bulges under load, then rebounds as the shoe withdraws. The camera moves around the press throughout the stroke.
+
+### Ink Harbor
+
+The courier ducks twice under a suspended block while the painted drum turns once. A scuff precedes each crossing. The latch sounds at 1.00 and 2.33 seconds. Behind the gate, wind moves the sails, pennants and water.
+
+The three longer programs below use the same worlds. Their transcripts describe the complete edits.
+
 ## The Last Signal
 
 18 seconds · 540 frames · 864,000 stereo pairs

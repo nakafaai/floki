@@ -642,6 +642,8 @@ The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Obj
 
 The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. It checks both camera clocks and the first sample of each contact against the same exposure.
 
+The [three animated loops](../../docs/showcase.md#continuous-loops) each have an exact WebP path and Git blob pin. To replace one, inspect the decoded 4K master and the preview across frame 79 into frame 0, verify all 80 pictures and the endless repeat setting, then compare `git hash-object -- docs/assets/floki-signal.webp` with the corresponding entry in [the source inventory](source_audit.blood). Use the matching filename for each film. The audit rejects swapped pins and unknown paths.
+
 The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
 
 ## Review a Windows v1 frame plan
