@@ -38,6 +38,10 @@ The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existi
 
 ### Apple host calls
 
+The [GPU manifest](../pkg/gpu/package.blood) names the Metal shared-event signal, counter discovery, sample buffer allocation, compute-pass attachments and timestamp resolution calls used for solver measurements. The paired CPU and GPU timestamps plus the Mach timebase tie the two clocks together. The same Apple frameworks supply these calls. No new framework, callback or process permission is required.
+
+Check [counter support](https://developer.apple.com/documentation/metal/confirming-which-counters-and-counter-sets-a-gpu-supports) on the selected device. A command buffer completing successfully does not establish that timestamp counters were available.
+
 The [Apple diagnostic](apple-probe.md), [Metal queries](metal-query.md) and [Apple renderer](../pkg/gpu/apple_render.blood) use typed Objective-C messages (including `MTLDevice.name` and `NSString.UTF8String` for bounded 255-byte adapter-name copies), Core Foundation ownership, dispatch groups and VideoToolbox callbacks. The [manifest](../pkg/gpu/package.blood) names each selector, class and external symbol. The official `objc` package offers general object lifetimes, blocks and main-queue helpers. These services need typed Metal sends, selectors checked against the selected device, aggregate returns and C callbacks. Command completion uses a retained command and a dispatch group. The implementation uses no Objective-C blocks or runtime class registration.
 
 Check the emitted arm64 signatures, SDK linkage and real device behavior separately.
