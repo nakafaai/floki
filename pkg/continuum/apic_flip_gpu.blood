@@ -1,0 +1,1217 @@
+/// 100% Pure Blood GPU Sparse 8x8x8 Brick Hash-Table APIC/FLIP Liquid Solver.
+///
+/// Pipeline stages (all emitted to Direct3D 12 HLSL SM 6.6 and Metal 3 MSL from
+/// one shared math body):
+/// - `floki_apic_clear`: clears fixed-point lane buffers, overflow flag, grid cells.
+/// - `floki_apic_p2g`: quadratic B-spline APIC particle-to-grid scatter with
+///   affine velocity matrix C and order-independent signed-split fixed-point
+///   atomic momentum accumulation plus overflow detection.
+/// - `floki_apic_finalize_velocities`: fixed-point mass/momentum to velocity,
+///   old-velocity capture for FLIP, gravity integration, free-surface flags.
+/// - `floki_apic_divergence`: forward-difference divergence of face velocities.
+/// - `floki_apic_pressure`: red-black Gauss-Seidel Poisson solve with `p >= 0`.
+/// - `floki_apic_project`: backward pressure gradient velocity correction.
+/// - `floki_apic_g2p`: quadratic B-spline gather, affine C reconstruction,
+///   APIC/FLIP blend, and particle advection.
+///
+/// Fixed-point scatter splits every signed momentum contribution into positive
+/// and negative magnitude lanes before atomic accumulation. Integer addition is
+/// commutative and associative, so the accumulated lanes are bit-identical for
+/// every particle permutation. Lane overflow past `APICG_FIXED_LIMIT` sets an
+/// atomic overflow flag for host rejection.
+namespace floki_continuum
+
+pub const APICG_THREADGROUP_SIZE: u32 = 64
+pub const APICG_BRICK_DIM: u32 = 8
+pub const APICG_BRICK_VOXELS: u32 = 512
+pub const APICG_HLSL_PROFILE: str = "cs_6_6"
+pub const APICG_FIXED_SCALE: f64 = 1048576.0
+pub const APICG_FIXED_SCALE_INV: f64 = 1.0 / 1048576.0
+pub const APICG_FIXED_LIMIT: u32 = 1073741823
+pub const APICG_LANES: u32 = 8
+pub const APICG_ENTRY_CLEAR: str = "floki_apic_clear"
+pub const APICG_ENTRY_P2G: str = "floki_apic_p2g"
+pub const APICG_ENTRY_FINALIZE: str = "floki_apic_finalize_velocities"
+pub const APICG_ENTRY_DIVERGENCE: str = "floki_apic_divergence"
+pub const APICG_ENTRY_PRESSURE: str = "floki_apic_pressure"
+pub const APICG_ENTRY_PROJECT: str = "floki_apic_project"
+pub const APICG_ENTRY_G2P: str = "floki_apic_g2p"
+
+/// Byte-exact 96-byte GPU APIC/FLIP particle record (24 scalar words).
+/// Omits Copy because the record exceeds 64 bytes (large_copy_struct).
+@repr(C)
+@derive(Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct ApicGpuParticle {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub mass: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub volume0: f32
+    pub c00: f32
+    pub c01: f32
+    pub c02: f32
+    pub c10: f32
+    pub c11: f32
+    pub c12: f32
+    pub c20: f32
+    pub c21: f32
+    pub c22: f32
+    pub jp: f32
+    pub flags: u32
+    pub particle_id: u32
+    pub cell_hash: u32
+    pub pad0: u32
+    pub pad1: u32
+    pub pad2: u32
+}
+
+/// Byte-exact 48-byte GPU grid cell shared by the sparse liquid passes.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct ApicGpuCell {
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub old_vx: f32
+    pub old_vy: f32
+    pub old_vz: f32
+    pub pressure: f32
+    pub divergence: f32
+    pub mass: f32
+    pub flags: u32
+    pub fluid_flag: u32
+    pub pad0: u32
+}
+
+/// Byte-exact 64-byte constant buffer for APIC/FLIP liquid compute passes.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct ApicGpuParams {
+    pub brick_count: u32
+    pub voxel_count: u32
+    pub particle_count: u32
+    pub color: u32
+    pub pressure_iterations: u32
+    pub flags: u32
+    pub pad0: u32
+    pub pad1: u32
+    pub dt: f32
+    pub dx: f32
+    pub inv_dx: f32
+    pub grav_x: f32
+    pub grav_y: f32
+    pub grav_z: f32
+    pub flip_ratio: f32
+    pub rest_density: f32
+}
+
+pub fn ApicGpuParticle.validate(p: ApicGpuParticle) -> () fails { Error } {
+    let vals: [f32; 18] = [
+        p.px, p.py, p.pz, p.mass,
+        p.vx, p.vy, p.vz, p.volume0,
+        p.c00, p.c01, p.c02, p.c10, p.c11, p.c12, p.c20, p.c21, p.c22,
+        p.jp,
+    ]
+    for v in vals {
+        if !std.f32.is_finite(v) { fail .NonFinite { field: "apic_gpu_particle" } }
+    }
+    if p.mass <= 0.0 || p.volume0 <= 0.0 || p.jp <= 0.0 {
+        fail .InvalidParam { field: "apic_gpu_particle.bounds" }
+    }
+}
+
+pub fn ApicGpuCell.validate(c: ApicGpuCell) -> () fails { Error } {
+    let vals: [f32; 9] = [
+        c.vx, c.vy, c.vz, c.old_vx, c.old_vy, c.old_vz,
+        c.pressure, c.divergence, c.mass,
+    ]
+    for v in vals {
+        if !std.f32.is_finite(v) { fail .NonFinite { field: "apic_gpu_cell" } }
+    }
+    if c.mass < 0.0 || c.fluid_flag > 1u32 {
+        fail .InvalidParam { field: "apic_gpu_cell.bounds" }
+    }
+}
+
+pub fn ApicGpuParams.validate(p: ApicGpuParams) -> () fails { Error } {
+    let vals: [f32; 8] = [
+        p.dt, p.dx, p.inv_dx,
+        p.grav_x, p.grav_y, p.grav_z, p.flip_ratio, p.rest_density,
+    ]
+    for v in vals {
+        if !std.f32.is_finite(v) { fail .NonFinite { field: "apic_gpu_params" } }
+    }
+    if p.dt <= 0.0 || p.dx <= 0.0 || p.inv_dx <= 0.0 || p.rest_density <= 0.0 {
+        fail .InvalidParam { field: "apic_gpu_params.step" }
+    }
+    if p.flip_ratio < 0.0 || p.flip_ratio > 1.0 {
+        fail .InvalidParam { field: "apic_gpu_params.flip_ratio" }
+    }
+    if p.brick_count > 1023u32 {
+        fail .InvalidParam { field: "apic_gpu_params.brick_count" }
+    }
+}
+
+pub fn apicg_c_header() -> str {
+    abi.c_header("FLOKI_APIC_GPU_ABI_H", [
+        abi.C.c_decl(Option<ApicGpuParticle>.None),
+        abi.C.c_decl(Option<ApicGpuCell>.None),
+        abi.C.c_decl(Option<ApicGpuParams>.None),
+    ])
+}
+
+pub fn apicg_hlsl_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<ApicGpuParticle>.None),
+        abi.Hlsl.hlsl_decl(Option<ApicGpuCell>.None),
+        abi.Hlsl.hlsl_decl(Option<ApicGpuParams>.None),
+    ])
+}
+
+pub fn apicg_metal_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<ApicGpuParticle>.None),
+        abi.Metal.metal_decl(Option<ApicGpuCell>.None),
+        abi.Metal.metal_decl(Option<ApicGpuParams>.None),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Double-precision CPU oracle and fixed-point signed-split scatter.
+// ---------------------------------------------------------------------------
+
+/// Double-precision CPU APIC/FLIP particle mirror.
+@derive(Eq)
+pub struct ApicParticle {
+    pub id: u32
+    pub pos: floki_math.Vec3
+    pub vel: floki_math.Vec3
+    pub c_mat: Mat3
+    pub mass: f64
+    pub volume0: f64
+    pub flags: u32
+}
+
+pub fn ApicParticle.new(
+    id: u32,
+    pos: floki_math.Vec3,
+    vel: floki_math.Vec3,
+    mass: f64,
+    volume0: f64,
+) -> ApicParticle fails { Error } {
+    if !pos.is_finite() || !vel.is_finite() || !std.f64.is_finite(mass) ||
+        !std.f64.is_finite(volume0) {
+        fail .NonFinite { field: "apic_particle" }
+    }
+    if mass <= 0.0 || volume0 <= 0.0 {
+        fail .InvalidParam { field: "apic_particle.bounds" }
+    }
+    ApicParticle {
+        id,
+        pos,
+        vel,
+        c_mat: Mat3.zero(),
+        mass,
+        volume0,
+        flags: PARTICLE_FLAG_ACTIVE,
+    }
+}
+
+/// Eight signed-split fixed-point lanes: mass/momentum positive and negative magnitudes.
+/// Lane order matches the GPU flat buffer: mass_pos, mom_pos_x, mom_pos_y, mom_pos_z,
+/// mass_neg, mom_neg_x, mom_neg_y, mom_neg_z.
+@derive(Copy, Eq)
+pub struct ApicFixedCell {
+    pub mass_pos: i64
+    pub mom_pos_x: i64
+    pub mom_pos_y: i64
+    pub mom_pos_z: i64
+    pub mass_neg: i64
+    pub mom_neg_x: i64
+    pub mom_neg_y: i64
+    pub mom_neg_z: i64
+}
+
+pub fn ApicFixedCell.zero() -> ApicFixedCell {
+    ApicFixedCell {
+        mass_pos: 0,
+        mom_pos_x: 0,
+        mom_pos_y: 0,
+        mom_pos_z: 0,
+        mass_neg: 0,
+        mom_neg_x: 0,
+        mom_neg_y: 0,
+        mom_neg_z: 0,
+    }
+}
+
+pub fn ApicFixedCell.mass(c: ApicFixedCell) -> i64 {
+    c.mass_pos - c.mass_neg
+}
+
+pub fn ApicFixedCell.mom_x(c: ApicFixedCell) -> i64 {
+    c.mom_pos_x - c.mom_neg_x
+}
+
+pub fn ApicFixedCell.mom_y(c: ApicFixedCell) -> i64 {
+    c.mom_pos_y - c.mom_neg_y
+}
+
+pub fn ApicFixedCell.mom_z(c: ApicFixedCell) -> i64 {
+    c.mom_pos_z - c.mom_neg_z
+}
+
+/// Sparse fixed-point brick table for order-independent atomic scatter emulation.
+pub struct ApicFixedGrid {
+    pub dx: f64
+    pub coords: Vec<BrickCoord>
+    pub cells: Vec<ApicFixedCell>
+    pub overflow: bool
+    priv index: Map<BrickCoord, u64>
+}
+
+pub fn ApicFixedGrid.new(dx: f64) -> ApicFixedGrid fails { Error } {
+    if !std.f64.is_finite(dx) || dx <= 0.0 {
+        fail .InvalidParam { field: "apic_fixed_grid.dx" }
+    }
+    ApicFixedGrid {
+        dx,
+        coords: Vec.new<BrickCoord>(),
+        cells: Vec.new<ApicFixedCell>(),
+        overflow: false,
+        index: Map.new<BrickCoord, u64>(),
+    }
+}
+
+pub fn ApicFixedGrid.clear(mut g: ApicFixedGrid) {
+    g.coords.clear()
+    g.cells.clear()
+    g.index = Map.new<BrickCoord, u64>()
+    g.overflow = false
+}
+
+pub fn ApicFixedGrid.ensure_brick(mut g: ApicFixedGrid, coord: BrickCoord) -> u64 {
+    if g.index.lookup(coord) is .Some(idx) {
+        return idx
+    }
+    let idx = g.coords.len()
+    g.coords.push(coord)
+    for _ in 0..APICG_BRICK_VOXELS.to_u64() {
+        g.cells.push(ApicFixedCell.zero())
+    }
+    g.index.insert(coord, idx)
+    idx
+}
+
+pub fn ApicFixedGrid.brick_count(g: ApicFixedGrid) -> u64 {
+    g.coords.len()
+}
+
+pub fn ApicFixedGrid.cell_index(g: ApicFixedGrid, c: VoxelCoord) -> Option<u64> {
+    let (bc, local) = voxel_to_brick_local(c)
+    match g.index.lookup(bc) {
+        .Some(bi) => .Some(bi * APICG_BRICK_VOXELS.to_u64() + local),
+        .None => .None,
+    }
+}
+
+priv fn apicg_check_lane(mut g: ApicFixedGrid, value: i64) {
+    if value > APICG_FIXED_LIMIT.to_i64() {
+        g.overflow = true
+    }
+}
+
+priv fn apicg_add_checked(mut g: ApicFixedGrid, idx: u64, mass_q: i64, mx_q: i64, my_q: i64, mz_q: i64) {
+    if mass_q >= 0 {
+        g.cells[idx].mass_pos += mass_q
+        apicg_check_lane(mut g, g.cells[idx].mass_pos)
+    } else {
+        g.cells[idx].mass_neg += -mass_q
+        apicg_check_lane(mut g, g.cells[idx].mass_neg)
+    }
+    if mx_q >= 0 {
+        g.cells[idx].mom_pos_x += mx_q
+        apicg_check_lane(mut g, g.cells[idx].mom_pos_x)
+    } else {
+        g.cells[idx].mom_neg_x += -mx_q
+        apicg_check_lane(mut g, g.cells[idx].mom_neg_x)
+    }
+    if my_q >= 0 {
+        g.cells[idx].mom_pos_y += my_q
+        apicg_check_lane(mut g, g.cells[idx].mom_pos_y)
+    } else {
+        g.cells[idx].mom_neg_y += -my_q
+        apicg_check_lane(mut g, g.cells[idx].mom_neg_y)
+    }
+    if mz_q >= 0 {
+        g.cells[idx].mom_pos_z += mz_q
+        apicg_check_lane(mut g, g.cells[idx].mom_pos_z)
+    } else {
+        g.cells[idx].mom_neg_z += -mz_q
+        apicg_check_lane(mut g, g.cells[idx].mom_neg_z)
+    }
+}
+
+/// Order-independent signed-split fixed-point APIC scatter.
+/// Each contribution is quantized to `APICG_FIXED_SCALE` and accumulated into
+/// positive or negative magnitude lanes using exact integer addition.
+pub fn ApicFixedGrid.scatter(mut g: ApicFixedGrid, particles: [ApicParticle]) {
+    let dx = g.dx
+    let inv_dx = 1.0 / dx
+    let s = APICG_FIXED_SCALE
+    for p in particles {
+        let xp = p.pos.scale(inv_dx)
+        let bx0 = std.f64.floor(xp.x - 0.5).to_i32()
+        let by0 = std.f64.floor(xp.y - 0.5).to_i32()
+        let bz0 = std.f64.floor(xp.z - 0.5).to_i32()
+        let fx = xp.x - bx0.to_f64()
+        let fy = xp.y - by0.to_f64()
+        let fz = xp.z - bz0.to_f64()
+        let wx = quadratic_bspline_weights(fx)
+        let wy = quadratic_bspline_weights(fy)
+        let wz = quadratic_bspline_weights(fz)
+        let m = p.mass
+        let c = p.c_mat
+        for k in 0..3u64 {
+            let wk = wz[k]
+            let dz = (k.to_f64() - fz) * dx
+            for j in 0..3u64 {
+                let wjk = wy[j] * wk
+                let dy = (j.to_f64() - fy) * dx
+                for i in 0..3u64 {
+                    let w = wx[i] * wjk
+                    let dpos = floki_math.vec3((i.to_f64() - fx) * dx, dy, dz)
+                    let node_v = p.vel.add(c.mul_vec3(dpos))
+                    let wm = w * m
+                    let dm = std.f64.round(wm * s).to_i64()
+                    let mx = std.f64.round(wm * node_v.x * s).to_i64()
+                    let my = std.f64.round(wm * node_v.y * s).to_i64()
+                    let mz = std.f64.round(wm * node_v.z * s).to_i64()
+                    let coord = VoxelCoord {
+                        ix: bx0 + i.to_i32(),
+                        iy: by0 + j.to_i32(),
+                        iz: bz0 + k.to_i32(),
+                    }
+                    let (bc, local) = voxel_to_brick_local(coord)
+                    let bidx = g.ensure_brick(bc)
+                    apicg_add_checked(mut g, bidx * APICG_BRICK_VOXELS.to_u64() + local, dm, mx, my, mz)
+                }
+            }
+        }
+    }
+}
+
+priv fn apicg_sort_coords(coords: Vec<BrickCoord>) -> Vec<BrickCoord> {
+    let out = coords.clone()
+    out.sort_by { a, b =>
+        if a.bx < b.bx { return .Less }
+        if a.bx > b.bx { return .Greater }
+        if a.by < b.by { return .Less }
+        if a.by > b.by { return .Greater }
+        if a.bz < b.bz { .Less } else if a.bz > b.bz { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Canonical BLAKE3 digest of all fixed-point lanes in sorted brick order.
+pub fn ApicFixedGrid.digest(g: ApicFixedGrid) -> [u8; 32] {
+    let sorted = apicg_sort_coords(g.coords)
+    let buf = Vec.new<u8>()
+    buf.push_u64_le(sorted.len())
+    buf.push_u64_le(if g.overflow { 1u64 } else { 0u64 })
+    for bc in sorted {
+        buf.push_u32_le(bc.bx.to_u32())
+        buf.push_u32_le(bc.by.to_u32())
+        buf.push_u32_le(bc.bz.to_u32())
+        let bi = g.index.lookup(bc) ?? 0u64
+        for li in 0..APICG_BRICK_VOXELS.to_u64() {
+            let c = g.cells[bi * APICG_BRICK_VOXELS.to_u64() + li]
+            buf.push_u64_le(c.mass_pos.to_u64())
+            buf.push_u64_le(c.mom_pos_x.to_u64())
+            buf.push_u64_le(c.mom_pos_y.to_u64())
+            buf.push_u64_le(c.mom_pos_z.to_u64())
+            buf.push_u64_le(c.mass_neg.to_u64())
+            buf.push_u64_le(c.mom_neg_x.to_u64())
+            buf.push_u64_le(c.mom_neg_y.to_u64())
+            buf.push_u64_le(c.mom_neg_z.to_u64())
+        }
+    }
+    std.hash.blake3(buf.view_of())
+}
+
+/// Double-precision grid cell used by the CPU projection oracle.
+/// Omits Copy because the record exceeds 64 bytes (large_copy_struct).
+@derive(Eq)
+pub struct ApicCell {
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub old_vx: f64
+    pub old_vy: f64
+    pub old_vz: f64
+    pub pressure: f64
+    pub divergence: f64
+    pub mass: f64
+    pub fluid: bool
+}
+
+pub fn ApicCell.zero() -> ApicCell {
+    ApicCell {
+        vx: 0.0, vy: 0.0, vz: 0.0,
+        old_vx: 0.0, old_vy: 0.0, old_vz: 0.0,
+        pressure: 0.0, divergence: 0.0, mass: 0.0, fluid: false,
+    }
+}
+
+/// Sparse 8x8x8 brick grid for the APIC/FLIP pressure projection CPU oracle.
+pub struct ApicLiquidGrid {
+    pub dx: f64
+    pub coords: Vec<BrickCoord>
+    pub cells: Vec<ApicCell>
+    priv index: Map<BrickCoord, u64>
+}
+
+pub fn ApicLiquidGrid.new(dx: f64) -> ApicLiquidGrid fails { Error } {
+    if !std.f64.is_finite(dx) || dx <= 0.0 {
+        fail .InvalidParam { field: "apic_liquid_grid.dx" }
+    }
+    ApicLiquidGrid {
+        dx,
+        coords: Vec.new<BrickCoord>(),
+        cells: Vec.new<ApicCell>(),
+        index: Map.new<BrickCoord, u64>(),
+    }
+}
+
+pub fn ApicLiquidGrid.ensure_brick(mut g: ApicLiquidGrid, coord: BrickCoord) -> u64 {
+    if g.index.lookup(coord) is .Some(idx) {
+        return idx
+    }
+    let idx = g.coords.len()
+    g.coords.push(coord)
+    for _ in 0..APICG_BRICK_VOXELS.to_u64() {
+        g.cells.push(ApicCell.zero())
+    }
+    g.index.insert(coord, idx)
+    idx
+}
+
+pub fn ApicLiquidGrid.brick_count(g: ApicLiquidGrid) -> u64 {
+    g.coords.len()
+}
+
+pub fn ApicLiquidGrid.cell_index(g: ApicLiquidGrid, c: VoxelCoord) -> Option<u64> {
+    let (bc, local) = voxel_to_brick_local(c)
+    match g.index.lookup(bc) {
+        .Some(bi) => .Some(bi * APICG_BRICK_VOXELS.to_u64() + local),
+        .None => .None,
+    }
+}
+
+pub fn ApicLiquidGrid.cell_at(g: ApicLiquidGrid, c: VoxelCoord) -> ApicCell {
+    match g.cell_index(c) {
+        .Some(idx) => g.cells[idx].clone(),
+        .None => ApicCell.zero(),
+    }
+}
+
+pub fn ApicLiquidGrid.set_cell_velocity(mut g: ApicLiquidGrid, c: VoxelCoord, v: floki_math.Vec3) {
+    match g.cell_index(c) {
+        .Some(idx) => {
+            g.cells[idx].vx = v.x
+            g.cells[idx].vy = v.y
+            g.cells[idx].vz = v.z
+        },
+        .None => {},
+    }
+}
+
+pub fn ApicLiquidGrid.set_fluid(mut g: ApicLiquidGrid, c: VoxelCoord, fluid: bool) {
+    match g.cell_index(c) {
+        .Some(idx) => g.cells[idx].fluid = fluid,
+        .None => {},
+    }
+}
+
+/// Convert fixed-point accumulators into a double-precision liquid grid.
+pub fn apicg_fixed_to_grid(fixed: ApicFixedGrid) -> ApicLiquidGrid fails { Error } {
+    let g = ApicLiquidGrid.new(fixed.dx)?
+    let inv = APICG_FIXED_SCALE_INV
+    for bi in 0..fixed.coords.len() {
+        let bc = fixed.coords[bi]
+        let gbi = g.ensure_brick(bc)
+        for li in 0..APICG_BRICK_VOXELS.to_u64() {
+            let fc = fixed.cells[bi * APICG_BRICK_VOXELS.to_u64() + li]
+            let mass = fc.mass().to_f64() * inv
+            if mass > 0.0 {
+                let idx = gbi * APICG_BRICK_VOXELS.to_u64() + li
+                let c = g.cells[idx].clone()
+                let inv_m = 1.0 / mass
+                let vx = fc.mom_x().to_f64() * inv * inv_m
+                let vy = fc.mom_y().to_f64() * inv * inv_m
+                let vz = fc.mom_z().to_f64() * inv * inv_m
+                c.mass = mass
+                c.fluid = true
+                c.vx = vx
+                c.vy = vy
+                c.vz = vz
+                c.old_vx = vx
+                c.old_vy = vy
+                c.old_vz = vz
+                g.cells[idx] = move c
+            }
+        }
+    }
+    g
+}
+
+/// Capture old velocities for FLIP and integrate gravity on fluid nodes.
+pub fn ApicLiquidGrid.store_old_and_gravity(mut g: ApicLiquidGrid, gravity: floki_math.Vec3, dt: f64) {
+    for idx in 0..g.cells.len() {
+        let c = g.cells[idx].clone()
+        c.old_vx = c.vx
+        c.old_vy = c.vy
+        c.old_vz = c.vz
+        if c.fluid {
+            c.vx += gravity.x * dt
+            c.vy += gravity.y * dt
+            c.vz += gravity.z * dt
+        }
+        g.cells[idx] = move c
+    }
+}
+
+priv fn apicg_p_at(g: ApicLiquidGrid, ix: i32, iy: i32, iz: i32) -> f64 {
+    let c = g.cell_at(VoxelCoord { ix, iy, iz })
+    if c.fluid { c.pressure } else { 0.0 }
+}
+
+/// Forward-difference divergence of the face-staggered velocity field.
+pub fn ApicLiquidGrid.compute_divergence(mut g: ApicLiquidGrid) {
+    let dx = g.dx
+    for bi in 0..g.coords.len() {
+        let bc = g.coords[bi]
+        for li in 0..APICG_BRICK_VOXELS.to_u64() {
+            let idx = bi * APICG_BRICK_VOXELS.to_u64() + li
+            let c = g.cells[idx].clone()
+            if !c.fluid { continue }
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let gx = bc.bx * 8 + lx
+            let gy = bc.by * 8 + ly
+            let gz = bc.bz * 8 + lz
+            let vx_p = g.cell_at(VoxelCoord { ix: gx + 1, iy: gy, iz: gz }).vx
+            let vy_p = g.cell_at(VoxelCoord { ix: gx, iy: gy + 1, iz: gz }).vy
+            let vz_p = g.cell_at(VoxelCoord { ix: gx, iy: gy, iz: gz + 1 }).vz
+            let div = ((vx_p - c.vx) + (vy_p - c.vy) + (vz_p - c.vz)) / dx
+            g.cells[idx].divergence = div
+        }
+    }
+}
+
+/// Maximum absolute divergence over active fluid cells (recomputes divergence).
+pub fn ApicLiquidGrid.max_abs_fluid_divergence(mut g: ApicLiquidGrid) -> f64 {
+    g.compute_divergence()
+    let max_div = 0.0
+    for idx in 0..g.cells.len() {
+        let c = g.cells[idx].clone()
+        if c.fluid {
+            let a = std.f64.abs(c.divergence)
+            if a > max_div { max_div = a }
+        }
+    }
+    max_div
+}
+
+/// Red-black Gauss-Seidel pressure solve with `p >= 0` free-surface clamping.
+/// Solves `6 p - sum_nbr p = -dx^2 (rho/dt) div` on fluid cells, `p = 0` in air.
+pub fn ApicLiquidGrid.solve_pressure(
+    mut g: ApicLiquidGrid,
+    rho: f64,
+    dt: f64,
+    iterations: u32,
+) -> () fails { Error } {
+    if !std.f64.is_finite(rho) || rho <= 0.0 || !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .InvalidParam { field: "apic_liquid_grid.pressure" }
+    }
+    let dx2 = g.dx * g.dx
+    let rhs = Vec.filled<f64>(g.cells.len(), 0.0)
+    for idx in 0..g.cells.len() {
+        let c = g.cells[idx].clone()
+        if c.fluid {
+            rhs[idx] = -dx2 * rho / dt * c.divergence
+        }
+        g.cells[idx].pressure = 0.0
+    }
+    for _ in 0..iterations.to_u64() {
+        for color in 0..2u64 {
+            for bi in 0..g.coords.len() {
+                let bc = g.coords[bi]
+                for li in 0..APICG_BRICK_VOXELS.to_u64() {
+                    let idx = bi * APICG_BRICK_VOXELS.to_u64() + li
+                    let c = g.cells[idx].clone()
+                    if !c.fluid { continue }
+                    let lx = (li & 7u64).to_i32()
+                    let ly = ((li >> 3u64) & 7u64).to_i32()
+                    let lz = ((li >> 6u64) & 7u64).to_i32()
+                    let gx = bc.bx * 8 + lx
+                    let gy = bc.by * 8 + ly
+                    let gz = bc.bz * 8 + lz
+                    if (((gx + gy + gz) & 1).to_u64()) != color { continue }
+                    let p_sum =
+                        apicg_p_at(g, gx + 1, gy, gz) +
+                        apicg_p_at(g, gx - 1, gy, gz) +
+                        apicg_p_at(g, gx, gy + 1, gz) +
+                        apicg_p_at(g, gx, gy - 1, gz) +
+                        apicg_p_at(g, gx, gy, gz + 1) +
+                        apicg_p_at(g, gx, gy, gz - 1)
+                    let p_new = (p_sum + rhs[idx]) / 6.0
+                    g.cells[idx].pressure = std.f64.max(p_new, 0.0)
+                }
+            }
+        }
+    }
+}
+
+/// Backward pressure gradient velocity correction applied to every cell in
+/// active bricks (air halo cells use `p = 0` but still receive their face velocity).
+pub fn ApicLiquidGrid.project_velocities(
+    mut g: ApicLiquidGrid,
+    rho: f64,
+    dt: f64,
+) -> () fails { Error } {
+    if !std.f64.is_finite(rho) || rho <= 0.0 || !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .InvalidParam { field: "apic_liquid_grid.project" }
+    }
+    let k = dt / (rho * g.dx)
+    for bi in 0..g.coords.len() {
+        let bc = g.coords[bi]
+        for li in 0..APICG_BRICK_VOXELS.to_u64() {
+            let idx = bi * APICG_BRICK_VOXELS.to_u64() + li
+            let c = g.cells[idx].clone()
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let gx = bc.bx * 8 + lx
+            let gy = bc.by * 8 + ly
+            let gz = bc.bz * 8 + lz
+            let p_c = if c.fluid { c.pressure } else { 0.0 }
+            let p_xm = apicg_p_at(g, gx - 1, gy, gz)
+            let p_ym = apicg_p_at(g, gx, gy - 1, gz)
+            let p_zm = apicg_p_at(g, gx, gy, gz - 1)
+            g.cells[idx].vx = c.vx - k * (p_c - p_xm)
+            g.cells[idx].vy = c.vy - k * (p_c - p_ym)
+            g.cells[idx].vz = c.vz - k * (p_c - p_zm)
+        }
+    }
+}
+
+/// Quadratic B-spline grid-to-particle APIC/FLIP gather and advection.
+pub fn apicg_g2p(
+    particles: [ApicParticle],
+    grid: ApicLiquidGrid,
+    dt: f64,
+    flip_ratio: f64,
+) -> Vec<ApicParticle> {
+    let out = Vec.with_capacity<ApicParticle>(particles.len())
+    let dx = grid.dx
+    let inv_dx = 1.0 / dx
+    let d_inv = 4.0 * inv_dx * inv_dx
+    for p in particles {
+        let xp = p.pos.scale(inv_dx)
+        let bx0 = std.f64.floor(xp.x - 0.5).to_i32()
+        let by0 = std.f64.floor(xp.y - 0.5).to_i32()
+        let bz0 = std.f64.floor(xp.z - 0.5).to_i32()
+        let fx = xp.x - bx0.to_f64()
+        let fy = xp.y - by0.to_f64()
+        let fz = xp.z - bz0.to_f64()
+        let wx = quadratic_bspline_weights(fx)
+        let wy = quadratic_bspline_weights(fy)
+        let wz = quadratic_bspline_weights(fz)
+        let v_pic = floki_math.vec3(0.0, 0.0, 0.0)
+        let v_old = floki_math.vec3(0.0, 0.0, 0.0)
+        let c_new = Mat3.zero()
+        for k in 0..3u64 {
+            let wk = wz[k]
+            let dz = (k.to_f64() - fz) * dx
+            for j in 0..3u64 {
+                let wjk = wy[j] * wk
+                let dy = (j.to_f64() - fy) * dx
+                for i in 0..3u64 {
+                    let w = wx[i] * wjk
+                    let dpos = floki_math.vec3((i.to_f64() - fx) * dx, dy, dz)
+                    let n = grid.cell_at(VoxelCoord {
+                        ix: bx0 + i.to_i32(),
+                        iy: by0 + j.to_i32(),
+                        iz: bz0 + k.to_i32(),
+                    })
+                    let gv = floki_math.vec3(n.vx, n.vy, n.vz)
+                    let ogv = floki_math.vec3(n.old_vx, n.old_vy, n.old_vz)
+                    v_pic = v_pic.add(gv.scale(w))
+                    v_old = v_old.add(ogv.scale(w))
+                    c_new = c_new.add(Mat3.outer(gv, dpos).scale(w * d_inv))
+                }
+            }
+        }
+        let v_flip = p.vel.add(v_pic.sub(v_old))
+        let v_new = v_pic.scale(1.0 - flip_ratio).add(v_flip.scale(flip_ratio))
+        let pos_new = p.pos.add(v_new.scale(dt))
+        out.push(ApicParticle {
+            id: p.id,
+            pos: pos_new,
+            vel: v_new,
+            c_mat: c_new,
+            mass: p.mass,
+            volume0: p.volume0,
+            flags: p.flags,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared HLSL SM 6.6 / Metal 3 MSL compute source.
+// ---------------------------------------------------------------------------
+
+/// Shared APIC/FLIP compute body. Bindings, indexing and atomic wrappers are
+/// the only target-specific pieces.
+pub const APICG_SHADER_BODY: str = """
+// Floki sparse 8x8x8 brick APIC/FLIP liquid solver (HLSL SM 6.6 / Metal 3 MSL).
+
+struct SparseBrickHeader {
+    int bx;
+    int by;
+    int bz;
+    uint active_voxels;
+    uint data_offset;
+    uint hash_slot;
+    uint flags;
+    uint generation;
+};
+
+struct ApicGpuParticle {
+    float px;
+    float py;
+    float pz;
+    float mass;
+    float vx;
+    float vy;
+    float vz;
+    float volume0;
+    float c00;
+    float c01;
+    float c02;
+    float c10;
+    float c11;
+    float c12;
+    float c20;
+    float c21;
+    float c22;
+    float jp;
+    uint flags;
+    uint particle_id;
+    uint cell_hash;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct ApicGpuCell {
+    float vx;
+    float vy;
+    float vz;
+    float old_vx;
+    float old_vy;
+    float old_vz;
+    float pressure;
+    float divergence;
+    float mass;
+    uint flags;
+    uint fluid_flag;
+    uint pad0;
+};
+
+struct ApicGpuParams {
+    uint brick_count;
+    uint voxel_count;
+    uint particle_count;
+    uint color;
+    uint pressure_iterations;
+    uint flags;
+    uint pad0;
+    uint pad1;
+    float dt;
+    float dx;
+    float inv_dx;
+    float grav_x;
+    float grav_y;
+    float grav_z;
+    float flip_ratio;
+    float rest_density;
+};
+
+#define APIC_BRICK_VOXELS_U 512u
+#define APIC_FIXED_SCALE_F 1048576.0f
+#define APIC_FIXED_SCALE_INV_F 9.5367431640625e-7f
+#define APIC_FIXED_LIMIT_U 1073741823u
+#define APIC_LANE_MASS_POS 0u
+#define APIC_LANE_MOM_POS_X 1u
+#define APIC_LANE_MOM_POS_Y 2u
+#define APIC_LANE_MOM_POS_Z 3u
+#define APIC_LANE_MASS_NEG 4u
+#define APIC_LANE_MOM_NEG_X 5u
+#define APIC_LANE_MOM_NEG_Y 6u
+#define APIC_LANE_MOM_NEG_Z 7u
+
+#ifndef FLOKI_METAL
+cbuffer ApicCbuf : register(b0) { ApicGpuParams apic_params; };
+StructuredBuffer<SparseBrickHeader> apic_bricks : register(t0);
+RWStructuredBuffer<uint> apic_fixed : register(u0);
+RWStructuredBuffer<uint> apic_overflow : register(u1);
+RWStructuredBuffer<ApicGpuCell> apic_grid : register(u2);
+RWStructuredBuffer<ApicGpuParticle> apic_particles : register(u3);
+#define APIC_INDEX uint i : SV_DispatchThreadID
+#define APIC_MIX(a, b, t) lerp((a), (b), (t))
+#define APIC_ATOMIC_ADD_CHECKED(slot, mag) do { uint apic_old_ = 0u; InterlockedAdd(apic_fixed[(slot)], (uint)(mag), apic_old_); if (apic_old_ >= APIC_FIXED_LIMIT_U || (uint)(mag) > APIC_FIXED_LIMIT_U - apic_old_) InterlockedOr(apic_overflow[0], 1u); } while (0)
+#define APIC_ATOMIC_ZERO(slot) do { apic_fixed[(slot)] = 0u; } while (0)
+#define APIC_OVERFLOW_ZERO() do { apic_overflow[0] = 0u; } while (0)
+#define APIC_KERNEL_CLEAR [numthreads(64,1,1)] void floki_apic_clear(APIC_INDEX)
+#define APIC_KERNEL_P2G [numthreads(64,1,1)] void floki_apic_p2g(APIC_INDEX)
+#define APIC_KERNEL_FINALIZE [numthreads(64,1,1)] void floki_apic_finalize_velocities(APIC_INDEX)
+#define APIC_KERNEL_DIVERGENCE [numthreads(64,1,1)] void floki_apic_divergence(APIC_INDEX)
+#define APIC_KERNEL_PRESSURE [numthreads(64,1,1)] void floki_apic_pressure(APIC_INDEX)
+#define APIC_KERNEL_PROJECT [numthreads(64,1,1)] void floki_apic_project(APIC_INDEX)
+#define APIC_KERNEL_G2P [numthreads(64,1,1)] void floki_apic_g2p(APIC_INDEX)
+#else
+#define APIC_INDEX uint i [[thread_position_in_grid]]
+#define APIC_MIX(a, b, t) mix((a), (b), (t))
+#define APIC_ATOMIC_ADD_CHECKED(slot, mag) do { uint apic_old_ = atomic_fetch_add_explicit(&apic_fixed[(slot)], (uint)(mag), memory_order_relaxed); if (apic_old_ >= APIC_FIXED_LIMIT_U || (uint)(mag) > APIC_FIXED_LIMIT_U - apic_old_) atomic_fetch_or_explicit(&apic_overflow[0], 1u, memory_order_relaxed); } while (0)
+#define APIC_ATOMIC_ZERO(slot) atomic_store_explicit(&apic_fixed[(slot)], 0u, memory_order_relaxed)
+#define APIC_OVERFLOW_ZERO() atomic_store_explicit(&apic_overflow[0], 0u, memory_order_relaxed)
+#define APIC_KERNEL_CLEAR kernel void floki_apic_clear(device atomic_uint* apic_fixed [[buffer(2)]], device atomic_uint* apic_overflow [[buffer(3)]], device ApicGpuCell* apic_grid [[buffer(4)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#define APIC_KERNEL_P2G kernel void floki_apic_p2g(device const ApicGpuParticle* apic_particles [[buffer(5)]], device const SparseBrickHeader* apic_bricks [[buffer(1)]], device atomic_uint* apic_fixed [[buffer(2)]], device atomic_uint* apic_overflow [[buffer(3)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#define APIC_KERNEL_FINALIZE kernel void floki_apic_finalize_velocities(device const uint* apic_fixed [[buffer(2)]], device ApicGpuCell* apic_grid [[buffer(4)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#define APIC_KERNEL_DIVERGENCE kernel void floki_apic_divergence(device const SparseBrickHeader* apic_bricks [[buffer(1)]], device ApicGpuCell* apic_grid [[buffer(4)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#define APIC_KERNEL_PRESSURE kernel void floki_apic_pressure(device const SparseBrickHeader* apic_bricks [[buffer(1)]], device ApicGpuCell* apic_grid [[buffer(4)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#define APIC_KERNEL_PROJECT kernel void floki_apic_project(device const SparseBrickHeader* apic_bricks [[buffer(1)]], device ApicGpuCell* apic_grid [[buffer(4)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#define APIC_KERNEL_G2P kernel void floki_apic_g2p(device ApicGpuParticle* apic_particles [[buffer(5)]], device const SparseBrickHeader* apic_bricks [[buffer(1)]], device const ApicGpuCell* apic_grid [[buffer(4)]], constant ApicGpuParams& apic_params [[buffer(0)]], APIC_INDEX)
+#endif
+
+static int apic_floor_div8_i(int v) {
+    return (v >= 0) ? (int)((uint)v >> 3u) : -(int)((((uint)(-v - 1)) >> 3u) + 1u);
+}
+
+static uint apic_hash_brick(int bx, int by, int bz, uint count) {
+    if (count == 0u) return 0u;
+    uint h = ((uint)bx * 73856093u) ^ ((uint)by * 19349663u) ^ ((uint)bz * 83492791u);
+    return h % count;
+}
+
+static float3 apic_bspline_weights(float f) {
+    float d0 = 1.5f - f;
+    float d1 = f - 1.0f;
+    float d2 = f - 0.5f;
+    return float3(0.5f * d0 * d0, 0.75f - d1 * d1, 0.5f * d2 * d2);
+}
+
+static float apic_weight_at(float3 w, int idx) {
+    return (idx == 0) ? w.x : ((idx == 1) ? w.y : w.z);
+}
+
+static float3 apic_c_mul(ApicGpuParticle p, float3 d) {
+    return float3(
+        p.c00 * d.x + p.c01 * d.y + p.c02 * d.z,
+        p.c10 * d.x + p.c11 * d.y + p.c12 * d.z,
+        p.c20 * d.x + p.c21 * d.y + p.c22 * d.z
+    );
+}
+
+static ApicGpuCell apic_zero_cell() {
+    ApicGpuCell z;
+    z.vx = 0.0f; z.vy = 0.0f; z.vz = 0.0f;
+    z.old_vx = 0.0f; z.old_vy = 0.0f; z.old_vz = 0.0f;
+    z.pressure = 0.0f; z.divergence = 0.0f; z.mass = 0.0f;
+    z.flags = 0u; z.fluid_flag = 0u; z.pad0 = 0u;
+    return z;
+}
+
+static ApicGpuCell apic_lookup_cell(int gx, int gy, int gz) {
+    ApicGpuCell zero = apic_zero_cell();
+    if (apic_params.brick_count == 0u) return zero;
+    int bx = apic_floor_div8_i(gx);
+    int by = apic_floor_div8_i(gy);
+    int bz = apic_floor_div8_i(gz);
+    uint slot = apic_hash_brick(bx, by, bz, apic_params.brick_count);
+    SparseBrickHeader bh = apic_bricks[slot];
+    if (bh.bx != bx || bh.by != by || bh.bz != bz) return zero;
+    uint lx = (uint)(gx - bx * 8);
+    uint ly = (uint)(gy - by * 8);
+    uint lz = (uint)(gz - bz * 8);
+    uint vidx = bh.data_offset + lx + 8u * (ly + 8u * lz);
+    if (vidx >= apic_params.voxel_count) return zero;
+    return apic_grid[vidx];
+}
+
+static float apic_neighbor_pressure(int gx, int gy, int gz) {
+    ApicGpuCell c = apic_lookup_cell(gx, gy, gz);
+    return (c.fluid_flag != 0u) ? c.pressure : 0.0f;
+}
+
+static float apic_neighbor_velocity(int gx, int gy, int gz, int axis) {
+    ApicGpuCell c = apic_lookup_cell(gx, gy, gz);
+    if (axis == 0) return c.vx;
+    if (axis == 1) return c.vy;
+    return c.vz;
+}
+
+APIC_KERNEL_CLEAR {
+    if (i >= apic_params.voxel_count) return;
+    uint base = i * 8u;
+    for (uint lane = 0u; lane < 8u; ++lane) {
+        APIC_ATOMIC_ZERO(base + lane);
+    }
+    apic_grid[i] = apic_zero_cell();
+    if (i == 0u) {
+        APIC_OVERFLOW_ZERO();
+    }
+}
+
+APIC_KERNEL_P2G {
+    uint pid = i;
+    if (pid >= apic_params.particle_count) return;
+    ApicGpuParticle p = apic_particles[pid];
+    if ((p.flags & 1u) == 0u) return;
+    float inv_dx = apic_params.inv_dx;
+    float3 xp = float3(p.px, p.py, p.pz) * inv_dx;
+    int3 base = int3((int)floor(xp.x - 0.5f), (int)floor(xp.y - 0.5f), (int)floor(xp.z - 0.5f));
+    float3 fx = xp - float3((float)base.x, (float)base.y, (float)base.z);
+    float3 wx = apic_bspline_weights(fx.x);
+    float3 wy = apic_bspline_weights(fx.y);
+    float3 wz = apic_bspline_weights(fx.z);
+    float3 vel = float3(p.vx, p.vy, p.vz);
+    for (int kk = 0; kk < 3; ++kk) {
+        float wk = apic_weight_at(wz, kk);
+        float dz = ((float)kk - fx.z) * apic_params.dx;
+        for (int jj = 0; jj < 3; ++jj) {
+            float wjk = apic_weight_at(wy, jj) * wk;
+            float dy = ((float)jj - fx.y) * apic_params.dx;
+            for (int ii = 0; ii < 3; ++ii) {
+                float weight = apic_weight_at(wx, ii) * wjk;
+                int nx = base.x + ii;
+                int ny = base.y + jj;
+                int nz = base.z + kk;
+                int bx = apic_floor_div8_i(nx);
+                int by = apic_floor_div8_i(ny);
+                int bz = apic_floor_div8_i(nz);
+                uint slot = apic_hash_brick(bx, by, bz, apic_params.brick_count);
+                SparseBrickHeader bh = apic_bricks[slot];
+                if (bh.bx != bx || bh.by != by || bh.bz != bz) continue;
+                uint lx = (uint)(nx - bx * 8);
+                uint ly = (uint)(ny - by * 8);
+                uint lz = (uint)(nz - bz * 8);
+                uint vidx = bh.data_offset + lx + 8u * (ly + 8u * lz);
+                if (vidx >= apic_params.voxel_count) continue;
+                float dxp = ((float)ii - fx.x) * apic_params.dx;
+                float3 dpos = float3(dxp, dy, dz);
+                float3 node_v = vel + apic_c_mul(p, dpos);
+                float wm = weight * p.mass * APIC_FIXED_SCALE_F;
+                int dm = (int)round(wm);
+                int dmx = (int)round(wm * node_v.x);
+                int dmy = (int)round(wm * node_v.y);
+                int dmz = (int)round(wm * node_v.z);
+                uint base_l = vidx * 8u;
+                if (dm >= 0) { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MASS_POS, (uint)dm); }
+                else { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MASS_NEG, (uint)(-dm)); }
+                if (dmx >= 0) { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MOM_POS_X, (uint)dmx); }
+                else { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MOM_NEG_X, (uint)(-dmx)); }
+                if (dmy >= 0) { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MOM_POS_Y, (uint)dmy); }
+                else { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MOM_NEG_Y, (uint)(-dmy)); }
+                if (dmz >= 0) { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MOM_POS_Z, (uint)dmz); }
+                else { APIC_ATOMIC_ADD_CHECKED(base_l + APIC_LANE_MOM_NEG_Z, (uint)(-dmz)); }
+            }
+        }
+    }
+}
+
+APIC_KERNEL_FINALIZE {
+    if (i >= apic_params.voxel_count) return;
+    uint base = i * 8u;
+    float inv = APIC_FIXED_SCALE_INV_F;
+    float mass = ((float)apic_fixed[base + APIC_LANE_MASS_POS] - (float)apic_fixed[base + APIC_LANE_MASS_NEG]) * inv;
+    float mx = ((float)apic_fixed[base + APIC_LANE_MOM_POS_X] - (float)apic_fixed[base + APIC_LANE_MOM_NEG_X]) * inv;
+    float my = ((float)apic_fixed[base + APIC_LANE_MOM_POS_Y] - (float)apic_fixed[base + APIC_LANE_MOM_NEG_Y]) * inv;
+    float mz = ((float)apic_fixed[base + APIC_LANE_MOM_POS_Z] - (float)apic_fixed[base + APIC_LANE_MOM_NEG_Z]) * inv;
+    ApicGpuCell c = apic_zero_cell();
+    if (mass > 1.0e-9f) {
+        float inv_m = 1.0f / mass;
+        float vx = mx * inv_m;
+        float vy = my * inv_m;
+        float vz = mz * inv_m;
+        c.old_vx = vx;
+        c.old_vy = vy;
+        c.old_vz = vz;
+        c.vx = vx + apic_params.grav_x * apic_params.dt;
+        c.vy = vy + apic_params.grav_y * apic_params.dt;
+        c.vz = vz + apic_params.grav_z * apic_params.dt;
+        c.mass = mass;
+        c.flags = 1u;
+        c.fluid_flag = 1u;
+    }
+    apic_grid[i] = c;
+}
+
+APIC_KERNEL_DIVERGENCE {
+    if (i >= apic_params.voxel_count) return;
+    ApicGpuCell c = apic_grid[i];
+    if (c.fluid_flag == 0u) return;
+    uint bi = i / APIC_BRICK_VOXELS_U;
+    if (bi >= apic_params.brick_count) return;
+    uint local = i & 511u;
+    SparseBrickHeader bh = apic_bricks[bi];
+    int gx = bh.bx * 8 + (int)(local & 7u);
+    int gy = bh.by * 8 + (int)((local >> 3u) & 7u);
+    int gz = bh.bz * 8 + (int)((local >> 6u) & 7u);
+    float vx_p = apic_neighbor_velocity(gx + 1, gy, gz, 0);
+    float vy_p = apic_neighbor_velocity(gx, gy + 1, gz, 1);
+    float vz_p = apic_neighbor_velocity(gx, gy, gz + 1, 2);
+    c.divergence = ((vx_p - c.vx) + (vy_p - c.vy) + (vz_p - c.vz)) * apic_params.inv_dx;
+    apic_grid[i] = c;
+}
+
+APIC_KERNEL_PRESSURE {
+    if (i >= apic_params.voxel_count) return;
+    ApicGpuCell c = apic_grid[i];
+    if (c.fluid_flag == 0u) return;
+    uint bi = i / APIC_BRICK_VOXELS_U;
+    if (bi >= apic_params.brick_count) return;
+    uint local = i & 511u;
+    SparseBrickHeader bh = apic_bricks[bi];
+    int gx = bh.bx * 8 + (int)(local & 7u);
+    int gy = bh.by * 8 + (int)((local >> 3u) & 7u);
+    int gz = bh.bz * 8 + (int)((local >> 6u) & 7u);
+    if ((((uint)(gx + gy + gz)) & 1u) != apic_params.color) return;
+    float p_sum = 0.0f;
+    for (int d = 0; d < 6; ++d) {
+        int nx = gx + ((d == 1) ? 1 : ((d == 0) ? -1 : 0));
+        int ny = gy + ((d == 3) ? 1 : ((d == 2) ? -1 : 0));
+        int nz = gz + ((d == 5) ? 1 : ((d == 4) ? -1 : 0));
+        p_sum += apic_neighbor_pressure(nx, ny, nz);
+    }
+    float rhs = -apic_params.dx * apic_params.dx * apic_params.rest_density / apic_params.dt * c.divergence;
+    float p_new = (p_sum + rhs) / 6.0f;
+    c.pressure = max(p_new, 0.0f);
+    apic_grid[i] = c;
+}
+
+APIC_KERNEL_PROJECT {
+    if (i >= apic_params.voxel_count) return;
+    ApicGpuCell c = apic_grid[i];
+    uint bi = i / APIC_BRICK_VOXELS_U;
+    if (bi >= apic_params.brick_count) return;
+    uint local = i & 511u;
+    SparseBrickHeader bh = apic_bricks[bi];
+    int gx = bh.bx * 8 + (int)(local & 7u);
+    int gy = bh.by * 8 + (int)((local >> 3u) & 7u);
+    int gz = bh.bz * 8 + (int)((local >> 6u) & 7u);
+    float p_c = (c.fluid_flag != 0u) ? c.pressure : 0.0f;
+    float p_xm = apic_neighbor_pressure(gx - 1, gy, gz);
+    float p_ym = apic_neighbor_pressure(gx, gy - 1, gz);
+    float p_zm = apic_neighbor_pressure(gx, gy, gz - 1);
+    float k = apic_params.dt / (apic_params.rest_density * apic_params.dx);
+    c.vx -= k * (p_c - p_xm);
+    c.vy -= k * (p_c - p_ym);
+    c.vz -= k * (p_c - p_zm);
+    apic_grid[i] = c;
+}
+
+APIC_KERNEL_G2P {
+    uint pid = i;
+    if (pid >= apic_params.particle_count) return;
+    ApicGpuParticle p = apic_particles[pid];
+    if ((p.flags & 1u) == 0u) return;
+    float inv_dx = apic_params.inv_dx;
+    float3 xp = float3(p.px, p.py, p.pz) * inv_dx;
+    int3 base = int3((int)floor(xp.x - 0.5f), (int)floor(xp.y - 0.5f), (int)floor(xp.z - 0.5f));
+    float3 fx = xp - float3((float)base.x, (float)base.y, (float)base.z);
+    float3 wx = apic_bspline_weights(fx.x);
+    float3 wy = apic_bspline_weights(fx.y);
+    float3 wz = apic_bspline_weights(fx.z);
+    float3 v_pic = float3(0.0f, 0.0f, 0.0f);
+    float3 v_old = float3(0.0f, 0.0f, 0.0f);
+    float c00 = 0.0f; float c01 = 0.0f; float c02 = 0.0f;
+    float c10 = 0.0f; float c11 = 0.0f; float c12 = 0.0f;
+    float c20 = 0.0f; float c21 = 0.0f; float c22 = 0.0f;
+    float d_inv = 4.0f * inv_dx * inv_dx;
+    for (int kk = 0; kk < 3; ++kk) {
+        float wk = apic_weight_at(wz, kk);
+        float dz = ((float)kk - fx.z) * apic_params.dx;
+        for (int jj = 0; jj < 3; ++jj) {
+            float wjk = apic_weight_at(wy, jj) * wk;
+            float dy = ((float)jj - fx.y) * apic_params.dx;
+            for (int ii = 0; ii < 3; ++ii) {
+                float weight = apic_weight_at(wx, ii) * wjk;
+                int nx = base.x + ii;
+                int ny = base.y + jj;
+                int nz = base.z + kk;
+                int bx = apic_floor_div8_i(nx);
+                int by = apic_floor_div8_i(ny);
+                int bz = apic_floor_div8_i(nz);
+                uint slot = apic_hash_brick(bx, by, bz, apic_params.brick_count);
+                SparseBrickHeader bh = apic_bricks[slot];
+                if (bh.bx != bx || bh.by != by || bh.bz != bz) continue;
+                uint lx = (uint)(nx - bx * 8);
+                uint ly = (uint)(ny - by * 8);
+                uint lz = (uint)(nz - bz * 8);
+                uint vidx = bh.data_offset + lx + 8u * (ly + 8u * lz);
+                if (vidx >= apic_params.voxel_count) continue;
+                ApicGpuCell gc = apic_grid[vidx];
+                float3 gv = float3(gc.vx, gc.vy, gc.vz);
+                float3 ogv = float3(gc.old_vx, gc.old_vy, gc.old_vz);
+                float dxp = ((float)ii - fx.x) * apic_params.dx;
+                float3 dpos = float3(dxp, dy, dz);
+                v_pic += weight * gv;
+                v_old += weight * ogv;
+                float sc = weight * d_inv;
+                c00 += sc * gv.x * dpos.x;
+                c01 += sc * gv.x * dpos.y;
+                c02 += sc * gv.x * dpos.z;
+                c10 += sc * gv.y * dpos.x;
+                c11 += sc * gv.y * dpos.y;
+                c12 += sc * gv.y * dpos.z;
+                c20 += sc * gv.z * dpos.x;
+                c21 += sc * gv.z * dpos.y;
+                c22 += sc * gv.z * dpos.z;
+            }
+        }
+    }
+    float3 old_v = float3(p.vx, p.vy, p.vz);
+    float3 v_flip = old_v + (v_pic - v_old);
+    float3 v_new = APIC_MIX(v_pic, v_flip, apic_params.flip_ratio);
+    p.vx = v_new.x;
+    p.vy = v_new.y;
+    p.vz = v_new.z;
+    p.px += apic_params.dt * v_new.x;
+    p.py += apic_params.dt * v_new.y;
+    p.pz += apic_params.dt * v_new.z;
+    p.c00 = c00; p.c01 = c01; p.c02 = c02;
+    p.c10 = c10; p.c11 = c11; p.c12 = c12;
+    p.c20 = c20; p.c21 = c21; p.c22 = c22;
+    apic_particles[pid] = p;
+}
+"""
+
+/// Complete HLSL SM 6.6 compute library with all seven APIC/FLIP entry points.
+pub fn apicg_hlsl_source() -> str {
+    APICG_SHADER_BODY.clone()
+}
+
+/// Complete Metal 3 compute translation unit sharing the exact HLSL math body.
+pub fn apicg_metal_source() -> str {
+    let source = "#include <metal_stdlib>\nusing namespace metal;\n#define FLOKI_METAL 1\n"
+    source.push(apicg_hlsl_source())
+    source
+}

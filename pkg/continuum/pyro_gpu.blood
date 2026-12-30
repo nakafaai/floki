@@ -1,0 +1,1104 @@
+/// 100% Pure Blood GPU 3D Sparse Pyro Combustion kernels on sparse 8x8x8 bricks.
+///
+/// - Kelvin-scale temperature (`ambient_temperature = 300 K`, ignition in K,
+///   heat release in K per unit fuel), never excess-temperature scaling.
+/// - RK2 midpoint semi-Lagrangian advection of velocity, smoke, temperature,
+///   fuel, and soot with trilinear sampling across brick hash lookups.
+/// - Thermal buoyancy from Kelvin temperature excess minus smoke loading.
+/// - Fuel burn rate strictly clamped to available fuel (`burn <= fuel`), so
+///   `fuel >= 0` is an invariant and heat release is monotonic during burning.
+/// - Soot generation `soot += soot_yield * burn` feeds the blackbody emission
+///   kernel (Planck band radiance at 610 / 550 / 465 nm scaled by soot).
+/// - Two-pass vorticity confinement (curl pass plus normalized omega-gradient
+///   cross-product force pass).
+/// - Emits identical-math Direct3D 12 HLSL SM 6.6 and Metal 3 MSL translation
+///   units plus a double-precision CPU oracle.
+namespace floki_continuum
+
+pub const PYROG_THREADGROUP_SIZE: u32 = 64
+pub const PYROG_BRICK_DIM: u32 = 8
+pub const PYROG_BRICK_VOXELS: u32 = 512
+pub const PYROG_HLSL_PROFILE: str = "cs_6_6"
+pub const PYROG_SECOND_RADIATION_CONSTANT: f64 = 1.438776877e-2
+pub const PYROG_WAVELENGTH_RED: f64 = 6.10e-7
+pub const PYROG_WAVELENGTH_GREEN: f64 = 5.50e-7
+pub const PYROG_WAVELENGTH_BLUE: f64 = 4.65e-7
+
+pub const PYROG_ENTRY_ADVECT: str = "floki_pyro_advect"
+pub const PYROG_ENTRY_COMBUST: str = "floki_pyro_combust"
+pub const PYROG_ENTRY_BUOYANCY: str = "floki_pyro_buoyancy"
+pub const PYROG_ENTRY_VORTICITY_CURL: str = "floki_pyro_vorticity_curl"
+pub const PYROG_ENTRY_VORTICITY_APPLY: str = "floki_pyro_vorticity_apply"
+pub const PYROG_ENTRY_BLACKBODY: str = "floki_pyro_blackbody"
+
+/// Byte-exact 48-byte GPU Pyro cell (12 scalar words).
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct PyroGpuCell {
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub smoke: f32
+    pub temperature: f32
+    pub fuel: f32
+    pub soot: f32
+    pub pressure: f32
+    pub divergence: f32
+    pub flags: u32
+    pub pad0: u32
+    pub pad1: u32
+}
+
+/// Byte-exact 16-byte GPU curl record for vorticity confinement.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct PyroGpuCurl {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub mag: f32
+}
+
+/// Byte-exact 16-byte blackbody emission output per voxel.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct PyroGpuEmission {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub luminance: f32
+}
+
+/// Byte-exact 80-byte constant buffer for Pyro compute passes.
+/// Omits Copy because the record exceeds 64 bytes (large_copy_struct).
+@repr(C)
+@derive(Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct PyroGpuParams {
+    pub brick_count: u32
+    pub voxel_count: u32
+    pub flags: u32
+    pub pad0: u32
+    pub dt: f32
+    pub dx: f32
+    pub inv_dx: f32
+    pub ambient_temperature: f32
+    pub buoyancy_alpha: f32
+    pub buoyancy_beta: f32
+    pub vorticity_eps: f32
+    pub ignition_temperature: f32
+    pub burn_rate: f32
+    pub heat_release: f32
+    pub soot_yield: f32
+    pub expansion_rate: f32
+    pub cooling_rate: f32
+    pub smoke_dissipation: f32
+    pub soot_dissipation: f32
+    pub velocity_dissipation: f32
+}
+
+pub fn PyroGpuCell.zero(ambient_temperature: f32) -> PyroGpuCell {
+    PyroGpuCell {
+        vx: 0.0, vy: 0.0, vz: 0.0,
+        smoke: 0.0, temperature: ambient_temperature, fuel: 0.0,
+        soot: 0.0, pressure: 0.0, divergence: 0.0,
+        flags: 0u32, pad0: 0u32, pad1: 0u32,
+    }
+}
+
+pub fn PyroGpuCell.validate(c: PyroGpuCell) -> () fails { Error } {
+    let vals: [f32; 9] = [
+        c.vx, c.vy, c.vz, c.smoke, c.temperature, c.fuel, c.soot, c.pressure, c.divergence,
+    ]
+    for v in vals {
+        if !std.f32.is_finite(v) { fail .NonFinite { field: "pyro_gpu_cell" } }
+    }
+    if c.smoke < 0.0 || c.temperature < 0.0 || c.fuel < 0.0 || c.soot < 0.0 {
+        fail .InvalidParam { field: "pyro_gpu_cell.nonnegative" }
+    }
+}
+
+pub fn PyroGpuParams.validate(p: PyroGpuParams) -> () fails { Error } {
+    let vals: [f32; 16] = [
+        p.dt, p.dx, p.inv_dx, p.ambient_temperature,
+        p.buoyancy_alpha, p.buoyancy_beta, p.vorticity_eps, p.ignition_temperature,
+        p.burn_rate, p.heat_release, p.soot_yield, p.expansion_rate,
+        p.cooling_rate, p.smoke_dissipation, p.soot_dissipation, p.velocity_dissipation,
+    ]
+    for v in vals {
+        if !std.f32.is_finite(v) { fail .NonFinite { field: "pyro_gpu_params" } }
+    }
+    if p.dt <= 0.0 || p.dx <= 0.0 || p.inv_dx <= 0.0 || p.ambient_temperature <= 0.0 ||
+        p.ignition_temperature <= 0.0 || p.burn_rate < 0.0 || p.heat_release < 0.0 ||
+        p.soot_yield < 0.0 || p.buoyancy_alpha < 0.0 || p.buoyancy_beta < 0.0 ||
+        p.vorticity_eps < 0.0 || p.expansion_rate < 0.0 || p.cooling_rate < 0.0 ||
+        p.smoke_dissipation < 0.0 || p.soot_dissipation < 0.0 || p.velocity_dissipation < 0.0 {
+        fail .InvalidParam { field: "pyro_gpu_params.bounds" }
+    }
+    if p.brick_count > 1023u32 {
+        fail .InvalidParam { field: "pyro_gpu_params.brick_count" }
+    }
+}
+
+pub fn pyrog_c_header() -> str {
+    abi.c_header("FLOKI_PYRO_GPU_ABI_H", [
+        abi.C.c_decl(Option<PyroGpuCell>.None),
+        abi.C.c_decl(Option<PyroGpuCurl>.None),
+        abi.C.c_decl(Option<PyroGpuEmission>.None),
+        abi.C.c_decl(Option<PyroGpuParams>.None),
+    ])
+}
+
+pub fn pyrog_hlsl_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<PyroGpuCell>.None),
+        abi.Hlsl.hlsl_decl(Option<PyroGpuCurl>.None),
+        abi.Hlsl.hlsl_decl(Option<PyroGpuEmission>.None),
+        abi.Hlsl.hlsl_decl(Option<PyroGpuParams>.None),
+    ])
+}
+
+pub fn pyrog_metal_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<PyroGpuCell>.None),
+        abi.Metal.metal_decl(Option<PyroGpuCurl>.None),
+        abi.Metal.metal_decl(Option<PyroGpuEmission>.None),
+        abi.Metal.metal_decl(Option<PyroGpuParams>.None),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Double-precision CPU Pyro oracle, combustion invariants, and blackbody.
+// ---------------------------------------------------------------------------
+
+/// Double-precision Pyro configuration for the CPU oracle.
+@derive(Eq)
+pub struct PyroGpuConfig {
+    pub dx: f64
+    pub ambient_temperature: f64
+    pub buoyancy_alpha: f64
+    pub buoyancy_beta: f64
+    pub vorticity_eps: f64
+    pub ignition_temperature: f64
+    pub burn_rate: f64
+    pub heat_release: f64
+    pub soot_yield: f64
+    pub expansion_rate: f64
+    pub cooling_rate: f64
+    pub velocity_dissipation: f64
+    pub smoke_dissipation: f64
+    pub soot_dissipation: f64
+    pub prune_epsilon: f64
+}
+
+pub fn PyroGpuConfig.standard(dx: f64) -> PyroGpuConfig {
+    PyroGpuConfig {
+        dx,
+        ambient_temperature: 300.0,
+        buoyancy_alpha: 0.08,
+        buoyancy_beta: 0.025,
+        vorticity_eps: 2.5,
+        ignition_temperature: 450.0,
+        burn_rate: 8.0,
+        heat_release: 1800.0,
+        soot_yield: 0.6,
+        expansion_rate: 0.25,
+        cooling_rate: 0.3,
+        velocity_dissipation: 0.01,
+        smoke_dissipation: 0.02,
+        soot_dissipation: 0.02,
+        prune_epsilon: 1.0e-5,
+    }
+}
+
+pub fn PyroGpuConfig.validate(c: PyroGpuConfig) -> () fails { Error } {
+    let vals: [f64; 15] = [
+        c.dx, c.ambient_temperature, c.buoyancy_alpha, c.buoyancy_beta,
+        c.vorticity_eps, c.ignition_temperature, c.burn_rate, c.heat_release,
+        c.soot_yield, c.expansion_rate, c.cooling_rate, c.velocity_dissipation,
+        c.smoke_dissipation, c.soot_dissipation, c.prune_epsilon,
+    ]
+    for v in vals {
+        if !std.f64.is_finite(v) { fail .NonFinite { field: "pyro_gpu_config" } }
+    }
+    if c.dx <= 0.0 || c.ambient_temperature <= 0.0 || c.buoyancy_alpha < 0.0 ||
+        c.buoyancy_beta < 0.0 || c.vorticity_eps < 0.0 || c.ignition_temperature <= 0.0 ||
+        c.burn_rate < 0.0 || c.heat_release < 0.0 || c.soot_yield < 0.0 ||
+        c.expansion_rate < 0.0 || c.cooling_rate < 0.0 || c.velocity_dissipation < 0.0 ||
+        c.smoke_dissipation < 0.0 || c.soot_dissipation < 0.0 || c.prune_epsilon < 0.0 {
+        fail .InvalidParam { field: "pyro_gpu_config.bounds" }
+    }
+}
+
+/// Double-precision Pyro voxel state.
+@derive(Eq)
+pub struct PyroOracleCell {
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub smoke: f64
+    pub temperature: f64
+    pub fuel: f64
+    pub soot: f64
+    pub pressure: f64
+    pub divergence: f64
+}
+
+pub fn PyroOracleCell.ambient(ambient_temperature: f64) -> PyroOracleCell {
+    PyroOracleCell {
+        vx: 0.0, vy: 0.0, vz: 0.0,
+        smoke: 0.0, temperature: ambient_temperature, fuel: 0.0,
+        soot: 0.0, pressure: 0.0, divergence: 0.0,
+    }
+}
+
+/// Sparse 8x8x8 brick grid for the GPU Pyro pipeline CPU oracle.
+pub struct PyroGrid {
+    pub ambient_temperature: f64
+    pub coords: Vec<BrickCoord>
+    pub cells: Vec<PyroOracleCell>
+    priv index: Map<BrickCoord, u64>
+}
+
+pub fn PyroGrid.new(ambient_temperature: f64) -> PyroGrid fails { Error } {
+    if !std.f64.is_finite(ambient_temperature) || ambient_temperature <= 0.0 {
+        fail .InvalidParam { field: "pyro_grid.ambient_temperature" }
+    }
+    PyroGrid {
+        ambient_temperature,
+        coords: Vec.new<BrickCoord>(),
+        cells: Vec.new<PyroOracleCell>(),
+        index: Map.new<BrickCoord, u64>(),
+    }
+}
+
+pub fn PyroGrid.ensure_brick(mut g: PyroGrid, coord: BrickCoord) -> u64 {
+    if g.index.lookup(coord) is .Some(idx) {
+        return idx
+    }
+    let idx = g.coords.len()
+    g.coords.push(coord)
+    for _ in 0..PYROG_BRICK_VOXELS.to_u64() {
+        g.cells.push(PyroOracleCell.ambient(g.ambient_temperature))
+    }
+    g.index.insert(coord, idx)
+    idx
+}
+
+pub fn PyroGrid.brick_count(g: PyroGrid) -> u64 {
+    g.coords.len()
+}
+
+pub fn PyroGrid.cell_index(g: PyroGrid, c: VoxelCoord) -> Option<u64> {
+    let (bc, local) = voxel_to_brick_local(c)
+    match g.index.lookup(bc) {
+        .Some(bi) => .Some(bi * PYROG_BRICK_VOXELS.to_u64() + local),
+        .None => .None,
+    }
+}
+
+pub fn PyroGrid.cell_at(g: PyroGrid, c: VoxelCoord) -> PyroOracleCell {
+    match g.cell_index(c) {
+        .Some(idx) => g.cells[idx].clone(),
+        .None => PyroOracleCell.ambient(g.ambient_temperature),
+    }
+}
+
+pub fn PyroGrid.set_cell(mut g: PyroGrid, c: VoxelCoord, cell: PyroOracleCell) {
+    let (bc, _) = voxel_to_brick_local(c)
+    let bi = g.ensure_brick(bc)
+    let lx = (c.ix - bc.bx * 8).to_u64()
+    let ly = (c.iy - bc.by * 8).to_u64()
+    let lz = (c.iz - bc.bz * 8).to_u64()
+    g.cells[bi * PYROG_BRICK_VOXELS.to_u64() + lx + 8u64 * (ly + 8u64 * lz)] = cell.clone()
+}
+
+pub fn PyroGrid.total_smoke(g: PyroGrid) -> f64 {
+    let total = 0.0
+    for c in g.cells { total += c.smoke }
+    total
+}
+
+pub fn PyroGrid.total_fuel(g: PyroGrid) -> f64 {
+    let total = 0.0
+    for c in g.cells { total += c.fuel }
+    total
+}
+
+pub fn PyroGrid.total_soot(g: PyroGrid) -> f64 {
+    let total = 0.0
+    for c in g.cells { total += c.soot }
+    total
+}
+
+pub fn PyroGrid.max_temperature(g: PyroGrid) -> f64 {
+    let t = g.ambient_temperature
+    for c in g.cells {
+        if c.temperature > t { t = c.temperature }
+    }
+    t
+}
+
+/// Total excess thermal energy in Kelvin summed over active cells.
+pub fn PyroGrid.total_temperature_excess(g: PyroGrid) -> f64 {
+    let total = 0.0
+    for c in g.cells {
+        total += c.temperature - g.ambient_temperature
+    }
+    total
+}
+
+priv fn pyrog_cell_active(c: PyroOracleCell, ambient: f64, eps: f64) -> bool {
+    c.smoke > eps || c.fuel > eps || c.soot > eps || std.f64.abs(c.temperature - ambient) > 2.0
+}
+
+priv fn pyrog_sort_coords(coords: Vec<BrickCoord>) -> Vec<BrickCoord> {
+    let out = coords.clone()
+    out.sort_by { a, b =>
+        if a.bx < b.bx { return .Less }
+        if a.bx > b.bx { return .Greater }
+        if a.by < b.by { return .Less }
+        if a.by > b.by { return .Greater }
+        if a.bz < b.bz { .Less } else if a.bz > b.bz { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Allocate one-brick halo around active boundary cells as a plume expands.
+pub fn PyroGrid.expand_frontier(mut g: PyroGrid, config: PyroGpuConfig) {
+    let amb = g.ambient_temperature
+    let eps = config.prune_epsilon
+    let wanted = Set.new<BrickCoord>()
+    for bi in 0..g.coords.len() {
+        let bc = g.coords[bi]
+        let touch_xm = false
+        let touch_xp = false
+        let touch_ym = false
+        let touch_yp = false
+        let touch_zm = false
+        let touch_zp = false
+        for li in 0..PYROG_BRICK_VOXELS.to_u64() {
+            let c = g.cells[bi * PYROG_BRICK_VOXELS.to_u64() + li].clone()
+            if !pyrog_cell_active(c, amb, eps) { continue }
+            let lx = li & 7u64
+            let ly = (li >> 3u64) & 7u64
+            let lz = (li >> 6u64) & 7u64
+            if lx <= 1u64 { touch_xm = true }
+            if lx >= 6u64 { touch_xp = true }
+            if ly <= 1u64 { touch_ym = true }
+            if ly >= 6u64 { touch_yp = true }
+            if lz <= 1u64 { touch_zm = true }
+            if lz >= 6u64 { touch_zp = true }
+        }
+        if touch_xm { let _ = wanted.insert(BrickCoord { bx: bc.bx - 1, by: bc.by, bz: bc.bz }) }
+        if touch_xp { let _ = wanted.insert(BrickCoord { bx: bc.bx + 1, by: bc.by, bz: bc.bz }) }
+        if touch_ym { let _ = wanted.insert(BrickCoord { bx: bc.bx, by: bc.by - 1, bz: bc.bz }) }
+        if touch_yp { let _ = wanted.insert(BrickCoord { bx: bc.bx, by: bc.by + 1, bz: bc.bz }) }
+        if touch_zm { let _ = wanted.insert(BrickCoord { bx: bc.bx, by: bc.by, bz: bc.bz - 1 }) }
+        if touch_zp { let _ = wanted.insert(BrickCoord { bx: bc.bx, by: bc.by, bz: bc.bz + 1 }) }
+    }
+    let list = Vec.new<BrickCoord>()
+    for bc in wanted.items_view() { list.push(bc) }
+    let sorted = pyrog_sort_coords(list)
+    for bc in sorted {
+        if g.index.lookup(bc).is_none() { let _ = g.ensure_brick(bc) }
+    }
+}
+
+/// Trilinear sample across sparse bricks; missing bricks are ambient cells.
+pub fn pyrog_sample_cell(grid: PyroGrid, gx: f64, gy: f64, gz: f64) -> PyroOracleCell {
+    let ix0 = std.f64.floor(gx).to_i32()
+    let iy0 = std.f64.floor(gy).to_i32()
+    let iz0 = std.f64.floor(gz).to_i32()
+    let fx = gx - ix0.to_f64()
+    let fy = gy - iy0.to_f64()
+    let fz = gz - iz0.to_f64()
+    let out = PyroOracleCell.ambient(grid.ambient_temperature)
+    for dz in 0..2u64 {
+        let wz = if dz == 0 { 1.0 - fz } else { fz }
+        for dy in 0..2u64 {
+            let wy = if dy == 0 { 1.0 - fy } else { fy }
+            for dx_i in 0..2u64 {
+                let wx = if dx_i == 0 { 1.0 - fx } else { fx }
+                let w = wx * wy * wz
+                let c = grid.cell_at(VoxelCoord {
+                    ix: ix0 + dx_i.to_i32(),
+                    iy: iy0 + dy.to_i32(),
+                    iz: iz0 + dz.to_i32(),
+                })
+                out.vx += w * c.vx
+                out.vy += w * c.vy
+                out.vz += w * c.vz
+                out.smoke += w * c.smoke
+                out.fuel += w * c.fuel
+                out.soot += w * c.soot
+                out.temperature += w * (c.temperature - grid.ambient_temperature)
+            }
+        }
+    }
+    out
+}
+
+/// RK2 midpoint semi-Lagrangian advection with cooling, dissipation, and positivity clamps.
+pub fn pyrog_advect(grid: PyroGrid, config: PyroGpuConfig, dt: f64) -> PyroGrid fails { Error } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .InvalidParam { field: "pyro_gpu.dt" }
+    }
+    let dst = PyroGrid.new(config.ambient_temperature)?
+    let inv_dx = 1.0 / config.dx
+    for bi in 0..grid.coords.len() {
+        let bc = grid.coords[bi]
+        let dbi = dst.ensure_brick(bc)
+        for li in 0..PYROG_BRICK_VOXELS.to_u64() {
+            let cur = grid.cells[bi * PYROG_BRICK_VOXELS.to_u64() + li].clone()
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let px = (bc.bx * 8 + lx).to_f64()
+            let py = (bc.by * 8 + ly).to_f64()
+            let pz = (bc.bz * 8 + lz).to_f64()
+            let mx = px - 0.5 * cur.vx * dt * inv_dx
+            let my = py - 0.5 * cur.vy * dt * inv_dx
+            let mz = pz - 0.5 * cur.vz * dt * inv_dx
+            let mid = pyrog_sample_cell(grid, mx, my, mz)
+            let bx = px - mid.vx * dt * inv_dx
+            let by = py - mid.vy * dt * inv_dx
+            let bz = pz - mid.vz * dt * inv_dx
+            let adv = pyrog_sample_cell(grid, bx, by, bz)
+            let vel_keep = std.f64.exp(-config.velocity_dissipation * dt)
+            let smoke_keep = std.f64.exp(-config.smoke_dissipation * dt)
+            let soot_keep = std.f64.exp(-config.soot_dissipation * dt)
+            let cool_keep = std.f64.exp(-config.cooling_rate * dt)
+            let out = cur.clone()
+            out.vx = adv.vx * vel_keep
+            out.vy = adv.vy * vel_keep
+            out.vz = adv.vz * vel_keep
+            out.smoke = std.f64.max(adv.smoke * smoke_keep, 0.0)
+            out.fuel = std.f64.max(adv.fuel, 0.0)
+            out.soot = std.f64.max(adv.soot * soot_keep, 0.0)
+            out.temperature = std.f64.max(
+                config.ambient_temperature + (adv.temperature - config.ambient_temperature) * cool_keep,
+                config.ambient_temperature,
+            )
+            out.pressure = cur.pressure
+            out.divergence = cur.divergence
+            dst.cells[dbi * PYROG_BRICK_VOXELS.to_u64() + li] = move out
+        }
+    }
+    dst
+}
+
+/// Thermal buoyancy in Kelvin: hot gas rises, smoke loading weighs downward.
+pub fn pyrog_buoyancy(mut grid: PyroGrid, config: PyroGpuConfig, dt: f64) {
+    let amb = config.ambient_temperature
+    for i in 0..grid.cells.len() {
+        let c = grid.cells[i].clone()
+        let buoy = config.buoyancy_beta * (c.temperature - amb) - config.buoyancy_alpha * c.smoke
+        c.vy += buoy * dt
+        grid.cells[i] = move c
+    }
+}
+
+/// Fuel burn report from one combustion pass.
+@derive(Copy, Eq)
+pub struct PyroBurnReport {
+    pub fuel_burned: f64
+    pub heat_released: f64
+    pub soot_generated: f64
+    pub smoke_generated: f64
+}
+
+pub fn PyroBurnReport.zero() -> PyroBurnReport {
+    PyroBurnReport {
+        fuel_burned: 0.0,
+        heat_released: 0.0,
+        soot_generated: 0.0,
+        smoke_generated: 0.0,
+    }
+}
+
+/// Combustion pass: burn is clamped to available fuel, heat is released in K,
+/// soot and smoke receive `soot_yield * burn`, expansion feeds divergence.
+pub fn pyrog_combust(mut grid: PyroGrid, config: PyroGpuConfig, dt: f64) -> PyroBurnReport fails { Error } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .InvalidParam { field: "pyro_gpu.dt" }
+    }
+    let report = PyroBurnReport.zero()
+    for i in 0..grid.cells.len() {
+        let c = grid.cells[i].clone()
+        if c.fuel > 0.0 && c.temperature >= config.ignition_temperature {
+            let rate = c.fuel * config.burn_rate * dt
+            let burn = std.f64.max(std.f64.min(c.fuel, rate), 0.0)
+            c.fuel = std.f64.max(c.fuel - burn, 0.0)
+            c.temperature = std.f64.max(c.temperature + config.heat_release * burn, config.ambient_temperature)
+            let soot_add = config.soot_yield * burn
+            c.soot += soot_add
+            c.smoke += soot_add
+            c.divergence = config.expansion_rate * burn / dt
+            report.fuel_burned += burn
+            report.heat_released += config.heat_release * burn
+            report.soot_generated += soot_add
+            report.smoke_generated += soot_add
+        } else {
+            c.divergence = 0.0
+        }
+        grid.cells[i] = move c
+    }
+    report
+}
+
+/// Compute total discrete curl energy `sum ||curl u||^2` across active bricks.
+pub fn pyrog_enstrophy(grid: PyroGrid, config: PyroGpuConfig) -> f64 {
+    let inv_2dx = 0.5 / config.dx
+    let total = 0.0
+    for bi in 0..grid.coords.len() {
+        let bc = grid.coords[bi]
+        for li in 0..PYROG_BRICK_VOXELS.to_u64() {
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let ix = bc.bx * 8 + lx
+            let iy = bc.by * 8 + ly
+            let iz = bc.bz * 8 + lz
+            let xp = grid.cell_at(VoxelCoord { ix: ix + 1, iy, iz })
+            let xm = grid.cell_at(VoxelCoord { ix: ix - 1, iy, iz })
+            let yp = grid.cell_at(VoxelCoord { ix, iy: iy + 1, iz })
+            let ym = grid.cell_at(VoxelCoord { ix, iy: iy - 1, iz })
+            let zp = grid.cell_at(VoxelCoord { ix, iy, iz: iz + 1 })
+            let zm = grid.cell_at(VoxelCoord { ix, iy, iz: iz - 1 })
+            let cx = ((yp.vz - ym.vz) - (zp.vy - zm.vy)) * inv_2dx
+            let cy = ((zp.vx - zm.vx) - (xp.vz - xm.vz)) * inv_2dx
+            let cz = ((xp.vy - xm.vy) - (yp.vx - ym.vx)) * inv_2dx
+            total += cx * cx + cy * cy + cz * cz
+        }
+    }
+    total
+}
+
+/// Vorticity confinement: compute curl, normalize gradient of |omega|, add N x omega.
+pub fn pyrog_vorticity(mut grid: PyroGrid, config: PyroGpuConfig, dt: f64) fails { Error } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .InvalidParam { field: "pyro_gpu.dt" }
+    }
+    if config.vorticity_eps <= 0.0 { return }
+    let inv_2dx = 0.5 / config.dx
+    let n = grid.cells.len()
+    let cx = Vec.filled<f64>(n, 0.0)
+    let cy = Vec.filled<f64>(n, 0.0)
+    let cz = Vec.filled<f64>(n, 0.0)
+    let mag = Vec.filled<f64>(n, 0.0)
+    for bi in 0..grid.coords.len() {
+        let bc = grid.coords[bi]
+        for li in 0..PYROG_BRICK_VOXELS.to_u64() {
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let ix = bc.bx * 8 + lx
+            let iy = bc.by * 8 + ly
+            let iz = bc.bz * 8 + lz
+            let xp = grid.cell_at(VoxelCoord { ix: ix + 1, iy, iz })
+            let xm = grid.cell_at(VoxelCoord { ix: ix - 1, iy, iz })
+            let yp = grid.cell_at(VoxelCoord { ix, iy: iy + 1, iz })
+            let ym = grid.cell_at(VoxelCoord { ix, iy: iy - 1, iz })
+            let zp = grid.cell_at(VoxelCoord { ix, iy, iz: iz + 1 })
+            let zm = grid.cell_at(VoxelCoord { ix, iy, iz: iz - 1 })
+            let wx = ((yp.vz - ym.vz) - (zp.vy - zm.vy)) * inv_2dx
+            let wy = ((zp.vx - zm.vx) - (xp.vz - xm.vz)) * inv_2dx
+            let wz = ((xp.vy - xm.vy) - (yp.vx - ym.vx)) * inv_2dx
+            let idx = bi * PYROG_BRICK_VOXELS.to_u64() + li
+            cx[idx] = wx
+            cy[idx] = wy
+            cz[idx] = wz
+            mag[idx] = std.f64.sqrt(wx * wx + wy * wy + wz * wz)
+        }
+    }
+    let vort_scale = config.vorticity_eps * config.dx * dt
+    for bi in 0..grid.coords.len() {
+        let bc = grid.coords[bi]
+        for li in 0..PYROG_BRICK_VOXELS.to_u64() {
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let ix = bc.bx * 8 + lx
+            let iy = bc.by * 8 + ly
+            let iz = bc.bz * 8 + lz
+            let idx = bi * PYROG_BRICK_VOXELS.to_u64() + li
+            let m_xp = match grid.cell_index(VoxelCoord { ix: ix + 1, iy, iz }) {
+                .Some(j) => mag[j],
+                .None => 0.0,
+            }
+            let m_xm = match grid.cell_index(VoxelCoord { ix: ix - 1, iy, iz }) {
+                .Some(j) => mag[j],
+                .None => 0.0,
+            }
+            let m_yp = match grid.cell_index(VoxelCoord { ix, iy: iy + 1, iz }) {
+                .Some(j) => mag[j],
+                .None => 0.0,
+            }
+            let m_ym = match grid.cell_index(VoxelCoord { ix, iy: iy - 1, iz }) {
+                .Some(j) => mag[j],
+                .None => 0.0,
+            }
+            let m_zp = match grid.cell_index(VoxelCoord { ix, iy, iz: iz + 1 }) {
+                .Some(j) => mag[j],
+                .None => 0.0,
+            }
+            let m_zm = match grid.cell_index(VoxelCoord { ix, iy, iz: iz - 1 }) {
+                .Some(j) => mag[j],
+                .None => 0.0,
+            }
+            let gx = (m_xp - m_xm) * inv_2dx
+            let gy = (m_yp - m_ym) * inv_2dx
+            let gz = (m_zp - m_zm) * inv_2dx
+            let glen = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+            if glen > 1.0e-8 {
+                let nx = gx / glen
+                let ny = gy / glen
+                let nz = gz / glen
+                let wx = cx[idx]
+                let wy = cy[idx]
+                let wz = cz[idx]
+                let c = grid.cells[idx].clone()
+                c.vx += vort_scale * (ny * wz - nz * wy)
+                c.vy += vort_scale * (nz * wx - nx * wz)
+                c.vz += vort_scale * (nx * wy - ny * wx)
+                grid.cells[idx] = move c
+            }
+        }
+    }
+}
+
+/// One full GPU-equivalent Pyro step: advect, buoyancy, combust, vorticity.
+pub fn pyrog_step(
+    mut grid: PyroGrid,
+    config: PyroGpuConfig,
+    dt: f64,
+) -> (PyroGrid, PyroBurnReport) fails { Error } {
+    config.validate()?
+    if !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .InvalidParam { field: "pyro_gpu.dt" }
+    }
+    grid.expand_frontier(config)
+    let adv = pyrog_advect(grid, config, dt)?
+    pyrog_buoyancy(mut adv, config, dt)
+    let report = pyrog_combust(mut adv, config, dt)?
+    pyrog_vorticity(mut adv, config, dt)?
+    (adv, report)
+}
+
+/// Planck band radiance relative to a reference wavelength at a reference
+/// temperature, evaluated with the exponent difference so low-temperature f32
+/// ratios stay accurate without overflow.
+pub fn pyrog_planck_rel(
+    wavelength_m: f64,
+    temperature_k: f64,
+    ref_wavelength_m: f64,
+    ref_temperature_k: f64,
+) -> f64 {
+    let t = std.f64.max(temperature_k, 1.0)
+    let x = PYROG_SECOND_RADIATION_CONSTANT / (wavelength_m * t)
+    let xr = PYROG_SECOND_RADIATION_CONSTANT / (ref_wavelength_m * ref_temperature_k)
+    let d = std.f64.clamp(xr - x, -80.0, 80.0)
+    let lam = ref_wavelength_m / wavelength_m
+    let lam5 = lam * lam * lam * lam * lam
+    lam5 * std.f64.exp(d) * (1.0 - std.f64.exp(-xr)) / (1.0 - std.f64.exp(-x))
+}
+
+/// Blackbody RGB radiance in Kelvin normalized to the green band at 1000 K.
+/// Higher temperature increases both total radiance and the blue/red ratio.
+pub fn pyrog_blackbody_rgb(temperature_k: f64) -> floki_math.Vec3 {
+    let r = pyrog_planck_rel(PYROG_WAVELENGTH_RED, temperature_k, PYROG_WAVELENGTH_GREEN, 1000.0)
+    let g = pyrog_planck_rel(PYROG_WAVELENGTH_GREEN, temperature_k, PYROG_WAVELENGTH_GREEN, 1000.0)
+    let b = pyrog_planck_rel(PYROG_WAVELENGTH_BLUE, temperature_k, PYROG_WAVELENGTH_GREEN, 1000.0)
+    floki_math.vec3(r, g, b)
+}
+
+/// Soot-weighted blackbody emission for a cell.
+pub fn pyrog_cell_emission(cell: PyroOracleCell) -> floki_math.Vec3 {
+    let rgb = pyrog_blackbody_rgb(cell.temperature)
+    rgb.scale(std.f64.max(cell.soot, 0.0))
+}
+
+// ---------------------------------------------------------------------------
+// Shared HLSL SM 6.6 / Metal 3 MSL compute source.
+// ---------------------------------------------------------------------------
+
+/// Shared Pyro compute body. Advection, combustion, buoyancy, vorticity, and
+/// blackbody equations are shared verbatim across HLSL SM 6.6 and Metal 3 MSL.
+pub const PYROG_SHADER_BODY: str = """
+// Floki sparse 8x8x8 3D Pyro Kelvin combustion kernels (HLSL SM 6.6 / Metal 3 MSL).
+
+struct SparseBrickHeader {
+    int bx;
+    int by;
+    int bz;
+    uint active_voxels;
+    uint data_offset;
+    uint hash_slot;
+    uint flags;
+    uint generation;
+};
+
+struct PyroGpuCell {
+    float vx;
+    float vy;
+    float vz;
+    float smoke;
+    float temperature;
+    float fuel;
+    float soot;
+    float pressure;
+    float divergence;
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+struct PyroGpuCurl {
+    float cx;
+    float cy;
+    float cz;
+    float mag;
+};
+
+struct PyroGpuEmission {
+    float r;
+    float g;
+    float b;
+    float luminance;
+};
+
+struct PyroGpuParams {
+    uint brick_count;
+    uint voxel_count;
+    uint flags;
+    uint pad0;
+    float dt;
+    float dx;
+    float inv_dx;
+    float ambient_temperature;
+    float buoyancy_alpha;
+    float buoyancy_beta;
+    float vorticity_eps;
+    float ignition_temperature;
+    float burn_rate;
+    float heat_release;
+    float soot_yield;
+    float expansion_rate;
+    float cooling_rate;
+    float smoke_dissipation;
+    float soot_dissipation;
+    float velocity_dissipation;
+};
+
+#define PYRO_BRICK_VOXELS_U 512u
+#define PYRO_C2_F 0.01438776877f
+
+#ifndef FLOKI_METAL
+cbuffer PyroCbuf : register(b0) { PyroGpuParams pyro_params; };
+StructuredBuffer<SparseBrickHeader> pyro_bricks : register(t0);
+StructuredBuffer<PyroGpuCell> pyro_src : register(t1);
+RWStructuredBuffer<PyroGpuCell> pyro_dst : register(u0);
+RWStructuredBuffer<PyroGpuCell> pyro_cells : register(u1);
+RWStructuredBuffer<PyroGpuCurl> pyro_curl : register(u2);
+RWStructuredBuffer<PyroGpuEmission> pyro_emission : register(u3);
+#define PYRO_INDEX uint i : SV_DispatchThreadID
+#define PYRO_KERNEL_ADVECT [numthreads(64,1,1)] void floki_pyro_advect(PYRO_INDEX)
+#define PYRO_KERNEL_COMBUST [numthreads(64,1,1)] void floki_pyro_combust(PYRO_INDEX)
+#define PYRO_KERNEL_BUOYANCY [numthreads(64,1,1)] void floki_pyro_buoyancy(PYRO_INDEX)
+#define PYRO_KERNEL_CURL [numthreads(64,1,1)] void floki_pyro_vorticity_curl(PYRO_INDEX)
+#define PYRO_KERNEL_APPLY [numthreads(64,1,1)] void floki_pyro_vorticity_apply(PYRO_INDEX)
+#define PYRO_KERNEL_BLACKBODY [numthreads(64,1,1)] void floki_pyro_blackbody(PYRO_INDEX)
+#else
+#define PYRO_INDEX uint i [[thread_position_in_grid]]
+#define PYRO_KERNEL_ADVECT kernel void floki_pyro_advect(device const SparseBrickHeader* pyro_bricks [[buffer(1)]], device const PyroGpuCell* pyro_src [[buffer(2)]], device PyroGpuCell* pyro_dst [[buffer(3)]], constant PyroGpuParams& pyro_params [[buffer(0)]], PYRO_INDEX)
+#define PYRO_KERNEL_COMBUST kernel void floki_pyro_combust(device PyroGpuCell* pyro_cells [[buffer(4)]], constant PyroGpuParams& pyro_params [[buffer(0)]], PYRO_INDEX)
+#define PYRO_KERNEL_BUOYANCY kernel void floki_pyro_buoyancy(device PyroGpuCell* pyro_cells [[buffer(4)]], constant PyroGpuParams& pyro_params [[buffer(0)]], PYRO_INDEX)
+#define PYRO_KERNEL_CURL kernel void floki_pyro_vorticity_curl(device const SparseBrickHeader* pyro_bricks [[buffer(1)]], device const PyroGpuCell* pyro_cells [[buffer(4)]], device PyroGpuCurl* pyro_curl [[buffer(5)]], constant PyroGpuParams& pyro_params [[buffer(0)]], PYRO_INDEX)
+#define PYRO_KERNEL_APPLY kernel void floki_pyro_vorticity_apply(device const SparseBrickHeader* pyro_bricks [[buffer(1)]], device PyroGpuCell* pyro_cells [[buffer(4)]], device const PyroGpuCurl* pyro_curl [[buffer(5)]], constant PyroGpuParams& pyro_params [[buffer(0)]], PYRO_INDEX)
+#define PYRO_KERNEL_BLACKBODY kernel void floki_pyro_blackbody(device const PyroGpuCell* pyro_cells [[buffer(4)]], device PyroGpuEmission* pyro_emission [[buffer(6)]], constant PyroGpuParams& pyro_params [[buffer(0)]], PYRO_INDEX)
+#endif
+
+static int pyro_floor_div8_i(int v) {
+    return (v >= 0) ? (int)((uint)v >> 3u) : -(int)((((uint)(-v - 1)) >> 3u) + 1u);
+}
+
+static uint pyro_hash_brick(int bx, int by, int bz, uint count) {
+    if (count == 0u) return 0u;
+    uint h = ((uint)bx * 73856093u) ^ ((uint)by * 19349663u) ^ ((uint)bz * 83492791u);
+    return h % count;
+}
+
+static PyroGpuCell pyro_ambient_cell(float ambient) {
+    PyroGpuCell c;
+    c.vx = 0.0f; c.vy = 0.0f; c.vz = 0.0f;
+    c.smoke = 0.0f; c.temperature = ambient; c.fuel = 0.0f;
+    c.soot = 0.0f; c.pressure = 0.0f; c.divergence = 0.0f;
+    c.flags = 0u; c.pad0 = 0u; c.pad1 = 0u;
+    return c;
+}
+
+static PyroGpuCurl pyro_zero_curl() {
+    PyroGpuCurl c;
+    c.cx = 0.0f; c.cy = 0.0f; c.cz = 0.0f; c.mag = 0.0f;
+    return c;
+}
+
+static float pyro_planck_rel(float wavelength_m, float temp_k, float ref_wavelength_m, float ref_temp_k) {
+    float t = max(temp_k, 1.0f);
+    float x = PYRO_C2_F / (wavelength_m * t);
+    float xr = PYRO_C2_F / (ref_wavelength_m * ref_temp_k);
+    float d = clamp(xr - x, -80.0f, 80.0f);
+    float lam = ref_wavelength_m / wavelength_m;
+    float lam5 = lam * lam * lam * lam * lam;
+    return lam5 * exp(d) * (1.0f - exp(-xr)) / (1.0f - exp(-x));
+}
+
+static float3 pyro_blackbody_rgb(float temp_k) {
+    float r = pyro_planck_rel(6.10e-7f, temp_k, 5.50e-7f, 1000.0f);
+    float g = pyro_planck_rel(5.50e-7f, temp_k, 5.50e-7f, 1000.0f);
+    float b = pyro_planck_rel(4.65e-7f, temp_k, 5.50e-7f, 1000.0f);
+    return float3(r, g, b);
+}
+
+#define PYRO_FETCH_CELLS(dst, qx, qy, qz) do { \\
+    PyroGpuCell p_c_ = pyro_ambient_cell(pyro_params.ambient_temperature); \\
+    if (pyro_params.brick_count > 0u) { \\
+        int p_bx_ = pyro_floor_div8_i(qx); \\
+        int p_by_ = pyro_floor_div8_i(qy); \\
+        int p_bz_ = pyro_floor_div8_i(qz); \\
+        uint p_slot_ = pyro_hash_brick(p_bx_, p_by_, p_bz_, pyro_params.brick_count); \\
+        SparseBrickHeader p_bh_ = pyro_bricks[p_slot_]; \\
+        if (p_bh_.bx == p_bx_ && p_bh_.by == p_by_ && p_bh_.bz == p_bz_) { \\
+            uint p_lx_ = (uint)(qx - p_bx_ * 8); \\
+            uint p_ly_ = (uint)(qy - p_by_ * 8); \\
+            uint p_lz_ = (uint)(qz - p_bz_ * 8); \\
+            uint p_idx_ = p_bh_.data_offset + p_lx_ + 8u * (p_ly_ + 8u * p_lz_); \\
+            if (p_idx_ < pyro_params.voxel_count) p_c_ = pyro_cells[p_idx_]; \\
+        } \\
+    } \\
+    (dst) = p_c_; \\
+} while (0)
+
+#define PYRO_FETCH_CURL(dst, qx, qy, qz) do { \\
+    PyroGpuCurl p_c_ = pyro_zero_curl(); \\
+    if (pyro_params.brick_count > 0u) { \\
+        int p_bx_ = pyro_floor_div8_i(qx); \\
+        int p_by_ = pyro_floor_div8_i(qy); \\
+        int p_bz_ = pyro_floor_div8_i(qz); \\
+        uint p_slot_ = pyro_hash_brick(p_bx_, p_by_, p_bz_, pyro_params.brick_count); \\
+        SparseBrickHeader p_bh_ = pyro_bricks[p_slot_]; \\
+        if (p_bh_.bx == p_bx_ && p_bh_.by == p_by_ && p_bh_.bz == p_bz_) { \\
+            uint p_lx_ = (uint)(qx - p_bx_ * 8); \\
+            uint p_ly_ = (uint)(qy - p_by_ * 8); \\
+            uint p_lz_ = (uint)(qz - p_bz_ * 8); \\
+            uint p_idx_ = p_bh_.data_offset + p_lx_ + 8u * (p_ly_ + 8u * p_lz_); \\
+            if (p_idx_ < pyro_params.voxel_count) p_c_ = pyro_curl[p_idx_]; \\
+        } \\
+    } \\
+    (dst) = p_c_; \\
+} while (0)
+
+#define PYRO_SAMPLE_SRC(dst, px, py, pz) do { \\
+    int p_ix0_ = (int)floor(px); \\
+    int p_iy0_ = (int)floor(py); \\
+    int p_iz0_ = (int)floor(pz); \\
+    float p_fx_ = px - (float)p_ix0_; \\
+    float p_fy_ = py - (float)p_iy0_; \\
+    float p_fz_ = pz - (float)p_iz0_; \\
+    PyroGpuCell p_acc_ = pyro_ambient_cell(0.0f); \\
+    for (int p_dz_ = 0; p_dz_ < 2; ++p_dz_) { \\
+        float p_wz_ = (p_dz_ == 0) ? (1.0f - p_fz_) : p_fz_; \\
+        for (int p_dy_ = 0; p_dy_ < 2; ++p_dy_) { \\
+            float p_wy_ = (p_dy_ == 0) ? (1.0f - p_fy_) : p_fy_; \\
+            for (int p_dx_ = 0; p_dx_ < 2; ++p_dx_) { \\
+                float p_wx_ = (p_dx_ == 0) ? (1.0f - p_fx_) : p_fx_; \\
+                float p_w_ = p_wx_ * p_wy_ * p_wz_; \\
+                int p_cx_ = p_ix0_ + p_dx_; \\
+                int p_cy_ = p_iy0_ + p_dy_; \\
+                int p_cz_ = p_iz0_ + p_dz_; \\
+                PyroGpuCell p_cc_ = pyro_ambient_cell(pyro_params.ambient_temperature); \\
+                if (pyro_params.brick_count > 0u) { \\
+                    int p_bx_ = pyro_floor_div8_i(p_cx_); \\
+                    int p_by_ = pyro_floor_div8_i(p_cy_); \\
+                    int p_bz_ = pyro_floor_div8_i(p_cz_); \\
+                    uint p_slot_ = pyro_hash_brick(p_bx_, p_by_, p_bz_, pyro_params.brick_count); \\
+                    SparseBrickHeader p_bh_ = pyro_bricks[p_slot_]; \\
+                    if (p_bh_.bx == p_bx_ && p_bh_.by == p_by_ && p_bh_.bz == p_bz_) { \\
+                        uint p_lx_ = (uint)(p_cx_ - p_bx_ * 8); \\
+                        uint p_ly_ = (uint)(p_cy_ - p_by_ * 8); \\
+                        uint p_lz_ = (uint)(p_cz_ - p_bz_ * 8); \\
+                        uint p_idx_ = p_bh_.data_offset + p_lx_ + 8u * (p_ly_ + 8u * p_lz_); \\
+                        if (p_idx_ < pyro_params.voxel_count) p_cc_ = pyro_src[p_idx_]; \\
+                    } \\
+                } \\
+                p_acc_.vx += p_w_ * p_cc_.vx; \\
+                p_acc_.vy += p_w_ * p_cc_.vy; \\
+                p_acc_.vz += p_w_ * p_cc_.vz; \\
+                p_acc_.smoke += p_w_ * p_cc_.smoke; \\
+                p_acc_.temperature += p_w_ * (p_cc_.temperature - pyro_params.ambient_temperature); \\
+                p_acc_.fuel += p_w_ * p_cc_.fuel; \\
+                p_acc_.soot += p_w_ * p_cc_.soot; \\
+            } \\
+        } \\
+    } \\
+    p_acc_.temperature += pyro_params.ambient_temperature; \\
+    (dst) = p_acc_; \\
+} while (0)
+
+PYRO_KERNEL_ADVECT {
+    if (i >= pyro_params.voxel_count) return;
+    uint bi = i / PYRO_BRICK_VOXELS_U;
+    if (bi >= pyro_params.brick_count) return;
+    uint local = i & 511u;
+    SparseBrickHeader bh = pyro_bricks[bi];
+    int gx = bh.bx * 8 + (int)(local & 7u);
+    int gy = bh.by * 8 + (int)((local >> 3u) & 7u);
+    int gz = bh.bz * 8 + (int)((local >> 6u) & 7u);
+    PyroGpuCell cur = pyro_src[i];
+    float dt = pyro_params.dt;
+    float inv_dx = pyro_params.inv_dx;
+    float3 pos = float3((float)gx, (float)gy, (float)gz);
+    float3 v0 = float3(cur.vx, cur.vy, cur.vz);
+    float3 midp = pos - 0.5f * v0 * (dt * inv_dx);
+    PyroGpuCell midc;
+    PYRO_SAMPLE_SRC(midc, midp.x, midp.y, midp.z);
+    float3 vm = float3(midc.vx, midc.vy, midc.vz);
+    float3 back = pos - vm * (dt * inv_dx);
+    PyroGpuCell adv;
+    PYRO_SAMPLE_SRC(adv, back.x, back.y, back.z);
+    float vel_keep = exp(-pyro_params.velocity_dissipation * dt);
+    float smoke_keep = exp(-pyro_params.smoke_dissipation * dt);
+    float soot_keep = exp(-pyro_params.soot_dissipation * dt);
+    float cool_keep = exp(-pyro_params.cooling_rate * dt);
+    PyroGpuCell out = cur;
+    out.vx = adv.vx * vel_keep;
+    out.vy = adv.vy * vel_keep;
+    out.vz = adv.vz * vel_keep;
+    out.smoke = max(adv.smoke, 0.0f) * smoke_keep;
+    out.fuel = max(adv.fuel, 0.0f);
+    out.soot = max(adv.soot, 0.0f) * soot_keep;
+    out.temperature = max(
+        pyro_params.ambient_temperature +
+            (adv.temperature - pyro_params.ambient_temperature) * cool_keep,
+        pyro_params.ambient_temperature
+    );
+    out.pressure = cur.pressure;
+    out.divergence = cur.divergence;
+    pyro_dst[i] = out;
+}
+
+PYRO_KERNEL_BUOYANCY {
+    if (i >= pyro_params.voxel_count) return;
+    PyroGpuCell c = pyro_cells[i];
+    float buoy = pyro_params.buoyancy_beta * (c.temperature - pyro_params.ambient_temperature)
+        - pyro_params.buoyancy_alpha * c.smoke;
+    c.vy += buoy * pyro_params.dt;
+    pyro_cells[i] = c;
+}
+
+PYRO_KERNEL_COMBUST {
+    if (i >= pyro_params.voxel_count) return;
+    PyroGpuCell c = pyro_cells[i];
+    if (c.fuel > 0.0f && c.temperature >= pyro_params.ignition_temperature) {
+        float burn = min(c.fuel, c.fuel * pyro_params.burn_rate * pyro_params.dt);
+        burn = max(burn, 0.0f);
+        c.fuel = max(c.fuel - burn, 0.0f);
+        c.temperature = max(c.temperature + pyro_params.heat_release * burn, pyro_params.ambient_temperature);
+        float soot_add = pyro_params.soot_yield * burn;
+        c.soot += soot_add;
+        c.smoke += soot_add;
+        c.divergence = pyro_params.expansion_rate * burn / pyro_params.dt;
+    } else {
+        c.divergence = 0.0f;
+    }
+    pyro_cells[i] = c;
+}
+
+PYRO_KERNEL_CURL {
+    if (i >= pyro_params.voxel_count) return;
+    uint bi = i / PYRO_BRICK_VOXELS_U;
+    if (bi >= pyro_params.brick_count) return;
+    uint local = i & 511u;
+    SparseBrickHeader bh = pyro_bricks[bi];
+    int gx = bh.bx * 8 + (int)(local & 7u);
+    int gy = bh.by * 8 + (int)((local >> 3u) & 7u);
+    int gz = bh.bz * 8 + (int)((local >> 6u) & 7u);
+    PyroGpuCell xp; PyroGpuCell xm; PyroGpuCell yp; PyroGpuCell ym; PyroGpuCell zp; PyroGpuCell zm;
+    PYRO_FETCH_CELLS(xp, gx + 1, gy, gz);
+    PYRO_FETCH_CELLS(xm, gx - 1, gy, gz);
+    PYRO_FETCH_CELLS(yp, gx, gy + 1, gz);
+    PYRO_FETCH_CELLS(ym, gx, gy - 1, gz);
+    PYRO_FETCH_CELLS(zp, gx, gy, gz + 1);
+    PYRO_FETCH_CELLS(zm, gx, gy, gz - 1);
+    float inv_2dx = 0.5f * pyro_params.inv_dx;
+    float cx = ((yp.vz - ym.vz) - (zp.vy - zm.vy)) * inv_2dx;
+    float cy = ((zp.vx - zm.vx) - (xp.vz - xm.vz)) * inv_2dx;
+    float cz = ((xp.vy - xm.vy) - (yp.vx - ym.vx)) * inv_2dx;
+    PyroGpuCurl out;
+    out.cx = cx;
+    out.cy = cy;
+    out.cz = cz;
+    out.mag = sqrt(cx * cx + cy * cy + cz * cz);
+    pyro_curl[i] = out;
+}
+
+PYRO_KERNEL_APPLY {
+    if (i >= pyro_params.voxel_count) return;
+    uint bi = i / PYRO_BRICK_VOXELS_U;
+    if (bi >= pyro_params.brick_count) return;
+    uint local = i & 511u;
+    SparseBrickHeader bh = pyro_bricks[bi];
+    int gx = bh.bx * 8 + (int)(local & 7u);
+    int gy = bh.by * 8 + (int)((local >> 3u) & 7u);
+    int gz = bh.bz * 8 + (int)((local >> 6u) & 7u);
+    PyroGpuCurl cc = pyro_curl[i];
+    PyroGpuCurl xp; PyroGpuCurl xm; PyroGpuCurl yp; PyroGpuCurl ym; PyroGpuCurl zp; PyroGpuCurl zm;
+    PYRO_FETCH_CURL(xp, gx + 1, gy, gz);
+    PYRO_FETCH_CURL(xm, gx - 1, gy, gz);
+    PYRO_FETCH_CURL(yp, gx, gy + 1, gz);
+    PYRO_FETCH_CURL(ym, gx, gy - 1, gz);
+    PYRO_FETCH_CURL(zp, gx, gy, gz + 1);
+    PYRO_FETCH_CURL(zm, gx, gy, gz - 1);
+    float inv_2dx = 0.5f * pyro_params.inv_dx;
+    float gxw = (xp.mag - xm.mag) * inv_2dx;
+    float gyw = (yp.mag - ym.mag) * inv_2dx;
+    float gzw = (zp.mag - zm.mag) * inv_2dx;
+    float glen = sqrt(gxw * gxw + gyw * gyw + gzw * gzw);
+    if (glen > 1.0e-8f) {
+        float nx = gxw / glen;
+        float ny = gyw / glen;
+        float nz = gzw / glen;
+        float vort_scale = pyro_params.vorticity_eps * pyro_params.dx * pyro_params.dt;
+        PyroGpuCell c = pyro_cells[i];
+        c.vx += vort_scale * (ny * cc.cz - nz * cc.cy);
+        c.vy += vort_scale * (nz * cc.cx - nx * cc.cz);
+        c.vz += vort_scale * (nx * cc.cy - ny * cc.cx);
+        pyro_cells[i] = c;
+    }
+}
+
+PYRO_KERNEL_BLACKBODY {
+    if (i >= pyro_params.voxel_count) return;
+    PyroGpuCell c = pyro_cells[i];
+    float3 rgb = pyro_blackbody_rgb(c.temperature);
+    float soot = max(c.soot, 0.0f);
+    PyroGpuEmission e;
+    e.r = rgb.x * soot;
+    e.g = rgb.y * soot;
+    e.b = rgb.z * soot;
+    e.luminance = 0.2126f * e.r + 0.7152f * e.g + 0.0722f * e.b;
+    pyro_emission[i] = e;
+}
+"""
+
+/// Complete HLSL SM 6.6 compute library with all six Pyro entry points.
+pub fn pyrog_hlsl_source() -> str {
+    PYROG_SHADER_BODY.clone()
+}
+
+/// Complete Metal 3 compute translation unit sharing the exact HLSL math body.
+pub fn pyrog_metal_source() -> str {
+    let source = "#include <metal_stdlib>\nusing namespace metal;\n#define FLOKI_METAL 1\n"
+    source.push(pyrog_hlsl_source())
+    source
+}
