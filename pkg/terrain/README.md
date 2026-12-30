@@ -36,9 +36,10 @@
 
 [atmosphere.blood](atmosphere.blood) provides:
 
-- **Spherical-shell atmospheric LUTs (`AtmosphereConfig`, `AtmosphereLut`, `eval_sky`, `eval_aerial_perspective`):** Earth-scale Rayleigh, Mie (Cornette-Shanks), and tent Ozone extinction, precomputed Transmittance LUT, Hillaire (2020) isotropic Multi-Scattering LUT (`Psi_ms = L_2nd / (1 - f_ms)`), sky luminance evaluation, and distance-bounded aerial perspective.
+- **Atmospheric scattering.** `AtmosphereLut` precomputes Rayleigh, Mie and ozone transmittance and Hillaire isotropic multi-scattering. `sample_transmittance` accepts altitude in kilometres and a zenith cosine. Rays through the planet return zero. At sea level a horizontal ray reaches the sky.
+- **Local sky and aerial perspective.** `eval_sky` and `eval_aerial_perspective` take a local Y-up frame in metres. Only the observer's altitude changes the radial origin, with negative heights clamped to sea level. The cloud field retains horizontal world coordinates.
 - **Volumetric Cloud Raymarcher (`CloudLayerConfig`, `march_clouds`):** 3D multi-octave Worley-Perlin density field inside `[altitude_min_m, altitude_max_m]` with sun-direction optical depth marching, dual-lobe Henyey-Greenstein phase, and Beer-Powder lighting.
-- **Time-of-Day Ephemeris (`TimeOfDay`, `SunMoonEphemeris`, `compute_ephemeris`):** Latitude, day-of-year, and solar/lunar phase calculation yielding unit sun/moon direction vectors, elevation/azimuth angles, lunar illumination, and daylight/golden-hour/twilight/night regimes.
+- **Time of day.** `compute_ephemeris` uses seasonal solar declination and a simplified 29.530588-day lunar cycle. In this model the new moon aligns with the sun and the full moon points opposite it. Use these directions and irradiance scales for lighting.
 
 ## Verification
 
