@@ -1,5 +1,11 @@
 # Scene rendering
 
+## Measure a scene
+
+Call [SceneV2.plan()](plan/survey.blood) on an admitted exposure. Read `plan.sheet().items` for the actual world triangles, stable IDs, provider paths and world-axis bounds in metres. The motion line joins previous and current bounds centres only when every corner has history. Masked geometry stays in the inventory.
+
+For contact geometry, call `ScenePlan.new(title)?` and `plan.add_box(label, solid)?` with the same oriented solids used by the physics queries. Keep each returned slot for [plan.swing](plan/checks.blood). Call `plan.bearing(receiver, underside, tolerance_m)?` with the two original surface IDs. Inspect the signed gaps and edge margin even when a bearing fails. The continuous sweep reports a lower bound and a sampled witness in metres. The 49-point line is a drawing aid. See the [independent measurement tests](plan/survey_tests.blood).
+
 The [scene builder](scene_builder.blood) accepts [`floki_graph.world.RoomGeometry`](../graph/README.md#build-a-room) and checks its surfaces and clutter against the set recipe before dressing the scene.
 
 Choose the rendering path by the question you need to answer.
