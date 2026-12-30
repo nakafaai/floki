@@ -52,6 +52,10 @@ Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. 
 
 The [aqueduct route](proof_aqueduct.blood) uses held movement and separate jump and use presses. Pick up the boots to clear the gate, cross the chunk boundary and light the beacon. Without the pickup, the moving gate blocks the crossing. The [checkpoint tests](proof_aqueduct_tests.blood) reload the tile map and player at tick 800 and replay the final 400 ticks, including the return across the seam.
 
+## Follow the harbor crossing
+
+The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the runway to the escort. The [four exposure times](showcase_play_convoy_shutter.blood) resolve the decision, bank and rendezvous between the 30 Hz knots. The trainer uses recorded thrust to set propeller pitch, with a 2,110 rpm governor for shaft rotation. The [escort](showcase_play_convoy_escort.blood) runs on the same displaced water surface as its wake.
+
 ## Stage multi-platform exports offline
 
 Run `./floki export TARGET WORLD.json OUT_DIR [--opt z|3] [--lto full|thin]` (backed by [`pkg/mobile_web`](../mobile_web/README.md)) to stage verified offline bundles for `windows-x64`, `macos-arm64`, `linux-x64`, `ios-arm64`, `android-arm64`, `web-wasm`, `xbox-gdk`, `ps5`, or `switch2`. Each export writes `target-profile.json`, `build-recipe.json` (exact Blood `0.0.26` `--target`, `--emit`, `--opt`, and `--lto` flags), target surface or Console HAL checklist manifests (`index.html`, `present.wgsl`, and `world.fpak.json` for `web-wasm`; `ios-surface.json`; `android-surface.json`; `desktop-surface.json`; or `console-hal-checklist.json`), and a readback-verified `export-manifest.json`.
