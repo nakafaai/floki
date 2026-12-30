@@ -12,6 +12,8 @@
 - **`.fmod` binary container (`encode_fmod`, `decode_fmod`):** `FMOD\x01` magic header, canonical little-endian section encoding, and a trailing 32-byte BLAKE3 integrity digest rejecting truncated, malformed, or 1-bit-tampered modules before running `validate_module`.
 - **Fuel-metered VM and GGPO snapshots (`ScriptVm`, `VmBudget`, `VmSnapshot`):** iterative call-frame engine enforcing `max_fuel`, `max_call_depth`, `max_value_stack`, and `max_memory_pages` with clean `OutOfFuel`, `CallStackOverflow`, and `ArithmeticTrap` exits, plus BLAKE3-pinned `snapshot`/`restore` over globals, linear memory, PRNG seed, and telemetry stats.
 
+The encoder and decoder share entry limits and a 4,096-byte limit on each name. Calls to functions declared later are checked against the complete signature table. A snapshot can only restore into the same module with the same effective memory maximum and at least the initial page count. Constants retain their original bit patterns across host writes and restores. Lifetime counters saturate at `u64.MAX` while each call still enforces its own fuel limit.
+
 ## Gameplay script DSL compiler
 
 [compiler.blood](compiler.blood) implements a full lexer, depth-bounded recursive-descent parser, type checker, and bytecode emitter (`compile_source`, `compile_to_fmod`):
@@ -20,7 +22,11 @@
 - Statements and expressions: typed or inferred `let` bindings, local and global reassignment (`=`, `+=`, `-=`, `*=`), `if`/`else if`/`else`, `while`, `break`, `continue`, `return`, unary `-`/`!`, binary arithmetic, bitwise, comparison, short-circuit `&&`/`||`, direct and host function calls, conversions (`to_i32`, `to_i64`, `to_f32`, `to_f64`), math intrinsics (`abs`, `sqrt`, `min`, `max`, `select`), and linear memory intrinsics (`mem_load_i32`, `mem_store_i32`, `mem_load_i64`, `mem_store_i64`, `mem_load_f32`, `mem_store_f32`, `mem_load_f64`, `mem_store_f64`, `mem_load_u8`, `mem_store_u8`, `mem_size`, `mem_grow`).
 - Produces validated `ScriptModule` values (verified by `validate_module`) with exact 1-based line and column `CompileError` diagnostics on malformed or ill-typed user mod source, adhering strictly to Blood `0.0.26` source conventions (`leading-dot`, `bare-match-variant`, `callable-type`).
 
+Expression trees are limited to 64 levels, including left-associated arithmetic. Names stored in a module can occupy at most 4,096 bytes. A module permits 1,024 imports and up to 4,096 globals, signatures, functions and exports each. A function can have up to 64 parameters and 4,096 local slots including parameters. The compiler points to the first excess declaration. It reports a body over 65,536 instructions at its function name. Statements after an unconditional exit still receive type checks. Their bytecode and pending loop jumps are discarded together.
+
 ## Capability-gated host sandbox and atomic hot-reload
+
+Both `ModSlot.load` and `call_export_transactional` check declared host signatures. Before publishing events or story changes, a transaction checks its commands together with those already queued in [the world](../graph/world_ecs.blood). It composes proposed transforms through the final hierarchy, including descendants whose local coordinates did not change. A conflicting target or an out-of-range world position rejects the transaction and preserves the earlier queue, VM state and story. The audit log retains the attempted calls. Flush the queue against the same world before applying unrelated changes.
 
 [host_abi.blood](host_abi.blood) bridges sandboxed scripts to engine world state with zero ambient authority:
 
