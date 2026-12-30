@@ -25,6 +25,12 @@ let gate = floki_graph.world.audit(room, geometry)
 
 The [room tests](graph_tests.blood) compare repeated builds and exercise the texture and clutter requirements.
 
+## Project a room through both lenses
+
+Use one [lens pair](../math/camera/lens.blood) for the world camera. Build each [art camera](camera/projection.blood) with `ArtCamera.from_lens_pair(pair, format)` and pass the world polygon through `art_depth_clip` before projecting its vertices. The [plane clipper](camera/opening.blood) emits a vertex on the plane once. This keeps the clipped boundary free of repeated intersections.
+
+Use `ArtSpace.depth` for the axial depth used in projection and `ContactShape.ray_depth` for distance along a sightline from `ArtCamera.world_eye()`. They differ off the optical axis. The [two-format tests](camera/depth_clip_tests.blood) exercise both planes, displaced optics and a rolled view.
+
 ## Construct a solid
 
 Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into an indexed solid. [`box_mesh`](extrude.blood) accepts room slabs and boxes. Positions use metres. Each [mesh](mesh.blood) stores logical point and face identifiers, origin IDs, point weights, per-face styles and per-corner UVs and creases. Moving a profile knot keeps its logical identity.

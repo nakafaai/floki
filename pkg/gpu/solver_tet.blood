@@ -1,0 +1,188 @@
+namespace floki_gpu
+
+/// One ordered tetrahedral dynamics batch. Constants hold 256-byte tick rows.
+/// State rows are 32 bytes with offset, impulse, velocity and resolved tick.
+pub struct SolverTet {
+    pub source: str
+    pub constants: Vec<u8>
+    pub cells: Vec<u8>
+    pub nodes: Vec<u8>
+    pub incidence: Vec<u8>
+    pub state: Vec<u8>
+}
+
+priv fn tet_pin(target: ShaderTarget) -> (u64, str) fails { SolverError } {
+    match target {
+        .Dxil => (4458, "b2d0b5e1ca352f50f760833ef6f46202a2793f6ab10023b769981be4f99a4fb4"),
+        .MetalSource => (4688, "ba7d67358fa380d8add5475ee4527e24e0df437f2d785592bf683ae18c1e1fba"),
+        .Spirv => fail .Source,
+    }
+}
+
+priv fn tet_shape(constant_bytes: u64, constants: [u8], cells_bytes: u64, nodes_bytes: u64,
+    incidence_bytes: u64, state_bytes: u64) -> SolverShape fails { SolverError } {
+    if constant_bytes == 0 || constant_bytes != constants.len || constant_bytes % 256 != 0 { fail .Size }
+    let ticks = constant_bytes / 256
+    if ticks > 1200 || cells_bytes == 0 || cells_bytes % 64 != 0 || nodes_bytes == 0 || nodes_bytes % 64 != 0 ||
+        incidence_bytes != cells_bytes / 4 || state_bytes != nodes_bytes / 2 || constants.len < 16 { fail .Size }
+    let cells = cells_bytes / 64
+    let nodes = nodes_bytes / 64
+    if nodes > 4194240 || cells > 4194240 { fail .Size }
+    let first_tick = binary_word(constants, 8)
+    if first_tick == 0 || first_tick > 1200 - ticks + 1 ||
+        binary_word(constants, 0) != nodes || binary_word(constants, 4) != cells ||
+        binary_word(constants, 12) > 1 { fail .Input }
+    SolverShape { nodes: nodes, cells: cells, ticks: ticks, first_tick: first_tick }
+}
+
+priv fn tet_layout(shape: SolverShape) -> SolverLayout {
+    let force_groups = (shape.cells + 63) / 64
+    let node_groups = (shape.nodes + 63) / 64
+    SolverLayout {
+        ticks: shape.ticks,
+        first_tick: shape.first_tick,
+        resources: [
+            SolverResource { name: "TetClock", slot: 0, stride: 4, bytes: shape.ticks * 256, kind: .Constant,
+                supplied: true, row: 256, view: 48 },
+            SolverResource { name: "cells", slot: 3, stride: 64, bytes: shape.cells * 64, kind: .Input,
+                supplied: true },
+            SolverResource { name: "nodes", slot: 4, stride: 64, bytes: shape.nodes * 64, kind: .Input,
+                supplied: true },
+            SolverResource { name: "incidence", slot: 5, stride: 4, bytes: shape.cells * 16, kind: .Input,
+                supplied: true },
+            SolverResource { name: "state", slot: 6, stride: 32, bytes: shape.nodes * 32, kind: .Storage,
+                supplied: true, output: true },
+            SolverResource { name: "forces", slot: 7, stride: 64, bytes: shape.cells * 64, kind: .Storage },
+            SolverResource { name: "predicted", slot: 8, stride: 32, bytes: shape.nodes * 32, kind: .Storage },
+        ],
+        stages: [
+            SolverStage { kernel: .TetForce, groups: force_groups.to_u32(), slots: [0, 3, 6, 7] },
+            SolverStage { kernel: .TetPredict, groups: node_groups.to_u32(), slots: [0, 4, 5, 6, 7, 8] },
+            SolverStage { kernel: .TetResolve, groups: node_groups.to_u32(), slots: [0, 4, 6, 8] },
+        ],
+    }
+}
+
+// A corner belongs to exactly one node. Nonempty contiguous ranges and
+// strictly increasing corner indices within each range give a bijection
+// without a second full-size incidence allocation.
+priv fn tet_incidence(cells: [u8], nodes: [u8], incidence: [u8]) fails { SolverError } {
+    let count = incidence.len / 4
+    let cursor = 0u64
+    for i in 0..nodes.len / 64 {
+        let start = binary_word(nodes, 64 * i)
+        let end = binary_word(nodes, 64 * i + 4)
+        if start != cursor || start >= end || end > count { fail .Input }
+        let prior = 0u64
+        for k in start..end {
+            let corner = binary_word(incidence, k * 4)
+            if corner >= count || (k != start && corner <= prior) ||
+                binary_word(cells, (corner / 4) * 64 + (corner % 4) * 4) != i { fail .Input }
+            prior = corner
+        }
+        cursor = end
+    }
+    if cursor != count { fail .Input }
+}
+
+priv fn tet_boundary(nodes: [u8], i: u64) fails { SolverError } {
+    let row = nodes[i * 64..i * 64 + 64]
+    let peer = binary_word(row, 8)
+    let fixed = binary_word(row, 12)
+    if fixed > 1 || !dx_compute_finite(row[16..64]) || dx_compute_float(row, 7) < 0.0 ||
+        dx_compute_float(row, 11) <= 0.0 { fail .Input }
+    let norm = 0.0
+    for k in 4..7 {
+        let v = dx_compute_float(row, k)
+        norm += v * v
+    }
+    if norm != 0.0 && (fixed != 0 || std.f64.abs(norm - 1.0) > 1e-6) { fail .Input }
+    if peer == 0xffffffff { return }
+    if peer >= nodes.len / 64 || peer == i || fixed != 0 || norm != 0.0 { fail .Input }
+    let pair = nodes[64 * peer..64 * peer + 64]
+    let gap = dx_compute_float(row, 15)
+    if binary_word(pair, 8) != i || gap <= 0.0 || gap != dx_compute_float(pair, 15) { fail .Input }
+    let axis = 0.0
+    for k in 12..15 {
+        let v = dx_compute_float(row, k)
+        if v != -dx_compute_float(pair, k) { fail .Input }
+        axis += v * v
+    }
+    if std.f64.abs(axis - 1.0) > 1e-6 { fail .Input }
+}
+
+// Validate the closed tetrahedral pack: every tick row, element, node span,
+// incidence entry and initial resolved sample before budgeting storage.
+priv fn tet_uploads(buffers: [SolverBuffer]) fails { SolverError } {
+    if buffers.len < 5 { fail .Size }
+    let constants = buffers[0].initial.view_of()
+    let cells = buffers[1].initial.view_of()
+    let nodes = buffers[2].initial.view_of()
+    let incidence = buffers[3].initial.view_of()
+    let state = buffers[4].initial.view_of()
+    if constants.len != buffers[0].bytes || cells.len != buffers[1].bytes ||
+        nodes.len != buffers[2].bytes || incidence.len != buffers[3].bytes || state.len != buffers[4].bytes {
+        fail .Size
+    }
+    let shape = tet_shape(buffers[0].bytes, constants, buffers[1].bytes, buffers[2].bytes,
+        buffers[3].bytes, buffers[4].bytes)?
+    let n = shape.nodes
+    let m = shape.cells
+    for i in 0..shape.ticks {
+        let row = constants[i * 256..i * 256 + 256]
+        if binary_word(row, 0) != n || binary_word(row, 4) != m ||
+            binary_word(row, 8) != shape.first_tick + i || binary_word(row, 12) > 1 { fail .Input }
+        let dt = dx_compute_float(row, 4)
+        let drag = dx_compute_float(row, 5)
+        if binary_word(row, 16) != binary_word(constants, 16) || binary_word(row, 20) != binary_word(constants, 20) ||
+            !(dt > 0.0) || !std.f64.is_finite(dt) || !(drag > 0.0 && drag <= 1.0) ||
+            !std.f64.is_finite(drag) || !std.f64.is_finite(dx_compute_float(row, 6)) ||
+            !std.f64.is_finite(dx_compute_float(row, 7)) || !std.f64.is_finite(dx_compute_float(row, 8)) ||
+            !solver_zero(row[36..256]) { fail .Input }
+    }
+    for i in 0..m {
+        let row = cells[i * 64..i * 64 + 64]
+        for k in 0..4 {
+            let id = binary_word(row, k * 4)
+            if id >= n { fail .Input }
+            for j in 0..k { if binary_word(row, j * 4) == id { fail .Input } }
+        }
+        if !dx_compute_finite(row[16..64]) || !(dx_compute_float(row, 13) > 0.0) ||
+            dx_compute_float(row, 14) <= 0.0 || dx_compute_float(row, 15) <= 0.0 { fail .Input }
+    }
+    tet_incidence(cells, nodes, incidence)?
+    for i in 0..n {
+        tet_boundary(nodes, i)?
+        let row = state[i * 32..i * 32 + 32]
+        if binary_word(nodes, 64 * i + 12) != 0 && !solver_zero(row[0..28]) { fail .Input }
+        if shape.first_tick == 1 && !solver_zero(row[0..16]) { fail .Input }
+        if !dx_compute_finite(row[0..28]) || binary_word(row, 28) != shape.first_tick - 1 ||
+            dx_compute_float(row, 3) < 0.0 { fail .Input }
+    }
+}
+
+pub fn solver_tet(target: ShaderTarget, move input: SolverTet, budget: Budget, every_tick: bool = false)
+    -> SolverPlan fails { SolverError } {
+    let digest = solver_recipe_source(.TetSoft, target, input.source)?
+    let SolverTet { source, constants, cells, nodes, incidence, state } = move input
+    solver_recipe_graph(.TetSoft, target, move source, move digest,
+        [constants, cells, nodes, incidence, state], budget, every_tick)?
+}
+
+// Check the absolute clock even when a batch resumes after the first tick.
+priv fn tet_readback(plan: SolverPlan, raw: [u8]) fails { SolverError } {
+    let layout = solver_recipe_layout_from_buffers(.TetSoft, plan.buffers.view_of())?
+    let nodes = plan.buffers[2].initial.view_of()
+    let n = layout.resources[2].bytes / 64
+    if nodes.len != n * 64 || raw.len != plan.outputs.len() * n * 32 { fail .Readback }
+    for part in plan.outputs {
+        let tick = plan.passes[part.after].tick
+        for i in 0..n {
+            let p = part.offset + i * 32
+            let row = raw[p..p + 32]
+            if !dx_compute_finite(row[0..28]) || binary_word(row, 28) != tick ||
+                dx_compute_float(row, 3) < 0.0 { fail .Readback }
+            if binary_word(nodes, i * 64 + 12) != 0 && !solver_zero(row[0..28]) { fail .Readback }
+        }
+    }
+}
