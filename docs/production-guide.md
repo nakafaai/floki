@@ -148,9 +148,15 @@ Choose the delivery gate with `floki_math.LensPair`. The two gates share one cam
 
 For sound, supply the impulse responses to `floki_audio.RoomIrBank`. A host can encode a stereo buffer with [encode_aac_delivery_track](../pkg/interop/container/aac.blood) or split an `AacPlan` into disjoint packet ranges. Put each range in its original slot before calling `finish`. The host controls file access and task scheduling.
 
+### Keep contact stable when the camera moves
+
+Project the same metre-space geometry through [ArtSpace](../pkg/graph/camera/projection.blood) for each lens. Clip a light through the [physical opening](../pkg/graph/camera/opening.blood) before painting its footprint. Keep the pigment and flicker in [LightNode](../pkg/ink/shading/light.blood).
+
+A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull coordinates. A [cloth track](../pkg/deformable/drape/strip.blood) samples two moving grips at 240 Hz and replays its own checkpoints when a cut seeks backward. Adjacent panels use [the same seam interval](../pkg/cloth_xpbd/seam.blood), even when their material rows run in opposite directions. A camera never advances the simulation.
+
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 36 Blood packages with 145 direct grants and [21 pinned Blood 0.0.26 dependencies](../package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 36 Blood packages with 147 direct grants and [21 pinned Blood 0.0.26 dependencies](../package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -218,6 +224,8 @@ flowchart TD
   pkg_core --> pkg_narrative
   pkg_math --> pkg_hud
   pkg_math --> pkg_engine2d
+  pkg_ink --> pkg_graph
+  pkg_ink --> pkg_rig
   pkg_ink --> pkg_engine2d
   pkg_graph --> pkg_ai_nav
   pkg_graph --> pkg_terrain
