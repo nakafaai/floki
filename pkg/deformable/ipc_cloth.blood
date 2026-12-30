@@ -153,6 +153,15 @@ pub struct IpcStepSummary {
     pub min_clearance: f64
 }
 
+/// Optional audit samples from one solve. The first pair is the converged
+/// state before any split. The second pair is populated only on a fracture.
+pub struct IpcSubstep {
+    pub positions: Vec<floki_math.Vec3>
+    pub velocities: Vec<floki_math.Vec3>
+    pub opened: Vec<floki_math.Vec3> = []
+    pub released: Vec<floki_math.Vec3> = []
+}
+
 /// Cinema-grade Barrier-IPC cloth state with anisotropic Baraff-Witkin shells,
 /// discrete dihedral bending, swept-CCD broadphase, and physical edge tearing.
 pub struct IpcCloth {
@@ -168,6 +177,8 @@ pub struct IpcCloth {
     pub barrier: floki_sim_core.BarrierParams
     pub budget: floki_sim_core.SolverBudget
     pub tear_events: Vec<TearEvent>
+    pub capture_substeps: bool = false
+    pub history: Vec<IpcSubstep> = []
     priv next_side_body_id: u32
 }
 
@@ -613,6 +624,45 @@ priv fn tris_share_vertex(t1: ClothTri, t2: ClothTri) -> bool {
         t1.n2 == t2.n0 || t1.n2 == t2.n1 || t1.n2 == t2.n2
 }
 
+@derive(Copy)
+priv struct FaceBounds {
+    priv lo: floki_math.Vec3
+    priv hi: floki_math.Vec3
+    priv face: u64
+}
+
+priv fn face_bounds(positions: [floki_math.Vec3], triangles: [ClothTri]) -> Vec<FaceBounds> {
+    let boxes = Vec.with_capacity<FaceBounds>(triangles.len)
+    for i in 0..triangles.len {
+        let t = triangles[i]
+        let lo = positions[t.n0]
+        let hi = lo
+        for p in [positions[t.n1], positions[t.n2]] {
+            lo.x = std.f64.min(lo.x, p.x)
+            lo.y = std.f64.min(lo.y, p.y)
+            lo.z = std.f64.min(lo.z, p.z)
+            hi.x = std.f64.max(hi.x, p.x)
+            hi.y = std.f64.max(hi.y, p.y)
+            hi.z = std.f64.max(hi.z, p.z)
+        }
+        boxes.push(FaceBounds { lo, hi, face: i })
+    }
+    boxes.sort_by { a, b =>
+        if a.lo.z < b.lo.z { .Less } else if a.lo.z > b.lo.z { .Greater } else { a.face.cmp(b.face) }
+    }
+    boxes
+}
+
+priv fn faces_pierce(a0: floki_math.Vec3, a1: floki_math.Vec3, a2: floki_math.Vec3,
+    b0: floki_math.Vec3, b1: floki_math.Vec3, b2: floki_math.Vec3) -> bool {
+    segment_triangle_intersects(a0, a1, b0, b1, b2) ||
+        segment_triangle_intersects(a1, a2, b0, b1, b2) ||
+        segment_triangle_intersects(a2, a0, b0, b1, b2) ||
+        segment_triangle_intersects(b0, b1, a0, a1, a2) ||
+        segment_triangle_intersects(b1, b2, a0, a1, a2) ||
+        segment_triangle_intersects(b2, b0, a0, a1, a2)
+}
+
 /// Strictly independent geometric crossing & penetration counter.
 /// Inspects only raw vertex positions, triangle connectivity, and solid
 /// obstacles (zero shared solver state or cached active sets).
@@ -651,16 +701,29 @@ pub fn count_crossings(
         }
     }
 
-    // 2. Check every non-adjacent triangle pair for mutual edge-triangle piercing
-    //    and track exact minimum point-triangle separation gap.
-    let nt = triangles.len()
-    for i in 0..nt {
-        let t1 = triangles[i]
+    // The box gap along any axis bounds every point-face distance below.
+    // Keep the larger of the best distance and the intersection predicate's
+    // tolerance (in metres and in barycentric coordinates).
+    let boxes = face_bounds(positions, triangles)
+    let extent = 1.0
+    for box in boxes {
+        extent = std.f64.max(extent, box.hi.sub(box.lo).length())
+    }
+    let pad = 4.0e-9 * extent
+    for i in 0..boxes.len() {
+        let a = boxes[i]
+        let t1 = triangles[a.face]
         let a0 = positions[t1.n0]
         let a1 = positions[t1.n1]
         let a2 = positions[t1.n2]
-        for j in (i + 1)..nt {
-            let t2 = triangles[j]
+        for j in (i + 1)..boxes.len() {
+            let b = boxes[j]
+            let limit = std.f64.max(min_self_gap, pad)
+            if b.lo.z - a.hi.z > limit { break }
+            let gap = std.f64.max(std.f64.max(b.lo.x - a.hi.x, a.lo.x - b.hi.x),
+                std.f64.max(b.lo.y - a.hi.y, a.lo.y - b.hi.y))
+            if gap > limit { continue }
+            let t2 = triangles[b.face]
             if tris_share_vertex(t1, t2) { continue }
             let b0 = positions[t2.n0]
             let b1 = positions[t2.n1]
@@ -678,13 +741,7 @@ pub fn count_crossings(
             )
             if pair_min < min_self_gap { min_self_gap = pair_min }
 
-            let hit = segment_triangle_intersects(a0, a1, b0, b1, b2) ||
-                segment_triangle_intersects(a1, a2, b0, b1, b2) ||
-                segment_triangle_intersects(a2, a0, b0, b1, b2) ||
-                segment_triangle_intersects(b0, b1, a0, a1, a2) ||
-                segment_triangle_intersects(b1, b2, a0, a1, a2) ||
-                segment_triangle_intersects(b2, b0, a0, a1, a2)
-            if hit {
+            if gap <= pad && b.lo.z - a.hi.z <= pad && faces_pierce(a0, a1, a2, b0, b1, b2) {
                 self_crossings += 1
             }
         }
@@ -1176,6 +1233,29 @@ priv struct ActiveTriPair {
     priv tj: u64
 }
 
+// The two diagonal halves of neighbouring cells often share a box corner.
+// Project the whole swept hull on (1, 0, -1). Dividing the gap by 2 is
+// conservative because this axis has length sqrt(2).
+priv fn diagonal_gap(a: ClothTri, b: ClothTri, x: [floki_math.Vec3], dx: [floki_math.Vec3]) -> f64 {
+    let a_min = std.f64.MAX
+    let a_max = -std.f64.MAX
+    let b_min = std.f64.MAX
+    let b_max = -std.f64.MAX
+    for i in [a.n0, a.n1, a.n2] {
+        for p in [x[i], x[i].add(dx[i])] {
+            a_min = std.f64.min(a_min, p.x - p.z)
+            a_max = std.f64.max(a_max, p.x - p.z)
+        }
+    }
+    for i in [b.n0, b.n1, b.n2] {
+        for p in [x[i], x[i].add(dx[i])] {
+            b_min = std.f64.min(b_min, p.x - p.z)
+            b_max = std.f64.max(b_max, p.x - p.z)
+        }
+    }
+    std.f64.max(a_min - b_max, b_min - a_max)
+}
+
 priv fn collect_broadphase_self_pairs(
     cloth: IpcCloth,
     x: [floki_math.Vec3],
@@ -1194,18 +1274,35 @@ priv fn collect_broadphase_self_pairs(
         let sb = floki_sim_core.SweptBody.new(box3, 0.0, 0.0, 0.0, 0.0) catch { e => fail map_sim_err(e) }
         bodies.push(sb)
     }
-    let pairs = floki_sim_core.broadphase_swept_ccd(bodies.view_of(), 0.0, cloth.budget) catch {
-        e => fail map_sim_err(e),
-    }
+    let swept = floki_sim_core.expand_swept_aabbs(bodies.view_of(), cloth.budget) catch { e => fail map_sim_err(e) }
+    let pairs = floki_sim_core.broadphase_sort_and_sweep(swept.view_of(), cloth.budget) catch { e => fail map_sim_err(e) }
     let out: Vec<ActiveTriPair> = []
     for p in pairs {
         let a = p.min_id.to_u64()
         let b = p.max_id.to_u64()
         if a < nt && b < nt && !tris_share_vertex(cloth.triangles[a], cloth.triangles[b]) {
+            let clearance = std.f64.max(margin.to_f64(), 10.0 * cloth.barrier.min_gap_eps.to_f64())
+            if diagonal_gap(cloth.triangles[a], cloth.triangles[b], x, dx) > 2.0 * clearance { continue }
             out.push(ActiveTriPair { ti: a, tj: b })
         }
     }
     out
+}
+
+// The line search never leaves the swept search segment. Its broad phase
+// already covers every disjoint pair along that segment. The full distance
+// audit still runs at tick boundaries, independently of this active set.
+priv fn candidate_crosses(cloth: IpcCloth, x: [floki_math.Vec3],
+    obstacles: [SolidObstacle], pairs: [ActiveTriPair]) -> bool {
+    if !obstacles.is_empty() {
+        return count_crossings(x, cloth.triangles.view_of(), obstacles).total > 0
+    }
+    for pair in pairs {
+        let a = cloth.triangles[pair.ti]
+        let b = cloth.triangles[pair.tj]
+        if faces_pierce(x[a.n0], x[a.n1], x[a.n2], x[b.n0], x[b.n1], x[b.n2]) { return true }
+    }
+    false
 }
 
 priv fn eval_ipc_energy_and_grad(
@@ -1427,53 +1524,44 @@ priv fn compute_cloth_ccd_toi(
     alpha
 }
 
-/// Evaluate physical separating tension (N/m) across every intact tearable seam
-/// and cleanly split vertices whose seam tension exceeds `tear_strength_n_m`,
-/// conserving exact total mass and exact total linear momentum while emitting
-/// `TearEvent` and symmetric `CouplingImpulse` records.
-pub fn IpcCloth.apply_physical_tears(
-    mut cloth: IpcCloth,
-    tick: u64,
-    frac: f32,
-    dt: f64,
-    mut ledger: floki_sim_core.CouplingLedger,
-) -> u64 fails { Error } {
-    if cloth.seams.is_empty() { return 0 }
-    let emitted: u64 = 0
-    let ns = cloth.seams.len()
+@derive(Copy)
+priv struct LoadedSeam {
+    priv index: u64
+    priv normal: floki_math.Vec3
+    priv tension: f64
+}
 
-    for si in 0..ns {
-        if cloth.seams[si].torn { continue }
+// A neighbouring edge can already have opened one tip on the right face.
+// The original seam IDs stay stable for the event stream.
+priv fn right_tip(cloth: IpcCloth, node: u64) -> u64 {
+    for event in cloth.tear_events {
+        if event.split_vertex_old.to_u64() == node { return event.split_vertex_new.to_u64() }
+    }
+    node
+}
+
+priv fn seam_force(cloth: IpcCloth, tri: ClothTri, a: u64, b: u64) -> floki_math.Vec3 {
+    let (_, g0, g1, g2) = eval_baraff_witkin_tri(
+        tri, cloth.positions[tri.n0], cloth.positions[tri.n1], cloth.positions[tri.n2], cloth.material,
+    )
+    let force = vec3_zero()
+    if tri.n0 == a || tri.n0 == b { force = force.sub(g0) }
+    if tri.n1 == a || tri.n1 == b { force = force.sub(g1) }
+    if tri.n2 == a || tri.n2 == b { force = force.sub(g2) }
+    force
+}
+
+// All loads refer to one converged substep. Splitting one endpoint changes
+// both the positions and the right face of its neighbour.
+priv fn loaded_seams(cloth: IpcCloth) -> Vec<LoadedSeam> {
+    let pending = Vec.new<LoadedSeam>()
+    for si in 0..cloth.seams.len() {
         let seam = cloth.seams[si]
-        let tl = cloth.triangles[seam.tri_left].clone()
-        let tr = cloth.triangles[seam.tri_right].clone()
-
-        let (_, gl0, gl1, gl2) = eval_baraff_witkin_tri(
-            tl, cloth.positions[tl.n0], cloth.positions[tl.n1], cloth.positions[tl.n2], cloth.material,
-        )
-        let (_, gr0, gr1, gr2) = eval_baraff_witkin_tri(
-            tr, cloth.positions[tr.n0], cloth.positions[tr.n1], cloth.positions[tr.n2], cloth.material,
-        )
-
-        // Internal elastic force from triangle is `-grad(E)`.
-        let fl_va = vec3_zero()
-        if tl.n0 == seam.va { fl_va = fl_va.sub(gl0) }
-        if tl.n1 == seam.va { fl_va = fl_va.sub(gl1) }
-        if tl.n2 == seam.va { fl_va = fl_va.sub(gl2) }
-        let fl_vb = vec3_zero()
-        if tl.n0 == seam.vb { fl_vb = fl_vb.sub(gl0) }
-        if tl.n1 == seam.vb { fl_vb = fl_vb.sub(gl1) }
-        if tl.n2 == seam.vb { fl_vb = fl_vb.sub(gl2) }
-
-        let fr_va = vec3_zero()
-        if tr.n0 == seam.va { fr_va = fr_va.sub(gr0) }
-        if tr.n1 == seam.va { fr_va = fr_va.sub(gr1) }
-        if tr.n2 == seam.va { fr_va = fr_va.sub(gr2) }
-        let fr_vb = vec3_zero()
-        if tr.n0 == seam.vb { fr_vb = fr_vb.sub(gr0) }
-        if tr.n1 == seam.vb { fr_vb = fr_vb.sub(gr1) }
-        if tr.n2 == seam.vb { fr_vb = fr_vb.sub(gr2) }
-
+        if seam.torn { continue }
+        let tl = cloth.triangles[seam.tri_left]
+        let tr = cloth.triangles[seam.tri_right]
+        let left = seam_force(cloth, tl, seam.va, seam.vb)
+        let right = seam_force(cloth, tr, right_tip(cloth, seam.va), right_tip(cloth, seam.vb))
         let c_left = cloth.positions[tl.n0].add(cloth.positions[tl.n1]).add(cloth.positions[tl.n2]).scale(1.0 / 3.0)
         let c_right = cloth.positions[tr.n0].add(cloth.positions[tr.n1]).add(cloth.positions[tr.n2]).scale(1.0 / 3.0)
         let edge_dir = cloth.positions[seam.vb].sub(cloth.positions[seam.va])
@@ -1488,13 +1576,47 @@ pub fn IpcCloth.apply_physical_tears(
         if sep_len < 1.0e-12 { continue }
         let n_seam = sep_perp.scale(1.0 / sep_len)
 
-        // Force pulling left side toward -n_seam and right side toward +n_seam.
-        let f_left_pull = std.f64.max(0.0, -(fl_va.add(fl_vb)).dot(n_seam))
-        let f_right_pull = std.f64.max(0.0, (fr_va.add(fr_vb)).dot(n_seam))
-        let sep_force = 0.5 * (f_left_pull + f_right_pull)
-        let tension_n_m = sep_force / std.f64.max(seam.rest_len, 1.0e-6)
+        let pull = std.f64.max(0.0, -left.dot(n_seam)) + std.f64.max(0.0, right.dot(n_seam))
+        let tension = 0.5 * pull / std.f64.max(seam.rest_len, 1.0e-6)
+        if tension > seam.tear_strength_n_m {
+            pending.push(LoadedSeam { index: si, normal: n_seam, tension })
+        }
+    }
+    pending
+}
 
-        if tension_n_m <= seam.tear_strength_n_m { continue }
+/// Evaluate physical separating tension (N/m) across every intact tearable seam
+/// and cleanly split vertices whose seam tension exceeds `tear_strength_n_m`,
+/// conserving exact total mass and exact total linear momentum while emitting
+/// `TearEvent` and symmetric `CouplingImpulse` records.
+pub fn IpcCloth.apply_physical_tears(
+    mut cloth: IpcCloth,
+    tick: u64,
+    frac: f32,
+    dt: f64,
+    mut ledger: floki_sim_core.CouplingLedger,
+) -> u64 fails { Error } {
+    if cloth.seams.is_empty() { return 0 }
+    let emitted: u64 = 0
+    let pending = loaded_seams(cloth)
+    // Detach every failed hinge before a shared endpoint can be redirected.
+    for load in pending {
+        let seam = cloth.seams[load.index]
+        let a = right_tip(cloth, seam.va)
+        let b = right_tip(cloth, seam.vb)
+        for h in mut cloth.hinges {
+            if ((h.e0 == seam.va || h.e0 == a) && (h.e1 == seam.vb || h.e1 == b)) ||
+                ((h.e1 == seam.va || h.e1 == a) && (h.e0 == seam.vb || h.e0 == b)) {
+                h.active = false
+            }
+        }
+    }
+    for load in pending {
+        let si = load.index
+        let seam = cloth.seams[si]
+        let n_seam = load.normal
+        let tension_n_m = load.tension
+        let sep_force = tension_n_m * std.f64.max(seam.rest_len, 1.0e-6)
 
         // Split both seam endpoints (va and vb) cleanly if still shared between left and right triangles.
         let endpoints: [(u64, u64); 2] = [(seam.va, seam.vb), (seam.vb, seam.va)]
@@ -1538,14 +1660,10 @@ pub fn IpcCloth.apply_physical_tears(
                 }
             }
 
-            // Deactivate cross-seam hinges and rewire purely right-side hinges to v_new.
+            // Rewire the remaining right-side hinges to the new vertex.
             for hi in 0..cloth.hinges.len() {
                 if !cloth.hinges[hi].active { continue }
                 let h = cloth.hinges[hi]
-                if (h.e0 == seam.va && h.e1 == seam.vb) || (h.e0 == seam.vb && h.e1 == seam.va) {
-                    cloth.hinges[hi].active = false
-                    continue
-                }
                 if h.e0 == v_old || h.e1 == v_old || h.opp0 == v_old || h.opp1 == v_old {
                     let hc = cloth.positions[h.e0].add(cloth.positions[h.e1])
                         .add(cloth.positions[h.opp0]).add(cloth.positions[h.opp1]).scale(0.25)
@@ -1605,6 +1723,7 @@ pub fn IpcCloth.step_tick(
     if substeps == 0 { fail .InvalidParam { field: "ipc_cloth.substeps" } }
     if !gravity.is_finite() { fail .NonFinite { field: "ipc_cloth.gravity" } }
 
+    cloth.history.clear()
     // Validate starting state is strictly valid before stepping.
     let init_report = count_crossings(cloth.positions.view_of(), cloth.triangles.view_of(), obstacles)
     if init_report.total > 0 {
@@ -1702,8 +1821,7 @@ pub fn IpcCloth.step_tick(
                 for i in 0..n {
                     x_cand[i] = x[i].add(search_dir[i].scale(alpha))
                 }
-                let cand_cross = count_crossings(x_cand.view_of(), cloth.triangles.view_of(), obstacles)
-                if cand_cross.total > 0 {
+                if candidate_crosses(cloth, x_cand.view_of(), obstacles, step_pairs.view_of()) {
                     alpha *= 0.5
                     continue
                 }
@@ -1774,7 +1892,15 @@ pub fn IpcCloth.step_tick(
         }
 
         // Physical edge tearing check at substep boundary.
-        total_tears += cloth.apply_physical_tears(tick, sub_frac, dt, mut ledger)?
+        if cloth.capture_substeps {
+            cloth.history.push(IpcSubstep { positions: cloth.positions.clone(), velocities: cloth.velocities.clone() })
+        }
+        let emitted = cloth.apply_physical_tears(tick, sub_frac, dt, mut ledger)?
+        if emitted > 0 && cloth.capture_substeps {
+            cloth.history[sub.to_u64()].opened = cloth.positions.clone()
+            cloth.history[sub.to_u64()].released = cloth.velocities.clone()
+        }
+        total_tears += emitted
     }
 
     cloth.tick = tick
