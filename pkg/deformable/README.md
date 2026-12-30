@@ -4,6 +4,10 @@
 
 It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std.Unsafe`, building directly on `abi`, `floki_core`, `floki_math`, `floki_sim_core` (IPC barrier, swept-CCD broadphase, and two-way momentum coupling ledger), and `floki_cloth_xpbd` (0-ULP fast mode) with zero solver duplication.
 
+## Resolve thin moving obstacles
+
+[Impact sheets](impact.blood) keep two material coordinates fixed and solve transverse displacement under tension. Test the triangle sweep across the entire step. Both endpoints can be clear even when the tool passed through the sheet. The [device kernels](impact_kernels.blood) read the preceding displacements, velocities and reactions and return one ordered record for every site.
+
 ## Exports
 
 - **Cross-backend GPU ABI (`abi.blood`):** `@repr(C) @derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)` records with exact 4-byte scalar layouts and little-endian codecs: `DeformableNode` (48 B), `TetElement` (64 B), `CosseratSegment` (64 B), `TearEvent` (48 B), and `DeformableDispatchParams` (48 B), alongside `c_header()`, `hlsl_header()`, and `metal_header()`.
