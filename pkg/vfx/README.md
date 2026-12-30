@@ -24,8 +24,8 @@ A tick rounds age in binary32 before testing expiry. Size curves multiply the or
 
 [ribbons_decals.blood](ribbons_decals.blood) provides trail meshes, procedural beams, and spatially partitioned decals:
 
-- **Ribbons and beams (`build_ribbon_mesh`, `build_beam_mesh`):** age-sorted camera-facing trails (`tangent x view_dir`) with stretch-free cumulative arc-length UVs, width/color-over-length curves, clamped miter joins at corners and separate incoming and outgoing pairs at 180-degree hairpins, plus pinned-endpoint lightning/laser beams with midpoint displacement and 3D curl-noise jitter.
-- **Projected decals (`DecalVolume`, `project_decal_from_depth`, `DecalPool`):** oriented decal boxes reconstructing world positions and surface normals from `ReversedZDepthBuffer` into local cube `[-0.5, 0.5]^3` with normal angle-fade attenuation, atlas sub-UV slicing, hole reuse before FIFO eviction, linear lifetime fade, expiration, and `floki_graph.CellCoord` spatial queries.
+- **Ribbons and beams (`build_ribbon_mesh`, `build_beam_mesh`):** age-sorted camera-facing trails (`tangent x view_dir`) with stretch-free cumulative arc-length UVs, width/color-over-length curves, clamped miter joins at corners and separate incoming and outgoing pairs at reversals or whenever a miter would invert a camera-facing triangle, plus pinned-endpoint lightning/laser beams with midpoint displacement and 3D curl-noise jitter.
+- **Projected decals (`DecalVolume`, `project_decal_from_depth`, `DecalPool`):** oriented decal boxes reconstructing world positions and surface normals from `ReversedZDepthBuffer` into local cube `[-0.5, 0.5]^3` with normal angle-fade attenuation, atlas sub-UV slicing, hole reuse before FIFO eviction, linear lifetime fade, expiration, and `floki_graph.CellCoord` spatial queries. `DecalPool.push` rejects already expired decals before changing a slot or the eviction order. Nonpositive lifetimes remain permanent.
 
 ## Compute upload and dispatch
 
