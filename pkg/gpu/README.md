@@ -242,6 +242,12 @@ Use [encode_frame](dx_frame_video_encode.blood) for one slot, `encode_pair` for 
 
 The returned `DxEncodedPacket.length` counts the bytes written. Call [`DxEncodedPacket.matches_annex_b`](dx_frame_video_packets.blood) to verify an archived access unit slice against its codec and IDR flag independently of its stream offset. On a partial pair, inspect `DxFrameVideoFailure.completed` for the successful peer, `additional` for later faults and `cleanup` for secondary driver errors. A short packet destination stays untouched. The next selection of each affected slot requests an IDR with headers. Reopen a broken slot. A delayed submission flushes before retirement and also requires a reopen.
 
+## Retire long solver runs between ticks
+
+Use [`solver_windows_batched(request, plan)`](dx_solver_dispatch.blood) with `DxFrameCalls` for long DXIL plans. The [scheduler](dx_solver_batches.blood) submits up to 128 consecutive dispatches at a time on one compute queue. Each tick stays on one list. A missing, reversed or oversized tick fails before compilation. The timeout applies to each fence. Buffers remain resident. Each output is copied at its declared pass after the UAV barrier. The first list accounts for the host upload and the last for the host readback. The committed buffer budget includes all aligned query results.
+
+[`timeline.batches`](dx_solver_timeline.blood) records half-open dispatch ranges, fence and observed completion values, host wait endpoints and calibration samples. Read the raw 64-bit timestamp pairs from `completion.dispatches` at the reported queue frequency. Per-batch device endpoints are optional. Keep host intervals separate when device time is unavailable. Exit the isolated process if `retained_in_flight` is set.
+
 ## Inspect hardware support on Windows
 
 With the [pinned compiler](../../workspace.blood), `blood --frozen test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood` checks the Vulkan ABI using CPU callbacks. The [Windows guide](../../docs/windows-probe.md#run-the-cpu-checks) covers the DXGI and NVENC tables. Running the entire GPU package on Windows or macOS also selects hardware tests.
