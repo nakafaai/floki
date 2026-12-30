@@ -4,6 +4,24 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Run a solver on Direct3D 12
+
+On Win64, pass a sealed DXIL [solver plan](solver_dispatch.blood) and a [`DxQueryRequest`](dx_query.blood) to [`solver_windows(request, plan)`](dx_solver_dispatch.blood). Select the reserved hardware adapter by index, set a buffer budget and a timeout from 1 to 60,000 milliseconds, and explicitly set `allow_hardware`. The default request refuses execution. The compute device must support Shader Model 6.6.
+
+The [compiler](dx_solver_compiler.blood) loads the x64 DXC and validator from Windows SDK 10.0.22621.0 under the registered Windows Kits root. It compiles each selected entry in memory with `-T cs_6_6 -O3 -WX -Ges` and no include handler. [Reflection](dx_solver_reflection.blood) checks the 64 by 1 by 1 group, resource names, registers, constant sizes and structured strides before device creation. The completion records BLAKE3 digests of the source, DXIL and reflection bytes.
+
+The [descriptor tables](dx_solver_views.blood) map slots 0 through 2 to b0 through b2, 3 through 5 to t0 through t2 and 6 through 13 to u0 through u7. Constant views start on 256-byte boundaries and round up to a multiple of 256 bytes. Structured views expose only their selected elements. The [command list](dx_solver_commands.blood) uploads the initial buffers once, orders every dispatch with a global UAV barrier and copies each requested checkpoint before later passes can overwrite it.
+
+[`DxSolverCalibration`](dx_solver_timing.blood) pairs the queue counter with the CPU performance counter and records both frequencies. Each dispatch stores GPU ticks around the dispatch and its barrier. Divide the tick difference by the queue frequency for seconds. Checkpoint copies fall outside these intervals. The committed buffer count in bytes includes the aligned timestamp tail, which is removed from the returned readback after fence completion. Run in an isolated process and exit if a device failure reports `retained_in_flight`. The device may still reference those resources.
+
+Run the [sentinel test](dx_solver_dispatch_tests.blood) only with adapter 0 reserved. It executes both kernels, checks all 67 words of each readback and requires the original reference to reject the altered result.
+
+```text
+blood --frozen --read-only-store test --release --engine native pkg/gpu/dx_solver_dispatch_tests.blood --tag hardware
+```
+
+For CPU checks, use `--skip-tag hardware` with the dispatch tests and the [compiler](dx_solver_compiler_tests.blood), [reflection](dx_solver_reflection_tests.blood), [descriptor](dx_solver_views_tests.blood), [recording](dx_solver_commands_tests.blood) and [timestamp](dx_solver_timing_tests.blood) tests. Windows compiler checks require the SDK and open no adapter.
+
 ## Play recorded desktop audio
 
 The [Windows audio host](desktop/audio.blood) shares the desktop platform boundary. It accepts explicit [local playback](../desktop/README.md#enable-local-sound) only. The [typed calls](desktop/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.

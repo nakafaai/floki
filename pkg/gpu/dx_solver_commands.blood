@@ -1,0 +1,118 @@
+namespace floki_gpu
+
+priv fn dx_solver_buffers(mut owner: DxQueryOwner, device: DxQueryObject, plan: SolverPlan, readback_bytes: u64)
+    -> DxComputeBuffers needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let local = Vec.with_capacity<DxQueryBuffer>(plan.buffers.len() + 2)
+    let bytes: u64 = 0
+    for b in plan.buffers {
+        let step: DxQueryStep = if b.kind == .Storage { .Scratch } else { .DeviceInput }
+        local.push(dx_query_buffer(mut owner, device, step, b.bytes)?)
+        bytes += b.bytes
+    }
+    let upload = dx_query_buffer(mut owner, device, .Upload, bytes)?
+    let readback = dx_query_buffer(mut owner, device, .Readback, readback_bytes)?
+    local.push(upload)
+    local.push(readback)
+    dx_query_disjoint(local.view_of())?
+    local.truncate(plan.buffers.len())
+    DxComputeBuffers { local, upload, readback }
+}
+
+priv fn dx_solver_upload(plan: SolverPlan, buffer: DxQueryBuffer)
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let address: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut address))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    if address == 0 || address % 4 != 0 || address > std.u64.MAX - buffer.bytes {
+        fail .InvalidAddress { step: .MapUpload }
+    }
+    let ptr = std.ffi.MutPtr.from_raw<u32>(address)
+    for b in plan.buffers {
+        if b.bytes > buffer.bytes - written.end { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+        for i in 0..b.bytes / 4 {
+            ptr.write_at(written.end / 4 + i, std.bytes.load_u32_le(b.initial, i * 4))
+        }
+        written.end += b.bytes
+    }
+    if written.end != buffer.bytes { fail .InvalidSize { step: .Upload, bytes: written.end } }
+}
+
+priv fn dx_solver_copy_inputs(list: DxQueryObject, plan: SolverPlan, buffers: DxComputeBuffers)
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let cmd = list.address
+    let copy = dx_query_slot(list, 15)?
+    let barrier = dx_query_slot(list, 26)?
+    let cursor: u64 = 0
+    for i in 0..plan.buffers.len() {
+        let dest = buffers.local[i].object.address
+        let b: view SolverBuffer = plan.buffers[i]
+        let state: u32 = match b.kind {
+            .Constant => 1,
+            .Input => DX_QUERY_SHADER_INPUT,
+            .Storage => DX_QUERY_UAV,
+        }
+        if b.kind == .Storage {
+            DxQueryCalls.barrier(barrier, cmd, 1, dx_query_transition(dest, DX_QUERY_UAV, DX_QUERY_COPY_DEST))
+        }
+        DxQueryCalls.copy_buffer(copy, cmd, dest, 0, buffers.upload.object.address, cursor, b.bytes)
+        DxQueryCalls.barrier(barrier, cmd, 1, dx_query_transition(dest, DX_QUERY_COPY_DEST, state))
+        cursor += b.bytes
+    }
+}
+
+priv struct DxSolverCommands {
+    signature: u64
+    pipelines: Vec<u64>
+    table: DxSolverTable
+    queries: u64
+    packing: DxSolverPacking
+}
+
+priv fn dx_solver_record(list: DxQueryObject, plan: SolverPlan, buffers: DxComputeBuffers,
+    indices: [u32], work: DxSolverCommands) -> Vec<SolverDispatch>
+    needs { std.Unsafe, DxQueryCalls, DxComputeCalls, DxSolverCalls } fails { DxQueryFault } {
+    let cmd = list.address
+    let dispatch = dx_query_slot(list, 14)?
+    let copy = dx_query_slot(list, 15)?
+    let pipeline = dx_query_slot(list, 25)?
+    let barrier = dx_query_slot(list, 26)?
+    let bind = dx_query_slot(list, 31)?
+    let timestamp = dx_query_slot(list, 53)?
+    let resolve = dx_query_slot(list, 54)?
+    let close = dx_query_slot(list, 9)?
+    dx_solver_copy_inputs(list, plan, buffers)?
+    DxSolverCalls.set_heaps(dx_query_slot(list, 28)?, cmd, 1, [work.table.heap])
+    DxQueryCalls.set_root(dx_query_slot(list, 29)?, cmd, work.signature)
+    let dest = buffers.readback.object.address
+    let events = Vec.with_capacity<SolverDispatch>(plan.passes.len())
+    let output: u64 = 0
+    for i in 0..plan.passes.len() {
+        let p = plan.passes[i]
+        DxComputeCalls.pipeline(pipeline, cmd, work.pipelines[p.program])
+        for j in p.first..p.end {
+            let handle = work.table.gpu + work.table.increment * indices[j].to_u64()
+            DxQueryCalls.set_address(bind, cmd, plan.bindings[j].slot.to_u32(), handle)
+        }
+        // EndQuery is the only timestamp operation, including the opening
+        // sample. The trailing sample includes the pass's ordering barrier.
+        DxSolverCalls.timestamp(timestamp, cmd, work.queries, 2, (2 * i).to_u32())
+        DxQueryCalls.dispatch(dispatch, cmd, p.grid.x, p.grid.y, p.grid.z)
+        DxQueryCalls.barrier(barrier, cmd, 1, dx_query_uav(0))
+        DxSolverCalls.timestamp(timestamp, cmd, work.queries, 2, (2 * i + 1).to_u32())
+        events.push(SolverDispatch { pass: i, program: p.program, tick: p.tick, grid: p.grid, barrier: true })
+        while output < plan.outputs.len() && plan.outputs[output].after == i {
+            let part = plan.outputs[output]
+            let src = buffers.local[part.buffer].object.address
+            DxQueryCalls.barrier(barrier, cmd, 1, dx_query_transition(src, DX_QUERY_UAV, DX_QUERY_COPY_SOURCE))
+            DxQueryCalls.copy_buffer(copy, cmd, dest, part.offset, src, 0, part.bytes)
+            DxQueryCalls.barrier(barrier, cmd, 1, dx_query_transition(src, DX_QUERY_COPY_SOURCE, DX_QUERY_UAV))
+            output += 1
+        }
+    }
+    DxSolverCalls.resolve(resolve, cmd, work.queries, 2, 0, work.packing.count, dest, work.packing.offset)
+    dx_query_hr(.Close, DxQueryCalls.close(close, cmd))?
+    events
+}
