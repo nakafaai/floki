@@ -1,0 +1,539 @@
+/// Tight dirty-tile bounding box (`TileBox`), surface pool, pattern/LUT dedup tables,
+/// retained `StaticRun` plate plan, and open raster-batch state for `Compiler`.
+namespace floki_ink
+
+/// Baked pattern slot info linking a `pat_id` to its reserved `pixels` texel region.
+@derive(Copy, Eq)
+priv struct BakedPat {
+    pub source_id: u64
+    pub previous: Option<u64>
+    pub logical_w: f32
+    pub logical_h: f32
+    pub tex_base: u32
+    pub tex_w: u32
+    pub tex_h: u32
+}
+
+/// Each hash points at its newest entry. Collisions link to the previous
+/// entry, with raw stops retained in insertion order for bitwise comparison.
+@derive(Copy)
+priv struct BakedGradient {
+    pub first_stop: u64
+    pub past_stop: u64
+    pub tex_base: u32
+    pub previous: Option<u64>
+}
+
+/// Tight 16x16 tile bounding box `[x0, x1) x [y0, y1)` (`x0 >= x1` means empty).
+@derive(Copy, Eq)
+pub struct TileBox {
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+}
+
+/// Descriptor of one top-level `StaticRun` encountered by `scan_canvas_static_runs`.
+@derive(Copy, Eq)
+pub struct StaticRunScan {
+    pub run_key: u64
+    pub full_key: u64
+    pub xf: Affine2D
+    pub opaque: bool
+    pub stub_only: bool
+    pub blend: BlendMode
+}
+
+/// Retained GPU VRAM plate descriptor returned when baking a `StaticRun` and passed back on hits.
+@derive(Copy, Eq)
+pub struct PlateSlotInfo {
+    pub slot: u32
+    pub run_key: u64
+    pub tx0: u32
+    pub ty0: u32
+    pub tx1: u32
+    pub ty1: u32
+    pub opaque_replace: bool
+    pub full_surf_cleared: bool
+    pub plate_xf: Affine2D
+}
+
+/// Compute exact sub-allocated GPU VRAM texture dimensions `(ox, oy, pw, ph)` for `info` on `(out_w, out_h)`.
+/// Returns `(0, 0, 0, 0)` for empty off-screen plates (no `OP_SAVE_PLATE` emitted).
+pub fn plate_slot_pixel_rect(info: PlateSlotInfo, out_w: u32, out_h: u32) -> (u32, u32, u32, u32) {
+    if info.opaque_replace {
+        return (0u32, 0u32, out_w, out_h)
+    }
+    if info.tx1 <= info.tx0 || info.ty1 <= info.ty0 {
+        return (0u32, 0u32, 0u32, 0u32)
+    }
+    let ox = info.tx0 * 16u32
+    let oy = info.ty0 * 16u32
+    if ox >= out_w || oy >= out_h {
+        return (0u32, 0u32, 0u32, 0u32)
+    }
+    let raw_x1 = info.tx1 * 16u32
+    let raw_y1 = info.ty1 * 16u32
+    let px1 = if raw_x1 < out_w { raw_x1 } else { out_w }
+    let py1 = if raw_y1 < out_h { raw_y1 } else { out_h }
+    if px1 <= ox || py1 <= oy {
+        (0u32, 0u32, 0u32, 0u32)
+    } else {
+        (ox, oy, px1 - ox, py1 - oy)
+    }
+}
+
+/// Exact RGBA8 GPU VRAM byte size allocated by `OP_SAVE_PLATE` for `info` on `(out_w, out_h)`.
+pub fn plate_slot_vram_bytes(info: PlateSlotInfo, out_w: u32, out_h: u32) -> u64 {
+    let (_, _, pw, ph) = plate_slot_pixel_rect(info, out_w, out_h)
+    pw.to_u64() * ph.to_u64() * 4u64
+}
+
+/// Optional retained VRAM plate lookup & bake assignment passed into `compile_canvas_with_plates`.
+pub struct PlateCompilePlan {
+    pub enabled: bool
+    pub hits: Map<u64, PlateSlotInfo>
+    pub affine_hits: Map<u64, PlateSlotInfo>
+    pub bake_slots: Map<u64, u32>
+    pub bake_override_xf: Map<u64, Affine2D>
+    pub bake_full_clear: Set<u64>
+}
+
+/// Empty disabled plate plan (compiles every `StaticRun` inline).
+pub fn PlateCompilePlan.disabled() -> PlateCompilePlan {
+    PlateCompilePlan {
+        enabled: false,
+        hits: Map.new(),
+        affine_hits: Map.new(),
+        bake_slots: Map.new(),
+        bake_override_xf: Map.new(),
+        bake_full_clear: Set.new(),
+    }
+}
+
+priv fn tile_box_none() -> TileBox {
+    TileBox { x0: 0xFFFF_FFFFu32, y0: 0xFFFF_FFFFu32, x1: 0u32, y1: 0u32 }
+}
+
+priv fn tile_box_full(w: u32, h: u32) -> TileBox {
+    TileBox { x0: 0u32, y0: 0u32, x1: (w + 15u32) / 16u32, y1: (h + 15u32) / 16u32 }
+}
+
+priv fn tile_box_is_empty(b: TileBox) -> bool {
+    b.x0 >= b.x1 || b.y0 >= b.y1
+}
+
+priv fn tile_box_union(a: TileBox, b: TileBox) -> TileBox {
+    if tile_box_is_empty(a) { return b }
+    if tile_box_is_empty(b) { return a }
+    TileBox {
+        x0: if a.x0 < b.x0 { a.x0 } else { b.x0 },
+        y0: if a.y0 < b.y0 { a.y0 } else { b.y0 },
+        x1: if a.x1 > b.x1 { a.x1 } else { b.x1 },
+        y1: if a.y1 > b.y1 { a.y1 } else { b.y1 },
+    }
+}
+
+priv fn tile_box_intersect(a: TileBox, b: TileBox) -> TileBox {
+    if tile_box_is_empty(a) || tile_box_is_empty(b) { return tile_box_none() }
+    let x0 = if a.x0 > b.x0 { a.x0 } else { b.x0 }
+    let y0 = if a.y0 > b.y0 { a.y0 } else { b.y0 }
+    let x1 = if a.x1 < b.x1 { a.x1 } else { b.x1 }
+    let y1 = if a.y1 < b.y1 { a.y1 } else { b.y1 }
+    if x0 >= x1 || y0 >= y1 { tile_box_none() } else { TileBox { x0, y0, x1, y1 } }
+}
+
+priv fn tile_box_pad_clamped(b: TileBox, pad: u32, tc: u32, tr: u32) -> TileBox {
+    if tile_box_is_empty(b) { return b }
+    let x0 = if b.x0 > pad { b.x0 - pad } else { 0u32 }
+    let y0 = if b.y0 > pad { b.y0 - pad } else { 0u32 }
+    let x1 = if b.x1 + pad < tc { b.x1 + pad } else { tc }
+    let y1 = if b.y1 + pad < tr { b.y1 + pad } else { tr }
+    if x0 >= x1 || y0 >= y1 { tile_box_none() } else { TileBox { x0, y0, x1, y1 } }
+}
+
+priv fn set_op_box(mut op: GpuSceneOp, b: TileBox) -> () {
+    op.tx0 = b.x0
+    op.ty0 = b.y0
+    op.tx1 = b.x1
+    op.ty1 = b.y1
+}
+
+@inline
+priv fn set_path_box(mut p: GpuRichPath, b: TileBox) -> () {
+    p.tile_x0 = b.x0
+    p.tile_y0 = b.y0
+    p.tile_x1 = b.x1
+    p.tile_y1 = b.y1
+}
+
+/// Reusable zero-alloc work buffers for polyline stroke expansion (`clear()` retains capacity).
+pub struct StrokeWork {
+    pub dedup: Vec<math.Vec2>
+    pub dirs: Vec<math.Vec2>
+    pub norms: Vec<math.Vec2>
+    pub left: Vec<math.Vec2>
+    pub right: Vec<math.Vec2>
+}
+
+/// Create empty lazy-allocated `StrokeWork` scratch buffers (0 heap bytes until first stroke).
+pub fn StrokeWork.new() -> StrokeWork {
+    StrokeWork {
+        dedup: [],
+        dirs: [],
+        norms: [],
+        left: [],
+        right: [],
+    }
+}
+
+/// Active group frame on the compiler's group stack.
+@derive(Copy, Eq)
+priv struct GroupFrame {
+    pub target_surf: u32
+    pub parent_surf: u32
+    pub xf: Affine2D
+    pub isolated: bool
+    pub clear_op_idx: i64
+    pub dirty: TileBox
+    pub opacity: f32
+    pub blend: BlendMode
+    pub clip_id: i32
+    pub mask_id: i32
+    pub filter: FilterKind
+    pub cull: CullRect
+    pub clip_tile_box: TileBox
+    pub inline_clip_depth: u32
+    pub inline_clip_pops: u32
+    pub coverage_clip: bool = false
+    pub coverage_first: u64 = 0
+    pub inline_clip_start: i64
+    pub inline_clip_seg_start: u32
+    pub depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none()
+}
+
+/// Internal compiler state managing surface pooling, lazy deduped patterns/LUTs, and batch coalescing.
+priv struct Compiler {
+    pub out_w: u32
+    pub out_h: u32
+    pub scale_x: f32
+    pub scale_y: f32
+    pub eff_pat_scale: f32
+    pub surfs: Vec<GpuSurfDesc>
+    pub free_full_surfs: Vec<u32>
+    pub ops: Vec<GpuSceneOp>
+    pub paths: Vec<GpuRichPath>
+    pub coverage_masks: Vec<CoverageMask> = []
+    pub segments: Vec<GpuSegment>
+    pub pixels: Vec<u32>
+    pub tile_offsets: Vec<u32>
+    pub tile_paths: Vec<u32>
+    pub tile_counts: Vec<u32>
+    pub contours: ContourGrid
+    pub segment_bins: SegmentBins
+    pub group_stack: Vec<GroupFrame>
+    pub stroke_sub: Vec<math.Vec2>
+    pub stroke_dash: Vec<math.Vec2>
+    pub stroke_cycle: Vec<f32>
+    pub stroke_work: StrokeWork
+    pub baked_pats: Vec<BakedPat>
+    pub pat_baked_idx: Vec<i32>
+    pub pattern_heads: Map<u64, u64>
+    pub lut_stops: Vec<GradientStop>
+    pub gradient_heads: Map<u64, u64>
+    pub lut_entries: Vec<BakedGradient>
+    pub baked_plates_out: Vec<(u64, PlateSlotInfo)>
+    pub baked_this_frame: Map<u64, PlateSlotInfo>
+    pub baked_affine_this_frame: Map<u64, PlateSlotInfo>
+    pub open_batch_surf: i32
+    pub open_batch_start: u32
+    pub open_batch_clear: u32
+    pub batch_dirty: TileBox
+    pub defer_tiles: bool = false
+}
+
+/// Reusable per-worker scratch buffers for `compile_canvas_with_plates_scratch`, eliminating
+/// per-frame `tile_counts` (~164 KiB at 4K), group-stack, stroke-expansion, and pattern/LUT
+/// dedup heap allocations across frames compiled on the same worker thread.
+pub struct CompileScratch {
+    priv free_full_surfs: Vec<u32>
+    priv tile_counts: Vec<u32>
+    priv contours: ContourGrid
+    priv segment_bins: SegmentBins
+    priv group_stack: Vec<GroupFrame>
+    priv stroke_sub: Vec<math.Vec2>
+    priv stroke_dash: Vec<math.Vec2>
+    priv stroke_cycle: Vec<f32>
+    priv stroke_work: StrokeWork
+    priv baked_pats: Vec<BakedPat>
+    priv pat_baked_idx: Vec<i32>
+    priv pattern_heads: Map<u64, u64>
+    priv lut_stops: Vec<GradientStop>
+    priv gradient_heads: Map<u64, u64>
+    priv lut_entries: Vec<BakedGradient>
+    priv baked_this_frame: Map<u64, PlateSlotInfo>
+    priv baked_affine_this_frame: Map<u64, PlateSlotInfo>
+}
+
+/// Create empty lazy-allocated `CompileScratch` buffers (0 heap bytes until first compile).
+pub fn CompileScratch.new() -> CompileScratch {
+    CompileScratch {
+        free_full_surfs: [],
+        tile_counts: [],
+        contours: ContourGrid {},
+        segment_bins: SegmentBins {},
+        group_stack: [],
+        stroke_sub: [],
+        stroke_dash: [],
+        stroke_cycle: [],
+        stroke_work: StrokeWork.new(),
+        baked_pats: [],
+        pat_baked_idx: [],
+        pattern_heads: Map.new(),
+        lut_stops: [],
+        gradient_heads: Map.new(),
+        lut_entries: [],
+        baked_this_frame: Map.new(),
+        baked_affine_this_frame: Map.new(),
+    }
+}
+
+priv fn stroke_work_clear(mut w: StrokeWork) -> () {
+    w.dedup.clear()
+    w.dirs.clear()
+    w.norms.clear()
+    w.left.clear()
+    w.right.clear()
+}
+
+priv fn compiler_from_scratch(
+    out_w: u32,
+    out_h: u32,
+    scale_x: f32,
+    scale_y: f32,
+    num_pats: u64,
+    mut scratch: CompileScratch,
+) -> Compiler {
+    let surfs: Vec<GpuSurfDesc> = [GpuSurfDesc { width: out_w, height: out_h, pad0: 0u32, pad1: 0u32 }]
+    let pat_scale = if scale_x > scale_y { scale_x } else { scale_y }
+    let eff_pat_scale = if pat_scale < 1.0f32 { 1.0f32 } else if pat_scale > 4.0f32 { 4.0f32 } else { pat_scale }
+
+    let free_full_surfs = std.mem.replace(mut scratch.free_full_surfs, [])
+    free_full_surfs.clear()
+    // Keep `tile_counts` length intact: `bin_rich_batch_tiles` sparse-zeroes only `[0..need]` in-place.
+    let tile_counts = std.mem.replace(mut scratch.tile_counts, [])
+    let group_stack = std.mem.replace(mut scratch.group_stack, [])
+    group_stack.clear()
+    let stroke_sub = std.mem.replace(mut scratch.stroke_sub, [])
+    stroke_sub.clear()
+    let stroke_dash = std.mem.replace(mut scratch.stroke_dash, [])
+    stroke_dash.clear()
+    let stroke_cycle = std.mem.replace(mut scratch.stroke_cycle, [])
+    stroke_cycle.clear()
+    let stroke_work = std.mem.replace(mut scratch.stroke_work, StrokeWork.new())
+    stroke_work_clear(mut stroke_work)
+    let baked_pats = std.mem.replace(mut scratch.baked_pats, [])
+    baked_pats.clear()
+    let pat_baked_idx = std.mem.replace(mut scratch.pat_baked_idx, [])
+    pat_baked_idx.clear()
+    if num_pats > 0u64 {
+        pat_baked_idx.reserve(num_pats)
+        for _ in 0..num_pats {
+            pat_baked_idx.push(-1i32)
+        }
+    }
+    let pattern_heads = std.mem.replace(mut scratch.pattern_heads, Map.new())
+    pattern_heads.clear()
+    let lut_stops = std.mem.replace(mut scratch.lut_stops, [])
+    lut_stops.clear()
+    let gradient_heads = std.mem.replace(mut scratch.gradient_heads, Map.new())
+    gradient_heads.clear()
+    let lut_entries = std.mem.replace(mut scratch.lut_entries, [])
+    lut_entries.clear()
+    let baked_this_frame = std.mem.replace(mut scratch.baked_this_frame, Map.new())
+    baked_this_frame.clear()
+    let baked_affine_this_frame = std.mem.replace(mut scratch.baked_affine_this_frame, Map.new())
+    baked_affine_this_frame.clear()
+
+    Compiler {
+        out_w,
+        out_h,
+        scale_x,
+        scale_y,
+        eff_pat_scale,
+        surfs,
+        free_full_surfs: move free_full_surfs,
+        ops: Vec.with_capacity<GpuSceneOp>(64u64),
+        paths: Vec.with_capacity<GpuRichPath>(512u64),
+        segments: Vec.with_capacity<GpuSegment>(8192u64),
+        pixels: Vec.with_capacity<u32>(16384u64),
+        tile_offsets: Vec.with_capacity<u32>(4096u64),
+        tile_paths: Vec.with_capacity<u32>(16384u64),
+        tile_counts: move tile_counts,
+        contours: std.mem.replace(mut scratch.contours, ContourGrid {}),
+        segment_bins: std.mem.replace(mut scratch.segment_bins, SegmentBins {}),
+        group_stack: move group_stack,
+        stroke_sub: move stroke_sub,
+        stroke_dash: move stroke_dash,
+        stroke_cycle: move stroke_cycle,
+        stroke_work: move stroke_work,
+        baked_pats: move baked_pats,
+        pat_baked_idx: move pat_baked_idx,
+        pattern_heads: move pattern_heads,
+        lut_stops: move lut_stops,
+        gradient_heads: move gradient_heads,
+        lut_entries: move lut_entries,
+        baked_plates_out: [],
+        baked_this_frame: move baked_this_frame,
+        baked_affine_this_frame: move baked_affine_this_frame,
+        open_batch_surf: -1i32,
+        open_batch_start: 0u32,
+        open_batch_clear: 0u32,
+        batch_dirty: tile_box_none(),
+    }
+}
+
+priv fn compiler_finish_to_scratch(
+    move st: Compiler,
+    mut scratch: CompileScratch,
+) -> (CompiledScene, Vec<(u64, PlateSlotInfo)>) {
+    let Compiler {
+        out_w, out_h, scale_x: _, scale_y: _, eff_pat_scale: _,
+        surfs, free_full_surfs, ops, paths, coverage_masks, segments, pixels, tile_offsets, tile_paths,
+        tile_counts, contours, segment_bins, group_stack, stroke_sub, stroke_dash, stroke_cycle, stroke_work,
+        baked_pats, pat_baked_idx, pattern_heads, lut_stops,
+        gradient_heads, lut_entries, baked_plates_out, baked_this_frame, baked_affine_this_frame,
+        open_batch_surf: _, open_batch_start: _, open_batch_clear: _, batch_dirty: _, defer_tiles: _,
+    } = move st
+    scratch.free_full_surfs = move free_full_surfs
+    scratch.tile_counts = move tile_counts
+    scratch.contours = move contours
+    scratch.segment_bins = move segment_bins
+    scratch.group_stack = move group_stack
+    scratch.stroke_sub = move stroke_sub
+    scratch.stroke_dash = move stroke_dash
+    scratch.stroke_cycle = move stroke_cycle
+    scratch.stroke_work = move stroke_work
+    scratch.baked_pats = move baked_pats
+    scratch.pat_baked_idx = move pat_baked_idx
+    scratch.pattern_heads = move pattern_heads
+    scratch.lut_stops = move lut_stops
+    scratch.gradient_heads = move gradient_heads
+    scratch.lut_entries = move lut_entries
+    scratch.baked_this_frame = move baked_this_frame
+    scratch.baked_affine_this_frame = move baked_affine_this_frame
+    let scene = CompiledScene {
+        width: out_w, height: out_h, surfs: move surfs, ops: move ops, paths: move paths,
+        coverage_masks: move coverage_masks,
+        segments: move segments, pixels: move pixels, tile_offsets: move tile_offsets, tile_paths: move tile_paths,
+    }
+    (move scene, move baked_plates_out)
+}
+
+priv fn flush_batch(mut st: Compiler) -> TileBox {
+    if st.open_batch_surf < 0i32 { return tile_box_none() }
+    let count = st.paths.len().to_u32() - st.open_batch_start
+    let out_box = tile_box_none()
+    if count > 0u32 {
+        let dst = st.open_batch_surf.to_u32()
+        let desc = st.surfs[dst.to_u64()]
+        let (off_base, paths_base, bx0, by0, bx1, by1, dir) = if st.defer_tiles {
+            let batch = st.paths.view_of()[st.open_batch_start.to_u64()..st.paths.len()]
+            let box = batch_tile_box(batch, desc.width, desc.height)
+            (0u32, 0u32, box.x0, box.y0, box.x1, box.y1, 0u32)
+        } else {
+            bin_scene_batch_tiles(
+                st.paths.view_of(), st.open_batch_start, count, desc.width, desc.height,
+                mut st.tile_offsets, mut st.tile_paths, mut st.tile_counts,
+                st.segments.view_of(), mut st.segment_bins,
+            )
+        }
+        if bx0 < bx1 && by0 < by1 {
+            let op = GpuSceneOp.zero(OP_RASTER_BATCH)
+            op.dst_surf = dst
+            op.src_surf = dir
+            op.aux_surf = paths_base
+            op.arg0 = st.open_batch_start
+            op.arg1 = count
+            op.arg2 = st.open_batch_clear
+            op.arg3 = off_base
+            op.tx0 = bx0
+            op.ty0 = by0
+            op.tx1 = bx1
+            op.ty1 = by1
+            st.ops.push(op)
+            out_box = TileBox { x0: bx0, y0: by0, x1: bx1, y1: by1 }
+        }
+    }
+    st.open_batch_surf = -1i32
+    st.open_batch_clear = 0u32
+    st.batch_dirty = tile_box_union(st.batch_dirty, out_box)
+    out_box
+}
+
+priv fn begin_raster(mut st: Compiler, surf: u32, clear: bool) -> () {
+    let sid = surf.to_i32()
+    if st.open_batch_surf == sid && !clear { return }
+    let _ = flush_batch(mut st)
+    st.open_batch_surf = sid
+    st.open_batch_start = st.paths.len().to_u32()
+    st.open_batch_clear = if clear { 1u32 } else { 0u32 }
+}
+
+priv fn alloc_full_surf(mut st: Compiler) -> u32 {
+    if !st.free_full_surfs.is_empty() {
+        let popped = st.free_full_surfs.pop() catch { NotFound { .. } => 0u32 }
+        if popped != 0u32 { return popped }
+    }
+    let id = st.surfs.len().to_u32()
+    st.surfs.push(GpuSurfDesc { width: st.out_w, height: st.out_h, pad0: 0u32, pad1: 0u32 })
+    id
+}
+
+priv fn free_full_surf(mut st: Compiler, id: u32) -> () {
+    if id != 0u32 {
+        st.free_full_surfs.push(id)
+    }
+}
+
+priv fn alloc_custom_surf(mut st: Compiler, w: u32, h: u32) -> u32 {
+    let id = st.surfs.len().to_u32()
+    st.surfs.push(GpuSurfDesc { width: w, height: h, pad0: 0u32, pad1: 0u32 })
+    id
+}
+
+/// Extract local positive `(sx, sy)` scale magnitudes from an active affine transform `xf`.
+priv fn affine_scale_xy(xf: Affine2D, fb_x: f32, fb_y: f32) -> (f32, f32) {
+    let sx = std.f32.sqrt(xf.sx * xf.sx + xf.ky * xf.ky)
+    let sy = std.f32.sqrt(xf.kx * xf.kx + xf.sy * xf.sy)
+    (if sx > 1.0e-4f32 { sx } else { fb_x }, if sy > 1.0e-4f32 { sy } else { fb_y })
+}
+
+/// Compute how many 16x16 tiles `filter` expands a group's dirty bounding box under active `xf`.
+priv fn filter_tile_pad(st: Compiler, filter: FilterKind, xf: Affine2D) -> (u32, bool) {
+    let (sx, sy) = affine_scale_xy(xf, st.scale_x, st.scale_y)
+    let avg_scale = (sx + sy) * 0.5f32
+    match filter {
+        .None => (0u32, false)
+        .Blur { sigma, .. } => {
+            let rad = std.f32.ceil(sigma * avg_scale * 3.0f32)
+            let cr = if rad > 128.0f32 { 128.0f32 } else if rad < 1.0f32 { 1.0f32 } else { rad }
+            ((cr.to_u32() + 15u32) / 16u32 + 1u32, false)
+        }
+        .DropShadow { dx, dy, sigma, .. } => {
+            let adx = std.f32.abs(dx * sx)
+            let ady = std.f32.abs(dy * sy)
+            let moff = if adx > ady { adx } else { ady }
+            let rad = std.f32.ceil(sigma * avg_scale * 3.0f32)
+            let cr = if rad > 128.0f32 { 128.0f32 } else if rad < 1.0f32 { 1.0f32 } else { rad }
+            ((std.f32.ceil(moff).to_u32() + cr.to_u32() + 15u32) / 16u32 + 1u32, false)
+        }
+        .Displace { scale, .. } => {
+            let s = std.f32.ceil(std.f32.abs(scale) * avg_scale)
+            ((s.to_u32() + 15u32) / 16u32 + 1u32, false)
+        }
+        .FinishGrain => (0u32, true)
+        .FinishWash => (0u32, true)
+        .FinishMottle => (0u32, true)
+    }
+}

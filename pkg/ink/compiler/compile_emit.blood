@@ -1,0 +1,709 @@
+/// Contour emission, lazy deduped pattern/LUT allocation, and in-shader 4x MSAA clip-stack
+/// path emitters for `Compiler`.
+namespace floki_ink
+
+/// Look up or bake a deduplicated 256x2 16-bit gradient LUT in `st.pixels` (100% bit-exact).
+priv fn get_or_bake_grad_lut(mut st: Compiler, stops: [GradientStop]) -> u32 {
+    let h = hash_stops(stops)
+    let head = st.gradient_heads.lookup(h)
+    let candidate = head
+    while candidate is .Some(idx) {
+        let entry = st.lut_entries[idx]
+        let previous = st.lut_stops.view_of()[entry.first_stop..entry.past_stop]
+        if stops_exact_eq(previous, stops) { return entry.tex_base }
+        candidate = entry.previous
+    }
+    let tex_base = bake_gradient_lut(mut st.pixels, stops)
+    let first_stop = st.lut_stops.len()
+    st.lut_stops.reserve(stops.len())
+    for i in 0..stops.len() { st.lut_stops.push(stops[i]) }
+    let idx = st.lut_entries.len()
+    st.lut_entries.push(BakedGradient {
+        first_stop, past_stop: st.lut_stops.len(), tex_base, previous: head,
+    })
+    st.gradient_heads.insert(h, idx)
+    tex_base
+}
+
+/// Lazily reserve (or deduplicate) a `BakedPat` entry for `pat_id`, queuing unique patterns to bake
+/// at `pat_scale` so zoomed camera frames preserve crisp pattern resolution.
+priv fn ensure_pattern_slot(mut st: Compiler, canvas: Canvas2D, pat_id: u32, pat_scale: f32) -> i32 {
+    let pid = pat_id.to_u64()
+    if pid >= st.pat_baked_idx.len() || pid >= canvas.patterns.len() { return -1i32 }
+    let existing = st.pat_baked_idx[pid]
+    if existing >= 0i32 { return existing }
+
+    let p = canvas.patterns[pid]
+    let h = hash_pattern_tile(p)
+    let head = st.pattern_heads.lookup(h)
+    let candidate = head
+    while candidate is .Some(idx) {
+        let baked = st.baked_pats[idx]
+        if pattern_tiles_exact_eq(canvas.patterns[baked.source_id], p) {
+            st.pat_baked_idx[pid] = idx.to_i32()
+            return idx.to_i32()
+        }
+        candidate = baked.previous
+    }
+
+    let eff_s = if pat_scale < st.eff_pat_scale { st.eff_pat_scale } else if pat_scale > 4.0f32 { 4.0f32 } else { pat_scale }
+    let raw_w = std.f32.ceil(p.width * eff_s)
+    let raw_h = std.f32.ceil(p.height * eff_s)
+    let tw = if raw_w < 1.0f32 { 1u32 } else if raw_w > 512.0f32 { 512u32 } else { raw_w.to_u32() }
+    let th = if raw_h < 1.0f32 { 1u32 } else if raw_h > 512.0f32 { 512u32 } else { raw_h.to_u32() }
+    let tex_base = st.pixels.len().to_u32()
+    let count = (tw * th).to_u64()
+    st.pixels.reserve(count)
+    for _ in 0..count { st.pixels.push(0u32) }
+    let b_idx = st.baked_pats.len().to_i32()
+    st.baked_pats.push(BakedPat {
+        source_id: pid, previous: head,
+        logical_w: p.width,
+        logical_h: p.height,
+        tex_base,
+        tex_w: tw,
+        tex_h: th,
+    })
+    st.pat_baked_idx[pid] = b_idx
+    st.pattern_heads.insert(h, b_idx.to_u64())
+    b_idx
+}
+
+priv fn make_empty_rich_path(flags: u32, box: TileBox) -> GpuRichPath {
+    GpuRichPath {
+        local_x0: 1.0f32, local_x1: 0.0f32, local_x2: 0.0f32, local_x3: 0.0f32,
+        local_y0: 0.0f32, local_y1: 1.0f32, local_y2: 0.0f32, local_y3: 0.0f32,
+        tint_r: 0.0f32, tint_g: 0.0f32, tint_b: 0.0f32, tint_a: 0.0f32,
+        end_x0: 0.0f32, end_y0: 0.0f32, end_x1: 1.0f32, end_y1: 1.0f32,
+        radius_bits: 0u32, paint_mode: PAINT_SOLID, spread: 0u32, dither: 0u32,
+        tile_x0: box.x0, tile_y0: box.y0, tile_x1: box.x1, tile_y1: box.y1,
+        even_odd: 0u32, tex_base: 0u32, tex_pitch: 0u32, tex_w: 0u32, tex_h: 0u32,
+        seg_start: 0u32, seg_count: 0u32, flags,
+    }
+}
+
+/// Finalize an in-shader `PATH_FLAG_PUSH_CLIP` or `PATH_FLAG_PUSH_CLIP_INV` path from segments
+/// already emitted at `seg_start..` with screen bbox `(min_x..max_y)`.
+/// Returns `(path_idx, seg_start, effective_child_clip_box)`.
+priv fn finish_inline_clip_push(
+    mut st: Compiler,
+    surf: u32,
+    path_idx: u32,
+    seg_start: u32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    even_odd: bool,
+    inv: bool,
+    parent_clip_box: TileBox,
+) -> (i64, u32, TileBox) {
+    let seg_count = st.segments.len().to_u32() - seg_start
+    if seg_count == 0u32 {
+        if inv {
+            // Inverted empty cut leaves parent clip completely intact; emit zero-seg PUSH_CLIP_INV to stay balanced.
+            let p = make_empty_rich_path(PATH_FLAG_PUSH_CLIP_INV, parent_clip_box)
+            st.paths.push(p)
+            return (path_idx.to_i64(), seg_start, parent_clip_box)
+        }
+        return (-1i64, seg_start, tile_box_none())
+    }
+
+    let surf_w = st.surfs[surf.to_u64()].width
+    let surf_h = st.surfs[surf.to_u64()].height
+    let tiles_w = (surf_w + 15u32) / 16u32
+    let tiles_h = (surf_h + 15u32) / 16u32
+
+    let x0_f = std.f32.floor(min_x / 16.0f32)
+    let y0_f = std.f32.floor(min_y / 16.0f32)
+    let x1_f = std.f32.floor(max_x / 16.0f32) + 1.0f32
+    let y1_f = std.f32.floor(max_y / 16.0f32) + 1.0f32
+    let tx0 = if x0_f <= 0.0f32 { 0u32 } else if x0_f >= tiles_w.to_f32() { tiles_w } else { x0_f.to_u32() }
+    let ty0 = if y0_f <= 0.0f32 { 0u32 } else if y0_f >= tiles_h.to_f32() { tiles_h } else { y0_f.to_u32() }
+    let tx1 = if x1_f <= 0.0f32 { 0u32 } else if x1_f >= tiles_w.to_f32() { tiles_w } else { x1_f.to_u32() }
+    let ty1 = if y1_f <= 0.0f32 { 0u32 } else if y1_f >= tiles_h.to_f32() { tiles_h } else { y1_f.to_u32() }
+
+    let eff_box = if inv {
+        parent_clip_box
+    } else {
+        tile_box_intersect(parent_clip_box, TileBox { x0: tx0, y0: ty0, x1: tx1, y1: ty1 })
+    }
+    if tile_box_is_empty(eff_box) {
+        st.segments.truncate(seg_start.to_u64())
+        return (-1i64, seg_start, tile_box_none())
+    }
+
+    let flag = if inv { PATH_FLAG_PUSH_CLIP_INV } else { PATH_FLAG_PUSH_CLIP }
+    let p = make_empty_rich_path(flag, eff_box)
+    p.even_odd = if even_odd { 1u32 } else { 0u32 }
+    p.seg_start = seg_start
+    p.seg_count = trim_raster_edges(mut st.segments, seg_start, eff_box)
+    st.paths.push(p)
+    (path_idx.to_i64(), seg_start, eff_box)
+}
+
+/// Emit an in-shader `PATH_FLAG_PUSH_CLIP` or `PATH_FLAG_PUSH_CLIP_INV` path directly from `verbs`.
+/// Returns `(path_idx, seg_start, effective_child_clip_box)`.
+priv fn emit_inline_clip_push(
+    mut st: Compiler,
+    surf: u32,
+    verbs: [PathVerb],
+    xf: Affine2D,
+    even_odd: bool,
+    inv: bool,
+    parent_clip_box: TileBox,
+) -> (i64, u32, TileBox) {
+    begin_raster(mut st, surf, false)
+    let path_idx = st.paths.len().to_u32()
+    let seg_start = st.segments.len().to_u32()
+    let (min_x, min_y, max_x, max_y) = flatten_verbs_into_segments(verbs, xf, path_idx, mut st.segments)
+    finish_inline_clip_push(mut st, surf, path_idx, seg_start, min_x, min_y, max_x, max_y, even_odd, inv, parent_clip_box)
+}
+
+/// Emit an in-shader stroked `PATH_FLAG_PUSH_CLIP` or `PATH_FLAG_PUSH_CLIP_INV` path directly from `verbs`.
+/// Returns `(path_idx, seg_start, effective_child_clip_box)`.
+priv fn emit_inline_clip_push_stroke(
+    mut st: Compiler,
+    surf: u32,
+    verbs: [PathVerb],
+    xf: Affine2D,
+    s: StrokeStyle,
+    inv: bool,
+    parent_clip_box: TileBox,
+) -> (i64, u32, TileBox) {
+    begin_raster(mut st, surf, false)
+    let path_idx = st.paths.len().to_u32()
+    let seg_start = st.segments.len().to_u32()
+    let (min_x, min_y, max_x, max_y) = expand_stroke_verbs_into_segments(
+        verbs, xf, s.width, s.cap, s.join, s.miter_limit, s.dash.view_of(), s.dash_offset,
+        mut st.stroke_sub, mut st.stroke_dash, mut st.stroke_cycle, mut st.stroke_work,
+        path_idx, mut st.segments,
+    )
+    finish_inline_clip_push(mut st, surf, path_idx, seg_start, min_x, min_y, max_x, max_y, false, inv, parent_clip_box)
+}
+
+/// Emit all `PUSH_CLIP` / `PUSH_CLIP_INV` paths for a reducible luminance cutout mask (`lum_cut_clip_cost > 0`).
+/// Returns `(start_path_idx, seg_start, pushed_count, eff_tile_box, eff_cull)`.
+/// Returns `pushed_count == 0` with empty `eff_tile_box` if the white outer mask is completely offscreen.
+priv fn emit_inline_lum_cut_mask(
+    mut st: Compiler,
+    surf: u32,
+    md: MaskDef,
+    base_xf: Affine2D,
+    base_cull: CullRect,
+    parent_box: TileBox,
+) -> (i64, u32, u32, TileBox, CullRect) {
+    begin_raster(mut st, surf, false)
+    let start_p = st.paths.len().to_i64()
+    let seg0 = st.segments.len().to_u32()
+    let pops: u32 = 0u32
+    let eff_box = parent_box
+    let eff_cull = base_cull
+    let surf_w = st.surfs[surf.to_u64()].width
+    let surf_h = st.surfs[surf.to_u64()].height
+
+    if md.ops[0] is .Path { verbs: v0, even_odd: eo0, xf: xf0, .. } {
+        let mxf0 = Affine2D.concat(base_xf, xf0)
+        if !verbs_rect_covers_surf(v0.view_of(), mxf0, surf_w, surf_h) {
+            let (p0, _, b0) = emit_inline_clip_push(mut st, surf, v0.view_of(), mxf0, eo0, false, eff_box)
+            if p0 < 0i64 || tile_box_is_empty(b0) {
+                return (-1i64, seg0, 0u32, tile_box_none(), base_cull)
+            }
+            eff_box = b0
+            let (bx0, by0, bx1, by1) = verbs_local_bounds(v0.view_of())
+            eff_cull = cull_rect_intersect(base_cull, transform_bounds_rect(bx0, by0, bx1, by1, mxf0, 1.0f32))
+            pops += 1u32
+        }
+    }
+
+    let xfs: Vec<Affine2D> = [base_xf]
+    for i in 1..md.ops.len() {
+        match md.ops[i] {
+            .PushGroup { style } => {
+                let cur = xfs[xfs.len() - 1u64]
+                xfs.push(Affine2D.concat(cur, style.xf))
+            }
+            .PopGroup => {
+                if xfs.len() > 1u64 {
+                    let _ = xfs.pop() catch { NotFound { .. } => base_xf }
+                }
+            }
+            .Path { verbs, fill, stroke, even_odd, xf, .. } => {
+                let cur = xfs[xfs.len() - 1u64]
+                let mxf = Affine2D.concat(cur, xf)
+                if !(fill is .None) {
+                    let _ = emit_inline_clip_push(mut st, surf, verbs.view_of(), mxf, even_odd, true, eff_box)
+                    pops += 1u32
+                }
+                if stroke is .Some(s) {
+                    let _ = emit_inline_clip_push_stroke(mut st, surf, verbs.view_of(), mxf, s, true, eff_box)
+                    pops += 1u32
+                }
+            }
+            _ => ()
+        }
+    }
+    (start_p, seg0, pops, eff_box, eff_cull)
+}
+
+/// Isolation applies the final color clip in a later compositor dispatch.
+/// Record the same winding in the physical path stream between batches so
+/// depth cannot claim the part of an isolated mark cut away by that clip.
+priv fn emit_coverage_clip(mut st: Compiler, clip: ClipDef, xf: Affine2D, box: TileBox) {
+    let path = make_empty_rich_path(PATH_FLAG_PUSH_CLIP, box)
+    path.even_odd = if clip.even_odd { 1 } else { 0 }
+    path.seg_start = st.segments.len().to_u32()
+    let _ = flatten_verbs_into_segments(clip.verbs.view_of(), xf, st.paths.len().to_u32(), mut st.segments)
+    path.seg_count = trim_raster_edges(mut st.segments, path.seg_start, box)
+    st.paths.push(path)
+}
+
+/// Emit an in-shader `PATH_FLAG_POP_CLIP` (`seg_count = 0`) over `box`.
+priv fn emit_inline_clip_pop(mut st: Compiler, box: TileBox) -> () {
+    st.paths.push(make_empty_rich_path(PATH_FLAG_POP_CLIP, box))
+}
+
+/// Emit an in-shader `PATH_FLAG_GROUP_RESET` (`seg_count = 0`) over `box`, returning its path index.
+priv fn emit_inline_group_reset(mut st: Compiler, surf: u32, box: TileBox) -> u64 {
+    begin_raster(mut st, surf, false)
+    let idx = st.paths.len()
+    st.paths.push(make_empty_rich_path(PATH_FLAG_GROUP_RESET, box))
+    idx
+}
+
+/// Finalize a compound paint from segments already emitted at `seg_start..` with screen bbox
+/// `(min_x..max_y)`, borrowing `fill` directly (zero `PaintFill.clone()` heap clones on gradients!).
+priv fn finish_rich_path_emit(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    surf: u32,
+    seg_start: u32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    local_bounds: (f32, f32, f32, f32),
+    cur_xf: Affine2D,
+    fill: PaintFill,
+    force_white: bool,
+    opacity: f32,
+    even_odd: bool,
+    clip_box: TileBox,
+    flags: u32,
+    depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none(),
+) -> TileBox {
+    let seg_count = st.segments.len().to_u32() - seg_start
+    if seg_count == 0u32 { return tile_box_none() }
+
+    let surf_w = st.surfs[surf.to_u64()].width
+    let surf_h = st.surfs[surf.to_u64()].height
+    let tiles_w = (surf_w + 15u32) / 16u32
+    let tiles_h = (surf_h + 15u32) / 16u32
+
+    let x0_f = std.f32.floor(min_x / 16.0f32)
+    let y0_f = std.f32.floor(min_y / 16.0f32)
+    let x1_f = std.f32.floor(max_x / 16.0f32) + 1.0f32
+    let y1_f = std.f32.floor(max_y / 16.0f32) + 1.0f32
+    let raw_x0 = if x0_f <= 0.0f32 { 0u32 } else if x0_f >= tiles_w.to_f32() { tiles_w } else { x0_f.to_u32() }
+    let raw_y0 = if y0_f <= 0.0f32 { 0u32 } else if y0_f >= tiles_h.to_f32() { tiles_h } else { y0_f.to_u32() }
+    let raw_x1 = if x1_f <= 0.0f32 { 0u32 } else if x1_f >= tiles_w.to_f32() { tiles_w } else { x1_f.to_u32() }
+    let raw_y1 = if y1_f <= 0.0f32 { 0u32 } else if y1_f >= tiles_h.to_f32() { tiles_h } else { y1_f.to_u32() }
+    let clamped = tile_box_intersect(TileBox { x0: raw_x0, y0: raw_y0, x1: raw_x1, y1: raw_y1 }, clip_box)
+    if tile_box_is_empty(clamped) {
+        st.segments.truncate(seg_start.to_u64())
+        return tile_box_none()
+    }
+    let tile_x0 = clamped.x0
+    let tile_y0 = clamped.y0
+    let tile_x1 = clamped.x1
+    let tile_y1 = clamped.y1
+
+    let (bx0, by0, bx1, by1) = local_bounds
+    let bw = if bx1 - bx0 > 1.0e-5f32 { bx1 - bx0 } else { 1.0f32 }
+    let bh = if by1 - by0 > 1.0e-5f32 { by1 - by0 } else { 1.0f32 }
+    let bbox_xf = Affine2D { sx: bw, kx: 0.0f32, tx: bx0, ky: 0.0f32, sy: bh, ty: by0 }
+
+    let inv_id = Affine2D.identity()
+    let tint_r: f32 = 1.0f32
+    let tint_g: f32 = 1.0f32
+    let tint_b: f32 = 1.0f32
+    let tint_a: f32 = opacity
+    let end_x0: f32 = 0.0f32
+    let end_y0: f32 = 0.0f32
+    let end_x1: f32 = 1.0f32
+    let end_y1: f32 = 1.0f32
+    let radius_bits: u32 = 0u32
+    let paint_mode: u32 = PAINT_SOLID
+    let spread: u32 = 0u32
+    let dither: u32 = 0u32
+    let tex_base: u32 = 0u32
+    let tex_pitch: u32 = 0u32
+    let tex_w: u32 = 0u32
+    let tex_h: u32 = 0u32
+    let local_inv = inv_id
+
+    if force_white && paint_fill_is_opaque(fill) {
+        tint_r = 1.0f32
+        tint_g = 1.0f32
+        tint_b = 1.0f32
+        tint_a = opacity
+        paint_mode = PAINT_SOLID
+    } else {
+        match fill {
+            .None => { st.segments.truncate(seg_start.to_u64()); return tile_box_none() }
+            .Solid { r, g, b, a } => {
+                tint_r = r
+                tint_g = g
+                tint_b = b
+                tint_a = a * opacity
+                paint_mode = PAINT_SOLID
+            }
+            .LinearGrad { x1, y1, x2, y2, user_space, spread: sp, dither: di, xf: gxf, stops } => {
+                let world_g = if user_space {
+                    Affine2D.concat(cur_xf, gxf)
+                } else {
+                    Affine2D.concat(Affine2D.concat(cur_xf, bbox_xf), gxf)
+                }
+                local_inv = Affine2D.invert(world_g) ?? inv_id
+                end_x0 = x1
+                end_y0 = y1
+                end_x1 = x2
+                end_y1 = y2
+                paint_mode = PAINT_LINEAR
+                spread = sp.to_u32()
+                dither = if di { 1u32 } else { 0u32 }
+                tex_base = get_or_bake_grad_lut(mut st, stops.view_of())
+                tex_pitch = 256u32
+                tex_w = 256u32
+                tex_h = 2u32
+            }
+            .RadialGrad { cx, cy, r, fx, fy, user_space, spread: sp, dither: di, xf: gxf, stops } => {
+                let world_g = if user_space {
+                    Affine2D.concat(cur_xf, gxf)
+                } else {
+                    Affine2D.concat(Affine2D.concat(cur_xf, bbox_xf), gxf)
+                }
+                local_inv = Affine2D.invert(world_g) ?? inv_id
+                end_x0 = fx
+                end_y0 = fy
+                end_x1 = cx
+                end_y1 = cy
+                radius_bits = (if r > 1.0e-5f32 { r } else { 1.0e-5f32 }).to_bits()
+                paint_mode = PAINT_RADIAL
+                spread = sp.to_u32()
+                dither = if di { 1u32 } else { 0u32 }
+                tex_base = get_or_bake_grad_lut(mut st, stops.view_of())
+                tex_pitch = 256u32
+                tex_w = 256u32
+                tex_h = 2u32
+            }
+            .Pattern { pat_id, alpha, xf: pxf } => {
+                let pat_xf = Affine2D.concat(cur_xf, pxf)
+                let (psx, psy) = affine_scale_xy(pat_xf, st.eff_pat_scale, st.eff_pat_scale)
+                let pat_scale = if psx > psy { psx } else { psy }
+                let b_idx = ensure_pattern_slot(mut st, canvas, pat_id, pat_scale)
+                if b_idx < 0i32 {
+                    st.segments.truncate(seg_start.to_u64())
+                    return tile_box_none()
+                }
+                let bp = st.baked_pats[b_idx.to_u64()]
+                let pat_world = Affine2D.concat(
+                    pat_xf,
+                    Affine2D.scale(bp.logical_w, bp.logical_h),
+                )
+                local_inv = Affine2D.invert(pat_world) ?? inv_id
+                tint_a = alpha * opacity
+                paint_mode = PAINT_PATTERN
+                tex_base = bp.tex_base
+                tex_pitch = bp.tex_w
+                tex_w = bp.tex_w
+                tex_h = bp.tex_h
+            }
+        }
+    }
+
+    // Both an expanded fill and a stroke carry a local half-width.
+    // Convert it once at the final gate, after all group transforms.
+    let bias = depth_tag.depth_bias
+    if (depth_tag.coverage & 15) == floki_visibility.CoverageRole.Silhouette.code() {
+        let scale_x = std.f32.sqrt(cur_xf.sx * cur_xf.sx + cur_xf.ky * cur_xf.ky)
+        let scale_y = std.f32.sqrt(cur_xf.sy * cur_xf.sy + cur_xf.kx * cur_xf.kx)
+        bias *= std.num.max(scale_x, scale_y)
+    }
+    let path = GpuRichPath {
+        local_x0: local_inv.sx,
+        local_x1: local_inv.kx,
+        local_x2: local_inv.tx,
+        local_x3: 0.0f32,
+        local_y0: local_inv.ky,
+        local_y1: local_inv.sy,
+        local_y2: local_inv.ty,
+        local_y3: 0.0f32,
+        tint_r,
+        tint_g,
+        tint_b,
+        tint_a,
+        end_x0,
+        end_y0,
+        end_x1,
+        end_y1,
+        radius_bits,
+        paint_mode,
+        spread,
+        dither,
+        tile_x0,
+        tile_y0,
+        tile_x1,
+        tile_y1,
+        even_odd: if even_odd { 1u32 } else { 0u32 },
+        tex_base,
+        tex_pitch,
+        tex_w,
+        tex_h,
+        seg_start,
+        seg_count,
+        flags,
+        depth_a: depth_tag.depth_a,
+        depth_b: depth_tag.depth_b,
+        depth_c: depth_tag.depth_c,
+        depth_bias: bias,
+        thing_id: depth_tag.thing_id,
+        depth_mode: depth_tag.mode,
+        vis_binding: depth_tag.binding,
+        vis_coverage: depth_tag.coverage,
+    }
+    if seg_count >= 128u32 && (tile_x1 - tile_x0 > CELL_TILES || tile_y1 - tile_y0 > CELL_TILES)
+        && partition_contours(mut st.contours, path, mut st.paths, mut st.segments) {
+        return clamped
+    }
+    path.seg_count = trim_raster_edges(mut st.segments, seg_start, clamped)
+    st.paths.push(move path)
+    clamped
+}
+
+/// Compact only the current tail after contour partitioning has declined it.
+/// A sample winds from the left. Edges to the left can cover the entire
+/// scissor, but an edge entirely to the right or outside its Y interval
+/// cannot reach any of its four sample positions. Keep crossings verbatim.
+/// Leave small paths on the same direct path as the raw shader.
+priv fn trim_raster_edges(mut segments: Vec<GpuSegment>, first: u32, box: TileBox) -> u32 {
+    let n = segments.len()
+    let start = first.to_u64()
+    if n - start <= 16u64 { return (n - start).to_u32() }
+    let right = box.x1.to_f32() * 16.0f32
+    let top = box.y0.to_f32() * 16.0f32
+    let bottom = box.y1.to_f32() * 16.0f32
+    let next = start
+    for i in start..n {
+        let s = segments[i]
+        if (s.y0 <= top && s.y1 <= top) || (s.y0 >= bottom && s.y1 >= bottom)
+            || (s.x0 >= right && s.x1 >= right) { continue }
+        if next != i { segments[next] = s }
+        next += 1u64
+    }
+    segments.truncate(next)
+    (next - start).to_u32()
+}
+
+/// Flatten `verbs` into `st.segments` and emit a filled paint with explicit `flags`.
+priv fn emit_verbs_flags(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    surf: u32,
+    verbs: [PathVerb],
+    local_bounds: (f32, f32, f32, f32),
+    cur_xf: Affine2D,
+    fill: PaintFill,
+    force_white: bool,
+    opacity: f32,
+    even_odd: bool,
+    clip_box: TileBox,
+    flags: u32,
+    depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none(),
+) -> TileBox {
+    if opacity <= 1.0e-5f32 || tile_box_is_empty(clip_box) { return tile_box_none() }
+    if fill is .None { return tile_box_none() }
+    begin_raster(mut st, surf, false)
+    let path_idx = st.paths.len().to_u32()
+    let seg_start = st.segments.len().to_u32()
+    let (min_x, min_y, max_x, max_y) = flatten_verbs_into_segments(verbs, cur_xf, path_idx, mut st.segments)
+    finish_rich_path_emit(
+        mut st, canvas, surf, seg_start, min_x, min_y, max_x, max_y,
+        local_bounds, cur_xf, fill, force_white, opacity, even_odd, clip_box, flags, depth_tag,
+    )
+}
+
+/// Flatten `verbs` directly into `st.segments` and emit one normal-drawn (`PATH_FLAG_DRAW`) filled path.
+priv fn emit_verbs(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    surf: u32,
+    verbs: [PathVerb],
+    local_bounds: (f32, f32, f32, f32),
+    cur_xf: Affine2D,
+    fill: PaintFill,
+    opacity: f32,
+    even_odd: bool,
+    clip_box: TileBox,
+) -> TileBox {
+    emit_verbs_flags(
+        mut st, canvas, surf, verbs, local_bounds, cur_xf,
+        fill, false, opacity, even_odd, clip_box, PATH_FLAG_DRAW,
+    )
+}
+
+/// Stroke-expand `verbs` directly into `st.segments` and emit the paint with `flags`.
+priv fn emit_stroke_verbs_flags(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    surf: u32,
+    verbs: [PathVerb],
+    local_bounds: (f32, f32, f32, f32),
+    cur_xf: Affine2D,
+    s: StrokeStyle,
+    force_white: bool,
+    opacity: f32,
+    clip_box: TileBox,
+    flags: u32,
+    depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none(),
+) -> TileBox {
+    if opacity <= 1.0e-5f32 || tile_box_is_empty(clip_box) { return tile_box_none() }
+    if s.paint is .None { return tile_box_none() }
+    begin_raster(mut st, surf, false)
+    let path_idx = st.paths.len().to_u32()
+    let seg_start = st.segments.len().to_u32()
+    let (min_x, min_y, max_x, max_y) = expand_stroke_verbs_into_segments(
+        verbs, cur_xf, s.width, s.cap, s.join, s.miter_limit, s.dash.view_of(), s.dash_offset,
+        mut st.stroke_sub, mut st.stroke_dash, mut st.stroke_cycle, mut st.stroke_work,
+        path_idx, mut st.segments,
+    )
+    let stroke_tag = depth_tag
+    if (stroke_tag.coverage & 15) == floki_visibility.CoverageRole.Silhouette.code() {
+        stroke_tag.depth_bias = 0.5 * s.width
+    }
+    finish_rich_path_emit(
+        mut st, canvas, surf, seg_start, min_x, min_y, max_x, max_y,
+        local_bounds, cur_xf, s.paint, force_white, opacity, false, clip_box, flags, stroke_tag,
+    )
+}
+
+/// Emit an inlineable `push_blend(grp_blend, grp_op)` group (`SinglePath` or `OpaqueGroup`)
+/// strictly inside the active `OP_RASTER_BATCH` with zero offscreen surfaces and zero blits!
+priv fn emit_inline_blend_group(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    ops: PaintOrder,
+    start_idx: u64,
+    close_idx: u64,
+    kind: InlineBlendKind,
+    dst: u32,
+    base_xf: Affine2D,
+    grp_blend: BlendMode,
+    grp_op: f32,
+    cull: CullRect,
+    clip_box: TileBox,
+    alpha_only: bool,
+    depth_tag: floki_visibility.DepthTag = floki_visibility.DepthTag.none(),
+) -> TileBox {
+    if grp_op <= 1.0e-5f32 || (kind is .Empty) || (kind is .None) { return tile_box_none() }
+    let xfs: Vec<Affine2D> = [base_xf]
+    let items: Vec<(u64, Affine2D)> = Vec.with_capacity< (u64, Affine2D) >(8u64)
+    for j in (start_idx + 1u64)..close_idx {
+        match ops.at(j) {
+            .PushGroup { style } => {
+                let cur = xfs[xfs.len() - 1u64]
+                xfs.push(Affine2D.concat(cur, style.xf))
+            }
+            .PopGroup => {
+                if xfs.len() > 1u64 {
+                    let _ = xfs.pop() catch { NotFound { .. } => base_xf }
+                }
+            }
+            .Path { fill, stroke, opacity, xf, .. } => {
+                let hf = !(fill is .None)
+                let hs = stroke is .Some(_)
+                if (!hf && !hs) || opacity <= 1.0e-5f32 { continue }
+                let cur = xfs[xfs.len() - 1u64]
+                items.push((j, Affine2D.concat(cur, xf)))
+            }
+            _ => ()
+        }
+    }
+    if items.is_empty() { return tile_box_none() }
+    let white = alpha_only && grp_blend == .Normal
+    let eff_tag = if alpha_only { floki_visibility.DepthTag.none() } else { depth_tag }
+
+    if (kind is .SinglePath) || (kind is .DisjointPaths) {
+        let flags = pack_path_flags(PATH_FLAG_DRAW, grp_blend)
+        let union_box = tile_box_none()
+        for idx_i in 0..items.len() {
+            let (pi, pxf) = items[idx_i]
+            if ops.at(pi) is .Path { verbs, fill, stroke, even_odd, opacity, .. } {
+                let bounds = verbs_local_bounds(verbs.view_of())
+                let (lx0, ly0, lx1, ly1) = bounds
+                let pad = path_stroke_pad(stroke, pxf)
+                if !bounds_hit_rect(lx0, ly0, lx1, ly1, pxf, pad, cull) { continue }
+                let eff_op = grp_op * opacity
+                if !(fill is .None) {
+                    union_box = tile_box_union(
+                        union_box,
+                        emit_verbs_flags(
+                            mut st, canvas, dst, verbs.view_of(), bounds, pxf,
+                            fill, white, eff_op, even_odd, clip_box, flags, eff_tag,
+                        ),
+                    )
+                } else if stroke is .Some(s) {
+                    union_box = tile_box_union(
+                        union_box,
+                        emit_stroke_verbs_flags(
+                            mut st, canvas, dst, verbs.view_of(), bounds, pxf,
+                            s, white, eff_op, clip_box, flags, eff_tag,
+                        ),
+                    )
+                }
+            }
+        }
+        return union_box
+    }
+
+    // `.OpaqueGroup`: emit GROUP_RESET over union box, then reverse painter order (stroke before fill)
+    // with `PATH_FLAG_GROUP_MEMBER | (grp_blend << 4)` at `grp_op`!
+    let reset_idx = emit_inline_group_reset(mut st, dst, clip_box)
+    let flags = pack_path_flags(PATH_FLAG_GROUP_MEMBER, grp_blend)
+    let union_box = tile_box_none()
+    let k = items.len()
+    while k > 0u64 {
+        k -= 1u64
+        let (pi, pxf) = items[k]
+        if ops.at(pi) is .Path { verbs, fill, stroke, even_odd, .. } {
+            let bounds = verbs_local_bounds(verbs.view_of())
+            let (lx0, ly0, lx1, ly1) = bounds
+            let pad = path_stroke_pad(stroke, pxf)
+            if !bounds_hit_rect(lx0, ly0, lx1, ly1, pxf, pad, cull) { continue }
+            if stroke is .Some(s) {
+                union_box = tile_box_union(
+                    union_box,
+                    emit_stroke_verbs_flags(
+                        mut st, canvas, dst, verbs.view_of(), bounds, pxf,
+                        s, white, grp_op, clip_box, flags, eff_tag,
+                    ),
+                )
+            }
+            if !(fill is .None) {
+                union_box = tile_box_union(
+                    union_box,
+                    emit_verbs_flags(
+                        mut st, canvas, dst, verbs.view_of(), bounds, pxf,
+                        fill, white, grp_op, even_odd, clip_box, flags, eff_tag,
+                    ),
+                )
+            }
+        }
+    }
+    if tile_box_is_empty(union_box) {
+        st.paths.truncate(reset_idx)
+        return tile_box_none()
+    }
+    set_path_box(mut st.paths[reset_idx], union_box)
+    union_box
+}

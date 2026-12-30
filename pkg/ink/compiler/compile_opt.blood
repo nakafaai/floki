@@ -1,0 +1,807 @@
+/// Zero-drift compiler optimizations for the retained canvas:
+/// - Active screen-space clip rect math (`rect_of_bounds`, `rect_intersect`)
+/// - Exact `PathVerb`, `GradientStop`, and `PatternTile` structural deduplication
+/// - Subtree analyzer for in-shader 4x MSAA clip stack (`can_inline_clip_subtree`)
+/// - Exact 2-path luminance weave-mask recognizer (`match_luminance_cut_mask`)
+namespace floki_ink
+
+/// Screen-space axis-aligned culling rectangle `(x0, y0, x1, y1)`.
+@derive(Copy, Eq)
+pub struct CullRect {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+priv fn cull_rect_full(w: f32, h: f32) -> CullRect {
+    CullRect { x0: -1.0f32, y0: -1.0f32, x1: w + 1.0f32, y1: h + 1.0f32 }
+}
+
+priv fn cull_rect_is_empty(r: CullRect) -> bool {
+    r.x0 > r.x1 || r.y0 > r.y1
+}
+
+priv fn cull_rect_intersect(a: CullRect, b: CullRect) -> CullRect {
+    CullRect {
+        x0: if a.x0 > b.x0 { a.x0 } else { b.x0 },
+        y0: if a.y0 > b.y0 { a.y0 } else { b.y0 },
+        x1: if a.x1 < b.x1 { a.x1 } else { b.x1 },
+        y1: if a.y1 < b.y1 { a.y1 } else { b.y1 },
+    }
+}
+
+priv fn transform_bounds_rect(lx0: f32, ly0: f32, lx1: f32, ly1: f32, xf: Affine2D, pad: f32) -> CullRect {
+    if lx0 > lx1 || ly0 > ly1 {
+        return CullRect { x0: 1.0f32, y0: 1.0f32, x1: -1.0f32, y1: -1.0f32 }
+    }
+    let p0 = xf.apply(math.Vec2.new(lx0, ly0))
+    let p1 = xf.apply(math.Vec2.new(lx1, ly0))
+    let p2 = xf.apply(math.Vec2.new(lx0, ly1))
+    let p3 = xf.apply(math.Vec2.new(lx1, ly1))
+    let min_x = p0.x
+    let max_x = p0.x
+    let min_y = p0.y
+    let max_y = p0.y
+    if p1.x < min_x { min_x = p1.x }
+    if p1.x > max_x { max_x = p1.x }
+    if p1.y < min_y { min_y = p1.y }
+    if p1.y > max_y { max_y = p1.y }
+    if p2.x < min_x { min_x = p2.x }
+    if p2.x > max_x { max_x = p2.x }
+    if p2.y < min_y { min_y = p2.y }
+    if p2.y > max_y { max_y = p2.y }
+    if p3.x < min_x { min_x = p3.x }
+    if p3.x > max_x { max_x = p3.x }
+    if p3.y < min_y { min_y = p3.y }
+    if p3.y > max_y { max_y = p3.y }
+    CullRect { x0: min_x - pad, y0: min_y - pad, x1: max_x + pad, y1: max_y + pad }
+}
+
+priv fn bounds_hit_rect(
+    lx0: f32,
+    ly0: f32,
+    lx1: f32,
+    ly1: f32,
+    xf: Affine2D,
+    pad: f32,
+    cull: CullRect,
+) -> bool {
+    let r = transform_bounds_rect(lx0, ly0, lx1, ly1, xf, pad)
+    if cull_rect_is_empty(r) { return false }
+    r.x1 >= cull.x0 && r.x0 <= cull.x1 && r.y1 >= cull.y0 && r.y0 <= cull.y1
+}
+
+/// Exact structural equality of two `PathVerb` slices (used for alpha-mask pruning & pattern dedup).
+priv fn verbs_exact_eq(a: [PathVerb], b: [PathVerb]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ok = match (a[i], b[i]) {
+            (.MoveTo { x: x0, y: y0 }, .MoveTo { x: x1, y: y1 }) => x0.to_bits() == x1.to_bits() && y0.to_bits() == y1.to_bits()
+            (.LineTo { x: x0, y: y0 }, .LineTo { x: x1, y: y1 }) => x0.to_bits() == x1.to_bits() && y0.to_bits() == y1.to_bits()
+            (.QuadTo { cx: cx0, cy: cy0, x: x0, y: y0 }, .QuadTo { cx: cx1, cy: cy1, x: x1, y: y1 }) =>
+                cx0.to_bits() == cx1.to_bits() && cy0.to_bits() == cy1.to_bits() && x0.to_bits() == x1.to_bits() && y0.to_bits() == y1.to_bits()
+            (.CubicTo { c1x: a1, c1y: a2, c2x: a3, c2y: a4, x: a5, y: a6 }, .CubicTo { c1x: b1, c1y: b2, c2x: b3, c2y: b4, x: b5, y: b6 }) =>
+                a1.to_bits() == b1.to_bits() && a2.to_bits() == b2.to_bits() && a3.to_bits() == b3.to_bits()
+                && a4.to_bits() == b4.to_bits() && a5.to_bits() == b5.to_bits() && a6.to_bits() == b6.to_bits()
+            (.Close, .Close) => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn hash_u64_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 1099511628211u64
+}
+
+priv fn hash_mix_u64(h: u64, v: u64) -> u64 {
+    hash_u64_mix(h, v)
+}
+
+@overflow(wrap)
+priv fn hash_stops(stops: [GradientStop]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = hash_mix_u64(h, stops.len())
+    for i in 0..stops.len() {
+        let s = stops[i]
+        if s.interpolation is .Oklab { h = hash_mix_u64(h, 0x4f4b4c4142u64) }
+        h = hash_mix_u64(h, s.offset.to_bits().to_u64())
+        h = hash_mix_u64(h, s.r.to_bits().to_u64())
+        h = hash_mix_u64(h, s.g.to_bits().to_u64())
+        h = hash_mix_u64(h, s.b.to_bits().to_u64())
+        h = hash_mix_u64(h, s.a.to_bits().to_u64())
+    }
+    h
+}
+
+priv fn stops_exact_eq(a: [GradientStop], b: [GradientStop]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let s0 = a[i]
+        let s1 = b[i]
+        if s0.offset.to_bits() != s1.offset.to_bits()
+            || s0.interpolation != s1.interpolation
+            || s0.r.to_bits() != s1.r.to_bits()
+            || s0.g.to_bits() != s1.g.to_bits()
+            || s0.b.to_bits() != s1.b.to_bits()
+            || s0.a.to_bits() != s1.a.to_bits()
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn paint_fill_exact_eq(a: PaintFill, b: PaintFill) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Solid { r: r0, g: g0, b: b0, a: a0 }, .Solid { r: r1, g: g1, b: b1, a: a1 }) =>
+            r0.to_bits() == r1.to_bits() && g0.to_bits() == g1.to_bits() && b0.to_bits() == b1.to_bits() && a0.to_bits() == a1.to_bits()
+        _ => false
+    }
+}
+
+priv fn stroke_exact_eq(a: Option<StrokeStyle>, b: Option<StrokeStyle>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(s0), .Some(s1)) => {
+            if s0.width.to_bits() != s1.width.to_bits()
+                || s0.cap != s1.cap
+                || s0.join != s1.join
+                || s0.miter_limit.to_bits() != s1.miter_limit.to_bits()
+                || s0.dash_offset.to_bits() != s1.dash_offset.to_bits()
+                || s0.dash.len() != s1.dash.len()
+                || !paint_fill_exact_eq(s0.paint, s1.paint)
+            {
+                return false
+            }
+            for i in 0..s0.dash.len() {
+                if s0.dash[i].to_bits() != s1.dash[i].to_bits() { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn affine_exact_eq(a: Affine2D, b: Affine2D) -> bool {
+    a.sx.to_bits() == b.sx.to_bits()
+        && a.kx.to_bits() == b.kx.to_bits()
+        && a.tx.to_bits() == b.tx.to_bits()
+        && a.ky.to_bits() == b.ky.to_bits()
+        && a.sy.to_bits() == b.sy.to_bits()
+        && a.ty.to_bits() == b.ty.to_bits()
+}
+
+priv fn is_identity_xf(a: Affine2D) -> bool {
+    a.sx == 1.0f32 && a.kx == 0.0f32 && a.tx == 0.0f32
+        && a.ky == 0.0f32 && a.sy == 1.0f32 && a.ty == 0.0f32
+}
+
+/// Exact structural equality of two simple `PatternTile`s (covers 100% of house motif/gedeg/tile/mesh patterns).
+priv fn pattern_tiles_exact_eq(a: PatternTile, b: PatternTile) -> bool {
+    if a.width.to_bits() != b.width.to_bits()
+        || a.height.to_bits() != b.height.to_bits()
+        || a.ops.len() != b.ops.len()
+    {
+        return false
+    }
+    for i in 0..a.ops.len() {
+        let ok = match (a.ops[i], b.ops[i]) {
+            (
+                .Path { verbs: v0, fill: f0, stroke: s0, even_odd: e0, opacity: o0, blend: bl0, clip_id: c0, mask_id: m0, filter: fl0, xf: x0 },
+                .Path { verbs: v1, fill: f1, stroke: s1, even_odd: e1, opacity: o1, blend: bl1, clip_id: c1, mask_id: m1, filter: fl1, xf: x1 },
+            ) => {
+                c0 == c1 && m0 == m1 && c0 < 0i32 && m0 < 0i32
+                    && e0 == e1 && o0.to_bits() == o1.to_bits() && bl0 == bl1 && fl0 == fl1
+                    && affine_exact_eq(x0, x1)
+                    && paint_fill_exact_eq(f0, f1)
+                    && stroke_exact_eq(s0, s1)
+                    && verbs_exact_eq(v0.view_of(), v1.view_of())
+            }
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn hash_pattern_tile(pt: PatternTile) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = hash_mix_u64(h, pt.width.to_bits().to_u64())
+    h = hash_mix_u64(h, pt.height.to_bits().to_u64())
+    h = hash_mix_u64(h, pt.ops.len())
+    for i in 0..pt.ops.len() {
+        match pt.ops[i] {
+            .Path { verbs, fill, stroke, opacity, .. } => {
+                h = hash_mix_u64(h, verbs.len())
+                h = hash_mix_u64(h, opacity.to_bits().to_u64())
+                match fill {
+                    .Solid { r, g, b, a } => {
+                        h = hash_mix_u64(h, r.to_bits().to_u64())
+                        h = hash_mix_u64(h, g.to_bits().to_u64())
+                        h = hash_mix_u64(h, b.to_bits().to_u64())
+                        h = hash_mix_u64(h, a.to_bits().to_u64())
+                    }
+                    _ => { h = hash_mix_u64(h, 77u64) }
+                }
+                if stroke is .Some(st) {
+                    h = hash_mix_u64(h, st.width.to_bits().to_u64())
+                    if st.paint is .Solid { r, g, b, a } {
+                        h = hash_mix_u64(h, r.to_bits().to_u64() ^ g.to_bits().to_u64())
+                        h = hash_mix_u64(h, b.to_bits().to_u64() ^ a.to_bits().to_u64())
+                    }
+                }
+                if verbs.len() > 0u64 {
+                    if verbs[0] is .MoveTo { x, y } {
+                        h = hash_mix_u64(h, x.to_bits().to_u64())
+                        h = hash_mix_u64(h, y.to_bits().to_u64())
+                    }
+                }
+            }
+            _ => { h = hash_mix_u64(h, 99u64) }
+        }
+    }
+    h
+}
+
+priv fn is_opaque_white_fill(fill: PaintFill) -> bool {
+    match fill {
+        .Solid { r, g, b, a } => r >= 0.9999f32 && g >= 0.9999f32 && b >= 0.9999f32 && a >= 0.9999f32
+        _ => false
+    }
+}
+
+priv fn is_opaque_black_fill(fill: PaintFill) -> bool {
+    match fill {
+        .Solid { r, g, b, a } => r <= 1.0e-4f32 && g <= 1.0e-4f32 && b <= 1.0e-4f32 && a >= 0.9999f32
+        _ => false
+    }
+}
+
+/// Return the worst-case in-shader 4x MSAA clip stack slots (`1..5`) needed to replace luminance
+/// cutout mask `md` (`[opaque white outer, 1..4 opaque black fill/stroke cutouts]` through
+/// transform-only groups), or `0` if `md` requires an offscreen luminance surface.
+/// Exact by De Morgan's Law: `White \ (B1 U ... U Bk) == White & (!B1) & ... & (!Bk)`.
+priv fn lum_cut_clip_cost(md: MaskDef) -> u32 {
+    if !md.luminance || md.ops.len() < 2u64 { return 0u32 }
+    let ok0 = match md.ops[0] {
+        .Path { fill, stroke: .None, opacity, blend, clip_id, mask_id, filter, .. } =>
+            is_opaque_white_fill(fill) && opacity >= 0.9999f32 && blend == .Normal
+                && clip_id < 0i32 && mask_id < 0i32 && (filter is .None)
+        _ => false
+    }
+    if !ok0 { return 0u32 }
+    let cuts: u32 = 0u32
+    for i in 1..md.ops.len() {
+        match md.ops[i] {
+            .PushGroup { style } => {
+                if style.opacity < 0.9999f32 || style.blend != .Normal
+                    || style.clip_id >= 0i32 || style.mask_id >= 0i32 || !(style.filter is .None)
+                {
+                    return 0u32
+                }
+            }
+            .PopGroup => ()
+            .Path { fill, stroke, opacity, blend, clip_id, mask_id, filter, .. } => {
+                if opacity < 0.9999f32 || blend != .Normal
+                    || clip_id >= 0i32 || mask_id >= 0i32 || !(filter is .None)
+                {
+                    return 0u32
+                }
+                let hf = !(fill is .None)
+                let hs = stroke is .Some(_)
+                if !hf && !hs { continue }
+                if hf {
+                    if !is_opaque_black_fill(fill) { return 0u32 }
+                    cuts += 1u32
+                }
+                if stroke is .Some(s) {
+                    if !is_opaque_black_fill(s.paint) { return 0u32 }
+                    cuts += 1u32
+                }
+                if cuts > 4u32 { return 0u32 }
+            }
+            _ => { return 0u32 }
+        }
+    }
+    if cuts == 0u32 { 0u32 } else { 1u32 + cuts }
+}
+
+/// Return `true` when `verbs` is an axis-aligned 4-vertex closed rectangle covering `[0..w, 0..h]` under `xf`.
+priv fn verbs_rect_covers_surf(verbs: [PathVerb], xf: Affine2D, out_w: u32, out_h: u32) -> bool {
+    if verbs.len() != 5u64 || std.f32.abs(xf.kx) > 1.0e-5f32 || std.f32.abs(xf.ky) > 1.0e-5f32 {
+        return false
+    }
+    let .MoveTo { x: x0, y: y0 } = verbs[0] else { return false }
+    let .LineTo { x: x1, y: y1 } = verbs[1] else { return false }
+    let .LineTo { x: x2, y: y2 } = verbs[2] else { return false }
+    let .LineTo { x: x3, y: y3 } = verbs[3] else { return false }
+    if !(verbs[4] is .Close) { return false }
+    let is_rect = (y0 == y1 && x1 == x2 && y2 == y3 && x3 == x0)
+        || (x0 == x1 && y1 == y2 && x2 == x3 && y3 == y0)
+    if !is_rect { return false }
+    let lx0 = if x0 < x2 { x0 } else { x2 }
+    let lx1 = if x0 > x2 { x0 } else { x2 }
+    let ly0 = if y0 < y2 { y0 } else { y2 }
+    let ly1 = if y0 > y2 { y0 } else { y2 }
+    let p0 = xf.apply(math.Vec2.new(lx0, ly0))
+    let p1 = xf.apply(math.Vec2.new(lx1, ly1))
+    let sx0 = if p0.x < p1.x { p0.x } else { p1.x }
+    let sx1 = if p0.x > p1.x { p0.x } else { p1.x }
+    let sy0 = if p0.y < p1.y { p0.y } else { p1.y }
+    let sy1 = if p0.y > p1.y { p0.y } else { p1.y }
+    sx0 <= 0.0f32 && sy0 <= 0.0f32 && sx1 >= out_w.to_f32() && sy1 >= out_h.to_f32()
+}
+
+/// Return the exact 16x16-tile-snapped cutout box `B_cut` when `md` is a luminance mask whose
+/// `ops[0]` is a full-viewport opaque white rect (`mask == 1.0` everywhere outside `B_cut`) and
+/// `ops[1..]` are small filter-free cutouts covering `< 1/3` of `parent_box` (e.g. `OWN_WRAP = 0.25`).
+/// Enables 0-LSB tile-snapped splitting: direct in-shader outside `B_cut`, isolated mask ONLY inside `B_cut`!
+priv fn partial_white_mask_cutout_box(
+    md: MaskDef,
+    base_xf: Affine2D,
+    surf_w: u32,
+    surf_h: u32,
+    parent_box: TileBox,
+) -> Option<TileBox> {
+    if !md.luminance || md.ops.len() < 2u64 || tile_box_is_empty(parent_box) { return .None }
+    let ok0 = match md.ops[0] {
+        .Path { verbs, fill, stroke: .None, opacity, blend, clip_id, mask_id, filter, xf } => {
+            is_opaque_white_fill(fill) && opacity >= 0.9999f32 && blend == .Normal
+                && clip_id < 0i32 && mask_id < 0i32 && (filter is .None)
+                && verbs_rect_covers_surf(verbs.view_of(), Affine2D.concat(base_xf, xf), surf_w, surf_h)
+        }
+        _ => false
+    }
+    if !ok0 { return .None }
+    let xfs: Vec<Affine2D> = [base_xf]
+    let min_x: f32 = 1.0e9f32
+    let min_y: f32 = 1.0e9f32
+    let max_x: f32 = -1.0e9f32
+    let max_y: f32 = -1.0e9f32
+    let any = false
+    for i in 1..md.ops.len() {
+        match md.ops[i] {
+            .PushGroup { style } => {
+                if style.opacity < 0.9999f32 || style.blend != .Normal
+                    || style.clip_id >= 0i32 || style.mask_id >= 0i32 || !(style.filter is .None)
+                {
+                    return .None
+                }
+                let cur = xfs[xfs.len() - 1u64]
+                xfs.push(Affine2D.concat(cur, style.xf))
+            }
+            .PopGroup => {
+                if xfs.len() > 1u64 {
+                    let _ = xfs.pop() catch { NotFound { .. } => base_xf }
+                }
+            }
+            .Path { verbs, fill, stroke, clip_id, mask_id, filter, xf, .. } => {
+                if clip_id >= 0i32 || mask_id >= 0i32 || !(filter is .None) { return .None }
+                if (fill is .None) && (stroke is .None) { continue }
+                let mxf = Affine2D.concat(xfs[xfs.len() - 1u64], xf)
+                let (lx0, ly0, lx1, ly1) = verbs_local_bounds(verbs.view_of())
+                if lx0 > lx1 || ly0 > ly1 { continue }
+                let pad = path_stroke_pad(stroke, mxf) + 2.0f32
+                let r = transform_bounds_rect(lx0, ly0, lx1, ly1, mxf, pad)
+                if r.x0 < min_x { min_x = r.x0 }
+                if r.y0 < min_y { min_y = r.y0 }
+                if r.x1 > max_x { max_x = r.x1 }
+                if r.y1 > max_y { max_y = r.y1 }
+                any = true
+            }
+            _ => { return .None }
+        }
+    }
+    if !any { return .Some(tile_box_none()) }
+    let tw = (surf_w + 15u32) / 16u32
+    let th = (surf_h + 15u32) / 16u32
+    let x0_f = std.f32.floor(min_x / 16.0f32)
+    let y0_f = std.f32.floor(min_y / 16.0f32)
+    let x1_f = std.f32.ceil(max_x / 16.0f32)
+    let y1_f = std.f32.ceil(max_y / 16.0f32)
+    let tx0 = if x0_f <= 0.0f32 { 0u32 } else if x0_f >= tw.to_f32() { tw } else { x0_f.to_u32() }
+    let ty0 = if y0_f <= 0.0f32 { 0u32 } else if y0_f >= th.to_f32() { th } else { y0_f.to_u32() }
+    let tx1 = if x1_f <= 0.0f32 { 0u32 } else if x1_f >= tw.to_f32() { tw } else { x1_f.to_u32() }
+    let ty1 = if y1_f <= 0.0f32 { 0u32 } else if y1_f >= th.to_f32() { th } else { y1_f.to_u32() }
+    let cut_box = tile_box_intersect(parent_box, TileBox { x0: tx0, y0: ty0, x1: tx1, y1: ty1 })
+    if tile_box_is_empty(cut_box) { return .Some(tile_box_none()) }
+    let cut_area = (cut_box.x1 - cut_box.x0).to_u64() * (cut_box.y1 - cut_box.y0).to_u64()
+    let par_area = (parent_box.x1 - parent_box.x0).to_u64() * (parent_box.y1 - parent_box.y0).to_u64()
+    if cut_area * 3u64 >= par_area { return .None }
+    .Some(cut_box)
+}
+
+/// Classification of a pure `push_blend` / opacity group for zero-blit in-shader rasterization.
+@derive(Copy, Eq)
+priv enum InlineBlendKind {
+    None,
+    Empty,
+    SinglePath,
+    OpaqueGroup,
+    DisjointPaths,
+}
+
+priv fn stroke_paint_is_opaque(stroke: Option<StrokeStyle>) -> bool {
+    match stroke {
+        .None => true
+        .Some(s) => paint_fill_is_opaque(s.paint)
+    }
+}
+
+/// Return `true` when a `.Path` op can execute directly inside the active `OP_RASTER_BATCH`
+/// using in-shader W3C blend and/or `group_hit` opaque fill+stroke occlusion (0 offscreen blits!).
+priv fn path_can_inline_direct(
+    fill: PaintFill,
+    stroke: Option<StrokeStyle>,
+    opacity: f32,
+    eff_blend: BlendMode,
+    clip_id: i32,
+    mask_id: i32,
+    filter: FilterKind,
+) -> bool {
+    if clip_id >= 0i32 || mask_id >= 0i32 || !(filter is .None) { return false }
+    let hf = !(fill is .None)
+    let hs = stroke is .Some(_)
+    if !(hf && hs) { return true }
+    if opacity >= 0.9999f32 && eff_blend == .Normal { return true }
+    paint_fill_is_opaque(fill) && stroke_paint_is_opaque(stroke)
+}
+
+/// Analyze a pure `push_blend(blend, opacity)` group (no clip/mask/filter on the group itself)
+/// starting at `ops[start_idx]`, returning `(kind, matching_pop_idx)`.
+/// - `.Empty`: zero visible paths inside group.
+/// - `.SinglePath`: exactly 1 visible single-contour `.Normal` path (inlines at `grp_op * path_op`).
+/// - `.OpaqueGroup`: 1+ visible `.Normal` paths where EVERY fill and stroke is opaque (`a == 1.0`,
+///   `opacity == 1.0`), inlining in exact reverse painter order via `GROUP_RESET` + `GROUP_MEMBER`!
+/// - `.DisjointPaths`: `2..=32` single-contour `.Normal` paths whose group-local bboxes are
+///   strictly pairwise disjoint (0 shared pixels -> 100% bit-exact direct in-shader blend!).
+priv fn analyze_inline_blend_group(ops: PaintOrder, start_idx: u64, end: u64) -> (InlineBlendKind, u64) {
+    let close_i = find_matching_pop(ops, start_idx, end)
+    if close_i >= end { return (.None, close_i) }
+    let path_count: u64 = 0u64
+    let all_opaque = true
+    let all_single_contour = true
+    let single_is_single_contour = false
+    let single_is_opaque = false
+    let xfs: Vec<Affine2D> = [Affine2D.identity()]
+    let boxes: Vec<CullRect> = []
+    let disjoint_ok = true
+    for j in (start_idx + 1u64)..close_i {
+        match ops.at(j) {
+            .PushGroup { style } => {
+                if style.opacity < 0.9999f32 || style.blend != .Normal
+                    || style.clip_id >= 0i32 || style.mask_id >= 0i32 || !(style.filter is .None)
+                    || style.depth_tag.mode != floki_visibility.VIS_MODE_NONE
+                {
+                    return (.None, close_i)
+                }
+                let cur = xfs[xfs.len() - 1u64]
+                xfs.push(Affine2D.concat(cur, style.xf))
+            }
+            .PopGroup => {
+                if xfs.len() > 1u64 {
+                    let _ = xfs.pop() catch { NotFound { .. } => Affine2D.identity() }
+                }
+            }
+            .Path { verbs, fill, stroke, opacity, blend, clip_id, mask_id, filter, xf, .. } => {
+                if clip_id >= 0i32 || mask_id >= 0i32 || !(filter is .None) || blend != .Normal {
+                    return (.None, close_i)
+                }
+                let hf = !(fill is .None)
+                let hs = stroke is .Some(_)
+                if (!hf && !hs) || opacity <= 1.0e-5f32 { continue }
+                let fill_opq = !hf || paint_fill_is_opaque(fill)
+                let p_opq = opacity >= 0.9999f32 && fill_opq && stroke_paint_is_opaque(stroke)
+                if !p_opq { all_opaque = false }
+                let sc = !(hf && hs)
+                if !sc { all_single_contour = false }
+                if path_count == 0u64 {
+                    single_is_single_contour = sc
+                    single_is_opaque = p_opq
+                }
+                if disjoint_ok && sc && path_count < 32u64 {
+                    let pxf = Affine2D.concat(xfs[xfs.len() - 1u64], xf)
+                    let (lx0, ly0, lx1, ly1) = verbs_local_bounds(verbs.view_of())
+                    let pad = path_stroke_pad(stroke, pxf) + 1.5f32
+                    let r = transform_bounds_rect(lx0, ly0, lx1, ly1, pxf, pad)
+                    for bi in 0..boxes.len() {
+                        let o = boxes[bi]
+                        if r.x0 < o.x1 && r.x1 > o.x0 && r.y0 < o.y1 && r.y1 > o.y0 {
+                            disjoint_ok = false
+                            break
+                        }
+                    }
+                    if disjoint_ok { boxes.push(r) }
+                } else {
+                    disjoint_ok = false
+                }
+                path_count += 1u64
+            }
+            _ => { return (.None, close_i) }
+        }
+    }
+    if path_count == 0u64 { return (.Empty, close_i) }
+    if path_count == 1u64 {
+        if single_is_single_contour { return (.SinglePath, close_i) }
+        if single_is_opaque { return (.OpaqueGroup, close_i) }
+        return (.None, close_i)
+    }
+    if all_opaque { return (.OpaqueGroup, close_i) }
+    if all_single_contour && disjoint_ok { (.DisjointPaths, close_i) } else { (.None, close_i) }
+}
+
+/// Detect a pure blend/opacity wrapper group (`outer`) whose SOLE child is a single `.Normal`
+/// opacity-1.0 filter-free clip/mask group (`inner`), so `compile_ops` can fuse them into one
+/// isolated surface + one `OP_BLIT_COMPOSITE` with 100% bit-exact W3C semantics!
+priv fn single_inner_normal_group(ops: PaintOrder, outer_idx: u64, end: u64, outer: GroupStyle) -> Option<GroupStyle> {
+    if outer.clip_id >= 0i32 || outer.mask_id >= 0i32 || !(outer.filter is .None) || !is_identity_xf(outer.xf)
+        || outer.depth_tag.mode != floki_visibility.VIS_MODE_NONE
+    {
+        return .None
+    }
+    if outer.blend == .Normal && outer.opacity >= 0.9999f32 { return .None }
+    let inner_idx = outer_idx + 1u64
+    if inner_idx + 2u64 >= end { return .None }
+    let .PushGroup { style: inner } = ops.at(inner_idx) else { return .None }
+    if inner.blend != .Normal || inner.opacity < 0.9999f32 || !(inner.filter is .None)
+        || inner.depth_tag.mode != floki_visibility.VIS_MODE_NONE
+    {
+        return .None
+    }
+    if inner.mask_id < 0i32 && inner.clip_id < 0i32 { return .None }
+    let close_outer = find_matching_pop(ops, outer_idx, end)
+    let close_inner = find_matching_pop(ops, inner_idx, end)
+    if close_outer < end && close_inner + 1u64 == close_outer { .Some(inner) } else { .None }
+}
+
+/// Pure O(subtree) lookahead verifying that EVERY op inside the group starting at `ops[start_idx]`
+/// can execute strictly inside the active `OP_RASTER_BATCH` using the in-shader 4x MSAA clip stack
+/// (depth <= 7, zero `flush_batch`, zero isolated surfaces, zero filters/blends/plates).
+priv fn can_inline_clip_subtree(
+    ops: PaintOrder,
+    start_idx: u64,
+    canvas: Canvas2D,
+    entry_clip_depth: u32,
+    plate_mode_active: bool,
+    alpha_only: bool,
+) -> bool {
+    if entry_clip_depth > 7u32 { return false }
+    let clip_depth = entry_clip_depth
+    let clip_deltas: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let depth: u64 = 1u64
+    let skip_depth: u64 = 0u64
+    let last_opaque_idx: i64 = -1i64
+    let i = start_idx + 1u64
+    while i < ops.len() && depth > 0u64 {
+        if skip_depth > 0u64 {
+            match ops.at(i) {
+                .PushGroup => { skip_depth += 1u64 }
+                .PopGroup => { skip_depth -= 1u64 }
+                _ => ()
+            }
+            i += 1u64
+            continue
+        }
+        match ops.at(i) {
+            .PushGroup { style } => {
+                let has_clip = style.clip_id >= 0i32 && style.clip_id.to_u64() < canvas.clips.len()
+                let raw_has_mask = style.mask_id >= 0i32 && style.mask_id.to_u64() < canvas.masks.len()
+                let eff_mask_id = if alpha_only && raw_has_mask && (style.filter is .None)
+                    && canvas.masks[style.mask_id.to_u64()].interior_seam
+                {
+                    -1i32
+                } else {
+                    style.mask_id
+                }
+                let has_mask = eff_mask_id >= 0i32 && eff_mask_id.to_u64() < canvas.masks.len()
+                if alpha_only && has_clip && (style.filter is .None)
+                    && is_identity_xf(style.xf) && last_opaque_idx >= 0i64
+                {
+                    if ops.at(last_opaque_idx.to_u64()) is .Path { verbs: prev_v, .. } {
+                        let cd = canvas.clips[style.clip_id.to_u64()]
+                        if !cd.even_odd && verbs_exact_eq(prev_v.view_of(), cd.verbs.view_of()) {
+                            skip_depth = 1u64
+                            i += 1u64
+                            continue
+                        }
+                    }
+                }
+                last_opaque_idx = -1i64
+                let eff_blend = if alpha_only && style.blend != .Normal && style.blend != .PlusLighter
+                    && (style.filter is .None) && style.opacity >= 0.9999f32
+                {
+                    BlendMode.Normal
+                } else {
+                    style.blend
+                }
+                if !(style.filter is .None) { return false }
+                if eff_blend != .Normal { return false }
+                if style.opacity < 0.9999f32 {
+                    if has_clip || has_mask { return false }
+                    let (ikind, close_i) = analyze_inline_blend_group(ops, i, ops.len())
+                    if ikind is .None { return false }
+                    i = close_i + 1u64
+                    continue
+                }
+                let delta: u32 = 0u32
+                if style.clip_id >= 0i32 {
+                    if style.clip_id.to_u64() >= canvas.clips.len() { return false }
+                    delta += 1u32
+                }
+                if eff_mask_id >= 0i32 {
+                    if eff_mask_id.to_u64() >= canvas.masks.len() { return false }
+                    let mcost = lum_cut_clip_cost(canvas.masks[eff_mask_id.to_u64()])
+                    if mcost == 0u32 { return false }
+                    delta += mcost
+                }
+                if clip_depth + delta > 7u32 { return false }
+                clip_depth += delta
+                clip_deltas.push(delta)
+                depth += 1u64
+            }
+            .PopGroup => {
+                last_opaque_idx = -1i64
+                depth -= 1u64
+                if depth > 0u64 && !clip_deltas.is_empty() {
+                    let d = clip_deltas.pop() catch { NotFound { .. } => 0u32 }
+                    clip_depth -= d
+                }
+            }
+            .Path { fill, stroke, even_odd, opacity, blend, clip_id, mask_id, filter, xf, .. } => {
+                let eff_blend = if alpha_only && blend != .Normal && blend != .PlusLighter
+                    && (filter is .None) && opacity >= 0.9999f32
+                {
+                    BlendMode.Normal
+                } else {
+                    blend
+                }
+                if eff_blend != .Normal || !path_can_inline_direct(fill, stroke, opacity, eff_blend, clip_id, mask_id, filter) {
+                    return false
+                }
+                let is_opq = alpha_only && !even_odd && opacity >= 0.9999f32
+                    && eff_blend == .Normal && clip_id < 0i32 && mask_id < 0i32 && (filter is .None)
+                    && is_identity_xf(xf) && paint_fill_is_opaque(fill)
+                last_opaque_idx = if is_opq { i.to_i64() } else { -1i64 }
+            }
+            .StaticRun => {
+                if plate_mode_active { return false }
+                last_opaque_idx = -1i64
+            }
+            .Finish | .SavePlate | .BakePlate | .BlitPlate | .FinishBake | .FinishApply | .ContactAo => {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    depth == 0u64
+}
+
+/// Deterministic FNV-1a mix of a 2D affine matrix + viewport size into a `StaticRun` plate cache key.
+pub fn static_run_plate_key(run_key: u64, xf: Affine2D, out_w: u32, out_h: u32) -> u64 {
+    let h = hash_mix_u64(14695981039346656037u64, run_key)
+    h = hash_mix_u64(h, xf.sx.to_bits().to_u64())
+    h = hash_mix_u64(h, xf.kx.to_bits().to_u64())
+    h = hash_mix_u64(h, xf.tx.to_bits().to_u64())
+    h = hash_mix_u64(h, xf.ky.to_bits().to_u64())
+    h = hash_mix_u64(h, xf.sy.to_bits().to_u64())
+    h = hash_mix_u64(h, xf.ty.to_bits().to_u64())
+    h = hash_mix_u64(h, out_w.to_u64())
+    hash_mix_u64(h, out_h.to_u64())
+}
+
+/// Return isotropic scale magnitude of `xf` (smaller value = wider camera field of view).
+pub fn affine_scale_mag(xf: Affine2D) -> f32 {
+    let sx = std.f32.sqrt(xf.sx * xf.sx + xf.ky * xf.ky)
+    let sy = std.f32.sqrt(xf.kx * xf.kx + xf.sy * xf.sy)
+    if sx < sy { sx } else { sy }
+}
+
+/// Verify whether a plate baked at `plate_xf` strictly covers the full `(out_w, out_h)` viewport
+/// at `cur_xf` with zero edge clamping and scale ratio within `[0.92, 1.08]`, returning `inv_rel`.
+pub fn affine_plate_covers_viewport(plate_xf: Affine2D, cur_xf: Affine2D, out_w: u32, out_h: u32) -> Option<Affine2D> {
+    let inv_cur = Affine2D.invert(cur_xf)?
+    let inv_rel = Affine2D.concat(plate_xf, inv_cur)
+    let sx = std.f32.sqrt(inv_rel.sx * inv_rel.sx + inv_rel.ky * inv_rel.ky)
+    let sy = std.f32.sqrt(inv_rel.kx * inv_rel.kx + inv_rel.sy * inv_rel.sy)
+    if sx < 0.92f32 || sx > 1.08f32 || sy < 0.92f32 || sy > 1.08f32 { return .None }
+    let wf = out_w.to_f32()
+    let hf = out_h.to_f32()
+    let lo_x = 0.25f32
+    let lo_y = 0.25f32
+    let hi_x = wf - 0.25f32
+    let hi_y = hf - 0.25f32
+    let xs: [f32; 4] = [0.5f32, wf - 0.5f32, 0.5f32, wf - 0.5f32]
+    let ys: [f32; 4] = [0.5f32, 0.5f32, hf - 0.5f32, hf - 0.5f32]
+    for i in 0..4u64 {
+        let px = inv_rel.sx * xs[i] + inv_rel.kx * ys[i] + inv_rel.tx
+        let py = inv_rel.ky * xs[i] + inv_rel.sy * ys[i] + inv_rel.ty
+        if px < lo_x || px > hi_x || py < lo_y || py > hi_y { return .None }
+    }
+    .Some(inv_rel)
+}
+
+/// Compute one isotropic union-bbox `plate_xf` that strictly covers EVERY viewport transform in
+/// `xfs` (pan + zoom + constant-angle roll) with zero edge clamping.
+/// First tries the exact widest frame in `xfs` (1:1 lossless on pure push-ins/pull-outs);
+/// otherwise computes the tight union bounding box guarded within `[0.96, 1.04]` sharpness.
+pub fn compute_union_glide_plate_xf(xfs: [Affine2D], out_w: u32, out_h: u32) -> Option<Affine2D> {
+    if xfs.len() < 2u64 || out_w < 4u32 || out_h < 4u32 { return .None }
+
+    // 1. Prefer the exact widest existing frame transform whenever it already covers all frames
+    //    (preserves 1:1 exact pixel fidelity on frame 0 and matches baseline push-in/pull-out bit-for-bit!).
+    let w_idx: u64 = 0u64
+    let w_sc = affine_scale_mag(xfs[0])
+    for xi in 1..xfs.len() {
+        let sc = affine_scale_mag(xfs[xi])
+        if sc < w_sc {
+            w_sc = sc
+            w_idx = xi
+        }
+    }
+    let widest = xfs[w_idx]
+    let widest_ok = for xi in 0..xfs.len() {
+        if affine_plate_covers_viewport(widest, xfs[xi], out_w, out_h) is .None { break false }
+    } else {
+        true
+    }
+    if widest_ok { return .Some(widest) }
+
+    // 2. Otherwise compute tight isotropic union bbox covering diagonal pan + zoom within crisp [0.96, 1.04].
+    let base = xfs[0]
+    let s0 = std.f32.sqrt(base.sx * base.sx + base.ky * base.ky)
+    if s0 <= 1.0e-5f32 { return .None }
+    let cos_a = base.sx / s0
+    let sin_a = base.ky / s0
+    let align = Affine2D { sx: cos_a, kx: sin_a, tx: 0.0f32, ky: -sin_a, sy: cos_a, ty: 0.0f32 }
+    let wf = out_w.to_f32()
+    let hf = out_h.to_f32()
+    let cxs: [f32; 4] = [0.5f32, wf - 0.5f32, 0.5f32, wf - 0.5f32]
+    let cys: [f32; 4] = [0.5f32, 0.5f32, hf - 0.5f32, hf - 0.5f32]
+
+    let min_x: f32 = 1.0e18f32
+    let min_y: f32 = 1.0e18f32
+    let max_x: f32 = -1.0e18f32
+    let max_y: f32 = -1.0e18f32
+    for xi in 0..xfs.len() {
+        let inv = Affine2D.invert(xfs[xi])?
+        let to_aligned = Affine2D.concat(align, inv)
+        for ci in 0..4u64 {
+            let pt = to_aligned.apply(math.Vec2.new(cxs[ci], cys[ci]))
+            if pt.x < min_x { min_x = pt.x }
+            if pt.x > max_x { max_x = pt.x }
+            if pt.y < min_y { min_y = pt.y }
+            if pt.y > max_y { max_y = pt.y }
+        }
+    }
+    let span_x = max_x - min_x
+    let span_y = max_y - min_y
+    if span_x <= 1.0e-4f32 || span_y <= 1.0e-4f32 { return .None }
+    let sc_x = (wf - 1.0f32) / span_x
+    let sc_y = (hf - 1.0f32) / span_y
+    let sc = if sc_x < sc_y { sc_x } else { sc_y }
+    if sc <= 1.0e-5f32 { return .None }
+    let mid_x = (min_x + max_x) * 0.5f32
+    let mid_y = (min_y + max_y) * 0.5f32
+    let fit = Affine2D {
+        sx: sc,
+        kx: 0.0f32,
+        tx: wf * 0.5f32 - sc * mid_x,
+        ky: 0.0f32,
+        sy: sc,
+        ty: hf * 0.5f32 - sc * mid_y,
+    }
+    let plate_xf = Affine2D.concat(fit, align)
+    for xi in 0..xfs.len() {
+        let inv_rel = affine_plate_covers_viewport(plate_xf, xfs[xi], out_w, out_h)?
+        let rsx = std.f32.sqrt(inv_rel.sx * inv_rel.sx + inv_rel.ky * inv_rel.ky)
+        let rsy = std.f32.sqrt(inv_rel.kx * inv_rel.kx + inv_rel.sy * inv_rel.sy)
+        if rsx < 0.96f32 || rsx > 1.04f32 || rsy < 0.96f32 || rsy > 1.04f32 { return .None }
+    }
+    .Some(plate_xf)
+}

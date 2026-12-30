@@ -1,0 +1,131 @@
+/// Preview-only geometry and its ordered tile jobs. No scheduler or device
+/// lives here. Film chooses the worker count and supplies one window at a time.
+namespace floki_ink
+
+/// Limit the number of unassembled batches retained per view. A large
+/// scene crosses the same window boundaries regardless of pool width.
+priv const PREVIEW_TILE_WINDOW: u64 = 96u64
+
+pub struct PreviewPlan {
+    priv scene: CompiledScene
+    priv order: Vec<u64>
+    priv next: u64 = 0u64
+}
+
+pub struct PreviewTiles {
+    priv op: u64
+    priv directory: u32
+    priv offsets: Vec<u32>
+    priv paths: Vec<u32>
+}
+
+pub fn PreviewPlan.new(canvas: Canvas2D, w: u32, h: u32, xf: Affine2D) -> PreviewPlan {
+    let scratch = CompileScratch.new()
+    let (scene, _) = compile_scene(canvas, w, h, xf, PlateCompilePlan.disabled(), mut scratch, true)
+    // The compiler emits main geometry before baking patterns, then moves
+    // pattern commands to the front. Tile addresses retain emission order.
+    let first = scene.pattern_ops.to_u64()
+    let order = Vec.with_capacity<u64>(scene.ops.len())
+    for i in first..scene.ops.len() {
+        if scene.ops[i].opcode == OP_RASTER_BATCH { order.push(i) }
+    }
+    for i in 0u64..first {
+        if scene.ops[i].opcode == OP_RASTER_BATCH { order.push(i) }
+    }
+    PreviewPlan { scene: move scene, order: move order }
+}
+
+pub fn PreviewPlan.pending(p: PreviewPlan) -> u64 {
+    std.num.min(PREVIEW_TILE_WINDOW, p.order.len() - p.next)
+}
+
+/// All workers borrow the same paths and edges, including any clip pushes,
+/// pops and resets. The serial binner owns the entire batch in both modes.
+pub fn PreviewPlan.bin(p: PreviewPlan, slot: u64) -> Option<PreviewTiles> {
+    if slot >= p.pending() { return .None }
+    let index = p.order[p.next + slot]
+    let op = p.scene.ops[index]
+    let end = op.arg0.to_u64() + op.arg1.to_u64()
+    if end > p.scene.paths.len() || op.arg1 == 0u32 { return .None }
+    // A full replacement can retire an earlier write to surface zero.
+    // It still occupies its original positions in both packed arrays.
+    let dst = if op.dst_surf == std.u32.MAX { 0u64 } else { op.dst_surf.to_u64() }
+    let surf = p.scene.surfs[dst]
+    let offsets: Vec<u32> = []
+    let paths: Vec<u32> = []
+    let counts: Vec<u32> = []
+    let scratch = SegmentBins {}
+    let (_, _, x0, y0, x1, y1, dir) = bin_scene_batch_tiles(
+        p.scene.paths.view_of(), op.arg0, op.arg1, surf.width, surf.height,
+        mut offsets, mut paths, mut counts, p.scene.segments.view_of(), mut scratch,
+    )
+    if x0 != op.tx0 || y0 != op.ty0 || x1 != op.tx1 || y1 != op.ty1 { return .None }
+    .Some(PreviewTiles { op: index, directory: dir, offsets: move offsets, paths: move paths })
+}
+
+/// Only addresses in the segment directory, tile headers and nonuniform
+/// winding records are absolute. Keep full and empty sentinels, signed
+/// constants, tile prefixes and original segment and path indices intact.
+@overflow(trap)
+priv fn relocate_preview_offsets(
+    mut words: [u32], directory: u32, batch: [GpuRichPath], base: u32,
+) {
+    if directory == 0u32 || base == 0u32 { return }
+    for i in 0u64..batch.len() {
+        let entry = directory.to_u64() + i
+        let table = words[entry].to_u64()
+        if table == 0u64 { continue }
+        words[entry] += base
+        let p = batch[i]
+        let area = (p.tile_x1 - p.tile_x0).to_u64() * (p.tile_y1 - p.tile_y0).to_u64()
+        for k in table..(table + area) {
+            let ptr = words[k]
+            if ptr == 0u32 || ptr == BIN_FULL { continue }
+            words[k] += base
+            let record = ptr.to_u64()
+            if (words[record] & (BIN_PACKED | BIN_WIDE)) != 0u32 {
+                words[record + 1u64] += base
+            }
+        }
+    }
+}
+
+/// Validate the complete window before publishing any addresses. The
+/// compiler's table formats reserve 0xffffffff as a full-coverage sentinel.
+pub fn PreviewPlan.accept(mut p: PreviewPlan, move results: Vec<Option<PreviewTiles>>) -> bool {
+    if results.is_empty() || results.len() != p.pending() { return false }
+    let words = 0u64
+    let refs = 0u64
+    for i in 0u64..results.len() {
+        let .Some(tile) = results[i] else { return false }
+        if tile.op != p.order[p.next + i] { return false }
+        words += tile.offsets.len()
+        refs += tile.paths.len()
+    }
+    if p.scene.tile_offsets.len() + words >= std.u32.MAX.to_u64()
+        || p.scene.tile_paths.len() + refs >= std.u32.MAX.to_u64() { return false }
+    p.scene.tile_offsets.reserve(words)
+    p.scene.tile_paths.reserve(refs)
+    for result in move results {
+        let .Some(tile) = move result else { return false }
+        let i = tile.op
+        let base = p.scene.tile_offsets.len().to_u32()
+        let start = p.scene.ops[i].arg0.to_u64()
+        let end = start + p.scene.ops[i].arg1.to_u64()
+        relocate_preview_offsets(
+            mut tile.offsets.view_of_mut(), tile.directory, p.scene.paths.view_of()[start..end], base,
+        )
+        p.scene.ops[i].arg3 = base
+        p.scene.ops[i].aux_surf = p.scene.tile_paths.len().to_u32()
+        if tile.directory != 0u32 { p.scene.ops[i].src_surf = base + tile.directory }
+        p.scene.tile_offsets.append_copy(tile.offsets)
+        p.scene.tile_paths.append_copy(tile.paths)
+        p.next += 1u64
+    }
+    true
+}
+
+pub fn PreviewPlan.finish(move p: PreviewPlan) -> Option<CompiledScene> {
+    if p.pending() != 0u64 || p.scene.ops.is_empty() { return .None }
+    .Some(move p.scene)
+}

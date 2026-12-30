@@ -1,0 +1,448 @@
+/// Out-of-line `.PushGroup`, partial-white luminance mask split, and `.PopGroup` handlers
+/// separated from `compile_ops` so the hot `.Path` dispatch loop stays compact and low-spill.
+namespace floki_ink
+
+/// Try exact 16x16-tile-snapped split for partial-white luminance masks (`OWN_WRAP = 0.25`):
+/// outside `cut_box` mask == 1.0 (direct in-shader via `PUSH_CLIP_INV`), while inside `cut_box`
+/// the caller falls through to an isolated mask strictly within `cut_box`.
+/// Returns `(split_cut_box, skip_group)`.
+@cold
+priv fn try_split_partial_white_mask(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    ops: PaintOrder,
+    oi: u64,
+    eff_mask_id: i32,
+    next_xf: Affine2D,
+    grp_blend: BlendMode,
+    grp_op: f32,
+    next_cull: CullRect,
+    alpha_only: bool,
+    depth_tag: floki_visibility.DepthTag,
+    mut top: GroupFrame,
+) -> (Option<TileBox>, bool) {
+    let md_sp = canvas.masks[eff_mask_id.to_u64()]
+    if partial_white_mask_cutout_box(md_sp, next_xf, st.out_w, st.out_h, top.clip_tile_box) is .Some(cut_box) {
+        let (ikind, close_i) = analyze_inline_blend_group(ops, oi, ops.len())
+        if ikind is .Empty {
+            return (.None, true)
+        }
+        if !(ikind is .None) {
+            let has_cut = !tile_box_is_empty(cut_box)
+            let p_inv: i64 = -1i64
+            if has_cut {
+                let rx = (cut_box.x0 * 16u32).to_f32()
+                let ry = (cut_box.y0 * 16u32).to_f32()
+                let rw = ((cut_box.x1 - cut_box.x0) * 16u32).to_f32()
+                let rh = ((cut_box.y1 - cut_box.y0) * 16u32).to_f32()
+                let rv = rect_verbs(rx, ry, rw, rh)
+                let (pi, _, _) = emit_inline_clip_push(
+                    mut st, top.target_surf, rv.view_of(),
+                    Affine2D.identity(), false, true, top.clip_tile_box,
+                )
+                p_inv = pi
+            }
+            let dirty_a = emit_inline_blend_group(
+                mut st, canvas, ops, oi, close_i, ikind, top.target_surf,
+                next_xf, grp_blend, grp_op, next_cull, top.clip_tile_box, alpha_only, depth_tag,
+            )
+            if has_cut && p_inv >= 0i64 {
+                // Outside `cut_box`, clip_stack is untouched (`0xF`) -> bin PUSH_CLIP_INV/POP_CLIP ONLY into `inv_box`.
+                let inv_box = tile_box_intersect(dirty_a, cut_box)
+                if tile_box_is_empty(inv_box) {
+                    // Nothing in Pass A even overlapped `cut_box`: strip PUSH_CLIP_INV completely.
+                    set_path_box(mut st.paths[p_inv.to_u64()], TileBox { x0: 0u32, y0: 0u32, x1: 0u32, y1: 0u32 })
+                } else {
+                    set_path_box(mut st.paths[p_inv.to_u64()], inv_box)
+                    emit_inline_clip_pop(mut st, inv_box)
+                }
+            }
+            top.dirty = tile_box_union(top.dirty, dirty_a)
+            if !has_cut {
+                return (.None, true)
+            }
+            return (.Some(cut_box), false)
+        }
+    }
+    (.None, false)
+}
+
+priv fn group_has_bound_ink(ops: PaintOrder, start: u64) -> bool {
+    let level = 0u64
+    for i in start..ops.len() {
+        match ops.at(i) {
+            .PushGroup { style } => {
+                if style.depth_tag.binding != 0 { return true }
+                level += 1
+            }
+            .PopGroup => {
+                if level == 0 { break }
+                level -= 1
+            }
+            .StaticRun { ops: nested, .. } => { if has_bound_ink(nested.view_of()) { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Handle one `.PushGroup` op at `ops[oi]`, pushing parent `top` onto the compiler stack and updating active `top`.
+/// Returns `(new_skip_depth, new_skip_ops)` for `compile_ops`.
+@inline(never)
+priv fn compile_push_group(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    plan: PlateCompilePlan,
+    ops: PaintOrder,
+    oi: u64,
+    raw_style: GroupStyle,
+    mut top: GroupFrame,
+    alpha_only: bool,
+    mut last_opaque_idx: i64,
+) -> (u64, u64) {
+    let fused_inner = false
+    let inner_opt: Option<GroupStyle> = if !alpha_only {
+        single_inner_normal_group(ops, oi, ops.len(), raw_style)
+    } else {
+        .None
+    }
+    let style = match inner_opt {
+        .Some(inner) => {
+            fused_inner = true
+            GroupStyle {
+                xf: inner.xf,
+                opacity: raw_style.opacity,
+                blend: raw_style.blend,
+                clip_id: inner.clip_id,
+                mask_id: inner.mask_id,
+                filter: .None,
+                depth_tag: if inner.depth_tag.mode != floki_visibility.VIS_MODE_NONE { inner.depth_tag } else { raw_style.depth_tag },
+            }
+        }
+        .None => GroupStyle {
+            xf: raw_style.xf,
+            opacity: raw_style.opacity,
+            blend: raw_style.blend,
+            clip_id: raw_style.clip_id,
+            mask_id: raw_style.mask_id,
+            filter: raw_style.filter,
+            depth_tag: raw_style.depth_tag,
+        }
+    }
+    let next_xf = Affine2D.concat(top.xf, style.xf)
+    let next_depth_tag = if alpha_only {
+        floki_visibility.DepthTag.none()
+    } else if style.depth_tag.mode != floki_visibility.VIS_MODE_NONE {
+        style.depth_tag
+    } else {
+        top.depth_tag
+    }
+    let next_cull = top.cull
+    let has_clip = style.clip_id >= 0i32 && style.clip_id.to_u64() < canvas.clips.len()
+    let raw_has_mask = style.mask_id >= 0i32 && style.mask_id.to_u64() < canvas.masks.len()
+    let eff_mask_id = if alpha_only && raw_has_mask && (style.filter is .None)
+        && canvas.masks[style.mask_id.to_u64()].interior_seam
+    {
+        -1i32
+    } else {
+        style.mask_id
+    }
+    let has_mask = eff_mask_id >= 0i32 && eff_mask_id.to_u64() < canvas.masks.len()
+
+    // Alpha-only mask redundancy check: if the previous op filled the exact clip shape
+    // opaquely (`a == 1.0`), any clipped interior leaves `dst.a == 1.0`.
+    if alpha_only && has_clip && (style.filter is .None)
+        && is_identity_xf(style.xf) && last_opaque_idx >= 0i64
+    {
+        if ops.at(last_opaque_idx.to_u64()) is .Path { verbs: prev_v, .. } {
+            let cd = canvas.clips[style.clip_id.to_u64()]
+            if !cd.even_odd && verbs_exact_eq(prev_v.view_of(), cd.verbs.view_of()) {
+                return (1u64, 0u64)
+            }
+        }
+    }
+    last_opaque_idx = -1i64
+    let grp_blend = if alpha_only && style.blend != .Normal && style.blend != .PlusLighter
+        && (style.filter is .None) && style.opacity >= 0.9999f32
+    {
+        BlendMode.Normal
+    } else {
+        style.blend
+    }
+
+    if has_clip && (style.filter is .None) {
+        let (cx0, cy0, cx1, cy1) = verbs_local_bounds(canvas.clips[style.clip_id.to_u64()].verbs.view_of())
+        let cr = transform_bounds_rect(cx0, cy0, cx1, cy1, next_xf, 1.0f32)
+        next_cull = cull_rect_intersect(top.cull, cr)
+        if cull_rect_is_empty(next_cull) {
+            if top.inline_clip_depth == 0u32 {
+                let fb = flush_batch(mut st)
+                top.dirty = tile_box_union(top.dirty, fb)
+            }
+            return (1u64, 0u64)
+        }
+    }
+
+    // Try in-shader 4x MSAA clip stack (0 offscreen surfs, 0 batch breaks).
+    let pure_clip = has_clip && !has_mask && style.opacity >= 0.9999f32
+        && grp_blend == .Normal && (style.filter is .None)
+    let lum_cut_cost = if !has_clip && has_mask && style.opacity >= 0.9999f32
+        && grp_blend == .Normal && (style.filter is .None)
+    {
+        lum_cut_clip_cost(canvas.masks[eff_mask_id.to_u64()])
+    } else {
+        0u32
+    }
+
+    if pure_clip && can_inline_clip_subtree(ops, oi, canvas, top.inline_clip_depth + 1u32, plan.enabled, alpha_only) {
+        let cd = canvas.clips[style.clip_id.to_u64()]
+        let (p1, seg0, eff_box) = emit_inline_clip_push(
+            mut st, top.target_surf, cd.verbs.view_of(), next_xf, cd.even_odd, false, top.clip_tile_box,
+        )
+        if p1 < 0i64 || tile_box_is_empty(eff_box) {
+            return (1u64, 0u64)
+        }
+        let child = GroupFrame {
+            target_surf: top.target_surf,
+            parent_surf: top.target_surf,
+            xf: next_xf,
+            isolated: false,
+            clear_op_idx: -1i64,
+            dirty: tile_box_none(),
+            opacity: 1.0f32,
+            blend: .Normal,
+            clip_id: -1i32,
+            mask_id: -1i32,
+            filter: .None,
+            cull: next_cull,
+            clip_tile_box: eff_box,
+            inline_clip_depth: top.inline_clip_depth + 1u32,
+            inline_clip_pops: 1u32,
+            inline_clip_start: p1,
+            inline_clip_seg_start: seg0,
+            depth_tag: next_depth_tag,
+        }
+        st.group_stack.push(top)
+        top = child
+        return (0u64, 0u64)
+    }
+
+    if lum_cut_cost > 0u32 && can_inline_clip_subtree(ops, oi, canvas, top.inline_clip_depth + lum_cut_cost, plan.enabled, alpha_only) {
+        let md = canvas.masks[eff_mask_id.to_u64()]
+        let (start_p, seg0, pops, eff_b, m_cull) = emit_inline_lum_cut_mask(
+            mut st, top.target_surf, md, next_xf, next_cull, top.clip_tile_box,
+        )
+        if start_p < 0i64 || tile_box_is_empty(eff_b) {
+            return (1u64, 0u64)
+        }
+        let child = GroupFrame {
+            target_surf: top.target_surf,
+            parent_surf: top.target_surf,
+            xf: next_xf,
+            isolated: false,
+            clear_op_idx: -1i64,
+            dirty: tile_box_none(),
+            opacity: 1.0f32,
+            blend: .Normal,
+            clip_id: -1i32,
+            mask_id: -1i32,
+            filter: .None,
+            cull: m_cull,
+            clip_tile_box: eff_b,
+            inline_clip_depth: top.inline_clip_depth + pops,
+            inline_clip_pops: pops,
+            inline_clip_start: start_p,
+            inline_clip_seg_start: seg0,
+            depth_tag: next_depth_tag,
+        }
+        st.group_stack.push(top)
+        top = child
+        return (0u64, 0u64)
+    }
+
+    // Try in-shader zero-blit blend/opacity group (`SinglePath`, `DisjointPaths`, or `OpaqueGroup`).
+    if !has_clip && !has_mask && (style.filter is .None)
+        && (style.opacity < 0.9999f32 || grp_blend != .Normal)
+    {
+        let (ikind, close_i) = analyze_inline_blend_group(ops, oi, ops.len())
+        if !(ikind is .None) {
+            let gbox = emit_inline_blend_group(
+                mut st, canvas, ops, oi, close_i, ikind, top.target_surf,
+                next_xf, grp_blend, style.opacity, next_cull, top.clip_tile_box, alpha_only, next_depth_tag,
+            )
+            top.dirty = tile_box_union(top.dirty, gbox)
+            return (1u64, 0u64)
+        }
+    }
+
+    // Try exact 16x16-tile-snapped split for partial-white luminance masks (`OWN_WRAP = 0.25`).
+    let split_cut_box: Option<TileBox> = .None
+    if !fused_inner && !has_clip && has_mask && (style.filter is .None) && top.inline_clip_depth == 0u32 {
+        let (scb, skip_grp) = try_split_partial_white_mask(
+            mut st, canvas, ops, oi, eff_mask_id, next_xf,
+            grp_blend, style.opacity, next_cull, alpha_only, next_depth_tag, mut top,
+        )
+        if skip_grp { return (1u64, 0u64) }
+        split_cut_box = scb
+    }
+
+    let needs_iso = style.opacity < 0.9999f32
+        || grp_blend != .Normal
+        || style.clip_id >= 0i32
+        || eff_mask_id >= 0i32
+        || !(style.filter is .None)
+    if needs_iso {
+        let iso_cull = if style.filter is .None { next_cull } else { cull_rect_full(st.out_w.to_f32(), st.out_h.to_f32()) }
+        let iso_box = if style.filter is .None { top.clip_tile_box } else { tile_box_full(st.out_w, st.out_h) }
+        // Isolated clips are composited after rasterization. Limit the
+        // source bins to the padded screen bounds already used for path
+        // culling. A filter may bring outside samples back into the clip.
+        if has_clip && (style.filter is .None) {
+            let tiles = TileBox {
+                x0: clamp_tile(next_cull.x0, iso_box.x1),
+                y0: clamp_tile(next_cull.y0, iso_box.y1),
+                x1: clamp_tile(next_cull.x1, iso_box.x1) + 1u32,
+                y1: clamp_tile(next_cull.y1, iso_box.y1) + 1u32,
+            }
+            iso_box = tile_box_intersect(iso_box, tiles)
+            if tile_box_is_empty(iso_box) { return (1u64, 0u64) }
+        }
+        if split_cut_box is .Some(cbox) {
+            iso_box = tile_box_intersect(iso_box, cbox)
+            if tile_box_is_empty(iso_box) { return (1u64, 0u64) }
+            let ccull = CullRect {
+                x0: (iso_box.x0 * 16u32).to_f32() - 1.0f32,
+                y0: (iso_box.y0 * 16u32).to_f32() - 1.0f32,
+                x1: (iso_box.x1 * 16u32).to_f32() + 1.0f32,
+                y1: (iso_box.y1 * 16u32).to_f32() + 1.0f32,
+            }
+            iso_cull = cull_rect_intersect(iso_cull, ccull)
+            if cull_rect_is_empty(iso_cull) { return (1u64, 0u64) }
+        } else if has_mask && (style.filter is .None) {
+            if lookup_mask_plate_hit(st, canvas, plan, eff_mask_id, next_xf, st.out_w, st.out_h) is .Some((_, _, _, mbox, _)) {
+                iso_box = tile_box_intersect(iso_box, mbox)
+                if tile_box_is_empty(iso_box) { return (1u64, 0u64) }
+                let mcull = CullRect {
+                    x0: (iso_box.x0 * 16u32).to_f32() - 1.0f32,
+                    y0: (iso_box.y0 * 16u32).to_f32() - 1.0f32,
+                    x1: (iso_box.x1 * 16u32).to_f32() + 1.0f32,
+                    y1: (iso_box.y1 * 16u32).to_f32() + 1.0f32,
+                }
+                iso_cull = cull_rect_intersect(iso_cull, mcull)
+                if cull_rect_is_empty(iso_cull) { return (1u64, 0u64) }
+            }
+        }
+        let fb = flush_batch(mut st)
+        top.dirty = tile_box_union(top.dirty, fb)
+        let coverage_clip = has_clip && !alpha_only
+            && (next_depth_tag.binding != 0 || group_has_bound_ink(ops, oi + 1))
+        if coverage_clip {
+            emit_coverage_clip(mut st, canvas.clips[style.clip_id.to_u64()], next_xf, iso_box)
+        }
+        let layer = alloc_full_surf(mut st)
+        let clr_idx = st.ops.len().to_i64()
+        let clr = GpuSceneOp.zero(OP_CLEAR_SURF)
+        clr.dst_surf = layer
+        st.ops.push(clr)
+        let iso_frame = GroupFrame {
+            target_surf: layer,
+            parent_surf: top.target_surf,
+            coverage_clip,
+            coverage_first: st.paths.len(),
+            xf: next_xf,
+            isolated: true,
+            clear_op_idx: clr_idx,
+            dirty: tile_box_none(),
+            opacity: style.opacity,
+            blend: grp_blend,
+            clip_id: style.clip_id,
+            mask_id: eff_mask_id,
+            filter: style.filter,
+            cull: iso_cull,
+            clip_tile_box: iso_box,
+            inline_clip_depth: 0u32,
+            inline_clip_pops: 0u32,
+            inline_clip_start: -1i64,
+            inline_clip_seg_start: 0u32,
+            depth_tag: next_depth_tag,
+        }
+        st.group_stack.push(top)
+        if fused_inner {
+            // Skip the fused inner PushGroup op and balance its matching PopGroup cleanly.
+            st.group_stack.push(iso_frame)
+            top = passthrough_frame(layer, next_xf, iso_cull, iso_box, 0u32, next_depth_tag)
+            return (0u64, 1u64)
+        }
+        top = iso_frame
+        return (0u64, 0u64)
+    }
+
+    let child = passthrough_frame(top.target_surf, next_xf, next_cull, top.clip_tile_box, top.inline_clip_depth, next_depth_tag)
+    st.group_stack.push(top)
+    if fused_inner {
+        st.group_stack.push(child)
+        top = child
+        return (0u64, 1u64)
+    }
+    top = child
+    (0u64, 0u64)
+}
+
+/// Restore the parent and carry the dirty box up one level. A pop at
+/// the root of this operation list cannot consume a caller's group.
+@inline(never)
+priv fn compile_pop_group(
+    mut st: Compiler,
+    canvas: Canvas2D,
+    plan: PlateCompilePlan,
+    first: u64,
+    mut top: GroupFrame,
+) -> () {
+    if st.group_stack.len() == first { return }
+    let popped = top
+    let parent = st.group_stack.pop() catch { NotFound { .. } => popped }
+    let child_box = if popped.isolated {
+        finish_isolated(
+            mut st,
+            canvas,
+            plan,
+            popped.target_surf,
+            popped.parent_surf,
+            popped.clear_op_idx,
+            popped.dirty,
+            popped.xf,
+            popped.opacity,
+            popped.blend,
+            popped.clip_id,
+            popped.mask_id,
+            popped.filter,
+            popped.coverage_clip,
+            popped.coverage_first,
+        )
+    } else if popped.inline_clip_pops > 0u32 {
+        let used = tile_box_intersect(popped.dirty, popped.clip_tile_box)
+        if tile_box_is_empty(used) {
+            // Zero children drew inside this clip: roll back PUSH_CLIP path(s) + segments cleanly.
+            if popped.inline_clip_start >= 0i64 {
+                st.paths.truncate(popped.inline_clip_start.to_u64())
+                st.segments.truncate(popped.inline_clip_seg_start.to_u64())
+            }
+            tile_box_none()
+        } else {
+            if popped.inline_clip_start >= 0i64 {
+                let base_i = popped.inline_clip_start.to_u64()
+                for k in 0..popped.inline_clip_pops {
+                    set_path_box(mut st.paths[base_i + k.to_u64()], used)
+                }
+            }
+            for _ in 0..popped.inline_clip_pops {
+                emit_inline_clip_pop(mut st, used)
+            }
+            used
+        }
+    } else {
+        popped.dirty
+    }
+    parent.dirty = tile_box_union(parent.dirty, child_box)
+    top = parent
+}

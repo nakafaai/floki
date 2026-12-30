@@ -1,0 +1,609 @@
+/// Exact 2D stroke-to-outline expander (`LineCap`: Butt/Round/Square, `LineJoin`: Miter/Round/Bevel,
+/// `stroke-dasharray` + `stroke-dashoffset`) matching SVG 1.1.
+/// Streams closed stroke contours directly into `Vec<GpuSegment>` using reusable `StrokeWork` scratch
+/// buffers (zero heap allocations per stroked path after warm-up).
+namespace floki_ink
+
+/// Append a circular arc around `center` of radius `r` from angle `a0` to `a1` into `dst`.
+priv fn push_arc_pts(mut dst: Vec<math.Vec2>, center: math.Vec2, r: f32, a0: f32, a1: f32, ccw: bool) -> () {
+    let pi: f32 = 3.141592653589793f32
+    let two_pi: f32 = 6.283185307179586f32
+    let delta = a1 - a0
+    if ccw {
+        while delta < 0.0f32 { delta += two_pi }
+        if delta > two_pi { delta -= two_pi }
+    } else {
+        while delta > 0.0f32 { delta -= two_pi }
+        if delta < -two_pi { delta += two_pi }
+    }
+    let abs_d = std.f32.abs(delta)
+    if abs_d < 1.0e-4f32 { return }
+    let steps_f = std.f32.ceil(abs_d * (if r > 4.0f32 { 3.5f32 } else { 2.5f32 }) / (pi * 0.5f32))
+    let steps = if steps_f < 2.0f32 { 2u64 } else if steps_f > 16u64.to_f32() { 16u64 } else { steps_f.to_u64() }
+    let steps_d = steps.to_f32()
+    for i in 1..steps {
+        let a = a0 + delta * (i.to_f32() / steps_d)
+        dst.push(math.Vec2.new(center.x + std.f32.cos(a) * r, center.y + std.f32.sin(a) * r))
+    }
+}
+
+/// Add a join corner on the outer side of vertex `v` between incoming normal `n0` and outgoing normal `n1`.
+priv fn push_join(
+    mut dst: Vec<math.Vec2>,
+    v: math.Vec2,
+    n0: math.Vec2,
+    n1: math.Vec2,
+    half_w: f32,
+    join: LineJoin,
+    miter_limit: f32,
+    ccw: bool,
+) -> () {
+    let p0 = math.Vec2.new(v.x + n0.x * half_w, v.y + n0.y * half_w)
+    let p1 = math.Vec2.new(v.x + n1.x * half_w, v.y + n1.y * half_w)
+    dst.push(p0)
+    let dot = n0.x * n1.x + n0.y * n1.y
+    if dot > 0.9995f32 || half_w * (1.0f32 - dot) < 0.05f32 {
+        dst.push(p1)
+        return
+    }
+    match join {
+        .Bevel => {
+            dst.push(p1)
+        }
+        .Round => {
+            let a0 = std.f32.atan2(n0.y, n0.x)
+            let a1 = std.f32.atan2(n1.y, n1.x)
+            push_arc_pts(mut dst, v, half_w, a0, a1, ccw)
+            dst.push(p1)
+        }
+        .Miter => {
+            let denom = 1.0f32 + dot
+            if denom > 1.0e-5f32 {
+                let miter_scale = 1.0f32 / std.f32.sqrt(denom * 0.5f32)
+                if miter_scale <= miter_limit {
+                    let bx = n0.x + n1.x
+                    let by = n0.y + n1.y
+                    let blen = std.f32.sqrt(bx * bx + by * by)
+                    if blen > 1.0e-6f32 {
+                        let m = half_w * miter_scale
+                        dst.push(math.Vec2.new(v.x + (bx / blen) * m, v.y + (by / blen) * m))
+                    }
+                }
+            }
+            dst.push(p1)
+        }
+    }
+}
+
+/// Emit a closed polygon ring `pts` directly into `segments` with horizontal edge stripping
+/// (`p0.y != p1.y`) and exact `(min_x..max_y)` bounds accumulation (0 `% n`, 0 per-vertex traps).
+priv fn emit_ring_into_segments(
+    pts: [math.Vec2],
+    path_idx: u32,
+    mut segments: Vec<GpuSegment>,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) -> () {
+    let n = pts.len()
+    if n < 2u64 { return }
+    let first = pts[0]
+    if first.x < min_x { min_x = first.x }
+    if first.x > max_x { max_x = first.x }
+    if first.y < min_y { min_y = first.y }
+    if first.y > max_y { max_y = first.y }
+    let prev = first
+    for p in pts[1..] {
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if prev.y != p.y {
+            segments.push(GpuSegment { x0: prev.x, y0: prev.y, x1: p.x, y1: p.y, path_idx })
+        }
+        prev = p
+    }
+    if prev.y != first.y {
+        segments.push(GpuSegment { x0: prev.x, y0: prev.y, x1: first.x, y1: first.y, path_idx })
+    }
+}
+
+/// Emit a closed polygon ring `pts` in exact reverse vertex order (`pts[n-1] -> ... -> pts[0] -> pts[n-1]`)
+/// directly into `segments`, eliminating temporary reversal buffers on closed strokes.
+priv fn emit_ring_into_segments_rev(
+    pts: [math.Vec2],
+    path_idx: u32,
+    mut segments: Vec<GpuSegment>,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) -> () {
+    let n = pts.len()
+    if n < 2u64 { return }
+    let first = pts[n - 1u64]
+    if first.x < min_x { min_x = first.x }
+    if first.x > max_x { max_x = first.x }
+    if first.y < min_y { min_y = first.y }
+    if first.y > max_y { max_y = first.y }
+    let prev = first
+    let k = n - 1u64
+    while k > 0u64 {
+        k -= 1u64
+        let p = pts[k]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if prev.y != p.y {
+            segments.push(GpuSegment { x0: prev.x, y0: prev.y, x1: p.x, y1: p.y, path_idx })
+        }
+        prev = p
+    }
+    if prev.y != first.y {
+        segments.push(GpuSegment { x0: prev.x, y0: prev.y, x1: first.x, y1: first.y, path_idx })
+    }
+}
+
+/// Remove consecutive near-duplicate vertices into reusable `out` (zero heap allocs after warm-up).
+priv fn dedup_polyline_into(pts: [math.Vec2], closed: bool, mut out: Vec<math.Vec2>) -> () {
+    out.clear()
+    for p in pts {
+        if out.is_empty() {
+            out.push(p)
+        } else {
+            let last = out[out.len() - 1u64]
+            let dx = p.x - last.x
+            let dy = p.y - last.y
+            if dx * dx + dy * dy > 1.0e-8f32 {
+                out.push(p)
+            }
+        }
+    }
+    if closed && out.len() >= 2u64 {
+        let first = out[0]
+        let last = out[out.len() - 1u64]
+        let dx = first.x - last.x
+        let dy = first.y - last.y
+        if dx * dx + dy * dy <= 1.0e-8f32 {
+            let new_len = out.len() - 1u64
+            out.truncate(new_len)
+        }
+    }
+}
+
+/// Expand one open or closed polyline directly into `segments` reusing `work` scratch buffers
+/// (zero heap allocations after warm-up, zero 64-bit `% n` divisions).
+priv fn expand_stroke_polyline_into_segments(
+    raw_pts: [math.Vec2],
+    closed: bool,
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    mut work: StrokeWork,
+    path_idx: u32,
+    mut segments: Vec<GpuSegment>,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) -> () {
+    let half_w = width * 0.5f32
+    if half_w <= 1.0e-5f32 { return }
+    dedup_polyline_into(raw_pts, closed, mut work.dedup)
+    let n = work.dedup.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        if cap == .Butt { return }
+        let p = work.dedup[0]
+        work.left.clear()
+        if cap == .Square {
+            work.left.push(math.Vec2.new(p.x - half_w, p.y - half_w))
+            work.left.push(math.Vec2.new(p.x + half_w, p.y - half_w))
+            work.left.push(math.Vec2.new(p.x + half_w, p.y + half_w))
+            work.left.push(math.Vec2.new(p.x - half_w, p.y + half_w))
+        } else {
+            let two_pi: f32 = 6.283185307179586f32
+            for k in 0..16u64 {
+                let a = (k.to_f32() / 16.0f32) * two_pi
+                work.left.push(math.Vec2.new(p.x + std.f32.cos(a) * half_w, p.y + std.f32.sin(a) * half_w))
+            }
+        }
+        emit_ring_into_segments(work.left.view_of(), path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y)
+        return
+    }
+
+    let seg_count = if closed { n } else { n - 1u64 }
+    work.dirs.clear()
+    work.norms.clear()
+    for i in 0..seg_count {
+        let a = work.dedup[i]
+        let next_i = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let b = work.dedup[next_i]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = std.f32.sqrt(dx * dx + dy * dy)
+        let ux = if len > 1.0e-6f32 { dx / len } else { 1.0f32 }
+        let uy = if len > 1.0e-6f32 { dy / len } else { 0.0f32 }
+        work.dirs.push(math.Vec2.new(ux, uy))
+        work.norms.push(math.Vec2.new(-uy, ux))
+    }
+
+    work.left.clear()
+    work.right.clear()
+    if !closed {
+        let first_p = work.dedup[0]
+        let first_n = work.norms[0]
+        work.left.push(math.Vec2.new(first_p.x + first_n.x * half_w, first_p.y + first_n.y * half_w))
+        work.right.push(math.Vec2.new(first_p.x - first_n.x * half_w, first_p.y - first_n.y * half_w))
+        for i in 1..(n - 1u64) {
+            let v = work.dedup[i]
+            let n0 = work.norms[i - 1u64]
+            let n1 = work.norms[i]
+            let d0 = work.dirs[i - 1u64]
+            let d1 = work.dirs[i]
+            let cross = d0.x * d1.y - d0.y * d1.x
+            if cross < 0.0f32 {
+                work.left.push(math.Vec2.new(v.x + n0.x * half_w, v.y + n0.y * half_w))
+                work.left.push(math.Vec2.new(v.x + n1.x * half_w, v.y + n1.y * half_w))
+                push_join(mut work.right, v, math.Vec2.new(-n0.x, -n0.y), math.Vec2.new(-n1.x, -n1.y), half_w, join, miter_limit, false)
+            } else {
+                push_join(mut work.left, v, n0, n1, half_w, join, miter_limit, true)
+                work.right.push(math.Vec2.new(v.x - n0.x * half_w, v.y - n0.y * half_w))
+                work.right.push(math.Vec2.new(v.x - n1.x * half_w, v.y - n1.y * half_w))
+            }
+        }
+        let last_p = work.dedup[n - 1u64]
+        let last_d = work.dirs[seg_count - 1u64]
+        let last_n = work.norms[seg_count - 1u64]
+        let end_l = math.Vec2.new(last_p.x + last_n.x * half_w, last_p.y + last_n.y * half_w)
+        let end_r = math.Vec2.new(last_p.x - last_n.x * half_w, last_p.y - last_n.y * half_w)
+        work.left.push(end_l)
+        match cap {
+            .Butt => {}
+            .Square => {
+                work.left.push(math.Vec2.new(end_l.x + last_d.x * half_w, end_l.y + last_d.y * half_w))
+                work.left.push(math.Vec2.new(end_r.x + last_d.x * half_w, end_r.y + last_d.y * half_w))
+            }
+            .Round => {
+                let a0 = std.f32.atan2(last_n.y, last_n.x)
+                let a1 = std.f32.atan2(-last_n.y, -last_n.x)
+                push_arc_pts(mut work.left, last_p, half_w, a0, a1, false)
+            }
+        }
+        work.left.push(end_r)
+        let rlen = work.right.len()
+        for k in 0..rlen {
+            let rp = work.right[rlen - 1u64 - k]
+            work.left.push(rp)
+        }
+        let first_d = work.dirs[0]
+        let start_r = math.Vec2.new(first_p.x - first_n.x * half_w, first_p.y - first_n.y * half_w)
+        let start_l = math.Vec2.new(first_p.x + first_n.x * half_w, first_p.y + first_n.y * half_w)
+        match cap {
+            .Butt => {}
+            .Square => {
+                work.left.push(math.Vec2.new(start_r.x - first_d.x * half_w, start_r.y - first_d.y * half_w))
+                work.left.push(math.Vec2.new(start_l.x - first_d.x * half_w, start_l.y - first_d.y * half_w))
+            }
+            .Round => {
+                let a0 = std.f32.atan2(-first_n.y, -first_n.x)
+                let a1 = std.f32.atan2(first_n.y, first_n.x)
+                push_arc_pts(mut work.left, first_p, half_w, a0, a1, false)
+            }
+        }
+        emit_ring_into_segments(work.left.view_of(), path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y)
+        return
+    }
+
+    // Closed ring: outer ribbon (`work.left`, forward) + inner ribbon (`work.right`, emitted reversed).
+    for i in 0..n {
+        let prev_s = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+        let v = work.dedup[i]
+        let n0 = work.norms[prev_s]
+        let n1 = work.norms[i]
+        let d0 = work.dirs[prev_s]
+        let d1 = work.dirs[i]
+        let cross = d0.x * d1.y - d0.y * d1.x
+        if cross < 0.0f32 {
+            work.left.push(math.Vec2.new(v.x + n0.x * half_w, v.y + n0.y * half_w))
+            work.left.push(math.Vec2.new(v.x + n1.x * half_w, v.y + n1.y * half_w))
+            push_join(mut work.right, v, math.Vec2.new(-n0.x, -n0.y), math.Vec2.new(-n1.x, -n1.y), half_w, join, miter_limit, false)
+        } else {
+            push_join(mut work.left, v, n0, n1, half_w, join, miter_limit, true)
+            work.right.push(math.Vec2.new(v.x - n0.x * half_w, v.y - n0.y * half_w))
+            work.right.push(math.Vec2.new(v.x - n1.x * half_w, v.y - n1.y * half_w))
+        }
+    }
+    emit_ring_into_segments(work.left.view_of(), path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y)
+    emit_ring_into_segments_rev(work.right.view_of(), path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y)
+}
+
+/// Stream dashed runs along one subpath into reusable `dash_pts`, expanding each completed run directly into `segments`.
+priv fn stroke_dashed_subpath_into_segments(
+    pts: [math.Vec2],
+    closed: bool,
+    cycle: [f32],
+    period: f32,
+    eff_off: f32,
+    eff_w: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    mut dash_pts: Vec<math.Vec2>,
+    mut work: StrokeWork,
+    path_idx: u32,
+    mut segments: Vec<GpuSegment>,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) -> () {
+    let n = pts.len()
+    let pat_len = cycle.len()
+    if n < 2u64 || pat_len == 0u64 { return }
+
+    let off = eff_off - std.f32.floor(eff_off / period) * period
+    let pat_idx: u64 = 0u64
+    let pat_rem: f32 = cycle[0]
+    let skip = off
+    while skip > 1.0e-6f32 {
+        if skip < pat_rem {
+            pat_rem -= skip
+            skip = 0.0f32
+        } else {
+            skip -= pat_rem
+            pat_idx += 1u64
+            if pat_idx >= pat_len { pat_idx = 0u64 }
+            pat_rem = cycle[pat_idx]
+        }
+    }
+
+    dash_pts.clear()
+    let drawing = (pat_idx & 1u64) == 0u64
+    let seg_count = if closed { n } else { n - 1u64 }
+
+    for si in 0..seg_count {
+        let p0 = pts[si]
+        let next_i = if si + 1u64 < n { si + 1u64 } else { 0u64 }
+        let p1 = pts[next_i]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let seg_len = std.f32.sqrt(dx * dx + dy * dy)
+        if seg_len < 1.0e-6f32 { continue }
+        let eaten: f32 = 0.0f32
+        while eaten < seg_len - 1.0e-6f32 {
+            let avail = seg_len - eaten
+            let step = if pat_rem < avail { pat_rem } else { avail }
+            let t0 = eaten / seg_len
+            let t1 = (eaten + step) / seg_len
+            let q0 = math.Vec2.new(p0.x + dx * t0, p0.y + dy * t0)
+            let q1 = math.Vec2.new(p0.x + dx * t1, p0.y + dy * t1)
+            if drawing {
+                if dash_pts.is_empty() { dash_pts.push(q0) }
+                dash_pts.push(q1)
+            }
+            eaten += step
+            pat_rem -= step
+            if pat_rem <= 1.0e-6f32 {
+                if drawing && dash_pts.len() >= 2u64 {
+                    expand_stroke_polyline_into_segments(
+                        dash_pts.view_of(), false, eff_w, cap, join, miter_limit, mut work,
+                        path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y,
+                    )
+                }
+                dash_pts.clear()
+                pat_idx += 1u64
+                if pat_idx >= pat_len { pat_idx = 0u64 }
+                pat_rem = cycle[pat_idx]
+                drawing = (pat_idx & 1u64) == 0u64
+            }
+        }
+    }
+    if drawing && dash_pts.len() >= 2u64 {
+        expand_stroke_polyline_into_segments(
+            dash_pts.view_of(), false, eff_w, cap, join, miter_limit, mut work,
+            path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y,
+        )
+    }
+    dash_pts.clear()
+}
+
+/// Dispatch one completed flattened subpath either directly to polyline expansion or through dashing.
+priv fn flush_stroke_subpath(
+    pts: [math.Vec2],
+    closed: bool,
+    eff_w: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    has_dash: bool,
+    cycle: [f32],
+    period: f32,
+    eff_off: f32,
+    mut dash_pts: Vec<math.Vec2>,
+    mut work: StrokeWork,
+    path_idx: u32,
+    mut segments: Vec<GpuSegment>,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) -> () {
+    if pts.len() < 2u64 { return }
+    if has_dash {
+        stroke_dashed_subpath_into_segments(
+            pts, closed, cycle, period, eff_off, eff_w, cap, join, miter_limit,
+            mut dash_pts, mut work, path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y,
+        )
+    } else {
+        expand_stroke_polyline_into_segments(
+            pts, closed, eff_w, cap, join, miter_limit,
+            mut work, path_idx, mut segments, mut min_x, mut min_y, mut max_x, mut max_y,
+        )
+    }
+}
+
+/// Stroke-expand `verbs` under affine `xf` directly into `segments` for `path_idx`, reusing
+/// `(sub_pts, dash_pts, cycle, work)` scratch buffers with zero heap allocations after warm-up.
+/// Returns exact screen-space `(min_x, min_y, max_x, max_y)` bounds of all emitted stroke contours.
+pub fn expand_stroke_verbs_into_segments(
+    verbs: [PathVerb],
+    xf: Affine2D,
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash: [f32],
+    dash_offset: f32,
+    mut sub_pts: Vec<math.Vec2>,
+    mut dash_pts: Vec<math.Vec2>,
+    mut cycle: Vec<f32>,
+    mut work: StrokeWork,
+    path_idx: u32,
+    mut segments: Vec<GpuSegment>,
+) -> (f32, f32, f32, f32) {
+    let min_x: f32 = 1.0e9f32
+    let min_y: f32 = 1.0e9f32
+    let max_x: f32 = -1.0e9f32
+    let max_y: f32 = -1.0e9f32
+    if verbs.len() == 0u64 { return (min_x, min_y, max_x, max_y) }
+
+    let sx = std.f32.sqrt(xf.sx * xf.sx + xf.ky * xf.ky)
+    let sy = std.f32.sqrt(xf.kx * xf.kx + xf.sy * xf.sy)
+    let scale = (sx + sy) * 0.5f32
+    let eff_w = width * scale
+    if eff_w * 0.5f32 <= 1.0e-5f32 { return (min_x, min_y, max_x, max_y) }
+
+    let period: f32 = 0.0f32
+    cycle.clear()
+    if dash.len() > 0u64 {
+        let dlen = dash.len()
+        let pat_len = if (dlen & 1u64) == 0u64 { dlen } else { dlen * 2u64 }
+        let di: u64 = 0u64
+        for _ in 0..pat_len {
+            let d = dash[di] * scale
+            let v = if d > 0.0f32 { d } else { 0.0f32 }
+            cycle.push(v)
+            period += v
+            di += 1u64
+            if di >= dlen { di = 0u64 }
+        }
+    }
+    let has_dash = dash.len() > 0u64 && period > 1.0e-5f32
+    let eff_off = dash_offset * scale
+
+    let asx = xf.sx
+    let akx = xf.kx
+    let atx = xf.tx
+    let aky = xf.ky
+    let asy = xf.sy
+    let aty = xf.ty
+
+    sub_pts.clear()
+    let cur = math.Vec2.new(0.0f32, 0.0f32)
+    let start = math.Vec2.new(0.0f32, 0.0f32)
+    let has = false
+
+    for v in verbs {
+        match v {
+            .MoveTo { x, y } => {
+                if sub_pts.len() >= 2u64 {
+                    flush_stroke_subpath(
+                        sub_pts.view_of(), false, eff_w, cap, join, miter_limit,
+                        has_dash, cycle.view_of(), period, eff_off,
+                        mut dash_pts, mut work, path_idx, mut segments,
+                        mut min_x, mut min_y, mut max_x, mut max_y,
+                    )
+                }
+                sub_pts.clear()
+                let p = math.Vec2.new(asx * x + akx * y + atx, aky * x + asy * y + aty)
+                cur = p
+                start = p
+                has = true
+                sub_pts.push(p)
+            }
+            .LineTo { x, y } => {
+                if has {
+                    let p = math.Vec2.new(asx * x + akx * y + atx, aky * x + asy * y + aty)
+                    sub_pts.push(p)
+                    cur = p
+                }
+            }
+            .QuadTo { cx, cy, x, y } => {
+                if has {
+                    let c = math.Vec2.new(asx * cx + akx * cy + atx, aky * cx + asy * cy + aty)
+                    let p = math.Vec2.new(asx * x + akx * y + atx, aky * x + asy * y + aty)
+                    let ddx = cur.x - 2.0f32 * c.x + p.x
+                    let ddy = cur.y - 2.0f32 * c.y + p.y
+                    let err = std.f32.sqrt(ddx * ddx + ddy * ddy)
+                    let raw_s = std.f32.ceil(std.f32.sqrt(err * 1.25f32))
+                    let steps: u64 = if raw_s < 1.0f32 { 1u64 } else if raw_s > 10.0f32 { 10u64 } else { raw_s.to_u64() }
+                    let steps_f = steps.to_f32()
+                    for s in 1..=steps {
+                        let t = s.to_f32() / steps_f
+                        let inv = 1.0f32 - t
+                        sub_pts.push(math.Vec2.new(
+                            inv * inv * cur.x + 2.0f32 * inv * t * c.x + t * t * p.x,
+                            inv * inv * cur.y + 2.0f32 * inv * t * c.y + t * t * p.y,
+                        ))
+                    }
+                    cur = p
+                }
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                if has {
+                    let c1 = math.Vec2.new(asx * c1x + akx * c1y + atx, aky * c1x + asy * c1y + aty)
+                    let c2 = math.Vec2.new(asx * c2x + akx * c2y + atx, aky * c2x + asy * c2y + aty)
+                    let p = math.Vec2.new(asx * x + akx * y + atx, aky * x + asy * y + aty)
+                    let d1x = cur.x - 2.0f32 * c1.x + c2.x
+                    let d1y = cur.y - 2.0f32 * c1.y + c2.y
+                    let d2x = c1.x - 2.0f32 * c2.x + p.x
+                    let d2y = c1.y - 2.0f32 * c2.y + p.y
+                    let e1 = d1x * d1x + d1y * d1y
+                    let e2 = d2x * d2x + d2y * d2y
+                    let err = std.f32.sqrt(if e1 > e2 { e1 } else { e2 })
+                    let raw_s = std.f32.ceil(std.f32.sqrt(7.5f32 * err))
+                    let steps: u64 = if raw_s < 1.0f32 { 1u64 } else if raw_s > 12.0f32 { 12u64 } else { raw_s.to_u64() }
+                    let steps_f = steps.to_f32()
+                    for s in 1..=steps {
+                        let t = s.to_f32() / steps_f
+                        let inv = 1.0f32 - t
+                        let inv2 = inv * inv
+                        let t2 = t * t
+                        sub_pts.push(math.Vec2.new(
+                            inv2 * inv * cur.x + 3.0f32 * inv2 * t * c1.x + 3.0f32 * inv * t2 * c2.x + t2 * t * p.x,
+                            inv2 * inv * cur.y + 3.0f32 * inv2 * t * c1.y + 3.0f32 * inv * t2 * c2.y + t2 * t * p.y,
+                        ))
+                    }
+                    cur = p
+                }
+            }
+            .Close => {
+                if sub_pts.len() >= 2u64 {
+                    flush_stroke_subpath(
+                        sub_pts.view_of(), true, eff_w, cap, join, miter_limit,
+                        has_dash, cycle.view_of(), period, eff_off,
+                        mut dash_pts, mut work, path_idx, mut segments,
+                        mut min_x, mut min_y, mut max_x, mut max_y,
+                    )
+                }
+                sub_pts.clear()
+                cur = start
+                has = false
+            }
+        }
+    }
+    if sub_pts.len() >= 2u64 {
+        flush_stroke_subpath(
+            sub_pts.view_of(), false, eff_w, cap, join, miter_limit,
+            has_dash, cycle.view_of(), period, eff_off,
+            mut dash_pts, mut work, path_idx, mut segments,
+            mut min_x, mut min_y, mut max_x, mut max_y,
+        )
+    }
+    sub_pts.clear()
+    (min_x, min_y, max_x, max_y)
+}
