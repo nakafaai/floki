@@ -14,8 +14,8 @@
 
 [erosion_splines.blood](erosion_splines.blood) provides:
 
-- **Particle Hydraulic Erosion (`HydraulicErosionConfig`, `erode_hydraulic`):** Deterministic Halton/SplitMix64 droplet simulation with bilinear height/gradient sampling, inertia blending, downhill sediment capacity, radial cone erosion brush, bilinear deposition, evaporation, and boundary clamping.
-- **Thermal Talus Erosion (`ThermalErosionConfig`, `erode_thermal`):** Double-buffered Musgrave 8-connected slope relaxation lowering slopes above `tan(talus_angle) * step_distance` while strictly conserving total terrain volume (`|sum(h_after) - sum(h_before)| < 1e-6`).
+- **Hydraulic erosion.** `erode_hydraulic` uses deterministic droplets, a radial erosion brush and bilinear deposition. Expiry and evaporation deposit the remaining sediment at the last interior position. Reaching any edge exports the load. `HydraulicErosionReport` records summed elevation changes in metres. Within rounding error, `total_eroded = total_deposited + total_exported`. Multiply by the cell area to convert the ledger to cubic metres.
+- **Thermal erosion.** `erode_thermal` redistributes material along eight neighbour directions. Each transfer uses the smaller of the donor and receiver weights, limiting aggregate motion at either end to the relaxation fraction of its largest excess over the local talus threshold. The report measures the residual in the sum of elevations.
 - **Road & River Spline Carving (`TerrainSpline`, `SplineCarveKind`, `carve_spline`):** Evaluates `floki_math.CatmullRom3` curves to grade flat road carriageways with smoothstep embankments and carve recessed parabolic river channels with monotonic downstream bed enforcement.
 
 ## Foliage instances and hierarchical wind
