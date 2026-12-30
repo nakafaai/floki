@@ -33,6 +33,18 @@ The [binary history tests](torture_history_tests.blood) exercise the press, whee
 The [controls](fabric/controls_tests.blood) isolate a lateral tip deflection with negligible bending stiffness, switch strand friction and wet mass independently and compare tetrahedron queries with analytic inside and outside cases. The [binary64 readers](fabric/parity_tests.blood) evaluate physical observations after the solve. They never supply missing device values.
 
 
+## Verify cloth and strand operations
+
+[Fabric plans](fabric/plan.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
+
+```sh
+blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/fabric
+blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/fabric
+```
+
+The [checks](fabric/parity_tests.blood) bound cloth displacement error to 1 µm and individual strand position error to 2 µm on the three-tick bundle. They compare winding against exact solid angles and require the length of the initial 2 m crossing to fall below 1.7 m in 24 sweeps. Scale trials advance one bending sweep on 60,000 vertices and one tick on 100,000 short strands. These trials measure separate operators. They do not establish a gravity drape trajectory, a coupled solver, or full catalog coverage.
+
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
