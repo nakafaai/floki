@@ -181,18 +181,55 @@ pub struct VoiceJitterStats {
     pub jitter_frames: f64
 }
 
+priv const VOICE_REORDER_FRAMES: u64 = MAX_VOICE_JITTER_CAPACITY * 4
+
+@derive(Copy, Eq)
+priv enum VoicePhase {
+    Empty,
+    Priming,
+    Playing,
+    Refilling,
+}
+
+/// The earliest queued sample while priming, then the next playout slot.
+/// A sequence number alone cannot distinguish samples one wrap apart.
+@derive(Copy, Eq)
+priv struct VoiceCursor {
+    priv speaker_id: u64 = 0
+    priv seq: u16 = 0
+    priv timestamp_48k: u32 = 0
+}
+
+priv fn voice_cursor(frame: VoiceFrame) -> VoiceCursor {
+    VoiceCursor { speaker_id: frame.speaker_id, seq: frame.seq, timestamp_48k: frame.timestamp_48k }
+}
+
+/// Derive signed frame distance from the longer wrapping sample clock.
+/// The sequence must agree modulo 65536, even for an earlier arrival.
+priv fn voice_offset(cursor: VoiceCursor, frame: VoiceFrame) -> Option<i64> {
+    if frame.speaker_id != cursor.speaker_id { return .None }
+    let samples = frame.timestamp_48k.wrapping_sub(cursor.timestamp_48k).cast_signed().to_i64()
+    let stride = VOICE_SAMPLES_PER_FRAME.to_i64()
+    if samples % stride != 0 { return .None }
+    let offset = samples / stride
+    if (offset.cast_unsigned() & 0xFFFF).to_u16() != seq_distance(frame.seq, cursor.seq) { return .None }
+    .Some(offset)
+}
+
 /// Adaptive ordered jitter buffer for 20 ms Opus VoIP frames with 16-bit sequence
 /// wraparound handling, late/duplicate rejection, and missing-frame PLC signaling.
 pub struct VoiceJitterBuffer {
     priv min_delay_frames: u64
     priv max_delay_frames: u64
     priv target_delay_frames: u64
-    priv primed: bool = false
-    priv next_playout_seq: u16 = 0
-    priv next_timestamp_48k: u32 = 0
+    priv phase: VoicePhase = .Empty
+    priv cursor: VoiceCursor = VoiceCursor {}
+    priv consecutive_misses: u64 = 0
+    priv recovery_probe: Option<VoiceCursor> = .None
     priv frames: Vec<VoiceFrame> = []
     priv transit_init: bool = false
-    priv last_transit_ms: f64 = 0.0
+    priv last_arrival_ms: f64 = 0.0
+    priv last_timestamp_48k: u32 = 0
     priv jitter_ms: f64 = 0.0
     priv received: u64 = 0
     priv played: u64 = 0
@@ -230,16 +267,42 @@ pub fn VoiceJitterBuffer.stats(jb: VoiceJitterBuffer) -> VoiceJitterStats {
     }
 }
 
-priv fn sort_voice_frames_wrap(mut frames: Vec<VoiceFrame>) -> () {
-    frames.sort_by { a, b =>
-        if a.seq == b.seq {
-            .Equal
-        } else if seq_greater_than(b.seq, a.seq) {
-            .Less
-        } else {
-            .Greater
-        }
+/// Initial priming can accept earlier arrivals while the entire queue
+/// still fits in one reorder window. Once playout starts the floor is fixed.
+priv fn can_prepend_voice(jb: VoiceJitterBuffer, frame: VoiceFrame) -> bool {
+    if jb.phase != .Priming { return false }
+    let newest = jb.frames[jb.frames.len() - 1].timestamp_48k
+    let span = newest.wrapping_sub(frame.timestamp_48k).to_u64()
+    span <= VOICE_REORDER_FRAMES * VOICE_SAMPLES_PER_FRAME.to_u64()
+}
+
+/// Retire the old queue before duplicate detection on the new timeline.
+priv fn resume_voice_stream(mut jb: VoiceJitterBuffer, frame: VoiceFrame) -> () {
+    jb.dropped_late += jb.frames.len()
+    jb.frames.clear()
+    jb.cursor = voice_cursor(frame)
+    jb.phase = .Refilling
+    jb.consecutive_misses = 0
+    jb.transit_init = false
+    jb.jitter_ms = 0.0
+    jb.target_delay_frames = jb.min_delay_frames
+}
+
+/// RFC 3550 interarrival jitter using only accepted packets.
+priv fn record_voice_arrival(mut jb: VoiceJitterBuffer, timestamp_48k: u32, arrival_ms: f64) -> () {
+    if jb.transit_init {
+        let samples = timestamp_48k.wrapping_sub(jb.last_timestamp_48k).cast_signed()
+        let sent_delta_ms = samples.to_f64() * 1000.0 / VOICE_SAMPLE_RATE_HZ.to_f64()
+        let d = std.f64.abs((arrival_ms - jb.last_arrival_ms) - sent_delta_ms)
+        jb.jitter_ms += (d - jb.jitter_ms) / 16.0
+        let needed = std.f64.ceil(2.0 * jb.jitter_ms / VOICE_FRAME_DURATION_MS.to_f64())
+        jb.target_delay_frames = std.f64.clamp(
+            needed, jb.min_delay_frames.to_f64(), jb.max_delay_frames.to_f64(),
+        ).to_u64()
     }
+    jb.transit_init = true
+    jb.last_arrival_ms = arrival_ms
+    jb.last_timestamp_48k = timestamp_48k
 }
 
 /// Submit an arriving Opus `VoiceFrame` at wall-clock `arrival_ms`.
@@ -251,110 +314,78 @@ pub fn VoiceJitterBuffer.push(
         fail .Invalid { field: "voice.arrival_ms" }
     }
     jb.received += 1
-
-    // Update RFC 3550 interarrival jitter and adapt target playout delay smoothly.
-    let sent_ms = (frame.timestamp_48k.to_f64() * 1000.0) / VOICE_SAMPLE_RATE_HZ.to_f64()
-    let transit = arrival_ms - sent_ms
-    if !jb.transit_init {
-        jb.transit_init = true
-        jb.last_transit_ms = transit
-    } else {
-        let d = std.f64.abs(transit - jb.last_transit_ms)
-        jb.last_transit_ms = transit
-        jb.jitter_ms = jb.jitter_ms + (d - jb.jitter_ms) / 16.0
-        let needed_frames = std.f64.ceil((2.0 * jb.jitter_ms) / VOICE_FRAME_DURATION_MS.to_f64()).to_u64()
-        let desired = std.num.clamp(
-            std.num.max(jb.min_delay_frames, needed_frames),
-            jb.min_delay_frames,
-            jb.max_delay_frames,
-        )
-        jb.target_delay_frames = desired
+    if jb.phase == .Empty {
+        jb.cursor = voice_cursor(frame)
+        jb.phase = .Priming
     }
 
-    // Reject late frames once playout has started, or wildly far-future sequence jumps
-    // beyond the bounded reorder horizon (prevents 16-bit wraparound sort cycles).
-    let max_ahead: u16 = (MAX_VOICE_JITTER_CAPACITY * 4).to_u16()
-    if jb.primed {
-        if seq_greater_than(jb.next_playout_seq, frame.seq) {
-            jb.dropped_late += 1
-            return .DroppedLate
-        }
-        if frame.seq != jb.next_playout_seq && seq_distance(frame.seq, jb.next_playout_seq) > max_ahead {
-            jb.dropped_overflow += 1
-            return .DroppedOverflow
-        }
-    } else if !jb.frames.is_empty() {
-        let anchor = jb.frames[0].seq
-        let d_fwd = seq_distance(frame.seq, anchor)
-        let d_bwd = seq_distance(anchor, frame.seq)
-        if d_fwd > max_ahead && d_bwd > max_ahead {
-            jb.dropped_overflow += 1
-            return .DroppedOverflow
-        }
+    let offset = voice_offset(jb.cursor, frame)
+    if offset is .Some(distance) && distance < 0 && !can_prepend_voice(jb, frame) {
+        jb.dropped_late += 1
+        return .DroppedLate
     }
 
-    // Reject duplicate sequence numbers.
-    for existing in jb.frames {
-        if existing.seq == frame.seq {
-            jb.dropped_duplicate += 1
-            return .DroppedDuplicate
-        }
-    }
-
-    if jb.frames.len() >= MAX_VOICE_JITTER_CAPACITY {
+    // Playout can move a confirmation inside the ordinary reorder window.
+    // Check it against the probe before admitting it to the old queue.
+    if jb.recovery_probe is .Some(probe) && voice_offset(probe, frame) == .Some(1) {
+        resume_voice_stream(mut jb, frame)
+    } else if (offset ?? std.i64.MAX) > VOICE_REORDER_FRAMES.to_i64() {
+        if offset.is_some() { jb.recovery_probe = .Some(voice_cursor(frame)) }
         jb.dropped_overflow += 1
         return .DroppedOverflow
     }
 
-    jb.frames.push(frame.clone())
-    sort_voice_frames_wrap(mut jb.frames)
+    // All admitted timestamps are now in one small, unambiguous window.
+    let index: u64 = 0
+    for existing in jb.frames {
+        let delta = existing.timestamp_48k.wrapping_sub(frame.timestamp_48k).cast_signed()
+        if delta == 0 {
+            jb.dropped_duplicate += 1
+            return .DroppedDuplicate
+        }
+        if delta > 0 { break }
+        index += 1
+    }
+    if jb.frames.len() >= MAX_VOICE_JITTER_CAPACITY {
+        jb.dropped_overflow += 1
+        return .DroppedOverflow
+    }
+    jb.frames.insert(index, frame.clone()) catch { _ => fail .OutOfRange }
+    if index == 0 && jb.phase == .Priming { jb.cursor = voice_cursor(frame) }
+    jb.recovery_probe = .None
+    record_voice_arrival(mut jb, frame.timestamp_48k, arrival_ms)
     .Buffered
 }
 
 /// Pop the next 20 ms playout frame, emitting `.Buffering` while priming or
 /// `.PacketLossConcealment` when the expected sequence number is missing.
 pub fn VoiceJitterBuffer.pop_playout(mut jb: VoiceJitterBuffer) -> VoicePlayoutDecision {
-    if !jb.primed {
-        if jb.frames.len() < jb.target_delay_frames {
-            return .Buffering
-        }
-        jb.primed = true
-        jb.next_playout_seq = jb.frames[0].seq
-        jb.next_timestamp_48k = jb.frames[0].timestamp_48k
+    if jb.phase != .Playing {
+        if jb.frames.len() < jb.target_delay_frames { return .Buffering }
+        jb.cursor = voice_cursor(jb.frames[0])
+        jb.phase = .Playing
     }
 
-    let expected_seq = jb.next_playout_seq
-    let expected_ts = jb.next_timestamp_48k
-
-    // Drop any stray frames that fell behind next_playout_seq.
-    while !jb.frames.is_empty() && seq_greater_than(expected_seq, jb.frames[0].seq) {
-        let rest = Vec.with_capacity<VoiceFrame>(jb.frames.len() - 1)
-        for i in 1u64..jb.frames.len() {
-            rest.push(jb.frames[i].clone())
-        }
-        jb.frames = move rest
-        jb.dropped_late += 1
-    }
-
-    if !jb.frames.is_empty() && jb.frames[0].seq == expected_seq {
-        let out = jb.frames[0].clone()
-        let rest = Vec.with_capacity<VoiceFrame>(jb.frames.len() - 1)
-        for i in 1u64..jb.frames.len() {
-            rest.push(jb.frames[i].clone())
-        }
-        jb.frames = move rest
-        jb.next_playout_seq = seq_wrapping_add(expected_seq, 1)
-        jb.next_timestamp_48k = out.timestamp_48k.wrapping_add(VOICE_SAMPLES_PER_FRAME)
+    // Playback and concealment both advance exactly one slot. A payload
+    // can never move the cursor back or set the clock for a later slot.
+    let expected = jb.cursor
+    jb.cursor.seq = seq_wrapping_add(expected.seq, 1)
+    jb.cursor.timestamp_48k = expected.timestamp_48k.wrapping_add(VOICE_SAMPLES_PER_FRAME)
+    if !jb.frames.is_empty() && voice_cursor(jb.frames[0]) == expected &&
+        (try jb.frames.remove(0)) is .Ok(out) {
+        jb.consecutive_misses = 0
         jb.played += 1
         return .Frame(move out)
     }
 
-    jb.next_playout_seq = seq_wrapping_add(expected_seq, 1)
-    jb.next_timestamp_48k = expected_ts.wrapping_add(VOICE_SAMPLES_PER_FRAME)
     jb.plc_frames += 1
+    jb.consecutive_misses += 1
+    if jb.frames.is_empty() && jb.consecutive_misses >= jb.target_delay_frames {
+        jb.phase = .Refilling
+    }
     .PacketLossConcealment {
-        expected_seq,
-        expected_timestamp_48k: expected_ts,
+        expected_seq: expected.seq,
+        expected_timestamp_48k: expected.timestamp_48k,
     }
 }
 
