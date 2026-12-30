@@ -133,6 +133,10 @@ Run `blood --frozen test pkg/cli/sop_identity_tests.blood` to compare a refined 
 
 Run `blood --frozen test pkg/cli/light_plate_tests.blood` to project a small emissive solid through GLB, the [CPU path tracer](../render/README.md#cpu-materials-and-light-transport), a mixed-precision EXR and the compositor. The test checks linear values above one before the preview curve.
 
+## Measure a change of contact islands
+
+The [2D island trials](torture_islands.blood) simulate eight worlds for five seconds each at 240 Hz. [Independent checks](torture_islands_metrics.blood) traverse the contact and joint graphs, track feature IDs and check each color batch for conflicting writes. The worlds include two opposing orbits, a closing bridge, a cut link, collective sleep, a wake impulse, a rotating capsule, a 40 m/s projectile and a 32-spoke hub. Compare impact times with continuous relative travel or the root of the swept blade distance. [Replay data](torture_islands_record.blood) binds each tick to the drive, body states, topology and impulses. The [device input](torture_islands_device.blood) contains the drive and the unsolved world.
+
 ## Reproduce the Helio CPU regression
 
 Run `./floki helio out-helio` with a **new directory**. The [recipe](helio.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.
