@@ -8,7 +8,7 @@ Run `blood --frozen test pkg/ink pkg/visibility` for the CPU contract. Device va
 
 ## GPU execution
 
-Build [Coverage](coverage.blood) from the same compiled path order and expanded segments used for color. Call `begin_path` for every path including clips, append each accepted edge, then check `balanced()`. Keep the resulting words resident through visibility and the final raster. The camera, slot and clip directory belongs to a single gate.
+Build [Coverage](coverage.blood) from the same compiled path order and expanded segments used for color. Call `begin_path` for every path including clips, append each accepted edge, then check `balanced()`. Keep the resulting words resident through visibility and the final raster. Each 16 by 16 tile has independent coverage and outline chains. Primitives outside the authored patch stay ineligible, even when two folds share a chart. The camera, slot and clip directory belongs to a single gate.
 
 Use `floki_visibility.hlsl_visibility(ray_query)` or `floki_visibility.metal_visibility()` for depth and `hlsl_raster()` or `metal_raster()` for color. Supply the immutable coverage buffer on D3D12 t2 for visibility and t5 for raster, with the evidence UAV at u5 in both. On Metal the buffer pair uses 3 and 4 for visibility and 6 and 7 for raster. Allocate four evidence words per pixel plus one word per path per selected pixel. The first four coverage words select x, y, width and height in pixels for per-path masks. Zero extent disables per-path recording.
 
