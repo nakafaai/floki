@@ -1,0 +1,225 @@
+namespace floki_deformable
+
+// Cross-compiled scalar schema. Bind the entire drive table and the chunk's
+// starting sample read-only. Only a barrier-completed previous slice of
+// history may be read. There is one lane per column, not per vertex.
+priv const LAYER_KERNEL: str = """
+#if LAYER_METAL
+#include <metal_stdlib>
+using namespace metal;
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+#endif
+
+struct LayerSite {
+    float x, y, z, kg;
+    float primary, secondary, foundation;
+    uint pinned;
+};
+
+struct LayerDrive {
+    float stroke, return_stroke, pressure;
+    uint tick;
+};
+
+struct LayerSample {
+    float offset, speed, reaction;
+    uint tick;
+};
+
+struct LayerPass {
+    uint width, height, leaves, tick;
+    uint first;
+    float pitch, warp, weft;
+};
+
+float layer_curvature(uint leaves, float4 x, float4 step_dir, float4 rest, float alpha) {
+    float curvature = 0.0f;
+    for (uint j = 0u; j < leaves; ++j) {
+        curvature += step_dir[j] * step_dir[j];
+        if (j + 1u < leaves) {
+            float delta = step_dir[j+1u] - step_dir[j];
+            float gap = rest[j] + (x[j+1u] - x[j]) + min(0.0f, alpha * delta);
+            if (gap <= 0.0f) return 3.4e38f;
+            if (gap < 0.12f) {
+                float u = gap / 0.12f;
+                float second = -2.0f * log(u) + (1.0f-u) * (1.0f+3.0f*u)/(u*u);
+                curvature += 0.1f * second * delta * delta;
+            }
+        }
+    }
+    return curvature;
+}
+
+struct LayerSolution {
+    float4 x;
+    float4 force;
+    uint valid;
+};
+
+LayerSolution layer_solve(uint leaves, float4 start, float4 target, float4 rest, bool pinned) {
+    LayerSolution result = {target, float4(0.0f,0.0f,0.0f,0.0f), 1u};
+    bool contact = false;
+    for (uint j = 0u; j + 1u < leaves; ++j) {
+        if (!(rest[j] + (start[j+1u] - start[j]) > 0.0f)) result.valid = 0u;
+        if (rest[j] + (target[j+1u] - target[j]) < 0.12f) contact = true;
+    }
+    if (!contact || result.valid == 0u) return result;
+    result.valid = 0u;
+    if (pinned) return result;
+    float4 x = start;
+    for (uint iter = 0u; iter < 16u; ++iter) {
+        float4 diagonal = float4(1.0f,1.0f,1.0f,1.0f);
+        float4 coupling = float4(0.0f,0.0f,0.0f,0.0f);
+        float4 rhs = coupling;
+        float norm = 0.0f;
+        for (uint j = 0u; j < leaves; ++j) {
+            rhs[j] += target[j] - x[j];
+            if (j + 1u < leaves) {
+                result.force[j] = 0.0f;
+                float gap = rest[j] + (x[j+1u] - x[j]);
+                if (!(gap > 0.0f)) return result;
+                if (gap < 0.12f) {
+                    float u = gap / 0.12f;
+                    float om = 1.0f - u;
+                    float log_u = log(u);
+                    result.force[j] = 0.012f * om * (om/u - 2.0f * log_u);
+                    rhs[j] -= result.force[j];
+                    rhs[j+1u] += result.force[j];
+                    coupling[j] = 0.1f * (-2.0f * log_u + om * (1.0f + 3.0f*u)/(u*u));
+                    diagonal[j] += coupling[j];
+                    diagonal[j+1u] += coupling[j];
+                }
+            }
+            norm = max(norm, abs(rhs[j]));
+        }
+        if (norm <= 0.0000005f) {
+            result.x = x;
+            result.valid = 1u;
+            return result;
+        }
+        float4 direction = rhs;
+        for (uint rowIndex = 1u; rowIndex < leaves; ++rowIndex) {
+            float scale = coupling[rowIndex-1u] / diagonal[rowIndex-1u];
+            diagonal[rowIndex] -= scale * coupling[rowIndex-1u];
+            direction[rowIndex] += scale * direction[rowIndex-1u];
+        }
+        float slope = 0.0f;
+        float alpha = 1.0f;
+        for (uint k = 0u; k < leaves; ++k) {
+            uint j = leaves - 1u - k;
+            if (k > 0u) direction[j] += coupling[j] * direction[j+1u];
+            direction[j] /= diagonal[j];
+            slope += direction[j] * rhs[j];
+            if (k > 0u) {
+                float closing = direction[j] - direction[j+1u];
+                float gap = rest[j] + (x[j+1u] - x[j]);
+                if (closing > 0.0f) alpha = min(alpha, 0.9f * gap / closing);
+            }
+        }
+        bool accepted = false;
+        for (uint back = 0u; back < 16u; ++back) {
+            if (alpha * layer_curvature(leaves, x, direction, rest, alpha) <= 1.9998f * slope) {
+                x += alpha * direction;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5f;
+        }
+        if (!accepted) return result;
+    }
+    return result;
+}
+
+#if LAYER_METAL
+kernel void floki_layer_step(
+    constant LayerPass& job [[buffer(0)]],
+    device const LayerSite* sites [[buffer(3)]],
+    device const LayerDrive* drives [[buffer(4)]],
+    device const LayerSample* initial [[buffer(5)]],
+    device LayerSample* history [[buffer(6)]],
+    uint lane [[thread_position_in_grid]]) {
+#else
+cbuffer LayerConstants : register(b0) { LayerPass job; };
+StructuredBuffer<LayerSite> sites : register(t0);
+StructuredBuffer<LayerDrive> drives : register(t1);
+StructuredBuffer<LayerSample> initial : register(t2);
+RWStructuredBuffer<LayerSample> history : register(u0);
+
+[numthreads(64, 1, 1)]
+void floki_layer_step(uint3 tid : SV_DispatchThreadID) {
+    uint lane = tid.x;
+#endif
+    uint stride = job.width * job.height;
+    if (lane >= stride || job.leaves < 2u || job.leaves > 4u ||
+        job.first < 1u || job.tick < job.first || job.tick - job.first >= 32u || job.tick > 1200u) return;
+    uint n = stride * job.leaves;
+    uint base = (job.tick - job.first) * n;
+    uint col = lane % job.width;
+    uint row = lane / job.width;
+    LayerDrive drive = drives[job.tick - 1u];
+    float4 start = float4(0.0f,0.0f,0.0f,0.0f);
+    float4 target = start;
+    float4 rest = start;
+    float4 old = start;
+    bool ok = drive.tick == job.tick;
+    for (uint j = 0u; j < job.leaves; ++j) {
+        uint i = lane + j * stride;
+        LayerSite site = sites[i];
+        LayerSample last;
+        if (base == 0u) last = initial[i];
+        else last = history[base-n+i];
+        float d = last.offset;
+        old[j] = d;
+        start[j] = d/job.pitch;
+        float stroke = site.primary * drive.stroke + site.secondary * drive.return_stroke;
+        float predicted = stroke;
+        if (site.pinned == 0u) {
+            float warp = 0.0f;
+            float weft = 0.0f;
+            if (base == 0u) {
+                if (col > 0u) warp += initial[i-1u].offset - d;
+                if (col+1u < job.width) warp += initial[i+1u].offset - d;
+                if (row > 0u) weft += initial[i-job.width].offset - d;
+                if (row+1u < job.height) weft += initial[i+job.width].offset - d;
+            } else {
+                uint p = base - n + i;
+                if (col > 0u) warp += history[p-1u].offset - d;
+                if (col+1u < job.width) warp += history[p+1u].offset - d;
+                if (row > 0u) weft += history[p-job.width].offset - d;
+                if (row+1u < job.height) weft += history[p+job.width].offset - d;
+            }
+            float wind = site.primary * drive.pressure * job.pitch * job.pitch / (57600.0f * site.kg);
+            predicted = d + last.speed * (0.8f/240.0f) + job.warp*warp + job.weft*weft
+                      + site.foundation * (stroke-d) + wind;
+        }
+        target[j] = predicted/job.pitch;
+        ok = ok && last.tick == job.tick - 1u && isfinite(d) && isfinite(last.speed)
+             && isfinite(last.reaction) && last.reaction >= 0.0f && isfinite(predicted);
+        if (j > 0u) rest[j-1u] = (site.z - sites[i-stride].z)/job.pitch - 0.02f;
+    }
+    LayerSolution solved = layer_solve(job.leaves, start, target, rest, sites[lane].pinned != 0u);
+    for (uint leaf = 0u; leaf < job.leaves; ++leaf) {
+        uint i = lane + leaf * stride;
+        LayerSample state;
+        state.offset = solved.x[leaf] * job.pitch;
+        state.speed = (state.offset - old[leaf]) * 240.0f;
+        state.reaction = solved.force[leaf] * (sites[i].kg * 57600.0f * job.pitch);
+        state.tick = ok && solved.valid == 1u && isfinite(state.speed) && isfinite(state.reaction)
+                   ? job.tick : 0xffffffffu;
+        history[base+i] = state;
+    }
+}
+"""
+
+pub fn layer_hlsl_source() -> str {
+    let source = "#define LAYER_METAL 0\n"
+    source.push(LAYER_KERNEL.trim())
+    source
+}
+
+pub fn layer_metal_source() -> str {
+    let source = "#define LAYER_METAL 1\n"
+    source.push(LAYER_KERNEL.trim())
+    source
+}

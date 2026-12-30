@@ -12,6 +12,10 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 - **Tetrahedral soft bodies (`tet_soft.blood`):** 3D Stable Neo-Hookean FEM (`Young's modulus` Pa, `Poisson's ratio`, density `kg/m^3`, deformation gradient `F`, `J = det(F)`, shifted Lame parameters `mu`/`lambda`) with implicit projected-Newton integration, strict inversion protection (`det(F) > 0`), volume preservation, and `floki_sim_core` barrier contact + two-way `CouplingImpulse` emission on `PhysicsChannel.SoftBody`.
 - **Cosserat elastic rod hair and fur (`cosserat_hair.blood`):** unit-quaternion Cosserat rod segments with stretch/shear and Darboux bend/twist stiffness, kinematic moving root attachment, aerodynamic drag, wetness mass scaling, solid obstacle barrier contact, and two-way `CouplingImpulse` emission on `PhysicsChannel.Hair`.
 
+## Solve transverse cloth contact
+
+A [layer grid](layer.blood) tracks normal motion on registered material charts. Fixed folds and opposing panels share a contact normal. The solve preserves sheet ordering and limits stretch on each link. It assumes correspondence in the tangent plane, so it cannot model arbitrary sliding. The [device kernels](layer_kernels.blood) advance one tick at a time and preserve the last completed state across batches.
+
 ## Physical seam tearing
 
 [`IpcCloth.step_tick`](ipc_cloth.blood) solves at 240 Hz. Every substep interpolates pins from their positions at the start of the tick. The solver checks the prescribed segment before the Newton solve, including motion between clear endpoints. If continuous collision detection cannot certify the full pin path, the tick fails with `ipc_cloth.pin_path`. The solver computes swept bounds and contact margins in binary64, then rounds the bounds outward for the binary32 [sort-and-sweep pass](../sim_core/broadphase.blood). The crossing count at tick boundaries computes fresh bounds from the current vertices.
