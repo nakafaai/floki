@@ -44,6 +44,10 @@ Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a wo
 
 In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
 
+## Replay decisions through a camera
+
+The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
+
 ## Replay Tide Tower offline
 
 Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
@@ -51,6 +55,10 @@ Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. 
 ## Return through the aqueduct
 
 The [aqueduct route](proof_aqueduct.blood) uses held movement and separate jump and use presses. Pick up the boots to clear the gate, cross the chunk boundary and light the beacon. Without the pickup, the moving gate blocks the crossing. The [checkpoint tests](proof_aqueduct_tests.blood) reload the tile map and player at tick 800 and replay the final 400 ticks, including the return across the seam.
+
+## Follow the harbor crossing
+
+The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the runway to the escort. The [four exposure times](showcase_play_convoy_shutter.blood) resolve the decision, bank and rendezvous between the 30 Hz knots. The trainer uses recorded thrust to set propeller pitch, with a 2,110 rpm governor for shaft rotation. The [escort](showcase_play_convoy_escort.blood) runs on the same displaced water surface as its wake.
 
 ## Stage multi-platform exports offline
 
@@ -106,6 +114,10 @@ Run `./floki forge example beam` to print the calibration input and `./floki stu
 ## Reroute a district workforce
 
 In the [district simulation](proof_delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof_delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof_delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
+
+## Watch the district crossing
+
+The [district shot](showcase_play_delta.blood) follows a closing drawbridge, traffic diversion and construction. The [10,000 foil couriers](showcase_play_delta_couriers.blood) use the recorded positions on the harbor plan. Fixed flight levels separate couriers sharing a location. The vertical spacing belongs to the view and has no effect on travel time or staffing.
 
 ## Inspect a forest take
 
