@@ -104,6 +104,10 @@ Use the [CLI build plans](../cli/README.md#prepare-and-audit-an-offline-compute-
 
 Use a new directory per compilation. Two distinct programs can share an interface. The receipt identifies the supplied bytes and cannot prove that a given compiler produced them together. Keep the toolchain version and independent validator results. DXIL needs DXV, and generated Metal source still needs an Apple build. No device is opened.
 
+## Sparse continuum checks
+
+The [admission checks](continuum/admission.blood) validate signed tile adjacency and point or gas uploads. The [endpoint reader](continuum/observations.blood) checks identity, mass and relevant pressure or tracer budgets. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/gpu/continuum` to exercise damaged links, lost smoke, invalid venting and false combustion reports.
+
 ## Bake normals and occlusion offline
 
 Use the [texture kernel](bake_slang.blood) with `floki shader-plan bake TARGET`. The [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) accepts `spirv`, `dxil` and `msl`. Its [layout checker](kernel_layout.blood) requires the same constant record, row types, register numbers, access modes and 64 by 1 by 1 group in each target's reflection. The three targets share a single source. Always run DXV on DXIL. Metal source needs an Apple compiler and a device check.
