@@ -28,21 +28,21 @@ The [issuer](grants.blood) signs grants using the operator-selected `ed25519` or
 
 ## Review a production still on Windows
 
-Reserve the D3D12 adapter first. Use a private, local, writable directory for the state and a fresh grant file. From the reviewed repository root, start the exact executable approved by the build owner. Supply its full path and lowercase SHA-256 digest. The executable and the reviewed package lock are checked before the [device worker](../cli/companion/producer.blood) starts.
+Reserve the D3D12 adapter first. Use a private, local, writable directory for the state and a fresh grant file. From the reviewed repository root, start the exact executable approved by the build owner. Supply its full path and lowercase SHA-256 digest. The executable and the reviewed package lock are checked before the [device worker](../cli/session_cli.blood) starts.
 
 ```powershell
 & $approvedExe daemon --preview examples/room.json --name lab --port 0 --web-only --state "$private/lab" --grant-file "$private/review.json" --grant-role reviewer --enable-hardware d3d12 --build-sha256 $approvedSha256 --until-grant-removed
 ```
 
-Open the printed loopback origin in Chrome and choose the new grant file. The [live panel](live/panel.blood) authenticates requests in memory, subscribes to metadata with the last event ID and checks both the PNG and the decoded RGBA digest. The private page supports stills for the first part at 1032 by 720 pixels and 60 frames per second. It opens no game input lease. The uncredentialed shell contains no project data.
+Open the printed loopback origin in Chrome and choose the new grant file. The [live panel](viewer/transport.blood) authenticates requests in memory, subscribes to metadata with the last event ID and checks both the PNG and the decoded RGBA digest. The private page supports stills for the first part at 1032 by 720 pixels and 60 frames per second. It opens no game input lease. The uncredentialed shell contains no project data.
 
 Use the timeline or step buttons to inspect the cut at frames 59 and 60 in the example. Edit the same state through a [local session](../../docs/agent-session.md#viewport-methods). A/B compares different revisions at the same shot and frame. Select a retained picture or click a pixel to hold the picture while reviewing. **Follow latest** returns to the newest verified result.
 
-The [picker](live/picking.blood) resolves an unambiguous authored box using the original camera and packed transforms. Unknown geometry and rounded edge hits cannot establish a target. Coverage and transparency can make a result ambiguous. The browser sends the displayed position and size. The host chooses the target, records its world hit, and computes a lossless crop around the source footprint with a 32-pixel margin. A save is idempotent by author and operation ID. The [feedback ledger](live/feedback.blood) uses the displayed revision for the source and checks the current revision when committing.
+The [picker](picking.blood) resolves an unambiguous authored box using the original camera and packed transforms. Unknown geometry and rounded edge hits cannot establish a target. Coverage and transparency can make a result ambiguous. The browser sends the displayed position and size. The host chooses the target, records its world hit, and computes a lossless crop around the source footprint with a 32-pixel margin. A save is idempotent by author and operation ID. The [feedback ledger](pins.blood) uses the displayed revision for the source and checks the current revision when committing.
 
 ### Restart and failure
 
-Keep the original world, lock, journal, `<state>.viewport.json`, `<state>.viewport.json.frames/` and `<state>.review-pins.json` together. The [archive](live/archive.blood) retains raw readbacks, PNGs, camera and slot data under opaque receipt IDs. Older unpinned stills may expire after 16 entries. The hard limit is 128 pictures. A full history that cannot safely retire an entry holds the last verified picture.
+Keep the original world, lock, journal, `<state>.viewport.json`, `<state>.viewport.json.frames/` and `<state>.review-pins.json` together. The [archive](viewport_index.blood) retains raw readbacks, PNGs, camera and slot data under opaque receipt IDs. Older unpinned stills may expire after 16 entries. The hard limit is 128 pictures. A full history that cannot safely retire an entry holds the last verified picture.
 
 With `--until-grant-removed`, remove the local grant file to end the review. The listener stops accepting work, drains the current submission and closes the device. Wait for the process to exit before releasing the device. Restart from the same world and state using a new grant file. A new process rotates the scope and reports a recovery gap. It reads the previous verified image, checks the exact input prefix and replays the committed journal. The replacement becomes current only after successful readback and index verification. If the candidate executable fails validation, relaunch the last approved executable with its original digest. Never reuse the old bearer or share this state with another project.
 

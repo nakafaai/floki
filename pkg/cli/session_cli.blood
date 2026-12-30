@@ -255,6 +255,150 @@ priv fn companion_setup(cli: SessionCli, max_requests: u64)
     (cfg, state, host)
 }
 
+// The operator starts a pinned executable from the reviewed checkout.
+// The HTTP peer can select a frame, never a build, path, adapter or world.
+priv struct ReviewProject {
+    priv source: str
+    priv journal: str
+    priv lock_digest: str
+    priv build: str
+    priv source_blake3: str
+    priv baseline: AgentSession
+    priv committed: AgentSession
+}
+
+priv fn review_project(cli: SessionCli, source_blake3: str) -> ReviewProject
+    needs { std.sys.Fs, std.sys.Env } fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    if !(std.os.target() is .Windows) || cli.device != "d3d12" { fail .Unsupported { feature: "review device" } }
+    let path = std.os.argv0_bytes()
+    let .Some(exe) = path else { fail .Invalid { field: "review.executable" } }
+    let file = std.sys.Fs.read_regular_bounded_nofollow(exe.to_str()?, 268_435_456)?
+    if floki_verify.origin_digest(file.view_of()) != cli.build_sha256 { fail .Invalid { field: "review.build" } }
+    let lock = std.sys.Fs.read_regular_bounded_nofollow("package.lock", SESSION_MAX_INPUT)?
+    if grant_blob("package.lock") != .Some(candidate_blob(lock.view_of())) { fail .Invalid { field: "review.lock" } }
+    let (baseline, digest) = session_source(cli.name, cli.source, cli.read_only)?
+    if source_blake3 != digest { fail .Invalid { field: "review.source" } }
+    let committed = baseline.clone()
+    session_resume(mut committed, cli.state)?
+    if floki_companion.load_viewport_index(floki_companion.viewport_index_path(cli.state))? is .Some(index) {
+        verify_review_history(committed, index)?
+    }
+    ReviewProject {
+        committed: move committed, source: cli.source.clone(), journal: cli.state.clone(), build: cli.build_sha256.clone(),
+        lock_digest: floki_verify.origin_digest(lock.view_of()), source_blake3: digest, baseline: move baseline,
+    }
+}
+
+priv fn draw_review(project: ReviewProject, editor: AgentSession, demand: floki_companion.DrawRequest,
+    mut device: floki_gpu.GpuSession) -> floki_companion.StagedPicture
+    needs { std.sys.Fs, std.Unsafe, floki_gpu.GpuHost }
+    fails { floki_core.FlokiError, floki_gpu.GpuError, std.sys.IoError } {
+    // The device checks its own allocations again at submission. Reserve
+    // the same 128 MiB margin here plus space for the working surfaces.
+    let budget = device.budget(134_217_728)
+    budget.limit_bytes = std.num.min(budget.limit_bytes, device.dedicated_bytes())
+    let peak = device.width.to_u64() * device.height.to_u64() * 256
+    if budget.current_bytes == 0 || !budget.admits(peak) { fail .OverBudget }
+    let world = editor.world()
+    let time = floki_core.time_at(floki_core.FrameIndex { value: demand.frame }, .Fps60)?
+    let state = floki_graph.evaluate(world, 0, time)?
+    let plan = RenderPlan {
+        job: .Render, backend: device.backend, profile: .Custom { width: device.width, height: device.height },
+    }
+    let job = FrameJob { part: 0, index: state.shot_index, time }
+    // A seek can go backwards or cross a cut. Rebuild simulation from its
+    // authored seed, using the exact same scene request as offline render.
+    let sim = Simulation {}
+    let req = scene_request(world, plan, job, mut sim)?
+    let renderer = floki_render.NprRenderer.prepare(req)?
+    let start = std.perf.now_ns()
+    renderer.gpu_submit(mut device)?
+    let pixels = renderer.readback(mut device)?
+    let elapsed = std.perf.now_ns() - start
+    let capture = record_readback(world, req, pixels.view_of(), .None)?
+    let count = editor.records.len()
+    let sample = floki_companion.ProductionSample {
+        build: project.build.clone(), lock_digest: project.lock_digest.clone(), adapter: adapter_name(device)?,
+        backend: backend_name(device.backend), revision: editor.revision, applied_digest: editor.digest(),
+        input_digest: session_hash(editor.receipt_digest),
+        end_input: count, op_id: if count == 0 { "initial" } else { editor.records[count - 1].request.op_id.clone() },
+        elapsed, identity: move capture.identity, quality: capture.quality, budget,
+    }
+    floki_companion.stage_picture(demand, world, req, renderer, sample, pixels.view_of())?
+}
+
+priv fn commit_review(shared: std.sync.Shared<std.sync.Mutex<floki_companion.Hub>>, project: ReviewProject,
+    editor: AgentSession, move staged: floki_companion.StagedPicture)
+    -> Option<floki_companion.RetainedPicture> needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError, std.Malformed, floki_companion.AccessError } {
+    let pending = staged.retained()
+    errdefer {
+        if !editor.read_only { floki_companion.retire_picture(floki_companion.viewport_index_path(project.journal), pending) }
+    }
+    let guard: Option<std.sys.Fs.Lock> = if editor.read_only { .None } else { .Some(std.sys.Fs.lock_path(project.journal)?) }
+    defer { if move guard is .Some(lock) { std.sys.Fs.Lock.release(move lock) } }
+    session_verify_pin(editor, project.journal)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(project.source, SESSION_MAX_INPUT)?
+    if std.enc.hex_32(std.hash.blake3(raw.view_of())) != project.source_blake3 { fail .Invalid { field: "review.source" } }
+    let claimed: Option<floki_companion.StagedPicture> = .Some(move staged)
+    std.sync.Shared.with_mutex(shared, { mut hub =>
+        let .Some(picture) = claimed.take() else { return Result.Err(floki_companion.AccessError.Scope) }
+        try hub.apply_picture(move picture)
+    })?
+}
+
+priv fn review_worker(project: ReviewProject, shared: std.sync.Shared<std.sync.Mutex<floki_companion.Hub>>)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.Unsafe, floki_gpu.GpuHost }
+    fails { floki_core.FlokiError, std.sys.IoError, std.Malformed, floki_gpu.GpuError } {
+    let root = std.path.parent(project.journal) ?? "."
+    let watcher = floki_companion.InputWatch.open(root, [project.journal.clone()])?
+    defer floki_companion.InputWatch.close(move watcher)
+    let editor = project.committed.clone()
+    let device = floki_gpu.GpuSession.open(.D3D12Nvenc, 1032, 720)?
+    defer floki_gpu.GpuSession.close(move device)
+    loop {
+        if std.sync.Shared.with_mutex(shared, { mut hub => hub.review_stopped() }) { return }
+        let changed = !watcher.poll()?.is_empty()
+        let .Some(demand) = std.sync.Shared.with_mutex(shared, { mut hub => hub.next_picture(changed) }) else {
+            std.sys.Clock.sleep(std.time.millis(25))
+            continue
+        }
+        let refreshed: Option<()> = try session_refresh(mut editor, project.baseline, project.journal)
+        if refreshed.is_none() {
+            std.sync.Shared.with_mutex(shared, { mut hub => hub.hold_picture(demand.epoch, "journal") })
+            continue
+        }
+        if !std.sync.Shared.with_mutex(shared, { mut hub => hub.accept_revision(demand, editor.revision) }) { continue }
+        let staged = draw_review(project, editor, demand, mut device) catch {
+            floki_gpu.GpuError.OverBudget => {
+                std.sync.Shared.with_mutex(shared, { mut hub => hub.hold_picture(demand.epoch, "device_budget") })
+                continue
+            },
+            floki_gpu.GpuError.Unavailable => fail .Unavailable,
+            floki_gpu.GpuError.Driver { code } => fail .Driver { code },
+            _ => {
+                std.sync.Shared.with_mutex(shared, { mut hub => hub.hold_picture(demand.epoch, "draw") })
+                continue
+            },
+        }
+        let result: Option<Option<floki_companion.RetainedPicture>> = try commit_review(shared, project, editor, move staged)
+        if result.is_none() {
+            std.sync.Shared.with_mutex(shared, { mut hub => hub.hold_picture(demand.epoch, "superseded") })
+        } else if !editor.read_only && result is .Some(.Some(obsolete)) {
+            floki_companion.retire_picture(demand.index_path, obsolete)
+        }
+    }
+}
+
+priv layer NativePictureSource(project: ReviewProject): floki_companion.PictureSource needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.Unsafe } {
+    fn run(shared: std.sync.Shared<std.sync.Mutex<floki_companion.Hub>>) {
+        let result: Option<()> = provide { floki_gpu.GpuHost } { try review_worker(project, shared) }
+        if result.is_none() {
+            std.sync.Shared.with_mutex(shared, { mut hub => hub.stop_review("device") })
+        }
+    }
+}
+
 priv fn companion_run(cli: SessionCli, max_requests: u64) -> floki_companion.CompanionServerReceipt
     needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, floki_companion.CompanionClock } fails { std.sys.IoError, std.Malformed, floki_core.FlokiError } {
     let (cfg, state, host) = companion_setup(cli, max_requests)?
