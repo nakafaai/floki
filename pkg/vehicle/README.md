@@ -43,8 +43,10 @@ All vehicle domains share Floki's right-handed Y-up body frame:
 [marine.blood](marine.blood) provides pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`):
 
 - Wave surface abstraction (`WaterSurfaceSample` with height, normal, and orbital velocity) plus progressive gravity-wave helper (`plane_wave`).
-- Archimedes buoyancy `F_b = rho_water * V_submerged * g` applied at the live Center of Buoyancy for authentic metacentric roll and pitch righting torque, paired with exact waterline triangle clipping (`evaluate_submerged_triangle`, `evaluate_hull_mesh_buoyancy`).
-- Quadratic anisotropic hull drag with strong lateral keel resistance, wave re-entry slamming impact damping, wetted angular damping, and submerged propeller thrust with propwash-coupled stern rudder steering.
+- Pontoons use submerged cell volumes, anisotropic drag and entry damping. Closed, outward-wound meshes integrate signed vertical columns for volume and all three first moments. Upward buoyancy acts at the displaced-volume centroid. Mixed hulls add the two contributions, so model distinct volumes.
+- `step_with_water` samples the three corners and three edge midpoints of each triangle. Four subtriangles approximate the wave with piecewise-linear height and flow. Subdivide the hull to resolve shorter waves. `step_with_samples` accepts one sample per pontoon followed by optional groups of six per triangle (A, B, C, AB, BC, CA). Without these groups the stern sample defines uniform mesh water.
+- Mesh resistance uses leading-panel dynamic pressure at the clipped centroid, relative to local water velocity including the hull’s angular motion. Newly wet area adds normal momentum flux estimated from the previous depth on the local tangent plane. This is a panel approximation without skin friction or a wake solver.
+- Both representations support wetted angular damping, submerged propeller thrust and a propwash-coupled stern rudder.
 
 ## Verification
 
