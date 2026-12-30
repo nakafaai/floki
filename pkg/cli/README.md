@@ -40,6 +40,10 @@ Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a wo
 
 In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
 
+## Replay decisions through a camera
+
+The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
+
 ## Replay Tide Tower offline
 
 Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
