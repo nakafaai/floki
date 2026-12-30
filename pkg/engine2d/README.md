@@ -46,7 +46,19 @@ Each output row contains eight header words, 33 twelve-word bodies, 64 twelve-wo
 
 Pass the independent pre-step crossing and partner in `IslandImpact2D` to `check_island_frame` alongside the CPU tick and the row. The two fast capsule impacts require one extra microstep. The slower opposed rows meet within their ordinary substep. The checker enforces a 0.5 mm position bound and a 5 microsecond timing bound.
 
-[Readback](island_kernels_readback.blood) consumes ordered rows in a separate observation world. [The trial](../cli/torture_islands_device.blood) records the decoded FIS1 state followed by the complete raw row. A rejected row closes that trial. CPU references require their own CPU solve. The dispatch owner must separately establish adapter identity, synchronization and device execution.
+[Readback](island_kernels_readback.blood) decodes ordered rows in a separate observation world. [The trial](../cli/torture_islands_device.blood) advances an independent CPU world for verification, checks each packed row against it, and compares the exact graph and color order. The CPU verification time is separate from dispatch, synchronization and readback time. Each FIS1 record contains the decoded state followed by the complete raw row. A rejected row closes that trial. CPU references require their own CPU solve. The dispatch owner establishes adapter identity, synchronization and device execution.
+
+For the opposing rows and wall projectile, the [motion checks](../cli/torture_islands_metrics.blood) project the incoming relative velocity onto each contact normal. They apply the measured impulses to both endpoints and integrate the free and arrested portions of travel. These checks continue after impact, including the final tick.
+
+[Host precision controls](../cli/torture_islands_precision_tests.blood) separate the distance to the nearest binary32 timestamp from the error measured by advancing binary32 positions or angles. The controls use analytic geometry and no shader or device output. The 5 microsecond acceptance bound stays fixed.
+
+| Crossing | Timestamp encoding floor | Host binary32 control error |
+| --- | ---: | ---: |
+| I02 opposed rows | 4.77 ns | 3.93 microseconds |
+| I06 rotating face | 0.462 ns | 21.9 ns |
+| I07 static wall | 0.373 ns | 0.559 ns |
+
+The larger I02 error comes from repeated position rounding. The upper row starts at 0.87 m and stays between 0.5 and 1 m until impact. Each 1/480 m step rounds to 34,953 units of 2^-24 m.
 
 ## Sparse chunked tilemap and auto-tiling
 
