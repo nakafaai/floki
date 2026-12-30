@@ -381,6 +381,21 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 [`solver_ocean`](solver_ocean.blood) takes immutable drive, spectrum and hull buffers. Each of 1,200 ticks uses the same 32-byte drive view for N row groups, N column groups and one vessel group, with 64 lanes and a storage barrier per pass. Metal slots 3 to 8 correspond to `t0` through `t2` and `u0` through `u2`. Stage the history after pass 3,600. Each frame has 128 binary32 words plus N² heights. At N = 256 the readback contains 315,187,200 bytes.
 
+### Record material and vehicle motion
+
+The [host packers](../cli/torture_dynamics.blood) construct plans for `.Dxil` and `.MetalSource` from the same initial conditions. Supply the complete source from the domain package. The planner checks its identity before it accepts the input. Run `plan.validate(budget)` again against the live device budget.
+
+| Plan | Resident state and order | Observation |
+| --- | --- | --- |
+| [`solver_tet`](solver_tet.blood) | A 256-byte control row advances the force, predict and resolve stages. The node-to-corner list visits every element corner once. | Each resolved node occupies 32 bytes. A continuation uses the absolute tick of the first row. |
+| [`solver_pile`](solver_pile.blood) | One thread per independent support graph predicts the bodies from bottom to top and transfers loads in reverse order. | Each body occupies 32 bytes. Observe the link flags and shear demand together. |
+| [`solver_vehicle`](solver_vehicle.blood) | Each 32-byte drive controls a four-wheel chassis. The shader reads the world on the first tick and its preceding result thereafter. | One 576,000-byte history contains all 1,200 chassis and tire records. |
+| [`solver_dam` and `solver_plume`](solver_continuum.blood) | The dam clears the lattice, scatters, projects grid velocities and gathers. The plume alternates two gas fields. | The final 24,576 liquid points or 65,536 gas cells precede 1,200 rows of [transport observations](solver_transport.blood). |
+
+Use `plan.transport(result.readback.view_of())` after `plan.verify(result)` to obtain one [transport sample](../continuum/README.md#compute-contract) per tick. The dam reports particle and grid inventories plus the leading edge. The plume reports the fuel and soot balance, peak temperature above ambient and the highest hot, smoky layer. A missing lane, a stale tick or a change in the total without a matching source or sink rejects the history.
+
+For tetrahedra and piles, pass `true` as the fourth argument to retain the state after each tick. An endpoint costs one frame. A history costs one frame per tick, including the last. Both recorders copy each requested frame after its write barrier and keep the original device allocation for the next tick. Insufficient staging space rejects the plan before execution.
+
 ### Submit a particle batch
 
 Select `each_tick` when the order of every free slot matters. A full history checks each untouched stack entry against the preceding tick, even when a child consumes the entry. A final-only capture proves the order of newly released slots and the initial free stack if earlier ticks never spawned a particle. It cannot reconstruct an older stack after unrecorded births and deaths.

@@ -50,7 +50,7 @@ configuration. Tick `t` ends at `t / 240` seconds.
 
 ### Resident pile dispatch
 
-`pile_source(false)` emits HLSL for `cs_6_0`. `pile_source(true)` emits Metal.
+`pile_source(false)` emits HLSL for the `cs_6_6` recorder. `pile_source(true)` emits Metal.
 Both use entry `floki_pile_step`. Call `scene.validate_batch(batch)` against
 the original scene before upload. Bind the input as a read-only array of
 32-bit words at `t0` or Metal buffer 3, and the state as a writable array
@@ -64,8 +64,9 @@ contacts, transmit the reactions, test shear and propagate wake along
 the contacted chain. They take no host-solved tick data. Check each
 snapshot with `scene.unpack` and compare against the approved CPU state
 and geometry checks. The largest snapshot occupies 131,072 bytes. Stream
-snapshots in tick order to bound host memory. Shader generation and
-offline compilation do not establish device parity.
+snapshots in tick order to bound host memory. The [resident plan](../gpu/solver_pile.blood)
+can retain all 1,200 snapshots with `solver_pile(target, move input, budget, true)`. The [device tests](../cli/torture_dynamics_device_tests.blood)
+compare each captured tower and lintel state with its independent reference.
 
 ## Offline verification
 

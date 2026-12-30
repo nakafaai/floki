@@ -38,6 +38,17 @@ Select one backend and one adapter for each [run](torture_run.blood). On Windows
 
 The command writes one JSON record after the queue retires and the physical reader accepts the history. It includes the adapter, program identities, dispatch counters, submission timeline, SHA-256 of the returned bytes and the observed event tick. The strong seam has no split, so its event tick is null. A missing calibration digest means the complete run could not be mapped to the host clock. A single observation cannot establish comparative performance.
 
+## Verify device motion and final fields
+
+After `blood --frozen check`, run the [packet checks](torture_dynamics_tests.blood) on any host. The second command requires an available D3D12 or Metal device.
+
+```sh
+blood --frozen --read-only-store test --release --engine native pkg/cli/torture_dynamics_tests.blood
+blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/torture_dynamics_device_tests.blood
+```
+
+The [device tests](torture_dynamics_device_tests.blood) compare each resolved S01 node against the reference and every R01 and R07 body against the integer solve. The V01 and V02 readers reconstruct wheel contact and measure the first response from all 1,200 ticks. E01 and E02 compare [measurements](../continuum/README.md#compute-contract) at all 1,200 ticks and every byte of the final field. E01 measures the first crossing of a plane 1.2 m into the tank. E02 measures the first hot smoke at 0.4 m. Each test alters a single mass unit at tick 601 and requires the reader to reject that copy even with a correct final field. The independent replays run after device completion and never supply state to the next dispatch.
+
 ## Compare a resident cloth run
 
 Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture_device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture_timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.

@@ -7,11 +7,11 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/nakafaai/floki/releases/tag/v0.2.0"><img alt="Floki v0.2.0" src="https://img.shields.io/badge/Floki-v0.2.0-black"></a>
-  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-black"></a>
-  <a href="docs/source-boundary.md"><img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25_Pure_Blood-black"></a>
-  <a href="#platforms"><img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-black"></a>
-  <a href="#license"><img alt="MIT or Apache-2.0" src="https://img.shields.io/badge/MIT_%2F_Apache--2.0-black"></a>
+  <a href="https://github.com/nakafaai/floki/releases/tag/v0.2.0"><img alt="Floki v0.2.0" src="https://img.shields.io/badge/Floki-v0.2.0-2563eb?style=flat-square&amp;labelColor=1e40af"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img alt="Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square&amp;labelColor=9f1239"></a>
+  <a href="docs/source-boundary.md"><img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25_Pure_Blood-991b1b?style=flat-square"></a>
+  <a href="#platforms"><img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-047857?style=flat-square"></a>
+  <a href="#license"><img alt="MIT or Apache-2.0" src="https://img.shields.io/badge/MIT_%2F_Apache--2.0-4f46e5?style=flat-square"></a>
 </p>
 
 <p align="center"><strong>Agent-native procedural 3D, simulation, GPU rendering, and recorded sound in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
@@ -22,52 +22,27 @@
 
 ## Showcase
 
-<p align="center">
-  <a href="docs/showcase.md#emulsion-rescue"><img src="docs/assets/floki-signal.webp" width="800" alt="A lighthouse beam sweeps over the towline between two boats in heavy swells."></a><br>
-  <strong>Emulsion Rescue</strong> · Follow the searchlight across the swell · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K + sound</a>
-</p>
-
-### Physics
+### Games
 
 <table>
   <tr>
-    <td align="center" valign="top" width="33%">
-      <img src="docs/assets/physics/cloth-tear.webp" width="260" alt="A red and gold weave splits along the seam as the clamps pull apart."><br>
-      <strong>Cloth tear</strong>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <img src="docs/assets/physics/studio-press.webp" width="260" alt="A steel die presses a tall amber sample flat. It expands sideways, then springs upright."><br>
-      <strong>Studio Press</strong>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <img src="docs/assets/physics/ocean-bow.webp" width="260" alt="The bow of a twin-hulled boat pitches into a swell and throws up spray."><br>
-      <strong>Bow wave</strong>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" valign="top" width="33%">
-      <img src="docs/assets/physics/vehicle-brake.webp" width="260" alt="A wheel slides under hard braking as the steel skid throws sparks behind it."><br>
-      <strong>Wheel lock</strong>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <img src="docs/assets/physics/rigid-break.webp" width="260" alt="A falling load breaks a stone span and scatters chips onto the floor."><br>
-      <strong>Span fracture</strong>
-    </td>
-    <td align="center" valign="top" width="33%">
-      <img src="docs/assets/physics/spray-fan.webp" width="260" alt="A bright fan of water hits the catch plate and scatters into beads."><br>
-      <strong>Spray impact</strong>
+    <td align="center">
+      <a href="docs/showcase.md#ink-harbor"><img src="docs/assets/floki-warden.webp" width="800" alt="A masked courier in a red scarf ducks beneath a swinging block beside a painted winch."></a><br>
+      <strong>Ink Harbor</strong> · Two dodges for every turn of the winch · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4">4K MP4 with sound</a>
     </td>
   </tr>
 </table>
 
-[How the six studies work](docs/showcase.md#physics-studies) · [Capture a chapter](pkg/cli/README.md#capture-a-physics-preview) · [Original press film in 4K with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-press-4k.mp4)
+### Cinema & Stylized
 
-### Ink Harbor
-
-<p align="center">
-  <a href="docs/showcase.md#ink-harbor"><img src="docs/assets/floki-warden.webp" width="800" alt="A masked courier in a red scarf ducks beneath a swinging block beside a painted winch."></a><br>
-  Two dodges for every turn of the winch · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4">4K + sound</a>
-</p>
+<table>
+  <tr>
+    <td align="center">
+      <a href="docs/showcase.md#emulsion-rescue"><img src="docs/assets/floki-signal.webp" width="800" alt="A lighthouse beam sweeps over the towline between two boats in heavy swells."></a><br>
+      <strong>Emulsion Rescue</strong> · Follow the searchlight across the swell · <a href="https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4">4K MP4 with sound</a>
+    </td>
+  </tr>
+</table>
 
 - **One clock for picture and sound.** A 240 Hz simulation shares its timeline with the camera and 48 kHz stereo mix.
 - **Reproducible shots.** Replay a decision from its seed, inspect the camera at a cut and compare the resulting frames.

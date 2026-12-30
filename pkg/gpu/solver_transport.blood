@@ -1,0 +1,125 @@
+namespace floki_gpu
+
+/// Dam inventory is milligrams. Its front and deposited grid weights use
+/// twelve fractional bits. Plume inventory, venting and burn are summed
+/// cell densities in Q16. Heat is excess over 300 K in Q8. Height counts
+/// cell centres from one, with zero denoting no hot soot.
+@derive(Eq)
+pub struct SolverTransport {
+    pub tick: u64
+    pub inventory: u64 = 0
+    pub deposited: u64 = 0
+    pub front: u64 = 0
+    pub vented: u64 = 0
+    pub burned: u64 = 0
+    pub soot: u64 = 0
+    pub heat: u64 = 0
+    pub height: u64 = 0
+}
+
+// A lane covers 64 strided sites. The dispatch sees just the output row
+// for this tick. A stale input, skipped stripe or invalid site leaves a
+// poisoned record. No floating-point atomics participate in the reduction.
+priv fn transport_layout(lanes: u64) -> SolverResource {
+    let row = 32 * lanes
+    SolverResource {
+        name: "bands", slot: 8, stride: 32, bytes: 1200 * row, row, view: row,
+        kind: .Storage, output: true,
+    }
+}
+
+priv fn dam_band(mut sample: SolverTransport, words: [u8]) fails { SolverError } {
+    let mass = solver_word(words, 2)
+    let grid = solver_word(words, 3)
+    let front = solver_word(words, 4)
+    let speed = solver_word(words, 5)
+    let smallest = solver_word(words, 6)
+    let largest = solver_word(words, 7)
+    if mass != 64 * 15625 || grid > 24576 * 4096 || front < 4096 || front > 45 * 4096 ||
+        (sample.tick <= 48 && front > 17 * 4096) || speed > 4096 ||
+        smallest < 8192 || smallest > largest || largest > 32768 { fail .Readback }
+    sample.inventory += mass
+    sample.deposited += grid
+    sample.front = std.num.max(sample.front, front)
+}
+
+priv fn plume_band(mut sample: SolverTransport, words: [u8]) fails { SolverError } {
+    let mass = solver_word(words, 2)
+    let vented = solver_word(words, 3)
+    let burned = solver_word(words, 4)
+    let soot = solver_word(words, 5)
+    let heat = solver_word(words, 6)
+    let height = solver_word(words, 7)
+    if mass > 128 * 1048575 || vented > 64 * 1048575 || burned > 64 * 34953 ||
+        soot > (3 * burned) / 5 || 3 * burned > 5 * soot + 64 * 4 ||
+        heat > 1048575 || height > 64 || (height != 0 && heat < 2560) { fail .Readback }
+    sample.inventory += mass
+    sample.vented += vented
+    sample.burned += burned
+    sample.soot += soot
+    sample.heat = std.num.max(sample.heat, heat)
+    sample.height = std.num.max(sample.height, height)
+}
+
+priv fn transport_ticks(bands: [u8], plume: bool) -> Vec<SolverTransport> fails { SolverError } {
+    let lanes = if plume { 1024u64 } else { 384u64 }
+    if bands.len != 1200 * lanes * 32 { fail .Readback }
+    let history = Vec.with_capacity<SolverTransport>(1200)
+    let previous = 0u64
+    for i in 0u64..1200 {
+        let tick = i + 1
+        let sample = SolverTransport { tick }
+        for lane in 0..lanes {
+            let at = (lanes * i + lane) * 32
+            let row = bands[at..at + 32]
+            if solver_word(row, 0) != tick || solver_word(row, 1) != lane { fail .Readback }
+            if plume { plume_band(mut sample, row)? } else { dam_band(mut sample, row)? }
+        }
+        if plume {
+            let feed = if tick < 564 { 52u64 * 160 } else { 0u64 }
+            if previous + feed + sample.soot != sample.inventory + sample.vented + sample.burned ||
+                (feed > 0 && (sample.heat < 38400 || sample.burned == 0)) { fail .Readback }
+        } else if sample.inventory != 384000000 || sample.deposited != 24576 * 4096 {
+            fail .Readback
+        }
+        previous = sample.inventory
+        history.push(sample)
+    }
+    history
+}
+
+/// Decode the independently clocked bands from a completed transport plan.
+/// The full terminal field precedes the bands in the same readback.
+pub fn SolverPlan.transport(plan: SolverPlan, raw: [u8]) -> Vec<SolverTransport> fails { SolverError } {
+    if plan.kernels.is_empty() || plan.outputs.len() != 2 || raw.len != plan.readback_bytes { fail .Readback }
+    let plume = plan.kernels[0] == .PlumeStep
+    if !plume && plan.kernels[0] != .DamClear { fail .Schedule }
+    let start = plan.outputs[1].offset
+    let size = if plume { 65536u64 * 32 } else { 24576u64 * 80 }
+    if start != size || start >= raw.len { fail .Readback }
+    let field = raw[0..start]
+    if plume { plume_readback(plan, field)? } else { dam_readback(plan, field)? }
+    let history = transport_ticks(raw[start..], plume)?
+    let last: view SolverTransport = history[1199]
+    if plume {
+        if last.heat >= history[562].heat { fail .Readback }
+        let measured = SolverTransport { tick: 1200 }
+        for i in 0u64..65536 {
+            let row = field[i * 32..i * 32 + 32]
+            let smoke = solver_word(row, 3)
+            let heat = solver_word(row, 4)
+            measured.inventory += solver_word(row, 2) + smoke
+            measured.vented += solver_word(row, 7)
+            measured.burned += solver_word(row, 6)
+            measured.soot += 3 * solver_word(row, 6) / 5
+            measured.heat = std.num.max(measured.heat, heat)
+            if heat >= 2560 && smoke > 0 { measured.height = std.num.max(measured.height, i / 32 % 64 + 1) }
+        }
+        if measured != last { fail .Readback }
+    } else {
+        let front = 0u64
+        for i in 0u64..24576 { front = std.num.max(front, solver_word(field, i * 20 + 4)) }
+        if last.front != front { fail .Readback }
+    }
+    history
+}
