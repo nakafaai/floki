@@ -1,7 +1,7 @@
 /// Hardened Pure Blood OS dynamic loader for Khronos OpenXR 1.1 loaders
 /// (`openxr_loader.dll`, `libopenxr_loader.dylib`, `libopenxr_loader.so`) with
 /// canonical path enforcement, pre-open SHA-256 verification, post-open TOCTOU
-/// file identity checks, RAII linear library handles, and strict Khronos
+/// file identity checks, linear library handles, and strict Khronos
 /// `active_runtime.json` discovery manifest parsing.
 namespace floki_xr
 
@@ -159,27 +159,32 @@ priv fn verify_loader_with_identity(
     (canonical, verified)
 }
 
-priv fn confirm_loader_identity(
-    canonical_path: str, expected: std.sys.Stat,
-) -> () needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let after = std.sys.Fs.lstat(canonical_path)?
-    if after != expected {
-        fail .Blocked { reason: "OpenXR loader file identity changed during load" }
-    }
+/// Validation and filesystem errors that can trigger rollback after open.
+pub enum LoaderIssue {
+    Validation(Error)
+    Io(std.sys.IoError)
 }
 
-/// Linear RAII handle to a dynamically loaded OpenXR 1.1 loader library.
-/// Callers must consume it with `unload_xr_library` or the matching platform
-/// unload function.
+/// Own the OS reference before post-open checks can fail. The handle is
+/// never exposed as a usable dispatch until verification completes.
+priv linear struct XrModule {
+    handle: u64
+}
+
+pub linear struct PendingUnload {
+    pub error: Error
+    pub cause: Option<LoaderIssue>
+    priv module: XrModule
+}
+
+/// Consume the library with unload_xr_library or its platform counterpart.
 pub linear struct XrLoadedLibrary {
     pub platform: XrPlatform
-    pub dispatch: OpenXrDispatch
+    priv dispatch: OpenXrDispatch
     pub loader_sha256: str
     pub loader_path: str
-    priv module: u64
+    priv module: XrModule
 }
-
-pub fn XrLoadedLibrary.module_handle(lib: XrLoadedLibrary) -> u64 { lib.module }
 
 /// Swappable dynamic-loader service boundary enabling deterministic path,
 /// SHA-256, TOCTOU identity, and symbol-resolution testing across distinct
@@ -221,36 +226,59 @@ priv fn dynamic_resolve_loader_exports(module: u64) -> OpenXrDispatch
     }
 }
 
-/// Canonicalize, SHA-256 verify, open through `XrDynamicLoader`, confirm
-/// post-open file identity, and resolve OpenXR loader exports.
+priv fn checked_exports(
+    module: XrModule, canonical: str, expected: std.sys.Stat,
+) -> OpenXrDispatch needs { std.sys.Fs, XrDynamicLoader } fails { LoaderIssue } {
+    let after = std.sys.Fs.lstat(canonical) catch { err => fail .Io(err) }
+    if after != expected {
+        fail .Validation(.Blocked { reason: "OpenXR loader file identity changed during load" })
+    }
+    dynamic_resolve_loader_exports(module.handle) catch { err => fail .Validation(err) }
+}
+
+priv fn release_library(
+    move module: XrModule, move cause: Option<LoaderIssue>,
+) -> Result<(), PendingUnload> needs { XrDynamicLoader } {
+    if (try XrDynamicLoader.close(module.handle)) is .Err(err) {
+        return .Err(PendingUnload { error: move err, cause: move cause, module: move module })
+    }
+    let XrModule { handle: _ } = move module
+    .Ok(())
+}
+
+/// A failed post-open check raises its original error only after successful
+/// rollback. Otherwise the caller receives both errors and the live reference.
 pub fn load_xr_library(
     path: str, expected_sha256: str, platform: XrPlatform,
-) -> XrLoadedLibrary
+) -> Result<XrLoadedLibrary, PendingUnload>
     needs { std.sys.Fs, XrDynamicLoader } fails { Error, std.sys.IoError } {
     if !openxr_abi_layout_valid() { fail .Invalid { field: "xr.abi_layout" } }
     let (canonical, identity) = verify_loader_with_identity(path, expected_sha256)?
-    let module = XrDynamicLoader.open_absolute(canonical, platform)?
-    if module == 0 {
-        fail .Missing { resource: platform.library_name() }
-    }
-    errdefer { let _ = try XrDynamicLoader.close(module) }
-    confirm_loader_identity(canonical, identity)?
-    let dispatch = dynamic_resolve_loader_exports(module)?
-    XrLoadedLibrary {
-        platform,
-        dispatch,
-        loader_sha256: expected_sha256.clone(),
-        loader_path: canonical,
-        module,
+    let handle = XrDynamicLoader.open_absolute(canonical, platform)?
+    if handle == 0 { fail .Missing { resource: platform.library_name() } }
+    let module = XrModule { handle }
+    match try checked_exports(module, canonical, identity) {
+        .Ok(dispatch) => .Ok(XrLoadedLibrary {
+            platform, dispatch, loader_sha256: expected_sha256.clone(), loader_path: canonical, module: move module,
+        }),
+        .Err(cause) => match move release_library(move module, .Some(cause.clone())) {
+            .Err(retained) => .Err(move retained),
+            .Ok(_) => match cause {
+                .Validation(err) => fail err,
+                .Io(err) => fail err,
+            },
+        },
     }
 }
 
-pub fn unload_xr_library(move lib: XrLoadedLibrary) -> ()
-    needs { XrDynamicLoader } fails { Error } {
+pub fn unload_xr_library(move lib: XrLoadedLibrary) -> Result<(), PendingUnload> needs { XrDynamicLoader } {
     let XrLoadedLibrary { platform: _, dispatch: _, loader_sha256: _, loader_path: _, module } = move lib
-    if module != 0 {
-        XrDynamicLoader.close(module)?
-    }
+    release_library(move module, .None)
+}
+
+pub fn PendingUnload.retry(move pending: PendingUnload) -> Result<(), PendingUnload> needs { XrDynamicLoader } {
+    let PendingUnload { error: _, cause, module } = move pending
+    release_library(move module, move cause)
 }
 
 @target(os: "windows")
@@ -277,193 +305,154 @@ pub extern service LinuxXrLoader {
     priv fn last_error() -> Option<std.ffi.Ptr<u8>> = "dlerror"
 }
 
-priv fn win_required_export(module: u64, name: std.ffi.CStr, label: str) -> u64
-    needs { WinXrLoader } fails { Error } {
-    let fp = WinXrLoader.lookup(module, name)
-    if fp == 0 { fail .Missing { resource: "OpenXR export $label" } }
-    fp
-}
-
-priv fn win_resolve_exports(module: u64) -> OpenXrDispatch
-    needs { WinXrLoader } fails { Error } {
-    OpenXrDispatch {
-        get_instance_proc_addr: win_required_export(module, c"xrGetInstanceProcAddr", SYM_XR_GET_INSTANCE_PROC_ADDR)?,
-        create_instance: win_required_export(module, c"xrCreateInstance", SYM_XR_CREATE_INSTANCE)?,
-        destroy_instance: WinXrLoader.lookup(module, c"xrDestroyInstance"),
-        get_system: WinXrLoader.lookup(module, c"xrGetSystem"),
-        create_session: WinXrLoader.lookup(module, c"xrCreateSession"),
-        destroy_session: WinXrLoader.lookup(module, c"xrDestroySession"),
-        poll_event: WinXrLoader.lookup(module, c"xrPollEvent"),
-        begin_session: WinXrLoader.lookup(module, c"xrBeginSession"),
-        end_session: WinXrLoader.lookup(module, c"xrEndSession"),
-        wait_frame: WinXrLoader.lookup(module, c"xrWaitFrame"),
-        begin_frame: WinXrLoader.lookup(module, c"xrBeginFrame"),
-        end_frame: WinXrLoader.lookup(module, c"xrEndFrame"),
-        locate_views: WinXrLoader.lookup(module, c"xrLocateViews"),
-        sync_actions: WinXrLoader.lookup(module, c"xrSyncActions"),
-        apply_haptic_feedback: WinXrLoader.lookup(module, c"xrApplyHapticFeedback"),
-        locate_hand_joints_ext: WinXrLoader.lookup(module, c"xrLocateHandJointsEXT"),
+pub fn load_windows_xr_library(
+    path: str, expected_sha256: str,
+) -> Result<XrLoadedLibrary, PendingUnload>
+    needs { std.sys.Fs, WinXrLoader } fails { Error, std.sys.IoError } {
+    if !(std.os.target() is .Windows) { fail .Blocked { reason: "Windows host required" } }
+    if !is_windows_abs_drive_path(path) { fail .Invalid { field: "xr.loader_path" } }
+    provide { XrDynamicLoader.Windows } {
+        load_xr_library(path, expected_sha256, .WindowsX64)?
     }
 }
 
-pub fn load_windows_xr_library(path: str, expected_sha256: str) -> XrLoadedLibrary
-    needs { std.sys.Fs, WinXrLoader } fails { Error, std.sys.IoError } {
-    if !(std.os.target() is .Windows) { fail .Blocked { reason: "Windows host required for openxr_loader.dll" } }
-    if !openxr_abi_layout_valid() { fail .Invalid { field: "xr.abi_layout" } }
-    if !is_windows_abs_drive_path(path) { fail .Invalid { field: "xr.loader_path" } }
-    let (canonical, identity) = verify_loader_with_identity(path, expected_sha256)?
+pub fn unload_windows_xr_library(move lib: XrLoadedLibrary) -> Result<(), PendingUnload> needs { WinXrLoader } {
+    provide { XrDynamicLoader.Windows } {
+        unload_xr_library(move lib)
+    }
+}
+
+/// Bind the verified dynamic loader to Windows at the application FFI root.
+pub layer XrDynamicLoader.Windows: XrDynamicLoader needs { WinXrLoader } {
+    fn open_absolute(path: str, platform: XrPlatform) -> u64 fails { Error } {
+        if platform != .WindowsX64 || !(std.os.target() is .Windows) {
+            fail .Blocked { reason: "Windows x64 loader required" }
+        }
+        if !is_windows_abs_drive_path(path) { fail .Invalid { field: "xr.loader_path" } }
+        let canonical = canonical_loader_path(path)?
+        open_windows_module(canonical)?
+    }
+    fn lookup(module: u64, symbol: str) -> u64 {
+        provide { std.mem.Arena } {
+            let .Ok(name) = try std.ffi.CStr.from_str(symbol) else { return 0 }
+            WinXrLoader.lookup(module, name)
+        }
+    }
+    fn close(module: u64) fails { Error } {
+        close_windows_module(module)?
+    }
+}
+
+priv fn open_windows_module(canonical: str) -> u64 needs { WinXrLoader } fails { Error } {
     let wide = std.sys.utf8_to_utf16_nul(canonical)
     let module = WinXrLoader.load(wide.view_of(), 0, WIN_VERIFIED_LOAD_FLAGS)
     if module == 0 {
         let code = WinXrLoader.last_error()
         fail .Missing { resource: "openxr_loader.dll (Win32 error $code)" }
     }
-    errdefer { let _ = WinXrLoader.unload(module) }
-    confirm_loader_identity(canonical, identity)?
-    let dispatch = win_resolve_exports(module)?
-    XrLoadedLibrary {
-        platform: .WindowsX64,
-        dispatch,
-        loader_sha256: expected_sha256.clone(),
-        loader_path: canonical,
-        module,
-    }
+    module
 }
 
-pub fn unload_windows_xr_library(move lib: XrLoadedLibrary) -> ()
-    needs { WinXrLoader } fails { Error } {
-    let XrLoadedLibrary { platform: _, dispatch: _, loader_sha256: _, loader_path: _, module } = move lib
+priv fn close_windows_module(module: u64) needs { WinXrLoader } fails { Error } {
     if module != 0 && WinXrLoader.unload(module) == 0 {
         let code = WinXrLoader.last_error()
         fail .Invalid { field: "FreeLibrary($code)" }
     }
 }
 
-priv fn mac_required_export(module: u64, name: std.ffi.CStr, label: str) -> u64
-    needs { MacXrLoader } fails { Error } {
-    let fp = MacXrLoader.lookup(module, name)
-    if fp == 0 { fail .Missing { resource: "OpenXR export $label" } }
-    fp
-}
-
-priv fn mac_resolve_exports(module: u64) -> OpenXrDispatch
-    needs { MacXrLoader } fails { Error } {
-    OpenXrDispatch {
-        get_instance_proc_addr: mac_required_export(module, c"xrGetInstanceProcAddr", SYM_XR_GET_INSTANCE_PROC_ADDR)?,
-        create_instance: mac_required_export(module, c"xrCreateInstance", SYM_XR_CREATE_INSTANCE)?,
-        destroy_instance: MacXrLoader.lookup(module, c"xrDestroyInstance"),
-        get_system: MacXrLoader.lookup(module, c"xrGetSystem"),
-        create_session: MacXrLoader.lookup(module, c"xrCreateSession"),
-        destroy_session: MacXrLoader.lookup(module, c"xrDestroySession"),
-        poll_event: MacXrLoader.lookup(module, c"xrPollEvent"),
-        begin_session: MacXrLoader.lookup(module, c"xrBeginSession"),
-        end_session: MacXrLoader.lookup(module, c"xrEndSession"),
-        wait_frame: MacXrLoader.lookup(module, c"xrWaitFrame"),
-        begin_frame: MacXrLoader.lookup(module, c"xrBeginFrame"),
-        end_frame: MacXrLoader.lookup(module, c"xrEndFrame"),
-        locate_views: MacXrLoader.lookup(module, c"xrLocateViews"),
-        sync_actions: MacXrLoader.lookup(module, c"xrSyncActions"),
-        apply_haptic_feedback: MacXrLoader.lookup(module, c"xrApplyHapticFeedback"),
-        locate_hand_joints_ext: MacXrLoader.lookup(module, c"xrLocateHandJointsEXT"),
-    }
-}
-
-pub fn load_macos_xr_library(path: str, expected_sha256: str) -> XrLoadedLibrary
+pub fn load_macos_xr_library(
+    path: str, expected_sha256: str,
+) -> Result<XrLoadedLibrary, PendingUnload>
     needs { std.sys.Fs, MacXrLoader } fails { Error, std.sys.IoError } {
-    if !(std.os.target() is .MacOs) { fail .Blocked { reason: "macOS host required for libopenxr_loader.dylib" } }
-    if !openxr_abi_layout_valid() { fail .Invalid { field: "xr.abi_layout" } }
+    if !(std.os.target() is .MacOs) { fail .Blocked { reason: "macOS host required" } }
     if !is_posix_abs_path(path) { fail .Invalid { field: "xr.loader_path" } }
-    let (canonical, identity) = verify_loader_with_identity(path, expected_sha256)?
-    let module: u64 = provide { std.mem.Arena } {
-        let c_path = std.ffi.CStr.from_str(canonical) catch { _ => fail .Invalid { field: "xr.loader_path" } }
-        MacXrLoader.open(c_path, POSIX_RTLD_NOW | POSIX_RTLD_LOCAL_MACOS)
-    }
-    if module == 0 {
-        let _ = MacXrLoader.last_error()
-        fail .Missing { resource: "libopenxr_loader.dylib" }
-    }
-    errdefer { let _ = MacXrLoader.close(module) }
-    confirm_loader_identity(canonical, identity)?
-    let dispatch = mac_resolve_exports(module)?
-    XrLoadedLibrary {
-        platform: .MacOsArm64,
-        dispatch,
-        loader_sha256: expected_sha256.clone(),
-        loader_path: canonical,
-        module,
+    provide { XrDynamicLoader.MacOs } {
+        load_xr_library(path, expected_sha256, .MacOsArm64)?
     }
 }
 
-pub fn unload_macos_xr_library(move lib: XrLoadedLibrary) -> ()
-    needs { MacXrLoader } fails { Error } {
-    let XrLoadedLibrary { platform: _, dispatch: _, loader_sha256: _, loader_path: _, module } = move lib
-    if module != 0 && MacXrLoader.close(module) != 0 {
-        let _ = MacXrLoader.last_error()
-        fail .Invalid { field: "dlclose" }
+pub fn unload_macos_xr_library(move lib: XrLoadedLibrary) -> Result<(), PendingUnload> needs { MacXrLoader } {
+    provide { XrDynamicLoader.MacOs } {
+        unload_xr_library(move lib)
     }
 }
 
-priv fn linux_required_export(module: u64, name: std.ffi.CStr, label: str) -> u64
-    needs { LinuxXrLoader } fails { Error } {
-    let fp = LinuxXrLoader.lookup(module, name)
-    if fp == 0 { fail .Missing { resource: "OpenXR export $label" } }
-    fp
-}
-
-priv fn linux_resolve_exports(module: u64) -> OpenXrDispatch
-    needs { LinuxXrLoader } fails { Error } {
-    OpenXrDispatch {
-        get_instance_proc_addr: linux_required_export(module, c"xrGetInstanceProcAddr", SYM_XR_GET_INSTANCE_PROC_ADDR)?,
-        create_instance: linux_required_export(module, c"xrCreateInstance", SYM_XR_CREATE_INSTANCE)?,
-        destroy_instance: LinuxXrLoader.lookup(module, c"xrDestroyInstance"),
-        get_system: LinuxXrLoader.lookup(module, c"xrGetSystem"),
-        create_session: LinuxXrLoader.lookup(module, c"xrCreateSession"),
-        destroy_session: LinuxXrLoader.lookup(module, c"xrDestroySession"),
-        poll_event: LinuxXrLoader.lookup(module, c"xrPollEvent"),
-        begin_session: LinuxXrLoader.lookup(module, c"xrBeginSession"),
-        end_session: LinuxXrLoader.lookup(module, c"xrEndSession"),
-        wait_frame: LinuxXrLoader.lookup(module, c"xrWaitFrame"),
-        begin_frame: LinuxXrLoader.lookup(module, c"xrBeginFrame"),
-        end_frame: LinuxXrLoader.lookup(module, c"xrEndFrame"),
-        locate_views: LinuxXrLoader.lookup(module, c"xrLocateViews"),
-        sync_actions: LinuxXrLoader.lookup(module, c"xrSyncActions"),
-        apply_haptic_feedback: LinuxXrLoader.lookup(module, c"xrApplyHapticFeedback"),
-        locate_hand_joints_ext: LinuxXrLoader.lookup(module, c"xrLocateHandJointsEXT"),
+pub layer XrDynamicLoader.MacOs: XrDynamicLoader needs { MacXrLoader } {
+    fn open_absolute(path: str, platform: XrPlatform) -> u64 fails { Error } {
+        if platform != .MacOsArm64 || !(std.os.target() is .MacOs) {
+            fail .Blocked { reason: "macOS loader required" }
+        }
+        if !is_posix_abs_path(path) { fail .Invalid { field: "xr.loader_path" } }
+        let canonical = canonical_loader_path(path)?
+        let module = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(canonical) catch { _ => fail .Invalid { field: "xr.loader_path" } }
+            MacXrLoader.open(name, POSIX_RTLD_NOW | POSIX_RTLD_LOCAL_MACOS)
+        }
+        if module == 0 {
+            let _ = MacXrLoader.last_error()
+            fail .Missing { resource: platform.library_name() }
+        }
+        module
+    }
+    fn lookup(module: u64, symbol: str) -> u64 {
+        provide { std.mem.Arena } {
+            let .Ok(name) = try std.ffi.CStr.from_str(symbol) else { return 0 }
+            MacXrLoader.lookup(module, name)
+        }
+    }
+    fn close(module: u64) fails { Error } {
+        if MacXrLoader.close(module) != 0 {
+            let _ = MacXrLoader.last_error()
+            fail .Invalid { field: "dlclose" }
+        }
     }
 }
 
-pub fn load_linux_xr_library(path: str, expected_sha256: str) -> XrLoadedLibrary
+pub fn load_linux_xr_library(
+    path: str, expected_sha256: str,
+) -> Result<XrLoadedLibrary, PendingUnload>
     needs { std.sys.Fs, LinuxXrLoader } fails { Error, std.sys.IoError } {
-    if !(std.os.target() is .Linux) { fail .Blocked { reason: "Linux host required for libopenxr_loader.so" } }
-    if !openxr_abi_layout_valid() { fail .Invalid { field: "xr.abi_layout" } }
+    if !(std.os.target() is .Linux) { fail .Blocked { reason: "Linux host required" } }
     if !is_posix_abs_path(path) { fail .Invalid { field: "xr.loader_path" } }
-    let (canonical, identity) = verify_loader_with_identity(path, expected_sha256)?
-    let module: u64 = provide { std.mem.Arena } {
-        let c_path = std.ffi.CStr.from_str(canonical) catch { _ => fail .Invalid { field: "xr.loader_path" } }
-        LinuxXrLoader.open(c_path, POSIX_RTLD_NOW | POSIX_RTLD_LOCAL_LINUX)
-    }
-    if module == 0 {
-        let _ = LinuxXrLoader.last_error()
-        fail .Missing { resource: "libopenxr_loader.so" }
-    }
-    errdefer { let _ = LinuxXrLoader.close(module) }
-    confirm_loader_identity(canonical, identity)?
-    let dispatch = linux_resolve_exports(module)?
-    XrLoadedLibrary {
-        platform: .LinuxX64,
-        dispatch,
-        loader_sha256: expected_sha256.clone(),
-        loader_path: canonical,
-        module,
+    provide { XrDynamicLoader.Linux } {
+        load_xr_library(path, expected_sha256, .LinuxX64)?
     }
 }
 
-pub fn unload_linux_xr_library(move lib: XrLoadedLibrary) -> ()
-    needs { LinuxXrLoader } fails { Error } {
-    let XrLoadedLibrary { platform: _, dispatch: _, loader_sha256: _, loader_path: _, module } = move lib
-    if module != 0 && LinuxXrLoader.close(module) != 0 {
-        let _ = LinuxXrLoader.last_error()
-        fail .Invalid { field: "dlclose" }
+pub fn unload_linux_xr_library(move lib: XrLoadedLibrary) -> Result<(), PendingUnload> needs { LinuxXrLoader } {
+    provide { XrDynamicLoader.Linux } {
+        unload_xr_library(move lib)
+    }
+}
+
+pub layer XrDynamicLoader.Linux: XrDynamicLoader needs { LinuxXrLoader } {
+    fn open_absolute(path: str, platform: XrPlatform) -> u64 fails { Error } {
+        if platform != .LinuxX64 || !(std.os.target() is .Linux) {
+            fail .Blocked { reason: "Linux loader required" }
+        }
+        if !is_posix_abs_path(path) { fail .Invalid { field: "xr.loader_path" } }
+        let canonical = canonical_loader_path(path)?
+        let module = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(canonical) catch { _ => fail .Invalid { field: "xr.loader_path" } }
+            LinuxXrLoader.open(name, POSIX_RTLD_NOW | POSIX_RTLD_LOCAL_LINUX)
+        }
+        if module == 0 {
+            let _ = LinuxXrLoader.last_error()
+            fail .Missing { resource: platform.library_name() }
+        }
+        module
+    }
+    fn lookup(module: u64, symbol: str) -> u64 {
+        provide { std.mem.Arena } {
+            let .Ok(name) = try std.ffi.CStr.from_str(symbol) else { return 0 }
+            LinuxXrLoader.lookup(module, name)
+        }
+    }
+    fn close(module: u64) fails { Error } {
+        if LinuxXrLoader.close(module) != 0 {
+            let _ = LinuxXrLoader.last_error()
+            fail .Invalid { field: "dlclose" }
+        }
     }
 }
 
