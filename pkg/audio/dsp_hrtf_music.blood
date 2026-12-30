@@ -189,8 +189,15 @@ priv fn make_delay_state(cfg: DelayLineConfig) -> DelayLineState fails { floki_c
     }
 }
 
-priv fn ring_read_linear(buf: [f64], write_pos: u64, delay: f64) -> f64 {
+priv fn delay_tap(buf: [f64], write_pos: u64, delay: f64, input: f64, feedback: f64) -> f64 {
     let n = buf.len()
+    if delay < 1.0 {
+        // The current tap includes its own feedback. Solve
+        // y = (1 - d) * (input + feedback * y) + d * previous.
+        let current = 1.0 - delay
+        let previous = buf[(write_pos + n - 1) % n]
+        return (current * input + delay * previous) / (1.0 - current * feedback)
+    }
     let d_int = std.f64.floor(delay).to_u64()
     let frac = delay - d_int.to_f64()
     let i0 = (write_pos + n - (d_int % n)) % n
@@ -199,8 +206,8 @@ priv fn ring_read_linear(buf: [f64], write_pos: u64, delay: f64) -> f64 {
 }
 
 priv fn delay_step_stereo(mut st: DelayLineState, xl: f64, xr: f64) -> (f64, f64) {
-    let dl = ring_read_linear(st.buf_l.view_of(), st.write_pos, st.delay_samples)
-    let dr = ring_read_linear(st.buf_r.view_of(), st.write_pos, st.delay_samples)
+    let dl = delay_tap(st.buf_l.view_of(), st.write_pos, st.delay_samples, xl, st.feedback)
+    let dr = delay_tap(st.buf_r.view_of(), st.write_pos, st.delay_samples, xr, st.feedback)
     st.buf_l[st.write_pos] = xl + dl * st.feedback
     st.buf_r[st.write_pos] = xr + dr * st.feedback
     st.write_pos = (st.write_pos + 1) % st.buf_l.len()
@@ -745,6 +752,12 @@ pub struct HrtfSpatializer {
     priv pinna_shelf: BiquadState
 }
 
+priv const HRTF_BASE_DELAY: f64 = 4.0
+
+priv fn ear_delay_samples(cfg: HrtfConfig, latitude: f64) -> f64 {
+    (cfg.head_radius_m / cfg.sound_speed_mps) * (latitude + std.f64.sin(latitude)) * FS
+}
+
 pub fn HrtfSpatializer.new(config: HrtfConfig) -> HrtfSpatializer fails { floki_core.FlokiError } {
     if !std.f64.is_finite(config.head_radius_m) || !std.f64.is_finite(config.sound_speed_mps) ||
         !std.f64.is_finite(config.min_distance_m) || !std.f64.is_finite(config.air_absorption_db_per_m) ||
@@ -755,9 +768,12 @@ pub fn HrtfSpatializer.new(config: HrtfConfig) -> HrtfSpatializer fails { floki_
     }
     let notch = make_biquad_state(BiquadConfig { mode: .PeakEq, freq_hz: 6500.0, q: 3.0, gain_db: -4.0 })?
     let shelf = make_biquad_state(BiquadConfig { mode: .HighShelf, freq_hz: 8000.0, q: 0.707, gain_db: 0.0 })?
+    // At either lateral extreme Hermite reads through floor(delay) + 2.
+    // The current sample already occupies the write slot.
+    let max_delay = HRTF_BASE_DELAY + ear_delay_samples(config, std.f64.PI * 0.5)
     HrtfSpatializer {
         cfg: config,
-        delay_buf: Vec.filled<f64>(256, 0.0),
+        delay_buf: Vec.filled<f64>(std.f64.floor(max_delay).to_u64() + 3, 0.0),
         pinna_notch: notch,
         pinna_shelf: shelf,
     }
@@ -799,16 +815,14 @@ pub fn HrtfSpatializer.inspect_cues(
     let abs_theta = std.f64.abs(theta)
 
     // Woodworth-Schlosberg spherical-head ITD formula.
-    let itd_s = (sp.cfg.head_radius_m / sp.cfg.sound_speed_mps) * (abs_theta + std.f64.sin(abs_theta))
-    let itd_samples = itd_s * FS
-    let base_delay: f64 = 4.0
-    let left_delay = if theta >= 0.0 { base_delay + itd_samples } else { base_delay }
-    let right_delay = if theta < 0.0 { base_delay + itd_samples } else { base_delay }
+    let itd_samples = ear_delay_samples(sp.cfg, abs_theta)
+    let left_delay = if theta >= 0.0 { HRTF_BASE_DELAY + itd_samples } else { HRTF_BASE_DELAY }
+    let right_delay = if theta < 0.0 { HRTF_BASE_DELAY + itd_samples } else { HRTF_BASE_DELAY }
 
     // Brown-Duda spherical head shadow alpha per ear (1.0 ipsilateral, 0.1 contralateral).
     let right_alpha = 0.55 + 0.45 * sin_lat
     let left_alpha = 0.55 - 0.45 * sin_lat
-    let signed_itd_ms = (if theta >= 0.0 { 1.0 } else { -1.0 }) * itd_s * 1000.0
+    let signed_itd_ms = (left_delay - right_delay) * 1000.0 / FS
 
     HrtfCues {
         azimuth_rad: azimuth,
@@ -993,6 +1007,7 @@ pub struct AdaptiveMusicSequencer {
     priv sections: Vec<MusicSection>
     priv active_section: u32
     priv outgoing_section: Option<u32> = .None
+    priv outgoing_weights: [f64; 4] = [0.0; 4]
     priv section_fade_start: u64 = 0
     priv section_fade_samples: u64 = 0
     priv section_fade_curve: CrossfadeCurve = .EqualPower
@@ -1079,24 +1094,17 @@ pub fn AdaptiveMusicSequencer.samples_per_phrase(seq: AdaptiveMusicSequencer) ->
 
 /// Exact 48 kHz sample boundary for the requested quantization grid.
 pub fn AdaptiveMusicSequencer.next_boundary_sample(seq: AdaptiveMusicSequencer, grid: QuantizeGrid) -> u64 {
-    match grid {
-        .Immediate => seq.current_sample,
-        .NextBeat => {
-            let unit = seq.samples_per_beat()
-            let next_idx = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
-            std.f64.round(next_idx * unit).to_u64()
-        },
-        .NextBar => {
-            let unit = seq.samples_per_bar()
-            let next_idx = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
-            std.f64.round(next_idx * unit).to_u64()
-        },
-        .NextPhrase => {
-            let unit = seq.samples_per_phrase()
-            let next_idx = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
-            std.f64.round(next_idx * unit).to_u64()
-        },
+    let unit = match grid {
+        .Immediate => { return seq.current_sample },
+        .NextBeat => seq.samples_per_beat(),
+        .NextBar => seq.samples_per_bar(),
+        .NextPhrase => seq.samples_per_phrase(),
     }
+    let index = std.f64.floor(seq.current_sample.to_f64() / unit) + 1.0
+    let candidate = std.f64.round(index * unit).to_u64()
+    // The physical boundary just ahead can round back onto the current sample.
+    if candidate > seq.current_sample { return candidate }
+    std.f64.round((index + 1.0) * unit).to_u64()
 }
 
 priv fn section_slot(seq: AdaptiveMusicSequencer, id: u32) -> Option<u64> {
@@ -1107,19 +1115,22 @@ priv fn section_slot(seq: AdaptiveMusicSequencer, id: u32) -> Option<u64> {
 }
 
 priv fn eval_ramp(ramp: LayerRamp, sample: u64) -> f64 {
-    if ramp.fade_samples == 0 || sample >= ramp.start_sample + ramp.fade_samples {
+    if ramp.fade_samples == 0 || ramp.target_weight == ramp.start_weight {
         return ramp.target_weight
     }
     if sample <= ramp.start_sample {
         return ramp.start_weight
     }
-    let u = (sample - ramp.start_sample).to_f64() / ramp.fade_samples.to_f64()
+    let elapsed = sample - ramp.start_sample
+    if elapsed >= ramp.fade_samples { return ramp.target_weight }
+    let u = elapsed.to_f64() / ramp.fade_samples.to_f64()
     match ramp.curve {
         .Linear => std.f64.lerp(ramp.start_weight, ramp.target_weight, u),
         .EqualPower => {
             let angle = 0.5 * std.f64.PI * u
             let (sn, cs) = std.f64.sin_cos(angle)
-            ramp.start_weight * cs + ramp.target_weight * sn
+            // This is a single stem. Interpolate powers, then convert to gain.
+            std.f64.hypot(ramp.start_weight * cs, ramp.target_weight * sn)
         },
     }
 }
@@ -1207,7 +1218,8 @@ pub fn AdaptiveMusicSequencer.render_block(mut seq: AdaptiveMusicSequencer, fram
         // Check if a pending quantized transition fires on this exact sample.
         if seq.pending is .Some(tr) {
             if now >= tr.trigger_sample {
-                if tr.target_section != seq.active_section {
+                let horizontal = tr.target_section != seq.active_section
+                if horizontal {
                     seq.outgoing_section = .Some(seq.active_section)
                     seq.active_section = tr.target_section
                     seq.section_fade_start = now
@@ -1216,11 +1228,15 @@ pub fn AdaptiveMusicSequencer.render_block(mut seq: AdaptiveMusicSequencer, fram
                 }
                 for k in 0u64..4 {
                     let cur = eval_ramp(seq.ramps[k], now)
+                    // The section envelope fades two independent mixes. Stingers
+                    // have their own timeline and always use a vertical ramp.
+                    let section_stem = horizontal && k != MusicLayerKind.Stinger.index()
+                    if section_stem { seq.outgoing_weights[k] = cur }
                     seq.ramps[k] = LayerRamp {
                         start_weight: cur,
                         target_weight: tr.target_weights[k],
                         start_sample: now,
-                        fade_samples: tr.fade_samples,
+                        fade_samples: if section_stem { 0 } else { tr.fade_samples },
                         curve: tr.curve,
                     }
                 }
@@ -1244,11 +1260,11 @@ pub fn AdaptiveMusicSequencer.render_block(mut seq: AdaptiveMusicSequencer, fram
         let mix_r = ar
 
         if seq.outgoing_section is .Some(out_id) {
-            if seq.section_fade_samples == 0 || now >= seq.section_fade_start + seq.section_fade_samples {
+            if now - seq.section_fade_start >= seq.section_fade_samples {
                 seq.outgoing_section = .None
             } else if section_slot(seq, out_id) is .Some(out_idx) {
                 let u = (now - seq.section_fade_start).to_f64() / seq.section_fade_samples.to_f64()
-                let (ol, or) = render_section_sample(seq.sections[out_idx], now, w)
+                let (ol, or) = render_section_sample(seq.sections[out_idx], now, seq.outgoing_weights)
                 match seq.section_fade_curve {
                     .Linear => {
                         mix_l = ol * (1.0 - u) + al * u

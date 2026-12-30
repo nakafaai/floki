@@ -78,10 +78,14 @@ Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.26 an
 
 ## Modular DSP graph, HRTF spatializer and adaptive music
 
-[DSP, HRTF and adaptive music](dsp_hrtf_music.blood) provides three real-time 48 kHz Pure Blood audio subsystems with zero capabilities and deterministic BLAKE3 block hashing (`pcm_blake3`):
+[DSP, HRTF and adaptive music](dsp_hrtf_music.blood) provides three 48 kHz Pure Blood block processors with zero capabilities and deterministic BLAKE3 block hashing (`pcm_blake3`). Processing can allocate buffers. Measure callback deadlines on the target host.
 
 - **Modular DSP graph (`DspGraph`):** acyclic stereo routing graph validated with Kahn topological cycle detection, implementing RBJ Audio EQ Cookbook biquad filters (LowPass, HighPass, BandPass, PeakEq, LowShelf, HighShelf in Direct Form II Transposed), fractional feedback delay lines, 4x4 unitary Hadamard FDN reverberation with per-line RT60 gains and lowpass damping, peak/RMS soft-knee dynamics compression, hard brickwall stereo limiting, equal-power gain/pan and mix buses.
 - **Binaural HRTF 3D spatializer (`HrtfSpatializer`):** listener-relative azimuth and elevation transform, Woodworth-Schlosberg spherical-head ITD with cubic Hermite fractional delay, Brown-Duda frequency-dependent head-shadow ILD filters, elevation pinna notch/shelf shaping and inverse-distance air absorption.
 - **Beat-synced adaptive music sequencer (`AdaptiveMusicSequencer`):** sample-accurate 48 kHz tempo clock supporting vertical stem remixing (`Ambient`, `Tension`, `Chase`, `Stinger` with linear or equal-power crossfades) and horizontal transitions quantized to `Immediate`, `NextBeat`, `NextBar` or `NextPhrase`.
 
-Run `blood --frozen test pkg/audio/dsp_hrtf_music_tests.blood` to verify RBJ filter attenuation, FDN decay stability, 4:1 dynamics compression, HRTF ITD/ILD cues, exact bar-boundary transitions and BLAKE3 determinism.
+Delays below one sample interpolate the current input and previous stored sample, solving the current feedback contribution directly. At zero delay the wet gain is `1 / (1 - feedback)`. HRTF history covers the maximum lateral delay for the configured head radius and sound speed, including the Hermite interpolation taps.
+
+Equal-power layer ramps interpolate squared gains. Section changes freeze the outgoing mix at the trigger and fade in the requested mix independently. Stingers keep their own weight ramp. Each `Next` grid chooses the first rounded sample strictly after the current sample.
+
+Run `blood --frozen test pkg/audio/dsp_hrtf_music_tests.blood` to verify RBJ filter attenuation, FDN decay stability, 4:1 dynamics compression, fractional delays, HRTF ITD/ILD cues, section and layer fades, fractional tempo boundaries and BLAKE3 determinism.
