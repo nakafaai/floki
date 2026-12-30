@@ -1,0 +1,505 @@
+namespace floki_deformable
+
+/// The two targets share all arithmetic, reduction order and indexing.
+pub const PLANAR_SEAM_ENTRY: str = "floki_ipc_planar_seam"
+
+priv const SEAM_TYPES: str = """
+struct Job {
+    uint step, tick, gripped, body;
+    float pull, strength, pitch, dt;
+    float warp, weft, shear, keep;
+    float reach, stiffness, clearance, opening;
+};
+struct RestNode {
+    float x, z, mass, leftH, rightH, cutH;
+    uint col, row;
+};
+struct Face { uint a, b, c, right; };
+struct Star { uint count; uint face[6]; uint id; };
+struct Node {
+    float dx, dz, vx, vz, mass, beforeX, beforeZ;
+    uint id;
+};
+struct Scratch {
+    float2 old[588], target[588], x[588], direction[588], trial[588];
+    float mass[588];
+    float4 sum[128];
+    float2 normal[27];
+    float tension[27];
+    uint prefix[28];
+};
+
+uint original(uint v) { return v < 560u ? v : 20u * (v - 560u) + 10u; }
+uint corner(uint v, bool detached) {
+    return (detached && v % 20u == 10u) ? 560u + v / 20u : v;
+}
+bool held(Job j, uint col) { return j.gripped != 0u && (col == 0u || col == 19u); }
+
+// The rationalized extension retains small strain on an exactly unloaded grid.
+// du and dv are displacement derivatives, so no two world coordinates are
+// subtracted in single precision.
+float stretch(float2 du, float axial) {
+    float q = 2.0f * axial + dot(du, du);
+    return q / (sqrt(1.0f + q) + 1.0f);
+}
+float extensionChange(float2 u, float2 delta) {
+    return dot(delta, 2.0f * u + delta) / (length(u + delta) + length(u));
+}
+float squareChange(float oldValue, float delta) { return delta * (2.0f * oldValue + delta); }
+
+struct Material {
+    float2 u, v;
+    float warp, weft, shear;
+};
+Material material(float2 du, float2 dv) {
+    Material m;
+    m.u = du + float2(1.0f, 0.0f);
+    m.v = dv + float2(0.0f, 1.0f);
+    m.warp = stretch(du, du.x);
+    m.weft = stretch(dv, dv.y);
+    m.shear = du.y + dv.x + dot(du, dv);
+    return m;
+}
+
+// The orientation and the pitch give the three shape derivatives exactly.
+float2 gradient(Job j, Material m, bool lower, uint i, uint a, uint b, uint c) {
+    float2 gu = (j.warp * m.warp / (1.0f + m.warp)) * m.u + (j.shear * m.shear) * m.v;
+    float2 gv = (j.weft * m.weft / (1.0f + m.weft)) * m.v + (j.shear * m.shear) * m.u;
+    float2 g = lower ? (i == a ? -gv : (i == b ? gv - gu : gu))
+                     : (i == a ? -gu : (i == b ? gv : gu - gv));
+    return (0.5f * j.pitch) * g;
+}
+float traction(Job j, float2 du, float2 normal) {
+    float2 u = du + float2(1.0f, 0.0f);
+    return max(0.0f, 0.5f * j.warp * stretch(du, du.x) * dot(normalize(u), normal));
+}
+"""
+
+priv const SEAM_DX: str = """
+#define SYNC GroupMemoryBarrierWithGroupSync()
+#define BITS(x) asuint(x)
+#define PASS_SCRATCH
+#define WITH_SCRATCH
+#define ITERATE [loop]
+groupshared Scratch s;
+StructuredBuffer<Job> jobs : register(t0);
+StructuredBuffer<RestNode> rest_nodes : register(t1);
+StructuredBuffer<Face> faces : register(t2);
+StructuredBuffer<Star> incidence : register(t3);
+RWStructuredBuffer<Node> out_nodes : register(u0);
+RWStructuredBuffer<uint> out_trace : register(u1);
+"""
+
+priv const SEAM_DX_ENTRY: str = """
+[numthreads(128, 1, 1)]
+void floki_ipc_planar_seam(uint lane : SV_GroupIndex) {
+"""
+
+priv const SEAM_METAL: str = """
+#define SYNC threadgroup_barrier(mem_flags::mem_threadgroup)
+#define BITS(x) as_type<uint>(x)
+#define PASS_SCRATCH threadgroup const Scratch& s,
+#define WITH_SCRATCH s,
+#define ITERATE
+"""
+
+priv const SEAM_METAL_ENTRY: str = """
+kernel void floki_ipc_planar_seam(
+    device const Job* jobs [[buffer(0)]],
+    device const RestNode* rest_nodes [[buffer(1)]],
+    device const Face* faces [[buffer(2)]],
+    device const Star* incidence [[buffer(3)]],
+    device Node* out_nodes [[buffer(4)]],
+    device uint* out_trace [[buffer(5)]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup Scratch s;
+"""
+
+// A contact primitive stores the nearest right-minus-left vector and signed
+// fractions along the two lips. Zero denotes the centre row, +/-1 a neighbour.
+priv const SEAM_CONTACT: str = """
+struct Tips { float2 l, r; };
+Tips tips(PASS_SCRATCH uint row, bool trial) {
+    uint a = 20u * row + 10u, b = 560u + row;
+    Tips p;
+    p.l = trial ? s.trial[a] : s.x[a];
+    p.r = trial ? s.trial[b] : s.x[b];
+    return p;
+}
+struct Projection { float2 gap; float l, r; };
+Projection projectTip(Tips p, Tips q, float signZ, float pitch, bool ontoRight) {
+    float2 g = p.r - p.l;
+    float2 v = float2(0.0f, signZ * pitch) + (ontoRight ? q.r - p.r : q.l - p.l);
+    float t = clamp(dot(ontoRight ? -g : g, v) / dot(v, v), 0.0f, 1.0f);
+    Projection d;
+    d.gap = g + (ontoRight ? t : -t) * v;
+    d.l = ontoRight ? 0.0f : signZ * t;
+    d.r = ontoRight ? signZ * t : 0.0f;
+    return d;
+}
+Projection nearest(Projection a, Projection b) {
+    if (dot(b.gap, b.gap) < dot(a.gap, a.gap)) return b;
+    return a;
+}
+
+// The diagonal is the squared barycentric weight times the normal Hessian.
+// Count energy once, on the left centre. The gap guard is checked separately.
+float4 barrier(Job j, Projection d, float weight, bool right, int offset) {
+    float lengthG = length(d.gap);
+    if (lengthG >= j.reach) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float fraction = right ? d.r : d.l;
+    float shape = offset == 0 ? 1.0f - abs(fraction) : max(0.0f, float(offset) * fraction);
+    float u = max(lengthG, j.clearance) / j.reach;
+    float om = 1.0f - u, ln = log(u), k = j.stiffness * weight;
+    float g = k * om * (2.0f * ln - om / u) / j.reach;
+    float h = k * (-2.0f * ln + om * (1.0f + 3.0f * u) / (u * u)) / (j.reach * j.reach);
+    float e = (!right && offset == 0) ? -k * om * om * ln : 0.0f;
+    float2 diff = (right ? shape : -shape) * g * d.gap / max(lengthG, j.clearance);
+    return float4(diff.x, diff.y, h * shape * shape, e);
+}
+
+// For each matched row the incident faces on either side have two incident
+// edges apiece. One per neighbouring row is a vertical boundary segment.
+// Collapse only identical closest features. VF has weight 1, EE has 1/4.
+float4 rowContact(PASS_SCRATCH Job j, uint row, bool right, int offset, bool trial) {
+    Tips p = tips(WITH_SCRATCH row, trial);
+    float4 result = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float prev = row > 0u ? 1.0f : 0.0f, next = row < 27u ? 1.0f : 0.0f;
+    float nl = 2.0f * prev + next, nr = prev + 2.0f * next;
+    float vertical = prev + next;
+    float el = 2.0f * nl - vertical, er = 2.0f * nr - vertical;
+    Projection centre;
+    centre.gap = p.r - p.l;
+    centre.l = 0.0f;
+    centre.r = 0.0f;
+    float count = nl * (nr - vertical) + nr * (nl - vertical) + 0.25f * el * er;
+    result += barrier(j, centre, count, right, offset);
+    ITERATE for (int k = -1; k <= 1; k += 2) {
+        int adjacent = int(row) + k;
+        if (adjacent < 0 || adjacent > 27) continue;
+        Tips q = tips(WITH_SCRATCH uint(adjacent), trial);
+        Projection onR = projectTip(p, q, float(k), j.pitch, true);
+        Projection onL = projectTip(p, q, float(k), j.pitch, false);
+        result += barrier(j, onR, nl + 0.25f * el, right, offset);
+        result += barrier(j, onL, nr + 0.25f * er, right, offset);
+        if (row > 0u && row < 27u) {
+            Tips other = tips(WITH_SCRATCH uint(int(row) - k), trial);
+            Projection opposite = projectTip(p, other, -float(k), j.pitch, true);
+            result += barrier(j, nearest(onL, opposite), 0.25f, right, offset);
+        }
+        // Two verticals covering the same interval form one pair, even
+        // though both endpoints occur in the incidence lists.
+        if (k == 1) {
+            Projection farEnd = nearest(projectTip(q, p, -1.0f, j.pitch, true),
+                                        projectTip(q, p, -1.0f, j.pitch, false));
+            farEnd.l += 1.0f;
+            farEnd.r += 1.0f;
+            result += barrier(j, nearest(nearest(onR, onL), farEnd), 0.25f, right, offset);
+        }
+    }
+    return result;
+}
+float4 contact(PASS_SCRATCH Job j, uint i, bool trial) {
+    uint row = original(i) / 20u;
+    float4 result = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    ITERATE for (int k = -1; k <= 1; ++k) {
+        int r = int(row) - k;
+        if (r < 0 || r > 27) continue;
+        Tips p = tips(WITH_SCRATCH uint(r), trial);
+        Tips q = tips(WITH_SCRATCH min(27u, uint(r) + 1u), trial);
+        if (min(p.r.x - p.l.x, q.r.x - q.l.x) > 2.0f * j.reach) continue;
+        result += rowContact(WITH_SCRATCH j, uint(r), i >= 560u, k, trial);
+    }
+    return result;
+}
+
+// Bounds are convex in the displacements, so endpoint checks cover the
+// complete interpolation, including Dirichlet motion and line search.
+bool lipSafe(Job j, float2 gap) {
+    float bound = gap.x - 0.25f * abs(gap.y);
+    return bound > 1.04f * j.clearance &&
+        (bound > 1.04f * j.reach || abs(gap.y) <= 0.2f * gap.x);
+}
+bool smallStrain(float2 du, float2 dv) {
+    return dot(du, du) + dot(dv, dv) <= 0.04f;
+}
+"""
+
+priv const SEAM_SOLVE: str = """
+    Job j = jobs[0];
+    if (j.step >= 2400u) return;
+    uint base = j.step * 588u, trace = j.step * 1280u;
+    uint count = 560u, fault = 0u;
+    if (j.step != 0u) {
+        uint last = trace - 1280u;
+        uint previous = out_trace[last + 4u];
+        if (out_trace[last] != j.step - 1u || out_trace[last + 2u] != 0u ||
+            (previous != 560u && previous != 588u)) fault = 1u;
+        else count = previous;
+    }
+    bool openSeam = count == 588u;
+    for (uint seed = lane; seed < count; seed += 128u) {
+        uint i = seed;
+        RestNode rest = rest_nodes[original(i)];
+        float2 old = float2(0.0f, 0.0f), velocity = old;
+        float mass = rest.mass;
+        if (j.step != 0u) {
+            Node n = out_nodes[base - 588u + i];
+            old = float2(n.dx, n.dz);
+            velocity = float2(n.vx, n.vz);
+            mass = n.mass;
+        }
+        bool pin = held(j, rest.col);
+        float2 grip = float2(rest.col == 0u ? -j.pull : j.pull, 0.0f);
+        float2 target = old + (j.dt * j.keep) * velocity;
+        if (pin) target = (j.step & 1u) == 0u ? 0.5f * (old + grip) : grip;
+        s.mass[i] = mass;
+        s.old[i] = old;
+        s.target[i] = target;
+        s.x[i] = pin ? target : old;
+    }
+    SYNC;
+    float invPitch = 1.0f / j.pitch;
+    float invDt2 = 1.0f / (j.dt * j.dt);
+    float hFace = (j.warp + j.weft + j.shear) * j.pitch * j.pitch;
+    float area = 0.5f * j.pitch * j.pitch;
+    uint iterations = 0u, backtracks = 0u;
+    float gradient2 = 0.0f, peakBarrier = 0.0f;
+    ITERATE for (uint it = 0u; it < 14u && fault == 0u; ++it) {
+        float4 localSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        ITERATE for (uint i = lane; i < count; i += 128u) {
+            uint v = original(i);
+            RestNode rest = rest_nodes[v];
+            Star star = incidence[v];
+            float w = s.mass[i] * invDt2;
+            float2 g = (s.x[i] - s.target[i]) * w;
+            float h = w + rest.leftH + rest.rightH;
+            bool tip = openSeam && rest.col == 10u;
+            if (!openSeam) h += rest.cutH;
+            if (tip) h = w + (i >= 560u ? rest.rightH : rest.leftH);
+            bool valid = w > 0.0f && abs(s.x[i].y) <= j.pitch * 0.125f && abs(s.x[i].x) <= j.pitch;
+            ITERATE for (uint k = 0u; k < star.count; ++k) {
+                uint f = star.face[k];
+                Face face = faces[f];
+                if (tip && (i >= 560u) != (face.right != 0u)) continue;
+                bool detached = openSeam && face.right != 0u;
+                uint a = corner(face.a, detached), b = corner(face.b, detached), c = corner(face.c, detached);
+                bool lower = (f & 1u) == 0u;
+                float2 du = (s.x[c] - s.x[lower ? b : a]) * invPitch;
+                float2 dv = (s.x[b] - s.x[lower ? a : c]) * invPitch;
+                valid = valid && smallStrain(du, dv);
+                g += gradient(j, material(du, dv), lower, i, a, b, c);
+                h += hFace;
+            }
+            if (tip) {
+                Tips pair = tips(WITH_SCRATCH rest.row, false);
+                valid = valid && lipSafe(j, pair.r - pair.l);
+                float4 force = contact(WITH_SCRATCH j, i, false);
+                g += force.xy;
+                h += force.z;
+                localSum.z += force.w;
+            }
+            bool pin = held(j, rest.col);
+            if (pin) g = float2(0.0f, 0.0f);
+            float2 d = -g / h;
+            s.direction[i] = d;
+            localSum.x += dot(g, g);
+            localSum.y += dot(g, d);
+            if (!valid || !(h > 0.0f && h < 1.0e20f && dot(g, g) < 1.0e20f)) localSum.w += 1.0f;
+        }
+        s.sum[lane] = localSum;
+        SYNC;
+        for (uint span = 64u; span != 0u; span >>= 1u) {
+            if (lane < span) s.sum[lane] += s.sum[lane + span];
+            SYNC;
+        }
+        float4 current = s.sum[0];
+        SYNC;
+        gradient2 = current.x;
+        peakBarrier = max(peakBarrier, current.z);
+        if (current.w != 0.0f) { fault = 2u; break; }
+        if (current.x < 1.0e-12f) break;
+        if (!(current.y < 0.0f)) { fault = 3u; break; }
+
+        bool accepted = false;
+        float alpha = 0.85f;
+        ITERATE for (uint search = 0u; search < 18u; ++search) {
+            float4 change = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint i = lane; i < count; i += 128u) {
+                float2 step = alpha * s.direction[i];
+                float2 p = s.x[i] + step;
+                s.trial[i] = p;
+                change.x += (0.5f * s.mass[i] * invDt2) * dot(step, 2.0f * (s.x[i] - s.target[i]) + step);
+                if (!(abs(p.x) <= j.pitch && abs(p.y) <= j.pitch * 0.125f)) change.w += 1.0f;
+            }
+            SYNC;
+            // Direct energy differences avoid subtracting the total energy
+            // of two nearly identical meshes late in a Newton solve.
+            ITERATE for (uint f = lane; f < 1026u; f += 128u) {
+                Face face = faces[f];
+                bool detached = openSeam && face.right != 0u;
+                uint a = corner(face.a, detached), b = corner(face.b, detached), c = corner(face.c, detached);
+                uint u0 = (f & 1u) == 0u ? b : a, v0 = (f & 1u) == 0u ? a : c;
+                float2 du = (s.x[c] - s.x[u0]) * invPitch;
+                float2 dv = (s.x[b] - s.x[v0]) * invPitch;
+                float2 hu = (s.direction[c] - s.direction[u0]) * (alpha * invPitch);
+                float2 hv = (s.direction[b] - s.direction[v0]) * (alpha * invPitch);
+                if (!smallStrain((s.trial[c] - s.trial[u0]) * invPitch,
+                                 (s.trial[b] - s.trial[v0]) * invPitch)) change.w += 1.0f;
+                Material m = material(du, dv);
+                float ds = dot(m.u, hv) + dot(m.v, hu) + dot(hu, hv);
+                change.y += (0.5f * area) * (
+                    j.warp * squareChange(m.warp, extensionChange(m.u, hu)) +
+                    j.weft * squareChange(m.weft, extensionChange(m.v, hv)) +
+                    j.shear * squareChange(m.shear, ds));
+            }
+            if (openSeam && lane < 28u) {
+                Tips p = tips(WITH_SCRATCH lane, true);
+                if (!lipSafe(j, p.r - p.l)) change.w += 1.0f;
+                Tips q = tips(WITH_SCRATCH min(lane + 1u, 27u), true);
+                if (min(p.r.x - p.l.x, q.r.x - q.l.x) <= 2.0f * j.reach)
+                    change.z += rowContact(WITH_SCRATCH j, lane, false, 0, true).w;
+            }
+            s.sum[lane] = change;
+            SYNC;
+            for (uint span = 64u; span != 0u; span >>= 1u) {
+                if (lane < span) s.sum[lane] += s.sum[lane + span];
+                SYNC;
+            }
+            float4 total = s.sum[0];
+            SYNC;
+            float delta = total.x + total.y + (total.z - current.z);
+            if (total.w == 0.0f && delta <= 1.0e-4f * alpha * current.y) {
+                for (uint i = lane; i < count; i += 128u) s.x[i] = s.trial[i];
+                SYNC;
+                accepted = true;
+                ++iterations;
+                break;
+            }
+            alpha *= 0.5f;
+            ++backtracks;
+        }
+        if (!accepted) { fault = 4u; break; }
+    }
+"""
+
+priv const SEAM_FRACTURE: str = """
+    // Freeze both adjacent tractions before the prefix or any node edit.
+    if (lane < 27u) {
+        uint a = 20u * lane + 10u, b = a + 20u;
+        float2 edge = float2(0.0f, j.pitch) + (s.x[b] - s.x[a]);
+        float2 normal = normalize(float2(edge.y, -edge.x));
+        s.normal[lane] = normal;
+        float left = traction(j, (s.x[a] - s.x[a - 1u]) * invPitch, normal);
+        float right = traction(j, (s.x[b + 1u] - s.x[b]) * invPitch, normal);
+        s.tension[lane] = openSeam ? 0.0f : 0.5f * (left + right);
+    }
+    SYNC;
+    if (lane == 0u) {
+        uint n = 0u;
+        for (uint r = 0u; r < 28u; ++r) {
+            bool before = r > 0u && s.tension[max(1u, r) - 1u] > j.strength;
+            bool after = r < 27u && s.tension[min(26u, r)] > j.strength;
+            if (before || after) ++n;
+            s.prefix[r] = n;
+        }
+    }
+    SYNC;
+    uint births = s.prefix[27];
+    if (births != 0u) {
+        for (uint r = 0u; r < 27u; ++r) {
+            if (!(s.tension[r] > j.strength)) fault = 5u;
+        }
+    }
+    if (fault != 0u) births = 0u;
+    if (lane == 0u) {
+        out_trace[trace] = j.step;
+        out_trace[trace + 1u] = j.tick;
+        out_trace[trace + 2u] = fault;
+        out_trace[trace + 3u] = count;
+        out_trace[trace + 4u] = count + births;
+        out_trace[trace + 5u] = births;
+        out_trace[trace + 6u] = iterations;
+        out_trace[trace + 7u] = backtracks;
+        out_trace[trace + 8u] = BITS(gradient2);
+        out_trace[trace + 9u] = BITS(peakBarrier);
+        for (uint k = 10u; k < 16u; ++k) out_trace[trace + k] = 0u;
+        for (uint pad = 43u; pad < 48u; ++pad) out_trace[trace + pad] = 0u;
+    }
+    if (lane < 27u) out_trace[trace + 16u + lane] = BITS(s.tension[lane]);
+    for (uint i = lane; i < 588u; i += 128u) {
+        Node node;
+        node.dx = 0.0f; node.dz = 0.0f; node.vx = 0.0f; node.vz = 0.0f;
+        node.mass = 0.0f; node.beforeX = 0.0f; node.beforeZ = 0.0f; node.id = 0u;
+        if (i < count + births) {
+            uint v = original(i);
+            uint src = i < count ? i : v;
+            float2 p = s.x[src], velocity = (p - s.old[src]) / j.dt;
+            node.beforeX = p.x;
+            node.beforeZ = p.y;
+            node.mass = s.mass[src];
+            if (births != 0u && v % 20u == 10u) {
+                uint edge = max(1u, v / 20u) - 1u;
+                p += (i < count ? -0.5f : 0.5f) * j.opening * s.normal[edge];
+                node.mass *= 0.5f;
+            }
+            node.dx = p.x; node.dz = p.y;
+            node.vx = velocity.x; node.vz = velocity.y;
+            node.id = i;
+        }
+        out_nodes[base + i] = node;
+    }
+    if (lane < 28u) {
+        uint at = trace + 48u + 44u * lane;
+        if (births == 0u) {
+            for (uint k = 0u; k < 44u; ++k) out_trace[at + k] = 0u;
+        } else {
+            uint ordinal = s.prefix[lane] - 1u, edge = max(1u, lane) - 1u;
+            uint v = 20u * lane + 10u;
+            RestNode rest = rest_nodes[v];
+            float2 p = float2(rest.x, rest.z) + s.x[v];
+            float fraction = (j.step & 1u) == 0u ? 0.0f : 0.5f;
+            float2 impulse = (0.5f * j.dt * j.pitch * s.tension[edge]) * s.normal[edge];
+            out_trace[at] = j.tick;
+            out_trace[at + 1u] = 0u;
+            out_trace[at + 2u] = edge;
+            out_trace[at + 3u] = v;
+            out_trace[at + 4u] = count + ordinal;
+            out_trace[at + 5u] = lane == 0u ? v + 20u : v - 20u;
+            out_trace[at + 6u] = BITS(s.tension[edge]);
+            out_trace[at + 7u] = BITS(j.strength);
+            out_trace[at + 8u] = BITS(p.x);
+            out_trace[at + 9u] = 0u;
+            out_trace[at + 10u] = BITS(p.y);
+            out_trace[at + 11u] = BITS(fraction);
+            for (uint side = 0u; side < 2u; ++side) {
+                uint offset = at + 12u + 16u * side;
+                uint other = j.body + ordinal + 1u;
+                float2 force = side == 0u ? impulse : -impulse;
+                out_trace[offset] = 2u;
+                out_trace[offset + 1u] = 2u;
+                out_trace[offset + 2u] = side == 0u ? j.body : other;
+                out_trace[offset + 3u] = side == 0u ? other : j.body;
+                out_trace[offset + 4u] = BITS(p.x);
+                out_trace[offset + 5u] = 0u;
+                out_trace[offset + 6u] = BITS(p.y);
+                out_trace[offset + 7u] = BITS(fraction);
+                out_trace[offset + 8u] = BITS(force.x);
+                out_trace[offset + 9u] = 0u;
+                out_trace[offset + 10u] = BITS(force.y);
+                out_trace[offset + 11u] = j.tick;
+                for (uint k = 12u; k < 16u; ++k) out_trace[offset + k] = 0u;
+            }
+        }
+    }
+}
+"""
+
+pub fn planar_seam_hlsl() -> str {
+    std.text.join([SEAM_TYPES, SEAM_DX, SEAM_CONTACT, SEAM_DX_ENTRY, SEAM_SOLVE, SEAM_FRACTURE], "\n")
+}
+
+pub fn planar_seam_metal() -> str {
+    std.text.join(["#include <metal_stdlib>\nusing namespace metal;", SEAM_TYPES, SEAM_METAL,
+        SEAM_CONTACT, SEAM_METAL_ENTRY, SEAM_SOLVE, SEAM_FRACTURE], "\n")
+}

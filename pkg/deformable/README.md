@@ -26,6 +26,27 @@ The [C43 CPU fixture](../cli/torture_tear.blood) pulls a 20 by 28 sheet by 35 mm
 
 [`planar_seam_upload`](ipc_kernels_upload.blood) accepts the initial C43 sheet at either strength. It validates the complete rest mesh, material, contact parameters, masses and zero velocities before indexing any faces. It rejects a previous solve, a folded sheet or a mixed-strength seam. The four little-endian arrays contain 2,400 substep jobs, 560 rest nodes, 1,026 faces and 560 incident-face lists. Both jobs for a tick carry the same absolute grip target. Pinning ends at tick 436. The [packing tests](ipc_kernels_upload_tests.blood) check every drive sample and all incidences.
 
+### Planar IPC solve
+
+[`planar_seam_hlsl` and `planar_seam_metal`](ipc_kernels.blood) generate the same `floki_ipc_planar_seam` operation. Each dispatch advances one 1/480 s substep with one 128-lane group. Rebind only the job row, issue a storage barrier after each pass and retain both outputs across command batches. Use strict floating point and disable fast math. The two pin targets are the midpoint from the tick start and the drive endpoint. Both coordinates in the sheet plane remain free on all unpinned vertices.
+
+| Buffer | HLSL | Metal | Bytes per element | Elements |
+| --- | --- | --- | ---: | ---: |
+| jobs | t0 | 0 | 64 | 2,400, one bound at a time |
+| rest_nodes | t1 | 1 | 32 | 560 |
+| faces | t2 | 2 | 16 | 1,026 |
+| incidence | t3 | 3 | 32 | 560 |
+| out_nodes | u0 | 4 | 32 | 588 per substep |
+| out_trace | u1 | 5 | 4 | 1,280 per substep |
+
+The group uses 28,368 bytes of shared storage. It predicts damped motion, gathers incident Baraff-Witkin gradients and minimizes inertia, elastic and logarithmic contact energies with up to 14 diagonally preconditioned iterations. Each search starts at 0.85 and allows 18 Armijo trials. The shader computes energy differences from changes in strain to retain small signals in binary32. A planar hinge has zero bending gradient and contributes its diagonal until detached. A fixed reduction tree and a bounded prefix over 28 endpoints avoid atomic accumulation. The prefix uses the full pre-edit load sample. A through-cut redirects right-side face indices, removes the seam hinges, halves each shared mass and gives both tips the same velocity and opposite 5 µm offsets. A partial cut fails.
+
+**Contact domain.** Each intact patch is a rectangle in material coordinates. The shader requires the Frobenius norm of the displacement gradient on every triangle to be at most 0.2. Integrating along any straight segment bounds distances below by 0.8 times their rest values. This excludes inversions and keeps disjoint features on one patch at least 0.8 pitch divided by √2 apart. In the zero-gravity plane, all other forces, pins and contact normals also lie in that plane.
+
+After fracture, each lip is a graph of x against z with slope bounded by 0.2 / 0.8. For each corresponding pair, let `b = Δx - 0.25 |Δz|`. Interpolation preserves the lower bound on b along the lip. The minimum distance between the two patches is at least `min(b) / sqrt(1 + 0.25²)` by the slope bound. Requiring b above 1.04 times the contact floor also protects the full linear sweep because the gradient norm and the absolute value are convex. A trial outside the bounds is halved. Exhaustion or an invalid starting state reports a fault.
+
+The vertical displacement is limited to one eighth of a pitch. Opposite contact can therefore involve only faces touching the same seam row. Inside the barrier band the tangential mismatch is limited to 0.2 times the transverse gap. Under the gradient bound the nonvertical edges recede from the gap. The solver groups coincident vertex-face and edge-edge terms by row, projects onto neighbouring vertical edges and counts each opposed vertical pair once. The [native contact test](ipc_kernels_tests.blood) compares energy, force and curvature against the ungrouped CPU evaluation. This domain excludes folds, obstacles, mixed seam strengths and gliding contact. Device execution and timing require separate backend validation.
+
 ## Offline verification
 
 Run the CPU torture suite without a GPU or host capabilities:
