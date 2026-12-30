@@ -26,6 +26,12 @@ For each original triangle, the packer encloses the plane equation in binary64 w
 
 An error word of zero means the plane cannot certify a comparison. Overlapping ranges across different charts, including true coincidences, produce evidence bit 30, no selected slot or witness, a miss depth and no bound paint. Explicitly authored shared seams retain their tie rule. Bit 31 continues to indicate accepted paint. Read the witness from the low 30 bits. The stored floating-point depth remains the measured hit in metres.
 
+## Physical silhouette edges
+
+The paint footprint still uses the authored radius and the nearest projected segment. To compare it with another covered hit, the packer projects both world endpoints using the camera basis and bounds reciprocal depth along the projected line. The kernels evaluate that line at the original sample, then clamp the result to the endpoint bounds. A singular line retains the full endpoint range. A packet with paths stores one edge offset per triangle before the tile links. Only triangles supporting opaque silhouettes allocate the 33-word record, shared by every stroke on that triangle.
+
+For an actual common edge, mark the owning triangle with `VIS_TRI_SEAM_OWNER << i` and its neighbor with `VIS_TRI_SEAM_MATE << j`. Local indices 0, 1 and 2 select AB, BC and CA. The endpoints must match in world coordinates in either direction. A missing match gives no priority. Marking both sides as owners, marking a single chart twice, or declaring a third incident face on the same segment fails the upload. A silhouette tie is resolved only when both strokes selected that declared edge. An unrelated competing chart still blocks acceptance.
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:
