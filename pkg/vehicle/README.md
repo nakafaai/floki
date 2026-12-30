@@ -38,7 +38,9 @@ All three domains use Floki's right-handed Y-up body frame.
 - International Standard Atmosphere (`isa_air_density`) covering troposphere lapse and lower-stratosphere exponential decay.
 - Local panel airspeed `v_local = v_cm + omega x r_cp - v_wind`, exact angle of attack `alpha = atan2(-v_up, v_forward)`, pre-stall `2*pi` linear lift slope, smooth stall break, post-stall flat-plate `sin(2*alpha)` lift, induced drag `C_L^2 / (pi * AR * e)`, parasitic drag `C_D0`, and control surface deflections (ailerons, elevator, rudder, flaps).
 - Jet and constant-power propeller thrust lapse with altitude, straight-and-level cruise trim solver (`compute_level_trim`), and 4th-order Runge-Kutta (RK4) 6-DoF integration with quaternion renormalization.
-- Trim adjusts pitch, elevator and throttle in still air. It rejects solutions whose net force or torque magnitude exceeds `1e-7` of weight or weight times one metre, respectively. It does not adjust lateral controls.
+- Trim refines pitch, elevator and throttle in still air until the coupled force and moment residuals converge. It rejects solutions whose net force or torque magnitude exceeds `1e-7` of weight or weight times one metre, respectively. It does not adjust lateral controls.
+
+- The trainer tests distinguish a nose-down pitch response from recovery. At 120 and 240 Hz they start recovery with both main wings stalled, restore cruise airspeed under power and check both wings for three seconds after returning to trim.
 
 ## Archimedes marine buoyancy and hydrodynamics
 
