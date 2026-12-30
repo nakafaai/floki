@@ -272,6 +272,10 @@ Only `floki direct-compute run CASE DIRECTORY --enable-hardware INDEX` opens the
 
 The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell gas input. Compile the reaction, buoyancy and pressure programs for SPIR-V, then run `floki device-compute vulkan DIRECTORY --enable-hardware INDEX`. It validates four gas streams and a two-cell pressure control after one submission. Use the ordinal from the Vulkan probe.
 
+## Measure a guided cargo collapse
+
+[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
+
 ## Inspect a Windows device
 
 The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
