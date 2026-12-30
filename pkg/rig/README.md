@@ -4,6 +4,23 @@ The rig builds body geometry, expression controls and speech poses for the rende
 
 The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and cosine values in double precision. Rotations compose with the [Hamilton product](../math/README.md). A rotation about one axis stores the sine of the half angle in that component and the cosine in the scalar component.
 
+## Keep a wrist planted through a turn
+
+Pass an [ElbowArc](elbow.blood) to `solve_elbow_arc` with the union of
+admissible swivel intervals and a callback returning the smallest signed
+gap among all forbidden pairs. Use metres and radians. The previous limb
+transports the pole. With no history, the requested pole defines zero.
+An interval crossing the seam starts above its end. Equal bounds lock
+the elbow. The wrist stays fixed even below world zero.
+
+The callback must bound gap changes by elbow displacement plus
+`deformation` times angular travel. Include garment ease in the gap.
+For successive samples, pass the bound on relative travel per normalized
+tick to `sweep_clearance`. Treat a blocked or unresolved result as a
+failed solve. Use the [GPU sweep](../gpu/rig_clearance.blood) for device
+batches. Run `blood --frozen test pkg/rig -k elbow` for the
+[scalar fixtures](elbow_tests.blood).
+
 ## Material calibration
 
 Garments, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood). The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast. Explicit fabric and accessory colors select named chromatic controls.
