@@ -12,6 +12,19 @@ Read [`TideGame.support()`](game_support.blood) or `GameFrame.support` for the s
 
 Use `game.walls(cell)` at setup to fit rails and gate stops to a page. The returned list contains the original wall templates even when the page is absent. Check admission separately before drawing.
 
+## Build a room
+
+The [room builder](world.blood) lives in `floki_graph.world` so the same declarations work in this workspace and in a consumer that pins `pkg/graph` by Git revision. Update old `floki_world` references to `floki_graph.world`. The serialized recipe and the generated geometry are unchanged.
+
+Given a `floki_graph.SetRoom` called `room`, build the geometry once and audit the result against the recipe.
+
+~~~blood
+let geometry = floki_graph.world.build_room(room)?
+let gate = floki_graph.world.audit(room, geometry)
+~~~
+
+The [room tests](graph_tests.blood) compare repeated builds and exercise the texture and clutter requirements.
+
 ## Construct a solid
 
 Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into an indexed solid. [`box_mesh`](extrude.blood) accepts room slabs and boxes. Positions use metres. Each [mesh](mesh.blood) stores logical point and face identifiers, origin IDs, point weights, per-face styles and per-corner UVs and creases. Moving a profile knot keeps its logical identity.
@@ -52,6 +65,8 @@ Run `blood test pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood` to exerci
 Run `blood test pkg/graph/instancing_tests.blood` to verify ABI layouts, zero-copy refit hysteresis, and the 10,000,000-instance streaming cull and LOD suite.
 
 ## Generic SoA ECS, non-fragmenting hierarchy, and World Partition
+
+Use `WorldCommandBuffer.extend_checked(world, additions)` to stage commands before committing other effects. It checks the entire queue against the current world and preserves earlier commands on failure. Validation follows the final parent edges through non-spatial groups and composes local transforms before accepting the batch. A move can fail if it puts an unchanged descendant outside the signed 64-bit millimetre range. Even an empty queue checks the hierarchy so a host can stage events without a later propagation failure. [Flushing](world_ecs.blood) checks the queue again, because the world may have changed since staging.
 
 - **Generic SoA Archetype ECS (`world_ecs.blood`):** `WorldEcs` provides generational `EntityId` handles, a `floki_core.StableId` persistence index, and `ArchetypeKey` bitmasks over `TransformMm` (`i64` millimetre Large World Coordinates plus unit `Quat` and `Vec3`), exact `3x3` linear world maps (`WorldAffineMm` / `world_linears`), `BoundsMm`, `MeshRef`, `MaterialRef`, `RigidTag`, `TriggerVolume`, `WorldLight`, `AudioEmitter`, and `CustomTag` stored in separate contiguous Structure-of-Arrays columns. `WorldCommandBuffer` validates all spawns, despawns, transforms, and final planned hierarchy acyclicity before mutating any live state, detaching affected edges before attaching final edges atomically in deterministic `StableId` order. Hierarchical propagation composes full `3x3` linear maps parent-first (`M_world = M_parent * (R_local * diag(S_local))`), keeps exact `i64` integer translation fast-paths for identity and signed axis permutations, and normalizes accepted quaternions before rotating translations. Existing `TideGame` (`game_ecs.blood`) APIs stay intact.
 - **Non-fragmenting relationships (`ecs_rel.blood`):** `RelIndex` (`non_fragmenting_childof`) tracks parent-child edges, ordered children, cycle rejection, and two-phase atomic reparent batches (`apply_reparent_batch`) outside `ArchetypeKey`, enabling hierarchical `WorldEcs.propagate_transforms` without moving child entities out of their contiguous SoA archetype chunk.

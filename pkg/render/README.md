@@ -1,5 +1,7 @@
 # Scene rendering
 
+The [scene builder](scene_builder.blood) accepts [`floki_graph.world.RoomGeometry`](../graph/README.md#build-a-room) and checks its surfaces and clutter against the set recipe before dressing the scene.
+
 Choose the rendering path by the question you need to answer.
 
 - Use the [scene v2 reference](#scene-v2-reference) for visibility, IDs and picking.

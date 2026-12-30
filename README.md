@@ -25,6 +25,8 @@ Floki runs on [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.
 
 Author scenes directly in Blood, or inspect and edit serialized worlds through the CLI, stdio MCP server, and loopback Live Companion (`floki daemon --preview`). The repository is 100% Pure Blood across all 35 workspace members (`only_blood_sources: true`, zero native C, Objective-C, header, HLSL, Metal or Slang source files) verified at the [device boundary](docs/source-boundary.md).
 
+When importing [the graph package](pkg/graph/README.md#build-a-room), use `floki_graph.world.build_room` and `floki_graph.world.audit` for room geometry. Both are part of `floki_graph`, including when another package brings it in through a Git dependency.
+
 ## Get started
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with its matching standard library and check the [platform requirements](#platforms). Fetch the locked packages and run the Kestrel CPU test:
