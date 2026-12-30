@@ -515,6 +515,10 @@ Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedu
 
 The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
 
+## Check contact between folded panels
+
+The [layer trials](torture_layer.blood) cover C13 through C34 and C52 through C61. Keep CPU advances and device readback in separate runs. Use [the batch layout](torture_layer_device.blood) for up to 32 ticks at once and verify each row against [the observed strain and clearance](torture_layer_metrics.blood) before advancing.
+
 ## Compare adapter evidence
 
 After retiring all twelve native files (`only_blood_sources: true`), `floki parity-plan` outputs an empty source and target list bound to the tree listing digest, and `floki audit-parity` refuses vacuous comparisons on empty plans. To audit a historical pre-retirement 12-source checkout, run `parity-plan` and `audit-parity` from that pre-retirement revision with `EVIDENCE` pointing outside the repository. The commands open regular files up to 4 MiB each and never load a device.
