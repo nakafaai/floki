@@ -15,4 +15,5 @@
 blood --frozen check
 blood --frozen --read-only-store lint pkg/xr --json
 blood --frozen --read-only-store test --release --engine native pkg/xr
+# On Linux/macOS CI, all Blood 0.0.26 rewrite passes (including leading-dot error variants such as `.XrCallFailed` in session_tracking.blood) must report zero pending edits.
 ```
