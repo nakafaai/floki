@@ -379,6 +379,10 @@ Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh proces
 
 Invalid arguments return 2 before device selection. A hardware, write or verification failure returns 1. Treat any partial directory as diagnostic data. Keep it separate from a fresh retry. Exit 0 still requires independent decoding before judging the result.
 
+## Assemble a 4K showcase master
+
+The [delivery path](showcase_delivery.blood) checks the [ordered frame list](showcase_delivery_input.blood), the adapter identity and the stereo PCM digest before encoding. The 18, 24 and 35 second cuts use 540, 720 and 1,050 frames at 3,840 × 2,160. Each frame accounts for 1,600 stereo pairs at 48 kHz. The [encoder](showcase_delivery_encode.blood) processes groups of ten frames and checks the H.264 packet order across groups. The [movie writer](showcase_delivery_movie.blood) rereads the QuickTime master and verifies the PCM bytes. Decode the distribution copy separately to check picture and sound together.
+
 ## Inspect an Apple device
 
 On an authorized arm64 Mac, run each check in a dedicated process on its main thread.
