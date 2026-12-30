@@ -18,12 +18,16 @@
 - **Lag-compensated hitbox history rewind (`RewindHistory`, `HitboxSnapshot`, `evaluate_hit_rewound`):** circular server-side pose ring buffer with `Vec3.lerp` position/extent interpolation, `floki_math.Quat.slerp` orientation interpolation, local-frame ray-vs-OBB intersection, and anti-cheat `max_rewind_ticks` window clamping plus future-tick rejection.
 - **Spatial interest management and dedicated server (`InterestManager`, `DedicatedServerLoop`):** classifies entities via `floki_graph.cell_of_point` and `CellCoord.chebyshev_distance` into `FullRate`, `HalfRate`, `QuarterRate`, and `Culled` tiers, accumulates priority (`tier_weight * distance_factor`) under a strict per-tick byte budget without permanent starvation, and runs a zero-GPU headless tick loop emitting BLAKE3 authoritative world digests.
 
+The predictor accepts only increasing server ticks and nondecreasing input sequences. It compares every pose field at the acknowledged sequence before replaying newer commands. Rewind uses the recorded membership at exact ticks. Between ticks it interpolates shared entities and holds a departing pose until the next sample. New entities first appear at their recorded spawn tick.
+
 ## GGPO deterministic rollback and 10k-unit RTS lockstep
 
 [rollback_lockstep.blood](rollback_lockstep.blood) provides peer-to-peer and lockstep determinism:
 
 - **GGPO rollback (`RollbackSession`, `FighterArena`, `step_fighter_arena_bytes`):** configurable player count, input delay, and max rollback window backed by a circular serialized state + BLAKE3 digest ring buffer, remote input prediction, out-of-order/late misprediction rollback and deterministic replay, and live confirmed-frame `DesyncReport` detection.
 - **10k-unit fixed-point RTS lockstep (`LockstepSession`, `RtsWorld`, `RtsCommand`, `RtsUnit`):** integer `i64` mm unit movement and simultaneous combat using exact `std.u64.isqrt` distance math, canonical `(player_id, command_seq)` turn sorting independent of network arrival order, clean stalling on missing peer batches, ownership enforcement, and per-turn BLAKE3 consensus hashes verified on 10,000 units.
+
+RTS commands address half-open ID ranges even in shuffled or sparse storage. The v2 consensus digests include player collision extents in the dedicated world and movement speed, damage and attack range in the RTS world. Peers must use the same digest version.
 
 ## Opus VoIP jitter buffer, transport descriptors, and network simulator
 
