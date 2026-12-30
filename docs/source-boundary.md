@@ -11,6 +11,8 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package
 | `color` | [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
 | `verify` | [Clock tests](../pkg/verify/package.blood), [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) and [desktop tests](../pkg/desktop/package.blood) | Exercise clock arithmetic, FLIP group indexing, rounded buffer budgets and the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
 
+[Ink](../pkg/ink/README.md) binds both words of a scoped [core](../pkg/core/README.md) identifier to a [visibility](../pkg/visibility/README.md) chart. Its [manifest](../pkg/ink/package.blood) grants no host capabilities. Visibility remains independent of core, and the surface binding uses the existing 32-byte depth tag.
+
 ### Why some operations stay local
 
 - **Image interchange.** Floki keeps its own [PNG profile](../pkg/interop/README.md) rather than depending on Blood's `image` package so RGBA output stays preserved under bounded decompression from `std.compress.deflate` with zero extra module dependencies.
