@@ -99,6 +99,8 @@ The [hardware comparisons](../cli/particle_device_tests.blood) check saturation,
 
 ## Verification
 
+Use the public emitter API to obtain a compute program. The [offline compiler tests](offline_tests.blood) build their own private probe to check shader compilation without a device.
+
 Run the CPU suite from the workspace root.
 
 ```sh
