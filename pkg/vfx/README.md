@@ -81,6 +81,10 @@ Use a UAV barrier or the backend's equivalent write-to-read synchronization betw
 
 N and P denote item counts passed to the grid helper. The ordered compaction walk is serial. Particle evaluation, child initialization and sorting run across lanes. Children first advance on the next tick. Only age expiry triggers death rules. A kill on impact retains the hit event. Each child starts with just the alive flag. A draw indexes particles through the first live count of sorted entries, with lower slot indices first on equal depth. Transition arguments to indirect use and the particle and sort buffers to shader reads before drawing. The dispatch arguments cover the final live count, so they cannot replace the capacity grids above. Swap live input and output bindings for the next tick. Restore free stack and job bindings after their aliases. Never swap the free stack with the draw arguments.
 
+### Check individual effects
+
+[`EffectParticles`](effect_kernels_particles.blood) uses `ParticlePool.spawn_custom` and `step_dual_collision` with stable site indices. [`EffectLayers`](effect_kernels_layers.blood) builds and sorts indexed ribbons or projects a decal from the nearest depth sample. `EffectBatch` supplies immutable input and resident state to `floki_effect_step` with one grid of 64-thread groups per tick. Bind structured `uint` input at `t0` (Metal 3) and state at `u0` (Metal 6). Insert a barrier before copying or reusing state. [`EffectFrame.readback`](effect_kernels_readback.blood) compares each returned row with a CPU oracle after completion.
+
 ### Readback
 
 After the producing barrier, copy into staging memory, wait for the submission fence and read only active ranges. Counters 0 through 9 are live, free, next PCG low and high, primary spawns, deaths including impact kills, child spawns, contacts, and child-start PCG low and high. Live plus free equals N. The start of the free stack through free minus one and the first live output indices partition the pool. Read draw fields in vertex count, instance count, start vertex, start instance order. Dispatch fields are X, Y, Z in groups.

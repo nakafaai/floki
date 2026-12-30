@@ -159,6 +159,10 @@ Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame r
 
 At the [ferry winch](proof_warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof_warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
 
+## Check spray, ribbons and decals
+
+[E03 through E08](torture_effects.blood) advance 1,200 ticks at 240 Hz. Four pools launch one droplet per site through a fan jet, stepped reversed depth, a sparse distance field and a turbulent wall. Each record retains position, velocity, age and contact impulses per unit mass. Two overlapping ribbons change draw order and composite color. A moving panel occludes a projected decal. The trace records emitted and retired counts, mass balance and the first measured impact, order change or occlusion.
+
 ## Migrate a mouth pose
 
 Save the following input as `pose.json` and run `./floki migrate-visemes pose.json`. The command prints a [migration manifest](../rig/README.md#import-a-tagged-viseme-pose) and leaves the input unchanged.
