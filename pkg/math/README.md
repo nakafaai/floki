@@ -37,7 +37,7 @@ let arc = floki_math.HingeArc { pivot, start_rad: 0.0, end_rad: std.f64.PI * 0.5
 let gap = floki_math.sweep_hinged_box(leaf, arc, obstacle, 1e-6)?
 ```
 
-Compare `gap.lower_m` with the required clearance. The closest observed pose has distance `gap.witness_m` at `gap.angle_rad`. The two distances differ by at most the requested tolerance. Use a tighter tolerance to resolve a threshold between them. An unresolved interval fails with `.Unresolved`. The [tests](contact/hinge_tests.blood) include a thin obstruction between two clear poses and a tilted assembly with an offset pivot.
+Compare `gap.lower_m` with the required clearance. The closest observed pose has distance `gap.witness_m` at `gap.angle_rad`. Replay that pose with `arc.frame(gap.fraction)?.carry_box(leaf)?` in the scene. The two distances differ by at most the requested tolerance. Use a tighter tolerance to resolve a threshold between them. An unresolved interval fails with `.Unresolved`. The [tests](contact/hinge_tests.blood) include a thin obstruction between two clear poses and a tilted assembly with an offset pivot.
 
 [Signed distance primitives](sdf.blood) define `Aabb`, `Ray`, `Capsule`, `Sdf`, and CSG operators (`smooth_min`, `intersection`, `difference`).
 
@@ -48,12 +48,11 @@ Compare `gap.lower_m` with the required clearance. The closest observed pose has
 Use [RigidFrame.carry_box](contact/faces.blood) to place a part with the same transform as the camera and its targets. `Obb3D.half` holds half the local dimensions in metres. Obtain the actual face with `face_rim`. Its [SurfaceId](contact/clearance.blood) names the owner, the piece including its offset, and one face bit. Bits 1, 2, 4, 8, 16 and 32 are local −X, +X, −Y, +Y, −Z and +Z. Rotation carries those axes into the world.
 
 ```blood
-let rim = foot.face_rim(underside)?
-let pad = floki_math.box_bearing(board, top, rim)?
+let pad = floki_math.box_joint(board, top, foot, underside)?
 let seated = pad.fits(0.000002)
 ```
 
-[box_bearing](contact/bearing.blood) measures the entire convex rim, ordered around the perimeter in either direction, with 3 to 256 distinct corners. A turned vessel may supply its actual bearing ring. Check the rest of the object separately for penetration and movement. Positive `max_gap_m` measures lift. Negative `min_gap_m` measures intrusion. Negative `edge_margin_m` measures overhang. See [placement tests](contact/bearing_tests.blood) for working examples on rotated boards and doorway pieces.
+[box_joint](contact/bearing.blood) checks that the two faces oppose each other. For an explicit polygon, `box_bearing(board, top, rim)` measures the entire convex rim, ordered around the perimeter in either direction, with 3 to 256 distinct corners. A turned vessel may supply its actual bearing ring. Check the rest of the object separately for penetration and movement. Positive `max_gap_m` measures lift. Negative `min_gap_m` measures intrusion. Negative `edge_margin_m` measures overhang. See [placement tests](contact/bearing_tests.blood) for working examples on rotated boards and doorway pieces.
 
 For a seated patch, call [pad.load](contact/loads.blood) with the masses and their centres in world coordinates, the acceleration vector in m/s² and the same tolerance. Include the mass of the carrier. For an unfastened base, `can_rest` checks the friction coefficient and the required inset of the line of action from each edge. For a fixed attachment, inspect tension, compression, shear and the reaction moment about the pad centroid. The [load tests](contact/load_tests.blood) cover a shelf, a wall bracket and a ceiling. This static single-patch calculation reports demand. Fastener capacity and load sharing among independent brackets require separate data.
 
