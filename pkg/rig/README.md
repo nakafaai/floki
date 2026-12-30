@@ -17,9 +17,27 @@ The callback must bound gap changes by elbow displacement plus
 `deformation` times angular travel. Include garment ease in the gap.
 For successive samples, pass the bound on relative travel per normalized
 tick to `sweep_clearance`. Treat a blocked or unresolved result as a
-failed solve. Use the [GPU sweep](../gpu/rig_clearance.blood) for device
+failed solve. Use the [GPU sweep](rig_clearance.blood) for device
 batches. Run `blood --frozen test pkg/rig -k elbow` for the
 [scalar fixtures](elbow_tests.blood).
+
+## Sweep fitted limbs against moving solids
+
+Dispatch [rig_clearance](rig_clearance.blood) in groups of 64. Use one
+`RigSweep` per forbidden pair, in metres relative to the obstacle. Each
+endpoint stores xyz and radius. Each box stores its half extents and an
+upper bound on nonlinear displacement during the tick. Supply the job
+count in b0, jobs in t0 and results in u0. Metal uses buffers 2, 0 and 1
+respectively. The two backends share one kernel.
+
+Accept only `RigSweepResult.clear()`. Status 1 reports a penetrating time
+and bone station, 2 an unresolved interval and 3 invalid input. For a
+unit box and radius 0.1, a stationary vertical segment at x=1.2 clears.
+Moving that segment to x=-1.2 in one tick crosses the box at t=0.5.
+At x=1.1 the numerical guard requires refinement. A negative radius is
+invalid. Check the [host layout](rig_clearance_tests.blood) with
+`blood --frozen test pkg/rig -k "rig clearance"` and compare those four
+cases on the target device before accepting dispatch evidence.
 
 ## Material calibration
 
