@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Direct imports use `source: .Blood`. All 30 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Direct imports use `source: .Blood`. All 33 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
