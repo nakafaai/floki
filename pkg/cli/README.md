@@ -28,6 +28,31 @@ The CPU film contract commands are available without a GPU or world file:
 
 This wave is a CPU-only scaffold. `film build` emits a recipe and does not compile a film binary, and `film preview` records a schedule plan without rendering pixels, opening a device or producing images. Blood film authoring, rendering and delivery commands arrive in later waves; see [ADR 0005](../../docs/adr/0005-film-pipeline.md).
 
+## Inspect, check and map an edit list
+
+The CPU edit commands read canonical `floki_cinema` edit-list JSON without a GPU, media file or world file:
+
+```sh
+./floki edit inspect cut.json
+./floki edit check cut.json
+./floki edit check cut.json --reel take-7.reel.json
+./floki edit frame cut.json --frame 1
+./floki edit frame cut.json --frame 1 --reel take-7.reel.json
+./floki edit roundtrip cut.json
+```
+
+`cut.json` is the exact canonical JSON string from `floki_cinema.EditTimeline.encode` (an `EditList` with version, rational frame rate, frames, channels, tracks, clips, mapping and markers). The canonical form is strict: extra whitespace or a trailing newline makes the input noncanonical, and `EditTimeline.restore` rejects it too. `REEL.json` is the canonical offline record string from `floki_cinema.EditReel.record()`.
+
+`edit inspect` decodes and validates the list and prints a deterministic JSON report with schema and kind, `canonical`, `roundtrip` and `stable` codec status, the canonical encoding SHA-256 (`sha256`), input SHA-256 and byte count, version, rate, frame and channel counts, track, video-track, audio-track, clip, marker and distinct reel counts, exact `duration_ticks` at 240 Hz, exact `audio_samples` at 48 kHz, honest limits and typed issues. `edit check` prints `ok`, canonical digest, frame, track and clip counts, `reel_handles_checked`, `reel_records` and typed issues. Both exit 0 when valid, 1 on missing, malformed, noncanonical or invalid input, and 2 on bad usage. Issues are `{kind, field, track, clip}` records using `Unsupported`, `Invalid` or `OutOfRange` and the `floki_cinema` field codes (`edit.version`, `edit.format`, `edit.track.id`, `edit.clip.id`, `edit.bounds`, `edit.overlap`, `edit.level`, `edit.unreduced`, `edit.marker`, `edit.reel.ref`, `edit.reel.version`, `clock.rate`, `clock.time`, `edit.map`, `edit.json`, `edit.noncanonical`, and handle or reel errors from full compile).
+
+Offline validation checks version 1, a reduced rational frame rate from 1 through 240 fps, nonzero frames, at most 8 channels, unique nonzero track and clip ids, clip bounds and ordering, dissolve overlap, track level and audio blend, mapping reduction, nonzero denominators and speeds, mapping overflow, marker bounds and labels, and reel reference identity (nonzero id, 64 lowercase hex fingerprint, one fingerprint per reel id). It does not check reel handles, media availability, source ordinals or PTS holes. Supplying repeatable `--reel FILE` flags on `check` loads offline reel records with `EditReel.offline` and runs the full `EditTimeline.restore` compile, so reel identity and video and audio handles are checked and `reel_handles_checked` becomes true.
+
+`edit frame EDITLIST.json --frame N` requires one strict unsigned decimal frame number. It prints the exact 240 Hz `ticks` and 48 kHz `samples` half-open ranges from `RationalRate.frame` and lists every active (nonzero-level) track clip overlapping the frame window in track order. Each segment reports track id, kind, clip id, reel reference, record range, exact source rational start and end from `EditMap.at`, speed and dissolve. Frames without clips report empty segments, and a frame at or beyond the list length exits 1 with `error: "edit.frame.range"`. Without `--reel`, the report has `conform: false` and maps decisions only. With `--reel FILE` flags, the command runs `EditTimeline.restore` and `EditTimeline.frame` in `.Master` mode, sets `conform: true`, reports resolved picture and sound counts, and lists `missing` entries with reason, record range and optional source ordinal range. Offline reel records carry no media bindings, so their uses appear as `Offline` missing entries and no media is read.
+
+`edit roundtrip` decodes and re-encodes the canonical JSON without writing any file and reports `canonical`, `equal`, `stable`, input and canonical SHA-256 values, byte counts and issues; it exits 0 only when the input is canonical JSON. Structural validation belongs to `check`.
+
+All four commands are pure CPU and deterministic. They never decode or encode media, render pixels, write files, open a GPU device or spawn a process. Unknown subcommands, extra arguments, unknown flags, duplicate `--frame` values and missing flag values exit 2 with usage; a missing file exits 1 with a diagnostic.
+
 ## Inspect color views and bake a LUT
 
 The CPU color commands read no world file, open no device and spawn no process:
