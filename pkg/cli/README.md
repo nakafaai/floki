@@ -8,6 +8,18 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+## Plan and check a film scaffold
+
+The CPU film contract commands are available without a GPU or world file:
+
+```sh
+./floki film new starter
+./floki film check starter/film.plan.json
+./floki film plan starter/film.plan.json
+```
+
+`film new` writes the canonical starter plan artifact `film.plan.json`; `check` validates it through `floki_film.FilmSpec` and prints a JSON report with the plan digest, frame count and typed issues; `plan` prints the same report. The plan file is a generated contract artifact, not a hand-authored film source. Rendering, Blood film authoring and delivery commands arrive in later waves; see [ADR 0005](../../docs/adr/0005-film-pipeline.md).
+
 ## Audit a workspace change
 
 Run [the workspace checks](../../docs/production-guide.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. Both `graph` and `rig` also consume `ink` directly for projection and guide math. The dependency check rejects reverse imports and any device dependency in those paths. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
@@ -796,7 +808,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 148 direct grants across the 37 workspace packages (including `film -> core`, `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 149 direct grants across the 37 workspace packages (including `film -> core`, `cli -> film`, `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
 
 ## Build the Vulkan frame shader
 
