@@ -1,6 +1,6 @@
 # Floki CLI
 
-For a Blood host with a drained encoder report, the [paired movie adapters](../../docs/mux.md#consume-a-paired-encoder-report) combine the two streams with their stereo mixes. They require no device access.
+For a Windows Blood host with a drained encoder report, [`mux_windows`](mux_pair.blood) combines the two streams with their stereo mixes. Inside `floki_cli`, the package-private `mux_apple` helper does the same for Apple encoder reports. Neither opens a device. The [paired movie guide](../../docs/mux.md#consume-a-paired-encoder-report) describes the shared inputs.
 
 Build [the CLI](../../README.md#get-started) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
 
@@ -20,7 +20,7 @@ The CPU film contract commands are available without a GPU or world file:
 ./floki film preview starter --frame 0 --width 1280 --samples 32
 ```
 
-`film new` writes the canonical starter plan artifact `film.plan.json` plus a starter Blood 0.0.26 consumer workspace (`workspace.blood`, `film/package.blood` with a placeholder Floki revision, `film/main.blood`, and `README.md`). `check` validates the plan through `floki_film.FilmSpec` and prints a JSON report with the plan digest, frame count and typed issues; `plan` prints the same report. The plan file is a generated contract artifact, not a hand-authored film source. `build` and `preview` accept a film directory holding `film.plan.json` or a `PLAN.json` path directly.
+`film new` writes the canonical starter plan artifact `film.plan.json` plus a starter Blood 0.0.28 consumer workspace (`workspace.blood`, `film/package.blood` with a placeholder Floki revision, `film/main.blood`, and `README.md`). `check` validates the plan through `floki_film.FilmSpec` and prints a JSON report with the plan digest, frame count and typed issues; `plan` prints the same report. The plan file is a generated contract artifact, not a hand-authored film source. `build` and `preview` accept a film directory holding `film.plan.json` or a `PLAN.json` path directly.
 
 `film build DIR` validates `DIR/film.plan.json` and writes the canonical `film.build.json` recipe next to the plan, or into `--out DIR` when given. The recipe records the schema version, plan SHA-256, film id, title, total frames, target, optimization level, LTO mode, and a staged consumer-workspace `blood --frozen build film.main ...` command for `windows-x64`, `macos-arm64` or `linux-x64`. Defaults are target `windows-x64`, `--opt 3`, `--lto full`, and a staged output directory `out`; the default command stages `out/film.exe` on Windows and `out/film` on macOS and Linux. With `--out DIR`, the recipe is written to `DIR/film.build.json` and the staged binary path is `DIR/film.exe` on Windows or `DIR/film` on macOS and Linux. The report prints `ok`, `plan_sha256`, `frames`, `recipe_path`, `target`, `opt`, `lto`, the recipe, its SHA-256 and `spawned_compiler: false`. The CLI never spawns a compiler or any other external process.
 
@@ -130,7 +130,7 @@ The [game chapter cameras](showcase_play.blood) follow the signal house, warden,
 
 ## Replay Tide Tower offline
 
-Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise save migration and rollback. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
+Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise the current-save update and rollback cycle. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
 
 ## Return through the aqueduct
 
@@ -150,7 +150,7 @@ The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the 
 
 ## Stage multi-platform exports offline
 
-Run `./floki export TARGET WORLD.json OUT_DIR [--opt z|3] [--lto full|thin]` (backed by [`pkg/mobile_web`](../mobile_web/README.md)) to stage verified offline bundles for `windows-x64`, `macos-arm64`, `linux-x64`, `ios-arm64`, `android-arm64`, `web-wasm`, `xbox-gdk`, `ps5`, or `switch2`. Each export writes `target-profile.json`, `build-recipe.json` (exact Blood `0.0.26` `--target`, `--emit`, `--opt`, and `--lto` flags), target surface or Console HAL checklist manifests (`index.html`, `present.wgsl`, and `world.fpak.json` for `web-wasm`; `ios-surface.json`; `android-surface.json`; `desktop-surface.json`; or `console-hal-checklist.json`), and a readback-verified `export-manifest.json`.
+Run `./floki export TARGET WORLD.json OUT_DIR [--opt z|3] [--lto full|thin]` (backed by [`pkg/mobile_web`](../mobile_web/README.md)) to stage verified offline bundles for `windows-x64`, `macos-arm64`, `linux-x64`, `ios-arm64`, `android-arm64`, `web-wasm`, `xbox-gdk`, `ps5`, or `switch2`. Each export writes `target-profile.json`, `build-recipe.json` (exact Blood `0.0.28` `--target`, `--emit`, `--opt`, and `--lto` flags), target surface or Console HAL checklist manifests (`index.html`, `present.wgsl`, and `world.fpak.json` for `web-wasm`; `ios-surface.json`; `android-surface.json`; `desktop-surface.json`; or `console-hal-checklist.json`), and a readback-verified `export-manifest.json`.
 
 Confirm [partner access](../../docs/steam.md#confirm-partner-access) separately before preparing a private preview. A private host must supply a complete list of mounted depots and preserve the original demo launch context through shutdown. The local package and review commands cannot establish a Steam license.
 
@@ -297,13 +297,13 @@ The [game edit](showcase_sound_play.blood) reads each action in the seven saved 
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
 
-Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the [Blood planner](planner.blood).
+Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner.blood) inside `floki_cli`.
 
-Run `./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only` for the [loopback inspector](../companion/README.md). Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
+Run `./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only` for the [loopback inspector](../companion/README.md) and its versioned `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
 
 The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 
-Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
+Use the package-private [two-camera sharding helpers](../../docs/shards.md) inside `floki_cli` to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
 
 ## Stop the ferry winch
 
@@ -333,20 +333,19 @@ Save the following input as `pose.json` and run `./floki migrate-visemes pose.js
 }
 ```
 
-The two inputs route to channels 14 and 17 respectively. Each entry retains its original numeric ID, IPA, weight and optional confidence. A historical V09 without IPA fails even if the weight is zero. Unknown dictionary versions and contradictory labels are errors. An untagged ABI 1 world continues to use the current rig dictionary.
+The two inputs route to channels 14 and 17 respectively. Each entry retains its original numeric ID, IPA, weight and optional confidence. A historical V09 without IPA fails even if the weight is zero. Unknown dictionary versions and contradictory labels are errors. This command is an explicit offline migration helper. Runtime speech accepts only `visemeSchema` 2 and rejects schema 1 sources; an untagged ABI 1 world continues to use the current rig dictionary.
 
 ## Check a scene and its media
 
 ```sh
 ./floki verify examples/room.json
-./floki verify examples/room.json --profile neutral
 ./floki verify world.json --png opening.png --pcm mix.f32le --channels 2
-./floki verify world.json --profile neutral --expect reviewed-job.json --png opening.png --pcm mix.f32le
+./floki verify world.json --expect reviewed-job.json --png opening.png --pcm mix.f32le
 ```
 
-The default `--profile legacy` requires at least four tension cues per part. Use `--profile neutral` to remove that quota. Both policies check authored cues, timing, physics inputs, rooms, poses and framing.
+The current editorial policy has no tension-cue minimum. It checks authored cues, timing, physics inputs, rooms, poses and framing. There is no `--profile` flag; passing one exits 2.
 
-Both [calibration studio](../../examples/room.json) commands exit 1. Legacy reports `tension.quota` and failed framing. Neutral passes the timeline check but still reports `framing_passed: false`. Look under each shot's `framing` for the cause and failure time.
+The [calibration studio](../../examples/room.json) command exits 1 because framing fails. It reports `framing_passed: false` and the timeline check passes with its one authored cue. Look under each shot's `framing` for the cause and failure time.
 
 Without `--expect`, the CLI measures files without checking their production identity. Omitted media gates are null.
 
@@ -355,7 +354,7 @@ Without `--expect`, the CLI measures files without checking their production ide
 
 ### Verify against a trusted job
 
-Pass a separate UTF-8 JSON file of at most 64 KiB with `--expect`. Its `profile` must match the selected policy. Include `frame`, `mix` or both. Omit unused targets. Null, duplicate and unknown fields are invalid. Replace each placeholder below with the corresponding independently reviewed [producer receipt](capture.blood) digest, 64 lowercase hexadecimal characters.
+Pass a separate UTF-8 JSON file of at most 64 KiB with `--expect`. Its `profile` field must be `"neutral"`. Include `frame`, `mix` or both. Omit unused targets. Null, duplicate and unknown fields are invalid. Replace each placeholder below with the corresponding independently reviewed [producer receipt](capture.blood) digest, 64 lowercase hexadecimal characters.
 
 ```json
 {
@@ -383,7 +382,7 @@ Pass a separate UTF-8 JSON file of at most 64 KiB with `--expect`. Its `profile`
 - The mix covers all parts in order. Its contract supplies the channel count (1 or 2) and finite meter limits. Tolerance must be nonnegative and clipping always fails. An explicit `--channels` must agree.
 - A rejected or unreadable file exits 1. Check `image_error` and `mix_error` separately. Scene or contract parsing failures use `manifest_error`. An observed identity may accompany a failed comparison. Always require exit 0 and `passed: true`.
 
-Producers call `record_readback` with the actual render request and RGBA8 buffer, and `record_mix` with the whole mixer output. Their `identity_sha256` values bind the manifest and media coordinates to decoded content. Keep approved values separate from the candidate files. Raw content hashes and a candidate's own report cannot establish approval. One frame and a mix cannot establish whole-film coverage or rights clearance.
+Producers call `record_readback` with the actual render request and RGBA8 buffer. For a mix, `floki_verify.capture_mix` takes the whole mixer output and returns a `MixIdentity`; inside `pkg/cli`, the package-private `record_mix` helper wraps that identity in a `MixReceipt` and can publish `.f32le` samples for in-package tests. The `identity_sha256` values in those receipts bind the manifest and media coordinates to decoded content. Keep approved values separate from the candidate files. Raw content hashes and a candidate's own report cannot establish approval. One frame and a mix cannot establish whole-film coverage or rights clearance.
 
 ## Prepare and audit an offline compute program
 
@@ -444,7 +443,7 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 
 The [ray query diagnostic](ray_command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX` or `floki device-query dxr DIRECTORY --enable-hardware INDEX`. Use a reviewed shader directory and an explicitly authorized adapter. Each command checks 44 ray results against the CPU reference. Inspect the [Vulkan build modes](../../docs/vulkan-query.md#explicit-device-dispatch) and [DXR limits](../../docs/dxr-query.md#cpu-checks-and-hardware-limits) before use. Exit the process on any error. The commands do not produce images or video.
 
-The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.26 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.28 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe and query commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
@@ -739,7 +738,7 @@ The [source inventory](source_audit.blood) pins the GPU manifest, including the 
 
 Run `git ls-tree -r --full-tree HEAD > tree.txt` from the root, then `./floki audit-source tree.txt`. Use a UTF-8 listing. This checks a committed tree. It cannot see uncommitted changes or establish the authenticity of a supplied listing.
 
-The report counts Blood files and pinned grants, and lists any remaining non-Blood sources. After retiring all twelve historical native adapter and shader files, a clean repository reports `only_blood_sources: true` with `legacy_files: []`. The [source policy](source_audit.blood) rejects any `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file and rejects unreviewed changes to the workspace, lock, package manifests (including [`pkg/film/package.blood`](../film/package.blood), [`pkg/color/package.blood`](../color/package.blood), [`pkg/denoise/package.blood`](../denoise/package.blood), [`pkg/visibility/package.blood`](../visibility/package.blood), [`pkg/ink/package.blood`](../ink/package.blood), [`pkg/cloth_xpbd/package.blood`](../cloth_xpbd/package.blood), [`pkg/sim_core/package.blood`](../sim_core/package.blood), [`pkg/cache/package.blood`](../cache/package.blood), [`pkg/assets/package.blood`](../assets/package.blood), [`pkg/deformable/package.blood`](../deformable/package.blood), [`pkg/rigid/package.blood`](../rigid/package.blood), [`pkg/continuum/package.blood`](../continuum/package.blood), [`pkg/game/package.blood`](../game/package.blood), [`pkg/narrative/package.blood`](../narrative/package.blood), [`pkg/hud/package.blood`](../hud/package.blood), [`pkg/engine2d/package.blood`](../engine2d/package.blood), [`pkg/ai_nav/package.blood`](../ai_nav/package.blood), [`pkg/terrain/package.blood`](../terrain/package.blood), [`pkg/vehicle/package.blood`](../vehicle/package.blood), [`pkg/vfx/package.blood`](../vfx/package.blood), [`pkg/netcode/package.blood`](../netcode/package.blood), [`pkg/scripting/package.blood`](../scripting/package.blood), [`pkg/companion/package.blood`](../companion/package.blood), [`pkg/steam/package.blood`](../steam/package.blood), [`pkg/mobile_web/package.blood`](../mobile_web/package.blood), and [`pkg/xr/package.blood`](../xr/package.blood)) or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The source audit also pins [the naming policy](../../blood-lint.json). The [lock](../../package.lock) pins all 21 official packages. Only `verify` is test-only. The SBOM reports the `test_only` flag for each dependency. Review the content and update the policy whenever an authorized grant changes.
+The report counts Blood files and pinned grants, and lists any remaining non-Blood sources. After retiring all twelve historical native adapter and shader files, a clean repository reports `only_blood_sources: true` with `native_source_files: []`. The [source policy](source_audit.blood) rejects any `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file and rejects unreviewed changes to the workspace, lock, package manifests (including [`pkg/film/package.blood`](../film/package.blood), [`pkg/color/package.blood`](../color/package.blood), [`pkg/denoise/package.blood`](../denoise/package.blood), [`pkg/visibility/package.blood`](../visibility/package.blood), [`pkg/ink/package.blood`](../ink/package.blood), [`pkg/cloth_xpbd/package.blood`](../cloth_xpbd/package.blood), [`pkg/sim_core/package.blood`](../sim_core/package.blood), [`pkg/cache/package.blood`](../cache/package.blood), [`pkg/assets/package.blood`](../assets/package.blood), [`pkg/deformable/package.blood`](../deformable/package.blood), [`pkg/rigid/package.blood`](../rigid/package.blood), [`pkg/continuum/package.blood`](../continuum/package.blood), [`pkg/game/package.blood`](../game/package.blood), [`pkg/narrative/package.blood`](../narrative/package.blood), [`pkg/hud/package.blood`](../hud/package.blood), [`pkg/engine2d/package.blood`](../engine2d/package.blood), [`pkg/ai_nav/package.blood`](../ai_nav/package.blood), [`pkg/terrain/package.blood`](../terrain/package.blood), [`pkg/vehicle/package.blood`](../vehicle/package.blood), [`pkg/vfx/package.blood`](../vfx/package.blood), [`pkg/netcode/package.blood`](../netcode/package.blood), [`pkg/scripting/package.blood`](../scripting/package.blood), [`pkg/companion/package.blood`](../companion/package.blood), [`pkg/steam/package.blood`](../steam/package.blood), [`pkg/mobile_web/package.blood`](../mobile_web/package.blood), and [`pkg/xr/package.blood`](../xr/package.blood)) or licenses. The [standalone shader builder](../../scripts/compile_slang.blood) has its own mandatory blob pin because it runs external programs. The source audit also pins [the naming policy](../../blood-lint.json). The [lock](../../package.lock) pins all 21 official packages. Only `verify` is test-only. The SBOM reports the `test_only` flag for each dependency. Review the content and update the policy whenever an authorized grant changes.
 
 The [GPU manifest](../gpu/package.blood) names the Apple framework calls and Objective-C selectors used by the [Apple renderer](../gpu/apple_render.blood) (including `MTLDevice.name` and `NSString.UTF8String` for bounded adapter-name queries) and the [paired encoder](../../docs/videotoolbox.md). Review the [native declarations](../gpu/apple_encode_abi.blood) alongside the manifest. A matching pin establishes source identity. It leaves SDK linkage and hardware encoding untested.
 
@@ -759,11 +758,11 @@ To compare a change with its base, pass [the previous table](standards/limits.bl
 
 ## Review a Windows v1 frame plan
 
-The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The legacy C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
+The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
 
 ### Prepare both plans without a device
 
-Use clean Windows x64 builds with Blood 0.0.26, the same standard library, SDK, locked packages and flags. Run each command from the repository root. Set `OUT` to an existing directory outside the checkout and `INDEX` to the intended DXGI ordinal. Use the same boot's independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
+Use clean Windows x64 builds with Blood 0.0.28, the same standard library, SDK, locked packages and flags. Run each command from the repository root. Set `OUT` to an existing directory outside the checkout and `INDEX` to the intended DXGI ordinal. Use the same boot's independently observed adapter `LUID` in canonical decimal `HIGH:LOW` form. The high word is a signed 32-bit value and the low word is unsigned. Use a new directory for every plan and capture.
 
 ```sh
 blood --frozen check
@@ -826,7 +825,7 @@ On success the [comparison](parity_check.blood) reports the plan and book digest
 
 ## Validate the dependency graph
 
-Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.26 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
+Run these commands from the workspace root after fetching the locked dependencies. Stop if the compiler exits with an error. Blood 0.0.28 can truncate the default report at 25 rows even when `skipped` is zero, so keep the explicit limit.
 
 ```sh
 blood --frozen check

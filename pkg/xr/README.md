@@ -29,13 +29,13 @@ A failed GPU wait stops teardown before any session children are destroyed. A fa
 
 [Signed tangent spans](stereo_foveated.blood) preserve horizontal and vertical FOV flips. Missing position or orientation validity suppresses projection. Valid poses can still be used without the corresponding tracked bits. The driver interprets one gaze UV as a ray through a 90 degree square centered between the eyes, then projects it separately for each eye. Use `FoveationMode.GazePose` to pass a validated tracking-space gaze pose to the driver. `stereo_gaze_modes` projects its forward ray at infinity. The application supplies gaze data. A standalone rate map takes eye-local UV and protects every tile intersecting the inner disk.
 
-The aggressive preset's 45% threshold is an analytical estimate from tile areas and shading footprints on the test profiles. Actual GPU savings require a device benchmark. `step_frame` simulates work against the predicted display period. The compatibility method `XrSessionDriver.step_observed_frame` injects sample, start and submission times before the frame begins. Both methods return `simulated = true`. The legacy `motion_to_photon_ns` field estimates sample-to-predicted-display time. Neither path measures photons, compositor drops or actual reprojection. `previous_frame_discarded` records a qualified begin result separately from the current frame's estimated deadline miss.
+The aggressive preset's 45% threshold is an analytical estimate from tile areas and shading footprints on the test profiles. Actual GPU savings require a device benchmark. `step_frame` simulates work against the predicted display period. The replay method `XrSessionDriver.step_observed_frame` injects sample, start and submission times before the frame begins. Both methods return `simulated = true`. The `motion_to_photon_ns` field estimates sample-to-predicted-display time. Neither path measures photons, compositor drops or actual reprojection. `previous_frame_discarded` records a qualified begin result separately from the current frame's estimated deadline miss.
 
 ## CPU verification
 
 The [mock runtime](recording_tests.blood) supplies scripted lifecycle events, head poses and gaze samples to the session tests. These fixtures stay private to the test suite. A real headset still needs its own tracking and display checks.
 
-From the repository root with Blood 0.0.26, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results.
+From the repository root with Blood 0.0.28, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results.
 
 ```sh
 blood pkg fetch

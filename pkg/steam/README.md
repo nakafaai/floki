@@ -1,6 +1,6 @@
 # Floki Steamworks Flat C API (`floki_steam`)
 
-`floki_steam` is a Layer 5 host package from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) implementing Valve's `steam_api_flat.h` C ABI in 100% Pure Blood `0.0.26` with zero C/C++ wrapper files, strictly minimal host capabilities (`[.Fs, .Stdio, .Env]`), and reviewed `@indirect` dynamic symbol invocation.
+`floki_steam` is a Layer 5 host package from [ADR 0002](../../docs/adr/0002-unified-game-cinema-companion.md) implementing Valve's `steam_api_flat.h` C ABI in 100% Pure Blood `0.0.28` with zero C/C++ wrapper files, strictly minimal host capabilities (`[.Fs, .Stdio, .Env]`), and reviewed `@indirect` dynamic symbol invocation.
 
 ## Dynamic Runtime Loader and ABI Surface
 

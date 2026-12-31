@@ -16,7 +16,7 @@ The [catalog](../pkg/verify/torture_plan.blood) defines 160 cases. Each run adva
 | [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | R01 through R08 | No measurement |
 | [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | E01 and E02 | No measurement |
 
-Run these from the workspace with the matching Blood 0.0.26 standard library. The first test command excludes all device cases. The second requires a reserved supported device and selects its native backend.
+Run these from the workspace with the matching Blood 0.0.28 standard library. The first test command excludes all device cases. The second requires a reserved supported device and selects its native backend.
 
 ```sh
 blood pkg fetch
@@ -98,7 +98,7 @@ The tables below preserve the historical CPU baseline on a single reference mach
 | CPU | AMD Ryzen 7 5800X (8 cores, 16 threads) |
 | System RAM | 31.9 GB |
 | GPU (present, unused in offline CPU passes) | NVIDIA GeForce RTX 4070 Ti (Driver `32.0.16.2147`) |
-| Blood toolchain (historical baseline) | `blood 0.0.25 (#02fef4fd, store vintage #e480e909)` with LLVM Clang (active workspace now pins Blood `0.0.26`) |
+| Blood toolchain (historical baseline) | `blood 0.0.25 (#02fef4fd, store vintage #e480e909)` with LLVM Clang (active workspace now pins Blood `0.0.28`) |
 | Verdict cache | Disabled (`BLOOD_NO_VERDICT_CACHE=1`) for all test measurements |
 
 ## CLI Build Times
@@ -199,7 +199,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test pkg/cloth_xpbd pk
 
 ## Blood `0.0.26` Phase G6 / `v0.1.0` Measured Baseline (`21eeb94`)
 
-All timings, binary sizes, and SHA-256 digests below were directly measured on Windows 11 Pro with an NVIDIA GeForce RTX 4070 Ti against base commit `21eeb94` (`origin/main`, 31 workspace packages, `only_blood_sources: true`, `legacy_files: []`, `grants: 37`) with `BLOOD_NO_VERDICT_CACHE=1`.
+All timings, binary sizes, and SHA-256 digests below were directly measured on Windows 11 Pro with an NVIDIA GeForce RTX 4070 Ti against base commit `21eeb94` (`origin/main`, 31 workspace packages, `only_blood_sources: true`, `native_source_files: []`, `grants: 37`) with `BLOOD_NO_VERDICT_CACHE=1`.
 
 ### Live Measurement Environment (`21eeb94` / `v0.1.0`)
 

@@ -48,9 +48,9 @@ Use [`ExrCodec.inspect`](exr_reader.blood) to read the header and `decode_image`
 - Store UINT values in `ExrPlane.integers`. Keep object IDs in this array through masking so adjacent values above 2²⁴ stay distinct.
 - Set [`ExrColor.scene_linear(.AcesCg)`](exr_profile.blood) only for known linear AP1 samples. [`image.beauty(.AcesCg)`](exr.blood) requires a matching explicit color ID and floating R, G, B and A planes. It preserves associated values, including light at zero coverage. The [compositing guide](../../docs/compositing.md#connect-a-plate) shows how to pass them to the renderer.
 
-The original `encode` and `decode` API uses origin-zero ACEScg RGBA HALF files with AP1 chromaticities. Legacy files can lack a color ID. The typed reader preserves that absence. Neither API performs a color conversion.
+The `encode` and `decode` API uses origin-zero ACEScg RGBA HALF files with an explicit scene-linear ACEScg profile ID and AP1 chromaticities. Neither API performs a color conversion. `header` and `decode` reject pre-profile AP1 files that lack a color ID with `Unsupported`; the generic typed reader (`inspect` and `decode_image`) preserves the absent profile as metadata, and `decode_aov` and `beauty` require the explicit profile. `ExrCodec.decode_ap1_offline` is an explicit offline migration helper for those pre-profile RGBA HALF files; it is never the default header, decode or beauty path.
 
-Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tests.blood pkg/interop/exr_malformed_tests.blood` to check the legacy layout, mixed samples and invalid files.
+Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tests.blood pkg/interop/exr_malformed_tests.blood` to check the canonical layout, explicit-profile rejection, the offline offline helper, mixed samples and invalid files.
 
 ## Offline asset exchange
 

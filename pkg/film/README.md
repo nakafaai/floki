@@ -106,7 +106,7 @@ assert floki_film.verify_delivery(manifest, ledger, receipt).is_empty()
 
 ## Provenance
 
-The contract types and validators are written from scratch in Pure Blood 0.0.26 with no FFI, no third-party libraries, no file access, no device access, and no clock reads. Deterministic JSON uses `std.json`; digests use `std.crypto.sha256` and `std.enc.hex_32`. These modules are contract and verification logic only. They do not render frames, capture GPU exposures, encode or mux media, read or write files, or execute a backend; host layers own all I/O and device work and produce the values recorded in these structs.
+The contract types and validators are written from scratch in Pure Blood 0.0.28 with no FFI, no third-party libraries, no file access, no device access, and no clock reads. Deterministic JSON uses `std.json`; digests use `std.crypto.sha256` and `std.enc.hex_32`. These modules are contract and verification logic only. They do not render frames, capture GPU exposures, encode or mux media, read or write files, or execute a backend; host layers own all I/O and device work and produce the values recorded in these structs.
 
 ## Limits
 

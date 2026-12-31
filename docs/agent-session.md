@@ -2,7 +2,7 @@
 
 Use the [Blood APIs](../README.md#author-a-shot-in-blood) to author a scene. A CLI or MCP session holds one validated ABI 1 world in memory and exposes a bounded set of edits. Give each project its own name and, for restart recovery, its own journal. The launcher selects the world and journal. Tool arguments can address only the loaded scene. Commands never run a script interpreter, launch a process, open a network socket or allocate a graphics device.
 
-Use the [Floki CLI](../pkg/cli/README.md) built with Blood 0.0.26. Startup checks every shot with the [physics preflight](../pkg/physics/README.md) before opening the journal or taking its lock. An unbound directive in a later part rejects the whole session, including read-only requests. The diagnostic identifies the shot and directive on stderr.
+Use the [Floki CLI](../pkg/cli/README.md) built with Blood 0.0.28. Startup checks every shot with the [physics preflight](../pkg/physics/README.md) before opening the journal or taking its lock. An unbound directive in a later part rejects the whole session, including read-only requests. The diagnostic identifies the shot and directive on stderr.
 
 ## Try a reversible edit
 
@@ -47,18 +47,18 @@ The 2026-07-28 profile supports [discovery](https://modelcontextprotocol.io/spec
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_session","arguments":{}}}
 ```
 
-Clients using the [2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) send `initialize`, wait for the negotiated version, then send `notifications/initialized`. The following example starts at revision 0.
+Floki serves only the modern 2026-07-28 profile. Every request must carry the `_meta` fields shown above. `server/discover` advertises only `protocolVersion` `2026-07-28`. Handshake-era `initialize` requests are rejected: an unsupported `protocolVersion` returns `-32022` with `data.supported: ["2026-07-28"]`, and any other `initialize` request returns `-32601`. Other requests without per-request metadata return `-32602` with a fix hint. Notifications produce no reply and perform no mutation.
+
+The following example starts at revision 0.
 
 ```jsonl
-{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":"edit","method":"tools/call","params":{"name":"floki_edit","arguments":{"session":"lab","expectedRev":0,"opId":"light","changes":[{"path":"/exposure","value":1,"unit":"EV"}]}}}
-{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/exposure"}}}
+{"jsonrpc":"2.0","id":"edit","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_edit","arguments":{"session":"lab","expectedRev":0,"opId":"light","changes":[{"path":"/exposure","value":1,"unit":"EV"}]}}}
+{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/exposure"}}}
 ```
 
 Use a string or integer request ID. Each [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) message must be one UTF-8 object terminated by LF. CRLF also works. A partial final line is rejected. Notifications produce no reply. A malformed envelope or unknown method returns a [JSON-RPC error](https://www.jsonrpc.org/specification) carrying a recovery hint in `error.data.fix`. A rejected tool operation returns `isError: true` with the same `SessionReply` (including `fix`) in `structuredContent` and serialized text.
 
-A connection processes one request at a time. Closing stdin ends it. The daemon reads the world once, while an embedding host can call `serve_session` again with the same in-memory session. A fresh process needs the original world plus `--state` to resume. The name identifies a project within the host. Anyone with access to the pipe has the host's granted permissions. Use a private working directory and trusted launcher.
+A connection processes one request at a time. Closing stdin ends it. The daemon reads the world once. Inside `pkg/cli`, the package-private `serve_session` helper can run another connection against the same in-memory `AgentSession`. Callers outside `floki_cli` cannot call it; they start the daemon or call the public `session_command` entry point. A fresh process needs the original world plus `--state` to resume. The name identifies a project within the host. Anyone with access to the pipe has the host's granted permissions. Use a private working directory and trusted launcher.
 
 ## Viewport methods
 
@@ -159,7 +159,7 @@ priv fn example_edit(world: floki_graph.WorldManifest) -> SessionReply fails { f
 
 `floki_clearance` takes `part`, `fromNs`, `untilNs`, `prop` and `radiusM`. It finds the closest approach of the camera to the prop's bounding sphere over one half-open shot interval, including times between frames. `worst_ns` gives the witness time and `worst_tick` gives its 240 Hz tick. A negative signed distance flags a possible overlap. A sphere may overestimate a prop's occupied space. Split requests at cuts.
 
-`floki_measure` reports room detail, cue counts per part, timeline validity, camera motion issues, scene and sample digests, replay agreement and camera-target safety in both views. It samples the start, midpoint and last included nanosecond of each shot, skipping duplicate times. `floki_qa` turns a failed measurement into `qa_failed`. The session uses the legacy timeline policy. The bundled room has one tension cue and the gate requires four. Check `failed_rooms`, `motion_issues` and `first_unsafe_ns` for additional findings. The framing test projects the evaluated camera target. It does not resolve a named actor's pose or certify rendered media, actor contact, audio or every instant of motion.
+`floki_measure` reports room detail, cue counts per part, timeline validity, camera motion issues, scene and sample digests, replay agreement and camera-target safety in both views. It samples the start, midpoint and last included nanosecond of each shot, skipping duplicate times. `floki_qa` turns a failed measurement into `qa_failed`. The session uses the current timeline policy with no tension-cue minimum. The bundled room has one tension cue. Check `failed_rooms`, `motion_issues` and `first_unsafe_ns` for additional findings. The framing test projects the evaluated camera target. It does not resolve a named actor's pose or certify rendered media, actor contact, audio or every instant of motion.
 
 Use the following job operations with the usual session and revision arguments. Each write needs a distinct `opId`.
 
@@ -174,13 +174,15 @@ One job can be ready at a time. A new job replaces the previous terminal handle.
 
 ## Coordinate work from Blood
 
-The [planner](../pkg/cli/planner.blood) and session jobs use the same [rational clock](../pkg/core/clock.blood). They project absolute frame boundaries separately into 240 Hz ticks and 48 kHz samples. For 300 frames at 30 Hz split into five equal shards, shard index 2 owns frames `[120,180)`, ticks `[960,1440)` and samples `[192000,288000)`. Pre-roll belongs to the worker's input only. Coordinator operations stay in the host and are unavailable over MCP.
+The [planner](../pkg/cli/planner.blood) helpers and session jobs use the same [rational clock](../pkg/core/clock.blood). They project absolute frame boundaries separately into 240 Hz ticks and 48 kHz samples. For 300 frames at 30 Hz split into five equal shards, shard index 2 owns frames `[120,180)`, ticks `[960,1440)` and samples `[192000,288000)`. Pre-roll belongs to the worker's input only. Coordinator operations stay in the host and are unavailable over MCP.
+
+The coordinator helpers in the [planner lease module](../pkg/cli/planner_leases.blood) and [planner checkpoint module](../pkg/cli/planner_checkpoint.blood) are package-private functions in `floki_cli`, available to in-package code and tests. They are not exported as public methods to external Blood hosts. Inside the package:
 
 1. Choose a fresh positive job ID and revision. Pin the input manifest, seed, reduced frame rate and resource limits in a `PlannerSpec`. Use 1 to 4,096 nonempty shards and 1 to 240 fps. For serial work, each shard consumes its predecessor's verified end state.
-2. Call `Planner.create` once. Open the [checkpoint](../pkg/cli/planner_checkpoint.blood) with the same spec and a trusted minimum generation. Supply a monotonic time and an authenticated, nonzero worker ID to `next_claim`. Submit the resulting event with `Planner.transact` before dispatching its ticket.
-3. Use `verify_input` before execution. Verify the result and end-state blobs, construct a `PlannerProof` with `from_bytes`, then transact a commit against the current generation. A fresh attempt spends frames again. A duplicate receipt costs nothing. A conflicting proof quarantines publication.
-4. After an ambiguous write, reopen and inspect `slot` before retrying. On coordinator restart, transact `.Recover` as worker zero before admitting new work on a live plan. Keep the generation floor and clock continuity outside the checkpoint. A cancelled plan is terminal.
-5. Read `outputs` in timeline order. Use `verify_bytes` on stored blobs and `verify_join` on the proposed assembly. The host owns authentication, storage and media checks. Checkpoint integrity alone cannot establish that the frames are correct.
+2. Call `planner_create(path, spec)` once. Open the [checkpoint](../pkg/cli/planner_checkpoint.blood) with `planner_open(path, spec, min_generation)` using the same spec and a trusted minimum generation, or use `planner_new(spec)` and `planner_restore(spec, bytes, min_generation)` in memory. Supply a monotonic time and an authenticated, nonzero worker ID to `planner_next_claim(plan, now_ns, worker, bytes)`; it returns an optional event. Submit that event with `planner_transact(path, spec, event)` before dispatching its ticket.
+3. Use `planner_lease_verify_input(ticket, input)` before execution. Verify the result and end-state blobs, construct a `PlannerProof` with `planner_proof_from_bytes(lease, output, next_state)`, build a commit event with `planner_event(plan, now_ns, worker, .Commit { ticket, proof })`, and submit it with `planner_transact` (or apply it in memory with `planner_apply(mut plan, event)`) against the current generation. A fresh attempt spends frames again. A duplicate receipt costs nothing. A conflicting proof quarantines publication.
+4. After an ambiguous write, reopen with `planner_open(path, spec, min_generation)` and inspect `planner_slot(plan, index)` before retrying. On coordinator restart, build a recovery event with `planner_event(plan, now_ns, 0, .Recover)` and pass it to `planner_transact` as worker zero before admitting new work on a live plan. Keep the generation floor and clock continuity outside the checkpoint. A cancelled plan is terminal.
+5. Read `planner_outputs(plan)` in timeline order. Use `planner_proof_verify_bytes(proof, output, next_state)` on stored blobs and `planner_verify_join(plan, proofs)` on the proposed assembly. The host owns authentication, storage and media checks. Checkpoint integrity alone cannot establish that the frames are correct.
 
 ## Limits
 

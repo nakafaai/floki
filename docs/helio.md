@@ -4,7 +4,7 @@ The [Blood recipe](../pkg/cli/helio.blood) constructs the dial, its motion and t
 
 ## Regenerate and compare
 
-The original checked-in reference PNGs were generated on the historical Blood 0.0.25 baseline (`compiler 02fef4fd`, `store e480e909`) in development mode on Windows x64; active `main` builds run on Blood 0.0.26 (`store_vintage: 33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06`) and reproduce the same deterministic manifest and assets. From a clean checkout, use two new output directories. On Windows, build with `-o floki.exe` and use `.\floki.exe`.
+The original checked-in reference PNGs were generated on the historical Blood 0.0.25 baseline (`compiler 02fef4fd`, `store e480e909`) in development mode on Windows x64; active `main` builds run on Blood 0.0.28 (`store_vintage: b6a0044ae9a52e889bc78f08aee7d91555ad48d29429f66d53448807de37446d`) and reproduce the same deterministic manifest and assets. From a clean checkout, use two new output directories. On Windows, build with `-o floki.exe` and use `.\floki.exe`.
 
 ```sh
 blood pkg fetch
@@ -52,16 +52,16 @@ This example uses the [calibration room](../examples/room.json), independent of 
 ./floki daemon --stdio examples/room.json --name lab --state lab.session
 ```
 
-Send one line at a time. Wait for the initialization reply before sending the notification. Send the remaining calls in order, then close standard input.
+Send one line at a time and wait for each reply before sending the next. Every request carries the modern 2026-07-28 `_meta` fields. Close standard input after the final reply.
 
 ```jsonl
-{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"floki-example","version":"1"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":"save","method":"tools/call","params":{"name":"floki_snapshot_save","arguments":{"session":"lab","expectedRev":0,"opId":"save","name":"base"}}}
-{"jsonrpc":"2.0","id":"edit","method":"tools/call","params":{"name":"floki_script","arguments":{"session":"lab","expectedRev":0,"opId":"lens","code":"C.scene.camera.data.lens = 50;"}}}
-{"jsonrpc":"2.0","id":"measure","method":"tools/call","params":{"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/parts/0/shots/0/camera/focal_mm"}}}
-{"jsonrpc":"2.0","id":"restore","method":"tools/call","params":{"name":"floki_snapshot_restore","arguments":{"session":"lab","expectedRev":1,"opId":"reverse","name":"base"}}}
-{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"floki_query","arguments":{"session":"lab","expectedRev":2,"path":"/parts/0/shots/0/camera/focal_mm"}}}
+{"jsonrpc":"2.0","id":"hello","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":"list","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":"save","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_snapshot_save","arguments":{"session":"lab","expectedRev":0,"opId":"save","name":"base"}}}
+{"jsonrpc":"2.0","id":"edit","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_script","arguments":{"session":"lab","expectedRev":0,"opId":"lens","code":"C.scene.camera.data.lens = 50;"}}}
+{"jsonrpc":"2.0","id":"measure","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/parts/0/shots/0/camera/focal_mm"}}}
+{"jsonrpc":"2.0","id":"restore","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_snapshot_restore","arguments":{"session":"lab","expectedRev":1,"opId":"reverse","name":"base"}}}
+{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_query","arguments":{"session":"lab","expectedRev":2,"path":"/parts/0/shots/0/camera/focal_mm"}}}
 ```
 
 | Request | Revision | World digest prefix | Lens query |

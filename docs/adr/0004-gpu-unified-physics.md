@@ -21,7 +21,7 @@ This extends [ADR 0002](0002-unified-game-cinema-companion.md). It sets the prod
 | [Verification](../../pkg/verify/torture_plan.blood) | Bind the fixture, independent controls, build, driver and program identities to the observed result. |
 | [Render graph](../../pkg/graph/blas_refit.blood) | Consume the completed geometry generation. Rebuild on a topology change and refit only when the old structure still describes the primitives. |
 
-Keep implementation and shader generation in Blood. Emit HLSL, MSL and the Vulkan input from reviewed modules. The [source inventory](../source-boundary.md) must report `only_blood_sources: true` and an empty `legacy_files` list. Keep the driver boundary in `pkg/gpu`. The host can assemble a recipe that uses several packages without creating dependency cycles between the device layer and the domain solvers.
+Keep implementation and shader generation in Blood. Emit HLSL, MSL and the Vulkan input from reviewed modules. The [source inventory](../source-boundary.md) must report `only_blood_sources: true` and an empty `native_source_files` list. Keep the driver boundary in `pkg/gpu`. The host can assemble a recipe that uses several packages without creating dependency cycles between the device layer and the domain solvers.
 
 ### One simulation tick
 

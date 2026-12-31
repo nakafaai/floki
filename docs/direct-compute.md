@@ -4,7 +4,7 @@ Use [`DxComputeBatch`](../pkg/gpu/dx_compute.blood) to submit FLIP pressure proj
 
 ## Compile and verify offline
 
-Build the [CLI](../pkg/cli/README.md) with Blood 0.0.26. Use PowerShell 7 with the CLI and the reviewed Slang 2026.24.2 distribution on PATH, including DXC and DXV 1.10.2611.19. Start in an empty directory. Each build has its own output folder. The CLI has no process capability. The build host runs the tools in the argument vector.
+Build the [CLI](../pkg/cli/README.md) with Blood 0.0.28. Use PowerShell 7 with the CLI and the reviewed Slang 2026.24.2 distribution on PATH, including DXC and DXV 1.10.2611.19. Start in an empty directory. Each build has its own output folder. The CLI has no process capability. The build host runs the tools in the argument vector.
 
 ```powershell
 $ErrorActionPreference = 'Stop'

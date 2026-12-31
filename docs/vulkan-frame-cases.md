@@ -1,6 +1,6 @@
 # Vulkan comparison manifest v1 (Archived Pre-Retirement Reference)
 
-> Historical reference specification archived from the pre-retirement parity sign-off (Blood `0.0.25`, commit `82871d10bdce25ee7d111f458472677a7d85aed0`). All 41 Vulkan cases (part of the 107-case Vulkan/D3D12/Metal matrix) completed parity before retiring all 12 legacy native files; active `main` trees run on Blood `0.0.26` with `only_blood_sources: true` and `legacy_files: []` (see [docs/source-boundary.md](source-boundary.md)). Keep diagnostic recordings separate from formal books.
+> Historical reference specification archived from the pre-retirement parity sign-off (Blood `0.0.25`, commit `82871d10bdce25ee7d111f458472677a7d85aed0`). All 41 Vulkan cases (part of the 107-case Vulkan/D3D12/Metal matrix) completed parity before retiring all 12 historical native files; active `main` trees run on Blood `0.0.26` with `only_blood_sources: true` and `native_source_files: []` (see [docs/source-boundary.md](source-boundary.md)). Keep diagnostic recordings separate from formal books.
 
 ## Builds and scope
 

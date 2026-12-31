@@ -4,7 +4,7 @@ The [Blood scene builder](../pkg/gpu/vk_frame_scene.blood) prepares the input to
 
 ## Prepare a frame
 
-Use Blood 0.0.26 and the locked packages. Choose the submission form by supplying the camera and its sidecars.
+Use Blood 0.0.28 and the locked packages. Choose the submission form by supplying the camera and its sidecars.
 
 | Submission | Camera | Surfaces | Lights |
 | --- | --- | --- | --- |
@@ -191,4 +191,4 @@ The [comparison](../pkg/cli/vk_frame_compare.blood) regenerates the input record
 
 ## Archived comparison protocol (pre-retirement parity sign-off)
 
-The [versioned Vulkan case manifest](vulkan-frame-cases.md) archives the pre-retirement 41-case Vulkan comparison specification (original DLL reference, strict compiler controls, fixed inputs, independent image decode and normalization rules; manifest SHA-256 `a885ffe38e1d41ddef98ba34e4b6dd9e50fe88d52d13bdb90cd4ad6815a71a87`). All 41 Vulkan cases (part of the 107-case Vulkan/D3D12/Metal matrix) completed parity verification before retiring the 12 legacy native files; active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
+The [versioned Vulkan case manifest](vulkan-frame-cases.md) archives the pre-retirement 41-case Vulkan comparison specification (original DLL reference, strict compiler controls, fixed inputs, independent image decode and normalization rules; manifest SHA-256 `a885ffe38e1d41ddef98ba34e4b6dd9e50fe88d52d13bdb90cd4ad6815a71a87`). All 41 Vulkan cases (part of the 107-case Vulkan/D3D12/Metal matrix) completed parity verification before retiring the 12 historical native files; active `main` trees ship with `only_blood_sources: true` and `native_source_files: []`.
