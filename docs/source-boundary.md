@@ -61,7 +61,7 @@ Check the emitted arm64 signatures, SDK linkage and real device behavior separat
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. All twelve historical native C, Objective-C, header, HLSL and Slang files (`pkg/gpu/mac/floki_metal.{h,m}`, `pkg/gpu/win/floki_d3d12.c`, `pkg/gpu/win/floki_nvenc_abi.h`, `pkg/gpu/win/floki_shaders.hlsl`, `pkg/gpu/vulkan/floki_vk_rt.{c,h}`, `pkg/gpu/vulkan/floki_vk_abi.h`, `pkg/gpu/vulkan/vk_device.h`, `pkg/gpu/vulkan/vk_geometry.h`, `pkg/gpu/vulkan/vk_rt_selftest.c` and `pkg/gpu/vulkan/floki_npr.slang`) have been retired from Git after completing the 107-case parity review across Vulkan (41), D3D12 (33) and Metal (33).
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) pins every workspace package manifest, `workspace.blood`, `package.lock`, `blood-lint.json`, licenses, documentation artwork, and the process-capable build script, and requires `only_blood_sources: true` with zero `legacy_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) pins every workspace package manifest, `workspace.blood`, `package.lock`, `blood-lint.json`, licenses, documentation artwork, and the process-capable build script, and requires `only_blood_sources: true` with zero `native_source_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ The historical 107-case parity comparator ([parity_plan.blood](../pkg/cli/parity
 
 ### Compare a replacement
 
-This historical procedure covered 107 cases before Floki retired its twelve native source files. Active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
+This historical procedure covered 107 cases before Floki retired its twelve native source files. Active `main` trees ship with `only_blood_sources: true` and `native_source_files: []`.
 
 1. Keep the full UTF-8 output of `git ls-tree` byte for byte. Preserve line endings when transferring it between machines. The plan digest covers the compact Blood JSON encoding of the plan, including the listing digest, ordered source grants and cases. Use the printed digest directly.
 2. Run the existing binary and a distinct replacement build from the same reviewed inputs. Capture device identity, driver, runtime, toolchain, build flags, compiler output and relevant validation messages. Keep the fixed environment separate from the binary and the selected implementation.

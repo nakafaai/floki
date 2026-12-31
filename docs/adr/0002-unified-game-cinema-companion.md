@@ -8,11 +8,11 @@ All four phases of [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) an
 
 | Metric | Live baseline (`714e91a`) | Authoritative source |
 | --- | --- | --- |
-| Blood toolchain | `0.0.28` current pin (`0.0.26` at the `714e91a` baseline; zero legacy syntax across all 7 rewrite passes) | [workspace.blood](../../workspace.blood), [ci.yml](../../.github/workflows/ci.yml) |
+| Blood toolchain | `0.0.28` current pin (`0.0.26` at the `714e91a` baseline; zero source-convention violations across all 7 rewrite passes) | [workspace.blood](../../workspace.blood), [ci.yml](../../.github/workflows/ci.yml) |
 | Workspace packages | 20 strict DAG members (`67` direct grants) | [dag.blood](../../pkg/cli/dag.blood) |
 | Zero-capability libraries (`caps: []`) | 18 of 20 packages (`pkg/gpu` links only OS libs/reviewed `@indirect`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood), [source-boundary.md](../source-boundary.md) |
 | Host entry packages | 2 (`pkg/cli`, `pkg/desktop`, capped to `.Fs`, `.Stdio`, `.Env`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
-| Committed `.blood` files | 1,335 (`only_blood_sources: true`, `legacy_files: []`, 0 native files) | [source_audit.blood](../../pkg/cli/source_audit.blood) |
+| Committed `.blood` files | 1,335 (`only_blood_sources: true`, `native_source_files: []`, 0 native files) | [source_audit.blood](../../pkg/cli/source_audit.blood) |
 | Coupled physics & cache libraries | `sim_core`, `cache` (`.ftake`), `deformable`, `rigid`, `continuum`, `blas_refit`, `instancing` | [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) |
 | Existing interactive foundation | `i64` millimetre coordinates (+-9.2B km), 60/240 Hz clocks, Win32/DXGI desktop player, `SteamClient` contract + `floki steam` offline CLI | [game_ecs.blood](../../pkg/graph/game_ecs.blood), [steam_client.blood](../../pkg/verify/steam_client.blood) |
 
@@ -31,7 +31,7 @@ Floki preserves all 20 existing packages, adds 7 modular packages (`assets`, `ga
 
 - **Layers 0 through 4 + `pkg/verify` (22 packages at G0-G6, 29 packages at G0-G10, plus any future Layer 0-4 domain packages):** MUST declare `caps: []` with zero host I/O, zero FFI, and zero `std.Unsafe` (except `pkg/gpu`, which remains the sole Layer 3 GPU driver boundary linking OS system libraries and reviewed `@indirect` / callback symbols with zero C/C++/ObjC/shader source files).
 - **Layer 5 Thin Hosts (5 packages at G0-G6: `desktop`, `companion`, `steam`, `mobile_web`, `cli`; 6 packages at G0-G10 adding `xr`; plus any future Layer 5 host adapters):** Declare explicit minimal host capabilities in `package.blood`, enforced by `floki check-dag` and pinned by Git blob SHA-1 in `pkg/cli/source_audit.blood`. No workspace package may declare `.Process` (`scripts/compile_slang.blood` remains the sole standalone process-capable build helper).
-- **100.00% Pure `.blood` invariant:** Zero `.c`, `.cc`, `.cpp`, `.h`, `.m`, `.mm`, `.hlsl`, `.metal`, `.slang`, `.rs`, `.py`, `.js`, or `.ts` source files may enter Git. `floki audit-source` MUST report `only_blood_sources: true` and `legacy_files: []` on every commit.
+- **100.00% Pure `.blood` invariant:** Zero `.c`, `.cc`, `.cpp`, `.h`, `.m`, `.mm`, `.hlsl`, `.metal`, `.slang`, `.rs`, `.py`, `.js`, or `.ts` source files may enter Git. `floki audit-source` MUST report `only_blood_sources: true` and `native_source_files: []` on every commit.
 - **Downstream `package.lock` stability:** `pkg/visibility`, `pkg/cloth_xpbd`, `pkg/sim_core`, `pkg/deformable`, and existing `TideGame` public APIs stay backward-compatible for `nakafaai/neneksukahati` and all existing tests.
 
 ### Complete 35-Package Provider-First DAG Order (27 G0-G6 + 8 G7-G10 Milestones)

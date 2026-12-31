@@ -13,7 +13,7 @@ Extend [ADR 0002](0002-unified-game-cinema-companion.md) with one renderer and o
 
 ### What changes from the current host
 
-At [the C1 base](https://github.com/nakafaai/floki/tree/9b06a4720c0612476d0921bb6e63015d6821f8b0), [PreviewHost](../../pkg/companion/preview.blood) sets a native-active flag and records a pose and digest. [The loopback server](../../pkg/companion/server.blood) serves one connection at a time with text responses and a finite event snapshot. [The dashboard](../../pkg/companion/dashboard.blood) builds markup from pass and pin data. [RPC](../../pkg/companion/rpc.blood) protects pin writes but still permits stepping in read-only sessions. [Hot reload](../../pkg/companion/hot_reload.blood) validates candidate metadata. None of those paths establishes moving pixels, safe remote access or a loaded replacement module.
+At [the C1 base](https://github.com/nakafaai/floki/tree/9b06a4720c0612476d0921bb6e63015d6821f8b0), [PreviewHost](../../pkg/companion/preview.blood) sets a native-active flag and records a pose and digest. [The loopback server](../../pkg/companion/server.blood) serves one connection at a time with text responses and a finite event snapshot. [The dashboard](../../pkg/companion/dashboard.blood) builds markup from pass and pin data. [RPC](https://github.com/nakafaai/floki/blob/9b06a4720c0612476d0921bb6e63015d6821f8b0/pkg/companion/rpc.blood) protects pin writes but still permits stepping in read-only sessions. [Hot reload](../../pkg/companion/hot_reload.blood) validates candidate metadata. None of those paths establishes moving pixels, safe remote access or a loaded replacement module.
 
 C1 exposes no new route. It does not fix those old paths in place. C2 must replace unsafe DOM insertion, enforce the same policy on all old and new methods, and isolate slow clients before attaching this viewport.
 
@@ -172,7 +172,7 @@ Every durable mutation checks `expectedRev` and `opId` against normalized input 
 
 ## Delivery and backpressure
 
-Preserve the existing 16 KiB HTTP header and 1 MiB request limits, tighten controls further, reject duplicate or conflicting framing and give each peer read, write and idle deadlines. Authorize before lookup. Serve versioned discovery, snapshot, event, media and control routes under `/v1`; `/v1/s/{session}/control` and `/v1/s/{session}/events` carry the control and event flows. The removed `/rpc` and `/events` routes return 404. Use bounded queues and separate flows so a full picture cannot block key releases, event recovery or another viewer.
+Preserve the existing 16 KiB HTTP header and 1 MiB request limits, tighten controls further, reject duplicate or conflicting framing and give each peer read, write and idle deadlines. Authorize before lookup. Serve versioned discovery, snapshot, event, media and control routes under `/v1`; `/v1/s/{session}/control` and `/v1/s/{session}/events` carry the control and event flows. Unknown routes return 404. Use bounded queues and separate flows so a full picture cannot block key releases, event recovery or another viewer.
 
 | Native path | Contract and upstream limit |
 | --- | --- |

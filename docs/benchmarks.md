@@ -199,7 +199,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test pkg/cloth_xpbd pk
 
 ## Blood `0.0.26` Phase G6 / `v0.1.0` Measured Baseline (`21eeb94`)
 
-All timings, binary sizes, and SHA-256 digests below were directly measured on Windows 11 Pro with an NVIDIA GeForce RTX 4070 Ti against base commit `21eeb94` (`origin/main`, 31 workspace packages, `only_blood_sources: true`, `legacy_files: []`, `grants: 37`) with `BLOOD_NO_VERDICT_CACHE=1`.
+All timings, binary sizes, and SHA-256 digests below were directly measured on Windows 11 Pro with an NVIDIA GeForce RTX 4070 Ti against base commit `21eeb94` (`origin/main`, 31 workspace packages, `only_blood_sources: true`, `native_source_files: []`, `grants: 37`) with `BLOOD_NO_VERDICT_CACHE=1`.
 
 ### Live Measurement Environment (`21eeb94` / `v0.1.0`)
 

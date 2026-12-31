@@ -54,7 +54,7 @@ Run from the Floki repository root. Keep generated executables, manifests, and a
    ./floki check-docs <changed-paths.txt>
    blood --frozen --read-only-store lint --json
    ```
-   Done when `check-dag` passes all workspace packages, `audit-source` reports `only_blood_sources: true` with `legacy_files: []`, `check-docs` passes, and `lint --json` reports zero errors and zero warnings.
+   Done when `check-dag` passes all workspace packages, `audit-source` reports `only_blood_sources: true` with `native_source_files: []`, `check-docs` passes, and `lint --json` reports zero errors and zero warnings.
 
 ## Agent sessions and stdio MCP server
 

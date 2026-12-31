@@ -28,7 +28,7 @@ The [issuer](grants.blood) signs grants using the operator-selected `ed25519` or
 
 ## Transport
 
-The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It rejects duplicate or conflicting headers, unrecognized authorities and unsupported request framing. Headers are limited to 16 KiB, JSON requests to 1 MiB and controls to 8 KiB. Use explicit Content-Length with JSON POSTs. A paused reader retains only its own cursor. The removed `/rpc` and `/events` targets return 404.
+The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It rejects duplicate or conflicting headers, unrecognized authorities and unsupported request framing. Headers are limited to 16 KiB, JSON requests to 1 MiB and controls to 8 KiB. Use explicit Content-Length with JSON POSTs. A paused reader retains only its own cursor. Unknown routes return 404.
 
 | Method and target | Response or operation |
 | --- | --- |

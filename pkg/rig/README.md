@@ -54,7 +54,7 @@ The scene ABI and mouth dictionary are separate versions. ABI 1 scenes still use
 | V00 through V02 | V00 through V02 |
 | V03 through V07 | V09 through V13 |
 | V08 | V15 |
-| V09 | V14 for a velar such as /k/ or /ŋ/, V17 for /h/. Missing IPA fails with `legacy_V09_requires_ipa`. |
+| V09 | V14 for a velar such as /k/ or /ŋ/, V17 for /h/. Missing IPA fails with `migration_V09_requires_ipa`. |
 | V10, V11 | V17 for /ʔ/, V16 for /w/ |
 | V12 through V17 | V03 through V08 |
 

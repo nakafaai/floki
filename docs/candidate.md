@@ -9,7 +9,7 @@ Use `candidate-plan` to inventory an immutable staging directory. Use `audit-can
 | `status: INTERNAL` | Reserved for a fully reviewed internal candidate after adapter retirement. Publication always remains disabled. |
 | Exit 2 | Invalid arguments. The command accepts no deployment or publication flags. |
 
-The active [source policy](source-boundary.md) enforces `only_blood_sources: true` with zero committed native adapter files (`legacy_files: []`, `adapters: []`). All twelve historical C, Objective-C, HLSL, and Slang files were retired after completing 107/107 parity across Vulkan (41), D3D12 (33), and Metal (33), clearing the `native.remaining` and `native.parity` holds. Reintroducing any native source file fails `candidate-plan` and `audit-source`.
+The active [source policy](source-boundary.md) enforces `only_blood_sources: true` with zero committed native adapter files (`native_source_files: []`, `adapters: []`). All twelve historical C, Objective-C, HLSL, and Slang files were retired after completing 107/107 parity across Vulkan (41), D3D12 (33), and Metal (33), clearing the `native.remaining` and `native.parity` holds. Reintroducing any native source file fails `candidate-plan` and `audit-source`.
 
 ## Prepare a CPU preflight
 

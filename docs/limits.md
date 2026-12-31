@@ -4,7 +4,7 @@ Floki has 39 [workspace packages](../workspace.blood) on Blood 0.0.28. This guid
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
-- **Zero native or shader source files remain** in Git (`legacy_files == 0`, `only_blood_sources: true` in `floki audit-source`). All 12 historical C/Objective-C/HLSL/Slang boundary files were retired after completing 107/107 parity across Vulkan (41), D3D12 (33), and Apple Metal (33).
+- **Zero native or shader source files remain** in Git (`native_source_files == 0`, `only_blood_sources: true` in `floki audit-source`). All 12 historical C/Objective-C/HLSL/Slang boundary files were retired after completing 107/107 parity across Vulkan (41), D3D12 (33), and Apple Metal (33).
 - **OS dynamic linkage boundary:** `pkg/gpu` links only OS system libraries (`kernel32` on Windows; `objc` and Apple frameworks on macOS) and reviewed `@indirect` / callback symbols with zero compiled C or Objective-C sources. See [docs/source-boundary.md](source-boundary.md).
 
 ## 2. Physics, Cache, and Scene Libraries: Shipped vs Runtime Integration Gaps
@@ -30,7 +30,7 @@ All Phase 2 through Phase 4 Pure Blood libraries from [ADR 0001](adr/0001-couple
 - **Remaining integration gaps (tracked in ADR 0002 Phases G6 and G8-G10):**
   - **Tide Tower desktop runtime still uses D3D11 instanced boxes:** The Tide Tower interactive window has not yet been switched over to drive `pkg/sim_core`, `pkg/deformable`, `pkg/rigid`, `pkg/continuum`, and `BlasRefitPlanner` live through a native D3D12/Vulkan/Metal Visibility Buffer FrameGraph swapchain.
   - **Film study physics remain reduced models:** [Spindrift](spindrift.md) uses a 1D shore-normal transect with one-way spray/bubble sampling and single-scattering air volume; [Cinder](cinder.md) uses a reduced parcel combustion model; [Patina](patina.md) uses analytical capillary drop spreading.
-  - **`pkg/physics` legacy solvers remain:** `RoomEffects` and ABI 1 serialized world preflight still route through `pkg/physics` rather than full GPU-coupled `pkg/sim_core` pipelines.
+  - **`pkg/physics` existing solvers remain:** `RoomEffects` and ABI 1 serialized world preflight still route through `pkg/physics` rather than full GPU-coupled `pkg/sim_core` pipelines.
 
 ## 3. Runtime and verification coverage
 
@@ -61,7 +61,7 @@ The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-rep
   - Live editing covers 6 numeric paths (`/exposure`, light intensity, `focal_mm`, `roll_deg`, `/style/gouache`, `/style/paper_contrast`) and a bounded 32 KiB assignment-only Psychoscript subset.
   - Session caps: 256 changes per edit, 8 immutable snapshots, 512 committed writes, 256 frames per CPU sampling job (2,048 planned frames per session), and 4,096 tool calls per stdio MCP connection. MCP serves only protocol 2026-07-28 with per-request metadata.
   - `floki_inspect` uses a CPU bounding-box and room-slab ray proxy; `floki_clearance` uses bounding spheres.
-- **Current formats only:** frame packets use the 48-byte v2 record, Tide saves use schema 2, runtime speech uses `visemeSchema` 2 and canonical EXR decoding requires an explicit ACEScg profile. Explicit offline helpers (`migrate_visemes`, `decode_legacy_ap1`) are separate from runtime defaults.
+- **Current formats only:** frame packets use the 48-byte v2 record, Tide saves use schema 2, runtime speech uses `visemeSchema` 2 and canonical EXR decoding requires an explicit ACEScg profile. Explicit offline helpers (`migrate_visemes`, `decode_ap1_offline`) are separate from runtime defaults.
 - **Offline bridges only:** `floki studio` and `floki forge` (Roblox Studio bridge) operate strictly offline without network requests or publishing permissions. `floki steam` assembles and verifies local packages offline without launching executables or establishing Steam licenses.
 
 ## 6. Toolchain and Cryptographic Caveats
