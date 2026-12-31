@@ -98,7 +98,7 @@ The route reopens its saved bytes and calls [AbbaRoute.capture](../verify/abba_o
 
 ## Cross-OS FPS host and stealth controls
 
-Alongside Tide Tower's [`TideControls`](controls.blood), [`fps_host.blood`](fps_host.blood) provides a cross-OS `FpsHost` and `FpsControls` contract over `floki_gpu.PlatformHostState` and `floki_gpu.MicCapture` covering `Win32Dxgi`, `MacOsMetal`, and `LinuxWaylandX11` (Steam Deck native) hosts.
+Alongside Tide Tower's [`TideControls`](controls.blood), [`fps_host.blood`](fps_host.blood) holds a package-internal cross-OS `FpsHost` and `FpsControls` model over `floki_gpu.PlatformHostState` and `floki_gpu.MicCapture` covering `Win32Dxgi`, `MacOsMetal`, and `LinuxWaylandX11` (Steam Deck native) hosts. Its operations are package-private helpers for `pkg/desktop` tests and are not callable from other Blood packages.
 
 | Default binding | Action |
 | --- | --- |
@@ -112,7 +112,7 @@ Alongside Tide Tower's [`TideControls`](controls.blood), [`fps_host.blood`](fps_
 | `M` or Back | Toggle microphone stealth mute |
 | Raw mouse lock or right stick | First-person look (`DesktopEvent.RawLook`) |
 
-Use `FpsControls.rebind` to override key bindings and `FpsHost.pump_frame` to step window resize/DPI events, pointer lock safety, gamepad inputs, and offline or live microphone amplitude alerts together.
+Inside `pkg/desktop` tests, `fps_controls_rebind` overrides key bindings and `fps_host_pump_frame` steps window resize/DPI events, pointer lock safety, gamepad inputs, and offline or live microphone amplitude alerts together.
 
 ## Check without opening a device
 

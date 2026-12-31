@@ -1,6 +1,6 @@
 # Floki CLI
 
-For a Blood host with a drained encoder report, the [paired movie adapters](../../docs/mux.md#consume-a-paired-encoder-report) combine the two streams with their stereo mixes. They require no device access.
+For a Windows Blood host with a drained encoder report, [`mux_windows`](mux_pair.blood) combines the two streams with their stereo mixes. Inside `floki_cli`, the package-private `mux_apple` helper does the same for Apple encoder reports. Neither opens a device. The [paired movie guide](../../docs/mux.md#consume-a-paired-encoder-report) describes the shared inputs.
 
 Build [the CLI](../../README.md#get-started) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. All commands below run from the repository root.
 
@@ -297,13 +297,13 @@ The [game edit](showcase_sound_play.blood) reads each action in the seven saved 
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
 
-Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the [Blood planner](planner.blood).
+Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner.blood) inside `floki_cli`.
 
 Run `./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only` for the [loopback inspector](../companion/README.md) and its versioned `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
 
 The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 
-Use the [two-camera sharding API](../../docs/shards.md) to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
+Use the package-private [two-camera sharding helpers](../../docs/shards.md) inside `floki_cli` to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
 
 ## Stop the ferry winch
 
@@ -382,7 +382,7 @@ Pass a separate UTF-8 JSON file of at most 64 KiB with `--expect`. Its `profile`
 - The mix covers all parts in order. Its contract supplies the channel count (1 or 2) and finite meter limits. Tolerance must be nonnegative and clipping always fails. An explicit `--channels` must agree.
 - A rejected or unreadable file exits 1. Check `image_error` and `mix_error` separately. Scene or contract parsing failures use `manifest_error`. An observed identity may accompany a failed comparison. Always require exit 0 and `passed: true`.
 
-Producers call `record_readback` with the actual render request and RGBA8 buffer, and `record_mix` with the whole mixer output. Their `identity_sha256` values bind the manifest and media coordinates to decoded content. Keep approved values separate from the candidate files. Raw content hashes and a candidate's own report cannot establish approval. One frame and a mix cannot establish whole-film coverage or rights clearance.
+Producers call `record_readback` with the actual render request and RGBA8 buffer. For a mix, `floki_verify.capture_mix` takes the whole mixer output and returns a `MixIdentity`; inside `pkg/cli`, the package-private `record_mix` helper wraps that identity in a `MixReceipt` and can publish `.f32le` samples for in-package tests. The `identity_sha256` values in those receipts bind the manifest and media coordinates to decoded content. Keep approved values separate from the candidate files. Raw content hashes and a candidate's own report cannot establish approval. One frame and a mix cannot establish whole-film coverage or rights clearance.
 
 ## Prepare and audit an offline compute program
 

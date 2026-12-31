@@ -90,7 +90,7 @@ Safe mutation protocol:
 5. On `"code": "conflict"`, read `data.current` and `data.paths`, inspect live values, and retry with updated `expectedRev` and a fresh `opId`.
 6. Use `--read-only` whenever inspection alone is needed; write tools are omitted from `tools/list` and rejected with `"code": "forbidden"`.
 
-See [docs/agent-session.md](../../docs/agent-session.md) for the complete 17-tool catalog, Psychoscript subset, and Blood `Planner` sharding API.
+See [docs/agent-session.md](../../docs/agent-session.md) for the complete 17-tool catalog, Psychoscript subset, and the package-private planner and shard helpers for in-package tests.
 
 ## Opt-in hardware film studies
 
