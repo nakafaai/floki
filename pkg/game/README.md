@@ -33,9 +33,9 @@
 
 [replay.blood](replay.blood) ties controller, interaction world, triggers, and AI into `GameSession`:
 
-- `GameSaveV1` serializes canonical JSON state pinned by a 32-byte BLAKE3 digest and canonical `world_geometry_hash`, rejecting single-byte tampering and mismatched collision geometry.
+- `GameSaveV1` serializes canonical JSON state pinned by a 32-byte BLAKE3 digest and canonical `world_geometry_hash`, rejecting single-byte tampering and mismatched collision geometry. `decode_save_json` requires an explicit current `version` field and rejects missing, older, or newer values without migration.
 - `GameSession.step` validates all frame inputs up front (including authoritative interaction reach and vehicle kinematics), executes atomically via staged commit, and applies hide-spot concealment and peek clamps immediately on entry ticks before stalker vision.
-- `InputReplayLog` records fixed-step `InputFrame` sequences bound to `world_geometry_hash` and verifies bit-exact state convergence (`final_hash_a == final_hash_b`) across independent runs and mid-run save/restore splits.
+- `InputReplayLog` records fixed-step `InputFrame` sequences bound to `world_geometry_hash` and verifies bit-exact state convergence (`final_hash_a == final_hash_b`) across independent runs and mid-run save/restore splits. Replay readers require explicit current `version` fields on the log and initial save.
 
 ## Verification
 

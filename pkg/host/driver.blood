@@ -1,0 +1,264 @@
+/// Generic DesktopHost driver: owns cross-OS window state, FPS input mapping,
+/// microphone stealth capture, fixed 240 Hz simulation accumulator, persistent
+/// settings/save slots, HUD/scene emission, and capture hooks. Rendering and
+/// presentation are supplied by the backend that consumes DesktopFrame.
+namespace floki_host
+
+pub struct DesktopHostConfig {
+    pub platform: floki_gpu.PlatformHostConfig = floki_gpu.PlatformHostConfig {}
+    pub mic: floki_gpu.MicConfig = floki_gpu.MicConfig {}
+    pub root: str = "host-data"
+    pub boot: RuntimeBoot
+    pub load_settings: bool = true
+    pub persist_settings: bool = true
+}
+
+@derive(Eq, std.Json)
+pub struct DesktopFrame {
+    pub schema: u32
+    pub intent: FpsFrameIntent
+    pub scene: DesktopScene
+    pub ticks_stepped: u64
+    pub closed: bool
+    pub paused: bool
+    pub swapchain_recreate_needed: bool
+    pub pointer_locked: bool
+    pub audio: HostAudioStats
+}
+
+/// Generic desktop title host. Windowed presentation and GPU draw submission
+/// stay with the renderer backend; this host owns the deterministic contract.
+pub struct TitleDesktopHost {
+    pub root: str
+    pub platform: floki_gpu.PlatformHostState
+    pub mic: floki_gpu.MicCapture
+    pub controls: FpsControls
+    pub runtime: TitleRuntime
+    pub settings: HostSettings
+    pub persist_settings: bool = true
+    priv boot: RuntimeBoot
+    priv accumulator: u64 = 0
+    priv show_menu: bool = false
+    priv menu_page: Option<floki_hud.MenuPage> = .None
+}
+
+pub fn TitleDesktopHost.open(config: DesktopHostConfig) -> TitleDesktopHost needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    config.platform.validate()?
+    let settings = HostSettings {}
+    if config.load_settings && !config.root.is_empty() {
+        settings = load_host_settings(config.root)?
+    }
+    settings.validate()?
+    let platform = floki_gpu.PlatformHostState.open(config.platform)?
+    let mic = floki_gpu.MicCapture.new(config.mic)?
+    let controls = settings.apply_to_controls(mut fps_controls_new())
+    controls.mic_muted = mic.is_muted()
+    let boot_request = config.boot.clone()
+    let runtime = TitleRuntime.boot(boot_request.clone())?
+    runtime.apply_settings(settings)?
+    TitleDesktopHost {
+        root: config.root.clone(),
+        platform,
+        mic,
+        controls,
+        runtime,
+        settings,
+        persist_settings: config.persist_settings,
+        boot: boot_request,
+    }
+}
+
+pub fn TitleDesktopHost.platform_view(host: TitleDesktopHost) -> view floki_gpu.PlatformHostState {
+    host.platform
+}
+
+pub fn TitleDesktopHost.acknowledge_resize(mut host: TitleDesktopHost) -> () {
+    host.platform.acknowledge_swapchain_resize()
+}
+
+/// Rebind an action, updating persisted settings and live FpsControls.
+pub fn TitleDesktopHost.rebind(
+    mut host: TitleDesktopHost,
+    action: FpsAction,
+    code: u32,
+    swap_on_conflict: bool,
+) -> HostRebindOutcome {
+    let outcome = host.settings.rebind(action, code, swap_on_conflict)
+    match outcome {
+        .Bound { action, code } => fps_controls_rebind(mut host.controls, code, action),
+        .Swapped { action, other_action, new_code, swapped_code } => {
+            fps_controls_rebind(mut host.controls, new_code, action)
+            fps_controls_rebind(mut host.controls, swapped_code, other_action)
+        },
+        .Conflict | .Unchanged => {},
+    }
+    outcome
+}
+
+pub fn TitleDesktopHost.save_settings(host: TitleDesktopHost) -> () needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    if !host.persist_settings || host.root.is_empty() { return }
+    save_host_settings(host.root, host.settings)?
+}
+
+/// Save the current runtime to a numbered slot under the host root.
+pub fn TitleDesktopHost.save_slot(host: TitleDesktopHost, slot: u64) -> TitleSave needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    if host.root.is_empty() { fail .Invalid { field: "host.save.root" } }
+    let save = host.runtime.save()
+    let raw = "${encode_title_save(save)}\n"
+    write_host_save(host.root, slot, raw)?
+    save
+}
+
+/// Load a numbered slot into a freshly restored runtime using the boot request.
+pub fn TitleDesktopHost.load_slot(mut host: TitleDesktopHost, slot: u64) -> u64 needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    let .Some(raw) = read_host_save(host.root, slot)? else {
+        fail .Invalid { field: "host.save.missing" }
+    }
+    let save = decode_title_save(raw)?
+    let restored = TitleRuntime.restore(save, host.boot)?
+    restored.apply_settings(host.settings)?
+    host.runtime = move restored
+    host.accumulator = 0
+    host.runtime.session.tick
+}
+
+priv fn host_activity(host: TitleDesktopHost) -> WindowActivity {
+    if host.platform.is_minimized() {
+        .Minimized
+    } else if !host.platform.is_focused() {
+        .Unfocused
+    } else {
+        .Active
+    }
+}
+
+priv fn host_mic_reading(mut host: TitleDesktopHost, mic_pcm: Option<[f32]>)
+    -> floki_gpu.MicMeterReading fails { floki_core.FlokiError } {
+    match mic_pcm {
+        .Some(pcm) => host.mic.analyze_pcm(pcm)?,
+        .None => match host.mic.poll_fixture()? {
+            .Some(reading) => reading,
+            .None => host.mic.last_reading(),
+        },
+    }
+}
+
+priv fn host_frame_input(
+    host: TitleDesktopHost,
+    intent: FpsFrameIntent,
+    tick_index: u64,
+) -> RuntimeInput {
+    let first = tick_index == 0
+    let sens = host.settings.mouse_sensitivity * 0.0022
+    let pitch_sign = if host.settings.invert_y { 1.0 } else { -1.0 }
+    let lean: floki_game.LeanDirection = if intent.peek_axis < 0 {
+        .Left
+    } else if intent.peek_axis > 0 {
+        .Right
+    } else {
+        .Center
+    }
+    let controller = floki_game.ControllerInput {
+        move_forward: intent.move_z,
+        move_right: intent.move_x,
+        yaw_delta_rad: if first { intent.look_dx.to_f64() * sens } else { 0.0 },
+        pitch_delta_rad: if first { intent.look_dy.to_f64() * sens * pitch_sign } else { 0.0 },
+        sprint: intent.sprint,
+        crouch: intent.crouch,
+        jump: false,
+        lean,
+        toggle_flashlight: first && intent.flashlight_toggled,
+        toggle_camera_mode: false,
+    }
+    let frame = floki_game.InputFrame {
+        tick: host.runtime.session.tick,
+        controller,
+        interact_pressed: first && intent.interact_pressed,
+    }
+    let story_active = host.runtime.story_phase != .Ended && host.runtime.story is .Some(_)
+    RuntimeInput {
+        frame,
+        story_advance: first && intent.interact_pressed && story_active,
+        story_choice: .None,
+        skip_typewriter: false,
+        profile: RuntimeProfile {},
+    }
+}
+
+/// Pump one host frame: apply window events, map controls, step fixed 240 Hz
+/// simulation ticks, synthesize audio, and return the scene packet.
+pub fn TitleDesktopHost.pump_frame(
+    mut host: TitleDesktopHost,
+    host_events: [floki_gpu.PlatformHostEvent],
+    pad: Option<floki_gpu.DesktopPad>,
+    mic_pcm: Option<[f32]>,
+    elapsed_ns: u64,
+) -> DesktopFrame fails { floki_core.FlokiError } {
+    let desktop_events = Vec.new<floki_gpu.DesktopEvent>()
+    let closed_event = false
+    for event in host_events {
+        let out = host.platform.apply_event(event)?
+        desktop_events.append_move(move out.events)
+        if out.closed { closed_event = true }
+    }
+    let intent = fps_controls_step(mut host.controls, host_activity(host), desktop_events.view_of(), pad)
+    if intent.mic_mute_toggled { host.mic.set_muted(intent.mic_muted) }
+    let reading = host_mic_reading(mut host, mic_pcm)?
+    let final_intent = intent
+    final_intent.mic_muted = host.mic.is_muted()
+    final_intent.mic_alert = reading.alert
+    final_intent.mic_rms_dbfs = reading.rms_dbfs
+    final_intent.pointer_locked = host.platform.is_pointer_locked()
+    final_intent.swapchain_recreate_needed = host.platform.swapchain().needs_recreate
+    final_intent.closed = closed_event || host.platform.is_closed()
+    if final_intent.pause_toggled {
+        host.show_menu = final_intent.paused
+        host.menu_page = if final_intent.paused { .Some(.MainPause) } else { .None }
+        host.runtime.set_paused(final_intent.paused)
+    }
+    let ticks_stepped: u64 = 0
+    if !final_intent.closed && !final_intent.paused && !host.platform.is_minimized() {
+        let clamped_ns = std.num.min(elapsed_ns, 66666666)
+        let units = clamped_ns * 240
+        host.accumulator += units
+        let tick_ns: u64 = 1000000000
+        let due = host.accumulator / tick_ns
+        host.accumulator = host.accumulator % tick_ns
+        if due > HOST_MAX_FRAME_TICKS {
+            due = HOST_MAX_FRAME_TICKS
+            host.accumulator = 0
+        }
+        while ticks_stepped < due {
+            let input = host_frame_input(host, final_intent, ticks_stepped)
+            let _ = host.runtime.step(input)?
+            ticks_stepped += 1
+        }
+    }
+    let scene = host.runtime.scene(host.show_menu, host.menu_page)?
+    let _ = host.runtime.record_scene_time(0)
+    let audio = host.runtime.audio_ring.stats()
+    DesktopFrame {
+        schema: HOST_SCHEMA,
+        intent: final_intent,
+        scene,
+        ticks_stepped,
+        closed: final_intent.closed,
+        paused: final_intent.paused,
+        swapchain_recreate_needed: final_intent.swapchain_recreate_needed,
+        pointer_locked: final_intent.pointer_locked,
+        audio,
+    }
+}
+
+/// Request a capture marker at the current tick and return its scene digest.
+pub fn TitleDesktopHost.request_capture(mut host: TitleDesktopHost, label: str)
+    -> CaptureMarker fails { floki_core.FlokiError } {
+    let scene = host.runtime.scene(host.show_menu, host.menu_page)?
+    let digest = scene.digest()
+    host.runtime.request_capture(label, digest.clone())
+    CaptureMarker { label: label.clone(), tick: host.runtime.session.tick, scene_digest: digest }
+}

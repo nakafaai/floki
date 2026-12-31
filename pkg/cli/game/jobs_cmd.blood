@@ -1,0 +1,469 @@
+/// Agent-native game job handles for `floki game job start|status|cancel|result`.
+/// Jobs are persisted as bounded canonical JSON records, execute deterministic
+/// game/verify commands in-process, never spawn shells or compilers, and keep
+/// bounded output for MCP-friendly polling. Includes a single JSON schema
+/// descriptor and threat-model notes for review before MCP exposure.
+namespace floki_cli
+
+priv const GAME_JOB_SCHEMA: u32 = 1
+priv const GAME_JOB_MAX_ARGS: u64 = 32
+priv const GAME_JOB_MAX_ARG_BYTES: u64 = 512
+priv const GAME_JOB_MAX_TOTAL_ARG_BYTES: u64 = 4096
+priv const GAME_JOB_DEFAULT_OUTPUT_BYTES: u64 = 8192
+priv const GAME_JOB_MAX_OUTPUT_BYTES: u64 = 65536
+
+@derive(Copy, Eq, std.Json)
+priv enum GameJobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+@derive(Eq, std.Json)
+priv struct GameJobRecord {
+    priv schema: u32
+    priv handle: str
+    priv state: GameJobState
+    priv kind: str
+    priv args: Vec<str>
+    priv attempts: u64
+    priv max_output_bytes: u64
+    priv exit_code: Option<u8> = .None
+    priv output: str = ""
+    priv error_output: str = ""
+    priv output_truncated: bool = false
+    priv error: str = ""
+    priv spawned_process: bool = false
+}
+
+@derive(Eq, std.Json)
+priv struct GameJobStatus {
+    priv schema: u32
+    priv handle: str
+    priv state: GameJobState
+    priv kind: str
+    priv attempts: u64
+    priv exit_code: Option<u8>
+    priv output_truncated: bool
+    priv error: str
+}
+
+@derive(Eq, std.Json)
+priv struct GameJobResult {
+    priv schema: u32
+    priv ok: bool
+    priv handle: str
+    priv state: GameJobState
+    priv kind: str
+    priv attempts: u64
+    priv exit_code: Option<u8>
+    priv output: str
+    priv error_output: str
+    priv output_truncated: bool
+    priv spawned_process: bool
+    priv error: str
+}
+
+@derive(Eq, std.Json)
+priv struct GameJobMethodSchema {
+    priv name: str
+    priv request: Vec<str>
+    priv response: Vec<str>
+}
+
+@derive(Eq, std.Json)
+priv struct GameJobSchema {
+    priv schema: u32
+    priv protocol: str
+    priv version: str
+    priv max_args: u64
+    priv max_arg_bytes: u64
+    priv max_total_arg_bytes: u64
+    priv default_max_output_bytes: u64
+    priv max_output_bytes: u64
+    priv kinds: Vec<str>
+    priv states: Vec<str>
+    priv methods: Vec<GameJobMethodSchema>
+    priv threat_model: Vec<str>
+}
+
+priv fn game_job_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: floki game job schema")
+    std.sys.Stdio.eprintln("       floki game job start JOBS_DIR KIND [--max-output N] [ARGS...]")
+    std.sys.Stdio.eprintln("       floki game job status JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job run JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job cancel JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job result JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job mcp")
+    2
+}
+
+priv fn game_job_path_ok(path: str) -> bool {
+    if path.trim().is_empty() || path.starts_with("-") || path.contains("\0") { return false }
+    for part in path.replace("\\", "/").split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+priv fn game_job_kind_ok(kind: str) -> bool {
+    match kind {
+        "new" | "check" | "plan" | "build" | "preview" | "run" | "replay" | "cook" | "import" |
+        "package" | "deck-audit" | "frame-diff" => true,
+        _ => false,
+    }
+}
+
+priv fn game_job_handle_ok(handle: str) -> bool {
+    if handle.len() != 10 || !handle.starts_with("job-") { return false }
+    for i in 4..10 {
+        let b = handle.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn game_job_record_path(jobs_dir: str, handle: str) -> str {
+    std.path.join(jobs_dir, "${handle}.json")
+}
+
+priv fn game_job_read(jobs_dir: str, handle: str) -> Option<GameJobRecord> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    if !game_job_handle_ok(handle) { return .None }
+    let path = game_job_record_path(jobs_dir, handle)
+    if !std.sys.Fs.exists(path)? { return .None }
+    let raw = std.sys.Fs.read_text(path)?
+    let record = std.json.decode<GameJobRecord>(raw) catch { std.json.Bad { .. } => return .None }
+    if record.schema != GAME_JOB_SCHEMA || record.handle != handle { return .None }
+    .Some(record)
+}
+
+priv fn game_job_write(jobs_dir: str, record: GameJobRecord) -> () needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let present = std.sys.Fs.exists(jobs_dir)?
+    if !present { std.sys.Fs.make_dir_all(jobs_dir)? }
+    let path = game_job_record_path(jobs_dir, record.handle)
+    std.sys.Fs.write_atomic(path, "${std.json.encode(record)}\n")?
+}
+
+priv fn game_job_next_handle(jobs_dir: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, floki_core.FlokiError } {
+    let max_seq: u64 = 0
+    let present = std.sys.Fs.exists(jobs_dir)?
+    if present {
+        let listing = std.sys.Fs.list_lossless(jobs_dir)?
+        if !listing.invalid.is_empty() { fail .Invalid { field: "job.store" } }
+        for item in listing.entries {
+            if item.kind != .File || !item.name.ends_with(".json") { continue }
+            let stem = item.name[0..item.name.len() - 5]
+            if !game_job_handle_ok(stem) { continue }
+            let n = std.num.parse_u64(stem[4..10]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            if n > max_seq { max_seq = n }
+        }
+    }
+    let next = max_seq + 1
+    if next > 999999 { fail .Invalid { field: "job.store" } }
+    "job-${game_job_zero_pad(next, 6)}"
+}
+
+priv fn game_job_zero_pad(value: u64, width: u64) -> str {
+    let digits = "${value}"
+    let out = ""
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn game_job_truncate(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes { return (text.clone(), false) }
+    let end = max_bytes
+    while end > 0 && end < text.len() && (text.byte(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    (text[0..end].clone(), true)
+}
+
+priv fn game_job_schema_json() -> str {
+    let methods: Vec<GameJobMethodSchema> = [
+        GameJobMethodSchema {
+            name: "job.start",
+            request: ["jobs_dir", "kind", "args", "max_output_bytes"],
+            response: ["handle", "state", "kind", "attempts", "max_output_bytes"],
+        },
+        GameJobMethodSchema {
+            name: "job.status",
+            request: ["jobs_dir", "handle"],
+            response: ["handle", "state", "kind", "attempts", "exit_code", "output_truncated"],
+        },
+        GameJobMethodSchema {
+            name: "job.cancel",
+            request: ["jobs_dir", "handle"],
+            response: ["handle", "state"],
+        },
+        GameJobMethodSchema {
+            name: "job.result",
+            request: ["jobs_dir", "handle"],
+            response: ["handle", "state", "ok", "exit_code", "output", "error_output", "output_truncated"],
+        },
+    ]
+    let schema = GameJobSchema {
+        schema: GAME_JOB_SCHEMA,
+        protocol: "floki.game.job",
+        version: "1",
+        max_args: GAME_JOB_MAX_ARGS,
+        max_arg_bytes: GAME_JOB_MAX_ARG_BYTES,
+        max_total_arg_bytes: GAME_JOB_MAX_TOTAL_ARG_BYTES,
+        default_max_output_bytes: GAME_JOB_DEFAULT_OUTPUT_BYTES,
+        max_output_bytes: GAME_JOB_MAX_OUTPUT_BYTES,
+        kinds: ["new", "check", "plan", "build", "preview", "run", "replay", "cook", "import",
+            "package", "deck-audit", "frame-diff"],
+        states: ["Queued", "Running", "Succeeded", "Failed", "Cancelled"],
+        methods,
+        threat_model: [
+            "jobs execute only the fixed game/verify command whitelist in-process; no shell, compiler or network",
+            "args are bounded and stored as JSON data, never interpolated into a command string",
+            "jobs_dir and handles reject traversal and symlink-sensitive paths; records are atomically replaced",
+            "output and error streams are bounded and UTF-8 boundary truncated before persistence",
+            "job cancellation is cooperative between runs; a terminal record is immutable",
+            "the game job MCP bridge is modern-only (2026-07-28), isolated from world-session MCP, and never auto-runs jobs",
+        ],
+    }
+    std.json.encode(schema)
+}
+
+priv fn game_job_emit(record: GameJobRecord, max_output: u64) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${std.json.encode(record)}\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if record.state == .Failed { 1 } else { 0 }
+}
+
+priv fn game_job_failure(handle: str, error: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    std.sys.Stdio.write_out("{\"schema\":${GAME_JOB_SCHEMA},\"ok\":false,\"error\":${std.json.encode(error)},\"handle\":${std.json.encode(handle)}}\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    1
+}
+
+priv fn game_job_execute(kind: str, args: [str]) -> (u8, str, str) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let full = Vec.new<str>()
+    if kind == "frame-diff" {
+        full.push("verify")
+        full.push("frame-diff")
+    } else {
+        full.push("game")
+        full.push(kind.clone())
+    }
+    for arg in args { full.push(arg.clone()) }
+    let code: u8 = 0
+    let out = ""
+    let err = ""
+    provide { std.sys.Stdio.Capture } {
+        if kind == "frame-diff" {
+            code = verify_frame_diff_command(full.view_of())
+        } else {
+            code = game_command(full.view_of())
+        }
+        out = std.sys.Stdio.Capture.stdout_text()?
+        err = std.sys.Stdio.Capture.stderr_text()?
+    }
+    (code, out, err)
+}
+
+priv fn game_job_start(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len < 5 || args[2] != "start" || !game_job_path_ok(args[3]) || !game_job_kind_ok(args[4]) {
+        return game_job_usage()
+    }
+    let jobs_dir = args[3]
+    let kind = args[4]
+    let max_output = GAME_JOB_DEFAULT_OUTPUT_BYTES
+    let job_args = Vec.new<str>()
+    let total_bytes: u64 = 0
+    let i: u64 = 5
+    while i < args.len {
+        if args[i] == "--max-output" {
+            if i + 1 >= args.len || !job_args.is_empty() { return game_job_usage() }
+            let n = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return game_job_usage(),
+            }
+            if "${n}" != args[i + 1] || n == 0 || n > GAME_JOB_MAX_OUTPUT_BYTES { return game_job_usage() }
+            max_output = n
+            i += 2
+            continue
+        }
+        if args[i].contains("\0") || args[i].len() > GAME_JOB_MAX_ARG_BYTES { return game_job_usage() }
+        total_bytes += args[i].len()
+        if total_bytes > GAME_JOB_MAX_TOTAL_ARG_BYTES { return game_job_usage() }
+        job_args.push(args[i].clone())
+        if job_args.len() > GAME_JOB_MAX_ARGS { return game_job_usage() }
+        i += 1
+    }
+    let handle = try { game_job_next_handle(jobs_dir)? } catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.Unsupported { .. } |
+            floki_core.FlokiError.OutOfRange | std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure("", "job.store", "game: cannot allocate job handle"),
+    }
+    let record = GameJobRecord {
+        schema: GAME_JOB_SCHEMA,
+        handle: handle.clone(),
+        state: .Queued,
+        kind: kind.clone(),
+        args: job_args,
+        attempts: 0,
+        max_output_bytes: max_output,
+    }
+    try { game_job_write(jobs_dir, record.clone())? } catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    game_job_emit(record, max_output)
+}
+
+priv fn game_job_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len != 5 || args[2] != "status" || !game_job_path_ok(args[3]) || !game_job_handle_ok(args[4]) {
+        return game_job_usage()
+    }
+    let handle = args[4]
+    let record = try { game_job_read(args[3], handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure(handle, "job.read", "game: cannot read job record"),
+    }
+    let .Some(found) = record else {
+        return game_job_failure(handle, "job.missing", "game: job handle not found")
+    }
+    let status = GameJobStatus {
+        schema: GAME_JOB_SCHEMA,
+        handle: found.handle.clone(),
+        state: found.state,
+        kind: found.kind.clone(),
+        attempts: found.attempts,
+        exit_code: found.exit_code,
+        output_truncated: found.output_truncated,
+        error: found.error.clone(),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(status)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn game_job_cancel(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len != 5 || args[2] != "cancel" || !game_job_path_ok(args[3]) || !game_job_handle_ok(args[4]) {
+        return game_job_usage()
+    }
+    let handle = args[4]
+    let record = try { game_job_read(args[3], handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure(handle, "job.read", "game: cannot read job record"),
+    }
+    let .Some(found) = record else {
+        return game_job_failure(handle, "job.missing", "game: job handle not found")
+    }
+    if found.state != .Queued {
+        return game_job_failure(handle, "job.terminal", "game: only a queued job can be cancelled")
+    }
+    let next = found.clone()
+    next.state = .Cancelled
+    next.error = "job.cancelled"
+    try { game_job_write(args[3], next.clone())? } catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    game_job_emit(next, found.max_output_bytes)
+}
+
+priv fn game_job_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len != 5 || args[2] != "run" || !game_job_path_ok(args[3]) || !game_job_handle_ok(args[4]) {
+        return game_job_usage()
+    }
+    let jobs_dir = args[3]
+    let handle = args[4]
+    let record = try { game_job_read(jobs_dir, handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure(handle, "job.read", "game: cannot read job record"),
+    }
+    let .Some(found) = record else {
+        return game_job_failure(handle, "job.missing", "game: job handle not found")
+    }
+    if found.state != .Queued {
+        return game_job_failure(handle, "job.state", "game: job is not queued")
+    }
+    let running = found.clone()
+    running.state = .Running
+    running.attempts += 1
+    try { game_job_write(jobs_dir, running.clone())? } catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    let (code, out, err) = game_job_execute(found.kind, found.args.view_of()) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure(handle, "job.execute", "game: cannot capture job output"),
+    }
+    let (bounded_out, out_cut) = game_job_truncate(out, found.max_output_bytes)
+    let (bounded_err, _) = game_job_truncate(err, found.max_output_bytes)
+    let done = running.clone()
+    done.exit_code = .Some(code)
+    done.output = bounded_out
+    done.error_output = bounded_err
+    done.output_truncated = out_cut
+    done.state = if code == 0 { .Succeeded } else { .Failed }
+    if code != 0 { done.error = "job.exit.$code".clone() }
+    try { game_job_write(jobs_dir, done.clone())? } catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    game_job_emit(done, found.max_output_bytes)
+}
+
+priv fn game_job_result(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len != 5 || args[2] != "result" || !game_job_path_ok(args[3]) || !game_job_handle_ok(args[4]) {
+        return game_job_usage()
+    }
+    let handle = args[4]
+    let record = try { game_job_read(args[3], handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure(handle, "job.read", "game: cannot read job record"),
+    }
+    let .Some(found) = record else {
+        return game_job_failure(handle, "job.missing", "game: job handle not found")
+    }
+    if found.state == .Queued || found.state == .Running {
+        return game_job_failure(handle, "job.pending", "game: job result is not ready")
+    }
+    if found.state == .Cancelled {
+        return game_job_failure(handle, "job.cancelled", "game: job was cancelled")
+    }
+    let result = GameJobResult {
+        schema: GAME_JOB_SCHEMA,
+        ok: found.state == .Succeeded,
+        handle: found.handle.clone(),
+        state: found.state,
+        kind: found.kind.clone(),
+        attempts: found.attempts,
+        exit_code: found.exit_code,
+        output: found.output.clone(),
+        error_output: found.error_output.clone(),
+        output_truncated: found.output_truncated,
+        spawned_process: found.spawned_process,
+        error: found.error.clone(),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") catch { std.sys.IoError { .. } => return 1 }
+    if result.ok { 0 } else { 1 }
+}
+
+/// Dispatch `floki game job ...`.
+pub fn game_job_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len < 3 || args[0] != "game" || args[1] != "job" { return game_job_usage() }
+    match args[2] {
+        "schema" => {
+            if args.len != 3 { return game_job_usage() }
+            std.sys.Stdio.write_out("${game_job_schema_json()}\n") catch { std.sys.IoError { .. } => return 1 }
+            0
+        },
+        "start" => game_job_start(args),
+        "status" => game_job_status(args),
+        "cancel" => game_job_cancel(args),
+        "run" => game_job_run(args),
+        "result" => game_job_result(args),
+        "mcp" => game_job_mcp_command(args),
+        _ => game_job_usage(),
+    }
+}

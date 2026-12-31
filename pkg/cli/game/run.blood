@@ -1,0 +1,435 @@
+/// Deterministic CPU headless run for `floki game run`.
+/// Steps a real `floki_game.GameSession` over the starter room, records the
+/// genuine `floki_game.InputReplayLog`, writes `game.input.json` and
+/// `game.run.json` beside the plan, and emits a validated `floki_title.RunReceipt`.
+/// No pixels or GPU work.
+namespace floki_cli
+
+/// Input log schema version accepted by `floki game run --input FILE`.
+pub const GAME_INPUT_SCHEMA: u32 = 1
+
+/// Canonical input log accepted by `floki game run --input FILE`:
+/// `{"schema":1,"frames":[<floki_game.InputFrame>,...]}` with one frame per
+/// tick in strict tick order `0..ticks-1`.
+@derive(Eq, std.Json)
+pub struct GameInputLog {
+    pub schema: u32 = GAME_INPUT_SCHEMA
+    pub frames: Vec<floki_game.InputFrame>
+}
+
+/// Failure report schema version for `floki game run`.
+priv const GAME_RUN_SCHEMA: u32 = 1
+
+/// JSON report printed when a run request fails before producing a receipt.
+@derive(Eq, std.Json)
+priv struct GameRunFailure {
+    priv schema: u32
+    priv ok: bool
+    priv error: str
+    priv title_id: str
+    priv plan_sha256: str
+    priv level_id: str
+    priv issues: Vec<floki_title.TitleIssue>
+}
+
+/// JSON report printed when the generated receipt fails its contract check.
+@derive(Eq, std.Json)
+priv struct GameRunReceiptFailure {
+    priv schema: u32
+    priv ok: bool
+    priv error: str
+    priv title_id: str
+    priv plan_sha256: str
+    priv level_id: str
+    priv issues: Vec<floki_title.ReceiptIssue>
+}
+
+/// Parsed `floki game run` arguments.
+priv struct GameRunOptions {
+    priv path: str
+    priv level: Option<str>
+    priv ticks: Option<u64>
+    priv seed: Option<u64>
+    priv input: Option<str>
+}
+
+priv fn game_run_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: floki game run DIR|PLAN.json [--level ID] [--ticks N] [--seed S] [--input FILE]")
+    std.sys.Stdio.eprintln("input FILE: canonical GameInputLog JSON {\"schema\":1,\"frames\":[InputFrame,...]}")
+    2
+}
+
+priv fn game_run_flag_value(args: [str], index: u64) -> str fails { floki_core.FlokiError } {
+    if index + 1 >= args.len { fail .Invalid { field: "arguments" } }
+    let value = args[index + 1]
+    if value.trim().is_empty() || value.starts_with("-") || value.contains("\0") {
+        fail .Invalid { field: "arguments" }
+    }
+    value.clone()
+}
+
+priv fn game_run_u64(value: str) -> u64 fails { floki_core.FlokiError } {
+    let n = std.num.parse_u64(value) catch { _ => fail .Invalid { field: "arguments" } }
+    if "$n" != value { fail .Invalid { field: "arguments" } }
+    n
+}
+
+/// Parse `game run PATH` flags before any file access.
+priv fn parse_game_run_options(args: [str]) -> GameRunOptions fails { floki_core.FlokiError } {
+    if args.len < 3 || args[0] != "game" || args[1] != "run" {
+        fail .Invalid { field: "arguments" }
+    }
+    let path = args[2]
+    if !game_path_arg(path) { fail .Invalid { field: "arguments" } }
+    let level: Option<str> = .None
+    let ticks: Option<u64> = .None
+    let seed: Option<u64> = .None
+    let input: Option<str> = .None
+    let seen_level = false
+    let seen_ticks = false
+    let seen_seed = false
+    let seen_input = false
+    let i: u64 = 3
+    while i < args.len {
+        let flag = args[i]
+        let value = game_run_flag_value(args, i)?
+        match flag {
+            "--level" => {
+                if seen_level { fail .Invalid { field: "arguments" } }
+                level = .Some(value)
+                seen_level = true
+            },
+            "--ticks" => {
+                if seen_ticks { fail .Invalid { field: "arguments" } }
+                ticks = .Some(game_run_u64(value)?)
+                seen_ticks = true
+            },
+            "--seed" => {
+                if seen_seed { fail .Invalid { field: "arguments" } }
+                seed = .Some(game_run_u64(value)?)
+                seen_seed = true
+            },
+            "--input" => {
+                if seen_input { fail .Invalid { field: "arguments" } }
+                if !game_path_arg(value) { fail .Invalid { field: "arguments" } }
+                input = .Some(value)
+                seen_input = true
+            },
+            _ => fail .Invalid { field: "arguments" },
+        }
+        i += 2
+    }
+    GameRunOptions { path: path.clone(), level, ticks, seed, input }
+}
+
+/// Starter room collision geometry: floor and four enclosing walls in metres.
+priv fn game_run_walls() -> Vec<floki_math.Aabb> {
+    [
+        floki_math.Aabb {
+            min: floki_math.vec3(-8.0, -0.3, -8.0),
+            max: floki_math.vec3(8.0, 0.0, 8.0),
+        },
+        floki_math.Aabb {
+            min: floki_math.vec3(-8.3, 0.0, -8.3),
+            max: floki_math.vec3(-8.0, 3.0, 8.3),
+        },
+        floki_math.Aabb {
+            min: floki_math.vec3(8.0, 0.0, -8.3),
+            max: floki_math.vec3(8.3, 3.0, 8.3),
+        },
+        floki_math.Aabb {
+            min: floki_math.vec3(-8.3, 0.0, -8.3),
+            max: floki_math.vec3(8.3, 3.0, -8.0),
+        },
+        floki_math.Aabb {
+            min: floki_math.vec3(-8.3, 0.0, 8.0),
+            max: floki_math.vec3(8.3, 3.0, 8.3),
+        },
+    ]
+}
+
+/// Build a tick-zero starter room session with a walkable room, a lamp switch
+/// prop in front of the spawn, and an entry trigger covering the spawn.
+priv fn game_run_session(seed: u64) -> floki_game.GameSession fails { floki_core.FlokiError } {
+    let player = floki_game.PlayerController.new(
+        floki_game.ControllerConfig {},
+        floki_math.vec3(-1.0, 0.0, 0.0),
+        0.0,
+    )?
+    let world = floki_game.InteractionWorld.new()
+    world.add_prop(floki_game.InteractProp {
+        id: "lobby_lamp_switch",
+        label: "Lobby Lamp Switch",
+        collider: .Box {
+            bounds: floki_math.Aabb {
+                min: floki_math.vec3(-1.4, 1.2, -2.0),
+                max: floki_math.vec3(-0.6, 2.0, -1.7),
+            },
+        },
+        kind: .LightSwitch(floki_game.LightSwitchState {
+            is_on: false,
+            linked_light_id: "lobby_lamp",
+        }),
+    })?
+    let areas = floki_game.AreaTracker.new()
+    areas.add_area(floki_game.Area3D {
+        id: "lobby_entry_trigger",
+        shape: .Box {
+            bounds: floki_math.Aabb {
+                min: floki_math.vec3(-2.0, 0.0, -2.0),
+                max: floki_math.vec3(0.0, 2.0, 1.0),
+            },
+        },
+        channel_mask: 1,
+        mode: .Repeatable,
+    })?
+    floki_game.GameSession.new(
+        .Hz240,
+        floki_core.Seed { state: seed },
+        player,
+        world,
+        areas,
+        .None,
+        game_run_walls(),
+    )
+}
+
+/// Deterministic synthetic input: walk forward slowly while turning, pressing
+/// interact once at a tick whose ray reaches the lamp switch.
+priv fn game_run_default_frames(ticks: u64) -> Vec<floki_game.InputFrame> {
+    let frames = Vec.with_capacity<floki_game.InputFrame>(ticks)
+    let interact_tick: u64 = if ticks > 12 { 12 } else { ticks - 1 }
+    for tick in 0..ticks {
+        frames.push(floki_game.InputFrame {
+            tick: tick,
+            controller: floki_game.ControllerInput {
+                move_forward: 0.25,
+                yaw_delta_rad: 0.001,
+            },
+            interact_pressed: tick == interact_tick,
+        })
+    }
+    frames
+}
+
+/// Read and validate a canonical GameInputLog against the requested tick count.
+priv fn game_run_read_input(path: str, ticks: u64) -> Vec<floki_game.InputFrame>
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(path)?
+    let log = std.json.decode<GameInputLog>(raw) catch {
+        _ => fail .Invalid { field: "game.run.input.json" },
+    }
+    if !floki_title.json_schema_current(raw, GAME_INPUT_SCHEMA) ||
+        log.schema != GAME_INPUT_SCHEMA { fail .Invalid { field: "game.run.input.schema" } }
+    if log.frames.len() != ticks { fail .Invalid { field: "game.run.input.ticks" } }
+    for i in 0..log.frames.len() {
+        if log.frames[i].tick != i { fail .Invalid { field: "game.run.input.sequence" } }
+    }
+    log.frames
+}
+
+/// Emit a failure report on stdout and a human diagnostic on stderr.
+priv fn game_run_failure(spec: floki_title.TitleSpec, level_id: str, error: str,
+    issues: Vec<floki_title.TitleIssue>, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    let failure = GameRunFailure {
+        schema: GAME_RUN_SCHEMA,
+        ok: false,
+        error: error.clone(),
+        title_id: spec.id.clone(),
+        plan_sha256: spec.plan_digest(),
+        level_id: level_id.clone(),
+        issues: issues.clone(),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(failure)}\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot write report")
+        },
+    }
+    1
+}
+
+/// Emit a failure report when the generated receipt fails `RunReceipt.validate`.
+priv fn game_run_receipt_failure(spec: floki_title.TitleSpec, level_id: str,
+    issues: Vec<floki_title.ReceiptIssue>) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("game: the generated run receipt failed validation")
+    let failure = GameRunReceiptFailure {
+        schema: GAME_RUN_SCHEMA,
+        ok: false,
+        error: "game.run.receipt",
+        title_id: spec.id.clone(),
+        plan_sha256: spec.plan_digest(),
+        level_id: level_id.clone(),
+        issues: issues.clone(),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(failure)}\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot write report")
+        },
+    }
+    1
+}
+
+/// Step the starter room session through `frames`, record the genuine
+/// `InputReplayLog`, and assemble the `RunReceipt` for the covered range.
+priv fn game_run_execute(
+    spec: floki_title.TitleSpec,
+    level_id: str,
+    ticks: u64,
+    seed: u64,
+    frames: Vec<floki_game.InputFrame>,
+) -> (floki_title.RunReceipt, floki_game.InputReplayLog) fails { floki_core.FlokiError } {
+    let range = spec.sample_range(0, ticks)?
+    let initial = game_run_session(seed)?
+    let session = initial.clone()
+    let tick: u64 = 0
+    while tick < ticks {
+        let _ = session.step(frames[tick])?
+        tick += 1
+    }
+    let log = floki_game.record_replay_log(initial, frames.view_of())?
+    let state_sha256 = session.state_hash_hex()
+    if log.expected_final_hash != state_sha256 {
+        fail .Invalid { field: "game.run.replay" }
+    }
+    let world_geometry_sha256 = floki_game.world_geometry_hash_hex(session.walls.view_of())
+    if log.world_geometry_hash != world_geometry_sha256 {
+        fail .Invalid { field: "game.run.geometry" }
+    }
+    let input_log_sha256 = std.enc.hex_32(
+        std.crypto.sha256(std.bytes.of_str(std.json.encode(frames))),
+    )
+    let receipt = floki_title.RunReceipt {
+        schema: floki_title.RECEIPT_SCHEMA,
+        title_id: spec.id.clone(),
+        plan_sha256: spec.plan_digest(),
+        level_id: level_id.clone(),
+        first_tick: 0,
+        ticks: ticks,
+        audio_samples: floki_title.ReceiptRange.from_index(range),
+        seed: seed,
+        input_log_sha256: input_log_sha256,
+        world_geometry_sha256: world_geometry_sha256,
+        state_sha256: state_sha256,
+        render_sha256: .None,
+        backend: "cpu-headless",
+        build_recipe_sha256: .None,
+    }
+    (receipt, log)
+}
+
+/// Handle `floki game run PATH [--level ID] [--ticks N] [--seed S] [--input FILE]`.
+pub fn game_run_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = parse_game_run_options(args) catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.Unsupported { .. } |
+            floki_core.FlokiError.OutOfRange => return game_run_usage(),
+    }
+    let original = options.path.clone()
+    let plan_path = try { game_plan_path(original)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot read or decode $original")
+            return 1
+        },
+    }
+    let spec = try { game_read(plan_path)? } catch {
+        floki_core.FlokiError.Unsupported { .. } | floki_core.FlokiError.Invalid { .. } |
+            floki_core.FlokiError.OutOfRange | std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("game: cannot read or decode $original")
+            return 1
+        },
+    }
+    let validation = try { game_report(spec)? } catch {
+        floki_core.FlokiError.Unsupported { .. } | floki_core.FlokiError.Invalid { .. } |
+            floki_core.FlokiError.OutOfRange => {
+            std.sys.Stdio.eprintln("game: cannot read or decode $original")
+            return 1
+        },
+    }
+    if !validation.ok {
+        return game_run_failure(
+            spec, "", "game.plan.invalid", validation.issues,
+            "game: invalid title plan $original",
+        )
+    }
+    let level_index = match options.level.clone() {
+        .Some(id) => match spec.level_at(id) {
+            .Some(index) => index,
+            .None => return game_run_failure(
+                spec, id, "game.run.level", Vec.new<floki_title.TitleIssue>(),
+                "game: level $id is not declared in the title plan",
+            ),
+        },
+        .None => 0,
+    }
+    if level_index >= spec.levels.len() {
+        return game_run_failure(
+            spec, "", "game.run.level", Vec.new<floki_title.TitleIssue>(),
+            "game: the title plan declares no levels",
+        )
+    }
+    let level = spec.levels[level_index]
+    let ticks: u64 = match options.ticks {
+        .Some(count) => count,
+        .None => level.ticks,
+    }
+    if ticks == 0 {
+        return game_run_failure(
+            spec, level.id, "game.run.ticks", Vec.new<floki_title.TitleIssue>(),
+            "game: run ticks must be greater than zero",
+        )
+    }
+    let seed: u64 = options.seed ?? level.seed
+    let has_input = options.input.is_some()
+    let frames: Vec<floki_game.InputFrame> = match options.input.clone() {
+        .Some(input_path) => try { game_run_read_input(input_path, ticks)? } catch {
+            floki_core.FlokiError.Unsupported { .. } | floki_core.FlokiError.Invalid { .. } |
+                floki_core.FlokiError.OutOfRange | std.sys.IoError { .. } | std.Malformed { .. } => {
+                return game_run_failure(
+                    spec, level.id, "game.run.input", Vec.new<floki_title.TitleIssue>(),
+                    "game: input log must be a readable canonical GameInputLog with schema 1 and $ticks sequential frames",
+                )
+            },
+        },
+        .None => game_run_default_frames(ticks),
+    }
+    let (receipt, log) = try {
+        game_run_execute(spec, level.id, ticks, seed, frames)?
+    } catch {
+        floki_core.FlokiError.Unsupported { .. } | floki_core.FlokiError.Invalid { .. } |
+            floki_core.FlokiError.OutOfRange => {
+            let error = if has_input { "game.run.input" } else { "game.run.step" }
+            let message = if has_input {
+                "game: input log contains a frame that is invalid for the starter room session"
+            } else {
+                "game: cannot advance the headless run for $ticks ticks"
+            }
+            return game_run_failure(
+                spec, level.id, error, Vec.new<floki_title.TitleIssue>(), message,
+            )
+        },
+    }
+    let receipt_issues = receipt.validate()
+    if receipt_issues.len() != 0 {
+        return game_run_receipt_failure(spec, level.id, receipt_issues)
+    }
+    let input_path = game_sibling(plan_path, "game.input.json")
+    let run_path = game_sibling(plan_path, "game.run.json")
+    let input_payload = std.json.encode(log)
+    let run_payload = std.json.encode(receipt)
+    try {
+        std.sys.Fs.write_atomic(input_path, "${input_payload}\n")?
+        std.sys.Fs.write_atomic(run_path, "${run_payload}\n")?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot write the run artifacts")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("${run_payload}\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot write report")
+            return 1
+        },
+    }
+    0
+}

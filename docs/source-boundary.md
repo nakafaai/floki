@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.28. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `c3b7430d145ebedb7248e0b92a86780d14c8c211`. Direct imports use `source: .Blood`. All 33 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.28. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `c3b7430d145ebedb7248e0b92a86780d14c8c211`. Direct imports use `source: .Blood`. All 34 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -28,6 +28,10 @@ Companion also imports `verify` only in tests. The only transitive workspace gra
 - **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** Floki's audio mixer stays local for 48 kHz studio mixes, BS.1770 metering and zero-I/O memory operation, leaving file access to host entries. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+
+### Generic host library
+
+The [host package](../pkg/host/package.blood) is the generic title runtime and desktop-host library with Fs, Stdio and Env capabilities. It declares no FFI symbols of its own, consumes the GPU platform-host contract, and opens no window or GPU frame. It hosts `TitleRuntime`, `DesktopHost`, `DesktopScene`, the HUD command stream, the 48 kHz audio ring, the verified `.fpak` loader, settings/save slots, telemetry, and the package-internal cross-OS `FpsHost`/`FpsControls` model. See [pkg/host/README.md](../pkg/host/README.md).
 
 ### Windows desktop host
 

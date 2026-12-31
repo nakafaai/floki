@@ -1,0 +1,480 @@
+/// Modern-only MCP 2026-07-28 stdio bridge for `floki game job` handles.
+/// One newline-delimited JSON-RPC 2.0 request per line, stateless per-request
+/// metadata, no legacy initialize handshake, no process spawning, and every
+/// tool call stays inside the bounded jobs directory and schema whitelist.
+namespace floki_cli
+
+priv const GAME_JOB_MCP_MODERN: str = "2026-07-28"
+priv const GAME_JOB_MCP_VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const GAME_JOB_MCP_CAPS_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+priv const GAME_JOB_MCP_INFO_KEY: str = "io.modelcontextprotocol/clientInfo"
+priv const GAME_JOB_MCP_SERVER: str = r#"{"name":"floki-game-job","version":"1"}"#
+priv const GAME_JOB_MCP_INSTRUCTIONS: str = "Queue bounded Floki game jobs with job.start, read state with job.status, cancel queued handles with job.cancel and read terminal output with job.result. This bridge never spawns processes; run queued handles with floki game job run JOBS_DIR HANDLE."
+priv const GAME_JOB_MCP_MAX_LINE: u64 = 1048576
+priv const GAME_JOB_MCP_MAX_JOBS_DIR: u64 = 4096
+
+priv const GAME_JOB_MCP_TOOLS: str = r#"[{"name":"job.start","description":"Queue a bounded Floki game or verify job handle in jobs_dir without running it. Execute it with floki game job run JOBS_DIR HANDLE.","inputSchema":{"type":"object","properties":{"jobs_dir":{"type":"string","minLength":1,"maxLength":4096,"description":"Directory holding job-NNNNNN.json records; empty values, leading dashes and parent traversal are rejected."},"kind":{"type":"string","enum":["new","check","plan","build","preview","run","replay","cook","import","package","deck-audit","frame-diff"],"description":"Fixed whitelisted game or verify command kind."},"args":{"type":"array","items":{"type":"string","maxLength":512},"maxItems":32,"description":"Arguments stored as JSON data and passed in-process, never through a shell; at most 32 strings, 512 bytes each and 4096 bytes total."},"max_output_bytes":{"type":"integer","minimum":1,"maximum":65536,"description":"Optional per-stream output bound; defaults to 8192 bytes."}},"required":["jobs_dir","kind","args"],"additionalProperties":false}},{"name":"job.status","description":"Read the persisted state, kind, attempts, exit code and error for a job handle.","inputSchema":{"type":"object","properties":{"jobs_dir":{"type":"string","minLength":1,"maxLength":4096,"description":"Directory holding job-NNNNNN.json records."},"handle":{"type":"string","pattern":"^job-[0-9]{6}$","description":"Job handle returned by job.start."}},"required":["jobs_dir","handle"],"additionalProperties":false}},{"name":"job.cancel","description":"Cancel a queued job handle. Only Queued jobs can be cancelled; terminal records are immutable.","inputSchema":{"type":"object","properties":{"jobs_dir":{"type":"string","minLength":1,"maxLength":4096,"description":"Directory holding job-NNNNNN.json records."},"handle":{"type":"string","pattern":"^job-[0-9]{6}$","description":"Job handle returned by job.start."}},"required":["jobs_dir","handle"],"additionalProperties":false}},{"name":"job.result","description":"Return the bounded output and result of a terminal job handle. Queued or Running jobs return an error, and Cancelled jobs report job.cancelled.","inputSchema":{"type":"object","properties":{"jobs_dir":{"type":"string","minLength":1,"maxLength":4096,"description":"Directory holding job-NNNNNN.json records."},"handle":{"type":"string","pattern":"^job-[0-9]{6}$","description":"Job handle returned by job.start."}},"required":["jobs_dir","handle"],"additionalProperties":false}}]"#
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GameJobMcpFrame {
+    priv jsonrpc: str
+    priv method: str
+    @std.Json(raw)
+    priv id: str = ""
+    @std.Json(raw)
+    priv params: str = "{}"
+}
+
+priv struct GameJobMcpReader {
+    priv line: std.bytes.Bytes
+    priv overflow: bool = false
+}
+
+priv struct GameJobMcpToolResult {
+    priv ok: bool
+    priv body: str
+}
+
+priv struct GameJobMcpTarget {
+    priv jobs_dir: str
+    priv handle: str
+    priv error: str = ""
+    priv message: str = ""
+}
+
+priv fn game_job_mcp_fix(code: i64, message: str) -> str {
+    match code {
+        -32700 => {
+            if message == "Invalid UTF-8" {
+                "Encode every JSON-RPC frame as valid UTF-8 bytes before writing to stdin."
+            } else if message == "Unterminated message" {
+                "Terminate the final JSON-RPC message with a newline (LF) before closing stdin."
+            } else {
+                "Send one valid JSON-RPC 2.0 object per line terminated by LF with no trailing tokens."
+            }
+        },
+        -32600 => {
+            if message == "Message exceeds one MiB" {
+                "Keep each newline-delimited JSON-RPC frame at or below 1,048,576 bytes."
+            } else if message == "Invalid JSON-RPC version" {
+                "Set \"jsonrpc\":\"2.0\" on every request."
+            } else if message == "Expected string or integer id" {
+                "Use a JSON string or integer (no null, decimal, or exponent) for id, or omit id for a notification."
+            } else {
+                "Send one JSON object with jsonrpc=\"2.0\", a string method, optional string/integer id, and object params."
+            }
+        },
+        -32601 => {
+            "Use one of server/discover, tools/list, tools/call or ping with MCP 2026-07-28 per-request _meta. Legacy initialize is not supported."
+        },
+        -32602 => {
+            if message == "Missing MCP protocol metadata" {
+                "Attach params._meta[\"io.modelcontextprotocol/protocolVersion\"]=\"2026-07-28\" to every request except ping."
+            } else if message == "Unknown tool" {
+                "Call tools/list and use job.start, job.status, job.cancel or job.result with an arguments object."
+            } else {
+                "Pass a JSON object matching the MCP method schema without unknown or duplicate keys."
+            }
+        },
+        -32022 => {
+            "Set params._meta[\"io.modelcontextprotocol/protocolVersion\"] to \"2026-07-28\"."
+        },
+        _ => "Send MCP 2026-07-28 JSON-RPC 2.0 requests to floki game job mcp.",
+    }
+}
+
+priv fn game_job_mcp_error(id: str, code: i64, message: str) -> str {
+    let fix = game_job_mcp_fix(code, message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)},\"data\":{\"fix\":${std.json.encode(fix)}}}}"
+}
+
+priv fn game_job_mcp_version_error(id: str, version: str) -> str {
+    let fix = game_job_mcp_fix(-32022, "Unsupported protocol version")
+    let data = "{\"supported\":[\"${GAME_JOB_MCP_MODERN}\"],\"requested\":${std.json.encode(version)},\"fix\":${std.json.encode(fix)}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":${data}}}"
+}
+
+priv fn game_job_mcp_reply(id: str, fields: str, cacheable: bool) -> str {
+    let envelope = "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${GAME_JOB_MCP_SERVER}}"
+    let cache = if cacheable { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
+    if fields.is_empty() {
+        return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{${envelope}${cache}}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{${fields},${envelope}${cache}}}"
+}
+
+priv fn game_job_mcp_tool_error(error: str, message: str, handle: str) -> GameJobMcpToolResult {
+    let body = "{\"schema\":${GAME_JOB_SCHEMA},\"ok\":false,\"error\":${std.json.encode(error)},\"message\":${std.json.encode(message)},\"handle\":${std.json.encode(handle)}}"
+    GameJobMcpToolResult { ok: false, body: body }
+}
+
+priv fn game_job_mcp_tool_reply(id: str, ok: bool, body: str) -> str {
+    let text = std.json.encode(body)
+    let is_error = if ok { "false" } else { "true" }
+    let fields = "\"content\":[{\"type\":\"text\",\"text\":${text}}],\"structuredContent\":${body},\"isError\":${is_error}"
+    game_job_mcp_reply(id, fields, false)
+}
+
+priv fn game_job_mcp_id_ok(raw: str) -> bool {
+    if raw.starts_with("\"") { return true }
+    // The enclosing JSON parser validated the token; keep arbitrary integer
+    // digits verbatim, including ids beyond the host integer width.
+    let kind = std.json.Cursor.new(raw).kind() catch { std.json.Bad { .. } => return false }
+    kind == .Number && !raw.contains(".") && !raw.contains("e") && !raw.contains("E")
+}
+
+// Allowed keys must be unique and inside the caller whitelist; an empty
+// whitelist allows any extension key (used for MCP _meta and clientCapabilities).
+priv fn game_job_mcp_object(params: std.json.Cursor, allowed: Vec<str>) -> bool fails { std.json.Bad } {
+    if params.kind()? != .Object { return false }
+    let fields = params
+    let seen = Vec.new<str>()
+    while fields.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if seen.len() >= 64 || seen.contains(key) || !allowed.is_empty() && !allowed.contains(key) { return false }
+        seen.push(key)
+    }
+    true
+}
+
+priv fn game_job_mcp_client(info: std.json.Cursor) -> bool fails { std.json.Bad } {
+    game_job_mcp_object(info, [])? && !info.field("name")?.as_str()?.is_empty() && !info.field("version")?.as_str()?.is_empty()
+}
+
+priv fn game_job_mcp_jobs_dir_ok(jobs_dir: str) -> bool {
+    if jobs_dir.len() > GAME_JOB_MCP_MAX_JOBS_DIR || !game_job_path_ok(jobs_dir) { return false }
+    for i in 0..jobs_dir.len() {
+        if jobs_dir.byte(i) < 0x20 { return false }
+    }
+    true
+}
+
+priv fn game_job_mcp_target(arguments: std.json.Cursor) -> GameJobMcpTarget fails { std.json.Bad } {
+    if !game_job_mcp_object(arguments, ["jobs_dir", "handle"])? {
+        return GameJobMcpTarget { jobs_dir: "", handle: "", error: "invalid.arguments", message: "Unknown or duplicate tool argument" }
+    }
+    let .Some(jobs_cur) = arguments.get_field("jobs_dir")? else {
+        return GameJobMcpTarget { jobs_dir: "", handle: "", error: "invalid.arguments", message: "Missing jobs_dir" }
+    }
+    let jobs_dir = jobs_cur.as_str()?
+    if !game_job_mcp_jobs_dir_ok(jobs_dir) {
+        return GameJobMcpTarget { jobs_dir: "", handle: "", error: "job.dir", message: "game: invalid jobs directory" }
+    }
+    let .Some(handle_cur) = arguments.get_field("handle")? else {
+        return GameJobMcpTarget { jobs_dir: jobs_dir.clone(), handle: "", error: "invalid.arguments", message: "Missing handle" }
+    }
+    let handle = handle_cur.as_str()?
+    if !game_job_handle_ok(handle) {
+        return GameJobMcpTarget { jobs_dir: jobs_dir.clone(), handle: handle.clone(), error: "job.handle", message: "game: handle must match job-NNNNNN" }
+    }
+    GameJobMcpTarget { jobs_dir: jobs_dir.clone(), handle: handle.clone() }
+}
+
+priv fn game_job_mcp_tool_start(arguments: std.json.Cursor) -> GameJobMcpToolResult needs { std.sys.Fs } fails { std.json.Bad } {
+    if !game_job_mcp_object(arguments, ["jobs_dir", "kind", "args", "max_output_bytes"])? {
+        return game_job_mcp_tool_error("invalid.arguments", "Unknown or duplicate tool argument", "")
+    }
+    let .Some(jobs_cur) = arguments.get_field("jobs_dir")? else {
+        return game_job_mcp_tool_error("invalid.arguments", "Missing jobs_dir", "")
+    }
+    let jobs_dir = jobs_cur.as_str()?
+    if !game_job_mcp_jobs_dir_ok(jobs_dir) {
+        return game_job_mcp_tool_error("job.dir", "game: invalid jobs directory", "")
+    }
+    let .Some(kind_cur) = arguments.get_field("kind")? else {
+        return game_job_mcp_tool_error("invalid.arguments", "Missing kind", "")
+    }
+    let kind = kind_cur.as_str()?
+    if !game_job_kind_ok(kind) {
+        return game_job_mcp_tool_error("job.kind", "game: unsupported job kind", "")
+    }
+    let .Some(args_cur) = arguments.get_field("args")? else {
+        return game_job_mcp_tool_error("invalid.arguments", "Missing args", "")
+    }
+    if args_cur.kind()? != .Array {
+        return game_job_mcp_tool_error("job.args", "game: args must be an array of strings", "")
+    }
+    let job_args = Vec.new<str>()
+    let total_bytes: u64 = 0
+    while args_cur.next_elem()? is .Some(item) {
+        let arg = item.as_str()?
+        if job_args.len() >= GAME_JOB_MAX_ARGS {
+            return game_job_mcp_tool_error("job.args", "game: too many job arguments", "")
+        }
+        if arg.contains("\0") || arg.len() > GAME_JOB_MAX_ARG_BYTES {
+            return game_job_mcp_tool_error("job.args", "game: job argument is too long or contains NUL", "")
+        }
+        total_bytes += arg.len()
+        if total_bytes > GAME_JOB_MAX_TOTAL_ARG_BYTES {
+            return game_job_mcp_tool_error("job.args", "game: job arguments exceed the total byte limit", "")
+        }
+        job_args.push(arg.clone())
+    }
+    let max_output = GAME_JOB_DEFAULT_OUTPUT_BYTES
+    if arguments.get_field("max_output_bytes")? is .Some(max_cur) {
+        let bound = max_cur.as_u64()?
+        if bound == 0 || bound > GAME_JOB_MAX_OUTPUT_BYTES {
+            return game_job_mcp_tool_error("job.max_output", "game: max_output_bytes must be between 1 and 65536", "")
+        }
+        max_output = bound
+    }
+    // Records are written exactly as `floki game job start` does; the bridge
+    // never runs jobs, so queued handles stay pending until the CLI runs them.
+    let handle = try { game_job_next_handle(jobs_dir)? } catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.Unsupported { .. } |
+            floki_core.FlokiError.OutOfRange | std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_mcp_tool_error("job.store", "game: cannot allocate job handle", ""),
+    }
+    let record = GameJobRecord {
+        schema: GAME_JOB_SCHEMA,
+        handle: handle.clone(),
+        state: .Queued,
+        kind: kind.clone(),
+        args: job_args,
+        attempts: 0,
+        max_output_bytes: max_output,
+    }
+    try { game_job_write(jobs_dir, record)? } catch {
+        std.sys.IoError { .. } =>
+            return game_job_mcp_tool_error("job.write", "game: cannot write job record", handle),
+    }
+    GameJobMcpToolResult { ok: true, body: std.json.encode(record) }
+}
+
+priv fn game_job_mcp_tool_status(arguments: std.json.Cursor) -> GameJobMcpToolResult needs { std.sys.Fs } fails { std.json.Bad } {
+    let target = game_job_mcp_target(arguments)?
+    if !target.error.is_empty() {
+        return game_job_mcp_tool_error(target.error, target.message, target.handle)
+    }
+    let record = try { game_job_read(target.jobs_dir, target.handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_mcp_tool_error("job.read", "game: cannot read job record", target.handle),
+    }
+    let .Some(found) = record else {
+        return game_job_mcp_tool_error("job.missing", "game: job handle not found", target.handle)
+    }
+    let status = GameJobStatus {
+        schema: GAME_JOB_SCHEMA,
+        handle: found.handle.clone(),
+        state: found.state,
+        kind: found.kind.clone(),
+        attempts: found.attempts,
+        exit_code: found.exit_code,
+        output_truncated: found.output_truncated,
+        error: found.error.clone(),
+    }
+    GameJobMcpToolResult { ok: true, body: std.json.encode(status) }
+}
+
+priv fn game_job_mcp_tool_cancel(arguments: std.json.Cursor) -> GameJobMcpToolResult needs { std.sys.Fs } fails { std.json.Bad } {
+    let target = game_job_mcp_target(arguments)?
+    if !target.error.is_empty() {
+        return game_job_mcp_tool_error(target.error, target.message, target.handle)
+    }
+    let record = try { game_job_read(target.jobs_dir, target.handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_mcp_tool_error("job.read", "game: cannot read job record", target.handle),
+    }
+    let .Some(found) = record else {
+        return game_job_mcp_tool_error("job.missing", "game: job handle not found", target.handle)
+    }
+    if found.state != .Queued {
+        return game_job_mcp_tool_error("job.terminal", "game: only a queued job can be cancelled", found.handle)
+    }
+    let next = found.clone()
+    next.state = .Cancelled
+    next.error = "job.cancelled"
+    try { game_job_write(target.jobs_dir, next)? } catch {
+        std.sys.IoError { .. } =>
+            return game_job_mcp_tool_error("job.write", "game: cannot write job record", found.handle),
+    }
+    GameJobMcpToolResult { ok: true, body: std.json.encode(next) }
+}
+
+priv fn game_job_mcp_tool_result(arguments: std.json.Cursor) -> GameJobMcpToolResult needs { std.sys.Fs } fails { std.json.Bad } {
+    let target = game_job_mcp_target(arguments)?
+    if !target.error.is_empty() {
+        return game_job_mcp_tool_error(target.error, target.message, target.handle)
+    }
+    let record = try { game_job_read(target.jobs_dir, target.handle)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_mcp_tool_error("job.read", "game: cannot read job record", target.handle),
+    }
+    let .Some(found) = record else {
+        return game_job_mcp_tool_error("job.missing", "game: job handle not found", target.handle)
+    }
+    if found.state == .Queued || found.state == .Running {
+        return game_job_mcp_tool_error("job.pending", "game: job result is not ready", found.handle)
+    }
+    if found.state == .Cancelled {
+        return game_job_mcp_tool_error("job.cancelled", "game: job was cancelled", found.handle)
+    }
+    let result = GameJobResult {
+        schema: GAME_JOB_SCHEMA,
+        ok: found.state == .Succeeded,
+        handle: found.handle.clone(),
+        state: found.state,
+        kind: found.kind.clone(),
+        attempts: found.attempts,
+        exit_code: found.exit_code,
+        output: found.output.clone(),
+        error_output: found.error_output.clone(),
+        output_truncated: found.output_truncated,
+        spawned_process: found.spawned_process,
+        error: found.error.clone(),
+    }
+    GameJobMcpToolResult { ok: true, body: std.json.encode(result) }
+}
+
+priv fn game_job_mcp_call_tool(name: str, arguments: std.json.Cursor) -> GameJobMcpToolResult needs { std.sys.Fs } fails { std.json.Bad } {
+    match name {
+        "job.start" => game_job_mcp_tool_start(arguments)?,
+        "job.status" => game_job_mcp_tool_status(arguments)?,
+        "job.cancel" => game_job_mcp_tool_cancel(arguments)?,
+        "job.result" => game_job_mcp_tool_result(arguments)?,
+        _ => game_job_mcp_tool_error("invalid.arguments", "Unknown tool", ""),
+    }
+}
+
+priv fn game_job_mcp_dispatch(frame: GameJobMcpFrame) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let id = frame.id
+    let params = std.json.Cursor.new(frame.params)
+    if params.kind()? != .Object { return game_job_mcp_error(id, -32602, "Invalid params") }
+    let modern = false
+    if params.get_field("_meta")? is .Some(meta) {
+        if !game_job_mcp_object(meta, [])? { return game_job_mcp_error(id, -32602, "Invalid params") }
+        if meta.get_field(GAME_JOB_MCP_VERSION_KEY)? is .Some(tag) {
+            let version = tag.as_str()?
+            if meta.get_field(GAME_JOB_MCP_CAPS_KEY)? is .Some(caps) {
+                if !game_job_mcp_object(caps, [])? { return game_job_mcp_error(id, -32602, "Invalid params") }
+            }
+            if meta.get_field(GAME_JOB_MCP_INFO_KEY)? is .Some(client) {
+                if !game_job_mcp_client(client)? { return game_job_mcp_error(id, -32602, "Invalid params") }
+            }
+            if version != GAME_JOB_MCP_MODERN { return game_job_mcp_version_error(id, version) }
+            modern = true
+        } else if meta.get_field(GAME_JOB_MCP_CAPS_KEY)?.is_some() || meta.get_field(GAME_JOB_MCP_INFO_KEY)?.is_some() {
+            return game_job_mcp_error(id, -32602, "Missing MCP protocol metadata")
+        }
+    }
+    if frame.method == "ping" {
+        if !game_job_mcp_object(params, ["_meta"])? { return game_job_mcp_error(id, -32602, "Invalid params") }
+        return game_job_mcp_reply(id, "", false)
+    }
+    if !modern {
+        // Legacy 2025-11-25 handshake methods are absent from this server.
+        if frame.method == "initialize" { return game_job_mcp_error(id, -32601, "Method not found") }
+        return game_job_mcp_error(id, -32602, "Missing MCP protocol metadata")
+    }
+    match frame.method {
+        "server/discover" => {
+            if !game_job_mcp_object(params, ["_meta"])? { return game_job_mcp_error(id, -32602, "Invalid params") }
+            let fields = "\"supportedVersions\":[\"${GAME_JOB_MCP_MODERN}\"],\"capabilities\":{\"tools\":{}},\"serverInfo\":${GAME_JOB_MCP_SERVER},\"instructions\":\"${GAME_JOB_MCP_INSTRUCTIONS}\""
+            game_job_mcp_reply(id, fields, true)
+        },
+        "tools/list" => {
+            if !game_job_mcp_object(params, ["_meta"])? { return game_job_mcp_error(id, -32602, "Invalid params") }
+            game_job_mcp_reply(id, "\"tools\":${GAME_JOB_MCP_TOOLS}", true)
+        },
+        "tools/call" => {
+            if !game_job_mcp_object(params, ["_meta", "name", "arguments"])? {
+                return game_job_mcp_error(id, -32602, "Invalid params")
+            }
+            let name = params.field("name")?.as_str()?
+            let arguments = params.field("arguments")?
+            if arguments.kind()? != .Object { return game_job_mcp_error(id, -32602, "Invalid params") }
+            if name != "job.start" && name != "job.status" && name != "job.cancel" && name != "job.result" {
+                return game_job_mcp_error(id, -32602, "Unknown tool")
+            }
+            let reply = game_job_mcp_call_tool(name, arguments) catch {
+                std.json.Bad { .. } =>
+                    game_job_mcp_tool_error("invalid.arguments", "Tool arguments do not match the JSON schema", ""),
+            }
+            game_job_mcp_tool_reply(id, reply.ok, reply.body)
+        },
+        _ => game_job_mcp_error(id, -32601, "Method not found"),
+    }
+}
+
+/// Handle exactly one already framed line. Empty output means notification.
+priv fn game_job_mcp_handle_line(text: str) -> str needs { std.sys.Fs } {
+    if text.len() > GAME_JOB_MCP_MAX_LINE { return game_job_mcp_error("null", -32600, "Message exceeds one MiB") }
+    let outer = std.json.Cursor.new(text)
+    outer.skip_value() catch { std.json.Bad { .. } => return game_job_mcp_error("null", -32700, "Parse error") }
+    if !outer.at_end() { return game_job_mcp_error("null", -32700, "Parse error") }
+    let frame = std.json.decode<GameJobMcpFrame>(text) catch {
+        std.json.Bad { .. } => return game_job_mcp_error("null", -32600, "Invalid request"),
+    }
+    if frame.jsonrpc != "2.0" { return game_job_mcp_error("null", -32600, "Invalid JSON-RPC version") }
+    if !frame.id.is_empty() && !game_job_mcp_id_ok(frame.id) {
+        return game_job_mcp_error("null", -32600, "Expected string or integer id")
+    }
+    if frame.id.is_empty() { return "" }
+    game_job_mcp_dispatch(frame) catch {
+        std.json.Bad { .. } => game_job_mcp_error(frame.id, -32602, "Invalid params"),
+    }
+}
+
+priv fn game_job_mcp_write(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() { return true }
+    std.sys.Stdio.write_out("${text}\n") catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// Keep undecoded bytes until LF so UTF-8 code points and JSON tokens can span
+// read boundaries. Oversized lines drain in O(1) memory until the newline.
+priv fn game_job_mcp_feed(mut reader: GameJobMcpReader, chunk: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for byte in chunk {
+        if byte != '\n' {
+            if reader.overflow { continue }
+            if reader.line.len() == GAME_JOB_MCP_MAX_LINE {
+                reader.line.clear()
+                reader.overflow = true
+            } else {
+                reader.line.push_byte(byte)
+            }
+            continue
+        }
+        if reader.overflow {
+            reader.overflow = false
+            if !game_job_mcp_write(game_job_mcp_error("null", -32600, "Message exceeds one MiB")) { return false }
+            continue
+        }
+        let text = reader.line.to_str() catch {
+            std.Malformed { .. } => {
+                reader.line.clear()
+                if !game_job_mcp_write(game_job_mcp_error("null", -32700, "Invalid UTF-8")) { return false }
+                continue
+            },
+        }
+        reader.line.clear()
+        if !game_job_mcp_write(game_job_mcp_handle_line(text)) { return false }
+    }
+    true
+}
+
+priv fn game_job_mcp_stdio() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let reader = GameJobMcpReader { line: std.bytes.Bytes.new() }
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => return 1 }
+        if n == 0 { break }
+        if !game_job_mcp_feed(mut reader, chunk.view_of()) { return 1 }
+        chunk.clear()
+    }
+    // Even a syntactically complete value needs its terminating LF to commit.
+    if reader.overflow || !reader.line.is_empty() {
+        if !game_job_mcp_write(game_job_mcp_error("null", -32700, "Unterminated message")) { return 1 }
+    }
+    0
+}
+
+/// Dispatch `floki game job mcp`: line-delimited JSON-RPC 2.0 on stdin/stdout.
+pub fn game_job_mcp_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len != 3 || args[0] != "game" || args[1] != "job" || args[2] != "mcp" {
+        std.sys.Stdio.eprintln("usage: floki game job mcp")
+        return 2
+    }
+    game_job_mcp_stdio()
+}
