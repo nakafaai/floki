@@ -1,0 +1,257 @@
+namespace floki_denoise
+
+priv fn temporal_shader_lines(mut lines: Vec<str>, dialect: DenoiseGpuDialect) {
+    let hz = floki_core.SIMULATION_HZ
+    lines.push("")
+    lines.push("""
+struct DenoiseTaps {
+    uint i00;
+    uint i10;
+    uint i01;
+    uint i11;
+    uint nearest;
+    float tx;
+    float ty;
+};
+
+bool denoise_key_matches() {
+    if (denoise_u64(header.cut_lo, header.cut_hi) != denoise_u64(header.prev_cut_lo, header.prev_cut_hi)) return false;
+    if (header.view != header.prev_view) return false;
+    if (denoise_u64(header.epoch_lo, header.epoch_hi) != denoise_u64(header.prev_epoch_lo, header.prev_epoch_hi)) return false;
+    if (denoise_u64(header.scene_digest_lo, header.scene_digest_hi) != denoise_u64(header.prev_scene_digest_lo, header.prev_scene_digest_hi)) return false;
+    if (denoise_u64(header.light_digest_lo, header.light_digest_hi) != denoise_u64(header.prev_light_digest_lo, header.prev_light_digest_hi)) return false;
+    if (header.shutter_stratum != header.prev_shutter_stratum) return false;
+    uint64_t frame = denoise_u64(header.frame_lo, header.frame_hi);
+    uint64_t prev_frame = denoise_u64(header.prev_frame_lo, header.prev_frame_hi);
+    if (frame <= prev_frame || frame - prev_frame != uint64_t(1)) return false;
+    uint64_t tick = denoise_u64(header.tick_lo, header.tick_hi);
+    uint64_t prev_tick = denoise_u64(header.prev_tick_lo, header.prev_tick_hi);
+""")
+    lines.push("    if (tick <= prev_tick || tick - prev_tick > uint64_t($hz)) return false;")
+    lines.push("""
+    return true;
+}
+
+DenoiseTaps denoise_taps(uint width, uint height, double px, double py) {
+    DenoiseTaps taps;
+    uint x0 = uint(px);
+    uint y0 = uint(py);
+    taps.tx = float(px - double(x0));
+    taps.ty = float(py - double(y0));
+    uint x1 = (x0 + 1u < width) ? (x0 + 1u) : (width - 1u);
+    uint y1 = (y0 + 1u < height) ? (y0 + 1u) : (height - 1u);
+    uint nearest_x = min(uint(px + 0.5), width - 1u);
+    uint nearest_y = min(uint(py + 0.5), height - 1u);
+    taps.i00 = y0 * width + x0;
+    taps.i10 = y0 * width + x1;
+    taps.i01 = y1 * width + x0;
+    taps.i11 = y1 * width + x1;
+    taps.nearest = nearest_y * width + nearest_x;
+    return taps;
+}
+
+float denoise_bilerp(float a, float b, float c, float d, float tx, float ty) {
+    float top = a + tx * (b - a);
+    float bottom = c + tx * (d - c);
+    return top + ty * (bottom - top);
+}
+
+float3 denoise_sample_color(DenoiseTaps taps) {
+    DenoiseHistoryRecord r00 = history_in[taps.i00];
+    DenoiseHistoryRecord r10 = history_in[taps.i10];
+    DenoiseHistoryRecord r01 = history_in[taps.i01];
+    DenoiseHistoryRecord r11 = history_in[taps.i11];
+    return float3(
+        denoise_bilerp(r00.color.r, r10.color.r, r01.color.r, r11.color.r, taps.tx, taps.ty),
+        denoise_bilerp(r00.color.g, r10.color.g, r01.color.g, r11.color.g, taps.tx, taps.ty),
+        denoise_bilerp(r00.color.b, r10.color.b, r01.color.b, r11.color.b, taps.tx, taps.ty));
+}
+
+float2 denoise_sample_moments(DenoiseTaps taps) {
+    DenoiseHistoryRecord r00 = history_in[taps.i00];
+    DenoiseHistoryRecord r10 = history_in[taps.i10];
+    DenoiseHistoryRecord r01 = history_in[taps.i01];
+    DenoiseHistoryRecord r11 = history_in[taps.i11];
+    float mean = clamp(denoise_bilerp(r00.moments.x, r10.moments.x, r01.moments.x, r11.moments.x, taps.tx, taps.ty), 0.0f, 100000000.0f);
+    float raw_second = denoise_bilerp(r00.moments.y, r10.moments.y, r01.moments.y, r11.moments.y, taps.tx, taps.ty);
+    double square = double(mean) * double(mean);
+    double ceiling = max(denoise_max_variance(), square);
+    double second = min(max(double(raw_second), square), ceiling);
+    return float2(mean, float(second));
+}
+
+bool denoise_depth_matches(float current, float previous) {
+    double a = double(current);
+    double b = double(previous);
+    double scale = max(max(a, b), double(1) / double(1000000));
+    return abs(a - b) <= double(header.depth_tolerance) * scale;
+}
+
+bool denoise_normal_matches(DenoiseAovRecord rec, DenoiseHistoryRecord prev) {
+    double la = denoise_sqrt(rec.normal_x * rec.normal_x + rec.normal_y * rec.normal_y + rec.normal_z * rec.normal_z);
+    double lb = denoise_sqrt(prev.normal_x * prev.normal_x + prev.normal_y * prev.normal_y + prev.normal_z * prev.normal_z);
+    double dotv = (rec.normal_x * prev.normal_x + rec.normal_y * prev.normal_y + rec.normal_z * prev.normal_z) / (la * lb);
+    return dotv >= double(header.normal_dot_threshold);
+}
+
+struct DenoiseYcocgBox {
+    double lo_y;
+    double hi_y;
+    double lo_co;
+    double hi_co;
+    double lo_cg;
+    double hi_cg;
+};
+
+void denoise_ycocg(float3 c, out double y, out double co, out double cg) {
+    double r = double(c.r);
+    double g = double(c.g);
+    double b = double(c.b);
+    y = 0.25 * r + 0.5 * g + 0.25 * b;
+    co = 0.5 * r - 0.5 * b;
+    cg = -0.25 * r + 0.5 * g - 0.25 * b;
+}
+
+DenoiseYcocgBox denoise_variance_box(uint2 p, float guide_variance) {
+    double sum_y = 0.0;
+    double sum_co = 0.0;
+    double sum_cg = 0.0;
+    double sq_y = 0.0;
+    double sq_co = 0.0;
+    double sq_cg = 0.0;
+    int max_x = int(header.width) - 1;
+    int max_y = int(header.height) - 1;
+    for (int ky = -1; ky <= 1; ++ky) {
+        int ny = clamp(int(p.y) + ky, 0, max_y);
+        for (int kx = -1; kx <= 1; ++kx) {
+            int nx = clamp(int(p.x) + kx, 0, max_x);
+            uint ni = uint(ny) * header.width + uint(nx);
+            float3 neighbor = denoise_firefly(aov[ni].color.rgb);
+            double y;
+            double co;
+            double cg;
+            denoise_ycocg(neighbor, y, co, cg);
+            sum_y += y;
+            sum_co += co;
+            sum_cg += cg;
+            sq_y += y * y;
+            sq_co += co * co;
+            sq_cg += cg * cg;
+        }
+    }
+    double mean_y = sum_y / 9.0;
+    double mean_co = sum_co / 9.0;
+    double mean_cg = sum_cg / 9.0;
+    double var_y = max(sq_y / 9.0 - mean_y * mean_y, 0.0);
+    double var_co = max(sq_co / 9.0 - mean_co * mean_co, 0.0);
+    double var_cg = max(sq_cg / 9.0 - mean_cg * mean_cg, 0.0);
+    double sigma_y = max(denoise_sqrt(var_y), denoise_sqrt(max(double(guide_variance), 0.0)));
+    double sigma_co = denoise_sqrt(var_co);
+    double sigma_cg = denoise_sqrt(var_cg);
+    double width = double(header.variance_gamma);
+    DenoiseYcocgBox box;
+    box.lo_y = mean_y - width * sigma_y;
+    box.hi_y = mean_y + width * sigma_y;
+    box.lo_co = mean_co - width * sigma_co;
+    box.hi_co = mean_co + width * sigma_co;
+    box.lo_cg = mean_cg - width * sigma_cg;
+    box.hi_cg = mean_cg + width * sigma_cg;
+    return box;
+}
+
+float3 denoise_clip_history(float3 hist, DenoiseYcocgBox box) {
+    double y;
+    double co;
+    double cg;
+    denoise_ycocg(hist, y, co, cg);
+    bool inside = y >= box.lo_y && y <= box.hi_y && co >= box.lo_co && co <= box.hi_co && cg >= box.lo_cg && cg <= box.hi_cg;
+    if (inside) return hist;
+    double cy = clamp(y, box.lo_y, box.hi_y);
+    double cco = clamp(co, box.lo_co, box.hi_co);
+    double ccg = clamp(cg, box.lo_cg, box.hi_cg);
+    double ceiling = denoise_max_color();
+    return float3(
+        float(clamp(cy + cco - ccg, 0.0, ceiling)),
+        float(clamp(cy + ccg, 0.0, ceiling)),
+        float(clamp(cy - cco - ccg, 0.0, ceiling)));
+}
+
+float3 denoise_blend(float3 current, float3 history, float weight) {
+    return float3(
+        clamp(current.r + weight * (history.r - current.r), 0.0f, 100000000.0f),
+        clamp(current.g + weight * (history.g - current.g), 0.0f, 100000000.0f),
+        clamp(current.b + weight * (history.b - current.b), 0.0f, 100000000.0f));
+}
+
+float2 denoise_combine_moments(float2 previous, float2 current, double history_weight) {
+    double current_weight = 1.0 - history_weight;
+    double mean64 = double(previous.x) * history_weight + double(current.x) * current_weight;
+    float mean = clamp(float(mean64), 0.0f, 100000000.0f);
+    double square = double(mean) * double(mean);
+    double second64 = double(previous.y) * history_weight + double(current.y) * current_weight;
+    double ceiling = max(denoise_max_variance(), square);
+    float second = float(min(max(second64, square), ceiling));
+    return float2(mean, second);
+}
+
+void denoise_reset(uint index, DenoiseAovRecord rec, float3 current, float2 moments, uint samples) {
+    color_out[index] = float4(current, 0.0f);
+    denoise_store_history(index, current, current, moments, samples, rec);
+}
+""")
+    lines.push("")
+    push_shader_entry_head(mut lines, dialect, DENOISE_GPU_ENTRY_TEMPORAL)
+    lines.push("""
+    if (tid.x >= header.width || tid.y >= header.height) return;
+    uint index = tid.y * header.width + tid.x;
+    DenoiseAovRecord rec = aov[index];
+    float3 current = denoise_firefly(rec.color.rgb);
+    float2 current_moments = denoise_current_moment(rec, current);
+    uint max_samples = header.max_history_samples;
+    uint current_samples = min(header.samples, max_samples);
+    if (header.prev_key_present == 0u) {
+        denoise_reset(index, rec, current, current_moments, current_samples);
+        return;
+    }
+    double mx = denoise_flag(DENOISE_FLAG_MOTION) ? rec.motion_x : 0.0;
+    double my = denoise_flag(DENOISE_FLAG_MOTION) ? rec.motion_y : 0.0;
+    double px = double(tid.x) + mx;
+    double py = double(tid.y) + my;
+    double last_x = double(header.width - 1u);
+    double last_y = double(header.height - 1u);
+    if (!(px >= 0.0 && px <= last_x && py >= 0.0 && py <= last_y)) {
+        denoise_reset(index, rec, current, current_moments, current_samples);
+        return;
+    }
+    DenoiseTaps taps = denoise_taps(header.width, header.height, px, py);
+    DenoiseHistoryRecord nearest = history_in[taps.nearest];
+    bool valid = true;
+    if (denoise_flag(DENOISE_FLAG_DEPTH) && denoise_flag(DENOISE_FLAG_PREV_DEPTH)) {
+        if (!denoise_depth_matches(rec.depth, nearest.depth)) valid = false;
+    }
+    if (valid && denoise_flag(DENOISE_FLAG_NORMAL) && denoise_flag(DENOISE_FLAG_PREV_NORMAL)) {
+        if (!denoise_normal_matches(rec, nearest)) valid = false;
+    }
+    if (valid && denoise_flag(DENOISE_FLAG_OBJECT) && denoise_flag(DENOISE_FLAG_PREV_OBJECT)) {
+        if (rec.ids.x != nearest.ids.y) valid = false;
+    }
+    if (!valid || !denoise_key_matches()) {
+        denoise_reset(index, rec, current, current_moments, current_samples);
+        return;
+    }
+    uint previous_raw = nearest.ids.x;
+    uint previous_samples = min(previous_raw, max_samples);
+    double history_weight = double(previous_samples) / double(previous_samples + current_samples);
+    float weight = float(history_weight);
+    float3 reprojected_color = denoise_sample_color(taps);
+    float2 reprojected_moments = denoise_sample_moments(taps);
+    DenoiseYcocgBox box = denoise_variance_box(tid.xy, denoise_guide_variance(rec));
+    float3 history_color = denoise_clip_history(reprojected_color, box);
+    float3 blended = denoise_blend(current, history_color, weight);
+    float2 combined = denoise_combine_moments(reprojected_moments, current_moments, history_weight);
+    uint combined_samples = min(previous_samples + current_samples, max_samples);
+    color_out[index] = float4(blended, 0.0f);
+    denoise_store_history(index, blended, current, combined, combined_samples, rec);
+}
+""")
+}
