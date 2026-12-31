@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-Floki has 41 [workspace packages](../workspace.blood) on Blood 0.0.28. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
+Floki has 41 [workspace packages](../workspace.blood) on Blood 0.0.29. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
@@ -66,4 +66,4 @@ The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-rep
 
 ## 6. Toolchain and Cryptographic Caveats
 
-- **Blood 0.0.28 pre-alpha status:** Blood `0.0.28` makes no backwards-compatibility guarantee before `1.0`. TLS operations need the `tls.Tls` capability and cryptographic operations need `crypto.Crypto`; Floki supplies the pre-alpha `tls.Unaudited` and `crypto.Unaudited` layers. Its `std.crypto` (SHA-256) and `std.hash` (BLAKE3) implementations are unaudited and are not certified for adversarial cryptographic security. Floki receipts and SHA-256/BLAKE3 pins catch accidental drift and corruption; authentication of binaries, operators, devices, and original media remains the host's responsibility.
+- **Blood 0.0.29 pre-alpha status:** Blood `0.0.29` makes no backwards-compatibility guarantee before `1.0`. TLS operations need the `tls.Tls` capability and cryptographic operations need `crypto.Crypto`; Floki supplies the pre-alpha `tls.Unaudited` and `crypto.Unaudited` layers. Its `std.crypto` (SHA-256) and `std.hash` (BLAKE3) implementations are unaudited and are not certified for adversarial cryptographic security. Floki receipts and SHA-256/BLAKE3 pins catch accidental drift and corruption; authentication of binaries, operators, devices, and original media remains the host's responsibility.

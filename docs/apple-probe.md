@@ -2,7 +2,7 @@
 
 [`floki_gpu.apple_probe.run`](../pkg/gpu/apple_probe_runtime.blood) checks a Metal transfer and a hardware H.264 encode in a dedicated Apple silicon process. The two inputs are independent. The encoder reads an IOSurface filled by the CPU. The diagnostic writes no movies and makes no measurement of encoder concurrency, frame rate or zero-copy transport.
 
-The [request and result types](../pkg/gpu/apple_probe.blood) use Blood 0.0.28. An empty `Options {}` returns `Disabled` before any call into an Apple framework. Neither offline compilation nor a passing CPU test qualifies a device. For the separate ray tracing diagnostic, see [Metal inline queries](metal-query.md).
+The [request and result types](../pkg/gpu/apple_probe.blood) use Blood 0.0.29. An empty `Options {}` returns `Disabled` before any call into an Apple framework. Neither offline compilation nor a passing CPU test qualifies a device. For the separate ray tracing diagnostic, see [Metal inline queries](metal-query.md).
 
 ## Run the CPU checks
 

@@ -38,7 +38,7 @@ The [frame binder](../pkg/verify/abba_rainlight.blood) accepts 1 to 8 strictly i
 
 #### Freeze the approved inputs
 
-The [offline reader](../pkg/cli/abba.blood) takes single-record files. Use Blood 0.0.28 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
+The [offline reader](../pkg/cli/abba.blood) takes single-record files. Use Blood 0.0.29 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
 
 Use these object fields in the listed order. SHA-256 values are lower-case hex strings. Counts, indices, bit patterns and nanoseconds are unsigned integers.
 
@@ -104,7 +104,7 @@ Each span has `stage, start_ns, end_ns`. Start `"Read"` at leg start and finish 
 
 The first pass emits `AbbaReport` with `trace_sha256`, diagnostics and `Quarantined` and exits 1. A separate reviewer checks the originals, coverage, positive controls and injected defects and independently confirms the [trace formula](#replay-the-evidence). Obtain `$tracePin` and the complete review file's lower-case SHA-256 `$reviewPin` through that trusted channel. The 2 KiB canonical `review.json` fields are `reviewer_sha256, trace_sha256, evidence_sha256, quality, reviewed_runs, positive_controls, passed_controls, injected_defects, detected_defects`. Use the measured judgment and counts. Only `"Match"` with complete successful controls can pass. The second pass reopens the inputs and prints the bound report. Invalid files or pins fail. A quarantined report exits 1. Syntax errors exit 2.
 
-Supply the independent reviewer's original nonempty evidence file (up to 64 MiB) as `evidence.bin`. The reader verifies its exact SHA-256 against `evidence_sha256`. Keep the reviewer, file and pins independent of the collector. Authenticate the sources through a trusted channel. Blood 0.0.28's cryptographic implementation is unaudited.
+Supply the independent reviewer's original nonempty evidence file (up to 64 MiB) as `evidence.bin`. The reader verifies its exact SHA-256 against `evidence_sha256`. Keep the reviewer, file and pins independent of the collector. Authenticate the sources through a trusted channel. Blood 0.0.29's cryptographic implementation is unaudited.
 
 Read `stats.metric = "RenderReadback"` as the sum of `ready_ns - start_ns` for exactly the planned frames per leg. Inspect `stats.legs` for wall, warm-up, active stage durations and individual work distributions. Inspect both arm distributions and `paired_ns` before interpreting a reviewed verdict. A fixture never confers a speedup.
 
@@ -156,7 +156,7 @@ priv fn compare(plan_text: str, rows: [str], review_text: str)
 }
 ```
 
-Use `std.json.encode` with the [record types](../pkg/verify/abba.blood) in Blood 0.0.28. Bound reads before allocation to 16 KiB per plan, `plan.run_byte_limit()` per run and 2 KiB per review. The [decoders](../pkg/verify/abba_json.blood) check row counts and byte limits before building the timing vectors and reject noncanonical encodings. The general run limit is 12 MiB. Only a complete extended desktop sequence can exceed it. Allow 432 bytes per presentation for one sample and three spans, plus 1.5 MiB for loads and metadata, up to 15 MiB in total. Keep the larger of that allowance and the general limit.
+Use `std.json.encode` with the [record types](../pkg/verify/abba.blood) in Blood 0.0.29. Bound reads before allocation to 16 KiB per plan, `plan.run_byte_limit()` per run and 2 KiB per review. The [decoders](../pkg/verify/abba_json.blood) check row counts and byte limits before building the timing vectors and reject noncanonical encodings. The general run limit is 12 MiB. Only a complete extended desktop sequence can exceed it. Allow 432 bytes per presentation for one sample and three spans, plus 1.5 MiB for loads and metadata, up to 15 MiB in total. Keep the larger of that allowance and the general limit.
 
 Strip any line terminator outside the record. The trace hashes the UTF-8 bytes of `floki.abba.trace.v1`, a line feed, the encoded plan, then a line feed and the encoded run for each ordinal, with no trailing newline. A change to a threshold, span or load sample invalidates the review.
 

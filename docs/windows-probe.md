@@ -6,7 +6,7 @@ On success the report identifies the adapter by DXGI index, PCI vendor and devic
 
 ## Run the CPU checks
 
-Use Blood 0.0.28 with its matching standard library. The probe adds no package dependency, SDK source, C shim or import library. The [GPU manifest](../pkg/gpu/package.blood) lists `@indirect`, `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary` and `GetLastError` in `ffi.symbols`. Its existing `floki_gpu_*` pattern covers the test-only `floki_gpu_dx_test_*` symbols. Blood requires the literal `@indirect` even with a wildcard.
+Use Blood 0.0.29 with its matching standard library. The probe adds no package dependency, SDK source, C shim or import library. The [GPU manifest](../pkg/gpu/package.blood) lists `@indirect`, `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary` and `GetLastError` in `ffi.symbols`. Its existing `floki_gpu_*` pattern covers the test-only `floki_gpu_dx_test_*` symbols. Blood requires the literal `@indirect` even with a wildcard.
 
 Use the locked workspace and the same [argument parser](../pkg/cli/device_probe.blood) as the shipping CLI. Select these tests explicitly. The complete GPU suite also contains hardware tests.
 

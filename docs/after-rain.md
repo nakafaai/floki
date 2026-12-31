@@ -2,7 +2,7 @@
 
 A keeper of a forest spring crosses a flooded clearing at dusk. Six steps disturb the pool. The keeper crouches to lift a split cup fungus, watches the luminous gills open and turns as a gust carries the spores away. An oil wick burns on the bank. All shapes, materials, movement and sound are procedural.
 
-Use this ten-second take for CPU simulation, optical sampling and offline checks. The functions below need Blood 0.0.28 and propagate `floki_core.FlokiError`. The [camera transport](indirect.md) scans geometry per path. Start with a landmark or a narrow rectangle. A complete delivery needs a separate renderer budget, review of the moving pictures and sound, and verification of the encoded streams.
+Use this ten-second take for CPU simulation, optical sampling and offline checks. The functions below need Blood 0.0.29 and propagate `floki_core.FlokiError`. The [camera transport](indirect.md) scans geometry per path. Start with a landmark or a narrow rectangle. A complete delivery needs a separate renderer budget, review of the moving pictures and sound, and verification of the encoded streams.
 
 ## Run the numeric check
 
