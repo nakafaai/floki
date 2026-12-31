@@ -225,7 +225,7 @@ Exports:
 - `ColorConfig { version, colorspaces, roles, views, looks, displays, chains }`.
 - `parse_color_config(raw) -> ColorConfig`, `Transform.apply(transform, rgb) -> Vec3`, `TransformChain.apply(chain, rgb) -> Vec3`, `ColorConfig.apply_chain(config, name, rgb) -> Vec3`, `ColorConfig.apply_look(config, name, rgb) -> Vec3`, `ColorConfig.role_space(config, role) -> Option<ColorSpace>`.
 
-The parser is hand-written, allocation bounded and reads only `str`. It performs no file I/O and does not resolve LUT references. Order in every vector is declaration order. A complete configuration has this shape:
+The parser is hand-written, allocation bounded and reads only `str`. It performs no file I/O and does not resolve LUT references. The text lexer and private syntax tree live in `config_parse.blood`; this module owns the public model, schema validation, evaluation and lookups. Order in every vector is declaration order. A complete configuration has this shape:
 
 ```text
 version: 1
@@ -319,6 +319,10 @@ Provenance: the parser is hand-written with no external grammar or library. The 
 
 Limits: this is not a general YAML parser. It has no multi-document streams, anchors, aliases, tags, merge keys, block scalars, flow mappings, escapes beyond the listed set, BOM handling or Unicode identifiers. Variables, expressions, functions, processors, ICC profiles, `.clf` files, LUT content validation/inlining, display calibration metadata, exposure controls and channel-specific 3D LUT resolution are out of scope. Transform evaluation does not read files; resolving `lut1d`/`lut3d` references requires a caller to load the reference through `lut_io.blood` and compose it explicitly. All evaluation is double precision on RGB and deterministic; `group` nesting is bounded by the parser depth limit.
 
+### `config_parse.blood`
+
+Internal lexer and syntax-tree layer used by `config.blood`; it has no public exports. It owns line stripping and text bounds, indentation and comment scanning, plain and quoted scalar decoding, flow scalar lists, block mappings and sequences, the private `ConfigLine`, `ConfigNode` and `ConfigMapEntry` tree types, generic node accessors, and `config_parse_tree`. Splitting this text layer from the public model, schema validation, evaluation and lookups keeps both modules focused and at or below 500 non-doc lines.
+
 ### `lut_io.blood`
 
 Exports:
@@ -398,7 +402,7 @@ let mapped = floki_color.compress_gamut(.Srgb, wide)
 
 ## Limits
 
-- `config.blood` is a strict YAML-like subset, not a full external configuration language: no flow mappings, anchors, tags, block scalars, expressions, processor selection or `.clf`/ICC support, and no LUT content loading or resolution inside the parser. Its transform set is fixed to the documented closed-form operations; unresolved `lut1d`/`lut3d` steps fail with `FlokiError.Unsupported` on evaluation. The matrices, transforms and views are fixed built-ins.
+- `config.blood` and `config_parse.blood` implement a strict YAML-like subset, not a full external configuration language: no flow mappings, anchors, tags, block scalars, expressions, processor selection or `.clf`/ICC support, and no LUT content loading or resolution inside the parser. The transform set is fixed to the documented closed-form operations; unresolved `lut1d`/`lut3d` steps fail with `FlokiError.Unsupported` on evaluation. The matrices, transforms and views are fixed built-ins.
 - `lut_io.blood` covers strict `.cube` (3D lattice and scalar 1D) and single-component `.spi1d` V1 text only, with bounded sizes and ASCII input. It has no file I/O, no binary or EXR LUT support, no `.clf`, no independent-channel 1D cube support, no 3D input-range headers and no external binary validation. No multilayer AOV pipeline, no 3D shaper combination and no residual verifier yet.
 - `.AcesFilmicPreview` remains only the Narkowicz fit and is labelled as an approximation. `agx.blood` is the minimal analytic AgX formation, not the Blender 4.x 3D LUT AgX (no guard rails, hue mix or 57^3 formation LUT) and not the newer EaryChow formation; it approximates Sobotka's default contrast table with the published degree-6 polynomial (RMS error 0.00266, max error 0.00577 on the table).
 - No ACES 2.0 output transform (the ACES 2.0 CAM16/JzAzBz style model needs tables and many more matrices) and no ACES 1.3 Reference Gamut Compression. `aces_fitted` is a 5-decimal rational fit to ACES 1.x RRT plus the sRGB ODT, not the exact CTL reference transform, and no ACES HDR PQ/HLG ODTs are provided.
