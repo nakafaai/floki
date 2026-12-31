@@ -130,7 +130,7 @@ Hardware commands require explicit opt-in. See the [device guide](pkg/cli/README
 
 ## Architecture
 
-The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio. The [workspace](workspace.blood) lists the packages in dependency order. The [source policy](docs/source-boundary.md) checks the boundary between Blood code and native devices.
+The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio. The [workspace](workspace.blood) lists the packages in dependency order. The [source policy](docs/source-boundary.md) checks the boundary between Blood code and native devices. The [film contract](pkg/film/README.md) defines the show-neutral film specification, schedule, and plan digest for the film pipeline in [ADR 0005](docs/adr/0005-film-pipeline.md); the pure Blood cinema core is specified in [ADR 0006](docs/adr/0006-cinema-core-pure-blood.md).
 
 [Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
 
