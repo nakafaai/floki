@@ -1,6 +1,8 @@
 # 0005. Floki film pipeline
 
-Status: Accepted for implementation (2026-12-31).
+Status: Accepted for implementation (2026-12-31). Amended by [ADR 0008](0008-film-runtime-show-boundary.md) (2027-01-01) for the one-binary runtime, show boundary, F1-F5 and archive split.
+
+Related: [ADR 0008](0008-film-runtime-show-boundary.md) (film runtime and show package boundary).
 
 ## Context
 
