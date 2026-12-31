@@ -13,6 +13,8 @@ This slice contains the stable contract foundation:
 - **Reel bindings (`reel.blood`):** show-neutral provider and source handles with typed validation and canonical SHA-256 digest.
 - **Receipts (`receipt.blood`):** generic exposure, frame, shot, and delivery receipts with backend strings, plan and manifest pins, exact clock ranges, sample counts, and deterministic fields.
 - **Delivery verification (`deliver.blood`):** delivery manifest, ordered frame digest ledger, rollup digests, receipt agreement checks, and typed delivery issues.
+- **Canonical RGBA8 parity harness (`parity.blood`):** pinned frame manifests, candidate result decoding, channel-wise RGBA8 comparison with a default zero-LSB bound, and deterministic SHA-256 parity reports.
+- **Five-scene benchmark contract (`benchmark.blood`):** deterministic five-scene plan with fixed raster, clock, sample budgets, and seeds, plus one-scene timing receipt validation.
 
 Host commands (`floki film new/check/build/preview/render/deliver`), rendering, media encoding, and long-form reels are separate layers that consume this package. This package deliberately does not import GPU, render, verify, show, or file-system packages.
 
@@ -47,6 +49,27 @@ Host commands (`floki film new/check/build/preview/render/deliver`), rendering, 
 - `DeliveryManifest.validate()`, `DeliveryManifest.digest()`, `FrameDigestLedger.validate()`, `FrameDigestLedger.digest()`, `FrameDigestLedger.pixel_sha256()`, `FrameDigestLedger.audio_sha256()`, `verify_delivery(manifest, ledger, receipt)`, and `check_delivery(manifest, ledger, receipt)`.
 
 Canonical digests use deterministic `std.json.encode` field order followed by `std.crypto.sha256`. The ledger pixel and audio rollups hash the JSON array of per-frame digest strings in ledger order. `verify_delivery` checks manifest and ledger fields, unique contiguous frames, completeness against the manifest range, both rollups, and receipt agreement with the manifest and its canonical digest.
+
+### `parity.blood`
+
+- `PARITY_SCHEMA = 1`, `CANONICAL_FILE_MAX = 256`.
+- `bytes_sha256(bytes)` returns the lowercase SHA-256 hex digest of raw bytes.
+- `CanonicalFrame { file, png_sha256, rgba_sha256 }` pins one encoded file and its decoded RGBA8 pixels. `CanonicalManifest { tick, frames }` is the ordered frame set shared by baseline manifests and candidate results. Its JSON shape is `{"tick":...,"frames":[{"file":...,"png_sha256":...,"rgba_sha256":...}]}`.
+- `CanonicalIssueKind` with stable dotted field names; `CanonicalIssue { kind, frame }` names the offending frame or uses the maximum u64 for standalone frame issues. `CanonicalManifest.validate()`, `CanonicalManifest.check()`, and `CanonicalManifest.digest()` cover frame order, unique file labels, and digest formats.
+- `CanonicalManifest.decode(bytes)` decodes and validates a manifest or candidate result JSON document. `CanonicalManifest.decode_pinned(bytes, expected_sha256)` checks the raw byte pin before decoding, so a pin is never inferred from the manifest.
+- `Rgba8Frame { width, height, pixels }` is one tightly packed top-down RGBA8 frame. `Rgba8Frame.check()` validates positive extents up to 8192 and the exact pixel byte length; `Rgba8Frame.digest()` hashes the raw pixel bytes.
+- `ParityBound { max_lsb }` defaults to zero, exact RGBA8 parity; `ParityBound.exact()` returns that default. `FrameDiff { bound_lsb, max_lsb, changed_pixels, changed_samples, first_pixel, first_channel }` and `FrameDiff.passed()` report one channel-wise comparison, including alpha.
+- `compare_rgba8(reference, candidate)` and `compare_rgba8_at(reference, candidate, bound)` compare two RGBA8 frames. `compare_canonical_frames(manifest, reference, candidate)` and `compare_canonical_frames_at(manifest, reference, candidate, bound)` compare manifest-bound frame sets and require reference frames to match the manifest `rgba_sha256` digests.
+- `FrameParity` is one manifest-bound frame row with both digests, observed difference counts, first differing pixel and channel, and pass state. `ParityReport { schema, tick, manifest_sha256, bound_lsb, frames }` exposes `ParityReport.passed()` and `ParityReport.digest()`.
+
+### `benchmark.blood`
+
+- `BENCHMARK_SCHEMA = 1`, `BENCHMARK_RECEIPT_SCHEMA = 1`, `BENCHMARK_SCENE_COUNT = 5`.
+- `BenchmarkScene` lists `.CoatedGlass`, `.SkinWax`, `.MacroHair`, `.SimulationVolume`, and `.EditorialRoundTrip`; `BenchmarkScene.id()` returns the stable lower-kebab identifier.
+- `BenchmarkSceneSpec { kind, id, width, height, fps_num, fps_den, frame, tick, samples_per_pixel, reference_samples, seed }` pins one deterministic scene. `benchmark_plan()` returns the five scenes at 1920x1080, 30 fps, frame 12, tick 96: the four rendering scenes use 64 samples per pixel against 4096-sample references with fixed seeds, and the editorial round trip uses zero samples.
+- `BenchmarkPlan { schema, scenes }` exposes `validate()`, `check()`, `digest()`, and `scene(kind)`. `BenchmarkIssueKind` with stable dotted field names; `BenchmarkIssue { kind, index }` names the offending scene, expected missing-scene position, or uses the maximum u64 for receipt issues.
+- `BenchmarkTiming { setup_ns, work_ns, readback_ns, resolve_ns, total_ns }` holds monotonic host-measured spans; stage values are zero when unused, their checked sum cannot exceed `total_ns`, and no wall-clock date or device handle is stored.
+- `BenchmarkReceipt { schema, plan_sha256, backend, scene, samples_per_pixel, output_sha256, replay_sha256, timing, peak_memory_bytes }` is one scene measurement pinned to a plan. `BenchmarkReceipt.validate_for(receipt, plan)`, `check_for(receipt, plan)`, and `digest()` validate schema, plan digest, backend label token, scene and sample agreement, digest format, deterministic replay equality, timing order, and positive peak memory. The contract never runs a scene, opens a timer, or creates a receipt.
 
 ## Example
 
@@ -106,7 +129,7 @@ assert floki_film.verify_delivery(manifest, ledger, receipt).is_empty()
 
 ## Provenance
 
-The contract types and validators are written from scratch in Pure Blood 0.0.28 with no FFI, no third-party libraries, no file access, no device access, and no clock reads. Deterministic JSON uses `std.json`; digests use `std.crypto.sha256` and `std.enc.hex_32`. These modules are contract and verification logic only. They do not render frames, capture GPU exposures, encode or mux media, read or write files, or execute a backend; host layers own all I/O and device work and produce the values recorded in these structs.
+The contract types and validators are written from scratch in Pure Blood 0.0.28 with no FFI, no third-party libraries, no file access, no device access, and no clock reads. Deterministic JSON uses `std.json`; digests hash with `std.crypto.sha256` and render as lowercase hex through `std.enc.hex_32`. These modules are contract and verification logic only. They do not render frames, capture GPU exposures, decode images, time work, encode or mux media, read or write files, or execute a backend; host layers own all I/O, image decoding, device work, and measurement and produce the values recorded in these structs.
 
 ## Limits
 
@@ -120,3 +143,5 @@ The contract types and validators are written from scratch in Pure Blood 0.0.28 
 - Delivery manifest ranges require `frames > 0` and must not overflow u64. Ledger entries must be strictly ascending, unique, and contiguous from the first entry; verification also requires completeness over the manifest range and matching pixel and audio rollups.
 - Digest checks validate format and equality only. An all-zero 64-character lowercase hex string passes format validation. No signature, provenance, or content verification is performed by this package.
 - Receipts are not cross-checked against `FilmSpec` clock partitions in this milestone; hosts derive tick and sample ranges from the schedule before constructing a receipt.
+- Canonical manifest file labels are 1 through 256 printable ASCII bytes with no whitespace, slash, backslash, or dot-only name. RGBA8 frames allow positive extents up to 8192 and require exactly `width * height * 4` pixel bytes. Parity compares all four channels including alpha; a nonzero bound must be supplied explicitly and cannot be inferred from digest equality.
+- Benchmark plans require exactly five scenes, each kind once, matching deterministic IDs, even positive extents up to 8192, a consistent rate and 240 Hz tick, and sample budgets within receipt limits. Receipts pin the plan digest and require equal output and replay digests; timing values are supplied by a host and never measured by this package.
