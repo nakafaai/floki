@@ -190,8 +190,8 @@ flowchart TD
     pkg_scripting["scripting: sandboxed deterministic bytecode VM, script DSL compiler, capability-gated host ABI, atomic hot-reload"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
     pkg_film["film: show-neutral film contract, schedule, plan and delivery rules"]
-    pkg_color["color: linear RGB/XYZ, transfer curves, display views and LUT bake"]
-    pkg_denoise["denoise: AOV-guided spatial denoise reference and history keys"]
+    pkg_color["color: linear RGB/XYZ, AgX/ACES views, HDR transfer, gamut compression and LUT bake"]
+    pkg_denoise["denoise: AOV-guided temporal and spatial CPU denoise reference and history keys"]
     pkg_render["render: CPU transport, baking, scenes"]
     pkg_verify["verify: framing, motion, provenance, ABBA"]
   end
