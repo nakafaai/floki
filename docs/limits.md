@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-Floki has 39 [workspace packages](../workspace.blood) on Blood 0.0.26. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
+Floki has 39 [workspace packages](../workspace.blood) on Blood 0.0.28. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
@@ -24,7 +24,7 @@ All Phase 2 through Phase 4 Pure Blood libraries from [ADR 0001](adr/0001-couple
   - `pkg/game`, `pkg/narrative`, `pkg/hud`: FPS/TPS controller, raycast interaction, `Area3D` triggers, stealth AI, BLAKE3 save/replay; Ink/Yarn-style branching `StoryDirector` + BCP-47/CLDR/RTL `i18n`; DPI flex HUD layout, GPU draw lists, MSDF text, CVD Machado/Vienot accessibility, and diegetic widgets.
   - `pkg/engine2d` and `pkg/ai_nav`: Box2D v3 Soft Step 2D physics, chunked tilemap/Wang blob auto-tiling, 2D skeletal IK/LBS, and 2D Radiance Cascades GI; Recast/Detour NavMesh + HPA*, RVO2/ORCA crowd avoidance, 10k-unit RTS Flow Fields, and Blackboard/BT/GOAP/HTN/Utility AI/Smart Objects/Perception.
 - **Shipped as Layer 5 host packages (`8103f01`):**
-  - `pkg/companion` (`caps: [.Fs, .Stdio, .Env, .Net]`): RFC 9112 loopback `127.0.0.1` HTTP/1.1 + SSE + 14 JSON-RPC 2.0 methods, dark-mode `440px` live web inspector, SHA-256 pin ledger, BLAKE3 hot-reload contract, and `floki daemon --preview`.
+  - `pkg/companion` (`caps: [.Fs, .Stdio, .Env, .Net, .Clock, .Random, .Scheduler, .Process]`): RFC 9112 loopback `127.0.0.1` HTTP/1.1 + SSE with versioned `/v1/session` and `/v1/s/{session}/...` routes, including `/v1/s/{session}/control` and `/v1/s/{session}/events`, an authenticated dark-mode live web inspector, SHA-256 pin ledger, BLAKE3 hot-reload contract, and `floki daemon --preview`. TLS and grants use the `tls.Tls` and `crypto.Crypto` capabilities through the `tls.Unaudited` and `crypto.Unaudited` layers.
   - `pkg/desktop` + `pkg/gpu/desktop`: Preserves Tide Tower right-drag mode while adding Win64 `WM_INPUT` raw FPS mouse lock, `MicCapture` stealth RMS/dBFS alerts, and `Win32Dxgi`/`MacOsMetal`/`LinuxWaylandX11` cross-OS host contracts.
   - `pkg/steam` & `pkg/mobile_web`: `@indirect` 24-symbol Valve `steam_api_flat.h` loader + SteamPipe `.vdf` generator (`floki steam vdf`), 9 export targets (`Windows`, `macOS`, `Linux/Steam Deck`, `iOS`, `Android`, `Web WASM`, NDA-clean `ConsoleHost` HAL), real `wasm32-unknown-unknown` cdylib export, and `floki export`.
 - **Remaining integration gaps (tracked in ADR 0002 Phases G6 and G8-G10):**
@@ -34,7 +34,7 @@ All Phase 2 through Phase 4 Pure Blood libraries from [ADR 0001](adr/0001-couple
 
 ## 3. Runtime and verification coverage
 
-The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-replay-both-outcomes) replay the original and alternate decisions, including checkpoint restoration. The [showcases](showcase.md) photograph the primary routes. A deterministic replay supplies no evidence about live network latency, headset tracking or desktop frame rate.
+The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-replay-both-outcomes) replay the original and alternate decisions, including checkpoint restoration. The [showcases](showcase.md) photograph the primary routes. A deterministic replay supplies no evidence about live network latency, headset tracking or desktop frame rate. Verification uses the current editorial policy with no tension-cue quota and no `--profile` flag.
 
 - [Terrain](../pkg/terrain/README.md), [vehicles](../pkg/vehicle/README.md) and [effects](../pkg/vfx/README.md) have separate simulation and rendering paths. See the [device matrix](benchmarks.md) for the exact cases tested on physical hardware.
 - [Netcode](../pkg/netcode/README.md) accepts datagrams and encoded voice packets from its host. The host supplies transport, capture, encoding and decoding. The co-op example simulates loss and reordering locally.
@@ -59,10 +59,11 @@ The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-rep
   - 1 MiB limit on source world JSON, canonical JSON, each JSON-RPC line, tool argument object, response payload, and journal request history.
   - Scene bounds: at most 64 sets, 64 parts, 1,024 shots, 24 hours per part, 128 lights per set, 128 actors per shot, and 8,192 combined prop and decal slots.
   - Live editing covers 6 numeric paths (`/exposure`, light intensity, `focal_mm`, `roll_deg`, `/style/gouache`, `/style/paper_contrast`) and a bounded 32 KiB assignment-only Psychoscript subset.
-  - Session caps: 256 changes per edit, 8 immutable snapshots, 512 committed writes, 256 frames per CPU sampling job (2,048 planned frames per session), and 4,096 tool calls per stdio MCP connection.
+  - Session caps: 256 changes per edit, 8 immutable snapshots, 512 committed writes, 256 frames per CPU sampling job (2,048 planned frames per session), and 4,096 tool calls per stdio MCP connection. MCP serves only protocol 2026-07-28 with per-request metadata.
   - `floki_inspect` uses a CPU bounding-box and room-slab ray proxy; `floki_clearance` uses bounding spheres.
+- **Current formats only:** frame packets use the 48-byte v2 record, Tide saves use schema 2, runtime speech uses `visemeSchema` 2 and canonical EXR decoding requires an explicit ACEScg profile. Explicit offline helpers (`migrate_visemes`, `decode_legacy_ap1`) are separate from runtime defaults.
 - **Offline bridges only:** `floki studio` and `floki forge` (Roblox Studio bridge) operate strictly offline without network requests or publishing permissions. `floki steam` assembles and verifies local packages offline without launching executables or establishing Steam licenses.
 
 ## 6. Toolchain and Cryptographic Caveats
 
-- **Blood 0.0.26 pre-alpha status:** Blood `0.0.26` makes no backwards-compatibility guarantee before `1.0`. Its `std.crypto` (SHA-256) and `std.hash` (BLAKE3) implementations are unaudited and are not certified for adversarial cryptographic security. Floki receipts and SHA-256/BLAKE3 pins catch accidental drift and corruption; authentication of binaries, operators, devices, and original media remains the host's responsibility.
+- **Blood 0.0.28 pre-alpha status:** Blood `0.0.28` makes no backwards-compatibility guarantee before `1.0`. TLS operations need the `tls.Tls` capability and cryptographic operations need `crypto.Crypto`; Floki supplies the pre-alpha `tls.Unaudited` and `crypto.Unaudited` layers. Its `std.crypto` (SHA-256) and `std.hash` (BLAKE3) implementations are unaudited and are not certified for adversarial cryptographic security. Floki receipts and SHA-256/BLAKE3 pins catch accidental drift and corruption; authentication of binaries, operators, devices, and original media remains the host's responsibility.

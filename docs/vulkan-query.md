@@ -6,7 +6,7 @@ The offline path needs no graphics device. A successful build, CPU callback test
 
 ## Emit and verify offline
 
-Build the [CLI](../pkg/cli/README.md) with Blood 0.0.26 and the locked dependencies. Start PowerShell 7 in a fresh directory with `floki` and `slangc` available. The [query plan](../pkg/cli/ray_files.blood) uses precise floating point, row-major layout, SPIR-V 1.6, the ray query capability and downstream validation.
+Build the [CLI](../pkg/cli/README.md) with Blood 0.0.28 and the locked dependencies. Start PowerShell 7 in a fresh directory with `floki` and `slangc` available. The [query plan](../pkg/cli/ray_files.blood) uses precise floating point, row-major layout, SPIR-V 1.6, the ray query capability and downstream validation.
 
 ```powershell
 $plan = floki shader-plan query spirv | ConvertFrom-Json

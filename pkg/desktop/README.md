@@ -1,6 +1,6 @@
 # Play Tide Tower on Windows
 
-Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.26, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
+Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.28, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
 
 ## Build and launch
 
@@ -54,7 +54,7 @@ Use the task prompt in the title bar to find the lock, rotor, winch, crossing an
 
 The packaged layout selects the keyboard hint. Both sets of default controls work. Loss of focus and minimization suspend active play and release held controls. Restore the window to continue. Slots retain the original input tape. Reloading rebases the monotonic clock at the saved cut and releases stale device buttons. The [game limits](../../docs/tide-tower.md#replay-and-restore) still apply.
 
-To continue in a new run, pass a previous save as the fourth argument. A version 2 package can load a version 1 slot. The prior file is never rewritten.
+To continue in a new run, pass a previous save as the fourth argument. Only a current version 2 save is accepted; a version 1 slot is rejected. The prior file is never rewritten.
 
 ```text
 .\tide.exe --floki-local PIN ../continued ../play/progress.sav

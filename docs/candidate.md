@@ -57,7 +57,7 @@ The [review index](../pkg/cli/candidate_evidence.blood) is a strict JSON object.
 | `clean_build_sha256` | Raw bytes of `clean-build.json`. |
 | `rollback` | Previously accepted [AbbaBuild](../pkg/verify/abba.blood) with `source_revision`, `build_sha256`, `binary_sha256` and `artifact_sha256`. Its build digest covers `rollback-build.json`. |
 | `rollback_listing_sha256`, `rollback_ledger_sha256` | The previous full listing and approved previous ledger. |
-| `frame_v1_sha256` | Original persisted packet before migration. |
+| `frame_v1_sha256` | SHA-256 of the original 32-byte frame v1 capture retained as evidence. |
 | `proofs` | Four ordered objects with `slice`, `plan_sha256`, `review_sha256` and `evidence_sha256`. Every digest must be distinct across these objects. |
 
 For a Pure Blood candidate, omit `parity_reference_sha256` and `parity_candidate_sha256`. The [auditor](../pkg/cli/candidate.blood) reports `native.parity/parity.unexpected` if either field carries a digest for a retired adapter. Keep current device measurements in the four recorded proofs below.
@@ -71,11 +71,11 @@ Keep precisely the following entries and the four device directories in `evidenc
 | `sbom.json` | Byte-for-byte match with the regenerated inventory. |
 | `clean-build.json`, `build.log`, `rebuilt` | Independently pinned receipt, actual log and byte-identical executable from the clean rebuild. |
 | `rollback-tree.txt`, `rollback-build.json`, `rollback/`, `restored/` | The old listing and build match the reviewed revision. Reopen the previous payload and the restored installation separately. Each must match the pinned old artifact and binary, including all guides, licenses and assets. |
-| `frame-v1.bin`, `frame-v2.bin`, `restored-v1.bin` | The [frame codec](../pkg/core/frame_v2.blood) decodes the original 32 bytes, reproduces the exact 48-byte upgrade and verifies lossless conversion. The restored 32 bytes must match the original. |
+| `frame-v1.bin`, `frame-v2.bin`, `restored-v1.bin` | The original 32-byte capture and restored copy remain reviewed evidence. The current [frame codec](../pkg/core/frame_v2.blood) accepts only canonical 48-byte v2 records and must reject `frame-v1.bin` without conversion. The reviewer checks that `frame-v2.bin` round-trips and preserves the original width, height, frame, time and seed with no feature bits or view ID. The restored 32 bytes must match the original. |
 
 Keep historical `parity-reference.json` and `parity-candidate.json` files outside `evidence/`. The [inventory check](../pkg/cli/candidate_package.blood) rejects either extra file before reading any device proof.
 
-Both build receipts use `version` 1, `source_revision`, `listing_sha256`, `lock_sha256`, `binary_sha256`, `log_sha256`, `compiler`, `store_vintage`, `status_porcelain`, `command` and `exit_code`. Capture a clean `git status --porcelain=v1 --untracked-files=all` before building. Its output must be empty. Use Blood `0.0.26` and the [CI store vintage](../.github/workflows/ci.yml) `33f2e756688864bcbc952064089fa84073a1b6ed2eb1b9409b9452d736046e06`. After a successful frozen check, run `blood --frozen --read-only-store build floki_cli.main` and record that exact command, the actual log and exit code 0. A development CLI can inventory a stage. Internal review requires the pinned release build.
+Both build receipts use `version` 1, `source_revision`, `listing_sha256`, `lock_sha256`, `binary_sha256`, `log_sha256`, `compiler`, `store_vintage`, `status_porcelain`, `command` and `exit_code`. Capture a clean `git status --porcelain=v1 --untracked-files=all` before building. Its output must be empty. Use Blood `0.0.28` and the [CI store vintage](../.github/workflows/ci.yml) `b6a0044ae9a52e889bc78f08aee7d91555ad48d29429f66d53448807de37446d`. After a successful frozen check, run `blood --frozen --read-only-store build floki_cli.main` and record that exact command, the actual log and exit code 0. A development CLI can inventory a stage. Internal review requires the pinned release build.
 
 The previous installation must have a different revision, listing, build, binary and artifact. This rollback check covers versions using the same reviewed lock, toolchain, package layout and adapter policy. Keep older migration paths under separate review. The reviewer must observe the clean rebuild and actual restoration and retain their provenance.
 

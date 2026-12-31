@@ -2,7 +2,7 @@
 
 Use the [Blood APIs](../README.md#author-a-shot-in-blood) to author a scene. A CLI or MCP session holds one validated ABI 1 world in memory and exposes a bounded set of edits. Give each project its own name and, for restart recovery, its own journal. The launcher selects the world and journal. Tool arguments can address only the loaded scene. Commands never run a script interpreter, launch a process, open a network socket or allocate a graphics device.
 
-Use the [Floki CLI](../pkg/cli/README.md) built with Blood 0.0.26. Startup checks every shot with the [physics preflight](../pkg/physics/README.md) before opening the journal or taking its lock. An unbound directive in a later part rejects the whole session, including read-only requests. The diagnostic identifies the shot and directive on stderr.
+Use the [Floki CLI](../pkg/cli/README.md) built with Blood 0.0.28. Startup checks every shot with the [physics preflight](../pkg/physics/README.md) before opening the journal or taking its lock. An unbound directive in a later part rejects the whole session, including read-only requests. The diagnostic identifies the shot and directive on stderr.
 
 ## Try a reversible edit
 
@@ -47,13 +47,13 @@ The 2026-07-28 profile supports [discovery](https://modelcontextprotocol.io/spec
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_session","arguments":{}}}
 ```
 
-Clients using the [2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) send `initialize`, wait for the negotiated version, then send `notifications/initialized`. The following example starts at revision 0.
+Floki serves only the modern 2026-07-28 profile. Every request must carry the `_meta` fields shown above. `server/discover` advertises only `protocolVersion` `2026-07-28`. Handshake-era `initialize` requests are rejected: an unsupported `protocolVersion` returns `-32022` with `data.supported: ["2026-07-28"]`, and any other `initialize` request returns `-32601`. Other requests without per-request metadata return `-32602` with a fix hint. Notifications produce no reply and perform no mutation.
+
+The following example starts at revision 0.
 
 ```jsonl
-{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":"edit","method":"tools/call","params":{"name":"floki_edit","arguments":{"session":"lab","expectedRev":0,"opId":"light","changes":[{"path":"/exposure","value":1,"unit":"EV"}]}}}
-{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/exposure"}}}
+{"jsonrpc":"2.0","id":"edit","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_edit","arguments":{"session":"lab","expectedRev":0,"opId":"light","changes":[{"path":"/exposure","value":1,"unit":"EV"}]}}}
+{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"floki_query","arguments":{"session":"lab","expectedRev":1,"path":"/exposure"}}}
 ```
 
 Use a string or integer request ID. Each [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) message must be one UTF-8 object terminated by LF. CRLF also works. A partial final line is rejected. Notifications produce no reply. A malformed envelope or unknown method returns a [JSON-RPC error](https://www.jsonrpc.org/specification) carrying a recovery hint in `error.data.fix`. A rejected tool operation returns `isError: true` with the same `SessionReply` (including `fix`) in `structuredContent` and serialized text.
@@ -159,7 +159,7 @@ priv fn example_edit(world: floki_graph.WorldManifest) -> SessionReply fails { f
 
 `floki_clearance` takes `part`, `fromNs`, `untilNs`, `prop` and `radiusM`. It finds the closest approach of the camera to the prop's bounding sphere over one half-open shot interval, including times between frames. `worst_ns` gives the witness time and `worst_tick` gives its 240 Hz tick. A negative signed distance flags a possible overlap. A sphere may overestimate a prop's occupied space. Split requests at cuts.
 
-`floki_measure` reports room detail, cue counts per part, timeline validity, camera motion issues, scene and sample digests, replay agreement and camera-target safety in both views. It samples the start, midpoint and last included nanosecond of each shot, skipping duplicate times. `floki_qa` turns a failed measurement into `qa_failed`. The session uses the legacy timeline policy. The bundled room has one tension cue and the gate requires four. Check `failed_rooms`, `motion_issues` and `first_unsafe_ns` for additional findings. The framing test projects the evaluated camera target. It does not resolve a named actor's pose or certify rendered media, actor contact, audio or every instant of motion.
+`floki_measure` reports room detail, cue counts per part, timeline validity, camera motion issues, scene and sample digests, replay agreement and camera-target safety in both views. It samples the start, midpoint and last included nanosecond of each shot, skipping duplicate times. `floki_qa` turns a failed measurement into `qa_failed`. The session uses the current timeline policy with no tension-cue minimum. The bundled room has one tension cue. Check `failed_rooms`, `motion_issues` and `first_unsafe_ns` for additional findings. The framing test projects the evaluated camera target. It does not resolve a named actor's pose or certify rendered media, actor contact, audio or every instant of motion.
 
 Use the following job operations with the usual session and revision arguments. Each write needs a distinct `opId`.
 
