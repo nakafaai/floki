@@ -2,7 +2,7 @@
 
 `floki_color` is the Pure Blood cinema color core ([ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md)). It has no host capabilities (`caps: []`), no FFI, no file I/O and no third-party libraries. Its only workspace dependency is `floki_core` for `LinearRgb` and `FlokiError` in the LUT bake types.
 
-This package provides linear RGB/XYZ conversion with Bradford adaptation among five published primary sets, exact sRGB and Rec.709 transfer curves, SMPTE ST 2084 PQ and ITU-R BT.2100 HLG transfer curves, terminal display views (including calibrated AgX, the ACES 1.x Hill RRT+ODT fit, Display P3, Rec.2020 HLG and Rec.2020 PQ), CIE xy chromaticity and gamut hulls, OKLab/OKLCH gamut compression, and deterministic 1D/3D lattice baking with SHA-256 fingerprints. It is a foundation for a later color configuration, GPU and CLI layer.
+This package provides linear RGB/XYZ conversion with Bradford adaptation among five published primary sets, exact sRGB and Rec.709 transfer curves, SMPTE ST 2084 PQ and ITU-R BT.2100 HLG transfer curves, terminal display views (including calibrated AgX, the ACES 1.x Hill RRT+ODT fit, Display P3, Rec.2020 HLG and Rec.2020 PQ), CIE xy chromaticity and gamut hulls, OKLab/OKLCH gamut compression, deterministic 1D/3D lattice baking with SHA-256 fingerprints, a strict subset configuration parser/model with closed-form transform evaluation, and pure text codecs for `.cube` and `.spi1d` LUT files. It is a pure CPU foundation for a later GPU and CLI layer.
 
 ## Modules and exact exports
 
@@ -214,6 +214,167 @@ Fingerprints are SHA-256 over the version tag, dimensions, revision bytes, domai
 
 All little-endian float32 values use their raw IEEE-754 bits. The same specification and samples always produce the same bytes and digest.
 
+### `config.blood`
+
+Exports:
+
+- Constants `COLOR_CONFIG_VERSION = 1`, `COLOR_CONFIG_MAX_BYTES = 262_144`, `COLOR_CONFIG_MAX_LINES = 8_192`, `COLOR_CONFIG_MAX_DEPTH = 16`, `COLOR_CONFIG_MAX_NAME_BYTES = 64`, `COLOR_CONFIG_MAX_REFERENCE_BYTES = 256`.
+- `TransferDirection`: `.Encode`, `.Decode`.
+- `ColorSpaceDef { name, space, transfer }`, `RoleBinding { role, colorspace }`, `ViewSource` (`.Builtin { view }`, `.Chain { chain }`), `ViewDef { name, source }`, `DisplayDef { name, view, colorspace, looks }`, `LookDef { name, chain }`, `TransformChain { name, steps }`.
+- `Transform`: `.Matrix { matrix, offset }`, `.Exponent { power }`, `.Log { base, floor }`, `.LogAffine { base, floor, scale, offset }`, `.Cdl { slope, offset, power, saturation }`, `.Clamp { low, high }`, `.Lut1d { reference }`, `.Lut3d { reference }`, `.BuiltinMatrix { from, to }`, `.BuiltinTransfer { transfer, direction }`, `.Colorspace { from, to }`, `.Group { steps }`.
+- `ColorConfig { version, colorspaces, roles, views, looks, displays, chains }`.
+- `parse_color_config(raw) -> ColorConfig`, `Transform.apply(transform, rgb) -> Vec3`, `TransformChain.apply(chain, rgb) -> Vec3`, `ColorConfig.apply_chain(config, name, rgb) -> Vec3`, `ColorConfig.apply_look(config, name, rgb) -> Vec3`, `ColorConfig.role_space(config, role) -> Option<ColorSpace>`.
+
+The parser is hand-written, allocation bounded and reads only `str`. It performs no file I/O and does not resolve LUT references. Order in every vector is declaration order. A complete configuration has this shape:
+
+```text
+version: 1
+colorspaces:
+  scene:
+    space: acescg
+  display-srgb:
+    space: srgb
+    transfer: srgb
+roles:
+  scene: scene
+  output: display-srgb
+views:
+  film-view:
+    builtin: agx
+  print-view:
+    chain: warm-chain
+looks:
+  warm:
+    chain: warm-chain
+displays:
+  sdr:
+    view: film-view
+    colorspace: display-srgb
+    looks: [warm]
+chains:
+  warm-chain:
+    - cdl:
+        slope: [1.05, 1.0, 0.95]
+        offset: [0.0, 0.0, 0.0]
+        power: [1.0, 1.0, 1.0]
+        saturation: 1.1
+    - lut3d: "luts/warm.cube"
+```
+
+Syntax subset (ASCII bytes only, spaces only):
+
+- Lines contain only printable ASCII bytes (0x20 through 0x7E). Tabs, control characters and non-ASCII bytes fail. Blank lines and `#` comments (outside quoted scalars) are ignored.
+- Indentation is spaces in multiples of two. Block mappings use `key: value` or `key:` with a nested block indented exactly two spaces past the key column. A nested block belongs to the preceding `key:` line.
+- Block sequences use `- ` followed by a scalar, a flow list or one single-key mapping. A list item mapping `- op:` takes its nested block at four spaces past the list dash. Sequence and mapping lines cannot mix at one indentation level.
+- Flow sequences `[a, b, c]` contain scalars only. Flow mappings `{...}` are rejected as unsupported. A trailing comma and empty elements are rejected; `[]` is accepted by the syntax and then checked by the schema.
+- Plain scalars are single words of `[A-Za-z0-9_.+\-/=]`. Single-quoted scalars escape `'` as `''`. Double-quoted scalars support `\"`, `\\`, `\n`, `\t` and `\r`. A colon inside a plain scalar is not allowed; quote such text.
+- Keys and user names match `[A-Za-z_][A-Za-z0-9_-]*` with at most `COLOR_CONFIG_MAX_NAME_BYTES` bytes. Duplicate keys in one mapping fail.
+- Rejected constructs: tabs, odd indentation, unexpected indentation, leading `---`/`...`, anchors (`&`), aliases (`*`), tags (`!`), block scalars (`|`, `>`), reserved indicators (`%`, `@`, backtick) and flow mappings.
+
+Schema:
+
+- Top-level keys: required `version` (must equal 1) and required nonempty `colorspaces`; optional `roles`, `views`, `looks`, `displays`, `chains`. Unknown keys fail. Other top-level types fail.
+- A colorspace entry has required `space` (one of `srgb`, `rec709`, `display-p3-d65`, `rec2020`, `acescg`, `aces2065-1`) and optional `transfer` (`srgb`, `rec709`, `pq`, `hlg`).
+- A role entry maps the role name to a declared colorspace name.
+- A view entry has exactly one of `builtin` (one of the nine `View.name()` values) or `chain` (a declared chain name).
+- A look entry has required `chain` (a declared chain name).
+- A display entry has required `view` (a declared view name) and `colorspace` (a declared colorspace name), plus optional `looks` (a list of declared look names).
+- A chain entry is a nonempty list of transform steps. Each step is a mapping with exactly one operation key; unknown operation keys fail as unsupported. Declared colorspace references in `colorspace` steps resolve to the underlying linear `ColorSpace` at parse time.
+
+Closed-form operations, applied in listed order:
+
+```text
+matrix:      out = matrix * in + offset                    (rows are 9 row-major numbers, offset optional 3 numbers)
+exponent:    out_c = sign(in_c) * |in_c|^power               (power > 0)
+log:         out_c = log_base(max(in_c, floor))              (base > 0, base != 1, floor > 0)
+log_affine:  out_c = scale * log_base(max(in_c, floor)) + offset
+cdl:         clipped_c = clamp(in_c * slope_c + offset_c, 0, 1)
+             graded_c = clipped_c ^ power_c
+             luma = 0.2126 * graded_r + 0.7152 * graded_g + 0.0722 * graded_b
+             out_c = clamp(luma + saturation * (graded_c - luma), 0, 1)
+clamp:       out_c = clamp(in_c, low, high)                 (low < high)
+lut1d/lut3d: reference only, not resolved by this package
+builtin_matrix:  out = ColorSpace.matrix(from, to) * in    (canonical colorspace names)
+builtin_transfer: per channel Transfer.oetf (encode) or Transfer.eotf (decode)
+colorspace:      same linear matrix using declared configuration colorspaces
+group:           apply nested steps in listed order
+```
+
+CDL validation requires `slope` components >= 0, `power` components > 0, `saturation >= 0` and finite slope, offset, power and saturation vectors. `Transform.apply` rejects non-finite input with `FlokiError.Invalid { field: "color.transform.input" }`, rejects non-finite intermediate or output values with `FlokiError.OutOfRange`, and rejects `Lut1d`/`Lut3d` with `FlokiError.Unsupported { feature: "color.lut_reference" }`. `ColorConfig.apply_chain` and `apply_look` reject unknown names with `color.config.chain.ref` and `color.config.look.ref`.
+
+Parser failure fields (all `FlokiError.Invalid` with stable `field` strings):
+
+- `color.config.size`, `color.config.lines`, `color.config.depth`: configured bounds exceeded.
+- `color.config.syntax`, `color.config.indent`, `color.config.duplicate_key`, `color.config.root`: malformed text, tab/odd/unexpected indentation, duplicate mapping key, non-mapping root.
+- `color.config.unsupported`: rejected marker, anchor, block scalar or flow mapping.
+- `color.config.version`, `color.config.key`, `color.config.colorspaces`: schema version, unknown top-level key, missing or invalid colorspace section.
+- `color.config.colorspace`, `color.config.roles`, `color.config.role`, `color.config.role.ref`: colorspace definition fields and role bindings.
+- `color.config.views`, `color.config.view`, `color.config.view.builtin`, `color.config.view.ref`: view definition and built-in/chain references.
+- `color.config.looks`, `color.config.look`, `color.config.look.ref`: look definition and chain reference.
+- `color.config.displays`, `color.config.display`, `color.config.display.view`, `color.config.display.colorspace`, `color.config.display.looks`: display fields, references and looks list.
+- `color.config.chains`, `color.config.chain`, `color.config.transform.op`, `color.config.transform.unsupported`: chain shape and operation dispatch.
+- `color.config.matrix`, `color.config.exponent`, `color.config.log`, `color.config.log_affine`, `color.config.cdl`, `color.config.clamp`, `color.config.lut1d`, `color.config.lut3d`, `color.config.builtin_matrix`, `color.config.builtin_transfer`, `color.config.colorspace_transform`, `color.config.group`: per-operation fields, values and references.
+
+Provenance: the parser is hand-written with no external grammar or library. The CDL-style grade uses the Rec.709 luma weights `(0.2126, 0.7152, 0.0722)` from ITU-R BT.709; built-in matrix and transfer steps reuse `spaces.blood` and `transfer.blood`; the remaining closed forms are defined above and require no lookup tables.
+
+Limits: this is not a general YAML parser. It has no multi-document streams, anchors, aliases, tags, merge keys, block scalars, flow mappings, escapes beyond the listed set, BOM handling or Unicode identifiers. Variables, expressions, functions, processors, ICC profiles, `.clf` files, LUT content validation/inlining, display calibration metadata, exposure controls and channel-specific 3D LUT resolution are out of scope. Transform evaluation does not read files; resolving `lut1d`/`lut3d` references requires a caller to load the reference through `lut_io.blood` and compose it explicitly. All evaluation is double precision on RGB and deterministic; `group` nesting is bounded by the parser depth limit.
+
+### `lut_io.blood`
+
+Exports:
+
+- Constants `LUT_MIN_SIZE = 2`, `LUT_MAX_SIZE = 65`, `LUT_MAX_TEXT_BYTES = 16_777_216`.
+- `cube3d_write(spec, samples, title) -> str`, `cube3d_read(raw, revision) -> Lattice`.
+- `cube1d_write(spec, samples, title) -> str`, `cube1d_read(raw, revision) -> CurveLut`.
+- `spi1d_write(spec, samples) -> str`, `spi1d_read(raw, revision) -> CurveLut`.
+
+All helpers are pure functions over `str` and explicit slices; there is no file I/O. Writers validate their `LatticeSpec`/`CurveSpec` and samples by passing them through `Lattice.from_samples` or `CurveLut.from_samples` (with a clone of the specification), so writer errors reuse `color.lattice_*` and `color.curve_*` fields (size limits fail with `OutOfRange`). Readers construct the same types with the caller-supplied revision label; formats do not carry a revision. A round trip with the same specification, samples and revision produces the same specification and SHA-256 digest as direct construction, and writer output is deterministic.
+
+Supported `.cube` subset:
+
+```text
+TITLE "Print 3D"
+LUT_3D_SIZE 2
+DOMAIN_MIN 0 0 0
+DOMAIN_MAX 1 1 1
+0 0 0
+1 0 0
+0 1 0
+1 1 0
+0 0 1
+1 0 1
+0 1 1
+1 1 1
+```
+
+- Header lines precede data and are order independent: optional `TITLE "..."` (printable ASCII, at most 128 bytes, no quotes or backslashes inside, `#` inside quotes is literal), exactly one `LUT_3D_SIZE n` or `LUT_1D_SIZE n` with `n` from 2 through 65, and optional `DOMAIN_MIN r g b` / `DOMAIN_MAX r g b` (defaults `0 0 0` and `1 1 1`). `#` comments and blank lines are allowed anywhere.
+- 3D data has `n^3` rows of three finite numbers in red-fastest, then green, then blue order, matching `Lattice.from_samples`. The writer emits the specification domain in `DOMAIN_MIN`/`DOMAIN_MAX`.
+- 1D data has `n` rows of three finite numbers that must be equal (`r == g == b`), mapping to one shared scalar `CurveLut`; the specification domain is written as equal triples. Independent RGB 1D rows and non-equal 1D domain triples are rejected as unsupported/domain errors.
+- Rejected: `LUT_3D_INPUT_RANGE`, `LUT_1D_INPUT_RANGE`, unknown header keywords, `LUT_1D_SIZE` in the 3D reader or `LUT_3D_SIZE` in the 1D reader (`color.lut.kind`), headers after data, duplicate headers, non-finite numbers, wrong row counts or component counts, and text over `LUT_MAX_TEXT_BYTES`.
+
+Supported `.spi1d` subset:
+
+```text
+Version 1
+From 0 1
+Length 3
+Components 1
+{
+0
+0.5
+1
+}
+```
+
+- Tokens may be separated by spaces or newlines, with `#` comments and blank lines anywhere. Required token order: `Version 1`, `From low high` (`low < high`, finite), `Length n` (`n` from 2 through 65), `Components 1`, `{`, exactly `n` finite values, `}`, and no trailing tokens.
+- Rejected: versions other than 1, `Components 3` or other component counts (`color.lut.unsupported`), malformed header order, wrong value count, non-finite values and trailing tokens.
+
+Numeric text uses nine significant decimal digits with trailing zeros trimmed, fixed notation for decimal exponents from -4 through 8 and scientific notation such as `1.25e-7` or `1e+20` outside that range. This is deterministic across runs and round trips every finite `f32` value exactly through `std.num.parse_f32`. Input text is limited to 16 MiB ASCII (tabs, CR, LF and printable ASCII allowed); larger text fails before parsing.
+
+Reader failure fields (all `FlokiError.Invalid` with stable `field` strings): `color.lut.text_size`, `color.lut.syntax`, `color.lut.header`, `color.lut.title`, `color.lut.unsupported`, `color.lut.kind`, `color.lut.size`, `color.lut.domain`, `color.lut.shape`, `color.lut.value`, `color.lut.revision`. Revision labels must be nonempty and at most 256 bytes. All syntax, size, domain, value and shape checks are strict; nothing falls back silently.
+
+Provenance and limits: the `.cube` and `.spi1d` grammars follow the commonly published text conventions for 1D/3D cube LUTs and single-component `.spi1d` curves, reduced to the strict subsets above. Only these two text formats are supported; `.clf`, ICC profiles, EXR, binary LUTs, 3D input-range headers, multi-component `.spi1d` files, independent-channel 1D cube files and external binary validation are out of scope. The codecs do not read or write the filesystem and do not resolve configuration references; a caller reads text at its own boundary and passes it here. Writer output is bounded below the input text limit for every accepted size and finite value, and `.cube` 3D data is capped at 65^3 samples by the `Lattice` contract.
+
 ## Example
 
 ```blood
@@ -237,7 +398,8 @@ let mapped = floki_color.compress_gamut(.Srgb, wide)
 
 ## Limits
 
-- No external color-configuration parser, processor selection, colorspace role model or ICC support yet. The matrices, transforms and views here are fixed built-ins. No `.cube`, `.spi1d`, `.clf` or EXR parsing or writing, no multilayer AOV pipeline, no 3D shaper combination and no residual verifier yet.
+- `config.blood` is a strict YAML-like subset, not a full external configuration language: no flow mappings, anchors, tags, block scalars, expressions, processor selection or `.clf`/ICC support, and no LUT content loading or resolution inside the parser. Its transform set is fixed to the documented closed-form operations; unresolved `lut1d`/`lut3d` steps fail with `FlokiError.Unsupported` on evaluation. The matrices, transforms and views are fixed built-ins.
+- `lut_io.blood` covers strict `.cube` (3D lattice and scalar 1D) and single-component `.spi1d` V1 text only, with bounded sizes and ASCII input. It has no file I/O, no binary or EXR LUT support, no `.clf`, no independent-channel 1D cube support, no 3D input-range headers and no external binary validation. No multilayer AOV pipeline, no 3D shaper combination and no residual verifier yet.
 - `.AcesFilmicPreview` remains only the Narkowicz fit and is labelled as an approximation. `agx.blood` is the minimal analytic AgX formation, not the Blender 4.x 3D LUT AgX (no guard rails, hue mix or 57^3 formation LUT) and not the newer EaryChow formation; it approximates Sobotka's default contrast table with the published degree-6 polynomial (RMS error 0.00266, max error 0.00577 on the table).
 - No ACES 2.0 output transform (the ACES 2.0 CAM16/JzAzBz style model needs tables and many more matrices) and no ACES 1.3 Reference Gamut Compression. `aces_fitted` is a 5-decimal rational fit to ACES 1.x RRT plus the sRGB ODT, not the exact CTL reference transform, and no ACES HDR PQ/HLG ODTs are provided.
 - PQ and HLG are transfer curves only. There is no BT.2390 or other HDR tone mapping, no HLG OOTF system gamma, no HDR10 mastering metadata and no display calibration. `.Rec2020Pq` fixes scene-linear 1.0 at 203 cd/m^2 without configurable exposure or peak nits.
