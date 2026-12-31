@@ -6,7 +6,7 @@ Status: Accepted for implementation (2026-12-31).
 
 Floki has a 100% Pure Blood engine with 36 packages at the start of this decision. Film work is split across demo-specific paths: `pkg/cli/showcase_*` hardcodes four showcase films at 4K30 with DXR and NVENC, `pkg/cli/study_*` hardcodes three five-second DXR studies, `pkg/cli/jobs.blood` renders only PNG stills or storyboards from ABI 1 JSON worlds, and `pkg/cinema/edit*` plus `pkg/interop/mux*` provide a strong editorial and container core without a user-facing pipeline. `pkg/cli/planner*` already provides generic shard leases and checkpoints. Nenek Sukahati uses its own show runner and JSON episode data, so it does not exercise a generic Floki film command.
 
-The owner wants Floki to be a film pipeline that is as simple as writing a film in Blood and building it, for short and long films, without copying Bloodshot and without leaving 100% Pure Blood. A film must be authored in Blood; JSON is only a generated artifact.
+The owner wants Floki to be a film pipeline that is as simple as writing a film in Blood and building it, for short and long films, with its own original design and without leaving 100% Pure Blood. A film must be authored in Blood; JSON is only a generated artifact.
 
 ## Decision
 
