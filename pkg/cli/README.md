@@ -28,6 +28,24 @@ The CPU film contract commands are available without a GPU or world file:
 
 This wave is a CPU-only scaffold. `film build` emits a recipe and does not compile a film binary, and `film preview` records a schedule plan without rendering pixels, opening a device or producing images. Blood film authoring, rendering and delivery commands arrive in later waves; see [ADR 0005](../../docs/adr/0005-film-pipeline.md).
 
+## Inspect color views and bake a LUT
+
+The CPU color commands read no world file, open no device and spawn no process:
+
+```sh
+./floki color views
+./floki color inspect
+./floki color bake view.cube --space acescg --view srgb --size 17
+```
+
+`color views` prints a JSON report listing the nine built-in display views from `floki_color.View.name` in default order: `srgb`, `rec709`, `aces-filmic-preview`, `agx`, `agx-punchy`, `aces-fitted-srgb`, `display-p3`, `rec2020-hlg` and `rec2020-pq`. Every view consumes scene-linear ACEScg (AP1) RGB and returns encoded display RGB clamped to `[0, 1]`.
+
+`color inspect` prints a JSON capability report without file I/O: the six linear color spaces with their white chromaticities, the four transfer curves (`srgb`, `rec709`, `pq`, `hlg`), the built-in views, the gamut hull and OKLCH compression API identifiers (`32` bisection steps), lattice and curve digest versions, and explicit limits. The CLI bakes fixed built-in transforms only. It does not parse color configuration files, ICC profiles or existing `.cube` files, render pixels, or run a device or process.
+
+`color bake OUTPUT.cube --space SPACE --view VIEW [--size N] [--low F] [--high F]` bakes a deterministic 3D view LUT with `floki_color.Lattice` and writes canonical `.cube` text to `OUTPUT.cube`. `SPACE` is the scene-linear input working space (`srgb`, `rec709`, `display-p3-d65`, `rec2020`, `acescg` or `aces2065-1`); each lattice vertex is converted to ACEScg, passed through the selected built-in view and clamped to `[0, 1]`. `--size` defaults to `17` and accepts `2` through `65`; the LUT contains `size^3` entries ordered with red varying fastest, then green, then blue. `--low` and `--high` define a shared per-channel domain with default `0` through `1`, finite bounds in `-1000000` through `1000000` and `low < high`. The file begins with `TITLE`, `LUT_3D_SIZE`, `DOMAIN_MIN` and `DOMAIN_MAX`, prints sample channels to six decimal places, and ends with a newline. The JSON report includes `ok`, `schema`, `format`, `output`, `sha256`, `bytes`, `size`, `dimensions`, `entries`, `space`, `view`, `low`, `high`, `revision`, `lattice_digest`, `renders_pixels: false`, `uses_device: false`, `parses_color_config: false` and `error`.
+
+Unknown subcommands, extra arguments, unknown or duplicate flags, missing values, bad enum values and invalid output paths exit 2 with usage. Out-of-range sizes or domains exit 1 with an error report and write no file; an unwritable output path exits 1 with a diagnostic. All three commands are deterministic CPU calculations and never open a device or spawn a process.
+
 ## Audit a workspace change
 
 Run [the workspace checks](../../docs/production-guide.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. Both `graph` and `rig` also consume `ink` directly for projection and guide math. The dependency check rejects reverse imports and any device dependency in those paths. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
@@ -816,7 +834,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 152 direct grants across the 39 workspace packages (including `film -> core`, `cli -> film`, `color -> core`, `denoise -> core`, `denoise -> math`, `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 153 direct grants across the 39 workspace packages (including `film -> core`, `cli -> film`, `cli -> color`, `color -> core`, `denoise -> core`, `denoise -> math`, `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
 
 ## Build the Vulkan frame shader
 
