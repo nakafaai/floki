@@ -1,11 +1,11 @@
 ---
 name: floki
-description: Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.28. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.
+description: Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.29. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.
 ---
 
 # Floki
 
-Floki runs on Blood 0.0.28 with one deterministic timeline pairing a 240 Hz simulation clock, exact rational frame rates, and 48 kHz stereo audio. Use `./floki` on Unix or `.\floki.exe` on Windows (built with `-o floki.exe`).
+Floki runs on Blood 0.0.29 with one deterministic timeline pairing a 240 Hz simulation clock, exact rational frame rates, and 48 kHz stereo audio. Use `./floki` on Unix or `.\floki.exe` on Windows (built with `-o floki.exe`).
 
 ## Live discovery and error recovery
 

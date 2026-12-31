@@ -4,7 +4,7 @@ Start with the [prompt in Get started](../README.md#start-with-a-coding-agent) i
 
 ## 1. Can the workspace build?
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and the standard library from the same release. Check the version before fetching the locked dependencies. If the repository is already open, start with `git rev-parse HEAD` in its root.
+Install [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and the standard library from the same release. Check the version before fetching the locked dependencies. If the repository is already open, start with `git rev-parse HEAD` in its root.
 
 ```sh
 blood --json version

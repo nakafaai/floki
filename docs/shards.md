@@ -90,7 +90,7 @@ If a repair cannot reproduce the accepted object, the existing run remains incom
 
 ## Run the CPU checks
 
-Use Blood 0.0.28 and the workspace lock. After fetching dependencies, run the focused tests from the workspace root.
+Use Blood 0.0.29 and the workspace lock. After fetching dependencies, run the focused tests from the workspace root.
 
 ```sh
 blood --frozen test pkg/cli/shard_tests.blood pkg/cli/shard_leases_tests.blood pkg/cli/shard_cache_tests.blood pkg/cli/shard_recovery_tests.blood pkg/cli/shard_station_tests.blood --engine vm --timeout 180

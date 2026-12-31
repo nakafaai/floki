@@ -106,7 +106,7 @@ ADR 0005 (film pipeline, in review with the film pull request).
    writer per file. An integrator owns shared count and manifest files. Film, Nenek
    Sukahati, and other open pull requests stay untouched. Game work enters the merge queue
    alongside film PR #202, with film merged first or rebased as queued. Tests and Blood
-   0.0.28 rewrite passes run locally before handoff, and generated receipts serve as the
+   0.0.29 rewrite passes run locally before handoff, and generated receipts serve as the
    handoff record between workers.
 
 ## Consequences

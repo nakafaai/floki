@@ -43,7 +43,7 @@ cases on the target device before accepting dispatch evidence.
 
 Garments, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood). The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast. Explicit fabric and accessory colors select named chromatic controls.
 
-Run `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.28 and the locked dependencies to check the rig with the bundled scene.
+Run `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.29 and the locked dependencies to check the rig with the bundled scene.
 
 ## Import a tagged viseme pose
 

@@ -75,7 +75,7 @@ Grid order follows file descriptors. Spatial records are sorted on output. Redun
 
 Select these APIs explicitly. The scene dispatcher accepts the ordered ABI layer, while GLB has its own document type and OpenVDB has its own archive type. Inspect projection losses before publishing an asset that requires fidelity to the source.
 
-From the workspace root, run these CPU examples with Blood 0.0.28 after fetching the locked packages.
+From the workspace root, run these CPU examples with Blood 0.0.29 after fetching the locked packages.
 
 ```sh
 blood --frozen test pkg/interop/glb_interchange_tests.blood pkg/interop/glb_world_tests.blood
