@@ -1,0 +1,606 @@
+/// Renderer-neutral HUD render packet and quad batcher for `floki_hud.HudCommand`
+/// streams. Converts HUD commands plus an MSDF atlas descriptor into GPU-ready
+/// vertices, indices, scissor rectangles, draw runs, and a deterministic SHA-256
+/// digest over canonical packet JSON.
+namespace floki_host
+
+pub const HUD_RENDER_PACKET_SCHEMA: u32 = 1
+pub const HUD_MODE_SOLID_QUAD: u32 = 0
+pub const HUD_MODE_GLYPH: u32 = 1
+pub const HUD_MODE_LINE: u32 = 2
+pub const HUD_ATLAS_FORMAT_MSDF: str = "msdf-rgba8"
+pub const HUD_ATLAS_FORMAT_RGBA8_SRGB: str = "rgba8-srgb"
+
+priv const HUD_PACKET_EPSILON: f64 = 1.0e-6
+
+/// GPU-ready HUD vertex in y-down physical pixel coordinates. `mode` selects
+/// the shader path: solid quad (`0`), MSDF glyph (`1`), or line quad (`2`).
+@derive(Copy, Eq, std.Json)
+pub struct HudVertex {
+    pub x: f64
+    pub y: f64
+    pub u: f64
+    pub v: f64
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    pub texture_id: u32
+    pub mode: u32
+}
+
+/// Active scissor rectangle in physical pixels, top-left origin, y-down.
+@derive(Copy, Eq, std.Json)
+pub struct HudScissorRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// One contiguous indexed draw run sharing mode, texture, scissor, and MSDF range.
+@derive(Copy, Eq, std.Json)
+pub struct HudDrawRun {
+    pub index_offset: u32
+    pub index_count: u32
+    pub vertex_offset: u32
+    pub vertex_count: u32
+    pub texture_id: u32
+    pub mode: u32
+    pub scissor_index: u32
+    pub screen_px_range: f32
+}
+
+/// Atlas upload descriptor consumed by the renderer backend when binding glyphs.
+@derive(Eq, std.Json)
+pub struct HudAtlasUpload {
+    pub atlas_id: u32
+    pub texture_id: u32
+    pub width: u32
+    pub height: u32
+    pub em_size_px: f64
+    pub distance_range_px: f64
+    pub screen_px_range: f64
+    pub format: str
+}
+
+/// Complete renderer-neutral HUD packet for one viewport frame. Scissor index
+/// `0` is the viewport default; pushed scissors follow in first-use order.
+@derive(Eq, std.Json)
+pub struct HudRenderPacket {
+    pub schema: u32
+    pub viewport_width_px: f64
+    pub viewport_height_px: f64
+    pub atlas: HudAtlasUpload
+    pub vertices: Vec<HudVertex>
+    pub indices: Vec<u32>
+    pub scissors: Vec<HudScissorRect>
+    pub draws: Vec<HudDrawRun>
+    pub total_vertices: u64
+    pub total_indices: u64
+    pub total_draw_calls: u64
+    pub total_scissors: u64
+    pub culled_primitives: u64
+    pub all_clipped: bool
+    pub digest: str
+}
+
+@derive(Copy)
+priv struct HudClipFrame {
+    priv rect: floki_hud.Rect
+    priv emitted_index: Option<u32>
+}
+
+priv struct HudPacketBuilder {
+    priv viewport: floki_hud.Rect
+    priv atlas: HudAtlasUpload
+    priv clip_stack: Vec<HudClipFrame>
+    priv vertices: Vec<HudVertex>
+    priv indices: Vec<u32>
+    priv scissors: Vec<HudScissorRect>
+    priv draws: Vec<HudDrawRun>
+    priv culled: u64
+}
+
+priv fn HudPacketBuilder.new(viewport: floki_hud.Rect, move atlas: HudAtlasUpload) -> HudPacketBuilder {
+    HudPacketBuilder {
+        viewport,
+        atlas,
+        clip_stack: [],
+        vertices: [],
+        indices: [],
+        scissors: [],
+        draws: [],
+        culled: 0,
+    }
+}
+
+priv fn HudPacketBuilder.active_rect(b: HudPacketBuilder) -> floki_hud.Rect {
+    if b.clip_stack.is_empty() { return b.viewport }
+    b.clip_stack[b.clip_stack.len() - 1].rect
+}
+
+priv fn HudPacketBuilder.push_clip(mut b: HudPacketBuilder, raw: floki_hud.Rect) -> () {
+    let active = b.active_rect()
+    let clipped = raw.intersect(active) ?? floki_hud.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    b.clip_stack.push(HudClipFrame { rect: clipped, emitted_index: .None })
+}
+
+priv fn HudPacketBuilder.pop_clip(mut b: HudPacketBuilder) -> () {
+    if !b.clip_stack.is_empty() {
+        b.clip_stack.truncate(b.clip_stack.len() - 1)
+    }
+}
+
+priv fn HudPacketBuilder.ensure_scissor_index(mut b: HudPacketBuilder) -> u32 {
+    if b.scissors.is_empty() {
+        let vp = b.viewport
+        b.scissors.push(HudScissorRect { x: vp.x, y: vp.y, width: vp.width, height: vp.height })
+    }
+    if b.clip_stack.is_empty() { return 0u32 }
+    let top = b.clip_stack.len() - 1
+    let frame = b.clip_stack[top]
+    if frame.emitted_index is .Some(existing) { return existing }
+    let index = b.scissors.len().to_u32()
+    b.scissors.push(HudScissorRect {
+        x: frame.rect.x,
+        y: frame.rect.y,
+        width: frame.rect.width,
+        height: frame.rect.height,
+    })
+    b.clip_stack[top] = HudClipFrame { rect: frame.rect, emitted_index: .Some(index) }
+    index
+}
+
+priv fn HudPacketBuilder.emit_quad(
+    mut b: HudPacketBuilder,
+    bounds: floki_hud.Rect,
+    u_min: f64,
+    v_min: f64,
+    u_max: f64,
+    v_max: f64,
+    color: floki_hud.Rgba,
+    texture_id: u32,
+    mode: u32,
+    screen_px_range: f32,
+) -> () {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        b.culled += 1
+        return
+    }
+    let active = b.active_rect()
+    if active.is_empty() {
+        b.culled += 1
+        return
+    }
+    let .Some(clip) = bounds.intersect(active) else {
+        b.culled += 1
+        return
+    }
+    let fx0 = std.f64.clamp((clip.x - bounds.x) / bounds.width, 0.0, 1.0)
+    let fx1 = std.f64.clamp((clip.x + clip.width - bounds.x) / bounds.width, 0.0, 1.0)
+    let fy0 = std.f64.clamp((clip.y - bounds.y) / bounds.height, 0.0, 1.0)
+    let fy1 = std.f64.clamp((clip.y + clip.height - bounds.y) / bounds.height, 0.0, 1.0)
+    let u0 = u_min + (u_max - u_min) * fx0
+    let u1 = u_min + (u_max - u_min) * fx1
+    let v0 = v_min + (v_max - v_min) * fy0
+    let v1 = v_min + (v_max - v_min) * fy1
+    let x0 = clip.x
+    let y0 = clip.y
+    let x1 = clip.x + clip.width
+    let y1 = clip.y + clip.height
+    let r = std.f32.clamp(color.r, 0.0, 1.0)
+    let g = std.f32.clamp(color.g, 0.0, 1.0)
+    let bl = std.f32.clamp(color.b, 0.0, 1.0)
+    let a = std.f32.clamp(color.a, 0.0, 1.0)
+    let base = b.vertices.len().to_u32()
+    b.vertices.push(HudVertex { x: x0, y: y0, u: u0, v: v0, r, g, b: bl, a, texture_id, mode })
+    b.vertices.push(HudVertex { x: x1, y: y0, u: u1, v: v0, r, g, b: bl, a, texture_id, mode })
+    b.vertices.push(HudVertex { x: x1, y: y1, u: u1, v: v1, r, g, b: bl, a, texture_id, mode })
+    b.vertices.push(HudVertex { x: x0, y: y1, u: u0, v: v1, r, g, b: bl, a, texture_id, mode })
+    let scissor_index = b.ensure_scissor_index()
+    let index_offset = b.indices.len().to_u32()
+    b.indices.push(base)
+    b.indices.push(base + 1u32)
+    b.indices.push(base + 2u32)
+    b.indices.push(base)
+    b.indices.push(base + 2u32)
+    b.indices.push(base + 3u32)
+    if !b.draws.is_empty() {
+        let last = b.draws.len() - 1
+        let prev = b.draws[last]
+        let range_matches = mode != HUD_MODE_GLYPH || prev.screen_px_range == screen_px_range
+        if prev.mode == mode && prev.texture_id == texture_id &&
+            prev.scissor_index == scissor_index && range_matches {
+            b.draws[last] = HudDrawRun {
+                index_offset: prev.index_offset,
+                index_count: prev.index_count + 6u32,
+                vertex_offset: prev.vertex_offset,
+                vertex_count: prev.vertex_count + 4u32,
+                texture_id: prev.texture_id,
+                mode: prev.mode,
+                scissor_index: prev.scissor_index,
+                screen_px_range: prev.screen_px_range,
+            }
+            return
+        }
+    }
+    b.draws.push(HudDrawRun {
+        index_offset,
+        index_count: 6u32,
+        vertex_offset: base,
+        vertex_count: 4u32,
+        texture_id,
+        mode,
+        scissor_index,
+        screen_px_range,
+    })
+}
+
+priv fn hud_rect_is_finite(r: floki_hud.Rect) -> bool {
+    std.f64.is_finite(r.x) && std.f64.is_finite(r.y) &&
+        std.f64.is_finite(r.width) && std.f64.is_finite(r.height)
+}
+
+priv fn hud_vec2_is_finite(v: floki_math.Vec2) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y)
+}
+
+priv fn hud_color_is_finite(c: floki_hud.Rgba) -> bool {
+    std.f32.is_finite(c.r) && std.f32.is_finite(c.g) &&
+        std.f32.is_finite(c.b) && std.f32.is_finite(c.a)
+}
+
+priv fn hud_atlas_upload(atlas: floki_hud.MsdfAtlas) -> HudAtlasUpload fails { floki_core.FlokiError } {
+    if atlas.atlas_width_px == 0u32 || atlas.atlas_height_px == 0u32 ||
+        !std.f64.is_finite(atlas.em_size_px) || atlas.em_size_px <= 0.0 ||
+        !std.f64.is_finite(atlas.distance_range_px) || atlas.distance_range_px <= 0.0 {
+        fail .Invalid { field: "hud_batch.atlas" }
+    }
+    let screen_px_range = floki_hud.msdf_screen_px_range(atlas, atlas.em_size_px)
+    if !std.f64.is_finite(screen_px_range) || screen_px_range <= 0.0 {
+        fail .Invalid { field: "hud_batch.atlas_range" }
+    }
+    HudAtlasUpload {
+        atlas_id: atlas.atlas_id,
+        texture_id: atlas.atlas_id,
+        width: atlas.atlas_width_px,
+        height: atlas.atlas_height_px,
+        em_size_px: atlas.em_size_px,
+        distance_range_px: atlas.distance_range_px,
+        screen_px_range,
+        format: HUD_ATLAS_FORMAT_MSDF,
+    }
+}
+
+/// Convert layer-sorted HUD commands into a validated, GPU-ready render packet.
+/// Coordinates stay in y-down physical pixels matching `floki_hud`. Primitives
+/// are clipped to the active scissor stack and viewport; fully clipped primitives
+/// are culled and counted. Unbalanced `PopScissor` commands are ignored, matching
+/// `HudDrawList.pop_clip`.
+pub fn build_hud_render_packet(
+    commands: [floki_hud.HudCommand],
+    viewport_width_px: f64,
+    viewport_height_px: f64,
+    atlas: floki_hud.MsdfAtlas,
+) -> HudRenderPacket fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(viewport_width_px) || viewport_width_px <= 0.0 ||
+        !std.f64.is_finite(viewport_height_px) || viewport_height_px <= 0.0 {
+        fail .Invalid { field: "hud_batch.viewport" }
+    }
+    let upload = hud_atlas_upload(atlas)?
+    let atlas_id = upload.atlas_id
+    let viewport = floki_hud.Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport_width_px,
+        height: viewport_height_px,
+    }
+    let builder = HudPacketBuilder.new(viewport, move upload)
+    for cmd in commands {
+        match cmd {
+            .PushScissor(sc) => {
+                let r = sc.rect
+                if !hud_rect_is_finite(r) || r.width < 0.0 || r.height < 0.0 {
+                    fail .Invalid { field: "hud_batch.scissor" }
+                }
+                builder.push_clip(r)
+            },
+            .PopScissor => builder.pop_clip(),
+            .Quad(q) => {
+                let r = q.rect
+                if !hud_rect_is_finite(r) || r.width < 0.0 || r.height < 0.0 {
+                    fail .Invalid { field: "hud_batch.quad" }
+                }
+                if !hud_vec2_is_finite(q.uv_min) || !hud_vec2_is_finite(q.uv_max) {
+                    fail .Invalid { field: "hud_batch.quad_uv" }
+                }
+                if !hud_color_is_finite(q.color) {
+                    fail .Invalid { field: "hud_batch.quad_color" }
+                }
+                builder.emit_quad(
+                    r,
+                    q.uv_min.x,
+                    q.uv_min.y,
+                    q.uv_max.x,
+                    q.uv_max.y,
+                    q.color,
+                    q.texture_id,
+                    HUD_MODE_SOLID_QUAD,
+                    0.0,
+                )
+            },
+            .Glyph(g) => {
+                let r = g.rect
+                if !hud_rect_is_finite(r) || r.width < 0.0 || r.height < 0.0 {
+                    fail .Invalid { field: "hud_batch.glyph" }
+                }
+                if !hud_vec2_is_finite(g.uv_min) || !hud_vec2_is_finite(g.uv_max) {
+                    fail .Invalid { field: "hud_batch.glyph_uv" }
+                }
+                if !hud_color_is_finite(g.color) {
+                    fail .Invalid { field: "hud_batch.glyph_color" }
+                }
+                if !std.f32.is_finite(g.screen_px_range) || g.screen_px_range <= 0.0 {
+                    fail .Invalid { field: "hud_batch.glyph_range" }
+                }
+                if g.atlas_id != atlas_id {
+                    fail .Invalid { field: "hud_batch.glyph_atlas" }
+                }
+                builder.emit_quad(
+                    r,
+                    g.uv_min.x,
+                    g.uv_min.y,
+                    g.uv_max.x,
+                    g.uv_max.y,
+                    g.color,
+                    g.atlas_id,
+                    HUD_MODE_GLYPH,
+                    g.screen_px_range,
+                )
+            },
+            .Line(l) => {
+                if !hud_vec2_is_finite(l.a) || !hud_vec2_is_finite(l.b) {
+                    fail .Invalid { field: "hud_batch.line" }
+                }
+                if !std.f32.is_finite(l.thickness_px) {
+                    fail .Invalid { field: "hud_batch.line_thickness" }
+                }
+                if !hud_color_is_finite(l.color) {
+                    fail .Invalid { field: "hud_batch.line_color" }
+                }
+                let thickness = std.f64.max(1.0, l.thickness_px.to_f64())
+                let half = thickness * 0.5
+                let min_x = std.f64.min(l.a.x, l.b.x)
+                let min_y = std.f64.min(l.a.y, l.b.y)
+                let max_x = std.f64.max(l.a.x, l.b.x)
+                let max_y = std.f64.max(l.a.y, l.b.y)
+                let bounds = floki_hud.Rect {
+                    x: min_x - half,
+                    y: min_y - half,
+                    width: (max_x - min_x) + thickness,
+                    height: (max_y - min_y) + thickness,
+                }
+                builder.emit_quad(
+                    bounds,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    l.color,
+                    0u32,
+                    HUD_MODE_LINE,
+                    0.0,
+                )
+            },
+        }
+    }
+    let total_vertices = builder.vertices.len()
+    let total_indices = builder.indices.len()
+    let total_draw_calls = builder.draws.len()
+    let total_scissors = builder.scissors.len()
+    let packet = HudRenderPacket {
+        schema: HUD_RENDER_PACKET_SCHEMA,
+        viewport_width_px: builder.viewport.width,
+        viewport_height_px: builder.viewport.height,
+        atlas: builder.atlas,
+        vertices: builder.vertices,
+        indices: builder.indices,
+        scissors: builder.scissors,
+        draws: builder.draws,
+        total_vertices,
+        total_indices,
+        total_draw_calls,
+        total_scissors,
+        culled_primitives: builder.culled,
+        all_clipped: true,
+        digest: "",
+    }
+    packet.digest = packet.compute_digest()
+    packet.validate()?
+    packet
+}
+
+/// Canonical packet JSON with the digest field cleared, used as SHA-256 input.
+pub fn HudRenderPacket.canonical_json(packet: HudRenderPacket) -> str {
+    let body = packet.clone()
+    body.digest = ""
+    std.json.encode(body)
+}
+
+/// Deterministic SHA-256 hex digest over the canonical packet JSON.
+pub fn HudRenderPacket.compute_digest(packet: HudRenderPacket) -> str {
+    let raw = packet.canonical_json()
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+}
+
+/// Validate packet structure: schema, atlas descriptor, counts, non-empty
+/// scissor rectangles, vertex bounds inside their run scissor, index bounds,
+/// contiguous monotonic draw-run ordering, and digest integrity.
+pub fn HudRenderPacket.validate(packet: HudRenderPacket) -> () fails { floki_core.FlokiError } {
+    if packet.schema != HUD_RENDER_PACKET_SCHEMA {
+        fail .Invalid { field: "hud_batch.schema" }
+    }
+    if !std.f64.is_finite(packet.viewport_width_px) || packet.viewport_width_px <= 0.0 ||
+        !std.f64.is_finite(packet.viewport_height_px) || packet.viewport_height_px <= 0.0 {
+        fail .Invalid { field: "hud_batch.viewport" }
+    }
+    if packet.atlas.width == 0u32 || packet.atlas.height == 0u32 ||
+        !std.f64.is_finite(packet.atlas.em_size_px) || packet.atlas.em_size_px <= 0.0 ||
+        !std.f64.is_finite(packet.atlas.distance_range_px) || packet.atlas.distance_range_px <= 0.0 ||
+        !std.f64.is_finite(packet.atlas.screen_px_range) || packet.atlas.screen_px_range <= 0.0 {
+        fail .Invalid { field: "hud_batch.atlas" }
+    }
+    if packet.atlas.format != HUD_ATLAS_FORMAT_MSDF && packet.atlas.format != HUD_ATLAS_FORMAT_RGBA8_SRGB {
+        fail .Invalid { field: "hud_batch.atlas_format" }
+    }
+    if packet.total_vertices != packet.vertices.len() ||
+        packet.total_indices != packet.indices.len() ||
+        packet.total_draw_calls != packet.draws.len() ||
+        packet.total_scissors != packet.scissors.len() {
+        fail .Invalid { field: "hud_batch.counts" }
+    }
+    if packet.draws.is_empty() {
+        if !packet.vertices.is_empty() || !packet.indices.is_empty() || !packet.scissors.is_empty() {
+            fail .Invalid { field: "hud_batch.unused_data" }
+        }
+        if !packet.all_clipped {
+            fail .Invalid { field: "hud_batch.bounds" }
+        }
+        if packet.digest != packet.compute_digest() {
+            fail .Invalid { field: "hud_batch.digest" }
+        }
+        return
+    }
+    if packet.scissors.is_empty() || packet.vertices.is_empty() || packet.indices.is_empty() {
+        fail .Invalid { field: "hud_batch.empty_payload" }
+    }
+
+    let vw = packet.viewport_width_px
+    let vh = packet.viewport_height_px
+    let eps = HUD_PACKET_EPSILON
+    for i in 0u64..packet.scissors.len() {
+        let s = packet.scissors[i]
+        if !std.f64.is_finite(s.x) || !std.f64.is_finite(s.y) ||
+            !std.f64.is_finite(s.width) || !std.f64.is_finite(s.height) ||
+            s.width <= 0.0 || s.height <= 0.0 {
+            fail .Invalid { field: "hud_batch.scissor_rect" }
+        }
+        if s.x < -eps || s.y < -eps ||
+            s.x + s.width > vw + eps || s.y + s.height > vh + eps {
+            fail .Invalid { field: "hud_batch.scissor_bounds" }
+        }
+        if i == 0u64 {
+            if std.f64.abs(s.x) > eps || std.f64.abs(s.y) > eps ||
+                std.f64.abs(s.width - vw) > eps || std.f64.abs(s.height - vh) > eps {
+                fail .Invalid { field: "hud_batch.scissor_base" }
+            }
+        }
+    }
+
+    for i in 0u64..packet.vertices.len() {
+        let v = packet.vertices[i]
+        if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) ||
+            !std.f64.is_finite(v.u) || !std.f64.is_finite(v.v) ||
+            !std.f32.is_finite(v.r) || !std.f32.is_finite(v.g) ||
+            !std.f32.is_finite(v.b) || !std.f32.is_finite(v.a) {
+            fail .Invalid { field: "hud_batch.vertex" }
+        }
+        if v.r < 0.0 || v.r > 1.0 || v.g < 0.0 || v.g > 1.0 ||
+            v.b < 0.0 || v.b > 1.0 || v.a < 0.0 || v.a > 1.0 {
+            fail .Invalid { field: "hud_batch.vertex_color" }
+        }
+        if v.mode != HUD_MODE_SOLID_QUAD && v.mode != HUD_MODE_GLYPH && v.mode != HUD_MODE_LINE {
+            fail .Invalid { field: "hud_batch.vertex_mode" }
+        }
+    }
+
+    let expected_index: u64 = 0
+    let expected_vertex: u64 = 0
+    for d in 0u64..packet.draws.len() {
+        let run = packet.draws[d]
+        if run.index_offset.to_u64() != expected_index ||
+            run.vertex_offset.to_u64() != expected_vertex {
+            fail .Invalid { field: "hud_batch.draw_order" }
+        }
+        if run.index_count < 6u32 || (run.index_count % 6u32) != 0u32 {
+            fail .Invalid { field: "hud_batch.draw_count" }
+        }
+        if run.vertex_count.to_u64() != (run.index_count.to_u64() / 6u64) * 4u64 {
+            fail .Invalid { field: "hud_batch.draw_count" }
+        }
+        if run.mode != HUD_MODE_SOLID_QUAD && run.mode != HUD_MODE_GLYPH && run.mode != HUD_MODE_LINE {
+            fail .Invalid { field: "hud_batch.draw_mode" }
+        }
+        if run.scissor_index >= packet.scissors.len().to_u32() {
+            fail .Invalid { field: "hud_batch.draw_scissor" }
+        }
+        if run.mode == HUD_MODE_GLYPH {
+            if !std.f32.is_finite(run.screen_px_range) || run.screen_px_range <= 0.0 {
+                fail .Invalid { field: "hud_batch.draw_range" }
+            }
+            if run.texture_id != packet.atlas.texture_id {
+                fail .Invalid { field: "hud_batch.draw_texture" }
+            }
+        } else if run.screen_px_range != 0.0 {
+            fail .Invalid { field: "hud_batch.draw_range" }
+        }
+        let v_start = run.vertex_offset.to_u64()
+        let v_end = v_start + run.vertex_count.to_u64()
+        if v_end > packet.vertices.len() {
+            fail .Invalid { field: "hud_batch.draw_bounds" }
+        }
+        let i_start = run.index_offset.to_u64()
+        let i_end = i_start + run.index_count.to_u64()
+        if i_end > packet.indices.len() {
+            fail .Invalid { field: "hud_batch.draw_bounds" }
+        }
+        let scissor = packet.scissors[run.scissor_index.to_u64()]
+        for vi in v_start..v_end {
+            let v = packet.vertices[vi]
+            if v.mode != run.mode || v.texture_id != run.texture_id {
+                fail .Invalid { field: "hud_batch.vertex_run" }
+            }
+            if !hud_vertex_in_scissor(v, scissor) {
+                fail .Invalid { field: "hud_batch.vertex_bounds" }
+            }
+        }
+        let k = i_start
+        while k < i_end {
+            for o in 0u64..6u64 {
+                let idx = packet.indices[k + o].to_u64()
+                if idx < v_start || idx >= v_end {
+                    fail .Invalid { field: "hud_batch.index_bounds" }
+                }
+            }
+            k += 6u64
+        }
+        expected_index = i_end
+        expected_vertex = v_end
+    }
+    if expected_index != packet.indices.len() || expected_vertex != packet.vertices.len() {
+        fail .Invalid { field: "hud_batch.draw_coverage" }
+    }
+    // Scissor 0 is the viewport default and may be unused when every draw is clipped.
+    for si in 1u64..packet.scissors.len() {
+        let used = false
+        for run in packet.draws {
+            if run.scissor_index.to_u64() == si { used = true }
+        }
+        if !used {
+            fail .Invalid { field: "hud_batch.scissor_unused" }
+        }
+    }
+    if !packet.all_clipped {
+        fail .Invalid { field: "hud_batch.bounds" }
+    }
+    if packet.digest != packet.compute_digest() {
+        fail .Invalid { field: "hud_batch.digest" }
+    }
+}
+
+priv fn hud_vertex_in_scissor(v: HudVertex, s: HudScissorRect) -> bool {
+    let eps = HUD_PACKET_EPSILON
+    v.x >= s.x - eps && v.y >= s.y - eps &&
+        v.x <= s.x + s.width + eps && v.y <= s.y + s.height + eps
+}

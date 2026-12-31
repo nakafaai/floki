@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-Floki has 39 [workspace packages](../workspace.blood) on Blood 0.0.28. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
+Floki has 41 [workspace packages](../workspace.blood) on Blood 0.0.28. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 

@@ -96,28 +96,14 @@ Drivers that expose only a different synchronization refresh can still display l
 
 The route reopens its saved bytes and calls [AbbaRoute.capture](../verify/abba_output.blood). It requires matching replay and restored state, 10,800 logic ticks, 43,200 physics steps, two respawns and one completion. These files supply raw observations only. A complete `.Recorded` comparison also needs the preapproved workload and reference output, distinct pinned builds, calibrated clock error, measured load and thermal intervals, valid stage spans, complete ABBA blocks and an independent review. Preserve every measured frame. Never invent missing intervals or drop samples to meet a record limit. Local sessions supply no Steam transfers or callback evidence.
 
-## Cross-OS FPS host and stealth controls
+## Generic title host and cross-OS FPS controls
 
-Alongside Tide Tower's [`TideControls`](controls.blood), [`fps_host.blood`](fps_host.blood) holds a package-internal cross-OS `FpsHost` and `FpsControls` model over `floki_gpu.PlatformHostState` and `floki_gpu.MicCapture` covering `Win32Dxgi`, `MacOsMetal`, and `LinuxWaylandX11` (Steam Deck native) hosts. Its operations are package-private helpers for `pkg/desktop` tests and are not callable from other Blood packages.
-
-| Default binding | Action |
-| --- | --- |
-| `W`, `A`, `S`, `D` or left stick | Unit-normalized planar movement |
-| `Shift` or L3 | Sprint |
-| `Ctrl`, `C` or B | Crouch |
-| `Q` / `X` or LB / RB | Peek left / peek right |
-| `E` or A | Interact |
-| `F` or Y | Toggle flashlight |
-| `Esc` or Start | Pause and release FPS pointer lock |
-| `M` or Back | Toggle microphone stealth mute |
-| Raw mouse lock or right stick | First-person look (`DesktopEvent.RawLook`) |
-
-Inside `pkg/desktop` tests, `fps_controls_rebind` overrides key bindings and `fps_host_pump_frame` steps window resize/DPI events, pointer lock safety, gamepad inputs, and offline or live microphone amplitude alerts together.
+The generic title runtime, host driver, scene/HUD packet, audio ring, pak loader, settings, telemetry, and cross-OS FpsHost/FpsControls now live in the [host package](../host/README.md). Tide Tower remains the Windows D3D11/WASAPI regression title in this package.
 
 ## Check without opening a device
 
 ```text
-blood --frozen test pkg/desktop pkg/verify/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
+blood --frozen test pkg/desktop pkg/host pkg/verify/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
 ```
 
-These tests exercise Tide Tower dispatch rules, FPS raw input and stealth host controls, controller transitions, resumption, admission, save integrity, geometry, timing rejection and the complete CPU route. Verify actual visuals, physical controls, presentation statistics and clean-machine dependencies separately on an authorized device.
+These tests exercise Tide Tower dispatch rules, FPS raw input and stealth host controls, controller transitions, resumption, admission, save integrity, geometry, timing rejection, the generic title host, and the complete CPU route. Verify actual visuals, physical controls, presentation statistics and clean-machine dependencies separately on an authorized device.

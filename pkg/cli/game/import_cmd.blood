@@ -1,0 +1,513 @@
+/// Host import pipeline for `floki game import` and shared cook/import plumbing.
+/// Validates arguments and SPDX license before file access, cooks bounded source
+/// assets into a real `.fpak` archive, and verifies readback plus reload digests.
+namespace floki_cli
+
+/// Maximum source files admitted from one asset directory.
+priv const ASSET_MAX_FILES: u64 = 128
+
+/// Maximum bytes read for one source asset file (64 MiB).
+priv const ASSET_MAX_FILE_BYTES: u64 = 67108864
+
+/// Maximum aggregate source bytes read for one package (256 MiB).
+priv const ASSET_MAX_TOTAL_BYTES: u64 = 268435456
+
+/// Maximum cooked artifact bytes written for one package (512 MiB).
+priv const ASSET_MAX_OUTPUT_BYTES: u64 = 536870912
+
+/// Default `.fpak` chunk size.
+priv const ASSET_DEFAULT_CHUNK_BYTES: u32 = 65536
+
+/// Minimum `.fpak` chunk size admitted by the CLI.
+priv const ASSET_MIN_CHUNK_BYTES: u64 = 256
+
+/// Maximum `.fpak` chunk size admitted by the CLI (16 MiB).
+priv const ASSET_MAX_CHUNK_BYTES: u64 = 16777216
+
+/// Cooked archive filename written into OUT_DIR.
+priv const ASSET_FPAK_NAME: str = "assets.fpak"
+
+/// Canonical manifest filename written into OUT_DIR.
+priv const ASSET_MANIFEST_NAME: str = "cook.manifest.json"
+
+/// Canonical per-asset ledger filename written into OUT_DIR.
+priv const ASSET_LEDGER_NAME: str = "asset.ledger.json"
+
+/// Canonical package receipt filename written into OUT_DIR.
+priv const ASSET_RECEIPT_NAME: str = "package.receipt.json"
+
+/// Typed failures mapped to stderr diagnostics by asset commands.
+priv enum GameAssetError {
+    Usage,
+    License,
+    Invalid { field: str },
+    Io { field: str },
+}
+
+/// Parsed `floki game cook|import` options. Argument shape is validated before
+/// any file access.
+priv struct GameAssetOptions {
+    priv source_dir: str
+    priv out_dir: str
+    priv license: floki_title.LicenseDecision
+    priv codec: floki_cache.FpakCodec
+    priv chunk_size: u32
+    priv bc_route: Option<floki_title.BcRoute>
+}
+
+/// Canonical JSON report printed by `floki game cook` and `floki game import`.
+@derive(Eq, std.Json)
+priv struct GameAssetReport {
+    priv ok: bool
+    priv schema: u32
+    priv pipeline: str
+    priv source_dir: str
+    priv out_dir: str
+    priv fpak: str
+    priv fpak_bytes: u64
+    priv fpak_sha256: str
+    priv manifest_sha256: str
+    priv ledger_sha256: str
+    priv receipt_sha256: str
+    priv license: floki_title.LicenseDecision
+    priv license_clear: bool
+    priv assets: u64
+    priv source_bytes: u64
+    priv output_bytes: u64
+    priv readback_verified: bool
+    priv reload_verified: bool
+    priv codec: str
+    priv chunk_size: u32
+    priv loader: str
+    priv bc_encoder: str
+    priv note: str
+}
+
+priv fn game_asset_usage(command: str) -> u8 needs { std.sys.Stdio } {
+    if command == "import" {
+        std.sys.Stdio.eprintln("usage: floki game import SRC_DIR OUT_DIR --license SPDX-EXPR [--codec raw|zstd|deflate|tiled-deflate] [--chunk-size N] [--bc-route auto|bc7|bc5|bc3]")
+    } else {
+        std.sys.Stdio.eprintln("usage: floki game cook SRC_DIR OUT_DIR [--license SPDX-EXPR] [--codec raw|zstd|deflate|tiled-deflate] [--chunk-size N] [--bc-route auto|bc7|bc5|bc3]")
+    }
+    2
+}
+
+priv fn game_asset_path_arg(path: str) -> bool {
+    !path.trim().is_empty() && !path.starts_with("-") && !path.contains("\0") &&
+        path.len() <= 1024
+}
+
+priv fn game_asset_flag_value(args: [str], index: u64) -> str fails { GameAssetError } {
+    if index + 1 >= args.len { fail .Invalid { field: "arguments" } }
+    let value = args[index + 1]
+    if value.trim().is_empty() || value.starts_with("-") || value.contains("\0") {
+        fail .Invalid { field: "arguments" }
+    }
+    value.clone()
+}
+
+/// Strict decimal u64 flag value with no sign, whitespace, prefix or leading zero.
+priv fn game_asset_u64(value: str) -> u64 fails { GameAssetError } {
+    let n = std.num.parse_u64(value) catch { _ => fail .Invalid { field: "arguments" } }
+    if "${n}" != value { fail .Invalid { field: "arguments" } }
+    n
+}
+
+priv fn game_asset_codec(raw: str) -> floki_cache.FpakCodec fails { GameAssetError } {
+    match raw {
+        "raw" => .Raw,
+        "zstd" => .Zstd,
+        "deflate" => .Deflate,
+        "tiled-deflate" => .TiledDeflate,
+        _ => fail .Invalid { field: "arguments" },
+    }
+}
+
+/// Parse common asset command arguments and flags before any file access.
+/// `import` requires `--license SPDX-EXPR`; `cook` records an explicit
+/// unspecified decision when the flag is omitted.
+priv fn game_asset_parse(args: [str], command: str, require_license: bool)
+    -> GameAssetOptions fails { GameAssetError } {
+    if args.len < 4 || args[0] != "game" || args[1] != command {
+        fail .Invalid { field: "arguments" }
+    }
+    let source_dir = args[2]
+    let out_dir = args[3]
+    if !game_asset_path_arg(source_dir) || !game_asset_path_arg(out_dir) {
+        fail .Invalid { field: "arguments" }
+    }
+    let seen_license = false
+    let license_expression = ""
+    let seen_codec = false
+    let codec: floki_cache.FpakCodec = .Zstd
+    let seen_chunk = false
+    let chunk_size: u32 = ASSET_DEFAULT_CHUNK_BYTES
+    let seen_route = false
+    let bc_route: Option<floki_title.BcRoute> = .None
+    let i: u64 = 4
+    while i < args.len {
+        let flag = args[i]
+        let value = game_asset_flag_value(args, i)?
+        match flag {
+            "--license" => {
+                if seen_license { fail .Invalid { field: "arguments" } }
+                if !floki_title.spdx_valid(value) { fail .License }
+                license_expression = value.clone()
+                seen_license = true
+            },
+            "--codec" => {
+                if seen_codec { fail .Invalid { field: "arguments" } }
+                codec = game_asset_codec(value)?
+                seen_codec = true
+            },
+            "--chunk-size" => {
+                if seen_chunk { fail .Invalid { field: "arguments" } }
+                let n = game_asset_u64(value)?
+                if n < ASSET_MIN_CHUNK_BYTES || n > ASSET_MAX_CHUNK_BYTES {
+                    fail .Invalid { field: "arguments" }
+                }
+                chunk_size = n.to_u32()
+                seen_chunk = true
+            },
+            "--bc-route" => {
+                if seen_route { fail .Invalid { field: "arguments" } }
+                if value == "auto" {
+                    bc_route = .None
+                } else {
+                    let .Some(route) = floki_title.bc_route_from_name(value) else {
+                        fail .Invalid { field: "arguments" }
+                    }
+                    bc_route = .Some(route)
+                }
+                seen_route = true
+            },
+            _ => fail .Invalid { field: "arguments" },
+        }
+        i += 2
+    }
+    let license: floki_title.LicenseDecision = floki_title.LicenseDecision.unspecified(
+        "no --license flag on cook",
+    )
+    if seen_license {
+        license = floki_title.LicenseDecision.declared(
+            license_expression, "explicit --license flag",
+        )
+    } else if require_license {
+        fail .License
+    }
+    GameAssetOptions {
+        source_dir: source_dir.clone(),
+        out_dir: out_dir.clone(),
+        license: license,
+        codec: codec,
+        chunk_size: chunk_size,
+        bc_route: bc_route,
+    }
+}
+
+/// Enumerate regular source assets under `root` without following links,
+/// reject traversal, hidden entries, unknown extensions and bounded overflows.
+priv fn game_asset_scan(root: str) -> Vec<str> needs { std.sys.Fs } fails { GameAssetError } {
+    let is_dir = floki_verify.pack_directory(root) catch {
+        _ => fail .Io { field: "source.directory" },
+    }
+    if !is_dir { fail .Invalid { field: "source.directory" } }
+    let dirs: Vec<str> = [""]
+    let files = Vec.new<str>()
+    let cursor: u64 = 0
+    while cursor < dirs.len() {
+        let parent = dirs[cursor].clone()
+        cursor += 1
+        let path = std.path.join(root, parent)
+        let listing = std.sys.Fs.list_lossless(path) catch {
+            _ => fail .Io { field: "source.list" },
+        }
+        if !listing.invalid.is_empty() { fail .Invalid { field: "source.name" } }
+        if files.len() + dirs.len() + listing.entries.len() > ASSET_MAX_FILES * 3 + 32 {
+            fail .Invalid { field: "source.limit" }
+        }
+        for item in listing.entries {
+            if item.hidden || !floki_title.valid_asset_relative_path(item.name) {
+                fail .Invalid { field: "source.name" }
+            }
+            let relative = if parent.is_empty() { "${item.name}" } else { "$parent/${item.name}" }
+            match item.kind {
+                .Dir => {
+                    if !floki_title.valid_asset_relative_path(relative) {
+                        fail .Invalid { field: "source.path" }
+                    }
+                    dirs.push(relative)
+                    if dirs.len() > ASSET_MAX_FILES + 1 { fail .Invalid { field: "source.limit" } }
+                },
+                .File => {
+                    if !floki_title.valid_asset_relative_path(relative) {
+                        fail .Invalid { field: "source.path" }
+                    }
+                    let .Some(_format) = floki_title.asset_format_from_path(relative) else {
+                        fail .Invalid { field: "source.unknown" }
+                    }
+                    files.push(relative)
+                    if files.len() > ASSET_MAX_FILES { fail .Invalid { field: "source.limit" } }
+                },
+                _ => fail .Invalid { field: "source.entry" },
+            }
+        }
+    }
+    if files.len() == 0 { fail .Invalid { field: "source.empty" } }
+    files.sort()
+    files
+}
+
+/// Cook every source asset, build a canonical `.fpak`, manifest, ledger and
+/// package receipt, write them into a fresh OUT_DIR and verify readback plus
+/// reload digest compare before reporting success.
+priv fn game_asset_pipeline(options: GameAssetOptions, pipeline: str)
+    -> GameAssetReport needs { std.sys.Fs } fails { GameAssetError } {
+    let files = game_asset_scan(options.source_dir)?
+    let exists = std.sys.Fs.exists(options.out_dir) catch {
+        _ => fail .Io { field: "output.exists" },
+    }
+    if exists { fail .Invalid { field: "output.exists" } }
+    let archive = floki_cache.FpakArchive.new()
+    let entries = Vec.with_capacity<floki_title.AssetManifestEntry>(files.len())
+    let receipts = Vec.with_capacity<floki_title.AssetReceipt>(files.len())
+    let total_source: u64 = 0
+    let total_output: u64 = 0
+    for relative in files {
+        let full = std.path.join(options.source_dir, relative)
+        let data = floki_verify.pack_read(full, ASSET_MAX_FILE_BYTES) catch {
+            floki_verify.OriginError.Invalid { code } => {
+                if code == "file.size" { fail .Invalid { field: "source.file.size" } }
+                fail .Invalid { field: "source.file.${code}" }
+            },
+            std.sys.IoError { .. } => fail .Io { field: "source.file" },
+        }
+        let source_bytes = data.len()
+        total_source = std.u64.checked_add(total_source, source_bytes) catch {
+            std.Overflow { .. } => fail .Invalid { field: "source.limit" },
+        }
+        if total_source > ASSET_MAX_TOTAL_BYTES { fail .Invalid { field: "source.limit" } }
+        let source_sha256 = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        let .Some(format) = floki_title.asset_format_from_path(relative) else {
+            fail .Invalid { field: "source.unknown" }
+        }
+        let cooked = asset_cook_one(relative, format, data.view_of(), options.bc_route) catch {
+            AssetCookError.Invalid { field } => fail .Invalid { field: field.clone() },
+        }
+        let output_bytes = cooked.bytes.len()
+        total_output = std.u64.checked_add(total_output, output_bytes) catch {
+            std.Overflow { .. } => fail .Invalid { field: "output.limit" },
+        }
+        if total_output > ASSET_MAX_OUTPUT_BYTES { fail .Invalid { field: "output.limit" } }
+        let output_sha256 = std.enc.hex_32(std.crypto.sha256(cooked.bytes.view_of()))
+        let asset_kind_name = floki_cache.AssetKind.name(cooked.asset_kind).clone()
+        let receipt = floki_title.AssetReceipt {
+            path: relative.clone(),
+            format: format,
+            source_bytes: source_bytes,
+            source_sha256: source_sha256,
+            output_bytes: output_bytes,
+            output_sha256: output_sha256.clone(),
+            cooked_path: relative.clone(),
+            asset_kind: asset_kind_name.clone(),
+            tool: cooked.tool.clone(),
+            settings: cooked.settings.clone(),
+            lossy: cooked.lossy,
+            losses: cooked.losses.clone(),
+            license: options.license.clone(),
+        }
+        let entry = floki_title.AssetManifestEntry {
+            path: relative.clone(),
+            format: format,
+            asset_kind: asset_kind_name,
+            bytes: output_bytes,
+            sha256: output_sha256,
+            chunk_size: options.chunk_size,
+        }
+        archive.add_asset_chunked(
+            relative, cooked.asset_kind, cooked.bytes.view_of(),
+            options.codec, options.chunk_size,
+        ) catch {
+            _ => fail .Invalid { field: "fpak.encode" },
+        }
+        entries.push(entry)
+        receipts.push(receipt)
+    }
+    let fpak_bytes = floki_cache.FpakArchive.encode_bytes(archive)
+    if fpak_bytes.len() > ASSET_MAX_OUTPUT_BYTES { fail .Invalid { field: "output.limit" } }
+    let fpak_len = fpak_bytes.len()
+    let fpak_sha256 = std.enc.hex_32(std.crypto.sha256(fpak_bytes.view_of()))
+    let payload_sha256 = floki_title.asset_entries_digest(entries.view_of())
+    let entry_count = entries.len()
+    let manifest = floki_title.AssetManifest {
+        schema: floki_title.ASSET_SCHEMA,
+        pipeline: pipeline.clone(),
+        fpak: ASSET_FPAK_NAME.clone(),
+        fpak_bytes: fpak_len,
+        fpak_sha256: fpak_sha256.clone(),
+        license: options.license.clone(),
+        entries: entries,
+        payload_sha256: payload_sha256,
+    }
+    let manifest_sha256 = manifest.digest()
+    let manifest_text = "${std.json.encode(manifest)}\n"
+    let ledger = floki_title.AssetLedger {
+        schema: floki_title.ASSET_SCHEMA,
+        pipeline: pipeline.clone(),
+        manifest_sha256: manifest_sha256.clone(),
+        license: options.license.clone(),
+        assets: receipts,
+    }
+    let ledger_sha256 = ledger.digest()
+    let ledger_text = "${std.json.encode(ledger)}\n"
+    let receipt = floki_title.AssetPackageReceipt {
+        schema: floki_title.ASSET_SCHEMA,
+        pipeline: pipeline.clone(),
+        manifest_sha256: manifest_sha256.clone(),
+        ledger_sha256: ledger_sha256.clone(),
+        fpak_sha256: fpak_sha256.clone(),
+        fpak_bytes: fpak_len,
+        license: options.license.clone(),
+        assets: entry_count,
+        source_bytes: total_source,
+        output_bytes: total_output,
+        verified: true,
+        readback_verified: true,
+        reload_verified: true,
+    }
+    if floki_title.verify_asset_package(manifest, ledger, receipt).len() != 0 {
+        fail .Invalid { field: "package.verify" }
+    }
+    let receipt_json = std.json.encode(receipt)
+    let receipt_sha256 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(receipt_json)))
+    let receipt_text = "$receipt_json\n"
+    let loaded = open_cooked_fpak(fpak_bytes.view_of(), manifest_text) catch {
+        _ => fail .Invalid { field: "fpak.readback" },
+    }
+    if loaded.manifest_sha256() != manifest_sha256 {
+        fail .Invalid { field: "fpak.readback" }
+    }
+
+    std.sys.Fs.make_dir_all(options.out_dir) catch { _ => fail .Io { field: "output.create" } }
+    let cleanup_dir = options.out_dir.clone()
+    errdefer { let _ = try std.sys.Fs.remove_tree(cleanup_dir) }
+    let fpak_path = std.path.join(options.out_dir, ASSET_FPAK_NAME)
+    let manifest_path = std.path.join(options.out_dir, ASSET_MANIFEST_NAME)
+    let ledger_path = std.path.join(options.out_dir, ASSET_LEDGER_NAME)
+    let receipt_path = std.path.join(options.out_dir, ASSET_RECEIPT_NAME)
+    std.sys.Fs.write_atomic(fpak_path, fpak_bytes.view_of()) catch {
+        _ => fail .Io { field: "output.write" },
+    }
+    std.sys.Fs.write_atomic(manifest_path, manifest_text.clone()) catch {
+        _ => fail .Io { field: "output.write" },
+    }
+    std.sys.Fs.write_atomic(ledger_path, ledger_text.clone()) catch {
+        _ => fail .Io { field: "output.write" },
+    }
+    std.sys.Fs.write_atomic(receipt_path, receipt_text) catch {
+        _ => fail .Io { field: "output.write" },
+    }
+    let back_fpak = floki_verify.pack_read(fpak_path, ASSET_MAX_OUTPUT_BYTES) catch {
+        _ => fail .Io { field: "output.readback" },
+    }
+    if back_fpak.len() != fpak_len ||
+        std.enc.hex_32(std.crypto.sha256(back_fpak.view_of())) != fpak_sha256 {
+        fail .Invalid { field: "fpak.readback" }
+    }
+    let back_manifest_text = std.sys.Fs.read_text(manifest_path) catch {
+        _ => fail .Io { field: "output.readback" },
+    }
+    let back_ledger_text = std.sys.Fs.read_text(ledger_path) catch {
+        _ => fail .Io { field: "output.readback" },
+    }
+    let back_receipt_text = std.sys.Fs.read_text(receipt_path) catch {
+        _ => fail .Io { field: "output.readback" },
+    }
+    if back_manifest_text != manifest_text || back_ledger_text != ledger_text ||
+        back_receipt_text != receipt_text {
+        fail .Invalid { field: "output.readback" }
+    }
+    let back_manifest = std.json.decode<floki_title.AssetManifest>(back_manifest_text) catch {
+        _ => fail .Invalid { field: "output.readback" },
+    }
+    let back_ledger = std.json.decode<floki_title.AssetLedger>(back_ledger_text) catch {
+        _ => fail .Invalid { field: "output.readback" },
+    }
+    let back_receipt = std.json.decode<floki_title.AssetPackageReceipt>(back_receipt_text) catch {
+        _ => fail .Invalid { field: "output.readback" },
+    }
+    if floki_title.verify_asset_package(back_manifest, back_ledger, back_receipt).len() != 0 {
+        fail .Invalid { field: "output.readback" }
+    }
+    let first = open_cooked_fpak(back_fpak.view_of(), back_manifest_text) catch {
+        _ => fail .Invalid { field: "output.readback" },
+    }
+    let second = open_cooked_fpak(back_fpak.view_of(), back_manifest_text) catch {
+        _ => fail .Invalid { field: "output.readback" },
+    }
+    let reload = CookedFpak.reload(first, second)
+    if reload.changed || reload.old_manifest_sha256 != manifest_sha256 ||
+        reload.new_manifest_sha256 != manifest_sha256 {
+        fail .Invalid { field: "reload.mismatch" }
+    }
+    GameAssetReport {
+        ok: true,
+        schema: floki_title.ASSET_SCHEMA,
+        pipeline: pipeline.clone(),
+        source_dir: options.source_dir.clone(),
+        out_dir: options.out_dir.clone(),
+        fpak: ASSET_FPAK_NAME.clone(),
+        fpak_bytes: fpak_len,
+        fpak_sha256: fpak_sha256,
+        manifest_sha256: manifest_sha256,
+        ledger_sha256: ledger_sha256,
+        receipt_sha256: receipt_sha256,
+        license: options.license.clone(),
+        license_clear: options.license.status == .Declared,
+        assets: entry_count,
+        source_bytes: total_source,
+        output_bytes: total_output,
+        readback_verified: true,
+        reload_verified: true,
+        codec: floki_cache.FpakCodec.name(options.codec).clone(),
+        chunk_size: options.chunk_size,
+        loader: "async-incremental-fpak;dev-reload-manifest-digest",
+        bc_encoder: "cpu-bc7-bc5-bc3;source-blocks;basis-passthrough",
+        note: "Offline CPU cook with verified fpak readback and reload digest compare. RGBA8 KTX2 textures are block-compressed on CPU to BC7, BC5 or BC3; existing block sources are preserved; BasisLz/UASTC stay in their GPU-transcoded container. Nothing was uploaded or spawned.",
+    }
+}
+
+/// Handle `floki game import SRC_DIR OUT_DIR --license SPDX-EXPR [flags]`.
+/// Exit codes: 0 imported and verified, 1 invalid source or I/O failure, 2 usage.
+pub fn game_import_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = game_asset_parse(args, "import", true) catch {
+        GameAssetError.License => {
+            std.sys.Stdio.eprintln("game: import requires --license with a valid SPDX expression")
+            return game_asset_usage("import")
+        },
+        GameAssetError.Usage | GameAssetError.Invalid { .. } | GameAssetError.Io { .. } => {
+            return game_asset_usage("import")
+        },
+    }
+    let report = game_asset_pipeline(options, floki_title.ASSET_PIPELINE_IMPORT) catch {
+        GameAssetError.Invalid { field } => {
+            std.sys.Stdio.eprintln("game: cannot import: invalid $field")
+            return 1
+        },
+        GameAssetError.Io { field } => {
+            std.sys.Stdio.eprintln("game: cannot read or write import files ($field)")
+            return 1
+        },
+        GameAssetError.License | GameAssetError.Usage => {
+            std.sys.Stdio.eprintln("game: cannot import")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot write report")
+            return 1
+        },
+    }
+    0
+}
