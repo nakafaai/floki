@@ -1,0 +1,194 @@
+namespace floki_gpu
+
+priv fn solver_test_budget() -> Budget {
+    Budget { current_bytes: 0, reserve_bytes: 0, limit_bytes: 512 * 1024 * 1024 }
+}
+
+// CPU fixture only. Evaluate the reverse gather directly on the upload,
+// independently of the polynomial used by the readback verifier.
+priv fn solver_test_result(plan: SolverPlan, multiplier: u32) -> SolverCompletion {
+    let values = plan.buffers[0].initial.view_of()
+    let bytes = Vec.new<u8>()
+    for i in 0u64..67 {
+        let x = std.bytes.load_u32_le(values, i * 4)
+        let y = std.bytes.load_u32_le(values, (66 - i) * 4)
+        bytes.push_u32_le(x * x + multiplier * y + 5 * i.to_u32())
+    }
+    let digest = solver_hash(bytes)
+    SolverCompletion {
+        target: .MetalSource, submitted: 1, completed: 1, plan_digest: plan.digest.clone(),
+        programs: [DxComputeIdentity {
+            program: "solver_sentinel", entry: "solver_sentinel", source_digest: plan.source_digest.clone(),
+            reflection_digest: "", artifact_digest: plan.source_digest.clone(), artifact_bytes: plan.source.len(),
+        }],
+        dispatches: [SolverDispatch {
+            pass: 0, program: 0, tick: 0, grid: IndirectDispatchArgs { x: 2, y: 1, z: 1 }, barrier: true,
+        }],
+        readback: bytes, readback_digest: digest,
+    }
+}
+
+test "solver sentinel bounds both groups and charges staging before admission" {
+    let budget = Budget { current_bytes: 17, reserve_bytes: 3, limit_bytes: 262164 }
+    let short = Budget { reserve_bytes: 4, ..budget }
+    assert (try solver_sentinel(.Spirv, false, budget)).err() == .Some(.Source)
+    assert (try solver_sentinel(.Dxil, false, short)).err() == .Some(.Budget { requested: 262144 })
+    for target in [ShaderTarget.Dxil, .MetalSource] {
+        let plan = solver_sentinel(target, false, budget)?
+        plan.validate(budget)?
+        assert (try plan.validate(short)).is_err()
+        assert plan.committed_bytes() == 262144 && plan.dispatch_count() == 1
+        assert plan.kernels()[0] == .Sentinel && plan.outputs()[0].after == 0
+        assert plan.source().contains("17u") && plan.source().contains("i >= 67u")
+        assert plan.bindings[0].slot == 3 && plan.bindings[1].slot == 6
+        assert plan.source().contains(if target == .Dxil { "register(t0)" } else { "[[buffer(3)]]" })
+        assert plan.source().contains(if target == .Dxil { "register(u0)" } else { "[[buffer(6)]]" })
+        assert plan.passes[0].grid == IndirectDispatchArgs { x: 2, y: 1, z: 1 }
+        for i in 0u64..67 {
+            assert binary_word(plan.buffers[0].initial, i * 4) == 11 + i * 3
+            assert binary_word(plan.buffers[1].initial, i * 4) == 0xa5a5a5a5
+        }
+        let changed = solver_sentinel(target, true, budget)?
+        assert changed.source == plan.source.replace("17u", "19u")
+        assert changed.digest() != plan.digest() && changed.source_digest != plan.source_digest
+    }
+}
+
+test "solver reference rejects an altered gather, untouched poison, truncation and a single bad last lane" {
+    let budget = solver_test_budget()
+    let plan = solver_sentinel(.MetalSource, false, budget)?
+    let result = solver_test_result(plan, 17)
+    assert result.dispatches[0].clock.is_none()
+    plan.verify(result)?
+    solver_verify_sentinel(result.readback)?
+    assert binary_word(result.readback, 0) == 3674 && binary_word(result.readback, 264) == 44198
+    let changed = solver_sentinel(.MetalSource, true, budget)?
+    let wrong = solver_test_result(changed, 19)
+    changed.verify(wrong)?
+    assert (try solver_verify_sentinel(wrong.readback)).err() == .Some(.Value { word: 0 })
+    assert (try plan.verify(wrong)).err() == .Some(.Identity)
+    assert (try changed.verify(solver_test_result(changed, 17))).err() == .Some(.Value { word: 0 })
+    assert (try solver_verify_sentinel(plan.buffers[1].initial)).err() == .Some(.Value { word: 0 })
+    assert (try solver_verify_sentinel(Vec.filled<u8>(268, 0))).is_err()
+    assert (try solver_verify_sentinel(result.readback.view_of()[..267])).err() == .Some(.Readback)
+    result.readback[267] = 1
+    assert (try plan.verify(result)).err() == .Some(.Readback)
+    result.readback_digest = solver_hash(result.readback)
+    assert (try plan.verify(result)).err() == .Some(.Value { word: 66 })
+}
+
+test "solver evidence requires ordered dispatches, a real completion token and matching source" {
+    let plan = solver_sentinel(.MetalSource, false, solver_test_budget())?
+    let result = solver_test_result(plan, 17)
+    result.submitted = 0
+    assert (try plan.verify(result)).err() == .Some(.Incomplete)
+    result.submitted = 2
+    assert (try plan.verify(result)).err() == .Some(.Incomplete)
+    result.completed = std.u64.MAX
+    assert (try plan.verify(result)).err() == .Some(.Incomplete)
+    result.completed = 2
+    let fault = SolverFault { pass: 0, code: -4 }
+    result.fault = .Some(fault)
+    assert (try plan.verify(result)).err() == .Some(.Device(fault))
+    result.fault = .None
+    result.target = .Dxil
+    assert (try plan.verify(result)).err() == .Some(.Identity)
+    result.target = .MetalSource
+    result.programs[0].entry = "other"
+    assert (try plan.verify(result)).err() == .Some(.Identity)
+    result.programs[0].entry = "solver_sentinel"
+    result.dispatches[0].barrier = false
+    assert (try plan.verify(result)).err() == .Some(.Schedule)
+    result.dispatches[0].barrier = true
+    result.dispatches[0].grid.x = 1
+    assert (try plan.verify(result)).err() == .Some(.Schedule)
+    result.dispatches[0].grid.x = 2
+    result.dispatches[0].clock = .Some(SolverClock { start: 5, end: 4, frequency: 1 })
+    assert (try plan.verify(result)).err() == .Some(.Timing { pass: 0 })
+    result.dispatches.clear()
+    assert (try plan.verify(result)).err() == .Some(.Schedule)
+}
+
+test "solver admission rejects stale uploads, invalid views, aliasing and missing initialization" {
+    let budget = solver_test_budget()
+    let plan = solver_sentinel(.Dxil, false, budget)?
+    plan.bindings[1].buffer = 0
+    assert (try plan.validate(budget)).err() == .Some(.Alias)
+    plan.bindings[1].buffer = 1
+    plan.bindings[1].offset = std.u64.MAX
+    assert (try plan.validate(budget)).err() == .Some(.Binding)
+    plan.bindings[1].offset = 0
+    plan.outputs[0].buffer = 0
+    assert (try plan.validate(budget)).err() == .Some(.Readback)
+    plan.outputs[0].buffer = 1
+    plan.passes[0].grid.x = 3
+    assert (try plan.validate(budget)).err() == .Some(.Identity)
+    plan.passes[0].grid.x = 2
+    plan.source.push(" ")
+    assert (try plan.validate(budget)).err() == .Some(.Source)
+    plan.source = solver_source(.Dxil, false)
+    plan.buffers[0].initial[0] = 0
+    assert (try plan.validate(budget)).err() == .Some(.Identity)
+    plan.buffers[0].initial.clear()
+    assert (try plan.validate(budget)).err() == .Some(.Uninitialized)
+    assert (try solver_charge([std.u64.MAX], 4, budget)).err() == .Some(.Size)
+    assert (try solver_charge([4294967296, 4], 4, budget)).err() == .Some(.Size)
+    assert (try solver_charge([4], 4294967297, budget)).err() == .Some(.Size)
+}
+
+test "solver rejects incomplete Direct3D program provenance and stale source receipts" {
+    let plan = solver_sentinel(.Dxil, false, solver_test_budget())?
+    let programs = Vec.new<DxComputeIdentity>()
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+    programs.push(DxComputeIdentity {
+        program: "solver_sentinel", entry: "solver_sentinel", source_digest: plan.source_digest.clone(),
+        reflection_digest: "", artifact_digest: plan.source_digest.clone(), artifact_bytes: plan.source.len(),
+    })
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+    programs[0].reflection_digest = solver_hash(b"reflection fixture")
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+    programs[0].artifact_digest = solver_hash(b"artifact fixture")
+    programs[0].artifact_bytes = 0
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+    programs[0].artifact_bytes = 67108865
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+    programs[0].artifact_bytes = 4096
+    programs[0].source_digest = solver_hash(b"stale source")
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+    programs[0].source_digest = plan.source_digest.clone()
+    programs[0].reflection_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert (try solver_programs(plan, programs)).err() == .Some(.Identity)
+}
+
+test "solver charges a complete batch before allocating and never reuses a digest for different inputs" {
+    let small = solver_test_input(3, 2)
+    let plan = solver_test_graph(move small)?
+    let budget = Budget { current_bytes: 0, reserve_bytes: 1, limit_bytes: plan.committed }
+    assert (try solver_particle_graph(.Dxil, solver_test_input(3, 2), "", budget)).err() ==
+        .Some(.Budget { requested: plan.committed })
+    let changed = solver_test_input(3, 2)
+    changed.counters[2] = 43
+    let other = solver_test_graph(move changed)?
+    assert other.digest != plan.digest
+    let final_only = solver_test_input(3, 2)
+    final_only.each_tick = false
+    let final_plan = solver_test_graph(move final_only)?
+    assert final_plan.digest != plan.digest
+}
+
+// Windows SDK 10.0.22621.0 DXC, cs_6_6 -O3 -WX, HLSL Bind column.
+// Each mask groups u7..u0, t2..t0 and b2..b0. Metal uses the same bit indices.
+
+test "solver rejects truncated DXIL identities before accepting a numeric readback" {
+    let plan = solver_sentinel(.Dxil, false, solver_test_budget())?
+    let result = solver_test_result(plan, 17)
+    result.target = .Dxil
+    result.programs[0].reflection_digest = solver_hash(b"reflection fixture")
+    result.programs[0].artifact_digest = solver_hash(b"artifact fixture")
+    result.programs[0].artifact_bytes = 4096
+    plan.verify(result)?
+    for size in [1u64, 31, 32, 68, 71, 4095, 67108865] {
+        result.programs[0].artifact_bytes = size
+        assert (try plan.verify(result)).err() == .Some(.Identity)
+    }
+}

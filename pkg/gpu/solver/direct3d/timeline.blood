@@ -1,0 +1,245 @@
+namespace floki_gpu
+
+/// Absolute host nanoseconds around CPU staging. GPU buffer copies are
+/// commands on the submitted list, outside the per-dispatch query pairs.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DxSolverTimeline {
+    pub upload_start_ns: u64
+    pub upload_end_ns: u64
+    pub readback_start_ns: u64
+    pub readback_end_ns: u64
+    pub batches: Vec<DxSolverBatch>
+}
+
+/// One actual queue submission covers dispatches [first, end). gpu_start
+/// and gpu_end are the outermost raw query ticks, including any gaps
+/// between passes. Individual tick pairs remain on the completion.
+/// Only the first batch uploads and only the last maps the readback.
+/// D3D12 resolves a full UINT64 for every timestamp query.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DxSolverBatch {
+    pub first: u64
+    pub end: u64
+    pub fence: u64
+    pub completed: u64
+    pub submit_ns: u64
+    pub wait_start_ns: u64
+    pub wait_end_ns: u64
+    pub before: DxSolverSample
+    pub after: Option<DxSolverSample>
+    pub gpu_start: u64
+    pub gpu_end: u64
+    pub valid_bits: u64 = 64
+    pub upload_ns: u64
+    pub readback_ns: u64
+    pub device_start_ns: Option<u64> = .None
+    pub device_end_ns: Option<u64> = .None
+    pub uncertainty_ns: Option<u64> = .None
+}
+
+priv struct DxSolverCapture {
+    upload_start_ns: u64
+    upload_end_ns: u64
+    readback_start_ns: u64
+    readback_end_ns: u64
+    observations: Vec<DxSolverObservation>
+}
+
+priv struct DxSolverObservation {
+    window: DxSolverWindow
+    before: DxSolverSample
+    after: Option<DxSolverSample>
+    queue: DxQueryObservation
+}
+
+@derive(Copy)
+priv struct DxSolverAnchor {
+    host_ns: u64
+    error_ns: u64
+    qpc_ns: u64
+    qpc_error_ns: u64
+}
+
+@derive(Copy, Eq)
+priv struct DxSolverInterval {
+    start_ns: u64
+    end_ns: u64
+    uncertainty_ns: u64
+}
+
+// Scale only differences. The product may require 94 bits even when
+// the quotient fits. Neither counter wrap nor an invalid rate is repaired.
+priv fn dx_solver_ns(ticks: u64, frequency: u64) -> Option<u64> {
+    let product = std.u64.mul_wide(ticks, 1000000000)
+    let (ns, _) = std.u64.div_rem_wide(product, frequency) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(ns)
+}
+
+priv fn dx_solver_distance(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+// A bracketed QPC read connects the epochs without scaling a counter's
+// absolute value. An equal bracket is possible at QPC resolution. Allow
+// half the bracket rounded up, one counter tick and one ns for division.
+priv fn dx_solver_anchor(sample: DxSolverSample) -> Option<DxSolverAnchor> {
+    let c = sample.calibration
+    let ticks = sample.qpc?
+    if c.gpu == 0 || c.cpu == 0 || c.frequency == 0 || c.cpu_frequency == 0 ||
+        ticks < c.cpu || ticks > std.i64.MAX.to_u64() || c.cpu_frequency > std.i64.MAX.to_u64() ||
+        sample.start_ns == 0 || sample.end_ns < sample.start_ns ||
+        sample.qpc_start_ns < sample.end_ns || sample.qpc_end_ns < sample.qpc_start_ns { return .None }
+    let width = sample.qpc_end_ns - sample.qpc_start_ns
+    let qpc_ns = sample.qpc_start_ns + width / 2
+    let qpc_error_ns = width - width / 2 + 999999999 / c.cpu_frequency + 2
+    let lag = dx_solver_ns(ticks - c.cpu, c.cpu_frequency)?
+    if lag >= qpc_ns { return .None }
+    let host_ns = qpc_ns - lag
+    if (host_ns < sample.start_ns && sample.start_ns - host_ns > qpc_error_ns) ||
+        (host_ns > sample.end_ns && host_ns - sample.end_ns > qpc_error_ns) { return .None }
+
+    // Conservatively include the entire queue calibration call, including
+    // any preemption, and the GPU tick and conversion precision.
+    let precision = qpc_error_ns + 999999999 / c.frequency + 2
+    let error_ns = (try std.u64.checked_add(precision, sample.end_ns - sample.start_ns)).ok()?
+    .Some(DxSolverAnchor { host_ns, error_ns, qpc_ns, qpc_error_ns })
+}
+
+// Use the opening counter pair for both endpoints. The closing pair
+// checks the measured rates independently. Do not interpolate a synthetic
+// rate or clip a projection to the submit/wait window.
+priv fn dx_solver_project(batch: DxSolverBatch, readback_start_ns: u64) -> Option<DxSolverInterval> {
+    let before: view DxSolverSample = batch.before
+    let after = batch.after.clone()?
+    let a = before.calibration
+    let b = after.calibration
+    if a.frequency != b.frequency || a.cpu_frequency != b.cpu_frequency ||
+        b.cpu <= a.cpu || b.gpu <= a.gpu || before.qpc_end_ns > batch.submit_ns ||
+        after.start_ns < batch.wait_end_ns || after.qpc_end_ns > readback_start_ns ||
+        batch.gpu_start < a.gpu || batch.gpu_end > b.gpu || batch.gpu_start >= batch.gpu_end { return .None }
+    let first = dx_solver_anchor(before)?
+    let last = dx_solver_anchor(after)?
+    let q0 = before.qpc?
+    let q1 = after.qpc?
+    if q0 > b.cpu || q1 <= q0 || last.qpc_ns <= first.qpc_ns || last.host_ns <= first.host_ns { return .None }
+    let qpc_delta = dx_solver_ns(q1 - q0, a.cpu_frequency)?
+    let qpc_error = (try std.u64.checked_add(first.qpc_error_ns, last.qpc_error_ns)).ok()?
+    if dx_solver_distance(qpc_delta, last.qpc_ns - first.qpc_ns) > qpc_error { return .None }
+
+    let gpu_delta = dx_solver_ns(b.gpu - a.gpu, a.frequency)?
+    let drift = dx_solver_distance(gpu_delta, last.host_ns - first.host_ns)
+    let allowance = (try std.u64.checked_add(first.error_ns, last.error_ns)).ok()?
+    if drift > allowance { return .None }
+    let uncertainty_ns = (try std.u64.checked_add(first.error_ns, drift)).ok()?
+    let start = dx_solver_ns(batch.gpu_start - a.gpu, a.frequency)?
+    let end = dx_solver_ns(batch.gpu_end - a.gpu, a.frequency)?
+    let start_ns = (try std.u64.checked_add(first.host_ns, start)).ok()?
+    let end_ns = (try std.u64.checked_add(first.host_ns, end)).ok()?
+    // Even the uncertainty margins must fit inside the observed host
+    // window. Reject spans whose endpoint estimates cannot be separated.
+    if start_ns < batch.submit_ns || end_ns > batch.wait_end_ns || end_ns <= start_ns ||
+        start_ns - batch.submit_ns < uncertainty_ns || batch.wait_end_ns - end_ns < uncertainty_ns ||
+        (end_ns - start_ns) / 2 <= uncertainty_ns { return .None }
+    .Some(DxSolverInterval { start_ns, end_ns, uncertainty_ns })
+}
+
+// Validate the observed counters in their original units across queue
+// submissions. GPU clocks can pause while idle. Only compare rates within
+// the bracket that actually encloses the submitted list.
+priv fn dx_solver_check_samples(batch: DxSolverBatch, previous: u64, limit: u64, initial: DxSolverCalibration,
+    prior: DxSolverCalibration) fails { SolverError } {
+    let before: view DxSolverSample = batch.before
+    let a = before.calibration
+    if a.frequency != initial.frequency || a.cpu_frequency == 0 || a.cpu_frequency != initial.cpu_frequency ||
+        a.cpu == 0 || a.gpu == 0 || a.gpu > batch.gpu_start || before.start_ns < previous ||
+        before.end_ns < before.start_ns || before.qpc_start_ns < before.end_ns ||
+        before.qpc_end_ns < before.qpc_start_ns || before.qpc_end_ns > batch.submit_ns ||
+        (batch.first != 0 && (a.gpu < prior.gpu || a.cpu <= prior.cpu)) { fail .Timing { pass: batch.first } }
+    if batch.after is .Some(after) {
+        let b = after.calibration
+        if b.frequency != a.frequency || b.cpu_frequency != a.cpu_frequency || b.cpu <= a.cpu ||
+            b.gpu < batch.gpu_end || after.start_ns < batch.wait_end_ns || after.end_ns < after.start_ns ||
+            after.qpc_start_ns < after.end_ns || after.qpc_end_ns < after.qpc_start_ns ||
+            after.qpc_end_ns > limit { fail .Timing { pass: batch.first } }
+    }
+}
+
+// The queue provides full-width UINT64 pairs. Missing or decreasing
+// timestamps invalidate the history even when a host window exists.
+priv fn dx_solver_interval(events: [SolverDispatch], window: DxSolverWindow, frequency: u64,
+    previous: u64) -> (u64, u64) fails { SolverError } {
+    let start: u64 = 0
+    let end = previous
+    for i in window.first..window.end {
+        let .Some(clock) = events[i].clock else { fail .Timing { pass: i } }
+        if clock.frequency == 0 || clock.frequency != frequency || clock.start == 0 || clock.start < end ||
+            clock.end <= clock.start || clock.end == std.u64.MAX { fail .Timing { pass: i } }
+        if i == window.first { start = clock.start }
+        end = clock.end
+    }
+    (start, end)
+}
+
+// The raw counter frequency is required. An absent closing calibration
+// withholds the projection, without inventing timestamps in either domain.
+priv fn dx_solver_timeline(move capture: DxSolverCapture, events: [SolverDispatch], batched: bool)
+    -> DxSolverTimeline fails { SolverError } {
+    let DxSolverCapture {
+        upload_start_ns, upload_end_ns, readback_start_ns, readback_end_ns, observations,
+    } = move capture
+    if events.is_empty() || upload_start_ns == 0 || upload_end_ns <= upload_start_ns ||
+        readback_end_ns <= readback_start_ns || readback_end_ns == std.u64.MAX {
+        fail .Timing { pass: 0 }
+    }
+    if observations.is_empty() || (!batched && observations.len() != 1) { fail .Incomplete }
+    let batches = Vec.with_capacity<DxSolverBatch>(observations.len())
+    let calibration = observations[0].before.calibration
+    let prior = calibration
+    let next: u64 = 0
+    let previous = upload_end_ns
+    let last_tick: u64 = 0
+    let .Some(initial) = events[0].clock else { fail .Timing { pass: 0 } }
+    for i in 0..observations.len() {
+        let DxSolverObservation { window, queue, before, after } = observations[i].clone()
+        if window.first != next || window.end <= next || window.end > events.len { fail .Schedule }
+        if batched {
+            if queue.fence != i + 1 || queue.completed != queue.fence { fail .Incomplete }
+            if window.end - next > SOLVER_BATCH_PASSES || (next > 0 && events[next - 1].tick == events[next].tick) {
+                fail .Schedule
+            }
+        }
+        if queue.submit_ns < previous || queue.wait_start_ns < queue.submit_ns || queue.wait_end_ns <= queue.wait_start_ns ||
+            readback_start_ns < queue.wait_end_ns { fail .Timing { pass: next } }
+        let (gpu_start, gpu_end) = dx_solver_interval(events, window, initial.frequency, last_tick)?
+        let batch = DxSolverBatch {
+            first: next, end: window.end, fence: queue.fence, completed: queue.completed,
+            submit_ns: queue.submit_ns, wait_start_ns: queue.wait_start_ns, wait_end_ns: queue.wait_end_ns,
+            before, after, gpu_start, gpu_end,
+            upload_ns: if i == 0 { upload_end_ns - upload_start_ns } else { 0 },
+            readback_ns: if window.end == events.len { readback_end_ns - readback_start_ns } else { 0 },
+        }
+        let limit = if i + 1 < observations.len() { observations[i + 1].before.start_ns } else { readback_start_ns }
+        if batched {
+            dx_solver_check_samples(batch, previous, limit, calibration, prior)?
+            prior = batch.before.calibration
+            prior.gpu = gpu_end
+            if batch.after.clone() is .Some(closing) { prior = closing.calibration }
+        }
+        if initial.frequency == batch.before.calibration.frequency && batch.before.start_ns >= previous &&
+            dx_solver_project(batch, limit) is .Some(span) {
+            batch.device_start_ns = .Some(span.start_ns)
+            batch.device_end_ns = .Some(span.end_ns)
+            batch.uncertainty_ns = .Some(span.uncertainty_ns)
+        }
+        next = window.end
+        previous = queue.wait_end_ns
+        last_tick = gpu_end
+        batches.push(move batch)
+    }
+    if next != events.len { fail .Incomplete }
+    DxSolverTimeline { upload_start_ns, upload_end_ns, readback_start_ns, readback_end_ns, batches }
+}

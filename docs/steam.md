@@ -7,7 +7,7 @@ The [standalone CPU player](../pkg/cli/steam_entry.blood) has a separate entry p
 ## Commands
 
 ```text
-floki steam prepare PLAYER NOTICES REVISION 1|2 wasd|arrows NEW_INPUT
+floki steam prepare PLAYER NOTICES REVISION 2 wasd|arrows NEW_INPUT
 floki steam pack PLAN SOURCE NEW_PACKAGE
 floki steam verify PACKAGE PIN
 floki steam play PACKAGE PIN NEW_RUN
@@ -28,7 +28,7 @@ After the [workspace checks](../README.md#development), build the CPU entry on W
 blood --frozen --read-only-store build floki_cli.tide_player.main -o PLAYER_OUT
 ```
 
-1. Supply the reviewed x64 executable, its UTF-8 notice file, the actual 40-digit Git revision, the save schema and a control layout to `prepare`. Prefer schema 2 for a new build. Use schema 1 to exercise migration from an older release.
+1. Supply the reviewed x64 executable, its UTF-8 notice file, the actual 40-digit Git revision, the save schema and a control layout to `prepare`. The only accepted save schema is 2. A schema 1 package or checkpoint is rejected.
 2. Review `NEW_INPUT/plan.json` and `NEW_INPUT/source`. The [recipe](../pkg/verify/steam_tide.blood) names the player `tide.exe`, copies `notices.txt` and generates `controls.pack.gz` plus one gzip bundle for each of the quay, mill, span and tower. Each page contains the game library's immutable collider and display templates. The control file expands to exactly `wasd` or `arrows`.
 3. Include any separately approved Windows runtime DLLs in the source directory and the plan. Check the player's actual dependencies and notices. Keep symbols, credentials, editor tools, development overrides and Steam libraries out of the offline source.
 4. Run `pack` with the plan, source and a fresh destination. Save the returned `offline_sha256` with the approved build record. Pass this digest as `PIN` to `verify` and `play`.
@@ -49,7 +49,7 @@ The [package format](../pkg/verify/steam_package.blood) also accepts a separatel
 | `format` | Integer 1 |
 | `revision` | Reviewed source revision, 40 lowercase hexadecimal digits |
 | `entry` | One player leaf ending in `.exe`, without a `steam` prefix |
-| `save_version` | Integer 1 or 2 |
+| `save_version` | Integer 2 |
 | `files` | From 3 to 4,096 entries sorted strictly by name, including the player, at least one `.pack.gz` and `notices.txt` |
 | Each file | `name`, positive `bytes` up to 512 MiB and `sha256` over the exact stored bytes |
 
@@ -73,19 +73,19 @@ The [two local seats](../pkg/graph/game_replica.blood) submit movement and inter
 
 ## Exercise update and rollback
 
-Use two reviewed offline packages. The revisions and game payloads must differ, the entry name must stay the same and B's save schema must be at least A's. A notice-only change is insufficient. Run `cycle` with the two package paths, their independently approved pins and a fresh directory.
+Use two reviewed offline packages. The revisions and game payloads must differ, the entry name must stay the same and both packages must use current save schema 2. A notice-only change or a schema 1 package is insufficient. Run `cycle` with the two package paths, their independently approved pins and a fresh directory.
 
 | Phase | Local copy | Save behavior |
 | --- | --- | --- |
-| `play` | A | Start from the packaged controls, complete the route and write the original save |
-| `reload` | A | Load the original save without rewriting it |
-| `update` | B | Load the original and write a separate save in B's schema |
-| `updated-reload` | B | Reload the new save without modifying it |
+| `play` | A | Start from the packaged controls, complete the route and write the current save |
+| `reload` | A | Load the current save without rewriting it |
+| `update` | B | Load the original and write the current save |
+| `updated-reload` | B | Reload the current save without modifying it |
 | `rollback` | A | Restore the original installation and reload the original slot |
 
 The [cycle](../pkg/verify/steam_cycle.blood) runs entirely in one process. It stages A under `installed`, writes an independent `baseline.sav` and switches directories on the same volume. It attempts to restore A before reporting any failure during B's game phases. On success `installed` holds A and `candidate` holds B. If a directory switch fails, retain the tree and check its actual release pins before recovery. The two renames do not form a crash-atomic transaction.
 
-Each phase starts with a new game and a new evidence directory. Every phase records `state.bin` and writes `checkpoint.json` last. Only `play` records `input.bin`. Only `play` and `update` write `progress.sav`. The original tape and state must match through all five phases. A new default layout affects new games only. A schema upgrade must change the save bytes. No local phase starts the packaged PE, contacts a depot, measures transfer size or counts a presentation.
+Each phase starts with a new game and a new evidence directory. Every phase records `state.bin` and writes `checkpoint.json` last. Only `play` records `input.bin`. Only `play` and `update` write `progress.sav`. The original tape and state must match through all five phases. A new default layout affects new games only. Every phase uses current save schema 2, and a schema 1 release or checkpoint is rejected. No local phase starts the packaged PE, contacts a depot, measures transfer size or counts a presentation.
 
 ## Prepare a private VDF preview offline
 

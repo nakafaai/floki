@@ -1,0 +1,393 @@
+namespace floki_gpu
+
+@derive(Copy)
+priv struct DxPassHost {
+    kernel: u64
+    event: DxQueryEvent
+    dxgi: u64
+    d3d12: u64
+}
+
+@derive(Copy)
+priv struct DxPassTexture {
+    object: DxQueryObject
+    format: PassFormat
+    state: u32
+    bytes_per_pixel: u32
+}
+
+@derive(Copy)
+priv struct DxPassDescriptorTable {
+    heap: DxQueryObject
+    cpu: u64
+    gpu: u64
+    increment: u64
+    capacity: u32
+}
+
+priv struct DxPassPipelineEntry {
+    key: str
+    reflection_digest: str
+    artifact_digest: str
+    artifact_bytes: u64
+    compiler: str
+    shader_model: str
+    pipeline: DxComputePipeline
+}
+
+priv struct DxPassFrameCache {
+    owner: DxQueryOwner
+    extent: floki_core.Extent
+    roles: Vec<Option<DxPassTexture>>
+    resident_bytes: u64
+}
+
+priv struct DxPassSessionState {
+    host: DxPassHost
+    owner: DxQueryOwner
+    device: DxQueryObject
+    adapter: DxComputeAdapter
+    serialize: u64
+    queue: DxFrameQueue
+    table: DxPassDescriptorTable
+    frame: DxPassFrameCache
+    pipelines: Vec<DxPassPipelineEntry>
+    budget: Budget
+    resident_bytes: u64
+    cache_hits: u64
+    cache_misses: u64
+    compiler: DxPassCompiler
+    failed: bool = false
+}
+
+/// Linear Direct3D 12 custom compute pass session. It owns one device, one
+/// queue and fence, a session-local pipeline cache, a descriptor heap and
+/// resident frame targets. No handle crosses the public boundary.
+pub linear struct DxPassSession {
+    priv state: DxPassSessionState
+}
+
+priv fn dx_pass_fault(stage: str, fault: DxQueryFault) -> floki_core.FlokiError {
+    match fault {
+        .Budget { requested: _ } => .OutOfRange,
+        .Disabled => .Unsupported { feature: "pass.hardware" },
+        .UnsupportedHost => .Unsupported { feature: "pass.host" },
+        .Loader { error: _ } => .Unsupported { feature: "pass.host" },
+        .SerializerExport { code: _ } => .Unsupported { feature: "pass.host" },
+        .UnsupportedShaderModel { model: _ } => .Unsupported { feature: "pass.shader_model" },
+        .UnsupportedTier { tier: _ } => .Unsupported { feature: "pass.tier" },
+        .SoftwareAdapter => .Unsupported { feature: "pass.software_adapter" },
+        .AdapterNotFound { index: _ } => .Unsupported { feature: "pass.adapter" },
+        .Removed { reason: _ } => .Invalid { field: "pass.device.retained" },
+        .Unresolved { signal: _, registration: _, wait: _, code: _, completed: _ } => {
+            .Invalid { field: "pass.device.retained" }
+        },
+        .Timeout { milliseconds: _ } => .Invalid { field: "pass.device.wait" },
+        .WaitFailed { status: _, code: _ } => .Invalid { field: "pass.device.wait" },
+        .Layout => .Invalid { field: "pass.layout" },
+        _ => .Invalid { field: "pass.$stage" },
+    }
+}
+
+priv fn dx_pass_descriptor_heap_iid() -> DxGuid {
+    DxGuid {
+        low: 0x8efb471d, mid: 0x616c, high: 0x4f49, tail: [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+    }
+}
+
+priv fn dx_pass_empty_roles() -> Vec<Option<DxPassTexture>> {
+    let roles = Vec.with_capacity<Option<DxPassTexture>>(12)
+    for _ in 0..12 { roles.push(.None) }
+    roles
+}
+
+priv fn dx_pass_open_state(options: DxPassOptions, mut cleanup: DxQueryCleanup)
+    -> DxPassSessionState
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls }
+    fails { DxQueryFault } {
+    let request = options.request
+    dx_query_timeout(request.timeout_ms)?
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) { fail .UnsupportedHost }
+    if !dx_query_abi() || !dx_pass_abi() { fail .Layout }
+    if !request.budget.admits(DX_PASS_DESCRIPTOR_BYTES) {
+        fail .Budget { requested: DX_PASS_DESCRIPTOR_BYTES }
+    }
+    let name = std.sys.utf8_to_utf16_nul("kernel32.dll")
+    let kernel = dx_query_kernel(name.view_of())?
+    errdefer dx_query_unload(kernel, 8, mut cleanup)
+    let event = dx_query_event(kernel, request.timeout_ms)?
+    errdefer dx_query_close_event(event, mut cleanup)
+    let dxgi = dx_load(.Dxgi) catch { error => fail .Loader { error } }
+    errdefer dx_query_unload(dxgi, 1, mut cleanup)
+    let d3d12 = dx_load(.D3d12) catch { error => fail .Loader { error } }
+    errdefer dx_query_unload(d3d12, 2, mut cleanup)
+    let owner = DxQueryOwner {}
+    errdefer dx_query_retire(move owner)
+    let (device, adapter, serialize) = dx_compute_device(mut owner, request.adapter_index, dxgi, d3d12)?
+    let raw: u64 = 0
+    let heap_hr = DxSolverCalls.heap(
+        dx_query_slot(device, 14)?, device.address,
+        DxSolverHeap { kind: 0, count: DX_PASS_DESCRIPTOR_CAPACITY, flags: 1, node: 0 },
+        dx_pass_descriptor_heap_iid(), mut raw,
+    )
+    let heap = dx_query_adopt(mut owner, .Device, heap_hr, raw)?
+    let increment = DxSolverCalls.increment(dx_query_slot(device, 15)?, device.address, 0).to_u64()
+    let cpu: u64 = 0
+    let gpu: u64 = 0
+    let _ = DxSolverCalls.handle(dx_query_slot(heap, 9)?, heap.address, mut cpu)
+    let _ = DxSolverCalls.handle(dx_query_slot(heap, 10)?, heap.address, mut gpu)
+    let span = increment * DX_PASS_DESCRIPTOR_CAPACITY.to_u64()
+    if increment == 0 || cpu == 0 || gpu == 0 || cpu > std.u64.MAX - span ||
+        gpu > std.u64.MAX - span { fail .InvalidAddress { step: .Device } }
+    let queue = dx_frame_queue(mut owner, device)?
+    let roles = dx_pass_empty_roles()
+    let frame = DxPassFrameCache {
+        owner: DxQueryOwner {}, extent: floki_core.Extent { width: 0, height: 0 },
+        roles, resident_bytes: 0,
+    }
+    DxPassSessionState {
+        host: DxPassHost { kernel, event, dxgi, d3d12 }
+        owner: move owner
+        device
+        adapter
+        serialize
+        queue: move queue
+        table: DxPassDescriptorTable {
+            heap, cpu, gpu, increment, capacity: DX_PASS_DESCRIPTOR_CAPACITY,
+        }
+        frame: move frame
+        pipelines: Vec.new<DxPassPipelineEntry>()
+        budget: request.budget
+        resident_bytes: DX_PASS_DESCRIPTOR_BYTES
+        cache_hits: 0
+        cache_misses: 0
+        compiler: options.compiler
+    }
+}
+
+pub fn DxPassSession.open(options: DxPassOptions) -> DxPassSession
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls }
+    fails { floki_core.FlokiError } {
+    if !options.request.allow_hardware { fail .Unsupported { feature: "pass.hardware" } }
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) {
+        fail .Unsupported { feature: "pass.host" }
+    }
+    if options.request.timeout_ms == 0 || options.request.timeout_ms > 60000 {
+        fail .Invalid { field: "pass.timeout" }
+    }
+    let cleanup = DxQueryCleanup {}
+    let result = try dx_pass_open_state(options, mut cleanup)
+    let state = dx_query_finish(move result, cleanup) catch {
+        failure => fail dx_pass_fault("open", failure.cause)
+    }
+    DxPassSession { state }
+}
+
+priv fn dx_pass_close_state(move state: DxPassSessionState, mut cleanup: DxQueryCleanup)
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls } {
+    let DxPassSessionState {
+        host, owner, device: _, adapter: _, serialize: _, queue: _, table: _, frame,
+        pipelines: _, budget: _, resident_bytes: _, cache_hits: _, cache_misses: _, compiler: _,
+        failed: _,
+    } = move state
+    dx_query_retire(move frame.owner)
+    dx_query_retire(move owner)
+    dx_query_unload(host.d3d12, 2, mut cleanup)
+    dx_query_unload(host.dxgi, 1, mut cleanup)
+    dx_query_close_event(host.event, mut cleanup)
+    dx_query_unload(host.kernel, 8, mut cleanup)
+}
+
+pub fn DxPassSession.close(move session: DxPassSession)
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls }
+    fails { floki_core.FlokiError } {
+    let DxPassSession { state } = move session
+    if !(std.os.target() is .Windows) { fail .Unsupported { feature: "pass.host" } }
+    if state.owner.pending { fail .Invalid { field: "pass.close.retained" } }
+    let cleanup = DxQueryCleanup {}
+    dx_pass_close_state(move state, mut cleanup)
+    if cleanup.event_close_error is .Some(_) { fail .Invalid { field: "pass.close.event" } }
+    if cleanup.loader.unload_failures != 0 { fail .Invalid { field: "pass.close.unload" } }
+}
+
+pub fn DxPassSession.adapter(session: DxPassSession) -> DxComputeAdapter {
+    session.state.adapter
+}
+
+pub fn DxPassSession.cache_stats(session: DxPassSession) -> DxPassCacheStats {
+    DxPassCacheStats {
+        pipelines: session.state.pipelines.len()
+        hits: session.state.cache_hits
+        misses: session.state.cache_misses
+    }
+}
+
+priv fn dx_pass_pipeline_index(entries: [DxPassPipelineEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dx_pass_create_pipeline(
+    mut owner: DxQueryOwner, device: DxQueryObject, serialize: u64, spec: PassSpec, bytecode: [u8],
+) -> DxComputePipeline needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let count = spec.bindings.len()
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let range_size = std.mem.size_of<DxSolverRange>()
+    let param_size = std.mem.size_of<DxQueryParameter>()
+    let ranges = if count == 0 { 0 } else { arena.alloc_bytes(count * range_size, 4) }
+    let parameters = if count == 0 { 0 } else { arena.alloc_bytes(count * param_size, 8) }
+    let ranges_ptr = std.ffi.MutPtr.from_raw<DxSolverRange>(ranges)
+    let params_ptr = std.ffi.MutPtr.from_raw<DxQueryParameter>(parameters)
+    for i in 0..count {
+        let binding = spec.bindings[i]
+        ranges_ptr.write_at(i, DxSolverRange {
+            kind: dx_pass_range_type(binding), count: 1, register: binding.slot, space: 0, offset: 0,
+        })
+        params_ptr.write_at(i, DxQueryParameter {
+            kind: 0, shader_register: 1, unused: ranges + range_size * i,
+        })
+    }
+    let root = DxQueryRoot { parameters, count: count.to_u32() }
+    let raw: u64 = 0
+    let hr = DxQueryCalls.serialize(serialize, root, 1, mut raw, 0)
+    let blob = dx_query_adopt(mut owner, .Serialize, hr, raw)?
+    let signature = dx_query_signature(mut owner, device, blob)?
+    let pipeline = dx_query_pipeline(mut owner, device, signature, bytecode)?
+    DxComputePipeline { signature, pipeline }
+}
+
+priv fn dx_pass_ensure_pipeline(mut s: DxPassSessionState, spec: PassSpec)
+    -> (DxPassProgramReceipt, DxComputePipeline)
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler }
+    fails { floki_core.FlokiError } {
+    spec.check()?
+    if spec.target != .Dxil {
+        fail .Unsupported { feature: dx_pass_target_feature(spec.target) }
+    }
+    let key = spec.digest()
+    match dx_pass_pipeline_index(s.pipelines.view_of(), key) {
+        .Some(index) => {
+            s.cache_hits += 1
+            let entry: view DxPassPipelineEntry = s.pipelines[index]
+            let receipt = DxPassProgramReceipt {
+                pass: dx_pass_receipt_for(spec)
+                reflection_digest: entry.reflection_digest.clone()
+                artifact_digest: entry.artifact_digest.clone()
+                artifact_bytes: entry.artifact_bytes
+                compiler: entry.compiler.clone()
+                shader_model: entry.shader_model.clone()
+            }
+            (receipt, entry.pipeline)
+        },
+        .None => {
+            let program = compile_dx_pass(spec, s.compiler)?
+            let pair = dx_pass_create_pipeline(
+                mut s.owner, s.device, s.serialize, spec, program.bytecode.view_of(),
+            ) catch { error => fail dx_pass_fault("pipeline", error) }
+            let receipt = dx_pass_program_receipt_copy(program.receipt)
+            s.pipelines.push(DxPassPipelineEntry {
+                key
+                reflection_digest: receipt.reflection_digest.clone()
+                artifact_digest: receipt.artifact_digest.clone()
+                artifact_bytes: receipt.artifact_bytes
+                compiler: receipt.compiler.clone()
+                shader_model: receipt.shader_model.clone()
+                pipeline: pair
+            })
+            s.cache_misses += 1
+            (receipt, pair)
+        },
+    }
+}
+
+/// Compile and cache the device pipeline for one pass specification.
+pub fn DxPassSession.prepare(mut session: DxPassSession, spec: PassSpec)
+    -> DxPassProgramReceipt
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler }
+    fails { floki_core.FlokiError } {
+    if session.state.failed || session.state.owner.pending {
+        fail .Invalid { field: "pass.session" }
+    }
+    let (receipt, _) = dx_pass_ensure_pipeline(mut session.state, spec)?
+    receipt
+}
+
+priv fn dx_pass_texture_bytes(device: DxQueryObject, extent: floki_core.Extent, format: PassFormat)
+    -> u64 needs { std.Unsafe, DxQueryCalls, DxPassCalls } fails { DxQueryFault } {
+    let desc = dx_pass_texture_desc(extent, format)
+    let allocation = DxPassAllocation {}
+    let result = DxPassCalls.allocation(
+        dx_query_slot(device, 25)?, device.address, mut allocation, 0, 1, desc,
+    )
+    let bytes = allocation.bytes
+    if result == 0 || bytes == 0 || bytes > 4294967296 || allocation.alignment == 0 ||
+        bytes % allocation.alignment != 0 { fail .InvalidObject { step: .Device } }
+    bytes
+}
+
+priv fn dx_pass_create_texture(
+    mut owner: DxQueryOwner, device: DxQueryObject, extent: floki_core.Extent, format: PassFormat,
+) -> DxPassTexture needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let desc = dx_pass_texture_desc(extent, format)
+    let raw: u64 = 0
+    let hr = DxQueryCalls.buffer(
+        dx_query_slot(device, 27)?, device.address, DxQueryHeap { kind: 1 }, 0, desc, 0, 0,
+        dx_query_resource_iid(), mut raw,
+    )
+    let object = dx_query_adopt(mut owner, .Scratch, hr, raw)?
+    DxPassTexture {
+        object, format, state: 0, bytes_per_pixel: dx_pass_format_bytes(format),
+    }
+}
+
+priv struct DxPassFrameAlloc {
+    alloc_bytes: [u64; 12]
+    new_bytes: u64
+    same_extent: bool
+}
+
+priv fn dx_pass_plan_frame_targets(s: DxPassSessionState, prepared: DxPassPrepared)
+    -> DxPassFrameAlloc
+    needs { std.Unsafe, DxQueryCalls, DxPassCalls } fails { DxQueryFault } {
+    let same = s.frame.extent.width == prepared.extent.width &&
+        s.frame.extent.height == prepared.extent.height && s.frame.extent.width != 0
+    let alloc_bytes: [u64; 12] = [0; 12]
+    let total: u64 = 0
+    for code in 0..12 {
+        if !prepared.role_defined[code] { continue }
+        if same && s.frame.roles[code].is_some() { continue }
+        let bytes = dx_pass_texture_bytes(s.device, prepared.extent, prepared.role_formats[code])?
+        alloc_bytes[code] = bytes
+        total += bytes
+    }
+    DxPassFrameAlloc { alloc_bytes, new_bytes: total, same_extent: same }
+}
+
+priv fn dx_pass_apply_frame_targets(mut s: DxPassSessionState, prepared: DxPassPrepared,
+    allocation: DxPassFrameAlloc)
+    needs { std.Unsafe, DxComCalls, DxQueryCalls } fails { DxQueryFault } {
+    if !allocation.same_extent {
+        let old_bytes = s.frame.resident_bytes
+        let old = std.mem.replace(mut s.frame.owner, DxQueryOwner {})
+        dx_query_retire(move old)
+        for code in 0..12 { s.frame.roles[code] = .None }
+        if old_bytes <= s.resident_bytes { s.resident_bytes -= old_bytes } else { s.resident_bytes = 0 }
+        s.frame.resident_bytes = 0
+        s.frame.extent = prepared.extent
+    }
+    let created: u64 = 0
+    for code in 0..12 {
+        if !prepared.role_defined[code] { continue }
+        if s.frame.roles[code].is_some() { continue }
+        let tex = dx_pass_create_texture(
+            mut s.frame.owner, s.device, prepared.extent, prepared.role_formats[code],
+        )?
+        s.frame.roles[code] = .Some(tex)
+        created += allocation.alloc_bytes[code]
+    }
+    s.resident_bytes += created
+    s.frame.resident_bytes += created
+}

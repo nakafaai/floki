@@ -1,0 +1,188 @@
+namespace floki_cache
+
+/// Cooperative incremental `.fpak` index builder. `begin` validates only the
+/// fixed superblock header and bounds in O(1). `hash_step` streams the file
+/// BLAKE3 digest under an explicit byte budget, then verifies the metadata
+/// table digest and builds the reusable `FpakIndex` once the stream completes.
+/// Chunk payloads and asset digests remain on-demand through `FpakIndex`.
+pub struct FpakIncrementalIndex {
+    priv sb: FpakSuperblock
+    priv total_bytes: u64
+    priv total_hash_bytes: u64
+    priv hash_offset: u64 = 0
+    priv hash: Option<std.hash.Blake3>
+    priv index: Option<FpakIndex> = .None
+}
+
+pub fn FpakIncrementalIndex.begin(bytes: [u8]) -> FpakIncrementalIndex fails { FpakError } {
+    let sb = parse_fpak_superblock_header(bytes)?
+    let total = bytes.len()
+    let body_len = total - FPAK_SUPERBLOCK_BYTES
+    let total_hash_bytes = 96 + body_len
+    FpakIncrementalIndex {
+        sb: move sb,
+        total_bytes: total,
+        total_hash_bytes,
+        hash: .Some(std.hash.Blake3.new()),
+    }
+}
+
+pub fn FpakIncrementalIndex.hash_progress_bp(cursor: FpakIncrementalIndex) -> u64 {
+    if cursor.total_hash_bytes == 0 || cursor.index.is_some() { return 10000 }
+    cursor.hash_offset * 10000 / cursor.total_hash_bytes
+}
+
+pub fn FpakIncrementalIndex.index_ready(cursor: FpakIncrementalIndex) -> bool {
+    cursor.index.is_some()
+}
+
+/// Advance the streaming file BLAKE3 digest by at most `max_bytes` logical
+/// hash bytes and return the number of bytes consumed. When the last byte is
+/// consumed, the file digest and metadata table digest are verified, metadata
+/// is decoded, and the `FpakIndex` becomes available to `finish`. A mismatch
+/// fails closed with `DigestMismatch` and leaves no usable index.
+pub fn FpakIncrementalIndex.hash_step(mut cursor: FpakIncrementalIndex, bytes: [u8], max_bytes: u64)
+    -> u64 fails { FpakError } {
+    if max_bytes == 0 { fail .InvalidParam { field: "fpak.hash_step" } }
+    if bytes.len() != cursor.total_bytes {
+        fail .CorruptStream { detail: "fpak.stream_buffer_len" }
+    }
+    if cursor.index.is_some() { return 0 }
+    let remaining = cursor.total_hash_bytes - cursor.hash_offset
+    let take = std.num.min(max_bytes, remaining)
+    let .Some(hash_handle) = cursor.hash.take() else {
+        fail .CorruptStream { detail: "fpak.hash_state" }
+    }
+    let start = cursor.hash_offset
+    let end = start + take
+    if start < 96 {
+        let prefix_end = std.num.min(end, 96)
+        hash_handle.update(bytes[start..prefix_end])
+    }
+    if end > 96 {
+        let body_start = std.num.max(start, 96) - 96
+        let body_end = end - 96
+        hash_handle.update(bytes[(FPAK_SUPERBLOCK_BYTES + body_start)..(FPAK_SUPERBLOCK_BYTES + body_end)])
+    }
+    cursor.hash_offset = end
+    if end == cursor.total_hash_bytes {
+        let digest = hash_handle.finish()
+        let actual_file = ChunkId { bytes: digest }
+        if actual_file != cursor.sb.file_hash {
+            fail .DigestMismatch {
+                section: "file",
+                expected: cursor.sb.file_hash.to_hex(),
+                actual: actual_file.to_hex(),
+            }
+        }
+        let at_end = cursor.sb.asset_table_offset + cursor.sb.asset_table_len
+        let ct_end = cursor.sb.chunk_table_offset + cursor.sb.chunk_table_len
+        let at_slice = bytes[cursor.sb.asset_table_offset..at_end]
+        let ct_slice = bytes[cursor.sb.chunk_table_offset..ct_end]
+        let actual_table = compute_fpak_table_hash(at_slice, ct_slice)
+        if actual_table != cursor.sb.table_hash {
+            fail .DigestMismatch {
+                section: "tables",
+                expected: cursor.sb.table_hash.to_hex(),
+                actual: actual_table.to_hex(),
+            }
+        }
+        let meta = validate_fpak_metadata_with_superblock(bytes, cursor.sb)?
+        cursor.index = .Some(build_fpak_index(move meta, cursor.total_bytes))
+    } else {
+        cursor.hash = .Some(move hash_handle)
+    }
+    take
+}
+
+/// Take the verified index once the incremental hash stream has completed.
+pub fn FpakIncrementalIndex.finish(mut cursor: FpakIncrementalIndex) -> Option<FpakIndex> {
+    cursor.index.take()
+}
+
+/// Number of logical assets recorded in a verified index.
+pub fn FpakIndex.asset_count(index: FpakIndex) -> u64 { index.assets.len() }
+
+/// Total number of logical chunk references across all assets in a verified
+/// index. Deduplicated chunks may be referenced more than once.
+pub fn FpakIndex.chunk_ref_count(index: FpakIndex) -> u64 {
+    let total: u64 = 0
+    for asset in index.assets { total += asset.chunks.len() }
+    total
+}
+
+/// Clone one asset metadata entry by ordinal, or none when out of range.
+pub fn FpakIndex.asset_entry(index: FpakIndex, ordinal: u64) -> Option<FpakAssetEntry> {
+    let .Some(entry) = index.assets.get_view(ordinal) else { return .None }
+    .Some(FpakAssetEntry {
+        path: entry.path.clone(),
+        path_hash: entry.path_hash,
+        kind: entry.kind,
+        asset_hash: entry.asset_hash,
+        raw_bytes: entry.raw_bytes,
+        chunk_size: entry.chunk_size,
+        chunks: entry.chunks.clone(),
+    })
+}
+
+/// Clone one asset metadata entry by canonical logical path.
+pub fn FpakIndex.asset_by_path(index: FpakIndex, path: str) -> Option<FpakAssetEntry> {
+    let .Some(ordinal) = index.path_index.lookup(path) else { return .None }
+    index.asset_entry(ordinal)
+}
+
+/// True when `path` is present in a verified index.
+pub fn FpakIndex.has_path(index: FpakIndex, path: str) -> bool {
+    index.path_index.contains(path)
+}
+
+/// Read, decompress and verify one chunk of `path` using a verified index.
+pub fn FpakIndex.read_asset_chunk(
+    index: FpakIndex,
+    bytes: [u8],
+    path: str,
+    chunk_index: u32,
+    max_chunk_bytes: u64,
+) -> Vec<u8> fails { FpakError } {
+    if bytes.len() != index.total_bytes {
+        fail .CorruptStream { detail: "fpak.index_buffer_len" }
+    }
+    let .Some(entry) = index.asset_by_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let idx = chunk_index.to_u64()
+    if idx >= entry.chunks.len() {
+        fail .ChunkIndexOutOfBounds { chunk_index, chunk_count: entry.chunks.len().to_u32() }
+    }
+    let cid = entry.chunks[idx]
+    let .Some(row) = index.row_map.lookup(cid) else {
+        fail .ChunkNotFound { chunk_id: cid.to_hex() }
+    }
+    let expected_len = fpak_expected_chunk_raw_len(entry.raw_bytes, entry.chunk_size.to_u64(), idx)
+    if row.raw_bytes.to_u64() != expected_len {
+        fail .CorruptStream { detail: "fpak.chunk_stride_len" }
+    }
+    let data_slice = bytes[index.chunk_data_offset..(index.chunk_data_offset + index.chunk_data_len)]
+    let c_slice = data_slice[row.data_offset..(row.data_offset + row.stored_bytes.to_u64())]
+    let decoded = decode_fpak_chunk(c_slice, row.codec, row.raw_bytes, row.crc32c, row.id, max_chunk_bytes)?
+    if decoded.len() != expected_len {
+        fail .CorruptStream { detail: "fpak.chunk_stride_len" }
+    }
+    decoded
+}
+
+priv fn build_fpak_index(move meta: ValidatedFpakMetadata, total_bytes: u64) -> FpakIndex {
+    let path_index = Map.new<str, u64>()
+    for i in 0u64..meta.assets.len() {
+        path_index.insert(meta.assets[i].path.clone(), i)
+    }
+    FpakIndex {
+        total_bytes,
+        chunk_data_offset: meta.sb.chunk_data_offset,
+        chunk_data_len: meta.sb.chunk_data_len,
+        assets: move meta.assets,
+        path_index: move path_index,
+        row_map: move meta.row_map,
+    }
+}
+

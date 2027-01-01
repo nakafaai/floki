@@ -16,7 +16,7 @@ assert crest.scene.triangles[crest.sun_gain.len()].surface == .Liquid
 assert crest.foam_start == crest.sun_gain.len() && crest.foam.len() > 0
 ```
 
-For one exposure use `floki_render.spindrift_exposure(seconds)?`. The convenience function `floki_render.spindrift_scene(seconds)?` returns the [film scene](../pkg/gpu/film.blood) alone. It discards the separate sunlight multipliers and foam coverage.
+For one exposure use `floki_render.spindrift_exposure(seconds)?`. The convenience function `floki_render.spindrift_scene(seconds)?` returns the [film scene](../pkg/film/scene.blood) alone. It discards the separate sunlight multipliers and foam coverage.
 
 ## Bind the daylight
 
@@ -75,7 +75,7 @@ This is a reduced model. The long wave uses one transect. Spray, air pockets and
 
 ## Reproduce the controls
 
-Use Blood 0.0.26 from the repository root. Fetch the locked dependencies before the first frozen run.
+Use Blood 0.0.30 from the repository root. Fetch the locked dependencies before the first frozen run.
 
 ```sh
 blood pkg fetch

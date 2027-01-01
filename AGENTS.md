@@ -1,6 +1,6 @@
 # Working on Floki
 
-Use Blood 0.0.26 with the standard library from the same release. The [workspace](workspace.blood) lists all workspace packages in strict topological dependency order. The [lock](package.lock) records the source revision and content digest of each external package.
+Use Blood 0.0.30 with the standard library from the same release. The [workspace](workspace.blood) lists all workspace packages in strict topological dependency order. The [lock](package.lock) records the source revision and content digest of each external package. TLS code requires the `tls.Tls` capability and cryptographic operations require `crypto.Crypto`; Floki supplies the pre-alpha `tls.Unaudited` and `crypto.Unaudited` layers at its host and grant-issuer roots.
 
 ## Check a change
 
@@ -18,7 +18,8 @@ For a guide change, check the linked example against its source and run it when 
 
 - Keep data, simulation and rendering decisions in Blood. Prefer the standard library and pinned packages when their precision, units, validation and error semantics match. The [standalone Vulkan builder](scripts/compile_slang.blood) owns process execution. Update its Git blob pin in the source policy after reviewing changes. Keep host I/O at the edge.
 - Preserve the public `floki_core` clocks, seed stream, record layouts and `floki_math` double-precision camera conventions. Test independent expected values at cuts, overflow boundaries and projection edges.
-- Maintain `only_blood_sources: true` with zero native or shader source files (`legacy_files: []`). Review every change to package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, or `scripts/compile_slang.blood` against the [source boundary inventory](docs/source-boundary.md). Keep generated binaries, toolchain paths, credentials and machine-specific settings outside Git. Run device checks only with explicit access.
+- Keep runtime formats current only: 48-byte frame v2 records, Tide save schema 2, `visemeSchema` 2 for runtime speech, canonical EXR files with an explicit ACEScg profile, modern MCP 2026-07-28 with per-request metadata, current editorial verification without a profile flag, and Companion `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Explicit offline helpers (`migrate_visemes`, `decode_ap1_offline`) are not runtime defaults.
+- Maintain `only_blood_sources: true` with zero native or shader source files (`native_source_files: []`). Review every change to package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, or `scripts/compile_slang.blood` against the [source boundary inventory](docs/source-boundary.md). Keep generated binaries, toolchain paths, credentials and machine-specific settings outside Git. Run device checks only with explicit access.
 
 ## Blood style and size ratchet
 
@@ -31,5 +32,5 @@ Pre-existing files above `800` non-doc lines and pre-existing folders above `25`
 ### Folder shape and naming
 Organize internal splits in plain subfolders without fake subpackages. Fold `3+` `x_*` files into `x/`. Aim for `~15` non-test `.blood` files per folder and keep new or compliant folders at `<= 25`. Keep `util/`, `misc/`, `helpers/`, `common/`, `foo/foo.blood`, and 2-4 letter C-style file prefixes out of the tree.
 
-### Idiomatic Blood 0.0.26
+### Idiomatic Blood 0.0.30
 Keep `blood-lint.json` at `{"lexicon": true}` with zero warnings. Write explicit `pub` and `priv` visibility, `.len()`, leading-dot variants like `.Some(x)`, and `Owner.Companion` names without trailing semicolons. Prefer `Option<T>` and `std.NonMaxU32` over sentinels, keep `@derive(Copy)` at `<= 64 B`, and take read-only slice parameters (`[T]`, `[u8]`, `str`). Place `@budget(max_heap_allocs: 0)` only on `priv` test helpers and keep `*_tests.blood` free of `pub` declarations.
