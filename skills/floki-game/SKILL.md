@@ -6,7 +6,7 @@ version: 2
 
 # Floki game pipeline
 
-Version 2 skill for Blood 0.0.29 and the `floki game` CLI. Every command writes machine-readable JSON to stdout and diagnostics to stderr. Exit `0` is success, `1` is findings or failure, and `2` is usage error. No game command spawns a compiler, uploads to Steam, or opens a GPU window unless the host entry explicitly does so.
+Version 2 skill for Blood 0.0.30 and the `floki game` CLI. Every command writes machine-readable JSON to stdout and diagnostics to stderr. Exit `0` is success, `1` is findings or failure, and `2` is usage error. No game command spawns a compiler, uploads to Steam, or opens a GPU window unless the host entry explicitly does so.
 
 ## Recipes
 

@@ -4,7 +4,7 @@ The [Blood scene builder](../pkg/gpu/vk_frame_scene.blood) prepares the input to
 
 ## Prepare a frame
 
-Use Blood 0.0.29 and the locked packages. Choose the submission form by supplying the camera and its sidecars.
+Use Blood 0.0.30 and the locked packages. Choose the submission form by supplying the camera and its sidecars.
 
 | Submission | Camera | Surfaces | Lights |
 | --- | --- | --- | --- |

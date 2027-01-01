@@ -1,6 +1,6 @@
 # Play Tide Tower on Windows
 
-Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.29, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
+Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.30, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
 
 ## Build and launch
 

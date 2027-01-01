@@ -70,7 +70,7 @@ The host must supply truthful decoder observations and independently approved ha
 
 ## Focused checks
 
-With Blood 0.0.29 and the locked packages available, select only the mux tests.
+With Blood 0.0.30 and the locked packages available, select only the mux tests.
 
 ```sh
 blood --frozen check pkg/interop pkg/verify
