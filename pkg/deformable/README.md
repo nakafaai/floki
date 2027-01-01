@@ -56,6 +56,30 @@ This specimen has its own acceptance test. The larger S01 through S59 results in
 - **Tetrahedral soft bodies (`tet_soft.blood`):** 3D Stable Neo-Hookean FEM (`Young's modulus` Pa, `Poisson's ratio`, density `kg/m^3`, deformation gradient `F`, `J = det(F)`, shifted Lame parameters `mu`/`lambda`) with implicit projected-Newton integration, strict inversion protection (`det(F) > 0`), volume preservation, and `floki_sim_core` barrier contact + two-way `CouplingImpulse` emission on `PhysicsChannel.SoftBody`.
 - **Cosserat elastic rod hair and fur (`cosserat_hair.blood`):** unit-quaternion Cosserat rod segments with stretch/shear and Darboux bend/twist stiffness, kinematic moving root attachment, aerodynamic drag, wetness mass scaling, solid obstacle barrier contact, and two-way `CouplingImpulse` emission on `PhysicsChannel.Hair`.
 
+## Check curved fabric and strands
+
+Build [bending hinges](bend/hinges.blood) from oriented triangle pairs with material coordinates. Flat hinges use a rest-altitude stencil with constant stiffness, following the [isometric bending model](https://cims.nyu.edu/gcl/papers/bergou2006qbm.pdf). At curved hinges the squared normal chord measures change from the rest fold. The exact gradient includes the change in the edge frame. [Sparse blocks](bend/stiffness.blood) and the matrix-free product use the exact flat Hessian and a positive semidefinite Gauss-Newton approximation for curved hinges. A collapsed face invalidates the evaluation.
+
+[Winding queries](untangle/winding.blood) use signed solid angles near an oriented surface and area dipoles in the far field, following [Barill et al.](https://www.dgp.toronto.edu/projects/fast-winding-numbers/). A threshold of 0.5 assumes a closed, outward-oriented mesh. The device uses the magnitude of the exact winding for repair and checks the new side with a second sum.
+
+[Volino and Magnenat-Thalmann](https://doi.org/10.1145/1141911.1142007) minimize the length of intersection contours. Floki uses that length as an independent diagnostic. Its [local relaxation](untangle/contours.blood) pulls segment midpoints toward a length-weighted centroid and separates the two incident faces along their normal difference. This force approximates the recovery direction. It does not evaluate the exact length gradient or handle coplanar overlap.
+
+[Strand packing](hair/layout.blood) sorts by decreasing segment count with input order breaking ties. Supply root targets in original input order. The [binary64 reference](hair/reference.blood) projects stretch, shear, bend and twist, clamps against skin planes and applies Coulomb impulses to neighboring lanes. That adjacency models a bundle with known neighbors.
+
+The [flat stiffness product](bend/kernels.blood) subtracts the first corner's probe vector before applying the inverse altitudes. This cancels a shared translation before rounding the weighted terms. For rotation increments up to one radian the [strand kernel](hair/kernels.blood) evaluates the cosine and normalized sine of the half angle through eighth order. Small corrections then remain proportional to the rotation vector without dividing by its length.
+
+### Upload a fabric solve
+
+| Operation | Device inputs and result |
+| --- | --- |
+| [BendMesh.upload](bend/upload.blood) | Supply positions in m, a fixed probe and mobility in m/N. Each sweep evaluates gradients in N and a stiffness product before the position update. Zero mobility pins a vertex. Choose a stable step for the mesh. |
+| [WindingMesh.upload](untangle/upload.blood) | The fixed surface uses preorder subtree escapes. An exact signed check determines whether to project through the closest point by the requested clearance in m. The device checks the new side and reports the fast estimate separately. A query on the surface fails. |
+| [contour_upload](untangle/patch.blood) | Supply a local patch of at most 64 disjoint face pairs. Each sweep intersects them, links transverse cuts by metric distance, distributes the length-weighted shrink and separation forces and clamps each displacement. Check the remaining crossing length independently. |
+| [WarpLaneHair.upload](hair/upload.blood) | Supply a fresh bundle, one root target per strand and a drive. Each 240 Hz tick predicts drag and gravity, performs 12 projection passes with rest Darboux strain, integrates material frames and applies adjacent-lane friction. Root targets stay fixed after the first tick. One skin plane is optional. The existing [offline rod solver](cosserat_hair.blood) also integrates obstacle barriers at two Gauss points per segment and keeps the nodal landing brake. Those samples can detect contact between clear endpoints. They do not certify every continuous segment or implement arbitrary obstacle contact on the device. The rotational shear correction uses the multiplier crossed with the director, so a free frame rotates toward a displaced tip. |
+
+These are separate procedural operations. A bend relaxation sweep has no inertia or gravity. Point projection assumes a closed collider. Local contour relaxation cannot certify a global crossing-free sheet. The [rod implementation](hair/kernels.blood) uses [position and orientation based Cosserat rods](https://animation.rwth-aachen.de/media/papers/50/2016-SCA-Cosserat-Rods.pdf) with Floki's inverse inertia floor and finite compliance.
+
+
 ## Solve transverse cloth contact
 
 A [layer grid](layer.blood) tracks normal motion on registered material charts. Fixed folds and opposing panels share a contact normal. The solve preserves sheet ordering and limits stretch on each link. It assumes correspondence in the tangent plane, so it cannot model arbitrary sliding. The [device kernels](layer_kernels.blood) advance one tick at a time and preserve the last completed state across batches.

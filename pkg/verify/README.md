@@ -1,5 +1,7 @@
 # Media verification
 
+Verification reads files and reports findings using `.Fs` and `.Stdio`. Its [manifest](package.blood) forwards `allow_ffi` through the render dependency to the GPU driver. The verifier declares no native symbols.
+
 The verifier declares file and terminal access in its [manifest](package.blood). File operations read evidence and publish validated outputs. Command reports use the terminal. The [film direction package](../film_show/README.md) has neither capability and does not depend on this verifier.
 
 The [room check](preflight.blood) runs [`floki_graph.world.build_room`](../graph/README.md#build-a-room) twice, compares the results and reports the texture, prop and decal counts from the geometry audit.

@@ -28,11 +28,40 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
   order. It runs once even on ticks with no actions.
 - `digest` returns the 32-byte BLAKE3 of all gameplay-relevant state in a stable
   encoding. The player records one digest immediately after each step.
+- `present` receives the current state and a read-only [frame interval](playback.blood).
+  Return a [Frame](presentation.blood) with the picture and just that interval's audio.
 - `describe` returns the text to show initially and after each live step.
   Agent observations encode the same UTF-8 bytes as lowercase hex.
 
 The [tests](session_tests.blood) exercise two different state types. The
 [title package](../title/README.md) owns the plan, action and trace formats.
+
+## Drive a host
+
+Call `floki_player.start(spec, resources, level, seed, create)?` with the same
+factory as `play`. The player validates the plan and resource bindings before
+constructing the state. Call `session.frame()?` for the initial picture, then
+`session.advance(4, actions)?` and `session.frame()?` for each 60 Hz update.
+A host with a different cadence supplies the number of whole ticks due.
+Use absolute tick numbers in ascending order, with strictly increasing
+action IDs within each tick. The entire batch must fit in the requested
+interval and the level budget. Read `session.remaining()` before advancing.
+
+The [span](playback.blood) covers ticks from `first_tick()` up to but excluding
+`end_tick()`. Queue `samples()` stereo frames starting at `first_sample()` once,
+even if the view repaints several times. Four ticks span 800 sample frames.
+An empty PCM buffer means silence. Otherwise supply exactly two signed 16-bit
+values per sample frame, left then right. The initial picture has no audio.
+
+Paint the clear color, then up to 4,096 rectangles in order, then up to 4,096
+bytes of UTF-8 HUD text. Coordinates are normalized from the top left. Clip
+geometry before submitting it. The player rejects nonfinite coordinates,
+nonpositive extents, bounds outside the viewport and invalid audio lengths.
+A failed presentation leaves the simulation at the same tick.
+
+Use `session.recording()` and `session.trace_bytes()` to retrieve the
+same binary formats as `--record` and `--trace`. The [host tests](playback_tests.blood)
+compare every replayed tick with the original session.
 
 ## Play and record
 
@@ -70,6 +99,8 @@ quit
 | Command | Response |
 | --- | --- |
 | `observe` | `state tick=N state_blake3=HASH description_hex=HEX` for the current state, including tick zero. |
+| `frame` | Returns the current picture and the most recent tick's audio without consuming input or time. |
+| `step_frame` or `step_frame ID VALUE ...` | Uses the same input rules as `step` and returns a frame, including on the last tick. |
 | `step` or `step ID VALUE ...` | Advances one tick and returns the same state fields. Supply at most 16 pairs in strictly increasing ID order. |
 | `list` or `list OFFSET` | `levels offset=I total=N ids_hex=HEX,...` with up to 16 declared level IDs in order, starting at zero by default. |
 | `find ID` or `find_hex HEX` | `level index=I id_hex=HEX seed=S ticks=T world_key_hex=HEX world_sha256=HASH` for an exact match. These are the level defaults. Use lowercase UTF-8 hex from `list` for any ID. |
@@ -77,7 +108,7 @@ quit
 | `cancel` | Replies `cancelled ticks=N` and exits without writing either file, even after steps. |
 
 Tick numbers count completed steps. Only post-step digests enter the trace.
-At the tick limit the last `state` is followed immediately by `done` and the
+At the tick limit the last `state` or `frame` is followed immediately by `done` and the
 game exits without reading another command. To replay the example, use the
 same level and seed with `--ticks 2 --input session.actions --trace replay.trace`.
 
@@ -88,6 +119,29 @@ queries across all ticks and 1,048,576 action events. Agent mode accepts up to
 description before hex encoding. Unknown commands, unknown level IDs,
 invalid arguments and over-limit requests abort the session without saving.
 The title defines the meaning of each action ID.
+
+The [frame reply](agent_frame.blood) is one line, in this order.
+
+```text
+frame tick=N state_blake3=HASH first_sample=S samples=C clear=U32 rects_le_hex=HEX hud_hex=HEX pcm16le_hex=HEX
+```
+
+Colors are packed as 0xRRGGBBAA. The clear value uses unsigned decimal.
+Each rectangle occupies 20 bytes in little-endian order, with four binary32
+values for x, y, width and height followed by one packed u32. Decode the HUD
+as UTF-8 and audio as interleaved little-endian signed PCM16. Empty fields
+end at the equals sign. These commands return draw instructions and sample
+data. They do not open a window or an audio device.
+
+## Run a portable agent
+
+The starter's `portable.main` calls [floki_player.serve](agent.blood) with
+the same title, resources and state factory as the desktop entry. It starts
+at level zero with that level's seed. The entry requires only standard
+streams. A WASI Preview 1 host can run the command with no directory grants.
+Send the same [agent commands](#control-a-running-game) over stdin and read
+the same replies on stdout. Keep transcripts on the host if needed.
+Launch arguments, file recording and native devices belong to other hosts.
 
 ## Automate and replay
 
