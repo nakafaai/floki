@@ -239,6 +239,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 ## Verify resident solver histories
 
+The [volume fixture](press/fixture_tests.blood) packs 100 platen positions and checks all 300 dispatches. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/press` to check the plan, source pins and input controls. On Windows this includes offline shader compilation.
+
 The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_resident_tests.blood pkg/cli/torture_timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture_resident.blood) check every returned row. The [timeline](torture_timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.

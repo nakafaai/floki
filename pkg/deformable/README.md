@@ -32,7 +32,7 @@ Pass [PressSolid.upload](press/upload.blood) one pair of platen heights in metre
 
 The [serial reference](press/reference_tests.blood) compresses a 200 mm cube between two platens, optionally holds the top plane fixed, then releases it. It evaluates inertia, elastic strain and contact energy in double precision for each trial vertex. The [compression tests](press/compression_tests.blood) inspect each accepted sweep, compare the local derivative and curvature with finite differences, and measure volume, width and height independently. The reference runs only in tests.
 
-The [vertex block update](https://graphics.cs.utah.edu/research/projects/vbd/) uses the [stable Neo-Hookean energy](https://research.pixar.com/docs/2022.SiggraphCourses.KE.pdf#page=82) with shifted volumetric stiffness `λ + μ`. At rest a simple shear of size `γ` costs `μ γ² / 2` per unit volume. The determinant is affine in a single corner, so its second derivative vanishes in that block. The logarithmic guard below the determinant threshold and the two platen barriers contribute separate derivatives. The rest operator excludes the moving barriers.
+The [vertex block update](https://graphics.cs.utah.edu/research/projects/vbd/) uses the [stable Neo-Hookean energy](https://research.pixar.com/docs/2022.SiggraphCourses.KE.pdf#page=86) with shifted volumetric stiffness `λ + μ`. At rest a simple shear of size `γ` costs `μ γ² / 2` per unit volume. The determinant is affine in a single corner, so its second derivative vanishes in that block. The logarithmic guard below the determinant threshold and the two platen barriers contribute separate derivatives. The rest operator excludes the moving barriers.
 
 ## Resolve thin moving obstacles
 
