@@ -224,7 +224,7 @@ Built from a synced Blood `0.0.26` store into a temporary directory outside the 
 | Native desktop player (`floki-desktop-g6.exe`) | `blood --frozen --read-only-store build floki_desktop.main --release` | 25.27 s (`25,266 ms`)* | `1,735,680` | `1.655 MiB` (`1.736 MB`) | `2284b09997114eb021635205dce0a821635d87423d6f7831c862ed4ce8219486` |
 | WebAssembly cdylib (`floki_demo.wasm`) | `blood --frozen --read-only-store build floki_mobile_web --target wasm32-unknown-unknown --emit cdylib --opt z --lto full` | 4.55 s (`4,545 ms`) | `4,404` | `4.301 KiB` | `eb64b5febdca24c579591afb5e756b6d3dd7cb24e20c5fa53e39620559465fb5` |
 | Staged WebGPU shell (`export web-wasm`) | `floki export web-wasm examples/room.json <dir> --opt z --lto full` | 93.84 ms median | `9,942` (6 files) | `9.709 KiB` | manifest `17c2d5eec5146afd92d62cf64c7ab61ba7dd598d3289b30f4fb7899f94e6d896` |
-| Staged SteamPipe preview VDFs (`steam vdf`) | `floki steam vdf <spec.json> <dir>` (`preview: true`, `uploaded: false`, 2 OS depots) | 23.25 ms median | `2,774` (4 files) | `2.709 KiB` | manifest `5905c2d9ba9900a5aa0473f7e14bdb252db7684d15d74faec0efa199b18da261` |
+| SteamPipe preview, historical measurement | Two depots before the [current receipt format](../pkg/cli/README.md#generate-a-steampipe-preview) | 23.25 ms median | `2,774` (4 files) | `2.709 KiB` | manifest `5905c2d9ba9900a5aa0473f7e14bdb252db7684d15d74faec0efa199b18da261` |
 | **Combined player + WASM + WebGPU + SteamPipe preview bundle** | Sum of native desktop player + `.wasm` + WebGPU stage + preview VDFs | -- | **`1,752,800`** | **`1.672 MiB` (`1.753 MB`)** | `< 50 MB` (`96.5%` headroom) |
 | **All release binaries + staged packs combined** | Sum of CLI + desktop player + `.wasm` + WebGPU stage + preview VDFs | -- | **`11,092,192`** | **`10.578 MiB` (`11.092 MB`)** | `< 50 MB` (`77.8%` headroom) |
 
@@ -254,7 +254,7 @@ Measured per process invocation after one untimed warm-up run (host CPU at `34%`
 | `floki rain-audit` | 5 | `3,727.59 ms` | `4,212.60 ms` | `4,749.51 ms` | Elevated vs idle `f0e66b1` due to concurrent host CPU contention (`34%`) |
 | `floki helio <new-dir>` | 3 | `2,777.68 ms` | `3,299.07 ms` | `3,493.57 ms` | Exact pinned `manifest.json` SHA-256 `4efc8f50f94d65b3ea257e2e922310b70edfa4de9082dfb5e67a73acd69c3c01` (4/4 runs) |
 | `floki export web-wasm examples/room.json <dir> --opt z --lto full` | 3 | `77.82 ms` | `93.84 ms` | `125.36 ms` | `manifest_sha256` `17c2d5eec5146afd92d62cf64c7ab61ba7dd598d3289b30f4fb7899f94e6d896` (`9,942` B) |
-| `floki steam vdf <spec.json> <dir>` | 3 | `22.94 ms` | `23.25 ms` | `23.78 ms` | `manifest_sha256` `5905c2d9ba9900a5aa0473f7e14bdb252db7684d15d74faec0efa199b18da261` (`2,774` B, `preview: true`) |
+| SteamPipe preview before the receipt change | 3 | `22.94 ms` | `23.25 ms` | `23.78 ms` | `manifest_sha256` `5905c2d9ba9900a5aa0473f7e14bdb252db7684d15d74faec0efa199b18da261` (`2,774` B, `preview: true`) |
 
 ### Phase G6 Dual Proof Suite (`--engine native --release`, `BLOOD_NO_VERDICT_CACHE=1`)
 

@@ -1,0 +1,171 @@
+namespace floki_companion
+
+// Read one complete pair on a real HTTP connection. Leave the producer
+// waiting for more data, without asking it to drain or synthesizing End.
+priv fn interrupt_reader(port: u16, token: str, expected: floki_interop.FrameKey, remove: Option<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, AccessError, floki_interop.ViewportWireError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let socket = http.Socket.from_fd(move fd)?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 4000)
+    defer socket.close_before(deadline)
+    let auth = "Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer $token\r\n"
+    socket.write_all("GET /v1/s/lab/motion HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n$auth\r\n", deadline)?
+    let response = std.bytes.Bytes.new()
+    let chunks = http.ChunkedDecoder.new()
+    let wire = std.bytes.Bytes.new()
+    let decoder = floki_interop.ViewportDecoder.new()
+    let kinds = [floki_interop.ViewportKind.Config, .Frame, .Audio]
+    let next: u64 = 0
+    let offset: u64 = 0
+    let body: u64 = 0
+    while response.len() < 65536 && socket.read(mut response, 4096, deadline)? != 0 {
+        if body == 0 {
+            let .Some(end) = find_header_end_from(response.view_of(), 0) else { continue }
+            let head = std.text.from_utf8_slice(response.view_range(0, end)) ?? ""
+            if !head.starts_with("HTTP/1.1 200") { fail .Forbidden }
+            body = end + 4
+        }
+        let part = response.view_range(body, response.len())
+        if (chunks.feed(part, mut wire) ?? 0) != part.len { fail .Partial }
+        body = response.len()
+        while offset < wire.len() {
+            let .Some(record) = decoder.read(wire.view_of(), mut offset)? else { break }
+            assert next < 3 && record.header.kind == kinds[next] && record.metadata.key == expected
+            next += 1
+        }
+        // The last HTTP chunk delimiter may arrive separately from PCM.
+        if next == 3 && std.bytes.eq(response.view_range(body - 2, body), b"\r\n") {
+            assert offset == wire.len() && !chunks.is_done()
+            if remove is .Some(path) {
+                std.sys.Fs.remove(path)?
+                // The client is still reading. Shutdown must come from the host.
+                assert socket.read(mut response, 4096, deadline)? == 0
+            }
+            return
+        }
+    }
+    fail .Partial
+}
+
+priv layer RecoveryProbe(file: str): PictureSource
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, CompanionClock } {
+    fn run(shared: std.sync.Shared<std.sync.Mutex<Hub>>) {
+        let (port, identity, grant) = std.sync.Shared.with_mutex(shared, { mut hub =>
+            (hub.config.port, hub.scope(), hub.motion_grant() ?? "")
+        })
+        let raw = std.sys.Fs.read_text(file) ?? ""
+        let token = match try std.json.Cursor.new(raw).field("bearer") {
+            .Ok(field) => field.as_str() ?? "",
+            .Err(_) => "",
+        }
+        let .Ok(old) = try motion_pair(identity, 0) else {
+            assert false
+            return
+        }
+        let .Ok(late) = try motion_pair(identity, 1) else {
+            assert false
+            return
+        }
+        for epoch in 2u64..4 {
+            let .Ok(first) = try motion_pair(identity, 0, epoch) else {
+                assert false
+                return
+            }
+            assert std.sync.Shared.with_mutex(shared, { mut hub =>
+                if epoch == 3 {
+                    assert hub.motion_grant() == .Some(grant.clone())
+                    assert (try hub.begin_motion(grant, old, 65536)).err() == .Some(.Identity)
+                }
+                assert (try hub.begin_motion(grant, first, 65536)).is_ok()
+                if epoch == 3 {
+                    assert (try hub.publish_motion(late)).err() == .Some(.Identity)
+                    assert !hub.release_motion(2) && hub.motion_credit(2) == 0
+                }
+                hub.motion_active(epoch)
+            })
+            let remove: Option<str> = if epoch == 3 { .Some(file.clone()) } else { .None }
+            let result: Option<()> = try interrupt_reader(port, token, first.receipt.key, remove)
+            assert result.is_some()
+            for _ in 0..400 {
+                if std.sync.Shared.with_mutex(shared, { mut hub => !hub.motion_active(epoch) }) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert std.sync.Shared.with_mutex(shared, { mut hub =>
+                !hub.motion_active(epoch) && hub.motion_credit(epoch) == 0 &&
+                    hub.motion.reader.is_none() && hub.motion.queue.is_empty() &&
+                    (try hub.publish_motion(late)).err() == .Some(.Closed)
+            })
+        }
+        assert std.sync.Shared.with_mutex(shared, { mut hub => hub.motion_grant().is_none() })
+    }
+}
+
+test "a lost TCP reader stops its epoch and a fresh reader stops on grant removal" {
+    provide { std.sys.Host, std.os.Libc, CompanionClock.Live, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("grant")?
+        let options = ListenerOptions { motion: true, until_grant_removed: true, credential_file: file.clone(), role: .Playtester }
+        let (state, host) = test_companion_pair()?
+        let config = CompanionServerConfig { port: 0, mode: .HeadlessTest }
+        let result = provide { RecoveryProbe(file), std.sys.Stdio.Capture } {
+            serve_hub(config, move state, move host, options)?
+        }
+        assert result.ok && result.handled_requests == 2 && !std.sys.Fs.exists(file)?
+    }
+}
+
+test "grant removal retires the reader, outstanding pairs and authority at the stop tick" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("grant")?
+        let hub = test_hub(4781, false)?
+        let grant = hub.issue("player", .Playtester, .Hs256, 60)?.grant_id
+        hub.motion_recipient = .Some(grant.clone())
+        hub.review.operator_file = file.clone()
+        std.sys.write_text(file, "")?
+        assert !operator_stopped(mut hub, 0)
+        let identity = hub.scope()
+        hub.begin_motion(grant, motion_pair(identity, 0)?, 65536)?
+        hub.publish_motion(motion_pair(identity, 1)?)?
+        let conn = http.ConnId { slot: 1, gen: 3 }
+        let _ = open_motion(mut hub, conn, grant)?
+        let raw = std.bytes.Bytes.new()
+        assert pull_motion(mut hub, mut raw, 17) == .More
+        assert hub.motion.offset == 17 && hub.motion.queue.len() == 2
+        std.sys.Fs.remove(file)?
+        assert !operator_stopped(mut hub, 249)
+        assert operator_stopped(mut hub, 250)
+        // Inspect before a pull, a producer poll or reactor teardown can clean up.
+        assert hub.motion.queue.is_empty() && hub.motion.reader.is_none() && hub.motion.offset == 0
+        assert !hub_live(mut hub, grant, .Pixels) && hub.motion_grant().is_none()
+        assert pull_frame(mut hub, conn.raw(), mut raw) == .Abort && raw.len() == 17
+        assert !hub.motion_active(2) && hub.motion_credit(2) == 0
+        assert (try hub.publish_motion(motion_pair(identity, 2)?)).err() == .Some(.Closed)
+        assert (try hub.begin_motion(grant, motion_pair(identity, 0, 3)?, 65536)).err() == .Some(.Denied)
+    }
+}
+
+test "a swept motion grant cannot strand a pair when the operator stops" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hub = test_hub(4781, false)?
+        hub.review.operator_file = dir.join("absent")?
+        let expiry = provide { LeaseTestClock(100) } {
+            let grant = hub.issue("player", .Playtester, .Hs256, 1)?
+            hub.motion_recipient = .Some(grant.grant_id.clone())
+            let pair = motion_pair(hub.scope(), 0)?
+            hub.begin_motion(grant.grant_id, pair, 65536)?
+            grant.expires_ns
+        }
+        provide { LeaseTestClock(expiry) } {
+            hub.ledger.prune()?
+            assert !hub.ledger.tokens.contains(hub.motion.grant) && hub.motion.queue.len() == 1
+            assert operator_stopped(mut hub, 0)
+            assert hub.motion.queue.is_empty() && hub.motion.last.is_none()
+        }
+    }
+}

@@ -1,5 +1,7 @@
 # Tide Tower packages and Steam delivery checks
 
+For games authored in Blood, see [multi-platform SteamPipe previews](../pkg/cli/README.md#generate-a-steampipe-preview). The standalone `steam vdf` command accepts typed command arguments and writes KeyValues scripts and a text receipt. The package and replay commands below apply to Tide Tower.
+
 Use `floki steam` to prepare a Windows package and exercise the [Tide Tower simulation](tide-tower.md) on the CPU. The CLI treats executables and libraries as data. It runs the game code compiled into Floki, reads and writes local files, and returns JSON. It cannot start a process, load a Steam library, log in, select a branch, upload or publish.
 
 The [standalone CPU player](../pkg/cli/steam_entry.blood) has a separate entry point. Both entry points run the recorded route without a window or graphics device. A headless run always reports `offline: true` and `presents: 0`. Neither entry provides a Steam client. For a separate, interactive Windows build use the [desktop entry and packaging guide](../pkg/desktop/README.md). Its save and presentation receipts have their own format.

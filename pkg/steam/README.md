@@ -11,10 +11,25 @@
 
 ## Multi-OS SteamPipe `.vdf` Generator
 
-- `steampipe.blood`: Generates deterministic `app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf` KeyValues scripts (Windows x64, macOS arm64, Linux/Steam Deck x64).
-- Depots inherit the app-level `ContentRoot` cleanly when `content_root` is omitted (empty), emitting `"ContentRoot"` only on explicit per-depot overrides.
-- Records normalized per-file SHA-256 pins in `file_pins`, hashes them into `manifest_sha256`, and labels offline script digests (`payload_bytes_verified_on_disk: false`, `digest_scope: "vdf_scripts_and_declared_pins"`) honestly.
-- Enforces preview-by-default (`"Preview" "1"` unless `live_upload_authorized: true`), blocks `SetLive` in preview mode or on `"public"`/`"default"`/`"none"`, rejects path traversal, wildcards, quotes, braces, backslashes, `steam_appid.txt`, and `.pdb` symbols, and verifies every staged `.vdf` file on disk by SHA-256 readback.
+Use [`generate_steampipe_vdfs(spec)`](steampipe.blood) with a typed `AppBuildSpec` to produce a `SteamPipeManifest` in memory. It contains an `app_build_<appid>.vdf` and one `depot_build_<depotid>.vdf` per selected target. The supported targets are Windows x64, macOS arm64 and Linux/Steam Deck x64. A depot inherits the app's `ContentRoot` unless it specifies its own.
+
+The generator defaults to [SteamPipe preview mode](https://partner.steamgames.com/doc/sdk/uploading). Disabling preview requires `live_upload_authorized`. Preview mode forbids `SetLive`, and the generator always rejects the branch names `public`, `default` and `none`. File mappings reject traversal, wildcards, quotes, braces, backslashes, `steam_appid.txt` and `.pdb` symbols. Generation runs offline and never invokes SteamCMD.
+
+Use `write_steampipe_vdfs(spec, out_dir)` to stage the scripts in a new directory. It creates each file exclusively, reads it back without following a file link and checks its contents and SHA-256. It writes and verifies `steampipe.receipt` last. On failure, inspect any partial output and retry with a fresh directory.
+
+### Reading the receipt
+
+`steampipe_receipt(manifest)` returns the exact text stored in `steampipe.receipt`. Each line ends in LF, including the final line. Fields are separated by a single space. Fields ending in `_hex` encode UTF-8 bytes as lowercase hexadecimal, so the depot root `.` appears as `2e`.
+
+| Record | Contents |
+| --- | --- |
+| `steampipe` | Format, app ID, preview and upload status, payload verification status, digest scope, depot count and pin count |
+| `app` | Script filename, byte count and SHA-256 |
+| `depot` | Depot ID, target, script filename, byte count and SHA-256, in ascending depot ID order |
+| `pin` | Depot ID, local path, depot path and declared SHA-256, ordered by depot ID and then by both paths |
+| `manifest_sha256` | Full digest of the ordered script names and SHA-256 values plus declared pins |
+
+The receipt reports `uploaded=false` and `payload_bytes_verified_on_disk=false`. A pin records the caller's expected digest. The generator reads back only the scripts and receipt. Changing a pin changes the manifest digest even when both builds produce identical scripts.
 
 ## Running Tests
 
