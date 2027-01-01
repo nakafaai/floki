@@ -1,0 +1,140 @@
+namespace floki_film_host
+
+// Convert one diagnostic stream into the same local packet coordinates
+// emitted by a fresh encoder session. Keep errors in the packet evidence.
+priv fn fixture_gop(stream: floki_gpu.DxEncodedStream, index: u32, start: u64, count: u64)
+    -> floki_gpu.DxEncodedStream {
+    let packets = stream.metadata.packets
+    let base = packets[start].offset
+    let end = if start + count == packets.len() { stream.bytes.len() } else { packets[start + count].offset }
+    let metadata = stream.metadata.clone()
+    metadata.stream = index
+    metadata.frames = count.to_u32()
+    metadata.packets.clear()
+    for i in 0..count {
+        let p = packets[start + i]
+        p.frame = i.to_u32()
+        p.offset -= base
+        p.pts -= start * 1001
+        p.dts -= start * 1001
+        metadata.packets.push(p)
+    }
+    floki_gpu.DxEncodedStream { metadata, bytes: stream.bytes.slice(base, end) }
+}
+
+// The first red byte in render_fixture identifies the absolute picture.
+// Drain the real opaque frame source without acquiring any device.
+priv layer DiagnosticEncoder(streams: [floki_gpu.DxEncodedStream]): FilmDevice needs { FilmDevice } {
+    fn encode(request: floki_gpu.DxEncodeRequest, mut frames: floki_gpu.DxEncodeFrames)
+        -> floki_gpu.DxEncodeReport fails { floki_gpu.DxEncodeFailure } {
+        let start: u64 = 0
+        for i in 0..request.frames {
+            let .Some(a) = frames.rgba(0, i, request.extents[0]) else {
+                fail floki_gpu.DxEncodeFailure { cause: .InvalidRequest }
+            }
+            let .Some(b) = frames.rgba(1, i, request.extents[1]) else {
+                fail floki_gpu.DxEncodeFailure { cause: .InvalidRequest }
+            }
+            if i == 0 { start = a[0].to_u64() / 7 }
+            assert a.view_of() == b.view_of() && a[0].to_u64() == (start + i.to_u64()) * 7
+        }
+        let count = request.frames.to_u64()
+        let info = fixture_encoder()
+        let left = fixture_gop(streams[0], 0, start, count)
+        let right = fixture_gop(streams[streams.len() - 1], 1, start, count)
+        floki_gpu.DxEncodeReport {
+            adapter_index: info.adapter_index, device_id: info.device_id, luid: info.luid,
+            nvenc_max_version: info.nvenc_max_version, committed_bytes: info.committed_bytes,
+            streams: [move left, move right],
+        }
+    }
+    ..
+}
+
+priv fn publish_fixture(host: floki_film_show.FilmPlan, directory: str, out: str, codec: str,
+    source: DeliverSource, streams: [floki_gpu.DxEncodedStream]) -> FilmDeliverReport
+    needs { std.sys.Fs, floki_film_show.FilmShow } fails { floki_core.FlokiError, std.sys.IoError } {
+    provide { RefuseDevice(1), DiagnosticEncoder(streams) } {
+        deliver_publish(host, out, codec, 18, source, directory, 0)?
+    }
+}
+
+priv layer DriftingMix: floki_film_show.FilmShow needs { floki_film_show.FilmShow } {
+    fn audio(spec: floki_film.FilmSpec, span: floki_core.IndexRange) -> floki_audio.Pcm
+        fails { floki_core.FlokiError } {
+        let block = floki_film_show.FilmShow.audio(spec, span)?
+        if span.start >= 4804 {
+            block.samples[0] = std.f32.from_bits(std.f32.to_bits(block.samples[0]) ^ 1)
+        }
+        block
+    }
+    ..
+}
+
+test "delivery rejects drift in the second GOP and never publishes one codec alone" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "both", 3)?
+        for fault in ["audio", "time", "trailing", "fence", "drain", "offset", "idr"] {
+            let video = fixture_stream("hevc", 1)?
+            match fault {
+                "time" => video.metadata.packets[3].dts += 1,
+                "trailing" => video.bytes.push(0),
+                "fence" => video.metadata.packets[3].fence_value = 4,
+                "drain" => video.metadata.eos = false,
+                "offset" => video.metadata.packets[4].offset -= 1,
+                "idr" => video.metadata.packets[3].idr = false,
+                _ => (),
+            }
+            let streams: Vec<floki_gpu.DxEncodedStream> = [fixture_stream("h264", 0)?, move video]
+            let result = if fault == "audio" {
+                provide { DriftingMix } { publication_error(host, source, move streams)? }
+            } else {
+                publication_error(host, source, move streams)?
+            }
+            let expected = match fault {
+                "audio" => "film.deliver.source.audio",
+                "fence" | "drain" => "film.deliver.hardware",
+                _ => "film.deliver.mux.stream",
+            }
+            assert result == expected
+            assert !std.sys.Fs.exists("out")? && !std.sys.Fs.exists("out.staging")?
+        }
+    }
+}
+
+test "dual codec producer preserves the original packet receipts, exact MOV bytes and Annex B pins" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let streams: Vec<floki_gpu.DxEncodedStream> = [fixture_stream("h264", 0)?, fixture_stream("hevc", 1)?]
+        let report = provide { RefuseDevice(1), DiagnosticEncoder(streams.view_of()) } {
+            deliver_frames(host, "both", 3, 18, 0, "source", "out")?
+        }
+        assert report.delivery.movies.len() == 2 && std.sys.Fs.list("out")?.len() == 6
+        for i in 0..2 {
+            let record = report.delivery.movies[i]
+            let original = streams[i]
+            assert record.stream == original.metadata && record.encoder == fixture_encoder()
+            assert record.annex_bytes == original.bytes.len()
+            assert record.annex_sha256 == floki_verify.origin_digest(original.bytes.view_of())
+            let view = delivery_view(host.spec().delivery, 0, 6, record.codec, 3)?
+            view.stream = i.to_u32()
+            let packets = Vec.new<floki_interop.MuxPacket>()
+            for p in original.metadata.packets {
+                packets.push(floki_interop.MuxPacket {
+                    frame: p.frame, offset: p.offset, length: p.length, pts: p.pts, dts: p.dts,
+                    duration: p.duration, idr: p.idr,
+                })
+            }
+            let body = floki_interop.MuxStream { view, packets, bytes: original.bytes.clone(), eos: true }
+            let pcm = deliver_audio(view.sample_range()?)?
+            let mix = floki_interop.MovieMix { samples: pcm.samples }
+            let movie = floki_interop.mux_movie(move body, move mix)?
+            let bytes = std.sys.Fs.read(std.path.join("out", record.file))?
+            assert std.enc.hex_32(movie.verify(bytes.view_of())?) == record.sha256
+        }
+        assert verify_deliver_offline("out").ok && !std.sys.Fs.exists("out.staging")?
+    }
+}

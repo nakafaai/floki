@@ -1,0 +1,183 @@
+namespace floki_film_host
+
+// A track spans many encoder sessions. Only the packet evidence and mux
+// tables survive the current GOP. The spool holds canonical media bytes.
+priv struct DeliveryTrack {
+    priv view: floki_interop.MuxView
+    priv codec: str
+    priv path: str
+    priv writer: floki_interop.MuxWriter
+    priv packets: Vec<floki_gpu.DxEncodedPacket> = []
+    priv annex: u64 = 0
+}
+
+priv fn delivery_track(staging: str, camera: floki_interop.MuxView, codec: str, stream: u32)
+    -> DeliveryTrack fails { floki_core.FlokiError } {
+    let view = camera
+    view.stream = stream
+    view.codec = if codec == "h264" { .H264 } else { .Hevc }
+    let writer = floki_interop.MuxWriter.new(view, floki_interop.MUX_FILE_LIMIT) catch {
+        error => fail .Invalid { field: deliver_mux_field(error) }
+    }
+    DeliveryTrack { view, codec: codec.clone(), path: std.path.join(staging, "$codec.media"), writer }
+}
+
+priv fn encode_gop(source: DeliverSource, directory: str, start: u64, request: floki_gpu.DxEncodeRequest)
+    -> floki_gpu.DxEncodeReport needs { FilmDevice, std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let raster = source.view.extent
+    let pictures = Vec.with_capacity<Vec<u8>>(request.frames.to_u64())
+    for i in start..start + request.frames.to_u64() {
+        let frame = source.manifest.first_frame + i
+        let expected = source.ledger.entries[i].pixel_sha256
+        pictures.push(deliver_png(directory, frame, raster, expected)?)
+    }
+    let frames = floki_gpu.DxEncodeFrames.new(raster, move pictures) catch {
+        failure => fail .Invalid { field: deliver_frame_source_field(failure) }
+    }
+    let report = FilmDevice.encode(request, mut frames) catch {
+        failure => fail .Unsupported { feature: deliver_encode_field(failure) }
+    }
+    if frames.remaining() != 0 || !report.matches(request) {
+        fail .Unsupported { feature: "film.deliver.hardware" }
+    }
+    report
+}
+
+// Check the session-local packet before rebasing it. In particular a
+// malformed offset, timestamp or suffix must never disappear at a GOP cut.
+priv fn append_picture(mut track: DeliveryTrack, stream: floki_gpu.DxEncodedStream,
+    local: u64, base: u64, first_sample: u64, samples: [f32], mut scratch: std.bytes.Bytes)
+    fails { floki_core.FlokiError } {
+    let p = stream.metadata.packets[local]
+    let duration = track.view.fps_den.to_u64()
+    let last = local + 1 == stream.metadata.packets.len()
+    if p.frame.to_u64() != local || p.pts != local * duration || p.dts != p.pts ||
+        p.duration != duration || p.offset > stream.bytes.len() ||
+        p.length > stream.bytes.len() - p.offset ||
+        (last && p.offset + p.length != stream.bytes.len()) {
+        fail .Invalid { field: "film.deliver.mux.stream" }
+    }
+    let frame = track.packets.len()
+    let pts = frame * duration
+    let packet = floki_interop.MuxPacket {
+        frame: frame.to_u32(), offset: base + p.offset, length: p.length,
+        pts, dts: pts, duration, idr: p.idr,
+    }
+    let unit = stream.bytes.view_of()[p.offset..p.offset + p.length]
+    track.writer.append(packet, unit, first_sample, samples, mut scratch) catch {
+        error => fail .Invalid { field: deliver_mux_field(error) }
+    }
+    track.packets.push(floki_gpu.DxEncodedPacket {
+        frame: packet.frame, offset: packet.offset, length: p.length, pts, dts: pts, duration,
+        idr: p.idr, hw_encode_status: p.hw_encode_status, fence_value: p.fence_value,
+    })
+    track.annex += p.length
+}
+
+priv fn encode_tracks(host: floki_film_show.FilmPlan, source: DeliverSource, directory: str,
+    codecs: [u32; 2], qp: u32, adapter: u32, mut tracks: Vec<DeliveryTrack>,
+    first: std.os.Fd, second: std.os.Fd) -> FilmDeliveryEncoder
+    needs { std.sys.Fs, FilmDevice, floki_film_show.FilmShow }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let view = source.view
+    let encoder: Option<FilmDeliveryEncoder> = .None
+    let scratch = std.bytes.Bytes.new()
+    let samples = Vec.new<f32>()
+    let start: u64 = 0
+    while start < source.manifest.frames {
+        let count = std.num.min(view.gop.to_u64(), source.manifest.frames - start)
+        let request = floki_gpu.DxEncodeRequest {
+            allow_hardware: true, adapter_index: adapter, codecs,
+            extents: [view.extent, view.extent], fps_num: view.fps_num, fps_den: view.fps_den,
+            frames: count.to_u32(), gop: view.gop, qp, timeout_ms: HOST_TIMEOUT_MS,
+            budget: floki_gpu.Budget { limit_bytes: 2147483648, current_bytes: 0, reserve_bytes: 0 },
+            output_limit_bytes: 2147483648,
+        }
+        let report = encode_gop(source, directory, start, request)?
+        let info = deliver_encoder(report)
+        match encoder {
+            .None => encoder = .Some(info),
+            .Some(previous) => if previous != info {
+                fail .Unsupported { feature: "film.deliver.hardware" }
+            },
+        }
+        let bases = [tracks[0].annex, if tracks.len() == 2 { tracks[1].annex } else { 0u64 }]
+        for j in 0..count {
+            let frame = source.manifest.first_frame + start + j
+            let span = host.clock().frame_samples(frame)?
+            samples.clear()
+            let digest = visit_frame_audio(host.spec(), span) { block =>
+                for value in block.samples { samples.push(value) }
+            }?
+            if digest != source.ledger.entries[start + j].audio_sha256 {
+                fail .Invalid { field: "film.deliver.source.audio" }
+            }
+            for track in mut tracks {
+                let i = track.view.stream.to_u64()
+                append_picture(mut track, report.streams[i], j, bases[i], span.start, samples, mut scratch)?
+                if i == 0 { std.sys.Fs.write_all(first, scratch.view_of())? }
+                else { std.sys.Fs.write_all(second, scratch.view_of())? }
+            }
+        }
+        start += count
+    }
+    let .Some(session) = encoder else { fail .Invalid { field: "film.deliver.frames" } }
+    session
+}
+
+// Scope linear descriptors to the producer, including failures opening
+// the second output. Capture identity before closing each private file.
+priv fn spool_media<T>(path: str, produce: std.os.Fd -> T fails E) -> (T, std.sys.FileId)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, E } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let result = {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        let value = produce(fd)?
+        std.sys.Fs.sync(fd, .Stable)?
+        let stat = std.sys.Fs.stat_fd(fd)?
+        let .Some(id) = stat.file_id() else { fail .Invalid { field: "film.deliver.mux" } }
+        (value, id)
+    }
+    std.sys.Fs.close(move fd)?
+    result
+}
+
+priv fn stage_movies(host: floki_film_show.FilmPlan, staging: str, stage_id: std.sys.FileId,
+    source: DeliverSource, directory: str, codec: str, qp: u32, adapter: u32)
+    -> (Vec<FilmDeliveryMovie>, Vec<std.sys.Stat>)
+    needs { FilmDevice, floki_film_show.FilmShow, std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let .Some(codecs) = deliver_codec_ids(codec) else { fail .Invalid { field: "film.deliver.codec" } }
+    let tracks = Vec.new<DeliveryTrack>()
+    tracks.push(delivery_track(staging, source.view, if codec == "both" { "h264" } else { codec }, 0)?)
+    if codec == "both" { tracks.push(delivery_track(staging, source.view, "hevc", 1)?) }
+    let path = tracks[0].path.clone()
+    let ((encoder, right), left) = spool_media(path) { first =>
+        if tracks.len() == 1 {
+            let info = encode_tracks(host, source, directory, codecs, qp, adapter, mut tracks, first, first)?
+            let missing: Option<std.sys.FileId> = .None
+            (info, missing)
+        } else {
+            let other = tracks[1].path.clone()
+            let (info, id) = spool_media(other) { second =>
+                encode_tracks(host, source, directory, codecs, qp, adapter, mut tracks, first, second)?
+            }?
+            let present: Option<std.sys.FileId> = .Some(id)
+            (info, present)
+        }
+    }?
+    let movies = Vec.new<FilmDeliveryMovie>()
+    let stored = Vec.new<std.sys.Stat>()
+    for track in move tracks {
+        if delivery_stage_id(staging) != .Some(stage_id) { fail .Invalid { field: "film.deliver.staging" } }
+        let id = if track.view.stream == 0 { left } else {
+            let .Some(value) = right else { fail .Invalid { field: "film.deliver.mux" } }
+            value
+        }
+        let (movie, stat) = stage_track(staging, source, move track, id, qp, encoder)?
+        movies.push(move movie)
+        stored.push(stat)
+    }
+    (movies, stored)
+}
