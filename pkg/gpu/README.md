@@ -461,7 +461,7 @@ The [solver catalog](solver/catalog.blood) selects a layout from the kernel fami
 
 ## Plan and verify solver dispatches
 
-The [volume press](press/schedule.blood) admits the 125-node specimen from [the deformation guide](../deformable/README.md#check-a-volume-press). Each tick dispatches eight-color relaxation, nine parallel Schwarz solves and a shared line search. The [reader](press/receipt.blood) checks the tick, platen clearance and skin against the committed nodes. `SolverPlan.inspect_dxil` compiles the sealed program and checks every pass against reflection without opening a device.
+The [volume press](solver/press.blood) admits the 125-node specimen from [the deformation guide](../deformable/README.md#check-a-volume-press). Each tick [dispatches](press/schedule.blood) eight-color relaxation, nine parallel Schwarz solves and a shared line search. The [reader](press/receipt.blood) checks the tick, platen clearance and skin against the committed nodes. Press, rigid contact and rod plans all require complete tick histories. `SolverPlan.inspect_dxil` compiles the sealed program and checks every pass against reflection without opening a device.
 
 [Solver plans](solver/dispatch.blood) own the initial bytes, shader source, ordered dispatches, bindings and readback ranges for one submission. Use `solver_sentinel(target, false, budget)` with `.Dxil` or `.MetalSource` to exercise 67 nonzero integers in two groups of 64. Each lane squares one value, reads its mirror and adds a lane term. The destination starts filled with `0xa5`. The control with `altered = true` changes the multiplier on the mirrored term from 17 to 19.
 

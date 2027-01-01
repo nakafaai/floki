@@ -249,7 +249,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 ## Verify resident solver histories
 
-The [volume fixture](press/fixture_tests.blood) packs 100 platen positions and checks all 300 dispatches. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/press` to check the plan, source pins and input controls. On Windows this includes offline shader compilation.
+The [volume fixture](press/fixture_tests.blood) checks a 100-tick specimen height trial and a 101-tick platen gap trial. Each tick uses three dispatches. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/press` to check both plans, source pins and input controls. On Windows this includes offline shader compilation.
 
 With an explicitly reserved adapter, run `blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/press/device_tests.blood`. The [stroke checks](../deformable/README.md#inspect-the-embedded-stroke) require every generation, an accepted Schwarz correction and full compression, hold and rebound measurements. The plan budget is 16 MiB.
 

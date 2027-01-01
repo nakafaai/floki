@@ -38,11 +38,20 @@ The [vertex block update](https://graphics.cs.utah.edu/research/projects/vbd/) u
 
 The [resident program](press/program.blood) uses [eight-color vertex relaxation](press/relax.blood) followed by [a two-level correction](press/correction.blood). Each sweep minimizes one vertex block at a time within its contact and determinant barriers. Vertices of a color share no element. All nine systems use the residual at the end of the last sweep. The common step halves at most 24 times and must decrease the full potential by the Armijo margin of 0.0001 times the predicted decrease. A rejected correction leaves the relaxed state intact.
 
-The [device fixture](../cli/press/device_tests.blood) uses 125 nodes, 320 tetrahedra and eight skin vertices. At 240 Hz the top plane travels from 201 to 53 mm in 48 ticks, stays there for four ticks and returns in 48 ticks. Each leg follows the cubic `3t² - 2t³` on the unit interval so the platen stops before reversing. Each tick allows 24 color sweeps. The lower plane remains at negative 1 mm. The target specimen height is 50 mm. The plane gap includes the contact margins.
+The [two device trials](../cli/press/device_tests.blood) use the same 200 mm cube with 125 nodes, 320 tetrahedra and eight skin vertices. At 240 Hz the top plane closes in 48 ticks, holds for four ticks and returns in 48 ticks. Each leg follows the cubic `3t² - 2t³` on the unit interval so the platen stops before reversing. Each tick allows 24 color sweeps.
+
+| Trial | Platen motion | Contact band on each face | Observations |
+| --- | --- | --- | --- |
+| Specimen height | Bottom at −1 mm, top from 201 to 53 mm and back | 2 mm | 100 ticks, full compression at ticks 48 through 52 |
+| Platen gap | Bottom at 0 mm, top from 200 to 50 mm and back | 1 mm | 101 ticks including the starting position, full compression at ticks 49 through 53 |
+
+The first trial targets a **50 mm specimen height** at a **54 mm platen gap**. On [the original D3D12 run](https://github.com/nakafaai/floki/commit/11dac2dd76ee56bdf3a5cdf1cff9c8a66fd90c68), the height ranged from 50.765 to 50.789 mm at ticks 48 through 52. This measures the difference between the highest and lowest node elevations.
+
+The second trial checks the [ADR 0004 platen command](../../docs/adr/0004-gpu-unified-physics.md#implementation-and-acceptance-order) independently. It uses a narrower activation band so the 50 mm gap can accommodate two positive contact clearances within the same 2 mm specimen height tolerance. The [input checks](../cli/press/fixture_tests.blood) compare each packed coordinate with its binary32 reference and reject even a one-bit change during the hold. The 50 mm command is stored in metres as binary32 `0.05`, equivalent to approximately 50.000000745 mm. Both trials check that each face is inside its contact band during full compression and that height plus both measured clearances equals the actual gap.
 
 After the backend verifies the completion, [PressSolid.observe](press/observation.blood) multiplies each uploaded matrix by the measured solution in double precision. Each residual norm must be at most `0.00001 + 0.001 × ‖rhs‖₂`. The reader reconstructs the rigid lift and patch sum and checks both position and velocity integrated over one tick to 1 micrometre. Every determinant must be positive. During the hold, height error must stay below 2 mm, volume error below 5% and minimum determinant above 0.5. The middle layer must exceed 500 mm and 1.5 times the wider end. Both shoulders must exceed 1.25 times that end. Release requires more than 150 mm of height, more than 2.5 times the compressed height, less than 3% volume error and minimum determinant above 0.5.
 
-This specimen has its own acceptance test. The larger S01 through S59 results in the [device matrix](../../docs/benchmarks.md) use the separate tetrahedral dynamics recipe.
+These two trials have their own acceptance tests. The larger S01 through S59 results in the [device matrix](../../docs/benchmarks.md) use the separate tetrahedral dynamics recipe. The [960-tick sliding gallery](../cli/showcase_tile_press.blood) uses a narrower specimen and different boundary conditions.
 
 ## Resolve thin moving obstacles
 
