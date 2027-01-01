@@ -318,6 +318,13 @@ floki game package . out package-win --target windows-x64 --launch game.exe --bu
 
 [Packaging](game/package_cmd.blood) accepts a project directory or its `game.plan` file, a staging directory and a new destination. Both forms verify the source and lock digest at the project root. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. The build receipt selects the declared target. An explicit `--target` must match it. It checks the platform format and matches title, plan, target, launch path, size and digest to the trusted receipt.
 
+For a desktop title with [file bindings](../player/README.md), stage each
+declared `assets/` file relative to the launch file. For example, a launch
+path of `bin/game` and key `assets/tiles.r8` require `bin/assets/tiles.r8`.
+The packager checks the spelling, type, size and digest against the plan
+before creating the destination. Additional data files are inventoried
+separately. Their presence alone does not make them title resources.
+
 Keep the stage unchanged during packaging. The [staging writer](game/staging.blood) checks the identity of the stage and destination directories, verifies each file copied to `payload/` and reopens `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt` to check them against the scanned entries and build. A successful report still has `launch_verified=false`. The command never executes the payload.
 
 `--store local` produces the directory alone. `--store itch` also creates a deterministic [game.zip](game/archive.blood) from the contents of `payload/`. Paths are relative to the ZIP root. The launch file has Unix mode `0755`, other files have `0644`. The archive contains only game files. The writer stores entries without compression and supports up to 512 MiB of payload per ZIP. It reopens every entry, checks its metadata and bytes, and prints `archive_sha256` and `archive_verified=true`. Extract the ZIP to an empty folder and run the verified launch path on the matching OS before distribution.
