@@ -72,12 +72,32 @@ Canonical digests use deterministic `std.json.encode` field order followed by `s
 - `PARITY_SCHEMA = 1`, `CANONICAL_FILE_MAX = 256`.
 - `bytes_sha256(bytes)` returns the lowercase SHA-256 hex digest of raw bytes.
 - `CanonicalFrame { file, png_sha256, rgba_sha256 }` pins one encoded file and its decoded RGBA8 pixels. `CanonicalManifest { tick, frames }` is the ordered frame set shared by baseline manifests and candidate results. Its JSON shape is `{"tick":...,"frames":[{"file":...,"png_sha256":...,"rgba_sha256":...}]}`.
-- `CanonicalIssueKind` with stable dotted field names; `CanonicalIssue { kind, frame }` names the offending manifest entry or uses the maximum u64 for manifest-level issues. `CanonicalManifest.validate()`, `CanonicalManifest.check()`, and `CanonicalManifest.digest()` cover frame order, unique file labels, and digest formats.
+- `CanonicalManifest.validate()` returns `CanonicalIssue` entries for an empty set, invalid or duplicate labels and malformed digests. `check()` fails on the first issue. `digest()` hashes the ordered JSON encoding.
 - `CanonicalManifest.decode(bytes)` decodes and validates a manifest or candidate result JSON document. `CanonicalManifest.decode_pinned(bytes, expected_sha256)` checks the raw byte pin before decoding, so a pin is never inferred from the manifest.
 - `Rgba8Frame { width, height, pixels }` is one tightly packed top-down RGBA8 frame. `Rgba8Frame.check()` validates positive extents up to 8192 and the exact pixel byte length; `Rgba8Frame.digest()` hashes the raw pixel bytes.
 - `ParityBound { max_lsb }` defaults to zero, exact RGBA8 parity; `ParityBound.exact()` returns that default. `FrameDiff { bound_lsb, max_lsb, changed_pixels, changed_samples, first_pixel, first_channel }` and `FrameDiff.passed()` report one channel-wise comparison, including alpha.
 - `compare_rgba8(reference, candidate)` and `compare_rgba8_at(reference, candidate, bound)` compare two RGBA8 frames. `compare_canonical_frames(manifest, reference, candidate)` and `compare_canonical_frames_at(manifest, reference, candidate, bound)` compare manifest-bound frame sets and require reference frames to match the manifest `rgba_sha256` digests.
 - `FrameParity` is one manifest-bound frame row with both digests, observed difference counts, first differing pixel and channel, and pass state. `ParityReport { schema, tick, manifest_sha256, bound_lsb, frames }` exposes `ParityReport.passed()` and `ParityReport.digest()`.
+
+#### Verify rendered frames one at a time
+
+Start with `let run = floki_film.CanonicalParity.start(manifest_bytes, reviewed_sha256)?`. Supply the independently reviewed pin for the original JSON bytes. The report's `manifest_sha256` identifies the canonical JSON encoding, which can differ from the original whitespace.
+
+For each rendered frame, pass its actual tick and filename from the render schedule, the reference PNG bytes and the candidate `Rgba8Frame`. The [host PNG decoder](../interop/png.blood) can supply the reference pixels in a callback.
+
+```blood
+run.push(tick, file, png, candidate, { bytes =>
+    let codec = floki_interop.PngCodec {}
+    let image = codec.decode(bytes)?
+    floki_film.Rgba8Frame {
+        width: image.extent.width, height: image.extent.height, pixels: image.pixels,
+    }
+})?
+```
+
+The [verifier](parity.blood) checks the tick, next label and encoded digest before decoding. It checks the decoded reference digest, both layouts and matching dimensions, then compares every RGBA sample at zero LSB. Release the images after each call. A malformed input, decoder failure or extra frame invalidates the run. A pixel difference records a failed row so the remaining frames can still be measured.
+
+Call `let report = run.finish()?` after the last frame. Missing frames fail here. Require `report.passed()` for exact parity and inspect the [tests](parity_tests.blood) for the diagnostic fields. The batch functions above accept already decoded, positionally ordered inputs and cannot verify encoded bytes or candidate labels.
 
 ### `benchmark.blood`
 
@@ -158,7 +178,7 @@ The contract types and validators are written from scratch in Pure Blood 0.0.30 
 - Receipt backends are 1 through 64 printable ASCII bytes with no whitespace or control bytes. Shot IDs must be non-blank. Sample counts are 1 through 65536. Exposure strata are 1 through 16 with `stratum < strata`.
 - Receipt tick and sample ranges must be nonempty with `start < end`. Shot and delivery frame ranges require `frames > 0` and must not overflow u64 when added to `first_frame`.
 - Delivery manifest ranges require `frames > 0` and must not overflow u64. Ledger entries must be strictly ascending, unique, and contiguous from the first entry; verification also requires completeness over the manifest range and matching pixel and audio rollups.
-- Digest checks validate format and equality only. An all-zero 64-character lowercase hex string passes format validation. No signature, provenance, or content verification is performed by this package.
+- Digest format checks accept any 64 lowercase hexadecimal digits. Canonical verification hashes the supplied bytes against the pins. The host owns the trusted source of those pins and the image decoder.
 - Receipts are not cross-checked against `FilmSpec` clock partitions in this milestone; hosts derive tick and sample ranges from the schedule before constructing a receipt.
 - Canonical manifest file labels are 1 through 256 printable ASCII bytes with no whitespace, slash, backslash, or dot-only name. RGBA8 frames allow positive extents up to 8192 and require exactly `width * height * 4` pixel bytes. Parity compares all four channels including alpha; a nonzero bound must be supplied explicitly and cannot be inferred from digest equality.
 - Benchmark plans require exactly five scenes, each kind once, matching deterministic IDs, even positive extents up to 8192, a consistent rate and 240 Hz tick, and sample budgets within receipt limits. Receipts pin the plan digest and require equal output and replay digests; timing values are supplied by a host and never measured by this package.
