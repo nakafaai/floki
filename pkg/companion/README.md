@@ -73,6 +73,7 @@ The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It r
 | `GET /v1/sessions` | Authorized scope, revision, cursor, read-only state and optional stream origins. |
 | `GET /v1/s/{session}/snapshot` | Binary PNG, receipt and image digest. Returns 204 before publication. |
 | `GET /v1/s/{session}/media` | [Wire v1](../interop/README.md#media-records-v1) Config, Still and End records. HTTP/1.1 uses chunked transfer. |
+| `GET /v1/s/{session}/motion` | One grant-bound HTTP/1.1 reader for timed H.264 and stereo PCM using the same FLVP v1 records. Only an embedded native producer can open a stream. |
 | `GET /v1/s/{session}/events` | SSE with a decimal `Last-Event-ID` or initial `?cursor=`. A gap emits `reset`. Describe the session again. |
 | `POST /v1/s/{session}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin` and `ticket` operations. |
 
@@ -81,6 +82,18 @@ The optional [stream listeners](stream_ports.blood) each have two workers and se
 - [WebSocket](websocket.blood) uses the same control path on `--control-port`. First request `{"op":"ticket"}` by authenticated POST. Offer `floki.v1` and the single-use 15-second ticket as the two subprotocols. Only `floki.v1` is echoed. The server verifies the stream authority and original page origin, declines all extensions, requires client masking and handles continuation, ping, pong and close.
 - [HTTP/2](h2_media.blood) requires TLS and negotiated `h2` on `--media-port`. The two bodyless GET routes serve snapshots and media. Each connection supports eight streams. Only send up to available flow credit. A receiver must release the credit after consuming the bytes.
 - [Controls](control_lease.blood) bind to the exact observed key and lease epoch. The first input sequence is 1. Gaps, queue and rate denial, loss of focus, revocation, timeout, reload and disconnect release controls. Drain `take_reset` before accepting new actions. A game host supplies its allowed actions. The inspector alone has no game action list.
+
+## Local motion from a native host
+
+Use [serve_hub](listener.blood) with a trusted `PictureSource`, `motion: true`, `role: .Playtester`, a fresh private credential file and `until_grant_removed: true`. Keep still review and the optional side listeners off. The source runs on its owner's thread. Its return shuts down the listener. The CLI still reviewer does not enable this profile.
+
+1. Get `Hub.scope()` and `Hub.motion_grant()` from the shared hub. The latter selects the recipient. The reader must independently authenticate with the actual grant. Stop when the grant disappears. The native host owns adapter admission, HUD composition, fences, capture and encoder retirement.
+2. Assign a [FrameKey](../interop/viewport.blood) to the finished picture. The [game frame](../player/presentation.blood) describes draw commands and PCM before composition. A simulation digest cannot identify the finished image. Use a fresh epoch above previous pictures and increment the sequence once per new exposure.
+3. Outside the hub mutex, call [MotionSample.stage](motion/sample.blood) with the picture receipt, [DxFrameEncoder.encode_frame](../gpu/dx_frame_video_encode.blood) packet, initialized output prefix, absolute stereo sample range and authorized interleaved PCM16. Use integer rates dividing 240, with encoder frame zero aligned to game tick zero. At 30 fps advance eight ticks per picture. The first span owns stereo pairs `[0, 1600)`. Pass silence as an empty slice only for a complete interval. Skip zero-duration observations and redraws.
+4. Call [Hub.begin_motion](motion/stream.blood) with the selected grant, an IDR pair and a queue budget of at most 10 MiB. The reader receives Config, paired Frame and Audio records, then End on a clean drain. The configuration ID encodes the SPS profile, compatibility and level as `avc1-XXXXXX`. Video time uses the slot rate and audio time uses 48 kHz. Both records carry the same frame key.
+5. Check `motion_credit(epoch)` before encoding and submit each contiguous pair with `publish_motion`. At most two pairs can be pending. Zero credit pauses admission. Retry the same pair on pressure or release and restart on an IDR with a new epoch. Call `drain_motion` to finish. Bound the wait for `motion_active(epoch)` to clear before returning from the source, or call `release_motion` to abort. Grant withdrawal, disconnection and invalidation stop delivery. HTTP accepting End does not establish client playback.
+
+The [loopback test](motion/loopback_tests.blood) exercises the real reactor with [header and PCM fixtures](motion/stream_tests.blood). It establishes record order, timing and transport. Browser playback, physical audio synchronization and finished game capture require separate device evidence.
 
 ## Producer and recovery
 
