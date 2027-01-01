@@ -112,6 +112,10 @@ Call `let report = run.finish()?` after the last frame. Missing frames fail here
 - `BenchmarkTiming { setup_ns, work_ns, readback_ns, resolve_ns, total_ns }` holds monotonic host-measured spans; stage values are zero when unused, their checked sum cannot exceed `total_ns`, and no wall-clock date or device handle is stored.
 - `BenchmarkReceipt { schema, plan_sha256, backend, scene, samples_per_pixel, output_sha256, replay_sha256, timing, peak_memory_bytes }` is one scene measurement pinned to a plan. `BenchmarkReceipt.validate_for(receipt, plan)`, `check_for(receipt, plan)`, and `digest()` validate schema, plan digest, backend label token, scene and sample agreement, digest format, deterministic replay equality, timing order, and positive peak memory. The contract never runs a scene, opens a timer, or creates a receipt.
 
+### Linear reference manifest
+
+The [schema 2 LinearReference](linear.blood) is shared by the [CPU chart writer](../film_host/reference.blood) and the [offline comparator](../cli/linear/comparison.blood). Its required `subject` is either `Workload { scene }` or `Calibration { slot, inputs_sha256 }`. Only the first identifies a benchmark workload. The second borrows the slot's clock and sample budget and binds the reviewed [LinearChartInputs](linear.blood) digest to the RGB plane. Both require an independent manifest pin. The comparator rejects schema 1 and missing subjects.
+
 ## Example
 
 ```blood

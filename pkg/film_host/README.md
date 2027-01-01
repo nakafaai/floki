@@ -46,6 +46,19 @@ The output contains only `beauty.f32`, `moments.f32` and `receipt.json`. Supply 
 
 Run the [CPU publication tests](linear_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/film_host/linear_tests.blood` after the workspace check. They decode tagged readbacks, combine two strata, inspect every output component and exercise failures in memory.
 
+## Publish a CPU calibration reference
+
+Use the [reference writer](reference.blood) for a static, axis-aligned coplanar emissive chart with a black environment, perpendicular normals, no directional lights and at most 4096 nonoverlapping triangles. Adjacent faces may share edges. This is the common case where the [CPU camera transport](../render/transport/chart.blood) and the [FilmPath shader](../gpu/film_path/shader.blood) agree on the source of light. CPU transport scatters light between surfaces and supports point and disk emitters. FilmPath adds an ambient term and unshadowed directional lighting. The writer rejects inputs outside the chart contract before creating any files.
+
+1. Choose a rendering slot for its canonical clock, raster, seed and sample budgets. Use the same offline request and scene for review, CPU generation and any subsequent candidate capture. The slot does not certify that a chart depicts coated glass, skin, hair or a simulated volume. Keep all four ADR 0006 workloads separate and unapproved until their own references exist.
+2. The reviewer inspects the actual scene and request, calls `floki_film_host.linear_chart_inputs(kind, request, scene)?` and independently retains the canonical JSON and its `digest()`. This SHA-256 covers the complete benchmark plan, selected slot, scene digest, offline path digest including camera and shutter, CPU transport, sampling and radiance conventions. Record the reviewed source revision alongside it. Supply the trusted input pin separately from the render inputs.
+3. Call `floki_film_host.export_linear_reference(directory, kind, request, scene, inputs_sha256)?` with that pin and a fresh directory in a trusted parent. Reserve `DIRECTORY.staging`. This public entry point uses frame 12, tick 96, 1920 × 1080 and 4096 CPU samples per pixel. The offline candidate plan keeps its 64 samples. A full export is expensive. Use the reduced tests below for development.
+4. Retain the returned `LinearChartExport` with the review record. The [schema 2 manifest](../film/linear.blood) embeds the input pin and schedule slot in a `Calibration` subject. The reviewer must independently approve the manifest for calibration. Run `linear-compare calibration` with the trusted `--inputs-sha256`, `--reference-sha256` and `--receipt-sha256` pins in the [documented order](../cli/README.md#compare-a-linear-film-frame). A workload command rejects this manifest even when all file hashes match.
+
+The writer traces each sample with `shade_camera`, using clear space, one fresh trial, six bounces, roulette from bounce three and no history. The static scene and thin lens use a continuous sample sequence across equal shutter strata. Unit-exposure linear AP1 means accumulate in binary64. The host writes up to 4096 RGB pixels per block as little-endian binary32, with no view transform, clamp or denoise. It syncs and closes both files, verifies their identities, lengths and digests, then promotes the directory containing only `reference.f32` and `reference.json`. Keep the original export separate when assembling the [comparison directory](../cli/README.md#compare-a-linear-film-frame).
+
+Run the [reduced CPU and fault controls](reference_tests.blood) after the workspace check with `blood --frozen --read-only-store test --engine native --skip-tag hardware pkg/render/transport pkg/film_host/reference_tests.blood pkg/film_host/linear_tests.blood pkg/cli/linear`.
+
 ## Show boundary
 
 A show package implements `floki_film_show.FilmShow` with a Blood layer and provides it at the binary root:
