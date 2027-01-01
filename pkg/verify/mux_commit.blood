@@ -1,17 +1,59 @@
 namespace floki_verify
 
+priv fn mux_blocks(fd: std.os.Fd, stat: std.sys.Stat, consume: [u8] -> ())
+    needs { std.sys.Fs } fails { MuxAuditError } {
+    if stat.kind != .File || stat.nlink != 1 || stat.file_id().is_none() ||
+        stat.len == 0 || stat.len > floki_interop.MUX_FILE_LIMIT ||
+        (std.sys.Fs.stat_fd(fd) catch { _ => fail .File }) != stat { fail .File }
+    let size = floki_interop.MOV_BLOCK_BYTES
+    let block = std.bytes.Bytes.with_capacity(size)
+    let offset: u64 = 0
+    while offset < stat.len {
+        let count = std.num.min(stat.len - offset, size)
+        block.clear()
+        let n = std.sys.Fs.read_at(fd, offset, count, mut block) catch { _ => fail .File }
+        if n != count || block.len() != count { fail .File }
+        consume(block.view_of())
+        offset += count
+    }
+    mux_end(fd, stat)?
+}
+
+// The initial pass binds the parser and audio rereads to the exact blocks
+// of the approved file. Promotion only needs the whole-file digest.
+priv fn mux_scan(fd: std.os.Fd, stat: std.sys.Stat, expected: [u8; 32], pin: bool)
+    -> Vec<[u8; 32]> needs { std.sys.Fs } fails { MuxAuditError } {
+    let pins = Vec.new<[u8; 32]>()
+    let hash = std.crypto.Sha256.new()
+    mux_blocks(fd, stat) { block =>
+        hash.update(block)
+        if pin { pins.push(std.crypto.sha256(block)) }
+    }?
+    if hash.finish() != expected { fail .File }
+    pins
+}
+
+priv fn mux_end(fd: std.os.Fd, stat: std.sys.Stat) needs { std.sys.Fs } fails { MuxAuditError } {
+    let tail = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, stat.len, 1, mut tail) catch { _ => fail .File }
+    if n != 0 || !tail.is_empty() || (std.sys.Fs.stat_fd(fd) catch { _ => fail .File }) != stat {
+        fail .File
+    }
+}
+
 /// A host may persist this record alongside the files for diagnostics.
 /// Authorization still belongs to the owner of the current job.
 @derive(Eq)
 pub struct MuxCommit {
     priv job: MuxJob
-    priv lengths: [u64; 2]
+    priv files: [std.sys.Stat; 2]
 }
 
 @derive(std.Json)
 priv struct MuxOutput {
     priv camera: floki_interop.MuxView
     priv bytes: u64
+    priv decoder_sha256: str
     priv file_sha256: str
     priv yuv420p_sha256: str
     priv f32le_sha256: str
@@ -31,39 +73,44 @@ pub fn MuxCommit.record(commit: MuxCommit) -> str {
     for i in 0..2 {
         let target = commit.job.targets[i]
         outputs.push(MuxOutput {
-            camera: target.camera, bytes: commit.lengths[i],
+            camera: target.camera, bytes: commit.files[i].len,
+            decoder_sha256: std.enc.hex_32(target.decoder_sha256),
             file_sha256: std.enc.hex_32(target.file_sha256),
             yuv420p_sha256: std.enc.hex_32(target.yuv420p_sha256),
             f32le_sha256: std.enc.hex_32(target.f32le_sha256),
         })
     }
     std.json.encode(MuxRecord {
-        version: 1, job_id: commit.job.job_id, revision: commit.job.revision,
+        version: 2, job_id: commit.job.job_id, revision: commit.job.revision,
         attempt: commit.job.attempt, outputs: move outputs,
     })
 }
 
-priv fn mux_stored(job: MuxJob, index: u64, length: u64, stored: [u8]) fails { MuxAuditError } {
-    if length != stored.len() || std.crypto.sha256(stored) != job.targets[index].file_sha256 {
-        fail .File
-    }
+priv fn mux_stored(path: str, stat: std.sys.Stat, expected: [u8; 32])
+    needs { std.sys.Fs } fails { MuxAuditError } {
+    if (std.sys.Fs.lstat(path) catch { _ => fail .File }) != stat { fail .File }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .File }
+    let result = try mux_scan(fd, stat, expected, false)
+    std.sys.Fs.close(move fd) catch { _ => fail .File }
+    if result.is_err() || (std.sys.Fs.lstat(path) catch { _ => fail .File }) != stat { fail .File }
 }
 
 /// Reread each staged file after decode, and again if the host retries a
 /// promotion. New attempts invalidate old proofs even with identical bytes.
-pub fn MuxCommit.verify(commit: MuxCommit, current: MuxJob, first: [u8], second: [u8])
-    fails { MuxAuditError } {
+pub fn MuxCommit.verify(commit: MuxCommit, current: MuxJob, first: str, second: str)
+    needs { std.sys.Fs } fails { MuxAuditError } {
     if current != commit.job { fail .Stale }
-    mux_stored(current, 0, commit.lengths[0], first)?
-    mux_stored(current, 1, commit.lengths[1], second)?
+    mux_stored(first, commit.files[0], current.targets[0].file_sha256)?
+    mux_stored(second, commit.files[1], current.targets[1].file_sha256)?
+    if (std.sys.Fs.lstat(first) catch { _ => fail .File }) != commit.files[0] { fail .File }
 }
 
-pub fn mux_commit(current: MuxJob, proofs: [MuxProof], first: [u8], second: [u8])
-    -> MuxCommit fails { MuxAuditError } {
+pub fn mux_commit(current: MuxJob, proofs: [MuxProof], first: str, second: str)
+    -> MuxCommit needs { std.sys.Fs } fails { MuxAuditError } {
     mux_policy(current)?
     if proofs.len() != 2 || proofs[0].stream != 0 || proofs[1].stream != 1 { fail .Pair }
     if proofs[0].job != current || proofs[1].job != current { fail .Stale }
-    let commit = MuxCommit { job: current.clone(), lengths: [proofs[0].bytes, proofs[1].bytes] }
+    let commit = MuxCommit { job: current.clone(), files: [proofs[0].file, proofs[1].file] }
     commit.verify(current, first, second)?
     commit
 }
@@ -71,8 +118,8 @@ pub fn mux_commit(current: MuxJob, proofs: [MuxProof], first: [u8], second: [u8]
 /// Reconstitute authority from fresh proofs and the current job after a
 /// restart. Compare the saved record byte-for-byte, never deserialize it
 /// as a proof or use its fields to select the files under review.
-pub fn MuxCommit.reopen(current: MuxJob, proofs: [MuxProof], saved: str, first: [u8], second: [u8])
-    -> MuxCommit fails { MuxAuditError } {
+pub fn MuxCommit.reopen(current: MuxJob, proofs: [MuxProof], saved: str, first: str, second: str)
+    -> MuxCommit needs { std.sys.Fs } fails { MuxAuditError } {
     if saved.is_empty() || saved.len() > 4096 { fail .Receipt }
     let commit = mux_commit(current, proofs, first, second)?
     if commit.record() != saved { fail .Receipt }

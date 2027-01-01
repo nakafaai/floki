@@ -6,7 +6,11 @@ The verifier declares file and terminal access in its [manifest](package.blood).
 
 The [room check](preflight.blood) runs [`floki_graph.world.build_room`](../graph/README.md#build-a-room) twice, compares the results and reports the texture, prop and decal counts from the geometry audit.
 
-[Audit both camera movies](../../docs/mux.md#require-independent-evidence) through the last decoded picture and sample before accepting a pair.
+[Audit both camera movies](../../docs/mux.md#require-independent-evidence) through the last decoded picture and sample before accepting a pair. Keep the approved `MuxJob` outside staging. Pin each camera request, decoder build and settings, complete MOV, decoded YUV and float PCM in that job.
+
+Open each closed MOV for reading and pass the decoder's handle to [`MuxAudit.new(job, camera, fd, tracks)`](mux.blood). The audit borrows the handle, verifies the container against pinned 64 KiB blocks and checks every picture and PCM callback. It retains track tables, stamps and block digests. Close the handle after finishing or abandoning the audit. A rejected callback requires a fresh attempt.
+
+Pass the two ordered proofs and staged paths to [`mux_commit`](mux_commit.blood). Call `commit.verify` again with the active job and paths immediately before promotion. Each call reopens and hashes the files one at a time. After a restart, `MuxCommit.reopen` requires fresh proofs and the exact version 2 receipt. The host owns the final storage transaction.
 
 Use [preflight](preflight.blood) to inspect a scene before producing media. The current editorial policy requires no tension cues per part. Preflight evaluates the shot clock, rooms, poses, framing and every authored audio cue. A missing measurement is distinct from a pass.
 
