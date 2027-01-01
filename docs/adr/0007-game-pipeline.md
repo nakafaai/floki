@@ -22,7 +22,7 @@ Keep the title in a separate Blood workspace with its own `package.lock`. The [s
 
 The CLI generates one [fixed package](../../pkg/cli/game/native/bridge.blood) with four exports. Its capability ceiling matches the game entry's filesystem, standard streams and environment grants. The exported functions require no effects. The rules package has no grants. The app owns the event loop, display and audio. The player's [native session](../../pkg/player/README.md#embed-a-native-session) and stream command share input validation, simulation and frame encoding. The bridge gives the host a thread-local token and copies the frame into caller storage. It exposes no reference to title state.
 
-Source verification admits the two generated files together and includes their exact bytes in the build identity. A changed grant or extra module invalidates the package. Desktop executables, the WASI command, Android shared libraries and iOS archives have separate output paths and receipts. Only desktop receipts can supply the desktop packager.
+The executable and bridge are separate roots. Both depend on the title's `playable` session, so no library imports an executable with an effectful main. Source verification admits the two generated bridge files together and includes their exact bytes in the build identity. A changed grant or extra module invalidates the package. Desktop executables, the WASI command, Android shared libraries and iOS archives have separate output paths and receipts. Only desktop receipts can supply the desktop packager.
 
 ### Execute trusted workspaces explicitly
 

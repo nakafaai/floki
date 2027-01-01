@@ -165,6 +165,17 @@ Zero signals failure for every call. Do not retain tokens across threads or
 library unloads. The app maps platform events to actions, schedules ticks,
 presents the rectangles and HUD, and sends stereo samples to its device.
 
+Pass one complete reply including LF to `floki_player.decode_frame`.
+The [decoder](observation.blood) checks the frame clock, field lengths,
+UTF-8, geometry and stereo layout. It returns an `Observation` with the
+title's digest. Verify that digest through replay when comparing runs.
+
+For the starter, feed [keyboard transitions](starter_keys.blood) to
+`StarterKeys.windows_key`. The left arrow and A move left. The right
+arrow and D move right. Pass `take_input()` to the next tick. Key repeats
+are ignored and simultaneous opposite presses cancel. Call `reset()` on
+focus loss. Other titles choose their own bindings.
+
 ## Automate and replay
 
 Pass these argument lists to the title executable from the project directory.
