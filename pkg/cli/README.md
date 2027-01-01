@@ -243,22 +243,26 @@ The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its 
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
 
-## Check fabric reference controls
-
-The [controls](fabric/controls_tests.blood) isolate a lateral tip deflection with negligible bending stiffness, switch strand friction and wet mass independently and compare tetrahedron queries with analytic inside and outside cases. The [binary64 readers](fabric/parity_tests.blood) evaluate physical observations after the solve. They never supply missing device values.
-
-
 ## Verify cloth and strand operations
 
-[Fabric plans](fabric/plan.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
+[Fabric plan tests](fabric/plan_tests.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
 
 ```sh
 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/fabric
 blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/fabric
 ```
 
-The [checks](fabric/parity_tests.blood) bound cloth displacement error to 1 µm and individual strand position error to 2 µm on the three-tick bundle. They compare winding against exact solid angles and require the length of the initial 2 m crossing to fall below 1.7 m in 24 sweeps. Scale trials advance one bending sweep on 60,000 vertices and one tick on 100,000 short strands. These trials measure separate operators. They do not establish a gravity drape trajectory, a coupled solver, or full catalog coverage.
+The [binary64 readers](fabric/parity_tests.blood) run after device completion. The [hardware test](fabric/device_tests.blood) prints the plan digest, queue timeline, completed fence, readback digest and measured errors. It rejects missing barriers and stale observations with recomputed hashes. Each small case also changes a finite field while keeping the receipt valid, then requires the independent physical reader to reject it.
 
+| Test | Acceptance condition |
+| --- | --- |
+| Flat and curved bends | Energy decreases, pins remain fixed and position error stays within 1 µm. Compare gradients and matrix products before the last update. |
+| [Cylinder and pure twist](fabric/refinement_tests.blood) | At spacings 0.25, 0.125 and 0.0625 m, compare the normal jump per metre to `2 sin(h/2)/h` and the projected twist rate to `2 asin(h/2)/h`. Each must agree within 0.000001. Halving the spacing must reduce the error from unit curvature or unit twist by a factor between 3.9 and 4.1. |
+| Winding and projection | At the exterior probe, reducing the opening parameter from 0.97 to 0.1 replaces a partial dipole with exact triangles. The absolute error must lie between 0.012 and 0.013 on the coarse pass and stay below 0.000002 on the refined pass. Compare every projected point within 1 µm. |
+| Transverse crossing | With both forces disabled the crossing remains 2 m. Check positions within 20 µm at 12 and 24 active sweeps. Require a final crossing shorter than 1.7 m. |
+| [Strand controls](fabric/controls_tests.blood) | Compare every tick of a three-tick bundle with friction and wet mass independently disabled. Position component error must stay within 2 µm. Check velocities, frame components and angular velocities separately. |
+
+The scale trials compare one bending sweep on 60,000 vertices and one tick on 100,000 short strands against binary64 results. These trials measure separate operators. A gravity drape trajectory and a coupled solve require separate experiments.
 
 ## Inspect a physics benchmark
 
