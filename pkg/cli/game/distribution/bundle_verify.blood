@@ -1,0 +1,322 @@
+/// Self-contained desktop bundle integrity verifier executed by the standalone
+/// runtime host before opening any device or spawning the title executable.
+namespace floki_cli
+
+/// Verified standalone desktop bundle rooted at the running launcher's directory.
+priv struct VerifiedStandaloneBundle {
+    priv root: str
+    priv self_path: str
+    priv runtime_path: str
+    priv title_launch: str
+    priv title_program: str
+    priv spec: floki_title.TitleSpec
+    priv build: GameBuildReceipt
+    priv build_digest: [u8; 32]
+    priv manifest: floki_title.BundleManifest
+    priv receipt: floki_title.PackageReceipt
+    priv manifest_sha256: str
+    priv receipt_sha256: str
+    priv itch_manifest_verified: bool
+}
+
+priv fn VerifiedStandaloneBundle.as_verified_game(bundle: VerifiedStandaloneBundle) -> VerifiedGame {
+    VerifiedGame {
+        spec: bundle.spec.clone(),
+        build: bundle.build_digest,
+        program: bundle.title_program.clone(),
+        root: bundle.root.clone(),
+    }
+}
+
+priv fn standalone_host_os() -> floki_steam.DepotOs fails { floki_core.FlokiError } {
+    match std.os.target() {
+        .Windows => .WindowsX64,
+        .Linux => .LinuxSteamDeckX64,
+        .MacOs => .MacOsArm64,
+        .Wasm => fail .Unsupported { feature: "standalone.desktop" },
+    }
+}
+
+/// Resolve the standalone bundle directory from the launcher executable path.
+/// Supports both flat portable directories and macOS `.app/Contents/MacOS/`
+/// bundles where resources live in `../Resources` when present.
+priv fn standalone_bundle_root(self_path: str) -> str needs { std.sys.Fs }
+    fails { floki_core.FlokiError } {
+    if self_path.trim().is_empty() || self_path.contains("\0") {
+        fail .Invalid { field: "bundle.self_path" }
+    }
+    let normalized = if std.os.target() is .Windows {
+        self_path.replace("\\", "/")
+    } else {
+        self_path.clone()
+    }
+    let dir = std.path.parent(normalized) ?? ""
+    if dir.is_empty() || !normalized.contains("/") {
+        fail .Invalid { field: "bundle.root" }
+    }
+    if dir.ends_with(".app/Contents/MacOS") {
+        let contents = std.path.parent(dir) ?? ""
+        let resources = std.path.join(contents, "Resources")
+        let manifest_in_resources = std.sys.Fs.exists(std.path.join(resources, "bundle.manifest")) catch {
+            _ => false,
+        }
+        if manifest_in_resources { return resources }
+    }
+    dir
+}
+
+priv fn standalone_allowed_root_meta(relative: str, store: str) -> bool {
+    match relative {
+        "bundle.manifest" | "bundle.ledger" | "package.receipt" => true,
+        ".itch.toml" => store == "itch",
+        _ => false,
+    }
+}
+
+/// Enumerate every regular file inside `root` without following symlinks.
+/// Rejects symlinks, hard links, reserved document formats and unsafe names.
+priv fn standalone_scan_tree(root: str) -> Vec<str> needs { std.sys.Fs }
+    fails { floki_core.FlokiError } {
+    let dirs: Vec<str> = [""]
+    let files = Vec.new<str>()
+    let seen = Set.new<str>()
+    let cursor: u64 = 0
+    while cursor < dirs.len() {
+        let parent = dirs[cursor].clone()
+        cursor += 1
+        let path = if parent.is_empty() { root.clone() } else { std.path.join(root, parent) }
+        let listing = std.sys.Fs.list_lossless(path) catch {
+            _ => fail .Invalid { field: "bundle.list" },
+        }
+        if !listing.invalid.is_empty() { fail .Invalid { field: "bundle.name" } }
+        if files.len() + dirs.len() + listing.entries.len() > 2 * GAME_PACKAGE_MAX_FILES + 8 {
+            fail .Invalid { field: "bundle.limit" }
+        }
+        for item in listing.entries {
+            if !game_package_segment_valid(item.name) { fail .Invalid { field: "bundle.name" } }
+            let relative = if parent.is_empty() { item.name.clone() } else { "$parent/${item.name}" }
+            if !seen.insert(std.text.ascii_lower_str(relative)) {
+                fail .Invalid { field: "bundle.duplicate" }
+            }
+            if !game_package_path_valid(relative) { fail .Invalid { field: "bundle.path" } }
+            match item.kind {
+                .Dir => dirs.push(relative),
+                .File => {
+                    files.push(relative)
+                    if files.len() > GAME_PACKAGE_MAX_FILES + 8 {
+                        fail .Invalid { field: "bundle.limit" }
+                    }
+                },
+                _ => fail .Invalid { field: "bundle.link" },
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn standalone_pack_read(path: str, limit: u64, field: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { floki_core.FlokiError } {
+    floki_verify.pack_read(path, limit) catch {
+        _ => fail .Invalid { field: field.clone() },
+    }
+}
+
+/// Verify the standalone bundle rooted at `root` against its manifest, ledger,
+/// package receipt, plan, build receipt, cooked assets, channel metadata and
+/// running launcher binary identity before any child process or device starts.
+priv fn standalone_verify_bundle(
+    root: str,
+    self_path: str,
+    host_os: floki_steam.DepotOs,
+    pin_manifest: Option<str>,
+    pin_receipt: Option<str>,
+) -> VerifiedStandaloneBundle needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if !floki_verify.pack_directory(root)? { fail .Invalid { field: "bundle.root" } }
+    let root_id = game_directory_id(root)?
+
+    let manifest_bytes = standalone_pack_read(
+        std.path.join(root, "bundle.manifest"), floki_title.BUNDLE_MAX_BYTES, "bundle.manifest",
+    )?
+    let ledger_bytes = standalone_pack_read(
+        std.path.join(root, "bundle.ledger"), floki_title.BUNDLE_MAX_BYTES, "bundle.ledger",
+    )?
+    let receipt_bytes = standalone_pack_read(
+        std.path.join(root, "package.receipt"), floki_title.BUNDLE_MAX_BYTES, "bundle.receipt",
+    )?
+
+    let manifest_sha256 = floki_verify.origin_digest(manifest_bytes.view_of())
+    let receipt_sha256 = floki_verify.origin_digest(receipt_bytes.view_of())
+    if pin_manifest is .Some(expected) && expected != manifest_sha256 {
+        fail .Invalid { field: "bundle.pin.manifest" }
+    }
+    if pin_receipt is .Some(expected) && expected != receipt_sha256 {
+        fail .Invalid { field: "bundle.pin.receipt" }
+    }
+
+    let manifest = floki_title.BundleManifest.decode(manifest_bytes.view_of())?
+    let ledger = floki_title.BundleDigestLedger.decode(ledger_bytes.view_of())?
+    let receipt = floki_title.PackageReceipt.decode(receipt_bytes.view_of())?
+    if !floki_title.verify_bundle(manifest, ledger, receipt).is_empty() {
+        fail .Invalid { field: "bundle.verify" }
+    }
+    let channel = DistributionChannel.parse(receipt.store) catch {
+        _ => fail .Invalid { field: "bundle.channel" },
+    }
+    if !channel.is_desktop_channel() { fail .Invalid { field: "bundle.channel" } }
+    if manifest.target != host_os.label() || receipt.target != host_os.label() {
+        fail .Invalid { field: "bundle.target" }
+    }
+
+    let plan_bytes = standalone_pack_read(
+        std.path.join(root, "game.plan"), floki_title.TITLE_PLAN_MAX_BYTES, "bundle.plan",
+    )?
+    let spec = floki_title.TitleSpec.decode_plan(plan_bytes.view_of())?
+    if !spec.validate().is_empty() || spec.id != manifest.title_id ||
+        spec.plan_digest() != manifest.plan_sha256 {
+        fail .Invalid { field: "bundle.plan" }
+    }
+
+    let build_bytes = standalone_pack_read(
+        std.path.join(root, "game.build"), GAME_BUILD_RECEIPT_LIMIT, "bundle.build",
+    )?
+    let build_text = build_bytes.to_str() catch { _ => fail .Invalid { field: "bundle.build" } }
+    let build = game_decode_build_receipt(build_text)?
+    let build_sha = floki_verify.origin_digest(build_bytes.view_of())
+    if build_sha != manifest.build_recipe_sha256 || build.title_id != spec.id ||
+        build.plan_sha256 != spec.plan_digest() || build.target != manifest.target {
+        fail .Invalid { field: "bundle.build" }
+    }
+
+    let disk_files = standalone_scan_tree(root)?
+    let expected_paths = Set.new<str>()
+    for entry in manifest.entries {
+        if !game_package_path_valid(entry.path) { fail .Invalid { field: "bundle.entry.path" } }
+        let _ = expected_paths.insert(entry.path.clone())
+    }
+    let non_meta_count: u64 = 0
+    let saw_itch = false
+    for rel in disk_files {
+        if standalone_allowed_root_meta(rel, receipt.store) {
+            if rel == ".itch.toml" { saw_itch = true }
+            continue
+        }
+        if !expected_paths.contains(rel) {
+            fail .Invalid { field: "bundle.extra_file" }
+        }
+        non_meta_count += 1
+    }
+    if non_meta_count != manifest.entries.len() {
+        fail .Invalid { field: "bundle.missing_file" }
+    }
+
+    let runtime_path = ""
+    let saw_runtime = false
+    let saw_launch = false
+    let saw_plan = false
+    let saw_receipt = false
+    for entry in manifest.entries {
+        let full = std.path.join(root, entry.path)
+        let data = standalone_pack_read(full, GAME_PACKAGE_MAX_FILE_BYTES, "bundle.file")?
+        if data.len() != entry.bytes || floki_verify.origin_digest(data.view_of()) != entry.sha256 {
+            fail .Invalid { field: "bundle.tampered" }
+        }
+        match entry.kind {
+            "runtime" => {
+                if saw_runtime || !game_is_runtime_leaf(entry.path, host_os) ||
+                    !game_package_executable(data.view_of(), host_os, entry.path) {
+                    fail .Invalid { field: "bundle.runtime" }
+                }
+                saw_runtime = true
+                runtime_path = entry.path.clone()
+            },
+            "launch" => {
+                if saw_launch || !game_package_match_build(build, spec, host_os.label(), entry) ||
+                    !game_package_executable(data.view_of(), host_os, entry.path) {
+                    fail .Invalid { field: "bundle.launch" }
+                }
+                saw_launch = true
+            },
+            "plan" => {
+                if saw_plan || entry.path != "game.plan" || entry.sha256 != spec.plan_digest() {
+                    fail .Invalid { field: "bundle.plan" }
+                }
+                saw_plan = true
+            },
+            "receipt" => {
+                if saw_receipt || entry.path != "game.build" || entry.sha256 != build_sha {
+                    fail .Invalid { field: "bundle.build" }
+                }
+                saw_receipt = true
+            },
+            "data" => (),
+            _ => fail .Invalid { field: "bundle.kind" },
+        }
+    }
+    if !saw_runtime || !saw_launch || !saw_plan || !saw_receipt {
+        fail .Invalid { field: "bundle.incomplete" }
+    }
+    game_package_assets(spec, build.launch, manifest.entries.view_of()) catch {
+        _ => fail .Invalid { field: "bundle.assets" },
+    }
+
+    // Bind the running launcher executable identity directly to the manifest entry.
+    let expected_self = std.path.join(root, runtime_path)
+    let expected_stat = std.sys.Fs.lstat(expected_self)?
+    let actual_stat = std.sys.Fs.lstat(self_path)?
+    if expected_stat.kind != .File || actual_stat.kind != .File ||
+        expected_stat.nlink != 1 || actual_stat.nlink != 1 ||
+        expected_stat.file_id().is_none() || actual_stat.file_id() != expected_stat.file_id() {
+        fail .Invalid { field: "bundle.self_identity" }
+    }
+
+    let itch_verified = false
+    if receipt.store == "itch" {
+        if !saw_itch { fail .Invalid { field: "bundle.itch_manifest" } }
+        let raw_itch = standalone_pack_read(std.path.join(root, ".itch.toml"), 4096, "bundle.itch_manifest")?
+        let itch_text = raw_itch.to_str() catch { _ => fail .Invalid { field: "bundle.itch_manifest" } }
+        if !game_itch_toml_valid(itch_text, runtime_path) {
+            fail .Invalid { field: "bundle.itch_manifest" }
+        }
+        itch_verified = true
+    } else if saw_itch {
+        fail .Invalid { field: "bundle.itch_manifest" }
+    }
+
+    if game_directory_id(root)? != root_id { fail .Invalid { field: "bundle.root_changed" } }
+    let title_program = std.path.join(root, build.launch)
+    VerifiedStandaloneBundle {
+        root: root.clone(),
+        self_path: self_path.clone(),
+        runtime_path,
+        title_launch: build.launch.clone(),
+        title_program,
+        spec,
+        build,
+        build_digest: std.crypto.sha256(build_bytes.view_of()),
+        manifest,
+        receipt,
+        manifest_sha256,
+        receipt_sha256,
+        itch_manifest_verified: itch_verified,
+    }
+}
+
+/// Format a deterministic standalone bundle verification report.
+priv fn standalone_verify_report(bundle: VerifiedStandaloneBundle) -> str {
+    let itch = if bundle.itch_manifest_verified { "true" } else { "false" }
+    let out = "floki.game.standalone.verify.v1\n"
+    out.push("ok=true\nbundle_verified=true\n")
+    out.push("title_id=${bundle.spec.id}\n")
+    out.push("target_slug=${bundle.manifest.target}\n")
+    out.push("channel=${bundle.receipt.store}\n")
+    out.push("runtime_launch=${bundle.runtime_path}\n")
+    out.push("title_launch=${bundle.title_launch}\n")
+    out.push("plan_sha256=${bundle.manifest.plan_sha256}\n")
+    out.push("build_receipt_sha256=${bundle.manifest.build_recipe_sha256}\n")
+    out.push("manifest_sha256=${bundle.manifest_sha256}\n")
+    out.push("receipt_sha256=${bundle.receipt_sha256}\n")
+    out.push("files=${bundle.manifest.entries.len()}\n")
+    out.push("itch_manifest_verified=$itch\n")
+    out
+}
