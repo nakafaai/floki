@@ -850,6 +850,8 @@ The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-
 
 ## Render on a supported device
 
+The [production renderer](production.blood) keeps one session per backend and image size. Its [Windows parity test](production_tests.blood) exercises the same submission and readback path. On a reserved D3D12 device, set `BLOOD_NO_VERDICT_CACHE=1` and `FLOKI_RENDER_GPU=d3d12`, then run `blood --frozen test pkg/cli/production_tests.blood -k "native camera packets" --engine native --show-output`. The test compares both camera views, a close-up and simulated effects against the reference renderer. Add `FLOKI_RENDER_NATIVE=1` for full-size readback or `FLOKI_RENDER_FULL_PROOF=1` for full-size reference comparisons.
+
 ```sh
 ./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
 ./floki storyboard examples/room.json cuts

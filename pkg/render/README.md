@@ -62,7 +62,9 @@ revised.brass.retention = 0.35
 
 Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.
 
-Run `blood test pkg/render` for scene assembly and reference checks. On Windows, hardware pair rendering through the Pure Blood `GpuSession` is opt-in via `FLOKI_RENDER_GPU=d3d12`. The [Vulkan setup](../gpu/vulkan/README.md) describes offline SPIR-V preparation for `vk-frame` and `render --backend vulkan`.
+Run `blood test pkg/render` for scene assembly and reference checks. The [NPR pipeline](npr_pipeline.blood) validates the frame layout and target before lending the scene to the host. If an edit needs repair, `submission_scene` writes a corrected copy into the supplied storage. The original remains available for reference evaluation.
+
+The [CLI](../cli/production.blood) owns device sessions, submission, completion and RGBA8 readback. See [device checks](../cli/README.md#render-on-a-supported-device) for the opt-in Windows parity test and [Vulkan setup](../gpu/vulkan/README.md) for offline SPIR-V preparation.
 
 ## CPU compositing
 
