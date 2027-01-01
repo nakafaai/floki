@@ -4,6 +4,10 @@ A small brass lamp stands in a shallow pool. Rain reaches the water first. One s
 
 Floki renders the picture on Windows DXR from procedural geometry, materials and volumes. The stereo edit draws on [field recordings and acoustic instruments](rainlight-credits.md).
 
+## Measure foliage generation
+
+After `blood --frozen check`, run `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_rainlight_foliage --samples 5`. The [host benchmark](../pkg/cli/film/scene_bench.blood) reuses the triangle buffer and calls the same [foliage generator](../pkg/render/rainlight_bank.blood) as the scene at 1.65 seconds of physical time. It opens no device.
+
 ## Build the camera program
 
 Build Floki with the [development commands](../README.md#development). Run `floki shader-plan film dxil` and parse its JSON output. In an empty directory write the exact UTF-8 bytes of `source` to `input`, without a BOM or a trailing newline added by the host. Run the reviewed Slang compiler with the returned `arguments` array. Use each element as one argument.

@@ -287,6 +287,12 @@ The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
 
+## Measure film scene preparation
+
+The [host benchmarks](film/scene_bench.blood) time Cinder scene construction, Rainlight foliage generation and Spindrift crest preparation without opening a device. Timing stays in `floki_cli` so renderer consumers can build scenes without the benchmark harness.
+
+After `blood --frozen check`, run `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood` for all three. The [reproduction commands](../../docs/benchmarks.md#reproducing-these-cpu-measurements) select individual workloads and sample counts.
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.
