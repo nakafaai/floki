@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Render prepares and validates scene data. Verify reads the evidence it checks. Neither package declares an FFI surface, and no consumer grants either one native access. The film starter grants Verify only file and terminal access through the film host. Hardware operations belong to the device layer.
+The film application depends directly on the GPU driver. Blood [checks each path that forwards FFI authority](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/drive/packages/cli/authority.blood#L838-L857), including the path through the verifier and renderer. These two packages declare no native symbols. The verifier also needs file and terminal access to read and report evidence. The driver owns the hardware operations.
 
 Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 45 workspace packages, 35 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 191 direct dependency grants and runs 13 negative controls.
 

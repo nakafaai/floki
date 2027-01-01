@@ -1,6 +1,6 @@
 # Media verification
 
-Consumers grant `floki_verify` only `.Fs` and `.Stdio`. No FFI grant is required for verification or its render dependency.
+Verification reads files and reports findings using `.Fs` and `.Stdio`. Its [manifest](package.blood) forwards `allow_ffi` through the render dependency to the GPU driver. The verifier declares no native symbols.
 
 The verifier declares file and terminal access in its [manifest](package.blood). File operations read evidence and publish validated outputs. Command reports use the terminal. The [film direction package](../film_show/README.md) has neither capability and does not depend on this verifier.
 
