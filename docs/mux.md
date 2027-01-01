@@ -53,6 +53,16 @@ For an in-memory output, create `std.bytes.Bytes.with_capacity(movie.size())` an
 4. Reread the finished file. In memory, `movie.verify(stored)?` compares the entire file with a canonical replay and returns its SHA-256. For file-backed output use `movie.verify_parts(length)` with a comparator that checks every byte of each supplied part at its absolute offset. Both reject a truncated footer, even when a decoder can recover pictures.
 5. Independently check the container with `verify_mov(bytes)` or [`verify_mov_source(length)`](../pkg/interop/container/mov.blood). The [film host](../pkg/film_host/movie.blood) hashes the file during replay and checks the parser's bounded reads against those block digests on the same handle. The parser reports the SHA-256 of each complete PCM chunk to the caller and returns the track digests after checking coverage.
 
+## Stream a camera
+
+For a long take, create [`MuxWriter.new(view, limit)`](../pkg/interop/mux_write.blood) once per output. Validate each encoder report against its request. For every picture, rebase the packet ordinal, Annex B offset and timestamps to the beginning of the movie. Keep the view and decoder configuration across GOP boundaries.
+
+1. Call `writer.append(packet, unit, first_sample, samples, mut scratch)?` with just that packet's Annex B bytes and its exact interval of interleaved 48 kHz stereo float32 samples. The pair origin is absolute. Write the live scratch bytes to private storage in order. Discard the attempt on any input or write error.
+2. After drain call `writer.finish(eos)?`. Keep the returned `MuxParts` separate from candidate storage. Check the original Annex B length and SHA-256 against the producer. Write the header, the exact saved media and the footer. Check the media length and SHA-256 on every replay. The header length can change by eight bytes, so it is only known at drain.
+3. Sync, close, compare every stored byte with a fresh replay and run `verify_mov_source`. Bind the file identity, complete digest, clock, stream and PCM observations to the expected source before promotion.
+
+The writer retains one NAL index per current picture and one table entry per frame. The final tables and host packet records grow with picture count. The [sparse tests](../pkg/interop/container/long_movie_tests.blood) exercise real headers and offsets above 4 GiB with an empty media region. A separate layout test places 360,000 picture intervals at 30000/1001 fps from frame 1. Its placement loop uses a preallocated table and a zero-allocation budget. These tests do not measure throughput or validate a full-length encode.
+
 ## Require independent evidence
 
 Keep a trusted `floki_verify.MuxJob` outside candidate storage. Use a nonzero job ID, revision and attempt. Give each retry a fresh attempt. Its two ordered `MuxTarget` records bind the expected view, approved movie SHA-256, decoded video SHA-256 and exact PCM SHA-256. Obtain the video reference by independently decoding the approved elementary stream. Lossy encoding can change pixel values. Hash tightly packed 8-bit Y, U, V planes consecutively in display order. For PCM, hash interleaved little-endian float32 bytes, including the final sample and the sign of zero.
@@ -69,7 +79,7 @@ The host must supply truthful decoder observations and independently approved ha
 - [Annex B framing](../pkg/interop/mux_annex.blood) accepts three- and four-byte start codes. The first picture and every GOP boundary must be IDRs. Each IDR carries SPS and PPS, plus VPS for HEVC. Additional IDRs are allowed. Keep one stable configuration throughout a camera. The [sample entries](../pkg/interop/mux_tables.blood) use `avc1` or `hvc1` with four-byte NAL lengths and out-of-band parameter sets. Audio uses QuickTime version 2 `lpcm`.
 - The [header reader](../pkg/interop/mux_parameters.blood) supports progressive 8-bit 4:2:0 AVC Baseline, Main or High and HEVC Main with square pixels, explicit limited-range BT.709 signaling and no picture reordering. Use ordinary I and P pictures. Custom sequence scaling lists, AVC picture order type 1, HEVC open GOP access points and parameter changes are outside the profile. Header inspection does not decode entropy-coded slices.
 - Use even dimensions from 2 through 8192 per side, 1 through 1,000,000 frames, GOP 1 through 10,000, 1 through 240 fps and a positive rate denominator at most 100,000. The common movie timescale must fit a positive signed 32-bit integer.
-- The elementary stream and complete file are each limited to 1 GiB per camera. A caller can lower the file limit. Each access unit is limited to 64 MiB and 4096 NALs. Each parameter set fits 65,535 bytes. At most 4,194,304 payload NALs can be indexed per movie. Budget separately for source bytes, PCM, frame and NAL indices, the final sample tables, scratch space and any in-memory output or decoder storage.
+- The elementary stream and complete file are each limited to 1 GiB in memory or 64 GiB with `MuxWriter`. A caller can lower the file limit. The `mdat` header expands to 16 bytes if the short size would exceed 32 bits. Each track switches from `stco` to `co64` if a chunk starts above 4,294,967,295. Audio `stts` and `stsz` counts still limit the movie to 4,294,967,295 stereo pairs. Each access unit is limited to 64 MiB and 4096 NALs. Each parameter set fits 65,535 bytes. At most 4,194,304 payload NALs can be indexed per movie. Budget separately for source bytes, PCM, frame and NAL indices, the final sample tables, scratch space and any in-memory output or decoder storage.
 
 ## Focused checks
 
@@ -77,7 +87,7 @@ With Blood 0.0.30 and the locked packages available, select only the mux tests.
 
 ```sh
 blood --frozen check pkg/interop pkg/verify
-blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood --engine vm --timeout 90
+blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/interop/container/long_movie_tests.blood pkg/interop/container/mov_tests.blood pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood --engine vm --timeout 90
 ```
 
 The [diagnostic access units](../pkg/interop/mux_tests.blood) encode flat YUV planes, with two GOPs per camera and no music. For independent validation, decode both the elementary streams and the resulting MOVs with a software decoder. Compare every decoded byte, packet timestamp, sync point, color field and track end. Seek to frame 3 and compare the last three pictures again. Device behavior requires a separate authorized run.

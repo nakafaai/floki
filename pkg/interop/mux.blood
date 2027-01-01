@@ -61,8 +61,9 @@ pub struct MuxFrame {
     pub audio_offset: u64
     pub audio: floki_core.IndexRange
     pub idr: bool
-    priv first_nal: u64
-    priv end_nal: u64
+    priv packet_offset: u64
+    priv first_nal: u32
+    priv end_nal: u32
 }
 
 @derive(Copy)
@@ -79,9 +80,11 @@ priv struct MuxClock {
     priv samples: u64
 }
 
-/// The output uses 32-bit box sizes and chunk addresses. Keep room for
-/// metadata and never allocate from a caller's limit or an unverified offset.
+/// The owned in-memory movie and elementary stream each retain their 1 GiB cap.
 pub const MUX_MAX_BYTES: u64 = 1073741824
+/// A streamed file and its elementary stream each fit 64 GiB. This also
+/// bounds the host's readback index to 1,048,576 aligned block digests.
+pub const MUX_FILE_LIMIT: u64 = 68719476736
 priv const MUX_PREFIX: u64 = 28
 priv const MUX_PAIR_BYTES: u64 = 8
 
@@ -136,50 +139,90 @@ pub fn MuxMovie.frame(movie: MuxMovie, index: u64) -> MuxFrame fails { MuxError 
     movie.frames[index]
 }
 
-priv fn mux_packet(view: MuxView, packet: MuxPacket, index: u64, cursor: u64, length: u64)
-    fails { MuxError } {
-    let duration = view.fps_den.to_u64()
-    if packet.frame.to_u64() != index || packet.offset != cursor || packet.length == 0 ||
-        packet.length > 67108864 || packet.length > length - cursor || packet.duration != duration ||
-        packet.pts != index * duration || packet.dts != packet.pts {
-        fail .Packet { frame: index.to_u32() }
-    }
-    if !packet.idr && packet.frame % view.gop == 0 {
-        fail .Keyframe { frame: packet.frame }
-    }
+// Both the owned and incremental writers use this one packet clock, Annex B
+// validator and table builder. Only the owned writer retains the NAL index.
+priv struct MuxIndex {
+    priv camera: MuxView
+    priv clock: MuxClock
+    priv limit: u64
+    priv config: MuxConfig = MuxConfig {}
+    priv frames: Vec<MuxFrame> = []
+    priv annex: u64 = 0
+    priv payload: u64 = 0
+    priv nals: u64 = 0
 }
 
-priv fn mux_layout(stream: MuxStream, clock: MuxClock, limit: u64, mut config: MuxConfig,
-    mut frames: Vec<MuxFrame>, mut nals: Vec<MuxNal>) -> u64 fails { MuxError } {
-    let view = stream.view
-    let end = MUX_PREFIX
-    let cursor: u64 = 0
-    let start: u64 = 0
-    let hz = floki_core.TickRate.Audio48000.rational()
-    for i in 0..stream.packets.len() {
-        let packet = stream.packets[i]
-        mux_packet(view, packet, i, cursor, stream.bytes.len())?
-        let first = nals.len()
-        let video = mux_access_unit(view, packet, stream.bytes, mut config, mut nals)?
-        let boundary = clock.rate.project(view.first_frame + i + 1, hz) catch { _ => fail .Clock }
-        let stop = boundary - clock.origin
-        let audio = (stop - start) * MUX_PAIR_BYTES
-        if end + video + audio > limit { fail .Limit }
-        // A projected PCM boundary can precede its picture by a fraction
-        // of a sample. Compare track instants exactly. Video wins a tie.
-        let audio_first = start * view.fps_num.to_u64() < packet.dts * hz.num()
-        frames.push(MuxFrame {
-            video_offset: if audio_first { end + audio } else { end }, video_bytes: video,
-            audio_offset: if audio_first { end } else { end + video },
-            audio: floki_core.IndexRange { start, end: stop }, idr: packet.idr,
-            first_nal: first, end_nal: nals.len(),
-        })
-        start = stop
-        cursor += packet.length
-        end += video + audio
+priv fn mux_index(camera: MuxView, limit: u64) -> MuxIndex fails { MuxError } {
+    let clock = mux_clock(camera)?
+    // stsz and stts still count individual stereo pairs in 32 bits.
+    if limit == 0 || limit > MUX_FILE_LIMIT || clock.samples > std.u32.MAX.to_u64() ||
+        clock.samples * MUX_PAIR_BYTES + MUX_PREFIX + 12 * camera.frames.to_u64() > limit {
+        fail .Limit
     }
-    if cursor != stream.bytes.len() { fail .Drain }
-    end
+    MuxIndex { camera, clock, limit }
+}
+
+priv fn mux_append(mut index: MuxIndex, packet: MuxPacket, unit: [u8], mut nals: Vec<MuxNal>)
+    -> MuxFrame fails { MuxError } {
+    let view = index.camera
+    let i = index.frames.len()
+    let duration = view.fps_den.to_u64()
+    if i >= view.frames.to_u64() { fail .Drain }
+    if packet.frame.to_u64() != i || packet.offset != index.annex || packet.length == 0 ||
+        packet.length > 67108864 || packet.length != unit.len() || packet.duration != duration ||
+        packet.pts != i * duration || packet.dts != packet.pts {
+        fail .Packet { frame: i.to_u32() }
+    }
+    if !packet.idr && packet.frame % view.gop == 0 { fail .Keyframe { frame: packet.frame } }
+    if packet.length > MUX_FILE_LIMIT - index.annex { fail .Limit }
+    let first = nals.len()
+    let video = mux_access_unit(view, packet, unit, mut index.config, mut nals)?
+    index.nals += nals.len() - first
+    if index.nals > 4194304 { fail .Limit }
+    let frame = mux_place(mut index, packet, video, first, nals.len())?
+    index.annex += packet.length
+    frame
+}
+
+// Compute in the short-header coordinate system. The choice of mdat
+// header only becomes final once the last access unit has been drained.
+priv fn mux_place(mut index: MuxIndex, packet: MuxPacket, video: u64, first: u64, end_nal: u64)
+    -> MuxFrame fails { MuxError } {
+    let view = index.camera
+    let i = index.frames.len()
+    let hz = floki_core.TickRate.Audio48000.rational()
+    let boundary = index.clock.rate.project(view.first_frame + i + 1, hz) catch { _ => fail .Clock }
+    let start = if i == 0 { 0u64 } else { index.frames[i - 1].audio.end }
+    let stop = boundary - index.clock.origin
+    let audio = (stop - start) * MUX_PAIR_BYTES
+    let end = MUX_PREFIX + index.payload
+    if video > std.u32.MAX.to_u64() || end + video + audio > index.limit { fail .Limit }
+    // A projected PCM boundary can precede its picture by a fraction
+    // of a sample. Compare track instants exactly. Video wins a tie.
+    let audio_first = start * view.fps_num.to_u64() < packet.dts * hz.num()
+    let frame = MuxFrame {
+        video_offset: if audio_first { end + audio } else { end }, video_bytes: video,
+        audio_offset: if audio_first { end } else { end + video },
+        audio: floki_core.IndexRange { start, end: stop }, idr: packet.idr,
+        packet_offset: packet.offset, first_nal: first.to_u32(), end_nal: end_nal.to_u32(),
+    }
+    index.frames.push(frame)
+    index.payload += video + audio
+    frame
+}
+
+priv fn mux_finish(move index: MuxIndex) -> (Vec<MuxFrame>, Vec<u8>) fails { MuxError } {
+    if index.frames.len() != index.camera.frames.to_u64() { fail .Drain }
+    let prefix = mov_prefix_size(index.payload)
+    if prefix != MUX_PREFIX {
+        for frame in mut index.frames {
+            frame.video_offset += prefix - MUX_PREFIX
+            frame.audio_offset += prefix - MUX_PREFIX
+        }
+    }
+    let footer = mux_moov(index.camera, index.clock, index.config, index.frames)
+    if prefix + index.payload + footer.len() > index.limit { fail .Limit }
+    (index.frames, footer)
 }
 
 /// Input is interleaved, finite L/R float32 at 48000 Hz. The limit covers
@@ -187,9 +230,9 @@ priv fn mux_layout(stream: MuxStream, clock: MuxClock, limit: u64, mut config: M
 pub fn MuxMovie.new(move stream: MuxStream, move audio: MuxPcm, limit: u64)
     -> MuxMovie fails { MuxError } {
     let camera = stream.view
-    let clock = mux_clock(camera)?
-    if limit == 0 || limit > MUX_MAX_BYTES || stream.bytes.len() > MUX_MAX_BYTES ||
-        clock.samples * MUX_PAIR_BYTES + MUX_PREFIX > limit { fail .Limit }
+    let index = mux_index(camera, limit)?
+    if limit > MUX_MAX_BYTES || stream.bytes.len() > MUX_MAX_BYTES { fail .Limit }
+    let clock = index.clock
     if !stream.eos || stream.packets.len() != camera.frames.to_u64() || stream.bytes.is_empty() {
         fail .Drain
     }
@@ -199,12 +242,18 @@ pub fn MuxMovie.new(move stream: MuxStream, move audio: MuxPcm, limit: u64)
     for value in pcm {
         if !std.f32.is_finite(value) { fail .Audio }
     }
-    let config = MuxConfig {}
-    let frames = Vec.with_capacity<MuxFrame>(stream.packets.len())
     let nals = Vec.with_capacity<MuxNal>(stream.packets.len())
-    let media_end = mux_layout(stream, clock, limit, mut config, mut frames, mut nals)?
-    let footer = mux_moov(camera, clock, config, frames)
-    if media_end + footer.len() > limit { fail .Limit }
+    for packet in stream.packets {
+        let start = index.annex
+        if packet.length > stream.bytes.len() - start {
+            fail .Packet { frame: index.frames.len().to_u32() }
+        }
+        let unit = stream.bytes.view_of()[start..start + packet.length]
+        let _ = mux_append(mut index, packet, unit, mut nals)?
+    }
+    if index.annex != stream.bytes.len() { fail .Drain }
+    let media_end = MUX_PREFIX + index.payload
+    let (frames, footer) = mux_finish(move index)?
     let MuxStream { view: _, packets: _, bytes, eos: _ } = move stream
     MuxMovie {
         camera, frames: move frames, nals: move nals, annex: move bytes, pcm: move pcm,

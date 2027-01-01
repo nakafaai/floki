@@ -35,6 +35,8 @@ out/film.exe --lint
 
 Keep `workspace.blood`, both package manifests and `film/main.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. The [SDK builder](film/sdk.blood) rejects extra host sources, nested manifests, links and capability changes. Run only trusted projects and binaries.
 
+The generated `FilmDeviceLive.encode` forwards the [film host](../film_host/README.md) picture callback to `floki_gpu.encode_windows_from`. The encoder requests one checked frame at a time after device admission. The CLI pins the host and encoder together.
+
 Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. Each then checks out the pinned commit from `https://github.com/nakafaai/floki.git` over HTTPS in a private staging directory, verifies HEAD and fetches the SDK's locked Blood dependencies. Network access is required. An unavailable source or a mismatch stops the command.
 
 Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385) to trusted local FFI packages. The temporary compiler workspace contains the native SDK and the stock entry point. Only show sources enter the capability-free `show` package. The executable runs without the checkout.

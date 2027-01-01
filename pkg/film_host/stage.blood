@@ -1,0 +1,113 @@
+namespace floki_film_host
+
+// Track the identity of the private, headerless media separately from the
+// output. Expected digests come from the writer, never from either file.
+priv struct MovieReplay {
+    priv path: str
+    priv stat: std.sys.Stat
+    priv codec: floki_interop.MuxCodec
+    priv parts: floki_interop.MuxParts
+}
+
+priv fn movie_size(movie: MovieReplay) -> u64 {
+    movie.parts.header.len() + movie.parts.media_bytes + movie.parts.footer.len()
+}
+
+priv fn replay_movie(movie: MovieReplay, emit: (u64, [u8]) -> () fails E)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, E } {
+    if std.sys.Fs.lstat(movie.path)? != movie.stat { fail .Invalid { field: "film.deliver.mux" } }
+    let fd = std.sys.Fs.open(movie.path, .ReadNonBlockNoFollow)?
+    {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != movie.stat { fail .Invalid { field: "film.deliver.mux" } }
+        let parts: view floki_interop.MuxParts = movie.parts
+        emit(0, parts.header.view_of())?
+        let hash = std.crypto.Sha256.new()
+        let scratch = std.bytes.Bytes.new()
+        let offset: u64 = 0
+        while offset < parts.media_bytes {
+            let count = std.num.min(parts.media_bytes - offset, floki_interop.MOV_BLOCK_BYTES)
+            scratch.clear()
+            if std.sys.Fs.read_at(fd, offset, count, mut scratch)? != count || scratch.len() != count {
+                fail .Invalid { field: "film.deliver.mux" }
+            }
+            hash.update(scratch.view_of())
+            emit(parts.header.len() + offset, scratch.view_of())?
+            offset += count
+        }
+        scratch.clear()
+        if hash.finish() != parts.media_sha256 || std.sys.Fs.read_at(fd, offset, 1, mut scratch)? != 0 ||
+            !scratch.is_empty() || std.sys.Fs.stat_fd(fd)? != movie.stat {
+            fail .Invalid { field: "film.deliver.mux" }
+        }
+        emit(parts.header.len() + offset, parts.footer.view_of())?
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.lstat(movie.path)? != movie.stat { fail .Invalid { field: "film.deliver.mux" } }
+}
+
+priv fn write_movie(path: str, movie: MovieReplay) -> std.sys.FileId needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let id = {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        replay_movie(movie) { _, bytes => std.sys.Fs.write_all(fd, bytes)? }?
+        std.sys.Fs.sync(fd, .Stable)?
+        let .Some(id) = std.sys.Fs.stat_fd(fd)?.file_id() else { fail .Invalid { field: "film.deliver.mux" } }
+        id
+    }
+    std.sys.Fs.close(move fd)?
+    id
+}
+
+// Check the same closed file against both the muxer and the independent
+// parser. Keep its identity through the final offline pass.
+priv fn inspect_movie(path: str, id: std.sys.FileId, movie: MovieReplay, source: DeliverSource)
+    -> (std.sys.Stat, str, str, str) needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let MovieRead { stat, sha256, container, wrong_chunk } = read_movie(path, movie_size(movie), .Some(movie), source.ledger)?
+    if stat.file_id() != .Some(id) { fail .Invalid { field: "film.deliver.mux" } }
+    let verified = match move container {
+        .Ok(value) => value,
+        .Err(_) => fail .Invalid { field: "film.deliver.container" },
+    }
+    let view = source.view
+    let frames = source.manifest.frames
+    if verified.video.codec != movie.codec || verified.video.width != view.extent.width ||
+        verified.video.height != view.extent.height || verified.video.timescale != view.fps_num ||
+        verified.video.duration != frames * view.fps_den.to_u64() || verified.video.samples.len() != frames ||
+        verified.audio.duration != source.samples.end - source.samples.start ||
+        verified.audio.chunks.len() != frames || verified.pcm_sha256 != source.pcm_sha256 || wrong_chunk.is_some() {
+        fail .Invalid { field: "film.deliver.container" }
+    }
+    (stat, sha256, verified.video_sha256, verified.pcm_sha256)
+}
+
+priv fn stage_track(staging: str, source: DeliverSource, move track: DeliveryTrack,
+    id: std.sys.FileId, qp: u32, encoder: FilmDeliveryEncoder) -> (FilmDeliveryMovie, std.sys.Stat)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let DeliveryTrack { view, codec, path, writer, packets, annex } = move track
+    let parts = writer.finish(true) catch { error => fail .Invalid { field: deliver_mux_field(error) } }
+    let media = std.sys.Fs.lstat(path)?
+    if media.kind != .File || media.nlink != 1 || media.file_id() != .Some(id) ||
+        media.len != parts.media_bytes || parts.annex_bytes != annex {
+        fail .Invalid { field: "film.deliver.mux" }
+    }
+    let replay = MovieReplay { path, stat: media, codec: view.codec, parts }
+    let file = deliver_file_name(codec)
+    let target = std.path.join(staging, file)
+    let movie_id = write_movie(target, replay)?
+    let (stat, sha256, video_sha256, pcm_sha256) = inspect_movie(target, movie_id, replay, source)?
+    if std.sys.Fs.lstat(replay.path)? != replay.stat { fail .Invalid { field: "film.deliver.mux" } }
+    std.sys.Fs.remove(replay.path)?
+    let stream = floki_gpu.DxStreamMetadata {
+        stream: view.stream, extent: view.extent, fps_num: view.fps_num, fps_den: view.fps_den,
+        frames: view.frames, gop: view.gop, qp, adapter: encoder.luid, codec: codec.clone(),
+        eos: true, packets,
+    }
+    let movie = FilmDeliveryMovie {
+        codec, file, bytes: stat.len, sha256, video_sha256, pcm_sha256,
+        annex_sha256: std.enc.hex_32(replay.parts.annex_sha256), annex_bytes: annex,
+        encoder: encoder.clone(), stream,
+    }
+    (movie, stat)
+}
