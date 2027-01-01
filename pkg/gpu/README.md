@@ -6,7 +6,23 @@ Open `with_canvas_desktop(.Local, ...)` for a native player window or
 `with_canvas_readback(true, extent, ...)` for an explicitly authorized offscreen
 inspection. Both use the same [D3D11 pipeline](desktop/canvas/pipeline.blood).
 Call `display_canvas` for a flip or `render_canvas` for tightly packed RGBA8 rows.
-Use the mesh sessions separately for depth, shadows and reflection passes.
+Use the separate Tide mesh sessions for the route and reflection passes.
+
+When `DesktopCanvas.scene` is present the [3D pass](desktop/scene3d/pass.blood)
+draws to the cleared canvas before rectangles and text. It allocates a
+D32_FLOAT camera depth target and a 2,048-square directional depth map on
+the first 3D frame. The [upload](desktop/scene3d/upload.blood) keeps typed
+vertex, corner, instance, joint, material and light buffers across draws.
+The [SM5 stages](desktop/scene3d/shader.blood) share posed positions between
+the light and eye passes. The eye pass compares the nearest shadow texel,
+shades opaque surfaces with Lambert diffuse and GGX specular, and clamps
+linear RGB to the RGBA8 target. A film tone transform is outside this path.
+
+Run `blood --frozen test pkg/gpu/desktop/scene3d --engine native --skip-tag hardware`
+on Windows to check shader compilation with D3DCompile offline. Use the
+[room probe](../cli/game/presentation/parity_tests.blood) on a reserved
+adapter to check pixels. The desktop device's base shader digests identify
+the canvas stages. The scene digest identifies the title packet.
 
 The compiler takes both entry points from the selected shader. The canvas
 uses `canvasVertex` and `canvasPixel`. The [scene](desktop/shader.blood)

@@ -267,6 +267,22 @@ The [CLI entry](cli.blood) selects native services by mode. Readback supplies gr
 
 The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
+For a [3D title](../player/README.md#send-an-indexed-scene), the same
+`--readback` route draws indexed meshes with depth and directional shadows
+before the rectangular overlays and HUD. The [canvas adapter](game/presentation/geometry.blood)
+builds the camera and shadow projections from the validated frame.
+`canvas_sha256` includes the scene digest when present.
+
+Run the [room probes](game/presentation/parity_tests.blood) without a device
+using `blood --frozen test pkg/cli/game/presentation --engine native --skip-tag hardware`.
+The fixture moves a cooked wall from 2 m to 4 m and replays the same actions
+to check capsule contact, depth, a door pose and shadow visibility.
+On a reserved Windows adapter, use
+`blood --frozen test pkg/cli/game/presentation/parity_tests.blood --engine native --tag hardware --show-output`.
+It prints adapter IDs and four readback hashes. Each frame checks nine
+interior pixel centres against the [CPU reference](game/presentation/oracle_tests.blood)
+within two RGBA8 codes per RGB channel, then checks the overlay and HUD.
+
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
 The [window](game/window.blood) uses one [timeline](game/timing/timeline.blood) for simulation, audio and presentation. It limits outstanding title audio to 4,800 stereo frames (100 ms), including the host queue. During overload, unprocessed ticks and fractional time carry over. If less than one tick fits and the endpoint makes no progress for two seconds, playback fails. A repaint never resubmits audio. Losing focus or reducing either window dimension to zero pauses simulation and clears pending controls and audio. On resume the device counters restart at zero and the title continues from its next sample interval.
