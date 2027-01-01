@@ -130,7 +130,7 @@ Hardware commands require explicit opt-in. See the [device guide](pkg/cli/README
 
 ## Architecture
 
-The [workspace](workspace.blood) lists 50 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 212 direct dependency grants and runs 19 negative controls. The [source policy](docs/source-boundary.md) pins 59 reviewed files, including every workspace manifest, the lock, the shader builder and the standalone Metal client.
+The [workspace](workspace.blood) lists 50 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 213 direct dependency grants and runs 19 negative controls. The [source policy](docs/source-boundary.md) pins 59 reviewed files, including every workspace manifest, the lock, the shader builder and the standalone Metal client.
 
 The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio.
 
@@ -149,6 +149,8 @@ Use the [host API](pkg/player/README.md#drive-a-host) to advance a batch of tick
 Build a [portable agent](pkg/player/README.md#run-a-portable-agent) with `floki game build DIR --target wasm32-wasip1 --opt z`. A WASI Preview 1 runtime can run `out-wasi/game.wasm` over standard streams without a filesystem grant. The desktop executable stays in `out/`.
 
 Embed the same player in an ARM64 app with [the native session interface](pkg/player/README.md#embed-a-native-session). The `android-arm64` target builds a shared library. The `ios-arm64` target builds a static archive. The app supplies input, display and sound.
+
+Inspect the desktop build with `floki game view DIR --inspect`. The [viewer](pkg/cli/README.md#inspect-or-display-a-verified-player) checks the title's frame stream and offers explicit D3D11 readback and window modes on Windows.
 
 Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
 
