@@ -16,7 +16,7 @@ The first two operations need no host services. The third needs `std.Unsafe`, `f
 
 ## Verify the program offline
 
-The [query generator](../pkg/gpu/vk_query_shader.blood) emits one `flokiCompute` entry with 8 by 8 by 1 threads. For file-based compilation, set `let target: floki_gpu.ShaderTarget = .Dxil` and use `target.slang_args(input, reflection, output)`. The [CLI example](#cli-example) uses the same argument generator. Always start with a fresh output directory and stop if a tool fails.
+The [query generator](../pkg/gpu/vk_query_shader.blood) emits one `flokiCompute` entry with 8 by 8 by 1 threads. For file-based compilation, set `let target: floki_pass.ShaderTarget = .Dxil` and use `target.slang_args(input, reflection, output)`. The [CLI example](#cli-example) uses the same argument generator. Always start with a fresh output directory and stop if a tool fails.
 
 | Root descriptor | Register in space 0 | Resource |
 | --- | --- | --- |

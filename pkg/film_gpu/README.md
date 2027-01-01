@@ -16,8 +16,8 @@ All operations live on the linear `FilmGpuSession` under the `FilmGpuHost` bundl
 - `clear_visibility_3d(mut session)` deactivates Pass 1 gating.
 - `readback_visibility_3d(mut session)` returns the 1x axial depth in metres and `thing_id` maps.
 - `readback_visibility_samples(mut session, x, y, width, height)` returns 4x MSAA depths, owners, witnesses, paint and ambiguity masks and per-path masks for the selected rectangle.
-- `visibility_counts(mut session, table)` streams 64-row strips and validates witnesses and depths against the surface table.
-- `begin_timing(mut session)`, `device_timing(session)` and `vis_timing(session)` return GPU and host timing (`DeviceTiming`, `Vis3dTiming`).
+- `visibility_counts(mut session, table)` returns `floki_film_pass.VisibilityCounts` after validating witnesses and depths against the surface table in strips of up to 64 rows.
+- `begin_timing(mut session)`, `device_timing(session)` and `vis_timing(session)` return GPU and host timing (`DeviceTiming`, `floki_film_pass.Vis3dTiming`).
 
 Negative driver codes from the backend are preserved in `.Driver { code }`. The session is single-threaded and session-confined.
 
@@ -40,17 +40,7 @@ The Windows x64 backend is a trimmed Direct3D 12 implementation in the package r
 - `vis3d.blood`: BLAS/TLAS build, dispatch, fallback compute and visibility readbacks.
 - `timing.blood`: timestamp query heap, collection and timed submission.
 
-On Apple silicon, [`MetalKernel.check`](metal/compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_gpu.apple_probe.QueryOptions` with `allow_hardware: true` and provide the GPU package's `Runtime`, `Metal` and `RayMetal` services. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
-
-Run `blood --frozen test pkg/film_gpu/metal/compile_tests.blood --engine native --tag hardware` with device permission. The [checks](metal/compile_tests.blood) release each pipeline after compilation. For a complete raster exposure use the Metal entry below. `FilmGpuSession.open` remains the Windows session constructor.
-
-### Metal frame execution
-
-On the main thread, provide `floki_gpu.apple_probe.PassHost` and call [`FilmGpuSession.render_metal(options, scene, vis, ray, probe)`](metal/frame.blood). Supply an opted-in `QueryOptions`, a compiled canvas and a same-size visibility scene. Choose `ray = true` for a primitive acceleration structure over world-space triangles or `false` for explicit fallback compute. Both run the shared visibility shader, then the original ink raster with the same coverage, four sample depths, owners and witness buffer still on device. The optional probe selects per-path masks. Each call releases its resources after readback. [Scene recording](metal/frame.blood) preserves the compiler's tile scissors, fused clears and per-lane history. [Operations](metal/operations.blood) cover opcodes 0 through 10, including [pattern copies, mask compositing and frame-local plates](metal/composite.blood), [Gaussian blur, fractal noise, displacement and shadow](metal/filters.blood) and the shared contact shader. An empty visibility scene takes the explicit compute path. A missing plate fails. Cross-frame retention belongs to F3 and is outside this call.
-
-`MetalFrame` holds RGBA8, four-lane depth and slot maps, closest depth and parent ID, shadow/AO and tagged evidence in little-endian row order. Evidence starts with four words per pixel. Bits 31 and 30 denote paint and ambiguity. The remaining bits encode the one-based witness. Probe masks follow in pixel then path order. [`MetalFrame.samples(area)`](metal/readback.blood) decodes a bounded rectangle, including per-path masks only when the rectangle matches the probe. `MetalFrame.visibility_counts(table)` checks the surface table digest and counts mismatches. Output storage, including probe and history words, has a 256 MiB limit per buffer. `timing` contains the two GPU command durations including uploads, acceleration builds and final staging. Host wait and bounded readback are measured separately. All durations use nanoseconds.
-
-Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/film_gpu/metal --engine native --guard --show-output` with access. The [projection regression](metal/frame_tests.blood) uses a one-metre square at three metres with a 96-pixel focal length. Its 32-pixel footprint determines the expected colors, depths, owners and probe masks independently of either shader. A second test compares every pixel and owner of a 1920 by 1080 frame against two overlapping planes with a half-pixel cutout. The [operation tests](metal/operations_tests.blood) cover masked repeat patterns, saved plates, blur and shadow edge values, displacement and depth-gated contact shading. These are analytical device regressions. Show-specific reference images and cross-platform parity remain separate checks.
+On Apple silicon use the [standalone Metal film package](../film_metal/README.md). Only the integration tests here depend on it. The [shared film pass package](../film_pass/README.md) provides the shader entry names, contact shader, scene math, timing and visibility counts for both recorders.
 
 ## Shader sources
 
@@ -58,14 +48,13 @@ Generic HLSL kernels are stored as Pure Blood string constants under `shaders/`:
 
 - `core.blood`: clear, surface copy to pixels, matte sampling and composite blit kernels.
 - `filters.blood`: SVG fractal noise, separable Gaussian blur, turbulence displace, drop shadow and plate blit kernels.
-- `contact_ao.blood`: dual-target 3D contact ambient occlusion and crevice shading kernel.
-- `vector.blood`: program assembly and the exported entry point names.
+- `vector.blood` assembles the program with [shared entry names](../film_pass/kernels.blood) and exposes the [contact shader](../film_pass/contact.blood).
 
 The shared raster and coverage math come from `floki_ink.hlsl_raster()`, and visibility kernels come from `floki_visibility.hlsl_visibility(ray_query)`. Show-owned grade, audit, planar reflection, weather, cloth and video kernels are not part of this package.
 
 ## Checks
 
-Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_gpu/film_gpu_tests.blood --engine native`. With device permission, include the Windows hardware tests using Blood 0.0.30:
+Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood --engine native`. With device permission, include the Windows hardware tests using Blood 0.0.30:
 
 ```sh
 blood --frozen test pkg/film_gpu
