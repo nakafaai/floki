@@ -106,12 +106,14 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 
 | Command | What it does |
 | --- | --- |
-| `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`. |
+| `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`, `modules_sha256` and `lock_sha256`. |
 | `floki game plan DIR` | Executes `blood --frozen run game.main -- --emit-plan`, then reads and validates the newly emitted binary `DIR/game.plan` and requires a declared target. |
 | `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and compiles `game.main` with the frozen compiler. Publishes `out/game.exe` for Windows or `out/game` for Linux and macOS, plus the text receipt `game.build`. |
 | `floki game play DIR` | Rebuilds for the host and starts an interactive text session. |
 
-The default build uses the declared native profile, `--opt 3` and `--lto full`. Supported target slugs are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) records the source and lock digest, plan digest, title, target, launch path, executable size and SHA-256. Keep it with the matching build.
+The default build uses the declared native profile, `--opt 3` and `--lto full`. Supported target slugs are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) uses `floki.game.build.v2`. It records the combined project identity, separate SHA-256 values for the Blood modules and lockfile, the plan digest, title, target, compiler version, optimization settings, launch path, executable size and digest. The compiler version fingerprint covers the exact output of `blood version`, including its final newline. It does not attest the compiler executable. The build compares version reports in the project directory before and after compilation. Keep the receipt with the matching build. Older receipts require a fresh build.
+
+The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
 
 At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop. The starter shows position as text. It opens no GPU window and makes no measurement of graphics or audio devices.
 
@@ -219,6 +221,21 @@ Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `
 Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof_command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
 
 Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+
+## Verify the swept collision query
+
+The [independent checks](swept/evidence_tests.blood) compare device pairs with an exhaustive search over 257 swept boxes and an analytic set of 50,001 pairs among 100,003 bodies. They compare safe fractions against a double-precision reference and known crossings, sample 513 points per trajectory, and reject corrupted readbacks with recomputed digests. The [hardware test](swept/device_tests.blood) also submits initial penetration and pair overflow. Both submissions must be rejected during readback.
+
+The [motion inputs](swept/fixtures_tests.blood) include two shots through a triangle of zero thickness. With eight pairs, the moving triangle stops the entire batch before a quarter tick. In isolation the projectile travels from x = −12 m towards x = 12 m. Its applied x must be between −10 mm and −0.1 mm, within 2 μm of the motion evaluated at the returned fraction. The unclipped trajectory intersects at half a tick.
+
+Require zero missing or extra pairs. Each crossing must stop strictly before the analytic intersection, less than 0.0002 tick early and within 0.0001 tick of the independent reference. All 513 sampled separations on each participating path must exceed 0.1 mm. At the returned fraction the measured lower bound may exceed the reference gap by at most 2 μm or fall short by less than 160 μm. Compare each unit barrier term to the double-precision evaluation at the reported bound with absolute tolerance 0.000001 plus 0.00003 times its magnitude.
+
+After the frozen check, run the first command without a device. Run the second command only with the matching D3D12 or Metal device reserved. The solver uses the [same program and bindings](../gpu/README.md#query-a-swept-hierarchy) as the public API.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/sim_core/swept pkg/gpu/solver/swept_tests.blood pkg/cli/swept
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/swept/device_tests.blood
+```
 
 ## Verify resident solver histories
 

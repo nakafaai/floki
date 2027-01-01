@@ -435,6 +435,21 @@ blood --frozen check
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/dispatch_tests.blood
 ```
 
+### Query a swept hierarchy
+
+[`solver_swept`](solver/swept.blood) records one tick on `.Dxil` or `.MetalSource`. Build a `SolverSwept` from the exact [domain program](../sim_core/README.md#sweep-a-contact-candidate), a pair capacity and one of these inputs.
+
+| Input | Program | Supplied bytes |
+| --- | --- | --- |
+| `.Bounds` | `lbvh_source(metal)` | One 32-byte `Aabb3` per body, unique IDs, finite ordered bounds within ±10¹⁵ m and nonzero seven-bit channel masks |
+| `.Features` | `swept_source(metal)` | The 80-byte records returned by `pack_sweep` |
+
+Set `metal` for `.MetalSource` only. SPIR-V has no admitted recipe. Use 1 to 131,072 bodies and 1 to 1,048,576 pair slots. The [schedule](swept/schedule.blood) binds one 16-byte control view per merge level. Each level reads and writes disjoint halves of a resident buffer. Traversal skips rejected subtrees and tests each unordered pair once. An overflow sets a sticky fault. The solver rejects partial results.
+
+After `plan.validate(budget)`, submit through `solver_windows_batched` or `apple_probe.run_solver` with explicit hardware access. Call `plan.verify(report.completion)` before interpreting bytes. The [receipt](swept/receipt.blood) starts with 64 bytes of counters. Word 0 gives the candidate count, word 1 the fault bits, word 2 the tick and word 3 the minimum fraction as binary32. The second output holds twice the requested capacity in 16-byte `BroadphasePair` records. Read only the sorted prefix of the reported count. Feature mode adds one 48-byte `SweepSample` per reserved pair, with the same live prefix. The fourth feature-mode output contains one 48-byte position record per feature. Read three header words for ID, packed channel and arity, and tick, followed by three xyz triples in metres. The device advances every vertex by the same minimum fraction before staging. A fraction of one in bounds mode provides no narrow-phase evidence.
+
+Two failures identify the zero-based dispatch that raised the fault. A pair overflow returns `SolverError.Device` with code 1 at `.Pairs` when the reservation count exceeds capacity and the unfinished traversal count agrees. A zero step at an initial impact returns code 4 at `.Shorten` when the first round records impact and the position buffer remains untouched. D3D12 wraps these errors in `DxSolverFailure.Readback`. An unknown bit, inconsistent counters or malformed impact record fails the [receipt check](swept/receipt.blood) without confirming either hazard. Discard the whole tick in every failure case.
+
 ### Submit a seam, island or ocean history
 
 [`solver_seam`](solver/seam.blood) accepts the two C43 planar seam drives (0.8 and 3.6 N/m) with the unloaded 20 by 28 mesh. A 128-lane group advances each of 2,400 ordered substeps. Only the 64-byte job view changes. The two job digests fix the grid spacing at 1/28 m and the step at 1/480 s. Stage all 45,158,400 node bytes followed by 12,288,000 trace bytes after the final barrier.
