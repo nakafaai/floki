@@ -17,6 +17,13 @@ A title is a separate Blood workspace. Keep its levels, action meanings and stat
 
 [`TitleSpec.encode_plan()`](plan_codec.blood) writes `FLKPLAN1`, a little-endian `u32` schema and the fields in declaration order. UTF-8 byte lengths and list counts are little-endian `u64` values. `TitleSpec.decode_plan(bytes)?` consumes exactly one current record, at most 16 MiB. Decoding checks the representation. Validation checks the values. `plan_digest()` hashes the exact encoded bytes with SHA-256. `ContentLedger.digest()` hashes the `FLKCONT1` domain, schema and ordered bindings.
 
+The [document policy](documents.blood) reserves JSON and glTF names in
+world keys, content keys, resource keys and portable asset paths. Each component
+is checked case-insensitively after removing trailing `.gz`, `.zst`, `.zip`,
+`.xz` and `.bz2` layers. For example, `levels.JSONC.zip.gz/map.fmesh` fails
+validation and `run.json.actions` remains a valid recording name. Plan validation
+reports `UnsupportedWorldKey` or `UnsupportedContentKey` at the offending index.
+
 ### Supply resources before play
 
 Declare one [Resource](resources/verify.blood) for each content binding. Provide the same ID, key and kind, the exact source bytes and any prerequisite IDs in `requires_ids`. Procedural games with no content bindings supply an empty list. The [player](../player/session.blood) verifies the complete set and rejects missing or duplicate entries, digest mismatches, unresolved prerequisites and cycles before creating the state. Resource order is independent of declaration order. Identify resources by ID in the factory.

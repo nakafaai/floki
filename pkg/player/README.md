@@ -319,9 +319,9 @@ replays the file and produces the same trace for deterministic rules.
   all three and use the same title build for replay. An action log stores
   events, so the caller supplies the total duration separately.
 - Use distinct, portable project-relative paths such as `out/test.trace`.
-  The [title path rules](../title/assets/asset.blood) apply. The player rejects
-  `.json`, `.json5`, `.jsonl`, `.glb` and `.gltf` suffixes in any letter case
-  for input, recording and trace paths. Output files must be new and their
+  The [title path rules](../title/assets/asset.blood) apply. The player checks
+  every component for [JSON and glTF names](../title/documents.blood),
+  including nested archive suffixes. Output files must be new and their
   parent directories must already exist.
 
 On scripted success the player writes `ticks`, `plan_sha256`, `state_blake3`,

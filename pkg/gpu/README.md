@@ -8,6 +8,11 @@ inspection. Both use the same [D3D11 pipeline](desktop/canvas/pipeline.blood).
 Call `display_canvas` for a flip or `render_canvas` for tightly packed RGBA8 rows.
 Use the mesh sessions separately for depth, shadows and reflection passes.
 
+The compiler takes both entry points from the selected shader. The canvas
+uses `canvasVertex` and `canvasPixel`. The [scene](desktop/shader.blood)
+keeps its own entry points and source digest. The Windows CPU test compiles
+both canvas stages and rejects those entry points against the scene source.
+
 `DesktopCanvas` clears the target and composites normalized top-left rectangles
 in order using straight 0xRRGGBBAA colors. The optional [label](desktop/canvas/label.blood)
 adds a single line of white small capitals for printable ASCII. Unsupported

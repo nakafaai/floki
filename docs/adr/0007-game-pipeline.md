@@ -18,7 +18,15 @@ Keep the title in a separate Blood workspace with its own `package.lock`. In the
 - [`floki_player`](../../pkg/player/package.blood) depends on `floki_core` and `floki_title`. It uses filesystem, standard I/O and environment capabilities. Its [rules interface](../../pkg/player/rules.blood) separates input bindings, state transitions, digests, descriptions and presentation. The [session driver](../../pkg/player/session.blood) uses the same factory and step function for interactive and recorded sessions.
 - [`floki_game`](../../pkg/game/README.md) remains a gameplay library. The [desktop host](../../pkg/host/README.md) supplies independent host and packet functionality. Neither determines the starter's gameplay.
 
+### Separate title records from world export
+
+The [title package](../../pkg/title/documents.blood) owns the JSON and glTF name policy across plan validation, resources, portable paths and CLI staging. Check all path components including nested compression suffixes. A source literal may contain a documentation URL, so source scanning checks its final suffix. Decode each typed binary record with its current codec. Opaque textures and audio still need a format decoder at the consumer.
+
+The [world exporter](../../pkg/cli/export_cmd.blood) consumes a serialized world and writes platform recipes and JSON manifests. It stays outside `game` and its offline job allowlist. Use `game build` for title executables or libraries and `game package` for desktop delivery. The [Tide desktop workload](../../pkg/desktop/README.md) retains its separate replay, sound and release evidence.
+
 ### Keep native authority at the app boundary
+
+The [viewer](../../pkg/cli/cli.blood) selects the provider set exhaustively by mode. Inspection has no native provider. Readback and audio preview each get their own services. The combined probe and window need both. The canvas owns its shader entry points independently of Tide. Blood 0.0.30 still requires `std.Unsafe` for the host's indirect calls and raw pointer reads. The title communicates over standard streams and receives no device handles.
 
 The CLI generates one [fixed bridge](../../pkg/cli/game/native/bridge.blood) with four exports. Its capability ceiling matches the game entry's filesystem, standard streams and environment grants. The exported functions require no effects. The app owns the event loop, display, audio and output buffers. The player's [native session](../../pkg/player/playback.blood) and stream command share input validation, simulation and frame encoding.
 
