@@ -418,6 +418,8 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan examples/room.json room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+
 ```sh
 ./floki probe examples/room.json
 ./floki catalog examples/room.json
@@ -428,6 +430,7 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 | Command | What it checks or returns |
 | --- | --- |
 | `probe WORLD` | Parse the world, validate each room and evaluate both cameras at the start of every shot. Return the ABI and counts of sets, parts and shots. |
+| `plan WORLD NEW.html [PART_INDEX TIME_NS CUT_M]` | Measure the dressed set at the requested time. Defaults are part 0, time 0 ns and a cut at world Y = 1.2 m. The output must be new. The JSON receipt includes a readback digest. |
 | `catalog WORLD` | List sets, generated props, lights, parts, shots and actors. Part indices start at zero. |
 | `scout WORLD PART_INDEX SHOT_ID` | Inspect the opening instant. Matrices use row-major order. Projected coordinates start at the top left. An off-screen point retains its coordinates. A point behind the camera has a null projection. |
 | `export-usda WORLD OUT.usda` | Write the [Floki USDA profile](../interop/usda.blood) and verify reconstruction from disk. Custom attributes retain the scene recipe. Arbitrary USD stages are outside this profile. |
