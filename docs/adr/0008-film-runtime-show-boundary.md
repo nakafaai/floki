@@ -39,6 +39,10 @@ The remaining generic GPU gaps currently exist only in Nenek's `engine/gpu`:
 11. **Upgrade compiler and Floki before film runtime work.** Blood 0.0.29 is adopted in Floki first, released, then adopted in Nenek. Visual changes remain gated by 0 LSB canonical parity unless the owner explicitly approves a reviewed change with before and after evidence.
 12. **The old package-count target is retired.** Nenek's target is a show package boundary, not a fixed 18-package count. The 25,000-line package ceiling still splits show code into cohesive show packages.
 
+## Implementation status
+
+Wave 1 is partially landed: `pkg/film_host` provides `FilmParams`, exact shutter clocks, the `FilmShow` seam, `FilmHost`, offline lint/params/layout reports, the DXR `Painter`, still/render/verify commands and the film binary CLI; `floki film new/check/build` author a Blood starter project and emit its build recipe, and `floki film verify|render|deliver` spawn the built binary. Delivery encoding and movie mux report `film.deliver.unsupported` in this pass. macOS Metal capture and the F1-F5 GPU sessions remain later work.
+
 ## Consequences
 
 - One authored film compiles to one binary; Floki cannot silently depend on show JSON or show code.

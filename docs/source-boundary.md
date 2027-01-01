@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.29. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `e81cbcb1b714fe58b5f7105029795fb684385674`. Direct imports use `source: .Blood`. All 34 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.29. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `e81cbcb1b714fe58b5f7105029795fb684385674`. Direct imports use `source: .Blood`. All 35 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -32,6 +32,10 @@ Companion also imports `verify` only in tests. The only transitive workspace gra
 ### Generic host library
 
 The [host package](../pkg/host/package.blood) is the generic title runtime and desktop-host library with Fs, Stdio and Env capabilities. It declares no FFI symbols of its own, consumes the GPU platform-host contract, and opens no window or GPU frame. It hosts `TitleRuntime`, `DesktopHost`, `DesktopScene`, the HUD command stream, the 48 kHz audio ring, the verified `.fpak` loader, settings/save slots, telemetry, and the package-internal cross-OS `FpsHost`/`FpsControls` model. See [pkg/host/README.md](../pkg/host/README.md).
+
+### Film host library
+
+The [film_host package](../pkg/film_host/package.blood) is the Pure Blood one-binary film runtime with `caps: []` and an empty FFI symbol list. It owns `FilmParams`, exact rational shutter clocks, the `FilmShow` service seam, `FilmHost` validation and selection, the DXR `Painter` and capture path, offline layout reports, frame rendering, cache identity, offline verification and the film binary CLI. It never imports show names, show data or authored plan JSON; a show package supplies one `FilmShow` layer. It depends only on workspace libraries: core, film, GPU, render, color, denoise, audio, interop and verify. See [pkg/film_host/README.md](../pkg/film_host/README.md). Delivery encoding and movie mux remain unsupported in this pass and report `film.deliver.unsupported`.
 
 ### Windows desktop host
 
