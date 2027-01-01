@@ -146,9 +146,13 @@ floki game cook assets cooked --codec zstd --chunk-size 65536 --bc-route auto
 
 Use the actual SPDX expression for your files. [Import](game/import_cmd.blood) requires `--license SPDX-EXPR`. Without that flag, `cook` records an unspecified decision and `license_clear=false`. Both accept `--codec raw|zstd|deflate|tiled-deflate`, `--chunk-size N` (256 to 16,777,216 bytes) and `--bc-route auto|bc7|bc5|bc3`. The cook example shows the defaults.
 
-Supply a source tree of up to 128 regular files, 64 MiB each and 256 MiB total, with at most eight path segments. Use a fresh output directory. The [cookers](game/cook.blood) validate [FMESH v2](../assets/README.md) binary geometry, KTX2, 48 kHz mono or stereo 16/24-bit PCM WAV, EXR and PNG. KTX2 RGBA8 block compression runs on the CPU and records `bc.quantization` loss. Existing supported BC blocks and Basis payloads pass through. PNG round trips losslessly. Supply `.fmesh` geometry produced by `floki_assets.encode_meshlet_mesh`. The game pipeline rejects GLB and glTF, including JSON scene chunks renamed as binary meshes.
+Supply a source tree of up to 16,384 regular files, at most 64 MiB each, with at most eight path segments. Use a fresh output directory. The [cookers](game/cook.blood) validate [FMESH v2](../assets/README.md) binary geometry, KTX2, 48 kHz mono or stereo 16/24-bit PCM WAV, EXR and PNG. KTX2 RGBA8 block compression runs on the CPU and records `bc.quantization` loss. Existing supported BC blocks and Basis payloads pass through. PNG round trips losslessly. Supply `.fmesh` geometry produced by `floki_assets.encode_meshlet_mesh`. The game pipeline rejects GLB and glTF, including JSON scene chunks renamed as binary meshes.
 
-Inspect `assets.fpak` and the binary `cook.manifest`, `asset.ledger` and `package.receipt`. The report includes readback and reload checks. Asset rights and device upload require separate review.
+The [collection writer](game/parts.blood) sorts logical paths and starts a new part at 128 files or 64 MiB of source data. Smaller trees use a single archive. Pass `--part-files N` (1 to 128) to request an indexed collection even for a small tree. The `assets.index` digest pins every part receipt. To reuse verified parts with unchanged inputs, supply `--reuse-from DIR --reuse-sha256 HEX` with the previous collection and its trusted `index_sha256`. Keep the same part size for stable boundaries. Use a fresh destination each time. The optional `--cancel-file FILE` stops cooking when the file appears between assets or parts.
+
+Use `floki game read-asset DIR INDEX_SHA256 ASSET OFFSET LENGTH NEW_FILE` to read a nonempty byte range from a collection into a new file. The loader reads one complete archive for verification and decompresses the requested range. Other parts remain unopened.
+
+In each part, inspect `assets.fpak` and the binary `cook.manifest`, `asset.ledger` and `package.receipt`. The report includes readback and reload checks. Asset rights and device upload require separate review.
 
 ### Package a desktop build
 
