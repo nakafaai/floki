@@ -419,6 +419,34 @@ A strip can cover up to 8,388,480 pixels and 67,108,864 primary paths per shutte
 
 Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine native` to verify bit-packing, 2D dispatch grids, shader math, ABI header derivation, zero-copy VRAM handoff validation, and deterministic HLSL and Metal 3 shader parity offline. On an authorized Apple silicon Mac, run `blood --frozen test pkg/gpu/apple_visbuf_device_tests.blood --engine native` to compile the generated Metal 3 library and construct all nine compute pipeline states directly on `MTLDevice`.
 
+## Rigid contact data
+
+Call [solver_rigid](solver/rigid.blood) with the source produced by
+`floki_rigid.contact_source(metal, floki_sim_core.lbvh_source(metal))`
+and the controls and pieces from [ContactScene.batch](../rigid/contact/scene.blood).
+Use `metal = false` for `.Dxil` or `true` for `.MetalSource`. The source
+pin covers the complete program. Other targets fail with `.Source`.
+Prediction checks the last committed tick before the hierarchy resets.
+The same buffers hold bounds and sorted pairs throughout the solve.
+Every color reads a 32-byte control view and completes behind a device
+barrier before the next color. All stages of one tick fit in one submission,
+including eight warm-start passes, 64 color passes and both 17-level
+merge sorts at maximum size. A single-tick plan omits the warm start.
+
+Each snapshot costs `128 * bodies + 64 + 64 * capacity` bytes. The plan
+charges all ticks, upload, storage and scratch before dispatch. A device
+pair overflow reports `SolverFault` code 1 on the pair traversal. A color
+overflow reports 524288 on the coloring pass. The reader checks the
+traversal count or exhausted color mask and rejects a lone fault bit.
+
+The [scene validator](rigid/admission.blood) checks clock bounds, chain
+spans, normalized quaternions and per-color controls before dispatch.
+The [frame validator](rigid/receipt.blood) reads the 128-byte piece rows,
+16 hierarchy counters and 64-byte contact rows in order. Stale clocks,
+overlapping colors, reordered IDs, excess friction and a healed fracture
+are errors. The [negative controls](rigid/receipt_tests.blood) exercise
+these checks without a device.
+
 ## Plan and verify solver dispatches
 
 The [volume press](press/schedule.blood) admits the 125-node specimen from [the deformation guide](../deformable/README.md#check-a-volume-press). Each tick dispatches eight-color relaxation, nine parallel Schwarz solves and a shared line search. The [reader](press/receipt.blood) checks the tick, platen clearance and skin against the committed nodes. `SolverPlan.inspect_dxil` compiles the sealed program and checks every pass against reflection without opening a device.
