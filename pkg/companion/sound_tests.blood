@@ -1,0 +1,130 @@
+namespace floki_companion
+
+// A short positive left impulse and a negative right impulse at the other
+// end of each interval. Distinct amplitudes identify stale or repeated PCM.
+priv fn marked_pair(identity: CompanionScope, frame: u32, epoch: u64, idr: bool)
+    -> MotionSample fails { MotionError } {
+    let (receipt, packet, span) = motion_fixture(identity, frame, epoch)
+    // Two 32x32 black pictures at 30 Hz, encoded as baseline AVC with
+    // x264 (one IDR, one P, AUD enabled, SEI removed). No source media.
+    let bytes: Vec<u8> = if idr {
+        [0, 0, 0, 1, 9, 16, 0, 0, 0, 1, 103, 66, 192, 10, 218, 37, 176, 17, 0, 0, 3, 0, 1, 0, 0, 3, 0, 60,
+            143, 18, 38, 160, 0, 0, 0, 1, 104, 206, 15, 200, 0, 0, 1, 101, 136, 132, 58, 38, 40, 0, 9, 2, 201, 215, 94]
+    } else {
+        [0, 0, 0, 1, 9, 48, 0, 0, 1, 65, 154, 32, 38, 139]
+    }
+    packet.idr = idr
+    packet.length = bytes.len()
+    let pcm = Vec.filled<i16>(3200, 0)
+    pcm[0] = (256 + frame).to_i16()
+    pcm[3199] = -(512 + frame).to_i16()
+    MotionSample.stage(receipt, packet, bytes.view_of(), span, pcm.view_of())?
+}
+
+priv fn check_markers(mut decoder: floki_interop.ViewportDecoder, wire: [u8], mut at: u64,
+    epoch: u64, frame: u64) fails { floki_interop.ViewportWireError } {
+    let .Some(video) = decoder.read(wire, mut at)? else { fail .Partial }
+    let .Some(audio) = decoder.read(wire, mut at)? else { fail .Partial }
+    assert video.header.kind == .Frame && audio.header.kind == .Audio
+    let v = video.metadata
+    let a = audio.metadata
+    assert a.key == v.key && v.key.epoch.value == epoch && v.key.sequence.value == frame + 8
+    assert v.timescale == 30 && v.pts.value == frame && v.duration.value == 1
+    assert a.timescale == 48000 && a.duration.value == 1600
+    assert a.pts.value * 30 == frame * 48000
+    let data = audio.payload.view_of()
+    assert data.len == 6400 && data[0] == frame.to_u8() && data[1] == 1
+    for i in 2..6398 { assert data[i] == 0 }
+    assert std.bytes.load_u16_le(data, 6398) == (65536 - 512 - frame).to_u16()
+}
+
+test "motion expiry cuts a partial stereo interval and a fresh IDR preserves absolute sample time" {
+    provide { std.sys.Host } {
+        let hub = test_hub(4781, false)?
+        let identity = hub.scope()
+        let old = http.ConnId { slot: 1, gen: 1 }
+        let fresh = http.ConnId { slot: 1, gen: 2 }
+        let wire = std.bytes.Bytes.new()
+        let decoder = floki_interop.ViewportDecoder.new()
+        let at: u64 = 0
+        let first = provide { LeaseTestClock(100) } {
+            let grant = hub.issue("player", .Playtester, .Hs256, 1)?
+            hub.begin_motion(grant.grant_id, marked_pair(identity, 0, 2, true)?, 65536)?
+            hub.publish_motion(marked_pair(identity, 1, 2, false)?)?
+            grant
+        }
+        provide { LeaseTestClock(first.expires_ns - 110_999_999) } {
+            let .Pull { head, .. } = open_motion(mut hub, old, first.grant_id)? else { fail AccessError.Forbidden }
+            assert head.headers.get("X-Floki-Grant-Ms") == .Some("110")
+            assert pull_frame(mut hub, old.raw(), mut wire) == .More
+            let .Some(config) = decoder.read(wire.view_of(), mut at)? else { fail AccessError.Scope }
+            assert config.header.kind == .Config
+            check_markers(mut decoder, wire.view_of(), mut at, 2, 0)?
+            let size = hub.motion.queue[0].bytes.len()
+            assert pull_motion(mut hub, mut wire, size - 1) == .More
+            let .Some(video) = decoder.read(wire.view_of(), mut at)? else { fail AccessError.Scope }
+            assert video.header.kind == .Frame && video.metadata.pts.value == 1
+            assert decoder.read(wire.view_of(), mut at)?.is_none()
+        }
+        provide { LeaseTestClock(first.expires_ns) } {
+            let before = wire.len()
+            assert pull_frame(mut hub, old.raw(), mut wire) == .Abort && wire.len() == before
+            assert (try decoder.finish()).err() == .Some(.Partial)
+            assert hub.motion.queue.is_empty() && !hub.motion_active(2)
+            let key = marked_pair(identity, 4, 3, true)?
+            assert (try hub.begin_motion(first.grant_id, key, 65536)).err() == .Some(.Denied)
+            let second = hub.issue("new", .Playtester, .Hs256, 2)?
+            hub.begin_motion(second.grant_id, key, 65536)?
+            hub.publish_motion(marked_pair(identity, 5, 3, false)?)?
+            hub.drain_motion(3)?
+            let .Pull { head, .. } = open_motion(mut hub, fresh, second.grant_id)? else { fail AccessError.Forbidden }
+            assert head.headers.get("X-Floki-Grant-Ms") == .Some("2000")
+            let resumed = std.bytes.Bytes.new()
+            assert pull_frame(mut hub, old.raw(), mut resumed) == .Abort && resumed.is_empty()
+            assert pull_frame(mut hub, fresh.raw(), mut resumed) == .More
+            assert pull_frame(mut hub, fresh.raw(), mut resumed) == .More
+            assert pull_frame(mut hub, fresh.raw(), mut resumed) == .Done
+            let clean = floki_interop.ViewportDecoder.new()
+            let pos: u64 = 0
+            let .Some(config) = clean.read(resumed.view_of(), mut pos)? else { fail AccessError.Scope }
+            assert config.header.kind == .Config && config.metadata.key == key.receipt.key
+            check_markers(mut clean, resumed.view_of(), mut pos, 3, 4)?
+            check_markers(mut clean, resumed.view_of(), mut pos, 3, 5)?
+            let .Some(end) = clean.read(resumed.view_of(), mut pos)? else { fail AccessError.Scope }
+            assert end.header.kind == .End && pos == resumed.len()
+            clean.finish()?
+        }
+    }
+}
+
+test "a submillisecond grant cannot reserve a motion reader" {
+    provide { std.sys.Host } {
+        let hub = test_hub(4781, false)?
+        let grant = provide { LeaseTestClock(100) } {
+            let first = marked_pair(hub.scope(), 0, 2, true)?
+            let issued = hub.issue("player", .Playtester, .Hs256, 1)?
+            hub.begin_motion(issued.grant_id, first, 65536)?
+            issued
+        }
+        provide { LeaseTestClock(grant.expires_ns - 999_999) } {
+            let conn = http.ConnId { slot: 1, gen: 1 }
+            assert (try open_motion(mut hub, conn, grant.grant_id)).err() == .Some(.Expired)
+            assert hub.motion.reader.is_none()
+        }
+    }
+}
+
+test "the emitted player checks the grant before scheduling a complete picture and PCM interval" {
+    let page = html.Html.into_str(motion_page(motion_script())?)
+    let script = panel_test_body(page, "<script>", "</script>")?
+    let anchor = script.find("const sent = performance.now(), audioStart = audio.currentTime")?
+    let request = script.find_from("const response = await get(", anchor)?
+    let lifetime = script.find_from("counter(response.headers.get('X-Floki-Grant-Ms'))", request)?
+    let cutoff = script.find_from("until = sent + ttl", lifetime)?
+    let start = script.find_from("audioStart + ttl / 1000", cutoff)?
+    assert anchor < request && request < lifetime && lifetime < cutoff && cutoff < start
+    let schedule = panel_test_body(script, "function schedule(image, pair)", "function output(image)")?
+    assert schedule.find("end > deadline.audioEnd")? < schedule.find("source.start(start)")?
+    assert schedule.contains("pictures.push({image, key:meta.key, start})")
+    assert script.contains("clearTimeout(run.expiry)") && script.contains("run.expiry = setTimeout(expire, remaining)")
+}
