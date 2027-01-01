@@ -69,6 +69,8 @@ Canonical digests use the byte order of `std.json.encode`. The ledger feeds one 
 - `CacheEntry { schema, key, pixel_sha256, audio_sha256 }` is a cached result bound to its exact key. `CacheEntry.validate_for(entry, expected)` distinguishes a changed film plan (`.StalePlan`) from any other key difference including backend, samples, strata or `params_sha256` (`.Mismatch`), and validates both digests.
 - `CacheIssueKind` adds `.ParamsDigest` with field name `cache.params_sha256`. Schema version 2 requires `params_sha256` on `RenderSettings`, `CacheKey` and `CacheEntry`; there is no v1 compatibility path.
 
+Both key methods on `FilmSpec` validate the current spec on every call and compute its digest for each successful lookup. Use them for a single request or after editing a spec. For repeated frame requests in a show, load a [FilmPlan](../film_show/README.md#plan-a-film-without-a-device) once and reuse it.
+
 ### `parity.blood`
 
 - `PARITY_SCHEMA = 1`, `CANONICAL_FILE_MAX = 256`.

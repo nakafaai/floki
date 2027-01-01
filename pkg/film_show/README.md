@@ -25,6 +25,8 @@ assert first.shot == shot.shot
 
 The plan retains shots, reels and cards. `spec()`, `reel_plan()`, `params()` and `shot_plan(index)` borrow their data. `scenes()` and `shot_plans()` return slices. A report that needs ownership can consume the plan with `into_catalog()`.
 
+Loading uses the verified reel plan digest for every shot key. Each frame request finds the last shot starting at or before that frame by binary search. The incoming shot owns the cut, and a request at or beyond `total_frames()` returns `.OutOfRange`. Lookup takes O(log shots) and allocates no index. The returned frame owns a copy of the shot key with frame scope and the requested sample count and strata. The backend and both digests stay fixed, even for a preview override. Load a new plan when the show or its parameters change.
+
 Use `select_film()`, `select_shot(id_or_index)`, `select_reel(id_or_index)`, `select_frames(first, count)` or `select_shard(index, count)`. IDs take precedence over zero-based decimal indices. Iterate `selection.first_frame..selection.end_frame()` and call `frame_plan(frame)` only for frames you need. Ranges stay compact regardless of duration. Each frame carries absolute tick and sample intervals, shutter strata, deterministic seeds and a cache key. `frame_plan_at` accepts a different sample budget and optional strata for a still.
 
 ## Write a show
