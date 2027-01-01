@@ -118,24 +118,38 @@ Use a **trusted** title workspace. The CLI invokes Blood 0.0.30 from `PATH`, exe
 
 ### Create and play a title
 
-Run this example from a writable directory outside the engine checkout with both `floki` and `blood` on `PATH`. Set `FLOKI_REV` to a reviewed Floki commit containing both `pkg/title` and `pkg/player`. Omitting `--floki-rev REV` selects `main`. Choose a new directory for the starter.
+Run this example from a writable directory outside the engine checkout. Put `floki` and the native Blood 0.0.30 executable on `PATH`. Choose a new directory for the starter.
 
 ```sh
-floki game new starter --floki-rev "$FLOKI_REV"
+floki game new starter
 cd starter
 blood pkg lock
 blood pkg fetch
+blood --frozen test rules playable bridge
 floki game check .
 floki game plan .
-floki game build .
 floki game play .
 ```
 
-Review and commit the consumer's `package.lock`. Edit the [starter](game/scaffold.blood) title, levels and movement in `rules/src/level.blood`. Run `blood --frozen test rules` to check the movement boundary. The executable adapter in `game/main.blood` passes that state to [the player](../player/README.md).
+The [starter](game/scaffold.blood) pins all Floki dependencies to the same commit and prints it as `revision`. To select another reviewed commit with compatible title and player APIs, use `floki game new DIR --floki-rev COMMIT`. Supply the full 40-character lowercase hexadecimal commit ID. Branches, tags and abbreviated IDs are rejected. Review and commit the generated `package.lock`.
 
-Implement `Session.present` in `playable/session.blood` to supply the [picture, HUD and stereo samples](../player/README.md#drive-a-host). After building, run `floki game agent .` and send `frame`, `step_frame 1 1` and `quit` on separate lines. The starter moves one marker along a track. The first frame covers zero samples. The next covers 200 silent stereo frames. The title needs no device permissions.
+At the text prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop.
 
-The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`. Keep links, native sources, foreign declarations and JSON files out of the project. The [scanner](game/source.blood) checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations. Use only a trusted workspace and review dependencies before executing code.
+Try changing the wall cell in `rules.LOBBY` from 11 to 4 in `rules/src/level.blood`. Rebuild and start the lobby with seed 0. Three right steps bring the player into contact with the wall. A fourth leaves the player at cell 3. The same wall position determines collision, the picture and the level digest. Record fresh input after changing the world.
+
+The generated tests cover three parts of the title.
+
+| Package | What to check |
+| --- | --- |
+| `rules` | Movement stops at contact and can reverse. Keep the starter wall between cells 2 and 13. |
+| `playable` | Two wall placements produce different contact ticks. Each recording reproduces its picture sequence and state trace, and the other world rejects it. |
+| `bridge` | The [native entry points](game/native/bridge.blood) require complete frame delivery and reject busy or released handles. |
+
+Edit `Session.bindings` and `Session.present` in `playable/session.blood` to change the controls, [picture, HUD and stereo samples](../player/README.md#drive-a-host). The adapter in `game/main.blood` uses the same session for terminal play and replay. After building, run `floki game agent .` and send `frame`, `step_frame 1 1` and `quit` on separate lines. The initial picture covers zero samples. Each subsequent 240 Hz tick covers 200 stereo frames at 48 kHz. The starter supplies silence.
+
+### Check and build a title
+
+The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android` and `out-ios`. Keep links, native sources, foreign declarations and JSON files out of the project. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
 
 | Command | What it does |
 | --- | --- |
@@ -144,7 +158,13 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 | `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and builds the selected entry. Desktop targets publish `out/game.exe` on Windows or `out/game` on Linux and macOS, plus `game.build`. WASI publishes `out-wasi/game.wasm` and `game.wasi.build`. |
 | `floki game play DIR` | Rebuilds for the host and starts an interactive text session. |
 
-The default build uses the declared native profile, `--opt 3` and `--lto full`. Desktop targets are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) uses `floki.game.build.v2`. It records the combined project identity, separate SHA-256 values for the Blood modules and lockfile, the plan digest, title, target, compiler version, optimization settings, launch path, executable size and digest. The compiler version fingerprint covers the exact output of `blood version`, including its final newline. It does not attest the compiler executable. The build compares version reports in the project directory before and after compilation. Keep the receipt with the matching build. Older receipts require a fresh build.
+The default build uses the declared native profile, `--opt 3` and `--lto full`. Desktop targets are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain.
+
+The [compiler selector](game/build/compiler.blood) searches fully qualified `PATH` entries, resolves installer links and checks the native executable format. The CLI runs that absolute path with `BLOOD_TOOLCHAIN=local` for check, plan and build. A build rechecks the compiler path, file identity and bytes between steps and compares the version output before and after compilation.
+
+Keep the [build receipt](game/build_receipt.blood) with its artifact. Only `floki.game.build.v3` is accepted. It records the project, module, lockfile and plan digests, title, target, optimization settings, launch path, artifact size and digest. `compiler_sha256` and `compiler_bytes` identify the compiler executable. `compiler_version_sha256` covers the exact output of `blood version`, including its final newline. Obtain the receipt from a trusted build and rebuild if it is out of date.
+
+The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
 
 Run `floki game build DIR --target wasm32-wasip1 --opt z` to compile the title's `portable.main` as a [WASI agent command](../player/README.md#run-a-portable-agent). Declare both the slug and profile as `wasm32-wasip1`. Build targets sequentially because they regenerate the same plan. A WASI Preview 1 host runs the module over standard streams. Browser display, audio output and web store packaging require a separate host. The desktop packager accepts only desktop receipts.
 
@@ -157,9 +177,7 @@ For a native app, compile the [session library](../player/README.md#embed-a-nati
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
-The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
-
-At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop. The starter shows position as text. It opens no GPU window and makes no measurement of graphics or audio devices.
+Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thread that opened the handle. Call `floki_game_frame` before the first advance and after each accepted tick. If the buffer is too short, the call leaves it untouched and returns the required byte count, including LF. Copy the full frame before calling `floki_game_advance` again. A return value of 1 from advance commits one tick. If frame delivery then returns zero, close the handle and treat the session as failed. Replaying that input could apply it twice.
 
 ### Inspect or display a verified player
 
@@ -173,11 +191,24 @@ Use `game view` after a native desktop build to check the existing executable wi
 | `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D11 surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
 | `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. |
 | `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
-| `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. Move using A and D, the arrows, mouse buttons, D-pad or left stick. Esc exits. Losing focus pauses simulation and resets pending input and output. |
+| `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The stream must open on the plan's first level with its declared seed. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies. Inspection, readback and the combined probe send action 1 with values 1 and -1 and stop early if the level ends. A different title may assign that action another meaning.
+The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies.
 
-The [combined probe](game/probe.blood) prints SHA-256 digests of the receipt, plan, each RGBA back buffer before Present and its interleaved little-endian float samples before gain. `present=accepted` means DXGI accepted a submission. `present=occluded` records a hidden result. Neither status verifies scan-out. The WASAPI counters `engine_before` and `engine_after` bracket render, readback and submission. They include any leading silence counted by `lead`. The `elapsed_ns` interval also includes audio submission. Treat the whole report as successful only after a zero exit code.
+The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
+
+The [window](game/window.blood) uses one [timeline](game/timing/timeline.blood) for simulation, audio and presentation. It limits outstanding title audio to 4,800 stereo frames (100 ms), including the host queue. During overload, unprocessed ticks and fractional time carry over. If less than one tick fits and the endpoint makes no progress for two seconds, playback fails. A repaint never resubmits audio. Losing focus or reducing either window dimension to zero pauses simulation and clears pending controls and audio. On resume the device counters restart at zero and the title continues from its next sample interval.
+
+The [combined probe](game/probe.blood) prints SHA-256 digests of the receipt, plan, each RGBA back buffer before Present and its interleaved little-endian float samples before gain. `present=accepted` means DXGI accepted a submission. `present=occluded` records a hidden result. Audio counts use stereo frames except for `recoveries`, which counts events.
+
+| Fields | Meaning |
+| --- | --- |
+| `submitted`, `committed`, `queued` | The title frames sent to the host equal those committed to WASAPI plus those still queued on the host. |
+| `engine_before`, `engine_after` | Frames removed from the endpoint buffer before and after render, readback and submission, including inserted silence. |
+| `title_before`, `title_after` | Title frames consumed over the same timeline, excluding inserted silence. |
+| `lead`, `recoveries` | Total inserted silence and the number of times the endpoint added more silence after startup. |
+
+`elapsed_ns` includes audio submission. Require a final `pending=0` and a zero exit code. The measurements do not establish when the display scanned out an image or when sound reached the speakers.
 
 The canvas accepts a single line of printable ASCII for its HUD. A label that does not fit fails the command. An empty PCM field represents silence. Audio modes wait for the output queue to empty on normal completion, with a two-second deadline. To verify input focus, scan-out and audible playback, test a visible window with recorded sound on a compatible machine.
 
@@ -234,11 +265,11 @@ floki game package . out package-win --target windows-x64 --launch game.exe --bu
 
 [Packaging](game/package_cmd.blood) accepts a project directory or its `game.plan` file, a staging directory and a new destination. Both forms verify the source and lock digest at the project root. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. The build receipt selects the declared target. An explicit `--target` must match it. It checks the platform format and matches title, plan, target, launch path, size and digest to the trusted receipt.
 
-The [staging writer](game/staging.blood) copies and verifies `payload/` and writes `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt`. A successful report still has `launch_verified=false`. The command never executes the payload.
+Keep the stage unchanged during packaging. The [staging writer](game/staging.blood) checks the identity of the stage and destination directories, verifies each file copied to `payload/` and reopens `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt` to check them against the scanned entries and build. A successful report still has `launch_verified=false`. The command never executes the payload.
 
 `--store local` produces the directory alone. `--store itch` also creates a deterministic [game.zip](game/archive.blood) from the contents of `payload/`. Paths are relative to the ZIP root. The launch file has Unix mode `0755`, other files have `0644`. The archive contains only game files. The writer stores entries without compression and supports up to 512 MiB of payload per ZIP. It reopens every entry, checks its metadata and bytes, and prints `archive_sha256` and `archive_verified=true`. Extract the ZIP to an empty folder and run the verified launch path on the matching OS before distribution.
 
-For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. This selects `steam` and adds preview VDFs under `steam/` and `steam_upload_handoff`. There is no store login, upload, store validation or release action.
+For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. The pair selects `steam` automatically. Explicit `--store steam` also requires both IDs. The other stores reject them. The preview adds VDFs under `steam/` and a `steam_upload_handoff` file. There is no store login, upload, store validation or release action.
 
 ### Check a stage or compare supplied frames
 
@@ -262,9 +293,11 @@ floki game job run jobs job-000001
 floki game job result jobs job-000001
 ```
 
-Use an existing `assets` tree and a new `queued-cook` destination. Substitute the handle printed by `start` for `job-000001`. Only `new`, `cook`, `import`, `package`, `deck-audit` and `frame-diff` can be queued. Supply portable workspace-relative paths. The [queue](game/jobs_cmd.blood) persists binary `job-NNNNNN.job` records and executes one job in-process only on explicit `run`. Use `floki game job cancel JOBS_DIR HANDLE` while queued. Terminal records are immutable. Optional `--max-output N` after the kind limits each stream to 1 through 65,536 bytes, default 8,192. Truncation respects UTF-8 boundaries.
+Use an existing `assets` tree and a new `queued-cook` destination. Substitute the handle printed by `start` for `job-000001`. The [queue](game/jobs_cmd.blood) accepts only `new`, `cook`, `import`, `package`, `deck-audit` and `frame-diff`. Run `floki game job schema` for the supported options and limits. Queue control uses the CLI and reports text fields.
 
-Game reports use text fields. The separate [`floki game job mcp` bridge](game/jobs_mcp.blood) uses newline-delimited JSON-RPC 2.0 over stdio with MCP 2026-07-28 metadata per request. It exposes `job.start`, `job.status`, `job.cancel` and `job.result`. It accepts no legacy handshake and cannot run queued work.
+Run all commands from the same workspace. Use relative paths with forward slashes and avoid links and parent traversal. The [queue policy](game/job_policy.blood) checks arguments and existing path components at `start` and again before `run` claims the job. A rejected preflight leaves the job queued.
+
+The [record store](game/job_record.blood) allocates handles under a lock and writes binary `job-NNNNNN.job` files. Only an explicit `run` executes a job, in process without a shell or compiler. Use `floki game job cancel JOBS_DIR HANDLE` while queued. Only one caller can claim or cancel a job. Terminal records are immutable. Optional `--max-output N` immediately after the kind limits each stream to 1 through 65,536 bytes, default 8,192. Truncation respects UTF-8 boundaries.
 
 See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [title contract](../title/README.md) and [recipe and license catalog](../../docs/game-capability-catalog.md).
 
