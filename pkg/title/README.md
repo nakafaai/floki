@@ -19,7 +19,7 @@ A title is a separate Blood workspace. Keep its levels, action meanings and stat
 
 ### Supply resources before play
 
-Declare one [Resource](resources.blood) for each content binding. Provide the same ID, key and kind, the exact source bytes and any prerequisite IDs in `requires_ids`. Procedural games with no content bindings supply an empty list. The [player](../player/session.blood) verifies the complete set and rejects missing or duplicate entries, digest mismatches, unresolved prerequisites and cycles before creating the state. Resource order is independent of declaration order. Identify resources by ID in the factory.
+Declare one [Resource](resources/verify.blood) for each content binding. Provide the same ID, key and kind, the exact source bytes and any prerequisite IDs in `requires_ids`. Procedural games with no content bindings supply an empty list. The [player](../player/session.blood) verifies the complete set and rejects missing or duplicate entries, digest mismatches, unresolved prerequisites and cycles before creating the state. Resource order is independent of declaration order. Identify resources by ID in the factory.
 
 For a world, encode a [LevelDocument](level/scene.blood) with `doc.encode_level()?` and hash those bytes. The level ID, world key and digest must match the corresponding level and binding. World validation decodes and cooks the document. Other kinds are checked for their declared kind and digest. Use the appropriate asset decoder to validate the payload format.
 
