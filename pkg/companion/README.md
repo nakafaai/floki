@@ -93,7 +93,15 @@ Use [serve_hub](listener.blood) with a trusted `PictureSource`, `motion: true`, 
 4. Call [Hub.begin_motion](playback.blood) with the selected grant, an IDR pair and a queue budget of at most 10 MiB. The reader receives Config, paired Frame and Audio records, then End on a clean drain. The configuration ID encodes the SPS profile, compatibility and level as `avc1-XXXXXX`. Video time uses the slot rate and audio time uses 48 kHz. Both records carry the same frame key.
 5. Check `motion_credit(epoch)` before encoding and submit each contiguous pair with `publish_motion`. At most two pairs can be pending. Zero credit pauses admission. Retry the same pair on pressure or release and restart on an IDR with a new epoch. Call `drain_motion` to finish. Bound the wait for `motion_active(epoch)` to clear before returning from the source, or call `release_motion` to abort. Grant withdrawal, disconnection and invalidation stop delivery. HTTP accepting End does not establish client playback.
 
-The [loopback test](motion_loopback_tests.blood) exercises the real reactor with [header and PCM fixtures](playback_tests.blood). It establishes record order, timing and transport. Browser playback, physical audio synchronization and finished game capture require separate device evidence.
+### Play a private stream
+
+Open the loopback origin printed by the motion host in a secure browser context. Choose the local playtester grant and press **Play** to enable Web Audio. Keep the tab visible. The [playback page](viewer/player.blood) is static. Its [controls](viewer/watch.blood) check the grant origin, discover the authorized session and send the bearer only in same-origin request headers. No game controls or durable credential storage are enabled.
+
+The [reader](viewer/stream.blood) accepts the motion producer's Config, contiguous Frame and Audio pairs and a final End followed by EOF. It checks the session, revision, full exposure key, SPS profile, IDR and exact PCM interval. [WebCodecs](https://www.w3.org/TR/webcodecs-avc-codec-registration/) receives Annex B directly. The [playback clock](viewer/sound.blood) schedules stereo PCM after the matching picture decodes, with at most three outstanding decodes. It presents against the audio output cursor, dropping superseded pictures. The display reports the last sequence, pictures shown and skipped, maximum observed scheduling drift and audio queue underruns. Silent PCM still advances the clock. These counters do not measure physical display or speaker latency.
+
+**Stop**, hiding the tab, an interrupted clock or an invalid stream releases the reader, decoder and audio resources. A clean End retains the last picture. For recovery, have the host start a fresh epoch with an IDR, then press **Play** again. If video is unsupported, use a separate [still review](#review-a-production-still-on-windows). The motion profile cannot request a lossless still from the game.
+
+The [loopback test](motion_loopback_tests.blood) exercises the real reactor with [header and PCM fixtures](playback_tests.blood). It establishes page delivery, record order, timing and transport. Browser playback, physical audio synchronization and finished game capture require separate device evidence.
 
 ## Producer and recovery
 
