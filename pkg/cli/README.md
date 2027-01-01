@@ -206,7 +206,7 @@ See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [tit
 
 `audit-source` checks the [film GPU manifest](../film_gpu/package.blood) against its reviewed Git blob. Its dependency on `floki_gpu` links the existing Objective-C and Metal services for Apple pipeline checks. A successful source audit establishes the manifest identity. Use the [film GPU tests](../film_gpu/README.md) to check device behavior.
 
-The [GPU manifest](../gpu/package.blood) also pins the [Metal pass selectors](../gpu/pass/metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation and bounded readback. The [Metal pass guide](../gpu/README.md#run-a-metal-compute-pass) describes device opt-in, shader responsibilities and live dispatch tests.
+The [GPU manifest](../gpu/package.blood) also pins the [Metal pass selectors](../gpu/pass/metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation, bounded readback and completed command timestamps. The [Metal pass guide](../gpu/README.md#run-a-metal-compute-pass) describes device opt-in, shader responsibilities and live dispatch tests.
 
 Run [the workspace checks](../../docs/production-guide.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. Both `graph` and `rig` also consume `ink` directly for projection and guide math. The dependency check rejects reverse imports and any device dependency in those paths. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
 

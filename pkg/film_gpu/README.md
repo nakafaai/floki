@@ -34,7 +34,15 @@ The Windows x64 backend is a trimmed Direct3D 12 implementation in the package r
 
 On Apple silicon, [`MetalKernel.check`](metal/compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_gpu.apple_probe.QueryOptions` with `allow_hardware: true` and provide the GPU package's `Runtime`, `Metal` and `RayMetal` services. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
 
-Run `blood --frozen test pkg/film_gpu/metal/compile_tests.blood --engine native --tag hardware` with device permission. The [checks](metal/compile_tests.blood) release each pipeline after compilation. Film opcode execution, visibility dispatch and pixel readback on Metal remain open. On macOS, `FilmGpuSession.open` still reports `.Unavailable`.
+Run `blood --frozen test pkg/film_gpu/metal/compile_tests.blood --engine native --tag hardware` with device permission. The [checks](metal/compile_tests.blood) release each pipeline after compilation. For a complete raster exposure use the Metal entry below. `FilmGpuSession.open` remains the Windows session constructor.
+
+### Metal frame execution
+
+On the main thread, provide `floki_gpu.apple_probe.PassHost` and call [`FilmGpuSession.render_metal(options, scene, vis, ray, probe)`](metal/frame.blood). Supply an opted-in `QueryOptions`, a compiled canvas and a same-size visibility scene. Choose `ray = true` for a primitive acceleration structure over world-space triangles or `false` for explicit fallback compute. Both run the shared visibility shader, then the original ink raster with the same coverage, four sample depths, owners and witness buffer still on device. The optional probe selects per-path masks. Each call releases its resources after readback. This first path accepts raster batches and compiler-elided clears. Other operations fail before submission.
+
+`MetalFrame` holds RGBA8, four-lane depth and slot maps, closest depth and parent ID, shadow/AO and tagged evidence in little-endian row order. Evidence starts with four words per pixel. Bits 31 and 30 denote paint and ambiguity. The remaining bits encode the one-based witness. Probe masks follow in pixel then path order. `timing` contains the two GPU command durations including uploads, acceleration builds and final staging. Host wait and bounded readback are measured separately. All durations use nanoseconds.
+
+Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/film_gpu/metal --engine native --guard --show-output` with access. The [projection regression](metal/frame_tests.blood) uses a one-metre square at three metres with a 96-pixel focal length. Its 32-pixel footprint determines the expected colors, depths, owners and probe masks independently of either shader.
 
 ## Shader sources
 

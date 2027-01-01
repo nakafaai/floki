@@ -1,0 +1,134 @@
+namespace floki_gpu.apple_probe
+
+// The production ray query traverses a primitive acceleration structure.
+// Its primitive index is the exact coverage-packet triangle index.
+priv fn sequence_geometry(mut host: PassDevice, command: Object, vertices: PassResource)
+    -> Object needs { PassHost } fails { ProbeError } {
+    let device = host.memory.device
+    if !RayMetal.ray_tracing(device) { fail .UnsupportedDevice }
+    selectors(device, [c"accelerationStructureSizesWithDescriptor:", c"newAccelerationStructureWithSize:",
+        c"newBufferWithLength:options:"])?
+    let geometry = query_descriptor(RayMetal.triangles_class(), .Geometry)?
+    selectors(geometry, [c"setVertexBuffer:", c"setVertexBufferOffset:", c"setVertexFormat:",
+        c"setVertexStride:", c"setTriangleCount:", c"setOpaque:"])?
+    RayMetal.vertices(geometry, vertices.buffer)
+    RayMetal.vertex_offset(geometry, 0)
+    RayMetal.format(geometry, QUERY_FLOAT3)
+    RayMetal.stride(geometry, VERTEX_STRIDE)
+    RayMetal.triangles(geometry, vertices.bytes / 36)
+    RayMetal.opaque(geometry, false)
+    let descriptor = query_descriptor(RayMetal.primitives_class(), .BottomLevel)?
+    selectors(descriptor, [c"setGeometryDescriptors:"])?
+    RayMetal.geometries(descriptor, query_array(geometry)?)
+    let sizes = RayMetal.sizes(device, descriptor)
+    let bytes = admit_build(host.cost, memory_sample(host.memory), .BottomLevel, sizes)?
+    let .Some(structure) = RayMetal.allocate(device, sizes.storage) else { fail .Missing { at: .BottomLevel } }
+    errdefer Runtime.release(structure)
+    selectors(structure, [c"size"])?
+    if RayMetal.size(structure) < sizes.storage { fail .Invalid { at: .BottomLevel } }
+    let _ = charge(host.memory, mut host.cost, structure, sizes.storage, .BottomLevel)?
+    let scratch = metal_buffer(host.memory, mut host.cost, bytes, QUERY_PRIVATE, .Scratch)?
+    defer Runtime.release(scratch.object)
+    // owned_command checks retainedReferences before any encoding.
+    encode_build(command, structure, descriptor, scratch.object)?
+    structure
+}
+
+priv fn encode_step(mut host: PassDevice, command: Object, pipeline: Object, step: SequenceStep,
+    resources: [PassResource]) needs { PassHost } fails { ProbeError } {
+    let scene: Option<Object> = if step.triangles {
+        .Some(sequence_geometry(mut host, command, resources[step.buffers[0].resource.to_u64()])?)
+    } else { .None }
+    defer { if scene is .Some(value) { Runtime.release(value) } }
+    let .Some(encoder) = RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+    selectors(encoder, [c"endEncoding"])?
+    defer Metal.end(encoder)
+    selectors(encoder, [c"setComputePipelineState:", c"setBuffer:offset:atIndex:", c"setTexture:atIndex:",
+        c"dispatchThreadgroups:threadsPerThreadgroup:"])?
+    RayMetal.bind_pipeline(encoder, pipeline)
+    for i in 0..step.buffers.len() {
+        if i == 0 && scene is .Some(value) {
+            selectors(encoder, [c"setAccelerationStructure:atBufferIndex:"])?
+            RayMetal.bind_scene(encoder, value, i)
+        } else {
+            RayMetal.bind_buffer(encoder, resources[step.buffers[i].resource.to_u64()].buffer, 0, i)
+        }
+    }
+    for i in 0..step.textures.len() {
+        let .Some(image) = resources[step.textures[i].resource.to_u64()].image else {
+            fail .Missing { at: .Surface }
+        }
+        Compression.bind_texture(encoder, image, i)
+    }
+    let grid = Size { width: step.columns.to_u64(), height: step.rows.to_u64(), depth: 1 }
+    let threads = Size { width: step.edge.to_u64(), height: step.edge.to_u64(), depth: 1 }
+    RayMetal.dispatch(encoder, move grid, move threads)
+}
+
+priv fn command_duration(start: f64, end: f64) -> u64 fails { ProbeError } {
+    let ns = (end - start) * 1.0e9
+    if !std.f64.is_finite(ns) || start <= 0.0 || ns < 1.0 || ns > 1.0e18 {
+        fail .Invalid { at: .Timestamp }
+    }
+    (ns + 0.5).to_u64()
+}
+
+/// Execute trusted, bounded kernels. No CPU transfer separates dispatches.
+/// Every shader index must be bounded by the owner of the input packet.
+pub fn run_sequence(options: QueryOptions, plan: Sequence) -> SequenceReport
+    needs { PassHost } fails { ProbeError } {
+    options.validate()?
+    check_sequence(plan)?
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .UnsupportedHost
+    }
+    if std.mem.size_of<PassRegion>() != 48 || std.mem.align_of<PassRegion>() != 8 ||
+        std.mem.size_of<QuerySizes>() != 24 { fail .Invalid { at: .Size } }
+    render_owner()?
+    let .Some(pool) = Runtime.push() else { fail .Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let host = open_pass_device(options)?
+    let device = host.memory.device
+    defer Runtime.release(device)
+    selectors(device, [c"newCommandQueue", c"newBufferWithBytes:length:options:", c"newTextureWithDescriptor:"])?
+    let .Some(queue) = Metal.queue(device) else { fail .Missing { at: .Queue } }
+    defer Runtime.release(queue)
+    selectors(queue, [c"commandBuffer"])?
+    let cache = Vec.new<SequencePipeline>()
+    defer release_pipelines(move cache)
+    let pipelines = Vec.new<Object>()
+    for step in plan.steps { pipelines.push(sequence_pipeline(mut host, plan, step, mut cache)?) }
+    let resources = Vec.with_capacity<PassResource>(plan.resources.len())
+    defer release_resources(move resources)
+    for item in plan.resources { resources.push(sequence_resource(mut host, item)?) }
+    let gpu_ns = Vec.new<u64>()
+    let wait_ns = 0u64
+    let start = 0u64
+    for end in [plan.split, plan.steps.len()] {
+        if end == 0 { continue }
+        let command = owned_command(queue)?
+        defer Runtime.release(command)
+        selectors(command, [c"blitCommandEncoder", c"computeCommandEncoder", c"GPUStartTime", c"GPUEndTime"])?
+        if start == 0 { blit_pass_images(command, resources.view_of(), true)? }
+        for i in start..end {
+            encode_step(mut host, command, pipelines[i], plan.steps[i], resources.view_of())?
+        }
+        if end == plan.steps.len() { blit_pass_images(command, resources.view_of(), false)? }
+        sample_usage(mut host.cost, memory_sample(host.memory), .Dispatch)?
+        Metal.commit(command)
+        let before = std.perf.now_ns()
+        render_wait(command)?
+        wait_ns += std.perf.now_ns() - before
+        gpu_ns.push(command_duration(PassMetal.gpu_start(command), PassMetal.gpu_end(command))?)
+        start = end
+    }
+    let before = std.perf.now_ns()
+    let outputs = Vec.new<PassOutput>()
+    for i in 0..resources.len() {
+        if !plan.resources[i].readback { continue }
+        outputs.push(PassOutput { slot: i.to_u32(), role: .None, bytes: read_output(resources[i])? })
+    }
+    let readback_ns = std.perf.now_ns() - before
+    let details = [item.details.clone() for item in cache]
+    SequenceReport { pipelines: move details, outputs, gpu_ns, wait_ns, readback_ns, peak_bytes: host.cost.peak }
+}
