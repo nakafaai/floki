@@ -2,9 +2,14 @@ namespace floki_gpu
 
 priv struct WasapiOutput {
     stream: DeskAudioStream
+    service: u64
     capacity: u64
     queue: DeskAudioQueue
     started: bool = false
+    failed: bool = false
+    submitted: u64 = 0
+    committed: u64 = 0
+    lead: u64 = 0
 }
 
 priv enum DesktopAudioState {
@@ -25,58 +30,130 @@ priv fn desk_audio_status(stage: str, result: i32) fails { floki_core.FlokiError
     if result != 1 { desk_hr(stage, result)? }
 }
 
-priv fn wasapi_reset(mut output: WasapiOutput)
-    needs { DesktopAudioCalls } fails { floki_core.FlokiError } {
+priv fn wasapi_reset(mut output: WasapiOutput, control: (u64, u64) -> i32)
+    fails { floki_core.FlokiError } {
     let stream = output.stream
+    output.failed = true
     if output.started {
-        desk_audio_status("audio.stop", DesktopAudioCalls.control(stream.stop, stream.client))?
+        desk_audio_status("audio.stop", control(stream.stop, stream.client))?
         output.started = false
     }
-    desk_audio_status("audio.reset", DesktopAudioCalls.control(stream.reset, stream.client))?
+    desk_audio_status("audio.reset", control(stream.reset, stream.client))?
     output.queue.head = 0
     output.queue.count = 0
+    output.submitted = 0
+    output.committed = 0
+    output.lead = 0
+    output.failed = false
+}
+
+priv fn wasapi_before_playback(output: WasapiOutput) fails { floki_core.FlokiError } {
+    if output.started || output.failed || output.submitted != 0 || output.queue.count != 0 {
+        fail .Invalid { field: "desktop.audio.active" }
+    }
+}
+
+/// Stereo frames since opening or the last successful reset. Submitted
+/// client frames are either committed to WASAPI or queued on the host.
+/// Lead counts additional silent frames committed at startup or starvation.
+@derive(Copy, Eq)
+pub struct DesktopAudioClock {
+    pub submitted: u64
+    pub committed: u64
+    pub lead: u64
+    pub padding: u64
+    pub queued: u64
+}
+
+priv fn wasapi_padding(stream: DeskAudioStream) -> (i32, u32) needs { DesktopAudioCalls } {
+    let padding = std.u32.MAX
+    let hr = DesktopAudioCalls.frames(stream.padding, stream.client, mut padding)
+    (hr, padding)
+}
+
+priv fn wasapi_clock(output: WasapiOutput, reading: (i32, u32)) -> DesktopAudioClock
+    fails { floki_core.FlokiError } {
+    let (hr, frames) = reading
+    desk_hr("audio.padding", hr)?
+    let padding = frames.to_u64()
+    let queued = output.queue.count
+    if output.failed || queued > AUDIO_QUEUE || output.submitted < queued ||
+        output.submitted - queued != output.committed || output.committed > std.u64.MAX - output.lead {
+        fail .Invalid { field: "desktop.audio.clock" }
+    }
+    if frames == std.u32.MAX || padding > output.capacity || padding > output.committed + output.lead {
+        fail .Invalid { field: "desktop.audio.padding" }
+    }
+    DesktopAudioClock {
+        submitted: output.submitted, committed: output.committed, lead: output.lead, padding, queued,
+    }
+}
+
+/// Committed plus lead minus endpoint padding measures frames removed by
+/// the shared audio engine, including silence. This is not a speaker clock.
+pub fn DesktopAudio.clock_windows(output: DesktopAudio) -> DesktopAudioClock
+    needs { DesktopAudioCalls } fails { floki_core.FlokiError } {
+    let .Wasapi(state) = output.state else { fail .Unsupported { feature: "desktop.audio.wasapi" } }
+    let reading: (i32, u32) = if state.started { wasapi_padding(state.stream) } else { (0, 0) }
+    wasapi_clock(state, reading)?
 }
 
 /// Stereo frames still in the host queue or the shared Windows endpoint.
 /// A stopped or reset stream has no queued device frames.
 pub fn DesktopAudio.pending_windows(output: DesktopAudio) -> u64
     needs { DesktopAudioCalls } fails { floki_core.FlokiError } {
-    let .Wasapi(state) = output.state else { fail .Unsupported { feature: "desktop.audio.wasapi" } }
-    if !state.started { return state.queue.count }
-    let padding: u32 = 0
-    desk_hr("audio.padding", DesktopAudioCalls.frames(state.stream.padding, state.stream.client, mut padding))?
-    if padding.to_u64() > state.capacity { fail .Invalid { field: "desktop.audio.padding" } }
-    state.queue.count + padding.to_u64()
+    let clock = output.clock_windows()?
+    clock.queued + clock.padding
 }
 
-/// Supply a bounded batch of stereo float samples, including an empty
-/// slice to service pending frames. Commit exactly one shared-mode packet.
+priv fn wasapi_invalidate(mut output: WasapiOutput) {
+    output.failed = true
+}
+
+priv fn wasapi_write(
+    mut output: WasapiOutput, samples: [f32], padding: () -> (i32, u32),
+    acquire: u32 -> (i32, u64), release: u32 -> i32, start: () -> i32,
+) needs { std.Unsafe } fails { floki_core.FlokiError } {
+    if output.failed { fail .Invalid { field: "desktop.audio.clock" } }
+    let submitted = samples.len() / 2
+    if submitted > std.u64.MAX - output.submitted { fail .OutOfRange }
+    desk_audio_push(mut output.queue, samples)?
+    output.submitted += submitted
+    if output.queue.count == 0 { return }
+    // Once a batch has entered the ring a driver error requires a reset.
+    // Retrying the same submission could otherwise enqueue it twice.
+    errdefer wasapi_invalidate(mut output)
+    let clock = wasapi_clock(output, padding())?
+    let packet = desk_audio_packet(output.capacity, clock.padding, clock.queued)?
+    let previous = clock.committed + clock.lead
+    if packet.frames + packet.lead > std.u64.MAX - previous { fail .OutOfRange }
+    desk_audio_transfer(mut output.queue, packet, acquire, release)?
+    output.committed += packet.frames
+    output.lead += packet.lead
+    if !output.started && packet.frames != 0 {
+        desk_hr("audio.start", start())?
+        output.started = true
+    }
+}
+
 priv fn wasapi_submit(mut output: WasapiOutput, samples: [f32])
     needs { DesktopAudioCalls, std.Unsafe } fails { floki_core.FlokiError } {
-    desk_audio_push(mut output.queue, samples)?
-    if output.queue.count == 0 { return }
     let stream = output.stream
-    let padding: u32 = 0
-    desk_hr("audio.padding", DesktopAudioCalls.frames(stream.padding, stream.client, mut padding))?
-    let packet = desk_audio_packet(output.capacity, padding.to_u64(), output.queue.count)?
-    desk_audio_transfer(mut output.queue, packet, { count =>
+    wasapi_write(mut output, samples, { => wasapi_padding(stream) }, { count =>
         let address: u64 = 0
         let hr = DesktopAudioCalls.acquire(stream.acquire, stream.renderer, count, mut address)
         (hr, address)
     }, { count =>
         DesktopAudioCalls.release(stream.release, stream.renderer, count, 0)
+    }, { =>
+        DesktopAudioCalls.control(stream.start, stream.client)
     })?
-    if !output.started && packet.frames != 0 {
-        desk_hr("audio.start", DesktopAudioCalls.control(stream.start, stream.client))?
-        output.started = true
-    }
 }
 
 priv fn wasapi_close(move output: WasapiOutput) needs { DesktopAudioCalls } {
-    let WasapiOutput { stream, capacity: _, queue: _, started } = move output
     // Normal exits check Stop in reset. Preserve the original error if
     // an invalidated device also rejects Stop during failure cleanup.
-    if started { let _ = DesktopAudioCalls.control(stream.stop, stream.client) }
+    if output.started { let _ = DesktopAudioCalls.control(output.stream.stop, output.stream.client) }
 }
 
 pub fn DesktopAudio.reset(mut output: DesktopAudio)
@@ -85,7 +162,7 @@ pub fn DesktopAudio.reset(mut output: DesktopAudio)
         let state = std.mem.replace(mut output.state, .Empty)
         match move state {
             .Wasapi(stream) => {
-                let result = try wasapi_reset(mut stream)
+                let result = try wasapi_reset(mut stream, { fp, client => DesktopAudioCalls.control(fp, client) })
                 output.state = .Wasapi(move stream)
                 result?
             },
@@ -186,10 +263,8 @@ pub fn with_desktop_audio<R>(
         defer DesktopAudioCalls.uninitialize_thread(uninitialize)
         let refs = DeskRefs {}
         defer desk_release(mut refs)
-        let (stream, capacity) = desk_audio_stream(mut refs, create)?
-        let output = DesktopAudio {
-            state: .Wasapi(WasapiOutput { stream, capacity, queue: desk_audio_queue() }),
-        }
+        let stream = desk_audio_stream(mut refs, create)?
+        let output = DesktopAudio { state: .Wasapi(move stream) }
         defer desk_audio_close(move output)
         let result = action(mut output)?
         output.reset()?

@@ -50,7 +50,8 @@ For an in-memory output, create `std.bytes.Bytes.with_capacity(movie.size())` an
 1. Start at part 0. For every index below `movie.parts()`, call `movie.part(index, mut scratch)?`. Persist only the live bytes. Advance after the write succeeds.
 2. Part 0 holds `ftyp` and the final `mdat` length. Each following picture part contains the picture and all its PCM. The last part contains `moov`. An interrupted write is a private prefix.
 3. After a stop or a torn write, reconstruct the movie from the pinned input and call `movie.recover(partial)?`. It compares every retained byte, including a partial final part. Truncate the staging file to `keep` bytes and restart at `next`. A mismatch or extra suffix fails before any repair. Preserve such a file for diagnosis and retry from clean staging.
-4. Reread the finished file. `movie.verify(stored)?` compares the entire file with a canonical replay and returns its SHA-256. It rejects a truncated footer, even when a decoder can recover pictures.
+4. Reread the finished file. In memory, `movie.verify(stored)?` compares the entire file with a canonical replay and returns its SHA-256. For file-backed output use `movie.verify_parts(length)` with a comparator that checks every byte of each supplied part at its absolute offset. Both reject a truncated footer, even when a decoder can recover pictures.
+5. Independently check the container with `verify_mov(bytes)` or [`verify_mov_source(length)`](../pkg/interop/container/mov.blood). The [film host](../pkg/film_host/movie.blood) hashes the file during replay and checks the parser's bounded reads against those block digests on the same handle. The parser reports the SHA-256 of each complete PCM chunk to the caller and returns the track digests after checking coverage.
 
 ## Require independent evidence
 
