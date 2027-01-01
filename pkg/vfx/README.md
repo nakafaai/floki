@@ -1,6 +1,6 @@
 # GPU compute particles, curl turbulence, ribbons, beams, and projected decals
 
-`floki_vfx` is a zero-capability (`caps: []`) Blood library for particle simulation and geometry built on `abi`, `floki_core`, `floki_math`, `floki_sim_core`, `floki_graph`, and `floki_gpu`. Shared records derive C11, HLSL, and Metal 3 layouts directly from `@repr(C)` Blood definitions.
+`floki_vfx` is a zero-capability (`caps: []`) Blood library for particle simulation and geometry built on `abi`, `floki_core`, `floki_math`, `floki_sim_core`, `floki_graph`, [`floki_pass`](../pass/README.md) for shader target selection, and `floki_gpu`. The `floki_gpu` edge grants its declared FFI when Blood locks the graph. VFX declares no symbols or callbacks of its own. Shared records derive C11, HLSL, and Metal 3 layouts directly from `@repr(C)` Blood definitions.
 
 ## GPU particle pool, modular emitter stack, and dual collision
 
