@@ -189,7 +189,7 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 
 The default build uses the declared native profile, `--opt 3` and `--lto full`. Desktop targets are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain.
 
-The [compiler selector](game/build/compiler.blood) searches fully qualified `PATH` entries, resolves installer links and checks the native executable format. The CLI runs that absolute path with `BLOOD_TOOLCHAIN=local` for check, plan and build. A build rechecks the compiler path, file identity and bytes between steps and compares the version output before and after compilation.
+The [compiler selector](game/compiler.blood) searches fully qualified `PATH` entries, resolves installer links and checks the native executable format. The CLI runs that absolute path with `BLOOD_TOOLCHAIN=local` for check, plan and build. A build rechecks the compiler path, file identity and bytes between steps and compares the version output before and after compilation.
 
 Keep the [build receipt](game/build_receipt.blood) with its artifact. Only `floki.game.build.v3` is accepted. It records the project, module, lockfile and plan digests, title, target, optimization settings, launch path, artifact size and digest. `compiler_sha256` and `compiler_bytes` identify the compiler executable. `compiler_version_sha256` covers the exact output of `blood version`, including its final newline. Obtain the receipt from a trusted build and rebuild if it is out of date.
 

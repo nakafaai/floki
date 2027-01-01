@@ -12,7 +12,7 @@ Floki engine source and the [starter template](../pkg/cli/game/scaffold.blood) u
 | Interactive play and scripted sessions | [Player](../pkg/player/session.blood) and [rules interface](../pkg/player/rules.blood) | Terminal input, protocol 2 actions, frame descriptions and per-tick state digests. |
 | Physical controls and presentation | [Input map](../pkg/player/input_map.blood) and [viewer](../pkg/cli/game/view.blood) | The title supplies bindings. Device checks require an explicit mode. |
 | Native sessions | [Bridge](../pkg/cli/game/native/bridge.blood) and [playback](../pkg/player/playback.blood) | The app owns the thread, frame buffers, display and audio. Building a library does not test the app. |
-| Check, plan and build | [Project source](../pkg/cli/game/source.blood) and [compiler selection](../pkg/cli/game/build/compiler.blood) | Trusted workspace execution. The build pins the compiler image, version output and artifact separately. |
+| Check, plan and build | [Project source](../pkg/cli/game/source.blood) and [compiler selection](../pkg/cli/game/compiler.blood) | Trusted workspace execution. The build pins the compiler image, version output and artifact separately. |
 | Asset import and cook | [Cookers](../pkg/cli/game/cook.blood) and [archive writer](../pkg/cli/game/import_cmd.blood) | Local validation, compression, per-asset decisions and archive readback. |
 | Desktop bundle and SteamPipe preview | [Packager](../pkg/cli/game/package_cmd.blood) and [stage writer](../pkg/cli/game/staging.blood) | File format and digest checks. No launch, upload or store approval. |
 | Offline Deck audit | [Audit](../pkg/cli/game/deck_audit.blood) and [host](../pkg/host/README.md) | Generic host fixture and staged file policy. Device validation remains separate. |
@@ -47,7 +47,7 @@ floki game play .
 
 At the prompt, enter `1 1` and then `1 -1` on separate lines. The starter moves one cell right and back. Enter `quit` to return to the shell. Plain `play` rebuilds before starting the terminal session. To build without playing, use `floki game build .`.
 
-Inspect the [`floki.game.build.v3` receipt](../pkg/cli/game/build_receipt.blood) in `game.build`. Compare `compiler_sha256` and `compiler_bytes` with the selected compiler file. The separate `compiler_version_sha256` covers the output of `blood version` including LF. Keep the receipt with the matching desktop executable. See the [compiler tests](../pkg/cli/game/build/compiler_tests.blood) and [publication tests](../pkg/cli/game/build_tests.blood).
+Inspect the [`floki.game.build.v3` receipt](../pkg/cli/game/build_receipt.blood) in `game.build`. Compare `compiler_sha256` and `compiler_bytes` with the selected compiler file. The separate `compiler_version_sha256` covers the output of `blood version` including LF. Keep the receipt with the matching desktop executable. See the [compiler tests](../pkg/cli/game/compiler_tests.blood) and [publication tests](../pkg/cli/game/build_tests.blood).
 
 ### Change a wall and inspect the controls
 
