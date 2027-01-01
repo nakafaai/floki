@@ -133,6 +133,16 @@ as UTF-8 and audio as interleaved little-endian signed PCM16. Empty fields
 end at the equals sign. These commands return draw instructions and sample
 data. They do not open a window or an audio device.
 
+## Run a portable agent
+
+The starter's `portable.main` calls [floki_player.serve](agent.blood) with
+the same title, resources and state factory as the desktop entry. It starts
+at level zero with that level's seed. The entry requires only standard
+streams. A WASI Preview 1 host can run the command with no directory grants.
+Send the same [agent commands](#control-a-running-game) over stdin and read
+the same replies on stdout. Keep transcripts on the host if needed.
+Launch arguments, file recording and native devices belong to other hosts.
+
 ## Automate and replay
 
 Pass these argument lists to the title executable from the project directory.
