@@ -13,8 +13,8 @@ in order using straight 0xRRGGBBAA colors. The optional [label](desktop/canvas/l
 adds a single line of white small capitals for printable ASCII. Unsupported
 characters and oversized lines fail before any glyph is appended.
 
-Run the [canvas tests](desktop/canvas/pipeline_tests.blood) on Windows with
-`blood --frozen test pkg/gpu/desktop/canvas/pipeline_tests.blood --engine native --skip-tag hardware`.
+Run the [canvas tests](desktop/canvas_tests.blood) on Windows with
+`blood --frozen test pkg/gpu/desktop/canvas_tests.blood --engine native --skip-tag hardware`.
 On a reserved adapter, replace `--skip-tag hardware` with `--tag hardware` to
 check an ordered batch boundary, compositing, label coverage and a fresh clear.
 
