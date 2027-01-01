@@ -61,7 +61,7 @@ For a long take, create [`MuxWriter.new(view, limit)`](../pkg/interop/mux_write.
 2. After drain call `writer.finish(eos)?`. Keep the returned `MuxParts` separate from candidate storage. Check the original Annex B length and SHA-256 against the producer. Write the header, the exact saved media and the footer. Check the media length and SHA-256 on every replay. The header length can change by eight bytes, so it is only known at drain.
 3. Sync, close, compare every stored byte with a fresh replay and run `verify_mov_source`. Bind the file identity, complete digest, clock, stream and PCM observations to the expected source before promotion.
 
-The writer retains one NAL index per current picture and one table entry per frame. The final tables and host packet records grow with picture count. The [sparse tests](../pkg/interop/container/long_movie_tests.blood) exercise real headers and offsets above 4 GiB with an empty media region. They do not measure throughput or validate a full-length encode.
+The writer retains one NAL index per current picture and one table entry per frame. The final tables and host packet records grow with picture count. The [sparse tests](../pkg/interop/container/long_movie_tests.blood) exercise real headers and offsets above 4 GiB with an empty media region. A separate layout test places 360,000 picture intervals at 30000/1001 fps from frame 1. Its placement loop uses a preallocated table and a zero-allocation budget. These tests do not measure throughput or validate a full-length encode.
 
 ## Require independent evidence
 
