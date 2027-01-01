@@ -144,6 +144,21 @@ The starter verifies [resource bindings](../title/README.md#supply-resources-bef
 
 At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop. The starter shows position as text. It opens no GPU window and makes no measurement of graphics or audio devices.
 
+### Inspect or display a verified player
+
+Run these commands after a native desktop build in a trusted project.
+
+| Command | Output |
+| --- | --- |
+| `floki game view . --inspect` | Read the initial picture, press right, then press left. Print tick, state digest, draw count including the HUD, sample interval and nonzero PCM word count. This uses no graphics or sound device. |
+| `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D11 surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
+| `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. |
+| `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. Use A and D or the arrow keys to step the marker and Esc to exit. Losing focus pauses simulation and resets pending input and output. |
+
+The CLI validates the desktop receipt before starting the executable in agent mode. The stream must open on the plan's first level with its declared seed. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies. The two diagnostic modes send action 1 with values 1 and -1 and stop early if the level ends. A different title may assign that action another meaning.
+
+The canvas accepts a single line of printable ASCII for its HUD. A label that does not fit fails the command. An empty PCM field represents silence. Both playback modes wait for the output queue to empty on normal completion, with a two-second deadline. A readback verifies GPU pixels only. To verify input focus, scan-out and audible playback, test a window with recorded sound on a compatible machine.
+
 ### Drive the player from an agent
 
 Run `floki game build DIR`, then `floki game agent DIR [--level ID] [--seed N] [--record FILE] [--trace FILE]`. The CLI verifies the source, plan and native executable before opening a direct session. All play and replay commands launch that executable by its absolute path and resolve session files relative to the project, even when called from another directory. The [player](../player/README.md) reads one command per line. Start with `observe`, `list` or `find lobby`. Send `step 1 1` for one action or `step` for an empty tick. Finish with `quit` to keep requested recordings, or `cancel` to discard the session. File arguments must be distinct portable paths to new files under the project. Commands on standard input cannot name output files. This command requires a trusted local project and is unavailable in the offline job queue.
@@ -1126,7 +1141,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 50 packages, 40 with `caps: []`, and 212 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 50 packages, 40 with `caps: []`, and 213 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
 
 ## Build the Vulkan frame shader
 

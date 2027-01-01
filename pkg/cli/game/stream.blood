@@ -1,0 +1,187 @@
+namespace floki_cli
+
+// The frame decoder enforces the same wire budget. Bound the raw pipe before
+// converting any text, including a frame whose terminating LF never arrives.
+priv const GAME_FRAME_BYTES: u64 = 256 + floki_player.MAX_RECTS * 40 +
+    floki_player.MAX_HUD_BYTES * 2 + floki_title.SAMPLES_PER_TICK * 8
+priv const GAME_REPLY_NS: u64 = 2_000_000_000
+
+@derive(Copy)
+priv struct GameProgress {
+    priv limit: u64
+    priv initialized: bool = false
+    priv tick: u64 = 0
+    priv actions: u64 = 0
+}
+
+priv fn game_progress_ready(spec: floki_title.TitleSpec, line: str) -> GameProgress fails { floki_core.FlokiError } {
+    let level = spec.levels[0]
+    let limit = std.num.min(level.ticks, floki_title.MAX_TRACE_TICKS)
+    let expected = "ready protocol=1 level_index=0 seed=${level.seed} tick_limit=$limit plan_sha256=${spec.plan_digest()}\n"
+    if line != expected || limit == 0 { fail .Invalid { field: "game.stream.ready" } }
+    GameProgress { limit }
+}
+
+priv fn game_progress_done(progress: GameProgress) -> str {
+    "done ticks=${progress.tick} actions=${progress.actions}\n"
+}
+
+// Prepare a candidate position. Commit it only after the complete reply,
+// including the final action count at the tick limit, has been validated.
+priv fn game_progress_advance(progress: GameProgress, inputs: [i64]) -> (GameProgress, str) fails { floki_core.FlokiError } {
+    if !progress.initialized || progress.tick >= progress.limit { fail .Invalid { field: "game.stream.step" } }
+    if inputs.len % 2 != 0 || inputs.len / 2 > 16 { fail .Invalid { field: "game.stream.inputs" } }
+    let count = inputs.len / 2
+    if count > floki_title.MAX_ACTION_EVENTS - progress.actions { fail .OutOfRange }
+    let command = "step_frame"
+    let previous: i64 = 0
+    for i in 0..count {
+        let id = inputs[2 * i]
+        let value = inputs[2 * i + 1]
+        if id <= previous || id > std.u32.MAX.to_i64() || value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+            fail .Invalid { field: "game.stream.action" }
+        }
+        command.push(" $id $value")
+        previous = id
+    }
+    if command.len() > 256 { fail .Invalid { field: "game.stream.command" } }
+    command.push("\n")
+    let next = GameProgress {
+        limit: progress.limit, initialized: true, tick: progress.tick + 1, actions: progress.actions + count,
+    }
+    (next, move command)
+}
+
+priv fn game_progress_decode(progress: GameProgress, line: str) -> floki_player.Observation fails { floki_core.FlokiError } {
+    let observation = floki_player.decode_frame(line)?
+    if observation.tick != progress.tick { fail .Invalid { field: "game.stream.tick" } }
+    move observation
+}
+
+// A response is exactly one LF record, except that the final frame is
+// immediately followed by done. The pipe can split either record anywhere.
+priv struct GameReply {
+    priv scanned: u64 = 0
+    priv end: Option<u64> = .None
+}
+
+priv fn game_reply_scan(mut reply: GameReply, bytes: [u8], limit: u64, suffix: str)
+    -> Option<u64> fails { floki_core.FlokiError } {
+    if reply.end.is_none() {
+        for i in reply.scanned..bytes.len {
+            if i >= limit { fail .Invalid { field: "game.stream.length" } }
+            if bytes[i] == '\n' {
+                reply.end = .Some(i + 1)
+                break
+            }
+        }
+        reply.scanned = bytes.len
+    }
+    let .Some(end) = reply.end else {
+        if bytes.len >= limit { fail .Invalid { field: "game.stream.length" } }
+        return .None
+    }
+    let tail = bytes[end..]
+    if tail.len > suffix.len() || !std.bytes.eq(tail, suffix[..tail.len]) {
+        fail .Invalid { field: "game.stream.trailing" }
+    }
+    if tail.len == suffix.len() { .Some(end) } else { .None }
+}
+
+priv struct GameStream {
+    priv child: std.sys.IoChild
+    priv buffer: std.bytes.Bytes
+    priv progress: GameProgress
+}
+
+// A single deadline covers all fragments, even when the child trickles bytes.
+priv fn game_stream_read(mut child: std.sys.IoChild, mut buffer: std.bytes.Bytes, limit: u64, suffix: str)
+    -> str fails { std.sys.IoError, floki_core.FlokiError } {
+    buffer.clear()
+    let reply = GameReply {}
+    let started = std.perf.now_ns()
+    loop {
+        let now = std.perf.now_ns()
+        if now < started || now - started >= GAME_REPLY_NS { fail std.sys.io(.TimedOut, "game.stream.reply") }
+        let remaining = GAME_REPLY_NS - (now - started)
+        if child.read_stdout_within(mut buffer, remaining)? == 0 { fail .Invalid { field: "game.stream.eof" } }
+        if game_reply_scan(mut reply, buffer.view_of(), limit, suffix)? is .Some(end) {
+            return std.text.from_utf8_slice(buffer.view_of()[..end]) catch {
+                _ => fail .Invalid { field: "game.stream.encoding" },
+            }
+        }
+    }
+}
+
+priv fn game_start_stream(game: VerifiedGame) -> GameStream
+    needs { std.sys.Process } fails { std.sys.IoError, floki_core.FlokiError } {
+    let cmd = game_process(game)
+    cmd.args = ["--agent"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, options)?
+    errdefer std.sys.IoChild.abort(move child)
+    let buffer = std.bytes.Bytes.new()
+    let line = game_stream_read(mut child, mut buffer, 256, "")?
+    let progress = game_progress_ready(game.spec, line)?
+    GameStream { child: move child, buffer: move buffer, progress }
+}
+
+priv fn game_stream_finished(stream: GameStream) -> bool { stream.progress.tick == stream.progress.limit }
+
+priv fn GameStream.request(mut stream: GameStream, next: GameProgress, command: str) -> floki_player.Observation
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let suffix = if next.tick == next.limit { game_progress_done(next) } else { "" }
+    stream.child.write_all(command)?
+    let line = game_stream_read(mut stream.child, mut stream.buffer, GAME_FRAME_BYTES, suffix)?
+    let observation = game_progress_decode(next, line)?
+    stream.progress = next
+    move observation
+}
+
+priv fn game_stream_initial(mut stream: GameStream) -> floki_player.Observation
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    if stream.progress.initialized { fail .Invalid { field: "game.stream.initial" } }
+    let next = GameProgress { limit: stream.progress.limit, initialized: true }
+    stream.request(next, "frame\n")?
+}
+
+priv fn game_stream_step(mut stream: GameStream, inputs: [i64]) -> floki_player.Observation
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let (next, command) = game_progress_advance(stream.progress, inputs)?
+    stream.request(next, command)?
+}
+
+priv fn game_stream_abort(move stream: GameStream) needs { std.sys.Process } {
+    let GameStream { child, .. } = move stream
+    std.sys.IoChild.abort(move child)
+}
+
+// Validate EOF before waiting, so the wait cannot accumulate extra stdout.
+// On the last tick the title has already sent done and closed its command loop.
+priv fn GameStream.await_exit(move stream: GameStream) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError, floki_core.FlokiError } {
+    let GameStream { child, buffer, progress } = move stream
+    errdefer std.sys.IoChild.abort(move child)
+    if progress.tick < progress.limit {
+        child.write_all("quit\n")?
+        let expected = game_progress_done(progress)
+        if game_stream_read(mut child, mut buffer, expected.len(), "")? != expected {
+            fail .Invalid { field: "game.stream.done" }
+        }
+    }
+    child.close_stdin()
+    buffer.clear()
+    if child.read_stdout_within(mut buffer, GAME_REPLY_NS)? != 0 { fail .Invalid { field: "game.stream.trailing" } }
+    if child.wait_within(GAME_REPLY_NS)?.is_none() { fail std.sys.io(.TimedOut, "game.stream.exit") }
+    move child
+}
+
+priv fn game_stream_finish(move stream: GameStream) needs { std.sys.Process }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let child = GameStream.await_exit(move stream)?
+    match std.sys.IoChild.close_exit(move child)? {
+        .Code { code: 0 } => (),
+        _ => fail .Invalid { field: "game.stream.exit" },
+    }
+}

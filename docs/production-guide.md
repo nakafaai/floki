@@ -157,7 +157,7 @@ A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull co
 
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 50 Blood packages with 212 direct grants and [23 pinned Blood 0.0.30 dependencies](../package.lock). Forty packages have empty host capabilities. The film host and verifier declare only file and terminal access for their input, reports and delivery checks. Player, Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). Only the CLI launches trusted film and game projects. The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 50 Blood packages with 213 direct grants and [23 pinned Blood 0.0.30 dependencies](../package.lock). Forty packages have empty host capabilities. The film host and verifier declare only file and terminal access for their input, reports and delivery checks. Player, Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). Only the CLI launches trusted film and game projects. The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
