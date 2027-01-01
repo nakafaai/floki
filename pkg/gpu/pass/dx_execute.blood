@@ -1,0 +1,416 @@
+namespace floki_gpu
+
+priv struct DxPassExecution {
+    fence_value: u64
+    readbacks: Vec<DxPassReadback>
+}
+
+priv fn dx_pass_transition(
+    list: DxQueryObject, barrier: u64, resource: u64, before: u32, after: u32,
+) needs { std.Unsafe, DxQueryCalls } {
+    if before == after { return }
+    DxQueryCalls.barrier(barrier, list.address, 1, dx_compute_barrier(resource, before, after))
+}
+
+priv fn dx_pass_write_cbv(device: DxQueryObject, cpu: u64, location: u64, bytes: u32)
+    needs { std.Unsafe, DxSolverCalls } fails { DxQueryFault } {
+    DxSolverCalls.cbv(dx_query_slot(device, 17)?, device.address, DxSolverCbv { location, bytes }, cpu)
+}
+
+priv fn dx_pass_write_srv(device: DxQueryObject, cpu: u64, resource: u64, desc: DxSolverSrv)
+    needs { std.Unsafe, DxSolverCalls } fails { DxQueryFault } {
+    DxSolverCalls.srv(dx_query_slot(device, 18)?, device.address, resource, desc, cpu)
+}
+
+priv fn dx_pass_write_uav(device: DxQueryObject, cpu: u64, resource: u64, desc: DxSolverUav)
+    needs { std.Unsafe, DxSolverCalls } fails { DxQueryFault } {
+    DxSolverCalls.uav(dx_query_slot(device, 19)?, device.address, resource, 0, desc, cpu)
+}
+
+priv fn dx_pass_upload(buffer: DxQueryBuffer, data: [u8])
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if buffer.bytes != data.len() || data.len() % 4 != 0 {
+        fail .InvalidSize { step: .Upload, bytes: buffer.bytes }
+    }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let address: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut address))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    if address == 0 || address % 4 != 0 || address > std.u64.MAX - buffer.bytes {
+        fail .InvalidAddress { step: .MapUpload }
+    }
+    let ptr = std.ffi.MutPtr.from_raw<u32>(address)
+    for i in 0..buffer.bytes / 4 {
+        ptr.write_at(i, std.bytes.load_u32_le(data, i * 4))
+    }
+    written.end = buffer.bytes
+}
+
+priv fn dx_pass_extract(buffer: DxQueryBuffer, reads: [DxPassPreparedRead])
+    -> Vec<DxPassReadback> needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let address: u64 = 0
+    let range = DxQueryRange { end: buffer.bytes }
+    dx_query_hr(.MapReadback, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, range, mut address))?
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, DxQueryRange {})
+    if address == 0 || address % 4 != 0 || address > std.u64.MAX - buffer.bytes {
+        fail .InvalidAddress { step: .MapReadback }
+    }
+    let raw = std.ffi.Ptr.from_raw<u8>(address)
+    let out = Vec.with_capacity<DxPassReadback>(reads.len())
+    for read in reads {
+        if read.offset > buffer.bytes || read.raw_bytes > buffer.bytes - read.offset {
+            fail .InvalidSize { step: .Readback, bytes: read.raw_bytes }
+        }
+        let bytes = Vec.with_capacity<u8>(read.bytes)
+        match read.kind {
+            .Buffer { buffer: _ } => {
+                if read.raw_bytes != read.bytes {
+                    fail .InvalidSize { step: .Readback, bytes: read.raw_bytes }
+                }
+                for i in 0..read.bytes {
+                    bytes.push(raw.read_at(read.offset + i))
+                }
+            },
+            .Role { role: _, format: _, tight_row, height } => {
+                let row_pitch = ((tight_row.to_u64() + 255) / 256) * 256
+                if row_pitch * height.to_u64() != read.raw_bytes ||
+                    tight_row.to_u64() * height.to_u64() != read.bytes {
+                    fail .InvalidSize { step: .Readback, bytes: read.raw_bytes }
+                }
+                for row in 0..height.to_u64() {
+                    let start = read.offset + row * row_pitch
+                    for col in 0..tight_row.to_u64() {
+                        bytes.push(raw.read_at(start + col))
+                    }
+                }
+            },
+        }
+        out.push(DxPassReadback { target: read.target, bytes })
+    }
+    out
+}
+
+priv fn dx_pass_execute_plan(
+    mut s: DxPassSessionState, prepared: DxPassPrepared, pipelines: [DxComputePipeline],
+) -> DxPassExecution
+    needs {
+        std.Unsafe, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxSolverCalls,
+        DxPassCalls,
+    }
+    fails { DxQueryFault } {
+    let temp_owner = DxQueryOwner {}
+    defer {
+        if !s.owner.pending { dx_query_retire(move temp_owner) }
+    }
+    let temp_bytes = dx_pass_temp_bytes(prepared)?
+    let frame_alloc = dx_pass_plan_frame_targets(s, prepared)?
+    let resident_after = if frame_alloc.same_extent {
+        s.resident_bytes
+    } else {
+        if s.frame.resident_bytes <= s.resident_bytes {
+            s.resident_bytes - s.frame.resident_bytes
+        } else { 0 }
+    }
+    if resident_after > std.u64.MAX - frame_alloc.new_bytes { fail .Budget { requested: std.u64.MAX } }
+    let frame_total = resident_after + frame_alloc.new_bytes
+    if frame_total > std.u64.MAX - temp_bytes { fail .Budget { requested: std.u64.MAX } }
+    let committed = frame_total + temp_bytes
+    if !s.budget.admits(committed) { fail .Budget { requested: committed } }
+    dx_pass_apply_frame_targets(mut s, prepared, frame_alloc)?
+
+    let upload_buffer: Option<DxQueryBuffer> = if prepared.upload_bytes != 0 {
+        .Some(dx_query_buffer(mut temp_owner, s.device, .Upload, prepared.upload_bytes)?)
+    } else { .None }
+    let storage_buffers = Vec.with_capacity<DxQueryBuffer>(prepared.buffers.len())
+    for buffer in prepared.buffers {
+        storage_buffers.push(dx_query_buffer(mut temp_owner, s.device, .Scratch, buffer.bytes)?)
+    }
+    let readback_buffer: Option<DxQueryBuffer> = if prepared.readback_raw_bytes != 0 {
+        .Some(dx_query_buffer(mut temp_owner, s.device, .Readback, prepared.readback_raw_bytes)?)
+    } else { .None }
+    let all = Vec.with_capacity<DxQueryBuffer>(storage_buffers.len() + 2)
+    if upload_buffer is .Some(upload) { all.push(upload) }
+    for buffer in storage_buffers { all.push(buffer) }
+    if readback_buffer is .Some(readback) { all.push(readback) }
+    dx_query_disjoint(all.view_of())?
+
+    if upload_buffer is .Some(upload) {
+        dx_pass_upload(upload, prepared.upload.view_of())?
+    }
+
+    let local_roles = Vec.with_capacity<Option<DxPassTexture>>(12)
+    for i in 0..12 { local_roles.push(s.frame.roles[i]) }
+    let buffer_states = Vec.with_capacity<u32>(prepared.buffers.len())
+    for _ in 0..prepared.buffers.len() { buffer_states.push(8) }
+
+    dx_frame_reset(s.owner, s.queue)?
+    let list = s.queue.work.commands
+    let cmd = list.address
+    let close_fn = dx_query_slot(list, 9)?
+    let dispatch_fn = dx_query_slot(list, 14)?
+    let copy_fn = dx_query_slot(list, 15)?
+    let copy_texture_fn = dx_query_slot(list, 16)?
+    let pipeline_fn = dx_query_slot(list, 25)?
+    let barrier_fn = dx_query_slot(list, 26)?
+    let root_fn = dx_query_slot(list, 29)?
+    let table_fn = dx_query_slot(list, 31)?
+    DxSolverCalls.set_heaps(dx_query_slot(list, 28)?, cmd, 1, [s.table.heap.address])
+
+    if !prepared.buffers.is_empty() {
+        let .Some(upload) = upload_buffer else { fail .InvalidObject { step: .Upload } }
+        for i in 0..prepared.buffers.len() {
+            let plan_buf = prepared.buffers[i]
+            let dest = storage_buffers[i]
+            dx_pass_transition(list, barrier_fn, dest.object.address, buffer_states[i], 1024)
+            buffer_states[i] = 1024
+            DxQueryCalls.copy_buffer(copy_fn, cmd, dest.object.address, 0, upload.object.address,
+                plan_buf.upload_offset, plan_buf.bytes)
+        }
+    }
+
+    let descriptor: u32 = 0
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let box_size = std.mem.size_of<DxPassBox>()
+    let boxes = if prepared.reads.is_empty() { 0 } else {
+        arena.alloc_bytes(prepared.reads.len() * box_size, 4)
+    }
+    let boxes_ptr = std.ffi.MutPtr.from_raw<DxPassBox>(boxes)
+
+    for run_index in 0..prepared.runs.len() {
+        let run = prepared.runs[run_index]
+        let pso = pipelines[run_index]
+        DxComputeCalls.pipeline(pipeline_fn, cmd, pso.pipeline.address)
+        DxQueryCalls.set_root(root_fn, cmd, pso.signature.address)
+        for binding in run.bindings {
+            if descriptor >= s.table.capacity { fail .InvalidSize { step: .Device, bytes: descriptor.to_u64() } }
+            let cpu_handle = s.table.cpu + descriptor.to_u64() * s.table.increment
+            let gpu_handle = s.table.gpu + descriptor.to_u64() * s.table.increment
+            descriptor += 1
+            match binding.kind {
+                .Uniform { offset, bytes } => {
+                    let .Some(upload) = upload_buffer else { fail .InvalidObject { step: .Upload } }
+                    dx_pass_write_cbv(s.device, cpu_handle, upload.gpu + offset, bytes.to_u32())?
+                },
+                .Storage { buffer, stride, elements } => {
+                    let target: u32 = if binding.access.writes() { 8 } else { 64 }
+                    let before = buffer_states[buffer.to_u64()]
+                    dx_pass_transition(list, barrier_fn, storage_buffers[buffer.to_u64()].object.address, before, target)
+                    buffer_states[buffer.to_u64()] = target
+                    if binding.access.writes() {
+                        dx_pass_write_uav(s.device, cpu_handle, storage_buffers[buffer.to_u64()].object.address,
+                            DxSolverUav {
+                                format: 0, dimension: 1, first: 0, count: elements, stride,
+                                counter_offset: 0, flags: 0,
+                            })?
+                    } else {
+                        dx_pass_write_srv(s.device, cpu_handle, storage_buffers[buffer.to_u64()].object.address,
+                            DxSolverSrv {
+                                format: 0, dimension: 1, mapping: 5768, first: 0, count: elements,
+                                stride, flags: 0,
+                            })?
+                    }
+                },
+                .Texture { role, format } => {
+                    let .Some(texture) = local_roles[role.to_u64()] else {
+                        fail .InvalidObject { step: .Device }
+                    }
+                    let target: u32 = if binding.access.writes() { 8 } else { 64 }
+                    dx_pass_transition(list, barrier_fn, texture.object.address, texture.state, target)
+                    local_roles[role.to_u64()] = .Some(DxPassTexture {
+                        object: texture.object, format: texture.format, state: target,
+                        bytes_per_pixel: texture.bytes_per_pixel,
+                    })
+                    if binding.access.writes() {
+                        dx_pass_write_uav(s.device, cpu_handle, texture.object.address, DxSolverUav {
+                            format: dx_pass_uav_format(format), dimension: 4, first: 0, count: 0,
+                            stride: 0, counter_offset: 0, flags: 0,
+                        })?
+                    } else {
+                        dx_pass_write_srv(s.device, cpu_handle, texture.object.address, DxSolverSrv {
+                            format: dx_pass_srv_format(format), dimension: 4, mapping: 5768,
+                            first: 1u64 << 32, count: 0, stride: 0, flags: 0,
+                        })?
+                    }
+                },
+            }
+            DxQueryCalls.set_address(table_fn, cmd, binding.slot, gpu_handle)
+        }
+        DxQueryCalls.dispatch(dispatch_fn, cmd, run.groups[0], run.groups[1], run.groups[2])
+        DxQueryCalls.barrier(barrier_fn, cmd, 1, dx_query_uav(0))
+        if run.swap_after {
+            let .Some(color) = local_roles[0] else { fail .InvalidObject { step: .Device } }
+            let .Some(alt) = local_roles[1] else { fail .InvalidObject { step: .Device } }
+            local_roles[0] = .Some(alt)
+            local_roles[1] = .Some(color)
+        }
+    }
+
+    if !prepared.reads.is_empty() {
+        let .Some(readback) = readback_buffer else { fail .InvalidObject { step: .Readback } }
+        for index in 0..prepared.reads.len() {
+            let read = prepared.reads[index]
+            match read.kind {
+                .Buffer { buffer } => {
+                    let target: u32 = 2048
+                    let before = buffer_states[buffer.to_u64()]
+                    dx_pass_transition(list, barrier_fn, storage_buffers[buffer.to_u64()].object.address, before, target)
+                    buffer_states[buffer.to_u64()] = target
+                    DxQueryCalls.copy_buffer(copy_fn, cmd, readback.object.address, read.offset,
+                        storage_buffers[buffer.to_u64()].object.address, 0, read.raw_bytes)
+                },
+                .Role { role, format, tight_row, height: _ } => {
+                    let .Some(texture) = local_roles[role.to_u64()] else {
+                        fail .InvalidObject { step: .Device }
+                    }
+                    let target: u32 = 2048
+                    dx_pass_transition(list, barrier_fn, texture.object.address, texture.state, target)
+                    local_roles[role.to_u64()] = .Some(DxPassTexture {
+                        object: texture.object, format: texture.format, state: target,
+                        bytes_per_pixel: texture.bytes_per_pixel,
+                    })
+                    let row_pitch = (((tight_row.to_u64() + 255) / 256) * 256).to_u32()
+                    let dst = DxPassCopyLocation {
+                        resource: readback.object.address, kind: 1, pad: 0,
+                        placed: DxPassPlacedFootprint {
+                            offset: read.offset,
+                            footprint: DxPassSubresourceFootprint {
+                                format: dx_pass_copy_format(format), width: prepared.extent.width,
+                                height: prepared.extent.height, depth: 1, row_pitch,
+                            },
+                        },
+                    }
+                    let src = DxPassCopyLocation {
+                        resource: texture.object.address, kind: 0, pad: 0,
+                        placed: DxPassPlacedFootprint {
+                            offset: 0,
+                            footprint: DxPassSubresourceFootprint {
+                                format: 0, width: 0, height: 0, depth: 1, row_pitch: 0,
+                            },
+                        },
+                    }
+                    boxes_ptr.write_at(index, DxPassBox {
+                        left: 0, top: 0, front: 0, right: prepared.extent.width,
+                        bottom: prepared.extent.height, back: 1,
+                    })
+                    DxPassCalls.copy_texture(copy_texture_fn, cmd, dst, 0, 0, 0, src, boxes + index * box_size)
+                },
+            }
+        }
+    }
+    dx_query_hr(.Close, DxQueryCalls.close(close_fn, cmd))?
+    dx_frame_execute(mut s.owner, s.device, mut s.queue)?
+    dx_frame_wait(mut s.owner, s.device, s.queue, s.host.event)?
+    let fence_value = s.queue.serial
+    s.frame.roles = local_roles
+    let readbacks: Vec<DxPassReadback> = if prepared.reads.is_empty() {
+        Vec.new<DxPassReadback>()
+    } else {
+        let .Some(readback) = readback_buffer else { fail .InvalidSize { step: .Readback, bytes: 0 } }
+        dx_pass_extract(readback, prepared.reads.view_of())?
+    }
+    DxPassExecution { fence_value, readbacks }
+}
+
+pub fn DxPassSession.run_frame(mut session: DxPassSession, request: DxPassFrameRequest)
+    -> DxPassReport
+    needs {
+        std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls,
+        DxSolverCalls, DxFrameCompiler, DxPassCalls,
+    }
+    fails { floki_core.FlokiError } {
+    if session.state.failed || session.state.owner.pending {
+        fail .Invalid { field: "pass.session" }
+    }
+    let plan = request.plan
+    let prepared = dx_pass_prepare_frame(
+        plan, request.buffers.view_of(), request.runs.view_of(), request.reads.view_of(),
+    )?
+    let same = session.state.frame.extent.width == prepared.extent.width &&
+        session.state.frame.extent.height == prepared.extent.height &&
+        session.state.frame.extent.width != 0
+    if same {
+        for code in 0..12 {
+            if !prepared.role_defined[code] { continue }
+            match session.state.frame.roles[code] {
+                .Some(texture) => if texture.format != prepared.role_formats[code] {
+                    fail .Invalid { field: "pass.frame.roles.format" }
+                },
+                .None => {},
+            }
+        }
+    }
+    let hits_before = session.state.cache_hits
+    let misses_before = session.state.cache_misses
+    let pipelines = Vec.with_capacity<DxComputePipeline>(plan.runs.len())
+    let programs = Vec.with_capacity<DxPassProgramReceipt>(plan.runs.len())
+    let digests = Vec.with_capacity<str>(plan.runs.len())
+    for run in plan.runs {
+        let (receipt, pipeline) = dx_pass_ensure_pipeline(mut session.state, run.spec)?
+        digests.push(receipt.artifact_digest.clone())
+        programs.push(receipt)
+        pipelines.push(pipeline)
+    }
+    let plan_digest = prepared.plan_digest.clone()
+    let input_digest = prepared.input_digest.clone()
+    let run_count = plan.runs.len()
+    let groups: u64 = 0
+    for run in plan.runs {
+        groups += run.groups[0].to_u64() * run.groups[1].to_u64() * run.groups[2].to_u64()
+    }
+    let executed = try dx_pass_execute_plan(mut session.state, prepared, pipelines.view_of())
+    let result = match move executed {
+        .Ok(value) => value,
+        .Err(error) => match error {
+            .Budget { requested: _ } => fail .OutOfRange,
+            _ => {
+                session.state.failed = true
+                fail dx_pass_fault("run", error)
+            },
+        },
+    }
+    let DxPassExecution { fence_value, readbacks } = move result
+    let readback_digest = dx_pass_readbacks_digest(readbacks.view_of())
+    let readback_bytes = dx_pass_readback_total(readbacks.view_of())
+    let receipt = DxPassReceipt {
+        plan_digest
+        input_digest
+        artifact_digests: digests
+        runs: run_count
+        groups
+        fence_value
+        readback_digest
+        readback_bytes
+    }
+    DxPassReport {
+        adapter: session.state.adapter
+        receipt
+        programs
+        readbacks
+        cache_hits: session.state.cache_hits - hits_before
+        cache_misses: session.state.cache_misses - misses_before
+    }
+}
+
+pub fn DxPassSession.run(mut session: DxPassSession, request: DxPassRunRequest) -> DxPassReport
+    needs {
+        std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls,
+        DxSolverCalls, DxFrameCompiler, DxPassCalls,
+    }
+    fails { floki_core.FlokiError } {
+    let plan = PassFramePlan { extent: request.extent, runs: [request.run.clone()] }
+    let input = DxPassRunInput {
+        uniforms: request.uniforms.clone(), storage: request.storage.clone(),
+    }
+    let inputs = Vec.with_capacity<DxPassRunInput>(1)
+    inputs.push(input)
+    let frame = DxPassFrameRequest {
+        plan, buffers: request.buffers.clone(), runs: inputs, reads: request.reads.clone(),
+    }
+    let report = session.run_frame(frame)?
+    report
+}
