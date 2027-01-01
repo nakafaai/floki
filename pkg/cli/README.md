@@ -85,6 +85,32 @@ On success stdout contains one validated [BenchmarkReceipt](../film/README.md#be
 
 The command takes no arguments. A failed check, unavailable peak RSS or nonpositive span exits 1. Extra arguments exit 2. This measures offline editing with zero path samples. It does not decode media, render a frame or measure director preview latency. Run the [cut and failure tests](edit/benchmark_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/edit`.
 
+## Compare a linear film frame
+
+Use the [offline comparator](linear/comparison.blood) once per rendering scene in the [ADR 0006 plan](../film/benchmark.blood). Get the SHA-256 of the approved CPU reference manifest from the reviewer and the SHA-256 of the original frame receipt from the capture host. Supply both lowercase hex pins through trusted channels. Hashing whatever arrived in the comparison directory would defeat the check.
+
+```sh
+./floki linear-compare coated-glass captures/glass --reference-sha256 "$referencePin" --receipt-sha256 "$receiptPin"
+```
+
+The other scene IDs are `skin-wax`, `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
+
+Prepare these five files. Encode both JSON files with Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
+
+| File | Source |
+| --- | --- |
+| `reference.json` | [LinearReference](linear/comparison.blood), up to 2 KiB. Fields in order are `schema` (1), `plan_sha256` (`floki_film.benchmark_plan().digest()`), `scene` (Blood enum such as `"CoatedGlass"`), `scene_sha256`, `path_plan_sha256`, `frame`, `tick`, `width`, `height`, `seed`, `samples` (4096) and `rgb_sha256` (SHA-256 of the complete CPU plane). |
+| `reference.f32` | Independent high-sample CPU RGB means. Approve the scene, camera, shutter and color conventions before collecting the candidate. Freeze `scene_digest` and `plan_digest` from the intended [offline candidate plan](../gpu/film_path/plan.blood) as `scene_sha256` and `path_plan_sha256`. The latter binds the candidate backend and its 64-sample schedule. |
+| `receipt.json` | The original [FilmPathReport](../gpu/film_path/contract.blood) field `receipt` alone, up to 16 KiB. Keep its full ordered stratum and AOV records. |
+| `beauty.f32` | From the same raw report, write `aovs.beauty` in R, G, B order. Emit each component with `bytes.push_u32_le(std.f32.to_bits(value))`. |
+| `moments.f32` | From `aovs.moments`, emit luminance mean, mean squared luminance and defocus radius in that order. Use the aggregated frame before any denoise hook. |
+
+The reader checks the plan and coverage, then streams up to 4096 pixels per plane at once. It reconstructs both [FilmPath plane digests](../gpu/film_path/aov.blood) and checks the CPU digest over the same bytes used for measurement. Invalid metadata, mismatched pins, wrong lengths, non-finite values or invalid readback ranges fail with exit 1. Usage errors exit 2.
+
+On success stdout contains one JSON measurement. `rgb_mae`, `rgb_rmse` and `rgb_max_abs` use all RGB components at equal weight. `luminance_noise_rms` is the square root of the pixel average of the [denoiser variance estimate](../denoise/aov.blood), `max(second - mean², 0) / (samples - 1)`. This estimates noise in the fixed-budget luminance mean using pooled moments. It cannot isolate variation between shutter strata. A single comparison supplies no temporal variance, timing, memory, replay, cross-backend verdict or scene approval. Independently verify how the host produced both captures.
+
+Run the [CPU tests](linear/comparison_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/linear` after the workspace check.
+
 ## Inspect color views, check color files and bake a LUT
 
 The CPU color commands read no world file, open no device and spawn no process:
