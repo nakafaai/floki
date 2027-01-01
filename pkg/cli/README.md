@@ -102,7 +102,7 @@ Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidat
 
 | File | Source |
 | --- | --- |
-| `reference.json` | [LinearReference](linear/comparison.blood), up to 2 KiB. Fields in order are `schema` (1), `plan_sha256` (`floki_film.benchmark_plan().digest()`), `scene` (Blood enum such as `"CoatedGlass"`), `scene_sha256`, `path_plan_sha256`, `frame`, `tick`, `width`, `height`, `seed`, `samples` (4096) and `rgb_sha256` (SHA-256 of the complete CPU plane). |
+| `reference.json` | [LinearReference](../film/linear.blood), up to 2 KiB. Fields in order are `schema` (1), `plan_sha256` (`floki_film.benchmark_plan().digest()`), `scene` (Blood enum such as `"CoatedGlass"`), `scene_sha256`, `path_plan_sha256`, `frame`, `tick`, `width`, `height`, `seed`, `samples` (4096) and `rgb_sha256` (SHA-256 of the complete CPU plane). |
 | `reference.f32` | Independent high-sample CPU RGB means. Approve the scene, camera, shutter and color conventions before collecting the candidate. Freeze `scene_digest` and `plan_digest` from the intended [offline candidate plan](../gpu/film_path/plan.blood) as `scene_sha256` and `path_plan_sha256`. The latter binds the candidate backend and its 64-sample schedule. |
 | `receipt.json` | The original [FilmPathReport](../gpu/film_path/contract.blood) field `receipt` alone, up to 16 KiB. Keep its full ordered stratum and AOV records. |
 | `beauty.f32` | From the same raw report, write `aovs.beauty` in R, G, B order. Emit each component with `bytes.push_u32_le(std.f32.to_bits(value))`. |
@@ -111,6 +111,8 @@ Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidat
 The reader checks the plan and coverage, then streams up to 4096 pixels per plane at once. It reconstructs both [FilmPath plane digests](../gpu/film_path/aov.blood) and checks the CPU digest over the same bytes used for measurement. Invalid metadata, mismatched pins, wrong lengths, non-finite values or invalid readback ranges fail with exit 1. Usage errors exit 2.
 
 On success stdout contains one JSON measurement. `rgb_mae`, `rgb_rmse` and `rgb_max_abs` use all RGB components at equal weight. `luminance_noise_rms` is the square root of the pixel average of the [denoiser variance estimate](../denoise/aov.blood), `max(second - mean², 0) / (samples - 1)`. This estimates noise in the fixed-budget luminance mean using pooled moments. It cannot isolate variation between shutter strata. A single comparison supplies no temporal variance, timing, memory, replay, cross-backend verdict or scene approval. Independently verify how the host produced both captures.
+
+For calibration only, the [CPU chart writer](../film_host/README.md#publish-a-cpu-calibration-reference) uses the same file format. A chart using a benchmark slot's clocks and sample counts cannot establish a result for that workload. Keep chart measurements separate. The comparator still requires the reviewer-approved manifest pin and the original capture receipt pin.
 
 Run the [CPU tests](linear/comparison_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/linear` after the workspace check.
 
