@@ -68,7 +68,61 @@ snapshots in tick order to bound host memory. The [resident plan](../gpu/solver/
 can retain all 1,200 snapshots with `solver_pile(target, move input, budget, true)`. The [device tests](../cli/torture_dynamics_device_tests.blood)
 compare each captured tower and lintel state with its independent reference.
 
+## Convex rigid contact
+
+[ContactScene](contact/scene.blood) packs oriented boxes in metres,
+kilograms and seconds at 240 Hz. Piece order defines stable IDs. A zero
+mass fixes a body. Positive [weld limits](contact/fracture.blood) join a
+piece to its successor. Separate chains can contain up to 32 pieces each.
+A missing link terminates a chain. A fixed piece cannot carry a link.
+
+Pass 2 to 131,072 pieces, 1 to 131,072 candidate slots and 1 to 1,200
+ticks. Choose 1 to 8 colors and 1 to 32 iterations with at most 64 total
+color passes per tick. The [GPU recipe](../gpu/README.md#rigid-contact-data)
+accepts only the unmodified pack and observes every tick. See the
+[physical controls](../cli/README.md#rigid-contact-fixtures) for units and
+the expected results at rest, on impact and on each side of yield.
+
+The [device program](contact/program.blood) appends six entries to the
+shared Morton broadphase. It predicts swept bounds, intersects the time
+intervals on 15 box axes and uses [GJK and EPA](contact/convex.blood)
+for the support envelope. Angular speed times the corner radius bounds
+rotation within the tick. The envelope can produce early contacts. One
+point represents each touching pair. The [impulse solver](contact/constraints.blood)
+uses a normal accumulator and a Coulomb disk. One device lane assigns
+colors in sorted pair order. Contact impulses run in parallel within
+each color. A pair active on the preceding tick can persist inside the
+10 µm broadphase margin. Its signed gap still limits the normal impulse.
+Matching normals and anchors carry 90% of the previous normal impulse
+into a separate sweep over all colors before relaxation. A saturated
+color mask or unresolved simplex faults the run.
+
+For each cut, the solver sums the force and moment needed to bring the
+prefix to the whole chain's rigid velocity. The Euclidean norm of the
+tension, compression, shear and moment divided by their individual limits
+must exceed one to split. Forces are in N and moments in N m. All cuts use
+the same intact motion. Each surviving component then advances with its
+own linear and angular momentum. The first broken tick stays in the link
+record. A link load is a tick average, with no fractional audio onset.
+This path covers boxes and chain bonds. The guided piles above use their
+own contact law and program.
+
+The geometry follows [van den Bergen's treatment of convex support maps](https://graphics.stanford.edu/courses/cs468-01-fall/Papers/van-den-bergen.pdf).
+[Catto's sequential impulses](https://box2d.org/files/ErinCatto_SequentialImpulses_GDC2006.pdf)
+describe the accumulated impulse clamp. The weld criterion uses Floki's
+[combined stress law](fracture.blood), with independently computed cut
+loads in the [beam reference](reference/welds_tests.blood).
+The [Box2D contact solver](https://github.com/erincatto/box2d/blob/main/src/contact_solver.c)
+illustrates accumulated friction limits. The [Blast stress solver](https://docs.omniverse.nvidia.com/kit/docs/blast-sdk/latest/docs/api/extensions/ext_stress.html)
+distinguishes directional bond loads on a graph. Here ordered chains
+permit a direct prefix sum for each cut.
+
 ## Offline verification
+
+The [contact references](reference/impulses_tests.blood) exercise stack
+settling, angular momentum and sliding. The [bond tests](reference/thresholds_tests.blood)
+check shear and tension on both sides of yield. These helpers exist only
+in tests. They never supply state to a solver submission.
 
 Run the CPU torture suite without a GPU or host capabilities:
 
