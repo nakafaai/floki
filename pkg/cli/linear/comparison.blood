@@ -1,0 +1,227 @@
+namespace floki_cli
+
+// The reviewer pins this record independently of the candidate. The path
+// plan binds the expected camera, shutter, backend, layout and scene.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinearReference {
+    schema: u32
+    plan_sha256: str
+    scene: floki_film.BenchmarkScene
+    scene_sha256: str
+    path_plan_sha256: str
+    frame: u64
+    tick: u64
+    width: u32
+    height: u32
+    seed: u64
+    samples: u32
+    rgb_sha256: str
+}
+
+@derive(std.Json)
+priv struct LinearMeasurement {
+    schema: u32 = 1
+    reference_sha256: str
+    receipt_sha256: str
+    reference: LinearReference
+    backend: floki_gpu.FilmPathBackend
+    pixels: u64
+    samples: u32
+    rgb_mae: f64
+    rgb_rmse: f64
+    rgb_max_abs: f64
+    luminance_noise_rms: f64
+}
+
+priv fn linear_metadata(path: str, limit: u64, pin: str) -> str needs { std.sys.Fs }
+    fails { floki_core.FlokiError } {
+    let bytes = floki_verify.pack_read(path, limit) catch { _ => fail .Invalid { field: "linear.metadata" } }
+    if floki_film.bytes_sha256(bytes.view_of()) != pin { fail .Invalid { field: "linear.pin" } }
+    bytes.to_str() catch { _ => fail .Invalid { field: "linear.utf8" } }
+}
+
+priv fn linear_frame(plan: floki_film.BenchmarkPlan, id: str, reference: LinearReference,
+    receipt: floki_gpu.FilmPathReceipt) -> floki_gpu.FilmPathFrameInfo fails { floki_core.FlokiError } {
+    plan.check()?
+    if reference.schema != 1 || reference.plan_sha256 != plan.digest() {
+        fail .Invalid { field: "linear.plan" }
+    }
+    let .Some(spec) = plan.scene(reference.scene) else { fail .Invalid { field: "linear.scene" } }
+    if spec.id != id || spec.kind == .EditorialRoundTrip || spec.samples_per_pixel < 2 ||
+        spec.reference_samples <= spec.samples_per_pixel {
+        fail .Invalid { field: "linear.scene" }
+    }
+    if reference.frame != spec.frame || reference.tick != spec.tick || reference.width != spec.width ||
+        reference.height != spec.height || reference.seed != spec.seed || reference.samples != spec.reference_samples ||
+        !floki_film.valid_sha256_hex(reference.rgb_sha256) {
+        fail .Invalid { field: "linear.reference" }
+    }
+    if !floki_film.valid_sha256_hex(reference.scene_sha256) || receipt.scene_digest != reference.scene_sha256 ||
+        !floki_film.valid_sha256_hex(reference.path_plan_sha256) || receipt.plan_digest != reference.path_plan_sha256 {
+        fail .Invalid { field: "linear.path" }
+    }
+    if receipt.schema != floki_gpu.FILM_PATH_SCHEMA || receipt.frame != spec.frame ||
+        receipt.width != spec.width || receipt.height != spec.height ||
+        receipt.pixels != spec.width.to_u64() * spec.height.to_u64() || receipt.seed.to_u64() != spec.seed ||
+        receipt.samples != spec.samples_per_pixel || receipt.samples > floki_gpu.FILM_PATH_MAX_SAMPLES {
+        fail .Invalid { field: "linear.candidate" }
+    }
+    if receipt.strata == 0 || receipt.strata > floki_gpu.FILM_PATH_MAX_STRATA ||
+        receipt.samples % receipt.strata != 0 || receipt.strata_receipts.len() != receipt.strata.to_u64() {
+        fail .Invalid { field: "linear.strata" }
+    }
+    let count = receipt.samples / receipt.strata
+    for i in 0..receipt.strata_receipts.len() {
+        let part = receipt.strata_receipts[i]
+        if part.index != i.to_u32() || part.samples != count || part.sample_start != i.to_u32() * count {
+            fail .Invalid { field: "linear.coverage" }
+        }
+    }
+    if receipt.aovs.len() < 2 || receipt.aovs.len() > 6 || receipt.aovs[0].name != "beauty" ||
+        receipt.aovs[1].name != "moments" || receipt.record_rows != receipt.aovs.len() {
+        fail .Invalid { field: "linear.planes" }
+    }
+    for i in 2..receipt.aovs.len() {
+        if receipt.aovs[i].name == "beauty" || receipt.aovs[i].name == "moments" {
+            fail .Invalid { field: "linear.duplicate" }
+        }
+    }
+    floki_gpu.FilmPathFrameInfo {
+        schema: receipt.schema, frame: receipt.frame, width: receipt.width, height: receipt.height,
+        samples: receipt.samples, strata: receipt.strata, seed: receipt.seed,
+    }
+}
+
+priv struct LinearTotals {
+    absolute: f64 = 0.0
+    squared: f64 = 0.0
+    peak: f64 = 0.0
+    variance: f64 = 0.0
+}
+
+priv fn linear_triplet(bytes: [u8], at: u64) -> floki_core.LinearRgb {
+    floki_core.LinearRgb {
+        r: std.f32.from_bits(std.bytes.load_u32_le(bytes, at)),
+        g: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4)),
+        b: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8)),
+    }
+}
+
+priv fn LinearTotals.channel(mut totals: LinearTotals, candidate: f32, reference: f32) {
+    let diff = std.f64.abs(candidate.to_f64() - reference.to_f64())
+    totals.absolute += diff
+    totals.squared += diff * diff
+    totals.peak = std.f64.max(totals.peak, diff)
+}
+
+priv fn linear_accumulate(mut totals: LinearTotals, beauty: [u8], moments: [u8], cpu: [u8], samples: u32)
+    fails { floki_core.FlokiError } {
+    for i in 0..(beauty.len() / 12) {
+        let color = linear_triplet(beauty, i * 12)
+        let target = linear_triplet(cpu, i * 12)
+        let values = linear_triplet(moments, i * 12)
+        let guide = floki_gpu.FilmMoments { luminance: values.r, second: values.g, radius: values.b }
+        if !floki_gpu.film_path_color_ok(color) || !floki_gpu.film_path_color_ok(target) ||
+            !floki_gpu.film_path_moments_ok(guide) { fail .Invalid { field: "linear.pixel" } }
+        totals.channel(color.r, target.r)
+        totals.channel(color.g, target.g)
+        totals.channel(color.b, target.b)
+        let m = floki_denoise.DenoiseMoments { mean: guide.luminance, second: guide.second }
+        totals.variance += floki_denoise.moment_variance(m, samples).to_f64()
+    }
+}
+
+priv fn with_linear_plane(path: str, length: u64, inspect: std.os.Fd -> LinearTotals fails E) -> LinearTotals
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, E } {
+    let before = std.sys.Fs.lstat(path)?
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() || before.len != length {
+        fail .Invalid { field: "linear.size" }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let result = {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "linear.open" } }
+        let value = inspect(fd)?
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "linear.changed" } }
+        value
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.lstat(path)? != before { fail .Invalid { field: "linear.changed" } }
+    result
+}
+
+priv fn linear_read(fd: std.os.Fd, offset: u64, size: u64, mut buffer: std.bytes.Bytes, mut hash: std.crypto.Sha256)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    buffer.clear()
+    if std.sys.Fs.read_at(fd, offset, size, mut buffer)? != size { fail .Invalid { field: "linear.short" } }
+    hash.update(buffer.view_of())
+}
+
+priv fn linear_stream(info: floki_gpu.FilmPathFrameInfo, receipt: floki_gpu.FilmPathReceipt, rgb_sha256: str,
+    beauty: std.os.Fd, moments: std.os.Fd, cpu: std.os.Fd) -> LinearTotals
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let colors = info.plane_hasher("beauty")
+    let stats = info.plane_hasher("moments")
+    let reference = std.crypto.Sha256.new()
+    let chunk: u64 = 4096 * 12
+    let a = std.bytes.Bytes.with_capacity(chunk)
+    let b = std.bytes.Bytes.with_capacity(chunk)
+    let c = std.bytes.Bytes.with_capacity(chunk)
+    let totals = LinearTotals {}
+    let length = receipt.pixels * 12
+    let offset: u64 = 0
+    while offset < length {
+        let size = std.num.min(chunk, length - offset)
+        linear_read(beauty, offset, size, mut a, mut colors)?
+        linear_read(moments, offset, size, mut b, mut stats)?
+        linear_read(cpu, offset, size, mut c, mut reference)?
+        linear_accumulate(mut totals, a.view_of(), b.view_of(), c.view_of(), info.samples)?
+        offset += size
+    }
+    if std.enc.hex_32(reference.finish()) != rgb_sha256 { fail .Invalid { field: "linear.cpu_digest" } }
+    if std.enc.hex_32(colors.finish()) != receipt.aovs[0].sha256 ||
+        std.enc.hex_32(stats.finish()) != receipt.aovs[1].sha256 { fail .Invalid { field: "linear.aov_digest" } }
+    totals
+}
+
+priv fn linear_measure(plan: floki_film.BenchmarkPlan, id: str, dir: str, ref_pin: str, receipt_pin: str)
+    -> LinearMeasurement needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let text = linear_metadata(std.path.join(dir, "reference.json"), 2048, ref_pin)?
+    let reference = std.json.decode<LinearReference>(text) catch { _ => fail .Invalid { field: "linear.reference" } }
+    let raw = linear_metadata(std.path.join(dir, "receipt.json"), 16384, receipt_pin)?
+    let receipt = std.json.decode<floki_gpu.FilmPathReceipt>(raw) catch { _ => fail .Invalid { field: "linear.receipt" } }
+    if std.json.encode(reference) != text || std.json.encode(receipt) != raw {
+        fail .Invalid { field: "linear.encoding" }
+    }
+    let info = linear_frame(plan, id, reference, receipt)?
+    let length = receipt.pixels * 12
+    let totals = with_linear_plane(std.path.join(dir, "beauty.f32"), length) { beauty =>
+        with_linear_plane(std.path.join(dir, "moments.f32"), length) { moments =>
+            with_linear_plane(std.path.join(dir, "reference.f32"), length) { cpu =>
+                linear_stream(info, receipt, reference.rgb_sha256, beauty, moments, cpu)?
+            }?
+        }?
+    }?
+    let channels = receipt.pixels.to_f64() * 3.0
+    LinearMeasurement {
+        reference_sha256: ref_pin.clone(), receipt_sha256: receipt_pin.clone(), reference: move reference,
+        backend: receipt.backend, pixels: receipt.pixels, samples: receipt.samples,
+        rgb_mae: totals.absolute / channels, rgb_rmse: std.f64.sqrt(totals.squared / channels),
+        rgb_max_abs: totals.peak, luminance_noise_rms: std.f64.sqrt(totals.variance / receipt.pixels.to_f64()),
+    }
+}
+
+priv fn linear_compare_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 7 || args[3] != "--reference-sha256" || args[5] != "--receipt-sha256" ||
+        !floki_film.valid_sha256_hex(args[4]) || !floki_film.valid_sha256_hex(args[6]) || args[2].is_empty() {
+        std.sys.Stdio.eprintln("usage: floki linear-compare SCENE DIR --reference-sha256 HEX --receipt-sha256 HEX")
+        return 2
+    }
+    let report = linear_measure(floki_film.benchmark_plan(), args[1], args[2], args[4], args[6]) catch {
+        floki_core.FlokiError.Invalid { field } => { std.sys.Stdio.eprintln("linear-compare: invalid $field"); return 1 },
+        _ => { std.sys.Stdio.eprintln("linear-compare: cannot read benchmark inputs"); return 1 },
+    }
+    if (try std.sys.Stdio.write_out("${std.json.encode(report)}\n")).is_err() { return 1 }
+    0
+}

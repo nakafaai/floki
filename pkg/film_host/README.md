@@ -135,7 +135,7 @@ The host writes the JSON files with atomic replacement and a trailing newline, r
 
 ## Starter project and wrapper
 
-`floki film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace at the requested Floki revision: `workspace.blood`, `film/package.blood`, `film/main.blood`, `show/package.blood`, `show/direction.blood`, `show/direction_tests.blood`, `blood-lint.json` and `README.md`. No plan JSON is generated. `floki film check DIR [--binary PATH]` requires a lock and runs frozen checks of the show and full workspace before optional binary lint. The schema 2 report retains the ordered checks, standard streams and exit codes. A missing explicit binary fails the check. `floki film build DIR` invokes the frozen compiler and checks the source and lock digests again before publishing the new binary. A standalone Git build still requires a GPU driver boundary compatible with the [Blood dependency rules](https://github.com/anomalyco/blood/blob/v0.0.30/.github/SECURITY.md). `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status.
+The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-project) walks through `floki film new DIR`, locking the Git dependencies and building on Windows. The CLI pins the host revision. Both `floki film check DIR [--binary PATH]` and `floki film build DIR` check the external show against its frozen lock before downloading that SDK into a temporary local compiler workspace. The host retains its native FFI permissions and the show retains empty capabilities. The check report records the compiler stages and optional binary lint. The build rechecks the source and lock digests before publishing the executable. `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status.
 
 ## Cache identity
 
@@ -149,7 +149,7 @@ Run focused CPU checks from the repository root:
 blood --frozen test pkg/film_show pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood pkg/film_host/master_tests.blood
 blood --frozen test pkg/audio/wav_tests.blood
 blood --frozen test pkg/film/cache_tests.blood
-blood --frozen test pkg/cli/film/commands_tests.blood pkg/cli/film/build_tests.blood
+blood --frozen test pkg/cli/film
 ```
 
 ```text

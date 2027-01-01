@@ -138,6 +138,10 @@ Use [`floki_pass.ShaderTarget.slang_args`](../pass/targets.blood) in a fresh bui
 
 SPIR-V uses version 1.6 and downstream validation. DXIL uses compute shader model 6.6 and also requires `dxv`. The Metal target emits MSL source. Run the Apple compiler and use real devices to verify shader execution and platform capabilities.
 
+## Verify raw film planes offline
+
+The [FilmPath AOV contract](film_path/aov.blood) exposes the readback bounds through `film_path_color_ok` and `film_path_moments_ok`. For a complete raster, initialize `info.plane_hasher("beauty")` or `info.plane_hasher("moments")` with the original `FilmPathFrameInfo`. Feed the packed little-endian components in raster order and compare `std.enc.hex_32(hash.finish())` to the corresponding receipt entry. The hasher includes the frame identity and pixel count. Check exact file length separately. The [linear comparison command](../cli/README.md#compare-a-linear-film-frame) performs both checks without allocating another frame.
+
 ## Admit film path shader artifacts offline
 
 The [film path](film_path) folder defines the generic DXR and Vulkan ray-query film path contracts and their reviewed offline compiler artifacts. [artifact.blood](film_path/artifact.blood) pins the Slang 2026.24.2 (dxil, `sm_6_6`, precise row-major) reflection JSON (6,884 bytes, BLAKE3 `ce945b45f22ccdb4017ac82a190ab8dfe9329fc8b6f7b738954a76881627f9b5`) and DXIL (9,748 bytes, BLAKE3 `f7e9093430fda5409585be040da32a730c4e564293a67c7c360b704dfbf0fabe`) for `film_path_slang()`; `inspect_film_path(reflection, dxil)` checks the emitted source digest, exact reflection bytes and schema, container structure, and exact DXIL length and digest before returning a `FilmPathShader` receipt, failing with `FilmPathShaderFault` (`SourceMismatch`, `InvalidDxil`, `InvalidReflection`).
