@@ -1,12 +1,12 @@
 # Floki title contract
 
-`floki_title` is the zero-host-capability (`caps: []`) Pure Blood library for the generic Floki game title pipeline. It defines the title-neutral plan specification, validation rules, 240 Hz tick and 48 kHz audio sample schedule, content ledger, run and replay receipts, bundle manifest, digest ledger, package receipt, and verification helpers that host commands and game consumers share. Title content stays in Blood packages and world or session packages; JSON is only a generated plan, receipt, or manifest encoding, never the authoring source.
+`floki_title` is the zero-host-capability (`caps: []`) Pure Blood library for the generic Floki game title pipeline. It defines the title-neutral plan specification, validation rules, 240 Hz tick and 48 kHz audio sample schedule, content ledger, run and replay receipts, bundle manifest, digest ledger, package receipt, and verification helpers that host commands and game consumers share. Title content stays in Blood packages. The compiled title emits a bounded binary plan for offline inspection.
 
 ## Scope in this milestone
 
 - **TitleSpec, LevelSpec, TargetSpec (`spec.blood`):** schema version, title identity, tick rate, audio channel count, ordered levels with world key, world SHA-256, seed and tick budget, target slugs with profiles and memory budgets, and content bindings.
 - **Content ledger (`content.blood`):** typed content kinds, bindings, ledger digest, and binding validation with duplicate ID detection.
-- **Title validation and plan digest (`check.blood`):** `TitleSpec.validate` returns typed `TitleIssue` records for header, level, target, and content problems with element indexes; `TitleSpec.plan_digest` pins the canonical JSON SHA-256; `TitleSpec.level_at` resolves level indexes; `check_title` aliases validation.
+- **Title validation and plan digest (`check.blood`):** `TitleSpec.validate` returns typed `TitleIssue` records for header, level, target, and content problems with element indexes; `TitleSpec.plan_digest` pins the canonical binary SHA-256; `TitleSpec.level_at` resolves level indexes; `check_title` aliases validation.
 - **Schedule (`schedule.blood`):** exact tick to 48 kHz sample mapping with overflow checks, half-open tick range to sample range conversion, and exact frame to tick projection through `floki_core.RationalRate` with no floating point.
 - **Run and replay receipts (`receipt.blood`):** backend strings, plan, input log, world geometry and state digests, exact tick and audio sample ranges, optional render and build recipe digests, replay convergence, typed issue records, and canonical SHA-256 digests.
 - **Bundle delivery verification (`deliver.blood`):** bundle manifest, ordered bundle digest ledger, packaging receipt, payload rollup digest, typed bundle issues, and cross-agreement verification.
@@ -46,7 +46,7 @@ It does not authenticate the sender.
 - `ContentBinding { id, kind, key, sha256 }`: logical content ID, kind, lookup key, and SHA-256 content pin.
 - `ContentLedger { schema = TITLE_SCHEMA, entries }`: ordered content bindings with canonical digest.
 - `validate_content(bindings)`: rejects blank IDs, duplicate nonblank IDs, blank keys, and invalid SHA-256 values; each issue carries the binding index.
-- `ContentLedger.digest()`: canonical SHA-256 of `std.json.encode(ledger)`.
+- `ContentLedger.digest()` hashes `FLKCONT1`, the schema and the ordered binary bindings with SHA-256.
 
 ### `schedule.blood`
 
@@ -80,7 +80,7 @@ It does not authenticate the sender.
 ### `check.blood`
 
 - `TitleSpec.validate()`: returns all header, level, target, and content issues. Header checks: schema, trimmed nonblank ID and title, `tick_hz == 240`, `audio_channels` in 1 through 2. Level checks: nonempty list, nonblank unique IDs, nonblank world keys, valid world SHA-256, positive ticks. Target checks: nonblank unique slugs, nonblank profiles. Content checks come from `validate_content`.
-- `TitleSpec.plan_digest()`: canonical SHA-256 of `std.json.encode(spec)`.
+- `TitleSpec.plan_digest()` hashes `spec.encode_plan()` with SHA-256. `TitleSpec.decode_plan(bytes)?` accepts one complete `FLKPLAN1` record up to 16 MiB. The schema is a little-endian `u32`. Lengths and counts are little-endian `u64` values. Validate the decoded title before use.
 - `TitleSpec.level_at(id)`: index of the level with the exact ID, or `.None`.
 - `check_title(spec)`: alias of `TitleSpec.validate`.
 
