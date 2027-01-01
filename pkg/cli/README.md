@@ -10,20 +10,19 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Scaffold, check and build a Blood film project
 
-A film is a Blood program compiled into one binary. There is no authored plan JSON. The wrapper commands scaffold the project, validate it and emit a build recipe; the built film binary owns the runtime CLI:
+A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
+
+**Standalone build requirement.** Blood 0.0.30 rejects raw memory access in Git dependencies, including the native GPU code currently used by the starter. Resolving dependencies and passing static checks do not certify a usable film binary. Build only trusted projects. A failed build returns a nonzero exit code.
 
 ```sh
 ./floki film new starter
-./floki film check starter
-./floki film build starter
-./floki film verify starter --frames frames
-./floki film render starter --out frames --enable-hardware 0
-./floki film deliver starter --from frames --out delivery
+(cd starter && blood pkg lock && blood pkg fetch)
+./floki film build starter && ./floki film check starter
 ```
 
 `film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace (`workspace.blood`, `film/package.blood` pinned to the requested Floki revision or `main`, `film/main.blood`, `film/show.blood`, and `README.md`). `film/show.blood` implements a neutral starter `floki_film_host.FilmShow` layer with one 150-frame, 30 fps, 1920 by 1080 shot and silent stereo sound. The generated `floki_gpu` dependency approves the four GPU callback symbols (`floki_gpu_apple_encode_output`, `floki_gpu_apple_audio_completed`, `floki_gpu_apple_probe_metal_wait`, `floki_gpu_apple_probe_vt_output`) so manifest callback approval passes before the standalone Git-pinned consumer reaches Blood 0.0.30 external-package capability checks. `film check DIR [--binary PATH]` runs static checks for the workspace files, toolchain pin, member list, package dependencies, entry and show layer, rejects a legacy `film.plan.json`, and reports a JSON `film_check` record. When the built binary exists it runs the binary's `--lint`, captures its standard streams in the report and returns the lint exit code.
 
-`film build DIR [--target windows-x64|macos-arm64|linux-x64] [--opt z|3] [--lto full|thin] [--out DIR]` validates the project and writes `DIR/film.build.json` with schema 2, the project source digest, the exact staged `blood --frozen build film.main ...` command for the selected target, `executed: false` and `spawned_compiler: false`. Defaults are target `windows-x64`, `--opt 3`, `--lto full` and output directory `out`, staging `out/film.exe` on Windows and `out/film` on macOS and Linux. `--out DIR` changes the staged binary directory in the recipe; the recipe stays at `DIR/film.build.json`. The CLI never spawns a compiler.
+`film build DIR [--target windows-x64|macos-arm64|linux-x64] [--opt z|3] [--lto full|thin] [--out DIR]` runs `blood --frozen build film.main` with an argument vector in the project directory. It defaults to the host platform, `--opt 3`, `--lto full` and `--out out`. The output directory must be relative to the project. The compiler writes to a private staging directory. A successful build replaces `out/film.exe` on Windows or `out/film` on macOS and Linux, then prints a JSON report with the output path, byte count and SHA-256 digest of the Blood source files and lockfile. A failed compiler leaves the previous executable untouched. No recipe file is written.
 
 `film verify|render|deliver DIR ...` spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver` to `--verify`/`--render`/`--deliver`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify` and `--deliver`. Device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--render` requires `--enable-hardware INDEX` and `--deliver` requires `--enable-hardware INDEX` on Windows x64 NVIDIA NVENC hardware, encodes and muxes the requested codec at the requested GOP and QP into a new output directory, and verifies the written movies and records. `--verify --deliver DIR` verifies a delivery directory offline. See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
