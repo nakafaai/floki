@@ -239,16 +239,10 @@ priv fn deliver_frame_source_field(failure: floki_gpu.DxEncodeFault) -> str {
 priv struct DeliverAccum {
     priv stream_index: u32
     priv codec: str
-    priv file: str
     priv bytes: Vec<u8> = []
     priv packets: Vec<floki_gpu.DxEncodedPacket> = []
     priv first: Option<floki_gpu.DxStreamMetadata> = .None
     priv frames: u64 = 0
-}
-
-priv struct PreparedMovie {
-    priv record: FilmDeliveryMovie
-    priv bytes: Vec<u8>
 }
 
 priv fn deliver_png(directory: str, frame: u64, raster: floki_core.Extent, expected: str)
@@ -291,20 +285,63 @@ priv fn deliver_mux_field(error: floki_interop.MuxError) -> str {
     }
 }
 
-priv fn deliver_movies(mut source: DeliverSource, qp: u32, move accum: Vec<DeliverAccum>, encoder: FilmDeliveryEncoder)
-    -> Vec<PreparedMovie> fails { floki_core.FlokiError } {
+// Keep the write buffer scoped to this pass. A part is the header, one
+// picture with its PCM interval, or the final sample tables.
+priv fn write_movie(path: str, movie: floki_interop.MuxMovie) needs { std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    {
+        errdefer { std.sys.Fs.close(move fd) ?? () }
+        let scratch = std.bytes.Bytes.new()
+        for i in 0..movie.parts() {
+            movie.part(i, mut scratch) catch { _ => fail .Invalid { field: "film.deliver.mux" } }
+            std.sys.Fs.write_all(fd, scratch.view_of())?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+// Check the same closed file against both the muxer and the independent
+// parser. Only digests leave this scope, even for a two-codec delivery.
+priv fn inspect_movie(path: str, movie: floki_interop.MuxMovie, codec: floki_interop.MuxCodec, source: DeliverSource)
+    -> (str, str, str) needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let stored = floki_verify.pack_read(path, movie.size()) catch {
+        floki_verify.OriginError.Invalid => fail .Invalid { field: "film.deliver.mux" },
+        _ => ?,
+    }
+    let digest = movie.verify(stored.view_of()) catch {
+        _ => fail .Invalid { field: "film.deliver.mux" }
+    }
+    let verified = floki_interop.verify_mov(stored.view_of()) catch {
+        _ => fail .Invalid { field: "film.deliver.container" }
+    }
+    let view = source.view
+    let frames = source.manifest.frames
+    if verified.video.codec != codec || verified.video.width != view.extent.width ||
+        verified.video.height != view.extent.height || verified.video.timescale != view.fps_num ||
+        verified.video.duration != frames * view.fps_den.to_u64() || verified.video.samples.len() != frames ||
+        verified.audio.duration != source.samples.end - source.samples.start ||
+        verified.audio.chunks.len() != frames || verified.pcm_sha256 != source.pcm_sha256 {
+        fail .Invalid { field: "film.deliver.container" }
+    }
+    (std.enc.hex_32(digest), verified.video_sha256, verified.pcm_sha256)
+}
+
+priv fn stage_movies(staging: str, mut source: DeliverSource, qp: u32,
+    move accum: Vec<DeliverAccum>, encoder: FilmDeliveryEncoder) -> Vec<FilmDeliveryMovie>
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
     let raster = source.view.extent
     let total_frames = source.view.frames
     let gop = source.view.gop
     let fps_num = source.view.fps_num
     let fps_den = source.view.fps_den
-    let duration = fps_den.to_u64()
-    let prepared = Vec.new<PreparedMovie>()
     let outputs = accum.len()
+    let movies = Vec.with_capacity<FilmDeliveryMovie>(outputs)
     let frames_n = source.manifest.frames
     for a in move accum {
         let DeliverAccum {
-            stream_index: _, codec: a_codec, file: a_file, bytes: a_bytes,
+            stream_index: _, codec: a_codec, bytes: a_bytes,
             packets: a_packets, first: a_first, frames: a_frames,
         } = move a
         if a_frames != frames_n || a_packets.len() != frames_n ||
@@ -312,16 +349,16 @@ priv fn deliver_movies(mut source: DeliverSource, qp: u32, move accum: Vec<Deliv
             fail .Invalid { field: "film.deliver.frames" }
         }
         let .Some(first) = a_first else { fail .Invalid { field: "film.deliver.hardware" } }
-        let .Some(mux_codec) = (if a_codec == "h264" { .Some(floki_interop.MuxCodec.H264) }
-            else { .Some(.Hevc) }) else {
-            fail .Invalid { field: "film.deliver.codec" }
-        }
         let annex_sha256 = floki_verify.origin_digest(a_bytes.view_of())
         let annex_bytes = a_bytes.len()
         // Rebuild the movie from the accumulated Annex B bytes and PCM.
         let view = source.view
         view.stream = first.stream
-        view.codec = mux_codec
+        view.codec = match a_codec {
+            "h264" => .H264,
+            "hevc" => .Hevc,
+            _ => fail .Invalid { field: "film.deliver.codec" },
+        }
         let mux_packets = Vec.with_capacity<floki_interop.MuxPacket>(a_packets.len())
         for p in a_packets {
             mux_packets.push(floki_interop.MuxPacket {
@@ -346,49 +383,34 @@ priv fn deliver_movies(mut source: DeliverSource, qp: u32, move accum: Vec<Deliv
         let movie = floki_interop.mux_movie(move body, move mix) catch {
             error => fail .Invalid { field: deliver_mux_field(error) }
         }
-        let buffer = std.bytes.Bytes.with_capacity(movie.size())
-        movie.write(mut buffer) catch { _ => fail .Invalid { field: "film.deliver.mux" } }
-        let stored = std.bytes.Bytes.into_vec(move buffer)
-        let _ = movie.verify(stored.view_of()) catch {
-            _ => fail .Invalid { field: "film.deliver.mux" }
-        }
-        let verified = floki_interop.verify_mov(stored.view_of()) catch {
-            _ => fail .Invalid { field: "film.deliver.container" }
-        }
-        if verified.video.codec != mux_codec || verified.video.width != raster.width ||
-            verified.video.height != raster.height || verified.video.timescale != fps_num ||
-            verified.video.duration != source.manifest.frames * duration ||
-            verified.video.samples.len() != source.manifest.frames ||
-            verified.audio.duration != source.samples.end - source.samples.start ||
-            verified.audio.chunks.len() != source.manifest.frames ||
-            verified.pcm_sha256 != source.pcm_sha256 {
-            fail .Invalid { field: "film.deliver.container" }
-        }
-        let sha256 = floki_verify.origin_digest(stored.view_of())
-        let record = FilmDeliveryMovie {
-            codec: a_codec, file: a_file, bytes: stored.len(), sha256,
-            video_sha256: verified.video_sha256, pcm_sha256: verified.pcm_sha256,
+        let file = deliver_file_name(a_codec)
+        let path = std.path.join(staging, file)
+        write_movie(path, movie)?
+        let (sha256, video_sha256, pcm_sha256) = inspect_movie(path, movie, view.codec, source)?
+        movies.push(FilmDeliveryMovie {
+            codec: a_codec, file, bytes: movie.size(), sha256, video_sha256, pcm_sha256,
             annex_sha256, annex_bytes, encoder: encoder.clone(), stream,
-        }
-        if prepared.len() + 1 < outputs { source.pcm = floki_interop.MuxMovie.into_pcm(move movie) }
-        prepared.push(PreparedMovie { record, bytes: stored })
+        })
+        if movies.len() < outputs { source.pcm = floki_interop.MuxMovie.into_pcm(move movie) }
     }
-    prepared
+    movies
 }
 
-priv fn deliver_cleanup_staging(path: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove_tree(path)
+priv fn delivery_stage_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError => return .None }
+    if stat.kind != .Dir { return .None }
+    stat.file_id()
 }
 
-priv fn deliver_publish(out_dir: str, delivery: FilmDelivery, ledger: floki_film.FrameDigestLedger,
-    manifest: floki_film.DeliveryManifest, receipt: floki_film.DeliveryReceipt,
-    prepared: Vec<PreparedMovie>) -> FilmDeliverReport
+priv fn deliver_publish(host: floki_film_show.FilmPlan, out_dir: str, codec: str, qp: u32,
+    mut source: DeliverSource, move accum: Vec<DeliverAccum>, encoder: FilmDeliveryEncoder) -> FilmDeliverReport
     needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
     if out_dir.trim().is_empty() { fail .Invalid { field: "film.deliver.out" } }
     let flavor = std.path.host_flavor()
-    if std.path.file_name_view_in(flavor, out_dir).is_none() {
+    let .Some(leaf) = std.path.file_name_view_in(flavor, out_dir) else {
         fail .Invalid { field: "film.deliver.out" }
     }
+    if !out_dir.ends_with(leaf) { fail .Invalid { field: "film.deliver.out" } }
     let parent = match std.path.parent_view_in(flavor, out_dir) {
         .Some(path) if !path.is_empty() => path.to_owned(),
         _ => ".",
@@ -397,29 +419,44 @@ priv fn deliver_publish(out_dir: str, delivery: FilmDelivery, ledger: floki_film
     if std.sys.Fs.exists(out_dir)? { fail .Invalid { field: "film.deliver.out.exists" } }
     let staging = "${out_dir}.staging"
     if std.sys.Fs.exists(staging)? { fail .Invalid { field: "film.deliver.staging" } }
-    std.sys.Fs.create_dir_mode(staging, 448)?
-    let cleanup_path = staging.clone()
-    errdefer deliver_cleanup_staging(cleanup_path)
-    if prepared.len() != delivery.movies.len() {
-        fail .Invalid { field: "film.deliver.record" }
+    std.sys.Fs.create_dir_mode(staging, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .Invalid { field: "film.deliver.staging" },
+        _ => ?,
     }
-    for i in 0..prepared.len() {
-        let path = std.path.join(staging, delivery.movies[i].file.clone())
-        std.sys.Fs.write_atomic(path, prepared[i].bytes.view_of())?
+    let .Some(id) = delivery_stage_id(staging) else { fail .Invalid { field: "film.deliver.staging" } }
+    errdefer {
+        if delivery_stage_id(staging) == .Some(id) { std.sys.Fs.remove_tree(staging) ?? () }
     }
+    let movies = stage_movies(staging, mut source, qp, move accum, encoder)?
+    let view = source.view
+    let delivery = FilmDelivery {
+        preset: host.preset(), film_id: source.manifest.film_id.clone(),
+        params_sha256: host.params_sha256(), codec: codec.clone(),
+        gop: view.gop, qp, first_frame: source.manifest.first_frame, frames: source.manifest.frames,
+        width: view.extent.width, height: view.extent.height, fps_num: view.fps_num, fps_den: view.fps_den,
+        ticks: source.ticks, samples: source.samples, sample_count: source.manifest.sample_count,
+        pcm_sha256: source.pcm_sha256.clone(), master_wav_sha256: source.master_sha256.clone(),
+        ledger_sha256: source.ledger.digest(), manifest_sha256: source.manifest.digest(),
+        receipt_sha256: source.receipt.digest(), movies: move movies,
+    }
+    if !delivery.issues().is_empty() { fail .Invalid { field: "film.deliver.record" } }
+    if delivery_stage_id(staging) != .Some(id) { fail .Invalid { field: "film.deliver.staging" } }
     let ledger_path = std.path.join(staging, "ledger.json")
     let manifest_path = std.path.join(staging, "manifest.json")
     let receipt_path = std.path.join(staging, "receipt.json")
     let delivery_path = std.path.join(staging, "delivery.json")
-    std.sys.Fs.write_atomic(ledger_path, std.bytes.of_str("${std.json.encode(ledger)}\n").view_of())?
-    std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str("${std.json.encode(manifest)}\n").view_of())?
-    std.sys.Fs.write_atomic(receipt_path, std.bytes.of_str("${std.json.encode(receipt)}\n").view_of())?
-    std.sys.Fs.write_atomic(delivery_path, std.bytes.of_str("${std.json.encode(delivery)}\n").view_of())?
+    std.sys.Fs.write_atomic(ledger_path, "${std.json.encode(source.ledger)}\n")?
+    std.sys.Fs.write_atomic(manifest_path, "${std.json.encode(source.manifest)}\n")?
+    std.sys.Fs.write_atomic(receipt_path, "${std.json.encode(source.receipt)}\n")?
+    std.sys.Fs.write_atomic(delivery_path, "${std.json.encode(delivery)}\n")?
     let check = verify_deliver_offline(staging)
     if !check.ok {
-        let issue = check.issues[0]
+        let .Some(issue) = check.issues.get_view(0) else { fail .Invalid { field: "film.deliver.record" } }
         fail .Invalid { field: issue.code.clone() }
     }
+    let delivery_sha256 = delivery.digest()
+    if check.delivery_sha256 != delivery_sha256 { fail .Invalid { field: "film.deliver.record" } }
+    if delivery_stage_id(staging) != .Some(id) { fail .Invalid { field: "film.deliver.staging" } }
     if std.sys.Fs.exists(out_dir)? { fail .Invalid { field: "film.deliver.out.exists" } }
     std.sys.Fs.rename(staging, out_dir)?
     let ledger_final = std.path.join(out_dir, "ledger.json")
@@ -433,7 +470,7 @@ priv fn deliver_publish(out_dir: str, delivery: FilmDelivery, ledger: floki_film
         ledger_sha256: delivery.ledger_sha256.clone(),
         manifest_sha256: delivery.manifest_sha256.clone(),
         receipt_sha256: delivery.receipt_sha256.clone(),
-        delivery_sha256: delivery.digest(), delivery: delivery.clone(),
+        delivery_sha256, delivery: move delivery,
     }
 }
 
@@ -457,12 +494,10 @@ pub fn deliver_frames(host: floki_film_show.FilmPlan, codec: str, gop: u32, qp: 
     let raster = source.view.extent
     let accum = Vec.new<DeliverAccum>()
     if codec == "both" {
-        accum.push(DeliverAccum { stream_index: 0, codec: "h264", file: "h264.mov" })
-        accum.push(DeliverAccum { stream_index: 1, codec: "hevc", file: "hevc.mov" })
+        accum.push(DeliverAccum { stream_index: 0, codec: "h264" })
+        accum.push(DeliverAccum { stream_index: 1, codec: "hevc" })
     } else {
-        accum.push(DeliverAccum {
-            stream_index: 0, codec: codec.clone(), file: deliver_file_name(codec).clone(),
-        })
+        accum.push(DeliverAccum { stream_index: 0, codec: codec.clone() })
     }
     let encoder: Option<FilmDeliveryEncoder> = .None
     let chunk_frames = gop.to_u64()
@@ -533,19 +568,5 @@ pub fn deliver_frames(host: floki_film_show.FilmPlan, codec: str, gop: u32, qp: 
         chunk_index += 1
     }
     let .Some(encoder) = encoder else { fail .Invalid { field: "film.deliver.frames" } }
-    let prepared = deliver_movies(mut source, qp, move accum, encoder)?
-    let movies = Vec.with_capacity<FilmDeliveryMovie>(prepared.len())
-    for i in 0..prepared.len() { movies.push(prepared[i].record.clone()) }
-    let delivery = FilmDelivery {
-        preset: host.preset(), film_id: source.manifest.film_id.clone(),
-        params_sha256: host.params_sha256(), codec: codec.clone(),
-        gop, qp, first_frame: source.manifest.first_frame, frames: source.manifest.frames,
-        width: raster.width, height: raster.height, fps_num, fps_den,
-        ticks: source.ticks, samples: source.samples, sample_count: source.manifest.sample_count,
-        pcm_sha256: source.pcm_sha256.clone(), master_wav_sha256: source.master_sha256.clone(),
-        ledger_sha256: source.ledger.digest(), manifest_sha256: source.manifest.digest(),
-        receipt_sha256: source.receipt.digest(), movies: move movies,
-    }
-    if delivery.issues().len() != 0 { fail .Invalid { field: "film.deliver.record" } }
-    deliver_publish(out_dir, delivery, source.ledger, source.manifest, source.receipt, prepared)?
+    deliver_publish(host, out_dir, codec, qp, mut source, move accum, encoder)?
 }
