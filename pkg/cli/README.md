@@ -115,6 +115,10 @@ The default build uses the declared native profile, `--opt 3` and `--lto full`. 
 
 At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop. The starter shows position as text. It opens no GPU window and makes no measurement of graphics or audio devices.
 
+### Drive the player from an agent
+
+Run `floki game build DIR`, then `floki game agent DIR [--level ID] [--seed N] [--record FILE] [--trace FILE]`. The CLI verifies the source, plan and native executable before opening a direct session. The [player](../player/README.md) reads one command per line. Start with `observe`, `list` or `find lobby`. Send `step 1 1` for one action or `step` for an empty tick. Finish with `quit` to keep requested recordings, or `cancel` to discard the session. File arguments must be distinct portable paths to new files under the project. Commands on standard input cannot name output files. This command requires a trusted local project and is unavailable in the offline job queue.
+
 ### Record and replay actions
 
 Continue in `starter` after leaving the prompt. These commands use the verified current native build. Rebuild after changing source or dependencies.
@@ -166,7 +170,9 @@ floki game package . out package-win --target windows-x64 --launch game.exe --bu
 
 The [staging writer](game/staging.blood) copies and verifies `payload/` and writes `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt`. A successful report still has `launch_verified=false`. The command never executes the payload.
 
-`--store local|itch|steam` labels the result. For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. This selects `steam` and adds preview VDFs under `steam/` and `steam_upload_handoff`. There is no store login, upload, store validation or release action.
+`--store local` produces the directory alone. `--store itch` also creates a deterministic [game.zip](game/archive.blood) from the contents of `payload/`. Paths are relative to the ZIP root. The launch file has Unix mode `0755`, other files have `0644`. The archive contains only game files. The writer stores entries without compression and supports up to 512 MiB of payload per ZIP. It reopens every entry, checks its metadata and bytes, and prints `archive_sha256` and `archive_verified=true`. Extract the ZIP to an empty folder and run the verified launch path on the matching OS before distribution.
+
+For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. This selects `steam` and adds preview VDFs under `steam/` and `steam_upload_handoff`. There is no store login, upload, store validation or release action.
 
 ### Check a stage or compare supplied frames
 
