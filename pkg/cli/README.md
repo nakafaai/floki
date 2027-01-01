@@ -212,7 +212,7 @@ See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [tit
 
 ## Audit a workspace change
 
-`audit-source` checks the [Direct3D film manifest](../film_gpu/package.blood), the [Metal film manifest](../film_metal/package.blood) and the [standalone client generator](../../scripts/metal_client.blood) against their reviewed Git blobs. The Direct3D package imports Metal only for integration tests. Use the [standalone client](../film_metal/README.md#verify-a-standalone-client) to check Git dependency permissions and exact device readback.
+`audit-source` checks the [Direct3D film manifest](../film_gpu/package.blood), the [Metal film manifest](../film_metal/package.blood), the [standalone client generator](../../scripts/metal_client.blood) and its two example files against their reviewed Git blobs. The Direct3D package imports Metal only for integration tests. Use the [standalone client](../film_metal/README.md#verify-a-standalone-client) to check Git dependency permissions, pipeline reuse and exact device readback across three HD exposures.
 
 The [Metal manifest](../metal/package.blood) pins the [Metal pass selectors](../metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation, bounded readback and completed command timestamps. The [Metal pass guide](../metal/README.md) describes device opt-in, shader responsibilities and live dispatch tests.
 

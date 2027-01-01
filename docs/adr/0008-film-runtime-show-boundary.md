@@ -45,6 +45,8 @@ Windows supports the D3D12 scene and visibility paths, NVENC delivery and offlin
 
 A separate [typed Metal client](../../pkg/film_metal/README.md#verify-a-standalone-client) exercised F1 and F2 together on an Apple M3 Pro with Metal API Validation. It fetched [ef18de6e](https://github.com/nakafaai/floki/commit/ef18de6e93f8fd71ab292aa9486c33fef1116410) from Git, passed a frozen Blood 0.0.30 check and built in development mode with a read-only store. It rendered two overlapping planes with a half-pixel cut and a plate save between draws. Hardware ray queries and compiled ink produced the expected RGBA8 and parent ID at all 2,073,600 pixels. All 8,294,400 lanes were painted, with zero misses, ambiguous samples or incorrect witnesses. This single-frame test covers the recorder and readback. Show-image parity, full film capture and macOS delivery remain open.
 
+The [three-exposure client](../../scripts/metal/main.blood) fetched [929a49c4](https://github.com/nakafaai/floki/commit/929a49c4c57811684848e1341d9b7761b0f1165c) from Git with the same grants. On the M3 Pro it rendered a right cut, a left cut at different depths and the right cut again. One device open and four reflected pipeline builds served all three HD exposures with eight reuses. The client verified color, closest depth and parent at all 6,220,800 pixels, probe masks and counts for 24,883,200 samples. A separate [33-frame test](../../pkg/film_metal/take_tests.blood) alternated ray and compute visibility. It reused five pipelines 95 times without carrying plates or lane history into the next exposure.
+
 ## Consequences
 
 - One authored film compiles to one binary; Floki cannot silently depend on show JSON or show code.
@@ -57,6 +59,6 @@ A separate [typed Metal client](../../pkg/film_metal/README.md#verify-a-standalo
 ## Follow-up work
 
 - Resolve raw device operations in the default Git-pinned film starter under Blood 0.0.30 capability rules.
-- Integrate the typed Metal recorder into film capture, verify retained resources across frames and compare the resulting shots with approved images. Verify macOS audio, encoding and delivery end to end.
+- Integrate the typed Metal take into film capture and compare the resulting shots with approved images. Verify macOS audio, encoding and delivery end to end.
 - Connect the typed episode books to the show interface. Remove generic show-side rendering only after matching the reference images.
 - Wave 4: long-form reels, sharding, resume, delivery presets, installer, external-film example and public benchmark.
