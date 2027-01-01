@@ -178,7 +178,7 @@ Edit `Session.bindings` and `Session.present` in `playable/session.blood` to cha
 
 ### Check and build a title
 
-The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android` and `out-ios`. Keep links, native sources, foreign declarations and JSON files out of the project. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
+The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android` and `out-ios`. Keep links, native sources, foreign declarations and JSON files out of the project. Game project, package, asset and Deck paths reject JSON-family and glTF names, including compressed documents. The Steam VDF command applies this rule to file and directory arguments. Descriptions and exclusion patterns can still name excluded formats. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
 
 | Command | What it does |
 | --- | --- |
