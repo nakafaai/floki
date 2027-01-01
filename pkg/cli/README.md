@@ -98,7 +98,7 @@ Use the [offline comparator](linear/comparison.blood) once per rendering scene i
 
 The other scene IDs are `skin-wax`, `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
 
-Prepare these five files. Encode both JSON files with Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
+Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidate) to publish the three candidate files in a new directory. Add the two approved reference files there. Both JSON files use Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
 
 | File | Source |
 | --- | --- |

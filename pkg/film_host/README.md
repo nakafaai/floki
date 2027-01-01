@@ -25,6 +25,25 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
 | `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
 
+## Export a raw linear candidate
+
+Use [export_linear_candidate](linear.blood) in the capture host when an authorized [FilmPath submission](../gpu/film_path/dxr_frame.blood) returns a raw `FilmPathReport`. Keep the offline plan for the exact request and scene. Save the original receipt pin immediately and pass it to the reviewer through a trusted channel.
+
+```blood
+let plan = floki_gpu.film_path_plan(request, scene)?
+let report = floki_gpu.film_path_windows(request, scene, reflection, module)?
+let receipt_pin = report.receipt.digest()
+floki_film_host.export_linear_candidate(directory, plan, report, receipt_pin)?
+```
+
+The first call is offline. The second needs an authorized Windows DXR device, admitted shader artifacts and the host's device services. Export itself needs only `std.sys.Fs`. It borrows the raw result before any denoise hook. The PNG and MOV paths use a different capture contract.
+
+Choose a new directory in a trusted parent and reserve its sibling `DIRECTORY.staging` for the export. The host checks [plan, stratum and AOV consistency](../gpu/film_path/receipt.blood), streams at most 4096 pixels per write and preserves the exact canonical receipt without a newline. It [reads back](publication.blood) the closed files in blocks of at most 64 KiB, checks file identities and hashes, then renames the staged directory into place. A failed check or I/O operation aborts publication. Existing output and staging directories are refused. After an interrupted process, inspect any remaining staging directory before retrying.
+
+The output contains only `beauty.f32`, `moments.f32` and `receipt.json`. Supply the independently approved `reference.f32` and `reference.json` alongside them for [linear-compare](../cli/README.md#compare-a-linear-film-frame). The receipt pin binds the export to the supplied report. Establish capture provenance and benchmark scene approval separately.
+
+Run the [CPU publication tests](linear_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/film_host/linear_tests.blood` after the workspace check. They decode tagged readbacks, combine two strata, inspect every output component and exercise failures in memory.
+
 ## Show boundary
 
 A show package implements `floki_film_show.FilmShow` with a Blood layer and provides it at the binary root:
