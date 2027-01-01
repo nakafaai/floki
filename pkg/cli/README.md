@@ -203,6 +203,8 @@ The default build uses the declared native profile, `--opt 3` and `--lto full`. 
 
 The [compiler selector](game/compiler.blood) searches fully qualified `PATH` entries, resolves installer links and checks the native executable format. The CLI runs that absolute path with `BLOOD_TOOLCHAIN=local` for check, plan and build. A build rechecks the compiler path, file identity and bytes between steps and compares the version output before and after compilation.
 
+Only one `game plan` or `game build` can write the project plan at a time, including builds for different targets. A failed compile or receipt replacement restores the previous plan. A failed first build leaves no plan. If recovery itself fails, inspect `.game-plan-backup` and the existing receipt before rebuilding.
+
 Keep the [build receipt](game/build_receipt.blood) with its artifact. Only `floki.game.build.v3` is accepted. It records the project, module, lockfile and plan digests, title, target, optimization settings, launch path, artifact size and digest. `compiler_sha256` and `compiler_bytes` identify the compiler executable. `compiler_version_sha256` covers the exact output of `blood version`, including its final newline. Obtain the receipt from a trusted build and rebuild if it is out of date.
 
 The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
