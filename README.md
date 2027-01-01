@@ -150,7 +150,7 @@ Build a [portable agent](pkg/player/README.md#run-a-portable-agent) with `floki 
 
 Embed the same player in an ARM64 app with [the native session interface](pkg/player/README.md#embed-a-native-session). The `android-arm64` target builds a shared library. The `ios-arm64` target builds a static archive. The app supplies input, display and sound.
 
-Inspect the desktop build with `floki game view DIR --inspect`. The [viewer](pkg/cli/README.md#inspect-or-display-a-verified-player) checks the title's frame stream and offers explicit D3D11 readback and window modes on Windows.
+Inspect the desktop build with `floki game view DIR --inspect`. On Windows, `floki game play DIR --window --audio` builds and launches the player in one command. Use `floki game play DIR --probe-av` to check the same project's picture and sound together in a hidden window with silent output. The [viewer](pkg/cli/README.md#inspect-or-display-a-verified-player) documents the device measurements.
 
 Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
 

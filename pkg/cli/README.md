@@ -146,18 +146,23 @@ At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line ad
 
 ### Inspect or display a verified player
 
-Run these commands after a native desktop build in a trusted project.
+On Windows, run `floki game play . --window --audio` to rebuild a trusted project and launch its interactive window. For a bounded hardware check, use `floki game play . --probe-av`. Invalid flags fail before the build. A failed build never launches a previous executable. Plain `floki game play .` stays in the terminal.
+
+Use `game view` after a native desktop build to check the existing executable without rebuilding it.
 
 | Command | Output |
 | --- | --- |
 | `floki game view . --inspect` | Read the initial picture, press right, then press left. Print tick, state digest, draw count including the HUD, sample interval and nonzero PCM word count. This uses no graphics or sound device. |
 | `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D11 surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
 | `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. |
-| `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. Use A and D or the arrow keys to step the marker and Esc to exit. Losing focus pauses simulation and resets pending input and output. |
+| `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
+| `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. Move using A and D, the arrows, mouse buttons, D-pad or left stick. Esc exits. Losing focus pauses simulation and resets pending input and output. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The stream must open on the plan's first level with its declared seed. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies. The two diagnostic modes send action 1 with values 1 and -1 and stop early if the level ends. A different title may assign that action another meaning.
+The CLI validates the desktop receipt before starting the executable in agent mode. The stream must open on the plan's first level with its declared seed. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies. Inspection, readback and the combined probe send action 1 with values 1 and -1 and stop early if the level ends. A different title may assign that action another meaning.
 
-The canvas accepts a single line of printable ASCII for its HUD. A label that does not fit fails the command. An empty PCM field represents silence. Both playback modes wait for the output queue to empty on normal completion, with a two-second deadline. A readback verifies GPU pixels only. To verify input focus, scan-out and audible playback, test a window with recorded sound on a compatible machine.
+The [combined probe](game/probe.blood) prints SHA-256 digests of the receipt, plan, each RGBA back buffer before Present and its interleaved little-endian float samples before gain. `present=accepted` means DXGI accepted a submission. `present=occluded` records a hidden result. Neither status verifies scan-out. The WASAPI counters `engine_before` and `engine_after` bracket render, readback and submission. They include any leading silence counted by `lead`. The `elapsed_ns` interval also includes audio submission. Treat the whole report as successful only after a zero exit code.
+
+The canvas accepts a single line of printable ASCII for its HUD. A label that does not fit fails the command. An empty PCM field represents silence. Audio modes wait for the output queue to empty on normal completion, with a two-second deadline. To verify input focus, scan-out and audible playback, test a visible window with recorded sound on a compatible machine.
 
 ### Drive the player from an agent
 

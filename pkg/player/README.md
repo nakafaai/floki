@@ -170,11 +170,14 @@ The [decoder](observation.blood) checks the frame clock, field lengths,
 UTF-8, geometry and stereo layout. It returns an `Observation` with the
 title's digest. Verify that digest through replay when comparing runs.
 
-For the starter, feed [keyboard transitions](starter_keys.blood) to
-`StarterKeys.windows_key`. The left arrow and A move left. The right
-arrow and D move right. Pass `take_input()` to the next tick. Key repeats
-are ignored and simultaneous opposite presses cancel. Call `reset()` on
-focus loss. Other titles choose their own bindings.
+For the starter, feed [keyboard and mouse transitions](starter_keys.blood)
+to `StarterKeys.windows_key`. Use the arrows, A and D or the left and right
+mouse buttons. Pass the pad buttons and signed left stick X to `windows_pad`.
+The D-pad and stick generate one step per press. The stick engages at a
+magnitude of 16,384 and releases at 8,192. Call `disconnect_pad()` on a
+missing pad and `reset()` on focus loss. The first sample after reconnection
+establishes a new baseline. Pass `take_input()` to the next tick. Repeated
+keys are ignored and simultaneous opposite presses cancel.
 
 Use the [CLI viewer](../cli/README.md#inspect-or-display-a-verified-player)
 to exercise these bindings against a verified desktop executable. The host
