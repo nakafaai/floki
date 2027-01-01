@@ -101,6 +101,8 @@ The [recorder](frame.blood) submits one sequence per exposure. The first GPU dur
 
 Supply fresh feeds on every call, including reads used only as alpha or luminance mattes. Missing, duplicate, extra or nested feeds and receiver writes to camera slots fail with `Invalid { at: .Surface }` before submission. A failed exposure never supplies a later plate. Run `blood --frozen test pkg/film_metal/camera_tests.blood --engine native --skip-tag hardware` for the [offline recording and readback checks](camera_tests.blood).
 
+The [camera hardware test](../film_gpu/README.md#render-independent-frames) checks the same receiver cut and source plane as Direct3D, two feeds supplied in reverse order, and both matte modes.
+
 ## Check a kernel
 
 On Apple silicon, [`MetalKernel.check`](compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_pass.MetalOptions` with `allow_hardware: true` and provide the [typed compiler](../metal/README.md) bundle `floki_metal.Compiler`. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
