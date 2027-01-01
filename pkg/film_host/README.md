@@ -73,8 +73,8 @@ The film binary owns all runtime commands. Exit codes are 0 success, 1 findings 
 - `--lint [--preset P] [--set K=V ...]`: CPU only; validates the show contract and prints a JSON lint report.
 - `--params [--preset P] [--set K=V ...]`: effective parameters and digests. Valid keys are `samples`, `strata` (`auto` or 1..16), `seed`, `stock`, `denoise`, `view`, `preview_width` and `preview_samples`. Invalid keys or values exit 2.
 - `--dump-layout [--preset P] [--set K=V ...]`: scene cards, shot and frame plans, cache keys and `FilmScene.transfer` lower bounds per shot exposure.
-- `--still FRAME [--width W] [--samples S] [--out FILE] [--optics DIR] --enable-hardware INDEX`: persist one PNG at the delivery aspect plus a sibling receipt JSON and print a still report.
-- `--stills FIRST COUNT --out DIR [--width W] [--samples S] [--optics DIR] --enable-hardware INDEX`: persist `frame-NNNNNN.png`, `frame-NNNNNN.json` and `ledger.json` for a contiguous range.
+- `--still FRAME [--width W] [--out FILE] [--optics DIR] --enable-hardware INDEX`: persist one PNG at the delivery aspect plus a sibling receipt JSON and print a still report. The sample budget comes from `--set samples`.
+- `--stills FIRST COUNT --out DIR [--width W] [--optics DIR] --enable-hardware INDEX`: persist `frame-NNNNNN.png`, `frame-NNNNNN.json` and `ledger.json` for a contiguous range. The sample budget comes from `--set samples`.
 - `--preview [FRAME] [--out FILE] [--optics DIR] --enable-hardware INDEX`: render one preview using the parameter preview width and preview sample budget.
 - `--crop FRAME --x X --y Y --width W --height H [--out FILE] [--optics DIR] --enable-hardware INDEX`: render the full delivery frame and persist one cropped PNG.
 - `--pick [FRAME] [--x X] [--y Y] [--optics DIR] --enable-hardware INDEX`: report the linear sensor sample, display RGBA sample, frame digests and exact clock ranges without writing an image.
