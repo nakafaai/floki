@@ -1,189 +1,58 @@
-# ADR 0007: Game pipeline: title contract, host CLI, and staged game delivery
+# ADR 0007. Blood game titles, playback and staged delivery
 
-Status: Accepted 2026-12-31 for Wave G1.
+Accepted on 2026-12-31. Updated on 2027-01-01 for compiled consumer titles and binary replay.
 
-Related: [ADR 0002](0002-unified-game-cinema-companion.md) (unified game and cinema
-architecture), [ADR 0004](0004-gpu-unified-physics.md) (device-resident simulation), and
-ADR 0005 (film pipeline, in review with the film pull request).
+Related decisions include the [unified engine](0002-unified-game-cinema-companion.md), [device-resident physics](0004-gpu-unified-physics.md) and [film runtime boundary](0008-film-runtime-show-boundary.md).
 
 ## Context
 
-- Floki main has 36 workspace packages listed in [workspace.blood](../../workspace.blood)
-  with `only_blood_sources: true`. Layers 0 through 4 stay `caps: []`, and host I/O stays
-  at the Layer 5 edge.
-- Game runtime libraries already exist: [pkg/game](../../pkg/game/README.md) is the
-  `caps: []` gameplay library (controller, interaction, triggers, AI sight and hearing,
-  stealth, save and replay), backed by `pkg/graph`, `pkg/audio`, and the coupled 240 Hz
-  physics and renderer packages.
-- Those libraries have no title contract, no starter workspace, no game host command, and
-  no generic host. A title author has no supported way to declare a game, validate it,
-  preview deterministic ticks, or receive a machine-generated receipt.
-- The film pipeline establishes the pattern this ADR adopts: a `caps: []` contract package,
-  a dedicated host CLI folder under `pkg/cli/`, generated canonical JSON plans and receipts
-  with SHA-256 digests, and a docs gate.
-- A game title must live in a separate consumer repository that pins Floki through its own
-  `package.lock`. Title names, assets, levels, script hooks, and save formats never enter
-  the engine workspace.
-- Tide Tower is a legacy proof of the player, input, and renderer path. It is not the
-  foundation for the game contract, and keeping title-specific code on the engine critical
-  path blocks clean reuse by other titles.
+A title author needs to test the same rules interactively and under recorded input. A generic engine demonstration can exercise host code, but it cannot establish that the consumer's title was compiled or that its rules produced a particular result. A game also needs a way to stage a specific executable and its content for review without granting a build tool access to a store account.
 
 ## Decision
 
-1. **A title is a Blood program in a separate consumer workspace.** A game repository
-   depends on Floki via `package.lock`, owns `game/main.blood` and its entry point
-   `game.main`, and generates `game.plan.json` as the canonical JSON form of `TitleSpec`.
-   The starter also writes `game/package.blood` pinned to an explicit Floki revision
-   (never a placeholder), `game/main.blood`, `inputs/smoke.json`, and README and AGENTS
-   guides. The dependency boundary is one-way: `Game -> Title -> Engine`. A game or title
-   imports Floki contracts and libraries; Floki never imports a title.
+### A consumer owns the game
 
-2. **Add `pkg/title` (`floki_title`) as a pure contract package.** It declares `caps: []`
-   and depends only on `floki_core`. `pkg/game` already names the gameplay library and
-   stays untouched. `pkg/title` exports:
-   - Title model: `TitleSpec`, `LevelSpec`, `TargetSpec`, `ContentBinding`, `ContentLedger`,
-     `TitleIssue`, `TITLE_SCHEMA`.
-   - Tick-native time: `TITLE_TICK_HZ = 240`, `AUDIO_HZ = 48000`, `SAMPLES_PER_TICK = 200`,
-     and exact schedule helpers `tick_samples`, `sample_range`, `ticks_for_frames`.
-   - Evidence: `RunReceipt`, `ReplayReceipt`, `BundleManifest`, `BundleDigestLedger`,
-     `PackageReceipt`, `verify_bundle`.
-   - Operations: `validate`, `plan_digest`, `level_at`, `check_title`.
+Keep the title in a separate Blood workspace with its own `package.lock`. The [starter](../../pkg/cli/game/scaffold.blood) separates `rules`, which declares `caps: []`, from the executable adapter in `game/main.blood`. The title owns level definitions, input semantics, deterministic state, content and saves. Engine packages never import the consumer.
 
-   The package performs no host I/O, touches no devices, reads no wall clock, and holds no
-   mutable global state. Digests are SHA-256 over canonical JSON. Receipts bind the input
-   log, world geometry, and final state hash. A replay must converge to the same receipt or
-   fail. Bundle verification reads back external content pins from the manifest rather
-   than trusting embedded claims. Any title claim without a receipt stays in draft.
+- [`floki_title`](../../pkg/title/README.md) depends only on `floki_core` and has no host capabilities. It defines the specification, 240 Hz tick and 48 kHz sample schedule, content pins, scene codecs, action log, state trace and offline verification contracts.
+- [`floki_player`](../../pkg/player/package.blood) depends on `floki_core` and `floki_title`. It uses filesystem, standard I/O and environment capabilities. Its [rules interface](../../pkg/player/rules.blood) separates state transitions, state digests and text descriptions. The [session driver](../../pkg/player/session.blood) uses the same factory and step function for interactive and recorded sessions.
+- [`floki_game`](../../pkg/game/README.md) remains a gameplay library. The [desktop host](../../pkg/host/README.md) supplies independent host and packet functionality. Neither determines the starter's gameplay.
 
-3. **Host commands live in a new folder `pkg/cli/game/`.** Wave G1 ships five commands;
-   the rest arrive in later waves only when their underlying engine slice is proven.
+### Execute trusted workspaces explicitly
 
-   | Command | Wave | Behavior |
-   | --- | --- | --- |
-   | `floki game new DIR [--floki-rev REV]` | G1 | Writes the starter workspace, `game.plan.json`, `game/package.blood` pinned to the Floki revision (no placeholder), `game/main.blood`, `inputs/smoke.json`, README, and AGENTS. |
-   | `floki game check DIR` | G1 | Validates the title spec, levels, targets, and content ledger. |
-   | `floki game plan DIR` | G1 | Emits the canonical plan JSON and its digests. |
-   | `floki game build DIR` | G1 | Emits the recipe `game.build.json` with `executed: false`; never runs it. |
-   | `floki game preview DIR` | G1 | Runs deterministic CPU headless ticks through `floki_game.GameSession` on the starter room and emits a `RunReceipt`. |
-   | `import`, `cook`, `run`, `replay`, `export`, `package`, `verify` | G2+ | Reserved for later waves; not exposed as working G1 commands. |
+The [CLI](../../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) separates commands that invoke the toolchain or run a title from operations on existing files. The former require a trusted directory. A frozen lock constrains dependency resolution. It does not sandbox a consumer's code.
 
-   Every command writes JSON to stdout and human diagnostics to stderr, exits `0` on
-   success, `1` on findings or failure, and `2` on usage error, never prompts
-   interactively, and never spawns a compiler or upload. The `preview` receipt carries
-   `backend: "cpu-headless"`, state, world, and input digests, and the covered audio
-   sample range. It makes no pixel or render claim and does not emit a `rendered: false`
-   placeholder pipeline.
+1. `game new DIR [--floki-rev REV]` writes source and manifests. Run `blood pkg lock` and `blood pkg fetch` in the consumer workspace and review the lock. `game check DIR` invokes the frozen compiler.
+2. `game plan DIR` executes the consumer's `game.main --emit-plan` invocation. The generated `game.plan` is a bounded [`FLKPLAN1` record](../../pkg/title/plan_codec.blood). The plan digest covers the exact encoded bytes. The CLI validates the output before use.
+3. `game build DIR` regenerates the plan and [compiles and publishes](../../pkg/cli/game/publish.blood) `game.main`. The output is `out/game.exe` or `out/game` and a [`game.build` receipt](../../pkg/cli/game/build_receipt.blood). The receipt binds the title, plan, source and lock digest, platform, launch path, byte count and executable SHA-256.
+4. `game play DIR` rebuilds and runs an interactive terminal session. `game run`, `game preview` and `game slice` use the verified current build. They take a level, seed, tick count and either ordered actions or a recorded action log. The default duration is 240 ticks capped by the level budget.
 
-4. **Grant the dependency and update the workspace records.** `cli -> title` is added to
-   [pkg/cli/dag.blood](../../pkg/cli/dag.blood),
-   [pkg/cli/package.blood](../../pkg/cli/package.blood), and
-   [workspace.blood](../../workspace.blood), and the workspace, DAG, source audit, docs
-   gate, and CI counts move from 36 to 37 packages. Host code goes in the `pkg/cli/game/`
-   subfolder because the top-level `pkg/cli` folder is under a shrink-only file ceiling
-   and cannot grow.
+### Keep the input and state trace together
 
-5. **The title repository boundary is strict.** Floki never imports game names, assets,
-   level data, or save formats. A title adapter resolves its own data files and converts
-   them into engine inputs. Content bindings exchanged with Floki are a key plus a SHA-256
-   digest only; the engine validates the pin and never owns the content.
+Each recording command writes a single `FLKRUN01` file named `game.run`, `game.preview` or `game.slice`. It binds the exact build receipt by SHA-256, records the zero-based level index and effective seed, embeds a length-prefixed [`FACT` input log](../../pkg/title/input/actions.blood) and [`FTRC` trace](../../pkg/title/trace.blood), and ends with a BLAKE3 checksum. The [record layout](../../pkg/title/README.md#record-and-replay-a-session) distinguishes build identity from simulation identity.
 
-6. **Delivery is staged and honest.** Export, package, and Steam integration belong to
-   later waves. Preview and run receipts are machine-generated from executed commands, not
-   hand-authored JSON. A task is not marked Done without its gates and tests. A
-   `game.build.json` with `executed: false` is explicitly a staged recipe artifact. The
-   Steam SDK 1.65 update and live private depot verification are gated separately. Store
-   uploads, store page edits, and owner approvals stay outside the engine and are never
-   automated by a Floki command.
+`game replay DIR` defaults to `game.run` and also accepts either of the other recording names. It executes the title again using the embedded actions, checking the state digest after every tick, including ticks without input. `slice` performs this check immediately. A final-state comparison alone would miss divergence followed by reconvergence.
 
-7. **Tide Tower is frozen and scheduled for retirement.** No new feature goes into Tide
-   Tower. Low-level Windows host primitives may be extracted into generic `DesktopHost`
-   and `DesktopScene` modules when that simplifies the replacement. Tide title, render,
-   audio, documentation, and tests are removed in a dedicated cleanup after the generic
-   slice and package proofs replace them. No patch-on-top migration preserves Tide-specific
-   code in the engine.
+### Keep offline evidence separate
 
-8. **Work is agent-native and conflict-free.** Each worker uses its own worktree and one
-   writer per file. An integrator owns shared count and manifest files. Film, Nenek
-   Sukahati, and other open pull requests stay untouched. Game work enters the merge queue
-   alongside film PR #202, with film merged first or rebased as queued. Tests and Blood
-   0.0.30 rewrite passes run locally before handoff, and generated receipts serve as the
-   handoff record between workers.
+| Operation | Evidence and limits |
+| --- | --- |
+| [Import and cook](../../pkg/cli/game/import_cmd.blood) | Checks source formats, records license decisions and losses, writes a verified archive and binary asset documents. A declared license still requires review. |
+| [Package](../../pkg/cli/game/package_cmd.blood) | Requires a staged launch path and trusted build receipt. Checks the platform image and matching pins, copies the payload and verifies readback. SteamPipe output is preview-only. |
+| [Deck audit](../../pkg/cli/game/deck_audit.blood) | Checks a generic host fixture, Linux preview and stage policy offline. `device_validated=false` remains explicit. |
+| [Frame comparison](../../pkg/cli/game/frame_diff.blood) | Compares supplied PNGs and optionally verifies a binary golden corpus with external approval. It cannot generate a capture or grant approval. |
+| [Jobs](../../pkg/cli/game/job_policy.blood) | Restricts execution to `new`, `cook`, `import`, `package`, `deck-audit` and `frame-diff`. The CLI runs one queued handle explicitly. |
+
+The CLI uses text reports and bounded binary records. The separate [job bridge](../../pkg/cli/game/jobs_mcp.blood) uses MCP 2026-07-28 over stdio JSON-RPC for queue management. It has no execution tool. Runtime readers accept current formats only. Any migration belongs in an explicit offline tool.
 
 ## Consequences
 
-### Positive
-
-- One contract package defines title identity, time base, content pins, receipts, and
-  bundle verification for every game title.
-- A new title starts from a repeatable `floki game new` scaffold with an explicit Floki
-  revision pin instead of copying an example.
-- `floki game preview` produces a real deterministic headless receipt from executed ticks,
-  giving objective evidence before any renderer or platform host exists.
-- The consumer boundary keeps title data in its own repository and keeps Floki's package
-  graph and source audit clean.
-- Staged artifacts such as `executed: false` recipes and draft claims cannot be mistaken
-  for shipped capability.
-
-### Costs and risks
-
-- Adding `pkg/title` changes the package count, DAG grants, source audit pins, docs gate,
-  and CI expectations, which conflicts with parallel count edits from film PR #202 and
-  requires integrator sequencing.
-- G2 and G4 follow-up tasks depend on Astra and owner outputs that are not yet available;
-  gameplay host, renderer, and platform export work remain pending.
-- The Steam ABI baseline is stale against SDK 1.65, so package and live verification work
-  stays blocked behind its own gate.
-- The contract types and receipts are new public surface. Runtime readers accept only the
-  explicit current schema and fail closed on missing, older, or newer versions; any future
-  migration must ship as a separate explicit offline tool rather than a runtime fallback.
+- Consumer code can evolve without adding title-specific behavior to the engine. A title author must keep `Rules.digest` complete and stable. A field omitted from the digest can change without detection.
+- The [source digest](../../pkg/cli/game/source.blood), plan and executable receipts let a reviewer identify the inputs to a recording. Keep the matching artifacts together. Checksums cannot establish who produced them.
+- Interactive play is text-based. A successful replay supplies evidence about simulation only. It cannot establish GPU presentation, audio playback, hardware compatibility or store readiness. Packaging never launches the staged executable, uploads a depot or publishes a store page.
 
 ## Alternatives considered
 
-- **Extend `TideGame` as the contract.** Rejected: Tide Tower is a legacy proof; extending
-  it would keep title-specific input, rendering, and audio paths as the engine foundation.
-- **Use `pkg/game` as the title contract.** Rejected: `pkg/game` is the gameplay runtime
-  library and already serves a different role; folding the title model into it would force
-  unrelated coupling and a misleading name.
-- **Adopt Godot or Unreal as an external engine.** Rejected by owner decision: Floki stays
-  100% Pure Blood with its own DAG and deterministic receipt model.
-- **Build an editor first.** Rejected: an editor before the contract and a proven vertical
-  slice would encode unproven assumptions; the slice and package proofs come first.
-- **Generate placeholder render and package pipelines in G1.** Rejected: `rendered: false`
-  and similar fake outputs hide missing capability; G1 ships only executed CPU headless
-  evidence and explicitly staged recipes.
+Embedding a demonstration game's rules in the CLI would couple consumer tests to the engine fixture. Maintaining a second editable plan would let configuration drift from executable code. A standalone input file and a final state hash would allow mismatched recordings and miss intermediate divergence. The consumer entry points and self-contained trace avoid those failure modes.
 
-## Follow-up work
-
-- Wave G1 (this decision): `pkg/title`, `pkg/cli/game/` commands `new`, `check`, `plan`,
-  `build`, `preview`, starter scaffold, tests, and docs.
-- Waves G2 through G5: remaining host commands, generic desktop host and slice proofs,
-  renderer integration, packaging and verification, Steam SDK 1.65 update, and Tide Tower
-  retirement cleanup as tracked in the G1 report and tracker.
-
-## Implementation status (2026-12-31)
-
-The CPU-side game pipeline now includes:
-
-- `pkg/title` scene/prefab/transition format (`scene.blood`), asset receipt/ledger/SPDX
-  contract (`asset.blood`), golden-frame approval and comparison contract (`frame.blood`),
-  and the original spec/content/schedule/receipt/delivery modules.
-- `pkg/host/` generic `TitleRuntime`, `DesktopHost` driver, `DesktopScene` packet, HUD
-  command stream, 48 kHz audio ring, verified `.fpak` loader with cooperative incremental
-  `TitlePakLoader`, settings/rebinding/save slots, consent-gated telemetry, and the
-  package-internal cross-OS `FpsHost`/`FpsControls` model.
-- `pkg/cli/game/` commands `cook`, `import`, `slice`, `deck-audit`, `job`, and
-  `floki verify frame-diff`, alongside `new`, `check`, `plan`, `build`, `preview`, `run`,
-  `replay`, and `package`. `cook`/`import` block-compress RGBA8 KTX2 levels on CPU to BC7,
-  BC5, or BC3, preserve existing blocks, and record `bc.quantization` losses honestly.
-- `pkg/steam` updated to the Steamworks SDK 1.65 flat ABI with callbacks, manual dispatch,
-  and restart checks; `floki game package` emits generic bundles and preview-only SteamPipe
-  VDF handoff.
-- Current-schema policy: `TitleSpec`, scene/prefab/cooked documents, asset manifests and
-  receipts, bundle artifacts, run/replay receipts, golden corpora, `HostSettings`, and
-  `TitleSave` accept only an explicit current `schema` field. Missing, older, or newer
-  schema values fail closed with no legacy reader or automatic fallback.
-
-Still external or later-phase: GPU renderer visuals and HUD overlay presentation (Astra),
-Companion native producer (PR #199 coordination), live Steam client validation and
-store/upload (owner/Astra), Stage 2 D3D12/Vulkan/Metal backends, and Tide Tower retirement
-cleanup. No CPU receipt claims a GPU frame, Steam Deck device proof, or Steam upload.
+See the [recipe and license catalog](../game-capability-catalog.md) for executable examples and the scope of each check.
