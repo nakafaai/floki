@@ -1,0 +1,163 @@
+namespace floki_gpu.apple_probe
+
+priv fn scale_request(count: u64) -> PassRequest {
+    let input = std.bytes.Bytes.with_capacity(4 * count)
+    for i in 0..count { input.push_u32_le(i.to_u32()) }
+    let constants = std.bytes.Bytes.new()
+    for value in [7u32, 13, 0, 0] { constants.push_u32_le(value) }
+    PassRequest {
+        extent: floki_core.Extent { width: 1, height: 1 },
+        run: floki_gpu.PassRun { spec: scale_pass(), groups: [(count / 64).to_u32(), 1, 1] },
+        inputs: [
+            PassInput { slot: 2, bytes: std.bytes.Bytes.into_vec(move constants) },
+            PassInput { slot: 0, bytes: std.bytes.Bytes.into_vec(move input) },
+            PassInput { slot: 1, bytes: Vec.filled<u8>(count * 4, 0xa5) },
+        ],
+    }
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "Metal dispatch reads every scaled word including a short terminal blit row" {
+    provide { PassHost } {
+        let options = QueryOptions { allow_hardware: true }
+        for count in [64u64, 8192 + 64] {
+            let request = scale_request(count)
+            let report = run_pass(options, request)?
+            assert report.reflected.len() == 3
+            assert report.reflected.contains(.Buffer { slot: 0, data_type: 33, bytes: 4, access: .Read })
+            assert report.reflected.contains(.Buffer { slot: 1, data_type: 33, bytes: 4, access: .ReadWrite })
+            assert report.reflected.contains(.Buffer { slot: 2, data_type: 36, bytes: 16, access: .Read })
+            assert report.outputs.len() == 1 && report.outputs[0].slot == 1
+            assert report.outputs[0].bytes.len() == 4 * count
+            assert report.outputs[0].role.is_none() && report.peak_bytes > 0
+            assert report.program.spec_digest == request.run.spec.digest()
+            for i in 0..count {
+                assert std.bytes.load_u32_le(report.outputs[0].bytes.view_of(), 4 * i) == i.to_u32() * 7 + 13
+            }
+        }
+    }
+}
+
+test "Metal rejects invalid host inputs and unavailable devices before dispatch" {
+    assert std.mem.size_of<PassResource>() <= 64
+    assert std.mem.size_of<PassDevice>() <= 64
+    assert std.mem.size_of<PassRegion>() == 48
+    let request = scale_request(64)
+    let indices = plan_inputs(request)?
+    assert indices == [1u64, 2, 0]
+    request.inputs[2].slot = 0
+    assert (try plan_inputs(request)).err() == .Some(.Invalid { field: "pass.input.slot" })
+    request.inputs[2].slot = 1
+    request.inputs[2].bytes.push(0)
+    assert (try plan_inputs(request)).err() == .Some(.Invalid { field: "pass.input.stride" })
+    let _ = request.inputs[2].bytes.pop()?
+    request.inputs[0].bytes.push(0)
+    assert (try plan_inputs(request)).err() == .Some(.Invalid { field: "pass.input.uniform" })
+    let _ = request.inputs.pop()?
+    assert (try plan_inputs(request)).err() == .Some(.Invalid { field: "pass.input.count" })
+    let image = texture_pass()
+    image.extent.height = 1
+    assert (try plan_inputs(image)).err() == .Some(.Invalid { field: "pass.input.texture" })
+    image.extent.height = 0
+    assert (try plan_inputs(image)).err() == .Some(.Invalid { field: "pass.frame.extent" })
+    provide { PassHost } {
+        let denied = try {
+            let _ = run_pass(QueryOptions {}, request)?
+            false
+        } catch {
+            ProbeError.Disabled => true, _ => ?,
+        }
+        assert denied
+        if !(std.os.target() is .MacOs) {
+            let unsupported = try {
+                let _ = run_pass(QueryOptions { allow_hardware: true }, scale_request(64))?
+                false
+            } catch {
+                ProbeError.UnsupportedHost => true, _ => ?,
+            }
+            assert unsupported
+        }
+    }
+}
+
+priv fn rejects_reflection(request: PassRequest) -> bool needs { PassHost }
+    fails { ProbeError, floki_core.FlokiError } {
+    try {
+        let _ = run_pass(QueryOptions { allow_hardware: true }, request)?
+        false
+    } catch {
+        ProbeError.ReflectionMismatch => true, _ => ?,
+    }
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "Metal rejects valid declarations that disagree with the actual shader bindings" {
+    provide { PassHost } {
+        let stride = scale_request(64)
+        stride.run.spec.bindings[0].kind = .Storage { stride: 8 }
+        stride.inputs[1].bytes = Vec.filled<u8>(512, 0)
+        assert rejects_reflection(stride)?
+        let uniform = scale_request(64)
+        uniform.run.spec.uniform_bytes = 32
+        uniform.inputs[0].bytes = Vec.filled<u8>(32, 0)
+        assert rejects_reflection(uniform)?
+        let slot = scale_request(64)
+        slot.run.spec.bindings[1].slot = 9
+        slot.inputs[2].slot = 9
+        assert rejects_reflection(slot)?
+        let access = scale_request(64)
+        access.run.spec.bindings[1].access = .Read
+        assert rejects_reflection(access)?
+        let count = scale_request(64)
+        count.run.spec.bindings.push(floki_gpu.PassBinding {
+            slot: 5, kind: .Storage { stride: 4 }, access: .Read,
+        })
+        count.inputs.push(PassInput { slot: 5, bytes: Vec.filled<u8>(256, 0) })
+        assert rejects_reflection(count)?
+        let image = texture_pass()
+        image.run.spec.bindings[4].kind = .Texture { format: .Rgba32Uint }
+        assert rejects_reflection(image)?
+        let depth = texture_pass()
+        depth.run.roles[1].role = .Work(1)
+        depth.run.spec.bindings[1].kind = .Texture { format: .R32Float }
+        assert rejects_reflection(depth)?
+        let writable = texture_pass()
+        writable.run.spec.bindings[6].access = .Write
+        assert rejects_reflection(writable)?
+    }
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "Metal dispatch honors memory and registry limits and recovers after rejection" {
+    provide { PassHost } {
+        let request = scale_request(64)
+        let options = QueryOptions { allow_hardware: true, working_set_cap: 1 }
+        let over = try {
+            let _ = run_pass(options, request)?
+            false
+        } catch {
+            ProbeError.Budget => true, _ => ?,
+        }
+        assert over
+        options.working_set_cap = std.u64.MAX
+        let first = run_pass(options, request)?
+        let id = first.program.pipeline.registry_id
+        let other = if id == 1 { 2u64 } else { 1u64 }
+        options.registry_id = .Some(other)
+        let refused = try {
+            let _ = run_pass(options, request)?
+            false
+        } catch {
+            ProbeError.Registry { expected, actual } => expected == other && actual == id,
+            _ => ?,
+        }
+        assert refused
+        options.registry_id = .Some(id)
+        let replay = run_pass(options, request)?
+        assert replay.outputs[0].bytes == first.outputs[0].bytes
+        assert replay.program.pipeline == first.program.pipeline
+    }
+}

@@ -1,0 +1,334 @@
+/// Stage one title-bound desktop image and its payload. Never execute it.
+namespace floki_cli
+
+/// Maximum files (and roughly directories) admitted from one stage directory.
+priv const GAME_PACKAGE_MAX_FILES: u64 = 4096
+
+/// Maximum bytes per staged payload file, matching the 512 MiB pack limit.
+priv const GAME_PACKAGE_MAX_FILE_BYTES: u64 = 536870912
+
+/// Maximum UTF-8 bytes in one relative bundle path, matching SteamPipe paths.
+priv const GAME_PACKAGE_MAX_PATH_BYTES: u64 = 160
+
+/// Maximum bytes in one path segment.
+priv const GAME_PACKAGE_MAX_SEGMENT_BYTES: u64 = 80
+
+/// Maximum nested directory depth under the stage directory.
+priv const GAME_PACKAGE_MAX_DEPTH: u64 = 12
+
+/// Typed failures mapped to stderr diagnostics by `game_package_command`.
+priv enum GamePackageError {
+    Plan,
+    Invalid { field: str },
+    Steam { field: str },
+    Io { field: str },
+}
+
+/// Parsed `floki game package` options. Argument shape is validated before any
+/// file access.
+priv struct GamePackageOptions {
+    priv plan_input: str
+    priv stage_dir: str
+    priv new_dir: str
+    priv target: Option<str>
+    priv store: str
+    priv build_receipt: str
+    priv launch: str
+    priv app_id: Option<u64>
+    priv depot_id: Option<u64>
+    priv steam_os: Option<floki_steam.DepotOs>
+}
+
+priv fn game_package_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: floki game package DIR|game.plan STAGE_DIR NEW_DIR --launch RELATIVE_PATH --build-receipt FILE")
+    std.sys.Stdio.eprintln("       [--target windows-x64|linux-x64|macos-arm64] [--store local|itch|steam]")
+    std.sys.Stdio.eprintln("       [--app-id N --depot-id N [--os windows|linux|macos]]")
+    2
+}
+
+priv fn game_package_flag_value(args: [str], index: u64) -> str fails { GamePackageError } {
+    if index + 1 >= args.len() { fail .Invalid { field: "arguments" } }
+    let value = args[index + 1]
+    if value.trim().is_empty() || value.starts_with("-") || value.contains("\0") {
+        fail .Invalid { field: "arguments" }
+    }
+    value.clone()
+}
+
+/// Strict decimal u64 flag value with no sign, whitespace, prefix or leading zero.
+priv fn game_package_u64(value: str) -> u64 fails { GamePackageError } {
+    let n = std.num.parse_u64(value) catch { _ => fail .Invalid { field: "arguments" } }
+    if "${n}" != value { fail .Invalid { field: "arguments" } }
+    n
+}
+
+priv fn game_package_slug_valid(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 64 { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn game_package_target_valid(slug: str) -> bool {
+    slug == "windows-x64" || slug == "linux-x64" || slug == "macos-arm64"
+}
+
+priv fn game_package_parse(args: [str]) -> GamePackageOptions fails { GamePackageError } {
+    if args.len() < 9 || args[0] != "game" || args[1] != "package" ||
+        !game_path_arg(args[2]) || !game_path_arg(args[3]) || !game_path_arg(args[4]) ||
+        std.text.ascii_lower_str(args[2]).ends_with(".json") {
+        fail .Invalid { field: "arguments" }
+    }
+    let options = GamePackageOptions {
+        plan_input: args[2].clone(),
+        stage_dir: args[3].clone(),
+        new_dir: args[4].clone(),
+        launch: "",
+        build_receipt: "",
+        target: .None,
+        store: "",
+        app_id: .None,
+        depot_id: .None,
+        steam_os: .None,
+    }
+    let seen = Set.new<str>()
+    let i: u64 = 5
+    while i < args.len() {
+        let flag = args[i]
+        let value = game_package_flag_value(args, i)?
+        if !seen.insert(flag.clone()) { fail .Invalid { field: "arguments" } }
+        match flag {
+            "--launch" => options.launch = value.clone(),
+            "--build-receipt" => options.build_receipt = value.clone(),
+            "--target" => {
+                if !game_package_target_valid(value) { fail .Invalid { field: "arguments" } }
+                options.target = .Some(value.clone())
+            },
+            "--store" => {
+                if value != "steam" && value != "itch" && value != "local" {
+                    fail .Invalid { field: "arguments" }
+                }
+                options.store = value.clone()
+            },
+            "--app-id" => options.app_id = .Some(game_package_u64(value)?),
+            "--depot-id" => options.depot_id = .Some(game_package_u64(value)?),
+            "--os" => {
+                let os: floki_steam.DepotOs = match value {
+                    "windows" => .WindowsX64,
+                    "linux" => .LinuxSteamDeckX64,
+                    "macos" => .MacOsArm64,
+                    _ => fail .Invalid { field: "arguments" },
+                }
+                options.steam_os = .Some(os)
+            },
+            _ => fail .Invalid { field: "arguments" },
+        }
+        i += 2
+    }
+    if options.store.is_empty() {
+        options.store = if options.app_id.is_some() { "steam" } else { "local" }
+    }
+    if !game_package_path_valid(options.launch) || options.build_receipt.is_empty() ||
+        std.text.ascii_lower_str(options.build_receipt).ends_with(".json") ||
+        options.app_id.is_some() != options.depot_id.is_some() ||
+        (options.steam_os.is_some() && options.app_id.is_none()) ||
+        (options.app_id.is_some() && options.store != "steam") {
+        fail .Invalid { field: "arguments" }
+    }
+    options
+}
+
+/// The receipt selects a declared target. An explicit target must agree with it.
+priv fn game_package_platform(spec: floki_title.TitleSpec, options: GamePackageOptions,
+    built: str) -> floki_steam.DepotOs fails { GamePackageError } {
+    if spec.targets.is_empty() { fail .Invalid { field: "target.missing" } }
+    if options.target is .Some(wanted) && wanted != built { fail .Invalid { field: "target.mismatch" } }
+    for target in spec.targets {
+        if target.slug != built { continue }
+        let os: floki_steam.DepotOs = match built {
+            "windows-x64" => .WindowsX64,
+            "macos-arm64" => .MacOsArm64,
+            "linux-x64" => .LinuxSteamDeckX64,
+            _ => fail .Invalid { field: "target.unsupported" },
+        }
+        if target.profile != os.label() || (options.steam_os ?? os) != os {
+            fail .Invalid { field: "target.platform" }
+        }
+        return os
+    }
+    fail .Invalid { field: "target.undeclared" }
+}
+
+/// Safe relative bundle path segment: 1..80 ASCII bytes from `[A-Za-z0-9._-]`,
+/// no dot-only segment, no trailing dot and no Windows device stem.
+priv fn game_package_segment_valid(part: str) -> bool {
+    if part.is_empty() || part.len() > GAME_PACKAGE_MAX_SEGMENT_BYTES { return false }
+    if part == "." || part == ".." || part.ends_with(".") { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    let lower = std.text.ascii_lower_str(part)
+    if game_json_file(lower) { return false }
+    let stem = lower.split(".")[0]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    !(stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+        stem.byte(3) >= '0' && stem.byte(3) <= '9')
+}
+
+/// Safe relative bundle path: forward-slash separated safe segments, at most
+/// 160 bytes and 12 levels, never absolute, traversal, drive or backslash.
+priv fn game_package_path_valid(path: str) -> bool {
+    if path.is_empty() || path.len() > GAME_PACKAGE_MAX_PATH_BYTES { return false }
+    if path.starts_with("/") || path.ends_with("/") || path.contains("\\") ||
+        path.contains(":") || path.contains("..") {
+        return false
+    }
+    let parts = path.split("/")
+    if parts.len() == 0 || parts.len() > GAME_PACKAGE_MAX_DEPTH { return false }
+    for part in parts {
+        if !game_package_segment_valid(part) { return false }
+    }
+    true
+}
+
+/// Read one stage file through the no-follow, identity-and-size-checked reader.
+priv fn game_package_read_stage(path: str) -> std.bytes.Bytes needs { std.sys.Fs }
+    fails { GamePackageError } {
+    floki_verify.pack_read(path, GAME_PACKAGE_MAX_FILE_BYTES) catch {
+        floki_verify.OriginError.Invalid { code } => {
+            if code == "file.size" { fail .Invalid { field: "stage.file.size" } }
+            fail .Invalid { field: "stage.file.${code}" }
+        },
+        std.sys.IoError { .. } => fail .Io { field: "stage.file" },
+    }
+}
+
+/// Enumerate regular files under `root` without following links, reject unsafe
+/// paths and empty stages, and return sorted manifest entries with SHA-256 pins.
+priv fn game_package_entries(root: str, launch: str, os: floki_steam.DepotOs) -> Vec<floki_title.BundleEntry> needs { std.sys.Fs }
+    fails { GamePackageError } {
+    let dirs: Vec<str> = [""]
+    let files = Vec.new<str>()
+    let names = Set.new<str>()
+    let cursor: u64 = 0
+    while cursor < dirs.len() {
+        let parent = dirs[cursor].clone()
+        cursor += 1
+        let path = std.path.join(root, parent)
+        let listing = std.sys.Fs.list_lossless(path) catch { _ => fail .Io { field: "stage.list" } }
+        if !listing.invalid.is_empty() { fail .Invalid { field: "stage.name" } }
+        if files.len() + dirs.len() + listing.entries.len() > 2 * GAME_PACKAGE_MAX_FILES + 1 {
+            fail .Invalid { field: "stage.limit" }
+        }
+        for item in listing.entries {
+            if !game_package_segment_valid(item.name) { fail .Invalid { field: "stage.name" } }
+            let relative = if parent.is_empty() { "${item.name}" } else { "${parent}/${item.name}" }
+            if !names.insert(std.text.ascii_lower_str(relative)) { fail .Invalid { field: "stage.duplicate" } }
+            match item.kind {
+                .Dir => {
+                    if !game_package_path_valid(relative) { fail .Invalid { field: "stage.path" } }
+                    dirs.push(relative)
+                },
+                .File => {
+                    if !game_package_path_valid(relative) { fail .Invalid { field: "stage.path" } }
+                    files.push(relative)
+                    if files.len() > GAME_PACKAGE_MAX_FILES { fail .Invalid { field: "stage.limit" } }
+                },
+                _ => fail .Invalid { field: "stage.entry" },
+            }
+        }
+    }
+    files.sort()
+    let entries = Vec.with_capacity<floki_title.BundleEntry>(files.len())
+    for relative in files {
+        let data = game_package_read_stage(std.path.join(root, relative))?
+        if relative == launch && !game_package_executable(data.view_of(), os, relative) {
+            fail .Invalid { field: "launch.format" }
+        }
+        let entry = floki_title.BundleEntry {
+            path: relative.clone(),
+            bytes: data.len(),
+            sha256: floki_verify.origin_digest(data.view_of()),
+            kind: if relative == launch { "launch" } else { "data" },
+        }
+        entries.push(entry)
+    }
+    entries
+}
+
+priv fn game_package_run(options: GamePackageOptions) -> str needs { std.sys.Fs }
+    fails { GamePackageError } {
+    let path = game_plan_path(options.plan_input) catch { _ => fail .Plan }
+    let spec = game_read(path) catch { _ => fail .Plan }
+    if !spec.validate().is_empty() { fail .Invalid { field: "plan.invalid" } }
+    let stage = floki_verify.pack_directory(options.stage_dir) catch { _ => fail .Io { field: "stage.directory" } }
+    if !stage { fail .Invalid { field: "stage.directory" } }
+    let exists = std.sys.Fs.exists(options.new_dir) catch { _ => fail .Io { field: "output.exists" } }
+    if exists { fail .Invalid { field: "output.exists" } }
+    let raw = floki_verify.pack_read(options.build_receipt, GAME_BUILD_RECEIPT_LIMIT) catch {
+        _ => fail .Invalid { field: "build.receipt" },
+    }
+    let text = raw.to_str() catch { _ => fail .Invalid { field: "build.receipt" } }
+    let build = game_decode_build_receipt(text) catch { _ => fail .Invalid { field: "build.receipt" } }
+    let os = game_package_platform(spec, options, build.target)?
+    // Both input forms resolve to the plan in its original workspace.
+    let parent = std.path.parent(path) ?? "."
+    let project = if parent.is_empty() { "." } else { parent }
+    let current = game_project_inputs(project) catch { _ => fail .Invalid { field: "build.sources" } }
+    if !game_inputs_match(current, build) { fail .Invalid { field: "build.stale" } }
+    if build.launch != options.launch {
+        fail .Invalid { field: "build.mismatch" }
+    }
+    let entries = game_package_entries(options.stage_dir, options.launch, os)?
+    if entries.is_empty() { fail .Invalid { field: "stage.empty" } }
+    for entry in entries {
+        if entry.path != options.launch { continue }
+        if !game_package_match_build(build, spec, os.label(), entry) {
+            fail .Invalid { field: "build.mismatch" }
+        }
+        let preview = game_package_preview(options, build, os, entries)?
+        return game_package_write(options, build, text, entries, preview)?
+    }
+    fail .Invalid { field: "launch.missing" }
+}
+
+/// Exit 0 means structural checks and readback passed. No launch or upload is attempted.
+pub fn game_package_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = game_package_parse(args) catch {
+        GamePackageError.Invalid { .. } | GamePackageError.Plan | GamePackageError.Steam { .. } |
+            GamePackageError.Io { .. } => return game_package_usage(),
+    }
+    let original = options.plan_input.clone()
+    let report = game_package_run(options) catch {
+        GamePackageError.Plan => {
+            std.sys.Stdio.eprintln("game: cannot read or decode $original")
+            return 1
+        },
+        GamePackageError.Invalid { field } => {
+            std.sys.Stdio.eprintln("game: cannot package: invalid $field")
+            return 1
+        },
+        GamePackageError.Steam { field } => {
+            std.sys.Stdio.eprintln("game: SteamPipe preview rejected $field")
+            return 1
+        },
+        GamePackageError.Io { field } => {
+            std.sys.Stdio.eprintln("game: cannot read or write package files ($field)")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out(report) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("game: cannot write report")
+            return 1
+        },
+    }
+    0
+}

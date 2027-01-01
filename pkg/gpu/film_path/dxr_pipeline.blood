@@ -1,0 +1,142 @@
+namespace floki_gpu
+
+// Compute actual placement totals after the driver reports BLAS and TLAS
+// sizes. Alignment and rounding match the shared query executor.
+priv fn film_path_allocation(layout: FilmPathLayout, budget: Budget, bottom: DxQuerySizes,
+    top: DxQuerySizes) -> DxQueryAllocation fails { DxQueryFault } {
+    if !FilmPathLayout.valid(layout) { fail .Layout }
+    let blas = dx_query_aligned(.Blas, bottom.result, 256)?
+    let tlas = dx_query_aligned(.Tlas, top.result, 256)?
+    let a = dx_query_aligned(.Scratch, bottom.scratch, 256)?
+    let b = dx_query_aligned(.Scratch, top.scratch, 256)?
+    let scratch = std.num.max(a, b)
+    let upload = dx_query_aligned(.Upload, layout.upload, DX_QUERY_PLACEMENT)?
+    let resident = dx_query_aligned(.DeviceInput, layout.device_input, DX_QUERY_PLACEMENT)?
+    let output = dx_query_aligned(.Hits, layout.output, DX_QUERY_PLACEMENT)?
+    let total = upload + resident + 2 * output + dx_query_aligned(.Blas, blas, DX_QUERY_PLACEMENT)? +
+        dx_query_aligned(.Tlas, tlas, DX_QUERY_PLACEMENT)? +
+        dx_query_aligned(.Scratch, scratch, DX_QUERY_PLACEMENT)?
+    if !budget.admits(total) { fail .Budget { requested: total } }
+    DxQueryAllocation { blas, tlas, scratch, total }
+}
+
+priv fn film_path_buffers(
+    mut owner: DxQueryOwner, device: DxQueryObject, upload: DxQueryBuffer, source: DxQueryBuffer,
+    allocation: DxQueryAllocation, output: u64,
+) -> DxQueryBuffers needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let blas = dx_query_buffer(mut owner, device, .Blas, allocation.blas)?
+    let tlas = dx_query_buffer(mut owner, device, .Tlas, allocation.tlas)?
+    let scratch = dx_query_buffer(mut owner, device, .Scratch, allocation.scratch)?
+    let hits = dx_query_buffer(mut owner, device, .Hits, output)?
+    let readback = dx_query_buffer(mut owner, device, .Readback, output)?
+    let all: [DxQueryBuffer; 7] = [upload, blas, tlas, scratch, hits, readback, source]
+    dx_query_disjoint(all[0..7])?
+    DxQueryBuffers { upload, source, blas, tlas, scratch, hits, readback }
+}
+
+priv fn film_path_prepare(
+    mut owner: DxQueryOwner, device: DxQueryObject, program: DxRayProgram, address: u64,
+    layout: FilmPathLayout, budget: Budget, vertex_count: u32,
+) -> DxRayWork needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let work = dx_query_submission(mut owner, device, program.pipeline)?
+    let upload = dx_query_buffer(mut owner, device, .Upload, layout.upload)?
+    let source = dx_query_buffer(mut owner, device, .DeviceInput, layout.device_input)?
+    let geometry = DxQueryGeometry { vertex_count, vertices: upload.gpu }
+    std.ffi.MutPtr.from_raw<DxQueryGeometry>(address).write(geometry)
+    let bottom = DxQueryInputs { kind: 1, count: 1, descriptors: address }
+    let top = DxQueryInputs {
+        kind: 0, count: 1, descriptors: source.gpu + layout.instance_offset,
+    }
+    let prebuild = dx_query_slot(device, 63)?
+    let blas = DxQuerySizes {}
+    let tlas = DxQuerySizes {}
+    DxQueryCalls.prebuild(prebuild, device.address, bottom, mut blas)
+    DxQueryCalls.prebuild(prebuild, device.address, top, mut tlas)
+    let allocation = film_path_allocation(layout, budget, blas, tlas)?
+    let buffers = film_path_buffers(mut owner, device, upload, source, allocation, layout.output)?
+    DxRayWork { signature: program.signature, work, buffers, allocation, bottom, top }
+}
+
+priv fn film_path_upload(
+    buffer: DxQueryBuffer, plan: FilmPathPlan, scene: FilmPathScene, stratum_index: u32, blas: u64,
+) needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let layout = plan.layout
+    if buffer.bytes != layout.upload { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut data))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    if data == 0 || data % 8 != 0 || data > std.u64.MAX - layout.upload {
+        fail .InvalidAddress { step: .MapUpload }
+    }
+    film_path_pack(data, plan, scene, stratum_index, blas) catch { _ => fail .Layout }
+    written.end = layout.upload
+}
+
+priv fn film_path_dispatch(list: DxQueryObject, buffers: DxQueryBuffers, layout: FilmPathLayout)
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if !FilmPathLayout.valid(layout) { fail .Layout }
+    let cmd = list.address
+    let copy = dx_query_slot(list, 15)?
+    let barrier = dx_query_slot(list, 26)?
+    let uav = dx_query_slot(list, 41)?
+    let dispatch = dx_query_slot(list, 14)?
+    let local = buffers.source.object.address
+    let replace = dx_query_transition(local, DX_QUERY_SHADER_INPUT, DX_QUERY_COPY_DEST)
+    let ready = dx_query_transition(local, DX_QUERY_COPY_DEST, DX_QUERY_SHADER_INPUT)
+    let start: u64 = 0
+    let offset = layout.device_input
+    let tile: u64 = 0
+    while start < layout.pixels {
+        if tile != 0 {
+            DxQueryCalls.barrier(barrier, cmd, 1, replace)
+            DxQueryCalls.copy_buffer(copy, cmd, local, layout.records_offset, buffers.upload.object.address, offset, 16)
+            DxQueryCalls.barrier(barrier, cmd, 1, ready)
+            offset += 16
+        }
+        let count = std.num.min(layout.tile_pixels, layout.pixels - start)
+        let groups = ((count + 63) / 64).to_u32()
+        DxQueryCalls.set_address(uav, cmd, 2, buffers.hits.gpu + start * layout.record_rows * 16)
+        DxQueryCalls.dispatch(dispatch, cmd, groups, 1, 1)
+        start += count
+        tile += 1
+    }
+    if offset != layout.upload || tile != layout.tiles { fail .Layout }
+}
+
+priv fn film_path_record(
+    list: DxQueryObject, signature: DxQueryObject, buffers: DxQueryBuffers, layout: FilmPathLayout,
+    bottom: DxQueryInputs, top: DxQueryInputs,
+) needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if !FilmPathLayout.valid(layout) { fail .Layout }
+    let build = dx_query_slot(list, 72)?
+    let barrier = dx_query_slot(list, 26)?
+    let srv = dx_query_slot(list, 39)?
+    let cmd = list.address
+    if layout.device_input != 0 {
+        let local = buffers.source.object.address
+        DxQueryCalls.copy_buffer(
+            dx_query_slot(list, 15)?, cmd, local, 0, buffers.upload.object.address, 0, layout.device_input,
+        )
+        DxQueryCalls.barrier(barrier, cmd, 1, dx_query_transition(local, DX_QUERY_COPY_DEST, DX_QUERY_SHADER_INPUT))
+    }
+    let blas = DxQueryBuild { destination: buffers.blas.gpu, inputs: bottom, scratch: buffers.scratch.gpu }
+    let tlas = DxQueryBuild { destination: buffers.tlas.gpu, inputs: top, scratch: buffers.scratch.gpu }
+    DxQueryCalls.build(build, cmd, blas, 0, 0)
+    DxQueryCalls.barrier(barrier, cmd, 1, dx_query_uav(0))
+    DxQueryCalls.build(build, cmd, tlas, 0, 0)
+    DxQueryCalls.barrier(barrier, cmd, 1, dx_query_uav(buffers.tlas.object.address))
+    DxQueryCalls.set_root(dx_query_slot(list, 29)?, cmd, signature.address)
+    DxQueryCalls.set_address(srv, cmd, 0, buffers.tlas.gpu)
+    DxQueryCalls.set_address(srv, cmd, 1, buffers.source.gpu + layout.records_offset)
+    film_path_dispatch(list, buffers, layout)?
+    let drain = dx_query_transition(buffers.hits.object.address, DX_QUERY_UAV, DX_QUERY_COPY_SOURCE)
+    DxQueryCalls.barrier(barrier, cmd, 1, drain)
+    DxQueryCalls.copy_buffer(
+        dx_query_slot(list, 15)?, cmd, buffers.readback.object.address, 0, buffers.hits.object.address, 0,
+        layout.output,
+    )
+    dx_query_hr(.Close, DxQueryCalls.close(dx_query_slot(list, 9)?, cmd))?
+}

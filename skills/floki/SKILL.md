@@ -1,11 +1,11 @@
 ---
 name: floki
-description: Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.26. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.
+description: Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.30. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.
 ---
 
 # Floki
 
-Floki runs on Blood 0.0.26 with one deterministic timeline pairing a 240 Hz simulation clock, exact rational frame rates, and 48 kHz stereo audio. Use `./floki` on Unix or `.\floki.exe` on Windows (built with `-o floki.exe`).
+Floki runs on Blood 0.0.30 with one deterministic timeline pairing a 240 Hz simulation clock, exact rational frame rates, and 48 kHz stereo audio. Use `./floki` on Unix or `.\floki.exe` on Windows (built with `-o floki.exe`).
 
 ## Live discovery and error recovery
 
@@ -44,7 +44,7 @@ Run from the Floki repository root. Keep generated executables, manifests, and a
    ./floki helio <new-output-dir>
    ```
    - `helio` requires a fresh output directory and writes 14 verified files (GLB, USDA, OpenVDB, mixed-precision EXR, PNG, 24-bit WAV) plus `manifest.json`.
-   - `verify examples/room.json` applies the default `legacy` profile (at least 4 tension cues per part) and exits `1` on the calibration room by design; pass `--profile neutral` to lift the cue quota while keeping room, framing, and physics preflight checks.
+   - `verify examples/room.json` uses the current editorial policy (no tension-cue minimum) and exits `1` on the calibration room by design because framing fails. It has no `--profile` flag. The command checks authored cues, timing, physics inputs, rooms, poses, and framing.
 3. Run workspace governance checks before committing:
    ```sh
    blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
@@ -54,7 +54,7 @@ Run from the Floki repository root. Keep generated executables, manifests, and a
    ./floki check-docs <changed-paths.txt>
    blood --frozen --read-only-store lint --json
    ```
-   Done when `check-dag` passes all workspace packages, `audit-source` reports `only_blood_sources: true` with `legacy_files: []`, `check-docs` passes, and `lint --json` reports zero errors and zero warnings.
+   Done when `check-dag` passes all workspace packages, `audit-source` reports `only_blood_sources: true` with `native_source_files: []`, `check-docs` passes, and `lint --json` reports zero errors and zero warnings.
 
 ## Agent sessions and stdio MCP server
 
@@ -80,9 +80,7 @@ Launch one process per project. Standard output carries newline-delimited JSON-R
 ./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
 ```
 
-Two MCP protocol profiles are supported:
-- **Modern `2026-07-28`:** Send `_meta` carrying `io.modelcontextprotocol/protocolVersion: "2026-07-28"` and `io.modelcontextprotocol/clientCapabilities: {}` on each `server/discover`, `tools/list`, and `tools/call` request.
-- **Legacy `2025-11-25`:** Send `initialize`, wait for the response, send `notifications/initialized`, then invoke `tools/list` and `tools/call`.
+Only the modern `2026-07-28` MCP profile is served. Send `_meta` carrying `io.modelcontextprotocol/protocolVersion: "2026-07-28"` and `io.modelcontextprotocol/clientCapabilities: {}` on each `server/discover`, `tools/list`, and `tools/call` request. `initialize` handshakes and requests without the metadata are rejected.
 
 Safe mutation protocol:
 1. Call `floki_session` first to confirm the bound `session` name, current `revision`, `digest`, saved snapshots, and remaining budgets.
@@ -92,7 +90,7 @@ Safe mutation protocol:
 5. On `"code": "conflict"`, read `data.current` and `data.paths`, inspect live values, and retry with updated `expectedRev` and a fresh `opId`.
 6. Use `--read-only` whenever inspection alone is needed; write tools are omitted from `tools/list` and rejected with `"code": "forbidden"`.
 
-See [docs/agent-session.md](../../docs/agent-session.md) for the complete 17-tool catalog, Psychoscript subset, and Blood `Planner` sharding API.
+See [docs/agent-session.md](../../docs/agent-session.md) for the complete 17-tool catalog, Psychoscript subset, and the package-private planner and shard helpers for in-package tests.
 
 ## Opt-in hardware film studies
 

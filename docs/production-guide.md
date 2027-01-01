@@ -66,15 +66,16 @@ Planning, audio mixing, and receipt verification run offline on any host; frame 
 
 | Example | Scope | How to run |
 | --- | --- | --- |
+| [Game title pipeline](../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) | Blood rules, frozen native build, [interactive text player](../pkg/player/README.md), per-tick session replay, asset cook and import, executable-bound offline packaging, SteamPipe preview, Deck audit, frame comparison and bounded jobs. | Run `floki game new starter`, then `blood pkg lock` and `blood pkg fetch` inside `starter`. From that directory run `floki game check .` and `floki game play .`. |
 | [Tide Tower](../docs/tide-tower.md) | Deterministic 60 Hz drawbridge simulation (240 Hz physics, save v2, cooperative reconciliation), 12 CC0 [harbor recordings](../docs/tide-recordings.md), [Windows D3D11/WASAPI player](../pkg/desktop/README.md), and [offline Steam checks](../docs/steam.md). | `blood --frozen --read-only-store test pkg/graph pkg/render/tide_view_tests.blood` |
 | [Kestrel](../docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, momentum conservation checks, and procedural stereo Foley. | `./floki station-audit` |
 | [After Rain](../docs/after-rain.md) | Ten-second dusk clearing take across 43:30 and 9:16 gates sharing 2,400 simulation ticks, 480,000 stereo pairs, and paired light checks. | `./floki rain-audit` |
 | [Helio](../docs/helio.md) | Offline CPU regression exporting GLB snapshots, USDA/OpenVDB volume, mixed-precision EXR plates, composited PNGs, 24-bit WAV, and a SHA-256 manifest. | `./floki helio out-helio` |
-| [Calibration room](../examples/room.json) | Two-shot world for [CPU inspection](../pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails default cue quota and framing gates by design. Tracked in [provenance](../docs/provenance.md). | `./floki probe examples/room.json` |
+| [Calibration room](../examples/room.json) | Two-shot world for [CPU inspection](../pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails the current framing gate by design. Tracked in [provenance](../docs/provenance.md). | `./floki probe examples/room.json` |
 
 ## Agent workflow
 
-Floki exposes scenes to coding agents through one-shot commands (`floki session`), a warm stdio MCP server (`floki daemon --stdio`), and a loopback `127.0.0.1` Live Companion server (`floki daemon --preview`). The stdio path runs in-process on a validated world with no subprocesses, network sockets, or GPU allocation, and supports both tested MCP profiles: [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) (`server/discover`, `tools/list`, `tools/call`) and [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) (`initialize`, `notifications/initialized`, `tools/call`).
+Floki exposes scenes to coding agents through one-shot commands (`floki session`), a warm stdio MCP server (`floki daemon --stdio`), and a loopback `127.0.0.1` Live Companion server (`floki daemon --preview`). The stdio path runs in-process on a validated world with no subprocesses, network sockets, or GPU allocation, and serves only the tested [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) profile (`server/discover`, `tools/list`, `tools/call`) with per-request metadata. Handshake-era `initialize` requests and requests without that metadata are rejected.
 
 ```sh
 ./floki daemon --stdio examples/room.json --name lab --read-only
@@ -82,9 +83,9 @@ Floki exposes scenes to coding agents through one-shot commands (`floki session`
 ./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
 ```
 
-[Companion](../pkg/companion/README.md) serves HTTP/1.1, persistent SSE, PNG and framed media with optional native TLS 1.3, WSS and HTTP/2 listeners. The [agent protocol](../docs/agent-session.md#viewport-methods) distinguishes accepted revisions, applied scenes and displayed evidence. Blood 0.0.26 cryptography is pre-alpha and unaudited. Keep this profile on private loopback. See [ADR 0003](../docs/adr/0003-live-companion-viewport.md) for the separate GPU and Chrome gates.
+[Companion](../pkg/companion/README.md) serves HTTP/1.1, persistent SSE, PNG and framed media with optional native TLS 1.3, WSS and HTTP/2 listeners. The [agent protocol](../docs/agent-session.md#viewport-methods) distinguishes accepted revisions, applied scenes and displayed evidence. Blood 0.0.30 cryptography is pre-alpha and unaudited. TLS needs the `tls.Tls` capability and JWT cryptography needs `crypto.Crypto`; the CLI preview root supplies `tls.Unaudited` and the grant issuer supplies `crypto.Unaudited`. Keep this profile on private loopback. See [ADR 0003](../docs/adr/0003-live-companion-viewport.md) for the separate GPU and Chrome gates.
 
-Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](../docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See the official [Floki agent skill](../skills/floki/SKILL.md) and [agent sessions](../docs/agent-session.md) for the full tool catalog and Blood planner API.
+Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](../docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See the official [Floki agent skill](../skills/floki/SKILL.md) and [agent sessions](../docs/agent-session.md) for the full tool catalog and the package-private planner helpers for in-package tests.
 
 ## GPU backends
 
@@ -156,7 +157,7 @@ A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull co
 
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 36 Blood packages with 147 direct grants and [21 pinned Blood 0.0.26 dependencies](../package.lock). All 30 library packages have empty host capabilities. Desktop, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 45 Blood packages with 191 direct grants and [22 pinned Blood 0.0.30 dependencies](../package.lock). Thirty-five packages have empty host capabilities. The film host and verifier declare only file and terminal access for their input, reports and delivery checks. Player, Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). Only the CLI launches trusted film and game projects. The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -178,6 +179,7 @@ flowchart TD
     pkg_rig["rig: morphology, facial actions, visemes"]
     pkg_audio["audio: 48 kHz mix, impulse responses, BS.1770-4"]
     pkg_interop["interop: USDA, VDB, GLB, EXR, PNG, MOV, AAC and MP4"]
+    pkg_title["title: game plans, tick schedule, actions, replay traces and bundle verification"]
     pkg_game["game: FPS/TPS controller, raycast interact, Area3D, stealth AI, replay"]
     pkg_narrative["narrative: Ink/Yarn dialogue VM, i18n ICU plurals, RTL/LTR"]
     pkg_hud["hud: DPI layout, GPU draw lists, MSDF text, CVD accessibility, diegetic UI"]
@@ -189,12 +191,20 @@ flowchart TD
     pkg_netcode["netcode: bit-packed delta snapshots, authoritative prediction/rewind, GGPO rollback, 10k RTS lockstep, 20 ms voice packet framing and playout"]
     pkg_scripting["scripting: sandboxed deterministic bytecode VM, script DSL compiler, capability-gated host ABI, atomic hot-reload"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
+    pkg_film["film: physical scenes, materials, schedule, plan and delivery rules"]
+    pkg_film_gpu["film_gpu: generic film GPU session, CompiledScene executor, visibility 3D dispatch"]
+    pkg_film_show["film_show: direction, shutter clocks and look parameters"]
+    pkg_film_host["film_host: one-binary film runtime, exact shutter clocks, FilmShow seam, DXR painter, cache and verification"]
+    pkg_color["color: linear RGB/XYZ, AgX/ACES views, HDR transfer, gamut compression and LUT bake"]
+    pkg_denoise["denoise: AOV-guided temporal and spatial CPU denoise reference and history keys"]
     pkg_render["render: CPU transport, baking, scenes"]
     pkg_verify["verify: framing, motion, provenance, ABBA"]
   end
 
   subgraph hosts["Host entry packages (network access only for companion and cli)"]
+    pkg_player["player: title rules, terminal input, action logs and per-tick state traces"]
     pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
+    pkg_host["host: generic title runtime, DesktopHost/DesktopScene, HUD packet, audio ring, settings and pak loader"]
     pkg_companion["companion: loopback 127.0.0.1 HTTP/RPC/SSE inspector and preview host"]
     pkg_steam["steam: Pure Blood @indirect Steamworks Flat C API and SteamPipe .vdf"]
     pkg_mobile_web["mobile_web: iOS Metal, Android Vulkan, Web WASM/WebGPU, Console HAL"]
@@ -207,6 +217,29 @@ flowchart TD
   pkg_visibility --> pkg_gpu
   pkg_visibility --> pkg_ink
   pkg_core --> pkg_ink
+  pkg_core --> pkg_film
+  pkg_film --> pkg_gpu
+  pkg_film --> pkg_render
+  pkg_gpu --> pkg_film_gpu
+  pkg_ink --> pkg_film_gpu
+  pkg_visibility --> pkg_film_gpu
+  pkg_core --> pkg_film_show
+  pkg_film --> pkg_film_show
+  pkg_color --> pkg_film_show
+  pkg_audio --> pkg_film_show
+  pkg_film_show --> pkg_film_host
+  pkg_core --> pkg_film_host
+  pkg_film --> pkg_film_host
+  pkg_gpu --> pkg_film_host
+  pkg_render --> pkg_film_host
+  pkg_color --> pkg_film_host
+  pkg_denoise --> pkg_film_host
+  pkg_audio --> pkg_film_host
+  pkg_interop --> pkg_film_host
+  pkg_verify --> pkg_film_host
+  pkg_core --> pkg_color
+  pkg_core --> pkg_denoise
+  pkg_math --> pkg_denoise
   pkg_math --> pkg_sim_core
   pkg_sim_core --> pkg_cache
   pkg_cache --> pkg_assets
@@ -220,6 +253,10 @@ flowchart TD
   pkg_graph --> pkg_rig
   pkg_graph --> pkg_audio
   pkg_graph --> pkg_interop
+  pkg_core --> pkg_title
+  pkg_core --> pkg_player
+  pkg_title --> pkg_player
+  pkg_title --> pkg_cli
   pkg_audio --> pkg_game
   pkg_core --> pkg_narrative
   pkg_math --> pkg_hud
@@ -246,17 +283,20 @@ flowchart TD
   pkg_audio --> pkg_verify
   pkg_interop --> pkg_verify
   pkg_verify --> pkg_desktop
+  pkg_title --> pkg_host
+  pkg_host --> pkg_cli
   pkg_verify --> pkg_companion
   pkg_interop --> pkg_companion
   pkg_verify --> pkg_steam
   pkg_verify --> pkg_mobile_web
   pkg_verify --> pkg_xr
+  pkg_color --> pkg_cli
   pkg_companion --> pkg_cli
   pkg_steam --> pkg_cli
   pkg_mobile_web --> pkg_cli
 ```
 
-Package guides include [core](../pkg/core/README.md), [math](../pkg/math/README.md), [visibility](../pkg/visibility/README.md), [ink](../pkg/ink/README.md), [cloth_xpbd](../pkg/cloth_xpbd/README.md), [sim_core](../pkg/sim_core/README.md), [cache](../pkg/cache/README.md), [assets](../pkg/assets/README.md), [deformable](../pkg/deformable/README.md), [rigid](../pkg/rigid/README.md), [continuum](../pkg/continuum/README.md), [graph](../pkg/graph/README.md), [physics](../pkg/physics/README.md) ([fluid](../docs/fluid.md), [volumes](../docs/volumes.md)), [rig](../pkg/rig/README.md), [cinema](../pkg/cinema/README.md) ([compositing](../docs/compositing.md)), [audio](../pkg/audio/README.md), [gpu](../pkg/gpu/README.md), [render](../pkg/render/README.md) ([indirect light](../docs/indirect.md)), [interop](../pkg/interop/README.md) ([profiles](../docs/interop.md)), [game](../pkg/game/README.md), [narrative](../pkg/narrative/README.md), [hud](../pkg/hud/README.md), [engine2d](../pkg/engine2d/README.md), [ai_nav](../pkg/ai_nav/README.md), [terrain](../pkg/terrain/README.md), [vehicle](../pkg/vehicle/README.md), [vfx](../pkg/vfx/README.md), [netcode](../pkg/netcode/README.md), [scripting](../pkg/scripting/README.md), [verify](../pkg/verify/README.md), [desktop](../pkg/desktop/README.md), [companion](../pkg/companion/README.md), [steam](../pkg/steam/README.md), [mobile_web](../pkg/mobile_web/README.md), [xr](../pkg/xr/README.md), and [cli](../pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](../pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](../docs/source-boundary.md).
+Package guides include [core](../pkg/core/README.md), [math](../pkg/math/README.md), [visibility](../pkg/visibility/README.md), [ink](../pkg/ink/README.md), [cloth_xpbd](../pkg/cloth_xpbd/README.md), [sim_core](../pkg/sim_core/README.md), [cache](../pkg/cache/README.md), [assets](../pkg/assets/README.md), [deformable](../pkg/deformable/README.md), [rigid](../pkg/rigid/README.md), [continuum](../pkg/continuum/README.md), [graph](../pkg/graph/README.md), [physics](../pkg/physics/README.md) ([fluid](../docs/fluid.md), [volumes](../docs/volumes.md)), [rig](../pkg/rig/README.md), [cinema](../pkg/cinema/README.md) ([compositing](../docs/compositing.md)), [film](../pkg/film/README.md), [film_gpu](../pkg/film_gpu/README.md), [film_show](../pkg/film_show/README.md), [film_host](../pkg/film_host/README.md), [color](../pkg/color/README.md), [denoise](../pkg/denoise/README.md), [audio](../pkg/audio/README.md), [gpu](../pkg/gpu/README.md), [render](../pkg/render/README.md) ([indirect light](../docs/indirect.md)), [interop](../pkg/interop/README.md) ([profiles](../docs/interop.md)), [title](../pkg/title/README.md), [player](../pkg/player/README.md), [game](../pkg/game/README.md), [narrative](../pkg/narrative/README.md), [hud](../pkg/hud/README.md), [engine2d](../pkg/engine2d/README.md), [ai_nav](../pkg/ai_nav/README.md), [terrain](../pkg/terrain/README.md), [vehicle](../pkg/vehicle/README.md), [vfx](../pkg/vfx/README.md), [netcode](../pkg/netcode/README.md), [scripting](../pkg/scripting/README.md), [verify](../pkg/verify/README.md), [desktop](../pkg/desktop/README.md), [host](../pkg/host/README.md), [companion](../pkg/companion/README.md), [steam](../pkg/steam/README.md), [mobile_web](../pkg/mobile_web/README.md), [xr](../pkg/xr/README.md), and [cli](../pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](../pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](../docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](../docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002 (Unified Game, Cinema, and Live Companion Architecture)](../docs/adr/0002-unified-game-cinema-companion.md), [measured benchmarks](../docs/benchmarks.md), and [current limits](../docs/limits.md).
 

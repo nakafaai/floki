@@ -1,0 +1,118 @@
+namespace floki_gpu.apple_probe
+
+/// Typed Metal services used by standalone compute passes. The existing
+/// compression and counter services own the texture, blit and array selectors.
+pub bundle PassHost = { Runtime, Metal, RayMetal, PassMetal, SolverCounters, Compression }
+
+priv fn blit_pass_images(command: Object, resources: [PassResource], upload: bool)
+    needs { Runtime, Metal, Compression } fails { ProbeError } {
+    let .Some(encoder) = Metal.encoder(command) else { fail .Missing { at: .Encoder } }
+    selectors(encoder, [c"endEncoding"])?
+    defer Metal.end(encoder)
+    selectors(encoder, [
+        c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+    ])?
+    for resource in resources {
+        if resource.texture != upload { continue }
+        let .Some(image) = resource.image else { continue }
+        for tail in [false, true] {
+            let .Some(area) = transfer_area(resource, tail) else { continue }
+            let start = area.y * resource.row
+            let row = if tail { area.width * 4 } else { resource.row }
+            let size = Size { width: area.width, height: area.height, depth: 1 }
+            let origin = Size { width: 0, height: area.y, depth: 0 }
+            Compression.copy_plane(encoder, resource.buffer, start, row, row * area.height,
+                move size, image, 0, 0, move origin)
+        }
+    }
+}
+
+priv fn encode_pass(command: Object, pipeline: Object, resources: [PassResource],
+    groups: [u32; 3], threads: Size)
+    needs { Runtime, Metal, RayMetal, Compression } fails { ProbeError } {
+    let .Some(encoder) = RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+    selectors(encoder, [c"endEncoding"])?
+    defer Metal.end(encoder)
+    selectors(encoder, [
+        c"setComputePipelineState:", c"setBuffer:offset:atIndex:", c"setTexture:atIndex:",
+        c"dispatchThreadgroups:threadsPerThreadgroup:",
+    ])?
+    RayMetal.bind_pipeline(encoder, pipeline)
+    for resource in resources {
+        if resource.texture {
+            let .Some(image) = resource.image else { fail .Missing { at: .Surface } }
+            Compression.bind_texture(encoder, image, resource.slot.to_u64())
+        } else {
+            RayMetal.bind_buffer(encoder, resource.buffer, 0, resource.slot.to_u64())
+        }
+    }
+    let grid = Size { width: groups[0].to_u64(), height: groups[1].to_u64(), depth: groups[2].to_u64() }
+    RayMetal.dispatch(encoder, move grid, move threads)
+}
+
+priv fn submit_pass(device: Object, pipeline: Object, resources: [PassResource], groups: [u32; 3], threads: Size)
+    needs { Runtime, Metal, RayMetal, Compression } fails { ProbeError } {
+    let .Some(queue) = Metal.queue(device) else { fail .Missing { at: .Queue } }
+    defer Runtime.release(queue)
+    selectors(queue, [c"commandBuffer"])?
+    let command = owned_command(queue)?
+    defer Runtime.release(command)
+    selectors(command, [c"blitCommandEncoder", c"computeCommandEncoder"])?
+    // Device-owned resources use Metal's default tracked hazards. Encoders
+    // are serial and the command retains its resources through completion.
+    let upload = false
+    let read = false
+    for resource in resources {
+        if resource.texture { upload = true }
+        else if resource.writes { read = true }
+    }
+    if upload { blit_pass_images(command, resources, true)? }
+    encode_pass(command, pipeline, resources, groups, threads)?
+    if read { blit_pass_images(command, resources, false)? }
+    Metal.commit(command)
+    render_wait(command)?
+}
+
+/// Reflect, bind and dispatch a trusted show kernel on the opted-in device.
+/// All inputs are copied. The caller must bound shader indices to the inputs.
+pub fn run_pass(options: QueryOptions, request: PassRequest) -> PassReport
+    needs { PassHost } fails { ProbeError, floki_core.FlokiError } {
+    options.validate()?
+    let group = validate_kernel(request.run.spec.source, request.run.spec.entry, request.run.spec.threads)?
+    let indices = plan_inputs(request)?
+    let declared = declared_arguments(request.run.spec)
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .UnsupportedHost
+    }
+    if std.mem.size_of<PassRegion>() != 48 || std.mem.align_of<PassRegion>() != 8 {
+        fail ProbeError.Invalid { at: .Size }
+    }
+    render_owner()?
+    let .Some(pool) = Runtime.push() else { fail .Missing { at: .Pool } }
+    defer Runtime.pop(pool)
+    let host = open_pass_device(options)?
+    let device = host.memory.device
+    defer Runtime.release(device)
+    selectors(device, [c"newCommandQueue", c"newBufferWithBytes:length:options:", c"newTextureWithDescriptor:"])?
+    let library = metal_compile(device, request.run.spec.source, .Precise)?
+    defer Runtime.release(library)
+    let (pipeline, reflected) = reflected_pipeline(device, library, request.run.spec.entry, declared.view_of())?
+    defer Runtime.release(pipeline)
+    sample_usage(mut host.cost, memory_sample(host.memory), .Pipeline)?
+    let details = pipeline_details(host, pipeline, request.run.spec.source, request.run.spec.entry,
+        request.run.spec.threads, group)?
+    let resources = Vec.with_capacity<PassResource>(declared.len())
+    defer release_resources(move resources)
+    for i in 0..declared.len() {
+        resources.push(pass_resource(mut host, request.extent, declared[i], request.inputs[indices[i]])?)
+    }
+    submit_pass(device, pipeline, resources.view_of(), request.run.groups, group)?
+    let outputs = Vec.new<PassOutput>()
+    for resource in resources {
+        if !resource.writes { continue }
+        let role = output_role(request.run, resource.slot)
+        outputs.push(PassOutput { slot: resource.slot, role, bytes: read_output(resource)? })
+    }
+    let program = PassCheck { pipeline: details, declared, spec_digest: request.run.spec.digest() }
+    PassReport { program, reflected, groups: request.run.groups, peak_bytes: host.cost.peak, outputs }
+}

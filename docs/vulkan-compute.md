@@ -4,7 +4,7 @@ The [Blood executor](../pkg/gpu/vk_compute.blood) records storage uploads, depen
 
 ## Run the gas check
 
-Use Blood 0.0.26, the built [CLI](../pkg/cli/README.md) and Slang 2026.24.2 with SPIR-V validation on PATH. Start PowerShell 7 in a fresh directory. The host writes the exact UTF-8 bytes from the build plans and starts the compiler. These steps need no device.
+Use Blood 0.0.30, the built [CLI](../pkg/cli/README.md) and Slang 2026.24.2 with SPIR-V validation on PATH. Start PowerShell 7 in a fresh directory. The host writes the exact UTF-8 bytes from the build plans and starts the compiler. These steps need no device.
 
 ```powershell
 $ErrorActionPreference = 'Stop'

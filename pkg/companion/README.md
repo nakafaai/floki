@@ -1,8 +1,14 @@
 # Floki Live Companion
 
+## Open an offline plan
+
+Pick a name and use **Isolate** to see a single item without the camera or other geometry. A selected wall remains available with **Shell** off. Switch off **Cut** to see the full height of the object.
+
+[plan_document(plan, cut_m)](plan/panel.blood) returns a single self-contained HTML string with an interactive [drawing](plan/drawing.blood). The [plan guide](../../docs/scene-plan.md) covers the command and typed inputs. Source labels and the measurement record pass through the locked HTML package. The page uses native controls and CSS 3D without scripts, credentials, a session, an HTTP listener or an external resource. It carries the measured geometry and source identifiers. Share it only where those data are intended to go.
+
 Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-live-companion-viewport.md) Companion on IPv4 loopback. A [hub](hub.blood) owns one session incarnation, a bounded event history, a control lease and a retained exposure. A native producer publishes the image. An unconnected daemon can inspect a world but has no picture to serve.
 
-**Private experimental use only.** Blood 0.0.26 marks its TLS, JWT and cryptography pre-alpha and unaudited. This includes the WebSocket handshake. Keep credentials, keys and session files in a private local directory. Do not expose a server on another network or install a test root as system trust.
+**Private experimental use only.** Blood 0.0.30 marks its TLS, JWT and cryptography pre-alpha and unaudited. This includes the WebSocket handshake. TLS operations need the `tls.Tls` capability and JWT cryptography needs `crypto.Crypto`. The CLI preview root supplies `tls.Unaudited`, and the grant issuer supplies `crypto.Unaudited` locally. Keep credentials, keys and session files in a private local directory. Do not expose a server on another network or install a test root as system trust.
 
 ## Start a session
 
@@ -10,7 +16,7 @@ Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-li
 ./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only
 ```
 
-The readiness line reports the actual port. Every listener binds to `127.0.0.1`. Port zero requests a free port. The local inspector keeps the legacy routes usable without a grant on the default uncredentialed loopback profile. Grant-protected sessions require authentication for project data on every route.
+The readiness line reports the actual port. Every listener binds to `127.0.0.1`. Port zero requests a free port. On the default uncredentialed loopback profile, only `GET /` and `GET /health` use the local path. Session data, events, media, controls and agent reads require a grant, and issuing a grant closes the local path for every route. Grant-protected sessions require authentication for every session route.
 
 To enable TLS, provide a matching PEM chain and key. Use a leaf with a subject alternative name for `127.0.0.1` and provision the corresponding trust anchor in the test client. The daemon creates the specified grant file exclusively. A pre-existing file prevents startup.
 
@@ -28,21 +34,20 @@ The [issuer](grants.blood) signs grants using the operator-selected `ed25519` or
 
 ## Transport
 
-The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It rejects duplicate or conflicting headers, unrecognized authorities and unsupported request framing. Headers are limited to 16 KiB, JSON requests to 1 MiB and controls to 8 KiB. Use explicit Content-Length with JSON POSTs. A paused reader retains only its own cursor. The [G6 server](server.blood) keeps its finite compatibility harness for tests and existing embedders.
+The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It rejects duplicate or conflicting headers, unrecognized authorities and unsupported request framing. Headers are limited to 16 KiB, JSON requests to 1 MiB and controls to 8 KiB. Use explicit Content-Length with JSON POSTs. A paused reader retains only its own cursor. Unknown routes return 404.
 
 | Method and target | Response or operation |
 | --- | --- |
 | `GET /` | [Strict HTML dashboard](dashboard.blood) with hashed scripts and styles, no external assets or unsafe dynamic markup. |
 | `GET /health` | Readiness, session and revision. |
-| `POST /rpc` | Existing [JSON-RPC 2.0](rpc.blood) inspection, stepping, telemetry and feedback methods. |
-| `GET /events` | Persistent metadata-only SSE with replay. |
+| `POST /v1/session` | Exchange a grant bearer and CSRF proof for a session cookie. |
 | `GET /v1/sessions` | Authorized scope, revision, cursor, read-only state and optional stream origins. |
-| `GET /v1/s/{id}/snapshot` | Binary PNG, receipt and image digest. Returns 204 before publication. |
-| `GET /v1/s/{id}/media` | [Wire v1](../interop/README.md#media-records-v1) Config, Still and End records. HTTP/1.1 uses chunked transfer. |
-| `GET /v1/s/{id}/events` | SSE with a decimal `Last-Event-ID` or initial `?cursor=`. A gap emits `reset`. Describe the session again. |
-| `POST /v1/s/{id}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin` and `ticket` operations. |
+| `GET /v1/s/{session}/snapshot` | Binary PNG, receipt and image digest. Returns 204 before publication. |
+| `GET /v1/s/{session}/media` | [Wire v1](../interop/README.md#media-records-v1) Config, Still and End records. HTTP/1.1 uses chunked transfer. |
+| `GET /v1/s/{session}/events` | SSE with a decimal `Last-Event-ID` or initial `?cursor=`. A gap emits `reset`. Describe the session again. |
+| `POST /v1/s/{session}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin` and `ticket` operations. |
 
-The optional [stream listeners](stream_ports.blood) each have two workers and separate deadlines. Blood 0.0.26's TLS HTTP/1.1 reactor returns 501 on Upgrade. Use the advertised control origin for WebSocket and the media origin for HTTP/2. Neither optional service binds unless requested.
+The optional [stream listeners](stream_ports.blood) each have two workers and separate deadlines. Blood 0.0.30's TLS HTTP/1.1 reactor returns 501 on Upgrade. Use the advertised control origin for WebSocket and the media origin for HTTP/2. Neither optional service binds unless requested.
 
 - [WebSocket](websocket.blood) uses the same control path on `--control-port`. First request `{"op":"ticket"}` by authenticated POST. Offer `floki.v1` and the single-use 15-second ticket as the two subprotocols. Only `floki.v1` is echoed. The server verifies the stream authority and original page origin, declines all extensions, requires client masking and handles continuation, ping, pong and close.
 - [HTTP/2](h2_media.blood) requires TLS and negotiated `h2` on `--media-port`. The two bodyless GET routes serve snapshots and media. Each connection supports eight streams. Only send up to available flow credit. A receiver must release the credit after consuming the bytes.
@@ -52,7 +57,7 @@ The optional [stream listeners](stream_ports.blood) each have two workers and se
 
 For a validated world, [build the scene projection](companion.blood) and supply the matching session, revision and project digest. Use [MediaFrame.from_rgba](media.blood) for lossless RGBA input. The interop encoder writes PNG and Blood image checks the decoded dimensions and every byte. Publish with `Hub.publish`. Call `Hub.displayed` only after a trusted presentation. Reject late completions and increment the epoch across a seek. The [review panel](viewport_panel.blood) exposes intent events and a strict CSP. Chrome and live framebuffer parity are separate device work.
 
-With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomically and reads it back before publishing a pin. Existing G6 pins keep their original representation. A viewport pin requires an acknowledged frame and records its displayed exposure, full-image crop, digest, camera, author and source tick. The bounded [viewport index](viewport_index.blood) stores validated reference metadata in `<state>.viewport.json`. It keeps up to 128 evidence and replay records. Neither a reference nor a successful request establishes visual approval.
+With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomically and reads it back before publishing a pin. A viewport pin requires an acknowledged frame and records its displayed exposure, full-image crop, digest, camera, author and source tick. A pin without a framed exposure cannot prove a displayed exposure. The bounded [viewport index](viewport_index.blood) stores validated reference metadata in `<state>.viewport.json`. It keeps up to 128 evidence and replay records. Neither a reference nor a successful request establishes visual approval.
 
 [InputWatch](hot_reload.blood) watches the source directory through the native Blood watch backend. Overflow, invalidated handles and read failures force a rescan. The fallback uses a scheduled content check. The first watch scan must match the bytes loaded by the CLI. A detected change stops control, blocks writes and emits `invalidated` once. The existing producer remains intact until a replacement is validated. The watcher does not load arbitrary code.
 

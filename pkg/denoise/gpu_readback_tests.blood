@@ -1,0 +1,310 @@
+namespace floki_denoise
+
+priv fn rb_key(frame: u64) -> HistoryKey {
+    HistoryKey {
+        cut: 11, view: 0, epoch: 5, frame, tick: 1200 + frame * 4,
+        scene_digest: 0x55, light_digest: 0x66, shutter_stratum: 1,
+    }
+}
+
+priv fn rb_aov(pixels: u64, seed: u64) -> DenoiseAov {
+    let colors = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    let rng = floki_core.Seed { state: seed }
+    for _ in 0..pixels {
+        colors.push(floki_core.LinearRgb {
+            r: (0.42 + (rng.unit() - 0.5) * 0.3).to_f32(),
+            g: (0.34 + (rng.unit() - 0.5) * 0.3).to_f32(),
+            b: (0.26 + (rng.unit() - 0.5) * 0.3).to_f32(),
+        })
+    }
+    let variance = Vec.with_capacity<f32>(pixels)
+    for i in 0..pixels { variance.push(if i % 7 == 0 { 0.0 } else { 0.02 }) }
+    DenoiseAov {
+        color: colors,
+        albedo: .Some(Vec.filled<floki_math.Vec3>(pixels, floki_math.vec3(0.3, 0.5, 0.7))),
+        normal: .Some(Vec.filled<floki_math.Vec3>(pixels, floki_math.vec3(0.0, 0.0, 1.0))),
+        depth: .Some(Vec.filled<f32>(pixels, 9.0)),
+        motion: .Some(Vec.filled<floki_math.Vec2>(pixels, floki_math.Vec2 { x: 0.25, y: -0.5 })),
+        variance: .Some(variance),
+    }
+}
+
+priv fn rb_input(frame: DenoiseFrame, key: HistoryKey, seed: u64, guides: bool) -> TemporalInput {
+    let pixels = frame.width.to_u64() * frame.height.to_u64()
+    let aov = if guides { rb_aov(pixels, seed) } else { DenoiseAov { color: rb_aov(pixels, seed).color } }
+    TemporalInput {
+        frame, aov, key,
+        object_id: if guides { .Some(Vec.filled<u32>(pixels, 4u32)) } else { .None },
+    }
+}
+
+priv fn rb_push_color(mut bytes: Vec<u8>, color: floki_core.LinearRgb) {
+    bytes.push_u32_le(std.f32.to_bits(color.r))
+    bytes.push_u32_le(std.f32.to_bits(color.g))
+    bytes.push_u32_le(std.f32.to_bits(color.b))
+    bytes.push_u32_le(0)
+}
+
+priv fn rb_push_u64(mut bytes: Vec<u8>, value: u64) {
+    bytes.push_u64_le(value)
+}
+
+// Test fixture: serialize a CPU resolve result in the documented terminal
+// readback layout (final color records then final history records).
+priv fn rb_encode(plan: DenoiseGpuPlan, result: ResolveResult) -> Vec<u8> {
+    let pixels = plan.frame.width.to_u64() * plan.frame.height.to_u64()
+    let bytes = Vec.with_capacity<u8>(112 * pixels)
+    for i in 0..pixels { rb_push_color(mut bytes, result.color[i]) }
+    for i in 0..pixels {
+        rb_push_color(mut bytes, result.color[i])
+        rb_push_color(mut bytes, result.history.current_color[i])
+        let moments = result.history.moments[i]
+        bytes.push_u32_le(std.f32.to_bits(moments.mean))
+        bytes.push_u32_le(std.f32.to_bits(moments.second))
+        bytes.push_u32_le(0)
+        bytes.push_u32_le(0)
+        match result.history.normal {
+            .Some(normals) => {
+                rb_push_u64(mut bytes, std.f64.to_bits(normals[i].x))
+                rb_push_u64(mut bytes, std.f64.to_bits(normals[i].y))
+                rb_push_u64(mut bytes, std.f64.to_bits(normals[i].z))
+            },
+            .None => {
+                for _ in 0..6 { bytes.push_u32_le(0) }
+            },
+        }
+        match result.history.depth {
+            .Some(depths) => bytes.push_u32_le(std.f32.to_bits(depths[i])),
+            .None => bytes.push_u32_le(0),
+        }
+        bytes.push_u32_le(0)
+        bytes.push_u32_le(result.history.samples[i])
+        match result.history.object_id {
+            .Some(ids) => bytes.push_u32_le(ids[i]),
+            .None => bytes.push_u32_le(0),
+        }
+        bytes.push_u32_le(0)
+        bytes.push_u32_le(0)
+    }
+    bytes
+}
+
+priv fn rb_color_bits(a: floki_core.LinearRgb, b: floki_core.LinearRgb) -> bool {
+    a.r.to_bits() == b.r.to_bits() && a.g.to_bits() == b.g.to_bits() && a.b.to_bits() == b.b.to_bits()
+}
+
+priv fn rb_history_matches(a: TemporalHistory, b: TemporalHistory) -> bool {
+    if a.frame != b.frame || a.key != b.key || a.color.len() != b.color.len() ||
+        a.current_color.len() != b.current_color.len() || a.moments.len() != b.moments.len() ||
+        a.samples.len() != b.samples.len() {
+        return false
+    }
+    for i in 0..a.color.len() {
+        if !rb_color_bits(a.color[i], b.color[i]) || !rb_color_bits(a.current_color[i], b.current_color[i]) {
+            return false
+        }
+        let am = a.moments[i]
+        let bm = b.moments[i]
+        if am.mean.to_bits() != bm.mean.to_bits() || am.second.to_bits() != bm.second.to_bits() ||
+            a.samples[i] != b.samples[i] {
+            return false
+        }
+    }
+    match a.depth {
+        .Some(x) => {
+            let .Some(y) = b.depth else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i].to_bits() != y[i].to_bits() { return false } }
+        },
+        .None => if b.depth.is_some() { return false },
+    }
+    match a.normal {
+        .Some(x) => {
+            let .Some(y) = b.normal else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if x[i].x.to_bits() != y[i].x.to_bits() || x[i].y.to_bits() != y[i].y.to_bits() ||
+                    x[i].z.to_bits() != y[i].z.to_bits() {
+                    return false
+                }
+            }
+        },
+        .None => if b.normal.is_some() { return false },
+    }
+    match a.object_id {
+        .Some(x) => {
+            let .Some(y) = b.object_id else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+        },
+        .None => if b.object_id.is_some() { return false },
+    }
+    true
+}
+
+priv fn rb_check(plan: DenoiseGpuPlan, result: ResolveResult) -> bool fails { floki_core.FlokiError } {
+    let bytes = rb_encode(plan, result)
+    if bytes.len() != plan.readback_bytes() { return false }
+    let decoded = plan.decode(bytes.view_of())?
+    decoded.history.validate()?
+    if decoded.frame != result.frame || decoded.digest != result.digest { return false }
+    if !rb_history_matches(decoded.history, result.history) { return false }
+    for i in 0..result.color.len() {
+        if !rb_color_bits(decoded.color[i], result.color[i]) { return false }
+    }
+    true
+}
+
+priv fn rb_set_word(mut bytes: Vec<u8>, offset: u64, word: u32) {
+    bytes[offset] = (word & 0xff).to_u8()
+    bytes[offset + 1] = ((word >> 8) & 0xff).to_u8()
+    bytes[offset + 2] = ((word >> 16) & 0xff).to_u8()
+    bytes[offset + 3] = ((word >> 24) & 0xff).to_u8()
+}
+
+test "GPU readback decode matches CPU resolve across every stage combination" {
+    let frame = DenoiseFrame { width: 8, height: 6, samples: 4 }
+    let pixels = 48u64
+    for config in [
+        ResolveConfig {},
+        ResolveConfig { spatial_enabled: false },
+        ResolveConfig { temporal_enabled: false },
+        ResolveConfig { temporal_enabled: false, spatial_enabled: false },
+    ] {
+        let input = rb_input(frame, rb_key(20), 99, true)
+        let result = resolve_denoise(input, .None, config)?
+        let plan = gpu_denoise_plan(input, .None, config)?
+        assert rb_check(plan, result)?
+        let repeat = gpu_denoise_plan(input, .None, config)?
+        assert rb_check(repeat, result)?
+        assert plan.readback_bytes() == 112 * pixels
+    }
+    let config = ResolveConfig {}
+    let first_input = rb_input(frame, rb_key(20), 101, true)
+    let first = resolve_denoise(first_input, .None, config)?
+    let second_input = rb_input(frame, rb_key(21), 202, true)
+    let second = resolve_denoise(second_input, .Some(first.history.clone()), config)?
+    let plan = gpu_denoise_plan(second_input, .Some(first.history.clone()), config)?
+    assert second.temporal.accumulated_pixels > 0 && second.spatial.filtered_pixels > 0
+    assert rb_check(plan, second)?
+    let decoded = plan.decode(rb_encode(plan, second).view_of())?
+    assert decoded.history.key == .Some(second_input.key)
+    assert decoded.history.samples[10] >= 5
+    assert decoded.digest == second.digest
+    let repeat = plan.decode(rb_encode(plan, second).view_of())?
+    assert repeat.digest == decoded.digest
+}
+
+test "spatial bypass keeps identical color but changes the resolve digest" {
+    let frame = DenoiseFrame { width: 8, height: 4, samples: 2 }
+    let pixels = 32u64
+    let base = rb_input(frame, rb_key(8), 31, false)
+    let aov = DenoiseAov { color: base.aov.color.clone(), variance: .Some(Vec.filled<f32>(pixels, 0.0)) }
+    let input = TemporalInput { frame, aov, key: base.key }
+    let on = ResolveConfig { temporal_enabled: false, spatial_enabled: true }
+    let off = ResolveConfig { temporal_enabled: false, spatial_enabled: false }
+    let a = resolve_denoise(input, .None, on)?
+    let b = resolve_denoise(input, .None, off)?
+    assert a.color[0].r.to_bits() == b.color[0].r.to_bits() && a.spatial.filtered_pixels == 0
+    assert a.digest != b.digest
+    let plan_on = gpu_denoise_plan(input, .None, on)?
+    let out_on = plan_on.decode(rb_encode(plan_on, a).view_of())?
+    let plan_off = gpu_denoise_plan(input, .None, off)?
+    let out_off = plan_off.decode(rb_encode(plan_off, b).view_of())?
+    assert out_on.digest == a.digest && out_off.digest == b.digest && out_on.digest != out_off.digest
+    let changed_input = TemporalInput {
+        frame,
+        aov: DenoiseAov { color: base.aov.color.clone(), variance: .Some(Vec.filled<f32>(pixels, 0.02)) },
+        key: base.key,
+    }
+    let c = resolve_denoise(changed_input, .None, on)?
+    let plan_c = gpu_denoise_plan(changed_input, .None, on)?
+    let out_c = plan_c.decode(rb_encode(plan_c, c).view_of())?
+    assert out_c.digest == c.digest && out_c.digest != out_on.digest
+}
+
+test "GPU readback decoder rejects malformed color history and guide records" {
+    let frame = DenoiseFrame { width: 8, height: 4, samples: 2 }
+    let config = ResolveConfig {}
+    let input = rb_input(frame, rb_key(12), 55, true)
+    let result = resolve_denoise(input, .None, config)?
+    let plan = gpu_denoise_plan(input, .None, config)?
+    let good = rb_encode(plan, result)
+    let color_bytes = 16 * 32
+    assert (try plan.decode(good.slice(0, good.len() - 1).view_of())).err() ==
+        .Some(.Invalid { field: "denoise.gpu.readback.length" })
+    let extra = good.clone()
+    extra.push(0)
+    assert (try plan.decode(extra.view_of())).err() ==
+        .Some(.Invalid { field: "denoise.gpu.readback.length" })
+    let bad = good.clone()
+    rb_set_word(mut bad, 12, 1)
+    assert (try plan.decode(bad.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.padding" })
+    let nan = good.clone()
+    rb_set_word(mut nan, 0, 0x7fc00000)
+    assert (try plan.decode(nan.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.color" })
+    let negative = good.clone()
+    rb_set_word(mut negative, 0, std.f32.to_bits(-1.0))
+    assert (try plan.decode(negative.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.color" })
+    let oversized = good.clone()
+    rb_set_word(mut oversized, 0, std.f32.to_bits(1000000000.0))
+    assert (try plan.decode(oversized.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.color" })
+    for offset in [76u64, 88, 92, 28, 40, 44] {
+        let pad = good.clone()
+        rb_set_word(mut pad, color_bytes + offset, 1)
+        assert (try plan.decode(pad.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.padding" })
+    }
+    let mismatch = good.clone()
+    rb_set_word(mut mismatch, color_bytes, std.f32.to_bits(9.0))
+    assert (try plan.decode(mismatch.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.history" })
+    let history_pad = good.clone()
+    rb_set_word(mut history_pad, color_bytes + 12, 1)
+    assert (try plan.decode(history_pad.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.history" })
+    let zero_samples = good.clone()
+    rb_set_word(mut zero_samples, color_bytes + 80, 0)
+    assert (try plan.decode(zero_samples.view_of())).err() == .Some(.Invalid { field: "denoise.history.samples" })
+    let bad_moments = good.clone()
+    rb_set_word(mut bad_moments, color_bytes + 32, std.f32.to_bits(1.0))
+    rb_set_word(mut bad_moments, color_bytes + 36, 0)
+    assert (try plan.decode(bad_moments.view_of())).err() ==
+        .Some(.Invalid { field: "denoise.history.moments" })
+    let bad_normal = good.clone()
+    rb_set_word(mut bad_normal, color_bytes + 48, 0)
+    rb_set_word(mut bad_normal, color_bytes + 52, 0)
+    rb_set_word(mut bad_normal, color_bytes + 56, 0)
+    rb_set_word(mut bad_normal, color_bytes + 60, 0)
+    rb_set_word(mut bad_normal, color_bytes + 64, 0)
+    rb_set_word(mut bad_normal, color_bytes + 68, 0)
+    assert (try plan.decode(bad_normal.view_of())).err() ==
+        .Some(.Invalid { field: "denoise.history.normal" })
+    let bad_depth = good.clone()
+    rb_set_word(mut bad_depth, color_bytes + 72, std.f32.to_bits(1e13))
+    assert (try plan.decode(bad_depth.view_of())).err() == .Some(.Invalid { field: "denoise.history.depth" })
+
+    let minimal = rb_input(frame, rb_key(12), 55, false)
+    let min_result = resolve_denoise(minimal, .None, config)?
+    let min_plan = gpu_denoise_plan(minimal, .None, config)?
+    let min_good = rb_encode(min_plan, min_result)
+    for setup in 0..3 {
+        let bad = min_good.clone()
+        if setup == 0 { rb_set_word(mut bad, color_bytes + 72, std.f32.to_bits(1.0)) }
+        if setup == 1 { rb_set_word(mut bad, color_bytes + 48, 1) }
+        if setup == 2 { rb_set_word(mut bad, color_bytes + 84, 1) }
+        assert (try min_plan.decode(bad.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.history" })
+    }
+
+    let raw = ResolveConfig { temporal_enabled: false, spatial_enabled: false }
+    let raw_input = rb_input(frame, rb_key(12), 55, true)
+    let raw_result = resolve_denoise(raw_input, .None, raw)?
+    let raw_plan = gpu_denoise_plan(raw_input, .None, raw)?
+    let raw_good = rb_encode(raw_plan, raw_result)
+    for offset in [16u64, 20, 24, 32, 36, 72, 80, 84] {
+        let bad = raw_good.clone()
+        let word = if offset == 80 { 2u32 } else if offset == 84 { 3u32 } else { std.f32.to_bits(0.5) }
+        rb_set_word(mut bad, color_bytes + offset, word)
+        assert (try raw_plan.decode(bad.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.history" })
+    }
+    let raw_normal = raw_good.clone()
+    rb_set_word(mut raw_normal, color_bytes + 48, 1)
+    assert (try raw_plan.decode(raw_normal.view_of())).err() == .Some(.Invalid { field: "denoise.gpu.history" })
+}

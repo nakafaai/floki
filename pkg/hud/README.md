@@ -28,7 +28,7 @@
 [widgets.blood](widgets.blood) renders five complete widgets into `HudDrawList`:
 
 - `SettingsMenu`: multi-page Pause and Settings tree with live `KeyBindingMap` conflict detection and atomic swap.
-- `SubtitleQueue`: timed subtitle stack with speaker tags, LTR/RTL alignment, and WCAG high-contrast backing.
+- `SubtitleQueue`: timed subtitle stack with speaker tags, LTR/RTL alignment, and WCAG high-contrast backing. [Subtitle checkpoints](subtitles.blood) preserve the next entry ID across expiry. `SubtitleQueue.restore` checks capacity, increasing IDs and remaining durations before accepting entries.
 - `InteractionPrompt`: world-projected `[E]`, `[F]`, and `[Hold E]` prompts with hold-progress gauges.
 - `SmartphoneSmsUi`: diegetic phone frame, status bar, unread badge, clipped scrollable incoming/outgoing bubbles, timestamps, and animated 3-dot typing indicator.
 - `CctvMonitorOverlay`: camera feed label, deterministic 1 Hz REC blink indicator, SMPTE `HH:MM:SS:FF` timecode, scanline/static parameters, reticle brackets, and clipped terminal log output.
