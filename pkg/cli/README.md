@@ -26,6 +26,8 @@ export FLOKI_SDK="$(pwd)"
 ./floki film build starter --sdk "$FLOKI_SDK"
 ```
 
+The generated `FilmDeviceLive.encode` forwards the film host's picture callback to `floki_gpu.encode_windows_from`. Pin an SDK revision that supports this callback in both packages. An older driver that passes `DxEncodeFrames` needs the matching [film host adapter](../film_host/README.md).
+
 For Windows, select a trusted Floki checkout with `--sdk CHECKOUT` on both
 commands. Use Git with `clone --revision` support. The [SDK builder](film/sdk.blood)
 checks the external show against its own frozen lock. It requires the exact
