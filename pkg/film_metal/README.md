@@ -11,6 +11,7 @@ In a standalone Blood 0.0.30 application, pin each Git dependency to the same fu
 | Direct dependency | Git path | `allow_ffi` |
 | --- | --- | --- |
 | `floki_film_metal` | `pkg/film_metal` | `true` for forwarding to the executor |
+| `floki_film_pass` when constructing camera feeds | `pkg/film_pass` | omitted |
 | `floki_metal` | `pkg/metal` | `true` for the executor |
 | `floki_pass` | `pkg/pass` | omitted |
 | `floki_ink` | `pkg/ink` | omitted |
@@ -79,6 +80,28 @@ provide { floki_metal.PassHost } {
 The [session](../metal/README.md#reuse-a-device-across-sequences) checks permission at construction and opens the device and queue on the first valid submission. It retains at most 16 compatible pipelines. `stats.compiled` counts newly compiled and reflected programs, `reused` counts programs checked out from earlier submissions, and `resident` counts those currently retained. `peak_bytes` is the maximum accounted peak of completed frames. Each exposure starts with fresh attachments, geometry, sample history and plates. An invalid scene can be corrected before submission. A device-stage failure ends the take. The deferred close releases ownership on both success and failure.
 
 The [alternating take test](take_tests.blood) checks a half-pixel cut across a plate save, then a different plane with half the gate empty. It checks every color, parent, depth, sample slot and witness against the two geometries, verifies probe masks and rejects stale surfaces and plates.
+
+## Render secondary cameras
+
+Pass one [`CameraFeed`](../film_pass/README.md#render-a-mirror-or-camera-insert) per distinct camera slot after the probe in `take.render` or `floki_film_metal.render`. For example, with a receiver that reads slot 240, a full-size source canvas and the source camera's nonempty geometry, draw the insert and inspect both views.
+
+```blood
+let feeds = [floki_film_pass.CameraFeed {
+    slot: floki_ink.VISIBILITY_PLATE_BASE, source: move source, geometry: move geometry,
+}]
+let frame = take.render(scene, vis, true, probe, feeds)?
+let receiver = frame.samples(probe)?
+assert receiver.table_digest == vis.surfaces.digest()
+assert frame.feeds[0].samples.table_digest == feeds[0].geometry.surfaces.digest()
+```
+
+Use a nonempty probe in this example. Each `frame.feeds` entry owns its slot, camera and samples in source pixel coordinates, in input order. With an empty probe, the feeds still render and the list stays empty. Only the receiver returns color. Its closest depths, parent IDs, sample counts and triangle count stay separate from the producers.
+
+The [recorder](frame.blood) submits one sequence per exposure. The first GPU duration covers visibility for every view. The second covers ink, producer saves, receiver operations and staging. All views use the selected ray or compute path with independent attachments and tile histories. The saved textures stay on the GPU. Probed views read back their depth lanes, slots and evidence for [decoding](readback.blood). Budget for all views in the sequence.
+
+Supply fresh feeds on every call, including reads used only as alpha or luminance mattes. Missing, duplicate, extra or nested feeds and receiver writes to camera slots fail with `Invalid { at: .Surface }` before submission. A failed exposure never supplies a later plate. Run `blood --frozen test pkg/film_metal/camera_tests.blood --engine native --skip-tag hardware` for the [offline recording and readback checks](camera_tests.blood).
+
+The [camera hardware test](../film_gpu/README.md#render-independent-frames) checks the same receiver cut and source plane as Direct3D, two feeds supplied in reverse order, and both matte modes.
 
 ## Check a kernel
 

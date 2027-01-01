@@ -30,8 +30,10 @@ A Git consumer can pin `pkg/film_pass`, `pkg/ink` and `pkg/visibility` at one Fl
 Supply one [`CameraFeed`](camera.blood) per distinct camera slot read by the receiver. Each feed has a full-size source canvas and its own nonempty `Vis3dScene`. The receiver retains its aperture, projection and blend. Several blits or plate mattes can sample one view in the same frame.
 
 - Slots below `VISIBILITY_PLATE_BASE` belong to ordinary persistent plates. `INLINE_PICTURE_SLOT` requires an earlier save in the receiver. The intervening slots 240 through 254 require fresh camera feeds.
-- Missing, extra or duplicate producers and receiver writes to camera slots fail with `.CameraFeed`. A camera source must draw ink without saving or reading other plates. Standalone `validate_ink_scene` accepts no external feeds.
+- Missing, extra or duplicate producers and receiver writes to camera slots fail with `.CameraFeed`. A camera source must draw ink without saving or reading other plates.
 - The pass compiles the source at identity, appends the full-size save before planning coverage and submits the covered view. It reads the requested probe and clears that camera's visibility and tile history before binding the next view. Only a successful sequence reaches the receiver.
+
+Recorder authors call [`validate_ink_scene(width, height, scene, feeds)`](frame.blood) once per exposure. Omitting the slice disallows external reads. Both direct blits and alpha or luminance plate mattes count as reads. For each admitted source, use [`feed.compile(width, height)`](camera.blood) before building coverage with the feed's own geometry. Its final save is legal only inside that producer.
 
 With a covered receiver and a nonempty probe, `InkEvidence.feeds` contains one [`CameraEvidence`](camera.blood) per supplied feed in input order. Each records the slot, source camera and owned samples at the same rectangle in source pixels. The receiver's timing, counts and probe stay separate. With an empty probe, the feeds still render and the evidence list is empty. A plain receiver can use feeds without a probe.
 
