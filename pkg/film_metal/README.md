@@ -33,7 +33,7 @@ Propagate `floki_pass.MetalError` or handle it at the entry point. Run `blood --
 
 ## Verify a standalone client
 
-From the repository root, use the [Blood client generator](../../scripts/metal_client.blood) to place the [HD example](../../examples/metal/main.blood) and [tests](../../examples/metal/frame_tests.blood) outside the workspace. Use a published Git commit and a fresh destination. The generator copies only the example sources and writes the package manifest and lint settings. Blood fetches the libraries from Git.
+From the repository root, use the [Blood client generator](../../scripts/metal_client.blood) to place the [HD example](../../scripts/metal/main.blood) and [tests](../../scripts/metal/frame_tests.blood) outside the workspace. Use a published Git commit and a fresh destination. The generator copies only the example sources and writes the package manifest and lint settings. Blood fetches the libraries from Git.
 
 ```sh
 client="$(mktemp -d)/exposure"
