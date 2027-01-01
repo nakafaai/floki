@@ -22,7 +22,7 @@ A [layer grid](layer.blood) tracks normal motion on registered material charts. 
 
 ## Physical seam tearing
 
-Drape face normals in `mesh_wind` and blanket normal accumulation evaluate their triangle cross product in f32, matching the cloth GPU shaders and `ClothVec3.cross` bit for bit; do not route them through the f64-promoting `Vec3.cross` helper.
+Drape face normals in `mesh_wind` and blanket normal accumulation evaluate their triangle cross product in f32, matching the cloth GPU shaders and `ClothVec3.cross` bit for bit; do not route them through the f64-promoting `Vec3.cross` helper. The wind pressure speed uses the explicit left-associative f32 `cloth_dot_f32` helper for the same bit-exact CPU/GPU parity under Blood 0.0.29 instead of the f64-accumulating `Vec3.dot`.
 
 [`IpcCloth.step_tick`](ipc_cloth.blood) solves at 240 Hz. Every substep interpolates pins from their positions at the start of the tick. The solver checks the prescribed segment before the Newton solve, including motion between clear endpoints. If continuous collision detection cannot certify the full pin path, the tick fails with `ipc_cloth.pin_path`. The solver computes swept bounds and contact margins in binary64, then rounds the bounds outward for the binary32 [sort-and-sweep pass](../sim_core/broadphase.blood). The crossing count at tick boundaries computes fresh bounds from the current vertices.
 
