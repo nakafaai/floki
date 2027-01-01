@@ -119,7 +119,7 @@ At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line ad
 
 ### Drive the player from an agent
 
-Run `floki game build DIR`, then `floki game agent DIR [--level ID] [--seed N] [--record FILE] [--trace FILE]`. The CLI verifies the source, plan and native executable before opening a direct session. The [player](../player/README.md) reads one command per line. Start with `observe`, `list` or `find lobby`. Send `step 1 1` for one action or `step` for an empty tick. Finish with `quit` to keep requested recordings, or `cancel` to discard the session. File arguments must be distinct portable paths to new files under the project. Commands on standard input cannot name output files. This command requires a trusted local project and is unavailable in the offline job queue.
+Run `floki game build DIR`, then `floki game agent DIR [--level ID] [--seed N] [--record FILE] [--trace FILE]`. The CLI verifies the source, plan and native executable before opening a direct session. All play and replay commands launch that executable by its absolute path and resolve session files relative to the project, even when called from another directory. The [player](../player/README.md) reads one command per line. Start with `observe`, `list` or `find lobby`. Send `step 1 1` for one action or `step` for an empty tick. Finish with `quit` to keep requested recordings, or `cancel` to discard the session. File arguments must be distinct portable paths to new files under the project. Commands on standard input cannot name output files. This command requires a trusted local project and is unavailable in the offline job queue.
 
 ### Record and replay actions
 
@@ -418,6 +418,8 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan examples/room.json room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+
 ```sh
 ./floki probe examples/room.json
 ./floki catalog examples/room.json
@@ -428,6 +430,7 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 | Command | What it checks or returns |
 | --- | --- |
 | `probe WORLD` | Parse the world, validate each room and evaluate both cameras at the start of every shot. Return the ABI and counts of sets, parts and shots. |
+| `plan WORLD NEW.html [PART_INDEX TIME_NS CUT_M]` | Measure the dressed set at the requested time. Defaults are part 0, time 0 ns and a cut at world Y = 1.2 m. The output must be new. The JSON receipt includes a readback digest. |
 | `catalog WORLD` | List sets, generated props, lights, parts, shots and actors. Part indices start at zero. |
 | `scout WORLD PART_INDEX SHOT_ID` | Inspect the opening instant. Matrices use row-major order. Projected coordinates start at the top left. An off-screen point retains its coordinates. A point behind the camera has a null projection. |
 | `export-usda WORLD OUT.usda` | Write the [Floki USDA profile](../interop/usda.blood) and verify reconstruction from disk. Custom attributes retain the scene recipe. Arbitrary USD stages are outside this profile. |

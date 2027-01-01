@@ -12,6 +12,16 @@ Choose the rendering path by the question you need to answer.
 
 The [scene builder](scene_builder.blood) evaluates sine and cosine once per branch angle and reuses the pair for the branch base, reach and side direction. The [reference rasterizer](raster_ref.blood) uses the same standard operation for contact and shadow samples.
 
+## Measure a scene
+
+Use [shot_plan(world, part, t)](plan/world.blood) for a serialized room. Choose a zero-based part and an absolute time in that part. The plan uses the [same dressing pass](scene_builder.blood) as the renderer. It captures slab, trim, plank and prop instances before projection, including the individual pieces of each chair. Camera matrices come from the [shot camera pair](../cinema/cinema.blood). The path samples 17 instants through the last nanosecond of the shot, omitting repeated positions.
+
+The [calibration test](plan/world_tests.blood) checks the first prop against its known coordinates, then replaces it with a chair. The same logical ID now owns several solids. A second object with an identical name in the set fails admission. The inventory includes surface markings with a separate decal identity and excludes them from solid proximity checks. See [the plan guide](../../docs/scene-plan.md) for units, drawing controls and the scope of envelope checks.
+
+Call [SceneV2.plan()](plan/survey.blood) on an admitted exposure. Read `plan.sheet().items` for the actual world triangles, stable IDs, provider paths and world-axis bounds in metres. The motion line joins previous and current bounds centres only when every corner has history. Masked geometry stays in the inventory.
+
+For contact geometry, call `ScenePlan.new(title)?` and `plan.add_box(label, solid)?` with the same oriented solids used by the physics queries. Keep each returned slot for [plan.swing](plan/checks.blood). Call `plan.bearing(receiver, underside, tolerance_m)?` with the two original surface IDs. Inspect the signed gaps and edge margin even when a bearing fails. The continuous sweep reports a lower bound and a sampled witness in metres. The 49-point line is a drawing aid. See the [independent measurement tests](plan/survey_tests.blood).
+
 ## Build a scene for hardware exposure
 
 Use the scene from a Spindrift exposure directly. It includes the resolved foam weights and the horizontal drift used by the optical layer. The separate arrays let a host inspect the transport without reading a device buffer. The interval beginning at `foam_start` covers the pool, [breaking sheet](spindrift_lip.blood) and [spray](spindrift_spray.blood). It ends at `rock_start`. These liquid triangles set `texture_scale` to 240 per metre to resolve the direct highlights and the air films. The submerged pockets keep a smooth interface. The [sediment pass](spindrift_silt.blood) adjusts the bed material at gravel contacts before the shutter opens. It leaves the sunlight gain independent.
