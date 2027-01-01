@@ -92,12 +92,11 @@ The host must supply truthful decoder observations and independently approved ha
 
 ## Focused checks
 
-With Blood 0.0.30 and the locked packages available, select only the mux tests.
+With Blood 0.0.30 and the locked packages available, use the native CPU engine. The file tests need host effects and the long edit exceeds the VM's byte budget.
 
 ```sh
 blood --frozen check pkg/interop pkg/verify
-blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/interop/container/long_movie_tests.blood pkg/interop/container/mov_tests.blood --engine vm --timeout 90
-blood --frozen --read-only-store test pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood pkg/verify/mux_stream_tests.blood --engine native --timeout 90
+blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/interop/container/long_movie_tests.blood pkg/interop/container/mov_tests.blood pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood pkg/verify/mux_stream_tests.blood --engine native --timeout 90
 ```
 
 The [stream audit tests](../pkg/verify/mux_stream_tests.blood) exercise the production block loop on a logical 1 GiB plus 31 bytes. They count offsets and check the short tail without storing or hashing a full-length movie. Small MOV fixtures exercise actual file hashing, parser and PCM rereads, pair verification and receipt retries. Decoder callbacks in these tests are controlled inputs.
