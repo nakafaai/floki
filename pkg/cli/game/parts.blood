@@ -6,6 +6,7 @@ priv const GAME_COLLECTION_FILES: u64 = 16384
 priv const GAME_PART_SOURCE_BYTES: u64 = 64 * 1024 * 1024
 priv const GAME_CATALOG_BYTES: u64 = 8 * 1024 * 1024
 priv const GAME_CATALOG: str = "assets.index"
+priv const ASSET_STREAM_CHUNK_BYTES: u64 = 64 * 1024
 
 priv struct AssetPart {
     priv first: str
@@ -56,6 +57,56 @@ priv fn asset_catalog_encode(parts: [AssetPart]) -> Vec<u8> {
     out
 }
 
+priv fn asset_check_cancel_file(cancel_file: Option<str>) needs { std.sys.Fs } fails { GameAssetError } {
+    if cancel_file is .Some(path) {
+        let cancel = std.sys.Fs.exists(path) catch { _ => fail .Io { field: "cancel.file" } }
+        if cancel { fail .Invalid { field: "cook.cancelled" } }
+    }
+}
+
+// Read one stable regular file in fixed chunks and hash it in place. This keeps
+// cancellation responsive during large sources without allocating the file.
+priv fn asset_file_sha256(path: str, limit: u64, field: str, cancel_file: Option<str>)
+    -> str needs { std.sys.Fs } fails { GameAssetError } {
+    let before = std.sys.Fs.stat(path) catch { _ => fail .Io { field: field.clone() } }
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() ||
+        before.len == 0 || before.len > limit {
+        fail .Io { field: field.clone() }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .Io { field: field.clone() } }
+    let result = {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        let opened = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io { field: field.clone() } }
+        if opened != before { fail .Io { field: field.clone() } }
+        let hash = std.crypto.Sha256.new()
+        let buffer = std.bytes.Bytes.with_capacity(ASSET_STREAM_CHUNK_BYTES)
+        let offset: u64 = 0
+        while offset < before.len {
+            asset_check_cancel_file(cancel_file)?
+            let count = std.num.min(before.len - offset, ASSET_STREAM_CHUNK_BYTES)
+            buffer.clear()
+            let n = std.sys.Fs.read_at(fd, offset, count, mut buffer) catch {
+                _ => fail .Io { field: field.clone() },
+            }
+            if n != count || buffer.len() != count { fail .Io { field: field.clone() } }
+            hash.update(buffer.view_of())
+            offset += count
+        }
+        buffer.clear()
+        let extra = std.sys.Fs.read_at(fd, before.len, 1, mut buffer) catch {
+            _ => fail .Io { field: field.clone() },
+        }
+        if extra != 0 || !buffer.is_empty() { fail .Io { field: field.clone() } }
+        let at_end = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io { field: field.clone() } }
+        if at_end != opened { fail .Io { field: field.clone() } }
+        std.enc.hex_32(hash.finish())
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let after = std.sys.Fs.stat(path) catch { _ => fail .Io { field: field.clone() } }
+    if after != before { fail .Io { field: field.clone() } }
+    result
+}
+
 priv fn asset_verified_file(dir: str, leaf: str, limit: u64, expected: str)
     -> std.bytes.Bytes needs { std.sys.Fs } fails { GameAssetError } {
     let bytes = floki_verify.pack_read(std.path.join(dir, leaf), limit) catch {
@@ -88,44 +139,199 @@ priv fn asset_part_receipt(dir: str, expected: str) -> floki_title.AssetPackageR
     receipt
 }
 
-priv fn asset_write_verified(dir: str, name: str, bytes: [u8], digest: str)
-    needs { std.sys.Fs } fails { GameAssetError } {
-    std.sys.Fs.write_atomic(std.path.join(dir, name), bytes) catch {
-        _ => fail .Io { field: "part.write" },
+// Copy one authenticated reuse input in fixed chunks, hash both sides and keep
+// cancellation responsive without holding the archive in memory.
+priv fn asset_copy_verified(prev: str, name: str, mut output: AssetOutput, limit: u64, digest: str,
+    cancel_file: Option<str>) needs { std.sys.Fs } fails { GameAssetError } {
+    let field = "part.read.$name"
+    asset_check_cancel_file(cancel_file)?
+    let dest = std.path.join(asset_output_directory(output), name)
+    let source = std.path.join(prev, name)
+    let before = std.sys.Fs.stat(source) catch { _ => fail .Io { field: field.clone() } }
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() ||
+        before.len == 0 || before.len > limit {
+        fail .Io { field: field.clone() }
     }
-    let _ = asset_verified_file(dir, name, bytes.len, digest)?
+    let in_fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow) catch { _ => fail .Io { field: field.clone() } }
+    let copied = {
+        errdefer { std.sys.Fs.close_quiet(move in_fd) }
+        let opened = std.sys.Fs.stat_fd(in_fd) catch { _ => fail .Io { field: field.clone() } }
+        if opened != before { fail .Io { field: field.clone() } }
+        let out_fd = output.open_file(dest)?
+        let digest_copy = {
+            errdefer { std.sys.Fs.close_quiet(move out_fd) }
+            let hash = std.crypto.Sha256.new()
+            let buffer = std.bytes.Bytes.with_capacity(ASSET_STREAM_CHUNK_BYTES)
+            let offset: u64 = 0
+            while offset < before.len {
+                asset_check_cancel_file(cancel_file)?
+                let count = std.num.min(before.len - offset, ASSET_STREAM_CHUNK_BYTES)
+                buffer.clear()
+                let n = std.sys.Fs.read_at(in_fd, offset, count, mut buffer) catch {
+                    _ => fail .Io { field: field.clone() },
+                }
+                if n != count || buffer.len() != count { fail .Io { field: field.clone() } }
+                hash.update(buffer.view_of())
+                std.sys.Fs.write_all(out_fd, buffer.view_of()) catch {
+                    _ => fail .Io { field: "part.write" },
+                }
+                offset += count
+            }
+            buffer.clear()
+            let extra = std.sys.Fs.read_at(in_fd, before.len, 1, mut buffer) catch {
+                _ => fail .Io { field: field.clone() },
+            }
+            if extra != 0 || !buffer.is_empty() { fail .Io { field: field.clone() } }
+            let at_end = std.sys.Fs.stat_fd(in_fd) catch { _ => fail .Io { field: field.clone() } }
+            if at_end != opened { fail .Io { field: field.clone() } }
+            std.enc.hex_32(hash.finish())
+        }
+        std.sys.Fs.close(move out_fd) catch { _ => fail .Io { field: "part.write" } }
+        digest_copy
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    let after = std.sys.Fs.stat(source) catch { _ => fail .Io { field: field.clone() } }
+    if after != before { fail .Io { field: field.clone() } }
+    if copied != digest { fail .Invalid { field: "part.digest.$name" } }
+    asset_output_check_active(output)?
+    let written = asset_file_sha256(dest, before.len, field, cancel_file)?
+    if written != digest { fail .Invalid { field: "part.digest.$name" } }
 }
 
 // No cache entry supplies a filesystem path. The caller pins the prior
 // catalog, which pins each receipt, which in turn pins all of its siblings.
-priv fn asset_reuse_part(prev: str, dir: str, digest: str) needs { std.sys.Fs } fails { GameAssetError } {
+priv fn asset_reuse_part(prev: str, mut output: AssetOutput, digest: str, cancel_file: Option<str>)
+    needs { std.sys.Fs } fails { GameAssetError } {
     asset_check_root(prev)?
     let receipt = asset_part_receipt(prev, digest)?
-    let _ = asset_create_output(dir)?
     let docs = floki_title.ASSET_DOCUMENT_MAX_BYTES
     for (name, pin, limit) in [
         (ASSET_RECEIPT_NAME.clone(), digest.clone(), docs),
         (ASSET_LEDGER_NAME.clone(), receipt.ledger_sha256.clone(), docs),
         (ASSET_MANIFEST_NAME.clone(), receipt.manifest_sha256.clone(), docs),
-        (ASSET_FPAK_NAME.clone(), receipt.fpak_sha256.clone(), floki_title.ASSET_MAX_OUTPUT_BYTES),
+        (ASSET_FPAK_NAME.clone(), receipt.fpak_sha256.clone(), receipt.fpak_bytes),
     ] {
-        let bytes = asset_verified_file(prev, name, limit, pin)?
-        asset_write_verified(dir, name, bytes.view_of(), pin)?
+        asset_copy_verified(prev, name, mut output, limit, pin, cancel_file)?
     }
 }
 
-priv fn asset_create_output(dir: str) -> std.sys.FileId needs { std.sys.Fs } fails { GameAssetError } {
+priv struct AssetOutputFile {
+    priv path: str
+    priv id: std.sys.FileId
+}
+
+// Keep identities out of the portable catalog. Both freshly cooked and
+// reused parts belong to the same output until the catalog is published.
+priv struct AssetOutput {
+    priv root: str
+    priv id: std.sys.FileId
+    priv parts: Vec<std.sys.FileId> = []
+    priv files: Vec<AssetOutputFile> = []
+}
+
+priv fn asset_create_output(dir: str) -> AssetOutput needs { std.sys.Fs } fails { GameAssetError } {
     let parent = std.path.parent(dir) ?? ""
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io { field: "output.parent" } }
     }
     std.sys.Fs.create_dir_mode(dir, 0o755) catch { _ => fail .Io { field: "output.create" } }
-    game_directory_id(dir) catch { _ => fail .Io { field: "output.identity" } }
+    let id = game_directory_id(dir) catch { _ => fail .Io { field: "output.identity" } }
+    AssetOutput { root: dir.clone(), id }
 }
 
-priv fn asset_cleanup(dir: str, id: std.sys.FileId) needs { std.sys.Fs } {
-    let current: Option<std.sys.FileId> = try game_directory_id(dir)
-    if current == .Some(id) { std.sys.Fs.remove_tree(dir) ?? () }
+priv fn asset_output_directory(output: AssetOutput) -> str {
+    if output.parts.is_empty() { return output.root.clone() }
+    std.path.join(output.root, "part-${output.parts.len() - 1}")
+}
+
+priv fn asset_output_check_active(output: AssetOutput) needs { std.sys.Fs } fails { GameAssetError } {
+    if !game_package_directory_current(output.root, output.id) ||
+        (!output.parts.is_empty() &&
+            !game_package_directory_current(asset_output_directory(output), output.parts[output.parts.len() - 1])) {
+        fail .Invalid { field: "output.changed" }
+    }
+}
+
+priv fn asset_output_begin_part(mut output: AssetOutput) needs { std.sys.Fs } fails { GameAssetError } {
+    asset_output_check_active(output)?
+    let dir = std.path.join(output.root, "part-${output.parts.len()}")
+    std.sys.Fs.create_dir_mode(dir, 0o755) catch { _ => fail .Io { field: "output.create" } }
+    let id = game_directory_id(dir) catch { _ => fail .Io { field: "output.identity" } }
+    output.parts.push(id)
+    asset_output_check_active(output)?
+}
+
+priv fn AssetOutputFile.current(file: AssetOutputFile) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(file.path) catch { _ => return false }
+    stat.kind == .File && stat.nlink == 1 && stat.file_id() == .Some(file.id)
+}
+
+// Always write through the descriptor we created. A name already present
+// in the output belongs to someone else, even under a directory we made.
+priv fn AssetOutput.open_file(mut output: AssetOutput, path: str)
+    -> std.os.Fd needs { std.sys.Fs } fails { GameAssetError } {
+    asset_output_check_active(output)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644) catch {
+        _ => fail .Io { field: "output.write" },
+    }
+    errdefer { std.sys.Fs.close_quiet(move fd) }
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io { field: "output.identity" } }
+    let .Some(id) = stat.file_id() else { fail .Io { field: "output.identity" } }
+    let file = AssetOutputFile { path: path.clone(), id }
+    asset_output_check_active(output)?
+    if !file.current() { fail .Invalid { field: "output.changed" } }
+    output.files.push(move file)
+    move fd
+}
+
+priv fn asset_output_write(mut output: AssetOutput, path: str, bytes: [u8])
+    needs { std.sys.Fs } fails { GameAssetError } {
+    let fd = output.open_file(path)?
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd) catch { _ => fail .Io { field: "output.write" } }
+    if result.is_err() { fail .Io { field: "output.write" } }
+    asset_output_check_active(output)?
+}
+
+priv fn asset_entry_count(dir: str) -> u64 needs { std.sys.Fs } fails { GameAssetError } {
+    let listing = std.sys.Fs.list_lossless(dir) catch { _ => fail .Io { field: "output.list" } }
+    if !listing.invalid.is_empty() { fail .Invalid { field: "output.changed" } }
+    listing.entries.len()
+}
+
+// Revisit every completed part only at publication or rollback. The count
+// catches unexpected siblings that a recursive cleanup must never remove.
+priv fn asset_output_check_tree(output: AssetOutput) needs { std.sys.Fs } fails { GameAssetError } {
+    asset_output_check_active(output)?
+    let count = asset_entry_count(output.root)?
+    for i in 0..output.parts.len() {
+        let dir = std.path.join(output.root, "part-$i")
+        if !game_package_directory_current(dir, output.parts[i]) { fail .Invalid { field: "output.changed" } }
+        count += asset_entry_count(dir)?
+    }
+    if count != output.parts.len() + output.files.len() { fail .Invalid { field: "output.changed" } }
+    for file in output.files {
+        if !file.current() { fail .Invalid { field: "output.changed" } }
+    }
+    asset_output_check_active(output)?
+}
+
+priv fn asset_output_cleanup(output: AssetOutput) needs { std.sys.Fs } {
+    if (try asset_output_check_tree(output)).is_ok() { std.sys.Fs.remove_tree(output.root) ?? () }
+}
+
+priv fn asset_output_publish(mut output: AssetOutput, bytes: [u8], digest: str)
+    needs { std.sys.Fs } fails { GameAssetError } {
+    let pending = std.path.join(output.root, "assets.index.pending")
+    let catalog = std.path.join(output.root, GAME_CATALOG)
+    asset_output_check_tree(output)?
+    asset_output_write(mut output, pending, bytes)?
+    asset_output_check_tree(output)?
+    std.sys.Fs.rename(pending, catalog) catch { _ => fail .Io { field: "part.write" } }
+    let last = output.files.len() - 1
+    output.files[last].path = catalog
+    let _ = asset_verified_file(output.root, GAME_CATALOG, bytes.len(), digest)?
+    asset_output_check_tree(output)?
 }
 
 /// Include every transformation choice and the sorted logical paths in the key.
@@ -138,11 +344,10 @@ priv fn asset_part_key(options: GameAssetOptions, pipeline: str, files: [str])
     hash.update("${floki_cache.FpakCodec.name(options.codec)}/${options.chunk_size}/$route/")
     for path in files {
         let file = std.path.join(options.source_dir, path)
-        let raw = floki_verify.pack_read(file, floki_title.ASSET_MAX_FILE_BYTES) catch {
-            _ => fail .Io { field: "part.source" },
-        }
+        let digest = asset_file_sha256(file, floki_title.ASSET_MAX_FILE_BYTES, "part.source",
+            options.cancel_file)?
         hash.update("${path.len()}:$path")
-        hash.update(floki_verify.origin_digest(raw.view_of()))
+        hash.update(digest)
     }
     std.enc.hex_32(hash.finish())
 }
@@ -166,10 +371,7 @@ priv fn asset_next_part(root: str, files: [str], start: u64, limit: u64)
 }
 
 priv fn asset_check_cancel(options: GameAssetOptions) needs { std.sys.Fs } fails { GameAssetError } {
-    if options.cancel_file is .Some(path) {
-        let cancel = std.sys.Fs.exists(path) catch { _ => fail .Io { field: "cancel.file" } }
-        if cancel { fail .Invalid { field: "cook.cancelled" } }
-    }
+    asset_check_cancel_file(options.cancel_file)?
 }
 
 priv fn game_asset_pipeline(options: GameAssetOptions, pipeline: str)
@@ -181,15 +383,18 @@ priv fn game_asset_pipeline(options: GameAssetOptions, pipeline: str)
     let limit = options.part_files ?? floki_title.ASSET_MAX_FILES
     let end = asset_next_part(options.source_dir, files.view_of(), 0, limit)?
     if end == files.len() && options.part_files.is_none() && options.reuse_dir.is_none() {
-        let receipt = game_asset_part(options, pipeline, files.view_of())?
+        let output = asset_create_output(options.out_dir)?
+        errdefer { asset_output_cleanup(output) }
+        let receipt = game_asset_part(options, pipeline, files.view_of(), mut output)?
+        asset_output_check_tree(output)?
         return game_asset_report(options, receipt)
     }
     let previous = Vec.new<AssetPart>()
     if options.reuse_dir is .Some(root) {
         previous = asset_previous_parts(root, options.reuse_sha256)?
     }
-    let id = asset_create_output(options.out_dir)?
-    errdefer { asset_cleanup(options.out_dir, id) }
+    let output = asset_create_output(options.out_dir)?
+    errdefer { asset_output_cleanup(output) }
     let parts = Vec.new<AssetPart>()
     let start: u64 = 0
     let reused: u64 = 0
@@ -198,17 +403,15 @@ priv fn game_asset_pipeline(options: GameAssetOptions, pipeline: str)
         asset_check_cancel(options)?
         let batch = files[start..end]
         let key = asset_part_key(options, pipeline, batch)?
-        let part_dir = std.path.join(options.out_dir, "part-${parts.len()}")
+        asset_output_begin_part(mut output)?
         let pin = ""
         while prior < previous.len() && previous[prior].first < batch[0] { prior += 1 }
         if options.reuse_dir is .Some(root) && prior < previous.len() && previous[prior].sources == key {
             pin = previous[prior].receipt.clone()
-            asset_reuse_part(std.path.join(root, "part-$prior"), part_dir, pin)?
+            asset_reuse_part(std.path.join(root, "part-$prior"), mut output, pin, options.cancel_file)?
             reused += 1
         } else {
-            let local = options.clone()
-            local.out_dir = part_dir
-            let receipt = game_asset_part(local, pipeline, batch)?
+            let receipt = game_asset_part(options, pipeline, batch, mut output)?
             pin = receipt.digest()
         }
         if key != asset_part_key(options, pipeline, batch)? { fail .Invalid { field: "part.changed" } }
@@ -221,10 +424,34 @@ priv fn game_asset_pipeline(options: GameAssetOptions, pipeline: str)
     asset_check_cancel(options)?
     let raw = asset_catalog_encode(parts.view_of())
     let digest = floki_verify.origin_digest(raw.view_of())
-    asset_write_verified(options.out_dir, GAME_CATALOG, raw.view_of(), digest)?
+    asset_output_publish(mut output, raw.view_of(), digest)?
     let report = "floki.game.collection.v1\nok=true\npipeline=$pipeline\nassets=${files.len()}\n"
     report.push("parts=${parts.len()}\nreused=$reused\nindex_sha256=$digest\n")
     report
+}
+
+priv fn asset_fpak_range(dir: str, receipt: floki_title.AssetPackageReceipt, path: str,
+    offset: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { floki_core.FlokiError } {
+    let target = std.path.join(dir, ASSET_FPAK_NAME)
+    if receipt.fpak_bytes == 0 || receipt.fpak_bytes > floki_title.ASSET_MAX_OUTPUT_BYTES {
+        fail .Invalid { field: "part.archive" }
+    }
+    // The part can be truncated by another process. Authenticate one bounded
+    // descriptor read, then parse only the owned bytes that passed the digest.
+    let archive = floki_verify.pack_read(target, receipt.fpak_bytes) catch {
+        _ => fail .Invalid { field: "part.archive" },
+    }
+    let bytes = archive.view_of()
+    if bytes.len() != receipt.fpak_bytes || floki_verify.origin_digest(bytes) != receipt.fpak_sha256 {
+        fail .Invalid { field: "part.archive" }
+    }
+    let index = floki_cache.FpakIndex.open(bytes) catch {
+        _ => fail .Invalid { field: "part.index" },
+    }
+    floki_cache.FpakIndex.read_range(index, bytes, path, offset, size,
+        floki_cache.FPAK_DEFAULT_MAX_RAW_BYTES) catch {
+        _ => fail .Invalid { field: "part.range" },
+    }
 }
 
 /// Select one sorted path interval. The root digest authenticates every
@@ -234,6 +461,10 @@ pub fn read_game_asset_range(root: str, index_sha256: str, path: str, offset: u6
     if !floki_title.valid_asset_relative_path(path) || !floki_title.valid_sha256_hex(index_sha256) {
         fail .Invalid { field: "part.arguments" }
     }
+    let _ = std.u64.checked_add(offset, size) catch {
+        _ => fail .Invalid { field: "part.range" },
+    }
+    if size > floki_title.ASSET_MAX_OUTPUT_BYTES { fail .Invalid { field: "part.range" } }
     let parts = asset_previous_parts(root, index_sha256) catch { _ => fail .Invalid { field: "part.index" } }
     let low: u64 = 0
     let high = parts.len()
@@ -251,12 +482,7 @@ pub fn read_game_asset_range(root: str, index_sha256: str, path: str, offset: u6
         let dir = std.path.join(root, "part-$mid")
         asset_check_root(dir) catch { _ => fail .Invalid { field: "part.root" } }
         let receipt = asset_part_receipt(dir, part.receipt) catch { _ => fail .Invalid { field: "part.receipt" } }
-        let bytes = asset_verified_file(dir, ASSET_FPAK_NAME, receipt.fpak_bytes, receipt.fpak_sha256) catch {
-            _ => fail .Invalid { field: "part.archive" },
-        }
-        let index = floki_cache.FpakIndex.open(bytes.view_of()) catch { _ => fail .Invalid { field: "part.index" } }
-        return floki_cache.FpakIndex.read_range(index, bytes.view_of(), path, offset, size,
-            floki_cache.FPAK_DEFAULT_MAX_RAW_BYTES) catch { _ => fail .Invalid { field: "part.range" } }
+        return asset_fpak_range(dir, receipt, path, offset, size)?
     }
     fail .Invalid { field: "part.path" }
 }
