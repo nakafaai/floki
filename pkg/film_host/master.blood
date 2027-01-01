@@ -9,9 +9,10 @@ priv fn master_stream(spec: floki_film.FilmSpec, clock: floki_film_show.FilmCloc
 
 // Preserve the exact frame boundaries used by capture and resume. Subdivide
 // long exposures without resetting the digest of the original float samples.
-priv fn master_frame(fd: std.os.Fd, mut stream: floki_audio.WavStream, spec: floki_film.FilmSpec,
-    span: floki_core.IndexRange, expected: str) needs { std.sys.Fs, floki_film_show.FilmShow }
-    fails { floki_core.FlokiError, std.sys.IoError } {
+priv fn visit_frame_audio(spec: floki_film.FilmSpec, span: floki_core.IndexRange,
+    consume: floki_audio.Pcm -> () fails E) -> str needs { floki_film_show.FilmShow }
+    fails { floki_core.FlokiError, E } {
+    if span.start > span.end { fail .Invalid { field: "film.audio.span" } }
     let hash = std.crypto.Sha256.new()
     let start = span.start
     while start < span.end {
@@ -21,29 +22,57 @@ priv fn master_frame(fd: std.os.Fd, mut stream: floki_audio.WavStream, spec: flo
         if pcm.channels.to_u64() != spec.delivery.audio_channels || pcm.frames()? != frames {
             fail .Invalid { field: "film.audio.span" }
         }
-        stream.append(pcm)?
         floki_audio.update_pcm_digest(mut hash, pcm)?
-        std.sys.Fs.write_all(fd, stream.bytes())?
+        consume(pcm)?
         start = end
     }
-    if std.enc.hex_32(hash.finish()) != expected { fail .Invalid { field: "film.master.audio" } }
+    std.enc.hex_32(hash.finish())
+}
+
+// Emit the RIFF header once and each block alongside its unquantized samples.
+priv fn stream_master(move stream: floki_audio.WavStream, spec: floki_film.FilmSpec,
+    clock: floki_film_show.FilmClock, ledger: floki_film.FrameDigestLedger,
+    emit: ([u8], [f32]) -> () fails E) -> floki_audio.WavDigest
+    needs { floki_film_show.FilmShow } fails { floki_core.FlokiError, E } {
+    emit(stream.bytes(), [])?
+    for entry in ledger.entries {
+        let span = clock.frame_samples(entry.frame)?
+        let digest = visit_frame_audio(spec, span) { pcm =>
+            stream.append(pcm)?
+            emit(stream.bytes(), pcm.samples.view_of())?
+        }?
+        if digest != entry.audio_sha256 { fail .Invalid { field: "film.master.audio" } }
+    }
+    stream.finish()?
+}
+
+priv fn inspect_master<T>(path: str, length: u64, inspect: std.os.Fd -> T fails E) -> T
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, E } {
+    let before = std.sys.Fs.lstat(path)?
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() || before.len != length {
+        fail .Invalid { field: "film.master.readback" }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let result = {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "film.master.readback" } }
+        let value = inspect(fd)?
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "film.master.readback" } }
+        value
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.lstat(path)? != before { fail .Invalid { field: "film.master.readback" } }
+    result
 }
 
 priv fn check_master(path: str, expected: floki_audio.WavDigest)
     needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
-    let before = std.sys.Fs.lstat(path)?
-    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() || before.len != expected.bytes {
-        fail .Invalid { field: "film.master.readback" }
-    }
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    {
-        errdefer { let _ = try std.sys.Fs.close(move fd) }
-        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "film.master.readback" } }
+    inspect_master(path, expected.bytes) { fd =>
         let hash = std.crypto.Sha256.new()
         let buffer = std.bytes.Bytes.with_capacity(65536)
         let offset: u64 = 0
-        while offset < before.len {
-            let count = std.num.min(before.len - offset, 65536)
+        while offset < expected.bytes {
+            let count = std.num.min(expected.bytes - offset, 65536)
             buffer.clear()
             if std.sys.Fs.read_at(fd, offset, count, mut buffer)? != count {
                 fail .Invalid { field: "film.master.readback" }
@@ -51,12 +80,10 @@ priv fn check_master(path: str, expected: floki_audio.WavDigest)
             hash.update(buffer.view_of())
             offset += count
         }
-        if std.enc.hex_32(hash.finish()) != expected.wav_sha256 || std.sys.Fs.stat_fd(fd)? != before {
+        if std.enc.hex_32(hash.finish()) != expected.wav_sha256 {
             fail .Invalid { field: "film.master.readback" }
         }
-    }
-    std.sys.Fs.close(move fd)?
-    if std.sys.Fs.lstat(path)? != before { fail .Invalid { field: "film.master.readback" } }
+    }?
 }
 
 /// The caller has validated the contiguous ledger. Only publish after close
@@ -67,16 +94,15 @@ priv fn write_master(path: str, move stream: floki_audio.WavStream, spec: floki_
     let staging = "$path.partial"
     let fd = std.sys.Fs.open(staging, .CreateNew)?
     errdefer { let _ = try std.sys.Fs.remove(staging) }
-    {
+    let digest = {
         errdefer { let _ = try std.sys.Fs.close(move fd) }
-        std.sys.Fs.write_all(fd, stream.bytes())?
-        for entry in ledger.entries {
-            master_frame(fd, mut stream, spec, clock.frame_samples(entry.frame)?, entry.audio_sha256)?
-        }
+        let result = stream_master(move stream, spec, clock, ledger) { bytes, _ =>
+            std.sys.Fs.write_all(fd, bytes)?
+        }?
         std.sys.Fs.sync(fd, .Stable)?
+        result
     }
     std.sys.Fs.close(move fd)?
-    let digest = stream.finish()?
     check_master(staging, digest)?
     std.sys.Fs.rename(staging, path)?
     digest

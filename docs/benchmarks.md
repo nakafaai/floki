@@ -129,13 +129,13 @@ Every `helio` run reproduced the exact pinned `manifest.json` SHA-256 from [docs
 
 ## Host Scene Preparation Micro-Benchmarks (`blood bench -O3`)
 
-Measured with `blood --frozen --read-only-store bench` (`-O3`), isolating pure Blood host preparation (excluding shader compilation, GPU upload, ray traversal, and file encoding):
+These measurements predate the move from `floki_render` to `floki_cli`. The table uses the current benchmark names. `blood --frozen --read-only-store bench` measures host preparation only. Shader compilation, GPU upload, ray traversal and file encoding are excluded.
 
 | Benchmark | Source | Samples | Median / iter | p95 / iter | Peak RSS | Scope |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `floki_render.bench_spindrift_crest` | [spindrift_bench.blood](../pkg/render/spindrift_bench.blood) | 6 | 83.81 ms (`83,807,750 ns`) | 85.24 ms (`85,243,500 ns`) | 146.1 MiB | Build crest triangle stream, sunlight flux, and air volume at 2.00 s (`Spindrift.new()` hoisted) |
-| `floki_render.bench_cinder_scene` | [cinder_bench.blood](../pkg/render/cinder_bench.blood) | 5 | 193.99 ms (`193,992,200 ns`) | 225.91 ms (`225,907,600 ns`) | 163.7 MiB | Construct and release full wood/firebox geometry and 4,153,344-voxel medium at 2.20 s |
-| `floki_render.bench_rainlight_foliage` | [rainlight_bench.blood](../pkg/render/rainlight_bench.blood) | 5 | 1.38 ms (`1,375,400 ns`) | 1.38 ms (`1,383,200 ns`) | 10.6 MiB | Generate foliage mesh vertices and shading inputs at 1.65 s with reused buffer |
+| `floki_cli.bench_spindrift_crest` | [scene_bench.blood](../pkg/cli/film/scene_bench.blood) | 6 | 83.81 ms (`83,807,750 ns`) | 85.24 ms (`85,243,500 ns`) | 146.1 MiB | Build crest triangle stream, sunlight flux, and air volume at 2.00 s (`Spindrift.new()` hoisted) |
+| `floki_cli.bench_cinder_scene` | [scene_bench.blood](../pkg/cli/film/scene_bench.blood) | 5 | 193.99 ms (`193,992,200 ns`) | 225.91 ms (`225,907,600 ns`) | 163.7 MiB | Construct and release full wood/firebox geometry and 4,153,344-voxel medium at 2.20 s |
+| `floki_cli.bench_rainlight_foliage` | [scene_bench.blood](../pkg/cli/film/scene_bench.blood) | 5 | 1.38 ms (`1,375,400 ns`) | 1.38 ms (`1,383,200 ns`) | 10.6 MiB | Generate foliage mesh vertices and shading inputs at 1.65 s with reused buffer |
 
 ## Focused Native Parity and Oracle Suites (`--engine native --release`)
 
@@ -188,9 +188,9 @@ blood --frozen --read-only-store build floki_cli.main -o floki
 ./floki station-audit
 ./floki rain-audit
 ./floki helio out-helio
-blood --frozen --read-only-store bench pkg/render/spindrift_bench.blood --samples 6
-blood --frozen --read-only-store bench pkg/render/cinder_bench.blood --samples 5
-blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood --samples 5
+blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_spindrift_crest --samples 6
+blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_cinder_scene --samples 5
+blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_rainlight_foliage --samples 5
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test pkg/visibility pkg/gpu/visibility_parity_tests.blood --engine native --release --slowest 10
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test pkg/cloth_xpbd pkg/physics/cloth_xpbd_parity_tests.blood --engine native --release --slowest 10
 ```

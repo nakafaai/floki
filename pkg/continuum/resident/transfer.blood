@@ -1,0 +1,162 @@
+namespace floki_continuum
+
+// Separate signs make both accumulation order and overflow detection
+// independent of scheduling. The fault word is sticky across all ticks.
+priv const TRANSFER_KERNELS: str = """
+struct Node {
+    float ox, oy, oz, mass;
+    float vx, vy, vz;
+    uint tick;
+};
+
+#ifdef FLOKI_METAL
+#define POINTS device MpmGpuParticle* points [[buffer(6)]]
+#define COUNTS device atomic_uint* counts [[buffer(8)]]
+#define NODES device Node* nodes [[buffer(9)]]
+#define CLEAR kernel void sparse_clear(COUNTS, INDEX)
+#define SCATTER kernel void sparse_scatter(TILES, POINTS, FAULTS, COUNTS, INDEX)
+#define NORMALIZE kernel void sparse_normalize(POINTS, const device uint* counts [[buffer(8)]], NODES, INDEX)
+#define GATHER kernel void sparse_gather(TILES, POINTS, FAULTS, NODES, INDEX)
+#define ZERO(k) atomic_store_explicit(&counts[k], 0u, memory_order_relaxed)
+#define ADD(k,v,old) old = atomic_fetch_add_explicit(&counts[k], v, memory_order_relaxed)
+#else
+RWStructuredBuffer<MpmGpuParticle> points : register(u0);
+RWStructuredBuffer<uint> counts : register(u2);
+RWStructuredBuffer<Node> nodes : register(u3);
+#define CLEAR ENTRY(sparse_clear)
+#define SCATTER ENTRY(sparse_scatter)
+#define NORMALIZE ENTRY(sparse_normalize)
+#define GATHER ENTRY(sparse_gather)
+#define ZERO(k) counts[k] = 0u
+#define ADD(k,v,old) InterlockedAdd(counts[k], v, old)
+#endif
+
+// The caller bounds this compact list to 64 tiles. Resolve by full signed
+// coordinate. An absent tile rejects the run instead of dropping mass.
+uint locate(TILE_ARG int3 cell) {
+    int3 brick = int3(floor(float3(cell) / 8.0f));
+    int3 q = cell - 8 * brick;
+    uint count = tiles[0].count;
+    for (uint b = 0u; b < count; ++b) {
+        Tile tile = tiles[b];
+        if (all(brick == int3(tile.x,tile.y,tile.z)))
+            return b * 512u + uint(q.x + 8 * (q.y + 8 * q.z));
+    }
+    return ABSENT;
+}
+
+float3 spline(float f) {
+    float a = 1.5f - f, b = f - 1.0f, c = f - 0.5f;
+    return float3(0.5f*a*a, 0.75f-b*b, 0.5f*c*c);
+}
+
+CLEAR {
+    for (uint k = 0u; k < 7u; ++k) { ZERO(i * 7u + k); }
+}
+
+SCATTER {
+    Tile meta = tiles[0];
+    if (i >= meta.particles) return;
+    MpmGpuParticle p = points[i];
+    float3 pos = float3(p.px,p.py,p.pz) / meta.dx;
+    if (!all(isfinite(pos)) || any(abs(pos) > 32768.0f)) { REJECT(1u); return; }
+    int3 base = int3(floor(pos - 0.5f));
+    float3 f = pos - float3(base);
+    float3 wx = spline(f.x), wy = spline(f.y), wz = spline(f.z);
+#ifdef SOLIDS
+    MpmMat3 stress = mpm_tau(p, material(p.material_kind));
+    float scale = -4.0f * DT * p.volume0 / (meta.dx * meta.dx);
+    MpmMat3 affine = mpm_add(mpm_scale(mpm_c_of(p), p.mass), mpm_scale(stress, scale));
+#endif
+    for (int k = 0; k < 27; ++k) {
+        int3 q = int3(k % 3, k / 3 % 3, k / 9);
+        float w = wx[q.x] * wy[q.y] * wz[q.z];
+        if (w == 0.0f) continue;
+        uint n = locate(PASS_TILES base + q);
+        if (n == ABSENT) { REJECT(1u); return; }
+        float3 r = (float3(q) - f) * meta.dx;
+        float3 v = float3(p.vx,p.vy,p.vz);
+#ifdef SOLIDS
+        float3 momentum = p.mass * v + mpm_mul_vec(affine, r);
+#else
+        float3 delta = float3(dot(float3(p.c00,p.c01,p.c02), r),
+            dot(float3(p.c10,p.c11,p.c12), r), dot(float3(p.c20,p.c21,p.c22), r));
+        float3 momentum = p.mass * (v + delta);
+#endif
+        float4 value = float4(p.mass, momentum) * (w * 1048576.0f);
+        if (!all(isfinite(value)) || any(abs(value) >= 1073741824.0f)) { REJECT(2u); return; }
+        for (uint j = 0u; j < 4u; ++j) {
+            uint mag = uint(round(abs(value[j])));
+            if (mag == 0u) continue;
+            uint slot = 7u * n + j + (value[j] < 0.0f ? 3u : 0u);
+            uint prior;
+            ADD(slot, mag, prior);
+            if (prior > 1073741823u - mag) { REJECT(2u); }
+        }
+    }
+}
+
+NORMALIZE {
+    uint b = 7u * i;
+    uint mass = counts[b];
+    float3 v = float3(0,0,0);
+    if (mass > 0u) {
+        for (uint a = 0u; a < 3u; ++a) {
+            int net = int(counts[b + a + 1u]) - int(counts[b + a + 4u]);
+            v[a] = float(net) / float(mass);
+        }
+    }
+    Node n = {v.x, v.y, v.z, float(mass) / 1048576.0f, v.x,
+        v.y - (mass > 0u ? 9.81f * DT : 0.0f), v.z, points[0].tick + 1u};
+    nodes[i] = n;
+}
+
+GATHER {
+    Tile meta = tiles[0];
+    if (i >= meta.particles) return;
+    MpmGpuParticle p = points[i];
+    float3 pos = float3(p.px,p.py,p.pz) / meta.dx;
+    if (!all(isfinite(pos)) || any(abs(pos) > 32768.0f)) { REJECT(1u); return; }
+    int3 base = int3(floor(pos - 0.5f));
+    float3 f = pos - float3(base);
+    float3 wx = spline(f.x), wy = spline(f.y), wz = spline(f.z);
+    float3 pic = float3(0,0,0), flip = float3(p.vx,p.vy,p.vz);
+    float3 cx = pic, cy = pic, cz = pic;
+    for (int k = 0; k < 27; ++k) {
+        int3 q = int3(k % 3, k / 3 % 3, k / 9);
+        float w = wx[q.x] * wy[q.y] * wz[q.z];
+        if (w == 0.0f) continue;
+        uint idx = locate(PASS_TILES base + q);
+        if (idx == ABSENT) { REJECT(1u); return; }
+        Node n = nodes[idx];
+        float3 velocity = float3(n.vx,n.vy,n.vz);
+        pic += w * velocity;
+        flip += w * (velocity - float3(n.ox,n.oy,n.oz));
+        float3 d = (float3(q) - f) * (4.0f * w / meta.dx);
+        cx += velocity.x * d;
+        cy += velocity.y * d;
+        cz += velocity.z * d;
+    }
+    float3 v = pic + meta.flip * (flip - pic);
+    p.vx = v.x; p.vy = v.y; p.vz = v.z;
+    p.px += DT * v.x; p.py += DT * v.y; p.pz += DT * v.z;
+    p.c00 = cx.x; p.c01 = cx.y; p.c02 = cx.z;
+    p.c10 = cy.x; p.c11 = cy.y; p.c12 = cy.z;
+    p.c20 = cz.x; p.c21 = cz.y; p.c22 = cz.z;
+#ifdef SOLIDS
+    MpmMat3 step = mpm_add(mpm_identity(), mpm_scale(mpm_c_of(p), DT));
+    MpmMat3 trial = mpm_mul(step, mpm_f_of(p));
+    if (!(mpm_det(trial) > 1.0e-5f)) { REJECT(4u); return; }
+    MpmPlastic pl = return_map(trial, p);
+    if (!(mpm_det(pl.f) > 1.0e-5f)) { REJECT(4u); return; }
+    p.f00 = pl.f.m00; p.f01 = pl.f.m01; p.f02 = pl.f.m02;
+    p.f10 = pl.f.m10; p.f11 = pl.f.m11; p.f12 = pl.f.m12;
+    p.f20 = pl.f.m20; p.f21 = pl.f.m21; p.f22 = pl.f.m22;
+    p.jp = pl.jp;
+    p.plastic_strain += pl.plastic_inc;
+    p.flags |= pl.yielded;
+#endif
+    p.tick++;
+    points[i] = p;
+}
+"""

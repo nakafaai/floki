@@ -104,6 +104,8 @@ floki game play .
 
 Review and commit the consumer's `package.lock`. Edit the [starter](game/scaffold.blood) title, levels and movement in `rules/src/level.blood`. Run `blood --frozen test rules` to check the movement boundary. The executable adapter in `game/main.blood` passes that state to [the player](../player/README.md).
 
+Implement `Session.present` to supply the [picture, HUD and stereo samples](../player/README.md#drive-a-host). After building, run `floki game agent .` and send `frame`, `step_frame 1 1` and `quit` on separate lines. The starter moves one marker along a track. The first frame covers zero samples. The next covers 200 silent stereo frames. The title needs no device permissions.
+
 The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`. Keep links, native sources, foreign declarations and JSON files out of the project. The [scanner](game/source.blood) checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations. Use only a trusted workspace and review dependencies before executing code.
 
 | Command | What it does |
@@ -224,6 +226,10 @@ Run `floki proof replay escape --plan-sha256 SHA256` using that value in place o
 
 Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
+## Sparse continuum tests
+
+The [native device checks](continuum/device_tests.blood) exercise sparse liquid, solid and combustion endpoints outside the E01 and E02 catalog. With device access, run `blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood` after the frozen workspace check. On a CPU-only host, use `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/continuum` for the [plan controls](continuum/fixtures_tests.blood), [analytic transfer checks](continuum/oracle_tests.blood), [independent pressure solve](continuum/pressure_tests.blood) and [reverse transport](continuum/transport_tests.blood). The [continuum guide](../continuum/README.md#resident-sparse-continuum) describes field units, tolerances and the fixed allocation limits. Device failure controls require the matching [fault bits](../gpu/README.md) for missing support, overflow and excessive outgoing flux.
+
 ## Verify the swept collision query
 
 The [independent checks](swept/evidence_tests.blood) compare device pairs with an exhaustive search over 257 swept boxes and an analytic set of 50,001 pairs among 100,003 bodies. They compare safe fractions against a double-precision reference and known crossings, sample 513 points per trajectory, and reject corrupted readbacks with recomputed digests. The [hardware test](swept/device_tests.blood) also submits initial penetration and pair overflow. Both submissions must be rejected during readback.
@@ -286,6 +292,12 @@ and both source pins. On a reserved Windows or Apple silicon device, run
 The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
+
+## Measure film scene preparation
+
+The [host benchmarks](film/scene_bench.blood) time Cinder scene construction, Rainlight foliage generation and Spindrift crest preparation without opening a device. Timing stays in `floki_cli` so renderer consumers can build scenes without the benchmark harness.
+
+After `blood --frozen check`, run `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood` for all three. The [reproduction commands](../../docs/benchmarks.md#reproducing-these-cpu-measurements) select individual workloads and sample counts.
 
 ## Inspect a physics benchmark
 

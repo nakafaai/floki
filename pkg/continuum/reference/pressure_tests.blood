@@ -1,0 +1,582 @@
+namespace floki_continuum
+
+priv const MG_MAX_LEVELS: u32 = 3
+
+priv const MG_LINK_BITS: u32 = 10
+priv const MG_LINK_MASK: u32 = 1023
+priv const MG_NO_LINK: u16 = 1023
+priv const MG_SHELL_WEIGHT: f64 = 2.0 / 3.0
+priv const MG_JACOBI_OMEGA: f64 = 2.0 / 3.0
+priv const MG_COARSE_SCALE: f64 = 4.0
+priv const MG_COARSE_SWEEPS: u32 = 16
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct MgBrickLink {
+    priv neighbor_lo: u32
+    priv neighbor_hi: u32
+    priv crossing_mask: u32
+    priv level_flags: u32
+}
+
+priv fn mg_pack_links(slots: [u16; 6], crossing_mask: u32, level: u32) -> MgBrickLink {
+    let a = slots[0].to_u32() & MG_LINK_MASK
+    let b = slots[1].to_u32() & MG_LINK_MASK
+    let c = slots[2].to_u32() & MG_LINK_MASK
+    let d = slots[3].to_u32() & MG_LINK_MASK
+    let e = slots[4].to_u32() & MG_LINK_MASK
+    let f = slots[5].to_u32() & MG_LINK_MASK
+    MgBrickLink {
+        neighbor_lo: a | (b << MG_LINK_BITS) | (c << (MG_LINK_BITS * 2u32)),
+        neighbor_hi: d | (e << MG_LINK_BITS) | (f << (MG_LINK_BITS * 2u32)),
+        crossing_mask: crossing_mask & 0x0FFFu32,
+        level_flags: level,
+    }
+}
+
+/// Unpack one 10-bit neighbor tile slot for direction `dir` in 0..5.
+priv fn mg_unpack_link(link: MgBrickLink, dir: u32) -> u16 {
+    if dir < 3u32 {
+        ((link.neighbor_lo >> (dir * MG_LINK_BITS)) & MG_LINK_MASK).to_u16()
+    } else {
+        ((link.neighbor_hi >> ((dir - 3u32) * MG_LINK_BITS)) & MG_LINK_MASK).to_u16()
+    }
+}
+
+/// Build a packed `MgBrickLink` from a sparse list of neighbor slots (-1 = absent).
+priv fn mg_links_from_optional(neighbors: [i32; 6], crossing_mask: u32, level: u32) -> MgBrickLink {
+    let slots: [u16; 6] = [MG_NO_LINK, MG_NO_LINK, MG_NO_LINK, MG_NO_LINK, MG_NO_LINK, MG_NO_LINK]
+    for d in 0..6u64 {
+        let n = neighbors[d]
+        if n >= 0 && n < 1023 {
+            slots[d] = n.to_u16()
+        }
+    }
+    mg_pack_links(slots, crossing_mask, level)
+}
+
+/// Mathematical floor division by power of two, valid for negative coordinates.
+priv fn mg_floor_div_pow2(v: i32, shift: u32) -> i32 {
+    if shift == 0u32 { return v }
+    let s = shift.to_i32()
+    if v >= 0 { v >> s } else { -((((-v - 1) >> s)) + 1) }
+}
+
+priv fn mg_floor_div2(v: i32) -> i32 {
+    mg_floor_div_pow2(v, 1u32)
+}
+
+// Double-precision CPU oracle for the sparse 8x8x8 geometric multigrid.
+
+/// One sparse multigrid level: 512 cells per active brick on every level.
+priv struct MgLevel {
+    priv level: u32
+    priv h: f64
+    priv coords: Vec<BrickCoord>
+    priv active: Vec<u8>
+    priv p: Vec<f64>
+    priv b: Vec<f64>
+    priv r: Vec<f64>
+    priv index: Map<BrickCoord, u64>
+}
+
+priv fn mg_level_new(level: u32, dx: f64) -> MgLevel {
+    MgLevel {
+        level,
+        h: dx * std.f64.pow(2.0, level.to_f64()),
+        coords: Vec.new<BrickCoord>(),
+        active: Vec.new<u8>(),
+        p: Vec.new<f64>(),
+        b: Vec.new<f64>(),
+        r: Vec.new<f64>(),
+        index: Map.new<BrickCoord, u64>(),
+    }
+}
+
+priv fn mg_level_ensure_brick(mut lvl: MgLevel, coord: BrickCoord) -> u64 {
+    if lvl.index.lookup(coord) is .Some(idx) {
+        return idx
+    }
+    let idx = lvl.coords.len()
+    lvl.coords.push(coord)
+    for _ in 0..BRICK_VOXELS.to_u64() {
+        lvl.active.push(0u8)
+        lvl.p.push(0.0)
+        lvl.b.push(0.0)
+        lvl.r.push(0.0)
+    }
+    lvl.index.insert(coord, idx)
+    idx
+}
+
+/// Sparse hierarchy of 8x8x8 bricks with `max_levels` levels (2 or 3).
+priv struct MgHierarchy {
+    priv dx: f64
+    priv max_levels: u32
+    priv levels: Vec<MgLevel>
+}
+
+priv fn MgHierarchy.new(dx: f64, max_levels: u32) -> MgHierarchy fails { Error } {
+    if !std.f64.is_finite(dx) || dx <= 0.0 {
+        fail .InvalidParam { field: "mg_hierarchy.dx" }
+    }
+    if max_levels < 2u32 || max_levels > MG_MAX_LEVELS {
+        fail .InvalidParam { field: "mg_hierarchy.max_levels" }
+    }
+    let levels = Vec.with_capacity<MgLevel>(max_levels.to_u64())
+    for l in 0..max_levels.to_u64() {
+        levels.push(mg_level_new(l.to_u32(), dx))
+    }
+    MgHierarchy { dx, max_levels, levels: move levels }
+}
+
+priv fn MgHierarchy.ensure_ancestors(mut h: MgHierarchy, fine_coord: BrickCoord) {
+    for l in 0..h.levels.len() {
+        let shift = l.to_u32()
+        let bc = BrickCoord {
+            bx: mg_floor_div_pow2(fine_coord.bx, shift),
+            by: mg_floor_div_pow2(fine_coord.by, shift),
+            bz: mg_floor_div_pow2(fine_coord.bz, shift),
+        }
+        let _ = mg_level_ensure_brick(mut h.levels[l], bc)
+    }
+}
+
+priv fn mg_find_cell(level: MgLevel, ix: i32, iy: i32, iz: i32) -> Option<u64> {
+    let bx = floor_div_8(ix)
+    let by = floor_div_8(iy)
+    let bz = floor_div_8(iz)
+    match level.index.lookup(BrickCoord { bx, by, bz }) {
+        .Some(bi) => {
+            let lx = (ix - bx * 8).to_u64()
+            let ly = (iy - by * 8).to_u64()
+            let lz = (iz - bz * 8).to_u64()
+            .Some(bi * BRICK_VOXELS.to_u64() + lx + 8u64 * (ly + 8u64 * lz))
+        },
+        .None => .None,
+    }
+}
+
+/// Mark a fine voxel fluid or air and seed its right-hand side `b`.
+priv fn MgHierarchy.set_fine_cell(
+    mut h: MgHierarchy,
+    c: VoxelCoord,
+    fluid: bool,
+    rhs: f64,
+) -> () fails { Error } {
+    if !std.f64.is_finite(rhs) {
+        fail .NonFinite { field: "mg_hierarchy.rhs" }
+    }
+    let (bc, _) = voxel_to_brick_local(c)
+    h.ensure_ancestors(bc)
+    match mg_find_cell(h.levels[0], c.ix, c.iy, c.iz) {
+        .Some(idx) => {
+            h.levels[0].active[idx] = if fluid { 1u8 } else { 0u8 }
+            h.levels[0].p[idx] = 0.0
+            h.levels[0].b[idx] = if fluid { rhs } else { 0.0 }
+        },
+        .None => fail .InvalidParam { field: "mg_hierarchy.set_fine_cell" },
+    }
+}
+
+/// Propagate active fluid masks from fine level to every coarser level.
+priv fn MgHierarchy.build_coarse(mut h: MgHierarchy) {
+    for l in 1..h.levels.len() {
+        let fine_brick_count = h.levels[l - 1u64].coords.len()
+        for bi in 0..fine_brick_count {
+            let bc = h.levels[l - 1u64].coords[bi]
+            for li in 0..BRICK_VOXELS.to_u64() {
+                if h.levels[l - 1u64].active[bi * BRICK_VOXELS.to_u64() + li] == 0u8 { continue }
+                let lx = (li & 7u64).to_i32()
+                let ly = ((li >> 3u64) & 7u64).to_i32()
+                let lz = ((li >> 6u64) & 7u64).to_i32()
+                let gx = bc.bx * 8 + lx
+                let gy = bc.by * 8 + ly
+                let gz = bc.bz * 8 + lz
+                let cx = mg_floor_div2(gx)
+                let cy = mg_floor_div2(gy)
+                let cz = mg_floor_div2(gz)
+                let pbc = BrickCoord { bx: floor_div_8(cx), by: floor_div_8(cy), bz: floor_div_8(cz) }
+                let pbi = h.levels[l].index.lookup(pbc) ?? 0u64
+                let plx = (cx - pbc.bx * 8).to_u64()
+                let ply = (cy - pbc.by * 8).to_u64()
+                let plz = (cz - pbc.bz * 8).to_u64()
+                let pidx = pbi * BRICK_VOXELS.to_u64() + plx + 8u64 * (ply + 8u64 * plz)
+                h.levels[l].active[pidx] = 1u8
+            }
+        }
+    }
+}
+
+priv fn MgHierarchy.brick_count_at(h: MgHierarchy, level: u32) -> u64 {
+    h.levels[level.to_u64()].coords.len()
+}
+
+priv fn MgHierarchy.active_count_at(h: MgHierarchy, level: u32) -> u64 {
+    let count: u64 = 0
+    for a in h.levels[level.to_u64()].active {
+        if a != 0u8 { count += 1u64 }
+    }
+    count
+}
+
+priv fn mg_is_active_at(level: MgLevel, ix: i32, iy: i32, iz: i32) -> bool {
+    match mg_find_cell(level, ix, iy, iz) {
+        .Some(idx) => level.active[idx] != 0u8,
+        .None => false,
+    }
+}
+
+priv fn mg_p_at(level: MgLevel, ix: i32, iy: i32, iz: i32) -> f64 {
+    match mg_find_cell(level, ix, iy, iz) {
+        .Some(idx) => if level.active[idx] != 0u8 { level.p[idx] } else { 0.0 },
+        .None => 0.0,
+    }
+}
+
+priv fn mg_r_at(level: MgLevel, ix: i32, iy: i32, iz: i32) -> f64 {
+    match mg_find_cell(level, ix, iy, iz) {
+        .Some(idx) => if level.active[idx] != 0u8 { level.r[idx] } else { 0.0 },
+        .None => 0.0,
+    }
+}
+
+/// True when an active cell touches at least one inactive (air) face neighbor.
+priv fn mg_is_shell_at(level: MgLevel, ix: i32, iy: i32, iz: i32) -> bool {
+    if !mg_is_active_at(level, ix, iy, iz) { return false }
+    if !mg_is_active_at(level, ix + 1, iy, iz) { return true }
+    if !mg_is_active_at(level, ix - 1, iy, iz) { return true }
+    if !mg_is_active_at(level, ix, iy + 1, iz) { return true }
+    if !mg_is_active_at(level, ix, iy - 1, iz) { return true }
+    if !mg_is_active_at(level, ix, iy, iz + 1) { return true }
+    if !mg_is_active_at(level, ix, iy, iz - 1) { return true }
+    false
+}
+
+/// The `2/3` boundary shell weight for an active cell (1.0 for interior cells).
+priv fn mg_transfer_weight(level: MgLevel, ix: i32, iy: i32, iz: i32) -> f64 {
+    if mg_is_shell_at(level, ix, iy, iz) { MG_SHELL_WEIGHT } else { 1.0 }
+}
+
+/// Compute `r = b - (6 p - sum_nbr p)` at every active cell of one level.
+priv fn MgHierarchy.compute_residual_level(mut h: MgHierarchy, level: u32) {
+    let bi_count = h.levels[level.to_u64()].coords.len()
+    for bi in 0..bi_count {
+        let bc = h.levels[level.to_u64()].coords[bi]
+        for li in 0..BRICK_VOXELS.to_u64() {
+            let idx = bi * BRICK_VOXELS.to_u64() + li
+            if h.levels[level.to_u64()].active[idx] == 0u8 {
+                h.levels[level.to_u64()].r[idx] = 0.0
+                continue
+            }
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let ix = bc.bx * 8 + lx
+            let iy = bc.by * 8 + ly
+            let iz = bc.bz * 8 + lz
+            let p_c = h.levels[level.to_u64()].p[idx]
+            let b_c = h.levels[level.to_u64()].b[idx]
+            let sum =
+                mg_p_at(h.levels[level.to_u64()], ix + 1, iy, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix - 1, iy, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy + 1, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy - 1, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy, iz + 1) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy, iz - 1)
+            h.levels[level.to_u64()].r[idx] = b_c - (6.0 * p_c - sum)
+        }
+    }
+}
+
+/// One red-black Gauss-Seidel half sweep over cells with checkerboard parity `color`.
+priv fn MgHierarchy.smooth_gs_color(mut h: MgHierarchy, level: u32, color: u32) {
+    let bi_count = h.levels[level.to_u64()].coords.len()
+    for bi in 0..bi_count {
+        let bc = h.levels[level.to_u64()].coords[bi]
+        for li in 0..BRICK_VOXELS.to_u64() {
+            let idx = bi * BRICK_VOXELS.to_u64() + li
+            if h.levels[level.to_u64()].active[idx] == 0u8 { continue }
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let ix = bc.bx * 8 + lx
+            let iy = bc.by * 8 + ly
+            let iz = bc.bz * 8 + lz
+            let parity = ((ix + iy + iz) & 1).to_u32()
+            if parity != color { continue }
+            let sum =
+                mg_p_at(h.levels[level.to_u64()], ix + 1, iy, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix - 1, iy, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy + 1, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy - 1, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy, iz + 1) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy, iz - 1)
+            h.levels[level.to_u64()].p[idx] = (sum + h.levels[level.to_u64()].b[idx]) / 6.0
+        }
+    }
+}
+
+/// One damped Jacobi sweep with relaxation `omega` (2/3 is the 3D smoother optimum).
+priv fn MgHierarchy.smooth_jacobi(mut h: MgHierarchy, level: u32, omega: f64) {
+    let len = h.levels[level.to_u64()].p.len()
+    let next = Vec.filled<f64>(len, 0.0)
+    let bi_count = h.levels[level.to_u64()].coords.len()
+    for bi in 0..bi_count {
+        let bc = h.levels[level.to_u64()].coords[bi]
+        for li in 0..BRICK_VOXELS.to_u64() {
+            let idx = bi * BRICK_VOXELS.to_u64() + li
+            if h.levels[level.to_u64()].active[idx] == 0u8 { continue }
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let ix = bc.bx * 8 + lx
+            let iy = bc.by * 8 + ly
+            let iz = bc.bz * 8 + lz
+            let p_c = h.levels[level.to_u64()].p[idx]
+            let sum =
+                mg_p_at(h.levels[level.to_u64()], ix + 1, iy, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix - 1, iy, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy + 1, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy - 1, iz) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy, iz + 1) +
+                mg_p_at(h.levels[level.to_u64()], ix, iy, iz - 1)
+            let residual = sum + h.levels[level.to_u64()].b[idx] - 6.0 * p_c
+            next[idx] = p_c + omega * residual / 6.0
+        }
+    }
+    for idx in 0..len {
+        h.levels[level.to_u64()].p[idx] = next[idx]
+    }
+}
+
+/// Restrict the fine residual to the coarse right-hand side with `2/3` shell weights.
+priv fn MgHierarchy.restrict_from(mut h: MgHierarchy, fine_level: u32) {
+    let coarse_level = fine_level + 1u32
+    h.compute_residual_level(fine_level)
+    let bi_count = h.levels[coarse_level.to_u64()].coords.len()
+    for bi in 0..bi_count {
+        let bc = h.levels[coarse_level.to_u64()].coords[bi]
+        for li in 0..BRICK_VOXELS.to_u64() {
+            let idx = bi * BRICK_VOXELS.to_u64() + li
+            if h.levels[coarse_level.to_u64()].active[idx] == 0u8 {
+                h.levels[coarse_level.to_u64()].b[idx] = 0.0
+                h.levels[coarse_level.to_u64()].p[idx] = 0.0
+                continue
+            }
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let cx = bc.bx * 8 + lx
+            let cy = bc.by * 8 + ly
+            let cz = bc.bz * 8 + lz
+            let sum = 0.0
+            let wsum = 0.0
+            for dz in 0..2u64 {
+                for dy in 0..2u64 {
+                    for dx_i in 0..2u64 {
+                        let fx = cx * 2 + dx_i.to_i32()
+                        let fy = cy * 2 + dy.to_i32()
+                        let fz = cz * 2 + dz.to_i32()
+                        if mg_is_active_at(h.levels[fine_level.to_u64()], fx, fy, fz) {
+                            let w = mg_transfer_weight(h.levels[fine_level.to_u64()], fx, fy, fz)
+                            sum += w * mg_r_at(h.levels[fine_level.to_u64()], fx, fy, fz)
+                            wsum += w
+                        }
+                    }
+                }
+            }
+            let rhs_c = if wsum > 0.0 { MG_COARSE_SCALE * sum / wsum } else { 0.0 }
+            h.levels[coarse_level.to_u64()].b[idx] = rhs_c
+            h.levels[coarse_level.to_u64()].p[idx] = 0.0
+        }
+    }
+}
+
+/// Prolongate the coarse correction onto the fine level and add it with `2/3` shell weights.
+priv fn MgHierarchy.prolong_add_from(mut h: MgHierarchy, fine_level: u32) {
+    let coarse_level = fine_level + 1u32
+    let bi_count = h.levels[fine_level.to_u64()].coords.len()
+    for bi in 0..bi_count {
+        let bc = h.levels[fine_level.to_u64()].coords[bi]
+        for li in 0..BRICK_VOXELS.to_u64() {
+            let idx = bi * BRICK_VOXELS.to_u64() + li
+            if h.levels[fine_level.to_u64()].active[idx] == 0u8 { continue }
+            let lx = (li & 7u64).to_i32()
+            let ly = ((li >> 3u64) & 7u64).to_i32()
+            let lz = ((li >> 6u64) & 7u64).to_i32()
+            let fx = bc.bx * 8 + lx
+            let fy = bc.by * 8 + ly
+            let fz = bc.bz * 8 + lz
+            let cx = mg_floor_div2(fx)
+            let cy = mg_floor_div2(fy)
+            let cz = mg_floor_div2(fz)
+            let e_c = mg_p_at(h.levels[coarse_level.to_u64()], cx, cy, cz)
+            let weight = mg_transfer_weight(h.levels[fine_level.to_u64()], fx, fy, fz)
+            let add = weight * e_c
+            h.levels[fine_level.to_u64()].p[idx] += add
+        }
+    }
+}
+
+priv fn MgHierarchy.zero_p_level(mut h: MgHierarchy, level: u32) {
+    let len = h.levels[level.to_u64()].p.len()
+    for idx in 0..len {
+        h.levels[level.to_u64()].p[idx] = 0.0
+    }
+}
+
+/// Execute one geometric multigrid V-cycle on the active sparse hierarchy.
+priv fn MgHierarchy.v_cycle(mut h: MgHierarchy, pre_sweeps: u32, post_sweeps: u32, use_jacobi: bool) {
+    let n = h.levels.len()
+    if n == 0u64 { return }
+    for l in 0..(n - 1u64) {
+        if use_jacobi {
+            for _ in 0..pre_sweeps.to_u64() { h.smooth_jacobi(l.to_u32(), MG_JACOBI_OMEGA) }
+        } else {
+            for _ in 0..pre_sweeps.to_u64() {
+                h.smooth_gs_color(l.to_u32(), 0u32)
+                h.smooth_gs_color(l.to_u32(), 1u32)
+            }
+        }
+        h.restrict_from(l.to_u32())
+    }
+    let coarsest = (n - 1u64).to_u32()
+    for _ in 0..MG_COARSE_SWEEPS.to_u64() {
+        h.smooth_gs_color(coarsest, 0u32)
+        h.smooth_gs_color(coarsest, 1u32)
+    }
+    for step in 1..n {
+        let l = (n - 1u64 - step).to_u32()
+        h.prolong_add_from(l)
+        if use_jacobi {
+            for _ in 0..post_sweeps.to_u64() { h.smooth_jacobi(l, MG_JACOBI_OMEGA) }
+        } else {
+            for _ in 0..post_sweeps.to_u64() {
+                h.smooth_gs_color(l, 0u32)
+                h.smooth_gs_color(l, 1u32)
+            }
+        }
+    }
+}
+
+/// Squared L2 norm of the fine-level residual (recomputes the residual first).
+priv fn MgHierarchy.residual_norm_sq(mut h: MgHierarchy) -> f64 {
+    h.compute_residual_level(0u32)
+    let sum = 0.0
+    for i in 0..h.levels[0].r.len() {
+        let rv = h.levels[0].r[i]
+        sum += rv * rv
+    }
+    sum
+}
+
+/// Run `cycles` V-cycles and return the final fine squared residual norm.
+priv fn MgHierarchy.solve(
+    mut h: MgHierarchy,
+    cycles: u32,
+    pre_sweeps: u32,
+    post_sweeps: u32,
+    use_jacobi: bool,
+) -> f64 {
+    for _ in 0..cycles.to_u64() {
+        h.v_cycle(pre_sweeps, post_sweeps, use_jacobi)
+    }
+    h.residual_norm_sq()
+}
+
+test "multigrid V-cycle reduces sparse 3D Poisson residual by over 100x in 6 cycles and packs 2/3 shell weights" {
+    // Packed neighbor tile link round-trip with all six 10-bit slots and crossing bits.
+    let slots: [u16; 6] = [17, 42, 511, 1022, 0, 333]
+    let packed = mg_pack_links(slots, 0x0ABDu32, 2u32)
+    for d in 0..6u64 {
+        assert mg_unpack_link(packed, d.to_u32()) == slots[d]
+    }
+    assert mg_pack_links(slots, 0x0ABDu32, 2u32) == packed
+    assert (packed.crossing_mask & 0x0FFFu32) == 0x0ABDu32
+    let opt = mg_links_from_optional([-1, 3, -1, 7, -1, 1023], 0x15u32, 1u32)
+    assert mg_unpack_link(opt, 0u32) == MG_NO_LINK
+    assert mg_unpack_link(opt, 1u32) == 3u16
+    assert mg_unpack_link(opt, 3u32) == 7u16
+    assert mg_unpack_link(opt, 5u32) == MG_NO_LINK
+
+    // Build a 3x3x3 brick fluid cube spanning negative and positive coordinates (24^3 cells).
+    let lo: i32 = -8
+    let hi: i32 = 16
+    let h = MgHierarchy.new(0.1, 3u32)?
+    for iz in lo..hi {
+        for iy in lo..hi {
+            for ix in lo..hi {
+                let fx = ix.to_f64()
+                let fy = iy.to_f64()
+                let fz = iz.to_f64()
+                let rhs = std.f64.sin(fx * 0.41) * std.f64.cos(fy * 0.29) +
+                    0.6 * std.f64.sin(fz * 0.53 + 0.3) +
+                    0.25 * std.f64.cos((fx + fy + fz) * 0.77)
+                h.set_fine_cell(VoxelCoord { ix, iy, iz }, true, rhs)?
+            }
+        }
+    }
+    h.build_coarse()
+    assert h.brick_count_at(0u32) == 27
+    assert h.brick_count_at(1u32) == 8
+    assert h.brick_count_at(2u32) == 8
+    assert h.active_count_at(0u32) == 24u64 * 24u64 * 24u64
+    assert h.active_count_at(1u32) == 12u64 * 12u64 * 12u64
+    assert h.active_count_at(2u32) == 6u64 * 6u64 * 6u64
+
+    // Boundary shell cells carry 2/3 weight while interior cells carry 1.
+    assert std.f64.abs(mg_transfer_weight(h.levels[0], -8, 0, 0) - 2.0 / 3.0) < 1.0e-15
+    assert std.f64.abs(mg_transfer_weight(h.levels[0], 0, 0, 0) - 1.0) < 1.0e-15
+    assert mg_is_shell_at(h.levels[0], 15, 0, 0)
+    assert !mg_is_shell_at(h.levels[0], 0, 0, 0)
+
+    let r0 = h.residual_norm_sq()
+    assert r0 > 1.0
+    let r_after = h.solve(6u32, 2u32, 2u32, false)
+    let reduction = r0 / std.f64.max(r_after, 1.0e-300)
+    assert reduction > 100.0
+    assert r_after < r0 * 0.01
+
+    // Damped Jacobi smoother also converges strongly in the same budget.
+    let hj = MgHierarchy.new(0.1, 3u32)?
+    for iz in lo..hi {
+        for iy in lo..hi {
+            for ix in lo..hi {
+                let fx = ix.to_f64()
+                let fy = iy.to_f64()
+                let fz = iz.to_f64()
+                let rhs = std.f64.sin(fx * 0.41) * std.f64.cos(fy * 0.29) + 0.5 * std.f64.sin(fz * 0.53)
+                hj.set_fine_cell(VoxelCoord { ix, iy, iz }, true, rhs)?
+            }
+        }
+    }
+    hj.build_coarse()
+    let rj0 = hj.residual_norm_sq()
+    let rj1 = hj.solve(6u32, 2u32, 2u32, true)
+    assert rj0 / std.f64.max(rj1, 1.0e-300) > 20.0
+
+    // Prolongation of a uniform coarse correction applies 2/3 only on shell fine cells.
+    let hp = MgHierarchy.new(0.1, 2u32)?
+    let zero_i: i32 = 0
+    let eight_i: i32 = 8
+    for iz in zero_i..eight_i {
+        for iy in zero_i..eight_i {
+            for ix in zero_i..eight_i {
+                hp.set_fine_cell(VoxelCoord { ix, iy, iz }, true, 0.0)?
+            }
+        }
+    }
+    hp.build_coarse()
+    for bi in 0..hp.levels[1].coords.len() {
+        for li in 0..512u64 {
+            let idx = bi * 512u64 + li
+            if hp.levels[1].active[idx] != 0u8 { hp.levels[1].p[idx] = 1.0 }
+        }
+    }
+    hp.prolong_add_from(0u32)
+    // Fine cell (0,0,0) is a boundary shell cell and receives 2/3; (1,1,1) is interior and receives 1.
+    assert std.f64.abs(hp.levels[0].p[0] - 2.0 / 3.0) < 1.0e-12
+    let interior_local = 1u64 + 8u64 * (1u64 + 8u64 * 1u64)
+    assert std.f64.abs(hp.levels[0].p[interior_local] - 1.0) < 1.0e-12
+}
