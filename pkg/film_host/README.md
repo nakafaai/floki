@@ -1,6 +1,6 @@
 # Film host runtime
 
-`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. It owns `FilmParams`, exact rational shutter clocks, the `FilmShow` service seam, `FilmHost` validation and selection, the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification and the film binary CLI. It carries no show names, show data or authored plan JSON; a show package supplies one `FilmShow` layer and compiles with the host into one binary.
+`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. The [film direction package](../film_show/README.md) owns `FilmParams`, exact rational shutter clocks and `FilmShow`. The runtime owns `FilmHost` validation and selection, the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification and the film binary CLI. It carries no show names, show data or authored plan JSON; a show package supplies one `floki_film_show.FilmShow` layer and compiles with the host into one binary.
 
 ## Modules
 
@@ -8,9 +8,7 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 
 | Module | Responsibility |
 | --- | --- |
-| `params.blood` | `FilmParams` schema 1 with samples (default 32), optional explicit strata, seed (default 12743127), `floki_film.FilmStock` (default `.Natural`), denoise flag, display view (default `srgb`), preview width (960) and preview samples (8). Validation, canonical SHA-256 digest and `--set key=value` rules. |
-| `clock.blood` | `FilmClock` and `FilmInstant`: exact rational frame rate, 240 Hz tick and 48 kHz sample projection, centered shutter window `open=(360000-angle)/720000`, `close=(360000+angle)/720000`, per-phase midpoint `open+(2k+1)*(close-open)/(2n)`, and deterministic exposure and print seed derivation. |
-| `show.blood` | `FilmShow` service, the `FilmDevice` native seam and show-facing types: `FilmSceneCard`, `FilmExposure`, `FilmExposureRecord`, `FilmProofInput` and `FilmProofIssue`. |
+| `device.blood` | The runtime device service and completed exposure counters. |
 | `host.blood` | `FilmHost.load(preset, overrides)` validation order, `FilmShotPlan`, `FilmFramePlan`, reel lookup and contiguous selections for film, shot, reel, frame range and shard. |
 | `layout.blood` | CPU-only `--lint`, `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
 | `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
@@ -25,17 +23,17 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 
 ## Show boundary
 
-A show package implements `floki_film_host.FilmShow` with a Blood layer and provides it at the binary root:
+A show package implements `floki_film_show.FilmShow` with a Blood layer and provides it at the binary root:
 
 ```blood
-priv layer Film(state: ShowState): floki_film_host.FilmShow {
+priv layer Film(state: State): floki_film_show.FilmShow {
     fn spec(preset: str) -> floki_film.FilmSpec fails { floki_core.FlokiError } { .. }
     fn reels(spec: floki_film.FilmSpec) -> Vec<floki_film.ReelAssignment> fails { floki_core.FlokiError } { .. }
-    fn scenes(spec: floki_film.FilmSpec) -> Vec<floki_film_host.FilmSceneCard> fails { floki_core.FlokiError } { .. }
-    fn params(spec: floki_film.FilmSpec) -> floki_film_host.FilmParams fails { floki_core.FlokiError } { .. }
-    fn exposure(at: floki_film_host.FilmInstant) -> floki_film_host.FilmExposure fails { floki_core.FlokiError } { .. }
+    fn scenes(spec: floki_film.FilmSpec) -> Vec<floki_film_show.FilmSceneCard> fails { floki_core.FlokiError } { .. }
+    fn params(spec: floki_film.FilmSpec) -> floki_film_show.FilmParams fails { floki_core.FlokiError } { .. }
+    fn exposure(at: floki_film_show.FilmInstant) -> floki_film_show.FilmExposure fails { floki_core.FlokiError } { .. }
     fn audio(spec: floki_film.FilmSpec, span: floki_core.IndexRange) -> floki_audio.Pcm fails { floki_core.FlokiError } { .. }
-    fn proof(input: floki_film_host.FilmProofInput) -> Vec<floki_film_host.FilmProofIssue> fails { floki_core.FlokiError } { .. }
+    fn proof(input: floki_film_show.FilmProofInput) -> Vec<floki_film_show.FilmProofIssue> fails { floki_core.FlokiError } { .. }
 }
 
 priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_gpu.GpuHost } {
@@ -65,13 +63,13 @@ priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(ShowState {}), FilmDeviceLive } {
+    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(State {}), FilmDeviceLive } {
         floki_film_host.run(std.os.args().view_of())
     }
 }
 ```
 
-Blood forbids fetched external packages from holding `std.Unsafe`, so the consumer root package owns this small `FilmDeviceLive` layer that forwards the three admitted GPU calls (`expose_shutter_windows`, `compute_windows` and `encode_windows`). The host library owns all scene precomputation, shutter ordering, sensor accumulation, receipts, PNG readback, cache identity, delivery orchestration, container verification and mux policy without raw-memory access. The package manifest declares an empty `ffi` block so its hardware device tests can provide `std.Unsafe`; library APIs declare no `std.Unsafe` need.
+The native Windows implementation still needs raw access in `floki_gpu`. Blood 0.0.30 rejects that capability in fetched packages even when the binary entry provides it. Check the direction package independently with `blood --frozen check show` and `blood --frozen test show --engine native`. These commands exercise the author’s layer without proving a device build.
 
 `FilmHost.load` resolves the preset spec, rate, total frames, reels and reel plan, scene cards, show parameters, ordered `--set` overrides and per-shot samples and strata consistency. The effective strata are the explicit `FilmParams.strata` value when set, otherwise the shot's `shutter_samples`. Each frame plan pins the shot, exact tick and sample ranges, strata, per-stratum sample count, exposure seed, print seed, parameter digest and schema 2 `floki_film.CacheKey` with `params_sha256`.
 
@@ -112,7 +110,7 @@ The JSON files are written with atomic replacement and a trailing newline; the d
 
 ## Starter project and wrapper
 
-`floki film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace at the requested Floki revision: `workspace.blood`, `film/package.blood`, `film/main.blood`, `film/show.blood` and `README.md`. No plan JSON is generated. `floki film check DIR [--binary PATH]` scans the project structure and prints a JSON report; when the built binary exists it runs `--lint` and includes the captured output and exit code. `floki film build DIR` invokes the frozen compiler and publishes the new binary only on success. A standalone Git build still requires a GPU driver boundary compatible with the [Blood dependency rules](https://github.com/anomalyco/blood/blob/v0.0.30/.github/SECURITY.md). `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status.
+`floki film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace at the requested Floki revision: `workspace.blood`, `film/package.blood`, `film/main.blood`, `show/package.blood`, `show/direction.blood`, `show/direction_tests.blood`, `blood-lint.json` and `README.md`. No plan JSON is generated. `floki film check DIR [--binary PATH]` scans the project structure and prints a JSON report; when the built binary exists it runs `--lint` and includes the captured output and exit code. `floki film build DIR` invokes the frozen compiler and checks the source and lock digests again before publishing the new binary. A standalone Git build still requires a GPU driver boundary compatible with the [Blood dependency rules](https://github.com/anomalyco/blood/blob/v0.0.30/.github/SECURITY.md). `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status.
 
 ## Cache identity
 
@@ -123,7 +121,7 @@ The JSON files are written with atomic replacement and a trailing newline; the d
 Run focused CPU checks from the repository root:
 
 ```text
-blood --frozen test pkg/film_host/params_tests.blood pkg/film_host/clock_tests.blood pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood
+blood --frozen test pkg/film_show pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood
 blood --frozen test pkg/film/cache_tests.blood
 blood --frozen test pkg/cli/film/commands_tests.blood pkg/cli/film/build_tests.blood
 ```

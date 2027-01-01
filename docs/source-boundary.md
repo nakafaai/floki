@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. All 36 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Thirty-five packages have empty host capabilities. The film host and verifier declare only file and terminal access for their input, reports and delivery checks.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -41,9 +41,15 @@ The [film package](../pkg/film/package.blood) depends only on `floki_core` with 
 
 The [film_gpu package](../pkg/film_gpu/package.blood) is the Pure Blood generic film GPU session with `caps: []`. It provides the render-only `FilmGpuSession` and `FilmGpuHost` for `floki_ink.CompiledScene` opcode execution and RGBA8 readback (F1) plus visibility 3D BLAS/TLAS build, dispatch, sample and count readback and timing (F2) on Windows Direct3D 12. The generic HLSL kernels carry no show names or show-only passes, and the Metal ray-query visibility source is exposed through `floki_visibility`. The film GPU manifest grants `allow_ffi` on its existing `floki_gpu` dependency so the [Metal compiler checks](../pkg/film_gpu/metal/compile.blood) link the reviewed Objective-C runtime and Apple frameworks. They use the GPU package's existing typed services and add no selectors, callbacks or raw memory access. The film session still reports `Unavailable` off Windows. Direct dependencies are GPU, ink and visibility. See [pkg/film_gpu/README.md](../pkg/film_gpu/README.md).
 
+### Film direction library
+
+The [show package](../pkg/film_show/package.blood) has no host capabilities or FFI declarations. It depends only on the core, film, color and audio libraries. Scene descriptions and shutter instants cross this interface as typed values. The host owns the device lifecycle.
+
 ### Film host library
 
-The [film_host package](../pkg/film_host/package.blood) is the Pure Blood one-binary film runtime with `caps: []` and no raw-memory needs in its library APIs; its manifest declares an empty `ffi` block so package hardware tests can provide `std.Unsafe`. It owns `FilmParams`, exact rational shutter clocks, the `FilmShow` service seam, `FilmHost` validation and selection, the DXR `Painter` and capture orchestration, offline layout reports, frame rendering, cache identity, offline frame and delivery verification, hardware delivery encode/mux orchestration and the film binary CLI. It never imports show names, show data or authored plan JSON; a show package supplies one `FilmShow` layer and the consumer root declares a small `FilmDeviceLive` layer that holds `std.Unsafe` and `floki_gpu.GpuHost` to forward the admitted GPU calls (`expose_shutter_windows`, `compute_windows` and `encode_windows`), because Blood forbids fetched dependencies from holding `std.Unsafe`. It depends only on workspace libraries: core, film, GPU, render, color, denoise, audio, interop and verify. Delivery validates a verified render directory, encodes on Windows x64 NVIDIA NVENC hardware with `floki_gpu.encode_windows`, muxes MOV files through the generic `floki_interop.mux_movie` helper, verifies written containers with `floki_interop.verify_mov`, and publishes a new directory containing the movies plus canonical `ledger.json`, `manifest.json`, `receipt.json` and `delivery.json`; `--verify --deliver DIR` verifies that output offline. See [pkg/film_host/README.md](../pkg/film_host/README.md).
+The [film host](../pkg/film_host/README.md) consumes `FilmShow`, `FilmParams` and exact shutter clocks from the direction library. It owns frame selection, the DXR painter, capture, cache identity, receipts and delivery. The host and the [verifier](../pkg/verify/README.md) declare `caps: [.Fs, .Stdio]`. Both read artifacts and emit reports. Only their tests request environment access. A consuming project grants the host file and terminal access directly and grants the verifier the same access through the host. This does not grant capabilities to the show.
+
+The host library does not request raw memory. Its empty FFI block admits local hardware tests. The Windows application supplies the device layer, but this cannot authorize raw memory inside a fetched dependency. Blood 0.0.30 rejects the current GPU dependency in an external device build. A local Windows device run uses NVENC, the [MOV muxer](../pkg/interop/README.md) and offline verification before publishing the movies and delivery records.
 
 ### Windows desktop host
 
