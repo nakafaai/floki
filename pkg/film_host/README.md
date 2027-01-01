@@ -4,13 +4,15 @@
 
 ## Modules
 
+The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmExposure`. The host passes it directly to the [GPU transfer planner](../gpu/film.blood) for each strip.
+
 | Module | Responsibility |
 | --- | --- |
-| `params.blood` | `FilmParams` schema 1: samples (default 32), optional explicit strata, seed (default 12743127), `FilmStock` (default `.Natural`), denoise flag, display view (default `srgb`), preview width (960) and preview samples (8). Validation, canonical SHA-256 digest and `--set key=value` rules. |
+| `params.blood` | `FilmParams` schema 1 with samples (default 32), optional explicit strata, seed (default 12743127), `floki_film.FilmStock` (default `.Natural`), denoise flag, display view (default `srgb`), preview width (960) and preview samples (8). Validation, canonical SHA-256 digest and `--set key=value` rules. |
 | `clock.blood` | `FilmClock` and `FilmInstant`: exact rational frame rate, 240 Hz tick and 48 kHz sample projection, centered shutter window `open=(360000-angle)/720000`, `close=(360000+angle)/720000`, per-phase midpoint `open+(2k+1)*(close-open)/(2n)`, and deterministic exposure and print seed derivation. |
 | `show.blood` | `FilmShow` service, the `FilmDevice` native seam and show-facing types: `FilmSceneCard`, `FilmExposure`, `FilmExposureRecord`, `FilmProofInput` and `FilmProofIssue`. |
 | `host.blood` | `FilmHost.load(preset, overrides)` validation order, `FilmShotPlan`, `FilmFramePlan`, reel lookup and contiguous selections for film, shot, reel, frame range and shard. |
-| `layout.blood` | CPU-only `--lint`, `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `FilmScene.transfer` lower bounds. |
+| `layout.blood` | CPU-only `--lint`, `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
 | `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
 | `capture.blood` | Offline optics admission, Windows DXR `expose_shutter_windows` capture, development receipt, PNG write with immediate decode readback. |
 | `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
@@ -79,7 +81,7 @@ The film binary owns all runtime commands. Exit codes are 0 success, 1 findings 
 
 - `--lint [--preset P] [--set K=V ...]`: CPU only; validates the show contract and prints a JSON lint report.
 - `--params [--preset P] [--set K=V ...]`: effective parameters and digests. Valid keys are `samples`, `strata` (`auto` or 1..16), `seed`, `stock`, `denoise`, `view`, `preview_width` and `preview_samples`. Invalid keys or values exit 2.
-- `--dump-layout [--preset P] [--set K=V ...]`: scene cards, shot and frame plans, cache keys and `FilmScene.transfer` lower bounds per shot exposure.
+- `--dump-layout [--preset P] [--set K=V ...]` reports scene cards, shot and frame plans, cache keys and `floki_gpu.film_transfer` lower bounds per shot exposure.
 - `--still FRAME [--width W] [--out FILE] [--optics DIR] --enable-hardware INDEX`: persist one PNG at the delivery aspect plus a sibling receipt JSON and print a still report. The sample budget comes from `--set samples`.
 - `--stills FIRST COUNT --out DIR [--width W] [--optics DIR] --enable-hardware INDEX`: persist `frame-NNNNNN.png`, `frame-NNNNNN.json` and `ledger.json` for a contiguous range. The sample budget comes from `--set samples`.
 - `--preview [FRAME] [--out FILE] [--optics DIR] --enable-hardware INDEX`: render one preview using the parameter preview width and preview sample budget.

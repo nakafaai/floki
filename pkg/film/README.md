@@ -2,9 +2,18 @@
 
 `floki_film` is the zero-host-capability (`caps: []`) Pure Blood library for the generic Floki film pipeline. It defines the show-neutral film specification, validation rules, frame schedule, reel bindings, receipts, delivery manifest and frame digest ledger that host commands and consumer film binaries share. Film content stays in Blood packages; JSON is only a generated plan and receipt encoding, never the authoring source.
 
-## Scope in this milestone
+## Author a physical scene
 
-This slice contains the stable contract foundation:
+Build a [`FilmScene`](scene.blood) for each shutter instant. The [package](package.blood) depends only on `floki_core` and grants no host capabilities. Scene construction and validation need no device or FFI.
+
+- Set `FilmLens` with an orthonormal basis, focus distance and aperture radius in metres. Supply three `FilmVertex` values per `FilmTriangle`, with outward unit normals and linear colour.
+- Choose a [`FilmSurface`](material.blood) and use one-based finish and neighbouring face indices. Zero leaves the reference unbound. The shared `FilmFinish` catalog, vertex `FilmContact` fractions and `FilmWeather` describe surface layers. For a patterned surface, `FilmRelief` can follow the original coordinates in `FilmRest`.
+- Fill `FilmVolume` in X-fastest order with three radiance channels and extinction per metre. Set the sun, sky and local `FilmLamp` sources. Use `FilmSky` for cloud cover.
+- Select `FilmLighting` on the scene. The host chooses `FilmStock` separately for the print.
+
+Call `scene.valid()` to check the physical inputs and references. The [GPU transfer check](../gpu/film.blood) also checks the camera's lamp capacity, strip dimensions, sample limits and memory budget. The [scene tests](scene_tests.blood) construct a complete exposure and exercise invalid inputs and numeric codes.
+
+## Film contract
 
 - **FilmSpec, ShotSpec, DeliverySpec (`spec.blood`):** schema version, film identity, delivery raster and rational frame rate, audio channel count, and ordered half-open shot ranges with shutter settings.
 - **Validation (`FilmSpec.validate`):** returns typed `FilmIssue` records for schema, identity, rate, extent, channel count, shot order, duplicate shot IDs, overflow, and shutter limits. No file, device, or host access.
