@@ -63,7 +63,7 @@ The hub and GPU workers have separate failure domains. The producer owns thread-
 
 ## Repository map
 
-Names below locate responsibilities. Entries marked `+` are planned after C1. The show repository is now `nakafaai/neneksukahati`. Keep the existing `studio_*` package identities through migration. A title substitutes its own slug and dependency pins.
+Names below locate responsibilities. Entries marked `+` are planned after C1. The show repository is `nakafaai/neneksukahati`. Resolve show packages from the workspace at the pinned revision. A title substitutes its own slug and dependency pins.
 
 ```text
 repos/
@@ -85,7 +85,7 @@ repos/
       gpu/{driver,dx_frame_video_encode,dx_encode_packet,apple_stream,apple_stream_write}.blood
       + gpu/{video_receipt,viewport_tap}.blood  + verify/viewport_properties_tests.blood
       mobile_web/{web_host,wasm_entry,exporter}.blood
-  neneksukahati/                         formerly studio/
+  neneksukahati/
     workspace.blood  package.lock  shows/sukahati/{assets,references,seasons/s01}/
     engine/{story_contract,directing,stage,casting,locations,prefabs,wardrobe}/
     engine/{character,entities,manifestations,world_props,world_nature}/
@@ -101,7 +101,7 @@ repos/
     pkg/player/{package,main}.blood
     pkg/playtest/{package,main,companion}.blood
   sukahati/                              independent public consumer
-    studio.sha  workspace.blood  package.lock  studio/  blood/{parlor,browser}/
+    neneksukahati.sha  workspace.blood  package.lock  neneksukahati/  blood/{parlor,browser}/
     native/  src/scene/  scripts/  tests/  assets/room/
 ```
 
