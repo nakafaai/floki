@@ -1,0 +1,142 @@
+namespace floki_gpu
+
+// Both visibility and the spectral continuation use the same closest-hit
+// query. All primitives are opaque to traversal. The shader handles each
+// dielectric interface after traversal has committed the closest facet.
+priv fn film_path_trace_source() -> str {
+    """
+    struct FilmHit {
+        uint row;
+        float distance;
+        float2 bary;
+        float3 radiance;
+    };
+
+    FilmHit filmTrace(float3 origin, float3 axis, float nearT, uint optics) {
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = axis;
+        ray.TMin = nearT;
+        ray.TMax = 1000000.0f;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(scene, RAY_FLAG_NONE, 255u, ray);
+        q.Proceed();
+        FilmHit hit;
+        hit.row = 0u;
+        hit.distance = ray.TMax;
+        hit.bary = float2(0.0f);
+        hit.radiance = asfloat(source[8].xyz);
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            uint primitive = q.CommittedPrimitiveIndex();
+            if (primitive < source[1].w) {
+                hit.row = ${FILM_PATH_HEADER_ROWS}u + primitive * ${FILM_PATH_TRIANGLE_ROWS}u;
+                hit.distance = q.CommittedRayT();
+                hit.bary = q.CommittedTriangleBarycentrics();
+            }
+        }
+        // A disk competes with the closest mesh hit on every segment.
+        [loop] for (uint i = 0u; i < source[8].w; ++i) {
+            uint row = optics + ${FILM_PATH_DIELECTRIC_ROWS}u + i * ${FILM_PATH_DISK_ROWS}u;
+            float4 disk = asfloat(source[row]);
+            float3 normal = asfloat(source[row + 1u].xyz);
+            float cosine = dot(axis, normal);
+            if (cosine == 0.0f) continue;
+            float t = dot(disk.xyz - origin, normal) / cosine;
+            if (t <= nearT || t >= hit.distance) continue;
+            float3 delta = origin + t * axis - disk.xyz;
+            if (dot(delta, delta) <= disk.w * disk.w) {
+                hit.row = 0u;
+                hit.distance = t;
+                hit.radiance = cosine < 0.0f ? asfloat(source[row + 2u].xyz) : float3(0.0f);
+            }
+        }
+        return hit;
+    }
+    """
+}
+
+// Coherent single-film power from the s and p reflection amplitudes.
+// Evaluate from air on both sides by reciprocity. Total internal reflection
+// is decided before evaluating the air-side angle.
+priv fn film_path_fresnel_source() -> str {
+    """
+    float2 filmAmplitude(float2 a, float2 b) {
+        return (a - b) / (a + b);
+    }
+    float filmPower(float air, float index, float coat, float thickness, float wavelength) {
+        if (air <= 0.0f) return 1.0f;
+        float n2 = index * index;
+        float substrate = sqrt(air * air + (index - 1.0f) * (index + 1.0f));
+        float2 incident = float2(air);
+        float2 solid = float2(substrate, substrate / n2);
+        if (thickness == 0.0f || coat == 1.0f || coat == index) {
+            float2 r = filmAmplitude(incident, solid);
+            return saturate(0.5f * dot(r, r));
+        }
+        float wave = sqrt(air * air + (coat - 1.0f) * (coat + 1.0f));
+        float2 layer = float2(wave, wave / (coat * coat));
+        float2 front = filmAmplitude(incident, layer);
+        float2 back = filmAmplitude(layer, solid);
+        float phase = 12.56637061436f * wave * thickness / wavelength;
+        float2 real = back * cos(phase);
+        float2 imag = back * sin(phase);
+        float2 reflected = (front + real) * (front + real) + imag * imag;
+        float2 direct = 1.0f + front * real;
+        float2 incoming = direct * direct + front * front * imag * imag;
+        float2 power = saturate(reflected / incoming);
+        return 0.5f * (power.x + power.y);
+    }
+    """
+}
+
+priv fn film_path_walk_source() -> str {
+    """
+    float filmBand(FilmHit primary, float3 cameraRay, uint optics, uint band, float wavelength,
+        uint scramble, uint sequence) {
+        float4 indices = asfloat(source[optics]);
+        float4 medium = asfloat(source[optics + 1u]);
+        float index = indices[band];
+        float3 axis = cameraRay;
+        FilmHit hit = primary;
+        uint inside = 0u;
+        float throughput = 1.0f;
+        [loop] for (uint bounce = 0u; bounce < ${FILM_PATH_INTERFACES}u; ++bounce) {
+            uint4 face = source[hit.row];
+            float3 outward = normalize(asfloat(face.yzw));
+            bool leaving = dot(axis, outward) > 0.0f;
+            if (leaving ? inside != face.x : inside != 0u) return 0.0f;
+            float3 normal = leaving ? -outward : outward;
+            float c = saturate(-dot(normal, axis));
+            float ratio = leaving ? index : 1.0f / index;
+            float sine2 = ratio * ratio * (1.0f - c * c);
+            float transmitted = sqrt(max(0.0f, 1.0f - sine2));
+            float air = leaving ? transmitted : c;
+            float power = sine2 >= 1.0f ? 1.0f : filmPower(air, index, indices.w, medium.w, wavelength);
+            // Common random numbers across bands, independent dimensions
+            // across interfaces. The sampled Fresnel weights cancel the PDF.
+            bool reflected = filmRand(scramble, sequence, 4u + bounce) < power;
+            if (reflected) {
+                axis = normalize(reflect(axis, normal));
+            } else {
+                axis = normalize(ratio * axis + (ratio * c - transmitted) * normal);
+                throughput *= ratio * ratio;
+                inside = leaving ? 0u : face.x;
+            }
+            float3 a = asfloat(source[hit.row + 1u].xyz);
+            float3 ab = asfloat(source[hit.row + 2u].xyz) - a;
+            float3 ac = asfloat(source[hit.row + 3u].xyz) - a;
+            float3 point = a + (hit.bary.x * ab + hit.bary.y * ac);
+            float3 error = abs(a) + abs(ab) + abs(ac);
+            float shift = max(1e-7f, 4.76837158e-7f * dot(error, abs(normal)));
+            float3 start = point + (reflected ? shift : -shift) * normal;
+            hit = filmTrace(start, axis, 0.0f, optics);
+            if (inside != 0u) {
+                if (hit.row == 0u) return 0.0f;
+                throughput *= exp(-medium[band] * hit.distance);
+            }
+            if (hit.row == 0u) return throughput * hit.radiance[band];
+        }
+        return 0.0f;
+    }
+    """
+}
