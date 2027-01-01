@@ -12,6 +12,8 @@ The [embedding](cell/embedding.blood) assigns a separate node to each connected 
 
 Call `FiniteCellGpuMesh.validate` before using a supplied mesh. The [layout checks](cell/layout.blood) verify all 24 arrays, including their zero padding, then reconstruct the skin with both sets of weights. The [embedding tests](cell/embedding_tests.blood) include a sphere with shared poles, a 200 mm cube and two disconnected solids that touch the same grid edge.
 
+The [generalized winding number](https://users.cs.utah.edu/~ladislav/jacobson13robust/jacobson13robust.pdf) classifies each subcell midpoint. This is a low-order [embedded-domain approximation](https://www.sciencedirect.com/science/article/abs/pii/S0045782508001163). A cell with `s` samples per axis has a fraction of `hits / s³`. Features smaller than that sampling interval can disappear. The half-cell test integrates a box of 187.5 cm³ at 1,000 kg/m³ within 10 micrograms of 0.1875 kg and checks affine shear energy to relative error below 0.000001.
+
 ## Bound an overlapping volume solve
 
 [Divide a mesh into patches](schwarz/partition.blood) before allocating its dense rest system. Each of at most 16 patches owns up to 16 vertices. Its remaining slots hold neighbours, for a total of 32 nodes per patch. A smaller requested width also reduces the number of vertices a patch can own. A vertex has one owner even when it participates in several solves.
@@ -20,13 +22,17 @@ Each vertex contributes three scalar equations. At the maximum supported size, t
 
 [Assemble both levels](schwarz/assembly.blood) from the symmetric rest operator. Each core needs three non-collinear positions to represent its three translations and three rotations. The coarse matrix is the projection onto those modes. Both levels are uploaded as lower triangles with [checked membership](schwarz/packing.blood). The [binary upload](schwarz/serialization.blood) starts with node, patch and mode counts, followed by 13 word offsets for the 12 arrays and their exclusive end. The [projection tests](schwarz/packing_tests.blood) compare strain energy in both coordinate systems and reject inconsistent membership, ownership and padding.
 
+The additive operation is the sum of the lifted local solves and `B (Bᵀ A B)⁻¹ Bᵀ r` for residual `r`. Floki uses overlapping patches and a rigid coarse space. [Wu, Wang and Wang](https://wangzhendong619.github.io/papers/Wu-2022-AGM.pdf) use non-overlapping domains. Their timings do not transfer to this partition. Before serialization, each rounded local and coarse Cholesky pivot squared must exceed 32 binary32 epsilons times its original diagonal. A positive diagonal alone cannot guarantee this. The test rejects a singular and an indefinite block alongside two controls bracketing the margin.
+
 ## Check a volume press
 
 [PressSolid.embed](press/rest.blood) uses the virtual nodes of a finite-cell mesh, its lumped mass and its embedded surface. It assembles the rest stiffness once. The lateral grip acts only at the two ends of the specimen. A zero grip leaves the ends free to slide.
 
 Pass [PressSolid.upload](press/upload.blood) one pair of platen heights in metres for each 240 Hz tick. The two planes must remain more than twice the contact margin apart. A stroke can contain up to 1,920 ticks. The [upload tests](press/upload_tests.blood) check the vertex colors, incident corners, material density and response to shear and dilation.
 
-The [serial reference](press/reference_tests.blood) compresses a 200 mm cube between two platens, then releases it. It evaluates inertia, elastic strain and contact energy in double precision for each trial vertex. The [compression tests](press/compression_tests.blood) inspect each accepted sweep, compare the local derivative and curvature with finite differences, and measure volume, width and height independently. The reference runs only in tests.
+The [serial reference](press/reference_tests.blood) compresses a 200 mm cube between two platens, optionally holds the top plane fixed, then releases it. It evaluates inertia, elastic strain and contact energy in double precision for each trial vertex. The [compression tests](press/compression_tests.blood) inspect each accepted sweep, compare the local derivative and curvature with finite differences, and measure volume, width and height independently. The reference runs only in tests.
+
+The [vertex block update](https://graphics.cs.utah.edu/research/projects/vbd/) uses the [stable Neo-Hookean energy](https://research.pixar.com/docs/2022.SiggraphCourses.KE.pdf#page=82) with shifted volumetric stiffness `λ + μ`. At rest a simple shear of size `γ` costs `μ γ² / 2` per unit volume. The determinant is affine in a single corner, so its second derivative vanishes in that block. The logarithmic guard below the determinant threshold and the two platen barriers contribute separate derivatives. The rest operator excludes the moving barriers.
 
 ## Resolve thin moving obstacles
 
