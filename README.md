@@ -130,7 +130,7 @@ Hardware commands require explicit opt-in. See the [device guide](pkg/cli/README
 
 ## Architecture
 
-The [workspace](workspace.blood) lists 45 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 191 direct dependency grants and runs 13 negative controls. The [source policy](docs/source-boundary.md) pins 51 reviewed files, including every manifest, the lock and the standalone shader builder.
+The [workspace](workspace.blood) lists 48 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 202 direct dependency grants and runs 16 negative controls. The [source policy](docs/source-boundary.md) pins 54 reviewed files, including every manifest, the lock and the standalone shader builder.
 
 The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio.
 

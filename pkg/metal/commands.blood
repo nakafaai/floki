@@ -1,0 +1,125 @@
+namespace floki_metal
+
+// The production ray query traverses a primitive acceleration structure.
+// Its primitive index is the exact coverage-packet triangle index.
+priv fn sequence_geometry(mut host: PassDevice, command: floki_mtl.Object, vertices: PassResource)
+    -> floki_mtl.Object needs { PassHost } fails { floki_pass.MetalError } {
+    let device = host.memory.device
+    if !floki_mtl.RayMetal.ray_tracing(device) { fail .UnsupportedDevice }
+    floki_mtl.selectors(device, [c"accelerationStructureSizesWithDescriptor:", c"newAccelerationStructureWithSize:",
+        c"newBufferWithLength:options:"])?
+    let descriptor = floki_mtl.bottom_descriptor(vertices.buffer, vertices.bytes / 36, false)?
+    let sizes = floki_mtl.RayMetal.sizes(device, descriptor)
+    let bytes = floki_mtl.admit_build(host.cost, floki_mtl.memory_sample(host.memory), .BottomLevel, sizes)?
+    let .Some(structure) = floki_mtl.RayMetal.allocate(device, sizes.storage) else { fail .Missing { at: .BottomLevel } }
+    errdefer floki_mtl.Runtime.release(structure)
+    floki_mtl.selectors(structure, [c"size"])?
+    if floki_mtl.RayMetal.size(structure) < sizes.storage { fail .Invalid { at: .BottomLevel } }
+    let _ = floki_mtl.charge(host.memory, mut host.cost, structure, sizes.storage, .BottomLevel)?
+    let scratch = floki_mtl.metal_buffer(host.memory, mut host.cost, bytes, floki_mtl.QUERY_PRIVATE, .Scratch)?
+    defer floki_mtl.Runtime.release(scratch.object)
+    // owned_command checks retainedReferences before any encoding.
+    floki_mtl.encode_build(command, structure, descriptor, scratch.object)?
+    structure
+}
+
+priv fn encode_step(mut host: PassDevice, command: floki_mtl.Object, pipeline: floki_mtl.Object, step: SequenceStep,
+    resources: [PassResource]) needs { PassHost } fails { floki_pass.MetalError } {
+    let scene: Option<floki_mtl.Object> = if step.triangles {
+        .Some(sequence_geometry(mut host, command, resources[step.buffers[0].resource.to_u64()])?)
+    } else { .None }
+    defer { if scene is .Some(value) { floki_mtl.Runtime.release(value) } }
+    let .Some(encoder) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+    floki_mtl.selectors(encoder, [c"endEncoding"])?
+    defer floki_mtl.Metal.end(encoder)
+    floki_mtl.selectors(encoder, [c"setComputePipelineState:", c"setBuffer:offset:atIndex:", c"setTexture:atIndex:",
+        c"dispatchThreadgroups:threadsPerThreadgroup:"])?
+    floki_mtl.RayMetal.bind_pipeline(encoder, pipeline)
+    for i in 0..step.buffers.len() {
+        if i == 0 && scene is .Some(value) {
+            floki_mtl.selectors(encoder, [c"setAccelerationStructure:atBufferIndex:"])?
+            floki_mtl.RayMetal.bind_scene(encoder, value, i)
+        } else {
+            floki_mtl.RayMetal.bind_buffer(encoder, resources[step.buffers[i].resource.to_u64()].buffer, 0, i)
+        }
+    }
+    for i in 0..step.textures.len() {
+        let .Some(image) = resources[step.textures[i].resource.to_u64()].image else {
+            fail .Missing { at: .Surface }
+        }
+        floki_mtl.Textures.bind_texture(encoder, image, i)
+    }
+    let grid = floki_mtl.Size { width: step.columns.to_u64(), height: step.rows.to_u64(), depth: 1 }
+    let threads = floki_mtl.Size { width: step.edge.to_u64(), height: step.edge.to_u64(), depth: 1 }
+    floki_mtl.RayMetal.dispatch(encoder, move grid, move threads)
+}
+
+priv fn command_duration(start: f64, end: f64) -> u64 fails { floki_pass.MetalError } {
+    let ns = (end - start) * 1.0e9
+    if !std.f64.is_finite(ns) || start <= 0.0 || ns < 1.0 || ns > 1.0e18 {
+        fail .Invalid { at: .Timestamp }
+    }
+    (ns + 0.5).to_u64()
+}
+
+/// Execute trusted, bounded kernels. No CPU transfer separates dispatches.
+/// Every shader index must be bounded by the owner of the input packet.
+pub fn run_sequence(options: floki_pass.MetalOptions, plan: Sequence) -> SequenceReport
+    needs { PassHost } fails { floki_pass.MetalError } {
+    options.validate()?
+    check_sequence(plan)?
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .UnsupportedHost
+    }
+    if std.mem.size_of<PassRegion>() != 48 || std.mem.align_of<PassRegion>() != 8 ||
+        std.mem.size_of<floki_mtl.QuerySizes>() != 24 { fail .Invalid { at: .Size } }
+    floki_mtl.render_owner()?
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    let host = open_pass_device(options)?
+    let device = host.memory.device
+    defer floki_mtl.Runtime.release(device)
+    floki_mtl.selectors(device, [c"newCommandQueue", c"newBufferWithBytes:length:options:", c"newTextureWithDescriptor:"])?
+    let .Some(queue) = floki_mtl.Metal.queue(device) else { fail .Missing { at: .Queue } }
+    defer floki_mtl.Runtime.release(queue)
+    floki_mtl.selectors(queue, [c"commandBuffer"])?
+    let cache = Vec.new<SequencePipeline>()
+    defer release_pipelines(move cache)
+    let pipelines = Vec.new<floki_mtl.Object>()
+    for step in plan.steps { pipelines.push(sequence_pipeline(mut host, plan, step, mut cache)?) }
+    let resources = Vec.with_capacity<PassResource>(plan.resources.len())
+    defer release_resources(move resources)
+    let clear = sequence_clear(mut host, plan)?
+    defer { if clear is .Some(zero) { floki_mtl.Runtime.release(zero) } }
+    for item in plan.resources { resources.push(sequence_resource(mut host, item, clear)?) }
+    let gpu_ns = Vec.new<u64>()
+    let wait_ns = 0u64
+    let start = 0u64
+    for end in [plan.split, plan.steps.len()] {
+        if end == 0 { continue }
+        let command = floki_mtl.owned_command(queue)?
+        defer floki_mtl.Runtime.release(command)
+        floki_mtl.selectors(command, [c"blitCommandEncoder", c"computeCommandEncoder", c"GPUStartTime", c"GPUEndTime"])?
+        if start == 0 { blit_pass_images(command, resources.view_of(), true)? }
+        for i in start..end {
+            encode_step(mut host, command, pipelines[i], plan.steps[i], resources.view_of())?
+        }
+        if end == plan.steps.len() { blit_pass_images(command, resources.view_of(), false)? }
+        floki_mtl.sample_usage(mut host.cost, floki_mtl.memory_sample(host.memory), .Dispatch)?
+        floki_mtl.Metal.commit(command)
+        let before = std.perf.now_ns()
+        floki_mtl.render_wait(command)?
+        wait_ns += std.perf.now_ns() - before
+        gpu_ns.push(command_duration(PassMetal.gpu_start(command), PassMetal.gpu_end(command))?)
+        start = end
+    }
+    let before = std.perf.now_ns()
+    let outputs = Vec.new<PassOutput>()
+    for i in 0..resources.len() {
+        if !plan.resources[i].readback { continue }
+        outputs.push(PassOutput { slot: i.to_u32(), role: .None, bytes: read_output(resources[i])? })
+    }
+    let readback_ns = std.perf.now_ns() - before
+    let details = [item.details.clone() for item in cache]
+    SequenceReport { pipelines: move details, outputs, gpu_ns, wait_ns, readback_ns, peak_bytes: host.cost.peak }
+}
