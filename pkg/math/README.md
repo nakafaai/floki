@@ -45,9 +45,26 @@ Compare `gap.lower_m` with the required clearance. The closest observed pose has
 
 ## Check a person's route and working space
 
-An open leaf can clear a table and still leave a person trapped. Supply the actual dimensions of the person, the work envelope, the assembly and the surrounding solids. The [clearance queries](contact/access.blood) use metres and the same signed +Y hinge convention as the [box sweep](contact/hinge.blood).
+An open leaf can clear a table and still leave a person trapped. Use [WorkingSpace](contact/workspace.blood) for a supported route. Supply the person's occupied dimensions, the assembly and the surrounding solids in world metres. Use the same signed +Y yaw as the [box sweep](contact/hinge.blood). Construct each `BodyMotion` with its centre at both ends, half extents down to the soles and absolute start and end yaw. The centre moves on a line while yaw varies linearly. Allow for clothes, carried objects and stride.
 
-1. Call `walk_clearance(body, obstacles, margin_m, tolerance_m)?` on each approach segment. Include the closed leaf. `BodyMotion` uses centre positions, half extents and absolute yaw angles. The centre moves on a line while yaw varies linearly. Allow for clothes, carried objects and stride when choosing the box. Include low shelves and the lintel. Check contact with the supporting floor separately.
+```blood
+let space = floki_math.WorkingSpace { floor, surface, contact_m, margin_m, tolerance_m }
+let use_door = space.operate(approach, stroke, departure, leaf, arc, hand, obstacles, leaf_margin_m)?
+let pull_chair = space.withdraw(chair, travel_m, pull, exit, fixed, chair_margin_m)?
+let usable = use_door.clear() && pull_chair.clear()
+```
+
+Use the named floor's actual `SurfaceId` (owner, piece and one face). The full footprint must stay on that level, upward face. A positive `contact_m` allows vertical error at the soles in either direction. A missing or mismatched face fails the query. `.SupportGap` identifies floating or sinking and `.SupportEdge` measures lost footing including during a turn. Use `space.support(body)?` for the bearing alone and `space.passage(body, obstacles)?` for a supported walk. Supply every blocking part including the lintel and low shelves. Leave the supporting floor out of the walking obstacles.
+
+- `operate` checks the approach with the leaf held at the starting angle, the synchronized stroke with reach, then departure with the leaf held at the final angle. Keep the leaf out of `obstacles`. Inspect `approach`, `stroke` and `departure` separately. Repeat for each moving panel about the same pivot. Reverse the body path and both angles to check closing.
+- `withdraw` takes an upright floor-standing box, for example a chair, and a horizontal displacement. Keep the chair out of `fixed`. Its yaw stays fixed. The person moves simultaneously during `pull`, then follows `exit` with the chair parked. Inspect `furniture`, `operator` and `exit`. Supply the actual pose of other movable furniture in each obstacle list. For a seated pose use separate rig and [bearing checks](#check-a-bearing-or-attachment). The withdrawal test requires the body to stay outside the chair.
+- At each join, copy the previous end centre and yaw to the next start and keep the same half extents. A discontinuity fails with `.InvalidInterval`. Each witness fraction is local to its phase. Errors and a false `clear()` both prevent acceptance. These tests verify the supplied paths and one supporting face, without finding routes or inferring omitted obstacles. See the [complete examples](contact/workspace_tests.blood).
+
+### Check individual motion segments
+
+The [lower-level queries](contact/access.blood) isolate obstruction and reach from support. Pair each with `space.support(body)?` when assembling a longer route.
+
+1. Call `walk_clearance(body, obstacles, margin_m, tolerance_m)?` on each approach segment. Include the closed leaf.
 2. Call `operating_clearance(body, leaf, arc, reach, obstacles, margin_m, tolerance_m, leaf_margin_m)?` while the grip moves with the leaf. The two paths share one time fraction. Repeat for each moving piece with the same pivot. Keep all moving pieces out of the stationary set. Use `moving_clearance` for the grasped fitting itself to allow intended hand contact. This last query omits the arm and reach, so use the full query on the surrounding panels.
 3. Check departure with the leaf at its final pose. For a closing stroke, reverse both the body motion and the hinge angles. Reuse the same reference grip.
 
@@ -55,7 +72,9 @@ An open leaf can clear a table and still leave a person trapped. Supply the actu
 
 The comfort margin applies to the body. The arm uses its radius. The optional mechanical margin defaults to zero. `lower_m` and `witness_m` already subtract the relevant allowance. A negative witness identifies a failing kind, obstacle or leaf ID, piece and stroke fraction. `clear()` requires a tested pair and a positive lower bound. Refine the tolerance if the bounds straddle zero. An empty walking set returns `.Open` with zero evaluations and cannot certify a route.
 
-The [continuous test](contact/working.blood) bounds the departure of each moving point from its endpoint chord using the travel and angular rates of both bodies. The query returns `.Unresolved` if a pair needs more than 32,768 evaluations or 48 subdivisions along a path. Use the same local origin for all inputs. The [examples](contact/access_tests.blood) include a blocked approach, a rotated cabinet and an unreachable grip. The distinction between [clear floor space](https://www.access-board.gov/ada/guides/chapter-3-clear-floor-or-ground-space-and-turning-space/) and [operable reach](https://www.access-board.gov/ada/guides/chapter-3-operable-parts/) informs the separate checks. The caller supplies all dimensions. The result is a geometric test of those inputs, without a building-code certification.
+The [continuous test](contact/working.blood) bounds each moving point's departure from its endpoint chord by the maximum second derivative times the squared interval width divided by eight. It projects onto a fixed separating plane in world or leaf coordinates and subdivides when the bound is too loose. The query returns `.Unresolved` if a pair needs more than 32,768 evaluations or 48 subdivisions along a path. Use the same local origin for all inputs. The [examples](contact/access_tests.blood) include a trapped operator, a rotated cabinet and an unreachable grip.
+
+For background, see [Schwarzer, Saha and Latombe on continuous paths](https://ai.stanford.edu/~latombe/papers/wafr02/collision.pdf), [Tang and colleagues on directed motion bounds](https://gamma-web.iacs.umd.edu/papers/documents/articles/2009/tang09.pdf) and [Box2D's discussion of missed rotational collisions](https://box2d.org/documentation/md_collision.html). The US Access Board distinguishes [maneuvering space](https://www.access-board.gov/ada/guides/chapter-4-entrances-doors-and-gates/) and [operable reach](https://www.access-board.gov/ada/guides/chapter-3-operable-parts/). All dimensions come from the caller. A pass establishes geometric clearance for those inputs, without a building-code certification.
 
 ## Check a bearing or attachment
 
