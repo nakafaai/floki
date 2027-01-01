@@ -1,0 +1,370 @@
+namespace floki_rigid
+
+/// 64-byte reference contact constraint record (16 scalar words, 4 float4 lanes).
+/// Normal `(nx, ny, nz)` points from `body_a` to `body_b`.
+@repr(C)
+@derive(Copy, Eq)
+priv struct ReferenceContactPoint {
+    priv body_a: u32
+    priv body_b: u32
+    priv feature_id: u32
+    priv color_id: u32
+    priv px: f32
+    priv py: f32
+    priv pz: f32
+    priv depth: f32
+    priv nx: f32
+    priv ny: f32
+    priv nz: f32
+    priv restitution: f32
+    priv friction: f32
+    priv jn_accum: f32
+    priv jt1_accum: f32
+    priv jt2_accum: f32
+}
+
+/// Raw narrowphase contact before deterministic manifold caching.
+@derive(Eq)
+priv struct ReferenceRawContact {
+    priv world_point: floki_math.Vec3
+    priv local_a: floki_math.Vec3
+    priv local_b: floki_math.Vec3
+    priv normal: floki_math.Vec3
+    priv depth: f64
+    priv feature_id: u32
+}
+
+/// Persistent warm-started manifold point.
+@derive(Eq)
+priv struct ReferenceManifoldPoint {
+    priv feature_id: u32
+    priv world_point: floki_math.Vec3
+    priv local_a: floki_math.Vec3
+    priv local_b: floki_math.Vec3
+    priv normal: floki_math.Vec3
+    priv depth: f64
+    priv normal_impulse: f64
+    priv tangent1_impulse: f64
+    priv tangent2_impulse: f64
+    priv age_ticks: u32
+}
+
+/// Persistent manifold cache entry keyed by canonical body pair.
+@derive(Eq)
+priv struct ReferenceContactManifold {
+    priv pair: ContactPairKey
+    priv points: Vec<ReferenceManifoldPoint>
+    priv restitution: f64
+    priv friction: f64
+}
+
+/// Narrowphase primitive shapes supported by the reference contact pipeline.
+@derive(Copy, Eq)
+priv enum ReferenceShape {
+    Sphere { radius: f64 }
+    Box { half_extents: floki_math.Vec3 }
+    Capsule { radius: f64, half_height: f64 }
+    Plane { normal: floki_math.Vec3, offset: f64 }
+}
+
+/// Compute local principal inverse inertia diagonal for a reference shape.
+priv fn reference_shape_local_inv_inertia(shape: ReferenceShape, mass: f64) -> floki_math.Vec3 {
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+    if mass <= 0.0 { return zero }
+    match shape {
+        .Sphere { radius } => {
+            let inertia = 0.4 * mass * radius * radius
+            let inv = if inertia > 1.0e-12 { 1.0 / inertia } else { 0.0 }
+            floki_math.vec3(inv, inv, inv)
+        },
+        .Box { half_extents } => {
+            let sx = 2.0 * half_extents.x
+            let sy = 2.0 * half_extents.y
+            let sz = 2.0 * half_extents.z
+            let ix = (mass / 12.0) * (sy * sy + sz * sz)
+            let iy = (mass / 12.0) * (sx * sx + sz * sz)
+            let iz = (mass / 12.0) * (sx * sx + sy * sy)
+            floki_math.vec3(
+                if ix > 1.0e-12 { 1.0 / ix } else { 0.0 },
+                if iy > 1.0e-12 { 1.0 / iy } else { 0.0 },
+                if iz > 1.0e-12 { 1.0 / iz } else { 0.0 },
+            )
+        },
+        .Capsule { radius, half_height } => {
+            let cy_len = 2.0 * half_height
+            let v_cyl = std.f64.max(3.141592653589793 * radius * radius * cy_len, 1.0e-15)
+            let v_sph = (4.0 / 3.0) * 3.141592653589793 * radius * radius * radius
+            let v_total = v_cyl + v_sph
+            let m_cyl = mass * v_cyl / v_total
+            let m_sph = mass * v_sph / v_total
+            let ix = m_cyl * (3.0 * radius * radius + cy_len * cy_len) / 12.0 + m_sph * 0.4 * radius * radius
+            let iy = m_cyl * 0.5 * radius * radius + m_sph * 0.4 * radius * radius
+            floki_math.vec3(
+                if ix > 1.0e-12 { 1.0 / ix } else { 0.0 },
+                if iy > 1.0e-12 { 1.0 / iy } else { 0.0 },
+                if ix > 1.0e-12 { 1.0 / ix } else { 0.0 },
+            )
+        },
+        .Plane => zero,
+    }
+}
+
+/// Compact reference rigid body with narrowphase shapes and solved contact impulses.
+@derive(Eq)
+priv struct ReferenceBody {
+    priv kind: BodyKind
+    priv position: floki_math.Vec3
+    priv orientation: floki_math.Quat
+    priv linear_vel: floki_math.Vec3
+    priv angular_vel: floki_math.Vec3
+    priv mass: f64
+    priv inv_mass: f64
+    priv inv_inertia_local: floki_math.Vec3
+    priv shape: ReferenceShape
+    priv material: RigidMaterial
+    priv sleeping: bool
+    priv sleep_timer: f64
+    priv contact_lin_impulse: floki_math.Vec3
+    priv contact_ang_impulse: floki_math.Vec3
+}
+
+priv fn reference_is_dynamic_body(b: ReferenceBody) -> bool {
+    b.kind == .Dynamic && b.inv_mass > 0.0
+}
+
+/// TGS / XPBD substep solver configuration.
+@derive(Eq)
+priv struct ReferenceSolverConfig {
+    priv substeps: u32 = 4
+    priv velocity_iterations: u32 = 24
+    priv position_iterations: u32 = 6
+    priv baumgarte: f64 = 0.2
+    priv slop: f64 = 0.0002
+    priv warm_start: f64 = 0.85
+    priv restitution_threshold: f64 = 0.5
+    priv sleep_linear: f64 = 0.05
+    priv sleep_angular: f64 = 0.08
+    priv sleep_time_s: f64 = 0.25
+    priv wake_impulse: f64 = 1.0e-4
+    priv sleep_enabled: bool = true
+}
+
+/// Summary of one 240 Hz reference contact world tick.
+@derive(Copy, Eq)
+priv struct ReferenceStepReport {
+    priv tick: u64
+    priv substeps: u32
+    priv active_contacts: u64
+    priv color_count: u32
+    priv awake_bodies: u64
+    priv sleeping_bodies: u64
+}
+
+/// One contiguous color wave range in a color-sorted contact buffer.
+@derive(Copy, Eq)
+priv struct ReferenceColorBatch {
+    priv color: u32
+    priv start: u32
+    priv count: u32
+}
+
+/// CPU oracle for the offline contact pipeline.
+@derive(Eq)
+priv struct ReferenceContactWorld {
+    priv tick: u64
+    priv gravity: floki_math.Vec3
+    priv config: ReferenceSolverConfig
+    priv bodies: Vec<ReferenceBody>
+    priv manifolds: Vec<ReferenceContactManifold>
+    priv contacts: Vec<ReferenceContactPoint>
+    priv color_count: u32
+}
+
+priv fn reference_world(gravity: floki_math.Vec3, config: ReferenceSolverConfig) -> ReferenceContactWorld {
+    ReferenceContactWorld {
+        tick: 0,
+        gravity,
+        config: config.clone(),
+        bodies: Vec.new<ReferenceBody>(),
+        manifolds: Vec.new<ReferenceContactManifold>(),
+        contacts: Vec.new<ReferenceContactPoint>(),
+        color_count: 0u32,
+    }
+}
+
+priv fn reference_add_body(
+    mut world: ReferenceContactWorld,
+    kind: BodyKind,
+    shape: ReferenceShape,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    mass: f64,
+    material: RigidMaterial,
+) -> u64 {
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+    let (eff_mass, inv_mass, inv_inertia): (f64, f64, floki_math.Vec3) = if kind == .Dynamic && mass > 0.0 {
+        (mass, 1.0 / mass, reference_shape_local_inv_inertia(shape, mass))
+    } else {
+        (0.0, 0.0, zero)
+    }
+    let idx = world.bodies.len()
+    world.bodies.push(ReferenceBody {
+        kind,
+        position,
+        orientation: quat_normalize(orientation),
+        linear_vel: zero,
+        angular_vel: zero,
+        mass: eff_mass,
+        inv_mass,
+        inv_inertia_local: inv_inertia,
+        shape,
+        material,
+        sleeping: false,
+        sleep_timer: 0.0,
+        contact_lin_impulse: zero,
+        contact_ang_impulse: zero,
+    })
+    idx
+}
+
+priv fn reference_add_box(
+    mut world: ReferenceContactWorld,
+    kind: BodyKind,
+    half_extents: floki_math.Vec3,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    mass: f64,
+    material: RigidMaterial,
+) -> u64 {
+    reference_add_body(mut world, kind, .Box { half_extents }, position, orientation, mass, material)
+}
+
+priv fn reference_add_sphere(
+    mut world: ReferenceContactWorld,
+    kind: BodyKind,
+    radius: f64,
+    position: floki_math.Vec3,
+    mass: f64,
+    material: RigidMaterial,
+) -> u64 {
+    reference_add_body(mut world, kind, .Sphere { radius }, position, floki_math.Quat.IDENTITY, mass, material)
+}
+
+priv fn reference_add_capsule(
+    mut world: ReferenceContactWorld,
+    kind: BodyKind,
+    radius: f64,
+    half_height: f64,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    mass: f64,
+    material: RigidMaterial,
+) -> u64 {
+    reference_add_body(mut world, kind, .Capsule { radius, half_height }, position, orientation, mass, material)
+}
+
+priv fn reference_add_static_plane(
+    mut world: ReferenceContactWorld,
+    normal: floki_math.Vec3,
+    offset: f64,
+    material: RigidMaterial,
+) -> u64 {
+    let unit = safe_unit(normal, floki_math.vec3(0.0, 1.0, 0.0))
+    reference_add_body(mut world,
+        .Static,
+        .Plane { normal: unit, offset },
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.Quat.IDENTITY,
+        0.0,
+        material,
+    )
+}
+
+priv fn reference_set_sleeping(mut world: ReferenceContactWorld, body: u64, sleeping: bool) -> () {
+    if body >= world.bodies.len() { return }
+    world.bodies[body].sleeping = sleeping
+    if sleeping {
+        let zero = floki_math.vec3(0.0, 0.0, 0.0)
+        world.bodies[body].linear_vel = zero
+        world.bodies[body].angular_vel = zero
+        world.bodies[body].sleep_timer = world.config.sleep_time_s
+    } else {
+        world.bodies[body].sleep_timer = 0.0
+    }
+}
+
+priv fn reference_set_velocity(
+    mut world: ReferenceContactWorld,
+    body: u64,
+    linear_vel: floki_math.Vec3,
+    angular_vel: floki_math.Vec3,
+) -> () {
+    if body >= world.bodies.len() { return }
+    world.bodies[body].linear_vel = linear_vel
+    world.bodies[body].angular_vel = angular_vel
+    world.bodies[body].sleeping = false
+    world.bodies[body].sleep_timer = 0.0
+}
+
+priv fn reference_apply_impulse(
+    mut world: ReferenceContactWorld,
+    body: u64,
+    impulse: floki_math.Vec3,
+    world_point: floki_math.Vec3,
+) -> () {
+    if body >= world.bodies.len() { return }
+    let b = world.bodies[body]
+    if !reference_is_dynamic_body(b) { return }
+    let r = world_point.sub(b.position)
+    let inv_i = world_inv_inertia(b.orientation, b.inv_inertia_local)
+    world.bodies[body].linear_vel = b.linear_vel.add(impulse.scale(b.inv_mass))
+    world.bodies[body].angular_vel = b.angular_vel.add(inv_i.mul_vec(r.cross(impulse)))
+    if impulse.length() >= world.config.wake_impulse {
+        world.bodies[body].sleeping = false
+        world.bodies[body].sleep_timer = 0.0
+    }
+}
+
+priv fn reference_total_linear_momentum(world: ReferenceContactWorld) -> floki_math.Vec3 {
+    let px = 0.0
+    let py = 0.0
+    let pz = 0.0
+    for b in world.bodies {
+        if !reference_is_dynamic_body(b) { continue }
+        px += b.mass * b.linear_vel.x
+        py += b.mass * b.linear_vel.y
+        pz += b.mass * b.linear_vel.z
+    }
+    floki_math.vec3(px, py, pz)
+}
+
+priv fn reference_total_angular_momentum(world: ReferenceContactWorld, origin: floki_math.Vec3) -> floki_math.Vec3 {
+    let lx = 0.0
+    let ly = 0.0
+    let lz = 0.0
+    for b in world.bodies {
+        if !reference_is_dynamic_body(b) { continue }
+        let r = b.position.sub(origin)
+        let orbital = r.cross(b.linear_vel.scale(b.mass))
+        let iw = world_inertia(b.orientation, b.inv_inertia_local)
+        let spin = iw.mul_vec(b.angular_vel)
+        lx += orbital.x + spin.x
+        ly += orbital.y + spin.y
+        lz += orbital.z + spin.z
+    }
+    floki_math.vec3(lx, ly, lz)
+}
+
+test "capsule resting against a plane wakes under an applied impulse" {
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+    let w = reference_world(zero, ReferenceSolverConfig {})
+    let mat = RigidMaterial { restitution: 0.0, friction: 0.2, density: 1000.0, combine_rule: .Min }
+    let floor = reference_add_static_plane(mut w, floki_math.vec3(0.0, 1.0, 0.0), 0.0, mat)
+    let id = reference_add_capsule(mut w, .Dynamic, 0.25, 0.5, floki_math.vec3(0.0, 0.2, 0.0), floki_math.Quat.IDENTITY, 2.0, mat)
+    assert reference_is_plane_shape(w.bodies[floor].shape) && !reference_is_plane_shape(w.bodies[id].shape)
+    assert !reference_narrowphase_pair(w.bodies[floor], w.bodies[id]).is_empty()
+    reference_set_sleeping(mut w, id, true)
+    assert w.bodies[id].sleeping
+    reference_apply_impulse(mut w, id, floki_math.vec3(0.0, 1.0, 0.0), zero)
+    assert !w.bodies[id].sleeping && w.bodies[id].linear_vel.y == 0.5
+}

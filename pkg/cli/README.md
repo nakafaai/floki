@@ -243,6 +243,48 @@ The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its 
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
 
+## Rigid contact fixtures
+
+The [analytical checks](rigid/experiments_tests.blood) use a 10-cube
+tower, a glancing collision, two five-piece beams and an array of 50,000
+independent pairs. The beam striker transfers 3 N s to the center.
+Each inner link carries 288 N. At 287 N both links must fail and at 289 N
+both must survive. The tower must stay within 10 mm of rest at all 240 ticks
+and be asleep for the last 60. Position and velocity checks use absolute
+tolerances of 0.00002 m and 0.00002 m/s unless stated. The load tolerance
+is 0.001 N. An off-center impact checks angular momentum about the origin.
+Rotated bars with overlapping world bounds and a 0.1 m separating gap
+supply the narrowphase control.
+
+The [test cases](rigid/cases_tests.blood) fix these additional bounds
+before dispatch. One tick is 1/240 s. Use an absolute tolerance of
+0.00002 for unit normals, spin in rad/s, impulse in N s and angular
+momentum in kg m²/s. Pair IDs, colors, ticks and counts must match exactly.
+
+| Case | Expected observation |
+| --- | --- |
+| Glancing cubes | Normal impulse 4/2.75 N s, combined angular momentum 0.5 kg m²/s |
+| Rotated boxes | Depth 0.1 m and impulse 1.5 N s for the cubes, no active contact for the bars |
+| Swept wall | A 240 m/s projectile stops at x = -0.1 m, moving at 96 m/s after tick one and 0 m/s after tick two |
+| Sliding cubes | Friction coefficient 0.25, normal impulse 2 N s and tangential impulse 0.5 N s |
+| Capacity controls | Three adjacent cubes, pair capacity one must fail at pass 8 with code 1, two pairs and one color at pass 12 with code 524288 |
+| Population | 100,000 bodies in 50,000 pairs, 30,000 elastic contacts at 2 N s and 40,000 bonded fragments in 20,000 links. At 240 N, exactly 10,000 links rated 239 N split and 10,000 rated 241 N hold. |
+
+The [energy check](rigid/energy_tests.blood) sums translation and rotation
+at tick one with an absolute tolerance of 0.00002 J. The glancing pair
+retains 1 J. Sliding leaves 13.625 J from 17 J. The weak and strong beams
+including the striker retain 9 J and 5.4 J respectively from 18 J.
+Population pairs each start with 1 J. An intact weld brings its pair
+to rest. Every other pair retains 1 J, leaving 40,000 J in total.
+
+Run `blood --frozen test --release --engine native --skip-tag hardware pkg/rigid pkg/gpu/rigid pkg/gpu/solver/rigid_tests.blood pkg/cli/rigid`
+for the CPU controls, including the [vertical stack](rigid/stack_tests.blood)
+and both source pins. On a reserved Windows or Apple silicon device, run
+`blood --frozen test --release --engine native --tag hardware --show-output pkg/cli/rigid/device_tests.blood`.
+The [platform tests](rigid/device_tests.blood) print adapter, plan and
+readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
+check the captured values and reseal corrupted copies to test rejection.
+
 ## Verify cloth and strand operations
 
 [Fabric plan tests](fabric/plan_tests.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
