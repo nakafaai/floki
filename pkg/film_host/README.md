@@ -1,6 +1,6 @@
 # Film host runtime
 
-`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. It owns `FilmParams`, exact rational shutter clocks, the `FilmShow` service seam, `FilmHost` validation and selection, the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification and the film binary CLI. It carries no show names, show data or authored plan JSON; a show package supplies one `FilmShow` layer and compiles with the host into one binary.
+`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. It owns `FilmParams`, exact rational shutter clocks, the `FilmShow` service seam, `FilmHost` validation and selection, the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification and the film binary CLI. It carries no show names, show data or authored plan JSON; a show package supplies one `FilmShow` layer and compiles with the host into one binary.
 
 ## Modules
 
@@ -14,8 +14,11 @@
 | `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
 | `capture.blood` | Offline optics admission, Windows DXR `expose_shutter_windows` capture, development receipt, PNG write with immediate decode readback. |
 | `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
-| `render.blood` | `--render` contiguous frame output, frame digest ledger, master 24-bit WAV, validated on-disk cache with resume, and honest unsupported delivery report. |
-| `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks. |
+| `render.blood` | `--render` contiguous frame output, frame digest ledger, master 24-bit WAV and validated on-disk cache with resume. |
+| `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
+| `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
+| `deliver.blood` | Hardware film delivery: codec modes, GOP chunked Windows NVENC encode, two-stream request handling, MOV mux, container readback, atomic staging and publication, delivery report and record types. |
+| `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
 | `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
 
 ## Show boundary
@@ -53,6 +56,10 @@ priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_
             error => fail .Unsupported { feature: "film.develop.$error" },
         }
     }
+    fn encode(request: floki_gpu.DxEncodeRequest, mut frames: floki_gpu.DxEncodeFrames)
+        -> floki_gpu.DxEncodeReport fails { floki_gpu.DxEncodeFailure } {
+        floki_gpu.encode_windows(request, mut frames)?
+    }
 }
 
 pub fn main() -> u8 {
@@ -62,7 +69,7 @@ pub fn main() -> u8 {
 }
 ```
 
-Blood forbids fetched external packages from holding `std.Unsafe`, so the consumer root package owns this small `FilmDeviceLive` layer that forwards the two admitted GPU calls (`expose_shutter_windows` and `compute_windows`). The host library owns all scene precomputation, shutter ordering, sensor accumulation, receipts, PNG readback, cache identity and verification without raw-memory access.
+Blood forbids fetched external packages from holding `std.Unsafe`, so the consumer root package owns this small `FilmDeviceLive` layer that forwards the three admitted GPU calls (`expose_shutter_windows`, `compute_windows` and `encode_windows`). The host library owns all scene precomputation, shutter ordering, sensor accumulation, receipts, PNG readback, cache identity, delivery orchestration, container verification and mux policy without raw-memory access. The package manifest declares an empty `ffi` block so its hardware device tests can provide `std.Unsafe`; library APIs declare no `std.Unsafe` need.
 
 `FilmHost.load` resolves the preset spec, rate, total frames, reels and reel plan, scene cards, show parameters, ordered `--set` overrides and per-shot samples and strata consistency. The effective strata are the explicit `FilmParams.strata` value when set, otherwise the shot's `shutter_samples`. Each frame plan pins the shot, exact tick and sample ranges, strata, per-stratum sample count, exposure seed, print seed, parameter digest and schema 2 `floki_film.CacheKey` with `params_sha256`.
 
@@ -80,10 +87,26 @@ The film binary owns all runtime commands. Exit codes are 0 success, 1 findings 
 - `--pick [FRAME] [--x X] [--y Y] [--optics DIR] --enable-hardware INDEX`: report the linear sensor sample, display RGBA sample, frame digests and exact clock ranges without writing an image.
 - `--render [--out DIR] [--shot ID|INDEX] [--reel ID|INDEX] [--frames FIRST COUNT] [--shard I/N] [--cache DIR] [--resume] [--list] [--optics DIR] --enable-hardware INDEX`: render a contiguous selection, write per-frame PNG and receipt JSON, `ledger.json` and `master.wav`. `--list` prints the selection without a device. Cache entries live under `<cache>/<plan_sha256>/<shot_id>/frame-<frame>/<cache_key_digest>/` and are revalidated before resume.
 - `--verify --frames DIR [--preset P] [--set K=V ...]`: offline verification of ledger, receipts, PNG decoding, exact clock and seed values, development schedule and show proof. Exits 0 or 1.
-- `--verify --deliver DIR`: reports the honest unsupported delivery state in this pass and exits 1.
-- `--deliver --from DIR --out NEW_DIR [--codec h264|hevc|both] [--gop N] [--qp N]`: returns `status: "unsupported"` and `error: "film.deliver.unsupported"` with exit 1. Video encoding and movie mux are not implemented in this pass.
+- `--verify --deliver DIR [--preset P] [--set K=V ...]`: offline verification of a delivery directory. Prints a `film_verify` report with `mode: "deliver"`, preset and parameter digests, manifest, receipt and delivery record digests, frame range and verified movie summaries, plus `issues`. Exits 0 when every check passes and 1 otherwise. It checks file digests, the `DeliveryManifest`, `FrameDigestLedger` and `DeliveryReceipt` contract through `floki_film.verify_delivery`, the `FilmDelivery` record, each MOV through `floki_interop.verify_mov`, video codec/extent/rate/frame count/keyframes, audio track shape and per-frame chunk sample alignment, stream metadata (`gop`, `qp`, codec, extent, rate, packets, adapter, eos), PCM and video payload digests, and host spec/plan/parameter identity. It never opens a device or decodes the lossy video bitstream.
+- `--deliver --from DIR --out NEW_DIR --enable-hardware INDEX [--codec h264|hevc|both] [--gop N] [--qp N] [--preset P] [--set K=V ...]`: encode, mux, verify and publish a delivery from a verified render directory. `--enable-hardware INDEX` is required first (`film.device.opt_in` without it); Windows x64 with an NVIDIA NVENC adapter is required (`film.deliver.platform`, `film.deliver.adapter`, `film.deliver.codec`, `film.deliver.hardware` report unavailable hardware without a software fallback). `NEW_DIR` must not exist and `${NEW_DIR}.staging` is created exclusively, written atomically, verified offline and atomically renamed to `NEW_DIR`; failures remove the staging directory. Exit is 0 on success and 1 on failure.
 
-Device commands fail with `error: "film.device.opt_in"` and exit 1 when `--enable-hardware INDEX` is missing, before loading optics or opening a device. Device capture requires an `optics` directory holding the offline-compiled `film.slang`, `film.dxil.json`, `film.dxil` and the four development kernel artifacts (`film-reconstruct`, `film-pool`, `film-spread`, `film-display`) admitted by `floki_gpu.inspect_film` and `DxComputeKernel.inspect`. Generate them with `floki shader-plan film dxil` and `floki study shaders` as described in [docs/film-studies.md](../../docs/film-studies.md). macOS Metal capture is a later wave; only the Windows DXR path is implemented here.
+Device commands fail with `error: "film.device.opt_in"` and exit 1 when `--enable-hardware INDEX` is missing, before loading optics or opening a device. Device capture requires an `optics` directory holding the offline-compiled `film.slang`, `film.dxil.json`, `film.dxil` and the four development kernel artifacts (`film-reconstruct`, `film-pool`, `film-spread`, `film-display`) admitted by `floki_gpu.inspect_film` and `DxComputeKernel.inspect`. Generate them with `floki shader-plan film dxil` and `floki study shaders` as described in [docs/film-studies.md](../../docs/film-studies.md). macOS Metal capture is a later wave; only the Windows DXR path is implemented here. Delivery does not need optics; it revalidates the rendered frame directory and requires Windows x64 NVENC. It has no software fallback and no macOS path.
+
+## Delivery pipeline and output
+
+`--deliver` validates the render directory completely before creating any output. It checks the host spec, plan digest, parameters, per-frame receipts, ledger, PNG files and decoded RGBA digests, recomputes each frame's `FilmShow.audio` digest against the ledger, recomputes the full-span audio, compares the 24-bit `master.wav` byte for byte with `floki_audio.encode_wav`, and requires 48 kHz stereo PCM (the MOV audio track is stereo). Wrong preset, plan, parameters or frame identity reports `film.deliver.source.identity`; missing or edited PNGs report `film.deliver.source.png`; ledger defects report `film.deliver.source.ledger`; receipt defects report `film.deliver.source.receipt`; audio digest mismatches report `film.deliver.source.audio`; master WAV mismatches report `film.deliver.source.master`; show proof findings report `film.deliver.source.proof`; a missing source directory reports `film.deliver.source`.
+
+Encoding is chunked on `--gop` frame boundaries so memory stays bounded by one GOP of RGBA frames. For `h264` or `hevc`, the existing two-stream `floki_gpu.encode_windows` request carries the selected codec on both streams and publishes stream 0 (stream 1 is the encoder's second view, not a second deliverable); both streams are still validated by `DxEncodeReport.matches`. For `both`, stream 0 is H.264 and stream 1 is HEVC and both are published. Every chunk's packets are rebased to movie time and validated; the concatenated Annex B stream and exact master PCM are muxed with `floki_interop.mux_movie` (the generic `MovieMix` helper in `floki_interop`), written, replayed through `MuxMovie.verify` and parsed with `floki_interop.verify_mov` before the record is accepted. Encoder limits: even extents from 128 through 4096, 1 through 1,000,000 frames, GOP 1 through 10000, QP 0 through 51, rational rate 1 through 240 fps. Frames outside those limits report `film.deliver.extent`, `film.deliver.frames` or `film.deliver.rate`.
+
+A published delivery directory contains:
+
+- `h264.mov` when `--codec h264` or `both`, and `hevc.mov` when `--codec hevc` or `both`. Each QuickTime MOV has one AVC/HEVC video track with 4-byte NAL lengths, BT.709 limited-range square-pixel metadata and a 48 kHz stereo IEEE float LPCM track. No file is written for a codec that was not requested.
+- `ledger.json`: the validated canonical `floki_film.FrameDigestLedger` for the delivered range.
+- `manifest.json`: canonical `floki_film.DeliveryManifest` schema 1 with film id, plan digest, first frame, frame count, sample count and pixel/audio rollups.
+- `receipt.json`: canonical `floki_film.DeliveryReceipt` schema 1 with backend `nvenc`, manifest digest, exact tick and sample ranges and both rollups.
+- `delivery.json`: canonical `FilmDelivery` schema 1 (`film_delivery`) with preset, film id, parameter digest, codec mode, GOP, QP, extent, rate, clock ranges, master PCM and WAV digests, ledger/manifest/receipt digests, and one `FilmDeliveryMovie` per movie with its file name, bytes, file/video/PCM/Annex B SHA-256 digests, Annex B byte count, encoder adapter/device/LUID/NVENC version/committed bytes and the combined `floki_gpu.DxStreamMetadata` (packets keep each encode session's fence value; offsets and timestamps are rebased to the movie).
+
+The JSON files are written with atomic replacement and a trailing newline; the delivery directory is published by renaming the verified staging directory. `FilmDeliverReport` on stdout contains the paths, the ledger/manifest/receipt/delivery digests and the full `FilmDelivery` record. Delivery refuses an existing `NEW_DIR` (`film.deliver.out.exists`) or staging path (`film.deliver.staging`), and leaves no temporary staging directory on failure.
 
 ## Starter project and wrapper
 
@@ -103,4 +126,8 @@ blood --frozen test pkg/film/cache_tests.blood
 blood --frozen test pkg/cli/film/commands_tests.blood pkg/cli/film/build_tests.blood
 ```
 
-The host tests cover frame rates 24, 25, 30, 24000/1001 and 30000/1001, shutter angles 180000 and 360000, strata 1, 2, 4 and 16, exact tick and sample projection, parameter validation and overrides, host validation order, selections, cached mismatch detection, offline lint/params/layout reports and CLI exit codes. Device still, render and verification paths need explicit hardware opt-in and compiled optics artifacts.
+```text
+blood --frozen test pkg/film_host/deliver_tests.blood --engine native
+```
+
+The host tests cover frame rates 24, 25, 30, 24000/1001 and 30000/1001, shutter angles 180000 and 360000, strata 1, 2, 4 and 16, exact tick and sample projection, parameter validation and overrides, host validation order, selections, cached mismatch detection, offline lint/params/layout reports and CLI exit codes. `deliver_tests.blood` adds CPU checks for source validation failures (missing or edited PNGs, ledger mismatch, wrong preset/params, bad WAV, audio alignment, existing output, invalid codec/GOP/QP, unsupported extent), offline delivery manifest/receipt/container verification and tamper rejection, staging cleanup, typed unsupported-device errors, CLI usage and the generic mux/container contracts. Its Windows-only hardware test (`@target(os: "windows")`) renders a verified synthetic render directory fixture and runs real NVENC encode, mux and offline verify end to end for `h264`, `hevc` and `both`, checks GOP/QP stream metadata, and then corrupts a delivered movie to assert verification fails. Device still, render and capture verification paths need explicit hardware opt-in and compiled optics artifacts.
