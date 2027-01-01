@@ -1,0 +1,316 @@
+namespace floki_render
+
+/// Roughness-to-alpha floor used by the Cinema Core GGX reference. It matches
+/// the alpha = max(0.001, roughness^2) floor in pbr_microfacet.blood so an
+/// authored roughness of zero keeps a finite, sampleable microfacet peak.
+pub const GGX_MULTISCATTER_MIN_ALPHA: f64 = 0.001
+
+priv const GGX_MS_WHITE: floki_math.Vec3 = floki_math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+priv const GGX_MS_BLACK: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+// Sixteen-point Gauss-Legendre nodes and weights on [-1, 1]. The same rule is
+// mapped onto the two half-vector slope intervals and the average albedo.
+priv const GGX_MS_NODES: [f64; 16] = [
+    -0.9894009349916499, -0.9445750230732326, -0.8656312023878318, -0.7554044083550030,
+    -0.6178762444026438, -0.4580167776572274, -0.2816035507792589, -0.09501250983763744,
+    0.09501250983763744, 0.2816035507792589, 0.4580167776572274, 0.6178762444026438,
+    0.7554044083550030, 0.8656312023878318, 0.9445750230732326, 0.9894009349916499,
+]
+priv const GGX_MS_WEIGHTS: [f64; 16] = [
+    0.02715245941175409, 0.06225352393864789, 0.0951585116824928, 0.1246289712555339,
+    0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
+    0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
+    0.1246289712555339, 0.0951585116824928, 0.06225352393864789, 0.02715245941175409,
+]
+
+priv fn ggx_ms_node(a: f64, b: f64, i: u64) -> f64 {
+    0.5 * (b - a) * GGX_MS_NODES[i] + 0.5 * (b + a)
+}
+
+priv fn ggx_ms_weight(a: f64, b: f64, i: u64) -> f64 {
+    0.5 * (b - a) * GGX_MS_WEIGHTS[i]
+}
+
+priv fn ggx_ms_unit(x: f64) -> bool { std.f64.is_finite(x) && x >= 0.0 && x <= 1.0 }
+
+priv fn ggx_ms_color(c: floki_math.Vec3) -> bool {
+    ggx_ms_unit(c.x) && ggx_ms_unit(c.y) && ggx_ms_unit(c.z)
+}
+
+priv fn ggx_ms_index(ior: f64) -> bool {
+    std.f64.is_finite(ior) && ior >= 1.0 && ior <= 3.0
+}
+
+/// Dielectric normal-incidence reflectance ((ior - 1) / (ior + 1))^2.
+pub fn ggx_dielectric_f0(ior: f64) -> f64 fails { floki_core.FlokiError } {
+    if !ggx_ms_index(ior) { fail .Invalid { field: "cinema_core.ggx_ior" } }
+    let r = (ior - 1.0) / (ior + 1.0)
+    r * r
+}
+
+/// Effective normal-incidence F0 for a metal/dielectric mixture. Dielectric
+/// reflection uses ggx_dielectric_f0(ior); a conductor uses base_color. The
+/// metallic weight linearly blends the two vectors.
+pub fn ggx_f0(metallic: f64, base_color: floki_math.Vec3, ior: f64) -> floki_math.Vec3
+    fails { floki_core.FlokiError } {
+    if !ggx_ms_unit(metallic) || !ggx_ms_color(base_color) {
+        fail .Invalid { field: "cinema_core.ggx_f0" }
+    }
+    let d = ggx_dielectric_f0(ior)?
+    let f = v3(d, d, d)
+    f.lerp(base_color, metallic)
+}
+
+/// F0 for an existing PbrMaterial: specular_weight and specular_tint scale the
+/// dielectric normal-incidence Fresnel, metallic blends toward base_color, and
+/// all other PBR lobes are ignored by this reference model.
+pub fn ggx_f0_from_pbr(m: PbrMaterial) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    m.validate()?
+    let d = ggx_dielectric_f0(m.ior)?
+    let dielectric = product(m.specular_tint, v3(d, d, d)).scale(m.specular_weight)
+    dielectric.lerp(m.base_color, m.metallic)
+}
+
+/// GGX roughness mapped to alpha = max(0.001, roughness^2).
+pub fn ggx_alpha(roughness: f64) -> f64 fails { floki_core.FlokiError } {
+    if !ggx_ms_unit(roughness) { fail .Invalid { field: "cinema_core.ggx_roughness" } }
+    std.f64.max(GGX_MULTISCATTER_MIN_ALPHA, roughness * roughness)
+}
+
+/// Vector Schlick Fresnel F0 + (1 - F0)(1 - cos)^5.
+priv fn ggx_ms_schlick(cosine: f64, f0: floki_math.Vec3) -> floki_math.Vec3 {
+    let m = 1.0 - std.f64.clamp(cosine, 0.0, 1.0)
+    let m2 = m * m
+    let m5 = m2 * m2 * m
+    f0.add(GGX_MS_WHITE.sub(f0).scale(m5))
+}
+
+/// Closed-form hemisphere average of Schlick Fresnel:
+/// 2 * integral_0^1 (F0 + (1 - F0)(1 - mu)^5) mu dmu = F0 + (1 - F0) / 21.
+pub fn ggx_average_fresnel(f0: floki_math.Vec3) -> floki_math.Vec3 {
+    f0.add(GGX_MS_WHITE.sub(f0).scale(1.0 / 21.0))
+}
+
+// Single-scatter directional albedo integral, split at the horizon transition
+// of the half-vector slope mapping s = t / (t + alpha), t = tan(theta_h).
+// This is the Kulla-Conty white-furnace albedo E(mu, alpha): integrate the
+// height-correlated Smith GGX reflection over the visible half-vector domain
+// with Fresnel replaced by F0. Integrating over h removes the narrow mirror
+// peak that makes a hemisphere lookup table inaccurate at low alpha.
+priv fn ggx_ms_albedo_point(mu_o: f64, alpha: f64, f0: floki_math.Vec3) -> floki_math.Vec3 {
+    if !(mu_o > 0.0) { return GGX_MS_BLACK }
+    let mu = std.f64.clamp(mu_o, 0.0, 1.0)
+    let sin_o = std.f64.sqrt(std.f64.max(0.0, 1.0 - mu * mu))
+    let t_cut = (1.0 + sin_o) / mu
+    let t_low = (1.0 - sin_o) / mu
+    let s_cut = t_cut / (t_cut + alpha)
+    let s_low = std.f64.clamp(t_low / (t_low + alpha), 0.0, s_cut)
+    let sv = std.f64.sqrt(alpha * alpha * (1.0 - mu * mu) + mu * mu)
+    let sum = GGX_MS_BLACK
+    for interval in 0..2u64 {
+        let a = if interval == 0u64 { 0.0 } else { s_low }
+        let b = if interval == 0u64 { s_low } else { s_cut }
+        let full_phi = interval == 0u64
+        if b <= a { continue }
+        for i in 0..16u64 {
+            let s = ggx_ms_node(a, b, i)
+            let ws = ggx_ms_weight(a, b, i)
+            let one_minus = 1.0 - s
+            if !(one_minus > 0.0) { continue }
+            let t = alpha * s / one_minus
+            let t2 = t * t
+            let hz = 1.0 / std.f64.sqrt(1.0 + t2)
+            let sh = t * hz
+            let q = 1.0 - 2.0 * s + 2.0 * s * s
+            let weight_h = s * one_minus * std.f64.sqrt(1.0 + t2) / (std.f64.PI * q * q)
+            let phi_max = if full_phi { std.f64.PI } else {
+                if sin_o <= 0.0 || t <= 0.0 { continue }
+                let hr = mu * (t2 - 1.0) / (2.0 * sin_o * t)
+                if hr >= 1.0 { continue }
+                std.f64.acos(std.f64.clamp(hr, -1.0, 1.0))
+            }
+            if !(phi_max > 0.0) { continue }
+            for j in 0..16u64 {
+                let phi = 0.5 * phi_max * (GGX_MS_NODES[j] + 1.0)
+                let wp = 0.5 * phi_max * GGX_MS_WEIGHTS[j]
+                let c = mu * hz + sin_o * sh * std.f64.cos(phi)
+                if c <= 0.0 { continue }
+                let wi_z = 2.0 * c * hz - mu
+                if wi_z <= 0.0 { continue }
+                let sl = std.f64.sqrt(alpha * alpha * (1.0 - wi_z * wi_z) + wi_z * wi_z)
+                let denom = wi_z * sv + mu * sl
+                if !(denom > 0.0) { continue }
+                let factor = 2.0 * wi_z * c / denom
+                let f = ggx_ms_schlick(c, f0)
+                let weight = 2.0 * ws * wp * weight_h * factor
+                sum.x += weight * f.x
+                sum.y += weight * f.y
+                sum.z += weight * f.z
+            }
+        }
+    }
+    v3(
+        std.f64.clamp(sum.x, 0.0, 1.0),
+        std.f64.clamp(sum.y, 0.0, 1.0),
+        std.f64.clamp(sum.z, 0.0, 1.0),
+    )
+}
+
+/// White-furnace directional albedo E(mu, alpha) of the single-scatter GGX
+/// lobe with Fresnel fixed to one. The cosine mu is wo.z in the local frame.
+pub fn ggx_white_albedo(roughness: f64, wo: floki_math.Vec3) -> f64 fails { floki_core.FlokiError } {
+    let alpha = ggx_alpha(roughness)?
+    let eye = wo.normalized()?
+    if eye.z <= 0.0 { return 0.0 }
+    ggx_ms_albedo_point(eye.z, alpha, GGX_MS_WHITE).x
+}
+
+/// Hemisphere average E_avg = 2 * integral_0^1 E(mu, alpha) mu dmu using two
+/// composite eight-point Gauss-Legendre panels.
+pub fn ggx_average_white_albedo(roughness: f64) -> f64 fails { floki_core.FlokiError } {
+    let alpha = ggx_alpha(roughness)?
+    let sum = 0.0
+    for panel in 0..2u64 {
+        let a = if panel == 0u64 { 0.0 } else { 0.5 }
+        let b = if panel == 0u64 { 0.5 } else { 1.0 }
+        for i in 0..16u64 {
+            let mu = ggx_ms_node(a, b, i)
+            let w = ggx_ms_weight(a, b, i)
+            let e = ggx_ms_albedo_point(mu, alpha, GGX_MS_WHITE).x
+            sum += 2.0 * w * mu * e
+        }
+    }
+    std.f64.clamp(sum, 0.0, 1.0)
+}
+
+/// Energy-compensated isotropic GGX microfacet model. The single-scatter lobe
+/// is Trowbridge-Reitz GGX with height-correlated Smith masking and Schlick
+/// Fresnel at f0. The additive multiple-scatter lobe follows the Kulla-Conty
+/// (2017) / Turquin (2019) compensation:
+///
+///   f_ms(wo, wi) = F_avg * (1 - E(wo)) * (1 - E(wi)) / (pi * (1 - E_avg))
+///
+/// where E is the white-furnace directional albedo, E_avg its hemisphere
+/// average and F_avg = f0 + (1 - f0) / 21 is the average Schlick Fresnel.
+/// The white-metal directional albedo is therefore one, coloured metals and
+/// dielectrics lose energy with F0, and the total is bounded by one.
+@derive(Copy, Eq)
+pub struct GgxMultiScatter {
+    priv roughness: f64
+    priv f0: floki_math.Vec3
+    priv average_white: f64
+}
+
+/// Construct a validated energy-compensated GGX surface. Roughness and F0
+/// channels must lie in [0, 1]; the roughness alpha floor is 0.001.
+pub fn GgxMultiScatter.new(roughness: f64, f0: floki_math.Vec3) -> GgxMultiScatter
+    fails { floki_core.FlokiError } {
+    let _ = ggx_alpha(roughness)?
+    if !ggx_ms_color(f0) { fail .Invalid { field: "cinema_core.ggx_f0" } }
+    let avg = ggx_average_white_albedo(roughness)?
+    GgxMultiScatter { roughness, f0, average_white: avg }
+}
+
+/// Construct from a PbrMaterial using ggx_f0_from_pbr and its roughness.
+pub fn GgxMultiScatter.from_pbr(m: PbrMaterial) -> GgxMultiScatter fails { floki_core.FlokiError } {
+    let f0 = ggx_f0_from_pbr(m)?
+    GgxMultiScatter.new(m.roughness, f0)?
+}
+
+/// Surface roughness parameter in [0, 1].
+pub fn GgxMultiScatter.roughness(s: GgxMultiScatter) -> f64 { s.roughness }
+
+/// Normal-incidence reflectance F0 per linear RGB channel.
+pub fn GgxMultiScatter.f0(s: GgxMultiScatter) -> floki_math.Vec3 { s.f0 }
+
+/// Precomputed white-furnace hemisphere average E_avg.
+pub fn GgxMultiScatter.average_white(s: GgxMultiScatter) -> f64 { s.average_white }
+
+/// Dense isotropic GGX D and height-correlated Smith visibility product
+/// D * G2 / (4 wo_z wi_z), equivalent to the pbr_microfacet kernel.
+priv fn ggx_ms_kernel(alpha: f64, eye: floki_math.Vec3, light: floki_math.Vec3,
+    h: floki_math.Vec3) -> f64 {
+    let qx = h.x / alpha
+    let qy = h.y / alpha
+    let q = qx * qx + qy * qy + h.z * h.z
+    let d = 1.0 / (std.f64.PI * alpha * alpha * q * q)
+    let sv = std.f64.sqrt(alpha * alpha * (1.0 - eye.z * eye.z) + eye.z * eye.z)
+    let sl = std.f64.sqrt(alpha * alpha * (1.0 - light.z * light.z) + light.z * light.z)
+    d / (2.0 * (light.z * sv + eye.z * sl))
+}
+
+/// Single-scatter GGX BRDF in inverse steradians. Both directions point away
+/// from the surface; a direction below the local horizon returns zero.
+pub fn GgxMultiScatter.single_scatter(s: GgxMultiScatter, wo: floki_math.Vec3,
+    wi: floki_math.Vec3) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    let eye = wo.normalized()?
+    let light = wi.normalized()?
+    if eye.z <= 0.0 || light.z <= 0.0 { return GGX_MS_BLACK }
+    let h = eye.add(light).normalized()?
+    let alpha = ggx_alpha(s.roughness)?
+    let kernel = ggx_ms_kernel(alpha, eye, light, h)
+    let f = ggx_ms_schlick(eye.dot(h), s.f0)
+    f.scale(kernel)
+}
+
+/// Additive Kulla-Conty multiple-scatter GGX lobe in inverse steradians.
+/// It is nonnegative for non-black F0 and vanishes as roughness approaches
+/// the smooth mirror limit for normal incidence.
+pub fn GgxMultiScatter.multi_scatter(s: GgxMultiScatter, wo: floki_math.Vec3,
+    wi: floki_math.Vec3) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    let eye = wo.normalized()?
+    let light = wi.normalized()?
+    if eye.z <= 0.0 || light.z <= 0.0 { return GGX_MS_BLACK }
+    let alpha = ggx_alpha(s.roughness)?
+    let eo = std.f64.clamp(ggx_ms_albedo_point(eye.z, alpha, GGX_MS_WHITE).x, 0.0, 1.0)
+    let ei = std.f64.clamp(ggx_ms_albedo_point(light.z, alpha, GGX_MS_WHITE).x, 0.0, 1.0)
+    // A 0.2 percent conservative guard keeps finite-quadrature white-furnace
+    // energy at or below one even where the quadrature error is largest.
+    let remaining = std.f64.max(1.0 - s.average_white, 1e-12) * 1.002
+    let scale = (1.0 - eo) * (1.0 - ei) / (std.f64.PI * remaining)
+    product(ggx_average_fresnel(s.f0), v3(scale, scale, scale))
+}
+
+/// Total energy-compensated GGX reflection: single scatter plus the additive
+/// multiple-scatter lobe.
+pub fn GgxMultiScatter.evaluate(s: GgxMultiScatter, wo: floki_math.Vec3,
+    wi: floki_math.Vec3) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    s.single_scatter(wo, wi)?.add(s.multi_scatter(wo, wi)?)
+}
+
+/// Fresnel-weighted single-scatter directional albedo E_F(wo).
+pub fn GgxMultiScatter.single_albedo(s: GgxMultiScatter, wo: floki_math.Vec3)
+    -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    let eye = wo.normalized()?
+    if eye.z <= 0.0 { return GGX_MS_BLACK }
+    let alpha = ggx_alpha(s.roughness)?
+    let e = ggx_ms_albedo_point(eye.z, alpha, GGX_MS_WHITE)
+    let ef = ggx_ms_albedo_point(eye.z, alpha, s.f0)
+    v3(
+        std.f64.clamp(ef.x, 0.0, e.x),
+        std.f64.clamp(ef.y, 0.0, e.y),
+        std.f64.clamp(ef.z, 0.0, e.z),
+    )
+}
+
+/// Total directional albedo E_F(wo) + F_avg * (1 - E(wo)). Every channel is
+/// bounded by one; a white metal (F0 = 1) returns exactly one.
+pub fn GgxMultiScatter.directional_albedo(s: GgxMultiScatter, wo: floki_math.Vec3)
+    -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    let eye = wo.normalized()?
+    if eye.z <= 0.0 { return GGX_MS_BLACK }
+    let alpha = ggx_alpha(s.roughness)?
+    let e = ggx_ms_albedo_point(eye.z, alpha, GGX_MS_WHITE)
+    let ef = s.single_albedo(eye)?
+    let f_avg = ggx_average_fresnel(s.f0)
+    let out = v3(
+        ef.x + f_avg.x * (1.0 - e.x),
+        ef.y + f_avg.y * (1.0 - e.y),
+        ef.z + f_avg.z * (1.0 - e.z),
+    )
+    v3(
+        std.f64.clamp(out.x, 0.0, 1.0),
+        std.f64.clamp(out.y, 0.0, 1.0),
+        std.f64.clamp(out.z, 0.0, 1.0),
+    )
+}

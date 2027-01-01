@@ -1,0 +1,305 @@
+/// Visibility 3D scene upload, covered visibility compilation and sample,
+/// witness and history readback for the render-only film GPU session.
+namespace floki_film_gpu
+
+/// Rectangle of pixels selected for per-path sample evidence.
+@derive(Copy, Eq)
+pub struct VisibilityProbe {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+/// Readback of 4x MSAA depths, owners, witnesses and per-path coverage masks.
+pub struct VisibilitySamples {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub gate_width: u32
+    pub gate_height: u32
+    pub table_digest: str
+    pub depths: Vec<f32>
+    pub slots: Vec<u32>
+    pub witnesses: Vec<u32>
+    pub paint_masks: Vec<u32>
+    pub ambiguous_masks: Vec<u32>
+    pub path_count: u32
+    pub path_masks: Vec<u32>
+}
+
+/// Aggregate counts streamed from the same attachments used by the color gate.
+/// Counts include uncovered samples and every undeclared cross-chart tie.
+pub struct VisibilityCounts {
+    pub samples: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub painted: u64 = 0u64
+    pub ambiguous: u64 = 0u64
+    pub wrong_witness: u64 = 0u64
+    pub table_digest: str = ""
+}
+
+priv fn probe_fits(p: VisibilityProbe, width: u32, height: u32) -> bool {
+    p.width > 0u32 && p.height > 0u32 && p.x < width && p.y < height
+        && p.width <= width - p.x && p.height <= height - p.y
+}
+
+priv fn mask_channel(value: f32) -> f32 {
+    std.f32.floor(std.f32.clamp(value, 0.0, 1.0) * 255.0 + 0.5) / 255.0
+}
+
+/// Match the normal raster's premultiplied RGBA8 and the mask compositor's
+/// Rec.709 coefficients. Edges remain GPU sample tests.
+priv fn mask_paint(p: floki_ink.GpuRichPath, luminance: bool) -> floki_ink.MaskPaint {
+    let alpha = mask_channel(p.tint_a)
+    let value = if luminance {
+        let r = mask_channel(p.tint_r * p.tint_a)
+        let g = mask_channel(p.tint_g * p.tint_a)
+        let b = mask_channel(p.tint_b * p.tint_a)
+        std.num.min(alpha, 0.2126 * r + 0.7152 * g + 0.0722 * b)
+    } else {
+        alpha
+    }
+    floki_ink.MaskPaint { value, alpha }
+}
+
+priv fn compile_coverage(
+    vis: floki_visibility.Vis3dScene, scene: floki_ink.CompiledScene, probe: VisibilityProbe,
+) -> floki_ink.Coverage fails { floki_ink.Error } {
+    if vis.camera.width != scene.width || vis.camera.height != scene.height { fail .Support }
+    if (probe != VisibilityProbe {}) && !probe_fits(probe, scene.width, scene.height) { fail .Support }
+    let c = floki_ink.Coverage.new(vis, scene.paths.len())?
+    c.words[0] = probe.x
+    c.words[1] = probe.y
+    c.words[2] = probe.width
+    c.words[3] = probe.height
+    if evidence_words(c.words.view_of()) == 0u64 { fail .Support }
+    let brushes: Vec<u8> = Vec.filled<u8>(scene.paths.len(), 0u8)
+    for mask in scene.coverage_masks {
+        if mask.start > mask.end || mask.end > scene.paths.len() { fail .Support }
+        for i in mask.start..mask.end {
+            if scene.paths[i].flags == floki_ink.PATH_FLAG_DRAW {
+                brushes[i] = if mask.luminance { 2u8 } else { 1u8 }
+            }
+        }
+    }
+    for i in 0..scene.paths.len() {
+        let path = scene.paths[i]
+        let tag = floki_visibility.DepthTag {
+            mode: path.depth_mode, thing_id: path.thing_id, binding: path.vis_binding,
+            coverage: path.vis_coverage, depth_bias: path.depth_bias,
+        }
+        let bounds = [path.tile_x0, path.tile_y0, path.tile_x1, path.tile_y1]
+        let brush: Option<floki_ink.MaskPaint> = if brushes[i] == 0u8 {
+            .None
+        } else {
+            .Some(mask_paint(path, brushes[i] == 2u8))
+        }
+        // The coverage pass classifies the existing paint. The raster
+        // still reads tint_a directly and premultiplies exactly once.
+        let alpha = if path.vis_binding != 0u32 && path.paint_mode == floki_ink.PAINT_SOLID {
+            std.f32.clamp(path.tint_a, 0.0, 1.0)
+        } else {
+            1.0f32
+        }
+        if !c.begin_path(i, tag, path.flags & 15u32, path.even_odd, bounds, path.seg_count, brush, alpha)? { continue }
+        let start = path.seg_start.to_u64()
+        let end = start + path.seg_count.to_u64()
+        if end > scene.segments.len() { fail .Support }
+        for j in start..end {
+            let e = scene.segments[j]
+            c.edge(e.x0, e.y0, e.x1, e.y1)
+        }
+    }
+    if !c.balanced() { fail .Support }
+    for mask in scene.coverage_masks {
+        c.attach_mask(mask.first, mask.limit, mask.start, mask.end)?
+    }
+    c
+}
+
+/// One witness per lane. Two high bits carry acceptance and ambiguity.
+/// Only an explicitly selected rectangle gets additional per-path storage.
+priv fn evidence_words(header: [u32]) -> u64 {
+    if header.len() < 16u64 { return 0u64 }
+    let pixels = header[5].to_u64() * header[6].to_u64()
+    let selected = header[2].to_u64() * header[3].to_u64()
+    if pixels == 0u64 || pixels > 0x0fff_ffffu64 || selected > pixels { return 0u64 }
+    let words = pixels * 4u64 + selected * header[4].to_u64()
+    if words > 0x3fff_ffffu64 { return 0u64 }
+    words
+}
+
+priv fn upload_visibility(
+    s: FilmGpuSession, handle: u64, vis: floki_visibility.Vis3dScene, coverage: [u32],
+) -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    if vis.camera.width != s.width || vis.camera.height != s.height { fail .Driver { code: -80 } }
+    let cam_arr: [floki_visibility.Vis3dCamera; 1] = [vis.camera.clone()]
+    let fallback = if std.os.target() is .Windows {
+        floki_visibility.hlsl_visibility(false)
+    } else {
+        floki_visibility.metal_visibility()
+    }
+    let rt = if std.os.target() is .Windows {
+        floki_visibility.hlsl_visibility(true)
+    } else {
+        floki_visibility.metal_visibility_rayquery()
+    }
+    let rc = win_build_visibility_3d(
+        handle, cam_arr, vis.vertices.view_of(), vis.tri_meta.view_of(), coverage, rt, fallback,
+    )
+    if rc != 0i32 { fail .Driver { code: rc } }
+}
+
+/// Build Pass 1 4x MSAA 3D depth, thing ID, shadow/AO and coverage evidence
+/// from `vis`. The scene must have no surface table; use
+/// `build_covered_visibility_3d` for covered ink.
+pub fn FilmGpuSession.build_visibility_3d(mut s: FilmGpuSession, vis: floki_visibility.Vis3dScene)
+    -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let rc = win_clear_visibility_3d(handle)
+    if rc != 0i32 { fail .Driver { code: rc } }
+    if vis.surfaces.len() != 0u64 { fail .Driver { code: -80 } }
+    let coverage = floki_ink.Coverage.new(vis, 0u64) catch { _ => fail .Driver { code: -80 } }
+    upload_visibility(s, handle, vis, coverage.words.view_of())?
+}
+
+/// Build Pass 1 visibility with covered ink coverage and retained ink history.
+pub fn FilmGpuSession.build_covered_visibility_3d(
+    mut s: FilmGpuSession, vis: floki_visibility.Vis3dScene, scene: floki_ink.CompiledScene,
+    probe: VisibilityProbe = VisibilityProbe {},
+) -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let rc = win_clear_visibility_3d(handle)
+    if rc != 0i32 { fail .Driver { code: rc } }
+    let c = compile_coverage(vis, scene, probe) catch { _ => fail .Driver { code: -80 } }
+    append_ink_history(mut c.words, scene) catch { _ => fail .Driver { code: -80 } }
+    upload_visibility(s, handle, vis, c.words.view_of())?
+}
+
+/// Deactivate Pass 1 3D visibility gating so subsequent 2D renders run with
+/// un-gated parity.
+pub fn FilmGpuSession.clear_visibility_3d(mut s: FilmGpuSession)
+    -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let rc = win_clear_visibility_3d(handle)
+    if rc != 0i32 { fail .Driver { code: rc } }
+}
+
+/// Read back the 1x closest-sample Pass 1 axial depth in metres and `thing_id`.
+pub fn FilmGpuSession.readback_visibility_3d(mut s: FilmGpuSession)
+    -> (Vec<f32>, Vec<u32>) needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let n = s.width.to_u64() * s.height.to_u64()
+    let depth: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let thing: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let rc = win_readback_visibility_3d(
+        handle,
+        mut depth.items.slice_mut(0u64, n),
+        mut thing.items.slice_mut(0u64, n),
+    )
+    if rc != 0i32 { fail .Driver { code: rc } }
+    (move depth, move thing)
+}
+
+priv fn valid_visibility_read(header: [u32], rect: [u32], depth: u64, slots: u64, evidence: u64) -> bool {
+    if rect.len() != 5u64 || evidence_words(header) == 0u64 { return false }
+    let request = VisibilityProbe { x: rect[0], y: rect[1], width: rect[2], height: rect[3] }
+    if !probe_fits(request, header[5], header[6]) { return false }
+    if rect[4] != 0u32 {
+        for i in 0u64..5u64 { if rect[i] != header[i] { return false } }
+    }
+    let n = request.width.to_u64() * request.height.to_u64()
+    depth == n * 4u64 && slots == depth && evidence == depth + n * rect[4].to_u64()
+}
+
+/// Read sample depths, owners, witnesses and per-path masks for one rectangle.
+/// Call after raster and before clearing the exposure. Positions are
+/// `(x + column, y + row)` plus `VIS_MSAA4_OFFSETS` in lane order.
+pub fn FilmGpuSession.readback_visibility_samples(
+    mut s: FilmGpuSession, x: u32, y: u32, width: u32, height: u32,
+) -> VisibilitySamples needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let request = VisibilityProbe { x, y, width, height }
+    if !probe_fits(request, s.width, s.height) { fail .Driver { code: -85 } }
+    let header = [0u32; 16]
+    let empty_f: [f32; 0] = []
+    let empty_i: [u32; 0] = []
+    let empty_e: [u32; 0] = []
+    let first = win_visibility_samples(handle, [], mut header, mut empty_f, mut empty_i, mut empty_e)
+    if first != 0i32 || header[5] != s.width || header[6] != s.height || evidence_words(header) == 0u64 {
+        fail .Driver { code: -85 }
+    }
+    let n = width.to_u64() * height.to_u64()
+    let selected = header[0] == x && header[1] == y && header[2] == width && header[3] == height
+    let paths = if selected { header[4] } else { 0u32 }
+    let depth: Vec<f32> = Vec.filled<f32>(4u64 * n, 0.0f32)
+    let slots: Vec<u32> = Vec.filled<u32>(4u64 * n, 0u32)
+    let count = (4u64 + paths.to_u64()) * n
+    let evidence: Vec<u32> = Vec.filled<u32>(count, 0u32)
+    let rect = [x, y, width, height, paths]
+    let rc = win_visibility_samples(
+        handle, rect, mut header,
+        mut depth.items.slice_mut(0u64, 4u64 * n), mut slots.items.slice_mut(0u64, 4u64 * n),
+        mut evidence.items.slice_mut(0u64, count),
+    )
+    if rc != 0i32 { fail .Driver { code: rc } }
+    let painted: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let ambiguous: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let witnesses: Vec<u32> = Vec.with_capacity<u32>(4u64 * n)
+    for i in 0..4u64 * n {
+        let bit = 1u32 << (i % 4u64).to_u32()
+        if (evidence[i] & 0x80000000u32) != 0u32 { painted[i / 4u64] |= bit }
+        if (evidence[i] & 0x40000000u32) != 0u32 { ambiguous[i / 4u64] |= bit }
+        witnesses.push(evidence[i] & 0x3fffffffu32)
+    }
+    let masks = [evidence[i] for i in 4u64 * n..count]
+    let hash = Vec.new<u8>()
+    for i in 8u64..16u64 { hash.push_u32_le(header[i]) }
+    VisibilitySamples {
+        x, y, width, height, gate_width: s.width, gate_height: s.height,
+        table_digest: std.enc.hex_str(hash), depths: move depth, slots: move slots,
+        witnesses: move witnesses, paint_masks: move painted, ambiguous_masks: move ambiguous,
+        path_count: paths, path_masks: move masks,
+    }
+}
+
+/// Stream bounded strips from the same attachments used by the color gate.
+pub fn FilmGpuSession.visibility_counts(mut s: FilmGpuSession, table: floki_visibility.SurfaceTable)
+    -> VisibilityCounts needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let counts = VisibilityCounts { table_digest: table.digest() }
+    let y = 0u32
+    while y < s.height {
+        let rows = std.num.min(64u32, s.height - y)
+        let strip = s.readback_visibility_samples(0u32, y, s.width, rows)?
+        if strip.table_digest != counts.table_digest { fail .Driver { code: -85 } }
+        for i in 0..strip.slots.len() {
+            counts.samples += 1u64
+            let bit = 1u32 << (i % 4u64).to_u32()
+            if (strip.paint_masks[i / 4u64] & bit) != 0u32 { counts.painted += 1u64 }
+            if (strip.ambiguous_masks[i / 4u64] & bit) != 0u32 { counts.ambiguous += 1u64 }
+            let slot = strip.slots[i]
+            let witness = strip.witnesses[i]
+            if slot == 0u32 {
+                counts.misses += 1u64
+                if witness != 0u32 || strip.depths[i] != floki_visibility.VIS_MISS_DEPTH_M {
+                    counts.wrong_witness += 1u64
+                }
+                continue
+            }
+            let .Ok(row) = try table.binding(slot) else { counts.wrong_witness += 1u64; continue }
+            if witness <= row.first || witness - row.first > row.count
+                || !(strip.depths[i] > 0.0 && strip.depths[i] < floki_visibility.VIS_MISS_DEPTH_M) {
+                counts.wrong_witness += 1u64
+            }
+        }
+        y += rows
+    }
+    counts
+}

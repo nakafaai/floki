@@ -1,0 +1,191 @@
+namespace floki_film_host
+
+/// One frame painter that owns the precomputed shutter scenes, accumulated
+/// linear sensor and completed exposure records. It implements the generic
+/// DXR FilmSequence callback trait; all show calls happen before the device
+/// opens so the callbacks stay service-free.
+pub struct Painter {
+    priv plan: floki_film_show.FilmFramePlan,
+    priv raster: floki_core.Extent,
+    priv adapter: u32,
+    priv expected: floki_gpu.ShaderReceipt,
+    priv strip: floki_gpu.FilmStrip,
+    priv scenes: Vec<Option<floki_film.FilmScene>>,
+    priv exposures: Vec<FilmExposureRecord>,
+    priv pixels: Vec<floki_core.LinearRgb>,
+    priv moments: Vec<floki_gpu.FilmMoments>,
+    priv device: Option<floki_gpu.DxQueryAdapter> = .None,
+    priv received: u32 = 0,
+}
+
+priv fn painter_extent_ok(raster: floki_core.Extent) -> bool {
+    let w = raster.width.to_u64()
+    let h = raster.height.to_u64()
+    w >= 8 && h >= 8 && w <= 8192 && h <= 8192 && w % 2 == 0 && h % 2 == 0
+}
+
+/// Build a painter and precompute every shutter scene at its exact rational
+/// instant. Scene transfer admission is checked before any device opens.
+pub fn Painter.new(clock: floki_film_show.FilmClock, plan: floki_film_show.FilmFramePlan, raster: floki_core.Extent,
+    adapter: u32, expected: floki_gpu.ShaderReceipt) -> Painter
+    needs { floki_film_show.FilmShow } fails { floki_core.FlokiError } {
+    if !painter_extent_ok(raster) { fail .Invalid { field: "film.raster" } }
+    if plan.strata == 0 || plan.strata > floki_film_show.PARAMS_MAX_STRATA ||
+        plan.samples_per_stratum == 0 || plan.samples_per_stratum > floki_film_show.PARAMS_MAX_SAMPLES {
+        fail .Invalid { field: "film.strata" }
+    }
+    let count = raster.width.to_u64() * raster.height.to_u64()
+    let black = floki_core.LinearRgb { r: 0.0, g: 0.0, b: 0.0 }
+    let scenes = Vec.with_capacity<Option<floki_film.FilmScene>>(plan.strata.to_u64())
+    let exposures = Vec.with_capacity<FilmExposureRecord>(plan.strata.to_u64())
+    let budget = floki_gpu.Budget {
+        limit_bytes: HOST_BUDGET_BYTES, current_bytes: 0, reserve_bytes: 0,
+    }
+    for phase in 0..plan.strata {
+        let instant = clock.instant(plan.frame, plan.shutter_angle_mdeg, plan.strata, phase)?
+        let exposure = floki_film_show.FilmShow.exposure(instant)?
+        let floki_film_show.FilmExposure { scene, simulation_s, simulation_tick } = exposure
+        let strip = floki_gpu.FilmStrip {
+            width: raster.width, height: raster.height, first_row: 0, rows: raster.height,
+            sample_start: phase * plan.samples_per_stratum,
+            samples: plan.samples_per_stratum, seed: plan.exposure_seed,
+        }
+        let _ = floki_gpu.film_transfer(scene, strip, budget) catch { _ =>
+            fail .Invalid { field: "film.scene" }
+        }
+        let triangles = scene.triangles.len()
+        let voxels = scene.medium.voxels.len()
+        exposures.push(FilmExposureRecord {
+            phase, strata: plan.strata, sample_count: plan.samples_per_stratum,
+            sample_start: phase * plan.samples_per_stratum, seed: plan.exposure_seed,
+            ticks: plan.ticks, samples: plan.samples,
+            screen_s: instant.seconds_f64(), simulation_s, simulation_tick,
+            triangles, voxels,
+        })
+        scenes.push(.Some(move scene))
+    }
+    let strip = floki_gpu.FilmStrip {
+        width: raster.width, height: raster.height, first_row: 0, rows: raster.height,
+        sample_start: 0, samples: plan.samples_per_stratum, seed: plan.exposure_seed,
+    }
+    Painter {
+        plan: plan.clone(), raster, adapter, expected: expected.clone(), strip, scenes, exposures,
+        pixels: Vec.filled<floki_core.LinearRgb>(count, black),
+        moments: Vec.filled<floki_gpu.FilmMoments>(count, floki_gpu.FilmMoments {}),
+    }
+}
+
+priv fn painter_phase_ok(painter: Painter, phase: u32, strip: floki_gpu.FilmStrip) -> bool {
+    let per = painter.plan.samples_per_stratum
+    phase < painter.plan.strata &&
+        strip.width == painter.raster.width && strip.height == painter.raster.height &&
+        strip.first_row == 0 && strip.rows == painter.raster.height &&
+        strip.samples == per && strip.sample_start == phase * per &&
+        strip.seed == painter.plan.exposure_seed
+}
+
+impl floki_gpu.FilmSequence for Painter {
+    fn prepare(mut source: Painter, phase: u32, strip: floki_gpu.FilmStrip)
+        -> floki_film.FilmScene fails { floki_core.FlokiError } {
+        if !painter_phase_ok(source, phase, strip) { fail .Invalid { field: "film.interval" } }
+        let index = phase.to_u64()
+        if index >= source.scenes.len() { fail .Invalid { field: "film.interval" } }
+        let replaced = std.Vec.replace(mut source.scenes, index, .None) catch {
+            _ => fail .Invalid { field: "film.order" }
+        }
+        let .Some(scene) = replaced else { fail .Invalid { field: "film.order" } }
+        move scene
+    }
+
+    fn receive(mut source: Painter, phase: u32, strip: floki_gpu.FilmStrip,
+        batch: floki_gpu.FilmSamples) fails { floki_core.FlokiError } {
+        if !painter_phase_ok(source, phase, strip) || source.received != phase ||
+            phase >= source.plan.strata || source.exposures.len() != source.plan.strata.to_u64() ||
+            source.exposures[phase.to_u64()].submissions != 0 {
+            fail .Invalid { field: "film.order" }
+        }
+        if batch.adapter.index != source.adapter ||
+            (source.device is .Some(previous) && previous != batch.adapter) {
+            fail .Invalid { field: "film.adapter" }
+        }
+        let shader: view floki_gpu.ShaderReceipt = batch.shader
+        if shader.target != source.expected.target ||
+            shader.source_digest != source.expected.source_digest ||
+            shader.reflection_digest != source.expected.reflection_digest ||
+            shader.artifact_digest != source.expected.artifact_digest ||
+            shader.artifact_bytes != source.expected.artifact_bytes {
+            fail .Invalid { field: "film.shader" }
+        }
+        let count = strip.width.to_u64() * strip.rows.to_u64()
+        let base = strip.width.to_u64() * strip.first_row.to_u64()
+        let groups = strip.group_count() catch { _ => fail .Invalid { field: "film.strip" } }
+        if batch.fence_value != 1 || batch.groups != groups ||
+            batch.pixels.len() != count || batch.moments.len() != count ||
+            base + count > source.pixels.len() || source.moments.len() != source.pixels.len() {
+            fail .Invalid { field: "film.readback" }
+        }
+        source.device = .Some(batch.adapter)
+        let weight = 1.0f32 / source.plan.strata.to_f32()
+        for i in 0..count {
+            let c = batch.pixels[i]
+            let p = source.pixels[base + i]
+            source.pixels[base + i] = floki_core.LinearRgb {
+                r: p.r + weight * c.r, g: p.g + weight * c.g, b: p.b + weight * c.b,
+            }
+            let before = source.moments[base + i]
+            let m = batch.moments[i]
+            source.moments[base + i] = floki_gpu.FilmMoments {
+                luminance: before.luminance + weight * m.luminance,
+                second: before.second + weight * m.second,
+                radius: before.radius + weight * m.radius,
+            }
+        }
+        let index = phase.to_u64()
+        source.exposures[index].submissions = 1
+        source.exposures[index].peak_buffer_bytes = batch.allocation
+        source.exposures[index].upload_bytes = batch.uploaded_bytes
+        source.exposures[index].readback_bytes = batch.readback_bytes
+        source.exposures[index].dispatches = batch.dispatches
+        source.exposures[index].device_input_bytes = batch.device_input_bytes
+        source.received += 1
+    }
+}
+
+/// Develop the accumulated linear negative, run the optional CPU spatial
+/// resolve and return validated RGBA8 plus the development record.
+pub fn Painter.develop(mut painter: Painter, modules: [floki_gpu.DxComputeModule],
+    params: floki_film_show.FilmParams, memory_limit: u64) -> (Vec<u8>, PrintRecord)
+    needs { FilmDevice } fails { floki_core.FlokiError } {
+    let .Some(adapter) = painter.device else { fail .Invalid { field: "film.device" } }
+    if adapter.index != painter.adapter || painter.received != painter.plan.strata {
+        fail .Invalid { field: "film.coverage" }
+    }
+    let sample_count = painter.plan.cache_key.sample_count
+    if params.denoise {
+        floki_render.resolve_film(painter.raster, mut painter.pixels,
+            painter.moments.view_of(), sample_count)?
+    }
+    let settings = floki_gpu.FilmDevelopment {
+        width: painter.raster.width, height: painter.raster.height,
+        samples: sample_count, seed: painter.plan.print_seed, stock: params.stock,
+    }
+    let budget = floki_gpu.Budget {
+        limit_bytes: memory_limit, current_bytes: 0, reserve_bytes: 0,
+    }
+    let request = floki_gpu.DxQueryRequest {
+        allow_hardware: true, adapter_index: adapter.index, timeout_ms: HOST_TIMEOUT_MS, budget,
+    }
+    let report = FilmDevice.print(request, settings, painter.pixels.view_of(),
+        painter.moments.view_of(), modules)?
+    let rgba = settings.rgba(report) catch { error => fail .Invalid { field: "film.display.$error" } }
+    let record = PrintRecord {
+        adapter: report.adapter, fence_value: report.fence_value, seed: settings.seed,
+        stock: settings.stock, schedule: move report.schedule, shaders: move report.shaders,
+    }
+    let identities = [m.identity() for m in modules]
+    if record.adapter.index != adapter.index || !same_camera(record.adapter, adapter) ||
+        !print_matches(record, settings, identities.view_of()) {
+        fail .Invalid { field: "film.development" }
+    }
+    (move rgba, move record)
+}

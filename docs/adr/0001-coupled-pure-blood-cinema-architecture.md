@@ -14,7 +14,7 @@ The verified repository state on `origin/main` at commit `f0e66b1` (Blood `0.0.2
 | External locked dependencies | 4 (`abi`, `timeline`, `color`, test-only `verify`) | [package.lock](../../package.lock) |
 | Total `.blood` source files | 1,293 | `git ls-tree -r --full-tree HEAD` |
 | Monolithic `pkg/physics` `.blood` files | 101 | [pkg/physics](../../pkg/physics/README.md) |
-| Pinned native/shader boundary files (`legacy_files`) | 12 (3 Windows D3D12/NVENC, 2 Apple Metal, 7 Vulkan/Slang) | [source_audit.blood](../../pkg/cli/source_audit.blood), [source-boundary.md](../source-boundary.md) |
+| Pinned native/shader boundary files (`native_source_files`) | 12 (3 Windows D3D12/NVENC, 2 Apple Metal, 7 Vulkan/Slang) | [source_audit.blood](../../pkg/cli/source_audit.blood), [source-boundary.md](../source-boundary.md) |
 | Adapter parity retirement gate | 107 total cases (Vulkan 41, D3D12 33, Metal 33); awaiting Apple Metal 33/33 hardware sign-off before literal `only_blood_sources: true` | [source-boundary.md](../source-boundary.md), [parity_plan.blood](../../pkg/cli/parity_plan.blood) |
 
 Three structural pressures motivate a clean four-phase decomposition:
@@ -30,7 +30,7 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
 ### Phase 1: Pure Blood Core Completion and Agent/Director DX (Shipped: Agent DX + 100% Pure Blood Source Boundary)
 
 - **Agent-native ergonomics (Shipped in PR #80):** Structured JSON `"fix"` recovery hints across CLI JSON errors and MCP/session error payloads, `floki help [topic]` (`--json` and plain text) for offline reference discovery, canonical `skills/floki/SKILL.md` agent guide, measured `docs/benchmarks.md`, and transparent `docs/limits.md`.
-- **Literal Pure Blood source boundary (Shipped):** Completed the 107-case parity sign-off across Vulkan (41), D3D12 (33), and Apple Metal (33) and retired all 12 legacy C/Objective-C/HLSL/Slang boundary files so `floki audit-source` reports `only_blood_sources: true` with `legacy_files: []`.
+- **Literal Pure Blood source boundary (Shipped):** Completed the 107-case parity sign-off across Vulkan (41), D3D12 (33), and Apple Metal (33) and retired all 12 historical C/Objective-C/HLSL/Slang boundary files so `floki audit-source` reports `only_blood_sources: true` with `native_source_files: []`.
 
 ### Phase 2: Multi-Physics Bus (`pkg/sim_core`) and Indexed Cache (`pkg/cache`) (Shipped in PR #81)
 
@@ -69,10 +69,10 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
 | Phase | Scope | Status | Verification |
 | --- | --- | --- | --- |
 | Phase 1 | Agent DX (`floki help`, JSON `"fix"` hints, `skills/floki/SKILL.md`, `docs/limits.md`, `docs/benchmarks.md`) | Shipped (PR #80) | Verified offline via CLI and unit tests |
-| Phase 1 (Boundary) | Retire 12 native adapter/shader boundary files (`only_blood_sources: true`) | Shipped (0 legacy files) | 107/107 parity verified (Vulkan 41, D3D12 33, Metal 33); `audit-source` enforces `only_blood_sources: true` |
+| Phase 1 (Boundary) | Retire 12 native adapter/shader boundary files (`only_blood_sources: true`) | Shipped (0 native files) | 107/107 parity verified (Vulkan 41, D3D12 33, Metal 33); `audit-source` enforces `only_blood_sources: true` |
 | Phase 2 | `pkg/sim_core` (240 Hz bus, IPC barrier, CouplingLedger) and `pkg/cache` (`.ftake` BLAKE3 container) | Shipped (PR #81) | `caps: []`, full CPU torture suite + offline shader builds |
 | Phase 3 | `pkg/deformable` (Barrier-IPC cloth/tearing, Tet FEM, Cosserat hair) and `pkg/rigid` (islands, joints, fracture, debris) | Shipped (PRs #82, #83) | `caps: []`, full CPU torture suites + offline shader builds |
-| Phase 4 | `pkg/continuum` (sparse APIC/FLIP, MLS-MPM, Pyro) + `pkg/graph` (zero-copy BLAS/TLAS refit, 10M-instance LOD) | Shipped | `caps: []`, 20 workspace members, 26 grants, 12 legacy files, full CPU torture suites + offline C11/HLSL builds |
+| Phase 4 | `pkg/continuum` (sparse APIC/FLIP, MLS-MPM, Pyro) + `pkg/graph` (zero-copy BLAS/TLAS refit, 10M-instance LOD) | Shipped | `caps: []`, 20 workspace members, 26 grants, 12 native files, full CPU torture suites + offline C11/HLSL builds |
 
 ## Architecture Diagrams: Before vs After
 

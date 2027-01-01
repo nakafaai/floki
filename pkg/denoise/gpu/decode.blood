@@ -1,0 +1,123 @@
+namespace floki_denoise
+
+priv fn read_f32_bits(data: [u8], offset: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, offset))
+}
+
+priv fn read_f64_bits(data: [u8], offset: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, offset))
+}
+
+/// Decode terminal readback bytes (final color then final history) into the
+/// CPU resolve output shape and shared `resolve_digest`. Rejects wrong
+/// length, nonzero padding, non-finite or out-of-range values and history
+/// records that disagree with the final color or descriptor.
+pub fn DenoiseGpuPlan.decode(plan: DenoiseGpuPlan, readback: [u8]) -> DenoiseGpuOutput
+    fails { floki_core.FlokiError } {
+    plan.validate()?
+    if readback.len() != plan.readback_bytes() { fail .Invalid { field: "denoise.gpu.readback.length" } }
+    let .Some(pixels) = plan.frame.pixel_count() else { fail .Invalid { field: "denoise.extent" } }
+    let color_bytes = DENOISE_GPU_COLOR_BYTES * pixels
+    let color = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    for i in 0..pixels {
+        let base = i * DENOISE_GPU_COLOR_BYTES
+        let r = read_f32_bits(readback, base)
+        let g = read_f32_bits(readback, base + 4)
+        let b = read_f32_bits(readback, base + 8)
+        if !(std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b) &&
+            r >= 0.0 && r <= DENOISE_MAX_COLOR && g >= 0.0 && g <= DENOISE_MAX_COLOR &&
+            b >= 0.0 && b <= DENOISE_MAX_COLOR) {
+            fail .Invalid { field: "denoise.gpu.color" }
+        }
+        if std.bytes.load_u32_le(readback, base + 12) != 0 { fail .Invalid { field: "denoise.gpu.padding" } }
+        color.push(floki_core.LinearRgb { r, g, b })
+    }
+    let temporal = (plan.flags & DENOISE_GPU_FLAG_TEMPORAL) != 0
+    let has_depth = temporal && (plan.flags & DENOISE_GPU_FLAG_DEPTH) != 0
+    let has_normal = temporal && (plan.flags & DENOISE_GPU_FLAG_NORMAL) != 0
+    let has_object = temporal && (plan.flags & DENOISE_GPU_FLAG_OBJECT) != 0
+    let current = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    let moments = Vec.with_capacity<DenoiseMoments>(pixels)
+    let samples = Vec.with_capacity<u32>(pixels)
+    let depths = Vec.with_capacity<f32>(pixels)
+    let normals = Vec.with_capacity<floki_math.Vec3>(pixels)
+    let objects = Vec.with_capacity<u32>(pixels)
+    for i in 0..pixels {
+        let base = color_bytes + i * DENOISE_GPU_HISTORY_BYTES
+        if std.bytes.load_u32_le(readback, base + 76) != 0 ||
+            std.bytes.load_u32_le(readback, base + 88) != 0 ||
+            std.bytes.load_u32_le(readback, base + 92) != 0 {
+            fail .Invalid { field: "denoise.gpu.padding" }
+        }
+        if std.bytes.load_u32_le(readback, base) != std.f32.to_bits(color[i].r) ||
+            std.bytes.load_u32_le(readback, base + 4) != std.f32.to_bits(color[i].g) ||
+            std.bytes.load_u32_le(readback, base + 8) != std.f32.to_bits(color[i].b) ||
+            std.bytes.load_u32_le(readback, base + 12) != 0 {
+            fail .Invalid { field: "denoise.gpu.history" }
+        }
+        if std.bytes.load_u32_le(readback, base + 28) != 0 ||
+            std.bytes.load_u32_le(readback, base + 40) != 0 ||
+            std.bytes.load_u32_le(readback, base + 44) != 0 {
+            fail .Invalid { field: "denoise.gpu.padding" }
+        }
+        if !temporal {
+            for off in [16u64, 20, 24, 32, 36] {
+                if std.bytes.load_u32_le(readback, base + off) != 0 {
+                    fail .Invalid { field: "denoise.gpu.history" }
+                }
+            }
+            if std.bytes.load_u64_le(readback, base + 48) != 0 ||
+                std.bytes.load_u64_le(readback, base + 56) != 0 ||
+                std.bytes.load_u64_le(readback, base + 64) != 0 ||
+                std.bytes.load_u32_le(readback, base + 72) != 0 ||
+                std.bytes.load_u32_le(readback, base + 80) != 1 ||
+                std.bytes.load_u32_le(readback, base + 84) != 0 {
+                fail .Invalid { field: "denoise.gpu.history" }
+            }
+        }
+        current.push(floki_core.LinearRgb {
+            r: read_f32_bits(readback, base + 16), g: read_f32_bits(readback, base + 20),
+            b: read_f32_bits(readback, base + 24),
+        })
+        moments.push(DenoiseMoments {
+            mean: read_f32_bits(readback, base + 32), second: read_f32_bits(readback, base + 36),
+        })
+        if has_depth {
+            depths.push(read_f32_bits(readback, base + 72))
+        } else if std.bytes.load_u32_le(readback, base + 72) != 0 {
+            fail .Invalid { field: "denoise.gpu.history" }
+        }
+        if has_normal {
+            normals.push(floki_math.Vec3 {
+                x: read_f64_bits(readback, base + 48),
+                y: read_f64_bits(readback, base + 56),
+                z: read_f64_bits(readback, base + 64),
+            })
+        } else if std.bytes.load_u64_le(readback, base + 48) != 0 ||
+            std.bytes.load_u64_le(readback, base + 56) != 0 ||
+            std.bytes.load_u64_le(readback, base + 64) != 0 {
+            fail .Invalid { field: "denoise.gpu.history" }
+        }
+        let sample_count = std.bytes.load_u32_le(readback, base + 80)
+        samples.push(sample_count)
+        if has_object {
+            objects.push(std.bytes.load_u32_le(readback, base + 84))
+        } else if std.bytes.load_u32_le(readback, base + 84) != 0 {
+            fail .Invalid { field: "denoise.gpu.history" }
+        }
+    }
+    let history = TemporalHistory {
+        frame: plan.frame,
+        color: color.clone(),
+        current_color: current,
+        moments,
+        samples,
+        key: plan.output_key,
+        depth: if has_depth { .Some(depths) } else { .None },
+        normal: if has_normal { .Some(normals) } else { .None },
+        object_id: if has_object { .Some(objects) } else { .None },
+    }
+    history.validate()?
+    let digest = resolve_digest(plan.frame, plan.config.spatial_enabled, plan.output_key, color.view_of())
+    DenoiseGpuOutput { frame: plan.frame, color, history, digest }
+}

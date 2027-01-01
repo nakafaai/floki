@@ -4,7 +4,7 @@ Build a scene directly in Blood from geometry, layers and timed edits. The [ligh
 
 ## Run the Tide Tower simulation
 
-Use the [game API](../../docs/tide-tower.md) to advance a world with fixed ticks, stream pages by stable ID, submit input transitions and replay a saved game. Its [scheduler](game_schedule.blood) orders conflicting components. A [viewport](../render/tide_view.blood) consumes owned snapshots. The desktop view can ask for [distant objects](game_distance.blood) from admitted pages outside the collision working set. These poses share the live mechanism projection. They never allocate new collision handles or enter a save.
+Use the [game API](../../docs/tide-tower.md) to advance a world with fixed ticks, stream pages by stable ID, submit input transitions and replay a saved game. Saves use the current schema version 2: `TideGame.save` rejects every other version and `TideGame.load` accepts only schema 2 bytes, rejecting version 1 captures without migration. Its [scheduler](game_schedule.blood) orders conflicting components. A [viewport](../render/tide_view.blood) consumes owned snapshots. The desktop view can ask for [distant objects](game_distance.blood) from admitted pages outside the collision working set. These poses share the live mechanism projection. They never allocate new collision handles or enter a save.
 
 An owned [frame object](game_frame.blood) applies pitch around X before roll around Z. The game produces zero roll. The desktop view uses roll for the [rotor assembly](../render/tide_equipment.blood) in its own snapshot.
 
