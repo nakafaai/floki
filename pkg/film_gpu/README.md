@@ -21,6 +21,14 @@ All operations live on the linear `FilmGpuSession` under the `FilmGpuHost` bundl
 
 Negative driver codes from the backend are preserved in `.Driver { code }`. The session is single-threaded and session-confined.
 
+## Four-sample surface evidence
+
+Both backends use [the compiled ink upload](../ink/compiler/covered_frame.blood) and [the same tile history](../ink/compiler/sample_history.blood). Keep the original operation order through raster and composite dispatches. A plate save preserves the four colors in a shared tile. A write to that tile starts a new lifetime when the previous colors no longer apply.
+
+Use the [visibility contract](../visibility/README.md#read-four-samples-per-pixel) to interpret `VisibilitySamples`. Each pixel has four axial depths and owner slots in rotated-grid order. Match `table_digest` to the bound surface table before interpreting one-based triangle witnesses. Only the exact nonempty probe returns per-path masks. Counts use strips of at most 64 rows and omit the path tail. They include misses, paint, ambiguity and inconsistent owner, depth or witness values.
+
+Direct3D 12 checks the resident header again after the copy fence. Metal keeps the upload layout with the completed exposure and gathers the requested rows from tightly packed planes. Both feed the same mask decoder and witness checks. The [plate regression](film_gpu_tests.blood) separates foreground and background draws with a save. On the half-pixel boundary two lanes belong to each surface. The expected resolved RGBA8 bytes are `78 58 68 ff`.
+
 ## Backends
 
 The Windows x64 backend is a trimmed Direct3D 12 implementation in the package root:
@@ -57,7 +65,7 @@ The shared raster and coverage math come from `floki_ink.hlsl_raster()`, and vis
 
 ## Checks
 
-Run the CPU and Windows hardware tests from the workspace root with Blood 0.0.30:
+Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_gpu/film_gpu_tests.blood --engine native`. With device permission, include the Windows hardware tests using Blood 0.0.30:
 
 ```sh
 blood --frozen test pkg/film_gpu

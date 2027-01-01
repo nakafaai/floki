@@ -152,6 +152,8 @@ The [host library](pkg/host/README.md) provides scene, HUD and audio services. T
 
 Use [game agent](pkg/cli/README.md#drive-the-player-from-an-agent) to inspect a verified build, submit actions and record a reproducible session over standard input. [Desktop packaging](pkg/cli/README.md#package-a-desktop-build) with `--store itch` produces a deterministic `game.zip` with relative paths and executable permissions. The CLI reopens the ZIP and validates each file against the staged bundle. Upload and store installation are separate steps.
 
+The [desktop export checks](.github/workflows/full.yml) build a native starter on Linux x64 and macOS arm64. Each runner extracts the ZIP, launches the executable with an empty tool search path and compares its agent output, actions and replay trace with the original session. These checks cover terminal play. They do not exercise graphics, audio hardware, Apple notarization or store delivery.
+
 [Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
 
 ### Development
