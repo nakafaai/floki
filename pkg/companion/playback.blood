@@ -1,0 +1,130 @@
+namespace floki_companion
+
+priv fn motion_access(mut hub: Hub, grant: str) -> bool needs { CompanionClock } {
+    if hub.invalidated || hub.review.active || hub.review.stopping || !hub_live(mut hub, grant, .Pixels) { return false }
+    if hub.motion_recipient is .Some(owner) && owner != grant { return false }
+    let .Some(token) = hub.ledger.tokens.get_view(grant) else { return false }
+    token.claims.role == .Playtester
+}
+
+/// Local producer only. Stop submitting when the listener is retiring,
+/// the original grant expired or the source was invalidated.
+pub fn Hub.motion_grant(mut hub: Hub) -> Option<str> needs { CompanionClock } {
+    let .Some(grant) = hub.motion_recipient.clone() else { return .None }
+    if motion_access(mut hub, grant) { .Some(move grant) } else { .None }
+}
+
+priv fn discard_motion(mut hub: Hub, reason: ControlStop) {
+    if hub.lease.ticket is .Some(ticket) && ticket.grant_id == hub.motion.grant {
+        hub.lease.stop(reason)
+        hub.actions.clear()
+    }
+    hub.motion = MotionChannel { epoch: hub.motion.epoch }
+}
+
+priv fn refresh_motion(mut hub: Hub) needs { CompanionClock } {
+    if hub.motion.last.is_none() { return }
+    let grant = hub.motion.grant.clone()
+    if !motion_access(mut hub, grant) { discard_motion(mut hub, .Revoked) }
+}
+
+/// Remains true through drain until End is handed to HTTP or the stream aborts.
+pub fn Hub.motion_active(mut hub: Hub, epoch: u64) -> bool needs { CompanionClock } {
+    refresh_motion(mut hub)
+    hub.motion.last.is_some() && hub.motion.epoch == epoch
+}
+
+/// Maximum combined Annex B and PCM bytes for the next pair. A producer
+/// must check this before submission and keep its own device reservation.
+pub fn Hub.motion_credit(mut hub: Hub, epoch: u64) -> u64 needs { CompanionClock } {
+    refresh_motion(mut hub)
+    if hub.motion.epoch != epoch { return 0 }
+    motion_capacity(hub.motion)
+}
+
+/// Trusted local host only. The first pair must contain an actual IDR.
+/// Supplying a grant ID selects the recipient, never authenticates a reader.
+pub fn Hub.begin_motion(mut hub: Hub, grant: str, first: MotionSample, byte_limit: u64)
+    needs { CompanionClock } fails { MotionError } {
+    refresh_motion(mut hub)
+    if hub.motion.last.is_some() { fail .Busy }
+    if !motion_access(mut hub, grant) { fail .Denied }
+    if byte_limit == 0 || byte_limit > MOTION_LIMIT { fail .Budget }
+    let .Some(code) = first.profile else { fail .Packet }
+    let key = first.receipt.key
+    if key.project != hub.scope.project || key.session != hub.scope.session || key.incarnation != hub.scope.incarnation ||
+        key.applied_rev.value != hub.state.revision || key.epoch.value <= hub.motion.epoch ||
+        (hub.last_key is .Some(old) && key.epoch <= old.epoch) { fail .Identity }
+    let next = MotionChannel { grant: grant.clone(), epoch: key.epoch.value, profile: code.clone(), limit: byte_limit }
+    queue_motion(mut next, first)?
+    // A prior still cannot authorize input against an unseen moving view.
+    hub.lease.stop(.Reload)
+    hub.actions.clear()
+    hub.motion = move next
+}
+
+/// Retry the same pair on pressure. If it is lost, release this stream
+/// and rejoin at an IDR in a fresh epoch. Never splice in a later delta.
+pub fn Hub.publish_motion(mut hub: Hub, sample: MotionSample) needs { CompanionClock } fails { MotionError } {
+    refresh_motion(mut hub)
+    if hub.motion.last.is_none() { fail .Closed }
+    queue_motion(mut hub.motion, sample)?
+}
+
+/// Stop admission and append End after all accepted pairs. The last pull
+/// or a disconnect releases the queue. An explicit release aborts it now.
+pub fn Hub.drain_motion(mut hub: Hub, epoch: u64) needs { CompanionClock } fails { MotionError } {
+    refresh_motion(mut hub)
+    let .Some(last) = hub.motion.last else { fail .Closed }
+    if epoch != hub.motion.epoch || hub.motion.draining { fail .Closed }
+    let meta = motion_metadata(last, hub.motion.profile)
+    meta.pts.value += 1
+    meta.dts = meta.pts
+    let end = std.bytes.Bytes.with_capacity(MOTION_HEADER)
+    hub.motion.encoder.write(.End, 0, meta, b"", mut end) catch { _ => fail .Wire }
+    hub.motion.queue.push(MotionBuffer { bytes: move end, reserved: MOTION_HEADER })
+    hub.motion.draining = true
+}
+
+pub fn Hub.release_motion(mut hub: Hub, epoch: u64) -> bool {
+    if hub.motion.last.is_none() || hub.motion.epoch != epoch { return false }
+    discard_motion(mut hub, .Reload)
+    true
+}
+
+priv fn open_motion(mut hub: Hub, conn: http.ConnId, grant: str) -> http.Outcome
+    needs { CompanionClock } fails { AccessError } {
+    refresh_motion(mut hub)
+    if hub.motion.grant != grant || hub.motion.last.is_none() { fail .Forbidden }
+    if hub.motion.reader.is_some() { fail .Limit }
+    let .Ok(head) = try http.ResponseHead.ok().with_content_type("application/vnd.floki.viewport.v1") else { return .Abort }
+    hub.motion.reader = .Some(conn.raw())
+    .Pull { head: move head, flight: http.FlightId.new(conn.raw()) }
+}
+
+priv fn pull_motion(mut hub: Hub, mut out: std.bytes.Bytes, credit: u64) -> http.PullStep needs { CompanionClock } {
+    refresh_motion(mut hub)
+    if hub.motion.reader.is_none() { return .Abort }
+    if hub.motion.queue.is_empty() || credit == 0 { return .Wait }
+    if hub.motion.paid == 0 {
+        let .Some(token) = hub.ledger.tokens.get_view(hub.motion.grant) else { return .Abort }
+        if !token.budgets.media.allow(CompanionClock.now_ns()) { return .Wait }
+        hub.motion.paid = 1_048_576
+    }
+    let start = hub.motion.offset
+    let limit = std.num.min(16_384, std.num.min(credit, hub.motion.paid))
+    let size = hub.motion.queue[0].bytes.len()
+    let end = std.num.min(size, start + limit)
+    out.push_bytes(hub.motion.queue[0].bytes.view_range(start, end))
+    hub.motion.paid -= end - start
+    hub.motion.offset = end
+    if end == size {
+        if (try hub.motion.queue.remove(0)).is_err() { return .Abort }
+        hub.motion.offset = 0
+        if hub.motion.draining && hub.motion.queue.is_empty() {
+            discard_motion(mut hub, .Disconnect)
+            return .Done
+        }
+    }
+    .More
+}

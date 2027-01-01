@@ -5,6 +5,13 @@ namespace floki_companion
 priv const MOTION_LIMIT: u64 = 10 * 1024 * 1024
 priv const MOTION_HEADER: u64 = 16 + 4096
 
+// Account for the entire requested allocation, including unused header
+// space. Advancing a reader does not free any part of that allocation.
+priv struct MotionBuffer {
+    priv bytes: std.bytes.Bytes
+    priv reserved: u64
+}
+
 priv struct MotionChannel {
     priv epoch: u64 = 0
     priv grant: str = ""
@@ -12,7 +19,7 @@ priv struct MotionChannel {
     priv last: Option<floki_interop.FrameReceiptRef> = .None
     priv profile: str = ""
     priv encoder: floki_interop.ViewportEncoder = floki_interop.ViewportEncoder.new()
-    priv queue: Vec<std.bytes.Bytes> = []
+    priv queue: Vec<MotionBuffer> = []
     priv offset: u64 = 0
     priv limit: u64 = 0
     priv paid: u64 = 0
@@ -27,54 +34,12 @@ priv fn motion_metadata(r: floki_interop.FrameReceiptRef, profile: str) -> floki
     }
 }
 
-priv fn motion_access(mut hub: Hub, grant: str) -> bool needs { CompanionClock } {
-    if hub.invalidated || hub.review.active || hub.review.stopping || !hub_live(mut hub, grant, .Pixels) { return false }
-    if hub.motion_recipient is .Some(owner) && owner != grant { return false }
-    let .Some(token) = hub.ledger.tokens.get_view(grant) else { return false }
-    token.claims.role == .Playtester
-}
-
-/// Local producer only. Stop submitting when the listener is retiring,
-/// the original grant expired or the source was invalidated.
-pub fn Hub.motion_grant(mut hub: Hub) -> Option<str> needs { CompanionClock } {
-    let .Some(grant) = hub.motion_recipient.clone() else { return .None }
-    if motion_access(mut hub, grant) { .Some(move grant) } else { .None }
-}
-
-priv fn discard_motion(mut hub: Hub, reason: ControlStop) {
-    if hub.lease.ticket is .Some(ticket) && ticket.grant_id == hub.motion.grant {
-        hub.lease.stop(reason)
-        hub.actions.clear()
-    }
-    hub.motion = MotionChannel { epoch: hub.motion.epoch }
-}
-
-priv fn refresh_motion(mut hub: Hub) needs { CompanionClock } {
-    if hub.motion.last.is_none() { return }
-    let grant = hub.motion.grant.clone()
-    if !motion_access(mut hub, grant) { discard_motion(mut hub, .Revoked) }
-}
-
-priv fn MotionChannel.credit(channel: MotionChannel) -> u64 {
+priv fn motion_capacity(channel: MotionChannel) -> u64 {
     if channel.draining || channel.queue.len() >= 2 { return 0 }
     let free = channel.limit
-    for part in channel.queue { free -= part.len() }
+    for part in channel.queue { free -= part.reserved }
     // Reserve room for Config, Frame, Audio and a clean End.
     free.saturating_sub(4 * MOTION_HEADER)
-}
-
-/// Remains true through drain until End is handed to HTTP or the stream aborts.
-pub fn Hub.motion_active(mut hub: Hub, epoch: u64) -> bool needs { CompanionClock } {
-    refresh_motion(mut hub)
-    hub.motion.last.is_some() && hub.motion.epoch == epoch
-}
-
-/// Maximum combined Annex B and PCM bytes for the next pair. A producer
-/// must check this before submission and keep its own device reservation.
-pub fn Hub.motion_credit(mut hub: Hub, epoch: u64) -> u64 needs { CompanionClock } {
-    refresh_motion(mut hub)
-    if hub.motion.epoch != epoch { return 0 }
-    hub.motion.credit()
 }
 
 priv fn motion_follows(old: floki_interop.FrameReceiptRef, next: floki_interop.FrameReceiptRef) -> bool {
@@ -86,16 +51,17 @@ priv fn motion_follows(old: floki_interop.FrameReceiptRef, next: floki_interop.F
         old.receipt_id != next.receipt_id
 }
 
-priv fn MotionChannel.append(mut channel: MotionChannel, sample: MotionSample) fails { MotionError } {
+priv fn queue_motion(mut channel: MotionChannel, sample: MotionSample) fails { MotionError } {
     if channel.draining { fail .Closed }
     if channel.queue.len() >= 2 { fail .Busy }
-    if sample.picture.len() + sample.audio.len() > channel.credit() { fail .Budget }
+    if sample.picture.len() + sample.audio.len() > motion_capacity(channel) { fail .Budget }
     if channel.last is .Some(old) && !motion_follows(old, sample.receipt) { fail .Identity }
     if sample.profile is .Some(code) && code != channel.profile { fail .Format }
     let meta = motion_metadata(sample.receipt, channel.profile)
     // Commit neither track until both records validate.
     let encoder = channel.encoder.clone()
-    let bytes = std.bytes.Bytes.with_capacity(sample.picture.len() + sample.audio.len() + 3 * MOTION_HEADER)
+    let reserved = sample.picture.len() + sample.audio.len() + 3 * MOTION_HEADER
+    let bytes = std.bytes.Bytes.with_capacity(reserved)
     if channel.last.is_none() {
         encoder.write(.Config, 0, meta, b"", mut bytes) catch { _ => fail .Wire }
     }
@@ -109,92 +75,5 @@ priv fn MotionChannel.append(mut channel: MotionChannel, sample: MotionSample) f
     encoder.write(.Audio, 0, meta, sample.audio.view_of(), mut bytes) catch { _ => fail .Wire }
     channel.encoder = move encoder
     channel.last = .Some(sample.receipt.clone())
-    channel.queue.push(move bytes)
-}
-
-/// Trusted local host only. The first pair must contain an actual IDR.
-/// Supplying a grant ID selects the recipient, never authenticates a reader.
-pub fn Hub.begin_motion(mut hub: Hub, grant: str, first: MotionSample, byte_limit: u64)
-    needs { CompanionClock } fails { MotionError } {
-    refresh_motion(mut hub)
-    if hub.motion.last.is_some() { fail .Busy }
-    if !motion_access(mut hub, grant) { fail .Denied }
-    if byte_limit == 0 || byte_limit > MOTION_LIMIT { fail .Budget }
-    let .Some(code) = first.profile else { fail .Packet }
-    let key = first.receipt.key
-    if key.project != hub.scope.project || key.session != hub.scope.session || key.incarnation != hub.scope.incarnation ||
-        key.applied_rev.value != hub.state.revision || key.epoch.value <= hub.motion.epoch ||
-        (hub.last_key is .Some(old) && key.epoch <= old.epoch) { fail .Identity }
-    let next = MotionChannel { grant: grant.clone(), epoch: key.epoch.value, profile: code.clone(), limit: byte_limit }
-    next.append(first)?
-    // A prior still cannot authorize input against an unseen moving view.
-    hub.lease.stop(.Reload)
-    hub.actions.clear()
-    hub.motion = move next
-}
-
-/// Retry the same pair on pressure. If it is lost, release this stream
-/// and rejoin at an IDR in a fresh epoch. Never splice in a later delta.
-pub fn Hub.publish_motion(mut hub: Hub, sample: MotionSample) needs { CompanionClock } fails { MotionError } {
-    refresh_motion(mut hub)
-    if hub.motion.last.is_none() { fail .Closed }
-    hub.motion.append(sample)?
-}
-
-/// Stop admission and append End after all accepted pairs. The last pull
-/// or a disconnect releases the queue. An explicit release aborts it now.
-pub fn Hub.drain_motion(mut hub: Hub, epoch: u64) needs { CompanionClock } fails { MotionError } {
-    refresh_motion(mut hub)
-    let .Some(last) = hub.motion.last else { fail .Closed }
-    if epoch != hub.motion.epoch || hub.motion.draining { fail .Closed }
-    let meta = motion_metadata(last, hub.motion.profile)
-    meta.pts.value += 1
-    meta.dts = meta.pts
-    let end = std.bytes.Bytes.new()
-    hub.motion.encoder.write(.End, 0, meta, b"", mut end) catch { _ => fail .Wire }
-    hub.motion.queue.push(move end)
-    hub.motion.draining = true
-}
-
-pub fn Hub.release_motion(mut hub: Hub, epoch: u64) -> bool {
-    if hub.motion.last.is_none() || hub.motion.epoch != epoch { return false }
-    discard_motion(mut hub, .Reload)
-    true
-}
-
-priv fn open_motion(mut hub: Hub, conn: http.ConnId, grant: str) -> http.Outcome
-    needs { CompanionClock } fails { AccessError } {
-    refresh_motion(mut hub)
-    if hub.motion.grant != grant || hub.motion.last.is_none() { fail .Forbidden }
-    if hub.motion.reader.is_some() { fail .Limit }
-    let .Ok(head) = try http.ResponseHead.ok().with_content_type("application/vnd.floki.viewport.v1") else { return .Abort }
-    hub.motion.reader = .Some(conn.raw())
-    .Pull { head: move head, flight: http.FlightId.new(conn.raw()) }
-}
-
-priv fn pull_motion(mut hub: Hub, mut out: std.bytes.Bytes, credit: u64) -> http.PullStep needs { CompanionClock } {
-    refresh_motion(mut hub)
-    if hub.motion.reader.is_none() { return .Abort }
-    if hub.motion.queue.is_empty() || credit == 0 { return .Wait }
-    if hub.motion.paid == 0 {
-        let .Some(token) = hub.ledger.tokens.get_view(hub.motion.grant) else { return .Abort }
-        if !token.budgets.media.allow(CompanionClock.now_ns()) { return .Wait }
-        hub.motion.paid = 1_048_576
-    }
-    let start = hub.motion.offset
-    let limit = std.num.min(16_384, std.num.min(credit, hub.motion.paid))
-    let size = hub.motion.queue[0].len()
-    let end = std.num.min(size, start + limit)
-    out.push_bytes(hub.motion.queue[0].view_range(start, end))
-    hub.motion.paid -= end - start
-    hub.motion.offset = end
-    if end == size {
-        if (try hub.motion.queue.remove(0)).is_err() { return .Abort }
-        hub.motion.offset = 0
-        if hub.motion.draining && hub.motion.queue.is_empty() {
-            discard_motion(mut hub, .Disconnect)
-            return .Done
-        }
-    }
-    .More
+    channel.queue.push(MotionBuffer { bytes: move bytes, reserved })
 }
