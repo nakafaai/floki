@@ -285,6 +285,10 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
 
 ## Verify resident solver histories
 
+The [volume fixture](press/fixture_tests.blood) checks a 100-tick specimen height trial and a 101-tick platen gap trial. Each tick uses three dispatches. Run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/press` to check both plans, source pins and input controls. On Windows this includes offline shader compilation.
+
+With an explicitly reserved adapter, run `blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/press/device_tests.blood`. The [stroke checks](../deformable/README.md#inspect-the-embedded-stroke) require every generation, an accepted Schwarz correction and full compression, hold and rebound measurements. The plan budget is 16 MiB.
+
 The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_resident_tests.blood pkg/cli/torture_timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture_resident.blood) check every returned row. The [timeline](torture_timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
@@ -1058,7 +1062,7 @@ Run `./floki check-standards tree.txt` from the same clean checkout. The [source
 
 Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them.
 
-To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits.
+To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet_kernels_pack.blood) emits one element format and one corner order for both integration methods.
 
 ## Review a Windows v1 frame plan
 

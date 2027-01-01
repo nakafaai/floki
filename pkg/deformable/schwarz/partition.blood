@@ -1,0 +1,239 @@
+namespace floki_deformable
+
+/// Maximum nodes in one overlapping spatial patch.
+pub const SCHWARZ_MAX_PATCH_NODES: u64 = 32
+
+/// Maximum degrees of freedom in one patch (three per node).
+pub const SCHWARZ_PATCH_DOF: u64 = 96
+
+/// Packed lower-triangle words in one fixed-stride patch matrix block.
+pub const SCHWARZ_PATCH_PACKED_WORDS: u64 = 4656
+
+/// Rigid translation and rotation coarse DOFs per patch.
+pub const SCHWARZ_COARSE_DOFS_PER_PATCH: u64 = 6
+
+/// Maximum patches supported by the shared-memory coarse kernel.
+pub const SCHWARZ_MAX_PATCHES: u64 = 16
+
+/// Maximum coarse DOFs in shared memory (six per patch).
+pub const SCHWARZ_COARSE_DOF_MAX: u64 = 96
+
+// A patch owns at most half its slots. The remainder is its one-ring halo.
+// Reject larger systems before computing any product of caller dimensions.
+pub const SCHWARZ_MAX_VERTICES: u64 = SCHWARZ_MAX_PATCHES * (SCHWARZ_MAX_PATCH_NODES / 2)
+pub const SCHWARZ_MAX_DOFS: u64 = 3 * SCHWARZ_MAX_VERTICES
+
+/// One undirected graph edge of the free-vertex adjacency.
+@derive(Copy, Eq)
+pub struct SchwarzEdge {
+    pub a: u64
+    pub b: u64
+}
+
+/// Dense row-major symmetric positive-definite scalar system (`3 * vertices`).
+pub struct SchwarzSystem {
+    priv dofs: u64
+    priv values: Vec<f64>,
+}
+
+/// One overlapping patch: ordered local nodes plus its owned core subset.
+pub struct SchwarzPatch {
+    pub nodes: Vec<u64>,
+    pub owned: Vec<u64>,
+}
+
+/// Deterministic spatial patch partition of all free vertices.
+pub struct SchwarzPatchPlan {
+    pub vertex_count: u64,
+    pub max_patch_nodes: u64,
+    pub patches: Vec<SchwarzPatch>,
+    pub owner_patch: Vec<u32>,
+}
+
+priv fn schwarz_count(dofs: u64) -> u64 fails { Error } {
+    if dofs == 0 || dofs > SCHWARZ_MAX_DOFS || dofs % 3 != 0 {
+        fail .InvalidParam { field: "schwarz.dofs" }
+    }
+    dofs * dofs
+}
+
+/// The largest supported square contains 589,824 doubles (4,718,592 bytes).
+pub fn SchwarzSystem.new(dofs: u64) -> SchwarzSystem fails { Error } {
+    let count = schwarz_count(dofs)?
+    SchwarzSystem { dofs, values: Vec.filled<f64>(count, 0.0) }
+}
+
+priv fn schwarz_validate_system(system: SchwarzSystem) fails { Error } {
+    if system.values.len() != schwarz_count(system.dofs)? {
+        fail .InvalidParam { field: "schwarz.storage" }
+    }
+}
+
+priv fn SchwarzSystem.index(system: SchwarzSystem, row: u64, col: u64) -> u64 fails { Error } {
+    schwarz_validate_system(system)?
+    if row >= system.dofs || col >= system.dofs {
+        fail .InvalidParam { field: "schwarz.index" }
+    }
+    row * system.dofs + col
+}
+
+/// Replace a finite coefficient of the system.
+pub fn SchwarzSystem.set(mut system: SchwarzSystem, row: u64, col: u64, value: f64) fails { Error } {
+    let at = system.index(row, col)?
+    if !std.f64.is_finite(value) { fail .NonFinite { field: "schwarz.value" } }
+    system.values[at] = value
+}
+
+/// Accumulate one element contribution. A failed sum leaves the entry unchanged.
+pub fn SchwarzSystem.add(mut system: SchwarzSystem, row: u64, col: u64, value: f64) fails { Error } {
+    let at = system.index(row, col)?
+    let sum = system.values[at] + value
+    if !std.f64.is_finite(sum) { fail .NonFinite { field: "schwarz.sum" } }
+    system.values[at] = sum
+}
+
+pub fn SchwarzSystem.get(system: SchwarzSystem, row: u64, col: u64) -> f64 fails { Error } {
+    system.values[system.index(row, col)?]
+}
+
+priv fn schwarz_core_limit(n: u64, width: u64) -> u64 fails { Error } {
+    if width == 0 || width > SCHWARZ_MAX_PATCH_NODES {
+        fail .InvalidParam { field: "schwarz.patch_width" }
+    }
+    let limit = std.num.max(1u64, width / 2)
+    if n == 0 || n > SCHWARZ_MAX_PATCHES * limit {
+        fail .InvalidParam { field: "schwarz.vertices" }
+    }
+    limit
+}
+
+/// Partition free vertices into deterministic overlapping spatial patches.
+/// Each patch has at most `max_patch_nodes` (<= 32) nodes with a unique owned
+/// core and a one-ring overlapping halo.
+pub fn schwarz_partition(
+    positions: [floki_math.Vec3],
+    edges: [SchwarzEdge],
+    max_patch_nodes: u64,
+) -> SchwarzPatchPlan fails { Error } {
+    let n = positions.len()
+    let core_limit = schwarz_core_limit(n, max_patch_nodes)?
+    if edges.len() > n * (n - 1) / 2 { fail .InvalidTopology { field: "schwarz.edges" } }
+    for p in positions {
+        if !p.is_finite() { fail .NonFinite { field: "schwarz.position" } }
+    }
+    let adjacency = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0..n { adjacency.push(Vec.new<u64>()) }
+    for e in edges {
+        if e.a >= n || e.b >= n || e.a == e.b || adjacency[e.a].contains(e.b) {
+            fail .InvalidTopology { field: "schwarz.edge" }
+        }
+        adjacency[e.a].push(e.b)
+        adjacency[e.b].push(e.a)
+    }
+    for v in 0..n { adjacency[v].sort() }
+    let owner = Vec.filled<u32>(n, 0xffff_ffffu32)
+    let patches = Vec.with_capacity<SchwarzPatch>((n + core_limit - 1) / core_limit)
+    for seed in 0..n {
+        if owner[seed] != 0xffff_ffffu32 { continue }
+        if patches.len() == SCHWARZ_MAX_PATCHES { fail .InvalidTopology { field: "schwarz.patches" } }
+        let patch_index = patches.len().to_u32()
+        let core = Vec.with_capacity<u64>(core_limit)
+        let queue = Vec.with_capacity<u64>(core_limit)
+        owner[seed] = patch_index
+        core.push(seed)
+        queue.push(seed)
+        let head = 0u64
+        while core.len() < core_limit && head < queue.len() {
+            let v = queue[head]
+            head += 1
+            for nb in adjacency[v] {
+                if core.len() >= core_limit { break }
+                if owner[nb] == 0xffff_ffffu32 {
+                    owner[nb] = patch_index
+                    core.push(nb)
+                    queue.push(nb)
+                }
+            }
+        }
+        // Disconnected or sparse graphs still fill bounded spatial chunks by
+        // nearest unowned distance with deterministic index tie-breaking.
+        while core.len() < core_limit {
+            let best: Option<u64> = .None
+            let best_d = 0.0
+            let seed_pos = positions[seed]
+            for cand in 0..n {
+                if owner[cand] != 0xffff_ffffu32 { continue }
+                let d = positions[cand].sub(seed_pos).dot(positions[cand].sub(seed_pos))
+                if !std.f64.is_finite(d) { fail .NonFinite { field: "schwarz.distance" } }
+                if best.is_none() || d < best_d {
+                    best_d = d
+                    best = .Some(cand)
+                }
+            }
+            let .Some(found) = best else { break }
+            owner[found] = patch_index
+            core.push(found)
+        }
+        core.sort()
+        let halo_capacity = max_patch_nodes - core.len()
+        let halo = Vec.new<u64>()
+        if halo_capacity > 0 {
+            let candidates = Vec.new<u64>()
+            for v in core {
+                for nb in adjacency[v] {
+                    if core.contains(nb) || candidates.contains(nb) { continue }
+                    candidates.push(nb)
+                }
+            }
+            candidates.sort()
+            let take = std.num.min(candidates.len(), halo_capacity)
+            for k in 0..take { halo.push(candidates[k]) }
+        }
+        let nodes = Vec.with_capacity<u64>(core.len() + halo.len())
+        for v in core { nodes.push(v) }
+        for v in halo { nodes.push(v) }
+        patches.push(SchwarzPatch { nodes, owned: core })
+    }
+    for v in 0..n {
+        if owner[v] == 0xffff_ffffu32 {
+            fail .InvalidTopology { field: "schwarz.owner" }
+        }
+    }
+    SchwarzPatchPlan {
+        vertex_count: n,
+        max_patch_nodes,
+        patches,
+        owner_patch: owner,
+    }
+}
+
+priv fn schwarz_validate_plan(plan: SchwarzPatchPlan) fails { Error } {
+    let n = plan.vertex_count
+    let limit = schwarz_core_limit(n, plan.max_patch_nodes)?
+    if plan.owner_patch.len() != n || plan.patches.is_empty() || plan.patches.len() > SCHWARZ_MAX_PATCHES {
+        fail .InvalidTopology { field: "schwarz.plan" }
+    }
+    let covered = Vec.filled<bool>(n, false)
+    for p in 0..plan.patches.len() {
+        let patch: view SchwarzPatch = plan.patches[p]
+        if patch.owned.is_empty() || patch.owned.len() > limit || patch.nodes.len() > plan.max_patch_nodes {
+            fail .InvalidTopology { field: "schwarz.patch" }
+        }
+        for i in 0..patch.nodes.len() {
+            let v = patch.nodes[i]
+            if v >= n { fail .InvalidTopology { field: "schwarz.endpoint" } }
+            for j in 0..i {
+                if patch.nodes[j] == v { fail .InvalidTopology { field: "schwarz.duplicate" } }
+            }
+        }
+        for v in patch.owned {
+            if v >= n || covered[v] || plan.owner_patch[v].to_u64() != p || !patch.nodes.contains(v) {
+                fail .InvalidTopology { field: "schwarz.owner" }
+            }
+            covered[v] = true
+        }
+    }
+    for seen in covered {
+        if !seen { fail .InvalidTopology { field: "schwarz.coverage" } }
+    }
+}

@@ -61,3 +61,17 @@ blood --frozen test pkg/film_gpu
 ```
 
 The CPU tests cover Windows ABI/context layouts, scene scissors, noise tables, retained ink history, visibility evidence bounds, Metal ray-query source assembly and generic shader invariants. The Windows tests open a render-only D3D12 session, compile the generic kernels through FXC and DXC, render opcodes 0 through 10, check RGBA8 output, validate error paths and session cycles, and compare ray-query visibility against the SM 5.1 fallback with covered samples and streamed counts.
+
+### Alternating HD plates
+
+With permission to use a Windows DXR device, run just the [D3D12 take](film_gpu_hardware_tests.blood) from the workspace root.
+
+```sh
+blood --frozen test pkg/film_gpu/film_gpu_hardware_tests.blood --engine native --tag hardware -k "alternates HD plates"
+```
+
+One session renders A, B and A again at 1920 × 1080 with the [standalone Metal take's inputs](../../scripts/metal/main.blood). The camera looks down the negative Z axis from (0, 0, 3) with a 96-pixel focal length. A places the foreground on the right at two metres and the background at three. B puts the foreground on the left at four metres and the background at five. Both colors and parent IDs change. A plate save separates the draws at each exposure.
+
+The [analytic expectations](film_gpu_tests.blood) specify the exact RGBA8 and nearest parent ID for every pixel, including the two-lane mix at column 713. Axial depth must differ by less than 0.00001 metres. The probe at columns 712 through 714 on row 997 checks masks, owner slots, depths and triangle witnesses. Across 6,220,800 pixels, all 24,883,200 samples must be painted with no misses, ambiguity or inconsistent witnesses.
+
+The CPU test checks the compiled plate inputs and three probe pixels against those expectations without opening a device. This fixture covers two flat surfaces. Production parity for Nenek Sukahati requires separate comparisons of rendered episode frames.
