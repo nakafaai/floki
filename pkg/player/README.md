@@ -14,9 +14,9 @@ requires `std.Storable` on the state so the player can mutate the factory result
 The factory receives a zero-based level index, the effective `u64` seed and
 the verified slice of [resources](../title/README.md#supply-resources-before-play).
 Its signature is `(u64, u64, [floki_title.Resource]) -> S`. The player checks
-every declared binding before constructing the state. The same slice is
+every declared resource before constructing the state. The same slice is
 available to the factory without a second file read. For a procedural title
-with no bindings, return an empty list from `rules.resources()`.
+with no external resources, return an empty list from `rules.resources()`.
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
@@ -24,6 +24,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 }
 ```
 
+- `bindings` returns the session's [physical controls](#map-physical-controls)
+  as a `Vec<floki_player.InputBinding>`. Return `[]` for a title controlled
+  entirely through logical actions.
 - `step` receives the zero-based tick and its borrowed actions in ascending ID
   order. It runs once even on ticks with no actions.
 - `digest` returns the 32-byte BLAKE3 of all gameplay-relevant state in a stable
@@ -35,6 +38,62 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
 The [tests](session_tests.blood) exercise two different state types. The
 [title package](../title/README.md) owns the plan, action and trace formats.
+
+The [starter](../cli/game/scaffold.blood) uses one grid cell each for the
+player and wall. In `rules/src/level.blood`, change the wall in `LOBBY`
+from cell 11 to cell 4 and rebuild. With seed 0, three right steps now put
+the player flush against the wall. A fourth leaves the player at cell 3.
+The same wall sets the collision boundary, screen position and level identity.
+Run `blood --frozen test rules playable bridge` in the generated workspace
+to check movement, frame commands, replay and native frame delivery.
+
+## Map physical controls
+
+Declare each source once in `Rules.bindings`. The starter maps the left and
+right arrows, A and D, mouse buttons, D-pad and left stick to action 1.
+To move continuously while a key is down, use `.Held` for every source
+of that action. For example, remove the starter's `press` helper and replace
+its `bindings` method with the following two-key layout.
+
+```blood
+fn bindings(_session: Session) -> Vec<floki_player.InputBinding> {
+    [
+        floki_player.InputBinding { source: .Key(0x41), action: 1, value: -1, mode: .Held },
+        floki_player.InputBinding { source: .Key(0x44), action: 1, value: 1, mode: .Held },
+    ]
+}
+```
+
+For a nonempty declaration, create one [InputMap](input_map.blood) per
+session with `floki_player.InputMap.new(bindings.view_of())?`. A map accepts
+up to 64 distinct physical sources and 16 distinct nonzero `u32` action IDs.
+Multiple sources can drive the same action if their modes agree.
+
+| Source | Host input |
+| --- | --- |
+| `.Key(code)` | Pass Win32 virtual key transitions, including mouse buttons, to `windows_key(code, down)`. Use codes 1 through 254 except Escape (`0x1b`), which exits the viewer. |
+| `.Button(mask)` | Pass the XInput button word and signed left stick X to `windows_pad(buttons, x)`. Each binding selects one bit. Bits in `0x0c00` are reserved. |
+| `.StickLeft` or `.StickRight` | Use the same `windows_pad` call. A direction engages at a magnitude of 16,384 and releases at 8,192. A reversal can engage the other direction immediately. |
+
+Call `take_input()` once per simulation tick. It returns alternating `i64`
+ID and value words in ascending ID order. Pass the slice to
+`playback.input(pairs.view_of())?` to advance one tick. Identical values
+for one action coalesce. Conflicting values neutralize that action.
+
+- `.Press` delivers one event on a down transition, even if the user
+  releases the control before the tick. Repeated key-down messages have no effect.
+- `.Held` sends the declared nonzero `i32` value every active tick. When a
+  previously active action becomes neutral, the map sends zero once.
+
+Call `disconnect_pad()` on pad loss and `reset()` on focus loss. The first
+pad sample after either call suppresses controls already down until released.
+Keyboard state survives a pad disconnect. A previously active held action
+still receives its release when it becomes neutral.
+
+Use the [CLI viewer](../cli/README.md#inspect-or-display-a-verified-player)
+to exercise the title's bindings. The interactive window needs a nonempty
+map. Terminal commands, agent steps and recordings carry logical actions
+directly, so replay needs no physical device.
 
 ## Drive a host
 
@@ -69,7 +128,7 @@ Launch the title executable with no arguments. Type an action ID and value
 such as `1 -1` or `1 1` to take one turn. The title decides what each action
 means. An empty line advances one tick without an action. Type `quit` or close
 stdin to finish. A final unterminated command is accepted at EOF. Each line
-may contain up to 256 bytes before LF.
+may contain up to 384 bytes before LF, including any CR.
 
 Pass `--record live.actions` to save a live session. Add `--trace live.trace`
 to save the post-tick digests. The last displayed turn number is the tick count
@@ -83,7 +142,31 @@ with `--level ID` and `--seed N` at launch. The [protocol](agent.blood) uses
 stdin and stdout. It accepts no file paths or code. Scripted options
 (`--ticks`, `--action`, `--input`) are incompatible with `--agent`.
 
-Wait for `ready protocol=1 level_index=I seed=S tick_limit=T plan_sha256=HASH`.
+Wait for the complete ready line. The player validates the selected session's
+control declarations before writing it.
+
+```text
+ready protocol=2 level_index=I seed=S tick_limit=T plan_sha256=HASH bindings_hex=HEX
+```
+
+Pass the value after `bindings_hex=` without the final LF to
+[`floki_player.decode_bindings`](bindings.blood). An empty value means
+the title declares no physical controls. Otherwise the field contains
+up to 1,792 lowercase hex digits. Each 14-byte record uses 28 digits
+and preserves declaration order. Multibyte fields are little-endian.
+
+| Byte offset | Type | Field |
+| --- | --- | --- |
+| 0 | `u8` | Source tag, 1 for key, 2 for button, 3 for stick left or 4 for stick right |
+| 1 | `u8` | Mode, 1 for press or 2 for held |
+| 2 | `u32` | Key code, zero-extended button mask or zero for either stick direction |
+| 6 | `u32` | Action ID |
+| 10 | `i32` | Action value |
+
+For example, `01014100000001000000ffffffff` maps an A key press to
+action 1 with value -1. The [codec tests](bindings_tests.blood) cover
+signed limits, malformed records and conflicting controls.
+
 Send one command per line. This session takes two steps, the second with no
 actions. The queries leave the simulation unchanged.
 
@@ -113,9 +196,10 @@ game exits without reading another command. To replay the example, use the
 same level and seed with `--ticks 2 --input session.actions --trace replay.trace`.
 
 Use printable ASCII with single spaces between fields and LF or CRLF endings.
-The limit is 256 bytes before LF, including any CR. A session allows 4,096
+Each command can use 384 bytes before LF, including any CR. This fits 16
+full-width `u32` and `i32` pairs in a single `step_frame`. A session allows 4,096
 queries across all ticks and 1,048,576 action events. Agent mode accepts up to
-4,096 levels, 123 bytes per ID, 1,024 bytes per world key and 4,096 bytes per
+4,096 levels, 187 bytes per ID, 1,024 bytes per world key and 4,096 bytes per
 description before hex encoding. Unknown commands, unknown level IDs,
 invalid arguments and over-limit requests abort the session without saving.
 The title defines the meaning of each action ID.
@@ -145,43 +229,42 @@ Launch arguments, file recording and native devices belong to other hosts.
 
 ## Embed a native session
 
-The [starter bridge](../cli/game/native/bridge.blood) exposes four functions
-from the same title that serves the stream agent. Keep calls on the thread
-that created the session. Follow the generated Blood header's thread and
-trap rules. The caller owns every input and output buffer.
+In Blood, pass a fresh [Playback](playback.blood) to
+`floki_player.NativeSession.new(move playback)?`. Construction checks and
+stores the initial frame. Call `session.copy_frame(mut output)` to copy it.
+Only a complete copy permits `session.advance(actions)` to commit one tick.
+Repeat the copy after every successful advance, including the last tick.
 
-1. Call `floki_game_open` with the level index and seed. A nonzero token
-   identifies the session. Read the initial frame before advancing.
-2. Call `floki_game_advance` with the token and a slice of signed 64-bit
-   action ID and value pairs. The length counts words. An empty slice moves
-   one tick with no actions. A return value of 1 accepts one tick.
-3. Call `floki_game_frame` with the token and a writable byte slice. The
-   result is the required byte count, including LF, with no trailing NUL.
-   A shorter buffer stays unchanged. Retry with enough room before the next
-   tick. Decode the [same frame record](#drive-a-host) as the stream agent.
-4. Call `floki_game_close` once. It returns 1 when it releases the session.
+The [starter bridge](../cli/game/native/bridge.blood) exposes the same
+sequence through four functions. Follow the generated header's thread and
+trap rules. Keep the token on the creating thread and supply your own buffers.
 
-Zero signals failure for every call. Do not retain tokens across threads or
-library unloads. The app maps platform events to actions, schedules ticks,
-presents the rectangles and HUD, and sends stereo samples to its device.
+1. Call `floki_game_open(level, seed)`. A nonzero token identifies the
+   session. Invalid levels and invalid initial frames fail before delivery.
+2. Call `floki_game_frame` with the token and a writable byte slice. It
+   returns the required byte count, including LF and excluding any NUL.
+   Query with zero capacity or retry a short buffer. Both leave the buffer
+   unchanged. A successful copy writes exactly that many bytes.
+3. Call `floki_game_advance` with the token and up to 16 ordered ID/value
+   pairs as signed 64-bit words. The slice length counts words. An empty
+   slice requests a tick with no actions. A result of 1 commits one tick.
+   Return to step 2 before sending more input.
+4. Call `floki_game_close` once before unloading the library. It returns
+   1 on release. Calls on a released or busy token return zero.
 
-Pass one complete reply including LF to `floki_player.decode_frame`.
-The [decoder](observation.blood) checks the frame clock, field lengths,
-UTF-8, geometry and stereo layout. It returns an `Observation` with the
-title's digest. Verify that digest through replay when comparing runs.
+Pass the copied bytes as one complete UTF-8 line including LF to
+[`floki_player.decode_frame`](observation.blood). The decoder checks the
+[frame format](#control-a-running-game), clock, geometry and stereo layout.
+It returns an `Observation` with the title's state digest. The app schedules
+ticks, maps platform events to actions and presents the picture and sound.
+Repeated copies for redraws return the same reply. Submit its audio only once.
 
-For the starter, feed [keyboard and mouse transitions](starter_keys.blood)
-to `StarterKeys.windows_key`. Use the arrows, A and D or the left and right
-mouse buttons. Pass the pad buttons and signed left stick X to `windows_pad`.
-The D-pad and stick generate one step per press. The stick engages at a
-magnitude of 16,384 and releases at 8,192. Call `disconnect_pad()` on a
-missing pad and `reset()` on focus loss. The first sample after reconnection
-establishes a new baseline. Pass `take_input()` to the next tick. Repeated
-keys are ignored and simultaneous opposite presses cancel.
-
-Use the [CLI viewer](../cli/README.md#inspect-or-display-a-verified-player)
-to exercise these bindings against a verified desktop executable. The host
-decodes the agent's frames and submits samples from each completed tick.
+A rejected advance returns `false` in Blood or 0 through the bridge and
+consumes no tick. Check that the preceding copy completed and that the input
+and tick budget are valid. A zero frame length means delivery failed.
+If presentation fails after an accepted advance, the tick remains committed.
+Close the session without resending that input. The [delivery tests](playback_tests.blood)
+cover short buffers, redraws, the final tick and failed presentation.
 
 ## Automate and replay
 

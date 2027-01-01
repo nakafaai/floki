@@ -152,7 +152,7 @@ Embed the same player in an ARM64 app with [the native session interface](pkg/pl
 
 Inspect the desktop build with `floki game view DIR --inspect`. On Windows, `floki game play DIR --window --audio` builds and launches the player in one command. Use `floki game play DIR --probe-av` to check the same project's picture and sound together in a hidden window with silent output. The [viewer](pkg/cli/README.md#inspect-or-display-a-verified-player) documents the device measurements.
 
-Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
+Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler image, compiler version output and executable. Rebuild after changing source or dependencies.
 
 Before creating game state, the player checks each [resource](pkg/title/README.md#supply-resources-before-play) against the title's content bindings and rejects missing prerequisites or cycles. It decodes and cooks every bound world. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
 

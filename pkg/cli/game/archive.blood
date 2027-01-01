@@ -1,90 +1,346 @@
 namespace floki_cli
 
-// The codec holds an archive in memory. Bound the total independently of
-// the per-file limits for directory payloads and account for both ZIP headers.
+// The stored ZIP uses a fixed canonical layout. Bound the payload and account
+// for both header sets before creating the archive or allocating buffers.
 priv const GAME_ZIP_PAYLOAD: u64 = 512 * 1024 * 1024
 priv const GAME_ZIP_LIMIT: u64 = GAME_ZIP_PAYLOAD + GAME_PACKAGE_MAX_FILES * (128 + 2 * GAME_PACKAGE_MAX_PATH_BYTES) + 128
 priv const GAME_ZIP_NAME: str = "game.zip"
 priv const GAME_ZIP_UNIX: u16 = 0x0314
+priv const GAME_ZIP_CHUNK_BYTES: u64 = 64 * 1024
+priv const GAME_ZIP_LOCAL_SIGNATURE: u32 = 0x0403_4b50
+priv const GAME_ZIP_CENTRAL_SIGNATURE: u32 = 0x0201_4b50
+priv const GAME_ZIP_EOCD_SIGNATURE: u32 = 0x0605_4b50
+priv const GAME_ZIP_VERSION: u16 = 20
+priv const GAME_ZIP_FLAGS: u16 = 0x0800
+priv const GAME_ZIP_DATE: u16 = 33
 
 priv fn game_zip_attrs(launch: bool) -> u32 {
     let mode: u32 = if launch { 0o100755 } else { 0o100644 }
     mode << 16
 }
 
-// Let the upstream codec compute the CRC, then set the portable Unix
-// file type and permissions without re-encoding the stored payload.
-priv fn game_zip_entry(entry: floki_title.BundleEntry, root: str)
-    -> zip.Entry needs { std.sys.Fs } fails { GamePackageError } {
-    let data = game_package_read_stage(std.path.join(root, entry.path))?
-    if data.len() != entry.bytes || floki_verify.origin_digest(data.view_of()) != entry.sha256 {
-        fail .Invalid { field: "archive.changed" }
+// Compute the canonical archive length and reject excessive entry counts,
+// paths or payloads before opening the destination or reading any stage file.
+priv fn game_zip_layout(entries: [floki_title.BundleEntry]) -> (u64, u64) fails { GamePackageError } {
+    if entries.len() == 0 || entries.len() > GAME_PACKAGE_MAX_FILES {
+        fail .Invalid { field: "archive.count" }
     }
-    let file = zip.Archive.new()
-    file.put(entry.path, data.view_of(), .Stored) catch { _ => fail .Invalid { field: "archive.encode" } }
-    let items = zip.Archive.into_entries(move file)
-    let item = items.pop() catch { _ => fail .Invalid { field: "archive.entry" } }
-    item.version_made_by = GAME_ZIP_UNIX
-    item.external_attrs = game_zip_attrs(entry.kind == "launch")
-    item
+    let payload: u64 = 0
+    for entry in entries {
+        if entry.path.is_empty() || entry.path.len() > GAME_PACKAGE_MAX_PATH_BYTES ||
+            entry.path.contains("\0") {
+            fail .Invalid { field: "archive.path" }
+        }
+        if entry.bytes > GAME_ZIP_PAYLOAD - payload { fail .Invalid { field: "archive.limit" } }
+        payload += entry.bytes
+    }
+    let data_len: u64 = 0
+    let cd_len: u64 = 0
+    for entry in entries {
+        data_len += 30 + entry.path.len() + entry.bytes
+        cd_len += 46 + entry.path.len()
+    }
+    if data_len + cd_len + 22 > GAME_ZIP_LIMIT { fail .Invalid { field: "archive.size" } }
+    (data_len, cd_len)
 }
 
-priv fn game_zip_encode(root: str, entries: [floki_title.BundleEntry])
-    -> Vec<u8> needs { std.sys.Fs } fails { GamePackageError } {
-    let total: u64 = 0
-    for entry in entries {
-        if entry.bytes > GAME_ZIP_PAYLOAD - total { fail .Invalid { field: "archive.limit" } }
-        total += entry.bytes
-    }
-    let archive = zip.Archive.new()
-    for entry in entries {
-        let item = game_zip_entry(entry, root)?
-        archive.put_entry(move item) catch { _ => fail .Invalid { field: "archive.entry" } }
-    }
-    let wire = archive.to_bytes()
-    if wire.len() > GAME_ZIP_LIMIT { fail .Invalid { field: "archive.size" } }
-    wire
+priv fn game_zip_write_bytes(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { GamePackageError } {
+    std.sys.Fs.write_all(fd, bytes) catch { _ => fail .Io { field: "archive.write" } }
 }
 
-priv fn game_zip_verify(data: [u8], entries: [floki_title.BundleEntry]) fails { GamePackageError } {
-    let options = zip.Options {
-        max_entries: GAME_PACKAGE_MAX_FILES,
-        max_archive_bytes: GAME_ZIP_LIMIT,
-        max_entry_bytes: GAME_PACKAGE_MAX_FILE_BYTES,
-        max_inflated_bytes: GAME_ZIP_PAYLOAD,
-        max_inflate_bytes: GAME_PACKAGE_MAX_FILE_BYTES,
-        validate_paths: true,
+// Stream one stage file into its local record. The header is patched with the
+// CRC after the payload lands, so no full entry buffer is ever held.
+priv fn game_zip_stream_entry(fd: std.os.Fd, root: str, entry: floki_title.BundleEntry, offset: u64)
+    -> u32 needs { std.sys.Fs } fails { GamePackageError } {
+    let source = std.path.join(root, entry.path)
+    let before = std.sys.Fs.stat(source) catch { _ => fail .Io { field: "stage.file" } }
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() {
+        fail .Invalid { field: "stage.file.file.identity" }
     }
-    let archive = zip.Archive.from_bytes_with(data, options) catch { _ => fail .Invalid { field: "archive.format" } }
-    let items = archive.entries()
-    if items.len != entries.len { fail .Invalid { field: "archive.count" } }
-    for i in 0..entries.len {
-        let actual = items[i]
-        let expected = entries[i]
-        if actual.path != expected.path || actual.uncompressed_size != expected.bytes ||
-            actual.version_made_by != GAME_ZIP_UNIX || actual.external_attrs != game_zip_attrs(expected.kind == "launch") ||
-            actual.method != .Stored {
+    if before.len == 0 || before.len > GAME_PACKAGE_MAX_FILE_BYTES {
+        fail .Invalid { field: "stage.file.size" }
+    }
+    if before.len != entry.bytes { fail .Invalid { field: "archive.changed" } }
+    let in_fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow) catch {
+        _ => fail .Io { field: "stage.file" },
+    }
+    let crc = {
+        errdefer { std.sys.Fs.close_quiet(move in_fd) }
+        let opened = std.sys.Fs.stat_fd(in_fd) catch { _ => fail .Io { field: "stage.file" } }
+        if opened != before { fail .Io { field: "stage.file" } }
+        let header: [u8; 30] = [0; 30]
+        std.bytes.store_u32_le_slice(mut header, 0, GAME_ZIP_LOCAL_SIGNATURE)
+        std.bytes.store_u16_le_slice(mut header, 4, GAME_ZIP_VERSION)
+        std.bytes.store_u16_le_slice(mut header, 6, GAME_ZIP_FLAGS)
+        std.bytes.store_u16_le_slice(mut header, 8, 0)
+        std.bytes.store_u16_le_slice(mut header, 10, 0)
+        std.bytes.store_u16_le_slice(mut header, 12, GAME_ZIP_DATE)
+        std.bytes.store_u32_le_slice(mut header, 14, 0)
+        std.bytes.store_u32_le_slice(mut header, 18, entry.bytes.to_u32())
+        std.bytes.store_u32_le_slice(mut header, 22, entry.bytes.to_u32())
+        std.bytes.store_u16_le_slice(mut header, 26, entry.path.len().to_u16())
+        std.bytes.store_u16_le_slice(mut header, 28, 0)
+        game_zip_write_bytes(fd, header)?
+        let path_bytes = std.bytes.of_str(entry.path)
+        game_zip_write_bytes(fd, path_bytes.view_of())?
+        let hash = std.crypto.Sha256.new()
+        let buffer = std.bytes.Bytes.with_capacity(GAME_ZIP_CHUNK_BYTES)
+        let running_crc: u32 = 0
+        let pos: u64 = 0
+        while pos < before.len {
+            let count = std.num.min(before.len - pos, GAME_ZIP_CHUNK_BYTES)
+            buffer.clear()
+            let n = std.sys.Fs.read_at(in_fd, pos, count, mut buffer) catch {
+                _ => fail .Io { field: "stage.file" },
+            }
+            if n != count || buffer.len() != count { fail .Io { field: "stage.file" } }
+            hash.update(buffer.view_of())
+            running_crc = std.hash.crc32_from(running_crc, buffer.view_of())
+            game_zip_write_bytes(fd, buffer.view_of())?
+            pos += count
+        }
+        buffer.clear()
+        let extra = std.sys.Fs.read_at(in_fd, before.len, 1, mut buffer) catch {
+            _ => fail .Io { field: "stage.file" },
+        }
+        if extra != 0 || !buffer.is_empty() { fail .Io { field: "stage.file" } }
+        let at_end = std.sys.Fs.stat_fd(in_fd) catch { _ => fail .Io { field: "stage.file" } }
+        if at_end != opened { fail .Io { field: "stage.file" } }
+        if std.enc.hex_32(hash.finish()) != entry.sha256 {
+            fail .Invalid { field: "archive.changed" }
+        }
+        let patch: [u8; 4] = [0; 4]
+        std.bytes.store_u32_le_slice(mut patch, 0, running_crc)
+        let wrote = std.sys.Fs.write_at(fd, offset + 14, patch) catch {
+            _ => fail .Io { field: "archive.write" },
+        }
+        if wrote != 4 { fail .Io { field: "archive.write" } }
+        running_crc
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    let after = std.sys.Fs.stat(source) catch { _ => fail .Io { field: "stage.file" } }
+    if after != before { fail .Invalid { field: "archive.changed" } }
+    crc
+}
+
+priv fn game_zip_write_central(fd: std.os.Fd, entry: floki_title.BundleEntry, crc: u32, offset: u64)
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let header: [u8; 46] = [0; 46]
+    std.bytes.store_u32_le_slice(mut header, 0, GAME_ZIP_CENTRAL_SIGNATURE)
+    std.bytes.store_u16_le_slice(mut header, 4, GAME_ZIP_UNIX)
+    std.bytes.store_u16_le_slice(mut header, 6, GAME_ZIP_VERSION)
+    std.bytes.store_u16_le_slice(mut header, 8, GAME_ZIP_FLAGS)
+    std.bytes.store_u16_le_slice(mut header, 10, 0)
+    std.bytes.store_u16_le_slice(mut header, 12, 0)
+    std.bytes.store_u16_le_slice(mut header, 14, GAME_ZIP_DATE)
+    std.bytes.store_u32_le_slice(mut header, 16, crc)
+    std.bytes.store_u32_le_slice(mut header, 20, entry.bytes.to_u32())
+    std.bytes.store_u32_le_slice(mut header, 24, entry.bytes.to_u32())
+    std.bytes.store_u16_le_slice(mut header, 28, entry.path.len().to_u16())
+    std.bytes.store_u16_le_slice(mut header, 30, 0)
+    std.bytes.store_u16_le_slice(mut header, 32, 0)
+    std.bytes.store_u16_le_slice(mut header, 34, 0)
+    std.bytes.store_u16_le_slice(mut header, 36, 0)
+    std.bytes.store_u32_le_slice(mut header, 38, game_zip_attrs(entry.kind == "launch"))
+    std.bytes.store_u32_le_slice(mut header, 42, offset.to_u32())
+    game_zip_write_bytes(fd, header)?
+    let path_bytes = std.bytes.of_str(entry.path)
+    game_zip_write_bytes(fd, path_bytes.view_of())?
+}
+
+priv fn game_zip_write_eocd(fd: std.os.Fd, count: u64, cd_len: u64, cd_offset: u64)
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let eocd: [u8; 22] = [0; 22]
+    std.bytes.store_u32_le_slice(mut eocd, 0, GAME_ZIP_EOCD_SIGNATURE)
+    std.bytes.store_u16_le_slice(mut eocd, 4, 0)
+    std.bytes.store_u16_le_slice(mut eocd, 6, 0)
+    std.bytes.store_u16_le_slice(mut eocd, 8, count.to_u16())
+    std.bytes.store_u16_le_slice(mut eocd, 10, count.to_u16())
+    std.bytes.store_u32_le_slice(mut eocd, 12, cd_len.to_u32())
+    std.bytes.store_u32_le_slice(mut eocd, 16, cd_offset.to_u32())
+    std.bytes.store_u16_le_slice(mut eocd, 20, 0)
+    game_zip_write_bytes(fd, eocd)?
+}
+
+priv fn game_zip_cleanup(path: str, created: std.sys.FileId) needs { std.sys.Fs } {
+    // Preserve the original write failure, even if the file is already gone.
+    let .Ok(current) = try std.sys.Fs.lstat(path) else { return }
+    if current.kind == .File && current.file_id() == .Some(created) {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+// Write a canonical stored ZIP directly to a new file, streaming each stage
+// payload once in fixed chunks. A failed write leaves no partial archive.
+priv fn game_zip_write(path: str, root: str, entries: [floki_title.BundleEntry])
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let (_, cd_len) = game_zip_layout(entries)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644) catch {
+        _ => fail .Io { field: "archive.write" },
+    }
+    let created = {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        let opened = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io { field: "archive.identity" } }
+        let .Some(id) = opened.file_id() else { fail .Invalid { field: "archive.identity" } }
+        id
+    }
+    errdefer { game_zip_cleanup(path, created) }
+    let result = {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        let crcs = Vec.with_capacity<u32>(entries.len())
+        let offset: u64 = 0
+        for entry in entries {
+            crcs.push(game_zip_stream_entry(fd, root, entry, offset)?)
+            offset += 30 + entry.path.len() + entry.bytes
+        }
+        let cd_offset = offset
+        let local: u64 = 0
+        for i in 0..entries.len() {
+            game_zip_write_central(fd, entries[i], crcs[i], local)?
+            local += 30 + entries[i].path.len() + entries[i].bytes
+        }
+        if local != cd_offset { fail .Invalid { field: "archive.size" } }
+        game_zip_write_eocd(fd, entries.len(), cd_len, cd_offset)?
+    }
+    std.sys.Fs.close(move fd) catch { _ => fail .Io { field: "archive.write" } }
+    let current = std.sys.Fs.lstat(path) catch { _ => fail .Io { field: "archive.identity" } }
+    if current.file_id() != .Some(created) { fail .Invalid { field: "archive.changed" } }
+    result
+}
+
+// Use a fixed buffer for all records. A short read fails verification even if
+// a concurrent writer subsequently restores the length of the archive.
+priv struct GameZipReader {
+    priv at: u64 = 0
+    priv buffer: std.bytes.Bytes
+    priv hash: std.crypto.Sha256
+}
+
+priv fn game_zip_read(mut reader: GameZipReader, fd: std.os.Fd, count: u64)
+    needs { std.sys.Fs } fails { GamePackageError } {
+    if count > GAME_ZIP_CHUNK_BYTES { fail .Invalid { field: "archive.size" } }
+    reader.buffer.clear()
+    let n = std.sys.Fs.read_at(fd, reader.at, count, mut reader.buffer) catch {
+        _ => fail .Io { field: "archive.read" },
+    }
+    if n != count || reader.buffer.len() != count { fail .Invalid { field: "archive.format" } }
+    reader.hash.update(reader.buffer.view_of())
+    reader.at += count
+}
+
+priv fn game_zip_verify(fd: std.os.Fd, size: u64, entries: [floki_title.BundleEntry])
+    -> str needs { std.sys.Fs } fails { GamePackageError } {
+    let (data_len, cd_len) = game_zip_layout(entries)?
+    if size != data_len + cd_len + 22 { fail .Invalid { field: "archive.format" } }
+    let r = GameZipReader {
+        buffer: std.bytes.Bytes.with_capacity(GAME_ZIP_CHUNK_BYTES), hash: std.crypto.Sha256.new(),
+    }
+    let crcs = Vec.with_capacity<u32>(entries.len())
+    let offsets = Vec.with_capacity<u64>(entries.len())
+    for entry in entries {
+        offsets.push(r.at)
+        game_zip_read(mut r, fd, 30 + entry.path.len())?
+        let local = r.buffer.view_of()
+        let name = local[30..]
+        if std.bytes.load_u32_le(local, 0) != GAME_ZIP_LOCAL_SIGNATURE ||
+            std.bytes.load_u16_le(local, 4) != GAME_ZIP_VERSION ||
+            std.bytes.load_u16_le(local, 6) != GAME_ZIP_FLAGS ||
+            std.bytes.load_u16_le(local, 8) != 0 || std.bytes.load_u16_le(local, 10) != 0 ||
+            std.bytes.load_u16_le(local, 12) != GAME_ZIP_DATE ||
+            std.bytes.load_u32_le(local, 18) != entry.bytes.to_u32() ||
+            std.bytes.load_u32_le(local, 22) != entry.bytes.to_u32() ||
+            std.bytes.load_u16_le(local, 26) != entry.path.len().to_u16() ||
+            std.bytes.load_u16_le(local, 28) != 0 ||
+            !std.bytes.eq(name, std.bytes.of_str(entry.path)) {
             fail .Invalid { field: "archive.metadata" }
         }
-        let plain = archive.bytes_at(i, options) catch { _ => fail .Invalid { field: "archive.bytes" } }
-        if floki_verify.origin_digest(plain) != expected.sha256 { fail .Invalid { field: "archive.digest" } }
+        let crc = std.bytes.load_u32_le(local, 14)
+        let hash = std.crypto.Sha256.new()
+        let computed: u32 = 0
+        let remaining = entry.bytes
+        while remaining > 0 {
+            let count = std.num.min(remaining, GAME_ZIP_CHUNK_BYTES)
+            game_zip_read(mut r, fd, count)?
+            hash.update(r.buffer.view_of())
+            computed = std.hash.crc32_from(computed, r.buffer.view_of())
+            remaining -= count
+        }
+        if computed != crc { fail .Invalid { field: "archive.bytes" } }
+        if std.enc.hex_32(hash.finish()) != entry.sha256 {
+            fail .Invalid { field: "archive.digest" }
+        }
+        crcs.push(crc)
     }
+    if r.at != data_len { fail .Invalid { field: "archive.format" } }
+    let central_offset = r.at
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        game_zip_read(mut r, fd, 46 + entry.path.len())?
+        let central = r.buffer.view_of()
+        let name = central[46..]
+        if std.bytes.load_u32_le(central, 0) != GAME_ZIP_CENTRAL_SIGNATURE ||
+            std.bytes.load_u16_le(central, 4) != GAME_ZIP_UNIX ||
+            std.bytes.load_u16_le(central, 6) != GAME_ZIP_VERSION ||
+            std.bytes.load_u16_le(central, 8) != GAME_ZIP_FLAGS ||
+            std.bytes.load_u16_le(central, 10) != 0 || std.bytes.load_u16_le(central, 12) != 0 ||
+            std.bytes.load_u16_le(central, 14) != GAME_ZIP_DATE ||
+            std.bytes.load_u32_le(central, 16) != crcs[i] ||
+            std.bytes.load_u32_le(central, 20) != entry.bytes.to_u32() ||
+            std.bytes.load_u32_le(central, 24) != entry.bytes.to_u32() ||
+            std.bytes.load_u16_le(central, 28) != entry.path.len().to_u16() ||
+            std.bytes.load_u16_le(central, 30) != 0 || std.bytes.load_u16_le(central, 32) != 0 ||
+            std.bytes.load_u16_le(central, 34) != 0 || std.bytes.load_u16_le(central, 36) != 0 ||
+            std.bytes.load_u32_le(central, 38) != game_zip_attrs(entry.kind == "launch") ||
+            std.bytes.load_u32_le(central, 42) != offsets[i].to_u32() ||
+            !std.bytes.eq(name, std.bytes.of_str(entry.path)) {
+            fail .Invalid { field: "archive.metadata" }
+        }
+    }
+    if r.at != data_len + cd_len { fail .Invalid { field: "archive.format" } }
+    game_zip_read(mut r, fd, 22)?
+    let eocd = r.buffer.view_of()
+    if std.bytes.load_u32_le(eocd, 0) != GAME_ZIP_EOCD_SIGNATURE ||
+        std.bytes.load_u16_le(eocd, 4) != 0 || std.bytes.load_u16_le(eocd, 6) != 0 ||
+        std.bytes.load_u16_le(eocd, 8) != entries.len().to_u16() ||
+        std.bytes.load_u16_le(eocd, 10) != entries.len().to_u16() ||
+        std.bytes.load_u32_le(eocd, 12) != cd_len.to_u32() ||
+        std.bytes.load_u32_le(eocd, 16) != central_offset.to_u32() ||
+        std.bytes.load_u16_le(eocd, 20) != 0 || r.at != size {
+        fail .Invalid { field: "archive.format" }
+    }
+    std.enc.hex_32(r.hash.finish())
 }
 
-// Drop the writer's buffers before opening the on-disk archive for readback.
-priv fn game_zip_write(path: str, payload: str, entries: [floki_title.BundleEntry])
-    -> str needs { std.sys.Fs } fails { GamePackageError } {
-    let bytes = game_zip_encode(payload, entries)?
-    game_package_write_file(path, bytes, false) catch { _ => fail .Io { field: "archive.write" } }
-    floki_verify.origin_digest(bytes)
+// Verify the persisted ZIP from the same open descriptor throughout.
+priv fn game_zip_readback(path: str, entries: [floki_title.BundleEntry])
+    -> (u64, str) needs { std.sys.Fs } fails { GamePackageError } {
+    let before = std.sys.Fs.stat(path) catch { _ => fail .Io { field: "archive.read" } }
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() ||
+        before.len == 0 || before.len > GAME_ZIP_LIMIT {
+        fail .Invalid { field: "archive.readback" }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => fail .Io { field: "archive.read" },
+    }
+    let value = {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        let opened = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io { field: "archive.read" } }
+        if opened != before { fail .Invalid { field: "archive.readback" } }
+        let digest = game_zip_verify(fd, before.len, entries)?
+        let final_stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io { field: "archive.read" } }
+        if final_stat != opened { fail .Invalid { field: "archive.readback" } }
+        (before.len, digest)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let after = std.sys.Fs.stat(path) catch { _ => fail .Io { field: "archive.read" } }
+    if after != before { fail .Invalid { field: "archive.readback" } }
+    value
 }
 
 priv fn game_itch_archive(root: str, payload: str, entries: [floki_title.BundleEntry])
     -> str needs { std.sys.Fs } fails { GamePackageError } {
     let path = std.path.join(root, GAME_ZIP_NAME)
-    let digest = game_zip_write(path, payload, entries)?
-    let bytes = floki_verify.pack_read(path, GAME_ZIP_LIMIT) catch { _ => fail .Io { field: "archive.read" } }
-    if floki_verify.origin_digest(bytes.view_of()) != digest { fail .Invalid { field: "archive.readback" } }
-    game_zip_verify(bytes.view_of(), entries)?
-    "archive=$GAME_ZIP_NAME\narchive_bytes=${bytes.len()}\narchive_sha256=$digest\narchive_verified=true\n"
+    game_zip_write(path, payload, entries)?
+    let (size, digest) = game_zip_readback(path, entries)?
+    "archive=$GAME_ZIP_NAME\narchive_bytes=$size\narchive_sha256=$digest\narchive_verified=true\n"
 }

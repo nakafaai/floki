@@ -9,13 +9,15 @@ Floki engine source and the [starter template](../pkg/cli/game/scaffold.blood) u
 | Capability | Implementation | Evidence boundary |
 | --- | --- | --- |
 | Plan, scene, actions and trace | [Title](../pkg/title/README.md) | Pure data and validation with no host I/O. |
-| Interactive play and scripted sessions | [Player](../pkg/player/session.blood) and [rules interface](../pkg/player/rules.blood) | Text input, state descriptions and per-tick digests from the title. No GPU gameplay or device measurements. |
-| Check, plan and build | [Project source](../pkg/cli/game/source.blood) and [compiler](../pkg/cli/game/publish.blood) | Trusted workspace execution and a compiled binary with a build receipt. |
+| Interactive play and scripted sessions | [Player](../pkg/player/session.blood) and [rules interface](../pkg/player/rules.blood) | Terminal input, protocol 2 actions, frame descriptions and per-tick state digests. |
+| Physical controls and presentation | [Input map](../pkg/player/input_map.blood) and [viewer](../pkg/cli/game/view.blood) | The title supplies bindings. Device checks require an explicit mode. |
+| Native sessions | [Bridge](../pkg/cli/game/native/bridge.blood) and [playback](../pkg/player/playback.blood) | The app owns the thread, frame buffers, display and audio. Building a library does not test the app. |
+| Check, plan and build | [Project source](../pkg/cli/game/source.blood) and [compiler selection](../pkg/cli/game/compiler.blood) | Trusted workspace execution. The build pins the compiler image, version output and artifact separately. |
 | Asset import and cook | [Cookers](../pkg/cli/game/cook.blood) and [archive writer](../pkg/cli/game/import_cmd.blood) | Local validation, compression, per-asset decisions and archive readback. |
 | Desktop bundle and SteamPipe preview | [Packager](../pkg/cli/game/package_cmd.blood) and [stage writer](../pkg/cli/game/staging.blood) | File format and digest checks. No launch, upload or store approval. |
 | Offline Deck audit | [Audit](../pkg/cli/game/deck_audit.blood) and [host](../pkg/host/README.md) | Generic host fixture and staged file policy. Device validation remains separate. |
 | Golden frame comparison | [Frame verifier](../pkg/cli/game/frame_diff.blood) | Compares supplied PNGs. Approval belongs to an external reviewer. |
-| Bounded jobs | [Queue policy](../pkg/cli/game/job_policy.blood) and [MCP bridge](../pkg/cli/game/jobs_mcp.blood) | Only an explicit CLI operation can execute an offline job. |
+| Bounded jobs | [Queue policy](../pkg/cli/game/job_policy.blood) and [job CLI](../pkg/cli/game/jobs_cmd.blood) | Only `game job run` executes a queued operation. |
 
 ## External components and asset rights
 
@@ -30,24 +32,60 @@ Floki engine source and the [starter template](../pkg/cli/game/scaffold.blood) u
 
 ### First interactive session
 
-Choose a reviewed revision containing both `floki_title` and `floki_player`. Set `FLOKI_REV` to that revision before running the example. Work outside the engine checkout. Review the generated lock and keep it with the title.
+Set `FLOKI_REV` to the full lowercase commit ID of a reviewed Floki revision that matches the CLI and supports protocol 2. Start outside the engine checkout. Put the native Blood 0.0.30 executable in an absolute directory on `PATH`. Floki resolves installer links and runs the selected compiler with `BLOOD_TOOLCHAIN=local`. Review the generated lock and keep it with the title.
 
 ```sh
 floki game new starter --floki-rev "$FLOKI_REV"
 cd starter
 blood pkg lock
 blood pkg fetch
+blood --frozen test rules playable bridge
 floki game check .
 floki game plan .
-floki game build .
 floki game play .
 ```
 
-At the prompt, enter `1 1` and then `1 -1` on separate lines. The starter moves one position right and back. Enter `quit` to return to the shell. See [scaffold tests](../pkg/cli/game/commands_tests.blood), [compiler tests](../pkg/cli/game/build_tests.blood) and [player tests](../pkg/player/session_tests.blood).
+At the prompt, enter `1 1` and then `1 -1` on separate lines. The starter moves one cell right and back. Enter `quit` to return to the shell. Plain `play` rebuilds before starting the terminal session. To build without playing, use `floki game build .`.
+
+Inspect the [`floki.game.build.v3` receipt](../pkg/cli/game/build_receipt.blood) in `game.build`. Compare `compiler_sha256` and `compiler_bytes` with the selected compiler file. The separate `compiler_version_sha256` covers the output of `blood version` including LF. Keep the receipt with the matching desktop executable. See the [compiler tests](../pkg/cli/game/compiler_tests.blood) and [publication tests](../pkg/cli/game/build_tests.blood).
+
+### Change a wall and inspect the controls
+
+In `rules/src/level.blood`, change the wall cell in `LOBBY` from 11 to 4. The same cell determines the drawing, collision boundary and world identity. Rebuild and start the [agent](../pkg/player/agent.blood).
+
+```sh
+floki game build .
+floki game agent . --level lobby --seed 0
+```
+
+Check the `ready protocol=2` line for the plan digest and `bindings_hex`. Send `frame` once, then `step_frame 1 1` four times on separate lines. The player reaches cell 3 on the third tick and stays there on the fourth. Send `observe` to read the state and `quit` to finish. Record fresh input after changing the world.
+
+To remap the window controls, edit `Session.bindings` in `playable/session.blood` and rebuild. The starter uses the left and right arrows, A and D, the left and right mouse buttons, the D-pad and the horizontal left stick. Each press sends action 1 with value `-1` or `1`. Escape closes the window. The [mapping tests](../pkg/player/input_map_tests.blood) cover taps, held actions, conflicts and reconnects.
+
+### Inspect frames and audio
+
+`floki game view . --inspect` runs the existing desktop build without opening a device. It reports the initial state, then samples right and left arrow taps through the title's bindings. Tick zero has a picture and no audio. Subsequent ticks each cover 200 stereo frames at 48 kHz. A silent title can report zero active words for the entire session.
+
+On Windows, choose a device mode for the check you need.
+
+| Command | What it measures or opens |
+| --- | --- |
+| `floki game view . --readback` | D3D11 pixel readback and RGBA digest at 640 by 360. |
+| `floki game view . --audio-preview` | Up to 100 ms of title audio on the local WASAPI endpoint. |
+| `floki game view . --probe-av` | Hidden presentation, muted audio, pixel and PCM digests, title sample progress and endpoint drain. |
+| `floki game view . --window --audio` | Interactive display and audio using the verified build. |
+
+Use `floki game play . --window --audio` or `floki game play . --probe-av` to rebuild first. The [timeline](../pkg/cli/game/timing/timeline.blood) distinguishes title samples from endpoint lead silence. A muted probe cannot establish audible synchronization.
+
+### Build a portable player or a native library
+
+Use `floki game build . --target wasm32-wasip1 --opt z` to produce `out-wasi/game.wasm` and `game.wasi.build`. A WASI Preview 1 host can run the same agent protocol over standard streams.
+
+For an ARM64 app, build with `--target android-arm64` and the Android NDK or `--target ios-arm64` on macOS with the iPhoneOS SDK. The [build recipes](../pkg/cli/game/build.blood) produce `out-android/libfloki_game.so` or `out-ios/libfloki_game.a` and separate receipts. Keep the generated `bridge/` files unchanged. Use the [native session](../pkg/player/README.md#embed-a-native-session) on its creating thread. Copy the complete initial frame before advancing and repeat after every accepted tick. A short buffer returns the required length without writing. Close the token when finished.
 
 ### Replay a recorded session
 
-Continue inside the same workspace. Each command that records ticks writes one self-contained binary file beside `game.build`. Replay checks every tick against the embedded trace. `slice` performs the replay as part of the command.
+Continue inside the same workspace with the desktop build. Each recording command below writes one self-contained binary file beside `game.build`. Replay checks every tick against the embedded trace. `slice` performs the replay as part of the command.
 
 ```sh
 floki game run . --ticks 60 --action 0 1 1 --action 15 1 -1
@@ -66,13 +104,27 @@ Supply the named inputs and use new output paths. The Windows example assumes `o
 | Recipe | Command | What to inspect |
 | --- | --- | --- |
 | [Import](../pkg/cli/game/import_tests.blood) | `floki game import assets licensed --license CC0-1.0` | Per-asset declarations in `asset.ledger`. |
-| [Cook](../pkg/cli/game/cook_tests.blood) | `floki game cook assets cooked --codec deflate` | `assets.fpak`, `cook.manifest`, `asset.ledger` and `package.receipt`. Without a declaration expect `license_clear=false`. |
+| [Cook](../pkg/cli/game/cook_tests.blood) | `floki game cook assets cooked --codec deflate` | Check `assets.fpak`, `cook.manifest`, `asset.ledger` and `package.receipt` in each output part or the single output directory. Without a declaration expect `license_clear=false` in a single-package report. |
+| [Split a collection](../pkg/cli/game/parts.blood) | `floki game cook assets tiles --part-files 64` | Keep `assets.index` and the reported `index_sha256`. Set `INDEX_SHA256` to that value for the next command. |
+| [Read an asset range](../pkg/cli/game/parts_tests.blood) | `floki game read-asset tiles "$INDEX_SHA256" tile.png 0 8 tile-header.bin` | Supply `assets/tile.png` before cooking. Verify the first eight bytes and output SHA-256. |
 | [Compare frames](../pkg/cli/game/frame_diff_tests.blood) | `floki verify frame-diff ref.png candidate.png --corpus golden.corpus --frame lobby-tick-12 --out diff.png` | Approved reference pin, extent, threshold, `passed` and highlight image. |
-| [Package](../pkg/cli/game/package_tests.blood) | `floki game package . out package-win --target windows-x64 --launch game.exe --build-receipt game.build` | `payload/`, `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt`. |
-| [SteamPipe preview](../pkg/cli/game/skill_eval_tests.blood) | `floki game package . out preview-win --target windows-x64 --launch game.exe --build-receipt game.build --app-id 4200002 --depot-id 4200003 --os windows` | Example IDs only. Inspect `steam/` and `steam_upload_handoff`. No upload takes place. |
+| [Package](../pkg/cli/game/package_tests.blood) | `floki game package . out package-win --target windows-x64 --launch game.exe --build-receipt game.build` | Check the current sources and staged executable against the receipt. Inspect `payload/`, `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt`. |
+| [itch.io ZIP](../pkg/cli/game/archive.blood) | `floki game package . out itch-win --launch game.exe --build-receipt game.build --store itch` | Verify `game.zip` and its digest against the local report. |
+| [SteamPipe preview](../pkg/cli/game/skill_eval_tests.blood) | `floki game package . out preview-win --target windows-x64 --launch game.exe --build-receipt game.build --store steam --app-id 4200002 --depot-id 4200003 --os windows` | Example IDs only. Inspect `steam/` and `steam_upload_handoff`. No upload takes place. |
 | [Deck checklist](../pkg/cli/game/deck_audit_tests.blood) | `floki game deck-audit . --stage linux-stage --vdf linux-preview --out deck.audit` | Stage a nonempty `notices.txt`. Inspect each check and `device_validated=false`. |
-| [Queue](../pkg/cli/game/jobs_tests.blood) | `floki game job start jobs cook assets queued-cook` | Use the returned handle with `status`, then `run` and `result`, or `cancel` while queued. |
-| [Job protocol](../pkg/cli/game/jobs_mcp_tests.blood) | `floki game job mcp` | MCP 2026-07-28 over stdio JSON-RPC. The bridge can queue work, read status and results, or cancel queued work. |
+
+### Queue an offline operation
+
+Run `floki game job schema` to inspect allowed operations, arguments, state transitions and output limits. The [queue](../pkg/cli/game/jobs_tests.blood) accepts workspace-relative paths with forward slashes. Use the handle returned by `start` in place of the example below.
+
+```sh
+floki game job start jobs cook assets queued-cook
+floki game job status jobs job-000001
+floki game job run jobs job-000001
+floki game job result jobs job-000001
+```
+
+To cancel before execution, use `floki game job cancel jobs job-000001`. Jobs run in the CLI process. The queue has no MCP endpoint.
 
 ## Recipe maintenance
 

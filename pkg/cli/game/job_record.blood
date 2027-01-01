@@ -147,8 +147,11 @@ priv fn game_job_read(jobs_dir: str, handle: str) -> Option<GameJobRecord> needs
     fails { std.sys.IoError, std.Malformed } {
     if !game_job_handle_ok(handle) || !game_job_directory_ok(jobs_dir) { fail std.Malformed { at: 0 } }
     let path = game_job_record_path(jobs_dir, handle)
-    if !std.sys.Fs.exists(path)? { return .None }
-    if std.sys.Fs.lstat(path)?.kind != .File { fail std.Malformed { at: 0 } }
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    if info.kind != .File { fail std.Malformed { at: 0 } }
     let raw = floki_verify.pack_read(path, GAME_JOB_MAX_RECORD_BYTES) catch {
         floki_verify.OriginError.Invalid { .. } => fail std.Malformed { at: 0 },
         _ => ?,
@@ -156,57 +159,80 @@ priv fn game_job_read(jobs_dir: str, handle: str) -> Option<GameJobRecord> needs
     .Some(game_job_decode(raw, handle)?)
 }
 
+priv fn game_job_lock(jobs_dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !game_job_directory_ok(jobs_dir) || !game_job_workspace_path("$jobs_dir/.queue.lock", false, 0) {
+        fail std.sys.io(.Invalid, jobs_dir)
+    }
+    std.sys.Fs.lock_path(std.path.join(jobs_dir, "queue"))?
+}
+
+// Hold the same lock from handle allocation through publication, so two
+// concurrent producers never receive a handle belonging to the other job.
+priv fn game_job_enqueue(jobs_dir: str, kind: str, args: [str], max_output_bytes: u64) -> GameJobRecord
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !game_job_directory_ok(jobs_dir) { fail std.sys.io(.Invalid, jobs_dir) }
+    std.sys.Fs.make_dir_all(jobs_dir)?
+    let guard = game_job_lock(jobs_dir)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let handle = game_job_next_handle(jobs_dir)?
+    let path = game_job_record_path(jobs_dir, handle)
+    let record = GameJobRecord {
+        handle, kind: kind.clone(), args: [arg.clone() for arg in args], max_output_bytes,
+    }
+    std.sys.Fs.write_atomic(path, game_job_encode(record))?
+    record
+}
+
 // Serialize the compare-and-replace step only. Two clients may have read the
 // same queued state, but only one can claim or cancel that record.
 priv fn game_job_write(jobs_dir: str, record: GameJobRecord) needs { std.sys.Fs }
     fails { std.sys.IoError } {
-    if !game_job_directory_ok(jobs_dir) || !game_job_handle_ok(record.handle) {
+    if record.state == .Queued || !game_job_handle_ok(record.handle) {
         fail std.sys.io(.Invalid, jobs_dir)
     }
-    std.sys.Fs.make_dir_all(jobs_dir)?
     let path = game_job_record_path(jobs_dir, record.handle)
-    let guard = std.sys.Fs.lock_path(std.path.join(jobs_dir, "queue"))?
+    let guard = game_job_lock(jobs_dir)?
     defer std.sys.Fs.Lock.release(move guard)
-    if record.state == .Queued {
-        if std.sys.Fs.exists(path)? { fail std.sys.io(.Invalid, path) }
+    let current = game_job_read(jobs_dir, record.handle) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        _ => ?,
+    }
+    let .Some(previous) = current else { fail std.sys.io(.NotFound, path) }
+    let expected: GameJobState = if record.state == .Running || record.state == .Cancelled {
+        .Queued
     } else {
-        let current = game_job_read(jobs_dir, record.handle) catch {
-            std.Malformed { .. } => fail std.sys.io(.Invalid, path),
-            _ => ?,
-        }
-        let .Some(previous) = current else { fail std.sys.io(.NotFound, path) }
-        let expected: GameJobState = if record.state == .Running || record.state == .Cancelled {
-            .Queued
-        } else {
-            .Running
-        }
-        if previous.state != expected || previous.kind != record.kind || previous.args != record.args ||
-            previous.max_output_bytes != record.max_output_bytes {
-            fail std.sys.io(.Invalid, path)
-        }
+        .Running
+    }
+    if previous.state != expected || previous.kind != record.kind || previous.args != record.args ||
+        previous.max_output_bytes != record.max_output_bytes {
+        fail std.sys.io(.Invalid, path)
     }
     std.sys.Fs.write_atomic(path, game_job_encode(record))?
 }
 
-priv fn game_job_next_handle(jobs_dir: str) -> str needs { std.sys.Fs }
-    fails { std.sys.IoError, std.Malformed, floki_core.FlokiError } {
-    if !game_job_directory_ok(jobs_dir) { fail .Invalid { field: "job.store" } }
+priv fn game_job_next_handle(jobs_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let max_seq: u64 = 0
-    let present = std.sys.Fs.exists(jobs_dir)?
-    if present {
-        let listing = std.sys.Fs.list_lossless(jobs_dir)?
-        if !listing.invalid.is_empty() { fail .Invalid { field: "job.store" } }
-        for item in listing.entries {
-            if item.kind != .File || !item.name.ends_with(".job") { continue }
-            let stem = item.name[0..item.name.len() - 4]
-            if !game_job_handle_ok(stem) { continue }
-            let n = std.num.parse_u64(stem[4..10]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
-            if n > max_seq { max_seq = n }
-        }
+    let listing = std.sys.Fs.list_lossless(jobs_dir)?
+    if !listing.invalid.is_empty() { fail std.sys.io(.Invalid, jobs_dir) }
+    for item in listing.entries {
+        if !item.name.ends_with(".job") { continue }
+        let stem = item.name[0..item.name.len() - 4]
+        if !game_job_handle_ok(stem) { continue }
+        if item.kind != .File { fail std.sys.io(.Invalid, jobs_dir) }
+        let n = std.num.parse_u64(stem[4..10]) catch { _ => fail std.sys.io(.Invalid, jobs_dir) }
+        if n > max_seq { max_seq = n }
     }
     let next = max_seq + 1
-    if next > 999999 { fail .Invalid { field: "job.store" } }
-    "job-${game_job_zero_pad(next, 6)}"
+    if next > 999999 { fail std.sys.io(.Invalid, jobs_dir) }
+    let handle = "job-${game_job_zero_pad(next, 6)}"
+    let path = game_job_record_path(jobs_dir, handle)
+    // A case-insensitive filesystem may also resolve a noncanonical name.
+    // lstat distinguishes an absent leaf from a dangling link.
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return handle,
+        _ => ?,
+    }
+    fail std.sys.io(.Invalid, path)
 }
 
 priv fn game_job_zero_pad(value: u64, width: u64) -> str {
