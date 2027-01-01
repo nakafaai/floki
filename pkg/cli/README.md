@@ -224,10 +224,14 @@ Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-m
 
 The [independent checks](swept/evidence_tests.blood) compare device pairs with an exhaustive search over 257 swept boxes and an analytic set of 50,001 pairs among 100,003 bodies. They compare safe fractions against a double-precision reference and known crossings, sample 513 points per trajectory, and reject corrupted readbacks with recomputed digests. The [hardware test](swept/device_tests.blood) also submits initial penetration and pair overflow. Both submissions must be rejected during readback.
 
-After the frozen check, run the [planner controls](swept/fixtures_tests.blood) without a device. Run the second command only with the matching D3D12 or Metal device reserved. The solver uses the [same program and bindings](../gpu/README.md#query-a-swept-hierarchy) as the public API.
+The [motion inputs](swept/fixtures_tests.blood) include two shots through a triangle of zero thickness. With eight pairs, the moving triangle stops the entire batch before a quarter tick. In isolation the projectile travels from x = −12 m towards x = 12 m. Its applied x must be between −10 mm and −0.1 mm, within 2 μm of the motion evaluated at the returned fraction. The unclipped trajectory intersects at half a tick.
+
+Require zero missing or extra pairs. Each crossing must stop strictly before the analytic intersection, less than 0.0002 tick early and within 0.0001 tick of the independent reference. All 513 sampled separations on each participating path must exceed 0.1 mm. At the returned fraction the measured lower bound may exceed the reference gap by at most 2 μm or fall short by less than 160 μm. Compare each unit barrier term to the double-precision evaluation at the reported bound with absolute tolerance 0.000001 plus 0.00003 times its magnitude.
+
+After the frozen check, run the first command without a device. Run the second command only with the matching D3D12 or Metal device reserved. The solver uses the [same program and bindings](../gpu/README.md#query-a-swept-hierarchy) as the public API.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native pkg/cli/swept/fixtures_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/sim_core/swept pkg/gpu/solver/swept_tests.blood pkg/cli/swept
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/swept/device_tests.blood
 ```
 
