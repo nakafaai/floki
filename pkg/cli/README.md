@@ -16,29 +16,32 @@ A film is a Blood program compiled into one binary. There is no authored plan JS
 
 The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point. The starter authorizes the internal Metal dependency only through `floki_gpu`. Show packages may not import a device executor. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
 
-**Standalone build requirement.** Blood 0.0.30 rejects raw memory access in Git dependencies, including the native GPU code currently used by the starter. Resolving dependencies and passing static checks do not certify a usable film binary. Build only trusted projects. A failed build returns a nonzero exit code.
+### Windows build from a clean directory
+
+Put the Floki CLI, Blood 0.0.30 with its matching standard library and native toolchain, and Git with [`clone --revision` support](https://git-scm.com/docs/git-clone) on `PATH`. No local Floki checkout is required. Run the following in a directory outside an engine workspace.
 
 ```sh
-export FLOKI_SDK="$(pwd)"
-./floki film new starter --rev "$(git rev-parse HEAD)"
-(cd starter && blood pkg lock && blood pkg fetch)
-./floki film check starter --sdk "$FLOKI_SDK"
-./floki film build starter --sdk "$FLOKI_SDK"
+floki film new starter
+cd starter
+blood pkg lock
+blood pkg fetch
+blood --frozen test show --engine native
+floki film check .
+floki film build .
+out/film.exe --lint
 ```
 
-For Windows, select a trusted Floki checkout with `--sdk CHECKOUT` on both
-commands. Use Git with `clone --revision` support. The [SDK builder](film/sdk.blood)
-checks the external show against its own frozen lock. It requires the exact
-40-character HEAD in both starter manifests, the generated workspace and an
-unchanged driver. A temporary checkout uses only that commit, ignores local
-changes and compiles the stock host with the show's Blood sources and a fixed
-capability-free show manifest. Its `sdk` check replaces the direct workspace
-check. The published executable needs no SDK at runtime. Without `--sdk`, the
-commands retain the direct Git dependency behavior described below.
+`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the full commit pinned in both generated manifests. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. The host commands accept only the [CLI's own pin](film/scaffold.blood). To migrate a project, create a fresh starter with the new CLI and bring over the authored show sources.
 
-`film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace (`workspace.blood`, `film/package.blood` pinned to the requested Floki revision or `main`, `film/main.blood`, `show/package.blood`, `show/direction.blood`, `show/direction_tests.blood`, `blood-lint.json` and `README.md`). `show/direction.blood` implements a neutral starter [floki_film_show.FilmShow](../film_show/README.md) layer with one 150-frame, 30 fps, 1920 by 1080 shot and silent stereo sound. The generated `floki_gpu` dependency approves the four GPU callback symbols (`floki_gpu_apple_encode_output`, `floki_gpu_apple_audio_completed`, `floki_gpu_apple_probe_metal_wait`, `floki_gpu_apple_probe_vt_output`) so manifest callback approval passes before the standalone Git-pinned consumer reaches Blood 0.0.30 external-package capability checks. `film check DIR [--binary PATH]` checks project structure, requires `package.lock` and runs `blood --frozen check show` followed by `blood --frozen check`. If both pass and the binary exists, the final step runs its `--lint`. An explicit binary must exist. The schema 2 `film_check` report records completed steps in order under `checks`, with `stage`, `exit_code`, `stdout` and `stderr`. A failed check ends the sequence with its nonzero exit code. A missing stage means it did not run. Use `blood --frozen test show --engine native` for the separate direction tests.
+Keep `workspace.blood`, both package manifests and `film/main.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. The [SDK builder](film/sdk.blood) rejects extra host sources, nested manifests, links and capability changes. Run only trusted projects and binaries.
 
-`film build DIR [--target windows-x64|macos-arm64|linux-x64] [--opt z|3] [--lto full|thin] [--out DIR]` runs `blood --frozen build film.main` with an argument vector in the project directory. It defaults to the host platform, `--opt 3`, `--lto full` and `--out out`. The output directory must be relative to the project. The compiler writes to a private staging directory. A successful build replaces `out/film.exe` on Windows or `out/film` on macOS and Linux, then prints a JSON report with the output path, byte count and SHA-256 digest of the Blood source files and lockfile. A failed compiler leaves the previous executable untouched. No recipe file is written.
+Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. Each then checks out the pinned commit from `https://github.com/nakafaai/floki.git` over HTTPS in a private staging directory, verifies HEAD and fetches the SDK's locked Blood dependencies. Network access is required. An unavailable source or a mismatch stops the command.
+
+Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385) to trusted local FFI packages. The temporary compiler workspace contains the native SDK and the stock entry point. Only show sources enter the capability-free `show` package. The executable runs without the checkout.
+
+`film check DIR [--binary PATH]` checks the staged film and runs `--lint` if a binary exists. An explicit binary must exist. The schema 2 report lists completed steps in order under `checks` (`show`, `fetch`, `sdk`, optional `lint`) with each exit code and both output streams. A failure stops the sequence.
+
+`film build DIR [--target windows-x64|macos-arm64|linux-x64] [--opt z|3] [--lto full|thin] [--out DIR]` runs `blood --frozen build film.main` in the staged workspace. Defaults are the host platform, `--opt 3`, `--lto full` and `--out out`. Choose a relative output directory outside the source packages. On success the CLI publishes `out/film.exe` on Windows or `out/film` on macOS and Linux and reports the path, byte count and SHA-256 digest of the Blood sources and project lock. Failed builds preserve the previous executable.
 
 `film verify|render|deliver DIR ...` spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver` to `--verify`/`--render`/`--deliver`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify` and `--deliver`. Device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--render` requires `--enable-hardware INDEX` and `--deliver` requires `--enable-hardware INDEX` on Windows x64 NVIDIA NVENC hardware, encodes and muxes the requested codec at the requested GOP and QP into a new output directory, and verifies the written movies and records. `--verify --deliver DIR` verifies a delivery directory offline. See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
@@ -84,6 +87,32 @@ The [CPU benchmark](edit/benchmark.blood) builds an 18-frame, 1920×1080 index a
 On success stdout contains one validated [BenchmarkReceipt](../film/README.md#benchmarkblood). Compare `output_sha256` and `replay_sha256` for the two independently reconstructed, re-encoded decision lists. The monotonic `work_ns` measures the first pass. Subtract it from `total_ns` for the contiguous replay span. Both include fixture construction through hashing and exclude plan checks, receipt validation and printing. `peak_memory_bytes` is the process peak resident set through replay, including CLI startup. Timings and memory vary between runs.
 
 The command takes no arguments. A failed check, unavailable peak RSS or nonpositive span exits 1. Extra arguments exit 2. This measures offline editing with zero path samples. It does not decode media, render a frame or measure director preview latency. Run the [cut and failure tests](edit/benchmark_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/edit`.
+
+## Compare a linear film frame
+
+Use the [offline comparator](linear/comparison.blood) once per rendering scene in the [ADR 0006 plan](../film/benchmark.blood). Get the SHA-256 of the approved CPU reference manifest from the reviewer and the SHA-256 of the original frame receipt from the capture host. Supply both lowercase hex pins through trusted channels. Hashing whatever arrived in the comparison directory would defeat the check.
+
+```sh
+./floki linear-compare coated-glass captures/glass --reference-sha256 "$referencePin" --receipt-sha256 "$receiptPin"
+```
+
+The other scene IDs are `skin-wax`, `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
+
+Prepare these five files. Encode both JSON files with Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
+
+| File | Source |
+| --- | --- |
+| `reference.json` | [LinearReference](linear/comparison.blood), up to 2 KiB. Fields in order are `schema` (1), `plan_sha256` (`floki_film.benchmark_plan().digest()`), `scene` (Blood enum such as `"CoatedGlass"`), `scene_sha256`, `path_plan_sha256`, `frame`, `tick`, `width`, `height`, `seed`, `samples` (4096) and `rgb_sha256` (SHA-256 of the complete CPU plane). |
+| `reference.f32` | Independent high-sample CPU RGB means. Approve the scene, camera, shutter and color conventions before collecting the candidate. Freeze `scene_digest` and `plan_digest` from the intended [offline candidate plan](../gpu/film_path/plan.blood) as `scene_sha256` and `path_plan_sha256`. The latter binds the candidate backend and its 64-sample schedule. |
+| `receipt.json` | The original [FilmPathReport](../gpu/film_path/contract.blood) field `receipt` alone, up to 16 KiB. Keep its full ordered stratum and AOV records. |
+| `beauty.f32` | From the same raw report, write `aovs.beauty` in R, G, B order. Emit each component with `bytes.push_u32_le(std.f32.to_bits(value))`. |
+| `moments.f32` | From `aovs.moments`, emit luminance mean, mean squared luminance and defocus radius in that order. Use the aggregated frame before any denoise hook. |
+
+The reader checks the plan and coverage, then streams up to 4096 pixels per plane at once. It reconstructs both [FilmPath plane digests](../gpu/film_path/aov.blood) and checks the CPU digest over the same bytes used for measurement. Invalid metadata, mismatched pins, wrong lengths, non-finite values or invalid readback ranges fail with exit 1. Usage errors exit 2.
+
+On success stdout contains one JSON measurement. `rgb_mae`, `rgb_rmse` and `rgb_max_abs` use all RGB components at equal weight. `luminance_noise_rms` is the square root of the pixel average of the [denoiser variance estimate](../denoise/aov.blood), `max(second - mean², 0) / (samples - 1)`. This estimates noise in the fixed-budget luminance mean using pooled moments. It cannot isolate variation between shutter strata. A single comparison supplies no temporal variance, timing, memory, replay, cross-backend verdict or scene approval. Independently verify how the host produced both captures.
+
+Run the [CPU tests](linear/comparison_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/linear` after the workspace check.
 
 ## Inspect color views, check color files and bake a LUT
 
