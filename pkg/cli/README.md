@@ -178,7 +178,7 @@ Edit `Session.bindings` and `Session.present` in `playable/session.blood` to cha
 
 ### Check and build a title
 
-The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android` and `out-ios`. Keep links, native sources, foreign declarations and JSON files out of the project. Game project, package, asset and Deck paths reject JSON-family and glTF names, including compressed documents. The Steam VDF command applies this rule to file and directory arguments. Descriptions and exclusion patterns can still name excluded formats. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
+The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android`, `out-ios` and `out-ios-sim`. Keep links, native sources, foreign declarations and JSON files out of the project. Game project, package, asset and Deck paths reject JSON-family and glTF names, including compressed documents. The Steam VDF command applies this rule to file and directory arguments. Descriptions and exclusion patterns can still name excluded formats. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
 
 | Command | What it does |
 | --- | --- |
@@ -203,6 +203,9 @@ For a native app, compile the [session library](../player/README.md#embed-a-nati
 | --- | --- | --- | --- |
 | `floki game build . --target android-arm64 --opt z` | Android NDK on `ANDROID_NDK_HOME` | `out-android/libfloki_game.so` | `game.android.build` |
 | `floki game build . --target ios-arm64 --opt z` | macOS with the iPhoneOS SDK | `out-ios/libfloki_game.a` | `game.ios.build` |
+| `floki game build . --target ios-sim-arm64 --opt z` | macOS with the iPhoneSimulator SDK | `out-ios-sim/libfloki_game.a` | `game.ios-sim.build` |
+
+Declare both the slug and profile as `ios-sim-arm64` for the ARM64 iOS Simulator. The starter includes this target. The [build recipe](game/build.blood) passes `arm64-apple-ios17.4-simulator` to Blood. Link the archive for the selected destination and keep its matching receipt. A simulator build leaves the iOS device archive and receipt untouched.
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
@@ -222,7 +225,7 @@ Use `game view` after a native desktop build to check the existing executable wi
 | `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies.
+The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
@@ -326,7 +329,7 @@ Use an existing `assets` tree and a new `queued-cook` destination. Substitute th
 
 Run all commands from the same workspace. Use relative paths with forward slashes and avoid links and parent traversal. The [queue policy](game/job_policy.blood) checks arguments and existing path components at `start` and again before `run` claims the job. A rejected preflight leaves the job queued.
 
-The [record store](game/job_record.blood) allocates handles under a lock and writes binary `job-NNNNNN.job` files. Only an explicit `run` executes a job, in process without a shell or compiler. Use `floki game job cancel JOBS_DIR HANDLE` while queued. Only one caller can claim or cancel a job. Terminal records are immutable. Optional `--max-output N` immediately after the kind limits each stream to 1 through 65,536 bytes, default 8,192. Truncation respects UTF-8 boundaries.
+The [record store](game/job_record.blood) allocates handles under a lock and writes binary `job-NNNNNN.job` files. Only an explicit `run` executes a job, in process without a shell or compiler. Use `floki game job cancel JOBS_DIR HANDLE` while queued. Each start tries the allocator lock once. Run and cancel each try the handle lock once. A busy lock returns `job.busy` without claiming the operation. Read its status before retrying. The runner holds its handle through the terminal write. Cancellation is limited to queued work. Terminal records are immutable. Optional `--max-output N` immediately after the kind limits each stream to 1 through 65,536 bytes, default 8,192. Truncation respects UTF-8 boundaries.
 
 See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [title contract](../title/README.md) and [recipe and license catalog](../../docs/game-capability-catalog.md).
 

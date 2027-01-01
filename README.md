@@ -148,7 +148,7 @@ Use the [host API](pkg/player/README.md#drive-a-host) to advance a batch of tick
 
 Build a [portable agent](pkg/player/README.md#run-a-portable-agent) with `floki game build DIR --target wasm32-wasip1 --opt z`. A WASI Preview 1 runtime can run `out-wasi/game.wasm` over standard streams without a filesystem grant. The desktop executable stays in `out/`.
 
-Embed the same player in an ARM64 app with [the native session interface](pkg/player/README.md#embed-a-native-session). The `android-arm64` target builds a shared library. The `ios-arm64` target builds a static archive. The app supplies input, display and sound.
+Embed the same player in an ARM64 app with [the native session interface](pkg/player/README.md#embed-a-native-session). The `android-arm64` target builds a shared library. The `ios-arm64` and `ios-sim-arm64` targets build separate static archives for iPhone and the ARM64 iOS Simulator. The app supplies input, display and sound.
 
 Inspect the desktop build with `floki game view DIR --inspect`. On Windows, `floki game play DIR --window --audio` builds and launches the player in one command. Use `floki game play DIR --probe-av` to check the same project's picture and sound together in a hidden window with silent output. The [viewer](pkg/cli/README.md#inspect-or-display-a-verified-player) documents the device measurements.
 
