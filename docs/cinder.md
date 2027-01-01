@@ -77,10 +77,10 @@ The [reaction tests](../pkg/physics/cinder_tests.blood) cover energy, oxygen, so
 
 The [wood tests](../pkg/render/cinder_wood_tests.blood) follow shared edges around the split and across both cuts in the packed film geometry. They check that the lens sees the vent while the wood hides the root. Eight samples spaced 1/120 second apart check the movement, normals and material of each triangle during the release. The remaining CPU checks cover the volume boundary, ash and coal closure, spark flight and framing. Inspect the rendered exposures to judge flame width, visibility through smoke and motion blur.
 
-To time setup, run the [scene benchmark](../pkg/render/cinder_bench.blood) after `blood --frozen check`.
+To time setup, run the [scene benchmark](../pkg/cli/film/scene_bench.blood) after `blood --frozen check`.
 
 ```sh
-blood --frozen --read-only-store bench pkg/render/cinder_bench.blood --samples 5
+blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_cinder_scene --samples 5
 ```
 
 Each iteration constructs and releases one complete host scene at 2.20 seconds, including the medium. Report the commit, Blood version, CPU, machine load and sample distribution. Measure GPU upload, traversal, resolution and encoding separately before reporting end-to-end throughput. Review motion and colour on the decoded film.
