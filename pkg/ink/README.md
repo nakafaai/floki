@@ -21,6 +21,10 @@ for id in panel_patterns {
 
 Bind on the canvas owning the pattern definitions before appending it. The binding applies to every use of a definition. Keep the same receiver on both sides of a cut and the same pattern transform for continuous grain. Separate definitions can carry different fields over the same pigment. Use [the projection and binding fixtures](canvas/receiver_tests.blood) to check winding, rejected input, append and plate identity.
 
+The [compiler](compiler/receiver.blood) uploads one RGB32F grid per used receiver. It stores the raster-to-receiver homography in unused pattern lanes of the 160-byte path. The grid occupies 12 bytes per node, up to 768 KiB. The [shared raster code](receiver_shader.blood) decodes the tile's straight sRGB pigment, filters it with premultiplied weights in linear light and multiplies it by the clamped, bilinear field. Only then does it apply the [Oklab highlight shoulder](../core/color/oklab.blood), encode sRGB and restore premultiplied coverage. The GPU uses a bounded chroma search. Check saturated highlights on hardware when matching the double-precision reference.
+
+Run `blood --frozen test pkg/ink/canvas/receiver_tests.blood pkg/ink/compiler/receiver_tests.blood --engine native` to inspect the compiled resources and shared edge without a device. Follow the [backend instructions](../film_gpu/README.md#pattern-receiver-checks) for shader compilation and pixel checks.
+
 ## GPU execution
 
 Pass a [probe](../visibility/evidence.blood) as the optional third argument to `Coverage.new(scene, paths, probe)` for per-path masks. The default records only the four witnesses per pixel. The constructor writes the [version 1 evidence header](../visibility/README.md#read-four-samples-per-pixel) before the path directory. Reserve `Evidence.word_count()` words for the proof, followed by any color history. Use the same packet for both passes.

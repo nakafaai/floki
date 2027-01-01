@@ -1,5 +1,7 @@
 # Render a compiled film scene on Metal
 
+For [planar irradiance on repeating patterns](../ink/README.md#light-a-repeating-pattern-across-a-planar-receiver), keep the complete compiled pixel buffer. [Packet validation](packet.blood) checks both the tile and the linear sample grid before submission. The Metal and Direct3D programs use [the same field lookup and display mapping](../ink/receiver_shader.blood). Run the [receiver hardware check](../film_gpu/README.md#pattern-receiver-checks) on an authorized Apple silicon device to verify the split and unsplit images.
+
 Use `floki_film_metal` from an Apple silicon application to render a [compiled canvas](../ink/README.md) and its [visibility scene](../visibility/README.md) for each exposure. The [recorder](frame.blood) owns the film operation order. The [executor](../metal/README.md) owns device submission and readback. The returned frame contains owned data. No platform driver, native handle, callback or raw memory access is part of the application API.
 
 ## Use a Git client
