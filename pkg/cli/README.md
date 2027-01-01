@@ -255,6 +255,8 @@ On Windows, run `floki game play . --window --audio` to rebuild a trusted projec
 
 Use `game view` after a native desktop build to check the existing executable without rebuilding it. CPU inspection reads the verified player stream without entering the native graphics or audio provider. Other view modes require Windows. On an unsupported host the CLI rejects them before launching the player or starting a rebuild.
 
+The [CLI entry](cli.blood) selects native services by mode. Readback supplies graphics services only. Audio preview supplies the audio services and shared COM and library access, without window or rendering calls. Only the combined probe and interactive window supply both. The Windows host still uses `std.Unsafe` for indirect driver calls.
+
 | Command | Output |
 | --- | --- |
 | `floki game view . --inspect` | Read the initial picture, press right, then press left. Print tick, state digest, draw count including the HUD, sample interval and nonzero PCM word count. This uses no graphics or sound device. |
