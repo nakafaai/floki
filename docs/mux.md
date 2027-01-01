@@ -1,6 +1,6 @@
 # Mux and audit two camera movies
 
-Use [MuxMovie](../pkg/interop/mux.blood) to package a drained Annex B stream and a stereo mix into one QuickTime MOV. Run it once per camera. Each movie has one progressive H.264 or HEVC track and one 48 kHz float PCM track. The cameras can differ in codec, dimensions, frame count, frame rate and end time. Finish both before accepting the pair.
+Use [MuxMovie](../pkg/interop/mux.blood) to package a drained Annex B stream and a stereo mix into one QuickTime MOV. Run it once per camera. Each movie has one progressive H.264 or HEVC track and one 48 kHz float PCM track. The cameras can differ in codec, dimensions, frame count, frame rate and end time. Finish both before accepting the pair. The generic `floki_interop.MovieMix` and `floki_interop.mux_movie(stream, mix)` helper builds a movie from a `MuxStream` and interleaved stereo samples with an edit origin and file limit, so hosts do not need their own mux wrapper. `floki_interop.verify_mov(bytes)` parses and strictly verifies the written MOV layout, sample tables, parameter set boxes, sample framing, clock coverage and payload digests offline.
 
 The writer and [decode audit](../pkg/verify/mux.blood) are pure Blood. The host owns the encoder, decoder, file handles, persistence and promotion. No device or process is opened by either package.
 
