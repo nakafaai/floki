@@ -39,6 +39,22 @@ let gap = floki_math.sweep_hinged_box(leaf, arc, obstacle, 1e-6)?
 
 Compare `gap.lower_m` with the required clearance. The closest observed pose has distance `gap.witness_m` at `gap.angle_rad`. Replay that pose with `arc.frame(gap.fraction)?.carry_box(leaf)?` in the scene. The two distances differ by at most the requested tolerance. Use a tighter tolerance to resolve a threshold between them. An unresolved interval fails with `.Unresolved`. The [tests](contact/hinge_tests.blood) include a thin obstruction between two clear poses and a tilted assembly with an offset pivot.
 
+### Sweep a box against a finite panel
+
+Use [sweep_box_panel](contact/panel.blood) for a moving `Obb3D` and one fixed, two-sided `SurfaceTriangle`. Give the box its half extents and reference orientation. Put both shapes and the hinge pivot in the same world frame, in metres. A translation is the total displacement over the stroke. A hinge uses the signed +Y convention above.
+
+```blood
+let slide = floki_math.sweep_box_panel(box, .Translate(floki_math.vec3(0.4, 0.0, 0.0)), panel, 1e-6)?
+let swing = floki_math.sweep_box_panel(box, .Hinge(arc), panel, 1e-6)?
+let clear = slide.lower_m > margin_m && swing.lower_m > margin_m
+```
+
+Each call checks one motion from the reference pose. A [ChainMinimum](contact/sweep.blood) brackets the least signed distance over the entire stroke. A positive gap means separation. The magnitude of a negative value gives the shortest translation that brings the two overlapping convex pieces to tangency at that pose. Only `lower_m > margin_m` proves clearance for a finite, nonnegative margin. If the margin falls inside the interval, tighten the tolerance or leave the decision unresolved.
+
+The sampled upper bound `witness_m` includes a rounding allowance. Its `fraction` locates the sampled pose along the stroke and need not be the first contact. The `first` identity includes the box's piece offset and the occupied jamb or lintel index. The `second` identity belongs to the panel. Distinct pieces may have the same nonzero owner. Duplicate identities, invalid geometry and invalid travel fail the query. A positive finite tolerance sets the maximum interval width in metres. Insufficient precision or exhaustion of the 32,768 pose evaluations returns `.Unresolved`.
+
+The [reference cases](contact/panel_tests.blood) include a box with 50 mm half extents that travels from x = −0.2 m to +0.2 m. The two endpoints clear the panel by 150 mm. The box penetrates it by 50 mm halfway through the stroke.
+
 [Signed distance primitives](sdf.blood) define `Aabb`, `Ray`, `Capsule`, `Sdf`, and CSG operators (`smooth_min`, `intersection`, `difference`).
 
 [Collision geometry and exact predicates](geometry.blood) provide `Obb` (containment, closest point, support, uninflated 15-axis SAT `intersects_obb` and `intersects_obb_with_slop` with rounding bounds proportional only to accumulated terms), `Triangle` (scale-invariant normal, area, `barycentric`, `barycentric_checked`, collapsed-edge-safe Voronoi `closest_point`, and relative-parallelism Moller-Trumbore `ray_intersect`), scale-invariant `ConvexHull` GJK/EPA (`gjk_intersect` ranking supports in translated, power-of-two scaled frames with exact rounding-band tie resolution and returning `Separated`, `Intersecting`, or `Indeterminate`, and `epa_penetration` / `epa_penetration_with_limit` validating seed witnesses against the supplied hulls, simplex rank, outward winding, and non-negative support gaps), and three-tier adaptive exact `orient2d` / `orient2d_checked` and `orient3d` / `orient3d_checked` predicates combining underflow/subnormal-guarded fast floating-point filters, exponent-scaled Shewchuk expansions on exact `TwoDiff` pairs, and an exact arbitrary-precision signed integer fallback across all finite binary64 scales.
@@ -153,7 +169,7 @@ The [grip patch](contact/articulation/grip.blood) names one `palm` piece and a s
 
 `minimum` reports the raw signed gap. `required` reports the gap against the remaining material after any permission. Both include the observed `first` and `second` IDs and `fraction`. The metric minimizes ball-to-ball distance minus both local radii, or signed centre-to-box distance minus the local radius. This measures the deepest individual ball contact. The lower and witness bounds include a rounding allowance and differ by at most `tolerance_m`. Only `clear(margin_m)` with strictly positive reserve against the required geometry passes. The default margin is zero. Reject query errors, including `.Unresolved` on insufficient precision or exhausted subdivision.
 
-The [distance calculation](contact/articulation/distance.blood) pairs an attained contact with a supporting plane. The [time bound](contact/articulation/motion.blood) encloses every material coordinate using endpoint projections, a bound on angular acceleration terms and adaptive subdivision. See [the controls](contact/articulation/chains_tests.blood), [Tang et al. on directed motion bounds](https://gamma-web.iacs.umd.edu/papers/documents/articles/2009/tang09.pdf) and [Wang et al. on inclusion and continuous collision tests](https://arxiv.org/abs/2009.13349).
+The [distance calculation](contact/distance.blood) pairs an attained contact with a supporting plane. The [time bound](contact/articulation/motion.blood) encloses every material coordinate using endpoint projections, a bound on angular acceleration terms and adaptive subdivision. See [the controls](contact/articulation/chains_tests.blood), [Tang et al. on directed motion bounds](https://gamma-web.iacs.umd.edu/papers/documents/articles/2009/tang09.pdf) and [Wang et al. on inclusion and continuous collision tests](https://arxiv.org/abs/2009.13349).
 
 ## Check a bearing or attachment
 
