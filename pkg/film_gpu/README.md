@@ -21,6 +21,23 @@ All operations live on the linear `FilmGpuSession` under the `FilmGpuHost` bundl
 
 Negative driver codes from the backend are preserved in `.Driver { code }`. The session is single-threaded and session-confined.
 
+## Render independent frames
+
+Use [`FilmGpuSession.render_ink_frame`](frame.blood) when a take alternates covered and plain ink. Open one session per extent and pass a compiled scene, an `Option<floki_visibility.Vis3dScene>` and exactly `width * height * 4` writable bytes. The session borrows both inputs. Call `begin_timing` once before the take if you need aggregate `device_timing`.
+
+```blood
+let evidence = session.render_ink_frame(scene, geometry, mut rgba)?
+if evidence is .Some(frame) {
+    let timing = frame.timing
+    let counts = frame.counts
+    // Compare counts.table_digest with the surface table used for this frame.
+}
+```
+
+With geometry, the session compiles coverage once, uploads it, renders the pixels and returns `InkEvidence` with pass timing and streamed counts. Pass a final `VisibilityProbe` to include owned samples for one rectangle in `frame.samples`. The default probe skips the path-mask readback. With `.None`, the session disables visibility before drawing and returns `.None`. A probe or surface-bound path without geometry fails with driver code `-80`.
+
+The operation checks the destination, scene and camera feeds before submission. An empty operation stream fails with `-2`. Invalid geometry, coverage or probe bounds fail with `-80`. A local reset clears visibility and retained tile history on success and failure, including any gate bound through the lower-level calls. Use the destination only on success, since evidence readback can fail after color readback. Use the separate build, render, readback and clear calls when you need to inspect multiple rectangles on the resident gate.
+
 ## Four-sample surface evidence
 
 Both backends use [the compiled ink upload](../ink/compiler/covered_frame.blood) and [the same tile history](../ink/compiler/sample_history.blood). Keep the original operation order through raster and composite dispatches. A plate save preserves the four colors in a shared tile. A write to that tile starts a new lifetime when the previous colors no longer apply.
@@ -54,7 +71,7 @@ The shared raster and coverage math come from `floki_ink.hlsl_raster()`, and vis
 
 ## Checks
 
-Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood --engine native`. With device permission, include the Windows hardware tests using Blood 0.0.30:
+Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native`. The [frame tests](frame_tests.blood) trace submission order and cleanup after invalid inputs, upload, rendering and evidence failures. With device permission, include the Windows hardware tests using Blood 0.0.30:
 
 ```sh
 blood --frozen test pkg/film_gpu
