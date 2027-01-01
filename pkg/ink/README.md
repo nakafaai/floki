@@ -6,6 +6,8 @@ Collect the fitted primitive ranges, then call [Vis3dScene.bind_surfaces](../vis
 
 The [compiler tests](compiler/visibility3d_tests.blood) check that depth tags survive clips and isolated groups. Alpha masks strip the tag so the mask cannot occlude a physical surface.
 
+A full-screen `canvas.blit_plate(slot, .Normal, 1.0, true)` replaces the receiver's color. Earlier depth-tagged paths still write the receiver's painted witnesses and per-path probe masks. The [compiler](compiler/compile.blood) keeps those raster batches in order and clears the target before painting, either separately or in the first full raster. It can still skip an untagged backdrop and its clear when the plate overwrites them before any read.
+
 Run `blood --frozen test pkg/ink pkg/visibility` for the CPU contract. Device validation requires a renderer with a leased hardware backend.
 
 ## Light a surface in world space
@@ -64,7 +66,7 @@ Use the negotiated evidence version. Allocate `words` 32-bit elements for the en
 
 Before allocating, `SampleHistory.from_upload` checks the packed tables in operation order and reconstructs first writes from the end of the evidence prefix. Every new tile reserves 1,280 consecutive words. Only a destination may carry the fresh bit. A nonzero source or matte address must point to a complete tile allocated in an earlier dispatch. Cells in the same dispatch can run concurrently. Discard the packet on any error and keep it immutable until the last dispatch finishes.
 
-Run `blood --frozen test pkg/ink/compiler/covered_frame_tests.blood --engine native` to check two adjacent tiles, both mask channels, scissored writes and rejected packets. These fixtures inspect the upload and allocation plan on the CPU. Execution and pixel equivalence require a device.
+Run `blood --frozen test pkg/ink/compiler/covered_frame_tests.blood --engine native` to check receiver evidence across plate replacement, two adjacent tiles, both mask channels, scissored writes and rejected packets. These fixtures inspect the compiled commands, upload and allocation plan on the CPU. Execution and pixel equivalence require a device.
 
 Build [Coverage](coverage.blood) from the same compiled path order and expanded segments used for color. Call `begin_path` for every path including clips, append each accepted edge, then check `balanced()`. Keep the resulting words resident through visibility and the final raster. Each 16 by 16 tile has independent coverage, outline and triangle-edge chains. The edge chain recovers hits lost to floating-point cancellation on projected boundaries. Each triangle carries three signed edge equations computed from its original world vertices and camera ray. The device evaluates their enclosing fixed-point intervals on the eighth-pixel grid. It checks every direct hit and replays every candidate in a touched boundary tile with the same equations before testing clips, winding and forward depth. The comparison has no distance bias. Primitives outside the authored patch stay ineligible, even when two folds share a chart. The camera, slot and clip directory belongs to a single gate. An out-of-order path or incorrect segment count invalidates the upload.
 
