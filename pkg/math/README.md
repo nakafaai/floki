@@ -76,6 +76,21 @@ The [continuous test](contact/working.blood) bounds each moving point's departur
 
 For background, see [Schwarzer, Saha and Latombe on continuous paths](https://ai.stanford.edu/~latombe/papers/wafr02/collision.pdf), [Tang and colleagues on directed motion bounds](https://gamma-web.iacs.umd.edu/papers/documents/articles/2009/tang09.pdf) and [Box2D's discussion of missed rotational collisions](https://box2d.org/documentation/md_collision.html). The US Access Board distinguishes [maneuvering space](https://www.access-board.gov/ada/guides/chapter-4-entrances-doors-and-gates/) and [operable reach](https://www.access-board.gov/ada/guides/chapter-3-operable-parts/). All dimensions come from the caller. A pass establishes geometric clearance for those inputs, without a building-code certification.
 
+## Measure turned stock
+
+Define a [TurnedSolid](turned/solid.blood) by the centre of its bottom
+cap in metres, a positive height and radius, and an ordered sequence of
+`ProfileKnot { t, r }` measurements. The axis points along world +Y.
+Empty knots describe a cylinder. Otherwise the first and last heights
+are 0 and 1. Between adjacent measurements the same uniform Catmull-Rom
+polynomial as the drawing supplies the radius, including any overshoot.
+Negative radii between positive knots invalidate the whole solid.
+
+`volume_m3()` integrates the filled cross sections, including shoulders
+between knots. A vessel with an empty interior needs its inner surface
+modeled separately. The [controls](turned/solid_tests.blood) check a
+cylinder, a polynomial taper with a closed-form integral and invalid spans.
+
 ## Check moving limbs and a grip
 
 Use the [chain queries](contact/articulation/chains.blood) when individual shoulder, elbow, wrist, palm or seated body pieces follow different paths. Build each `MovingSegment` from a unique `PieceId { owner, piece }` and a [SegmentMotion](contact/sweep.blood) with two actual tapered poses. An owner is nonzero. Piece zero is valid. Both lists share one time fraction. Use one-element slices to inspect a particular pair.
