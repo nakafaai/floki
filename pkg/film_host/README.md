@@ -18,6 +18,8 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
 | `render.blood` | `--render` contiguous frame output, frame digest ledger, master 24-bit WAV and validated on-disk cache with resume. |
 | [master.blood](master.blood) | Shared audio traversal, 24-bit WAV assembly, file identity checks and staged publication. |
+| [linear.blood](linear.blood) | Raw FilmPath candidate export and staged directory publication. |
+| [reference.blood](reference.blood) | CPU references for the coated glass workload and emissive calibration charts. |
 | `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
 | `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
 | [deliver.blood](deliver.blood) | Delivery policy, report and record types, exclusive staging and publication. |
@@ -46,11 +48,26 @@ The output contains only `beauty.f32`, `moments.f32` and `receipt.json`. Supply 
 
 Run the [CPU publication tests](linear_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/film_host/linear_tests.blood` after the workspace check. They decode tagged readbacks, combine two strata, inspect every output component and exercise failures in memory.
 
+## Publish a coated glass CPU reference
+
+The [glass exporter](reference.blood) runs the [coated prism](../render/transport/glass.blood) offline. It needs only `std.sys.Fs`. DXR selects the candidate plan and opens no device. A full reference traces 4096 samples for each of 2,073,600 pixels. For development, run the [small CPU controls](reference_tests.blood) below or inspect individual pixels with `glass.mean`.
+
+1. The reviewer constructs `floki_render.transport.CoatedGlass.new(.Dxr)?`, inspects the scene, request, plan and canonical JSON of `glass.inputs()`, and retains the source revision and `glass.inputs().digest()` separately. That digest covers the [benchmark](../film/benchmark.blood), candidate scene and path, optical constants, wavelengths, camera, sample sequence and radiance conventions.
+2. Supply that independent digest to the host. Choose a new directory in a trusted parent and reserve its sibling `DIRECTORY.staging`. The host rebuilds the prism and checks the pin before creating either directory.
+
+```blood
+let pins = floki_film_host.export_glass_reference(directory, reviewed_inputs_sha256)?
+```
+
+The host uses frame 12, tick 96, seed 1101 and the full 1920 × 1080 raster. Each top-left row-major pixel uses absolute sample indices 0 through 4095 across the four static shutter strata. The [transport](../render/transport/glass.blood) accumulates scene-linear AP1 in binary64. The host writes little-endian RGB binary32 in blocks of at most 4096 pixels. It verifies all 24,883,200 bytes of the closed `reference.f32` before writing `reference.json`, then verifies the manifest and both file identities before renaming the directory. On failure it removes its own staging directory if the identity still matches. Inspect any staging directory left by a process interruption before retrying.
+
+Retain the returned `LinearChartExport` with the reviewed inputs. Its `inputs_sha256` binds the review to `reference_sha256`, the digest of the exact [schema 2 manifest](../film/linear.blood). The manifest identifies `Workload { scene: .CoatedGlass }` and keeps the original 64-sample candidate path digest. It contains no chart pin. Have the reviewer approve the finished manifest before using [linear-compare coated-glass](../cli/README.md#compare-a-linear-film-frame) with the independent raw receipt pin. A pixel slice, sample prefix or calibration export cannot serve as this reference.
+
 ## Publish a CPU calibration reference
 
 Use the [reference writer](reference.blood) for a static, axis-aligned coplanar emissive chart with a black environment, perpendicular normals, no directional lights and at most 4096 nonoverlapping triangles. Adjacent faces may share edges. This is the common case where the [CPU camera transport](../render/transport/chart.blood) and the [FilmPath shader](../gpu/film_path/shader.blood) agree on the source of light. CPU transport scatters light between surfaces and supports point and disk emitters. FilmPath adds an ambient term and unshadowed directional lighting. The writer rejects inputs outside the chart contract before creating any files.
 
-1. Choose a rendering slot for its canonical clock, raster, seed and sample budgets. Use the same offline request and scene for review, CPU generation and any subsequent candidate capture. The slot does not certify that a chart depicts coated glass, skin, hair or a simulated volume. Keep all four ADR 0006 workloads separate and unapproved until their own references exist.
+1. Choose a rendering slot for its canonical clock, raster, seed and sample budgets. Use the same offline request and scene for review, CPU generation and any subsequent candidate capture. The slot does not certify that a chart depicts coated glass, skin, hair or a simulated volume. Each ADR 0006 workload requires its own reference and approval.
 2. The reviewer inspects the actual scene and request, calls `floki_film_host.linear_chart_inputs(kind, request, scene)?` and independently retains the canonical JSON and its `digest()`. This SHA-256 covers the complete benchmark plan, selected slot, scene digest, offline path digest including camera and shutter, CPU transport, sampling and radiance conventions. Record the reviewed source revision alongside it. Supply the trusted input pin separately from the render inputs.
 3. Call `floki_film_host.export_linear_reference(directory, kind, request, scene, inputs_sha256)?` with that pin and a fresh directory in a trusted parent. Reserve `DIRECTORY.staging`. This public entry point uses frame 12, tick 96, 1920 × 1080 and 4096 CPU samples per pixel. The offline candidate plan keeps its 64 samples. A full export is expensive. Use the reduced tests below for development.
 4. Retain the returned `LinearChartExport` with the review record. The [schema 2 manifest](../film/linear.blood) embeds the input pin and schedule slot in a `Calibration` subject. The reviewer must independently approve the manifest for calibration. Run `linear-compare calibration` with the trusted `--inputs-sha256`, `--reference-sha256` and `--receipt-sha256` pins in the [documented order](../cli/README.md#compare-a-linear-film-frame). A workload command rejects this manifest even when all file hashes match.

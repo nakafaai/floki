@@ -99,6 +99,8 @@ Use the [offline comparator](linear/comparison.blood) once per rendering scene i
 ./floki linear-compare coated-glass captures/glass --reference-sha256 "$referencePin" --receipt-sha256 "$receiptPin"
 ```
 
+For `coated-glass`, use the [glass CPU exporter](../film_host/README.md#publish-a-coated-glass-cpu-reference) with independently reviewed prism inputs. The comparator reconstructs the offline DXR plan and checks the canonical scene and path digests, backend, four shutter intervals and full AOV order. Even a matching pair of digests from a different scene or camera fails. The workload command takes the approved manifest pin. Keep the reviewed glass input pin and source revision with the export record.
+
 The other scene IDs are `skin-wax`, `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
 
 Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidate) to publish the three candidate files in a new directory. Add the two approved reference files there. Both JSON files use Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
