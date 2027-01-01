@@ -270,7 +270,14 @@ momentum in kg m²/s. Pair IDs, colors, ticks and counts must match exactly.
 | Capacity controls | Three adjacent cubes, pair capacity one must fail at pass 8 with code 1, two pairs and one color at pass 12 with code 524288 |
 | Population | 100,000 bodies in 50,000 pairs, 30,000 elastic contacts at 2 N s and 40,000 bonded fragments in 20,000 links. At 240 N, exactly 10,000 links rated 239 N split and 10,000 rated 241 N hold. |
 
-Run `blood --frozen test --release --engine native --skip-tag hardware pkg/rigid pkg/gpu/rigid pkg/cli/rigid`
+The [energy check](rigid/energy_tests.blood) sums translation and rotation
+at tick one with an absolute tolerance of 0.00002 J. The glancing pair
+retains 1 J. Sliding leaves 13.625 J from 17 J. The weak and strong beams
+including the striker retain 9 J and 5.4 J respectively from 18 J.
+Population pairs each start with 1 J. An intact weld brings its pair
+to rest. Every other pair retains 1 J, leaving 40,000 J in total.
+
+Run `blood --frozen test --release --engine native --skip-tag hardware pkg/rigid pkg/gpu/rigid pkg/gpu/solver/rigid_tests.blood pkg/cli/rigid`
 for the CPU controls, including the [vertical stack](rigid/stack_tests.blood)
 and both source pins. On a reserved Windows or Apple silicon device, run
 `blood --frozen test --release --engine native --tag hardware --show-output pkg/cli/rigid/device_tests.blood`.
