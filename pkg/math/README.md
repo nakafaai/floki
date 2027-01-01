@@ -98,6 +98,12 @@ tests a still. For a swinging panel use
 `part.against_leaf(board, arc, tolerance_m)?`. Only the leaf moves.
 Reject tilted panels and pass individual boards for openings.
 
+For parts at disjoint heights, the [clearance search](turned/clearance.blood)
+first measures the facing end disks. This gives it an upper bound even
+when the first span lies far from the other part. The search still checks
+the curved profile for a closer shoulder. The [rail and hinge tests](turned/stock_tests.blood)
+cover a translating post, a cap joint and a panel swinging in both directions.
+
 The return value retains the two piece IDs, motion fraction and station
 heights in world metres. Read `lower_m` for clearance. A positive lower
 bound proves separation. A negative `witness_m` proves intrusion. A bracket
