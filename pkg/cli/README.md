@@ -166,7 +166,9 @@ floki game package . out package-win --target windows-x64 --launch game.exe --bu
 
 The [staging writer](game/staging.blood) copies and verifies `payload/` and writes `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt`. A successful report still has `launch_verified=false`. The command never executes the payload.
 
-`--store local|itch|steam` labels the result. For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. This selects `steam` and adds preview VDFs under `steam/` and `steam_upload_handoff`. There is no store login, upload, store validation or release action.
+`--store local` produces the directory alone. `--store itch` also creates a deterministic [game.zip](game/archive.blood) from the contents of `payload/`. Paths are relative to the ZIP root. The launch file has Unix mode `0755`, other files have `0644`. The archive contains only game files. The writer stores entries without compression and supports up to 512 MiB of payload per ZIP. It reopens every entry, checks its metadata and bytes, and prints `archive_sha256` and `archive_verified=true`. Extract the ZIP to an empty folder and run the verified launch path on the matching OS before distribution.
+
+For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. This selects `steam` and adds preview VDFs under `steam/` and `steam_upload_handoff`. There is no store login, upload, store validation or release action.
 
 ### Check a stage or compare supplied frames
 

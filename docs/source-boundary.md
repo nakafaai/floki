@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 45 workspace packages, 35 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 191 direct dependency grants and runs 13 negative controls.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 45 workspace packages, 35 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 191 direct dependency grants and runs 13 negative controls.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package
 | `http`, `http.tls` | Companion | Clock, Fs, Net, Process, Random and Scheduler match the tagged manifests. TLS entry points also name the `tls.Tls` capability. CLI passes these capabilities plus Env and Stdio to Companion. The daemon runs no subprocesses. |
 | `tls`, `tls.io`, `schedule` | Companion | Fs for trust roots, Fs and Net for records, Clock for schedules. TLS server, handshake and stream operations need the `tls.Tls` capability. The CLI preview root supplies the `tls.Unaudited` layer and Companion opens `tls.Server` values through it. |
 | `watch`, `walk`, `git.config` | Companion via watch | Clock, Env and Fs for watch. Only Env and Fs reach walk. Both have upstream FFI declarations and zero C sources. The Git config parser has no capabilities. |
+| `zip` | [Game distribution](../pkg/cli/game/archive.blood) | Builds and reads the itch.io desktop ZIP in memory. Uses no host capabilities. The CLI owns filesystem access. |
 
 Companion also imports `verify` only in tests. The only transitive workspace grant is `watch -> walk`. The [DAG check](../pkg/cli/dag_manifest.blood) rejects Process propagation beyond the two HTTP packages and CLI's Companion edge. The [source inventory](../pkg/cli/source_audit.blood) pins the exact manifests and lock. Blood 0.0.30 gates TLS through `tls.Tls` and JWT cryptography through `crypto.Crypto`. Floki supplies the pre-alpha `tls.Unaudited` layer at the CLI preview root and `crypto.Unaudited` in the Companion grant issuer. Blood's cryptography, WebSocket handshake and TLS remain unaudited pre-alpha facilities for private experiments.
 
