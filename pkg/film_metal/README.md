@@ -53,7 +53,7 @@ MTL_DEBUG_LAYER=1 ./exposure
 MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test --engine native --guard --tag hardware --show-output
 ```
 
-Expect exit code zero. The [measured frame](../../docs/adr/0008-film-runtime-show-boundary.md#implementation-status) uses two full-gate planes. At column 713 the foreground covers two lanes. The saved plate splits the draws, so the background must preserve those lanes. The client checks every pixel and parent ID, the three-pixel probe and all sample counts. The program reports the registry, GPU durations, readback time and peak accounted bytes in development builds.
+Expect exit code zero. The [HD take](../../docs/adr/0008-film-runtime-show-boundary.md#implementation-status) renders A, B and A again. A puts the foreground on the right at two metres and the background at three. B puts the foreground on the left at four metres, moves the background to five and changes both colors and parent IDs. At column 713 the foreground covers two lanes. The saved plate splits the draws, so the background must preserve those lanes. The client checks each pixel's color, closest depth and parent ID, the three-pixel probe and all sample counts. Development builds report the registry, GPU durations, readback time, peak accounted bytes and session counters.
 
 ## Render a take
 
