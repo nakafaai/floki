@@ -34,7 +34,11 @@ if evidence is .Some(frame) {
 }
 ```
 
-The session passes its extent and synchronous device operations to [`floki_film_pass.render_ink_frame`](../film_pass/frame.blood). With geometry, the pass compiles coverage once, uploads it, renders the pixels and returns `floki_film_pass.InkEvidence` with pass timing and streamed counts. Pass a final `floki_visibility.Probe` to include owned samples for one rectangle in `frame.samples`. The default probe skips the path-mask readback. With `.None`, the session disables visibility before drawing and returns `.None`. A probe or surface-bound path without geometry fails with driver code `-80`.
+The session passes its extent and synchronous device operations to [`floki_film_pass.render_ink_frame`](../film_pass/frame.blood). With geometry, the pass compiles coverage once, uploads it, renders the pixels and returns `floki_film_pass.InkEvidence` with pass timing and streamed counts. Pass a `floki_visibility.Probe` to include owned samples for one rectangle in `frame.samples`. The default probe skips the path-mask readback. With `.None`, the session disables visibility before drawing and returns `.None`. A probe or surface-bound path without geometry fails with driver code `-80`.
+
+For a [mirror or camera insert](../film_pass/README.md#render-a-mirror-or-camera-insert), pass a slice of `floki_film_pass.CameraFeed` after the probe. Each source renders to its reserved plate in this session. Only the receiver reads back color. A probe also returns each camera's samples in `frame.feeds`. Supply the views again on the next exposure. Direct submission cannot consume a previous frame's camera plates.
+
+The [camera insert test](camera_tests.blood) places a surface four metres from the source camera over a receiver cut at two and three metres. Its CPU reference checks the source rays. The opt-in Windows test checks both sample sets, all 4,096 output pixels and rejection of the expired plate.
 
 The operation checks the destination, scene and camera feeds before submission. An empty operation stream fails with `-2`. An unavailable camera feed fails with `-86`. Invalid geometry, coverage or probe bounds fail with `-80`. A local reset clears visibility and retained tile history on success and failure, including any gate bound through the lower-level calls. Use the destination only on success, since evidence readback can fail after color readback. Use the separate build, render, readback and clear calls when you need to inspect multiple rectangles on the resident gate.
 

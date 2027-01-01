@@ -6,13 +6,14 @@ The [Metal recorder](../film_metal/README.md) and [Direct3D recorder](../film_gp
 
 ## Render one independent ink frame
 
-Use [`render_ink_frame`](frame.blood) in a recorder that owns a session and a fixed extent. Pass the width and height, a compiled scene, optional geometry, exactly four writable RGBA8 bytes per pixel and a `floki_visibility.Probe`. The empty probe skips the per-path read. The [Windows session](../film_gpu/frame.blood) supplies five synchronous callbacks.
+Use [`render_ink_frame`](frame.blood) in a recorder that owns a session and a fixed extent. Pass the width and height, a compiled scene, optional geometry, exactly four writable RGBA8 bytes per pixel, a `floki_visibility.Probe` and a slice of camera feeds. Use `[]` for a frame without secondary cameras. The empty probe skips the per-path read. The [Windows session](../film_gpu/frame.blood) supplies six synchronous callbacks.
 
 | Callback | Contract |
 | --- | --- |
 | `clear()` | Reset local visibility and retained tile history without failing. |
 | `bind(vis, packet)` | Upload the borrowed coverage words for this geometry before returning. |
-| `draw(scene, mut dst)` | Submit the validated scene and read its color into the supplied buffer. |
+| `submit(scene)` | Execute the validated operations in order, including any plate saves. |
+| `read_color(mut dst)` | Copy the receiver's RGBA8 result into the supplied buffer once. |
 | `timing()` | Read GPU timestamps for the completed exposure. |
 | `read(area, include_paths)` | Return owned [samples](../visibility/README.md#read-four-samples-per-pixel) from the resident exposure. Only the exact probe requests path masks. |
 
@@ -24,4 +25,16 @@ The pass clears the gate on every return or failure, including rejection before 
 
 A Git consumer can pin `pkg/film_pass`, `pkg/ink` and `pkg/visibility` at one Floki revision with `caps: []`. The [recording tests](frame_tests.blood) exercise the callbacks without FFI. The Direct3D implementation still requires a local host with `std.Unsafe` and `FilmGpuHost`. This package cannot open a device.
 
-Run `blood --frozen test pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native --skip-tag hardware` to check the lifecycle, scene math, evidence and shader entries without a device.
+## Render a mirror or camera insert
+
+Supply one [`CameraFeed`](camera.blood) per distinct camera slot read by the receiver. Each feed has a full-size source canvas and its own nonempty `Vis3dScene`. The receiver retains its aperture, projection and blend. Several blits or plate mattes can sample one view in the same frame.
+
+- Slots below `VISIBILITY_PLATE_BASE` belong to ordinary persistent plates. `INLINE_PICTURE_SLOT` requires an earlier save in the receiver. The intervening slots 240 through 254 require fresh camera feeds.
+- Missing, extra or duplicate producers and receiver writes to camera slots fail with `.CameraFeed`. A camera source must draw ink without saving or reading other plates. Standalone `validate_ink_scene` accepts no external feeds.
+- The pass compiles the source at identity, appends the full-size save before planning coverage and submits the covered view. It reads the requested probe and clears that camera's visibility and tile history before binding the next view. Only a successful sequence reaches the receiver.
+
+With a covered receiver and a nonempty probe, `InkEvidence.feeds` contains one [`CameraEvidence`](camera.blood) per supplied feed in input order. Each records the slot, source camera and owned samples at the same rectangle in source pixels. The receiver's timing, counts and probe stay separate. With an empty probe, the feeds still render and the evidence list is empty. A plain receiver can use feeds without a probe.
+
+Each call consumes the views for one exposure. A resident texture never satisfies another call, including after a failed save, probe or receiver read. Resupplying the source renders it again. The [camera tests](camera_tests.blood) exercise this contract without a device.
+
+Run `blood --frozen test pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood pkg/film_gpu/camera_tests.blood --engine native --skip-tag hardware` to check the lifecycle, scene math, camera rays, evidence and shader entries without a device.
