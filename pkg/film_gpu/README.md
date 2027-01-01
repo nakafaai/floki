@@ -47,7 +47,7 @@ The shared raster and coverage math come from `floki_ink.hlsl_raster()`, and vis
 
 ## Checks
 
-Run the CPU and Windows hardware tests from the workspace root with Blood 0.0.29:
+Run the CPU and Windows hardware tests from the workspace root with Blood 0.0.30:
 
 ```sh
 blood --frozen test pkg/film_gpu

@@ -2,7 +2,7 @@
 
 Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-live-companion-viewport.md) Companion on IPv4 loopback. A [hub](hub.blood) owns one session incarnation, a bounded event history, a control lease and a retained exposure. A native producer publishes the image. An unconnected daemon can inspect a world but has no picture to serve.
 
-**Private experimental use only.** Blood 0.0.29 marks its TLS, JWT and cryptography pre-alpha and unaudited. This includes the WebSocket handshake. TLS operations need the `tls.Tls` capability and JWT cryptography needs `crypto.Crypto`. The CLI preview root supplies `tls.Unaudited`, and the grant issuer supplies `crypto.Unaudited` locally. Keep credentials, keys and session files in a private local directory. Do not expose a server on another network or install a test root as system trust.
+**Private experimental use only.** Blood 0.0.30 marks its TLS, JWT and cryptography pre-alpha and unaudited. This includes the WebSocket handshake. TLS operations need the `tls.Tls` capability and JWT cryptography needs `crypto.Crypto`. The CLI preview root supplies `tls.Unaudited`, and the grant issuer supplies `crypto.Unaudited` locally. Keep credentials, keys and session files in a private local directory. Do not expose a server on another network or install a test root as system trust.
 
 ## Start a session
 
@@ -41,7 +41,7 @@ The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It r
 | `GET /v1/s/{session}/events` | SSE with a decimal `Last-Event-ID` or initial `?cursor=`. A gap emits `reset`. Describe the session again. |
 | `POST /v1/s/{session}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin` and `ticket` operations. |
 
-The optional [stream listeners](stream_ports.blood) each have two workers and separate deadlines. Blood 0.0.29's TLS HTTP/1.1 reactor returns 501 on Upgrade. Use the advertised control origin for WebSocket and the media origin for HTTP/2. Neither optional service binds unless requested.
+The optional [stream listeners](stream_ports.blood) each have two workers and separate deadlines. Blood 0.0.30's TLS HTTP/1.1 reactor returns 501 on Upgrade. Use the advertised control origin for WebSocket and the media origin for HTTP/2. Neither optional service binds unless requested.
 
 - [WebSocket](websocket.blood) uses the same control path on `--control-port`. First request `{"op":"ticket"}` by authenticated POST. Offer `floki.v1` and the single-use 15-second ticket as the two subprotocols. Only `floki.v1` is echoed. The server verifies the stream authority and original page origin, declines all extensions, requires client masking and handles continuation, ping, pong and close.
 - [HTTP/2](h2_media.blood) requires TLS and negotiated `h2` on `--media-port`. The two bodyless GET routes serve snapshots and media. Each connection supports eight streams. Only send up to available flow credit. A receiver must release the credit after consuming the bytes.
