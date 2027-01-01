@@ -78,7 +78,9 @@ Specify full local edge lengths and a center offset in metres with
 with one nearby integer millimetre datum. The call propagates the hierarchy
 and preserves input order. It rejects duplicate identities, missing transforms,
 invalid extents, unrepresentable shear and corner conversion errors above the
-requested metre tolerance. The conversion check starts from the propagated
+requested metre tolerance. Floating-point spacing at the center, half sizes
+and corners must also meet that tolerance, even on an exactly representable
+grid point. The conversion check starts from the propagated
 affine transform. It cannot recover submillimetre detail lost to integer
 translations. Keep fine offsets local.
 
