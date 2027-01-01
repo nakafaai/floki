@@ -224,7 +224,7 @@ Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-m
 
 ## Sparse continuum tests
 
-The [native device checks](continuum/device_tests.blood) exercise sparse liquid, solid and combustion endpoints outside the E01 and E02 catalog. With device access, run `blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood` after the frozen workspace check. On a CPU-only host, use `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/continuum` for the [plan controls](continuum/fixtures_tests.blood) and [analytic reference](continuum/oracle_tests.blood). The [continuum guide](../continuum/README.md#resident-sparse-continuum) describes field units, tolerances and the fixed allocation limits.
+The [native device checks](continuum/device_tests.blood) exercise sparse liquid, solid and combustion endpoints outside the E01 and E02 catalog. With device access, run `blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood` after the frozen workspace check. On a CPU-only host, use `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/continuum` for the [plan controls](continuum/fixtures_tests.blood), [analytic transfer checks](continuum/oracle_tests.blood) and [independent pressure solve](continuum/pressure_tests.blood). The [continuum guide](../continuum/README.md#resident-sparse-continuum) describes field units, tolerances and the fixed allocation limits.
 
 ## Verify the swept collision query
 

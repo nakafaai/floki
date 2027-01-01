@@ -132,7 +132,7 @@ Use a new directory per compilation. Two distinct programs can share an interfac
 
 ## Sparse continuum plans
 
-Use [`solver_sparse`](solver/sparse.blood) with the matching [generated program and domain](../continuum/README.md#resident-sparse-continuum). Each tick has 110 dispatches for liquid, four for MLS-MPM or three for combustion. Liquid reuses 12 programs. [The recipe](continuum/recipe.blood) binds immutable tiles at slot 3, mutable state at 6 and a persistent fault word at 7. Slots 8 through 11 hold scratch and grid outputs. The [reader](continuum/observations.blood) checks the terminal field, identity, mass and relevant pressure or tracer budgets. Only the DXIL and Metal source targets are admitted.
+Use [`solver_sparse`](solver/sparse.blood) with the matching [generated program and domain](../continuum/README.md#resident-sparse-continuum). Each tick has 126 dispatches for liquid, four for MLS-MPM or three for combustion. Liquid reuses 12 programs. [The recipe](continuum/recipe.blood) binds immutable tiles at slot 3, mutable state at 6 and a persistent fault word at 7. Slots 8 through 11 hold scratch and grid outputs. The [reader](continuum/observations.blood) checks the terminal field, identity, mass and relevant pressure or tracer budgets. Only the DXIL and Metal source targets are admitted.
 
 ## Bake normals and occlusion offline
 
