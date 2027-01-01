@@ -4,6 +4,8 @@
 
 ## Modules
 
+The generated workspace grants `floki_verify` file and terminal access. Neither `floki_verify` nor `floki_render` receives an FFI grant. The hardware driver still has a separate capability boundary checked by Blood.
+
 The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmExposure`. The host passes it directly to the [GPU transfer planner](../gpu/film.blood) for each strip.
 
 | Module | Responsibility |

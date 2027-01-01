@@ -10,6 +10,8 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Scaffold, check and build a Blood film project
 
+The starter grants file and terminal access to the verifier. Native bindings are scoped to packages that declare them. A locked consumer proves the package permissions resolve. The full build also checks every native operation against the compiler's capability rules.
+
 A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
 
 The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point.

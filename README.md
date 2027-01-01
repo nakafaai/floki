@@ -156,6 +156,8 @@ Use [game agent](pkg/cli/README.md#drive-the-player-from-an-agent) to inspect a 
 
 ### Development
 
+The [workspace validation job](.github/workflows/full.yml) creates a standalone film from the candidate Git commit. It resolves the complete dependency graph and runs the generated direction tests without a device. Native rendering requires its own platform checks.
+
 To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
 
 Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. The fast [CI workflow](.github/workflows/ci.yml) gates pull requests, merge groups and `main` pushes; the [full workflow](.github/workflows/full.yml) runs deep rewrite, validation and release test jobs on pull requests, `main` pushes, releases, the nightly schedule and manual dispatches. The full workflow checks the checkout before the type-checked rewrite passes so `leading-dot` reuses the synchronized store, and runs the native release suite in four parallel shards partitioned from the workspace test list with every selected test covered exactly once. On release, schedule and manual events without a push base commit, the full workflow resolves its comparison base to the parent of the checked-out commit. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).

@@ -2,6 +2,8 @@
 
 ## What the repository ships
 
+Render prepares and validates scene data. Verify reads the evidence it checks. Neither package declares an FFI surface, and no consumer grants either one native access. The film starter grants Verify only file and terminal access through the film host. Hardware operations belong to the device layer.
+
 Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 45 workspace packages, 35 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 191 direct dependency grants and runs 13 negative controls.
 
 | Package | Consumer | Contract |
@@ -42,7 +44,7 @@ The [host package](../pkg/host/package.blood) is the generic title runtime and d
 
 ### NPR rendering
 
-The [renderer](../pkg/render/package.blood) imports GPU record types without an FFI grant. [Frame preparation](../pkg/render/npr_pipeline.blood) validates the backend, extent and parallel draw arrays and repairs edited streams without device access. [CLI production](../pkg/cli/production.blood) owns the linear GPU session and the [Windows parity test](../pkg/cli/production_tests.blood) exercises its submission and readback path.
+The [renderer](../pkg/render/package.blood) imports GPU record types. Blood checks the GPU package's declared FFI when locking a Git consumer, so the renderer grants that dependency its binding access. Render itself exports no FFI and requires no raw memory. [Frame preparation](../pkg/render/npr_pipeline.blood) validates the backend, extent and parallel draw arrays and repairs edited streams without device access. [CLI production](../pkg/cli/production.blood) owns the linear GPU session and the [Windows parity test](../pkg/cli/production_tests.blood) exercises its submission and readback path.
 
 ### Physical film model
 
