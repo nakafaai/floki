@@ -1,5 +1,100 @@
 namespace floki_gpu
 
+// Map lends storage only until Unmap. Keep typed pointers inside these
+// private layers. Each limit excludes padding and the following section.
+@derive(Copy)
+priv struct FilmWriteMap {
+    positions: std.ffi.MutPtr<[f32; 3]>
+    vertices: u64
+    instance: std.ffi.MutPtr<DxQueryInstance>
+    rows: std.ffi.MutPtr<[u32; 4]>
+    records: u64
+    headers: std.ffi.MutPtr<[u32; 4]>
+    extra: u64
+}
+
+priv layer MappedFilmUpload(target: FilmWriteMap): FilmUpload needs { std.Unsafe } {
+    fn vertex(index: u64, position: [f32; 3]) fails { DxQueryFault } {
+        if index >= target.vertices { fail .Layout }
+        target.positions.write_at(index, position)
+    }
+
+    fn row(index: u64, value: [u32; 4]) fails { DxQueryFault } {
+        if index >= target.records { fail .Layout }
+        target.rows.write_at(index, value)
+    }
+
+    fn header(index: u64, value: [u32; 4]) fails { DxQueryFault } {
+        if index >= target.extra { fail .Layout }
+        target.headers.write_at(index, value)
+    }
+}
+
+priv layer MappedFilmReadback(rows: std.ffi.Ptr<[u32; 4]>, count: u64): FilmReadback needs { std.Unsafe } {
+    fn row(index: u64) -> [u32; 4] fails { DxQueryFault } {
+        if index >= count { fail .Layout }
+        rows.read_at(index)
+    }
+}
+
+priv fn film_row_abi() -> bool {
+    std.mem.size_of<[f32; 3]>() == 12 && std.mem.align_of<[f32; 3]>() == 4 &&
+        std.mem.size_of<DxQueryInstance>() == 64 && std.mem.align_of<DxQueryInstance>() == 8 &&
+        std.mem.size_of<[u32; 4]>() == SHADER_ROW_BYTES && std.mem.align_of<[u32; 4]>() == 4
+}
+
+priv fn film_write_map(base: u64, bytes: u64, plan: FilmPlan, s: floki_film.FilmScene, strip: FilmStrip)
+    -> FilmWriteMap needs { std.Unsafe } fails { DxQueryFault } {
+    let records = film_upload_rows(plan, s, strip, bytes)?
+    if base == 0 || base % 8 != 0 || base > std.u64.MAX - bytes { fail .InvalidAddress { step: .MapUpload } }
+    let layout = plan.layout
+    FilmWriteMap {
+        positions: std.ffi.MutPtr.from_raw<[f32; 3]>(base), vertices: s.triangles.len() * 3,
+        instance: std.ffi.MutPtr.from_raw<DxQueryInstance>(base + layout.instances),
+        rows: std.ffi.MutPtr.from_raw<[u32; 4]>(base + layout.rays), records,
+        headers: std.ffi.MutPtr.from_raw<[u32; 4]>(base + layout.device_input),
+        extra: (bytes - layout.device_input) / SHADER_ROW_BYTES,
+    }
+}
+
+priv fn film_pack(target: FilmWriteMap, plan: FilmPlan, s: floki_film.FilmScene, strip: FilmStrip, blas: u64)
+    needs { std.Unsafe } fails { DxQueryFault } {
+    target.instance.write(film_instance(blas))
+    provide { MappedFilmUpload(target) } { film_write_rows(s, strip, plan)? }
+}
+
+priv fn film_upload(
+    buffer: DxQueryBuffer, plan: FilmPlan, s: floki_film.FilmScene, strip: FilmStrip, blas: u64,
+) needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    if buffer.bytes != plan.layout.upload { fail .InvalidSize { step: .Upload, bytes: buffer.bytes } }
+    if blas == 0 || blas % 256 != 0 { fail .InvalidAddress { step: .Blas } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut data))?
+    let written = DxQueryRange {}
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+    let target = film_write_map(data, buffer.bytes, plan, s, strip)?
+    // Include possible partial writes if a later record fails.
+    written.end = buffer.bytes
+    film_pack(target, plan, s, strip, blas)?
+}
+
+priv fn film_readback(buffer: DxQueryBuffer, strip: FilmStrip) -> (Vec<floki_core.LinearRgb>, Vec<FilmMoments>)
+    needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let count = strip.pixel_count()?
+    if buffer.bytes != count * 32 { fail .InvalidSize { step: .Readback, bytes: buffer.bytes } }
+    let obj = buffer.object
+    let unmap = dx_query_slot(obj, 9)?
+    let data: u64 = 0
+    let range = DxQueryRange { end: buffer.bytes }
+    dx_query_hr(.MapReadback, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, range, mut data))?
+    defer DxQueryCalls.unmap(unmap, obj.address, 0, DxQueryRange {})
+    if data == 0 || data % 4 != 0 || data > std.u64.MAX - buffer.bytes { fail .InvalidAddress { step: .MapReadback } }
+    let rows = std.ffi.Ptr.from_raw<[u32; 4]>(data)
+    provide { MappedFilmReadback(rows, buffer.bytes / SHADER_ROW_BYTES) } { film_decode_strip(strip)? }
+}
+
 // All three objects are borrowed from the scope of the open device.
 // Each draw owns its own command list, fence, buffers and AS resources.
 priv struct FilmBinding {
@@ -17,8 +112,9 @@ priv fn film_bind(mut owner: DxQueryOwner, request: DxQueryRequest, module: [u8]
 
 priv fn film_draw(
     mut owner: DxQueryOwner, binding: FilmBinding, budget: Budget, scene: floki_film.FilmScene, strip: FilmStrip,
-    layout: DxQueryLayout, move shader: ShaderReceipt, event: DxQueryEvent,
+    plan: FilmPlan, move shader: ShaderReceipt, event: DxQueryEvent,
 ) -> FilmSamples needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    let layout = plan.layout
     let device = binding.device
     let adapter = binding.adapter
     let arena = std.arena.SlabArena.new()
@@ -26,7 +122,7 @@ priv fn film_draw(
     let address = arena.alloc_bytes(std.mem.size_of<DxQueryGeometry>(), 8)
     let vertices = (scene.triangles.len() * 3).to_u32()
     let job = dx_query_prepare(mut owner, device, binding.program, address, layout, budget, vertices, 1)?
-    film_upload(job.buffers.upload, layout, scene, strip, job.buffers.blas.gpu)?
+    film_upload(job.buffers.upload, plan, scene, strip, job.buffers.blas.gpu)?
     dx_query_record(job.work.commands, job.signature, job.buffers, layout, job.bottom, job.top)?
     let fence = dx_query_submit(mut owner, device, job.work, event)?
     let (pixels, moments) = film_readback(job.buffers.readback, strip)?
@@ -42,7 +138,7 @@ priv fn film_device_check(request: DxQueryRequest) needs { std.Unsafe } fails { 
     if !request.allow_hardware { fail .Disabled }
     dx_query_timeout(request.timeout_ms)?
     if std.os.host_arch_raw() != .Some(.X86_64) { fail .UnsupportedHost }
-    if !dx_query_abi() { fail .Layout }
+    if !dx_query_abi() || !film_row_abi() { fail .Layout }
 }
 
 priv fn film_hardware(
@@ -53,7 +149,7 @@ priv fn film_hardware(
     film_device_check(request)?
     if !(std.os.target() is .Windows) { fail .UnsupportedHost }
     let shader = inspect_film(reflection, module)?
-    let layout = film_layout(scene, strip, request.budget)?
+    let plan = film_layout(scene, strip, request.budget)?
     let name = std.sys.utf8_to_utf16_nul("kernel32.dll")
     let kernel = dx_query_kernel(name.view_of())?
     defer dx_query_unload(kernel, 8, mut cleanup)
@@ -66,7 +162,7 @@ priv fn film_hardware(
     let owner = DxQueryOwner {}
     let result = try {
         let binding = film_bind(mut owner, request, module, dxgi, d3d12)?
-        film_draw(mut owner, binding, request.budget, scene, strip, layout, move shader, event)?
+        film_draw(mut owner, binding, request.budget, scene, strip, plan, move shader, event)?
     }
     cleanup.retained = owner.pending
     dx_query_retire(move owner)

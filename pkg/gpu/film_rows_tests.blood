@@ -1,0 +1,256 @@
+namespace floki_gpu
+
+// Reuse the CPU vtable to exercise the real Map/Unmap calls. Each returned
+// pointer is backed by the caller's slab for the duration of the test.
+priv fn film_test_buffer(mut arena: std.arena.SlabArena, data: u64, bytes: u64, step: DxQueryStep)
+    -> (DxQueryBuffer, std.ffi.MutPtr<DxComputeMapLog>) needs { std.Unsafe, DxComputeMapCalls } {
+    let log = std.ffi.MutPtr.from_raw<DxComputeMapLog>(arena.alloc_bytes(std.mem.size_of<DxComputeMapLog>(), 8))
+    log.write(DxComputeMapLog { data })
+    let table = std.ffi.MutPtr.from_raw<u64>(arena.alloc_bytes(80, 8))
+    table.write_at(8, DxComputeMapCalls.map().raw())
+    table.write_at(9, DxComputeMapCalls.unmap().raw())
+    let object = DxQueryObject { step, address: log.raw(), table: std.ffi.Ptr.as_const(table) }
+    (DxQueryBuffer { object, gpu: 0, bytes }, log)
+}
+
+test "film mapping rejects malformed strip dimensions and aliased or truncated sections" {
+    let scene = film_test_plate()
+    let strip = film_test_tile()
+    let plan = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    let bytes = plan.layout.upload
+    assert film_upload_rows(plan, scene, strip, bytes)? == 29
+    for bad in [
+        FilmStrip { width: 0, ..strip }, FilmStrip { height: 0, ..strip },
+        FilmStrip { samples: 0, ..strip }, FilmStrip { rows: std.u32.MAX, ..strip },
+        FilmStrip { first_row: std.u32.MAX, ..strip }, FilmStrip { sample_start: std.u32.MAX, ..strip },
+        FilmStrip { rows: 9, ..strip },
+    ] {
+        assert (try film_upload_rows(plan, scene, bad, bytes)) is .Err(.Layout)
+    }
+    for bad in [0u64, bytes - 1, bytes + 1, std.u64.MAX] {
+        assert (try film_upload_rows(plan, scene, strip, bad)) is .Err(.InvalidSize { step: .Upload, .. })
+    }
+    let layout = plan.layout
+    for bad in [
+        DxQueryLayout { instances: 32, ..layout }, DxQueryLayout { instances: std.u64.MAX, ..layout },
+        DxQueryLayout { rays: 96, ..layout }, DxQueryLayout { rays: std.u64.MAX, ..layout },
+        DxQueryLayout { device_input: bytes - 1, ..layout }, DxQueryLayout { device_input: std.u64.MAX, ..layout },
+        DxQueryLayout { output: 32, ..layout }, DxQueryLayout { tile_pixels: 0, ..layout },
+        DxQueryLayout { tile_pixels: 69, ..layout }, DxQueryLayout { groups: 1, ..layout },
+        DxQueryLayout { upload: bytes + 16, device_input: bytes + 16, ..layout },
+    ] {
+        let changed = FilmPlan { layout: bad, ..plan }
+        assert (try film_upload_rows(changed, scene, strip, bad.upload)) is .Err(.Layout)
+    }
+    let overflow = FilmPlan { layer_rows: std.u64.MAX, ..plan }
+    assert (try film_upload_rows(overflow, scene, strip, bytes)) is .Err(.Layout)
+}
+
+test "mapped film sections reject the first foreign index and never step into padding or another plane" {
+    let scene = film_test_plate()
+    let strip = FilmStrip { width: 1920, height: 1080, first_row: 0, rows: 1080, samples: 32, seed: 493 }
+    let plan = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    let bytes = plan.layout.upload
+    provide { std.Unsafe } {
+        let arena = std.arena.SlabArena.new()
+        defer std.arena.SlabArena.free(move arena)
+        let base = arena.alloc_bytes(bytes + 16, 16)
+        let words = std.ffi.MutPtr.from_raw<u32>(base)
+        for i in 0..(bytes / 4 + 4) { words.write_at(i, 0xabababab) }
+        let target = film_write_map(base, bytes, plan, scene, strip)?
+        assert target.vertices == 3 && target.records == 29 && target.extra == 3
+        provide { MappedFilmUpload(target) } {
+            for i in [3u64, std.u64.MAX] {
+                assert (try FilmUpload.vertex(i, [1.0, 2.0, 3.0])) is .Err(.Layout)
+                assert (try FilmUpload.header(i, [1, 2, 3, 4])) is .Err(.Layout)
+            }
+            for i in [29u64, std.u64.MAX] { assert (try FilmUpload.row(i, [1, 2, 3, 4])) is .Err(.Layout) }
+        }
+        for i in 0..(bytes / 4 + 4) { assert words.read_at(i) == 0xabababab }
+        let rows = std.ffi.Ptr.from_raw<[u32; 4]>(base)
+        provide { MappedFilmReadback(rows, 2) } {
+            assert FilmReadback.row(1)?[0] == 0xabababab
+            assert (try FilmReadback.row(2)) is .Err(.Layout)
+            assert (try FilmReadback.row(std.u64.MAX)) is .Err(.Layout)
+        }
+    }
+}
+
+test "Windows film upload preserves the BLAS instance ABI, vertex padding and every mapped boundary" {
+    let scene = film_test_plate()
+    let strip = film_test_tile()
+    let plan = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    let bytes = plan.layout.upload
+    assert film_row_abi() && bytes == 576
+    provide { std.Unsafe } {
+        provide { DxComputeMapCalls, DxQueryCalls } {
+            let arena = std.arena.SlabArena.new()
+            defer std.arena.SlabArena.free(move arena)
+            let storage = arena.alloc_bytes(bytes + 32, 16)
+            let words = std.ffi.MutPtr.from_raw<u32>(storage)
+            for i in 0..(bytes / 4 + 8) { words.write_at(i, 0xabababab) }
+            let base = storage + 16
+            let (buffer, log) = film_test_buffer(mut arena, base, bytes, .Upload)
+            let blas = 0x1234567800u64
+            film_upload(buffer, plan, scene, strip, blas)?
+            assert log.read().maps == 1 && log.read().unmaps == 1
+            assert log.read().read_end == 0 && log.read().write_end == bytes
+            for i in 0..4 {
+                assert words.read_at(i) == 0xabababab
+                assert words.read_at(bytes / 4 + 4 + i) == 0xabababab
+            }
+            let data = words.add(4)
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert data.read_at(3 * i + j) == std.f32.to_bits(scene.triangles[0].vertices[i].position[j])
+                }
+                assert data.read_at(9 + i) == 0xabababab
+            }
+            for i in 0..12 {
+                let one = i == 0 || i == 5 || i == 10
+                assert data.read_at(12 + i) == (if one { 0x3f800000u32 } else { 0u32 })
+            }
+            assert data.read_at(24) == 0xff000000 && data.read_at(25) == 0
+            assert data.read_at(26) == 0x34567800 && data.read_at(27) == 0x12
+            let rows = std.ffi.Ptr.from_raw<[u32; 4]>(base + 112)
+            assert rows.read_at(0) == [7, 12, 2, 70] && rows.read_at(1) == [4, 8, 493, 1]
+            assert rows.read_at(13) == [2, 2, 2, 21]
+            assert rows.read_at(28) == [0x40400000, 0, 0, 0x40000000]
+            for bad in [0u64, 255, std.u64.MAX] {
+                assert (try film_upload(buffer, plan, scene, strip, bad)) is .Err(.InvalidAddress { step: .Blas })
+            }
+            assert log.read().maps == 1
+        }
+    }
+}
+
+test "a stale face payload cannot overwrite the light table or leave an undeclared gap" {
+    let scene = film_test_plate()
+    scene.triangles[0].surface = .Diffuse
+    scene.finishes.push(finish_test_layer())
+    scene.lighting = .Studio
+    let strip = film_test_tile()
+    let plain = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    scene.triangles[0].finish = 1
+    let coated = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    assert plain.layer_rows == 0 && coated.layer_rows == 4
+    provide { std.Unsafe } {
+        provide { DxComputeMapCalls, DxQueryCalls } {
+            let arena = std.arena.SlabArena.new()
+            defer std.arena.SlabArena.free(move arena)
+            let base = arena.alloc_bytes(coated.layout.upload, 16)
+            let (buffer, log) = film_test_buffer(mut arena, base, plain.layout.upload, .Upload)
+            let lights = std.ffi.MutPtr.from_raw<[u32; 4]>(base + plain.layout.device_input - 16)
+            lights.write([31, 32, 33, 34])
+            assert (try film_upload(buffer, plain, scene, strip, 2048)) is .Err(.Layout)
+            assert lights.read() == [31, 32, 33, 34]
+            assert log.read().write_end == plain.layout.upload && log.read().unmaps == 1
+            scene.triangles[0].finish = 0
+            buffer.bytes = coated.layout.upload
+            assert (try film_upload(buffer, coated, scene, strip, 2048)) is .Err(.Layout)
+            assert log.read().write_end == coated.layout.upload && log.read().unmaps == 2
+        }
+    }
+}
+
+test "Windows film maps reject bad addresses, wrong byte counts and missing replacement headers" {
+    let scene = film_test_plate()
+    let strip = FilmStrip { width: 1920, height: 1080, first_row: 0, rows: 1080, samples: 32, seed: 493 }
+    let plan = film_layout(scene, strip, DxQueryRequest {}.budget)?
+    let bytes = plan.layout.upload
+    provide { std.Unsafe } {
+        provide { DxComputeMapCalls, DxQueryCalls } {
+            let arena = std.arena.SlabArena.new()
+            defer std.arena.SlabArena.free(move arena)
+            let (upload, writes) = film_test_buffer(mut arena, 0, bytes, .Upload)
+            let (output, reads) = film_test_buffer(mut arena, 0, plan.layout.output, .Readback)
+            for size in [0u64, bytes - 1, bytes + 1, std.u64.MAX] {
+                let bad = DxQueryBuffer { bytes: size, ..upload }
+                assert (try film_upload(bad, plan, scene, strip, 2048)) is .Err(.InvalidSize { step: .Upload, .. })
+            }
+            for size in [0u64, output.bytes - 1, output.bytes + 1, std.u64.MAX] {
+                let bad = DxQueryBuffer { bytes: size, ..output }
+                assert (try film_readback(bad, strip)) is .Err(.InvalidSize { step: .Readback, .. })
+            }
+            assert (try film_readback(output, FilmStrip { width: 0, ..strip })) is .Err(.Layout)
+            assert writes.read().maps == 0 && reads.read().maps == 0
+            for address in [0u64, 3, std.u64.MAX - 7] {
+                writes.write(DxComputeMapLog { data: address })
+                reads.write(DxComputeMapLog { data: address })
+                assert (try film_upload(upload, plan, scene, strip, 2048)) is .Err(.InvalidAddress { step: .MapUpload })
+                assert (try film_readback(output, strip)) is .Err(.InvalidAddress { step: .MapReadback })
+                assert writes.read().maps == 1 && writes.read().unmaps == 1 && writes.read().write_end == 0
+                assert reads.read().maps == 1 && reads.read().unmaps == 1 && reads.read().read_end == output.bytes
+            }
+            let short = plan
+            short.layout.upload -= 16
+            assert (try film_upload_rows(short, scene, strip, bytes - 16)) is .Err(.Layout)
+        }
+    }
+}
+
+// Only the returned RGB and moment vectors may allocate.
+@budget(max_heap_allocs: 2, max_buffer_copies: 0)
+priv fn film_test_readback(buffer: DxQueryBuffer, strip: FilmStrip)
+    -> (Vec<floki_core.LinearRgb>, Vec<FilmMoments>) needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    film_readback(buffer, strip)?
+}
+
+test "Windows film readback checks both absolute tags and unmaps even when the last moment is invalid" {
+    let strip = FilmStrip { width: 2, height: 4, first_row: 2, rows: 1, samples: 3, seed: 0 }
+    provide { std.Unsafe } {
+        provide { DxComputeMapCalls, DxQueryCalls } {
+            let arena = std.arena.SlabArena.new()
+            defer std.arena.SlabArena.free(move arena)
+            let base = arena.alloc_bytes(80, 16)
+            let (buffer, log) = film_test_buffer(mut arena, base, 64, .Readback)
+            let data = std.ffi.MutPtr.from_raw<[u32; 4]>(base)
+            let black: [u32; 4] = [0, 0, 0, 5]
+            let moment: [u32; 4] = [0x40000000, 0x40800000, 0x3f800000, 0xfffffff9]
+            data.write_at(0, black)
+            data.write_at(1, [0x40000000, 0x3f000000, 0x3f800000, 6])
+            data.write_at(2, [0, 0, 0, 0xfffffffa])
+            data.write_at(3, moment)
+            data.write_at(4, [31, 32, 33, 34])
+            let (pixels, moments) = film_test_readback(buffer, strip)?
+            assert pixels.len() == 2 && moments.len() == 2
+            assert pixels[0].r == 0.0 && pixels[1].r == 2.0 && pixels[1].g == 0.5 && pixels[1].b == 1.0
+            assert moments[0].radius == 0.0 && moments[1].radius == 1.0
+            assert moments[1].luminance == 2.0 && moments[1].second == 4.0
+            data.write_at(0, [0, 0, 0, 0])
+            assert (try film_readback(buffer, strip)) is .Err(.InvalidHit { ray: 4 })
+            data.write_at(0, black)
+            data.write_at(3, [0, 0, 0, 0xfffffffa])
+            assert (try film_readback(buffer, strip)) is .Err(.InvalidHit { ray: 5 })
+            data.write_at(3, [0, 0, 0x7fc00000, 0xfffffff9])
+            assert (try film_readback(buffer, strip)) is .Err(.InvalidHit { ray: 5 })
+            assert log.read().maps == 4 && log.read().unmaps == 4
+            assert log.read().read_end == 64 && log.read().write_end == 0
+            assert data.read_at(4) == [31, 32, 33, 34]
+        }
+    }
+}
+
+// Independent planes for 32 full rows, then one final row. No native
+// authority or staging allocation is needed to exercise the tile walk.
+priv layer TwoFilmTiles: FilmReadback {
+    fn row(index: u64) -> [u32; 4] fails { DxQueryFault } {
+        if index >= 270336 { fail .Layout }
+        let last = index >= 262144
+        let span: u64 = if last { 4096 } else { 131072 }
+        let local = if last { index - 262144 } else { index }
+        let first: u64 = if last { 139264 } else { 8192 }
+        let tag = (first + local % span + 1).to_u32()
+        if local < span { return [std.f32.to_bits(tag.to_f32()), 0, 0, tag] }
+        [0, 0, if last { 0x3f800000 } else { 0 }, tag ^ 0xffffffff]
+    }
+}
+
+test "film decoder restarts the moment plane at a short final tile and retains global scanline tags" {
+    let strip = FilmStrip { width: 4096, height: 35, first_row: 2, rows: 33, samples: 128, seed: 1 }
+    let (rgb, moments) = provide { TwoFilmTiles } { film_decode_strip(strip)? }
+    assert rgb.len() == 135168 && moments.len() == 135168
+    assert rgb[0].r == 8193.0 && rgb[131071].r == 139264.0
+    assert rgb[131072].r == 139265.0 && rgb[135167].r == 143360.0
+    assert moments[131071].radius == 0.0 && moments[131072].radius == 1.0
+}
