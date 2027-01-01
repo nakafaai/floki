@@ -439,6 +439,14 @@ overlapping colors, reordered IDs, excess friction and a healed fracture
 are errors. The [negative controls](rigid/receipt_tests.blood) exercise
 these checks without a device.
 
+## Dispatch cloth and rod operations
+
+Use [solver_fabric](solver/fabric.blood) with a [domain upload](../deformable/README.md#upload-a-fabric-solve), the matching source and an explicit budget. The [four layouts](fabric/resources.blood) use 64 threads, a 256-byte control row and a storage barrier after each pass. The reader checks the final sweep of a bend or contour relaxation and both winding classifications. Rods retain position, velocity, quaternion and angular velocity in lane order and return every tick. The bindings reject malformed incidence, escape indices, duplicate lanes and uninitialized observations. The [host trials](../cli/fabric/device_tests.blood) separately verify physical results.
+
+Choose DXIL or Metal source. The solver rejects SPIR-V, including on machines with a Vulkan adapter.
+
+The [solver catalog](solver/catalog.blood) selects a layout from the kernel family and checks it against the supplied buffers. The [fabric entries](solver/layout/fabric.blood) have their own register ranges. A rod plan and a rigid contact plan must each return their full tick history. Bend, winding and contour plans return only the final observation. Sparse continuum and swept hierarchy plans retain their own readback formats.
+
 ## Plan and verify solver dispatches
 
 [Solver plans](solver/dispatch.blood) own the initial bytes, shader source, ordered dispatches, bindings and readback ranges for one submission. Use `solver_sentinel(target, false, budget)` with `.Dxil` or `.MetalSource` to exercise 67 nonzero integers in two groups of 64. Each lane squares one value, reads its mirror and adds a lane term. The destination starts filled with `0xa5`. The control with `altered = true` changes the multiplier on the mirrored term from 17 to 19.

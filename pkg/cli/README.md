@@ -112,10 +112,12 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 | --- | --- |
 | `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`, `modules_sha256` and `lock_sha256`. |
 | `floki game plan DIR` | Executes `blood --frozen run game.main -- --emit-plan`, then reads and validates the newly emitted binary `DIR/game.plan` and requires a declared target. |
-| `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and compiles `game.main` with the frozen compiler. Publishes `out/game.exe` for Windows or `out/game` for Linux and macOS, plus the text receipt `game.build`. |
+| `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and builds the selected entry. Desktop targets publish `out/game.exe` on Windows or `out/game` on Linux and macOS, plus `game.build`. WASI publishes `out-wasi/game.wasm` and `game.wasi.build`. |
 | `floki game play DIR` | Rebuilds for the host and starts an interactive text session. |
 
-The default build uses the declared native profile, `--opt 3` and `--lto full`. Supported target slugs are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) uses `floki.game.build.v2`. It records the combined project identity, separate SHA-256 values for the Blood modules and lockfile, the plan digest, title, target, compiler version, optimization settings, launch path, executable size and digest. The compiler version fingerprint covers the exact output of `blood version`, including its final newline. It does not attest the compiler executable. The build compares version reports in the project directory before and after compilation. Keep the receipt with the matching build. Older receipts require a fresh build.
+The default build uses the declared native profile, `--opt 3` and `--lto full`. Desktop targets are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) uses `floki.game.build.v2`. It records the combined project identity, separate SHA-256 values for the Blood modules and lockfile, the plan digest, title, target, compiler version, optimization settings, launch path, executable size and digest. The compiler version fingerprint covers the exact output of `blood version`, including its final newline. It does not attest the compiler executable. The build compares version reports in the project directory before and after compilation. Keep the receipt with the matching build. Older receipts require a fresh build.
+
+Run `floki game build DIR --target wasm32-wasip1 --opt z` to compile the title's `portable.main` as a [WASI agent command](../player/README.md#run-a-portable-agent). Declare both the slug and profile as `wasm32-wasip1`. Build targets sequentially because they regenerate the same plan. A WASI Preview 1 host runs the module over standard streams. Browser display, audio output and web store packaging require a separate host. The desktop packager accepts only desktop receipts.
 
 The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
 
@@ -292,6 +294,29 @@ and both source pins. On a reserved Windows or Apple silicon device, run
 The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
+
+## Verify cloth and strand operations
+
+[Fabric plan tests](fabric/plan_tests.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
+
+```sh
+blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/fabric
+blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/fabric/device_tests.blood
+```
+
+The [binary64 readers](fabric/parity_tests.blood) run after device completion. The [hardware test](fabric/device_tests.blood) prints the plan digest, queue timeline, completed fence, readback digest and measured errors. It rejects missing barriers and stale observations with recomputed hashes. Each small case also changes a finite field while keeping the receipt valid, then requires the independent physical reader to reject it.
+
+| Test | Acceptance condition |
+| --- | --- |
+| Flat and curved bends | Energy decreases, pins remain fixed and position error stays within 1 µm. Compare gradients and matrix products before the last update. |
+| [Cylinder and pure twist](fabric/refinement_tests.blood) | At spacings 0.25, 0.125 and 0.0625 m, compare the normal jump per metre to `2 sin(h/2)/h` and the projected twist rate to `2 asin(h/2)/h`. Each must agree within 0.000001. Halving the spacing must reduce the error from unit curvature or unit twist by a factor between 3.9 and 4.1. |
+| Winding and projection | At the exterior probe, reducing the opening parameter from 0.97 to 0.1 replaces a partial dipole with exact triangles. The absolute error must lie between 0.012 and 0.013 on the coarse pass and stay below 0.000002 on the refined pass. Compare every projected point within 1 µm. |
+| Transverse crossing | With both forces disabled the crossing remains 2 m. Check positions within 20 µm at 12 and 24 active sweeps. Require a final crossing shorter than 1.7 m. |
+| [Strand controls](fabric/controls_tests.blood) | Compare every tick of a three-tick bundle with friction and wet mass independently disabled. Position component error must stay within 2 µm. Check velocities, frame components and angular velocities separately. |
+
+The scale trials compare one bending sweep on 60,000 vertices and one tick on 100,000 short strands against binary64 results. These trials measure separate operators. A gravity drape trajectory and a coupled solve require separate experiments.
+
+The [14 trials](fabric/fixtures_tests.blood) use 244 dispatches across four operations. For a device result, check the plan and readback digests, the fence, each dispatch interval and the physical errors on the selected backend. A queue counter without a calibrated host mapping can establish ordering within a submission. It cannot place that submission on a host timeline. [ADR 0004](../../docs/adr/0004-gpu-unified-physics.md#evidence) qualifies D3D12 and Metal independently.
 
 ## Measure film scene preparation
 
