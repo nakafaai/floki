@@ -443,7 +443,22 @@ The [game chapter cameras](showcase_play.blood) follow the signal house, warden,
 
 ## Replay Tide Tower offline
 
-Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise the current-save update and rollback cycle. Use `floki steam vdf SPEC.json OUT_DIR` (backed by [`pkg/steam`](../steam/README.md)) to generate deterministic multi-OS SteamPipe KeyValues `.vdf` scripts (`app_build_<appid>.vdf` and per-OS `depot_build_<depotid>.vdf`) with preview-by-default safety and KeyValues injection rejection.
+Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise the current-save update and rollback cycle.
+
+## Generate a SteamPipe preview
+
+For a Blood project, `game package` binds a single target's payload to its build receipt. Use the independent [SteamPipe writer](../steam/README.md) to plan multiple depots without reading payload files. The IDs below are local examples.
+
+```sh
+floki steam vdf preview --app 4900001 --desc "Desktop test" \
+  --depot 4900002 windows-x64 --root ../windows --file game.exe . \
+  --depot 4900003 linux-x64 --root ../linux --file game . \
+  --depot 4900004 macos-arm64 --root ../macos --file game .
+```
+
+Supply app options before the first depot. `--content-root` and `--build-output` default to `../content` and `../output`. A depot inherits the content root unless it supplies `--root`. Repeat `--file LOCAL DEST` for each mapping. Attach `--pin SHA256` or `--recursive` to a mapping and `--exclude PATTERN` to a depot.
+
+The output directory must be new. It receives the app script, one script per depot and `steampipe.receipt`. Standard output contains the same receipt. A pin records an expected digest. The writer verifies the script bytes and never invokes SteamCMD. The scripts use Valve's [Preview setting](https://partner.steamgames.com/doc/sdk/uploading) and omit SetLive.
 
 ## Return through the aqueduct
 
