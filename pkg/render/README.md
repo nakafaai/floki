@@ -242,3 +242,22 @@ Run `blood --frozen --read-only-store test --release --engine native pkg/render/
 [FilmChart.new](transport/chart.blood) validates a FilmPath request and its indexed scene offline. It builds an independent CPU world for an axis-aligned coplanar chart with perpendicular normals, a black environment and no directional lights. Use at most 4096 nonoverlapping triangles. Adjacent triangles may share edges. Under these conditions there is no reflected illumination between faces. For arbitrary surfaces, the GPU's ambient term and unshadowed directional lights differ from CPU path transport. The adapter rejects unsupported inputs before sampling.
 
 Call `chart.mean(pixel, samples)?` with a zero-based raster index and a positive sample count divisible by the shutter stratum count. The static lens and mesh use one continuous sequence across equal strata. The [CPU controls](transport/chart_tests.blood) check thin-lens projection, subpixel coverage, emission and admission errors. This is a calibration path. It establishes no approval or measurement for the four ADR 0006 rendering scenes.
+
+## Trace coated glass and dispersion on the CPU
+
+[CoatedGlass](transport/glass.blood) builds the [ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md) prism from the [benchmark schedule](../film/benchmark.blood). The camera looks along negative Z at eight outward-wound triangles. A white disk behind the prism lights its transmission edge. A second disk behind the camera appears in reflection. Every facet is nonemissive. The chart adapter rejects optical scenes, including those with a black environment.
+
+```blood
+let glass = floki_render.transport.CoatedGlass.new(.Dxr)?
+let inputs = glass.inputs()
+let pin = inputs.digest()
+let edge = glass.mean(540 * 1920 + 960, 16)?
+```
+
+The backend selects an offline [FilmPath plan](../gpu/film_path/plan.blood). DXR admits the solid in schema 2. Metal and Vulkan return `FilmPathError.UnsupportedBackend`. Construction leaves hardware disabled. Use `glass.request()`, `glass.scene()` and `glass.plan()` to inspect the exact candidate inputs. The CPU walks use the same positions, indices, band IORs, film parameters, absorption, disk sources and sky widened from f32 to f64.
+
+Inspect `std.json.encode(inputs)` before using the SHA-256 pin. It binds the benchmark schedule, scene and path plan digests, Cauchy coefficients and CPU conventions. The static half-frame shutter uses four equal strata. Pixel indices start at the top left and advance by row. Request a positive multiple of four up to `inputs.slot.reference_samples`. A short prefix such as 16 samples is a diagnostic only.
+
+Each sample shares [lens jitter](transport/camera.blood) and primary visibility across three camera walks. At 610, 550 and 460 nm the [Cauchy index](cinema_core/rough_dielectric.blood) controls Snell refraction. The [lossless film](pbr_film.blood) controls reflection probability on both crossings. The [interface stack](indirect_material.blood) retains the interior during total internal reflection. Absorption applies over the actual distance in glass. Paths stop after 12 bounces with no roulette or history. The result is a scene-linear f32 RGB mean from three narrow bands. This model assumes smooth facets in air and omits continuous spectral reconstruction.
+
+Run the [geometry and optical controls](transport/glass_tests.blood) with `blood --frozen test pkg/render/transport/glass_tests.blood --engine native`. This offline API produces no candidate receipt, published reference or comparison verdict.
