@@ -39,9 +39,11 @@ The original design identified five generic device responsibilities in the show 
 
 ## Implementation status
 
-The CLI creates a project, checks its structure and locked dependency graph, invokes the frozen compiler and can run a compiled film. The `show` member contains direction and its tests. The `film` member provides the device and process entry. A Git dependency cannot provide or request `std.Unsafe` under [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L383). The native GPU path still needs that capability. Building a local host or checking the show alone cannot establish that an external binary builds.
+The CLI creates a project, checks its structure and locked dependency graph, invokes the frozen compiler and can run a compiled film. The `show` member contains direction and its tests. The `film` member provides the device and process entry. A Git dependency cannot provide or request `std.Unsafe` under [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L383). The default [DXR starter](../../pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project) can lock its Git dependencies and test its direction package. Its native capture, development and encode operations still require raw memory access, so the complete starter binary remains blocked.
 
-Windows supports the D3D12 scene and visibility paths, NVENC delivery and offline MOV verification. On macOS, AudioQueue callbacks and standalone Metal compute passes have run on device. Metal scene and visibility compilation still needs full frame execution and image comparison.
+Windows supports the D3D12 scene and visibility paths, NVENC delivery and offline MOV verification. On macOS, AudioQueue callbacks and standalone Metal compute passes have run on device.
+
+A separate [typed Metal client](../../pkg/film_metal/README.md#verify-a-standalone-client) exercised F1 and F2 together on an Apple M3 Pro with Metal API Validation. It fetched [ef18de6e](https://github.com/nakafaai/floki/commit/ef18de6e93f8fd71ab292aa9486c33fef1116410) from Git, passed a frozen Blood 0.0.30 check and built in development mode with a read-only store. It rendered two overlapping planes with a half-pixel cut and a plate save between draws. Hardware ray queries and compiled ink produced the expected RGBA8 and parent ID at all 2,073,600 pixels. All 8,294,400 lanes were painted, with zero misses, ambiguous samples or incorrect witnesses. This single-frame test covers the recorder and readback. Show-image parity, full film capture and macOS delivery remain open.
 
 ## Consequences
 
@@ -54,7 +56,7 @@ Windows supports the D3D12 scene and visibility paths, NVENC delivery and offlin
 
 ## Follow-up work
 
-- Wave 1: resolve standalone Git-pinned consumer packaging for Blood 0.0.30 capability rules. Windows x64 NVENC delivery encoding, movie mux and offline delivery verification are implemented; macOS delivery remains later work.
-- Validate F1 and F2 on Metal, reuse compute resources across passes and verify the resulting film capture.
+- Resolve raw device operations in the default Git-pinned film starter under Blood 0.0.30 capability rules.
+- Integrate the typed Metal recorder into film capture, verify retained resources across frames and compare the resulting shots with approved images. Verify macOS audio, encoding and delivery end to end.
 - Connect the typed episode books to the show interface. Remove generic show-side rendering only after matching the reference images.
 - Wave 4: long-form reels, sharding, resume, delivery presets, installer, external-film example and public benchmark.
