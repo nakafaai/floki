@@ -34,6 +34,16 @@ The [serial reference](press/reference_tests.blood) compresses a 200 mm cube bet
 
 The [vertex block update](https://graphics.cs.utah.edu/research/projects/vbd/) uses the [stable Neo-Hookean energy](https://research.pixar.com/docs/2022.SiggraphCourses.KE.pdf#page=86) with shifted volumetric stiffness `λ + μ`. At rest a simple shear of size `γ` costs `μ γ² / 2` per unit volume. The determinant is affine in a single corner, so its second derivative vanishes in that block. The logarithmic guard below the determinant threshold and the two platen barriers contribute separate derivatives. The rest operator excludes the moving barriers.
 
+### Inspect the embedded stroke
+
+The [resident program](press/program.blood) uses [eight-color vertex relaxation](press/relax.blood) followed by [a two-level correction](press/correction.blood). Each sweep minimizes one vertex block at a time within its contact and determinant barriers. Vertices of a color share no element. All nine systems use the residual at the end of the last sweep. The common step halves at most 24 times and must decrease the full potential by the Armijo margin of 0.0001 times the predicted decrease. A rejected correction leaves the relaxed state intact.
+
+The [device fixture](../cli/press/device_tests.blood) uses 125 nodes, 320 tetrahedra and eight skin vertices. At 240 Hz the top plane travels from 201 to 53 mm in 48 ticks, stays there for four ticks and returns in 48 ticks. The lower plane remains at negative 1 mm. The target specimen height is 50 mm. The plane gap includes the contact margins.
+
+After the backend verifies the completion, [PressSolid.observe](press/observation.blood) multiplies each uploaded matrix by the measured solution in double precision. Each residual norm must be at most `0.00001 + 0.001 × ‖rhs‖₂`. The reader reconstructs the rigid lift and patch sum and checks both position and velocity integrated over one tick to 1 micrometre. Every determinant must be positive. During the hold, height error must stay below 2 mm, volume error below 5% and minimum determinant above 0.5. The middle layer must exceed 500 mm and 1.5 times the wider end. Both shoulders must exceed 1.25 times that end. Release requires more than 150 mm of height, more than 2.5 times the compressed height, less than 3% volume error and minimum determinant above 0.5.
+
+This specimen has its own acceptance test. The larger S01 through S59 results in the [device matrix](../../docs/benchmarks.md) use the separate tetrahedral dynamics recipe.
+
 ## Resolve thin moving obstacles
 
 [Impact sheets](impact.blood) keep two material coordinates fixed and solve transverse displacement under tension. Test the triangle sweep across the entire step. Both endpoints can be clear even when the tool passed through the sheet. The [device kernels](impact_kernels.blood) read the preceding displacements, velocities and reactions and return one ordered record for every site.
