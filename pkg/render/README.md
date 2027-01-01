@@ -236,3 +236,9 @@ Run `blood --frozen test pkg/render/framegraph_tests.blood pkg/render/visbuf_tes
 - **Psychological Horror Vertical Slice Proof:** Bakes `floki_assets.horror_bedroom_corridor_recipe` into `< 2 KB` `.fpcg` plus Surface Nets meshlets and KTX2 PBR textures inside a deterministic `< 50 MB` `.fpak` archive, renders one shared `VisBufferSurface` across all four Look-Dev styles (`RetroVhsHorror`, `PhotorealOpenPbr`, `SootStorybookCel`, and real BVH `OfflinePathTrace`), confirms distinct pixel digests and zero fake-ambient or shadow leakage in `OfflinePathTrace`, and proves bit-exact BLAKE3 replay determinism.
 
 Run `blood --frozen --read-only-store test --release --engine native pkg/render/g6_dual_proof_tests.blood` after syncing the workspace with `blood --frozen check`.
+
+## Check a static emissive chart on the CPU
+
+[FilmChart.new](transport/chart.blood) validates a FilmPath request and its indexed scene offline. It builds an independent CPU world for an axis-aligned coplanar chart with perpendicular normals, a black environment and no directional lights. Use at most 4096 nonoverlapping triangles. Adjacent triangles may share edges. Under these conditions there is no reflected illumination between faces. For arbitrary surfaces, the GPU's ambient term and unshadowed directional lights differ from CPU path transport. The adapter rejects unsupported inputs before sampling.
+
+Call `chart.mean(pixel, samples)?` with a zero-based raster index and a positive sample count divisible by the shutter stratum count. The static lens and mesh use one continuous sequence across equal strata. The [CPU controls](transport/chart_tests.blood) check thin-lens projection, subpixel coverage, emission and admission errors. This is a calibration path. It establishes no approval or measurement for the four ADR 0006 rendering scenes.
