@@ -208,7 +208,7 @@ See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [tit
 
 `audit-source` checks the [film GPU manifest](../film_gpu/package.blood) against its reviewed Git blob. Its dependency on `floki_gpu` links the existing Objective-C and Metal services for Apple pipeline checks. A successful source audit establishes the manifest identity. Use the [film GPU tests](../film_gpu/README.md) to check device behavior.
 
-The [GPU manifest](../gpu/package.blood) also pins the [Metal pass selectors](../gpu/pass/metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation and bounded readback. The [Metal pass guide](../gpu/README.md#run-a-metal-compute-pass) describes device opt-in, shader responsibilities and live dispatch tests.
+The [GPU manifest](../gpu/package.blood) also pins the [Metal pass selectors](../gpu/pass/metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation, bounded readback and completed command timestamps. The [Metal pass guide](../gpu/README.md#run-a-metal-compute-pass) describes device opt-in, shader responsibilities and live dispatch tests.
 
 Run [the workspace checks](../../docs/production-guide.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. Both `graph` and `rig` also consume `ink` directly for projection and guide math. The dependency check rejects reverse imports and any device dependency in those paths. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
 
@@ -866,6 +866,8 @@ A missing selector, an invalid request or unproven completion fails the diagnost
 The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-both-codecs) has a separate [hardware test](../gpu/apple_surface_device_tests.blood). The [GPU manifest](../gpu/package.blood) grants `kCVMetalTextureUsage`, `usage` and `setTexture:atIndex:` to request, verify and bind the writable BGRA texture. The probe and ray query leave this path untested.
 
 ## Render on a supported device
+
+The [production renderer](production.blood) keeps one session per backend and image size. Its [Windows parity test](production_tests.blood) exercises the same submission and readback path. On a reserved D3D12 device, set `BLOOD_NO_VERDICT_CACHE=1` and `FLOKI_RENDER_GPU=d3d12`, then run `blood --frozen test pkg/cli/production_tests.blood -k "native camera packets" --engine native --show-output`. The test compares both camera views, a close-up and simulated effects against the reference renderer. Add `FLOKI_RENDER_NATIVE=1` for full-size readback or `FLOKI_RENDER_FULL_PROOF=1` for full-size reference comparisons.
 
 ```sh
 ./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
