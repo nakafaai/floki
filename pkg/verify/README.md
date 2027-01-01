@@ -1,10 +1,12 @@
 # Media verification
 
+The verifier declares file and terminal access in its [manifest](package.blood). File operations read evidence and publish validated outputs. Command reports use the terminal. The [film direction package](../film_show/README.md) has neither capability and does not depend on this verifier.
+
 The [room check](preflight.blood) runs [`floki_graph.world.build_room`](../graph/README.md#build-a-room) twice, compares the results and reports the texture, prop and decal counts from the geometry audit.
 
 [Audit both camera movies](../../docs/mux.md#require-independent-evidence) through the last decoded picture and sample before accepting a pair.
 
-Use [preflight](preflight.blood) to inspect a scene before producing media. The default profile requires four tension cues per part. Choose `preflight_with_profile(world, .Neutral)` for productions without a cue quota. Both profiles evaluate the shot clock, rooms, poses, framing and every authored audio cue. A missing measurement is distinct from a pass.
+Use [preflight](preflight.blood) to inspect a scene before producing media. The current editorial policy requires no tension cues per part. Preflight evaluates the shot clock, rooms, poses, framing and every authored audio cue. A missing measurement is distinct from a pass.
 
 Use [After Rain](../../docs/after-rain.md#check-the-take-and-a-later-delivery) to check solver drift, missing presentation intervals and differences from the continuous stereo reference.
 
@@ -16,7 +18,7 @@ Run `blood --frozen --read-only-store test pkg/verify/clock_properties_tests.blo
 
 1. At production time, call [capture_frame](identity.blood) on the render request and its top-down RGBA8 readback. Call `capture_mix` on the complete interleaved 48 kHz mono or stereo program. Keep the approved identity digests with the job, outside the delivery directory.
 2. Select the required [frame and mix targets](profiles.blood) independently. A frame belongs to one part, shot, instant and extent. The time is relative to the part. At a cut, the new shot owns the boundary. The frame digest includes the manifest and decoded pixels. A mix covers all parts in order, including its channel layout, sample count and exact float32 bytes.
-3. Call `verify_evidence` with the approved profile, PNG bytes, decoded PCM and original little-endian PCM bytes. Require `passed` and inspect the separate media results for diagnostics. A missing, extra or substituted file fails the job. A media match cannot override a failed scene check.
+3. Call `verify_evidence` with the approved `EvidenceProfile` targets, PNG bytes, decoded PCM and original little-endian PCM bytes. Require `passed` and inspect the separate media results for diagnostics. A missing, extra or substituted file fails the job. A media match cannot override a failed scene check.
 
 [File inspection](evidence.blood) alone measures quality. It cannot establish a relationship to an approved job. A digest supplied by the same party as the candidate proves neither approval nor rights. The [CLI guide](../cli/README.md#verify-against-a-trusted-job) shows the versioned job format.
 

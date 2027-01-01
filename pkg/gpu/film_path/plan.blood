@@ -1,0 +1,294 @@
+namespace floki_gpu
+
+priv fn film_path_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn film_path_range(x: f32, low: f32, high: f32) -> bool {
+    x >= low && x <= high
+}
+
+priv fn film_path_triple(v: [f32; 3], low: f32, high: f32) -> bool {
+    film_path_range(v[0], low, high) && film_path_range(v[1], low, high) && film_path_range(v[2], low, high)
+}
+
+priv fn film_path_unit(v: [f32; 3]) -> bool {
+    film_path_range(film_path_dot(v, v), 0.9999, 1.0001)
+}
+
+priv fn film_path_camera_ok(c: FilmPathCamera) -> bool {
+    let f = film_path_dot(c.forward, c.up)
+    let r = film_path_dot(c.forward, c.right)
+    let u = film_path_dot(c.up, c.right)
+    film_path_triple(c.eye, -10000.0, 10000.0) && film_path_unit(c.forward) && film_path_unit(c.right) &&
+        film_path_unit(c.up) && std.f32.abs(f) <= 0.0001 && std.f32.abs(r) <= 0.0001 &&
+        std.f32.abs(u) <= 0.0001 && film_path_range(c.focus, 0.001, 10000.0) &&
+        film_path_range(c.half_tan, 0.005, 4.0) && film_path_range(c.aperture, 0.0, 0.5)
+}
+
+priv fn film_path_material_ok(m: FilmPathMaterial) -> bool {
+    film_path_triple(m.base_color, 0.0, 1.0) && film_path_range(m.roughness, 0.0, 1.0) &&
+        film_path_range(m.metallic, 0.0, 1.0) && film_path_triple(m.emission, 0.0, 100000000.0)
+}
+
+priv fn film_path_request_ok(frame: FilmPathRequest) -> () fails { FilmPathError } {
+    if frame.schema != FILM_PATH_SCHEMA { fail .Schema { found: frame.schema } }
+    let width = frame.raster.width
+    let height = frame.raster.height
+    if width == 0 || height == 0 || width > FILM_PATH_MAX_EXTENT || height > FILM_PATH_MAX_EXTENT ||
+        width.to_u64() * height.to_u64() > FILM_PATH_MAX_PIXELS {
+        fail .Invalid { field: "frame.raster" }
+    }
+    if frame.samples == 0 || frame.samples > FILM_PATH_MAX_SAMPLES { fail .Invalid { field: "frame.samples" } }
+    let shutter = frame.shutter
+    if !std.f64.is_finite(shutter.open) || !std.f64.is_finite(shutter.close) || shutter.open < 0.0 ||
+        shutter.close > 1.0 || shutter.open >= shutter.close {
+        fail .Invalid { field: "frame.shutter" }
+    }
+    if shutter.strata == 0 || shutter.strata > FILM_PATH_MAX_STRATA || shutter.strata > frame.samples ||
+        frame.samples % shutter.strata != 0 {
+        fail .Invalid { field: "frame.shutter.strata" }
+    }
+    if !film_path_camera_ok(frame.camera) { fail .Invalid { field: "frame.camera" } }
+    if frame.timeout_ms == 0 || frame.timeout_ms > 60000 { fail .Invalid { field: "frame.timeout_ms" } }
+}
+
+priv fn film_path_scene_ok(scene: FilmPathScene) -> () fails { FilmPathError } {
+    let vertex_count = scene.positions.len()
+    if vertex_count == 0 || vertex_count > FILM_PATH_MAX_SCENE_VERTICES || scene.normals.len() != vertex_count {
+        fail .Invalid { field: "scene.vertices" }
+    }
+    let triangle_count = scene.triangles.len()
+    if triangle_count == 0 || triangle_count > FILM_PATH_MAX_TRIANGLES ||
+        scene.materials_by_triangle.len() != triangle_count {
+        fail .Invalid { field: "scene.triangles" }
+    }
+    let material_count = scene.materials.len()
+    if material_count == 0 || material_count > FILM_PATH_MAX_MATERIALS ||
+        scene.lights.len() > FILM_PATH_MAX_LIGHTS {
+        fail .Invalid { field: "scene.buffers" }
+    }
+    for p in scene.positions {
+        if !film_path_triple(p, -10000.0, 10000.0) { fail .Invalid { field: "scene.positions" } }
+    }
+    for n in scene.normals {
+        if !film_path_unit(n) { fail .Invalid { field: "scene.normals" } }
+    }
+    for t in scene.triangles {
+        if t[0].to_u64() >= vertex_count || t[1].to_u64() >= vertex_count || t[2].to_u64() >= vertex_count ||
+            t[0] == t[1] || t[0] == t[2] || t[1] == t[2] {
+            fail .Invalid { field: "scene.triangles" }
+        }
+    }
+    for index in scene.materials_by_triangle {
+        if index.to_u64() >= material_count { fail .Invalid { field: "scene.materials_by_triangle" } }
+    }
+    for m in scene.materials {
+        if !film_path_material_ok(m) { fail .Invalid { field: "scene.materials" } }
+    }
+    for light in scene.lights {
+        if !film_path_unit(light.direction) || !film_path_triple(light.radiance, 0.0, 100000000.0) {
+            fail .Invalid { field: "scene.lights" }
+        }
+    }
+    if !film_path_triple(scene.environment, 0.0, 100000000.0) { fail .Invalid { field: "scene.environment" } }
+}
+
+priv fn film_path_round16(bytes: u64) -> u64 { (bytes + 15) / 16 * 16 }
+
+priv fn film_path_rounded(bytes: u64) -> u64 {
+    (bytes + FILM_PATH_BUDGET_ALIGN - 1) / FILM_PATH_BUDGET_ALIGN * FILM_PATH_BUDGET_ALIGN
+}
+
+priv fn film_path_layout_for(width: u32, height: u32, samples_per_stratum: u32, aovs: FilmPathAovSet,
+    triangles: u64, materials: u64, lights: u64) -> FilmPathLayout fails { FilmPathError } {
+    let pixels = width.to_u64() * height.to_u64()
+    let record_rows = aovs.record_rows()
+    let rows = FILM_PATH_HEADER_ROWS + triangles * FILM_PATH_TRIANGLE_ROWS +
+        materials * FILM_PATH_MATERIAL_ROWS + lights * FILM_PATH_LIGHT_ROWS
+    let instance_offset = film_path_round16(triangles * 3 * 12)
+    let records_offset = instance_offset + FILM_PATH_INSTANCE_BYTES
+    let device_input = records_offset + rows * FILM_PATH_ROW_BYTES
+    let cap = std.num.min(FILM_PATH_MAX_GROUPS * FILM_PATH_GROUP_THREADS,
+        FILM_PATH_TILE_SAMPLE_LIMIT / samples_per_stratum.to_u64())
+    let rows_per_tile = std.num.min(cap / width.to_u64(), height.to_u64())
+    if rows_per_tile == 0 { fail .Layout { field: "layout.tile" } }
+    let tile_pixels = width.to_u64() * rows_per_tile
+    let tiles = (pixels + tile_pixels - 1) / tile_pixels
+    let upload = device_input + (tiles - 1) * FILM_PATH_ROW_BYTES
+    let output = pixels * record_rows * FILM_PATH_ROW_BYTES
+    if device_input == 0 || upload > FILM_PATH_MAX_BUFFER_BYTES || device_input > FILM_PATH_MAX_BUFFER_BYTES ||
+        output == 0 || output > FILM_PATH_MAX_BUFFER_BYTES {
+        fail .Layout { field: "layout.buffers" }
+    }
+    let full_tiles = tiles - 1
+    let last = pixels - full_tiles * tile_pixels
+    let groups = full_tiles * ((tile_pixels + 63) / 64) + ((last + 63) / 64)
+    let minimum = film_path_rounded(upload) + film_path_rounded(device_input) +
+        2 * film_path_rounded(output) + 3 * FILM_PATH_BUDGET_ALIGN
+    FilmPathLayout {
+        width, height, samples_per_stratum, triangles, vertices: triangles * 3, record_rows, pixels,
+        instance_offset, records_offset, device_input, upload, output, tile_pixels, tiles,
+        dispatches: tiles, groups, minimum_bytes: minimum,
+    }
+}
+
+/// Validate the layout invariants independently of the scene and request.
+pub fn FilmPathLayout.valid(layout: FilmPathLayout) -> bool {
+    if layout.width == 0 || layout.height == 0 || layout.width > FILM_PATH_MAX_EXTENT ||
+        layout.height > FILM_PATH_MAX_EXTENT || layout.samples_per_stratum == 0 ||
+        layout.samples_per_stratum > FILM_PATH_MAX_SAMPLES || layout.triangles == 0 ||
+        layout.triangles > FILM_PATH_MAX_TRIANGLES || layout.vertices != layout.triangles * 3 ||
+        layout.record_rows < 2 || layout.record_rows > 6 {
+        return false
+    }
+    let pixels = layout.width.to_u64() * layout.height.to_u64()
+    if layout.pixels != pixels || pixels > FILM_PATH_MAX_PIXELS || layout.output != pixels * layout.record_rows * 16 {
+        return false
+    }
+    if layout.instance_offset != film_path_round16(layout.vertices * 12) ||
+        layout.records_offset != layout.instance_offset + FILM_PATH_INSTANCE_BYTES ||
+        layout.device_input <= layout.records_offset || layout.device_input > FILM_PATH_MAX_BUFFER_BYTES ||
+        (layout.device_input - layout.records_offset) % FILM_PATH_ROW_BYTES != 0 {
+        return false
+    }
+    let tile_pixels = layout.tile_pixels
+    if tile_pixels == 0 || tile_pixels > FILM_PATH_MAX_GROUPS * FILM_PATH_GROUP_THREADS ||
+        tile_pixels > pixels || tile_pixels % layout.width.to_u64() != 0 ||
+        tile_pixels * layout.samples_per_stratum.to_u64() > FILM_PATH_TILE_SAMPLE_LIMIT {
+        return false
+    }
+    let tiles = 1 + (pixels - 1) / tile_pixels
+    if layout.tiles != tiles || layout.dispatches != tiles || layout.upload < layout.device_input ||
+        layout.upload > FILM_PATH_MAX_BUFFER_BYTES ||
+        layout.upload - layout.device_input != (tiles - 1) * FILM_PATH_ROW_BYTES ||
+        layout.output == 0 || layout.output > FILM_PATH_MAX_BUFFER_BYTES {
+        return false
+    }
+    let full_tiles = tiles - 1
+    let last = pixels - full_tiles * tile_pixels
+    let groups = full_tiles * ((tile_pixels + 63) / 64) + ((last + 63) / 64)
+    if layout.groups != groups { return false }
+    layout.minimum_bytes == film_path_rounded(layout.upload) + film_path_rounded(layout.device_input) +
+        2 * film_path_rounded(layout.output) + 3 * FILM_PATH_BUDGET_ALIGN
+}
+
+/// Canonical little-endian scene digest. Counts and single-precision bits
+/// are hashed in a fixed field order independent of runtime layout.
+pub fn film_path_scene_digest(scene: FilmPathScene) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    bytes.push_str("floki.film_path.scene.v1")
+    bytes.push_u64_le(scene.positions.len())
+    for p in scene.positions {
+        for x in p { bytes.push_u32_le(std.f32.to_bits(x)) }
+    }
+    bytes.push_u64_le(scene.normals.len())
+    for n in scene.normals {
+        for x in n { bytes.push_u32_le(std.f32.to_bits(x)) }
+    }
+    bytes.push_u64_le(scene.triangles.len())
+    for t in scene.triangles {
+        bytes.push_u32_le(t[0])
+        bytes.push_u32_le(t[1])
+        bytes.push_u32_le(t[2])
+    }
+    bytes.push_u64_le(scene.materials_by_triangle.len())
+    for index in scene.materials_by_triangle { bytes.push_u32_le(index) }
+    bytes.push_u64_le(scene.materials.len())
+    for m in scene.materials {
+        for x in m.base_color { bytes.push_u32_le(std.f32.to_bits(x)) }
+        bytes.push_u32_le(std.f32.to_bits(m.roughness))
+        bytes.push_u32_le(std.f32.to_bits(m.metallic))
+        for x in m.emission { bytes.push_u32_le(std.f32.to_bits(x)) }
+    }
+    bytes.push_u64_le(scene.lights.len())
+    for light in scene.lights {
+        for x in light.direction { bytes.push_u32_le(std.f32.to_bits(x)) }
+        for x in light.radiance { bytes.push_u32_le(std.f32.to_bits(x)) }
+    }
+    for x in scene.environment { bytes.push_u32_le(std.f32.to_bits(x)) }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn film_path_push_camera(mut bytes: std.bytes.Bytes, c: FilmPathCamera) {
+    for x in c.eye { bytes.push_u32_le(std.f32.to_bits(x)) }
+    for x in c.forward { bytes.push_u32_le(std.f32.to_bits(x)) }
+    for x in c.right { bytes.push_u32_le(std.f32.to_bits(x)) }
+    for x in c.up { bytes.push_u32_le(std.f32.to_bits(x)) }
+    bytes.push_u32_le(std.f32.to_bits(c.half_tan))
+    bytes.push_u32_le(std.f32.to_bits(c.aperture))
+    bytes.push_u32_le(std.f32.to_bits(c.focus))
+}
+
+priv fn film_path_plan_digest(plan: FilmPathPlan) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(512)
+    bytes.push_str("floki.film_path.plan.v1")
+    bytes.push_u32_le(plan.schema)
+    bytes.push_u32_le(plan.backend.code())
+    bytes.push_u64_le(plan.frame)
+    bytes.push_u32_le(plan.width)
+    bytes.push_u32_le(plan.height)
+    bytes.push_u32_le(plan.samples)
+    bytes.push_u32_le(plan.strata)
+    bytes.push_u32_le(plan.seed)
+    film_path_push_camera(mut bytes, plan.camera)
+    bytes.push_u64_le(std.f64.to_bits(plan.shutter_open))
+    bytes.push_u64_le(std.f64.to_bits(plan.shutter_close))
+    bytes.push_u32_le(plan.aovs.flags())
+    let l = plan.layout
+    bytes.push_u32_le(l.width)
+    bytes.push_u32_le(l.height)
+    bytes.push_u32_le(l.samples_per_stratum)
+    bytes.push_u64_le(l.triangles)
+    bytes.push_u64_le(l.vertices)
+    bytes.push_u64_le(l.record_rows)
+    bytes.push_u64_le(l.pixels)
+    bytes.push_u64_le(l.instance_offset)
+    bytes.push_u64_le(l.records_offset)
+    bytes.push_u64_le(l.device_input)
+    bytes.push_u64_le(l.upload)
+    bytes.push_u64_le(l.output)
+    bytes.push_u64_le(l.tile_pixels)
+    bytes.push_u64_le(l.tiles)
+    bytes.push_u64_le(l.dispatches)
+    bytes.push_u64_le(l.groups)
+    bytes.push_u64_le(l.minimum_bytes)
+    bytes.push_str(plan.scene_digest)
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Validate a show-neutral frame request and scene, then derive the
+/// deterministic strata, buffer layout and digests without opening a device.
+pub fn film_path_plan(frame: FilmPathRequest, scene: FilmPathScene) -> FilmPathPlan fails { FilmPathError } {
+    film_path_request_ok(frame)?
+    film_path_scene_ok(scene)?
+    let per_stratum = frame.samples / frame.shutter.strata
+    let layout = film_path_layout_for(frame.raster.width, frame.raster.height, per_stratum, frame.aovs,
+        scene.triangles.len(), scene.materials.len(), scene.lights.len())?
+    if !FilmPathLayout.valid(layout) { fail .Layout { field: "layout.invariants" } }
+    if !frame.budget.admits(layout.minimum_bytes) { fail .Budget { requested: layout.minimum_bytes } }
+    let duration = frame.shutter.close - frame.shutter.open
+    let strata = frame.shutter.strata.to_u64()
+    let periods = Vec.with_capacity<FilmPathStratum>(strata)
+    for i in 0..strata {
+        let lo = if i == 0 { frame.shutter.open } else {
+            frame.shutter.open + duration * i.to_f64() / strata.to_f64()
+        }
+        let hi = if i + 1 == strata { frame.shutter.close } else {
+            frame.shutter.open + duration * (i + 1).to_f64() / strata.to_f64()
+        }
+        periods.push(FilmPathStratum {
+            index: i.to_u32(), sample_start: (i * per_stratum.to_u64()).to_u32(), samples: per_stratum,
+            open: lo, close: hi,
+        })
+    }
+    let plan = FilmPathPlan {
+        schema: frame.schema, backend: frame.backend, frame: frame.frame, width: frame.raster.width,
+        height: frame.raster.height, samples: frame.samples, strata: frame.shutter.strata, seed: frame.seed,
+        camera: frame.camera, shutter_open: frame.shutter.open, shutter_close: frame.shutter.close,
+        aovs: frame.aovs, layout, periods: move periods, scene_digest: film_path_scene_digest(scene),
+        plan_digest: "",
+    }
+    plan.plan_digest = film_path_plan_digest(plan)
+    plan
+}

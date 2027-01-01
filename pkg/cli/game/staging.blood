@@ -1,0 +1,164 @@
+namespace floki_cli
+
+/// Generate the shared SteamPipe scripts in memory. Persist only the scripts
+/// and our preview handoff. Each nested file retains its launch-relative path.
+priv fn game_package_preview(options: GamePackageOptions, build: GameBuildReceipt,
+    os: floki_steam.DepotOs, entries: [floki_title.BundleEntry])
+    -> Option<floki_steam.SteamPipeManifest> fails { GamePackageError } {
+    let .Some(app_id) = options.app_id else { return .None }
+    let .Some(depot_id) = options.depot_id else { fail .Invalid { field: "steam.depot" } }
+    let files = Vec.with_capacity<floki_steam.DepotFileMapping>(entries.len())
+    for entry in entries {
+        let parent = std.path.parent(entry.path) ?? ""
+        files.push(floki_steam.DepotFileMapping {
+            local_path: entry.path.clone(),
+            depot_path: if parent.is_empty() { "." } else { parent },
+            recursive: false,
+            sha256: .Some(entry.sha256.clone()),
+        })
+    }
+    let spec = floki_steam.AppBuildSpec {
+        app_id,
+        desc: "Floki staged bundle ${build.title_id} ${build.target} steam",
+        preview: true,
+        live_upload_authorized: false,
+        content_root: "../payload",
+        build_output: "../output",
+        depots: [floki_steam.DepotSpec { depot_id, os, files }],
+    }
+    let preview = floki_steam.generate_steampipe_vdfs(spec) catch {
+        floki_verify.SteamError.Invalid { field } => fail .Steam { field: field.clone() },
+        floki_verify.SteamError.Missing { resource } => fail .Steam { field: resource.clone() },
+        floki_verify.SteamError.Blocked { reason } => fail .Steam { field: reason.clone() },
+    }
+    .Some(preview)
+}
+
+priv fn game_package_write_file(path: str, data: [u8], launch: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode: u32 = if launch { 0o755 } else { 0o644 }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let result = try std.sys.Fs.write_all(file, data)
+    std.sys.Fs.close(move file)?
+    result?
+}
+
+/// Reopen through the bounded no-follow reader. A replaced file, changed
+/// length or changed content invalidates the package before a receipt exists.
+priv fn game_package_readback(path: str, length: u64, digest: str)
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let back = floki_verify.pack_read(path, length) catch { _ => fail .Io { field: "package.readback" } }
+    if back.len() != length || floki_verify.origin_digest(back.view_of()) != digest {
+        fail .Invalid { field: "package.readback" }
+    }
+}
+
+priv fn game_package_record(root: str, name: str, text: [u8])
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let path = std.path.join(root, name)
+    game_package_write_file(path, text, false) catch { _ => fail .Io { field: "package.write" } }
+    game_package_readback(path, text.len(), floki_verify.origin_digest(text))?
+}
+
+priv fn game_package_copy(stage: str, root: str, entry: floki_title.BundleEntry)
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let data = game_package_read_stage(std.path.join(stage, entry.path))?
+    if data.len() != entry.bytes || floki_verify.origin_digest(data.view_of()) != entry.sha256 {
+        fail .Invalid { field: "stage.changed" }
+    }
+    let dest = std.path.join(root, entry.path)
+    let parent = std.path.parent(dest) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io { field: "payload.mkdir" } }
+    }
+    let launch = entry.kind == "launch"
+    game_package_write_file(dest, data.view_of(), launch) catch { _ => fail .Io { field: "payload.write" } }
+    if launch {
+        let stat = std.sys.Fs.stat(dest) catch { _ => fail .Io { field: "payload.mode" } }
+        if !(std.os.target() is .Windows) && stat.mode != 0 && (stat.mode & 0o100) == 0 {
+            fail .Invalid { field: "payload.mode" }
+        }
+    }
+    game_package_readback(dest, entry.bytes, entry.sha256)?
+}
+
+priv fn game_package_steam(root: str, vdf: floki_steam.SteamPipeManifest, receipt: [u8])
+    needs { std.sys.Fs } fails { GamePackageError } {
+    let steam = std.path.join(root, "steam")
+    std.sys.Fs.create_dir_mode(steam, 0o755) catch { _ => fail .Io { field: "steam.mkdir" } }
+    let app = vdf.app_vdf
+    let depot = vdf.depot_vdfs[0]
+    game_package_record(steam, app.filename, app.content)?
+    game_package_record(steam, depot.filename, depot.content)?
+    let handoff = "floki.game.steam.v1\npreview=true\nuploaded=false\nexecuted=false\n"
+    handoff.push("receipt_sha256=${floki_verify.origin_digest(receipt)}\nvdf_sha256=${vdf.manifest_sha256}\n")
+    handoff.push("app_id=${vdf.app_id}\ndepot_id=${depot.depot_id ?? 0}\n")
+    handoff.push("app_vdf=steam/${app.filename}\napp_vdf_sha256=${app.sha256}\n")
+    handoff.push("depot_vdf=steam/${depot.filename}\ndepot_vdf_sha256=${depot.sha256}\n")
+    handoff.push("review=Inspect the payload and launch settings, then test on the target before release.\n")
+    game_package_record(root, "steam_upload_handoff", handoff)?
+}
+
+priv fn game_package_write(options: GamePackageOptions, build: GameBuildReceipt, build_text: str,
+    entries: [floki_title.BundleEntry], preview: Option<floki_steam.SteamPipeManifest>)
+    -> str needs { std.sys.Fs } fails { GamePackageError } {
+    let root = options.new_dir
+    std.sys.Fs.create_dir_mode(root, 0o755) catch { _ => fail .Io { field: "output.create" } }
+    let root_id = game_directory_id(root) catch { _ => fail .Io { field: "output.identity" } }
+    errdefer {
+        let current: Option<std.sys.FileId> = try game_directory_id(root)
+        if current == .Some(root_id) { std.sys.Fs.remove_tree(root) ?? () }
+    }
+    let payload = std.path.join(root, "payload")
+    std.sys.Fs.create_dir_mode(payload, 0o755) catch { _ => fail .Io { field: "payload.create" } }
+    let total: u64 = 0
+    for entry in entries {
+        game_package_copy(options.stage_dir, payload, entry)?
+        total += entry.bytes
+    }
+    let build_digest = floki_verify.origin_digest(build_text)
+    let vdf_digest = match preview {
+        .Some(vdf) => vdf.manifest_sha256.clone(),
+        .None => "",
+    }
+    let manifest = floki_title.BundleManifest {
+        title_id: build.title_id.clone(),
+        plan_sha256: build.plan_sha256.clone(),
+        target: build.target.clone(),
+        build_recipe_sha256: build_digest.clone(),
+        entries: [entry.clone() for entry in entries],
+        payload_sha256: floki_title.bundle_entries_digest(entries),
+    }
+    let ledger = floki_title.BundleDigestLedger { entries: manifest.entries.clone() }
+    let receipt = floki_title.PackageReceipt {
+        title_id: build.title_id.clone(),
+        plan_sha256: build.plan_sha256.clone(),
+        target: build.target.clone(),
+        store: options.store.clone(),
+        manifest_sha256: manifest.digest(),
+        vdf_sha256: vdf_digest.clone(),
+        verified: true,
+    }
+    if !floki_title.verify_bundle(manifest, ledger, receipt).is_empty() {
+        fail .Invalid { field: "bundle.verify" }
+    }
+    let receipt_bytes = receipt.encode()
+    game_package_record(root, "build.receipt", build_text)?
+    game_package_record(root, "bundle.ledger", ledger.encode())?
+    game_package_record(root, "bundle.manifest", manifest.encode())?
+    if preview is .Some(vdf) { game_package_steam(root, vdf, receipt_bytes)? }
+    let archive = if options.store == "itch" { game_itch_archive(root, payload, entries)? } else { "" }
+    game_package_record(root, "package.receipt", receipt_bytes)?
+
+    let report = "floki.game.package.v1\ntitle_id=${build.title_id}\nplan_sha256=${build.plan_sha256}\n"
+    report.push("source_sha256=${build.source_sha256}\nbuild_receipt_sha256=$build_digest\n")
+    report.push("target=${build.target}\nstore=${options.store}\nlaunch=${build.launch}\n")
+    report.push("executable_sha256=${build.executable_sha256}\nexecutable_bytes=${build.executable_bytes}\n")
+    report.push("files=${entries.len()}\ntotal_bytes=$total\nledger_sha256=${ledger.digest()}\n")
+    report.push("payload_sha256=${manifest.payload_sha256}\nmanifest_sha256=${receipt.manifest_sha256}\n")
+    report.push("vdf_sha256=$vdf_digest\nreceipt_sha256=${floki_verify.origin_digest(receipt_bytes)}\n")
+    report.push(archive)
+    report.push("format_checked=true\npayload_verified=true\nlaunch_verified=false\n")
+    report.push("uploaded=false\nexecuted=false\nspawned_compiler=false\n")
+    report
+}

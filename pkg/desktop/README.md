@@ -1,6 +1,6 @@
 # Play Tide Tower on Windows
 
-Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.26, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
+Build the [desktop executable](entry.blood) on Windows 10 version 1803 or later, x64, with Blood 0.0.30, the matching standard library and the [Floki prerequisites](../../README.md#platforms). Use a hardware adapter with Direct3D feature level 11.0, DXGI flip presentation, the Windows shader compiler and per-monitor DPI awareness v2. A [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) paces display checks without changing the system timer period. The optional XInput path uses controller zero. No Steam client or account is required.
 
 ## Build and launch
 
@@ -33,7 +33,7 @@ Ordinary play is silent. To opt in to audible playback, prepare the [twelve CC0 
 .\tide.exe --floki-local PIN ../continued ../audible/progress.sav --enable-sound ../takes
 ```
 
-Only local play accepts the switch. The player validates the complete recording pack before opening the default console render endpoint in [WASAPI shared mode](../gpu/README.md#play-recorded-desktop-audio). A missing or changed recording, unavailable endpoint or rejected audio format fails the opted-in session. The player never opens a microphone or changes the system volume.
+Only local play accepts the switch. The player validates the complete recording pack before opening the default console render endpoint in [WASAPI shared mode](../gpu/README.md#play-recorded-desktop-audio). The desktop audio layer also receives the cross-platform macOS AudioQueue service so the shared audio host typechecks on both targets; Tide playback on Windows uses WASAPI only. A missing or changed recording, unavailable endpoint or rejected audio format fails the opted-in session. The player never opens a microphone or changes the system volume.
 
 The [game loop](live.blood) advances the mix even when the window is minimized. Focus loss and pause fade to silence. A reload clears pending output and starts with the restored world as its cue baseline. If more than six blocks are due at once, the game catches up without replaying stale audio. The [CPU replay](../cli/README.md#export-recorded-sound) exports the same mix without opening a device. Check audible timing, underruns, focus changes, reload and endpoint loss on the intended hardware before release.
 
@@ -54,7 +54,7 @@ Use the task prompt in the title bar to find the lock, rotor, winch, crossing an
 
 The packaged layout selects the keyboard hint. Both sets of default controls work. Loss of focus and minimization suspend active play and release held controls. Restore the window to continue. Slots retain the original input tape. Reloading rebases the monotonic clock at the saved cut and releases stale device buttons. The [game limits](../../docs/tide-tower.md#replay-and-restore) still apply.
 
-To continue in a new run, pass a previous save as the fourth argument. A version 2 package can load a version 1 slot. The prior file is never rewritten.
+To continue in a new run, pass a previous save as the fourth argument. Only a current version 2 save is accepted; a version 1 slot is rejected. The prior file is never rewritten.
 
 ```text
 .\tide.exe --floki-local PIN ../continued ../play/progress.sav
@@ -96,28 +96,14 @@ Drivers that expose only a different synchronization refresh can still display l
 
 The route reopens its saved bytes and calls [AbbaRoute.capture](../verify/abba_output.blood). It requires matching replay and restored state, 10,800 logic ticks, 43,200 physics steps, two respawns and one completion. These files supply raw observations only. A complete `.Recorded` comparison also needs the preapproved workload and reference output, distinct pinned builds, calibrated clock error, measured load and thermal intervals, valid stage spans, complete ABBA blocks and an independent review. Preserve every measured frame. Never invent missing intervals or drop samples to meet a record limit. Local sessions supply no Steam transfers or callback evidence.
 
-## Cross-OS FPS host and stealth controls
+## Generic title host and cross-OS FPS controls
 
-Alongside Tide Tower's [`TideControls`](controls.blood), [`fps_host.blood`](fps_host.blood) provides a cross-OS `FpsHost` and `FpsControls` contract over `floki_gpu.PlatformHostState` and `floki_gpu.MicCapture` covering `Win32Dxgi`, `MacOsMetal`, and `LinuxWaylandX11` (Steam Deck native) hosts.
-
-| Default binding | Action |
-| --- | --- |
-| `W`, `A`, `S`, `D` or left stick | Unit-normalized planar movement |
-| `Shift` or L3 | Sprint |
-| `Ctrl`, `C` or B | Crouch |
-| `Q` / `X` or LB / RB | Peek left / peek right |
-| `E` or A | Interact |
-| `F` or Y | Toggle flashlight |
-| `Esc` or Start | Pause and release FPS pointer lock |
-| `M` or Back | Toggle microphone stealth mute |
-| Raw mouse lock or right stick | First-person look (`DesktopEvent.RawLook`) |
-
-Use `FpsControls.rebind` to override key bindings and `FpsHost.pump_frame` to step window resize/DPI events, pointer lock safety, gamepad inputs, and offline or live microphone amplitude alerts together.
+The generic title runtime, host driver, scene/HUD packet, audio ring, pak loader, settings, telemetry, and cross-OS FpsHost/FpsControls now live in the [host package](../host/README.md). Tide Tower remains the Windows D3D11/WASAPI regression title in this package.
 
 ## Check without opening a device
 
 ```text
-blood --frozen test pkg/desktop pkg/verify/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
+blood --frozen test pkg/desktop pkg/host pkg/verify/desktop_tests.blood pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood pkg/gpu/desktop/readback_tests.blood pkg/render/tide_desktop_tests.blood pkg/graph/game_distance_tests.blood --engine native
 ```
 
-These tests exercise Tide Tower dispatch rules, FPS raw input and stealth host controls, controller transitions, resumption, admission, save integrity, geometry, timing rejection and the complete CPU route. Verify actual visuals, physical controls, presentation statistics and clean-machine dependencies separately on an authorized device.
+These tests exercise Tide Tower dispatch rules, FPS raw input and stealth host controls, controller transitions, resumption, admission, save integrity, geometry, timing rejection, the generic title host, and the complete CPU route. Verify actual visuals, physical controls, presentation statistics and clean-machine dependencies separately on an authorized device.

@@ -82,7 +82,7 @@ The two `CameraPair` velocities are instantaneous NDC per second for a stationar
 
 ## Verification and limits
 
-Run from the workspace root with Blood 0.0.26 and the locked dependencies available.
+Run from the workspace root with Blood 0.0.30 and the locked dependencies available.
 
 ```sh
 blood --frozen check pkg/cinema
