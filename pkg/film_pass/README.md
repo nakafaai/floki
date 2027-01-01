@@ -18,6 +18,8 @@ Use [`render_ink_frame`](frame.blood) in a recorder that owns a session and a fi
 
 Plain ink rejects bound paths and nonempty probes. It clears the gate before drawing and returns `.None`. With geometry, the pass compiles coverage once and reads timing, the optional probe and [counts](evidence.blood) in that order. The returned `InkEvidence` survives the next draw. Counts cover every sample, including misses and inconsistent witnesses. Each strip spans at most 64 rows.
 
+[`validate_ink_scene`](frame.blood) checks each paint against the compiled pixel buffer before any coverage upload or draw. A [patterned receiver](../ink/README.md#light-a-repeating-pattern-across-a-planar-receiver) needs separate ranges for its pigment tile and linear field. A missing, overlapping or truncated range fails with `.Scene` in both plain and covered frames.
+
 The pass clears the gate on every return or failure, including rejection before upload. `InkError` distinguishes extent, scene, camera feed, coverage and evidence failures. Callback failures propagate. Discard the destination on failure because the color read can finish before an evidence read fails.
 
 A Git consumer can pin `pkg/film_pass`, `pkg/ink` and `pkg/visibility` at one Floki revision with `caps: []`. The [recording tests](frame_tests.blood) exercise the callbacks without FFI. The Direct3D implementation still requires a local host with `std.Unsafe` and `FilmGpuHost`. This package cannot open a device.

@@ -69,6 +69,12 @@ Generic HLSL kernels are stored as Pure Blood string constants under `shaders/`:
 
 The shared raster and coverage math come from `floki_ink.hlsl_raster()`, and visibility kernels come from `floki_visibility.hlsl_visibility(ray_query)`. Show-owned grade, audit, planar reflection, weather, cloth and video kernels are not part of this package.
 
+### Pattern receiver checks
+
+The [Ink receiver](../ink/README.md#light-a-repeating-pattern-across-a-planar-receiver) shares the existing pixel buffer and 160-byte path record. On Windows with both compilers installed, run `blood --frozen test pkg/film_gpu/shaders/receiver_tests.blood --engine native --tag offline-shader` to compile the scalar and wave kernels without opening a device. The [packet test](shaders/receiver_frame_tests.blood) runs separately with `--skip-tag hardware`.
+
+With explicit device access, run `blood --frozen test pkg/film_gpu/shaders/receiver_frame_tests.blood --engine native --tag hardware` on Windows or Apple silicon. The selected backend compares the entire 64 by 64 output before and after splitting a panel at half a pixel. Independent probes check the two light axes, their product, a partially transparent thread on the cut, and a transparent gap. Record the device, commit and result on each platform before claiming parity.
+
 ## Checks
 
 Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native`. The [shared frame tests](../film_pass/frame_tests.blood) trace submission order and cleanup after invalid inputs, upload, rendering and evidence failures. The [session tests](frame_tests.blood) check device admission, driver codes and retained history reset. With device permission, include the Windows hardware tests using Blood 0.0.30:
