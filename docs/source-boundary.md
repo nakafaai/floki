@@ -40,6 +40,10 @@ Run [project commands](../pkg/cli/game/commands.blood) only on trusted sources. 
 
 The [host package](../pkg/host/package.blood) is the generic title runtime and desktop-host library with Fs, Stdio and Env capabilities. It declares no FFI symbols of its own, consumes the GPU platform-host contract, and opens no window or GPU frame. It hosts `TitleRuntime`, `DesktopHost`, `DesktopScene`, the HUD command stream, the 48 kHz audio ring, the verified `.fpak` loader, settings/save slots, telemetry, and the package-internal cross-OS `FpsHost`/`FpsControls` model. See [pkg/host/README.md](../pkg/host/README.md).
 
+### NPR rendering
+
+The [renderer](../pkg/render/package.blood) imports GPU record types without an FFI grant. [Frame preparation](../pkg/render/npr_pipeline.blood) validates the backend, extent and parallel draw arrays and repairs edited streams without device access. [CLI production](../pkg/cli/production.blood) owns the linear GPU session and the [Windows parity test](../pkg/cli/production_tests.blood) exercises its submission and readback path.
+
 ### Physical film model
 
 The [film package](../pkg/film/package.blood) depends only on `floki_core` with `caps: []`. It owns the [scene, lens, volume and lighting](../pkg/film/scene.blood) and [material definitions](../pkg/film/material.blood). The [renderer](../pkg/render/package.blood) and [GPU package](../pkg/gpu/package.blood) both import it directly. These edges grant no FFI or host capabilities. The GPU package owns [strip and transfer planning](../pkg/gpu/film.blood) and [buffer packing](../pkg/gpu/film_rows.blood).
