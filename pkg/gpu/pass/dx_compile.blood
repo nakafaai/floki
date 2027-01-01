@@ -1,0 +1,437 @@
+namespace floki_gpu
+
+priv const DX_PASS_MAX_SOURCE_BYTES: u64 = 1048576
+priv const DX_PASS_DXC_VERSION: u32 = 0x50066
+priv const DX_PASS_FXC_VERSION: u32 = 0x50051
+
+/// A validated HLSL module. Raw device pipelines live only in a session.
+pub struct DxPassProgram {
+    priv receipt: DxPassProgramReceipt
+    priv bytecode: Vec<u8>
+}
+
+pub fn DxPassProgram.receipt(program: DxPassProgram) -> DxPassProgramReceipt {
+    dx_pass_program_receipt_copy(program.receipt)
+}
+
+@derive(Eq)
+priv enum DxPassBuildFault {
+    Unavailable,
+    Invalid { field: str },
+}
+
+priv fn dx_pass_library_fault(error: DxFrameCompileFault) -> DxPassBuildFault {
+    match error {
+        .Layout => .Invalid { field: "pass.dxc.sdk" },
+        .Unload => .Invalid { field: "pass.compile.unload" },
+        _ => .Unavailable,
+    }
+}
+
+priv fn dx_pass_target_feature(target: ShaderTarget) -> str {
+    match target {
+        .Spirv => "pass.target.spirv",
+        .Dxil => "pass.target.dxil",
+        .MetalSource => "pass.target.metal",
+    }
+}
+
+priv fn dx_pass_finish_build(move result: Result<DxPassProgram, DxPassBuildFault>)
+    -> DxPassProgram fails { floki_core.FlokiError } {
+    match move result {
+        .Ok(program) => program,
+        .Err(.Unavailable) => fail .Unsupported { feature: "pass.compiler" },
+        .Err(.Invalid { field }) => fail .Invalid { field: field.clone() },
+    }
+}
+
+priv fn dx_pass_clean_bytes(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) == 0 { return false }
+    }
+    true
+}
+
+priv fn dx_pass_receipt_for(spec: PassSpec) -> PassReceipt {
+    PassReceipt {
+        name: spec.name.clone()
+        target: spec.target
+        entry: spec.entry.clone()
+        source_digest: std.enc.hex_32(std.hash.blake3(std.bytes.of_str(spec.source).view_of()))
+        spec_digest: spec.digest()
+        threads: spec.threads
+        binding_count: spec.bindings.len().to_u32()
+        uniform_bytes: spec.uniform_bytes
+    }
+}
+
+priv fn dx_pass_reflection_summary(spec: PassSpec, version: u32) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(128)
+    bytes.push_str("floki.gpu.pass.reflection.v1")
+    bytes.push_u32_le(version)
+    pass_receipt_push_text(mut bytes, spec.entry)
+    bytes.push_u32_le(spec.threads[0])
+    bytes.push_u32_le(spec.threads[1])
+    bytes.push_u32_le(spec.threads[2])
+    bytes.push_u64_le(spec.uniform_bytes)
+    bytes.push_u64_le(spec.bindings.len())
+    for binding in spec.bindings {
+        bytes.push_u32_le(binding.slot)
+        match binding.kind {
+            .Uniform => bytes.push_u32_le(0),
+            .Storage { stride } => {
+                bytes.push_u32_le(1)
+                bytes.push_u32_le(stride)
+            },
+            .Texture { format } => {
+                bytes.push_u32_le(2)
+                bytes.push_u32_le(pass_receipt_format_code(format))
+            },
+        }
+        let access = match binding.access {
+            .Read => 0u32,
+            .Write => 1,
+            .ReadWrite => 2,
+        }
+        bytes.push_u32_le(access)
+    }
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+/// Compile one pass specification before any adapter is opened.
+pub fn compile_dx_pass(spec: PassSpec, compiler: DxPassCompiler) -> DxPassProgram
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler }
+    fails { floki_core.FlokiError } {
+    spec.check()?
+    if spec.target != .Dxil {
+        fail .Unsupported { feature: dx_pass_target_feature(spec.target) }
+    }
+    if spec.source.len > DX_PASS_MAX_SOURCE_BYTES || !dx_pass_clean_bytes(spec.source) {
+        fail .Invalid { field: "pass.source.size" }
+    }
+    if !dx_pass_clean_bytes(spec.entry) { fail .Invalid { field: "pass.entry" } }
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) {
+        fail .Unsupported { feature: "pass.host" }
+    }
+    if !dx_query_abi() || !dx_pass_abi() || !dx_frame_reflection_abi() {
+        fail .Invalid { field: "pass.layout" }
+    }
+    match compiler {
+        .Fxc => {
+            let result = dx_pass_compile_fxc(spec)
+            dx_pass_finish_build(move result)?
+        },
+        .Dxc => {
+            let result = dx_pass_compile_dxc(spec)
+            dx_pass_finish_build(move result)?
+        },
+        .Auto => {
+            let result = dx_pass_compile_dxc(spec)
+            match move result {
+                .Ok(program) => program,
+                .Err(.Unavailable) => {
+                    let fallback = dx_pass_compile_fxc(spec)
+                    dx_pass_finish_build(move fallback)?
+                },
+                .Err(.Invalid { field }) => fail .Invalid { field: field.clone() },
+            }
+        },
+    }
+}
+
+priv fn dx_pass_dxc_slot(object: DxQueryObject, slot: u32) -> u64 needs { std.Unsafe } fails { DxPassBuildFault } {
+    let value = dx_query_slot(object, slot) catch { _ => fail .Invalid { field: "pass.dxc" } }
+    value
+}
+
+priv fn dx_pass_dxc_hr(code: i32) -> () fails { DxPassBuildFault } {
+    if code < 0 { fail .Invalid { field: "pass.dxc" } }
+}
+
+priv fn dx_pass_compile_dxc(spec: PassSpec) -> Result<DxPassProgram, DxPassBuildFault>
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler } {
+    let cleanup = DxProbeCleanup {}
+    let sdk = dx_solver_sdk(mut cleanup) catch { error => return .Err(dx_pass_library_fault(error)) }
+    if cleanup.unload_failures != 0 { return .Err(.Invalid { field: "pass.compile.unload" }) }
+    let validator = dx_solver_library("${sdk}dxil.dll") catch {
+        error => return .Err(dx_pass_library_fault(error)),
+    }
+    let module = dx_solver_library("${sdk}dxcompiler.dll") catch {
+        error => {
+            dx_unload(validator, 2, mut cleanup)
+            if cleanup.unload_failures != 0 { return .Err(.Invalid { field: "pass.compile.unload" }) }
+            return .Err(dx_pass_library_fault(error))
+        },
+    }
+    let create = DxProbeWindows.lookup(module, c"DxcCreateInstance")
+    let result = if create == 0 { .Err(.Unavailable) } else {
+        try dx_pass_compile_dxc_toolchain(spec, create)
+    }
+    dx_unload(module, 4, mut cleanup)
+    dx_unload(validator, 2, mut cleanup)
+    if cleanup.unload_failures != 0 { return .Err(.Invalid { field: "pass.compile.unload" }) }
+    result
+}
+
+priv fn dx_pass_compile_dxc_toolchain(spec: PassSpec, create: u64) -> DxPassProgram
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler }
+    fails { DxPassBuildFault } {
+    let owner = DxQueryOwner {}
+    defer dx_query_retire(move owner)
+    let compiler = dx_solver_instance(mut owner, create, true) catch {
+        _ => fail .Unavailable,
+    }
+    let utils = dx_solver_instance(mut owner, create, false) catch {
+        _ => fail .Invalid { field: "pass.dxc" },
+    }
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let data = arena.alloc_bytes(spec.source.len(), 8)
+    let source_ptr = std.ffi.MutPtr.from_raw<u8>(data)
+    for i in 0..spec.source.len() {
+        source_ptr.write_at(i, spec.source.byte(i))
+    }
+    let source = DxSolverSource { data, bytes: spec.source.len(), encoding: 65001 }
+    let args = Vec.new<u64>()
+    for arg in ["-E", spec.entry.clone(), "-T", "cs_6_6", "-O3", "-WX", "-Gis"] {
+        let wide = std.sys.utf8_to_utf16_nul(arg)
+        let address = arena.alloc_bytes(2 * wide.len(), 2)
+        let ptr = std.ffi.MutPtr.from_raw<u16>(address)
+        for i in 0..wide.len() { ptr.write_at(i, wide[i]) }
+        args.push(address)
+    }
+    let result_iid = DxGuid {
+        low: 0x58346cda, mid: 0xdde7, high: 0x4497, tail: [0x94, 0x61, 0x6f, 0x87, 0xaf, 0x5e, 0x06, 0x59],
+    }
+    let raw: u64 = 0
+    let hr = DxSolverCalls.compile(
+        dx_pass_dxc_slot(compiler, 3)?, compiler.address, source, args.view_of(),
+        args.len().to_u32(), 0, result_iid, mut raw,
+    )
+    let result = dx_query_adopt(mut owner, .Pipeline, hr, raw) catch {
+        _ => fail .Invalid { field: "pass.compile" },
+    }
+    let status: i32 = 0
+    dx_pass_dxc_hr(DxSolverCalls.status(dx_pass_dxc_slot(result, 3)?, result.address, mut status))?
+    if status < 0 { fail .Invalid { field: "pass.compile($status)" } }
+    let code_blob = dx_solver_output(mut owner, result, 1) catch {
+        _ => fail .Invalid { field: "pass.dxc" },
+    }
+    let bytecode = dx_frame_blob(code_blob) catch { _ => fail .Invalid { field: "pass.dxc" } }
+    if !dx_pass_dxil_container(bytecode.view_of()) {
+        fail .Invalid { field: "pass.container" }
+    }
+    let reflection_blob = dx_solver_output(mut owner, result, 8) catch {
+        _ => fail .Invalid { field: "pass.dxc" },
+    }
+    let reflection_bytes = dx_frame_blob(reflection_blob) catch {
+        _ => fail .Invalid { field: "pass.dxc" },
+    }
+    let reflection_data = DxQueryCalls.blob_data(dx_pass_dxc_slot(reflection_blob, 3)?, reflection_blob.address)
+    if reflection_data == 0 { fail .Invalid { field: "pass.dxc" } }
+    let buffer = DxSolverSource { data: reflection_data, bytes: reflection_bytes.len(), encoding: 0 }
+    let object: u64 = 0
+    let reflect = DxSolverCalls.reflect(
+        dx_pass_dxc_slot(utils, 13)?, utils.address, buffer, dx_frame_reflection_iid(), mut object,
+    )
+    let shader = dx_query_adopt(mut owner, .Pipeline, reflect, object) catch {
+        _ => fail .Invalid { field: "pass.dxc" },
+    }
+    dx_pass_reflect_validate(spec, shader, DX_PASS_DXC_VERSION)?
+    let receipt = DxPassProgramReceipt {
+        pass: dx_pass_receipt_for(spec),
+        reflection_digest: dx_pass_reflection_summary(spec, DX_PASS_DXC_VERSION),
+        artifact_digest: std.enc.hex_32(std.hash.blake3(bytecode.view_of())),
+        artifact_bytes: bytecode.len(),
+        compiler: "dxc",
+        shader_model: "cs_6_6",
+    }
+    DxPassProgram { receipt, bytecode }
+}
+
+priv fn dx_pass_compile_fxc(spec: PassSpec) -> Result<DxPassProgram, DxPassBuildFault>
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler } {
+    let cleanup = DxProbeCleanup {}
+    let path = std.sys.utf8_to_utf16_nul("d3dcompiler_47.dll")
+    let module = DxProbeWindows.load(path.view_of(), 0, 0x800)
+    if module == 0 { return .Err(.Unavailable) }
+    let compile = DxProbeWindows.lookup(module, c"D3DCompile")
+    let reflect = DxProbeWindows.lookup(module, c"D3DReflect")
+    let result = if compile == 0 || reflect == 0 { .Err(.Unavailable) } else {
+        try dx_pass_compile_fxc_toolchain(spec, compile, reflect)
+    }
+    dx_unload(module, 1, mut cleanup)
+    if cleanup.unload_failures != 0 { return .Err(.Invalid { field: "pass.compile.unload" }) }
+    result
+}
+
+priv fn dx_pass_compile_fxc_toolchain(spec: PassSpec, compile: u64, reflect: u64) -> DxPassProgram
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxSolverCalls, DxFrameCompiler }
+    fails { DxPassBuildFault } {
+    let owner = DxQueryOwner {}
+    defer dx_query_retire(move owner)
+    let code_blob: u64 = 0
+    let messages: u64 = 0
+    let source = std.bytes.of_str(spec.source)
+    let hr = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str("pass.hlsl") catch { _ => fail .Invalid { field: "pass.fxc" } }
+        let entry = std.ffi.CStr.from_str(spec.entry) catch {
+            _ => fail .Invalid { field: "pass.entry" }
+        }
+        DxFrameCompiler.compile(
+            compile, source, name, 0, 0, entry, c"cs_5_1", DX_FRAME_FLAGS, 0,
+            mut code_blob, mut messages,
+        )
+    }
+    if messages != 0 {
+        let _ = dx_query_adopt(mut owner, .Pipeline, 0, messages) catch {
+            _ => fail .Invalid { field: "pass.fxc" },
+        }
+    }
+    if hr < 0 { fail .Invalid { field: "pass.compile($hr)" } }
+    let blob = dx_query_adopt(mut owner, .Pipeline, hr, code_blob) catch {
+        _ => fail .Invalid { field: "pass.fxc" },
+    }
+    let bytecode = dx_frame_blob(blob) catch { _ => fail .Invalid { field: "pass.fxc" } }
+    if !dx_pass_dxbc_container(bytecode.view_of()) { fail .Invalid { field: "pass.container" } }
+    let raw_reflection: u64 = 0
+    let reflected = DxFrameCompiler.reflect(reflect, bytecode.view_of(), dx_frame_reflection_iid(), mut raw_reflection)
+    let shader = dx_query_adopt(mut owner, .Pipeline, reflected, raw_reflection) catch {
+        _ => fail .Invalid { field: "pass.fxc" },
+    }
+    dx_pass_reflect_validate(spec, shader, DX_PASS_FXC_VERSION)?
+    let receipt = DxPassProgramReceipt {
+        pass: dx_pass_receipt_for(spec),
+        reflection_digest: dx_pass_reflection_summary(spec, DX_PASS_FXC_VERSION),
+        artifact_digest: std.enc.hex_32(std.hash.blake3(bytecode.view_of())),
+        artifact_bytes: bytecode.len(),
+        compiler: "fxc",
+        shader_model: "cs_5_1",
+    }
+    DxPassProgram { receipt, bytecode }
+}
+
+priv fn dx_pass_psv0_valid(body: [u8]) -> bool {
+    if body.len < 52 { return false }
+    let header = binary_word(body, 0)
+    (header == 48 || header == 60) && body[28] == 5
+}
+
+priv fn dx_pass_dxil_container(data: [u8]) -> bool {
+    if !dx_solver_container(data) { return false }
+    let count = binary_word(data, 28)
+    let end = 32 + 4 * count
+    if count > 64 || end > data.len { return false }
+    for i in 0..count {
+        let start = binary_word(data, 32 + 4 * i)
+        if start + 8 > data.len { return false }
+        let size = binary_word(data, start + 4)
+        if start + 8 + size > data.len { return false }
+        if std.bytes.eq(data[start..start + 4], b"PSV0") {
+            return dx_pass_psv0_valid(data[start + 8..start + 8 + size])
+        }
+    }
+    false
+}
+
+priv fn dx_pass_dxbc_container(data: [u8]) -> bool {
+    if data.len < 32 || !std.bytes.starts_with(data, b"DXBC") || binary_word(data, 20) != 1 ||
+        binary_word(data, 24) != data.len { return false }
+    let count = binary_word(data, 28)
+    let end = 32 + 4 * count
+    if count == 0 || count > 64 || end > data.len { return false }
+    let found = false
+    for i in 0..count {
+        let start = binary_word(data, 32 + 4 * i)
+        if start != end || start + 8 > data.len { return false }
+        let size = binary_word(data, start + 4)
+        end = start + 8 + size
+        if size % 4 != 0 || end > data.len { return false }
+        if std.bytes.eq(data[start..start + 4], b"SHDR") ||
+            std.bytes.eq(data[start..start + 4], b"SHEX") {
+            if found { return false }
+            found = true
+        }
+    }
+    found && end == data.len
+}
+
+priv fn dx_pass_reflect_validate(spec: PassSpec, shader: DxQueryObject, version: u32)
+    needs { std.Unsafe, DxFrameCompiler, DxSolverCalls } fails { DxPassBuildFault } {
+    let describe_slot = dx_pass_dxc_slot(shader, 3)?
+    let desc = DxFrameShaderDesc {}
+    let describe = DxFrameCompiler.describe(describe_slot, shader.address, mut desc)
+    if describe < 0 { fail .Invalid { field: "pass.reflect" } }
+    if desc.version != version { fail .Invalid { field: "pass.reflect.version" } }
+    let x: u32 = 0
+    let y: u32 = 0
+    let z: u32 = 0
+    let thread_slot = dx_pass_dxc_slot(shader, 20)?
+    let lanes = DxFrameCompiler.threads(thread_slot, shader.address, mut x, mut y, mut z)
+    if x != spec.threads[0] || y != spec.threads[1] || z != spec.threads[2] ||
+        lanes.to_u64() != x.to_u64() * y.to_u64() * z.to_u64() {
+        fail .Invalid { field: "pass.reflect.threads" }
+    }
+    if desc.resources != spec.bindings.len().to_u32() {
+        fail .Invalid { field: "pass.reflect.resources" }
+    }
+    let resource_fn = dx_pass_dxc_slot(shader, 6)?
+    let seen: [bool; 16] = [false; 16]
+    for i in 0..desc.resources.to_u64() {
+        let res = DxFrameResourceDesc {}
+        let code = DxSolverCalls.resource(resource_fn, shader.address, i.to_u32(), mut res)
+        if code < 0 { fail .Invalid { field: "pass.reflect" } }
+        if res.count != 1 || res.space != 0 || res.register >= 16 {
+            fail .Invalid { field: "pass.reflect.register" }
+        }
+        if seen[res.register.to_u64()] { fail .Invalid { field: "pass.reflect.register" } }
+        seen[res.register.to_u64()] = true
+        let .Some(binding) = pass_binding_for(spec.bindings.view_of(), res.register) else {
+            fail .Invalid { field: "pass.reflect.register" }
+        }
+        match binding.kind {
+            .Uniform => {
+                if binding.access != .Read || res.kind != 0 || res.dimension != 0 {
+                    fail .Invalid { field: "pass.reflect.kind" }
+                }
+                if res.name == 0 { fail .Invalid { field: "pass.reflect.uniform" } }
+                let bytes = dx_pass_constant_bytes(shader, res.name)?
+                if bytes != spec.uniform_bytes { fail .Invalid { field: "pass.reflect.uniform" } }
+            },
+            .Storage { stride } => {
+                let expected_kind: u32 = if binding.access.writes() { 6 } else { 5 }
+                if res.kind != expected_kind || res.dimension != 1 {
+                    fail .Invalid { field: "pass.reflect.kind" }
+                }
+                if res.stride != stride { fail .Invalid { field: "pass.reflect.stride" } }
+            },
+            .Texture { format: _ } => {
+                let expected_kind: u32 = if binding.access.writes() { 4 } else { 2 }
+                if res.kind != expected_kind || res.dimension != 4 {
+                    fail .Invalid { field: "pass.reflect.kind" }
+                }
+            },
+        }
+    }
+    for binding in spec.bindings {
+        if !seen[binding.slot.to_u64()] { fail .Invalid { field: "pass.reflect.resources" } }
+    }
+}
+
+priv fn dx_pass_constant_bytes(shader: DxQueryObject, name: u64) -> u64
+    needs { std.Unsafe, DxSolverCalls } fails { DxPassBuildFault } {
+    let slot = dx_pass_dxc_slot(shader, 5)?
+    let buffer = DxSolverCalls.constant(slot, shader.address, name)
+    if buffer == 0 || buffer % 8 != 0 { fail .Invalid { field: "pass.reflect.uniform" } }
+    let table = std.ffi.Ptr.from_raw<u64>(buffer).read()
+    if table == 0 || table % 8 != 0 { fail .Invalid { field: "pass.reflect.uniform" } }
+    let describe = std.ffi.Ptr.from_raw<u64>(table).read()
+    if describe == 0 { fail .Invalid { field: "pass.reflect.uniform" } }
+    let desc = DxSolverConstant {}
+    let code = DxSolverCalls.describe(describe, buffer, mut desc)
+    if code < 0 { fail .Invalid { field: "pass.reflect.uniform" } }
+    if desc.kind != 0 || desc.variables == 0 || desc.bytes == 0 || desc.bytes > 65536 {
+        fail .Invalid { field: "pass.reflect.uniform" }
+    }
+    desc.bytes.to_u64()
+}

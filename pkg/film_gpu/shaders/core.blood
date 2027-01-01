@@ -1,0 +1,173 @@
+namespace floki_film_gpu
+
+/// Device-side clear, copy, matte sampling and compositing kernels executed after the shared
+/// Floki raster core.
+priv const HLSL_VECTOR_CORE: str = r#"
+[numthreads(16, 16, 1)]
+void clear_rgba_surf(uint3 gid : SV_DispatchThreadID) {
+    uint2 px = uint2(p2 * 16u + gid.x, p3 * 16u + gid.y);
+    if (px.x >= p0 || px.y >= p1) return;
+    v_out_tex[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+[numthreads(16, 16, 1)]
+void copy_surf_to_pixels(uint3 gid : SV_DispatchThreadID) {
+    uint tex_base = p0; uint width = p1; uint height = p2;
+    if (gid.x >= width || gid.y >= height) return;
+    float4 c = v_tex0.Load(int3((int)gid.x, (int)gid.y, 0));
+    v_out_pixels[tex_base + gid.y * width + gid.x] = pack_u8x4(c);
+}
+
+static float4 fetch_matte_texel(int gx, int gy, int mox, int moy, int mw, int mh) {
+    int lx = gx - mox;
+    int ly = gy - moy;
+    float4 out_col = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (lx >= 0 && ly >= 0 && lx < mw && ly < mh) {
+        out_col = v_tex2.Load(int3(lx, ly, 0));
+    }
+    return out_col;
+}
+
+static float4 sample_matte_bilinear(float sx, float sy, int sw, int sh, int mox, int moy, int mw, int mh) {
+    float px = sx - 0.5f;
+    float py = sy - 0.5f;
+    int x0 = (int)floor(px);
+    int y0 = (int)floor(py);
+    float fx = px - (float)x0;
+    float fy = py - (float)y0;
+    int cx0 = clamp(x0, 0, sw - 1);
+    int cx1 = clamp(x0 + 1, 0, sw - 1);
+    int cy0 = clamp(y0, 0, sh - 1);
+    int cy1 = clamp(y0 + 1, 0, sh - 1);
+    float4 out_col = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (cx1 >= mox && cx0 < mox + mw && cy1 >= moy && cy0 < moy + mh) {
+        float4 c00 = fetch_matte_texel(cx0, cy0, mox, moy, mw, mh);
+        float4 c10 = fetch_matte_texel(cx1, cy0, mox, moy, mw, mh);
+        float4 c01 = fetch_matte_texel(cx0, cy1, mox, moy, mw, mh);
+        float4 c11 = fetch_matte_texel(cx1, cy1, mox, moy, mw, mh);
+        out_col = lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fy);
+    }
+    return out_col;
+}
+
+static float matte_luma(float3 rgb) {
+    // Neutral mattes carry their exact linear value. Dot products may
+    // round a white matte below one on devices with fused arithmetic.
+    float luma = clamp(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+    return rgb.r == rgb.g && rgb.g == rgb.b ? rgb.r : luma;
+}
+
+[numthreads(16, 16, 1)]
+void quad_blit_composite(uint3 gid : SV_DispatchThreadID) {
+    uint width = p0; uint height = p1; uint blend_mode = p2;
+    uint mask_kind = p3 & 0xFFu;
+    uint use_affine = (p3 >> 8u) & 1u;
+    uint2 px = uint2(p4 * 16u + gid.x, p5 * 16u + gid.y);
+    int mox = (int)(p6 & 0xFFFFu);
+    int moy = (int)(p6 >> 16u);
+    int mw = (int)(p7 & 0xFFFFu);
+    int mh = (int)(p7 >> 16u);
+    float opacity = f0;
+    if (px.x >= width || px.y >= height) return;
+    int3 coord = int3((int)px.x, (int)px.y, 0);
+    float4 src = v_tex1.Load(coord);
+    uint3 tiles = ink_history_tile(path_base, px);
+    uint history = ink_history_pixel(tiles.x, px);
+    if (history == 0u && src.a <= 1e-6f && src.r <= 1e-6f && src.g <= 1e-6f && src.b <= 1e-6f) return;
+    float factor = clamp(opacity, 0.0f, 1.0f);
+    if (mask_kind != 0u) {
+        float4 m = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (use_affine != 0u) {
+            float x = (float)px.x + 0.5f;
+            float y = (float)px.y + 0.5f;
+            float sx = f1 * x + f2 * y + f3;
+            float sy = f4 * x + f5 * y + f6;
+            m = sample_matte_bilinear(sx, sy, (int)max(width, 1u), (int)max(height, 1u), mox, moy, mw, mh);
+        } else {
+            m = fetch_matte_texel((int)px.x, (int)px.y, mox, moy, mw, mh);
+        }
+        if (mask_kind == 1u || mask_kind == 3u) {
+            factor *= m.a;
+        } else {
+            factor *= matte_luma(m.rgb);
+        }
+    }
+    // Each participating surface owns a distinct four-sample backdrop.
+    // Carry only bound ink through layers. An unbound matte contributes its
+    // true sample coverage, but cannot activate a target on its own.
+    if (history != 0u) {
+        uint source = ink_history_pixel(tiles.y, px);
+        uint matte_lane = ink_history_pixel(tiles.z, px);
+        bool has_src = false;
+        bool has_dst = false;
+        if (source != 0u) has_src = v_evidence[source] != 0u;
+        if ((tiles.x & 0x80000000u) == 0u) has_dst = v_evidence[history] != 0u;
+        float4 backdrop = v_out_tex[px];
+        float4 sum = float4(0.0f,0.0f,0.0f,0.0f);
+        float4 visible = float4(0.0f,0.0f,0.0f,0.0f);
+        float exposed = 0.0f;
+        bool opaque_coverage = blend_mode == 0u && factor == 1.0f;
+        bool uniform_colors = true;
+        bool contributed = false;
+        [unroll] for (uint j = 0u; j < 4u; ++j) {
+            float4 under = backdrop;
+            if (has_dst) under = unpack_u8x4(v_evidence[history+1u+j]);
+            float4 layer_col = src;
+            if (has_src) layer_col = unpack_u8x4(v_evidence[source+1u+j]);
+            float amount = factor;
+            if (has_src && matte_lane != 0u) {
+                float4 coverage = unpack_u8x4(v_evidence[matte_lane+1u+j]);
+                amount = clamp(opacity,0.0f,1.0f) * (mask_kind == 1u ? coverage.a :
+                    matte_luma(coverage.rgb));
+            }
+            uniform_colors = uniform_colors && pack_u8x4(under) == pack_u8x4(backdrop)
+                && pack_u8x4(layer_col) == pack_u8x4(src);
+            opaque_coverage = opaque_coverage && amount == 1.0f && (layer_col.a == 0.0f || layer_col.a == 1.0f);
+            if (layer_col.a == 0.0f) {
+                visible += under;
+                exposed += 1.0f;
+            }
+            if (amount > 1e-6f && any(layer_col > 1e-6f)) {
+                layer_col *= amount;
+                if (blend_mode == 0u) layer_col = quantize_rgba8(layer_col);
+                under = blend_sample(under, layer_col, blend_mode);
+                contributed = true;
+            }
+            v_evidence[history+1u+j] = pack_u8x4(under);
+            sum += under;
+        }
+        v_evidence[history] = has_dst || (has_src && contributed) ? 1u : 0u;
+        if (!contributed) return;
+        // Keep the original RGBA8 resolve for uniform colors, including
+        // soft masks. With binary coverage the stored layer is already
+        // premultiplied by its area. Only uncovered lanes can contribute
+        // to the backdrop. Fractional layers blend independently above.
+        if (!uniform_colors) {
+            float4 resolved = sum * 0.25f;
+            if (opaque_coverage && exposed > 0.0f) {
+                resolved = blend_sample(visible / exposed, src, 0u);
+            }
+            v_out_tex[px] = resolved;
+            return;
+        }
+    }
+    if (factor <= 1e-6f) return;
+    src *= factor;
+    float4 dst = v_out_tex[px];
+    if (blend_mode == 0u) {
+        src = quantize_rgba8(src);
+        v_out_tex[px] = quantize_rgba8(src + dst * (1.0f - src.a));
+        return;
+    }
+    if (blend_mode == 10u) {
+        v_out_tex[px] = quantize_rgba8(min(dst + src, float4(1.0f, 1.0f, 1.0f, 1.0f)));
+        return;
+    }
+    float3 b = blend_rgb(unpremul(dst), unpremul(src), blend_mode);
+    float3 rgb = src.rgb * (1.0f - dst.a) + dst.rgb * (1.0f - src.a) + b * src.a * dst.a;
+    float a = src.a + dst.a * (1.0f - src.a);
+    v_out_tex[px] = quantize_rgba8(float4(rgb, a));
+}
+
+"#
+

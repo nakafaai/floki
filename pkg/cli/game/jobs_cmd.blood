@@ -1,0 +1,224 @@
+/// Bounded, in-process game jobs. Only an explicit CLI run can execute a queued handle.
+namespace floki_cli
+
+priv fn game_job_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: floki game job schema")
+    std.sys.Stdio.eprintln("       floki game job start JOBS_DIR KIND [--max-output N] [ARGS...]")
+    std.sys.Stdio.eprintln("       floki game job status JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job run JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job cancel JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job result JOBS_DIR HANDLE")
+    std.sys.Stdio.eprintln("       floki game job mcp")
+    2
+}
+
+priv fn game_job_truncate(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes { return (text.clone(), false) }
+    (text[..text.floor_char_boundary(max_bytes)].clone(), true)
+}
+
+priv fn game_job_schema() -> str {
+    let schema = "schema=$GAME_JOB_SCHEMA\nprotocol=floki.game.job\nversion=1\nrecord=FLKJOB01\n"
+    schema.push("max_args=$GAME_JOB_MAX_ARGS\nmax_arg_bytes=$GAME_JOB_MAX_ARG_BYTES\n")
+    schema.push("max_total_arg_bytes=$GAME_JOB_MAX_TOTAL_ARG_BYTES\n")
+    schema.push("default_max_output_bytes=$GAME_JOB_DEFAULT_OUTPUT_BYTES\nmax_output_bytes=$GAME_JOB_MAX_OUTPUT_BYTES\n")
+    schema.push("kinds=new,cook,import,package,deck-audit,frame-diff\n")
+    schema.push("states=Queued,Running,Succeeded,Failed,Cancelled\n")
+    schema.push("methods=job.start,job.status,job.cancel,job.result\n")
+    schema.push("job.start=jobs_dir,kind,args,max_output_bytes -> handle,state,kind,attempts,max_output_bytes\n")
+    schema.push("job.status=jobs_dir,handle -> handle,state,kind,attempts,exit_code,output_truncated,error\n")
+    schema.push("job.cancel=jobs_dir,handle -> handle,state\n")
+    schema.push("job.result=jobs_dir,handle -> handle,state,ok,exit_code,output,error_output,output_truncated\n")
+    schema.push("execution=explicit CLI run only, in-process, no shell or compiler\n")
+    schema.push("paths=relative to workspace, forward slashes, no links or traversal\n")
+    schema.push("streams=bounded separately at UTF-8 boundaries, backslash escaped\n")
+    schema.push("cancellation=queued only, terminal records immutable\n")
+    schema
+}
+
+priv fn game_job_escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n").replace("\0", "\\0")
+}
+
+priv fn game_job_emit(record: GameJobRecord, status_only: bool) -> u8 needs { std.sys.Stdio } {
+    let code = if record.exit_code is .Some(n) { "$n" } else { "" }
+    let report = "schema=$GAME_JOB_SCHEMA\nhandle=${record.handle}\nstate=${game_job_state_name(record.state)}\nkind=${record.kind}\n"
+    report.push("attempts=${game_job_attempts(record)}\nexit_code=$code\noutput_truncated=${record.output_truncated}\n")
+    report.push("error=${game_job_error(record)}\n")
+    if !status_only {
+        report.push("ok=${record.state != .Failed}\nmax_output_bytes=${record.max_output_bytes}\nspawned_process=false\n")
+        report.push("arg_count=${record.args.len()}\n")
+        for i in 0..record.args.len() {
+            report.push("arg.$i=${game_job_escape(record.args[i])}\n")
+        }
+        report.push("output=${game_job_escape(record.output)}\nerror_output=${game_job_escape(record.error_output)}\n")
+    }
+    std.sys.Stdio.write_out(report) catch { std.sys.IoError { .. } => return 1 }
+    if !status_only && record.state == .Failed { 1 } else { 0 }
+}
+
+priv fn game_job_failure(handle: str, error: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    std.sys.Stdio.write_out("schema=$GAME_JOB_SCHEMA\nok=false\nerror=$error\nhandle=$handle\n") ?? ()
+    1
+}
+
+priv fn game_job_execute(kind: str, args: [str]) -> (u8, str, str) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let full = Vec.new<str>()
+    if kind == "frame-diff" {
+        full.push("verify")
+        full.push("frame-diff")
+    } else {
+        full.push("game")
+        full.push(kind.clone())
+    }
+    for arg in args { full.push(arg.clone()) }
+    let code: u8 = 0
+    let out = ""
+    let err = ""
+    provide { std.sys.Stdio.Capture } {
+        if kind == "frame-diff" {
+            code = verify_frame_diff_command(full.view_of())
+        } else {
+            code = game_offline_command(full.view_of())
+        }
+        out = std.sys.Stdio.Capture.stdout_text()?
+        err = std.sys.Stdio.Capture.stderr_text()?
+    }
+    (code, out, err)
+}
+
+priv fn game_job_start(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 5 || args[2] != "start" || !game_job_path_ok(args[3]) || !game_job_kind_ok(args[4]) {
+        return game_job_usage()
+    }
+    let jobs_dir = args[3]
+    let kind = args[4]
+    let max_output = GAME_JOB_DEFAULT_OUTPUT_BYTES
+    let job_args = Vec.new<str>()
+    let total_bytes: u64 = 0
+    let i: u64 = 5
+    while i < args.len() {
+        if args[i] == "--max-output" {
+            if i + 1 >= args.len() || i != 5 { return game_job_usage() }
+            let n = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return game_job_usage(),
+            }
+            if "${n}" != args[i + 1] || n == 0 || n > GAME_JOB_MAX_OUTPUT_BYTES { return game_job_usage() }
+            max_output = n
+            i += 2
+            continue
+        }
+        if args[i].contains("\0") || args[i].len() > GAME_JOB_MAX_ARG_BYTES { return game_job_usage() }
+        total_bytes += args[i].len()
+        if total_bytes > GAME_JOB_MAX_TOTAL_ARG_BYTES { return game_job_usage() }
+        job_args.push(args[i].clone())
+        if job_args.len() > GAME_JOB_MAX_ARGS { return game_job_usage() }
+        i += 1
+    }
+    if !game_job_inputs_ok(kind, job_args) { return game_job_usage() }
+    let handle = try { game_job_next_handle(jobs_dir)? } catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.Unsupported { .. } |
+            floki_core.FlokiError.OutOfRange | std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure("", "job.store", "game: cannot allocate job handle"),
+    }
+    let record = GameJobRecord {
+        handle: handle.clone(),
+        state: .Queued,
+        kind: kind.clone(),
+        args: job_args,
+        max_output_bytes: max_output,
+    }
+    try { game_job_write(jobs_dir, record)? } catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    game_job_emit(record, false)
+}
+
+priv fn game_job_run(jobs_dir: str, found: GameJobRecord) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let handle = found.handle
+    if found.state != .Queued {
+        return game_job_failure(handle, "job.state", "game: job is not queued")
+    }
+    if !game_job_inputs_ok(found.kind, found.args) {
+        return game_job_failure(handle, "job.args", "game: unsafe job input")
+    }
+    let next = found.clone()
+    next.state = .Running
+    game_job_write(jobs_dir, next) catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    let (code, out, err) = game_job_execute(found.kind, found.args) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let failure: u8 = 1
+            (failure, "", "game: cannot capture job output")
+        },
+    }
+    let (bounded_out, out_cut) = game_job_truncate(out, found.max_output_bytes)
+    let (bounded_err, err_cut) = game_job_truncate(err, found.max_output_bytes)
+    next.exit_code = .Some(code)
+    next.output = bounded_out
+    next.error_output = bounded_err
+    next.output_truncated = out_cut || err_cut
+    next.state = if code == 0 { .Succeeded } else { .Failed }
+    game_job_write(jobs_dir, next) catch {
+        std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+    }
+    game_job_emit(next, false)
+}
+
+priv fn game_job_existing(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 5 || !game_job_path_ok(args[3]) || !game_job_handle_ok(args[4]) {
+        return game_job_usage()
+    }
+    let handle = args[4]
+    let record = game_job_read(args[3], handle) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } =>
+            return game_job_failure(handle, "job.read", "game: cannot read job record"),
+    }
+    let .Some(found) = record else {
+        return game_job_failure(handle, "job.missing", "game: job handle not found")
+    }
+    match args[2] {
+        "status" => game_job_emit(found, true),
+        "run" => game_job_run(args[3], found),
+        "cancel" => {
+            if found.state != .Queued {
+                return game_job_failure(handle, "job.terminal", "game: only a queued job can be cancelled")
+            }
+            let next = found.clone()
+            next.state = .Cancelled
+            game_job_write(args[3], next) catch {
+                std.sys.IoError { .. } => return game_job_failure(handle, "job.write", "game: cannot write job record"),
+            }
+            game_job_emit(next, false)
+        },
+        "result" => {
+            if found.state == .Queued || found.state == .Running {
+                return game_job_failure(handle, "job.pending", "game: job result is not ready")
+            }
+            if found.state == .Cancelled {
+                return game_job_failure(handle, "job.cancelled", "game: job was cancelled")
+            }
+            game_job_emit(found, false)
+        },
+        _ => game_job_usage(),
+    }
+}
+
+/// Dispatch game job commands.
+pub fn game_job_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 || args[0] != "game" || args[1] != "job" { return game_job_usage() }
+    match args[2] {
+        "schema" => {
+            if args.len() != 3 { return game_job_usage() }
+            std.sys.Stdio.write_out(game_job_schema()) catch { std.sys.IoError { .. } => return 1 }
+            0
+        },
+        "start" => game_job_start(args),
+        "status" | "cancel" | "run" | "result" => game_job_existing(args),
+        "mcp" => game_job_mcp_command(args),
+        _ => game_job_usage(),
+    }
+}
