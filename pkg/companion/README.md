@@ -44,6 +44,8 @@ Open the printed loopback origin in Chrome and choose the new grant file. The [l
 
 Use the timeline or step buttons to inspect the cut at frames 59 and 60 in the example. Edit the same state through a [local session](../../docs/agent-session.md#viewport-methods). A/B compares different revisions at the same shot and frame. Select a retained picture or click a pixel to hold the picture while reviewing. **Follow latest** returns to the newest verified result.
 
+The panel suppresses the referrer URL and sends writes only to the same origin. It keeps the browser's exact Origin header on POST so the host can check it alongside the grant and CSRF proof. A null or missing Origin cannot acknowledge a paint or save a pin.
+
 The [picker](picking.blood) resolves an unambiguous authored box using the original camera and packed transforms. Unknown geometry and rounded edge hits cannot establish a target. Coverage and transparency can make a result ambiguous. The browser sends the displayed position and size. The host chooses the target, records its world hit, and computes a lossless crop around the source footprint with a 32-pixel margin. A save is idempotent by author and operation ID. The [feedback ledger](pins.blood) uses the displayed revision for the source and checks the current revision when committing.
 
 ### Restart and failure
