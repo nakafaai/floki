@@ -48,6 +48,14 @@ let voice = take.render(block)?
 
 Use the [take](dialogue.blood) speaker ID for the [rig speech source](../rig/speech_track.blood) and [camera target](../cinema/speakers.blood). Count offsets from the first audible frame after priming. Keep the original decoded PCM for `pcm_digest`. If `dialogue.digest` fails, check the interleave order and whether the hash includes priming and padding. For `dialogue.duration`, subtract those frame counts once from the decoded length and compare with `window.span.frames`.
 
+## Trace a voice transient
+
+Keep all cues, room impulses and automation in [mix_and_master_full](signal/mix.blood). Set the request's monitor to [MonitorMix.solo(.Voice)](signal/monitor.blood) to hear the processed dialogue at the full programme's gain. The solo runs its own peak limiting, so its waveform can differ from the voice in the sum.
+
+At 48 kHz the two [lookahead stages](signal/master.blood) delay the signal by 192 frames each. For an untrimmed dry take, subtract 384 and the cue's start frame from the output frame to find the corresponding source frame. Compare adjacent samples on the same channel.
+
+[run_bs1770_qa](signal/analysis.blood) checks both the size of a step and how much it exceeds recent changes. Programme gain can bring an existing quiet step above the detector's absolute floor. The [monitor test](signal/monitor_tests.blood) compares a smooth signal with a planted step at the same gain settings. A flagged master still needs review.
+
 ## Rendering a programme
 
 1. Schedule contacts with `contact_sample(tick, fraction)`. At 240 Hz a tick spans 200 samples. Preserve the physics event ID, impulse magnitude in newton-seconds, relative speed and contact area. Bind the caller's material number to a `FoleySurface` with `SurfaceBinding`.
