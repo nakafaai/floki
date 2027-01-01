@@ -419,6 +419,23 @@ Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine n
 
 ## Rigid contact data
 
+Call [solver_rigid](rigid/schedule.blood) with the source produced by
+`floki_rigid.contact_source(metal, floki_sim_core.lbvh_source(metal))`
+and the controls and pieces from [ContactScene.batch](../rigid/contact/scene.blood).
+Use `metal = false` for `.Dxil` or `true` for `.MetalSource`. The source
+pin covers the complete program. Other targets fail with `.Source`.
+Prediction checks the last committed tick before the hierarchy resets.
+The same buffers hold bounds and sorted pairs throughout the solve.
+Every color reads a 32-byte control view and completes behind a device
+barrier before the next color. All stages of one tick fit in one submission,
+including 64 color passes and both 17-level merge sorts at maximum size.
+
+Each snapshot costs `128 * bodies + 64 + 64 * capacity` bytes. The plan
+charges all ticks, upload, storage and scratch before dispatch. A device
+pair overflow reports `SolverFault` code 1 on the pair traversal. A color
+overflow reports 524288 on the coloring pass. The reader checks the
+traversal count or exhausted color mask and rejects a lone fault bit.
+
 The [scene validator](rigid/admission.blood) checks clock bounds, chain
 spans, normalized quaternions and per-color controls before dispatch.
 The [frame validator](rigid/receipt.blood) reads the 128-byte piece rows,

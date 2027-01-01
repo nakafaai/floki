@@ -256,6 +256,20 @@ is 0.001 N. An off-center impact checks angular momentum about the origin.
 Rotated bars with overlapping world bounds and a 0.1 m separating gap
 supply the narrowphase control.
 
+The [test cases](rigid/cases_tests.blood) fix these additional bounds
+before dispatch. One tick is 1/240 s. Use an absolute tolerance of
+0.00002 for unit normals, spin in rad/s, impulse in N s and angular
+momentum in kg m²/s. Pair IDs, colors, ticks and counts must match exactly.
+
+| Case | Expected observation |
+| --- | --- |
+| Glancing cubes | Normal impulse 4/2.75 N s, combined angular momentum 0.5 kg m²/s |
+| Rotated boxes | Depth 0.1 m and impulse 1.5 N s for the cubes, no active contact for the bars |
+| Swept wall | A 240 m/s projectile stops at x = -0.1 m, moving at 96 m/s after tick one and 0 m/s after tick two |
+| Sliding cubes | Friction coefficient 0.25, normal impulse 2 N s and tangential impulse 0.5 N s |
+| Capacity controls | Three adjacent cubes, pair capacity one must fail at pass 8 with code 1, two pairs and one color at pass 12 with code 524288 |
+| Population | 100,000 bodies in 50,000 pairs, 30,000 elastic contacts at 2 N s and 40,000 bonded fragments in 20,000 links. At 240 N, exactly 10,000 links rated 239 N split and 10,000 rated 241 N hold. |
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.

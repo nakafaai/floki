@@ -76,6 +76,13 @@ mass fixes a body. Positive [weld limits](contact/fracture.blood) join a
 piece to its successor. Separate chains can contain up to 32 pieces each.
 A missing link terminates a chain. A fixed piece cannot carry a link.
 
+Pass 2 to 131,072 pieces, 1 to 131,072 candidate slots and 1 to 1,200
+ticks. Choose 1 to 8 colors and 1 to 32 iterations with at most 64 total
+color passes per tick. The [GPU recipe](../gpu/README.md#rigid-contact-data)
+accepts only the unmodified pack and observes every tick. See the
+[physical controls](../cli/README.md#rigid-contact-fixtures) for units and
+the expected results at rest, on impact and on each side of yield.
+
 The [device program](contact/program.blood) appends five entries to the
 shared Morton broadphase. It predicts swept bounds, intersects the time
 intervals on 15 box axes and uses [GJK and EPA](contact/convex.blood)
@@ -101,6 +108,10 @@ The geometry follows [van den Bergen's treatment of convex support maps](https:/
 describe the accumulated impulse clamp. The weld criterion uses Floki's
 [combined stress law](fracture.blood), with independently computed cut
 loads in the [beam reference](reference/welds_tests.blood).
+The [Box2D contact solver](https://github.com/erincatto/box2d/blob/main/src/contact_solver.c)
+illustrates accumulated friction limits. The [Blast stress solver](https://docs.omniverse.nvidia.com/kit/docs/blast-sdk/latest/docs/api/extensions/ext_stress.html)
+distinguishes directional bond loads on a graph. Here ordered chains
+permit a direct prefix sum for each cut.
 
 ## Offline verification
 
