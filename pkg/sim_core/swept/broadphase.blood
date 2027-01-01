@@ -1,0 +1,221 @@
+namespace floki_sim_core
+
+// The heap layout is shared with the solver catalog. Metal takes only the
+// arguments of this stage. DXC reflects the same subset of the global table.
+priv const SWEEP_NAMES: [str; 14] = [
+    "", "", "", "sweep", "motion", "", "boxes", "keys", "nodes", "bounds", "counts", "pairs", "observations", "positions",
+]
+
+priv const SWEEP_TYPES: [str; 14] = [
+    "", "", "", "uint4", "uint", "", "Aabb3", "LbvhMortonKey", "LbvhNode", "uint", "uint", "BroadphasePair", "uint", "uint",
+]
+
+priv fn sweep_bindings(slots: [u64]) -> str {
+    let source = ""
+    for slot in slots {
+        let kind = if slot < 6 { "StructuredBuffer" } else { "RWStructuredBuffer" }
+        let register = if slot < 6 { "t${slot - 3}" } else { "u${slot - 6}" }
+        source.push("$kind<${SWEEP_TYPES[slot]}> ${SWEEP_NAMES[slot]} : register($register);\n")
+    }
+    source
+}
+
+priv fn sweep_kernel(metal: bool, entry: str, slots: [u64], body: str) -> str {
+    let source = ""
+    if metal {
+        source.push("kernel void $entry(\n")
+        for slot in slots {
+            let access = if slot < 6 { "const device" } else { "device" }
+            source.push("    $access ${SWEEP_TYPES[slot]}* ${SWEEP_NAMES[slot]} [[buffer($slot)]],\n")
+        }
+        source.push("    uint tid [[thread_position_in_grid]]) {\n")
+    } else {
+        source.push("[numthreads(64, 1, 1)]\nvoid $entry(uint3 lane : SV_DispatchThreadID) {\n    uint tid = lane.x;\n")
+    }
+    source.push(body)
+    source.push("\n}\n")
+    source
+}
+
+// Each item has a unique key. Its rank within the merged run equals its
+// local rank plus the count of smaller items in the other half. One global
+// dependency per level, no power-of-two padding and no cross-group spin.
+priv fn sweep_merge(metal: bool, pairs: bool) -> str {
+    let body = if pairs {
+        """
+    uint count = min(counts[0], sweep[0].y);
+    if (tid >= count) return;
+    uint capacity = sweep[0].y;
+"""
+    } else {
+        """
+    uint count = sweep[0].x;
+    if (tid >= count) return;
+    uint capacity = count;
+"""
+    }
+    body.push("\n")
+    body.push("""
+    uint width = sweep[0].z;
+    uint src = sweep[0].w;
+    uint dst = capacity - src;
+    uint start = tid & ~(2u * width - 1u);
+    uint other = (tid & width) == 0u ? start + width : start;
+    uint lo = min(other, count);
+    uint hi = min(other + width, count);
+    DATA item = TABLE[src + tid];
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1);
+        DATA pivot = TABLE[src + mid];
+        if (LESS) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint rank = start + (tid & (width - 1u)) + (lo - min(other, count));
+    TABLE[dst + rank] = item;
+""")
+    if pairs {
+        return sweep_kernel(metal, "floki_lbvh_merge_pairs", [3, 10, 11],
+            body.replace("TABLE", "pairs").replace("DATA", "BroadphasePair").replace("LESS",
+                "pivot.min_id < item.min_id || (pivot.min_id == item.min_id && pivot.max_id < item.max_id)"))
+    }
+    sweep_kernel(metal, "floki_lbvh_merge_keys", [3, 7],
+        body.replace("TABLE", "keys").replace("DATA", "LbvhMortonKey").replace("LESS", "lbvh_key_less(pivot, item)"))
+}
+
+/// Shared broadphase translation unit. boxes contains one resident swept
+/// Aabb3 per stable body. counts[1] is sticky across calls to reset.
+pub fn lbvh_source(metal: bool) -> str {
+    let source = if metal { lbvh_metal_prelude() } else { lbvh_hlsl_prelude() }
+    source.push("\n")
+    source.push(lbvh_shader_abi())
+    source.push("\n")
+    source.push(lbvh_shader_functions())
+    source.push("\n")
+    if !metal { source.push(sweep_bindings([3, 6, 7, 8, 9, 10, 11])) }
+    source.push(sweep_kernel(metal, "floki_lbvh_reset", [3, 10], """
+    if (tid != 0u) return;
+    counts[0] = 0u;
+    counts[2] += 1u;
+    counts[3] = FLOKI_FLOAT_BITS(1.0f);
+    counts[4] = counts[5] = counts[6] = 0xffffffffu;
+    counts[7] = counts[8] = counts[9] = 0u;
+    counts[10] = counts[11] = 0u;
+    counts[12] = sweep[0].x;
+    counts[13] = sweep[0].y;
+    counts[14] = counts[15] = 0u;
+"""))
+    source.push(sweep_kernel(metal, "floki_lbvh_scene", [3, 6, 10], """
+    if (tid >= sweep[0].x) return;
+    Aabb3 b = boxes[tid];
+    FLOKI_ATOMIC_MIN(counts[4], lbvh_ordered_key_f32(b.min_x));
+    FLOKI_ATOMIC_MIN(counts[5], lbvh_ordered_key_f32(b.min_y));
+    FLOKI_ATOMIC_MIN(counts[6], lbvh_ordered_key_f32(b.min_z));
+    FLOKI_ATOMIC_MAX(counts[7], lbvh_ordered_key_f32(b.max_x));
+    FLOKI_ATOMIC_MAX(counts[8], lbvh_ordered_key_f32(b.max_y));
+    FLOKI_ATOMIC_MAX(counts[9], lbvh_ordered_key_f32(b.max_z));
+"""))
+    source.push(sweep_kernel(metal, "floki_lbvh_morton", [3, 6, 7, 10], """
+    if (tid >= sweep[0].x) return;
+    Aabb3 b = boxes[tid];
+    float x = lbvh_key_f32(counts[4]);
+    float y = lbvh_key_f32(counts[5]);
+    float z = lbvh_key_f32(counts[6]);
+    uint qx = lbvh_quantize_axis(0.5f * (b.min_x + b.max_x), x, lbvh_key_f32(counts[7]) - x);
+    uint qy = lbvh_quantize_axis(0.5f * (b.min_y + b.max_y), y, lbvh_key_f32(counts[8]) - y);
+    uint qz = lbvh_quantize_axis(0.5f * (b.min_z + b.max_z), z, lbvh_key_f32(counts[9]) - z);
+    FLOKI_U64 code = lbvh_morton3_encode(qx, qy, qz);
+    LbvhMortonKey k;
+    k.code_lo = (uint)code;
+    k.code_hi = (uint)(code >> 32);
+    k.index = tid;
+    k.body_id = b.body_id;
+    keys[sweep[0].z + tid] = k;
+"""))
+    source.push(sweep_merge(metal, false))
+    source.push(sweep_kernel(metal, "floki_lbvh_build", [3, 6, 7, 8, 9], """
+    uint count = sweep[0].x;
+    if (tid >= 2u * count - 1u) return;
+    bool internal_node = tid < count - 1u;
+    uint rank = internal_node ? 0u : (tid - (count - 1u));
+    LbvhLeafRange range;
+    range.lo = rank;
+    range.hi = rank;
+    if (internal_node) range = lbvh_boundary_range(keys, count, tid);
+    LbvhRangePos pos = lbvh_locate_range(keys, count, range.lo, range.hi);
+    LbvhNode n;
+    n.kind = internal_node ? LBVH_NODE_INTERNAL : LBVH_NODE_LEAF;
+    n.left = internal_node ? pos.index + 1u : LBVH_NODE_NONE;
+    n.right = internal_node ? pos.index + 2u * (tid + 1u - range.lo) : LBVH_NODE_NONE;
+    n.parent = pos.parent;
+    n.subtree_leaves = range.hi - range.lo + 1u;
+    n.skip = pos.index + 2u * n.subtree_leaves - 1u;
+    n.leaf_index = internal_node ? LBVH_NODE_NONE : keys[rank].index;
+    n.pad = 0u;
+    nodes[pos.index] = n;
+    if (internal_node) {
+        lbvh_clear_internal_bounds(bounds, pos.index);
+    } else {
+        lbvh_write_leaf_bounds(bounds, pos.index, boxes[n.leaf_index]);
+        // Word six is a separate inverse map. No bound writer touches it.
+        bounds[n.leaf_index * 8u + 6u] = pos.index;
+    }
+"""))
+    source.push(sweep_kernel(metal, "floki_lbvh_refit", [3, 8, 9], """
+    if (tid >= sweep[0].x) return;
+    uint leaf = bounds[tid * 8u + 6u];
+    uint base = leaf * 8u;
+    uint parent = nodes[leaf].parent;
+    while (parent != LBVH_NODE_NONE) {
+        lbvh_refit_merge(bounds, parent, bounds[base], bounds[base+1u], bounds[base+2u],
+            bounds[base+3u], bounds[base+4u], bounds[base+5u]);
+        parent = nodes[parent].parent;
+    }
+"""))
+    source.push(sweep_kernel(metal, "floki_lbvh_pair_search", [3, 6, 8, 9, 10, 11], """
+    if (tid >= sweep[0].x) return;
+    uint leaf = bounds[tid * 8u + 6u];
+    Aabb3 a = boxes[tid];
+    uint node = 0u;
+    while (node < 2u * sweep[0].x - 1u) {
+        LbvhNode n = nodes[node];
+        if (!lbvh_bounds_overlap(bounds, node, leaf)) {
+            node = n.skip;
+            continue;
+        }
+        if (n.kind == LBVH_NODE_INTERNAL) {
+            node = n.left;
+            continue;
+        }
+        Aabb3 b = boxes[n.leaf_index];
+        if (a.body_id < b.body_id) {
+            uint slot;
+            FLOKI_ATOMIC_ADD_TO(slot, counts[0], 1u);
+            if (slot >= sweep[0].y) {
+                FLOKI_FAULT(counts, 1u);
+                return;
+            }
+            BroadphasePair p;
+            p.min_id = a.body_id;
+            p.max_id = b.body_id;
+            p.channel_a = a.channel_mask;
+            p.channel_b = b.channel_mask;
+            pairs[sweep[0].w + slot] = p;
+        }
+        node = n.skip;
+    }
+    uint old_count;
+    FLOKI_ATOMIC_ADD_TO(old_count, counts[10], 1u);
+"""))
+    source.push(sweep_merge(metal, true))
+    source.push(sweep_kernel(metal, "floki_lbvh_publish", [3, 10, 11], """
+    uint capacity = sweep[0].y;
+    if (tid >= capacity) return;
+    BroadphasePair empty_pair;
+    empty_pair.min_id = empty_pair.max_id = 0xffffffffu;
+    empty_pair.channel_a = empty_pair.channel_b = 0xffffffffu;
+    if (tid >= counts[0]) pairs[tid] = empty_pair;
+    pairs[capacity + tid] = empty_pair;
+    if (tid == 0u) counts[14] = counts[2];
+"""))
+    source
+}
