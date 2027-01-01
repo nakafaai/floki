@@ -130,7 +130,7 @@ Hardware commands require explicit opt-in. See the [device guide](pkg/cli/README
 
 ## Architecture
 
-The [workspace](workspace.blood) lists 50 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 212 direct dependency grants and runs 19 negative controls. The [source policy](docs/source-boundary.md) pins 56 reviewed files, including every manifest, the lock and the standalone shader builder.
+The [workspace](workspace.blood) lists 50 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 212 direct dependency grants and runs 19 negative controls. The [source policy](docs/source-boundary.md) pins 59 reviewed files, including every workspace manifest, the lock, the shader builder and the standalone Metal client.
 
 The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio.
 
@@ -160,7 +160,7 @@ The [desktop export checks](.github/workflows/full.yml) build a native starter o
 
 ### Development
 
-The [workspace validation job](.github/workflows/full.yml) creates a standalone film from the candidate Git commit. It resolves the complete dependency graph and runs the generated direction tests without a device. Native rendering requires its own platform checks.
+The [standalone Metal client](pkg/film_metal/README.md#verify-a-standalone-client) checks Git access to the typed renderer and tests exact HD pixels on an authorized Apple silicon device. The [workspace validation job](.github/workflows/full.yml) creates a standalone film from the candidate Git commit. It resolves the complete dependency graph and runs the generated direction tests without a device. Native rendering requires its own platform checks.
 
 To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
 

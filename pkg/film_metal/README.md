@@ -31,6 +31,30 @@ provide { floki_metal.PassHost } {
 
 Propagate `floki_pass.MetalError` or handle it at the entry point. Run `blood --frozen check` and `blood --frozen --read-only-store build -o exposure`. Run `MTL_DEBUG_LAYER=1 ./exposure` on the authorized Mac. This API returns frame data to the caller. The [DXR film starter](../cli/README.md#scaffold-check-and-build-a-blood-film-project) also uses raw device operations for capture and encoding and has a different dependency graph.
 
+## Verify a standalone client
+
+From the repository root, use the [Blood client generator](../../scripts/metal_client.blood) to place the [HD example](../../examples/metal/main.blood) and [tests](../../examples/metal/frame_tests.blood) outside the workspace. Use a published Git commit and a fresh destination. The generator copies only the example sources and writes the package manifest and lint settings. Blood fetches the libraries from Git.
+
+```sh
+client="$(mktemp -d)/exposure"
+blood --frozen run scripts/metal_client.blood --dev -- "$client" "$(git rev-parse HEAD)"
+cd "$client"
+blood pkg lock
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store test --engine native --skip-tag hardware
+blood --frozen --read-only-store build --dev -o exposure
+```
+
+The test above passes disabled options and expects `MetalError.Disabled`. CI also builds the external executable on macOS without running it. Only on an authorized Apple silicon device with ray tracing, run the following hardware checks.
+
+```sh
+MTL_DEBUG_LAYER=1 ./exposure
+MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test --engine native --guard --tag hardware --show-output
+```
+
+Expect exit code zero. The [measured frame](../../docs/adr/0008-film-runtime-show-boundary.md#implementation-status) uses two full-gate planes. At column 713 the foreground covers two lanes. The saved plate splits the draws, so the background must preserve those lanes. The client checks every pixel and parent ID, the three-pixel probe and all sample counts. The program reports the registry, GPU durations, readback time and peak accounted bytes in development builds.
+
 ## Check a kernel
 
 On Apple silicon, [`MetalKernel.check`](compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_pass.MetalOptions` with `allow_hardware: true` and provide the [typed compiler](../metal/README.md) bundle `floki_metal.Compiler`. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
