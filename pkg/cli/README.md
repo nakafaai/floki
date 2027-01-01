@@ -25,13 +25,16 @@ floki film new starter
 cd starter
 blood pkg lock
 blood pkg fetch
+blood --frozen check show
 blood --frozen test show --engine native
 floki film check .
 floki film build .
 out/film.exe --lint
 ```
 
-`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the full commit pinned in both generated manifests. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. The host commands accept only the [CLI's own pin](film/scaffold.blood). To migrate a project, create a fresh starter with the new CLI and bring over the authored show sources.
+`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for every Floki dependency in both generated manifests. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own pin](film/scaffold.blood).
+
+Use the CLI that created the project to reproduce a build. To adopt a newer SDK, create a fresh starter with the new CLI, copy only the authored show sources and tests into `show/`, then generate a new lock and run the checks above. The pinned host includes [streaming MOV delivery](../../docs/mux.md#stream-a-camera) and [offline delivery verification](../film_host/README.md). The show keeps `caps: []` and has no FFI grants.
 
 Keep `workspace.blood`, both package manifests and `film/main.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. The [SDK builder](film/sdk.blood) rejects extra host sources, nested manifests, links and capability changes. Run only trusted projects and binaries.
 
