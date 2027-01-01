@@ -1,6 +1,8 @@
 namespace floki_cli
 
 priv const GAME_AUDIO_TICKS: u64 = floki_title.TITLE_TICK_HZ / 10
+priv const GAME_AUDIO_FRAMES: u64 = GAME_AUDIO_TICKS * floki_title.SAMPLES_PER_TICK
+priv const GAME_LEAD_FRAMES: u64 = floki_title.TITLE_AUDIO_HZ / 30
 priv const GAME_AUDIO_TIMEOUT_NS: u64 = 2_000_000_000
 
 // Accumulate fractional ticks without rounding each interval separately.
@@ -17,17 +19,17 @@ priv fn game_ticks_due(mut pacer: GamePacer, now: u64, room: u64) -> u64 fails {
     let elapsed = now - last
     if elapsed > (std.u64.MAX - pacer.fraction) / floki_title.TITLE_TICK_HZ { fail .OutOfRange }
     let scaled = elapsed * floki_title.TITLE_TICK_HZ + pacer.fraction
-    let ticks = std.num.min(scaled / 1000000000, room)
-    pacer.fraction = scaled - ticks * 1000000000
+    // Keep at most a quarter second of unsimulated wall time. Slow the
+    // game under sustained load without skipping an input or a title tick.
+    let due = std.num.min(scaled / 1000000000, floki_title.TITLE_TICK_HZ / 4)
+    let ticks = std.num.min(due, room)
+    pacer.fraction = (due - ticks) * 1000000000 + scaled % 1000000000
     pacer.last = .Some(now)
     ticks
 }
 
 // Keep absolute title samples separate from the resettable WASAPI counters.
 // The host takes one reading per transfer, including empty queue service.
-@derive(Copy)
-priv enum GameAudioAction { Submit, Observe, Reset }
-
 priv fn game_silent_clock() -> floki_gpu.DesktopAudioClock {
     floki_gpu.DesktopAudioClock { submitted: 0, committed: 0, lead: 0, padding: 0, queued: 0 }
 }
@@ -66,17 +68,20 @@ priv fn GameTimeline.transfer(mut line: GameTimeline, clock: floki_gpu.DesktopAu
     }
     let floor = line.consumed
     if clock.lead > prior.lead {
-        if clock.committed == prior.committed || engine < prior.committed + prior.lead {
+        if clock.committed == prior.committed || engine < prior.committed + prior.lead ||
+            clock.lead - prior.lead > GAME_LEAD_FRAMES {
             fail .Invalid { field: "game.audio.lead" }
         }
         floor = line.epoch + prior.committed
-        if prior.committed != 0 { line.recoveries += 1 }
     }
+    let title = engine - std.num.min(engine, clock.lead)
+    let played = std.num.max(floor, line.epoch + title)
+    if end_sample - played > GAME_AUDIO_FRAMES { fail .Invalid { field: "game.audio.drift" } }
+    if clock.lead > prior.lead && prior.committed != 0 { line.recoveries += 1 }
     if engine > line.engine { line.blocked_ns = .None }
     line.engine = engine
     line.audio = clock
-    let title = engine - std.num.min(engine, clock.lead)
-    line.consumed = std.num.max(floor, line.epoch + title)
+    line.consumed = played
 }
 
 priv fn game_timeline_service(mut line: GameTimeline, clock: floki_gpu.DesktopAudioClock)
@@ -87,18 +92,23 @@ priv fn game_timeline_service(mut line: GameTimeline, clock: floki_gpu.DesktopAu
 
 // Tick zero has a picture but no PCM. Every subsequent reply must advance
 // exactly one absolute interval, even across a reset or several repaints.
-priv fn game_timeline_frame(
-    mut line: GameTimeline, obs: floki_player.Observation, pcm: [f32], clock: floki_gpu.DesktopAudioClock,
-) fails { floki_core.FlokiError } {
+priv fn game_interval(line: GameTimeline, obs: floki_player.Observation, pcm: [f32])
+    -> u64 fails { floki_core.FlokiError } {
     let expected = match line.tick { .None => 0, .Some(tick) => tick + 1 }
     let frames = if expected == 0 { 0 } else { floki_title.SAMPLES_PER_TICK }
     if expected > floki_title.MAX_TRACE_TICKS || obs.tick != expected || obs.first_sample != line.end_sample ||
         obs.samples != frames || pcm.len() != 2 * frames {
         fail .Invalid { field: "game.probe.interval" }
     }
-    let end = expected * floki_title.SAMPLES_PER_TICK
+    expected * floki_title.SAMPLES_PER_TICK
+}
+
+priv fn game_timeline_frame(
+    mut line: GameTimeline, obs: floki_player.Observation, pcm: [f32], clock: floki_gpu.DesktopAudioClock,
+) fails { floki_core.FlokiError } {
+    let end = game_interval(line, obs, pcm)?
     line.transfer(clock, end)?
-    line.tick = .Some(expected)
+    line.tick = .Some(obs.tick)
     line.end_sample = end
 }
 
@@ -116,16 +126,16 @@ priv fn game_timeline_present(
     line.end_ns = end
 }
 
-// A reset discards the old queue. Follow the next absolute title interval
-// without replaying it or crediting discarded samples to the audio engine.
+// The replacement endpoint starts at the last confirmed title playhead.
+// The window retains the suffix up to end_sample, including partial ticks.
 priv fn game_timeline_pause(mut line: GameTimeline, reset: floki_gpu.DesktopAudioClock)
     fails { floki_core.FlokiError } {
     if reset != game_silent_clock() { fail .Invalid { field: "game.audio.reset" } }
     line.pacer.last = .None
-    line.epoch = line.end_sample
+    line.pacer.fraction %= 1000000000
+    line.epoch = line.consumed
     line.audio = reset
     line.engine = 0
-    line.consumed = line.epoch
     line.blocked_ns = .None
 }
 
@@ -134,8 +144,7 @@ priv fn game_timeline_pause(mut line: GameTimeline, reset: floki_gpu.DesktopAudi
 priv fn game_timeline_due(mut line: GameTimeline, now: u64) -> u64 fails { floki_core.FlokiError } {
     if now < line.end_ns { fail .Invalid { field: "game.clock" } }
     let remaining = line.end_sample - line.consumed
-    let packet = GAME_AUDIO_TICKS * floki_title.SAMPLES_PER_TICK
-    let room = (packet - std.num.min(packet, remaining)) / floki_title.SAMPLES_PER_TICK
+    let room = (GAME_AUDIO_FRAMES - remaining) / floki_title.SAMPLES_PER_TICK
     if room == 0 {
         let blocked = line.blocked_ns ?? now
         if now < blocked || now - blocked >= GAME_AUDIO_TIMEOUT_NS { fail .Invalid { field: "game.audio.stalled" } }
