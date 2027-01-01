@@ -6,6 +6,28 @@ Collect the fitted primitive ranges, then call [Vis3dScene.bind_surfaces](../vis
 
 Run `blood --frozen test pkg/ink pkg/visibility` for the CPU contract. Device validation requires a renderer with a leased hardware backend.
 
+## Light a surface in world space
+
+Give [PointLamp](shading/illumination.blood) a centre and radius in metres. Use the same axes and scale for the receiver. Its outward normal can have any nonzero length. Supply visibility from the path between the receiver and the lamp, once per sample. Zero blocks the direct path. Indirect light and camera exposure belong to separate steps.
+
+```blood
+let lamp = floki_ink.PointLamp { position_m: math.Vec3.Y, power: 12.0, radius_m: 0.03 }
+let hit = lamp.sample(math.Vec3.ZERO, math.Vec3.Y, floki_core.Unit01.one())
+let optics = floki_ink.SurfaceOptics { ior: 1.5, transmission: floki_core.Unit01.zero() }
+let response = optics.response(hit.cosine)
+let light = floki_ink.LightSpace.Linear709.dark()
+let source = floki_ink.ColorLin.from_hex(0xffcc88)
+let sum = light.add(source, hit.weight * response.diffuse_gain())
+```
+
+For a pattern, repeat the last addition on the running [linear sum](shading/incident.blood) for each lamp, using that lamp's own hit and response. Multiply the resulting `.Linear` channels by the linear pigment at the same surface point once. For a solid [ArtMaterial](shading/material.blood), use `light.add(source, hit.weight)` instead and pass the `.Linear` value to `material.diffuse_radiance(incident, response)` for each lamp. That method includes both the diffuse gain and the primary pigment. Sum radiance before exposure, roll-off and sRGB encoding.
+
+The lamp emits total isotropic power per unit linear source channel. Its weight is `power * visibility * max(N.L, 0) / (4 * pi * max(distance², radius²))` for unit directions. Doubling distance outside the radius divides irradiance by four. The radius bounds close samples without setting a far cutoff. Zero radius gives an ideal point. Coincident points, degenerate normals and invalid lamp inputs give zero weight. The weight saturates at the largest finite `f32` on overflow.
+
+Use the ratio of transmitted to incident refractive index for `ior`. Fresnel reflection reserves the specular share. Of the remainder, `transmission` passes through, and the pigment reflects a fraction of the diffuse share and absorbs the rest. The diffuse gain includes the Lambertian factor `1 / pi`. Set transmission to zero for an opaque substrate or one for a clear interface. Keep canvas coverage, material names and `sheer` independent of those coefficients. The split describes one interface. It does not trace reflected or refracted rays.
+
+The model follows [PBRT point lights](https://pbr-book.org/4ed/Light_Sources/Point_Lights), [dielectric reflection and transmission](https://pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission), [diffuse reflection](https://pbr-book.org/4ed/Reflection_Models/Diffuse_Reflection) and [Filament's finite punctual lights](https://google.github.io/filament/main/filament.html#punctual-lights). Run the [CPU examples and energy checks](shading/illumination_tests.blood) with `blood --frozen test pkg/ink/shading`.
+
 ## GPU execution
 
 Pass a [probe](../visibility/evidence.blood) as the optional third argument to `Coverage.new(scene, paths, probe)` for per-path masks. The default records only the four witnesses per pixel. The constructor writes the [version 1 evidence header](../visibility/README.md#read-four-samples-per-pixel) before the path directory. Reserve `Evidence.word_count()` words for the proof, followed by any color history. Use the same packet for both passes.
