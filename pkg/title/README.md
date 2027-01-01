@@ -2,7 +2,7 @@
 
 [`floki_title`](package.blood) defines the game plan, exact tick schedule, scene data, action log, state trace and offline verification contracts. It depends only on `floki_core` and declares `caps: []`. Files, terminal I/O and process execution belong to the [player](../player/README.md) and [CLI](../cli/README.md#plan-run-replay-and-package-a-game-scaffold).
 
-A title is a separate Blood workspace. Keep its levels, action meanings and state transitions in the consumer's rules package. The [generated adapter](../cli/game/scaffold.blood) implements [`floki_player.Rules`](../player/rules.blood) and calls `floki_player.play(rules.title(), create)` from `game.main`. Its separate `game.main --emit-plan` invocation writes a binary snapshot of the same specification.
+A title is a separate Blood workspace. Keep its levels, action meanings and state transitions in the consumer's rules package. The [generated adapter](../cli/game/scaffold.blood) implements [`floki_player.Rules`](../player/rules.blood) and calls `floki_player.play(rules.title(), rules.resources(), create)` from `game.main`. Its separate `game.main --emit-plan` invocation writes a binary snapshot of the same specification.
 
 ## Define and validate a plan
 
@@ -16,6 +16,12 @@ A title is a separate Blood workspace. Keep its levels, action meanings and stat
 | [`ContentBinding`](content.blood) | Unique nonblank `id`, `kind`, nonblank lookup `key` and a 64-digit lowercase hexadecimal `sha256`. Kinds cover worlds, meshes, textures, audio, scripts, saves and shaders. |
 
 [`TitleSpec.encode_plan()`](plan_codec.blood) writes `FLKPLAN1`, a little-endian `u32` schema and the fields in declaration order. UTF-8 byte lengths and list counts are little-endian `u64` values. `TitleSpec.decode_plan(bytes)?` consumes exactly one current record, at most 16 MiB. Decoding checks the representation. Validation checks the values. `plan_digest()` hashes the exact encoded bytes with SHA-256. `ContentLedger.digest()` hashes the `FLKCONT1` domain, schema and ordered bindings.
+
+### Supply resources before play
+
+Declare one [Resource](resources/verify.blood) for each content binding. Provide the same ID, key and kind, the exact source bytes and any prerequisite IDs in `requires_ids`. Procedural games with no content bindings supply an empty list. The [player](../player/session.blood) verifies the complete set and rejects missing or duplicate entries, digest mismatches, unresolved prerequisites and cycles before creating the state. Resource order is independent of declaration order. Identify resources by ID in the factory.
+
+For a world, encode a [LevelDocument](level/scene.blood) with `doc.encode_level()?` and hash those bytes. The level ID, world key and digest must match the corresponding level and binding. World validation decodes and cooks the document. Other kinds are checked for their declared kind and digest. Use the appropriate asset decoder to validate the payload format.
 
 ### Example
 
@@ -44,7 +50,7 @@ The [schedule](schedule.blood) uses 240 simulation ticks per second and 48,000 s
 [`simulation_identity(spec, level, seed)`](trace.blood) validates the plan and returns BLAKE3 over `FLKSMID1`, the 64-byte plan digest in hexadecimal, the zero-based level index and the effective seed. Both integers are little-endian `u64` values. Reuse this identity when decoding the input and state trace.
 
 - [`ActionLog`](input/actions.blood) records `ActionEvent { tick: u64, action: u32, value: i32 }`. Use nonzero IDs and strictly increasing `(tick, action)` pairs. `next_tick(tick)?` borrows the batch and rejects repeated ticks or skipped pending events without advancing. `at(tick)` is independent of playback. `rewind()` resets the cursor.
-- [`SimulationTrace`](trace.blood) stores one 32-byte state digest after each tick, including ticks without input. Implement `Rules.step` for the transition, `Rules.digest` for a stable BLAKE3 over all gameplay-relevant state and `Rules.describe` for the interactive text display. The player supplies the level index and seed to the state factory.
+- [`SimulationTrace`](trace.blood) stores one 32-byte state digest after each tick, including ticks without input. Implement `Rules.step` for the transition, `Rules.digest` for a stable BLAKE3 over all gameplay-relevant state and `Rules.describe` for the interactive text display. The player supplies the level index, seed and verified resource list to the state factory.
 - `trace.first_mismatch(other)` returns the first unequal or missing tick, zero for different identities, or `.None` on agreement. Equality only covers what the title includes in its digest.
 
 The binary action log (`FACT`) and trace (`FTRC`) each start with four magic bytes, a little-endian `u32` version, a little-endian `u64` count and the 32-byte simulation identity. Each permits at most 1,048,576 records. An event occupies 16 bytes and a state digest occupies 32. Each section ends with a BLAKE3 checksum of all preceding bytes in that section.
