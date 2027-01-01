@@ -91,6 +91,21 @@ between knots. A vessel with an empty interior needs its inner surface
 modeled separately. The [controls](turned/solid_tests.blood) check a
 cylinder, a polynomial taper with a closed-form integral and invalid spans.
 
+Use `part.against_post(other, travel_m, tolerance_m)?` for another
+upright part, or `part.against_box(board, travel_m, tolerance_m)?` for
+an upright solid board. The part translates horizontally. Zero travel
+tests a still. For a swinging panel use
+`part.against_leaf(board, arc, tolerance_m)?`. Only the leaf moves.
+Reject tilted panels and pass individual boards for openings.
+
+The return value retains the two piece IDs, motion fraction and station
+heights in world metres. Read `lower_m` for clearance. A positive lower
+bound proves separation. A negative `witness_m` proves intrusion. A bracket
+containing zero leaves the sign unresolved. In penetration, the shared
+section records the smaller of radial interference and vertical escape,
+which is a contact test only. See the [section](turned/clearance.blood)
+and [motion](turned/stock.blood) queries.
+
 ## Check moving limbs and a grip
 
 Use the [chain queries](contact/articulation/chains.blood) when individual shoulder, elbow, wrist, palm or seated body pieces follow different paths. Build each `MovingSegment` from a unique `PieceId { owner, piece }` and a [SegmentMotion](contact/sweep.blood) with two actual tapered poses. An owner is nonzero. Piece zero is valid. Both lists share one time fraction. Use one-element slices to inspect a particular pair.
