@@ -104,6 +104,8 @@ floki game play .
 
 Review and commit the consumer's `package.lock`. Edit the [starter](game/scaffold.blood) title, levels and movement in `rules/src/level.blood`. Run `blood --frozen test rules` to check the movement boundary. The executable adapter in `game/main.blood` passes that state to [the player](../player/README.md).
 
+Implement `Session.present` to supply the [picture, HUD and stereo samples](../player/README.md#drive-a-host). After building, run `floki game agent .` and send `frame`, `step_frame 1 1` and `quit` on separate lines. The starter moves one marker along a track. The first frame covers zero samples. The next covers 200 silent stereo frames. The title needs no device permissions.
+
 The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`. Keep links, native sources, foreign declarations and JSON files out of the project. The [scanner](game/source.blood) checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations. Use only a trusted workspace and review dependencies before executing code.
 
 | Command | What it does |
