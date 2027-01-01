@@ -18,6 +18,12 @@ Keep the title in a separate Blood workspace with its own `package.lock`. The [s
 - [`floki_player`](../../pkg/player/package.blood) depends on `floki_core` and `floki_title`. It uses filesystem, standard I/O and environment capabilities. Its [rules interface](../../pkg/player/rules.blood) separates state transitions, state digests and text descriptions. The [session driver](../../pkg/player/session.blood) uses the same factory and step function for interactive and recorded sessions.
 - [`floki_game`](../../pkg/game/README.md) remains a gameplay library. The [desktop host](../../pkg/host/README.md) supplies independent host and packet functionality. Neither determines the starter's gameplay.
 
+### Keep native authority at the app boundary
+
+The CLI generates one [fixed package](../../pkg/cli/game/native/bridge.blood) with four exports. Its capability ceiling matches the game entry's filesystem, standard streams and environment grants. The exported functions require no effects. The rules package has no grants. The app owns the event loop, display and audio. The player's [native session](../../pkg/player/README.md#embed-a-native-session) and stream command share input validation, simulation and frame encoding. The bridge gives the host a thread-local token and copies the frame into caller storage. It exposes no reference to title state.
+
+The executable and bridge are separate roots. Both depend on the title's `playable` session, so no library imports an executable with an effectful main. Source verification admits the two generated bridge files together and includes their exact bytes in the build identity. A changed grant or extra module invalidates the package. Desktop executables, the WASI command, Android shared libraries and iOS archives have separate output paths and receipts. Only desktop receipts can supply the desktop packager.
+
 ### Execute trusted workspaces explicitly
 
 The [CLI](../../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) separates commands that invoke the toolchain or run a title from operations on existing files. The former require a trusted directory. A frozen lock constrains dependency resolution. It does not sandbox a consumer's code.

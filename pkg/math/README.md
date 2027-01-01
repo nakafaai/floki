@@ -104,6 +104,12 @@ when the first span lies far from the other part. The search still checks
 the curved profile for a closer shoulder. The [rail and hinge tests](turned/stock_tests.blood)
 cover a translating post, a cap joint and a panel swinging in both directions.
 
+For two curved spans, the widest disks can sit far from the closest
+heights. Projecting each cubic onto a common direction bounds the
+distance while accounting for both radius and height at each station.
+The [shoulder tests](turned/clearance_tests.blood) check an analytic
+gap at two interior stations and repeat a moving pair in reverse order.
+
 The return value retains the two piece IDs, motion fraction and station
 heights in world metres. Read `lower_m` for clearance. A positive lower
 bound proves separation. A negative `witness_m` proves intrusion. A bracket
