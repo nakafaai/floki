@@ -4,6 +4,8 @@
 
 It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std.Unsafe`, building directly on `abi`, `floki_core`, `floki_math`, `floki_sim_core` (IPC barrier, swept-CCD broadphase, and two-way momentum coupling ledger), and `floki_cloth_xpbd` (0-ULP fast mode) with zero solver duplication.
 
+For real-time cloth, `ClothMode.FastXpbd0Ulp` calls the shared XPBD solver. Use `ClothMode.HeroBarrierIpc` when a shot needs barrier contact. The [cloth tests](ipc_cloth_tests.blood) show how adjacent seams share vertices and loads.
+
 ## Embed a closed surface
 
 Start with an outward-facing [triangle surface](cell/surface.blood). Each shell must close around every vertex. The volume calculation checks indices and orientation before summing signed volumes around a local origin. [Cover the mesh](cell/lattice.blood) with cubic cells and select one to eight samples per axis. The limit of 128 cells on each axis and two million cells in total includes padding.

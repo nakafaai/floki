@@ -154,7 +154,7 @@ flowchart TD
   subgraph hosts["Host Edge and Downstream Consumers"]
     t_cli["cli: commands, floki help, JSON fix hints, stdio MCP, farm sharding"]
     t_desk["desktop: interactive player"]
-    t_studio["nakafaai/neneksukahati (external via package.lock)"]
+    t_neneksukahati["nakafaai/neneksukahati (external via package.lock)"]
   end
 
   t_core --> t_math
@@ -197,8 +197,8 @@ flowchart TD
   t_verify --> t_cli
   t_cli --> t_desk
 
-  t_vis -. "package.lock" .-> t_studio
-  t_cloth -. "package.lock" .-> t_studio
+  t_vis -. "package.lock" .-> t_neneksukahati
+  t_cloth -. "package.lock" .-> t_neneksukahati
 ```
 
 ## Considered Options
