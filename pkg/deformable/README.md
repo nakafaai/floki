@@ -53,6 +53,8 @@ After the backend verifies the completion, [PressSolid.observe](press/observatio
 
 These two trials have their own acceptance tests. The larger S01 through S59 results in the [device matrix](../../docs/benchmarks.md) use the separate tetrahedral dynamics recipe. The [960-tick sliding gallery](../cli/showcase_tile_press.blood) uses a narrower specimen and different boundary conditions.
 
+The [CPU time step comparison](press/compression_tests.blood) repeats the 50 mm gap trial in 101, 202 and 404 steps. The initial open interval, both ramps and the hold keep their physical durations. At every original sample the commanded platen heights must agree exactly. Each run checks energy descent, positive determinants, compression, volume and rebound with at most 24 sweeps per step.
+
 ## Resolve thin moving obstacles
 
 [Impact sheets](impact.blood) keep two material coordinates fixed and solve transverse displacement under tension. Test the triangle sweep across the entire step. Both endpoints can be clear even when the tool passed through the sheet. The [device kernels](impact_kernels.blood) read the preceding displacements, velocities and reactions and return one ordered record for every site.
@@ -76,6 +78,8 @@ Build [bending hinges](bend/hinges.blood) from oriented triangle pairs with mate
 [Strand packing](hair/layout.blood) sorts by decreasing segment count with input order breaking ties. Supply root targets in original input order. The [binary64 reference](hair/reference.blood) projects stretch, shear, bend and twist, clamps against skin planes and applies Coulomb impulses to neighboring lanes. That adjacency models a bundle with known neighbors.
 
 The [flat stiffness product](bend/kernels.blood) subtracts the first corner's probe vector before applying the inverse altitudes. This cancels a shared translation before rounding the weighted terms. For rotation increments up to one radian the [strand kernel](hair/kernels.blood) evaluates the cosine and normalized sine of the half angle through eighth order. Small corrections then remain proportional to the rotation vector without dividing by its length.
+
+The [strand time step tests](../cli/fabric/refinement_tests.blood) use one, two and four substeps per 240 Hz tick. A single clamped segment with no drag or damping isolates transverse shear. Each of the 12 projections per substep scales the tip displacement by `1 / (1 + k Δt² / (m L²))` for tip mass m, length L and shear stiffness k. The test compares the tip at 3/240 s with the small-step limit of that scheme. A separate driven wet bundle checks root attachment, frame normalization and skin clearance at every tick. Run both with the [CPU time step checks](../cli/README.md#compare-cpu-time-steps).
 
 ### Upload a fabric solve
 
