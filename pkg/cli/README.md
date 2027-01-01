@@ -295,6 +295,29 @@ The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
 
+## Verify cloth and strand operations
+
+[Fabric plan tests](fabric/plan_tests.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
+
+```sh
+blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/fabric
+blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/fabric/device_tests.blood
+```
+
+The [binary64 readers](fabric/parity_tests.blood) run after device completion. The [hardware test](fabric/device_tests.blood) prints the plan digest, queue timeline, completed fence, readback digest and measured errors. It rejects missing barriers and stale observations with recomputed hashes. Each small case also changes a finite field while keeping the receipt valid, then requires the independent physical reader to reject it.
+
+| Test | Acceptance condition |
+| --- | --- |
+| Flat and curved bends | Energy decreases, pins remain fixed and position error stays within 1 µm. Compare gradients and matrix products before the last update. |
+| [Cylinder and pure twist](fabric/refinement_tests.blood) | At spacings 0.25, 0.125 and 0.0625 m, compare the normal jump per metre to `2 sin(h/2)/h` and the projected twist rate to `2 asin(h/2)/h`. Each must agree within 0.000001. Halving the spacing must reduce the error from unit curvature or unit twist by a factor between 3.9 and 4.1. |
+| Winding and projection | At the exterior probe, reducing the opening parameter from 0.97 to 0.1 replaces a partial dipole with exact triangles. The absolute error must lie between 0.012 and 0.013 on the coarse pass and stay below 0.000002 on the refined pass. Compare every projected point within 1 µm. |
+| Transverse crossing | With both forces disabled the crossing remains 2 m. Check positions within 20 µm at 12 and 24 active sweeps. Require a final crossing shorter than 1.7 m. |
+| [Strand controls](fabric/controls_tests.blood) | Compare every tick of a three-tick bundle with friction and wet mass independently disabled. Position component error must stay within 2 µm. Check velocities, frame components and angular velocities separately. |
+
+The scale trials compare one bending sweep on 60,000 vertices and one tick on 100,000 short strands against binary64 results. These trials measure separate operators. A gravity drape trajectory and a coupled solve require separate experiments.
+
+The [14 trials](fabric/fixtures_tests.blood) use 244 dispatches across four operations. For a device result, check the plan and readback digests, the fence, each dispatch interval and the physical errors on the selected backend. A queue counter without a calibrated host mapping can establish ordering within a submission. It cannot place that submission on a host timeline. [ADR 0004](../../docs/adr/0004-gpu-unified-physics.md#evidence) qualifies D3D12 and Metal independently.
+
 ## Measure film scene preparation
 
 The [host benchmarks](film/scene_bench.blood) time Cinder scene construction, Rainlight foliage generation and Spindrift crest preparation without opening a device. Timing stays in `floki_cli` so renderer consumers can build scenes without the benchmark harness.
