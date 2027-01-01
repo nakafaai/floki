@@ -1,0 +1,190 @@
+namespace floki_gpu
+
+// Walk an axis in either direction. On a tile boundary the opposite
+// coordinate is seven cells away in the physically adjacent tile.
+priv fn sparse_face(tiles: [u8], i: u64, axis: u64, positive: bool) -> Option<u64> {
+    let stride: u64 = match axis { 0 => 1, 1 => 8, _ => 64 }
+    let position = (i / stride) % 8
+    if positive && position != 7 { return .Some(i + stride) }
+    if !positive && position != 0 { return .Some(i - stride) }
+    let link = 2 * axis + (if positive { 1u64 } else { 0u64 })
+    let bits = solver_word(tiles, 10 * (i / 512) + 8 + link / 3)
+    let neighbor = (bits >> (10 * (link % 3))) & 1023
+    if neighbor >= tiles.len / 40 { return .None }
+    let base = neighbor * 512 + i % 512
+    .Some(if positive { base - 7 * stride } else { base + 7 * stride })
+}
+
+priv fn sparse_projection(tiles: [u8], nodes: [u8], fine: [u8]) fails { SolverError } {
+    if fine.len != nodes.len / 2 || !dx_compute_finite(fine) { fail .Readback }
+    let initial = 0.0
+    let residual = 0.0
+    let divergence = 0.0
+    let occupied = 0u64
+    for i in 0..nodes.len / 32 {
+        let active = dx_compute_float(nodes, 8 * i + 3) > 0.0
+        let rhs = dx_compute_float(fine, 4 * i)
+        let pressure = dx_compute_float(fine, 4 * i + 1)
+        let weight = dx_compute_float(fine, 4 * i + 2)
+        if !active {
+            if rhs != 0.0 || pressure != 0.0 || weight != 0.0 || dx_compute_float(fine, 4 * i + 3) != 0.0 {
+                fail .Readback
+            }
+        }
+        let shell = false
+        let before = 0.0
+        let after = 0.0
+        let laplacian = 0.0
+        for axis in 0..3 {
+            // The component at i lives on its negative face. Validate
+            // this write even when neither adjacent cell carries mass.
+            let prev = match sparse_face(tiles, i, axis, false) {
+                .Some(j) => {
+                    if dx_compute_float(nodes, 8 * j + 3) == 0.0 { shell = true }
+                    dx_compute_float(fine, 4 * j + 1)
+                },
+                .None => {
+                    shell = true
+                    0.0
+                },
+            }
+            let free = dx_compute_float(nodes, 8 * i + axis) - (if axis == 1 && active { 9.81 / 240.0 } else { 0.0 })
+            let projected = dx_compute_float(nodes, 8 * i + 4 + axis)
+            if std.f64.abs(projected - (free + prev - pressure)) > 2.0e-5 * (1.0 + std.f64.abs(free)) {
+                fail .Readback
+            }
+            if !active { continue }
+            let .Some(j) = sparse_face(tiles, i, axis, true) else { fail .Readback }
+            let other = dx_compute_float(nodes, 8 * j + 3) > 0.0
+            if !other { shell = true }
+            let outgoing = dx_compute_float(nodes, 8 * j + axis) - (if axis == 1 && other { 9.81 / 240.0 } else { 0.0 })
+            before += outgoing - free
+            after += dx_compute_float(nodes, 8 * j + 4 + axis) - projected
+            laplacian += 2.0 * pressure - dx_compute_float(fine, 4 * j + 1) - prev
+        }
+        if active {
+            occupied += 1
+            let expected: f32 = if shell { 2.0 / 3.0 } else { 1.0 }
+            if weight != expected.to_f64() { fail .Readback }
+            if std.f64.abs(rhs + before) > 2.0e-5 * (1.0 + std.f64.abs(before)) { fail .Readback }
+            initial += before * before
+            residual += (rhs - laplacian) * (rhs - laplacian)
+            divergence += after * after
+        }
+    }
+    // Disconnected padding cannot buy extra residual allowance.
+    let bound = 0.0025 * initial + 1.0e-10 * occupied.to_f64()
+    if residual > bound || divergence > bound { fail .Readback }
+}
+
+priv fn sparse_close(actual: f64, expected: f64) -> bool {
+    std.f64.abs(actual - expected) <= 2.0e-5 * std.f64.max(1.0, std.f64.abs(expected))
+}
+
+// Compare spectral radiance in f64 using the second radiation constant
+// in metre kelvin. The reference wavelength is 550 nm at 2000 K. The
+// shader bounds the exponent at 80 for the coldest blue samples.
+priv fn sparse_emission(row: [u8]) -> bool {
+    let soot = dx_compute_float(row, 10)
+    if soot == 0.0 {
+        return dx_compute_float(row, 11) == 0.0 && dx_compute_float(row, 12) == 0.0 && dx_compute_float(row, 13) == 0.0
+    }
+    let temperature = dx_compute_float(row, 4) + 300.0
+    let wavelengths: [f64; 3] = [610.0e-9, 550.0e-9, 465.0e-9]
+    let c2 = 0.014387768775039337
+    let reference = std.f64.expm1(c2 / (550.0e-9 * 2000.0))
+    for channel in 0..3 {
+        let wavelength = wavelengths[channel]
+        let scale = 550.0e-9 / wavelength
+        let exponent = std.f64.min(80.0, c2 / (wavelength * temperature))
+        let expected = soot * std.f64.pow(scale, 5.0) * reference / std.f64.expm1(exponent)
+        // Allow FP32 rounding of the exponential and subnormal flush.
+        let error = std.f64.abs(dx_compute_float(row, 11 + channel) - expected)
+        if error > 2.0e-5 * expected + 1.2e-38 { return false }
+    }
+    true
+}
+
+priv fn sparse_combustion(tiles: [u8], input: [u8], output: [u8], ticks: u64) fails { SolverError } {
+    let fuel = 0.0
+    let burned = 0.0
+    let vented = 0.0
+    let fuel_loss = 0.0
+    let smoke_gain = 0.0
+    let soot_gain = 0.0
+    let heat_gain = 0.0
+    for i in 0..input.len / 64 {
+        let first = input[i * 64..i * 64 + 64]
+        let last = output[i * 64..i * 64 + 64]
+        if !sparse_gas(last, i, ticks) || !sparse_emission(last) { fail .Readback }
+        let loss = dx_compute_float(last, 9)
+        let soot_loss = dx_compute_float(last, 14)
+        let heat_loss = dx_compute_float(last, 15)
+        if sparse_face(tiles, i, 1, true).is_some() && (loss != 0.0 || soot_loss != 0.0 || heat_loss != 0.0) {
+            fail .Readback
+        }
+        fuel += dx_compute_float(first, 2)
+        fuel_loss += dx_compute_float(first, 2) - dx_compute_float(last, 2)
+        smoke_gain += dx_compute_float(last, 3) - dx_compute_float(first, 3)
+        soot_gain += dx_compute_float(last, 10) + soot_loss - dx_compute_float(first, 10)
+        heat_gain += dx_compute_float(last, 4) + heat_loss - dx_compute_float(first, 4)
+        burned += dx_compute_float(last, 8)
+        vented += loss
+    }
+    if burned > fuel + 1.0e-5 || burned > fuel_loss + 1.0e-5 || smoke_gain > burned + 1.0e-5 ||
+        !sparse_close(fuel_loss, smoke_gain + vented) || !sparse_close(soot_gain, 0.6 * burned) ||
+        !sparse_close(heat_gain, 1800.0 * burned) { fail .Readback }
+}
+
+// Half a quantum per stencil lane plus float normalization error.
+priv fn sparse_mass_balanced(particles: u64, mass: f64, deposited: f64) -> bool {
+    let tolerance = 13.5 * particles.to_f64() / 1048576.0 + 1.0e-6 * mass
+    deposited > 0.0 && std.f64.abs(mass - deposited) <= tolerance
+}
+
+priv fn sparse_readback(phase: SparsePhase, plan: SolverPlan, raw: [u8]) fails { SolverError } {
+    let tiles = plan.buffers[0].initial.view_of()
+    let input = plan.buffers[1].initial.view_of()
+    let ticks = solver_word(tiles, 5)
+    let split = input.len + 4
+    if raw.len < split { fail .Readback }
+    let bits = solver_word(raw, input.len / 4)
+    if bits != 0 { fail .SparseFault { bits } }
+    if phase == .Fire {
+        if raw.len != split { fail .Readback }
+        sparse_combustion(tiles, input, raw[..input.len], ticks)?
+        return
+    }
+    let count = tiles.len / 40 * 512
+    let width: u64 = if phase == .Liquid { 48 } else { 32 }
+    if raw.len != split + count * width { fail .Readback }
+    let nodes = raw[split..split + count * 32]
+    let mass = 0.0
+    for i in 0..input.len / 128 {
+        let first = input[128 * i..128 * i + 128]
+        let last = raw[128 * i..128 * i + 128]
+        if !sparse_particle(phase, last, i, ticks) { fail .Readback }
+        for word in [3u64, 7, 28] {
+            if solver_word(first, word) != solver_word(last, word) { fail .Readback }
+        }
+        if dx_compute_float(last, 27) < dx_compute_float(first, 27) { fail .Readback }
+        mass += dx_compute_float(first, 3)
+    }
+    let deposited = 0.0
+    for i in 0..count {
+        let row = nodes[32 * i..32 * i + 32]
+        let amount = dx_compute_float(row, 3)
+        if solver_word(row, 7) != ticks || !dx_compute_finite(row[..28]) || amount < 0.0 { fail .Readback }
+        for axis in 0..3 {
+            let before = dx_compute_float(row, axis)
+            if amount == 0.0 && before != 0.0 { fail .Readback }
+            if phase == .Solid {
+                let expected = before - (if axis == 1 && amount > 0.0 { 9.81 / 240.0 } else { 0.0 })
+                if !sparse_close(dx_compute_float(row, 4 + axis), expected) { fail .Readback }
+            }
+        }
+        deposited += amount
+    }
+    if !sparse_mass_balanced(input.len / 128, mass, deposited) { fail .Readback }
+    if phase == .Liquid { sparse_projection(tiles, nodes, raw[split + count * 32..])? }
+}

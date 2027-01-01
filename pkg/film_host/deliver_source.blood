@@ -5,13 +5,12 @@ priv struct DeliverSource {
     priv ledger: floki_film.FrameDigestLedger
     priv manifest: floki_film.DeliveryManifest
     priv receipt: floki_film.DeliveryReceipt
-    priv pcm: floki_audio.Pcm
+    priv pcm: Vec<f32>
     priv pcm_sha256: str
     priv master_sha256: str
     priv ticks: floki_film.ReceiptRange
     priv samples: floki_film.ReceiptRange
-    priv width: u32
-    priv height: u32
+    priv view: floki_interop.MuxView
 }
 
 priv fn deliver_source_field(code: str, detail: str) -> str {
@@ -46,10 +45,77 @@ priv fn deliver_load_ledger(directory: str) -> floki_film.FrameDigestLedger
     ledger
 }
 
+priv fn delivery_view(spec: floki_film.DeliverySpec, first: u64, frames: u64, codec: str, gop: u32)
+    -> floki_interop.MuxView fails { floki_core.FlokiError } {
+    if spec.width < 128 || spec.height < 128 || spec.width > 4096 || spec.height > 4096 ||
+        spec.width % 2 != 0 || spec.height % 2 != 0 { fail .Invalid { field: "film.deliver.extent" } }
+    if frames == 0 || frames > 1000000 { fail .Invalid { field: "film.deliver.frames" } }
+    if spec.fps_den == 0 || spec.fps_num > std.u32.MAX.to_u64() || spec.fps_den > std.u32.MAX.to_u64() ||
+        spec.fps_num < spec.fps_den || spec.fps_num > 240 * spec.fps_den {
+        fail .Invalid { field: "film.deliver.rate" }
+    }
+    floki_interop.MuxView {
+        stream: 0, codec: if codec == "hevc" { .Hevc } else { .H264 },
+        extent: floki_core.Extent { width: spec.width, height: spec.height },
+        frames: frames.to_u32(), first_frame: first, gop,
+        fps_num: spec.fps_num.to_u32(), fps_den: spec.fps_den.to_u32(),
+    }
+}
+
+// The muxer still checks the exact size after encoding. Even with no video
+// payload, each picture needs two stco offsets and one video stsz entry.
+priv fn delivery_pairs(view: floki_interop.MuxView, span: floki_core.IndexRange)
+    -> u64 fails { floki_core.FlokiError } {
+    let projected = view.sample_range() catch {
+        error => fail .Invalid { field: deliver_mux_field(error) }
+    }
+    if projected != span { fail .Invalid { field: "film.deliver.mux.clock" } }
+    let pairs = projected.end - projected.start
+    let tables = 12 * view.frames.to_u64()
+    if pairs > (floki_interop.MUX_MAX_BYTES - tables) / 8 {
+        fail .Invalid { field: "film.deliver.mux.limit" }
+    }
+    pairs
+}
+
+priv fn delivery_master(path: str, spec: floki_film.FilmSpec, clock: floki_film_show.FilmClock,
+    ledger: floki_film.FrameDigestLedger, view: floki_interop.MuxView, span: floki_core.IndexRange)
+    -> (Vec<f32>, floki_audio.WavDigest) needs { std.sys.Fs, floki_film_show.FilmShow }
+    fails { floki_core.FlokiError } {
+    if spec.delivery.audio_channels != 2 { fail .Invalid { field: "film.deliver.audio" } }
+    let pairs = delivery_pairs(view, span)?
+    // Stereo 24-bit RIFF has no alignment pad. Admit the file before reserving PCM.
+    let length = 44 + 6 * pairs
+    inspect_master(path, length) { fd =>
+        let stream = floki_audio.WavStream.new(2, 24, pairs)?
+        let stored = std.bytes.Bytes.new()
+        let offset: u64 = 0
+        let samples = Vec.new<f32>()
+        let digest = stream_master(move stream, spec, clock, ledger) { bytes, block =>
+            stored.clear()
+            if std.sys.Fs.read_at(fd, offset, bytes.len(), mut stored)? != bytes.len() ||
+                stored.view_of() != bytes {
+                fail .Invalid { field: "film.master.readback" }
+            }
+            if offset == 0 { samples = Vec.with_capacity<f32>(2 * pairs) }
+            offset += bytes.len()
+            for value in block { samples.push(value) }
+        }?
+        if offset != length || digest.bytes != length || samples.len() != 2 * pairs {
+            fail .Invalid { field: "film.master.readback" }
+        }
+        (samples, digest)
+    } catch {
+        std.sys.IoError { .. } | floki_core.FlokiError.Invalid { field: "film.master.readback" } =>
+            fail .Invalid { field: "film.deliver.source.master" },
+        _ => fail .Invalid { field: "film.deliver.source.audio" },
+    }
+}
+
 /// Validate every frame, receipt, digest, the master WAV bytes and the audio
 /// alignment against the loaded show, then assemble the film delivery chain.
-priv fn deliver_source(host: floki_film_show.FilmPlan, directory: str) -> DeliverSource
-    needs { floki_film_show.FilmShow, std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+priv fn deliver_source(host: floki_film_show.FilmPlan, directory: str, codec: str, gop: u32) -> DeliverSource
+    needs { floki_film_show.FilmShow, std.sys.Fs } fails { floki_core.FlokiError } {
     if directory.trim().is_empty() { fail .Invalid { field: "film.deliver.source" } }
     let present = std.sys.Fs.exists(directory) catch { _ => fail .Invalid { field: "film.deliver.source" } }
     if !present { fail .Invalid { field: "film.deliver.source" } }
@@ -61,46 +127,18 @@ priv fn deliver_source(host: floki_film_show.FilmPlan, directory: str) -> Delive
         fail .Invalid { field: deliver_source_field(issue.code, issue.detail) }
     }
     let ledger = deliver_load_ledger(directory)?
-    if verification.frames == 0 || ledger.entries.len() != verification.frames {
+    if verification.frames == 0 || ledger.entries.len() != verification.frames ||
+        ledger.digest() != verification.ledger_sha256 {
         fail .Invalid { field: "film.deliver.source.ledger" }
     }
     let spec = host.spec()
     let first = verification.first_frame
-    for entry in ledger.entries {
-        let plan = host.frame_plan(entry.frame) catch {
-            _ => fail .Invalid { field: "film.deliver.source.identity" }
-        }
-        let digest = frame_audio_digest(spec, plan) catch {
-            _ => fail .Invalid { field: "film.deliver.source.audio" }
-        }
-        if digest != entry.audio_sha256 {
-            fail .Invalid { field: "film.deliver.source.audio" }
-        }
-    }
+    let view = delivery_view(spec.delivery, first, verification.frames, codec, gop)?
     let span = host.clock().span_samples(first, verification.frames) catch {
         _ => fail .Invalid { field: "film.deliver.source.identity" }
     }
-    let pcm = floki_film_show.FilmShow.audio(spec, span) catch {
-        _ => fail .Invalid { field: "film.deliver.source.audio" }
-    }
-    if pcm.channels != 2 || pcm.samples.len() != 2 * (span.end - span.start) {
-        fail .Invalid { field: "film.deliver.audio" }
-    }
-    let pcm_sha256 = floki_audio.pcm_digest(pcm) catch {
-        _ => fail .Invalid { field: "film.deliver.source.audio" }
-    }
-    let wav_pcm = floki_audio.Pcm { channels: pcm.channels, samples: pcm.samples.clone() }
-    let expected_wav = floki_audio.encode_wav(wav_pcm, 24) catch {
-        _ => fail .Invalid { field: "film.deliver.source.master" }
-    }
     let wav_path = std.path.join(directory, "master.wav")
-    let stored_wav = floki_verify.pack_read(wav_path, 1073741824) catch {
-        _ => fail .Invalid { field: "film.deliver.source.master" }
-    }
-    if stored_wav.view_of() != expected_wav.view_of() {
-        fail .Invalid { field: "film.deliver.source.master" }
-    }
-    let master_sha256 = floki_verify.origin_digest(stored_wav.view_of())
+    let (pcm, master) = delivery_master(wav_path, spec, host.clock(), ledger, view, span)?
     let manifest = floki_film.DeliveryManifest {
         film_id: spec.id.clone(), plan_sha256: host.spec_sha256(),
         first_frame: first, frames: verification.frames,
@@ -123,7 +161,7 @@ priv fn deliver_source(host: floki_film_show.FilmPlan, directory: str) -> Delive
         fail .Invalid { field: "film.delivery.receipt" }
     }
     DeliverSource {
-        ledger, manifest, receipt, pcm, pcm_sha256, master_sha256, ticks, samples,
-        width: spec.delivery.width, height: spec.delivery.height,
+        ledger, manifest, receipt, pcm, pcm_sha256: master.pcm_sha256,
+        master_sha256: master.wav_sha256, ticks, samples, view,
     }
 }

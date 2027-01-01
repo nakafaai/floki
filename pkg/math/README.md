@@ -76,6 +76,73 @@ The [continuous test](contact/working.blood) bounds each moving point's departur
 
 For background, see [Schwarzer, Saha and Latombe on continuous paths](https://ai.stanford.edu/~latombe/papers/wafr02/collision.pdf), [Tang and colleagues on directed motion bounds](https://gamma-web.iacs.umd.edu/papers/documents/articles/2009/tang09.pdf) and [Box2D's discussion of missed rotational collisions](https://box2d.org/documentation/md_collision.html). The US Access Board distinguishes [maneuvering space](https://www.access-board.gov/ada/guides/chapter-4-entrances-doors-and-gates/) and [operable reach](https://www.access-board.gov/ada/guides/chapter-3-operable-parts/). All dimensions come from the caller. A pass establishes geometric clearance for those inputs, without a building-code certification.
 
+## Measure turned stock
+
+Define a [TurnedSolid](turned/solid.blood) by the centre of its bottom
+cap in metres, a positive height and radius, and an ordered sequence of
+`ProfileKnot { t, r }` measurements. The axis points along world +Y.
+Empty knots describe a cylinder. Otherwise the first and last heights
+are 0 and 1. Between adjacent measurements the same uniform Catmull-Rom
+polynomial as the drawing supplies the radius, including any overshoot.
+Negative radii between positive knots invalidate the whole solid.
+
+`volume_m3()` integrates the filled cross sections, including shoulders
+between knots. A vessel with an empty interior needs its inner surface
+modeled separately. The [controls](turned/solid_tests.blood) check a
+cylinder, a polynomial taper with a closed-form integral and invalid spans.
+
+Use `part.against_post(other, travel_m, tolerance_m)?` for another
+upright part, or `part.against_box(board, travel_m, tolerance_m)?` for
+an upright solid board. The part translates horizontally. Zero travel
+tests a still. For a swinging panel use
+`part.against_leaf(board, arc, tolerance_m)?`. Only the leaf moves.
+Reject tilted panels and pass individual boards for openings.
+
+The return value retains the two piece IDs, motion fraction and station
+heights in world metres. Read `lower_m` for clearance. A positive lower
+bound proves separation. A negative `witness_m` proves intrusion. A bracket
+containing zero leaves the sign unresolved. In penetration, the shared
+section records the smaller of radial interference and vertical escape,
+which is a contact test only. See the [section](turned/clearance.blood)
+and [motion](turned/stock.blood) queries.
+
+For a static round fitting use
+`part.against_segment(id, segment, tolerance_m)?` with a distinct
+`PieceId` and an uncut `TaperedSegment`. This [query](turned/segment.blood)
+returns the material fraction along the segment. It minimizes distance
+from each ball centre to the filled stock minus the ball radius. The
+[spout control](turned/segment_tests.blood) distinguishes contact at a
+shoulder from a miss at the neck. A cut sole is rejected. All queries
+return an error if their refinement or resolution limit is reached.
+
+## Check moving limbs and a grip
+
+For one moving segment and a fixed shape, [sweep_segment](contact/sweep.blood)
+reports an observed contact and a lower bound for the full interval.
+The lower bound cannot exceed an observed gap. If a rounded support
+projection contradicts the midpoint, the sweep uses the motion bound
+and subdivides as needed. [Regression cases](contact/sweep_bounds_tests.blood)
+cover a heel and both arm segments moving alongside narrow boards.
+
+Use the [chain queries](contact/articulation/chains.blood) when individual shoulder, elbow, wrist, palm or seated body pieces follow different paths. Build each `MovingSegment` from a unique `PieceId { owner, piece }` and a [SegmentMotion](contact/sweep.blood) with two actual tapered poses. An owner is nonzero. Piece zero is valid. Both lists share one time fraction. Use one-element slices to inspect a particular pair.
+
+```blood
+let people = floki_math.sweep_chains(operator, seated, tolerance_m)?
+let handle = floki_math.sweep_chain_box(operator, fitting, .Hinge(arc), tolerance_m, .Some(patch))?
+let chair = floki_math.sweep_chain_box(seated, seat, .Translate(travel_m), tolerance_m)?
+let clear = people.clear() && handle.clear() && chair.clear()
+```
+
+Use metres and the same reference frame for the rig and the set. Each endpoint and radius interpolates linearly. To carry an endpoint with a hinge, set `a_arc` or `b_arc` to `.Some(arc)` and supply that node's two positions at zero hinge angle. The rotation applies after interpolation. A fixed grip uses the same reference point twice. For an articulated joint use the same trajectory on both incident links. Split the timeline where the path changes. A certificate covers only the specified motion, so an arbitrary curved animation needs a matching motion model. Cut soles (`cut_y`) require a separate contact model and are rejected.
+
+Use `.Translate(travel_m)` with a double-precision displacement from the starting box, zero for a stationary obstacle. For `.Hinge(arc)`, supply the original zero-angle box. Include every fitting, panel and adjacent part as a separate query, checking both actors against moving obstacles. Openings retain separate jamb and lintel identities.
+
+The [grip patch](contact/articulation/grip.blood) names one `palm` piece and a single `face` by `SurfaceId`. Set `u_m` and `v_m` relative to the face centre in `face_rim` coordinates. U is the next local axis in cyclic X, Y, Z order. V is the following axis multiplied by the face sign. Choose positive `half_u_m` and `half_v_m` strictly inside that face. A positive `depth_m` specifies physical compression. The patch travels with the solid. All four sides and the material behind the patch still obstruct the palm. Other links see the full box. The patch permits contact. Verify continued engagement with the rig separately.
+
+`minimum` reports the raw signed gap. `required` reports the gap against the remaining material after any permission. Both include the observed `first` and `second` IDs and `fraction`. The metric minimizes ball-to-ball distance minus both local radii, or signed centre-to-box distance minus the local radius. This measures the deepest individual ball contact. The lower and witness bounds include a rounding allowance and differ by at most `tolerance_m`. Only `clear(margin_m)` with strictly positive reserve against the required geometry passes. The default margin is zero. Reject query errors, including `.Unresolved` on insufficient precision or exhausted subdivision.
+
+The [distance calculation](contact/articulation/distance.blood) pairs an attained contact with a supporting plane. The [time bound](contact/articulation/motion.blood) encloses every material coordinate using endpoint projections, a bound on angular acceleration terms and adaptive subdivision. See [the controls](contact/articulation/chains_tests.blood), [Tang et al. on directed motion bounds](https://gamma-web.iacs.umd.edu/papers/documents/articles/2009/tang09.pdf) and [Wang et al. on inclusion and continuous collision tests](https://arxiv.org/abs/2009.13349).
+
 ## Check a bearing or attachment
 
 Use local metres in the contact ABI. [Obb3D.from_pose](contact/separation.blood) checks float32 spacing before converting the centre and half sizes. Subtract the same site origin from every participant first. [Vec3.resolves_f32](contact/separation.blood) compares the larger adjacent interval at the rounded magnitude with your requested step. The default for the pose bridge is 0.0001 m. The [site-offset test](../render/plan/survey_tests.blood) retains a 2 mm gap at 100 km using integer millimetres.

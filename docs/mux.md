@@ -33,6 +33,8 @@ pub fn package_camera(move stream: floki_interop.MuxStream, move mix: floki_audi
 }
 ```
 
+To reuse the same mix for another codec, finish writing the first movie, call `movie.verify(stored)?` and check `floki_interop.verify_mov(stored)?`. Then call `floki_interop.MuxMovie.into_pcm(move movie)`. This consumes the movie and returns its original interleaved float32 vector without allocating or decoding samples. Save the absolute origin before consuming the movie. Only move the vector into another `MovieMix` if both views cover the same absolute sample interval. The next muxer validates that mix again.
+
 ## Keep both clocks exact
 
 Video time units are `1 / fps_num` seconds, even for an unreduced rate. At local frame `i`, both timestamps equal `i * fps_den`. Duration is `fps_den`. The byte range starts exactly where the preceding one ended. The first offset is zero and the last range must consume the entire stream.

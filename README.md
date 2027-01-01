@@ -144,6 +144,8 @@ The CPU-only timeline commands `floki edit inspect`, `floki edit check`, `floki 
 
 [Create a game](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) with `floki game new DIR`. The starter separates the title's Blood rules from the executable. The [title package](pkg/title/README.md) defines levels, actions, recordings and bundle verification. The [player](pkg/player/README.md) runs those rules at 240 simulation ticks per second of game time, with terminal input or scripted actions.
 
+Use the [host API](pkg/player/README.md#drive-a-host) to advance a batch of ticks and read a validated picture, HUD and stereo PCM interval. To inspect the built starter, run `floki game agent DIR`, then send `frame`, `step_frame 1 1` and `quit` on separate lines. The first request leaves time unchanged. The second moves the marker and returns the next 200 audio sample frames. The [desktop workflow](.github/workflows/full.yml) compares these outputs and the replay trace with the extracted executable running without a toolchain.
+
 Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
 
 Before creating game state, the player checks each [resource](pkg/title/README.md#supply-resources-before-play) against the title's content bindings and rejects missing prerequisites or cycles. It decodes and cooks every bound world. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
@@ -157,6 +159,8 @@ The [desktop export checks](.github/workflows/full.yml) build a native starter o
 [Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
 
 ### Development
+
+The [workspace validation job](.github/workflows/full.yml) creates a standalone film from the candidate Git commit. It resolves the complete dependency graph and runs the generated direction tests without a device. Native rendering requires its own platform checks.
 
 To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
 

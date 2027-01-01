@@ -130,6 +130,10 @@ Use the [CLI build plans](../cli/README.md#prepare-and-audit-an-offline-compute-
 
 Use a new directory per compilation. Two distinct programs can share an interface. The receipt identifies the supplied bytes and cannot prove that a given compiler produced them together. Keep the toolchain version and independent validator results. DXIL needs DXV, and generated Metal source still needs an Apple build. No device is opened.
 
+## Sparse continuum plans
+
+Use [`solver_sparse`](solver/sparse.blood) with the matching [generated program and domain](../continuum/README.md#resident-sparse-continuum). Each tick has 126 dispatches for liquid, four for MLS-MPM or three for combustion. Liquid reuses 12 programs. [The recipe](continuum/recipe.blood) binds immutable tiles at slot 3, mutable state at 6 and a persistent fault word at 7. Slots 8 through 11 hold scratch and grid outputs. The [reader](continuum/observations.blood) checks the terminal field, identity, mass, exposed face velocities, shell weights and the relevant pressure or tracer budgets. Gas outputs must also reproduce the soot-weighted radiance. A nonzero fault word returns `SolverError.SparseFault` with the accumulated bits for missing support (1), scatter overflow (2), invalid deformation (4), missing pressure face (8), excessive outgoing flux (16) and invalid reaction (32). Only the DXIL and Metal source targets are admitted.
+
 ## Bake normals and occlusion offline
 
 Use the [texture kernel](bake_slang.blood) with `floki shader-plan bake TARGET`. The [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) accepts `spirv`, `dxil` and `msl`. Its [layout checker](kernel_layout.blood) requires the same constant record, row types, register numbers, access modes and 64 by 1 by 1 group in each target's reflection. The three targets share a single source. Always run DXV on DXIL. Metal source needs an Apple compiler and a device check.
@@ -452,6 +456,8 @@ these checks without a device.
 Use [solver_fabric](solver/fabric.blood) with a [domain upload](../deformable/README.md#upload-a-fabric-solve), the matching source and an explicit budget. The [four layouts](fabric/resources.blood) use 64 threads, a 256-byte control row and a storage barrier after each pass. The reader checks the final sweep of a bend or contour relaxation and both winding classifications. Rods retain position, velocity, quaternion and angular velocity in lane order and return every tick. The bindings reject malformed incidence, escape indices, duplicate lanes and uninitialized observations. The [host trials](../cli/fabric/device_tests.blood) separately verify physical results.
 
 Choose DXIL or Metal source. The solver rejects SPIR-V, including on machines with a Vulkan adapter.
+
+The [solver catalog](solver/catalog.blood) selects a layout from the kernel family and checks it against the supplied buffers. The [fabric entries](solver/layout/fabric.blood) have their own register ranges. A rod plan and a rigid contact plan must each return their full tick history. Bend, winding and contour plans return only the final observation. Sparse continuum and swept hierarchy plans retain their own readback formats.
 
 ## Plan and verify solver dispatches
 

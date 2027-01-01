@@ -1,0 +1,155 @@
+namespace floki_film_host
+
+test "delivery rejects impossible movie sizes and mismatched edit origins before reading audio" {
+    let spec = deliver_spec()
+    spec.delivery.fps_num = 1
+    spec.delivery.fps_den = 1
+    let view = delivery_view(spec.delivery, 7, 3000, "both", 3)?
+    let span = floki_core.IndexRange { start: 336000, end: 144336000 }
+    assert (try delivery_pairs(view, span)).err() == .Some(.Invalid { field: "film.deliver.mux.limit" })
+    // At 240 fps the PCM alone fits, but the per-picture tables cannot.
+    view.fps_num = 240
+    view.frames = 670000
+    let large = floki_core.IndexRange { start: 1400, end: 134001400 }
+    assert (try delivery_pairs(view, large)).err() == .Some(.Invalid { field: "film.deliver.mux.limit" })
+    view.frames = 3
+    assert delivery_pairs(view, floki_core.IndexRange { start: 1400, end: 2000 })? == 600
+    for wrong in [floki_core.IndexRange { start: 1401, end: 2001 }, floki_core.IndexRange { start: 1400, end: 1999 }] {
+        assert (try delivery_pairs(view, wrong)).err() == .Some(.Invalid { field: "film.deliver.mux.clock" })
+    }
+    view.first_frame = std.u64.MAX
+    assert (try delivery_pairs(view, span)).err() == .Some(.Invalid { field: "film.deliver.mux.clock" })
+}
+
+test "delivery compares header block seams and tail at a nonzero edit without changing the source" {
+    provide { std.sys.MemFs, MasterShow("") } {
+        let spec = deliver_spec()
+        spec.delivery.fps_num = 5
+        spec.delivery.fps_den = 1
+        let clock = floki_film_show.FilmClock.new(5, 1)?
+        let view = delivery_view(spec.delivery, 1, 3, "h264", 2)?
+        let ledger = master_ledger(clock, master_selection(1, 3))?
+        let span = floki_core.IndexRange { start: 9600, end: 38400 }
+        let reference = master_fixture(span)
+        let wav = floki_audio.encode_wav(reference, 24)?
+        let path = "master.wav"
+        std.sys.Fs.write_atomic(path, wav.view_of())?
+        let (samples, digest) = delivery_master(path, spec, clock, ledger, view, span)?
+        assert samples.view_of() == reference.samples.view_of()
+        assert digest.pcm_sha256 == floki_audio.pcm_digest(reference)?
+        assert digest.wav_sha256 == floki_verify.origin_digest(wav.view_of())
+        let damaged = wav.view_of().to_vec()
+        let offsets: [u64; 6] = [0, 43, 44, 44 + 4096 * 6, 44 + 9600 * 6, damaged.len() - 1]
+        for at in offsets {
+            damaged[at] ^= 1
+            std.sys.Fs.write_atomic(path, damaged.view_of())?
+            assert (try delivery_master(path, spec, clock, ledger, view, span)).err() ==
+                .Some(.Invalid { field: "film.deliver.source.master" })
+            assert std.sys.Fs.read(path)?.view_of() == damaged.view_of()
+            damaged[at] ^= 1
+        }
+        damaged.push(0)
+        for size in [wav.len() - 1, wav.len() + 1] {
+            std.sys.Fs.write_atomic(path, damaged.view_of()[0..size])?
+            assert (try delivery_master(path, spec, clock, ledger, view, span)).err() ==
+                .Some(.Invalid { field: "film.deliver.source.master" })
+        }
+        std.sys.Fs.write_atomic("original", wav.view_of())?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("original", path)?
+        assert (try delivery_master(path, spec, clock, ledger, view, span)).err() ==
+            .Some(.Invalid { field: "film.deliver.source.master" })
+        assert (try delivery_master(".", spec, clock, ledger, view, span)).err() ==
+            .Some(.Invalid { field: "film.deliver.source.master" })
+        assert std.sys.Fs.read("original")?.view_of() == wav.view_of()
+    }
+}
+
+test "master inspection rejects a same-size replacement during the read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("master.wav", "abcd")?
+        let replaced = try {
+            inspect_master("master.wav", 4) { fd =>
+                let bytes = std.bytes.Bytes.new()
+                assert std.sys.Fs.read_at(fd, 0, 4, mut bytes)? == 4
+                std.sys.Fs.write_atomic("master.wav", "abcd")?
+            }?
+            false
+        } catch {
+            floki_core.FlokiError.Invalid { field } => field == "film.master.readback",
+            floki_core.FlokiError.Unsupported { .. } | floki_core.FlokiError.OutOfRange |
+                std.sys.IoError { .. } => false,
+        }
+        assert replaced
+        assert std.sys.Fs.read_text("master.wav")? == "abcd"
+    }
+}
+
+test "delivery fails closed on malformed audio mid-picture failure and drift below one WAV step" {
+    provide { std.sys.MemFs } {
+        let spec = deliver_spec()
+        spec.delivery.fps_num = 5
+        spec.delivery.fps_den = 1
+        let clock = floki_film_show.FilmClock.new(5, 1)?
+        let view = delivery_view(spec.delivery, 0, 1, "h264", 1)?
+        let ledger = master_ledger(clock, master_selection(0, 1))?
+        let span = floki_core.IndexRange { start: 0, end: 9600 }
+        let wav = floki_audio.encode_wav(master_fixture(span), 24)?
+        std.sys.Fs.write_atomic("master.wav", wav.view_of())?
+        for fault in ["short", "long-block", "channels", "nonfinite", "long", "subquantum"] {
+            provide { MasterShow(fault) } {
+                assert (try delivery_master("master.wav", spec, clock, ledger, view, span)).err() ==
+                    .Some(.Invalid { field: "film.deliver.source.audio" })
+            }
+        }
+        assert std.sys.Fs.read("master.wav")?.view_of() == wav.view_of()
+        assert !std.sys.Fs.exists("master.wav.partial")?
+    }
+}
+
+test "both movie codecs preserve every original float bit across fractional picture seams" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "both", 3)?
+        let expected = deliver_audio(floki_core.IndexRange { start: 0, end: 9609 })?
+        assert source.pcm_sha256 == floki_audio.pcm_digest(expected)?
+        let streams: Vec<DeliverAccum> = [fixture_stream("h264")?, fixture_stream("hevc")?]
+        let movies = deliver_movies(mut source, 18, move streams, fixture_encoder())?
+        assert source.pcm.is_empty() && movies.len() == 2
+        let boundaries: [u64; 7] = [0, 1601, 3203, 4804, 6406, 8008, 9609]
+        for i in 0..2 {
+            let bytes = movies[i].bytes.view_of()
+            let parsed = floki_interop.verify_mov(bytes)?
+            assert parsed.video.codec == (if i == 0 { .H264 } else { .Hevc })
+            assert parsed.pcm_sha256 == source.pcm_sha256 && parsed.audio.chunks.len() == 6
+            for frame in 0..6 {
+                let chunk = parsed.audio.chunks[frame]
+                assert chunk.samples == boundaries[frame + 1] - boundaries[frame]
+                for j in 0..(2 * chunk.samples) {
+                    let bits = std.bytes.load_u32_le(bytes, chunk.offset + 4 * j)
+                    assert bits == std.f32.to_bits(expected.samples[2 * boundaries[frame] + j])
+                }
+            }
+        }
+    }
+}
+
+test "slow capture digest cache admission and delivery split inside each picture" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("slow", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "h264", 2)?
+        let plan = host.frame_plan(1)?
+        let receipt = std.json.decode<FilmFrameReceipt>(std.sys.Fs.read_text("source/frame-000001.json")?)?
+        let digest = frame_audio_digest(host.spec(), plan)?
+        assert digest == receipt.audio_sha256 && digest == source.ledger.entries[1].audio_sha256
+        let pixels = deliver_png("source", 1, source.view.extent, receipt.rgba_sha256)?
+        store_cache("cache", plan, source.view.extent, pixels.view_of(), receipt)?
+        assert load_cached("cache", host, plan, 0, receipt.shader, receipt.development.shaders.view_of())?.is_some()
+        let expected = deliver_audio(floki_core.IndexRange { start: 0, end: 28800 })?
+        assert source.pcm.view_of() == expected.samples.view_of()
+        assert source.pcm_sha256 == floki_audio.pcm_digest(expected)?
+        assert source.master_sha256 == floki_verify.origin_digest(floki_audio.encode_wav(expected, 24)?.view_of())
+    }
+}
