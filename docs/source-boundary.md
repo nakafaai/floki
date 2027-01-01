@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 48 workspace packages, 38 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 202 direct dependency grants and runs 16 negative controls.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 50 workspace packages, 40 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 212 direct dependency grants and runs 19 negative controls.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ The [film package](../pkg/film/package.blood) depends only on `floki_core` with 
 
 ### Film GPU library
 
-The [film_gpu package](../pkg/film_gpu/package.blood) is the Pure Blood generic film GPU session with `caps: []`. It provides the render-only `FilmGpuSession` and `FilmGpuHost` for `floki_ink.CompiledScene` opcode execution and RGBA8 readback (F1) plus visibility 3D BLAS/TLAS build, dispatch, sample and count readback and timing (F2) on Windows Direct3D 12. The generic HLSL kernels carry no show names or show-only passes, and the Metal ray-query visibility source is exposed through `floki_visibility`. The [Metal frame path](../pkg/film_gpu/metal/frame.blood) uses [floki_metal](../pkg/metal/README.md) and the [pass contracts](../pkg/pass/README.md). The Windows session constructor remains separate. See [pkg/film_gpu/README.md](../pkg/film_gpu/README.md).
+The [film_gpu package](../pkg/film_gpu/package.blood) is the Pure Blood generic film GPU session with `caps: []`. It provides the render-only `FilmGpuSession` and `FilmGpuHost` for `floki_ink.CompiledScene` opcode execution and RGBA8 readback (F1) plus visibility 3D BLAS/TLAS build, dispatch, sample and count readback and timing (F2) on Windows Direct3D 12. The generic HLSL kernels carry no show names or show-only passes, and the Metal ray-query visibility source is exposed through `floki_visibility`. The [Metal film package](../pkg/film_metal/README.md) records complete exposures through the [typed executor](../pkg/metal/README.md) and [pass contracts](../pkg/pass/README.md). Its Git dependency graph excludes both raw drivers. The Windows package uses Metal only in integration tests. Both backends use [shared film pass logic](../pkg/film_pass/README.md) for scene math, shader entries, timings and witness validation. See [pkg/film_gpu/README.md](../pkg/film_gpu/README.md).
 
 The [VFX package](../pkg/vfx/package.blood) imports solver packets and indirect dispatch records from the GPU driver. Blood requires the FFI grant on that upstream edge for Git dependency resolution. No VFX code declares foreign calls.
 
@@ -100,7 +100,7 @@ Check the emitted arm64 signatures, SDK linkage and real device behavior separat
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. All twelve historical native C, Objective-C, header, HLSL and Slang files (`pkg/gpu/mac/floki_metal.{h,m}`, `pkg/gpu/win/floki_d3d12.c`, `pkg/gpu/win/floki_nvenc_abi.h`, `pkg/gpu/win/floki_shaders.hlsl`, `pkg/gpu/vulkan/floki_vk_rt.{c,h}`, `pkg/gpu/vulkan/floki_vk_abi.h`, `pkg/gpu/vulkan/vk_device.h`, `pkg/gpu/vulkan/vk_geometry.h`, `pkg/gpu/vulkan/vk_rt_selftest.c` and `pkg/gpu/vulkan/floki_npr.slang`) have been retired from Git after completing the 107-case parity review across Vulkan (41), D3D12 (33) and Metal (33).
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) checks 54 Git blob pins covering 48 package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, two licenses and the standalone shader builder. It checks documentation artwork separately and requires `only_blood_sources: true` with zero `native_source_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) checks 56 Git blob pins covering 50 package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, two licenses and the standalone shader builder. It checks documentation artwork separately and requires `only_blood_sources: true` with zero `native_source_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |

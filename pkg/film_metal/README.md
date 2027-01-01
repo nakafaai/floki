@@ -1,0 +1,46 @@
+# Render a compiled film scene on Metal
+
+Use `floki_film_metal` from an Apple silicon application to render one [compiled canvas](../ink/README.md) and its [visibility scene](../visibility/README.md). The [recorder](frame.blood) owns the film operation order. The [executor](../metal/README.md) owns device submission and readback. The returned frame contains owned data. No platform driver, native handle, callback or raw memory access is part of the application API.
+
+## Use a Git client
+
+In a standalone Blood 0.0.30 application, pin each Git dependency to the same full Floki revision. Use the repository URL `https://github.com/nakafaai/floki.git` for dependencies and grants.
+
+| Direct dependency | Git path | `allow_ffi` |
+| --- | --- | --- |
+| `floki_film_metal` | `pkg/film_metal` | `true` for forwarding to the executor |
+| `floki_metal` | `pkg/metal` | `true` for the executor |
+| `floki_pass` | `pkg/pass` | omitted |
+| `floki_ink` | `pkg/ink` | omitted |
+| `floki_visibility` | `pkg/visibility` | omitted |
+
+Set `caps: []` on the application and each dependency. Use the [executor's one transitive grant and empty application symbol list](../metal/README.md#use-a-frozen-git-dependency). Blood checks forwarding authority on the film package because the executor is also a direct dependency. The internal Metal package stays private to Floki. Keep `package.lock` with the application after `blood pkg lock`.
+
+The application entry provides `floki_metal.PassHost`. With a compiled `scene`, a matching visibility scene `vis` and permission to use the hardware, the rendering call is
+
+```blood
+let probe = floki_visibility.Probe { x: 0, y: 0, width: 1, height: 1 }
+let options = floki_pass.MetalOptions { allow_hardware: true }
+provide { floki_metal.PassHost } {
+    let frame = floki_film_metal.render(options, scene, vis, true, probe)?
+    let sample = frame.samples(probe)?
+    let counts = frame.visibility_counts(vis.surfaces)?
+    assert sample.slots.len() == 4 && counts.wrong_witness == 0
+}
+```
+
+Propagate `floki_pass.MetalError` or handle it at the entry point. Run `blood --frozen check` and `blood --frozen --read-only-store build -o exposure`. Run `MTL_DEBUG_LAYER=1 ./exposure` on the authorized Mac. This API returns frame data to the caller. The [DXR film starter](../cli/README.md#scaffold-check-and-build-a-blood-film-project) also uses raw device operations for capture and encoding and has a different dependency graph.
+
+## Check a kernel
+
+On Apple silicon, [`MetalKernel.check`](compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_pass.MetalOptions` with `allow_hardware: true` and provide the [typed compiler](../metal/README.md) bundle `floki_metal.Compiler`. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
+
+Run `blood --frozen test pkg/film_metal/compile_tests.blood --engine native --tag hardware` with device permission. The [checks](compile_tests.blood) release each pipeline after compilation. The [Direct3D session](../film_gpu/README.md) is a separate Windows API.
+
+## Render an exposure
+
+On the main thread, provide `floki_metal.PassHost` and call [`floki_film_metal.render(options, scene, vis, ray, probe)`](frame.blood). Supply an opted-in `floki_pass.MetalOptions`, a compiled canvas and a same-size visibility scene. Choose `ray = true` for a primitive acceleration structure over world-space triangles or `false` for explicit compute visibility. Both run the shared visibility shader, then the original ink raster with the same coverage, four sample depths, owners and witness buffer still on device. The optional `floki_visibility.Probe` selects per-path masks. Each call releases its resources after readback. [Scene recording](frame.blood) preserves the compiler's tile scissors, fused clears and per-lane history. [Operations](operations.blood) cover opcodes 0 through 10, including [pattern copies, mask compositing and frame-local plates](composite.blood), [Gaussian blur, fractal noise, displacement and shadow](filters.blood) and the shared contact shader. An empty scene with `ray = true`, a missing plate or an unsupported device fails the call. There is no automatic retry or state across frames.
+
+`MetalFrame` holds RGBA8, four-lane depth and slot maps, closest depth and parent ID, shadow/AO and tagged evidence in little-endian row order. Evidence starts with four words per pixel. Bits 31 and 30 denote paint and ambiguity. The remaining bits encode the one-based witness. Probe masks follow in pixel then path order. [`MetalFrame.samples(area)`](readback.blood) decodes a bounded rectangle, including per-path masks only when the rectangle matches the probe. `MetalFrame.visibility_counts(table)` checks the surface table digest and counts mismatches. Output storage, including probe and history words, has a 256 MiB limit per buffer. `timing` contains the two GPU command durations including uploads, acceleration builds and final staging. Host wait and bounded readback are measured separately. All durations use nanoseconds.
+
+Run `MTL_DEBUG_LAYER=1 blood --frozen test pkg/film_metal pkg/film_gpu/metal --engine native --guard --show-output` with access. The [projection regression](../film_gpu/metal/frame_tests.blood) uses a one-metre square at three metres with a 96-pixel focal length. Its 32-pixel footprint determines the expected colors, depths, owners and probe masks independently of either shader. The [HD test](frame_tests.blood) compares every pixel and owner of a 1920 by 1080 frame against two overlapping planes with a half-pixel cutout. The [operation tests](../film_gpu/metal/operations_tests.blood) cover masked repeat patterns, saved plates, blur and shadow edge values, displacement and depth-gated contact shading. These are analytical device regressions. Show-specific reference images and cross-platform parity remain separate checks.
