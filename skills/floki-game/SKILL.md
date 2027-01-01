@@ -1,109 +1,90 @@
 ---
 name: floki-game
-description: Build, run, replay, cook, package, audit, and visually verify a Pure Blood Floki game title using the show-neutral title contract and `floki game` CLI. Use when creating a game starter workspace, validating or running a `game.plan.json`, importing/cooking GLB/KTX2/WAV/EXR assets, packaging a title bundle with SteamPipe preview handoff, auditing a Linux/Steam Deck stage offline, checking golden frames with `floki verify frame-diff`, or managing bounded game jobs for agent workflows.
+description: Build, run, replay and verify a Pure Blood Floki game with the game CLI. Use for agent sessions, asset cooking, desktop bundles, mobile library targets, SteamPipe previews and offline jobs.
 version: 2
 ---
 
 # Floki game pipeline
 
-Version 2 skill for Blood 0.0.30 and the `floki game` CLI. Every command writes machine-readable JSON to stdout and diagnostics to stderr. Exit `0` is success, `1` is findings or failure, and `2` is usage error. No game command spawns a compiler, uploads to Steam, or opens a GPU window unless the host entry explicitly does so.
+Use Blood 0.0.30 and a Floki CLI built from the revision under test. Review the title source and lock before running a build or a player. A title can execute code on the host. Keep authoring in Blood and use the binary `game.plan` emitted by the title. Keep JSON, GLB, glTF and native source files out of the project.
 
-## Recipes
+## Start a title outside the engine checkout
 
-### First shot: create, validate, plan, build, preview, run, replay
-
-```sh
-./floki game new starter --floki-rev main
-./floki game check starter
-./floki game plan starter
-./floki game build starter --out out
-./floki game preview starter --level lobby --ticks 240 --seed 0
-./floki game run starter --level lobby --ticks 240 --seed 0
-./floki game replay starter starter/game.run.json
-```
-
-- `new` writes `game.plan.json`, `workspace.blood`, `game/package.blood` pinned to the requested Floki revision, `game/main.blood`, `inputs/smoke.json`, `README.md`, and `AGENTS.md`.
-- `check` and `plan` validate through `floki_title.TitleSpec` and report the canonical plan digest, tick and audio totals, and typed issues.
-- `build` accepts a game directory or plan path and writes a staged `game.build.json` recipe. Use a safe relative `--out` path; absolute paths or paths containing colon/space are rejected.
-- `preview` and `run` step the real deterministic CPU `floki_game.GameSession` and emit `RunReceipt` artifacts; `replay` proves bit-exact convergence from the recorded `InputReplayLog`.
-- Done when every command exits `0`, `game.run.json` validates, and `replay` reports `"converged":true`.
-
-### Import and cook assets
+Run these commands in a new local directory with `floki` and the matching `blood` on PATH. Use the machine's heavy-command wrapper for builds, checks and tests when configured.
 
 ```sh
-./floki game import SOURCE_DIR COOKED_DIR --license CC0-1.0
-./floki game cook SOURCE_DIR COOKED_DIR
+floki game new starter
+cd starter
+blood pkg lock
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store test rules playable bridge
+floki game check .
+floki game build .
+floki game view . --inspect
 ```
 
-- Supported sources: `.glb`, `.ktx2`, `.wav`, `.exr`, and `.png` (see `pkg/cli/game/cook.blood` for the exact cook contract and output layout).
-- KTX2 RGBA8 levels are block-compressed on CPU to BC7, BC5, or BC3 (`--bc-route auto|bc7|bc5|bc3`); existing BC7/BC5/BC3 blocks are preserved, and BasisLz/UASTC stay in their GPU-transcoded container. Lossy block compression records a `bc.quantization` loss in the asset receipt.
-- `import` requires an explicit SPDX license expression and emits per-asset receipts plus an asset ledger; missing or malformed licenses fail closed.
-- Cooked output is read back and verified through the `.fpak` index; tampering or missing inputs must fail. Runtime loading supports cooperative incremental verification through `TitlePakLoader` (`begin`, budgeted `step`, `finish`). Never treat a cook receipt as GPU texture upload proof.
+To select an engine revision, pass a full lowercase 40-digit Git commit ID to `new` with `--floki-rev`. Keep the generated bridge intact. Edit gameplay in `rules/` and presentation in `playable/`. Build regenerates the plan and records the compiler, source, modules, dependencies, plan and executable in `game.build`. Use `floki game play .` to rebuild and play from the terminal.
 
-### Verify golden frames
+## Record and replay
 
 ```sh
-./floki verify frame-diff reference.png candidate.png --threshold 0.01 --out diff.png
-./floki verify frame-diff reference.png candidate.png --corpus golden.json --frame lobby-tick-12 --out diff.png
+floki game run . --ticks 60 --action 1 1 1
+floki game replay .
+floki game slice . --ticks 60 --action 1 1 1
 ```
 
-- Identical frames exit `0`; perceptual regressions exit `1` and write a highlight diff PNG when `--out` is given.
-- With `--corpus` and `--frame`, the reference PNG SHA-256 and extent must match the golden capture spec and an external reviewer approval pin; the verifier never approves frames itself.
-- Golden approval is separate from rendering: visual approval belongs to Astra or the owner.
+Check for exit zero and `converged=true` on replay and slice. Use a fresh recording after changing the plan. To drive the verified executable over standard streams, run `floki game agent .` and validate the protocol 2 greeting, plan digest and bindings. Send one command per line.
 
-### Package and SteamPipe preview
+```text
+frame
+step_frame 1 1
+step_frame 1 -1
+quit
+```
+
+The opening frame has no audio. Each step advances one tick and covers 200 stereo frames at 48 kHz. A repeated observation adds no audio. Inspect the action, HUD and PCM digests with `--inspect` on CPU.
+
+On Windows, request device access before using `game view .` with any of these flags.
+
+| Flag | Check |
+| --- | --- |
+| `--readback` | Read a 640 by 360 D3D11 surface offscreen. |
+| `--probe-av` | Check hidden presentation and muted WASAPI submission. A drained endpoint does not prove audible sound or physical display timing. |
+| `--audio-preview` | Play up to 100 ms. Each complete group of eight ticks reports the HUD-inclusive canvas command digest. |
+| `--window --audio` | Test interactive controls, focus, rendering and sound. Press Esc to exit. |
+
+## Build other targets
+
+Run `floki game build . --target SLUG --opt z` sequentially. The plan must declare the matching slug and profile. Each build has its own receipt. A library still needs an app host, input, display, audio and platform packaging.
+
+| Slug | Artifact | Receipt |
+| --- | --- | --- |
+| `windows-x64` | `out/game.exe` | `game.build` |
+| `linux-x64`, `macos-arm64` | `out/game` | `game.build` |
+| `wasm32-wasip1` | `out-wasi/game.wasm` | `game.wasi.build` |
+| `android-arm64` | `out-android/libfloki_game.so` | `game.android.build` |
+| `ios-arm64` | `out-ios/libfloki_game.a` | `game.ios.build` |
+| `ios-sim-arm64` | `out-ios-sim/libfloki_game.a` | `game.ios-sim.build` |
+
+WASI runs the agent protocol over standard streams. Verify browser integration separately. Use the Android NDK for Android and the matching iPhoneOS or iPhoneSimulator SDK on macOS. Call the four native session exports on their creating thread. Copy every complete frame including the first and last. Retry a short buffer with the reported size. Never resend an accepted action.
+
+## Cook assets and distribute a desktop build
+
+Use a fresh destination for each operation. For licensed inputs, pass the verified SPDX expression to `game import SRC_DIR OUT_DIR --license EXPR`. For local cooking use `floki game cook assets cooked --part-files 64`. Keep the returned index digest for authenticated range reads and incremental builds. A cook receipt does not establish asset rights.
+
+After a Windows build, create and verify a local itch.io archive.
 
 ```sh
-./floki game package starter STAGE_DIR PACKAGE_DIR --target windows-x64
-./floki game package starter STAGE_DIR PACKAGE_DIR --target windows-x64 --app-id 4200002 --depot-id 4200003 --os windows
+floki game package game.plan out bundle --store itch --launch game.exe --build-receipt game.build
 ```
 
-- `package` copies payload files with readback SHA-256, writes canonical manifest, ledger, and receipt artifacts verified by `floki_title.verify_bundle`, and optionally writes preview-only SteamPipe VDFs plus `steam_upload_handoff.json`.
-- The engine never uploads and never runs `steamcmd`; upload stays with the owner/operator.
+Use `--launch game` on Linux and macOS. Check `archive_verified=true`, extract into a clean directory and run the actual executable without a compiler. Compare the output, actions and trace with the original session. The package command leaves `launch_verified=false` and `uploaded=false`.
 
-### Offline Deck/Proton audit
+Steam packaging requires matching app and depot IDs. `floki steam vdf` writes offline previews and reports `payload_bytes_verified_on_disk=false`. A Deck audit checks a staged tree with notices. Verify actual hardware, installation and store distribution separately. Never publish without explicit authorization.
 
-```sh
-./floki game deck-audit starter --stage STAGE_DIR --vdf VDF_PREVIEW_DIR --out deck.audit.json
-```
+## Run bounded offline jobs
 
-- Runs 1280x800 HUD bounds, controller-only starter completion, Linux SteamPipe preview VDF, staged notices/runtime library policy, and save round-trip checks.
-- The report always carries `"device_validated":false`; real Steam Deck/Proton and Steam client validation remains with Astra/owner.
+Read `floki game job schema` for current arguments. From one workspace, use `floki game job start jobs cook assets queued-cook`. Use the printed handle for `status`, then choose either `run` or `cancel` while queued. Read terminal output with `result`. On `job.busy`, check the handle status before retrying. Keep paths relative and free of links or parent traversal.
 
-### Bounded agent jobs
-
-```sh
-./floki game job schema
-./floki game job start JOBS_DIR check starter
-./floki game job status JOBS_DIR job-000001
-./floki game job run JOBS_DIR job-000001
-./floki game job result JOBS_DIR job-000001
-./floki game job cancel JOBS_DIR job-000001
-```
-
-- Job kinds are limited to the fixed game/verify command whitelist. Arguments and output are bounded; output is UTF-8 boundary truncated and persisted in canonical JSON records.
-- `start` creates a queued handle; `run` executes one queued job in-process (no shell, compiler, or network); `status` and `result` poll bounded records; `cancel` only transitions a queued job.
-- `floki game job mcp` serves modern-only MCP 2026-07-28 stdio JSON-RPC with tools `job.start`, `job.status`, `job.cancel`, and `job.result`; it never auto-runs jobs, rejects legacy handshakes, and bounds arguments and output.
-- Threat model: arguments are JSON data and never interpolated into commands, traversal is rejected, terminal records are immutable, and the game job MCP bridge is isolated from the existing world-session MCP daemon.
-
-### Debug a failure
-
-1. Read stderr for the human diagnostic and stdout JSON for typed fields (`issues`, `error`, `passed`, `ok`).
-2. For plan failures, run `floki game check PLAN.json` and inspect `issues[].kind` and `issues[].index`.
-3. For replay failures, verify `game.run.json` matches the plan digest and `game.input.json` has one frame per tick.
-4. For package failures, inspect `package.receipt.json` and rerun with a fresh output directory; existing outputs are rejected.
-5. For visual regressions, keep the diff PNG and check the golden corpus approval pin; never self-approve a visual change.
-
-## Current-schema policy
-
-Every runtime contract accepts only the explicit current schema. `game.plan.json`, `GameInputLog`, run and replay receipts, host settings, `TitleSave` outer and payload envelopes, scene documents, asset manifests, and golden corpora reject missing, older, or newer `schema` values. Do not add backward-compatibility readers or automatic fallbacks; any migration must be a separate explicit offline tool.
-
-## Eval suite
-
-The versioned eval suite is `pkg/cli/game/skill_eval_tests.blood`. Run it with:
-
-```sh
-blood --frozen test pkg/cli/game/skill_eval_tests.blood --engine native
-```
-
-It exercises the recipes above end-to-end against isolated memory filesystems and asserts the documented exit codes and JSON fields.
+Consult [CLI commands](../../pkg/cli/README.md), [player protocol](../../pkg/player/README.md), [title resources](../../pkg/title/README.md), [frame comparison and device checks](../../docs/game-capability-catalog.md) and [offline evaluation tests](../../pkg/cli/game/skill_eval_tests.blood).

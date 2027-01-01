@@ -4,7 +4,7 @@
 
 ## Public API
 
-All operations live on the linear `FilmGpuSession` under the `FilmGpuHost` bundle and `floki_gpu.GpuError`:
+The linear `FilmGpuSession` requires `std.Unsafe` and the `FilmGpuHost` bundle in a local host. It reports `floki_gpu.GpuError`. External Git shows can use the [shared frame contract](../film_pass/README.md#render-one-independent-ink-frame) without raw device rights. The Windows driver stays local.
 
 - `FilmGpuSession.open(backend, width, height)` accepts `.D3D12Nvenc` on Windows x64 with even extents of at least 2. Other hosts or backends fail with `.Unavailable`. Invalid extents fail with `.Driver { code: -1 }`.
 - `FilmGpuSession.close(move session)` drains the device and releases every owned resource.
@@ -34,15 +34,15 @@ if evidence is .Some(frame) {
 }
 ```
 
-With geometry, the session compiles coverage once, uploads it, renders the pixels and returns `InkEvidence` with pass timing and streamed counts. Pass a final `VisibilityProbe` to include owned samples for one rectangle in `frame.samples`. The default probe skips the path-mask readback. With `.None`, the session disables visibility before drawing and returns `.None`. A probe or surface-bound path without geometry fails with driver code `-80`.
+The session passes its extent and synchronous device operations to [`floki_film_pass.render_ink_frame`](../film_pass/frame.blood). With geometry, the pass compiles coverage once, uploads it, renders the pixels and returns `floki_film_pass.InkEvidence` with pass timing and streamed counts. Pass a final `floki_visibility.Probe` to include owned samples for one rectangle in `frame.samples`. The default probe skips the path-mask readback. With `.None`, the session disables visibility before drawing and returns `.None`. A probe or surface-bound path without geometry fails with driver code `-80`.
 
-The operation checks the destination, scene and camera feeds before submission. An empty operation stream fails with `-2`. Invalid geometry, coverage or probe bounds fail with `-80`. A local reset clears visibility and retained tile history on success and failure, including any gate bound through the lower-level calls. Use the destination only on success, since evidence readback can fail after color readback. Use the separate build, render, readback and clear calls when you need to inspect multiple rectangles on the resident gate.
+The operation checks the destination, scene and camera feeds before submission. An empty operation stream fails with `-2`. An unavailable camera feed fails with `-86`. Invalid geometry, coverage or probe bounds fail with `-80`. A local reset clears visibility and retained tile history on success and failure, including any gate bound through the lower-level calls. Use the destination only on success, since evidence readback can fail after color readback. Use the separate build, render, readback and clear calls when you need to inspect multiple rectangles on the resident gate.
 
 ## Four-sample surface evidence
 
 Both backends use [the compiled ink upload](../ink/compiler/covered_frame.blood) and [the same tile history](../ink/compiler/sample_history.blood). Keep the original operation order through raster and composite dispatches. A plate save preserves the four colors in a shared tile. A write to that tile starts a new lifetime when the previous colors no longer apply.
 
-Use the [visibility contract](../visibility/README.md#read-four-samples-per-pixel) to interpret `VisibilitySamples`. Each pixel has four axial depths and owner slots in rotated-grid order. Match `table_digest` to the bound surface table before interpreting one-based triangle witnesses. Only the exact nonempty probe returns per-path masks. Counts use strips of at most 64 rows and omit the path tail. They include misses, paint, ambiguity and inconsistent owner, depth or witness values.
+Use the [visibility contract](../visibility/README.md#read-four-samples-per-pixel) to interpret `floki_visibility.Samples`. Each pixel has four axial depths and owner slots in rotated-grid order. Match `table_digest` to the bound surface table before interpreting one-based triangle witnesses. Only the exact nonempty probe returns per-path masks. Counts use strips of at most 64 rows and omit the path tail. They include misses, paint, ambiguity and inconsistent owner, depth or witness values.
 
 Direct3D 12 checks the resident header again after the copy fence. Metal keeps the upload layout with the completed exposure and gathers the requested rows from tightly packed planes. Both feed the same mask decoder and witness checks. The [plate regression](film_gpu_tests.blood) separates foreground and background draws with a save. On the half-pixel boundary two lanes belong to each surface. The expected resolved RGBA8 bytes are `78 58 68 ff`.
 
@@ -77,7 +77,7 @@ With explicit device access, run `blood --frozen test pkg/film_gpu/shaders/recei
 
 ## Checks
 
-Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native`. The [frame tests](frame_tests.blood) trace submission order and cleanup after invalid inputs, upload, rendering and evidence failures. With device permission, include the Windows hardware tests using Blood 0.0.30:
+Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native`. The [shared frame tests](../film_pass/frame_tests.blood) trace submission order and cleanup after invalid inputs, upload, rendering and evidence failures. The [session tests](frame_tests.blood) check device admission, driver codes and retained history reset. With device permission, include the Windows hardware tests using Blood 0.0.30:
 
 ```sh
 blood --frozen test pkg/film_gpu

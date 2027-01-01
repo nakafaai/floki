@@ -104,7 +104,7 @@ Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidat
 
 | File | Source |
 | --- | --- |
-| `reference.json` | [LinearReference](linear/comparison.blood), up to 2 KiB. Fields in order are `schema` (1), `plan_sha256` (`floki_film.benchmark_plan().digest()`), `scene` (Blood enum such as `"CoatedGlass"`), `scene_sha256`, `path_plan_sha256`, `frame`, `tick`, `width`, `height`, `seed`, `samples` (4096) and `rgb_sha256` (SHA-256 of the complete CPU plane). |
+| `reference.json` | [LinearReference](../film/linear.blood), up to 2 KiB. Fields in order are `schema` (2), `plan_sha256` (`floki_film.benchmark_plan().digest()`), `subject` (`Workload { scene }` or `Calibration { slot, inputs_sha256 }`), `scene_sha256`, `path_plan_sha256`, `frame`, `tick`, `width`, `height`, `seed`, `samples` (4096) and `rgb_sha256` (SHA-256 of the complete CPU plane). |
 | `reference.f32` | Independent high-sample CPU RGB means. Approve the scene, camera, shutter and color conventions before collecting the candidate. Freeze `scene_digest` and `plan_digest` from the intended [offline candidate plan](../gpu/film_path/plan.blood) as `scene_sha256` and `path_plan_sha256`. The latter binds the candidate backend and its 64-sample schedule. |
 | `receipt.json` | The original [FilmPathReport](../gpu/film_path/contract.blood) field `receipt` alone, up to 16 KiB. Keep its full ordered stratum and AOV records. |
 | `beauty.f32` | From the same raw report, write `aovs.beauty` in R, G, B order. Emit each component with `bytes.push_u32_le(std.f32.to_bits(value))`. |
@@ -113,6 +113,14 @@ Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidat
 The reader checks the plan and coverage, then streams up to 4096 pixels per plane at once. It reconstructs both [FilmPath plane digests](../gpu/film_path/aov.blood) and checks the CPU digest over the same bytes used for measurement. Invalid metadata, mismatched pins, wrong lengths, non-finite values or invalid readback ranges fail with exit 1. Usage errors exit 2.
 
 On success stdout contains one JSON measurement. `rgb_mae`, `rgb_rmse` and `rgb_max_abs` use all RGB components at equal weight. `luminance_noise_rms` is the square root of the pixel average of the [denoiser variance estimate](../denoise/aov.blood), `max(second - mean², 0) / (samples - 1)`. This estimates noise in the fixed-budget luminance mean using pooled moments. It cannot isolate variation between shutter strata. A single comparison supplies no temporal variance, timing, memory, replay, cross-backend verdict or scene approval. Independently verify how the host produced both captures.
+
+For an emissive chart from the [CPU chart writer](../film_host/README.md#publish-a-cpu-calibration-reference), use the explicit calibration command. Obtain the third pin from the reviewer's original [LinearChartInputs](../film/linear.blood) record before rendering.
+
+```sh
+./floki linear-compare calibration captures/chart --reference-sha256 "$chartManifestPin" --receipt-sha256 "$chartReceiptPin" --inputs-sha256 "$chartInputsPin"
+```
+
+The comparator reconstructs the chart input digest from the plan, schedule slot, scene and path digests and the pinned transport conventions. It requires equality with both the manifest field and the reviewer input pin. The schema 2 JSON measurement identifies its `target` as `Calibration` with that pin or `Workload` with the selected scene ID. The nested reference preserves the subject. Neither command accepts the other subject or an older manifest. A calibration result counts only for the chart.
 
 Run the [CPU tests](linear/comparison_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/linear` after the workspace check.
 
@@ -166,6 +174,8 @@ The [starter](game/scaffold.blood) pins all Floki dependencies to the same commi
 
 At the text prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop.
 
+For a title with [file-backed resources](../title/README.md#supply-resources-before-play), load the files in the executable adapter. Bind their digests when emitting the plan and pass the pinned specification and current bytes to the player. Run `game play` again after an edit. It regenerates the plan and rebuilds before starting a fresh session. The source and lock digests can stay the same while the plan changes. Record new input for that plan.
+
 Try changing the wall cell in `rules.LOBBY` from 11 to 4 in `rules/src/level.blood`. Rebuild and start the lobby with seed 0. Three right steps bring the player into contact with the wall. A fourth leaves the player at cell 3. The same wall position determines collision, the picture and the level digest. Record fresh input after changing the world.
 
 The generated tests cover three parts of the title.
@@ -180,7 +190,7 @@ Edit `Session.bindings` and `Session.present` in `playable/session.blood` to cha
 
 ### Check and build a title
 
-The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android` and `out-ios`. Keep links, native sources, foreign declarations and JSON files out of the project. Game project, package, asset and Deck paths reject JSON-family and glTF names, including compressed documents. The Steam VDF command applies this rule to file and directory arguments. Descriptions and exclusion patterns can still name excluded formats. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
+The [source check](game/source.blood) hashes relative paths and exact bytes of Blood files and the root `package.lock`. It excludes `.git` and `.blood` and rejects workspace sources under `out`, `out-wasi`, `out-android`, `out-ios` and `out-ios-sim`. Keep links, native sources, foreign declarations and JSON files out of the project. Game project, package, asset and Deck paths reject JSON-family and glTF names, including compressed documents. The Steam VDF command applies this rule to file and directory arguments. Descriptions and exclusion patterns can still name excluded formats. The scanner checks local paths and Blood tokens, including expressions inside interpolated strings. It does not sandbox a program, evaluate computed filenames or audit fetched dependency implementations.
 
 | Command | What it does |
 | --- | --- |
@@ -205,6 +215,9 @@ For a native app, compile the [session library](../player/README.md#embed-a-nati
 | --- | --- | --- | --- |
 | `floki game build . --target android-arm64 --opt z` | Android NDK on `ANDROID_NDK_HOME` | `out-android/libfloki_game.so` | `game.android.build` |
 | `floki game build . --target ios-arm64 --opt z` | macOS with the iPhoneOS SDK | `out-ios/libfloki_game.a` | `game.ios.build` |
+| `floki game build . --target ios-sim-arm64 --opt z` | macOS with the iPhoneSimulator SDK | `out-ios-sim/libfloki_game.a` | `game.ios-sim.build` |
+
+Declare both the slug and profile as `ios-sim-arm64` for the ARM64 iOS Simulator. The starter includes this target. The [build recipe](game/build.blood) passes `arm64-apple-ios17.4-simulator` to Blood. Link the archive for the selected destination and keep its matching receipt. A simulator build leaves the iOS device archive and receipt untouched.
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
@@ -220,11 +233,11 @@ Use `game view` after a native desktop build to check the existing executable wi
 | --- | --- |
 | `floki game view . --inspect` | Read the initial picture, press right, then press left. Print tick, state digest, draw count including the HUD, sample interval and nonzero PCM word count. This uses no graphics or sound device. |
 | `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D11 surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
-| `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. |
+| `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. Each complete group of eight ticks reports `picture_slot`, the final tick, 1,600 stereo frames and `canvas_sha256` for the draw commands including the HUD. A short final group keeps its audio without inventing a picture or padding the track. The digest covers commands before presentation. |
 | `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies.
+The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
@@ -280,7 +293,7 @@ Use the actual SPDX expression for your files. [Import](game/import_cmd.blood) r
 
 Supply a source tree of up to 16,384 regular files, at most 64 MiB each, with at most eight path segments. Use a fresh output directory. The [cookers](game/cook.blood) validate [FMESH v2](../assets/README.md) binary geometry, KTX2, 48 kHz mono or stereo 16/24-bit PCM WAV, EXR and PNG. KTX2 RGBA8 block compression runs on the CPU and records `bc.quantization` loss. Existing supported BC blocks and Basis payloads pass through. PNG round trips losslessly. Supply `.fmesh` geometry produced by `floki_assets.encode_meshlet_mesh`. The game pipeline rejects GLB and glTF, including JSON scene chunks renamed as binary meshes.
 
-The [collection writer](game/parts.blood) sorts logical paths and starts a new part at 128 files or 64 MiB of source data. Smaller trees use a single archive. Pass `--part-files N` (1 to 128) to request an indexed collection even for a small tree. The `assets.index` digest pins every part receipt. To reuse verified parts with unchanged inputs, supply `--reuse-from DIR --reuse-sha256 HEX` with the previous collection and its trusted `index_sha256`. Keep the same part size for stable boundaries. Use a fresh destination each time. The optional `--cancel-file FILE` stops cooking when the file appears between assets or parts.
+The [collection writer](game/parts.blood) sorts logical paths and starts a new part at 128 files or 64 MiB of source data. Smaller trees use a single archive. Pass `--part-files N` (1 to 128) to request an indexed collection even for a small tree. The `assets.index` digest pins every part receipt. To reuse verified parts with unchanged inputs, supply `--reuse-from DIR --reuse-sha256 HEX` with the previous collection and its trusted `index_sha256`. Keep the same part size for stable boundaries. Use a fresh destination each time. Before publishing `assets.index`, the writer reads back every part in 64 KiB chunks and checks each digest. The optional `--cancel-file FILE` stops cooking between assets, between parts or during the final verification pass.
 
 Use `floki game read-asset DIR INDEX_SHA256 ASSET OFFSET LENGTH NEW_FILE` to read a nonempty byte range from a collection into a new file. The loader reads one complete archive for verification and decompresses the requested range. Other parts remain unopened.
 
@@ -328,7 +341,7 @@ Use an existing `assets` tree and a new `queued-cook` destination. Substitute th
 
 Run all commands from the same workspace. Use relative paths with forward slashes and avoid links and parent traversal. The [queue policy](game/job_policy.blood) checks arguments and existing path components at `start` and again before `run` claims the job. A rejected preflight leaves the job queued.
 
-The [record store](game/job_record.blood) allocates handles under a lock and writes binary `job-NNNNNN.job` files. Only an explicit `run` executes a job, in process without a shell or compiler. Use `floki game job cancel JOBS_DIR HANDLE` while queued. Only one caller can claim or cancel a job. Terminal records are immutable. Optional `--max-output N` immediately after the kind limits each stream to 1 through 65,536 bytes, default 8,192. Truncation respects UTF-8 boundaries.
+The [record store](game/job_record.blood) allocates handles under a lock and writes binary `job-NNNNNN.job` files. Only an explicit `run` executes a job, in process without a shell or compiler. Use `floki game job cancel JOBS_DIR HANDLE` while queued. Each start tries the allocator lock once. Run and cancel each try the handle lock once. A busy lock returns `job.busy` without claiming the operation. Read its status before retrying. The runner holds its handle through the terminal write. Cancellation is limited to queued work. Terminal records are immutable. Optional `--max-output N` immediately after the kind limits each stream to 1 through 65,536 bytes, default 8,192. Truncation respects UTF-8 boundaries.
 
 See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [title contract](../title/README.md) and [recipe and license catalog](../../docs/game-capability-catalog.md).
 

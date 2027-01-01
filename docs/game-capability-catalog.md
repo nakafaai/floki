@@ -81,7 +81,7 @@ Use `floki game play . --window --audio` or `floki game play . --probe-av` to re
 
 Use `floki game build . --target wasm32-wasip1 --opt z` to produce `out-wasi/game.wasm` and `game.wasi.build`. A WASI Preview 1 host can run the same agent protocol over standard streams.
 
-For an ARM64 app, build with `--target android-arm64` and the Android NDK or `--target ios-arm64` on macOS with the iPhoneOS SDK. The [build recipes](../pkg/cli/game/build.blood) produce `out-android/libfloki_game.so` or `out-ios/libfloki_game.a` and separate receipts. Keep the generated `bridge/` files unchanged. Use the [native session](../pkg/player/README.md#embed-a-native-session) on its creating thread. Copy the complete initial frame before advancing and repeat after every accepted tick. A short buffer returns the required length without writing. Close the token when finished.
+For an ARM64 app, build with `--target android-arm64` and the Android NDK or use macOS with `--target ios-arm64` for the iPhoneOS SDK and `--target ios-sim-arm64` for the iPhoneSimulator SDK. The [build recipes](../pkg/cli/game/build.blood) produce `out-android/libfloki_game.so`, `out-ios/libfloki_game.a` or `out-ios-sim/libfloki_game.a` with separate receipts. Keep the generated `bridge/` files unchanged. Use the [native session](../pkg/player/README.md#embed-a-native-session) on its creating thread. Copy the complete initial frame before advancing and repeat after every accepted tick. A short buffer returns the required length without writing. Close the token when finished.
 
 ### Replay a recorded session
 

@@ -143,6 +143,63 @@ from each ball centre to the filled stock minus the ball radius. The
 shoulder from a miss at the neck. A cut sole is rejected. All queries
 return an error if their refinement or resolution limit is reached.
 
+## Measure material and apply gravity
+
+Give each homogeneous piece a unique `PieceId` and one [mass source](mass/properties.blood).
+Use `.MeasuredKg(kg)` for the mass in kilograms recorded by a scale after
+cutting the piece, or `.DensityKgM3(density)` for a known material density
+in kg/m³. Both require positive finite values. Keep the measurement record
+with the asset. A total weighing alone cannot locate the centre of mass of
+an assembly made from different materials.
+
+Use the same local datum and world axes for every part and contact.
+
+- `MassPart.cuboid(id, center_m, size_m, rotation, source)?` takes the full
+  local lengths in metres and a finite nonzero quaternion. For a solid
+  board already in the contact representation, `board.solid_mass(source)?`
+  uses the stored `Obb3D` half extents and piece offset. Doorways are
+  rejected. Enter the actual boards around openings and empty bays.
+  Leave out culling bounds, clearance volumes and duplicate drawing layers.
+- `post.solid_mass(source)?` fills a `TurnedSolid` to its axis. For a
+  vessel use [outer.shell_mass(cavity, source)](mass/turned.blood) with
+  a second coaxial `TurnedSolid` describing the empty space. The cavity
+  must stay within the height of the stock. Match the upper caps for
+  an open top and raise the cavity base to leave a floor. The wall must
+  have positive thickness across every cubic span. The cavity contributes
+  no material and the remaining stock takes the outer piece ID.
+
+```blood
+let body = floki_math.mass_properties([
+    board.solid_mass(.DensityKgM3(density))?,
+    outer.shell_mass(cavity, .MeasuredKg(empty_vessel_kg))?,
+])?
+let load = pad.load([body.static_mass(max_step_m)?], gravity_m_s2, tolerance_m)?
+let stable = load.can_rest(friction, inset_m)
+```
+
+`mass_properties` accepts one or more pieces and checks every pair.
+Duplicate IDs fail even when far apart. An exact flush joint along a
+world axis is allowed. Overlap or uncertain separation returns
+`.Unresolved`. The enclosing box of a turned part only tests exclusion,
+so nested or closely interlocking shapes may need a separate proof.
+The [vessel tests](mass/turned_tests.blood) check annular volume, a
+raised floor, a taper and a wall that breaks through between knots.
+
+Read `volume_m3`, `kg`, `center_m` and `inertia_kg_m2` in double precision.
+The symmetric `Mat3` is about the combined centre in world axes. Its
+off-diagonal entries include the inertia tensor sign. The [assembly
+tests](mass/properties_tests.blood) cover rotation, translation and tipping.
+The calculation uses [Mirtich's mass integrals and parallel-axis relations](https://people.eecs.berkeley.edu/~jfc/mirtich/massProps.html)
+and [Gauss-Legendre quadrature](https://dlmf.nist.gov/3.5#v) on the
+annular sections. The highest polynomial degree is twelve.
+
+`static_mass` checks the requested float32 spacing (default 0.0001 m)
+before converting the centre for a [bearing](#check-a-bearing-or-attachment).
+Reserve that precision in the support margin. Supply acceleration in
+m/s² to obtain reaction in N and moment in N·m. Check the contacts between
+pieces separately. Combining their masses establishes no attachment or
+support capacity.
+
 ## Check moving limbs and a grip
 
 For one moving segment and a fixed shape, [sweep_segment](contact/sweep.blood)
@@ -187,6 +244,40 @@ let seated = pad.fits(0.000002)
 [box_joint](contact/bearing.blood) checks that the two faces oppose each other. For an explicit polygon, `box_bearing(board, top, rim)` measures the entire convex rim, ordered around the perimeter in either direction, with 3 to 256 distinct corners. A turned vessel may supply its actual bearing ring. Check the rest of the object separately for penetration and movement. Positive `max_gap_m` measures lift. Negative `min_gap_m` measures intrusion. Negative `edge_margin_m` measures overhang. See [placement tests](contact/bearing_tests.blood) for working examples on rotated boards and doorway pieces.
 
 For a seated patch, call [pad.load](contact/loads.blood) with the masses and their centres in world coordinates, the acceleration vector in m/s² and the same tolerance. Include the mass of the carrier. For an unfastened base, `can_rest` checks the friction coefficient and the required inset of the line of action from each edge. For a fixed attachment, inspect tension, compression, shear and the reaction moment about the pad centroid. The [load tests](contact/load_tests.blood) cover a shelf, a wall bracket and a ceiling. This static single-patch calculation reports demand. Fastener capacity and load sharing among independent brackets require separate data.
+
+### Check one assembly on several feet
+
+Measure each actual contact with `box_joint` or `box_bearing`. Supply the
+complete slice of patches to [coplanar_load](contact/support.blood). Use
+one patch for a continuous base. Include every mass once, in kilograms,
+with centres in the same local metre frame as the receivers and rims.
+
+```blood
+let load = floki_math.coplanar_load(pads, masses, gravity_m_s2, tolerance_m)?
+let stable = load.can_rest(static_friction, required_inset_m)
+```
+
+The patches must face the same way, share a plane and have disjoint
+interiors. A shared edge is valid. Each corner must fit within the supplied
+tolerance and the rounding range of its float32 coordinates. A resolved
+gap, penetration or overhang fails the query, even with a loose tolerance.
+Give the acceleration in m/s². It must press the assembly into the plane.
+
+The result gives the total reaction in newtons and its moment in N·m about
+the **first patch centroid**. The gravity line may pass between the feet.
+`tip_margin_m` gives the smallest signed distance in metres to a supporting
+line of the convex hull of all rim vertices. Zero is incipient tipping.
+Require a positive inset for a stability reserve. Use one dimensionless
+static friction coefficient valid at every patch. For different coefficients
+their minimum gives a conservative test. No individual reaction, material
+strength or contact pressure follows from the hull.
+
+The [analytic controls](contact/support_tests.blood) cover a six-foot
+assembly, diagonal edges and a tilted plane. See [Bretl and Lall, section
+I.A](https://lall.stanford.edu/papers/bretl_eqmcut_ieee_tro_projection_2008_08_01_01/pubdata/entry.pdf#page=2)
+on static equilibrium and [Caron, Pham and Nakamura, proposition
+4](https://scaron.info/papers/journal/caron-tro-2016.pdf#page=6) on combining
+support polygons.
 
 ## Splines, Morton 3D coding, and low-discrepancy sampling
 
