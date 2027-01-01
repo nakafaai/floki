@@ -39,9 +39,33 @@ The original design identified five generic device responsibilities in the show 
 
 ## Implementation status
 
-The CLI creates a project, checks its structure and locked dependency graph, invokes the frozen compiler and can run a compiled film. The `show` member contains direction and its tests. The `film` member provides the device and process entry. A Git dependency cannot provide or request `std.Unsafe` under [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L383). The default [DXR starter](../../pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project) can lock its Git dependencies and test its direction package. Its native capture, development and encode operations still require raw memory access, so the complete starter binary remains blocked.
+### Build and run a film
 
-Windows supports the D3D12 scene and visibility paths, NVENC delivery and offline MOV verification. On macOS, AudioQueue callbacks and standalone Metal compute passes have run on device.
+`floki film new DIR` creates a project offline. The `show` package contains direction and tests with `caps: []`. The `film` package supplies the executable entry and the device implementation.
+
+Both `floki film check DIR` and `floki film build DIR` validate the project and its frozen lock. They check the show separately, fetch the [pinned SDK revision](../../pkg/cli/film/scaffold.blood) over HTTPS, verify the origin and commit, and stage the show in a temporary local workspace. The build needs network access. The resulting executable runs without an SDK checkout.
+
+This separation keeps raw memory access in trusted local FFI packages, as required by [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385). A downloaded dependency cannot request `std.Unsafe`. The show has no driver authority.
+
+A successful build publishes `out/film.exe` on Windows or `out/film` on macOS and Linux by default. A failed build preserves the previous executable. The [film CLI](../../pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project) can run the binary directly or forward verification, rendering and delivery commands.
+
+### Windows capture and delivery
+
+The host requires `--enable-hardware INDEX` for device work. DXR capture uses admitted optics artifacts. NVENC delivery requires a supported NVIDIA GPU on Windows x64.
+
+- **Capture.** The [GPU driver](../../pkg/gpu/README.md) checks each mapped region before packing or reading a row. On an RTX 4070 Ti, the original and updated drivers produced identical PNGs and decoded RGBA for Rainlight frame 101 at 1920 × 1080 and 128 samples per pixel. The test checked fence completion and the lengths of both result planes. It did not compare the sample moments independently.
+- **Delivery.** The [host](../../pkg/film_host/README.md) streams pictures and audio intervals through [MuxWriter](../mux.md#stream-a-camera). Each streamed MOV and Annex B stream has a 64 GiB limit. The writer selects extended media sizes and 64-bit chunk offsets when needed.
+- **Verification.** `--verify --deliver DIR` checks records, digests and container structure offline. [Decoded pair verification](../../pkg/verify/README.md) also checks decoded pictures and PCM through a decoder, reading the source in 64 KiB blocks.
+
+A clean Windows project verified 30 locked dependencies and passed three show tests. A standalone film rendered six 320 × 180 frames. The H.264 and HEVC MOV files matched the SDK build byte for byte. Independent decodes confirmed six frames and 9,600 stereo sample pairs per movie at 48 kHz. Long-form delivery still needs a timed run and recovery evidence.
+
+### Frame ownership
+
+The [film pass](../../pkg/film_pass/README.md#render-one-independent-ink-frame) validates a frame, plans coverage, reads visibility and clears session state. A standalone client at [e20bce7a](https://github.com/nakafaai/floki/commit/e20bce7a2f513c71d2b5ec6346df5371f8269d3d) passed four tests without FFI grants. The client supplies recording operations. The pass opens no device. A separate D3D12 test checked visibility on a covered frame, rejected stale reads and verified every pixel of the next plain frame.
+
+### Metal
+
+The host still needs Metal capture and delivery. AudioQueue callbacks and standalone compute passes have run on macOS.
 
 A separate [typed Metal client](../../pkg/film_metal/README.md#verify-a-standalone-client) exercised F1 and F2 together on an Apple M3 Pro with Metal API Validation. It fetched [ef18de6e](https://github.com/nakafaai/floki/commit/ef18de6e93f8fd71ab292aa9486c33fef1116410) from Git, passed a frozen Blood 0.0.30 check and built in development mode with a read-only store. It rendered two overlapping planes with a half-pixel cut and a plate save between draws. Hardware ray queries and compiled ink produced the expected RGBA8 and parent ID at all 2,073,600 pixels. All 8,294,400 lanes were painted, with zero misses, ambiguous samples or incorrect witnesses. This single-frame test covers the recorder and readback. Show-image parity, full film capture and macOS delivery remain open.
 
@@ -54,11 +78,10 @@ The [three-exposure client](../../scripts/metal/main.blood) fetched [929a49c4](h
 - Every visual change is gated by 0 LSB canonical parity unless explicitly reviewed with evidence.
 - Nenek loses archive data, generic GPU/render code, the JSON modular reader and JSON episode source in stages, each proven by parity and tests.
 - Existing hard-coded Floki film demos remain regression examples until their generic camera, capture and delivery functions move into the host without changing pinned pixels.
-- The workspace package list, DAG grants, source audit inventory and candidate evidence counts change when `pkg/film_gpu` and `pkg/film_host` are added; all must be updated in the same pull request.
+- Update the [workspace](../../workspace.blood), [dependency checks](../../pkg/cli/dag.blood), [source inventory](../../pkg/cli/source_audit.blood) and [candidate validation](../../.github/workflows/full.yml) together when package membership or source grants change.
 
 ## Follow-up work
 
-- Resolve raw device operations in the default Git-pinned film starter under Blood 0.0.30 capability rules.
 - Integrate the typed Metal take into film capture and compare the resulting shots with approved images. Verify macOS audio, encoding and delivery end to end.
 - Connect the typed episode books to the show interface. Remove generic show-side rendering only after matching the reference images.
-- Wave 4: long-form reels, sharding, resume, delivery presets, installer, external-film example and public benchmark.
+- Measure long-form export and recovery across reels, wire [delivery presets](../../pkg/film/preset.blood) into the host, complete installer validation and publish the film benchmark.
