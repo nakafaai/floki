@@ -70,6 +70,28 @@ Run `blood test pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood` to exerci
 
 Run `blood test pkg/graph/instancing_tests.blood` to verify ABI layouts, zero-copy refit hysteresis, and the 10,000,000-instance streaming cull and LOD suite.
 
+## Measure solid parts in one frame
+
+Give each physical box its own transformed entity and nonzero contact owner.
+Specify full local edge lengths and a center offset in metres with
+[`LocalBox`](placement/solid.blood). Call `world.place_boxes(parts, datum, tolerance_m)`
+with one nearby integer millimetre datum. The call propagates the hierarchy
+and preserves input order. It rejects duplicate identities, missing transforms,
+invalid extents, unrepresentable shear and corner conversion errors above the
+requested metre tolerance. The conversion check starts from the propagated
+affine transform. It cannot recover submillimetre detail lost to integer
+translations. Keep fine offsets local.
+
+Use the returned `shape` for the plan and contact queries. A placed box
+reports its immediate parent, physical edge lengths and solid volume.
+For a box on a shelf, call `item.bearing_on(shelf)` and inspect the minimum
+and maximum gaps, edge margin and contact area before accepting the pose.
+Check every candidate again after motion. Support is independent of parenting.
+The [cabinet tests](placement/solid_tests.blood) cover a turned shelf and a
+book that rises, sinks or hangs over an edge. For a hollow case, specify each
+solid board separately. A box enclosing the case would fill the opening.
+Curved props need their own shape queries and load checks.
+
 ## Generic SoA ECS, non-fragmenting hierarchy, and World Partition
 
 Use `WorldCommandBuffer.extend_checked(world, additions)` to stage commands before committing other effects. It checks the entire queue against the current world and preserves earlier commands on failure. Validation follows the final parent edges through non-spatial groups and composes local transforms before accepting the batch. A move can fail if it puts an unchanged descendant outside the signed 64-bit millimetre range. Even an empty queue checks the hierarchy so a host can stage events without a later propagation failure. [Flushing](world_ecs.blood) checks the queue again, because the world may have changed since staging.
