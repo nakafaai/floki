@@ -145,7 +145,7 @@ Run focused CPU checks from the repository root:
 blood --frozen test pkg/film_show pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood pkg/film_host/master_tests.blood
 blood --frozen test pkg/audio/wav_tests.blood
 blood --frozen test pkg/film/cache_tests.blood
-blood --frozen test pkg/cli/film/commands_tests.blood pkg/cli/film/build_tests.blood
+blood --frozen test pkg/cli/film
 ```
 
 ```text
