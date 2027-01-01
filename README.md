@@ -144,7 +144,9 @@ The CPU-only timeline commands `floki edit inspect`, `floki edit check`, `floki 
 
 [Create a game](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) with `floki game new DIR`. The starter separates the title's Blood rules from the executable. The [title package](pkg/title/README.md) defines levels, actions, recordings and bundle verification. The [player](pkg/player/README.md) runs those rules at 240 simulation ticks per second of game time, with terminal input or scripted actions.
 
-Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies, builds the title executable and records its digest. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
+Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
+
+Before creating game state, the player checks each [resource](pkg/title/README.md#supply-resources-before-play) against the title's content bindings and rejects missing prerequisites or cycles. It decodes and cooks every bound world. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
 
 The [host library](pkg/host/README.md) provides scene, HUD and audio services. The [game CLI](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) also imports and cooks assets, verifies staged bundles and compares reference frames. Its job queue accepts only offline operations that need no child process.
 

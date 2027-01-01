@@ -11,12 +11,16 @@ in scripted mode. It opens no display or audio device.
 
 Implement `floki_player.Rules` for the title's owned state. Blood 0.0.30
 requires `std.Storable` on the state so the player can mutate the factory result.
-The factory receives a zero-based level index and the effective `u64` seed.
-Call the player from the executable entry point with the title spec and factory.
+The factory receives a zero-based level index, the effective `u64` seed and
+the verified slice of [resources](../title/README.md#supply-resources-before-play).
+Its signature is `(u64, u64, [floki_title.Resource]) -> S`. The player checks
+every declared binding before constructing the state. The same slice is
+available to the factory without a second file read. For a procedural title
+with no bindings, return an empty list from `rules.resources()`.
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    floki_player.play(rules.title(), create)
+    floki_player.play(rules.title(), rules.resources(), create)
 }
 ```
 

@@ -106,12 +106,14 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 
 | Command | What it does |
 | --- | --- |
-| `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`. |
+| `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`, `modules_sha256` and `lock_sha256`. |
 | `floki game plan DIR` | Executes `blood --frozen run game.main -- --emit-plan`, then reads and validates the newly emitted binary `DIR/game.plan` and requires a declared target. |
 | `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and compiles `game.main` with the frozen compiler. Publishes `out/game.exe` for Windows or `out/game` for Linux and macOS, plus the text receipt `game.build`. |
 | `floki game play DIR` | Rebuilds for the host and starts an interactive text session. |
 
-The default build uses the declared native profile, `--opt 3` and `--lto full`. Supported target slugs are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) records the source and lock digest, plan digest, title, target, launch path, executable size and SHA-256. Keep it with the matching build.
+The default build uses the declared native profile, `--opt 3` and `--lto full`. Supported target slugs are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain. The [build receipt](game/build_receipt.blood) uses `floki.game.build.v2`. It records the combined project identity, separate SHA-256 values for the Blood modules and lockfile, the plan digest, title, target, compiler version, optimization settings, launch path, executable size and digest. The compiler version fingerprint covers the exact output of `blood version`, including its final newline. It does not attest the compiler executable. The build compares version reports in the project directory before and after compilation. Keep the receipt with the matching build. Older receipts require a fresh build.
+
+The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
 
 At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop. The starter shows position as text. It opens no GPU window and makes no measurement of graphics or audio devices.
 
