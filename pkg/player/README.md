@@ -176,6 +176,10 @@ arrow and D move right. Pass `take_input()` to the next tick. Key repeats
 are ignored and simultaneous opposite presses cancel. Call `reset()` on
 focus loss. Other titles choose their own bindings.
 
+Use the [CLI viewer](../cli/README.md#inspect-or-display-a-verified-player)
+to exercise these bindings against a verified desktop executable. The host
+decodes the agent's frames and submits samples from each completed tick.
+
 ## Automate and replay
 
 Pass these argument lists to the title executable from the project directory.

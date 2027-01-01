@@ -26,6 +26,10 @@ The executable and bridge are separate roots. Both depend on the title's `playab
 
 ### Execute trusted workspaces explicitly
 
+The [desktop viewer](../../pkg/cli/game/view.blood) launches only the verified executable through its standard agent protocol. This preserves a process boundary between editable title code and local platform drivers. The [stream](../../pkg/cli/game/stream.blood) checks the opening plan identity, exact tick sequence, bounded frame replies and final completion counts. Closing early sends a quit request. On failure the host aborts the child. No game project imports the Windows GPU package.
+
+The [window loop](../../pkg/cli/game/window.blood) uses the desktop clock and carries partial ticks across pumps. It drains up to 24 ticks at a time, retaining any backlog. Each completed tick contributes one stereo block. Only the latest picture goes to the display. The CLI's existing platform entry supplies D3D11 and WASAPI operations. Device access requires explicit command flags and is unavailable to offline jobs.
+
 The [CLI](../../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) separates commands that invoke the toolchain or run a title from operations on existing files. The former require a trusted directory. A frozen lock constrains dependency resolution. It does not sandbox a consumer's code.
 
 1. `game new DIR [--floki-rev REV]` writes source and manifests. Run `blood pkg lock` and `blood pkg fetch` in the consumer workspace and review the lock. `game check DIR` invokes the frozen compiler.
