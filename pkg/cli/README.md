@@ -68,6 +68,23 @@ Offline validation checks version 1, a reduced rational frame rate from 1 throug
 
 All four commands are pure CPU and deterministic. They never decode or encode media, render pixels, write files, open a GPU device or spawn a process. Unknown subcommands, extra arguments, unknown flags, duplicate `--frame` values and missing flag values exit 2 with usage; a missing file exits 1 with a diagnostic.
 
+## Measure an editorial round trip
+
+Run the fifth [ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md) workload from the workspace root with Blood 0.0.30 and its matching standard library.
+
+```sh
+blood pkg fetch
+blood --frozen check
+blood --frozen --read-only-store build floki_cli.main --dev -o floki
+./floki edit benchmark
+```
+
+The [CPU benchmark](edit/benchmark.blood) builds an 18-frame, 1920×1080 index at 30 fps. The serialized index is the fixture content. The offline reel carries no media bindings. Three six-frame clips play source frames 12–17, 6–11 and 0–5 in that order, with linked stereo sound at 48 kHz. Each pass compiles the edit, encodes canonical JSON, checks the decoded decisions, restores the timeline against the offline reel and checks all 18 frame partitions and source ranges. At the second cut, frame 12 covers ticks [96, 104) and samples [19200, 20800). It selects source frame 0 and samples [0, 1600).
+
+On success stdout contains one validated [BenchmarkReceipt](../film/README.md#benchmarkblood). Compare `output_sha256` and `replay_sha256` for the two independently reconstructed, re-encoded decision lists. The monotonic `work_ns` measures the first pass. Subtract it from `total_ns` for the contiguous replay span. Both include fixture construction through hashing and exclude plan checks, receipt validation and printing. `peak_memory_bytes` is the process peak resident set through replay, including CLI startup. Timings and memory vary between runs.
+
+The command takes no arguments. A failed check, unavailable peak RSS or nonpositive span exits 1. Extra arguments exit 2. This measures offline editing with zero path samples. It does not decode media, render a frame or measure director preview latency. Run the [cut and failure tests](edit/benchmark_tests.blood) with `blood --frozen --read-only-store test --engine native pkg/cli/edit`.
+
 ## Inspect color views, check color files and bake a LUT
 
 The CPU color commands read no world file, open no device and spawn no process:
