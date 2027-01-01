@@ -1,6 +1,6 @@
 ---
 name: floki
-description: Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.30. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.
+description: 'Build, inspect, edit, export, and audit 3D/2D worlds, 240 Hz simulations, DXR film studies, live companion sessions, and stdio MCP daemons with Floki on Blood 0.0.30. Use when running floki CLI commands, verifying DAG/source/docs gates (`only_blood_sources: true`), driving `floki daemon --stdio` or `--preview`, running `floki export` or `floki steam vdf`, planning or rendering opt-in spindrift/cinder/patina studies, or importing Pure Blood packages via package.lock.'
 ---
 
 # Floki
