@@ -28,6 +28,25 @@ Use the ratio of transmitted to incident refractive index for `ior`. Fresnel ref
 
 The model follows [PBRT point lights](https://pbr-book.org/4ed/Light_Sources/Point_Lights), [dielectric reflection and transmission](https://pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission), [diffuse reflection](https://pbr-book.org/4ed/Reflection_Models/Diffuse_Reflection) and [Filament's finite punctual lights](https://google.github.io/filament/main/filament.html#punctual-lights). Run the [CPU examples and energy checks](shading/illumination_tests.blood) with `blood --frozen test pkg/ink/shading`.
 
+## Light a repeating pattern across a planar receiver
+
+Project all four corners of one world rectangle into the path's local space in order (0,0), (1,0), (1,1), (0,1). Keep offscreen corners. A folded quad or a plane crossing the camera requires a different visible domain. Sample the full world rectangle including both endpoints of each axis. For column `i` and row `j` use `u = i / (columns - 1)` and `v = j / (rows - 1)` in world space. Store the rows consecutively with columns varying fastest.
+
+Use the existing light transport and visibility at each sample. Supply [linear Rec.709](../core/color/rec709.blood) energy per unit albedo after the material's diffuse response, including its normalization once. Keep the pattern tile unlit. Leave highlights above one intact. The [receiver](canvas/receiver.blood) accepts 2 through 256 samples per axis and finite nonnegative channels representable in binary32.
+
+```blood
+let .Some(wall) = canvas.add_receiver(corners, columns, rows, samples) else { return false }
+for id in panel_patterns {
+    if !canvas.bind_receiver(id, wall) { return false }
+}
+```
+
+Bind on the canvas owning the pattern definitions before appending it. The binding applies to every use of a definition. Keep the same receiver on both sides of a cut and the same pattern transform for continuous grain. Separate definitions can carry different fields over the same pigment. Use [the projection and binding fixtures](canvas/receiver_tests.blood) to check winding, rejected input, append and plate identity.
+
+The [compiler](compiler/receiver.blood) uploads one RGB32F grid per used receiver. It stores the raster-to-receiver homography in unused pattern lanes of the 160-byte path. The grid occupies 12 bytes per node, up to 768 KiB. The [shared raster code](receiver_shader.blood) decodes the tile's straight sRGB pigment, filters it with premultiplied weights in linear light and multiplies it by the clamped, bilinear field. Only then does it apply the [Oklab highlight shoulder](../core/color/oklab.blood), encode sRGB and restore premultiplied coverage. The GPU uses a bounded chroma search. Check saturated highlights on hardware when matching the double-precision reference.
+
+Run `blood --frozen test pkg/ink/canvas/receiver_tests.blood pkg/ink/compiler/receiver_tests.blood --engine native` to inspect the compiled resources and shared edge without a device. Follow the [backend instructions](../film_gpu/README.md#pattern-receiver-checks) for shader compilation and pixel checks.
+
 ## GPU execution
 
 Pass a [probe](../visibility/evidence.blood) as the optional third argument to `Coverage.new(scene, paths, probe)` for per-path masks. The default records only the four witnesses per pixel. The constructor writes the [version 1 evidence header](../visibility/README.md#read-four-samples-per-pixel) before the path directory. Reserve `Evidence.word_count()` words for the proof, followed by any color history. Use the same packet for both passes.
