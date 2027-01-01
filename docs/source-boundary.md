@@ -4,7 +4,7 @@
 
 The film application depends directly on the GPU driver. Blood [checks each path that forwards FFI authority](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/drive/packages/cli/authority.blood#L838-L857), including the path through the verifier and renderer. These two packages declare no native symbols. The verifier also needs file and terminal access to read and report evidence. The driver owns the hardware operations. The generated starter grants the internal Metal dependency only through `floki_gpu`. Independent [Metal film clients](../pkg/film_metal/README.md) use the typed executor and grant it through `floki_metal` instead.
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 50 workspace packages, 40 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 212 direct dependency grants and runs 19 negative controls.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 50 workspace packages, 40 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 213 direct dependency grants and runs 19 negative controls.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ Companion also imports `verify` only in tests. The only transitive workspace gra
 
 ### Game player and trusted projects
 
-The [player](../pkg/player/package.blood) depends only on `floki_core` and `floki_title`. It reads arguments, accepts terminal input and writes action logs and state traces with exactly Fs, Stdio and Env. The title package and the generated rules package have empty host capabilities. The CLI has no direct dependency on the player. The generated game executable links it.
+The [player](../pkg/player/package.blood) depends only on `floki_core` and `floki_title`. It reads arguments, accepts terminal input and writes action logs and state traces with exactly Fs, Stdio and Env. The title package and the generated rules package have empty host capabilities. The generated executable links the player. The CLI uses the player's frame decoder and starter key bindings. The CLI grants the player only Fs, Stdio and Env. The title process has no access to the host's window or audio device through the frame protocol.
 
 Run [project commands](../pkg/cli/game/commands.blood) only on trusted sources. The CLI can check a project, [run its plan entry](../pkg/cli/game/source.blood), [compile the executable](../pkg/cli/game/publish.blood) and [launch it](../pkg/cli/game/run.blood). These operations use the CLI's existing Process capability. A matching build receipt identifies the artifact. Review its source before running it. The [offline job policy](../pkg/cli/game/job_policy.blood) excludes all four operations from the queue and its MCP interface.
 
