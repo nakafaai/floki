@@ -1,65 +1,79 @@
-<h1 align="center">
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/floki-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/floki-light.svg">
     <img alt="Floki" src="docs/assets/floki-light.svg" width="320">
   </picture>
-</h1>
 
-<p align="center">
-  <a href="docs/source-boundary.md"><img alt="100% Pure Blood" src="https://img.shields.io/badge/100%25_Pure_Blood-991b1b?style=flat-square"></a>
-  <a href="#platforms"><img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-047857?style=flat-square"></a>
-  <a href="#license"><img alt="MIT or Apache-2.0" src="https://img.shields.io/badge/MIT_%2F_Apache--2.0-4f46e5?style=flat-square"></a>
-</p>
+  <p><strong>Write games and films in Pure <a href="https://github.com/anomalyco/blood">Blood</a>. One engine for GPU physics, path tracing, audio, and live agent editing, compiled to one native binary.</strong></p>
 
-<p align="center"><strong>Agent-native procedural 3D, simulation, GPU rendering, and recorded sound in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
+  <p>
+    <a href="#showcase">Showcase</a> · <a href="#build-a-game">Games</a> · <a href="#make-a-film">Films</a> · <a href="#get-started">Get started</a> · <a href="#capabilities">Capabilities</a> · <a href="#platforms">Platforms</a> · <a href="#architecture">Architecture</a>
+  </p>
+</div>
 
-<p align="center">
-  <a href="#showcase">Showcase</a>&nbsp;·&nbsp;<a href="#get-started">Get started</a>&nbsp;·&nbsp;<a href="#examples">Examples</a>&nbsp;·&nbsp;<a href="#capabilities">Capabilities</a>&nbsp;·&nbsp;<a href="#platforms">Platforms</a>&nbsp;·&nbsp;<a href="#architecture">Architecture</a>
-</p>
+Floki is a game and film engine written entirely in [Blood](https://github.com/anomalyco/blood). Write interactive worlds, animated shorts, or feature-length films in one codebase, preview and edit them live with coding agents, and compile the result into a single native executable.
 
 ## Showcase
 
 Watch the courier duck under the winch in [Ink Harbor](docs/showcase.md#ink-harbor) ([4K MP4 with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-warden-4k.mp4)) or follow a searchlight across the swell in [Emulsion Rescue](docs/showcase.md#emulsion-rescue) ([4K MP4 with sound](https://github.com/nakafaai/floki/releases/download/v0.2.0/floki-signal-4k.mp4)).
 
-- **One clock for picture and sound.** A 240 Hz simulation shares its timeline with the camera and 48 kHz stereo mix.
-- **Reproducible shots.** Replay a decision from its seed, inspect the camera at a cut and compare the resulting frames.
-- **Native rendering.** Develop an exposure on the GPU with motion blur, focus and a choice of film stock.
-- **Agent editing.** Change a scene through the CLI or MCP and replay the edit from the session journal.
+- **Games and films in one engine.** Physics, cameras, rendering, and sound stay locked to one deterministic timeline, so every replay and frame matches bit for bit.
+- **Pure Blood end to end.** Native GPU rendering and compute run straight from Blood without C, Objective-C, or external runtime bloat.
+- **One native binary.** Compile your game or film into a standalone executable for desktop, or build portable game targets for web and mobile.
+- **Built for coding agents.** Inspect scenes, make live edits, and replay changes through the CLI, MCP, and a local Live Companion preview.
+
+## Build a game
+
+Create a standalone game project, edit the rules and presentation in Blood, and build or play it from the terminal:
+
+```sh
+floki game new starter
+cd starter
+blood pkg lock
+blood pkg fetch
+floki game check .
+floki game build .
+floki game play .
+```
+
+Play in the terminal or open a native window on Windows (`floki game play . --window --audio`), drive frames from a coding agent (`floki game agent .`), verify deterministic replays (`floki game run` and `floki game replay`), cook assets, and package desktop, WASI, Android, or iOS builds. See the [game CLI guide](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) and [title guide](pkg/title/README.md).
+
+## Make a film
+
+Create a standalone film project, write scenes, cameras, and sound in Blood, and compile one film binary:
+
+```sh
+floki film new starter
+cd starter
+blood pkg lock
+blood pkg fetch
+floki film check .
+floki film build .
+out/film.exe --lint
+```
+
+Inspect layouts and look parameters on any CPU (`out/film --lint` on macOS and Linux), render stills and frame sequences on supported GPUs, verify completed renders offline, deliver MOV masters, and convert approved AVC masters into fast-start MP4 (`floki film remux`). See the [film CLI guide](pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project), [film runtime guide](pkg/film_host/README.md), and [Apple Metal guide](pkg/film_metal/README.md).
 
 ## Get started
 
 ### Start with a coding agent
 
-Paste this prompt into Codex, Claude Code, Antigravity, or OpenCode to bootstrap Floki, connect the read-only MCP daemon, and run separate CPU and GPU proofs. Read [docs/agent-quickstart.md](docs/agent-quickstart.md) for the full agent tutorial and command reference.
+Paste this prompt into Codex, Claude Code, Antigravity, or OpenCode to set up Floki, connect the read-only MCP server, and run local CPU and GPU checks. See [docs/agent-quickstart.md](docs/agent-quickstart.md) for the full walkthrough.
 
 ```text
-Bootstrap Floki from https://github.com/nakafaai/floki and follow docs/agent-quickstart.md and AGENTS.md. Run each proof below in order and report exact commands with observed local output after each step.
+Bootstrap Floki from https://github.com/nakafaai/floki and follow docs/agent-quickstart.md and AGENTS.md. Run each check below in order and report exact commands with observed local output.
 
-## 1. Toolchain and workspace
-Use Blood 0.0.30 with its matching standard library. For macOS arm64 use Apple Clang 17 or newer. Other non-Windows arm64 targets require upstream Clang 18 or newer. Clone nakafaai/floki, then run `blood pkg fetch` and `blood --frozen check`.
-
-## 2. Build the CLI
-Run `blood --frozen --read-only-store build floki_cli.main --dev -o floki`. On Windows, pass `-o floki.exe` and run `.\floki.exe` in the next steps.
-
-## 3. MCP inspection
-Start `./floki daemon --stdio examples/room.json --name lab --read-only`. Query the room over MCP and report the live cameras and entities returned.
-
-## 4. Procedural shot audit
-Run `./floki station-audit` on the procedural Kestrel shot. Confirm that the separation ticks and camera checks pass.
-
-## 5. GPU physics and render
-Ask for my explicit device permission before running hardware commands unless I already granted it. If this host has no supported GPU, stop here and report CPU-only evidence.
-- On Windows D3D12, run `./floki torture run E01 d3d12 --enable-hardware 0`.
-- On Apple silicon Metal, run `./floki torture run E01 metal --enable-hardware default`.
-- Run `./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0` and report the device adapter, output path, and frame verification.
-
-Ground every claim in fresh local output. State clearly when any hardware proof is skipped on this host.
+1. Use Blood 0.0.30 with its matching standard library, clone nakafaai/floki, and run `blood pkg fetch` then `blood --frozen check`.
+2. Build the CLI with `blood --frozen --read-only-store build floki_cli.main --dev -o floki` (use `-o floki.exe` on Windows).
+3. Start `./floki daemon --stdio examples/room.json --name lab --read-only`, query the scene over MCP, and report its cameras and entities.
+4. Run `./floki station-audit` and confirm the separation ticks and camera checks pass.
+5. Ask for my device permission before running hardware commands unless already granted. If approved, run `./floki torture run E01 d3d12 --enable-hardware 0` on Windows D3D12 or `./floki torture run E01 metal --enable-hardware default` on Apple silicon Metal, plus `./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0`. Report the adapter, output path, and verification result, or state clearly when hardware checks are skipped.
 ```
 
 ### Run the checks yourself
 
-Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and the matching standard library. The first test runs on the CPU and checks when two solar wings separate from an orbiting station.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and its matching standard library, then check the workspace and run the first CPU shot test:
 
 ```sh
 git clone https://github.com/nakafaai/floki.git
@@ -69,7 +83,7 @@ blood --frozen check
 blood --frozen --read-only-store test pkg/cli/first_shot_tests.blood --engine native
 ```
 
-Build the [CLI](pkg/cli/README.md) to inspect a two-camera room. On Windows, use `-o floki.exe` and run `.\floki.exe`.
+Build the [CLI](pkg/cli/README.md) (use `-o floki.exe` and `.\floki.exe` on Windows) to inspect the sample room:
 
 ```sh
 blood --frozen --read-only-store build floki_cli.main --dev -o floki
@@ -80,97 +94,53 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 
 ### Author a shot in Blood
 
-[Write your first shot](docs/production-guide.md#author-a-shot-in-blood) or [build a room](pkg/graph/README.md#build-a-room) with `floki_graph.world.build_room`. Inspect the result with `floki_graph.world.audit`.
+Follow [Write your first shot](docs/production-guide.md#author-a-shot-in-blood) or [build a room](pkg/graph/README.md#build-a-room) directly in Blood.
 
 ## Examples
 
-| Project | Try it |
+| Project | What it demonstrates |
 | --- | --- |
-| [Tide Tower](docs/tide-tower.md) | Raise the drawbridge with a second player and replay both inputs. |
-| [Kestrel](docs/station.md) | Audit an orbital fracture from two cameras. |
-| [After Rain](docs/after-rain.md) | Compare a forest clearing in widescreen and portrait. |
-| [Helio](docs/helio.md) | Export geometry, volumes, images and a stereo mix on the CPU. |
-| [Spindrift](docs/spindrift.md) | Follow spray and foam over a submerged sill. |
-| [Cinder](docs/cinder.md) | Track sparks from a splitting log through a firebox. |
-| [Patina](docs/patina.md) | Slow down a raindrop striking a brass compass. |
+| [Tide Tower](docs/tide-tower.md) | Co-op drawbridge game with deterministic input replay. |
+| [Kestrel](docs/station.md) | Two-camera orbital fracture audited on the CPU. |
+| [After Rain](docs/after-rain.md) | Forest clearing framed for both widescreen and portrait. |
+| [Helio](docs/helio.md) | Offline CPU export of meshes, volumes, EXR plates, PNGs, and stereo audio. |
+| [Spindrift](docs/spindrift.md) | Breaking wave, spray, and refracted sunlight over a rock sill. |
+| [Cinder](docs/cinder.md) | Splitting log, embers, and rising smoke inside a firebox. |
+| [Patina](docs/patina.md) | Slow-motion raindrop striking a brass ship's compass. |
 
-See the [film transcripts and recording credits](docs/showcase.md) and [production guide](docs/production-guide.md) for scene inputs and capture commands.
+See [docs/showcase.md](docs/showcase.md) for transcripts and credits, and [docs/production-guide.md](docs/production-guide.md) for capture commands.
 
 ## Capabilities
 
-| Area | Packages and guides |
+| Area | Guides |
 | --- | --- |
-| Simulation | [Rigid bodies](pkg/rigid/README.md), [deformation](pkg/deformable/README.md), [vehicles](pkg/vehicle/README.md), [terrain and water](pkg/terrain/README.md) |
-| Animation | [Rigs](pkg/rig/README.md), [cameras](pkg/cinema/README.md), [vector drawing](pkg/ink/README.md), [hair and cloth](docs/production-guide.md#keep-contact-stable-when-the-camera-moves) |
-| Rendering | [GPU execution](pkg/gpu/README.md), [lighting and visibility](pkg/render/README.md), [film development](docs/film-studies.md) |
-| Sound and delivery | [Audio](pkg/audio/README.md), [interchange](pkg/interop/README.md), [MOV files](docs/mux.md) |
-| Tools | [Companion](pkg/companion/README.md), [agent sessions](docs/agent-session.md), [verification](pkg/verify/README.md) |
-
-### Agent workflow
-
-Open the sample room in a read-only [MCP session](docs/agent-session.md).
-
-```sh
-./floki daemon --stdio examples/room.json --name lab --read-only
-```
-
-The local [Companion](pkg/companion/README.md) keeps scene edits, applied revisions and displayed frames separate. Keep it on private loopback. The upstream Blood cryptography and TLS packages are pre-alpha and unaudited.
+| Games | [Titles](pkg/title/README.md), [player](pkg/player/README.md), [gameplay](pkg/game/README.md), [narrative](pkg/narrative/README.md), [HUD](pkg/hud/README.md), [2D](pkg/engine2d/README.md), [AI and nav](pkg/ai_nav/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [Steam](pkg/steam/README.md), [XR](pkg/xr/README.md) |
+| Cinema and color | [Film contract](pkg/film/README.md), [show interface](pkg/film_show/README.md), [film host](pkg/film_host/README.md), [cameras and edits](pkg/cinema/README.md), [color and LUTs](pkg/color/README.md), [denoise](pkg/denoise/README.md) |
+| Physics and worlds | [Simulation bus](pkg/sim_core/README.md), [rigid bodies](pkg/rigid/README.md), [cloth and soft bodies](pkg/deformable/README.md), [liquids and fire](pkg/continuum/README.md), [vehicles](pkg/vehicle/README.md), [terrain](pkg/terrain/README.md), [VFX](pkg/vfx/README.md), [scene graph](pkg/graph/README.md), [rigs](pkg/rig/README.md), [ink](pkg/ink/README.md) |
+| Rendering and media | [GPU backends](pkg/gpu/README.md), [render pipeline](pkg/render/README.md), [audio](pkg/audio/README.md), [interchange and containers](pkg/interop/README.md), [MOV and MP4](docs/mux.md), [multi-platform export](pkg/mobile_web/README.md) |
+| Agents and verification | [Live Companion](pkg/companion/README.md), [MCP sessions](docs/agent-session.md), [verification](pkg/verify/README.md), [CLI](pkg/cli/README.md) |
 
 ## Platforms
 
-| Host | Toolchain | GPU backends |
-| --- | --- | --- |
-| Windows x64 | Clang, MSVC Build Tools, Windows SDK | [Direct3D 12 and DXR](docs/dxr-query.md), [Vulkan](pkg/cli/README.md#prepare-and-audit-an-offline-compute-program) |
-| Apple silicon | Xcode Command Line Tools, macOS SDK | [Metal and VideoToolbox](docs/apple-probe.md) |
-| Linux x86-64 | Blood and native toolchain | [CPU checks and offline planning](.github/workflows/ci.yml) |
+- **Windows:** Direct3D 12, DXR, Vulkan, NVENC, and native desktop playback ([Windows guide](docs/dxr-query.md), [desktop player](pkg/desktop/README.md)).
+- **Apple silicon:** Metal, VideoToolbox, AudioToolbox, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [Metal film guide](pkg/film_metal/README.md)).
+- **Linux:** CPU verification, offline planning, and desktop game builds ([CI workflow](.github/workflows/ci.yml)).
+- **Web, mobile, and consoles:** Portable WASI game builds, Android and iOS native session libraries, and console HAL adapters ([export guide](pkg/mobile_web/README.md)).
 
-### GPU backends
-
-Hardware commands require explicit opt-in. See the [device guide](pkg/cli/README.md#render-on-a-supported-device) for supported render paths and the [backend matrix](docs/production-guide.md#gpu-backends) for individual probes.
+Hardware execution requires explicit `--enable-hardware` opt-in. See the [backend matrix](docs/production-guide.md#gpu-backends) and [device guide](pkg/cli/README.md#render-on-a-supported-device).
 
 ## Architecture
 
-The [workspace](workspace.blood) lists 50 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 213 direct dependency grants and runs 19 negative controls. The [source policy](docs/source-boundary.md) pins 59 reviewed files, including every workspace manifest, the lock, the shader builder and the standalone Metal client.
+Floki is organized as a strict acyclic Blood workspace where core engine libraries stay free of host I/O and platform drivers live at the edges.
 
-The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio.
-
-### Film and color
-
-The [film contract](pkg/film/README.md) defines the show-neutral film specification, schedule, and plan digest for the film pipeline in [ADR 0005](docs/adr/0005-film-pipeline.md) and [ADR 0008](docs/adr/0008-film-runtime-show-boundary.md); the pure Blood cinema core is specified in [ADR 0006](docs/adr/0006-cinema-core-pure-blood.md). The [film direction package](pkg/film_show/README.md) owns `FilmPlan`, `FilmShow`, `FilmParams` and exact shutter clocks. The [film host runtime](pkg/film_host/README.md) owns the generic one-binary runtime (`Painter` and DXR capture, offline reports and the film binary CLI), and the [Direct3D session](pkg/film_gpu/README.md) executes compiled scenes and dispatches 3D visibility on Windows. On Apple silicon, a standalone Git client can call [floki_film_metal.render](pkg/film_metal/README.md) for one exposure or use a [linear take](pkg/film_metal/README.md#render-a-take) to reuse the device and reflected pipelines across exposures. Use `floki film new DIR` to create a Blood project, then lock and fetch its packages. On Windows, `floki film check DIR` and `floki film build DIR` check the external show before provisioning the CLI's pinned native SDK in a temporary workspace. The published executable runs without an SDK checkout. See the [film build requirements](pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project) for the complete sequence. Device commands require explicit `--enable-hardware INDEX`; `--deliver` encodes and muxes a verified render directory on Windows x64 NVENC hardware into a new delivery directory, and `--verify --deliver DIR` verifies it offline.
-
-The CPU-only timeline commands `floki edit inspect`, `floki edit check`, `floki edit frame` and `floki edit roundtrip` validate canonical edit lists, map timeline frames to source segments and verify canonical JSON round trips without media decode, file writing or a device. The [color foundation](pkg/color/README.md) supplies linear RGB/XYZ conversion, chromatic adaptation, calibrated AgX and ACES fitted views, sRGB/Rec.709/PQ/HLG transfer curves, OKLCH gamut compression, strict color configuration parsing and transform evaluation, pure `.cube` and `.spi1d` text codecs, and deterministic 1D/3D LUT lattice baking for that core, and the [denoise reference](pkg/denoise/README.md) provides AOV-guided temporal and spatial CPU denoise with deterministic history keys. The CPU-only `floki color views`, `floki color inspect`, `floki color config-check FILE`, `floki color lut-check FILE` and `floki color bake OUTPUT.cube --space SPACE --view VIEW` commands report the built-in views and capabilities, validate configuration and LUT text, and bake a deterministic 3D view LUT without a device.
-
-### Games
-
-[Create a game](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) with `floki game new DIR`. The starter separates the title's Blood rules from the executable. The [title package](pkg/title/README.md) defines levels, actions, recordings and bundle verification. The [player](pkg/player/README.md) runs those rules at 240 simulation ticks per second of game time, with terminal input or scripted actions.
-
-Use the [host API](pkg/player/README.md#drive-a-host) to advance a batch of ticks and read a validated picture, HUD and stereo PCM interval. To inspect the built starter, run `floki game agent DIR`, then send `frame`, `step_frame 1 1` and `quit` on separate lines. The first request leaves time unchanged. The second moves the marker and returns the next 200 audio sample frames. The [desktop workflow](.github/workflows/full.yml) compares these outputs and the replay trace with the extracted executable running without a toolchain.
-
-Build a [portable agent](pkg/player/README.md#run-a-portable-agent) with `floki game build DIR --target wasm32-wasip1 --opt z`. A WASI Preview 1 runtime can run `out-wasi/game.wasm` over standard streams without a filesystem grant. The desktop executable stays in `out/`.
-
-Embed the same player in an ARM64 app with [the native session interface](pkg/player/README.md#embed-a-native-session). The `android-arm64` target builds a shared library. The `ios-arm64` and `ios-sim-arm64` targets build separate static archives for iPhone and the ARM64 iOS Simulator. The app supplies input, display and sound.
-
-Inspect a verified desktop build with `floki game view DIR --inspect` without opening a graphics or audio device. On Windows, `floki game play DIR --window --audio` builds and launches the player in one command. Use `floki game play DIR --probe-av` to check the same project's picture and sound together in a hidden window with silent output. The [viewer](pkg/cli/README.md#inspect-or-display-a-verified-player) documents the device measurements.
-
-Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler image, compiler version output and executable. Rebuild after changing source or dependencies. The [full workflow](.github/workflows/full.yml) checks, lints and tests the generated game project before exporting the desktop player.
-
-Before creating game state, the player checks each [resource](pkg/title/README.md#supply-resources-before-play) against the title's content bindings and rejects missing prerequisites or cycles. It decodes and cooks every bound world. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
-
-The [host library](pkg/host/README.md) provides scene, HUD and audio services. The [game CLI](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) also imports and cooks assets, verifies staged bundles and compares reference frames. Its job queue accepts only offline operations that need no child process.
-
-Use [game agent](pkg/cli/README.md#drive-the-player-from-an-agent) to inspect a verified build, submit actions and record a reproducible session over standard input. [Desktop packaging](pkg/cli/README.md#package-a-desktop-build) with `--store itch` produces a deterministic `game.zip` with relative paths and executable permissions. The CLI reopens the ZIP and validates each file against the staged bundle. Upload and store installation are separate steps.
-
-The [desktop export checks](.github/workflows/full.yml) build a native starter on Linux x64 and macOS arm64. Each runner extracts the ZIP, launches the executable with an empty tool search path and compares its agent output, actions and replay trace with the original session. These checks cover terminal play. They do not exercise graphics, audio hardware, Apple notarization or store delivery.
-
-[Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
+- [Production pipeline and package map](docs/production-guide.md#workspace-dependency-graph)
+- [Source boundary and Pure Blood inventory](docs/source-boundary.md)
+- [Architecture decisions](docs/adr/0002-unified-game-cinema-companion.md) ([Companion](docs/adr/0003-live-companion-viewport.md) · [Film pipeline](docs/adr/0005-film-pipeline.md) · [Cinema core](docs/adr/0006-cinema-core-pure-blood.md) · [Game pipeline](docs/adr/0007-game-pipeline.md) · [Film show boundary](docs/adr/0008-film-runtime-show-boundary.md))
+- [Measured benchmarks](docs/benchmarks.md) · [Current limits](docs/limits.md)
 
 ### Development
 
-The [standalone Metal client](pkg/film_metal/README.md#verify-a-standalone-client) checks Git access to the typed renderer and tests exact HD pixels across three exposures on an authorized Apple silicon device. The [workspace validation job](.github/workflows/full.yml) creates a standalone film from the candidate Git commit. It resolves the complete dependency graph and runs the generated direction tests without a device. Native rendering requires its own platform checks.
-
-To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
-
-Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. The fast [CI workflow](.github/workflows/ci.yml) gates pull requests, merge groups and `main` pushes; the [full workflow](.github/workflows/full.yml) runs deep rewrite, validation and release test jobs on pull requests, `main` pushes, releases, the nightly schedule and manual dispatches. The full workflow checks the checkout before the type-checked rewrite passes so `leading-dot` reuses the synchronized store, and runs the native release suite in four parallel shards partitioned from the workspace test list with every selected test covered exactly once. On release, schedule and manual events without a push base commit, the full workflow resolves its comparison base to the parent of the checked-out commit. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
+Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 

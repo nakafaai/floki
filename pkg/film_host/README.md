@@ -1,6 +1,6 @@
 # Film host runtime
 
-`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. The [film direction package](../film_show/README.md) owns `FilmShow`, `FilmParams`, exact rational shutter clocks and `FilmPlan` validation and selection. The runtime owns the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification and the film binary CLI. It carries no show names, show data or authored plan JSON; a show package supplies one `floki_film_show.FilmShow` layer and compiles with the host into one binary.
+`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. The [film direction package](../film_show/README.md) owns `FilmShow`, `FilmParams`, exact rational shutter clocks, and `FilmPlan` validation and selection. The runtime owns the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification, and the film binary CLI. It is show-neutral: a show package supplies one `floki_film_show.FilmShow` layer and compiles with the host into one native binary.
 
 ## Modules
 
@@ -158,7 +158,7 @@ The host writes the JSON files with atomic replacement and a trailing newline, r
 
 ## Starter project and wrapper
 
-The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-project) walks through `floki film new DIR`, locking the Git dependencies and building on Windows. The CLI pins the host revision. Both `floki film check DIR [--binary PATH]` and `floki film build DIR` check the external show against its frozen lock before downloading that SDK into a temporary local compiler workspace. The host retains its native FFI permissions and the show retains empty capabilities. The check report records the compiler stages and optional binary lint. The build rechecks the source and lock digests before publishing the executable. `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status.
+The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-project) walks through `floki film new DIR`, locking the Git dependencies and building on Windows. The CLI pins the host revision. Both `floki film check DIR [--binary PATH]` and `floki film build DIR` check the external show against its frozen lock before downloading that SDK into a temporary local compiler workspace. The host retains its native FFI permissions and the show retains empty capabilities. The check report records the compiler stages and optional binary lint. The build rechecks the source and lock digests before publishing the executable. `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status. To convert an approved AVC MOV master into a fast-start AAC MP4 offline, run [`floki film remux`](../cli/README.md#make-a-fast-start-mp4-from-an-approved-mov).
 
 ## Cache identity
 
