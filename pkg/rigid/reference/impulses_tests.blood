@@ -1,0 +1,631 @@
+namespace floki_rigid
+
+priv fn reference_body_bounding_radius(b: ReferenceBody) -> f64 {
+    match b.shape {
+        .Sphere { radius } => radius,
+        .Box { half_extents } => half_extents.length(),
+        .Capsule { radius, half_height } => radius + half_height,
+        .Plane => 1.0e5,
+    }
+}
+
+priv fn reference_bodies_aabb_overlap(a: ReferenceBody, b: ReferenceBody, margin: f64) -> bool {
+    match (a.shape, b.shape) {
+        (.Plane, _) => true,
+        (_, .Plane) => true,
+        _ => {
+            let ea = reference_body_bounding_radius(a) + margin
+            let eb = reference_body_bounding_radius(b) + margin
+            a.position.sub(b.position).length() <= ea + eb
+        },
+    }
+}
+
+priv fn reference_is_plane_shape(s: ReferenceShape) -> bool {
+    match s {
+        .Plane => true,
+        _ => false,
+    }
+}
+
+/// Advance the reference contact oracle by one 240 Hz tick.
+priv fn reference_step_tick(mut world: ReferenceContactWorld) -> ReferenceStepReport {
+    let substeps = if world.config.substeps == 0u32 { 1u32 } else { world.config.substeps }
+    let dt_tick = 1.0 / 240.0
+    let dt = dt_tick / substeps.to_f64()
+    if world.config.sleep_enabled {
+        reference_wake_islands(mut world)
+    }
+
+    for _s in 0..substeps {
+        reference_step_substep(mut world, dt)
+    }
+
+    if world.config.sleep_enabled {
+        reference_sleep_islands(mut world, dt_tick)
+    }
+    world.tick += 1u64
+
+    let awake: u64 = 0
+    let sleeping: u64 = 0
+    for b in world.bodies {
+        if !reference_is_dynamic_body(b) { continue }
+        if b.sleeping { sleeping += 1u64 } else { awake += 1u64 }
+    }
+    ReferenceStepReport {
+        tick: world.tick,
+        substeps,
+        active_contacts: world.contacts.len(),
+        color_count: world.color_count,
+        awake_bodies: awake,
+        sleeping_bodies: sleeping,
+    }
+}
+
+priv fn reference_step_ticks(mut world: ReferenceContactWorld, ticks: u64) -> ReferenceStepReport {
+    let report = reference_step_tick(mut world)
+    for _ in 1..ticks {
+        report = reference_step_tick(mut world)
+    }
+    report
+}
+
+priv fn reference_wake_islands(mut world: ReferenceContactWorld) {
+    let n = world.bodies.len()
+    let nodes = Vec.with_capacity<IslandNode>(n)
+    for i in 0..n {
+        let b = world.bodies[i]
+        nodes.push(IslandNode {
+            body_id: i.to_u32(),
+            dynamic: reference_is_dynamic_body(b),
+            sleeping: b.sleeping,
+        })
+    }
+    let edges = Vec.new<IslandEdge>()
+    for m in world.manifolds {
+        let ia = m.pair.body_a.to_u64()
+        let ib = m.pair.body_b.to_u64()
+        if ia < n && ib < n && reference_is_dynamic_body(world.bodies[ia]) && reference_is_dynamic_body(world.bodies[ib]) {
+            edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    let res = build_constraint_islands(nodes.view_of(), edges.view_of())
+    for isl in res.islands {
+        if isl.sleeping { continue }
+        for bi in isl.body_indices {
+            if world.bodies[bi].sleeping {
+                world.bodies[bi].sleeping = false
+                world.bodies[bi].sleep_timer = 0.0
+            }
+        }
+    }
+}
+
+priv fn reference_sleep_islands(mut world: ReferenceContactWorld, dt_tick: f64) {
+    let n = world.bodies.len()
+    let nodes = Vec.with_capacity<IslandNode>(n)
+    for i in 0..n {
+        let b = world.bodies[i]
+        nodes.push(IslandNode {
+            body_id: i.to_u32(),
+            dynamic: reference_is_dynamic_body(b),
+            sleeping: b.sleeping,
+        })
+    }
+    let edges = Vec.new<IslandEdge>()
+    for m in world.manifolds {
+        let ia = m.pair.body_a.to_u64()
+        let ib = m.pair.body_b.to_u64()
+        if ia < n && ib < n && reference_is_dynamic_body(world.bodies[ia]) && reference_is_dynamic_body(world.bodies[ib]) {
+            edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    let res = build_constraint_islands(nodes.view_of(), edges.view_of())
+    for isl in res.islands {
+        if isl.sleeping {
+            for bi in isl.body_indices {
+                world.bodies[bi].linear_vel = floki_math.vec3(0.0, 0.0, 0.0)
+                world.bodies[bi].angular_vel = floki_math.vec3(0.0, 0.0, 0.0)
+            }
+            continue
+        }
+        let min_timer = 1.0e30
+        for bi in isl.body_indices {
+            let b = world.bodies[bi]
+            let speed = b.linear_vel.length()
+            let wspeed = b.angular_vel.length()
+            if speed <= world.config.sleep_linear && wspeed <= world.config.sleep_angular {
+                world.bodies[bi].sleep_timer += dt_tick
+            } else {
+                world.bodies[bi].sleep_timer = 0.0
+            }
+            if world.bodies[bi].sleep_timer < min_timer {
+                min_timer = world.bodies[bi].sleep_timer
+            }
+        }
+        if min_timer >= world.config.sleep_time_s {
+            for bi in isl.body_indices {
+                world.bodies[bi].sleeping = true
+                world.bodies[bi].linear_vel = floki_math.vec3(0.0, 0.0, 0.0)
+                world.bodies[bi].angular_vel = floki_math.vec3(0.0, 0.0, 0.0)
+            }
+        }
+    }
+}
+
+priv fn reference_step_substep(mut world: ReferenceContactWorld, dt: f64) {
+    let n = world.bodies.len()
+    let zero = floki_math.vec3(0.0, 0.0, 0.0)
+
+    // 1. Integrate velocities for awake dynamic bodies and clear per-substep impulses.
+    let lin_v = Vec.with_capacity<floki_math.Vec3>(n)
+    let ang_v = Vec.with_capacity<floki_math.Vec3>(n)
+    let pseudo_v = Vec.filled<floki_math.Vec3>(n, zero)
+    let pseudo_w = Vec.filled<floki_math.Vec3>(n, zero)
+    let inv_inertias = Vec.with_capacity<Mat3>(n)
+    let im_vec = Vec.with_capacity<f64>(n)
+    let contact_lin_acc = Vec.filled<floki_math.Vec3>(n, zero)
+    let contact_ang_acc = Vec.filled<floki_math.Vec3>(n, zero)
+    let zero_i = Mat3.from_cols(zero, zero, zero)
+
+    for i in 0..n {
+        let b = world.bodies[i]
+        if reference_is_dynamic_body(b) && !b.sleeping {
+            let inv_i = world_inv_inertia(b.orientation, b.inv_inertia_local)
+            inv_inertias.push(inv_i)
+            im_vec.push(b.inv_mass)
+            lin_v.push(b.linear_vel.add(world.gravity.scale(dt)))
+            ang_v.push(b.angular_vel)
+        } else {
+            inv_inertias.push(zero_i.clone())
+            im_vec.push(0.0)
+            lin_v.push(b.linear_vel)
+            ang_v.push(b.angular_vel)
+        }
+    }
+
+    // 2. Broadphase + narrowphase + deterministic manifold cache refresh.
+    let next_manifolds = Vec.new<ReferenceContactManifold>()
+    for i in 0..n {
+        let a = world.bodies[i]
+        if !reference_is_dynamic_body(a) && a.kind != .Static && a.kind != .Kinematic { continue }
+        for j in (i + 1)..n {
+            let b = world.bodies[j]
+            let a_dyn = reference_is_dynamic_body(a)
+            let b_dyn = reference_is_dynamic_body(b)
+            if !a_dyn && !b_dyn { continue }
+            if !reference_bodies_aabb_overlap(a, b, 0.05) { continue }
+            if a_dyn && b_dyn && a.sleeping && b.sleeping {
+                for old in world.manifolds {
+                    if old.pair.body_a == i.to_u32() && old.pair.body_b == j.to_u32() {
+                        next_manifolds.push(old.clone())
+                    }
+                }
+                continue
+            }
+            let raw = reference_narrowphase_pair(a, b)
+            if raw.is_empty() { continue }
+            if a_dyn && b_dyn {
+                if a.sleeping && !b.sleeping {
+                    world.bodies[i].sleeping = false
+                    world.bodies[i].sleep_timer = 0.0
+                }
+                if b.sleeping && !a.sleeping {
+                    world.bodies[j].sleeping = false
+                    world.bodies[j].sleep_timer = 0.0
+                }
+            }
+            let key = ContactPairKey { body_a: i.to_u32(), body_b: j.to_u32() }
+            let previous = Option<view ReferenceContactManifold>.None
+            for old in world.manifolds {
+                if old.pair == key {
+                    previous = .Some(old)
+                    break
+                }
+            }
+            let rest = combine_restitution(
+                a.material.restitution, a.material.combine_rule,
+                b.material.restitution, b.material.combine_rule,
+            )
+            let fric = std.f64.sqrt(std.f64.max(a.material.friction * b.material.friction, 0.0))
+            let merged = reference_merge_manifold(previous, key, raw.view_of(), rest, fric, world.config.warm_start)
+            next_manifolds.push(merged)
+        }
+    }
+    world.manifolds = move next_manifolds
+
+    // Refresh effective inverse mass/inertia after wake propagation inside narrowphase.
+    for i in 0..n {
+        let b = world.bodies[i]
+        if b.sleeping || !reference_is_dynamic_body(b) {
+            im_vec[i] = 0.0
+            inv_inertias[i] = zero_i.clone()
+        } else {
+            im_vec[i] = b.inv_mass
+            inv_inertias[i] = world_inv_inertia(b.orientation, b.inv_inertia_local)
+        }
+    }
+
+    // 3. Build flat contact list from active manifolds touching awake bodies.
+    let contacts = Vec.new<ReferenceContactPoint>()
+    let m_count = world.manifolds.len()
+    for mi in 0..m_count {
+        let m = world.manifolds[mi]
+        let ia = m.pair.body_a.to_u64()
+        let ib = m.pair.body_b.to_u64()
+        if ia >= n || ib >= n { continue }
+        let a_active = reference_is_dynamic_body(world.bodies[ia]) && !world.bodies[ia].sleeping
+        let b_active = reference_is_dynamic_body(world.bodies[ib]) && !world.bodies[ib].sleeping
+        if !a_active && !b_active { continue }
+        for pi in 0..m.points.len() {
+            let pt = m.points[pi]
+            contacts.push(ReferenceContactPoint {
+                body_a: m.pair.body_a,
+                body_b: m.pair.body_b,
+                feature_id: pt.feature_id,
+                color_id: 0u32,
+                px: pt.world_point.x.to_f32(),
+                py: pt.world_point.y.to_f32(),
+                pz: pt.world_point.z.to_f32(),
+                depth: pt.depth.to_f32(),
+                nx: pt.normal.x.to_f32(),
+                ny: pt.normal.y.to_f32(),
+                nz: pt.normal.z.to_f32(),
+                restitution: m.restitution.to_f32(),
+                friction: m.friction.to_f32(),
+                jn_accum: pt.normal_impulse.to_f32(),
+                jt1_accum: pt.tangent1_impulse.to_f32(),
+                jt2_accum: pt.tangent2_impulse.to_f32(),
+            })
+        }
+    }
+
+    // 4. Greedy graph coloring + warm start.
+    let is_dyn = Vec.with_capacity<bool>(n)
+    for b in world.bodies { is_dyn.push(reference_is_dynamic_body(b)) }
+    let body_a = Vec.with_capacity<u32>(contacts.len())
+    let body_b = Vec.with_capacity<u32>(contacts.len())
+    for c in contacts {
+        body_a.push(c.body_a)
+        body_b.push(c.body_b)
+    }
+    let (colors, color_count) = reference_color_contact_graph(n, is_dyn.view_of(), body_a.view_of(), body_b.view_of())
+    for ci in 0..contacts.len() {
+        contacts[ci].color_id = colors[ci]
+    }
+    world.color_count = color_count
+
+    // Warm-start apply accumulated impulses into velocity state.
+    for ci in 0..contacts.len() {
+        let c = contacts[ci]
+        let ia = c.body_a.to_u64()
+        let ib = c.body_b.to_u64()
+        let ima = im_vec[ia]
+        let imb = im_vec[ib]
+        if ima + imb <= 0.0 { continue }
+        let nvec = floki_math.vec3(c.nx.to_f64(), c.ny.to_f64(), c.nz.to_f64())
+        let (t1, t2) = build_tangent_basis(nvec)
+        let jvec = nvec.scale(c.jn_accum.to_f64())
+            .add(t1.scale(c.jt1_accum.to_f64()))
+            .add(t2.scale(c.jt2_accum.to_f64()))
+        let cp = floki_math.vec3(c.px.to_f64(), c.py.to_f64(), c.pz.to_f64())
+        let ra = cp.sub(world.bodies[ia].position)
+        let rb = cp.sub(world.bodies[ib].position)
+        let inv_ia = inv_inertias[ia]
+        let inv_ib = inv_inertias[ib]
+        lin_v[ia] = lin_v[ia].sub(jvec.scale(ima))
+        ang_v[ia] = ang_v[ia].sub(inv_ia.mul_vec(ra.cross(jvec)))
+        lin_v[ib] = lin_v[ib].add(jvec.scale(imb))
+        ang_v[ib] = ang_v[ib].add(inv_ib.mul_vec(rb.cross(jvec)))
+        if ima > 0.0 {
+            contact_lin_acc[ia] = contact_lin_acc[ia].sub(jvec)
+            contact_ang_acc[ia] = contact_ang_acc[ia].sub(ra.cross(jvec))
+        }
+        if imb > 0.0 {
+            contact_lin_acc[ib] = contact_lin_acc[ib].add(jvec)
+            contact_ang_acc[ib] = contact_ang_acc[ib].add(rb.cross(jvec))
+        }
+    }
+
+    // Restitution bias from pre-solve closing speed along contact normal.
+    let rest_bias = Vec.with_capacity<f64>(contacts.len())
+    for ci in 0..contacts.len() {
+        let c = contacts[ci]
+        let ia = c.body_a.to_u64()
+        let ib = c.body_b.to_u64()
+        let nvec = floki_math.vec3(c.nx.to_f64(), c.ny.to_f64(), c.nz.to_f64())
+        let cp = floki_math.vec3(c.px.to_f64(), c.py.to_f64(), c.pz.to_f64())
+        let ra = cp.sub(world.bodies[ia].position)
+        let rb = cp.sub(world.bodies[ib].position)
+        let vr = lin_v[ib].add(ang_v[ib].cross(rb)).sub(lin_v[ia].add(ang_v[ia].cross(ra)))
+        let vn = vr.dot(nvec)
+        let closing = -vn
+        let rbias = if closing > world.config.restitution_threshold {
+            closing * c.restitution.to_f64()
+        } else {
+            0.0
+        }
+        rest_bias.push(rbias)
+    }
+
+    // 5. TGS velocity iterations in deterministic color waves.
+    for _iter in 0..world.config.velocity_iterations {
+        for color in 0u32..color_count {
+            for ci in 0..contacts.len() {
+                let c = contacts[ci]
+                if c.color_id != color { continue }
+                let ia = c.body_a.to_u64()
+                let ib = c.body_b.to_u64()
+                let ima = im_vec[ia]
+                let imb = im_vec[ib]
+                if ima + imb <= 0.0 { continue }
+                let inv_ia = inv_inertias[ia]
+                let inv_ib = inv_inertias[ib]
+                let nvec = floki_math.vec3(c.nx.to_f64(), c.ny.to_f64(), c.nz.to_f64())
+                let cp = floki_math.vec3(c.px.to_f64(), c.py.to_f64(), c.pz.to_f64())
+                let ra = cp.sub(world.bodies[ia].position)
+                let rb = cp.sub(world.bodies[ib].position)
+                let vrel = lin_v[ib].add(ang_v[ib].cross(rb)).sub(lin_v[ia].add(ang_v[ia].cross(ra)))
+                let vn = vrel.dot(nvec)
+                let ran = ra.cross(nvec)
+                let rbn = rb.cross(nvec)
+                let kn = ima + imb + ran.dot(inv_ia.mul_vec(ran)) + rbn.dot(inv_ib.mul_vec(rbn))
+                if kn > 1.0e-15 {
+                    let pos_bias = 0.0
+                    let old_jn = c.jn_accum.to_f64()
+                    let djn = (-vn + std.f64.max(pos_bias, rest_bias[ci])) / kn
+                    let new_jn = std.f64.max(old_jn + djn, 0.0)
+                    let apply_jn = new_jn - old_jn
+                    let jn_vec = nvec.scale(apply_jn)
+                    lin_v[ia] = lin_v[ia].sub(jn_vec.scale(ima))
+                    ang_v[ia] = ang_v[ia].sub(inv_ia.mul_vec(ra.cross(jn_vec)))
+                    lin_v[ib] = lin_v[ib].add(jn_vec.scale(imb))
+                    ang_v[ib] = ang_v[ib].add(inv_ib.mul_vec(rb.cross(jn_vec)))
+                    if ima > 0.0 {
+                        contact_lin_acc[ia] = contact_lin_acc[ia].sub(jn_vec)
+                        contact_ang_acc[ia] = contact_ang_acc[ia].sub(ra.cross(jn_vec))
+                    }
+                    if imb > 0.0 {
+                        contact_lin_acc[ib] = contact_lin_acc[ib].add(jn_vec)
+                        contact_ang_acc[ib] = contact_ang_acc[ib].add(rb.cross(jn_vec))
+                    }
+                    contacts[ci].jn_accum = new_jn.to_f32()
+
+                    let (t1, t2) = build_tangent_basis(nvec)
+                    let vrel_t = lin_v[ib].add(ang_v[ib].cross(rb)).sub(lin_v[ia].add(ang_v[ia].cross(ra)))
+                    let vt1 = vrel_t.dot(t1)
+                    let vt2 = vrel_t.dot(t2)
+                    let rat1 = ra.cross(t1)
+                    let rbt1 = rb.cross(t1)
+                    let kt1 = ima + imb + rat1.dot(inv_ia.mul_vec(rat1)) + rbt1.dot(inv_ib.mul_vec(rbt1))
+                    let rat2 = ra.cross(t2)
+                    let rbt2 = rb.cross(t2)
+                    let kt2 = ima + imb + rat2.dot(inv_ia.mul_vec(rat2)) + rbt2.dot(inv_ib.mul_vec(rbt2))
+                    let djt1 = if kt1 > 1.0e-15 { -vt1 / kt1 } else { 0.0 }
+                    let djt2 = if kt2 > 1.0e-15 { -vt2 / kt2 } else { 0.0 }
+                    let old_t1 = contacts[ci].jt1_accum.to_f64()
+                    let old_t2 = contacts[ci].jt2_accum.to_f64()
+                    let cand_t1 = old_t1 + djt1
+                    let cand_t2 = old_t2 + djt2
+                    let max_f = c.friction.to_f64() * new_jn
+                    let mag_t = std.f64.sqrt(cand_t1 * cand_t1 + cand_t2 * cand_t2)
+                    let clamped_t1 = if mag_t > max_f && mag_t > 1.0e-15 { cand_t1 * (max_f / mag_t) } else { cand_t1 }
+                    let clamped_t2 = if mag_t > max_f && mag_t > 1.0e-15 { cand_t2 * (max_f / mag_t) } else { cand_t2 }
+                    let apply_t1 = clamped_t1 - old_t1
+                    let apply_t2 = clamped_t2 - old_t2
+                    let jt_vec = t1.scale(apply_t1).add(t2.scale(apply_t2))
+                    lin_v[ia] = lin_v[ia].sub(jt_vec.scale(ima))
+                    ang_v[ia] = ang_v[ia].sub(inv_ia.mul_vec(ra.cross(jt_vec)))
+                    lin_v[ib] = lin_v[ib].add(jt_vec.scale(imb))
+                    ang_v[ib] = ang_v[ib].add(inv_ib.mul_vec(rb.cross(jt_vec)))
+                    if ima > 0.0 {
+                        contact_lin_acc[ia] = contact_lin_acc[ia].sub(jt_vec)
+                        contact_ang_acc[ia] = contact_ang_acc[ia].sub(ra.cross(jt_vec))
+                    }
+                    if imb > 0.0 {
+                        contact_lin_acc[ib] = contact_lin_acc[ib].add(jt_vec)
+                        contact_ang_acc[ib] = contact_ang_acc[ib].add(rb.cross(jt_vec))
+                    }
+                    contacts[ci].jt1_accum = clamped_t1.to_f32()
+                    contacts[ci].jt2_accum = clamped_t2.to_f32()
+                }
+            }
+        }
+    }
+
+    // 6. Split-impulse / XPBD position correction iterations (pseudo velocities).
+    let pseudo_jn = Vec.filled<f64>(contacts.len(), 0.0)
+    for _piter in 0..world.config.position_iterations {
+        for color in 0u32..color_count {
+            for ci in 0..contacts.len() {
+                let c = contacts[ci]
+                if c.color_id != color { continue }
+                let ia = c.body_a.to_u64()
+                let ib = c.body_b.to_u64()
+                let ima = im_vec[ia]
+                let imb = im_vec[ib]
+                if ima + imb <= 0.0 { continue }
+                let pen_err = std.f64.max(c.depth.to_f64() - world.config.slop, 0.0)
+                if pen_err <= 0.0 { continue }
+                let nvec = floki_math.vec3(c.nx.to_f64(), c.ny.to_f64(), c.nz.to_f64())
+                let cp = floki_math.vec3(c.px.to_f64(), c.py.to_f64(), c.pz.to_f64())
+                let ra = cp.sub(world.bodies[ia].position)
+                let rb = cp.sub(world.bodies[ib].position)
+                let inv_ia = inv_inertias[ia]
+                let inv_ib = inv_inertias[ib]
+                let ran = ra.cross(nvec)
+                let rbn = rb.cross(nvec)
+                let kn = ima + imb + ran.dot(inv_ia.mul_vec(ran)) + rbn.dot(inv_ib.mul_vec(rbn))
+                if kn <= 1.0e-15 { continue }
+                let pv_rel = pseudo_v[ib].add(pseudo_w[ib].cross(rb))
+                    .sub(pseudo_v[ia].add(pseudo_w[ia].cross(ra)))
+                let pvn = pv_rel.dot(nvec)
+                let target = (world.config.baumgarte / dt) * pen_err
+                let old_p = pseudo_jn[ci]
+                let dpjn = (target - pvn) / kn
+                let new_p = std.f64.max(old_p + dpjn, 0.0)
+                let apply_p = new_p - old_p
+                pseudo_jn[ci] = new_p
+                let pj = nvec.scale(apply_p)
+                pseudo_v[ia] = pseudo_v[ia].sub(pj.scale(ima))
+                pseudo_w[ia] = pseudo_w[ia].sub(inv_ia.mul_vec(ra.cross(pj)))
+                pseudo_v[ib] = pseudo_v[ib].add(pj.scale(imb))
+                pseudo_w[ib] = pseudo_w[ib].add(inv_ib.mul_vec(rb.cross(pj)))
+            }
+        }
+    }
+
+    // 7. Write solved impulses back into manifolds, integrate awake poses.
+    for ci in 0..contacts.len() {
+        let c = contacts[ci]
+        for mi in 0..world.manifolds.len() {
+            if world.manifolds[mi].pair.body_a != c.body_a ||
+                world.manifolds[mi].pair.body_b != c.body_b { continue }
+            for pi in 0..world.manifolds[mi].points.len() {
+                if world.manifolds[mi].points[pi].feature_id == c.feature_id {
+                    world.manifolds[mi].points[pi].normal_impulse = c.jn_accum.to_f64()
+                    world.manifolds[mi].points[pi].tangent1_impulse = c.jt1_accum.to_f64()
+                    world.manifolds[mi].points[pi].tangent2_impulse = c.jt2_accum.to_f64()
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        let b = world.bodies[i]
+        world.bodies[i].contact_lin_impulse = contact_lin_acc[i]
+        world.bodies[i].contact_ang_impulse = contact_ang_acc[i]
+        if !reference_is_dynamic_body(b) || b.sleeping { continue }
+        world.bodies[i].linear_vel = lin_v[i]
+        world.bodies[i].angular_vel = ang_v[i]
+        let pos_v = lin_v[i].add(pseudo_v[i])
+        let pos_w = ang_v[i].add(pseudo_w[i])
+        world.bodies[i].position = b.position.add(pos_v.scale(dt))
+        world.bodies[i].orientation = quat_integrate(b.orientation, pos_w, dt)
+    }
+
+    world.contacts = contacts
+}
+
+test "10-box vertical stack holds zero sag and jitter over 240 ticks and sleeps cleanly" {
+    let cfg = ReferenceSolverConfig {
+        substeps: 4,
+        velocity_iterations: 24,
+        position_iterations: 8,
+        baumgarte: 0.25,
+        slop: 0.0001,
+        warm_start: 0.85,
+        restitution_threshold: 0.5,
+        sleep_linear: 0.05,
+        sleep_angular: 0.08,
+        sleep_time_s: 0.2,
+        wake_impulse: 1.0e-4,
+        sleep_enabled: true,
+    }
+    let world = reference_world(floki_math.vec3(0.0, -9.81, 0.0), cfg)
+    let mat = RigidMaterial { restitution: 0.0, friction: 0.7, density: 800.0, combine_rule: .Min }
+    let _ = reference_add_static_plane(mut world, floki_math.vec3(0.0, 1.0, 0.0), 0.0, mat)
+    let he = floki_math.vec3(0.35, 0.25, 0.35)
+    let ids = Vec.with_capacity<u64>(10)
+    for k in 0..10 {
+        let cy = (k.to_f64() + 0.5) * 0.5
+        ids.push(reference_add_box(mut world, .Dynamic, he, floki_math.vec3(0.0, cy, 0.0), floki_math.Quat.IDENTITY, 2.0, mat))
+    }
+
+    let report = reference_step_ticks(mut world, 240)
+    assert report.tick == 240
+    assert report.sleeping_bodies == 10 && report.awake_bodies == 0
+    for k in 0..10 {
+        let b = world.bodies[ids[k]]
+        let expected_y = (k.to_f64() + 0.5) * 0.5
+        assert std.f64.abs(b.position.y - expected_y) < 0.01
+        assert std.f64.abs(b.position.x) < 0.005 && std.f64.abs(b.position.z) < 0.005
+        assert b.orientation.dot(floki_math.Quat.IDENTITY) > 0.999999
+        assert b.sleeping && b.linear_vel.length() == 0.0 && b.angular_vel.length() == 0.0
+    }
+
+    let saved = Vec.with_capacity<floki_math.Vec3>(10)
+    let saved_q = Vec.with_capacity<floki_math.Quat>(10)
+    for k in 0..10 {
+        saved.push(world.bodies[ids[k]].position)
+        saved_q.push(world.bodies[ids[k]].orientation)
+    }
+    let quiet = reference_step_ticks(mut world, 60)
+    assert quiet.awake_bodies == 0
+    for k in 0..10 {
+        assert world.bodies[ids[k]].position == saved[k]
+        assert world.bodies[ids[k]].orientation == saved_q[k]
+    }
+}
+
+test "elastic off-center collision conserves linear and angular momentum" {
+    let cfg = ReferenceSolverConfig {
+        substeps: 4,
+        velocity_iterations: 32,
+        position_iterations: 4,
+        baumgarte: 0.2,
+        slop: 0.0001,
+        warm_start: 0.0,
+        restitution_threshold: 0.1,
+        sleep_enabled: false,
+    }
+    let world = reference_world(floki_math.vec3(0.0, 0.0, 0.0), cfg)
+    let mat = RigidMaterial { restitution: 1.0, friction: 0.0, density: 1000.0, combine_rule: .Max }
+    let cube = reference_add_box(mut world, .Dynamic, floki_math.vec3(0.5, 0.5, 0.5), floki_math.vec3(0.0, 0.0, 0.0), floki_math.Quat.IDENTITY, 2.0, mat)
+    let sphere = reference_add_sphere(mut world, .Dynamic, 0.25, floki_math.vec3(-1.0, 0.30, 0.10), 1.0, mat)
+    reference_set_velocity(mut world, sphere, floki_math.vec3(8.0, 0.0, 0.0), floki_math.vec3(0.0, 0.0, 0.0))
+
+    let origin = floki_math.vec3(0.3, -0.2, 0.7)
+    let p0 = reference_total_linear_momentum(world)
+    let l0 = reference_total_angular_momentum(world, origin)
+    let _ = reference_step_ticks(mut world, 40)
+    let p1 = reference_total_linear_momentum(world)
+    let l1 = reference_total_angular_momentum(world, origin)
+    assert p1.sub(p0).length() < 1.0e-9
+    assert l1.sub(l0).length() < 1.0e-8
+    assert world.bodies[cube].linear_vel.x > 0.5
+    assert world.bodies[cube].angular_vel.length() > 0.1
+    assert world.bodies[sphere].linear_vel.x < 7.5
+}
+
+priv fn build_slope_world(
+    theta: f64,
+    mu: f64,
+) -> (ReferenceContactWorld, u64, floki_math.Vec3, f64, f64) fails { floki_core.FlokiError } {
+    let cfg = ReferenceSolverConfig {
+        substeps: 4,
+        velocity_iterations: 24,
+        position_iterations: 6,
+        baumgarte: 0.25,
+        slop: 0.0001,
+        warm_start: 0.85,
+        sleep_enabled: false,
+    }
+    let world = reference_world(floki_math.vec3(0.0, -9.81, 0.0), cfg)
+    let mat = RigidMaterial { restitution: 0.0, friction: mu, density: 1000.0, combine_rule: .Min }
+    let (sin_t, cos_t) = std.f64.sin_cos(theta)
+    let n = floki_math.vec3(0.0, cos_t, sin_t)
+    let _ = reference_add_static_plane(mut world, n, 0.0, mat)
+    let q = floki_math.axis_angle(floki_math.vec3(1.0, 0.0, 0.0), theta)?
+    let he = floki_math.vec3(0.3, 0.25, 0.3)
+    let p0 = n.scale(0.25)
+    let box = reference_add_box(mut world, .Dynamic, he, p0, q, 3.0, mat)
+    (move world, box, p0, sin_t, cos_t)
+}
+
+test "Coulomb friction holds below tan slope threshold and slides above it" {
+    let mu = 0.6
+    let (hold_world, hold_box, hold_p0, hold_sin, hold_cos) = build_slope_world(0.45, mu)?
+    let _ = reference_step_ticks(mut hold_world, 240)
+    let hold_tangent = floki_math.vec3(0.0, -hold_sin, hold_cos)
+    let hold_disp = hold_world.bodies[hold_box].position.sub(hold_p0).dot(hold_tangent)
+    assert std.f64.abs(hold_disp) < 0.03
+    assert hold_world.bodies[hold_box].linear_vel.length() < 0.05
+
+    let (slide_world, slide_box, slide_p0, s_sin, s_cos) = build_slope_world(0.75, mu)?
+    let _ = reference_step_ticks(mut slide_world, 240)
+    let slide_tangent = floki_math.vec3(0.0, -s_sin, s_cos)
+    let slide_disp = slide_world.bodies[slide_box].position.sub(slide_p0).dot(slide_tangent)
+    assert slide_disp > 0.5
+    assert slide_world.bodies[slide_box].linear_vel.length() > 0.5
+}
