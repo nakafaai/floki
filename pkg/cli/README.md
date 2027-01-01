@@ -222,6 +222,21 @@ Run `floki proof replay escape --plan-sha256 SHA256` using that value in place o
 
 Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
+## Verify the swept collision query
+
+The [independent checks](swept/evidence_tests.blood) compare device pairs with an exhaustive search over 257 swept boxes and an analytic set of 50,001 pairs among 100,003 bodies. They compare safe fractions against a double-precision reference and known crossings, sample 513 points per trajectory, and reject corrupted readbacks with recomputed digests. The [hardware test](swept/device_tests.blood) also submits initial penetration and pair overflow. Both submissions must be rejected during readback.
+
+The [motion inputs](swept/fixtures_tests.blood) include two shots through a triangle of zero thickness. With eight pairs, the moving triangle stops the entire batch before a quarter tick. In isolation the projectile travels from x = −12 m towards x = 12 m. Its applied x must be between −10 mm and −0.1 mm, within 2 μm of the motion evaluated at the returned fraction. The unclipped trajectory intersects at half a tick.
+
+Require zero missing or extra pairs. Each crossing must stop strictly before the analytic intersection, less than 0.0002 tick early and within 0.0001 tick of the independent reference. All 513 sampled separations on each participating path must exceed 0.1 mm. At the returned fraction the measured lower bound may exceed the reference gap by at most 2 μm or fall short by less than 160 μm. Compare each unit barrier term to the double-precision evaluation at the reported bound with absolute tolerance 0.000001 plus 0.00003 times its magnitude.
+
+After the frozen check, run the first command without a device. Run the second command only with the matching D3D12 or Metal device reserved. The solver uses the [same program and bindings](../gpu/README.md#query-a-swept-hierarchy) as the public API.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/sim_core/swept pkg/gpu/solver/swept_tests.blood pkg/cli/swept
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/swept/device_tests.blood
+```
+
 ## Verify resident solver histories
 
 The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_resident_tests.blood pkg/cli/torture_timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture_resident.blood) check every returned row. The [timeline](torture_timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
