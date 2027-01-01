@@ -26,6 +26,8 @@ Build [bending hinges](bend/hinges.blood) from oriented triangle pairs with mate
 
 [Strand packing](hair/layout.blood) sorts by decreasing segment count with input order breaking ties. Supply root targets in original input order. The [binary64 reference](hair/reference.blood) projects stretch, shear, bend and twist, clamps against skin planes and applies Coulomb impulses to neighboring lanes. That adjacency models a bundle with known neighbors.
 
+The [flat stiffness product](bend/kernels.blood) subtracts the first corner's probe vector before applying the inverse altitudes. This cancels a shared translation before rounding the weighted terms. For rotation increments up to one radian the [strand kernel](hair/kernels.blood) evaluates the cosine and normalized sine of the half angle through eighth order. Small corrections then remain proportional to the rotation vector without dividing by its length.
+
 ### Upload a fabric solve
 
 | Operation | Device inputs and result |
