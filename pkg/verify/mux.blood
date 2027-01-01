@@ -5,6 +5,7 @@ namespace floki_verify
 @derive(Eq)
 pub struct MuxTarget {
     pub camera: floki_interop.MuxView
+    pub decoder_sha256: [u8; 32]
     pub file_sha256: [u8; 32]
     pub yuv420p_sha256: [u8; 32]
     pub f32le_sha256: [u8; 32]
@@ -32,7 +33,8 @@ priv fn mux_policy(job: MuxJob) fails { MuxAuditError } {
         job.targets[0].file_sha256 == job.targets[1].file_sha256 { fail .Policy }
     for i in 0..2 {
         let target = job.targets[i]
-        if target.camera.stream.to_u64() != i || !mux_trusted(target.file_sha256) ||
+        if target.camera.stream.to_u64() != i || !mux_trusted(target.decoder_sha256) ||
+            !mux_trusted(target.file_sha256) ||
             !mux_trusted(target.yuv420p_sha256) || !mux_trusted(target.f32le_sha256) {
             fail .Policy
         }
@@ -43,6 +45,7 @@ priv fn mux_policy(job: MuxJob) fails { MuxAuditError } {
 /// Timescales are ticks per second. Require a zero origin, video followed
 /// by audio, no auxiliary streams and no resampled or primed audio.
 pub struct MuxTracks {
+    pub decoder_sha256: [u8; 32]
     pub streams: u32
     pub video_track: u32
     pub audio_track: u32
@@ -82,34 +85,105 @@ pub struct MuxAudioBlock {
     pub samples: u64
 }
 
+priv struct MuxFile {
+    priv fd: view std.os.Fd
+    priv stat: std.sys.Stat
+    priv pins: Vec<[u8; 32]>
+}
+
+priv fn MuxFile.read(file: MuxFile, offset: u64, count: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { floki_interop.MovError } {
+    let size = floki_interop.MOV_BLOCK_BYTES
+    if offset >= file.stat.len || offset % size != 0 ||
+        count != std.num.min(size, file.stat.len - offset) { fail .Read }
+    let n = std.sys.Fs.read_at(file.fd, offset, count, mut out) catch { _ => fail .Read }
+    if n != count || out.len() != count ||
+        std.crypto.sha256(out.view_of()) != file.pins[offset / size] { fail .Read }
+}
+
+priv layer PinnedMovie(file: view MuxFile): floki_interop.MovSource needs { std.sys.Fs } {
+    fn read_at(offset: u64, count: u64, mut out: std.bytes.Bytes) fails { floki_interop.MovError } {
+        file.read(offset, count, mut out)?
+    }
+}
+
+// The container reader establishes track structure and coverage. Bind it
+// to this camera's absolute edit phase, GOP and movie-local interleaving.
+priv fn mux_timeline(movie: floki_interop.VerifiedMov, camera: floki_interop.MuxView,
+    span: floki_core.IndexRange) fails { MuxAuditError } {
+    let frames = camera.frames.to_u64()
+    let num = camera.fps_num.to_u64()
+    let den = camera.fps_den.to_u64()
+    let hz = floki_core.TickRate.Audio48000.rational()
+    let rate = floki_core.RationalRate.new(num, den) catch { _ => fail .File }
+    let ratio = floki_core.RationalRate.new(num, hz.num()) catch { _ => fail .File }
+    if movie.timescale.to_u64() != ratio.num() * hz.num() ||
+        movie.video.codec != camera.codec || movie.video.width != camera.extent.width ||
+        movie.video.height != camera.extent.height || movie.video.timescale != camera.fps_num ||
+        movie.video.duration != frames * den || movie.video.samples.len() != frames ||
+        movie.audio.sample_count != span.end - span.start || movie.audio.chunks.len() != frames {
+        fail .File
+    }
+    let start = span.start
+    let cursor = movie.mdat_offset
+    for i in 0..frames {
+        let frame = movie.video.samples[i]
+        let chunk = movie.audio.chunks[i]
+        let end = rate.project(camera.first_frame + i + 1, hz) catch { _ => fail .File }
+        let audio_first = (start - span.start) * num < i * den * hz.num()
+        if frame.pts != (i * den).to_i64() || frame.duration != camera.fps_den ||
+            (i % camera.gop.to_u64() == 0 && !frame.key) || chunk.samples != end - start ||
+            std.num.min(frame.offset, chunk.offset) != cursor || (chunk.offset < frame.offset) != audio_first {
+            fail .File
+        }
+        cursor += frame.bytes.to_u64() + chunk.bytes.to_u64()
+        start = end
+    }
+}
+
 pub struct MuxAudit {
     priv job: MuxJob
-    priv movie: floki_interop.MuxMovie
+    priv camera: floki_interop.MuxView
+    priv file: MuxFile
+    priv movie: floki_interop.VerifiedMov
     priv stamps: Vec<floki_cinema.EditStamp> = []
     priv pairs: u64 = 0
+    priv chunk: u64 = 0
+    priv used: u64 = 0
+    priv offset: u64 = 0
+    priv block: std.bytes.Bytes = std.bytes.Bytes.new()
     priv video: std.crypto.Sha256
     priv audio: std.crypto.Sha256
     priv failed: bool = false
 }
 
-pub fn MuxAudit.new(job: MuxJob, move movie: floki_interop.MuxMovie, stored: [u8], tracks: MuxTracks)
-    -> MuxAudit fails { MuxAuditError } {
+/// Borrow the same open, immutable file the decoder uses until finish.
+pub fn MuxAudit.new(job: MuxJob, camera: floki_interop.MuxView, fd: std.os.Fd, tracks: MuxTracks)
+    -> MuxAudit from { fd } needs { std.sys.Fs } fails { MuxAuditError } {
     mux_policy(job)?
-    let camera = movie.camera()
+    if camera.stream > 1 { fail .Stale }
     let target = job.targets[camera.stream.to_u64()]
     if target.camera != camera { fail .Stale }
-    if tracks.streams != 2 || tracks.video_track != 0 || tracks.audio_track != 1 ||
+    let span = camera.sample_range() catch { _ => fail .Policy }
+    if tracks.decoder_sha256 != target.decoder_sha256 ||
+        tracks.streams != 2 || tracks.video_track != 0 || tracks.audio_track != 1 ||
         tracks.codec != camera.codec || tracks.video_scale != camera.fps_num || tracks.video_start != 0 ||
         tracks.video_duration != camera.frames.to_u64() * camera.fps_den.to_u64() ||
         tracks.audio_scale != floki_audio.SAMPLE_RATE || tracks.audio_start != 0 ||
-        tracks.audio_duration != movie.samples() || tracks.sample_rate != floki_audio.SAMPLE_RATE ||
+        tracks.audio_duration != span.end - span.start || tracks.sample_rate != floki_audio.SAMPLE_RATE ||
         tracks.channels != 2 || tracks.layout != "stereo" || tracks.audio_codec != "pcm_f32le" {
         fail .Tracks
     }
-    let digest = movie.verify(stored) catch { _ => fail .File }
-    if digest != target.file_sha256 { fail .File }
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .File }
+    let pins = mux_scan(fd, stat, target.file_sha256, true)?
+    let file = MuxFile { fd, stat, pins }
+    let movie = provide { PinnedMovie(file) } {
+        floki_interop.verify_mov_source(stat.len) { _, _ => () } catch { _ => fail .File }
+    }
+    mux_end(fd, stat)?
+    mux_timeline(movie, camera, span)?
     MuxAudit {
-        job: job.clone(), movie: move movie, video: std.crypto.Sha256.new(), audio: std.crypto.Sha256.new(),
+        job: job.clone(), camera, file, movie, video: std.crypto.Sha256.new(), audio: std.crypto.Sha256.new(),
     }
 }
 
@@ -118,13 +192,12 @@ pub fn MuxAudit.picture(mut audit: MuxAudit, picture: MuxPicture, yuv420p: [u8])
     fails { MuxAuditError } {
     if audit.failed { fail .Decode }
     audit.failed = true
-    let camera = audit.movie.camera()
-    let expected = audit.movie.frame(audit.stamps.len()) catch { _ => fail .Picture }
-    let duration = camera.fps_den.to_u64()
-    let pts = (audit.stamps.len() * duration).to_i64()
+    let camera = audit.camera
+    if audit.stamps.len() >= audit.movie.video.samples.len() { fail .Picture }
+    let expected = audit.movie.video.samples[audit.stamps.len()]
     let pixels = camera.extent.width.to_u64() * camera.extent.height.to_u64()
-    if picture.frame != audit.stamps.len() || picture.dts != pts || picture.stamp.pts != pts ||
-        picture.stamp.duration != duration || picture.keyframe != expected.idr ||
+    if picture.frame != audit.stamps.len() || picture.dts != expected.pts || picture.stamp.pts != expected.pts ||
+        picture.stamp.duration != expected.duration.to_u64() || picture.keyframe != expected.key ||
         picture.extent != camera.extent || !picture.progressive || !picture.limited ||
         picture.pixel_format != "yuv420p" || picture.primaries != "bt709" ||
         picture.transfer != "bt709" || picture.matrix != "bt709" || yuv420p.len() != pixels * 3 / 2 {
@@ -136,12 +209,41 @@ pub fn MuxAudit.picture(mut audit: MuxAudit, picture: MuxPicture, yuv420p: [u8])
 }
 
 pub fn MuxAudit.audio(mut audit: MuxAudit, block: MuxAudioBlock, f32le: [u8])
-    fails { MuxAuditError } {
+    needs { std.sys.Fs } fails { MuxAuditError } {
     if audit.failed { fail .Decode }
     audit.failed = true
     if block.pts != audit.pairs.to_i64() || block.duration != block.samples ||
-        block.samples != f32le.len() / 8 || !audit.movie.matches_pcm(audit.pairs, f32le) {
+        f32le.is_empty() || f32le.len() % 8 != 0 || block.samples != f32le.len() / 8 ||
+        block.samples > audit.movie.audio.sample_count - audit.pairs {
         fail .Audio
+    }
+    for i in 0..f32le.len() / 4 {
+        if !std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(f32le, i * 4))) { fail .Audio }
+    }
+    // A callback can start inside a chunk and cross both file blocks and
+    // intervening video. Compare even partial chunks before returning.
+    let size = floki_interop.MOV_BLOCK_BYTES
+    let pos: u64 = 0
+    while pos < f32le.len() {
+        let chunk = audit.movie.audio.chunks[audit.chunk]
+        let at = chunk.offset + audit.used
+        let start = at - at % size
+        if audit.block.is_empty() || audit.offset != start {
+            audit.block.clear()
+            let count = std.num.min(size, audit.file.stat.len - start)
+            audit.file.read(start, count, mut audit.block) catch { _ => fail .File }
+            audit.offset = start
+        }
+        let local = at - start
+        let left = std.num.min(chunk.bytes.to_u64() - audit.used, f32le.len() - pos)
+        let n = std.num.min(left, audit.block.len() - local)
+        if audit.block.view_of()[local..local + n] != f32le[pos..pos + n] { fail .Audio }
+        pos += n
+        audit.used += n
+        if audit.used == chunk.bytes.to_u64() {
+            audit.chunk += 1
+            audit.used = 0
+        }
     }
     audit.audio.update(f32le)
     audit.pairs += block.samples
@@ -153,24 +255,26 @@ pub fn MuxAudit.audio(mut audit: MuxAudit, block: MuxAudioBlock, f32le: [u8])
 pub struct MuxProof {
     priv job: MuxJob
     priv stream: u32
-    priv bytes: u64
+    priv file: std.sys.Stat
     priv index: floki_cinema.EditIndex
 }
 
 pub fn MuxProof.index(proof: MuxProof) -> view floki_cinema.EditIndex { proof.index }
 
-pub fn MuxAudit.finish(move audit: MuxAudit, eof: bool, errors: u64) -> MuxProof fails { MuxAuditError } {
+pub fn MuxAudit.finish(move audit: MuxAudit, eof: bool, errors: u64)
+    -> MuxProof needs { std.sys.Fs } fails { MuxAuditError } {
     if audit.failed || errors != 0 { fail .Decode }
-    let camera = audit.movie.camera()
-    if !eof || audit.stamps.len() != camera.frames.to_u64() || audit.pairs != audit.movie.samples() {
+    let camera = audit.camera
+    if !eof || audit.stamps.len() != camera.frames.to_u64() || audit.pairs != audit.movie.audio.sample_count {
         fail .Incomplete
     }
+    mux_end(audit.file.fd, audit.file.stat)?
     let target = audit.job.targets[camera.stream.to_u64()]
     if audit.video.finish() != target.yuv420p_sha256 || audit.audio.finish() != target.f32le_sha256 {
         fail .Digest
     }
     MuxProof {
-        job: audit.job, stream: camera.stream, bytes: audit.movie.size(),
+        job: audit.job, stream: camera.stream, file: audit.file.stat,
         index: floki_cinema.EditIndex {
             scale_num: camera.fps_num.to_u64(), frames: audit.stamps, extent: camera.extent,
             samples: audit.pairs, audio_hz: floki_audio.SAMPLE_RATE.to_u64(), channels: 2,

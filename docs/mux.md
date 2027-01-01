@@ -2,7 +2,7 @@
 
 Use [MuxMovie](../pkg/interop/mux.blood) to package a drained Annex B stream and a stereo mix into one QuickTime MOV. Run it once per camera. Each movie has one progressive H.264 or HEVC track and one 48 kHz float PCM track. The cameras can differ in codec, dimensions, frame count, frame rate and end time. Finish both before accepting the pair. The generic `floki_interop.MovieMix` and `floki_interop.mux_movie(stream, mix)` helper builds a movie from a `MuxStream` and interleaved stereo samples with an edit origin and file limit, so hosts do not need their own mux wrapper. `floki_interop.verify_mov(bytes)` parses and strictly verifies the written MOV layout, sample tables, parameter set boxes, sample framing, clock coverage and payload digests offline.
 
-The writer and [decode audit](../pkg/verify/mux.blood) are pure Blood. The host owns the encoder, decoder, file handles, persistence and promotion. No device or process is opened by either package.
+The writer and [decode audit](../pkg/verify/mux.blood) are pure Blood. The host owns the encoder, decoder, staging and promotion. The audit borrows the decoder's open file and the promotion checks reopen staged paths with the verifier's existing filesystem grant. Neither package opens a device or starts a process.
 
 ## Consume a paired encoder report
 
@@ -65,12 +65,21 @@ The writer retains one NAL index per current picture and one table entry per fra
 
 ## Require independent evidence
 
-Keep a trusted `floki_verify.MuxJob` outside candidate storage. Use a nonzero job ID, revision and attempt. Give each retry a fresh attempt. Its two ordered `MuxTarget` records bind the expected view, approved movie SHA-256, decoded video SHA-256 and exact PCM SHA-256. Obtain the video reference by independently decoding the approved elementary stream. Lossy encoding can change pixel values. Hash tightly packed 8-bit Y, U, V planes consecutively in display order. For PCM, hash interleaved little-endian float32 bytes, including the final sample and the sign of zero.
+Keep a trusted `floki_verify.MuxJob` outside candidate storage. Use a nonzero job ID, revision and attempt. Give each decode retry a fresh attempt. Its two ordered `MuxTarget` records bind the expected view and four independent SHA-256 values.
 
-- Check `MuxTracks` against the decoder's observations. Use zero-based stream indices 0 and 1, exact tick scales, zero starts and full track durations. Supply stereo `pcm_f32le` with no resampling, clipping or channel remix.
-- Call `MuxAudit.new(job, move movie, stored, tracks)?` with the actual staged bytes. Decode that same file completely. Send every picture to `audit.picture` with its observed packet DTS, decoded presentation stamp, keyframe flag, geometry, format, color and planar bytes. Send each audio block to `audit.audio` with the observed PTS, duration, pair count and bytes. Preserve order within each track. Any rejected callback invalidates the run.
-- Call `MuxAudit.finish(move audit, eof, errors)?` only after draining both streams. A missing picture, missing tail, decoder error or digest mismatch prevents a proof. A successful `proof.index()` is a [cinema edit index](../pkg/cinema/edit_media.blood).
-- Call [`mux_commit(current, proofs, first, second)`](../pkg/verify/mux_commit.blood) with exactly two ordered proofs and both reread files. Immediately before promotion, use `commit.verify(current, first, second)?` with the current job and actual bytes. If the job or files changed, discard the stale result. The host must coordinate the final storage transaction. `commit.record()` is a diagnostic JSON receipt. After a restart, call `MuxCommit.reopen(current, proofs, saved, first, second)` with fresh proofs and the original receipt bytes as a string. A missing, altered or truncated receipt fails. It cannot authorize a different job or replace either proof.
+- Pin the approved decoder build and settings in `decoder_sha256`. Use the same deterministic encoding of that identity when reporting the actual decoder in `MuxTracks`.
+- Pin the complete approved MOV in `file_sha256` after comparing it with the producer's canonical replay. Include all headers and the last byte of the footer.
+- Obtain `yuv420p_sha256` by independently decoding the approved elementary stream. Lossy encoding can change pixel values. Hash tightly packed 8-bit Y, U, V planes consecutively in display order.
+- For `f32le_sha256`, hash the approved interleaved little-endian float32 samples, including the final sample and the sign of zero.
+
+1. Open a private, single-link regular file with `std.sys.Fs.open(path, .ReadNonBlockNoFollow)?`. Keep it immutable. Report the observed tracks with zero-based stream indices 0 and 1, exact tick scales, zero starts and full durations. Supply stereo `pcm_f32le` with no resampling, clipping or channel remix.
+2. Call `MuxAudit.new(job, camera, fd, tracks)?` with the original camera request and the decoder's handle. The audit reads through EOF, compares the file digest, and runs `verify_mov_source` against pinned blocks. It checks the parsed clocks, sync samples and PCM chunk boundaries against the requested edit.
+3. Decode that same file completely. Send every picture to `audit.picture` with its observed packet DTS, decoded presentation stamp, keyframe flag, geometry, format, color and planar bytes. Send each audio block to `audit.audio` with its observed PTS, duration, pair count and bytes. Preserve order within each track. The audit compares even partial PCM chunks against pinned file bytes before accepting a callback. Any rejected callback invalidates the run.
+4. Call `MuxAudit.finish(move audit, eof, errors)?` after draining both streams. A missing picture, missing tail, decoder error or digest mismatch prevents a proof. A successful `proof.index()` is a [cinema edit index](../pkg/cinema/edit_media.blood). Close the borrowed handle on success or failure.
+5. Call [`mux_commit(current, proofs, first, second)`](../pkg/verify/mux_commit.blood) with exactly two ordered proofs and the two staged **paths**. Immediately before each promotion attempt use `commit.verify(current, first, second)?`. Both calls reopen and hash each file in order and check its identity, length and EOF. Discard stale results if the job or either file changes. The host must coordinate the final storage transaction.
+6. Save `commit.record()` as a version 2 diagnostic JSON receipt. After a restart call `MuxCommit.reopen(current, proofs, saved, first, second)` with fresh proofs for the active attempt, the original receipt bytes as a string and both paths. A missing, altered or truncated receipt fails. It cannot authorize a different job or replace either proof.
+
+The audit keeps parsed track tables, presentation stamps and one 32-byte pin per 64 KiB block (32 MiB of pins at 64 GiB). It borrows decoder buffers. Pair verification needs one block at a time and retains neither file's payload. Budget separately for decoder memory.
 
 The host must supply truthful decoder observations and independently approved hashes. A caller that controls both the expected values and the candidate can make them agree.
 
@@ -87,7 +96,10 @@ With Blood 0.0.30 and the locked packages available, select only the mux tests.
 
 ```sh
 blood --frozen check pkg/interop pkg/verify
-blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/interop/container/long_movie_tests.blood pkg/interop/container/mov_tests.blood pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood --engine vm --timeout 90
+blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/interop/container/long_movie_tests.blood pkg/interop/container/mov_tests.blood --engine vm --timeout 90
+blood --frozen --read-only-store test pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood pkg/verify/mux_stream_tests.blood --engine native --timeout 90
 ```
+
+The [stream audit tests](../pkg/verify/mux_stream_tests.blood) exercise the production block loop on a logical 1 GiB plus 31 bytes. They count offsets and check the short tail without storing or hashing a full-length movie. Small MOV fixtures exercise actual file hashing, parser and PCM rereads, pair verification and receipt retries. Decoder callbacks in these tests are controlled inputs.
 
 The [diagnostic access units](../pkg/interop/mux_tests.blood) encode flat YUV planes, with two GOPs per camera and no music. For independent validation, decode both the elementary streams and the resulting MOVs with a software decoder. Compare every decoded byte, packet timestamp, sync point, color field and track end. Seek to frame 3 and compare the last three pictures again. Device behavior requires a separate authorized run.

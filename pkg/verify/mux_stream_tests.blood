@@ -1,0 +1,242 @@
+namespace floki_verify
+
+// Keep the real file descriptor and identity. The logical file encodes
+// each block's offset and has no backing payload.
+priv layer SparseAudit(length: u64, short: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        stat.len = length
+        stat
+    }
+    fn read_at(fd: std.os.Fd, at: u64, count: u64, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        assert out.is_empty() && count > 0 && count <= 65536 && at <= length
+        if at == length {
+            assert count == 1
+            return 0
+        }
+        assert at % 65536 == 0 && count == std.num.min(65536, length - at)
+        out.push_u64_le(at)
+        out.resize(count, 0)
+        if short && at + count == length { return count - 1 }
+        count
+    }
+    ..
+}
+
+test "mux scans past 1 GiB in exact bounded blocks and refuses a short tail or excessive length" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("sparse", "x")?
+        let fd = std.sys.Fs.open("sparse", .ReadNonBlockNoFollow)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let length = 1073741824u64 + 31
+        for short in [false, true] {
+            provide { SparseAudit(length, short) } {
+                let stat = std.sys.Fs.stat_fd(fd)?
+                let cursor: u64 = 0
+                let result = try mux_blocks(fd, stat) { block =>
+                    assert std.bytes.load_u64_le(block, 0) == cursor
+                    cursor += block.len()
+                }
+                if short {
+                    assert result.err() == .Some(.File) && cursor == 1073741824
+                } else {
+                    assert result.is_ok() && cursor == length
+                }
+            }
+        }
+        for extent in [0u64, floki_interop.MUX_FILE_LIMIT + 1, std.u64.MAX] {
+            provide { SparseAudit(extent, false) } {
+                let stat = std.sys.Fs.stat_fd(fd)?
+                assert (try mux_blocks(fd, stat) { _ => assert false }).err() == .Some(.File)
+            }
+        }
+        assert std.sys.Fs.stat_fd(fd)?.len == 1
+    }
+}
+
+// Inject failures while metadata stays unchanged. In the parser case
+// switch just one byte range after the initial digest reached EOF.
+priv layer MuxFault(path: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        assert !path.ends_with(".mov")
+        std.sys.Fs.read(path)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, count: u64, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        assert count <= 65536 && count > 0 && out.is_empty()
+        if stat.file_id() != std.sys.Fs.lstat(path)?.file_id() {
+            return std.sys.Fs.read_at(fd, at, count, mut out)?
+        }
+        if at == stat.len {
+            if fault == "growth" { out.push_byte(1) }
+            if fault == "parser" { std.sys.write_text("scanned", "yes")? }
+            if fault == "swap-first" {
+                let original = std.sys.Fs.read("a.mov")?
+                std.sys.Fs.write_atomic("a.mov", original.view_of())?
+            }
+            return 0
+        }
+        if fault == "denied" { fail std.sys.io(.Denied, path) }
+        if fault == "short" { return std.sys.Fs.read_at(fd, at, count - 1, mut out)? }
+        let n = std.sys.Fs.read_at(fd, at, count, mut out)?
+        if fault == "changed" || (fault == "parser" && std.sys.Fs.exists("scanned")?) {
+            out.put_u32_be(1024, 0x11223344)
+        }
+        n
+    }
+    ..
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cached_pairs(mut audit: MuxAudit, pcm: [u8]) needs { std.sys.Fs } fails { MuxAuditError } {
+    for i in 1..1024 {
+        audit.audio(MuxAudioBlock { pts: i.to_i64(), duration: 1, samples: 1 }, pcm[8 * i..8 * i + 8])?
+    }
+}
+
+test "mux pins parser and PCM rereads and poisons partial PCM callbacks on errors" {
+    provide { std.sys.MemFs } {
+        let a = audit_clip(0, "a.mov")?
+        defer close_clip(move a)
+        let b = audit_clip(1, "b.mov")?
+        defer close_clip(move b)
+        let job = audit_job(a, b)
+        provide { MuxFault(a.path, "parser") } {
+            assert (try audit_open(job, a)).err() == .Some(.File)
+        }
+        assert std.sys.Fs.exists("scanned")?
+        let first = MuxAudioBlock { pts: 0, duration: 1, samples: 1 }
+        let bytes = a.pcm.view_of()[0..8]
+        let warm = audit_open(job, a)?
+        warm.audio(first, bytes)?
+        cached_pairs(mut warm, a.pcm)?
+        assert warm.pairs == 1024
+        for fault in ["short", "denied", "changed"] {
+            let audit = audit_open(job, a)?
+            provide { MuxFault(a.path, fault) } {
+                assert (try audit.audio(first, bytes)).err() == .Some(.File)
+            }
+            assert (try audit.audio(first, bytes)).err() == .Some(.Decode)
+            assert (try MuxAudit.finish(move audit, true, 0)).err() == .Some(.Decode)
+        }
+        let audit = audit_open(job, a)?
+        let wrong = bytes.to_vec()
+        wrong[7] ^= 128
+        assert (try audit.audio(first, wrong)).err() == .Some(.Audio)
+        assert (try audit.audio(first, bytes)).err() == .Some(.Decode)
+        let empty = audit_open(job, a)?
+        assert (try empty.audio(MuxAudioBlock { pts: 0, duration: 0, samples: 0 }, [])).err() == .Some(.Audio)
+        let sign = audit_open(job, a)?
+        sign.audio(first, bytes)?
+        let neg = std.bytes.Bytes.new()
+        neg.push_u32_le(0x80000000)
+        neg.push_u32_le(0)
+        let next = MuxAudioBlock { pts: 1, duration: 1, samples: 1 }
+        assert (try sign.audio(next, neg.view_of())).err() == .Some(.Audio)
+    }
+}
+
+test "mux rejects nonfinite PCM even when file and decoded bits agree" {
+    provide { std.sys.MemFs } {
+        let a = audit_clip(0, "a.mov")?
+        defer close_clip(move a)
+        let b = audit_clip(1, "b.mov")?
+        defer close_clip(move b)
+        let job = audit_job(a, b)
+        let changed = b.file.clone()
+        let offset = floki_interop.verify_mov(changed)?.audio.chunks[0].offset
+        let pcm = b.pcm.clone()
+        let infinity = [0u8, 0, 128, 127]
+        for i in 0..4 {
+            pcm[i] = infinity[i]
+            changed[offset + i] = infinity[i]
+        }
+        job.targets[1].file_sha256 = std.crypto.sha256(changed)
+        job.targets[1].f32le_sha256 = std.crypto.sha256(pcm)
+        std.sys.Fs.write("invalid.mov", changed)?
+        let fd = std.sys.Fs.open("invalid.mov", .ReadNonBlockNoFollow)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let audit = MuxAudit.new(job, b.target.camera, fd, b.tracks)?
+        let head = MuxAudioBlock { pts: 0, duration: 1, samples: 1 }
+        assert (try audit.audio(head, pcm.view_of()[0..8])).err() == .Some(.Audio)
+    }
+}
+
+test "mux rejects a new camera clock phase or missing required IDRs even with approved file bytes" {
+    provide { std.sys.MemFs } {
+        let a = audit_clip(0, "a.mov")?
+        defer close_clip(move a)
+        let b = audit_clip(1, "b.mov")?
+        defer close_clip(move b)
+        for i in 0..3 {
+            let job = audit_job(a, b)
+            match i {
+                0 => job.targets[0].camera.gop = 1,
+                1 => job.targets[0].camera.first_frame = 1,
+                _ => job.targets[0].camera.extent.width += 2,
+            }
+            let camera = job.targets[0].camera
+            let span = camera.sample_range()?
+            assert span.end - span.start == a.tracks.audio_duration
+            assert (try MuxAudit.new(job, camera, a.fd, a.tracks)).err() == .Some(.File)
+        }
+    }
+}
+
+test "mux reopens and hashes both paths on every commit, promotion and receipt retry" {
+    provide { std.sys.MemFs } {
+        let a = audit_clip(0, "a.mov")?
+        defer close_clip(move a)
+        let b = audit_clip(1, "b.mov")?
+        defer close_clip(move b)
+        let job = audit_job(a, b)
+        let proofs: Vec<MuxProof> = [
+            MuxAudit.finish(audit_complete(job, a)?, true, 0)?,
+            MuxAudit.finish(audit_complete(job, b)?, true, 0)?,
+        ]
+        let commit = mux_commit(job, proofs, a.path, b.path)?
+        let saved = commit.record()
+        for path in ["a.mov", "b.mov"] {
+            for fault in ["denied", "short", "changed", "growth"] {
+                provide { MuxFault(path, fault) } {
+                    assert (try mux_commit(job, proofs, a.path, b.path)).err() == .Some(.File)
+                    assert (try commit.verify(job, a.path, b.path)).err() == .Some(.File)
+                    assert (try MuxCommit.reopen(job, proofs, saved, a.path, b.path)).err() == .Some(.File)
+                }
+            }
+        }
+        commit.verify(job, a.path, b.path)?
+        provide { MuxFault(b.path, "swap-first") } {
+            assert (try commit.verify(job, a.path, b.path)).err() == .Some(.File)
+        }
+        assert std.sys.Fs.read(a.path)? == a.file
+        assert (try MuxCommit.reopen(job, proofs, saved, a.path, b.path)).err() == .Some(.File)
+    }
+}
+
+test "mux verifies closed diagnostic files on disk and detects a changed final byte" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("floki-audit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let first = temp.join("a.mov")?
+        let second = temp.join("b.mov")?
+        let (job, proofs) = {
+            let a = audit_clip(0, first)?
+            defer close_clip(move a)
+            let b = audit_clip(1, second)?
+            defer close_clip(move b)
+            let job = audit_job(a, b)
+            let pair: Vec<MuxProof> = [
+                MuxAudit.finish(audit_complete(job, a)?, true, 0)?,
+                MuxAudit.finish(audit_complete(job, b)?, true, 0)?,
+            ]
+            (job, pair)
+        }
+        let commit = mux_commit(job, proofs, first, second)?
+        commit.verify(job, first, second)?
+        let tail = std.sys.Fs.read(second)?
+        tail[tail.len() - 1] ^= 1
+        std.sys.Fs.write(second, tail)?
+        assert (try commit.verify(job, first, second)).err() == .Some(.File)
+    }
+}
