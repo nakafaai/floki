@@ -143,6 +143,39 @@ Send the same [agent commands](#control-a-running-game) over stdin and read
 the same replies on stdout. Keep transcripts on the host if needed.
 Launch arguments, file recording and native devices belong to other hosts.
 
+## Embed a native session
+
+The [starter bridge](../cli/game/native/bridge.blood) exposes four functions
+from the same title that serves the stream agent. Keep calls on the thread
+that created the session. Follow the generated Blood header's thread and
+trap rules. The caller owns every input and output buffer.
+
+1. Call `floki_game_open` with the level index and seed. A nonzero token
+   identifies the session. Read the initial frame before advancing.
+2. Call `floki_game_advance` with the token and a slice of signed 64-bit
+   action ID and value pairs. The length counts words. An empty slice moves
+   one tick with no actions. A return value of 1 accepts one tick.
+3. Call `floki_game_frame` with the token and a writable byte slice. The
+   result is the required byte count, including LF, with no trailing NUL.
+   A shorter buffer stays unchanged. Retry with enough room before the next
+   tick. Decode the [same frame record](#drive-a-host) as the stream agent.
+4. Call `floki_game_close` once. It returns 1 when it releases the session.
+
+Zero signals failure for every call. Do not retain tokens across threads or
+library unloads. The app maps platform events to actions, schedules ticks,
+presents the rectangles and HUD, and sends stereo samples to its device.
+
+Pass one complete reply including LF to `floki_player.decode_frame`.
+The [decoder](observation.blood) checks the frame clock, field lengths,
+UTF-8, geometry and stereo layout. It returns an `Observation` with the
+title's digest. Verify that digest through replay when comparing runs.
+
+For the starter, feed [keyboard transitions](starter_keys.blood) to
+`StarterKeys.windows_key`. The left arrow and A move left. The right
+arrow and D move right. Pass `take_input()` to the next tick. Key repeats
+are ignored and simultaneous opposite presses cancel. Call `reset()` on
+focus loss. Other titles choose their own bindings.
+
 ## Automate and replay
 
 Pass these argument lists to the title executable from the project directory.

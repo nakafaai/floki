@@ -148,6 +148,8 @@ Use the [host API](pkg/player/README.md#drive-a-host) to advance a batch of tick
 
 Build a [portable agent](pkg/player/README.md#run-a-portable-agent) with `floki game build DIR --target wasm32-wasip1 --opt z`. A WASI Preview 1 runtime can run `out-wasi/game.wasm` over standard streams without a filesystem grant. The desktop executable stays in `out/`.
 
+Embed the same player in an ARM64 app with [the native session interface](pkg/player/README.md#embed-a-native-session). The `android-arm64` target builds a shared library. The `ios-arm64` target builds a static archive. The app supplies input, display and sound.
+
 Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
 
 Before creating game state, the player checks each [resource](pkg/title/README.md#supply-resources-before-play) against the title's content bindings and rejects missing prerequisites or cycles. It decodes and cooks every bound world. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
