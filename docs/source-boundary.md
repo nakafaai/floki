@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. All 36 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. All 37 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -40,6 +40,10 @@ The [film package](../pkg/film/package.blood) depends only on `floki_core` with 
 ### Film GPU library
 
 The [film_gpu package](../pkg/film_gpu/package.blood) is the Pure Blood generic film GPU session with `caps: []`. It provides the render-only `FilmGpuSession` and `FilmGpuHost` for `floki_ink.CompiledScene` opcode execution and RGBA8 readback (F1) plus visibility 3D BLAS/TLAS build, dispatch, sample and count readback and timing (F2) on Windows Direct3D 12. The generic HLSL kernels carry no show names or show-only passes, and the Metal ray-query visibility source is exposed through `floki_visibility`. The film GPU manifest grants `allow_ffi` on its existing `floki_gpu` dependency so the [Metal compiler checks](../pkg/film_gpu/metal/compile.blood) link the reviewed Objective-C runtime and Apple frameworks. They use the GPU package's existing typed services and add no selectors, callbacks or raw memory access. The film session still reports `Unavailable` off Windows. Direct dependencies are GPU, ink and visibility. See [pkg/film_gpu/README.md](../pkg/film_gpu/README.md).
+
+### Film direction library
+
+The [show package](../pkg/film_show/package.blood) has no host capabilities or FFI declarations. It depends only on the core, film, color and audio libraries. Scene descriptions and shutter instants cross this interface as typed values. The host owns the device lifecycle.
 
 ### Film host library
 

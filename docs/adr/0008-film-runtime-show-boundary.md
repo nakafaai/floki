@@ -6,11 +6,9 @@ Related: [0005](0005-film-pipeline.md) (film pipeline contract and CLI foundatio
 
 ## Context
 
-Floki has `pkg/film` contracts, receipts, parity, benchmark, reel, receipt and delivery contracts, plus `pkg/cli/film` scaffolding and build planning, but no authored film runtime. `floki film` can create a project, check and plan it, and emit a build recipe; it cannot yet compile a film into one binary or render and deliver it through a generic host.
+A film needs a single source of direction and a reproducible build. The show owns creative choices and show-specific verification. Floki owns execution, device access and delivery. A generated report must never become an input that the director has to maintain.
 
-Real rendering and demonstration films still live in Nenek Sukahati or in Floki's hard-coded showcase, study and rainlight paths. Nenek also carries generic GPU, render and runner code plus authored JSON episode data. The owner direction is a film written in Blood, compiled into one binary, with Floki owning all generic engine and runtime work. A show repository owns only art direction, story, blocking, camera, lighting, sound direction and show-specific verification. JSON is only a generated artifact and never authored film or show source.
-
-The remaining generic GPU gaps currently exist only in Nenek's `engine/gpu`:
+The original design identified five generic device responsibilities in the show engine.
 
 - F1: GPU executor for `floki_ink.CompiledScene`.
 - F2: visibility 3D dispatch and readback.
@@ -21,7 +19,7 @@ The remaining generic GPU gaps currently exist only in Nenek's `engine/gpu`:
 ## Decision
 
 1. **A film is a Blood program.** A film is a Blood entry compiled with the selected show package and Floki packages into one binary. `floki film build` emits that binary; the binary owns its CLI and can run directly. `floki film` is a wrapper around project scaffolding, build and binary invocation.
-2. **Add `floki_film_host`.** A new host library owns the generic runtime: `FilmHost`, `Painter`, `FilmParams`, exact sample and time model, frame evaluation, capture, render, delivery, CLI parsing, receipts and agent catalog. It never imports show names or show data.
+2. **Separate direction from execution.** [floki_film_show](../../pkg/film_show/README.md) defines the `FilmShow` interface, `FilmParams` and exact shutter and sample clocks. It has `caps: []` and no native dependencies. [floki_film_host](../../pkg/film_host/README.md) owns frame evaluation, device submission, rendering, delivery, CLI parsing and receipts. Neither library imports a show.
 3. **Keep `floki_film` show-neutral.** The `caps: []` package depends only on `floki_core`. It owns physical scene and material types, validation, film, shot, reel, delivery, schedule, receipts, parity and benchmark types. Render, GPU and host packages consume that model. Device layouts, transfers and sample moments belong to `floki_gpu`.
 4. **One film binary exposes the CLI directly.** The entry supports `--lint`, `--verify`, `--still`, `--stills`, `--crop`, `--pick`, `--params`, `--set`, `--dump-layout`, `--preview`, `--render` and `--deliver`. Deterministic output can be requested as JSON on stdout; receipts and manifests are generated artifacts, not authored source.
 5. **No JSON is authored source.** Episode direction, cast, sets, cameras, blocking and parameters are Blood. Canonical hashes are Blood constants or test fixtures. Generated receipts and manifests may be written to stdout or a cache directory only when requested.
@@ -41,7 +39,9 @@ The remaining generic GPU gaps currently exist only in Nenek's `engine/gpu`:
 
 ## Implementation status
 
-Wave 1 and part of Wave 2 have landed: `pkg/film_host` provides `FilmParams`, exact shutter clocks, the `FilmShow` seam, `FilmHost`, offline lint/params/layout reports, the DXR `Painter`, still/render/verify commands, Windows x64 NVENC delivery encode/mux with offline delivery verification, and the film binary CLI; `floki film new/check/build` create a Blood starter project, check it and invoke the frozen compiler, and `floki film verify|render|deliver` spawn the built binary. `pkg/film_gpu` provides the Windows Direct3D 12 render-only `FilmGpuSession`/`FilmGpuHost`, `CompiledScene` opcode executor and visibility 3D dispatch/readback (F1/F2), and `pkg/gpu` adds the generic retained plate index (F3), macOS AudioQueue output source (F4) and the pure custom compute pass contract (F5a). Delivery uses Windows x64 NVIDIA NVENC hardware only; there is no software fallback or macOS delivery path. macOS Metal session backend, live macOS audio device proof, Metal F5 execution and Metal capture remain later work. A Git-pinned consumer needs explicit file and terminal capabilities. Blood 0.0.30 separately forbids `std.Unsafe` in fetched dependencies, even with `allow_ffi`; workspace-member Floki packages compile and pass the RTX still and render smoke, so the standalone consumer packaging or capability policy remains open.
+The CLI creates a project, checks its structure, invokes the frozen compiler and can run a compiled film. The `show` member contains direction and its tests. The `film` member provides the device and process entry. A Git dependency cannot provide or request `std.Unsafe` under [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L383). The native GPU path still needs that capability. Building a local host or checking the show alone cannot establish that an external binary builds.
+
+Windows supports the D3D12 scene and visibility paths, NVENC delivery and offline MOV verification. On macOS, AudioQueue callbacks and standalone Metal compute passes have run on device. Metal scene and visibility compilation still needs full frame execution and image comparison.
 
 ## Consequences
 
@@ -55,6 +55,6 @@ Wave 1 and part of Wave 2 have landed: `pkg/film_host` provides `FilmParams`, ex
 ## Follow-up work
 
 - Wave 1: resolve standalone Git-pinned consumer packaging for Blood 0.0.30 capability rules. Windows x64 NVENC delivery encoding, movie mux and offline delivery verification are implemented; macOS delivery remains later work.
-- Wave 2: add the macOS Metal F1/F2 backend, F5c pass compilation and dispatch, live macOS AudioQueue device proof and Metal film capture behind RTX and Apple silicon gates.
-- Wave 3: convert Nenek active episodes to Blood show packages and remove generic GPU/render/JSON paths.
+- Validate F1 and F2 on Metal, reuse compute resources across passes and verify the resulting film capture.
+- Connect the typed episode books to the show interface. Remove generic show-side rendering only after matching the reference images.
 - Wave 4: long-form reels, sharding, resume, delivery presets, installer, external-film example and public benchmark.
