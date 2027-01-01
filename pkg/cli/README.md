@@ -270,6 +270,14 @@ momentum in kg m²/s. Pair IDs, colors, ticks and counts must match exactly.
 | Capacity controls | Three adjacent cubes, pair capacity one must fail at pass 8 with code 1, two pairs and one color at pass 12 with code 524288 |
 | Population | 100,000 bodies in 50,000 pairs, 30,000 elastic contacts at 2 N s and 40,000 bonded fragments in 20,000 links. At 240 N, exactly 10,000 links rated 239 N split and 10,000 rated 241 N hold. |
 
+Run `blood --frozen test --release --engine native --skip-tag hardware pkg/rigid pkg/gpu/rigid pkg/cli/rigid`
+for the CPU controls, including the [vertical stack](rigid/stack_tests.blood)
+and both source pins. On a reserved Windows or Apple silicon device, run
+`blood --frozen test --release --engine native --tag hardware --show-output pkg/cli/rigid/device_tests.blood`.
+The [platform tests](rigid/device_tests.blood) print adapter, plan and
+readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
+check the captured values and reseal corrupted copies to test rejection.
+
 ## Inspect a physics benchmark
 
 Run `floki torture list` for the ordered JSON catalog of [physics cases](../verify/README.md#physics-case-plans-and-evidence). Supply an exact case code such as `floki torture list C01` to inspect one workload. Each entry pairs the recipe with the metric names in column order. The catalog describes inputs and measurement units. It contains no timing or device results.

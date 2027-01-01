@@ -419,7 +419,7 @@ Run `blood --frozen test pkg/gpu/visbuf_shaders_tests.blood --release --engine n
 
 ## Rigid contact data
 
-Call [solver_rigid](rigid/schedule.blood) with the source produced by
+Call [solver_rigid](solver/rigid.blood) with the source produced by
 `floki_rigid.contact_source(metal, floki_sim_core.lbvh_source(metal))`
 and the controls and pieces from [ContactScene.batch](../rigid/contact/scene.blood).
 Use `metal = false` for `.Dxil` or `true` for `.MetalSource`. The source
@@ -428,7 +428,8 @@ Prediction checks the last committed tick before the hierarchy resets.
 The same buffers hold bounds and sorted pairs throughout the solve.
 Every color reads a 32-byte control view and completes behind a device
 barrier before the next color. All stages of one tick fit in one submission,
-including 64 color passes and both 17-level merge sorts at maximum size.
+including eight warm-start passes, 64 color passes and both 17-level
+merge sorts at maximum size. A single-tick plan omits the warm start.
 
 Each snapshot costs `128 * bodies + 64 + 64 * capacity` bytes. The plan
 charges all ticks, upload, storage and scratch before dispatch. A device

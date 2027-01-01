@@ -83,7 +83,7 @@ accepts only the unmodified pack and observes every tick. See the
 [physical controls](../cli/README.md#rigid-contact-fixtures) for units and
 the expected results at rest, on impact and on each side of yield.
 
-The [device program](contact/program.blood) appends five entries to the
+The [device program](contact/program.blood) appends six entries to the
 shared Morton broadphase. It predicts swept bounds, intersects the time
 intervals on 15 box axes and uses [GJK and EPA](contact/convex.blood)
 for the support envelope. Angular speed times the corner radius bounds
@@ -91,7 +91,11 @@ rotation within the tick. The envelope can produce early contacts. One
 point represents each touching pair. The [impulse solver](contact/constraints.blood)
 uses a normal accumulator and a Coulomb disk. One device lane assigns
 colors in sorted pair order. Contact impulses run in parallel within
-each color. A saturated color mask or unresolved simplex faults the run.
+each color. A pair active on the preceding tick can persist inside the
+10 µm broadphase margin. Its signed gap still limits the normal impulse.
+Matching normals and anchors carry 90% of the previous normal impulse
+into a separate sweep over all colors before relaxation. A saturated
+color mask or unresolved simplex faults the run.
 
 For each cut, the solver sums the force and moment needed to bring the
 prefix to the whole chain's rigid velocity. The Euclidean norm of the
