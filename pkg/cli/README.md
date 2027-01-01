@@ -293,6 +293,16 @@ The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its 
 
 The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
 
+### Compare CPU time steps
+
+After the frozen check, run the six CPU reference tests at 240, 480 and 960 Hz. Each test keeps the same elapsed time. The device programs retain their 240 Hz clock.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engine native --skip-tag hardware --show-output -k "time refinement" pkg/cli/swept/evidence_tests.blood pkg/cli/rigid/stack_tests.blood pkg/continuum/reference/combustion_tests.blood pkg/cli/fabric/refinement_tests.blood pkg/deformable/press/compression_tests.blood
+```
+
+The [swept test](swept/evidence_tests.blood) maps the first accepted hit in each subinterval back to the original tick before comparing fractions. The [tower](rigid/stack_tests.blood) keeps one second of gravity, 32 impulse sweeps per step and a 0.2 s sleep interval. The other tests cover [isolated combustion](../continuum/README.md#numerical-verification), [two strand controls](fabric/refinement_tests.blood) and the [press stroke](../deformable/README.md#inspect-the-embedded-stroke). More substeps increase the total iteration budget.
+
 ## Rigid contact fixtures
 
 The [analytical checks](rigid/experiments_tests.blood) use a 10-cube

@@ -46,6 +46,8 @@ With exclusive access to the selected device after the workspace check, run the 
 blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood
 ```
 
+The [CPU reaction test](reference/combustion_tests.blood) isolates one hot cell for 1/240 s without advection or cooling. Starting at 1 kg/m³ of fuel and 1,200 K, it compares one, two and four Euler steps against exponential decay at 8 s⁻¹. The absolute fuel error must decrease with each halving. The test checks heat and soot against fuel consumed and keeps a 400 K control below ignition. This [time step comparison](../cli/README.md#compare-cpu-time-steps) is independent of the three spatial pitches in the transport test.
+
 ## Bounded liquid and fire trials
 
 The [dam](effect_kernels_dam.blood) and [plume](effect_kernels_plume.blood) have fixed domains and a 1,200-tick clock at 240 Hz. Their integer layouts allow exact CPU replay. Call `DamBreak.new()` or `RisingPlume.new()`, advance with `step_tick()` and inspect `particles()` or `cells()`. A step beyond five seconds fails. These specializations have their own feedback layouts. The sparse world and checkpoint layouts above remain separate.
