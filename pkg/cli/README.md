@@ -164,6 +164,8 @@ The [starter](game/scaffold.blood) pins all Floki dependencies to the same commi
 
 At the text prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop.
 
+For a title with [file-backed resources](../title/README.md#supply-resources-before-play), load the files in the executable adapter. Bind their digests when emitting the plan and pass the pinned specification and current bytes to the player. Run `game play` again after an edit. It regenerates the plan and rebuilds before starting a fresh session. The source and lock digests can stay the same while the plan changes. Record new input for that plan.
+
 Try changing the wall cell in `rules.LOBBY` from 11 to 4 in `rules/src/level.blood`. Rebuild and start the lobby with seed 0. Three right steps bring the player into contact with the wall. A fourth leaves the player at cell 3. The same wall position determines collision, the picture and the level digest. Record fresh input after changing the world.
 
 The generated tests cover three parts of the title.
