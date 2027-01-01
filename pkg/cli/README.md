@@ -133,7 +133,7 @@ floki game replay DIR [game.run|game.preview|game.slice]
 ```
 
 - The default is the first level, its seed and up to 240 ticks within the level budget. An explicit count must be positive and fit both the level and the 1,048,576-tick trace limit.
-- Choose repeated `--action` arguments **or** one `--input` file. Supply zero-based ticks below the count, nonzero unsigned 32-bit action IDs and signed 32-bit values. Order the events strictly by tick and then ID. A file must be a binary `FACT` action log for the same plan, level and seed. Use a portable path relative to the title directory. The [standalone player](../player/README.md#play-and-record) can save this log with `--record live.actions`.
+- Choose repeated `--action` arguments **or** one `--input` file. Supply zero-based ticks below the count, nonzero unsigned 32-bit action IDs and signed 32-bit values. Order the events strictly by tick and then ID. A file must be a binary `FACT` action log for the same plan, level and seed. Use a portable path relative to the title directory, distinct from the recording destination. The CLI snapshots the requested actions before launch and rejects a recording if any event changes. The [standalone player](../player/README.md#play-and-record) can save this log with `--record live.actions`.
 - `run`, `preview` and `slice` each write one binary recording in the project directory, respectively `game.run`, `game.preview` and `game.slice`. Each contains the input and post-tick state digests. `slice` replays before publishing. Repeating a command replaces its previous recording on success. Preview produces no frames.
 - `replay` defaults to `game.run`. It reruns the title and checks every tick against the [recorded trace](../title/README.md#record-and-replay-a-session). No separate input file is required. Successful replay and slice reports include `converged=true`. On divergence, inspect the first mismatching tick on stderr. Preserve the matching build and recording together.
 
@@ -158,7 +158,7 @@ From the title directory, this example uses a Windows build with only the intend
 floki game package . out package-win --target windows-x64 --launch game.exe --build-receipt game.build
 ```
 
-[Packaging](game/package_cmd.blood) reads a directory's `game.plan` or the binary plan itself, a staging directory and a new destination. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. Pass `--target` explicitly to match the build since packaging defaults to the first declared target. It checks the platform format and matches title, plan, target, launch path, size and digest to the trusted receipt.
+[Packaging](game/package_cmd.blood) accepts a project directory or its `game.plan` file, a staging directory and a new destination. Both forms verify the source and lock digest at the project root. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. The build receipt selects the declared target. An explicit `--target` must match it. It checks the platform format and matches title, plan, target, launch path, size and digest to the trusted receipt.
 
 The [staging writer](game/staging.blood) copies and verifies `payload/` and writes `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt`. A successful report still has `launch_verified=false`. The command never executes the payload.
 
