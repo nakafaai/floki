@@ -318,6 +318,8 @@ Run `blood --frozen test pkg/gpu/dx_frame_nv12_tests.blood --engine native` to c
 
 ### Open Windows video slots
 
+With a borrowed [GpuSession](driver.blood), `session.encoder_engines(stream)` reads the cached count without `GpuHost` or `std.Unsafe`. Zero means the slot is absent, the backend does not report a count, or the driver supplied no count. `session.adapter_name()` requires only `apple_probe.Runtime` for the Metal owner-thread check. Opening and closing the session still require `GpuHost` and `std.Unsafe`.
+
 In an isolated Windows x64 process, add `DxNvCalls` to the renderer providers. Use a previously verified NVIDIA LUID in [DxFrameVideoOptions](dx_frame_video_memory.blood) and opt in with `allow_hardware: true`. Each video axis must be even and between 128 and 4096 pixels. Call [DxFrameEncoder.open(renderer, second, shader, options)](dx_frame_encoder.blood) with the compiled video shader. Pass `.None` for two slots at the renderer's extent or `.Some(portrait)` for a different second extent.
 
 Call `encoder.open_slot(slot, codec, fps)?` with slot 0 or 1, `H264` or `HEVC`, and 1 through 240 frames per second. Inspect `encoder.status(slot)` for its clock and optional engine count. `encoder.committed_bytes()` includes the shared scratch allocation and each open slot's texture and output buffer. `encoder.close_slot(slot)?` releases one slot. Reopening starts a new clock and fence. Always consume the owner with `DxFrameEncoder.close(move encoder)`. Report all errors and exit the process on `retained_in_flight`.
