@@ -1,0 +1,145 @@
+namespace floki_gpu
+
+// Compute facet planes from the same rounded positions sent to the BLAS.
+// Use double intermediates so a large world-space translation does not
+// cancel the signed distance to the plane.
+priv fn facet_delta(p: [f32; 3], a: [f32; 3]) -> [f64; 3] {
+    [p[0].to_f64() - a[0].to_f64(), p[1].to_f64() - a[1].to_f64(), p[2].to_f64() - a[2].to_f64()]
+}
+
+priv fn facet_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn facet_cross(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+}
+
+@derive(Copy)
+priv struct FilmFacet {
+    priv normal: [f64; 3]
+    priv shift_m: f64
+}
+
+priv fn film_facet(scene: FilmPathScene, t: [u32; 3]) -> FilmFacet fails { FilmPathError } {
+    let a = scene.positions[t[0].to_u64()]
+    let u = facet_delta(scene.positions[t[1].to_u64()], a)
+    let v = facet_delta(scene.positions[t[2].to_u64()], a)
+    let n = facet_cross(u, v)
+    let length = std.f64.sqrt(facet_dot(n, n))
+    if length <= 1e-10 || length <= 1e-6 * std.f64.sqrt(facet_dot(u, u) * facet_dot(v, v)) {
+        fail .Invalid { field: "scene.facet" }
+    }
+    let normal = [n[0] / length, n[1] / length, n[2] / length]
+    // Match filmBand's secondary origin offset, including both edges
+    // of the barycentric reconstruction and the world-space translation.
+    let projected = 0.0
+    for i in 0..3 {
+        let error = std.f64.abs(a[i].to_f64()) + std.f64.abs(u[i]) + std.f64.abs(v[i])
+        projected += error * std.f64.abs(normal[i])
+    }
+    let shift_m = std.f64.max(1e-7, 4.0 * std.f32.EPSILON.to_f64() * projected)
+    FilmFacet { normal, shift_m }
+}
+
+@derive(Copy)
+priv struct DiskClearance {
+    priv direction: [f64; 3]
+    priv center_error_m: f64
+    priv clear: bool = false
+}
+
+priv fn disk_clearance(disk: FilmPathDisk) -> DiskClearance fails { FilmPathError } {
+    if !film_path_triple(disk.center, -10000.0, 10000.0) ||
+        !film_path_range(disk.radius, 0.0001, 10000.0) || !film_path_triple(disk.emission, 0.0, 100000000.0) {
+        fail .Invalid { field: "scene.disk" }
+    }
+    // For a rounded unit vector the squared length can differ by about one
+    // f32 epsilon. Normalize in double precision before projecting the disk.
+    let v = disk.normal
+    let d = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+    let squared = facet_dot(d, d)
+    if !(std.f64.abs(squared - 1.0) <= 2.0 * std.f32.EPSILON.to_f64()) {
+        fail .Invalid { field: "scene.disk" }
+    }
+    let length = std.f64.sqrt(squared)
+    // filmTrace reconstructs the disk hit in world space before
+    // subtracting its center. Reserve precision at that scale too.
+    let scale = 0.0
+    for x in disk.center { scale = std.f64.max(scale, std.f64.abs(x.to_f64())) }
+    DiskClearance {
+        direction: [d[0] / length, d[1] / length, d[2] / length],
+        center_error_m: 4.0 * std.f32.EPSILON.to_f64() * scale,
+    }
+}
+
+priv fn facet_edge(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+// Admit one closed convex air boundary. Every directed edge must occur
+// exactly once with its reverse. Every plane must support the whole solid,
+// with a strict interior on its negative side. Bound the quadratic check.
+priv fn film_path_shell(scene: FilmPathScene, camera: FilmPathCamera) fails { FilmPathError } {
+    let count = scene.positions.len()
+    if count < 4 || count > FILM_PATH_MAX_FACETS / 2 + 2 || scene.triangles.len() != 2 * count - 4 {
+        fail .Invalid { field: "scene.shell" }
+    }
+    let edges: Set<u64> = Set.new()
+    let vertices: Set<u32> = Set.new()
+    let exterior = false
+    let disks = Vec.with_capacity<DiskClearance>(scene.disks.len())
+    for disk in scene.disks { disks.push(disk_clearance(disk)?) }
+    for t in scene.triangles {
+        let face = film_facet(scene, t)?
+        let n = face.normal
+        let a = scene.positions[t[0].to_u64()]
+        let depth = 0.0
+        for p in scene.positions {
+            let d = facet_dot(n, facet_delta(p, a))
+            if d > 1e-7 { fail .Invalid { field: "scene.winding" } }
+            depth = std.f64.max(depth, -d)
+        }
+        if depth <= std.f64.max(0.0001, 2.0 * face.shift_m) { fail .Invalid { field: "scene.thickness" } }
+        let lens_gap = std.f64.max(0.0001, face.shift_m)
+        if facet_dot(n, facet_delta(camera.eye, a)) > camera.aperture.to_f64() + lens_gap {
+            exterior = true
+        }
+        for i in 0..scene.disks.len() {
+            let disk = scene.disks[i]
+            let margin = face.shift_m + disks[i].center_error_m
+            if disk.radius.to_f64() <= margin { fail .Invalid { field: "scene.disk_precision" } }
+            // The cross product retains small tilts even near parallel planes.
+            let tilt = facet_cross(n, disks[i].direction)
+            let extent = disk.radius.to_f64() * std.f64.sqrt(facet_dot(tilt, tilt))
+            if facet_dot(n, facet_delta(disk.center, a)) > extent + std.f64.max(0.0001, margin) {
+                disks[i].clear = true
+            }
+        }
+        for j in 0..3 {
+            let _ = vertices.insert(t[j])
+            if !edges.insert(facet_edge(t[j], t[(j + 1) % 3])) { fail .Invalid { field: "scene.edge" } }
+        }
+    }
+    if vertices.len() != count { fail .Invalid { field: "scene.shell" } }
+    for t in scene.triangles {
+        for j in 0..3 {
+            if !edges.contains(facet_edge(t[(j + 1) % 3], t[j])) { fail .Invalid { field: "scene.edge" } }
+        }
+    }
+    if !exterior { fail .Invalid { field: "scene.exterior" } }
+    for disk in disks {
+        if !disk.clear { fail .Invalid { field: "scene.disk_boundary" } }
+    }
+}
+
+priv fn film_path_solid(scene: FilmPathScene, camera: FilmPathCamera) fails { FilmPathError } {
+    if scene.materials.len() != 1 || !scene.lights.is_empty() { fail .Invalid { field: "scene.optics" } }
+    let m: view FilmPathMaterial = scene.materials[0]
+    let .Some(glass) = m.dielectric else { fail .Invalid { field: "scene.optics" } }
+    if glass.boundary == 0 || !film_path_triple(glass.ior, 1.0, 3.0) ||
+        !film_path_range(glass.film_ior, 1.0, 3.0) || !film_path_range(glass.film_thickness_nm, 0.0, 10000.0) ||
+        !film_path_triple(glass.absorption_m, 0.0, 1000000.0) || m.base_color != [0.0, 0.0, 0.0] ||
+        m.roughness != 0.0 || m.metallic != 0.0 || m.emission != [0.0, 0.0, 0.0] {
+        fail .Invalid { field: "scene.dielectric" }
+    }
+    film_path_shell(scene, camera)?
+}
