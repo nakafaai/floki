@@ -4,6 +4,8 @@ Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its 
 
 `verify_mov(bytes)` in [container/mov.blood](container/mov.blood) strictly parses the QuickTime MOV profile written by `MuxMovie`: `ftyp`/`mdat`/`moov`, movie and track headers, `avc1`/`hvc1` (AVC/HEVC parameter-set boxes validated), `lpcm` version 2 (`chan`, 48 kHz stereo float32) sample descriptions, `stts`/`stss`/`stsc`/`stsz`/`stco` tables, sample layout and NAL length framing, edit-free clock consistency, exact interleaved `mdat` coverage and no gaps or overlaps. It returns typed `MovError` failures, the parsed `MovVideoTrack` and `MovAudioTrack` facts, and SHA-256 digests of the raw video sample payloads and audio PCM bytes. The [picture reader](container/picture.blood) validates each track's canonical decoder configuration against the parameter sets, extent and optional coded frame rate. It checks access unit and slice headers, picture order and IDR agreement with the sync table. Entropy-coded picture data and PCM samples remain undecoded.
 
+When two codecs share the same absolute sample interval, verify the first movie with `movie.verify(stored)?` and `verify_mov(stored)?`. Then use [`MuxMovie.into_pcm(move movie)`](../../docs/mux.md#prepare-a-camera) to transfer the original float32 vector to the next mix. Consuming the movie ends access to its stream and tables. The transfer preserves every sample bit without another PCM allocation.
+
 The [GLB](glb_world.blood) and [USDA](usda.blood) exporters accept the same room recipes. Both use [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to place props and surfaces before conversion.
 
 ## Live viewport contracts
