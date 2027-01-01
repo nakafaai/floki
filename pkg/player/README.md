@@ -232,6 +232,13 @@ Send the same [agent commands](#control-a-running-game) over stdin and read
 the same replies on stdout. Keep transcripts on the host if needed.
 Launch arguments, file recording and native devices belong to other hosts.
 
+Queue each audio interval once. A `frame` query after `step_frame` returns the
+same PCM bytes until the next step. At 48 kHz, each completed tick covers
+200 stereo pairs. An empty payload means silence for that interval. The
+[agent tests](agent_tests.blood) compare signed samples across both entry
+points and check that an unpaired channel stops the session before the
+invalid frame reaches stdout.
+
 ## Embed a native session
 
 In Blood, pass a fresh [Playback](playback.blood) to

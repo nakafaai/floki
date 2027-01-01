@@ -41,9 +41,9 @@ The original design identified five generic device responsibilities in the show 
 
 ### Build and run a film
 
-`floki film new DIR` creates a project offline. The `show` package contains direction and tests with `caps: []`. The `film` package supplies the executable entry and the device implementation.
+`floki film new DIR` creates a project offline. Its only workspace member is `show`, with direction, tests, `caps: []` and four pinned Git dependencies. The workspace grants no host permissions.
 
-Both `floki film check DIR` and `floki film build DIR` validate the project and its frozen lock. They check the show separately, fetch the [pinned SDK revision](../../pkg/cli/film/scaffold.blood) over HTTPS, verify the origin and commit, and stage the show in a temporary local workspace. The build needs network access. The resulting executable runs without an SDK checkout.
+Both `floki film check DIR` and `floki film build DIR` validate the project and its frozen lock. They check the show separately, fetch the [pinned SDK revision](../../pkg/cli/film/scaffold.blood) over HTTPS, verify the origin and commit, and stage the show in a temporary local workspace. The [SDK builder](../../pkg/cli/film/sdk.blood) creates the local `film` package, executable entry and device implementation only there. It leaves `*_tests.blood` files in the original project and rejects a project that supplies its own `film/` directory. The build needs network access. The resulting executable runs without an SDK checkout.
 
 This separation keeps raw memory access in trusted local FFI packages, as required by [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385). A downloaded dependency cannot request `std.Unsafe`. The show has no driver authority.
 

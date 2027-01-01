@@ -10,11 +10,9 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Scaffold, check and build a Blood film project
 
-The starter grants file and terminal access to the verifier and forwards FFI authority to the GPU dependency through both the renderer and the verifier. A successful lock checks the package permissions. The full build also checks each native operation against the compiler's capability rules.
+A film project has one Blood package, `show`. It owns direction and tests with `caps: []`. Its four Git dependencies are `floki_core`, `floki_film`, `floki_audio` and `floki_film_show`. The workspace has no grants. The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood) and supplies a `FilmExposure` for each sample.
 
-A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
-
-The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point. The starter authorizes the internal Metal dependency only through `floki_gpu`. Show packages may not import a device executor. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
+The [SDK builder](film/sdk.blood) creates the executable entry, device layer and local host manifest in a temporary SDK workspace. The resulting binary owns rendering, verification and delivery. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
 
 ### Windows build from a clean directory
 
@@ -25,21 +23,24 @@ floki film new starter
 cd starter
 blood pkg lock
 blood pkg fetch
+blood --frozen check show
 blood --frozen test show --engine native
 floki film check .
 floki film build .
 out/film.exe --lint
 ```
 
-`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the full commit pinned in both generated manifests. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. The host commands accept only the [CLI's own pin](film/scaffold.blood). To migrate a project, create a fresh starter with the new CLI and bring over the authored show sources.
+`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for all four Git dependencies in `show/package.blood`. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own pin](film/scaffold.blood).
 
-Keep `workspace.blood`, both package manifests and `film/main.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. The [SDK builder](film/sdk.blood) rejects extra host sources, nested manifests, links and capability changes. Run only trusted projects and binaries.
+Use the CLI that created the project to reproduce a build. To adopt a newer SDK, create a fresh starter with the new CLI, copy only the authored show sources and tests into `show/`, then generate a new lock and run the checks above. The show keeps `caps: []` and has no FFI grants.
 
-The generated `FilmDeviceLive.encode` forwards the [film host](../film_host/README.md) picture callback to `floki_gpu.encode_windows_from`. The encoder requests one checked frame at a time after device admission. The CLI pins the host and encoder together.
+The pinned host supports [streaming MOV delivery](../../docs/mux.md#stream-a-camera). During [offline verification](../film_host/README.md), it releases the decoded frame ledger before reading `delivery.json` and checks both movies against the same per-frame audio digests. The 64 MiB limit applies to each JSON file.
 
-Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. Each then checks out the pinned commit from `https://github.com/nakafaai/floki.git` over HTTPS in a private staging directory, verifies HEAD and fetches the SDK's locked Blood dependencies. Network access is required. An unavailable source or a mismatch stops the command.
+Keep `workspace.blood` and `show/package.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. A legacy `film/` directory, extra host sources, nested manifests, links or capability changes fail project validation. Run only trusted projects and binaries.
 
-Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385) to trusted local FFI packages. The temporary compiler workspace contains the native SDK and the stock entry point. Only show sources enter the capability-free `show` package. The executable runs without the checkout.
+Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. Each then checks out the pinned commit from `https://github.com/nakafaai/floki.git` over HTTPS in a private staging directory, verifies the origin and HEAD and fetches the SDK's locked Blood dependencies. Network access is required. An unavailable source or a mismatch stops the command.
+
+Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385) to trusted local FFI packages. The temporary compiler workspace contains the native SDK and the stock entry point. The CLI copies direction sources into the capability-free `show` package. Files ending in `_tests.blood` stay in the authored project and remain part of its source digest. The executable runs without the checkout.
 
 `film check DIR [--binary PATH]` checks the staged film and runs `--lint` if a binary exists. An explicit binary must exist. The schema 2 report lists completed steps in order under `checks` (`show`, `fetch`, `sdk`, optional `lint`) with each exit code and both output streams. A failure stops the sequence.
 
@@ -197,11 +198,13 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 | `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`, `modules_sha256` and `lock_sha256`. |
 | `floki game plan DIR` | Executes `blood --frozen run game.main -- --emit-plan`, then reads and validates the newly emitted binary `DIR/game.plan` and requires a declared target. |
 | `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and builds the selected entry. Desktop targets publish `out/game.exe` on Windows or `out/game` on Linux and macOS, plus `game.build`. WASI publishes `out-wasi/game.wasm` and `game.wasi.build`. |
-| `floki game play DIR` | Rebuilds for the host and starts an interactive text session. |
+| `floki game play DIR [--level ID] [--seed N]` | Rebuilds for the host and starts an interactive text session. |
 
 The default build uses the declared native profile, `--opt 3` and `--lto full`. Desktop targets are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain.
 
 The [compiler selector](game/compiler.blood) searches fully qualified `PATH` entries, resolves installer links and checks the native executable format. The CLI runs that absolute path with `BLOOD_TOOLCHAIN=local` for check, plan and build. A build rechecks the compiler path, file identity and bytes between steps and compares the version output before and after compilation.
+
+Only one `game plan` or `game build` can write the project plan at a time, including builds for different targets. A failed compile or receipt replacement restores the previous plan. A failed first build leaves no plan. If recovery itself fails, inspect `.game-plan-backup` and the existing receipt before rebuilding.
 
 Keep the [build receipt](game/build_receipt.blood) with its artifact. Only `floki.game.build.v3` is accepted. It records the project, module, lockfile and plan digests, title, target, optimization settings, launch path, artifact size and digest. `compiler_sha256` and `compiler_bytes` identify the compiler executable. `compiler_version_sha256` covers the exact output of `blood version`, including its final newline. Obtain the receipt from a trusted build and rebuild if it is out of date.
 
@@ -225,9 +228,16 @@ Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thr
 
 ### Inspect or display a verified player
 
+Both `game play` and every `game view` mode accept `--level ID` and `--seed N`. Put them after the directory and any mode flags, in either order, once each. Keep `--window --audio` together. Omit --level to use the first level. Omit --seed to use the selected level's declared seed. A seed is an unsigned 64-bit decimal integer with no leading zeros except `0`. Level IDs match exactly. An unknown ID fails against the verified plan before launch.
+
+```sh
+floki game play . --level lobby --seed 7
+floki game view . --inspect --level lobby --seed 7
+```
+
 On Windows, run `floki game play . --window --audio` to rebuild a trusted project and launch its interactive window. For a bounded hardware check, use `floki game play . --probe-av`. Invalid flags fail before the build. A failed build never launches a previous executable. Plain `floki game play .` stays in the terminal.
 
-Use `game view` after a native desktop build to check the existing executable without rebuilding it.
+Use `game view` after a native desktop build to check the existing executable without rebuilding it. CPU inspection reads the verified player stream without entering the native graphics or audio provider. Other view modes require Windows. On an unsupported host the CLI rejects them before launching the player or starting a rebuild.
 
 | Command | Output |
 | --- | --- |
@@ -237,7 +247,7 @@ Use `game view` after a native desktop build to check the existing executable wi
 | `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
+The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 

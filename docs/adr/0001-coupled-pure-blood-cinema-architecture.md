@@ -21,7 +21,7 @@ Three structural pressures motivate a clean four-phase decomposition:
 
 1. **Monolithic physics ownership.** `pkg/physics` currently bundles 101 files covering room fields, FLIP liquid windows, sparse Pyro gas, SDF brick atlases, point contact barriers, welded rigid-body release, cloth panels, hair guides, film-study reduced models (`spindrift`, `cinder`, `capillary`, `drop_sheet`, `wick`), and `RoomEffects` CPU staging. Adding high-density GPU rigid fracture, Barrier-IPC deformable tearing, tetrahedral soft bodies, and unified MLS-MPM/APIC/FLIP/Pyro continuum solvers directly inside `pkg/physics` would create tangled compile graphs, duplicate collision structures, and prevent downstream repositories from consuming clean, narrow packages.
 2. **CPU-staged coupling and opaque checkpoints.** `RoomEffects` coordinates room water, local FLIP, textiles, and Pyro on the CPU by cloning state at tick boundaries, and each solver serializes an independent checkpoint blob without a shared indexed container for random-access inspection, mid-sim resume, or multi-GPU sharding.
-3. **Host-boundary migration and cross-repo consumers.** Twelve pinned native files remain until all 107 adapter parity cases (including Apple Metal 33/33 on Apple silicon) pass independent review. Meanwhile, `nakafaai/neneksukahati` (formerly `nakafaai/studio`) already pins `pkg/visibility` via `package.lock` and consumes canonical `caps: []` Pure Blood packages (`pkg/visibility`, `pkg/cloth_xpbd`), so all future Floki refactoring must preserve backward-compatible package boundaries.
+3. **Host-boundary migration and cross-repo consumers.** Twelve pinned native files remain until all 107 adapter parity cases (including Apple Metal 33/33 on Apple silicon) pass independent review. Meanwhile, `nakafaai/neneksukahati` already pins `pkg/visibility` via `package.lock` and consumes canonical `caps: []` Pure Blood packages (`pkg/visibility`, `pkg/cloth_xpbd`), so all future Floki refactoring must preserve backward-compatible package boundaries.
 
 ## Decision: Permanent Four-Phase Pure Blood Cinema Architecture
 
@@ -50,7 +50,7 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
 ### Phase 3: High-Density Deformables (`pkg/deformable`) and Fracture Rigids (`pkg/rigid`) (Shipped in PRs #82 and #83)
 
 - **`pkg/deformable` (`caps: []`):**
-  - Dual-mode cloth pipeline retaining `pkg/cloth_xpbd` as the deterministic 0-ULP fast path for Studio and real-time playback, paired with a cinema-grade Barrier-IPC anti-interpenetration cloth and tearing solver
+  - Dual-mode cloth pipeline retaining `pkg/cloth_xpbd` as the deterministic 0-ULP fast path for Nenek Sukahati and real-time playback, paired with a cinema-grade Barrier-IPC anti-interpenetration cloth and tearing solver
   - Tetrahedral volume-preserving muscle and flesh soft bodies (Neo-Hookean / stable FEM constraints coupled to `pkg/rig`)
   - Cosserat rod hair and fur simulation with strand-to-strand contact and wetness coupling
 - **`pkg/rigid` (`caps: []`):**
@@ -128,8 +128,8 @@ flowchart TD
   subgraph foundation["Foundation and Zero-Host-Cap Contracts (caps: empty)"]
     t_core["core: 240 Hz clock, rational frames, 48 kHz audio"]
     t_math["math: f64 cameras, transforms, geometry"]
-    t_vis["visibility: canonical GPU visibility (Studio pinned)"]
-    t_cloth["cloth_xpbd: 0-ULP realtime cloth (Studio pinned)"]
+    t_vis["visibility: canonical GPU visibility (Nenek Sukahati pinned)"]
+    t_cloth["cloth_xpbd: 0-ULP realtime cloth (Nenek Sukahati pinned)"]
     t_graph["graph: 10M-instance LOD scene world"]
     t_sim["sim_core: Brick SDF Atlas, Swept-CCD BVH, IPC Barriers, 2-Way Momentum Ledger, VRAM budgets"]
     t_cache["cache: .ftake BLAKE3 indexed container, resume, branch, zero-solver inspect"]
@@ -154,7 +154,7 @@ flowchart TD
   subgraph hosts["Host Edge and Downstream Consumers"]
     t_cli["cli: commands, floki help, JSON fix hints, stdio MCP, farm sharding"]
     t_desk["desktop: interactive player"]
-    t_studio["nakafaai/neneksukahati (external via package.lock)"]
+    t_neneksukahati["nakafaai/neneksukahati (external via package.lock)"]
   end
 
   t_core --> t_math
@@ -197,8 +197,8 @@ flowchart TD
   t_verify --> t_cli
   t_cli --> t_desk
 
-  t_vis -. "package.lock" .-> t_studio
-  t_cloth -. "package.lock" .-> t_studio
+  t_vis -. "package.lock" .-> t_neneksukahati
+  t_cloth -. "package.lock" .-> t_neneksukahati
 ```
 
 ## Considered Options
