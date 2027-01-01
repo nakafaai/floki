@@ -4,7 +4,7 @@ Cinder is a five-second study of a wood fire. A pocket of trapped gas forces apa
 
 ## Sample the crack at frame 66
 
-Call [`floki_render.cinder_scene(seconds)`](../pkg/render/cinder.blood) with a finite time from 0 through 5. The result is a [`floki_gpu.FilmScene`](../pkg/gpu/film.blood) in metres with Y up. Use a 16:9 gate for the intended composition. At 30 Hz the take has 150 frames indexed from 0 through 149. Exactly 5 seconds is available as an endpoint sample.
+Call [`floki_render.cinder_scene(seconds)`](../pkg/render/cinder.blood) with a finite time from 0 through 5. The result is a [`floki_film.FilmScene`](../pkg/film/scene.blood) in metres with Y up. Use a 16:9 gate for the intended composition. At 30 Hz the take has 150 frames indexed from 0 through 149. Exactly 5 seconds is available as an endpoint sample.
 
 Start with the [scene test](../pkg/render/cinder_tests.blood). From the repository root, run `blood --frozen test pkg/render/cinder_tests.blood --engine native`. It builds the scene without opening a device. In a Blood test that depends on `floki_core`, `floki_render` and `floki_gpu`, select one frame and size the first group of scanlines like this.
 
@@ -61,7 +61,7 @@ Each [fallen coal](../pkg/render/cinder_clinker.blood) has a lobed body under se
 
 ## Film coefficients
 
-The [film grid](../pkg/gpu/film.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
+The [film grid](../pkg/film/scene.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
 
 The [film program](../pkg/gpu/film_program.blood) displaces the lookup with a [curl field](../pkg/gpu/film_vorticity.blood) and evaluates [fine structure](../pkg/gpu/cinder_medium.blood) after grid interpolation on primary and reflected paths. The scene sets `combustion_s` to the shutter time. The density correction follows a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. Use the [film study](film-studies.md) to compare the first flash at frame 66 with the later flakes at frame 68.
 

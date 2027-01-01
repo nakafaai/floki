@@ -157,7 +157,7 @@ A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull co
 
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 43 Blood packages with 182 direct grants and [21 pinned Blood 0.0.30 dependencies](../package.lock). All 36 library packages have empty host capabilities. Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 43 Blood packages with 184 direct grants and [22 pinned Blood 0.0.30 dependencies](../package.lock). All 36 library packages have empty host capabilities. Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -191,7 +191,7 @@ flowchart TD
     pkg_netcode["netcode: bit-packed delta snapshots, authoritative prediction/rewind, GGPO rollback, 10k RTS lockstep, 20 ms voice packet framing and playout"]
     pkg_scripting["scripting: sandboxed deterministic bytecode VM, script DSL compiler, capability-gated host ABI, atomic hot-reload"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
-    pkg_film["film: show-neutral film contract, schedule, plan and delivery rules"]
+    pkg_film["film: physical scenes, materials, schedule, plan and delivery rules"]
     pkg_film_gpu["film_gpu: generic film GPU session, CompiledScene executor, visibility 3D dispatch"]
     pkg_film_host["film_host: one-binary film runtime, exact shutter clocks, FilmShow seam, DXR painter, cache and verification"]
     pkg_color["color: linear RGB/XYZ, AgX/ACES views, HDR transfer, gamut compression and LUT bake"]
@@ -216,7 +216,8 @@ flowchart TD
   pkg_visibility --> pkg_ink
   pkg_core --> pkg_ink
   pkg_core --> pkg_film
-  pkg_core --> pkg_film_gpu
+  pkg_film --> pkg_gpu
+  pkg_film --> pkg_render
   pkg_gpu --> pkg_film_gpu
   pkg_ink --> pkg_film_gpu
   pkg_visibility --> pkg_film_gpu

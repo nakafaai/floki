@@ -1,5 +1,7 @@
 # Scene rendering
 
+The film studies build [`floki_film.FilmScene`](../film/scene.blood) values directly. Use [the film material types](../film/material.blood) for finishes and relief. The [GPU camera](../gpu/film.blood) consumes those same values when planning a transfer or exposing a strip.
+
 The [scene builder](scene_builder.blood) accepts [`floki_graph.world.RoomGeometry`](../graph/README.md#build-a-room) and checks its surfaces and clutter against the set recipe before dressing the scene.
 
 Choose the rendering path by the question you need to answer.

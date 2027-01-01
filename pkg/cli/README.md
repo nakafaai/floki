@@ -12,6 +12,8 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
 
+The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point.
+
 **Standalone build requirement.** Blood 0.0.30 rejects raw memory access in Git dependencies, including the native GPU code currently used by the starter. Resolving dependencies and passing static checks do not certify a usable film binary. Build only trusted projects. A failed build returns a nonzero exit code.
 
 ```sh
@@ -904,7 +906,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 182 direct grants across the 43 workspace packages (including `title -> core`, `cli -> title`, `cli -> cache`, `cli -> assets`, `cli -> host`, `host -> title`, `host -> game`, `host -> narrative`, `host -> hud`, `host -> scripting`, `host -> audio`, `film -> core`, `film_gpu -> gpu`, `film_host -> core`, `cli -> film`, `cli -> color`, `cli -> denoise`, `color -> core`, `denoise -> core`, `denoise -> math`, `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) compares the declared package boundaries with [membership and capability grants](dag_manifest.blood), enforces the 184 direct grants across the 43 workspace packages (including `title -> core`, `cli -> title`, `cli -> cache`, `cli -> assets`, `cli -> host`, `host -> title`, `host -> game`, `host -> narrative`, `host -> hud`, `host -> scripting`, `host -> audio`, `film -> core`, `gpu -> film`, `render -> film`, `film_gpu -> gpu`, `film_host -> core`, `cli -> film`, `cli -> color`, `cli -> denoise`, `color -> core`, `denoise -> core`, `denoise -> math`, `companion -> interop`, `engine2d -> ink`, `graph -> ink`, `rig -> ink`, `ink -> visibility`, `ink -> core`, `render -> assets`, `engine2d`, `ai_nav`, `terrain`, `vehicle`, `vfx`, `netcode`, `scripting`, and `xr`), rejects cycles, and exercises twelve negative controls.
 
 ## Build the Vulkan frame shader
 
