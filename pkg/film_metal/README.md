@@ -14,7 +14,7 @@ In a standalone Blood 0.0.30 application, pin each Git dependency to the same fu
 | `floki_ink` | `pkg/ink` | omitted |
 | `floki_visibility` | `pkg/visibility` | omitted |
 
-Set `caps: []` on the application and each dependency. Use the [executor's one transitive grant and empty application symbol list](../metal/README.md#use-a-frozen-git-dependency). Blood checks forwarding authority on the film package because the executor is also a direct dependency. The internal Metal package stays private to Floki. Keep `package.lock` with the application after `blood pkg lock`.
+Set `caps: []` on the application and each dependency. Use the [executor's one transitive grant and empty application symbol list](../metal/README.md#use-a-frozen-git-dependency). Blood checks forwarding authority on the film package because the executor is also a direct dependency. Blood expands the host bundle into services from both Metal packages. The recorder lists both providers directly. The internal Metal package stays private to Floki. Keep `package.lock` with the application after `blood pkg lock`.
 
 The application entry provides `floki_metal.PassHost`. With a compiled `scene`, a matching visibility scene `vis` and permission to use the hardware, the rendering call is
 
