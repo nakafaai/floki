@@ -188,6 +188,40 @@ let seated = pad.fits(0.000002)
 
 For a seated patch, call [pad.load](contact/loads.blood) with the masses and their centres in world coordinates, the acceleration vector in m/s² and the same tolerance. Include the mass of the carrier. For an unfastened base, `can_rest` checks the friction coefficient and the required inset of the line of action from each edge. For a fixed attachment, inspect tension, compression, shear and the reaction moment about the pad centroid. The [load tests](contact/load_tests.blood) cover a shelf, a wall bracket and a ceiling. This static single-patch calculation reports demand. Fastener capacity and load sharing among independent brackets require separate data.
 
+### Check one assembly on several feet
+
+Measure each actual contact with `box_joint` or `box_bearing`. Supply the
+complete slice of patches to [coplanar_load](contact/support.blood). Use
+one patch for a continuous base. Include every mass once, in kilograms,
+with centres in the same local metre frame as the receivers and rims.
+
+```blood
+let load = floki_math.coplanar_load(pads, masses, gravity_m_s2, tolerance_m)?
+let stable = load.can_rest(static_friction, required_inset_m)
+```
+
+The patches must face the same way, share a plane and have disjoint
+interiors. A shared edge is valid. Each corner must fit within the supplied
+tolerance and the rounding range of its float32 coordinates. A resolved
+gap, penetration or overhang fails the query, even with a loose tolerance.
+Give the acceleration in m/s². It must press the assembly into the plane.
+
+The result gives the total reaction in newtons and its moment in N·m about
+the **first patch centroid**. The gravity line may pass between the feet.
+`tip_margin_m` gives the smallest signed distance in metres to a supporting
+line of the convex hull of all rim vertices. Zero is incipient tipping.
+Require a positive inset for a stability reserve. Use one dimensionless
+static friction coefficient valid at every patch. For different coefficients
+their minimum gives a conservative test. No individual reaction, material
+strength or contact pressure follows from the hull.
+
+The [analytic controls](contact/support_tests.blood) cover a six-foot
+assembly, diagonal edges and a tilted plane. See [Bretl and Lall, section
+I.A](https://lall.stanford.edu/papers/bretl_eqmcut_ieee_tro_projection_2008_08_01_01/pubdata/entry.pdf#page=2)
+on static equilibrium and [Caron, Pham and Nakamura, proposition
+4](https://scaron.info/papers/journal/caron-tro-2016.pdf#page=6) on combining
+support polygons.
+
 ## Splines, Morton 3D coding, and low-discrepancy sampling
 
 For a turned profile, [UniformCubic](profile.blood) takes the previous, start, end and next radius shares. Repeat the boundary value for a missing neighbour. Compute `u` from the two station heights. Use `span.at(u)` for the drawing and `span.range(radius_m, 0.0)?` for the continuous radial limits in metres. Convert `max_u` back to a station with the same interval. The [profile tests](profile_tests.blood) show a vessel whose widest point falls between knots.
