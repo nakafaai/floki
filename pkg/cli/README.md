@@ -19,10 +19,22 @@ The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a
 **Standalone build requirement.** Blood 0.0.30 rejects raw memory access in Git dependencies, including the native GPU code currently used by the starter. Resolving dependencies and passing static checks do not certify a usable film binary. Build only trusted projects. A failed build returns a nonzero exit code.
 
 ```sh
-./floki film new starter
+export FLOKI_SDK="$(pwd)"
+./floki film new starter --rev "$(git rev-parse HEAD)"
 (cd starter && blood pkg lock && blood pkg fetch)
-./floki film check starter && ./floki film build starter
+./floki film check starter --sdk "$FLOKI_SDK"
+./floki film build starter --sdk "$FLOKI_SDK"
 ```
+
+For Windows, select a trusted Floki checkout with `--sdk CHECKOUT` on both
+commands. Use Git with `clone --revision` support. The [SDK builder](film/sdk.blood)
+checks the external show against its own frozen lock. It requires the exact
+40-character HEAD in both starter manifests, the generated workspace and an
+unchanged driver. A temporary checkout uses only that commit, ignores local
+changes and compiles the stock host with the show's Blood sources and a fixed
+capability-free show manifest. Its `sdk` check replaces the direct workspace
+check. The published executable needs no SDK at runtime. Without `--sdk`, the
+commands retain the direct Git dependency behavior described below.
 
 `film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace (`workspace.blood`, `film/package.blood` pinned to the requested Floki revision or `main`, `film/main.blood`, `show/package.blood`, `show/direction.blood`, `show/direction_tests.blood`, `blood-lint.json` and `README.md`). `show/direction.blood` implements a neutral starter [floki_film_show.FilmShow](../film_show/README.md) layer with one 150-frame, 30 fps, 1920 by 1080 shot and silent stereo sound. The generated `floki_gpu` dependency approves the four GPU callback symbols (`floki_gpu_apple_encode_output`, `floki_gpu_apple_audio_completed`, `floki_gpu_apple_probe_metal_wait`, `floki_gpu_apple_probe_vt_output`) so manifest callback approval passes before the standalone Git-pinned consumer reaches Blood 0.0.30 external-package capability checks. `film check DIR [--binary PATH]` checks project structure, requires `package.lock` and runs `blood --frozen check show` followed by `blood --frozen check`. If both pass and the binary exists, the final step runs its `--lint`. An explicit binary must exist. The schema 2 `film_check` report records completed steps in order under `checks`, with `stage`, `exit_code`, `stdout` and `stderr`. A failed check ends the sequence with its nonzero exit code. A missing stage means it did not run. Use `blood --frozen test show --engine native` for the separate direction tests.
 
