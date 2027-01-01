@@ -103,7 +103,7 @@ The [reader](viewer/stream.blood) accepts the motion producer's Config, contiguo
 
 The [motion response](playback.blood) reports the verified remaining lifetime in `X-Floki-Grant-Ms`, rounded down to whole milliseconds. The player starts counting from the request on both the monotonic and audio clocks. It skips any picture whose full PCM interval would extend past the grant, even if the entire stream has already arrived. Missing or invalid lifetimes stop playback. The host independently checks access on each pull.
 
-**Stop**, hiding the tab, an interrupted clock or an invalid stream releases the reader, decoder and audio resources. A clean End retains the last picture. To reconnect with a valid grant, start a fresh epoch with an IDR and press **Play** again. After expiry, open the new host origin and choose its fresh grant first. If video is unsupported, use a separate [still review](#review-a-production-still-on-windows). The motion profile cannot request a lossless still from the game.
+**Stop**, hiding the tab, an interrupted clock or an invalid stream releases the reader, decoder and audio resources. A clean End releases those resources and keeps the last picture until the grant expires, the selection changes, playback restarts or the tab is hidden. Expiry clears the picture and grant selection and disables **Play**. To reconnect with a valid grant, start a fresh epoch with an IDR and press **Play** again. After expiry, open the new host origin and choose its fresh grant first. If video is unsupported, use a separate [still review](#review-a-production-still-on-windows). The motion profile cannot request a lossless still from the game.
 
 The [loopback test](motion_loopback_tests.blood) exercises the real reactor with [header and PCM fixtures](playback_tests.blood). The [sound tests](sound_tests.blood) use two black AVC pictures and distinct channel impulses at the first and last sample of each 1,600-sample interval. They cut the second interval one byte short at expiry and check a fresh IDR starting at sample 6,400. These tests cover transport, timing and the emitted scheduling checks. Browser playback, physical audio synchronization and finished game capture require separate device evidence.
 
@@ -123,5 +123,7 @@ Run the following checks after fetching the [locked packages](../../package.lock
 blood --frozen check
 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/companion
 ```
+
+To exercise the [retained picture controls](expiry_tests.blood), set `FLOKI_COMPANION_TEST_DIR` to an empty local directory for the test run. Open the generated `expiry.html` in a secure browser with WebCodecs. The page runs the player controls with deterministic timers and local stand-ins for the host and decoder. It reports a pass only if expiry clears a completed picture and a stale callback cannot clear its replacement. It uses no listener or audio device.
 
 The [source inventory](../../docs/source-boundary.md) records the package capabilities. The Process grant reaches the upstream HTTP packages only through the reviewed CLI and Companion host edges. The daemon runs no subprocess.
