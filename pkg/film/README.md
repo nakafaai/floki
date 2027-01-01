@@ -114,7 +114,7 @@ Call `let report = run.finish()?` after the last frame. Missing frames fail here
 
 ### Linear reference manifest
 
-The [schema 1 LinearReference](linear.blood) is shared by the [CPU chart writer](../film_host/reference.blood) and the [offline comparator](../cli/linear/comparison.blood). Its ordered JSON fields bind the benchmark, offline path plan, scene, clocks, sample budget and exact RGB bytes. The reviewer keeps the input conventions and approval record separately. A benchmark slot alone identifies no approved geometry or lighting.
+The [schema 2 LinearReference](linear.blood) is shared by the [CPU chart writer](../film_host/reference.blood) and the [offline comparator](../cli/linear/comparison.blood). Its required `subject` is either `Workload { scene }` or `Calibration { slot, inputs_sha256 }`. Only the first identifies a benchmark workload. The second borrows the slot's clock and sample budget and binds the reviewed [LinearChartInputs](linear.blood) digest to the RGB plane. Both require an independent manifest pin. The comparator rejects schema 1 and missing subjects.
 
 ## Example
 
