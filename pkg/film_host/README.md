@@ -4,7 +4,7 @@
 
 ## Modules
 
-The generated workspace grants `floki_verify` file and terminal access. Both `floki_verify` and `floki_render` forward FFI authority to the GPU dependency. Neither declares native symbols or requires raw memory for its work.
+The [SDK builder](../cli/film/sdk.blood) supplies the host in a temporary workspace. The host grants `floki_verify` file and terminal access. Both `floki_verify` and `floki_render` forward FFI authority to the GPU dependency. The filmmaker's workspace contains only `show`, with no native grants.
 
 The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmExposure`. The host passes it directly to the [GPU transfer planner](../gpu/film.blood) for each strip.
 
@@ -61,10 +61,10 @@ Run the [reduced CPU and fault controls](reference_tests.blood) after the worksp
 
 ## Show boundary
 
-A show package implements `floki_film_show.FilmShow` with a Blood layer and provides it at the binary root:
+The show exports `State` and a layer implementing `floki_film_show.FilmShow`. The [starter](../cli/film/scaffold.blood) defines the following methods.
 
 ```blood
-priv layer Film(state: State): floki_film_show.FilmShow {
+pub layer Film(state: State): floki_film_show.FilmShow {
     fn spec(preset: str) -> floki_film.FilmSpec fails { floki_core.FlokiError } { .. }
     fn reels(spec: floki_film.FilmSpec) -> Vec<floki_film.ReelAssignment> fails { floki_core.FlokiError } { .. }
     fn scenes(spec: floki_film.FilmSpec) -> Vec<floki_film_show.FilmSceneCard> fails { floki_core.FlokiError } { .. }
@@ -73,39 +73,9 @@ priv layer Film(state: State): floki_film_show.FilmShow {
     fn audio(spec: floki_film.FilmSpec, span: floki_core.IndexRange) -> floki_audio.Pcm fails { floki_core.FlokiError } { .. }
     fn proof(input: floki_film_show.FilmProofInput) -> Vec<floki_film_show.FilmProofIssue> fails { floki_core.FlokiError } { .. }
 }
-
-priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_gpu.GpuHost } {
-    fn expose(request: floki_gpu.DxQueryRequest, first: floki_gpu.FilmStrip, phases: u32,
-        mut painter: floki_film_host.Painter, reflection: [u8], module: [u8])
-        fails { floki_core.FlokiError } {
-        floki_gpu.expose_shutter_windows(request, first, phases, mut painter,
-            reflection, module) catch {
-            error => fail .Unsupported { feature: "DXR film $error" },
-        }
-    }
-    fn print(request: floki_gpu.DxQueryRequest, settings: floki_gpu.FilmDevelopment,
-        pixels: [floki_core.LinearRgb], moments: [floki_gpu.FilmMoments],
-        modules: [floki_gpu.DxComputeModule]) -> floki_gpu.DxComputeReport
-        fails { floki_core.FlokiError } {
-        let plan = settings.plan(pixels, moments, request.budget) catch {
-            error => fail .Invalid { field: "film.negative.$error" },
-        }
-        floki_gpu.compute_windows(request, move plan, modules) catch {
-            error => fail .Unsupported { feature: "film.develop.$error" },
-        }
-    }
-    fn encode(request: floki_gpu.DxEncodeRequest, pull: (u32, u32, floki_core.Extent, mut Vec<u8>) -> bool)
-        -> floki_gpu.DxEncodeReport fails { floki_gpu.DxEncodeFailure } {
-        floki_gpu.encode_windows_from(request, pull)?
-    }
-}
-
-pub fn main() -> u8 {
-    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(State {}), FilmDeviceLive } {
-        floki_film_host.run(std.os.args().view_of())
-    }
-}
 ```
+
+The [staged entry](../cli/film/sdk.blood) binds `show.Film(show.State {})` and `FilmDeviceLive` at the binary root. The device layer handles exposure, development and encoding. Its encoder passes the host's picture callback to `floki_gpu.encode_windows_from`. The show supplies no device implementation.
 
 The native Windows implementation still needs raw access in `floki_gpu`. Blood 0.0.30 rejects that capability in fetched packages even when the binary entry provides it. Check the direction package independently with `blood --frozen check show` and `blood --frozen test show --engine native`. These commands exercise the author’s layer without proving a device build.
 

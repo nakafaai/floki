@@ -10,11 +10,9 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Scaffold, check and build a Blood film project
 
-The starter grants file and terminal access to the verifier and forwards FFI authority to the GPU dependency through both the renderer and the verifier. A successful lock checks the package permissions. The full build also checks each native operation against the compiler's capability rules.
+A film project has one Blood package, `show`. It owns direction and tests with `caps: []`. Its four Git dependencies are `floki_core`, `floki_film`, `floki_audio` and `floki_film_show`. The workspace has no grants. The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood) and supplies a `FilmExposure` for each sample.
 
-A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
-
-The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point. The starter authorizes the internal Metal dependency only through `floki_gpu`. Show packages may not import a device executor. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
+The [SDK builder](film/sdk.blood) creates the executable entry, device layer and local host manifest in a temporary SDK workspace. The resulting binary owns rendering, verification and delivery. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
 
 ### Windows build from a clean directory
 
@@ -32,19 +30,17 @@ floki film build .
 out/film.exe --lint
 ```
 
-`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for every Floki dependency in both generated manifests. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own pin](film/scaffold.blood).
+`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for all four Git dependencies in `show/package.blood`. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own pin](film/scaffold.blood).
 
 Use the CLI that created the project to reproduce a build. To adopt a newer SDK, create a fresh starter with the new CLI, copy only the authored show sources and tests into `show/`, then generate a new lock and run the checks above. The show keeps `caps: []` and has no FFI grants.
 
 The pinned host supports [streaming MOV delivery](../../docs/mux.md#stream-a-camera). During [offline verification](../film_host/README.md), it releases the decoded frame ledger before reading `delivery.json` and checks both movies against the same per-frame audio digests. The 64 MiB limit applies to each JSON file.
 
-Keep `workspace.blood`, both package manifests and `film/main.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. The [SDK builder](film/sdk.blood) rejects extra host sources, nested manifests, links and capability changes. Run only trusted projects and binaries.
+Keep `workspace.blood` and `show/package.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. A legacy `film/` directory, extra host sources, nested manifests, links or capability changes fail project validation. Run only trusted projects and binaries.
 
-The generated `FilmDeviceLive.encode` forwards the [film host](../film_host/README.md) picture callback to `floki_gpu.encode_windows_from`. The encoder requests one checked frame at a time after device admission. The CLI pins the host and encoder together.
+Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. Each then checks out the pinned commit from `https://github.com/nakafaai/floki.git` over HTTPS in a private staging directory, verifies the origin and HEAD and fetches the SDK's locked Blood dependencies. Network access is required. An unavailable source or a mismatch stops the command.
 
-Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. Each then checks out the pinned commit from `https://github.com/nakafaai/floki.git` over HTTPS in a private staging directory, verifies HEAD and fetches the SDK's locked Blood dependencies. Network access is required. An unavailable source or a mismatch stops the command.
-
-Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385) to trusted local FFI packages. The temporary compiler workspace contains the native SDK and the stock entry point. Only show sources enter the capability-free `show` package. The executable runs without the checkout.
+Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/check/provide/policy.blood#L372-L385) to trusted local FFI packages. The temporary compiler workspace contains the native SDK and the stock entry point. The CLI copies direction sources into the capability-free `show` package. Files ending in `_tests.blood` stay in the authored project and remain part of its source digest. The executable runs without the checkout.
 
 `film check DIR [--binary PATH]` checks the staged film and runs `--lint` if a binary exists. An explicit binary must exist. The schema 2 report lists completed steps in order under `checks` (`show`, `fetch`, `sdk`, optional `lint`) with each exit code and both output streams. A failure stops the sequence.
 
