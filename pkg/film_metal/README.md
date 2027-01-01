@@ -1,6 +1,6 @@
 # Render a compiled film scene on Metal
 
-Use `floki_film_metal` from an Apple silicon application to render one [compiled canvas](../ink/README.md) and its [visibility scene](../visibility/README.md). The [recorder](frame.blood) owns the film operation order. The [executor](../metal/README.md) owns device submission and readback. The returned frame contains owned data. No platform driver, native handle, callback or raw memory access is part of the application API.
+Use `floki_film_metal` from an Apple silicon application to render a [compiled canvas](../ink/README.md) and its [visibility scene](../visibility/README.md) for each exposure. The [recorder](frame.blood) owns the film operation order. The [executor](../metal/README.md) owns device submission and readback. The returned frame contains owned data. No platform driver, native handle, callback or raw memory access is part of the application API.
 
 ## Use a Git client
 
@@ -55,6 +55,29 @@ MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test --engine native --guard 
 
 Expect exit code zero. The [measured frame](../../docs/adr/0008-film-runtime-show-boundary.md#implementation-status) uses two full-gate planes. At column 713 the foreground covers two lanes. The saved plate splits the draws, so the background must preserve those lanes. The client checks every pixel and parent ID, the three-pixel probe and all sample counts. The program reports the registry, GPU durations, readback time and peak accounted bytes in development builds.
 
+## Render a take
+
+Use one linear [`Take`](frame.blood) per take on the main thread. Supply each exposure's compiled scene, visibility, ray mode and probe separately. Consume the frame inside the loop to keep output memory independent of take length. For example, with two matching pairs of compiled inputs and a probe valid for both gates, alternate the pairs like this.
+
+```blood
+provide { floki_metal.PassHost } {
+    let take = floki_film_metal.Take.new(options)?
+    defer take.close()
+    for i in 0u64..33 {
+        let frame = if i % 2 == 0 { take.render(a, planes, true, probe)? }
+            else { take.render(b, half, false, probe)? }
+        let sample = frame.samples(probe)?
+        assert !sample.slots.is_empty()
+    }
+    let stats = take.stats()
+    assert stats.opens == 1 && stats.completed == 33
+}
+```
+
+The [session](../metal/README.md#reuse-a-device-across-sequences) checks permission at construction and opens the device and queue on the first valid submission. It retains at most 16 compatible pipelines. `stats.compiled` counts newly compiled and reflected programs, `reused` counts programs checked out from earlier submissions, and `resident` counts those currently retained. `peak_bytes` is the maximum accounted peak of completed frames. Each exposure starts with fresh attachments, geometry, sample history and plates. An invalid scene can be corrected before submission. A device-stage failure ends the take. The deferred close releases ownership on both success and failure.
+
+The [alternating take test](take_tests.blood) checks a half-pixel cut across a plate save, then a different plane with half the gate empty. It checks every color, parent, depth, sample slot and witness against the two geometries, verifies probe masks and rejects stale surfaces and plates.
+
 ## Check a kernel
 
 On Apple silicon, [`MetalKernel.check`](compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_pass.MetalOptions` with `allow_hardware: true` and provide the [typed compiler](../metal/README.md) bundle `floki_metal.Compiler`. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
@@ -63,7 +86,7 @@ Run `blood --frozen test pkg/film_metal/compile_tests.blood --engine native --ta
 
 ## Render an exposure
 
-On the main thread, provide `floki_metal.PassHost` and call [`floki_film_metal.render(options, scene, vis, ray, probe)`](frame.blood). Supply an opted-in `floki_pass.MetalOptions`, a compiled canvas and a same-size visibility scene. Choose `ray = true` for a primitive acceleration structure over world-space triangles or `false` for explicit compute visibility. Both run the shared visibility shader, then the original ink raster with the same coverage, four sample depths, owners and witness buffer still on device. The optional `floki_visibility.Probe` selects per-path masks. Each call releases its resources after readback. [Scene recording](frame.blood) preserves the compiler's tile scissors, fused clears and per-lane history. [Operations](operations.blood) cover opcodes 0 through 10, including [pattern copies, mask compositing and frame-local plates](composite.blood), [Gaussian blur, fractal noise, displacement and shadow](filters.blood) and the shared contact shader. An empty scene with `ray = true`, a missing plate or an unsupported device fails the call. There is no automatic retry or state across frames.
+On the main thread, provide `floki_metal.PassHost` and call [`floki_film_metal.render(options, scene, vis, ray, probe)`](frame.blood). Supply an opted-in `floki_pass.MetalOptions`, a compiled canvas and a same-size visibility scene. Choose `ray = true` for a primitive acceleration structure over world-space triangles or `false` for explicit compute visibility. Both run the shared visibility shader, then the original ink raster with the same coverage, four sample depths, owners and witness buffer still on device. The optional `floki_visibility.Probe` selects per-path masks. The single-exposure call opens and closes one take. [Scene recording](frame.blood) preserves the compiler's tile scissors, fused clears and per-lane history. [Operations](operations.blood) cover opcodes 0 through 10, including [pattern copies, mask compositing and frame-local plates](composite.blood), [Gaussian blur, fractal noise, displacement and shadow](filters.blood) and the shared contact shader. An empty scene with `ray = true`, a missing plate or an unsupported device fails the call. There is no automatic retry.
 
 `MetalFrame` holds RGBA8, four-lane depth and slot maps, closest depth and parent ID, shadow/AO and tagged evidence in little-endian row order. Evidence starts with four words per pixel. Bits 31 and 30 denote paint and ambiguity. The remaining bits encode the one-based witness. Probe masks follow in pixel then path order. [`MetalFrame.samples(area)`](readback.blood) decodes a bounded rectangle, including per-path masks only when the rectangle matches the probe. `MetalFrame.visibility_counts(table)` checks the surface table digest and counts mismatches. Output storage, including probe and history words, has a 256 MiB limit per buffer. `timing` contains the two GPU command durations including uploads, acceleration builds and final staging. Host wait and bounded readback are measured separately. All durations use nanoseconds.
 

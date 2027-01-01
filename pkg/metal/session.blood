@@ -1,0 +1,182 @@
+namespace floki_metal
+
+/// Retention between submissions. A larger plan can still use all of its
+/// pipelines until its final command completes.
+pub const MAX_RESIDENT_PIPELINES: u64 = 16
+
+/// Reuse counts checkouts from previous submissions, never repeated steps
+/// within a single plan. Only complete readbacks advance completed.
+@derive(Copy, Eq, Show)
+pub struct SessionStats {
+    pub opens: u64 = 0
+    pub compiled: u64 = 0
+    pub reused: u64 = 0
+    pub completed: u64 = 0
+    pub resident: u64 = 0
+    pub peak_bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct Connection {
+    memory: floki_mtl.MetalMemory
+    registry_id: u64
+    queue: floki_mtl.Object
+}
+
+@derive(Copy)
+priv enum SessionState {
+    Pending(floki_pass.MetalOptions)
+    Ready(Connection)
+    Lost
+}
+
+/// One main-thread owner. No pool, command or frame allocation lives here.
+pub linear struct SequenceSession {
+    priv state: SessionState
+    priv cache: Vec<SequencePipeline>
+    priv counters: SessionStats
+}
+
+/// Check authorization now. Defer device selection until the first valid plan.
+pub fn SequenceSession.new(options: floki_pass.MetalOptions) -> SequenceSession fails { floki_pass.MetalError } {
+    options.validate()?
+    SequenceSession { state: .Pending(options), cache: [], counters: SessionStats {} }
+}
+
+pub fn SequenceSession.stats(session: SequenceSession) -> SessionStats {
+    let stats = session.counters
+    stats.resident = session.cache.len()
+    stats
+}
+
+priv fn retire(mut session: SequenceSession) needs { floki_mtl.Runtime } {
+    release_pipelines(std.mem.take(mut session.cache))
+    if session.state is .Ready(connection) {
+        floki_mtl.Runtime.release(connection.queue)
+        floki_mtl.Runtime.release(connection.memory.device)
+    }
+    session.state = .Lost
+}
+
+pub fn SequenceSession.close(move session: SequenceSession) needs { PassHost } {
+    if std.os.target() is .MacOs { retire(mut session) }
+    let SequenceSession { .. } = move session
+}
+
+priv fn connect(mut session: SequenceSession) -> Connection needs { PassHost } fails { floki_pass.MetalError } {
+    let options = match session.state {
+        .Ready(connection) => return connection,
+        .Pending(value) => value,
+        .Lost => fail .AlreadyClosed,
+    }
+    let host = open_pass_device(options)?
+    let device = host.memory.device
+    errdefer floki_mtl.Runtime.release(device)
+    floki_mtl.selectors(device, [c"newCommandQueue", c"newBufferWithBytes:length:options:", c"newTextureWithDescriptor:"])?
+    let .Some(queue) = floki_mtl.Metal.queue(device) else { fail .Missing { at: .Queue } }
+    errdefer floki_mtl.Runtime.release(queue)
+    floki_mtl.selectors(queue, [c"commandBuffer"])?
+    let connection = Connection { memory: host.memory, registry_id: host.registry_id, queue }
+    session.state = .Ready(connection)
+    session.counters.opens += 1
+    connection
+}
+
+// Source indices only have meaning within one plan. Between plans compare
+// exact source bytes and the complete reflected contract on this device.
+priv fn checkout(mut session: SequenceSession, mut host: PassDevice, source: str, step: SequenceStep,
+    move arguments: Vec<PassArgument>, threads: [u32; 3]) -> SequencePipeline
+    needs { PassHost } fails { floki_pass.MetalError } {
+    for i in 0..session.cache.len() {
+        let item = session.cache[i]
+        if item.details.entry != step.entry || item.details.threads != threads || item.triangles != step.triangles ||
+            item.arguments != arguments || item.source != source { continue }
+        let pipeline = session.cache.remove(i) catch { _ => fail .Missing { at: .Pipeline } }
+        session.counters.reused += 1
+        return pipeline
+    }
+    let pipeline = compile_sequence_pipeline(mut host, source, step, move arguments, threads)?
+    session.counters.compiled += 1
+    pipeline
+}
+
+// Prefer this plan's programs, then fill spare slots from earlier plans.
+// Evict only after completion, never while a command still needs a program.
+priv fn keep_pipelines(mut cache: Vec<SequencePipeline>, move batch: Vec<SequencePipeline>)
+    needs { floki_mtl.Runtime } {
+    for pipeline in move batch {
+        if cache.len() < MAX_RESIDENT_PIPELINES { cache.push(move pipeline) }
+        else { floki_mtl.Runtime.release(pipeline.object) }
+    }
+}
+
+priv fn prepare_step(mut session: SequenceSession, mut host: PassDevice, plan: Sequence, step: SequenceStep,
+    mut active: Vec<SequencePipeline>, mut slots: Vec<u32>) -> floki_mtl.Object
+    needs { PassHost } fails { floki_pass.MetalError } {
+    let arguments = sequence_layout(plan, step)?
+    let threads: [u32; 3] = [step.edge, step.edge, 1]
+    for i in 0..active.len() {
+        let item = active[i]
+        if slots[i] != step.source || item.details.entry != step.entry { continue }
+        if item.arguments != arguments || item.triangles != step.triangles || item.details.threads != threads {
+            fail .ReflectionMismatch
+        }
+        return item.object
+    }
+    let pipeline = checkout(mut session, mut host, plan.sources[step.source.to_u64()], step, move arguments, threads)?
+    let object = pipeline.object
+    active.push(move pipeline)
+    slots.push(step.source)
+    object
+}
+
+/// Run one trusted plan synchronously. Invalid plans are rejected before
+/// acquisition. After a device-stage failure only stats and close remain.
+pub fn SequenceSession.run(mut session: SequenceSession, plan: Sequence) -> SequenceReport
+    needs { PassHost } fails { floki_pass.MetalError } {
+    if session.state is .Lost { fail .AlreadyClosed }
+    check_sequence(plan)?
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .UnsupportedHost
+    }
+    if std.mem.size_of<PassRegion>() != 48 || std.mem.align_of<PassRegion>() != 8 ||
+        std.mem.size_of<floki_mtl.QuerySizes>() != 24 { fail .Invalid { at: .Size } }
+    floki_mtl.render_owner()?
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    errdefer retire(mut session)
+    let connection = connect(mut session)?
+    let memory = connection.memory
+    let sample = floki_mtl.memory_sample(memory)
+    let host = PassDevice { memory, registry_id: connection.registry_id,
+        cost: floki_mtl.Reservation { baseline: sample.current, peak: sample.current } }
+    floki_mtl.sample_usage(mut host.cost, sample, .Pipeline)?
+    let active = Vec.new<SequencePipeline>()
+    defer release_pipelines(move active)
+    let slots = Vec.new<u32>()
+    let pipelines = Vec.with_capacity<floki_mtl.Object>(plan.steps.len())
+    for step in plan.steps {
+        pipelines.push(prepare_step(mut session, mut host, plan, step, mut active, mut slots)?)
+    }
+    // Include any new compiler allocations in the baseline for this frame.
+    // The previous frame's owned buffers have already been released.
+    let ready = floki_mtl.memory_sample(memory)
+    host.cost.baseline = std.num.max(host.cost.baseline, ready.current)
+    floki_mtl.sample_usage(mut host.cost, ready, .Pipeline)?
+    let details = [item.details.clone() for item in active]
+    let report = execute_sequence(mut host, connection.queue, plan, pipelines.view_of(), move details)?
+    let older = std.mem.take(mut session.cache)
+    keep_pipelines(mut session.cache, std.mem.take(mut active))
+    keep_pipelines(mut session.cache, move older)
+    session.counters.completed += 1
+    session.counters.peak_bytes = std.num.max(session.counters.peak_bytes, report.peak_bytes)
+    report
+}
+
+/// Execute one trusted plan with the same validation, accounting and cleanup.
+pub fn run_sequence(options: floki_pass.MetalOptions, plan: Sequence) -> SequenceReport
+    needs { PassHost } fails { floki_pass.MetalError } {
+    let session = SequenceSession.new(options)?
+    defer SequenceSession.close(move session)
+    session.run(plan)?
+}
