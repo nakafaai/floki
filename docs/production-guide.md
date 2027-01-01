@@ -157,7 +157,7 @@ A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull co
 
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 44 Blood packages with 188 direct grants and [21 pinned Blood 0.0.29 dependencies](../package.lock). All 36 library packages have empty host capabilities. Desktop, Film demo, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 43 Blood packages with 182 direct grants and [21 pinned Blood 0.0.29 dependencies](../package.lock). All 36 library packages have empty host capabilities. Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -202,7 +202,6 @@ flowchart TD
 
   subgraph hosts["Host entry packages (network access only for companion and cli)"]
     pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
-    pkg_film_demo["film_demo: workspace-member example film binary"]
     pkg_host["host: generic title runtime, DesktopHost/DesktopScene, HUD packet, audio ring, settings and pak loader"]
     pkg_companion["companion: loopback 127.0.0.1 HTTP/RPC/SSE inspector and preview host"]
     pkg_steam["steam: Pure Blood @indirect Steamworks Flat C API and SteamPipe .vdf"]
@@ -230,12 +229,6 @@ flowchart TD
   pkg_audio --> pkg_film_host
   pkg_interop --> pkg_film_host
   pkg_verify --> pkg_film_host
-  pkg_core --> pkg_film_demo
-  pkg_math --> pkg_film_demo
-  pkg_film --> pkg_film_demo
-  pkg_gpu --> pkg_film_demo
-  pkg_audio --> pkg_film_demo
-  pkg_film_host --> pkg_film_demo
   pkg_core --> pkg_color
   pkg_core --> pkg_denoise
   pkg_math --> pkg_denoise
