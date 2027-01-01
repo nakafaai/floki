@@ -1,5 +1,23 @@
 # GPU programs and devices
 
+## Windows player canvas
+
+Open `with_canvas_desktop(.Local, ...)` for a native player window or
+`with_canvas_readback(true, extent, ...)` for an explicitly authorized offscreen
+inspection. Both use the same [D3D11 pipeline](desktop/canvas/pipeline.blood).
+Call `display_canvas` for a flip or `render_canvas` for tightly packed RGBA8 rows.
+Use the mesh sessions separately for depth, shadows and reflection passes.
+
+`DesktopCanvas` clears the target and composites normalized top-left rectangles
+in order using straight 0xRRGGBBAA colors. The optional [label](desktop/canvas/label.blood)
+adds a single line of white small capitals for printable ASCII. Unsupported
+characters and oversized lines fail before any glyph is appended.
+
+Run the [canvas tests](desktop/canvas/pipeline_tests.blood) on Windows with
+`blood --frozen test pkg/gpu/desktop/canvas/pipeline_tests.blood --engine native --skip-tag hardware`.
+On a reserved adapter, replace `--skip-tag hardware` with `--tag hardware` to
+check an ordered batch boundary, compositing, label coverage and a fresh clear.
+
 The [report checks](encode_receipt.blood) bind each completed pair to its request before [MOV packaging](../../docs/mux.md#consume-a-paired-encoder-report). Preserve the diagnostic metadata separately from the compressed payload.
 
 `DxEncodeRequest`, `encode_windows` and `DxEncodeSource` drive the two-stream Windows NVENC path in [dx_encode.blood](dx_encode.blood) and [dx_encode_windows.blood](dx_encode_windows.blood): each request encodes two streams with independent codecs, extents, GOP, QP, rate and packed packet metadata (`DxStreamMetadata`). `DxEncodeFrames` is the reusable owned RGBA8 frame source: it validates the extent and exact pixel byte length, serves stream 0 then stream 1 for each frame in strict order (clone then move), and reports remaining callbacks. Single-codec callers set both stream codecs to the requested codec and consume stream 0; paired callers can mix codecs and consume both. `DxEncodeReport.matches` checks the completed session, packet fences and metadata against the request.
