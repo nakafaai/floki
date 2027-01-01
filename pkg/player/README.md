@@ -18,6 +18,11 @@ every declared resource before constructing the state. The same slice is
 available to the factory without a second file read. For a procedural title
 with no external resources, return an empty list from `rules.resources()`.
 
+When a resource changes, update its content binding and rebuild the plan.
+The [player](session.blood) rejects changed bytes under an old binding before
+the first turn. Even a same-size edit changes the simulation identity once
+the binding is updated. Record new actions for the rebuilt plan.
+
 ```blood
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     floki_player.play(rules.title(), rules.resources(), create)
