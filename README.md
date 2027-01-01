@@ -152,9 +152,13 @@ The [host library](pkg/host/README.md) provides scene, HUD and audio services. T
 
 Use [game agent](pkg/cli/README.md#drive-the-player-from-an-agent) to inspect a verified build, submit actions and record a reproducible session over standard input. [Desktop packaging](pkg/cli/README.md#package-a-desktop-build) with `--store itch` produces a deterministic `game.zip` with relative paths and executable permissions. The CLI reopens the ZIP and validates each file against the staged bundle. Upload and store installation are separate steps.
 
+The [desktop export checks](.github/workflows/full.yml) build a native starter on Linux x64 and macOS arm64. Each runner extracts the ZIP, launches the executable with an empty tool search path and compares its agent output, actions and replay trace with the original session. These checks cover terminal play. They do not exercise graphics, audio hardware, Apple notarization or store delivery.
+
 [Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
 
 ### Development
+
+To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
 
 Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. The fast [CI workflow](.github/workflows/ci.yml) gates pull requests, merge groups and `main` pushes; the [full workflow](.github/workflows/full.yml) runs deep rewrite, validation and release test jobs on pull requests, `main` pushes, releases, the nightly schedule and manual dispatches. The full workflow checks the checkout before the type-checked rewrite passes so `leading-dot` reuses the synchronized store, and runs the native release suite in four parallel shards partitioned from the workspace test list with every selected test covered exactly once. On release, schedule and manual events without a push base commit, the full workflow resolves its comparison base to the parent of the checked-out commit. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 

@@ -119,7 +119,7 @@ At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line ad
 
 ### Drive the player from an agent
 
-Run `floki game build DIR`, then `floki game agent DIR [--level ID] [--seed N] [--record FILE] [--trace FILE]`. The CLI verifies the source, plan and native executable before opening a direct session. The [player](../player/README.md) reads one command per line. Start with `observe`, `list` or `find lobby`. Send `step 1 1` for one action or `step` for an empty tick. Finish with `quit` to keep requested recordings, or `cancel` to discard the session. File arguments must be distinct portable paths to new files under the project. Commands on standard input cannot name output files. This command requires a trusted local project and is unavailable in the offline job queue.
+Run `floki game build DIR`, then `floki game agent DIR [--level ID] [--seed N] [--record FILE] [--trace FILE]`. The CLI verifies the source, plan and native executable before opening a direct session. All play and replay commands launch that executable by its absolute path and resolve session files relative to the project, even when called from another directory. The [player](../player/README.md) reads one command per line. Start with `observe`, `list` or `find lobby`. Send `step 1 1` for one action or `step` for an empty tick. Finish with `quit` to keep requested recordings, or `cancel` to discard the session. File arguments must be distinct portable paths to new files under the project. Commands on standard input cannot name output files. This command requires a trusted local project and is unavailable in the offline job queue.
 
 ### Record and replay actions
 
@@ -208,7 +208,7 @@ See the [game architecture decision](../../docs/adr/0007-game-pipeline.md), [tit
 
 `audit-source` checks the [film GPU manifest](../film_gpu/package.blood) against its reviewed Git blob. Its dependency on `floki_gpu` links the existing Objective-C and Metal services for Apple pipeline checks. A successful source audit establishes the manifest identity. Use the [film GPU tests](../film_gpu/README.md) to check device behavior.
 
-The [GPU manifest](../gpu/package.blood) also pins the [Metal pass selectors](../gpu/pass/metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation and bounded readback. The [Metal pass guide](../gpu/README.md#run-a-metal-compute-pass) describes device opt-in, shader responsibilities and live dispatch tests.
+The [GPU manifest](../gpu/package.blood) also pins the [Metal pass selectors](../gpu/pass/metal/bindings.blood) used for compute pipeline reflection, copied buffer uploads, texture creation, bounded readback and completed command timestamps. The [Metal pass guide](../gpu/README.md#run-a-metal-compute-pass) describes device opt-in, shader responsibilities and live dispatch tests.
 
 Run [the workspace checks](../../docs/production-guide.md#development) on the same commit used to build the CLI. `check-dag` compares the Blood dependency map with the [allowed package edges](dag.blood). For example, `engine2d` sends glyph outlines to `ink`. Both `graph` and `rig` also consume `ink` directly for projection and guide math. The dependency check rejects reverse imports and any device dependency in those paths. `audit-source` checks the committed Git tree, including the lock and the exact package manifests that grant access to Blood libraries.
 
@@ -460,6 +460,8 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan examples/room.json room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+
 ```sh
 ./floki probe examples/room.json
 ./floki catalog examples/room.json
@@ -470,6 +472,7 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 | Command | What it checks or returns |
 | --- | --- |
 | `probe WORLD` | Parse the world, validate each room and evaluate both cameras at the start of every shot. Return the ABI and counts of sets, parts and shots. |
+| `plan WORLD NEW.html [PART_INDEX TIME_NS CUT_M]` | Measure the dressed set at the requested time. Defaults are part 0, time 0 ns and a cut at world Y = 1.2 m. The output must be new. The JSON receipt includes a readback digest. |
 | `catalog WORLD` | List sets, generated props, lights, parts, shots and actors. Part indices start at zero. |
 | `scout WORLD PART_INDEX SHOT_ID` | Inspect the opening instant. Matrices use row-major order. Projected coordinates start at the top left. An off-screen point retains its coordinates. A point behind the camera has a null projection. |
 | `export-usda WORLD OUT.usda` | Write the [Floki USDA profile](../interop/usda.blood) and verify reconstruction from disk. Custom attributes retain the scene recipe. Arbitrary USD stages are outside this profile. |
@@ -908,6 +911,8 @@ A missing selector, an invalid request or unproven completion fails the diagnost
 The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-both-codecs) has a separate [hardware test](../gpu/apple_surface_device_tests.blood). The [GPU manifest](../gpu/package.blood) grants `kCVMetalTextureUsage`, `usage` and `setTexture:atIndex:` to request, verify and bind the writable BGRA texture. The probe and ray query leave this path untested.
 
 ## Render on a supported device
+
+The [production renderer](production.blood) keeps one session per backend and image size. Its [Windows parity test](production_tests.blood) exercises the same submission and readback path. On a reserved D3D12 device, set `BLOOD_NO_VERDICT_CACHE=1` and `FLOKI_RENDER_GPU=d3d12`, then run `blood --frozen test pkg/cli/production_tests.blood -k "native camera packets" --engine native --show-output`. The test compares both camera views, a close-up and simulated effects against the reference renderer. Add `FLOKI_RENDER_NATIVE=1` for full-size readback or `FLOKI_RENDER_FULL_PROOF=1` for full-size reference comparisons.
 
 ```sh
 ./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
