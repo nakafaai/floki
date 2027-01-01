@@ -106,6 +106,15 @@ section records the smaller of radial interference and vertical escape,
 which is a contact test only. See the [section](turned/clearance.blood)
 and [motion](turned/stock.blood) queries.
 
+For a static round fitting use
+`part.against_segment(id, segment, tolerance_m)?` with a distinct
+`PieceId` and an uncut `TaperedSegment`. This [query](turned/segment.blood)
+returns the material fraction along the segment. It minimizes distance
+from each ball centre to the filled stock minus the ball radius. The
+[spout control](turned/segment_tests.blood) distinguishes contact at a
+shoulder from a miss at the neck. A cut sole is rejected. All queries
+return an error if their refinement or resolution limit is reached.
+
 ## Check moving limbs and a grip
 
 Use the [chain queries](contact/articulation/chains.blood) when individual shoulder, elbow, wrist, palm or seated body pieces follow different paths. Build each `MovingSegment` from a unique `PieceId { owner, piece }` and a [SegmentMotion](contact/sweep.blood) with two actual tapered poses. An owner is nonzero. Piece zero is valid. Both lists share one time fraction. Use one-element slices to inspect a particular pair.
