@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-Floki has 41 [workspace packages](../workspace.blood) on Blood 0.0.29. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
+Floki has 42 [workspace packages](../workspace.blood) on Blood 0.0.29. This guide separates library support, recorded outputs and the platform facilities a host must supply. See the [cinema architecture](adr/0001-coupled-pure-blood-cinema-architecture.md) and [game and companion architecture](adr/0002-unified-game-cinema-companion.md) for design history.
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 
@@ -44,7 +44,7 @@ The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-rep
 
 ## 4. Hardware, GPU Backend, and Toolchain Boundaries
 
-- **Explicit hardware opt-in required:** All GPU execution (`device-probe`, `device-query`, `device-compute`, `device-encode`, `direct-compute run`, `study render/print-check/export`, `showcase capture/export`, `rainlight render`, `sun-check`, `vk-frame render/stream`, `dx-frame capture`) is disabled by default and requires `--enable-hardware <adapter>` in a fresh disposable process. Unresolved GPU fence retirement (`retained_in_flight` / `WorkerUnproven`) requires exiting the process immediately rather than retrying in-process.
+- **Explicit hardware opt-in required:** All GPU execution (`device-probe`, `device-query`, `device-compute`, `device-encode`, `direct-compute run`, `study render/print-check/export`, `showcase capture/export`, `rainlight render`, `sun-check`, `vk-frame render/stream`, `dx-frame capture`, `film --still/--stills/--preview/--crop/--pick/--render`) is disabled by default and requires `--enable-hardware <adapter>` in a fresh disposable process. Unresolved GPU fence retirement (`retained_in_flight` / `WorkerUnproven`) requires exiting the process immediately rather than retrying in-process.
 - **Platform-specific GPU availability:**
   - **Windows x64:** Supports D3D12/DXR 1.1 (feature level 12.0, `ID3D12Device5`, DXR Tier 1.1+, SM 6.6+), DirectCompute (SM 6.6), discrete Vulkan 1.4 compute/ray queries, NVIDIA NVENC dual-codec MOV export, and the D3D11/WASAPI Tide Tower desktop player.
   - **macOS (Apple silicon, macOS 15+):** Supports Pure Blood Metal 3 and VideoToolbox probes, queries, rendering, and encoding. Intel macOS is cross-compile only.

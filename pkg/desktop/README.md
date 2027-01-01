@@ -33,7 +33,7 @@ Ordinary play is silent. To opt in to audible playback, prepare the [twelve CC0 
 .\tide.exe --floki-local PIN ../continued ../audible/progress.sav --enable-sound ../takes
 ```
 
-Only local play accepts the switch. The player validates the complete recording pack before opening the default console render endpoint in [WASAPI shared mode](../gpu/README.md#play-recorded-desktop-audio). A missing or changed recording, unavailable endpoint or rejected audio format fails the opted-in session. The player never opens a microphone or changes the system volume.
+Only local play accepts the switch. The player validates the complete recording pack before opening the default console render endpoint in [WASAPI shared mode](../gpu/README.md#play-recorded-desktop-audio). The desktop audio layer also receives the cross-platform macOS AudioQueue service so the shared audio host typechecks on both targets; Tide playback on Windows uses WASAPI only. A missing or changed recording, unavailable endpoint or rejected audio format fails the opted-in session. The player never opens a microphone or changes the system volume.
 
 The [game loop](live.blood) advances the mix even when the window is minimized. Focus loss and pause fade to silence. A reload clears pending output and starts with the restored world as its cue baseline. If more than six blocks are due at once, the game catches up without replaying stale audio. The [CPU replay](../cli/README.md#export-recorded-sound) exports the same mix without opening a device. Check audible timing, underruns, focus changes, reload and endpoint loss on the intended hardware before release.
 

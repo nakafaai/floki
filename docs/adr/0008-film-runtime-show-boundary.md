@@ -39,6 +39,10 @@ The remaining generic GPU gaps currently exist only in Nenek's `engine/gpu`:
 11. **Upgrade compiler and Floki before film runtime work.** Blood 0.0.29 is adopted in Floki first, released, then adopted in Nenek. Visual changes remain gated by 0 LSB canonical parity unless the owner explicitly approves a reviewed change with before and after evidence.
 12. **The old package-count target is retired.** Nenek's target is a show package boundary, not a fixed 18-package count. The 25,000-line package ceiling still splits show code into cohesive show packages.
 
+## Implementation status
+
+Wave 1 and part of Wave 2 have landed: `pkg/film_host` provides `FilmParams`, exact shutter clocks, the `FilmShow` seam, `FilmHost`, offline lint/params/layout reports, the DXR `Painter`, still/render/verify commands and the film binary CLI; `floki film new/check/build` author a Blood starter project and emit its build recipe, and `floki film verify|render|deliver` spawn the built binary. `pkg/film_gpu` provides the Windows Direct3D 12 render-only `FilmGpuSession`/`FilmGpuHost`, `CompiledScene` opcode executor and visibility 3D dispatch/readback (F1/F2), and `pkg/gpu` adds the generic retained plate index (F3), macOS AudioQueue output source (F4) and the pure custom compute pass contract (F5a). Delivery encoding and movie mux report `film.deliver.unsupported` in this pass. macOS Metal session backend, live macOS audio device proof, F5 compile/dispatch backends and Metal capture remain later work. A Git-pinned consumer project also currently hits Blood 0.0.29's rule that fetched dependencies cannot hold `std.sys.Fs`/`Stdio` or `std.Unsafe`; workspace-member Floki packages compile and pass the RTX still and render smoke, so the standalone consumer packaging or capability policy remains open.
+
 ## Consequences
 
 - One authored film compiles to one binary; Floki cannot silently depend on show JSON or show code.
@@ -46,11 +50,11 @@ The remaining generic GPU gaps currently exist only in Nenek's `engine/gpu`:
 - Every visual change is gated by 0 LSB canonical parity unless explicitly reviewed with evidence.
 - Nenek loses archive data, generic GPU/render code, the JSON modular reader and JSON episode source in stages, each proven by parity and tests.
 - Existing hard-coded Floki film demos remain regression examples until their generic camera, capture and delivery functions move into the host without changing pinned pixels.
-- The workspace package list, DAG grants, source audit inventory and candidate evidence counts change when `pkg/film_host` is added; all must be updated in the same pull request.
+- The workspace package list, DAG grants, source audit inventory and candidate evidence counts change when `pkg/film_gpu` and `pkg/film_host` are added; all must be updated in the same pull request.
 
 ## Follow-up work
 
-- Wave 1: add `pkg/film_host` runtime and film CLI wrapper; compile a starter film to one binary.
-- Wave 2: port F1-F5 behind the new film GPU session with RTX and macOS device gates.
+- Wave 1: resolve standalone Git-pinned consumer packaging for Blood 0.0.29 capability rules; add delivery encoding, movie mux and delivery verification.
+- Wave 2: add the macOS Metal F1/F2 backend, F5b/F5c pass compile and dispatch backends, live macOS AudioQueue device proof and Metal film capture behind RTX and Apple silicon gates.
 - Wave 3: convert Nenek active episodes to Blood show packages and remove generic GPU/render/JSON paths.
 - Wave 4: long-form reels, sharding, resume, delivery presets, installer, external-film example and public benchmark.

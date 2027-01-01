@@ -16,7 +16,7 @@ This slice contains the stable contract foundation:
 - **Canonical RGBA8 parity harness (`parity.blood`):** pinned frame manifests, candidate result decoding, channel-wise RGBA8 comparison with a default zero-LSB bound, and deterministic SHA-256 parity reports.
 - **Five-scene benchmark contract (`benchmark.blood`):** deterministic five-scene plan with fixed raster, clock, sample budgets, and seeds, plus one-scene timing receipt validation.
 
-Host commands (`floki film new/check/build/preview/render/deliver`), rendering, media encoding, and long-form reels are separate layers that consume this package. This package deliberately does not import GPU, render, verify, show, or file-system packages.
+Host commands (`floki film new/check/build/verify/render/deliver`), the one-binary film runtime in [`pkg/film_host`](../film_host/README.md), rendering, media encoding, and long-form reels are separate layers that consume this package. This package deliberately does not import GPU, render, verify, show, or file-system packages.
 
 ## Exports
 
@@ -49,6 +49,14 @@ Host commands (`floki film new/check/build/preview/render/deliver`), rendering, 
 - `DeliveryManifest.validate()`, `DeliveryManifest.digest()`, `FrameDigestLedger.validate()`, `FrameDigestLedger.digest()`, `FrameDigestLedger.pixel_sha256()`, `FrameDigestLedger.audio_sha256()`, `verify_delivery(manifest, ledger, receipt)`, and `check_delivery(manifest, ledger, receipt)`.
 
 Canonical digests use deterministic `std.json.encode` field order followed by `std.crypto.sha256`. The ledger pixel and audio rollups hash the JSON array of per-frame digest strings in ledger order. `verify_delivery` checks manifest and ledger fields, unique contiguous frames, completeness against the manifest range, both rollups, and receipt agreement with the manifest and its canonical digest.
+
+### `cache.blood`
+
+- `CACHE_SCHEMA = 2`, `CACHE_MAX_LABEL = 64`, `EMPTY_PARAMS_SHA256` (64 zero hex digits).
+- `RenderSettings { backend, sample_count = 32, strata = 1, params_sha256 = EMPTY_PARAMS_SHA256 }` pins the backend label token, per-pixel sample count, exposure strata and the canonical render parameter digest. `RenderSettings.validate()` and `RenderSettings.check()` return typed issues for backend, sample count, strata and params digest.
+- `CacheKey { schema, plan_sha256, shot_id, first_frame, frames, scope, backend, sample_count, strata, params_sha256 }` is the identity of one reusable shot or frame result. `FilmSpec.shot_cache_key(spec, shot_index, settings)` and `FilmSpec.frame_cache_key(spec, frame, settings)` derive keys from a validated film and settings, copying `params_sha256` from the settings. A changed `params_sha256` produces a different key digest so a `--set` or parameter change can never reuse a cached result from another parameter set.
+- `CacheEntry { schema, key, pixel_sha256, audio_sha256 }` is a cached result bound to its exact key. `CacheEntry.validate_for(entry, expected)` distinguishes a changed film plan (`.StalePlan`) from any other key difference including backend, samples, strata or `params_sha256` (`.Mismatch`), and validates both digests.
+- `CacheIssueKind` adds `.ParamsDigest` with field name `cache.params_sha256`. Schema version 2 requires `params_sha256` on `RenderSettings`, `CacheKey` and `CacheEntry`; there is no v1 compatibility path.
 
 ### `parity.blood`
 

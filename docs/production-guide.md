@@ -157,7 +157,7 @@ A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull co
 
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 41 Blood packages with 170 direct grants and [21 pinned Blood 0.0.29 dependencies](../package.lock). All 34 library packages have empty host capabilities. Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 43 Blood packages with 182 direct grants and [21 pinned Blood 0.0.29 dependencies](../package.lock). All 36 library packages have empty host capabilities. Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -192,6 +192,8 @@ flowchart TD
     pkg_scripting["scripting: sandboxed deterministic bytecode VM, script DSL compiler, capability-gated host ABI, atomic hot-reload"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
     pkg_film["film: show-neutral film contract, schedule, plan and delivery rules"]
+    pkg_film_gpu["film_gpu: generic film GPU session, CompiledScene executor, visibility 3D dispatch"]
+    pkg_film_host["film_host: one-binary film runtime, exact shutter clocks, FilmShow seam, DXR painter, cache and verification"]
     pkg_color["color: linear RGB/XYZ, AgX/ACES views, HDR transfer, gamut compression and LUT bake"]
     pkg_denoise["denoise: AOV-guided temporal and spatial CPU denoise reference and history keys"]
     pkg_render["render: CPU transport, baking, scenes"]
@@ -214,6 +216,19 @@ flowchart TD
   pkg_visibility --> pkg_ink
   pkg_core --> pkg_ink
   pkg_core --> pkg_film
+  pkg_core --> pkg_film_gpu
+  pkg_gpu --> pkg_film_gpu
+  pkg_ink --> pkg_film_gpu
+  pkg_visibility --> pkg_film_gpu
+  pkg_core --> pkg_film_host
+  pkg_film --> pkg_film_host
+  pkg_gpu --> pkg_film_host
+  pkg_render --> pkg_film_host
+  pkg_color --> pkg_film_host
+  pkg_denoise --> pkg_film_host
+  pkg_audio --> pkg_film_host
+  pkg_interop --> pkg_film_host
+  pkg_verify --> pkg_film_host
   pkg_core --> pkg_color
   pkg_core --> pkg_denoise
   pkg_math --> pkg_denoise
@@ -271,7 +286,7 @@ flowchart TD
   pkg_mobile_web --> pkg_cli
 ```
 
-Package guides include [core](../pkg/core/README.md), [math](../pkg/math/README.md), [visibility](../pkg/visibility/README.md), [ink](../pkg/ink/README.md), [cloth_xpbd](../pkg/cloth_xpbd/README.md), [sim_core](../pkg/sim_core/README.md), [cache](../pkg/cache/README.md), [assets](../pkg/assets/README.md), [deformable](../pkg/deformable/README.md), [rigid](../pkg/rigid/README.md), [continuum](../pkg/continuum/README.md), [graph](../pkg/graph/README.md), [physics](../pkg/physics/README.md) ([fluid](../docs/fluid.md), [volumes](../docs/volumes.md)), [rig](../pkg/rig/README.md), [cinema](../pkg/cinema/README.md) ([compositing](../docs/compositing.md)), [film](../pkg/film/README.md), [color](../pkg/color/README.md), [denoise](../pkg/denoise/README.md), [audio](../pkg/audio/README.md), [gpu](../pkg/gpu/README.md), [render](../pkg/render/README.md) ([indirect light](../docs/indirect.md)), [interop](../pkg/interop/README.md) ([profiles](../docs/interop.md)), [title](../pkg/title/README.md), [game](../pkg/game/README.md), [narrative](../pkg/narrative/README.md), [hud](../pkg/hud/README.md), [engine2d](../pkg/engine2d/README.md), [ai_nav](../pkg/ai_nav/README.md), [terrain](../pkg/terrain/README.md), [vehicle](../pkg/vehicle/README.md), [vfx](../pkg/vfx/README.md), [netcode](../pkg/netcode/README.md), [scripting](../pkg/scripting/README.md), [verify](../pkg/verify/README.md), [desktop](../pkg/desktop/README.md), [host](../pkg/host/README.md), [companion](../pkg/companion/README.md), [steam](../pkg/steam/README.md), [mobile_web](../pkg/mobile_web/README.md), [xr](../pkg/xr/README.md), and [cli](../pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](../pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](../docs/source-boundary.md).
+Package guides include [core](../pkg/core/README.md), [math](../pkg/math/README.md), [visibility](../pkg/visibility/README.md), [ink](../pkg/ink/README.md), [cloth_xpbd](../pkg/cloth_xpbd/README.md), [sim_core](../pkg/sim_core/README.md), [cache](../pkg/cache/README.md), [assets](../pkg/assets/README.md), [deformable](../pkg/deformable/README.md), [rigid](../pkg/rigid/README.md), [continuum](../pkg/continuum/README.md), [graph](../pkg/graph/README.md), [physics](../pkg/physics/README.md) ([fluid](../docs/fluid.md), [volumes](../docs/volumes.md)), [rig](../pkg/rig/README.md), [cinema](../pkg/cinema/README.md) ([compositing](../docs/compositing.md)), [film](../pkg/film/README.md), [film_gpu](../pkg/film_gpu/README.md), [film_host](../pkg/film_host/README.md), [color](../pkg/color/README.md), [denoise](../pkg/denoise/README.md), [audio](../pkg/audio/README.md), [gpu](../pkg/gpu/README.md), [render](../pkg/render/README.md) ([indirect light](../docs/indirect.md)), [interop](../pkg/interop/README.md) ([profiles](../docs/interop.md)), [title](../pkg/title/README.md), [game](../pkg/game/README.md), [narrative](../pkg/narrative/README.md), [hud](../pkg/hud/README.md), [engine2d](../pkg/engine2d/README.md), [ai_nav](../pkg/ai_nav/README.md), [terrain](../pkg/terrain/README.md), [vehicle](../pkg/vehicle/README.md), [vfx](../pkg/vfx/README.md), [netcode](../pkg/netcode/README.md), [scripting](../pkg/scripting/README.md), [verify](../pkg/verify/README.md), [desktop](../pkg/desktop/README.md), [host](../pkg/host/README.md), [companion](../pkg/companion/README.md), [steam](../pkg/steam/README.md), [mobile_web](../pkg/mobile_web/README.md), [xr](../pkg/xr/README.md), and [cli](../pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](../pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](../docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](../docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002 (Unified Game, Cinema, and Live Companion Architecture)](../docs/adr/0002-unified-game-cinema-companion.md), [measured benchmarks](../docs/benchmarks.md), and [current limits](../docs/limits.md).
 
