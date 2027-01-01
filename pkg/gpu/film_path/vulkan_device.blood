@@ -1,0 +1,305 @@
+namespace floki_gpu.vk_probe
+
+@derive(Eq)
+pub struct VulkanFilmDeviceReport {
+    pub adapter_index: u32
+    pub adapter_name: str
+    pub vendor_id: u32
+    pub device_id: u32
+    pub loader_api: u32
+    pub device_api: u32
+    pub queue_family: u32
+    pub plan_digest: str
+    pub scene_digest: str
+    pub shader_digest: str
+    pub module_digest: str
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub strata: u32
+    pub groups_x: u32
+    pub groups_y: u32
+    pub color: Vec<u8>
+    pub albedo: Vec<u8>
+    pub geometry: Vec<u8>
+    pub moments: Vec<u8>
+}
+
+priv const FILM_REGION_ALIGN: u64 = 256
+priv const FILM_HOST_BYTES: u64 = 65536
+
+priv fn film_align_up(value: u64, align: u64) -> u64 {
+    let rem = value % align
+    if rem == 0 { value } else { value + align - rem }
+}
+
+priv fn film_storage(ctx: QueryContext, bytes: u64, cap: u64, mut plan: Reservation) -> QueryBuffer needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    if bytes == 0 || bytes % 16 != 0 { fail invalid_query("film storage bytes", bytes) }
+    let role = BufferUse { slot: 200, usage: STORAGE, mapped: true, address_alignment: 4 }
+    let holder: [QueryBuffer; 1] = [QueryBuffer {}]
+    prepare_buffer(ctx, mut holder[0], role, bytes)?
+    let snapshot = heap_snapshot(ctx)?
+    let buffer = holder[0]
+    let props = snapshot.properties
+    let best: Option<u32> = .None
+    for i in 0..props.type_count.to_u64() {
+        let bit: u32 = 1
+        if (buffer.bits & (bit << i.to_u32())) == 0 { continue }
+        let item = props.types[i]
+        if (item.flags & 6) != 6 || (item.flags & 0xfffffff0) != 0 { continue }
+        let heap = item.heap.to_u64()
+        let budget = std.num.min(snapshot.budget.budget[heap], props.heaps[heap].size)
+        let charged = std.num.max(snapshot.budget.usage[heap], plan.baseline[heap] + plan.owned[heap])
+        let free = query_available(budget, cap, charged, 0)
+        if free >= buffer.allocation { best = .Some(i.to_u32()); break }
+    }
+    let .Some(index) = best else { fail .MemoryType { resource: "film storage", bits: buffer.bits } }
+    holder[0].memory_type = index
+    holder[0].heap = props.types[index.to_u64()].heap
+    bind_buffer(ctx, mut holder[0], role)?
+    if holder[0].mapped == 0 { fail invalid_query("film storage mapping", bytes) }
+    let allocated = holder[0].heap.to_u64()
+    if plan.owned[allocated] > std.u64.MAX - holder[0].allocation { fail invalid_query("film storage owned", bytes) }
+    plan.owned[allocated] += holder[0].allocation
+    holder[0]
+}
+
+priv fn film_storage_free(ctx: QueryContext, buffer: QueryBuffer) needs { Calls, QueryCalls } {
+    if buffer.mapped != 0 { QueryCalls.unmap(ctx.vk.unmap.raw(), ctx.device, buffer.memory) }
+    if buffer.handle.raw != 0 { QueryCalls.destroy_buffer(ctx.vk.destroy_buffer.raw(), ctx.device, buffer.handle, .None) }
+    if buffer.memory.raw != 0 { Calls.free(ctx.core.free.raw(), ctx.device, buffer.memory, .None) }
+}
+
+priv fn film_dispatch(ctx: QueryContext, commands: Commands, kernel: QueryPipeline, top: Acceleration,
+    film: QueryBuffer, offsets: [u64; 6], sizes: [u64; 6], groups: [u32; 3])
+    needs { QueryCalls, std.Unsafe } fails { QueryError } {
+    let host = HostRecords { base: ctx.scratch }
+    let target = store_record(mut host, top.raw)?
+    let scene = store_record(mut host, DescriptorScene { objects: target })?
+    let writes: [DescriptorWrite; 7] = [DescriptorWrite { slot: 0, descriptor: DESCRIPTOR_AS, next: scene }; 7]
+    for i in 0..6 {
+        let info = store_record(mut host, DescriptorBuffer {
+            buffer: film.handle.raw, offset: offsets[i], size: sizes[i],
+        })?
+        writes[i + 1] = DescriptorWrite { slot: (i + 1).to_u32(), descriptor: DESCRIPTOR_BUFFER, buffer: info }
+    }
+    QueryCalls.bind_pipeline(ctx.vk.bind_pipeline.raw(), commands, COMPUTE, kernel.pipeline)
+    QueryCalls.push(ctx.vk.push.raw(), commands, COMPUTE, kernel.layout, 0, 7, writes)
+    QueryCalls.dispatch(ctx.vk.dispatch.raw(), commands, groups[0], groups[1], groups[2])
+    dependency(ctx, commands, STAGE_COMPUTE, SHADER_WRITE, STAGE_HOST, HOST_READ)
+}
+
+priv fn film_execute(ctx: QueryContext, device: QueryDevice, options: QueryOptions,
+    plan: floki_gpu.film_path.VulkanFilmPlan, scene: floki_gpu.film_path.VulkanFilmScene,
+    module: [u8]) -> VulkanFilmDeviceReport needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    let batch = Batch { plan: Reservation { cap: options.heap_cap } }
+    let alignment = device.scratch_alignment.to_u64()
+    let triangles = (scene.vertices.len() / 3).to_u32()
+    let instances = scene.instances.len().to_u32()
+    let b = build_sizes(ctx, BLAS_LEVEL, triangles, ALLOW_UPDATE)?
+    let t = build_sizes(ctx, TLAS_LEVEL, instances, ALLOW_UPDATE)?
+    let scratch = std.num.max(std.num.max(b.build, b.update), std.num.max(t.build, t.update))
+    if scratch > std.u64.MAX - (alignment - 1) { fail .Capacity { resource: "film build scratch" } }
+    let sizes_q: [u64; 7] = [
+        b.storage, t.storage, scratch + (alignment - 1), scene.vertices.len() * 12,
+        scene.instances.len() * 64, 16, 16,
+    ]
+    allocate_buffers(ctx, mut batch.plan, sizes_q)?
+    create_scene(ctx, batch.plan, mut batch.scene, alignment)?
+    let params_bytes = plan.parameter_bytes
+    let pixel_bytes = plan.pixels * 16
+    let vertex_bytes = plan.scene.vertex_bytes
+    let offsets: [u64; 6] = [
+        0, film_align_up(params_bytes, FILM_REGION_ALIGN),
+        film_align_up(params_bytes + pixel_bytes, FILM_REGION_ALIGN),
+        film_align_up(params_bytes + pixel_bytes * 2, FILM_REGION_ALIGN),
+        film_align_up(params_bytes + pixel_bytes * 3, FILM_REGION_ALIGN),
+        film_align_up(params_bytes + pixel_bytes * 4, FILM_REGION_ALIGN),
+    ]
+    let sizes: [u64; 6] = [params_bytes, pixel_bytes, pixel_bytes, pixel_bytes, pixel_bytes, vertex_bytes]
+    let total = film_align_up(offsets[5] + vertex_bytes, FILM_REGION_ALIGN)
+    let film = film_storage(ctx, total, options.heap_cap, mut batch.plan)?
+    let mapped = film.mapped
+    if mapped == 0 { fail invalid_query("film mapping", 0) }
+    let words = std.ffi.MutPtr.from_raw<u32>(mapped)
+    for i in 0..plan.params.len() {
+        let row = plan.params[i]
+        let at = i * 4
+        words.write_at(at, row.x)
+        words.write_at(at + 1, row.y)
+        words.write_at(at + 2, row.z)
+        words.write_at(at + 3, row.w)
+    }
+    // Clear the four AOV output regions before dispatch.
+    for output_index in 1..5 {
+        let start = offsets[output_index] / 4
+        let count = pixel_bytes / 4
+        for i in 0..count { words.write_at(start + i, 0) }
+    }
+    // Pack the film vertex table: six uint4 rows per triangle (position and albedo interleaved).
+    let vstart = offsets[5] / 4
+    for t_index in 0..scene.vertices.len() / 3 {
+        for lane in 0..3 {
+            let vertex = scene.vertices[t_index * 3 + lane]
+            let base = vstart + t_index * 24 + lane * 8
+            words.write_at(base, std.f32.to_bits(vertex.position[0]))
+            words.write_at(base + 1, std.f32.to_bits(vertex.position[1]))
+            words.write_at(base + 2, std.f32.to_bits(vertex.position[2]))
+            words.write_at(base + 3, 0)
+            words.write_at(base + 4, std.f32.to_bits(vertex.albedo[0]))
+            words.write_at(base + 5, std.f32.to_bits(vertex.albedo[1]))
+            words.write_at(base + 6, std.f32.to_bits(vertex.albedo[2]))
+            words.write_at(base + 7, 0)
+        }
+    }
+    // Upload BLAS vertex positions and TLAS instance records.
+    let vbuf = batch.plan.buffers[VERTICES]
+    let ibuf = batch.plan.buffers[INSTANCES]
+    if vbuf.mapped == 0 || ibuf.mapped == 0 || vbuf.requested < scene.vertices.len() * 12 ||
+        ibuf.requested < scene.instances.len() * 64 || batch.scene.reference == 0 {
+        fail .Capacity { resource: "film scene upload" }
+    }
+    let positions: Vec<[f32; 3]> = []
+    let vptr = std.ffi.MutPtr.from_raw<[f32; 3]>(vbuf.mapped)
+    for i in 0..scene.vertices.len() {
+        let position = scene.vertices[i].position
+        vptr.write_at(i, position)
+        positions.push(position)
+    }
+    let iptr = std.ffi.MutPtr.from_raw<InstanceInput>(ibuf.mapped)
+    let query_instances: Vec<QueryInstance> = []
+    for i in 0..scene.instances.len() {
+        let item = scene.instances[i]
+        iptr.write_at(i, instance_input(item, batch.scene.reference))
+        query_instances.push(item)
+    }
+    // Create the film pipeline with the seven pinned bindings.
+    batch.kernel.module = create_shader(ctx, module, FILM_HOST_BYTES)?
+    let bindings: [Binding; 7] = [
+        Binding { slot: 0, descriptor: DESCRIPTOR_AS },
+        Binding { slot: 1, descriptor: DESCRIPTOR_BUFFER },
+        Binding { slot: 2, descriptor: DESCRIPTOR_BUFFER },
+        Binding { slot: 3, descriptor: DESCRIPTOR_BUFFER },
+        Binding { slot: 4, descriptor: DESCRIPTOR_BUFFER },
+        Binding { slot: 5, descriptor: DESCRIPTOR_BUFFER },
+        Binding { slot: 6, descriptor: DESCRIPTOR_BUFFER },
+    ]
+    assemble_kernel(ctx, mut batch.kernel, bindings, c"flokiCompute", 0)?
+    create_commands(ctx, mut batch)?
+    let _ = check_budget(batch.plan, heap_snapshot(ctx)?, "film pre-submit")?
+    query_result("vkBeginCommandBuffer", QueryCalls.begin(ctx.vk.begin.raw(), batch.commands, CommandBegin {}))?
+    let query_frame = QueryFrame {
+        vertices: positions, instances: query_instances, rays: [], topology: scene.topology,
+    }
+    record_scene(ctx, batch.commands, batch.plan, batch.scene, query_frame, .Rebuild)?
+    let groups: [u32; 3] = [plan.dispatch.groups_x, plan.dispatch.groups_y, plan.dispatch.groups_z]
+    film_dispatch(ctx, batch.commands, batch.kernel, batch.scene.top, film, offsets, sizes, groups)?
+    query_result("vkEndCommandBuffer", QueryCalls.end(ctx.vk.end.raw(), batch.commands))?
+    submit_queries(ctx, mut batch, options.timeout_ns)?
+    let output_bytes = pixel_bytes
+    let color = film_copy(mapped + offsets[1], output_bytes)
+    let albedo = film_copy(mapped + offsets[2], output_bytes)
+    let geometry = film_copy(mapped + offsets[3], output_bytes)
+    let moments = film_copy(mapped + offsets[4], output_bytes)
+    let report = VulkanFilmDeviceReport {
+        adapter_index: device.adapter_index, adapter_name: device.adapter_name.clone(),
+        vendor_id: device.vendor_id, device_id: device.device_id, loader_api: device.loader_api,
+        device_api: device.device_api, queue_family: device.queue_family,
+        plan_digest: plan.digest(), scene_digest: plan.scene_digest.clone(),
+        shader_digest: plan.shader_digest.clone(),
+        module_digest: std.enc.hex_32(std.hash.blake3(module)),
+        width: plan.width, height: plan.height, samples: plan.sample_budget,
+        strata: plan.strata.len().to_u32(), groups_x: plan.dispatch.groups_x,
+        groups_y: plan.dispatch.groups_y, color, albedo, geometry, moments,
+    }
+    close_batch(ctx, mut batch)?
+    film_storage_free(ctx, film)
+    report
+}
+
+priv fn film_copy(address: u64, bytes: u64) -> Vec<u8> needs { std.Unsafe } {
+    let result = Vec.with_capacity<u8>(bytes)
+    let ptr = std.ffi.Ptr.from_raw<u32>(address)
+    for i in 0..bytes / 4 { result.push_u32_le(ptr.read_at(i)) }
+    result
+}
+
+priv fn film_query_session(mut owner: Owner, global: GlobalTable, scratch: u64, options: QueryOptions,
+    plan: floki_gpu.film_path.VulkanFilmPlan, scene: floki_gpu.film_path.VulkanFilmScene,
+    module: [u8]) -> VulkanFilmDeviceReport needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    let capacity = QueryCapacity {
+        vertices: plan.scene.vertices, instances: plan.scene.instances,
+        rays: plan.pixels * plan.sample_budget.to_u64(),
+    }
+    let session = open_session(mut owner, global, scratch, options, capacity)?
+    film_execute(session.ctx, session.device, options, plan, scene, module)?
+}
+
+priv fn film_query_loaded(global: GlobalTable, scratch: u64, options: QueryOptions,
+    plan: floki_gpu.film_path.VulkanFilmPlan, scene: floki_gpu.film_path.VulkanFilmScene,
+    module: [u8]) -> VulkanFilmDeviceReport needs { Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    let owner = new_owner(global)
+    let result = try film_query_session(mut owner, global, scratch, options, plan, scene, module)
+    if result is .Err(.Pending) { return result? }
+    checked_probe(try close(mut owner))?
+    result?
+}
+
+/// Execute the pinned Vulkan ray-query film shader on an explicitly selected
+/// adapter. Artifact bytes are admitted before the loader is opened.
+pub fn vulkan_film_windows(options: QueryOptions, frame: floki_gpu.film_path.VulkanFilmFrame,
+    scene: floki_gpu.film_path.VulkanFilmScene, reflection: [u8], module: [u8])
+    -> VulkanFilmDeviceReport needs { Loader, Calls, QueryCalls, std.Unsafe } fails { QueryError } {
+    options.validate()?
+    let plan_scene = floki_gpu.film_path.VulkanFilmScene {
+        vertices: scene.vertices.clone(), instances: scene.instances.clone(), topology: scene.topology,
+    }
+    let plan = floki_gpu.film_path.build_vulkan_film_plan(frame, plan_scene) catch {
+        _ => fail invalid_query("film plan", 0),
+    }
+    let source = floki_gpu.film_path.vulkan_film_source()
+    floki_gpu.film_path.check_vulkan_film_artifact(
+        std.bytes.of_str(source).view_of(), reflection, module,
+    ) catch {
+        floki_gpu.ShaderBuildError.SourceMismatch => fail .SourceMismatch,
+        floki_gpu.ShaderBuildError.MalformedReflection => fail .ReflectionMismatch,
+        _ => fail .KernelMismatch,
+    }
+    if std.os.target() is .Windows {
+        if !(std.os.host_arch_raw() is .Some(.X86_64)) { fail .Driver { error: .UnsupportedHost } }
+        if !query_abi() { fail .Driver { error: .AbiMismatch } }
+        let .Some(module_handle) = Loader.open(c"vulkan-1.dll", .None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            fail .Driver { error: .Windows { operation: "LoadLibraryExA", code: Loader.last_error() } }
+        }
+        let global_result = try global_table(module_handle)
+        let global = match global_result {
+            .Ok(value) => value,
+            .Err(error) => {
+                let released = Loader.release(module_handle)
+                let _ = released
+                fail .Driver { error }
+            },
+        }
+        let block = match Loader.allocate(0, FILM_HOST_BYTES) {
+            .Some(value) => value,
+            .None => {
+                let released = Loader.release(module_handle)
+                let _ = released
+                fail .Driver { error: .Windows { operation: "LocalAlloc", code: Loader.last_error() } }
+            },
+        }
+        let result = try film_query_loaded(global, block.raw(), options, plan, scene, module)
+        let freed = try release_block(block)
+        if result is .Err(.Pending) { return result? }
+        if Loader.release(module_handle) == 0 {
+            fail .Driver { error: .Windows { operation: "FreeLibrary", code: Loader.last_error() } }
+        }
+        checked_probe(move freed)?
+        let report = result?
+        let .Some(index) = options.adapter_index else { fail invalid_query("adapter_index", 0) }
+        if report.adapter_index != index { fail invalid_query("adapter_index", report.adapter_index.to_u64()) }
+        report
+    } else {
+        fail .Driver { error: .UnsupportedHost }
+    }
+}

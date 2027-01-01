@@ -1,0 +1,266 @@
+namespace floki_gpu
+
+@derive(Eq, std.Json)
+pub struct DenoiseDeviceBuffer {
+    pub bytes: u64
+    pub initial: Vec<u8> = []
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DenoiseDeviceBinding {
+    pub slot: u32
+    pub buffer: u32
+}
+
+pub struct DenoiseDeviceDispatch {
+    pub stage: u32
+    pub words: [u32; 48]
+    pub groups: [u32; 3]
+    pub bindings: Vec<DenoiseDeviceBinding>
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DenoiseDeviceRead {
+    pub buffer: u32
+    pub bytes: u64
+}
+
+pub struct DenoiseDevicePlan {
+    pub buffers: Vec<DenoiseDeviceBuffer>
+    pub dispatches: Vec<DenoiseDeviceDispatch>
+    pub reads: Vec<DenoiseDeviceRead>
+}
+
+@derive(Eq, std.Show)
+pub enum DenoiseDeviceFailure {
+    Disabled,
+    Input { field: str },
+    Device { failure: DxQueryFailure },
+}
+
+@derive(Eq, std.Json)
+pub struct DenoiseDeviceReport {
+    pub adapter_index: u32
+    pub vendor_id: u32
+    pub device_id: u32
+    pub luid_low: u32
+    pub luid_high: i32
+    pub shader_model: u32
+    pub fence_value: u64
+    pub temporary: str
+    pub spatial: str
+    pub resolve: str
+    pub readback: Vec<u8>
+}
+
+priv fn denoise_device_invalid(plan: DenoiseDevicePlan) -> Option<str> {
+    if plan.buffers.len() == 0 || plan.buffers.len() > 16 { return .Some("denoise.device.buffer") }
+    let total: u64 = 0
+    for b in plan.buffers {
+        if b.bytes == 0 || b.bytes % 4 != 0 || b.bytes > 268435456 {
+            return .Some("denoise.device.buffer")
+        }
+        if !b.initial.is_empty() && b.initial.len() != b.bytes { return .Some("denoise.device.buffer") }
+        total += b.bytes
+    }
+    if total > 268435456 { return .Some("denoise.device.buffer") }
+    if plan.dispatches.len() == 0 || plan.dispatches.len() > 32 { return .Some("denoise.device.dispatch") }
+    let bound_write = Vec.filled<bool>(plan.buffers.len(), false)
+    for d in plan.dispatches {
+        if d.stage >= 3 { return .Some("denoise.device.stage") }
+        for axis in d.groups {
+            if axis == 0 || axis > 65535 { return .Some("denoise.device.groups") }
+        }
+        if d.bindings.len() == 0 || d.bindings.len() > 5 { return .Some("denoise.device.binding") }
+        for i in 0..d.bindings.len() {
+            let b = d.bindings[i]
+            if b.slot < 1 || b.slot > 5 || b.buffer.to_u64() >= plan.buffers.len() {
+                return .Some("denoise.device.binding")
+            }
+            for j in 0..i {
+                if d.bindings[j].slot == b.slot || d.bindings[j].buffer == b.buffer {
+                    return .Some("denoise.device.binding")
+                }
+            }
+            if b.slot >= 4 { bound_write[b.buffer.to_u64()] = true }
+        }
+    }
+    if plan.reads.len() == 0 || plan.reads.len() > 16 { return .Some("denoise.device.read") }
+    let read_total: u64 = 0
+    for r in plan.reads {
+        let id = r.buffer.to_u64()
+        if id >= plan.buffers.len() || r.bytes == 0 || r.bytes % 4 != 0 || r.bytes > plan.buffers[id].bytes ||
+            !bound_write[id] {
+            return .Some("denoise.device.read")
+        }
+        read_total += r.bytes
+        if read_total > 268435456 { return .Some("denoise.device.read") }
+    }
+    .None
+}
+
+priv fn denoise_device_hardware(request: DxQueryRequest, plan: DenoiseDevicePlan, modules: [Vec<u8>; 3],
+    mut cleanup: DxQueryCleanup) -> DenoiseDeviceReport
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls } fails { DxQueryFault } {
+    dx_query_timeout(request.timeout_ms)?
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) { fail .UnsupportedHost }
+    if !dx_query_abi() { fail .Layout }
+    let name = std.sys.utf8_to_utf16_nul("kernel32.dll")
+    let kernel = dx_query_kernel(name.view_of())?
+    defer dx_query_unload(kernel, 8, mut cleanup)
+    let event = dx_query_event(kernel, request.timeout_ms)?
+    defer dx_query_close_event(event, mut cleanup)
+    let dxgi = dx_load(.Dxgi) catch { error => fail .Loader { error } }
+    defer dx_query_unload(dxgi, 1, mut cleanup)
+    let d3d12 = dx_load(.D3d12) catch { error => fail .Loader { error } }
+    defer dx_query_unload(d3d12, 2, mut cleanup)
+    let owner = DxQueryOwner {}
+    let result = try denoise_device_execute(mut owner, request, plan, modules, dxgi, d3d12, event)
+    cleanup.retained = owner.pending
+    dx_query_retire(move owner)
+    result?
+}
+
+priv fn denoise_device_execute(mut owner: DxQueryOwner, request: DxQueryRequest, plan: DenoiseDevicePlan,
+    modules: [Vec<u8>; 3], dxgi: u64, d3d12: u64, event: DxQueryEvent) -> DenoiseDeviceReport
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls } fails { DxQueryFault } {
+    let (device, adapter, serialize) = dx_compute_device(mut owner, request.adapter_index, dxgi, d3d12)?
+    let arena = std.arena.SlabArena.new()
+    defer std.arena.SlabArena.free(move arena)
+    let parameters = arena.alloc_bytes(6 * std.mem.size_of<DxQueryParameter>(), 8)
+    let ptr = std.ffi.MutPtr.from_raw<DxQueryParameter>(parameters)
+    ptr.write_at(0, DxQueryParameter { kind: 1, shader_register: 0, unused: 48 })
+    ptr.write_at(1, DxQueryParameter { kind: 3, shader_register: 1 })
+    ptr.write_at(2, DxQueryParameter { kind: 3, shader_register: 2 })
+    ptr.write_at(3, DxQueryParameter { kind: 3, shader_register: 3 })
+    ptr.write_at(4, DxQueryParameter { kind: 4, shader_register: 4 })
+    ptr.write_at(5, DxQueryParameter { kind: 4, shader_register: 5 })
+    let raw_blob: u64 = 0
+    let hr = DxQueryCalls.serialize(serialize, DxQueryRoot { parameters, count: 6 }, 1, mut raw_blob, 0)
+    let blob = dx_query_adopt(mut owner, .Serialize, hr, raw_blob)?
+    let signature = dx_query_signature(mut owner, device, blob)?
+    let pipelines = Vec.with_capacity<DxQueryObject>(3)
+    for i in 0..3 { pipelines.push(dx_query_pipeline(mut owner, device, signature, modules[i].view_of())?) }
+    let submission = dx_compute_submission(mut owner, device)?
+    let local = Vec.with_capacity<DxQueryBuffer>(plan.buffers.len())
+    let states = Vec.with_capacity<u32>(plan.buffers.len())
+    let written = Vec.with_capacity<bool>(plan.buffers.len())
+    let total_initial: u64 = 0
+    for b in plan.buffers {
+        local.push(dx_query_buffer(mut owner, device, .Scratch, b.bytes)?)
+        let bytes = b.initial.len()
+        states.push(if bytes == 0 { DX_QUERY_UAV } else { DX_QUERY_COPY_DEST })
+        written.push(false)
+        total_initial += bytes
+    }
+    dx_query_disjoint(local.view_of())?
+    let total_read: u64 = 0
+    for r in plan.reads { total_read += r.bytes }
+    let upload = dx_query_buffer(mut owner, device, .Upload, std.num.max(total_initial, 4))?
+    let readback = dx_query_buffer(mut owner, device, .Readback, std.num.max(total_read, 4))?
+    if total_initial > 0 {
+        let obj = upload.object
+        let unmap = dx_query_slot(obj, 9)?
+        let written = DxQueryRange {}
+        defer DxQueryCalls.unmap(unmap, obj.address, 0, written)
+        let address: u64 = 0
+        dx_query_hr(.MapUpload, DxQueryCalls.map(dx_query_slot(obj, 8)?, obj.address, 0, DxQueryRange {}, mut address))?
+        if address == 0 || address % 4 != 0 { fail .InvalidAddress { step: .MapUpload } }
+        let words = std.ffi.MutPtr.from_raw<u32>(address)
+        let offset: u64 = 0
+        for b in plan.buffers {
+            for i in 0..b.initial.len() / 4 {
+                words.write_at(offset / 4 + i, std.bytes.load_u32_le(b.initial, i * 4))
+            }
+            offset += b.initial.len()
+        }
+        written.end = total_initial
+    }
+    let list = submission.commands
+    let cmd = list.address
+    let dispatch_fp = dx_query_slot(list, 14)?
+    let copy_fp = dx_query_slot(list, 15)?
+    let pipeline_fp = dx_query_slot(list, 25)?
+    let barrier_fp = dx_query_slot(list, 26)?
+    let signature_fp = dx_query_slot(list, 29)?
+    let constants_fp = dx_query_slot(list, 35)?
+    let srv_fp = dx_query_slot(list, 39)?
+    let uav_fp = dx_query_slot(list, 41)?
+    let close_fp = dx_query_slot(list, 9)?
+    let cursor: u64 = 0
+    for i in 0..plan.buffers.len() {
+        let bytes = plan.buffers[i].initial.len()
+        if bytes == 0 { continue }
+        let dest = local[i].object.address
+        DxQueryCalls.barrier(barrier_fp, cmd, 1, dx_compute_barrier(dest, DX_QUERY_UAV, DX_QUERY_COPY_DEST))
+        DxQueryCalls.copy_buffer(copy_fp, cmd, dest, 0, upload.object.address, cursor, bytes)
+        cursor += bytes
+    }
+    let current_pipeline: i32 = -1
+    for d in plan.dispatches {
+        for binding in d.bindings {
+            let b = binding.buffer.to_u64()
+            let desired: u32 = if binding.slot <= 3 { DX_QUERY_SHADER_INPUT } else { DX_QUERY_UAV }
+            let resource = local[b].object.address
+            if states[b] != desired {
+                DxQueryCalls.barrier(barrier_fp, cmd, 1, dx_compute_barrier(resource, states[b], desired))
+                states[b] = desired
+            } else if desired == DX_QUERY_UAV && written[b] {
+                DxQueryCalls.barrier(barrier_fp, cmd, 1, dx_query_uav(resource))
+            }
+            if desired == DX_QUERY_UAV { written[b] = true }
+        }
+        if current_pipeline != d.stage.to_i32() {
+            let chosen = pipelines[d.stage.to_u64()]
+            DxComputeCalls.pipeline(pipeline_fp, cmd, chosen.address)
+            DxQueryCalls.set_root(signature_fp, cmd, signature.address)
+            current_pipeline = d.stage.to_i32()
+        }
+        DxComputeCalls.constants(constants_fp, cmd, 0, 48, d.words, 0)
+        for binding in d.bindings {
+            let gpu = local[binding.buffer.to_u64()].gpu
+            if binding.slot <= 3 { DxQueryCalls.set_address(srv_fp, cmd, binding.slot, gpu) }
+            else { DxQueryCalls.set_address(uav_fp, cmd, binding.slot, gpu) }
+        }
+        DxQueryCalls.dispatch(dispatch_fp, cmd, d.groups[0], d.groups[1], d.groups[2])
+    }
+    let read_cursor: u64 = 0
+    for r in plan.reads {
+        let b = r.buffer.to_u64()
+        let resource = local[b].object.address
+        if states[b] != DX_QUERY_COPY_SOURCE {
+            DxQueryCalls.barrier(barrier_fp, cmd, 1, dx_compute_barrier(resource, states[b], DX_QUERY_COPY_SOURCE))
+            states[b] = DX_QUERY_COPY_SOURCE
+        }
+        DxQueryCalls.copy_buffer(copy_fp, cmd, readback.object.address, read_cursor, resource, 0, r.bytes)
+        read_cursor += r.bytes
+    }
+    dx_query_hr(.Close, DxQueryCalls.close(close_fp, cmd))?
+    let fence_value = dx_query_submit(mut owner, device, submission, event)?
+    let raw_readback = dx_compute_readback(readback)?
+    let data = Vec.with_capacity<u8>(total_read)
+    for i in 0..total_read { data.push(raw_readback[i]) }
+    let temporary = std.enc.hex_32(std.hash.blake3(modules[0].view_of()))
+    let spatial = std.enc.hex_32(std.hash.blake3(modules[1].view_of()))
+    let resolve = std.enc.hex_32(std.hash.blake3(modules[2].view_of()))
+    DenoiseDeviceReport {
+        adapter_index: adapter.index, vendor_id: adapter.vendor_id, device_id: adapter.device_id,
+        luid_low: adapter.luid_low, luid_high: adapter.luid_high, shader_model: adapter.shader_model,
+        fence_value, temporary, spatial, resolve, readback: move data,
+    }
+}
+
+/// Execute one finite denoise compute plan on an explicitly selected
+/// Windows D3D12 adapter. Run in a disposable process; exit on retained work.
+pub fn denoise_windows(request: DxQueryRequest, plan: DenoiseDevicePlan, modules: [Vec<u8>; 3])
+    -> DenoiseDeviceReport needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls }
+    fails { DenoiseDeviceFailure } {
+    if !request.allow_hardware { fail .Disabled }
+    if denoise_device_invalid(plan) is .Some(field) { fail .Input { field } }
+    for i in 0..3 {
+        if modules[i].is_empty() || modules[i].len() > 16777216 { fail .Input { field: "denoise.device.module" } }
+    }
+    let cleanup = DxQueryCleanup {}
+    let result = try denoise_device_hardware(request, plan, modules, mut cleanup)
+    dx_query_finish(move result, cleanup) catch { failure => fail .Device { failure } }
+}

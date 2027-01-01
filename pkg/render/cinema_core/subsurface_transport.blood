@@ -1,0 +1,525 @@
+namespace floki_render
+
+/// Largest interior event count accepted by the reference walkers.
+pub const SUBSURFACE_MAX_EVENTS: u64 = 65536
+
+/// Largest sample count accepted by the batch reference walkers.
+pub const SUBSURFACE_MAX_SAMPLES: u64 = 65536
+
+priv const SSS_OUT_ZERO: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// Per-channel energy accounting of a subsurface reference walk in linear RGB.
+/// reflected counts entry Fresnel reflection plus escapes whose final direction
+/// returns toward the source hemisphere (for a slab, escapes through the top
+/// surface). transmitted counts escapes whose final direction continues
+/// forward (for a slab, escapes through the bottom surface). absorbed is energy
+/// removed by channel absorption. unresolved is remaining throughput when the
+/// walk reaches max_events. For a ray that enters a shape, every channel obeys
+/// reflected + transmitted + absorbed + unresolved = 1 within floating-point
+/// rounding, and reflected + transmitted <= 1 per sample and in expectation.
+@derive(Eq)
+pub struct SubsurfaceOutcome {
+    pub reflected: floki_math.Vec3
+    pub transmitted: floki_math.Vec3
+    pub absorbed: floki_math.Vec3
+    pub unresolved: floki_math.Vec3
+}
+
+@derive(Copy, Eq)
+priv struct SssWalk {
+    priv reflected: f64 = 0.0
+    priv transmitted: f64 = 0.0
+    priv absorbed: f64 = 0.0
+    priv unresolved: f64 = 0.0
+}
+
+priv fn sss_channel(v: floki_math.Vec3, channel: u64) -> f64 {
+    if channel == 0u64 { v.x } else if channel == 1u64 { v.y } else { v.z }
+}
+
+priv fn sss_mix(seed: u64, index: u64) -> u64 {
+    std.rand.splitmix_mix(seed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+}
+
+priv fn sss_unit_direction(direction: floki_math.Vec3) -> floki_math.Vec3
+    fails { floki_core.FlokiError } {
+    if !direction.is_finite() { fail .Invalid { field: "cinema_core.sss_ray" } }
+    let len = direction.length()
+    if len < 1e-12 { fail .Invalid { field: "cinema_core.sss_ray" } }
+    direction.scale(1.0 / len)
+}
+
+priv fn sss_check_events(max_events: u64) -> () fails { floki_core.FlokiError } {
+    if max_events == 0u64 || max_events > SUBSURFACE_MAX_EVENTS {
+        fail .Invalid { field: "cinema_core.sss_events" }
+    }
+}
+
+priv fn sss_check_samples(samples: u64) -> () fails { floki_core.FlokiError } {
+    if samples == 0u64 || samples > SUBSURFACE_MAX_SAMPLES {
+        fail .Invalid { field: "cinema_core.sss_samples" }
+    }
+}
+
+// Per-channel extinction and single-scattering albedo for one scalar walk.
+priv fn sss_optics(medium: SubsurfaceMedium, channel: u64) -> (f64, f64) {
+    let st = sss_channel(medium.extinction(), channel)
+    let ss = sss_channel(medium.sigma_s, channel)
+    let albedo = if st > 0.0 { ss / st } else { 0.0 }
+    (st, albedo)
+}
+
+priv fn sss_reflect(dir: floki_math.Vec3, normal: floki_math.Vec3) -> floki_math.Vec3 {
+    dir.sub(normal.scale(2.0 * dir.dot(normal)))
+}
+
+priv fn sss_local_basis(n: floki_math.Vec3) -> (floki_math.Vec3, floki_math.Vec3) {
+    let axis = if std.f64.abs(n.z) < 0.9 {
+        floki_math.vec3(0.0, 0.0, 1.0)
+    } else {
+        floki_math.vec3(0.0, 1.0, 0.0)
+    }
+    let side = axis.cross(n)
+    let tangent = side.scale(1.0 / side.length())
+    (tangent, n.cross(tangent))
+}
+
+// Sample a scattering direction around a unit forward direction without
+// repeating input validation inside the Monte Carlo loop.
+priv fn sss_scatter_direction(g: f64, forward: floki_math.Vec3, u1: f64, u2: f64)
+    -> floki_math.Vec3 {
+    let mu = sss_hg_cosine(g, u1)
+    let (tangent, bitangent) = sss_local_basis(forward)
+    let sine = std.f64.sqrt(std.f64.max(0.0, 1.0 - mu * mu))
+    let phi = std.f64.TAU * u2
+    let dir = tangent.scale(sine * std.f64.cos(phi))
+        .add(bitangent.scale(sine * std.f64.sin(phi)))
+        .add(forward.scale(mu))
+    let len = dir.length()
+    if len > 0.0 { dir.scale(1.0 / len) } else { forward }
+}
+
+// One channel walk inside a sphere. Rough dielectric entry along normal n_out
+// adds weight * F to reflection and either continues inside with weight
+// (1 - F) or folds that remainder into reflection when no microfacet
+// transmission crosses the macro boundary. Interior events apply absorbing
+// collisions, Henyey-Greenstein scattering and smooth Fresnel exits with TIR.
+priv fn sss_sphere_channel(medium: SubsurfaceMedium, sphere: SubsurfaceSphere,
+    surface: SubsurfaceInterface, entry: floki_math.Vec3, normal: floki_math.Vec3,
+    incoming: floki_math.Vec3, channel: u64, seed: u64, max_events: u64)
+    -> SssWalk fails { floki_core.FlokiError } {
+    let (sigma_t, albedo) = sss_optics(medium, channel)
+    let rng = floki_core.Seed { state: seed }
+    let r2 = sphere.radius * sphere.radius
+    let walk = SssWalk {}
+    let weight = 1.0
+    let point = entry
+    let dir = incoming
+    let initial = incoming
+    let wo = incoming.scale(-1.0)
+    let (tangent, bitangent) = sss_local_basis(normal)
+    let wo_local = floki_math.vec3(wo.dot(tangent), wo.dot(bitangent), wo.dot(normal))
+    let u1 = rng.unit()
+    let u2 = rng.unit()
+    let h_local = sample_ggx_vndf(surface.roughness, wo_local, u1, u2)?
+    let h = tangent.scale(h_local.x).add(bitangent.scale(h_local.y)).add(normal.scale(h_local.z))
+    let h_len = h.length()
+    if !(h_len > 0.0) { fail .Invalid { field: "cinema_core.sss_vndf" } }
+    let h_unit = h.scale(1.0 / h_len)
+    let cos_h = std.f64.clamp(wo.dot(h_unit), 0.0, 1.0)
+    let f_entry = surface.entry_fresnel(cos_h)?
+    if cos_h <= 0.0 || f_entry >= 1.0 {
+        walk.reflected += weight
+        weight = 0.0
+    } else {
+        walk.reflected += weight * f_entry
+        let transmit_weight = weight * (1.0 - f_entry)
+        let refracted = dielectric_refract(wo, h_unit, 1.0, surface.ior)?
+        match refracted {
+            .Some(wt) => {
+                if wt.dot(normal) < 0.0 {
+                    weight = transmit_weight
+                    dir = wt
+                } else {
+                    walk.reflected += transmit_weight
+                    weight = 0.0
+                }
+            }
+            .None => {
+                walk.reflected += transmit_weight
+                weight = 0.0
+            }
+        }
+    }
+    for _ in 0..max_events {
+        if !(weight > 0.0) { break }
+        let oc = point.sub(sphere.center)
+        let bq = oc.dot(dir)
+        let cq = oc.dot(oc) - r2
+        let disc = bq * bq - cq
+        let root = std.f64.sqrt(std.f64.max(0.0, disc))
+        let t_exit = std.f64.max(0.0, -bq + root)
+        let flight = if sigma_t > 0.0 {
+            let u = rng.unit()
+            -std.f64.ln(1.0 - u) / sigma_t
+        } else {
+            std.f64.INFINITY
+        }
+        if flight >= t_exit {
+            let boundary = point.add(dir.scale(t_exit))
+            let normal_raw = boundary.sub(sphere.center)
+            let normal_len = normal_raw.length()
+            if !(normal_len > 1e-12) {
+                walk.unresolved += weight
+                weight = 0.0
+                break
+            }
+            let n_out = normal_raw.scale(1.0 / normal_len)
+            point = boundary
+            let cos_i = dir.dot(n_out)
+            if cos_i <= 0.0 {
+                walk.unresolved += weight
+                weight = 0.0
+                break
+            }
+            let f_exit = surface.exit_fresnel(std.f64.clamp(cos_i, 0.0, 1.0))?
+            if f_exit >= 1.0 {
+                dir = sss_reflect(dir, n_out)
+            } else {
+                let choose = rng.unit()
+                if choose < f_exit {
+                    dir = sss_reflect(dir, n_out)
+                } else {
+                    let refracted = dielectric_refract(dir.scale(-1.0), n_out.scale(-1.0),
+                        surface.ior, 1.0)?
+                    match refracted {
+                        .Some(out_dir) => {
+                            if out_dir.dot(initial) >= 0.0 {
+                                walk.transmitted += weight
+                            } else {
+                                walk.reflected += weight
+                            }
+                            weight = 0.0
+                        }
+                        .None => {
+                            dir = sss_reflect(dir, n_out)
+                        }
+                    }
+                }
+            }
+        } else {
+            point = point.add(dir.scale(flight))
+            let old = weight
+            walk.absorbed += old * (1.0 - albedo)
+            weight = old * albedo
+            if !(weight > 0.0) { break }
+            let u1 = rng.unit()
+            let u2 = rng.unit()
+            dir = sss_scatter_direction(medium.g, dir, u1, u2)
+        }
+    }
+    if weight > 0.0 { walk.unresolved += weight }
+    walk
+}
+
+priv fn sss_slab_channel(medium: SubsurfaceMedium, slab: SubsurfaceSlab,
+    surface: SubsurfaceInterface, incoming: floki_math.Vec3, channel: u64, seed: u64,
+    max_events: u64) -> SssWalk fails { floki_core.FlokiError } {
+    let (sigma_t, albedo) = sss_optics(medium, channel)
+    let rng = floki_core.Seed { state: seed }
+    let walk = SssWalk {}
+    let weight = 1.0
+    let point = floki_math.vec3(0.0, 0.0, slab.thickness)
+    let dir = incoming
+    let wo = incoming.scale(-1.0)
+    let u1 = rng.unit()
+    let u2 = rng.unit()
+    let h = sample_ggx_vndf(surface.roughness, wo, u1, u2)?
+    let cos_h = std.f64.clamp(wo.dot(h), 0.0, 1.0)
+    let f_entry = surface.entry_fresnel(cos_h)?
+    if cos_h <= 0.0 || f_entry >= 1.0 {
+        walk.reflected += weight
+        weight = 0.0
+    } else {
+        walk.reflected += weight * f_entry
+        let transmit_weight = weight * (1.0 - f_entry)
+        let refracted = dielectric_refract(wo, h, 1.0, surface.ior)?
+        match refracted {
+            .Some(wt) => {
+                if wt.z < 0.0 {
+                    weight = transmit_weight
+                    dir = wt
+                } else {
+                    walk.reflected += transmit_weight
+                    weight = 0.0
+                }
+            }
+            .None => {
+                walk.reflected += transmit_weight
+                weight = 0.0
+            }
+        }
+    }
+    for _ in 0..max_events {
+        if !(weight > 0.0) { break }
+        let dz = dir.z
+        let t_exit = if dz > 1e-15 {
+            (slab.thickness - point.z) / dz
+        } else if dz < -1e-15 {
+            -point.z / dz
+        } else {
+            std.f64.INFINITY
+        }
+        let t_exit = std.f64.max(0.0, t_exit)
+        let flight = if sigma_t > 0.0 {
+            let u = rng.unit()
+            -std.f64.ln(1.0 - u) / sigma_t
+        } else {
+            std.f64.INFINITY
+        }
+        if flight >= t_exit {
+            if !std.f64.is_finite(t_exit) {
+                walk.unresolved += weight
+                weight = 0.0
+                break
+            }
+            let top = dz > 0.0
+            let n_out = if top {
+                floki_math.vec3(0.0, 0.0, 1.0)
+            } else {
+                floki_math.vec3(0.0, 0.0, -1.0)
+            }
+            let z = if top { slab.thickness } else { 0.0 }
+            point = floki_math.vec3(point.x, point.y, z)
+            let cos_i = dir.dot(n_out)
+            if cos_i <= 0.0 {
+                walk.unresolved += weight
+                weight = 0.0
+                break
+            }
+            let f_exit = surface.exit_fresnel(std.f64.clamp(cos_i, 0.0, 1.0))?
+            if f_exit >= 1.0 {
+                dir = sss_reflect(dir, n_out)
+            } else {
+                let choose = rng.unit()
+                if choose < f_exit {
+                    dir = sss_reflect(dir, n_out)
+                } else {
+                    if top { walk.reflected += weight } else { walk.transmitted += weight }
+                    weight = 0.0
+                }
+            }
+        } else {
+            point = point.add(dir.scale(flight))
+            let z = std.f64.clamp(point.z, 0.0, slab.thickness)
+            point = floki_math.vec3(point.x, point.y, z)
+            let old = weight
+            walk.absorbed += old * (1.0 - albedo)
+            weight = old * albedo
+            if !(weight > 0.0) { break }
+            let u1 = rng.unit()
+            let u2 = rng.unit()
+            dir = sss_scatter_direction(medium.g, dir, u1, u2)
+        }
+    }
+    if weight > 0.0 { walk.unresolved += weight }
+    walk
+}
+
+/// Trace one deterministic seeded ray through a closed analytic sphere. The
+/// origin must lie outside or on the sphere; a miss or tangent ray returns the
+/// zero outcome. Each RGB channel runs an independent scalar random walk with
+/// its own extinction sigma_t, sharing the seed mixed by channel index. Rough
+/// entry splits energy into accumulated Fresnel reflection and a weighted
+/// refracted path; interior free flight samples exp(-sigma_t t); collisions
+/// multiply throughput by albedo = sigma_s / sigma_t and redirect by the
+/// Henyey-Greenstein phase function. Smooth interior exits use Snell
+/// refraction with Fresnel probability and total internal reflection. Energy
+/// is accounted as reflected + transmitted + absorbed + unresolved = 1 per
+/// channel. Invalid inputs fail with FlokiError.Invalid field
+/// "cinema_core.sss_medium", "cinema_core.sss_sphere",
+/// "cinema_core.sss_interface", "cinema_core.sss_ray",
+/// "cinema_core.sss_origin" or "cinema_core.sss_events".
+pub fn trace_sphere_ray(medium: SubsurfaceMedium, sphere: SubsurfaceSphere,
+    surface: SubsurfaceInterface, origin: floki_math.Vec3, direction: floki_math.Vec3,
+    seed: u64, max_events: u64) -> SubsurfaceOutcome fails { floki_core.FlokiError } {
+    medium.validate()?
+    sphere.validate()?
+    surface.validate()?
+    sss_check_events(max_events)?
+    let dir = sss_unit_direction(direction)?
+    if !origin.is_finite() { fail .Invalid { field: "cinema_core.sss_ray" } }
+    let oc = origin.sub(sphere.center)
+    if oc.length() < sphere.radius - 1e-12 {
+        fail .Invalid { field: "cinema_core.sss_origin" }
+    }
+    let crossing = sphere_ray_crossing(sphere, origin, dir)?
+    let .Some(hit) = crossing else {
+        return SubsurfaceOutcome {
+            reflected: SSS_OUT_ZERO, transmitted: SSS_OUT_ZERO,
+            absorbed: SSS_OUT_ZERO, unresolved: SSS_OUT_ZERO,
+        }
+    }
+    if hit.entry < -1e-9 {
+        return SubsurfaceOutcome {
+            reflected: SSS_OUT_ZERO, transmitted: SSS_OUT_ZERO,
+            absorbed: SSS_OUT_ZERO, unresolved: SSS_OUT_ZERO,
+        }
+    }
+    let entry_t = std.f64.max(hit.entry, 0.0)
+    let entry = origin.add(dir.scale(entry_t))
+    let normal_raw = entry.sub(sphere.center)
+    let normal_len = normal_raw.length()
+    if !(normal_len > 1e-12) { fail .Invalid { field: "cinema_core.sss_origin" } }
+    let normal = normal_raw.scale(1.0 / normal_len)
+    if dir.dot(normal) >= -1e-12 {
+        return SubsurfaceOutcome {
+            reflected: SSS_OUT_ZERO, transmitted: SSS_OUT_ZERO,
+            absorbed: SSS_OUT_ZERO, unresolved: SSS_OUT_ZERO,
+        }
+    }
+    let refl: [f64; 3] = [0.0, 0.0, 0.0]
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let absorb: [f64; 3] = [0.0, 0.0, 0.0]
+    let remain: [f64; 3] = [0.0, 0.0, 0.0]
+    for channel in 0..3u64 {
+        let walk = sss_sphere_channel(medium, sphere, surface, entry, normal, dir,
+            channel, sss_mix(seed, channel + 1u64), max_events)?
+        refl[channel] = walk.reflected
+        trans[channel] = walk.transmitted
+        absorb[channel] = walk.absorbed
+        remain[channel] = walk.unresolved
+    }
+    SubsurfaceOutcome {
+        reflected: floki_math.vec3(refl[0], refl[1], refl[2]),
+        transmitted: floki_math.vec3(trans[0], trans[1], trans[2]),
+        absorbed: floki_math.vec3(absorb[0], absorb[1], absorb[2]),
+        unresolved: floki_math.vec3(remain[0], remain[1], remain[2]),
+    }
+}
+
+/// Average trace_sphere_ray over deterministic samples in 1..=65536. Sample
+/// index s mixes the caller seed with s before the channel mix, so each sample
+/// and channel owns a deterministic stream. Returns the mean energy outcome;
+/// the conservation identity holds in the mean within 1e-9. Invalid samples
+/// fail with FlokiError.Invalid field "cinema_core.sss_samples".
+pub fn trace_sphere(medium: SubsurfaceMedium, sphere: SubsurfaceSphere,
+    surface: SubsurfaceInterface, origin: floki_math.Vec3, direction: floki_math.Vec3,
+    seed: u64, samples: u64, max_events: u64) -> SubsurfaceOutcome
+    fails { floki_core.FlokiError } {
+    medium.validate()?
+    sphere.validate()?
+    surface.validate()?
+    sss_check_samples(samples)?
+    sss_check_events(max_events)?
+    let _ = sss_unit_direction(direction)?
+    if !origin.is_finite() { fail .Invalid { field: "cinema_core.sss_ray" } }
+    let refl: [f64; 3] = [0.0, 0.0, 0.0]
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let absorb: [f64; 3] = [0.0, 0.0, 0.0]
+    let remain: [f64; 3] = [0.0, 0.0, 0.0]
+    for sample in 0..samples {
+        let sample_seed = sss_mix(seed, sample)
+        let out = trace_sphere_ray(medium, sphere, surface, origin, direction,
+            sample_seed, max_events)?
+        refl[0] += out.reflected.x
+        refl[1] += out.reflected.y
+        refl[2] += out.reflected.z
+        trans[0] += out.transmitted.x
+        trans[1] += out.transmitted.y
+        trans[2] += out.transmitted.z
+        absorb[0] += out.absorbed.x
+        absorb[1] += out.absorbed.y
+        absorb[2] += out.absorbed.z
+        remain[0] += out.unresolved.x
+        remain[1] += out.unresolved.y
+        remain[2] += out.unresolved.z
+    }
+    let inv = 1.0 / samples.to_f64()
+    SubsurfaceOutcome {
+        reflected: floki_math.vec3(refl[0] * inv, refl[1] * inv, refl[2] * inv),
+        transmitted: floki_math.vec3(trans[0] * inv, trans[1] * inv, trans[2] * inv),
+        absorbed: floki_math.vec3(absorb[0] * inv, absorb[1] * inv, absorb[2] * inv),
+        unresolved: floki_math.vec3(remain[0] * inv, remain[1] * inv, remain[2] * inv),
+    }
+}
+
+/// Trace one deterministic seeded ray into a planar slab at local top z =
+/// thickness. direction must point into the slab (direction.z < 0); direction
+/// is normalized before transport. Rough entry uses the top normal, interior
+/// free flights and Henyey-Greenstein scattering follow the medium, and smooth
+/// Fresnel exits with total internal reflection occur at both planes. Escapes
+/// through the top count as reflected and escapes through the bottom count as
+/// transmitted. Invalid inputs fail with FlokiError.Invalid fields
+/// "cinema_core.sss_medium", "cinema_core.sss_slab",
+/// "cinema_core.sss_interface", "cinema_core.sss_ray" or
+/// "cinema_core.sss_events".
+pub fn trace_slab_ray(medium: SubsurfaceMedium, slab: SubsurfaceSlab,
+    surface: SubsurfaceInterface, direction: floki_math.Vec3, seed: u64, max_events: u64)
+    -> SubsurfaceOutcome fails { floki_core.FlokiError } {
+    medium.validate()?
+    slab.validate()?
+    surface.validate()?
+    sss_check_events(max_events)?
+    let dir = sss_unit_direction(direction)?
+    if !(dir.z < 0.0) { fail .Invalid { field: "cinema_core.sss_ray" } }
+    let refl: [f64; 3] = [0.0, 0.0, 0.0]
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let absorb: [f64; 3] = [0.0, 0.0, 0.0]
+    let remain: [f64; 3] = [0.0, 0.0, 0.0]
+    for channel in 0..3u64 {
+        let walk = sss_slab_channel(medium, slab, surface, dir, channel,
+            sss_mix(seed, channel + 1u64), max_events)?
+        refl[channel] = walk.reflected
+        trans[channel] = walk.transmitted
+        absorb[channel] = walk.absorbed
+        remain[channel] = walk.unresolved
+    }
+    SubsurfaceOutcome {
+        reflected: floki_math.vec3(refl[0], refl[1], refl[2]),
+        transmitted: floki_math.vec3(trans[0], trans[1], trans[2]),
+        absorbed: floki_math.vec3(absorb[0], absorb[1], absorb[2]),
+        unresolved: floki_math.vec3(remain[0], remain[1], remain[2]),
+    }
+}
+
+/// Average trace_slab_ray over deterministic samples in 1..=65536. The seed
+/// derivation, energy accounting and tolerances match trace_sphere.
+pub fn trace_slab(medium: SubsurfaceMedium, slab: SubsurfaceSlab,
+    surface: SubsurfaceInterface, direction: floki_math.Vec3, seed: u64, samples: u64,
+    max_events: u64) -> SubsurfaceOutcome fails { floki_core.FlokiError } {
+    medium.validate()?
+    slab.validate()?
+    surface.validate()?
+    sss_check_samples(samples)?
+    sss_check_events(max_events)?
+    let dir = sss_unit_direction(direction)?
+    if !(dir.z < 0.0) { fail .Invalid { field: "cinema_core.sss_ray" } }
+    let refl: [f64; 3] = [0.0, 0.0, 0.0]
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let absorb: [f64; 3] = [0.0, 0.0, 0.0]
+    let remain: [f64; 3] = [0.0, 0.0, 0.0]
+    for sample in 0..samples {
+        let sample_seed = sss_mix(seed, sample)
+        let out = trace_slab_ray(medium, slab, surface, dir, sample_seed, max_events)?
+        refl[0] += out.reflected.x
+        refl[1] += out.reflected.y
+        refl[2] += out.reflected.z
+        trans[0] += out.transmitted.x
+        trans[1] += out.transmitted.y
+        trans[2] += out.transmitted.z
+        absorb[0] += out.absorbed.x
+        absorb[1] += out.absorbed.y
+        absorb[2] += out.absorbed.z
+        remain[0] += out.unresolved.x
+        remain[1] += out.unresolved.y
+        remain[2] += out.unresolved.z
+    }
+    let inv = 1.0 / samples.to_f64()
+    SubsurfaceOutcome {
+        reflected: floki_math.vec3(refl[0] * inv, refl[1] * inv, refl[2] * inv),
+        transmitted: floki_math.vec3(trans[0] * inv, trans[1] * inv, trans[2] * inv),
+        absorbed: floki_math.vec3(absorb[0] * inv, absorb[1] * inv, absorb[2] * inv),
+        unresolved: floki_math.vec3(remain[0] * inv, remain[1] * inv, remain[2] * inv),
+    }
+}

@@ -2,7 +2,7 @@
 
 [`floki_gpu.apple_probe.query`](../pkg/gpu/apple_query.blood) traces the same [triangle frames and rays](../pkg/gpu/vk_query_scene.blood) as the [Vulkan](vulkan-query.md) and [DXR](dxr-query.md) paths. The implementation uses one Slang program, one primitive acceleration structure per frame and one instance structure over it. It reports measured nearest hits and misses only after checking every row against the [double-precision reference](../pkg/gpu/vk_query_reference.blood).
 
-The CPU and offline checks cover Blood 0.0.26, generated Metal source, reflection and the host ABI. Apple compiler acceptance, SDK linkage and physical traversal remain open.
+The CPU and offline checks cover Blood 0.0.30, generated Metal source, reflection and the host ABI. Apple compiler acceptance, SDK linkage and physical traversal remain open.
 
 ## Emit and verify offline
 

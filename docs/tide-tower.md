@@ -92,7 +92,7 @@ Set `let events = floki_graph.tide_route()` and call `game.advance(180000000000,
 
 [Input tapes](../pkg/graph/game_replay.blood) accept up to 524,288 transitions and one hour of wall time. Use `TideGame.replay(game.input_bytes())?` to rebuild from inputs. Compare `state_bytes()` at equal cuts. It excludes presentation counts and transient handle values.
 
-Use [save version 2](../pkg/graph/game_save.blood) for new checkpoints. It stores a stable identity snapshot with the event tape, state, time and schema. Version 1 stores a tape and the state digest. `TideGame.load(bytes)?` returns a new world only after validation and replay. For migration, keep the old bytes, load them, save version 2 and compare state and tape after reopening the new slot. Keep an independent rollback slot until the replacement is durable. A digest detects corruption and does not authenticate a remote player.
+Saves use current schema version 2, which stores a stable identity snapshot with the event tape, state, time and schema. `TideGame.save` rejects every other version and `TideGame.load(bytes)?` accepts only schema 2 bytes, returning a new world only after validation and replay. Version 1 captures are rejected without migration. Keep an independent rollback slot with a current save until a replacement is durable. A digest detects corruption and does not authenticate a remote player.
 
 ## Reconcile a cooperative session
 
@@ -103,7 +103,7 @@ Create a [TideAuthority](../pkg/graph/game_authority.blood) with a fresh nonzero
 3. On equal timestamps the pilot goes first. A late transition applies at the last committed cut. It cannot change published history. For a temporary disconnection, keep the same host, retain unacknowledged packets and resume at the next cut. If holding a key while disconnected is unsafe, pause the host clock until the connection returns.
 4. Send a cut over a trusted channel. `client.reconcile(bytes)?` verifies the prior prefix, reconstructs the confirmed state, checks local acknowledgements and reapplies outstanding input. It returns the number of newly accepted local commands. Capture a new viewport after a correction. A new client can join the last confirmed cut when its seat has no pending commands. If a peer loses its outbox with commands in flight or the host changes, load a durable save and allocate a new epoch. Unconfirmed input from the old session must stay behind.
 
-A cut contains a complete version 2 checkpoint. It is intended for recovery and periodic reconciliation. Loading replays the event prefix. [Two-client tests](../pkg/graph/game_replica_tests.blood) exercise ordered and reversed delivery, time gaps, duplicate commands, recovery, capacity and migration in memory. Socket transport, authentication and measured network latency belong to the host.
+A cut contains a complete version 2 checkpoint. It is intended for recovery and periodic reconciliation. Loading replays the event prefix. [Two-client tests](../pkg/graph/game_replica_tests.blood) exercise ordered and reversed delivery, time gaps, duplicate commands, recovery, capacity and current save restore in memory. Socket transport, authentication and measured network latency belong to the host.
 
 ## Check the CPU contracts
 
@@ -113,4 +113,4 @@ blood --frozen check
 blood --frozen --read-only-store test pkg/graph pkg/render/tide_view_tests.blood
 ```
 
-[Cadence tests](../pkg/graph/game_cadence_tests.blood) compare 30000/1001 Hz, irregular 144 Hz and a batched route. Other tests cover [collision and recovery](../pkg/graph/game_recovery_tests.blood), [save migration and corruption](../pkg/graph/game_save_tests.blood), [moving obstacles](../pkg/graph/game_scene_tests.blood) and [presentation packets](../pkg/render/tide_view_tests.blood). Window focus, controller behavior, pacing and packaging on a physical client require a separate run.
+[Cadence tests](../pkg/graph/game_cadence_tests.blood) compare 30000/1001 Hz, irregular 144 Hz and a batched route. Other tests cover [collision and recovery](../pkg/graph/game_recovery_tests.blood), [current save restore, version 1 rejection and corruption](../pkg/graph/game_save_tests.blood), [moving obstacles](../pkg/graph/game_scene_tests.blood) and [presentation packets](../pkg/render/tide_view_tests.blood). Window focus, controller behavior, pacing and packaging on a physical client require a separate run.

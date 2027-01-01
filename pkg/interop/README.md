@@ -1,6 +1,8 @@
 # Interchange
 
-Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its exact stereo sample interval and resume an interrupted write.
+Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its exact stereo sample interval and resume an interrupted write. `MuxMovie` owns the validated stream, sample tables and PCM; `MovieMix` and `mux_movie(stream, mix)` in [mux.blood](mux.blood) are the generic helper that builds a movie from a drained `MuxStream` view, packet list, Annex B bytes and interleaved stereo 48 kHz float samples with an edit origin and file limit. `MovieMix` carries `first_frame`, `first_sample`, `samples` and `file_limit`; the view must carry the same `first_frame` and the mix origin must equal the view sample range start.
+
+`verify_mov(bytes)` in [container/mov.blood](container/mov.blood) strictly parses the QuickTime MOV profile written by `MuxMovie`: `ftyp`/`mdat`/`moov`, movie and track headers, `avc1`/`hvc1` (AVC/HEVC parameter-set boxes validated), `lpcm` version 2 (`chan`, 48 kHz stereo float32) sample descriptions, `stts`/`stss`/`stsc`/`stsz`/`stco` tables, sample layout and NAL length framing, edit-free clock consistency, exact interleaved `mdat` coverage and no gaps or overlaps. It returns typed `MovError` failures, the parsed `MovVideoTrack` and `MovAudioTrack` facts, and SHA-256 digests of the raw video sample payloads and audio PCM bytes. The [picture reader](container/picture.blood) validates each track's canonical decoder configuration against the parameter sets, extent and optional coded frame rate. It checks access unit and slice headers, picture order and IDR agreement with the sync table. Entropy-coded picture data and PCM samples remain undecoded.
 
 The [GLB](glb_world.blood) and [USDA](usda.blood) exporters accept the same room recipes. Both use [`floki_graph.world.build_room`](../graph/README.md#build-a-room) to place props and surfaces before conversion.
 
@@ -48,9 +50,9 @@ Use [`ExrCodec.inspect`](exr_reader.blood) to read the header and `decode_image`
 - Store UINT values in `ExrPlane.integers`. Keep object IDs in this array through masking so adjacent values above 2²⁴ stay distinct.
 - Set [`ExrColor.scene_linear(.AcesCg)`](exr_profile.blood) only for known linear AP1 samples. [`image.beauty(.AcesCg)`](exr.blood) requires a matching explicit color ID and floating R, G, B and A planes. It preserves associated values, including light at zero coverage. The [compositing guide](../../docs/compositing.md#connect-a-plate) shows how to pass them to the renderer.
 
-The original `encode` and `decode` API uses origin-zero ACEScg RGBA HALF files with AP1 chromaticities. Legacy files can lack a color ID. The typed reader preserves that absence. Neither API performs a color conversion.
+The `encode` and `decode` API uses origin-zero ACEScg RGBA HALF files with an explicit scene-linear ACEScg profile ID and AP1 chromaticities. Neither API performs a color conversion. `header` and `decode` reject pre-profile AP1 files that lack a color ID with `Unsupported`; the generic typed reader (`inspect` and `decode_image`) preserves the absent profile as metadata, and `decode_aov` and `beauty` require the explicit profile. `ExrCodec.decode_ap1_offline` is an explicit offline migration helper for those pre-profile RGBA HALF files; it is never the default header, decode or beauty path.
 
-Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tests.blood pkg/interop/exr_malformed_tests.blood` to check the legacy layout, mixed samples and invalid files.
+Run `blood --frozen test pkg/interop/exr_tests.blood pkg/interop/exr_profile_tests.blood pkg/interop/exr_malformed_tests.blood` to check the canonical layout, explicit-profile rejection, the offline offline helper, mixed samples and invalid files.
 
 ## Offline asset exchange
 

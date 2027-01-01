@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. Direct imports use `source: .Blood`. All 30 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 45 workspace packages, 35 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 191 direct dependency grants and runs 13 negative controls.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -12,13 +12,14 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.26. The [lock](../package
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Core](../pkg/core/package.blood), [Ink](../pkg/ink/package.blood) and [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
 | `verify` | [Clock tests](../pkg/verify/package.blood), [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) and [desktop tests](../pkg/desktop/package.blood) | Exercise clock arithmetic, FLIP group indexing, rounded buffer budgets and the desktop clock across arbitrary epoch offsets. Only test targets depend on this package. |
-| `html`, `crypto`, `jwt`, `ratelimit`, `image` | [Companion](../pkg/companion/package.blood) | Sealed markup, grants, budgets and pixel validation. Empty grants. |
-| `jsonrpc`, `mcp` | [CLI](../pkg/cli/package.blood) | Agent messages and catalog. Empty grants. |
-| `http`, `http.tls` | Companion | Clock, Fs, Net, Process, Random and Scheduler match the tagged manifests. CLI passes these capabilities plus Env and Stdio to Companion. The daemon runs no subprocesses. |
-| `tls`, `tls.io`, `schedule` | Companion | Fs for trust roots, Fs and Net for records, Clock for schedules. |
+| `html`, `crypto`, `jwt`, `ratelimit`, `image` | [Companion](../pkg/companion/package.blood) | Sealed markup, grants, budgets and pixel validation. Empty package grants. `jwt` depends on `crypto`; its signing and verification functions need the `crypto.Crypto` capability, and the Companion grant issuer supplies the `crypto.Unaudited` layer. |
+| `jsonrpc`, `mcp` | [CLI](../pkg/cli/package.blood) | Agent messages and catalog. Empty grants. The stdio MCP surface serves only the modern 2026-07-28 profile. |
+| `http`, `http.tls` | Companion | Clock, Fs, Net, Process, Random and Scheduler match the tagged manifests. TLS entry points also name the `tls.Tls` capability. CLI passes these capabilities plus Env and Stdio to Companion. The daemon runs no subprocesses. |
+| `tls`, `tls.io`, `schedule` | Companion | Fs for trust roots, Fs and Net for records, Clock for schedules. TLS server, handshake and stream operations need the `tls.Tls` capability. The CLI preview root supplies the `tls.Unaudited` layer and Companion opens `tls.Server` values through it. |
 | `watch`, `walk`, `git.config` | Companion via watch | Clock, Env and Fs for watch. Only Env and Fs reach walk. Both have upstream FFI declarations and zero C sources. The Git config parser has no capabilities. |
+| `zip` | [Game distribution](../pkg/cli/game/archive.blood) | Builds and reads the itch.io desktop ZIP in memory. Uses no host capabilities. The CLI owns filesystem access. |
 
-Companion also imports `verify` only in tests. The only transitive workspace grant is `watch -> walk`. The [DAG check](../pkg/cli/dag_manifest.blood) rejects Process propagation beyond the two HTTP packages and CLI's Companion edge. The [source inventory](../pkg/cli/source_audit.blood) pins the exact manifests and lock. Blood's cryptography, WebSocket handshake and TLS remain unaudited pre-alpha facilities for private experiments.
+Companion also imports `verify` only in tests. The only transitive workspace grant is `watch -> walk`. The [DAG check](../pkg/cli/dag_manifest.blood) rejects Process propagation beyond the two HTTP packages and CLI's Companion edge. The [source inventory](../pkg/cli/source_audit.blood) pins the exact manifests and lock. Blood 0.0.30 gates TLS through `tls.Tls` and JWT cryptography through `crypto.Crypto`. Floki supplies the pre-alpha `tls.Unaudited` layer at the CLI preview root and `crypto.Unaudited` in the Companion grant issuer. Blood's cryptography, WebSocket handshake and TLS remain unaudited pre-alpha facilities for private experiments.
 
 [Ink](../pkg/ink/README.md) binds both words of a scoped [core](../pkg/core/README.md) identifier to a [visibility](../pkg/visibility/README.md) chart. Its [manifest](../pkg/ink/package.blood) grants no host capabilities. Visibility remains independent of core, and the surface binding uses the existing 32-byte depth tag.
 
@@ -29,6 +30,38 @@ Companion also imports `verify` only in tests. The only transitive workspace gra
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** Floki's audio mixer stays local for 48 kHz studio mixes, BS.1770 metering and zero-I/O memory operation, leaving file access to host entries. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
 
+### Game player and trusted projects
+
+The [player](../pkg/player/package.blood) depends only on `floki_core` and `floki_title`. It reads arguments, accepts terminal input and writes action logs and state traces with exactly Fs, Stdio and Env. The title package and the generated rules package have empty host capabilities. The CLI has no direct dependency on the player. The generated game executable links it.
+
+Run [project commands](../pkg/cli/game/commands.blood) only on trusted sources. The CLI can check a project, [run its plan entry](../pkg/cli/game/source.blood), [compile the executable](../pkg/cli/game/publish.blood) and [launch it](../pkg/cli/game/run.blood). These operations use the CLI's existing Process capability. A matching build receipt identifies the artifact. Review its source before running it. The [offline job policy](../pkg/cli/game/job_policy.blood) excludes all four operations from the queue and its MCP interface.
+
+### Generic host library
+
+The [host package](../pkg/host/package.blood) is the generic title runtime and desktop-host library with Fs, Stdio and Env capabilities. It declares no FFI symbols of its own, consumes the GPU platform-host contract, and opens no window or GPU frame. It hosts `TitleRuntime`, `DesktopHost`, `DesktopScene`, the HUD command stream, the 48 kHz audio ring, the verified `.fpak` loader, settings/save slots, telemetry, and the package-internal cross-OS `FpsHost`/`FpsControls` model. See [pkg/host/README.md](../pkg/host/README.md).
+
+### NPR rendering
+
+The [renderer](../pkg/render/package.blood) imports GPU record types without an FFI grant. [Frame preparation](../pkg/render/npr_pipeline.blood) validates the backend, extent and parallel draw arrays and repairs edited streams without device access. [CLI production](../pkg/cli/production.blood) owns the linear GPU session and the [Windows parity test](../pkg/cli/production_tests.blood) exercises its submission and readback path.
+
+### Physical film model
+
+The [film package](../pkg/film/package.blood) depends only on `floki_core` with `caps: []`. It owns the [scene, lens, volume and lighting](../pkg/film/scene.blood) and [material definitions](../pkg/film/material.blood). The [renderer](../pkg/render/package.blood) and [GPU package](../pkg/gpu/package.blood) both import it directly. These edges grant no FFI or host capabilities. The GPU package owns [strip and transfer planning](../pkg/gpu/film.blood) and [buffer packing](../pkg/gpu/film_rows.blood).
+
+### Film GPU library
+
+The [film_gpu package](../pkg/film_gpu/package.blood) is the Pure Blood generic film GPU session with `caps: []`. It provides the render-only `FilmGpuSession` and `FilmGpuHost` for `floki_ink.CompiledScene` opcode execution and RGBA8 readback (F1) plus visibility 3D BLAS/TLAS build, dispatch, sample and count readback and timing (F2) on Windows Direct3D 12. The generic HLSL kernels carry no show names or show-only passes, and the Metal ray-query visibility source is exposed through `floki_visibility`. The film GPU manifest grants `allow_ffi` on its existing `floki_gpu` dependency so the [Metal compiler checks](../pkg/film_gpu/metal/compile.blood) link the reviewed Objective-C runtime and Apple frameworks. The [Metal frame path](../pkg/film_gpu/metal/frame.blood) adds the typed `GPUStartTime` and `GPUEndTime` selectors to the [GPU manifest](../pkg/gpu/package.blood). Both return seconds after command completion. Frame execution uses copied uploads and bounded texture reads with no additional callbacks or raw memory access. The Windows session constructor remains separate. Direct dependencies are GPU, ink and visibility. See [pkg/film_gpu/README.md](../pkg/film_gpu/README.md).
+
+### Film direction library
+
+The [show package](../pkg/film_show/package.blood) has no host capabilities or FFI declarations. It depends only on the core, film, color and audio libraries. Scene descriptions and shutter instants cross this interface as typed values. The host owns the device lifecycle.
+
+### Film host library
+
+The [film host](../pkg/film_host/README.md) consumes `FilmShow`, `FilmParams` and exact shutter clocks from the direction library. It owns frame selection, the DXR painter, capture, cache identity, receipts and delivery. The host and the [verifier](../pkg/verify/README.md) declare `caps: [.Fs, .Stdio]`. Both read artifacts and emit reports. Only their tests request environment access. A consuming project grants the host file and terminal access directly and grants the verifier the same access through the host. This does not grant capabilities to the show.
+
+The host library does not request raw memory. Its empty FFI block admits local hardware tests. The Windows application supplies the device layer, but this cannot authorize raw memory inside a fetched dependency. Blood 0.0.30 rejects the current GPU dependency in an external device build. A local Windows device run uses NVENC, the [MOV muxer](../pkg/interop/README.md) and offline verification before publishing the movies and delivery records.
+
 ### Windows desktop host
 
 The [desktop package](../pkg/desktop/package.blood) is a separate application root with filesystem, argument and standard stream access. It imports the [package verification API](../pkg/verify/desktop.blood) and the [GPU service](../pkg/gpu/desktop/calls.blood). The system loader uses fixed DLL names and the System32 search flag. The Win32 and D3D11 calls use the reviewed indirect-call grant. No C or C++ source, import library, third-party SDK or external shader file is required. Review the [in-memory shader source](../pkg/gpu/desktop/shader.blood) and the runtime bytecode hashes with the driver and display trace. These stages serve the desktop player only.
@@ -37,7 +70,9 @@ The [desktop light](../pkg/gpu/desktop/lighting.blood) shares a single R32 typel
 
 The [surface functions](../pkg/gpu/desktop/materials.blood) compile into the same two SM5 stages. A [windowless inspection](../pkg/gpu/desktop/readback.blood) uses the same device, pipeline and shaders. Its additional context call is [CopyResource](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-copyresource), slot 47 in the Win64 D3D11 context. Only an explicit inspection creates a staging texture with CPU read access. Check the [mapped row pitch](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_mapped_subresource) before consuming the rows.
 
-The [optional WASAPI output](../pkg/gpu/desktop/audio.blood) resolves only `CoInitializeEx`, `CoUninitialize` and `CoCreateInstance` from the system copy of `ole32.dll`. The [typed calls](../pkg/gpu/desktop/audio_calls.blood) use the existing indirect-call grant. A thread owns its [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex), endpoint, client and render service for the entire session. Release them in reverse order. The [packet checks](../pkg/gpu/desktop/audio_tests.blood) cover CPU memory and rejection paths. Endpoint behavior and audible synchronization still require a device test.
+The [optional WASAPI output](../pkg/gpu/desktop/sound/audio.blood) resolves only `CoInitializeEx`, `CoUninitialize` and `CoCreateInstance` from the system copy of `ole32.dll`. The [typed calls](../pkg/gpu/desktop/sound/audio_calls.blood) use the existing indirect-call grant. A thread owns its [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex), endpoint, client and render service for the entire session. Release them in reverse order. The [packet checks](../pkg/gpu/desktop/sound/audio_tests.blood) cover CPU memory and rejection paths. Endpoint behavior and audible synchronization still require a device test.
+
+On macOS, the same audio host uses AudioToolbox AudioQueue output through [apple_audio_abi.blood](../pkg/gpu/desktop/sound/apple_audio_abi.blood) and [apple_audio.blood](../pkg/gpu/desktop/sound/apple_audio.blood). The [GPU manifest](../pkg/gpu/package.blood) links AudioToolbox and names the AudioQueue and dispatch semaphore symbols. The callback signals only a dispatch semaphore while the owner thread controls buffers, reset and close. The [checks](../pkg/gpu/desktop/sound/audio_tests.blood) use an injected fake service for the streaming engine. The [macOS device test](../pkg/gpu/desktop/sound/apple_audio_device_tests.blood) checks queue allocation, buffer release and disposal without playback. Audible synchronization requires a separate check.
 
 ### Vulkan compute calls
 
@@ -61,7 +96,7 @@ Check the emitted arm64 signatures, SDK linkage and real device behavior separat
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. All twelve historical native C, Objective-C, header, HLSL and Slang files (`pkg/gpu/mac/floki_metal.{h,m}`, `pkg/gpu/win/floki_d3d12.c`, `pkg/gpu/win/floki_nvenc_abi.h`, `pkg/gpu/win/floki_shaders.hlsl`, `pkg/gpu/vulkan/floki_vk_rt.{c,h}`, `pkg/gpu/vulkan/floki_vk_abi.h`, `pkg/gpu/vulkan/vk_device.h`, `pkg/gpu/vulkan/vk_geometry.h`, `pkg/gpu/vulkan/vk_rt_selftest.c` and `pkg/gpu/vulkan/floki_npr.slang`) have been retired from Git after completing the 107-case parity review across Vulkan (41), D3D12 (33) and Metal (33).
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) pins every workspace package manifest, `workspace.blood`, `package.lock`, `blood-lint.json`, licenses, documentation artwork, and the process-capable build script, and requires `only_blood_sources: true` with zero `legacy_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) checks 51 Git blob pins covering 45 package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, two licenses and the standalone shader builder. It checks documentation artwork separately and requires `only_blood_sources: true` with zero `native_source_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |
@@ -94,7 +129,7 @@ The historical 107-case parity comparator ([parity_plan.blood](../pkg/cli/parity
 
 ### Compare a replacement
 
-This historical procedure covered 107 cases before Floki retired its twelve native source files. Active `main` trees ship with `only_blood_sources: true` and `legacy_files: []`.
+This historical procedure covered 107 cases before Floki retired its twelve native source files. Active `main` trees ship with `only_blood_sources: true` and `native_source_files: []`.
 
 1. Keep the full UTF-8 output of `git ls-tree` byte for byte. Preserve line endings when transferring it between machines. The plan digest covers the compact Blood JSON encoding of the plan, including the listing digest, ordered source grants and cases. Use the printed digest directly.
 2. Run the existing binary and a distinct replacement build from the same reviewed inputs. Capture device identity, driver, runtime, toolchain, build flags, compiler output and relevant validation messages. Keep the fixed environment separate from the binary and the selected implementation.

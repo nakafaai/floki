@@ -1,0 +1,184 @@
+/// Render-only generic film GPU session: compiled ink scene execution,
+/// RGBA8 readback, visibility 3D and device timing without show-owned passes.
+namespace floki_film_gpu
+
+/// Host capability bundle for the pure Blood film GPU backend. Every OS call
+/// stays behind target guards so non-matching hosts prune unreachable imports.
+pub bundle FilmGpuHost = {
+    FilmGpuWinSys, FilmGpuWinMemCalls, FilmGpuWinComCalls,
+}
+
+@derive(Copy, Eq)
+priv enum FilmGpuState {
+    Empty
+    Dx(u64)
+}
+
+/// Linear render-only film GPU session confined to one thread. The session owns
+/// its device, command resources, render targets, cached pipelines and visibility
+/// attachments until `close`.
+pub linear struct FilmGpuSession {
+    priv state: FilmGpuState
+    pub backend: floki_gpu.Backend
+    pub width: u32
+    pub height: u32
+}
+
+/// GPU and host timestamps for the last timed exposure. Device timestamps measure
+/// actual device command buffers; the other clocks measure host calls and can
+/// overlap the device. Read once after draining the session.
+@derive(Copy, Eq)
+pub struct DeviceTiming {
+    pub gpu_ns: u64 = 0u64
+    pub submit_ns: u64 = 0u64
+    pub wait_ns: u64 = 0u64
+    pub readback_ns: u64 = 0u64
+    pub commands: u64 = 0u64
+}
+
+/// Hardware GPU timestamps for Pass 1 (3D visibility) and Pass 2 (vector scenes).
+@derive(Copy, Eq)
+pub struct Vis3dTiming {
+    pub pass1_ns: u64 = 0u64
+    pub pass2_ns: u64 = 0u64
+    pub rt_active: bool = false
+    pub tri_count: u64 = 0u64
+}
+
+priv fn dx_handle(s: FilmGpuSession) -> Option<u64> {
+    match s.state {
+        .Empty => .None,
+        .Dx(handle) => .Some(handle),
+    }
+}
+
+/// Open a render-only device session for `backend` and `(width, height)`.
+/// The extent must be at least 2 and even on both axes.
+pub fn FilmGpuSession.open(backend: floki_gpu.Backend, width: u32, height: u32)
+    -> FilmGpuSession needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    if backend != .D3D12Nvenc { fail .Unavailable }
+    if width < 2u32 || height < 2u32 || (width & 1u32) != 0u32 || (height & 1u32) != 0u32 {
+        fail .Driver { code: -1 }
+    }
+    let handle = win_gpu_create(width, height)
+    if handle == 0u64 { fail .Unavailable }
+    FilmGpuSession { state: .Dx(handle), backend, width, height }
+}
+
+/// Destroy the session and every owned device resource cleanly.
+pub fn FilmGpuSession.close(move s: FilmGpuSession) needs { std.Unsafe, FilmGpuHost } {
+    let FilmGpuSession { state, backend: _, width: _, height: _ } = move s
+    match state {
+        .Empty => {},
+        .Dx(handle) => win_gpu_destroy(handle),
+    }
+}
+
+priv fn validate_scene(s: FilmGpuSession, scene: floki_ink.CompiledScene)
+    -> () fails { floki_gpu.GpuError } {
+    if scene.width != s.width || scene.height != s.height { fail .Driver { code: -1 } }
+    if scene.surfs.is_empty() || scene.surfs.len() > 65536u64 { fail .Driver { code: -2 } }
+    if scene.surfs[0].width != s.width || scene.surfs[0].height != s.height {
+        fail .Driver { code: -1 }
+    }
+    for op in scene.ops {
+        if op.opcode > floki_ink.OP_CONTACT_AO { fail .Driver { code: -2 } }
+    }
+}
+
+priv fn validate_camera_feeds(ops: [floki_ink.GpuSceneOp], feeds: u32, bake_slot: u32)
+    -> () fails { floki_gpu.GpuError } {
+    let ready = feeds
+    for op in ops {
+        if op.opcode != floki_ink.OP_BLIT_PLATE && op.opcode != floki_ink.OP_SAVE_PLATE { continue }
+        if op.arg0 < floki_ink.VISIBILITY_PLATE_BASE { continue }
+        if op.arg0 >= floki_ink.MAX_GPU_PLATES { fail .Driver { code: -86 } }
+        let bit = 1u32 << (op.arg0 - floki_ink.VISIBILITY_PLATE_BASE)
+        if op.opcode == floki_ink.OP_SAVE_PLATE {
+            if op.arg0 == floki_ink.INLINE_PICTURE_SLOT { ready |= bit }
+            else if op.arg0 != bake_slot { fail .Driver { code: -86 } }
+        } else if (ready & bit) == 0u32 {
+            fail .Driver { code: -86 }
+        }
+    }
+}
+
+/// Execute a compiled ink scene and leave `surfs[0]` resident on the GPU.
+/// Every opcode from `OP_RASTER_BATCH` through `OP_CONTACT_AO` is recorded in
+/// source order on one command list.
+pub fn FilmGpuSession.submit_ink_scene(mut s: FilmGpuSession, scene: floki_ink.CompiledScene)
+    -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    validate_scene(s, scene)?
+    validate_camera_feeds(scene.ops.view_of(), 0u32, 0u32)?
+    let rc = win_gpu_exec_scene(
+        handle,
+        scene.surfs.view_of(),
+        scene.ops.view_of(),
+        scene.paths.view_of(),
+        scene.segments.view_of(),
+        scene.pixels.view_of(),
+        scene.tile_offsets.view_of(),
+        scene.tile_paths.view_of(),
+    )
+    if rc != 0i32 {
+        let _ = win_clear_visibility_3d(handle)
+        fail .Driver { code: rc }
+    }
+}
+
+/// Copy the resident RGBA8 render target into `dst`, which must hold exactly
+/// `width * height * 4` bytes.
+pub fn FilmGpuSession.readback_rgba(mut s: FilmGpuSession, mut dst: [u8])
+    -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let need = s.width.to_u64() * s.height.to_u64() * 4u64
+    if dst.len() != need { fail .Driver { code: -1 } }
+    let rc = win_readback_rgba(handle, mut dst)
+    if rc != 0i32 { fail .Driver { code: rc } }
+}
+
+/// Execute `scene` and return its final RGBA8 frame in `dst`.
+pub fn FilmGpuSession.render_ink_rgba(
+    mut s: FilmGpuSession, scene: floki_ink.CompiledScene, mut dst: [u8],
+) -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let need = s.width.to_u64() * s.height.to_u64() * 4u64
+    if dst.len() != need { fail .Driver { code: -1 } }
+    s.submit_ink_scene(scene)?
+    s.readback_rgba(mut dst)?
+}
+
+/// Start an exposure timing window. Reuses the drained session's query heap.
+pub fn FilmGpuSession.begin_timing(mut s: FilmGpuSession)
+    -> () needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let c: [u64; 5] = [0u64; 5]
+    let rc = win_gpu_timing(handle, 1i32, mut c)
+    if rc != 0i32 { fail .Driver { code: rc } }
+}
+
+/// Read GPU and host timings measured since `begin_timing`.
+pub fn FilmGpuSession.device_timing(s: FilmGpuSession)
+    -> DeviceTiming needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let c: [u64; 5] = [0u64; 5]
+    let rc = win_gpu_timing(handle, 0i32, mut c)
+    if rc != 0i32 { fail .Driver { code: rc } }
+    DeviceTiming { gpu_ns: c[0], submit_ns: c[1], wait_ns: c[2], readback_ns: c[3], commands: c[4] }
+}
+
+/// Read hardware GPU timestamps for Pass 1 visibility and Pass 2 vector scenes.
+pub fn FilmGpuSession.vis_timing(s: FilmGpuSession)
+    -> Vis3dTiming needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let c: [u64; 4] = [0u64; 4]
+    let rc = win_gpu_vis_timing(handle, mut c)
+    if rc != 0i32 { fail .Driver { code: rc } }
+    Vis3dTiming { pass1_ns: c[0], pass2_ns: c[1], rt_active: c[2] != 0u64, tri_count: c[3] }
+}

@@ -4,7 +4,7 @@ Start with the [prompt in Get started](../README.md#start-with-a-coding-agent) i
 
 ## 1. Can the workspace build?
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the standard library from the same release. Check the version before fetching the locked dependencies. If the repository is already open, start with `git rev-parse HEAD` in its root.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and the standard library from the same release. Check the version before fetching the locked dependencies. If the repository is already open, start with `git rev-parse HEAD` in its root.
 
 ```sh
 blood --json version
@@ -38,7 +38,7 @@ Use a temporary standard input and output connection. Set the working directory 
 ./floki daemon --stdio examples/room.json --name lab --read-only
 ```
 
-Send each line below to that process and read the matching reply before sending the next. The [session guide](agent-session.md#keep-a-session-warm) also covers clients that start with `initialize`.
+Send each line below to that process and read the matching reply before sending the next. The [session guide](agent-session.md#keep-a-session-warm) covers the required modern 2026-07-28 per-request metadata.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
