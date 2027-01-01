@@ -4,6 +4,8 @@
 
 ## Modules
 
+The generated workspace grants `floki_verify` file and terminal access. Both `floki_verify` and `floki_render` forward FFI authority to the GPU dependency. Neither declares native symbols or requires raw memory for its work.
+
 The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmExposure`. The host passes it directly to the [GPU transfer planner](../gpu/film.blood) for each strip.
 
 | Module | Responsibility |
