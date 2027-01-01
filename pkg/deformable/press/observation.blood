@@ -1,0 +1,177 @@
+namespace floki_deformable
+
+/// Per-tick measurements reconstructed from the full state and the nine solves.
+@derive(Eq, std.Show)
+pub struct PressObservation {
+    pub tick: u64
+    pub height_m: f64
+    pub platen_gap_m: f64
+    pub bottom_clearance_m: f64
+    pub top_clearance_m: f64
+    pub middle_m: f64
+    pub edge_m: f64
+    pub shoulder_m: f64
+    pub volume_ratio: f64
+    pub min_det_f: f64
+    pub max_block_residual: f64
+    pub alpha: f64
+}
+
+priv fn press_word(raw: [u8], i: u64) -> u64 { std.bytes.load_u32_le(raw, 4*i).to_u64() }
+priv fn press_number(raw: [u8], i: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(raw, 4*i)).to_f64()
+}
+
+priv fn press_vector(raw: [u8], i: u64) -> floki_math.Vec3 {
+    floki_math.vec3(press_number(raw,i), press_number(raw,i+1), press_number(raw,i+2))
+}
+
+// Reconstruct R*r and B^T*r in binary64, then multiply the uploaded
+// symmetric matrices by the observed device solutions. No factorization
+// or host time stepping is involved in this check.
+priv fn press_block_error(domain: [u8], row: [u8], group: u64) -> f64 fails { Error } {
+    let coarse = group == 8
+    let size = if coarse { 48u64 } else { 3 * press_word(domain,press_word(domain,3)+group) }
+    let base = if coarse { press_word(domain,6) } else { press_word(domain,5)+4656*group }
+    let offset = 2000+96*group
+    let rhs = Vec.new<f64>()
+    if coarse {
+        for p in 0..8 {
+            let center = press_vector(domain,press_word(domain,12)+4*p)
+            let force = floki_math.vec3(0.0,0.0,0.0)
+            let moment = force
+            let ptr = press_word(domain,13)+p
+            for j in press_word(domain,ptr)..press_word(domain,ptr+1) {
+                let v = press_word(domain,press_word(domain,14)+j)
+                let arm = press_vector(domain,press_word(domain,10)+4*v).sub(center)
+                let r = press_vector(row,1004+8*v)
+                force = force.add(r)
+                moment = moment.add(arm.cross(r))
+            }
+            for x in [force.x,force.y,force.z,moment.x,moment.y,moment.z] { rhs.push(x) }
+        }
+    } else {
+        for j in 0..size {
+            let v = press_word(domain,press_word(domain,4)+32*group+j/3)
+            rhs.push(press_number(row,1004+8*v+j%3))
+        }
+    }
+    let residual = 0.0
+    let magnitude = 0.0
+    for i in 0..size {
+        let sum = 0.0
+        for j in 0..size {
+            let k = schwarz_patch_index(std.num.max(i,j),std.num.min(i,j))
+            sum += press_number(domain,base+k)*press_number(row,offset+j)
+        }
+        let error = sum-rhs[i]
+        residual += error*error
+        magnitude += rhs[i]*rhs[i]
+    }
+    for k in size..96 {
+        if press_word(row,offset+k) != 0 { fail .InvalidParam { field: "press.solution_padding" } }
+    }
+    // Both levels must satisfy the measured right hand side. A small
+    // absolute allowance handles unloaded systems and cancellation.
+    let scale = std.f64.sqrt(magnitude)
+    let norm = std.f64.sqrt(residual)
+    if !std.f64.is_finite(norm) || norm > 1e-5 + 0.001*scale {
+        fail .InvalidParam { field: "press.block_residual" }
+    }
+    norm / (0.01+scale)
+}
+
+priv fn press_correction(domain: [u8], row: [u8], v: u64) -> floki_math.Vec3 {
+    let p = press_word(domain,press_word(domain,11)+v)
+    let center = press_vector(domain,press_word(domain,12)+4*p)
+    let arm = press_vector(domain,press_word(domain,10)+4*v).sub(center)
+    let rigid = 2000+8*96+6*p
+    let z = press_vector(row,rigid).add(press_vector(row,rigid+3).cross(arm))
+    let ptr = press_word(domain,7)+v
+    for k in press_word(domain,ptr)..press_word(domain,ptr+1) {
+        let group = press_word(domain,press_word(domain,8)+k)
+        let local = press_word(domain,press_word(domain,9)+k)
+        z = z.add(press_vector(row,2000+96*group+3*local))
+    }
+    z
+}
+
+priv fn press_invariants(body: PressSolid, row: [u8], tick: u64, residual: f64, planes: PressPlaten)
+    -> PressObservation fails { Error } {
+    let minimum = 1e30
+    let volume = 0.0
+    for i in 0..body.tets.len() {
+        let t = body.tets[i]
+        let origin = press_vector(row,8*t.n0)
+        let a = press_vector(row,8*t.n1).sub(origin)
+        let b = press_vector(row,8*t.n2).sub(origin)
+        let c = press_vector(row,8*t.n3).sub(origin)
+        let j = a.dot(b.cross(c))*t.dm_inv.det()
+        if !(j > 0.0) || !std.f64.is_finite(j) { fail .InvertedTet { tet_idx: i, det_f: j } }
+        minimum = std.f64.min(minimum,j)
+        volume += j*t.rest_volume
+    }
+    let low = 1e30
+    let high = -1e30
+    let left = [1e30f64; 5]
+    let right = [-1e30f64; 5]
+    for v in 0..125 {
+        let layer = (v/5)%5
+        let x = press_vector(row,8*v)
+        low = std.f64.min(low,x.y)
+        high = std.f64.max(high,x.y)
+        left[layer] = std.f64.min(left[layer],x.x)
+        right[layer] = std.f64.max(right[layer],x.x)
+    }
+    // Measure both sides against the binary32 coordinates in the drive.
+    // Keep height independent of the contact margin and reject touch or crossing.
+    let bottom = planes.bottom_m.to_f32().to_f64()
+    let top = planes.top_m.to_f32().to_f64()
+    if !std.f64.is_finite(bottom) || !std.f64.is_finite(top) || low <= bottom || high >= top {
+        fail .SolverDiverged { step: tick }
+    }
+    PressObservation {
+        tick, height_m: high-low, volume_ratio: volume/body.volume, min_det_f: minimum,
+        platen_gap_m: top - bottom, bottom_clearance_m: low - bottom, top_clearance_m: top - high,
+        middle_m: right[2]-left[2], edge_m: std.f64.max(right[0]-left[0],right[4]-left[4]),
+        shoulder_m: std.f64.min(right[1]-left[1],right[3]-left[3]),
+        max_block_residual: residual, alpha: press_number(row,7),
+    }
+}
+
+/// Independently inspect a verified, complete 125-node specimen receipt.
+/// The caller first checks the backend completion, pins and skin with SolverPlan.verify.
+pub fn PressSolid.observe(body: PressSolid, history: [u8], path: [PressPlaten]) -> Vec<PressObservation> fails { Error } {
+    if body.node_count() != 125 || body.cell_count() != 320 || body.skin_count() != 8 ||
+        press_word(body.domain.view_of(),1) != 8 || path.is_empty() || path.len() > PRESS_MAX_TICKS ||
+        history.len() != path.len()*11584 { fail .InvalidParam { field: "press.history" } }
+    let domain = body.domain.view_of()
+    let results = Vec.with_capacity<PressObservation>(path.len())
+    for i in 0..path.len() {
+        let row = history[i*11584..(i+1)*11584]
+        for k in 0..2896 {
+            if !std.f64.is_finite(press_number(row,k)) { fail .NonFinite { field: "press.history" } }
+        }
+        let alpha = press_number(row,7)
+        if alpha < 0.0 || alpha > 1.0 { fail .SolverDiverged { step: i+1 } }
+        let residual = 0.0
+        for group in 0..9 {
+            residual = std.f64.max(residual,press_block_error(domain,row,group)?)
+        }
+        for v in 0..125 {
+            let x = press_vector(row,8*v)
+            let last = if i == 0 { body.nodes[v] } else { press_vector(history,(i-1)*2896+8*v) }
+            let speed = press_vector(row,8*v+4)
+            let trial = press_vector(row,1000+8*v)
+            let expected = trial.add(press_correction(domain,row,v).scale(alpha))
+            if press_word(row,8*v+3) != i+1 || press_number(row,8*v+7) != alpha ||
+                press_number(row,1003+8*v) != 0.0 || press_number(row,1007+8*v) != (i+1).to_f64() ||
+                !(x.y > path[i].bottom_m && x.y < path[i].top_m) ||
+                x.sub(expected).length() > 1e-6 || x.sub(last).sub(speed.scale(PRESS_DT)).length() > 1e-6 {
+                fail .SolverDiverged { step: i+1 }
+            }
+        }
+        results.push(press_invariants(body, row, i + 1, residual, path[i])?)
+    }
+    results
+}

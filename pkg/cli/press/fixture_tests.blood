@@ -1,0 +1,148 @@
+namespace floki_cli
+
+priv fn volume_budget() -> floki_gpu.Budget {
+    floki_gpu.Budget { limit_bytes: 16777216, current_bytes: 0, reserve_bytes: 0 }
+}
+
+priv fn volume_specimen() -> floki_deformable.PressSolid fails { floki_deformable.Error } {
+    let shape = floki_deformable.FiniteCellSurface.box(floki_math.vec3(0.0,0.0,0.0), floki_math.vec3(0.2,0.2,0.2))?
+    let grid = floki_deformable.FiniteCellLattice.cover(shape, 0.05, 1, 4)?
+    let mesh = floki_deformable.FiniteCellGpuMesh.build(shape, grid, 1000.0)?
+    let gel = floki_deformable.TetMaterial {
+        youngs_modulus_pa: 60000.0, poissons_ratio: 0.4994, density_kg_m3: 1000.0, damping_per_s: 0.0,
+    }
+    floki_deformable.PressSolid.embed(mesh, gel, 8.0)?
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum VolumeTrial { SpecimenHeight, PlatenGap }
+
+priv fn volume_stroke(trial: VolumeTrial = .SpecimenHeight) -> Vec<floki_deformable.PressPlaten> {
+    let path = Vec.new<floki_deformable.PressPlaten>()
+    // The gap trial records the initial 200 mm position before the 48 closing ticks.
+    let first = if trial == .PlatenGap { 0u64 } else { 1u64 }
+    for tick in first..=100 {
+        let down = std.num.min(48u64, std.num.min(tick, 100u64 - tick))
+        let t = down.to_f64() / 48.0
+        // Cubic Hermite interpolation with stationary endpoints.
+        let fraction = 3.0 * t * t - 2.0 * t * t * t
+        let planes: floki_deformable.PressPlaten = match trial {
+            .SpecimenHeight => floki_deformable.PressPlaten { bottom_m: -0.001, top_m: 0.201 - 0.148 * fraction },
+            .PlatenGap => floki_deformable.PressPlaten { bottom_m: 0.0, top_m: 0.2 - 0.15 * fraction },
+        }
+        path.push(planes)
+    }
+    path
+}
+
+priv fn volume_request(target: floki_pass.ShaderTarget, trial: VolumeTrial = .SpecimenHeight)
+    -> floki_gpu.SolverPress fails { floki_deformable.Error } {
+    let source = if target == .Dxil { floki_deformable.press_hlsl_source() } else { floki_deformable.press_metal_source() }
+    let body = volume_specimen()?
+    let margin_m: f64 = if trial == .PlatenGap { 0.001 } else { 0.002 }
+    let floki_deformable.PressUpload { drive, rest, cells, corners, domain, surface, state } =
+        body.upload(volume_stroke(trial).view_of(), floki_deformable.PressOptions { sweeps: 24, margin_m })?
+    floki_gpu.SolverPress { source, drive, rest, cells, corners, domain, surface, state }
+}
+
+// Compare the encoded gap series to an independent interpolation of the
+// two commanded endpoints. Even a one-bit change at the hold must fail.
+priv fn volume_gap_drive(drive: [u8]) -> bool {
+    if drive.len() != 101 * 64 { return false }
+    for i in 0..101 {
+        let row = drive[64 * i..64 * i + 64]
+        let remaining = if i < 48 { 48 - i } else if i > 52 { i - 52 } else { 0u64 }
+        let u = remaining.to_f64() / 48.0
+        let expected = 0.05 + 0.15 * (u * u * (3.0 - 2.0 * u))
+        if std.bytes.load_u32_le(row, 40) != 0 ||
+            std.bytes.load_u32_le(row, 44) != expected.to_f32().to_bits() ||
+            std.bytes.load_u32_le(row, 48) != 0.001f32.to_bits() { return false }
+    }
+    true
+}
+
+test "the platen gap follows 200 to 50 mm independently of the specimen height" {
+    for target in [floki_pass.ShaderTarget.Dxil, .MetalSource] {
+        let request = volume_request(target, .PlatenGap)?
+        assert volume_gap_drive(request.drive.view_of())
+        let wrong = request.drive.clone()
+        wrong[50 * 64 + 44] ^= 1
+        assert !volume_gap_drive(wrong.view_of())
+        wrong.put_u32_le(50 * 64 + 44, 0.054f32.to_bits())
+        assert !volume_gap_drive(wrong.view_of())
+        let plan = floki_gpu.solver_press(target, move request, volume_budget())?
+        plan.validate(volume_budget())?
+        assert plan.dispatch_count() == 303 && plan.outputs().len() == 404
+        assert plan.outputs()[403].after == 302
+    }
+}
+
+test "the embedded volume stroke seals every row and all three programs on both backends" {
+    let budget = volume_budget()
+    for target in [floki_pass.ShaderTarget.Dxil, .MetalSource] {
+        let request = volume_request(target)?
+        let plan = floki_gpu.solver_press(target, move request, budget)?
+        plan.validate(budget)?
+        assert plan.dispatch_count() == 300 && plan.kernels().len() == 3
+        assert plan.outputs().len() == 400 && plan.outputs()[399].after == 299
+        for i in 0..100 {
+            let offset = 11584*i
+            for j in 0..4 {
+                let part = plan.outputs()[4*i+j]
+                assert part.after == 3*i+2 && part.offset == offset
+                offset += part.bytes
+            }
+            assert offset == 11584*(i+1)
+        }
+        assert plan.committed_bytes() < budget.limit_bytes
+        let short = floki_gpu.Budget { limit_bytes: plan.committed_bytes()-1, current_bytes: 0, reserve_bytes: 0 }
+        assert (try plan.validate(short)).err() is .Some(.Budget)
+        let bad = volume_request(target)?
+        bad.source.push(" ")
+        assert (try floki_gpu.solver_press(target, move bad, budget)).err() == .Some(.Source)
+        for change in 0..7 {
+            let input = volume_request(target)?
+            if change == 0 { input.drive[49*64] = 49 }
+            if change == 1 { input.domain[64] ^= 1 }
+            if change == 2 { input.cells[0] ^= 1 }
+            if change == 3 { input.corners[0] ^= 1 }
+            if change == 4 { input.state[12] = 1 }
+            if change == 5 { input.surface[3] ^= 1 }
+            if change == 6 { input.drive.put_u32_le(49*64+44,0.0f32.to_bits()) }
+            assert (try floki_gpu.solver_press(target, move input, budget)).err() == .Some(.Input)
+        }
+    }
+}
+
+test "the Direct3D and Metal plans expose identical press histories for each drive" {
+    for trial in [VolumeTrial.SpecimenHeight, .PlatenGap] {
+        let dx = floki_gpu.solver_press(.Dxil, volume_request(.Dxil, trial)?, volume_budget())?
+        let metal = floki_gpu.solver_press(.MetalSource, volume_request(.MetalSource, trial)?, volume_budget())?
+        assert dx.kernels() == metal.kernels()
+        assert dx.outputs() == metal.outputs()
+        assert dx.committed_bytes() == metal.committed_bytes()
+        assert dx.dispatch_count() == metal.dispatch_count()
+        assert dx.digest() != metal.digest()
+    }
+}
+
+@target(os: "windows")
+test "the offline DXIL compiler matches the press bindings before device access" {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { floki_gpu.DxProbeWindows, floki_gpu.DxSolverCalls, floki_gpu.DxFrameCompiler,
+            floki_gpu.DxQueryCalls, floki_gpu.DxComCalls } {
+            let plan = floki_gpu.solver_press(.Dxil, volume_request(.Dxil)?, volume_budget())?
+            let programs = plan.inspect_dxil(volume_budget()) catch {
+                failure => {
+                    output("press compiler $failure")?
+                    fail move failure
+                },
+            }
+            assert programs.len() == 3
+            for i in 0..3 {
+                assert programs[i].entry == plan.kernels()[i].entry()
+                output("press ${programs[i].entry} ${programs[i].artifact_digest}")?
+            }
+        }
+    }
+}

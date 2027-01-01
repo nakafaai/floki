@@ -1,0 +1,134 @@
+namespace floki_deformable
+
+priv fn checked_grid_patches() -> SchwarzGpuBuffers fails { Error } {
+    let (positions, edges, system, _) = reference_grid_system()?
+    let plan = schwarz_partition(positions.view_of(), edges.view_of(), 32)?
+    SchwarzPreconditioner.build(move plan, system, positions.view_of())?.pack_gpu()?
+}
+
+test "a shifted member, duplicate owner and reversed patch interval are invalid even in range" {
+    let a = checked_grid_patches()?
+    a.validate()?
+    let original = a.membership_local[0]
+    a.membership_local[0] = (original + 1) % a.patch_sizes[a.membership_patch[0]]
+    assert (try a.validate()).is_err()
+    a.membership_local[0] = original
+    let core = a.owned_nodes[1]
+    a.owned_nodes[1] = a.owned_nodes[0]
+    assert (try a.validate()).is_err()
+    a.owned_nodes[1] = core
+    let limit = a.owned_ptr[2]
+    a.owned_ptr[2] = 0xffff_ffffu32
+    assert (try a.validate()).is_err()
+    a.owned_ptr[2] = limit
+    a.validate()?
+    a.membership_ptr[1] = 0
+    assert (try a.validate()).is_err()
+}
+
+test "joint buffer validation rejects invalid pivots, stray padding and misdirected local indices" {
+    let a = checked_grid_patches()?
+    let original = a.patch_matrix[0]
+    a.patch_matrix[0] = 0.0f32
+    assert (try a.validate()).is_err()
+    a.patch_matrix[0] = original
+    let n = a.node_count.to_u64()
+    assert a.owned_ptr.len() > a.patch_count.to_u64() + 1
+    a.owned_ptr[a.patch_count.to_u64() + 1] = 17
+    assert (try a.validate()).is_err()
+    a.owned_ptr[a.patch_count.to_u64() + 1] = 0
+    a.node_positions[3] = 1.0f32
+    assert (try a.validate()).is_err()
+    a.node_positions[3] = 0.0f32
+    a.coarse_matrix[SCHWARZ_PATCH_PACKED_WORDS - 1] = 1.0f32
+    assert (try a.validate()).is_err()
+    a.coarse_matrix[SCHWARZ_PATCH_PACKED_WORDS - 1] = 0.0f32
+    a.validate()?
+    a.patch_nodes[0] = n.to_u32()
+    assert (try a.validate()).is_err()
+}
+
+test "positive diagonals alone cannot admit indefinite or numerically singular packed blocks" {
+    let gpu = checked_grid_patches()?
+    // Isolate a leading two by two block in both levels.
+    for coarse in [false, true] {
+        let block = Vec.filled<f32>(SCHWARZ_PATCH_PACKED_WORDS, 0.0f32)
+        let n = if coarse { gpu.coarse_dof.to_u64() } else { gpu.patch_sizes[0].to_u64() * 3 }
+        for i in 0..n { block[schwarz_patch_index(i, i)] = 1.0f32 }
+        for coupling in [0.99999f32, 0.999999f32, 1.0f32, 1.125f32] {
+            block[1] = coupling
+            for k in 0..block.len() {
+                if coarse { gpu.coarse_matrix[k] = block[k] } else { gpu.patch_matrix[k] = block[k] }
+            }
+            if coupling == 0.99999f32 { gpu.validate()? } else {
+                assert (try gpu.to_bytes_le()).err() == .Some(.InvalidParam { field: "schwarz.gpu_pivot" })
+            }
+        }
+        gpu = checked_grid_patches()?
+    }
+}
+
+test "a collinear core or an asymmetric matrix cannot define the rigid subspace" {
+    let a = floki_math.vec3(0.0, 0.0, 0.0)
+    let b = floki_math.vec3(1.0, 0.0, 0.0)
+    let c = floki_math.vec3(2.0, 0.0, 0.0)
+    let points = [a, b, c]
+    let plan = schwarz_partition(points, [], 32)?
+    let m = SchwarzSystem.new(9)?
+    for i in 0..9 { m.set(i, i, 1.0)? }
+    assert (try SchwarzPreconditioner.build(move plan, m, points)).err() ==
+        .Some(.InvalidTopology { field: "schwarz.rigid_rank" })
+    let triangle = [a, b, floki_math.vec3(0.0, 1.0, 0.0)]
+    m.set(0, 1, 0.1)?
+    let symmetric = schwarz_partition(triangle, [], 32)?
+    assert (try SchwarzPreconditioner.build(move symmetric, m, triangle)).err() ==
+        .Some(.InvalidParam { field: "schwarz.symmetry" })
+}
+
+test "the packed rigid projection reproduces the energy of a full-space displacement" {
+    let (positions, edges, matrix, _) = reference_grid_system()?
+    let plan = schwarz_partition(positions.view_of(), edges.view_of(), 32)?
+    let model = SchwarzPreconditioner.build(move plan, matrix, positions.view_of())?
+    let q = Vec.new<f64>()
+    for i in 0..model.coarse_dof { q.push(std.f64.cos(1.7 * i.to_f64())) }
+    let dense = Vec.new<f64>()
+    for v in 0..positions.len() {
+        let first = model.plan.owner_patch[v].to_u64() * 6
+        let t = floki_math.vec3(q[first], q[first + 1], q[first + 2])
+        let w = floki_math.vec3(q[first + 3], q[first + 4], q[first + 5])
+        let u = t.add(w.cross(positions[v].sub(model.centroids[first / 6])))
+        dense.push(u.x)
+        dense.push(u.y)
+        dense.push(u.z)
+    }
+    let full = schwarz_matvec(matrix, dense.view_of())
+    let expected = schwarz_dot(dense.view_of(), full.view_of())
+    let reduced = 0.0
+    for i in 0..model.coarse_dof {
+        for j in 0..=i {
+            let coefficient = model.coarse_matrix_lower[schwarz_patch_index(i, j)]
+            let weight: f64 = if i == j { 1.0 } else { 2.0 }
+            reduced += weight * q[i] * q[j] * coefficient
+        }
+    }
+    assert expected > 0.0 && std.f64.abs(expected - reduced) < 1e-10 * expected
+}
+
+test "the Schwarz header delimits twelve aligned arrays without gaps or aliases" {
+    let a = checked_grid_patches()?
+    let bytes = a.to_bytes_le()?
+    let reader = std.bytes.Reader.new(bytes.view_of())
+    assert read_u32_le(mut reader, 64, bytes.len())? == a.node_count
+    assert read_u32_le(mut reader, 64, bytes.len())? == a.patch_count
+    assert read_u32_le(mut reader, 64, bytes.len())? == a.coarse_dof
+    let at = 16u64
+    for count in [a.patch_sizes.len(), a.patch_nodes.len(), a.patch_matrix.len(), a.coarse_matrix.len(),
+            a.membership_ptr.len(), a.membership_patch.len(), a.membership_local.len(), a.node_positions.len(),
+            a.node_owner_patch.len(), a.patch_centroids.len(), a.owned_ptr.len(), a.owned_nodes.len()] {
+        assert at % 4 == 0 && read_u32_le(mut reader, 64, bytes.len())?.to_u64() == at
+        at += count
+    }
+    assert read_u32_le(mut reader, 64, bytes.len())?.to_u64() == at && bytes.len() == at * 4
+    a.owned_ptr[0] = 1
+    assert (try a.to_bytes_le()).is_err()
+}
