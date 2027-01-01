@@ -152,11 +152,12 @@ Run these commands after a native desktop build in a trusted project.
 | --- | --- |
 | `floki game view . --inspect` | Read the initial picture, press right, then press left. Print tick, state digest, draw count including the HUD, sample interval and nonzero PCM word count. This uses no graphics or sound device. |
 | `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D11 surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
+| `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. |
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. Use A and D or the arrow keys to step the marker and Esc to exit. Losing focus pauses simulation and resets pending input and output. |
 
 The CLI validates the desktop receipt before starting the executable in agent mode. The stream must open on the plan's first level with its declared seed. Every frame must match its expected tick and audio interval. The host rejects malformed or late replies. The two diagnostic modes send action 1 with values 1 and -1 and stop early if the level ends. A different title may assign that action another meaning.
 
-The canvas accepts a single line of printable ASCII for its HUD. A label that does not fit fails the command. An empty PCM field represents silence. A readback verifies GPU pixels only. To verify input focus, scan-out and audible playback, test a window with recorded sound on a compatible machine.
+The canvas accepts a single line of printable ASCII for its HUD. A label that does not fit fails the command. An empty PCM field represents silence. Both playback modes wait for the output queue to empty on normal completion, with a two-second deadline. A readback verifies GPU pixels only. To verify input focus, scan-out and audible playback, test a window with recorded sound on a compatible machine.
 
 ### Drive the player from an agent
 
