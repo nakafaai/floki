@@ -35,4 +35,4 @@ With a covered receiver and a nonempty probe, `InkEvidence.feeds` contains one [
 
 Each call consumes the views for one exposure. A resident texture never satisfies another call, including after a failed save, probe or receiver read. Resupplying the source renders it again. The [camera tests](camera_tests.blood) exercise this contract without a device.
 
-Run `blood --frozen test pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native --skip-tag hardware` to check the lifecycle, scene math, evidence and shader entries without a device.
+Run `blood --frozen test pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood pkg/film_gpu/camera_tests.blood --engine native --skip-tag hardware` to check the lifecycle, scene math, camera rays, evidence and shader entries without a device.
