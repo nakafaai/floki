@@ -63,6 +63,20 @@ For a long take, create [`MuxWriter.new(view, limit)`](../pkg/interop/mux_write.
 
 The writer retains one NAL index per current picture and one table entry per frame. The final tables and host packet records grow with picture count. The [sparse tests](../pkg/interop/container/long_movie_tests.blood) exercise real headers and offsets above 4 GiB with an empty media region. A separate layout test places 360,000 picture intervals at 30000/1001 fps from frame 1. Its placement loop uses a preallocated table and a zero-allocation budget. These tests do not measure throughput or validate a full-length encode.
 
+## Make a fast-start MP4
+
+Start with the complete SHA-256 from the approved AVC MOV receipt. Keep it separate from candidate storage. For small files call [`floki_interop.remux_mov_bytes(bytes, expected_sha256)?`](../pkg/interop/container/delivery.blood). Each input and output must fit 1 GiB. For larger masters, provide a [`MovSource`](../pkg/interop/container/window.blood) for the open file and use the streaming entry point.
+
+1. Check the file identity, length and EOF on the same handle. Supply the exact length and the trusted lowercase hex digest to `floki_interop.remux_mov_source(length, expected_sha256)`. Its callback receives an absolute byte offset and a borrowed range. Write each range in order to a new private file. The converter pins each 64 KiB input block and checks every reread against the initial pass.
+2. On error discard the output prefix. `MovDeliveryError.Master` carries the original parser or read failure. A wrong source digest, HEVC, incompatible clock, insufficient AVC level, wrong per-frame pair count, nonfinite sample and size overflow have separate errors. Output errors propagate to the caller.
+3. Use the returned `MovDelivery` to check the source, video and PCM digests, dimensions, frame rate, frame count, stereo pair count and AAC packet count. Recheck source identity and EOF. Sync and reopen the output, compare the complete length and SHA-256 with `file_bytes` and `sha256`, then validate playback before promotion.
+
+The input rate must reduce to a whole number from 1 through 240 that divides 48,000. Each PCM chunk must cover exactly one picture. A 30/1 or 30000/1000 master produces 1,000 ticks per frame at 30,000 Hz, with 1,600 stereo pairs per frame. A 30000/1001 master fails without rounding. The [30 fps delivery verifier](../pkg/interop/container/verify.blood) checks this specific output rate. For other accepted rates compare [parsed track times](../pkg/interop/container/read.blood) against the original rational times.
+
+The MP4 carries the full verified `avcC` record, four-byte NAL lengths, unchanged AVC samples and sync points, square pixels and limited-range BT.709. The [AAC-LC encoder](../pkg/interop/container/aac.blood) targets 512 kbps and clamps finite input to the unit range. Its edit list skips 1,024 priming pairs and presents exactly the source interval. The coded track includes final padding. Check the one-packet preroll mapping with [`verify_aac_roll`](../pkg/interop/container/priming.blood).
+
+The streaming path accepts up to 64 GiB of MOV input. It measures AAC packets and encodes them again for sequential output, retaining a 2,048-pair PCM window, transform scratch, block pins (up to 32 MiB), track tables and the final header. Table memory grows with frame and packet counts. The version-zero AAC media duration allows up to 4,194,303 packets including priming and padding. The writer places `moov` before `mdat`, followed by one video chunk and one audio chunk. Large outputs use an extended `mdat` and a 64-bit audio offset when needed.
+
 ## Require independent evidence
 
 Keep a trusted `floki_verify.MuxJob` outside candidate storage. Use a nonzero job ID, revision and attempt. Give each decode retry a fresh attempt. Its two ordered `MuxTarget` records bind the expected view and four independent SHA-256 values.
@@ -96,6 +110,7 @@ With Blood 0.0.30 and the locked packages available, use the native CPU engine. 
 
 ```sh
 blood --frozen check pkg/interop pkg/verify
+blood --frozen --read-only-store test pkg/interop/container/delivery_tests.blood pkg/interop/container/codec_tests.blood --engine native
 blood --frozen --read-only-store test pkg/interop/mux_tests.blood pkg/interop/mux_annex_tests.blood pkg/interop/mux_recovery_tests.blood pkg/interop/container/long_movie_tests.blood pkg/interop/container/mov_tests.blood pkg/verify/mux_tests.blood pkg/verify/mux_failure_tests.blood pkg/verify/mux_stream_tests.blood --engine native --timeout 90
 ```
 
