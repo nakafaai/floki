@@ -45,7 +45,7 @@ Compare `gap.lower_m` with the required clearance. The closest observed pose has
 
 ## Check a person's route and working space
 
-An open leaf can clear a table and still leave a person trapped. Use [WorkingSpace](contact/workspace.blood) for a supported route. Supply the person's occupied dimensions, the assembly and the surrounding solids in world metres. Use the same signed +Y yaw as the [box sweep](contact/hinge.blood). Construct each `BodyMotion` with its centre at both ends, half extents down to the soles and absolute start and end yaw. The centre moves on a line while yaw varies linearly. Allow for clothes, carried objects and stride.
+An open leaf can clear a table and still leave a person trapped. Use [WorkingSpace](contact/routes.blood) for a supported route. Supply the person's occupied dimensions, the assembly and the surrounding solids in world metres. Use the same signed +Y yaw as the [box sweep](contact/hinge.blood). Construct each `BodyMotion` with its centre at both ends, half extents down to the soles and absolute start and end yaw. The centre moves on a line while yaw varies linearly. Allow for clothes, carried objects and stride.
 
 ```blood
 let space = floki_math.WorkingSpace { floor, surface, contact_m, margin_m, tolerance_m }
@@ -58,7 +58,7 @@ Use the named floor's actual `SurfaceId` (owner, piece and one face). The full f
 
 - `operate` checks the approach with the leaf held at the starting angle, the synchronized stroke with reach, then departure with the leaf held at the final angle. Keep the leaf out of `obstacles`. Inspect `approach`, `stroke` and `departure` separately. Repeat for each moving panel about the same pivot. Reverse the body path and both angles to check closing.
 - `withdraw` takes an upright floor-standing box, for example a chair, and a horizontal displacement. Keep the chair out of `fixed`. Its yaw stays fixed. The person moves simultaneously during `pull`, then follows `exit` with the chair parked. Inspect `furniture`, `operator` and `exit`. Supply the actual pose of other movable furniture in each obstacle list. For a seated pose use separate rig and [bearing checks](#check-a-bearing-or-attachment). The withdrawal test requires the body to stay outside the chair.
-- At each join, copy the previous end centre and yaw to the next start and keep the same half extents. A discontinuity fails with `.InvalidInterval`. Each witness fraction is local to its phase. Errors and a false `clear()` both prevent acceptance. These tests verify the supplied paths and one supporting face, without finding routes or inferring omitted obstacles. See the [complete examples](contact/workspace_tests.blood).
+- At each join, copy the previous end centre and yaw to the next start and keep the same half extents. A discontinuity fails with `.InvalidInterval`. Each witness fraction is local to its phase. Errors and a false `clear()` both prevent acceptance. These tests verify the supplied paths and one supporting face, without finding routes or inferring omitted obstacles. See the [complete examples](contact/routes_tests.blood).
 
 ### Check individual motion segments
 
