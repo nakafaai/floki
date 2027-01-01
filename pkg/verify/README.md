@@ -77,3 +77,12 @@ Supply CPU and GPU timestamps on a common calibrated nanosecond clock. `record_g
 The bounded frame history (`FrameProfileSnapshot`) supports exact integer nearest-rank percentiles and floating-point means via `zone_stats` and `frame_stats`. Use `detect_budget_violations` for 120 FPS, 60 FPS or per-zone limits. `export_chrome_trace_json` writes Chrome Trace Event Format JSON with a `u64` thread ID so worker IDs plus one remain distinct from the main thread (zero).
 
 Run `blood --frozen test pkg/verify/profiler_tests.blood` to verify nested self-time invariants, stack error rejection, percentile accuracy, budget alerts, ring-buffer wraparound and Chrome Trace JSON decoding.
+
+## Game benchmarks and title-independent parity
+
+The `pkg/verify/game/` subfolder keeps generic game performance and parity verification decoupled from Tide Tower while staying within `pkg/verify`'s folder ceiling.
+
+- **H02 ABBA game benchmark harness** ([bench.blood](game/bench.blood), [workloads.blood](game/workloads.blood), [bench_tests.blood](game/bench_tests.blood)): Implements PresentMon/FrameView-style nearest-rank frametime percentiles (`first_frame_ns`, `p50_ns`, `p95_ns`, `p99_ns`, `max_ns`), memory footprints (`ram_bytes`, `vram_bytes`), streaming hitches (`load_hitch_ns`), edit-to-play latency (`edit_to_play_ns`), budget checks, and strict `A1-B1-B2-A2` ABBA drift/regression evaluation across the three H01 gameplay archetypes (`Grid2D`, `RoomDoor3D`, `Fleet32`) and cooked asset streaming (`CookedAssetStream`). CPU runs report `vram_bytes = 0` explicitly and touch no GPU device.
+- **E04 title-independent parity suite** ([parity.blood](game/parity.blood), [route.blood](game/route.blood), [bundle.blood](game/bundle.blood), [parity_tests.blood](game/parity_tests.blood)): Verifies every functional contract previously tied to Tide Tower without referencing any Tide title, map, recording or executable: two-player authority/replica ordering and convergence, schema-2 `IdentitySnapshot` save round-trip and tamper/version/cross-title rejection, focus/resize/controller/pause/timing/recovery transitions, full 180-second (43,200 ticks at 240 Hz and 8,640,000 stereo sample frames at 48 kHz) cadence-invariant route/frame/PCM digests, and distribution bundle launch identity plus five-phase atomic update/rollback cycles.
+
+Run `blood --frozen --read-only-store test pkg/verify/game/bench_tests.blood pkg/verify/game/parity_tests.blood --engine native` for CPU-only verification. Hardware GPU ABBA measurements remain separate.
