@@ -1,7 +1,7 @@
 # ADR 0003 | Live Companion viewport for native Steam games, Floki VFX and Nenek Sukahati cinema
 
 **Decision date** 30 December 2026
-**Status** C2-A integrates the native loopback transports and agent protocol. Live framebuffer comparison, device evidence and release approval have separate gates.
+**Status** C2-A integrates the native loopback transports and agent protocol. C2-B verifies a local Windows still, browser presentation and durable spatial feedback. The native title loop, motion and release approval have separate gates.
 
 ## Decision
 
@@ -157,6 +157,32 @@ All selected packages compile on Windows with the tagged toolchain. The Windows 
 Run those checks with the checksum-pinned Linux release on the same Git tree. This host restriction does not require replacing a runtime package.
 
 The tests cover native loopback HTTPS, WSS, HTTP/2 streaming across receive windows, SSE replay and gaps, revocation, hostile HTML, kernel changes and exact PNG round trips with synthetic input. C2-B retains the real GPU producer, matching Chrome presentation and crop comparison. Keep remote admission, production rendering, release decisions and human approval separate.
+
+### C2-B implementation boundary
+
+The [Windows review profile](../../pkg/companion/README.md#review-a-production-still-on-windows) opts in to D3D12 under an operator reservation. The [CLI](../../pkg/cli/session_cli.blood) verifies the approved executable digest and reviewed lock, owns the device on the entry thread and supplies a single staged picture at a time. The [HTTP reactor](../../pkg/companion/listener.blood) takes ownership of the bound listener and optional TLS identity. Only requests, validated pictures and metadata cross the hub mutex. No capability or package edge changes for this profile.
+
+The source is immutable during a run. Writers serialize whole requests against the journal, including replay before mutation. The [producer](../../pkg/companion/producer.blood) stages the complete world and evaluates the normal production path at the requested absolute frame. It rechecks the input bytes, journal and request epoch before committing. A new review process checks the exact prefix of normalized operation and reply digests. Until its replacement verifies, the previous checkpoint remains authoritative. The operator controls executable replacement across process restarts. No socket can initiate a build, swap a DLL or authorize a worker.
+
+The [private panel](../../pkg/companion/viewer/transport.blood) verifies a still before painting and reports the canvas digest under a per-window ordinal. This is a cooperative presentation acknowledgement. Independent evidence requires comparing the entire browser pixel buffer against the matching [retained readback](../../pkg/companion/viewport_index.blood). [Spatial feedback](../../pkg/companion/pins.blood) binds an earlier acknowledged exposure to its original projection, target and crop even if a newer revision has become current. The historical scope remains usable for its retained evidence and feedback. Mutations still require the active scope.
+
+C2-B covers the lossless still path on Windows, first part, IMAX view, 60 fps scene clock. The D3D12 device backend name includes NVENC, but this path submits no encoder work. The native title loop, motion codecs, Steam, remote admission and visual approval remain separate gates.
+
+### C2-B Windows verification
+
+The [tested source](https://github.com/nakafaai/floki/tree/6b53fa526e5f347074477cee18735cf3fa313615) used Blood 0.0.30, the [calibration room](../../examples/room.json), D3D12 on a GeForce RTX 4070 Ti and a local Chromium 152 viewport. The development executable had SHA-256 `a614ce13c49441cfae7bc38e91af51683e07c30df45912043dde7e60db16c25d` and the lock had SHA-256 `742ba026997942ba02b0f2faa9db98bd9c9c8334dcd0e04469a2f2c9e95d1637`. Rebuilds and new sessions have their own identities.
+
+1. Follow the [private review procedure](../../pkg/companion/README.md#review-a-production-still-on-windows). Wait for the acknowledged receipt on the picture canvas. Read its full 1032 by 720 RGBA buffer with `getImageData` and compare it byte for byte with the corresponding `<receipt>.rgba` file. All 2,972,160 bytes matched on the opening frame, the edited frame and the recovered pinned frame. This tests browser pixels before display scaling.
+2. Seek from wide frame 59 to detail frame 60 and back. The two wide readbacks had distinct receipts and identical pixels. From two connected stdio editors, submit competing 43 mm and 50 mm focal lengths for the wide camera at revision 0. The 43 mm edit committed, the second returned `stale_revision`, and the browser displayed revision 1. An out-of-range 1001 mm edit preserved the viewport index and picture.
+3. Select the earlier wide frame at revision 0. The gauge block at source pixel (555, 334) resolved without ambiguity. In a disposable session, an unavailable ledger prevented the save and left no visible pin. Retrying after restoring the destination produced one pin. The [transaction tests](../../pkg/companion/pins_tests.blood) also check the event cursor on failure.
+4. Stop the listener, restart with the same journal and a fresh grant, and open the saved pin. The original tick 236 and half-open crop `[523, 588) × [302, 367)` survived. All 16,900 bytes of the decoded crop matched the corresponding source rows before and after restart. A historical `feedback.get` returned the same provenance and crop digest. Following the new incarnation reproduced the edited frame.
+
+| Exposure | SHA-256 of decoded RGBA |
+| --- | --- |
+| Wide 59, revision 0 | `bf6df24b78fd410f2b049fb5a64f9f2da6b415e8169ca5fbb07bfc03efa65423` |
+| Detail 60, revision 0 | `28eb6fefad384954a4938f698b145a55e009681e79d248b21388ba301f210e73` |
+| Wide 59, revision 1 | `04c393ff7e7afa0348fe7cac0e1c576b35c19ccf90a2c5c93ef876e73af2e6d9` |
+| Gauge block crop, revision 0 | `e90ea04bc2d02af7387e5f6f594226dbd7d9b75a45576f4496f9f1c4c7f8ee68` |
 
 ## Session, time and spatial evidence
 
