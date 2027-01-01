@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. All 36 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 44 workspace packages, 36 declare empty host capabilities. The [DAG check](../pkg/cli/dag.blood) enforces 186 direct dependency grants and runs 13 negative controls.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -28,6 +28,12 @@ Companion also imports `verify` only in tests. The only transitive workspace gra
 - **Geometry and timing.** The public [camera](../pkg/math/README.md) and rig calculations use `f64`. Substituting the single-precision vectors and curves in `math` and `motion` would change rounding. Scalar interpolation uses `std.f64`. Clock intervals include a zero numerator and sometimes require products wider than 128 bits. The [clock](../pkg/core/clock.blood) uses wide integer operations with a `std.bigint` fallback.
 - **Rendering.** Replacing the authored noise and material equations with `noise` and `materials` would change the reference shading. The generic `gpu` contracts and the WGSL fragment front end in `shader` do not describe the current Slang compute bindings or native device lifetimes. A device session owns in-flight commands and readback. A general idle resource `pool` cannot decide when a fence has completed.
 - **Data and tests.** Floki's audio mixer stays local for 48 kHz studio mixes, BS.1770 metering and zero-I/O memory operation, leaving file access to host entries. The engine's graphs retain ordered inputs and scene identities beyond generic `graph` traversal. The `verify` library supports model testing. The checks in [Floki verify](../pkg/verify) measure framing, motion and media directly.
+
+### Game player and trusted projects
+
+The [player](../pkg/player/package.blood) depends only on `floki_core` and `floki_title`. It reads arguments, accepts terminal input and writes action logs and state traces with exactly Fs, Stdio and Env. The title package and the generated rules package have empty host capabilities. The CLI has no direct dependency on the player. The generated game executable links it.
+
+Run [project commands](../pkg/cli/game/commands.blood) only on trusted sources. The CLI can check a project, [run its plan entry](../pkg/cli/game/source.blood), [compile the executable](../pkg/cli/game/publish.blood) and [launch it](../pkg/cli/game/run.blood). These operations use the CLI's existing Process capability. A matching build receipt identifies the artifact. Review its source before running it. The [offline job policy](../pkg/cli/game/job_policy.blood) excludes all four operations from the queue and its MCP interface.
 
 ### Generic host library
 
@@ -79,7 +85,7 @@ Check the emitted arm64 signatures, SDK linkage and real device behavior separat
 
 The root grants a choice of [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE) for Floki code. All twelve historical native C, Objective-C, header, HLSL and Slang files (`pkg/gpu/mac/floki_metal.{h,m}`, `pkg/gpu/win/floki_d3d12.c`, `pkg/gpu/win/floki_nvenc_abi.h`, `pkg/gpu/win/floki_shaders.hlsl`, `pkg/gpu/vulkan/floki_vk_rt.{c,h}`, `pkg/gpu/vulkan/floki_vk_abi.h`, `pkg/gpu/vulkan/vk_device.h`, `pkg/gpu/vulkan/vk_geometry.h`, `pkg/gpu/vulkan/vk_rt_selftest.c` and `pkg/gpu/vulkan/floki_npr.slang`) have been retired from Git after completing the 107-case parity review across Vulkan (41), D3D12 (33) and Metal (33).
 
-Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) pins every workspace package manifest, `workspace.blood`, `package.lock`, `blood-lint.json`, licenses, documentation artwork, and the process-capable build script, and requires `only_blood_sources: true` with zero `native_source_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
+Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-grants) on each candidate tree. The [source policy](../pkg/cli/source_audit.blood) checks 50 Git blob pins covering 44 package manifests, `workspace.blood`, `package.lock`, `blood-lint.json`, two licenses and the standalone shader builder. It checks documentation artwork separately and requires `only_blood_sources: true` with zero `native_source_files`. Any reintroduced `.c`, `.m`, `.h`, `.hlsl`, `.metal` or `.slang` file fails `floki audit-source`. Generated device binaries and private SDKs stay outside the source tree.
 
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |
