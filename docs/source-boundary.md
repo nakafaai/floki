@@ -2,6 +2,8 @@
 
 ## What the repository ships
 
+The film application depends directly on the GPU driver. Blood [checks each path that forwards FFI authority](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/drive/packages/cli/authority.blood#L838-L857), including the path through the verifier and renderer. These two packages declare no native symbols. The verifier also needs file and terminal access to read and report evidence. The driver owns the hardware operations. The generated starter grants the internal Metal dependency only through `floki_gpu`. Independent [Metal film clients](../pkg/film_metal/README.md) use the typed executor and grant it through `floki_metal` instead.
+
 Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 23 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. Of the 50 workspace packages, 40 declare empty host capabilities. The film host and verifier declare only file and terminal access. The [DAG check](../pkg/cli/dag.blood) enforces 212 direct dependency grants and runs 19 negative controls.
 
 | Package | Consumer | Contract |
@@ -42,7 +44,7 @@ The [host package](../pkg/host/package.blood) is the generic title runtime and d
 
 ### NPR rendering
 
-The [renderer](../pkg/render/package.blood) imports GPU record types without an FFI grant. [Frame preparation](../pkg/render/npr_pipeline.blood) validates the backend, extent and parallel draw arrays and repairs edited streams without device access. [CLI production](../pkg/cli/production.blood) owns the linear GPU session and the [Windows parity test](../pkg/cli/production_tests.blood) exercises its submission and readback path.
+The [renderer](../pkg/render/package.blood) imports GPU record types. Blood checks the GPU package's declared FFI when locking a Git consumer, so the renderer grants that dependency its binding access. Render itself exports no FFI and requires no raw memory. [Frame preparation](../pkg/render/npr_pipeline.blood) validates the backend, extent and parallel draw arrays and repairs edited streams without device access. [CLI production](../pkg/cli/production.blood) owns the linear GPU session and the [Windows parity test](../pkg/cli/production_tests.blood) exercises its submission and readback path.
 
 ### Physical film model
 

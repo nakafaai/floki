@@ -3,6 +3,8 @@ namespace floki_companion
 /// Only trusted local configuration can specify paths. Both files are
 /// operator-owned and must be rotated together on listener restart.
 pub struct ListenerOptions {
+    pub live: bool = false
+    pub until_grant_removed: bool = false
     pub chain_file: str = ""
     pub key_file: str = ""
     pub credential_file: str = ""
@@ -14,6 +16,8 @@ pub struct ListenerOptions {
 }
 
 pub fn ListenerOptions.check(options: ListenerOptions) fails { floki_core.FlokiError } {
+    if options.until_grant_removed && !options.live { fail .Invalid { field: "review.lifetime" } }
+    if options.live && options.credential_file.is_empty() { fail .Invalid { field: "review.grant" } }
     if options.media_port.is_some() && options.chain_file.is_empty() { fail .Invalid { field: "companion.media_tls" } }
     if options.control_port.is_some() && options.credential_file.is_empty() { fail .Invalid { field: "companion.control_grant" } }
     if options.media_port is .Some(p) && p != 0 && options.control_port == .Some(p) { fail .Invalid { field: "companion.port" } }
@@ -41,7 +45,7 @@ priv fn load_identity(options: ListenerOptions, move protocols: Vec<str>) -> tls
 }
 
 priv fn write_credential(path: str, origin: str, credential: SessionCredential)
-    needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     defer std.sys.Fs.close_quiet(move file)
     let token: view str = credential.token.expose()
@@ -128,6 +132,34 @@ priv fn run_bound(move server: http.BoundServer, handle: http.ServerHandle,
     }
 }
 
+// The non-shareable device stays on its owning thread. Transfer the
+// bound sockets and TLS identity exactly once to the network reactor.
+priv linear struct Reactor {
+    priv server: http.BoundServer
+    priv identity: Option<tls.Server>
+}
+
+priv fn drop_reactor(move slot: std.sync.Shared<std.sync.Mutex<Option<Reactor>>>) needs { std.sys.Net, tls.Tls } {
+    std.sync.Shared.release_mutex_with<Option<Reactor>>(move slot, { move value =>
+        if move value is .Some(reactor) {
+            let Reactor { server, identity } = move reactor
+            server.close()
+            if move identity is .Some(key) { tls.Tls.close_server(move key) }
+        }
+    })
+}
+
+priv fn reactor_task(slot: std.sync.Shared<std.sync.Mutex<Option<Reactor>>>, handle: http.ServerHandle,
+    shared: std.sync.Shared<std.sync.Mutex<Hub>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, CompanionClock, tls.Tls }
+    fails { floki_core.FlokiError } {
+    defer { std.sync.Shared.with_mutex(shared, { mut hub => hub.review.stopping = true }) }
+    let start = std.sync.Shared.with_mutex(slot, { mut value => std.mem.replace(mut value, .None) })
+    let .Some(reactor) = move start else { fail .Invalid { field: "review.listener" } }
+    let Reactor { server, identity } = move reactor
+    run_bound(move server, handle, shared, move identity)?
+}
+
 priv fn prepare_listener(config: CompanionServerConfig, move state: CompanionState, move host: PreviewHost,
     options: ListenerOptions, control_url: str, media_url: str) -> Hub needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, CompanionClock }
     fails { std.sys.IoError, floki_core.FlokiError } {
@@ -135,12 +167,21 @@ priv fn prepare_listener(config: CompanionServerConfig, move state: CompanionSta
     let hub = Hub.new(config, move state, move host, ProjectActions { buttons: [] }, secure) catch { _ => fail .Invalid { field: "companion.hub" } }
     hub.control_url = control_url.clone()
     hub.media_url = media_url.clone()
+    if options.live {
+        start_review(mut hub)?
+    } else if !config.read_only && load_viewport_index(config.viewport_path)? is .Some(prior) && prior.review.is_some() {
+        // Starting the ordinary inspector must not erase a retained review.
+        fail .Invalid { field: "review.active_archive" }
+    }
     let origin = hub.ledger.origin.origin.clone()
     if !options.credential_file.is_empty() {
         let credential = hub.issue("operator", options.role, options.profile, 900) catch { _ => fail .Invalid { field: "companion.grant" } }
         write_credential(options.credential_file, origin, credential)?
+        if options.until_grant_removed { hub.review.operator_file = options.credential_file.clone() }
     }
-    checkpoint_index(hub, hub.index) catch { _ => fail .Invalid { field: "companion.viewport" } }
+    if !options.live {
+        checkpoint_index(hub, hub.index) catch { _ => fail .Invalid { field: "companion.viewport" } }
+    }
     std.sys.Stdio.write_out("{\"ok\":true,\"event\":\"companion.ready\",\"url\":\"$origin\",\"port\":${config.port},\"mode\":\"${preview_mode_label(config.mode)}\",\"session\":\"${hub.scope.session}\",\"revision\":${hub.state.revision},\"read_only\":${config.read_only},\"controlOrigin\":${std.json.encode(control_url)},\"mediaOrigin\":${std.json.encode(media_url)}}\n")?
     hub
 }
@@ -148,7 +189,7 @@ priv fn prepare_listener(config: CompanionServerConfig, move state: CompanionSta
 /// Native concurrent listener. The daemon owns one hub and one poll
 /// reactor. Data producers can use the same Hub API before publication.
 pub fn serve_hub(config: CompanionServerConfig, move state: CompanionState, move host: PreviewHost, options: ListenerOptions)
-    -> CompanionServerReceipt needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, std.tasks.Tasks, CompanionClock, tls.Tls }
+    -> CompanionServerReceipt needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, std.tasks.Tasks, CompanionClock, PictureSource, tls.Tls }
     fails { std.sys.IoError, floki_core.FlokiError } {
     validate_server_config(config, state)?
     options.check()?
@@ -183,13 +224,17 @@ pub fn serve_hub(config: CompanionServerConfig, move state: CompanionState, move
     let shared = std.sync.Shared.new_mutex<Hub>(move hub)
     defer std.sync.Shared.release_mutex(move shared)
     let path = options.source_file.clone()
+    let slot = std.sync.Shared.new_mutex<Option<Reactor>>(.Some(Reactor { server: move server, identity: move identity }))
+    defer drop_reactor(move slot)
     scope {
+        let network = fork { try reactor_task(slot, handle, shared) }
         let worker = fork { watch_source(path, handle, shared) }
         let ws = fork { port_worker(controls, false, handle, shared) }
         let ws_next = fork { port_worker(controls, true, handle, shared) }
         let h2 = fork { port_worker(media, false, handle, shared) }
         let h2_next = fork { port_worker(media, true, handle, shared) }
-        let result = try run_bound(move server, handle, shared, move identity)
+        if options.live { PictureSource.run(shared) }
+        let result = std.tasks.Task.join_ok(move network)
         std.tasks.Task.join_ok(move worker)
         let ws_ok = std.tasks.Task.join_ok(move ws)
         let ws_next_ok = std.tasks.Task.join_ok(move ws_next)

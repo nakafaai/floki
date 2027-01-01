@@ -10,9 +10,11 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Scaffold, check and build a Blood film project
 
+The starter grants file and terminal access to the verifier and forwards FFI authority to the GPU dependency through both the renderer and the verifier. A successful lock checks the package permissions. The full build also checks each native operation against the compiler's capability rules.
+
 A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
 
-The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point. The starter authorizes the internal Metal dependency only through `floki_gpu` and retains forwarding grants through Render and Verify. Show packages may not import a device executor. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
+The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point. The starter authorizes the internal Metal dependency only through `floki_gpu`. Show packages may not import a device executor. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
 
 **Standalone build requirement.** Blood 0.0.30 rejects raw memory access in Git dependencies, including the native GPU code currently used by the starter. Resolving dependencies and passing static checks do not certify a usable film binary. Build only trusted projects. A failed build returns a nonzero exit code.
 
@@ -522,6 +524,8 @@ Run `./floki session --api focal_mm` to discover fields. Try `./floki session ex
 Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner.blood) inside `floki_cli`.
 
 Run `./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only` for the [loopback inspector](../companion/README.md) and its versioned `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
+
+For a [live production still on Windows](../companion/README.md#review-a-production-still-on-windows), supply `--enable-hardware d3d12 --build-sha256 HEX` with `--web-only`, a persistent state and a new grant file. Use the reviewed executable from the repository root and reserve the adapter before starting. The [worker](session_cli.blood) shares the offline scene request, graphics submission, readback and verification path. It leaves motion encoding and the native game loop disabled.
 
 The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 

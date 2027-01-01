@@ -4,6 +4,8 @@
 
 ## Modules
 
+The generated workspace grants `floki_verify` file and terminal access. Both `floki_verify` and `floki_render` forward FFI authority to the GPU dependency. Neither declares native symbols or requires raw memory for its work.
+
 The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmExposure`. The host passes it directly to the [GPU transfer planner](../gpu/film.blood) for each strip.
 
 | Module | Responsibility |
@@ -15,6 +17,7 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | `capture.blood` | Offline optics admission, Windows DXR `expose_shutter_windows` capture, development receipt, PNG write with immediate decode readback. |
 | `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
 | `render.blood` | `--render` contiguous frame output, frame digest ledger, master 24-bit WAV and validated on-disk cache with resume. |
+| [master.blood](master.blood) | Bounded 24-bit WAV assembly, per-frame audio checks, staged readback and publication. |
 | `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
 | `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
 | `deliver.blood` | Hardware film delivery: codec modes, GOP chunked Windows NVENC encode, two-stream request handling, MOV mux, container readback, atomic staging and publication, delivery report and record types. |
@@ -88,6 +91,13 @@ The film binary owns all runtime commands. Exit codes are 0 success, 1 findings 
 - `--render [--out DIR] [--shot ID|INDEX] [--reel ID|INDEX] [--frames FIRST COUNT] [--shard I/N] [--cache DIR] [--resume] [--list] [--optics DIR] --enable-hardware INDEX`: render a contiguous selection, write per-frame PNG and receipt JSON, `ledger.json` and `master.wav`. `--list` reports the half-open interval in schema 2 as `selection.first_frame` and `selection.frames` (count). Even a feature-length selection requires no array of frame numbers. Rendering and still sequences iterate the selected interval directly.
 
 Use `--resume` with `--cache DIR`. The host checks the frame plan, clock, adapter index, camera and compute shader identities, and current show audio before reusing a frame. It verifies the PNG digest and decoded pixels, including opacity. A stale entry requires a new capture. A failure to evaluate the current show audio is reported to the caller.
+
+Render checks the [classic RIFF limit](../audio/README.md#stream-a-pcm-wav) before capturing pictures. Master assembly requests absolute 48 kHz intervals from `FilmShow.audio`, splitting each picture frame into blocks of at most 4,096 sample frames. A show must return identical samples across partitions. Each frame's original float32 digest must match the ledger, including resumed frames. The report hashes the concatenated float32 samples and complete WAV independently. The frame ledger and output list still grow with picture count.
+
+The host exclusively creates `master.wav.partial` beside the destination, syncs and closes it, then checks file identity, length and SHA-256 with 64 KiB reads before renaming it to `master.wav`. A conflicting staging file stops publication. Failures leave the previous master in place and attempt to remove only the staging file created by this run. Picture files and the ledger are written separately.
+
+Delivery still requests full-span stereo PCM, encodes the whole reference WAV and reads the stored master with a 1 GiB limit. A longer render can fit RIFF and still exceed this delivery limit.
+
 - `--verify --frames DIR [--preset P] [--set K=V ...]`: offline verification of ledger, receipts, PNG decoding, exact clock and seed values, development schedule and show proof. Exits 0 or 1.
 - `--verify --deliver DIR [--preset P] [--set K=V ...]`: offline verification of a delivery directory. Prints a `film_verify` report with `mode: "deliver"`, preset and parameter digests, manifest, receipt and delivery record digests, frame range and verified movie summaries, plus `issues`. Exits 0 when every check passes and 1 otherwise. It checks file digests, the `DeliveryManifest`, `FrameDigestLedger` and `DeliveryReceipt` contract through `floki_film.verify_delivery`, the `FilmDelivery` record, each MOV through `floki_interop.verify_mov`, video codec/extent/rate/frame count/keyframes, audio track shape and per-frame chunk sample alignment, stream metadata (`gop`, `qp`, codec, extent, rate, packets, adapter, eos), PCM and video payload digests, and host spec/plan/parameter identity. The verifier checks the recorded preset against the loaded show using the same records it hashed. It projects the 240 Hz tick span, checks per-session fences and compares each PCM chunk with its frame ledger digest. Both movies must name the same encoder. The MOV reader checks the H.264 or HEVC configuration, picture order and slice headers against sync flags. This offline check never opens a device or decodes the lossy video bitstream. Passing it gives no evidence of decoded pixel quality.
 - `--deliver --from DIR --out NEW_DIR --enable-hardware INDEX [--codec h264|hevc|both] [--gop N] [--qp N] [--preset P] [--set K=V ...]`: encode, mux, verify and publish a delivery from a verified render directory. `--enable-hardware INDEX` is required first (`film.device.opt_in` without it); Windows x64 with an NVIDIA NVENC adapter is required (`film.deliver.platform`, `film.deliver.adapter`, `film.deliver.codec`, `film.deliver.hardware` report unavailable hardware without a software fallback). `NEW_DIR` must not exist and `${NEW_DIR}.staging` is created exclusively, written atomically, verified offline and atomically renamed to `NEW_DIR`; failures remove the staging directory. Exit is 0 on success and 1 on failure.
@@ -123,7 +133,8 @@ The JSON files are written with atomic replacement and a trailing newline; the d
 Run focused CPU checks from the repository root:
 
 ```text
-blood --frozen test pkg/film_show pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood
+blood --frozen test pkg/film_show pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood pkg/film_host/master_tests.blood
+blood --frozen test pkg/audio/wav_tests.blood
 blood --frozen test pkg/film/cache_tests.blood
 blood --frozen test pkg/cli/film/commands_tests.blood pkg/cli/film/build_tests.blood
 ```
