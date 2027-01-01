@@ -32,7 +32,9 @@ The Windows x64 backend is a trimmed Direct3D 12 implementation in the package r
 - `vis3d.blood`: BLAS/TLAS build, dispatch, fallback compute and visibility readbacks.
 - `timing.blood`: timestamp query heap, collection and timed submission.
 
-The Metal backend is not implemented in this package yet. The generic Metal inline ray-query visibility source is exposed by `floki_visibility.metal_visibility_rayquery()` and `floki_visibility.MSL_RAYQUERY_KERNEL` for a later macOS backend. On macOS, `FilmGpuSession.open` fails with `.Unavailable`.
+On Apple silicon, [`MetalKernel.check`](metal/compile.blood) compiles the shared ink raster, visibility fallback or inline ray query on the system Metal device. Supply `floki_gpu.apple_probe.QueryOptions` with `allow_hardware: true` and provide the GPU package's `Runtime`, `Metal` and `RayMetal` services. The check verifies the 16 by 16 raster tile or the 8 by 8 visibility group against the device and pipeline limits. The ray query also requires hardware ray tracing. The result records the device registry ID, source digest, entry and threadgroup dimensions.
+
+Run `blood --frozen test pkg/film_gpu/metal/compile_tests.blood --engine native --tag hardware` with device permission. The [checks](metal/compile_tests.blood) release each pipeline after compilation. Film opcode execution, visibility dispatch and pixel readback on Metal remain open. On macOS, `FilmGpuSession.open` still reports `.Unavailable`.
 
 ## Shader sources
 
