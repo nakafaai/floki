@@ -29,6 +29,12 @@ Loading uses the verified reel plan digest for every shot key. Each frame reques
 
 Use `select_film()`, `select_shot(id_or_index)`, `select_reel(id_or_index)`, `select_frames(first, count)` or `select_shard(index, count)`. IDs take precedence over zero-based decimal indices. Iterate `selection.first_frame..selection.end_frame()` and call `frame_plan(frame)` only for frames you need. Ranges stay compact regardless of duration. Each frame carries absolute tick and sample intervals, shutter strata, deterministic seeds and a cache key. `frame_plan_at` accepts a different sample budget and optional strata for a still.
 
+### Select a cut for two formats
+
+Call `film.select_paired(other, start, end, samples)` with two loaded plans for distinct raster sizes. Both must describe the same film ID, ordered shot IDs and lengths, rational frame rate and channel count. The returned `FilmSelection` applies to both plans.
+
+Pass absolute `floki_core.RationalTime` endpoints on frame boundaries and the expected half-open `floki_core.IndexRange` in 48 kHz sample frames. The exclusive end may equal the source end. A shifted interval fails even if the sample count matches. At 30000/1001 fps, [frames 3 through 5](plan_tests.blood) occupy samples `[4804, 9609)` because each absolute boundary rounds down independently. This checks timing before rendering. The show and host still verify the actual audio and picture.
+
 ## Write a show
 
 1. Return a `floki_film.FilmSpec`, contiguous reel assignments and one scene card per shot.
