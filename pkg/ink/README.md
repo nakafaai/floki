@@ -6,6 +6,21 @@ Collect the fitted primitive ranges, then call [Vis3dScene.bind_surfaces](../vis
 
 Run `blood --frozen test pkg/ink pkg/visibility` for the CPU contract. Device validation requires a renderer with a leased hardware backend.
 
+## Light a repeating pattern across a planar receiver
+
+Project all four corners of one world rectangle into the path's local space in order (0,0), (1,0), (1,1), (0,1). Keep offscreen corners. A folded quad or a plane crossing the camera requires a different visible domain. Sample the full world rectangle including both endpoints of each axis. For column `i` and row `j` use `u = i / (columns - 1)` and `v = j / (rows - 1)` in world space. Store the rows consecutively with columns varying fastest.
+
+Use the existing light transport and visibility at each sample. Supply [linear Rec.709](../core/color/rec709.blood) energy per unit albedo after the material's diffuse response, including its normalization once. Keep the pattern tile unlit. Leave highlights above one intact. The [receiver](canvas/receiver.blood) accepts 2 through 256 samples per axis and finite nonnegative channels representable in binary32.
+
+```blood
+let .Some(wall) = canvas.add_receiver(corners, columns, rows, samples) else { return false }
+for id in panel_patterns {
+    if !canvas.bind_receiver(id, wall) { return false }
+}
+```
+
+Bind on the canvas owning the pattern definitions before appending it. The binding applies to every use of a definition. Keep the same receiver on both sides of a cut and the same pattern transform for continuous grain. Separate definitions can carry different fields over the same pigment. Use [the projection and binding fixtures](canvas/receiver_tests.blood) to check winding, rejected input, append and plate identity.
+
 ## GPU execution
 
 Pass a [probe](../visibility/evidence.blood) as the optional third argument to `Coverage.new(scene, paths, probe)` for per-path masks. The default records only the four witnesses per pixel. The constructor writes the [version 1 evidence header](../visibility/README.md#read-four-samples-per-pixel) before the path directory. Reserve `Evidence.word_count()` words for the proof, followed by any color history. Use the same packet for both passes.
