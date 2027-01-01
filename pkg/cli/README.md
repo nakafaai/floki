@@ -350,6 +350,16 @@ Keep the stage unchanged during packaging. The [staging writer](game/staging.blo
 
 For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. The pair selects `steam` automatically. Explicit `--store steam` also requires both IDs. The other stores reject them. The preview adds VDFs under `steam/` and a `steam_upload_handoff` file. There is no store login, upload, store validation or release action.
 
+### Package a WASI web build for itch.io
+
+Build the title for WASI first with `floki game build . --target wasm32-wasip1 --opt z`, then package the verified build into a deterministic itch.io HTML5 archive in a fresh directory:
+
+```sh
+floki game web-bundle . web-dist
+```
+
+The [web packager](game/web_package.blood) accepts a project directory or its `game.plan` and a new destination directory, with optional `--build-receipt FILE`, `--wasm FILE`, `--width N`, `--height N`, `--dpr F` and `--title TEXT`. It verifies the plan, `wasm32-wasip1` target declaration, zero desktop asset bindings, source and lock digests against `game.wasi.build`, WASM binary magic and SHA-256 digest before generating the zero-CDN, iframe-safe [WASI Preview 1, WebGPU and WebAudio host](../mobile_web/wasi_web_host.blood) (`index.html`, `present.wgsl`), staging `game.wasm` and `web.manifest`, writing a deterministic `web-itch.zip` with root-relative paths, and reopening `web-itch.zip` to verify every entry's SHA-256 pin against the decoded `web.manifest`. The command never launches a browser, uploads an archive or spawns a compiler.
+
 ### Check a stage or compare supplied frames
 
 ```sh
