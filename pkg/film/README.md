@@ -57,7 +57,9 @@ Host commands (`floki film new/check/build/verify/render/deliver`), the one-bina
 - `DeliveryIssueKind`: `.Schema`, `.EmptyFilmId`, `.BadDigest`, `.BadRange`, `.BadSampleCount`, `.EmptyLedger`, `.DuplicateFrame`, `.NonContiguous`, `.Incomplete`, `.DigestMismatch`, `.ReceiptMismatch`; `DeliveryIssueKind.field()` returns stable dotted names; `DeliveryIssue { kind, frame }` names the offending frame for ledger issues.
 - `DeliveryManifest.validate()`, `DeliveryManifest.digest()`, `FrameDigestLedger.validate()`, `FrameDigestLedger.digest()`, `FrameDigestLedger.pixel_sha256()`, `FrameDigestLedger.audio_sha256()`, `verify_delivery(manifest, ledger, receipt)`, and `check_delivery(manifest, ledger, receipt)`.
 
-Canonical digests use deterministic `std.json.encode` field order followed by `std.crypto.sha256`. The ledger pixel and audio rollups hash the JSON array of per-frame digest strings in ledger order. `verify_delivery` checks manifest and ledger fields, unique contiguous frames, completeness against the manifest range, both rollups, and receipt agreement with the manifest and its canonical digest.
+Canonical digests use the byte order of `std.json.encode`. The ledger feeds one entry at a time into SHA-256. Its pixel and audio rollups hash JSON arrays of digest strings in frame order using the same reusable buffer. The ledger still owns all entries. For valid inputs, hashing and validation need no additional storage proportional to frame count. A discontinuity requires tracking distinct frames outside the contiguous prefix to report duplicates.
+
+`verify_delivery` checks manifest and ledger fields, unique contiguous frames, completeness against the manifest range, both rollups, and receipt agreement with the manifest and its canonical digest.
 
 ### `cache.blood`
 
