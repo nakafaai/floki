@@ -8,7 +8,7 @@
 | --- | --- |
 | `params.blood` | `FilmParams` schema 1: samples (default 32), optional explicit strata, seed (default 12743127), `FilmStock` (default `.Natural`), denoise flag, display view (default `srgb`), preview width (960) and preview samples (8). Validation, canonical SHA-256 digest and `--set key=value` rules. |
 | `clock.blood` | `FilmClock` and `FilmInstant`: exact rational frame rate, 240 Hz tick and 48 kHz sample projection, centered shutter window `open=(360000-angle)/720000`, `close=(360000+angle)/720000`, per-phase midpoint `open+(2k+1)*(close-open)/(2n)`, and deterministic exposure and print seed derivation. |
-| `show.blood` | `FilmShow` service and show-facing types: `FilmSceneCard`, `FilmExposure`, `FilmExposureRecord`, `FilmProofInput` and `FilmProofIssue`. |
+| `show.blood` | `FilmShow` service, the `FilmDevice` native seam and show-facing types: `FilmSceneCard`, `FilmExposure`, `FilmExposureRecord`, `FilmProofInput` and `FilmProofIssue`. |
 | `host.blood` | `FilmHost.load(preset, overrides)` validation order, `FilmShotPlan`, `FilmFramePlan`, reel lookup and contiguous selections for film, shot, reel, frame range and shard. |
 | `layout.blood` | CPU-only `--lint`, `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `FilmScene.transfer` lower bounds. |
 | `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
@@ -33,12 +33,36 @@ priv layer Film(state: ShowState): floki_film_host.FilmShow {
     fn proof(input: floki_film_host.FilmProofInput) -> Vec<floki_film_host.FilmProofIssue> fails { floki_core.FlokiError } { .. }
 }
 
+priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_gpu.GpuHost } {
+    fn expose(request: floki_gpu.DxQueryRequest, first: floki_gpu.FilmStrip, phases: u32,
+        mut painter: floki_film_host.Painter, reflection: [u8], module: [u8])
+        fails { floki_core.FlokiError } {
+        floki_gpu.expose_shutter_windows(request, first, phases, mut painter,
+            reflection, module) catch {
+            error => fail .Unsupported { feature: "DXR film $error" },
+        }
+    }
+    fn print(request: floki_gpu.DxQueryRequest, settings: floki_gpu.FilmDevelopment,
+        pixels: [floki_core.LinearRgb], moments: [floki_gpu.FilmMoments],
+        modules: [floki_gpu.DxComputeModule]) -> floki_gpu.DxComputeReport
+        fails { floki_core.FlokiError } {
+        let plan = settings.plan(pixels, moments, request.budget) catch {
+            error => fail .Invalid { field: "film.negative.$error" },
+        }
+        floki_gpu.compute_windows(request, move plan, modules) catch {
+            error => fail .Unsupported { feature: "film.develop.$error" },
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(ShowState {}) } {
+    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(ShowState {}), FilmDeviceLive } {
         floki_film_host.run(std.os.args().view_of())
     }
 }
 ```
+
+Blood forbids fetched external packages from holding `std.Unsafe`, so the consumer root package owns this small `FilmDeviceLive` layer that forwards the two admitted GPU calls (`expose_shutter_windows` and `compute_windows`). The host library owns all scene precomputation, shutter ordering, sensor accumulation, receipts, PNG readback, cache identity and verification without raw-memory access.
 
 `FilmHost.load` resolves the preset spec, rate, total frames, reels and reel plan, scene cards, show parameters, ordered `--set` overrides and per-shot samples and strata consistency. The effective strata are the explicit `FilmParams.strata` value when set, otherwise the shot's `shutter_samples`. Each frame plan pins the shot, exact tick and sample ranges, strata, per-stratum sample count, exposure seed, print seed, parameter digest and schema 2 `floki_film.CacheKey` with `params_sha256`.
 
