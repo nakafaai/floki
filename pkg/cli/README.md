@@ -227,7 +227,7 @@ Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thr
 
 On Windows, run `floki game play . --window --audio` to rebuild a trusted project and launch its interactive window. For a bounded hardware check, use `floki game play . --probe-av`. Invalid flags fail before the build. A failed build never launches a previous executable. Plain `floki game play .` stays in the terminal.
 
-Use `game view` after a native desktop build to check the existing executable without rebuilding it.
+Use `game view` after a native desktop build to check the existing executable without rebuilding it. CPU inspection reads the verified player stream without entering the native graphics or audio provider. Other view modes require Windows. On an unsupported host the CLI rejects them before launching the player or starting a rebuild.
 
 | Command | Output |
 | --- | --- |
