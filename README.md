@@ -148,6 +148,8 @@ Use a trusted project for `game check`, `game plan`, `game build` and play. The 
 
 The [host library](pkg/host/README.md) provides scene, HUD and audio services. The [game CLI](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) also imports and cooks assets, verifies staged bundles and compares reference frames. Its job queue accepts only offline operations that need no child process.
 
+Use [game agent](pkg/cli/README.md#drive-the-player-from-an-agent) to inspect a verified build, submit actions and record a reproducible session over standard input. [Desktop packaging](pkg/cli/README.md#package-a-desktop-build) with `--store itch` produces a deterministic `game.zip` with relative paths and executable permissions. The CLI reopens the ZIP and validates each file against the staged bundle. Upload and store installation are separate steps.
+
 [Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
 
 ### Development
