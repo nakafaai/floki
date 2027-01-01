@@ -23,7 +23,7 @@ Negative driver codes from the backend are preserved in `.Driver { code }`. The 
 
 ## Backends
 
-The Windows x64 backend lives under `win/` and is a trimmed Direct3D 12 implementation:
+The Windows x64 backend is a trimmed Direct3D 12 implementation in the package root:
 
 - `sys.blood`, `com.blood` and `abi.blood`: Win32 loader calls, `@indirect` COM vtable bindings, D3D12/DXGI/DXC/DXR ABI records and layout checks.
 - `context.blood`, `device.blood`: session context, partial-open unwind, resource creation, barrier batches, fence waits, retirement pooling, descriptor binding and RGBA8 readback.
