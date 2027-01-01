@@ -254,7 +254,7 @@ let pin = inputs.digest()
 let edge = glass.mean(540 * 1920 + 960, 16)?
 ```
 
-The backend selects an offline [FilmPath plan](../gpu/film_path/plan.blood). DXR admits the solid in schema 2. Metal and Vulkan return `FilmPathError.UnsupportedBackend`. Construction leaves hardware disabled. Use `glass.request()`, `glass.scene()` and `glass.plan()` to inspect the exact candidate inputs. The CPU walks use the same positions, indices, band IORs, film parameters, absorption, disk sources and sky widened from f32 to f64.
+The backend selects an offline [FilmPath plan](../gpu/film_path/plan.blood). DXR admits the solid in schema 2. Metal and Vulkan return `FilmPathError.UnsupportedBackend`. Construction leaves hardware disabled. Use `glass.request()`, `glass.scene()` and `glass.plan()` to inspect the exact candidate inputs. The CPU walks use the same positions, indices, band IORs, film parameters, absorption, disk sources and sky widened from f32 to f64. The adapter normalizes the admitted disk directions after widening to satisfy the CPU world's stricter unit-length tolerance. See [glass input bounds](../gpu/README.md#plan-coated-glass-on-dxr).
 
 Inspect `std.json.encode(inputs)` before using the SHA-256 pin. It binds the benchmark schedule, scene and path plan digests, Cauchy coefficients and CPU conventions. The static half-frame shutter uses four equal strata. Pixel indices start at the top left and advance by row. Request a positive multiple of four up to `inputs.slot.reference_samples`. A short prefix such as 16 samples is a diagnostic only.
 
