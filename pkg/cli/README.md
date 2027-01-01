@@ -10,6 +10,8 @@ The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#
 
 ## Scaffold, check and build a Blood film project
 
+The starter grants file and terminal access to the verifier and forwards FFI authority to the GPU dependency through both the renderer and the verifier. A successful lock checks the package permissions. The full build also checks each native operation against the compiler's capability rules.
+
 A film is a Blood program compiled into one binary. There is no authored plan JSON. The CLI creates the workspace, checks its structure and invokes Blood. The compiled film owns rendering, verification and delivery.
 
 The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood). The generated show passes the scene to the host in a `FilmExposure`. Device calls stay in the entry point.
@@ -284,6 +286,12 @@ and both source pins. On a reserved Windows or Apple silicon device, run
 The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
+
+## Measure film scene preparation
+
+The [host benchmarks](film/scene_bench.blood) time Cinder scene construction, Rainlight foliage generation and Spindrift crest preparation without opening a device. Timing stays in `floki_cli` so renderer consumers can build scenes without the benchmark harness.
+
+After `blood --frozen check`, run `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood` for all three. The [reproduction commands](../../docs/benchmarks.md#reproducing-these-cpu-measurements) select individual workloads and sample counts.
 
 ## Inspect a physics benchmark
 

@@ -1,5 +1,7 @@
 # Scene rendering
 
+The [manifest](package.blood) forwards `allow_ffi` to the GPU package that defines the render records. The renderer prepares the scene and checks its target without opening a native device. See [the dependency contract](../../docs/source-boundary.md) for Git consumers.
+
 The film studies build [`floki_film.FilmScene`](../film/scene.blood) values directly. Use [the film material types](../film/material.blood) for finishes and relief. The [GPU camera](../gpu/film.blood) consumes those same values when planning a transfer or exposing a strip.
 
 The [scene builder](scene_builder.blood) accepts [`floki_graph.world.RoomGeometry`](../graph/README.md#build-a-room) and checks its surfaces and clutter against the set recipe before dressing the scene.
@@ -42,11 +44,11 @@ The [fire volume](cinder_volume.blood) divides a reacting jet between two curved
 
 The [ash flakes](cinder_peel.blood) curl away from the crown along the grain. Their ridges and undersides are geometry. Check them against the glowing gaps at the crack and again after the smoke clears. The [wood checks](cinder_wood_tests.blood) also verify at frame 66's first shutter exposure (`2.2125` s) that the camera sees exposed hot pockets between the split banks while the charred shoulders screen recessed embers.
 
-Run `blood --frozen --read-only-store bench pkg/render/cinder_bench.blood` on a checked snapshot to [measure Cinder scene construction](cinder_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
+Run `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_cinder_scene --samples 5` on a checked snapshot to [measure Cinder scene construction](../cli/film/scene_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
 
 [Rainlight](rainlight.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](rainlight_print.blood). The print pass expects even dimensions and produces display RGBA8.
 
-[Measure foliage generation](rainlight_bench.blood) with `blood --frozen --read-only-store bench pkg/render/rainlight_bench.blood`. The output buffer is reserved before timing. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
+[Measure foliage generation](../cli/film/scene_bench.blood) with `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_rainlight_foliage --samples 5`. The scene and benchmark both call [`append_rainlight_foliage`](rainlight_bank.blood) with a preallocated triangle stream and physical time in seconds. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](rainlight_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
 
 [Spindrift](../../docs/spindrift.md) samples a breaking wave and finite-depth capillary waves on one continuous grid. Build [the pool](spindrift.blood) once, then use `pool.exposure(seconds)?` for each shutter time. Its [irradiance calculation](spindrift_sun.blood) supplies direct sunlight gains for the pool floor. [Run the controls](../../docs/spindrift.md#reproduce-the-controls) to check refraction, sight lines and the air-to-foam transition or measure host preparation.
 
