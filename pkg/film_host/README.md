@@ -26,7 +26,7 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 A show package implements `floki_film_show.FilmShow` with a Blood layer and provides it at the binary root:
 
 ```blood
-priv layer Film(state: ShowState): floki_film_show.FilmShow {
+priv layer Film(state: State): floki_film_show.FilmShow {
     fn spec(preset: str) -> floki_film.FilmSpec fails { floki_core.FlokiError } { .. }
     fn reels(spec: floki_film.FilmSpec) -> Vec<floki_film.ReelAssignment> fails { floki_core.FlokiError } { .. }
     fn scenes(spec: floki_film.FilmSpec) -> Vec<floki_film_show.FilmSceneCard> fails { floki_core.FlokiError } { .. }
@@ -63,7 +63,7 @@ priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(ShowState {}), FilmDeviceLive } {
+    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(State {}), FilmDeviceLive } {
         floki_film_host.run(std.os.args().view_of())
     }
 }
