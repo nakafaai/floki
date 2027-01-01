@@ -117,6 +117,13 @@ return an error if their refinement or resolution limit is reached.
 
 ## Check moving limbs and a grip
 
+For one moving segment and a fixed shape, [sweep_segment](contact/sweep.blood)
+reports an observed contact and a lower bound for the full interval.
+The lower bound cannot exceed an observed gap. If a rounded support
+projection contradicts the midpoint, the sweep uses the motion bound
+and subdivides as needed. [Regression cases](contact/sweep_bounds_tests.blood)
+cover a heel and both arm segments moving alongside narrow boards.
+
 Use the [chain queries](contact/articulation/chains.blood) when individual shoulder, elbow, wrist, palm or seated body pieces follow different paths. Build each `MovingSegment` from a unique `PieceId { owner, piece }` and a [SegmentMotion](contact/sweep.blood) with two actual tapered poses. An owner is nonzero. Piece zero is valid. Both lists share one time fraction. Use one-element slices to inspect a particular pair.
 
 ```blood
