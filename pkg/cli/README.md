@@ -177,7 +177,21 @@ The [starter](game/scaffold.blood) pins all Floki dependencies to the same commi
 
 At the text prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop.
 
-For a title with [file-backed resources](../title/README.md#supply-resources-before-play), load the files in the executable adapter. Bind their digests when emitting the plan and pass the pinned specification and current bytes to the player. Run `game play` again after an edit. It regenerates the plan and rebuilds before starting a fresh session. The source and lock digests can stay the same while the plan changes. Record new input for that plan.
+For a desktop [file resource](../player/README.md), put the file in
+`out/assets/` and declare a content binding with a key such as
+`assets/ui/palette.r8`. Pin the SHA-256 of its exact bytes. The generated
+plan command checks the file under `out`. At launch the player reads it
+beside the executable and passes the verified bytes to `playable.create`.
+Read resources by ID. Keep embedded resources in `rules.resources()`.
+Use embedded resources for WASI and mobile libraries. With desktop files
+the native bridge test checks that no handle is issued and that a rejected
+frame copy leaves its destination untouched. An embedded title exercises
+the complete native handle lifecycle. When updating a generated workspace,
+use the matching player revision, `playable` session entry and both
+`bridge` files from the same generator. Keep your authored rules and assets.
+
+After a file edit update its digest, run `game play` to regenerate the plan
+and rebuild, then record new input. A stale digest fails before play.
 
 Try changing the wall cell in `rules.LOBBY` from 11 to 4 in `rules/src/level.blood`. Rebuild and start the lobby with seed 0. Three right steps bring the player into contact with the wall. A fourth leaves the player at cell 3. The same wall position determines collision, the picture and the level digest. Record fresh input after changing the world.
 
@@ -320,6 +334,13 @@ floki game package . out package-win --target windows-x64 --launch game.exe --bu
 ```
 
 [Packaging](game/package_cmd.blood) accepts a project directory or its `game.plan` file, a staging directory and a new destination. Both forms verify the source and lock digest at the project root. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. The build receipt selects the declared target. An explicit `--target` must match it. It checks the platform format and matches title, plan, target, launch path, size and digest to the trusted receipt.
+
+For a desktop title with [file bindings](../player/README.md), stage each
+declared `assets/` file relative to the launch file. For example, a launch
+path of `bin/game` and key `assets/tiles.r8` require `bin/assets/tiles.r8`.
+The packager checks the spelling, type, size and digest against the plan
+before creating the destination. Additional data files are inventoried
+separately. Their presence alone does not make them title resources.
 
 Keep the stage unchanged during packaging. The [staging writer](game/staging.blood) checks the identity of the stage and destination directories, verifies each file copied to `payload/` and reopens `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt` to check them against the scanned entries and build. A successful report still has `launch_verified=false`. The command never executes the payload.
 

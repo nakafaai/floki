@@ -18,6 +18,21 @@ every declared resource before constructing the state. The same slice is
 available to the factory without a second file read. For a procedural title
 with no external resources, return an empty list from `rules.resources()`.
 
+A desktop [file binding](desktop_assets.blood) uses a key such as
+`assets/ui/palette.r8` with the exact SHA-256 of the file. Put it beside
+the executable under that path. The desktop player reads it before calling
+the factory. Supply only embedded resources in `rules.resources()`.
+For plan emission, call `floki_player.load_desktop_resources(spec, rules.resources(), "out")`
+and check the result before writing the plan. Use an explicit executable
+path such as `./game` when launching from a shell. A bare program name
+cannot identify the asset directory.
+
+Use portable relative names under the lowercase `assets/` directory.
+Aliases, links, traversal and JSON or glTF path segments are rejected.
+World documents have a 16 MiB limit, other files 64 MiB each and all
+resources together 256 MiB. The loader reads these files in full.
+WASI and mobile library targets require embedded resources.
+
 When a resource changes, update its content binding and rebuild the plan.
 The [player](session.blood) rejects changed bytes under an old binding before
 the first turn. Even a same-size edit changes the simulation identity once
