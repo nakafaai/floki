@@ -55,6 +55,20 @@ priv struct CachedFrame {
     priv receipt: FilmFrameReceipt
 }
 
+// Written last. The film spec alone cannot identify a reel's provider, and
+// two different exposure records can have the same decoded pixels and PCM.
+@derive(Eq, std.Json)
+priv struct FrameCheckpoint {
+    priv entry: floki_film.CacheEntry
+    priv reel_sha256: str
+    priv receipt_sha256: str
+}
+
+priv fn reel_digest(host: floki_film_show.FilmPlan, shot: u64) -> str fails { floki_core.FlokiError } {
+    let .Some(index) = host.reel_index_for_shot(shot) else { fail .Invalid { field: "film.cache.reel" } }
+    host.reel_plan().entries[index].binding.digest()
+}
+
 priv fn cache_root(cache: str, plan: floki_film_show.FilmFramePlan) -> str {
     let plan_dir = std.path.join(cache, plan.cache_key.plan_sha256)
     let shot_dir = std.path.join(plan_dir, plan.shot_id)
@@ -73,11 +87,15 @@ priv fn load_cached(root: str, host: floki_film_show.FilmPlan, plan: floki_film_
         floki_verify.OriginError.Invalid { .. } | std.sys.IoError { .. } => return .None,
     }
     let entry_raw = entry_bytes.to_str() catch { std.Malformed { .. } => return .None }
-    let entry = std.json.decode<floki_film.CacheEntry>(entry_raw) catch { std.json.Bad { .. } => return .None }
-    if entry.validate_for(plan.cache_key).len() != 0 { return .None }
+    let checkpoint = std.json.decode<FrameCheckpoint>(entry_raw) catch { std.json.Bad { .. } => return .None }
+    let entry: view floki_film.CacheEntry = checkpoint.entry
+    if !entry.validate_for(plan.cache_key).is_empty() || checkpoint.reel_sha256 != reel_digest(host, plan.shot)? {
+        return .None
+    }
     let receipt_bytes = floki_verify.pack_read(cache_receipt_path(root), 2097152) catch {
         floki_verify.OriginError.Invalid { .. } | std.sys.IoError { .. } => return .None,
     }
+    if checkpoint.receipt_sha256 != floki_verify.origin_digest(receipt_bytes.view_of()) { return .None }
     let receipt_raw = receipt_bytes.to_str() catch { std.Malformed { .. } => return .None }
     let receipt = std.json.decode<FilmFrameReceipt>(receipt_raw) catch { std.json.Bad { .. } => return .None }
     let spec = host.spec()
@@ -98,28 +116,35 @@ priv fn load_cached(root: str, host: floki_film_show.FilmPlan, plan: floki_film_
     .Some(CachedFrame { png: std.bytes.Bytes.into_vec(move png_bytes), receipt })
 }
 
-priv fn store_cache(root: str, plan: floki_film_show.FilmFramePlan, raster: floki_core.Extent, rgba: [u8],
-    receipt: FilmFrameReceipt) -> () needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+priv fn store_cache(root: str, host: floki_film_show.FilmPlan, plan: floki_film_show.FilmFramePlan,
+    raster: floki_core.Extent, rgba: [u8], receipt: FilmFrameReceipt)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(root)?
     let written = write_still_png(cache_png_path(root), raster, rgba)?
     if written.rgba_sha256 != receipt.rgba_sha256 || written.png_sha256 != receipt.png_sha256 {
         fail .Invalid { field: "film.cache.png" }
     }
-    write_receipt(cache_receipt_path(root), "${std.json.encode(receipt)}\n")?
+    let payload = "${std.json.encode(receipt)}\n"
+    write_receipt(cache_receipt_path(root), payload)?
     let entry = floki_film.CacheEntry {
         key: plan.cache_key.clone(), pixel_sha256: receipt.rgba_sha256.clone(),
         audio_sha256: receipt.audio_sha256.clone(),
     }
     entry.check()?
-    write_receipt(cache_entry_path(root), "${std.json.encode(entry)}\n")?
+    let checkpoint = FrameCheckpoint {
+        entry, reel_sha256: reel_digest(host, plan.shot)?, receipt_sha256: floki_verify.origin_digest(payload),
+    }
+    write_receipt(cache_entry_path(root), "${std.json.encode(checkpoint)}\n")?
     let back_bytes = floki_verify.pack_read(cache_entry_path(root), 1048576) catch {
         _ => fail .Invalid { field: "film.cache.readback" }
     }
     let back_raw = back_bytes.to_str() catch { _ => fail .Invalid { field: "film.cache.readback" } }
-    let back = std.json.decode<floki_film.CacheEntry>(back_raw) catch {
+    let back = std.json.decode<FrameCheckpoint>(back_raw) catch {
         _ => fail .Invalid { field: "film.cache.readback" }
     }
-    if back.validate_for(plan.cache_key).len() != 0 { fail .Invalid { field: "film.cache.mismatch" } }
+    if back != checkpoint || !back.entry.validate_for(plan.cache_key).is_empty() {
+        fail .Invalid { field: "film.cache.mismatch" }
+    }
 }
 
 /// Render a contiguous selection into a new or existing directory, writing
@@ -129,6 +154,20 @@ pub fn render_frames(host: floki_film_show.FilmPlan, optics: FilmOptics, adapter
     selection: floki_film_show.FilmSelection, out_dir: str, cache: Option<str>, resume: bool) -> FilmRenderReport
     needs { floki_film_show.FilmShow, FilmDevice, std.sys.Fs }
     fails { floki_core.FlokiError, std.sys.IoError } {
+    let shaders = [m.identity() for m in optics.modules]
+    render_selection(host, adapter, optics.audit, shaders.view_of(), selection, out_dir, cache, resume) { plan, raster =>
+        capture_frame(host.clock(), host, plan, raster, adapter, optics, .None, HOST_BUDGET_BYTES)?
+    }?
+}
+
+// Keep device work at the cache miss. The host owns the same admission,
+// checkpoint, output and master paths for every frame in the selection.
+priv fn render_selection(host: floki_film_show.FilmPlan, adapter: u32, camera: ShaderAudit,
+    shaders: [floki_gpu.DxComputeIdentity], selection: floki_film_show.FilmSelection,
+    out_dir: str, cache: Option<str>, resume: bool,
+    capture: (floki_film_show.FilmFramePlan, floki_core.Extent) -> CaptureOutput fails E) -> FilmRenderReport
+    needs { floki_film_show.FilmShow, std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError, E } {
     let range = host.select_frames(selection.first_frame, selection.frames)?
     if resume && cache.is_none() { fail .Invalid { field: "film.resume.cache" } }
     if cache is .Some(path) && path.trim().is_empty() { fail .Invalid { field: "film.cache" } }
@@ -146,7 +185,6 @@ pub fn render_frames(host: floki_film_show.FilmPlan, optics: FilmOptics, adapter
         .Some(path) => path.clone(),
         .None => "none",
     }
-    let shaders = [m.identity() for m in optics.modules]
     let entries = Vec.with_capacity<floki_film.FrameDigestEntry>(range.frames)
     let outputs = Vec.with_capacity<FilmRenderFrameEntry>(selection.frames)
     let rendered: u64 = 0
@@ -160,7 +198,7 @@ pub fn render_frames(host: floki_film_show.FilmPlan, optics: FilmOptics, adapter
             .None => .None,
         }
         let cache_loaded: Option<CachedFrame> = match root.clone() {
-            .Some(path) if resume => load_cached(path, host, plan, adapter, optics.audit, shaders.view_of())?,
+            .Some(path) if resume => load_cached(path, host, plan, adapter, camera, shaders)?,
             _ => .None,
         }
         match cache_loaded {
@@ -180,8 +218,7 @@ pub fn render_frames(host: floki_film_show.FilmPlan, optics: FilmOptics, adapter
                 resumed += 1
             },
             .None => {
-                let captured = capture_frame(host.clock(), host, plan, raster, adapter, optics,
-                    .None, HOST_BUDGET_BYTES)?
+                let captured = capture(plan, raster)?
                 let CaptureOutput { receipt, rgba, linear } = captured
                 let _ = linear
                 let written = write_still_png(out_png, raster, rgba.view_of())?
@@ -192,7 +229,7 @@ pub fn render_frames(host: floki_film_show.FilmPlan, optics: FilmOptics, adapter
                 let payload = "${std.json.encode(receipt)}\n"
                 write_receipt(out_json, payload)?
                 match root.clone() {
-                    .Some(path) => store_cache(path, plan, raster, rgba.view_of(), receipt)?,
+                    .Some(path) => store_cache(path, host, plan, raster, rgba.view_of(), receipt)?,
                     .None => {},
                 }
                 entries.push(floki_film.FrameDigestEntry {
@@ -210,10 +247,11 @@ pub fn render_frames(host: floki_film_show.FilmPlan, optics: FilmOptics, adapter
     }
     let ledger = floki_film.FrameDigestLedger { entries }
     if ledger.validate().len() != 0 { fail .Invalid { field: "film.ledger" } }
-    let ledger_path = std.path.join(out_dir, "ledger.json")
-    write_receipt(ledger_path, "${std.json.encode(ledger)}\n")?
     let master_path = std.path.join(out_dir, "master.wav")
     let master = write_master(master_path, move stream, host.spec(), host.clock(), ledger)?
+    // A failed master must not advertise a new selection as complete.
+    let ledger_path = std.path.join(out_dir, "ledger.json")
+    write_receipt(ledger_path, "${std.json.encode(ledger)}\n")?
     FilmRenderReport {
         preset: host.preset(), selection: selection.clone(),
         frames: selection.frames, width: raster.width, height: raster.height,
