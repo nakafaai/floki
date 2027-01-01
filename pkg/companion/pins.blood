@@ -11,6 +11,8 @@ pub struct PinExposure {
     pub crop: floki_interop.ViewportRect
     pub crop_digest: str
     pub provenance_id: str
+    @std.Json(omit_empty)
+    pub anchor: Option<PixelAnchor> = .None
 }
 
 pub fn FeedbackPin.detail(pin: FeedbackPin) -> Option<floki_interop.FeedbackDetail> {
@@ -70,6 +72,7 @@ priv fn resolve_pin_target(state: CompanionState, raw_target: str) -> (str, str)
 priv fn prepare_pin(
     state: CompanionState, target: str, note: str, severity: str = "info",
     pose_override: Option<CameraPose> = .None, tick_override: Option<u64> = .None,
+    revision_override: Option<u64> = .None,
 ) -> FeedbackPin fails { floki_core.FlokiError } {
     if state.read_only { fail .Unsupported { feature: "companion.read_only" } }
     if state.pins.len() >= MAX_PINS { fail .OutOfRange }
@@ -89,12 +92,14 @@ priv fn prepare_pin(
     let time_ns = floki_core.time_at(floki_core.FrameIndex { value: tick }, .Hz240)?.value
     let seq = state.pins.len() + 1
     let pin_id = companion_stable_id(.Operation, state.session, "pin-$seq")?
-    let canonical = "${state.session}|${state.revision}|$seq|$tick|$stable_id|$sev|$clean_note|${std.json.encode(pose)}"
+    let revision = revision_override ?? state.revision
+    if revision > state.revision { fail .OutOfRange }
+    let canonical = "${state.session}|$revision|$seq|$tick|$stable_id|$sev|$clean_note|${std.json.encode(pose)}"
     let pin = FeedbackPin {
         pin_id,
         sequence: seq,
         session: state.session.clone(),
-        revision: state.revision,
+        revision,
         tick,
         time_ns,
         target_stable_id: stable_id,
@@ -135,12 +140,21 @@ pub fn CompanionState.list_pins(state: CompanionState, severity: str = "", limit
     out
 }
 
-/// Encode the current pin ledger with a deterministic SHA-256 content digest.
+// Live feedback follows the stable project across committed edits.
+priv fn pin_scope(state: CompanionState) -> str {
+    if state.pin_project.is_empty() { state.world_digest.clone() } else { state.pin_project.clone() }
+}
+
+pub fn review_pin_path(state_path: str) -> str {
+    if state_path.is_empty() { return "" }
+    "$state_path.review-pins.json"
+}
+
 priv fn encode_ledger(state: CompanionState, move pins: Vec<FeedbackPin>) -> str {
     let body = PinLedger {
         version: LEDGER_VERSION,
         session: state.session.clone(),
-        world_digest: state.world_digest.clone(),
+        world_digest: pin_scope(state),
         pins: move pins,
         ledger_sha256: "",
     }
@@ -203,7 +217,7 @@ pub fn CompanionState.save_pin_ledger(state: CompanionState, path: str)
 pub fn CompanionState.load_pin_ledger(mut state: CompanionState, path: str)
     -> u64 needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
     if path.is_empty() || !std.sys.Fs.exists(path)? { return 0 }
-    state.pins = read_pin_ledger(path, state.session, state.world_digest)?
+    state.pins = read_pin_ledger(path, state.session, pin_scope(state))?
     state.pins.len()
 }
 
@@ -231,6 +245,19 @@ pub fn read_pin_ledger(path: str, session: str, world_digest: str) -> Vec<Feedba
             }
             let query = floki_interop.ViewportLookup { scope, id: pin.pin_id.clone() }
             let .Some(detail) = pin.detail() else { fail .Invalid { field: "pin_ledger.exposure" } }
+            if exposure.anchor is .Some(anchor) {
+                let edit = ReviewNote {
+                    expected_rev: anchor.expected_rev, op_id: anchor.op_id.clone(), point: anchor.point,
+                    note: pin.note.clone(), severity: pin.severity.clone(),
+                }
+                if !companion_identifier(anchor.op_id) || frame.project != world_digest ||
+                    anchor.expected_rev < frame.applied_rev || anchor.witness.target != pin.target_stable_id ||
+                    anchor.witness.crop != exposure.crop || anchor.witness.label != pin.target_label ||
+                    exposure.provenance_id != exposure.receipt.receipt_id ||
+                    anchor.request_digest != pin_request_digest(exposure.author, exposure.provenance_id, edit) {
+                    fail .Invalid { field: "pin_ledger.anchor" }
+                }
+            }
             if frame.session != pin.session || frame.applied_rev.value != pin.revision ||
                 !companion_identifier(exposure.author) || (try detail.check(query)).is_err() {
                 fail .Invalid { field: "pin_ledger.exposure" }
@@ -242,4 +269,186 @@ pub fn read_pin_ledger(path: str, session: str, world_digest: str) -> Vec<Feedba
         }
     }
     ledger.pins
+}
+
+/// Durable operation identity and the exact mapping used for a spatial
+/// pin. Reopening the pin never consults today's camera or newest picture.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct PixelAnchor {
+    pub op_id: str
+    pub expected_rev: floki_interop.ViewportCounter
+    pub request_digest: str
+    pub point: PaintedPoint
+    pub witness: SpatialWitness
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+priv struct ReviewNote {
+    priv expected_rev: floki_interop.ViewportCounter
+    priv op_id: str
+    priv point: PaintedPoint
+    priv note: str
+    priv severity: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "snake_case", deny_unknown_fields)
+priv enum ReviewAction {
+    Paint { window: str, receipt: str, ordinal: floki_interop.ViewportCounter, digest: str },
+    Pick { window: str, receipt: str, point: PaintedPoint },
+    Pin { window: str, receipt: str, edit: ReviewNote },
+}
+
+priv fn review_item(hub: Hub, id: str) -> RetainedPicture fails { AccessError } {
+    let .Some(book) = hub.index.review else { fail .Scope }
+    for item in book.pictures {
+        if item.evidence.id == id { return item.clone() }
+    }
+    fail .Scope
+}
+
+priv fn review_proof(hub: Hub, item: RetainedPicture) -> ExposureProof needs { std.sys.Fs } fails { AccessError } {
+    if hub.review.volatile_proof is .Some(proof) && proof.key == item.evidence.receipt.key { return proof.clone() }
+    load_exposure(hub.config.viewport_path, item)?
+}
+
+// Presentation order is per authenticated browser window. An ack for an
+// older comparison pane must never rewind the session's displayed head.
+priv fn remember_paint(mut hub: Hub, grant: str, window: str, receipt: str, digest: str, ordinal: u64)
+    needs { std.sys.Fs } fails { AccessError } {
+    if !companion_identifier(window) || ordinal == 0 { fail .Scope }
+    let item = review_item(hub, receipt)?
+    if item.rgba_sha256 != digest { fail .Scope }
+    let row = hub.review.views.len()
+    for i in 0..hub.review.views.len() {
+        let v = hub.review.views[i]
+        if v.grant == grant && v.view_id == window {
+            if ordinal <= v.ordinal { fail .Scope }
+            row = i
+            break
+        }
+    }
+    if row == hub.review.views.len() && row >= 16 { fail .Limit }
+    let key = item.evidence.receipt.key
+    if key.incarnation == hub.scope.incarnation && current_frame(hub, key) && hub.index.displayed != .Some(key.clone()) {
+        hub.displayed(key)?
+    }
+    if row == hub.review.views.len() {
+        hub.review.views.push(PaintedView { grant: grant.clone(), view_id: window.clone(), ordinal })
+    }
+    hub.review.views[row].ordinal = ordinal
+    hub.review.views[row].receipts.retain { id => id != receipt }
+    if hub.review.views[row].receipts.len() >= 8 {
+        let _ = hub.review.views[row].receipts.remove(0) catch { _ => fail .Scope }
+    }
+    hub.review.views[row].receipts.push(receipt.clone())
+}
+
+priv fn observed_item(hub: Hub, grant: str, window: str, id: str) -> RetainedPicture fails { AccessError } {
+    for v in hub.review.views {
+        if v.view_id == window && v.grant == grant && v.receipts.contains(id) { return review_item(hub, id)? }
+    }
+    fail .Scope
+}
+
+priv fn feedback_crop(hub: Hub, item: RetainedPicture, rect: floki_interop.ViewportRect) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { AccessError } {
+    let rgba = retained_rgba(hub.config.viewport_path, item)?
+    let png = crop_png(item.evidence.receipt.source, rgba.view_of(), rect)?
+    let decoded = image.decode(png.view_of(), image.Caps { max_pixels: floki_interop.MAX_VIEWPORT_PIXELS }) catch { _ => fail .Scope }
+    if decoded.w != rect.x1 - rect.x0 || decoded.h != rect.y1 - rect.y0 { fail .Scope }
+    let stride = decoded.w.to_u64() * 4
+    for i in 0..decoded.h.to_u64() {
+        let start = ((rect.y0.to_u64() + i) * item.evidence.receipt.source.width.to_u64() + rect.x0.to_u64()) * 4
+        if !std.bytes.eq(rgba.view_range(start, start + stride), decoded.pixels.view_of()[i * stride..(i + 1) * stride]) {
+            fail .Scope
+        }
+    }
+    png
+}
+
+priv fn pin_request_digest(author: str, id: str, edit: ReviewNote) -> str {
+    companion_digest("${author}|${id}|${std.json.encode(edit)}")
+}
+
+priv fn save_spatial_pin(mut hub: Hub, item: RetainedPicture, author: str, edit: ReviewNote)
+    -> FeedbackPin needs { std.sys.Fs } fails { AccessError } {
+    if hub.state.read_only || hub.config.read_only || hub.invalidated || hub.config.ledger_path.is_empty() { fail .Forbidden }
+    if !companion_identifier(edit.op_id) || edit.note.len() > 512 || edit.note.trim() != edit.note ||
+        edit.severity.is_empty() || edit.severity.trim() != edit.severity { fail .Scope }
+    let id = item.evidence.id
+    let digest = pin_request_digest(author, id, edit)
+    for pin in hub.state.pins {
+        let .Some(exposure) = pin.exposure else { continue }
+        let .Some(anchor) = exposure.anchor else { continue }
+        if exposure.author != author || anchor.op_id != edit.op_id { continue }
+        if anchor.request_digest != digest { fail .Lease }
+        return pin.clone()
+    }
+    if edit.expected_rev.value != hub.state.revision || hub.review.accepted != hub.state.revision { fail .Lease }
+    let proof = review_proof(hub, item)?
+    let receipt = item.evidence.receipt
+    let witness = resolve_point(proof, receipt, edit.point)?
+    let png = feedback_crop(hub, item, witness.crop)?
+    let camera_path = "part/${item.part}/shot/${item.shot}/camera"
+    let camera = companion_stable_id(.Entity, hub.state.session, camera_path) catch { _ => fail .Scope }
+    let pin = prepare_pin(hub.state, witness.target, edit.note, edit.severity,
+        .Some(proof.camera), .Some(proof.tick_start.value), .Some(receipt.key.applied_rev.value)) catch { _ => fail .Scope }
+    if pin.target_label != witness.label { fail .Scope }
+    let exposure = PinExposure {
+        receipt: receipt.clone(), author: author.clone(), camera_id: camera, crop: witness.crop,
+        crop_digest: floki_verify.origin_digest(png.view_of()), provenance_id: id.clone(),
+        anchor: .Some(PixelAnchor {
+            op_id: edit.op_id.clone(), expected_rev: edit.expected_rev, request_digest: digest,
+            point: edit.point, witness: move witness,
+        }),
+    }
+    pin.digest = companion_digest("${pin.digest}|${std.json.encode(exposure)}")
+    pin.exposure = .Some(move exposure)
+    commit_pin(mut hub.state, pin, hub.config.ledger_path) catch { _ => fail .Limit }
+    pin
+}
+
+priv fn verified_crop(hub: Hub, pin: FeedbackPin) -> std.bytes.Bytes needs { std.sys.Fs } fails { AccessError } {
+    let .Some(exposure) = pin.exposure else { fail .Scope }
+    let .Some(anchor) = exposure.anchor else { fail .Scope }
+    let item = review_item(hub, exposure.provenance_id)?
+    let proof = review_proof(hub, item)?
+    let witness = resolve_point(proof, item.evidence.receipt, anchor.point)?
+    if item.evidence.receipt != exposure.receipt || witness != anchor.witness || exposure.crop != witness.crop ||
+        pin.target_stable_id != witness.target || pin.camera_pose != proof.camera || pin.tick != proof.tick_start.value {
+        fail .Scope
+    }
+    let png = feedback_crop(hub, item, witness.crop)?
+    if floki_verify.origin_digest(png.view_of()) != exposure.crop_digest { fail .Scope }
+    png
+}
+
+priv fn review_action(mut hub: Hub, grant: str, proof: BrowserProof, body: str) -> str
+    needs { std.sys.Fs, CompanionClock } fails { AccessError } {
+    if !hub.review.active || body.len() > MAX_CONTROL_BYTES { fail .Scope }
+    if proof.origins.len() != 1 || proof.csrf.len() != 1 { fail .Csrf }
+    let action = std.json.decode<ReviewAction>(body) catch { _ => fail .Scope }
+    let right: AccessRight = match action { .Paint => .Pixels, .Pick => .Inspect, .Pin => .Pin }
+    hub_authorize(mut hub, grant, proof, right)?
+    let .Some(token) = hub.ledger.tokens.get_view(grant) else { fail .InvalidGrant }
+    if !token.budgets.actions.allow(CompanionClock.now_ns()) { fail .Limit }
+    let author = token.claims.subject.clone()
+    match action {
+        .Paint { window, receipt, ordinal, digest } => {
+            remember_paint(mut hub, grant, window, receipt, digest, ordinal.value)?
+            std.json.encode(ordinal)
+        },
+        .Pick { window, receipt, point } => {
+            let item = observed_item(hub, grant, window, receipt)?
+            let exposure = review_proof(hub, item)?
+            std.json.encode(resolve_point(exposure, item.evidence.receipt, point)?)
+        },
+        .Pin { window, receipt, edit } => {
+            let item = observed_item(hub, grant, window, receipt)?
+            std.json.encode(save_spatial_pin(mut hub, item, author, edit)?)
+        },
+    }
 }

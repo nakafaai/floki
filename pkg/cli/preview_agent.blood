@@ -8,6 +8,56 @@ priv struct PreviewAgent {
     priv pins: Vec<floki_companion.FeedbackPin>
 }
 
+// A revision and materialized world alone cannot identify a journal.
+// Save, restore and job requests can produce identical scene bytes with
+// a different input history. Check the ordered receipts as well.
+priv fn verify_review_history(s: AgentSession, index: floki_companion.ViewportIndex) fails { floki_core.FlokiError } {
+    let .Some(book) = index.review else { return }
+    let count: u64 = 0
+    let digest = ""
+    for item in book.pictures {
+        let end = item.replay.end_input.value
+        if end > s.records.len() || end < count { fail .Invalid { field: "review.interval" } }
+        while count < end {
+            let record = s.records[count]
+            digest = session_receipt_digest(digest, record.request, record.reply)
+            count += 1
+        }
+        let revision = if end == 0 { 0u64 } else { s.records[end - 1].reply.revision }
+        let last = if end == 0 { "initial" } else { s.records[end - 1].request.op_id.clone() }
+        if item.input_digest != session_hash(digest) || item.replay.op_id != last ||
+            item.replay.frame.applied_rev.value != revision ||
+            revision_digest(s, revision) != .Some(item.replay.state_digest.clone()) {
+            fail .Invalid { field: "review.prefix" }
+        }
+    }
+}
+
+// Recovery cannot claim the newest journal revision before it has a
+// picture. Replay only the checkpoint prefix that produced the last still.
+priv fn restored_revision(cli: SessionCli, baseline: AgentSession, current: AgentSession)
+    -> AgentSession needs { std.sys.Fs } fails { std.sys.IoError, floki_core.FlokiError } {
+    let path = floki_companion.viewport_index_path(cli.state)
+    let .Some(old) = floki_companion.load_viewport_index(path)? else { return current.clone() }
+    if old.scope.project != current.base || old.scope.session != current.name ||
+        revision_digest(current, old.applied_rev.value) != .Some(old.applied_digest.clone()) {
+        fail .Invalid { field: "review.journal" }
+    }
+    let .Some(book) = old.review else { return current.clone() }
+    verify_review_history(current, old)?
+    let end = book.pictures[book.pictures.len() - 1].replay.end_input.value
+    let replay = baseline.clone()
+    replay.read_only = false
+    for record in current.records {
+        if replay.records.len() == end { break }
+        if replay.apply(record.request) != record.reply { fail .Invalid { field: "review.replay" } }
+    }
+    replay.read_only = current.read_only
+    if replay.revision != old.applied_rev.value || replay.digest != old.applied_digest ||
+        session_hash(std.json.encode(replay.world())) != old.world_digest { fail .Invalid { field: "review.checkpoint" } }
+    replay
+}
+
 priv fn agent_open(s: AgentSession, state: str) -> PreviewAgent
     needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
     let path = floki_companion.viewport_index_path(state)
@@ -21,6 +71,7 @@ priv fn agent_open(s: AgentSession, state: str) -> PreviewAgent
         revision_digest(s, index.applied_rev.value) != .Some(index.applied_digest.clone()) {
         fail .Invalid { field: "viewport.journal" }
     }
+    verify_review_history(s, index)?
     let pins = preview_pins(index, state)?
     PreviewAgent { scope: index.scope.clone(), index: .Some(move index), pins: move pins }
 }
@@ -45,21 +96,51 @@ priv fn agent_describe(agent: PreviewAgent, s: AgentSession) -> str {
             displayed_rev = std.json.encode(frame.applied_rev)
         }
     }
+    let feedback: u64 = 0
+    for pin in agent.pins {
+        if pin.exposure is .Some(e) && e.receipt.key.incarnation == agent.scope.incarnation { feedback += 1 }
+    }
     let revisions = "{\"acceptedRev\":$accepted,\"appliedRev\":$applied,\"displayedRev\":$displayed_rev}"
-    "{\"scope\":${std.json.encode(agent.scope)},\"capabilities\":${std.json.encode(capabilities)},\"revisions\":$revisions,\"displayed\":$displayed,\"sceneCursor\":\"${scene_cursor(s)}\",\"feedbackCursor\":\"${agent.pins.len()}\"}"
+    "{\"scope\":${std.json.encode(agent.scope)},\"capabilities\":${std.json.encode(capabilities)},\"revisions\":$revisions,\"displayed\":$displayed,\"sceneCursor\":\"${scene_cursor(s)}\",\"feedbackCursor\":\"$feedback\"}"
+}
+
+// An old scope is useful only for the immutable receipts that the
+// validated review index kept. Edits and scene deltas stay on the head.
+priv fn retained_session(agent: PreviewAgent, scope: floki_interop.ViewportScope) -> bool {
+    if scope == agent.scope { return true }
+    if scope.session != agent.scope.session || scope.project != agent.scope.project { return false }
+    if agent.index is .Some(index) && index.review is .Some(book) {
+        for row in book.pictures {
+            if row.evidence.receipt.key.incarnation == scope.incarnation { return true }
+        }
+    }
+    false
 }
 
 priv fn agent_lookup(agent: PreviewAgent, method: str, query: floki_interop.ViewportLookup)
     -> str fails { floki_interop.ViewportFailure } {
-    if query.scope != agent.scope { fail preview_fault("scope_mismatch", "scope", "authorized session") }
+    if !retained_session(agent, query.scope) { fail preview_fault("scope_mismatch", "scope", "authorized session") }
     if method == "feedback.get" {
         for pin in agent.pins {
             if pin.pin_id != query.id { continue }
             let .Some(detail) = pin.detail() else { break }
+            if detail.pin.frame.incarnation != query.scope.incarnation { continue }
             detail.check(query)?
             return std.json.encode(detail)
         }
     } else if agent.index is .Some(index) {
+        if index.review is .Some(book) {
+            for row in book.pictures {
+                if row.evidence.id != query.id || row.evidence.receipt.key.incarnation != query.scope.incarnation { continue }
+                if method == "replay.receipt" {
+                    row.replay.check(query)?
+                    return std.json.encode(row.replay)
+                }
+                row.evidence.check(query)?
+                return std.json.encode(row.evidence)
+            }
+            fail preview_fault("frame_expired", "id", "retained scoped receipt")
+        }
         if method == "replay.receipt" {
             for item in index.replays {
                 if item.id != query.id { continue }
@@ -94,12 +175,8 @@ priv fn agent_read(agent: PreviewAgent, s: AgentSession, method: str, params: st
             std.json.encode(query.read(window)?)
         },
         .Since { params: query } => {
-            let window = if agent.index is .Some(index) { feedback_window(index, agent.pins) } else {
-                floki_interop.DeltaWindow<floki_interop.FeedbackSummary> {
-                    scope: agent.scope.clone(), cursor: .{ value: 0 }, rev: .{ value: 0 },
-                    digest: s.base.clone(), entries: [],
-                }
-            }
+            if !retained_session(agent, query.scope) { fail preview_fault("scope_mismatch", "scope", "authorized session") }
+            let window = feedback_window(query.scope, agent.pins)
             std.json.encode(query.read(window)?)
         },
         .Feedback { params: query } | .Replay { params: query } | .Evidence { params: query } =>
