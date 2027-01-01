@@ -119,6 +119,15 @@ The default build uses the declared native profile, `--opt 3` and `--lto full`. 
 
 Run `floki game build DIR --target wasm32-wasip1 --opt z` to compile the title's `portable.main` as a [WASI agent command](../player/README.md#run-a-portable-agent). Declare both the slug and profile as `wasm32-wasip1`. Build targets sequentially because they regenerate the same plan. A WASI Preview 1 host runs the module over standard streams. Browser display, audio output and web store packaging require a separate host. The desktop packager accepts only desktop receipts.
 
+For a native app, compile the [session library](../player/README.md#embed-a-native-session) with the target SDK. Run one command at a time in the project directory.
+
+| Command | Toolchain | Output | Receipt |
+| --- | --- | --- | --- |
+| `floki game build . --target android-arm64 --opt z` | Android NDK on `ANDROID_NDK_HOME` | `out-android/libfloki_game.so` | `game.android.build` |
+| `floki game build . --target ios-arm64 --opt z` | macOS with the iPhoneOS SDK | `out-ios/libfloki_game.a` | `game.ios.build` |
+
+Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit the game in `rules/` and `game/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
+
 The starter verifies [resource bindings](../title/README.md#supply-resources-before-play) before writing the plan. The executable verifies the same resources before starting gameplay. A procedural title can return an empty list when its content ledger is empty.
 
 At the prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop. The starter shows position as text. It opens no GPU window and makes no measurement of graphics or audio devices.
