@@ -2,7 +2,7 @@
 
 ## What the repository ships
 
-Floki's [workspace](../workspace.blood) pins Blood 0.0.29. The [lock](../package.lock) fixes the Git revision and content digest of 21 official packages from this release at `e81cbcb1b714fe58b5f7105029795fb684385674`. Direct imports use `source: .Blood`. All 36 library packages have empty host capabilities.
+Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package.lock) fixes the Git revision and content digest of 22 official packages from this release at `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`. Direct imports use `source: .Blood`. All 36 library packages have empty host capabilities.
 
 | Package | Consumer | Contract |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.29. The [lock](../package
 | `tls`, `tls.io`, `schedule` | Companion | Fs for trust roots, Fs and Net for records, Clock for schedules. TLS server, handshake and stream operations need the `tls.Tls` capability. The CLI preview root supplies the `tls.Unaudited` layer and Companion opens `tls.Server` values through it. |
 | `watch`, `walk`, `git.config` | Companion via watch | Clock, Env and Fs for watch. Only Env and Fs reach walk. Both have upstream FFI declarations and zero C sources. The Git config parser has no capabilities. |
 
-Companion also imports `verify` only in tests. The only transitive workspace grant is `watch -> walk`. The [DAG check](../pkg/cli/dag_manifest.blood) rejects Process propagation beyond the two HTTP packages and CLI's Companion edge. The [source inventory](../pkg/cli/source_audit.blood) pins the exact manifests and lock. Blood 0.0.29 gates TLS through `tls.Tls` and JWT cryptography through `crypto.Crypto`. Floki supplies the pre-alpha `tls.Unaudited` layer at the CLI preview root and `crypto.Unaudited` in the Companion grant issuer. Blood's cryptography, WebSocket handshake and TLS remain unaudited pre-alpha facilities for private experiments.
+Companion also imports `verify` only in tests. The only transitive workspace grant is `watch -> walk`. The [DAG check](../pkg/cli/dag_manifest.blood) rejects Process propagation beyond the two HTTP packages and CLI's Companion edge. The [source inventory](../pkg/cli/source_audit.blood) pins the exact manifests and lock. Blood 0.0.30 gates TLS through `tls.Tls` and JWT cryptography through `crypto.Crypto`. Floki supplies the pre-alpha `tls.Unaudited` layer at the CLI preview root and `crypto.Unaudited` in the Companion grant issuer. Blood's cryptography, WebSocket handshake and TLS remain unaudited pre-alpha facilities for private experiments.
 
 [Ink](../pkg/ink/README.md) binds both words of a scoped [core](../pkg/core/README.md) identifier to a [visibility](../pkg/visibility/README.md) chart. Its [manifest](../pkg/ink/package.blood) grants no host capabilities. Visibility remains independent of core, and the surface binding uses the existing 32-byte depth tag.
 

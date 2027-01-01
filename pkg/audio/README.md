@@ -74,7 +74,7 @@ Annex 2 supplies the four-phase interpolator used at 192 kHz. Flush the eleven r
 - The meter supports 48 kHz channel programmes through 5.1. Advanced layouts, object rendering and other editions are outside the implementation. No certification is claimed. See the [ITU revision history](https://www.itu.int/rec/R-REC-BS.1770/en) and [EBU test set](https://tech.ebu.ch/publications/ebu_loudness_test_set) for independent conformance work.
 - The host owns delivery profiles, source permissions, decoder alignment and final container checks. This package does not resample or encode lossy formats.
 
-Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.29 and locked dependencies. The [dialogue tests](dialogue_tests.blood) split a take at a fractional frame boundary. The [programme test](programme_tests.blood) checks a continuous mix against five consecutive blocks, including the reconstructed stems and limited master.
+Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.30 and locked dependencies. The [dialogue tests](dialogue_tests.blood) split a take at a fractional frame boundary. The [programme test](programme_tests.blood) checks a continuous mix against five consecutive blocks, including the reconstructed stems and limited master.
 
 ## Modular DSP graph, HRTF spatializer and adaptive music
 

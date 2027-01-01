@@ -4,7 +4,7 @@ The [Blood recipe](../pkg/cli/helio.blood) constructs the dial, its motion and t
 
 ## Regenerate and compare
 
-The original checked-in reference PNGs were generated on the historical Blood 0.0.25 baseline (`compiler 02fef4fd`, `store e480e909`) in development mode on Windows x64; active `main` builds run on Blood 0.0.29 (`store_vintage: 0a10e4f809e611dba4c323af17cec0fd48832b11ae129af8ae524d4661b55787`) and reproduce the same deterministic manifest and assets. From a clean checkout, use two new output directories. On Windows, build with `-o floki.exe` and use `.\floki.exe`.
+The original checked-in reference PNGs were generated on the historical Blood 0.0.25 baseline (`compiler 02fef4fd`, `store e480e909`) in development mode on Windows x64; active `main` builds run on Blood 0.0.30 (`store_vintage: 0a10e4f809e611dba4c323af17cec0fd48832b11ae129af8ae524d4661b55787`) and reproduce the same deterministic manifest and assets. From a clean checkout, use two new output directories. On Windows, build with `-o floki.exe` and use `.\floki.exe`.
 
 ```sh
 blood pkg fetch

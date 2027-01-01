@@ -8,7 +8,7 @@ All four phases of [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) an
 
 | Metric | Live baseline (`714e91a`) | Authoritative source |
 | --- | --- | --- |
-| Blood toolchain | `0.0.29` current pin (`0.0.26` at the `714e91a` baseline; zero source-convention violations across all 7 rewrite passes) | [workspace.blood](../../workspace.blood), [ci.yml](../../.github/workflows/ci.yml) |
+| Blood toolchain | `0.0.30` current pin (`0.0.26` at the `714e91a` baseline; zero source-convention violations across all 7 rewrite passes) | [workspace.blood](../../workspace.blood), [ci.yml](../../.github/workflows/ci.yml) |
 | Workspace packages | 20 strict DAG members (`67` direct grants) | [dag.blood](../../pkg/cli/dag.blood) |
 | Zero-capability libraries (`caps: []`) | 18 of 20 packages (`pkg/gpu` links only OS libs/reviewed `@indirect`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood), [source-boundary.md](../source-boundary.md) |
 | Host entry packages | 2 (`pkg/cli`, `pkg/desktop`, capped to `.Fs`, `.Stdio`, `.Env`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
@@ -162,7 +162,7 @@ The 35-package table above defines the **Phase G0-G6 (27 packages) and Phase G0-
 
 ### Multi-Platform Target & Console HAL Contract
 
-Because Layers 0 through 4 declare `caps: []`, one game project compiles across seven targets through `floki export <target>` using Blood `0.0.29` cross-compilation (`--target TRIPLE --opt z --lto full`):
+Because Layers 0 through 4 declare `caps: []`, one game project compiles across seven targets through `floki export <target>` using Blood `0.0.30` cross-compilation (`--target TRIPLE --opt z --lto full`):
 
 | Target | Triple / Runtime | GPU Backend | Host Adapter |
 | --- | --- | --- | --- |
@@ -193,7 +193,7 @@ Target envelopes (measured honestly, never estimated as shipped until verified o
 `floki daemon --preview` preserves Pure Blood `.blood` files and transactional JSON revision journals as the single source of truth (zero binary GUI editor files) while adding two synchronized live surfaces:
 
 - **Surface A (Native GPU Viewport):** Full-speed D3D12 / Metal / Vulkan window over `pkg/desktop` supporting free-cam, direct playtest, and hot-reload (`--export-rt` / `--emit dylib` contract).
-- **Surface B (Local Web Inspector on `127.0.0.1`):** 100% Pure Blood HTTP/SSE/WebSocket server using official Blood `0.0.29` `pkg/http` serving a self-contained dark-mode HTML dashboard (zero JS bundler, zero external CDN).
+- **Surface B (Local Web Inspector on `127.0.0.1`):** 100% Pure Blood HTTP/SSE/WebSocket server using official Blood `0.0.30` `pkg/http` serving a self-contained dark-mode HTML dashboard (zero JS bundler, zero external CDN).
 - **Live JSON-RPC Protocol (Bevy-BRP-inspired):** Supports `stepping.status`, `stepping.enable`, `stepping.disable`, `stepping.step_frame`, `stepping.continue_frame`, live ECS/scene queries, per-pass frame budget ms telemetry, and one-click `pin_feedback` returning camera pose, `StableId`, tick, and operator note directly into the AI session journal.
 
 ### Consolidation of Remaining Floki vNext Deliverables

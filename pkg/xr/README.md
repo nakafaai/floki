@@ -35,7 +35,7 @@ The aggressive preset's 45% threshold is an analytical estimate from tile areas 
 
 The [mock runtime](recording_tests.blood) supplies scripted lifecycle events, head poses and gaze samples to the session tests. These fixtures stay private to the test suite. A real headset still needs its own tracking and display checks.
 
-From the repository root with Blood 0.0.29, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results.
+From the repository root with Blood 0.0.30, set `BLOOD_NO_VERDICT_CACHE=1` for fresh results.
 
 ```sh
 blood pkg fetch

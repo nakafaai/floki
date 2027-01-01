@@ -67,7 +67,7 @@ The report includes the adapter index, PCI IDs, both LUID halves, tier and shade
 
 ## CLI example
 
-Build the [CLI](../pkg/cli/README.md) with Blood 0.0.29. Start PowerShell 7 in an empty directory with `floki`, `slangc` and `dxv` available. The [query plan](../pkg/cli/ray_files.blood) uses the same source as [Vulkan](vulkan-query.md). The host checks the emitted source, reflection and compiled program before dispatch.
+Build the [CLI](../pkg/cli/README.md) with Blood 0.0.30. Start PowerShell 7 in an empty directory with `floki`, `slangc` and `dxv` available. The [query plan](../pkg/cli/ray_files.blood) uses the same source as [Vulkan](vulkan-query.md). The host checks the emitted source, reflection and compiled program before dispatch.
 
 ```powershell
 $plan = floki shader-plan query dxil | ConvertFrom-Json

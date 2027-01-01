@@ -37,7 +37,7 @@ Paste this prompt into Codex, Claude Code, Antigravity, or OpenCode to bootstrap
 Bootstrap Floki from https://github.com/nakafaai/floki and follow docs/agent-quickstart.md and AGENTS.md. Run each proof below in order and report exact commands with observed local output after each step.
 
 ## 1. Toolchain and workspace
-Check for Blood 0.0.29 with its matching standard library. Install Blood 0.0.29 first if missing. Clone nakafaai/floki, then run `blood pkg fetch` and `blood --frozen check`.
+Use Blood 0.0.30 with its matching standard library. For macOS arm64 use Apple Clang 17 or newer. Other non-Windows arm64 targets require upstream Clang 18 or newer. Clone nakafaai/floki, then run `blood pkg fetch` and `blood --frozen check`.
 
 ## 2. Build the CLI
 Run `blood --frozen --read-only-store build floki_cli.main --dev -o floki`. On Windows, pass `-o floki.exe` and run `.\floki.exe` in the next steps.
@@ -59,7 +59,7 @@ Ground every claim in fresh local output. State clearly when any hardware proof 
 
 ### Run the checks yourself
 
-Install [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and the matching standard library. The first test runs on the CPU and checks when two solar wings separate from an orbiting station.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and the matching standard library. The first test runs on the CPU and checks when two solar wings separate from an orbiting station.
 
 ```sh
 git clone https://github.com/nakafaai/floki.git
