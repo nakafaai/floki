@@ -146,6 +146,8 @@ The CPU-only timeline commands `floki edit inspect`, `floki edit check`, `floki 
 
 Use the [host API](pkg/player/README.md#drive-a-host) to advance a batch of ticks and read a validated picture, HUD and stereo PCM interval. To inspect the built starter, run `floki game agent DIR`, then send `frame`, `step_frame 1 1` and `quit` on separate lines. The first request leaves time unchanged. The second moves the marker and returns the next 200 audio sample frames. The [desktop workflow](.github/workflows/full.yml) compares these outputs and the replay trace with the extracted executable running without a toolchain.
 
+Build a [portable agent](pkg/player/README.md#run-a-portable-agent) with `floki game build DIR --target wasm32-wasip1 --opt z`. A WASI Preview 1 runtime can run `out-wasi/game.wasm` over standard streams without a filesystem grant. The desktop executable stays in `out/`.
+
 Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies. The build receipt records separate digests for the modules, dependency lock, compiler version output and executable. Rebuild after changing source or dependencies.
 
 Before creating game state, the player checks each [resource](pkg/title/README.md#supply-resources-before-play) against the title's content bindings and rejects missing prerequisites or cycles. It decodes and cooks every bound world. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
