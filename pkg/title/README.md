@@ -15,6 +15,22 @@ Host commands (`floki game new/check/plan/preview/build`), simulation sessions, 
 
 ## Exports
 
+### `input/actions.blood`
+
+Give each title action a nonzero `u32` ID. Record changes with
+`log.record(floki_title.ActionEvent { tick, action, value })?` in ascending
+order of tick and then ID. Values are signed 32-bit integers. Use
+`log.next_tick(tick)?` once per simulation tick to borrow its actions.
+Skipping pending events or repeating a tick fails without advancing the cursor.
+Use `log.rewind()` to restart playback or `log.at(tick)` for independent reads.
+
+Create a recording with `floki_title.ActionLog.new(simulation)`. The 32-byte
+simulation identity must cover the rules, initial world, bindings and tick rate.
+Pass the same identity to `floki_title.ActionLog.decode(log.encode(), simulation)?`.
+The FACT binary format has a 48-byte header, up to 1,048,576 fixed-size 16-byte
+events and a trailing BLAKE3 checksum. The checksum detects corruption.
+It does not authenticate the sender.
+
 ### `spec.blood`
 
 - `TITLE_SCHEMA = 1`, `TITLE_TICK_HZ = 240`, `TITLE_AUDIO_HZ = 48000`, `SAMPLES_PER_TICK = 200`.
