@@ -2,6 +2,14 @@
 
 Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
 
+## Stream a PCM WAV
+
+Use [WavStream](audio.blood) when the total frame count is known. Construct `WavStream.new(channels, bits, frames)` for mono or stereo at 16 or 24 bits. Write `stream.bytes()` immediately for the 44-byte header. For each successive block of 1 through `WAV_BLOCK_FRAMES` (4,096) sample frames, call `stream.append(pcm)?` and consume `stream.bytes()` before the next append reuses that storage. An odd data length gets a single zero pad in the last block. A zero-frame stream needs only the header.
+
+`stream.finish()?` consumes the stream and fails if frames are missing. Its `WavDigest` gives the complete file length in `bytes`, the file hash in `wav_sha256` and the unquantized interleaved float32 little-endian hash in `pcm_sha256`. Use [update_pcm_digest](channels.blood) to hash a separate interval across block boundaries. The caller handles storage, I/O errors and publication.
+
+The in-memory `encode_wav(pcm, bits)` shares the same header and sample conversion. Both paths reject nonfinite samples and require at most `floor((2^32 - 38) / (channels * bits / 8))` frames in classic RIFF. Neither writes RF64. The [byte fixtures](wav_tests.blood) cover both depths, padding, invalid blocks and size boundaries.
+
 ## Load the Tide Tower recordings
 
 Follow the [credits and cut list](../../docs/tide-recordings.md) to prepare twelve verified stereo takes. Use [tide_recordings](../verify/tide_sound.blood) from a filesystem host or supply a bounded reader to [TideBank.load](tide_bank.blood). The reader gets the file name and expected pair count. The bank admits only the pinned cuts.
