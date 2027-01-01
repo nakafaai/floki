@@ -197,7 +197,7 @@ The [source check](game/source.blood) hashes relative paths and exact bytes of B
 | `floki game check DIR` | Runs `blood --frozen check` in the title directory and reports `source_sha256`, `modules_sha256` and `lock_sha256`. |
 | `floki game plan DIR` | Executes `blood --frozen run game.main -- --emit-plan`, then reads and validates the newly emitted binary `DIR/game.plan` and requires a declared target. |
 | `floki game build DIR [--target SLUG] [--opt 3\|z] [--lto full\|thin]` | Regenerates the plan and builds the selected entry. Desktop targets publish `out/game.exe` on Windows or `out/game` on Linux and macOS, plus `game.build`. WASI publishes `out-wasi/game.wasm` and `game.wasi.build`. |
-| `floki game play DIR` | Rebuilds for the host and starts an interactive text session. |
+| `floki game play DIR [--level ID] [--seed N]` | Rebuilds for the host and starts an interactive text session. |
 
 The default build uses the declared native profile, `--opt 3` and `--lto full`. Desktop targets are `windows-x64`, `linux-x64` and `macos-arm64`. Each must match its declared profile and requires a suitable toolchain.
 
@@ -227,6 +227,13 @@ Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thr
 
 ### Inspect or display a verified player
 
+Both `game play` and every `game view` mode accept `--level ID` and `--seed N`. Put them after the directory and any mode flags, in either order, once each. Keep `--window --audio` together. Omit --level to use the first level. Omit --seed to use the selected level's declared seed. A seed is an unsigned 64-bit decimal integer with no leading zeros except `0`. Level IDs match exactly. An unknown ID fails against the verified plan before launch.
+
+```sh
+floki game play . --level lobby --seed 7
+floki game view . --inspect --level lobby --seed 7
+```
+
 On Windows, run `floki game play . --window --audio` to rebuild a trusted project and launch its interactive window. For a bounded hardware check, use `floki game play . --probe-av`. Invalid flags fail before the build. A failed build never launches a previous executable. Plain `floki game play .` stays in the terminal.
 
 Use `game view` after a native desktop build to check the existing executable without rebuilding it. CPU inspection reads the verified player stream without entering the native graphics or audio provider. Other view modes require Windows. On an unsupported host the CLI rejects them before launching the player or starting a rebuild.
@@ -239,7 +246,7 @@ Use `game view` after a native desktop build to check the existing executable wi
 | `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the first level, declared seed, tick limit, plan digest and `bindings_hex`. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
+The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
