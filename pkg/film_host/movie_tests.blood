@@ -1,0 +1,209 @@
+namespace floki_film_host
+
+// Interpose on real descriptors and bytes. Record the end of the file
+// digest pass so faults can target just the subsequent container reads.
+priv layer MovieProbe(path: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        assert !path.ends_with(".mov")
+        std.sys.Fs.read(path)?
+    }
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if !std.sys.Fs.exists(path)? || stat.file_id() != std.sys.Fs.lstat(path)?.file_id() {
+            return std.sys.Fs.read_at(fd, at, len, mut into)?
+        }
+        assert len > 0 && len <= 65536 && len < stat.len
+        assert into.is_empty()
+        if at == stat.len {
+            assert len == 1
+            if fault == "replace" {
+                let raw = std.sys.Fs.read(path)?
+                std.sys.Fs.write_atomic(path, raw.view_of())?
+            }
+            if fault == "growth" {
+                into.push_byte(1)
+                return 1
+            }
+        }
+        let second = std.sys.Fs.exists("scanned")?
+        if second && at == 0 {
+            if fault == "deny" { fail std.sys.io(.Denied, path) }
+            if fault == "short" { return std.sys.Fs.read_at(fd, 0, len - 1, mut into)? }
+            if fault == "changed" {
+                // A different byte in the same read, with no change to stat.
+                let n = std.sys.Fs.read_at(fd, 0, len, mut into)?
+                into.put_u32_be(1024, 0x7f800000)
+                return n
+            }
+        }
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if !second && at + n == stat.len {
+            std.sys.write_text("scanned", "done")?
+            if fault == "truncate" {
+                let raw = std.sys.Fs.read(path)?
+                std.sys.Fs.write(path, raw.slice(0, raw.len() - 1))?
+            }
+        }
+        n
+    }
+    ..
+}
+
+priv fn large_movie_stream() -> DeliverAccum fails { floki_core.FlokiError } {
+    let stream = fixture_stream("h264", 0)?
+    let bytes = std.bytes.Bytes.new()
+    let first = stream.packets[0].length
+    bytes.push_bytes(stream.bytes.view_of()[0..first])
+    // First filler ends two bytes before a block boundary. The next
+    // length crosses it, and the next NAL spans two more full blocks.
+    let first_fill = 65534u64 - 28 - 57
+    let extra = first_fill + 2 * 65536 + 23
+    for end in [first + first_fill, first + extra] {
+        bytes.push_u32_be(1)
+        bytes.push_byte(12)
+        bytes.resize(end - 1, 255)
+        bytes.push_byte(128)
+    }
+    bytes.push_bytes(stream.bytes.view_of()[first..stream.bytes.len()])
+    stream.bytes = std.bytes.Bytes.into_vec(move bytes)
+    stream.packets[0].length += extra
+    for i in 1..stream.packets.len() { stream.packets[i].offset += extra }
+    stream
+}
+
+test "MOV staging and offline verification use bounded reads across parts, NALs and chunk seams" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "h264", 3)?
+        let report = provide { MovieProbe("out.staging/h264.mov", "") } {
+            deliver_publish(host, "out", "h264", 18, mut source, [large_movie_stream()?], fixture_encoder())?
+        }
+        assert std.sys.Fs.exists("scanned")?
+        std.sys.Fs.remove("scanned")?
+        let check = provide { MovieProbe("out/h264.mov", "") } { verify_deliver_offline("out") }
+        assert check.ok && std.sys.Fs.exists("scanned")?
+        let raw = std.sys.Fs.read("out/h264.mov")?
+        assert raw.len() > 4 * 65536
+        assert std.bytes.load_u32_be(raw.view_of(), 65534) == 2 * 65536 + 19
+        let parsed = floki_interop.verify_mov(raw.view_of())?
+        let stored = read_movie("out/h264.mov", .None, source.ledger)?
+        let .Ok(facts) = stored.container else { fail floki_core.FlokiError.Invalid { field: "fixture.read" } }
+        assert facts.video == parsed.video && facts.audio == parsed.audio
+        assert facts.duration == parsed.duration && facts.timescale == parsed.timescale
+        assert facts.mdat_offset == parsed.mdat_offset && facts.mdat_bytes == parsed.mdat_bytes
+        assert check.movies[0].sha256 == floki_verify.origin_digest(raw.view_of())
+        assert check.movies[0].video_sha256 == parsed.video_sha256
+        assert check.movies[0].pcm_sha256 == parsed.pcm_sha256
+        assert check.delivery_sha256 == report.delivery_sha256
+    }
+}
+
+test "MOV offline verification rejects an unstable file or read even under matching record pins" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        write_synthetic_delivery(host, "source", "out")?
+        let path = "out/h264.mov"
+        let raw = std.sys.Fs.read(path)?
+        for fault in ["short", "changed", "deny", "growth", "replace", "truncate"] {
+            let check = provide { MovieProbe(path, fault) } { verify_deliver_offline("out") }
+            assert !check.ok && check.movies.is_empty() && deliver_has_issue(check, "verify.delivery.file")
+            assert std.sys.Fs.exists("scanned")?
+            std.sys.Fs.remove("scanned")?
+            std.sys.Fs.write_atomic(path, raw.view_of())?
+        }
+        for end in [0u64, 1, 27, 65536, raw.len() - 1] {
+            std.sys.Fs.write_atomic(path, raw.view_of()[0..end])?
+            let check = verify_deliver_offline("out")
+            assert !check.ok && deliver_has_issue(check, "verify.delivery.file")
+        }
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write_atomic("original", raw.view_of())?
+        std.sys.Fs.symlink("../original", path)?
+        assert !verify_deliver_offline("out").ok
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("original"), std.path.OsPath.from_str(path))?
+        assert !verify_deliver_offline("out").ok
+        std.sys.Fs.remove("original")?
+        assert verify_deliver_offline("out").ok
+    }
+}
+
+test "MOV publication fails closed when a verified block changes during the independent parser pass" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "both", 3)?
+        let streams: Vec<DeliverAccum> = [fixture_stream("h264", 0)?, fixture_stream("hevc", 1)?]
+        let error = provide { MovieProbe("out.staging/hevc.mov", "changed") } {
+            publication_error(host, mut source, move streams)?
+        }
+        assert error == "film.deliver.mux" && std.sys.Fs.exists("scanned")?
+        assert !std.sys.Fs.exists("out")? && !std.sys.Fs.exists("out.staging")?
+        assert verify_frames_host(host, "source").ok
+    }
+}
+
+// Locate the first entries of the two known fixture stco boxes. Keep the
+// samples themselves intact when attacking the table or changing interleave.
+priv fn fixture_offsets(bytes: [u8], start: u64) -> (u64, u64) {
+    let offsets = Vec.new<u64>()
+    for i in start..bytes.len() - 12 {
+        if std.bytes.eq(bytes[i..i + 4], "stco") { offsets.push(i + 12) }
+    }
+    assert offsets.len() == 2
+    (offsets[0], offsets[1])
+}
+
+test "MOV readback accepts reordered track interleave and rejects bad offsets under a fresh file digest" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        write_synthetic_delivery(host, "source", "out")?
+        let record = std.json.decode<FilmDelivery>(std.sys.Fs.read_text("out/delivery.json")?)?
+        let path = "out/h264.mov"
+        let raw = std.sys.Fs.read(path)?
+        let bytes = raw.view_of()
+        let parsed = floki_interop.verify_mov(bytes)?
+        let video = parsed.video.samples[0]
+        let audio = parsed.audio.chunks[0]
+        let start = video.offset
+        let end = audio.offset + audio.bytes.to_u64()
+        let (v, a) = fixture_offsets(bytes, parsed.mdat_offset + parsed.mdat_bytes)
+        assert std.bytes.load_u32_be(bytes, v).to_u64() == video.offset
+        assert std.bytes.load_u32_be(bytes, a).to_u64() == audio.offset
+        let changed = std.bytes.Bytes.new()
+        changed.push_bytes(bytes[0..start])
+        changed.push_bytes(bytes[audio.offset..end])
+        changed.push_bytes(bytes[start..audio.offset])
+        changed.push_bytes(bytes[end..bytes.len()])
+        let position = start.to_u32() + audio.bytes
+        changed.put_u32_be(a, start.to_u32())
+        changed.put_u32_be(v, position)
+        std.sys.Fs.write_atomic(path, changed.view_of())?
+        record.movies[0].sha256 = floki_verify.origin_digest(changed.view_of())
+        write_receipt("out/delivery.json", std.json.encode(record))?
+        let reordered = verify_deliver_offline("out")
+        assert reordered.ok && reordered.movies[0].video_sha256 == parsed.video_sha256
+        assert reordered.movies[0].pcm_sha256 == parsed.pcm_sha256
+
+        // Alias, gap, overlap, prefix, outside mdat, backwards in track.
+        let invalid: [u32; 6] = [start.to_u32(), position + 1, position - 1, 0,
+            std.u32.MAX, std.bytes.load_u32_be(bytes, v + 4)]
+        for offset in invalid {
+            changed.put_u32_be(v, offset)
+            let .Err(error) = try floki_interop.verify_mov(changed.view_of()) else {
+                fail floki_core.FlokiError.Invalid { field: "fixture.offset" }
+            }
+            std.sys.Fs.write_atomic(path, changed.view_of())?
+            record.movies[0].sha256 = floki_verify.origin_digest(changed.view_of())
+            write_receipt("out/delivery.json", std.json.encode(record))?
+            let check = verify_deliver_offline("out")
+            assert !check.ok && check.movies.is_empty() && check.issues.len() == 1
+            assert check.issues[0].code == "verify.delivery.container"
+            assert check.issues[0].detail == "h264.mov:$error"
+        }
+    }
+}

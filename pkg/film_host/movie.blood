@@ -1,0 +1,105 @@
+namespace floki_film_host
+
+// Pin every aligned block in the same pass that hashes the file and
+// compares staged parts. At the 1 GiB limit the pins occupy 512 KiB.
+// A reread cannot silently substitute different bytes under the same ID.
+priv struct MovieScan {
+    priv length: u64
+    priv next: u64 = 0
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv hash: std.crypto.Sha256 = std.crypto.Sha256.new()
+    priv blocks: Vec<[u8; 32]> = []
+}
+
+priv fn read_movie_block(fd: std.os.Fd, mut scan: MovieScan)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if scan.next >= scan.length { fail .Invalid { field: "film.deliver.mux" } }
+    let count = std.num.min(scan.length - scan.next, floki_interop.MOV_BLOCK_BYTES)
+    scan.buffer.clear()
+    if std.sys.Fs.read_at(fd, scan.next, count, mut scan.buffer)? != count || scan.buffer.len() != count {
+        fail .Invalid { field: "film.deliver.mux" }
+    }
+    scan.hash.update(scan.buffer.view_of())
+    scan.blocks.push(std.crypto.sha256(scan.buffer.view_of()))
+    scan.next += count
+}
+
+// A part can span multiple blocks and a block can contain several parts.
+priv fn compare_movie_part(fd: std.os.Fd, mut scan: MovieScan, offset: u64, expected: [u8])
+    -> bool needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let pos: u64 = 0
+    while pos < expected.len() {
+        let at = offset + pos
+        if at == scan.next { read_movie_block(fd, mut scan)? }
+        let count = std.num.min(scan.next - at, expected.len() - pos)
+        let start = at - (scan.next - scan.buffer.len())
+        if scan.buffer.view_of()[start..start + count] != expected[pos..pos + count] { return false }
+        pos += count
+    }
+    true
+}
+
+priv layer MovieFile(fd: view std.os.Fd, blocks: [[u8; 32]]): floki_interop.MovSource needs { std.sys.Fs } {
+    fn read_at(offset: u64, count: u64, mut out: std.bytes.Bytes) fails { floki_interop.MovError } {
+        let index = offset / floki_interop.MOV_BLOCK_BYTES
+        if index >= blocks.len() { fail .Read }
+        let n = std.sys.Fs.read_at(fd, offset, count, mut out) catch { _ => fail .Read }
+        if n != count || out.len() != count || std.crypto.sha256(out.view_of()) != blocks[index] { fail .Read }
+    }
+}
+
+priv struct MovieRead {
+    priv stat: std.sys.Stat
+    priv sha256: str
+    priv container: Result<floki_interop.VerifiedMov, floki_interop.MovError>
+    priv wrong_chunk: Option<u64>
+}
+
+priv fn movie_unchanged(directory: str, file: str, stat: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let current = std.sys.Fs.lstat(std.path.join(directory, file)) catch { std.sys.IoError => return false }
+    current == stat
+}
+
+priv fn read_movie(path: str, expected: Option<view floki_interop.MuxMovie>, ledger: floki_film.FrameDigestLedger)
+    -> MovieRead needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let before = std.sys.Fs.lstat(path)?
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() ||
+        before.len == 0 || before.len > floki_interop.MUX_MAX_BYTES {
+        fail .Invalid { field: "film.deliver.mux" }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let result = {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "film.deliver.mux" } }
+        let scan = MovieScan { length: before.len }
+        if expected is .Some(movie) {
+            movie.verify_parts(before.len) { offset, part =>
+                compare_movie_part(fd, mut scan, offset, part)?
+            } catch {
+                _ => fail .Invalid { field: "film.deliver.mux" },
+            }
+        } else {
+            while scan.next < before.len { read_movie_block(fd, mut scan)? }
+        }
+        let sha256 = std.enc.hex_32(scan.hash.finish())
+        let wrong_chunk: Option<u64> = .None
+        let container = provide { MovieFile(fd, scan.blocks.view_of()) } {
+            try floki_interop.verify_mov_source(before.len) { i, digest =>
+                if wrong_chunk.is_none() && (i >= ledger.entries.len() ||
+                    std.enc.hex_32(digest) != ledger.entries[i].audio_sha256) {
+                    wrong_chunk = .Some(i)
+                }
+            }
+        }
+        scan.buffer.clear()
+        if container is .Err(.Read) || scan.next != before.len ||
+            std.sys.Fs.read_at(fd, before.len, 1, mut scan.buffer)? != 0 ||
+            !scan.buffer.is_empty() || std.sys.Fs.stat_fd(fd)? != before {
+            fail .Invalid { field: "film.deliver.mux" }
+        }
+        MovieRead { stat: before, sha256, container, wrong_chunk }
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.lstat(path)? != before { fail .Invalid { field: "film.deliver.mux" } }
+    result
+}
