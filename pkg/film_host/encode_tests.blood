@@ -23,20 +23,23 @@ priv fn fixture_gop(stream: floki_gpu.DxEncodedStream, index: u32, start: u64, c
 }
 
 // The first red byte in render_fixture identifies the absolute picture.
-// Drain the real opaque frame source without acquiring any device.
+// Exercise the same checked pull order without acquiring a device.
 priv layer DiagnosticEncoder(streams: [floki_gpu.DxEncodedStream]): FilmDevice needs { FilmDevice } {
-    fn encode(request: floki_gpu.DxEncodeRequest, mut frames: floki_gpu.DxEncodeFrames)
+    fn encode(request: floki_gpu.DxEncodeRequest, pull: (u32, u32, floki_core.Extent, mut Vec<u8>) -> bool)
         -> floki_gpu.DxEncodeReport fails { floki_gpu.DxEncodeFailure } {
         let start: u64 = 0
         for i in 0..request.frames {
-            let .Some(a) = frames.rgba(0, i, request.extents[0]) else {
-                fail floki_gpu.DxEncodeFailure { cause: .InvalidRequest }
+            let pixels = Vec.new<u8>()
+            if !pull(0, i, request.extents[0], mut pixels) {
+                fail floki_gpu.DxEncodeFailure { cause: .Cancelled { stream: 0, frame: i } }
             }
-            let .Some(b) = frames.rgba(1, i, request.extents[1]) else {
-                fail floki_gpu.DxEncodeFailure { cause: .InvalidRequest }
+            let digest = std.crypto.sha256(pixels.view_of())
+            if i == 0 { start = pixels[0].to_u64() / 7 }
+            if !pull(1, i, request.extents[1], mut pixels) {
+                fail floki_gpu.DxEncodeFailure { cause: .Cancelled { stream: 1, frame: i } }
             }
-            if i == 0 { start = a[0].to_u64() / 7 }
-            assert a.view_of() == b.view_of() && a[0].to_u64() == (start + i.to_u64()) * 7
+            assert digest == std.crypto.sha256(pixels.view_of())
+            assert pixels[0].to_u64() == (start + i.to_u64()) * 7
         }
         let count = request.frames.to_u64()
         let info = fixture_encoder()
@@ -101,6 +104,129 @@ test "delivery rejects drift in the second GOP and never publishes one codec alo
             assert result == expected
             assert !std.sys.Fs.exists("out")? && !std.sys.Fs.exists("out.staging")?
         }
+    }
+}
+
+priv layer PullFault(fault: str, report: floki_gpu.DxEncodeReport): FilmDevice needs { FilmDevice, std.sys.Fs } {
+    fn encode(request: floki_gpu.DxEncodeRequest, pull: (u32, u32, floki_core.Extent, mut Vec<u8>) -> bool)
+        -> floki_gpu.DxEncodeReport fails { floki_gpu.DxEncodeFailure } {
+        let extent = request.extents[0]
+        let pixels = Vec.new<u8>()
+        if fault == "short" { return report.clone() }
+        if fault == "order" { assert !pull(1, 0, extent, mut pixels) }
+        if fault == "range" { assert !pull(0, request.frames, extent, mut pixels) }
+        if fault == "stream" { assert !pull(2, 0, extent, mut pixels) }
+        if fault == "extent" {
+            let other = floki_core.Extent { width: 128, height: 128 }
+            assert !pull(0, 0, other, mut pixels)
+        }
+        if fault == "duplicate" || fault == "changed" {
+            assert pull(0, 0, extent, mut pixels)
+            if fault == "changed" {
+                pixels[0] ^= 1
+                assert !pull(1, 0, extent, mut pixels)
+            } else {
+                assert !pull(0, 0, extent, mut pixels)
+            }
+        }
+        if fault == "missing" || fault == "retained" {
+            assert pull(0, 0, extent, mut pixels) && pixels[0] == 21
+            // Both views must see the checked bytes even after the first file
+            // disappears. The next picture must still be read on demand.
+            for path in ["source/frame-000003.png", "source/frame-000004.png"] {
+                assert (try std.sys.Fs.remove(path)).is_ok()
+            }
+            assert pull(1, 0, extent, mut pixels) && pixels[0] == 21
+            pixels.clear()
+            assert !pull(0, 1, extent, mut pixels)
+            assert !pull(1, 1, extent, mut pixels)
+            fail floki_gpu.DxEncodeFailure {
+                cause: .Cancelled { stream: 0, frame: 1 }, retained_in_flight: fault == "retained",
+            }
+        }
+        // An invalid call poisons this session even if the device retries
+        // with correct arguments and presents an otherwise valid report.
+        pixels.clear()
+        assert !pull(0, 0, extent, mut pixels)
+        report.clone()
+    }
+    ..
+}
+
+test "picture pulls honor a nonzero origin, latch mistakes and preserve cleanup failures" {
+    provide { std.sys.MemFs, DeliverShow, RefuseDevice(1) } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "both", 3)?
+        source.ledger.entries = source.ledger.entries.slice(2, 6)
+        source.manifest.first_frame = 2
+        source.manifest.frames = 4
+        source.view.first_frame = 2
+        source.view.frames = 4
+        let request = floki_gpu.DxEncodeRequest {
+            allow_hardware: true, extents: [source.view.extent; 2], codecs: [floki_gpu.H264, floki_gpu.HEVC],
+            frames: 3, gop: 3, fps_num: 30000, fps_den: 1001,
+        }
+        let streams: Vec<floki_gpu.DxEncodedStream> = [fixture_stream("h264", 0)?, fixture_stream("hevc", 1)?]
+        let report = provide { DiagnosticEncoder(streams.view_of()) } {
+            encode_gop(source, "source", 1, request)?
+        }
+        assert report.matches(request) && report.streams[1].metadata.packets[2].pts == 2002
+        assert (try encode_gop(source, "source", 2, request)) is .Err(.Invalid { field: "film.deliver.frames" })
+        for fault in ["short", "order", "range", "stream", "extent", "duplicate", "changed", "retained", "missing"] {
+            let result = provide { PullFault(fault, report) } { try encode_gop(source, "source", 1, request) }
+            if fault == "missing" {
+                assert result is .Err(.Invalid { field: "film.deliver.source.png" })
+            } else {
+                assert result is .Err(.Unsupported { feature: "film.deliver.hardware" })
+            }
+            if fault == "retained" {
+                std.sys.Fs.remove_tree("source")?
+                render_fixture(host, "source")?
+            }
+        }
+    }
+}
+
+test "substituting a valid PNG in the last GOP rolls back both movies" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "both", 3)?
+        let wrong = std.sys.Fs.read("source/frame-000003.png")?
+        std.sys.Fs.write_atomic("source/frame-000005.png", wrong.view_of())?
+        let streams: Vec<floki_gpu.DxEncodedStream> = [fixture_stream("h264", 0)?, fixture_stream("hevc", 1)?]
+        assert publication_error(host, source, move streams)? == "film.deliver.source.png"
+        assert !std.sys.Fs.exists("out")? && !std.sys.Fs.exists("out.staging")?
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn refuse_large_gop(source: DeliverSource, request: floki_gpu.DxEncodeRequest)
+    needs { std.sys.Fs, FilmDevice } {
+    let result = try encode_gop(source, "no-pictures", 0, request)
+    assert result is .Err(.Unsupported { feature: "film.deliver.hardware.disabled" })
+}
+
+test "a 10000 picture GOP reaches admission without allocating or reading its 625 GiB of pixels" {
+    provide { std.sys.MemFs, DeliverShow, RefuseDevice(1) } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        render_fixture(host, "source")?
+        let source = deliver_source(host, "source", "both", 10000)?
+        let extent = floki_core.Extent { width: 4096, height: 4096 }
+        source.view.extent = extent
+        source.view.frames = 10000
+        source.manifest.frames = 10000
+        source.ledger.entries.clear()
+        for frame in 0..10000 {
+            source.ledger.entries.push(floki_film.FrameDigestEntry { frame, pixel_sha256: "", audio_sha256: "" })
+        }
+        let request = floki_gpu.DxEncodeRequest {
+            allow_hardware: true, extents: [extent, extent], codecs: [floki_gpu.H264, floki_gpu.HEVC],
+            frames: 10000, gop: 10000, fps_num: 30000, fps_den: 1001,
+            budget: floki_gpu.Budget { limit_bytes: 2147483648, current_bytes: 0, reserve_bytes: 0 },
+        }
+        refuse_large_gop(source, request)
     }
 }
 
