@@ -1,0 +1,140 @@
+namespace floki_player
+
+// FACT stores a 48-byte header, fixed-width records and a 32-byte checksum.
+priv const MAX_INPUT_BYTES: u64 = 80 + 16 * floki_title.MAX_ACTION_EVENTS
+
+priv fn check_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    let directory = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { directory.push("/") }
+        directory.push(parts[i])
+        if std.sys.Fs.lstat(directory)?.kind != .Dir { fail std.sys.io(.NotDir, directory) }
+    }
+}
+
+priv fn load_actions(options: Options, identity: [u8; 32], ticks: u64) -> floki_title.ActionLog
+    needs { std.sys.Fs } fails { Usage, std.sys.IoError, floki_core.FlokiError } {
+    if options.input is .Some(path) {
+        check_directory(path)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INPUT_BYTES)?
+        let log = floki_title.ActionLog.decode(bytes.view_of(), identity)?
+        // The codec guarantees ascending order, so this covers the whole log.
+        let events = log.events()
+        if !events.is_empty() && events[events.len - 1].tick >= ticks {
+            fail Usage { message: "recording contains actions beyond the requested ticks" }
+        }
+        return log
+    }
+    let log = floki_title.ActionLog.new(identity)
+    for event in options.actions {
+        if event.tick >= ticks { fail Usage { message: "action tick must be less than --ticks" } }
+        log.record(event) catch {
+            _ => fail Usage { message: "actions must be unique and ordered by tick then ID" },
+        }
+    }
+    log
+}
+
+// Catch collisions before asking for live input. CreateNew still enforces
+// exclusivity when the session finishes, even if a file appeared meanwhile.
+priv fn check_output(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_directory(path)?
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    fail std.sys.io(.Exists, path)
+}
+
+priv fn save_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_directory(path)?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer std.sys.Fs.remove(path) ?? ()
+    let written = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+priv fn save_session(options: Options, log: floki_title.ActionLog, trace: floki_title.SimulationTrace)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if options.record is .Some(path) { save_file(path, log.encode())? }
+    errdefer {
+        if options.record is .Some(path) { std.sys.Fs.remove(path) ?? () }
+    }
+    if options.trace is .Some(path) { save_file(path, trace.encode())? }
+}
+
+priv fn run<S: Rules + std.Storable>(spec: floki_title.TitleSpec, options: Options, create: (u64, u64) -> S)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError, floki_core.FlokiError } {
+    let index = options.level
+    if index >= spec.levels.len() { fail .Invalid { field: "title.levels" } }
+    let level = spec.levels[index]
+    let seed = options.seed ?? level.seed
+    let identity = floki_title.simulation_identity(spec, index, seed)?
+    let limit = std.num.min(level.ticks, floki_title.MAX_TRACE_TICKS)
+    let ticks = options.ticks ?? limit
+    if ticks > limit { fail Usage { message: "tick count exceeds level budget" } }
+    let log = load_actions(options, identity, ticks)?
+    if options.record is .Some(path) { check_output(path)? }
+    if options.trace is .Some(path) { check_output(path)? }
+    let trace = floki_title.SimulationTrace.new(identity)
+    let state = create(index, seed)
+    let terminal = Terminal {}
+    let live = options.ticks.is_none()
+    if live {
+        std.sys.Stdio.write_out("Enter ID VALUE, press Enter to advance, or type quit.\n")?
+        std.sys.Stdio.write_out("0: ${state.describe()}\n")?
+    }
+    for tick in 0..ticks {
+        if live && !live_turn(mut terminal, mut log, tick)? { break }
+        state.step(tick, log.next_tick(tick)?)
+        trace.record(state.digest())?
+        if live { std.sys.Stdio.write_out("${trace.ticks()}: ${state.describe()}\n")? }
+    }
+    if live && trace.ticks() == ticks && !std.sys.Stdio.is_tty(0) {
+        if read_line(mut terminal)? is .Some(line) && line != "quit" {
+            fail Usage { message: "input exceeds the live tick budget" }
+        }
+    }
+    save_session(options, log, trace)?
+    if live { return }
+    let .Some(last) = trace.last() else { fail .Invalid { field: "trace.empty" } }
+    let samples = spec.sample_range(0, trace.ticks())?.end
+    let report = "ticks=${trace.ticks()}\nplan_sha256=${spec.plan_digest()}\nstate_blake3=${std.enc.hex_32(last)}\n"
+    report.push("level_index=$index\nseed=$seed\nactions=${log.events().len}\nsamples=$samples\n")
+    std.sys.Stdio.write_out(report)?
+}
+
+/// Run a title from its process arguments. The factory receives the zero-based
+/// level index and effective seed. Rules.digest supplies each post-tick BLAKE3.
+/// Return 0 on success, 2 on invalid usage and 1 on title, data or I/O errors.
+pub fn play<S: Rules + std.Storable>(spec: floki_title.TitleSpec, create: (u64, u64) -> S)
+    -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let options = parse_options(spec, std.os.args())?
+        run(spec, options, create)?
+        0
+    } catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln("player: $message")
+            2
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("player: $path: ${kind.message()}")
+            1
+        },
+        floki_core.FlokiError.Invalid { field } => {
+            std.sys.Stdio.eprintln("player: invalid $field")
+            1
+        },
+        floki_core.FlokiError.Unsupported { feature } => {
+            std.sys.Stdio.eprintln("player: unsupported $feature")
+            1
+        },
+        floki_core.FlokiError.OutOfRange => {
+            std.sys.Stdio.eprintln("player: data out of range")
+            1
+        },
+    }
+}

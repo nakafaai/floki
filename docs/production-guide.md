@@ -66,7 +66,7 @@ Planning, audio mixing, and receipt verification run offline on any host; frame 
 
 | Example | Scope | How to run |
 | --- | --- | --- |
-| [Game title pipeline](../pkg/cli/README.md) | Pure Blood title contract, deterministic CPU preview/run/replay/slice, asset cook/import with CPU BC7/BC5/BC3 block compression, generic package with SteamPipe preview handoff, offline Deck audit, golden frame-diff, bounded jobs, and modern-only game job MCP. Runtime contracts accept only the explicit current schema. | `./floki game new starter`, `./floki game check starter`, `./floki game preview starter` |
+| [Game title pipeline](../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) | Blood rules, frozen native build, [interactive text player](../pkg/player/README.md), per-tick session replay, asset cook and import, executable-bound offline packaging, SteamPipe preview, Deck audit, frame comparison and bounded jobs. | Run `floki game new starter`, then `blood pkg lock` and `blood pkg fetch` inside `starter`. From that directory run `floki game check .` and `floki game play .`. |
 | [Tide Tower](../docs/tide-tower.md) | Deterministic 60 Hz drawbridge simulation (240 Hz physics, save v2, cooperative reconciliation), 12 CC0 [harbor recordings](../docs/tide-recordings.md), [Windows D3D11/WASAPI player](../pkg/desktop/README.md), and [offline Steam checks](../docs/steam.md). | `blood --frozen --read-only-store test pkg/graph pkg/render/tide_view_tests.blood` |
 | [Kestrel](../docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, momentum conservation checks, and procedural stereo Foley. | `./floki station-audit` |
 | [After Rain](../docs/after-rain.md) | Ten-second dusk clearing take across 43:30 and 9:16 gates sharing 2,400 simulation ticks, 480,000 stereo pairs, and paired light checks. | `./floki rain-audit` |
@@ -157,7 +157,7 @@ A [scalp guide](../pkg/rig/scalp/groom.blood) joins a root to a knot in skull co
 
 ### Workspace dependency graph
 
-The [workspace](../workspace.blood) orders 44 Blood packages with 189 direct grants and [22 pinned Blood 0.0.30 dependencies](../package.lock). Thirty-five packages have empty host capabilities. The film host and verifier declare only file and terminal access for their input, reports and delivery checks. Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). The daemon has no process execution route.
+The [workspace](../workspace.blood) orders 45 Blood packages with 191 direct grants and [22 pinned Blood 0.0.30 dependencies](../package.lock). Thirty-five packages have empty host capabilities. The film host and verifier declare only file and terminal access for their input, reports and delivery checks. Player, Desktop, Host, Steam, mobile web and XR have Fs, Stdio and Env. Companion and CLI also have Net, Clock, Random, Scheduler and Process to cover the [private HTTP stack](../docs/source-boundary.md). Only the CLI launches trusted film and game projects. The daemon has no process execution route.
 
 ```mermaid
 flowchart TD
@@ -179,7 +179,7 @@ flowchart TD
     pkg_rig["rig: morphology, facial actions, visemes"]
     pkg_audio["audio: 48 kHz mix, impulse responses, BS.1770-4"]
     pkg_interop["interop: USDA, VDB, GLB, EXR, PNG, MOV, AAC and MP4"]
-    pkg_title["title: show-neutral game title contract, tick schedule, receipts and bundle verification"]
+    pkg_title["title: game plans, tick schedule, actions, replay traces and bundle verification"]
     pkg_game["game: FPS/TPS controller, raycast interact, Area3D, stealth AI, replay"]
     pkg_narrative["narrative: Ink/Yarn dialogue VM, i18n ICU plurals, RTL/LTR"]
     pkg_hud["hud: DPI layout, GPU draw lists, MSDF text, CVD accessibility, diegetic UI"]
@@ -202,6 +202,7 @@ flowchart TD
   end
 
   subgraph hosts["Host entry packages (network access only for companion and cli)"]
+    pkg_player["player: title rules, terminal input, action logs and per-tick state traces"]
     pkg_desktop["desktop: Windows D3D11 and WASAPI player"]
     pkg_host["host: generic title runtime, DesktopHost/DesktopScene, HUD packet, audio ring, settings and pak loader"]
     pkg_companion["companion: loopback 127.0.0.1 HTTP/RPC/SSE inspector and preview host"]
@@ -253,6 +254,8 @@ flowchart TD
   pkg_graph --> pkg_audio
   pkg_graph --> pkg_interop
   pkg_core --> pkg_title
+  pkg_core --> pkg_player
+  pkg_title --> pkg_player
   pkg_title --> pkg_cli
   pkg_audio --> pkg_game
   pkg_core --> pkg_narrative
@@ -293,7 +296,7 @@ flowchart TD
   pkg_mobile_web --> pkg_cli
 ```
 
-Package guides include [core](../pkg/core/README.md), [math](../pkg/math/README.md), [visibility](../pkg/visibility/README.md), [ink](../pkg/ink/README.md), [cloth_xpbd](../pkg/cloth_xpbd/README.md), [sim_core](../pkg/sim_core/README.md), [cache](../pkg/cache/README.md), [assets](../pkg/assets/README.md), [deformable](../pkg/deformable/README.md), [rigid](../pkg/rigid/README.md), [continuum](../pkg/continuum/README.md), [graph](../pkg/graph/README.md), [physics](../pkg/physics/README.md) ([fluid](../docs/fluid.md), [volumes](../docs/volumes.md)), [rig](../pkg/rig/README.md), [cinema](../pkg/cinema/README.md) ([compositing](../docs/compositing.md)), [film](../pkg/film/README.md), [film_gpu](../pkg/film_gpu/README.md), [film_show](../pkg/film_show/README.md), [film_host](../pkg/film_host/README.md), [color](../pkg/color/README.md), [denoise](../pkg/denoise/README.md), [audio](../pkg/audio/README.md), [gpu](../pkg/gpu/README.md), [render](../pkg/render/README.md) ([indirect light](../docs/indirect.md)), [interop](../pkg/interop/README.md) ([profiles](../docs/interop.md)), [title](../pkg/title/README.md), [game](../pkg/game/README.md), [narrative](../pkg/narrative/README.md), [hud](../pkg/hud/README.md), [engine2d](../pkg/engine2d/README.md), [ai_nav](../pkg/ai_nav/README.md), [terrain](../pkg/terrain/README.md), [vehicle](../pkg/vehicle/README.md), [vfx](../pkg/vfx/README.md), [netcode](../pkg/netcode/README.md), [scripting](../pkg/scripting/README.md), [verify](../pkg/verify/README.md), [desktop](../pkg/desktop/README.md), [host](../pkg/host/README.md), [companion](../pkg/companion/README.md), [steam](../pkg/steam/README.md), [mobile_web](../pkg/mobile_web/README.md), [xr](../pkg/xr/README.md), and [cli](../pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](../pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](../docs/source-boundary.md).
+Package guides include [core](../pkg/core/README.md), [math](../pkg/math/README.md), [visibility](../pkg/visibility/README.md), [ink](../pkg/ink/README.md), [cloth_xpbd](../pkg/cloth_xpbd/README.md), [sim_core](../pkg/sim_core/README.md), [cache](../pkg/cache/README.md), [assets](../pkg/assets/README.md), [deformable](../pkg/deformable/README.md), [rigid](../pkg/rigid/README.md), [continuum](../pkg/continuum/README.md), [graph](../pkg/graph/README.md), [physics](../pkg/physics/README.md) ([fluid](../docs/fluid.md), [volumes](../docs/volumes.md)), [rig](../pkg/rig/README.md), [cinema](../pkg/cinema/README.md) ([compositing](../docs/compositing.md)), [film](../pkg/film/README.md), [film_gpu](../pkg/film_gpu/README.md), [film_show](../pkg/film_show/README.md), [film_host](../pkg/film_host/README.md), [color](../pkg/color/README.md), [denoise](../pkg/denoise/README.md), [audio](../pkg/audio/README.md), [gpu](../pkg/gpu/README.md), [render](../pkg/render/README.md) ([indirect light](../docs/indirect.md)), [interop](../pkg/interop/README.md) ([profiles](../docs/interop.md)), [title](../pkg/title/README.md), [player](../pkg/player/README.md), [game](../pkg/game/README.md), [narrative](../pkg/narrative/README.md), [hud](../pkg/hud/README.md), [engine2d](../pkg/engine2d/README.md), [ai_nav](../pkg/ai_nav/README.md), [terrain](../pkg/terrain/README.md), [vehicle](../pkg/vehicle/README.md), [vfx](../pkg/vfx/README.md), [netcode](../pkg/netcode/README.md), [scripting](../pkg/scripting/README.md), [verify](../pkg/verify/README.md), [desktop](../pkg/desktop/README.md), [host](../pkg/host/README.md), [companion](../pkg/companion/README.md), [steam](../pkg/steam/README.md), [mobile_web](../pkg/mobile_web/README.md), [xr](../pkg/xr/README.md), and [cli](../pkg/cli/README.md). Every package manifest, artwork pin, and build script is verified by Git blob in [source_audit.blood](../pkg/cli/source_audit.blood) (`only_blood_sources: true`, zero native source files) and documented at the [device boundary](../docs/source-boundary.md).
 
 Roadmap and honest operational baselines: [ADR 0001 (Coupled Pure Blood Cinema Architecture)](../docs/adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002 (Unified Game, Cinema, and Live Companion Architecture)](../docs/adr/0002-unified-game-cinema-companion.md), [measured benchmarks](../docs/benchmarks.md), and [current limits](../docs/limits.md).
 

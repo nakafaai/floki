@@ -19,7 +19,8 @@
 - Tracks variable state, knot visit counts, and choice visit counts so one-shot choices disappear after selection while sticky choices remain available.
 - Advances `TypewriterState` in milliseconds or exact 240 Hz rational ticks with comma and sentence punctuation pauses, character or word reveal mode, and `skip_to_end`.
 - Queues interpolated `<<command>>` events in deterministic emission order via `drain_commands`.
-- Serializes complete VM state with canonically sorted maps and a 32-byte BLAKE3 integrity digest (`StorySaveV1`). `StoryDirector.restore_json` requires explicit current `version` fields on both the outer save envelope and inner payload; missing, older, or newer values fail closed without migration.
+- [Typed checkpoints](checkpoint.blood) use `StoryDirector.checkpoint()` and `StoryDirector.restore_checkpoint(program, checkpoint)?`. They preserve sorted variable and visit tables, pending commands, the active typewriter and already presented choices. Restore matches choices to the compiled instructions without replaying commands. The [game host](../host/checkpoint.blood) encodes this state directly in binary.
+- The separate `StorySaveV1` API used by narrative JSON consumers keeps its BLAKE3 digest and requires explicit current versions on both the envelope and payload.
 
 ## Internationalization and bidi run tagging
 

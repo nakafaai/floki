@@ -33,9 +33,15 @@
 
 [replay.blood](replay.blood) ties controller, interaction world, triggers, and AI into `GameSession`:
 
-- `GameSaveV1` serializes canonical JSON state pinned by a 32-byte BLAKE3 digest and canonical `world_geometry_hash`, rejecting single-byte tampering and mismatched collision geometry. `decode_save_json` requires an explicit current `version` field and rejects missing, older, or newer values without migration.
+- [Game saves](save/record.blood) use a typed `GameSnapshotState`. Call `session.save_v1()?`, `encode_save(save)?`, `decode_save(bytes)?` and `GameSession.restore_v1(save, move walls)?`. Restore verifies the canonical static wall digest before returning a live session. Mutating a sealed snapshot invalidates its digest.
 - `GameSession.step` validates all frame inputs up front (including authoritative interaction reach and vehicle kinematics), executes atomically via staged commit, and applies hide-spot concealment and peek clamps immediately on entry ticks before stalker vision.
-- `InputReplayLog` records fixed-step `InputFrame` sequences bound to `world_geometry_hash` and verifies bit-exact state convergence (`final_hash_a == final_hash_b`) across independent runs and mid-run save/restore splits. Replay readers require explicit current `version` fields on the log and initial save.
+- [Input tapes](save/tape.blood) record fixed-step `InputFrame` sequences including microphone, sound cues and vehicle input. `InputReplayLog.encode` and `InputReplayLog.decode` preserve the complete initial save, consecutive inputs and expected final hash. `execute_replay_log` checks integrity and wall identity before stepping and reports whether the final state matches.
+
+### Binary records
+
+Each record starts with an eight-byte identifier and little-endian schema 1 (`u32`). A final 32-byte BLAKE3 digest covers all preceding bytes. The game identifier is `FLKGSAV1` and the replay identifier is `FLKGRPL1`. The save header carries the 64 lowercase hexadecimal digits of the geometry hash, tick, seed state and tick rate. The tape carries a length-prefixed save, counted input frames and the 64 lowercase hexadecimal digits of the expected final hash.
+
+Integers and finite binary64 values are little-endian. Zero has a single positive representation. Flags and tags occupy one byte. Text is UTF-8 prefixed by its byte count. Lengths and counts use `u64`. A save may occupy up to 16 MiB, a replay up to 64 MiB with at most 524,288 frames. Each text field and non-frame collection is limited to 65,536 bytes or elements respectively. Readers reject unsupported schemas, malformed tags, impossible counts, truncated records, trailing data and noncanonical numbers. There is no text reader or automatic migration.
 
 ## Verification
 
