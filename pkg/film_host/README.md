@@ -1,0 +1,133 @@
+# Film host runtime
+
+`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. The [film direction package](../film_show/README.md) owns `FilmShow`, `FilmParams`, exact rational shutter clocks and `FilmPlan` validation and selection. The runtime owns the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification and the film binary CLI. It carries no show names, show data or authored plan JSON; a show package supplies one `floki_film_show.FilmShow` layer and compiles with the host into one binary.
+
+## Modules
+
+The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmExposure`. The host passes it directly to the [GPU transfer planner](../gpu/film.blood) for each strip.
+
+| Module | Responsibility |
+| --- | --- |
+| `device.blood` | The runtime device service and completed exposure counters. |
+| `host.blood` | DXR cache label, default device budget and timeout. |
+| `layout.blood` | CPU-only `--lint`, `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
+| `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
+| `capture.blood` | Offline optics admission, Windows DXR `expose_shutter_windows` capture, development receipt, PNG write with immediate decode readback. |
+| `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
+| `render.blood` | `--render` contiguous frame output, frame digest ledger, master 24-bit WAV and validated on-disk cache with resume. |
+| `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
+| `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
+| `deliver.blood` | Hardware film delivery: codec modes, GOP chunked Windows NVENC encode, two-stream request handling, MOV mux, container readback, atomic staging and publication, delivery report and record types. |
+| `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
+| `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
+
+## Show boundary
+
+A show package implements `floki_film_show.FilmShow` with a Blood layer and provides it at the binary root:
+
+```blood
+priv layer Film(state: State): floki_film_show.FilmShow {
+    fn spec(preset: str) -> floki_film.FilmSpec fails { floki_core.FlokiError } { .. }
+    fn reels(spec: floki_film.FilmSpec) -> Vec<floki_film.ReelAssignment> fails { floki_core.FlokiError } { .. }
+    fn scenes(spec: floki_film.FilmSpec) -> Vec<floki_film_show.FilmSceneCard> fails { floki_core.FlokiError } { .. }
+    fn params(spec: floki_film.FilmSpec) -> floki_film_show.FilmParams fails { floki_core.FlokiError } { .. }
+    fn exposure(at: floki_film_show.FilmInstant) -> floki_film_show.FilmExposure fails { floki_core.FlokiError } { .. }
+    fn audio(spec: floki_film.FilmSpec, span: floki_core.IndexRange) -> floki_audio.Pcm fails { floki_core.FlokiError } { .. }
+    fn proof(input: floki_film_show.FilmProofInput) -> Vec<floki_film_show.FilmProofIssue> fails { floki_core.FlokiError } { .. }
+}
+
+priv layer FilmDeviceLive: floki_film_host.FilmDevice needs { std.Unsafe, floki_gpu.GpuHost } {
+    fn expose(request: floki_gpu.DxQueryRequest, first: floki_gpu.FilmStrip, phases: u32,
+        mut painter: floki_film_host.Painter, reflection: [u8], module: [u8])
+        fails { floki_core.FlokiError } {
+        floki_gpu.expose_shutter_windows(request, first, phases, mut painter,
+            reflection, module) catch {
+            error => fail .Unsupported { feature: "DXR film $error" },
+        }
+    }
+    fn print(request: floki_gpu.DxQueryRequest, settings: floki_gpu.FilmDevelopment,
+        pixels: [floki_core.LinearRgb], moments: [floki_gpu.FilmMoments],
+        modules: [floki_gpu.DxComputeModule]) -> floki_gpu.DxComputeReport
+        fails { floki_core.FlokiError } {
+        let plan = settings.plan(pixels, moments, request.budget) catch {
+            error => fail .Invalid { field: "film.negative.$error" },
+        }
+        floki_gpu.compute_windows(request, move plan, modules) catch {
+            error => fail .Unsupported { feature: "film.develop.$error" },
+        }
+    }
+    fn encode(request: floki_gpu.DxEncodeRequest, mut frames: floki_gpu.DxEncodeFrames)
+        -> floki_gpu.DxEncodeReport fails { floki_gpu.DxEncodeFailure } {
+        floki_gpu.encode_windows(request, mut frames)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.Host, floki_gpu.GpuHost, Film(State {}), FilmDeviceLive } {
+        floki_film_host.run(std.os.args().view_of())
+    }
+}
+```
+
+The native Windows implementation still needs raw access in `floki_gpu`. Blood 0.0.30 rejects that capability in fetched packages even when the binary entry provides it. Check the direction package independently with `blood --frozen check show` and `blood --frozen test show --engine native`. These commands exercise the author’s layer without proving a device build.
+
+`floki_film_show.FilmPlan.load(preset, overrides, FILM_BACKEND)` resolves the preset spec, rate, total frames, reels and reel plan, scene cards, show parameters, ordered `--set` overrides and per-shot samples and strata consistency. The effective strata are the explicit `FilmParams.strata` value when set, otherwise the shot's `shutter_samples`. Each frame plan pins the shot, exact tick and sample ranges, strata, per-stratum sample count, exposure seed, print seed, parameter digest and schema 2 `floki_film.CacheKey` with `params_sha256`.
+
+## Film binary CLI
+
+The film binary owns all runtime commands. Exit codes are 0 success, 1 findings or failure, and 2 usage.
+
+- `--lint [--preset P] [--set K=V ...]`: CPU only; validates the show contract and prints a JSON lint report.
+- `--params [--preset P] [--set K=V ...]`: effective parameters and digests. Valid keys are `samples`, `strata` (`auto` or 1..16), `seed`, `stock`, `denoise`, `view`, `preview_width` and `preview_samples`. Invalid keys or values exit 2.
+- `--dump-layout [--preset P] [--set K=V ...]` reports scene cards, shot and frame plans, cache keys and `floki_gpu.film_transfer` lower bounds per shot exposure.
+- `--still FRAME [--width W] [--out FILE] [--optics DIR] --enable-hardware INDEX`: persist one PNG at the delivery aspect plus a sibling receipt JSON and print a still report. The sample budget comes from `--set samples`.
+- `--stills FIRST COUNT --out DIR [--width W] [--optics DIR] --enable-hardware INDEX`: persist `frame-NNNNNN.png`, `frame-NNNNNN.json` and `ledger.json` for a contiguous range. The sample budget comes from `--set samples`.
+- `--preview [FRAME] [--out FILE] [--optics DIR] --enable-hardware INDEX`: render one preview using the parameter preview width and preview sample budget.
+- `--crop FRAME --x X --y Y --width W --height H [--out FILE] [--optics DIR] --enable-hardware INDEX`: render the full delivery frame and persist one cropped PNG.
+- `--pick [FRAME] [--x X] [--y Y] [--optics DIR] --enable-hardware INDEX`: report the linear sensor sample, display RGBA sample, frame digests and exact clock ranges without writing an image.
+- `--render [--out DIR] [--shot ID|INDEX] [--reel ID|INDEX] [--frames FIRST COUNT] [--shard I/N] [--cache DIR] [--resume] [--list] [--optics DIR] --enable-hardware INDEX`: render a contiguous selection, write per-frame PNG and receipt JSON, `ledger.json` and `master.wav`. `--list` explicitly expands the selected frame numbers for its JSON report. Rendering and still sequences iterate the selected interval directly. Cache entries live under `<cache>/<plan_sha256>/<shot_id>/frame-<frame>/<cache_key_digest>/` and are revalidated before resume.
+- `--verify --frames DIR [--preset P] [--set K=V ...]`: offline verification of ledger, receipts, PNG decoding, exact clock and seed values, development schedule and show proof. Exits 0 or 1.
+- `--verify --deliver DIR [--preset P] [--set K=V ...]`: offline verification of a delivery directory. Prints a `film_verify` report with `mode: "deliver"`, preset and parameter digests, manifest, receipt and delivery record digests, frame range and verified movie summaries, plus `issues`. Exits 0 when every check passes and 1 otherwise. It checks file digests, the `DeliveryManifest`, `FrameDigestLedger` and `DeliveryReceipt` contract through `floki_film.verify_delivery`, the `FilmDelivery` record, each MOV through `floki_interop.verify_mov`, video codec/extent/rate/frame count/keyframes, audio track shape and per-frame chunk sample alignment, stream metadata (`gop`, `qp`, codec, extent, rate, packets, adapter, eos), PCM and video payload digests, and host spec/plan/parameter identity. The verifier checks the recorded preset against the loaded show using the same records it hashed. It projects the 240 Hz tick span, checks per-session fences and compares each PCM chunk with its frame ledger digest. Both movies must name the same encoder. The MOV reader checks the H.264 or HEVC configuration, picture order and slice headers against sync flags. This offline check never opens a device or decodes the lossy video bitstream. Passing it gives no evidence of decoded pixel quality.
+- `--deliver --from DIR --out NEW_DIR --enable-hardware INDEX [--codec h264|hevc|both] [--gop N] [--qp N] [--preset P] [--set K=V ...]`: encode, mux, verify and publish a delivery from a verified render directory. `--enable-hardware INDEX` is required first (`film.device.opt_in` without it); Windows x64 with an NVIDIA NVENC adapter is required (`film.deliver.platform`, `film.deliver.adapter`, `film.deliver.codec`, `film.deliver.hardware` report unavailable hardware without a software fallback). `NEW_DIR` must not exist and `${NEW_DIR}.staging` is created exclusively, written atomically, verified offline and atomically renamed to `NEW_DIR`; failures remove the staging directory. Exit is 0 on success and 1 on failure.
+
+Device commands fail with `error: "film.device.opt_in"` and exit 1 when `--enable-hardware INDEX` is missing, before loading optics or opening a device. Device capture requires an `optics` directory holding the offline-compiled `film.slang`, `film.dxil.json`, `film.dxil` and the four development kernel artifacts (`film-reconstruct`, `film-pool`, `film-spread`, `film-display`) admitted by `floki_gpu.inspect_film` and `DxComputeKernel.inspect`. Generate them with `floki shader-plan film dxil` and `floki study shaders` as described in [docs/film-studies.md](../../docs/film-studies.md). macOS Metal capture is a later wave; only the Windows DXR path is implemented here. Delivery does not need optics; it revalidates the rendered frame directory and requires Windows x64 NVENC. It has no software fallback and no macOS path.
+
+## Delivery pipeline and output
+
+`--deliver` validates the render directory completely before creating any output. It checks the host spec, plan digest, parameters, per-frame receipts, ledger, PNG files and decoded RGBA digests, recomputes each frame's `FilmShow.audio` digest against the ledger, recomputes the full-span audio, compares the 24-bit `master.wav` byte for byte with `floki_audio.encode_wav`, and requires 48 kHz stereo PCM (the MOV audio track is stereo). Wrong preset, plan, parameters or frame identity reports `film.deliver.source.identity`; missing or edited PNGs report `film.deliver.source.png`; ledger defects report `film.deliver.source.ledger`; receipt defects report `film.deliver.source.receipt`; audio digest mismatches report `film.deliver.source.audio`; master WAV mismatches report `film.deliver.source.master`; show proof findings report `film.deliver.source.proof`; a missing source directory reports `film.deliver.source`.
+
+Encoding is chunked on `--gop` frame boundaries so memory stays bounded by one GOP of RGBA frames. For `h264` or `hevc`, the existing two-stream `floki_gpu.encode_windows` request carries the selected codec on both streams and publishes stream 0 (stream 1 is the encoder's second view, not a second deliverable); both streams are still validated by `DxEncodeReport.matches`. For `both`, stream 0 is H.264 and stream 1 is HEVC and both are published. Every chunk's packets are rebased to movie time and validated; the concatenated Annex B stream and exact master PCM are muxed with `floki_interop.mux_movie` (the generic `MovieMix` helper in `floki_interop`), written, replayed through `MuxMovie.verify` and parsed with `floki_interop.verify_mov` before the record is accepted. Encoder limits: even extents from 128 through 4096, 1 through 1,000,000 frames, GOP 1 through 10000, QP 0 through 51, rational rate 1 through 240 fps. Frames outside those limits report `film.deliver.extent`, `film.deliver.frames` or `film.deliver.rate`.
+
+A published delivery directory contains:
+
+- `h264.mov` when `--codec h264` or `both`, and `hevc.mov` when `--codec hevc` or `both`. Each QuickTime MOV has one AVC/HEVC video track with 4-byte NAL lengths, BT.709 limited-range square-pixel metadata and a 48 kHz stereo IEEE float LPCM track. No file is written for a codec that was not requested.
+- `ledger.json`: the validated canonical `floki_film.FrameDigestLedger` for the delivered range.
+- `manifest.json`: canonical `floki_film.DeliveryManifest` schema 1 with film id, plan digest, first frame, frame count, sample count and pixel/audio rollups.
+- `receipt.json`: canonical `floki_film.DeliveryReceipt` schema 1 with backend `nvenc`, manifest digest, exact tick and sample ranges and both rollups.
+- `delivery.json`: canonical `FilmDelivery` schema 1 (`film_delivery`) with preset, film id, parameter digest, codec mode, GOP, QP, extent, rate, clock ranges, master PCM and WAV digests, ledger/manifest/receipt digests, and one `FilmDeliveryMovie` per movie with its file name, bytes, file/video/PCM/Annex B SHA-256 digests, Annex B byte count, encoder adapter/device/LUID/NVENC version/committed bytes and the combined `floki_gpu.DxStreamMetadata` (packets keep each encode session's fence value; offsets and timestamps are rebased to the movie).
+
+The JSON files are written with atomic replacement and a trailing newline; the delivery directory is published by renaming the verified staging directory. `FilmDeliverReport` on stdout contains the paths, the ledger/manifest/receipt/delivery digests and the full `FilmDelivery` record. Delivery refuses an existing `NEW_DIR` (`film.deliver.out.exists`) or staging path (`film.deliver.staging`), and leaves no temporary staging directory on failure.
+
+## Starter project and wrapper
+
+`floki film new DIR [--rev REV] [--id ID] [--title T]` writes a Blood 0.0.30 consumer workspace at the requested Floki revision: `workspace.blood`, `film/package.blood`, `film/main.blood`, `show/package.blood`, `show/direction.blood`, `show/direction_tests.blood`, `blood-lint.json` and `README.md`. No plan JSON is generated. `floki film check DIR [--binary PATH]` requires a lock and runs frozen checks of the show and full workspace before optional binary lint. The schema 2 report retains the ordered checks, standard streams and exit codes. A missing explicit binary fails the check. `floki film build DIR` invokes the frozen compiler and checks the source and lock digests again before publishing the new binary. A standalone Git build still requires a GPU driver boundary compatible with the [Blood dependency rules](https://github.com/anomalyco/blood/blob/v0.0.30/.github/SECURITY.md). `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status.
+
+## Cache identity
+
+`floki_film` cache schema 2 pins `params_sha256` in `RenderSettings`, `CacheKey` and `CacheEntry` in addition to the film plan digest, shot, scope, backend, sample count and strata. Changing any `--set` value changes the parameter digest and therefore the shot and frame cache keys, so a parameter set cannot reuse a stale cached frame. `CacheEntry.validate_for` reports a changed plan as `cache.stale` and any other key change including `params_sha256` as `cache.mismatch`.
+
+## Verification
+
+Run focused CPU checks from the repository root:
+
+```text
+blood --frozen test pkg/film_show pkg/film_host/host_tests.blood pkg/film_host/cli_tests.blood
+blood --frozen test pkg/film/cache_tests.blood
+blood --frozen test pkg/cli/film/commands_tests.blood pkg/cli/film/build_tests.blood
+```
+
+```text
+blood --frozen test pkg/film_host/deliver_tests.blood --engine native
+```
+
+The direction and host tests cover frame rates 24, 25, 30, 24000/1001 and 30000/1001, shutter angles 180000 and 360000, strata 1, 2, 4 and 16, exact tick and sample projection, parameter validation and overrides, planning validation order, a billion-frame selection with a zero-allocation budget, cached mismatch detection, offline lint/params/layout reports and CLI exit codes. `deliver_tests.blood` adds CPU checks for source validation failures (missing or edited PNGs, ledger mismatch, wrong preset/params, bad WAV, audio alignment, existing output, invalid codec/GOP/QP, unsupported extent), offline delivery manifest/receipt/container verification and tamper rejection, staging cleanup, typed unsupported-device errors, CLI usage and the generic mux/container contracts. Its Windows-only hardware test (`@target(os: "windows")`) renders a verified synthetic render directory fixture and runs real NVENC encode, mux and offline verify end to end for `h264`, `hevc` and `both`, checks GOP/QP stream metadata, and then corrupts a delivered movie to assert verification fails. Device still, render and capture verification paths need explicit hardware opt-in and compiled optics artifacts.

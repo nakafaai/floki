@@ -1,0 +1,436 @@
+/// Generic title runtime: boots a show-neutral TitleSpec and level adapter into
+/// a deterministic GameSession, drives narrative, HUD subtitles, optional
+/// scripting ModSlot, 48 kHz procedural audio ring, verified saves, and
+/// telemetry. No rendering or OS window is opened here.
+namespace floki_host
+
+@derive(Copy, Eq, std.Json)
+pub enum StoryPhase {
+    Line,
+    Choices,
+    Ended,
+}
+
+pub struct TitleRuntime {
+    pub spec: floki_title.TitleSpec
+    pub level_index: u64
+    pub level_id: str
+    pub session: floki_game.GameSession
+    pub story: Option<floki_narrative.StoryDirector>
+    pub story_source: Option<str>
+    pub story_phase: StoryPhase = .Ended
+    pub story_typist: floki_narrative.TypewriterConfig = floki_narrative.TypewriterConfig {}
+    pub story_auto_advance: bool = false
+    pub subtitles: floki_hud.SubtitleQueue = floki_hud.SubtitleQueue.new(3)
+    pub story_events: Vec<floki_narrative.StoryCommand> = []
+    pub mod_slot: Option<floki_scripting.ModSlot> = .None
+    pub mod_boot: Option<RuntimeModBoot> = .None
+    pub settings: HostSettings = HostSettings {}
+    pub telemetry: TelemetryConfig = TelemetryConfig {}
+    pub metrics: HostMetrics = HostMetrics {}
+    pub level_meshes: Vec<SceneMeshSpec> = []
+    pub level_lights: Vec<SceneLightSpec> = []
+    pub audio_synth: AudioSynth
+    pub audio_ring: AudioRing48k = AudioRing48k.new()
+    pub paused: bool = false
+    pub viewport_width_px: f64 = 1280.0
+    pub viewport_height_px: f64 = 720.0
+    pub pak: Option<TitlePak> = .None
+    priv subtitle_remainder_ms: u64 = 0
+}
+
+/// Boot a deterministic runtime from a validated title plan and level adapter.
+pub fn TitleRuntime.boot(boot: RuntimeBoot) -> TitleRuntime fails { floki_core.FlokiError } {
+    let spec = boot.spec.clone()
+    let issues = spec.validate()
+    if issues.len() != 0 { fail .Invalid { field: "host.title.plan" } }
+    if boot.level_index >= spec.levels.len() { fail .Invalid { field: "host.level.index" } }
+    boot.settings.validate()?
+    boot.telemetry.validate()?
+    if !std.f64.is_finite(boot.viewport_width_px) || !std.f64.is_finite(boot.viewport_height_px) ||
+        boot.viewport_width_px <= 0.0 || boot.viewport_height_px <= 0.0 {
+        fail .Invalid { field: "host.viewport" }
+    }
+    let level_spec = spec.levels[boot.level_index].clone()
+    let level = boot.level.clone()
+    let player = floki_game.PlayerController.new(
+        level.player_config,
+        level.spawn,
+        level.spawn_yaw_rad,
+    )?
+    let world = floki_game.InteractionWorld.new()
+    for prop in level.props { world.add_prop(prop)? }
+    let areas = floki_game.AreaTracker.new()
+    for area in level.areas { areas.add_area(area)? }
+    let stalker: Option<floki_game.StalkerAgent> = match level.stalker {
+        .Some(spawn) => .Some(floki_game.StalkerAgent.new(
+            spawn.config, spawn.position, spawn.facing_yaw_rad, spawn.waypoints.clone(),
+        )?),
+        .None => .None,
+    }
+    let seed = floki_core.Seed { state: level_spec.seed }
+    let session = floki_game.GameSession.new(
+        .Hz240,
+        seed,
+        player,
+        world,
+        areas,
+        stalker,
+        level.arena.clone(),
+    )
+    let story: Option<floki_narrative.StoryDirector> = match boot.story_source.clone() {
+        .Some(source) => {
+            let program = floki_narrative.compile_script(source) catch {
+                _ => fail .Invalid { field: "host.story.compile" },
+            }
+            let director = floki_narrative.StoryDirector.new(program) catch {
+                _ => fail .Invalid { field: "host.story.boot" },
+            }
+            .Some(move director)
+        },
+        .None => .None,
+    }
+    let mod_boot = boot.mod_boot.clone()
+    let mod_slot: Option<floki_scripting.ModSlot> = match mod_boot {
+        .Some(mb) => {
+            if mb.slot_name.trim().is_empty() || mb.tick_export.trim().is_empty() {
+                fail .Invalid { field: "host.mod.config" }
+            }
+            let slot = floki_scripting.ModSlot.load(
+                mb.slot_name, mb.contract, mb.module_bytes.view_of(), seed,
+            ) catch { _ => fail .Invalid { field: "host.mod.load" } }
+            if slot.vm.module().export_sig(mb.tick_export).is_none() {
+                fail .Invalid { field: "host.mod.export" }
+            }
+            .Some(move slot)
+        },
+        .None => .None,
+    }
+    let settings = boot.settings.clone()
+    let synth = AudioSynth.new(settings.master_volume)?
+    let runtime = TitleRuntime {
+        spec: spec.clone(),
+        level_index: boot.level_index,
+        level_id: level_spec.id.clone(),
+        session,
+        story,
+        story_source: boot.story_source.clone(),
+        story_typist: boot.story_typist,
+        story_auto_advance: boot.story_auto_advance,
+        mod_slot,
+        mod_boot,
+        settings,
+        telemetry: boot.telemetry,
+        level_meshes: level.meshes.clone(),
+        level_lights: level.lights.clone(),
+        audio_synth: move synth,
+        viewport_width_px: boot.viewport_width_px,
+        viewport_height_px: boot.viewport_height_px,
+    }
+    if runtime.story is .Some(_) {
+        let _ = runtime_story_advance(mut runtime)?
+    }
+    runtime
+}
+
+pub fn TitleRuntime.tick(runtime: TitleRuntime) -> u64 { runtime.session.tick }
+
+priv fn runtime_push_line_subtitle(mut runtime: TitleRuntime, speaker: Option<str>, text: str) {
+    if !runtime.settings.subtitles || text.is_empty() { return }
+    let chars = text.len()
+    let duration = std.num.min(8000, std.num.max(2000, chars * 55))
+    let _ = runtime.subtitles.push(speaker, text, duration, .LeftToRight)
+}
+
+/// Apply a DirectorStep to phase, subtitles and drain its queued commands.
+priv fn TitleRuntime.apply_story_step(mut runtime: TitleRuntime, step: floki_narrative.DirectorStep)
+    -> floki_narrative.DirectorStep {
+    match step {
+        .Line { speaker, text, .. } => {
+            runtime.story_phase = .Line
+            runtime_push_line_subtitle(mut runtime, speaker, text)
+        },
+        .Choices => {
+            runtime.story_phase = .Choices
+            let _ = runtime.subtitles.push(.Some("Story"), "Make a choice", 4000, .LeftToRight)
+        },
+        .Ended => {
+            runtime.story_phase = .Ended
+        },
+    }
+    if runtime.story is .Some(director) {
+        let next = director.clone()
+        let commands = next.drain_commands()
+        runtime.story = .Some(move next)
+        for command in commands { runtime.story_events.push(command.clone()) }
+    }
+    step.clone()
+}
+
+priv fn runtime_story_advance(mut runtime: TitleRuntime) -> Option<floki_narrative.DirectorStep> fails { floki_core.FlokiError } {
+    if runtime.story is .None { return .None }
+    let .Some(director) = runtime.story else { return .None }
+    if director.is_ended() {
+        runtime.story_phase = .Ended
+        return .None
+    }
+    let next = director.clone()
+    let active = next.active_line()
+    if active is .Some(line) && !line.typewriter.completed { return .None }
+    let step = next.advance() catch { _ => fail .Invalid { field: "host.story.advance" } }
+    runtime.story = .Some(move next)
+    let applied = runtime.apply_story_step(step)
+    .Some(applied)
+}
+
+priv fn runtime_story_choose(mut runtime: TitleRuntime, index: u64) -> Option<floki_narrative.DirectorStep> fails { floki_core.FlokiError } {
+    if runtime.story is .None { return .None }
+    let .Some(director) = runtime.story else { return .None }
+    let next = director.clone()
+    let step = next.choose(index) catch { _ => fail .Invalid { field: "host.story.choice" } }
+    runtime.story = .Some(move next)
+    let applied = runtime.apply_story_step(step)
+    .Some(applied)
+}
+
+priv fn TitleRuntime.run_story_tick(mut runtime: TitleRuntime, input: RuntimeInput)
+    -> (Option<floki_narrative.DirectorStep>, Vec<floki_narrative.StoryCommand>)
+    fails { floki_core.FlokiError } {
+    let new_events = Vec.new<floki_narrative.StoryCommand>()
+    let step: Option<floki_narrative.DirectorStep> = .None
+    if runtime.story is .Some(director) {
+        let next = director.clone()
+        if !next.is_ended() {
+            if next.active_line() is .Some(_) {
+                let _ = next.tick_typewriter_ticks(1, runtime.story_typist) catch {
+                    _ => fail .Invalid { field: "host.story.typewriter" },
+                }
+            }
+            if input.skip_typewriter { let _ = next.skip_typewriter() }
+        }
+        if input.story_choice is .Some(index) {
+            runtime.story = .Some(move next)
+            step = runtime_story_choose(mut runtime, index)?
+        } else {
+            let active = next.active_line()
+            let completed = match active {
+                .Some(line) => line.typewriter.completed,
+                .None => true,
+            }
+            if input.story_advance && !completed {
+                let _ = next.skip_typewriter()
+                runtime.story = .Some(move next)
+            } else if (input.story_advance && completed) || (runtime.story_auto_advance && completed) {
+                runtime.story = .Some(move next)
+                step = runtime_story_advance(mut runtime)?
+            } else {
+                runtime.story = .Some(move next)
+            }
+        }
+        if runtime.story is .Some(after) {
+            let mutable = after.clone()
+            let commands = mutable.drain_commands()
+            runtime.story = .Some(move mutable)
+            for command in commands {
+                runtime.story_events.push(command.clone())
+                new_events.push(command.clone())
+            }
+        }
+    }
+    let dt_ms = (runtime.subtitle_remainder_ms + 1000) / 240
+    runtime.subtitle_remainder_ms = (runtime.subtitle_remainder_ms + 1000) % 240
+    runtime.subtitles.tick(dt_ms)
+    (step, new_events)
+}
+
+/// Advance the runtime by one deterministic 240 Hz tick. Gameplay, narrative,
+/// scripts, audio and telemetry execute in a fixed order; any gameplay failure
+/// leaves session and story unchanged because GameSession.step is staged.
+pub fn TitleRuntime.step(mut runtime: TitleRuntime, input: RuntimeInput) -> RuntimeTick fails { floki_core.FlokiError } {
+    if runtime.paused { fail .Invalid { field: "host.runtime.paused" } }
+    let budget = runtime.telemetry
+    let report = runtime.session.step(input.frame) catch {
+        _ => {
+            let _ = runtime.metrics.record_zone(.Simulation, input.profile.simulation_ns, budget.game_budget_ns)
+            fail .Invalid { field: "host.runtime.step" }
+        },
+    }
+    let _ = runtime.metrics.record_zone(.Simulation, input.profile.simulation_ns, budget.game_budget_ns)
+    let (step, events) = runtime.run_story_tick(input)?
+    let _ = runtime.metrics.record_zone(.Narrative, input.profile.narrative_ns, budget.narrative_budget_ns)
+    let script_value: Option<i64> = .None
+    if runtime.mod_slot is .Some(slot) {
+        let next = slot.clone()
+        let export_name = match runtime.mod_boot {
+            .Some(mb) => mb.tick_export.clone(),
+            .None => "tick",
+        }
+        let values = next.vm.call_export(export_name, []) catch {
+            _ => fail .Invalid { field: "host.mod.exec" },
+        }
+        if !values.is_empty() {
+            match values[0] {
+                .I64(v) => script_value = .Some(v),
+                .I32(v) => script_value = .Some(v.to_i64()),
+                .F32(v) => script_value = .Some(v.to_i64()),
+                .F64(v) => script_value = .Some(v.to_i64()),
+            }
+        }
+        runtime.mod_slot = .Some(move next)
+        if script_value is .Some(v) {
+            if runtime.story is .Some(director) {
+                let next_story = director.clone()
+                next_story.set_var("script_tick", .Int(v))
+                runtime.story = .Some(move next_story)
+            }
+        }
+    }
+    let moving = std.f64.sqrt(
+        runtime.session.player.velocity.x * runtime.session.player.velocity.x +
+            runtime.session.player.velocity.z * runtime.session.player.velocity.z,
+    ) > 0.1
+    let tension = match runtime.session.stalker {
+        .Some(st) => std.f64.clamp(st.suspicion / 100.0, 0.0, 1.0),
+        .None => 0.0,
+    }
+    let samples = runtime.audio_synth.render_tick(report.tick, tension, moving) catch {
+        _ => fail .Invalid { field: "host.audio.render" },
+    }
+    let _ = runtime.audio_ring.push_frames(samples.view_of()) catch {
+        _ => fail .Invalid { field: "host.audio.push" },
+    }
+    let _ = runtime.metrics.record_zone(.Audio, input.profile.audio_ns, budget.audio_budget_ns)
+    runtime.metrics.ticks += 1
+    runtime.metrics.record_frame()
+    RuntimeTick {
+        tick: report.tick,
+        report,
+        story_step: step,
+        story_commands: events,
+        script_value,
+    }
+}
+
+/// Capture scene timing into metrics (called when the host built the packet).
+pub fn TitleRuntime.record_scene_time(mut runtime: TitleRuntime, elapsed_ns: u64) -> bool {
+    let budget = runtime.telemetry
+    runtime.metrics.record_zone(.Scene, elapsed_ns, budget.frame_budget_ns)
+}
+
+/// Drain a bounded audio packet for the device host.
+pub fn TitleRuntime.take_audio_packet(mut runtime: TitleRuntime, frames: u64) -> Vec<f32>
+    fails { floki_core.FlokiError } {
+    runtime.audio_ring.take_packet(frames) catch {
+        _ => fail .Invalid { field: "host.audio.packet" },
+    }
+}
+
+pub fn TitleRuntime.request_capture(mut runtime: TitleRuntime, label: str, scene_digest: str) {
+    runtime.metrics.record_capture(label, runtime.session.tick, scene_digest)
+}
+
+/// Attach a verified cooked archive and validate every declared content pin.
+pub fn TitleRuntime.attach_pak(mut runtime: TitleRuntime, pak: TitlePak) -> u64
+    fails { floki_core.FlokiError } {
+    let checks = pak.check_content(runtime.spec.content.view_of())?
+    if !content_pins_valid(checks.view_of()) { fail .Invalid { field: "host.pak.content_pin" } }
+    runtime.pak = .Some(pak.clone())
+    checks.len()
+}
+
+pub fn TitleRuntime.telemetry_receipt(runtime: TitleRuntime) -> Option<TelemetryReceipt>
+    fails { floki_core.FlokiError } {
+    runtime.metrics.telemetry(runtime.telemetry, runtime.spec.id.clone())?
+}
+
+/// Hash the same complete checkpoint that the slot writer persists.
+pub fn TitleRuntime.state_digest(runtime: TitleRuntime) -> str fails { floki_core.FlokiError } {
+    runtime.save()?.sha256
+}
+
+pub fn TitleRuntime.save(runtime: TitleRuntime) -> TitleSave fails { floki_core.FlokiError } {
+    let payload = TitleSavePayload {
+        title_id: runtime.spec.id.clone(),
+        plan_sha256: runtime.spec.plan_digest(),
+        level_id: runtime.level_id.clone(),
+        tick: runtime.session.tick,
+        seed: runtime.session.seed.state,
+        game: runtime.session.save_v1()?,
+        story: match runtime.story {
+            .Some(director) => .Some(director.checkpoint()),
+            .None => .None,
+        },
+        story_events: runtime.story_events.clone(),
+        subtitles: runtime.subtitles.clone(),
+        subtitle_remainder_ms: runtime.subtitle_remainder_ms,
+        mod_snapshot: match runtime.mod_slot {
+            .Some(slot) => .Some(slot.vm.snapshot()),
+            .None => .None,
+        },
+    }
+    TitleSave.seal(move payload)?
+}
+
+/// Only publish a runtime after every nested checkpoint agrees with the boot request.
+pub fn TitleRuntime.restore(save: TitleSave, boot: RuntimeBoot) -> TitleRuntime fails { floki_core.FlokiError } {
+    let payload = save.verify()?
+    let runtime = TitleRuntime.boot(boot)?
+    if payload.title_id != runtime.spec.id || payload.plan_sha256 != runtime.spec.plan_digest() ||
+        payload.level_id != runtime.level_id {
+        fail .Invalid { field: "host.save.identity" }
+    }
+    runtime.session = floki_game.GameSession.restore_v1(payload.game, runtime.session.walls.clone())?
+    match (payload.mod_snapshot, runtime.mod_slot) {
+        (.Some(snapshot), .Some(slot)) => {
+            if snapshot.module_blake3_hex != slot.module_blake3_hex {
+                fail .Invalid { field: "host.save.mod_identity" }
+            }
+            let next = slot.clone()
+            next.vm.restore(snapshot) catch { _ => fail .Invalid { field: "host.save.mod_snapshot" } }
+            runtime.mod_slot = .Some(move next)
+        },
+        (.None, .None) => {},
+        _ => fail .Invalid { field: "host.save.mod" },
+    }
+    match (payload.story, runtime.story_source) {
+        (.Some(checkpoint), .Some(source)) => {
+            let program = floki_narrative.compile_script(source) catch {
+                _ => fail .Invalid { field: "host.story.compile" },
+            }
+            let director = floki_narrative.StoryDirector.restore_checkpoint(program, checkpoint)?
+            if director.active_line() is .Some(line) &&
+                line.typewriter.tick_remainder_ms_num >= runtime.story_typist.tick_rate_hz {
+                fail .Invalid { field: "host.save.typewriter_clock" }
+            }
+            runtime.story_phase = if director.is_ended() {
+                .Ended
+            } else if !checkpoint.choices.is_empty() {
+                .Choices
+            } else if director.active_line().is_some() {
+                .Line
+            } else {
+                fail .Invalid { field: "host.save.story_phase" }
+            }
+            runtime.story = .Some(move director)
+        },
+        (.None, .None) => {},
+        _ => fail .Invalid { field: "host.save.story" },
+    }
+    runtime.story_events = payload.story_events
+    runtime.subtitles = payload.subtitles
+    runtime.subtitle_remainder_ms = payload.subtitle_remainder_ms
+    runtime.audio_synth.reset_cursor(runtime.session.tick)?
+    runtime
+}
+
+/// Update settings at runtime (applies master volume immediately and persists
+/// through the caller's settings store).
+pub fn TitleRuntime.apply_settings(mut runtime: TitleRuntime, settings: HostSettings) -> () fails { floki_core.FlokiError } {
+    settings.validate()?
+    runtime.audio_synth.set_volume(settings.master_volume)?
+    runtime.settings = settings.clone()
+}
+
+pub fn TitleRuntime.set_paused(mut runtime: TitleRuntime, paused: bool) -> () {
+    runtime.paused = paused
+}

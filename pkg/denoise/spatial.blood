@@ -1,0 +1,224 @@
+namespace floki_denoise
+
+priv const LUMA_RED: f32 = 0.2126
+priv const LUMA_GREEN: f32 = 0.7152
+priv const LUMA_BLUE: f32 = 0.0722
+
+/// Tuning for the deterministic edge-stopping a-trous spatial reference.
+@derive(Copy, Eq, std.Json)
+pub struct SpatialConfig {
+    pub passes: u32 = 2
+    pub variance_gain: f32 = 1.0
+    pub albedo_sigma: f32 = 0.05
+    pub normal_sigma: f32 = 0.1
+    pub depth_sigma: f32 = 0.02
+}
+
+/// Reject unsupported pass counts and non-positive or non-finite sigmas.
+pub fn SpatialConfig.validate(config: SpatialConfig) -> () fails { floki_core.FlokiError } {
+    if config.passes < 1 || config.passes > 4 { fail .Invalid { field: "denoise.passes" } }
+    if !(std.f32.is_finite(config.variance_gain) && config.variance_gain >= 0.125 && config.variance_gain <= 64.0) {
+        fail .Invalid { field: "denoise.variance_gain" }
+    }
+    if !(std.f32.is_finite(config.albedo_sigma) && config.albedo_sigma >= 0.0001 && config.albedo_sigma <= 1.0) {
+        fail .Invalid { field: "denoise.albedo_sigma" }
+    }
+    if !(std.f32.is_finite(config.normal_sigma) && config.normal_sigma >= 0.0001 && config.normal_sigma <= 2.0) {
+        fail .Invalid { field: "denoise.normal_sigma" }
+    }
+    if !(std.f32.is_finite(config.depth_sigma) && config.depth_sigma >= 0.000001 && config.depth_sigma <= 1.0) {
+        fail .Invalid { field: "denoise.depth_sigma" }
+    }
+}
+
+/// Bounds observed while filtering. Every evaluated tap weight lies in
+/// `[0, 1]` and each filtered pixel-pass normalization energy (center weight
+/// one plus up to four tap weights) lies in `[1, 5]`. When no pixel is filtered
+/// or no tap is evaluated, the corresponding bounds are reported as zero.
+@derive(Copy, Eq, std.Json)
+pub struct SpatialDiagnostics {
+    pub pixels: u64 = 0
+    pub filtered_pixels: u64 = 0
+    pub bypassed_pixels: u64 = 0
+    pub passes: u32 = 0
+    pub taps_evaluated: u64 = 0
+    pub min_tap_weight: f32 = 0.0
+    pub max_tap_weight: f32 = 0.0
+    pub min_weight_sum: f32 = 0.0
+    pub max_weight_sum: f32 = 0.0
+    pub max_abs_change: f32 = 0.0
+}
+
+/// Filtered color buffer and the weight/energy diagnostics observed for it.
+pub struct SpatialResult {
+    pub frame: DenoiseFrame
+    pub color: Vec<floki_core.LinearRgb>
+    pub diagnostics: SpatialDiagnostics
+}
+
+/// Deterministic AOV-guided spatial denoise reference on the CPU.
+///
+/// Runs `config.passes` edge-stopping a-trous passes in f32 with stride
+/// `1, 2, 4, 8` and five taps per pass (center plus four axis neighbours).
+/// Luminance weights use the variance guide (`variance` or `moments`),
+/// `albedo` uses mean squared channel difference, `normal` uses the normalized
+/// direction difference and `depth` uses relative depth difference. Each guide
+/// factor lies in `[0, 1]`; an absent guide contributes weight one.
+///
+/// Pixels with zero variance bypass filtering and are copied bit-exactly.
+/// Filtered pixels accumulate deltas from the center:
+/// `output = center + sum(weight * (tap - center)) / (1 + sum(weight))`, so
+/// constant regions remain bit-exact even with positive variance. No history,
+/// motion reprojection or GPU dispatch is performed in this slice.
+pub fn spatial_denoise(frame: DenoiseFrame, aov: DenoiseAov, config: SpatialConfig)
+    -> SpatialResult fails { floki_core.FlokiError } {
+    config.validate()?
+    aov.check(frame)?
+    let .Some(pixels) = frame.pixel_count() else { fail .Invalid { field: "denoise.extent" } }
+    let diagnostics = SpatialDiagnostics {
+        pixels: pixels, passes: config.passes, min_tap_weight: 1.0, min_weight_sum: 5.0, max_weight_sum: 1.0,
+    }
+    let variances = Vec.with_capacity<f32>(pixels)
+    let current = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    for i in 0..pixels {
+        let variance = aov.variance_at(frame, i) ?? 0.0
+        variances.push(variance)
+        if variance > 0.0 { diagnostics.filtered_pixels += 1 } else { diagnostics.bypassed_pixels += 1 }
+        current.push(aov.color[i])
+    }
+    let first = aov.color[0]
+    let scratch = Vec.filled<floki_core.LinearRgb>(pixels, first)
+    for pass in 0..config.passes {
+        spatial_pass(frame, aov, config, current.view_of(), variances.view_of(), mut scratch,
+            1u64 << pass, mut diagnostics)
+        for i in 0..pixels {
+            let c = scratch[i]
+            if !(std.f32.is_finite(c.r) && std.f32.is_finite(c.g) && std.f32.is_finite(c.b)) {
+                fail .OutOfRange
+            }
+            current[i] = c
+        }
+    }
+    if diagnostics.filtered_pixels == 0 {
+        diagnostics.min_weight_sum = 0.0
+        diagnostics.max_weight_sum = 0.0
+    }
+    if diagnostics.taps_evaluated == 0 {
+        diagnostics.min_tap_weight = 0.0
+        diagnostics.max_tap_weight = 0.0
+    }
+    let max_change: f32 = 0.0
+    for i in 0..pixels {
+        let a = current[i]
+        let b = aov.color[i]
+        let change = std.f32.max(std.f32.abs(a.r - b.r),
+            std.f32.max(std.f32.abs(a.g - b.g), std.f32.abs(a.b - b.b)))
+        max_change = std.f32.max(max_change, change)
+    }
+    diagnostics.max_abs_change = max_change
+    SpatialResult { frame: frame, color: current, diagnostics: diagnostics }
+}
+
+priv fn spatial_pass(frame: DenoiseFrame, aov: DenoiseAov, config: SpatialConfig,
+    src: [floki_core.LinearRgb], variance: [f32], mut dst: Vec<floki_core.LinearRgb>,
+    stride: u64, mut diagnostics: SpatialDiagnostics) {
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let last_x = width.to_i64()
+    let last_y = height.to_i64()
+    let step = stride.to_i64()
+    let offsets_x: [i64; 5] = [0, -1, 1, 0, 0]
+    let offsets_y: [i64; 5] = [0, 0, 0, -1, 1]
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x
+            let center = src[index]
+            let center_variance = variance[index]
+            if !(center_variance > 0.0) {
+                dst[index] = center
+                continue
+            }
+            let delta_r: f32 = 0.0
+            let delta_g: f32 = 0.0
+            let delta_b: f32 = 0.0
+            let weight_sum: f32 = 1.0
+            for tap in 1..5 {
+                let neighbor_x = x.to_i64() + offsets_x[tap] * step
+                let neighbor_y = y.to_i64() + offsets_y[tap] * step
+                if neighbor_x < 0 || neighbor_x >= last_x || neighbor_y < 0 || neighbor_y >= last_y { continue }
+                let neighbor = neighbor_y.to_u64() * width + neighbor_x.to_u64()
+                let sample = src[neighbor]
+                let weight = tap_weight(config, aov, center, sample, center_variance, variance[neighbor], index, neighbor)
+                weight_sum += weight
+                delta_r += weight * (sample.r - center.r)
+                delta_g += weight * (sample.g - center.g)
+                delta_b += weight * (sample.b - center.b)
+                diagnostics.taps_evaluated += 1
+                if weight < diagnostics.min_tap_weight { diagnostics.min_tap_weight = weight }
+                if weight > diagnostics.max_tap_weight { diagnostics.max_tap_weight = weight }
+            }
+            if weight_sum < diagnostics.min_weight_sum { diagnostics.min_weight_sum = weight_sum }
+            if weight_sum > diagnostics.max_weight_sum { diagnostics.max_weight_sum = weight_sum }
+            let inverse = 1.0 / weight_sum
+            dst[index] = floki_core.LinearRgb {
+                r: center.r + delta_r * inverse,
+                g: center.g + delta_g * inverse,
+                b: center.b + delta_b * inverse,
+            }
+        }
+    }
+}
+
+priv fn tap_weight(config: SpatialConfig, aov: DenoiseAov, center: floki_core.LinearRgb,
+    sample: floki_core.LinearRgb, center_variance: f32, sample_variance: f32,
+    center_index: u64, sample_index: u64) -> f32 {
+    let dr = sample.r - center.r
+    let dg = sample.g - center.g
+    let db = sample.b - center.b
+    let distance = LUMA_RED * dr * dr + LUMA_GREEN * dg * dg + LUMA_BLUE * db * db
+    let support = config.variance_gain * (center_variance + sample_variance)
+    let luminance_factor = if support > 0.0 {
+        support / (support + distance)
+    } else if distance == 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+    let weight = luminance_factor * luminance_factor
+    if aov.albedo is .Some(albedo) {
+        weight *= albedo_weight(config, albedo[center_index], albedo[sample_index])
+    }
+    if aov.normal is .Some(normal) {
+        weight *= normal_weight(config, normal[center_index], normal[sample_index])
+    }
+    if aov.depth is .Some(depth) {
+        weight *= depth_weight(config, depth[center_index], depth[sample_index])
+    }
+    weight
+}
+
+priv fn albedo_weight(config: SpatialConfig, a: floki_math.Vec3, b: floki_math.Vec3) -> f32 {
+    let dr = a.x.to_f32() - b.x.to_f32()
+    let dg = a.y.to_f32() - b.y.to_f32()
+    let db = a.z.to_f32() - b.z.to_f32()
+    let sigma = config.albedo_sigma
+    let distance = (dr * dr + dg * dg + db * db) / (3.0 * sigma * sigma)
+    let factor = 1.0 / (1.0 + distance)
+    factor * factor
+}
+
+priv fn normal_weight(config: SpatialConfig, a: floki_math.Vec3, b: floki_math.Vec3) -> f32 {
+    let length_a = std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+    let length_b = std.f64.sqrt(b.x * b.x + b.y * b.y + b.z * b.z)
+    let cosine = ((a.x * b.x + a.y * b.y + a.z * b.z) / (length_a * length_b)).to_f32()
+    let angle = std.f32.clamp(1.0 - cosine, 0.0, 2.0)
+    let factor = 1.0 / (1.0 + angle / config.normal_sigma)
+    factor * factor
+}
+
+priv fn depth_weight(config: SpatialConfig, a: f32, b: f32) -> f32 {
+    let scale = std.f32.max(std.f32.max(a, b), 1e-6)
+    let relative = std.f32.abs(a - b) / scale
+    let factor = 1.0 / (1.0 + relative / config.depth_sigma)
+    factor * factor
+}

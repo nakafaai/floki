@@ -1,0 +1,265 @@
+namespace floki_gpu
+
+// Retained plate index for generic RGBA8 surfaces. The caller supplies the
+// slot range and budget; no show-specific slot assignments live here.
+// Built on Blood's first-party `gpu` cache, LRU and frame-ring primitives.
+
+/// Budget floor keeps room for this many full-frame plates when the caller's
+/// slot range and requested MiB cap would otherwise be smaller.
+pub const RETAINED_MIN_LIVE_PLATES: u32 = 8u32
+priv const BYTES_PER_PLATE_PIXEL: u64 = 4u64
+priv const BYTES_PER_MIB: u64 = 1_048_576u64
+
+pub struct RetainedPlateIndex {
+    pub width: u32
+    pub height: u32
+    pub bytes_per_plate: u64
+    pub max_vram_bytes: u64
+    pub used_vram_bytes: u64
+    pub slot_bytes: Vec<u64>
+    priv slot_keys: Vec<Option<gpu.CacheKey>>
+    pub first_slot: u32
+    pub lru: gpu.LruIndex
+    pub ring: Option<gpu.FrameRing>
+    pub hits: u64
+    pub misses: u64
+}
+
+/// Create a retained plate index for `(width, height)` RGBA8 surfaces using
+/// `slot_count` LRU slots starting at `first_slot` and a `budget_mb` MiB cap.
+pub fn RetainedPlateIndex.new(
+    width: u32, height: u32, first_slot: u32, slot_count: u32, budget_mb: u64,
+) -> RetainedPlateIndex {
+    let requested = std.num.max(slot_count, 1u32)
+    let room = if first_slot >= std.u32.MAX {
+        1u32
+    } else {
+        std.num.min(std.u32.MAX - first_slot, std.u32.MAX - 1u32)
+    }
+    let cap = std.num.min(requested, room)
+    let bytes_per_plate = width.to_u64() * height.to_u64() * BYTES_PER_PLATE_PIXEL
+    let min_plates = std.num.min(cap, RETAINED_MIN_LIVE_PLATES).to_u64()
+    let floor = bytes_per_plate * min_plates
+    let requested_budget = budget_mb * BYTES_PER_MIB
+    let budget = if requested_budget > floor { requested_budget } else { floor }
+    let ring = gpu.FrameRing.new(std.num.min(cap, gpu.FRAME_RING_MAX_SLOTS), bytes_per_plate)
+    RetainedPlateIndex {
+        width
+        height
+        bytes_per_plate
+        max_vram_bytes: budget
+        used_vram_bytes: 0u64
+        slot_bytes: Vec.filled<u64>(cap.to_u64(), 0u64)
+        slot_keys: Vec.filled<Option<gpu.CacheKey>>(cap.to_u64(), .None)
+        first_slot
+        lru: gpu.LruIndex.new(cap, 0u64)
+        ring
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+/// Maximum simultaneous LRU slot count.
+pub fn RetainedPlateIndex.slot_cap(pc: RetainedPlateIndex) -> u32 {
+    pc.lru.capacity()
+}
+
+/// Simultaneous full-frame non-evicting slot capacity enforced by both the
+/// slot cap and the byte budget.
+pub fn RetainedPlateIndex.live_cap(pc: RetainedPlateIndex) -> u32 {
+    let cap = pc.lru.capacity()
+    if pc.bytes_per_plate == 0u64 || pc.max_vram_bytes == 0u64 { return cap }
+    let by_budget = (pc.max_vram_bytes / pc.bytes_per_plate).to_u32()
+    let effective = if by_budget < 1u32 { 1u32 } else { by_budget }
+    if effective < cap { effective } else { cap }
+}
+
+/// Current tracked VRAM byte size of `gpu_slot`, or `0` when unoccupied or
+/// outside the retained range.
+pub fn RetainedPlateIndex.slot_vram_bytes(pc: RetainedPlateIndex, gpu_slot: u32) -> u64 {
+    if gpu_slot < pc.first_slot { return 0u64 }
+    let index = (gpu_slot - pc.first_slot).to_u64()
+    if index >= pc.slot_keys.len() || pc.slot_keys[index].is_none() { return 0u64 }
+    pc.slot_bytes[index]
+}
+
+/// True-up the tracked byte size of a live `gpu_slot` in O(1) after tight
+/// sub-plate compilation.
+pub fn RetainedPlateIndex.set_slot_bytes(mut pc: RetainedPlateIndex, gpu_slot: u32, actual_bytes: u64) {
+    if gpu_slot < pc.first_slot { return }
+    let index = (gpu_slot - pc.first_slot).to_u64()
+    if index >= pc.slot_keys.len() || pc.slot_keys[index].is_none() { return }
+    let old = pc.slot_bytes[index]
+    if actual_bytes >= old {
+        pc.used_vram_bytes += actual_bytes - old
+    } else {
+        let diff = old - actual_bytes
+        pc.used_vram_bytes = if pc.used_vram_bytes >= diff { pc.used_vram_bytes - diff } else { 0u64 }
+    }
+    pc.slot_bytes[index] = actual_bytes
+}
+
+priv fn retained_exceeds_budget(pc: RetainedPlateIndex, add_bytes: u64) -> bool {
+    if pc.max_vram_bytes == 0u64 { return false }
+    pc.used_vram_bytes > pc.max_vram_bytes || add_bytes > pc.max_vram_bytes - pc.used_vram_bytes
+}
+
+priv fn retained_peek_lru_tail_gpu(pc: RetainedPlateIndex) -> Option<u32> {
+    if pc.lru.len() == 0u32 { return .None }
+    let .Some(victim_lru) = pc.lru.next_evict(std.u64.MAX) else { return .None }
+    .Some(pc.first_slot + victim_lru)
+}
+
+priv fn retained_evict_lru_tail(mut pc: RetainedPlateIndex) -> Option<u32> {
+    let .Some(victim_gpu) = retained_peek_lru_tail_gpu(pc) else { return .None }
+    let victim_lru = victim_gpu - pc.first_slot
+    let _ = pc.lru.remove(victim_lru)
+    let index = victim_lru.to_u64()
+    if index < pc.slot_keys.len() && pc.slot_keys[index].is_some() {
+        let old = pc.slot_bytes[index]
+        pc.used_vram_bytes = if pc.used_vram_bytes >= old { pc.used_vram_bytes - old } else { 0u64 }
+        pc.slot_bytes[index] = 0u64
+        pc.slot_keys[index] = .None
+    }
+    .Some(victim_gpu)
+}
+
+/// Domain-separated key for a retained plate label.
+pub fn retained_plate_key(domain: str, label: str) -> gpu.CacheKey {
+    gpu.CacheKey.hash_pair(std.bytes.of_str(domain).view_of(), std.bytes.of_str(label).view_of())
+}
+
+/// Refresh `key` to most-recently-used without changing hit or miss counts.
+pub fn RetainedPlateIndex.touch(mut pc: RetainedPlateIndex, key: gpu.CacheKey) -> bool {
+    pc.lru.touch(key) is .Some(_)
+}
+
+/// Refresh the slot holding a live key to most-recently-used.
+pub fn RetainedPlateIndex.touch_slot(mut pc: RetainedPlateIndex, gpu_slot: u32) -> bool {
+    if gpu_slot < pc.first_slot { return false }
+    let index = (gpu_slot - pc.first_slot).to_u64()
+    if index >= pc.slot_keys.len() { return false }
+    let .Some(key) = pc.slot_keys[index] else { return false }
+    pc.touch(key)
+}
+
+/// Look up or allocate a retained slot for `key` at the full-frame size.
+/// Returns `(gpu_slot, was_hit)` where `gpu_slot = first_slot + lru_slot`.
+pub fn RetainedPlateIndex.acquire(mut pc: RetainedPlateIndex, key: gpu.CacheKey) -> (u32, bool) {
+    if pc.lru.touch(key) is .Some(lru_slot) {
+        pc.hits += 1u64
+        return (pc.first_slot + lru_slot, true)
+    }
+    pc.misses += 1u64
+    let needed = pc.bytes_per_plate
+    let cap = pc.lru.capacity()
+    while pc.lru.len() >= cap || (retained_exceeds_budget(pc, needed) && pc.lru.len() > 0u32) {
+        if retained_evict_lru_tail(mut pc) is .None { break }
+    }
+    if pc.lru.insert(key, 1u64) is .Some(lru_slot) {
+        let index = lru_slot.to_u64()
+        pc.slot_bytes[index] = needed
+        pc.slot_keys[index] = .Some(key)
+        pc.used_vram_bytes += needed
+        (pc.first_slot + lru_slot, false)
+    } else {
+        pc.lru.clear()
+        pc.used_vram_bytes = 0u64
+        for i in 0..pc.slot_keys.len() {
+            pc.slot_bytes[i] = 0u64
+            pc.slot_keys[i] = .None
+        }
+        let slot = pc.lru.insert(key, 1u64) ?? 0u32
+        let index = slot.to_u64()
+        if index < pc.slot_keys.len() {
+            pc.slot_bytes[index] = needed
+            pc.slot_keys[index] = .Some(key)
+            pc.used_vram_bytes = needed
+        }
+        (pc.first_slot + slot, false)
+    }
+}
+
+/// Pinned-slot-safe lookup or dynamic byte-budgeted allocation. Hits return
+/// `.Some((gpu_slot, true))`; misses evict unpinned LRU victims until both the
+/// slot cap and byte budget admit `est_bytes`, pushing every evicted GPU slot
+/// into `evicted_out` even when a pinned tail then blocks the request.
+pub fn RetainedPlateIndex.acquire_unpinned_sized(
+    mut pc: RetainedPlateIndex, key: gpu.CacheKey, est_bytes: u64, pinned: Set<u32>,
+    mut evicted_out: Vec<u32>,
+) -> Option<(u32, bool)> {
+    if pc.lru.touch(key) is .Some(lru_slot) {
+        pc.hits += 1u64
+        return .Some((pc.first_slot + lru_slot, true))
+    }
+    let cap = pc.lru.capacity()
+    if pinned.len() >= cap.to_u64() { return .None }
+    if pc.max_vram_bytes > 0u64 && est_bytes > pc.max_vram_bytes { return .None }
+    while pc.lru.len() >= cap || (retained_exceeds_budget(pc, est_bytes) && pc.lru.len() > 0u32) {
+        let .Some(victim_gpu) = retained_peek_lru_tail_gpu(pc) else { return .None }
+        if pinned.contains(victim_gpu) { return .None }
+        let .Some(evicted_gpu) = retained_evict_lru_tail(mut pc) else { return .None }
+        evicted_out.push(evicted_gpu)
+    }
+    if retained_exceeds_budget(pc, est_bytes) { return .None }
+    let .Some(lru_slot) = pc.lru.insert(key, 1u64) else { return .None }
+    let gpu_slot = pc.first_slot + lru_slot
+    if pinned.contains(gpu_slot) {
+        let _ = pc.lru.remove(lru_slot)
+        return .None
+    }
+    let index = lru_slot.to_u64()
+    pc.slot_bytes[index] = est_bytes
+    pc.slot_keys[index] = .Some(key)
+    pc.used_vram_bytes += est_bytes
+    pc.misses += 1u64
+    .Some((gpu_slot, false))
+}
+
+/// Pinned-slot-safe full-frame lookup or allocation.
+pub fn RetainedPlateIndex.acquire_unpinned(
+    mut pc: RetainedPlateIndex, key: gpu.CacheKey, pinned: Set<u32>,
+) -> Option<(u32, bool)> {
+    let evicted: Vec<u32> = []
+    pc.acquire_unpinned_sized(key, pc.bytes_per_plate, pinned, mut evicted)
+}
+
+/// Evict unpinned LRU tail slots until `used_vram_bytes <= max_vram_bytes`,
+/// or until the tail is pinned. Every evicted GPU slot goes into `evicted_out`.
+pub fn RetainedPlateIndex.evict_over_budget_unpinned(
+    mut pc: RetainedPlateIndex, pinned: Set<u32>, mut evicted_out: Vec<u32>,
+) {
+    if pc.max_vram_bytes == 0u64 { return }
+    while pc.used_vram_bytes > pc.max_vram_bytes && pc.lru.len() > 0u32 {
+        let .Some(victim_gpu) = retained_peek_lru_tail_gpu(pc) else { break }
+        if pinned.contains(victim_gpu) { break }
+        let .Some(evicted_gpu) = retained_evict_lru_tail(mut pc) else { break }
+        evicted_out.push(evicted_gpu)
+    }
+}
+
+/// Encode a payload behind the generic 48-byte `gpu.CacheHeader` envelope.
+pub fn encode_cache_blob(
+    magic: u64, version: u64, device_hash: u64, source_hash: u64, payload: [u8],
+) -> Vec<u8> {
+    let header = gpu.CacheHeader.for_payload(magic, version, device_hash, source_hash, payload)
+    let out = Vec.filled<u8>(gpu.CACHE_HEADER_BYTES + payload.len(), 0u8)
+    let _ = header.encode_le(mut out.items.slice_mut(0u64, gpu.CACHE_HEADER_BYTES))
+    for i in 0..payload.len() {
+        out[gpu.CACHE_HEADER_BYTES + i] = payload[i]
+    }
+    out
+}
+
+/// Decode and verify a generic cache envelope, returning its payload copy.
+pub fn decode_cache_blob(
+    blob: [u8], magic: u64, version: u64, device_hash: u64, source_hash: u64,
+) -> Option<Vec<u8>> {
+    if blob.len() < gpu.CACHE_HEADER_BYTES { return .None }
+    let header = gpu.CacheHeader.decode_le(blob[0..gpu.CACHE_HEADER_BYTES])?
+    let payload = blob[gpu.CACHE_HEADER_BYTES..blob.len()]
+    if !header.matches(magic, version, device_hash, source_hash, payload) { return .None }
+    let out = Vec.with_capacity<u8>(payload.len())
+    for byte in payload { out.push(byte) }
+    .Some(out)
+}

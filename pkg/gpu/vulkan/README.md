@@ -1,6 +1,6 @@
 # Vulkan ray queries on Windows
 
-Floki's Vulkan 1.4 backend runs 100% in Pure Blood (`vk_probe.VkFrameRenderer`, `vk_probe.VkChain`, and `vk_probe.query`). The legacy C Vulkan RT DLL, C headers, C selftest harness and committed `.slang` file (`floki_vk_rt.{c,h}`, `floki_vk_abi.h`, `vk_device.h`, `vk_geometry.h`, `vk_rt_selftest.c` and `floki_npr.slang`) were retired after completing 41/41 hardware parity on Windows x64.
+Floki's Vulkan 1.4 backend runs 100% in Pure Blood (`vk_probe.VkFrameRenderer`, `vk_probe.VkChain`, and `vk_probe.query`). The historical C Vulkan RT DLL, C headers, C selftest harness and committed `.slang` file (`floki_vk_rt.{c,h}`, `floki_vk_abi.h`, `vk_device.h`, `vk_geometry.h`, `vk_rt_selftest.c` and `floki_npr.slang`) were retired after completing 41/41 hardware parity on Windows x64.
 
 ## Build the Pure Blood Vulkan frame shader offline
 

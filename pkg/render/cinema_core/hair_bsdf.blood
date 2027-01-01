@@ -1,0 +1,280 @@
+namespace floki_render
+
+/// Smallest longitudinal Gaussian width in radians used by HairBsdf. An
+/// authored longitudinal roughness of zero keeps a finite lobe peak.
+pub const HAIR_MIN_ROUGHNESS: f64 = 0.01
+
+/// Smallest azimuthal lobe width in radians. It maps to a Poisson kernel
+/// concentration exp(-width) strictly below one, keeping the peak finite.
+pub const HAIR_MIN_AZIMUTH_WIDTH: f64 = 0.01
+
+/// Smallest longitudinal width in radians of the broad multiple-scattering
+/// bundle tail.
+pub const HAIR_TAIL_MIN_WIDTH: f64 = 0.5
+
+/// Largest cuticle scale angle in radians accepted by HairBsdf.
+pub const HAIR_MAX_CUTICLE_ANGLE: f64 = 0.5
+
+/// Largest quadrature step count per axis accepted by directional_energy.
+pub const HAIR_ENERGY_MAX_STEPS: u64 = 4096
+
+priv const HAIR_BSDF_BLACK: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+// Sixteen-point Gauss-Legendre nodes and weights on [-1, 1], mapped onto the
+// uniform cylinder impact parameter interval [0, 1] for the Fresnel average.
+priv const HAIR_GL_NODES: [f64; 16] = [
+    -0.9894009349916499, -0.9445750230732326, -0.8656312023878318, -0.7554044083550030,
+    -0.6178762444026438, -0.4580167776572274, -0.2816035507792589, -0.09501250983763744,
+    0.09501250983763744, 0.2816035507792589, 0.4580167776572274, 0.6178762444026438,
+    0.7554044083550030, 0.8656312023878318, 0.9445750230732326, 0.9894009349916499,
+]
+priv const HAIR_GL_WEIGHTS: [f64; 16] = [
+    0.02715245941175409, 0.06225352393864789, 0.0951585116824928, 0.1246289712555339,
+    0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
+    0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
+    0.1246289712555339, 0.0951585116824928, 0.06225352393864789, 0.02715245941175409,
+]
+
+priv fn hair_bsdf_unit(x: f64) -> bool { std.f64.is_finite(x) && x >= 0.0 && x <= 1.0 }
+
+priv fn hair_bsdf_nonnegative(v: floki_math.Vec3) -> bool {
+    v.is_finite() && v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0
+}
+
+priv fn hair_bsdf_clamp01(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+/// Cross-section averaged unpolarized Fresnel reflectance of a smooth fiber
+/// with index ior in [1, 3] surrounded by air. The impact parameter h is
+/// uniform on [0, 1], the surface incidence cosine is sqrt(1 - h^2), and the
+/// integral over h uses 16-point Gauss-Legendre quadrature. A matched index
+/// returns zero. Invalid indices fail with FlokiError.Invalid field
+/// "cinema_core.hair_bsdf".
+pub fn hair_cross_section_fresnel(ior: f64) -> f64 fails { floki_core.FlokiError } {
+    if !(std.f64.is_finite(ior) && ior >= 1.0 && ior <= 3.0) {
+        fail .Invalid { field: "cinema_core.hair_bsdf" }
+    }
+    let sum = 0.0
+    for i in 0..16u64 {
+        let h = 0.5 * (HAIR_GL_NODES[i] + 1.0)
+        let w = 0.5 * HAIR_GL_WEIGHTS[i]
+        let cos_i = std.f64.sqrt(std.f64.max(0.0, 1.0 - h * h))
+        sum += w * dielectric_fresnel(cos_i, 1.0, ior)?
+    }
+    hair_bsdf_clamp01(sum)
+}
+
+// Normalized Gaussian longitudinal lobe in the half-angle h with mean shift
+// and standard deviation sigma (radians). The density integrates to one on
+// the real line, so its mass over the finite physical half-angle interval is
+// at most one.
+priv fn hair_gaussian(x: f64, sigma: f64) -> f64 {
+    let z = x / sigma
+    std.f64.exp(-0.5 * z * z) / (std.f64.sqrt(2.0 * std.f64.PI) * sigma)
+}
+
+// Normalized wrapped Cauchy (Poisson) kernel on the circle with concentration
+// r = exp(-width) in (0, 1). The density integrates to one over [-pi, pi].
+priv fn hair_wrapped_cauchy(delta: f64, width: f64) -> f64 {
+    let r = std.f64.exp(-width)
+    let r2 = r * r
+    let denom = 1.0 - 2.0 * r * std.f64.cos(delta) + r2
+    (1.0 - r2) / (std.f64.TAU * denom)
+}
+
+// Azimuth around the fiber axis +Z. The pole x = y = 0 has no azimuth; it is
+// assigned zero so evaluation stays deterministic at exact axial directions.
+priv fn hair_azimuth(d: floki_math.Vec3) -> f64 {
+    if d.x * d.x + d.y * d.y > 1e-24 { std.f64.atan2(d.y, d.x) } else { 0.0 }
+}
+
+/// Per-channel energy budgets of the four HairBsdf orders. Each vector lies
+/// in [0, 1] and r + tt + trt + tail equals one per channel, so the total
+/// directional energy of the scattering function is bounded by one.
+@derive(Eq)
+pub struct HairWeights {
+    pub r: floki_math.Vec3
+    pub tt: floki_math.Vec3
+    pub trt: floki_math.Vec3
+    pub tail: floki_math.Vec3
+}
+
+/// Separate scattering contributions of HairBsdf, each in inverse steradians
+/// with respect to incident solid angle without an extra cosine.
+@derive(Eq)
+pub struct HairLobes {
+    pub r: floki_math.Vec3
+    pub tt: floki_math.Vec3
+    pub trt: floki_math.Vec3
+    pub tail: floki_math.Vec3
+}
+
+/// Additive total of the four HairLobes fields.
+pub fn HairLobes.total(l: HairLobes) -> floki_math.Vec3 {
+    l.r.add(l.tt).add(l.trt).add(l.tail)
+}
+
+/// Marschner-style fiber scattering function in a fiber-local frame whose +Z
+/// axis is the fiber tangent. Directions wo and wi point away from the fiber.
+/// longitudinal_roughness, azimuthal_roughness and cuticle_angle are radians;
+/// longitudinal and azimuthal roughness lie in [0, 1] with floors of 0.01,
+/// cuticle_angle lies in [0, 0.5], ior lies in [1, 3] and absorption is a
+/// nonnegative linear RGB optical depth per fiber diameter. The reference is
+/// additive and does not change PbrMaterial. Invalid parameters fail with
+/// FlokiError.Invalid field "cinema_core.hair_bsdf".
+@derive(Copy, Eq)
+pub struct HairBsdf {
+    pub longitudinal_roughness: f64 = 0.2
+    pub azimuthal_roughness: f64 = 0.2
+    pub cuticle_angle: f64 = 0.05
+    pub ior: f64 = 1.55
+    pub absorption: floki_math.Vec3 = HAIR_BSDF_BLACK
+}
+
+/// Validate roughness bounds, cuticle angle, index and absorption.
+pub fn HairBsdf.validate(s: HairBsdf) -> () fails { floki_core.FlokiError } {
+    if !hair_bsdf_unit(s.longitudinal_roughness) || !hair_bsdf_unit(s.azimuthal_roughness) ||
+        !(std.f64.is_finite(s.cuticle_angle) && s.cuticle_angle >= 0.0 &&
+            s.cuticle_angle <= HAIR_MAX_CUTICLE_ANGLE) ||
+        !(std.f64.is_finite(s.ior) && s.ior >= 1.0 && s.ior <= 3.0) ||
+        !hair_bsdf_nonnegative(s.absorption) {
+        fail .Invalid { field: "cinema_core.hair_bsdf" }
+    }
+}
+
+/// Construct a validated fiber scattering function.
+pub fn HairBsdf.new(longitudinal_roughness: f64, azimuthal_roughness: f64,
+    cuticle_angle: f64, ior: f64, absorption: floki_math.Vec3) -> HairBsdf
+    fails { floki_core.FlokiError } {
+    let s = HairBsdf { longitudinal_roughness, azimuthal_roughness, cuticle_angle, ior, absorption }
+    s.validate()?
+    s
+}
+
+/// Per-channel order weights with unit sum:
+///
+///   R    = F
+///   TT   = (1 - F)^2 exp(-absorption)
+///   TRT  = (1 - F)^2 F exp(-2 absorption)
+///   tail = 1 - R - TT - TRT
+///
+/// F is hair_cross_section_fresnel(ior). The residual tail collects Fresnel
+/// energy not carried by the three surface orders and stays nonnegative
+/// because F + (1 - F)^2 (1 + F) <= 1 for F in [0, 1].
+pub fn HairBsdf.weights(s: HairBsdf) -> HairWeights fails { floki_core.FlokiError } {
+    s.validate()?
+    let f = hair_cross_section_fresnel(s.ior)?
+    let one_minus = 1.0 - f
+    let a = s.absorption
+    let t1 = v3(std.f64.exp(-a.x), std.f64.exp(-a.y), std.f64.exp(-a.z))
+    let t2 = v3(t1.x * t1.x, t1.y * t1.y, t1.z * t1.z)
+    let r = v3(f, f, f)
+    let k = one_minus * one_minus
+    let tt = v3(k * t1.x, k * t1.y, k * t1.z)
+    let trt = v3(k * f * t2.x, k * f * t2.y, k * f * t2.z)
+    let tail = v3(
+        hair_bsdf_clamp01(1.0 - f - tt.x - trt.x),
+        hair_bsdf_clamp01(1.0 - f - tt.y - trt.y),
+        hair_bsdf_clamp01(1.0 - f - tt.z - trt.z),
+    )
+    HairWeights { r, tt, trt, tail }
+}
+
+// Evaluate the four lobes for validated parameters, precomputed weights and
+// unit finite local directions. The longitudinal half-angle is
+// h = (theta_o + theta_i) / 2 with theta = asin(direction.z). Azimuthal lobes
+// are centered on delta_phi = 0 for R and TRT and on pi for TT.
+priv fn hair_lobes_unit(s: HairBsdf, w: HairWeights, eye: floki_math.Vec3,
+    light: floki_math.Vec3) -> HairLobes {
+    let theta_o = std.f64.asin(std.f64.clamp(eye.z, -1.0, 1.0))
+    let theta_i = std.f64.asin(std.f64.clamp(light.z, -1.0, 1.0))
+    let phi_o = hair_azimuth(eye)
+    let phi_i = hair_azimuth(light)
+    let h = 0.5 * (theta_o + theta_i)
+    let delta_phi = phi_i - phi_o
+    let alpha = s.cuticle_angle
+    let beta = s.longitudinal_roughness
+    let az = s.azimuthal_roughness
+    let sigma_r = std.f64.max(HAIR_MIN_ROUGHNESS, beta)
+    let sigma_tt = std.f64.max(HAIR_MIN_ROUGHNESS, 0.5 * beta)
+    let sigma_trt = std.f64.max(HAIR_MIN_ROUGHNESS, 1.5 * beta)
+    let sigma_tail = std.f64.max(HAIR_TAIL_MIN_WIDTH, 2.0 * beta)
+    let width_r = std.f64.max(HAIR_MIN_AZIMUTH_WIDTH, az)
+    let width_tt = std.f64.max(HAIR_MIN_AZIMUTH_WIDTH, 2.0 * az)
+    let width_trt = std.f64.max(HAIR_MIN_AZIMUTH_WIDTH, 1.5 * az)
+    let m_r = hair_gaussian(h + alpha, sigma_r)
+    let m_tt = hair_gaussian(h, sigma_tt)
+    let m_trt = hair_gaussian(h - alpha, sigma_trt)
+    let m_tail = hair_gaussian(h, sigma_tail)
+    let n_r = hair_wrapped_cauchy(delta_phi, width_r)
+    let n_tt = hair_wrapped_cauchy(delta_phi - std.f64.PI, width_tt)
+    let n_trt = hair_wrapped_cauchy(delta_phi, width_trt)
+    let n_tail = 1.0 / std.f64.TAU
+    let r = w.r.scale(0.5 * m_r * n_r)
+    let tt = w.tt.scale(0.5 * m_tt * n_tt)
+    let trt = w.trt.scale(0.5 * m_trt * n_trt)
+    let tail = w.tail.scale(0.5 * m_tail * n_tail)
+    HairLobes { r, tt, trt, tail }
+}
+
+/// Evaluate the individual R, TT, TRT and multiple-scattering tail lobes in
+/// inverse steradians. wo and wi point away from the fiber in the local frame
+/// and are normalized before evaluation. The result is nonnegative, finite
+/// and reciprocal in wo and wi. Invalid parameters or zero, nonfinite
+/// directions fail with FlokiError.Invalid field "cinema_core.hair_bsdf".
+pub fn HairBsdf.lobes(s: HairBsdf, wo: floki_math.Vec3, wi: floki_math.Vec3)
+    -> HairLobes fails { floki_core.FlokiError } {
+    s.validate()?
+    if !wo.is_finite() || !wi.is_finite() {
+        fail .Invalid { field: "cinema_core.hair_bsdf" }
+    }
+    let eye = wo.normalized()?
+    let light = wi.normalized()?
+    let w = s.weights()?
+    hair_lobes_unit(s, w, eye, light)
+}
+
+/// Sum of the four lobes, equal to HairLobes.total(lobes).
+pub fn HairBsdf.evaluate(s: HairBsdf, wo: floki_math.Vec3, wi: floki_math.Vec3)
+    -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    s.lobes(wo, wi)?.total()
+}
+
+/// Deterministic midpoint estimate of the directional energy
+/// integral over the incident sphere: the integral of evaluate(wo, wi) with
+/// respect to solid angle domega_i without an extra cosine. The sphere is
+/// parameterized by u = sin(theta_i) in [-1, 1] and azimuth in [0, 2 pi), so
+/// domega_i = du dphi. Step counts lie in 1..=4096. The true energy is bounded
+/// by one because the order weights sum to one, each longitudinal Gaussian
+/// integrates to at most one over the finite half-angle range and each
+/// azimuthal kernel integrates to one on the circle. Invalid inputs fail with
+/// FlokiError.Invalid field "cinema_core.hair_bsdf".
+pub fn HairBsdf.directional_energy(s: HairBsdf, wo: floki_math.Vec3, theta_steps: u64,
+    azimuth_steps: u64) -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    s.validate()?
+    if !wo.is_finite() {
+        fail .Invalid { field: "cinema_core.hair_bsdf" }
+    }
+    if theta_steps == 0u64 || theta_steps > HAIR_ENERGY_MAX_STEPS ||
+        azimuth_steps == 0u64 || azimuth_steps > HAIR_ENERGY_MAX_STEPS {
+        fail .Invalid { field: "cinema_core.hair_bsdf" }
+    }
+    let eye = wo.normalized()?
+    let w = s.weights()?
+    let du = 2.0 / theta_steps.to_f64()
+    let dphi = std.f64.TAU / azimuth_steps.to_f64()
+    let measure = du * dphi
+    let sum = HAIR_BSDF_BLACK
+    for i in 0..theta_steps {
+        let u = -1.0 + (i.to_f64() + 0.5) * du
+        let cos_t = std.f64.sqrt(std.f64.max(0.0, 1.0 - u * u))
+        for j in 0..azimuth_steps {
+            let phi = (j.to_f64() + 0.5) * dphi
+            let light = v3(cos_t * std.f64.cos(phi), cos_t * std.f64.sin(phi), u)
+            let value = hair_lobes_unit(s, w, eye, light).total()
+            sum.x += value.x * measure
+            sum.y += value.y * measure
+            sum.z += value.z * measure
+        }
+    }
+    sum
+}

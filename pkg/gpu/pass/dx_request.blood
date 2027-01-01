@@ -1,0 +1,549 @@
+namespace floki_gpu
+
+/// Backend admission limits beyond the shared pass contract.
+pub const DX_PASS_MAX_RUNS: u32 = 4096
+pub const DX_PASS_MAX_READS: u32 = 4096
+
+priv const DX_PASS_DESCRIPTOR_CAPACITY: u32 = 2048
+priv const DX_PASS_MAX_BUFFER_BYTES: u64 = 4294967296
+priv const DX_PASS_MAX_UPLOAD_BYTES: u64 = 4294967296
+priv const DX_PASS_MAX_READBACK_BYTES: u64 = 4294967296
+priv const DX_PASS_DESCRIPTOR_BYTES: u64 = 131072
+priv const DX_PASS_PLACEMENT: u64 = 65536
+priv const DX_PASS_ROW_ALIGN: u64 = 256
+priv const DX_PASS_READ_ALIGN: u64 = 512
+
+/// Explicit HLSL compilation backend. Auto prefers DXC SM 6.6 and falls back
+/// to FXC SM 5.1 only when the DXC toolchain is unavailable.
+@derive(Copy, Eq)
+pub enum DxPassCompiler { Auto, Dxc, Fxc }
+
+@derive(Copy)
+pub struct DxPassOptions {
+    pub request: DxQueryRequest = DxQueryRequest {}
+    pub compiler: DxPassCompiler = .Auto
+}
+
+/// Host-owned structured storage buffer contents. The buffer stride and
+/// element count come from each binding that references this buffer.
+pub struct DxPassBuffer {
+    pub bytes: Vec<u8> = []
+}
+
+pub struct DxPassUniformValue {
+    pub slot: u32
+    pub bytes: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub struct DxPassStorageValue {
+    pub slot: u32
+    pub buffer: u32
+}
+
+/// Non-texture bindings for one run. Texture slots are bound by PassRole.
+pub struct DxPassRunInput {
+    pub uniforms: Vec<DxPassUniformValue> = []
+    pub storage: Vec<DxPassStorageValue> = []
+}
+
+/// Terminal readback target. Role reads return tight rows in native bytes.
+@derive(Copy, Eq)
+pub enum DxPassTarget {
+    Role(FrameRole),
+    Buffer(u32),
+}
+
+pub struct DxPassReadback {
+    pub target: DxPassTarget
+    pub bytes: Vec<u8>
+}
+
+/// Complete frame submission input for one PassFramePlan.
+pub struct DxPassFrameRequest {
+    pub plan: PassFramePlan
+    pub buffers: Vec<DxPassBuffer> = []
+    pub runs: Vec<DxPassRunInput> = []
+    pub reads: Vec<DxPassTarget> = []
+}
+
+/// One-run shorthand with a caller-supplied resident frame extent.
+pub struct DxPassRunRequest {
+    pub extent: floki_core.Extent
+    pub run: PassRun
+    pub buffers: Vec<DxPassBuffer> = []
+    pub uniforms: Vec<DxPassUniformValue> = []
+    pub storage: Vec<DxPassStorageValue> = []
+    pub reads: Vec<DxPassTarget> = []
+}
+
+@derive(Copy)
+priv enum DxPassPlannedKind {
+    Uniform { offset: u64, bytes: u64 },
+    Storage { buffer: u32, stride: u32, elements: u32 },
+    Texture { role: u32, format: PassFormat },
+}
+
+@derive(Copy)
+priv struct DxPassPlannedBinding {
+    slot: u32
+    access: PassAccess
+    kind: DxPassPlannedKind
+}
+
+priv struct DxPassPreparedRun {
+    run: u64
+    groups: [u32; 3]
+    swap_after: bool
+    bindings: Vec<DxPassPlannedBinding>
+}
+
+@derive(Copy)
+priv struct DxPassPreparedBuffer {
+    index: u32
+    bytes: u64
+    upload_offset: u64
+}
+
+@derive(Copy)
+priv enum DxPassReadKind {
+    Buffer { buffer: u32 },
+    Role { role: u32, format: PassFormat, tight_row: u32, height: u32 },
+}
+
+@derive(Copy)
+priv struct DxPassPreparedRead {
+    target: DxPassTarget
+    kind: DxPassReadKind
+    offset: u64
+    raw_bytes: u64
+    bytes: u64
+}
+
+priv struct DxPassPrepared {
+    extent: floki_core.Extent
+    runs: Vec<DxPassPreparedRun>
+    buffers: Vec<DxPassPreparedBuffer>
+    reads: Vec<DxPassPreparedRead>
+    upload: Vec<u8>
+    upload_bytes: u64
+    readback_raw_bytes: u64
+    readback_output_bytes: u64
+    role_defined: [bool; 12]
+    role_formats: [PassFormat; 12]
+    descriptor_count: u32
+    plan_digest: str
+    input_digest: str
+}
+
+pub fn DxPassFrameRequest.check(request: DxPassFrameRequest) -> () fails { floki_core.FlokiError } {
+    let _ = dx_pass_prepare_frame(
+        request.plan, request.buffers.view_of(), request.runs.view_of(), request.reads.view_of(),
+    )?
+}
+
+pub fn DxPassRunRequest.check(request: DxPassRunRequest) -> () fails { floki_core.FlokiError } {
+    let plan = PassFramePlan { extent: request.extent, runs: [request.run.clone()] }
+    let input = DxPassRunInput { uniforms: request.uniforms.clone(), storage: request.storage.clone() }
+    let inputs = Vec.with_capacity<DxPassRunInput>(1)
+    inputs.push(input)
+    let _ = dx_pass_prepare_frame(
+        plan, request.buffers.view_of(), inputs.view_of(), request.reads.view_of(),
+    )?
+}
+
+priv fn dx_pass_align_up(value: u64, align: u64) -> Option<u64> {
+    if align == 0 { return .None }
+    let add = align - 1
+    if value > std.u64.MAX - add { return .None }
+    .Some((value + add) / align * align)
+}
+
+priv fn dx_pass_uniform_index(values: [DxPassUniformValue], slot: u32) -> Option<u64> {
+    for i in 0..values.len() {
+        if values[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dx_pass_storage_index(values: [DxPassStorageValue], slot: u32) -> Option<u64> {
+    for i in 0..values.len() {
+        if values[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dx_pass_buffer_position(buffers: [DxPassPreparedBuffer], index: u32) -> Option<u64> {
+    for i in 0..buffers.len() {
+        if buffers[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dx_pass_role_for(run: PassRun, slot: u32) -> Option<FrameRole> {
+    for entry in run.roles {
+        if entry.slot == slot { return .Some(entry.role) }
+    }
+    .None
+}
+
+priv fn dx_pass_push_target(mut bytes: std.bytes.Bytes, target: DxPassTarget) {
+    match target {
+        .Role(role) => {
+            bytes.push_u32_le(0)
+            bytes.push_u32_le(dx_pass_role_code(role))
+        },
+        .Buffer(index) => {
+            bytes.push_u32_le(1)
+            bytes.push_u32_le(index)
+        },
+    }
+}
+
+priv fn dx_pass_plan_digest(plan: PassFramePlan) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    bytes.push_str("floki.gpu.pass.frame.plan.v1")
+    bytes.push_u32_le(plan.extent.width)
+    bytes.push_u32_le(plan.extent.height)
+    bytes.push_u64_le(plan.runs.len())
+    for run in plan.runs {
+        pass_receipt_push_text(mut bytes, run.spec.digest())
+        bytes.push_u32_le(run.groups[0])
+        bytes.push_u32_le(run.groups[1])
+        bytes.push_u32_le(run.groups[2])
+        bytes.push_u32_le(if run.swap_after { 1 } else { 0 })
+        bytes.push_u64_le(run.roles.len())
+        for entry in run.roles {
+            bytes.push_u32_le(entry.slot)
+            bytes.push_u32_le(dx_pass_role_code(entry.role))
+        }
+    }
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn dx_pass_input_digest(
+    buffers: [DxPassBuffer], inputs: [DxPassRunInput], reads: [DxPassTarget],
+) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    bytes.push_str("floki.gpu.pass.frame.input.v1")
+    bytes.push_u64_le(buffers.len())
+    for buffer in buffers {
+        bytes.push_u64_le(buffer.bytes.len())
+        for value in buffer.bytes { bytes.push_byte(value) }
+    }
+    bytes.push_u64_le(inputs.len())
+    for input in inputs {
+        bytes.push_u64_le(input.uniforms.len())
+        for uniform in input.uniforms {
+            bytes.push_u32_le(uniform.slot)
+            bytes.push_u64_le(uniform.bytes.len())
+            for value in uniform.bytes { bytes.push_byte(value) }
+        }
+        bytes.push_u64_le(input.storage.len())
+        for storage in input.storage {
+            bytes.push_u32_le(storage.slot)
+            bytes.push_u32_le(storage.buffer)
+        }
+    }
+    bytes.push_u64_le(reads.len())
+    for target in reads { dx_pass_push_target(mut bytes, target) }
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn dx_pass_prepare_frame(
+    plan: PassFramePlan, buffers: [DxPassBuffer], inputs: [DxPassRunInput], reads: [DxPassTarget],
+) -> DxPassPrepared fails { floki_core.FlokiError } {
+    let issues = plan.validate()
+    if issues.len() != 0 { fail .Invalid { field: issues[0].kind.field() } }
+    if plan.runs.len() > DX_PASS_MAX_RUNS.to_u64() || reads.len() > DX_PASS_MAX_READS.to_u64() {
+        fail .OutOfRange
+    }
+    for run in plan.runs {
+        if run.spec.target != .Dxil {
+            fail .Unsupported { feature: dx_pass_target_feature(run.spec.target) }
+        }
+        if run.spec.source.len > DX_PASS_MAX_SOURCE_BYTES || !dx_pass_clean_bytes(run.spec.source) {
+            fail .Invalid { field: "pass.source.size" }
+        }
+        if !dx_pass_clean_bytes(run.spec.entry) { fail .Invalid { field: "pass.entry" } }
+    }
+    if inputs.len() != plan.runs.len() { fail .Invalid { field: "pass.input.runs" } }
+    for buffer in buffers {
+        if buffer.bytes.len() == 0 || buffer.bytes.len() > DX_PASS_MAX_BUFFER_BYTES {
+            fail .Invalid { field: "pass.input.buffer" }
+        }
+    }
+
+    let role_defined: [bool; 12] = [false; 12]
+    let role_formats: [PassFormat; 12] = [.Rgba8Unorm; 12]
+    let any_swap = false
+    for run in plan.runs {
+        if run.swap_after { any_swap = true }
+        for entry in run.roles {
+            let .Some(binding) = pass_binding_for(run.spec.bindings.view_of(), entry.slot) else {
+                fail .Invalid { field: "pass.frame.roles.slot" }
+            }
+            let .Texture { format } = binding.kind else {
+                fail .Invalid { field: "pass.frame.roles.kind" }
+            }
+            let code = dx_pass_role_code(entry.role)
+            if code >= DX_PASS_ROLE_COUNT { fail .Invalid { field: "pass.frame.roles.work" } }
+            if role_defined[code.to_u64()] {
+                if role_formats[code.to_u64()] != format { fail .Invalid { field: "pass.frame.roles.format" } }
+            } else {
+                role_defined[code.to_u64()] = true
+                role_formats[code.to_u64()] = format
+            }
+        }
+    }
+    if any_swap {
+        if role_defined[0] && role_defined[1] && role_formats[0] != role_formats[1] {
+            fail .Invalid { field: "pass.frame.roles.format" }
+        }
+        if role_defined[0] && !role_defined[1] {
+            role_defined[1] = true
+            role_formats[1] = role_formats[0]
+        }
+        if role_defined[1] && !role_defined[0] {
+            role_defined[0] = true
+            role_formats[0] = role_formats[1]
+        }
+    }
+
+    let prepared_runs = Vec.with_capacity<DxPassPreparedRun>(plan.runs.len())
+    let prepared_buffers = Vec.with_capacity<DxPassPreparedBuffer>(buffers.len())
+    let descriptor_count: u32 = 0
+    let upload_cursor: u64 = 0
+
+    for r in 0..plan.runs.len() {
+        let run = plan.runs[r]
+        let input: view DxPassRunInput = inputs[r]
+        let expected_uniform: u64 = 0
+        let expected_storage: u64 = 0
+        for binding in run.spec.bindings.view_of() {
+            match binding.kind {
+                .Uniform => expected_uniform += 1,
+                .Storage { stride: _ } => expected_storage += 1,
+                .Texture { format: _ } => {},
+            }
+        }
+        if input.uniforms.len() != expected_uniform || input.storage.len() != expected_storage {
+            fail .Invalid { field: "pass.input.bindings" }
+        }
+        let seen: [bool; 16] = [false; 16]
+        for value in input.uniforms {
+            if value.slot >= 16 || seen[value.slot.to_u64()] { fail .Invalid { field: "pass.input.slot" } }
+            seen[value.slot.to_u64()] = true
+            let .Some(binding) = pass_binding_for(run.spec.bindings.view_of(), value.slot) else {
+                fail .Invalid { field: "pass.input.slot" }
+            }
+            match binding.kind {
+                .Uniform => if value.bytes.len() != run.spec.uniform_bytes {
+                    fail .Invalid { field: "pass.input.uniform" }
+                },
+                .Storage { stride: _ } => fail .Invalid { field: "pass.input.kind" },
+                .Texture { format: _ } => fail .Invalid { field: "pass.input.texture" },
+            }
+        }
+        for value in input.storage {
+            if value.slot >= 16 || seen[value.slot.to_u64()] { fail .Invalid { field: "pass.input.slot" } }
+            seen[value.slot.to_u64()] = true
+            let .Some(binding) = pass_binding_for(run.spec.bindings.view_of(), value.slot) else {
+                fail .Invalid { field: "pass.input.slot" }
+            }
+            let .Storage { stride } = binding.kind else {
+                fail .Invalid { field: "pass.input.kind" }
+            }
+            if value.buffer.to_u64() >= buffers.len { fail .Invalid { field: "pass.input.storage" } }
+            let length = buffers[value.buffer.to_u64()].bytes.len()
+            if length == 0 || length % stride.to_u64() != 0 {
+                fail .Invalid { field: "pass.input.stride" }
+            }
+        }
+        for binding in run.spec.bindings.view_of() {
+            match binding.kind {
+                .Uniform | .Storage { stride: _ } => {
+                    if !seen[binding.slot.to_u64()] { fail .Invalid { field: "pass.input.bindings" } }
+                },
+                .Texture { format: _ } => {},
+            }
+        }
+
+        let run_len = run.spec.bindings.len().to_u32()
+        if descriptor_count > DX_PASS_DESCRIPTOR_CAPACITY - run_len { fail .OutOfRange }
+        descriptor_count += run_len
+        let planned = Vec.with_capacity<DxPassPlannedBinding>(run.spec.bindings.len())
+
+        for binding in run.spec.bindings.view_of() {
+            match binding.kind {
+                .Uniform => {
+                    let .Some(index) = dx_pass_uniform_index(input.uniforms.view_of(), binding.slot) else {
+                        fail .Invalid { field: "pass.input.bindings" }
+                    }
+                    let .Some(offset) = dx_pass_align_up(upload_cursor, 256) else { fail .OutOfRange }
+                    let .Some(bytes) = dx_pass_align_up(run.spec.uniform_bytes, 256) else {
+                        fail .OutOfRange
+                    }
+                    if bytes == 0 || offset > DX_PASS_MAX_UPLOAD_BYTES - bytes { fail .OutOfRange }
+                    upload_cursor = offset + bytes
+                    planned.push(DxPassPlannedBinding {
+                        slot: binding.slot, access: binding.access,
+                        kind: .Uniform { offset, bytes },
+                    })
+                },
+                .Storage { stride } => {
+                    let .Some(index) = dx_pass_storage_index(input.storage.view_of(), binding.slot) else {
+                        fail .Invalid { field: "pass.input.bindings" }
+                    }
+                    let buffer_index = input.storage[index].buffer
+                    let length = buffers[buffer_index.to_u64()].bytes.len()
+                    let elements = length / stride.to_u64()
+                    if elements == 0 || elements > std.u32.MAX.to_u64() { fail .OutOfRange }
+                    let position: u64 = match dx_pass_buffer_position(prepared_buffers.view_of(), buffer_index) {
+                        .Some(existing) => existing,
+                        .None => {
+                            if upload_cursor > DX_PASS_MAX_UPLOAD_BYTES - length { fail .OutOfRange }
+                            let pos = prepared_buffers.len()
+                            prepared_buffers.push(DxPassPreparedBuffer {
+                                index: buffer_index, bytes: length, upload_offset: upload_cursor,
+                            })
+                            upload_cursor += length
+                            pos
+                        },
+                    }
+                    planned.push(DxPassPlannedBinding {
+                        slot: binding.slot, access: binding.access,
+                        kind: .Storage { buffer: position.to_u32(), stride, elements: elements.to_u32() },
+                    })
+                },
+                .Texture { format } => {
+                    let .Some(role) = dx_pass_role_for(run, binding.slot) else {
+                        fail .Invalid { field: "pass.frame.roles.slot" }
+                    }
+                    planned.push(DxPassPlannedBinding {
+                        slot: binding.slot, access: binding.access,
+                        kind: .Texture { role: dx_pass_role_code(role), format },
+                    })
+                },
+            }
+        }
+        prepared_runs.push(DxPassPreparedRun {
+            run: r, groups: run.groups, swap_after: run.swap_after, bindings: planned,
+        })
+    }
+
+    let upload = if upload_cursor == 0 { Vec.new<u8>() } else {
+        Vec.filled<u8>(upload_cursor, 0)
+    }
+    if upload_cursor != 0 {
+        for i in 0..prepared_buffers.len() {
+            let buffer = prepared_buffers[i]
+            let source: view DxPassBuffer = buffers[buffer.index.to_u64()]
+            for j in 0..buffer.bytes {
+                upload[buffer.upload_offset + j] = source.bytes[j]
+            }
+        }
+        for r in 0..plan.runs.len() {
+            let run = plan.runs[r]
+            let input: view DxPassRunInput = inputs[r]
+            let prepared: view DxPassPreparedRun = prepared_runs[r]
+            for planned in prepared.bindings {
+                let .Uniform { offset, bytes: _ } = planned.kind else { continue }
+                let .Some(index) = dx_pass_uniform_index(input.uniforms.view_of(), planned.slot) else {
+                    fail .Invalid { field: "pass.input.bindings" }
+                }
+                let value: view DxPassUniformValue = input.uniforms[index]
+                for j in 0..run.spec.uniform_bytes {
+                    upload[offset + j] = value.bytes[j]
+                }
+            }
+        }
+    }
+
+    let prepared_reads = Vec.with_capacity<DxPassPreparedRead>(reads.len())
+    let read_cursor: u64 = 0
+    let read_output: u64 = 0
+    for index in 0..reads.len() {
+        let target = reads[index]
+        let .Some(offset) = dx_pass_align_up(read_cursor, DX_PASS_READ_ALIGN) else { fail .OutOfRange }
+        match target {
+            .Buffer(buffer_index) => {
+                let .Some(position) = dx_pass_buffer_position(prepared_buffers.view_of(), buffer_index) else {
+                    fail .Invalid { field: "pass.read.buffer" }
+                }
+                let buffer = prepared_buffers[position]
+                if offset > DX_PASS_MAX_READBACK_BYTES - buffer.bytes { fail .OutOfRange }
+                if read_output > DX_PASS_MAX_READBACK_BYTES - buffer.bytes { fail .OutOfRange }
+                prepared_reads.push(DxPassPreparedRead {
+                    target,
+                    kind: .Buffer { buffer: position.to_u32() },
+                    offset, raw_bytes: buffer.bytes, bytes: buffer.bytes,
+                })
+                read_cursor = offset + buffer.bytes
+                read_output += buffer.bytes
+            },
+            .Role(role) => {
+                let code = dx_pass_role_code(role)
+                if code >= DX_PASS_ROLE_COUNT || !role_defined[code.to_u64()] {
+                    fail .Invalid { field: "pass.read.role" }
+                }
+                let format = role_formats[code.to_u64()]
+                let tight = plan.extent.width.to_u64() * dx_pass_format_bytes(format).to_u64()
+                let .Some(row_pitch) = dx_pass_align_up(tight, DX_PASS_ROW_ALIGN) else {
+                    fail .OutOfRange
+                }
+                if tight == 0 || tight > std.u32.MAX.to_u64() || row_pitch > std.u32.MAX.to_u64() {
+                    fail .OutOfRange
+                }
+                let height = plan.extent.height.to_u64()
+                if height == 0 || row_pitch > DX_PASS_MAX_READBACK_BYTES / height ||
+                    offset > DX_PASS_MAX_READBACK_BYTES { fail .OutOfRange }
+                let raw = row_pitch * height
+                if offset > DX_PASS_MAX_READBACK_BYTES - raw { fail .OutOfRange }
+                if tight > std.u64.MAX / height { fail .OutOfRange }
+                let output_bytes = tight * height
+                if read_output > DX_PASS_MAX_READBACK_BYTES - output_bytes { fail .OutOfRange }
+                prepared_reads.push(DxPassPreparedRead {
+                    target,
+                    kind: .Role {
+                        role: code, format, tight_row: tight.to_u32(), height: plan.extent.height,
+                    },
+                    offset, raw_bytes: raw, bytes: output_bytes,
+                })
+                read_cursor = offset + raw
+                read_output += output_bytes
+            },
+        }
+    }
+
+    DxPassPrepared {
+        extent: plan.extent
+        runs: prepared_runs
+        buffers: prepared_buffers
+        reads: prepared_reads
+        upload
+        upload_bytes: upload_cursor
+        readback_raw_bytes: read_cursor
+        readback_output_bytes: read_output
+        role_defined
+        role_formats
+        descriptor_count
+        plan_digest: dx_pass_plan_digest(plan)
+        input_digest: dx_pass_input_digest(buffers, inputs, reads),
+    }
+}
+
+priv fn dx_pass_temp_bytes(prepared: DxPassPrepared) -> u64 fails { DxQueryFault } {
+    let total: u64 = 0
+    if prepared.upload_bytes != 0 {
+        total += dx_query_aligned(.Upload, prepared.upload_bytes, DX_PASS_PLACEMENT)?
+    }
+    for buffer in prepared.buffers {
+        total += dx_query_aligned(.Scratch, buffer.bytes, DX_PASS_PLACEMENT)?
+    }
+    if prepared.readback_raw_bytes != 0 {
+        total += dx_query_aligned(.Readback, prepared.readback_raw_bytes, DX_PASS_PLACEMENT)?
+    }
+    if total > DX_PASS_MAX_BUFFER_BYTES * 4 { fail .InvalidSize { step: .Readback, bytes: total } }
+    total
+}

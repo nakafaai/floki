@@ -37,7 +37,7 @@ Paste this prompt into Codex, Claude Code, Antigravity, or OpenCode to bootstrap
 Bootstrap Floki from https://github.com/nakafaai/floki and follow docs/agent-quickstart.md and AGENTS.md. Run each proof below in order and report exact commands with observed local output after each step.
 
 ## 1. Toolchain and workspace
-Check for Blood 0.0.26 with its matching standard library. Install Blood 0.0.26 first if missing. Clone nakafaai/floki, then run `blood pkg fetch` and `blood --frozen check`.
+Use Blood 0.0.30 with its matching standard library. For macOS arm64 use Apple Clang 17 or newer. Other non-Windows arm64 targets require upstream Clang 18 or newer. Clone nakafaai/floki, then run `blood pkg fetch` and `blood --frozen check`.
 
 ## 2. Build the CLI
 Run `blood --frozen --read-only-store build floki_cli.main --dev -o floki`. On Windows, pass `-o floki.exe` and run `.\floki.exe` in the next steps.
@@ -59,7 +59,7 @@ Ground every claim in fresh local output. State clearly when any hardware proof 
 
 ### Run the checks yourself
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the matching standard library. The first test runs on the CPU and checks when two solar wings separate from an orbiting station.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and the matching standard library. The first test runs on the CPU and checks when two solar wings separate from an orbiting station.
 
 ```sh
 git clone https://github.com/nakafaai/floki.git
@@ -130,7 +130,25 @@ Hardware commands require explicit opt-in. See the [device guide](pkg/cli/README
 
 ## Architecture
 
-The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio. The [workspace](workspace.blood) lists the packages in dependency order. The [source policy](docs/source-boundary.md) checks the boundary between Blood code and native devices.
+The [workspace](workspace.blood) lists 45 packages in dependency order. The [DAG check](pkg/cli/dag.blood) verifies 191 direct dependency grants and runs 13 negative controls. The [source policy](docs/source-boundary.md) pins 51 reviewed files, including every manifest, the lock and the standalone shader builder.
+
+The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio.
+
+### Film and color
+
+The [film contract](pkg/film/README.md) defines the show-neutral film specification, schedule, and plan digest for the film pipeline in [ADR 0005](docs/adr/0005-film-pipeline.md) and [ADR 0008](docs/adr/0008-film-runtime-show-boundary.md); the pure Blood cinema core is specified in [ADR 0006](docs/adr/0006-cinema-core-pure-blood.md). The [film direction package](pkg/film_show/README.md) owns `FilmPlan`, `FilmShow`, `FilmParams` and exact shutter clocks. The [film host runtime](pkg/film_host/README.md) owns the generic one-binary runtime (`Painter` and DXR capture, offline reports and the film binary CLI), and the [film GPU session](pkg/film_gpu/README.md) supplies the generic compiled-scene executor and visibility 3D dispatch. The wrapper commands are `floki film new DIR`, `floki film check DIR`, `floki film build DIR` and `floki film verify|render|deliver DIR ...`; `new` writes a Blood-authored starter project without plan JSON, `build` runs the frozen Blood compiler in the project directory and publishes the executable on success, and the runtime wrapper spawns the built film binary. Blood rejects the current native GPU package as a Git dependency. See the [film build requirements](pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project) before using a separate project. Device commands require explicit `--enable-hardware INDEX`; `--deliver` encodes and muxes a verified render directory on Windows x64 NVENC hardware into a new delivery directory, and `--verify --deliver DIR` verifies it offline.
+
+The CPU-only timeline commands `floki edit inspect`, `floki edit check`, `floki edit frame` and `floki edit roundtrip` validate canonical edit lists, map timeline frames to source segments and verify canonical JSON round trips without media decode, file writing or a device. The [color foundation](pkg/color/README.md) supplies linear RGB/XYZ conversion, chromatic adaptation, calibrated AgX and ACES fitted views, sRGB/Rec.709/PQ/HLG transfer curves, OKLCH gamut compression, strict color configuration parsing and transform evaluation, pure `.cube` and `.spi1d` text codecs, and deterministic 1D/3D LUT lattice baking for that core, and the [denoise reference](pkg/denoise/README.md) provides AOV-guided temporal and spatial CPU denoise with deterministic history keys. The CPU-only `floki color views`, `floki color inspect`, `floki color config-check FILE`, `floki color lut-check FILE` and `floki color bake OUTPUT.cube --space SPACE --view VIEW` commands report the built-in views and capabilities, validate configuration and LUT text, and bake a deterministic 3D view LUT without a device.
+
+### Games
+
+[Create a game](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) with `floki game new DIR`. The starter separates the title's Blood rules from the executable. The [title package](pkg/title/README.md) defines levels, actions, recordings and bundle verification. The [player](pkg/player/README.md) runs those rules at 240 simulation ticks per second of game time, with terminal input or scripted actions.
+
+Use a trusted project for `game check`, `game plan`, `game build` and play. The CLI invokes Blood with locked dependencies, builds the title executable and records its digest. `game play` starts a text session. `game run` records actions and a state digest after each tick. `game replay` checks each digest and reports the first divergent tick. These commands exercise simulation without opening a display or audio device.
+
+The [host library](pkg/host/README.md) provides scene, HUD and audio services. The [game CLI](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) also imports and cooks assets, verifies staged bundles and compares reference frames. Its job queue accepts only offline operations that need no child process.
+
+Use [game agent](pkg/cli/README.md#drive-the-player-from-an-agent) to inspect a verified build, submit actions and record a reproducible session over standard input. [Desktop packaging](pkg/cli/README.md#package-a-desktop-build) with `--store itch` produces a deterministic `game.zip` with relative paths and executable permissions. The CLI reopens the ZIP and validates each file against the staged bundle. Upload and store installation are separate steps.
 
 [Production pipeline](docs/production-guide.md#end-to-end-production-pipeline) · [Package map](docs/production-guide.md#workspace-dependency-graph) · [Companion design](docs/adr/0003-live-companion-viewport.md)
 
@@ -138,7 +156,7 @@ The [scene graph](pkg/graph/README.md) feeds simulation, rendering and audio. Th
 
 To inspect a set, run `./floki plan --example gate.html` or `./floki plan examples/room.json room.html` with the built CLI. Open the new file in a browser. The [measured plan guide](docs/scene-plan.md) explains how to inspect a face, compare elevations and trace an obstruction.
 
-Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
+Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Use [the source checks](pkg/cli/README.md#source-standards) to review file size, folder layout and test visibility. The fast [CI workflow](.github/workflows/ci.yml) gates pull requests, merge groups and `main` pushes; the [full workflow](.github/workflows/full.yml) runs deep rewrite, validation and release test jobs on pull requests, `main` pushes, releases, the nightly schedule and manual dispatches. The full workflow checks the checkout before the type-checked rewrite passes so `leading-dot` reuses the synchronized store, and runs the native release suite in four parallel shards partitioned from the workspace test list with every selected test covered exactly once. On release, schedule and manual events without a push base commit, the full workflow resolves its comparison base to the parent of the checked-out commit. See the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 
