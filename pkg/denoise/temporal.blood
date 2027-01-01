@@ -1,0 +1,601 @@
+namespace floki_denoise
+
+priv const TEMPORAL_LUMA_RED: f64 = 0.2126
+priv const TEMPORAL_LUMA_GREEN: f64 = 0.7152
+priv const TEMPORAL_LUMA_BLUE: f64 = 0.0722
+
+/// Tuning for the deterministic f32 temporal accumulation reference.
+@derive(Copy, Eq, std.Json)
+pub struct TemporalConfig {
+    pub depth_tolerance: f32 = 0.02
+    pub normal_dot_threshold: f32 = 0.9
+    pub variance_gamma: f32 = 1.25
+    pub firefly_luminance: f32 = 1024.0
+    pub max_history_samples: u32 = 64
+}
+
+/// Reject non-finite or out-of-range temporal tuning parameters.
+pub fn TemporalConfig.validate(config: TemporalConfig) -> () fails { floki_core.FlokiError } {
+    if !(std.f32.is_finite(config.depth_tolerance) &&
+        config.depth_tolerance >= 0.000001 && config.depth_tolerance <= 1.0) {
+        fail .Invalid { field: "denoise.temporal.depth_tolerance" }
+    }
+    if !(std.f32.is_finite(config.normal_dot_threshold) &&
+        config.normal_dot_threshold >= 0.0 && config.normal_dot_threshold <= 1.0) {
+        fail .Invalid { field: "denoise.temporal.normal_dot_threshold" }
+    }
+    if !(std.f32.is_finite(config.variance_gamma) &&
+        config.variance_gamma >= 0.25 && config.variance_gamma <= 4.0) {
+        fail .Invalid { field: "denoise.temporal.variance_gamma" }
+    }
+    if !(std.f32.is_finite(config.firefly_luminance) &&
+        config.firefly_luminance >= 0.001 && config.firefly_luminance <= DENOISE_MAX_COLOR) {
+        fail .Invalid { field: "denoise.temporal.firefly_luminance" }
+    }
+    if config.max_history_samples < 1 || config.max_history_samples > DENOISE_MAX_SAMPLES {
+        fail .Invalid { field: "denoise.temporal.max_history_samples" }
+    }
+}
+
+/// Bounds and counts observed while accumulating one frame. Every pixel is
+/// either reprojected (`reprojected_pixels = accumulated_pixels +
+/// identity_reset_pixels`), a first frame pixel, or a validity disocclusion.
+/// The rejection counters partition `disoccluded_pixels`.
+@derive(Eq, std.Json)
+pub struct TemporalDiagnostics {
+    pub pixels: u64 = 0
+    pub reprojected_pixels: u64 = 0
+    pub accumulated_pixels: u64 = 0
+    pub reset_pixels: u64 = 0
+    pub first_frame_pixels: u64 = 0
+    pub disoccluded_pixels: u64 = 0
+    pub identity_reset_pixels: u64 = 0
+    pub motion_rejected: u64 = 0
+    pub depth_rejected: u64 = 0
+    pub normal_rejected: u64 = 0
+    pub object_rejected: u64 = 0
+    pub variance_clamped_pixels: u64 = 0
+    pub firefly_clamped_pixels: u64 = 0
+    pub min_history_weight: f32 = 0.0
+    pub max_history_weight: f32 = 0.0
+    pub max_abs_change: f32 = 0.0
+}
+
+/// Persistent temporal history for one view at a fixed frame descriptor.
+/// `color` is the accumulated output of the previous frame, `current_color`
+/// is its firefly-clamped input color, `moments` and `samples` are the
+/// accumulated luminance moments and effective sample counts, and the guide
+/// buffers are the previous frame's values used for validity checks.
+pub struct TemporalHistory {
+    pub frame: DenoiseFrame
+    pub color: Vec<floki_core.LinearRgb>
+    pub current_color: Vec<floki_core.LinearRgb>
+    pub moments: Vec<DenoiseMoments>
+    pub samples: Vec<u32>
+    pub key: Option<HistoryKey> = .None
+    pub depth: Option<Vec<f32>> = .None
+    pub normal: Option<Vec<floki_math.Vec3>> = .None
+    pub object_id: Option<Vec<u32>> = .None
+}
+
+/// Neutral empty history. The missing key makes the next accumulation a first
+/// frame; callers can use this or `Option.None` for an explicit reset.
+pub fn TemporalHistory.empty(frame: DenoiseFrame) -> TemporalHistory fails { floki_core.FlokiError } {
+    let pixels = temporal_frame_pixels(frame)?
+    let zero = floki_core.LinearRgb { r: 0.0, g: 0.0, b: 0.0 }
+    TemporalHistory {
+        frame: frame,
+        color: Vec.filled<floki_core.LinearRgb>(pixels, zero),
+        current_color: Vec.filled<floki_core.LinearRgb>(pixels, zero),
+        moments: Vec.filled<DenoiseMoments>(pixels, DenoiseMoments { mean: 0.0, second: 0.0 }),
+        samples: Vec.filled<u32>(pixels, 1u32),
+        key: .None,
+        depth: .None,
+        normal: .None,
+        object_id: .None,
+    }
+}
+
+/// Validate history shape, values, sample counts, key and guide buffers.
+pub fn TemporalHistory.validate(history: TemporalHistory) -> () fails { floki_core.FlokiError } {
+    let pixels = temporal_frame_pixels(history.frame)?
+    if history.color.len() != pixels { fail .Invalid { field: "denoise.history.color.layout" } }
+    for i in 0..pixels {
+        if !temporal_color_valid(history.color[i]) { fail .Invalid { field: "denoise.history.color" } }
+    }
+    if history.current_color.len() != pixels { fail .Invalid { field: "denoise.history.current.layout" } }
+    for i in 0..pixels {
+        if !temporal_color_valid(history.current_color[i]) { fail .Invalid { field: "denoise.history.current" } }
+    }
+    if history.moments.len() != pixels { fail .Invalid { field: "denoise.history.moments.layout" } }
+    for i in 0..pixels {
+        if !temporal_moments_valid(history.moments[i]) { fail .Invalid { field: "denoise.history.moments" } }
+    }
+    if history.samples.len() != pixels { fail .Invalid { field: "denoise.history.samples.layout" } }
+    for i in 0..pixels {
+        if history.samples[i] < 1 || history.samples[i] > DENOISE_MAX_SAMPLES {
+            fail .Invalid { field: "denoise.history.samples" }
+        }
+    }
+    if history.key is .Some(key) { key.validate()? }
+    if history.depth is .Some(depth) {
+        if depth.len() != pixels { fail .Invalid { field: "denoise.history.depth.layout" } }
+        for i in 0..pixels {
+            if !temporal_depth_valid(depth[i]) { fail .Invalid { field: "denoise.history.depth" } }
+        }
+    }
+    if history.normal is .Some(normal) {
+        if normal.len() != pixels { fail .Invalid { field: "denoise.history.normal.layout" } }
+        for i in 0..pixels {
+            if !temporal_normal_valid(normal[i]) { fail .Invalid { field: "denoise.history.normal" } }
+        }
+    }
+    if history.object_id is .Some(ids) {
+        if ids.len() != pixels { fail .Invalid { field: "denoise.history.object.layout" } }
+    }
+}
+
+/// Inputs for one temporal accumulation step. `aov.motion` is the previous
+/// minus current pixel displacement in pixels; absent motion means zero.
+/// `object_id` is optional and compared only when both frames provide it.
+pub struct TemporalInput {
+    pub frame: DenoiseFrame
+    pub aov: DenoiseAov
+    pub key: HistoryKey
+    pub object_id: Option<Vec<u32>> = .None
+}
+
+/// Validate the frame, AOV, history key and optional object identifier layout.
+pub fn TemporalInput.check(input: TemporalInput) -> () fails { floki_core.FlokiError } {
+    input.key.validate()?
+    input.aov.check(input.frame)?
+    let .Some(pixels) = input.frame.pixel_count() else { fail .Invalid { field: "denoise.extent" } }
+    if input.object_id is .Some(ids) {
+        if ids.len() != pixels { fail .Invalid { field: "denoise.object.layout" } }
+    }
+}
+
+/// Accumulated color, updated history and diagnostics for one frame.
+pub struct TemporalResult {
+    pub frame: DenoiseFrame
+    pub color: Vec<floki_core.LinearRgb>
+    pub history: TemporalHistory
+    pub diagnostics: TemporalDiagnostics
+}
+
+@derive(Copy)
+priv struct Tap4 {
+    pub i00: u64
+    pub i10: u64
+    pub i01: u64
+    pub i11: u64
+    pub nearest: u64
+    pub tx: f32
+    pub ty: f32
+}
+
+@derive(Copy)
+priv struct YcocgBox {
+    pub lo_y: f64
+    pub hi_y: f64
+    pub lo_co: f64
+    pub hi_co: f64
+    pub lo_cg: f64
+    pub hi_cg: f64
+}
+
+/// Deterministic CPU temporal accumulation and reprojection reference.
+///
+/// Motion is previous minus current pixel displacement in pixels. Bounds are
+/// `[0, width - 1] x [0, height - 1]`; out-of-bounds pixels are rejected.
+/// Color and moments use bilinear reprojection in delta form (exact for integer
+/// motion and constant neighborhoods); sample counts and metric guides use the
+/// nearest previous pixel rounded half up. Validity checks run in order:
+/// bounds, relative depth tolerance, normalized normal dot threshold, then
+/// object identifier equality. The reset decision comes from `history_decide`.
+/// History color is variance clipped in YCoCg against the 3x3 clamped-border
+/// neighborhood of the firefly-clamped current frame, with the luma sigma
+/// widened by the square root of the current variance guide. Accepted samples
+/// blend in f32 as `current + weight * (history - current)` with
+/// `weight = previous_samples / (previous_samples + current_samples)`.
+/// Reset pixels return the firefly-clamped current color. Inputs are not
+/// mutated; no wall clock or device is read.
+pub fn temporal_accumulate(input: TemporalInput, history: Option<TemporalHistory>, config: TemporalConfig)
+    -> TemporalResult fails { floki_core.FlokiError } {
+    config.validate()?
+    input.check()?
+    if history is .Some(state) {
+        state.validate()?
+        if state.frame != input.frame { fail .Invalid { field: "denoise.history.frame" } }
+    }
+    let pixels = temporal_frame_pixels(input.frame)?
+    let width = input.frame.width.to_u64()
+    let height = input.frame.height.to_u64()
+    let diagnostics = TemporalDiagnostics { pixels: pixels, min_history_weight: 1.0, max_history_weight: 0.0 }
+    let clamped = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    let curr_moments = Vec.with_capacity<DenoiseMoments>(pixels)
+    for i in 0..pixels {
+        let (color, was_clamped) = temporal_firefly_clamp(input.aov.color[i], config.firefly_luminance)
+        if was_clamped { diagnostics.firefly_clamped_pixels += 1 }
+        clamped.push(color)
+        curr_moments.push(temporal_current_moment(input.frame, input.aov, i, color))
+    }
+    let out_color = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    let out_current = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    let out_moments = Vec.with_capacity<DenoiseMoments>(pixels)
+    let out_samples = Vec.with_capacity<u32>(pixels)
+    let max_samples = config.max_history_samples
+    let curr_samples = if input.frame.samples < max_samples { input.frame.samples } else { max_samples }
+    let prev_key: Option<HistoryKey> = match history {
+        .Some(state) => state.key,
+        .None => .None,
+    }
+    if prev_key is .None {
+        for i in 0..pixels {
+            let color = clamped[i]
+            out_color.push(color)
+            out_current.push(color)
+            out_moments.push(curr_moments[i])
+            out_samples.push(curr_samples)
+            diagnostics.first_frame_pixels += 1
+            diagnostics.reset_pixels += 1
+        }
+    } else {
+        let .Some(state) = history else { fail .Invalid { field: "denoise.history.frame" } }
+        let last_x = (width - 1).to_f64()
+        let last_y = (height - 1).to_f64()
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x
+                let current = clamped[i]
+                let motion = match input.aov.motion {
+                    .Some(values) => values[i],
+                    .None => floki_math.Vec2 { x: 0.0, y: 0.0 },
+                }
+                let px = x.to_f64() + motion.x
+                let py = y.to_f64() + motion.y
+                let in_bounds = px >= 0.0 && px <= last_x && py >= 0.0 && py <= last_y
+                if !in_bounds {
+                    let decision = history_decide(prev_key, input.key, false)
+                    diagnostics.motion_rejected += 1
+                    temporal_reset(decision.reset, mut diagnostics)
+                    diagnostics.reset_pixels += 1
+                    out_color.push(current)
+                    out_current.push(current)
+                    out_moments.push(curr_moments[i])
+                    out_samples.push(curr_samples)
+                    continue
+                }
+                let taps = temporal_taps(width, height, px, py)
+                let valid = true
+                if valid {
+                    if input.aov.depth is .Some(depth) {
+                        if state.depth is .Some(previous) {
+                            if !temporal_depth_matches(config, depth[i], previous[taps.nearest]) {
+                                valid = false
+                                diagnostics.depth_rejected += 1
+                            }
+                        }
+                    }
+                }
+                if valid {
+                    if input.aov.normal is .Some(normal) {
+                        if state.normal is .Some(previous) {
+                            if !temporal_normal_matches(config, normal[i], previous[taps.nearest]) {
+                                valid = false
+                                diagnostics.normal_rejected += 1
+                            }
+                        }
+                    }
+                }
+                if valid {
+                    if input.object_id is .Some(ids) {
+                        if state.object_id is .Some(previous) {
+                            if ids[i] != previous[taps.nearest] {
+                                valid = false
+                                diagnostics.object_rejected += 1
+                            }
+                        }
+                    }
+                }
+                let decision = history_decide(prev_key, input.key, valid)
+                if valid { diagnostics.reprojected_pixels += 1 }
+                if !decision.reuse {
+                    temporal_reset(decision.reset, mut diagnostics)
+                    diagnostics.reset_pixels += 1
+                    out_color.push(current)
+                    out_current.push(current)
+                    out_moments.push(curr_moments[i])
+                    out_samples.push(curr_samples)
+                    continue
+                }
+                let prev_raw = state.samples[taps.nearest]
+                let prev_samples = if prev_raw < max_samples { prev_raw } else { max_samples }
+                let weight64 = prev_samples.to_f64() / (prev_samples + curr_samples).to_f64()
+                let weight = weight64.to_f32()
+                let reprojected_color = temporal_sample_color(taps, state.color.view_of())
+                let reprojected_moments = temporal_sample_moments(taps, state.moments.view_of())
+                let guide_variance = input.aov.variance_at(input.frame, i) ?? 0.0
+                let box = temporal_variance_box(input.frame, clamped.view_of(), i, config.variance_gamma, guide_variance)
+                let (history_color, was_clipped) = temporal_clip_history(reprojected_color, box)
+                if was_clipped { diagnostics.variance_clamped_pixels += 1 }
+                let blended = temporal_blend(current, history_color, weight)
+                if !temporal_color_valid(blended) { fail .OutOfRange }
+                let combined = temporal_combine_moments(reprojected_moments, curr_moments[i], weight64)
+                let combined_samples = if prev_samples + curr_samples < max_samples {
+                    prev_samples + curr_samples
+                } else {
+                    max_samples
+                }
+                diagnostics.accumulated_pixels += 1
+                if weight < diagnostics.min_history_weight { diagnostics.min_history_weight = weight }
+                if weight > diagnostics.max_history_weight { diagnostics.max_history_weight = weight }
+                out_color.push(blended)
+                out_current.push(current)
+                out_moments.push(combined)
+                out_samples.push(combined_samples)
+            }
+        }
+    }
+    if diagnostics.accumulated_pixels == 0 {
+        diagnostics.min_history_weight = 0.0
+        diagnostics.max_history_weight = 0.0
+    }
+    let max_change: f32 = 0.0
+    for i in 0..pixels {
+        let a = out_color[i]
+        let b = input.aov.color[i]
+        let change = std.f32.max(std.f32.abs(a.r - b.r),
+            std.f32.max(std.f32.abs(a.g - b.g), std.f32.abs(a.b - b.b)))
+        max_change = std.f32.max(max_change, change)
+    }
+    diagnostics.max_abs_change = max_change
+    let history_color = out_color.clone()
+    let new_history = TemporalHistory {
+        frame: input.frame,
+        color: history_color,
+        current_color: out_current,
+        moments: out_moments,
+        samples: out_samples,
+        key: .Some(input.key),
+        depth: match input.aov.depth { .Some(values) => .Some(values.clone()), .None => .None },
+        normal: match input.aov.normal { .Some(values) => .Some(values.clone()), .None => .None },
+        object_id: match input.object_id { .Some(values) => .Some(values.clone()), .None => .None },
+    }
+    TemporalResult { frame: input.frame, color: out_color, history: new_history, diagnostics: diagnostics }
+}
+
+priv fn temporal_frame_pixels(frame: DenoiseFrame) -> u64 fails { floki_core.FlokiError } {
+    let issues = frame.validate()
+    if issues.len() != 0 { fail .Invalid { field: issues[0].kind.field() } }
+    let .Some(pixels) = frame.pixel_count() else { fail .Invalid { field: "denoise.extent" } }
+    pixels
+}
+
+priv fn temporal_color_valid(c: floki_core.LinearRgb) -> bool {
+    temporal_channel_valid(c.r) && temporal_channel_valid(c.g) && temporal_channel_valid(c.b)
+}
+
+priv fn temporal_channel_valid(value: f32) -> bool {
+    std.f32.is_finite(value) && value >= 0.0 && value <= DENOISE_MAX_COLOR
+}
+
+priv fn temporal_depth_valid(d: f32) -> bool {
+    std.f32.is_finite(d) && d >= 0.0 && d <= DENOISE_MAX_DEPTH
+}
+
+priv fn temporal_normal_valid(n: floki_math.Vec3) -> bool {
+    if !n.is_finite() { return false }
+    let length_squared = n.x * n.x + n.y * n.y + n.z * n.z
+    length_squared > 1e-12 && length_squared <= 1e12
+}
+
+priv fn temporal_moments_valid(m: DenoiseMoments) -> bool {
+    if !(std.f32.is_finite(m.mean) && std.f32.is_finite(m.second) &&
+        m.mean >= 0.0 && m.mean <= DENOISE_MAX_COLOR &&
+        m.second >= 0.0 && m.second <= DENOISE_MAX_VARIANCE) {
+        return false
+    }
+    let square = m.mean * m.mean
+    square <= m.second * 1.00012 + 1e-8
+}
+
+priv fn temporal_luma(c: floki_core.LinearRgb) -> f64 {
+    TEMPORAL_LUMA_RED * c.r.to_f64() + TEMPORAL_LUMA_GREEN * c.g.to_f64() + TEMPORAL_LUMA_BLUE * c.b.to_f64()
+}
+
+priv fn temporal_firefly_clamp(c: floki_core.LinearRgb, limit: f32) -> (floki_core.LinearRgb, bool) {
+    let luminance = temporal_luma(c)
+    let ceiling = limit.to_f64()
+    if luminance > ceiling && luminance > 0.0 {
+        let scale = ceiling / luminance
+        return (floki_core.LinearRgb {
+            r: (c.r.to_f64() * scale).to_f32(),
+            g: (c.g.to_f64() * scale).to_f32(),
+            b: (c.b.to_f64() * scale).to_f32(),
+        }, true)
+    }
+    (c, false)
+}
+
+priv fn temporal_current_moment(frame: DenoiseFrame, aov: DenoiseAov, index: u64,
+    clamped: floki_core.LinearRgb) -> DenoiseMoments {
+    if aov.moments is .Some(moments) { return moments[index] }
+    let mean = temporal_luma(clamped).to_f32()
+    let variance: f64 = 0.0
+    if aov.variance is .Some(values) { variance = values[index].to_f64() }
+    let degrees = if frame.samples > 1 { (frame.samples - 1).to_f64() } else { 1.0 }
+    let square = mean.to_f64() * mean.to_f64()
+    let ceiling = std.f64.max(DENOISE_MAX_VARIANCE.to_f64(), square)
+    let second = std.f64.min(square + variance * degrees, ceiling).to_f32()
+    DenoiseMoments { mean: mean, second: second }
+}
+
+priv fn temporal_taps(width: u64, height: u64, px: f64, py: f64) -> Tap4 {
+    let x0i = std.f64.floor(px).to_i64()
+    let y0i = std.f64.floor(py).to_i64()
+    let tx = (px - x0i.to_f64()).to_f32()
+    let ty = (py - y0i.to_f64()).to_f32()
+    let x0 = x0i.to_u64()
+    let y0 = y0i.to_u64()
+    let x1 = if x0 + 1 < width { x0 + 1 } else { width - 1 }
+    let y1 = if y0 + 1 < height { y0 + 1 } else { height - 1 }
+    let nearest_x = std.num.clamp(std.f64.floor(px + 0.5).to_i64(), 0i64, (width - 1).to_i64()).to_u64()
+    let nearest_y = std.num.clamp(std.f64.floor(py + 0.5).to_i64(), 0i64, (height - 1).to_i64()).to_u64()
+    Tap4 {
+        i00: y0 * width + x0,
+        i10: y0 * width + x1,
+        i01: y1 * width + x0,
+        i11: y1 * width + x1,
+        nearest: nearest_y * width + nearest_x,
+        tx: tx,
+        ty: ty,
+    }
+}
+
+priv fn temporal_bilerp(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> f32 {
+    let top = a + tx * (b - a)
+    let bottom = c + tx * (d - c)
+    top + ty * (bottom - top)
+}
+
+priv fn temporal_sample_color(taps: Tap4, colors: [floki_core.LinearRgb]) -> floki_core.LinearRgb {
+    let c00 = colors[taps.i00]
+    let c10 = colors[taps.i10]
+    let c01 = colors[taps.i01]
+    let c11 = colors[taps.i11]
+    floki_core.LinearRgb {
+        r: temporal_bilerp(c00.r, c10.r, c01.r, c11.r, taps.tx, taps.ty),
+        g: temporal_bilerp(c00.g, c10.g, c01.g, c11.g, taps.tx, taps.ty),
+        b: temporal_bilerp(c00.b, c10.b, c01.b, c11.b, taps.tx, taps.ty),
+    }
+}
+
+priv fn temporal_sample_moments(taps: Tap4, moments: [DenoiseMoments]) -> DenoiseMoments {
+    let m00 = moments[taps.i00]
+    let m10 = moments[taps.i10]
+    let m01 = moments[taps.i01]
+    let m11 = moments[taps.i11]
+    let mean = std.f32.clamp(temporal_bilerp(m00.mean, m10.mean, m01.mean, m11.mean, taps.tx, taps.ty),
+        0.0, DENOISE_MAX_COLOR)
+    let raw_second = temporal_bilerp(m00.second, m10.second, m01.second, m11.second, taps.tx, taps.ty)
+    let square = mean.to_f64() * mean.to_f64()
+    let ceiling = std.f64.max(DENOISE_MAX_VARIANCE.to_f64(), square)
+    let second = std.f64.min(std.f64.max(raw_second.to_f64(), square), ceiling).to_f32()
+    DenoiseMoments { mean: mean, second: second }
+}
+
+priv fn temporal_depth_matches(config: TemporalConfig, current: f32, previous: f32) -> bool {
+    let a = current.to_f64()
+    let b = previous.to_f64()
+    let scale = std.f64.max(std.f64.max(a, b), 1e-6)
+    std.f64.abs(a - b) <= config.depth_tolerance.to_f64() * scale
+}
+
+priv fn temporal_normal_matches(config: TemporalConfig, current: floki_math.Vec3,
+    previous: floki_math.Vec3) -> bool {
+    let la = std.f64.sqrt(current.x * current.x + current.y * current.y + current.z * current.z)
+    let lb = std.f64.sqrt(previous.x * previous.x + previous.y * previous.y + previous.z * previous.z)
+    let dot = (current.x * previous.x + current.y * previous.y + current.z * previous.z) / (la * lb)
+    dot >= config.normal_dot_threshold.to_f64()
+}
+
+priv fn temporal_to_ycocg(c: floki_core.LinearRgb) -> (f64, f64, f64) {
+    let r = c.r.to_f64()
+    let g = c.g.to_f64()
+    let b = c.b.to_f64()
+    (0.25 * r + 0.5 * g + 0.25 * b, 0.5 * r - 0.5 * b, -0.25 * r + 0.5 * g - 0.25 * b)
+}
+
+priv fn temporal_variance_box(frame: DenoiseFrame, clamped: [floki_core.LinearRgb], index: u64,
+    gamma: f32, guide_variance: f32) -> YcocgBox {
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let center_x = (index % width).to_i64()
+    let center_y = (index / width).to_i64()
+    let max_x = (width - 1).to_i64()
+    let max_y = (height - 1).to_i64()
+    let sum_y: f64 = 0.0
+    let sum_co: f64 = 0.0
+    let sum_cg: f64 = 0.0
+    let sq_y: f64 = 0.0
+    let sq_co: f64 = 0.0
+    let sq_cg: f64 = 0.0
+    for ky in -1i64..=1i64 {
+        let ny = std.num.clamp(center_y + ky, 0i64, max_y).to_u64()
+        for kx in -1i64..=1i64 {
+            let nx = std.num.clamp(center_x + kx, 0i64, max_x).to_u64()
+            let (y, co, cg) = temporal_to_ycocg(clamped[ny * width + nx])
+            sum_y += y
+            sum_co += co
+            sum_cg += cg
+            sq_y += y * y
+            sq_co += co * co
+            sq_cg += cg * cg
+        }
+    }
+    let mean_y = sum_y / 9.0
+    let mean_co = sum_co / 9.0
+    let mean_cg = sum_cg / 9.0
+    let var_y = std.f64.max(sq_y / 9.0 - mean_y * mean_y, 0.0)
+    let var_co = std.f64.max(sq_co / 9.0 - mean_co * mean_co, 0.0)
+    let var_cg = std.f64.max(sq_cg / 9.0 - mean_cg * mean_cg, 0.0)
+    let sigma_y = std.f64.max(std.f64.sqrt(var_y),
+        std.f64.sqrt(std.f64.max(guide_variance.to_f64(), 0.0)))
+    let sigma_co = std.f64.sqrt(var_co)
+    let sigma_cg = std.f64.sqrt(var_cg)
+    let width_scale = gamma.to_f64()
+    YcocgBox {
+        lo_y: mean_y - width_scale * sigma_y,
+        hi_y: mean_y + width_scale * sigma_y,
+        lo_co: mean_co - width_scale * sigma_co,
+        hi_co: mean_co + width_scale * sigma_co,
+        lo_cg: mean_cg - width_scale * sigma_cg,
+        hi_cg: mean_cg + width_scale * sigma_cg,
+    }
+}
+
+priv fn temporal_clip_history(hist: floki_core.LinearRgb, box: YcocgBox)
+    -> (floki_core.LinearRgb, bool) {
+    let (y, co, cg) = temporal_to_ycocg(hist)
+    let inside = y >= box.lo_y && y <= box.hi_y &&
+        co >= box.lo_co && co <= box.hi_co && cg >= box.lo_cg && cg <= box.hi_cg
+    if inside { return (hist, false) }
+    let cy = std.f64.clamp(y, box.lo_y, box.hi_y)
+    let cco = std.f64.clamp(co, box.lo_co, box.hi_co)
+    let ccg = std.f64.clamp(cg, box.lo_cg, box.hi_cg)
+    let ceiling = DENOISE_MAX_COLOR.to_f64()
+    let r = std.f64.clamp(cy + cco - ccg, 0.0, ceiling).to_f32()
+    let g = std.f64.clamp(cy + ccg, 0.0, ceiling).to_f32()
+    let b = std.f64.clamp(cy - cco - ccg, 0.0, ceiling).to_f32()
+    (floki_core.LinearRgb { r: r, g: g, b: b }, true)
+}
+
+priv fn temporal_blend(current: floki_core.LinearRgb, history: floki_core.LinearRgb,
+    weight: f32) -> floki_core.LinearRgb {
+    floki_core.LinearRgb {
+        r: std.f32.clamp(current.r + weight * (history.r - current.r), 0.0, DENOISE_MAX_COLOR),
+        g: std.f32.clamp(current.g + weight * (history.g - current.g), 0.0, DENOISE_MAX_COLOR),
+        b: std.f32.clamp(current.b + weight * (history.b - current.b), 0.0, DENOISE_MAX_COLOR),
+    }
+}
+
+priv fn temporal_combine_moments(previous: DenoiseMoments, current: DenoiseMoments,
+    history_weight: f64) -> DenoiseMoments {
+    let current_weight = 1.0 - history_weight
+    let mean64 = previous.mean.to_f64() * history_weight + current.mean.to_f64() * current_weight
+    let mean = std.f32.clamp(mean64.to_f32(), 0.0, DENOISE_MAX_COLOR)
+    let square = mean.to_f64() * mean.to_f64()
+    let second64 = previous.second.to_f64() * history_weight + current.second.to_f64() * current_weight
+    let ceiling = std.f64.max(DENOISE_MAX_VARIANCE.to_f64(), square)
+    let second = std.f64.min(std.f64.max(second64, square), ceiling).to_f32()
+    DenoiseMoments { mean: mean, second: second }
+}
+
+priv fn temporal_reset(reset: HistoryReset, mut diagnostics: TemporalDiagnostics) {
+    match reset {
+        .Disocclusion => diagnostics.disoccluded_pixels += 1,
+        .FirstFrame => diagnostics.first_frame_pixels += 1,
+        _ => diagnostics.identity_reset_pixels += 1,
+    }
+}

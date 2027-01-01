@@ -1,12 +1,12 @@
 # Mux and audit two camera movies
 
-Use [MuxMovie](../pkg/interop/mux.blood) to package a drained Annex B stream and a stereo mix into one QuickTime MOV. Run it once per camera. Each movie has one progressive H.264 or HEVC track and one 48 kHz float PCM track. The cameras can differ in codec, dimensions, frame count, frame rate and end time. Finish both before accepting the pair.
+Use [MuxMovie](../pkg/interop/mux.blood) to package a drained Annex B stream and a stereo mix into one QuickTime MOV. Run it once per camera. Each movie has one progressive H.264 or HEVC track and one 48 kHz float PCM track. The cameras can differ in codec, dimensions, frame count, frame rate and end time. Finish both before accepting the pair. The generic `floki_interop.MovieMix` and `floki_interop.mux_movie(stream, mix)` helper builds a movie from a `MuxStream` and interleaved stereo samples with an edit origin and file limit, so hosts do not need their own mux wrapper. `floki_interop.verify_mov(bytes)` parses and strictly verifies the written MOV layout, sample tables, parameter set boxes, sample framing, clock coverage and payload digests offline.
 
 The writer and [decode audit](../pkg/verify/mux.blood) are pure Blood. The host owns the encoder, decoder, file handles, persistence and promotion. No device or process is opened by either package.
 
 ## Consume a paired encoder report
 
-In a Blood host, call [`floki_cli.mux_windows` or `floki_cli.mux_apple`](../pkg/cli/mux_pair.blood) with the original request, the successful report and two `MovieMix` values in stream order. Move the report and both mixes into the call. For a complete take use the default origins and supply the 48 kHz stereo `Pcm`. For an edit, carry the absolute frame and sample coordinates from the timeline. Set `file_limit` on each mix for the complete file, including its tables and audio.
+On Windows, a Blood host calls [`floki_cli.mux_windows`](../pkg/cli/mux_pair.blood) with the original request, the successful report and two `MovieMix` values in stream order. Inside `pkg/cli`, the package-private `mux_apple` helper applies the same checks to an Apple encoder report for in-package tests; it is not exported to other Blood packages. Move the report and both mixes into the call. For a complete take use the default origins and supply the 48 kHz stereo `Pcm`. For an edit, carry the absolute frame and sample coordinates from the timeline. Set `file_limit` on each mix for the complete file, including its tables and audio.
 
 On Windows, the [paired encoder diagnostic](nvenc.md#check-a-movie-pair) exercises this path with two test patterns, different codecs and exact stereo markers. It writes the movies and returns the digests of the verified files.
 
@@ -70,7 +70,7 @@ The host must supply truthful decoder observations and independently approved ha
 
 ## Focused checks
 
-With Blood 0.0.26 and the locked packages available, select only the mux tests.
+With Blood 0.0.30 and the locked packages available, select only the mux tests.
 
 ```sh
 blood --frozen check pkg/interop pkg/verify

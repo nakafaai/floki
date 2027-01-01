@@ -16,7 +16,7 @@ The [integer clocks](core.blood) and [rational clocks](clock.blood) use the same
 
 The [core manifest](package.blood) uses the built-in `.Blood` source for `abi` and `timeline`. The [workspace pin](../../workspace.blood) selects their release and the [lock](../../package.lock) fixes the content. When updating a Git dependency on `floki_core` or `floki_math`, refresh the consuming workspace's lock to include both packages. The C, Metal and HLSL derives run without host capabilities or native imports. Run `blood --frozen test pkg/core` after fetching dependencies to check layouts and frame conversions on the CPU.
 
-[Driver records](ffi.blood) retain their version 1 layout. The [v2 wire codec](frame_v2.blood) adds a size, feature mask, optional explicit view and a high frame word. Pass exactly one little-endian record to `decode_frame`. Conversion back to v1 fails if it would drop the view or upper frame word.
+[Driver records](ffi.blood) retain their version 1 layout for the native v1 driver. The [frame codec](frame_v2.blood) accepts only the current 48-byte little-endian v2 record with a size, feature mask, optional explicit view and high frame word. `decode_frame` rejects a 32-byte v1 capture and every other version without conversion; `FramePacketV2.encode` writes the canonical 48-byte record.
 
 ## Stable identities and replay
 

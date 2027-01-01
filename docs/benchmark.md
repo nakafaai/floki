@@ -38,7 +38,7 @@ The [frame binder](../pkg/verify/abba_rainlight.blood) accepts 1 to 8 strictly i
 
 #### Freeze the approved inputs
 
-The [offline reader](../pkg/cli/abba.blood) takes single-record files. Use Blood 0.0.26 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
+The [offline reader](../pkg/cli/abba.blood) takes single-record files. Use Blood 0.0.30 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
 
 Use these object fields in the listed order. SHA-256 values are lower-case hex strings. Counts, indices, bit patterns and nanoseconds are unsigned integers.
 
@@ -56,7 +56,7 @@ Use `device_sha256 = SHA256(std.json.encode(receipt.adapter))` on the approved d
 
 At budget `p`, use one stratum below 8, two below 32 and four otherwise. For stratum `j` of `k`, start at `j × (p / k)` and use `p / k` samples. At frame `i`, compute `x = clamp((abs(i - 105) - 21) / 13, 0, 1)` and `d = 0.20 + 0.20 × x × x × (3 - 2 × x)`. The screen time is `(i + 0.2 + d × ((j + 0.5) / k - 0.5)) / 30`. The second clock uses [rainlight_clock](../pkg/cinema/rainlight.blood) on that exact value. Compare both by bit pattern.
 
-Hash [camera rows 2 through 5](../pkg/gpu/film_rows.blood) as 16 little-endian binary32 words in row order. Append each xyz triple and its fourth value in turn, `eye, half_tan`, `forward, focus`, `right, aperture`, then `up, +0.0`. Use the independently approved lens digest for each stratum. A legacy image receipt without camera or timing evidence cannot supply a measured leg.
+Hash [camera rows 2 through 5](../pkg/gpu/film_rows.blood) as 16 little-endian binary32 words in row order. Append each xyz triple and its fourth value in turn, `eye, half_tan`, `forward, focus`, `right, aperture`, then `up, +0.0`. Use the independently approved lens digest for each stratum. An image receipt without camera or timing evidence cannot supply a measured leg.
 
 An earlier independently approved PNG can still provide the reference pixels. Establish the exact shutter and lens records separately from a reviewed reference build, before timing A or B. For an instrumented reference, copy the ordered `exposures[j].sampling` objects from its independently checked receipt. Never substitute camera data from a measured leg.
 
@@ -104,7 +104,7 @@ Each span has `stage, start_ns, end_ns`. Start `"Read"` at leg start and finish 
 
 The first pass emits `AbbaReport` with `trace_sha256`, diagnostics and `Quarantined` and exits 1. A separate reviewer checks the originals, coverage, positive controls and injected defects and independently confirms the [trace formula](#replay-the-evidence). Obtain `$tracePin` and the complete review file's lower-case SHA-256 `$reviewPin` through that trusted channel. The 2 KiB canonical `review.json` fields are `reviewer_sha256, trace_sha256, evidence_sha256, quality, reviewed_runs, positive_controls, passed_controls, injected_defects, detected_defects`. Use the measured judgment and counts. Only `"Match"` with complete successful controls can pass. The second pass reopens the inputs and prints the bound report. Invalid files or pins fail. A quarantined report exits 1. Syntax errors exit 2.
 
-Supply the independent reviewer's original nonempty evidence file (up to 64 MiB) as `evidence.bin`. The reader verifies its exact SHA-256 against `evidence_sha256`. Keep the reviewer, file and pins independent of the collector. Authenticate the sources through a trusted channel. Blood 0.0.26's cryptographic implementation is unaudited.
+Supply the independent reviewer's original nonempty evidence file (up to 64 MiB) as `evidence.bin`. The reader verifies its exact SHA-256 against `evidence_sha256`. Keep the reviewer, file and pins independent of the collector. Authenticate the sources through a trusted channel. Blood 0.0.30's cryptographic implementation is unaudited.
 
 Read `stats.metric = "RenderReadback"` as the sum of `ready_ns - start_ns` for exactly the planned frames per leg. Inspect `stats.legs` for wall, warm-up, active stage durations and individual work distributions. Inspect both arm distributions and `paired_ns` before interpreting a reviewed verdict. A fixture never confers a speedup.
 
@@ -156,7 +156,7 @@ priv fn compare(plan_text: str, rows: [str], review_text: str)
 }
 ```
 
-Use `std.json.encode` with the [record types](../pkg/verify/abba.blood) in Blood 0.0.26. Bound reads before allocation to 16 KiB per plan, `plan.run_byte_limit()` per run and 2 KiB per review. The [decoders](../pkg/verify/abba_json.blood) check row counts and byte limits before building the timing vectors and reject noncanonical encodings. The general run limit is 12 MiB. Only a complete extended desktop sequence can exceed it. Allow 432 bytes per presentation for one sample and three spans, plus 1.5 MiB for loads and metadata, up to 15 MiB in total. Keep the larger of that allowance and the general limit.
+Use `std.json.encode` with the [record types](../pkg/verify/abba.blood) in Blood 0.0.30. Bound reads before allocation to 16 KiB per plan, `plan.run_byte_limit()` per run and 2 KiB per review. The [decoders](../pkg/verify/abba_json.blood) check row counts and byte limits before building the timing vectors and reject noncanonical encodings. The general run limit is 12 MiB. Only a complete extended desktop sequence can exceed it. Allow 432 bytes per presentation for one sample and three spans, plus 1.5 MiB for loads and metadata, up to 15 MiB in total. Keep the larger of that allowance and the general limit.
 
 Strip any line terminator outside the record. The trace hashes the UTF-8 bytes of `floki.abba.trace.v1`, a line feed, the encoded plan, then a line feed and the encoded run for each ordinal, with no trailing newline. A change to a threshold, span or load sample invalidates the review.
 

@@ -1,0 +1,390 @@
+/// Runtime `.fpak` loader for the generic title host. Wraps `floki_cache`'s
+/// verified index with bounded on-demand reads, SHA-256 content-binding checks
+/// against `floki_title.ContentBinding`, explicit reload reports for development
+/// hot reload, and a cooperative incremental loader whose step budget bounds
+/// the number of chunks verified per call. No GPU, file system or clock access
+/// lives here; the caller supplies archive bytes.
+namespace floki_host
+
+/// Result of one development reload of a `TitlePak`.
+@derive(Eq, std.Json)
+pub struct PakReloadReport {
+    pub previous_digest: str
+    pub new_digest: str
+    pub generation: u64
+    pub unchanged: u64
+    pub added: Vec<str>
+    pub changed: Vec<str>
+    pub removed: Vec<str>
+}
+
+/// Result of checking one title content binding against loaded archive bytes.
+@derive(Eq, std.Json)
+pub struct ContentPinCheck {
+    pub id: str
+    pub key: str
+    pub present: bool
+    pub digest_matches: bool
+    pub actual_sha256: str
+    pub raw_bytes: u64
+}
+
+/// Verified runtime archive view over one immutable `.fpak` byte image.
+/// Container, table, and metadata digests are verified at open; chunk payloads
+/// and asset digests are verified on demand by `read_asset` or `verify_all`.
+pub struct TitlePak {
+    priv raw: Vec<u8>
+    priv index: floki_cache.FpakIndex
+    priv max_chunk_bytes: u64
+    priv digest: str
+    priv generation: u64 = 0
+}
+
+pub fn TitlePak.open(bytes: [u8], max_chunk_bytes: u64) -> TitlePak fails { floki_core.FlokiError } {
+    if bytes.is_empty() || max_chunk_bytes == 0 || max_chunk_bytes > 268435456 {
+        fail .Invalid { field: "title.pak.limit" }
+    }
+    let index = floki_cache.FpakIndex.open(bytes) catch {
+        _ => fail .Invalid { field: "title.pak.decode" },
+    }
+    let raw = Vec.with_capacity<u8>(bytes.len())
+    raw.push_bytes(bytes)
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    TitlePak {
+        raw: move raw,
+        index: move index,
+        max_chunk_bytes,
+        digest,
+        generation: 0,
+    }
+}
+
+pub fn TitlePak.digest(pak: TitlePak) -> str { pak.digest.clone() }
+pub fn TitlePak.generation(pak: TitlePak) -> u64 { pak.generation }
+pub fn TitlePak.asset_count(pak: TitlePak) -> u64 { pak.index.asset_count() }
+pub fn TitlePak.max_chunk_bytes(pak: TitlePak) -> u64 { pak.max_chunk_bytes }
+
+/// Verify every chunk and full-asset digest by reading every asset boundedly.
+pub fn TitlePak.verify_all(pak: TitlePak) -> u64 fails { floki_core.FlokiError } {
+    let count: u64 = 0
+    for i in 0..pak.index.asset_count() {
+        let .Some(entry) = pak.index.asset_entry(i) else {
+            fail .Invalid { field: "title.pak.entry" }
+        }
+        let _ = pak.read_asset(entry.path)?
+        count += 1
+    }
+    count
+}
+
+/// Sorted logical asset paths currently in the archive.
+pub fn TitlePak.paths(pak: TitlePak) -> Vec<str> {
+    let paths = Vec.with_capacity<str>(pak.index.asset_count())
+    for i in 0..pak.index.asset_count() {
+        let .Some(entry) = pak.index.asset_entry(i) else { continue }
+        paths.push(entry.path.clone())
+    }
+    paths.sort()
+    paths
+}
+
+pub fn TitlePak.has_asset(pak: TitlePak, path: str) -> bool {
+    pak.index.has_path(path)
+}
+
+/// Read one complete asset with chunk-level and full-asset BLAKE3 verification
+/// plus the configured byte ceiling.
+pub fn TitlePak.read_asset(pak: TitlePak, path: str) -> Vec<u8> fails { floki_core.FlokiError } {
+    if path.is_empty() || path.contains("..") || path.contains("\\") {
+        fail .Invalid { field: "title.pak.path" }
+    }
+    let .Some(entry) = pak.index.asset_by_path(path) else {
+        fail .Invalid { field: "title.pak.read" }
+    }
+    let data = floki_cache.FpakIndex.read_range(
+        pak.index, pak.raw.view_of(), path, 0, entry.raw_bytes, pak.max_chunk_bytes,
+    ) catch {
+        _ => fail .Invalid { field: "title.pak.read" },
+    }
+    if data.len() != entry.raw_bytes {
+        fail .Invalid { field: "title.pak.size" }
+    }
+    let actual = floki_cache.ChunkId.from_bytes(data.view_of())
+    if actual != entry.asset_hash {
+        fail .Invalid { field: "title.pak.asset_digest" }
+    }
+    data
+}
+
+/// Check every title content binding. Present assets are read back and hashed
+/// with SHA-256; missing entries or digest mismatches are reported as typed
+/// checks rather than trusted from embedded claims.
+pub fn TitlePak.check_content(
+    pak: TitlePak,
+    bindings: [floki_title.ContentBinding],
+) -> Vec<ContentPinCheck> fails { floki_core.FlokiError } {
+    let checks = Vec.with_capacity<ContentPinCheck>(bindings.len())
+    for binding in bindings {
+        if !pak.has_asset(binding.key) {
+            checks.push(ContentPinCheck {
+                id: binding.id.clone(),
+                key: binding.key.clone(),
+                present: false,
+                digest_matches: false,
+                actual_sha256: "",
+                raw_bytes: 0,
+            })
+            continue
+        }
+        let data = pak.read_asset(binding.key)?
+        let actual = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        checks.push(ContentPinCheck {
+            id: binding.id.clone(),
+            key: binding.key.clone(),
+            present: true,
+            digest_matches: actual == binding.sha256,
+            actual_sha256: actual,
+            raw_bytes: data.len(),
+        })
+    }
+    checks
+}
+
+pub fn content_pins_valid(checks: [ContentPinCheck]) -> bool {
+    for check in checks {
+        if !check.present || !check.digest_matches { return false }
+    }
+    true
+}
+
+/// Replace the archive bytes atomically after validating the new image, and
+/// report added/changed/removed paths relative to the previous image. A failed
+/// decode leaves the old archive untouched.
+pub fn TitlePak.reload(
+    mut pak: TitlePak,
+    bytes: [u8],
+    max_chunk_bytes: u64,
+) -> PakReloadReport fails { floki_core.FlokiError } {
+    if bytes.is_empty() || max_chunk_bytes == 0 || max_chunk_bytes > 268435456 {
+        fail .Invalid { field: "title.pak.limit" }
+    }
+    let next = floki_cache.FpakIndex.open(bytes) catch {
+        _ => fail .Invalid { field: "title.pak.decode" },
+    }
+    let old_hashes = Map.new<str, str>()
+    for i in 0..pak.index.asset_count() {
+        let .Some(entry) = pak.index.asset_entry(i) else { continue }
+        old_hashes.insert(entry.path.clone(), entry.asset_hash.to_hex())
+    }
+    let new_hashes = Map.new<str, str>()
+    for i in 0..next.asset_count() {
+        let .Some(entry) = next.asset_entry(i) else { continue }
+        new_hashes.insert(entry.path.clone(), entry.asset_hash.to_hex())
+    }
+    let added = Vec.new<str>()
+    let changed = Vec.new<str>()
+    let unchanged: u64 = 0
+    for path in new_hashes.keys_view() {
+        match old_hashes.lookup(path) {
+            .None => added.push(path.clone()),
+            .Some(old_hash) => {
+                if new_hashes.lookup(path) == .Some(old_hash) {
+                    unchanged += 1
+                } else {
+                    changed.push(path.clone())
+                }
+            },
+        }
+    }
+    let removed = Vec.new<str>()
+    for path in old_hashes.keys_view() {
+        if !new_hashes.contains(path) { removed.push(path.clone()) }
+    }
+    added.sort()
+    changed.sort()
+    removed.sort()
+    let previous = pak.digest.clone()
+    let next_digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    let raw = Vec.with_capacity<u8>(bytes.len())
+    raw.push_bytes(bytes)
+    pak.raw = move raw
+    pak.index = move next
+    pak.max_chunk_bytes = max_chunk_bytes
+    pak.digest = next_digest.clone()
+    pak.generation += 1
+    PakReloadReport {
+        previous_digest: previous,
+        new_digest: next_digest,
+        generation: pak.generation,
+        unchanged,
+        added,
+        changed,
+        removed,
+    }
+}
+
+/// Raw loaded bytes, retained for diagnostics and re-verification.
+pub fn TitlePak.raw_bytes(pak: TitlePak) -> [u8] {
+    pak.raw.view_of()
+}
+
+/// Cooperative incremental `.fpak` loader. `begin` copies the immutable image
+/// and validates the fixed superblock header in O(1). `hash_step(max_bytes)`
+/// streams the file BLAKE3 digest under an explicit byte budget, then verifies
+/// the metadata table digest and builds the index. Once the index is ready,
+/// `step(max_chunks)` verifies at most `max_chunks` logical chunks and
+/// full-asset digests per call. `finish` yields the verified `TitlePak` only
+/// after the file digest, table digest, every chunk, and every asset digest
+/// have passed. No call performs a full-archive decode.
+pub struct TitlePakLoader {
+    priv raw: Vec<u8>
+    priv max_chunk_bytes: u64
+    priv digest: str
+    priv hash_cursor: Option<floki_cache.FpakIncrementalIndex>
+    priv index: Option<floki_cache.FpakIndex> = .None
+    priv asset_cursor: u64 = 0
+    priv chunk_cursor: u64 = 0
+    priv asset_bytes: Vec<u8> = []
+    priv verified_chunks: u64 = 0
+    priv total_chunks: u64 = 0
+    priv complete: bool = false
+}
+
+/// Start incremental loading from one immutable `.fpak` byte image.
+pub fn TitlePakLoader.begin(bytes: [u8], max_chunk_bytes: u64)
+    -> TitlePakLoader fails { floki_core.FlokiError } {
+    if bytes.is_empty() || max_chunk_bytes == 0 || max_chunk_bytes > 268435456 {
+        fail .Invalid { field: "title.pak.limit" }
+    }
+    let cursor = floki_cache.FpakIncrementalIndex.begin(bytes) catch {
+        _ => fail .Invalid { field: "title.pak.decode" },
+    }
+    let raw = Vec.with_capacity<u8>(bytes.len())
+    raw.push_bytes(bytes)
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    TitlePakLoader {
+        raw: move raw,
+        max_chunk_bytes,
+        digest,
+        hash_cursor: .Some(move cursor),
+        index: .None,
+    }
+}
+
+pub fn TitlePakLoader.total_chunks(loader: TitlePakLoader) -> u64 { loader.total_chunks }
+pub fn TitlePakLoader.verified_chunks(loader: TitlePakLoader) -> u64 { loader.verified_chunks }
+pub fn TitlePakLoader.is_complete(loader: TitlePakLoader) -> bool { loader.complete }
+pub fn TitlePakLoader.index_ready(loader: TitlePakLoader) -> bool { loader.index.is_some() }
+
+/// Progress in basis points (0..10000) over the file digest while hashing.
+pub fn TitlePakLoader.hash_progress_bp(loader: TitlePakLoader) -> u64 {
+    match loader.hash_cursor {
+        .Some(cursor) => floki_cache.FpakIncrementalIndex.hash_progress_bp(cursor),
+        .None => 10000,
+    }
+}
+
+/// Progress in basis points (0..10000) over logical chunk references once the
+/// index is ready.
+pub fn TitlePakLoader.progress_bp(loader: TitlePakLoader) -> u64 {
+    if loader.index.is_none() {
+        return loader.hash_progress_bp() * 5000 / 10000
+    }
+    if loader.total_chunks == 0 || loader.complete { return 10000 }
+    5000 + loader.verified_chunks * 5000 / loader.total_chunks
+}
+
+/// Stream at most `max_bytes` of the file BLAKE3 digest and return the number
+/// of bytes consumed. When the final byte is consumed, the file and metadata
+/// table digests are verified and the index becomes ready. A digest mismatch
+/// fails closed immediately.
+pub fn TitlePakLoader.hash_step(mut loader: TitlePakLoader, max_bytes: u64)
+    -> u64 fails { floki_core.FlokiError } {
+    if max_bytes == 0 { fail .Invalid { field: "title.pak.loader.budget" } }
+    if loader.index.is_some() { return 0 }
+    let .Some(cursor) = loader.hash_cursor.take() else {
+        fail .Invalid { field: "title.pak.loader.hash_state" }
+    }
+    let consumed = floki_cache.FpakIncrementalIndex.hash_step(
+        mut cursor, loader.raw.view_of(), max_bytes,
+    ) catch {
+        _ => fail .Invalid { field: "title.pak.file_digest" },
+    }
+    if floki_cache.FpakIncrementalIndex.index_ready(cursor) {
+        let .Some(index) = floki_cache.FpakIncrementalIndex.finish(mut cursor) else {
+            fail .Invalid { field: "title.pak.index" }
+        }
+        let total_chunks = index.chunk_ref_count()
+        loader.index = .Some(move index)
+        loader.hash_cursor = .None
+        loader.total_chunks = total_chunks
+        loader.complete = total_chunks == 0
+    } else {
+        loader.hash_cursor = .Some(move cursor)
+    }
+    consumed
+}
+
+/// Verify up to `max_chunks` logical chunks under the caller's step budget.
+/// Returns the number of chunks verified in this call. A corrupt chunk, wrong
+/// chunk length, or full-asset digest mismatch fails closed immediately.
+pub fn TitlePakLoader.step(mut loader: TitlePakLoader, max_chunks: u64)
+    -> u64 fails { floki_core.FlokiError } {
+    if max_chunks == 0 { fail .Invalid { field: "title.pak.loader.budget" } }
+    let .Some(index) = loader.index else {
+        fail .Invalid { field: "title.pak.loader.index_pending" }
+    }
+    let done: u64 = 0
+    while done < max_chunks && !loader.complete {
+        let asset_count = index.asset_count()
+        if loader.asset_cursor >= asset_count {
+            loader.complete = true
+            break
+        }
+        let .Some(entry) = index.asset_entry(loader.asset_cursor) else {
+            fail .Invalid { field: "title.pak.entry" }
+        }
+        if loader.chunk_cursor == 0 { loader.asset_bytes = Vec.new<u8>() }
+        let chunk = floki_cache.FpakIndex.read_asset_chunk(
+            index, loader.raw.view_of(), entry.path,
+            loader.chunk_cursor.to_u32(), loader.max_chunk_bytes,
+        ) catch {
+            _ => fail .Invalid { field: "title.pak.chunk" },
+        }
+        for byte in chunk { loader.asset_bytes.push(byte) }
+        loader.chunk_cursor += 1
+        loader.verified_chunks += 1
+        done += 1
+        if loader.chunk_cursor == entry.chunks.len() {
+            if loader.asset_bytes.len() != entry.raw_bytes {
+                fail .Invalid { field: "title.pak.size" }
+            }
+            let actual = floki_cache.ChunkId.from_bytes(loader.asset_bytes.view_of())
+            if actual != entry.asset_hash {
+                fail .Invalid { field: "title.pak.asset_digest" }
+            }
+            loader.asset_cursor += 1
+            loader.chunk_cursor = 0
+            loader.asset_bytes = Vec.new<u8>()
+            if loader.asset_cursor == asset_count {
+                loader.complete = true
+            }
+        }
+    }
+    done
+}
+
+/// Finish incremental loading. Returns none until the file digest, table
+/// digest, every chunk, and every asset digest have been verified; a completed
+/// loader transfers its verified `TitlePak`.
+pub fn TitlePakLoader.finish(move loader: TitlePakLoader) -> Option<TitlePak> {
+    if !loader.complete { return .None }
+    let .Some(index) = loader.index else { return .None }
+    .Some(TitlePak {
+        raw: move loader.raw,
+        index: move index,
+        max_chunk_bytes: loader.max_chunk_bytes,
+        digest: loader.digest,
+        generation: 0,
+    })
+}

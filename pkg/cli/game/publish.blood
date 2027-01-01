@@ -1,0 +1,177 @@
+namespace floki_cli
+
+/// An exclusive, same-directory staging area serializes builds for this title.
+/// A pre-existing stage may hold a recoverable binary. Never reuse or remove it.
+priv const GAME_BUILD_STAGE: str = "out/.game-build"
+
+priv fn game_directory_id(path: str) -> std.sys.FileId needs { std.sys.Fs }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .Dir { fail .Invalid { field: "game.build.directory.$path" } }
+    let .Some(id) = stat.file_id() else { fail .Invalid { field: "game.build.identity.$path" } }
+    id
+}
+
+/// lstat also catches dangling links, which an existence check can miss.
+priv fn game_build_existing(path: str) -> bool needs { std.sys.Fs }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?,
+    }
+    if stat.kind != .File || stat.nlink != 1 { fail .Invalid { field: "game.build.output.$path" } }
+    true
+}
+
+priv struct GameBuildStage {
+    priv output: str
+    priv output_id: std.sys.FileId
+    priv path: str
+    priv id: std.sys.FileId
+}
+
+priv fn GameBuildStage.current(stage: GameBuildStage) -> bool needs { std.sys.Fs } {
+    try {
+        game_directory_id(stage.output)? == stage.output_id && game_directory_id(stage.path)? == stage.id
+    } catch {
+        std.sys.IoError { .. } | floki_core.FlokiError.Invalid | floki_core.FlokiError.Unsupported | floki_core.FlokiError.OutOfRange => false,
+    }
+}
+
+/// Resolve the same workspace toolchain as the frozen run and build commands.
+/// Hash the captured stdout including its LF, never a reconstructed banner.
+@derive(Eq)
+priv struct GameCompilerVersion {
+    priv line: str
+    priv sha256: str
+}
+
+priv fn game_compiler_version(directory: str) -> GameCompilerVersion needs { std.sys.Process }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = directory.clone()
+    cmd.args = ["version"]
+    cmd.stdout = .Capture
+    let result = std.sys.Process.run_status(cmd)?
+    let .Code { code: 0 } = result.status else { fail .Invalid { field: "game.build.compiler_version" } }
+    if result.timed_out || result.stdout.len() > 128 {
+        fail .Invalid { field: "game.build.compiler_version" }
+    }
+    let lines = result.stdout.split("\n")
+    if lines.len() != 2 || !lines[1].is_empty() || !game_compiler_version_valid(lines[0]) {
+        fail .Invalid { field: "game.build.compiler_version" }
+    }
+    GameCompilerVersion { line: lines[0].clone(), sha256: floki_verify.origin_digest(result.stdout) }
+}
+
+priv fn game_build_process(options: GameBuildOptions, profile: GameBuildProfile)
+    -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = options.directory.clone()
+    cmd.args = [
+        "--frozen", "build", "game.main", "--target", game_build_triple(profile),
+        "--emit", "exe", "--opt", options.opt.clone(), "--lto", options.lto.clone(),
+        "-o", std.path.join(GAME_BUILD_STAGE, game_build_leaf(profile)),
+    ]
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if !result.stdout.is_empty() { std.sys.Stdio.eprintln(result.stdout) }
+    if result.timed_out { return 1 }
+    match result.status {
+        .Code { code } => code,
+        .Signal | .Unknown => 1,
+    }
+}
+
+priv fn game_build_hash(path: str, limit: u64) -> (str, u64) needs { std.sys.Fs }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    if !game_build_existing(path)? { fail .Invalid { field: "game.build.missing.$path" } }
+    let bytes = floki_verify.pack_read(path, limit) catch {
+        floki_verify.OriginError.Invalid { code } => fail .Invalid { field: "game.build.$code" },
+        _ => ?,
+    }
+    (floki_verify.origin_digest(bytes.view_of()), bytes.len())
+}
+
+priv fn game_compile(options: GameBuildOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let directory = options.directory
+    let inputs = game_project_inputs(directory)?
+    let receipt = std.path.join(directory, "game.build")
+    let _ = game_build_existing(receipt)?
+    let output = std.path.join(directory, "out")
+    if !std.sys.Fs.exists(output)? { std.sys.Fs.create_dir_mode(output, 493)? }
+    let output_id = game_directory_id(output)?
+    let path = std.path.join(directory, GAME_BUILD_STAGE)
+    std.sys.Fs.create_dir_mode(path, 448)?
+    let stage = GameBuildStage { output, output_id, path: path.clone(), id: game_directory_id(path)? }
+    let skip_cleanup = false
+    defer {
+        if !skip_cleanup && stage.current() { std.sys.Fs.remove_tree(stage.path) ?? () }
+    }
+
+    let compiler = game_compiler_version(directory)?
+    let spec = game_compile_plan(directory)?
+    let selected = game_select_target(spec, options.target)?
+    let leaf = game_build_leaf(selected.profile)
+    let binary = std.path.join(stage.output, leaf)
+    if !stage.current() { fail .Invalid { field: "game.build.stage" } }
+    let _ = game_build_existing(binary)?
+    let staged = std.path.join(stage.path, leaf)
+    if game_build_existing(staged)? { fail .Invalid { field: "game.build.stale" } }
+    let code = game_build_process(options, selected.profile)?
+    if code != 0 {
+        std.sys.Stdio.eprintln("game: blood build game.main failed (exit $code)")
+        return code
+    }
+
+    if compiler != game_compiler_version(directory)? {
+        fail .Invalid { field: "game.build.compiler_changed" }
+    }
+    if !stage.current() || inputs != game_project_inputs(directory)? {
+        fail .Invalid { field: "game.build.changed" }
+    }
+    let (plan_sha256, _) = game_build_hash(std.path.join(directory, "game.plan"), floki_title.TITLE_PLAN_MAX_BYTES)?
+    if plan_sha256 != spec.plan_digest() { fail .Invalid { field: "game.build.plan_changed" } }
+    let artifact = std.sys.Fs.lstat(staged)?
+    let (executable_sha256, executable_bytes) = game_build_hash(staged, GAME_PACKAGE_MAX_FILE_BYTES)?
+    let record = game_encode_build_receipt(GameBuildReceipt {
+        title_id: spec.id.clone(), plan_sha256, source_sha256: inputs.source_sha256,
+        modules_sha256: inputs.modules_sha256, lock_sha256: inputs.lock_sha256,
+        compiler_version: compiler.line, compiler_version_sha256: compiler.sha256,
+        opt: options.opt.clone(), lto: options.lto.clone(), target: selected.slug.clone(),
+        launch: leaf.clone(), executable_sha256, executable_bytes, compiled: true,
+    })?
+
+    // Prepare both files before replacing either. Keep a hard link to the
+    // previous executable until the receipt (the commit marker) is in place.
+    let pending = std.path.join(stage.path, "game.build")
+    std.sys.Fs.write_atomic(pending, record)?
+    if !stage.current() || std.sys.Fs.lstat(staged)? != artifact {
+        fail .Invalid { field: "game.build.artifact_changed" }
+    }
+    let _ = game_build_existing(receipt)?
+    let previous = std.path.join(stage.path, "previous")
+    let replace = game_build_existing(binary)?
+    if replace {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(binary), std.path.OsPath.from_str(previous))?
+    }
+    std.sys.Fs.rename(staged, binary)?
+    std.sys.Fs.rename(pending, receipt) catch {
+        error => {
+            if replace {
+                skip_cleanup = true
+                std.sys.Fs.rename(previous, binary)?
+                skip_cleanup = false
+            } else {
+                std.sys.Fs.remove(binary)?
+            }
+            fail error
+        },
+    }
+    if !stage.current() { fail .Invalid { field: "game.build.stage" } }
+    std.sys.Fs.remove_tree(stage.path)?
+    skip_cleanup = true
+    std.sys.Stdio.write_out(record)?
+    0
+}

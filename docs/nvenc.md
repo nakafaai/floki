@@ -112,7 +112,7 @@ Inspect `DxEncodeFailure.cause` first, then `cleanup`, `event_close_error` and `
 
 The [NVENC 13.0 programming guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html) describes the DirectX 12 resource lifecycle. The host still negotiates version 12.2. The [12.2 API header](https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h) defines the codec fields and version words.
 
-Use Blood 0.0.26 and the matching lock. Select the CPU tests explicitly. The complete GPU package contains hardware tests.
+Use Blood 0.0.30 and the matching lock. Select the CPU tests explicitly. The complete GPU package contains hardware tests.
 
 ```sh
 blood pkg fetch
