@@ -29,9 +29,13 @@ cannot identify the asset directory.
 
 Use portable relative names under the lowercase `assets/` directory.
 Aliases, links, traversal and JSON or glTF path segments are rejected.
+Opaque desktop files are also checked against [content signatures and format invariants](../title/documents.blood)
+before verification so disguised JSON, XML/HTML, GLB, ZIP, native executable
+headers and malformed typed containers fail closed even with a matching digest.
 World documents have a 16 MiB limit, other files 64 MiB each and all
 resources together 256 MiB. The loader reads these files in full.
-WASI and mobile library targets require embedded resources.
+WASI and mobile library targets require embedded resources. `floki_player`
+declares only `[.Fs, .Stdio, .Env]` with zero `std.Unsafe` or JSON usage.
 
 When a resource changes, update its content binding and rebuild the plan.
 The [player](session.blood) rejects changed bytes under an old binding before

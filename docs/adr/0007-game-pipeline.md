@@ -20,13 +20,13 @@ Keep the title in a separate Blood workspace with its own `package.lock`. In the
 
 ### Separate title records from world export
 
-The [title package](../../pkg/title/documents.blood) owns the JSON and glTF name policy across plan validation, resources, portable paths and CLI staging. Check all path components including nested compression suffixes. A source literal may contain a documentation URL, so source scanning checks its final suffix. Decode each typed binary record with its current codec. Opaque textures and audio still need a format decoder at the consumer.
+The [title package](../../pkg/title/documents.blood) owns the JSON and glTF name policy across plan validation, resources, portable paths and CLI staging. Check all path components including nested compression suffixes. A source literal may contain a documentation URL, so source scanning checks its final suffix. Opaque game resource payloads are also inspected for disguised UTF-8 JSON (`{`/`[`), XML/HTML (`<`), GLB (`glTF`), ZIP (`PK`) and native executable headers (`MZ`, ELF, Mach-O), and typed asset extensions (`.png`, `.ktx2`, `.r8`, `.exr`, `.wav`, `.fmesh`, `.fpak`) must match their declared `ContentKind`, magic header and size bounds. Decode each typed binary record with its current codec. Opaque textures and audio still need a format decoder at the consumer.
 
 The [world exporter](../../pkg/cli/export_cmd.blood) consumes a serialized world and writes platform recipes and JSON manifests. It stays outside `game` and its offline job allowlist. Use `game build` for title executables or libraries and `game package` for desktop delivery. The [Tide desktop workload](../../pkg/desktop/README.md) retains its separate replay, sound and release evidence.
 
 ### Keep native authority at the app boundary
 
-The [viewer](../../pkg/cli/cli.blood) selects the provider set exhaustively by mode. Inspection has no native provider. Readback and audio preview each get their own services. The combined probe and window need both. The canvas owns its shader entry points independently of Tide. Blood 0.0.30 still requires `std.Unsafe` for the host's indirect calls and raw pointer reads. The title communicates over standard streams and receives no device handles.
+The [viewer](../../pkg/cli/cli.blood) selects the provider set exhaustively by mode. Inspection has no native provider. Readback and audio preview each get their own services. The combined probe and window need both. The canvas owns its shader entry points independently of Tide. Blood 0.0.30 does not expose a `caps`-only native GPU or audio output API (`gpu` and `audio` in the Blood catalog are pure CPU/simulator/DSP packages, while `ui` requires `allow_ffi: true`), so `std.Unsafe` and native driver FFI remain isolated at the trusted Floki host root. Generated `rules`, `playable`, `game` and `bridge` packages never acquire `std.Unsafe` or GPU/audio device packages and communicate only via typed `floki_player.Frame` records over standard streams or the fixed four-symbol ABI.
 
 The CLI generates one [fixed bridge](../../pkg/cli/game/native/bridge.blood) with four exports. Its capability ceiling matches the game entry's filesystem, standard streams and environment grants. The exported functions require no effects. The app owns the event loop, display, audio and output buffers. The player's [native session](../../pkg/player/playback.blood) and stream command share input validation, simulation and frame encoding.
 
@@ -69,7 +69,7 @@ The initial picture carries no audio. Each 240 Hz tick covers 200 stereo frames 
 | [Frame comparison](../../pkg/cli/game/frame_diff.blood) | Compares supplied PNGs and optionally verifies a binary golden corpus with external approval. It cannot generate a capture or grant approval. |
 | [Jobs](../../pkg/cli/game/job_policy.blood) | Restricts execution to `new`, `cook`, `import`, `package`, `deck-audit` and `frame-diff`. The CLI runs one queued handle explicitly. |
 
-The [job CLI](../../pkg/cli/game/jobs_cmd.blood) publishes its contract through `game job schema`. It stores bounded `FLKJOB01` records and returns text reports. `start` queues a job, `run` executes it in process and `cancel` applies only while queued. No MCP tool manages the game queue. Runtime readers accept current formats only.
+The [job CLI](../../pkg/cli/game/jobs_cmd.blood) publishes its contract through `game job schema`. It stores bounded `FLKJOB02` records with `timeout_ms` and `elapsed_ms` and returns text reports. `start` queues a job with optional `--max-output N` and `--timeout-ms N` (100 through 300,000 ms, default 60,000 ms), `run` executes it in process under monotonic clock deadline checkpoints transitioning to `Succeeded`, `Failed` or `TimedOut` (`error=job.timeout`), and `cancel` applies only while queued. No MCP tool manages the game queue. Runtime readers accept current formats only.
 
 ## Consequences
 
