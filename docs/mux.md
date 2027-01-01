@@ -65,6 +65,8 @@ The writer retains one NAL index per current picture and one table entry per fra
 
 ## Make a fast-start MP4
 
+For a file on disk, run [`floki film remux`](../pkg/cli/README.md#make-a-fast-start-mp4-from-an-approved-mov) with the approved MOV hash and a new MP4 destination. The CLI handles streaming, readback and publication. Use the APIs below for a custom host.
+
 Start with the complete SHA-256 from the approved AVC MOV receipt. Keep it separate from candidate storage. For small files call [`floki_interop.remux_mov_bytes(bytes, expected_sha256)?`](../pkg/interop/container/delivery.blood). Each input and output must fit 1 GiB. For larger masters, provide a [`MovSource`](../pkg/interop/container/window.blood) for the open file and use the streaming entry point.
 
 1. Check the file identity, length and EOF on the same handle. Supply the exact length and the trusted lowercase hex digest to `floki_interop.remux_mov_source(length, expected_sha256)`. Its callback receives an absolute byte offset and a borrowed range. Write each range in order to a new private file. The converter pins each 64 KiB input block and checks every reread against the initial pass.
