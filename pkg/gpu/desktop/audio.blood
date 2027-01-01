@@ -1,12 +1,23 @@
 namespace floki_gpu
 
+priv struct WasapiOutput {
+    stream: DeskAudioStream
+    capacity: u64
+    queue: DeskAudioQueue
+    started: bool = false
+}
+
+priv enum DesktopAudioState {
+    Empty
+    Wasapi(WasapiOutput)
+    Apple(AppleAudioOutput)
+}
+
 /// A render stream owned by the calling thread. Only the scoped callback
 /// can submit samples. WASAPI never retains a pointer to a Blood buffer.
+/// The macOS AudioQueue path uses bounded buffers and completion signals.
 pub linear struct DesktopAudio {
-    priv stream: DeskAudioStream
-    priv capacity: u64
-    priv queue: DeskAudioQueue
-    priv started: bool = false
+    priv state: DesktopAudioState
 }
 
 // Only CoInitializeEx, Stop and Reset may return S_FALSE on success.
@@ -14,7 +25,7 @@ priv fn desk_audio_status(stage: str, result: i32) fails { floki_core.FlokiError
     if result != 1 { desk_hr(stage, result)? }
 }
 
-pub fn DesktopAudio.reset(mut output: DesktopAudio)
+priv fn wasapi_reset(mut output: WasapiOutput)
     needs { DesktopAudioCalls } fails { floki_core.FlokiError } {
     let stream = output.stream
     if output.started {
@@ -28,7 +39,7 @@ pub fn DesktopAudio.reset(mut output: DesktopAudio)
 
 /// Supply a bounded batch of stereo float samples, including an empty
 /// slice to service pending frames. Commit exactly one shared-mode packet.
-pub fn DesktopAudio.submit(mut output: DesktopAudio, samples: [f32])
+priv fn wasapi_submit(mut output: WasapiOutput, samples: [f32])
     needs { DesktopAudioCalls, std.Unsafe } fails { floki_core.FlokiError } {
     desk_audio_push(mut output.queue, samples)?
     if output.queue.count == 0 { return }
@@ -49,44 +60,136 @@ pub fn DesktopAudio.submit(mut output: DesktopAudio, samples: [f32])
     }
 }
 
-priv fn desk_audio_close(move output: DesktopAudio) needs { DesktopAudioCalls } {
-    let DesktopAudio { stream, capacity: _, queue: _, started } = move output
+priv fn wasapi_close(move output: WasapiOutput) needs { DesktopAudioCalls } {
+    let WasapiOutput { stream, capacity: _, queue: _, started } = move output
     // Normal exits check Stop in reset. Preserve the original error if
     // an invalidated device also rejects Stop during failure cleanup.
     if started { let _ = DesktopAudioCalls.control(stream.stop, stream.client) }
 }
 
-priv fn desk_audio_library(
-    mode: DesktopMode, enabled: bool, load: () -> u64 fails E,
-) -> u64 fails { floki_core.FlokiError, E } {
+pub fn DesktopAudio.reset(mut output: DesktopAudio)
+    needs { DesktopAudioCalls, AppleAudioCalls, std.Unsafe } fails { floki_core.FlokiError } {
+    if std.os.target() is .Windows {
+        let state = std.mem.replace(mut output.state, .Empty)
+        match move state {
+            .Wasapi(stream) => {
+                let result = try wasapi_reset(mut stream)
+                output.state = .Wasapi(move stream)
+                result?
+            },
+            _ => fail .Invalid { field: "desktop.audio.backend" },
+        }
+    } else if std.os.target() is .MacOs {
+        let state = std.mem.replace(mut output.state, .Empty)
+        match move state {
+            .Apple(apple) => {
+                let result = provide { LiveAppleAudioPort } { try apple_audio_reset(mut apple) }
+                output.state = .Apple(move apple)
+                result?
+            },
+            _ => fail .Invalid { field: "desktop.audio.backend" },
+        }
+    } else {
+        fail .Unsupported { feature: "desktop.audio.host" }
+    }
+}
+
+/// Supply a bounded batch of stereo float samples, including an empty
+/// slice to service pending frames. Windows commits one shared-mode packet.
+/// macOS fills free AudioQueue buffers and starts playback on first enqueue.
+pub fn DesktopAudio.submit(mut output: DesktopAudio, samples: [f32])
+    needs { DesktopAudioCalls, AppleAudioCalls, std.Unsafe }
+    fails { floki_core.FlokiError } {
+    if std.os.target() is .Windows {
+        let state = std.mem.replace(mut output.state, .Empty)
+        match move state {
+            .Wasapi(stream) => {
+                let result = try wasapi_submit(mut stream, samples)
+                output.state = .Wasapi(move stream)
+                result?
+            },
+            _ => fail .Invalid { field: "desktop.audio.backend" },
+        }
+    } else if std.os.target() is .MacOs {
+        let state = std.mem.replace(mut output.state, .Empty)
+        match move state {
+            .Apple(apple) => {
+                let result = provide { LiveAppleAudioPort } {
+                    try apple_audio_submit(mut apple, samples)
+                }
+                output.state = .Apple(move apple)
+                result?
+            },
+            _ => fail .Invalid { field: "desktop.audio.backend" },
+        }
+    } else {
+        fail .Unsupported { feature: "desktop.audio.host" }
+    }
+}
+
+priv fn desk_audio_close(move output: DesktopAudio)
+    needs { DesktopAudioCalls, AppleAudioCalls, std.Unsafe } {
+    let DesktopAudio { state } = move output
+    match move state {
+        .Empty => {},
+        .Wasapi(stream) => {
+            if std.os.target() is .Windows { wasapi_close(move stream) }
+        },
+        .Apple(apple) => {
+            if std.os.target() is .MacOs {
+                provide { LiveAppleAudioPort } { apple_audio_close(move apple) }
+            }
+        },
+    }
+}
+
+priv fn desk_audio_gate<T>(mode: DesktopMode, enabled: bool, load: () -> T fails E) -> T
+    fails { floki_core.FlokiError, E } {
     if mode != .Local || !enabled { fail .Unsupported { feature: "desktop.audio.disabled" } }
     load()?
 }
 
-/// Only local, explicitly enabled playback may resolve the COM library.
-/// Keep all COM references, including the render service, on this thread
-/// and release in reverse order before balancing CoInitializeEx.
+priv fn desk_audio_library(
+    mode: DesktopMode, enabled: bool, load: () -> u64 fails E,
+) -> u64 fails { floki_core.FlokiError, E } {
+    desk_audio_gate(mode, enabled, load)?
+}
+
+/// Only local, explicitly enabled playback may resolve the platform library.
+/// Keep all references on this thread and release them in reverse order.
 pub fn with_desktop_audio<R>(
     mode: DesktopMode, enabled: bool, action: (mut DesktopAudio) -> R fails E,
-) -> R needs { DesktopAudioCalls, DxProbeWindows, DxComCalls, std.Unsafe }
+) -> R needs { DesktopAudioCalls, DxProbeWindows, DxComCalls, AppleAudioCalls, std.Unsafe }
     fails { floki_core.FlokiError, E } {
-    if !(std.os.target() is .Windows) { fail .Unsupported { feature: "desktop.windows_x64" } }
-    let ole = desk_audio_library(mode, enabled, { =>
-        desk_platform()?
-        desk_library("ole32.dll")?
-    })?
-    defer desk_unload(ole)
-    let initialize = desk_export(ole, c"CoInitializeEx")?
-    let uninitialize = desk_export(ole, c"CoUninitialize")?
-    let create = desk_export(ole, c"CoCreateInstance")?
-    desk_audio_status("audio.thread", DesktopAudioCalls.initialize_thread(initialize, 0, 2))?
-    defer DesktopAudioCalls.uninitialize_thread(uninitialize)
-    let refs = DeskRefs {}
-    defer desk_release(mut refs)
-    let (stream, capacity) = desk_audio_stream(mut refs, create)?
-    let output = DesktopAudio { stream, capacity, queue: desk_audio_queue() }
-    defer desk_audio_close(move output)
-    let result = action(mut output)?
-    output.reset()?
-    result
+    if std.os.target() is .Windows {
+        let ole = desk_audio_library(mode, enabled, { =>
+            desk_platform()?
+            desk_library("ole32.dll")?
+        })?
+        defer desk_unload(ole)
+        let initialize = desk_export(ole, c"CoInitializeEx")?
+        let uninitialize = desk_export(ole, c"CoUninitialize")?
+        let create = desk_export(ole, c"CoCreateInstance")?
+        desk_audio_status("audio.thread", DesktopAudioCalls.initialize_thread(initialize, 0, 2))?
+        defer DesktopAudioCalls.uninitialize_thread(uninitialize)
+        let refs = DeskRefs {}
+        defer desk_release(mut refs)
+        let (stream, capacity) = desk_audio_stream(mut refs, create)?
+        let output = DesktopAudio {
+            state: .Wasapi(WasapiOutput { stream, capacity, queue: desk_audio_queue() }),
+        }
+        defer desk_audio_close(move output)
+        let result = action(mut output)?
+        output.reset()?
+        result
+    } else if std.os.target() is .MacOs {
+        let apple = desk_audio_gate(mode, enabled, { => apple_audio_open_live()? })?
+        let output = DesktopAudio { state: .Apple(apple) }
+        defer desk_audio_close(move output)
+        let result = action(mut output)?
+        output.reset()?
+        result
+    } else {
+        fail .Unsupported { feature: "desktop.audio.host" }
+    }
 }

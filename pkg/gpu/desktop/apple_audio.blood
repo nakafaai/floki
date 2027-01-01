@@ -1,0 +1,319 @@
+namespace floki_gpu
+
+// Three bounded AudioQueue buffers of 4,800 stereo frames each. The ring
+// and validation match the Windows path, including the 9,600-pair ceiling.
+priv const APPLE_AUDIO_BUFFERS: u32 = 3u32
+priv const APPLE_AUDIO_BUFFER_BYTES: u32 =
+    (AUDIO_PACKET * APPLE_AUDIO_BYTES_PER_FRAME.to_u64()).to_u32()
+
+// Only the live macOS layer talks to AudioToolbox. Tests provide a fake
+// layer with the same operations and exercise the real streaming engine.
+priv service AppleAudioPort {
+    fn owner() -> u64
+    fn semaphore_create() -> u64
+    fn semaphore_wait(sem: u64, timeout_ns: u64) -> i64
+    fn semaphore_release(sem: u64)
+    fn queue_create(fmt: AudioStreamBasicDesc, sem: u64) -> (i32, u64)
+    fn queue_alloc(queue: u64, byte_length: u32) -> (i32, u64)
+    fn queue_fill(buffer: u64, samples: [f32], frames: u64) -> bool
+    fn queue_enqueue(queue: u64, buffer: u64, byte_length: u32) -> i32
+    fn queue_start(queue: u64) -> i32
+    fn queue_stop(queue: u64, immediate: bool) -> i32
+    fn queue_dispose(queue: u64, immediate: bool) -> i32
+    fn queue_free(queue: u64, buffer: u64) -> i32
+}
+
+// One owner-thread output. The callback carries only the semaphore pointer;
+// the engine matches each signaled completion to the oldest in-flight slot.
+priv struct AppleAudioOutput {
+    ring: DeskAudioQueue
+    scratch: Vec<f32>
+    buffers: [u64; 3] = [0u64; 3]
+    ready: [bool; 3] = [true; 3]
+    order: [u32; 3] = [0u32; 3]
+    order_head: u32 = 0u32
+    in_flight: u32 = 0u32
+    queue: u64 = 0u64
+    sem: u64 = 0u64
+    owner: u64 = 0u64
+    started: bool = false
+}
+
+priv fn apple_audio_output() -> AppleAudioOutput {
+    AppleAudioOutput {
+        ring: desk_audio_queue()
+        scratch: Vec.filled<f32>(2u64 * AUDIO_PACKET, 0.0)
+    }
+}
+
+priv fn apple_audio_fault(stage: str, code: i32) -> floki_core.FlokiError {
+    .Invalid { field: "desktop.audio.apple.$stage($code)" }
+}
+
+priv fn apple_audio_owner(out: AppleAudioOutput) -> bool needs { AppleAudioPort } {
+    out.owner != 0u64 && AppleAudioPort.owner() == out.owner
+}
+
+priv fn apple_audio_check_owner(out: AppleAudioOutput)
+    needs { AppleAudioPort } fails { floki_core.FlokiError } {
+    if !apple_audio_owner(out) { fail .Invalid { field: "desktop.audio.owner" } }
+}
+
+priv fn apple_audio_drain_signals(mut out: AppleAudioOutput) needs { AppleAudioPort } {
+    let drained = 0u32
+    while drained <= APPLE_AUDIO_BUFFERS {
+        if AppleAudioPort.semaphore_wait(out.sem, 0u64) != 0 { break }
+        drained += 1u32
+    }
+}
+
+priv fn apple_audio_clear_slots(mut out: AppleAudioOutput) {
+    for i in 0u64..APPLE_AUDIO_BUFFERS.to_u64() {
+        out.ready[i] = true
+        out.order[i] = 0u32
+    }
+    out.order_head = 0u32
+    out.in_flight = 0u32
+}
+
+priv fn apple_audio_attach(mut out: AppleAudioOutput) needs { AppleAudioPort }
+    fails { floki_core.FlokiError } {
+    out.owner = AppleAudioPort.owner()
+    if out.owner == 0u64 { fail .Invalid { field: "desktop.audio.owner" } }
+    let sem = AppleAudioPort.semaphore_create()
+    if sem == 0u64 { fail .Invalid { field: "desktop.audio.apple.semaphore" } }
+    out.sem = sem
+    let (status, queue) = AppleAudioPort.queue_create(apple_audio_format(), sem)
+    if status != 0 || queue == 0u64 {
+        AppleAudioPort.semaphore_release(sem)
+        out.sem = 0u64
+        out.owner = 0u64
+        fail apple_audio_fault("queue", if status != 0 { status } else { -1 })
+    }
+    out.queue = queue
+    let allocated = 0u32
+    let failure = 0i32
+    for i in 0u32..APPLE_AUDIO_BUFFERS {
+        let (code, buffer) = AppleAudioPort.queue_alloc(queue, APPLE_AUDIO_BUFFER_BYTES)
+        if code != 0 || buffer == 0u64 {
+            failure = if code != 0 { code } else { -1 }
+            break
+        }
+        out.buffers[i.to_u64()] = buffer
+        allocated += 1u32
+    }
+    if failure != 0 || allocated != APPLE_AUDIO_BUFFERS {
+        let code = if failure != 0 { failure } else { -1 }
+        let step = 0u32
+        while step < allocated {
+            let index = (allocated - 1u32 - step).to_u64()
+            let _ = AppleAudioPort.queue_free(queue, out.buffers[index])
+            out.buffers[index] = 0u64
+            step += 1u32
+        }
+        let _ = AppleAudioPort.queue_dispose(queue, true)
+        out.queue = 0u64
+        if out.sem != 0u64 {
+            AppleAudioPort.semaphore_release(out.sem)
+            out.sem = 0u64
+        }
+        out.owner = 0u64
+        fail apple_audio_fault("allocate", code)
+    }
+}
+
+priv fn apple_audio_open() -> AppleAudioOutput needs { AppleAudioPort }
+    fails { floki_core.FlokiError } {
+    let out = apple_audio_output()
+    apple_audio_attach(mut out)?
+    out
+}
+
+priv fn apple_audio_close(move out: AppleAudioOutput) needs { AppleAudioPort } {
+    if out.queue != 0u64 {
+        if out.started { let _ = AppleAudioPort.queue_stop(out.queue, true) }
+        let _ = AppleAudioPort.queue_dispose(out.queue, true)
+    }
+    if out.sem != 0u64 { AppleAudioPort.semaphore_release(out.sem) }
+}
+
+priv fn apple_audio_reset(mut out: AppleAudioOutput) needs { AppleAudioPort }
+    fails { floki_core.FlokiError } {
+    apple_audio_check_owner(out)?
+    if out.queue == 0u64 || out.sem == 0u64 { fail .Invalid { field: "desktop.audio.apple.state" } }
+    if out.started {
+        let code = AppleAudioPort.queue_stop(out.queue, true)
+        if code != 0 { fail apple_audio_fault("stop", code) }
+        out.started = false
+    }
+    apple_audio_drain_signals(mut out)
+    apple_audio_clear_slots(mut out)
+    out.ring.head = 0u64
+    out.ring.count = 0u64
+}
+
+priv fn apple_audio_reap(mut out: AppleAudioOutput) needs { AppleAudioPort } {
+    while out.in_flight > 0u32 {
+        if AppleAudioPort.semaphore_wait(out.sem, 0u64) != 0 { break }
+        let slot = out.order[out.order_head.to_u64()].to_u64()
+        out.order_head = (out.order_head + 1u32) % APPLE_AUDIO_BUFFERS
+        out.in_flight -= 1u32
+        out.ready[slot] = true
+    }
+}
+
+priv fn apple_audio_free_slot(out: AppleAudioOutput) -> Option<u32> {
+    for i in 0u32..APPLE_AUDIO_BUFFERS {
+        if out.ready[i.to_u64()] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apple_audio_stage(out: AppleAudioOutput, frames: u64, mut scratch: Vec<f32>) {
+    for i in 0..frames {
+        let from = 2u64 * ((out.ring.head + i) % AUDIO_QUEUE)
+        scratch[2u64 * i] = out.ring.samples[from]
+        scratch[2u64 * i + 1u64] = out.ring.samples[from + 1u64]
+    }
+}
+
+priv fn apple_audio_consume(mut ring: DeskAudioQueue, frames: u64) {
+    ring.head = (ring.head + frames) % AUDIO_QUEUE
+    ring.count -= frames
+}
+
+priv fn apple_audio_pump(mut out: AppleAudioOutput) needs { AppleAudioPort }
+    fails { floki_core.FlokiError } {
+    loop {
+        if out.ring.count == 0u64 { break }
+        let .Some(slot) = apple_audio_free_slot(out) else { break }
+        let frames = std.num.min(AUDIO_PACKET, out.ring.count)
+        apple_audio_stage(out, frames, mut out.scratch)
+        let buffer = out.buffers[slot.to_u64()]
+        let bytes = (frames * APPLE_AUDIO_BYTES_PER_FRAME.to_u64()).to_u32()
+        let samples = out.scratch.view_of()[0..2u64 * frames]
+        if !AppleAudioPort.queue_fill(buffer, samples, frames) {
+            fail .Invalid { field: "desktop.audio.apple.fill" }
+        }
+        let enqueued = AppleAudioPort.queue_enqueue(out.queue, buffer, bytes)
+        if enqueued != 0 { fail apple_audio_fault("enqueue", enqueued) }
+        if !out.started {
+            let code = AppleAudioPort.queue_start(out.queue)
+            if code != 0 {
+                let _ = AppleAudioPort.queue_stop(out.queue, true)
+                apple_audio_drain_signals(mut out)
+                fail apple_audio_fault("start", code)
+            }
+            out.started = true
+        }
+        apple_audio_consume(mut out.ring, frames)
+        out.ready[slot.to_u64()] = false
+        let tail = (out.order_head + out.in_flight) % APPLE_AUDIO_BUFFERS
+        out.order[tail.to_u64()] = slot
+        out.in_flight += 1u32
+    }
+}
+
+priv fn apple_audio_submit(mut out: AppleAudioOutput, samples: [f32]) needs { AppleAudioPort }
+    fails { floki_core.FlokiError } {
+    apple_audio_check_owner(out)?
+    if out.queue == 0u64 || out.sem == 0u64 { fail .Invalid { field: "desktop.audio.apple.state" } }
+    apple_audio_reap(mut out)
+    apple_audio_pump(mut out)?
+    desk_audio_push(mut out.ring, samples)?
+    apple_audio_pump(mut out)?
+}
+
+priv layer LiveAppleAudioPort: AppleAudioPort needs { AppleAudioCalls, std.Unsafe } {
+    fn owner() -> u64 { AppleAudioCalls.thread_self().raw() }
+
+    fn semaphore_create() -> u64 {
+        match AppleAudioCalls.semaphore_create(0i64) {
+            .Some(sem) => sem.raw(),
+            .None => 0u64,
+        }
+    }
+
+    fn semaphore_wait(sem: u64, timeout_ns: u64) -> i64 {
+        AppleAudioCalls.semaphore_wait(std.ffi.Ptr.from_raw<u8>(sem), timeout_ns)
+    }
+
+    fn semaphore_release(sem: u64) {
+        AppleAudioCalls.semaphore_release(std.ffi.Ptr.from_raw<u8>(sem))
+    }
+
+    fn queue_create(fmt: AudioStreamBasicDesc, sem: u64) -> (i32, u64) {
+        let callback = AppleAudioCalls.completed()
+        if callback.is_null() { return (-1i32, 0u64) }
+        let out: Option<std.ffi.Ptr<u8>> = .None
+        let user = std.ffi.MutPtr.from_raw<u8>(sem)
+        let status = AppleAudioCalls.queue_new(
+            fmt, callback, .Some(user), .None, .None, 0u32, mut out,
+        )
+        if status != 0 { return (status, 0u64) }
+        match out {
+            .Some(queue) => (0i32, queue.raw()),
+            .None => (-1i32, 0u64),
+        }
+    }
+
+    fn queue_alloc(queue: u64, byte_length: u32) -> (i32, u64) {
+        let out: Option<std.ffi.MutPtr<u8>> = .None
+        let status = AppleAudioCalls.queue_allocate(
+            std.ffi.Ptr.from_raw<u8>(queue), byte_length, mut out,
+        )
+        if status != 0 { return (status, 0u64) }
+        match out {
+            .Some(buffer) => (0i32, buffer.raw()),
+            .None => (-1i32, 0u64),
+        }
+    }
+
+    fn queue_fill(buffer: u64, samples: [f32], frames: u64) -> bool {
+        if frames == 0u64 || frames > AUDIO_PACKET || samples.len != 2u64 * frames { return false }
+        let bytes = frames * APPLE_AUDIO_BYTES_PER_FRAME.to_u64()
+        if bytes > std.u32.MAX.to_u64() { return false }
+        let header = std.ffi.Ptr.from_raw<AudioQueueBufferHdr>(buffer).read()
+        if header.capacity < bytes.to_u32() || header.audio_data.is_null() { return false }
+        let data = std.ffi.MutPtr.from_raw<f32>(header.audio_data.raw())
+        for i in 0..samples.len { data.write_at(i, samples[i]) }
+        let size = std.ffi.MutPtr.from_raw<u32>(buffer + 16u64)
+        size.write(bytes.to_u32())
+        true
+    }
+
+    fn queue_enqueue(queue: u64, buffer: u64, byte_length: u32) -> i32 {
+        let _ = byte_length
+        AppleAudioCalls.queue_enqueue(
+            std.ffi.Ptr.from_raw<u8>(queue), std.ffi.MutPtr.from_raw<u8>(buffer), 0u32, .None,
+        )
+    }
+
+    fn queue_start(queue: u64) -> i32 {
+        AppleAudioCalls.queue_start(std.ffi.Ptr.from_raw<u8>(queue), .None)
+    }
+
+    fn queue_stop(queue: u64, immediate: bool) -> i32 {
+        AppleAudioCalls.queue_stop(std.ffi.Ptr.from_raw<u8>(queue), if immediate { 1u8 } else { 0u8 })
+    }
+
+    fn queue_dispose(queue: u64, immediate: bool) -> i32 {
+        AppleAudioCalls.queue_dispose(
+            std.ffi.Ptr.from_raw<u8>(queue), if immediate { 1u8 } else { 0u8 },
+        )
+    }
+
+    fn queue_free(queue: u64, buffer: u64) -> i32 {
+        AppleAudioCalls.queue_free(
+            std.ffi.Ptr.from_raw<u8>(queue), std.ffi.MutPtr.from_raw<u8>(buffer),
+        )
+    }
+}
+
+priv fn apple_audio_open_live() -> AppleAudioOutput needs { AppleAudioCalls, std.Unsafe }
+    fails { floki_core.FlokiError } {
+    if std.os.target() is .MacOs {
+        return provide { LiveAppleAudioPort } { apple_audio_open()? }
+    }
+    fail .Unsupported { feature: "desktop.audio.apple" }
+}
