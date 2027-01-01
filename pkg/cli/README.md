@@ -224,6 +224,10 @@ Run `floki proof replay escape --plan-sha256 SHA256` using that value in place o
 
 Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
+## Sparse continuum tests
+
+The [native device checks](continuum/device_tests.blood) exercise sparse liquid, solid and combustion endpoints outside the E01 and E02 catalog. With device access, run `blood --frozen --read-only-store test --release --engine native --show-output pkg/cli/continuum/device_tests.blood` after the frozen workspace check. On a CPU-only host, use `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/continuum` for the [plan controls](continuum/fixtures_tests.blood), [analytic transfer checks](continuum/oracle_tests.blood), [independent pressure solve](continuum/pressure_tests.blood) and [reverse transport](continuum/transport_tests.blood). The [continuum guide](../continuum/README.md#resident-sparse-continuum) describes field units, tolerances and the fixed allocation limits. Device failure controls require the matching [fault bits](../gpu/README.md) for missing support, overflow and excessive outgoing flux.
+
 ## Verify the swept collision query
 
 The [independent checks](swept/evidence_tests.blood) compare device pairs with an exhaustive search over 257 swept boxes and an analytic set of 50,001 pairs among 100,003 bodies. They compare safe fractions against a double-precision reference and known crossings, sample 513 points per trajectory, and reject corrupted readbacks with recomputed digests. The [hardware test](swept/device_tests.blood) also submits initial penetration and pair overflow. Both submissions must be rejected during readback.

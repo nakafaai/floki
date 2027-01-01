@@ -1,0 +1,136 @@
+namespace floki_continuum
+
+// Upwind finite-volume fluxes share one face speed. Tracers and excess
+// heat move conservatively. Only an exposed upper face can vent material.
+priv const GAS_TRANSPORT: str = """
+struct Gas {
+    uint tick, id;
+    float fuel, smoke, heat, vx, vy, vz;
+    float burned, vented, soot, red, green, blue, soot_out, heat_out;
+};
+#ifdef FLOKI_METAL
+#define GAS device Gas* gas [[buffer(6)]]
+#define ADVECTED device Gas* advected [[buffer(8)]]
+#define CURL device float4* curls [[buffer(9)]]
+#define TRANSPORT kernel void sparse_transport(TILES, GAS, FAULTS, ADVECTED, INDEX)
+#define VORTICITY kernel void sparse_curl(TILES, ADVECTED, CURL, INDEX)
+#define REACT kernel void sparse_react(TILES, GAS, FAULTS, ADVECTED, CURL, INDEX)
+#else
+RWStructuredBuffer<Gas> gas : register(u0);
+RWStructuredBuffer<Gas> advected : register(u2);
+RWStructuredBuffer<float4> curls : register(u3);
+#define TRANSPORT ENTRY(sparse_transport)
+#define VORTICITY ENTRY(sparse_curl)
+#define REACT ENTRY(sparse_react)
+#endif
+
+float4 tracers(Gas c) { return float4(c.fuel,c.smoke,c.heat,c.soot); }
+float3 motion(Gas c) { return float3(c.vx,c.vy,c.vz); }
+
+// A hardware reciprocal can round a flux one ulp high on every face.
+// Recover the division remainder before adding the shared amount.
+float4 face_amount(float4 donor, float speed, float interval) {
+    float4 rate = donor * speed;
+    float4 amount = rate / interval;
+#ifdef FLOKI_METAL
+    float4 remainder = fma(-amount, float4(interval), rate);
+#else
+    precise float4 remainder = rate - amount * interval;
+#endif
+    return amount + remainder / interval;
+}
+
+TRANSPORT {
+    Gas c = gas[i];
+    Tile t = tiles[i/512u];
+    float3 v = motion(c), dv = float3(0,0,0);
+    float4 incoming = float4(0,0,0,0), sent = float4(0,0,0,0);
+    float interval = 240.0f * t.dx;
+    float outgoing = 0.0f;
+    for (uint face = 0u; face < 6u; ++face) {
+        uint j = adjacent(t,i,8u,face);
+        if (j == ABSENT) {
+            if (face == 3u && v.y > 0.0f) {
+                float4 loss = face_amount(tracers(c), v.y, interval);
+                sent += loss;
+                c.vented += loss.x + loss.y;
+                c.soot_out += loss.w;
+                c.heat_out += loss.z;
+                outgoing += v.y / interval;
+            }
+            continue;
+        }
+        Gas other = gas[j];
+        float3 u = motion(other);
+        uint a = face / 2u;
+        float orient = (face & 1u) != 0u ? 0.5f : -0.5f;
+        // Both neighbors evaluate the same donor quantity. Subtract
+        // exactly what the other cell receives, including across tiles.
+        float speed = orient * (v[a] + u[a]);
+        if (speed > 0.0f) {
+            outgoing += speed / interval;
+            sent += face_amount(tracers(c), speed, interval);
+        } else {
+            incoming += face_amount(tracers(other), -speed, interval);
+            dv += (-speed / interval) * (u - v);
+        }
+    }
+    if (!isfinite(outgoing) || outgoing > 1.0f) { REJECT(16u); advected[i] = c; return; }
+    float4 next = (tracers(c) - sent) + incoming;
+    c.fuel = next.x; c.smoke = next.y; c.heat = next.z; c.soot = next.w;
+    c.vx += dv.x; c.vy += dv.y; c.vz += dv.z;
+    advected[i] = c;
+}
+
+VORTICITY {
+    Tile t = tiles[i/512u];
+    float3 omega = float3(0,0,0);
+    for (uint face = 0u; face < 6u; ++face) {
+        uint j = adjacent(t,i,8u,face);
+        float3 normal = float3(0,0,0);
+        normal[face/2u] = (face & 1u) != 0u ? 1.0f : -1.0f;
+        uint sample_id = j == ABSENT ? i : j;
+        omega += cross(normal, motion(advected[sample_id]));
+    }
+    omega *= 0.5f / t.dx;
+    curls[i] = float4(omega,length(omega));
+}
+"""
+
+priv const GAS_REACTION: str = """
+// Relative Planck radiance at 610, 550 and 465 nm, scaled against
+// 550 nm at 2000 K. Smoke is the total product, soot its absorptive part.
+float radiance(float nm, float temperature) {
+    float q = 550.0f / nm;
+    float exponent = min(80.0f, 14387768.77f / (nm * temperature));
+    return q*q*q*q*q * (exp(14387768.77f / 1100000.0f) - 1.0f) / (exp(exponent) - 1.0f);
+}
+
+REACT {
+    Tile t = tiles[i/512u];
+    Gas c = advected[i];
+    float3 gradient = float3(0,0,0);
+    for (uint face = 0u; face < 6u; ++face) {
+        uint j = adjacent(t,i,8u,face);
+        gradient[face/2u] += ((face & 1u) != 0u ? 1.0f : -1.0f) * curls[j == ABSENT ? i : j].w;
+    }
+    float3 v = motion(c);
+    float norm = length(gradient);
+    if (norm > 1.0e-6f) v += DT * 2.5f * t.dx * cross(gradient/norm, curls[i].xyz);
+    float burn = c.heat >= 150.0f ? min(c.fuel, 8.0f * DT * c.fuel) : 0.0f;
+    c.fuel -= burn;
+    c.burned += burn;
+    c.smoke += burn;
+    c.soot += burn * 0.6f;
+    c.heat += burn * 1800.0f;
+    v.y += DT * (0.08f * c.heat - 0.025f * c.smoke);
+    c.vx = v.x; c.vy = v.y; c.vz = v.z;
+    float kelvin = 300.0f + c.heat;
+    c.red = c.soot * radiance(610.0f,kelvin);
+    c.green = c.soot * radiance(550.0f,kelvin);
+    c.blue = c.soot * radiance(465.0f,kelvin);
+    if (!all(isfinite(tracers(c))) || !all(isfinite(v)) || kelvin > 10000.0f) { REJECT(32u); }
+    c.tick++;
+    gas[i] = c;
+}
+"""
