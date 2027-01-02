@@ -48,6 +48,8 @@
 | `1..9`, Up/Down or D-Pad, Enter/A, Backspace/B | Story choice select, move highlight, confirm, cancel |
 | Raw mouse lock or right stick | First-person look (`DesktopEvent.RawLook`) |
 
+`fps_controls_step` ignores UI-only `DesktopEvent` variants (`MousePos`, `MouseWheel`, `MouseButton`, `TextChar`) cleanly while preserving FPS key and look handling.
+
 ## Verification
 
 ```sh

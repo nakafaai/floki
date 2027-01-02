@@ -1,0 +1,359 @@
+/// Cross-OS interactive desktop UI bridge translating `floki_gpu.DesktopEvent`
+/// and `floki_gpu.DesktopPad` into `floki_hud.UiInputState` with zero steady-state
+/// heap allocations, driving `floki_hud.StandardGameMenus` (Esc Pause Menu,
+/// Settings sliders -> `floki_audio.RealtimeAudioMixer`, Alt+Enter borderless
+/// fullscreen toggle, cursor lock/unlock transitions, and explicit QuitToDesktop).
+namespace floki_cli
+
+/// Per-frame state summary emitted by `DesktopUiBridge.step_frame`.
+@derive(Eq)
+priv struct DesktopUiStepResult {
+    priv should_exit: bool = false
+    priv paused: bool = false
+    priv cursor_mode: floki_gpu.CursorMode = .LockedConfined
+    priv cursor_shape: floki_gpu.CursorShape = .Arrow
+    priv fullscreen_mode: floki_gpu.FullscreenMode = .Windowed
+    priv fullscreen_changed: bool = false
+    priv cursor_changed: bool = false
+    priv action: floki_hud.MenuAction = .Idle
+    priv audio_commands_pushed: u32 = 0
+}
+
+/// Edge-tracking flags for modifier keys and gamepad Start pause trigger.
+@derive(Copy, Eq)
+priv struct DesktopUiEdgeState {
+    priv prev_pad_start: bool = false
+    priv shift_held: bool = false
+}
+
+/// Interactive desktop UI bridge coordinating OS events, gamepad input,
+/// `StandardGameMenus`, `DesktopWindowControl`, and live audio mixer bus gains.
+priv struct DesktopUiBridge {
+    priv ui_input: floki_hud.UiInputState
+    priv menus: floki_hud.StandardGameMenus
+    priv arena: floki_hud.UiLayoutArena
+    priv ctx: floki_hud.UiContext
+    priv batch: floki_hud.UiDrawBatch
+    priv atlas: floki_hud.MsdfAtlas
+    priv window_control: floki_gpu.DesktopWindowControl
+    priv hotplug: floki_gpu.GamepadHotplugTracker = floki_gpu.GamepadHotplugTracker.new()
+    priv prev_gamepad: floki_hud.UiGamepadState = floki_hud.UiGamepadState {}
+    priv edges: DesktopUiEdgeState = DesktopUiEdgeState {}
+    priv gameplay_cursor_mode: floki_gpu.CursorMode = .LockedConfined
+    priv deadzone: floki_gpu.StickDeadzoneConfig = floki_gpu.StickDeadzoneConfig {}
+}
+
+priv fn desktop_ui_bridge_new(
+    game_title: str,
+    extent: floki_core.Extent,
+    start_playing: bool,
+) -> DesktopUiBridge fails { floki_core.FlokiError } {
+    let w = if extent.width > 0 { extent.width } else { 1280u32 }
+    let h = if extent.height > 0 { extent.height } else { 720u32 }
+    let vp = floki_hud.ViewportSpec { width_px: w.to_f64(), height_px: h.to_f64(), dpi_scale: 1.0 }
+    let menus = floki_hud.StandardGameMenus.new(game_title, false)
+    let ctrl = floki_gpu.DesktopWindowControl.new(game_title)
+    if start_playing {
+        menus.screen = .Playing
+        ctrl.set_cursor_mode(.LockedConfined)
+    } else {
+        menus.screen = .Title
+        ctrl.set_cursor_mode(.Visible)
+    }
+    DesktopUiBridge {
+        ui_input: floki_hud.UiInputState.new(),
+        menus: move menus,
+        arena: floki_hud.UiLayoutArena.new(128),
+        ctx: floki_hud.UiContext.new(64),
+        batch: floki_hud.UiDrawBatch.new(vp, 512)?,
+        atlas: floki_hud.MsdfAtlas.basic_latin(1),
+        window_control: move ctrl,
+    }
+}
+
+priv fn desktop_pad_kind_to_ui(kind: floki_gpu.DesktopPadKind) -> floki_hud.InputDeviceKind {
+    match kind {
+        .Xbox => .Xbox,
+        .PlayStation => .PlayStation,
+        .SteamDeck => .SteamDeck,
+        .Generic => .Xbox,
+    }
+}
+
+priv fn desktop_window_mode_to_fullscreen(mode: floki_hud.WindowMode) -> floki_gpu.FullscreenMode {
+    match mode {
+        .Windowed => .Windowed,
+        .Borderless => .Borderless,
+        .Fullscreen => .Exclusive,
+    }
+}
+
+/// Convert one `DesktopPad` snapshot into a `floki_hud.UiGamepadState` using radial
+/// deadzone normalization (zero heap allocations).
+priv fn desktop_pad_to_ui_gamepad(
+    pad: floki_gpu.DesktopPad,
+    cfg: floki_gpu.StickDeadzoneConfig,
+) -> floki_hud.UiGamepadState {
+    if !pad.connected {
+        return floki_hud.UiGamepadState { device_hint: desktop_pad_kind_to_ui(pad.device_kind) }
+    }
+    let left = pad.left_stick_normalized(cfg)
+    // DesktopPad Z is up-positive; UiGamepadState stick_y is down-positive (-1 up, +1 down).
+    floki_hud.UiGamepadState {
+        dpad_up: (pad.buttons & floki_gpu.PAD_MASK_DPAD_UP) != 0,
+        dpad_down: (pad.buttons & floki_gpu.PAD_MASK_DPAD_DOWN) != 0,
+        dpad_left: (pad.buttons & floki_gpu.PAD_MASK_DPAD_LEFT) != 0,
+        dpad_right: (pad.buttons & floki_gpu.PAD_MASK_DPAD_RIGHT) != 0,
+        stick_x: left.x,
+        stick_y: -left.y,
+        button_a: (pad.buttons & floki_gpu.PAD_MASK_A) != 0,
+        button_b: (pad.buttons & floki_gpu.PAD_MASK_B) != 0,
+        device_hint: desktop_pad_kind_to_ui(pad.device_kind),
+    }
+}
+
+/// Translate a frame's `DesktopEvent` slice and optional `DesktopPad` into a pre-allocated
+/// `floki_hud.UiInputState` with strictly zero heap allocations in steady state.
+/// Returns `true` if `Alt+Enter` toggled the fullscreen mode during this batch.
+priv fn translate_desktop_events_to_ui(
+    events: [floki_gpu.DesktopEvent],
+    pad: Option<floki_gpu.DesktopPad>,
+    deadzone: floki_gpu.StickDeadzoneConfig,
+    mut ui_input: floki_hud.UiInputState,
+    mut control: floki_gpu.DesktopWindowControl,
+    mut hotplug: floki_gpu.GamepadHotplugTracker,
+    mut prev_gamepad: floki_hud.UiGamepadState,
+    mut edges: DesktopUiEdgeState,
+) -> bool {
+    ui_input.clear_frame_edges()
+    let fullscreen_toggled = false
+
+    for event in events {
+        match event {
+            .Key { code, down } => {
+                if code == 0x10 {
+                    edges.shift_held = down
+                }
+                if control.on_key_for_fullscreen(code, down).is_some() {
+                    fullscreen_toggled = true
+                    continue
+                }
+                if !down { continue }
+                match code {
+                    0x26 => ui_input.press_nav(.Up),
+                    0x28 => ui_input.press_nav(.Down),
+                    0x25 => ui_input.press_nav(.Left),
+                    0x27 => ui_input.press_nav(.Right),
+                    0x09 => {
+                        if edges.shift_held { ui_input.press_nav(.ShiftTab) } else { ui_input.press_nav(.Tab) }
+                    },
+                    0x0d => ui_input.press_nav(.Confirm),
+                    0x1b => ui_input.press_nav(.Cancel),
+                    0x08 => ui_input.press_nav(.Backspace),
+                    0x2e => ui_input.press_nav(.Delete),
+                    _ => {},
+                }
+            },
+            .MousePos { x, y } => ui_input.set_pointer(x.to_f64(), y.to_f64()),
+            .MouseWheel { dx, dy } => ui_input.add_wheel(dx.to_f64() / 120.0, dy.to_f64() / 120.0),
+            .MouseButton { button, down } => match button {
+                .Left => ui_input.set_mouse_button(.Left, down),
+                .Right => ui_input.set_mouse_button(.Right, down),
+                .Middle => ui_input.set_mouse_button(.Middle, down),
+                .XButton1 | .XButton2 => {},
+            },
+            .TextChar { codepoint } => {
+                if ui_input.text_chars.len() < 16 {
+                    ui_input.push_text_char(codepoint)
+                }
+            },
+            .Look | .RawLook => {},
+        }
+    }
+
+    let _ = hotplug.update(pad)
+    match pad {
+        .Some(p) if p.connected => {
+            let next_gp = desktop_pad_to_ui_gamepad(p, deadzone)
+            ui_input.apply_gamepad(prev_gamepad, next_gp)
+            let start_now = (p.buttons & floki_gpu.PAD_MASK_START) != 0
+            if start_now && !edges.prev_pad_start {
+                ui_input.nav_cancel = true
+            }
+            edges.prev_pad_start = start_now
+            prev_gamepad = next_gp
+        },
+        _ => {
+            let idle = floki_hud.UiGamepadState {}
+            prev_gamepad = idle
+            edges.prev_pad_start = false
+            ui_input.gamepad = idle
+        },
+    }
+
+    fullscreen_toggled
+}
+
+/// Push `floki_hud.AudioSettings` bus percentages (`0..=100`) into a live
+/// `floki_audio.RealtimeAudioMixer` via `AudioCommand.SetBusGain`.
+priv fn push_audio_settings_to_mixer(
+    mut mixer: floki_audio.RealtimeAudioMixer,
+    settings: floki_hud.AudioSettings,
+) -> u32 {
+    let pushed: u32 = 0
+    let pairs: [(floki_audio.MixerBus, u8); 4] = [
+        (.Master, settings.master_pct),
+        (.Sfx, settings.sfx_pct),
+        (.Music, settings.music_pct),
+        (.Voice, settings.voice_pct),
+    ]
+    for (bus, pct) in pairs {
+        let clamped = if pct > 100 { 100u8 } else { pct }
+        let gain = clamped.to_f32() / 100.0
+        if mixer.try_enqueue(.SetBusGain { bus, gain, ramp_samples: 240 }) {
+            pushed += 1
+        }
+    }
+    pushed
+}
+
+priv fn desktop_ui_is_paused(bridge: DesktopUiBridge) -> bool {
+    bridge.menus.screen != .Playing
+}
+
+priv fn desktop_ui_screen(bridge: DesktopUiBridge) -> floki_hud.GameScreen {
+    bridge.menus.screen
+}
+
+priv fn desktop_ui_cursor_mode(bridge: DesktopUiBridge) -> floki_gpu.CursorMode {
+    bridge.window_control.cursor_mode()
+}
+
+priv fn desktop_ui_fullscreen_mode(bridge: DesktopUiBridge) -> floki_gpu.FullscreenMode {
+    bridge.window_control.fullscreen_mode()
+}
+
+priv fn desktop_ui_window_title(bridge: DesktopUiBridge) -> view str {
+    bridge.window_control.title()
+}
+
+priv fn desktop_ui_request_quit(mut bridge: DesktopUiBridge) {
+    bridge.window_control.request_quit()
+}
+
+/// Step one interactive desktop frame without an attached audio mixer.
+priv fn desktop_ui_step_frame(
+    mut bridge: DesktopUiBridge,
+    input: floki_gpu.DesktopInput,
+) -> DesktopUiStepResult fails { floki_core.FlokiError } {
+    desktop_ui_step_core(mut bridge, input, .None)?
+}
+
+/// Step one interactive desktop frame, pushing any live `ApplyAudioSettings` updates
+/// directly into `mixer`.
+priv fn desktop_ui_step_frame_with_mixer(
+    mut bridge: DesktopUiBridge,
+    input: floki_gpu.DesktopInput,
+    mut mixer: floki_audio.RealtimeAudioMixer,
+) -> DesktopUiStepResult fails { floki_core.FlokiError } {
+    let result = desktop_ui_step_core(mut bridge, input, .None)?
+    if result.action is .ApplyAudioSettings(settings) {
+        result.audio_commands_pushed = push_audio_settings_to_mixer(mut mixer, settings)
+    }
+    move result
+}
+
+priv fn desktop_ui_step_core(
+    mut bridge: DesktopUiBridge,
+    input: floki_gpu.DesktopInput,
+    dpi_override: Option<f32>,
+) -> DesktopUiStepResult fails { floki_core.FlokiError } {
+    let prev_cursor = bridge.window_control.cursor_mode()
+    let prev_fs = bridge.window_control.fullscreen_mode()
+
+    if input.closed || bridge.window_control.is_quit_requested() {
+        bridge.window_control.request_quit()
+        bridge.window_control.set_cursor_mode(.Visible)
+        return DesktopUiStepResult {
+            should_exit: true,
+            paused: true,
+            cursor_mode: .Visible,
+            cursor_shape: bridge.window_control.cursor_shape(),
+            fullscreen_mode: bridge.window_control.fullscreen_mode(),
+            cursor_changed: prev_cursor != .Visible,
+        }
+    }
+
+    if !input.focused || input.extent.width == 0 || input.extent.height == 0 {
+        bridge.window_control.reset_modifiers()
+        bridge.edges.shift_held = false
+        bridge.ui_input.clear_frame_edges()
+        bridge.window_control.set_cursor_mode(.Visible)
+        return DesktopUiStepResult {
+            should_exit: false,
+            paused: bridge.menus.screen != .Playing,
+            cursor_mode: .Visible,
+            cursor_shape: bridge.window_control.cursor_shape(),
+            fullscreen_mode: bridge.window_control.fullscreen_mode(),
+            cursor_changed: prev_cursor != .Visible,
+        }
+    }
+
+    if dpi_override is .Some(dpi) {
+        bridge.window_control.set_dpi_scale(dpi)?
+    }
+
+    let fs_toggled = translate_desktop_events_to_ui(
+        input.events.view_of(),
+        input.pad,
+        bridge.deadzone,
+        mut bridge.ui_input,
+        mut bridge.window_control,
+        mut bridge.hotplug,
+        mut bridge.prev_gamepad,
+        mut bridge.edges,
+    )
+
+    let vp = floki_hud.ViewportSpec {
+        width_px: input.extent.width.to_f64(),
+        height_px: input.extent.height.to_f64(),
+        dpi_scale: bridge.window_control.dpi_scale().to_f64(),
+    }
+
+    let action = bridge.menus.step_and_render(
+        mut bridge.arena,
+        mut bridge.ctx,
+        mut bridge.batch,
+        bridge.ui_input,
+        bridge.atlas,
+        vp,
+    )?
+
+    match action {
+        .QuitToDesktop => {
+            bridge.window_control.request_quit()
+        },
+        .ApplyDisplaySettings(disp) => {
+            bridge.window_control.set_fullscreen_mode(desktop_window_mode_to_fullscreen(disp.window_mode))
+        },
+        _ => {},
+    }
+
+    let paused = bridge.menus.screen != .Playing
+    let target_cursor: floki_gpu.CursorMode = if paused { .Visible } else { bridge.gameplay_cursor_mode }
+    bridge.window_control.set_cursor_mode(target_cursor)
+    let target_shape: floki_gpu.CursorShape = if paused { .Arrow } else { .Crosshair }
+    bridge.window_control.set_cursor_shape(target_shape)
+
+    let next_fs = bridge.window_control.fullscreen_mode()
+    DesktopUiStepResult {
+        should_exit: bridge.window_control.is_quit_requested(),
+        paused,
+        cursor_mode: target_cursor,
+        cursor_shape: target_shape,
+        fullscreen_mode: next_fs,
+        fullscreen_changed: fs_toggled || next_fs != prev_fs,
+        cursor_changed: target_cursor != prev_cursor,
+        action: move action,
+    }
+}
