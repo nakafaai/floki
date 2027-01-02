@@ -30,7 +30,7 @@ floki film build .
 out/film.exe --lint
 ```
 
-`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for all four Git dependencies in `show/package.blood`. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own pin](film/scaffold.blood).
+`film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for all four Git dependencies in `show/package.blood`. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own `FILM_SDK_REV` pin](film/scaffold.blood) (`93febfa89735ca615375d70cc3b49de3c0d44a0c`).
 
 Use the CLI that created the project to reproduce a build. To adopt a newer SDK, create a fresh starter with the new CLI, copy only the authored show sources and tests into `show/`, then generate a new lock and run the checks above. The show keeps `caps: []` and has no FFI grants.
 
@@ -220,7 +220,7 @@ floki game plan .
 floki game play .
 ```
 
-The [starter](game/scaffold.blood) pins all Floki dependencies to the same commit and prints it as `revision`. To select another reviewed commit with compatible title and player APIs, use `floki game new DIR --floki-rev COMMIT`. Supply the full 40-character lowercase hexadecimal commit ID. Branches, tags and abbreviated IDs are rejected. Review and commit the generated `package.lock`.
+The [starter](game/scaffold.blood) pins all Floki dependencies to the default `GAME_NEW_DEFAULT_REV` commit (`93febfa89735ca615375d70cc3b49de3c0d44a0c`) and prints it as `revision`. To select another reviewed commit with compatible title and player APIs, use `floki game new DIR --floki-rev COMMIT`. Supply the full 40-character lowercase hexadecimal commit ID. Branches, tags and abbreviated IDs are rejected. Review and commit the generated `package.lock`.
 
 At the text prompt, type `1 1` to move right or `1 -1` to move left. An empty line advances one tick without an action. Type `quit` or send EOF to stop.
 
