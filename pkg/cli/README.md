@@ -49,6 +49,20 @@ Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/bloo
 `film verify|render|deliver DIR ...` spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver` to `--verify`/`--render`/`--deliver`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify` and `--deliver`. Device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--render` requires `--enable-hardware INDEX` and `--deliver` requires `--enable-hardware INDEX` on Windows x64 NVIDIA NVENC hardware, encodes and muxes the requested codec at the requested GOP and QP into a new output directory, and verifies the written movies and records. `--verify --deliver DIR` verifies a delivery directory offline. See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
 
+## Make a fast-start MP4 from an approved MOV
+
+Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-256 from the approved MOV receipt. Keep the receipt separate from the candidate. Replace `SHA256` with that digest. This offline command needs neither the film project nor a device.
+
+```sh
+floki film remux h264.mov --input-sha256 SHA256 --out clip.mp4
+```
+
+Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one MOV handle open, streams the [verified AVC and stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial`, syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+
+Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `width`, `height`, `fps`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
+
+Exit 2 indicates invalid arguments. Exit 1 indicates a media, file or reporting error. If writing the report fails after publication, the verified MP4 remains in place. After an interruption inspect any existing files before retrying with a fresh name.
+
 ## Inspect, check and map an edit list
 
 The CPU edit commands read canonical `floki_cinema` edit-list JSON without a GPU, media file or world file:
@@ -266,6 +280,22 @@ The [CLI entry](cli.blood) selects native services by mode. Readback supplies gr
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
 The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
+
+For a [3D title](../player/README.md#send-an-indexed-scene), the same
+`--readback` route draws indexed meshes with depth and directional shadows
+before the rectangular overlays and HUD. The [canvas adapter](game/presentation/geometry.blood)
+builds the camera and shadow projections from the validated frame.
+`canvas_sha256` includes the scene digest when present.
+
+Run the [room probes](game/presentation/parity_tests.blood) without a device
+using `blood --frozen test pkg/cli/game/presentation --engine native --skip-tag hardware`.
+The fixture moves a cooked wall from 2 m to 4 m and replays the same actions
+to check capsule contact, depth, a door pose and shadow visibility.
+On a reserved Windows adapter, use
+`blood --frozen test pkg/cli/game/presentation/parity_tests.blood --engine native --tag hardware --show-output`.
+It prints adapter IDs and four readback hashes. Each frame checks nine
+interior pixel centres against the [CPU reference](game/presentation/oracle_tests.blood)
+within two RGBA8 codes per RGB channel, then checks the overlay and HUD.
 
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
