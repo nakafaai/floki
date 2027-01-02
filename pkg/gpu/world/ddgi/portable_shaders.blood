@@ -1,0 +1,270 @@
+/// Portable WGSL / SPIR-V-ready DDGI (Majercik et al., JCGT 2019) compute and
+/// `sample_ddgi_irradiance` shader suite matching the exact 64 B `DdgiVolumeDesc`,
+/// 32 B `DdgiPassParams`, 32 B `DdgiProbeStateRecord`, and 32 B `DdgiRaySample` ABI.
+namespace floki_gpu
+
+/// Complete WGSL / SPIR-V-ready DDGI compute and sampling shader suite.
+pub fn gpu_ddgi_wgsl_source() -> str {
+    """
+struct DdgiVolumeDesc {
+    origin_hysteresis: vec4<f32>,
+    spacing_normal_bias: vec4<f32>,
+    probe_counts_view_bias: vec4<u32>,
+    scroll_rays_flags: vec4<i32>,
+};
+
+struct DdgiPassParams {
+    inv_spacing_gamma: vec4<f32>,
+    reloc_back_front_frame: vec4<f32>,
+};
+
+struct DdgiProbeStateRecord {
+    reloc_state: vec4<f32>,
+    ratios_dists_epoch: vec4<f32>,
+};
+
+struct DdgiRaySample {
+    radiance_dist: vec4<f32>,
+    dir_flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> gDdgi: DdgiVolumeDesc;
+@group(0) @binding(1) var<uniform> gDdgiParams: DdgiPassParams;
+@group(0) @binding(2) var<storage, read> gDdgiRays: array<DdgiRaySample>;
+@group(0) @binding(3) var<storage, read_write> gDdgiStates: array<DdgiProbeStateRecord>;
+@group(0) @binding(4) var gDdgiIrradTex: texture_2d<f32>;
+@group(0) @binding(5) var gDdgiVisTex: texture_2d<f32>;
+@group(0) @binding(6) var gDdgiIrradOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var gDdgiVisOut: texture_storage_2d<rg32float, write>;
+@group(0) @binding(8) var gDdgiLinearSamp: sampler;
+
+fn ddgi_sign_not_zero(v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(select(-1.0, 1.0, v.x >= 0.0), select(-1.0, 1.0, v.y >= 0.0));
+}
+
+fn ddgi_oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    var p = n.xy / max(l1, 1e-7);
+    if (n.z < 0.0) {
+        p = (vec2<f32>(1.0, 1.0) - abs(p.yx)) * ddgi_sign_not_zero(p);
+    }
+    return p;
+}
+
+fn ddgi_oct_decode(oct: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(oct.x, oct.y, 1.0 - abs(oct.x) - abs(oct.y));
+    let t = max(-v.z, 0.0);
+    v.x = v.x + select(t, -t, v.x >= 0.0);
+    v.y = v.y + select(t, -t, v.y >= 0.0);
+    return normalize(v);
+}
+
+fn ddgi_wrap_i32(c: i32, n: u32) -> u32 {
+    let ni = i32(n);
+    let r = c % ni;
+    return u32(select(r, r + ni, r < 0));
+}
+
+fn ddgi_toroidal_coord(gc: vec3<u32>) -> vec3<u32> {
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    let so = gDdgi.scroll_rays_flags.xyz;
+    return vec3<u32>(
+        ddgi_wrap_i32(i32(gc.x) + so.x, pc.x),
+        ddgi_wrap_i32(i32(gc.y) + so.y, pc.y),
+        ddgi_wrap_i32(i32(gc.z) + so.z, pc.z),
+    );
+}
+
+fn ddgi_probe_index(phys: vec3<u32>) -> u32 {
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    return phys.y * (pc.x * pc.z) + phys.z * pc.x + phys.x;
+}
+
+fn ddgi_atlas_origin(pidx: u32, tile_texels: u32) -> vec2<u32> {
+    let cols = gDdgi.probe_counts_view_bias.x * gDdgi.probe_counts_view_bias.z;
+    return vec2<u32>((pidx % cols) * tile_texels, (pidx / cols) * tile_texels);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_ddgi_update_irradiance(
+    @builtin(workgroup_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) gtid: vec3<u32>,
+) {
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    let cols = pc.x * pc.z;
+    let pidx = gid.x + gid.y * cols;
+    if (pidx >= pc.x * pc.y * pc.z) { return; }
+    let st = gDdgiStates[pidx];
+    if (bitcast<u32>(st.reloc_state.w) == 1u) { return; }
+
+    let tdir = ddgi_oct_decode(((vec2<f32>(gtid.xy) + 0.5) / 8.0) * 2.0 - 1.0);
+    let rcount = bitcast<u32>(gDdgi.scroll_rays_flags.w) & 0xffffu;
+    let base = pidx * rcount;
+    var acc = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var r = 0u; r < rcount; r = r + 1u) {
+        let s = gDdgiRays[base + r];
+        let fl = bitcast<u32>(s.dir_flags.w);
+        if ((fl & 1u) != 0u || s.radiance_dist.w < 0.0) { continue; }
+        let w = max(dot(tdir, s.dir_flags.xyz), 0.0);
+        if (w > 1e-4) { acc = acc + s.radiance_dist.xyz * w; wsum = wsum + w; }
+    }
+    let inv_g = 1.0 / max(gDdgiParams.inv_spacing_gamma.w, 1.0);
+    let raw = select(vec3<f32>(0.0), acc / wsum, wsum > 1e-5);
+    let res = pow(max(raw, vec3<f32>(0.0)), vec3<f32>(inv_g));
+    let px = vec2<i32>(ddgi_atlas_origin(pidx, 10u) + vec2<u32>(1u, 1u) + gtid.xy);
+    let epoch = bitcast<u32>(st.ratios_dists_epoch.w);
+    let frame_idx = bitcast<u32>(gDdgiParams.reloc_back_front_frame.w);
+    let hyst = select(gDdgi.origin_hysteresis.w, 0.0, epoch == frame_idx);
+    let prev = textureLoad(gDdgiIrradTex, px, 0).rgb;
+    textureStore(gDdgiIrradOut, px, vec4<f32>(mix(res, prev, hyst), 1.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_ddgi_update_visibility(
+    @builtin(workgroup_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) gtid: vec3<u32>,
+) {
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    let cols = pc.x * pc.z;
+    let pidx = gid.x + gid.y * cols;
+    if (pidx >= pc.x * pc.y * pc.z) { return; }
+    let st = gDdgiStates[pidx];
+    if (bitcast<u32>(st.reloc_state.w) == 1u) { return; }
+
+    let tdir = ddgi_oct_decode(((vec2<f32>(gtid.xy) + 0.5) / 16.0) * 2.0 - 1.0);
+    let rcount = bitcast<u32>(gDdgi.scroll_rays_flags.w) & 0xffffu;
+    let base = pidx * rcount;
+    let max_d = length(gDdgi.spacing_normal_bias.xyz) * 1.5;
+    var mom = vec2<f32>(0.0);
+    var wsum = 0.0;
+    for (var r = 0u; r < rcount; r = r + 1u) {
+        let s = gDdgiRays[base + r];
+        let d = min(abs(s.radiance_dist.w), max_d);
+        let w = pow(max(dot(tdir, s.dir_flags.xyz), 0.0), 32.0);
+        if (w > 1e-5) { mom = mom + vec2<f32>(d, d * d) * w; wsum = wsum + w; }
+    }
+    let res = select(vec2<f32>(max_d, max_d * max_d), mom / wsum, wsum > 1e-5);
+    let px = vec2<i32>(ddgi_atlas_origin(pidx, 18u) + vec2<u32>(1u, 1u) + gtid.xy);
+    let epoch = bitcast<u32>(st.ratios_dists_epoch.w);
+    let frame_idx = bitcast<u32>(gDdgiParams.reloc_back_front_frame.w);
+    let hyst = select(gDdgi.origin_hysteresis.w, 0.0, epoch == frame_idx);
+    let prev = textureLoad(gDdgiVisTex, px, 0).rg;
+    textureStore(gDdgiVisOut, px, vec4<f32>(mix(res, prev, hyst), 0.0, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_ddgi_copy_borders(
+    @builtin(workgroup_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) gtid: vec3<u32>,
+) {
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    let cols = pc.x * pc.z;
+    let pidx = gid.x + gid.y * cols;
+    if (pidx >= pc.x * pc.y * pc.z) { return; }
+    let io = vec2<i32>(ddgi_atlas_origin(pidx, 10u));
+    if (gtid.y == 0u && gtid.x < 8u) {
+        let i = i32(gtid.x);
+        textureStore(gDdgiIrradOut, io + vec2<i32>(1 + i, 0), textureLoad(gDdgiIrradTex, io + vec2<i32>(8 - i, 1), 0));
+        textureStore(gDdgiIrradOut, io + vec2<i32>(1 + i, 9), textureLoad(gDdgiIrradTex, io + vec2<i32>(8 - i, 8), 0));
+        textureStore(gDdgiIrradOut, io + vec2<i32>(0, 1 + i), textureLoad(gDdgiIrradTex, io + vec2<i32>(1, 8 - i), 0));
+        textureStore(gDdgiIrradOut, io + vec2<i32>(9, 1 + i), textureLoad(gDdgiIrradTex, io + vec2<i32>(8, 8 - i), 0));
+    }
+    let vo = vec2<i32>(ddgi_atlas_origin(pidx, 18u));
+    let vi = i32(gtid.y * 8u + gtid.x);
+    if (vi < 16) {
+        textureStore(gDdgiVisOut, vo + vec2<i32>(1 + vi, 0), textureLoad(gDdgiVisTex, vo + vec2<i32>(16 - vi, 1), 0));
+        textureStore(gDdgiVisOut, vo + vec2<i32>(1 + vi, 17), textureLoad(gDdgiVisTex, vo + vec2<i32>(16 - vi, 16), 0));
+        textureStore(gDdgiVisOut, vo + vec2<i32>(0, 1 + vi), textureLoad(gDdgiVisTex, vo + vec2<i32>(1, 16 - vi), 0));
+        textureStore(gDdgiVisOut, vo + vec2<i32>(17, 1 + vi), textureLoad(gDdgiVisTex, vo + vec2<i32>(16, 16 - vi), 0));
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_ddgi_relocate_probes(@builtin(global_invocation_id) tid: vec3<u32>) {
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    let pidx = tid.x;
+    if (pidx >= pc.x * pc.y * pc.z) { return; }
+    var st = gDdgiStates[pidx];
+    let rcount = bitcast<u32>(gDdgi.scroll_rays_flags.w) & 0xffffu;
+    let base = pidx * rcount;
+    var back_n = 0u;
+    var c_back = 1e6;
+    var c_back_d = vec3<f32>(0.0);
+    var c_front = 1e6;
+    var c_front_d = vec3<f32>(0.0);
+    for (var r = 0u; r < rcount; r = r + 1u) {
+        let s = gDdgiRays[base + r];
+        let fl = bitcast<u32>(s.dir_flags.w);
+        if ((fl & 1u) != 0u || s.radiance_dist.w < 0.0) {
+            back_n = back_n + 1u;
+            let d = abs(s.radiance_dist.w);
+            if (d < c_back) { c_back = d; c_back_d = s.dir_flags.xyz; }
+        } else if ((fl & 2u) == 0u && s.radiance_dist.w < c_front) {
+            c_front = s.radiance_dist.w;
+            c_front_d = s.dir_flags.xyz;
+        }
+    }
+    let ratio = f32(back_n) / max(f32(rcount), 1.0);
+    var off = st.reloc_state.xyz;
+    let max_off = gDdgiParams.reloc_back_front_frame.x;
+    let back_th = gDdgiParams.reloc_back_front_frame.y;
+    let min_fd = gDdgiParams.reloc_back_front_frame.z;
+    if (ratio > back_th && c_back < 1e5) {
+        off = off + c_back_d * (c_back + min_fd);
+    } else if (c_front < min_fd) {
+        off = off - c_front_d * ((min_fd - c_front) * 0.5);
+    }
+    let mag = length(off);
+    if (mag > max_off) { off = off * (max_off / mag); }
+    let code = select(select(0u, 2u, length(off) > 1e-4), 1u, ratio > 0.75 && mag >= max_off * 0.98);
+    st.reloc_state = vec4<f32>(off, bitcast<f32>(code));
+    st.ratios_dists_epoch = vec4<f32>(ratio, c_front, c_back, st.ratios_dists_epoch.w);
+    gDdgiStates[pidx] = st;
+}
+
+fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+    let view_bias = bitcast<f32>(gDdgi.probe_counts_view_bias.w);
+    let biased_p = world_pos + normal * gDdgi.spacing_normal_bias.w + view_dir * view_bias;
+    let grid_f = (biased_p - gDdgi.origin_hysteresis.xyz) * gDdgiParams.inv_spacing_gamma.xyz;
+    let pc = gDdgi.probe_counts_view_bias.xyz;
+    let base_i = clamp(vec3<i32>(floor(grid_f)), vec3<i32>(0), vec3<i32>(pc) - vec3<i32>(2));
+    let alpha = clamp(grid_f - vec3<f32>(base_i), vec3<f32>(0.0), vec3<f32>(1.0));
+    let cols = pc.x * pc.z;
+    let inv_i = vec2<f32>(1.0 / f32(cols * 10u), 1.0 / f32(pc.y * 10u));
+    let inv_v = vec2<f32>(1.0 / f32(cols * 18u), 1.0 / f32(pc.y * 18u));
+    var sum_irr = vec3<f32>(0.0);
+    var sum_w = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let off = vec3<u32>(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
+        let gc = vec3<u32>(base_i) + off;
+        let pidx = ddgi_probe_index(ddgi_toroidal_coord(gc));
+        let st = gDdgiStates[pidx];
+        if (bitcast<u32>(st.reloc_state.w) == 1u) { continue; }
+        let ppos = gDdgi.origin_hysteresis.xyz + vec3<f32>(gc) * gDdgi.spacing_normal_bias.xyz + st.reloc_state.xyz;
+        let to_p = ppos - biased_p;
+        let dist = length(to_p);
+        let dir = to_p / max(dist, 1e-5);
+        let tri = mix(vec3<f32>(1.0) - alpha, alpha, vec3<f32>(off));
+        let wrap = (dot(dir, normal) + 1.0) * 0.5;
+        var w = tri.x * tri.y * tri.z * (wrap * wrap + 0.2);
+        let voct = ddgi_oct_encode(-dir) * 0.5 + 0.5;
+        let vuv = (vec2<f32>(ddgi_atlas_origin(pidx, 18u)) + 1.0 + voct * 16.0) * inv_v;
+        let mom = textureSampleLevel(gDdgiVisTex, gDdgiLinearSamp, vuv, 0.0).rg;
+        if (dist > mom.x) {
+            let variance = max(mom.y - mom.x * mom.x, 1e-4);
+            let d = dist - mom.x;
+            let pmax = clamp(variance / (variance + d * d), 0.0, 1.0);
+            w = w * pmax * pmax * pmax;
+        }
+        w = max(w, 1e-6);
+        let ioct = ddgi_oct_encode(normal) * 0.5 + 0.5;
+        let iuv = (vec2<f32>(ddgi_atlas_origin(pidx, 10u)) + 1.0 + ioct * 8.0) * inv_i;
+        sum_irr = sum_irr + textureSampleLevel(gDdgiIrradTex, gDdgiLinearSamp, iuv, 0.0).rgb * w;
+        sum_w = sum_w + w;
+    }
+    if (sum_w <= 1e-6) { return vec3<f32>(0.0); }
+    return pow(max(sum_irr / sum_w, vec3<f32>(0.0)), vec3<f32>(gDdgiParams.inv_spacing_gamma.w));
+}
+"""
+}

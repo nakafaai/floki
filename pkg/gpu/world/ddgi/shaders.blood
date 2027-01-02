@@ -1,0 +1,607 @@
+/// Complete DDGI (Majercik et al., JCGT 2019) compute and evaluation shader
+/// suites in HLSL SM 6.6 and Metal 3.1 MSL:
+///   - `cs_ddgi_update_irradiance` (`8x8` octahedral interior + perceptual gamma)
+///   - `cs_ddgi_update_visibility` (`16x16` Chebyshev `mean` and `mean^2`)
+///   - `cs_ddgi_copy_borders` (`1px` octahedral wrap border copy)
+///   - `cs_ddgi_relocate_probes` (backface relocation & state classification)
+///   - `sample_ddgi_irradiance(world_pos, normal, view_dir)` evaluation helper
+namespace floki_gpu
+
+pub const DDGI_ENTRY_IRRADIANCE_CS: str = "cs_ddgi_update_irradiance"
+pub const DDGI_ENTRY_VISIBILITY_CS: str = "cs_ddgi_update_visibility"
+pub const DDGI_ENTRY_BORDER_COPY_CS: str = "cs_ddgi_copy_borders"
+pub const DDGI_ENTRY_RELOCATE_CS: str = "cs_ddgi_relocate_probes"
+pub const DDGI_ENTRY_EVAL_HELPER: str = "sample_ddgi_irradiance"
+
+/// Complete HLSL SM 6.6 DDGI compute + `sample_ddgi_irradiance` shader suite.
+pub fn gpu_ddgi_hlsl_source() -> str {
+    """
+// Floki GpuWorld Dynamic Diffuse Global Illumination (HLSL SM 6.6, Majercik et al. 2019)
+struct DdgiVolumeDesc {
+    float3 origin;
+    float hysteresis;
+    float3 probe_spacing;
+    float normal_bias;
+    uint3 probe_counts;
+    float view_bias;
+    int3 scroll_offset;
+    uint rays_flags_packed;
+};
+
+struct DdgiPassParams {
+    float3 inv_spacing;
+    float irradiance_gamma;
+    float max_relocation_offset;
+    float backface_threshold;
+    float min_frontface_dist;
+    uint frame_index;
+};
+
+struct DdgiProbeStateRecord {
+    float3 relocation_offset;
+    uint state_code;
+    float backface_ratio;
+    float closest_frontface_dist;
+    float closest_backface_dist;
+    uint scroll_epoch;
+};
+
+struct DdgiRaySample {
+    float3 radiance_rgb;
+    float hit_distance;
+    float3 direction;
+    uint flags;
+};
+
+cbuffer DdgiCB : register(b0) {
+    DdgiVolumeDesc gDdgi;
+    DdgiPassParams gDdgiParams;
+};
+
+StructuredBuffer<DdgiRaySample> gDdgiRays : register(t0);
+RWStructuredBuffer<DdgiProbeStateRecord> gDdgiStates : register(u0);
+RWTexture2D<float4> gDdgiIrradianceRw : register(u1);
+RWTexture2D<float2> gDdgiVisibilityRw : register(u2);
+Texture2D<float4> gDdgiIrradianceTex : register(t1);
+Texture2D<float2> gDdgiVisibilityTex : register(t2);
+StructuredBuffer<DdgiProbeStateRecord> gDdgiStatesSrv : register(t3);
+SamplerState gDdgiLinearClamp : register(s0);
+
+static const uint DDGI_IRRAD_INTERIOR = 8u;
+static const uint DDGI_IRRAD_TEXELS = 10u;
+static const uint DDGI_VIS_INTERIOR = 16u;
+static const uint DDGI_VIS_TEXELS = 18u;
+
+float2 ddgi_sign_not_zero(float2 v) {
+    return float2((v.x >= 0.0f) ? 1.0f : -1.0f, (v.y >= 0.0f) ? 1.0f : -1.0f);
+}
+
+float2 ddgi_oct_encode(float3 n) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    float2 p = n.xy / max(l1, 1e-7f);
+    if (n.z < 0.0f) p = (1.0f - abs(p.yx)) * ddgi_sign_not_zero(p);
+    return p;
+}
+
+float3 ddgi_oct_decode(float2 oct) {
+    float3 v = float3(oct.x, oct.y, 1.0f - abs(oct.x) - abs(oct.y));
+    float t = max(-v.z, 0.0f);
+    v.xy += float2((v.x >= 0.0f) ? -t : t, (v.y >= 0.0f) ? -t : t);
+    return normalize(v);
+}
+
+uint ddgi_wrap_i32(int c, uint n) {
+    int r = c % int(n);
+    return uint((r < 0) ? (r + int(n)) : r);
+}
+
+uint3 ddgi_toroidal_coord(uint3 grid_c) {
+    return uint3(
+        ddgi_wrap_i32(int(grid_c.x) + gDdgi.scroll_offset.x, gDdgi.probe_counts.x),
+        ddgi_wrap_i32(int(grid_c.y) + gDdgi.scroll_offset.y, gDdgi.probe_counts.y),
+        ddgi_wrap_i32(int(grid_c.z) + gDdgi.scroll_offset.z, gDdgi.probe_counts.z)
+    );
+}
+
+uint ddgi_probe_index(uint3 phys) {
+    return phys.y * (gDdgi.probe_counts.x * gDdgi.probe_counts.z) + phys.z * gDdgi.probe_counts.x + phys.x;
+}
+
+uint2 ddgi_probe_atlas_origin(uint probe_idx, uint tile_texels) {
+    uint cols = gDdgi.probe_counts.x * gDdgi.probe_counts.z;
+    return uint2((probe_idx % cols) * tile_texels, (probe_idx / cols) * tile_texels);
+}
+
+[numthreads(8, 8, 1)]
+void cs_ddgi_update_irradiance(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint total_probes = gDdgi.probe_counts.x * gDdgi.probe_counts.y * gDdgi.probe_counts.z;
+    uint probe_idx = gid.x + gid.y * (gDdgi.probe_counts.x * gDdgi.probe_counts.z);
+    if (probe_idx >= total_probes) return;
+    DdgiProbeStateRecord st = gDdgiStates[probe_idx];
+    if (st.state_code == 1u) return;
+
+    float2 oct = ((float2(gtid.xy) + 0.5f) / float(DDGI_IRRAD_INTERIOR)) * 2.0f - 1.0f;
+    float3 texel_dir = ddgi_oct_decode(oct);
+    uint rays = gDdgi.rays_flags_packed & 0xffffu;
+    uint ray_base = probe_idx * rays;
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    float w_sum = 0.0f;
+    for (uint r = 0u; r < rays; ++r) {
+        DdgiRaySample s = gDdgiRays[ray_base + r];
+        if ((s.flags & 1u) != 0u || s.hit_distance < 0.0f) continue;
+        float w = max(dot(texel_dir, s.direction), 0.0f);
+        if (w > 1e-4f) {
+            acc += s.radiance_rgb * w;
+            w_sum += w;
+        }
+    }
+    float3 result = (w_sum > 1e-5f) ? (acc / w_sum) : float3(0.0f, 0.0f, 0.0f);
+    float inv_gamma = 1.0f / max(gDdgiParams.irradiance_gamma, 1.0f);
+    result = pow(max(result, 0.0f), inv_gamma);
+
+    uint2 px = ddgi_probe_atlas_origin(probe_idx, DDGI_IRRAD_TEXELS) + uint2(1u, 1u) + gtid.xy;
+    float hyst = (st.scroll_epoch == gDdgiParams.frame_index) ? 0.0f : gDdgi.hysteresis;
+    float3 prev = gDdgiIrradianceRw[px].rgb;
+    gDdgiIrradianceRw[px] = float4(lerp(result, prev, hyst), 1.0f);
+}
+
+[numthreads(16, 16, 1)]
+void cs_ddgi_update_visibility(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint total_probes = gDdgi.probe_counts.x * gDdgi.probe_counts.y * gDdgi.probe_counts.z;
+    uint probe_idx = gid.x + gid.y * (gDdgi.probe_counts.x * gDdgi.probe_counts.z);
+    if (probe_idx >= total_probes) return;
+    DdgiProbeStateRecord st = gDdgiStates[probe_idx];
+    if (st.state_code == 1u) return;
+
+    float2 oct = ((float2(gtid.xy) + 0.5f) / float(DDGI_VIS_INTERIOR)) * 2.0f - 1.0f;
+    float3 texel_dir = ddgi_oct_decode(oct);
+    uint rays = gDdgi.rays_flags_packed & 0xffffu;
+    uint ray_base = probe_idx * rays;
+    float max_d = length(gDdgi.probe_spacing) * 1.5f;
+    float2 moments = float2(0.0f, 0.0f);
+    float w_sum = 0.0f;
+    for (uint r = 0u; r < rays; ++r) {
+        DdgiRaySample s = gDdgiRays[ray_base + r];
+        float d = min(abs(s.hit_distance), max_d);
+        float w = pow(max(dot(texel_dir, s.direction), 0.0f), 32.0f);
+        if (w > 1e-5f) {
+            moments += float2(d, d * d) * w;
+            w_sum += w;
+        }
+    }
+    float2 res = (w_sum > 1e-5f) ? (moments / w_sum) : float2(max_d, max_d * max_d);
+    uint2 px = ddgi_probe_atlas_origin(probe_idx, DDGI_VIS_TEXELS) + uint2(1u, 1u) + gtid.xy;
+    float hyst = (st.scroll_epoch == gDdgiParams.frame_index) ? 0.0f : gDdgi.hysteresis;
+    float2 prev = gDdgiVisibilityRw[px];
+    gDdgiVisibilityRw[px] = lerp(res, prev, hyst);
+}
+
+[numthreads(8, 8, 1)]
+void cs_ddgi_copy_borders(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint total_probes = gDdgi.probe_counts.x * gDdgi.probe_counts.y * gDdgi.probe_counts.z;
+    uint probe_idx = gid.x + gid.y * (gDdgi.probe_counts.x * gDdgi.probe_counts.z);
+    if (probe_idx >= total_probes) return;
+    // Copy 1px octahedral borders for irradiance (8x8 -> 10x10) and visibility (16x16 -> 18x18).
+    uint2 io = ddgi_probe_atlas_origin(probe_idx, DDGI_IRRAD_TEXELS);
+    uint i = gtid.x;
+    if (gtid.y == 0u && i < DDGI_IRRAD_INTERIOR) {
+        gDdgiIrradianceRw[io + uint2(1u + i, 0u)] = gDdgiIrradianceRw[io + uint2(DDGI_IRRAD_INTERIOR - i, 1u)];
+        gDdgiIrradianceRw[io + uint2(1u + i, 9u)] = gDdgiIrradianceRw[io + uint2(DDGI_IRRAD_INTERIOR - i, 8u)];
+        gDdgiIrradianceRw[io + uint2(0u, 1u + i)] = gDdgiIrradianceRw[io + uint2(1u, DDGI_IRRAD_INTERIOR - i)];
+        gDdgiIrradianceRw[io + uint2(9u, 1u + i)] = gDdgiIrradianceRw[io + uint2(8u, DDGI_IRRAD_INTERIOR - i)];
+    }
+    if (gtid.x == 0u && gtid.y == 0u) {
+        gDdgiIrradianceRw[io + uint2(0u, 0u)] = gDdgiIrradianceRw[io + uint2(8u, 8u)];
+        gDdgiIrradianceRw[io + uint2(9u, 0u)] = gDdgiIrradianceRw[io + uint2(1u, 8u)];
+        gDdgiIrradianceRw[io + uint2(0u, 9u)] = gDdgiIrradianceRw[io + uint2(8u, 1u)];
+        gDdgiIrradianceRw[io + uint2(9u, 9u)] = gDdgiIrradianceRw[io + uint2(1u, 1u)];
+    }
+    uint2 vo = ddgi_probe_atlas_origin(probe_idx, DDGI_VIS_TEXELS);
+    uint v_idx = gtid.y * 8u + gtid.x;
+    if (v_idx < DDGI_VIS_INTERIOR) {
+        gDdgiVisibilityRw[vo + uint2(1u + v_idx, 0u)] = gDdgiVisibilityRw[vo + uint2(DDGI_VIS_INTERIOR - v_idx, 1u)];
+        gDdgiVisibilityRw[vo + uint2(1u + v_idx, 17u)] = gDdgiVisibilityRw[vo + uint2(DDGI_VIS_INTERIOR - v_idx, 16u)];
+        gDdgiVisibilityRw[vo + uint2(0u, 1u + v_idx)] = gDdgiVisibilityRw[vo + uint2(1u, DDGI_VIS_INTERIOR - v_idx)];
+        gDdgiVisibilityRw[vo + uint2(17u, 1u + v_idx)] = gDdgiVisibilityRw[vo + uint2(16u, DDGI_VIS_INTERIOR - v_idx)];
+    }
+    if (v_idx == 0u) {
+        gDdgiVisibilityRw[vo + uint2(0u, 0u)] = gDdgiVisibilityRw[vo + uint2(16u, 16u)];
+        gDdgiVisibilityRw[vo + uint2(17u, 0u)] = gDdgiVisibilityRw[vo + uint2(1u, 16u)];
+        gDdgiVisibilityRw[vo + uint2(0u, 17u)] = gDdgiVisibilityRw[vo + uint2(16u, 1u)];
+        gDdgiVisibilityRw[vo + uint2(17u, 17u)] = gDdgiVisibilityRw[vo + uint2(1u, 1u)];
+    }
+}
+
+[numthreads(64, 1, 1)]
+void cs_ddgi_relocate_probes(uint3 tid : SV_DispatchThreadID) {
+    uint total_probes = gDdgi.probe_counts.x * gDdgi.probe_counts.y * gDdgi.probe_counts.z;
+    uint probe_idx = tid.x;
+    if (probe_idx >= total_probes) return;
+    DdgiProbeStateRecord st = gDdgiStates[probe_idx];
+    uint rays = gDdgi.rays_flags_packed & 0xffffu;
+    uint ray_base = probe_idx * rays;
+    uint back_n = 0u;
+    float c_back = 1e6f;
+    float3 c_back_dir = float3(0.0f, 0.0f, 0.0f);
+    float c_front = 1e6f;
+    float3 c_front_dir = float3(0.0f, 0.0f, 0.0f);
+    float f_front = 0.0f;
+    float3 f_front_dir = float3(0.0f, 0.0f, 0.0f);
+    for (uint r = 0u; r < rays; ++r) {
+        DdgiRaySample s = gDdgiRays[ray_base + r];
+        if ((s.flags & 1u) != 0u || s.hit_distance < 0.0f) {
+            back_n += 1u;
+            float d = abs(s.hit_distance);
+            if (d < c_back) { c_back = d; c_back_dir = s.direction; }
+        } else if ((s.flags & 2u) == 0u) {
+            if (s.hit_distance < c_front) { c_front = s.hit_distance; c_front_dir = s.direction; }
+            if (s.hit_distance > f_front) { f_front = s.hit_distance; f_front_dir = s.direction; }
+        }
+    }
+    float ratio = float(back_n) / max(float(rays), 1.0f);
+    float3 off = st.relocation_offset;
+    if (ratio > gDdgiParams.backface_threshold && c_back < 1e5f) {
+        off += c_back_dir * (c_back + gDdgiParams.min_frontface_dist);
+    } else if (c_front < gDdgiParams.min_frontface_dist) {
+        float push = (gDdgiParams.min_frontface_dist - c_front) * 0.5f;
+        off += (dot(c_front_dir, f_front_dir) <= 0.0f && f_front > gDdgiParams.min_frontface_dist)
+            ? (f_front_dir * push) : (-c_front_dir * push);
+    }
+    float mag = length(off);
+    if (mag > gDdgiParams.max_relocation_offset) off *= gDdgiParams.max_relocation_offset / mag;
+    st.relocation_offset = off;
+    st.backface_ratio = ratio;
+    st.closest_frontface_dist = c_front;
+    st.closest_backface_dist = c_back;
+    st.state_code = (ratio > 0.75f && mag >= gDdgiParams.max_relocation_offset * 0.98f) ? 1u
+        : ((length(off) > 1e-4f) ? 2u : 0u);
+    gDdgiStates[probe_idx] = st;
+}
+
+float3 sample_ddgi_irradiance(float3 world_pos, float3 normal, float3 view_dir) {
+    float3 biased_p = world_pos + normal * gDdgi.normal_bias + view_dir * gDdgi.view_bias;
+    float3 grid_f = (biased_p - gDdgi.origin) * gDdgiParams.inv_spacing;
+    int3 base_i = clamp(int3(floor(grid_f)), int3(0, 0, 0), int3(gDdgi.probe_counts) - int3(2, 2, 2));
+    float3 alpha = saturate(grid_f - float3(base_i));
+
+    uint cols = gDdgi.probe_counts.x * gDdgi.probe_counts.z;
+    float2 inv_irrad_sz = 1.0f / float2(float(cols * DDGI_IRRAD_TEXELS), float(gDdgi.probe_counts.y * DDGI_IRRAD_TEXELS));
+    float2 inv_vis_sz = 1.0f / float2(float(cols * DDGI_VIS_TEXELS), float(gDdgi.probe_counts.y * DDGI_VIS_TEXELS));
+
+    float3 sum_irrad = float3(0.0f, 0.0f, 0.0f);
+    float sum_w = 0.0f;
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i) {
+        uint3 offset = uint3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
+        uint3 gc = uint3(base_i) + offset;
+        uint3 phys = ddgi_toroidal_coord(gc);
+        uint pidx = ddgi_probe_index(phys);
+        DdgiProbeStateRecord st = gDdgiStatesSrv[pidx];
+        if (st.state_code == 1u) continue;
+
+        float3 p_pos = gDdgi.origin + float3(gc) * gDdgi.probe_spacing + st.relocation_offset;
+        float3 to_p = p_pos - biased_p;
+        float dist = length(to_p);
+        float3 dir = to_p / max(dist, 1e-5f);
+
+        float3 tri = lerp(1.0f - alpha, alpha, float3(offset));
+        float w = tri.x * tri.y * tri.z;
+        float wrap = (dot(dir, normal) + 1.0f) * 0.5f;
+        w *= (wrap * wrap + 0.2f);
+
+        float2 vis_oct = ddgi_oct_encode(-dir) * 0.5f + 0.5f;
+        uint2 vo = ddgi_probe_atlas_origin(pidx, DDGI_VIS_TEXELS);
+        float2 vis_uv = (float2(vo) + 1.0f + vis_oct * float(DDGI_VIS_INTERIOR)) * inv_vis_sz;
+        float2 moments = gDdgiVisibilityTex.SampleLevel(gDdgiLinearClamp, vis_uv, 0.0f);
+        if (dist > moments.x) {
+            float variance = max(moments.y - moments.x * moments.x, 1e-4f);
+            float d = dist - moments.x;
+            float p_max = saturate(variance / (variance + d * d));
+            w *= p_max * p_max * p_max;
+        }
+        w = max(w, 1e-6f);
+
+        float2 irr_oct = ddgi_oct_encode(normal) * 0.5f + 0.5f;
+        uint2 io = ddgi_probe_atlas_origin(pidx, DDGI_IRRAD_TEXELS);
+        float2 irr_uv = (float2(io) + 1.0f + irr_oct * float(DDGI_IRRAD_INTERIOR)) * inv_irrad_sz;
+        float3 probe_irr = gDdgiIrradianceTex.SampleLevel(gDdgiLinearClamp, irr_uv, 0.0f).rgb;
+        sum_irrad += probe_irr * w;
+        sum_w += w;
+    }
+    if (sum_w <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
+    return pow(max(sum_irrad / sum_w, 0.0f), gDdgiParams.irradiance_gamma);
+}
+"""
+}
+
+/// Complete Metal 3.1 MSL DDGI compute + `sample_ddgi_irradiance` shader suite
+/// with `static_assert` ABI parity proofs.
+pub fn gpu_ddgi_metal_source() -> str {
+    """
+#include <metal_stdlib>
+using namespace metal;
+
+struct DdgiVolumeDesc {
+    packed_float3 origin;
+    float hysteresis;
+    packed_float3 probe_spacing;
+    float normal_bias;
+    packed_uint3 probe_counts;
+    float view_bias;
+    packed_int3 scroll_offset;
+    uint rays_flags_packed;
+};
+static_assert(sizeof(DdgiVolumeDesc) == 64, "DdgiVolumeDesc must be 64 B");
+
+struct DdgiPassParams {
+    packed_float3 inv_spacing;
+    float irradiance_gamma;
+    float max_relocation_offset;
+    float backface_threshold;
+    float min_frontface_dist;
+    uint frame_index;
+};
+static_assert(sizeof(DdgiPassParams) == 32, "DdgiPassParams must be 32 B");
+
+struct DdgiProbeStateRecord {
+    packed_float3 relocation_offset;
+    uint state_code;
+    float backface_ratio;
+    float closest_frontface_dist;
+    float closest_backface_dist;
+    uint scroll_epoch;
+};
+static_assert(sizeof(DdgiProbeStateRecord) == 32, "DdgiProbeStateRecord must be 32 B");
+
+struct DdgiRaySample {
+    packed_float3 radiance_rgb;
+    float hit_distance;
+    packed_float3 direction;
+    uint flags;
+};
+static_assert(sizeof(DdgiRaySample) == 32, "DdgiRaySample must be 32 B");
+
+inline float2 ddgi_sign_not_zero(float2 v) {
+    return float2((v.x >= 0.0f) ? 1.0f : -1.0f, (v.y >= 0.0f) ? 1.0f : -1.0f);
+}
+
+inline float2 ddgi_oct_encode(float3 n) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    float2 p = n.xy / max(l1, 1e-7f);
+    if (n.z < 0.0f) p = (1.0f - abs(p.yx)) * ddgi_sign_not_zero(p);
+    return p;
+}
+
+inline float3 ddgi_oct_decode(float2 oct) {
+    float3 v = float3(oct.x, oct.y, 1.0f - abs(oct.x) - abs(oct.y));
+    float t = max(-v.z, 0.0f);
+    v.xy += float2((v.x >= 0.0f) ? -t : t, (v.y >= 0.0f) ? -t : t);
+    return normalize(v);
+}
+
+inline uint ddgi_wrap_i32(int c, uint n) {
+    int r = c % int(n);
+    return uint((r < 0) ? (r + int(n)) : r);
+}
+
+inline uint3 ddgi_toroidal_coord(uint3 gc, constant DdgiVolumeDesc& v) {
+    uint3 pc = uint3(v.probe_counts);
+    int3 so = int3(v.scroll_offset);
+    return uint3(ddgi_wrap_i32(int(gc.x) + so.x, pc.x), ddgi_wrap_i32(int(gc.y) + so.y, pc.y), ddgi_wrap_i32(int(gc.z) + so.z, pc.z));
+}
+
+inline uint ddgi_probe_index(uint3 phys, uint3 pc) {
+    return phys.y * (pc.x * pc.z) + phys.z * pc.x + phys.x;
+}
+
+inline uint2 ddgi_atlas_origin(uint pidx, uint cols, uint tile_texels) {
+    return uint2((pidx % cols) * tile_texels, (pidx / cols) * tile_texels);
+}
+
+kernel void cs_ddgi_update_irradiance(
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 gtid [[thread_position_in_threadgroup]],
+    constant DdgiVolumeDesc& vol [[buffer(0)]],
+    constant DdgiPassParams& prm [[buffer(1)]],
+    device const DdgiRaySample* rays [[buffer(2)]],
+    device const DdgiProbeStateRecord* states [[buffer(3)]],
+    texture2d<float, access::read_write> irrad_atlas [[texture(0)]]
+) {
+    uint3 pc = uint3(vol.probe_counts);
+    uint cols = pc.x * pc.z;
+    uint pidx = gid.x + gid.y * cols;
+    if (pidx >= pc.x * pc.y * pc.z) return;
+    DdgiProbeStateRecord st = states[pidx];
+    if (st.state_code == 1u) return;
+
+    float3 tdir = ddgi_oct_decode(((float2(gtid.xy) + 0.5f) / 8.0f) * 2.0f - 1.0f);
+    uint rcount = vol.rays_flags_packed & 0xffffu;
+    uint base = pidx * rcount;
+    float3 acc = float3(0.0f);
+    float wsum = 0.0f;
+    for (uint r = 0u; r < rcount; ++r) {
+        DdgiRaySample s = rays[base + r];
+        if ((s.flags & 1u) != 0u || s.hit_distance < 0.0f) continue;
+        float w = max(dot(tdir, float3(s.direction)), 0.0f);
+        if (w > 1e-4f) { acc += float3(s.radiance_rgb) * w; wsum += w; }
+    }
+    float3 res = pow(max((wsum > 1e-5f) ? (acc / wsum) : float3(0.0f), 0.0f), 1.0f / max(prm.irradiance_gamma, 1.0f));
+    uint2 px = ddgi_atlas_origin(pidx, cols, 10u) + uint2(1u) + gtid.xy;
+    float hyst = (st.scroll_epoch == prm.frame_index) ? 0.0f : vol.hysteresis;
+    float3 prev = irrad_atlas.read(px).rgb;
+    irrad_atlas.write(float4(mix(res, prev, hyst), 1.0f), px);
+}
+
+kernel void cs_ddgi_update_visibility(
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 gtid [[thread_position_in_threadgroup]],
+    constant DdgiVolumeDesc& vol [[buffer(0)]],
+    constant DdgiPassParams& prm [[buffer(1)]],
+    device const DdgiRaySample* rays [[buffer(2)]],
+    device const DdgiProbeStateRecord* states [[buffer(3)]],
+    texture2d<float, access::read_write> vis_atlas [[texture(0)]]
+) {
+    uint3 pc = uint3(vol.probe_counts);
+    uint cols = pc.x * pc.z;
+    uint pidx = gid.x + gid.y * cols;
+    if (pidx >= pc.x * pc.y * pc.z) return;
+    DdgiProbeStateRecord st = states[pidx];
+    if (st.state_code == 1u) return;
+
+    float3 tdir = ddgi_oct_decode(((float2(gtid.xy) + 0.5f) / 16.0f) * 2.0f - 1.0f);
+    uint rcount = vol.rays_flags_packed & 0xffffu;
+    uint base = pidx * rcount;
+    float max_d = length(float3(vol.probe_spacing)) * 1.5f;
+    float2 mom = float2(0.0f);
+    float wsum = 0.0f;
+    for (uint r = 0u; r < rcount; ++r) {
+        DdgiRaySample s = rays[base + r];
+        float d = min(abs(s.hit_distance), max_d);
+        float w = pow(max(dot(tdir, float3(s.direction)), 0.0f), 32.0f);
+        if (w > 1e-5f) { mom += float2(d, d * d) * w; wsum += w; }
+    }
+    float2 res = (wsum > 1e-5f) ? (mom / wsum) : float2(max_d, max_d * max_d);
+    uint2 px = ddgi_atlas_origin(pidx, cols, 18u) + uint2(1u) + gtid.xy;
+    float hyst = (st.scroll_epoch == prm.frame_index) ? 0.0f : vol.hysteresis;
+    float2 prev = vis_atlas.read(px).rg;
+    vis_atlas.write(float4(mix(res, prev, hyst), 0.0f, 1.0f), px);
+}
+
+kernel void cs_ddgi_copy_borders(
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 gtid [[thread_position_in_threadgroup]],
+    constant DdgiVolumeDesc& vol [[buffer(0)]],
+    texture2d<float, access::read_write> irrad_atlas [[texture(0)]],
+    texture2d<float, access::read_write> vis_atlas [[texture(1)]]
+) {
+    uint3 pc = uint3(vol.probe_counts);
+    uint cols = pc.x * pc.z;
+    uint pidx = gid.x + gid.y * cols;
+    if (pidx >= pc.x * pc.y * pc.z) return;
+    uint2 io = ddgi_atlas_origin(pidx, cols, 10u);
+    if (gtid.y == 0u && gtid.x < 8u) {
+        uint i = gtid.x;
+        irrad_atlas.write(irrad_atlas.read(io + uint2(8u - i, 1u)), io + uint2(1u + i, 0u));
+        irrad_atlas.write(irrad_atlas.read(io + uint2(8u - i, 8u)), io + uint2(1u + i, 9u));
+        irrad_atlas.write(irrad_atlas.read(io + uint2(1u, 8u - i)), io + uint2(0u, 1u + i));
+        irrad_atlas.write(irrad_atlas.read(io + uint2(8u, 8u - i)), io + uint2(9u, 1u + i));
+    }
+    if (gtid.x == 0u && gtid.y == 0u) {
+        irrad_atlas.write(irrad_atlas.read(io + uint2(8u, 8u)), io + uint2(0u, 0u));
+        irrad_atlas.write(irrad_atlas.read(io + uint2(1u, 8u)), io + uint2(9u, 0u));
+        irrad_atlas.write(irrad_atlas.read(io + uint2(8u, 1u)), io + uint2(0u, 9u));
+        irrad_atlas.write(irrad_atlas.read(io + uint2(1u, 1u)), io + uint2(9u, 9u));
+    }
+    uint2 vo = ddgi_atlas_origin(pidx, cols, 18u);
+    uint vi = gtid.y * 8u + gtid.x;
+    if (vi < 16u) {
+        vis_atlas.write(vis_atlas.read(vo + uint2(16u - vi, 1u)), vo + uint2(1u + vi, 0u));
+        vis_atlas.write(vis_atlas.read(vo + uint2(16u - vi, 16u)), vo + uint2(1u + vi, 17u));
+        vis_atlas.write(vis_atlas.read(vo + uint2(1u, 16u - vi)), vo + uint2(0u, 1u + vi));
+        vis_atlas.write(vis_atlas.read(vo + uint2(16u, 16u - vi)), vo + uint2(17u, 1u + vi));
+    }
+    if (vi == 0u) {
+        vis_atlas.write(vis_atlas.read(vo + uint2(16u, 16u)), vo + uint2(0u, 0u));
+        vis_atlas.write(vis_atlas.read(vo + uint2(1u, 16u)), vo + uint2(17u, 0u));
+        vis_atlas.write(vis_atlas.read(vo + uint2(16u, 1u)), vo + uint2(0u, 17u));
+        vis_atlas.write(vis_atlas.read(vo + uint2(1u, 1u)), vo + uint2(17u, 17u));
+    }
+}
+
+kernel void cs_ddgi_relocate_probes(
+    uint tid [[thread_position_in_grid]],
+    constant DdgiVolumeDesc& vol [[buffer(0)]],
+    constant DdgiPassParams& prm [[buffer(1)]],
+    device const DdgiRaySample* rays [[buffer(2)]],
+    device DdgiProbeStateRecord* states [[buffer(3)]]
+) {
+    uint3 pc = uint3(vol.probe_counts);
+    if (tid >= pc.x * pc.y * pc.z) return;
+    DdgiProbeStateRecord st = states[tid];
+    uint rcount = vol.rays_flags_packed & 0xffffu;
+    uint base = tid * rcount;
+    uint back_n = 0u;
+    float c_back = 1e6f, c_front = 1e6f, f_front = 0.0f;
+    float3 c_back_d = float3(0.0f), c_front_d = float3(0.0f), f_front_d = float3(0.0f);
+    for (uint r = 0u; r < rcount; ++r) {
+        DdgiRaySample s = rays[base + r];
+        if ((s.flags & 1u) != 0u || s.hit_distance < 0.0f) {
+            back_n += 1u;
+            float d = abs(s.hit_distance);
+            if (d < c_back) { c_back = d; c_back_d = float3(s.direction); }
+        } else if ((s.flags & 2u) == 0u) {
+            if (s.hit_distance < c_front) { c_front = s.hit_distance; c_front_d = float3(s.direction); }
+            if (s.hit_distance > f_front) { f_front = s.hit_distance; f_front_d = float3(s.direction); }
+        }
+    }
+    float ratio = float(back_n) / max(float(rcount), 1.0f);
+    float3 off = float3(st.relocation_offset);
+    if (ratio > prm.backface_threshold && c_back < 1e5f) {
+        off += c_back_d * (c_back + prm.min_frontface_dist);
+    } else if (c_front < prm.min_frontface_dist) {
+        float push = (prm.min_frontface_dist - c_front) * 0.5f;
+        off += (dot(c_front_d, f_front_d) <= 0.0f && f_front > prm.min_frontface_dist) ? (f_front_d * push) : (-c_front_d * push);
+    }
+    float mag = length(off);
+    if (mag > prm.max_relocation_offset) off *= prm.max_relocation_offset / mag;
+    st.relocation_offset = off;
+    st.backface_ratio = ratio;
+    st.closest_frontface_dist = c_front;
+    st.closest_backface_dist = c_back;
+    st.state_code = (ratio > 0.75f && mag >= prm.max_relocation_offset * 0.98f) ? 1u : ((length(off) > 1e-4f) ? 2u : 0u);
+    states[tid] = st;
+}
+
+inline float3 sample_ddgi_irradiance(
+    float3 world_pos,
+    float3 normal,
+    float3 view_dir,
+    constant DdgiVolumeDesc& vol,
+    constant DdgiPassParams& prm,
+    device const DdgiProbeStateRecord* states,
+    texture2d<float> irrad_tex,
+    texture2d<float> vis_tex
+) {
+    constexpr sampler sLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 biased_p = world_pos + normal * vol.normal_bias + view_dir * vol.view_bias;
+    float3 grid_f = (biased_p - float3(vol.origin)) * float3(prm.inv_spacing);
+    uint3 pc = uint3(vol.probe_counts);
+    int3 base_i = clamp(int3(floor(grid_f)), int3(0), int3(pc) - int3(2));
+    float3 alpha = saturate(grid_f - float3(base_i));
+    uint cols = pc.x * pc.z;
+    float2 inv_i = 1.0f / float2(float(cols * 10u), float(pc.y * 10u));
+    float2 inv_v = 1.0f / float2(float(cols * 18u), float(pc.y * 18u));
+    float3 sum_irr = float3(0.0f);
+    float sum_w = 0.0f;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint3 off = uint3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
+        uint3 gc = uint3(base_i) + off;
+        uint pidx = ddgi_probe_index(ddgi_toroidal_coord(gc, vol), pc);
+        DdgiProbeStateRecord st = states[pidx];
+        if (st.state_code == 1u) continue;
+        float3 ppos = float3(vol.origin) + float3(gc) * float3(vol.probe_spacing) + float3(st.relocation_offset);
+        float3 to_p = ppos - biased_p;
+        float dist = length(to_p);
+        float3 dir = to_p / max(dist, 1e-5f);
+        float3 tri = mix(1.0f - alpha, alpha, float3(off));
+        float wrap = (dot(dir, normal) + 1.0f) * 0.5f;
+        float w = tri.x * tri.y * tri.z * (wrap * wrap + 0.2f);
+        float2 voct = ddgi_oct_encode(-dir) * 0.5f + 0.5f;
+        float2 vuv = (float2(ddgi_atlas_origin(pidx, cols, 18u)) + 1.0f + voct * 16.0f) * inv_v;
+        float2 mom = vis_tex.sample(sLinear, vuv, level(0.0f)).rg;
+        if (dist > mom.x) {
+            float var = max(mom.y - mom.x * mom.x, 1e-4f);
+            float d = dist - mom.x;
+            float pmax = saturate(var / (var + d * d));
+            w *= pmax * pmax * pmax;
+        }
+        w = max(w, 1e-6f);
+        float2 ioct = ddgi_oct_encode(normal) * 0.5f + 0.5f;
+        float2 iuv = (float2(ddgi_atlas_origin(pidx, cols, 10u)) + 1.0f + ioct * 8.0f) * inv_i;
+        sum_irr += irrad_tex.sample(sLinear, iuv, level(0.0f)).rgb * w;
+        sum_w += w;
+    }
+    return (sum_w <= 1e-6f) ? float3(0.0f) : pow(max(sum_irr / sum_w, 0.0f), prm.irradiance_gamma);
+}
+"""
+}

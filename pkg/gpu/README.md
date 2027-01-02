@@ -98,3 +98,18 @@ blood --frozen --read-only-store test pkg/gpu/desktop/canvas_tests.blood pkg/gpu
 MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test pkg/gpu/apple/present/device_tests.blood pkg/gpu/apple/render/device_tests.blood pkg/gpu/apple/stream/stream_tests.blood --engine native --show-output
 MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test pkg/gpu/apple/encode/nv12_surface_tests.blood --engine native --tag hardware
 ```
+
+## Dynamic GI, Froxel volumetrics, refractive glass, and Two-Pass Hi-Z culling
+
+Four capability-free, zero-`std.Unsafe` `GpuWorld` subsystems supply `@repr(C)` `<= 64 B` GPU ABIs, zero-allocation steady-state CPU batchers/planners (`@budget(max_heap_allocs: 0)`), deterministic CPU reference oracles, hardware roofline models, and HLSL SM 6.6 + Metal 3.1 MSL + WGSL/SPIR-V-ready shader suites:
+
+- **DDGI ([`world/ddgi/`](world/ddgi/types.blood)):** Majercik et al. (JCGT 2019) octahedral `8x8` (+1px border) irradiance and `16x16` (+1px border) Chebyshev depth-moment visibility probe atlases, `64 B` `DdgiVolumeDesc`, toroidal probe grid scrolling (`DdgiProbePlanner`), backface relocation, `sample_ddgi_irradiance` anti-leak evaluation, and compute kernels in [`shaders.blood`](world/ddgi/shaders.blood) and [`portable_shaders.blood`](world/ddgi/portable_shaders.blood).
+- **Froxel Volumetrics ([`world/froxel/`](world/froxel/types.blood)):** Frostbite (Hillaire, ACM SIGGRAPH 2015) canonical `160x90x64` (`921,600` froxels) frustum-aligned grid with exponential Z-slicing, `64 B` `FroxelGridUniforms`, `64 B` `LocalFogVolume` pockets, Henyey-Greenstein scattering, Halton jitter + temporal reprojection, zero-NaN transmittance raymarching (`FroxelVolumeBatch`), and `< 0.4 ms` RTX 4070 Ti / M3 Pro roofline budgets.
+- **Forward+ Transparents & Refractive Glass ([`world/transparent/`](world/transparent/types.blood)):** `64 B` `TransparentDrawInstance`, zero-alloc iterative-introsort back-to-front depth sorter (`TransparentPassBatch`), Snell RGB chromatic refraction with Total Internal Reflection mirror fallback, Beer-Lambert absorption, Schlick Fresnel, roughness-blurred condensation, and alpha-blended/additive holograms.
+- **Two-Pass Hi-Z Meshlet Occlusion Culling ([`world/hiz_cull/`](world/hiz_cull/types.blood)):** Aaltonen (ACM SIGGRAPH 2015) `64 B` `MeshletCullBounds`, `32 B` `IndirectDrawCommand`, conservative Reversed-Z min-depth pyramid reduction (`2x2` + `3x3` odd-dimension edge reduction), 6-plane frustum + backface normal-cone + Mara & McGuire sphere AABB Hi-Z test, and Pass-2 disocclusion recovery (`HiZCullBatch`).
+
+CPU verification for all four world graphics subsystems:
+
+```sh
+blood --frozen --read-only-store test pkg/gpu/world/ddgi pkg/gpu/world/froxel pkg/gpu/world/transparent pkg/gpu/world/hiz_cull --engine native --skip-tag hardware
+```

@@ -1,0 +1,176 @@
+/// Portable WGSL / SPIR-V-ready Frostbite 3D Froxel Volumetrics (Hillaire 2015)
+/// compute and screen-space lookup shader suite matching the exact 64 B
+/// `FroxelGridUniforms`, 64 B `LocalFogVolume`, and 48 B `FroxelLightInput` ABI.
+namespace floki_gpu
+
+/// Complete WGSL / SPIR-V-ready 3D Froxel Volumetrics compute + apply suite.
+pub fn gpu_froxel_wgsl_source() -> str {
+    """
+struct FroxelGridUniforms {
+    dims_vol_count: vec4<u32>,
+    inv_dims_near: vec4<f32>,
+    far_log_invlog_blend: vec4<f32>,
+    jitter_light_flags: vec4<f32>,
+};
+
+struct FroxelCameraUniforms {
+    inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    camera_pos_ext: vec4<f32>,
+    ambient_height_falloff: vec4<f32>,
+};
+
+struct LocalFogVolume {
+    center_density: vec4<f32>,
+    half_extents_ext: vec4<f32>,
+    albedo_phase_g: vec4<f32>,
+    emissive_shape_height: vec4<u32>,
+};
+
+struct FroxelLightInput {
+    pos_range: vec4<f32>,
+    color_intensity: vec4<f32>,
+    spot_kind_cos: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> gFroxel: FroxelGridUniforms;
+@group(0) @binding(1) var<uniform> gFroxelCam: FroxelCameraUniforms;
+@group(0) @binding(2) var<storage, read> gFogVolumes: array<LocalFogVolume>;
+@group(0) @binding(3) var<storage, read> gFroxelLights: array<FroxelLightInput>;
+@group(0) @binding(4) var gFroxelHistory: texture_3d<f32>;
+@group(0) @binding(5) var gFroxelInjectedTex: texture_3d<f32>;
+@group(0) @binding(6) var gFroxelIntegratedTex: texture_3d<f32>;
+@group(0) @binding(7) var gFroxelInjectOut: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(8) var gFroxelIntegratedOut: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(9) var gFroxelLinearSamp: sampler;
+
+fn froxel_slice_depth(slice_f: f32) -> f32 {
+    let t = clamp(slice_f * gFroxel.inv_dims_near.z, 0.0, 1.0);
+    return gFroxel.inv_dims_near.w * exp(t * gFroxel.far_log_invlog_blend.y);
+}
+
+fn froxel_depth_to_slice(linear_z: f32) -> f32 {
+    let z = clamp(linear_z, gFroxel.inv_dims_near.w, gFroxel.far_log_invlog_blend.x);
+    return log(z / gFroxel.inv_dims_near.w) * gFroxel.far_log_invlog_blend.z * f32(gFroxel.dims_vol_count.z);
+}
+
+fn froxel_henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
+    let gc = clamp(g, -0.95, 0.95);
+    let g2 = gc * gc;
+    let denom = max(1.0 + g2 - 2.0 * gc * clamp(cos_theta, -1.0, 1.0), 1e-4);
+    return (1.0 - g2) / (12.5663706144 * denom * sqrt(denom));
+}
+
+fn froxel_eval_local_density(v: LocalFogVolume, wp: vec3<f32>) -> f32 {
+    let r = (wp - v.center_density.xyz) / max(v.half_extents_ext.xyz, vec3<f32>(0.05));
+    let shape = v.emissive_shape_height.z & 0xfu;
+    var nd = max(abs(r.x), max(abs(r.y), abs(r.z)));
+    if (shape == 1u) { nd = length(r); }
+    else if (shape == 2u) { nd = max(length(r.xz), abs(r.y)); }
+    if (nd >= 1.0) { return 0.0; }
+    let em_bf = unpack2x16float(v.emissive_shape_height.y);
+    let edge = max(em_bf.y, 1e-4);
+    let fade = select(smoothstep(0.0, 1.0, (1.0 - nd) / edge), 1.0, nd <= 1.0 - edge);
+    let hf = bitcast<f32>(v.emissive_shape_height.w);
+    let hw = select(1.0, exp(-clamp((r.y + 1.0) * 0.5, 0.0, 1.0) * hf), hf > 0.0);
+    return v.center_density.w * fade * hw;
+}
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_froxel_inject(@builtin(global_invocation_id) tid: vec3<u32>) {
+    let dims = gFroxel.dims_vol_count.xyz;
+    if (tid.x >= dims.x || tid.y >= dims.y || tid.z >= dims.z) { return; }
+    let cell_f = vec3<f32>(tid) + 0.5 + gFroxel.jitter_light_flags.xyz;
+    let uvw = clamp(cell_f * gFroxel.inv_dims_near.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin_z = froxel_slice_depth(cell_f.z);
+    let far_h = gFroxelCam.inv_view_proj * vec4<f32>(uvw.x * 2.0 - 1.0, 1.0 - uvw.y * 2.0, 0.0, 1.0);
+    let ray_d = normalize(far_h.xyz / max(abs(far_h.w), 1e-6) - gFroxelCam.camera_pos_ext.xyz);
+    let wp = gFroxelCam.camera_pos_ext.xyz + ray_d * lin_z;
+
+    var sigma_t = gFroxelCam.camera_pos_ext.w * exp(-max(wp.y, 0.0) * gFroxelCam.ambient_height_falloff.w);
+    var albedo = vec3<f32>(0.85, 0.88, 0.92);
+    var phase_g = 0.55;
+    var emissive = vec3<f32>(0.0);
+    let vcount = gFroxel.dims_vol_count.w;
+    for (var vi = 0u; vi < vcount; vi = vi + 1u) {
+        let v = gFogVolumes[vi];
+        let d = froxel_eval_local_density(v, wp);
+        if (d > 0.0) {
+            let st = d * v.half_extents_ext.w;
+            let w = st / max(sigma_t + st, 1e-5);
+            albedo = mix(albedo, v.albedo_phase_g.xyz, w);
+            phase_g = mix(phase_g, v.albedo_phase_g.w, w);
+            sigma_t = sigma_t + st;
+            let em_rg = unpack2x16float(v.emissive_shape_height.x);
+            let em_bf = unpack2x16float(v.emissive_shape_height.y);
+            emissive = emissive + vec3<f32>(em_rg.x, em_rg.y, em_bf.x) * d;
+        }
+    }
+    var in_scat = gFroxelCam.ambient_height_falloff.xyz * sigma_t + emissive;
+    let lf = bitcast<u32>(gFroxel.jitter_light_flags.w);
+    let light_n = lf & 0xffffu;
+    for (var li = 0u; li < light_n; li = li + 1u) {
+        let l = gFroxelLights[li];
+        let kp = bitcast<u32>(l.spot_kind_cos.w);
+        let kind = kp & 0xfu;
+        var to_l = normalize(-l.pos_range.xyz);
+        var atten = 1.0;
+        if (kind != 0u) {
+            let delta = l.pos_range.xyz - wp;
+            let dist = length(delta);
+            if (dist >= l.pos_range.w) { continue; }
+            to_l = delta / max(dist, 1e-5);
+            let f = clamp(1.0 - dist / l.pos_range.w, 0.0, 1.0);
+            atten = (f * f) / max(dist * dist, 0.25);
+            if (kind == 1u) {
+                let outer_c = unpack2x16float(kp).y;
+                atten = atten * smoothstep(outer_c, min(outer_c + 0.12, 1.0), dot(-to_l, normalize(l.spot_kind_cos.xyz)));
+            }
+        }
+        in_scat = in_scat + l.color_intensity.rgb * (l.color_intensity.w * atten * froxel_henyey_greenstein(dot(ray_d, to_l), phase_g) * sigma_t) * albedo;
+    }
+    var cur = vec4<f32>(in_scat, sigma_t);
+    let blend = gFroxel.far_log_invlog_blend.w;
+    if (((lf >> 16u) & 1u) != 0u && blend > 0.0) {
+        let pclip = gFroxelCam.prev_view_proj * vec4<f32>(wp, 1.0);
+        if (pclip.w > gFroxel.inv_dims_near.w) {
+            let puv = vec2<f32>(pclip.x / pclip.w * 0.5 + 0.5, 0.5 - pclip.y / pclip.w * 0.5);
+            let pw = froxel_depth_to_slice(pclip.w) * gFroxel.inv_dims_near.z;
+            if (puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0 && pw >= 0.0 && pw <= 1.0) {
+                let hist = clamp(textureSampleLevel(gFroxelHistory, gFroxelLinearSamp, vec3<f32>(puv, pw), 0.0), cur * 0.25, max(cur * 2.5, vec4<f32>(0.05, 0.05, 0.05, 0.02)));
+                cur = mix(cur, hist, blend);
+            }
+        }
+    }
+    textureStore(gFroxelInjectOut, vec3<i32>(tid), cur);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_froxel_raymarch(@builtin(global_invocation_id) tid: vec3<u32>) {
+    let dims = gFroxel.dims_vol_count.xyz;
+    if (tid.x >= dims.x || tid.y >= dims.y) { return; }
+    var accum_scat = vec3<f32>(0.0);
+    var accum_t = 1.0;
+    var prev_z = gFroxel.inv_dims_near.w;
+    for (var k = 0u; k < dims.z; k = k + 1u) {
+        let next_z = froxel_slice_depth(f32(k + 1u));
+        let dz = max(next_z - prev_z, 1e-5);
+        prev_z = next_z;
+        let cell = textureLoad(gFroxelInjectedTex, vec3<i32>(i32(tid.x), i32(tid.y), i32(k)), 0);
+        let s = max(cell.rgb, vec3<f32>(0.0));
+        let sigma_t = max(cell.a, 0.0);
+        let step_t = exp(-sigma_t * dz);
+        let slice_int = select((s - s * step_t) / sigma_t, s * dz, sigma_t <= 1e-6);
+        accum_scat = accum_scat + accum_t * slice_int;
+        accum_t = accum_t * step_t;
+        textureStore(gFroxelIntegratedOut, vec3<i32>(i32(tid.x), i32(tid.y), i32(k)), vec4<f32>(accum_scat, accum_t));
+    }
+}
+
+fn apply_froxel_volumetrics(screen_uv: vec2<f32>, linear_depth: f32, scene_hdr: vec3<f32>) -> vec3<f32> {
+    let w = clamp(froxel_depth_to_slice(linear_depth) * gFroxel.inv_dims_near.z, 0.0, 1.0);
+    let vol = textureSampleLevel(gFroxelIntegratedTex, gFroxelLinearSamp, vec3<f32>(screen_uv, w), 0.0);
+    return scene_hdr * vol.a + vol.rgb;
+}
+"""
+}
