@@ -876,7 +876,8 @@ or `.Aces` for Rec.709 display formation.
 Supply a [scene](film_path/unified/scene_eval.blood) with one solved hit
 per pixel, split Mikk corner indices, AP1 materials, sorted projector
 inputs, HDRI and stable emitter indices. Positions are camera relative
-in metres, with positive Z forward and Y down. A zero-area emitter uses
+in right-handed metres with +X right, +Y up, -Z forward and positive
+depth equal to -Z. Raster rows increase down. A zero-area emitter uses
 point intensity. For a finite emitter or diffuse secondary patch, the
 cross product of the spans faces the receiver and RGB is radiance. Supply
 opaque visibility triangles and a bounded extinction function in the grid
@@ -919,6 +920,61 @@ dispatch index. Slang uses set zero and shifts the integrator's t and u
 registers by 1 and 13. The [graph tests](film_path/unified/shaders_tests.blood)
 check the Metal 3.1 structure and bindings. CPU results, compiler readback
 and Metal source checks give no device execution or timing evidence. The
-reference caches two angular tables per solved hit for small validation
-rasters. The GPU uses a shared atlas per material and one-dimensional
-dispatches of up to 65535 groups of 64 pixels.
+reference and GPU share one immutable spectral table per material. The
+hit record carries just the spatial finish, optional F0 override and IOR.
+Use 8 by 8 image tiles and 16 by 8 SER tiles. The exclusive radix prefix
+uses a single group. The graph supports UHD and 8K within the per-axis
+limits. Device capacity still determines which frames fit.
+
+## Submit unified film frames and SVGF v2
+
+Call [film_pipeline_plan](film_path/unified/profile.blood) with the frame, indexed scene
+and configuration. The default profile returns the existing E3.4 plan.
+For `.NextUnified`, match the raster and seed to the frame. The indexed
+scene belongs to the pinned path. The unified host supplies solved hits,
+lights and the opaque acceleration structure through the encoder.
+
+Implement [FilmEncoder](film_path/unified/submission.blood) in the device
+host and call `program.dispatch(epoch, sample)?` once per solved exposure.
+Sample indices start at zero. Use `program.shaders()` for compilation and
+bind every external view before its first read. The Windows
+[film_pipeline_windows](film_path/unified/profile.blood) entry selects the
+pinned DXIL path or submits all unified exposures. The host accumulates
+the exposure outputs. DXR and Vulkan use the HLSL graph. Metal uses MSL.
+The entry checks hardware consent and the measured working set before
+encoding. There is no implicit CPU fallback.
+
+- In `begin`, stage the sample and copy `FilmExposure.raster` into both
+  `@raster` and `FilmUniforms.raster`. Advance the epoch on cuts. Reset
+  previous surfaces, reservoirs, moments and guides when incompatible.
+- In `launch`, bind the supplied kernel and resource views, then dispatch
+  `groups` with `Kernel.threads`. Use the pass extent for its destination
+  and the full image dimensions for the bokeh tile reduction. Set the
+  radix shift, bloom level or wavelet stride from `parameter`. Honor the
+  barrier between every pair of passes, including repeated radix passes.
+- Bind `SurfaceBatch.paint_f0` to `@paintF0`. RGB holds the original paint
+  reflectance and W the unedited IOR. A changed finish adjusts both the
+  spectral envelope and the Snell guide. Bit 31 of a receiver tag marks
+  transmission support for forward and reverse reservoir evaluation.
+  `selectContact` writes the selected emitter displacement and jitter
+  for each pixel. `shadeFilm` tests both sky proposals against `@scene`.
+- In `finish`, wait for completion and sum the one-word-per-pixel
+  `volumeFault` plane. Invalid Air3D estimates zero the pixel's
+  transmittance. A nonzero sum or a missing fence discards the exposure.
+  Only `publish` may expose `beauty`, `rgba8` or persist `diTemporal`,
+  `giTemporal`, `surfaces`, `guides` and `moments` for the next frame.
+
+For STBN, advance the exposure for every sample. The toroidal dimension
+offset chooses a rank and the Owen-Sobol point selects a position inside
+that rank interval. Keep the seed shared across the image. A fixed frame
+and rank cover only the corresponding interval.
+
+The [D3D12 denoise executor](denoise/device.blood) also accepts the
+[three-lobe SVGF v2 layout](../denoise/gpu/svgf_plan.blood). Bind emission
+as a read-only buffer at t6 during resolve. Only u4 and u5 are writable.
+Supply the device working-set allowance in `DenoiseDevicePlan.budget_bytes`
+(default 16 GiB). It covers local buffers, upload staging and readback.
+Each upload has its own resource so combined staging can exceed 4 GiB.
+Each individual buffer and the combined terminal readback remain bounded
+by the D3D12 backend's 4 GiB resource limit. Use `plan.validate()?` for
+a device-free preflight.
