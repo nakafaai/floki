@@ -36,15 +36,15 @@ Run from the Floki repository root. Keep generated executables, manifests, and a
 2. Run offline scene inspection and CPU audits (no GPU, network, or external media required):
    ```sh
    blood --frozen --read-only-store test pkg/cli/first_shot_tests.blood --engine native
-   ./floki probe examples/room.json
-   ./floki catalog examples/room.json
-   ./floki scout examples/room.json 0 wide
+   ./floki probe builtin:calibration-studio
+   ./floki catalog builtin:calibration-studio
+   ./floki scout builtin:calibration-studio 0 wide
    ./floki station-audit
    ./floki rain-audit
    ./floki helio <new-output-dir>
    ```
    - `helio` requires a fresh output directory and writes 14 verified files (GLB, USDA, OpenVDB, mixed-precision EXR, PNG, 24-bit WAV) plus `manifest.json`.
-   - `verify examples/room.json` uses the current editorial policy (no tension-cue minimum) and exits `1` on the calibration room by design because framing fails. It has no `--profile` flag. The command checks authored cues, timing, physics inputs, rooms, poses, and framing.
+   - `verify builtin:calibration-studio` uses the current editorial policy (no tension-cue minimum) and exits `1` on the calibration studio by design because framing fails. It has no `--profile` flag. The command checks authored cues, timing, physics inputs, rooms, poses, and framing.
 3. Run workspace governance checks before committing:
    ```sh
    blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
@@ -64,10 +64,10 @@ Floki edits validated ABI 1 worlds in memory without mutating the source JSON fi
 
 ```sh
 ./floki session --api focal_mm
-./floki session examples/room.json --name lab --state lab.session --rev 0 --op-id mark --snapshot before
-./floki session examples/room.json --name lab --state lab.session --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50
-./floki session examples/room.json --name lab --state lab.session --rev 1 --query /parts/0/shots/0/camera/focal_mm
-./floki session examples/room.json --name lab --state lab.session --rev 1 --op-id undo --restore before
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 0 --op-id mark --snapshot before
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 1 --query /parts/0/shots/0/camera/focal_mm
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 1 --op-id undo --restore before
 ```
 
 ### Warm stdio MCP server and Live Companion preview
@@ -75,9 +75,9 @@ Floki edits validated ABI 1 worlds in memory without mutating the source JSON fi
 Launch one process per project. Standard output carries newline-delimited JSON-RPC 2.0 responses only (`--stdio`), or a single readiness JSON line followed by a strict `127.0.0.1` HTTP/1.1 + SSE + JSON-RPC 2.0 Live Inspector (`--preview`):
 
 ```sh
-./floki daemon --stdio examples/room.json --name lab --read-only
-./floki daemon --stdio examples/room.json --name lab --state lab.session
-./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
+./floki daemon --stdio builtin:calibration-studio --name lab --read-only
+./floki daemon --stdio builtin:calibration-studio --name lab --state lab.session
+./floki daemon --preview builtin:calibration-studio --name lab --port 4781 --web-only
 ```
 
 Only the modern `2026-07-28` MCP profile is served. Send `_meta` carrying `io.modelcontextprotocol/protocolVersion: "2026-07-28"` and `io.modelcontextprotocol/clientCapabilities: {}` on each `server/discover`, `tools/list`, and `tools/call` request. `initialize` handshakes and requests without the metadata are rejected.

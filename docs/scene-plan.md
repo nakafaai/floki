@@ -4,8 +4,8 @@ Build the [Floki CLI](production-guide.md#development) and run these commands fr
 
 ```sh
 ./floki plan --example gate.html
-./floki plan examples/room.json room.html
-./floki plan examples/room.json detail.html 0 1000000000 0.35
+./floki plan builtin:calibration-studio room.html
+./floki plan builtin:calibration-studio detail.html 0 1000000000 0.35
 ```
 
 Open a file directly in Chrome. It contains the drawing, controls and full measurement record. It needs no server, script or network. A successful export means the CLI opened a new file, wrote the document and read back identical bytes. Keep the SHA-256 from the JSON receipt with the source revision. The HTML includes object names, coordinates and IDs.

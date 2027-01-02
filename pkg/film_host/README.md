@@ -24,6 +24,7 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | [master.blood](master.blood) | Shared audio traversal, 24-bit WAV assembly, file identity checks and staged publication. |
 | [linear.blood](linear.blood) | Raw FilmPath candidate export and staged directory publication. |
 | [reference.blood](reference.blood) | CPU references for the coated glass workload and emissive calibration charts. |
+| [hair/reference.blood](hair/reference.blood) | Pin verification and CPU reference export for macro hair. |
 | `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
 | `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
 | [deliver.blood](deliver.blood) | Delivery policy, report and record types, `FilmDirectTelemetry`, exclusive staging and publication across Windows NVENC (`deliver_frames`) and Apple Silicon VideoToolbox (`deliver_frames_metal`, `deliver_direct_metal_host`). |
@@ -86,6 +87,16 @@ Retain the returned `LinearChartExport` with the reviewed inputs. Its `inputs_sh
 ## Publish a skin and wax comparison
 
 Pass the reviewed `SkinWaxInputs.digest()` to [export_skin_wax_reference](reference.blood) for the full CPU image. On an authorized device host, [capture_skin_wax](skin_wax_capture.blood) records the first frame and checks a second capture for exact replay. Follow the [comparison guide](../../docs/skin-wax.md) to verify the image, timing and memory records together.
+
+## Publish a macro hair CPU reference
+
+Review the [ribbons, lighting and fiber parameters](../render/README.md#inspect-macro-hair-on-the-cpu) from `floki_render.transport.MacroHair.new(.Dxr)?`. Keep the source revision and `hair.inputs().digest()` separately. Choose a fresh directory and reserve its sibling `DIRECTORY.staging`.
+
+```blood
+let pins = floki_film_host.export_hair_reference(directory, reviewed_inputs_sha256)?
+```
+
+The [exporter](hair/reference.blood) rebuilds the scene and checks the independent input digest before creating staging. It writes all 1920 × 1080 pixels at frame 12, tick 96, seed 1103 using 4096 CPU samples per pixel and the same verified block publication as glass. The schema 2 manifest carries `Workload { scene: .MacroHair }` and the 64-sample candidate plan digest. Keep both returned pins. Supply the approved manifest digest and the raw capture receipt digest to [linear-compare](../cli/README.md#compare-a-linear-film-frame). The [publication tests](hair/reference_tests.blood) exercise pin rejection and one full-budget pixel without opening a device.
 
 ## Publish a CPU calibration reference
 

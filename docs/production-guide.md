@@ -8,9 +8,9 @@ Build the [CLI](../pkg/cli/README.md) once to run offline audits and inspect sce
 blood --frozen --read-only-store build floki_cli.main --dev -o floki
 ./floki station-audit
 ./floki rain-audit
-./floki probe examples/room.json
-./floki catalog examples/room.json
-./floki scout examples/room.json 0 wide
+./floki probe builtin:calibration-studio
+./floki catalog builtin:calibration-studio
+./floki scout builtin:calibration-studio 0 wide
 ./floki help
 ./floki help session --json
 ```
@@ -71,21 +71,21 @@ Planning, audio mixing, and receipt verification run offline on any host; frame 
 | [Kestrel](../docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, momentum conservation checks, and procedural stereo Foley. | `./floki station-audit` |
 | [After Rain](../docs/after-rain.md) | Ten-second dusk clearing take across 43:30 and 9:16 gates sharing 2,400 simulation ticks, 480,000 stereo pairs, and paired light checks. | `./floki rain-audit` |
 | [Helio](../docs/helio.md) | Offline CPU regression exporting GLB snapshots, USDA/OpenVDB volume, mixed-precision EXR plates, composited PNGs, 24-bit WAV, and a SHA-256 manifest. | `./floki helio out-helio` |
-| [Calibration room](../examples/room.json) | Two-shot world for [CPU inspection](../pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails the current framing gate by design. Tracked in [provenance](../docs/provenance.md). | `./floki probe examples/room.json` |
+| [Calibration studio](../pkg/graph/graph.blood) | Built-in Pure Blood two-shot world (`builtin:calibration-studio`) for [CPU inspection](../pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails the current framing gate by design. Tracked in [provenance](../docs/provenance.md). | `./floki probe builtin:calibration-studio` |
 
 ## Agent workflow
 
 Floki exposes scenes to coding agents through one-shot commands (`floki session`), a warm stdio MCP server (`floki daemon --stdio`), and a loopback `127.0.0.1` Live Companion server (`floki daemon --preview`). The stdio path runs in-process on a validated world with no subprocesses, network sockets, or GPU allocation, and serves only the tested [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) profile (`server/discover`, `tools/list`, `tools/call`) with per-request metadata. Handshake-era `initialize` requests and requests without that metadata are rejected.
 
 ```sh
-./floki daemon --stdio examples/room.json --name lab --read-only
-./floki daemon --stdio examples/room.json --name lab --state lab.session
-./floki daemon --preview examples/room.json --name lab --port 4781 --web-only
+./floki daemon --stdio builtin:calibration-studio --name lab --read-only
+./floki daemon --stdio builtin:calibration-studio --name lab --state lab.session
+./floki daemon --preview builtin:calibration-studio --name lab --port 4781 --web-only
 ```
 
 [Companion](../pkg/companion/README.md) serves HTTP/1.1, persistent SSE, PNG and framed media with optional native TLS 1.3, WSS and HTTP/2 listeners. The [agent protocol](../docs/agent-session.md#viewport-methods) distinguishes accepted revisions, applied scenes and displayed evidence. Blood 0.0.30 cryptography is pre-alpha and unaudited. TLS needs the `tls.Tls` capability and JWT cryptography needs `crypto.Crypto`; the CLI preview root supplies `tls.Unaudited` and the grant issuer supplies `crypto.Unaudited`. Keep this profile on private loopback. See [ADR 0003](../docs/adr/0003-live-companion-viewport.md) for the separate GPU and Chrome gates.
 
-Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](../docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving `examples/room.json` untouched. See the official [Floki agent skill](../skills/floki/SKILL.md) and [agent sessions](../docs/agent-session.md) for the full tool catalog and the package-private planner helpers for in-package tests.
+Write tools (`floki_edit`, `floki_script`, `floki_snapshot_save`, `floki_snapshot_restore`) require `expectedRev` and a unique `opId` for optimistic concurrency and idempotent retries, accepting structured field paths or a bounded Psychoscript subset. Structured JSON errors (`SessionReply`, MCP JSON-RPC `error.data`, and CLI JSON failures) include a deterministic `"fix"` recovery hint, and `floki help [topic] [--json]` serves offline parameter and command references. The [seven-message MCP replay](../docs/helio.md#replay-the-agent-edit) saves snapshot `base` at revision 0, changes `/parts/0/shots/0/camera/focal_mm` from 35 mm to 50 mm at revision 1, and restores `base` at revision 2 back to 35 mm; reopening with `--read-only` rejects mutations while leaving the built-in calibration studio untouched. See the official [Floki agent skill](../skills/floki/SKILL.md) and [agent sessions](../docs/agent-session.md) for the full tool catalog and the package-private planner helpers for in-package tests.
 
 ## GPU backends
 

@@ -13,19 +13,19 @@ Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-li
 ## Start a session
 
 ```sh
-./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only
+./floki daemon --preview builtin:calibration-studio --name lab --port 0 --web-only --read-only
 ./floki daemon --preview path/to/pure-blood-film --name film-lab --port 0 --web-only --read-only
 ./floki daemon --preview path/to/pure-blood-game --name game-lab --port 0 --web-only
 ```
 
-[Pure Blood workspace attachment](workspace.blood) detects a Pure Blood `floki film` directory (`workspace.blood` + `show/` or `show/package.blood`) or `floki game` directory (`workspace.blood` + `rules/`/`game/`/`playable/` or `package.blood` + `game.blood`) directly without requiring a legacy `WORLD.json` file, while keeping full backward support for explicit ABI 1 JSON inputs such as `examples/room.json`. `load_workspace` reads the Blood manifests and sources via bounded no-follow reads, rejects symbolic links, hashes the workspace deterministically with BLAKE3, synthesizes a validated `floki_graph.WorldManifest`, and feeds the workspace's Blood source list to [InputWatch](hot_reload.blood) so edits trigger clean invalidation. The same resolver backs `floki export TARGET WORKSPACE_DIR OUT_DIR`.
+[Pure Blood workspace attachment](workspace.blood) detects a Pure Blood `floki film` directory (`workspace.blood` + `show/` or `show/package.blood`) or `floki game` directory (`workspace.blood` + `rules/`/`game/`/`playable/` or `package.blood` + `game.blood`) directly without requiring a legacy `WORLD.json` file, while keeping full support for built-in Pure Blood scene specs (`builtin:calibration-studio`, `builtin:block-study`) and explicit ABI 1 JSON files. `load_workspace` reads the Blood manifests and sources via bounded no-follow reads, rejects symbolic links, hashes the workspace deterministically with BLAKE3, synthesizes a validated `floki_graph.WorldManifest`, and feeds the workspace's Blood source list to [InputWatch](hot_reload.blood) so edits trigger clean invalidation. The same resolver backs `floki export TARGET WORKSPACE_DIR OUT_DIR`.
 
 The readiness line reports the actual port. Every listener binds to `127.0.0.1`. Port zero requests a free port. On the default uncredentialed loopback profile, only `GET /` and `GET /health` use the local path. Session data, events, media, controls and agent reads require a grant, and issuing a grant closes the local path for every route. Grant-protected sessions require authentication for every session route.
 
 To enable TLS, provide a matching PEM chain and key. Use a leaf with a subject alternative name for `127.0.0.1` and provision the corresponding trust anchor in the test client. The daemon creates the specified grant file exclusively. A pre-existing file prevents startup.
 
 ```sh
-./floki daemon --preview examples/room.json --name lab --state lab.session --port 4781 --web-only \
+./floki daemon --preview builtin:calibration-studio --name lab --state lab.session --port 4781 --web-only \
   --tls-chain chain.pem --tls-key key.pem --grant-file new-grant.json \
   --grant-role reviewer --grant-profile ed25519 --control-port 4782 --media-port 4783
 ```
@@ -41,7 +41,7 @@ The [issuer](grants.blood) signs grants using the operator-selected `ed25519` or
 Reserve the D3D12 adapter first. Use a private, local, writable directory for the state and a fresh grant file. From the reviewed repository root, start the exact executable approved by the build owner. Supply its full path and lowercase SHA-256 digest. The executable and the reviewed package lock are checked before the [device worker](../cli/session_cli.blood) starts.
 
 ```powershell
-& $approvedExe daemon --preview examples/room.json --name lab --port 0 --web-only --state "$private/lab" --grant-file "$private/review.json" --grant-role reviewer --enable-hardware d3d12 --build-sha256 $approvedSha256 --until-grant-removed
+& $approvedExe daemon --preview builtin:calibration-studio --name lab --port 0 --web-only --state "$private/lab" --grant-file "$private/review.json" --grant-role reviewer --enable-hardware d3d12 --build-sha256 $approvedSha256 --until-grant-removed
 ```
 
 Open the printed loopback origin in Chrome and choose the new grant file. The [live panel](viewer/transport.blood) authenticates requests in memory, subscribes to metadata with the last event ID and checks both the PNG and the decoded RGBA digest. The private page supports stills for the first part at 1032 by 720 pixels and 60 frames per second. It opens no game input lease. The uncredentialed shell contains no project data.
