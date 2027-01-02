@@ -1,6 +1,6 @@
 # Film studies
 
-Use a five-second shot to check a change to the film camera. Each scene takes a shutter time in seconds, builds a world in metres and uses the same [DXR film camera](../pkg/cli/film_camera.blood). The recordings stay on the original timeline.
+Use a five-second shot to check a change to the film camera. Each scene takes a shutter time in seconds, builds a world in metres and uses the same [DXR film camera](../pkg/cli/film/camera.blood). The recordings stay on the original timeline.
 
 | Shot | Inspect | Event frame | Stereo pair |
 | --- | --- | ---: | ---: |

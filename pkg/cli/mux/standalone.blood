@@ -1,0 +1,448 @@
+/// Standalone MOV/MP4 muxer (`floki mux`) for raw Annex-B H.264/HEVC elementary
+/// streams and optional WAV audio without requiring a WORLD.json.
+namespace floki_cli
+
+priv const STANDALONE_MUX_SCHEMA: u32 = 1
+
+@derive(Copy, Eq)
+priv enum StandaloneContainer {
+    Mov,
+    Mp4,
+}
+
+priv struct StandaloneMuxOptions {
+    priv video: str
+    priv codec: floki_interop.MuxCodec
+    priv fps_num: u32
+    priv fps_den: u32
+    priv wav: Option<str> = .None
+    priv out: str
+    priv format: StandaloneContainer
+}
+
+@derive(std.Json)
+priv struct StandaloneMuxReport {
+    pub ok: bool
+    pub schema: u32 = STANDALONE_MUX_SCHEMA
+    pub kind: str = "mux"
+    pub format: str
+    pub codec: str
+    pub output: str
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps_num: u32 = 0
+    pub fps_den: u32 = 1
+    pub frames: u32 = 0
+    pub has_audio: bool = false
+    pub audio_samples: u64 = 0
+    pub file_bytes: u64 = 0
+    pub sha256: str = ""
+    @std.Json(omit_empty)
+    pub faststart_ok: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None
+}
+
+priv fn standalone_mux_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: floki mux --video ANNEXB --codec h264|hevc --fps NUM/DEN [--wav AUDIO.wav] --out OUT.mov|OUT.mp4")
+    2
+}
+
+priv fn parse_rational_fps(raw: str) -> Option<(u32, u32)> {
+    let parts = raw.split("/")
+    if parts.len() != 2 { return .None }
+    let num = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let den = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if num == 0 || den == 0 || den > 100000 || num > std.u32.MAX.to_u64() ||
+        num < den || num > 240 * den {
+        return .None
+    }
+    .Some((num.to_u32(), den.to_u32()))
+}
+
+priv fn parse_standalone_mux_options(args: [str]) -> Option<StandaloneMuxOptions> {
+    if args.len() < 9 || args[0] != "mux" || (args.len() - 1) % 2 != 0 { return .None }
+    let video: Option<str> = .None
+    let codec: Option<floki_interop.MuxCodec> = .None
+    let fps: Option<(u32, u32)> = .None
+    let wav: Option<str> = .None
+    let out: Option<str> = .None
+    let seen = Set.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        let value = args[i + 1]
+        if !seen.insert(flag.clone()) || value.trim().is_empty() || value.starts_with("-") {
+            return .None
+        }
+        match flag {
+            "--video" => video = .Some(value.clone()),
+            "--codec" => match value {
+                "h264" => codec = .Some(.H264),
+                "hevc" => codec = .Some(.Hevc),
+                _ => return .None,
+            },
+            "--fps" => {
+                let .Some(parsed) = parse_rational_fps(value) else { return .None }
+                fps = .Some(parsed)
+            },
+            "--wav" => wav = .Some(value.clone()),
+            "--out" => out = .Some(value.clone()),
+            _ => return .None,
+        }
+        i += 2
+    }
+    let .Some(video_path) = video else { return .None }
+    let .Some(selected_codec) = codec else { return .None }
+    let .Some((fps_num, fps_den)) = fps else { return .None }
+    let .Some(out_path) = out else { return .None }
+    let format: StandaloneContainer = if out_path.ends_with(".mov") {
+        .Mov
+    } else if out_path.ends_with(".mp4") {
+        .Mp4
+    } else {
+        return .None
+    }
+    .Some(StandaloneMuxOptions {
+        video: video_path, codec: selected_codec, fps_num, fps_den, wav, out: out_path, format,
+    })
+}
+
+@derive(Copy)
+priv struct StandaloneNalSpan {
+    priv sc_start: u64
+    priv nal_start: u64
+    priv nal_end: u64
+}
+
+/// Scan raw Annex-B bytes for NAL units separated by 3-byte or 4-byte start codes.
+priv fn scan_standalone_annex_nals(bytes: [u8]) -> Vec<StandaloneNalSpan> fails { floki_core.FlokiError } {
+    let spans = Vec.new<StandaloneNalSpan>()
+    let len = bytes.len()
+    let i: u64 = 0
+    let cur_sc: u64 = 0
+    let cur_nal: u64 = 0
+    let in_nal = false
+    while i < len {
+        let sc_len: u64 = if i + 3 <= len && bytes[i] == 0u8 && bytes[i + 1] == 0u8 && bytes[i + 2] == 1u8 {
+            3u64
+        } else if i + 4 <= len && bytes[i] == 0u8 && bytes[i + 1] == 0u8 && bytes[i + 2] == 0u8 && bytes[i + 3] == 1u8 {
+            4u64
+        } else {
+            0u64
+        }
+        if sc_len > 0u64 {
+            if in_nal && i > cur_nal {
+                spans.push(StandaloneNalSpan { sc_start: cur_sc, nal_start: cur_nal, nal_end: i })
+            }
+            cur_sc = i
+            cur_nal = i + sc_len
+            in_nal = true
+            i += sc_len
+            continue
+        }
+        i += 1
+    }
+    if in_nal && len > cur_nal {
+        spans.push(StandaloneNalSpan { sc_start: cur_sc, nal_start: cur_nal, nal_end: len })
+    }
+    if spans.is_empty() { fail .Invalid { field: "mux.annex_b.empty" } }
+    spans
+}
+
+priv fn standalone_nal_is_vcl(codec: floki_interop.MuxCodec, b0: u8) -> bool {
+    match codec {
+        .H264 => {
+            let k = b0 & 31u8
+            k >= 1u8 && k <= 5u8
+        },
+        .Hevc => ((b0 >> 1u8) & 63u8) <= 31u8,
+    }
+}
+
+priv fn standalone_nal_is_sync(codec: floki_interop.MuxCodec, b0: u8) -> bool {
+    match codec {
+        .H264 => (b0 & 31u8) == 5u8,
+        .Hevc => {
+            let k = (b0 >> 1u8) & 63u8
+            k >= 16u8 && k <= 21u8
+        },
+    }
+}
+
+priv fn standalone_starts_new_au(codec: floki_interop.MuxCodec, bytes: [u8], span: StandaloneNalSpan) -> bool {
+    let nlen = span.nal_end - span.nal_start
+    if nlen < 2u64 { return false }
+    let b0 = bytes[span.nal_start]
+    match codec {
+        .H264 => {
+            let k = b0 & 31u8
+            if k == 6u8 || k == 7u8 || k == 8u8 || k == 9u8 { return true }
+            if k >= 1u8 && k <= 5u8 { return (bytes[span.nal_start + 1u64] & 0x80u8) != 0u8 }
+            false
+        },
+        .Hevc => {
+            let k = (b0 >> 1u8) & 63u8
+            if k == 32u8 || k == 33u8 || k == 34u8 || k == 35u8 || k == 39u8 ||
+                (k >= 41u8 && k <= 44u8) || (k >= 48u8 && k <= 55u8) {
+                return true
+            }
+            if k <= 31u8 && nlen >= 3u64 { return (bytes[span.nal_start + 2u64] & 0x80u8) != 0u8 }
+            false
+        },
+    }
+}
+
+@derive(Copy)
+priv struct StandaloneAuSpan {
+    priv start: u64
+    priv end: u64
+    priv idr: bool
+}
+
+priv struct ParsedAnnexStream {
+    priv width: u32
+    priv height: u32
+    priv gop: u32
+    priv units: Vec<StandaloneAuSpan>
+}
+
+priv fn parse_standalone_annex_stream(bytes: [u8], codec: floki_interop.MuxCodec)
+    -> ParsedAnnexStream fails { floki_core.FlokiError } {
+    let nals = scan_standalone_annex_nals(bytes)?
+    let sps: Option<StandaloneNalSpan> = .None
+    let units = Vec.new<StandaloneAuSpan>()
+    let au_start = nals[0].sc_start
+    let au_has_vcl = false
+    let au_idr = false
+    for idx in 0..nals.len() {
+        let span = nals[idx]
+        let b0 = bytes[span.nal_start]
+        if au_has_vcl && standalone_starts_new_au(codec, bytes, span) {
+            units.push(StandaloneAuSpan { start: au_start, end: span.sc_start, idr: au_idr })
+            au_start = span.sc_start
+            au_has_vcl = false
+            au_idr = false
+        }
+        match codec {
+            .H264 => {
+                if (b0 & 31u8) == 7u8 && sps.is_none() { sps = .Some(span) }
+            },
+            .Hevc => {
+                if ((b0 >> 1u8) & 63u8) == 33u8 && sps.is_none() { sps = .Some(span) }
+            },
+        }
+        if standalone_nal_is_vcl(codec, b0) {
+            au_has_vcl = true
+            if standalone_nal_is_sync(codec, b0) { au_idr = true }
+        }
+    }
+    if au_has_vcl {
+        units.push(StandaloneAuSpan { start: au_start, end: bytes.len(), idr: au_idr })
+    }
+    if units.is_empty() || !units[0].idr { fail .Invalid { field: "mux.video.frames" } }
+    let .Some(sps_span) = sps else { fail .Invalid { field: "mux.video.sps" } }
+    let sps_slice = bytes[sps_span.nal_start..sps_span.nal_end]
+    let (width, height): (u32, u32) = match codec {
+        .H264 => {
+            let info = floki_interop.parse_h264_sps(sps_slice) catch {
+                _ => fail .Invalid { field: "mux.h264.sps" },
+            }
+            (info.width, info.height)
+        },
+        .Hevc => {
+            let info = floki_interop.parse_hevc_sps(sps_slice) catch {
+                _ => fail .Invalid { field: "mux.hevc.sps" },
+            }
+            (info.width, info.height)
+        },
+    }
+    let gop: u32 = units.len().to_u32()
+    for i in 1..units.len() {
+        if units[i].idr {
+            gop = i.to_u32()
+            break
+        }
+    }
+    if gop == 0u32 { gop = 1u32 }
+    ParsedAnnexStream { width, height, gop, units: move units }
+}
+
+priv fn decode_wav_to_stereo_f32(path: str) -> (Vec<f32>, u64)
+    needs { std.sys.Fs } fails { floki_core.FlokiError } {
+    let raw = std.sys.Fs.read(path) catch { _ => fail .Invalid { field: "mux.wav.read" } }
+    let pcm = floki_audio.decode_wav_pcm(raw.view_of())?
+    let pairs = pcm.frames()?
+    if pairs == 0u64 { fail .Invalid { field: "mux.wav.empty" } }
+    if pcm.channels == 2u32 { return (move pcm.samples, pairs) }
+    let stereo = Vec.with_capacity<f32>(pairs * 2u64)
+    for sample in pcm.samples {
+        stereo.push(sample)
+        stereo.push(sample)
+    }
+    (move stereo, pairs)
+}
+
+priv fn build_standalone_mov(video_bytes: [u8], parsed: ParsedAnnexStream, opts: StandaloneMuxOptions,
+    move wav_stereo: Option<(Vec<f32>, u64)>) -> (Vec<u8>, u64) fails { floki_core.FlokiError } {
+    let frames = parsed.units.len().to_u32()
+    let view = floki_interop.MuxView {
+        stream: 0, codec: opts.codec,
+        extent: floki_core.Extent { width: parsed.width, height: parsed.height },
+        fps_num: opts.fps_num, fps_den: opts.fps_den, frames, gop: parsed.gop,
+    }
+    let expected_span = view.sample_range() catch { _ => fail .Invalid { field: "mux.clock" } }
+    let expected_pairs = expected_span.end - expected_span.start
+    let pcm_samples = match wav_stereo {
+        .Some((samples, pairs)) => {
+            if pairs != expected_pairs { fail .Invalid { field: "mux.audio_duration" } }
+            move samples
+        },
+        .None => Vec.filled<f32>(expected_pairs * 2u64, 0.0f32),
+    }
+    let packets = Vec.with_capacity<floki_interop.MuxPacket>(parsed.units.len())
+    let packed = Vec.with_capacity<u8>(video_bytes.len())
+    for i in 0..parsed.units.len() {
+        let u = parsed.units[i]
+        let offset = packed.len()
+        let length = u.end - u.start
+        for k in u.start..u.end { packed.push(video_bytes[k]) }
+        let ts = i * opts.fps_den.to_u64()
+        packets.push(floki_interop.MuxPacket {
+            frame: i.to_u32(), offset, length, pts: ts, dts: ts,
+            duration: opts.fps_den.to_u64(), idr: u.idr,
+        })
+    }
+    let stream = floki_interop.MuxStream { view, packets: move packets, bytes: move packed, eos: true }
+    let mix = floki_interop.MovieMix { samples: move pcm_samples }
+    let movie = floki_interop.mux_movie(move stream, move mix) catch {
+        _ => fail .Invalid { field: "mux.mov.encode" },
+    }
+    let out = std.bytes.Bytes.with_capacity(movie.size())
+    movie.write(mut out) catch { _ => fail .Invalid { field: "mux.mov.write" } }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let _ = floki_interop.verify_mov(bytes.view_of()) catch {
+        _ => fail .Invalid { field: "mux.mov.verify" },
+    }
+    (move bytes, expected_pairs)
+}
+
+priv fn encode_standalone_aac(stereo: [f32], pairs: u64, fps_num: u32, fps_den: u32, frames: u32)
+    -> floki_interop.EncodedAacTrack fails { floki_core.FlokiError } {
+    let plan = floki_interop.AacPlan.new_rational(floki_interop.AAC_SAMPLE_RATE, fps_num, fps_den, frames) catch {
+        _ => fail .Invalid { field: "mux.aac.clock" },
+    }
+    let count = plan.packet_count()
+    let packets = Vec.filled<Vec<u8>>(count, [])
+    if stereo.len() != pairs * 2u64 { fail .Invalid { field: "mux.aac.shape" } }
+    plan.encode(stereo, 0, mut packets.items.slice_mut(0, count))
+    plan.finish(move packets) catch { _ => fail .Invalid { field: "mux.aac.encode" } }
+}
+
+priv fn build_standalone_mp4(video_bytes: [u8], parsed: ParsedAnnexStream, opts: StandaloneMuxOptions,
+    move wav_stereo: Option<(Vec<f32>, u64)>) -> (Vec<u8>, u64) fails { floki_core.FlokiError } {
+    let frames = parsed.units.len().to_u32()
+    if wav_stereo.is_none() {
+        let sha = std.enc.hex_32(std.crypto.sha256(video_bytes))
+        let mp4 = floki_interop.remux_annex_b_bytes(
+            video_bytes, sha, .Some(opts.codec), .Some((opts.fps_num, opts.fps_den)),
+        ) catch { _ => fail .Invalid { field: "mux.mp4.remux" } }
+        return (move mp4, 0u64)
+    }
+    let .Some((stereo, pairs)) = move wav_stereo else { fail .Invalid { field: "mux.wav" } }
+    if opts.codec == .Hevc {
+        let aac = encode_standalone_aac(stereo.view_of(), pairs, opts.fps_num, opts.fps_den, frames)?
+        let aus = Vec.with_capacity<floki_interop.HevcAccessUnit>(parsed.units.len())
+        for u in parsed.units {
+            let buf = Vec.with_capacity<u8>(u.end - u.start)
+            for k in u.start..u.end { buf.push(video_bytes[k]) }
+            aus.push(floki_interop.HevcAccessUnit { annex_b: move buf, is_keyframe: u.idr })
+        }
+        let mp4 = floki_interop.mux_hevc_mp4_bytes(
+            parsed.width, parsed.height, opts.fps_num, opts.fps_den, aus.view_of(), .Some(move aac),
+        ) catch { _ => fail .Invalid { field: "mux.mp4.hevc" } }
+        return (move mp4, pairs)
+    }
+    if opts.fps_den == 1u32 && floki_interop.AAC_SAMPLE_RATE % opts.fps_num == 0u32 {
+        let aac = encode_standalone_aac(stereo.view_of(), pairs, opts.fps_num, opts.fps_den, frames)?
+        let aus = Vec.with_capacity<floki_interop.H264AccessUnit>(parsed.units.len())
+        for u in parsed.units {
+            let buf = Vec.with_capacity<u8>(u.end - u.start)
+            for k in u.start..u.end { buf.push(video_bytes[k]) }
+            aus.push(floki_interop.H264AccessUnit { annex_b: move buf, is_keyframe: u.idr })
+        }
+        let mp4 = floki_interop.mux_delivery_mp4_bytes(
+            parsed.width, parsed.height, opts.fps_num, aus.view_of(), .Some(move aac),
+        ) catch { _ => fail .Invalid { field: "mux.mp4.h264" } }
+        return (move mp4, pairs)
+    }
+    let (mov_bytes, expected_pairs) = build_standalone_mov(video_bytes, parsed, opts, .Some((move stereo, pairs)))?
+    let mov_sha = std.enc.hex_32(std.crypto.sha256(mov_bytes.view_of()))
+    let mp4 = floki_interop.remux_mov_bytes(
+        mov_bytes.view_of(), mov_sha, .Some(.H264), .Some((opts.fps_num, opts.fps_den)),
+    ) catch { _ => fail .Invalid { field: "mux.mp4.rational" } }
+    (move mp4, expected_pairs)
+}
+
+priv fn emit_standalone_mux_report(report: StandaloneMuxReport) -> u8 needs { std.sys.Stdio } {
+    let line = std.json.encode(report)
+    line.push("\n")
+    std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mux: cannot write report")
+            return 1
+        },
+    }
+    if report.ok { return 0 }
+    let detail = report.error ?? "invalid"
+    std.sys.Stdio.eprintln("mux: failed ($detail)")
+    1
+}
+
+/// Entrypoint for `floki mux --video ANNEXB --codec h264|hevc --fps NUM/DEN [--wav WAV] --out OUT.mov|OUT.mp4`.
+pub fn mux_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(opts) = parse_standalone_mux_options(args) else { return standalone_mux_usage() }
+    let fmt_name = if opts.format == .Mov { "mov" } else { "mp4" }
+    let codec_name = if opts.codec == .Hevc { "hevc" } else { "h264" }
+    let report = StandaloneMuxReport {
+        ok: false, format: fmt_name, codec: codec_name, output: opts.out.clone(),
+        fps_num: opts.fps_num, fps_den: opts.fps_den, has_audio: opts.wav.is_some(),
+    }
+    try {
+        let video_bytes = std.sys.Fs.read(opts.video) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "mux.video.read" },
+        }
+        if video_bytes.is_empty() { fail floki_core.FlokiError.Invalid { field: "mux.video.empty" } }
+        let parsed = parse_standalone_annex_stream(video_bytes.view_of(), opts.codec)?
+        report.width = parsed.width
+        report.height = parsed.height
+        report.frames = parsed.units.len().to_u32()
+        let wav_stereo: Option<(Vec<f32>, u64)> = match opts.wav {
+            .Some(wav_path) => .Some(decode_wav_to_stereo_f32(wav_path)?),
+            .None => .None,
+        }
+        let (out_bytes, audio_samples) = match opts.format {
+            .Mov => build_standalone_mov(video_bytes.view_of(), parsed, opts, move wav_stereo)?,
+            .Mp4 => build_standalone_mp4(video_bytes.view_of(), parsed, opts, move wav_stereo)?,
+        }
+        if opts.format == .Mp4 {
+            let layout = floki_interop.inspect_mp4_layout(out_bytes.view_of()) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "mux.mp4.verify" },
+            }
+            let _ = floki_interop.parse_mp4_bytes(out_bytes.view_of()) catch {
+                _ => fail floki_core.FlokiError.Invalid { field: "mux.mp4.verify" },
+            }
+            report.faststart_ok = .Some(layout.faststart_ok)
+        }
+        std.sys.Fs.write_atomic(opts.out, out_bytes.view_of()) catch {
+            _ => fail floki_core.FlokiError.Invalid { field: "mux.out.write" },
+        }
+        report.ok = true
+        report.audio_samples = audio_samples
+        report.file_bytes = out_bytes.len()
+        report.sha256 = std.enc.hex_32(std.crypto.sha256(out_bytes.view_of()))
+    } catch {
+        error => report.error = .Some(floki_verify.error_reason(error)),
+    }
+    emit_standalone_mux_report(report)
+}

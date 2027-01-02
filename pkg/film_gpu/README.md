@@ -51,11 +51,13 @@ Both backends use [the compiled ink upload](../ink/compiler/covered_frame.blood)
 
 Use the [visibility contract](../visibility/README.md#read-four-samples-per-pixel) to interpret `floki_visibility.Samples`. Each pixel has four axial depths and owner slots in rotated-grid order. Match `table_digest` to the bound surface table before interpreting one-based triangle witnesses. Only the exact nonempty probe returns per-path masks. Counts use strips of at most 64 rows and omit the path tail. They include misses, paint, ambiguity and inconsistent owner, depth or witness values.
 
-Direct3D 12 checks the resident header again after the copy fence. Metal keeps the upload layout with the completed exposure and gathers the requested rows from tightly packed planes. Both feed the same mask decoder and witness checks. The [plate regression](film_gpu_tests.blood) separates foreground and background draws with a save. On the half-pixel boundary two lanes belong to each surface. The expected resolved RGBA8 bytes are `78 58 68 ff`.
+Direct3D 12 checks the resident header again after the copy fence. Metal keeps the upload layout with the completed exposure and gathers the requested rows from tightly packed planes. Both feed the same mask decoder and witness checks. The [plate regression](session_tests.blood) separates foreground and background draws with a save. On the half-pixel boundary two lanes belong to each surface. The expected resolved RGBA8 bytes are `78 58 68 ff`.
 
 ## Backends
 
 The Windows x64 backend is a trimmed Direct3D 12 implementation in the package root:
+
+- `session.blood`: public linear `FilmGpuSession`, `FilmGpuHost`, and `VisibilityMode` API entrypoints (replacing the retired `film_gpu.blood` stutter name).
 
 - `sys.blood`, `com.blood` and `abi.blood`: Win32 loader calls, `@indirect` COM vtable bindings, D3D12/DXGI/DXC/DXR ABI records and layout checks.
 - `context.blood`, `fence.blood`, `device.blood`: session context, partial-open unwind, resource creation, barrier batches, bounded fence waits (`10,000 ms` timeout), `UINT64_MAX` device-removed guard in retired resource reclamation, drain-checked teardown, descriptor binding and RGBA8 readback.
@@ -84,7 +86,7 @@ With explicit device access, run `blood --frozen test pkg/film_gpu/shaders/recei
 
 ## Checks
 
-Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/film_gpu_tests.blood pkg/film_gpu/frame_tests.blood --engine native`. The [shared frame tests](../film_pass/frame_tests.blood) trace submission order and cleanup after invalid inputs, upload, rendering and evidence failures. The [session tests](frame_tests.blood) check device admission, driver codes and retained history reset. With device permission, include the Windows hardware tests using Blood 0.0.30:
+Run the CPU checks from the workspace root with `blood --frozen test pkg/ink pkg/visibility pkg/film_pass pkg/film_gpu/session_tests.blood pkg/film_gpu/frame_tests.blood --engine native`. The [shared frame tests](../film_pass/frame_tests.blood) trace submission order and cleanup after invalid inputs, upload, rendering and evidence failures. The [session tests](frame_tests.blood) check device admission, driver codes and retained history reset. With device permission, include the Windows hardware tests using Blood 0.0.30:
 
 ```sh
 blood --frozen test pkg/film_gpu
@@ -94,14 +96,14 @@ The CPU tests cover Windows ABI/context layouts, scene scissors, noise tables, r
 
 ### Alternating HD plates
 
-With permission to use a Windows DXR device, run just the [D3D12 take](film_gpu_hardware_tests.blood) from the workspace root.
+With permission to use a Windows DXR device, run just the [D3D12 take](session_hardware_tests.blood) from the workspace root.
 
 ```sh
-blood --frozen test pkg/film_gpu/film_gpu_hardware_tests.blood --engine native --tag hardware -k "alternates HD plates"
+blood --frozen test pkg/film_gpu/session_hardware_tests.blood --engine native --tag hardware -k "alternates HD plates"
 ```
 
 One session renders A, B and A again at 1920 × 1080 with the [standalone Metal take's inputs](../../scripts/metal/main.blood). The camera looks down the negative Z axis from (0, 0, 3) with a 96-pixel focal length. A places the foreground on the right at two metres and the background at three. B puts the foreground on the left at four metres and the background at five. Both colors and parent IDs change. A plate save separates the draws at each exposure.
 
-The [analytic expectations](film_gpu_tests.blood) specify the exact RGBA8 and nearest parent ID for every pixel, including the two-lane mix at column 713. Axial depth must differ by less than 0.00001 metres. The probe at columns 712 through 714 on row 997 checks masks, owner slots, depths and triangle witnesses. Across 6,220,800 pixels, all 24,883,200 samples must be painted with no misses, ambiguity or inconsistent witnesses.
+The [analytic expectations](session_tests.blood) specify the exact RGBA8 and nearest parent ID for every pixel, including the two-lane mix at column 713. Axial depth must differ by less than 0.00001 metres. The probe at columns 712 through 714 on row 997 checks masks, owner slots, depths and triangle witnesses. Across 6,220,800 pixels, all 24,883,200 samples must be painted with no misses, ambiguity or inconsistent witnesses.
 
 The CPU test checks the compiled plate inputs and three probe pixels against those expectations without opening a device. This fixture covers two flat surfaces. Production parity for Nenek Sukahati requires separate comparisons of rendered episode frames.

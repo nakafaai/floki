@@ -83,7 +83,7 @@ floki film run my_short.blood [--sdk-dir PATH] [--opt z|3] [--lto full|thin] [--
 
 The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pub struct State`, and `pub layer Film(state: State): floki_film_show.FilmShow` with no `std.Unsafe`, `floki_gpu`, or `floki_film_host` references. The CLI validates the source statically (reporting structured issues with `"fix"` hints on invalid paths, syntax markers, or forbidden references), fingerprints the resolved SDK tree digest, SDK `package.lock`, host wrapper template, compiler identity (`blood --version` and toolchain env), target/opt/lto flags, and show source digest before declaring any cache hit, synthesizes a content-hashed scratch workspace wired to the verified local SDK cache or `--sdk-dir` while keeping `show` capability-free (`caps: []`), and compiles `film.main`. `floki film run FILE.blood` verifies its schema 2 `quick-build.json` receipt (including SDK tree, lock, compiler, source, and binary digests) so in-place `--sdk-dir` edits, cache tampering, compiler upgrades, or source edits automatically trigger a clean rebuild; unchanged runs reuse the cached binary and forward extra arguments directly (defaulting to `--lint`). `floki film run DIR` verifies the same project, SDK, compiler, and flag fingerprint against `out/.floki-run-receipt.json`, rebuilding automatically whenever project files, `--sdk-dir`, flags, or compiler identity change.
 
-`film verify|render|deliver|serve|watch DIR ...` (and direct `film --serve [DIR] ...` / `film --watch [DIR] [PATH ...]`) spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver`/`serve`/`watch` to `--verify`/`--render`/`--deliver`/`--serve`/`--watch`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify`, `--deliver`, `--serve` and `--watch`. Every device command requires `--enable-hardware INDEX`. Delivery verifies the movies and records before publishing a new directory. `--verify --deliver DIR` verifies a delivery directory offline. The workspace [DAG check](dag.blood) enforces 215 direct package grants across all 49 packages, including `floki_film_host`'s typed Metal grants (`visibility`, `ink`, `pass`, `mtl`, `metal`, `film_pass`, `film_metal`). See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
+`film verify|render|deliver|serve|watch DIR ...` (and direct `film --serve [DIR] ...` / `film --watch [DIR] [PATH ...]`) spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver`/`serve`/`watch` to `--verify`/`--render`/`--deliver`/`--serve`/`--watch`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify`, `--deliver`, `--serve` and `--watch`. Every device command requires `--enable-hardware INDEX`. Delivery verifies the movies and records before publishing a new directory. `--verify --deliver DIR` verifies a delivery directory offline. The workspace [DAG check](dag.blood) enforces 217 direct package grants across all 49 packages, including `floki_film_host`'s typed Metal grants (`visibility`, `ink`, `pass`, `mtl`, `metal`, `film_pass`, `film_metal`). See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
 
 ## Make a fast-start MP4 from an approved MOV
@@ -460,13 +460,23 @@ floki game web-bundle . web-dist
 
 The [web packager](game/web_package.blood) accepts a project directory or its `game.plan` and a new destination directory, with optional `--build-receipt FILE`, `--wasm FILE`, `--width N`, `--height N`, `--dpr F` and `--title TEXT`. It verifies the plan, `wasm32-wasip1` target declaration, zero desktop asset bindings, source and lock digests against `game.wasi.build`, WASM binary magic and SHA-256 digest before generating the zero-CDN, iframe-safe [WASI Preview 1, WebGPU and WebAudio host](../mobile_web/wasi_web_host.blood) (`index.html`, canonical resident `FLKW`/`S3DC`/`S3DF` WGSL `present.wgsl` with `vs_world`, `fs_world`, `vs_shadow`, `fs_post` and `vs_rect`), staging `game.wasm` and `web.manifest`, writing a deterministic `web-itch.zip` with root-relative paths, and reopening `web-itch.zip` to verify every entry's SHA-256 pin against the decoded `web.manifest`. The command never launches a browser, uploads an archive or spawns a compiler.
 
-### Check a stage or compare supplied frames
+### Check a stage, verify standalone media, or mux containers
 
 ```sh
 floki game deck-audit . --stage linux-stage --vdf linux-preview --out deck.audit
 floki verify frame-diff reference.png candidate.png --threshold 0.01 --out diff.png
 floki verify frame-diff reference.png candidate.png --corpus golden.corpus --frame lobby-tick-12
+floki verify media --wav tone.wav
+floki verify media --mov master.mov
+floki verify media --mp4 delivery.mp4
+floki verify media --png frame.png
+floki mux --video stream.h264 --codec h264 --fps 30000/1001 --wav master.wav --out out.mov
+floki mux --video stream.h265 --codec hevc --fps 24000/1001 --wav master.wav --out out.mp4
 ```
+
+The [standalone media verifier](verify/media.blood) inspects WAV (`floki_audio.decode_wav` + BS.1770-4 metering), QuickTime MOV (`floki_interop.verify_mov`), MP4 (`floki_interop.parse_mp4_ftyp` + `inspect_mp4_layout` + `parse_mp4_bytes` + SPS/PPS validation), and PNG (`floki_verify.inspect_png`) directly without requiring a `WORLD.json`, emitting structured JSON and returning exit code 0 on valid media, 1 on corrupt/missing media, and 2 on bad flags.
+
+The [standalone muxer](mux/standalone.blood) muxes raw Annex-B H.264 or HEVC elementary streams with optional WAV audio (`floki_audio.decode_wav_pcm`) at an exact rational `--fps NUM/DEN` into verified QuickTime `.mov` (`floki_interop.mux_movie` + `verify_mov`) or `+faststart` `.mp4` (`floki_interop.remux_annex_b_bytes`, `mux_delivery_mp4_bytes`, `mux_hevc_mp4_bytes`, `remux_mov_bytes`) containers without requiring a `WORLD.json`.
 
 The [offline Deck audit](game/deck_audit.blood) accepts a directory or `game.plan`. Supply a stage with nonempty `notices.txt` at its root. The audit checks the expected Linux runtime library name and rejects staged Windows DLLs. It generates a Linux VDF preview and exercises 1280 by 800 HUD bounds, controller input and save round trips in the generic host fixture. Optional `--vdf` and `--out` save the preview and text report. Expect `device_validated=false` even on success. A pass cannot establish that the title runs on Deck or Proton.
 
@@ -1054,7 +1064,7 @@ The [hawser solver](proof/beacon_contact.blood) sweeps the tension spans, fitted
 
 ## Reproduce a five-second film study
 
-The [camera](film_camera.blood) checks each readback against [the strip's total dispatch groups](../gpu/film/host/camera.blood). Each tile rounds up separately, including when a strip has an odd width. The absolute pixel indices still cover the requested rows exactly once.
+The [camera](film/camera.blood) checks each readback against [the strip's total dispatch groups](../gpu/film/host/camera.blood). Each tile rounds up separately, including when a strip has an odd width. The absolute pixel indices still cover the requested rows exactly once.
 
 A receipt reports both display and simulation seconds. Patina slows its action at impact. Use the display time for the audio edit.
 
@@ -1076,7 +1086,7 @@ Use `plan` alone for the recording manifest. Add a width and sample count for th
 
 Use [`study shaders`](study/display.blood) without a path to get the four display compiler recipes. Pass a directory to check their files offline. [`print-check`](study/print_check.blood) runs two light patterns and one replay through the selected GPU. A missing or mismatched module stops the study before exposure.
 
-The [capture loop](film_capture.blood) uses one DXR pipeline for all the exposure times in a frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
+The [capture loop](film/capture.blood) uses one DXR pipeline for all the exposure times in a frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
 
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
@@ -1310,9 +1320,9 @@ The four [Helio previews](../../docs/helio.md), the three [film study stills](..
 
 ### Source standards
 
-Run `./floki check-standards tree.txt` from the same clean checkout. The [source audit](source_audit.blood) validates the inventory before it reads the listed Blood files from disk. It reports the file and folder counts and a sorted list of size findings. A public test declaration reports its line number in `observed`. Any finding produces a nonzero exit.
+Run `./floki check-standards tree.txt` from the same clean checkout. The [source audit](source_audit.blood) validates the inventory before it reads the listed Blood files from disk. It reports the file and folder counts and a sorted list of size and structural findings. A public test declaration reports its line number in `observed`. Any finding produces a nonzero exit.
 
-Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them.
+Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them. Permanent structural rules in [standards/audit.blood](standards/audit.blood) also reject stutter module filenames (`<folder>/<folder>.blood`, rule `stutter_module_name`), catch-all folder names (`util`, `utils`, `misc`, `helpers`, `helper`, `common`, rule `banned_folder_name`), `_v<digit>` versioned file stems or directory segments (rule `versioned_suffix`), and 3 or more non-test production files in one folder sharing an underscore prefix `<prefix>_*.blood` (rule `prefix_cluster`). Render-coupled scene `preflight` and `verify_evidence` orchestration lives in [verify/preflight.blood](verify/preflight.blood) and [verify/evidence_profile.blood](verify/evidence_profile.blood) so `pkg/verify` stays 100% free of `floki_render` and FFI grants.
 
 To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet/pack.blood) emits one element format and one corner order for both integration methods.
 
@@ -1404,7 +1414,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-arch
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 49 packages, 40 with `caps: []`, and 215 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 49 packages, 40 with `caps: []`, and 217 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
 
 `floki check-arch [ROOT]` ([arch/audit.blood](arch/audit.blood)) parses the canonical `Package | Path | Layer | Caps | Deps` table in [ARCHITECTURE.md](../../ARCHITECTURE.md) and checks it with zero drift against `workspace.blood`, every `pkg/*/package.blood` capability declaration, and `dag_grants()` in [manifest/grants.blood](manifest/grants.blood) (shared with [dag.blood](dag.blood)). It enforces exact package bijection, Layer 0-4 empty-capability isolation, exact capability and workspace dependency set equality, and strict topological layer order with zero upward layer dependencies. On success it exits 0 with a JSON report (`ok`, `packages`, `pure_caps_empty`, `host_packages`, `grants`, `layers`, `layer_counts`). On drift it exits 1 with a structured JSON error (`ok: false`, `code`, `message`, and a deterministic `fix` hint). Invalid arguments exit 2.
 

@@ -1,24 +1,26 @@
 # Media verification
 
-`floki_verify` audits renders, containers, audio loudness, kinematic continuity, physics torture evidence, ABBA benchmarks, Steam bundles, and title-independent game parity.
+`floki_verify` audits containers, audio loudness, kinematic continuity, physics torture evidence, ABBA benchmarks, Steam bundles, and title-independent game parity using `.Fs` and `.Stdio` with zero FFI symbols, zero `allow_ffi` edges, and zero dependency on `floki_render` or `floki_gpu`.
 
-- **Capabilities (`package.blood`):** `caps: [.Fs, .Stdio]` (`test_caps: [.Env]`, `test_deps: [verify]`). Declares no native symbols; forwards `allow_ffi` only through `floki_render`. The [film direction package](../film_show/README.md) declares neither capability and does not depend on `floki_verify`.
-- **Dependencies:** `floki_core`, `floki_math`, `floki_graph`, `floki_cinema`, `floki_audio`, `floki_render (allow_ffi: true)`, `floki_interop`.
+- **Capabilities (`package.blood`):** `caps: [.Fs, .Stdio]` (`test_caps: [.Env]`, `test_deps: [verify]`). Declares no native symbols and forwards no `allow_ffi` edges. The [film direction package](../film_show/README.md) declares neither capability and does not depend on `floki_verify`.
+- **Dependencies:** `floki_core`, `floki_math`, `floki_graph`, `floki_cinema`, `floki_audio`, `floki_interop`.
 
-## Module layout and render seam
+## Module layout (100% pure render-free verification)
 
-`pkg/verify` enforces an acyclic split between render-free verification and `floki_render`-coupled leaves:
+`pkg/verify` has zero `floki_render` dependency and zero `allow_ffi` grants. All folders form a strictly acyclic folder DAG:
 
 | Seam | Modules | Purpose |
 | --- | --- | --- |
-| Render-free core | [`proof.blood`](proof.blood), [`gates.blood`](gates.blood), [`pack_files.blood`](pack_files.blood), [`pcm.blood`](pcm.blood), [`profiler.blood`](profiler.blood) | `AudioGate`, proof gates, pack/PCM checks, calibrated CPU/GPU `FrameProfiler` (Chrome Trace JSON) |
-| Render-free domains | [`abba/harness.blood`](abba/harness.blood), [`game/bench.blood`](game/bench.blood), [`kinematic/continuity.blood`](kinematic/continuity.blood), [`mux/audit.blood`](mux/audit.blood), [`steam/release.blood`](steam/release.blood), [`torture/plan.blood`](torture/plan.blood) | ABBA benchmarks, game parity/roofline, continuity/WCAG lint, MOV audit/commit, Steam offline checks, 160-case torture audit |
-| Render-coupled leaves | [`scene/preflight.blood`](scene/preflight.blood), [`scene/identity.blood`](scene/identity.blood), [`scene/profiles.blood`](scene/profiles.blood), [`scene/evidence.blood`](scene/evidence.blood), [`scene/anatomy.blood`](scene/anatomy.blood), [`studies/after_rain/preflight.blood`](studies/after_rain/preflight.blood) | Scene preflight (runs [`floki_graph.world.build_room`](../graph/README.md#build-a-room) twice), job identity binding, After Rain checks |
+| Core gates | [`proof.blood`](proof.blood), [`gates.blood`](gates.blood), [`pack_files.blood`](pack_files.blood), [`pcm.blood`](pcm.blood), [`profiler.blood`](profiler.blood) | `AudioGate`, proof gates, pack/PCM checks, calibrated CPU/GPU `FrameProfiler` (Chrome Trace JSON) |
+| Domain verifiers | [`abba/harness.blood`](abba/harness.blood), [`game/bench.blood`](game/bench.blood), [`kinematic/continuity.blood`](kinematic/continuity.blood), [`mux/audit.blood`](mux/audit.blood), [`steam/release.blood`](steam/release.blood), [`torture/plan.blood`](torture/plan.blood) | ABBA benchmarks, game parity/roofline, continuity/WCAG lint, MOV audit/commit, Steam offline checks, 160-case torture audit |
+| Pure scene & studies | [`scene/chest.blood`](scene/chest.blood), [`scene/evidence.blood`](scene/evidence.blood), [`scene/identity.blood`](scene/identity.blood), [`scene/preflight_types.blood`](scene/preflight_types.blood), [`scene/profiles.blood`](scene/profiles.blood), [`studies/after_rain/preflight.blood`](studies/after_rain/preflight.blood) | Pure report records, `capture_frame_snapshot` / `capture_frame_with_digest`, `capture_mix`, job identity binding, After Rain conform/foley/PCM checks |
+
+Render-coupled anatomy, capture-request validation, and After Rain lighting/history checks live in [`pkg/render/verify/`](../render/verify/anatomy.blood), while full scene `preflight` and `verify_evidence` orchestration live in [`pkg/cli/verify/`](../cli/verify/preflight.blood).
 
 ## Media audits, preflight, and job binding
 
 - **MOV mux audit and commit ([`mux/audit.blood`](mux/audit.blood), [`mux/commit.blood`](mux/commit.blood)):** Keep the approved `MuxJob` outside staging, verify every 64 KiB block, picture, and float PCM callback through `MuxAudit.new(job, camera, fd, tracks)`, pass ordered proofs to `mux_commit`, and re-run `commit.verify` before host promotion ([mux guide](../../docs/mux.md#require-independent-evidence)).
-- **Preflight and job binding ([`scene/preflight.blood`](scene/preflight.blood), [`scene/identity.blood`](scene/identity.blood), [`scene/profiles.blood`](scene/profiles.blood)):** Preflight checks clock, rooms, poses, framing, and audio cues (missing measurement != pass; see [After Rain guide](../../docs/after-rain.md#check-the-take-and-a-later-delivery)). Capture `capture_frame`/`capture_mix` digests outside delivery and run `verify_evidence`; missing, extra, or substituted files fail the job ([CLI job format](../cli/README.md#verify-against-a-trusted-job)).
+- **Preflight and job binding ([`../cli/verify/preflight.blood`](../cli/verify/preflight.blood), [`scene/identity.blood`](scene/identity.blood), [`scene/profiles.blood`](scene/profiles.blood)):** CLI `preflight` checks clock, rooms, poses, framing, and audio cues (missing measurement != pass; see [After Rain guide](../../docs/after-rain.md#check-the-take-and-a-later-delivery)). Validate render requests with `floki_render.validate_capture_request`, bind digests via `capture_frame_snapshot`/`capture_frame_with_digest`/`capture_mix` outside delivery, and run `apply_media_evidence` or CLI `verify_evidence`; missing, extra, or substituted files fail the job ([CLI job format](../cli/README.md#verify-against-a-trusted-job)).
 - **ABBA and profiler ([`abba/desktop.blood`](abba/desktop.blood), [`abba/rainlight.blood`](abba/rainlight.blood), [`profiler.blood`](profiler.blood)):** Enforces bounded JSON decoding, 32,404 intervals for 180 s 60 Hz desktop runs, frozen Rainlight `.RenderReadback` legs ([ABBA guide](../../docs/benchmark.md)), and monotonic nanosecond `FrameProfiler` spans (`cpu_submit_ns <= gpu_start_ns <= gpu_end_ns`).
 
 ## Check continuity before rendering

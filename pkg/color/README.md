@@ -1,6 +1,6 @@
 # Floki color foundation
 
-`floki_color` is the Pure Blood cinema color core ([ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md)). It has no host capabilities (`caps: []`), no FFI, no file I/O and no third-party libraries. Its only workspace dependency is `floki_core` for `LinearRgb` and `FlokiError` in the LUT bake types.
+`floki_color` is the Pure Blood cinema color core ([ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md)). It has no host capabilities (`caps: []`), no FFI, no file I/O and no third-party libraries. Its workspace dependencies are `floki_core` (for `LinearRgb` and `FlokiError` in the LUT bake types) and `floki_math` (for canonical `floki_math.Mat3` 3x3 color matrices).
 
 This package provides linear RGB/XYZ conversion with Bradford adaptation among five published primary sets, exact sRGB and Rec.709 transfer curves, SMPTE ST 2084 PQ and ITU-R BT.2100 HLG transfer curves, terminal display views (including calibrated AgX, the ACES 1.x Hill RRT+ODT fit, Display P3, Rec.2020 HLG and Rec.2020 PQ), CIE xy chromaticity and gamut hulls, OKLab/OKLCH gamut compression, deterministic 1D/3D lattice baking with SHA-256 fingerprints, a strict subset configuration parser/model with closed-form transform evaluation, and pure text codecs for `.cube` and `.spi1d` LUT files. It is a pure CPU foundation for a later GPU and CLI layer.
 
@@ -9,11 +9,11 @@ This package provides linear RGB/XYZ conversion with Bradford adaptation among f
 ### `spaces.blood`
 
 - `Vec3 { x, y, z: f64 }`: `Vec3.new`, `add`, `sub`, `scale`, `dot`, `cross`.
-- `Mat3 { r0, r1, r2: Vec3 }`: `Mat3.IDENTITY`, `transform`, `transpose`, `mul`, `det`, `inverse() -> Option<Mat3>`.
+- `floki_math.Mat3` (canonical 3x3 matrix from `floki_math`): `transform_rgb(m, v) -> Vec3` and `ColorSpace.matrix_f32_rows(from, to) -> [f32; 9]` for direct GPU/metal matrix uploads.
 - `ColorSpace`: `.Srgb`, `.Rec709`, `.DisplayP3D65`, `.Rec2020`, `.AcesCg`, `.Aces2065_1`.
-- `ColorSpace.name() -> str`, `white_xy() -> (f64, f64)`, `white_xyz() -> Vec3`, `to_xyz() -> Mat3`, `from_xyz() -> Mat3`.
-- `adapt_bradford(source_white_xyz, destination_white_xyz) -> Option<Mat3>`.
-- `ColorSpace.matrix(from, to) -> Mat3` and `convert_space(from, to, rgb) -> Vec3`.
+- `ColorSpace.name() -> str`, `white_xy() -> (f64, f64)`, `white_xyz() -> Vec3`, `to_xyz() -> floki_math.Mat3`, `from_xyz() -> floki_math.Mat3`.
+- `adapt_bradford(source_white_xyz, destination_white_xyz) -> Option<floki_math.Mat3>`.
+- `ColorSpace.matrix(from, to) -> floki_math.Mat3` and `convert_space(from, to, rgb) -> Vec3`.
 
 The RGB to XYZ matrices are derived from published primaries and white points: sRGB and Rec.709 share D65 `(0.3127, 0.3290)`; Display P3-D65 uses D65; Rec.2020 uses D65; ACEScg (AP1) and ACES2065-1 (AP0) use D60 `(0.32168, 0.33767)`. Forward matrices are the standard normalized matrices with XYZ `Y = 1`; inverse matrices are their double-precision inverses. Cross-white conversions use the Bradford cone-response matrix `M`:
 
