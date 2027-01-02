@@ -1,0 +1,529 @@
+/// Deterministic 60 FPS gameplay trailer and screenshot capture pipeline.
+/// Locks the virtual clock strictly to `1 / fps` (4 deterministic 240 Hz ticks
+/// and 800 stereo 48 kHz audio samples per frame at 60 fps), drives `FACT`
+/// `ActionLog` / `TitleRuntime` or built title `GameStream` replay, rasterizes
+/// deterministic RGBA8 frames, encodes H.264/AVC + 48 kHz stereo AAC-LC, muxes
+/// a verified `+faststart` ISO-BMFF MP4 via `floki_interop`, and writes an
+/// optional lossless RGBA8 PNG screenshot.
+namespace floki_cli
+
+/// Deterministic capture job configuration.
+@derive(Copy, Eq)
+pub struct CaptureConfig {
+    pub fps: u32 = CAPTURE_DEFAULT_FPS
+    pub width: u32 = CAPTURE_DEFAULT_WIDTH
+    pub height: u32 = CAPTURE_DEFAULT_HEIGHT
+    pub ticks: u64 = 240
+    pub encoder: CaptureEncoderRoute = .PureBloodAvcIdr
+    pub screenshot_frame: Option<u64> = .None
+}
+
+/// In-memory output bundle produced by `capture_runtime_trailer` before disk I/O.
+pub struct CaptureOutput {
+    pub mp4_bytes: Vec<u8>
+    pub screenshot_png: Option<Vec<u8>>
+    pub receipt: CaptureReceipt
+}
+
+/// Deterministic CPU framebuffer painter for offline trailer capture and
+/// screenshot emission (zero GPU device access).
+priv fn fill_rect_rgba8(
+    mut pixels: [u8],
+    width: u64,
+    height: u64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let cx0 = if x0 < 0 { 0u64 } else if x0.to_u64() > width { width } else { x0.to_u64() }
+    let cy0 = if y0 < 0 { 0u64 } else if y0.to_u64() > height { height } else { y0.to_u64() }
+    let cx1 = if x1 < 0 { 0u64 } else if x1.to_u64() > width { width } else { x1.to_u64() }
+    let cy1 = if y1 < 0 { 0u64 } else if y1.to_u64() > height { height } else { y1.to_u64() }
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    for y in cy0..cy1 {
+        let row = y * width * 4
+        for x in cx0..cx1 {
+            let off = row + x * 4
+            pixels[off] = r
+            pixels[off + 1] = g
+            pixels[off + 2] = b
+            pixels[off + 3] = a
+        }
+    }
+}
+
+/// Render a deterministic RGBA8 frame from a `floki_host.DesktopScene` using
+/// real 3D camera projection (`look_at` + `perspective` + `project_point`),
+/// horizon gradient, projected mesh instances, active lights, flashlight glow,
+/// and HUD command overlays.
+pub fn rasterize_desktop_scene_rgba8(
+    scene: floki_host.DesktopScene,
+    width: u32,
+    height: u32,
+    mut pixels: [u8],
+) fails { floki_core.FlokiError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if pixels.len() != w * h * 4 {
+        fail .Invalid { field: "capture.frame_buffer" }
+    }
+    let aspect = w.to_f64() / h.to_f64()
+    let cam = scene.camera
+    let forward = cam.target.sub(cam.eye)
+    let pitch = if forward.length() > 1.0e-6 {
+        std.f64.clamp(forward.y / forward.length(), -0.9, 0.9)
+    } else {
+        0.0
+    }
+    let horizon_y = ((0.5 + pitch * 0.45) * h.to_f64()).to_u64()
+    let glow_boost: u64 = if scene.flashlight_on {
+        (std.f64.clamp(scene.flashlight_intensity, 0.0, 1.0) * 32.0).to_u64()
+    } else {
+        0u64
+    }
+
+    // Fill sky/ceiling and floor gradient deterministically.
+    for y in 0u64..h {
+        let row = y * w * 4
+        let is_sky = y < horizon_y
+        let t = if is_sky {
+            (y * 255) / std.num.max(1u64, horizon_y)
+        } else {
+            ((y - horizon_y) * 255) / std.num.max(1u64, h - horizon_y)
+        }
+        let r = if is_sky {
+            std.num.min(255u64, 18 + t / 6 + glow_boost / 2).to_u8()
+        } else {
+            std.num.min(255u64, 28 + (255 - t) / 5 + glow_boost / 3).to_u8()
+        }
+        let g = if is_sky {
+            std.num.min(255u64, 24 + t / 5 + glow_boost / 2).to_u8()
+        } else {
+            std.num.min(255u64, 34 + (255 - t) / 5 + glow_boost / 3).to_u8()
+        }
+        let b = if is_sky {
+            std.num.min(255u64, 42 + t / 3 + glow_boost).to_u8()
+        } else {
+            std.num.min(255u64, 40 + (255 - t) / 6 + glow_boost / 4).to_u8()
+        }
+        for x in 0u64..w {
+            let off = row + x * 4
+            pixels[off] = r
+            pixels[off + 1] = g
+            pixels[off + 2] = b
+            pixels[off + 3] = 255u8
+        }
+    }
+
+    // Project 3D scene mesh instances and active lights through the real camera matrix.
+    let vp_opt = try {
+        let view_m = floki_math.look_at(cam.eye, cam.target, cam.up)?
+        let proj_m = floki_math.perspective(cam.fov_y_rad, aspect, cam.near_m, cam.far_m)?
+        proj_m.mul(view_m)
+    }
+    if vp_opt is .Ok(vp) {
+        for idx in 0u64..scene.instances.len() {
+            let inst = scene.instances[idx]
+            if !inst.visible { continue }
+            if floki_math.project_point(vp, inst.position) is .Some(ndc) {
+                let sx = ((ndc.x * 0.5 + 0.5) * w.to_f64()).to_i64()
+                let sy = ((0.5 - ndc.y * 0.5) * h.to_f64()).to_i64()
+                let dist = std.f64.max(0.5, inst.position.sub(cam.eye).length())
+                let rad = std.num.max(2i64, ((inst.scale * h.to_f64()) / (dist * 4.0)).to_i64())
+                let r = if inst.emissive { 245u8 } else { (90u64 + (idx * 37u64) % 130u64).to_u8() }
+                let g = if inst.emissive { 210u8 } else { (110u64 + (idx * 53u64) % 120u64).to_u8() }
+                let b = if inst.emissive { 140u8 } else { (130u64 + (idx * 71u64) % 100u64).to_u8() }
+                fill_rect_rgba8(mut pixels, w, h, sx - rad, sy - rad, sx + rad, sy + rad, r, g, b, 255u8)
+            }
+        }
+        for l in scene.lights {
+            if !l.enabled || l.intensity <= 0.0 { continue }
+            if floki_math.project_point(vp, l.position) is .Some(ndc) {
+                let sx = ((ndc.x * 0.5 + 0.5) * w.to_f64()).to_i64()
+                let sy = ((0.5 - ndc.y * 0.5) * h.to_f64()).to_i64()
+                let rad = std.num.max(2i64, (h / 36).to_i64())
+                let lr = (std.f64.clamp(l.color.x, 0.0, 1.0) * 255.0).to_u8()
+                let lg = (std.f64.clamp(l.color.y, 0.0, 1.0) * 255.0).to_u8()
+                let lb = (std.f64.clamp(l.color.z, 0.0, 1.0) * 255.0).to_u8()
+                fill_rect_rgba8(mut pixels, w, h, sx - rad, sy - rad, sx + rad, sy + rad, lr, lg, lb, 255u8)
+            }
+        }
+    }
+
+    // Deterministic animated tick progress ribbon at bottom edge (verifies frame motion).
+    let bar_h = std.num.max(2u64, h / 32)
+    let bar_w = std.num.max(4u64, w / 8)
+    let travel = if w > bar_w { w - bar_w } else { 1u64 }
+    let bar_x = (scene.tick * 7) % travel
+    fill_rect_rgba8(
+        mut pixels, w, h,
+        bar_x.to_i64(), (h - bar_h).to_i64(),
+        (bar_x + bar_w).to_i64(), h.to_i64(),
+        230u8, 195u8, 70u8, 255u8,
+    )
+}
+
+/// Render a deterministic RGBA8 frame from a `floki_player.Frame` (2D/title stream).
+pub fn rasterize_player_frame_rgba8(
+    frame: floki_player.Frame,
+    width: u32,
+    height: u32,
+    mut pixels: [u8],
+) fails { floki_core.FlokiError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if pixels.len() != w * h * 4 {
+        fail .Invalid { field: "capture.frame_buffer" }
+    }
+    let cr = ((frame.clear >> 24u32) & 0xFFu32).to_u8()
+    let cg = ((frame.clear >> 16u32) & 0xFFu32).to_u8()
+    let cb = ((frame.clear >> 8u32) & 0xFFu32).to_u8()
+    let ca = (frame.clear & 0xFFu32).to_u8()
+    fill_rect_rgba8(mut pixels, w, h, 0, 0, w.to_i64(), h.to_i64(), cr, cg, cb, ca)
+
+    for rect in frame.rects {
+        let x0 = (rect.x.to_f64() * w.to_f64()).to_i64()
+        let y0 = (rect.y.to_f64() * h.to_f64()).to_i64()
+        let x1 = ((rect.x.to_f64() + rect.w.to_f64()) * w.to_f64()).to_i64()
+        let y1 = ((rect.y.to_f64() + rect.h.to_f64()) * h.to_f64()).to_i64()
+        let rr = ((rect.rgba >> 24u32) & 0xFFu32).to_u8()
+        let rg = ((rect.rgba >> 16u32) & 0xFFu32).to_u8()
+        let rb = ((rect.rgba >> 8u32) & 0xFFu32).to_u8()
+        let ra = (rect.rgba & 0xFFu32).to_u8()
+        fill_rect_rgba8(mut pixels, w, h, x0, y0, x1, y1, rr, rg, rb, ra)
+    }
+}
+
+/// Map `FACT` `ActionEvent` items scheduled on a given tick onto a `RuntimeInput`.
+priv fn action_events_to_runtime_input(
+    tick: u64,
+    events: [floki_title.ActionEvent],
+) -> floki_host.RuntimeInput {
+    let move_x = 0.0
+    let move_z = 0.0
+    let yaw_delta = 0.0
+    let pitch_delta = 0.0
+    let interact = false
+    let flashlight = false
+    let sprint = false
+    let crouch = false
+    for ev in events {
+        let v = ev.value.to_f64()
+        match ev.action {
+            1u32 => move_x = std.f64.clamp(v, -1.0, 1.0),
+            2u32 => move_z = std.f64.clamp(v, -1.0, 1.0),
+            3u32 => yaw_delta = v * 0.001,
+            4u32 => pitch_delta = v * 0.001,
+            5u32 => interact = ev.value != 0,
+            6u32 => flashlight = ev.value != 0,
+            7u32 => sprint = ev.value != 0,
+            8u32 => crouch = ev.value != 0,
+            _ => {},
+        }
+    }
+    floki_host.RuntimeInput {
+        frame: floki_game.InputFrame {
+            tick,
+            controller: floki_game.ControllerInput {
+                move_forward: move_z,
+                move_right: move_x,
+                yaw_delta_rad: yaw_delta,
+                pitch_delta_rad: pitch_delta,
+                sprint,
+                crouch,
+                toggle_flashlight: flashlight,
+            },
+            interact_pressed: interact,
+        },
+    }
+}
+
+/// Encode 48 kHz interleaved stereo PCM into AAC-LC using `floki_interop.AacPlan`.
+priv fn encode_capture_aac(
+    pcm: [f32],
+    clock: CaptureClock,
+) -> floki_interop.EncodedAacTrack fails { floki_core.FlokiError } {
+    if pcm.len() != clock.total_audio_samples * 2 {
+        fail .Invalid { field: "capture.pcm_samples" }
+    }
+    let plan = floki_interop.AacPlan.new(
+        floki_interop.AAC_SAMPLE_RATE,
+        clock.fps,
+        clock.total_frames.to_u32(),
+    ) catch { _ => fail .Invalid { field: "capture.aac_plan" } }
+    let count = plan.packet_count()
+    let packets = Vec.filled<Vec<u8>>(count, [])
+    plan.encode(pcm, 0, mut packets.items.slice_mut(0, count))
+    plan.finish(move packets) catch { _ => fail .Invalid { field: "capture.aac_finish" } }
+}
+
+/// Mux H.264 video frames + 48 kHz stereo PCM into a verified `+faststart` MP4
+/// and verify layout (`ftyp`, `moov < mdat`), exact frame count, and audio sync.
+priv fn finalize_capture_mp4(
+    clock: CaptureClock,
+    extent: floki_core.Extent,
+    encoder: CaptureEncoderRoute,
+    video_frames: [floki_interop.H264AccessUnit],
+    pcm: [f32],
+    screenshot_rgba: Option<Vec<u8>>,
+    state_blake3: str,
+    fact_events_replayed: u64,
+) -> CaptureOutput fails { floki_core.FlokiError } {
+    if video_frames.len() != clock.total_frames {
+        fail .Invalid { field: "capture.dropped_frames" }
+    }
+    let actual_audio_samples = pcm.len() / 2
+    let drift = actual_audio_samples.to_i64() - clock.total_audio_samples.to_i64()
+    if drift != 0 {
+        fail .Invalid { field: "capture.av_sync_drift" }
+    }
+    let aac = encode_capture_aac(pcm, clock)?
+    let mp4 = floki_interop.mux_delivery_mp4_bytes(
+        extent.width,
+        extent.height,
+        clock.fps,
+        video_frames,
+        .Some(move aac),
+    ) catch { _ => fail .Invalid { field: "capture.mp4_mux" } }
+
+    let layout = floki_interop.inspect_mp4_layout(mp4.view_of()) catch {
+        _ => fail .Invalid { field: "capture.mp4_layout" },
+    }
+    if !layout.faststart_ok {
+        fail .Invalid { field: "capture.mp4_faststart" }
+    }
+    floki_interop.verify_delivery_mp4_rational(
+        mp4.view_of(),
+        .H264,
+        extent.width,
+        extent.height,
+        clock.fps,
+        1u32,
+        clock.total_frames.to_u32(),
+        true,
+    ) catch { _ => fail .Invalid { field: "capture.mp4_verify" } }
+
+    let png_opt: Option<Vec<u8>> = match screenshot_rgba {
+        .Some(rgba) => {
+            let png_bytes = std.bytes.Bytes.new()
+            let codec = floki_interop.PngCodec {}
+            codec.encode_rgba8(extent, rgba.view_of(), mut png_bytes)?
+            .Some(std.bytes.Bytes.into_vec(move png_bytes))
+        },
+        .None => .None,
+    }
+
+    let mp4_sha256 = std.enc.hex_32(std.crypto.sha256(mp4.view_of()))
+    let (shot_bytes, shot_sha) = match png_opt {
+        .Some(ref_png) => (ref_png.len(), std.enc.hex_32(std.crypto.sha256(ref_png.view_of()))),
+        .None => (0u64, ""),
+    }
+
+    let receipt = CaptureReceipt {
+        encoder_route: encoder.label(),
+        width: extent.width,
+        height: extent.height,
+        fps: clock.fps,
+        ticks_per_frame: clock.ticks_per_frame,
+        audio_samples_per_frame: clock.audio_samples_per_frame,
+        frames: clock.total_frames,
+        ticks: clock.total_ticks,
+        audio_samples: actual_audio_samples,
+        dropped_frames: 0,
+        av_sync_drift_samples: drift,
+        faststart_ok: layout.faststart_ok,
+        mp4_bytes: mp4.len(),
+        mp4_sha256,
+        screenshot_bytes: shot_bytes,
+        screenshot_sha256: shot_sha,
+        state_blake3: state_blake3.clone(),
+        fact_events_replayed,
+    }
+    CaptureOutput {
+        mp4_bytes: move mp4,
+        screenshot_png: move png_opt,
+        receipt: move receipt,
+    }
+}
+
+/// Drive a deterministic `floki_host.TitleRuntime` and optional `FACT` `ActionLog`
+/// at exact virtual clock `1 / fps` to capture a fast-start MP4 trailer and
+/// optional crisp RGBA8 PNG screenshot with zero dropped frames and zero A/V drift.
+pub fn capture_runtime_trailer(
+    mut runtime: floki_host.TitleRuntime,
+    actions_opt: Option<floki_title.ActionLog>,
+    config: CaptureConfig,
+) -> CaptureOutput fails { floki_core.FlokiError } {
+    if config.encoder != .PureBloodAvcIdr {
+        fail .Unsupported { feature: "capture.hardware_encoder_requires_gpu_host" }
+    }
+    let extent = validate_capture_extent(config.width, config.height)?
+    let clock = CaptureClock.from_ticks(config.fps, config.ticks)?
+    let shot_idx: Option<u64> = match config.screenshot_frame {
+        .Some(idx) => {
+            if idx >= clock.total_frames { fail .OutOfRange }
+            .Some(idx)
+        },
+        .None => .None,
+    }
+
+    let encoder = PureBloodAvcEncoder.new(extent.width, extent.height, clock.fps)?
+    let video_frames = Vec.with_capacity<floki_interop.H264AccessUnit>(clock.total_frames)
+    let pcm_all = Vec.with_capacity<f32>(clock.total_audio_samples * 2)
+    let rgba_buf = Vec.filled<u8>(extent.width.to_u64() * extent.height.to_u64() * 4, 0u8)
+    let screenshot_rgba: Option<Vec<u8>> = .None
+    let events_replayed: u64 = 0
+
+    let start_tick = runtime.tick()
+    let tick_cursor = start_tick
+    for frame_idx in 0u64..clock.total_frames {
+        for _ in 0u64..clock.ticks_per_frame {
+            let input = match actions_opt {
+                .Some(log) => {
+                    let evs = log.at(tick_cursor)
+                    events_replayed += evs.len()
+                    action_events_to_runtime_input(tick_cursor, evs)
+                },
+                .None => floki_host.RuntimeInput {
+                    frame: floki_game.InputFrame {
+                        tick: tick_cursor,
+                        controller: floki_game.ControllerInput {},
+                    },
+                },
+            }
+            let _ = runtime.step(input)?
+            tick_cursor += 1
+        }
+        // Drain exact `audio_samples_per_frame` stereo pairs from the runtime ring.
+        let chunk = runtime.take_audio_packet(clock.audio_samples_per_frame)?
+        for sample in chunk { pcm_all.push(sample) }
+
+        let scene = runtime.scene(false, .None)?
+        rasterize_desktop_scene_rgba8(
+            scene,
+            extent.width,
+            extent.height,
+            mut rgba_buf.items.slice_mut(0, rgba_buf.len()),
+        )?
+        if shot_idx == .Some(frame_idx) {
+            screenshot_rgba = .Some(rgba_buf.clone())
+        }
+        let au = encoder.encode_rgba8_frame(rgba_buf.view_of())?
+        video_frames.push(move au)
+    }
+
+    let state_digest = runtime.state_digest()?
+    finalize_capture_mp4(
+        clock,
+        extent,
+        config.encoder,
+        video_frames.view_of(),
+        pcm_all.view_of(),
+        screenshot_rgba,
+        state_digest,
+        events_replayed,
+    )?
+}
+
+/// Streaming frame-by-frame capture encoder driven by built-title `GameStream`
+/// replay (keeps `pkg/cli/game/capture` strictly acyclic below `pkg/cli/game`).
+priv struct CaptureStreamEncoder {
+    priv clock: CaptureClock
+    priv extent: floki_core.Extent
+    priv encoder_route: CaptureEncoderRoute
+    priv shot_idx: Option<u64>
+    priv encoder: PureBloodAvcEncoder
+    priv video_frames: Vec<floki_interop.H264AccessUnit>
+    priv pcm_all: Vec<f32>
+    priv rgba_buf: Vec<u8>
+    priv screenshot_rgba: Option<Vec<u8>>
+    priv frame_index: u64
+    priv events_replayed: u64
+    priv last_state: str
+}
+
+/// Initialize a streaming deterministic MP4 capture session for `config`.
+priv fn capture_stream_encoder_begin(
+    config: CaptureConfig,
+    initial_state: str,
+) -> CaptureStreamEncoder fails { floki_core.FlokiError } {
+    if config.encoder != .PureBloodAvcIdr {
+        fail .Unsupported { feature: "capture.hardware_encoder_requires_gpu_host" }
+    }
+    let extent = validate_capture_extent(config.width, config.height)?
+    let clock = CaptureClock.from_ticks(config.fps, config.ticks)?
+    let shot_idx: Option<u64> = match config.screenshot_frame {
+        .Some(idx) => {
+            if idx >= clock.total_frames { fail .OutOfRange }
+            .Some(idx)
+        },
+        .None => .None,
+    }
+    let encoder = PureBloodAvcEncoder.new(extent.width, extent.height, clock.fps)?
+    CaptureStreamEncoder {
+        clock,
+        extent,
+        encoder_route: config.encoder,
+        shot_idx,
+        encoder: move encoder,
+        video_frames: Vec.with_capacity<floki_interop.H264AccessUnit>(clock.total_frames),
+        pcm_all: Vec.with_capacity<f32>(clock.total_audio_samples * 2),
+        rgba_buf: Vec.filled<u8>(extent.width.to_u64() * extent.height.to_u64() * 4, 0u8),
+        screenshot_rgba: .None,
+        frame_index: 0,
+        events_replayed: 0,
+        last_state: initial_state.clone(),
+    }
+}
+
+/// Append one deterministic tick's interleaved stereo PCM audio and state digest.
+priv fn capture_stream_encoder_push_tick(
+    mut enc: CaptureStreamEncoder,
+    tick_pcm: [f32],
+    state_blake3: str,
+    events_count: u64,
+) {
+    for sample in tick_pcm { enc.pcm_all.push(sample) }
+    enc.last_state = state_blake3.clone()
+    enc.events_replayed += events_count
+}
+
+/// Rasterize and H.264-encode one completed video frame from `floki_player.Frame`.
+priv fn capture_stream_encoder_push_player_frame(
+    mut enc: CaptureStreamEncoder,
+    frame: floki_player.Frame,
+) -> () fails { floki_core.FlokiError } {
+    rasterize_player_frame_rgba8(
+        frame,
+        enc.extent.width,
+        enc.extent.height,
+        mut enc.rgba_buf.items.slice_mut(0, enc.rgba_buf.len()),
+    )?
+    if enc.shot_idx == .Some(enc.frame_index) {
+        enc.screenshot_rgba = .Some(enc.rgba_buf.clone())
+    }
+    let au = enc.encoder.encode_rgba8_frame(enc.rgba_buf.view_of())?
+    enc.video_frames.push(move au)
+    enc.frame_index += 1
+}
+
+/// Finalize and verify the `+faststart` ISO-BMFF MP4 and optional PNG screenshot.
+priv fn capture_stream_encoder_finish(
+    move enc: CaptureStreamEncoder,
+) -> CaptureOutput fails { floki_core.FlokiError } {
+    finalize_capture_mp4(
+        enc.clock,
+        enc.extent,
+        enc.encoder_route,
+        enc.video_frames.view_of(),
+        enc.pcm_all.view_of(),
+        enc.screenshot_rgba,
+        enc.last_state,
+        enc.events_replayed,
+    )?
+}

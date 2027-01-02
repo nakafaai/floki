@@ -1,0 +1,354 @@
+/// Layer 5 netcode transport trait, authenticated wire framing (`FLKT` + CRC32
+/// + `floki_netcode.NetPacketEnvelope` BLAKE3 MAC), compact binary codecs for
+/// `floki_netcode` rollback/lockstep messages, and per-peer sequence/loss/jitter
+/// tracking powered by `floki_netcode.SequenceAckTracker`.
+namespace floki_cli
+
+pub const NET_TRANSPORT_MAGIC: u32 = 0x544B4C46u32
+pub const NET_TRANSPORT_HEADER_BYTES: u64 = 16
+pub const NET_TRANSPORT_DEFAULT_PROTOCOL: u32 = 0x464C4B31u32
+pub const NET_TRANSPORT_MAX_DATAGRAM: u64 = 2048
+
+priv const MSG_TAG_ROLLBACK_INPUT: u8 = 1u8
+priv const MSG_TAG_ROLLBACK_CHECKSUM: u8 = 2u8
+priv const MSG_TAG_LOCKSTEP_BATCH: u8 = 3u8
+priv const MSG_TAG_PING: u8 = 4u8
+priv const MSG_TAG_PONG: u8 = 5u8
+
+/// Received and verified Layer 5 transport packet delivered to gameplay netcode.
+@derive(Eq)
+pub struct NetTransportPacket {
+    pub peer_id: u64
+    pub channel: u8
+    pub seq: u16
+    pub ack: u16
+    pub ack_bits: u64
+    pub payload: Vec<u8>
+    pub source_addr: str
+}
+
+/// Cumulative Layer 5 transport statistics including integrity drops, loss, RTT,
+/// and RFC 3550 interarrival jitter.
+@derive(Eq, std.Json)
+pub struct NetTransportStats {
+    pub packets_sent: u64 = 0
+    pub packets_received: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub bytes_received: u64 = 0
+    pub malformed_dropped: u64 = 0
+    pub crc_failed: u64 = 0
+    pub mac_failed: u64 = 0
+    pub duplicate_dropped: u64 = 0
+    pub stale_dropped: u64 = 0
+    pub estimated_lost: u64 = 0
+    pub rtt_ms: f64 = 0.0
+    pub jitter_ms: f64 = 0.0
+    pub loss_ratio: f64 = 0.0
+}
+
+/// Shared Layer 5 transport adapter trait unifying OS UDP, WebRTC DataChannel,
+/// and SteamNetworkingSockets relay adapters over pure `floki_netcode`.
+pub trait NetTransportAdapter {
+    fn transport_kind(t: Self) -> floki_netcode.TransportKind
+    fn max_mtu(t: Self) -> u64
+    fn stats(t: Self) -> NetTransportStats
+}
+
+/// Pure packet-queue transport trait implemented by frame-bridge transports
+/// (`WebRtcChannelTransport`, `SteamRelayTransport`) without OS socket effects.
+pub trait NetTransportQueue {
+    fn send_packet(mut t: Self, peer_id: u64, channel: u8, payload: [u8])
+        -> u64 fails { floki_core.FlokiError }
+    fn poll_packets(mut t: Self, max_packets: u64) -> Vec<NetTransportPacket>
+}
+
+/// Typed rollback and lockstep wire message carried inside Layer 5 transport packets.
+@derive(Eq)
+pub enum NetcodeMessage {
+    RollbackInput(floki_netcode.PlayerFrameInput),
+    RollbackChecksum { frame: u64, blake3_hex: str },
+    LockstepBatch(floki_netcode.LockstepTurnBatch),
+    Ping { nonce: u64, sent_us: u64 },
+    Pong { nonce: u64, echoed_us: u64 },
+}
+
+/// Encode a `NetcodeMessage` into compact deterministic little-endian binary bytes.
+priv fn netcode_message_encode(msg: NetcodeMessage) -> Vec<u8> fails { floki_core.FlokiError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    match msg {
+        .RollbackInput(inp) => {
+            out.push_byte(MSG_TAG_ROLLBACK_INPUT)
+            out.push_u64_le(inp.generation)
+            out.push_byte(inp.player_id)
+            out.push_u64_le(inp.frame)
+            out.push_u32_le(inp.buttons)
+            out.push_u16_le((inp.axis_x.to_i32() & 0xFFFFi32).to_u16())
+            out.push_u16_le((inp.axis_y.to_i32() & 0xFFFFi32).to_u16())
+        },
+        .RollbackChecksum { frame, blake3_hex } => {
+            if blake3_hex.len() != 64 {
+                fail .Invalid { field: "net_transport.checksum_len" }
+            }
+            out.push_byte(MSG_TAG_ROLLBACK_CHECKSUM)
+            out.push_u64_le(frame)
+            out.push_str(blake3_hex)
+        },
+        .LockstepBatch(batch) => {
+            if batch.commands.len() > 256 {
+                fail .OutOfRange
+            }
+            out.push_byte(MSG_TAG_LOCKSTEP_BATCH)
+            out.push_u64_le(batch.turn)
+            out.push_u16_le(batch.player_id)
+            out.push_u16_le(batch.commands.len().to_u16())
+            for c in batch.commands {
+                out.push_u16_le(c.player_id)
+                out.push_u32_le(c.command_seq)
+                out.push_u64_le(c.turn)
+                out.push_u32_le(c.unit_start_id)
+                out.push_u32_le(c.unit_end_id)
+                match c.kind {
+                    .Noop => out.push_byte(0u8),
+                    .Move { target_x_mm, target_z_mm } => {
+                        out.push_byte(1u8)
+                        out.push_u64_le(target_x_mm.cast_unsigned())
+                        out.push_u64_le(target_z_mm.cast_unsigned())
+                    },
+                    .Attack { target_unit_id } => {
+                        out.push_byte(2u8)
+                        out.push_u32_le(target_unit_id)
+                    },
+                    .Stop => out.push_byte(3u8),
+                }
+            }
+        },
+        .Ping { nonce, sent_us } => {
+            out.push_byte(MSG_TAG_PING)
+            out.push_u64_le(nonce)
+            out.push_u64_le(sent_us)
+        },
+        .Pong { nonce, echoed_us } => {
+            out.push_byte(MSG_TAG_PONG)
+            out.push_u64_le(nonce)
+            out.push_u64_le(echoed_us)
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a compact binary `NetcodeMessage`, failing closed on malformed input.
+priv fn netcode_message_decode(wire: [u8]) -> NetcodeMessage fails { floki_core.FlokiError } {
+    if wire.is_empty() { fail .Invalid { field: "net_transport.msg_empty" } }
+    let tag = wire[0]
+    match tag {
+        1u8 => {
+            if wire.len() != 26 { fail .Invalid { field: "net_transport.rollback_input_len" } }
+            .RollbackInput(floki_netcode.PlayerFrameInput {
+                generation: std.bytes.load_u64_le(wire, 1),
+                player_id: wire[9],
+                frame: std.bytes.load_u64_le(wire, 10),
+                buttons: std.bytes.load_u32_le(wire, 18),
+                axis_x: std.bytes.load_i16_le(wire, 22),
+                axis_y: std.bytes.load_i16_le(wire, 24),
+            })
+        },
+        2u8 => {
+            if wire.len() != 73 { fail .Invalid { field: "net_transport.checksum_len" } }
+            let frame = std.bytes.load_u64_le(wire, 1)
+            let hex = std.text.from_utf8_slice(wire[9..73]) catch {
+                _ => fail .Invalid { field: "net_transport.checksum_utf8" },
+            }
+            .RollbackChecksum { frame, blake3_hex: hex }
+        },
+        3u8 => {
+            if wire.len() < 13 { fail .Invalid { field: "net_transport.lockstep_short" } }
+            let turn = std.bytes.load_u64_le(wire, 1)
+            let player_id = std.bytes.load_u16_le(wire, 9)
+            let count = std.bytes.load_u16_le(wire, 11).to_u64()
+            if count > 256 { fail .OutOfRange }
+            let cmds = Vec.with_capacity<floki_netcode.RtsCommand>(count)
+            let pos: u64 = 13
+            for _ in 0u64..count {
+                if pos + 23 > wire.len() { fail .Invalid { field: "net_transport.lockstep_cmd" } }
+                let pid = std.bytes.load_u16_le(wire, pos)
+                let seq = std.bytes.load_u32_le(wire, pos + 2)
+                let cturn = std.bytes.load_u64_le(wire, pos + 6)
+                let u_start = std.bytes.load_u32_le(wire, pos + 14)
+                let u_end = std.bytes.load_u32_le(wire, pos + 18)
+                let kind_tag = wire[pos + 22]
+                pos += 23
+                let kind: floki_netcode.RtsCommandKind = match kind_tag {
+                    0u8 => .Noop,
+                    1u8 => {
+                        if pos + 16 > wire.len() { fail .Invalid { field: "net_transport.lockstep_move" } }
+                        let tx = std.bytes.load_u64_le(wire, pos).cast_signed()
+                        let tz = std.bytes.load_u64_le(wire, pos + 8).cast_signed()
+                        pos += 16
+                        .Move { target_x_mm: tx, target_z_mm: tz }
+                    },
+                    2u8 => {
+                        if pos + 4 > wire.len() { fail .Invalid { field: "net_transport.lockstep_attack" } }
+                        let tid = std.bytes.load_u32_le(wire, pos)
+                        pos += 4
+                        .Attack { target_unit_id: tid }
+                    },
+                    3u8 => .Stop,
+                    _ => fail .Invalid { field: "net_transport.lockstep_kind" },
+                }
+                cmds.push(floki_netcode.RtsCommand {
+                    player_id: pid,
+                    command_seq: seq,
+                    turn: cturn,
+                    unit_start_id: u_start,
+                    unit_end_id: u_end,
+                    kind,
+                })
+            }
+            if pos != wire.len() { fail .Invalid { field: "net_transport.lockstep_trailing" } }
+            .LockstepBatch(floki_netcode.LockstepTurnBatch { turn, player_id, commands: move cmds })
+        },
+        4u8 => {
+            if wire.len() != 17 { fail .Invalid { field: "net_transport.ping_len" } }
+            .Ping { nonce: std.bytes.load_u64_le(wire, 1), sent_us: std.bytes.load_u64_le(wire, 9) }
+        },
+        5u8 => {
+            if wire.len() != 17 { fail .Invalid { field: "net_transport.pong_len" } }
+            .Pong { nonce: std.bytes.load_u64_le(wire, 1), echoed_us: std.bytes.load_u64_le(wire, 9) }
+        },
+        _ => fail .Invalid { field: "net_transport.msg_tag" },
+    }
+}
+
+/// Decoded Layer 5 datagram header + verified `floki_netcode.NetPacketEnvelope`.
+pub struct TransportWireFrame {
+    pub sender_peer_id: u64
+    pub sent_ms: f64
+    pub envelope: floki_netcode.NetPacketEnvelope
+}
+
+/// Typed integrity rejection reason returned when decoding a raw wire frame.
+@derive(Copy, Eq)
+pub enum TransportFrameReject {
+    Malformed,
+    CrcMismatch,
+    MacOrProtocolFailed,
+}
+
+/// Wrap `floki_netcode.NetPacketEnvelope` inside a Layer 5 `FLKT` transport frame
+/// carrying `[magic(4) | version_flags(2) | body_len(2) | crc32(4) | sender_lo(4)]`
+/// plus sender peer ID, send timestamp, and BLAKE3-authenticated envelope bytes.
+priv fn transport_frame_encode(
+    sender_peer_id: u64,
+    sent_ms: f64,
+    envelope: floki_netcode.NetPacketEnvelope,
+    mac_key: Option<[u8; 32]>,
+    max_mtu: u64,
+) -> Vec<u8> fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(sent_ms) { fail .Invalid { field: "net_transport.sent_ms" } }
+    let env_bytes = envelope.encode(mac_key)?
+    let body_len = 16u64 + env_bytes.len()
+    let total = NET_TRANSPORT_HEADER_BYTES + body_len
+    if total > max_mtu || body_len > 65_535 {
+        fail .OutOfRange
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u64_le(sender_peer_id)
+    body.push_u64_le(std.f64.to_bits(sent_ms))
+    body.push_bytes(env_bytes.view_of())
+    let crc = std.hash.crc32(body.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(NET_TRANSPORT_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u16_le(body_len.to_u16())
+    out.push_u32_le(crc)
+    out.push_u32_le((sender_peer_id & 0xFFFF_FFFFu64).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode and verify a Layer 5 `FLKT` transport frame (magic, exact length,
+/// outer CRC32 checksum, protocol ID, and inner BLAKE3 MAC).
+priv fn transport_frame_decode(
+    wire: [u8],
+    expected_protocol_id: u32,
+    mac_key: Option<[u8; 32]>,
+) -> TransportWireFrame fails { TransportFrameReject } {
+    if wire.len() < NET_TRANSPORT_HEADER_BYTES + 16 {
+        fail .Malformed
+    }
+    if std.bytes.load_u32_le(wire, 0) != NET_TRANSPORT_MAGIC {
+        fail .Malformed
+    }
+    if std.bytes.load_u16_le(wire, 4) != 1u16 {
+        fail .Malformed
+    }
+    let body_len = std.bytes.load_u16_le(wire, 6).to_u64()
+    if wire.len() != NET_TRANSPORT_HEADER_BYTES + body_len || body_len < 16 {
+        fail .Malformed
+    }
+    let expected_crc = std.bytes.load_u32_le(wire, 8)
+    let sender_lo = std.bytes.load_u32_le(wire, 12)
+    let body = wire[NET_TRANSPORT_HEADER_BYTES..]
+    if std.hash.crc32(body) != expected_crc {
+        fail .CrcMismatch
+    }
+    let sender_peer_id = std.bytes.load_u64_le(body, 0)
+    if (sender_peer_id & 0xFFFF_FFFFu64).to_u32() != sender_lo {
+        fail .Malformed
+    }
+    let sent_ms = std.f64.from_bits(std.bytes.load_u64_le(body, 8))
+    if !std.f64.is_finite(sent_ms) {
+        fail .Malformed
+    }
+    let envelope = floki_netcode.NetPacketEnvelope.decode(
+        body[16..],
+        expected_protocol_id,
+        mac_key,
+    ) catch { _ => fail .MacOrProtocolFailed }
+    TransportWireFrame { sender_peer_id, sent_ms, envelope: move envelope }
+}
+
+/// Summary returned when pumping transport packets into a `floki_netcode.RollbackSession`.
+@derive(Copy, Eq, std.Json)
+pub struct RollbackPumpSummary {
+    pub packets_polled: u64 = 0
+    pub inputs_applied: u64 = 0
+    pub checksums_checked: u64 = 0
+    pub desyncs_detected: u64 = 0
+    pub ignored_messages: u64 = 0
+}
+
+/// Deliver decoded `NetTransportPacket` items directly into a pure `RollbackSession`.
+priv fn apply_packets_to_rollback(
+    mut session: floki_netcode.RollbackSession,
+    packets: [NetTransportPacket],
+) -> RollbackPumpSummary fails { floki_core.FlokiError } {
+    let summary = RollbackPumpSummary { packets_polled: packets.len() }
+    for pkt in packets {
+        let msg = netcode_message_decode(pkt.payload.view_of())?
+        match msg {
+            .RollbackInput(inp) => {
+                session.receive_remote_input(inp)?
+                summary.inputs_applied += 1
+            },
+            .RollbackChecksum { frame, blake3_hex } => {
+                if frame <= session.confirmed_frame() {
+                    summary.checksums_checked += 1
+                    if session.verify_remote_checksum(frame, blake3_hex)?.is_some() {
+                        summary.desyncs_detected += 1
+                    }
+                }
+            },
+            .LockstepBatch | .Ping | .Pong => {
+                summary.ignored_messages += 1
+            },
+        }
+    }
+    summary
+}
+
+/// Helper converting `std.perf.now_ns()` into monotonic milliseconds for jitter/RTT stats.
+priv fn transport_now_ms() -> f64 {
+    std.perf.now_ns().to_f64() * 1.0e-6
+}
