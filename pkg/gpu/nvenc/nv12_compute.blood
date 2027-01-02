@@ -1,0 +1,568 @@
+namespace floki_gpu
+
+/// Supported GPU render-target formats accepted directly by the D3D12-to-NVENC
+/// compute conversion pass without CPU readback.
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum DirectInputFormat {
+    /// Linear scene-referred half-float RGBA (`DXGI_FORMAT_R16G16B16A16_FLOAT`,
+    /// 8 bytes per pixel). Converted via ITU-R BT.709-6 OETF before NV12 packing.
+    Rgba16Float,
+    /// Display-referred BGRA8 (`DXGI_FORMAT_B8G8R8A8_UNORM`, 4 bytes per pixel).
+    /// B and R channels are swapped on the GPU before BT.709 NV12 packing.
+    Bgra8Unorm,
+    /// Display-referred RGBA8 (`DXGI_FORMAT_R8G8B8A8_UNORM`, 4 bytes per pixel),
+    /// matching `DxFrameRenderer` and `FilmDevelopment` output buffers directly.
+    Rgba8Unorm,
+}
+
+/// Exact DXGI format constant for the GPU input surface.
+pub fn DirectInputFormat.dxgi_format(format: DirectInputFormat) -> u32 {
+    match format {
+        .Rgba16Float => 10u32,
+        .Bgra8Unorm => 87u32,
+        .Rgba8Unorm => 28u32,
+    }
+}
+
+/// Bytes occupied by one pixel in the GPU input surface.
+pub fn DirectInputFormat.bytes_per_pixel(format: DirectInputFormat) -> u64 {
+    match format {
+        .Rgba16Float => 8u64,
+        .Bgra8Unorm | .Rgba8Unorm => 4u64,
+    }
+}
+
+/// 32-bit words occupied by one pixel in the structured buffer view.
+pub fn DirectInputFormat.words_per_pixel(format: DirectInputFormat) -> u32 {
+    match format {
+        .Rgba16Float => 2u32,
+        .Bgra8Unorm | .Rgba8Unorm => 1u32,
+    }
+}
+
+/// Numeric code passed to the HLSL compute shader root constants.
+pub fn DirectInputFormat.shader_code(format: DirectInputFormat) -> u32 {
+    match format {
+        .Rgba16Float => 0u32,
+        .Bgra8Unorm => 1u32,
+        .Rgba8Unorm => 2u32,
+    }
+}
+
+/// Canonical string label used in delivery telemetry and reports.
+pub fn DirectInputFormat.label(format: DirectInputFormat) -> str {
+    match format {
+        .Rgba16Float => "rgba16f",
+        .Bgra8Unorm => "bgra8",
+        .Rgba8Unorm => "rgba8",
+    }
+}
+
+/// Parse a canonical input format token.
+pub fn DirectInputFormat.parse(raw: str) -> Option<DirectInputFormat> {
+    match raw {
+        "rgba16f" => .Some(.Rgba16Float),
+        "bgra8" => .Some(.Bgra8Unorm),
+        "rgba8" => .Some(.Rgba8Unorm),
+        _ => .None,
+    }
+}
+
+/// ITU-R BT.709-6 continuous-knee OETF constants matching `floki_color`.
+priv const DIRECT_BT709_ALPHA: f64 = 1.099296826809442
+priv const DIRECT_BT709_BETA: f64 = 0.018053968510807
+
+/// D3D12 row pitch and subresource placement alignment requirements in bytes.
+pub const DIRECT_NV12_PITCH_ALIGN: u32 = 256u32
+pub const DIRECT_NV12_OFFSET_ALIGN: u64 = 512u64
+
+/// One 2x2 pixel block converted to BT.709 limited-range NV12 luma and chroma.
+@derive(Copy, Eq, std.Show)
+pub struct DirectNv12Quad {
+    pub y: [u8; 4] = [16u8; 4]
+    pub cb: u8 = 128u8
+    pub cr: u8 = 128u8
+}
+
+/// Validated GPU NV12 scratch buffer plane layout and compute dispatch grid.
+@derive(Copy, Eq)
+pub struct DirectNv12Layout {
+    pub extent: floki_core.Extent
+    pub y_offset: u64
+    pub y_pitch: u32
+    pub uv_offset: u64
+    pub uv_pitch: u32
+    pub scratch_bytes: u64
+    pub groups_x: u32
+    pub groups_y: u32
+}
+
+/// Build the 8 root constant words consumed by `directNv12Convert`.
+pub fn DirectNv12Layout.root_constants(
+    layout: DirectNv12Layout, src_row_pitch_words: u32, format: DirectInputFormat,
+) -> [u32; 8] {
+    [
+        layout.extent.width,
+        layout.extent.height,
+        src_row_pitch_words,
+        format.shader_code(),
+        (layout.y_offset / 4u64).to_u32(),
+        layout.y_pitch / 4u32,
+        (layout.uv_offset / 4u64).to_u32(),
+        layout.uv_pitch / 4u32,
+    ]
+}
+
+/// Validate D3D12 NV12 copyable footprint alignment and derive dispatch bounds.
+/// Enforces 256-byte row pitches, 512-byte plane offsets, non-overlapping Y
+/// and UV regions, and 4-byte word rounding for the GPU UAV scratch buffer.
+pub fn direct_nv12_plane_layout(
+    extent: floki_core.Extent,
+    y_offset: u64,
+    y_pitch: u32,
+    uv_offset: u64,
+    uv_pitch: u32,
+    total_bytes: u64,
+) -> DirectNv12Layout fails { DxEncodeFault } {
+    if !dx_encode_size(extent) || total_bytes == 0 || total_bytes > 4294967296u64 {
+        fail .Footprint { stream: 0 }
+    }
+    let width = extent.width.to_u64()
+    let height = extent.height.to_u64()
+    let row_words = (width + 3u64) / 4u64 * 4u64
+    if y_pitch < extent.width || y_pitch % DIRECT_NV12_PITCH_ALIGN != 0 ||
+        uv_pitch < extent.width || uv_pitch % DIRECT_NV12_PITCH_ALIGN != 0 ||
+        y_offset % DIRECT_NV12_OFFSET_ALIGN != 0 || uv_offset % DIRECT_NV12_OFFSET_ALIGN != 0 ||
+        row_words > y_pitch.to_u64() || row_words > uv_pitch.to_u64() {
+        fail .Footprint { stream: 0 }
+    }
+    let y_end = y_offset + (height - 1u64) * y_pitch.to_u64() + row_words
+    if uv_offset < y_end { fail .Footprint { stream: 0 } }
+    let uv_rows = height / 2u64
+    let uv_end = uv_offset + (uv_rows - 1u64) * uv_pitch.to_u64() + row_words
+    let scratch_bytes = (total_bytes + 3u64) / 4u64 * 4u64
+    if uv_end > scratch_bytes { fail .Footprint { stream: 0 } }
+    let edge = floki_pass.SHADER_GROUP_EDGE.to_u32()
+    let total_rows = extent.height + extent.height / 2u32
+    DirectNv12Layout {
+        extent,
+        y_offset,
+        y_pitch,
+        uv_offset,
+        uv_pitch,
+        scratch_bytes,
+        groups_x: ((extent.width + 3u32) / 4u32 + edge - 1u32) / edge,
+        groups_y: (total_rows + edge - 1u32) / edge,
+    }
+}
+
+/// Convert a D3D12 `DxEncodePlan` footprint into a validated `DirectNv12Layout`.
+priv fn direct_nv12_layout_from_plan(
+    extent: floki_core.Extent, plan: DxEncodePlan, stream: u32,
+) -> DirectNv12Layout fails { DxEncodeFault } {
+    let planes = dx_frame_planes(extent, plan, stream)?
+    direct_nv12_plane_layout(
+        extent,
+        planes.copies[0].offset,
+        planes.copies[0].pitch,
+        planes.copies[1].offset,
+        planes.copies[1].pitch,
+        planes.bytes,
+    ) catch { _ => fail .Footprint { stream } }
+}
+
+/// Decode one IEEE 754 binary16 value into binary32.
+pub fn direct_f16_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+/// Encode one binary32 value into IEEE 754 binary16 bits.
+pub fn direct_f32_to_f16(value: f32) -> u16 {
+    std.f16.to_bits(value.to_f16())
+}
+
+/// ITU-R BT.709-6 OETF mapping scene-linear light in [0, 1] to encoded signal.
+/// Non-finite and negative values clamp to 0.0; values above 1.0 clamp to 1.0.
+pub fn direct_bt709_oetf(linear: f32) -> f32 {
+    let x = linear.to_f64()
+    if !(x >= 0.0) { return 0.0f32 }
+    if x >= 1.0 { return 1.0f32 }
+    let encoded = if x < DIRECT_BT709_BETA {
+        4.5 * x
+    } else {
+        DIRECT_BT709_ALPHA * std.f64.pow(x, 0.45) - (DIRECT_BT709_ALPHA - 1.0)
+    }
+    if encoded <= 0.0 { return 0.0f32 }
+    if encoded >= 1.0 { return 1.0f32 }
+    encoded.to_f32()
+}
+
+priv fn direct_clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if !(value >= lo) { return lo }
+    if value >= hi { return hi }
+    value
+}
+
+/// CPU reference matching the GPU `directNv12Convert` BT.709 limited-range
+/// luma and centered 2x2 chroma equations for four display-referred RGB samples.
+pub fn direct_bt709_nv12_quad(rgb: [[f32; 3]; 4]) -> DirectNv12Quad {
+    let quad = DirectNv12Quad {}
+    let avg_r = 0.0
+    let avg_g = 0.0
+    let avg_b = 0.0
+    for i in 0..4 {
+        let r = direct_clamp_f64(rgb[i][0].to_f64(), 0.0, 1.0)
+        let g = direct_clamp_f64(rgb[i][1].to_f64(), 0.0, 1.0)
+        let b = direct_clamp_f64(rgb[i][2].to_f64(), 0.0, 1.0)
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        quad.y[i] = direct_clamp_f64(std.f64.floor(16.5 + 219.0 * y), 16.0, 235.0).to_u8()
+        avg_r += r
+        avg_g += g
+        avg_b += b
+    }
+    avg_r *= 0.25
+    avg_g *= 0.25
+    avg_b *= 0.25
+    let y_avg = 0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b
+    let cb = std.f64.floor(128.5 + 224.0 * (avg_b - y_avg) / 1.8556)
+    let cr = std.f64.floor(128.5 + 224.0 * (avg_r - y_avg) / 1.5748)
+    quad.cb = direct_clamp_f64(cb, 16.0, 240.0).to_u8()
+    quad.cr = direct_clamp_f64(cr, 16.0, 240.0).to_u8()
+    quad
+}
+
+/// CPU reference for one 2x2 RGBA16F quad (4 pixels x 4 half-float channels).
+pub fn direct_rgba16f_to_nv12_quad(quad_halfs: [[u16; 4]; 4]) -> DirectNv12Quad {
+    let rgb: [[f32; 3]; 4] = [[0.0f32; 3]; 4]
+    for i in 0..4 {
+        rgb[i] = [
+            direct_bt709_oetf(direct_f16_to_f32(quad_halfs[i][0])),
+            direct_bt709_oetf(direct_f16_to_f32(quad_halfs[i][1])),
+            direct_bt709_oetf(direct_f16_to_f32(quad_halfs[i][2])),
+        ]
+    }
+    direct_bt709_nv12_quad(rgb)
+}
+
+/// CPU reference for one 2x2 BGRA8 quad (4 pixels x [B, G, R, A]).
+pub fn direct_bgra8_to_nv12_quad(quad_bgra: [[u8; 4]; 4]) -> DirectNv12Quad {
+    let rgb: [[f32; 3]; 4] = [[0.0f32; 3]; 4]
+    for i in 0..4 {
+        rgb[i] = [
+            quad_bgra[i][2].to_f32() / 255.0f32,
+            quad_bgra[i][1].to_f32() / 255.0f32,
+            quad_bgra[i][0].to_f32() / 255.0f32,
+        ]
+    }
+    direct_bt709_nv12_quad(rgb)
+}
+
+/// CPU reference for one 2x2 RGBA8 quad (4 pixels x [R, G, B, A]).
+pub fn direct_rgba8_to_nv12_quad(quad_rgba: [[u8; 4]; 4]) -> DirectNv12Quad {
+    let rgb: [[f32; 3]; 4] = [[0.0f32; 3]; 4]
+    for i in 0..4 {
+        rgb[i] = [
+            quad_rgba[i][0].to_f32() / 255.0f32,
+            quad_rgba[i][1].to_f32() / 255.0f32,
+            quad_rgba[i][2].to_f32() / 255.0f32,
+        ]
+    }
+    direct_bt709_nv12_quad(rgb)
+}
+
+/// Pure Blood HLSL SM 5.1 compute shader converting GPU-resident RGBA16F,
+/// BGRA8, or RGBA8 surfaces directly into BT.709 limited-range NV12 words
+/// inside a DEFAULT-heap UAV buffer with zero CPU readback.
+pub fn direct_nv12_hlsl() -> str {
+    let edge = floki_pass.SHADER_GROUP_EDGE
+    std.text.join([
+        "StructuredBuffer<uint> srcWords : register(t0);",
+        "RWStructuredBuffer<uint> dstNv12 : register(u0);",
+        "cbuffer DirectNv12Params : register(b0) { uint4 dims; uint4 planes; };",
+        "float bt709Channel(float lin) {",
+        "    float x = saturate(lin);",
+        "    float low = 4.5 * x;",
+        "    float high = saturate(1.0992968268 * pow(max(x, 0.000001), 0.45) - 0.0992968268);",
+        "    return (x < 0.0180539685) ? low : high;",
+        "}",
+        "float3 unpackDirectPixel(uint x, uint y, uint rowPitchWords, uint formatCode) {",
+        "    float3 rgb = float3(0.0, 0.0, 0.0);",
+        "    if (formatCode == 0u) {",
+        "        uint base = y * rowPitchWords + x * 2u;",
+        "        uint w0 = srcWords[base];",
+        "        uint w1 = srcWords[base + 1u];",
+        "        rgb = float3(",
+        "            bt709Channel(f16tof32(w0 & 0xffffu)),",
+        "            bt709Channel(f16tof32(w0 >> 16u)),",
+        "            bt709Channel(f16tof32(w1 & 0xffffu)));",
+        "    } else {",
+        "        uint w = srcWords[y * rowPitchWords + x];",
+        "        if (formatCode == 1u) {",
+        "            rgb = float3(float((w >> 16u) & 255u), float((w >> 8u) & 255u), float(w & 255u)) / 255.0;",
+        "        } else {",
+        "            rgb = float3(float(w & 255u), float((w >> 8u) & 255u), float((w >> 16u) & 255u)) / 255.0;",
+        "        }",
+        "    }",
+        "    return rgb;",
+        "}",
+        "[numthreads($edge,$edge,1)]",
+        "void directNv12Convert(uint3 tid : SV_DispatchThreadID) {",
+        "    uint2 xy = tid.xy;",
+        "    uint width = dims.x;",
+        "    uint height = dims.y;",
+        "    uint rowPitch = dims.z;",
+        "    uint formatCode = dims.w;",
+        "    uint left = xy.x * 4u;",
+        "    if (left >= width || xy.y >= height + height / 2u) return;",
+        "    float3 weights = float3(0.2126, 0.7152, 0.0722);",
+        "    uint packed = 0u;",
+        "    if (xy.y < height) {",
+        "        [unroll] for (uint k = 0u; k < 4u; ++k) {",
+        "            if (left + k >= width) continue;",
+        "            float3 rgb = unpackDirectPixel(left + k, xy.y, rowPitch, formatCode);",
+        "            float y = dot(rgb, weights);",
+        "            uint qy = uint(clamp(floor(16.5 + 219.0 * y), 16.0, 235.0));",
+        "            packed |= qy << (8u * k);",
+        "        }",
+        "        dstNv12[planes.x + xy.y * planes.y + xy.x] = packed;",
+        "    } else {",
+        "        uint row = xy.y - height;",
+        "        [unroll] for (uint k = 0u; k < 2u; ++k) {",
+        "            uint x = left + 2u * k;",
+        "            if (x + 1u >= width) continue;",
+        "            float3 p00 = unpackDirectPixel(x, 2u * row, rowPitch, formatCode);",
+        "            float3 p10 = unpackDirectPixel(x + 1u, 2u * row, rowPitch, formatCode);",
+        "            float3 p01 = unpackDirectPixel(x, 2u * row + 1u, rowPitch, formatCode);",
+        "            float3 p11 = unpackDirectPixel(x + 1u, 2u * row + 1u, rowPitch, formatCode);",
+        "            float3 avg = (p00 + p10 + p01 + p11) * 0.25;",
+        "            float y = dot(weights, avg);",
+        "            uint cb = uint(clamp(floor(128.5 + 224.0 * (avg.b - y) / 1.8556), 16.0, 240.0));",
+        "            uint cr = uint(clamp(floor(128.5 + 224.0 * (avg.r - y) / 1.5748), 16.0, 240.0));",
+        "            packed |= (cb | (cr << 8u)) << (16u * k);",
+        "        }",
+        "        dstNv12[planes.z + row * planes.w + xy.x] = packed;",
+        "    }",
+        "}",
+    ], "\n")
+}
+
+/// Pure Blood HLSL SM 5.1 GPU render-target generator writing animated
+/// calibrated test frames directly into a DEFAULT-heap RGBA16F, BGRA8, or
+/// RGBA8 surface without any CPU pixel upload or readback.
+pub fn direct_pattern_hlsl() -> str {
+    let edge = floki_pass.SHADER_GROUP_EDGE
+    std.text.join([
+        "RWStructuredBuffer<uint> dstSurface : register(u0);",
+        "cbuffer DirectPatternParams : register(b0) { uint4 dims; };",
+        "[numthreads($edge,$edge,1)]",
+        "void directRenderPattern(uint3 tid : SV_DispatchThreadID) {",
+        "    uint x = tid.x;",
+        "    uint y = tid.y;",
+        "    uint width = dims.x;",
+        "    uint height = dims.y;",
+        "    if (x >= width || y >= height) return;",
+        "    uint rowPitch = dims.z;",
+        "    uint formatCode = dims.w & 3u;",
+        "    uint frame = dims.w >> 2u;",
+        "    uint edgePos = (frame * 8u) % width;",
+        "    float r = 0.14 + 0.65 * (float(x) / float(width));",
+        "    float g = 0.12 + 0.60 * (float(y) / float(height));",
+        "    float b = 0.25 + 0.50 * (float((frame * 7u) % 64u) / 63.0);",
+        "    if (y >= (height * 7u) / 8u) {",
+        "        uint bit = (frame >> ((20u * x) / width)) & 1u;",
+        "        float level = bit == 0u ? 0.0 : 1.0;",
+        "        r = level; g = level; b = level;",
+        "    } else if (((x + width - edgePos) % width) < (width / 16u)) {",
+        "        r = 1.0; g = 1.0; b = 1.0;",
+        "    }",
+        "    if (formatCode == 0u) {",
+        "        uint rh = f32tof16(r * r);",
+        "        uint gh = f32tof16(g * g);",
+        "        uint bh = f32tof16(b * b);",
+        "        uint ah = f32tof16(1.0);",
+        "        uint base = y * rowPitch + x * 2u;",
+        "        dstSurface[base] = (rh & 0xffffu) | ((gh & 0xffffu) << 16u);",
+        "        dstSurface[base + 1u] = (bh & 0xffffu) | ((ah & 0xffffu) << 16u);",
+        "    } else {",
+        "        uint ru = uint(floor(saturate(r) * 255.0 + 0.5));",
+        "        uint gu = uint(floor(saturate(g) * 255.0 + 0.5));",
+        "        uint bu = uint(floor(saturate(b) * 255.0 + 0.5));",
+        "        if (formatCode == 1u) {",
+        "            dstSurface[y * rowPitch + x] = bu | (gu << 8u) | (ru << 16u) | 0xff000000u;",
+        "        } else {",
+        "            dstSurface[y * rowPitch + x] = ru | (gu << 8u) | (bu << 16u) | 0xff000000u;",
+        "        }",
+        "    }",
+        "}",
+    ], "\n")
+}
+
+/// Offline-compiled and reflected SM 5.1 bytecode pair for the direct
+/// zero-readback GPU-to-NVENC compute pipeline.
+pub struct DirectNv12Shaders {
+    priv convert_code: Vec<u8>
+    priv pattern_code: Vec<u8>
+    pub convert_source_digest: str
+    pub pattern_source_digest: str
+}
+
+/// Read-only view of the reflected `directNv12Convert` DXBC bytecode.
+pub fn DirectNv12Shaders.convert_bytecode(shaders: DirectNv12Shaders) -> [u8] {
+    shaders.convert_code.view_of()
+}
+
+/// Read-only view of the reflected `directRenderPattern` DXBC bytecode.
+pub fn DirectNv12Shaders.pattern_bytecode(shaders: DirectNv12Shaders) -> [u8] {
+    shaders.pattern_code.view_of()
+}
+
+priv fn direct_nv12_roots() -> [DxQueryParameter; 3] {
+    [
+        DxQueryParameter { kind: 3, shader_register: 0 },
+        DxQueryParameter { kind: 4, shader_register: 0 },
+        DxQueryParameter { kind: 1, shader_register: 0, unused: 8 },
+    ]
+}
+
+priv fn direct_pattern_roots() -> [DxQueryParameter; 2] {
+    [
+        DxQueryParameter { kind: 4, shader_register: 0 },
+        DxQueryParameter { kind: 1, shader_register: 0, unused: 4 },
+    ]
+}
+
+priv fn direct_nv12_resource_matches(index: u64, desc: DxFrameResourceDesc) -> bool {
+    if desc.count != 1 || desc.space != 0 { return false }
+    match index {
+        0 => desc.kind == 5 && desc.register == 0 && desc.dimension == 1 && desc.stride == 4,
+        1 => desc.kind == 6 && desc.register == 0 && desc.dimension == 1 && desc.stride == 4,
+        2 => desc.kind == 0 && desc.register == 0 && desc.dimension == 0 && desc.stride == 0,
+        _ => false,
+    }
+}
+
+priv fn direct_pattern_resource_matches(index: u64, desc: DxFrameResourceDesc) -> bool {
+    if desc.count != 1 || desc.space != 0 { return false }
+    match index {
+        0 => desc.kind == 6 && desc.register == 0 && desc.dimension == 1 && desc.stride == 4,
+        1 => desc.kind == 0 && desc.register == 0 && desc.dimension == 0 && desc.stride == 0,
+        _ => false,
+    }
+}
+
+priv fn direct_reflect_compute(
+    reflect: u64, is_pattern: bool, bytes: [u8],
+) needs { std.Unsafe, DxFrameCompiler, DxComCalls } fails { DxQueryFault } {
+    let owner = DxQueryOwner {}
+    defer dx_query_retire(move owner)
+    let raw: u64 = 0
+    let hr = DxFrameCompiler.reflect(reflect, bytes, dx_frame_reflection_iid(), mut raw)
+    let obj = dx_query_adopt(mut owner, .Pipeline, hr, raw)?
+    let desc = DxFrameShaderDesc {}
+    dx_query_hr(.Pipeline, DxFrameCompiler.describe(dx_query_slot(obj, 3)?, raw, mut desc))?
+    if desc.version != 0x50051 { fail .InvalidReflection }
+    let x: u32 = 0
+    let y: u32 = 0
+    let z: u32 = 0
+    let lanes = DxFrameCompiler.threads(dx_query_slot(obj, 20)?, raw, mut x, mut y, mut z)
+    if lanes != 64 || x != 8 || y != 8 || z != 1 { fail .InvalidReflection }
+    let resource = dx_query_slot(obj, 11)?
+    if is_pattern {
+        if desc.resources != 2 { fail .InvalidReflection }
+        for i in 0..2 {
+            let name = if i == 0 { "dstSurface" } else { "DirectPatternParams" }
+            let actual = dx_frame_bound_resource(resource, raw, name)?
+            if !direct_pattern_resource_matches(i, actual) { fail .InvalidReflection }
+        }
+        return
+    }
+    if desc.resources != 3 { fail .InvalidReflection }
+    for i in 0..3 {
+        let name = match i { 0 => "srcWords", 1 => "dstNv12", _ => "DirectNv12Params" }
+        let actual = dx_frame_bound_resource(resource, raw, name)?
+        if !direct_nv12_resource_matches(i, actual) { fail .InvalidReflection }
+    }
+}
+
+priv fn direct_compile_entry(
+    compile: u64, reflect: u64, source: [u8], entry: str, is_pattern: bool,
+) -> Vec<u8> needs { std.Unsafe, DxFrameCompiler, DxQueryCalls, DxComCalls } fails { DxFrameCompileFault } {
+    let code: u64 = 0
+    let errors: u64 = 0
+    let hr = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(entry) catch { _ => fail .Layout }
+        DxFrameCompiler.compile(
+            compile, source, c"floki_direct_nv12.hlsl", 0, 0, name, c"cs_5_1",
+            DX_FRAME_FLAGS, 0, mut code, mut errors,
+        )
+    }
+    let owner = DxQueryOwner {}
+    defer dx_query_retire(move owner)
+    let messages: Option<DxQueryObject> = if errors == 0 { .None } else {
+        .Some(dx_query_adopt(mut owner, .Pipeline, 0, errors) catch {
+            error => fail .Artifact { entry: entry.clone(), error }
+        })
+    }
+    if hr < 0 {
+        let diagnostics = if messages is .Some(blob) {
+            let bytes = dx_frame_blob(blob) catch { error => fail .Artifact { entry: entry.clone(), error } }
+            if !bytes.is_empty() && bytes[bytes.len() - 1] == 0 { bytes.truncate(bytes.len() - 1) }
+            std.text.from_utf8(bytes) ?? "Non-UTF-8 compiler diagnostics"
+        } else { "" }
+        fail .Compile { entry: entry.clone(), code: hr, diagnostics }
+    }
+    let blob = dx_query_adopt(mut owner, .Pipeline, hr, code) catch {
+        error => fail .Artifact { entry: entry.clone(), error }
+    }
+    let bytes = dx_frame_blob(blob) catch { error => fail .Artifact { entry: entry.clone(), error } }
+    direct_reflect_compute(reflect, is_pattern, bytes.view_of()) catch {
+        error => fail .Artifact { entry: entry.clone(), error }
+    }
+    bytes
+}
+
+priv fn direct_compile_offline(mut cleanup: DxProbeCleanup) -> DirectNv12Shaders
+    needs { std.Unsafe, DxProbeWindows, DxFrameCompiler, DxQueryCalls, DxComCalls }
+    fails { DxFrameCompileFault } {
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) {
+        fail .UnsupportedHost
+    }
+    if !dx_frame_reflection_abi() || !dx_query_abi() { fail .Layout }
+    let path = std.sys.utf8_to_utf16_nul("d3dcompiler_47.dll")
+    let module = DxProbeWindows.load(path.view_of(), 0, 0x800)
+    if module == 0 { fail .Loader { code: DxProbeWindows.last_error() } }
+    defer dx_unload(module, 16, mut cleanup)
+    let compile = DxProbeWindows.lookup(module, c"D3DCompile")
+    if compile == 0 { fail .Export { code: DxProbeWindows.last_error() } }
+    let reflect = DxProbeWindows.lookup(module, c"D3DReflect")
+    if reflect == 0 { fail .Export { code: DxProbeWindows.last_error() } }
+    let convert_src = std.bytes.of_str(direct_nv12_hlsl())
+    let pattern_src = std.bytes.of_str(direct_pattern_hlsl())
+    let convert_digest = std.enc.hex_32(std.hash.blake3(convert_src.view_of()))
+    let pattern_digest = std.enc.hex_32(std.hash.blake3(pattern_src.view_of()))
+    let convert_code = direct_compile_entry(compile, reflect, convert_src.view_of(), "directNv12Convert", false)?
+    let pattern_code = direct_compile_entry(compile, reflect, pattern_src.view_of(), "directRenderPattern", true)?
+    DirectNv12Shaders {
+        convert_code: move convert_code,
+        pattern_code: move pattern_code,
+        convert_source_digest: convert_digest,
+        pattern_source_digest: pattern_digest,
+    }
+}
+
+/// Compile and reflect the direct NV12 conversion and GPU pattern shaders on
+/// the CPU using `d3dcompiler_47.dll`. Opens no GPU adapter.
+pub fn compile_direct_nv12_shaders() -> DirectNv12Shaders
+    needs { std.Unsafe, DxProbeWindows, DxFrameCompiler, DxQueryCalls, DxComCalls }
+    fails { DxFrameCompileFailure } {
+    let cleanup = DxProbeCleanup {}
+    let result = try direct_compile_offline(mut cleanup)
+    let unload_failed = cleanup.unload_failures != 0
+    match move result {
+        .Err(cause) => fail DxFrameCompileFailure { cause, unload_failed },
+        .Ok(shaders) => {
+            if unload_failed { fail DxFrameCompileFailure { cause: .Unload, unload_failed } }
+            move shaders
+        },
+    }
+}
