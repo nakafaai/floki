@@ -15,17 +15,22 @@ pub enum MovDeliveryError {
     Packet,
 }
 
-/// Source digests cover the approved MOV and the two unmodified input
-/// tracks. The file length and sha256 describe the complete emitted MP4.
+/// Source digests cover the approved input and its unmodified input tracks.
+/// The file length and sha256 describe the complete emitted fast-start MP4.
 pub struct MovDelivery {
     pub source_sha256: str
     pub video_sha256: str
     pub pcm_sha256: str
     pub file_bytes: u64
     pub sha256: str
+    pub codec: MuxCodec
     pub width: u32
     pub height: u32
     pub fps: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub timescale: u32
+    pub sample_delta: u32
     pub frames: u32
     pub samples: u64
     pub packets: u32
@@ -47,23 +52,84 @@ priv fn pin_master(length: u64, expected: str) -> MovWindow
     input
 }
 
-// The common MOV parser enforces constant positive deltas and exact track
-// durations. The delivery clock also needs an integer number of PCM pairs
-// for every frame. Rescale ticks exactly, including an unreduced source.
-priv fn delivery_rate(movie: VerifiedMov, config: MuxConfig) -> u32 fails { MovDeliveryError } {
-    let video: view MovVideoTrack = movie.video
-    if video.codec != .H264 { fail .Codec }
-    let delta = video.samples[0].duration
-    if delta > 100_000 || video.timescale % delta != 0 { fail .Clock }
-    let fps = video.timescale / delta
-    if fps == 0 || fps > 240 || AAC_SAMPLE_RATE % fps != 0 { fail .Clock }
-    let pairs = (AAC_SAMPLE_RATE / fps).to_u64()
-    for i in 0..movie.audio.chunks.len() {
-        if movie.audio.chunks[i].samples != pairs { fail .Coverage { frame: i.to_u32() } }
+priv fn delivery_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let r = x % y
+        x = y
+        y = r
     }
-    let .Some((area, rate)) = avc_signal_limits(config.sps) else { fail .Level }
-    if config.macroblocks > area || config.macroblocks * fps.to_u64() > rate { fail .Level }
-    fps
+    x
+}
+
+// Verify that every per-frame PCM chunk follows an exact rational 48 kHz partition
+// for some valid edit phase `r0` (`0 <= r0 < n_red`). Catches 1-sample drift on the
+// exact frame without floating-point arithmetic, for both integer and NTSC rates.
+priv fn check_rational_pcm_coverage(chunks: [MovAudioChunk], clock: VideoClock)
+    fails { MovDeliveryError } {
+    let raw_d = clock.fps_den.to_u64() * AAC_SAMPLE_RATE.to_u64()
+    let raw_n = clock.fps_num.to_u64()
+    let g = delivery_gcd(raw_d, raw_n)
+    let d_red = raw_d / g
+    let n_red = raw_n / g
+    let min_c = d_red / n_red
+    let max_c = (d_red + n_red - 1u64) / n_red
+    let lo: i64 = 0i64
+    let hi: i64 = (n_red - 1u64).to_i64()
+    let diff: i64 = 0i64
+    for i in 0..chunks.len() {
+        let c = chunks[i].samples
+        if c < min_c || c > max_c { fail .Coverage { frame: i.to_u32() } }
+        let step = (c * n_red).to_i64() - d_red.to_i64()
+        diff += step
+        let lo_i = diff
+        let hi_i = diff + (n_red - 1u64).to_i64()
+        if lo_i > lo { lo = lo_i }
+        if hi_i < hi { hi = hi_i }
+        if lo > hi { fail .Coverage { frame: i.to_u32() } }
+    }
+}
+
+// The common MOV parser enforces constant positive deltas and exact track
+// durations. Validate codec selection, exact rational clock, per-frame 48 kHz
+// PCM phase coverage, and AVC/HEVC Annex A level limits.
+priv fn delivery_clock(
+    movie: VerifiedMov,
+    config: MuxConfig,
+    codec_filter: Option<MuxCodec>,
+    expected_rate: Option<(u32, u32)>,
+) -> VideoClock fails { MovDeliveryError } {
+    let video: view MovVideoTrack = movie.video
+    if codec_filter is .Some(want) && video.codec != want { fail .Codec }
+    if video.samples.is_empty() { fail .Clock }
+    let delta = video.samples[0].duration
+    let clock = VideoClock.from_rational(video.timescale, delta) catch { _ => fail .Clock }
+    if expected_rate is .Some((req_num, req_den)) {
+        let expected = VideoClock.from_rational(req_num, req_den) catch { _ => fail .Clock }
+        if clock != expected { fail .Clock }
+    }
+    check_rational_pcm_coverage(movie.audio.chunks.view_of(), clock)?
+    if !av_duration_within_samples(clock, video.samples.len(), movie.audio.sample_count, AAC_FRAME_SAMPLES.to_u64()) {
+        fail .Clock
+    }
+    match video.codec {
+        .H264 => {
+            if !avc_level_allows(config.sps.view_of(), config.macroblocks, clock) { fail .Level }
+        }
+        .Hevc => {
+            let sps = parse_hevc_sps(config.sps.view_of()) catch { _ => fail .Level }
+            if !hevc_level_allows(config.profile[11], sps.coded_width, sps.coded_height, clock) {
+                fail .Level
+            }
+        }
+    }
+    clock
+}
+
+priv fn delivery_rate(movie: VerifiedMov, config: MuxConfig) -> u32 fails { MovDeliveryError } {
+    let clock = delivery_clock(movie, config, .None, .None)?
+    clock.nominal_fps()
 }
 
 // Read each PCM pair once per pass across both MOV chunk and source block
@@ -134,7 +200,7 @@ priv fn emit_delivery_packets(mut input: MovWindow, chunks: [MovAudioChunk], pla
     if cursor.pairs != plan.expected_samples || cursor.chunk != chunks.len() { fail .Packet }
 }
 
-priv fn delivery_header(video: MovVideoTrack, config: MuxConfig, fps: u32, audio: AudioIndex)
+priv fn delivery_header(video: MovVideoTrack, config: MuxConfig, clock: VideoClock, audio: AudioIndex)
     -> StreamLayout fails { MovDeliveryError } {
     let sizes = Vec.with_capacity<u32>(video.samples.len())
     let sync = Vec.new<u32>()
@@ -145,12 +211,17 @@ priv fn delivery_header(video: MovVideoTrack, config: MuxConfig, fps: u32, audio
         bytes += sample.bytes.to_u64()
         if sample.key { sync.push((i + 1).to_u32()) }
     }
-    // mov_decoder_config already compared this entire record byte for byte,
-    // including the High profile extension, against the source sample entry.
+    // mov_decoder_config already compared this entire record byte for byte
+    // (including AVC High profile extension or HEVC hvcC arrays) against the source entry.
     let record = std.bytes.Bytes.new()
-    mov_avcc(mut record, config)
-    layout_tracks(video.width, video.height, fps, .None, record.view_of()[8..record.len()],
-        sizes, sync, bytes, audio) catch { _ => fail .Limit }
+    match video.codec {
+        .H264 => mov_avcc(mut record, config)
+        .Hevc => mov_hvcc(mut record, config)
+    }
+    layout_tracks_for(
+        video.codec, video.width, video.height, clock, .None,
+        record.view_of()[8..record.len()], sizes, sync, bytes, audio,
+    ) catch { _ => fail .Limit }
 }
 
 priv fn write_delivery(mut input: MovWindow, movie: VerifiedMov, plan: AacPlan,
@@ -179,18 +250,21 @@ priv fn write_delivery(mut input: MovWindow, movie: VerifiedMov, plan: AacPlan,
     }?
 }
 
-/// Convert one approved AVC MOV. Supply the trusted lowercase SHA-256 and
-/// a stable MovSource. Write callback ranges in order to private staging.
-/// Discard the whole prefix on failure, including errors from the callback.
-pub fn remux_mov_source(length: u64, expected_sha256: str, emit: (u64, [u8]) -> () fails E)
-    -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
-    let input = pin_master(length, expected_sha256)?
+priv fn remux_pinned_mov(
+    mut input: MovWindow,
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    expected_rate: Option<(u32, u32)>,
+    emit: (u64, [u8]) -> () fails E,
+) -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
     let (movie, config) = verify_mov_window(mut input) { _, _ => () } catch {
         reason => fail .Master(reason)
     }
-    let fps = delivery_rate(movie, config)?
+    let clock = delivery_clock(movie, config, codec_filter, expected_rate)?
     let frames = movie.video.samples.len().to_u32()
-    let plan = AacPlan.new(AAC_SAMPLE_RATE, fps, frames) catch { _ => fail .Clock }
+    let plan = AacPlan.for_samples(AAC_SAMPLE_RATE, movie.audio.sample_count) catch {
+        _ => fail .Clock
+    }
     if plan.packet_count() > (std.u32.MAX / AAC_FRAME_SAMPLES).to_u64() { fail .Limit }
     // Measure sizes and per-packet stereo gains in pass 1, then replay in
     // pass 2 without repeating gain search or retaining compressed packets.
@@ -201,7 +275,7 @@ pub fn remux_mov_source(length: u64, expected_sha256: str, emit: (u64, [u8]) -> 
     }
     let gains = Vec.with_capacity<u16>(plan.packet_count())
     measure_delivery_packets(mut input, movie.audio.chunks.view_of(), plan, mut audio.sizes, mut gains)?
-    let layout = delivery_header(movie.video, config, fps, audio)?
+    let layout = delivery_header(movie.video, config, clock, audio)?
     let offset = 0u64
     let hash = std.crypto.Sha256.new()
     write_delivery(mut input, movie, plan, layout, audio, gains.view_of()) { bytes =>
@@ -210,19 +284,47 @@ pub fn remux_mov_source(length: u64, expected_sha256: str, emit: (u64, [u8]) -> 
         offset += bytes.len()
     }?
     MovDelivery {
-        source_sha256: expected_sha256.clone(), video_sha256: movie.video_sha256.clone(),
-        pcm_sha256: movie.pcm_sha256.clone(), file_bytes: offset, sha256: std.enc.hex_32(hash.finish()),
-        width: movie.video.width, height: movie.video.height, fps, frames,
-        samples: audio.samples, packets: audio.sizes.len().to_u32(),
+        source_sha256: expected_sha256.clone(),
+        video_sha256: movie.video_sha256.clone(),
+        pcm_sha256: movie.pcm_sha256.clone(),
+        file_bytes: offset,
+        sha256: std.enc.hex_32(hash.finish()),
+        codec: movie.video.codec,
+        width: movie.video.width,
+        height: movie.video.height,
+        fps: clock.nominal_fps(),
+        fps_num: clock.fps_num,
+        fps_den: clock.fps_den,
+        timescale: clock.timescale,
+        sample_delta: clock.sample_delta,
+        frames,
+        samples: audio.samples,
+        packets: audio.sizes.len().to_u32(),
     }
 }
 
-/// Owned-buffer convenience for small masters. Each file must fit 1 GiB.
-pub fn remux_mov_bytes(bytes: [u8], expected_sha256: str) -> Vec<u8> fails { MovDeliveryError } {
+/// Convert one approved AVC or HEVC MOV. Supply the trusted lowercase SHA-256 and
+/// a stable MovSource. Write callback ranges in order to private staging.
+/// Discard the whole prefix on failure, including errors from the callback.
+pub fn remux_mov_source(length: u64, expected_sha256: str, emit: (u64, [u8]) -> () fails E)
+    -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let input = pin_master(length, expected_sha256)?
+    remux_pinned_mov(mut input, expected_sha256, .None, .None, emit)?
+}
+
+/// Owned-buffer convenience for small MOV masters (`<= 1 GiB`) with optional
+/// codec and rational frame-rate assertions.
+pub fn remux_mov_bytes(
+    bytes: [u8],
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec> = .None,
+    expected_rate: Option<(u32, u32)> = .None,
+) -> Vec<u8> fails { MovDeliveryError } {
     if bytes.len() > MUX_MAX_BYTES { fail .Limit }
     let out = std.bytes.Bytes.new()
     provide { MovieBytes(bytes) } {
-        let _ = remux_mov_source(bytes.len(), expected_sha256) { offset, part =>
+        let input = pin_master(bytes.len(), expected_sha256)?
+        let _ = remux_pinned_mov(mut input, expected_sha256, codec_filter, expected_rate) { offset, part =>
             if offset + part.len() > MUX_MAX_BYTES { fail MovDeliveryError.Limit }
             out.push_bytes(part)
         }?
