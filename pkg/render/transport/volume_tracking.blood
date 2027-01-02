@@ -1,0 +1,136 @@
+namespace floki_render.transport
+
+// Match filmHash/filmRand for the lens. A separately scrambled counter
+// supplies the walk so adjacent absolute samples cannot reuse its suffix.
+priv fn volume_lens(scramble: u32, sample: u32, first: u32) -> floki_math.Vec2 {
+    let seed = scramble ^ sample.wrapping_mul(0x9e3779b9)
+    floki_math.Vec2 { x: film_draw(seed, first), y: film_draw(seed, first + 1) }
+}
+
+@derive(Copy)
+priv struct VolumeStream {
+    priv key: u32
+    priv lane: u32 = 0
+}
+
+priv fn volume_stream(scramble: u32, sample: u32) -> VolumeStream {
+    VolumeStream { key: film_hash(scramble ^ 0xb5297a4d, sample) }
+}
+
+// Exactly representable open interval midpoints, including the last bin.
+priv fn volume_draw(mut rng: VolumeStream) -> f64 {
+    let bits = film_hash(rng.key, rng.lane)
+    rng.lane += 1
+    ((bits >> 9).to_f64() + 0.5) / 8388608.0
+}
+
+priv struct VolumeDda {
+    priv origin: [f64; 3]
+    priv axis: [f64; 3]
+    priv brick: [i64; 3] = [0; 3]
+    priv step: [i64; 3] = [0; 3]
+    priv edge: [f64; 3] = [1000001.0; 3]
+    priv enter: f64 = 0.0
+    priv exit: f64
+}
+
+priv fn VolumeDda.plane(mut walk: VolumeDda, i: u64) {
+    let face = walk.brick[i] + (if walk.step[i] > 0 { 1i64 } else { 0i64 })
+    walk.edge[i] = (face.to_f64() - walk.origin[i]) / walk.axis[i]
+}
+
+// PBRT v4 11.4.3. Keep t in metres, but clip and step in brick space.
+// Parallel rays use half-open slabs. Advance every axis at an edge tie.
+priv fn volume_dda(grid: floki_film.FilmVolume, ray: floki_math.Ray, limit: f64) -> Option<VolumeDda> {
+    let scale = 1.0 / (grid.cell.to_f64() * floki_gpu.FILM_VOLUME_BRICK.to_f64())
+    let p = ray.origin.sub(film_vector(grid.origin)).scale(scale)
+    let d = ray.direction.scale(scale)
+    let w = VolumeDda { origin: [p.x, p.y, p.z], axis: [d.x, d.y, d.z], exit: limit }
+    for i in 0..3 {
+        let n = grid.extent[i].to_f64() / floki_gpu.FILM_VOLUME_BRICK.to_f64()
+        if w.axis[i] == 0.0 {
+            if w.origin[i] < 0.0 || w.origin[i] >= n { return .None }
+            continue
+        }
+        let a = -w.origin[i] / w.axis[i]
+        let b = (n - w.origin[i]) / w.axis[i]
+        w.enter = std.f64.max(w.enter, std.f64.min(a, b))
+        w.exit = std.f64.min(w.exit, std.f64.max(a, b))
+        if w.enter >= w.exit { return .None }
+    }
+    for i in 0..3 {
+        let n = grid.extent[i].to_f64() / floki_gpu.FILM_VOLUME_BRICK.to_f64()
+        let x = std.f64.floor(w.origin[i] + w.enter * w.axis[i])
+        w.brick[i] = std.f64.clamp(x, 0.0, n - 1.0).to_i64()
+        if w.axis[i] == 0.0 { continue }
+        w.step[i] = if w.axis[i] > 0.0 { 1 } else { -1 }
+        w.plane(i)
+    }
+    .Some(w)
+}
+
+priv fn volume_voxel(w: VolumeDda, grid: floki_film.FilmVolume, t: f64) -> [f32; 4] {
+    let cell: [u64; 3] = [0; 3]
+    let b = floki_gpu.FILM_VOLUME_BRICK
+    for i in 0..3 {
+        let x = w.origin[i] + t * w.axis[i] - w.brick[i].to_f64()
+        let local = std.f64.clamp(std.f64.floor(x * b.to_f64()), 0.0, (b - 1).to_f64())
+        cell[i] = w.brick[i].to_u64() * b + local.to_u64()
+    }
+    grid.voxels[cell[0] + grid.extent[0].to_u64() * (cell[1] + grid.extent[1].to_u64() * cell[2])]
+}
+
+@derive(Copy)
+priv struct VolumeFlight {
+    priv transmittance: f64 = 1.0
+    priv collision: Option<f64> = .None
+    priv emission: floki_math.Vec3 = ZERO
+}
+
+// Woodcock on path segments. For shadow segments factor out the exact
+// Beer transmittance of the brick minimum, then ratio track only the
+// nonnegative residual (Novák, Selle and Jarosz 2014). Restart the
+// memoryless clock at brick boundaries. Exhaustion invalidates the path.
+priv fn volume_flight(medium: floki_gpu.FilmPathVolume, ray: floki_math.Ray, limit: f64,
+    shadow: bool, mut rng: VolumeStream) -> VolumeFlight fails { floki_core.FlokiError } {
+    let grid = medium.grid()
+    let result = VolumeFlight {}
+    let .Some(w) = volume_dda(grid, ray, limit) else { return result }
+    let b = floki_gpu.FILM_VOLUME_BRICK
+    let nx = grid.extent[0].to_u64() / b
+    let ny = grid.extent[1].to_u64() / b
+    for _ in 0..floki_gpu.FILM_VOLUME_STEPS {
+        let index = w.brick[0].to_u64() + nx * (w.brick[1].to_u64() + ny * w.brick[2].to_u64())
+        let range = medium.bounds()[index]
+        let control = if shadow { range[0].to_f64() } else { 0.0 }
+        let rate = range[1].to_f64() - control
+        let edge = std.f64.min(w.edge[0], std.f64.min(w.edge[1], w.edge[2]))
+        let end = std.f64.max(w.enter, std.f64.min(edge, w.exit))
+        let t = if rate > 0.0 && end > w.enter { w.enter - std.f64.ln(volume_draw(mut rng)) / rate } else { end }
+        if control > 0.0 { result.transmittance *= std.f64.exp(-control * (std.f64.min(t, end) - w.enter)) }
+        if t < end {
+            let v = volume_voxel(w, grid, t)
+            let sigma = v[3].to_f64()
+            let accept = (sigma - control) / rate
+            if shadow {
+                result.transmittance *= 1.0 - accept
+                if result.transmittance == 0.0 { return result }
+            } else if volume_draw(mut rng) < accept {
+                result.collision = .Some(t)
+                result.emission = film_vector([v[0], v[1], v[2]]).scale(1.0 / sigma)
+                return result
+            }
+            w.enter = t
+            continue
+        }
+        if end >= w.exit { return result }
+        for i in 0..3 {
+            if w.edge[i] != edge { continue }
+            w.brick[i] += w.step[i]
+            if w.brick[i] < 0 || w.brick[i] >= grid.extent[i].to_i64() / b.to_i64() { return result }
+            w.plane(i)
+        }
+        w.enter = end
+    }
+    fail .Invalid { field: "volume.steps" }
+}

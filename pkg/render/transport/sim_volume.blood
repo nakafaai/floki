@@ -1,0 +1,214 @@
+namespace floki_render.transport
+
+/// ADR 0006 scene four. Grid traversal and Woodcock tracking follow PBRT
+/// v4 chapters 11 and 14 (https://pbr-book.org/4ed/Volume_Scattering/Media
+/// and https://pbr-book.org/4ed/Light_Transport_II_Volume_Rendering/Volume_Scattering_Integrators).
+/// Shadows use Novák, Selle and Jarosz (2014), Residual Ratio Tracking for
+/// Estimating Attenuation in Participating Media (https://doi.org/10/f6r2nq).
+/// The scattering cosine is measured along propagation, per Henyey and
+/// Greenstein (1941), Diffuse Radiation in the Galaxy (https://doi.org/10.1086/144246).
+@derive(std.Json)
+pub struct SimVolumeInputs {
+    pub schema: u32 = 1
+    pub plan_sha256: str
+    pub slot: floki_film.BenchmarkSceneSpec
+    pub scene_sha256: str
+    pub path_plan_sha256: str
+    pub simulation: str = "pyro.v1/240Hz/open-top/four-jets/incandescent-XYZ/cell"
+    pub transport: str = "volume.v1/delta/beer-residual-ratio/HG/lambertian/sun"
+    pub camera: str = "film-path.v2/top-left/clip-0.0001-1000000m"
+    pub sampling: str = "filmHash.v1/absolute-pixel-sample/static-snapshot/open-midpoints"
+    pub radiance: str = "scene-linear-AP1/unit-exposure/f64-running-mean/rgb-f32-le"
+    pub extinction_m2_kg: f64
+    pub albedo: f32
+    pub anisotropy: f32
+    pub max_steps: u64 = floki_gpu.FILM_VOLUME_STEPS
+    pub max_vertices: u64 = floki_gpu.FILM_VOLUME_VERTICES
+}
+
+pub fn SimVolumeInputs.digest(inputs: SimVolumeInputs) -> str { floki_film.bytes_sha256(std.json.encode(inputs)) }
+
+pub struct SimulationVolume {
+    priv inputs: SimVolumeInputs
+    priv request: floki_gpu.FilmPathRequest
+    priv scene: floki_gpu.FilmPathScene
+    priv plan: floki_gpu.FilmPathPlan
+    priv sun: floki_math.Vec3
+}
+
+pub fn SimulationVolume.inputs(s: SimulationVolume) -> view SimVolumeInputs { s.inputs }
+pub fn SimulationVolume.request(s: SimulationVolume) -> view floki_gpu.FilmPathRequest { s.request }
+pub fn SimulationVolume.scene(s: SimulationVolume) -> view floki_gpu.FilmPathScene { s.scene }
+pub fn SimulationVolume.plan(s: SimulationVolume) -> view floki_gpu.FilmPathPlan { s.plan }
+
+// A one metre box. The solid lower boundary coincides with the receiver.
+// Advance the same interval sources through every solver tick. Freeze after
+// the last advection, before opening any candidate shutter stratum.
+priv fn smoke_snapshot(tick: u64, extinction: f64) -> floki_film.FilmVolume fails { floki_core.FlokiError } {
+    let box = floki_physics.SdfAtlas.new(floki_physics.AtlasSpec {
+        origin: ZERO, cell: 0.0625, radius: 1, brick_limit: 8, band: 1.0,
+    })?
+    let pyro = floki_physics.Pyro.new(box, floki_physics.PyroConfig {
+        open_top: true, burn_rate: 0.6, diffusivity: 0.0008, pressure_steps: 8,
+    })?
+    let jets = Vec.with_capacity<floki_physics.PyroSource>(4)
+    for i in 0..4 {
+        jets.push(floki_physics.PyroSource {
+            id: i + 1, site: floki_physics.PyroSite { x: (i % 2).to_i64() - 1, y: -8, z: (i / 2).to_i64() - 1 },
+            stop: tick, smoke_rate: 0.12, fuel_rate: 0.36, heat_rate: 1.9e7,
+            velocity: floki_math.vec3(0.35, 1.2, 0.1),
+        })
+    }
+    for _ in 0..tick { let _ = pyro.step(box, jets.view_of())? }
+    let snapshot = pyro.incandescent_volume(floki_physics.PyroOptics { extinction, filter: .Cell })?
+    if snapshot.tick() != tick { fail .Invalid { field: "volume.tick" } }
+    let voxels = Vec.with_capacity<[f32; 4]>(4096)
+    for i in 0..4096 {
+        let site = floki_physics.PyroSite {
+            x: (i % 16).to_i64() - 8, y: (i / 16 % 16).to_i64() - 8, z: (i / 256).to_i64() - 8,
+        }
+        let (sigma, xyz) = snapshot.thermal_cell(site)?
+        let j = gas_ap1(xyz)
+        voxels.push([j.x.to_f32(), j.y.to_f32(), j.z.to_f32(), sigma.to_f32()])
+    }
+    floki_film.FilmVolume { origin: [-0.5; 3], cell: 0.0625, extent: [16; 3], voxels }
+}
+
+priv fn volume_stage(move volume: floki_gpu.FilmPathVolume) -> floki_gpu.FilmPathScene {
+    floki_gpu.FilmPathScene {
+        positions: [[-3.0, -0.5, 2.0], [3.0, -0.5, 2.0], [3.0, -0.5, -3.0], [-3.0, -0.5, -3.0]],
+        normals: [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        triangles: [[0, 1, 2], [0, 2, 3]], materials_by_triangle: [0, 0],
+        materials: [floki_gpu.FilmPathMaterial { base_color: [0.56, 0.58, 0.62], roughness: 1.0 }],
+        lights: [floki_gpu.FilmPathLight { direction: [-0.6, 0.8, 0.0], radiance: [3.6, 4.0, 4.6] }],
+        environment: [0.025, 0.035, 0.055], volume,
+    }
+}
+
+/// Construct the reviewed inputs offline. Only the DXR candidate currently
+/// consumes the packed medium. The f64 reference never opens a device.
+pub fn SimulationVolume.new(backend: floki_gpu.FilmPathBackend) -> SimulationVolume
+    fails { floki_core.FlokiError, floki_gpu.FilmPathError } {
+    if backend != .Dxr { fail floki_gpu.FilmPathError.UnsupportedBackend { backend } }
+    let benchmark = floki_film.benchmark_plan()
+    benchmark.check()?
+    let .Some(slot) = benchmark.scene(.SimulationVolume) else { fail floki_core.FlokiError.OutOfRange }
+    let request = floki_gpu.FilmPathRequest {
+        backend, frame: slot.frame, seed: slot.seed.to_u32(), samples: slot.samples_per_pixel,
+        raster: floki_core.Extent { width: slot.width, height: slot.height },
+        shutter: floki_gpu.FilmPathShutter { strata: 4 }, aovs: floki_gpu.FilmPathAovSet.full(),
+        camera: floki_gpu.FilmPathCamera { eye: [0.0, -0.0625, 1.45], focus: 1.45, half_tan: 0.45 },
+    }
+    let extinction_m2_kg = 620.0
+    let field = smoke_snapshot(slot.tick, extinction_m2_kg)?
+    let scene = volume_stage(floki_gpu.FilmPathVolume.new(move field, 0.68, 0.35)?)
+    let plan = floki_gpu.film_path_plan(request, scene)?
+    let inputs = SimVolumeInputs {
+        plan_sha256: benchmark.digest(), slot, extinction_m2_kg, albedo: scene.volume.albedo(),
+        anisotropy: scene.volume.anisotropy(), scene_sha256: plan.scene_digest.clone(),
+        path_plan_sha256: plan.plan_digest.clone(),
+    }
+    let sun = film_vector(scene.lights[0].direction).normalized()?
+    SimulationVolume { inputs, request, scene, plan, sun }
+}
+
+priv fn volume_sun(s: SimulationVolume, p: floki_math.Vec3, mut rng: VolumeStream)
+    -> floki_math.Vec3 fails { floki_core.FlokiError } {
+    let ray = floki_math.Ray { origin: p, direction: s.sun }
+    // The entire plume is above the only opaque plane. The sun points
+    // upward, so only gas can occlude it from any reachable vertex.
+    let shadow = volume_flight(s.scene.volume, ray, 1000000.0, true, mut rng)?
+    film_vector(s.scene.lights[0].radiance).scale(shadow.transmittance)
+}
+
+// Intersect the two coplanar receiver triangles as a finite rectangle.
+// Both faces share the same normal and paint, including their diagonal.
+priv fn volume_floor(scene: floki_gpu.FilmPathScene, ray: floki_math.Ray) -> Option<f64> {
+    if ray.direction.y >= 0.0 { return .None }
+    let a = scene.positions[0]
+    let b = scene.positions[2]
+    let t = (a[1].to_f64() - ray.origin.y) / ray.direction.y
+    if t <= 0.0001 || t >= 1000000.0 { return .None }
+    let p = ray.at(t)
+    if p.x < a[0].to_f64() || p.x > b[0].to_f64() || p.z < b[2].to_f64() || p.z > a[2].to_f64() { return .None }
+    .Some(t)
+}
+
+// The stage has an axis-aligned pinhole. FilmPath lens dimensions 2 and
+// 3 multiply a zero aperture, independently of the walk's random stream.
+priv fn volume_primary(plan: floki_gpu.FilmPathPlan, pixel: u64, offset: floki_math.Vec2)
+    -> floki_math.Ray fails { floki_core.FlokiError } {
+    let sensor = film_sensor(plan.camera, plan.width, plan.height, pixel, offset)
+    let focus = floki_math.vec3(sensor.x, sensor.y, -1.0).scale(plan.camera.focus.to_f64())
+    floki_math.Ray { origin: film_vector(plan.camera.eye), direction: focus.normalized()? }
+}
+
+// Record orders separately for diagnostics. A successful free flight
+// already includes Beer survival. At each real collision score j/sigma_t
+// and direct light, then sample the HG continuation with survival equal to
+// albedo. The phase pdf and survival probability cancel the path weight.
+priv struct VolumeLight {
+    priv emission: floki_math.Vec3 = ZERO
+    priv single: floki_math.Vec3 = ZERO
+    priv multiple: floki_math.Vec3 = ZERO
+    priv surface: floki_math.Vec3 = ZERO
+}
+
+priv fn volume_sample(s: SimulationVolume, pixel: u64, sample: u32) -> VolumeLight fails { floki_core.FlokiError } {
+    let scramble = pixel.to_u32() ^ s.plan.seed
+    let rng = volume_stream(scramble, sample)
+    let offset = volume_lens(scramble, sample, 0)
+    let ray = volume_primary(s.plan, pixel, offset)?
+    let light = VolumeLight {}
+    let weight = WHITE
+    let scattered = false
+    for _ in 0..s.inputs.max_vertices {
+        let floor = volume_floor(s.scene, ray)
+        let flight = volume_flight(s.scene.volume, ray, floor ?? 1000000.0, false, mut rng)?
+        if flight.collision is .Some(t) {
+            let p = ray.at(t)
+            let g = s.inputs.anisotropy.to_f64()
+            let albedo = s.inputs.albedo.to_f64()
+            let phase = floki_render.henyey_greenstein_phase(g, std.f64.clamp(ray.direction.dot(s.sun), -1.0, 1.0))?
+            let direct = multiply(weight, volume_sun(s, p, mut rng)?).scale(albedo * phase)
+            light.emission = light.emission.add(multiply(weight, flight.emission))
+            if scattered { light.multiple = light.multiple.add(direct) } else { light.single = light.single.add(direct) }
+            if volume_draw(mut rng) >= albedo { return light }
+            scattered = true
+            let u = volume_draw(mut rng)
+            let direction = floki_render.sample_hg_direction(g, ray.direction, u, volume_draw(mut rng))?
+            ray = floki_math.Ray { origin: p, direction }
+            continue
+        }
+        let .Some(distance) = floor else {
+            light.surface = light.surface.add(multiply(weight, film_vector(s.scene.environment)))
+            return light
+        }
+        let p = ray.at(distance)
+        let n = film_vector(s.scene.normals[0])
+        weight = multiply(weight, film_vector(s.scene.materials[0].base_color))
+        let direct = volume_sun(s, p, mut rng)?.scale(n.dot(s.sun) / std.f64.PI)
+        light.surface = light.surface.add(multiply(weight, direct))
+        let u = volume_draw(mut rng)
+        let direction = unit_disk(n, u, volume_draw(mut rng)).add(n.scale(std.f64.sqrt(1.0 - u)))
+        ray = floki_math.Ray { origin: p, direction }
+    }
+    fail .Invalid { field: "volume.vertices" }
+}
+
+/// Row-major, top-left absolute sample prefixes. Publication uses the
+/// complete 4096 samples per pixel and never resets the stream at a cut.
+pub fn SimulationVolume.mean(s: SimulationVolume, pixel: u64, samples: u32) -> floki_core.LinearRgb
+    fails { floki_core.FlokiError } {
+    if pixel >= s.plan.layout.pixels || samples == 0 || samples > s.inputs.slot.reference_samples ||
+        samples % s.plan.strata != 0 { fail .OutOfRange }
+    let mean = ZERO
+    for i in 0..samples.to_u64() {
+        let light = volume_sample(s, pixel, i.to_u32())?
+        let rgb = light.emission.add(light.single).add(light.multiple).add(light.surface)
+        mean = mean.add(rgb.sub(mean).scale(1.0 / (i + 1).to_f64()))
+    }
+    let rgb = floki_core.LinearRgb { r: mean.x.to_f32(), g: mean.y.to_f32(), b: mean.z.to_f32() }
+    if !floki_gpu.film_path_color_ok(rgb) { fail .Invalid { field: "volume.radiance" } }
+    rgb
+}

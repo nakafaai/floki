@@ -85,6 +85,8 @@ Save the room and liquid records together at the same tick. Restore the room wit
 
 Use [Pyro](pyro.blood) alongside the room solver when you have an obstacle atlas, a source schedule and thermal contacts. Each call to `step` advances 1/240 second. Take a [volume snapshot](../../docs/volumes.md) after the step and share it across cameras. Save the gas checkpoint separately from the room checkpoint.
 
+For a thermal grid, call `pyro.incandescent_volume(optics)?` and read each signed lattice site with [thermal_cell](pyro_volume.blood). The pair contains extinction in inverse metres and the Planck-weighted XYZ emission coefficient before filtering. The [simulation benchmark](../render/transport/sim_volume.blood) converts each donor to AP1 once. A scalar snapshot cannot supply thermal color.
+
 This test uses the public API from a package that depends on `floki_physics` and `floki_math`. Save it as `pkg/cinema/pyro_pulse_tests.blood` and run `blood --frozen test pkg/cinema/pyro_pulse_tests.blood --engine native` from the workspace root.
 
 ```blood

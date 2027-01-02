@@ -98,6 +98,16 @@ let pins = floki_film_host.export_hair_reference(directory, reviewed_inputs_sha2
 
 The [exporter](hair/reference.blood) rebuilds the scene and checks the independent input digest before creating staging. It writes all 1920 × 1080 pixels at frame 12, tick 96, seed 1103 using 4096 CPU samples per pixel and the same verified block publication as glass. The schema 2 manifest carries `Workload { scene: .MacroHair }` and the 64-sample candidate plan digest. Keep both returned pins. Supply the approved manifest digest and the raw capture receipt digest to [linear-compare](../cli/README.md#compare-a-linear-film-frame). The [publication tests](hair/reference_tests.blood) exercise pin rejection and one full-budget pixel without opening a device.
 
+## Publish a simulation volume CPU reference
+
+Review the [simulation workload](../render/transport/sim_volume.blood) and retain the source revision, canonical `SimVolumeInputs` JSON and its independently approved digest. The [volume exporter](volume/reference.blood) reconstructs the tick-96 plume and verifies that pin before creating a staging directory.
+
+```blood
+let pins = floki_film_host.export_volume_reference(directory, reviewed_inputs_sha256)?
+```
+
+Use a fresh directory. The host writes 4096 samples for each pixel at 1920 × 1080 with seed 1104, then checks the 24,883,200-byte RGB plane and schema 2 manifest before publication. Keep the returned input and manifest pins together. Compare the approved manifest with the original 64-sample receipt using [linear-compare](../cli/README.md#compare-a-linear-film-frame). The [CPU controls](volume/reference_tests.blood) exercise rejection, interrupted staging and a reference pixel without opening a device.
+
 ## Publish a CPU calibration reference
 
 Use the [reference writer](reference.blood) for a static, axis-aligned coplanar emissive chart with a black environment, perpendicular normals, no directional lights and at most 4096 nonoverlapping triangles. Adjacent faces may share edges. This is the common case where the [CPU camera transport](../render/transport/chart.blood) and the [FilmPath shader](../gpu/film_path/shader.blood) agree on the source of light. CPU transport scatters light between surfaces and supports point and disk emitters. FilmPath adds an ambient term and unshadowed directional lighting. The writer rejects inputs outside the chart contract before creating any files.
