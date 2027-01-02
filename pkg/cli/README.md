@@ -1275,7 +1275,7 @@ Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines
 
 To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet_kernels_pack.blood) emits one element format and one corner order for both integration methods.
 
-For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). The solver's ceiling fell from 2,086 to 1,908 lines. The audit and its [tests](../deformable/crossings_tests.blood) each use the regular 800-line limit.
+For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). The solver's ceiling fell from 2,086 to 1,908 lines. The audit and its [tests](../deformable/crossings_tests.blood) each use the regular 800-line limit. The [XPBD oracle](../cloth_xpbd/cpu_oracle.blood) and [kernel headers](../cloth_xpbd/shaders.blood) also meet that limit after separating the [packed batch](../cloth_xpbd/packed.blood) and device kernels.
 
 ## Review a Windows v1 frame plan
 
