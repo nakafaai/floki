@@ -66,7 +66,8 @@ Planning, audio mixing, and receipt verification run offline on any host; frame 
 
 | Example | Scope | How to run |
 | --- | --- | --- |
-| [Game title pipeline](../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) | Blood rules, frozen native build, [interactive text player](../pkg/player/README.md), per-tick session replay, asset cook and import, executable-bound offline packaging, SteamPipe preview, Deck audit, frame comparison and bounded jobs. | Run `floki game new starter`, then `blood pkg lock` and `blood pkg fetch` inside `starter`. From that directory run `floki game check .` and `floki game play .`. |
+| [Game title pipeline](../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) | Blood rules, frozen native build, [interactive text and Windows viewer player](../pkg/player/README.md), per-tick session replay, asset cook and import, executable-bound offline packaging, SteamPipe preview, Deck audit, frame comparison, and bounded jobs. | Run `floki game new starter`, then `blood pkg lock` and `blood pkg fetch` inside `starter`. From that directory run `floki game check .` and `floki game play .`. |
+| [Blood film pipeline](../pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project) | Capability-free Blood `show` package, [one-binary film runtime](../pkg/film_host/README.md), offline `--lint`/`--params`/`--dump-layout`, Windows DXR capture with `--cache`/`--resume`, Windows NVENC MOV delivery, offline `--verify`, and fast-start MP4 `floki film remux`. | Run `floki film new starter`, then `blood pkg lock` and `blood pkg fetch` inside `starter`. Run `floki film check .`, `floki film build .`, and `out/film.exe --lint`. |
 | [Tide Tower](../docs/tide-tower.md) | Deterministic 60 Hz drawbridge simulation (240 Hz physics, save v2, cooperative reconciliation), 12 CC0 [harbor recordings](../docs/tide-recordings.md), [Windows D3D11/WASAPI player](../pkg/desktop/README.md), and [offline Steam checks](../docs/steam.md). | `blood --frozen --read-only-store test pkg/graph pkg/render/tide_view_tests.blood` |
 | [Kestrel](../docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, momentum conservation checks, and procedural stereo Foley. | `./floki station-audit` |
 | [After Rain](../docs/after-rain.md) | Ten-second dusk clearing take across 43:30 and 9:16 gates sharing 2,400 simulation ticks, 480,000 stereo pairs, and paired light checks. | `./floki rain-audit` |
@@ -126,7 +127,7 @@ flowchart LR
     sound["48 kHz CC0 recorded audio and Foley"]
   end
 
-  out["Verified output (PNG, EXR, WAV, MOV, GLB, USDA)"]
+  out["Verified output (PNG, EXR, WAV, MOV, MP4, GLB, USDA)"]
 
   blood --> clock
   mcp --> clock
@@ -192,6 +193,11 @@ flowchart TD
     pkg_scripting["scripting: sandboxed deterministic bytecode VM, script DSL compiler, capability-gated host ABI, atomic hot-reload"]
     pkg_cinema["cinema: dual-gate edits and compositing"]
     pkg_film["film: physical scenes, materials, schedule, plan and delivery rules"]
+    pkg_pass["pass: backend-neutral GPU pass contracts and options"]
+    pkg_mtl["internal/mtl: private Metal selector and framework bindings"]
+    pkg_metal["metal: typed Metal compute and ray-query executor"]
+    pkg_film_pass["film_pass: shared film ink/visibility pass validation and camera feeds"]
+    pkg_film_metal["film_metal: Apple silicon Metal film takes and readback"]
     pkg_film_gpu["film_gpu: generic film GPU session, CompiledScene executor, visibility 3D dispatch"]
     pkg_film_show["film_show: direction, shutter clocks and look parameters"]
     pkg_film_host["film_host: one-binary film runtime, exact shutter clocks, FilmShow seam, DXR painter, cache and verification"]
@@ -218,11 +224,30 @@ flowchart TD
   pkg_visibility --> pkg_ink
   pkg_core --> pkg_ink
   pkg_core --> pkg_film
+  pkg_core --> pkg_pass
+  pkg_pass --> pkg_mtl
+  pkg_core --> pkg_metal
+  pkg_pass --> pkg_metal
+  pkg_mtl --> pkg_metal
+  pkg_ink --> pkg_film_pass
+  pkg_visibility --> pkg_film_pass
+  pkg_pass --> pkg_film_metal
+  pkg_metal --> pkg_film_metal
+  pkg_film_pass --> pkg_film_metal
+  pkg_ink --> pkg_film_metal
+  pkg_visibility --> pkg_film_metal
+  pkg_mtl --> pkg_film_metal
   pkg_film --> pkg_gpu
+  pkg_pass --> pkg_gpu
+  pkg_mtl --> pkg_gpu
   pkg_film --> pkg_render
   pkg_gpu --> pkg_film_gpu
   pkg_ink --> pkg_film_gpu
   pkg_visibility --> pkg_film_gpu
+  pkg_film_pass --> pkg_film_gpu
+  pkg_pass --> pkg_film_gpu
+  pkg_metal --> pkg_film_gpu
+  pkg_film_metal --> pkg_film_gpu
   pkg_core --> pkg_film_show
   pkg_film --> pkg_film_show
   pkg_color --> pkg_film_show
