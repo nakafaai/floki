@@ -1,0 +1,396 @@
+/// Zero-allocation steady-state `GpuVfxBatch` packer for instanced billboard
+/// particles (alpha-premultiplied & additive), camera-facing ribbon/trail
+/// tessellation into reusable vertex/index buffers, and priority-sorted
+/// oriented box deferred/clustered decals.
+namespace floki_gpu
+
+/// Pre-allocated frame-reusable GPU VFX batch. After `with_capacity`, steady-state
+/// `begin_frame`, `push_particle`, `tessellate_ribbon`, `push_decal`, and `finalize`
+/// perform strictly zero heap allocations.
+pub struct GpuVfxBatch {
+    pub particles_alpha: Vec<VfxParticleInstance>
+    pub particles_additive: Vec<VfxParticleInstance>
+    pub ribbon_vertices: Vec<VfxRibbonVertex>
+    pub ribbon_indices: Vec<u32>
+    pub ribbon_spans: Vec<VfxRibbonSpan>
+    pub decals: Vec<VfxDecalInstance>
+    pub uniforms: VfxPassUniforms
+    pub last_stats: GpuVfxStats
+}
+
+pub fn GpuVfxBatch.with_capacity(
+    max_particles: u64,
+    max_ribbon_vertices: u64,
+    max_decals: u64,
+) -> GpuVfxBatch {
+    let ribbon_idx_cap = if max_ribbon_vertices > 2u64 { max_ribbon_vertices * 3u64 } else { 64u64 }
+    GpuVfxBatch {
+        particles_alpha: Vec.with_capacity<VfxParticleInstance>(max_particles),
+        particles_additive: Vec.with_capacity<VfxParticleInstance>(max_particles),
+        ribbon_vertices: Vec.with_capacity<VfxRibbonVertex>(max_ribbon_vertices),
+        ribbon_indices: Vec.with_capacity<u32>(ribbon_idx_cap),
+        ribbon_spans: Vec.with_capacity<VfxRibbonSpan>(64u64),
+        decals: Vec.with_capacity<VfxDecalInstance>(max_decals),
+        uniforms: VfxPassUniforms {
+            camera_right: [1.0f32, 0.0f32, 0.0f32],
+            near_plane: 0.1f32,
+            camera_up: [0.0f32, 1.0f32, 0.0f32],
+            time_s: 0.0f32,
+            camera_pos: [0.0f32, 0.0f32, 0.0f32],
+            soft_depth_bias: 0.001f32,
+            viewport_inv: [1.0f32 / 1920.0f32, 1.0f32 / 1080.0f32],
+            particle_count: 0u32,
+            decal_count: 0u32,
+        },
+        last_stats: GpuVfxStats {
+            alpha_particles: 0u32,
+            additive_particles: 0u32,
+            ribbon_vertices: 0u32,
+            ribbon_indices: 0u32,
+            decals: 0u32,
+            ribbon_spans: 0u32,
+            upload_bytes: 0u64,
+        },
+    }
+}
+
+/// Clear all per-frame buffers while preserving pre-allocated capacities (0 heap allocs).
+pub fn GpuVfxBatch.begin_frame(
+    mut batch: GpuVfxBatch,
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    near_plane: f32,
+    width: u32,
+    height: u32,
+    time_s: f32,
+) -> () {
+    batch.particles_alpha.clear()
+    batch.particles_additive.clear()
+    batch.ribbon_vertices.clear()
+    batch.ribbon_indices.clear()
+    batch.ribbon_spans.clear()
+    batch.decals.clear()
+    batch.uniforms = VfxPassUniforms {
+        camera_right,
+        near_plane: std.f32.max(near_plane, 1.0e-4f32),
+        camera_up,
+        time_s,
+        camera_pos,
+        soft_depth_bias: 0.001f32,
+        viewport_inv: [
+            1.0f32 / std.f32.max(width.to_f32(), 1.0f32),
+            1.0f32 / std.f32.max(height.to_f32(), 1.0f32),
+        ],
+        particle_count: 0u32,
+        decal_count: 0u32,
+    }
+}
+
+/// Queue a billboard particle instance directly into its blend bucket (0 heap allocs
+/// within pre-allocated capacity). Culled cleanly if size <= 0 or non-finite.
+pub fn GpuVfxBatch.push_particle(mut batch: GpuVfxBatch, inst: VfxParticleInstance) -> bool {
+    if !(inst.size > 0.0f32) || !std.f32.is_finite(inst.size) ||
+        !std.f32.is_finite(inst.pos[0]) || !std.f32.is_finite(inst.pos[1]) || !std.f32.is_finite(inst.pos[2]) {
+        return false
+    }
+    match inst.blend_mode() {
+        .AlphaPremultiplied => batch.particles_alpha.push(inst),
+        .Additive => batch.particles_additive.push(inst),
+    }
+    true
+}
+
+priv fn vfx_sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn vfx_add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn vfx_scale3(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+priv fn vfx_cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn vfx_len3(v: [f32; 3]) -> f32 {
+    std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+priv fn vfx_norm_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l = vfx_len3(v)
+    if l <= 1.0e-6f32 || !std.f32.is_finite(l) { return fallback }
+    vfx_scale3(v, 1.0f32 / l)
+}
+
+priv fn vfx_camera_side(tangent: [f32; 3], view_dir: [f32; 3]) -> [f32; 3] {
+    let side = vfx_cross3(tangent, view_dir)
+    let len = vfx_len3(side)
+    if len > 1.0e-5f32 && std.f32.is_finite(len) {
+        return vfx_scale3(side, 1.0f32 / len)
+    }
+    let ref_axis: [f32; 3] = if std.f32.abs(tangent[1]) < 0.9f32 {
+        [0.0f32, 1.0f32, 0.0f32]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32]
+    }
+    vfx_norm_or(vfx_cross3(tangent, ref_axis), [1.0f32, 0.0f32, 0.0f32])
+}
+
+/// Zero-allocation camera-facing ribbon/trail tessellator writing directly into
+/// `batch.ribbon_vertices` and `batch.ribbon_indices`. Emits `2 * samples.len()`
+/// vertices and `6 * (samples.len() - 1)` indices with stretch-free arc-length UVs.
+pub fn GpuVfxBatch.tessellate_ribbon(
+    mut batch: GpuVfxBatch,
+    samples: [VfxRibbonSample],
+    camera_pos: [f32; 3],
+    texture_id: u32,
+    blend_mode: VfxBlendMode,
+    uv_tile_length: f32 = 1.0f32,
+) -> u32 {
+    let n = samples.len()
+    if n < 2u64 { return 0u32 }
+    let inv_tile = 1.0f32 / std.f32.max(uv_tile_length, 1.0e-4f32)
+    let first_index = batch.ribbon_indices.len().to_u32()
+    let base_vertex = batch.ribbon_vertices.len().to_u32()
+    let arc_len: f32 = 0.0f32
+
+    for i in 0u64..n {
+        let cur = samples[i]
+        if i > 0u64 {
+            arc_len += vfx_len3(vfx_sub3(cur.pos, samples[i - 1u64].pos))
+        }
+        let tangent = if i == 0u64 {
+            vfx_norm_or(vfx_sub3(samples[1u64].pos, cur.pos), [1.0f32, 0.0f32, 0.0f32])
+        } else if i + 1u64 == n {
+            vfx_norm_or(vfx_sub3(cur.pos, samples[i - 1u64].pos), [1.0f32, 0.0f32, 0.0f32])
+        } else {
+            let t_in = vfx_norm_or(vfx_sub3(cur.pos, samples[i - 1u64].pos), [1.0f32, 0.0f32, 0.0f32])
+            let t_out = vfx_norm_or(vfx_sub3(samples[i + 1u64].pos, cur.pos), t_in)
+            vfx_norm_or(vfx_add3(t_in, t_out), t_out)
+        }
+        let view_dir = vfx_norm_or(vfx_sub3(camera_pos, cur.pos), [0.0f32, 0.0f32, 1.0f32])
+        let side = vfx_camera_side(tangent, view_dir)
+        let half_w = 0.5f32 * std.f32.max(cur.width, 0.0f32)
+        let off = vfx_scale3(side, half_w)
+        let u = if cur.u_coord >= 0.0f32 { cur.u_coord } else { arc_len * inv_tile }
+
+        batch.ribbon_vertices.push(VfxRibbonVertex {
+            pos: vfx_sub3(cur.pos, off),
+            normal: view_dir,
+            uv: [u, 0.0f32],
+            color: cur.color,
+        })
+        batch.ribbon_vertices.push(VfxRibbonVertex {
+            pos: vfx_add3(cur.pos, off),
+            normal: view_dir,
+            uv: [u, 1.0f32],
+            color: cur.color,
+        })
+
+        if i > 0u64 {
+            let v0 = base_vertex + ((i - 1u64) * 2u64).to_u32()
+            batch.ribbon_indices.push(v0)
+            batch.ribbon_indices.push(v0 + 1u32)
+            batch.ribbon_indices.push(v0 + 2u32)
+            batch.ribbon_indices.push(v0 + 1u32)
+            batch.ribbon_indices.push(v0 + 3u32)
+            batch.ribbon_indices.push(v0 + 2u32)
+        }
+    }
+
+    let emitted_indices = batch.ribbon_indices.len().to_u32() - first_index
+    batch.ribbon_spans.push(VfxRibbonSpan {
+        first_index,
+        index_count: emitted_indices,
+        texture_id,
+        blend_mode: blend_mode.code(),
+    })
+    (n * 2u64).to_u32()
+}
+
+/// Queue an oriented box deferred/clustered decal (0 heap allocs within capacity).
+pub fn GpuVfxBatch.push_decal(mut batch: GpuVfxBatch, decal: VfxDecalInstance) -> bool {
+    if !std.f32.is_finite(decal.center[0]) || !std.f32.is_finite(decal.center[1]) ||
+        !std.f32.is_finite(decal.center[2]) || !std.f32.is_finite(decal.inv_extents[0]) {
+        return false
+    }
+    batch.decals.push(decal)
+    true
+}
+
+priv fn vfx_decal_less(a: VfxDecalInstance, b: VfxDecalInstance) -> bool {
+    let pa = a.sort_priority_biased()
+    let pb = b.sort_priority_biased()
+    if pa != pb { return pa < pb }
+    a.texture_id < b.texture_id
+}
+
+priv fn vfx_sift_down_decals(mut items: Vec<VfxDecalInstance>, root_in: u64, end: u64) -> () {
+    let root = root_in
+    while 2u64 * root + 1u64 < end {
+        let left = 2u64 * root + 1u64
+        let swap_idx = root
+        if vfx_decal_less(items[swap_idx], items[left]) {
+            swap_idx = left
+        }
+        if left + 1u64 < end && vfx_decal_less(items[swap_idx], items[left + 1u64]) {
+            swap_idx = left + 1u64
+        }
+        if swap_idx == root { return }
+        let tmp = items[root]
+        items[root] = items[swap_idx]
+        items[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// Zero-allocation in-place heapsort of decals by ascending `(sort_priority, texture_id)`.
+priv fn vfx_sort_decals_in_place(mut items: Vec<VfxDecalInstance>) -> () {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let already_sorted = for i in 1u64..n {
+        if vfx_decal_less(items[i], items[i - 1u64]) { break false }
+    } else {
+        true
+    }
+    if already_sorted { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        vfx_sift_down_decals(mut items, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = items[0u64]
+        items[0u64] = items[end]
+        items[end] = tmp
+        vfx_sift_down_decals(mut items, 0u64, end)
+    }
+}
+
+/// Finalize the GPU VFX batch in place (sorts decals by priority, updates pass
+/// uniforms and upload byte accounting) with strictly zero heap allocations.
+pub fn GpuVfxBatch.finalize(mut batch: GpuVfxBatch) -> GpuVfxStats {
+    vfx_sort_decals_in_place(mut batch.decals)
+    let alpha_n = batch.particles_alpha.len().to_u32()
+    let add_n = batch.particles_additive.len().to_u32()
+    let rib_v = batch.ribbon_vertices.len().to_u32()
+    let rib_i = batch.ribbon_indices.len().to_u32()
+    let dec_n = batch.decals.len().to_u32()
+    let span_n = batch.ribbon_spans.len().to_u32()
+
+    batch.uniforms.particle_count = alpha_n + add_n
+    batch.uniforms.decal_count = dec_n
+
+    let upload_bytes = VFX_PASS_UNIFORMS_BYTES +
+        (alpha_n.to_u64() + add_n.to_u64()) * VFX_PARTICLE_INSTANCE_BYTES +
+        rib_v.to_u64() * VFX_RIBBON_VERTEX_BYTES +
+        rib_i.to_u64() * 4u64 +
+        dec_n.to_u64() * VFX_DECAL_INSTANCE_BYTES
+
+    let stats = GpuVfxStats {
+        alpha_particles: alpha_n,
+        additive_particles: add_n,
+        ribbon_vertices: rib_v,
+        ribbon_indices: rib_i,
+        decals: dec_n,
+        ribbon_spans: span_n,
+        upload_bytes,
+    }
+    batch.last_stats = stats
+    stats
+}
+
+/// Evaluate CPU reference local coordinates `[-0.5, 0.5]^3` and angle-fade weight
+/// for an oriented box `VfxDecalInstance` (matching HLSL/MSL/WGSL decal shader math).
+pub fn vfx_decal_project_point(
+    decal: VfxDecalInstance,
+    world_pos: [f32; 3],
+    surface_normal: [f32; 3],
+) -> Option<([f32; 2], f32)> {
+    let rel = vfx_sub3(world_pos, decal.center)
+    let q = decal.inv_rotation
+    let qxyz: [f32; 3] = [q[0], q[1], q[2]]
+    let t = vfx_scale3(vfx_cross3(qxyz, rel), 2.0f32)
+    let rot_p = vfx_add3(rel, vfx_add3(vfx_scale3(t, q[3]), vfx_cross3(qxyz, t)))
+    let lx = rot_p[0] * decal.inv_extents[0]
+    let ly = rot_p[1] * decal.inv_extents[1]
+    let lz = rot_p[2] * decal.inv_extents[2]
+    if std.f32.abs(lx) > 0.5f32 || std.f32.abs(ly) > 0.5f32 || std.f32.abs(lz) > 0.5f32 {
+        return .None
+    }
+    // Forward projection axis = rotate(conj(inv_rotation), (0, 0, 1)).
+    let cq: [f32; 3] = [-q[0], -q[1], -q[2]]
+    let pz_axis: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let tc = vfx_scale3(vfx_cross3(cq, pz_axis), 2.0f32)
+    let proj_axis = vfx_norm_or(vfx_add3(pz_axis, vfx_add3(vfx_scale3(tc, q[3]), vfx_cross3(cq, tc))), pz_axis)
+    let sn = vfx_norm_or(surface_normal, [0.0f32, 0.0f32, 1.0f32])
+    let cos_ang = sn[0] * proj_axis[0] + sn[1] * proj_axis[1] + sn[2] * proj_axis[2]
+    if cos_ang <= decal.fade_angle_cos { return .None }
+    let hi = std.f32.min(decal.fade_angle_cos + 0.25f32, 1.0f32)
+    let span = hi - decal.fade_angle_cos
+    let u_fade = if span <= 1.0e-5f32 { 1.0f32 } else { std.f32.clamp((cos_ang - decal.fade_angle_cos) / span, 0.0f32, 1.0f32) }
+    let weight = u_fade * u_fade * (3.0f32 - 2.0f32 * u_fade)
+    .Some(([std.f32.clamp(lx + 0.5f32, 0.0f32, 1.0f32), std.f32.clamp(ly + 0.5f32, 0.0f32, 1.0f32)], weight))
+}
+
+priv fn vfx_push_f32_bits(mut buf: std.bytes.Bytes, v: f32) -> () {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    buf.push_u32_le(bits)
+}
+
+/// Deterministic 64-char hex BLAKE3 digest over the finalized GPU VFX batch.
+pub fn GpuVfxBatch.blake3_hex(batch: GpuVfxBatch) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("FLKVFX01")
+    buf.push_u32_le(batch.particles_alpha.len().to_u32())
+    for p in batch.particles_alpha {
+        vfx_push_f32_bits(mut buf, p.pos[0])
+        vfx_push_f32_bits(mut buf, p.pos[1])
+        vfx_push_f32_bits(mut buf, p.pos[2])
+        vfx_push_f32_bits(mut buf, p.size)
+        buf.push_u32_le(p.color_rg_f16)
+        buf.push_u32_le(p.color_ba_f16)
+        buf.push_u32_le(p.texture_id)
+        buf.push_u32_le(p.mode_blend_flags)
+    }
+    buf.push_u32_le(batch.particles_additive.len().to_u32())
+    for p in batch.particles_additive {
+        vfx_push_f32_bits(mut buf, p.pos[0])
+        vfx_push_f32_bits(mut buf, p.pos[1])
+        vfx_push_f32_bits(mut buf, p.pos[2])
+        vfx_push_f32_bits(mut buf, p.size)
+        buf.push_u32_le(p.color_rg_f16)
+        buf.push_u32_le(p.color_ba_f16)
+        buf.push_u32_le(p.texture_id)
+        buf.push_u32_le(p.mode_blend_flags)
+    }
+    buf.push_u32_le(batch.ribbon_vertices.len().to_u32())
+    for rv in batch.ribbon_vertices {
+        vfx_push_f32_bits(mut buf, rv.pos[0])
+        vfx_push_f32_bits(mut buf, rv.pos[1])
+        vfx_push_f32_bits(mut buf, rv.pos[2])
+        vfx_push_f32_bits(mut buf, rv.uv[0])
+        vfx_push_f32_bits(mut buf, rv.uv[1])
+    }
+    buf.push_u32_le(batch.decals.len().to_u32())
+    for d in batch.decals {
+        vfx_push_f32_bits(mut buf, d.center[0])
+        vfx_push_f32_bits(mut buf, d.center[1])
+        vfx_push_f32_bits(mut buf, d.center[2])
+        buf.push_u32_le(d.rough_norm_prio_flags)
+        buf.push_u32_le(d.texture_id)
+        buf.push_u32_le(d.atlas_grid_frame)
+    }
+    std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}

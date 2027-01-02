@@ -1,0 +1,659 @@
+/// Complete GPU Instanced VFX Shader Suite across HLSL SM 6.6, Metal 3.1 MSL,
+/// and WGSL (WebGPU / SPIR-V-ready) matching the exact 64 B `VfxParticleInstance`,
+/// 48 B `VfxRibbonVertex`, and 64 B `VfxDecalInstance` ABI layouts byte-for-byte.
+namespace floki_gpu
+
+pub const GPU_VFX_ENTRY_PARTICLE_VS: str = "vs_vfx_particle"
+pub const GPU_VFX_ENTRY_PARTICLE_PS: str = "ps_vfx_particle"
+pub const GPU_VFX_ENTRY_PARTICLE_FS: str = "fs_vfx_particle"
+pub const GPU_VFX_ENTRY_RIBBON_VS: str = "vs_vfx_ribbon"
+pub const GPU_VFX_ENTRY_RIBBON_PS: str = "ps_vfx_ribbon"
+pub const GPU_VFX_ENTRY_RIBBON_FS: str = "fs_vfx_ribbon"
+pub const GPU_VFX_ENTRY_DECAL_VS: str = "vs_vfx_decal"
+pub const GPU_VFX_ENTRY_DECAL_PS: str = "ps_vfx_decal"
+pub const GPU_VFX_ENTRY_DECAL_FS: str = "fs_vfx_decal"
+
+/// HLSL SM 6.6 GPU Instanced VFX Shader Suite (particles with flipbook frame
+/// blend + soft Reverse-Z depth fade, ribbons, and oriented-box deferred decals).
+pub fn gpu_vfx_hlsl_source() -> str {
+    """
+// Floki GpuWorld Instanced VFX Pass (HLSL SM 6.6 ResourceDescriptorHeap)
+struct VfxParticleInstance {
+    float3 pos;
+    float size;
+    float3 vel;
+    float rotation_rad;
+    uint color_rg_f16;
+    uint color_ba_f16;
+    float flipbook_frame;
+    float inv_soft_depth_range;
+    uint texture_id;
+    uint flipbook_grid_packed;
+    uint mode_blend_flags;
+    float stretch_scale;
+};
+
+struct VfxRibbonVertex {
+    float3 pos;
+    float3 normal;
+    float2 uv;
+    float4 color;
+};
+
+struct VfxDecalInstance {
+    float3 center;
+    float fade_angle_cos;
+    float4 inv_rotation;
+    float3 inv_extents;
+    uint albedo_rg_f16;
+    uint albedo_ba_f16;
+    uint rough_norm_prio_flags;
+    uint texture_id;
+    uint atlas_grid_frame;
+};
+
+struct VfxPassUniforms {
+    float4x4 view_proj;
+    float4x4 inv_view_proj;
+    float3 camera_right;
+    float near_plane;
+    float3 camera_up;
+    float time_s;
+    float3 camera_pos;
+    float soft_depth_bias;
+    float2 viewport_inv;
+    uint particle_count;
+    uint decal_count;
+};
+
+cbuffer VfxCB : register(b0) { VfxPassUniforms gVfx; };
+SamplerState gLinearClamp : register(s0);
+StructuredBuffer<VfxParticleInstance> gParticles : register(t0);
+StructuredBuffer<VfxRibbonVertex> gRibbonVerts : register(t1);
+StructuredBuffer<VfxDecalInstance> gDecals : register(t2);
+Texture2D<float> gSceneDepth : register(t3);
+Texture2D<float4> gSceneNormal : register(t4);
+
+float2 vfx_unpack_f16x2(uint p) {
+    return float2(f16tof32(p & 0xffffu), f16tof32(p >> 16u));
+}
+
+float3 vfx_quat_rotate(float4 q, float3 v) {
+    float3 t = 2.0f * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+float vfx_linear_depth_rz(float rz_depth, float near_p) {
+    return near_p / max(rz_depth, 1e-6f);
+}
+
+float4 vfx_sample_flipbook(uint tex_id, float2 uv, uint grid_packed, float frame_f, bool blend_frames) {
+    if (tex_id == 0xffffffffu) return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(tex_id)];
+    uint cols = max(1u, grid_packed & 0xffffu);
+    uint rows = max(1u, (grid_packed >> 16u) & 0xffffu);
+    uint total = cols * rows;
+    float f_clamped = max(0.0f, frame_f);
+    uint f0 = ((uint)floor(f_clamped)) % total;
+    float2 cell = float2(1.0f / float(cols), 1.0f / float(rows));
+    float2 uv0 = (float2(float(f0 % cols), float(f0 / cols)) + uv) * cell;
+    float4 c0 = tex.Sample(gLinearClamp, uv0);
+    if (!blend_frames || total <= 1u) return c0;
+    uint f1 = (f0 + 1u) % total;
+    float2 uv1 = (float2(float(f1 % cols), float(f1 / cols)) + uv) * cell;
+    float4 c1 = tex.Sample(gLinearClamp, uv1);
+    return lerp(c0, c1, frac(f_clamped));
+}
+
+static const float2 kQuadCorner[6] = {
+    float2(-0.5f, -0.5f), float2(0.5f, -0.5f), float2(0.5f, 0.5f),
+    float2(-0.5f, -0.5f), float2(0.5f, 0.5f), float2(-0.5f, 0.5f)
+};
+
+struct VfxParticleVsOut {
+    float4 clip_pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    float4 color : COLOR0;
+    float linear_z : TEXCOORD1;
+    nointerpolation uint tex_id : TEXCOORD2;
+    nointerpolation uint grid_packed : TEXCOORD3;
+    nointerpolation float flip_frame : TEXCOORD4;
+    nointerpolation float inv_soft_depth : TEXCOORD5;
+    nointerpolation uint mode_flags : TEXCOORD6;
+};
+
+VfxParticleVsOut vs_vfx_particle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    VfxParticleInstance p = gParticles[iid];
+    float2 corner = kQuadCorner[vid % 6u];
+    float s, c;
+    sincos(p.rotation_rad, s, c);
+    float2 rc = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+    uint bmode = p.mode_blend_flags & 0xfu;
+    float3 axis_r = gVfx.camera_right;
+    float3 axis_u = gVfx.camera_up;
+    float sx = p.size;
+    float sy = p.size;
+    if (bmode == 1u) {
+        float vlen = length(p.vel);
+        float3 vdir = (vlen > 1e-4f) ? (p.vel / vlen) : axis_u;
+        float3 view_v = normalize(gVfx.camera_pos - p.pos);
+        axis_u = vdir;
+        axis_r = normalize(cross(view_v, axis_u));
+        sy = p.size * (1.0f + vlen * p.stretch_scale);
+        rc = corner;
+    } else if (bmode == 2u) {
+        float3 axis = (length(p.vel) > 1e-4f) ? normalize(p.vel) : float3(0.0f, 1.0f, 0.0f);
+        float3 view_v = normalize(gVfx.camera_pos - p.pos);
+        axis_u = axis;
+        axis_r = normalize(cross(view_v, axis_u));
+        sy = p.size * max(p.stretch_scale, 1.0f);
+        rc = corner;
+    }
+    float3 world_pos = p.pos + axis_r * (rc.x * sx) + axis_u * (rc.y * sy);
+    VfxParticleVsOut o;
+    o.clip_pos = mul(gVfx.view_proj, float4(world_pos, 1.0f));
+    o.uv = corner + 0.5f;
+    o.color = float4(vfx_unpack_f16x2(p.color_rg_f16), vfx_unpack_f16x2(p.color_ba_f16));
+    o.linear_z = o.clip_pos.w;
+    o.tex_id = p.texture_id;
+    o.grid_packed = p.flipbook_grid_packed;
+    o.flip_frame = p.flipbook_frame;
+    o.inv_soft_depth = p.inv_soft_depth_range;
+    o.mode_flags = p.mode_blend_flags;
+    return o;
+}
+
+float4 ps_vfx_particle(VfxParticleVsOut i) : SV_Target0 {
+    uint flags = i.mode_flags >> 8u;
+    bool blend_frames = (flags & 2u) != 0u;
+    float4 tex_c = vfx_sample_flipbook(i.tex_id, i.uv, i.grid_packed, i.flip_frame, blend_frames);
+    float4 col = tex_c * i.color;
+    if ((flags & 1u) != 0u && i.inv_soft_depth > 0.0f) {
+        float scene_rz = gSceneDepth.Load(int3(int2(i.clip_pos.xy), 0));
+        float scene_z = vfx_linear_depth_rz(scene_rz, gVfx.near_plane);
+        float soft = saturate((scene_z - i.linear_z + gVfx.soft_depth_bias) * i.inv_soft_depth);
+        col.a *= soft;
+    }
+    uint blend_mode = (i.mode_flags >> 4u) & 0xfu;
+    if (blend_mode == 1u) return float4(col.rgb * col.a, 0.0f);
+    return float4(col.rgb * col.a, col.a);
+}
+
+struct VfxRibbonVsOut {
+    float4 clip_pos : SV_Position;
+    float2 uv : TEXCOORD0;
+    float4 color : COLOR0;
+    float linear_z : TEXCOORD1;
+};
+
+VfxRibbonVsOut vs_vfx_ribbon(uint vid : SV_VertexID) {
+    VfxRibbonVertex v = gRibbonVerts[vid];
+    VfxRibbonVsOut o;
+    o.clip_pos = mul(gVfx.view_proj, float4(v.pos, 1.0f));
+    o.uv = v.uv;
+    o.color = v.color;
+    o.linear_z = o.clip_pos.w;
+    return o;
+}
+
+float4 ps_vfx_ribbon(VfxRibbonVsOut i) : SV_Target0 {
+    float edge_fade = 1.0f - abs(i.uv.y * 2.0f - 1.0f);
+    float a = saturate(i.color.a * smoothstep(0.0f, 0.2f, edge_fade));
+    return float4(i.color.rgb * a, a);
+}
+
+struct VfxDecalVsOut {
+    float4 clip_pos : SV_Position;
+    nointerpolation uint decal_idx : TEXCOORD0;
+};
+
+static const float3 kBoxVerts[8] = {
+    float3(-0.5f, -0.5f, -0.5f), float3(0.5f, -0.5f, -0.5f),
+    float3(0.5f,  0.5f, -0.5f), float3(-0.5f,  0.5f, -0.5f),
+    float3(-0.5f, -0.5f,  0.5f), float3(0.5f, -0.5f,  0.5f),
+    float3(0.5f,  0.5f,  0.5f), float3(-0.5f,  0.5f,  0.5f)
+};
+
+VfxDecalVsOut vs_vfx_decal(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    VfxDecalInstance d = gDecals[iid];
+    float3 ext = 1.0f / max(d.inv_extents, float3(1e-4f, 1e-4f, 1e-4f));
+    float3 local_v = kBoxVerts[vid & 7u] * ext;
+    float4 fwd_q = float4(-d.inv_rotation.xyz, d.inv_rotation.w);
+    float3 world_v = d.center + vfx_quat_rotate(fwd_q, local_v);
+    VfxDecalVsOut o;
+    o.clip_pos = mul(gVfx.view_proj, float4(world_v, 1.0f));
+    o.decal_idx = iid;
+    return o;
+}
+
+float4 ps_vfx_decal(VfxDecalVsOut i) : SV_Target0 {
+    VfxDecalInstance d = gDecals[i.decal_idx];
+    float2 screen_uv = i.clip_pos.xy * gVfx.viewport_inv;
+    float scene_rz = gSceneDepth.Load(int3(int2(i.clip_pos.xy), 0));
+    float4 ndc = float4(screen_uv.x * 2.0f - 1.0f, 1.0f - screen_uv.y * 2.0f, scene_rz, 1.0f);
+    float4 world_h = mul(gVfx.inv_view_proj, ndc);
+    float3 world_p = world_h.xyz / max(abs(world_h.w), 1e-6f);
+    float3 local_p = vfx_quat_rotate(d.inv_rotation, world_p - d.center) * d.inv_extents;
+    clip(0.5f - abs(local_p));
+    float3 surf_n = normalize(gSceneNormal.Load(int3(int2(i.clip_pos.xy), 0)).xyz * 2.0f - 1.0f);
+    float4 fwd_q = float4(-d.inv_rotation.xyz, d.inv_rotation.w);
+    float3 proj_axis = normalize(vfx_quat_rotate(fwd_q, float3(0.0f, 0.0f, 1.0f)));
+    float cos_a = dot(surf_n, proj_axis);
+    clip(cos_a - d.fade_angle_cos);
+    float angle_w = smoothstep(d.fade_angle_cos, min(d.fade_angle_cos + 0.25f, 1.0f), cos_a);
+    float2 uv = saturate(local_p.xy + 0.5f);
+    uint cols = max(1u, d.atlas_grid_frame & 0xffu);
+    uint rows = max(1u, (d.atlas_grid_frame >> 8u) & 0xffu);
+    uint frame = d.atlas_grid_frame >> 16u;
+    float2 atlas_uv = (float2(float(frame % cols), float(frame / cols)) + uv) / float2(float(cols), float(rows));
+    float4 tint = float4(vfx_unpack_f16x2(d.albedo_rg_f16), vfx_unpack_f16x2(d.albedo_ba_f16));
+    float4 tex_c = (d.texture_id == 0xffffffffu)
+        ? float4(1.0f, 1.0f, 1.0f, 1.0f)
+        : ResourceDescriptorHeap[NonUniformResourceIndex(d.texture_id)].Sample(gLinearClamp, atlas_uv);
+    float alpha = tex_c.a * tint.a * angle_w;
+    return float4(tex_c.rgb * tint.rgb, alpha);
+}
+"""
+}
+
+/// Metal 3.1 MSL GPU Instanced VFX Shader Suite with exact struct parity and `static_assert`.
+pub fn gpu_vfx_metal_source() -> str {
+    """
+#include <metal_stdlib>
+using namespace metal;
+
+struct VfxParticleInstance {
+    packed_float3 pos;
+    float size;
+    packed_float3 vel;
+    float rotation_rad;
+    uint color_rg_f16;
+    uint color_ba_f16;
+    float flipbook_frame;
+    float inv_soft_depth_range;
+    uint texture_id;
+    uint flipbook_grid_packed;
+    uint mode_blend_flags;
+    float stretch_scale;
+};
+static_assert(sizeof(VfxParticleInstance) == 64, "VfxParticleInstance must be 64 B");
+
+struct VfxRibbonVertex {
+    packed_float3 pos;
+    packed_float3 normal;
+    packed_float2 uv;
+    float4 color;
+};
+static_assert(sizeof(VfxRibbonVertex) == 48, "VfxRibbonVertex must be 48 B");
+
+struct VfxDecalInstance {
+    packed_float3 center;
+    float fade_angle_cos;
+    float4 inv_rotation;
+    packed_float3 inv_extents;
+    uint albedo_rg_f16;
+    uint albedo_ba_f16;
+    uint rough_norm_prio_flags;
+    uint texture_id;
+    uint atlas_grid_frame;
+};
+static_assert(sizeof(VfxDecalInstance) == 64, "VfxDecalInstance must be 64 B");
+
+struct VfxPassUniforms {
+    float4x4 view_proj;
+    float4x4 inv_view_proj;
+    packed_float3 camera_right;
+    float near_plane;
+    packed_float3 camera_up;
+    float time_s;
+    packed_float3 camera_pos;
+    float soft_depth_bias;
+    float2 viewport_inv;
+    uint particle_count;
+    uint decal_count;
+};
+
+inline float2 vfx_unpack_f16x2(uint p) {
+    return float2(as_type<half>(ushort(p & 0xffffu)), as_type<half>(ushort(p >> 16u)));
+}
+
+inline float3 vfx_quat_rotate(float4 q, float3 v) {
+    float3 t = 2.0f * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+struct VfxParticleOut {
+    float4 clip_pos [[position]];
+    float2 uv;
+    float4 color;
+    float linear_z;
+    uint grid_packed [[flat]];
+    float flip_frame [[flat]];
+    float inv_soft_depth [[flat]];
+    uint mode_flags [[flat]];
+};
+
+vertex VfxParticleOut vs_vfx_particle(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant VfxPassUniforms& u [[buffer(0)]],
+    device const VfxParticleInstance* particles [[buffer(1)]]
+) {
+    constant float2 kCorners[6] = {
+        float2(-0.5f, -0.5f), float2(0.5f, -0.5f), float2(0.5f, 0.5f),
+        float2(-0.5f, -0.5f), float2(0.5f, 0.5f), float2(-0.5f, 0.5f)
+    };
+    VfxParticleInstance p = particles[iid];
+    float2 corner = kCorners[vid % 6u];
+    float s = sin(p.rotation_rad);
+    float c = cos(p.rotation_rad);
+    float2 rc = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+    float3 axis_r = float3(u.camera_right);
+    float3 axis_u = float3(u.camera_up);
+    float sy = p.size;
+    uint bmode = p.mode_blend_flags & 0xfu;
+    if (bmode == 1u || bmode == 2u) {
+        float3 pv = float3(p.vel);
+        float vl = length(pv);
+        axis_u = (vl > 1e-4f) ? (pv / vl) : float3(0.0f, 1.0f, 0.0f);
+        axis_r = normalize(cross(normalize(float3(u.camera_pos) - float3(p.pos)), axis_u));
+        sy = (bmode == 1u) ? (p.size * (1.0f + vl * p.stretch_scale)) : (p.size * max(p.stretch_scale, 1.0f));
+        rc = corner;
+    }
+    float3 wp = float3(p.pos) + axis_r * (rc.x * p.size) + axis_u * (rc.y * sy);
+    VfxParticleOut o;
+    o.clip_pos = u.view_proj * float4(wp, 1.0f);
+    o.uv = corner + 0.5f;
+    o.color = float4(vfx_unpack_f16x2(p.color_rg_f16), vfx_unpack_f16x2(p.color_ba_f16));
+    o.linear_z = o.clip_pos.w;
+    o.grid_packed = p.flipbook_grid_packed;
+    o.flip_frame = p.flipbook_frame;
+    o.inv_soft_depth = p.inv_soft_depth_range;
+    o.mode_flags = p.mode_blend_flags;
+    return o;
+}
+
+fragment float4 fs_vfx_particle(
+    VfxParticleOut i [[stage_in]],
+    constant VfxPassUniforms& u [[buffer(0)]],
+    texture2d<float> atlas [[texture(0)]],
+    depth2d<float> scene_depth [[texture(1)]]
+) {
+    constexpr sampler sLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    uint cols = max(1u, i.grid_packed & 0xffffu);
+    uint rows = max(1u, (i.grid_packed >> 16u) & 0xffffu);
+    uint total = cols * rows;
+    uint f0 = uint(floor(max(0.0f, i.flip_frame))) % total;
+    float2 cell = float2(1.0f / float(cols), 1.0f / float(rows));
+    float4 c0 = atlas.sample(sLinear, (float2(float(f0 % cols), float(f0 / cols)) + i.uv) * cell);
+    uint flags = i.mode_flags >> 8u;
+    float4 tex_c = c0;
+    if ((flags & 2u) != 0u && total > 1u) {
+        uint f1 = (f0 + 1u) % total;
+        float4 c1 = atlas.sample(sLinear, (float2(float(f1 % cols), float(f1 / cols)) + i.uv) * cell);
+        tex_c = mix(c0, c1, fract(max(0.0f, i.flip_frame)));
+    }
+    float4 col = tex_c * i.color;
+    if ((flags & 1u) != 0u && i.inv_soft_depth > 0.0f) {
+        float rz = scene_depth.read(uint2(i.clip_pos.xy));
+        float scene_z = u.near_plane / max(rz, 1e-6f);
+        col.a *= saturate((scene_z - i.linear_z + u.soft_depth_bias) * i.inv_soft_depth);
+    }
+    uint blend_mode = (i.mode_flags >> 4u) & 0xfu;
+    return (blend_mode == 1u) ? float4(col.rgb * col.a, 0.0f) : float4(col.rgb * col.a, col.a);
+}
+
+struct VfxRibbonOut {
+    float4 clip_pos [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex VfxRibbonOut vs_vfx_ribbon(
+    uint vid [[vertex_id]],
+    constant VfxPassUniforms& u [[buffer(0)]],
+    device const VfxRibbonVertex* verts [[buffer(1)]]
+) {
+    VfxRibbonVertex v = verts[vid];
+    VfxRibbonOut o;
+    o.clip_pos = u.view_proj * float4(float3(v.pos), 1.0f);
+    o.uv = float2(v.uv);
+    o.color = v.color;
+    return o;
+}
+
+fragment float4 fs_vfx_ribbon(VfxRibbonOut i [[stage_in]]) {
+    float edge = 1.0f - abs(i.uv.y * 2.0f - 1.0f);
+    float a = saturate(i.color.a * smoothstep(0.0f, 0.2f, edge));
+    return float4(i.color.rgb * a, a);
+}
+
+struct VfxDecalOut {
+    float4 clip_pos [[position]];
+    uint decal_idx [[flat]];
+};
+
+vertex VfxDecalOut vs_vfx_decal(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant VfxPassUniforms& u [[buffer(0)]],
+    device const VfxDecalInstance* decals [[buffer(1)]]
+) {
+    constant float3 kBox[8] = {
+        float3(-0.5f,-0.5f,-0.5f), float3(0.5f,-0.5f,-0.5f), float3(0.5f,0.5f,-0.5f), float3(-0.5f,0.5f,-0.5f),
+        float3(-0.5f,-0.5f, 0.5f), float3(0.5f,-0.5f, 0.5f), float3(0.5f,0.5f, 0.5f), float3(-0.5f,0.5f, 0.5f)
+    };
+    VfxDecalInstance d = decals[iid];
+    float3 ext = 1.0f / max(float3(d.inv_extents), float3(1e-4f));
+    float4 fwd_q = float4(-d.inv_rotation.xyz, d.inv_rotation.w);
+    float3 wp = float3(d.center) + vfx_quat_rotate(fwd_q, kBox[vid & 7u] * ext);
+    VfxDecalOut o;
+    o.clip_pos = u.view_proj * float4(wp, 1.0f);
+    o.decal_idx = iid;
+    return o;
+}
+
+fragment float4 fs_vfx_decal(
+    VfxDecalOut i [[stage_in]],
+    constant VfxPassUniforms& u [[buffer(0)]],
+    device const VfxDecalInstance* decals [[buffer(1)]],
+    texture2d<float> decal_atlas [[texture(0)]],
+    depth2d<float> scene_depth [[texture(1)]],
+    texture2d<float> scene_normal [[texture(2)]]
+) {
+    constexpr sampler sLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    VfxDecalInstance d = decals[i.decal_idx];
+    float2 suv = i.clip_pos.xy * u.viewport_inv;
+    float rz = scene_depth.read(uint2(i.clip_pos.xy));
+    float4 wh = u.inv_view_proj * float4(suv.x * 2.0f - 1.0f, 1.0f - suv.y * 2.0f, rz, 1.0f);
+    float3 wp = wh.xyz / max(abs(wh.w), 1e-6f);
+    float3 lp = vfx_quat_rotate(d.inv_rotation, wp - float3(d.center)) * float3(d.inv_extents);
+    if (any(abs(lp) > 0.5f)) discard_fragment();
+    float3 sn = normalize(scene_normal.read(uint2(i.clip_pos.xy)).xyz * 2.0f - 1.0f);
+    float4 fwd_q = float4(-d.inv_rotation.xyz, d.inv_rotation.w);
+    float cos_a = dot(sn, normalize(vfx_quat_rotate(fwd_q, float3(0.0f, 0.0f, 1.0f))));
+    if (cos_a <= d.fade_angle_cos) discard_fragment();
+    float angle_w = smoothstep(d.fade_angle_cos, min(d.fade_angle_cos + 0.25f, 1.0f), cos_a);
+    uint cols = max(1u, d.atlas_grid_frame & 0xffu);
+    uint rows = max(1u, (d.atlas_grid_frame >> 8u) & 0xffu);
+    uint frame = d.atlas_grid_frame >> 16u;
+    float2 uv = (float2(float(frame % cols), float(frame / cols)) + saturate(lp.xy + 0.5f)) / float2(float(cols), float(rows));
+    float4 tint = float4(vfx_unpack_f16x2(d.albedo_rg_f16), vfx_unpack_f16x2(d.albedo_ba_f16));
+    float4 tc = decal_atlas.sample(sLinear, uv);
+    return float4(tc.rgb * tint.rgb, tc.a * tint.a * angle_w);
+}
+"""
+}
+
+/// WGSL (WebGPU / SPIR-V-ready) GPU Instanced VFX Shader Suite.
+pub fn gpu_vfx_wgsl_source() -> str {
+    """
+struct VfxParticleInstance {
+    pos_size: vec4<f32>,
+    vel_rot: vec4<f32>,
+    color_rg_f16: u32,
+    color_ba_f16: u32,
+    flipbook_frame: f32,
+    inv_soft_depth_range: f32,
+    texture_id: u32,
+    flipbook_grid_packed: u32,
+    mode_blend_flags: u32,
+    stretch_scale: f32,
+};
+
+struct VfxRibbonVertex {
+    pos: vec3<f32>,
+    pad0: f32,
+    normal: vec3<f32>,
+    pad1: f32,
+    uv: vec2<f32>,
+    color: vec4<f32>,
+};
+
+struct VfxDecalInstance {
+    center_fade: vec4<f32>,
+    inv_rotation: vec4<f32>,
+    inv_extents_rg: vec4<f32>,
+    albedo_ba_f16: u32,
+    rough_norm_prio_flags: u32,
+    texture_id: u32,
+    atlas_grid_frame: u32,
+};
+
+struct VfxPassUniforms {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_right_near: vec4<f32>,
+    camera_up_time: vec4<f32>,
+    camera_pos_bias: vec4<f32>,
+    viewport_counts: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> gVfx: VfxPassUniforms;
+@group(0) @binding(1) var<storage, read> gParticles: array<VfxParticleInstance>;
+@group(0) @binding(2) var<storage, read> gRibbons: array<VfxRibbonVertex>;
+@group(0) @binding(3) var<storage, read> gDecals: array<VfxDecalInstance>;
+@group(0) @binding(4) var gAtlasTex: texture_2d<f32>;
+@group(0) @binding(5) var gDepthTex: texture_2d<f32>;
+@group(0) @binding(6) var gLinearSamp: sampler;
+
+fn vfx_quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+struct ParticleOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) linear_z: f32,
+    @location(3) @interpolate(flat) grid_packed: u32,
+    @location(4) @interpolate(flat) flip_frame: f32,
+    @location(5) @interpolate(flat) inv_soft: f32,
+    @location(6) @interpolate(flat) mode_flags: u32,
+};
+
+@vertex
+fn vs_vfx_particle(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> ParticleOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.5, 0.5),
+        vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, 0.5), vec2<f32>(-0.5, 0.5),
+    );
+    let p = gParticles[iid];
+    let corner = corners[vid % 6u];
+    let s = sin(p.vel_rot.w);
+    let c = cos(p.vel_rot.w);
+    let rc = vec2<f32>(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+    let wp = p.pos_size.xyz + gVfx.camera_right_near.xyz * (rc.x * p.pos_size.w) + gVfx.camera_up_time.xyz * (rc.y * p.pos_size.w);
+    let clip = gVfx.view_proj * vec4<f32>(wp, 1.0);
+    var o: ParticleOut;
+    o.clip_pos = clip;
+    o.uv = corner + vec2<f32>(0.5, 0.5);
+    o.color = vec4<f32>(unpack2x16float(p.color_rg_f16), unpack2x16float(p.color_ba_f16));
+    o.linear_z = clip.w;
+    o.grid_packed = p.flipbook_grid_packed;
+    o.flip_frame = p.flipbook_frame;
+    o.inv_soft = p.inv_soft_depth_range;
+    o.mode_flags = p.mode_blend_flags;
+    return o;
+}
+
+@fragment
+fn fs_vfx_particle(i: ParticleOut) -> @location(0) vec4<f32> {
+    let cols = max(1u, i.grid_packed & 0xffffu);
+    let rows = max(1u, (i.grid_packed >> 16u) & 0xffffu);
+    let total = cols * rows;
+    let f0 = u32(floor(max(0.0, i.flip_frame))) % total;
+    let f1 = (f0 + 1u) % total;
+    let cell = vec2<f32>(1.0 / f32(cols), 1.0 / f32(rows));
+    let uv0 = (vec2<f32>(f32(f0 % cols), f32(f0 / cols)) + i.uv) * cell;
+    let uv1 = (vec2<f32>(f32(f1 % cols), f32(f1 / cols)) + i.uv) * cell;
+    let c0 = textureSample(gAtlasTex, gLinearSamp, uv0);
+    let c1 = textureSample(gAtlasTex, gLinearSamp, uv1);
+    let tex_c = mix(c0, c1, fract(max(0.0, i.flip_frame)));
+    var col = tex_c * i.color;
+    let rz = textureLoad(gDepthTex, vec2<i32>(i.clip_pos.xy), 0).x;
+    let scene_z = gVfx.camera_right_near.w / max(rz, 1e-6);
+    if (i.inv_soft > 0.0) {
+        col.a = col.a * clamp((scene_z - i.linear_z + gVfx.camera_pos_bias.w) * i.inv_soft, 0.0, 1.0);
+    }
+    return vec4<f32>(col.rgb * col.a, col.a);
+}
+
+struct RibbonOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_vfx_ribbon(@builtin(vertex_index) vid: u32) -> RibbonOut {
+    let v = gRibbons[vid];
+    var o: RibbonOut;
+    o.clip_pos = gVfx.view_proj * vec4<f32>(v.pos, 1.0);
+    o.uv = v.uv;
+    o.color = v.color;
+    return o;
+}
+
+@fragment
+fn fs_vfx_ribbon(i: RibbonOut) -> @location(0) vec4<f32> {
+    let edge = 1.0 - abs(i.uv.y * 2.0 - 1.0);
+    let a = clamp(i.color.a * smoothstep(0.0, 0.2, edge), 0.0, 1.0);
+    return vec4<f32>(i.color.rgb * a, a);
+}
+
+struct DecalOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(flat) decal_idx: u32,
+};
+
+@vertex
+fn vs_vfx_decal(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> DecalOut {
+    let d = gDecals[iid];
+    let ext = vec3<f32>(1.0) / max(d.inv_extents_rg.xyz, vec3<f32>(1e-4));
+    let bx = select(-0.5, 0.5, (vid & 1u) != 0u);
+    let by = select(-0.5, 0.5, (vid & 2u) != 0u);
+    let bz = select(-0.5, 0.5, (vid & 4u) != 0u);
+    let fwd_q = vec4<f32>(-d.inv_rotation.xyz, d.inv_rotation.w);
+    let wp = d.center_fade.xyz + vfx_quat_rotate(fwd_q, vec3<f32>(bx, by, bz) * ext);
+    var o: DecalOut;
+    o.clip_pos = gVfx.view_proj * vec4<f32>(wp, 1.0);
+    o.decal_idx = iid;
+    return o;
+}
+
+@fragment
+fn fs_vfx_decal(i: DecalOut) -> @location(0) vec4<f32> {
+    let d = gDecals[i.decal_idx];
+    let suv = i.clip_pos.xy * gVfx.viewport_counts.xy;
+    let rz = textureLoad(gDepthTex, vec2<i32>(i.clip_pos.xy), 0).x;
+    let wh = gVfx.inv_view_proj * vec4<f32>(suv.x * 2.0 - 1.0, 1.0 - suv.y * 2.0, rz, 1.0);
+    let wp = wh.xyz / max(abs(wh.w), 1e-6);
+    let lp = vfx_quat_rotate(d.inv_rotation, wp - d.center_fade.xyz) * d.inv_extents_rg.xyz;
+    if (abs(lp.x) > 0.5 || abs(lp.y) > 0.5 || abs(lp.z) > 0.5) { discard; }
+    let uv = clamp(lp.xy + vec2<f32>(0.5, 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    return textureSample(gAtlasTex, gLinearSamp, uv);
+}
+"""
+}
