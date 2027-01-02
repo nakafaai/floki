@@ -14,7 +14,7 @@ The [OpenXR host](../xr/README.md) organizes its ABI, session tracking, and D3D1
 
 A film project has one Blood package, `show`. It owns direction and tests with `caps: []`. Its four Git dependencies are `floki_core`, `floki_film`, `floki_audio` and `floki_film_show`. The workspace has no grants. The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood) and supplies a `FilmExposure` for each sample.
 
-The [SDK builder](film/sdk.blood) creates the executable entry, device layer and local host manifest in a temporary SDK workspace. The resulting binary owns rendering, verification and delivery. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
+The [SDK builder](film/sdk.blood) creates the executable entry and local host manifest and binds the SDK's device services in a temporary SDK workspace. The resulting binary owns rendering, verification and delivery. For an independent Apple silicon application that renders a compiled canvas and reads back the result, use the [Metal film API](../film_metal/README.md).
 
 ### Windows build from a clean directory
 
@@ -35,6 +35,23 @@ out/film.exe --lint
 `film new DIR [--id ID] [--title T]` works offline. Its `rev` field identifies the commit used for all four Git dependencies in `show/package.blood`. Commit the lock alongside the generated files. For direction-only development, `--rev SHA` can scaffold a different full lowercase commit for `blood --frozen check show`. Both `film check` and `film build` require the [CLI's own `FILM_SDK_REV` pin](film/scaffold.blood) (`93febfa89735ca615375d70cc3b49de3c0d44a0c`).
 
 Use the CLI that created the project to reproduce a build. To adopt a newer SDK, create a fresh starter with the new CLI, copy only the authored show sources and tests into `show/`, then generate a new lock and run the checks above. The show keeps `caps: []` and has no FFI grants.
+
+### Build with the platform film host
+
+The default SDK pin still uses the original Windows device interface. To use the platform host, supply this checkout as the SDK. Keep the starter's show manifest and lock unchanged. From the project directory on Apple Silicon, use a real absolute checkout path with no symlink parents.
+
+```sh
+floki film build . --sdk-dir /absolute/path/to/floki --target macos-arm64
+out/film --still 0 --out still.png --enable-hardware 0
+out/film --render --frames 1 6 --out frames --enable-hardware 0
+out/film --verify --frames frames
+out/film --deliver --frames 1 6 --out direct --codec both --enable-hardware 0
+out/film --deliver --from frames --out upload --codec both --enable-hardware 0
+out/film --verify --deliver direct
+out/film --verify --deliver upload
+```
+
+Metal uses the default device at index 0 and compiles the radiance pipeline locally. Direct delivery passes Metal surfaces to VideoToolbox through IOSurface. With `--from`, the host verifies the render and uploads its decoded frames. On Windows x64, DXR stills and sequences use the admitted optics directory. NVENC streams authored frames directly when `--from` is absent and reads verified PNGs when it is present. Use the same preset and overrides for capture, delivery and verification.
 
 The pinned host supports [streaming MOV delivery](../../docs/mux.md#stream-a-camera). During [offline verification](../film_host/README.md), it releases the decoded frame ledger before reading `delivery.json` and checks both movies against the same per-frame audio digests. The 64 MiB limit applies to each JSON file.
 
@@ -66,7 +83,7 @@ floki film run my_short.blood [--sdk-dir PATH] [--opt z|3] [--lto full|thin] [--
 
 The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pub struct State`, and `pub layer Film(state: State): floki_film_show.FilmShow` with no `std.Unsafe`, `floki_gpu`, or `floki_film_host` references. The CLI validates the source statically (reporting structured issues with `"fix"` hints on invalid paths, syntax markers, or forbidden references), fingerprints the resolved SDK tree digest, SDK `package.lock`, host wrapper template, compiler identity (`blood --version` and toolchain env), target/opt/lto flags, and show source digest before declaring any cache hit, synthesizes a content-hashed scratch workspace wired to the verified local SDK cache or `--sdk-dir` while keeping `show` capability-free (`caps: []`), and compiles `film.main`. `floki film run FILE.blood` verifies its schema 2 `quick-build.json` receipt (including SDK tree, lock, compiler, source, and binary digests) so in-place `--sdk-dir` edits, cache tampering, compiler upgrades, or source edits automatically trigger a clean rebuild; unchanged runs reuse the cached binary and forward extra arguments directly (defaulting to `--lint`). `floki film run DIR` verifies the same project, SDK, compiler, and flag fingerprint against `out/.floki-run-receipt.json`, rebuilding automatically whenever project files, `--sdk-dir`, flags, or compiler identity change.
 
-`film verify|render|deliver|serve|watch DIR ...` (and direct `film --serve [DIR] ...` / `film --watch [DIR] [PATH ...]`) spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver`/`serve`/`watch` to `--verify`/`--render`/`--deliver`/`--serve`/`--watch`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify`, `--deliver`, `--serve` and `--watch`. Windows device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--deliver` encodes and muxes the requested codec at the requested GOP and QP into a new output directory and verifies the written movies and records (Windows x64 NVIDIA NVENC via `deliver_frames`, and macOS arm64 Apple Silicon Metal 3 + VideoToolbox `.MetalPair`/`.Nv12Upload` + AudioToolbox via `floki_film_host`'s Metal host entry points). `--verify --deliver DIR` verifies a delivery directory offline. The workspace [DAG check](dag.blood) enforces 215 direct package grants across all 49 packages, including `floki_film_host`'s typed Metal grants (`visibility`, `ink`, `pass`, `mtl`, `metal`, `film_pass`, `film_metal`). See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
+`film verify|render|deliver|serve|watch DIR ...` (and direct `film --serve [DIR] ...` / `film --watch [DIR] [PATH ...]`) spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver`/`serve`/`watch` to `--verify`/`--render`/`--deliver`/`--serve`/`--watch`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify`, `--deliver`, `--serve` and `--watch`. Every device command requires `--enable-hardware INDEX`. Delivery verifies the movies and records before publishing a new directory. `--verify --deliver DIR` verifies a delivery directory offline. The workspace [DAG check](dag.blood) enforces 215 direct package grants across all 49 packages, including `floki_film_host`'s typed Metal grants (`visibility`, `ink`, `pass`, `mtl`, `metal`, `film_pass`, `film_metal`). See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
 
 ## Make a fast-start MP4 from an approved MOV
