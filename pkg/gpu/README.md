@@ -305,6 +305,12 @@ See the [small prism tests](film_path/optics_tests.blood) for procedural inputs 
 
 Give each closed convex solid a separate `FilmPathSubsurface` material with a diffusion distance in metres and the interface IOR. Use the base color for apparent albedo. Keep the bounding boxes separated along at least one axis. The [skin and wax guide](../../docs/skin-wax.md) explains how the [shader](film_path/sss_shader.blood) traces light through each solid and how to inspect the results.
 
+## Plan hair ribbons on DXR
+
+Use [FilmPathHair](film_path/ribbons.blood) for a close-up of individual fibers. Give each curve a pair of triangles per span and one root-to-tip tangent per vertex. Set the ordinary surface parameters to zero and supply one to four directional lights. The planner checks the ribbon layout and pigment ranges before upload. This path currently supports DXR.
+
+The [shader](film_path/hair_shader.blood) uses the hit position across each ribbon to separate reflection and transmission. The planner reserves one primary ray and up to four shadow rays per sample. Run the [offline packing tests](film_path/hair_tests.blood) before a capture. See the [CPU reference](../render/README.md#inspect-macro-hair-on-the-cpu) for the corresponding scattering model.
+
 ## Admit film path shader artifacts offline
 
 Use [film_path_dxr_identity](film_path/artifact.blood) to check which DXIL build the engine accepts. `inspect_film_path(reflection, dxil)` checks the [generated Slang source](film_path/shader.blood), the complete reflection record and the DXIL container against that build. Compile with Slang 2026.24.2 using the arguments from `film_path_dxr_emission()`.
