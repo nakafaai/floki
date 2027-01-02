@@ -6,7 +6,6 @@ Open `with_canvas_desktop(.Local, ...)` for a native player window or
 `with_canvas_readback(true, extent, ...)` for an explicitly authorized offscreen
 inspection. Both use the same [D3D11 pipeline](desktop/canvas/pipeline.blood).
 Call `display_canvas` for a flip or `render_canvas` for tightly packed RGBA8 rows.
-Use the separate Tide mesh sessions for the route and reflection passes.
 
 When `DesktopCanvas.scene` is present the [3D pass](desktop/draw.blood)
 draws to the cleared canvas before rectangles and text. It allocates a
@@ -24,10 +23,9 @@ on Windows to check shader compilation with D3DCompile offline. Use the
 adapter to check pixels. The desktop device's base shader digests identify
 the canvas stages. The scene digest identifies the title packet.
 
-The compiler takes both entry points from the selected shader. The canvas
-uses `canvasVertex` and `canvasPixel`. The [scene](desktop/shader.blood)
-keeps its own entry points and source digest. The Windows CPU test compiles
-both canvas stages and rejects those entry points against the scene source.
+The compiler takes both entry points (`canvasVertex` and `canvasPixel`) from
+the canvas shader source. The Windows CPU test compiles both canvas stages and
+rejects invalid shader sources cleanly.
 
 `DesktopCanvas` clears the target and composites normalized top-left rectangles
 in order using straight 0xRRGGBBAA colors. The optional [label](desktop/canvas/label.blood)
@@ -249,7 +247,7 @@ Run `blood --frozen test pkg/gpu/retained/index_tests.blood` for the CPU checks.
 
 ## Play recorded desktop audio
 
-The [Windows and macOS audio host](desktop/sound/audio.blood) shares the desktop platform boundary. It accepts explicit [local playback](../desktop/README.md#enable-local-sound) only. On Windows, the [typed calls](desktop/sound/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
+The [Windows and macOS audio host](desktop/sound/audio.blood) shares the desktop platform boundary. It accepts explicit local playback only. On Windows, the [typed calls](desktop/sound/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
 
 On Windows, `DesktopAudio.pending_windows()` returns the sum of the host queue and the endpoint's [current padding](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding), measured in stereo frames. The [game viewer](../cli/README.md#inspect-or-display-a-verified-player) services remaining packets with empty submissions until this count reaches zero or its deadline expires. Zero confirms consumption by the audio engine. The device volume and physical speakers remain outside this check.
 
@@ -267,7 +265,7 @@ With permission to open the default macOS output, run `blood --frozen test pkg/g
 
 ## Raw FPS pointer capture, mic stealth, and cross-OS window host
 
-- **Raw FPS input (`desktop/raw_input.blood`, `desktop/input.blood`, `desktop/calls.blood`):** `PointerMode.RightDrag` preserves Tide Tower right-drag look behavior untouched. `PointerMode.FpsRawLock` adds Pure Blood Win64 `WM_INPUT` (`0x00FF`) `RAWINPUT` / `RAWMOUSE` ABI parsing, optional `DesktopCalls` cursor clip/hide/registration slots (`ClipCursor`, `ShowCursor`, `RegisterRawInputDevices`, `GetRawInputData`, `ClientToScreen`), fractional sensitivity scaling, `DesktopEvent.RawLook`, and Escape/focus-loss auto-release safety.
+- **Raw FPS input (`desktop/raw_input.blood`, `desktop/input.blood`, `desktop/calls.blood`):** `PointerMode.RightDrag` preserves right-drag look behavior untouched. `PointerMode.FpsRawLock` adds Pure Blood Win64 `WM_INPUT` (`0x00FF`) `RAWINPUT` / `RAWMOUSE` ABI parsing, optional `DesktopCalls` cursor clip/hide/registration slots (`ClipCursor`, `ShowCursor`, `RegisterRawInputDevices`, `GetRawInputData`, `ClientToScreen`), fractional sensitivity scaling, `DesktopEvent.RawLook`, and Escape/focus-loss auto-release safety.
 - **Microphone stealth capture (`desktop/mic_capture.blood`):** `MicCapture` supports `MicBackend` (`WasapiLoopbackOrCapture`, `CoreAudio`, `PulsePipeWire`, `OfflineFixture`), computing deterministic RMS and peak dBFS, ambient noise-floor calibration, mute silencing, and stealth `MicAlertLevel` alerts (`Silent`, `Whisper`, `Audible`, `Loud`) verified with offline PCM fixtures and zero microphone hardware in CI.
 - **Cross-OS window host contract (`desktop/platform_host.blood`, `desktop/linux/`):** `PlatformHostState` exposes the unified three-OS (`windows-x64`, `macos-arm64`, `linux-x64`) capability, backend, timing (`HostTimingContract`, `HostTickPacer` at 240 Hz / 48 kHz / 200 samples per tick), and recovery parity matrix (`host_parity_matrix`, `host_parity_verify`, swapchain suboptimal/out-of-date, minimization pause, device-loss, and audio-xrun transitions). The Linux desktop host modules under `desktop/linux/` provide Wayland `xdg-shell` / X11 fallback negotiation and Vulkan WSI swapchain recovery (`desktop/linux/host.blood`), deterministic `evdev` / X11 XKB (+8 offset) / XKB keysym and gamepad translation with macOS HIToolbox parity (`desktop/linux/input.blood`), and a 48 kHz low-latency PipeWire / ALSA stereo PCM ring with `-EPIPE` / `-ESTRPIPE` / `-ENODEV` recovery (`desktop/linux/audio.blood`).
 
@@ -275,43 +273,11 @@ Run `blood --frozen test pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_i
 
 ## Present a desktop frame
 
-For private image inspection, [the offscreen player](../desktop/README.md#inspect-the-renderer-without-a-window) uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
+For offscreen canvas inspection, `with_canvas_readback` uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
 
 The [layout and input tests](desktop/input_tests.blood) and [padded row checks](desktop/readback_tests.blood) run without a graphics device. Tests that link the Windows loader run only on Windows, including refusals that return before loading a library.
 
-The [session entry](desktop/session.blood) and each direct [loader call](desktop/window.blood) guard the Windows target. To inspect the Linux fallback, set `IR_OUT` to a fresh directory outside the checkout and compile the desktop entry to LLVM IR.
-
-```text
-blood --frozen build floki_desktop.main --emit ir --target x86_64-unknown-linux-gnu -o IR_OUT
-```
-
-Check each emitted module for the Linux target and the absence of imports for `LoadLibraryExW`, `GetProcAddress` and `FreeLibrary`. The output can still contain diagnostic strings and the Blood functions that reject unsupported targets. This check covers code generation only.
-
-The [desktop constant buffer](desktop/abi.blood) holds 192 oriented instances and the 36 corners of a single bound mesh. The 64-byte instance carries the center, squared bounding radius, half extents, upper height, XYZW rotation and material. Use the same rotation for drawing and inverse ray transforms. Conservative bounds reject distant rays before testing individual box faces. The [packet tests](../render/tide_desktop_tests.blood) compare each corner, normal and bound with the scene.
-
-Use [DesktopWorks](desktop/works.blood) to assemble up to 4,096 boxes, closed cylinders and hollow sleeves on 32 moving mounts. Cylinders use local Z for the spindle axis. Each mount has an independent [bounding volume hierarchy](desktop/works_tree.blood) in its local frame. A pose update preserves the compiled parts and the order of the hierarchy. The [compiler tests](desktop/works_tests.blood) exercise the capacity limit, malformed parts, subtree bounds, visibility resets and pose updates without heap allocations.
-
-Each device keeps the [content digest](desktop/works_cache.blood) of its last successful part upload. The draw maps that buffer only if the part or tree bytes change. Rotation, translation, cable length and visibility travel in the constant buffer. The world bounds of each mount let rays reject a whole assembly before reading the tree. [Reuse tests](desktop/works_cache_tests.blood) check pose changes, invalidation and scaled bounds.
-
-The [sun pass](desktop/lighting.blood) rasterizes the active parts into a 4096 × 3072 depth texture with no colour target. Its 96 × 72 m coverage stays fixed as the camera moves. The [shadow filter](desktop/shadows.blood) projects depth comparisons onto the receiving plane. A five-point search estimates separation from the blocker and sets the radius of the comparison taps, following [percentage-closer soft shadows](https://developer.download.nvidia.com/shaderlibrary/docs/shadow_PCSS.pdf). Very thin occluders and contact gaps below the 23.44 mm texel size can disappear. The [projection tests](desktop/lighting_tests.blood) check route coverage, memory layout and sampler settings.
-
-The [typed D3D11 buffer](desktop/works_upload.blood) holds five float4 rows per part and two per tree node. The same [shader resource view](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_shader_resource_view_desc) feeds both stages. The [vertex stage](desktop/turning.blood) constructs 24 sectors around a solid spindle or 48 around a hollow sleeve, including its bore and end faces. The sun, reflection and eye passes use the same triangles. The [contact queries](desktop/works_contact.blood) use circular profiles at those radii, including the bore. A replaced hull contributes to none of these passes.
-
-The [contact index](desktop/groups.blood) reserves 24 groups of eight rows. It sorts row indices by depth and horizontal position while preserving draw order for equal centers. Each group holds the union of its oriented bounds with a small allowance for single precision. The pixel shader skips groups outside the reach of surface shading or spray. A partial group reads only its occupied rows. The [index tests](desktop/groups_tests.blood) check capacity, rotation, duplicate positions and the allocation budget for a full packet.
-
-The pixel stage takes world-position derivatives before branching between solid surfaces and [water](desktop/coast.blood). The [material functions](desktop/materials.blood) resolve the projected footprint on both axes of each face. This lets steel treads, chips in the masonry and small highlights fade independently. Nearby box, cylinder and sleeve profiles contribute contact shading. Empty bores remain open to rays.
-
-Clouds, corrosion and stone sample a shared [integer lattice](desktop/lattice.blood). Each corner uses a [PCG permutation](https://jcgt.org/published/0009/03/02/paper.pdf) before interpolation. Keeping fractional weights separate from cell addresses avoids a rounding step that can select a different row at a slice boundary. Inspect the open sky above the raised bridge at 24 seconds and the upper right at 90.75 seconds for dotted curves.
-
-The [reflection pass](desktop/mirror.blood) mirrors the camera across mean water level and clips submerged faces. At 1920 × 1080 it writes linear RGB and distance to a 960 × 540 float texture. The [water lookup](desktop/reflections.blood) displaces the reflected ray over the remaining distance to a surface. It samples progressively coarser mip levels as the angular footprint broadens. A wider frustum leaves room for waves to bend the reflection. Near its outer edge the shader blends into sky lighting. The plane approximates wave reflections and cannot reveal geometry hidden from the mirrored eye. The [resize tests](desktop/mirror_tests.blood) cover one-pixel, odd and maximum dimensions.
-
-The [sky](desktop/atmosphere.blood) samples a drifting three-dimensional field on the viewing sphere. The [headlands](desktop/headlands.blood) share a bounded height search between the player and the reflected eye. The bounding volume extends from -7 m to 29 m and contains the submerged shelf. Near the cliff, the water samples its depth and horizontal gradient. Four filtered bands of wind chop perturb the reflection independently of the gauge. The same relief test clips the wet faces of the piers. The foam pass checks the height and distance of nearby solids, including moving paddles, before applying a crest and wash pattern.
-
-Each machined part carries linear colour, roughness, metalness and a stable variation seed. The mill deck maps grain, water stains and fastener marks to each board's local axes. Geometry defines the gaps between boards.
-
-The [wear model](desktop/wear.blood) samples the local solid to keep paint chips and corrosion attached to moving parts. It measures distance to a cap or bore before changing roughness at the rim. The [gauge shader](desktop/dial.blood) draws the calibrated scale and pointer inside the physical bezel.
-
-The [Tide Tower host](../desktop/README.md) uses a dedicated [Win64 session](desktop/session.blood). The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the [two fixed stages](desktop/shader.blood) and submits the [instanced scene](desktop/draw.blood) from the sun, the reflected eye and the player. The vertex and pixel stages share camera, beacon and oriented hull inputs. The sun pass submits only the solid geometry. Both colour passes add the far triangle. A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
+The [session entry](desktop/session.blood) and each direct [loader call](desktop/window.blood) guard the Windows target. The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the canvas and posed 3D raster SM5 stages, and submits commands via [draw.blood](desktop/draw.blood). A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
 
 ## Compile a typed shader graph
 
@@ -866,3 +832,22 @@ On a reserved Windows x64 NVIDIA RTX adapter, run the `@tag("hardware")` live pr
 ```text
 blood --frozen --read-only-store test --release --engine native pkg/gpu/nvenc/hardware_tests.blood --tag hardware
 ```
+
+## Bake surface detail and project decals
+
+Use [surface.tangents](surface/mikktspace.blood) with `.Angle` for Mikk corner
+weighting. Keep the returned triangle order and split mirrored corners when
+reindexing. Pass metre-scale footprints and the unnormalized normal mip length
+to [imperfections](surface/imperfections.blood). Bake [curvature](surface/weathering.blood)
+from closed counterclockwise rings. Positive mean curvature marks exposed edges.
+Sort each [decal cluster](surface/decals.blood) by ascending priority before
+projection. The decal forward axis points toward the projector.
+
+[shaders](surface/shaders.blood) emits `surfaceKernel` for Metal 3.1 or HLSL
+SM 6.6. Bind 272-byte [receivers](surface/shading.blood), 80-byte volumes and
+32-bit sorted indices at slots 0 to 2. Slots 3 to 5 take linear mipmapped
+arrays of albedo/roughness, F0/metalness and signed normal/opacity, indexed
+by volume. Bind the clamp sampler, 48-byte output materials and 16-byte
+dispatch counts at slots 6 to 8. Dispatch 64 lanes per group in X.
+`Receiver.shade` returns the same channels with world-space normals for CPU
+validation. These standalone programs require separate device integration.
