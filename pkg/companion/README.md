@@ -57,12 +57,20 @@ Run [`serve_hub`](listener.blood) with a trusted `PictureSource`, `motion: true`
 - Authorized `Reviewer` `POST /v1/s/{session}/control` ops (`resident_set`, `resident_scrub`, `resident_snapshot`, `resident_restore`, `seek`) and `resident_status` emit `resident_patch`/`scrub`/`restore`/`reload`/`frame` SSE events; invalid batches or watched files roll back atomically with a `fix` hint.
 - `Hub.accept_resident_frame` enforces `OutstandingFrameRequest` identity, 64-hex SHA-256 `frame_digest`, extents/samples, and monotonic `displayed_revision`. Under `DeviceLease`, mutating ops, frame acceptance, and watch polling require preview admission; suspension retires the epoch without discarding warm state.
 
+## Interactive Pure Blood Studio
+
+[`studio/`](studio/document.blood) implements Floki's 100% Pure Blood interactive Game and Asset Authoring Studio inside `floki_companion`'s existing 7-grant boundary with zero JSON authoring:
+
+- **Canonical Studio Document, Validation & Presets ([`document.blood`](studio/document.blood), [`validate.blood`](studio/validate.blood), [`presets.blood`](studio/presets.blood)):** Holds scene hierarchy (3D quaternion transforms, parent links, visibility, tags, colliders, NavMesh zones, gizmo selection), Quilez SDF and Half-Edge recipes (bake resolution, LSCM Auto-UV, Geodesic Auto-Skin targets), OpenPBR/SSS materials (`GpuLookBin`), Lagarde porous wetness (`GpuWetnessParams`), Beer-Lambert fluid optical presets (`FluidOpticalPreset` + Narrow-Range SSFR), `GpuRetroOptics` (`scene_extent`, vertex snap, affine UV, Bayer RGB555, upscale mode), lighting/DDGI/Froxel fog, and 240 Hz skeletal/2-bone IK scrubbers with deterministic validation (`fix` hints) and canonical BLAKE3 digests.
+- **Atomic Revision Journal & Hot-Path Sync ([`session.blood`](studio/session.blood)):** Enforces optimistic concurrency (`expected_rev`), bounded undo/redo stacks, atomic rollback on validation failure, lossless RGBA8-to-PNG viewport publishing, and zero-heap-allocation `StudioSession.sync_preview_uniforms` (`@budget(max_heap_allocs: 0)`).
+- **Authenticated Loopback Panel & Pure Blood Exporter ([`panel.blood`](studio/panel.blood), [`server.blood`](studio/server.blood), [`export_blood.blood`](studio/export_blood.blood)):** Serves a strict SHA-256 CSP HTML/CSS/Canvas workspace on `127.0.0.1` (`GET /studio`, `GET /v1/studio/{session}/state`, `/viewport.png`, `/export.blood`, `POST /v1/studio/{session}/op`) protected by `AccessLedger` Ed25519/HS256 grants, `Host` anti-rebinding, `Origin`, and `X-Floki-CSRF`, and deterministically emits compilable Blood 0.0.30 source reproducing the authored scene with zero JSON.
+
 ## Module layout
 
 `pkg/companion` organizes `namespace floki_companion` into acyclic domain folders:
 
 - [`http/framing.blood`](http/framing.blood) (RFC 9112 framing, wire limits, `Host`/`Origin`/JSON), [`control/lease.blood`](control/lease.blood) (`CompanionClock`, `CompanionScope`, `ControlLease`, budgets), [`state.blood`](state.blood) (session state and stepping), [`websocket.blood`](websocket.blood) (RFC 6455 loop), and [`server/loopback.blood`](server/loopback.blood) (loopback routing/socket loop).
-- Subfolders [`resident/`](resident/bridge.blood), [`motion/`](motion/device_lease.blood), [`plan/`](plan/panel.blood), [`timeline/`](timeline/session.blood), [`viewer/`](viewer/player.blood), alongside root hub/media/producer modules ([`hub.blood`](hub.blood), [`media.blood`](media.blood), [`producer.blood`](producer.blood), [`preview.blood`](preview.blood)).
+- Subfolders [`studio/`](studio/document.blood), [`resident/`](resident/bridge.blood), [`motion/`](motion/device_lease.blood), [`plan/`](plan/panel.blood), [`timeline/`](timeline/session.blood), [`viewer/`](viewer/player.blood), alongside root hub/media/producer modules ([`hub.blood`](hub.blood), [`media.blood`](media.blood), [`producer.blood`](producer.blood), [`preview.blood`](preview.blood)).
 
 ## Verification
 
