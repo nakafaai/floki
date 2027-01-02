@@ -1,0 +1,325 @@
+/// Pure CPU-verifiable configuration, 2..=8 slot ring state machine (6-slot
+/// default), finish-pass planner, and per-stage `StageTelemetry` roofline
+/// builder for `FilmNvencRing`. Carries zero FFI and opens zero devices.
+namespace floki_film_gpu
+
+/// Minimum ring depth for overlapped F5 compute and NVENC hardware encode.
+pub const NVENC_RING_MIN_SLOTS: u32 = 2u32
+
+/// Default ring depth (6 in-flight slots) keeping dual Ada NVENC saturated.
+pub const NVENC_RING_DEFAULT_SLOTS: u32 = 6u32
+
+/// Maximum supported in-flight ring depth.
+pub const NVENC_RING_MAX_SLOTS: u32 = 8u32
+
+priv const NVENC_RING_MAX_U64: u64 = 8u64
+priv const NVENC_RING_SLOT_DESCS: u32 = 288u32
+priv const NVENC_RING_SLOT_CB_BYTES: u64 = 4096u64
+priv const NVENC_MIN_EXTENT: u32 = 128u32
+priv const NVENC_MAX_H264_EXTENT: u32 = 4096u32
+priv const NVENC_MAX_HEVC_EXTENT: u32 = 8192u32
+
+/// Hardware video codec targeted by `FilmNvencRing`.
+@derive(Copy, Eq)
+pub enum NvencRingCodec {
+    H264
+    Hevc
+}
+
+/// Return the matching `floki_gpu` codec identifier (`H264` or `HEVC`).
+pub fn NvencRingCodec.id(codec: NvencRingCodec) -> u32 {
+    match codec {
+        .H264 => floki_gpu.H264,
+        .Hevc => floki_gpu.HEVC,
+    }
+}
+
+/// Return the canonical lowercase codec label (`"h264"` or `"hevc"`).
+pub fn NvencRingCodec.label(codec: NvencRingCodec) -> str {
+    match codec {
+        .H264 => "h264",
+        .Hevc => "hevc",
+    }
+}
+
+/// Validated configuration for one zero-readback `FilmNvencRing`.
+@derive(Copy, Eq)
+pub struct NvencRingConfig {
+    pub width: u32
+    pub height: u32
+    pub fps: u32 = 30u32
+    pub gop: u32 = 30u32
+    pub qp: u32 = 18u32
+    pub codec: NvencRingCodec = .H264
+    pub signal: floki_film_pass.InkVideoSignal = .Rec709
+    pub ring_depth: u32 = NVENC_RING_DEFAULT_SLOTS
+}
+
+/// Validate extent, rate, QP, and ring depth offline before touching any GPU.
+pub fn NvencRingConfig.validate(config: NvencRingConfig) fails { floki_film_pass.InkError } {
+    let max_dim = match config.codec {
+        .H264 => NVENC_MAX_H264_EXTENT,
+        .Hevc => NVENC_MAX_HEVC_EXTENT,
+    }
+    if config.width < NVENC_MIN_EXTENT || config.height < NVENC_MIN_EXTENT
+        || config.width > max_dim || config.height > max_dim
+        || (config.width & 1u32) != 0u32 || (config.height & 1u32) != 0u32 {
+        fail .Extent
+    }
+    if config.fps == 0u32 || config.fps > 240u32 || config.gop == 0u32 || config.gop > 10_000u32
+        || config.qp > 51u32 || config.ring_depth < NVENC_RING_MIN_SLOTS
+        || config.ring_depth > NVENC_RING_MAX_SLOTS {
+        fail .Scene
+    }
+}
+
+/// Output path used by F5 compute to populate a slot's NV12 texture in VRAM.
+@derive(Copy, Eq)
+pub enum NvencRingOutputPath {
+    DirectUav
+    PitchedBuffer
+}
+
+/// Lifecycle state of one NV12 / bitstream slot in the async NVENC ring.
+@derive(Copy, Eq)
+pub enum NvencRingSlotState {
+    Free
+    Recording
+    Encoding
+    ReadyToLock
+}
+
+/// Per-slot fence and frame metadata kept under 64 bytes for `Copy`.
+@derive(Copy, Eq)
+pub struct NvencRingSlotInfo {
+    pub index: u32 = 0u32
+    pub state: NvencRingSlotState = .Free
+    pub frame_index: u32 = 0u32
+    pub ready_fence: u64 = 0u64
+    pub done_fence: u64 = 0u64
+    pub is_keyframe: bool = false
+    pub uses_direct_uav: bool = true
+}
+
+/// Deterministic state machine tracking 2..=8 in-flight NVENC ring slots,
+/// fence ordering, zero CPU RGBA readback, and safe unregistration on close.
+@derive(Eq)
+pub struct NvencRingTracker {
+    pub depth: u32
+    pub slots: [NvencRingSlotInfo; 8]
+    pub submitted: u32 = 0u32
+    pub retired: u32 = 0u32
+    pub peak_in_flight: u32 = 0u32
+    pub f5_dispatches: u64 = 0u64
+    pub nvenc_submissions: u64 = 0u64
+    pub nvenc_retirements: u64 = 0u64
+    pub compressed_bytes: u64 = 0u64
+    pub cpu_rgba_readback_bytes: u64 = 0u64
+    pub steady_pso_compiles: u64 = 0u64
+    pub flushed: bool = false
+    pub poisoned: bool = false
+}
+
+/// Construct a clean tracker with `depth` slots (`2..=8`, default `6`).
+pub fn NvencRingTracker.new(depth: u32 = NVENC_RING_DEFAULT_SLOTS) -> NvencRingTracker
+    fails { floki_film_pass.InkError } {
+    if depth < NVENC_RING_MIN_SLOTS || depth > NVENC_RING_MAX_SLOTS { fail .Scene }
+    let slots = [
+        NvencRingSlotInfo { index: 0u32 }, NvencRingSlotInfo { index: 1u32 },
+        NvencRingSlotInfo { index: 2u32 }, NvencRingSlotInfo { index: 3u32 },
+        NvencRingSlotInfo { index: 4u32 }, NvencRingSlotInfo { index: 5u32 },
+        NvencRingSlotInfo { index: 6u32 }, NvencRingSlotInfo { index: 7u32 },
+    ]
+    NvencRingTracker { depth, slots }
+}
+
+/// Return how many frames are currently in flight between F5 and bitstream unlock.
+pub fn NvencRingTracker.in_flight(t: NvencRingTracker) -> u32 {
+    if t.submitted <= t.retired { 0u32 } else { t.submitted - t.retired }
+}
+
+/// True once all `depth` slots are occupied and the oldest must retire first.
+pub fn NvencRingTracker.needs_retire(t: NvencRingTracker) -> bool {
+    t.in_flight() >= t.depth
+}
+
+/// Ring slot index receiving the next submission.
+pub fn NvencRingTracker.next_submit_slot(t: NvencRingTracker) -> u32 {
+    t.submitted % t.depth
+}
+
+/// Ring slot index of the oldest unretired access unit.
+pub fn NvencRingTracker.next_retire_slot(t: NvencRingTracker) -> u32 {
+    t.retired % t.depth
+}
+
+/// Reserve the next free slot for F5 compute + NVENC submission.
+pub fn NvencRingTracker.begin_slot(
+    mut t: NvencRingTracker, frame_index: u32, is_keyframe: bool, output_path: NvencRingOutputPath,
+) -> (u32, u64) fails { floki_film_pass.InkError } {
+    if t.poisoned || t.flushed || t.needs_retire() { fail .Scene }
+    let slot = t.next_submit_slot()
+    let idx = slot.to_u64()
+    if t.slots[idx].state != .Free { fail .Scene }
+    let ready_fence = t.submitted.to_u64() + 1u64
+    t.slots[idx] = NvencRingSlotInfo {
+        index: slot,
+        state: .Recording,
+        frame_index,
+        ready_fence,
+        done_fence: 0u64,
+        is_keyframe,
+        uses_direct_uav: output_path == .DirectUav,
+    }
+    (slot, ready_fence)
+}
+
+/// Commit a recorded slot once NVENC accepts it, returning its `done_fence` target.
+pub fn NvencRingTracker.mark_submitted(mut t: NvencRingTracker, slot: u32) -> u64
+    fails { floki_film_pass.InkError } {
+    if t.poisoned || slot >= t.depth { fail .Scene }
+    let idx = slot.to_u64()
+    if t.slots[idx].state != .Recording { fail .Scene }
+    let done_fence = t.submitted.to_u64() + 1u64
+    t.slots[idx].state = .Encoding
+    t.slots[idx].done_fence = done_fence
+    t.submitted += 1u32
+    t.nvenc_submissions += 1u64
+    let cur = t.in_flight()
+    if cur > t.peak_in_flight { t.peak_in_flight = cur }
+    done_fence
+}
+
+/// Release a reserved slot back to `.Free` when F5 or NVENC submission fails before commit.
+pub fn NvencRingTracker.abort_slot(mut t: NvencRingTracker, slot: u32) {
+    if slot >= t.depth { return }
+    let idx = slot.to_u64()
+    if t.slots[idx].state == .Recording {
+        t.slots[idx] = NvencRingSlotInfo { index: slot }
+    }
+}
+
+/// Verify `done_fence` completion (rejecting `UINT64_MAX` device removal and premature waits).
+pub fn NvencRingTracker.mark_ready_to_lock(mut t: NvencRingTracker, completed_done: u64)
+    -> NvencRingSlotInfo fails { floki_film_pass.InkError } {
+    if completed_done == std.u64.MAX {
+        t.poisoned = true
+        fail .Driver { code: WIN_ERR_DEVICE_REMOVED }
+    }
+    if t.poisoned || t.in_flight() == 0u32 { fail .Scene }
+    let slot = t.next_retire_slot()
+    let idx = slot.to_u64()
+    let info = t.slots[idx]
+    if info.state != .Encoding { fail .Scene }
+    if completed_done < info.done_fence || completed_done > t.submitted.to_u64() {
+        fail .Driver { code: WIN_ERR_FENCE_TIMEOUT }
+    }
+    t.slots[idx].state = .ReadyToLock
+    t.slots[idx]
+}
+
+/// Complete retirement after bitstream unlock and NVENC handle unmap.
+pub fn NvencRingTracker.retire_oldest(mut t: NvencRingTracker, annex_bytes: u64)
+    -> NvencRingSlotInfo fails { floki_film_pass.InkError } {
+    if t.poisoned || t.in_flight() == 0u32 { fail .Scene }
+    let slot = t.next_retire_slot()
+    let idx = slot.to_u64()
+    let info = t.slots[idx]
+    if info.state != .ReadyToLock { fail .Scene }
+    t.slots[idx] = NvencRingSlotInfo { index: slot }
+    t.retired += 1u32
+    t.nvenc_retirements += 1u64
+    t.compressed_bytes += annex_bytes
+    info
+}
+
+/// Enter EOS drain mode so no additional frames can be submitted.
+pub fn NvencRingTracker.begin_flush(mut t: NvencRingTracker) {
+    t.flushed = true
+}
+
+/// Mark the ring poisoned after an unresolved GPU wait or driver error.
+pub fn NvencRingTracker.poison(mut t: NvencRingTracker) {
+    t.poisoned = true
+}
+
+/// True only when zero frames remain in flight and the ring was never poisoned.
+pub fn NvencRingTracker.can_close_safely(t: NvencRingTracker) -> bool {
+    if t.poisoned || t.in_flight() != 0u32 { return false }
+    for i in 0u64..t.depth.to_u64() {
+        if t.slots[i].state != .Free { return false }
+    }
+    true
+}
+
+/// Validate a finish pass for NVENC ring execution. Returns `true` when it writes
+/// direct NV12 UAV planes (`u1`/`u2`), or `false` when it writes pitched `u3` buffer.
+priv fn win_nvenc_finish_plan(
+    request: floki_film_pass.CustomDispatchRequest, width: u32, height: u32, direct_uav_ok: bool,
+) -> bool fails { floki_film_pass.CustomPassError } {
+    floki_film_pass.validate_dispatch(request)?
+    if request.output_target != .Nv12Planes { fail .OutputTarget }
+    for step in request.steps {
+        if win_custom_compile_mode(step.kernel.target).is_none() { fail .Kernel }
+    }
+    for out in request.outputs {
+        if out.readback { fail .OutputTarget }
+    }
+    if win_custom_nv12_u3_ok(request, width, height) { return false }
+    if !direct_uav_ok || !request.outputs.is_empty() { fail .OutputTarget }
+    true
+}
+
+priv fn win_nvenc_output_capacity(width: u32, height: u32) -> u64 {
+    std.num.max(1_048_576u64, 3u64 * width.to_u64() * height.to_u64())
+}
+
+/// Build per-stage `F5CustomCompute` and `F4HardwareEncode` telemetry with
+/// exact VRAM traffic and `0 B` CPU RGBA readback.
+priv fn win_nvenc_stage_telemetry(
+    pass: floki_film_pass.CustomDispatchRequest,
+    width: u32,
+    height: u32,
+    f5_gpu_ns: u64,
+    submit_ns: u64,
+    wait_ns: u64,
+    lut_uploaded: bool,
+    pso_compiles: u64,
+    annex_bytes: u64,
+    codec: NvencRingCodec,
+) -> (floki_film_pass.StageTelemetry, floki_film_pass.StageTelemetry) {
+    let layout_bytes = match try floki_film_pass.nv12_pitch_layout(width, height) {
+        .Ok(l) => l.total_bytes,
+        .Err(_) => width.to_u64() * height.to_u64() * 3u64 / 2u64,
+    }
+    let traffic = win_custom_traffic(pass, width, height, lut_uploaded)
+    let f5_write = if traffic.vram_write_bytes > 0u64 { traffic.vram_write_bytes } else { layout_bytes }
+    let label = if !pass.steps.is_empty() { pass.steps[0].kernel.entry.clone() } else { "floki_default_nv12_uav" }
+    let f5 = floki_film_pass.StageTelemetry {
+        stage: .F5CustomCompute,
+        label,
+        gpu_ns: f5_gpu_ns,
+        submit_ns,
+        wait_ns: 0u64,
+        pcie_upload_bytes: traffic.pcie_upload_bytes,
+        pcie_readback_bytes: 0u64,
+        vram_read_bytes: traffic.vram_read_bytes,
+        vram_write_bytes: f5_write,
+        dispatches: pass.steps.len(),
+        pso_compiles,
+    }
+    let f4 = floki_film_pass.StageTelemetry {
+        stage: .F4HardwareEncode,
+        label: "nvenc_${codec.label()}",
+        gpu_ns: 0u64,
+        submit_ns: 0u64,
+        wait_ns,
+        pcie_upload_bytes: 0u64,
+        pcie_readback_bytes: annex_bytes,
+        vram_read_bytes: layout_bytes,
+        vram_write_bytes: annex_bytes,
+        dispatches: 1u64,
+        pso_compiles: 0u64,
+    }
+    (move f5, move f4)
+}

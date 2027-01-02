@@ -1,0 +1,794 @@
+/// Multi-slot (6-slot default, 2..=8) asynchronous Direct3D 12 -> F5 compute
+/// -> direct NVENC H.264/HEVC ring for `FilmGpuSession`. Executes fused F5
+/// passes (`finish_caption_nv12_uber` or built-in BT.709 NV12 shaders with
+/// 256-entry `InkVideoSignal` LUT on `t11`) directly into GPU-resident NV12
+/// textures with `0 B` CPU RGBA readback, explicit UAV barriers, zero
+/// steady-state PSO compiles, and per-stage `StageTelemetry` roofline reporting.
+namespace floki_film_gpu
+
+/// Linear asynchronous 6-slot (2..=8) Direct3D 12 -> F5 -> NVENC ring bound to
+/// one `FilmGpuSession`'s D3D12 device. Release via `close` or `close_checked`
+/// before closing the owning `FilmGpuSession`.
+pub linear struct FilmNvencRing {
+    pub config: NvencRingConfig
+    pub tracker: NvencRingTracker
+    priv owner_device: u64 = 0u64
+    priv nvenc_dll: u64 = 0u64
+    priv nv_identity: u64 = 0u64
+    priv nv_session: u64 = 0u64
+    priv fn_destroy: u64 = 0u64
+    priv fn_register: u64 = 0u64
+    priv fn_unregister: u64 = 0u64
+    priv fn_map: u64 = 0u64
+    priv fn_unmap: u64 = 0u64
+    priv fn_encode: u64 = 0u64
+    priv fn_lock: u64 = 0u64
+    priv fn_unlock: u64 = 0u64
+    priv ready_fence: u64 = 0u64
+    priv done_fence: u64 = 0u64
+    priv fence_event: u64 = 0u64
+    priv last_ready_fence: u64 = 0u64
+    priv ring_cmd: u64 = 0u64
+    priv desc_heap: u64 = 0u64
+    priv desc_inc: u32 = 0u32
+    priv direct_uav_ok: bool = false
+    priv slot_allocs: [u64; 8] = [0u64; 8]
+    priv slot_cbs: [u64; 8] = [0u64; 8]
+    priv slot_cb_ptrs: [u64; 8] = [0u64; 8]
+    priv slot_nv12: [u64; 8] = [0u64; 8]
+    priv slot_nv12_state: [u32; 8] = [0u32; 8]
+    priv slot_u3: [u64; 8] = [0u64; 8]
+    priv slot_u3_cap: [u64; 8] = [0u64; 8]
+    priv slot_u3_state: [u32; 8] = [0u32; 8]
+    priv slot_out: [u64; 8] = [0u64; 8]
+    priv slot_reg_in: [u64; 8] = [0u64; 8]
+    priv slot_reg_out: [u64; 8] = [0u64; 8]
+    priv slot_map_in: [u64; 8] = [0u64; 8]
+    priv slot_map_out: [u64; 8] = [0u64; 8]
+    priv wrappers_mem: u64 = 0u64
+    priv ts_heap: u64 = 0u64
+    priv ts_rb: u64 = 0u64
+    priv ts_freq: u64 = 0u64
+    priv out_capacity: u64 = 0u64
+    priv eos_sent: bool = false
+    priv retained_on_error: bool = false
+    priv stages: Vec<floki_film_pass.StageTelemetry> = []
+}
+
+priv fn win_nvenc_unmap_slot(mut ring: FilmNvencRing, slot: u64) needs { std.Unsafe, FilmGpuWinNvencCalls } {
+    if !(std.os.target() is .Windows) { return }
+    if ring.slot_map_out[slot] != 0u64 {
+        let h = ring.slot_map_out[slot]
+        ring.slot_map_out[slot] = 0u64
+        if FilmGpuWinNvencCalls.release_handle(ring.fn_unmap, ring.nv_session, h) != 0i32 {
+            ring.tracker.poison()
+            ring.retained_on_error = true
+        }
+    }
+    if ring.slot_map_in[slot] != 0u64 {
+        let h = ring.slot_map_in[slot]
+        ring.slot_map_in[slot] = 0u64
+        if FilmGpuWinNvencCalls.release_handle(ring.fn_unmap, ring.nv_session, h) != 0i32 {
+            ring.tracker.poison()
+            ring.retained_on_error = true
+        }
+    }
+}
+
+priv fn win_nvenc_retire_oldest(mut ring: FilmNvencRing) -> Option<floki_film_pass.InkEncodedUnit>
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+    if ring.tracker.in_flight() == 0u32 { return .None }
+    if ring.tracker.poisoned { fail .Driver { code: WIN_ERR_DRAIN_FAILED } }
+    let slot = ring.tracker.next_retire_slot().to_u64()
+    let info = ring.tracker.slots[slot]
+    let wait_t0 = std.perf.now_ns()
+    let wait_rc = win_wait_fence_value(ring.done_fence, ring.fence_event, info.done_fence)
+    let wait_t1 = std.perf.now_ns()
+    let wait_ns = if wait_t1 >= wait_t0 { wait_t1 - wait_t0 } else { 0u64 }
+    if wait_rc != 0i32 {
+        ring.tracker.poison()
+        ring.retained_on_error = true
+        fail .Driver { code: wait_rc }
+    }
+    let done = FilmGpuWinComCalls.fence_completed(com_vtable_fn(ring.done_fence, 8u64), ring.done_fence)
+    let _ = ring.tracker.mark_ready_to_lock(done) catch { err => {
+        ring.tracker.poison()
+        ring.retained_on_error = true
+        fail err
+    } }
+    let out_wrap = win_ring_wrapper_addr(ring.wrappers_mem, slot, true)
+    let lock = WinNvLock { output: out_wrap }
+    let lock_rc = FilmGpuWinNvencCalls.lock_bitstream(ring.fn_lock, ring.nv_session, mut lock)
+    if lock_rc != 0i32 {
+        win_nvenc_unmap_slot(mut ring, slot)
+        ring.tracker.poison()
+        ring.retained_on_error = true
+        fail .Driver { code: lock_rc }
+    }
+    let len = lock.bytes.to_u64()
+    let annex: Vec<u8> = Vec.with_capacity<u8>(len)
+    let valid = len >= 5u64 && len <= ring.out_capacity && lock.data != 0u64
+        && lock.data <= std.u64.MAX - len && lock.structure == 1u32
+    if valid {
+        let src = std.ffi.Ptr.from_raw<u8>(lock.data)
+        for i in 0u64..len { annex.push(src.read_at(i)) }
+    }
+    let unlock_rc = FilmGpuWinNvencCalls.release_handle(ring.fn_unlock, ring.nv_session, out_wrap)
+    if unlock_rc != 0i32 {
+        ring.tracker.poison()
+        ring.retained_on_error = true
+    }
+    win_nvenc_unmap_slot(mut ring, slot)
+    if !valid || unlock_rc != 0i32 { fail .Driver { code: -4i32 } }
+    let .Some(idr) = win_nv_annex_b_idr(ring.config.codec.id(), annex.view_of()) else {
+        fail .Driver { code: -4i32 }
+    }
+    if info.is_keyframe && !idr { fail .Driver { code: -4i32 } }
+    let _ = ring.tracker.retire_oldest(len)?
+
+    // Harvest slot F5 GPU timestamp and update this retired frame's F5/F4 telemetry entries.
+    let f5_idx = (ring.tracker.retired.to_u64() - 1u64) * 2u64
+    let f4_idx = f5_idx + 1u64
+    if ring.ts_heap != 0u64 && ring.ts_rb != 0u64 && ring.ts_freq != 0u64 {
+        let q_off = slot * 16u64
+        let mp = com_res_map_range(ring.ts_rb, q_off, q_off + 16u64)
+        if mp != 0u64 {
+            let tp = std.ffi.Ptr.from_raw<u64>(mp)
+            let t0 = tp.read_at(slot * 2u64)
+            let t1 = tp.read_at(slot * 2u64 + 1u64)
+            com_res_unmap_empty(ring.ts_rb)
+            if t1 > t0 && f5_idx < ring.stages.len() {
+                ring.stages[f5_idx].gpu_ns = win_ticks_ns(t1 - t0, ring.ts_freq)
+            }
+        }
+    }
+    if f4_idx < ring.stages.len() && ring.stages[f4_idx].stage == .F4HardwareEncode {
+        ring.stages[f4_idx].wait_ns += wait_ns
+        ring.stages[f4_idx].pcie_readback_bytes = len
+        ring.stages[f4_idx].vram_write_bytes = len
+    }
+    .Some(floki_film_pass.InkEncodedUnit { annex_b: move annex, is_keyframe: idr })
+}
+
+priv fn win_nvenc_release_all(move ring: FilmNvencRing) -> i32 needs { std.Unsafe, FilmGpuHost } {
+    let FilmNvencRing {
+        config, tracker, owner_device: _, nvenc_dll, nv_identity, nv_session,
+        fn_destroy, fn_register: _, fn_unregister, fn_map: _, fn_unmap, fn_encode: _, fn_lock: _, fn_unlock: _,
+        ready_fence, done_fence, fence_event, last_ready_fence, ring_cmd, desc_heap, desc_inc: _,
+        direct_uav_ok: _, slot_allocs, slot_cbs, slot_cb_ptrs, slot_nv12, slot_nv12_state: _,
+        slot_u3, slot_u3_cap: _, slot_u3_state: _, slot_out, slot_reg_in, slot_reg_out,
+        slot_map_in, slot_map_out, wrappers_mem, ts_heap, ts_rb, ts_freq: _, out_capacity: _,
+        eos_sent: _, retained_on_error, stages: _,
+    } = move ring
+    if !(std.os.target() is .Windows) { return 0i32 }
+    let rc = 0i32
+    if last_ready_fence > 0u64 && ready_fence != 0u64 && fence_event != 0u64 {
+        let w = win_wait_fence_value(ready_fence, fence_event, last_ready_fence)
+        if w != 0i32 { rc = w }
+    }
+    let safe = rc == 0i32 && !retained_on_error && tracker.can_close_safely()
+    if !safe {
+        if rc == 0i32 { rc = WIN_ERR_DRAIN_FAILED }
+        return rc
+    }
+    let depth = config.ring_depth.to_u64()
+    if nv_session != 0u64 {
+        for idx in 0u64..depth {
+            let s = depth - 1u64 - idx
+            if slot_map_out[s] != 0u64 && fn_unmap != 0u64 {
+                let _ = FilmGpuWinNvencCalls.release_handle(fn_unmap, nv_session, slot_map_out[s])
+            }
+            if slot_map_in[s] != 0u64 && fn_unmap != 0u64 {
+                let _ = FilmGpuWinNvencCalls.release_handle(fn_unmap, nv_session, slot_map_in[s])
+            }
+            if slot_reg_out[s] != 0u64 && fn_unregister != 0u64 {
+                let _ = FilmGpuWinNvencCalls.release_handle(fn_unregister, nv_session, slot_reg_out[s])
+            }
+            if slot_reg_in[s] != 0u64 && fn_unregister != 0u64 {
+                let _ = FilmGpuWinNvencCalls.release_handle(fn_unregister, nv_session, slot_reg_in[s])
+            }
+        }
+        if fn_destroy != 0u64 {
+            let d = FilmGpuWinNvencCalls.destroy_session(fn_destroy, nv_session)
+            if d != 0i32 && rc == 0i32 { rc = d }
+        }
+    }
+    com_release(ts_rb)
+    com_release(ts_heap)
+    for s in 0u64..NVENC_RING_MAX_U64 {
+        com_release(slot_out[s])
+        com_release(slot_u3[s])
+        com_release(slot_nv12[s])
+        if slot_cbs[s] != 0u64 {
+            if slot_cb_ptrs[s] != 0u64 { com_res_unmap_null(slot_cbs[s]) }
+            com_release(slot_cbs[s])
+        }
+        com_release(slot_allocs[s])
+    }
+    com_release(ring_cmd)
+    com_release(desc_heap)
+    com_release(done_fence)
+    com_release(ready_fence)
+    com_release(nv_identity)
+    if fence_event != 0u64 { let _ = FilmGpuWinSys.close_handle(fence_event) }
+    win_free(wrappers_mem)
+    if nvenc_dll != 0u64 { let _ = FilmGpuWinSys.free_library(nvenc_dll) }
+    rc
+}
+
+/// Open a validated multi-slot D3D12 -> F5 -> NVENC ring sharing `session`'s device.
+pub fn FilmNvencRing.open(session: FilmGpuSession, config: NvencRingConfig)
+    -> FilmNvencRing needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    config.validate()?
+    if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+    if !win_nv_abi_ok() { fail .Driver { code: -1i32 } }
+    let .Some(handle) = dx_handle(session) else { fail .Driver { code: -1i32 } }
+    let ctx = ctx_read(handle)
+    if ctx.width != config.width || ctx.height != config.height { fail .Extent }
+    let tracker = NvencRingTracker.new(config.ring_depth)?
+    let out_cap = win_nvenc_output_capacity(config.width, config.height)
+    let ring = FilmNvencRing { config, tracker, owner_device: ctx.device, out_capacity: out_cap }
+
+    let dll = win_load_system_dll("nvEncodeAPI64.dll")
+    if dll == 0u64 {
+        let _ = win_nvenc_release_all(move ring)
+        fail .Driver { code: -90i32 }
+    }
+    ring.nvenc_dll = dll
+    let fn_ver = FilmGpuWinSys.get_proc_address(dll, c"NvEncodeAPIGetMaxSupportedVersion")
+    let fn_create = FilmGpuWinSys.get_proc_address(dll, c"NvEncodeAPICreateInstance")
+    let max_ver = 0u32
+    let tbl = WinNvTable {}
+    if fn_ver == 0u64 || fn_create == 0u64
+        || FilmGpuWinNvencCalls.max_version(fn_ver, mut max_ver) != 0i32
+        || max_ver < WIN_NV_MAX_REQUIRED
+        || FilmGpuWinNvencCalls.create_table(fn_create, mut tbl) != 0i32
+        || tbl.slots[1] == 0u64 || tbl.slots[4] == 0u64 || tbl.slots[11] == 0u64
+        || tbl.slots[16] == 0u64 || tbl.slots[17] == 0u64 || tbl.slots[18] == 0u64
+        || tbl.slots[25] == 0u64 || tbl.slots[26] == 0u64 || tbl.slots[27] == 0u64
+        || tbl.slots[29] == 0u64 || tbl.slots[30] == 0u64 || tbl.slots[31] == 0u64
+        || tbl.slots[39] == 0u64 {
+        let _ = win_nvenc_release_all(move ring)
+        fail .Driver { code: -91i32 }
+    }
+    ring.fn_destroy = tbl.slots[27]
+    ring.fn_register = tbl.slots[30]
+    ring.fn_unregister = tbl.slots[31]
+    ring.fn_map = tbl.slots[25]
+    ring.fn_unmap = tbl.slots[26]
+    ring.fn_encode = tbl.slots[16]
+    ring.fn_lock = tbl.slots[17]
+    ring.fn_unlock = tbl.slots[18]
+
+    let identity = com_query(ctx.device, iid_iunknown())
+    ring.nv_identity = identity
+    let open_p = WinNvOpen { device: identity }
+    let nv_sess = 0u64
+    let open_rc = if identity != 0u64 {
+        FilmGpuWinNvencCalls.open_session(tbl.slots[29], mut open_p, mut nv_sess)
+    } else {
+        -1i32
+    }
+    ring.nv_session = nv_sess
+    if open_rc != 0i32 || nv_sess == 0u64 {
+        let _ = win_nvenc_release_all(move ring)
+        fail .Driver { code: -92i32 }
+    }
+
+    // Verify codec support and initialize zero-reorder BT.709 constant-QP encoder.
+    let codec_id = config.codec.id()
+    let codec_guid = win_nv_codec_guid(codec_id)
+    let c_count = 0u32
+    let guids = [WinGuid {}; 64]
+    let c_written = 0u32
+    let found_codec = false
+    if FilmGpuWinNvencCalls.codec_count(tbl.slots[1], nv_sess, mut c_count) == 0i32
+        && c_count > 0u32 && c_count <= 64u32
+        && FilmGpuWinNvencCalls.codec_guids(tbl.slots[4], nv_sess, mut guids, c_count, mut c_written) == 0i32 {
+        for i in 0u64..c_written.to_u64() {
+            if guids[i] == codec_guid { found_codec = true }
+        }
+    }
+    let preset = WinNvPreset {}
+    let c_arg = win_nv_codec_guid(codec_id)
+    let p_arg = win_nv_p4_guid()
+    let init_ok = found_codec
+        && FilmGpuWinNvencCalls.preset_config(tbl.slots[39], nv_sess, move c_arg, move p_arg, 1u32, mut preset) == 0i32
+        && win_nv_apply_config(mut preset.config, codec_id, config.gop, config.qp)
+    if init_ok {
+        let cfg_mem = win_alloc_zero(std.mem.size_of<WinNvConfig>())
+        if cfg_mem != 0u64 {
+            win_nv_config_write(cfg_mem, preset.config)
+            let init_p = WinNvInit {
+                codec: win_nv_codec_guid(codec_id), preset: win_nv_p4_guid(),
+                width: config.width, height: config.height,
+                display_width: config.width, display_height: config.height,
+                numerator: config.fps, denominator: 1u32, config: cfg_mem,
+                max_width: config.width, max_height: config.height,
+            }
+            init_ok = FilmGpuWinNvencCalls.init_encoder(tbl.slots[11], nv_sess, mut init_p) == 0i32
+            win_free(cfg_mem)
+        } else {
+            init_ok = false
+        }
+    }
+    if !init_ok {
+        let _ = win_nvenc_release_all(move ring)
+        fail .Driver { code: -93i32 }
+    }
+
+    // Allocate fences, descriptor heap, command list, timestamp heap, and per-slot resources.
+    let dev = ctx.device
+    ring.fence_event = FilmGpuWinSys.create_event_a(0u64, 0i32, 0i32, 0u64)
+    ring.wrappers_mem = win_alloc_zero(NVENC_RING_MAX_U64 * 2u64 * std.mem.size_of<WinNvResource>())
+    let f1 = FilmGpuWinComCalls.create_fence(com_vtable_fn(dev, 36u64), dev, 0u64, 0u32, iid_d3d12_fence(), mut ring.ready_fence)
+    let f2 = FilmGpuWinComCalls.create_fence(com_vtable_fn(dev, 36u64), dev, 0u64, 0u32, iid_d3d12_fence(), mut ring.done_fence)
+    let hd = WinDescHeapDesc {
+        kind: D3D12_DESC_HEAP_CBV_SRV_UAV,
+        count: config.ring_depth * NVENC_RING_SLOT_DESCS,
+        flags: D3D12_DESC_HEAP_SHADER_VISIBLE,
+    }
+    let dh = FilmGpuWinComCalls.create_desc_heap(com_vtable_fn(dev, 14u64), dev, hd, iid_d3d12_descriptor_heap(), mut ring.desc_heap)
+    ring.desc_inc = FilmGpuWinComCalls.get_desc_inc(com_vtable_fn(dev, 15u64), dev, D3D12_DESC_HEAP_CBV_SRV_UAV)
+    if ring.fence_event == 0u64 || ring.wrappers_mem == 0u64 || f1 < 0i32 || f2 < 0i32 || dh < 0i32
+        || ring.ready_fence == 0u64 || ring.done_fence == 0u64 || ring.desc_heap == 0u64 {
+        let _ = win_nvenc_release_all(move ring)
+        fail .Driver { code: -94i32 }
+    }
+
+    let qhd = WinQueryHeapDesc { kind: D3D12_QUERY_HEAP_TIMESTAMP, count: config.ring_depth * 2u32 }
+    let ts_h = 0u64
+    let ts_f = 0u64
+    if FilmGpuWinComCalls.create_query_heap(com_vtable_fn(dev, 39u64), dev, qhd, iid_d3d12_query_heap(), mut ts_h) >= 0i32
+        && ts_h != 0u64
+        && FilmGpuWinComCalls.queue_ts_freq(com_vtable_fn(ctx.queue, 16u64), ctx.queue, mut ts_f) >= 0i32
+        && ts_f != 0u64 {
+        let ts_r = win_create_buffer_res(dev, D3D12_HEAP_READBACK, qhd.count.to_u64() * 8u64, D3D12_RES_FLAG_NONE, D3D12_STATE_COPY_DEST)
+        if ts_r != 0u64 {
+            ring.ts_heap = ts_h
+            ring.ts_rb = ts_r
+            ring.ts_freq = ts_f
+        } else {
+            com_release(ts_h)
+        }
+    }
+
+    // Probe direct NV12 UAV on slot 0; fall back to VRAM-only u3 CopyTextureRegion if driver rejects UAV on NV12.
+    let probe_uav = win_create_tex2d(dev, config.width, config.height, DXGI_FMT_NV12, D3D12_RES_FLAG_ALLOW_UAV)
+    ring.direct_uav_ok = probe_uav != 0u64
+    let depth = config.ring_depth.to_u64()
+    for s in 0u64..depth {
+        let al = 0u64
+        if FilmGpuWinComCalls.create_cmd_alloc(com_vtable_fn(dev, 9u64), dev, D3D12_CMD_LIST_DIRECT, iid_d3d12_command_allocator(), mut al) < 0i32
+            || al == 0u64 {
+            if s == 0u64 { com_release(probe_uav) }
+            let _ = win_nvenc_release_all(move ring)
+            fail .Driver { code: -94i32 }
+        }
+        ring.slot_allocs[s] = al
+        let cb = win_create_buffer_res(dev, D3D12_HEAP_UPLOAD, NVENC_RING_SLOT_CB_BYTES, D3D12_RES_FLAG_NONE, D3D12_STATE_GENERIC_READ)
+        let cb_ptr = com_res_map_null(cb)
+        ring.slot_cbs[s] = cb
+        ring.slot_cb_ptrs[s] = cb_ptr
+        let nv12 = if s == 0u64 && ring.direct_uav_ok {
+            probe_uav
+        } else if ring.direct_uav_ok {
+            win_create_tex2d(dev, config.width, config.height, DXGI_FMT_NV12, D3D12_RES_FLAG_ALLOW_UAV)
+        } else {
+            win_create_tex2d(dev, config.width, config.height, DXGI_FMT_NV12, D3D12_RES_FLAG_NONE)
+        }
+        ring.slot_nv12[s] = nv12
+        ring.slot_nv12_state[s] = D3D12_STATE_COMMON
+        let out_b = win_create_buffer_res(dev, D3D12_HEAP_READBACK, out_cap, D3D12_RES_FLAG_NONE, D3D12_STATE_COPY_DEST)
+        ring.slot_out[s] = out_b
+        if cb == 0u64 || cb_ptr == 0u64 || nv12 == 0u64 || out_b == 0u64 {
+            let _ = win_nvenc_release_all(move ring)
+            fail .Driver { code: -94i32 }
+        }
+        let reg_in = WinNvRegister {
+            width: config.width, height: config.height, resource: nv12,
+            format: floki_gpu.NV_ENC_BUFFER_FORMAT_NV12, usage: WIN_NV_USAGE_INPUT,
+        }
+        let reg_out = WinNvRegister {
+            width: out_cap.to_u32(), height: 1u32, resource: out_b,
+            format: floki_gpu.NV_ENC_BUFFER_FORMAT_U8, usage: WIN_NV_USAGE_OUTPUT,
+        }
+        let ri_rc = FilmGpuWinNvencCalls.register_res(ring.fn_register, nv_sess, mut reg_in)
+        ring.slot_reg_in[s] = reg_in.registered
+        let ro_rc = if ri_rc == 0i32 && reg_in.registered != 0u64 {
+            FilmGpuWinNvencCalls.register_res(ring.fn_register, nv_sess, mut reg_out)
+        } else {
+            -1i32
+        }
+        ring.slot_reg_out[s] = reg_out.registered
+        if ri_rc != 0i32 || ro_rc != 0i32 || reg_in.registered == 0u64 || reg_out.registered == 0u64 {
+            let _ = win_nvenc_release_all(move ring)
+            fail .Driver { code: -95i32 }
+        }
+    }
+    if FilmGpuWinComCalls.create_cmd_list(
+        com_vtable_fn(dev, 12u64), dev, 0u32, D3D12_CMD_LIST_DIRECT, ring.slot_allocs[0], 0u64,
+        iid_d3d12_graphics_cmd_list(), mut ring.ring_cmd,
+    ) < 0i32 || ring.ring_cmd == 0u64 {
+        let _ = win_nvenc_release_all(move ring)
+        fail .Driver { code: -94i32 }
+    }
+    let _ = FilmGpuWinComCalls.cmd_close(com_vtable_fn(ring.ring_cmd, 9u64), ring.ring_cmd)
+    ring
+}
+
+/// Run the fused F5 finish pass (custom `finish_caption_nv12_uber` or built-in
+/// BT.709 NV12 shader with `InkVideoSignal` LUT on `t11`) into the next ring
+/// slot and submit directly to NVENC with `0 B` CPU RGBA readback. Retires the
+/// oldest access unit once the ring reaches capacity.
+pub fn FilmNvencRing.encode_resident(
+    mut ring: FilmNvencRing,
+    mut session: FilmGpuSession,
+    mut cache: FilmCustomPassCache,
+    request: floki_film_pass.InkEncodeRequest,
+) -> Option<floki_film_pass.InkEncodedUnit>
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    floki_film_pass.validate_encode_request(request)?
+    if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+    let .Some(handle) = dx_handle(session) else { fail .Driver { code: -1i32 } }
+    let ctx = ctx_read(handle)
+    if ctx.device != ring.owner_device { fail .Driver { code: -80i32 } }
+    if ring.tracker.poisoned || ring.tracker.flushed { fail .Scene }
+
+    let retired_unit: Option<floki_film_pass.InkEncodedUnit> = if ring.tracker.needs_retire() {
+        win_nvenc_retire_oldest(mut ring)?
+    } else {
+        .None
+    }
+
+    let pass = match request.custom_finish {
+        .Some(custom) => custom.clone(),
+        .None => default_nv12_dispatch_request(
+            ring.config.width, ring.config.height, ring.config.signal, ring.direct_uav_ok,
+        ) catch { err => fail floki_film_pass.custom_pass_ink_error(err) },
+    }
+    let use_direct_uav = win_nvenc_finish_plan(pass, ring.config.width, ring.config.height, ring.direct_uav_ok) catch {
+        err => fail floki_film_pass.custom_pass_ink_error(err)
+    }
+
+    if !pass.inputs.is_empty() && ring.last_ready_fence > 0u64 {
+        let w = win_wait_fence_value(ring.ready_fence, ring.fence_event, ring.last_ready_fence)
+        if w != 0i32 { fail .Driver { code: w } }
+    }
+
+    // Compile/fetch cached PSOs (0 compiles on steady-state frames) and upload LUT/inputs.
+    let psos: Vec<u64> = Vec.with_capacity<u64>(pass.steps.len())
+    let pso_compiles = 0u64
+    for step in pass.steps {
+        let had = cache.psos.lookup(step.kernel.digest()).is_some()
+        let pso = win_ensure_custom_pso(ctx, mut cache, step.kernel)
+        if pso == 0u64 { fail .Driver { code: -5i32 } }
+        if !had { pso_compiles += 1u64 }
+        psos.push(pso)
+    }
+    if ring.tracker.submitted > 0u32 { ring.tracker.steady_pso_compiles += pso_compiles }
+    for input in pass.inputs {
+        let reg = input.register.to_u64()
+        let need = if input.bytes.is_empty() { input.stride.to_u64() } else { input.bytes.len() }
+        let res = cache.in_bufs[reg]
+        let ptr = cache.in_ptrs[reg]
+        let cap = cache.in_caps[reg]
+        let ok = win_ensure_upload_buf_mapped(ctx.device, mut res, mut ptr, mut cap, need)
+        cache.in_bufs[reg] = res
+        cache.in_ptrs[reg] = ptr
+        cache.in_caps[reg] = cap
+        if ok == 0u64 || ptr == 0u64 { fail .Driver { code: -2i32 } }
+        if input.bytes.is_empty() {
+            FilmGpuWinMemCalls.zero_raw(ctx.fn_zero, ptr, need)
+        } else {
+            FilmGpuWinMemCalls.copy_in_u8(ctx.fn_move, ptr, input.bytes.view_of(), need)
+        }
+    }
+    let lut_uploaded = false
+    if pass.video_lut is .Some(lut) {
+        lut_uploaded = cache.lut_signal != .Some(lut.signal)
+        if win_ensure_custom_video_lut(ctx, mut cache, lut.signal) == 0u64 { fail .Driver { code: -2i32 } }
+    }
+
+    let is_keyframe = request.force_keyframe || (request.frame_index % ring.config.gop) == 0u32
+    let out_path: NvencRingOutputPath = if use_direct_uav { .DirectUav } else { .PitchedBuffer }
+    let (slot_u32, ready_val) = ring.tracker.begin_slot(request.frame_index, is_keyframe, out_path)?
+    let slot = slot_u32.to_u64()
+    let nv_layout = floki_film_pass.nv12_pitch_layout(ring.config.width, ring.config.height) catch {
+        err => {
+            ring.tracker.abort_slot(slot_u32)
+            fail floki_film_pass.custom_pass_ink_error(err)
+        }
+    }
+    if !use_direct_uav {
+        let u3 = ring.slot_u3[slot]
+        let cap = ring.slot_u3_cap[slot]
+        let st = ring.slot_u3_state[slot]
+        let ok = win_ensure_default_buf(ctx.device, mut u3, mut cap, mut st, nv_layout.total_bytes, D3D12_RES_FLAG_ALLOW_UAV)
+        ring.slot_u3[slot] = u3
+        ring.slot_u3_cap[slot] = cap
+        ring.slot_u3_state[slot] = st
+        if ok == 0u64 {
+            ring.tracker.abort_slot(slot_u32)
+            fail .Driver { code: -2i32 }
+        }
+    }
+
+    // Record F5 compute step(s) with explicit UAV barriers onto this slot's allocator.
+    let cmd = ring.ring_cmd
+    let alloc = ring.slot_allocs[slot]
+    if FilmGpuWinComCalls.alloc_reset(com_vtable_fn(alloc, 8u64), alloc) < 0i32
+        || FilmGpuWinComCalls.cmd_reset(com_vtable_fn(cmd, 10u64), cmd, alloc, 0u64) < 0i32 {
+        ring.tracker.abort_slot(slot_u32)
+        fail .Driver { code: -2i32 }
+    }
+    FilmGpuWinComCalls.cmd_set_compute_root(com_vtable_fn(cmd, 29u64), cmd, ctx.root_sig)
+    let heaps: [u64; 1] = [ring.desc_heap]
+    FilmGpuWinComCalls.cmd_set_heaps(com_vtable_fn(cmd, 28u64), cmd, 1u32, heaps)
+    if ring.ts_heap != 0u64 {
+        FilmGpuWinComCalls.cmd_end_query(com_vtable_fn(cmd, 53u64), cmd, ring.ts_heap, D3D12_QUERY_TIMESTAMP, slot_u32 * 2u32)
+    }
+
+    let fn_disp = com_vtable_fn(cmd, 14u64)
+    let dev = ctx.device
+    let heap = ring.desc_heap
+    let inc = ring.desc_inc
+    let slot_desc_base = slot_u32 * NVENC_RING_SLOT_DESCS
+    let dummy = 0u8
+    let bind_rc = 0i32
+    for si in 0u64..pass.steps.len() {
+        let step: view floki_film_pass.CustomDispatchStep = pass.steps[si]
+        let tb = slot_desc_base + si.to_u32() * 18u32
+        cbuf_write(ring.slot_cb_ptrs[slot] + si * 256u64, win_custom_cbuf(step.constants))
+        FilmGpuWinComCalls.cmd_set_pso(com_vtable_fn(cmd, 25u64), cmd, psos[si])
+        FilmGpuWinComCalls.cmd_set_compute_cbv(
+            com_vtable_fn(cmd, 37u64), cmd, 0u32, com_res_gpu_va(ring.slot_cbs[slot]) + si * 256u64,
+        )
+        let gh = com_heap_gpu_start(heap) + tb.to_u64() * inc.to_u64()
+        FilmGpuWinComCalls.cmd_set_compute_table(com_vtable_fn(cmd, 31u64), cmd, 1u32, gh)
+
+        let bb = WinBarrierBatch {}
+        for input in pass.inputs {
+            let r = input.register.to_u64()
+            let cnt = if input.bytes.is_empty() { 1u32 } else { (input.bytes.len() / input.stride.to_u64()).to_u32() }
+            win_ring_bind_srv_structured(dev, heap, inc, tb + input.register, cache.in_bufs[r], cnt, input.stride)
+        }
+        for tex in pass.textures {
+            win_flush_barriers_if_full(cmd, mut bb)
+            match tex.source {
+                .ResidentColor => {
+                    win_ring_bind_srv_tex2d(dev, heap, inc, tb + tex.register, ctx.tex_rgba, DXGI_FMT_R8G8B8A8_UNORM)
+                    win_bb_transition(mut bb, ctx.tex_rgba, mut ctx.state_rgba, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                },
+                .PlateSlot { slot: pslot } => {
+                    let pl = plate_read(ctx, pslot.to_u64())
+                    if pl.tex == 0u64 {
+                        bind_rc = -86i32
+                        break
+                    }
+                    win_ring_bind_srv_tex2d(dev, heap, inc, tb + tex.register, pl.tex, DXGI_FMT_R8G8B8A8_UNORM)
+                    win_bb_transition(mut bb, pl.tex, mut pl.state, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                    plate_write(ctx, pslot.to_u64(), pl)
+                },
+                .Depth1 => {
+                    let v = vis_read(ctx)
+                    if v.active == 0u32 || v.tex_depth1 == 0u64 {
+                        bind_rc = -85i32
+                        break
+                    }
+                    win_ring_bind_srv_tex2d(dev, heap, inc, tb + tex.register, v.tex_depth1, DXGI_FMT_R32_FLOAT)
+                    win_bb_transition(mut bb, v.tex_depth1, mut v.state_depth1, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                    vis_write(ctx, v)
+                },
+                .Thing1 => {
+                    let v = vis_read(ctx)
+                    if v.active == 0u32 || v.tex_thing1 == 0u64 {
+                        bind_rc = -85i32
+                        break
+                    }
+                    win_ring_bind_srv_tex2d(dev, heap, inc, tb + tex.register, v.tex_thing1, DXGI_FMT_R32_UINT)
+                    win_bb_transition(mut bb, v.tex_thing1, mut v.state_thing1, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                    vis_write(ctx, v)
+                },
+            }
+        }
+        if bind_rc != 0i32 { break }
+        if pass.video_lut is .Some(lut) {
+            win_ring_bind_srv_structured(dev, heap, inc, tb + lut.register, cache.lut_buf, 256u32, 4u32)
+        }
+        if use_direct_uav {
+            win_flush_barriers_if_full(cmd, mut bb)
+            win_ring_bind_uav_tex2d_plane(dev, heap, inc, tb + 13u32, ring.slot_nv12[slot], DXGI_FMT_R8_UNORM, 0u32)
+            win_ring_bind_uav_tex2d_plane(dev, heap, inc, tb + 14u32, ring.slot_nv12[slot], DXGI_FMT_R8G8_UNORM, 1u32)
+            let st = ring.slot_nv12_state[slot]
+            win_bb_transition(mut bb, ring.slot_nv12[slot], mut st, D3D12_STATE_UAV, mut dummy, false)
+            ring.slot_nv12_state[slot] = st
+        } else {
+            win_flush_barriers_if_full(cmd, mut bb)
+            win_ring_bind_uav_structured(dev, heap, inc, tb + 15u32, ring.slot_u3[slot], (nv_layout.total_bytes / 4u64).to_u32(), 4u32)
+            let st = ring.slot_u3_state[slot]
+            win_bb_transition(mut bb, ring.slot_u3[slot], mut st, D3D12_STATE_UAV, mut dummy, false)
+            ring.slot_u3_state[slot] = st
+        }
+        win_bb_flush(cmd, mut bb)
+        if si > 0u64 {
+            if use_direct_uav { win_uav_barrier(cmd, ring.slot_nv12[slot]) } else { win_uav_barrier(cmd, ring.slot_u3[slot]) }
+        }
+        FilmGpuWinComCalls.cmd_dispatch(fn_disp, cmd, step.groups_x, step.groups_y, step.groups_z)
+    }
+
+    if bind_rc != 0i32 {
+        let _ = FilmGpuWinComCalls.cmd_close(com_vtable_fn(cmd, 9u64), cmd)
+        ctx_write(handle, ctx)
+        ring.tracker.abort_slot(slot_u32)
+        fail .Driver { code: bind_rc }
+    }
+
+    // If pitched u3 buffer path was used, copy Y and UV planes in VRAM to slot_nv12.
+    if !use_direct_uav {
+        let u3_st = ring.slot_u3_state[slot]
+        let nv_st = ring.slot_nv12_state[slot]
+        win_transition_res(cmd, ring.slot_u3[slot], mut u3_st, D3D12_STATE_COPY_SRC)
+        win_transition_res(cmd, ring.slot_nv12[slot], mut nv_st, D3D12_STATE_COPY_DEST)
+        ring.slot_u3_state[slot] = u3_st
+        ring.slot_nv12_state[slot] = nv_st
+        let fn_copy = com_vtable_fn(cmd, 16u64)
+        let y_src = WinTexCopyLoc {
+            resource: ring.slot_u3[slot], kind: D3D12_COPY_PLACED, offset_or_sub: 0u64,
+            format: DXGI_FMT_R8_UNORM, width: ring.config.width, height: ring.config.height,
+            depth: 1u32, row_pitch: nv_layout.row_pitch,
+        }
+        let y_dst = WinTexCopyLoc { resource: ring.slot_nv12[slot], kind: D3D12_COPY_SUBRESOURCE, offset_or_sub: 0u64 }
+        FilmGpuWinComCalls.cmd_copy_tex_region_full(fn_copy, cmd, y_dst, 0u32, 0u32, 0u32, y_src, 0u64)
+        let uv_src = WinTexCopyLoc {
+            resource: ring.slot_u3[slot], kind: D3D12_COPY_PLACED, offset_or_sub: nv_layout.uv_offset.to_u64(),
+            format: DXGI_FMT_R8G8_UNORM, width: ring.config.width / 2u32, height: ring.config.height / 2u32,
+            depth: 1u32, row_pitch: nv_layout.row_pitch,
+        }
+        let uv_dst = WinTexCopyLoc { resource: ring.slot_nv12[slot], kind: D3D12_COPY_SUBRESOURCE, offset_or_sub: 1u64 }
+        FilmGpuWinComCalls.cmd_copy_tex_region_full(fn_copy, cmd, uv_dst, 0u32, 0u32, 0u32, uv_src, 0u64)
+    }
+
+    let nv_end = ring.slot_nv12_state[slot]
+    win_transition_res(cmd, ring.slot_nv12[slot], mut nv_end, D3D12_STATE_COMMON)
+    ring.slot_nv12_state[slot] = nv_end
+    if ring.ts_heap != 0u64 && ring.ts_rb != 0u64 {
+        let q_start = slot_u32 * 2u32
+        FilmGpuWinComCalls.cmd_end_query(com_vtable_fn(cmd, 53u64), cmd, ring.ts_heap, D3D12_QUERY_TIMESTAMP, q_start + 1u32)
+        FilmGpuWinComCalls.cmd_resolve_query(
+            com_vtable_fn(cmd, 54u64), cmd, ring.ts_heap, D3D12_QUERY_TIMESTAMP, q_start, 2u32, ring.ts_rb, q_start.to_u64() * 8u64,
+        )
+    }
+    ctx_write(handle, ctx)
+
+    let sub_t0 = std.perf.now_ns()
+    if FilmGpuWinComCalls.cmd_close(com_vtable_fn(cmd, 9u64), cmd) < 0i32 {
+        ring.tracker.abort_slot(slot_u32)
+        fail .Driver { code: -3i32 }
+    }
+    let lists: [u64; 1] = [cmd]
+    FilmGpuWinComCalls.queue_exec(com_vtable_fn(ctx.queue, 10u64), ctx.queue, 1u32, lists)
+    if FilmGpuWinComCalls.queue_signal(com_vtable_fn(ctx.queue, 14u64), ctx.queue, ring.ready_fence, ready_val) < 0i32 {
+        ring.tracker.abort_slot(slot_u32)
+        fail .Driver { code: WIN_ERR_FENCE_SIGNAL }
+    }
+    ring.last_ready_fence = ready_val
+    ring.tracker.f5_dispatches += pass.steps.len()
+
+    // Map NVENC input/output handles and submit asynchronous picture with GPU fence sync.
+    let map_in = WinNvMap { registered: ring.slot_reg_in[slot] }
+    let map_out = WinNvMap { registered: ring.slot_reg_out[slot] }
+    let mi_rc = FilmGpuWinNvencCalls.map_res(ring.fn_map, ring.nv_session, mut map_in)
+    ring.slot_map_in[slot] = map_in.mapped
+    let mo_rc = if mi_rc == 0i32 && map_in.mapped != 0u64 {
+        FilmGpuWinNvencCalls.map_res(ring.fn_map, ring.nv_session, mut map_out)
+    } else {
+        -1i32
+    }
+    ring.slot_map_out[slot] = map_out.mapped
+    if mi_rc != 0i32 || mo_rc != 0i32 || map_in.mapped == 0u64 || map_out.mapped == 0u64 {
+        win_nvenc_unmap_slot(mut ring, slot)
+        ring.tracker.abort_slot(slot_u32)
+        fail .Driver { code: -96i32 }
+    }
+    let in_wrap = win_ring_wrapper_addr(ring.wrappers_mem, slot, false)
+    let out_wrap = win_ring_wrapper_addr(ring.wrappers_mem, slot, true)
+    let done_val = ring.tracker.submitted.to_u64() + 1u64
+    win_nv_resource_write(in_wrap, WinNvResource {
+        mapped: map_in.mapped,
+        point: WinNvPoint { fence: ring.ready_fence, wait: ready_val, flags: floki_gpu.NV_ENC_FENCE_POINT_D3D12_WAIT },
+    })
+    win_nv_resource_write(out_wrap, WinNvResource {
+        mapped: map_out.mapped,
+        point: WinNvPoint { fence: ring.done_fence, signal: done_val, flags: floki_gpu.NV_ENC_FENCE_POINT_D3D12_SIGNAL },
+    })
+    let pic = WinNvPicture {
+        width: ring.config.width, height: ring.config.height,
+        flags: if is_keyframe { WIN_NV_PIC_FLAG_IDR } else { 0u32 },
+        index: request.frame_index, pts: request.frame_index.to_u64(), duration: 1u64,
+        input: in_wrap, output: out_wrap,
+        format: floki_gpu.NV_ENC_BUFFER_FORMAT_NV12, structure: 1u32,
+    }
+    let enc_rc = FilmGpuWinNvencCalls.encode_pic(ring.fn_encode, ring.nv_session, mut pic)
+    if enc_rc != 0i32 && enc_rc != WIN_NV_ERR_NEED_MORE {
+        win_nvenc_unmap_slot(mut ring, slot)
+        ring.tracker.abort_slot(slot_u32)
+        fail .Driver { code: enc_rc }
+    }
+    let _ = ring.tracker.mark_submitted(slot_u32)?
+    let sub_t1 = std.perf.now_ns()
+    let submit_ns = if sub_t1 >= sub_t0 { sub_t1 - sub_t0 } else { 0u64 }
+    let (f5_stage, f4_stage) = win_nvenc_stage_telemetry(
+        pass, ring.config.width, ring.config.height, 0u64, submit_ns, 0u64,
+        lut_uploaded, pso_compiles, 0u64, ring.config.codec,
+    )
+    ring.stages.push(move f5_stage)
+    ring.stages.push(move f4_stage)
+    move retired_unit
+}
+
+/// Send NVENC EOS once and retire the next in-flight Annex-B access unit (`.None` when drained).
+pub fn FilmNvencRing.flush_next(mut ring: FilmNvencRing) -> Option<floki_film_pass.InkEncodedUnit>
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+    if !ring.eos_sent {
+        ring.tracker.begin_flush()
+        let eos = WinNvPicture { flags: WIN_NV_PIC_FLAG_EOS }
+        let rc = FilmGpuWinNvencCalls.encode_pic(ring.fn_encode, ring.nv_session, mut eos)
+        ring.eos_sent = true
+        if rc != 0i32 {
+            ring.tracker.poison()
+            ring.retained_on_error = true
+            fail .Driver { code: rc }
+        }
+    }
+    win_nvenc_retire_oldest(mut ring)?
+}
+
+/// Return the accumulated per-stage F5 and F4 roofline telemetry recorded by `ring`.
+pub fn FilmNvencRing.roofline_stages(ring: FilmNvencRing) -> Vec<floki_film_pass.StageTelemetry> {
+    let out: Vec<floki_film_pass.StageTelemetry> = Vec.with_capacity<floki_film_pass.StageTelemetry>(ring.stages.len())
+    for s in ring.stages { out.push(s.clone()) }
+    out
+}
+
+/// Build a complete `FrameRooflineReport` verifying `0 B` CPU RGBA readback.
+pub fn FilmNvencRing.roofline_report(
+    ring: FilmNvencRing, hardware: floki_film_pass.HardwareRoofline,
+) -> floki_film_pass.FrameRooflineReport {
+    floki_film_pass.FrameRooflineReport {
+        hardware,
+        width: ring.config.width,
+        height: ring.config.height,
+        direct_encode: true,
+        cpu_rgba_readback_bytes: ring.tracker.cpu_rgba_readback_bytes,
+        stages: ring.roofline_stages(),
+    }
+}
+
+/// Drain any remaining in-flight frames and release every NVENC and D3D12 resource.
+pub fn FilmNvencRing.close(move ring: FilmNvencRing) needs { std.Unsafe, FilmGpuHost } {
+    FilmNvencRing.close_checked(move ring) ?? ()
+}
+
+/// Drain any remaining frames, release all resources, and propagate teardown faults.
+pub fn FilmNvencRing.close_checked(move ring: FilmNvencRing) -> ()
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    let drain_err: Option<floki_film_pass.InkError> = .None
+    if std.os.target() is .Windows {
+        while !ring.tracker.poisoned && ring.tracker.in_flight() > 0u32 {
+            match try ring.flush_next() {
+                .Ok(.Some(_)) => {},
+                .Ok(.None) => break,
+                .Err(err) => {
+                    if drain_err.is_none() { drain_err = .Some(err) }
+                    break
+                },
+            }
+        }
+    }
+    let rel_rc = win_nvenc_release_all(move ring)
+    if drain_err is .Some(err) { fail err }
+    if rel_rc != 0i32 { fail .Driver { code: rel_rc } }
+}
