@@ -1226,6 +1226,7 @@ Structured JSON error responses include an additive, deterministic `"fix"` strin
 - `floki session` and MCP `tools/call` `SessionReply` rejections (optional top-level `"fix"` field, omitted when `ok` is `true`)
 - MCP JSON-RPC 2.0 protocol errors (`error.data.fix`)
 - `floki candidate-plan` / `floki audit-candidate` preflight failures (`"fix"` beside `"holds"`)
+- `floki check-arch` architecture parity failures (`{"ok":false,"code":...,"message":...,"fix":...}`)
 - `floki help <unknown> --json` errors (`"fix"` beside `"available"`)
 
 ## Check elastic recovery
@@ -1260,7 +1261,7 @@ The [first shot](first_shot_tests.blood) in the root guide runs as a CPU test. I
 
 The [three animated loops](../../docs/showcase.md#continuous-loops) each have an exact WebP path and Git blob pin. To replace one, inspect the decoded 4K master and the preview across frame 79 into frame 0, verify all 80 pictures and the endless repeat setting, then compare `git hash-object -- docs/assets/floki-signal.webp` with the corresponding entry in [the source inventory](source_audit.blood). Use the matching filename for each film. The audit rejects swapped pins and unknown paths. Apply the same review to all 60 frames of each [physics study](../../docs/showcase.md#physics-studies), including the start of the next trial.
 
-The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
+The four [Helio previews](../../docs/helio.md), the three [film study stills](../../docs/film-studies.md) ([Spindrift](../../docs/assets/spindrift.png), [Cinder](../../docs/assets/cinder.png), and [Patina](../../docs/assets/patina.png)), and the [dark](../../docs/assets/floki-dark.svg) and [light](../../docs/assets/floki-light.svg) Floki wordmarks count as metadata. Each image has a separate path and Git blob pin. The audit rejects replacement bytes, swapped themes, and unrecognized images. It also recognizes the [canonical architecture reference](../../ARCHITECTURE.md), [code of conduct](../../CODE_OF_CONDUCT.md), [security policy](../../.github/SECURITY.md), and the [Floki agent skill](../../skills/floki/SKILL.md) at their published paths.
 
 ### Source standards
 
@@ -1345,9 +1346,12 @@ Run these commands from the workspace root after fetching the locked dependencie
 blood --frozen check
 blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-dag map.json
+./floki check-arch
 ```
 
 Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 50 packages, 40 with `caps: []`, and 213 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
+
+`floki check-arch [ROOT]` ([arch/audit.blood](arch/audit.blood)) parses the canonical `Package | Path | Layer | Caps | Deps` table in [ARCHITECTURE.md](../../ARCHITECTURE.md) and checks it with zero drift against `workspace.blood`, every `pkg/*/package.blood` capability declaration, and `dag_grants()` in [manifest/grants.blood](manifest/grants.blood) (shared with [dag.blood](dag.blood)). It enforces exact package bijection, Layer 0-4 empty-capability isolation, exact capability and workspace dependency set equality, and strict topological layer order with zero upward layer dependencies. On success it exits 0 with a JSON report (`ok`, `packages`, `pure_caps_empty`, `host_packages`, `grants`, `layers`, `layer_counts`). On drift it exits 1 with a structured JSON error (`ok: false`, `code`, `message`, and a deterministic `fix` hint). Invalid arguments exit 2.
 
 ## Build the Vulkan frame shader
 
