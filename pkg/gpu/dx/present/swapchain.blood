@@ -1,0 +1,529 @@
+/// Zero-stall 2-3 frames-in-flight DXGI Flip-Model swapchain (`IDXGISwapChain3`)
+/// with monotonic `ID3D12Fence` pacing, `ID3D12CommandAllocator` ring, clean
+/// backbuffer release on resize, and `DXGI_ERROR_DEVICE_REMOVED` recovery.
+namespace floki_gpu
+
+pub const DX_PRESENT_FRAME_RING: u32 = 3
+priv const DX_PRESENT_WAIT_TIMEOUT: u32 = 258
+priv const DX_PRESENT_MAX_EXTENT: u32 = 8192
+
+@derive(Copy, Eq)
+pub struct DxSwapchainConfig {
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    pub buffer_count: u32 = 3
+    pub allow_tearing: bool = true
+    pub hdr10: bool = false
+    pub max_frame_latency: u32 = 2
+    pub fence_timeout_ms: u32 = 5000
+}
+
+pub fn DxSwapchainConfig.validate(config: DxSwapchainConfig) fails { DxPresentFault } {
+    if config.width == 0 || config.width > DX_PRESENT_MAX_EXTENT {
+        fail .InvalidConfig { field: "swapchain.width" }
+    }
+    if config.height == 0 || config.height > DX_PRESENT_MAX_EXTENT {
+        fail .InvalidConfig { field: "swapchain.height" }
+    }
+    if config.buffer_count < 2 || config.buffer_count > 3 {
+        fail .InvalidConfig { field: "swapchain.buffer_count" }
+    }
+    if config.max_frame_latency < 1 || config.max_frame_latency > 2 {
+        fail .InvalidConfig { field: "swapchain.max_frame_latency" }
+    }
+    if config.fence_timeout_ms == 0 || config.fence_timeout_ms > 60000 {
+        fail .InvalidConfig { field: "swapchain.fence_timeout_ms" }
+    }
+}
+
+/// Zero-alloc creation flags computation matching DXGI Flip-Model legality.
+pub fn dx_swapchain_creation_flags(config: DxSwapchainConfig, tearing_supported: bool) -> u32 {
+    let flags = DXGI_SWAP_FLAG_WAITABLE
+    if config.allow_tearing && tearing_supported { flags | DXGI_SWAP_FLAG_ALLOW_TEARING } else { flags }
+}
+
+/// Zero-alloc Present flags: `ALLOW_TEARING` is legal strictly when `sync_interval == 0`.
+pub fn dx_swapchain_present_flags(sync_interval: u32, tearing_active: bool) -> u32 {
+    if sync_interval == 0 && tearing_active { DXGI_PRESENT_TEARING_FLAG } else { 0 }
+}
+
+/// Zero-alloc ring index advance across `N = 3` in-flight command allocator slots.
+pub fn dx_swapchain_next_slot(current: u32, ring_len: u32) -> u32 {
+    if ring_len == 0 { return 0 }
+    (current + 1) % ring_len
+}
+
+/// Zero-alloc fence wait check: returns `.Some(target)` only when GPU lags behind slot reuse.
+pub fn dx_swapchain_slot_wait_target(slot_fence: u64, completed: u64) -> Option<u64> {
+    if slot_fence > 0 && completed < slot_fence { .Some(slot_fence) } else { .None }
+}
+
+/// Deterministic swapchain pacing, resize, and device-lost state machine.
+pub struct DxSwapchainState {
+    pub config: DxSwapchainConfig
+    pub tearing_active: bool = false
+    pub creation_flags: u32 = DXGI_SWAP_FLAG_WAITABLE
+    pub format: u32 = DX_FMT_RGBA8_UNORM
+    pub color_space: u32 = DXGI_COLOR_SPACE_SRGB
+    pub slot_fences: [u64; 3] = [0; 3]
+    pub next_fence_value: u64 = 1
+    pub completed_fence: u64 = 0
+    pub current_slot: u32 = 0
+    pub current_backbuffer: u32 = 0
+    pub backbuffer_refs_live: u32 = 0
+    pub resize_count: u64 = 0
+    pub present_count: u64 = 0
+    pub device_lost_reason: Option<i32> = .None
+}
+
+pub fn DxSwapchainState.new(config: DxSwapchainConfig, tearing_supported: bool)
+    -> DxSwapchainState fails { DxPresentFault } {
+    config.validate()?
+    let tearing_active = config.allow_tearing && tearing_supported
+    let creation_flags = dx_swapchain_creation_flags(config, tearing_supported)
+    let format = if config.hdr10 { DX_FMT_R10G10B10A2_UNORM } else { DX_FMT_RGBA8_UNORM }
+    let color_space = if config.hdr10 { DXGI_COLOR_SPACE_HDR10 } else { DXGI_COLOR_SPACE_SRGB }
+    DxSwapchainState {
+        config,
+        tearing_active,
+        creation_flags,
+        format,
+        color_space,
+        backbuffer_refs_live: config.buffer_count,
+    }
+}
+
+pub fn DxSwapchainState.desc1(st: DxSwapchainState) -> DxSwapChainDesc1 {
+    DxSwapChainDesc1 {
+        width: st.config.width,
+        height: st.config.height,
+        format: st.format,
+        buffer_count: st.config.buffer_count,
+        swap_effect: DXGI_SWAP_FLIP_DISCARD,
+        flags: st.creation_flags,
+    }
+}
+
+pub fn DxSwapchainState.max_submitted_fence(st: DxSwapchainState) -> u64 {
+    let hi = st.slot_fences[0]
+    if st.slot_fences[1] > hi { hi = st.slot_fences[1] }
+    if st.slot_fences[2] > hi { hi = st.slot_fences[2] }
+    hi
+}
+
+pub fn DxSwapchainState.mark_device_lost(mut st: DxSwapchainState, reason: i32) {
+    st.device_lost_reason = .Some(reason)
+}
+
+pub fn DxSwapchainState.record_present(
+    mut st: DxSwapchainState, sync_interval: u32,
+) -> (u32, u64) fails { DxPresentFault } {
+    if st.device_lost_reason is .Some(reason) { fail .DeviceRemoved { reason } }
+    if st.backbuffer_refs_live != st.config.buffer_count {
+        fail .InvalidConfig { field: "swapchain.backbuffer_refs" }
+    }
+    let flags = dx_swapchain_present_flags(sync_interval, st.tearing_active)
+    let fence_val = st.next_fence_value
+    st.next_fence_value += 1
+    st.slot_fences[st.current_slot.to_u64()] = fence_val
+    st.current_slot = dx_swapchain_next_slot(st.current_slot, DX_PRESENT_FRAME_RING)
+    st.present_count += 1
+    (flags, fence_val)
+}
+
+pub fn DxSwapchainState.release_backbuffers_for_resize(mut st: DxSwapchainState) fails { DxPresentFault } {
+    if st.device_lost_reason is .Some(reason) { fail .DeviceRemoved { reason } }
+    let max_fence = st.max_submitted_fence()
+    if st.completed_fence < max_fence {
+        fail .InvalidConfig { field: "swapchain.resize_before_flush" }
+    }
+    st.backbuffer_refs_live = 0
+}
+
+pub fn DxSwapchainState.apply_resize(
+    mut st: DxSwapchainState, width: u32, height: u32,
+) -> u32 fails { DxPresentFault } {
+    if st.device_lost_reason is .Some(reason) { fail .DeviceRemoved { reason } }
+    if width == 0 || width > DX_PRESENT_MAX_EXTENT || height == 0 || height > DX_PRESENT_MAX_EXTENT {
+        fail .InvalidConfig { field: "swapchain.resize_extent" }
+    }
+    if st.backbuffer_refs_live != 0 {
+        fail .InvalidConfig { field: "swapchain.live_backbuffers_before_resize" }
+    }
+    st.config.width = width
+    st.config.height = height
+    st.backbuffer_refs_live = st.config.buffer_count
+    st.current_backbuffer = 0
+    st.resize_count += 1
+    st.creation_flags
+}
+
+/// Active frame resources returned by `DxFlipSwapchain.acquire_frame`.
+@derive(Copy, Eq)
+pub struct DxSwapchainFrame {
+    pub slot_index: u32
+    pub backbuffer_index: u32
+    pub allocator: u64
+    pub backbuffer: u64
+    pub rtv_cpu_handle: u64
+    pub width: u32
+    pub height: u32
+}
+
+/// Live Win64 DXGI Flip-Model swapchain owning backbuffers, RTV heap, 3-frame
+/// command allocator ring, monotonic fence, and waitable latency object.
+pub linear struct DxFlipSwapchain {
+    pub state: DxSwapchainState
+    priv swapchain3: u64
+    priv waitable_handle: u64
+    priv rtv_heap: u64
+    priv rtv_stride: u32
+    priv rtv_cpu_start: u64
+    priv backbuffers: Vec<u64>
+    priv allocators: Vec<u64>
+    priv fence: u64
+    priv fence_event: u64
+    priv wait_one_fp: u64
+    priv close_handle_fp: u64
+}
+
+priv fn dx_check_device_hr(
+    device: u64, step: DxPresentStep, hr: i32,
+) needs { std.Unsafe, DxQueryCalls } fails { DxPresentFault } {
+    if hr >= 0 { return }
+    if dx_is_device_lost_hr(hr) {
+        let reason_fp = dx_present_slot(device, .Device, DX_SLOT_DEVICE_REMOVED_REASON) catch {
+            _ => fail .DeviceRemoved { reason: hr },
+        }
+        let reason = DxQueryCalls.removed(reason_fp, device)
+        fail .DeviceRemoved { reason: if reason < 0 { reason } else { hr } }
+    }
+    fail .HResult { step, code: hr }
+}
+
+priv fn dx_wait_fence_value(
+    device: u64, fence: u64, event: u64, target: u64, wait_one_fp: u64, timeout_ms: u32,
+) -> u64 needs { std.Unsafe, DxQueryCalls } fails { DxPresentFault } {
+    let completed_fp = dx_present_slot(fence, .Fence, 8)?
+    let completed = DxQueryCalls.completed(completed_fp, fence)
+    if completed == std.u64.MAX {
+        let reason_fp = dx_present_slot(device, .Device, DX_SLOT_DEVICE_REMOVED_REASON)?
+        fail .DeviceRemoved { reason: DxQueryCalls.removed(reason_fp, device) }
+    }
+    if target == 0 || completed >= target { return completed }
+    let reg_fp = dx_present_slot(fence, .Fence, 9)?
+    let hr = DxQueryCalls.register_event(reg_fp, fence, target, event)
+    dx_check_device_hr(device, .Fence, hr)?
+    let wait_res = DxQueryCalls.wait_one(wait_one_fp, event, timeout_ms)
+    let after = DxQueryCalls.completed(completed_fp, fence)
+    if after == std.u64.MAX {
+        let reason_fp = dx_present_slot(device, .Device, DX_SLOT_DEVICE_REMOVED_REASON)?
+        fail .DeviceRemoved { reason: DxQueryCalls.removed(reason_fp, device) }
+    }
+    if wait_res == DX_PRESENT_WAIT_TIMEOUT && after < target { fail .Timeout }
+    if wait_res != 0 && after < target { fail .HResult { step: .Fence, code: -1 } }
+    after
+}
+
+priv fn dx_acquire_backbuffers_and_rtvs(
+    device: u64, swapchain3: u64, buffer_count: u32, rtv_cpu_start: u64, rtv_stride: u32,
+) -> Vec<u64> needs { std.Unsafe, DxComCalls, DxQueryCalls, DxPresentCalls } fails { DxPresentFault } {
+    let get_buf_fp = dx_present_slot(swapchain3, .Backbuffer, DX_SLOT_SWAPCHAIN_GET_BUFFER)?
+    let create_rtv_fp = dx_present_slot(device, .Backbuffer, DX_SLOT_DEVICE_CREATE_RTV)?
+    let res_iid = dx_query_resource_iid()
+    let bufs = Vec.with_capacity<u64>(buffer_count.to_u64())
+    for i in 0..buffer_count {
+        let raw: u64 = 0
+        let hr = DxPresentCalls.swapchain_get_buffer(get_buf_fp, swapchain3, i, res_iid, mut raw)
+        if hr < 0 || raw == 0 {
+            for prev in bufs { dx_present_release(prev) }
+            dx_check_device_hr(device, .Backbuffer, hr)?
+            fail .BadComObject { step: .Backbuffer }
+        }
+        let handle = rtv_cpu_start + i.to_u64() * rtv_stride.to_u64()
+        DxPresentCalls.create_rtv_default(create_rtv_fp, device, raw, 0, handle)
+        bufs.push(raw)
+    }
+    move bufs
+}
+
+/// Create a Flip-Model `IDXGISwapChain3` bound to `hwnd` and `queue`.
+pub fn DxFlipSwapchain.create(
+    factory: u64, device: u64, queue: u64, hwnd: u64, config: DxSwapchainConfig, kernel32: u64,
+) -> DxFlipSwapchain
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxPresentCalls }
+    fails { DxPresentFault } {
+    if !win_is_x64() { fail .UnsupportedHost }
+    if !dx_present_abi_matches() { fail .AbiMismatch }
+    if hwnd == 0 { fail .InvalidConfig { field: "swapchain.hwnd" } }
+
+    let create_ev_fp = win_lookup(kernel32, c"CreateEventW") catch {
+        _ => fail .Export { name: "CreateEventW", code: 127 },
+    }
+    let wait_one_fp = win_lookup(kernel32, c"WaitForSingleObject") catch {
+        _ => fail .Export { name: "WaitForSingleObject", code: 127 },
+    }
+    let close_handle_fp = win_lookup(kernel32, c"CloseHandle") catch {
+        _ => fail .Export { name: "CloseHandle", code: 127 },
+    }
+
+    // Query optional IDXGIFactory5 tearing capability cleanly.
+    let tearing_supported = false
+    let factory5: u64 = 0
+    let qi_fp = dx_present_slot(factory, .Factory, 0)?
+    if DxComCalls.query(qi_fp, factory, dx_present_factory5_iid(), mut factory5) >= 0 && factory5 != 0 {
+        if (try dx_present_slot(factory5, .Factory, DX_SLOT_FACTORY5_CHECK_FEATURE)) is .Ok(chk_fp) {
+            let allow: i32 = 0
+            if DxPresentCalls.check_dxgi_feature(chk_fp, factory5, DXGI_FEATURE_ALLOW_TEARING, mut allow, 4) >= 0 {
+                tearing_supported = allow != 0
+            }
+        }
+        dx_present_release(factory5)
+    }
+
+    let state = DxSwapchainState.new(config, tearing_supported)?
+    let factory2: u64 = 0
+    dx_present_hr(.Factory, DxComCalls.query(qi_fp, factory, dx_present_factory2_iid(), mut factory2))?
+    if factory2 == 0 { fail .BadComObject { step: .Factory } }
+    defer dx_present_release(factory2)
+
+    let sc1: u64 = 0
+    let create_sc_fp = dx_present_slot(factory2, .Swapchain, DX_SLOT_FACTORY2_CREATE_SWAPCHAIN_HWND)?
+    let desc = state.desc1()
+    dx_check_device_hr(
+        device, .Swapchain,
+        DxPresentCalls.create_swapchain_hwnd(create_sc_fp, factory2, queue, hwnd, desc, 0, 0, mut sc1),
+    )?
+    if sc1 == 0 { fail .BadComObject { step: .Swapchain } }
+    defer dx_present_release(sc1)
+
+    let sc3: u64 = 0
+    let sc_qi_fp = dx_present_slot(sc1, .Swapchain, 0)?
+    dx_present_hr(.Swapchain, DxComCalls.query(sc_qi_fp, sc1, dx_present_swapchain3_iid(), mut sc3))?
+    if sc3 == 0 { fail .BadComObject { step: .Swapchain } }
+    errdefer dx_present_release(sc3)
+
+    let lat_fp = dx_present_slot(sc3, .Swapchain, DX_SLOT_SWAPCHAIN2_SET_MAX_LATENCY)?
+    dx_present_hr(.Swapchain, DxPresentCalls.swapchain_set_latency(lat_fp, sc3, config.max_frame_latency))?
+    let waitable_fp = dx_present_slot(sc3, .Swapchain, DX_SLOT_SWAPCHAIN2_GET_WAITABLE)?
+    let waitable_handle = DxPresentCalls.swapchain_waitable(waitable_fp, sc3)
+    if waitable_handle == 0 { fail .BadComObject { step: .Swapchain } }
+    errdefer { let _ = DxQueryCalls.close_event(close_handle_fp, waitable_handle) }
+
+    if config.hdr10 {
+        let cs_fp = dx_present_slot(sc3, .Swapchain, DX_SLOT_SWAPCHAIN3_SET_COLOR_SPACE)?
+        let _ = DxPresentCalls.swapchain_color_space(cs_fp, sc3, DXGI_COLOR_SPACE_HDR10)
+    }
+
+    let rtv_heap: u64 = 0
+    let dheap_desc = DxDescHeapDesc { kind: DX_DHEAP_RTV, count: config.buffer_count }
+    dx_present_hr(
+        .DescHeap,
+        DxPresentCalls.create_desc_heap(
+            dx_present_slot(device, .DescHeap, DX_SLOT_DEVICE_CREATE_DESC_HEAP)?,
+            device, dheap_desc, dx_present_desc_heap_iid(), mut rtv_heap,
+        ),
+    )?
+    if rtv_heap == 0 { fail .BadComObject { step: .DescHeap } }
+    errdefer dx_present_release(rtv_heap)
+
+    let rtv_stride = DxPresentCalls.desc_increment(
+        dx_present_slot(device, .DescHeap, DX_SLOT_DEVICE_DESC_INC)?, device, DX_DHEAP_RTV,
+    )
+    let rtv_cpu_start: u64 = 0
+    let _ = DxPresentCalls.dheap_start(
+        dx_present_slot(rtv_heap, .DescHeap, DX_SLOT_DHEAP_CPU_START)?, rtv_heap, mut rtv_cpu_start,
+    )
+    let backbuffers = dx_acquire_backbuffers_and_rtvs(
+        device, sc3, config.buffer_count, rtv_cpu_start, rtv_stride,
+    )?
+
+    let allocators = Vec.with_capacity<u64>(DX_PRESENT_FRAME_RING.to_u64())
+    let alloc_fp = dx_present_slot(device, .Allocator, 9) catch {
+        err => { dx_present_release_slice(backbuffers.view_of()); fail err },
+    }
+    let alloc_iid = dx_query_allocator_iid()
+    for _ in 0..DX_PRESENT_FRAME_RING {
+        let raw_alloc: u64 = 0
+        let hr = DxQueryCalls.allocator(alloc_fp, device, 0, alloc_iid, mut raw_alloc)
+        if hr < 0 || raw_alloc == 0 {
+            dx_present_release_slice(allocators.view_of())
+            dx_present_release_slice(backbuffers.view_of())
+            dx_present_hr(.Allocator, hr)?
+            fail .BadComObject { step: .Allocator }
+        }
+        allocators.push(raw_alloc)
+    }
+
+    let fence: u64 = 0
+    let fence_res: Result<(), DxPresentFault> = try {
+        dx_present_hr(
+            .Fence,
+            DxQueryCalls.fence(dx_present_slot(device, .Fence, 36)?, device, 0, 0, dx_query_fence_iid(), mut fence),
+        )?
+        if fence == 0 { fail .BadComObject { step: .Fence } }
+    }
+    if fence_res is .Err(err) {
+        dx_present_release_slice(allocators.view_of())
+        dx_present_release_slice(backbuffers.view_of())
+        fail err
+    }
+
+    let fence_event = DxQueryCalls.create_event(create_ev_fp, 0, 0, 0, 0)
+    if fence_event == 0 {
+        dx_present_release(fence)
+        dx_present_release_slice(allocators.view_of())
+        dx_present_release_slice(backbuffers.view_of())
+        fail .BadComObject { step: .Event }
+    }
+
+    DxFlipSwapchain {
+        state: move state,
+        swapchain3: sc3,
+        waitable_handle,
+        rtv_heap,
+        rtv_stride,
+        rtv_cpu_start,
+        backbuffers: move backbuffers,
+        allocators: move allocators,
+        fence,
+        fence_event,
+        wait_one_fp,
+        close_handle_fp,
+    }
+}
+
+/// Wait on the frame-latency waitable object and slot fence (zero CPU spin),
+/// reset the slot command allocator, and return the active backbuffer handle.
+pub fn DxFlipSwapchain.acquire_frame(mut sc: DxFlipSwapchain, device: u64)
+    -> DxSwapchainFrame needs { std.Unsafe, DxQueryCalls, DxFrameCalls, DxPresentCalls } fails { DxPresentFault } {
+    if sc.state.device_lost_reason is .Some(reason) { fail .DeviceRemoved { reason } }
+    let _ = DxQueryCalls.wait_one(sc.wait_one_fp, sc.waitable_handle, sc.state.config.fence_timeout_ms)
+    let slot = sc.state.current_slot
+    let target = sc.state.slot_fences[slot.to_u64()]
+    if dx_swapchain_slot_wait_target(target, sc.state.completed_fence) is .Some(wait_val) {
+        let completed = dx_wait_fence_value(
+            device, sc.fence, sc.fence_event, wait_val, sc.wait_one_fp, sc.state.config.fence_timeout_ms,
+        ) catch {
+            DxPresentFault.DeviceRemoved { reason } => {
+                sc.state.mark_device_lost(reason)
+                fail .DeviceRemoved { reason }
+            },
+            err => fail err,
+        }
+        sc.state.completed_fence = completed
+    }
+    let idx_fp = dx_present_slot(sc.swapchain3, .Swapchain, DX_SLOT_SWAPCHAIN3_CURRENT_BACKBUFFER)?
+    let bb_idx = DxPresentCalls.swapchain_backbuffer_index(idx_fp, sc.swapchain3)
+    if bb_idx.to_u64() >= sc.backbuffers.len() { fail .BadComObject { step: .Backbuffer } }
+    sc.state.current_backbuffer = bb_idx
+    let allocator = sc.allocators[slot.to_u64()]
+    let reset_fp = dx_present_slot(allocator, .Allocator, 8)?
+    dx_check_device_hr(device, .Allocator, DxFrameCalls.reset_allocator(reset_fp, allocator))?
+    DxSwapchainFrame {
+        slot_index: slot,
+        backbuffer_index: bb_idx,
+        allocator,
+        backbuffer: sc.backbuffers[bb_idx.to_u64()],
+        rtv_cpu_handle: sc.rtv_cpu_start + bb_idx.to_u64() * sc.rtv_stride.to_u64(),
+        width: sc.state.config.width,
+        height: sc.state.config.height,
+    }
+}
+
+/// Present the active backbuffer and signal the monotonic per-slot fence.
+pub fn DxFlipSwapchain.present_and_signal(
+    mut sc: DxFlipSwapchain, device: u64, queue: u64, sync_interval: u32,
+) -> u64 needs { std.Unsafe, DxQueryCalls, DxPresentCalls } fails { DxPresentFault } {
+    let (flags, fence_val) = sc.state.record_present(sync_interval)?
+    let present_fp = dx_present_slot(sc.swapchain3, .Present, DX_SLOT_SWAPCHAIN_PRESENT)?
+    let hr = DxPresentCalls.swapchain_present(present_fp, sc.swapchain3, sync_interval, flags)
+    dx_check_device_hr(device, .Present, hr) catch {
+        DxPresentFault.DeviceRemoved { reason } => {
+            sc.state.mark_device_lost(reason)
+            fail .DeviceRemoved { reason }
+        },
+        err => fail err,
+    }
+    let sig_fp = dx_present_slot(queue, .Queue, DX_SLOT_QUEUE_SIGNAL)?
+    let sig_hr = DxQueryCalls.signal(sig_fp, queue, sc.fence, fence_val)
+    dx_check_device_hr(device, .Queue, sig_hr) catch {
+        DxPresentFault.DeviceRemoved { reason } => {
+            sc.state.mark_device_lost(reason)
+            fail .DeviceRemoved { reason }
+        },
+        err => fail err,
+    }
+    fence_val
+}
+
+/// Flush GPU work, release all backbuffers, resize with exact creation flags, and re-acquire RTVs.
+pub fn DxFlipSwapchain.resize(
+    mut sc: DxFlipSwapchain, device: u64, queue: u64, width: u32, height: u32,
+) needs { std.Unsafe, DxComCalls, DxQueryCalls, DxPresentCalls } fails { DxPresentFault } {
+    let flush_val = sc.state.next_fence_value
+    sc.state.next_fence_value += 1
+    let sig_fp = dx_present_slot(queue, .Queue, DX_SLOT_QUEUE_SIGNAL)?
+    dx_check_device_hr(device, .Queue, DxQueryCalls.signal(sig_fp, queue, sc.fence, flush_val))?
+    let done = dx_wait_fence_value(
+        device, sc.fence, sc.fence_event, flush_val, sc.wait_one_fp, sc.state.config.fence_timeout_ms,
+    ) catch {
+        DxPresentFault.DeviceRemoved { reason } => {
+            sc.state.mark_device_lost(reason)
+            fail .DeviceRemoved { reason }
+        },
+        err => fail err,
+    }
+    sc.state.completed_fence = done
+    sc.state.release_backbuffers_for_resize()?
+    while !sc.backbuffers.is_empty() {
+        let .Ok(bb) = try sc.backbuffers.pop() else { break }
+        dx_present_release(bb)
+    }
+    let resize_fp = dx_present_slot(sc.swapchain3, .Resize, DX_SLOT_SWAPCHAIN_RESIZE_BUFFERS)?
+    let hr = DxPresentCalls.swapchain_resize(
+        resize_fp, sc.swapchain3, sc.state.config.buffer_count, width, height,
+        sc.state.format, sc.state.creation_flags,
+    )
+    dx_check_device_hr(device, .Resize, hr) catch {
+        DxPresentFault.DeviceRemoved { reason } => {
+            sc.state.mark_device_lost(reason)
+            fail .DeviceRemoved { reason }
+        },
+        err => fail err,
+    }
+    let _ = sc.state.apply_resize(width, height)?
+    sc.backbuffers = dx_acquire_backbuffers_and_rtvs(
+        device, sc.swapchain3, sc.state.config.buffer_count, sc.rtv_cpu_start, sc.rtv_stride,
+    )?
+}
+
+priv fn dx_drain_fence_for_close(
+    device: u64, queue: u64, fence: u64, event: u64, flush: u64, wait_one_fp: u64, timeout_ms: u32,
+) -> bool needs { std.Unsafe, DxQueryCalls } {
+    if queue == 0 || fence == 0 || event == 0 { return false }
+    let .Ok(sig_fp) = try dx_present_slot(queue, .Queue, DX_SLOT_QUEUE_SIGNAL) else { return false }
+    if DxQueryCalls.signal(sig_fp, queue, fence, flush) < 0 { return false }
+    (try dx_wait_fence_value(device, fence, event, flush, wait_one_fp, timeout_ms)).is_ok()
+}
+
+/// Drain pending frames and release every COM object and Win32 handle cleanly.
+pub fn DxFlipSwapchain.close(move sc: DxFlipSwapchain, device: u64, queue: u64)
+    needs { std.Unsafe, DxComCalls, DxQueryCalls } {
+    let DxFlipSwapchain {
+        state, swapchain3, waitable_handle, rtv_heap, rtv_stride: _, rtv_cpu_start: _,
+        backbuffers, allocators, fence, fence_event, wait_one_fp, close_handle_fp,
+    } = move sc
+    if state.device_lost_reason.is_none() {
+        let _ = dx_drain_fence_for_close(
+            device, queue, fence, fence_event, state.next_fence_value, wait_one_fp, state.config.fence_timeout_ms,
+        )
+    }
+    for bb in backbuffers { dx_present_release(bb) }
+    for alloc in allocators { dx_present_release(alloc) }
+    dx_present_release(rtv_heap)
+    dx_present_release(fence)
+    dx_present_release(swapchain3)
+    if fence_event != 0 { let _ = DxQueryCalls.close_event(close_handle_fp, fence_event) }
+    if waitable_handle != 0 { let _ = DxQueryCalls.close_event(close_handle_fp, waitable_handle) }
+}
