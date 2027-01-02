@@ -267,3 +267,17 @@ Each sample shares [lens jitter](transport/camera.blood) and primary visibility 
 At a prism edge, a reflected ray can reach the next facet within the self-intersection cutoff. The [camera walk](indirect_path.blood) keeps positive outward crossings of the innermost triangle shell so that even a short segment attenuates the ray. Pixel 274069, sample 2374 exercises this case on the upper edge.
 
 Run the [geometry, optical and sample indexing controls](transport/glass_tests.blood) and [boundary tests](indirect_interface_tests.blood) with `blood --frozen test pkg/render/transport/glass_tests.blood pkg/render/indirect_interface_tests.blood --engine native`. To publish the complete CPU workload, pass the independently reviewed input pin to the [film host](../film_host/README.md#publish-a-coated-glass-cpu-reference). Candidate capture and comparison are separate steps.
+
+## Trace the simulation and volume benchmark
+
+[SimulationVolume](transport/sim_volume.blood) advances four smoke and fuel jets through 96 steps at 240 Hz. At frame 12 the camera sees the hot source, rising smoke and its shadow on a diffuse floor. All four shutter strata use this frozen state. The [thermal snapshot](../physics/pyro_thermal.blood) assigns the burn energy a Planck spectrum before conversion to scene-linear AP1. Each of the 16 × 16 × 16 cells spans 6.25 cm.
+
+```blood
+let volume = floki_render.transport.SimulationVolume.new(.Dxr)?
+let pin = volume.inputs().digest()
+let smoke = volume.mean(540 * 1920 + 960, 4096)?
+```
+
+Inspect `volume.request()`, `volume.scene()` and `volume.plan()` offline. The CPU and [DXR program](../gpu/film_path/volume_shader.blood) sample the same binary32 grid and absolute pixel and sample indices. CPU distances and running means use binary64. [Tracking](transport/volume_tracking.blood) uses Woodcock free flights and residual ratio shadows. The directional light is evaluated at every scattering event and floor hit. Continuation samples the Henyey-Greenstein phase function with g = 0.35 and scattering albedo 0.68, or the cosine hemisphere on the receiver. An exhausted walk fails the sample.
+
+Run `blood --frozen test pkg/render/transport/sim_volume_tests.blood --engine native` to check Beer attenuation, replay, scattering orders and three CPU sample prefixes. The [host](../film_host/README.md#publish-a-simulation-volume-cpu-reference) publishes complete references only.

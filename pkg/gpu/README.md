@@ -337,6 +337,12 @@ Use [FilmPathHair](film_path/ribbons.blood) for a close-up of individual fibers.
 
 The [shader](film_path/hair_shader.blood) uses the hit position across each ribbon to separate reflection and transmission. The planner reserves one primary ray and up to four shadow rays per sample. Run the [offline packing tests](film_path/hair_tests.blood) before a capture. See the [CPU reference](../render/README.md#inspect-macro-hair-on-the-cpu) for the corresponding scattering model.
 
+## Plan a heterogeneous volume on DXR
+
+Build [FilmPathVolume](film_path/medium.blood) with `FilmPathVolume.new(move grid, albedo, g)?`. Supply a frozen [FilmVolume](../film/scene.blood), one directional light and diffuse opaque triangles with roughness 1 and metallic 0. Each axis holds 4 to 64 cells in multiples of four. Store AP1 emission and extinction per metre in X-fastest order. Each emitting cell needs positive extinction.
+
+The [shader](film_path/volume_shader.blood) follows each ray through the smoke up to the nearest surface or the sky. It rejects incomplete walks if a ray exceeds the step or scattering budget. Run the [packing and admission tests](film_path/volume_tests.blood) offline.
+
 ## Admit film path shader artifacts offline
 
 Use [film_path_dxr_identity](film_path/artifact.blood) to check which DXIL build the engine accepts. `inspect_film_path(reflection, dxil)` checks the [generated Slang source](film_path/shader.blood), the complete reflection record and the DXIL container against that build. Compile with Slang 2026.24.2 using the arguments from `film_path_dxr_emission()`.

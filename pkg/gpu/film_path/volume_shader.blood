@@ -1,0 +1,193 @@
+namespace floki_gpu
+
+// PBRT v4 chapters 11 and 14, brick DDA and Woodcock tracking:
+// https://pbr-book.org/4ed/Volume_Scattering/Media
+// https://pbr-book.org/4ed/Light_Transport_II_Volume_Rendering/Volume_Scattering_Integrators
+// Beer control plus residual ratio tracking per Novák, Selle and Jarosz
+// (2014), https://doi.org/10/f6r2nq. HG scattering per Henyey and
+// Greenstein (1941), https://doi.org/10.1086/144246. Source RGB is the
+// tick's Planck-weighted AP1 emission per metre, before any attenuation.
+priv fn film_volume_source() -> str {
+    """
+    struct VolumeRng {
+        uint key;
+        uint lane;
+    };
+
+    float volumeDraw(inout VolumeRng rng) {
+        uint bits = filmHash(rng.key, rng.lane++);
+        return (float(bits >> 9u) + 0.5f) / 8388608.0f;
+    }
+
+    struct VolumeFlight {
+        float transmittance;
+        float distance;
+        float3 emission;
+        bool collision;
+        bool valid;
+    };
+
+    VolumeFlight volumeFlight(uint row, float3 origin, float3 axis, float limit, bool shadow, inout VolumeRng rng) {
+        VolumeFlight f;
+        f.transmittance = 1.0f;
+        f.distance = limit;
+        f.emission = float3(0.0f);
+        f.collision = false;
+        f.valid = true;
+
+        float4 grid = asfloat(source[row]);
+        uint4 extent = source[row + 1u];
+        const uint B = ${FILM_VOLUME_BRICK}u;
+        uint3 count = extent.xyz / B;
+        float scale = 1.0f / (grid.w * float(B));
+        float3 p = (origin - grid.xyz) * scale;
+        float3 d = axis * scale;
+        float enter = 0.0f;
+        float leave = limit;
+        [unroll] for (uint i = 0u; i < 3u; ++i) {
+            if (d[i] == 0.0f) {
+                if (p[i] < 0.0f || p[i] >= float(count[i])) return f;
+            } else {
+                float a = -p[i] / d[i];
+                float b = (float(count[i]) - p[i]) / d[i];
+                enter = max(enter, min(a, b));
+                leave = min(leave, max(a, b));
+            }
+        }
+        if (enter >= leave) return f;
+        int3 brick = int3(clamp(floor(p + enter * d), float3(0.0f), float3(count) - 1.0f));
+        int3 advance = int3(sign(d));
+        float3 edge = float3(1000001.0f);
+        [unroll] for (uint k = 0u; k < 3u; ++k) {
+            if (advance[k] != 0)
+                edge[k] = (float(brick[k] + max(advance[k], 0)) - p[k]) / d[k];
+        }
+        [loop] for (uint stepIndex = 0u; stepIndex < ${FILM_VOLUME_STEPS}u; ++stepIndex) {
+            uint index = uint(brick.x) + count.x * (uint(brick.y) + count.y * uint(brick.z));
+            float2 bounds = asfloat(source[row + 3u + index].xy);
+            float control = shadow ? bounds.x : 0.0f;
+            float rate = bounds.y - control;
+            float face = min(edge.x, min(edge.y, edge.z));
+            float endT = max(enter, min(face, leave));
+            float t = endT;
+            if (rate > 0.0f && endT > enter) t = enter - log(volumeDraw(rng)) / rate;
+            if (control > 0.0f) f.transmittance *= exp(-control * (min(t, endT) - enter));
+            if (t < endT) {
+                float3 local = p + t * d - float3(brick);
+                uint3 cell = uint3(brick) * B + uint3(clamp(floor(local * float(B)), 0.0f, float(B - 1u)));
+                uint offset = cell.x + extent.x * (cell.y + extent.y * cell.z);
+                float4 v = asfloat(source[row + 3u + extent.w + offset]);
+                float accept = (v.w - control) / rate;
+                if (shadow) {
+                    f.transmittance *= 1.0f - accept;
+                    if (f.transmittance == 0.0f) return f;
+                } else if (volumeDraw(rng) < accept) {
+                    f.collision = true;
+                    f.distance = t;
+                    f.emission = v.xyz / v.w;
+                    return f;
+                }
+                enter = t;
+                continue;
+            }
+            if (endT >= leave) return f;
+            [unroll] for (uint j = 0u; j < 3u; ++j) {
+                if (edge[j] == face) {
+                    brick[j] += advance[j];
+                    if (brick[j] < 0 || brick[j] >= int(count[j])) return f;
+                    edge[j] = (float(brick[j] + max(advance[j], 0)) - p[j]) / d[j];
+                }
+            }
+            enter = endT;
+        }
+        f.valid = false;
+        return f;
+    }
+
+    float3 volumeDirection(float3 axis, float cosine, float azimuth) {
+        float3 up = abs(axis.z) < 0.9f ? float3(0,0,1) : float3(0,1,0);
+        float3 tangent = normalize(cross(up, axis));
+        float angle = 6.28318530718f * azimuth;
+        float3 radial = tangent * cos(angle) + cross(axis, tangent) * sin(angle);
+        return normalize(axis * cosine + radial * sqrt(max(0.0f, 1.0f - cosine * cosine)));
+    }
+
+    float volumeHG(float g, float cosine) {
+        float h = 1.0f + g * g - 2.0f * g * clamp(cosine, -1.0f, 1.0f);
+        return (1.0f - g * g) / (12.56637061436f * h * sqrt(h));
+    }
+
+    float volumeCosine(float g, float u) {
+        float a = abs(g);
+        float d = 1.0f - a + 2.0f * a * u;
+        float low = 1.0f - a;
+        float mu = 1.0f - 2.0f * (1.0f - u) * low * low * (1.0f + a * u) / (d * d);
+        return clamp(g < 0.0f ? -mu : mu, -1.0f, 1.0f);
+    }
+
+    FilmSample filmVolume(FilmSample s, FilmHit hit, float3 origin, float3 axis, uint materialBase,
+        uint lightRow, uint scramble, uint sequence) {
+        uint row = lightRow + ${FILM_PATH_LIGHT_ROWS}u;
+        float3 sun = normalize(asfloat(source[lightRow].xyz));
+        float3 energy = asfloat(source[lightRow + 1u].xyz);
+        float2 medium = asfloat(source[row + 2u].xy);
+        VolumeRng rng;
+        rng.key = filmHash(scramble ^ 0xb5297a4du, sequence);
+        rng.lane = 0u;
+        float3 weight = float3(1.0f);
+        [loop] for (uint vertex = 0u; vertex < ${FILM_VOLUME_VERTICES}u; ++vertex) {
+            VolumeFlight flight = volumeFlight(row, origin, axis, hit.distance, false, rng);
+            if (!flight.valid) break;
+            if (!flight.collision && hit.row == 0u) {
+                s.beauty += weight * hit.radiance;
+                return s;
+            }
+            float3 p = origin + axis * flight.distance;
+            float3 irradiance = float3(0.0f);
+            if (filmTrace(p, sun, 0.0001f, lightRow).row == 0u) {
+                VolumeFlight shadow = volumeFlight(row, p, sun, 1000000.0f, true, rng);
+                if (!shadow.valid) break;
+                irradiance = energy * shadow.transmittance;
+            }
+            if (flight.collision) {
+                float phase = volumeHG(medium.y, dot(axis, sun));
+                s.beauty += weight * (flight.emission + irradiance * (medium.x * phase));
+                if (volumeDraw(rng) >= medium.x) return s;
+                float mu = volumeCosine(medium.y, volumeDraw(rng));
+                axis = volumeDirection(axis, mu, volumeDraw(rng));
+            } else {
+                float3 n0 = asfloat(source[hit.row + 1u].xyz);
+                float3 n1 = asfloat(source[hit.row + 2u].xyz);
+                float3 n2 = asfloat(source[hit.row + 3u].xyz);
+                float3 n = n0 * (1.0f - hit.bary.x - hit.bary.y) + n1 * hit.bary.x + n2 * hit.bary.y;
+                if (dot(n,n) < 1e-8f) n = -axis;
+                else n = normalize(n);
+                if (dot(n, axis) > 0.0f) n = -n;
+                uint material = materialBase + source[hit.row].x * ${FILM_PATH_MATERIAL_ROWS}u;
+                float3 base = asfloat(source[material].xyz);
+                float3 direct = base * irradiance * (max(dot(n, sun), 0.0f) / 3.14159265359f);
+                s.beauty += weight * (asfloat(source[material + 1u].yzw) + direct);
+                if (vertex == 0u) {
+                    s.depth = hit.distance;
+                    s.normal = n;
+                    s.albedo = base;
+                    s.diffuse = direct;
+                    float z = max(hit.distance * dot(axis, asfloat(source[3].xyz)), 0.00001f);
+                    float offset = 1.0f / z - 1.0f / asfloat(source[3].w);
+                    float projection = asfloat(source[4].w) * 0.5f / asfloat(source[2].w);
+                    s.radius = min(96.0f, abs(offset * projection * float(source[0].y)));
+                }
+                weight *= base;
+                float mu = sqrt(1.0f - volumeDraw(rng));
+                axis = volumeDirection(n, mu, volumeDraw(rng));
+            }
+            origin = p;
+            if (vertex + 1u < ${FILM_VOLUME_VERTICES}u) hit = filmTrace(origin, axis, 0.0001f, lightRow);
+        }
+        // Invalidate the tagged readback on either hard budget. A partial
+        // path must never become a valid, systematically dark estimate.
+        s.depth = -1.0f;
+        return s;
+    }
+    """
+}
