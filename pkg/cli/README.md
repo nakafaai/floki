@@ -23,7 +23,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 | Edit & color | `edit inspect\|check\|frame\|roundtrip\|benchmark`, `color views\|inspect\|config-check\|lut-check\|bake`, `linear-compare` | [cinema](../cinema/README.md), [color](../color/README.md) |
 | Game | `game new\|check\|plan\|build\|play\|view\|agent\|run\|preview\|slice\|replay\|capture\|package\|web-bundle\|cook\|import\|read-asset\|deck-audit\|job`, `cook` | [title](../title/README.md), [player](../player/README.md), [runtime](../runtime/README.md) |
 | Export & Steam | `export TARGET WORLD OUT_DIR`, `steam pack\|verify\|preview\|vdf`, `mux` | [mobile_web](../mobile_web/README.md), [steam](../../docs/steam.md), [mux](../../docs/mux.md) |
-| Scene & media | `probe`, `catalog`, `plan`, `scout`, `export-usda`, `verify [frame-diff\|media]`, `migrate-visemes` | [scene-plan](../../docs/scene-plan.md), [interop](../../docs/interop.md), [verify](../verify/README.md) |
+| Scene & media | `probe`, `catalog`, `plan`, `scout`, `export-usda`, `verify [frame-diff\|media]` | [scene-plan](../../docs/scene-plan.md), [interop](../../docs/interop.md), [verify](../verify/README.md) |
 | Agents | `session`, `daemon --stdio`, `daemon --preview` | [agent-session](../../docs/agent-session.md), [companion](../companion/README.md) |
 | Physics & proof | `station-audit`, `rain-audit`, `helio`, `torture list\|run`, `proof run\|replay`, `direct-compute` | [station](../../docs/station.md), [helio](../../docs/helio.md), [direct-compute](../../docs/direct-compute.md) |
 | Showcase | `showcase play\|cinema\|physics\|*-loop`, `study`, `rainlight`, `sun-check`, `forge`, `studio` | [showcase](../../docs/showcase.md), [film-studies](../../docs/film-studies.md), [rainlight](../../docs/rainlight.md) |

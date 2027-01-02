@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | Pose, skeleton, IK, clearance | [`pose.blood`](pose.blood), [`skeleton.blood`](skeleton.blood), [`ik.blood`](ik.blood), [`elbow.blood`](elbow.blood), [`rig_clearance.blood`](rig_clearance.blood), [`skinning.blood`](skinning.blood) | Joint definitions, pose solver, `solve_elbow_arc`, GPU `rig_clearance` limb sweep, `SkinBinding.bind`/`deform` |
 | Morphology, wardrobe, scalp | [`morphology.blood`](morphology.blood), [`wardrobe.blood`](wardrobe.blood), [`scalp/chain.blood`](scalp/chain.blood), [`scalp/groom.blood`](scalp/groom.blood), [`scalp/sockets.blood`](scalp/sockets.blood), [`scalp/view.blood`](scalp/view.blood) | Show-neutral `WardrobeSpec`, `Appearance`, [calibration chart](../core/calibration.blood) sRGB pigments, scalp guide chains and sockets |
-| Face, speech, visemes | [`face_facs.blood`](face_facs.blood), [`facs_track.blood`](facs_track.blood), [`speech_track.blood`](speech_track.blood), [`viseme_ipa.blood`](viseme_ipa.blood), [`viseme_schema.blood`](viseme_schema.blood) | `FacsClip` (`facsSchema` 1), `SpeechClip` on 48 kHz clock, 18-channel IPA dictionary, offline `migrate_visemes` |
+| Face, speech, visemes | [`face_facs.blood`](face_facs.blood), [`facs_track.blood`](facs_track.blood), [`speech_track.blood`](speech_track.blood), [`viseme_ipa.blood`](viseme_ipa.blood), [`viseme_schema.blood`](viseme_schema.blood) | `FacsClip` (`facsSchema` 1), `SpeechClip` on 48 kHz clock, 18-channel IPA dictionary, `visemeSchema` 2 validation |
 | Retargeting and contacts | [`retarget.blood`](retarget.blood), [`contacts.blood`](contacts.blood), [`performance.blood`](performance.blood) | `Retargeter.biped`/`bind`, `BreathCycle`, `ContactTarget.capture` / `solve_contacts`, `aim_eyes` |
 | Auto-skinning | [`auto_skin/voxel_grid.blood`](auto_skin/voxel_grid.blood), [`auto_skin/geodesic.blood`](auto_skin/geodesic.blood), [`auto_skin/weights.blood`](auto_skin/weights.blood) | Exact SAT interior voxelization, Dionne & de Lasa geodesic voxel distances + Baran & Popovic bone-heat diffusion, top-4 GPU `[u8; 4]` (sum 255) & `SkinBinding` bridge |
 | Locomotion and FABRIK | [`motion_matching/database.blood`](motion_matching/database.blood), [`motion_matching/inertializer.blood`](motion_matching/inertializer.blood), [`motion_matching/blend_space.blood`](motion_matching/blend_space.blood), [`motion_matching/delaunay.blood`](motion_matching/delaunay.blood), [`motion_matching/fabrik.blood`](motion_matching/fabrik.blood) | 29-D `MotionDatabase` AABB search, SO(3) `Inertializer`, `BlendSpace1D`/`2D`, constrained `solve_fabrik`, `FootLockState` |
@@ -23,20 +23,9 @@
 - **GPU limb clearance ([`rig_clearance.blood`](rig_clearance.blood)):** Dispatches groups of 64 over one `RigSweep` per forbidden pair (`b0` count, `t0` jobs, `u0` results; Metal buffers `2`, `0`, `1`). Accept only `RigSweepResult.clear()` (status `1` penetration, `2` unresolved, `3` invalid input). Verify the four reference cases in [`rig_clearance_tests.blood`](rig_clearance_tests.blood) before accepting device output.
 - **Data-driven wardrobe ([`wardrobe.blood`](wardrobe.blood)):** Construct `WardrobeSpec` (`GarmentSpec`, `HeadwearSpec`, `AccessorySpec`, `FacialFeatures`) using [`../core/calibration.blood`](../core/calibration.blood) or `PigmentSpec.Rgb` (normalized sRGB; shaders linearize once) and call `build_wardrobe`. For ABI 1 `ActorInstance` manifests, `WardrobeSpec.from_actor` parses structured `key=value` entries (including `#RRGGBB`) and show-neutral descriptors without show-specific hardcoding.
 
-## Import a tagged viseme pose
+## Runtime viseme schema
 
-Runtime speech accepts only `visemeSchema` 2 (18 channels in [`viseme_ipa.blood`](viseme_ipa.blood)). Never guess historical mappings on existing scenes; convert explicitly tagged schema 1 sources offline via [`migrate_visemes`](viseme_schema.blood) or `floki migrate-visemes`:
-
-| Historical IDs (schema 1) | Current channels (schema 2) |
-| --- | --- |
-| `V00..V02` | `V00..V02` |
-| `V03..V07` | `V09..V13` |
-| `V08` | `V15` |
-| `V09` | `V14` for velars (`/k/`, `/ŋ/`), `V17` for `/h/` (missing IPA fails `migration_V09_requires_ipa`) |
-| `V10`, `V11` | `V17` (`/ʔ/`), `V16` (`/w/`) |
-| `V12..V17` | `V03..V08` |
-
-`VisemeMigration` preserves weights/confidence and normalizes on `frame()`; `Rig.sample_migrated` verifies speaker ID before evaluation.
+Runtime speech accepts only canonical `visemeSchema` 2 (18 channels `V00..V17` in [`viseme_ipa.blood`](viseme_ipa.blood), validated by [`viseme_schema.blood`](viseme_schema.blood)). Non-2 schemas, blank speaker or language metadata, and out-of-range confidence values are rejected fail-closed.
 
 ## Speech, facial actions, retargeting, and locomotion
 
