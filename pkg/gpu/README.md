@@ -756,3 +756,13 @@ The graph shares one pool, keeps constant views 256-byte aligned and binds a sep
 `plan.outputs()` lists nine ranges per captured tick in order. They contain counters, free stack, live output, particles, auxiliary records, events, sorted entries, draw arguments and dispatch arguments. Each `offset` is a destination byte offset. Each `after` is a zero-based dispatch ordinal. The default captures the final tick. Set `each_tick` to capture every tick before its storage is reused. Restore storage access after intermediate copies. Inspect only active records. Completion checks cover the live and free partition, sort order, paired event slots, surviving lanes, child counts and indirect arguments. Both events in a pair refer to the original slot. Compaction pushes dead slots onto the free stack in lane order. Children pop them in reverse order and follow the survivors in the live list. The verifier checks this order even when only the final tick is captured. A zero trigger means no child request. Compare simulation results separately with the domain oracle.
 
 A batch accepts at most 1,048,576 dispatches. Each buffer, the combined upload and the packed readback must each fit in 4 GiB. `plan.committed_bytes()` includes 64 KiB placement rounding for the resources and two staging allocations. The backend must also check its actual limits and account for pipelines, descriptors, timing storage and other live allocations.
+
+## Bake surface detail and project decals
+
+Use [surface.tangents](surface/mikktspace.blood) with `.Angle` for Mikk corner
+weighting. Keep the returned triangle order and split mirrored corners when
+reindexing. Pass metre-scale footprints and the unnormalized normal mip length
+to [imperfections](surface/imperfections.blood). Bake [curvature](surface/weathering.blood)
+from closed counterclockwise rings. Positive mean curvature marks exposed edges.
+Sort each [decal cluster](surface/decals.blood) by ascending priority before
+projection. The decal forward axis points toward the projector.
