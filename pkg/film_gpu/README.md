@@ -105,3 +105,7 @@ One session renders A, B and A again at 1920 × 1080 with the [standalone Metal 
 The [analytic expectations](film_gpu_tests.blood) specify the exact RGBA8 and nearest parent ID for every pixel, including the two-lane mix at column 713. Axial depth must differ by less than 0.00001 metres. The probe at columns 712 through 714 on row 997 checks masks, owner slots, depths and triangle witnesses. Across 6,220,800 pixels, all 24,883,200 samples must be painted with no misses, ambiguity or inconsistent witnesses.
 
 The CPU test checks the compiled plate inputs and three probe pixels against those expectations without opening a device. This fixture covers two flat surfaces. Production parity for Nenek Sukahati requires separate comparisons of rendered episode frames.
+
+## Custom compute passes on a resident session
+
+[`custom_pass.blood`](custom_pass.blood) executes validated [`floki_film_pass.CustomDispatchRequest`](../film_pass/custom_pass.blood) multi-step compute passes directly on `FilmGpuSession`'s existing 18-descriptor root signature (`b0`, `t0..t11`, `u0..u5`), reading resident `surfs[0]`, retained plates (`t7..t10`) and optional 256-entry `VideoSignal` LUTs (`t11`) while emitting UAV barriers between steps, caching compiled PSOs by kernel digest and recording per-step GPU timestamp and traffic telemetry for [`floki_film_pass.FrameRooflineReport`](../film_pass/roofline.blood). Run `blood --frozen test pkg/film_gpu/custom_pass_tests.blood --engine native` for the offline validation and traffic accounting checks.
