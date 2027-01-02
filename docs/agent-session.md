@@ -10,12 +10,12 @@ Run these commands from the workspace root with a built Floki CLI. The example u
 
 ```sh
 ./floki session --api focal_mm
-./floki session examples/room.json --name lab --state lab.session
-./floki session examples/room.json --name lab --state lab.session --rev 0 --op-id mark --snapshot before
-./floki session examples/room.json --name lab --state lab.session --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50 --set /exposure=1
-./floki session examples/room.json --name lab --state lab.session --rev 1 --query /parts/0/shots/0/camera/focal_mm
-./floki session examples/room.json --name lab --state lab.session --rev 1 --op-id undo --restore before
-./floki session examples/room.json --name lab --state lab.session --rev 2 --query /parts/0/shots/0/camera/focal_mm
+./floki session builtin:calibration-studio --name lab --state lab.session
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 0 --op-id mark --snapshot before
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50 --set /exposure=1
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 1 --query /parts/0/shots/0/camera/focal_mm
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 1 --op-id undo --restore before
+./floki session builtin:calibration-studio --name lab --state lab.session --rev 2 --query /parts/0/shots/0/camera/focal_mm
 ```
 
 The two queries return 50 mm and 35 mm. Saving preserves revision 0. The batch advances it to 1. Restoring advances it to 2 with the original content digest. An edit without `--state` lasts for the current process only. Neither mode rewrites the world file.
@@ -23,10 +23,10 @@ The two queries return 50 mm and 35 mm. Saving preserves revision 0. The batch a
 `--call TOOL JSON` and MCP expose the native session operations and the [viewport methods](#viewport-methods). Pass the JSON as one argument. Use `--read-only` to deny all writes, including checkpoints and job transitions. A read-only process given a journal requires it to exist and reads one consistent snapshot at startup.
 
 ```sh
-./floki session examples/room.json --name lab --state lab.session --call session.describe '{}'
-./floki session examples/room.json --name lab --state lab.session --call floki_catalog '{"session":"lab","expectedRev":2}'
-./floki session examples/room.json --name lab --state lab.session --call floki_inspect '{"session":"lab","expectedRev":2,"part":0,"timeNs":375000000,"view":"imax","x":1935,"y":1350}'
-./floki session examples/room.json --name lab --state lab.session --call floki_measure '{"session":"lab","expectedRev":2}'
+./floki session builtin:calibration-studio --name lab --state lab.session --call session.describe '{}'
+./floki session builtin:calibration-studio --name lab --state lab.session --call floki_catalog '{"session":"lab","expectedRev":2}'
+./floki session builtin:calibration-studio --name lab --state lab.session --call floki_inspect '{"session":"lab","expectedRev":2,"part":0,"timeNs":375000000,"view":"imax","x":1935,"y":1350}'
+./floki session builtin:calibration-studio --name lab --state lab.session --call floki_measure '{"session":"lab","expectedRev":2}'
 ```
 
 Every native session tool returns `ok`, `code`, `session`, `revision`, `digest` and a `data` object; when `ok` is `false`, the reply also includes an actionable `fix` string naming the concrete recovery step. Exit status 0 indicates success, 1 indicates an execution or QA failure and 2 indicates incorrect CLI usage. Invalid startup inputs and I/O errors go to stderr. Standalone `session --api SEARCH` prints the registry directly and needs no world, and `floki help session --json` / `floki help daemon --json` provide compact offline references.
@@ -36,7 +36,7 @@ Every native session tool returns `ok`, `code`, `session`, `revision`, `digest` 
 Launch one process per project. The following command serves newline-delimited JSON-RPC on standard input and output. It does not print a startup banner.
 
 ```sh
-./floki daemon --stdio examples/room.json --name lab --state warm.session
+./floki daemon --stdio builtin:calibration-studio --name lab --state warm.session
 ```
 
 The 2026-07-28 profile supports [discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover), [per-request metadata](https://modelcontextprotocol.io/specification/2026-07-28/basic/index), [tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) and [cache hints](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching). Each request carries its version and client capabilities, even when discovery was skipped. For example, send each of the following lines separately.
@@ -121,9 +121,9 @@ The ABI 1 manifest has no exposure field. The session keeps an absolute EV offse
 The following alternatives are equivalent on fresh, independent sessions.
 
 ```sh
-./floki session examples/room.json --name lab --rev 0 --op-id ev --set /exposure=1
-./floki session examples/room.json --name lab --rev 0 --op-id ev --json '[{"path":"/exposure","value":1,"unit":"EV"}]'
-./floki session examples/room.json --name lab --rev 0 --op-id ev --psychoscript 'C.scene.view_settings.exposure = 1;'
+./floki session builtin:calibration-studio --name lab --rev 0 --op-id ev --set /exposure=1
+./floki session builtin:calibration-studio --name lab --rev 0 --op-id ev --json '[{"path":"/exposure","value":1,"unit":"EV"}]'
+./floki session builtin:calibration-studio --name lab --rev 0 --op-id ev --psychoscript 'C.scene.view_settings.exposure = 1;'
 ```
 
 The [Psychoscript](https://github.com/anomalyco/baku/blob/96647733b5438ff77f45c22152ed730d3c9187bf/.opencode/skills/baku/SKILL.md) subset accepts assignments separated by semicolons and a single JSON number on each right-hand side. An optional final semicolon is allowed. Only these targets are recognized.

@@ -23,19 +23,19 @@ Build the local [command line tool](../pkg/cli/README.md). On Windows, change th
 
 ```sh
 blood --frozen --read-only-store build floki_cli.main --dev -o floki
-./floki probe examples/room.json
-./floki catalog examples/room.json
-./floki scout examples/room.json 0 wide
+./floki probe builtin:calibration-studio
+./floki catalog builtin:calibration-studio
+./floki scout builtin:calibration-studio 0 wide
 ```
 
-The [room](../examples/room.json) includes a gauge block and a recipe for placing additional props. Compare the catalog with the next step to see the instantiated set.
+The built-in [calibration studio](../pkg/graph/graph.blood) includes a gauge block and a recipe for placing additional props. Compare the catalog with the next step to see the instantiated set.
 
 ## 3. Can the agent inspect that same scene?
 
-Use a temporary standard input and output connection. Set the working directory to the repository root, the executable to the absolute path of the CLI you just built and the arguments to `["daemon", "--stdio", "examples/room.json", "--name", "lab", "--read-only"]`. A terminal agent can also keep this command open and exchange one JSON object per line.
+Use a temporary standard input and output connection. Set the working directory to the repository root, the executable to the absolute path of the CLI you just built and the arguments to `["daemon", "--stdio", "builtin:calibration-studio", "--name", "lab", "--read-only"]`. A terminal agent can also keep this command open and exchange one JSON object per line.
 
 ```sh
-./floki daemon --stdio examples/room.json --name lab --read-only
+./floki daemon --stdio builtin:calibration-studio --name lab --read-only
 ```
 
 Send each line below to that process and read the matching reply before sending the next. The [session guide](agent-session.md#keep-a-session-warm) covers the required modern 2026-07-28 per-request metadata.
@@ -82,7 +82,7 @@ For the dam release, check the device identity, `observation.event_tick`, 1200 t
 Return to the room for one frame. Use a fresh output path. With FFmpeg installed, decode the PNG to RGBA and compare the SHA-256 digest with `rgba_sha256` in the render receipt.
 
 ```sh
-./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
+./floki render builtin:calibration-studio opening.png --part 0 --shot wide --time-ns 0
 ffmpeg -v error -threads 1 -i opening.png -pix_fmt rgba -f hash -hash sha256 -
 ```
 

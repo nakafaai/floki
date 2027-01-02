@@ -46,10 +46,10 @@ Each SHA-256 covers the complete file, including its header. The manifest itself
 
 ## Replay the agent edit
 
-This example uses the [calibration room](../examples/room.json), independent of the procedural dial. Start the [MCP server](agent-session.md) with a new journal.
+This example uses the built-in [calibration studio](../pkg/graph/graph.blood) (`builtin:calibration-studio`), independent of the procedural dial. Start the [MCP server](agent-session.md) with a new journal.
 
 ```sh
-./floki daemon --stdio examples/room.json --name lab --state lab.session
+./floki daemon --stdio builtin:calibration-studio --name lab --state lab.session
 ```
 
 Send one line at a time and wait for each reply before sending the next. Every request carries the modern 2026-07-28 `_meta` fields. Close standard input after the final reply.
@@ -70,4 +70,4 @@ Send one line at a time and wait for each reply before sending the next. Every r
 | Edit and measure | 1 | `0f4f0dfda115` | 50 mm |
 | Restore and read | 2 | `0a4dc0a63f12` | 35 mm |
 
-Check `result.structuredContent` in the tool replies. Reopening the journal read-only returned 35 mm and rejected a new edit. The world digest matched the saved snapshot in full. The source file kept its SHA-256 of `a856f44aaf7fd4d7a3384e816f16887cbe0ed3a2902b6374decd668f81fd2871`.
+Check `result.structuredContent` in the tool replies. Reopening the journal read-only returned 35 mm and rejected a new edit. The world digest matched the saved snapshot in full. The built-in calibration studio recipe kept its canonical SHA-256 of `a856f44aaf7fd4d7a3384e816f16887cbe0ed3a2902b6374decd668f81fd2871`.
