@@ -189,9 +189,13 @@ The [shader](film_path/transport.blood) shares the primary hit and random draws 
 
 See the [small prism tests](film_path/optics_tests.blood) for procedural inputs and a Snell-law check on the packed exit facet. Run `blood --frozen test pkg/gpu/film_path/optics_tests.blood --engine native` offline. This checks inputs and the predicted separation at the disk. Device execution, high-sample comparison and benchmark acceptance require separate evidence.
 
+## Plan subsurface scattering on DXR
+
+Give each closed convex solid a separate `FilmPathSubsurface` material with a diffusion distance in metres and the interface IOR. Use the base color for apparent albedo. Keep the bounding boxes separated along at least one axis. The [skin and wax guide](../../docs/skin-wax.md) explains how the [shader](film_path/sss_shader.blood) traces light through each solid and how to inspect the results.
+
 ## Admit film path shader artifacts offline
 
-The [film path](film_path) folder defines the generic DXR and Vulkan ray-query film path contracts and their reviewed offline compiler artifacts. [artifact.blood](film_path/artifact.blood) pins the Slang 2026.24.2 (dxil, `sm_6_6`, precise row-major) reflection JSON (6,884 bytes, BLAKE3 `ce945b45f22ccdb4017ac82a190ab8dfe9329fc8b6f7b738954a76881627f9b5`) and DXIL (18,528 bytes, BLAKE3 `d98b306aad87e31fd4ae6209a62db7dea2f86b7275e5c73d903da31180c957d9`) for `film_path_slang()`. The function `inspect_film_path(reflection, dxil)` checks the emitted source digest, exact reflection bytes and schema, container structure, and exact DXIL length and digest before returning a `FilmPathShader` receipt, failing with `FilmPathShaderFault` (`SourceMismatch`, `InvalidDxil`, `InvalidReflection`).
+Use [film_path_dxr_identity](film_path/artifact.blood) to check which DXIL build the engine accepts. `inspect_film_path(reflection, dxil)` checks the [generated Slang source](film_path/shader.blood), the complete reflection record and the DXIL container against that build. Compile with Slang 2026.24.2 using the arguments from `film_path_dxr_emission()`.
 
 [vulkan_artifact.blood](film_path/vulkan_artifact.blood) pins the Slang 2026.24.2 SPIR-V 1.6 ray-query module (11,540 bytes, BLAKE3 `a36d5408e23b9df42dee89bd799eb2554f46a4073b4cd2de564f17099cca64b7`) and reflection JSON (13,726 bytes, BLAKE3 `7bcac7800f32cfed2bdea294dd03f05245795d7cbd120a4baebe1df3905387fe`). `inspect_vulkan_film(source, reflection, spirv)` checks the generated source, reflection, exact module bytes and a closed SPIR-V envelope: version 1.6, one `flokiCompute` GLCompute entry with LocalSize 8 by 8 by 1, `SPV_KHR_ray_query`, capability 4472, ray query init and proceed instructions, and exactly one descriptor set zero binding for each of the seven slots; it returns a `ShaderReceipt` and `check_vulkan_film_artifact` delegates to it.
 
