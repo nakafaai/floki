@@ -1,0 +1,623 @@
+/// Protocol 2 frame/ready parser (with fail-closed BLAKE3 + S3D1 decoding),
+/// 48 kHz stereo WebAudio engine, WebGPU 3D+2D renderer with zero per-frame
+/// readback stalls and opt-in `samplePixel`/`samplePixels`, and continuous
+/// 240 Hz fixed-timestep browser host bootstrap.
+namespace floki_mobile_web
+
+priv fn web_protocol_audio_js() -> str {
+    r#"const utf8 = new TextDecoder("utf-8", { fatal: true });
+function unhex(hex) {
+  if (!/^(?:[0-9a-f]{2})*$/.test(hex)) throw new Error("Invalid lowercase hex payload");
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+function parseFields(line, prefix) {
+  if (!line || !line.startsWith(prefix + " ")) throw new Error("Expected " + prefix + " line");
+  const map = {};
+  for (const part of line.slice(prefix.length + 1).split(" ")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) throw new Error("Malformed protocol field: " + part);
+    map[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  return map;
+}
+function decodeBindings(hex) {
+  if (!hex) return [];
+  const raw = unhex(hex);
+  if (raw.length % 14 !== 0 || raw.length > 64 * 14) throw new Error("Invalid bindings length");
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), list = [];
+  for (let at = 0; at < raw.length; at += 14) {
+    const tag = raw[at], mode = raw[at + 1], code = dv.getUint32(at + 2, true), action = dv.getUint32(at + 6, true), value = dv.getInt32(at + 10, true);
+    if (!isValidInputSource(tag, code) || (mode !== 1 && mode !== 2) || action === 0) throw new Error("Invalid protocol-2 binding record");
+    list.push({ tag, mode, code, action, value });
+  }
+  return list;
+}
+function parseReadyLine(line, expectedPlanSha256) {
+  const f = parseFields(line.trim(), "ready");
+  if (f.protocol !== "2") throw new Error("Protocol mismatch: expected 2, got " + f.protocol);
+  if (expectedPlanSha256 && f.plan_sha256 !== expectedPlanSha256) {
+    throw new Error("Plan SHA-256 mismatch: expected " + expectedPlanSha256 + ", got " + f.plan_sha256);
+  }
+  const tickLimit = Number(f.tick_limit);
+  if (!Number.isInteger(tickLimit) || tickLimit <= 0) throw new Error("Invalid tick_limit");
+  return { protocol: 2, levelIndex: Number(f.level_index), seed: Number(f.seed), tickLimit, planSha256: f.plan_sha256, bindings: decodeBindings(f.bindings_hex || "") };
+}
+function parseFrameLine(line) {
+  const f = parseFields(line.trim(), "frame");
+  const hasB3 = Object.prototype.hasOwnProperty.call(f, "scene3d_blake3");
+  const hasHex = Object.prototype.hasOwnProperty.call(f, "scene3d_le_hex");
+  if (hasB3 !== hasHex) throw new Error("Incomplete scene3d field pair in protocol-2 frame");
+  let scene3d = null;
+  if (hasB3) {
+    const sceneBytes = unhex(f.scene3d_le_hex);
+    scene3d = decodeScene3d(sceneBytes, f.scene3d_blake3);
+  }
+  const rectBytes = unhex(f.rects_le_hex || "");
+  if (rectBytes.length % 20 !== 0 || rectBytes.length > 4096 * 20) throw new Error("Invalid rects payload size");
+  const dv = new DataView(rectBytes.buffer, rectBytes.byteOffset, rectBytes.byteLength), rects = [];
+  for (let i = 0; i < rectBytes.length; i += 20) {
+    const x = dv.getFloat32(i, true), y = dv.getFloat32(i + 4, true), w = dv.getFloat32(i + 8, true), h = dv.getFloat32(i + 12, true), rgba = dv.getUint32(i + 16, true);
+    if (![x, y, w, h].every(Number.isFinite) || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.00001 || y + h > 1.00001) {
+      throw new Error("Invalid frame rectangle bounds");
+    }
+    rects.push([x, y, w, h, rgba]);
+  }
+  const hud = utf8.decode(unhex(f.hud_hex || ""));
+  if (hud.length > 4096) throw new Error("HUD exceeds 4096 bytes");
+  const samples = Number(f.samples), pcm = unhex(f.pcm16le_hex || "");
+  if (pcm.length !== 0 && pcm.length !== samples * 4) throw new Error("PCM16 stereo length mismatch");
+  return { tick: Number(f.tick), stateBlake3: f.state_blake3, firstSample: Number(f.first_sample), samples, clear: Number(f.clear) >>> 0, scene3d, rects, hud, pcm };
+}
+function createAudioEngine() {
+  const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext, pending = [];
+  let ctx = null, gain = null, nextTime = 0, unlocked = false, muted = false, hidden = false, pendingFrames = 0;
+  const stats = { sampleRate: CONFIG.sampleRateHz, channels: CONFIG.channels, state: "suspended", muted: false, unlocked: false, decodedFrames: 0, scheduledFrames: 0, scheduledBuffers: 0, nonZeroSamples: 0, peakAmplitude: 0, lastFrameSamples: 0 };
+  function ensureContext() {
+    if (!ctx && Ctor) {
+      ctx = new Ctor({ sampleRate: CONFIG.sampleRateHz });
+      gain = ctx.createGain(); gain.gain.value = muted ? 0 : 1; gain.connect(ctx.destination);
+      stats.sampleRate = ctx.sampleRate || CONFIG.sampleRateHz;
+    }
+    return ctx;
+  }
+  function updateState() {
+    stats.muted = muted; stats.unlocked = unlocked;
+    stats.state = hidden ? "paused_hidden" : !ctx ? "suspended" : muted ? "muted" : ctx.state;
+  }
+  function scheduleChunk(chunk) {
+    if (!ctx || ctx.state !== "running" || muted || hidden || chunk.frames === 0) return false;
+    const buf = ctx.createBuffer(2, chunk.frames, CONFIG.sampleRateHz);
+    buf.getChannelData(0).set(chunk.left); buf.getChannelData(1).set(chunk.right);
+    const now = ctx.currentTime;
+    if (nextTime < now + 0.005 || nextTime - now > 0.25) nextTime = now + 0.015;
+    const src = ctx.createBufferSource(); src.buffer = buf; src.connect(gain); src.start(nextTime);
+    nextTime += buf.duration; stats.scheduledFrames += chunk.frames; stats.scheduledBuffers += 1;
+    return true;
+  }
+  function flushPending() {
+    while (pending.length > 0 && ctx && ctx.state === "running" && !muted && !hidden) {
+      const chunk = pending.shift(); pendingFrames -= chunk.frames; scheduleChunk(chunk);
+    }
+    updateState();
+  }
+  function unlock() {
+    const c = ensureContext();
+    if (!c) { updateState(); return Promise.resolve(stats.state); }
+    if (!hidden && c.state === "suspended") {
+      try {
+        const p = c.resume();
+        if (p && typeof p.then === "function") {
+          p.then(() => { if (c.state === "running") { unlocked = true; flushPending(); } updateState(); })
+            .catch(() => { updateState(); });
+        }
+      } catch (_) {}
+    } else if (c.state === "running") {
+      unlocked = true;
+      flushPending();
+    }
+    updateState();
+    return Promise.resolve(stats.state);
+  }
+  function submitPcm(pcmBytes) {
+    stats.lastFrameSamples = pcmBytes.length / 4;
+    if (pcmBytes.length === 0) { updateState(); return; }
+    const frames = pcmBytes.length / 4, dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+    const left = new Float32Array(frames), right = new Float32Array(frames);
+    let nonZero = 0, peak = 0;
+    for (let i = 0; i < frames; i++) {
+      const l = dv.getInt16(i * 4, true) / 32768.0, r = dv.getInt16(i * 4 + 2, true) / 32768.0;
+      left[i] = l; right[i] = r;
+      const al = Math.abs(l), ar = Math.abs(r);
+      if (al > 0) nonZero += 1; if (ar > 0) nonZero += 1;
+      if (al > peak) peak = al; if (ar > peak) peak = ar;
+    }
+    stats.decodedFrames += frames; stats.nonZeroSamples += nonZero;
+    if (peak > stats.peakAmplitude) stats.peakAmplitude = peak;
+    const chunk = { left, right, frames };
+    if (!scheduleChunk(chunk)) {
+      pending.push(chunk); pendingFrames += frames;
+      while (pendingFrames > 4800 && pending.length > 0) pendingFrames -= pending.shift().frames;
+    }
+    updateState();
+  }
+  function setMuted(nextMuted) {
+    muted = Boolean(nextMuted);
+    if (gain && ctx) gain.gain.setTargetAtTime(muted ? 0 : 1, ctx.currentTime, 0.005);
+    if (!muted) flushPending();
+    updateState();
+  }
+  function setHidden(nextHidden) {
+    hidden = Boolean(nextHidden); nextTime = 0;
+    if (ctx) {
+      try {
+        if (hidden && ctx.state === "running") {
+          const p = ctx.suspend();
+          if (p && typeof p.then === "function") p.then(() => updateState()).catch(() => updateState());
+        } else if (!hidden && unlocked && !muted && ctx.state === "suspended") {
+          const p = ctx.resume();
+          if (p && typeof p.then === "function") p.then(() => { flushPending(); updateState(); }).catch(() => updateState());
+        }
+      } catch (_) {}
+    }
+    if (!hidden) flushPending();
+    updateState();
+    return Promise.resolve(stats.state);
+  }
+  return { stats, unlock, submitPcm, setMuted, setHidden, isMuted: () => muted };
+}
+"#
+}
+
+priv fn web_renderer_and_boot_js() -> str {
+    r#"const rgbaWord = (w) => [((w >>> 24) & 255) / 255, ((w >>> 16) & 255) / 255, ((w >>> 8) & 255) / 255, (w & 255) / 255];
+async function fetchOk(url, label) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(label + " fetch failed: HTTP " + resp.status + " (" + url + ")");
+  return resp;
+}
+async function createWebGpuRenderer(canvas, wgslCode, onError) {
+  if (typeof navigator === "undefined" || !("gpu" in navigator)) throw new Error("WebGPU unavailable in this browser");
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) throw new Error("No WebGPU adapter available");
+  const device = await adapter.requestDevice();
+  device.addEventListener("uncapturederror", (ev) => onError(ev.error || new Error("WebGPU uncaptured error")));
+  const ctx = canvas.getContext("webgpu");
+  if (!ctx) throw new Error("Canvas WebGPU context unavailable");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  device.pushErrorScope("validation");
+  ctx.configure({ device, format, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  const shader = device.createShaderModule({ code: wgslCode });
+  if (typeof shader.getCompilationInfo === "function") {
+    const info = await shader.getCompilationInfo();
+    const errs = info.messages.filter((m) => m.type === "error");
+    if (errs.length > 0) throw new Error("WGSL compilation failed: " + errs.map((m) => m.message).join("; "));
+  }
+  const blend = { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } };
+  const pipeline2d = await device.createRenderPipelineAsync({
+    layout: "auto",
+    vertex: { module: shader, entryPoint: "vs_rect", buffers: [{ arrayStride: 32, stepMode: "instance", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x4" }, { shaderLocation: 1, offset: 16, format: "float32x4" }] }] },
+    fragment: { module: shader, entryPoint: "fs_rect", targets: [{ format, blend }] },
+    primitive: { topology: "triangle-list" },
+  });
+  const geomBindLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+    ],
+  });
+  const shadeBindLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+    ],
+  });
+  const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [geomBindLayout] });
+  const sceneLayout = device.createPipelineLayout({ bindGroupLayouts: [geomBindLayout, shadeBindLayout] });
+  const pipelineShadow3d = await device.createRenderPipelineAsync({
+    layout: shadowLayout,
+    vertex: { module: shader, entryPoint: "vs_shadow3d" },
+    primitive: { topology: "triangle-list", cullMode: "none" },
+    depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+  });
+  const pipeline3d = await device.createRenderPipelineAsync({
+    layout: sceneLayout,
+    vertex: { module: shader, entryPoint: "vs_mesh3d" },
+    fragment: { module: shader, entryPoint: "fs_mesh3d", targets: [{ format }] },
+    primitive: { topology: "triangle-list", cullMode: "none" },
+    depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+  });
+  const rectBuf = device.createBuffer({ size: 4096 * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const uniformBuf = device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const shadowTex = device.createTexture({ size: [2048, 2048, 1], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  const shadowView = shadowTex.createView();
+  const initErr = await device.popErrorScope();
+  if (initErr) throw new Error("WebGPU init validation error: " + initErr.message);
+  let depthTex = null, depthW = 0, depthH = 0;
+  let readbackTex = null, readbackW = 0, readbackH = 0, readbackBuf = null, readbackBytes = 0;
+  let lastRenderedFrame = null, readbackCount = 0, renderCount = 0;
+  const sbufs = { v: null, c: null, i: null, p: null, m: null, l: null };
+  function ensureStorage(key, typedArr) {
+    const need = Math.max(16, (typedArr.byteLength + 15) & ~15);
+    let slot = sbufs[key];
+    if (!slot || slot.size < need) {
+      if (slot) slot.buf.destroy();
+      const cap = Math.max(need, slot ? slot.size * 2 : 256);
+      slot = { buf: device.createBuffer({ size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }), size: cap };
+      sbufs[key] = slot;
+    }
+    device.queue.writeBuffer(slot.buf, 0, typedArr);
+    return slot.buf;
+  }
+  function resize(logicalW, logicalH, dpr) {
+    const s = Math.min(4, Math.max(0.5, Number.isFinite(dpr) ? dpr : 1));
+    const pw = Math.min(8192, Math.max(1, Math.round(logicalW * s))), ph = Math.min(8192, Math.max(1, Math.round(logicalH * s)));
+    const changed = canvas.width !== pw || canvas.height !== ph;
+    if (changed) {
+      canvas.width = pw; canvas.height = ph;
+      ctx.configure({ device, format, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      if (depthTex) { depthTex.destroy(); depthTex = null; depthW = 0; depthH = 0; }
+      if (readbackTex) { readbackTex.destroy(); readbackTex = null; readbackW = 0; readbackH = 0; }
+    }
+    return { width: canvas.width, height: canvas.height, changed };
+  }
+  function encodeFrame(encoder, targetTex, frame, w, h) {
+    const clear = rgbaWord(frame.clear), targetView = targetTex.createView();
+    const has3d = frame.scene3d !== null && frame.scene3d !== undefined;
+    if (has3d) {
+      const up = buildScene3dUpload(frame.scene3d, w, h);
+      if (!depthTex || depthW !== w || depthH !== h) {
+        if (depthTex) depthTex.destroy();
+        depthTex = device.createTexture({ size: [w, h, 1], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        depthW = w; depthH = h;
+      }
+      device.queue.writeBuffer(uniformBuf, 0, up.uniforms);
+      const vBuf = ensureStorage("v", up.vertices), cBuf = ensureStorage("c", up.corners);
+      const iBuf = ensureStorage("i", up.instances), pBuf = ensureStorage("p", up.palette);
+      const mBuf = ensureStorage("m", up.materials), lBuf = ensureStorage("l", up.lights);
+      const geomBind = device.createBindGroup({
+        layout: geomBindLayout,
+        entries: [
+          { binding: 0, resource: { buffer: uniformBuf } },
+          { binding: 1, resource: { buffer: vBuf } },
+          { binding: 2, resource: { buffer: cBuf } },
+          { binding: 3, resource: { buffer: iBuf } },
+          { binding: 4, resource: { buffer: pBuf } },
+        ],
+      });
+      const shadeBind = device.createBindGroup({
+        layout: shadeBindLayout,
+        entries: [
+          { binding: 0, resource: { buffer: mBuf } },
+          { binding: 1, resource: { buffer: lBuf } },
+          { binding: 2, resource: shadowView },
+        ],
+      });
+      if (up.hasShadow) {
+        const sp = encoder.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: { view: shadowView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
+        });
+        sp.setPipeline(pipelineShadow3d); sp.setBindGroup(0, geomBind); sp.draw(up.cornerCount); sp.end();
+      }
+      const p3 = encoder.beginRenderPass({
+        colorAttachments: [{ view: targetView, clearValue: clear, loadOp: "clear", storeOp: "store" }],
+        depthStencilAttachment: { view: depthTex.createView(), depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
+      });
+      p3.setPipeline(pipeline3d); p3.setBindGroup(0, geomBind); p3.setBindGroup(1, shadeBind);
+      p3.draw(up.cornerCount); p3.end();
+    }
+    if (!has3d || frame.rects.length > 0) {
+      if (frame.rects.length > 0) {
+        const inst = new Float32Array(frame.rects.length * 8);
+        for (let i = 0; i < frame.rects.length; i++) {
+          const [x, y, rw, rh, c] = frame.rects[i], rgba = rgbaWord(c);
+          inst.set([x, y, rw, rh, rgba[0], rgba[1], rgba[2], rgba[3]], i * 8);
+        }
+        device.queue.writeBuffer(rectBuf, 0, inst);
+      }
+      const p2 = encoder.beginRenderPass({
+        colorAttachments: [{ view: targetView, clearValue: clear, loadOp: has3d ? "load" : "clear", storeOp: "store" }],
+      });
+      p2.setPipeline(pipeline2d);
+      if (frame.rects.length > 0) { p2.setVertexBuffer(0, rectBuf); p2.draw(6, frame.rects.length); }
+      p2.end();
+    }
+  }
+  async function render(frame) {
+    lastRenderedFrame = frame;
+    const w = canvas.width, h = canvas.height;
+    device.pushErrorScope("validation");
+    const encoder = device.createCommandEncoder(), tex = ctx.getCurrentTexture();
+    encodeFrame(encoder, tex, frame, w, h);
+    device.queue.submit([encoder.finish()]);
+    renderCount += 1;
+    const err = await device.popErrorScope();
+    if (err) throw new Error("WebGPU frame validation error: " + err.message);
+  }
+  async function samplePixels(coords) {
+    if (!lastRenderedFrame) return coords.map(() => null);
+    const w = canvas.width, h = canvas.height, bpr = Math.ceil((w * 4) / 256) * 256, needed = bpr * h;
+    if (!readbackTex || readbackW !== w || readbackH !== h) {
+      if (readbackTex) readbackTex.destroy();
+      readbackTex = device.createTexture({ size: [w, h, 1], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      readbackW = w; readbackH = h;
+    }
+    if (!readbackBuf || readbackBytes !== needed) {
+      if (readbackBuf) readbackBuf.destroy();
+      readbackBuf = device.createBuffer({ size: needed, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      readbackBytes = needed;
+    }
+    device.pushErrorScope("validation");
+    const encoder = device.createCommandEncoder();
+    encodeFrame(encoder, readbackTex, lastRenderedFrame, w, h);
+    encoder.copyTextureToBuffer({ texture: readbackTex }, { buffer: readbackBuf, bytesPerRow: bpr }, [w, h, 1]);
+    device.queue.submit([encoder.finish()]);
+    const err = await device.popErrorScope();
+    if (err) throw new Error("WebGPU readback validation error: " + err.message);
+    await readbackBuf.mapAsync(GPUMapMode.READ);
+    const data = new Uint8Array(readbackBuf.getMappedRange());
+    const out = coords.map(([nx, ny]) => {
+      const px = Math.min(w - 1, Math.max(0, Math.floor(nx * w)));
+      const py = Math.min(h - 1, Math.max(0, Math.floor(ny * h)));
+      const off = py * bpr + px * 4;
+      const c = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+      if (format === "bgra8unorm") { const t = c[0]; c[0] = c[2]; c[2] = t; }
+      return c.join(",");
+    });
+    readbackBuf.unmap();
+    readbackCount += 1;
+    return out;
+  }
+  async function samplePixel(nx, ny) { return (await samplePixels([[nx, ny]]))[0]; }
+  return {
+    adapter: [adapter.info?.vendor || "", adapter.info?.architecture || "", adapter.info?.description || ""],
+    format, resize, render, samplePixel, samplePixels,
+    getReadbackCount: () => readbackCount, getRenderCount: () => renderCount,
+  };
+}
+globalThis.__flokiWebRuntime = {
+  blake3Hex, sha256Hex, checkWasmModule, decodeScene3d, buildScene3dUpload,
+  decodeBindings, parseReadyLine, parseFrameLine, createInputMap, padAxisToI32,
+  createPersistentWasiSession, runWasiTranscript, createAudioEngine, createWebGpuRenderer,
+};
+async function boot() {
+  const el = (id) => document.getElementById(id);
+  const canvas = el(CONFIG.canvasId), hudEl = el("floki-hud"), statusEl = el("floki-status"), tickEl = el("floki-tick"), muteBtn = el("floki-mute");
+  const audio = createAudioEngine();
+  const host = window.flokiHost = {
+    ready: false, error: null, titleId: CONFIG.titleId, protocol: 2, wasmSha256: null, planSha256: null,
+    bindingsCount: 0, adapter: null, format: null, canvasExtent: { width: CONFIG.physicalWidth, height: CONFIG.physicalHeight },
+    tick: 0, hud: "", rectCount: 0, hasScene3d: false, scene3dBlake3: null, scene3dDrawCount: 0, pcmBytes: 0,
+    steps: 0, maxSteps: CONFIG.maxSteps, runtimeMode: null, sessionInstantiations: 0, totalStepsExecuted: 0,
+    readbackCount: 0, readbackColors: [], audio: audio.stats,
+  };
+  function publishStatus() {
+    if (window.self !== window.top) {
+      try { window.parent.postMessage({ type: "floki:status", ready: host.ready, error: host.error, tick: host.tick, hud: host.hud, hasScene3d: host.hasScene3d, audioState: audio.stats.state }, "*"); } catch (_) {}
+    }
+  }
+  function fail(err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    host.error = msg; host.ready = false;
+    if (statusEl) statusEl.textContent = "Error: " + msg;
+    publishStatus();
+  }
+  const wasmBytes = new Uint8Array(await (await fetchOk(CONFIG.wasmUrl, "WASM module")).arrayBuffer());
+  host.wasmSha256 = await sha256Hex(wasmBytes);
+  if (host.wasmSha256 !== CONFIG.expectedWasmSha256) throw new Error("WASM SHA-256 mismatch: expected " + CONFIG.expectedWasmSha256 + ", got " + host.wasmSha256);
+  const mod = await WebAssembly.compile(wasmBytes);
+  checkWasmModule(wasmBytes, mod);
+  const wgslCode = await (await fetchOk(CONFIG.wgslUrl, "WGSL shader")).text();
+  if (!wgslCode.trim()) throw new Error("WGSL shader source is empty");
+  const gpu = await createWebGpuRenderer(canvas, wgslCode, fail);
+  host.adapter = gpu.adapter; host.format = gpu.format;
+  let session = null, ready = null, inputMap = null, lastFrame = null;
+  let pending = Promise.resolve(), paused = document.hidden, padWasConnected = false;
+  const params = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
+  let autoStep = params.get("manual") !== "1";
+  async function openFreshSession() {
+    if (session) { try { await session.close(); } catch (_) {} session = null; }
+    session = createPersistentWasiSession(mod);
+    host.runtimeMode = session.mode;
+    host.sessionInstantiations += 1;
+    ready = parseReadyLine(await session.nextLine(), CONFIG.expectedPlanSha256);
+    host.planSha256 = ready.planSha256;
+    host.bindingsCount = ready.bindings.length;
+    host.maxSteps = Math.min(CONFIG.maxSteps, ready.tickLimit);
+    inputMap = createInputMap(ready.bindings);
+    host.inputMap = inputMap;
+    return parseFrameLine(await session.requestLine("frame"));
+  }
+  function applyFrame(frame, playAudio) {
+    lastFrame = frame;
+    if (playAudio) audio.submitPcm(frame.pcm);
+    host.tick = frame.tick; host.hud = frame.hud; host.rectCount = frame.rects.length;
+    host.hasScene3d = frame.scene3d !== null;
+    host.scene3dBlake3 = frame.scene3d ? frame.scene3d.blake3 : null;
+    host.scene3dDrawCount = frame.scene3d ? frame.scene3d.draws.length : 0;
+    host.pcmBytes = frame.pcm.length; host.steps = frame.tick;
+    host.readbackCount = gpu.getReadbackCount();
+    if (hudEl) hudEl.textContent = frame.hud;
+    if (tickEl) tickEl.textContent = "Tick " + frame.tick + " / " + host.maxSteps;
+    if (statusEl) statusEl.textContent = "WebGPU ready (" + host.runtimeMode + ") | Audio " + audio.stats.state + " (" + audio.stats.sampleRate + " Hz)";
+    publishStatus();
+  }
+  async function stepOne(pairs, shouldRender) {
+    if (!session || session.isExited() || host.tick >= host.maxSteps) return lastFrame;
+    const cmd = pairs.length > 0 ? "step_frame " + pairs.join(" ") : "step_frame";
+    const frame = parseFrameLine(await session.requestLine(cmd));
+    host.totalStepsExecuted += 1;
+    if (shouldRender) await gpu.render(frame);
+    applyFrame(frame, true);
+    return frame;
+  }
+  async function stepTick(pairs) {
+    if (paused || host.tick >= host.maxSteps) return lastFrame;
+    audio.unlock();
+    return stepOne(pairs || [], true);
+  }
+  async function resetGame(opts) {
+    audio.unlock();
+    if (opts && typeof opts.autoStep === "boolean") autoStep = opts.autoStep;
+    const frame = await openFreshSession();
+    await gpu.render(frame);
+    applyFrame(frame, false);
+    return frame;
+  }
+  const queue = (fn) => { pending = pending.then(fn).catch(fail); return pending; };
+  const initialFrame = await openFreshSession();
+  await gpu.render(initialFrame);
+  applyFrame(initialFrame, false);
+  const leftBind = inputMap.findDirectional(-1) || { action: 1, value: -1, mode: 1, tag: 1, code: 0x25 };
+  const rightBind = inputMap.findDirectional(1) || { action: 1, value: 1, mode: 1, tag: 1, code: 0x27 };
+  function bindButtonControl(btn, bind) {
+    if (!btn) return;
+    if (bind.tag === 1 && inputMap.hasKey(bind.code)) {
+      btn.addEventListener("pointerdown", () => { audio.unlock(); inputMap.windowsKey(bind.code, true); if (!autoStep) queue(() => stepTick(inputMap.takeInput())); });
+      const up = () => { inputMap.windowsKey(bind.code, false); if (!autoStep && bind.mode === 2) queue(() => stepTick(inputMap.takeInput())); };
+      btn.addEventListener("pointerup", up); btn.addEventListener("pointercancel", up); btn.addEventListener("pointerleave", up);
+    } else {
+      btn.addEventListener("click", () => { audio.unlock(); queue(() => stepTick([bind.action, bind.value])); });
+    }
+  }
+  bindButtonControl(el("floki-left"), leftBind);
+  bindButtonControl(el("floki-right"), rightBind);
+  const resetBtn = el("floki-reset");
+  if (resetBtn) resetBtn.addEventListener("click", () => { audio.unlock(); queue(() => resetGame()); });
+  if (muteBtn) muteBtn.addEventListener("click", () => {
+    audio.unlock(); const next = !audio.isMuted(); audio.setMuted(next); muteBtn.textContent = next ? "Unmute" : "Mute";
+    if (statusEl) statusEl.textContent = "WebGPU ready (" + host.runtimeMode + ") | Audio " + audio.stats.state + " (" + audio.stats.sampleRate + " Hz)";
+  });
+  const MOUSE_VK = [1, 4, 2];
+  canvas.addEventListener("pointerdown", (ev) => {
+    canvas.focus(); audio.unlock();
+    const vk = MOUSE_VK[ev.button];
+    if (vk && inputMap && inputMap.hasKey(vk)) { inputMap.windowsKey(vk, true); if (!autoStep) queue(() => stepTick(inputMap.takeInput())); }
+  });
+  window.addEventListener("pointerup", (ev) => {
+    const vk = MOUSE_VK[ev.button];
+    if (vk && inputMap && inputMap.hasKey(vk)) inputMap.windowsKey(vk, false);
+  });
+  window.addEventListener("keydown", (ev) => {
+    if (paused || !inputMap) return;
+    audio.unlock();
+    const vk = KEY_TO_VK[ev.code];
+    if (vk && inputMap.hasKey(vk)) {
+      ev.preventDefault();
+      if (!ev.repeat) {
+        inputMap.windowsKey(vk, true);
+        if (!autoStep) queue(() => stepTick(inputMap.takeInput()));
+      }
+    }
+  });
+  window.addEventListener("keyup", (ev) => {
+    if (!inputMap) return;
+    const vk = KEY_TO_VK[ev.code];
+    if (vk && inputMap.hasKey(vk)) {
+      ev.preventDefault();
+      inputMap.windowsKey(vk, false);
+      if (!autoStep) {
+        const pairs = inputMap.takeInput();
+        if (pairs.length > 0) queue(() => stepTick(pairs));
+      }
+    }
+  });
+  window.addEventListener("blur", () => { if (inputMap) inputMap.reset(); });
+  document.addEventListener("visibilitychange", () => {
+    paused = document.hidden;
+    if (paused && inputMap) inputMap.reset();
+    audio.setHidden(paused);
+    if (!paused && lastFrame) queue(async () => { await gpu.render(lastFrame); applyFrame(lastFrame, false); });
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+      const r = canvas.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        const w = Math.min(CONFIG.logicalWidth, Math.max(160, Math.round(r.width)));
+        const h = Math.max(90, Math.round(w * (CONFIG.logicalHeight / CONFIG.logicalWidth)));
+        const resized = gpu.resize(w, h, window.devicePixelRatio || CONFIG.initialDpr);
+        host.canvasExtent = { width: resized.width, height: resized.height };
+        if (resized.changed && lastFrame) queue(async () => { await gpu.render(lastFrame); applyFrame(lastFrame, false); });
+      }
+    }).observe(canvas);
+  }
+  function pollGamepadIntoMap() {
+    if (!inputMap || typeof navigator.getGamepads !== "function") return;
+    const pad = Array.from(navigator.getGamepads() || []).find((g) => g && g.connected);
+    if (pad) {
+      let mask = 0;
+      for (const [idx, bit] of PAD_MASKS) { if (pad.buttons[idx]?.pressed) mask |= bit; }
+      inputMap.windowsPad(mask, padAxisToI32(pad.axes[0] || 0));
+      padWasConnected = true;
+    } else if (padWasConnected) {
+      inputMap.disconnectPad();
+      padWasConnected = false;
+    }
+  }
+  let lastRafMs = null, accumMs = 0, rafBusy = false;
+  const STEP_MS = 1000.0 / 240.0, MAX_STEPS_PER_RAF = 8;
+  function rafLoop(nowMs) {
+    if (lastRafMs === null) { lastRafMs = nowMs; }
+    else {
+      const dt = Math.min(100.0, Math.max(0.0, nowMs - lastRafMs));
+      lastRafMs = nowMs;
+      if (!paused && autoStep && !rafBusy && session && !session.isExited() && host.tick < host.maxSteps) {
+        accumMs = Math.min(accumMs + dt, STEP_MS * MAX_STEPS_PER_RAF);
+        let due = Math.floor(accumMs / STEP_MS);
+        if (due > 0) {
+          accumMs -= due * STEP_MS;
+          const remaining = host.maxSteps - host.tick;
+          if (due > remaining) due = remaining;
+          rafBusy = true;
+          queue(async () => {
+            try {
+              let frame = lastFrame;
+              for (let s = 0; s < due; s++) {
+                pollGamepadIntoMap();
+                const pairs = inputMap.takeInput();
+                frame = await stepOne(pairs, false);
+              }
+              if (frame) { await gpu.render(frame); applyFrame(frame, false); }
+            } finally { rafBusy = false; }
+          });
+        }
+      } else if (!paused && !autoStep) {
+        pollGamepadIntoMap();
+      }
+    }
+    requestAnimationFrame(rafLoop);
+  }
+  requestAnimationFrame(rafLoop);
+  host.runTranscript = async (lines) => Array.from(await runWasiTranscript(mod, lines));
+  host.samplePixel = (nx, ny) => queue(async () => { const c = await gpu.samplePixel(nx, ny); host.readbackCount = gpu.getReadbackCount(); return c; });
+  host.samplePixels = (coords) => queue(async () => { const cs = await gpu.samplePixels(coords); host.readbackCount = gpu.getReadbackCount(); return cs; });
+  host.stepAction = (a, v) => queue(() => stepTick([a, v]));
+  host.stepTick = (pairs) => queue(() => stepTick(pairs || []));
+  host.reset = (opts) => queue(() => resetGame(opts));
+  host.setAutoStep = (v) => { autoStep = Boolean(v); accumMs = 0; };
+  host.isAutoStepping = () => autoStep;
+  host.setPaused = (v) => { paused = Boolean(v); if (paused && inputMap) inputMap.reset(); };
+  host.setMuted = (m) => audio.setMuted(m);
+  host.unlockAudio = () => audio.unlock();
+  host.ready = true; publishStatus();
+}
+if (typeof document !== "undefined" && document.getElementById(CONFIG.canvasId)) {
+  boot().catch(failBoot);
+}
+function failBoot(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (typeof window !== "undefined") {
+    window.flokiHost = window.flokiHost || {};
+    window.flokiHost.error = msg; window.flokiHost.ready = false;
+  }
+  const st = typeof document !== "undefined" ? document.getElementById("floki-status") : null;
+  if (st) st.textContent = "Error: " + msg;
+}
+"#
+}
