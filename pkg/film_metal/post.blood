@@ -1,0 +1,389 @@
+namespace floki_film_metal
+
+/// Metadata for one GPU-resident plate retained in `Take` across exposures
+/// (matching F3 `RetainedPlateIndex` slots `0..VISIBILITY_PLATE_BASE`).
+@derive(Copy, Eq, Show)
+pub struct RetainedPlate {
+    pub width: u32
+    pub height: u32
+    pub x: u32
+    pub y: u32
+}
+
+/// Controls retained plate persistence, selective readbacks, and optional
+/// post-scene GPU timestamp splitting on `Take.render_post`.
+@derive(Copy, Eq)
+pub struct ExposureOptions {
+    /// Persist `OP_SAVE_PLATE` slots `< VISIBILITY_PLATE_BASE` in GPU memory
+    /// across exposures so subsequent frames reuse them with zero re-bake.
+    pub retain_plates: bool = false
+    /// Read back receiver `surfaces[0]` RGBA8 bytes. Set false when an F5 pass
+    /// writes directly to NV12 or external VideoToolbox surfaces.
+    pub readback_color: bool = true
+    /// Read back visibility planes (`depths`, `slots`, `depth`, `things`,
+    /// `shadow`, `evidence`). Set false on production hot paths to keep
+    /// visibility GPU-private and eliminate ~149 MiB/frame of HD readback.
+    pub readback_visibility: bool = true
+    /// Insert a Metal command boundary between scene ops and F5 post steps
+    /// so `post_gpu_ns` reports isolated post-scene GPU duration. Leave false
+    /// in production to fuse F2 scene + F5 finish into one command buffer.
+    pub split_post: bool = false
+}
+
+/// Selects a GPU-resident exposure attachment for an F5 custom compute step.
+@derive(Copy, Eq, Show)
+pub enum PostTextureSource {
+    /// Resident receiver scene color target (`surfaces[0]`, `Rgba8Unorm`).
+    Color
+    /// Resident receiver visibility closest depth (`R32Float`).
+    Depth
+    /// Resident receiver visibility closest thing/parent ID (`R32Uint`).
+    Things
+    /// Resident receiver 4-lane visibility depths (`Rgba32Float`).
+    SampleDepths
+    /// Resident receiver 4-lane visibility surface slots (`Rgba32Uint`).
+    SampleSlots
+    /// Resident receiver visibility shadow/AO map (`Rgba32Float`).
+    Shadow
+    /// Resident saved or retained plate (`0..VISIBILITY_PLATE_BASE`).
+    Plate { slot: u32 }
+    /// Custom intermediate or output texture declared in `PostPass.targets`.
+    Target { index: u32 }
+}
+
+/// Custom texture target allocated for F5 post-scene passes or backed by a
+/// caller-owned external Metal texture (such as a VideoToolbox IOSurface plane).
+pub struct PostTarget {
+    pub format: floki_metal.SurfaceFormat
+    pub width: u32
+    pub height: u32
+    pub bytes: Vec<u8> = []
+    pub clear: bool = true
+    pub readback: bool = true
+    pub external: Option<floki_metal.ExternalTexture> = .None
+}
+
+/// Custom uniform or storage buffer bound by F5 post-scene passes.
+pub struct PostBuffer {
+    pub bytes: Vec<u8> = []
+    pub zero_bytes: u64 = 0
+    pub stride: u32 = 4
+    pub readback: bool = false
+}
+
+/// Binds a `PostPass.buffers[buffer]` entry to an explicit MSL `[[buffer(slot)]]`.
+@derive(Copy, Eq)
+pub struct PostBufferBinding {
+    pub buffer: u32
+    pub slot: u32
+    pub access: floki_pass.PassAccess = .Read
+}
+
+/// Binds a resident exposure or custom texture to an explicit MSL `[[texture(slot)]]`.
+@derive(Copy, Eq)
+pub struct PostTextureBinding {
+    pub source: PostTextureSource
+    pub slot: u32
+    pub access: floki_pass.PassAccess = .Read
+}
+
+/// One show-owned F5 MSL compute dispatch executed immediately after F2 scene
+/// recording on the still GPU-resident attachments.
+pub struct PostStep {
+    pub source: u32
+    pub entry: str
+    pub threads: [u32; 3] = [16, 16, 1]
+    pub groups: [u32; 3] = [1, 1, 1]
+    pub buffers: Vec<PostBufferBinding> = []
+    pub textures: Vec<PostTextureBinding> = []
+}
+
+/// Complete show-owned F5 post-scene pass graph attached to one exposure.
+pub struct PostPass {
+    pub sources: Vec<str> = []
+    pub buffers: Vec<PostBuffer> = []
+    pub targets: Vec<PostTarget> = []
+    pub steps: Vec<PostStep> = []
+}
+
+/// Completed F1 + F2 + F5 exposure result. `frame` is present when both
+/// `readback_color` and `readback_visibility` were requested. `post_buffers`
+/// and `post_targets` are indexed by caller declaration order in `PostPass`.
+pub struct PostFrame {
+    pub frame: Option<MetalFrame>
+    pub rgba: Vec<u8>
+    pub post_buffers: Vec<floki_metal.PassOutput>
+    pub post_targets: Vec<floki_metal.PassOutput>
+    pub pipelines: Vec<floki_metal.PipelineCheck>
+    pub timing: floki_film_pass.Vis3dTiming
+    pub post_gpu_ns: u64
+    pub wait_ns: u64
+    pub readback_ns: u64
+    pub peak_bytes: u64
+}
+
+priv struct PostExposure {
+    base: Exposure
+    options: ExposureOptions
+    saved_plates: Map<u32, SavedPlate>
+    buffer_slots: Vec<u32>
+    target_slots: Vec<u32>
+}
+
+priv fn resolve_post_texture(mut plan: floki_metal.Sequence, mut scope: PlateScope,
+    gate: Attachments, color: u32, target_slots: [u32], source: PostTextureSource)
+    -> u32 fails { floki_pass.MetalError } {
+    match source {
+        .Color => color,
+        .Depth => gate.depth,
+        .Things => gate.things,
+        .SampleDepths => gate.depths,
+        .SampleSlots => gate.slots,
+        .Shadow => gate.shadow,
+        .Plate { slot } => {
+            if slot >= floki_ink.VISIBILITY_PLATE_BASE { fail .Invalid { at: .Surface } }
+            let .Some(found) = resolve_plate(mut plan, mut scope, slot) else {
+                fail .Invalid { at: .Surface }
+            }
+            found.slot
+        },
+        .Target { index } => {
+            if index.to_u64() >= target_slots.len() { fail .Invalid { at: .Surface } }
+            target_slots[index.to_u64()]
+        },
+    }
+}
+
+priv fn record_post_resources(mut plan: floki_metal.Sequence, post: PostPass)
+    -> (Vec<u32>, Vec<u32>) fails { floki_pass.MetalError } {
+    let buffer_slots = Vec.with_capacity<u32>(post.buffers.len())
+    for item in post.buffers {
+        let slot = plan.resources.len().to_u32()
+        plan.resources.push(floki_metal.SequenceResource {
+            input: floki_metal.PassInput { slot, bytes: item.bytes.clone() },
+            stride: item.stride, zero_bytes: item.zero_bytes, readback: item.readback,
+        })
+        buffer_slots.push(slot)
+    }
+    let target_slots = Vec.with_capacity<u32>(post.targets.len())
+    for item in post.targets {
+        let slot = plan.resources.len().to_u32()
+        if item.external is .Some(ext) {
+            if item.readback || !item.bytes.is_empty() || item.width != ext.width ||
+                item.height != ext.height || item.format != ext.format {
+                fail .Invalid { at: .Surface }
+            }
+            plan.resources.push(floki_metal.SequenceResource {
+                input: floki_metal.PassInput { slot, bytes: [] },
+                surface: .Some(ext.format), width: ext.width, height: ext.height,
+                clear: false, readback: false, external: .Some(ext),
+            })
+        } else {
+            plan.resources.push(floki_metal.SequenceResource {
+                input: floki_metal.PassInput { slot, bytes: item.bytes.clone() },
+                surface: .Some(item.format), width: item.width, height: item.height,
+                clear: item.clear, readback: item.readback,
+            })
+        }
+        target_slots.push(slot)
+    }
+    (move buffer_slots, move target_slots)
+}
+
+priv fn record_post_exposure(scene: floki_ink.CompiledScene, vis: floki_visibility.Vis3dScene,
+    ray: bool, options: ExposureOptions, post: PostPass, probe: floki_visibility.Probe,
+    feeds: [floki_film_pass.CameraFeed], retained_plates: Map<u32, RetainedPlate>)
+    -> PostExposure fails { floki_pass.MetalError } {
+    if probe.width != 0 && !options.readback_visibility { fail .Invalid { at: .Shape } }
+    if options.split_post && post.steps.is_empty() { fail .Invalid { at: .Dispatch } }
+    validate_packet(scene)?
+    floki_film_pass.validate_ink_scene(scene.width, scene.height, scene, feeds) catch {
+        _ => fail .Invalid { at: .Surface }
+    }
+    let plan = floki_metal.Sequence {}
+    let scope = PlateScope {
+        plates: Map.new<u32, Plate>(), retained: retained_plates.clone(),
+        saved: Map.new<u32, SavedPlate>(), retain: false,
+    }
+    let passes = Vec.new<floki_metal.SequenceStep>()
+    let producers = Vec.new<View>()
+    let vis_policy: ReadbackPolicy = if options.readback_visibility { .Read } else { .Resident }
+    let color_policy: ReadbackPolicy = if options.readback_color { .Read } else { .Resident }
+    let receiver = visibility(mut plan, mut passes, scene, vis, probe, ray, .Receiver, vis_policy)?
+    for feed in feeds {
+        let plate = feed.compile(scene.width, scene.height) catch { _ => fail .Invalid { at: .Surface } }
+        validate_packet(plate)?
+        let view = visibility(mut plan, mut passes, plate, feed.geometry, probe, ray, .Producer, vis_policy)?
+        let _ = record_scene(mut plan, mut scope, plate, feed.geometry, view.gate, .Producer, .Resident)?
+        if probe.width != 0 { producers.push(move view) }
+    }
+    scope.retain = options.retain_plates
+    let color = record_scene(mut plan, mut scope, scene, vis, receiver.gate, .Receiver, color_policy)?
+    if options.retain_plates {
+        let keys = scope.saved.keys_view()
+        for i in 0..keys.len() {
+            let slot = keys[i]
+            if scope.saved.lookup(slot) is .Some(entry) {
+                plan.resources[entry.resource.to_u64()].retain_as = .Some(slot)
+            }
+        }
+    }
+    let scene_steps = plan.steps.len()
+    let (buffer_slots, target_slots) = record_post_resources(mut plan, post)?
+    append_scene_sources(mut plan, ray)
+    let source_base = plan.sources.len()
+    for src in post.sources { plan.sources.push(src.clone()) }
+    for step in post.steps {
+        if step.source.to_u64() >= post.sources.len() { fail .Invalid { at: .Dispatch } }
+        let bufs = Vec.with_capacity<floki_metal.SequenceBinding>(step.buffers.len())
+        for item in step.buffers {
+            if item.buffer.to_u64() >= buffer_slots.len() { fail .Invalid { at: .Buffer } }
+            bufs.push(bind_slot(buffer_slots[item.buffer.to_u64()], item.slot, item.access))
+        }
+        let texs = Vec.with_capacity<floki_metal.SequenceBinding>(step.textures.len())
+        for item in step.textures {
+            let res = resolve_post_texture(mut plan, mut scope, receiver.gate, color,
+                target_slots.view_of(), item.source)?
+            texs.push(bind_slot(res, item.slot, item.access))
+        }
+        plan.steps.push(floki_metal.SequenceStep {
+            source: (source_base + step.source.to_u64()).to_u32(),
+            entry: step.entry.clone(),
+            threads: step.threads,
+            columns: step.groups[0],
+            rows: step.groups[1],
+            depth: step.groups[2],
+            buffers: move bufs,
+            textures: move texs,
+        })
+    }
+    plan.split = passes.len()
+    if options.split_post { plan.post_split = passes.len() + scene_steps }
+    passes.append_move(std.mem.take(mut plan.steps))
+    plan.steps = move passes
+    PostExposure {
+        base: Exposure { plan: move plan, producers: move producers, receiver: move receiver, color },
+        options, saved_plates: move scope.saved, buffer_slots: move buffer_slots, target_slots: move target_slots,
+    }
+}
+
+priv fn finish_post_exposure(exposure: PostExposure, vis: floki_visibility.Vis3dScene, ray: bool,
+    feeds: [floki_film_pass.CameraFeed], move report: floki_metal.SequenceReport)
+    -> PostFrame fails { floki_pass.MetalError } {
+    let floki_metal.SequenceReport { pipelines, outputs, gpu_ns, wait_ns, readback_ns, peak_bytes } = move report
+    let expected_clocks = if exposure.options.split_post { 3u64 } else { 2u64 }
+    if gpu_ns.len() != expected_clocks { fail .Invalid { at: .Output } }
+    let planes = Map.new<u32, Vec<u8>>()
+    for output in move outputs { planes.insert(output.slot, move output.bytes) }
+    let post_buffers = Vec.new<floki_metal.PassOutput>()
+    for i in 0..exposure.buffer_slots.len() {
+        let slot = exposure.buffer_slots[i]
+        if !exposure.base.plan.resources[slot.to_u64()].readback { continue }
+        post_buffers.push(floki_metal.PassOutput {
+            slot: i.to_u32(), role: .None, bytes: take_plane(mut planes, slot)?,
+        })
+    }
+    let post_targets = Vec.new<floki_metal.PassOutput>()
+    for i in 0..exposure.target_slots.len() {
+        let slot = exposure.target_slots[i]
+        if !exposure.base.plan.resources[slot.to_u64()].readback { continue }
+        post_targets.push(floki_metal.PassOutput {
+            slot: i.to_u32(), role: .None, bytes: take_plane(mut planes, slot)?,
+        })
+    }
+    let post_gpu_ns = if exposure.options.split_post { gpu_ns[2] } else { 0u64 }
+    let timing = floki_film_pass.Vis3dTiming {
+        pass1_ns: gpu_ns[0], pass2_ns: gpu_ns[1], rt_active: ray, tri_count: vis.tri_count(),
+    }
+    if exposure.options.readback_visibility && exposure.options.readback_color {
+        let rem = Vec.new<floki_metal.PassOutput>()
+        let keys = [k for k in planes.keys_view()]
+        for slot in keys {
+            if planes.remove(slot) is .Some(bytes) {
+                rem.push(floki_metal.PassOutput { slot, role: .None, bytes: move bytes })
+            }
+        }
+        let base_report = floki_metal.SequenceReport {
+            pipelines: pipelines.clone(), outputs: move rem,
+            gpu_ns: [gpu_ns[0], gpu_ns[1]], wait_ns, readback_ns, peak_bytes,
+        }
+        let frame = finish_exposure(exposure.base, vis, ray, feeds, move base_report)?
+        let rgba = frame.rgba.clone()
+        return PostFrame {
+            frame: .Some(move frame), rgba, post_buffers, post_targets, pipelines,
+            timing, post_gpu_ns, wait_ns, readback_ns, peak_bytes,
+        }
+    }
+    let rgba = if exposure.options.readback_color {
+        take_plane(mut planes, exposure.base.color)?
+    } else { [] }
+    if !planes.is_empty() { fail .Invalid { at: .Output } }
+    PostFrame {
+        frame: .None, rgba, post_buffers, post_targets, pipelines,
+        timing, post_gpu_ns, wait_ns, readback_ns, peak_bytes,
+    }
+}
+
+/// Eagerly acquire the authorized Metal device on this take so trusted host
+/// code can bind a VideoToolbox `CVMetalTextureCache` on the exact same device.
+pub fn Take.device(mut take: Take) -> floki_metal.DeviceBinding
+    needs { floki_metal.PassHost } fails { floki_pass.MetalError } {
+    take.session.open()?
+}
+
+pub fn Take.plate_info(take: Take, slot: u32) -> Option<RetainedPlate> {
+    take.plates.lookup(slot)
+}
+
+pub fn Take.retained_plate_count(take: Take) -> u64 {
+    take.plates.len()
+}
+
+pub fn Take.retained_plate_bytes(take: Take) -> u64 {
+    take.session.retained_bytes()
+}
+
+/// Evict one retained plate from GPU memory, keeping `Take` and `SequenceSession`
+/// in strict bijection with an F3 `RetainedPlateIndex`.
+pub fn Take.evict_plate(mut take: Take, slot: u32) -> bool needs { floki_metal.PassHost } {
+    let removed = take.plates.remove(slot).is_some()
+    let freed = take.session.evict_retained(slot)
+    removed || freed
+}
+
+/// Release every GPU-resident retained plate owned by this take.
+pub fn Take.clear_plates(mut take: Take) needs { floki_metal.PassHost } {
+    take.plates.clear()
+    take.session.clear_retained()
+}
+
+/// Render an F1 + F2 exposure and immediately execute show-owned F5 post-scene
+/// compute passes on the still GPU-resident `surfaces[0]`, visibility planes,
+/// and retained plates before readback or direct VideoToolbox encode.
+pub fn Take.render_post(mut take: Take, scene: floki_ink.CompiledScene,
+    vis: floki_visibility.Vis3dScene, ray: bool, options: ExposureOptions, post: PostPass,
+    probe: floki_visibility.Probe = floki_visibility.Probe {},
+    feeds: [floki_film_pass.CameraFeed] = [])
+    -> PostFrame needs { floki_metal.PassHost } fails { floki_pass.MetalError } {
+    let exposure = record_post_exposure(scene, vis, ray, options, post, probe, feeds, take.plates)?
+    let result = try take.session.run(exposure.base.plan)
+    let report = match move result {
+        .Ok(value) => move value,
+        .Err(error) => {
+            if take.session.retained_count() == 0 { take.plates.clear() }
+            fail error
+        },
+    }
+    if options.retain_plates {
+        let keys = exposure.saved_plates.keys_view()
+        for i in 0..keys.len() {
+            let slot = keys[i]
+            if exposure.saved_plates.lookup(slot) is .Some(entry) {
+                take.plates.insert(slot, RetainedPlate {
+                    width: entry.width, height: entry.height, x: entry.x, y: entry.y,
+                })
+            }
+        }
+    }
+    finish_post_exposure(exposure, vis, ray, feeds, move report)?
+}

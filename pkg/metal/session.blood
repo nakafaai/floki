@@ -30,17 +30,20 @@ priv enum SessionState {
     Lost
 }
 
-/// One main-thread owner. No pool, command or frame allocation lives here.
+/// One main-thread owner. Owns its Metal device, queue, reflected pipeline
+/// cache, and explicit GPU-resident retained texture slots until `close`.
 pub linear struct SequenceSession {
     priv state: SessionState
     priv cache: Vec<SequencePipeline>
+    priv retained: Map<u32, RetainedTexture>
     priv counters: SessionStats
 }
 
-/// Check authorization now. Defer device selection until the first valid plan.
+/// Check authorization now. Defer device selection until the first valid plan
+/// or an explicit `open`.
 pub fn SequenceSession.new(options: floki_pass.MetalOptions) -> SequenceSession fails { floki_pass.MetalError } {
     options.validate()?
-    SequenceSession { state: .Pending(options), cache: [], counters: SessionStats {} }
+    SequenceSession { state: .Pending(options), cache: [], retained: Map.new<u32, RetainedTexture>(), counters: SessionStats {} }
 }
 
 pub fn SequenceSession.stats(session: SequenceSession) -> SessionStats {
@@ -49,7 +52,36 @@ pub fn SequenceSession.stats(session: SequenceSession) -> SessionStats {
     stats
 }
 
+pub fn SequenceSession.retained_info(session: SequenceSession, slot: u32) -> Option<RetainedSurfaceInfo> {
+    match session.retained.lookup(slot) {
+        .Some(entry) => .Some(retained_info(slot, entry)),
+        .None => .None,
+    }
+}
+
+pub fn SequenceSession.retained_count(session: SequenceSession) -> u64 {
+    session.retained.len()
+}
+
+pub fn SequenceSession.retained_bytes(session: SequenceSession) -> u64 {
+    retained_map_bytes(session.retained)
+}
+
+/// Evict one retained GPU texture immediately, releasing its Metal allocation.
+pub fn SequenceSession.evict_retained(mut session: SequenceSession, slot: u32) -> bool needs { PassHost } {
+    let .Some(entry) = session.retained.remove(slot) else { return false }
+    if std.os.target() is .MacOs { floki_mtl.Runtime.release(entry.object) }
+    true
+}
+
+/// Release every GPU texture retained by this session without closing the device.
+pub fn SequenceSession.clear_retained(mut session: SequenceSession) needs { PassHost } {
+    let old = std.mem.take(mut session.retained)
+    if std.os.target() is .MacOs { release_retained_map(move old) }
+}
+
 priv fn retire(mut session: SequenceSession) needs { floki_mtl.Runtime } {
+    release_retained_map(std.mem.take(mut session.retained))
     release_pipelines(std.mem.take(mut session.cache))
     if session.state is .Ready(connection) {
         floki_mtl.Runtime.release(connection.queue)
@@ -80,6 +112,22 @@ priv fn connect(mut session: SequenceSession) -> Connection needs { PassHost } f
     session.state = .Ready(connection)
     session.counters.opens += 1
     connection
+}
+
+/// Eagerly acquire the authorized Metal device and return its borrowed handle
+/// and registry ID (for host VideoToolbox `CVMetalTextureCache` creation).
+pub fn SequenceSession.open(mut session: SequenceSession) -> DeviceBinding
+    needs { PassHost } fails { floki_pass.MetalError } {
+    if session.state is .Lost { fail .AlreadyClosed }
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .UnsupportedHost
+    }
+    floki_mtl.render_owner()?
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    errdefer retire(mut session)
+    let connection = connect(mut session)?
+    DeviceBinding { device: connection.memory.device, registry_id: connection.registry_id }
 }
 
 // Source indices only have meaning within one plan. Between plans compare
@@ -114,7 +162,7 @@ priv fn prepare_step(mut session: SequenceSession, mut host: PassDevice, plan: S
     mut active: Vec<SequencePipeline>, mut slots: Vec<u32>) -> floki_mtl.Object
     needs { PassHost } fails { floki_pass.MetalError } {
     let arguments = sequence_layout(plan, step)?
-    let threads: [u32; 3] = [step.edge, step.edge, 1]
+    let threads = step_threads(step)
     for i in 0..active.len() {
         let item = active[i]
         if slots[i] != step.source || item.details.entry != step.entry { continue }
@@ -136,6 +184,7 @@ pub fn SequenceSession.run(mut session: SequenceSession, plan: Sequence) -> Sequ
     needs { PassHost } fails { floki_pass.MetalError } {
     if session.state is .Lost { fail .AlreadyClosed }
     check_sequence(plan)?
+    check_retained_references(plan, session.retained)?
     if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
         fail .UnsupportedHost
     }
@@ -164,7 +213,10 @@ pub fn SequenceSession.run(mut session: SequenceSession, plan: Sequence) -> Sequ
     host.cost.baseline = std.num.max(host.cost.baseline, ready.current)
     floki_mtl.sample_usage(mut host.cost, ready, .Pipeline)?
     let details = [item.details.clone() for item in active]
-    let report = execute_sequence(mut host, connection.queue, plan, pipelines.view_of(), move details)?
+    let (report, retained_updates) = execute_sequence(
+        mut host, connection.queue, plan, pipelines.view_of(), move details, session.retained,
+    )?
+    commit_retained_updates(mut session.retained, move retained_updates)
     let older = std.mem.take(mut session.cache)
     keep_pipelines(mut session.cache, std.mem.take(mut active))
     keep_pipelines(mut session.cache, move older)

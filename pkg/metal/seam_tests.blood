@@ -1,0 +1,470 @@
+namespace floki_metal
+
+test "surface formats report exact Metal pixel formats, byte widths and writability" {
+    let cases: [(SurfaceFormat, u64, u64, bool); 13] = [
+        (.R8Unorm, 10, 1, true),
+        (.Rg8Unorm, 30, 2, true),
+        (.Bgra8Unorm, 80, 4, true),
+        (.R16Uint, 13, 2, true),
+        (.Rg16Float, 65, 4, true),
+        (.Rgba8Unorm, 70, 4, true),
+        (.Rgba8UnormSrgb, 71, 4, false),
+        (.Rgba16Float, 115, 8, true),
+        (.Rgba32Float, 125, 16, true),
+        (.R32Float, 55, 4, true),
+        (.R32Uint, 53, 4, true),
+        (.Rgba32Uint, 123, 16, true),
+        (.Depth32Float, 252, 4, false),
+    ]
+    for item in cases {
+        assert item.0.metal_pixel_format() == item.1
+        assert item.0.pixel_bytes() == item.2
+        assert item.0.is_sequence_writable() == item.3
+    }
+    assert SurfaceFormat.from_pass(.Rgba8Unorm) == .Rgba8Unorm
+    assert SurfaceFormat.from_pass(.R32Uint) == .R32Uint
+    assert SurfaceFormat.from_pass(.Depth32Float) == .Depth32Float
+}
+
+test "sequence validation enforces 1D threads, sparse slots, GPU zero buffers and retained rules" {
+    let plan = Sequence {
+        sources: ["kernel void k() {}"],
+        resources: [
+            SequenceResource { input: PassInput { slot: 0, bytes: Vec.filled<u8>(64, 1) }, stride: 4 },
+            SequenceResource { input: PassInput { slot: 1, bytes: [] }, stride: 4, zero_bytes: 64, readback: true },
+        ],
+        steps: [
+            SequenceStep {
+                source: 0, entry: "k", threads: [256, 1, 1], columns: 2, rows: 1, depth: 1,
+                buffers: [
+                    SequenceBinding { resource: 0, access: .Read, slot: .Some(0) },
+                    SequenceBinding { resource: 1, access: .ReadWrite, slot: .Some(3) },
+                ],
+                textures: [],
+            },
+        ],
+    }
+    check_sequence(plan)?
+    let args = sequence_layout(plan, plan.steps[0])?
+    assert args.len() == 2
+    assert args[0] == .Storage { index: 0, stride: 4, reads: true, writes: false }
+    assert args[1] == .Storage { index: 3, stride: 4, reads: true, writes: true }
+
+    // Reject duplicate sparse buffer slots and out-of-range slots.
+    plan.steps[0].buffers[1].slot = .Some(0)
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Dispatch })
+    plan.steps[0].buffers[1].slot = .Some(16)
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Dispatch })
+    plan.steps[0].buffers[1].slot = .Some(3)
+
+    // Reject threads exceeding 1024.
+    plan.steps[0].threads = [1025, 1, 1]
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Shape })
+    plan.steps[0].threads = [256, 1, 1]
+
+    // Reject both bytes and zero_bytes on a buffer.
+    plan.resources[0].zero_bytes = 64
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Buffer })
+    plan.resources[0].zero_bytes = 0
+
+    // Reject invalid post_split.
+    plan.post_split = 1
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Dispatch })
+    plan.post_split = 0
+
+    // Reject retained texture missing from session before touching Metal.
+    plan.resources.push(SequenceResource {
+        input: PassInput { slot: 2, bytes: [] }, surface: .Some(.Rgba8Unorm),
+        width: 16, height: 16, retained: .Some(7),
+    })
+    check_sequence(plan)?
+    provide { PassHost } {
+        let session = SequenceSession.new(floki_pass.MetalOptions { allow_hardware: true })?
+        defer session.close()
+        assert (try session.run(plan)).err() == .Some(.Invalid { at: .Surface })
+        assert session.stats().opens == 0
+    }
+    // Reject readback on retained texture and conflicting format + surface.
+    plan.resources[2].readback = true
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Surface })
+    plan.resources[2].readback = false
+    plan.resources[2].format = .Some(.Rgba8Unorm)
+    assert (try check_sequence(plan)).err() == .Some(.Invalid { at: .Surface })
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "Metal executes weather-style sparse 256-lane kernels sharing one GPU zero-init output buffer" {
+    let source = """
+#include <metal_stdlib>
+using namespace metal;
+struct JobA { uint first; uint count; uint bias; uint pad; };
+struct JobB { uint first; uint first_hit; uint end_hit; uint pad; };
+struct Sample { uint tag; uint index; float value; uint pad; };
+kernel void pass_a(device const JobA *jobs [[buffer(0)]],
+                   device Sample *samples [[buffer(3)]],
+                   uint3 tid [[thread_position_in_grid]]) {
+    JobA j = jobs[tid.y];
+    if (tid.x >= j.count) return;
+    samples[j.first + tid.x] = Sample{ tid.y + 1u, tid.x, float(tid.x + j.bias), 0u };
+}
+kernel void pass_b(device const JobB *basins [[buffer(1)]],
+                   device const uint *hits [[buffer(2)]],
+                   device Sample *samples [[buffer(3)]],
+                   uint3 grp [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_threadgroup]]) {
+    JobB b = basins[grp.x];
+    uint sum = 0u;
+    for (uint h = b.first_hit; h < b.end_hit; ++h) sum += hits[h];
+    samples[b.first + lane] = Sample{ 100u + grp.x, lane, float(sum + lane), 1u };
+}
+"""
+    let jobs_a = std.bytes.Bytes.new()
+    for word in [0u32, 300, 10, 0, 300, 200, 50, 0] { jobs_a.push_u32_le(word) }
+    let jobs_b = std.bytes.Bytes.new()
+    for word in [500u32, 0, 3, 0] { jobs_b.push_u32_le(word) }
+    let hits = std.bytes.Bytes.new()
+    for word in [7u32, 11, 19] { hits.push_u32_le(word) }
+    let total_samples = 756u64
+    let plan = Sequence {
+        sources: [source],
+        resources: [
+            SequenceResource { input: PassInput { slot: 0, bytes: std.bytes.Bytes.into_vec(move jobs_a) }, stride: 16 },
+            SequenceResource { input: PassInput { slot: 1, bytes: std.bytes.Bytes.into_vec(move jobs_b) }, stride: 16 },
+            SequenceResource { input: PassInput { slot: 2, bytes: std.bytes.Bytes.into_vec(move hits) }, stride: 4 },
+            SequenceResource {
+                input: PassInput { slot: 3, bytes: [] }, stride: 16, zero_bytes: total_samples * 16, readback: true,
+            },
+        ],
+        steps: [
+            SequenceStep {
+                source: 0, entry: "pass_a", threads: [256, 1, 1], columns: 2, rows: 2, depth: 1,
+                buffers: [
+                    SequenceBinding { resource: 0, access: .Read, slot: .Some(0) },
+                    SequenceBinding { resource: 3, access: .ReadWrite, slot: .Some(3) },
+                ],
+                textures: [],
+            },
+            SequenceStep {
+                source: 0, entry: "pass_b", threads: [256, 1, 1], columns: 1, rows: 1, depth: 1,
+                buffers: [
+                    SequenceBinding { resource: 1, access: .Read, slot: .Some(1) },
+                    SequenceBinding { resource: 2, access: .Read, slot: .Some(2) },
+                    SequenceBinding { resource: 3, access: .ReadWrite, slot: .Some(3) },
+                ],
+                textures: [],
+            },
+        ],
+    }
+    provide { PassHost } {
+        let session = SequenceSession.new(floki_pass.MetalOptions { allow_hardware: true })?
+        defer session.close()
+        let report = session.run(plan)?
+        assert report.pipelines.len() == 2 && report.outputs.len() == 1
+        assert report.pipelines[0].threads == [256, 1, 1] && report.pipelines[1].threads == [256, 1, 1]
+        let out = report.outputs[0].bytes.view_of()
+        assert out.len() == total_samples * 16
+        for i in 0u64..300 {
+            assert std.bytes.load_u32_le(out, i * 16) == 1
+            assert std.bytes.load_u32_le(out, i * 16 + 4) == i.to_u32()
+            assert std.f32.from_bits(std.bytes.load_u32_le(out, i * 16 + 8)) == (i + 10).to_f32()
+        }
+        for i in 0u64..200 {
+            let at = (300 + i) * 16
+            assert std.bytes.load_u32_le(out, at) == 2
+            assert std.bytes.load_u32_le(out, at + 4) == i.to_u32()
+            assert std.f32.from_bits(std.bytes.load_u32_le(out, at + 8)) == (i + 50).to_f32()
+        }
+        for lane in 0u64..256 {
+            let at = (500 + lane) * 16
+            assert std.bytes.load_u32_le(out, at) == 100
+            assert std.bytes.load_u32_le(out, at + 4) == lane.to_u32()
+            assert std.f32.from_bits(std.bytes.load_u32_le(out, at + 8)) == (37 + lane).to_f32()
+            assert std.bytes.load_u32_le(out, at + 12) == 1
+        }
+    }
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "Metal executes 128-lane 11-buffer cloth-shape and 64-lane rig-shape kernels on one session" {
+    let cloth_src = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void cloth_shape(
+    device const uint *b0 [[buffer(0)]], device const uint *b1 [[buffer(1)]],
+    device const uint *b2 [[buffer(2)]], device const uint *b3 [[buffer(3)]],
+    device const uint *b4 [[buffer(4)]], device const uint *b5 [[buffer(5)]],
+    device const uint *b6 [[buffer(6)]], device const uint *b7 [[buffer(7)]],
+    device const uint *b8 [[buffer(8)]],
+    device uint *out_v [[buffer(9)]], device uint *out_m [[buffer(10)]],
+    uint3 grp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint sum = b0[0] + b1[0] + b2[0] + b3[0] + b4[0] + b5[0] + b6[0] + b7[0] + b8[0];
+    out_v[grp.x * 128u + lane] = sum + lane;
+    if (lane == 0u) out_m[grp.x] = sum + grp.x;
+}
+"""
+    let rig_src = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void rig_shape(
+    device const float4 *jobs [[buffer(0)]],
+    device float4 *results [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint id [[thread_position_in_grid]]) {
+    if (id < count) results[id] = jobs[id] * 2.0f + float4(0.5f);
+}
+"""
+    let cloth_plan = Sequence { sources: [cloth_src] }
+    for i in 0u32..9 {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(i + 1)
+        cloth_plan.resources.push(SequenceResource {
+            input: PassInput { slot: i, bytes: std.bytes.Bytes.into_vec(move b) }, stride: 4,
+        })
+    }
+    cloth_plan.resources.push(SequenceResource {
+        input: PassInput { slot: 9, bytes: [] }, stride: 4, zero_bytes: 2 * 128 * 4, readback: true,
+    })
+    cloth_plan.resources.push(SequenceResource {
+        input: PassInput { slot: 10, bytes: [] }, stride: 4, zero_bytes: 2 * 4, readback: true,
+    })
+    let cbufs = Vec.new<SequenceBinding>()
+    for i in 0u32..9 { cbufs.push(SequenceBinding { resource: i, access: .Read, slot: .Some(i) }) }
+    cbufs.push(SequenceBinding { resource: 9, access: .ReadWrite, slot: .Some(9) })
+    cbufs.push(SequenceBinding { resource: 10, access: .ReadWrite, slot: .Some(10) })
+    cloth_plan.steps.push(SequenceStep {
+        source: 0, entry: "cloth_shape", threads: [128, 1, 1], columns: 2, rows: 1, depth: 1,
+        buffers: move cbufs, textures: [],
+    })
+
+    let rig_jobs = std.bytes.Bytes.new()
+    for i in 0u32..70 {
+        for c in 0u32..4 { rig_jobs.push_u32_le((i + c).to_f32().to_bits()) }
+    }
+    let rig_count = std.bytes.Bytes.new()
+    rig_count.push_u32_le(70)
+    let rig_plan = Sequence {
+        sources: [rig_src],
+        resources: [
+            SequenceResource { input: PassInput { slot: 0, bytes: std.bytes.Bytes.into_vec(move rig_jobs) }, stride: 16 },
+            SequenceResource { input: PassInput { slot: 1, bytes: [] }, stride: 16, zero_bytes: 70 * 16, readback: true },
+            SequenceResource { input: PassInput { slot: 2, bytes: std.bytes.Bytes.into_vec(move rig_count) }, stride: 4 },
+        ],
+        steps: [
+            SequenceStep {
+                source: 0, entry: "rig_shape", threads: [64, 1, 1], columns: 2, rows: 1, depth: 1,
+                buffers: [
+                    SequenceBinding { resource: 0, access: .Read, slot: .Some(0) },
+                    SequenceBinding { resource: 1, access: .ReadWrite, slot: .Some(1) },
+                    SequenceBinding { resource: 2, access: .Read, slot: .Some(2) },
+                ],
+                textures: [],
+            },
+        ],
+    }
+
+    provide { PassHost } {
+        let session = SequenceSession.new(floki_pass.MetalOptions { allow_hardware: true })?
+        defer session.close()
+        let cloth = session.run(cloth_plan)?
+        assert cloth.outputs.len() == 2 && cloth.pipelines[0].threads == [128, 1, 1]
+        for lane in 0u64..128 {
+            assert std.bytes.load_u32_le(cloth.outputs[0].bytes.view_of(), lane * 4) == 45 + lane.to_u32()
+        }
+        assert std.bytes.load_u32_le(cloth.outputs[1].bytes.view_of(), 0) == 45
+        assert std.bytes.load_u32_le(cloth.outputs[1].bytes.view_of(), 4) == 46
+        let rig = session.run(rig_plan)?
+        assert rig.outputs.len() == 1 && rig.pipelines[0].threads == [64, 1, 1]
+        for i in 0u64..70 {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(rig.outputs[0].bytes.view_of(), i * 16))
+            assert v == i.to_f32() * 2.0 + 0.5
+        }
+        let replay = session.run(cloth_plan)?
+        assert replay.outputs[0].bytes == cloth.outputs[0].bytes
+        let stats = session.stats()
+        assert stats.opens == 1 && stats.compiled == 2 && stats.reused == 1 && stats.completed == 3
+    }
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "SequenceSession retains GPU-private textures across frames and writes R8Unorm and Rg8Unorm planes" {
+    let bake_src = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void bake_plate(constant uint4 &rgba [[buffer(0)]],
+                       texture2d<float, access::write> dst [[texture(0)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    if (xy.x < dst.get_width() && xy.y < dst.get_height()) {
+        dst.write(float4(rgba) / 255.0f, xy);
+    }
+}
+"""
+    let nv12_src = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void to_nv12(texture2d<float, access::read> src [[texture(0)]],
+                    texture2d<float, access::write> y_tex [[texture(1)]],
+                    texture2d<float, access::write> uv_tex [[texture(2)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    uint2 p = gid * 2u;
+    if (p.x + 1u >= src.get_width() || p.y + 1u >= src.get_height()) return;
+    float4 c = src.read(p);
+    float ey = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+    float yv = clamp(floor(16.0f + 219.0f * ey + 0.5f), 16.0f, 235.0f) / 255.0f;
+    float cb = clamp(floor(128.0f + 224.0f * ((c.b - ey) / 1.8556f) + 0.5f), 16.0f, 240.0f) / 255.0f;
+    float cr = clamp(floor(128.0f + 224.0f * ((c.r - ey) / 1.5748f) + 0.5f), 16.0f, 240.0f) / 255.0f;
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p);
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p + uint2(1u, 0u));
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p + uint2(0u, 1u));
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p + uint2(1u, 1u));
+    uv_tex.write(float4(cb, cr, 0.0f, 1.0f), gid);
+}
+"""
+    let red_u = std.bytes.Bytes.new()
+    for w in [255u32, 0, 0, 255] { red_u.push_u32_le(w) }
+    let bake_plan = Sequence {
+        sources: [bake_src],
+        resources: [
+            SequenceResource { input: PassInput { slot: 0, bytes: std.bytes.Bytes.into_vec(move red_u) }, stride: 16 },
+            SequenceResource {
+                input: PassInput { slot: 1, bytes: [] }, surface: .Some(.Rgba8Unorm),
+                width: 32, height: 16, readback: false, retain_as: .Some(0),
+            },
+        ],
+        steps: [
+            SequenceStep {
+                source: 0, entry: "bake_plate", threads: [16, 16, 1], columns: 2, rows: 1, depth: 1,
+                buffers: [SequenceBinding { resource: 0, access: .Read, slot: .Some(0) }],
+                textures: [SequenceBinding { resource: 1, access: .Write, slot: .Some(0) }],
+            },
+        ],
+    }
+    let nv12_plan = Sequence {
+        sources: [nv12_src.clone()],
+        resources: [
+            SequenceResource {
+                input: PassInput { slot: 0, bytes: [] }, surface: .Some(.Rgba8Unorm),
+                width: 32, height: 16, retained: .Some(0),
+            },
+            SequenceResource {
+                input: PassInput { slot: 1, bytes: [] }, surface: .Some(.R8Unorm),
+                width: 32, height: 16, readback: true,
+            },
+            SequenceResource {
+                input: PassInput { slot: 2, bytes: [] }, surface: .Some(.Rg8Unorm),
+                width: 16, height: 8, readback: true,
+            },
+        ],
+        steps: [
+            SequenceStep {
+                source: 0, entry: "to_nv12", threads: [16, 8, 1], columns: 1, rows: 1, depth: 1,
+                buffers: [],
+                textures: [
+                    SequenceBinding { resource: 0, access: .Read, slot: .Some(0) },
+                    SequenceBinding { resource: 1, access: .Write, slot: .Some(1) },
+                    SequenceBinding { resource: 2, access: .Write, slot: .Some(2) },
+                ],
+            },
+        ],
+    }
+    provide { PassHost } {
+        let session = SequenceSession.new(floki_pass.MetalOptions { allow_hardware: true })?
+        defer session.close()
+        let binding = session.open()?
+        assert binding.registry_id > 0 && session.stats().opens == 1
+        let baked = session.run(bake_plan)?
+        assert baked.outputs.is_empty()
+        assert session.retained_count() == 1 && session.retained_bytes() == 32 * 16 * 4
+        assert session.retained_info(0) == .Some(RetainedSurfaceInfo {
+            slot: 0, width: 32, height: 16, format: .Rgba8Unorm, bytes: 2048,
+        })
+        let encoded = session.run(nv12_plan)?
+        assert encoded.outputs.len() == 2
+        assert encoded.outputs[0].bytes.len() == 32 * 16
+        assert encoded.outputs[1].bytes.len() == 16 * 8 * 2
+        // Pure BT.709 red (255, 0, 0) -> Y=63, Cb=102, Cr=240.
+        for b in encoded.outputs[0].bytes { assert b == 63 }
+        for i in 0u64..128 {
+            assert encoded.outputs[1].bytes[i * 2] == 102
+            assert encoded.outputs[1].bytes[i * 2 + 1] == 240
+        }
+        assert session.evict_retained(0) && !session.evict_retained(0)
+        assert session.retained_count() == 0 && session.retained_bytes() == 0
+        assert (try session.run(nv12_plan)).err() == .Some(.Invalid { at: .Surface })
+        // Rejection before device execution kept session alive.
+        let _ = session.run(bake_plan)?
+        assert session.retained_count() == 1
+
+        // Prove zero-copy ExternalTexture binding (matching VideoToolbox IOSurface planes)
+        // with zero internal readback and symmetric retain/release under MTL_DEBUG_LAYER=1.
+        let cls = PassMetal.descriptor_class()
+        let .Some(y_desc) = PassMetal.descriptor(cls, SurfaceFormat.R8Unorm.metal_pixel_format(), 32, 16, false) else {
+            fail floki_pass.MetalError.Missing { at: .Surface }
+        }
+        floki_mtl.Collection.storage(y_desc, floki_mtl.SHARED)
+        PassMetal.usage(y_desc, 2)
+        let .Some(ext_y) = PassMetal.texture(binding.device, y_desc) else {
+            fail floki_pass.MetalError.Missing { at: .Surface }
+        }
+        defer floki_mtl.Runtime.release(ext_y)
+
+        let .Some(uv_desc) = PassMetal.descriptor(cls, SurfaceFormat.Rg8Unorm.metal_pixel_format(), 16, 8, false) else {
+            fail floki_pass.MetalError.Missing { at: .Surface }
+        }
+        floki_mtl.Collection.storage(uv_desc, floki_mtl.SHARED)
+        PassMetal.usage(uv_desc, 2)
+        let .Some(ext_uv) = PassMetal.texture(binding.device, uv_desc) else {
+            fail floki_pass.MetalError.Missing { at: .Surface }
+        }
+        defer floki_mtl.Runtime.release(ext_uv)
+
+        let ext_plan = Sequence {
+            sources: [nv12_src],
+            resources: [
+                SequenceResource {
+                    input: PassInput { slot: 0, bytes: [] }, surface: .Some(.Rgba8Unorm),
+                    width: 32, height: 16, retained: .Some(0),
+                },
+                SequenceResource {
+                    input: PassInput { slot: 1, bytes: [] }, surface: .Some(.R8Unorm),
+                    width: 32, height: 16, clear: false, readback: false,
+                    external: .Some(ExternalTexture { texture: ext_y, format: .R8Unorm, width: 32, height: 16 }),
+                },
+                SequenceResource {
+                    input: PassInput { slot: 2, bytes: [] }, surface: .Some(.Rg8Unorm),
+                    width: 16, height: 8, clear: false, readback: false,
+                    external: .Some(ExternalTexture { texture: ext_uv, format: .Rg8Unorm, width: 16, height: 8 }),
+                },
+            ],
+            steps: [
+                SequenceStep {
+                    source: 0, entry: "to_nv12", threads: [16, 8, 1], columns: 1, rows: 1, depth: 1,
+                    buffers: [],
+                    textures: [
+                        SequenceBinding { resource: 0, access: .Read, slot: .Some(0) },
+                        SequenceBinding { resource: 1, access: .Write, slot: .Some(1) },
+                        SequenceBinding { resource: 2, access: .Write, slot: .Some(2) },
+                    ],
+                },
+            ],
+        }
+        let ext_report = session.run(ext_plan)?
+        assert ext_report.outputs.is_empty()
+        let y_bytes = Vec.filled<u8>(32 * 16, 0)
+        PassMetal.read(ext_y, mut y_bytes.items.slice_mut(0, 32 * 16), 32, PassRegion { width: 32, height: 16 }, 0)
+        for b in y_bytes { assert b == 63 }
+        let uv_bytes = Vec.filled<u8>(16 * 8 * 2, 0)
+        PassMetal.read(ext_uv, mut uv_bytes.items.slice_mut(0, 16 * 8 * 2), 32, PassRegion { width: 16, height: 8 }, 0)
+        for i in 0u64..128 {
+            assert uv_bytes[i * 2] == 102 && uv_bytes[i * 2 + 1] == 240
+        }
+
+        // Reject mismatched external dimensions cleanly without corrupting ownership.
+        ext_plan.resources[1].width = 16
+        ext_plan.resources[1].external = .Some(ExternalTexture { texture: ext_y, format: .R8Unorm, width: 16, height: 16 })
+        assert (try session.run(ext_plan)).err() == .Some(.Invalid { at: .Surface })
+        assert floki_mtl.Textures.texture_width(ext_y) == 32
+    }
+}

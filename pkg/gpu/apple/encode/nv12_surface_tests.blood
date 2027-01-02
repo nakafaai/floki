@@ -1,0 +1,127 @@
+namespace floki_gpu.apple_probe
+
+test "direct NV12 IOSurface encode rejects invalid requests before opening hardware" {
+    provide { std.Unsafe } {
+        provide { Runtime, Metal, Video, RayMetal, Compression } {
+            let r = video_shared_request()
+            r.allow_hardware = false
+            let disabled = try encode_nv12_surface_pair(r) { _ => .Ok(true) }
+            assert disabled is .Err(error) && error.cause.step == .Disabled
+            r.allow_hardware = true
+            r.input = .Nv12Upload
+            let wrong_input = try encode_nv12_surface_pair(r) { _ => .Ok(true) }
+            assert wrong_input is .Err(error) && error.cause.step == .Request
+            r.input = .MetalPair
+            r.single_session = true
+            let single = try encode_nv12_surface_pair(r) { _ => .Ok(true) }
+            assert single is .Err(error) && error.cause.step == .Request
+            r.single_session = false
+            r.expected_registry_id = .None
+            let no_reg = try encode_nv12_surface_pair(r) { _ => .Ok(true) }
+            assert no_reg is .Err(error) && error.cause.step == .Request
+        }
+    }
+}
+
+priv const NV12_DIRECT_TEST_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void fill_bt709_nv12(
+    constant uint4 &info [[buffer(0)]],
+    texture2d<float, access::write> y_tex [[texture(0)]],
+    texture2d<float, access::write> uv_tex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    uint2 p = gid * 2u;
+    if (p.x + 1u >= info.x || p.y + 1u >= info.y) return;
+    bool band = ((p.y + info.z * 64u) % info.y) < 128u;
+    // BT.709 red (Y=63, Cb=102, Cr=240) vs blue (Y=32, Cb=240, Cr=118).
+    float yv = (band ? 63.0f : 32.0f) / 255.0f;
+    float2 uv = band ? float2(102.0f / 255.0f, 240.0f / 255.0f)
+                     : float2(240.0f / 255.0f, 118.0f / 255.0f);
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p);
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p + uint2(1u, 0u));
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p + uint2(0u, 1u));
+    y_tex.write(float4(yv, 0.0f, 0.0f, 1.0f), p + uint2(1u, 1u));
+    uv_tex.write(float4(uv.x, uv.y, 0.0f, 1.0f), gid);
+}
+"""
+
+@target(os: "macos")
+@tag("hardware")
+test "Metal 3 writes BT.709 NV12 directly into pooled IOSurface for dual VideoToolbox H264 and HEVC encode" {
+    provide { std.Unsafe } {
+        provide { Runtime, Metal, RayMetal, Video, Compression } {
+            let .Some(pool) = floki_mtl.Runtime.push() else { fail floki_pass.MetalError.Missing { at: .Pool } }
+            defer floki_mtl.Runtime.pop(pool)
+            let .Some(device) = floki_mtl.Metal.device() else { fail floki_pass.MetalError.Missing { at: .Device } }
+            defer floki_mtl.Runtime.release(device)
+            let registry = floki_mtl.Metal.registry_id(device)
+            let .Some(queue) = floki_mtl.Metal.queue(device) else { fail floki_pass.MetalError.Missing { at: .Queue } }
+            defer floki_mtl.Runtime.release(queue)
+            let library = floki_mtl.metal_compile(device, NV12_DIRECT_TEST_MSL, .Precise)?
+            defer floki_mtl.Runtime.release(library)
+            let pipeline = floki_mtl.metal_pipeline(device, library, "fill_bt709_nv12")?
+            defer floki_mtl.Runtime.release(pipeline)
+            let .Some(params) = floki_mtl.Metal.buffer(device, 16, floki_mtl.SHARED) else {
+                fail floki_pass.MetalError.Missing { at: .Buffer }
+            }
+            defer floki_mtl.Runtime.release(params)
+            let extent = floki_core.Extent { width: 1920, height: 1080 }
+            let view = floki_gpu.AppleView { extent, frames: 4, fps_num: 30, fps_den: 1, gop: 2 }
+            let request = floki_gpu.AppleEncodeRequest {
+                allow_hardware: true, qp: .Some(18), input: .MetalPair,
+                expected_registry_id: .Some(registry),
+                codecs: [floki_gpu.H264, floki_gpu.HEVC],
+                views: [view, view],
+            }
+            let gpu_ns_sum = 0u64
+            let frame0_end = 0u64
+            let total_before = std.perf.now_ns()
+            let report = encode_nv12_surface_pair(request) { target =>
+                let pic = Picture { stream: 0, frame: target.frame }
+                assert target.registry_id == registry && target.surface_id != 0
+                assert target.device == device
+                let ptr = shared_address(params, 16) catch { _ => return .Err(video_error(pic, .Gpu, 0)) }
+                let words = std.ffi.MutPtr.from_raw<u32>(ptr.raw())
+                words.write_at(0, target.extent.width)
+                words.write_at(1, target.extent.height)
+                words.write_at(2, target.frame)
+                words.write_at(3, 0)
+                let command = floki_mtl.owned_command(queue) catch { _ => return .Err(video_error(pic, .Queue, 0)) }
+                defer floki_mtl.Runtime.release(command)
+                let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else {
+                    return .Err(video_error(pic, .Gpu, 0))
+                }
+                floki_mtl.RayMetal.bind_pipeline(enc, pipeline)
+                floki_mtl.RayMetal.bind_buffer(enc, params, 0, 0)
+                floki_mtl.Textures.bind_texture(enc, target.luma, 0)
+                floki_mtl.Textures.bind_texture(enc, target.chroma, 1)
+                let gx = ((target.extent.width.to_u64() / 2) + 15) / 16
+                let gy = ((target.extent.height.to_u64() / 2) + 15) / 16
+                floki_mtl.RayMetal.dispatch(enc,
+                    floki_mtl.Size { width: gx, height: gy, depth: 1 },
+                    floki_mtl.Size { width: 16, height: 16, depth: 1 })
+                floki_mtl.Metal.end(enc)
+                let gpu_before = std.perf.now_ns()
+                floki_mtl.Metal.commit(command)
+                video_wait(pic, command) catch { err => return .Err(err) }
+                let gpu_end = std.perf.now_ns()
+                gpu_ns_sum += gpu_end - gpu_before
+                if target.frame == 0 { frame0_end = gpu_end }
+                .Ok(true)
+            }?
+            let total_ns = std.perf.now_ns() - total_before
+            let steady_ns = std.perf.now_ns() - frame0_end
+            assert report.matches_metal(request)
+            assert report.streams[0].metadata.codec == "h264"
+            assert report.streams[1].metadata.codec == "hevc"
+            for i in 0..4 {
+                let p0 = report.streams[0].metadata.packets[i]
+                let p1 = report.streams[1].metadata.packets[i]
+                assert p0.surface_id != 0 && p0.surface_id == p1.surface_id
+                assert p0.idr == (i % 2 == 0) && p1.idr == (i % 2 == 0)
+            }
+            let _ = dbg("VT_DIRECT_NV12_HD_4F total_ns=$total_ns gpu_avg_ns=${gpu_ns_sum / 4} steady_3f_avg_ns=${steady_ns / 3} h264_bytes=${report.streams[0].bytes.len()} hevc_bytes=${report.streams[1].bytes.len()} surface0=${report.streams[0].metadata.packets[0].surface_id}")
+        }
+    }
+}

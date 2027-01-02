@@ -36,21 +36,28 @@ priv fn encode_step(mut host: PassDevice, command: floki_mtl.Object, pipeline: f
         c"dispatchThreadgroups:threadsPerThreadgroup:"])?
     floki_mtl.RayMetal.bind_pipeline(encoder, pipeline)
     for i in 0..step.buffers.len() {
+        let slot = binding_index(step.buffers[i], i)?.to_u64()
         if i == 0 && scene is .Some(value) {
             floki_mtl.selectors(encoder, [c"setAccelerationStructure:atBufferIndex:"])?
-            floki_mtl.RayMetal.bind_scene(encoder, value, i)
+            floki_mtl.RayMetal.bind_scene(encoder, value, slot)
         } else {
-            floki_mtl.RayMetal.bind_buffer(encoder, resources[step.buffers[i].resource.to_u64()].buffer, 0, i)
+            floki_mtl.RayMetal.bind_buffer(encoder, resources[step.buffers[i].resource.to_u64()].buffer, 0, slot)
         }
     }
     for i in 0..step.textures.len() {
+        let slot = binding_index(step.textures[i], i)?.to_u64()
         let .Some(image) = resources[step.textures[i].resource.to_u64()].image else {
             fail .Missing { at: .Surface }
         }
-        floki_mtl.Textures.bind_texture(encoder, image, i)
+        floki_mtl.Textures.bind_texture(encoder, image, slot)
     }
-    let grid = floki_mtl.Size { width: step.columns.to_u64(), height: step.rows.to_u64(), depth: 1 }
-    let threads = floki_mtl.Size { width: step.edge.to_u64(), height: step.edge.to_u64(), depth: 1 }
+    let grid = floki_mtl.Size {
+        width: step.columns.to_u64(), height: step.rows.to_u64(), depth: step.depth.to_u64(),
+    }
+    let tg = step_threads(step)
+    let threads = floki_mtl.Size {
+        width: tg[0].to_u64(), height: tg[1].to_u64(), depth: tg[2].to_u64(),
+    }
     floki_mtl.RayMetal.dispatch(encoder, move grid, move threads)
 }
 
@@ -62,27 +69,41 @@ priv fn command_duration(start: f64, end: f64) -> u64 fails { floki_pass.MetalEr
     (ns + 0.5).to_u64()
 }
 
+priv fn has_blit_work(resources: [PassResource], upload: bool) -> bool {
+    for resource in resources {
+        if resource.texture != upload { continue }
+        if upload && !resource.needs_upload { continue }
+        if resource.image.is_some() { return true }
+    }
+    false
+}
+
 priv fn execute_sequence(mut host: PassDevice, queue: floki_mtl.Object, plan: Sequence,
-    pipelines: [floki_mtl.Object], move details: Vec<PipelineCheck>) -> SequenceReport
+    pipelines: [floki_mtl.Object], move details: Vec<PipelineCheck>, store: Map<u32, RetainedTexture>)
+    -> (SequenceReport, Vec<(u32, RetainedTexture)>)
     needs { PassHost } fails { floki_pass.MetalError } {
     let resources = Vec.with_capacity<PassResource>(plan.resources.len())
     defer release_resources(move resources)
     let clear = sequence_clear(mut host, plan)?
     defer { if clear is .Some(zero) { floki_mtl.Runtime.release(zero) } }
-    for item in plan.resources { resources.push(sequence_resource(mut host, item, clear)?) }
+    for item in plan.resources {
+        resources.push(sequence_resource(mut host, plan, item, clear, store)?)
+    }
+    let need_upload = has_blit_work(resources.view_of(), true)
+    let need_stage = has_blit_work(resources.view_of(), false)
     let gpu_ns = Vec.new<u64>()
     let wait_ns = 0u64
     let start = 0u64
-    for end in [plan.split, plan.steps.len()] {
+    for end in [plan.split, plan.post_split, plan.steps.len()] {
         if end == 0 { continue }
         let command = floki_mtl.owned_command(queue)?
         defer floki_mtl.Runtime.release(command)
         floki_mtl.selectors(command, [c"blitCommandEncoder", c"computeCommandEncoder", c"GPUStartTime", c"GPUEndTime"])?
-        if start == 0 { blit_pass_images(command, resources.view_of(), true)? }
+        if start == 0 && need_upload { blit_pass_images(command, resources.view_of(), true)? }
         for i in start..end {
             encode_step(mut host, command, pipelines[i], plan.steps[i], resources.view_of())?
         }
-        if end == plan.steps.len() { blit_pass_images(command, resources.view_of(), false)? }
+        if end == plan.steps.len() && need_stage { blit_pass_images(command, resources.view_of(), false)? }
         floki_mtl.sample_usage(mut host.cost, floki_mtl.memory_sample(host.memory), .Dispatch)?
         floki_mtl.Metal.commit(command)
         let before = std.perf.now_ns()
@@ -98,5 +119,25 @@ priv fn execute_sequence(mut host: PassDevice, queue: floki_mtl.Object, plan: Se
         outputs.push(PassOutput { slot: i.to_u32(), role: .None, bytes: read_output(resources[i])? })
     }
     let readback_ns = std.perf.now_ns() - before
-    SequenceReport { pipelines: move details, outputs, gpu_ns, wait_ns, readback_ns, peak_bytes: host.cost.peak }
+    let retained_specs = Vec.new<(u32, floki_mtl.Object, u32, u32, SurfaceFormat, u64)>()
+    for i in 0..resources.len() {
+        let .Some(slot) = plan.resources[i].retain_as else { continue }
+        let .Some(image) = resources[i].image else { fail .Missing { at: .Surface } }
+        let .Some(format) = resource_surface(plan.resources[i])? else { fail .Invalid { at: .Surface } }
+        retained_specs.push((slot, image, plan.resources[i].width, plan.resources[i].height, format, resources[i].bytes))
+    }
+    let retained_updates = Vec.with_capacity<(u32, RetainedTexture)>(retained_specs.len())
+    for item in retained_specs {
+        retained_updates.push((item.0, RetainedTexture {
+            object: floki_mtl.Runtime.retain(item.1),
+            width: item.2,
+            height: item.3,
+            format: item.4,
+            bytes: item.5,
+        }))
+    }
+    let report = SequenceReport {
+        pipelines: move details, outputs, gpu_ns, wait_ns, readback_ns, peak_bytes: host.cost.peak,
+    }
+    (move report, move retained_updates)
 }

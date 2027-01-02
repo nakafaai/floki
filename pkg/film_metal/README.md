@@ -11,6 +11,7 @@
 | Module | Purpose |
 | --- | --- |
 | [`frame.blood`](frame.blood) | Single-exposure `render`, linear `Take` session lifecycle, tile scissor/clear/history recording |
+| [`post.blood`](post.blood) | F5 post-scene compute (`Take.render_post`, `PostPass`, `ExposureOptions`), F3 retained GPU plates (`plate_info`, `evict_plate`, `clear_plates`), and `Take.device()` for external VideoToolbox targets |
 | [`operations.blood`](operations.blood), [`composite.blood`](composite.blood), [`filters.blood`](filters.blood) | Ink opcodes 0..10: pattern copies, mask compositing, frame-local plates, blur, noise, displacement, shadow, contact shading |
 | [`packet.blood`](packet.blood) | Validates tile and linear sample grids before submission (including [planar pattern receivers](../ink/README.md#light-a-repeating-pattern-across-a-planar-receiver) using [`../ink/receiver_shader.blood`](../ink/receiver_shader.blood)) |
 | [`readback.blood`](readback.blood) | `MetalFrame.samples(area)` bounded decode and `MetalFrame.visibility_counts(table)` surface digest checks |
@@ -66,6 +67,7 @@ See [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md#implementation-
 - **Visibility mode and `MetalFrame` ([`frame.blood`](frame.blood), [`readback.blood`](readback.blood)):** `ray = true` builds a triangle acceleration structure for inline ray query; `ray = false` runs compute visibility. Empty scenes with `ray = true`, missing plates, or unsupported devices fail immediately with no retry. `MetalFrame` holds RGBA8, 4-lane depth/slot maps, closest depth/parent ID, shadow/AO, and tagged evidence (bits 31/30 paint/ambiguity, low 30 bits 1-based witness; 256 MiB limit per output buffer; nanosecond GPU/wait/readback timings).
 - **Kernel checks ([`compile.blood`](compile.blood)):** `MetalKernel.check` requires `floki_metal.Compiler` and `allow_hardware: true` (`blood --frozen test pkg/film_metal/compile_tests.blood --engine native --tag hardware`).
 - **Physical exposures ([`radiance.blood`](radiance.blood), [`display.blood`](display.blood)):** `Take.expose` builds one non-indexed triangle acceleration structure per stratum, accumulates radiance into FP32 AP1 (carry exact bytes across strata for stills), and applies the display view only on the final dispatch. Verified in [`../film_host/metal_host_tests.blood`](../film_host/metal_host_tests.blood).
+- **Retained plates and F5 post-scene passes ([`post.blood`](post.blood), [`post_tests.blood`](post_tests.blood)):** `Take.render_post` persists `OP_SAVE_PLATE` slots `< VISIBILITY_PLATE_BASE` in GPU-private memory (`ExposureOptions.retain_plates`) with lazy O(used) binding, skips unconsumed visibility and RGBA readbacks (`readback_visibility: false`, `readback_color: false`), and appends show-owned F5 MSL compute steps (`PostPass` / `PostStep`) directly onto resident `surfaces[0]`, visibility attachments, retained plates, or caller-owned `ExternalTexture` NV12 planes before readback or direct encode.
 
 ## Render secondary cameras
 

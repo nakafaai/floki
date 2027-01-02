@@ -993,3 +993,7 @@ The Apple Silicon Metal 3 interactive TBDR presenter lives under `pkg/gpu/apple/
 
 Run `blood --frozen test pkg/gpu/apple/present/present_tests.blood` for cross-platform CPU checks (including `@budget(max_heap_allocs: 0)` on frame-ring and modifier-diff helpers). On Apple Silicon macOS with explicit hardware access, run `MTL_DEBUG_LAYER=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test pkg/gpu/apple/present/device_tests.blood --engine native --show-output` to verify live Metal 3 execution with `0 B` static upload on frames 2 and 3, distinct `RetroVhs` / `OpenPbr` / `SootCel` renders, and measurable flashlight shadow darkening.
 
+## Direct Metal 3 to VideoToolbox NV12 IOSurface encode
+
+[`apple/encode/nv12_surface.blood`](apple/encode/nv12_surface.blood) exposes `AppleNv12Target` and `encode_nv12_surface_pair` (macOS-guarded via `std.os.target() is .MacOs`), acquiring pooled 4:2:0 BT.709 NV12 (`420v`) IOSurface planes (`R8Unorm` luma and `Rg8Unorm` chroma with `MTLTextureUsageShaderWrite`) via `CVMetalTextureCache` so Metal 3 compute passes write directly into the VideoToolbox surface shared across dual H.264 and HEVC compression sessions with zero CPU pixel copy and zero BGRA conversion. Run `blood --frozen test pkg/gpu/apple/encode/nv12_surface_tests.blood --engine native --skip-tag hardware` for CPU request checks, or with `--tag hardware` and `MTL_DEBUG_LAYER=1` on authorized Apple Silicon hardware.
+

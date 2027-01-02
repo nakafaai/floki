@@ -2,30 +2,54 @@ namespace floki_metal
 
 /// A resource stays resident for the whole sequence. Buffer elements use
 /// their reflected Metal stride. Images accept tightly packed rows or
-/// an empty input for shared zero initialization.
+/// an empty input for zero initialization, or bind an existing retained
+/// or caller-owned external Metal texture with zero upload copy.
 pub struct SequenceResource {
     pub input: PassInput
     pub stride: u32 = 4
     pub format: Option<floki_pass.PassFormat> = .None
+    /// Optional extended Metal texture format (including NV12 `R8Unorm` and
+    /// `Rg8Unorm`, `Bgra8Unorm`, `R16Uint`, and `Rg16Float`). Mutually
+    /// exclusive with `format`.
+    pub surface: Option<SurfaceFormat> = .None
     pub width: u32 = 0
     pub height: u32 = 0
+    /// GPU-zero-allocated byte count for an uninitialized buffer when
+    /// `input.bytes` is empty (avoids host zero-fill allocation and upload).
+    pub zero_bytes: u64 = 0
+    /// When `input.bytes` is empty on a newly allocated texture, clear it via
+    /// GPU blit before step 0. Set false when the first pass overwrites every pixel.
+    pub clear: bool = true
     pub readback: bool = false
+    /// Bind an already GPU-resident texture owned by `SequenceSession`.
+    pub retained: Option<u32> = .None
+    /// Persist this newly created texture in `SequenceSession` after success.
+    pub retain_as: Option<u32> = .None
+    /// Bind a caller-owned external Metal texture (such as an IOSurface plane).
+    pub external: Option<ExternalTexture> = .None
 }
 
 @derive(Copy, Eq)
 pub struct SequenceBinding {
     pub resource: u32
     pub access: floki_pass.PassAccess = .Read
+    /// Explicit MSL argument index (`0..16`). When None, uses this binding's
+    /// dense position in `SequenceStep.buffers` or `SequenceStep.textures`.
+    pub slot: Option<u32> = .None
 }
 
-/// Each array is indexed by the shader's own argument index. A triangle
-/// build consumes tightly packed, non-indexed float3 triples at buffer 0.
+/// Each step binds buffers and textures at dense or explicit sparse MSL
+/// indices. When `threads` is all zeros, `[edge, edge, 1]` is dispatched.
+/// A triangle build consumes tightly packed, non-indexed float3 triples at
+/// buffer 0.
 pub struct SequenceStep {
     pub source: u32
     pub entry: str
-    pub edge: u32
+    pub edge: u32 = 0
+    pub threads: [u32; 3] = [0, 0, 0]
     pub columns: u32
     pub rows: u32
+    pub depth: u32 = 1
     pub buffers: Vec<SequenceBinding>
     pub textures: Vec<SequenceBinding>
     pub triangles: bool = false
@@ -37,6 +61,9 @@ pub struct Sequence {
     pub steps: Vec<SequenceStep> = []
     /// A command boundary after the first N steps gives separate GPU clocks.
     pub split: u64 = 0
+    /// Optional second command boundary strictly after `split` (for separate
+    /// post-scene F5 GPU timing when requested).
+    pub post_split: u64 = 0
 }
 
 pub struct SequenceReport {
@@ -48,44 +75,138 @@ pub struct SequenceReport {
     pub peak_bytes: u64
 }
 
-priv fn check_sequence(plan: Sequence) fails { floki_pass.MetalError } {
-    if plan.steps.is_empty() || plan.split >= plan.steps.len() { fail .Invalid { at: .Dispatch } }
+priv fn step_threads(step: SequenceStep) -> [u32; 3] {
+    if step.threads == [0, 0, 0] { [step.edge, step.edge, 1] } else { step.threads }
+}
+
+priv fn binding_index(item: SequenceBinding, position: u64) -> u32 fails { floki_pass.MetalError } {
+    let slot = match item.slot {
+        .Some(value) => value,
+        .None => position.to_u32(),
+    }
+    if slot >= 16 { fail .Invalid { at: .Dispatch } }
+    slot
+}
+
+priv fn resource_surface(resource: SequenceResource) -> Option<SurfaceFormat> fails { floki_pass.MetalError } {
+    if resource.format.is_some() && resource.surface.is_some() {
+        fail .Invalid { at: .Surface }
+    }
+    if resource.external is .Some(ext) {
+        if resource.format is .Some(f) && SurfaceFormat.from_pass(f) != ext.format {
+            fail .Invalid { at: .Surface }
+        }
+        if resource.surface is .Some(s) && s != ext.format {
+            fail .Invalid { at: .Surface }
+        }
+        return .Some(ext.format)
+    }
+    if resource.surface is .Some(s) { return .Some(s) }
+    if resource.format is .Some(f) { return .Some(SurfaceFormat.from_pass(f)) }
+    .None
+}
+
+priv fn resource_buffer_bytes(resource: SequenceResource) -> u64 {
+    if resource.input.bytes.is_empty() { resource.zero_bytes } else { resource.input.bytes.len() }
+}
+
+priv fn check_sequence_resources(plan: Sequence) fails { floki_pass.MetalError } {
+    let seen_retained = Set.new<u32>()
+    let seen_save = Set.new<u32>()
     for i in 0..plan.resources.len() {
         let resource = plan.resources[i]
         let bytes = resource.input.bytes.len()
         if resource.input.slot.to_u64() != i { fail .Invalid { at: .Buffer } }
-        if resource.format is .Some(format) {
-            if resource.width == 0 || resource.height == 0 ||
-                resource.width > floki_pass.PASS_FRAME_MAX_EXTENT || resource.height > floki_pass.PASS_FRAME_MAX_EXTENT ||
-                format == .Depth32Float || format == .Rgba8UnormSrgb ||
-                (bytes != 0 && bytes != resource.width.to_u64() * resource.height.to_u64() * pixel_bytes(format)) {
+        let surface = resource_surface(resource)?
+        if resource.external is .Some(ext) {
+            check_external_metadata(ext)?
+            if !resource.input.bytes.is_empty() || resource.zero_bytes != 0 ||
+                resource.retained.is_some() || resource.retain_as.is_some() || resource.readback {
                 fail .Invalid { at: .Surface }
             }
-        } else if bytes == 0 || resource.stride == 0 || resource.stride % 4 != 0 || bytes % resource.stride.to_u64() != 0 ||
-            (resource.readback && bytes > PASS_MAX_STAGE_BYTES) {
-            fail .Invalid { at: .Buffer }
+            if (resource.width != 0 && resource.width != ext.width) ||
+                (resource.height != 0 && resource.height != ext.height) {
+                fail .Invalid { at: .Surface }
+            }
+        } else if surface is .Some(format) {
+            if resource.zero_bytes != 0 || resource.width == 0 || resource.height == 0 ||
+                resource.width > floki_pass.PASS_FRAME_MAX_EXTENT || resource.height > floki_pass.PASS_FRAME_MAX_EXTENT ||
+                !format.is_sequence_writable() ||
+                (bytes != 0 && bytes != resource.width.to_u64() * resource.height.to_u64() * format.pixel_bytes()) {
+                fail .Invalid { at: .Surface }
+            }
+            if resource.retained is .Some(slot) {
+                if bytes != 0 || resource.retain_as.is_some() || resource.readback || !seen_retained.insert(slot) {
+                    fail .Invalid { at: .Surface }
+                }
+            }
+            if resource.retain_as is .Some(slot) {
+                if !seen_save.insert(slot) { fail .Invalid { at: .Surface } }
+            }
+        } else {
+            if resource.retained.is_some() || resource.retain_as.is_some() {
+                fail .Invalid { at: .Buffer }
+            }
+            if bytes != 0 && resource.zero_bytes != 0 { fail .Invalid { at: .Buffer } }
+            let total = resource_buffer_bytes(resource)
+            if total == 0 || resource.stride == 0 || resource.stride % 4 != 0 || total % resource.stride.to_u64() != 0 ||
+                (resource.readback && total > PASS_MAX_STAGE_BYTES) {
+                fail .Invalid { at: .Buffer }
+            }
         }
     }
+}
+
+priv fn check_sequence(plan: Sequence) fails { floki_pass.MetalError } {
+    if plan.steps.is_empty() || plan.split >= plan.steps.len() { fail .Invalid { at: .Dispatch } }
+    if plan.post_split != 0 && (plan.post_split <= plan.split || plan.post_split >= plan.steps.len()) {
+        fail .Invalid { at: .Dispatch }
+    }
+    check_sequence_resources(plan)?
+    let limits = floki_pass.pass_target_limits(.MetalSource)
     for step in plan.steps {
+        let threads = step_threads(step)
+        if !limits.admits_threads(threads) { fail .Invalid { at: .Shape } }
         if step.source.to_u64() >= plan.sources.len() || step.buffers.len() > 16 || step.textures.len() > 16 ||
-            step.columns == 0 || step.rows == 0 || step.columns > floki_pass.PASS_FRAME_MAX_GROUPS ||
+            step.columns == 0 || step.rows == 0 || step.depth == 0 ||
+            step.columns > floki_pass.PASS_FRAME_MAX_GROUPS ||
             step.rows > floki_pass.PASS_FRAME_MAX_GROUPS ||
-            step.columns.to_u64() * step.rows.to_u64() > floki_pass.PASS_FRAME_MAX_GROUPS_TOTAL {
+            step.depth > floki_pass.PASS_FRAME_MAX_GROUPS {
             fail .Invalid { at: .Dispatch }
         }
-        for item in step.buffers {
-            if item.resource.to_u64() >= plan.resources.len() || plan.resources[item.resource.to_u64()].format.is_some() {
+        let xy = step.columns.to_u64() * step.rows.to_u64()
+        if xy > floki_pass.PASS_FRAME_MAX_GROUPS_TOTAL ||
+            xy * step.depth.to_u64() > floki_pass.PASS_FRAME_MAX_GROUPS_TOTAL {
+            fail .Invalid { at: .Dispatch }
+        }
+        let seen_buf: [bool; 16] = [false; 16]
+        for i in 0..step.buffers.len() {
+            let item = step.buffers[i]
+            let slot = binding_index(item, i)?
+            if seen_buf[slot.to_u64()] { fail .Invalid { at: .Dispatch } }
+            seen_buf[slot.to_u64()] = true
+            if item.resource.to_u64() >= plan.resources.len() ||
+                resource_surface(plan.resources[item.resource.to_u64()])?.is_some() {
                 fail .Invalid { at: .Buffer }
             }
         }
         if step.triangles {
-            if step.buffers.is_empty() || step.buffers[0].access != .Read { fail .Invalid { at: .Geometry } }
+            if step.buffers.is_empty() || step.buffers[0].access != .Read ||
+                binding_index(step.buffers[0], 0)? != 0 {
+                fail .Invalid { at: .Geometry }
+            }
             let vertices = plan.resources[step.buffers[0].resource.to_u64()]
-            if vertices.stride != 12 || vertices.input.bytes.len() % 36 != 0 { fail .Invalid { at: .Geometry } }
+            let vbytes = resource_buffer_bytes(vertices)
+            if vertices.stride != 12 || vbytes % 36 != 0 { fail .Invalid { at: .Geometry } }
         }
+        let seen_tex: [bool; 16] = [false; 16]
         for i in 0..step.textures.len() {
             let item = step.textures[i]
-            if item.resource.to_u64() >= plan.resources.len() || plan.resources[item.resource.to_u64()].format.is_none() {
+            let slot = binding_index(item, i)?
+            if seen_tex[slot.to_u64()] { fail .Invalid { at: .Dispatch } }
+            seen_tex[slot.to_u64()] = true
+            if item.resource.to_u64() >= plan.resources.len() ||
+                resource_surface(plan.resources[item.resource.to_u64()])?.is_none() {
                 fail .Invalid { at: .Surface }
             }
             for j in 0..i {
@@ -103,26 +224,46 @@ priv fn sequence_layout(plan: Sequence, step: SequenceStep) -> Vec<PassArgument>
     for i in 0..step.buffers.len() {
         if i == 0 && step.triangles { continue }
         let item = step.buffers[i]
+        let slot = binding_index(item, i)?
         let stride = plan.resources[item.resource.to_u64()].stride
-        args.push(.Storage { index: i.to_u32(), stride, reads: item.access.reads(), writes: item.access.writes() })
+        args.push(.Storage { index: slot, stride, reads: item.access.reads(), writes: item.access.writes() })
     }
     for i in 0..step.textures.len() {
         let item = step.textures[i]
-        let .Some(format) = plan.resources[item.resource.to_u64()].format else { fail .Invalid { at: .Surface } }
-        args.push(.Texture { index: i.to_u32(), pixel_format: pixel_format(format), usage: texture_usage(item.access) })
+        let slot = binding_index(item, i)?
+        let .Some(format) = resource_surface(plan.resources[item.resource.to_u64()])? else {
+            fail .Invalid { at: .Surface }
+        }
+        args.push(.Texture {
+            index: slot, pixel_format: format.metal_pixel_format(), usage: texture_usage(item.access),
+        })
     }
     args
 }
 
+priv fn external_required_usage(plan: Sequence, index: u32) -> u64 {
+    let usage = 0u64
+    for step in plan.steps {
+        for item in step.textures {
+            if item.resource == index { usage |= texture_usage(item.access) }
+        }
+    }
+    usage
+}
+
 // newBufferWithLength:options: starts cleared. One immutable source can
-// initialize every empty texture, including all offscreen color targets.
+// initialize every empty newly created texture without touching retained
+// or external surfaces.
 priv fn sequence_clear(mut host: PassDevice, plan: Sequence) -> Option<floki_mtl.Object>
     needs { PassHost } fails { floki_pass.MetalError } {
     let capacity = 0u64
     for resource in plan.resources {
-        if !resource.input.bytes.is_empty() { continue }
-        let .Some(format) = resource.format else { fail .Invalid { at: .Surface } }
-        let length = resource.width.to_u64() * resource.height.to_u64() * pixel_bytes(format)
+        if resource.external.is_some() || resource.retained.is_some() ||
+            !resource.input.bytes.is_empty() || !resource.clear {
+            continue
+        }
+        let .Some(format) = resource_surface(resource)? else { continue }
+        let length = resource.width.to_u64() * resource.height.to_u64() * format.pixel_bytes()
         capacity = std.num.max(capacity, length)
     }
     if capacity == 0 { return .None }
@@ -131,27 +272,61 @@ priv fn sequence_clear(mut host: PassDevice, plan: Sequence) -> Option<floki_mtl
     .Some(zero.object)
 }
 
-priv fn sequence_resource(mut host: PassDevice, resource: SequenceResource, clear: Option<floki_mtl.Object>) -> PassResource
+priv fn sequence_resource(mut host: PassDevice, plan: Sequence, resource: SequenceResource,
+    clear: Option<floki_mtl.Object>, store: Map<u32, RetainedTexture>) -> PassResource
     needs { PassHost } fails { floki_pass.MetalError } {
     let index = resource.input.slot
+    if resource.external is .Some(ext) {
+        validate_external_texture(ext, external_required_usage(plan, index))?
+        let image = floki_mtl.Runtime.retain(ext.texture)
+        let width = ext.width.to_u64()
+        let row = width * ext.format.pixel_bytes()
+        return PassResource {
+            slot: index, buffer: image, image: .Some(image), texture: true, writes: false,
+            has_buffer: false, needs_upload: false, bytes: row * ext.height.to_u64(), width, row,
+        }
+    }
+    if resource.retained is .Some(slot) {
+        let .Some(entry) = store.lookup(slot) else { fail .Invalid { at: .Surface } }
+        let image = floki_mtl.Runtime.retain(entry.object)
+        let width = entry.width.to_u64()
+        let row = width * entry.format.pixel_bytes()
+        return PassResource {
+            slot: index, buffer: image, image: .Some(image), texture: true, writes: false,
+            has_buffer: false, needs_upload: false, bytes: entry.bytes, width, row,
+        }
+    }
+    let surface = resource_surface(resource)?
+    if surface is .Some(format) {
+        if resource.input.bytes.is_empty() {
+            let width = resource.width.to_u64()
+            let height = resource.height.to_u64()
+            let row = width * format.pixel_bytes()
+            let bytes = row * height
+            let image = pass_texture(mut host, format.metal_pixel_format(), 3, width, height, bytes,
+                !resource.readback)?
+            if !resource.clear {
+                return PassResource {
+                    slot: index, buffer: image, image: .Some(image),
+                    texture: true, writes: true, has_buffer: false, needs_upload: false, bytes, width, row,
+                }
+            }
+            let .Some(zero) = clear else { fail .Missing { at: .Buffer } }
+            return PassResource {
+                slot: index, buffer: floki_mtl.Runtime.retain(zero), image: .Some(image),
+                texture: true, writes: true, has_buffer: true, needs_upload: true, bytes, width, row,
+            }
+        }
+        let extent = floki_core.Extent { width: resource.width, height: resource.height }
+        let argument = PassArgument.Texture { index, pixel_format: format.metal_pixel_format(), usage: 3 }
+        return pass_resource(mut host, extent, argument, resource.input, resource.readback)?
+    }
     if resource.input.bytes.is_empty() {
-        let .Some(format) = resource.format else { fail .Invalid { at: .Surface } }
-        let .Some(zero) = clear else { fail .Missing { at: .Buffer } }
-        let width = resource.width.to_u64()
-        let height = resource.height.to_u64()
-        let row = width * pixel_bytes(format)
-        let bytes = row * height
-        let image = pass_texture(mut host, pixel_format(format), 3, width, height, bytes)?
-        return PassResource { slot: index, buffer: floki_mtl.Runtime.retain(zero), image: .Some(image),
-            texture: true, writes: true, bytes, width, row }
+        return zero_buffer_resource(mut host, index, resource.zero_bytes, resource.readback)?
     }
     let extent = floki_core.Extent { width: resource.width, height: resource.height }
-    let argument: PassArgument = if resource.format is .Some(format) {
-        .Texture { index, pixel_format: pixel_format(format), usage: 3 }
-    } else {
-        .Storage { index, stride: resource.stride, reads: true, writes: resource.readback }
-    }
-    pass_resource(mut host, extent, argument, resource.input)?
+    let argument = PassArgument.Storage { index, stride: resource.stride, reads: true, writes: resource.readback }
+    pass_resource(mut host, extent, argument, resource.input, false)?
 }
 
 priv struct SequencePipeline {
