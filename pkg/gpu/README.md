@@ -6,7 +6,23 @@ Open `with_canvas_desktop(.Local, ...)` for a native player window or
 `with_canvas_readback(true, extent, ...)` for an explicitly authorized offscreen
 inspection. Both use the same [D3D11 pipeline](desktop/canvas/pipeline.blood).
 Call `display_canvas` for a flip or `render_canvas` for tightly packed RGBA8 rows.
-Use the mesh sessions separately for depth, shadows and reflection passes.
+Use the separate Tide mesh sessions for the route and reflection passes.
+
+When `DesktopCanvas.scene` is present the [3D pass](desktop/draw.blood)
+draws to the cleared canvas before rectangles and text. It allocates a
+D32_FLOAT camera depth target and a 2,048-square directional depth map on
+the first 3D frame. The [upload](desktop/scene3d/upload.blood) keeps typed
+vertex, corner, instance, joint, material and light buffers across draws.
+The [SM5 stages](desktop/scene3d/shader.blood) share posed positions between
+the light and eye passes. The eye pass compares the nearest shadow texel,
+shades opaque surfaces with Lambert diffuse and GGX specular, and clamps
+linear RGB to the RGBA8 target. A film tone transform is outside this path.
+
+Run `blood --frozen test pkg/gpu/desktop/canvas_tests.blood pkg/gpu/desktop/scene3d --engine native --skip-tag hardware`
+on Windows to check shader compilation with D3DCompile offline. Use the
+[room probe](../cli/game/presentation/parity_tests.blood) on a reserved
+adapter to check pixels. The desktop device's base shader digests identify
+the canvas stages. The scene digest identifies the title packet.
 
 The compiler takes both entry points from the selected shader. The canvas
 uses `canvasVertex` and `canvasPixel`. The [scene](desktop/shader.blood)
@@ -81,9 +97,9 @@ With permission to open the default macOS output, run `blood --frozen test pkg/g
 
 - **Raw FPS input (`desktop/raw_input.blood`, `desktop/input.blood`, `desktop/calls.blood`):** `PointerMode.RightDrag` preserves Tide Tower right-drag look behavior untouched. `PointerMode.FpsRawLock` adds Pure Blood Win64 `WM_INPUT` (`0x00FF`) `RAWINPUT` / `RAWMOUSE` ABI parsing, optional `DesktopCalls` cursor clip/hide/registration slots (`ClipCursor`, `ShowCursor`, `RegisterRawInputDevices`, `GetRawInputData`, `ClientToScreen`), fractional sensitivity scaling, `DesktopEvent.RawLook`, and Escape/focus-loss auto-release safety.
 - **Microphone stealth capture (`desktop/mic_capture.blood`):** `MicCapture` supports `MicBackend` (`WasapiLoopbackOrCapture`, `CoreAudio`, `PulsePipeWire`, `OfflineFixture`), computing deterministic RMS and peak dBFS, ambient noise-floor calibration, mute silencing, and stealth `MicAlertLevel` alerts (`Silent`, `Whisper`, `Audible`, `Loud`) verified with offline PCM fixtures and zero microphone hardware in CI.
-- **Cross-OS window host contract (`desktop/platform_host.blood`):** `PlatformHostState` models `Win32Dxgi`, `MacOsMetal`, and `LinuxWaylandX11` (Steam Deck native) capabilities, DPI scale to physical swapchain extent calculation, resize generation tracking, and focus/pointer-lock lifecycle transitions.
+- **Cross-OS window host contract (`desktop/platform_host.blood`, `desktop/linux/`):** `PlatformHostState` exposes the unified three-OS (`windows-x64`, `macos-arm64`, `linux-x64`) capability, backend, timing (`HostTimingContract`, `HostTickPacer` at 240 Hz / 48 kHz / 200 samples per tick), and recovery parity matrix (`host_parity_matrix`, `host_parity_verify`, swapchain suboptimal/out-of-date, minimization pause, device-loss, and audio-xrun transitions). The Linux desktop host modules under `desktop/linux/` provide Wayland `xdg-shell` / X11 fallback negotiation and Vulkan WSI swapchain recovery (`desktop/linux/host.blood`), deterministic `evdev` / X11 XKB (+8 offset) / XKB keysym and gamepad translation with macOS HIToolbox parity (`desktop/linux/input.blood`), and a 48 kHz low-latency PipeWire / ALSA stereo PCM ring with `-EPIPE` / `-ESTRPIPE` / `-ENODEV` recovery (`desktop/linux/audio.blood`).
 
-Run `blood --frozen test pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood --engine native` to verify raw mouse ABI layouts, lock safety valves, offline mic stealth classification, and cross-OS host transitions.
+Run `blood --frozen test pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_input_tests.blood pkg/gpu/desktop/mic_capture_tests.blood pkg/gpu/desktop/linux/host_tests.blood --engine native` to verify raw mouse ABI layouts, lock safety valves, offline mic stealth classification, Linux Wayland/X11/Vulkan/PipeWire-ALSA recovery contracts, and three-OS host parity.
 
 ## Present a desktop frame
 

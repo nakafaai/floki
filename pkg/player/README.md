@@ -29,9 +29,13 @@ cannot identify the asset directory.
 
 Use portable relative names under the lowercase `assets/` directory.
 Aliases, links, traversal and JSON or glTF path segments are rejected.
+Opaque desktop files are also checked against [content signatures and format invariants](../title/documents.blood)
+before verification so disguised JSON, XML/HTML, GLB, ZIP, native executable
+headers and malformed typed containers fail closed even with a matching digest.
 World documents have a 16 MiB limit, other files 64 MiB each and all
 resources together 256 MiB. The loader reads these files in full.
-WASI and mobile library targets require embedded resources.
+WASI and mobile library targets require embedded resources. `floki_player`
+declares only `[.Fs, .Stdio, .Env]` with zero `std.Unsafe` or JSON usage.
 
 When a resource changes, update its content binding and rebuild the plan.
 The [player](session.blood) rejects changed bytes under an old binding before
@@ -66,6 +70,37 @@ the player flush against the wall. A fourth leaves the player at cell 3.
 The same wall sets the collision boundary, screen position and level identity.
 Run `blood --frozen test rules playable bridge` in the generated workspace
 to check movement, frame commands, replay and native frame delivery.
+
+## Send an indexed scene
+
+Set `Frame.scene` to `.Some(scene)` in `Rules.present`. The [scene contract](scene3d/contract.blood)
+and [codec](scene3d/codec.blood) need no host services. The same frame can
+carry rectangles, a HUD and stereo PCM. Leaving the scene absent preserves
+the 2D wire format.
+
+Use metres, a right-handed camera and a vertical field of view in radians.
+For orthographic views set `projection` to `.Orthographic` and supply the
+full vertical span in `height`. A mesh contains positions, unit normals and
+a triangle list. Mesh and material IDs index the frame's tables from zero.
+One draw can reuse the geometry of another with a different transform or
+pose. Apply rigid skin transforms in mesh space including inverse bind,
+then positive scale, unit xyzw rotation and translation. Each vertex blends
+two joint indices with weights `1 - weight` and `weight`. Use the default
+zero indices and empty palette for static geometry.
+
+Supply opaque linear RGBA, perceptual roughness, metallic and linear emission.
+Light direction follows the rays. A spot uses the cosine of its outer
+half-angle. One directional light can cast shadows within a light-space
+cube centred at `shadow_center` with half-width `shadow_radius` and depth
+bias in metres. Point and spot lights use inverse-square attenuation.
+
+Each frame allows 1,024 meshes, 32,768 vertices, 98,304 indices, 4,096
+materials, 32 lights and 4,096 draws. A draw can reference 256 joints.
+Together the draws can use 8,192 joint transforms and 3,145,728 corners.
+Call `Frame.check` before delivery. To bind a simulation trace to the
+picture, include the validated `Scene3d.digest()` bytes alongside gameplay
+state in `Rules.digest`. The [room title](../cli/game/presentation/room_tests.blood)
+does this and compares both the replayed frames and the trace.
 
 ## Map physical controls
 
@@ -230,7 +265,16 @@ The [frame reply](agent_frame.blood) is one line, in this order.
 frame tick=N state_blake3=HASH first_sample=S samples=C clear=U32 rects_le_hex=HEX hud_hex=HEX pcm16le_hex=HEX
 ```
 
-Colors are packed as 0xRRGGBBAA. The clear value uses unsigned decimal.
+For 3D only, insert `scene3d_blake3=HASH scene3d_le_hex=HEX` between
+`clear` and `rects_le_hex`. Protocol 2 requires both fields together.
+The hash covers the decoded scene bytes. The packet starts with `S3D1`,
+four table lengths and the camera, then meshes, materials, lights and
+draws in declaration order. Scalars are little-endian u32 or binary32.
+The [decoder](observation.blood) checks the hash, sizes, tags, references
+and geometry before handing the frame to the host. A separate state
+digest still identifies the simulation.
+
+Canvas colors are packed as 0xRRGGBBAA. The clear value uses unsigned decimal.
 Each rectangle occupies 20 bytes in little-endian order, with four binary32
 values for x, y, width and height followed by one packed u32. Decode the HUD
 as UTF-8 and audio as interleaved little-endian signed PCM16. Empty fields

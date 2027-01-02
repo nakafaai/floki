@@ -1,0 +1,201 @@
+namespace floki_interop
+
+priv fn delivery_pcm() -> MuxPcm {
+    let pcm = mux_test_pcm(9600)
+    // Both sides of unrelated AAC and video boundaries, including the
+    // portion of the last PCM chunk beyond the first 64 KiB source block.
+    for pair in [1024u64, 1600, 2048, 3200, 4800, 6400, 8192, 9216] {
+        pcm.samples[2 * pair - 1] = -0.75
+        pcm.samples[2 * pair] = 0.375
+    }
+    pcm
+}
+
+// Reuse the two-IDR diagnostic stream at 30 Hz. Its SPS VUI has a
+// 60,000 Hz time_scale. Set num_units_in_tick to 1000 in both copies.
+priv fn delivery_fixture(delta: u32) -> Vec<u8> fails { MuxError } {
+    let stream = mux_test_stream(.H264)?
+    stream.view.fps_num = 30 * delta
+    stream.view.fps_den = delta
+    for i in 0..stream.packets.len() {
+        let packet = stream.packets[i]
+        if packet.idr {
+            assert stream.bytes[packet.offset + 26] == 0x90
+            stream.bytes[packet.offset + 26] = 0x80
+        }
+        stream.packets[i].duration = delta.to_u64()
+        stream.packets[i].pts = i * delta.to_u64()
+        stream.packets[i].dts = i * delta.to_u64()
+    }
+    let movie = MuxMovie.new(move stream, delivery_pcm(), 131072)?
+    let out = std.bytes.Bytes.new()
+    movie.write(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fixture_digest(raw: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+test "AVC delivery preserves every sample, decoding record, clock and AAC packet across windows" {
+    let raw = delivery_fixture(1)?
+    let digest = fixture_digest(raw)
+    let source = verify_mov(raw)?
+    let out = std.bytes.Bytes.new()
+    let receipt = provide { MovieBytes(raw) } {
+        remux_mov_source(raw.len(), digest) { offset, part =>
+            assert offset == out.len()
+            out.push_bytes(part)
+        }?
+    }
+    let bytes = out.view_of()
+    assert receipt.source_sha256 == digest && receipt.video_sha256 == source.video_sha256
+    assert receipt.pcm_sha256 == source.pcm_sha256 && receipt.file_bytes == bytes.len()
+    assert receipt.sha256 == fixture_digest(bytes)
+    assert receipt.frames == 6 && receipt.fps == 30 && receipt.width == 160 && receipt.height == 128
+    assert receipt.samples == 9600 && receipt.packets == 11
+    let unreduced = delivery_fixture(1000)?
+    assert remux_mov_bytes(unreduced, fixture_digest(unreduced))?.view_of() == bytes
+    assert inspect_mp4_layout(bytes)?.faststart_ok
+    verify_delivery_tracks_bytes(bytes, 160, 128, 30, 6)?
+    verify_aac_roll(bytes, 11)?
+    let mp4 = parse_mp4_bytes(bytes)?
+    assert mp4.movie_timescale == 30000 && mp4.movie_duration == 6000
+    let video: view VideoTrackInfo = mp4.video_tracks[0]
+    let audio: view AudioTrackInfo = mp4.audio_tracks[0]
+    let record = fixture_box(raw, "avcC")?
+    assert video.avcc.view_of() == raw.view_of()[record..record + source.video.parameter_bytes]
+    assert video.timescale == 30000 && video.duration == 6000
+    let .Some(mdat) = mp4.mdat_offset else { fail MovError.Structure }
+    let next = mdat + 8
+    for i in 0..6 {
+        let src = source.video.samples[i]
+        let dst = video.samples[i]
+        assert dst.offset == next && dst.size == src.bytes && dst.is_sync == (i == 0 || i == 3)
+        assert dst.dts == dst.pts && dst.pts == src.pts * 1000 && dst.duration == src.duration * 1000
+        next += dst.size.to_u64()
+        assert bytes[dst.offset..next] == raw.view_of()[src.offset..src.offset + src.bytes.to_u64()]
+    }
+    assert audio.timescale == 48000 && audio.duration == 11264 && audio.samples.len() == 11
+    assert audio.elst_media_time == .Some(1024) && audio.elst_segment_duration == .Some(6000)
+    assert audio.audio_specific_config.view_of() == [0x11u8, 0x90]
+    let original = delivery_pcm()
+    let plan = AacPlan.new(48000, 30, 6)?
+    let packets = Vec.filled<Vec<u8>>(11, [])
+    plan.encode(original.samples, 0, mut packets.items.slice_mut(0, 11))
+    for i in 0..11 {
+        let packet = audio.samples[i]
+        assert packet.offset == next && packet.duration == 1024 && packet.pts == i.to_i64() * 1024
+        next += packet.size.to_u64()
+        assert bytes[packet.offset..next] == packets[i].view_of()
+    }
+    assert next == bytes.len()
+}
+
+priv fn delivery_failure(raw: [u8]) -> Option<MovDeliveryError> {
+    (try remux_mov_bytes(raw, fixture_digest(raw))).err()
+}
+
+test "delivery rejects HEVC, nonintegral rates, stale authority and corrupt samples" {
+    for codec in [MuxCodec.H264, .Hevc] {
+        let movie = mux_test_movie(codec)?
+        let out = std.bytes.Bytes.new()
+        movie.write(mut out)?
+        let error: MovDeliveryError = if codec == .H264 { .Clock } else { .Codec }
+        assert delivery_failure(out.view_of()) == .Some(error)
+    }
+    let raw = delivery_fixture(1)?
+    let source = verify_mov(raw)?
+    let digest = fixture_digest(raw)
+    let edited = raw.clone()
+    let pos = source.audio.chunks[5].offset + 1600 * 8 - 4
+    edited[pos + 2] = 0xc0
+    edited[pos + 3] = 0x7f
+    assert (try remux_mov_bytes(edited, digest)) is .Err(.Digest)
+    assert delivery_failure(edited) == .Some(.Nonfinite { pair: 9599 })
+    assert delivery_failure(raw.view_of()[0..raw.len() - 1]) == .Some(.Master(.Truncated))
+    let avcc = fixture_box(raw, "avcC")?
+    edited = raw.clone()
+    edited[avcc + 4] ^= 1
+    assert delivery_failure(edited) == .Some(.Master(.ParameterSet))
+    edited = raw.clone()
+    edited[avcc + 3] = 10
+    edited[avcc + 11] = 10
+    assert delivery_failure(edited) == .Some(.Level)
+    edited = raw.clone()
+    edited[source.video.samples[1].offset + 3] = 0
+    assert delivery_failure(edited) == .Some(.Master(.Sample))
+    edited = raw.clone()
+    edited[fixture_box(raw, "stss")? + 15] = 3
+    assert delivery_failure(edited) == .Some(.Master(.Keyframe))
+    edited = raw.clone()
+    edited[fixture_box(raw, "colr")? + 5] = 2
+    assert delivery_failure(edited) == .Some(.Master(.Color))
+    edited = raw.clone()
+    edited[fixture_box(raw, "lpcm")? + 55] ^= 2
+    assert delivery_failure(edited) == .Some(.Master(.Audio))
+    edited = raw.clone()
+    edited[fixture_box(raw, "stts")? + 15] = 0
+    assert delivery_failure(edited) == .Some(.Master(.Clock))
+    edited = raw.clone()
+    edited[fixture_box(raw, "stco")? + 11] += 1
+    assert delivery_failure(edited) == .Some(.Master(.Coverage))
+}
+
+test "delivery rejects local PCM drift even when the pair total still matches" {
+    let raw = delivery_fixture(1)?
+    let input = MovWindow { length: raw.len() }
+    let (movie, config) = provide { MovieBytes(raw) } {
+        verify_mov_window(mut input) { _, _ => () }?
+    }
+    movie.audio.chunks[3].samples += 1
+    movie.audio.chunks[4].samples -= 1
+    assert (try delivery_rate(movie, config)) is .Err(.Coverage { frame: 3 })
+    assert avc_signal_limits([0x67, 66, 16, 11]) == .Some((99, 1485))
+    assert avc_signal_limits([0x67, 66, 0, 11]) == .Some((396, 3000))
+    assert avc_level_limits(13) == .Some((396, 11880))
+}
+
+test "delivery enforces pins on every reread and stops on a failed output callback" {
+    let raw = delivery_fixture(1)?
+    let digest = fixture_digest(raw)
+    let input = provide { MovieBytes(raw) } { pin_master(raw.len(), digest)? }
+    let changed = raw.clone()
+    changed[32] ^= 1
+    let result = provide { MovieBytes(changed) } {
+        try verify_mov_window(mut input) { _, _ => () }
+    }
+    assert result is .Err(.Read)
+    let calls = 0u64
+    let failed = provide { MovieBytes(raw) } {
+        try remux_mov_source(raw.len(), digest) { _, _ =>
+            calls += 1
+            if calls == 2 { fail MovDeliveryError.Packet }
+        }
+    }
+    assert failed is .Err(.Packet) && calls == 2
+    provide { MovieBytes(raw) } {
+        assert (try pin_master(MUX_FILE_LIMIT + 1, digest)) is .Err(.Limit)
+    }
+}
+
+test "fast-start layout accounts for co64 growth immediately below and beyond 4 GiB" {
+    let audio = AudioIndex {
+        sizes: [12], samples: 1600, delay: 1024,
+        stsd: build_audio_stsd(48000, 2, AAC_STEREO_CONFIG, DELIVERY_AAC_BITRATE),
+    }
+    let avcc = build_avcc_payload([0x67, 66, 0, 30], [0x68, 0xce])
+    for tail in [0u32, 500, 8192] {
+        let size = std.u32.MAX - tail
+        let layout = layout_tracks(160, 128, 30, .None, avcc, [size], [1], size.to_u64(), audio)?
+        let header = if tail == 0 { 16u64 } else { 8u64 }
+        assert media_header_size(layout.payload) == header
+        let mdat = layout.ftyp.len() + layout.moov.len()
+        let start = mdat + header
+        let parsed = parse_mp4_metadata(layout.moov.view_of()[8..layout.moov.len()],
+            start + layout.payload, layout.ftyp.len(), .Some(mdat))?
+        assert parsed.video_tracks[0].samples[0].offset == start
+        let offset = parsed.audio_tracks[0].samples[0].offset
+        assert offset == start + size.to_u64() && (offset > std.u32.MAX.to_u64()) == (tail < 8192)
+    }
+}

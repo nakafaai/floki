@@ -1,0 +1,196 @@
+namespace floki_cli
+
+priv const FILM_REMUX_USAGE: str = "floki film remux INPUT.mov --input-sha256 SHA256 --out OUTPUT.mp4"
+
+@derive(std.Json)
+priv struct FilmRemuxReport {
+    priv ok: bool = true
+    priv schema: u32 = 1
+    priv kind: str = "film_remux"
+    priv output: str
+    priv source_sha256: str
+    priv video_sha256: str
+    priv pcm_sha256: str
+    priv file_bytes: u64
+    priv sha256: str
+    priv width: u32
+    priv height: u32
+    priv fps: u32
+    priv frames: u32
+    priv stereo_pairs: u64
+    priv aac_packets: u32
+}
+
+// The interop reader pins every block against the first complete SHA-256
+// pass. Keep the same descriptor for validation, video copy and both AAC passes.
+priv layer RemuxSource(fd: view std.os.Fd): floki_interop.MovSource needs { std.sys.Fs } {
+    fn read_at(offset: u64, count: u64, mut out: std.bytes.Bytes) fails { floki_interop.MovError } {
+        let n = std.sys.Fs.read_at(fd, offset, count, mut out) catch { _ => fail .Read }
+        if n != count || out.len() != count { fail .Read }
+    }
+}
+
+priv fn remux_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .File || stat.nlink != 1 || stat.file_id().is_none() {
+        fail std.sys.io(.Invalid, path)
+    }
+    stat
+}
+
+priv fn remux_eof(fd: std.os.Fd, path: str, expected: std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tail = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, expected.len, 1, mut tail)? != 0 || !tail.is_empty() ||
+        std.sys.Fs.stat_fd(fd)? != expected || std.sys.Fs.lstat(path)? != expected {
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+// Read the closed output back through a fresh no-follow handle. Never
+// accept a same-length substitution or a different file under the stage name.
+priv fn remux_readback(path: str, id: std.sys.FileId, receipt: floki_interop.MovDelivery)
+    -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = remux_file(path)?
+    if before.file_id() != .Some(id) || before.len != receipt.file_bytes {
+        fail std.sys.io(.Invalid, path)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != before { fail std.sys.io(.Invalid, path) }
+        let hash = std.crypto.Sha256.new()
+        let buffer = std.bytes.Bytes.with_capacity(floki_interop.MOV_BLOCK_BYTES)
+        let offset = 0u64
+        while offset < before.len {
+            let count = std.num.min(before.len - offset, floki_interop.MOV_BLOCK_BYTES)
+            buffer.clear()
+            if std.sys.Fs.read_at(fd, offset, count, mut buffer)? != count || buffer.len() != count {
+                fail std.sys.io(.Invalid, path)
+            }
+            hash.update(buffer.view_of())
+            offset += count
+        }
+        if std.enc.hex_32(hash.finish()) != receipt.sha256 { fail std.sys.io(.Invalid, path) }
+        remux_eof(fd, path, before)?
+    }
+    std.sys.Fs.close(move fd)?
+    before
+}
+
+priv fn remux_cleanup(path: str, id: std.sys.FileId) needs { std.sys.Fs } {
+    let .Ok(current) = try std.sys.Fs.lstat(path) else { return }
+    if current.kind == .File && current.file_id() == .Some(id) {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+priv fn remux_parent(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
+    study_parents(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    let parent = match std.path.parent_view_in(std.path.host_flavor(), path) {
+        .Some(dir) if !dir.is_empty() => dir.to_owned(),
+        _ => ".",
+    }
+    let stat = std.sys.Fs.lstat(parent)?
+    if stat.kind != .Dir { fail std.sys.io(.NotDir, parent) }
+    let .Some(id) = stat.file_id() else { fail std.sys.io(.Invalid, parent) }
+    id
+}
+
+priv fn remux_stage(source: std.os.Fd, length: u64, digest: str, stage: str)
+    -> (floki_interop.MovDelivery, std.sys.FileId)
+    needs { std.sys.Fs } fails { std.sys.IoError, floki_interop.MovDeliveryError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
+    let id = {
+        errdefer { std.sys.Fs.close_quiet(move file) }
+        let .Some(created) = std.sys.Fs.stat_fd(file)?.file_id() else { fail std.sys.io(.Invalid, stage) }
+        created
+    }
+    errdefer { remux_cleanup(stage, id) }
+    let receipt = {
+        errdefer { std.sys.Fs.close_quiet(move file) }
+        let next = 0u64
+        let result = provide { RemuxSource(source) } {
+            floki_interop.remux_mov_source(length, digest) { offset, bytes =>
+                if offset != next { fail std.sys.io(.Invalid, stage) }
+                std.sys.Fs.write_all(file, bytes)?
+                next += bytes.len()
+            }?
+        }
+        if next != result.file_bytes { fail std.sys.io(.Invalid, stage) }
+        std.sys.Fs.sync(file, .Stable)?
+        result
+    }
+    std.sys.Fs.close(move file)?
+    (move receipt, id)
+}
+
+priv fn remux_publish(input: str, digest: str, output: str)
+    -> floki_interop.MovDelivery needs { std.sys.Fs } fails { std.sys.IoError, floki_interop.MovDeliveryError } {
+    let parent = remux_parent(output)?
+    if (try std.sys.Fs.lstat(output)).is_ok() { fail std.sys.io(.Exists, output) }
+    study_parents(input) catch { _ => fail std.sys.io(.Invalid, input) }
+    let before = remux_file(input)?
+    let stage = "$output.partial"
+    let source = std.sys.Fs.open(input, .ReadNonBlockNoFollow)?
+    let (receipt, id) = {
+        errdefer { std.sys.Fs.close_quiet(move source) }
+        if std.sys.Fs.stat_fd(source)? != before { fail std.sys.io(.Invalid, input) }
+        remux_stage(source, before.len, digest, stage)?
+    }
+    errdefer { remux_cleanup(stage, id) }
+    let saved = {
+        errdefer { std.sys.Fs.close_quiet(move source) }
+        let checked = remux_readback(stage, id, receipt)?
+        remux_eof(source, input, before)?
+        checked
+    }
+    std.sys.Fs.close(move source)?
+    if remux_parent(output)? != parent || std.sys.Fs.lstat(input)? != before ||
+        std.sys.Fs.lstat(stage)? != saved { fail std.sys.io(.Invalid, stage) }
+
+    // link_os creates the final name exclusively even if another writer
+    // arrived after preflight. A replacing rename would lose their file.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(stage), std.path.OsPath.from_str(output))?
+    errdefer { remux_cleanup(output, id) }
+    if std.sys.Fs.lstat(stage)?.file_id() != .Some(id) { fail std.sys.io(.Invalid, stage) }
+    std.sys.Fs.remove(stage)?
+    let final = remux_file(output)?
+    if final.file_id() != .Some(id) || final.len != receipt.file_bytes { fail std.sys.io(.Invalid, output) }
+    receipt
+}
+
+priv fn film_remux_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 7 { return film_usage() }
+    let (pin, destination) = if args[3] == "--input-sha256" && args[5] == "--out" {
+        (4u64, 6u64)
+    } else if args[3] == "--out" && args[5] == "--input-sha256" {
+        (6u64, 4u64)
+    } else { return film_usage() }
+    let digest = args[pin]
+    let output = args[destination]
+    if !study_operand(args[2]) || !study_operand(output) || !floki_verify.valid_reference(digest, 64) {
+        return film_usage()
+    }
+    let receipt = remux_publish(args[2], digest, output) catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("film remux: $kind at $path")
+            return 1
+        },
+        error => {
+            std.sys.Stdio.eprintln("film remux: $error")
+            return 1
+        },
+    }
+    let report = FilmRemuxReport {
+        output: output.clone(), source_sha256: receipt.source_sha256, video_sha256: receipt.video_sha256,
+        pcm_sha256: receipt.pcm_sha256, file_bytes: receipt.file_bytes, sha256: receipt.sha256,
+        width: receipt.width, height: receipt.height, fps: receipt.fps, frames: receipt.frames,
+        stereo_pairs: receipt.samples, aac_packets: receipt.packets,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { _ => {
+        std.sys.Stdio.eprintln("film remux: MP4 published but the report could not be written")
+        return 1
+    } }
+    0
+}

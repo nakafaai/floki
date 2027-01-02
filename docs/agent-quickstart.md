@@ -87,3 +87,9 @@ ffmpeg -v error -threads 1 -i opening.png -pix_fmt rgba -f hash -hash sha256 -
 ```
 
 Report the adapter, image path, dimensions and digest comparison. Inspect the image at full size. The opening camera crops the calibration mannequin at the head and lower legs, with part of the gauge block at the right edge. Use that crop to check the framing yourself. Matching pixel bytes alone cannot certify shot composition.
+
+## Next steps
+
+- Start a standalone Blood game workspace with [`floki game new`](../pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold).
+- Start a standalone Blood film workspace with [`floki film new`](../pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project).
+- Explore offline editorial, color, and LUT checks with `floki edit`, `floki color`, and `floki help`.

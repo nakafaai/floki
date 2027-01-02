@@ -1,6 +1,6 @@
 # Floki film contract
 
-`floki_film` is the zero-host-capability (`caps: []`) Pure Blood library for the generic Floki film pipeline. It defines the show-neutral film specification, validation rules, frame schedule, reel bindings, receipts, delivery manifest and frame digest ledger that host commands and consumer film binaries share. Film content stays in Blood packages; JSON is only a generated plan and receipt encoding, never the authoring source.
+`floki_film` is the zero-host-capability (`caps: []`) Pure Blood library for the generic Floki film pipeline. It defines the show-neutral film specification, validation rules, frame schedule, reel bindings, receipts, delivery manifest, and frame digest ledger shared by host commands and compiled film binaries. Film direction and scene graphs live in Blood packages; canonical JSON encodes generated plans, manifests, and receipts.
 
 ## Author a physical scene
 
@@ -25,7 +25,7 @@ Call `scene.valid()` to check the physical inputs and references. The [GPU trans
 - **Canonical RGBA8 parity harness (`parity.blood`):** pinned frame manifests, candidate result decoding, channel-wise RGBA8 comparison with a default zero-LSB bound, and deterministic SHA-256 parity reports.
 - **Five-scene benchmark contract (`benchmark.blood`):** deterministic five-scene plan with fixed raster, clock, sample budgets, and seeds, plus one-scene timing receipt validation.
 
-Host commands (`floki film new/check/build/verify/render/deliver`), the one-binary film runtime in [`pkg/film_host`](../film_host/README.md), rendering, media encoding, and long-form reels are separate layers that consume this package. This package deliberately does not import GPU, render, verify, show, or file-system packages.
+Host commands (`floki film new/check/build/verify/render/deliver/remux`), the one-binary film runtime in [`pkg/film_host`](../film_host/README.md), rendering, media encoding, and long-form reels are separate layers that consume this package. This package deliberately does not import GPU, render, verify, show, or file-system packages.
 
 ## Exports
 

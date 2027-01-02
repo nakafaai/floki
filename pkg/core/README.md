@@ -6,7 +6,7 @@
 
 Use `project` for a single boundary and `partition` for an interval. `index_at` assigns a discrete position to its owning interval. When adjacent boundaries coincide, the earlier interval is empty. The direct conversion avoids losing sub-tick precision. Reversed intervals, zero rate components and results outside the target integer domain fail.
 
-The [integer clocks](core.blood) and [rational clocks](clock.blood) use the same checked `timeline.Timebase` conversion for nanoseconds. A negative timestamp or a result outside the destination range fails. Direct clock-to-clock projection uses wide integers and falls back to big integers for large rate products. Converting through nanoseconds first can lose an audio sample at a simulation cut.
+The [integer clocks](core.blood) and [rational clocks](clock.blood) use the same checked `timeline.Timebase` conversion for nanoseconds. A negative timestamp or a result outside the destination range fails. Direct clock-to-clock projection uses wide integers and falls back to big integers for large rate products. Converting through nanoseconds first can lose an audio sample at a simulation cut. `TimeNs` and `FrameIndex` carry no JSON derives; `floki_title` and `floki_player` depend only on `floki_core` error, clock and identity primitives without reaching JSON codecs.
 
 ## Reproducible seeds
 

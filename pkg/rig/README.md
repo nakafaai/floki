@@ -1,6 +1,6 @@
 # Character rig
 
-The rig builds body geometry, expression controls and speech poses for the renderer. The [morphology rules](morphology.blood) use body dimensions, posture and garment descriptions. [Facial actions](face_facs.blood) determine the pose of the eyes, mouth and accessories.
+The rig builds body geometry, expression controls and speech poses for the renderer. The [morphology rules](morphology.blood) and [data-driven wardrobe specs](wardrobe.blood) use body dimensions, posture, garment cuts, pigments and accessory attachments without show-specific or natural-language hardcoding. [Facial actions](face_facs.blood) determine the pose of the eyes, mouth and accessories.
 
 The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and cosine values in double precision. Rotations compose with the [Hamilton product](../math/README.md). A rotation about one axis stores the sine of the half angle in that component and the cosine in the scalar component.
 
@@ -39,11 +39,33 @@ invalid. Check the [host layout](rig_clearance_tests.blood) with
 `blood --frozen test pkg/rig -k "rig clearance"` and compare those four
 cases on the target device before accepting dispatch evidence.
 
-## Material calibration
+## Material calibration and data-driven wardrobe
 
-Garments, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood). The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast. Explicit fabric and accessory colors select named chromatic controls.
+Garments, headwear, hair, eye surfaces and facial details use the [shared calibration chart](../core/calibration.blood) or explicit `PigmentSpec.Rgb` values. The rig returns normalized sRGB components. Shaders and scene assembly convert them to linear light once. Neutral steps provide repeatable contrast.
 
-Run `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.30 and the locked dependencies to check the rig with the bundled scene.
+Construct [`WardrobeSpec`](wardrobe.blood) directly with `GarmentSpec` (`GarmentCategory`, `SleeveStyle`, `HemStyle`, `FootwearStyle`, `collared`, `PigmentSpec`), `HeadwearSpec` (`HeadwearKind.Cap` or `.Veil`), `AccessorySpec` (`AccessoryKind`), and `FacialFeatures`, then call `build_wardrobe` with an `Appearance` and `JewelryMotion`:
+
+```blood
+let shape = floki_rig.Appearance { hair: .Bun }.with_features(floki_rig.FacialFeatures { scar: true })
+let wardrobe = floki_rig.WardrobeSpec {
+    garments: [
+        floki_rig.GarmentSpec {
+            material: "linen_shirt",
+            category: .Top,
+            sleeve: .Long,
+            collared: true,
+            pigment: .Calibration(.DeepRed),
+        },
+        floki_rig.GarmentSpec { material: "shoulder_drape", category: .Drape, pigment: .Calibration(.Amber) },
+    ],
+    accessories: [floki_rig.AccessorySpec { kind: .EarStud, pigment: .Calibration(.Silver) }],
+    headwear: .None,
+}
+let motion = floki_rig.JewelryMotion {}
+let parts = floki_rig.build_wardrobe(actor, pose, shape, wardrobe, mut motion)?
+```
+
+For ABI 1 `ActorInstance` manifests, `primitives`, `build_appearance` and `build_with_motion` derive `Appearance` and `WardrobeSpec` via `appearance` and `WardrobeSpec.from_actor`, accepting structured `key=value` entries (including `#RRGGBB` hex colors and numeric facial proportion overrides) as well as show-neutral English descriptors. Run `blood --frozen test pkg/rig/wardrobe_tests.blood` to verify typed wardrobe assembly, structured parsing and the zero-leakage source guard, or `blood --frozen test pkg/rig` from the workspace root with Blood 0.0.30 and the locked dependencies to check the full rig package.
 
 ## Import a tagged viseme pose
 
