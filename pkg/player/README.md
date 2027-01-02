@@ -102,6 +102,36 @@ picture, include the validated `Scene3d.digest()` bytes alongside gameplay
 state in `Rules.digest`. The [room title](../cli/game/presentation/room_tests.blood)
 does this and compares both the replayed frames and the trace.
 
+## Resident S3D2 worlds and Protocol 3 binary framing
+
+Titles that need resident GPU assets and zero-hex per-frame deltas implement
+[WorldRules](world_session.blood) alongside `Rules`. Existing `S3D1` scenes,
+Protocol 2 text streams, and `NativeSession` remain unchanged.
+
+- [world_contract.blood](scene3d/world_contract.blood) defines nonzero resident handles
+  (`MeshHandle`, `TextureHandle`, `MaterialHandle`, `AudioHandle`), 60-byte `Vertex3dV2`
+  (position, normal, MikkTSpace tangent + handedness, UV0, 4-bone skinning), OpenPBR
+  `MaterialEntryV2` with `LookBin` routing (`OpenPbr`, `RetroVhs`, `SootCel`, `Hair`,
+  `Water`), `EnvironmentV2`, `PostFxProfileV2`, `WorldCatalogDelta`, and `SceneFrameV2`
+  (Reverse-Z camera, up to 64 lights with up to 8 simultaneous shadow casters across
+  Directional, Spot, and Point lights, and previous-frame transforms for motion vectors).
+- [world_codec.blood](scene3d/world_codec.blood) provides deterministic little-endian
+  `S3C2` (`0x32433353`) and `S3F2` (`0x32463353`) codecs with BLAKE3 digests, and
+  [world_builder.blood](scene3d/world_builder.blood) supplies ergonomic catalog, frame,
+  flashlight, and post-FX preset builders.
+- [protocol3.blood](scene3d/protocol3.blood) defines `FLK3` (`0x334B4C46`) 16-byte
+  CRC32C-checked binary envelopes (`CMD_CATALOG_SYNC`, `CMD_STEP_AND_PRESENT`,
+  `CMD_PRESENT`, `CMD_QUIT`, `MSG_READY_V3`, `MSG_CATALOG_DELTA`, `MSG_FRAME_V3`,
+  `MSG_DONE_V3`).
+- [world_session.blood](world_session.blood) provides `NativeWorldSession` (supporting
+  `caps`, `copy_catalog`, `step_batch` for 1..=16 ticks with a single `present_world` call
+  and batched 48 kHz stereo PCM, and `copy_world_frame`) plus `serve_world_bin` for binary
+  stdio transport.
+- [input_map.blood](input_map.blood) and [bindings.blood](bindings.blood) extend
+  `InputSource` with `.MouseLook`, `.StickLeft2D`, `.StickRight2D`, `.TriggerLeft`, and
+  `.TriggerRight` (wire tags `5..9` with zero source code) plus `add_mouse_look`,
+  `take_mouse_look`, and `windows_pad_axes`.
+
 ## Map physical controls
 
 Declare each source once in `Rules.bindings`. The starter maps the left and

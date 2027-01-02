@@ -343,6 +343,16 @@ before the rectangular overlays and HUD. The [canvas adapter](game/presentation/
 builds the camera and shadow projections from the validated frame.
 `canvas_sha256` includes the scene digest when present.
 
+For resident `S3D2` (`WorldRules`) titles, [bridge_v2.blood](game/native/bridge_v2.blood)
+preserves all five Protocol 2 native exports alongside four additive binary v2 exports
+(`floki_game_caps_v2`, `floki_game_catalog_v2`, `floki_game_step_v2`, `floki_game_frame_v2`)
+validated by [source.blood](game/source.blood) as a matched v1 or v2 pair.
+[protocol3.blood](game/transport/protocol3.blood) implements the binary `FLK3` client
+transport (`game_transport_sync_catalog`, `game_transport_step_and_present`), and
+[s3d2_bridge.blood](game/presentation/s3d2_bridge.blood) maintains `ResidentCatalogState`
+and lowers `SceneFrameV2` packets into GPU-ready Reverse-Z camera, multi-shadow light, and
+`LookBin`-bucketed draw records with zero static asset uploads on steady-state frames.
+
 Run the [room probes](game/presentation/parity_tests.blood) without a device
 using `blood --frozen test pkg/cli/game/presentation --engine native --skip-tag hardware`.
 The fixture moves a cooked wall from 2 m to 4 m and replays the same actions

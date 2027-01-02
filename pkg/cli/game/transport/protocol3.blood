@@ -1,0 +1,262 @@
+namespace floki_cli
+
+priv const GAME_TRANSPORT_REPLY_NS: u64 = 2_000_000_000
+
+/// Verified Protocol 3 binary stream progress for one title session.
+priv struct GameTransportProgressV3 {
+    priv limit: u64
+    priv caps: u64
+    priv tick: u64 = 0
+    priv actions: u64 = 0
+    priv catalog_rev: u64 = 0
+    priv initialized: bool = false
+    priv bindings: Vec<floki_player.InputBinding> = []
+}
+
+/// Validate a Protocol 3 `MSG_READY_V3` handshake against the title specification.
+priv fn game_transport_ready_v3(
+    spec: floki_title.TitleSpec,
+    level: u64,
+    seed: u64,
+    ready: floki_player.Flk3Ready,
+) -> GameTransportProgressV3 fails { floki_core.FlokiError } {
+    if level >= spec.levels.len() { fail .Invalid { field: "game.transport.level" } }
+    let limit = std.num.min(spec.levels[level].ticks, floki_title.MAX_TRACE_TICKS)
+    if ready.protocol != 3 || ready.level_index != level || ready.seed != seed ||
+        ready.tick_limit != limit || limit == 0 || ready.plan_sha256 != spec.plan_digest() {
+        fail .Invalid { field: "game.transport.ready" }
+    }
+    if (ready.caps & floki_player.GAME_CAP_S3D2) == 0 ||
+        (ready.caps & floki_player.GAME_CAP_BINARY_V2) == 0 {
+        fail .Invalid { field: "game.transport.caps" }
+    }
+    let bindings = floki_player.decode_bindings_raw(ready.bindings_raw.view_of())?
+    GameTransportProgressV3 { limit, caps: ready.caps, bindings: move bindings }
+}
+
+/// Validate and commit an optional catalog delta onto transport progress.
+priv fn game_transport_apply_catalog_rev(
+    mut progress: GameTransportProgressV3,
+    move delta: Option<floki_player.WorldCatalogDelta>,
+) -> Option<floki_player.WorldCatalogDelta> fails { floki_core.FlokiError } {
+    let .Some(d) = move delta else { return .None }
+    d.check()?
+    if d.base_rev != 0 && d.base_rev != progress.catalog_rev {
+        fail .Invalid { field: "game.transport.catalog_base" }
+    }
+    if d.next_rev <= progress.catalog_rev { fail .Invalid { field: "game.transport.catalog_rev" } }
+    progress.catalog_rev = d.next_rev
+    .Some(move d)
+}
+
+/// Prepare and validate a batched `CMD_STEP_AND_PRESENT` request without mutating progress yet.
+priv fn game_transport_prepare_step_v3(
+    progress: GameTransportProgressV3,
+    ticks: u32,
+    actions: [floki_player.Flk3TickAction],
+    look_dx: i32,
+    look_dy: i32,
+    pad_axes: [i16; 6],
+) -> (u64, u64, Vec<u8>) fails { floki_core.FlokiError } {
+    if !progress.initialized || ticks == 0 || ticks > floki_player.FLK3_MAX_BATCH_TICKS {
+        fail .Invalid { field: "game.transport.step" }
+    }
+    let step_ticks = ticks.to_u64()
+    if step_ticks > progress.limit - progress.tick { fail .OutOfRange }
+    if actions.len() > floki_title.MAX_ACTION_EVENTS - progress.actions { fail .OutOfRange }
+    let prev_offset: u16 = 0
+    let prev_action: u32 = 0
+    let have_prev = false
+    let copied = Vec.with_capacity<floki_player.Flk3TickAction>(actions.len())
+    for ev in actions {
+        if ev.tick_offset.to_u32() >= ticks || ev.action == 0 {
+            fail .Invalid { field: "game.transport.action" }
+        }
+        if have_prev && (ev.tick_offset < prev_offset ||
+            (ev.tick_offset == prev_offset && ev.action <= prev_action)) {
+            fail .Invalid { field: "game.transport.action_order" }
+        }
+        prev_offset = ev.tick_offset
+        prev_action = ev.action
+        have_prev = true
+        copied.push(ev)
+    }
+    let wire = floki_player.encode_flk3_step_and_present(floki_player.Flk3StepAndPresent {
+        ticks, look_dx, look_dy, pad_axes, per_tick_actions: move copied,
+    })?
+    (progress.tick + step_ticks, progress.actions + actions.len(), move wire)
+}
+
+/// Verify a received binary `MSG_FRAME_V3` against expected tick, audio span, and `S3F2` scene.
+priv fn game_transport_accept_frame_v3(
+    mut progress: GameTransportProgressV3,
+    expected_tick: u64,
+    expected_actions: u64,
+    expected_ticks_stepped: u64,
+    move frame: floki_player.Flk3FrameV3,
+) -> (floki_player.Flk3FrameV3, floki_player.SceneFrameV2) fails { floki_core.FlokiError } {
+    if frame.tick != expected_tick { fail .Invalid { field: "game.transport.tick" } }
+    let expected_samples = expected_ticks_stepped * floki_title.SAMPLES_PER_TICK
+    let expected_first = (expected_tick - expected_ticks_stepped) * floki_title.SAMPLES_PER_TICK
+    if frame.first_sample != expected_first || frame.samples != expected_samples {
+        fail .Invalid { field: "game.transport.interval" }
+    }
+    if !frame.pcm16le.is_empty() && frame.pcm16le.len() != expected_samples * 2 {
+        fail .Invalid { field: "game.transport.pcm" }
+    }
+    let scene = floki_player.decode_scene_frame(frame.s3f2_bytes.view_of())?
+    if progress.catalog_rev > 0 && scene.catalog_rev != progress.catalog_rev {
+        fail .Invalid { field: "game.transport.catalog_pin" }
+    }
+    progress.initialized = true
+    progress.tick = expected_tick
+    progress.actions = expected_actions
+    (move frame, move scene)
+}
+
+/// Binary `FLK3` transport client over a child process stdio pipe (`--agent-bin`).
+priv struct GameTransportV3 {
+    priv child: std.sys.IoChild
+    priv buffer: std.bytes.Bytes
+    priv read_offset: u64 = 0
+    priv progress: GameTransportProgressV3
+}
+
+priv fn transport_read_exact(
+    mut child: std.sys.IoChild,
+    mut buffer: std.bytes.Bytes,
+    mut offset: u64,
+    need: u64,
+    started_ns: u64,
+) -> Vec<u8> fails { std.sys.IoError, floki_core.FlokiError } {
+    let out = Vec.with_capacity<u8>(need)
+    let left = need
+    while left > 0 {
+        let avail = buffer.len() - offset
+        if avail == 0 {
+            buffer.clear()
+            offset = 0
+            let now = std.perf.now_ns()
+            if now < started_ns || now - started_ns >= GAME_TRANSPORT_REPLY_NS {
+                fail std.sys.io(.TimedOut, "game.transport.reply")
+            }
+            let remaining = GAME_TRANSPORT_REPLY_NS - (now - started_ns)
+            if child.read_stdout_within(mut buffer, remaining)? == 0 {
+                fail .Invalid { field: "game.transport.eof" }
+            }
+            continue
+        }
+        let take = std.num.min(avail, left)
+        out.push_bytes(buffer.view_of()[offset..offset + take])
+        offset += take
+        left -= take
+    }
+    move out
+}
+
+priv fn transport_read_flk3(
+    mut child: std.sys.IoChild,
+    mut buffer: std.bytes.Bytes,
+    mut offset: u64,
+) -> Vec<u8> fails { std.sys.IoError, floki_core.FlokiError } {
+    let started = std.perf.now_ns()
+    let head = transport_read_exact(
+        mut child, mut buffer, mut offset, floki_player.FLK3_HEADER_BYTES, started,
+    )?
+    let .Some(header) = floki_player.decode_flk3_header(head.view_of()) else {
+        fail .Invalid { field: "game.transport.header" }
+    }
+    let payload_len = header.payload_len.to_u64()
+    if payload_len > 0 {
+        let body = transport_read_exact(mut child, mut buffer, mut offset, payload_len, started)?
+        head.push_bytes(body.view_of())
+    }
+    let _ = floki_player.verify_flk3_envelope(head.view_of())?
+    move head
+}
+
+/// Request resident catalog changes since the host's loaded revision.
+/// Returns `.None` immediately when the title reports zero catalog changes.
+priv fn game_transport_sync_catalog(mut transport: GameTransportV3)
+    -> Option<floki_player.WorldCatalogDelta> fails { std.sys.IoError, floki_core.FlokiError } {
+    let req = floki_player.encode_flk3_catalog_sync(
+        floki_player.Flk3CatalogSync { since_rev: transport.progress.catalog_rev },
+    )?
+    transport.child.write_all(req.view_of())?
+    let reply = transport_read_flk3(mut transport.child, mut transport.buffer, mut transport.read_offset)?
+    let delta = floki_player.decode_flk3_catalog_delta(reply.view_of())?
+    game_transport_apply_catalog_rev(mut transport.progress, move delta)?
+}
+
+/// Request the initial or current display frame without advancing simulation ticks.
+priv fn game_transport_present(mut transport: GameTransportV3)
+    -> (floki_player.Flk3FrameV3, floki_player.SceneFrameV2)
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let req = floki_player.encode_flk3_present()?
+    transport.child.write_all(req.view_of())?
+    let reply = transport_read_flk3(mut transport.child, mut transport.buffer, mut transport.read_offset)?
+    let frame = floki_player.decode_flk3_frame_v3(reply.view_of())?
+    let stepped = if transport.progress.initialized { 0u64 } else { 0u64 }
+    game_transport_accept_frame_v3(
+        mut transport.progress, transport.progress.tick, transport.progress.actions, stepped, move frame,
+    )?
+}
+
+/// Step `1..=16` simulation ticks in one binary round trip and return ONE validated display frame.
+priv fn game_transport_step_and_present(
+    mut transport: GameTransportV3,
+    ticks: u32,
+    actions: [floki_player.Flk3TickAction],
+    look_dx: i32,
+    look_dy: i32,
+    pad_axes: [i16; 6],
+) -> (floki_player.Flk3FrameV3, floki_player.SceneFrameV2)
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let (next_tick, next_actions, req) = game_transport_prepare_step_v3(
+        transport.progress, ticks, actions, look_dx, look_dy, pad_axes,
+    )?
+    transport.child.write_all(req.view_of())?
+    let reply = transport_read_flk3(mut transport.child, mut transport.buffer, mut transport.read_offset)?
+    let frame = floki_player.decode_flk3_frame_v3(reply.view_of())?
+    let result = game_transport_accept_frame_v3(
+        mut transport.progress, next_tick, next_actions, ticks.to_u64(), move frame,
+    )?
+    if transport.progress.tick == transport.progress.limit {
+        let done_wire = transport_read_flk3(mut transport.child, mut transport.buffer, mut transport.read_offset)?
+        let done = floki_player.decode_flk3_done(done_wire.view_of())?
+        if done.ticks != transport.progress.tick || done.actions != transport.progress.actions {
+            fail .Invalid { field: "game.transport.done" }
+        }
+    }
+    move result
+}
+
+priv fn game_transport_await_exit(move transport: GameTransportV3) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError, floki_core.FlokiError } {
+    let GameTransportV3 { child, buffer, read_offset, progress } = move transport
+    errdefer std.sys.IoChild.abort(move child)
+    if progress.tick < progress.limit {
+        let quit = floki_player.encode_flk3_quit()?
+        child.write_all(quit.view_of())?
+        let done_wire = transport_read_flk3(mut child, mut buffer, mut read_offset)?
+        let done = floki_player.decode_flk3_done(done_wire.view_of())?
+        if done.ticks != progress.tick || done.actions != progress.actions {
+            fail .Invalid { field: "game.transport.done" }
+        }
+    }
+    child.close_stdin()
+    if child.wait_within(GAME_TRANSPORT_REPLY_NS)?.is_none() {
+        fail std.sys.io(.TimedOut, "game.transport.exit")
+    }
+    move child
+}
+
+/// Cleanly terminate a Protocol 3 transport session and verify exit code 0.
+priv fn game_transport_finish(move transport: GameTransportV3)
+    needs { std.sys.Process } fails { std.sys.IoError, floki_core.FlokiError } {
+    let child = game_transport_await_exit(move transport)?
+    match std.sys.IoChild.close_exit(move child)? {
+        .Code { code: 0 } => (),
+        _ => fail .Invalid { field: "game.transport.exit" },
+    }
+}
