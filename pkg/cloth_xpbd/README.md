@@ -12,6 +12,14 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, zero `std.Uns
 - **Bit-exact CPU oracle and exact-orbit fast-forward (`cpu_oracle.blood`):** `compile_cloth_plan`, zero-allocation `ClothPlan.step_cpu`, packed batch oracle `simulate_batch_cpu`, bitwise hashing (`cloth_state_bits_hash`), and steady-state checkpoint orbit fast-forward (`detect_checkpoint_orbit`, `fast_forward_checkpoints`).
 - **Canonical GPU shader sources (`shaders.blood`):** `CLOTH_BUFFERS_C_HEADER`, `CLOTH_BUFFERS_HLSL_HEADER`, `HLSL_CLOTH_XPBD_SRC` (entry `floki_cloth_xpbd_step`, supporting `-D FLOKI_CLOTH_WAVE_OPS=1` on `cs_6_0` and scalar fallback on `cs_5_1`/`cs_6_0`, 0-ULP IEEE-754 `sqrt`/`div`, <= 32 KiB groupshared SRAM link cache), and `MSL_CLOTH_XPBD_SRC` (standalone Metal 3 compute translation unit).
 
+## Plan changes and checkpoints
+
+A scratch buffer can serve another plan with the same vertex and constraint counts. Each tick rebuilds weights, active links, color boundaries and pin state from the current plan. A snag selects a pinned vertex by node number, independent of pin order. A detached fault reports the node, onset tick and gap in metres. Only on that fault, the 32-byte metadata record stores the node in the `floor_contacts` word. Use `fault()` to decode it.
+
+A checkpoint belongs to a job when its tick lies in `(start_tick, end_tick]` and its offset from `first_tick` is divisible by `stride`. Set `emit_final` to include an off-stride end tick once. A window before the next checkpoint can have zero outputs. Use a final checkpoint when carrying state to another dispatch. Only equally spaced, stride-aligned samples can seed an orbit.
+
+The [packed CPU oracle](packed.blood), [Direct3D](direct3d.blood) and [Metal](metal.blood) use the same checkpoint and snag rules. Both kernels include the [shared snag check](kernel_inputs.blood).
+
 ## Resident sphere contact
 
 [The sphere builders](sphere.blood) enable contact in the [canonical kernels](shaders.blood). Use `sphere_hlsl_source()` with strict arithmetic and wave operations or `sphere_metal_source()` with safe math and precise functions. Both use the entry `floki_cloth_xpbd_step`. Dispatch one group of 128 threads for each tick, then order storage writes before the next dispatch.

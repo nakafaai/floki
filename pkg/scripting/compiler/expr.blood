@@ -1,0 +1,417 @@
+/// Symbol tables, type inference hints, and expression bytecode emission.
+namespace floki_scripting
+priv struct SymbolTable {
+    priv globals: Map<str, u32> = Map.new()
+    priv global_types: Vec<ValType> = []
+    priv global_mut: Vec<bool> = []
+    priv imports: Map<str, u32> = Map.new()
+    priv import_sigs: Vec<FuncSig> = []
+    priv funcs: Map<str, u32> = Map.new()
+    priv func_sigs: Vec<FuncSig> = []
+}
+
+priv struct LoopContext {
+    priv continue_pc: u32
+    priv break_patches: Vec<u64> = []
+}
+
+@derive(Copy, Eq)
+priv enum FlowStatus {
+    Fallthrough,
+    LoopExit,
+    Returned,
+}
+
+priv struct FnEmitter {
+    priv ret_type: Option<ValType>
+    priv local_types: Vec<ValType>
+    priv extra_locals: Vec<ValType> = []
+    priv scopes: Vec<Map<str, u32>> = []
+    priv loops: Vec<LoopContext> = []
+    priv code: Vec<Op> = []
+}
+
+priv fn lookup_local(em: FnEmitter, name: str) -> Option<(u32, ValType)> {
+    let i = em.scopes.len()
+    while i > 0 {
+        i -= 1
+        if em.scopes[i].lookup(name) is .Some(idx) {
+            return .Some((idx, em.local_types[idx.to_u64()]))
+        }
+    }
+    .None
+}
+
+priv fn is_untyped_int_expr(pool: AstPool, expr_id: u32) -> bool {
+    match pool.exprs[expr_id.to_u64()] {
+        .IntLit { value: _, line: _, col: _ } => true,
+        .Unary { op: .Neg, operand, line: _, col: _ } => {
+            pool.exprs[operand.to_u64()] is .IntLit { value: _, line: _, col: _ }
+        },
+        _ => false,
+    }
+}
+
+priv fn is_untyped_float_expr(pool: AstPool, expr_id: u32) -> bool {
+    match pool.exprs[expr_id.to_u64()] {
+        .FloatLit { value: _, line: _, col: _ } => true,
+        .Unary { op: .Neg, operand, line: _, col: _ } => {
+            pool.exprs[operand.to_u64()] is .FloatLit { value: _, line: _, col: _ }
+        },
+        _ => false,
+    }
+}
+
+priv fn infer_hint(pool: AstPool, syms: SymbolTable, em: FnEmitter, expr_id: u32) -> Option<ValType> {
+    match pool.exprs[expr_id.to_u64()] {
+        .IntLit { value: _, line: _, col: _ } => .None,
+        .FloatLit { value: _, line: _, col: _ } => .None,
+        .BoolLit { value: _, line: _, col: _ } => .Some(.I32),
+        .Var { name, line: _, col: _ } => {
+            if lookup_local(em, name) is .Some((_, ty)) { return .Some(ty) }
+            if syms.globals.lookup(name) is .Some(gidx) { return .Some(syms.global_types[gidx.to_u64()]) }
+            .None
+        },
+        .Unary { op, operand, line: _, col: _ } => match op {
+            .Not => .Some(.I32),
+            .Neg => infer_hint(pool, syms, em, operand),
+        },
+        .Binary { op, lhs, rhs, line: _, col: _ } => match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .LogAnd | .LogOr => .Some(.I32),
+            _ => {
+                if infer_hint(pool, syms, em, lhs) is .Some(t) { return .Some(t) }
+                infer_hint(pool, syms, em, rhs)
+            },
+        },
+        .Call { name, args, line: _, col: _ } => {
+            match name {
+                "mem_load_i32" | "mem_load_u8" | "mem_size" | "mem_grow" | "to_i32" => return .Some(.I32),
+                "mem_load_i64" | "to_i64" => return .Some(.I64),
+                "mem_load_f32" | "to_f32" => return .Some(.F32),
+                "mem_load_f64" | "to_f64" => return .Some(.F64),
+                "abs" | "sqrt" => {
+                    if !args.is_empty() { return infer_hint(pool, syms, em, args[0]) }
+                    return .None
+                },
+                "min" | "max" => {
+                    if args.len() >= 2 {
+                        if infer_hint(pool, syms, em, args[0]) is .Some(t) { return .Some(t) }
+                        return infer_hint(pool, syms, em, args[1])
+                    }
+                    return .None
+                },
+                "select" => {
+                    if args.len() >= 3 {
+                        if infer_hint(pool, syms, em, args[1]) is .Some(t) { return .Some(t) }
+                        return infer_hint(pool, syms, em, args[2])
+                    }
+                    return .None
+                },
+                _ => {},
+            }
+            if syms.funcs.lookup(name) is .Some(fidx) {
+                return syms.func_sigs[fidx.to_u64()].results.get_cloned(0)
+            }
+            if syms.imports.lookup(name) is .Some(iidx) {
+                return syms.import_sigs[iidx.to_u64()].results.get_cloned(0)
+            }
+            .None
+        },
+    }
+}
+
+priv fn emit_const_val(mut em: FnEmitter, v: Val) -> () {
+    match v {
+        .I32(x) => em.code.push(.ConstI32(x)),
+        .I64(x) => em.code.push(.ConstI64(x)),
+        .F32(x) => em.code.push(.ConstF32(canonicalize_f32(x))),
+        .F64(x) => em.code.push(.ConstF64(canonicalize_f64(x))),
+    }
+}
+
+priv fn compile_expr_value(
+    pool: AstPool,
+    syms: SymbolTable,
+    mut em: FnEmitter,
+    expr_id: u32,
+    expected: Option<ValType>,
+) -> ValType fails { CompileError } {
+    let opt = compile_expr_opt(pool, syms, mut em, expr_id, expected)?
+    if opt is .Some(ty) { return ty }
+    let (line, col) = expr_span(pool, expr_id)
+    fail CompileError { line, col, message: "void expression cannot be used where a value is required" }
+}
+
+priv fn expr_span(pool: AstPool, expr_id: u32) -> (u64, u64) {
+    match pool.exprs[expr_id.to_u64()] {
+        .IntLit { line, col, value: _ } => (line, col),
+        .FloatLit { line, col, value: _ } => (line, col),
+        .BoolLit { line, col, value: _ } => (line, col),
+        .Var { line, col, name: _ } => (line, col),
+        .Unary { line, col, op: _, operand: _ } => (line, col),
+        .Binary { line, col, op: _, lhs: _, rhs: _ } => (line, col),
+        .Call { line, col, name: _, args: _ } => (line, col),
+    }
+}
+
+priv fn expect_expr_type(
+    pool: AstPool,
+    syms: SymbolTable,
+    mut em: FnEmitter,
+    expr_id: u32,
+    expected: ValType,
+) -> () fails { CompileError } {
+    let actual = compile_expr_value(pool, syms, mut em, expr_id, .Some(expected))?
+    if actual != expected {
+        let (line, col) = expr_span(pool, expr_id)
+        let en = expected.name()
+        let an = actual.name()
+        fail CompileError { line, col, message: "type mismatch: expected $en, found $an" }
+    }
+}
+
+priv fn compile_expr_opt(
+    pool: AstPool,
+    syms: SymbolTable,
+    mut em: FnEmitter,
+    expr_id: u32,
+    expected: Option<ValType>,
+) -> Option<ValType> fails { CompileError } {
+    let node = pool.exprs[expr_id.to_u64()].clone()
+    match node {
+        .IntLit { value, line, col } => {
+            let target: ValType = match expected {
+                .Some(.I32) => .I32,
+                .Some(.I64) => .I64,
+                _ => .I64,
+            }
+            let v = eval_int_literal(false, value, target, line, col)?
+            emit_const_val(mut em, v)
+            .Some(target)
+        },
+        .FloatLit { value, line: _, col: _ } => {
+            let target: ValType = if expected == .Some(.F32) { .F32 } else { .F64 }
+            match target {
+                .F32 => em.code.push(.ConstF32(canonicalize_f32(value.to_f32()))),
+                _ => em.code.push(.ConstF64(canonicalize_f64(value))),
+            }
+            .Some(target)
+        },
+        .BoolLit { value, line: _, col: _ } => {
+            em.code.push(.ConstI32(if value { 1 } else { 0 }))
+            .Some(.I32)
+        },
+        .Var { name, line, col } => {
+            if lookup_local(em, name) is .Some((idx, ty)) {
+                em.code.push(.LocalGet(idx))
+                return .Some(ty)
+            }
+            if syms.globals.lookup(name) is .Some(gidx) {
+                em.code.push(.GlobalGet(gidx))
+                return .Some(syms.global_types[gidx.to_u64()])
+            }
+            fail CompileError { line, col, message: "undefined variable '$name'" }
+        },
+        .Unary { op, operand, line, col } => match op {
+            .Neg => {
+                // Fold negative literals directly so i32.MIN and i64.MIN work cleanly.
+                if pool.exprs[operand.to_u64()] is .IntLit { value, line: iline, col: icol } {
+                    let target: ValType = if expected == .Some(.I32) { .I32 } else { .I64 }
+                    let v = eval_int_literal(true, value, target, iline, icol)?
+                    emit_const_val(mut em, v)
+                    return .Some(target)
+                }
+                if pool.exprs[operand.to_u64()] is .FloatLit { value, line: _, col: _ } {
+                    if expected == .Some(.F32) {
+                        em.code.push(.ConstF32(wasm_f32_neg(value.to_f32())))
+                        return .Some(.F32)
+                    }
+                    em.code.push(.ConstF64(wasm_f64_neg(value)))
+                    return .Some(.F64)
+                }
+                let ty = compile_expr_value(pool, syms, mut em, operand, expected)?
+                match ty {
+                    .I32 => {
+                        // Emit (0 - operand): load 0 first is cleaner by storing into scratch?
+                        // Actually `0 - x` without scratch: `x ^ -1 + 1` (two's complement)!
+                        em.code.push(.ConstI32(-1))
+                        em.code.push(.I32Xor)
+                        em.code.push(.ConstI32(1))
+                        em.code.push(.I32Add)
+                    },
+                    .I64 => {
+                        em.code.push(.ConstI64(-1))
+                        em.code.push(.I64Xor)
+                        em.code.push(.ConstI64(1))
+                        em.code.push(.I64Add)
+                    },
+                    .F32 => em.code.push(.F32Neg),
+                    .F64 => em.code.push(.F64Neg),
+                }
+                .Some(ty)
+            },
+            .Not => {
+                let ty = compile_expr_value(pool, syms, mut em, operand, .Some(.I32))?
+                if ty != .I32 {
+                    fail CompileError { line, col, message: "logical '!' requires i32 boolean operand" }
+                }
+                em.code.push(.I32Eqz)
+                .Some(.I32)
+            },
+        },
+        .Binary { op, lhs, rhs, line, col } => {
+            // Short-circuit logical && and || with exact balanced stack paths.
+            if op == .LogAnd {
+                expect_expr_type(pool, syms, mut em, lhs, .I32)?
+                let j1 = em.code.len()
+                em.code.push(.JumpIfZero(0))
+                expect_expr_type(pool, syms, mut em, rhs, .I32)?
+                let j2 = em.code.len()
+                em.code.push(.JumpIfZero(0))
+                em.code.push(.ConstI32(1))
+                let j_end = em.code.len()
+                em.code.push(.Jump(0))
+                let false_pc = em.code.len().to_u32()
+                em.code.push(.ConstI32(0))
+                let end_pc = em.code.len().to_u32()
+                em.code[j1] = .JumpIfZero(false_pc)
+                em.code[j2] = .JumpIfZero(false_pc)
+                em.code[j_end] = .Jump(end_pc)
+                return .Some(.I32)
+            }
+            if op == .LogOr {
+                expect_expr_type(pool, syms, mut em, lhs, .I32)?
+                let j1 = em.code.len()
+                em.code.push(.JumpIfNonZero(0))
+                expect_expr_type(pool, syms, mut em, rhs, .I32)?
+                let j2 = em.code.len()
+                em.code.push(.JumpIfNonZero(0))
+                em.code.push(.ConstI32(0))
+                let j_end = em.code.len()
+                em.code.push(.Jump(0))
+                let true_pc = em.code.len().to_u32()
+                em.code.push(.ConstI32(1))
+                let end_pc = em.code.len().to_u32()
+                em.code[j1] = .JumpIfNonZero(true_pc)
+                em.code[j2] = .JumpIfNonZero(true_pc)
+                em.code[j_end] = .Jump(end_pc)
+                return .Some(.I32)
+            }
+
+            let is_cmp = match op {
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true,
+                _ => false,
+            }
+            let lhs_hint: Option<ValType> = if !is_cmp && expected.is_some() {
+                expected
+            } else if is_untyped_int_expr(pool, lhs) || is_untyped_float_expr(pool, lhs) {
+                infer_hint(pool, syms, em, rhs)
+            } else {
+                .None
+            }
+            let lhs_ty = compile_expr_value(pool, syms, mut em, lhs, lhs_hint)?
+            let rhs_ty = compile_expr_value(pool, syms, mut em, rhs, .Some(lhs_ty))?
+            if lhs_ty != rhs_ty {
+                let ln = lhs_ty.name()
+                let rn = rhs_ty.name()
+                fail CompileError { line, col, message: "binary operator type mismatch: $ln vs $rn" }
+            }
+
+            match (op, lhs_ty) {
+                (.Add, .I32) => { em.code.push(.I32Add); .Some(.I32) },
+                (.Sub, .I32) => { em.code.push(.I32Sub); .Some(.I32) },
+                (.Mul, .I32) => { em.code.push(.I32Mul); .Some(.I32) },
+                (.Div, .I32) => { em.code.push(.I32DivS); .Some(.I32) },
+                (.Rem, .I32) => { em.code.push(.I32RemS); .Some(.I32) },
+                (.BitAnd, .I32) => { em.code.push(.I32And); .Some(.I32) },
+                (.BitOr, .I32) => { em.code.push(.I32Or); .Some(.I32) },
+                (.BitXor, .I32) => { em.code.push(.I32Xor); .Some(.I32) },
+                (.Shl, .I32) => { em.code.push(.I32Shl); .Some(.I32) },
+                (.Shr, .I32) => { em.code.push(.I32ShrS); .Some(.I32) },
+                (.Eq, .I32) => { em.code.push(.I32Eq); .Some(.I32) },
+                (.Ne, .I32) => { em.code.push(.I32Ne); .Some(.I32) },
+                (.Lt, .I32) => { em.code.push(.I32LtS); .Some(.I32) },
+                (.Le, .I32) => { em.code.push(.I32LeS); .Some(.I32) },
+                (.Gt, .I32) => { em.code.push(.I32GtS); .Some(.I32) },
+                (.Ge, .I32) => { em.code.push(.I32GeS); .Some(.I32) },
+
+                (.Add, .I64) => { em.code.push(.I64Add); .Some(.I64) },
+                (.Sub, .I64) => { em.code.push(.I64Sub); .Some(.I64) },
+                (.Mul, .I64) => { em.code.push(.I64Mul); .Some(.I64) },
+                (.Div, .I64) => { em.code.push(.I64DivS); .Some(.I64) },
+                (.Rem, .I64) => { em.code.push(.I64RemS); .Some(.I64) },
+                (.BitAnd, .I64) => { em.code.push(.I64And); .Some(.I64) },
+                (.BitOr, .I64) => { em.code.push(.I64Or); .Some(.I64) },
+                (.BitXor, .I64) => { em.code.push(.I64Xor); .Some(.I64) },
+                (.Shl, .I64) => { em.code.push(.I64Shl); .Some(.I64) },
+                (.Shr, .I64) => { em.code.push(.I64ShrS); .Some(.I64) },
+                (.Eq, .I64) => { em.code.push(.I64Eq); .Some(.I32) },
+                (.Ne, .I64) => { em.code.push(.I64Ne); .Some(.I32) },
+                (.Lt, .I64) => { em.code.push(.I64LtS); .Some(.I32) },
+                (.Le, .I64) => { em.code.push(.I64LeS); .Some(.I32) },
+                (.Gt, .I64) => { em.code.push(.I64GtS); .Some(.I32) },
+                (.Ge, .I64) => { em.code.push(.I64GeS); .Some(.I32) },
+
+                (.Add, .F32) => { em.code.push(.F32Add); .Some(.F32) },
+                (.Sub, .F32) => { em.code.push(.F32Sub); .Some(.F32) },
+                (.Mul, .F32) => { em.code.push(.F32Mul); .Some(.F32) },
+                (.Div, .F32) => { em.code.push(.F32Div); .Some(.F32) },
+                (.Eq, .F32) => { em.code.push(.F32Eq); .Some(.I32) },
+                (.Ne, .F32) => { em.code.push(.F32Ne); .Some(.I32) },
+                (.Lt, .F32) => { em.code.push(.F32Lt); .Some(.I32) },
+                (.Le, .F32) => { em.code.push(.F32Le); .Some(.I32) },
+                (.Gt, .F32) => { em.code.push(.F32Gt); .Some(.I32) },
+                (.Ge, .F32) => { em.code.push(.F32Ge); .Some(.I32) },
+
+                (.Add, .F64) => { em.code.push(.F64Add); .Some(.F64) },
+                (.Sub, .F64) => { em.code.push(.F64Sub); .Some(.F64) },
+                (.Mul, .F64) => { em.code.push(.F64Mul); .Some(.F64) },
+                (.Div, .F64) => { em.code.push(.F64Div); .Some(.F64) },
+                (.Eq, .F64) => { em.code.push(.F64Eq); .Some(.I32) },
+                (.Ne, .F64) => { em.code.push(.F64Ne); .Some(.I32) },
+                (.Lt, .F64) => { em.code.push(.F64Lt); .Some(.I32) },
+                (.Le, .F64) => { em.code.push(.F64Le); .Some(.I32) },
+                (.Gt, .F64) => { em.code.push(.F64Gt); .Some(.I32) },
+                (.Ge, .F64) => { em.code.push(.F64Ge); .Some(.I32) },
+
+                _ => fail CompileError { line, col, message: "operator not supported for type ${lhs_ty.name()}" },
+            }
+        },
+        .Call { name, args, line, col } => {
+            if is_builtin_name(name) {
+                return compile_builtin_call(pool, syms, mut em, name, args.view_of(), expected, line, col)?
+            }
+            if syms.funcs.lookup(name) is .Some(fn_idx) {
+                let sig: view FuncSig = syms.func_sigs[fn_idx.to_u64()]
+                if args.len() != sig.params.len() {
+                    fail CompileError {
+                        line,
+                        col,
+                        message: "function '$name' expects ${sig.params.len()} arguments, found ${args.len()}",
+                    }
+                }
+                for i in 0..args.len() {
+                    expect_expr_type(pool, syms, mut em, args[i], sig.params[i])?
+                }
+                em.code.push(.Call(fn_idx))
+                return sig.results.get_cloned(0)
+            }
+            if syms.imports.lookup(name) is .Some(imp_idx) {
+                let sig: view FuncSig = syms.import_sigs[imp_idx.to_u64()]
+                if args.len() != sig.params.len() {
+                    fail CompileError {
+                        line,
+                        col,
+                        message: "import '$name' expects ${sig.params.len()} arguments, found ${args.len()}",
+                    }
+                }
+                for i in 0..args.len() {
+                    expect_expr_type(pool, syms, mut em, args[i], sig.params[i])?
+                }
+                em.code.push(.HostCall(imp_idx))
+                return sig.results.get_cloned(0)
+            }
+            fail CompileError { line, col, message: "undefined function '$name'" }
+        },
+    }
+}

@@ -1,0 +1,436 @@
+/// Acyclic SDF operator graph, memoized evaluation, normals, and analytical bounds.
+namespace floki_assets
+pub const FPCG_MAGIC: [u8; 8] = ['F', 'P', 'C', 'G', 0, 13, 10, 0]
+pub const FPCG_VERSION: u32 = 1
+pub const FPCG_DEFAULT_MAX_DECODED_BYTES: u64 = 1024 * 1024
+pub const PCG_MAX_WIRE_U16: u64 = 65535
+pub const PCG_MIN_PROP_BAKE_RES: u8 = 4
+pub const PCG_MAX_PROP_BAKE_RES: u8 = 128
+pub const SDF_MAX_EVAL_STEPS: u64 = 16384
+
+/// Signed Distance Field operator node (Farbrausch / Inigo Quilez style).
+@derive(Copy, Eq)
+pub enum SdfOp {
+    Box { hx: f32, hy: f32, hz: f32 },
+    Sphere { radius: f32 },
+    Cylinder { radius: f32, half_height: f32 },
+    Capsule { ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, radius: f32 },
+    Union { a: u16, b: u16 },
+    Subtract { a: u16, b: u16 },
+    SmoothUnion { a: u16, b: u16, k: f32 },
+    Repeat { child: u16, period_x: f32, period_y: f32, period_z: f32, count_x: u16, count_y: u16, count_z: u16 },
+    Transform { child: u16, tx: f32, ty: f32, tz: f32, yaw_rad: f32, scale: f32 },
+}
+
+/// Acyclic indexed SDF operator graph (`child < node_index` enforced on validate).
+@derive(Eq)
+pub struct SdfGraph {
+    pub nodes: Vec<SdfOp>
+    pub root: u16
+}
+
+pub fn SdfGraph.validate(g: SdfGraph) -> () fails { Error } {
+    if g.nodes.is_empty() || g.nodes.len() > PCG_MAX_WIRE_U16 || g.root.to_u64() >= g.nodes.len() {
+        fail .InvalidParam { field: "sdf.root" }
+    }
+    for i in 0u64..g.nodes.len() {
+        match g.nodes[i] {
+            .Box { hx, hy, hz } => {
+                if !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz) ||
+                    hx <= 0.0 || hy <= 0.0 || hz <= 0.0 {
+                    fail .InvalidParam { field: "sdf.box" }
+                }
+            },
+            .Sphere { radius } => {
+                if !std.f32.is_finite(radius) || radius <= 0.0 { fail .InvalidParam { field: "sdf.sphere" } }
+            },
+            .Cylinder { radius, half_height } => {
+                if !std.f32.is_finite(radius) || !std.f32.is_finite(half_height) || radius <= 0.0 || half_height <= 0.0 {
+                    fail .InvalidParam { field: "sdf.cylinder" }
+                }
+            },
+            .Capsule { ax, ay, az, bx, by, bz, radius } => {
+                if !Vec3f.new(ax, ay, az).is_finite() || !Vec3f.new(bx, by, bz).is_finite() ||
+                    !std.f32.is_finite(radius) || radius <= 0.0 {
+                    fail .InvalidParam { field: "sdf.capsule" }
+                }
+            },
+            .Union { a, b } | .Subtract { a, b } => {
+                if a.to_u64() >= i || b.to_u64() >= i { fail .InvalidParam { field: "sdf.dag_order" } }
+            },
+            .SmoothUnion { a, b, k } => {
+                if a.to_u64() >= i || b.to_u64() >= i || !std.f32.is_finite(k) || k < 0.0 {
+                    fail .InvalidParam { field: "sdf.smooth_union" }
+                }
+            },
+            .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
+                if child.to_u64() >= i || !Vec3f.new(period_x, period_y, period_z).is_finite() {
+                    fail .InvalidParam { field: "sdf.repeat" }
+                }
+                if count_x == 0 || count_y == 0 || count_z == 0 {
+                    fail .InvalidParam { field: "sdf.repeat_count" }
+                }
+                if (count_x > 1 && period_x <= 1.0e-5) ||
+                    (count_y > 1 && period_y <= 1.0e-5) ||
+                    (count_z > 1 && period_z <= 1.0e-5) {
+                    fail .InvalidParam { field: "sdf.repeat_period" }
+                }
+            },
+            .Transform { child, tx, ty, tz, yaw_rad, scale } => {
+                if child.to_u64() >= i || !Vec3f.new(tx, ty, tz).is_finite() ||
+                    !std.f32.is_finite(yaw_rad) || !std.f32.is_finite(scale) || scale <= 1.0e-5 {
+                    fail .InvalidParam { field: "sdf.transform" }
+                }
+            },
+        }
+    }
+}
+
+priv fn sdf_repeat_axis(coord: f32, period: f32, count: u16) -> f32 {
+    if period <= 1.0e-5 || count <= 1 { return coord }
+    let n = (count - 1).to_f32()
+    let half = n * 0.5
+    let idx = std.f32.clamp(std.f32.round(coord / period + half), 0.0, n) - half
+    coord - period * idx
+}
+
+priv fn eval_sdf_primitive(op: SdfOp, p: Vec3f) -> f32 {
+    match op {
+        .Box { hx, hy, hz } => {
+            let qx = std.f32.abs(p.x) - hx
+            let qy = std.f32.abs(p.y) - hy
+            let qz = std.f32.abs(p.z) - hz
+            let out_v = Vec3f.new(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0), std.f32.max(qz, 0.0))
+            out_v.length() + std.f32.min(std.f32.max(qx, std.f32.max(qy, qz)), 0.0)
+        },
+        .Sphere { radius } => p.length() - radius,
+        .Cylinder { radius, half_height } => {
+            let dx = std.f32.hypot(p.x, p.z) - radius
+            let dy = std.f32.abs(p.y) - half_height
+            let ox = std.f32.max(dx, 0.0)
+            let oy = std.f32.max(dy, 0.0)
+            std.f32.hypot(ox, oy) + std.f32.min(std.f32.max(dx, dy), 0.0)
+        },
+        .Capsule { ax, ay, az, bx, by, bz, radius } => {
+            let a = Vec3f.new(ax, ay, az)
+            let b = Vec3f.new(bx, by, bz)
+            let pa = p.sub(a)
+            let ba = b.sub(a)
+            let denom = ba.dot(ba)
+            let h = if denom > 1.0e-7 { std.f32.clamp(pa.dot(ba) / denom, 0.0, 1.0) } else { 0.0 }
+            pa.sub(ba.scale(h)).length() - radius
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn sdf_combine_binary(op: SdfOp, da: f32, db: f32) -> f32 {
+    match op {
+        .Union => std.f32.min(da, db),
+        .Subtract => std.f32.max(da, -db),
+        .SmoothUnion { k, .. } => {
+            if k <= 1.0e-6 { return std.f32.min(da, db) }
+            let h = std.f32.max(k - std.f32.abs(da - db), 0.0) / k
+            std.f32.min(da, db) - 0.25 * k * h * h
+        },
+        _ => da,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SdfMemoKey {
+    priv node: u16
+    priv bx: u32
+    priv by: u32
+    priv bz: u32
+}
+
+priv fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn make_sdf_memo_key(node: u16, p: Vec3f) -> SdfMemoKey {
+    SdfMemoKey {
+        node,
+        bx: canonical_f32_bits(p.x),
+        by: canonical_f32_bits(p.y),
+        bz: canonical_f32_bits(p.z),
+    }
+}
+
+priv struct SdfEvalFrame {
+    priv key: SdfMemoKey
+    priv p: Vec3f
+    priv phase: u8
+    priv child_a: SdfMemoKey
+    priv child_b: SdfMemoKey
+    priv scale_mul: f32
+}
+
+priv fn sdf_graph_has_coord_transform(nodes: [SdfOp], root: u64) -> bool {
+    let limit = std.num.min(nodes.len(), root + 1)
+    for i in 0u64..limit {
+        match nodes[i] {
+            .Repeat | .Transform => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn eval_sdf_core(g: SdfGraph, p: Vec3f) -> (f32, u64, bool) {
+    let nodes = g.nodes.view_of()
+    let root = g.root.to_u64()
+    if nodes.is_empty() || root >= nodes.len() {
+        return (0.0, 0, false)
+    }
+    // Fast O(nodes) bottom-up path when no node transforms sample coordinates.
+    if !sdf_graph_has_coord_transform(nodes, root) {
+        let reachable = Vec.filled<bool>(root + 1, false)
+        reachable[root] = true
+        let ri = root + 1
+        while ri > 0 {
+            ri -= 1
+            if !reachable[ri] { continue }
+            match nodes[ri] {
+                .Union { a, b } | .Subtract { a, b } | .SmoothUnion { a, b, .. } => {
+                    if a.to_u64() < ri { reachable[a.to_u64()] = true }
+                    if b.to_u64() < ri { reachable[b.to_u64()] = true }
+                },
+                _ => {},
+            }
+        }
+        let vals = Vec.filled<f32>(root + 1, 0.0)
+        let steps: u64 = 0
+        for i in 0u64..=root {
+            if !reachable[i] { continue }
+            steps += 1
+            if steps > SDF_MAX_EVAL_STEPS {
+                return (0.0, steps, true)
+            }
+            let op = nodes[i]
+            vals[i] = match op {
+                .Box | .Sphere | .Cylinder | .Capsule =>
+                    eval_sdf_primitive(op, p),
+                .Union { a, b } | .Subtract { a, b } | .SmoothUnion { a, b, .. } =>
+                    sdf_combine_binary(op, vals[a.to_u64()], vals[b.to_u64()]),
+                _ => 0.0,
+            }
+        }
+        return (vals[root], steps, false)
+    }
+
+    // General bounded memoized iterative evaluator for DAGs with Repeat/Transform.
+    let root_key = make_sdf_memo_key(g.root, p)
+    let memo = Map.new<SdfMemoKey, f32>()
+    let stack = Vec.new<SdfEvalFrame>()
+    stack.push(SdfEvalFrame {
+        key: root_key,
+        p,
+        phase: 0,
+        child_a: root_key,
+        child_b: root_key,
+        scale_mul: 1.0,
+    })
+    let steps: u64 = 0
+
+    while !stack.is_empty() {
+        let fr = stack.pop() catch { NotFound => break }
+        if memo.contains(fr.key) { continue }
+        let idx = fr.key.node.to_u64()
+        let op = nodes[idx]
+        if fr.phase == 0 {
+            steps += 1
+            if steps > SDF_MAX_EVAL_STEPS {
+                return (0.0, steps, true)
+            }
+            match op {
+                .Box | .Sphere | .Cylinder | .Capsule => {
+                    memo.insert(fr.key, eval_sdf_primitive(op, fr.p))
+                },
+                .Union { a, b } | .Subtract { a, b } | .SmoothUnion { a, b, .. } => {
+                    let ka = make_sdf_memo_key(a, fr.p)
+                    let kb = make_sdf_memo_key(b, fr.p)
+                    stack.push(SdfEvalFrame {
+                        key: fr.key, p: fr.p, phase: 1, child_a: ka, child_b: kb, scale_mul: 1.0,
+                    })
+                    if !memo.contains(kb) {
+                        stack.push(SdfEvalFrame {
+                            key: kb, p: fr.p, phase: 0, child_a: kb, child_b: kb, scale_mul: 1.0,
+                        })
+                    }
+                    if ka != kb && !memo.contains(ka) {
+                        stack.push(SdfEvalFrame {
+                            key: ka, p: fr.p, phase: 0, child_a: ka, child_b: ka, scale_mul: 1.0,
+                        })
+                    }
+                },
+                .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
+                    let q = Vec3f.new(
+                        sdf_repeat_axis(fr.p.x, period_x, count_x),
+                        sdf_repeat_axis(fr.p.y, period_y, count_y),
+                        sdf_repeat_axis(fr.p.z, period_z, count_z),
+                    )
+                    let kc = make_sdf_memo_key(child, q)
+                    stack.push(SdfEvalFrame {
+                        key: fr.key, p: fr.p, phase: 1, child_a: kc, child_b: kc, scale_mul: 1.0,
+                    })
+                    if !memo.contains(kc) {
+                        stack.push(SdfEvalFrame {
+                            key: kc, p: q, phase: 0, child_a: kc, child_b: kc, scale_mul: 1.0,
+                        })
+                    }
+                },
+                .Transform { child, tx, ty, tz, yaw_rad, scale } => {
+                    let rel = Vec3f.new(fr.p.x - tx, fr.p.y - ty, fr.p.z - tz)
+                    let (sy, cy) = std.f32.sin_cos(-yaw_rad)
+                    let rx = rel.x * cy - rel.z * sy
+                    let rz = rel.x * sy + rel.z * cy
+                    let q = Vec3f.new(rx / scale, rel.y / scale, rz / scale)
+                    let kc = make_sdf_memo_key(child, q)
+                    stack.push(SdfEvalFrame {
+                        key: fr.key, p: fr.p, phase: 1, child_a: kc, child_b: kc, scale_mul: scale,
+                    })
+                    if !memo.contains(kc) {
+                        stack.push(SdfEvalFrame {
+                            key: kc, p: q, phase: 0, child_a: kc, child_b: kc, scale_mul: 1.0,
+                        })
+                    }
+                },
+            }
+        } else {
+            let da = memo.lookup(fr.child_a) ?? 0.0
+            let db = memo.lookup(fr.child_b) ?? 0.0
+            let v = match op {
+                .Union | .Subtract | .SmoothUnion => sdf_combine_binary(op, da, db),
+                .Transform => da * fr.scale_mul,
+                _ => da,
+            }
+            memo.insert(fr.key, v)
+        }
+    }
+    (memo.lookup(root_key) ?? 0.0, steps, false)
+}
+
+/// Evaluate the signed distance of `SdfGraph` at world point `p` using a bounded
+/// O(unique (node, coord)) iterative memoized evaluator, returning `(distance, steps)`.
+pub fn eval_sdf_counted(g: SdfGraph, p: Vec3f) -> (f32, u64) fails { Error } {
+    if g.nodes.is_empty() || g.root.to_u64() >= g.nodes.len() {
+        fail .InvalidParam { field: "sdf.root" }
+    }
+    let (d, steps, limit_hit) = eval_sdf_core(g, p)
+    if limit_hit {
+        fail .LimitExceeded { limit: SDF_MAX_EVAL_STEPS, declared: steps }
+    }
+    (d, steps)
+}
+
+/// Evaluate the signed distance of validated `SdfGraph` at world point `p`.
+pub fn eval_sdf(g: SdfGraph, p: Vec3f) -> f32 {
+    let (d, _, _) = eval_sdf_core(g, p)
+    d
+}
+
+/// Evaluate the outward unit surface normal of `SdfGraph` via scale-aware tetrahedron gradient.
+pub fn eval_sdf_normal(g: SdfGraph, p: Vec3f, eps: f32) -> Vec3f {
+    let e = if std.f32.is_finite(eps) && eps > 0.0 { eps } else { 1.0e-3 }
+    let k0 = Vec3f.new(1.0, -1.0, -1.0)
+    let k1 = Vec3f.new(-1.0, -1.0, 1.0)
+    let k2 = Vec3f.new(-1.0, 1.0, -1.0)
+    let k3 = Vec3f.new(1.0, 1.0, 1.0)
+    let d0 = eval_sdf(g, p.add(k0.scale(e))).to_f64()
+    let d1 = eval_sdf(g, p.add(k1.scale(e))).to_f64()
+    let d2 = eval_sdf(g, p.add(k2.scale(e))).to_f64()
+    let d3 = eval_sdf(g, p.add(k3.scale(e))).to_f64()
+    let gx = d0 - d1 - d2 + d3
+    let gy = -d0 - d1 + d2 + d3
+    let gz = -d0 + d1 - d2 + d3
+    let glen = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+    if !std.f64.is_finite(glen) || glen == 0.0 {
+        return Vec3f.new(0.0, 1.0, 0.0)
+    }
+    Vec3f.new((gx / glen).to_f32(), (gy / glen).to_f32(), (gz / glen).to_f32())
+}
+
+/// Compute a conservative axis-aligned bounding box enclosing a validated `SdfGraph`.
+pub fn compute_sdf_bounds(g: SdfGraph) -> (Vec3f, Vec3f) fails { Error } {
+    g.validate()?
+    let n = g.nodes.len()
+    let mins = Vec.with_capacity<Vec3f>(n)
+    let maxs = Vec.with_capacity<Vec3f>(n)
+    for i in 0u64..n {
+        let (mn, mx): (Vec3f, Vec3f) = match g.nodes[i] {
+            .Box { hx, hy, hz } => (Vec3f.new(-hx, -hy, -hz), Vec3f.new(hx, hy, hz)),
+            .Sphere { radius } => (Vec3f.new(-radius, -radius, -radius), Vec3f.new(radius, radius, radius)),
+            .Cylinder { radius, half_height } =>
+                (Vec3f.new(-radius, -half_height, -radius), Vec3f.new(radius, half_height, radius)),
+            .Capsule { ax, ay, az, bx, by, bz, radius } => (
+                Vec3f.new(std.f32.min(ax, bx) - radius, std.f32.min(ay, by) - radius, std.f32.min(az, bz) - radius),
+                Vec3f.new(std.f32.max(ax, bx) + radius, std.f32.max(ay, by) + radius, std.f32.max(az, bz) + radius),
+            ),
+            .Union { a, b } => {
+                let ma = mins[a.to_u64()]
+                let mb = mins[b.to_u64()]
+                let xa = maxs[a.to_u64()]
+                let xb = maxs[b.to_u64()]
+                (
+                    Vec3f.new(std.f32.min(ma.x, mb.x), std.f32.min(ma.y, mb.y), std.f32.min(ma.z, mb.z)),
+                    Vec3f.new(std.f32.max(xa.x, xb.x), std.f32.max(xa.y, xb.y), std.f32.max(xa.z, xb.z)),
+                )
+            },
+            .Subtract { a, .. } => (mins[a.to_u64()], maxs[a.to_u64()]),
+            .SmoothUnion { a, b, k } => {
+                let ma = mins[a.to_u64()]
+                let mb = mins[b.to_u64()]
+                let xa = maxs[a.to_u64()]
+                let xb = maxs[b.to_u64()]
+                let bulge = k * 0.5
+                (
+                    Vec3f.new(std.f32.min(ma.x, mb.x) - bulge, std.f32.min(ma.y, mb.y) - bulge, std.f32.min(ma.z, mb.z) - bulge),
+                    Vec3f.new(std.f32.max(xa.x, xb.x) + bulge, std.f32.max(xa.y, xb.y) + bulge, std.f32.max(xa.z, xb.z) + bulge),
+                )
+            },
+            .Repeat { child, period_x, period_y, period_z, count_x, count_y, count_z } => {
+                let cmn = mins[child.to_u64()]
+                let cmx = maxs[child.to_u64()]
+                let ex = if count_x > 1 { (count_x - 1).to_f32() * 0.5 * period_x } else { 0.0 }
+                let ey = if count_y > 1 { (count_y - 1).to_f32() * 0.5 * period_y } else { 0.0 }
+                let ez = if count_z > 1 { (count_z - 1).to_f32() * 0.5 * period_z } else { 0.0 }
+                (
+                    Vec3f.new(cmn.x - ex, cmn.y - ey, cmn.z - ez),
+                    Vec3f.new(cmx.x + ex, cmx.y + ey, cmx.z + ez),
+                )
+            },
+            .Transform { child, tx, ty, tz, yaw_rad, scale } => {
+                let cmn = mins[child.to_u64()]
+                let cmx = maxs[child.to_u64()]
+                let (sy, cy) = std.f32.sin_cos(yaw_rad)
+                let xs: [f32; 2] = [cmn.x, cmx.x]
+                let ys: [f32; 2] = [cmn.y, cmx.y]
+                let zs: [f32; 2] = [cmn.z, cmx.z]
+                let rmin = Vec3f.new(1.0e30, 1.0e30, 1.0e30)
+                let rmax = Vec3f.new(-1.0e30, -1.0e30, -1.0e30)
+                for cx_v in xs {
+                    for cy_v in ys {
+                        for cz_v in zs {
+                            let wx = (cx_v * cy - cz_v * sy) * scale + tx
+                            let wy = cy_v * scale + ty
+                            let wz = (cx_v * sy + cz_v * cy) * scale + tz
+                            if wx < rmin.x { rmin.x = wx }
+                            if wy < rmin.y { rmin.y = wy }
+                            if wz < rmin.z { rmin.z = wz }
+                            if wx > rmax.x { rmax.x = wx }
+                            if wy > rmax.y { rmax.y = wy }
+                            if wz > rmax.z { rmax.z = wz }
+                        }
+                    }
+                }
+                (rmin, rmax)
+            },
+        }
+        mins.push(mn)
+        maxs.push(mx)
+    }
+    let root_i = g.root.to_u64()
+    (mins[root_i], maxs[root_i])
+}
