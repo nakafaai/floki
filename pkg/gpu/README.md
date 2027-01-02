@@ -832,3 +832,22 @@ On a reserved Windows x64 NVIDIA RTX adapter, run the `@tag("hardware")` live pr
 ```text
 blood --frozen --read-only-store test --release --engine native pkg/gpu/nvenc/hardware_tests.blood --tag hardware
 ```
+
+## Bake surface detail and project decals
+
+Use [surface.tangents](surface/mikktspace.blood) with `.Angle` for Mikk corner
+weighting. Keep the returned triangle order and split mirrored corners when
+reindexing. Pass metre-scale footprints and the unnormalized normal mip length
+to [imperfections](surface/imperfections.blood). Bake [curvature](surface/weathering.blood)
+from closed counterclockwise rings. Positive mean curvature marks exposed edges.
+Sort each [decal cluster](surface/decals.blood) by ascending priority before
+projection. The decal forward axis points toward the projector.
+
+[shaders](surface/shaders.blood) emits `surfaceKernel` for Metal 3.1 or HLSL
+SM 6.6. Bind 272-byte [receivers](surface/shading.blood), 80-byte volumes and
+32-bit sorted indices at slots 0 to 2. Slots 3 to 5 take linear mipmapped
+arrays of albedo/roughness, F0/metalness and signed normal/opacity, indexed
+by volume. Bind the clamp sampler, 48-byte output materials and 16-byte
+dispatch counts at slots 6 to 8. Dispatch 64 lanes per group in X.
+`Receiver.shade` returns the same channels with world-space normals for CPU
+validation. These standalone programs require separate device integration.
