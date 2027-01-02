@@ -1,6 +1,6 @@
 # Floki Limits and Known Gaps
 
-Floki has 49 [workspace packages](../workspace.blood) on Blood 0.0.30 (40 `caps: []` libraries across Layers 0 through 4, 2 `[.Fs, .Stdio]` Layer 5 packages, 5 `[.Env, .Fs, .Stdio]` Layer 5 hosts, and 2 loopback-network Layer 5 hosts), enforced by 215 direct DAG grants, 19 negative controls, 58 source-audit pins, and 23 locked official Blood packages. This guide separates verified library support, recorded outputs, and the platform facilities a host must supply. See [ARCHITECTURE.md](../ARCHITECTURE.md), [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002](adr/0002-unified-game-cinema-companion.md), [ADR 0007](adr/0007-game-pipeline.md), and [ADR 0008](adr/0008-film-runtime-show-boundary.md).
+Floki has 49 [workspace packages](../workspace.blood) on Blood 0.0.30 (40 `caps: []` libraries across Layers 0 through 4, 2 `[.Fs, .Stdio]` Layer 5 packages, 5 `[.Env, .Fs, .Stdio]` Layer 5 hosts, and 2 loopback-network Layer 5 hosts), enforced by 217 direct DAG grants, 19 negative controls, 58 source-audit pins, and 23 locked official Blood packages. This guide separates verified library support, recorded outputs, and the platform facilities a host must supply. See [ARCHITECTURE.md](../ARCHITECTURE.md), [ADR 0001](adr/0001-coupled-pure-blood-cinema-architecture.md), [ADR 0002](adr/0002-unified-game-cinema-companion.md), [ADR 0007](adr/0007-game-pipeline.md), and [ADR 0008](adr/0008-film-runtime-show-boundary.md).
 
 ## 1. Pure Blood Source Boundary (Shipped: `only_blood_sources: true`)
 

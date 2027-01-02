@@ -53,7 +53,7 @@ git ls-tree -r --full-tree HEAD > tree.txt
 blood --frozen --read-only-store lint --json
 ```
 
-Done when `check-dag` passes (49 packages, 215 grants), `check-arch` reports `ok: true` against [ARCHITECTURE.md](../../ARCHITECTURE.md), `audit-source` reports `only_blood_sources: true` and `native_source_files: []`, `check-standards` passes (pass `git show BASE:pkg/cli/standards/limits.blood > previous.blood` against a base), `check-docs` passes, and `lint --json` reports `count: 0`.
+Done when `check-dag` passes (49 packages, 217 grants), `check-arch` reports `ok: true` against [ARCHITECTURE.md](../../ARCHITECTURE.md), `audit-source` reports `only_blood_sources: true` and `native_source_files: []`, `check-standards` passes (pass `git show BASE:pkg/cli/standards/limits.blood > previous.blood` against a base), `check-docs` passes, and `lint --json` reports `count: 0`.
 
 ## Film, editorial, color, and proof workflows
 

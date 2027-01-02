@@ -132,7 +132,7 @@ Hardware execution requires explicit `--enable-hardware` opt-in. See the [backen
 
 Floki is organized as a strict acyclic Blood workspace where core engine libraries stay free of host I/O and platform drivers live at the edges.
 
-- [Canonical 6-layer, 49-package architecture](ARCHITECTURE.md) (machine-checked by `floki check-arch`)
+- [Canonical 6-layer, 49-package architecture](ARCHITECTURE.md) (217 direct grants, machine-checked by `floki check-arch`)
 - [Production pipeline and package map](docs/production-guide.md#workspace-dependency-graph)
 - [Source boundary and Pure Blood inventory](docs/source-boundary.md)
 - [Architecture decisions](docs/adr/0002-unified-game-cinema-companion.md) ([Companion](docs/adr/0003-live-companion-viewport.md) · [Film pipeline](docs/adr/0005-film-pipeline.md) · [Cinema core](docs/adr/0006-cinema-core-pure-blood.md) · [Game pipeline](docs/adr/0007-game-pipeline.md) · [Film show boundary](docs/adr/0008-film-runtime-show-boundary.md))

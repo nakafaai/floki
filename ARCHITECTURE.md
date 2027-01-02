@@ -1,13 +1,13 @@
 # Floki Architecture
 
-Floki is a 100% Pure Blood 0.0.30 unified game, cinema, XR, mobile/web, and live agent-companion engine organized as a strict 6-layer, 49-package acyclic workspace ([workspace.blood](workspace.blood)) with 215 direct workspace dependency grants and 23 locked official Blood dependencies ([package.lock](package.lock)).
+Floki is a 100% Pure Blood 0.0.30 unified game, cinema, XR, mobile/web, and live agent-companion engine organized as a strict 6-layer, 49-package acyclic workspace ([workspace.blood](workspace.blood)) with 217 direct workspace dependency grants and 23 locked official Blood dependencies ([package.lock](package.lock)).
 
 Every architectural boundary documented here is machine-enforced:
 
 - `floki check-arch`: parses the [Canonical Package Table](#canonical-package-table) in this file and verifies zero drift against `workspace.blood`, every `pkg/*/package.blood` capability list, `pkg/cli/manifest/grants.blood` direct dependency grants, Layer 0-4 capability purity, and strict topological layer order (zero upward layer dependencies).
-- `floki check-dag`: verifies all 49 manifests, 215 direct grants, compiler dependency map (`blood map --deps --limit 100000 --json`), and 19 negative controls ([pkg/cli/dag.blood](pkg/cli/dag.blood)).
+- `floki check-dag`: verifies all 49 manifests, 217 direct grants, compiler dependency map (`blood map --deps --limit 100000 --json`), and 19 negative controls ([pkg/cli/dag.blood](pkg/cli/dag.blood)).
 - `floki audit-source`: enforces `only_blood_sources: true`, `native_source_files: []`, and 58 exact Git blob pins across manifests, lockfile, lint policy, licenses, and standalone scripts ([pkg/cli/source_audit.blood](pkg/cli/source_audit.blood)).
-- `floki check-standards`: enforces shrink-only ceilings of `<= 800` non-doc lines per `.blood` file, `<= 25` non-test `.blood` files per folder, and zero `pub` declarations in `*_tests.blood` ([pkg/cli/standards/limits.blood](pkg/cli/standards/limits.blood)).
+- `floki check-standards`: enforces zero-exception ceilings of `<= 800` non-doc lines per `.blood` file, `<= 25` non-test `.blood` files per folder, zero `pub` declarations in `*_tests.blood`, zero `<folder>/<folder>.blood` stutter modules (`stutter_module_name`), and zero catch-all folder names (`banned_folder_name`) ([pkg/cli/standards/limits.blood](pkg/cli/standards/limits.blood)).
 - `floki check-docs`: enforces guide coverage, zero em dashes, and zero machine-local paths across modified Markdown documents ([pkg/cli/doc_gate.blood](pkg/cli/doc_gate.blood)).
 
 ## Six-Layer Acyclic DAG
@@ -92,7 +92,7 @@ This table is parsed directly by `floki check-arch` ([pkg/cli/arch/audit.blood](
 | `floki_rig` | `pkg/rig` | 2 | `[]` | `[floki_core, floki_graph, floki_ink, floki_math]` |
 | `floki_cinema` | `pkg/cinema` | 3 | `[]` | `[floki_core, floki_graph, floki_math, floki_physics, floki_rig]` |
 | `floki_film` | `pkg/film` | 3 | `[]` | `[floki_core]` |
-| `floki_color` | `pkg/color` | 3 | `[]` | `[floki_core]` |
+| `floki_color` | `pkg/color` | 3 | `[]` | `[floki_core, floki_math]` |
 | `floki_denoise` | `pkg/denoise` | 3 | `[]` | `[floki_core, floki_math]` |
 | `floki_audio` | `pkg/audio` | 2 | `[]` | `[floki_core, floki_graph]` |
 | `floki_film_show` | `pkg/film_show` | 4 | `[]` | `[floki_audio, floki_color, floki_core, floki_film]` |
@@ -101,9 +101,9 @@ This table is parsed directly by `floki check-arch` ([pkg/cli/arch/audit.blood](
 | `floki_metal` | `pkg/metal` | 3 | `[]` | `[floki_core, floki_mtl, floki_pass]` |
 | `floki_film_pass` | `pkg/film_pass` | 3 | `[]` | `[floki_ink, floki_visibility]` |
 | `floki_film_metal` | `pkg/film_metal` | 3 | `[]` | `[floki_film_pass, floki_ink, floki_metal, floki_mtl, floki_pass, floki_visibility]` |
-| `floki_gpu` | `pkg/gpu` | 3 | `[]` | `[floki_core, floki_film, floki_mtl, floki_pass, floki_visibility]` |
+| `floki_gpu` | `pkg/gpu` | 3 | `[]` | `[floki_core, floki_denoise, floki_film, floki_mtl, floki_pass, floki_visibility]` |
 | `floki_film_gpu` | `pkg/film_gpu` | 3 | `[]` | `[floki_film_metal, floki_film_pass, floki_gpu, floki_ink, floki_metal, floki_pass, floki_visibility]` |
-| `floki_render` | `pkg/render` | 3 | `[]` | `[floki_assets, floki_cinema, floki_core, floki_film, floki_gpu, floki_graph, floki_math, floki_physics, floki_rig]` |
+| `floki_render` | `pkg/render` | 3 | `[]` | `[floki_assets, floki_cinema, floki_core, floki_denoise, floki_film, floki_gpu, floki_graph, floki_math, floki_physics, floki_rig]` |
 | `floki_interop` | `pkg/interop` | 1 | `[]` | `[floki_core, floki_graph, floki_math]` |
 | `floki_title` | `pkg/title` | 4 | `[]` | `[floki_core]` |
 | `floki_player` | `pkg/player` | 5 | `[.Env, .Fs, .Stdio]` | `[floki_core, floki_title]` |
@@ -117,7 +117,7 @@ This table is parsed directly by `floki check-arch` ([pkg/cli/arch/audit.blood](
 | `floki_vfx` | `pkg/vfx` | 3 | `[]` | `[floki_core, floki_gpu, floki_graph, floki_math, floki_pass, floki_sim_core]` |
 | `floki_netcode` | `pkg/netcode` | 4 | `[]` | `[floki_core, floki_game, floki_graph, floki_math]` |
 | `floki_scripting` | `pkg/scripting` | 4 | `[]` | `[floki_core, floki_game, floki_graph, floki_math, floki_narrative]` |
-| `floki_verify` | `pkg/verify` | 5 | `[.Fs, .Stdio]` | `[floki_audio, floki_cinema, floki_core, floki_graph, floki_interop, floki_math, floki_render]` |
+| `floki_verify` | `pkg/verify` | 5 | `[.Fs, .Stdio]` | `[floki_audio, floki_cinema, floki_core, floki_graph, floki_interop, floki_math]` |
 | `floki_film_host` | `pkg/film_host` | 5 | `[.Fs, .Stdio]` | `[floki_audio, floki_color, floki_core, floki_denoise, floki_film, floki_film_metal, floki_film_pass, floki_film_show, floki_gpu, floki_ink, floki_interop, floki_metal, floki_mtl, floki_pass, floki_render, floki_verify, floki_visibility]` |
 | `floki_host` | `pkg/host` | 5 | `[.Env, .Fs, .Stdio]` | `[floki_audio, floki_cache, floki_core, floki_game, floki_gpu, floki_graph, floki_hud, floki_math, floki_narrative, floki_scripting, floki_title]` |
 | `floki_companion` | `pkg/companion` | 5 | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `[floki_core, floki_gpu, floki_graph, floki_interop, floki_math, floki_render, floki_verify]` |
@@ -128,7 +128,7 @@ This table is parsed directly by `floki check-arch` ([pkg/cli/arch/audit.blood](
 
 ## Layer-by-Layer Package Roles and FFI Matrix
 
-Across all 49 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forward `allow_ffi: true` to upstream GPU edges for Blood Git authority checking), 4 Layer 5 host packages declare an empty `ffi: .Some { value: Ffi { symbols: [] } }` root (zero native symbols of their own), and 7 packages declare explicit OS system-library or WebAssembly FFI boundaries (`floki_mtl`, `floki_metal`, `floki_gpu`, `floki_film_gpu`, `floki_steam`, `floki_mobile_web`, `floki_xr`). Zero C, Objective-C, C++, HLSL, Metal, or Slang source files exist in the repository.
+Across all 49 packages: 38 declare no `ffi` block (`ffi: .None`, of which 3 forward `allow_ffi: true` to upstream GPU edges for Blood Git authority checking), 4 Layer 5 host packages declare an empty `ffi: .Some { value: Ffi { symbols: [] } }` root (zero native symbols of their own), and 7 packages declare explicit OS system-library or WebAssembly FFI boundaries (`floki_mtl`, `floki_metal`, `floki_gpu`, `floki_film_gpu`, `floki_steam`, `floki_mobile_web`, `floki_xr`). Zero C, Objective-C, C++, HLSL, Metal, or Slang source files exist in the repository.
 
 ### Layer 0: Deterministic Foundation (5 packages, all `caps: []`)
 
@@ -199,7 +199,7 @@ Across all 49 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forw
 
 | Package | FFI Status | Architectural Role |
 | --- | --- | --- |
-| `floki_verify` | None (forwards `allow_ffi` to `floki_render`) | Framing, motion, audio loudness, provenance, ABBA benchmark review, title-independent game parity and H02 roofline verification (`pkg/verify/game/`), Steam offline package/client checks, and torture receipts (`[.Fs, .Stdio]`). |
+| `floki_verify` | None | Framing, motion, audio loudness, provenance, ABBA benchmark review, title-independent game parity and H02 roofline verification (`pkg/verify/game/`), Steam offline package/client checks, and torture receipts with zero `floki_render` or FFI coupling (`[.Fs, .Stdio]`). |
 | `floki_film_host` | Empty root (`symbols: []`; forwards `allow_ffi`) | One-binary show-neutral film runtime (`--lint`, `--params`, `--still`, `--render`, `--verify`, `--deliver`), Windows DXR/NVENC painter and delivery, Apple Silicon Metal 3 capture (`floki_film_metal`), shared-IOSurface VideoToolbox `.MetalPair`/`.Nv12Upload` delivery and AudioToolbox probing (`[.Fs, .Stdio]`). |
 | `floki_host` | Empty root (`symbols: []`; forwards `allow_ffi`) | Generic title runtime (`TitleRuntime`), `DesktopHost`/`DesktopScene`, HUD command packet, 48 kHz audio ring, `.fpak` loader, settings/saves, and cross-OS `FpsHost` controls (`[.Env, .Fs, .Stdio]`). |
 | `floki_companion` | Empty root (`symbols: []`; forwards `allow_ffi` incl. `watch`) | Loopback `127.0.0.1` Live Companion HTTP/1.1, SSE, optional TLS 1.3, WebSocket, and HTTP/2 server, interactive HTML scene plans, stepping, Pin-to-AI, and short-lived Ed25519/HS256 grants (`[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`). |
