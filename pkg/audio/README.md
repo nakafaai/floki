@@ -47,3 +47,18 @@ Room spatialization caps dimensions at 250 m/axis, pre-delay at 48,000 frames, d
 blood --frozen test pkg/audio
 blood --frozen test pkg/audio/dsp
 ```
+
+## QOA codec and real-time polyphonic spatial engine
+
+The `qoa/` ([`qoa/format.blood`](qoa/format.blood), [`qoa/codec.blood`](qoa/codec.blood), [`qoa/bench.blood`](qoa/bench.blood)) and `realtime/` ([`realtime/queue.blood`](realtime/queue.blood), [`realtime/buses.blood`](realtime/buses.blood), [`realtime/music_deck.blood`](realtime/music_deck.blood), [`realtime/voice.blood`](realtime/voice.blood), [`realtime/engine.blood`](realtime/engine.blood), [`realtime/bench.blood`](realtime/bench.blood)) modules add a Pure Blood QOA codec and a lock-free 48 kHz real-time game audio mixer with `caps: []`.
+
+- **QOA codec (`qoa/`):** implements the `qoaf` wire format (5,120-sample frames, 20-sample slices at 3.2 bits/sample, 4-tap integer LMS prediction, 16-entry quantization/dequantization tables). `QoaEncoder`, `encode_qoa`, and `encode_qoa_pcm` produce validated `QoaClip` assets; `QoaDecoder` and `QoaStream` provide header/stream validation, O(1) sample-accurate frame seeks, and zero-heap-allocation frame and block decode into caller-owned `[i16]` and `[f32]` buffers.
+- **Wait-free command queue (`AudioCommandQueue`):** power-of-two SPSC ring buffer with cache-line-padded atomic cursors (`CachePadded<Atomic<u64>>`), transferring compact `AudioCommand` entries (`PlayVoice`, `StopVoice`, `SetEmitterPose`, `SetListenerPose`, `SetBusGain`, `SetBusFilter`, `SetAcousticOcclusion`, `TriggerMusicSection`, `SetMusicLayerWeights`, `TriggerMusicStinger`, `SetReverbPreset`) with zero locks and zero heap allocations on `try_push` and `try_pop`.
+- **Polyphonic spatial mixer (`RealtimeAudioMixer`):** pre-allocates 64 to 128 active voice slots, up to 256 virtualized voice slots, pooled `HrtfSpatializer` and `QoaStream` instances, bus scratch buffers, and four FDN reverb presets (`SmallHallway`, `WoodenRoom`, `Cavern`, `Outdoor`) at init so `render_block` and `render_block_from` perform zero heap allocations. Virtualized voices advance their playhead silently and resume via O(1) QOA seek when promoted. Voices support looping PCM and QOA assets with sample-accurate loop points, seeded pitch/gain variance, HRTF or equal-power stereo panning, inverse-distance or logarithmic rolloff with clamped Doppler and air absorption, and physics-coupled wall occlusion/transmission low-pass filtering.
+- **Hierarchical buses and beat-synced music (`BusRack`, `MusicSectionAssets`):** routes `Master -> { Sfx, Music, Voice, Ambience, Ui }` with de-zippered gain ramps, per-bus RBJ biquad filtering, configurable `Voice -> Music` sidechain ducking, shared FDN reverb send/return, a soft-knee master ceiling limiter, and zero-allocation beat/bar/phrase-synced PCM/QOA multi-stem music (`Ambient`, `Tension`, `Chase`, `Stinger`).
+
+```sh
+blood --frozen test pkg/audio/qoa pkg/audio/realtime --release --engine native
+blood --frozen bench -k qoa_decode
+blood --frozen bench -k realtime_64voice
+```

@@ -1,0 +1,623 @@
+/// Lock-free real-time 48 kHz polyphonic spatial game audio mixer (`64..=128` active voices)
+/// with voice virtualization, deterministic pitch/gain variance, HRTF/stereo spatialization,
+/// physics occlusion, shared FDN reverb presets, hierarchical buses, and beat-synced music.
+namespace floki_audio
+
+/// Real-time 48 kHz polyphonic spatial audio engine. All voice slots, QOA stream buffers,
+/// HRTF spatializers, FDN delay lines, mix buses, and command queues are pre-allocated at init
+/// so `render_block` executes with zero heap allocations.
+pub struct RealtimeAudioMixer {
+    priv cfg: MixerConfig
+    priv rng: floki_core.Seed
+    priv next_start_order: u64 = 1
+    priv rendered_samples: u64 = 0
+    priv assets: Vec<AudioAsset> = []
+    priv queue: AudioCommandQueue
+    priv listener: ListenerKinematics
+    priv voices: Vec<VoiceState>
+    priv rank_indices: Vec<u32>
+    priv hrtf_pool: Vec<HrtfSpatializer>
+    priv hrtf_in_use: Vec<bool>
+    priv qoa_pool: Vec<QoaStream>
+    priv qoa_in_use: Vec<bool>
+    priv scratch_mono: Vec<f64>
+    priv rack: BusRack
+    priv music: RealtimeMusicDeck
+    priv active_voice_count: u32 = 0
+    priv virtual_voice_count: u32 = 0
+}
+
+priv fn validate_mixer_config(cfg: MixerConfig) -> () fails { floki_core.FlokiError } {
+    if cfg.max_active_voices == 0 || cfg.max_active_voices > 128 {
+        fail .Invalid { field: "realtime.max_active_voices" }
+    }
+    if cfg.max_virtual_voices < cfg.max_active_voices || cfg.max_virtual_voices > 256 {
+        fail .Invalid { field: "realtime.max_virtual_voices" }
+    }
+    if cfg.max_block_frames == 0 || cfg.max_block_frames > 16384 {
+        fail .Invalid { field: "realtime.max_block_frames" }
+    }
+    if !std.f64.is_finite(cfg.sound_speed_mps) || cfg.sound_speed_mps < 100.0 || cfg.sound_speed_mps > 1500.0 ||
+        !std.f64.is_finite(cfg.max_doppler_shift) || cfg.max_doppler_shift < 1.0 || cfg.max_doppler_shift > 4.0 ||
+        !std.f64.is_finite(cfg.reference_distance_m) || cfg.reference_distance_m <= 0.01 ||
+        !std.f64.is_finite(cfg.max_distance_m) || cfg.max_distance_m <= cfg.reference_distance_m ||
+        !std.f64.is_finite(cfg.air_absorption_db_per_m) || cfg.air_absorption_db_per_m < 0.0 {
+        fail .Invalid { field: "realtime.acoustics_config" }
+    }
+}
+
+pub fn RealtimeAudioMixer.new(config: MixerConfig) -> RealtimeAudioMixer fails { floki_core.FlokiError } {
+    validate_mixer_config(config)?
+    let queue = AudioCommandQueue.new(config.command_queue_capacity.to_u64())?
+    let max_active = config.max_active_voices.to_u64()
+    let max_virtual = config.max_virtual_voices.to_u64()
+    let max_block = config.max_block_frames.to_u64()
+
+    let voices = Vec.with_capacity<VoiceState>(max_virtual)
+    let rank_indices = Vec.with_capacity<u32>(max_virtual)
+    for i in 0u64..max_virtual {
+        voices.push(make_empty_voice()?)
+        rank_indices.push(i.to_u32())
+    }
+
+    let hrtf_pool = Vec.with_capacity<HrtfSpatializer>(max_active)
+    let qoa_pool = Vec.with_capacity<QoaStream>(max_active)
+    for _ in 0u64..max_active {
+        hrtf_pool.push(HrtfSpatializer.new(config.hrtf)?)
+        qoa_pool.push(QoaStream.with_max_channels(2)?)
+    }
+
+    let rack = make_bus_rack(
+        max_block,
+        config.ducking,
+        config.limiter_ceiling_db,
+        config.limiter_knee_db,
+        config.limiter_release_ms,
+    )?
+    let music = make_empty_music_deck()?
+
+    RealtimeAudioMixer {
+        cfg: config.clone(),
+        rng: floki_core.Seed { state: config.seed },
+        queue,
+        listener: ListenerKinematics {
+            pose: HrtfListenerPose { position: SoundPoint { x: 0.0, y: 0.0, z: 0.0 }, yaw_rad: 0.0, pitch_rad: 0.0 },
+            vel: SoundPoint { x: 0.0, y: 0.0, z: 0.0 },
+        },
+        voices,
+        rank_indices,
+        hrtf_pool,
+        hrtf_in_use: Vec.filled<bool>(max_active, false),
+        qoa_pool,
+        qoa_in_use: Vec.filled<bool>(max_active, false),
+        scratch_mono: Vec.filled<f64>(max_block, 0.0),
+        rack,
+        music,
+    }
+}
+
+/// Register an uncompressed 48 kHz mono or stereo `Pcm` asset during setup. Returns its `asset_id`.
+pub fn RealtimeAudioMixer.register_pcm(mut mixer: RealtimeAudioMixer, move pcm: Pcm)
+    -> u32 fails { floki_core.FlokiError } {
+    let frames = validate_pcm(pcm)?
+    if frames == 0 { fail .Invalid { field: "realtime.empty_pcm" } }
+    let id = mixer.assets.len().to_u32()
+    mixer.assets.push(.Pcm(move pcm))
+    id
+}
+
+/// Register a validated compressed 48 kHz mono or stereo `QoaClip` during setup. Returns its `asset_id`.
+pub fn RealtimeAudioMixer.register_qoa(mut mixer: RealtimeAudioMixer, move clip: QoaClip)
+    -> u32 fails { floki_core.FlokiError } {
+    let d = clip.desc()
+    if (d.channels != 1 && d.channels != 2) || d.sample_rate != SAMPLE_RATE || d.samples == 0 {
+        fail .Invalid { field: "realtime.qoa_format" }
+    }
+    let id = mixer.assets.len().to_u32()
+    mixer.assets.push(.Qoa(move clip))
+    id
+}
+
+/// Configure beat/bar-synced multi-stem interactive music playback during setup.
+pub fn RealtimeAudioMixer.configure_music(
+    mut mixer: RealtimeAudioMixer,
+    clock: MusicClockConfig,
+    sections: [MusicSectionAssets],
+    initial_section: u32,
+    initial_weights: [f64; 4],
+) -> () fails { floki_core.FlokiError } {
+    music_deck_configure(mut mixer.music, mixer.assets.view_of(), clock, sections, initial_section, initial_weights)?
+}
+
+/// Enqueue one compact command onto the mixer's internal wait-free SPSC queue.
+pub fn RealtimeAudioMixer.try_enqueue(mut mixer: RealtimeAudioMixer, cmd: AudioCommand) -> bool {
+    mixer.queue.try_push(cmd)
+}
+
+pub fn RealtimeAudioMixer.rendered_samples(mixer: RealtimeAudioMixer) -> u64 { mixer.rendered_samples }
+
+pub fn RealtimeAudioMixer.active_voices(mixer: RealtimeAudioMixer) -> u32 { mixer.active_voice_count }
+
+pub fn RealtimeAudioMixer.virtual_voices(mixer: RealtimeAudioMixer) -> u32 { mixer.virtual_voice_count }
+
+pub fn RealtimeAudioMixer.reverb_preset(mixer: RealtimeAudioMixer) -> ReverbPreset { mixer.rack.active_reverb }
+
+pub fn RealtimeAudioMixer.active_music_section(mixer: RealtimeAudioMixer) -> Option<u32> {
+    if !mixer.music.enabled || mixer.music.sections.is_empty() { return .None }
+    .Some(mixer.music.sections[mixer.music.active_slot].id)
+}
+
+pub fn RealtimeAudioMixer.last_music_transition_sample(mixer: RealtimeAudioMixer) -> Option<u64> {
+    mixer.music.last_executed_transition
+}
+
+/// Inspect a live voice's playhead, virtualization state, and randomized parameters by `voice_id`.
+pub fn RealtimeAudioMixer.voice_snapshot(mixer: RealtimeAudioMixer, voice_id: u32) -> Option<VoiceSnapshot> {
+    for v in mixer.voices {
+        if v.active && v.voice_id == voice_id {
+            return .Some(VoiceSnapshot {
+                voice_id: v.voice_id,
+                asset_id: v.asset_id,
+                playhead: v.playhead,
+                effective_pitch: v.effective_pitch.to_f32(),
+                effective_gain: v.effective_gain.to_f32(),
+                audible_score: v.audible_score.to_f32(),
+                priority: v.priority,
+                active: v.active,
+                virtualized: v.virtualized,
+            })
+        }
+    }
+    .None
+}
+
+priv fn release_voice_pools(mut mixer: RealtimeAudioMixer, idx: u64) {
+    if mixer.voices[idx].hrtf_slot is .Some(s) {
+        mixer.hrtf_in_use[s.to_u64()] = false
+        mixer.voices[idx].hrtf_slot = .None
+    }
+    if mixer.voices[idx].qoa_slot is .Some(s) {
+        mixer.qoa_in_use[s.to_u64()] = false
+        mixer.voices[idx].qoa_slot = .None
+    }
+}
+
+priv fn acquire_hrtf_slot(mut mixer: RealtimeAudioMixer) -> Option<u32> {
+    for i in 0u64..mixer.hrtf_in_use.len() {
+        if !mixer.hrtf_in_use[i] {
+            mixer.hrtf_in_use[i] = true
+            hrtf_reset_state(mut mixer.hrtf_pool[i])
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn acquire_qoa_slot(mut mixer: RealtimeAudioMixer, clip: QoaClip, sample_pos: u64) -> Option<u32> {
+    for i in 0u64..mixer.qoa_in_use.len() {
+        if !mixer.qoa_in_use[i] {
+            let bind_ok = try mixer.qoa_pool[i].bind(clip.desc())
+            if bind_ok.is_err() { return .None }
+            let clamped_pos = std.num.min(sample_pos, clip.desc().samples.to_u64())
+            let seek_ok = try mixer.qoa_pool[i].seek_sample(clip.bytes_view(), clamped_pos)
+            if seek_ok.is_err() { return .None }
+            mixer.qoa_in_use[i] = true
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn compute_voice_score(v: VoiceState, listener: ListenerKinematics, cfg: MixerConfig) -> f64 {
+    let atten = match v.spatial_mode {
+        .NonSpatial => 1.0,
+        .StereoPan | .HrtfBinaural => {
+            let dx = v.pos.x - listener.pose.position.x
+            let dy = v.pos.y - listener.pose.position.y
+            let dz = v.pos.z - listener.pose.position.z
+            let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            distance_attenuation(dist, cfg.reference_distance_m, cfg.max_distance_m, cfg.rolloff_model)
+        },
+    }
+    let loudness = v.effective_gain * v.fade_gain * atten * (1.0 - 0.5 * v.occlusion)
+    v.priority.to_f64() * 16.0 + loudness
+}
+
+priv fn find_slot_for_new_voice(mut mixer: RealtimeAudioMixer, voice_id: u32, incoming_priority: u8) -> Option<u64> {
+    // Reuse matching live voice_id if re-triggered, otherwise pick first free slot.
+    let free_slot: Option<u64> = .None
+    for i in 0u64..mixer.voices.len() {
+        if mixer.voices[i].active && mixer.voices[i].voice_id == voice_id {
+            release_voice_pools(mut mixer, i)
+            return .Some(i)
+        }
+        if !mixer.voices[i].active && free_slot.is_none() {
+            free_slot = .Some(i)
+        }
+    }
+    if free_slot is .Some(slot) {
+        return .Some(slot)
+    }
+    // Pool full: steal lowest-priority / quietest / oldest voice if incoming is eligible.
+    let victim: Option<u64> = .None
+    let worst_score: f64 = std.f64.INFINITY
+    let worst_order: u64 = std.u64.MAX
+    for i in 0u64..mixer.voices.len() {
+        let sc = compute_voice_score(mixer.voices[i], mixer.listener, mixer.cfg)
+        let better_victim = sc < worst_score || (sc == worst_score && mixer.voices[i].start_order < worst_order)
+        if better_victim {
+            worst_score = sc
+            worst_order = mixer.voices[i].start_order
+            victim = .Some(i)
+        }
+    }
+    if victim is .Some(vi) {
+        if mixer.voices[vi].priority > incoming_priority && !mixer.voices[vi].virtualized {
+            return .None
+        }
+        release_voice_pools(mut mixer, vi)
+        return .Some(vi)
+    }
+    .None
+}
+
+priv fn apply_command(mut mixer: RealtimeAudioMixer, cmd: AudioCommand) {
+    match cmd {
+        .PlayVoice {
+            voice_id,
+            asset_id,
+            bus,
+            spatial_mode,
+            priority,
+            looping,
+            loop_start,
+            loop_end,
+            gain,
+            pitch,
+            pitch_variance,
+            gain_variance,
+            reverb_send,
+            pos_x,
+            pos_y,
+            pos_z,
+        } => {
+            if asset_id.to_u64() >= mixer.assets.len() ||
+                !std.f32.is_finite(gain) || !std.f32.is_finite(pitch) ||
+                !std.f32.is_finite(pitch_variance) || !std.f32.is_finite(gain_variance) ||
+                !std.f32.is_finite(reverb_send) ||
+                !std.f32.is_finite(pos_x) || !std.f32.is_finite(pos_y) || !std.f32.is_finite(pos_z) {
+                return
+            }
+            let .Some(slot) = find_slot_for_new_voice(mut mixer, voice_id, priority) else { return }
+            let base_gain = std.f64.clamp(gain.to_f64(), 0.0, 4.0)
+            let base_pitch = std.f64.clamp(pitch.to_f64(), 0.125, 4.0)
+            let pv = std.f64.clamp(pitch_variance.to_f64(), 0.0, 0.5)
+            let gv = std.f64.clamp(gain_variance.to_f64(), 0.0, 0.9)
+
+            let eff_pitch = if pv > 0.0 {
+                let u = mixer.rng.unit() * 2.0 - 1.0
+                std.f64.clamp(base_pitch * (1.0 + u * pv), 0.125, 4.0)
+            } else {
+                base_pitch
+            }
+            let eff_gain = if gv > 0.0 {
+                let u = mixer.rng.unit() * 2.0 - 1.0
+                std.f64.clamp(base_gain * (1.0 + u * gv), 0.0, 4.0)
+            } else {
+                base_gain
+            }
+
+            let target_bus = if bus == .Master { MixerBus.Sfx } else { bus }
+            let v = mixer.voices[slot]
+            v.active = true
+            v.virtualized = false
+            v.voice_id = voice_id
+            v.asset_id = asset_id
+            v.bus = target_bus
+            v.spatial_mode = spatial_mode
+            v.priority = priority
+            v.start_order = mixer.next_start_order
+            mixer.next_start_order += 1
+            v.looping = looping
+            v.loop_start = loop_start.to_u64()
+            v.loop_end = loop_end.to_u64()
+            v.playhead = 0.0
+            v.base_gain = base_gain
+            v.base_pitch = base_pitch
+            v.effective_gain = eff_gain
+            v.effective_pitch = eff_pitch
+            v.pos = SoundPoint { x: pos_x.to_f64(), y: pos_y.to_f64(), z: pos_z.to_f64() }
+            v.vel = SoundPoint { x: 0.0, y: 0.0, z: 0.0 }
+            v.occlusion = 0.0
+            v.transmission_lp_hz = 20000.0
+            v.reverb_send = std.f64.clamp(reverb_send.to_f64(), 0.0, 1.0)
+            v.stopping = false
+            v.fade_gain = 1.0
+            v.fade_step = 0.0
+            v.wake_fade_remaining = 0
+            v.air_lp = 0.0
+            v.occlusion_filter.zl1 = 0.0
+            v.occlusion_filter.zl2 = 0.0
+            v.occlusion_filter.zr1 = 0.0
+            v.occlusion_filter.zr2 = 0.0
+            v.hrtf_slot = .None
+            v.qoa_slot = .None
+            mixer.voices[slot] = v
+        },
+        .StopVoice { voice_id, fade_out_samples } => {
+            for i in 0u64..mixer.voices.len() {
+                if mixer.voices[i].active && mixer.voices[i].voice_id == voice_id {
+                    if fade_out_samples == 0 {
+                        mixer.voices[i].active = false
+                        release_voice_pools(mut mixer, i)
+                    } else {
+                        mixer.voices[i].stopping = true
+                        mixer.voices[i].fade_step = mixer.voices[i].fade_gain / fade_out_samples.to_f64()
+                    }
+                    break
+                }
+            }
+        },
+        .SetEmitterPose { voice_id, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z } => {
+            if !std.f32.is_finite(pos_x) || !std.f32.is_finite(pos_y) || !std.f32.is_finite(pos_z) ||
+                !std.f32.is_finite(vel_x) || !std.f32.is_finite(vel_y) || !std.f32.is_finite(vel_z) {
+                return
+            }
+            for i in 0u64..mixer.voices.len() {
+                if mixer.voices[i].active && mixer.voices[i].voice_id == voice_id {
+                    mixer.voices[i].pos = SoundPoint { x: pos_x.to_f64(), y: pos_y.to_f64(), z: pos_z.to_f64() }
+                    mixer.voices[i].vel = SoundPoint { x: vel_x.to_f64(), y: vel_y.to_f64(), z: vel_z.to_f64() }
+                    break
+                }
+            }
+        },
+        .SetListenerPose { pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, yaw_rad, pitch_rad } => {
+            if !std.f32.is_finite(pos_x) || !std.f32.is_finite(pos_y) || !std.f32.is_finite(pos_z) ||
+                !std.f32.is_finite(vel_x) || !std.f32.is_finite(vel_y) || !std.f32.is_finite(vel_z) ||
+                !std.f32.is_finite(yaw_rad) || !std.f32.is_finite(pitch_rad) {
+                return
+            }
+            mixer.listener = ListenerKinematics {
+                pose: HrtfListenerPose {
+                    position: SoundPoint { x: pos_x.to_f64(), y: pos_y.to_f64(), z: pos_z.to_f64() },
+                    yaw_rad: yaw_rad.to_f64(),
+                    pitch_rad: pitch_rad.to_f64(),
+                },
+                vel: SoundPoint { x: vel_x.to_f64(), y: vel_y.to_f64(), z: vel_z.to_f64() },
+            }
+        },
+        .SetBusGain { bus, gain, ramp_samples } => {
+            bus_rack_set_gain(mut mixer.rack, bus, gain, ramp_samples)
+        },
+        .SetBusFilter { bus, enabled, mode, freq_hz, q } => {
+            bus_rack_set_filter(mut mixer.rack, bus, enabled, mode, freq_hz, q)
+        },
+        .SetAcousticOcclusion { voice_id, occlusion, transmission_lp_hz, reverb_send } => {
+            if !std.f32.is_finite(occlusion) || !std.f32.is_finite(transmission_lp_hz) { return }
+            for i in 0u64..mixer.voices.len() {
+                if mixer.voices[i].active && mixer.voices[i].voice_id == voice_id {
+                    mixer.voices[i].occlusion = std.f64.clamp(occlusion.to_f64(), 0.0, 1.0)
+                    mixer.voices[i].transmission_lp_hz = std.f64.clamp(transmission_lp_hz.to_f64(), 120.0, 20000.0)
+                    if std.f32.is_finite(reverb_send) && reverb_send >= 0.0 {
+                        mixer.voices[i].reverb_send = std.f64.clamp(reverb_send.to_f64(), 0.0, 1.0)
+                    }
+                    voice_update_occlusion_filter(mut mixer.voices[i])
+                    break
+                }
+            }
+        },
+        .TriggerMusicSection { section_id, grid, curve, fade_samples, ambient, tension, chase, stinger } => {
+            deck_queue_section(
+                mut mixer.music,
+                section_id,
+                grid,
+                curve,
+                fade_samples,
+                [ambient.to_f64(), tension.to_f64(), chase.to_f64(), stinger.to_f64()],
+            )
+        },
+        .SetMusicLayerWeights { ambient, tension, chase, stinger, fade_samples, curve } => {
+            deck_set_layer_weights(
+                mut mixer.music,
+                [ambient.to_f64(), tension.to_f64(), chase.to_f64(), stinger.to_f64()],
+                fade_samples,
+                curve,
+            )
+        },
+        .TriggerMusicStinger { asset_id, grid, gain } => {
+            deck_trigger_stinger(mut mixer.music, mixer.assets.view_of(), asset_id, grid, gain)
+        },
+        .SetReverbPreset { preset, wet_gain } => {
+            bus_rack_set_reverb(mut mixer.rack, preset, wet_gain)
+        },
+    }
+}
+
+/// Drain all pending commands from an external wait-free `AudioCommandQueue` with zero allocations.
+pub fn RealtimeAudioMixer.drain_queue(mut mixer: RealtimeAudioMixer, mut queue: AudioCommandQueue) -> u64 {
+    let count: u64 = 0
+    while true {
+        let .Some(cmd) = queue.try_pop() else { break }
+        apply_command(mut mixer, cmd)
+        count += 1
+    }
+    count
+}
+
+/// Partition live voices into top `max_active_voices` physical voices and virtualized voices (zero alloc).
+/// Returns `(phys_count, live_count)` indexing directly into `mixer.rank_indices`.
+priv fn schedule_voices(mut mixer: RealtimeAudioMixer) -> (u64, u64) {
+    let live: u64 = 0
+    for i in 0u64..mixer.voices.len() {
+        if mixer.voices[i].active {
+            mixer.voices[i].audible_score = compute_voice_score(mixer.voices[i], mixer.listener, mixer.cfg)
+            mixer.rank_indices[live] = i.to_u32()
+            live += 1
+        } else {
+            release_voice_pools(mut mixer, i)
+            mixer.voices[i].virtualized = false
+        }
+    }
+
+    // In-place insertion sort descending by audible_score, tie-breaking by newer start_order.
+    for k in 1u64..live {
+        let key_idx = mixer.rank_indices[k]
+        let key_score = mixer.voices[key_idx.to_u64()].audible_score
+        let key_order = mixer.voices[key_idx.to_u64()].start_order
+        let j = k
+        while j > 0 {
+            let prev_idx = mixer.rank_indices[j - 1]
+            let prev_score = mixer.voices[prev_idx.to_u64()].audible_score
+            let prev_order = mixer.voices[prev_idx.to_u64()].start_order
+            if prev_score > key_score || (prev_score == key_score && prev_order >= key_order) {
+                break
+            }
+            mixer.rank_indices[j] = prev_idx
+            j -= 1
+        }
+        mixer.rank_indices[j] = key_idx
+    }
+
+    let limit = mixer.cfg.max_active_voices.to_u64()
+    let active_n: u32 = 0
+    let virtual_n: u32 = 0
+
+    // Pass 1: Demote voices outside top `max_active_voices` and free their pooled HRTF/QOA slots first.
+    for r in limit..live {
+        let vi = mixer.rank_indices[r].to_u64()
+        mixer.voices[vi].virtualized = true
+        release_voice_pools(mut mixer, vi)
+        virtual_n += 1
+    }
+
+    // Pass 2: Promote top `min(live, limit)` voices to physical playback, seamlessly resuming QOA via O(1) seek.
+    let phys_count = std.num.min(live, limit)
+    for r in 0u64..phys_count {
+        let vi = mixer.rank_indices[r].to_u64()
+        let was_virtual = mixer.voices[vi].virtualized
+        mixer.voices[vi].virtualized = false
+        if was_virtual {
+            mixer.voices[vi].wake_fade_remaining = 64
+        }
+        if mixer.voices[vi].spatial_mode == .HrtfBinaural && mixer.voices[vi].hrtf_slot.is_none() {
+            mixer.voices[vi].hrtf_slot = acquire_hrtf_slot(mut mixer)
+        }
+        let aid = mixer.voices[vi].asset_id.to_u64()
+        if aid < mixer.assets.len() && mixer.voices[vi].qoa_slot.is_none() {
+            if mixer.assets[aid] is .Qoa(clip) {
+                let sample_pos = std.f64.floor(mixer.voices[vi].playhead).to_u64()
+                mixer.voices[vi].qoa_slot = acquire_qoa_slot(mut mixer, clip, sample_pos)
+            }
+        }
+        active_n += 1
+    }
+
+    mixer.active_voice_count = active_n
+    mixer.virtual_voice_count = virtual_n
+    (phys_count, live)
+}
+
+priv fn render_sub_block(mut mixer: RealtimeAudioMixer, frames: u64, mut out_interleaved: [f32])
+    -> () fails { floki_core.FlokiError } {
+    bus_rack_clear(mut mixer.rack, frames)
+    let (phys_count, live_count) = schedule_voices(mut mixer)
+
+    // Pass 1: Render physical voices directly into their sub-bus and reverb send buffers.
+    for r in 0u64..phys_count {
+        let i = mixer.rank_indices[r].to_u64()
+        let aid = mixer.voices[i].asset_id.to_u64()
+        if aid >= mixer.assets.len() {
+            mixer.voices[i].active = false
+            release_voice_pools(mut mixer, i)
+            continue
+        }
+        let sub = mixer.voices[i].bus.index() - 1
+        mixer.rack.bus_active[sub] = true
+        let sent_rev = voice_render_physical(
+            mut mixer.voices[i],
+            mixer.assets[aid],
+            mixer.listener,
+            mixer.cfg,
+            frames,
+            sub,
+            mut mixer.hrtf_pool,
+            mut mixer.qoa_pool,
+            mut mixer.scratch_mono.items.slice_mut(0, frames),
+            mut mixer.rack,
+        )?
+        if sent_rev { mixer.rack.reverb_has_input = true }
+        if !mixer.voices[i].active {
+            release_voice_pools(mut mixer, i)
+        }
+    }
+
+    // Pass 2: Advance virtualized voices' playheads silently without DSP or QOA decode cost.
+    for r in phys_count..live_count {
+        let i = mixer.rank_indices[r].to_u64()
+        let aid = mixer.voices[i].asset_id.to_u64()
+        if aid >= mixer.assets.len() {
+            mixer.voices[i].active = false
+            continue
+        }
+        let doppler = match mixer.voices[i].spatial_mode {
+            .NonSpatial => 1.0,
+            .StereoPan | .HrtfBinaural => compute_doppler_ratio(
+                mixer.voices[i].pos,
+                mixer.voices[i].vel,
+                mixer.listener,
+                mixer.cfg.sound_speed_mps,
+                mixer.cfg.max_doppler_shift,
+            ),
+        }
+        voice_advance_virtual(mut mixer.voices[i], mixer.assets[aid], frames, mixer.voices[i].effective_pitch * doppler)
+    }
+
+    // Render beat/bar-synced interactive music stems directly into the Music sub-bus (index 1).
+    let music_sub = MixerBus.Music.index() - 1
+    if music_deck_render(
+        mut mixer.music,
+        mixer.assets.view_of(),
+        frames,
+        mut mixer.rack.sub_l[music_sub].items.slice_mut(0, frames),
+        mut mixer.rack.sub_r[music_sub].items.slice_mut(0, frames),
+    ) {
+        mixer.rack.bus_active[music_sub] = true
+    }
+
+    // Mix hierarchical buses, sidechain ducking, shared FDN reverb, and soft-knee master limiter.
+    bus_rack_mix_to_output(mut mixer.rack, frames, mut out_interleaved)
+    mixer.rendered_samples += frames
+}
+
+/// Render stereo interleaved float32 samples into `out_interleaved` with strictly zero heap
+/// allocations after draining any commands queued via `try_enqueue`.
+pub fn RealtimeAudioMixer.render_block(mut mixer: RealtimeAudioMixer, mut out_interleaved: [f32])
+    -> u64 fails { floki_core.FlokiError } {
+    if out_interleaved.len() % 2 != 0 {
+        fail .Invalid { field: "realtime.stereo_buffer" }
+    }
+    while true {
+        let .Some(cmd) = mixer.queue.try_pop() else { break }
+        apply_command(mut mixer, cmd)
+    }
+    let total_frames = out_interleaved.len() / 2
+    let max_chunk = mixer.cfg.max_block_frames.to_u64()
+    let offset: u64 = 0
+    while offset < total_frames {
+        let chunk = std.num.min(max_chunk, total_frames - offset)
+        render_sub_block(mut mixer, chunk, mut out_interleaved[offset * 2..(offset + chunk) * 2])?
+        offset += chunk
+    }
+    total_frames
+}
+
+/// Drain an external wait-free `AudioCommandQueue` and render stereo interleaved float32 samples
+/// into `out_interleaved` with strictly zero heap allocations.
+pub fn RealtimeAudioMixer.render_block_from(
+    mut mixer: RealtimeAudioMixer,
+    mut external_queue: AudioCommandQueue,
+    mut out_interleaved: [f32],
+) -> u64 fails { floki_core.FlokiError } {
+    let _ = mixer.drain_queue(mut external_queue)
+    mixer.render_block(mut out_interleaved)?
+}

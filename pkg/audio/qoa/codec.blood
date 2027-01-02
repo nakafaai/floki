@@ -1,0 +1,534 @@
+/// Pure Blood QOA (Quite OK Audio) encoder, zero-allocation frame decoder, and O(1) seek stream.
+namespace floki_audio
+
+/// Stateful QOA encoder preserving 4-tap LMS predictor state and scale-factor search hints
+/// across consecutive 5,120-sample frames.
+pub struct QoaEncoder {
+    priv desc: QoaDesc
+    priv lms: [QoaLms; 8]
+    priv prev_scalefactor: [u64; 8]
+    priv encoded_samples: u64
+}
+
+pub fn QoaEncoder.new(desc: QoaDesc) -> QoaEncoder fails { floki_core.FlokiError } {
+    validate_qoa_desc(desc)?
+    QoaEncoder {
+        desc,
+        lms: [QoaLms.initial(); 8],
+        prev_scalefactor: [0; 8],
+        encoded_samples: 0,
+    }
+}
+
+pub fn QoaEncoder.desc(enc: QoaEncoder) -> QoaDesc { enc.desc }
+
+/// Write the 8-byte `qoaf` file header into `out`.
+pub fn QoaEncoder.write_header(enc: QoaEncoder, mut out: std.bytes.Bytes) {
+    out.push_u32_be(QOA_MAGIC)
+    out.push_u32_be(enc.desc.samples)
+}
+
+/// Encode one frame of interleaved 16-bit PCM (`1..=5120` samples per channel) into `out`.
+pub fn QoaEncoder.encode_frame(
+    mut enc: QoaEncoder,
+    samples: [i16],
+    frame_samples: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { floki_core.FlokiError } {
+    let ch = enc.desc.channels.to_u64()
+    if frame_samples == 0 || frame_samples > QOA_FRAME_LEN || samples.len() < frame_samples * ch {
+        fail .Invalid { field: "qoa.encode_frame" }
+    }
+    if enc.encoded_samples + frame_samples > enc.desc.samples.to_u64() {
+        fail .OutOfRange
+    }
+    let frame_bytes = qoa_frame_size(enc.desc.channels, frame_samples)?
+    let header_word: u64 = (ch << 56) |
+        (enc.desc.sample_rate.to_u64() << 32) |
+        (frame_samples << 16) |
+        frame_bytes
+    out.push_u64_be(header_word)
+
+    // Emit current LMS history and weights so every frame is independently seekable.
+    for c in 0u64..ch {
+        for i in 0u64..QOA_LMS_LEN {
+            out.push_u16_be(qoa_clamp_i16(enc.lms[c].history[i]).to_i16().to_u16())
+        }
+        for i in 0u64..QOA_LMS_LEN {
+            out.push_u16_be(qoa_clamp_i16(enc.lms[c].weights[i]).to_i16().to_u16())
+        }
+    }
+
+    let sample_idx: u64 = 0
+    while sample_idx < frame_samples {
+        let slice_len = std.num.min(QOA_SLICE_LEN, frame_samples - sample_idx)
+        for c in 0u64..ch {
+            let best_rank: u64 = std.u64.MAX
+            let best_slice: u64 = 0
+            let best_lms = enc.lms[c]
+            let best_sf: u64 = 0
+            let start_sf = enc.prev_scalefactor[c]
+
+            for sfi in 0u64..16 {
+                let sf = (sfi + start_sf) & 15
+                let temp = enc.lms[c]
+                let slice: u64 = sf
+                let current_rank: u64 = 0
+                let aborted = for si in 0u64..slice_len {
+                    let sample = samples[(sample_idx + si) * ch + c].to_i32()
+                    let predicted = qoa_lms_predict(temp)
+                    let residual = sample - predicted
+                    let scaled = qoa_div(residual, sf)
+                    let quantized = QOA_QUANT_TAB[qoa_clamp_quant(scaled)]
+                    let dequantized = QOA_DEQUANT_TAB[sf][quantized.to_u64()]
+                    let reconstructed = qoa_clamp_i16(predicted + dequantized)
+
+                    let w0 = temp.weights[0].to_i64()
+                    let w1 = temp.weights[1].to_i64()
+                    let w2 = temp.weights[2].to_i64()
+                    let w3 = temp.weights[3].to_i64()
+                    let penalty = ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) >> 18) - 0x8ffi64
+                    let penalty_sq: u64 = if penalty > 0 { (penalty * penalty).to_u64() } else { 0 }
+
+                    let err = (sample - reconstructed).to_i64()
+                    let err_sq = (err * err).to_u64()
+                    current_rank = current_rank.saturating_add(err_sq).saturating_add(penalty_sq)
+                    if current_rank >= best_rank {
+                        break true
+                    }
+                    qoa_lms_update(mut temp, reconstructed, dequantized)
+                    slice = (slice << 3) | quantized.to_u64()
+                } else {
+                    false
+                }
+
+                if !aborted && current_rank < best_rank {
+                    best_rank = current_rank
+                    best_slice = slice
+                    best_lms = temp
+                    best_sf = sf
+                }
+            }
+
+            enc.prev_scalefactor[c] = best_sf
+            enc.lms[c] = best_lms
+            if slice_len < QOA_SLICE_LEN {
+                best_slice = best_slice << ((QOA_SLICE_LEN - slice_len) * 3)
+            }
+            out.push_u64_be(best_slice)
+        }
+        sample_idx += slice_len
+    }
+
+    enc.encoded_samples += frame_samples
+    frame_bytes
+}
+
+/// Encode interleaved 16-bit PCM (mono, stereo, or up to 8 channels) to QOA wire bytes.
+pub fn encode_qoa(samples: [i16], channels: u32, sample_rate: u32) -> Vec<u8> fails { floki_core.FlokiError } {
+    if channels == 0 || channels > QOA_MAX_CHANNELS || samples.is_empty() {
+        fail .Invalid { field: "qoa.input" }
+    }
+    let ch = channels.to_u64()
+    if samples.len() % ch != 0 {
+        fail .Invalid { field: "qoa.input_shape" }
+    }
+    let total_samples = samples.len() / ch
+    if total_samples > std.u32.MAX.to_u64() {
+        fail .OutOfRange
+    }
+    let desc = QoaDesc {
+        channels,
+        sample_rate,
+        samples: total_samples.to_u32(),
+    }
+    let expected_bytes = qoa_encoded_size(desc)?
+    let enc = QoaEncoder.new(desc)?
+    let out = std.bytes.Bytes.with_capacity(expected_bytes)
+    enc.write_header(mut out)
+
+    let pos: u64 = 0
+    while pos < total_samples {
+        let frame_samples = std.num.min(QOA_FRAME_LEN, total_samples - pos)
+        let start = pos * ch
+        let stop = (pos + frame_samples) * ch
+        let _ = enc.encode_frame(samples[start..stop], frame_samples, mut out)?
+        pos += frame_samples
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a 48 kHz mono or stereo float32 `Pcm` buffer into a validated `QoaClip`.
+pub fn encode_qoa_pcm(pcm: Pcm) -> QoaClip fails { floki_core.FlokiError } {
+    let frames = validate_pcm(pcm)?
+    if frames == 0 || frames > std.u32.MAX.to_u64() {
+        fail .Invalid { field: "qoa.pcm_frames" }
+    }
+    let pcm16 = Vec.with_capacity<i16>(pcm.samples.len())
+    for x in pcm.samples {
+        let scaled = std.f64.round(x.to_f64() * 32768.0)
+        let clamped = std.f64.clamp(scaled, -32768.0, 32767.0).to_i32().to_i16()
+        pcm16.push(clamped)
+    }
+    let bytes = encode_qoa(pcm16.view_of(), pcm.channels, SAMPLE_RATE)?
+    QoaClip.from_bytes(move bytes)?
+}
+
+/// Stateless QOA decoder supporting zero-heap-allocation frame decoding and full-stream decoding.
+@derive(Copy, Eq)
+pub struct QoaDecoder {
+    priv reserved: u8 = 0
+}
+
+pub fn QoaDecoder.parse_header(data: [u8]) -> QoaDesc fails { floki_core.FlokiError } {
+    parse_qoa_header(data)?
+}
+
+pub fn QoaDecoder.validate(data: [u8]) -> QoaDesc fails { floki_core.FlokiError } {
+    validate_qoa(data)?
+}
+
+priv fn load_frame_lms(data: [u8], offset: u64, ch: u64, mut lms: [QoaLms; 8]) {
+    let pos = offset + QOA_FRAME_HEADER_SIZE
+    for c in 0u64..ch {
+        for i in 0u64..QOA_LMS_LEN {
+            lms[c].history[i] = std.bytes.load_i16_be(data, pos).to_i32()
+            pos += 2
+        }
+        for i in 0u64..QOA_LMS_LEN {
+            lms[c].weights[i] = std.bytes.load_i16_be(data, pos).to_i32()
+            pos += 2
+        }
+    }
+}
+
+/// Decode one QOA frame starting at `frame_offset` directly into caller-owned `out_i16`
+/// with zero heap allocations. LMS predictor state is kept in scalar registers per slice.
+pub fn QoaDecoder.decode_frame_i16(
+    data: [u8],
+    frame_offset: u64,
+    mut out_i16: [i16],
+) -> QoaFrameInfo fails { floki_core.FlokiError } {
+    let info = parse_frame_header(data, frame_offset)?
+    let ch = info.channels.to_u64()
+    let frame_samples = info.samples.to_u64()
+    if out_i16.len() < frame_samples * ch {
+        fail .Invalid { field: "qoa.out_buffer" }
+    }
+    let lms: [QoaLms; 8] = [QoaLms { history: [0; 4], weights: [0; 4] }; 8]
+    load_frame_lms(data, frame_offset, ch, mut lms)
+
+    let pos = frame_offset + QOA_FRAME_HEADER_SIZE + ch * QOA_LMS_BYTES_PER_CHANNEL
+    let sample_idx: u64 = 0
+    while sample_idx < frame_samples {
+        let slice_len = std.num.min(QOA_SLICE_LEN, frame_samples - sample_idx)
+        for c in 0u64..ch {
+            let slice = std.bytes.load_u64_be(data, pos)
+            pos += 8
+            let sf = (slice >> 60) & 0xf
+            let deq = QOA_DEQUANT_TAB[sf]
+            let h0 = lms[c].history[0]
+            let h1 = lms[c].history[1]
+            let h2 = lms[c].history[2]
+            let h3 = lms[c].history[3]
+            let w0 = lms[c].weights[0]
+            let w1 = lms[c].weights[1]
+            let w2 = lms[c].weights[2]
+            let w3 = lms[c].weights[3]
+            let dst = sample_idx * ch + c
+            let shift: u64 = 57
+            for _ in 0u64..slice_len {
+                let quantized = (slice >> shift) & 0x7
+                let pred = ((w0.to_i64() * h0.to_i64() + w1.to_i64() * h1.to_i64() +
+                    w2.to_i64() * h2.to_i64() + w3.to_i64() * h3.to_i64()) >> 13).to_i32()
+                let dequantized = deq[quantized]
+                let reconstructed = qoa_clamp_i16(pred + dequantized)
+                out_i16[dst] = reconstructed.to_i16()
+                dst += ch
+                let delta = dequantized >> 4
+                w0 += if h0 < 0 { -delta } else { delta }
+                w1 += if h1 < 0 { -delta } else { delta }
+                w2 += if h2 < 0 { -delta } else { delta }
+                w3 += if h3 < 0 { -delta } else { delta }
+                h0 = h1
+                h1 = h2
+                h2 = h3
+                h3 = reconstructed
+                if shift >= 3 { shift -= 3 }
+            }
+            lms[c].history = [h0, h1, h2, h3]
+            lms[c].weights = [w0, w1, w2, w3]
+        }
+        sample_idx += slice_len
+    }
+    info
+}
+
+/// Decode one QOA frame starting at `frame_offset` directly into caller-owned `out_f32`
+/// normalized to `[-1.0, 1.0)` with zero heap allocations.
+pub fn QoaDecoder.decode_frame_f32(
+    data: [u8],
+    frame_offset: u64,
+    mut out_f32: [f32],
+) -> QoaFrameInfo fails { floki_core.FlokiError } {
+    let info = parse_frame_header(data, frame_offset)?
+    let ch = info.channels.to_u64()
+    let frame_samples = info.samples.to_u64()
+    if out_f32.len() < frame_samples * ch {
+        fail .Invalid { field: "qoa.out_buffer" }
+    }
+    let lms: [QoaLms; 8] = [QoaLms { history: [0; 4], weights: [0; 4] }; 8]
+    load_frame_lms(data, frame_offset, ch, mut lms)
+
+    let scale: f32 = 1.0f32 / 32768.0f32
+    let pos = frame_offset + QOA_FRAME_HEADER_SIZE + ch * QOA_LMS_BYTES_PER_CHANNEL
+    let sample_idx: u64 = 0
+    while sample_idx < frame_samples {
+        let slice_len = std.num.min(QOA_SLICE_LEN, frame_samples - sample_idx)
+        for c in 0u64..ch {
+            let slice = std.bytes.load_u64_be(data, pos)
+            pos += 8
+            let sf = (slice >> 60) & 0xf
+            let deq = QOA_DEQUANT_TAB[sf]
+            let h0 = lms[c].history[0]
+            let h1 = lms[c].history[1]
+            let h2 = lms[c].history[2]
+            let h3 = lms[c].history[3]
+            let w0 = lms[c].weights[0]
+            let w1 = lms[c].weights[1]
+            let w2 = lms[c].weights[2]
+            let w3 = lms[c].weights[3]
+            let dst = sample_idx * ch + c
+            let shift: u64 = 57
+            for _ in 0u64..slice_len {
+                let quantized = (slice >> shift) & 0x7
+                let pred = ((w0.to_i64() * h0.to_i64() + w1.to_i64() * h1.to_i64() +
+                    w2.to_i64() * h2.to_i64() + w3.to_i64() * h3.to_i64()) >> 13).to_i32()
+                let dequantized = deq[quantized]
+                let reconstructed = qoa_clamp_i16(pred + dequantized)
+                out_f32[dst] = reconstructed.to_f32() * scale
+                dst += ch
+                let delta = dequantized >> 4
+                w0 += if h0 < 0 { -delta } else { delta }
+                w1 += if h1 < 0 { -delta } else { delta }
+                w2 += if h2 < 0 { -delta } else { delta }
+                w3 += if h3 < 0 { -delta } else { delta }
+                h0 = h1
+                h1 = h2
+                h2 = h3
+                h3 = reconstructed
+                if shift >= 3 { shift -= 3 }
+            }
+            lms[c].history = [h0, h1, h2, h3]
+            lms[c].weights = [w0, w1, w2, w3]
+        }
+        sample_idx += slice_len
+    }
+    info
+}
+
+/// Decode an entire QOA byte stream into interleaved 16-bit PCM samples.
+pub fn QoaDecoder.decode_all_i16(data: [u8]) -> (QoaDesc, Vec<i16>) fails { floki_core.FlokiError } {
+    let desc = validate_qoa(data)?
+    let ch = desc.channels.to_u64()
+    let total = desc.samples.to_u64()
+    let out = Vec.filled<i16>(total * ch, 0)
+    let offset = QOA_HEADER_SIZE
+    let written: u64 = 0
+    while written < total {
+        let count = std.num.min(QOA_FRAME_LEN, total - written)
+        let start = written * ch
+        let stop = (written + count) * ch
+        let info = QoaDecoder.decode_frame_i16(data, offset, mut out.items.slice_mut(start, stop))?
+        offset += info.frame_bytes.to_u64()
+        written += info.samples.to_u64()
+    }
+    (desc, out)
+}
+
+/// Decode an entire 48 kHz mono or stereo QOA byte stream into a float32 `Pcm` buffer.
+pub fn QoaDecoder.decode_all_pcm(data: [u8]) -> Pcm fails { floki_core.FlokiError } {
+    let desc = validate_qoa(data)?
+    if (desc.channels != 1 && desc.channels != 2) || desc.sample_rate != SAMPLE_RATE {
+        fail .Invalid { field: "qoa.pcm_format" }
+    }
+    let ch = desc.channels.to_u64()
+    let total = desc.samples.to_u64()
+    let out = Vec.filled<f32>(total * ch, 0.0)
+    let offset = QOA_HEADER_SIZE
+    let written: u64 = 0
+    while written < total {
+        let count = std.num.min(QOA_FRAME_LEN, total - written)
+        let start = written * ch
+        let stop = (written + count) * ch
+        let info = QoaDecoder.decode_frame_f32(data, offset, mut out.items.slice_mut(start, stop))?
+        offset += info.frame_bytes.to_u64()
+        written += info.samples.to_u64()
+    }
+    Pcm { channels: desc.channels, samples: out }
+}
+
+/// Pre-allocated streaming QOA decoder supporting O(1) sample-accurate frame seeks and
+/// zero-heap-allocation block decoding into caller-owned `[i16]` or `[f32]` buffers.
+pub struct QoaStream {
+    priv desc: QoaDesc
+    priv full_frame_bytes: u64
+    priv sample_cursor: u64
+    priv cached_frame: Option<u64>
+    priv cached_samples: u64
+    priv scratch_i16: Vec<i16>
+}
+
+pub fn QoaStream.new(data: [u8]) -> QoaStream fails { floki_core.FlokiError } {
+    let desc = validate_qoa(data)?
+    let full_frame_bytes = qoa_frame_size(desc.channels, QOA_FRAME_LEN)?
+    QoaStream {
+        desc,
+        full_frame_bytes,
+        sample_cursor: 0,
+        cached_frame: .None,
+        cached_samples: 0,
+        scratch_i16: Vec.filled<i16>(QOA_FRAME_LEN * desc.channels.to_u64(), 0),
+    }
+}
+
+/// Pre-allocate a reusable QOA stream buffer sized for up to `max_channels` channels.
+pub fn QoaStream.with_max_channels(max_channels: u32) -> QoaStream fails { floki_core.FlokiError } {
+    if max_channels == 0 || max_channels > QOA_MAX_CHANNELS {
+        fail .Invalid { field: "qoa.max_channels" }
+    }
+    QoaStream {
+        desc: QoaDesc { channels: max_channels, sample_rate: SAMPLE_RATE, samples: 1 },
+        full_frame_bytes: qoa_frame_size(max_channels, QOA_FRAME_LEN)?,
+        sample_cursor: 0,
+        cached_frame: .None,
+        cached_samples: 0,
+        scratch_i16: Vec.filled<i16>(QOA_FRAME_LEN * max_channels.to_u64(), 0),
+    }
+}
+
+/// Rebind a pre-allocated stream to another `QoaDesc` with zero heap allocations.
+pub fn QoaStream.bind(mut stream: QoaStream, desc: QoaDesc) -> () fails { floki_core.FlokiError } {
+    validate_qoa_desc(desc)?
+    if QOA_FRAME_LEN * desc.channels.to_u64() > stream.scratch_i16.len() {
+        fail .Invalid { field: "qoa.scratch_capacity" }
+    }
+    stream.desc = desc
+    stream.full_frame_bytes = qoa_frame_size(desc.channels, QOA_FRAME_LEN)?
+    stream.sample_cursor = 0
+    stream.cached_frame = .None
+    stream.cached_samples = 0
+}
+
+pub fn QoaStream.desc(stream: QoaStream) -> QoaDesc { stream.desc }
+
+pub fn QoaStream.sample_cursor(stream: QoaStream) -> u64 { stream.sample_cursor }
+
+priv fn ensure_frame_cached(mut stream: QoaStream, data: [u8], frame_idx: u64) -> () fails { floki_core.FlokiError } {
+    if stream.cached_frame == .Some(frame_idx) {
+        return
+    }
+    let ch = stream.desc.channels.to_u64()
+    let offset = QOA_HEADER_SIZE + frame_idx * stream.full_frame_bytes
+    let info = QoaDecoder.decode_frame_i16(data, offset, mut stream.scratch_i16.items.slice_mut(0, QOA_FRAME_LEN * ch))?
+    if info.channels != stream.desc.channels || info.sample_rate != stream.desc.sample_rate {
+        fail .Invalid { field: "qoa.stream_frame_mismatch" }
+    }
+    stream.cached_frame = .Some(frame_idx)
+    stream.cached_samples = info.samples.to_u64()
+}
+
+/// Seek directly to `sample_pos` in O(1) time without decoding preceding frames.
+pub fn QoaStream.seek_sample(mut stream: QoaStream, data: [u8], sample_pos: u64) -> () fails { floki_core.FlokiError } {
+    let total = stream.desc.samples.to_u64()
+    if sample_pos > total {
+        fail .OutOfRange
+    }
+    stream.sample_cursor = sample_pos
+    if sample_pos < total {
+        ensure_frame_cached(mut stream, data, sample_pos / QOA_FRAME_LEN)?
+    }
+}
+
+/// Read up to `out_i16.len() / channels` interleaved 16-bit frames from the stream into `out_i16`
+/// with zero heap allocations. Returns per-channel frames read.
+pub fn QoaStream.read_i16(mut stream: QoaStream, data: [u8], mut out_i16: [i16]) -> u64 fails { floki_core.FlokiError } {
+    let ch = stream.desc.channels.to_u64()
+    let total = stream.desc.samples.to_u64()
+    let max_frames = out_i16.len() / ch
+    let produced: u64 = 0
+    while produced < max_frames && stream.sample_cursor < total {
+        let frame_idx = stream.sample_cursor / QOA_FRAME_LEN
+        ensure_frame_cached(mut stream, data, frame_idx)?
+        let in_frame = stream.sample_cursor % QOA_FRAME_LEN
+        if in_frame >= stream.cached_samples {
+            fail .Invalid { field: "qoa.frame_bounds" }
+        }
+        let avail = stream.cached_samples - in_frame
+        let take = std.num.min(max_frames - produced, std.num.min(avail, total - stream.sample_cursor))
+        for i in 0u64..take {
+            let src_base = (in_frame + i) * ch
+            let dst_base = (produced + i) * ch
+            for c in 0u64..ch {
+                out_i16[dst_base + c] = stream.scratch_i16[src_base + c]
+            }
+        }
+        produced += take
+        stream.sample_cursor += take
+    }
+    produced
+}
+
+/// Read up to `out_f32.len() / channels` interleaved float32 frames into `out_f32`
+/// with zero heap allocations. Returns per-channel frames read.
+pub fn QoaStream.read_f32(mut stream: QoaStream, data: [u8], mut out_f32: [f32]) -> u64 fails { floki_core.FlokiError } {
+    let ch = stream.desc.channels.to_u64()
+    let total = stream.desc.samples.to_u64()
+    let max_frames = out_f32.len() / ch
+    let produced: u64 = 0
+    while produced < max_frames && stream.sample_cursor < total {
+        let frame_idx = stream.sample_cursor / QOA_FRAME_LEN
+        ensure_frame_cached(mut stream, data, frame_idx)?
+        let in_frame = stream.sample_cursor % QOA_FRAME_LEN
+        if in_frame >= stream.cached_samples {
+            fail .Invalid { field: "qoa.frame_bounds" }
+        }
+        let avail = stream.cached_samples - in_frame
+        let take = std.num.min(max_frames - produced, std.num.min(avail, total - stream.sample_cursor))
+        let scale: f32 = 1.0f32 / 32768.0f32
+        for i in 0u64..take {
+            let src_base = (in_frame + i) * ch
+            let dst_base = (produced + i) * ch
+            for c in 0u64..ch {
+                out_f32[dst_base + c] = stream.scratch_i16[src_base + c].to_f32() * scale
+            }
+        }
+        produced += take
+        stream.sample_cursor += take
+    }
+    produced
+}
+
+/// Fetch one cached frame sample `(left, right)` at exact `sample_pos` with zero heap allocations.
+priv fn qoa_sample_pair_at(
+    mut stream: QoaStream,
+    data: [u8],
+    sample_pos: u64,
+) -> (f64, f64) fails { floki_core.FlokiError } {
+    let total = stream.desc.samples.to_u64()
+    if sample_pos >= total {
+        return (0.0, 0.0)
+    }
+    let frame_idx = sample_pos / QOA_FRAME_LEN
+    ensure_frame_cached(mut stream, data, frame_idx)?
+    let in_frame = sample_pos % QOA_FRAME_LEN
+    let ch = stream.desc.channels.to_u64()
+    let base = in_frame * ch
+    let scale = 1.0 / 32768.0
+    if ch == 1 {
+        let v = stream.scratch_i16[base].to_f64() * scale
+        (v, v)
+    } else {
+        (stream.scratch_i16[base].to_f64() * scale, stream.scratch_i16[base + 1].to_f64() * scale)
+    }
+}
