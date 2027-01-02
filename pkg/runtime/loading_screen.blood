@@ -1,0 +1,365 @@
+/// Non-blocking async loading screen state machine (`AsyncLoaderSession`).
+/// Pumps OS events every frame, drives `floki_host.TitlePakLoader` incrementally
+/// under an explicit millisecond frame budget, pre-warms core GPU PSOs without
+/// freezing the UI thread, and renders an animated `floki_hud.StandardGameMenus`
+/// Loading Screen (`0..=10000` basis points progress) into a reusable `UiDrawBatch`.
+namespace floki_runtime
+
+/// Result returned by the caller's per-frame OS event pump callback.
+@derive(Copy, Eq, std.Json)
+pub enum LoadingPumpStatus {
+    Continue { events_pumped: u32 },
+    QuitRequested,
+}
+
+/// Active phase of the incremental loading session.
+@derive(Eq, std.Json)
+pub enum LoadingStage {
+    HashingArchive,
+    VerifyingAssets,
+    PrewarmingPsos,
+    Ready,
+    Failed { reason: str },
+}
+
+/// One core pipeline state object scheduled for non-blocking pre-warming.
+@derive(Eq, std.Json)
+pub struct PsoWarmupItem {
+    pub name: str
+    pub look_bin_id: u32
+    pub prewarmed: bool = false
+}
+
+/// Tuning parameters for per-frame incremental work slices.
+@derive(Copy, Eq, std.Json)
+pub struct AsyncLoaderTuning {
+    pub hash_slice_bytes: u64 = 65536
+    pub chunks_per_slice: u64 = 1
+    pub tip_rotate_every_frames: u64 = 180
+}
+
+/// Deterministic per-frame snapshot emitted by `AsyncLoaderSession.step`.
+@derive(Eq, std.Json)
+pub struct LoadingFrameOutput {
+    pub frame_index: u64
+    pub stage: LoadingStage
+    pub progress_bps: u32
+    pub stage_label: str
+    pub events_pumped: u32
+    pub hash_bytes_processed: u64
+    pub chunks_verified: u64
+    pub psos_warmed: u32
+    pub elapsed_ns: u64
+    pub budget_ns: u64
+    pub budget_exceeded: bool
+    pub draw_cmd_count: u64
+    pub quit_requested: bool
+}
+
+/// Non-blocking incremental loader combining OS event pumping, `.fpak`
+/// streaming verification, PSO pre-warming, and `StandardGameMenus` rendering.
+pub struct AsyncLoaderSession {
+    pub viewport: floki_hud.ViewportSpec
+    pub tuning: AsyncLoaderTuning
+    pub pso_cache_hit: bool
+    pub frame_index: u64 = 0
+    pub total_events_pumped: u64 = 0
+    pub stage: LoadingStage = .HashingArchive
+    priv loader: Option<floki_host.TitlePakLoader>
+    priv verified_pak: Option<floki_host.TitlePak> = .None
+    priv has_pak: bool
+    priv pso_items: Vec<PsoWarmupItem>
+    priv pso_cursor: u64 = 0
+    priv menus: floki_hud.StandardGameMenus
+    priv arena: floki_hud.UiLayoutArena
+    priv ui_ctx: floki_hud.UiContext
+    priv draw_batch: floki_hud.UiDrawBatch
+    priv atlas: floki_hud.MsdfAtlas
+}
+
+/// Standard core PSO set pre-warmed during title startup.
+pub fn default_core_pso_items() -> Vec<PsoWarmupItem> {
+    [
+        PsoWarmupItem { name: "visbuf_pbr", look_bin_id: 0 },
+        PsoWarmupItem { name: "shadow_atlas_depth", look_bin_id: 1 },
+        PsoWarmupItem { name: "postfx_agx_bloom", look_bin_id: 2 },
+        PsoWarmupItem { name: "hud_sdf_msdf", look_bin_id: 3 },
+    ]
+}
+
+/// Start a non-blocking loading session for an optional `.fpak` archive and a
+/// list of core PSO pipelines to pre-warm incrementally across frames.
+pub fn AsyncLoaderSession.begin(
+    game_title: str,
+    viewport: floki_hud.ViewportSpec,
+    pak_bytes: Option<[u8]>,
+    max_chunk_bytes: u64,
+    pso_items: [PsoWarmupItem],
+    pso_cache_hit: bool,
+    tuning: AsyncLoaderTuning = AsyncLoaderTuning {},
+) -> AsyncLoaderSession fails { floki_core.FlokiError } {
+    viewport.validate()?
+    if tuning.hash_slice_bytes == 0 || tuning.chunks_per_slice == 0 {
+        fail .Invalid { field: "runtime.loader.tuning" }
+    }
+    let loader: Option<floki_host.TitlePakLoader> = match pak_bytes {
+        .Some(raw) => .Some(floki_host.TitlePakLoader.begin(raw, max_chunk_bytes)?),
+        .None => .None,
+    }
+    let has_pak = loader.is_some()
+    let owned_psos = Vec.with_capacity<PsoWarmupItem>(pso_items.len())
+    for item in pso_items { owned_psos.push(item.clone()) }
+    let initial_stage: LoadingStage = if has_pak {
+        .HashingArchive
+    } else if !owned_psos.is_empty() {
+        .PrewarmingPsos
+    } else {
+        .Ready
+    }
+    let menus = floki_hud.StandardGameMenus.new(game_title, false)
+    menus.open_screen(.Loading)
+    let draw_batch = floki_hud.UiDrawBatch.new(viewport, 256)?
+    AsyncLoaderSession {
+        viewport,
+        tuning,
+        pso_cache_hit,
+        stage: initial_stage,
+        loader: move loader,
+        has_pak,
+        pso_items: move owned_psos,
+        menus: move menus,
+        arena: floki_hud.UiLayoutArena.new(64),
+        ui_ctx: floki_hud.UiContext.new(32),
+        draw_batch: move draw_batch,
+        atlas: floki_hud.MsdfAtlas.basic_latin(1),
+    }
+}
+
+pub fn AsyncLoaderSession.is_ready(session: AsyncLoaderSession) -> bool {
+    session.stage is .Ready
+}
+
+pub fn AsyncLoaderSession.is_failed(session: AsyncLoaderSession) -> bool {
+    session.stage is .Failed
+}
+
+pub fn AsyncLoaderSession.draw_commands(session: AsyncLoaderSession) -> [floki_hud.UiDrawCmd] {
+    session.draw_batch.commands()
+}
+
+pub fn AsyncLoaderSession.pso_warmed_count(session: AsyncLoaderSession) -> u64 {
+    session.pso_cursor
+}
+
+pub fn AsyncLoaderSession.pso_total_count(session: AsyncLoaderSession) -> u64 {
+    session.pso_items.len()
+}
+
+/// Transfer the verified `TitlePak` once loading reaches `.Ready`.
+pub fn AsyncLoaderSession.take_verified_pak(mut session: AsyncLoaderSession) -> Option<floki_host.TitlePak> {
+    session.verified_pak.take()
+}
+
+/// Compute unified monotonic progress in basis points (`0..=10000`) spanning
+/// archive hashing (0..4000), chunk verification (4000..8000), and PSO
+/// pre-warming (8000..10000).
+pub fn AsyncLoaderSession.progress_bps(session: AsyncLoaderSession) -> u32 {
+    if session.stage is .Ready { return 10000 }
+    if session.stage is .Failed { return 0 }
+    let has_psos = !session.pso_items.is_empty()
+    let pak_weight: u64 = if session.has_pak && has_psos {
+        8000
+    } else if session.has_pak {
+        10000
+    } else {
+        0
+    }
+    let pso_weight: u64 = 10000 - pak_weight
+
+    let pak_bps: u64 = if !session.has_pak {
+        0
+    } else if session.verified_pak.is_some() {
+        pak_weight
+    } else if session.loader is .Some(loader) {
+        loader.progress_bp() * pak_weight / 10000
+    } else {
+        0
+    }
+    let pso_bps: u64 = if !has_psos {
+        0
+    } else {
+        session.pso_cursor * pso_weight / session.pso_items.len()
+    }
+    let total = pak_bps + pso_bps
+    if total > 10000 { 10000u32 } else { total.to_u32() }
+}
+
+priv fn stage_label_for(stage: LoadingStage, pso_cache_hit: bool) -> str {
+    match stage {
+        .HashingArchive => "Verifying archive digest...",
+        .VerifyingAssets => "Streaming cooked assets...",
+        .PrewarmingPsos => if pso_cache_hit {
+            "Loading cached GPU pipelines..."
+        } else {
+            "Pre-warming GPU shaders..."
+        },
+        .Ready => "Ready",
+        .Failed { reason } => "Load failed: $reason",
+    }
+}
+
+/// Advance one non-blocking frame under `budget_ms`:
+/// 1. Pumps OS window events first so the window never freezes.
+/// 2. Advances archive hashing, chunk verification, or PSO pre-warming in
+///    bounded slices while elapsed time stays within `budget_ms`.
+/// 3. Renders the animated `StandardGameMenus` Loading Screen into `draw_batch`.
+pub fn AsyncLoaderSession.step(
+    mut session: AsyncLoaderSession,
+    budget_ms: u64,
+    input: floki_hud.UiInputState,
+    pump_events: () -> LoadingPumpStatus,
+    warm_pso: (PsoWarmupItem) -> bool,
+) -> LoadingFrameOutput fails { floki_core.FlokiError } {
+    if budget_ms == 0 || budget_ms > 1000 {
+        fail .Invalid { field: "runtime.loader.budget_ms" }
+    }
+    let budget_ns = budget_ms * 1_000_000
+    let start_ns = std.perf.now_ns()
+    session.frame_index += 1
+
+    let events_pumped: u32 = 0
+    let quit_requested = false
+    match pump_events() {
+        .Continue { events_pumped: n } => {
+            events_pumped = n
+            session.total_events_pumped += n.to_u64()
+        },
+        .QuitRequested => {
+            quit_requested = true
+        },
+    }
+
+    let hash_bytes_processed: u64 = 0
+    let chunks_verified: u64 = 0
+    let psos_warmed: u32 = 0
+
+    if !quit_requested && !(session.stage is .Ready) && !(session.stage is .Failed) {
+        let slices: u64 = 0
+        while !(session.stage is .Ready) && !(session.stage is .Failed) {
+            if slices > 0 && std.perf.now_ns().saturating_sub(start_ns) >= budget_ns {
+                break
+            }
+            slices += 1
+            match session.stage {
+                .HashingArchive => {
+                    let .Some(loader) = session.loader.take() else {
+                        session.stage = .Failed { reason: "loader.missing" }
+                        break
+                    }
+                    let step_res = try loader.hash_step(session.tuning.hash_slice_bytes)
+                    match step_res {
+                        .Ok(consumed) => {
+                            hash_bytes_processed += consumed
+                            let ready = loader.index_ready()
+                            let complete = loader.is_complete()
+                            if ready && complete {
+                                session.verified_pak = loader.finish()
+                                session.stage = if session.pso_cursor < session.pso_items.len() {
+                                    .PrewarmingPsos
+                                } else {
+                                    .Ready
+                                }
+                            } else {
+                                if ready { session.stage = .VerifyingAssets }
+                                session.loader = .Some(move loader)
+                            }
+                        },
+                        .Err(_) => {
+                            session.stage = .Failed { reason: "pak.file_digest" }
+                        },
+                    }
+                },
+                .VerifyingAssets => {
+                    let .Some(loader) = session.loader.take() else {
+                        session.stage = .Failed { reason: "loader.missing" }
+                        break
+                    }
+                    let step_res = try loader.step(session.tuning.chunks_per_slice)
+                    match step_res {
+                        .Ok(done) => {
+                            chunks_verified += done
+                            if loader.is_complete() {
+                                session.verified_pak = loader.finish()
+                                session.stage = if session.pso_cursor < session.pso_items.len() {
+                                    .PrewarmingPsos
+                                } else {
+                                    .Ready
+                                }
+                            } else {
+                                session.loader = .Some(move loader)
+                            }
+                        },
+                        .Err(_) => {
+                            session.stage = .Failed { reason: "pak.chunk_verify" }
+                        },
+                    }
+                },
+                .PrewarmingPsos => {
+                    if session.pso_cursor >= session.pso_items.len() {
+                        session.stage = .Ready
+                        break
+                    }
+                    let idx = session.pso_cursor
+                    let item = session.pso_items[idx].clone()
+                    let ok = if session.pso_cache_hit { true } else { warm_pso(item) }
+                    if !ok {
+                        session.stage = .Failed { reason: "pso.compile.${session.pso_items[idx].name}" }
+                        break
+                    }
+                    session.pso_items[idx].prewarmed = true
+                    session.pso_cursor += 1
+                    psos_warmed += 1
+                    if session.pso_cursor >= session.pso_items.len() {
+                        session.stage = .Ready
+                    }
+                },
+                .Ready | .Failed => break,
+            }
+        }
+    }
+
+    let progress_bps = session.progress_bps()
+    let stage_label = stage_label_for(session.stage.clone(), session.pso_cache_hit)
+    session.menus.set_loading_progress(progress_bps, stage_label)
+    if session.tuning.tip_rotate_every_frames > 0 &&
+        session.frame_index % session.tuning.tip_rotate_every_frames == 0 {
+        session.menus.advance_loading_tip()
+    }
+    let _ = session.menus.step_and_render(
+        mut session.arena,
+        mut session.ui_ctx,
+        mut session.draw_batch,
+        input,
+        session.atlas,
+        session.viewport,
+    )?
+    let cmds = session.draw_batch.finalize_in_place()
+    let draw_cmd_count = cmds.len()
+    let elapsed_ns = std.perf.now_ns().saturating_sub(start_ns)
+
+    LoadingFrameOutput {
+        frame_index: session.frame_index,
+        stage: session.stage.clone(),
+        progress_bps,
+        stage_label,
+        events_pumped,
+        hash_bytes_processed,
+        chunks_verified,
+        psos_warmed,
+        elapsed_ns,
+        budget_ns,
+        budget_exceeded: elapsed_ns > budget_ns,
+        draw_cmd_count,
+        quit_requested,
+    }
+}

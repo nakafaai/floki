@@ -1,0 +1,327 @@
+/// Driver-versioned persistent binary PSO cache (`FPSO` container under
+/// `<cache_dir>/pso.bin`) supporting D3D12 `ID3D12PipelineLibrary`, Apple
+/// Metal `MTLBinaryArchive`, and Vulkan `VkPipelineCache`. Fails closed on
+/// corrupt checksums, truncated blobs, GPU PCI ID changes, driver upgrades,
+/// or Floki shader BLAKE3 hash mismatches without ever crashing startup.
+namespace floki_runtime
+
+pub const PSO_CACHE_MAGIC: str = "FPSO"
+pub const PSO_CACHE_VERSION: u32 = 1
+pub const PSO_CACHE_FILE_NAME: str = "pso.bin"
+pub const PSO_DRIVER_VERSION_MAX_BYTES: u64 = 128
+/// 64 MiB ceiling per persisted driver pipeline binary archive.
+pub const PSO_CACHE_MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024
+priv const PSO_CACHE_HEADER_FIXED_BYTES: u64 = 4 + 4 + 4 + 4 + 4 + 4 + 4 + 32 + 4 + 8
+priv const PSO_CACHE_TRAILER_BYTES: u64 = 32
+
+/// Native GPU pipeline cache backend bound to one persisted `FPSO` blob.
+@derive(Copy, Eq, std.Json)
+pub enum PsoBackendKind {
+    D3d12,
+    Metal,
+    Vulkan,
+}
+
+pub fn PsoBackendKind.tag(kind: PsoBackendKind) -> u32 {
+    match kind {
+        .D3d12 => 1,
+        .Metal => 2,
+        .Vulkan => 3,
+    }
+}
+
+pub fn PsoBackendKind.from_tag(tag: u32) -> Option<PsoBackendKind> {
+    match tag {
+        1 => .Some(.D3d12),
+        2 => .Some(.Metal),
+        3 => .Some(.Vulkan),
+        _ => .None,
+    }
+}
+
+pub fn PsoBackendKind.api_object_name(kind: PsoBackendKind) -> str {
+    match kind {
+        .D3d12 => "ID3D12PipelineLibrary",
+        .Metal => "MTLBinaryArchive",
+        .Vulkan => "VkPipelineCache",
+    }
+}
+
+pub fn PsoBackendKind.from_gpu_backend(backend: floki_gpu.Backend) -> PsoBackendKind {
+    match backend {
+        .D3D12Nvenc => .D3d12,
+        .MetalVideoToolbox => .Metal,
+        .VulkanSlang => .Vulkan,
+    }
+}
+
+/// Hardware, driver, backend, and shader identity keying one `FPSO` cache.
+@derive(Eq, std.Json)
+pub struct PsoCacheKey {
+    pub vendor_id: u32
+    pub device_id: u32
+    pub driver_version: str
+    pub backend_kind: PsoBackendKind
+    pub shader_blake3: str
+}
+
+/// Explicit reason a cached `pso.bin` was invalidated cleanly without crashing.
+@derive(Copy, Eq, std.Json)
+pub enum PsoInvalidationReason {
+    CorruptHeader,
+    UnsupportedVersion,
+    Truncated,
+    ChecksumMismatch,
+    BackendMismatch,
+    VendorMismatch,
+    DeviceMismatch,
+    DriverVersionChanged,
+    ShaderHashMismatch,
+}
+
+/// Outcome of loading and validating a persisted `FPSO` pipeline archive.
+@derive(Eq)
+pub enum PsoCacheStatus {
+    Hit {
+        payload: Vec<u8>,
+        pipeline_count: u32,
+        total_bytes: u64,
+    },
+    Miss,
+    Invalidated {
+        reason: PsoInvalidationReason,
+    },
+}
+
+/// File-backed driver-versioned PSO cache store at `<cache_dir>/pso.bin`.
+@derive(Eq, std.Json)
+pub struct PsoCacheStore {
+    pub cache_dir: str
+    pub cache_path: str
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(10 + (b - 'a')) }
+    .None
+}
+
+priv fn decode_hex_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let hi = hex_nibble(hex.byte(i * 2))?
+        let lo = hex_nibble(hex.byte(i * 2 + 1))?
+        out[i] = (hi << 4) | lo
+    }
+    .Some(out)
+}
+
+/// Validate all fields of a `PsoCacheKey` before encoding or querying cache.
+pub fn PsoCacheKey.validate(key: PsoCacheKey) -> () fails { floki_core.FlokiError } {
+    if key.vendor_id == 0 || key.device_id == 0 {
+        fail .Invalid { field: "runtime.pso.pci_id" }
+    }
+    if key.driver_version.is_empty() || key.driver_version.len() > PSO_DRIVER_VERSION_MAX_BYTES ||
+        key.driver_version.contains("\0") || key.driver_version.trim() != key.driver_version {
+        fail .Invalid { field: "runtime.pso.driver_version" }
+    }
+    if decode_hex_32(key.shader_blake3).is_none() {
+        fail .Invalid { field: "runtime.pso.shader_blake3" }
+    }
+}
+
+/// Compute a canonical 32-byte BLAKE3 fingerprint of a `PsoCacheKey`.
+pub fn PsoCacheKey.fingerprint(key: PsoCacheKey) -> [u8; 32] fails { floki_core.FlokiError } {
+    key.validate()?
+    let buf = Vec.with_capacity<u8>(128 + key.driver_version.len())
+    buf.push_str("FLOKI-PSO-KEY-1")
+    buf.push_u32_le(key.backend_kind.tag())
+    buf.push_u32_le(key.vendor_id)
+    buf.push_u32_le(key.device_id)
+    buf.push_u32_le(key.driver_version.len().to_u32())
+    buf.push_str(key.driver_version)
+    buf.push_str(key.shader_blake3)
+    std.hash.blake3(buf.view_of())
+}
+
+/// Encode a canonical `FPSO` binary container with trailing 32-byte BLAKE3 digest.
+pub fn encode_pso_container(
+    key: PsoCacheKey,
+    pipeline_count: u32,
+    payload: [u8],
+) -> Vec<u8> fails { floki_core.FlokiError } {
+    key.validate()?
+    if payload.len() > PSO_CACHE_MAX_PAYLOAD_BYTES { fail .OutOfRange }
+    let .Some(shader_raw) = decode_hex_32(key.shader_blake3) else {
+        fail .Invalid { field: "runtime.pso.shader_blake3" }
+    }
+    let total = PSO_CACHE_HEADER_FIXED_BYTES + key.driver_version.len() + payload.len() + PSO_CACHE_TRAILER_BYTES
+    let out = Vec.with_capacity<u8>(total)
+    out.push_str(PSO_CACHE_MAGIC)
+    out.push_u32_le(PSO_CACHE_VERSION)
+    out.push_u32_le(0)
+    out.push_u32_le(key.backend_kind.tag())
+    out.push_u32_le(key.vendor_id)
+    out.push_u32_le(key.device_id)
+    out.push_u32_le(key.driver_version.len().to_u32())
+    out.push_str(key.driver_version)
+    out.push_bytes(shader_raw)
+    out.push_u32_le(pipeline_count)
+    out.push_u64_le(payload.len())
+    out.push_bytes(payload)
+    let digest = std.hash.blake3(out.view_of())
+    out.push_bytes(digest)
+    out
+}
+
+/// Decode and fail-closed validate an `FPSO` container against `expected_key`.
+/// Corrupt headers, truncated payloads, bad checksums, or GPU/driver/shader
+/// mismatches return `.Invalidated { reason }` cleanly without failing startup.
+pub fn decode_pso_container(raw: [u8], expected_key: PsoCacheKey) -> PsoCacheStatus {
+    let min_bytes = PSO_CACHE_HEADER_FIXED_BYTES + 1 + PSO_CACHE_TRAILER_BYTES
+    if raw.len() < min_bytes {
+        return .Invalidated { reason: .Truncated }
+    }
+    let max_bytes = PSO_CACHE_HEADER_FIXED_BYTES + PSO_DRIVER_VERSION_MAX_BYTES +
+        PSO_CACHE_MAX_PAYLOAD_BYTES + PSO_CACHE_TRAILER_BYTES
+    if raw.len() > max_bytes {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    if !std.bytes.eq(raw[0..4], PSO_CACHE_MAGIC) {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+
+    // Verify full-container BLAKE3 trailer before trusting any payload lengths.
+    let body_end = raw.len() - PSO_CACHE_TRAILER_BYTES
+    let computed = std.hash.blake3(raw[0..body_end])
+    if !std.bytes.eq(computed, raw[body_end..raw.len()]) {
+        return .Invalidated { reason: .ChecksumMismatch }
+    }
+
+    let r = std.bytes.Reader.new(raw[0..body_end])
+    let .Some(_) = r.take(4) else { return .Invalidated { reason: .CorruptHeader } }
+    let .Some(version) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    if version != PSO_CACHE_VERSION {
+        return .Invalidated { reason: .UnsupportedVersion }
+    }
+    let .Some(flags) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    if flags != 0 {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    let .Some(backend_tag) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    let .Some(backend) = PsoBackendKind.from_tag(backend_tag) else {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    let .Some(vendor_id) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    let .Some(device_id) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    let .Some(drv_len_u32) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    let drv_len = drv_len_u32.to_u64()
+    if drv_len == 0 || drv_len > PSO_DRIVER_VERSION_MAX_BYTES {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    let .Some(drv_slice) = r.take(drv_len) else { return .Invalidated { reason: .Truncated } }
+    let .Ok(driver_version) = try std.text.from_utf8_slice(drv_slice) else {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    let .Some(shader_slice) = r.take(32) else { return .Invalidated { reason: .Truncated } }
+    let .Some(pipeline_count) = r.u32_le() else { return .Invalidated { reason: .Truncated } }
+    let .Some(payload_len) = r.u64_le() else { return .Invalidated { reason: .Truncated } }
+    if payload_len > PSO_CACHE_MAX_PAYLOAD_BYTES || r.remaining() != payload_len {
+        return .Invalidated { reason: .Truncated }
+    }
+    let .Some(payload_slice) = r.take(payload_len) else { return .Invalidated { reason: .Truncated } }
+
+    if backend != expected_key.backend_kind {
+        return .Invalidated { reason: .BackendMismatch }
+    }
+    if vendor_id != expected_key.vendor_id {
+        return .Invalidated { reason: .VendorMismatch }
+    }
+    if device_id != expected_key.device_id {
+        return .Invalidated { reason: .DeviceMismatch }
+    }
+    if driver_version != expected_key.driver_version {
+        return .Invalidated { reason: .DriverVersionChanged }
+    }
+    let .Some(expected_shader) = decode_hex_32(expected_key.shader_blake3) else {
+        return .Invalidated { reason: .ShaderHashMismatch }
+    }
+    if !std.bytes.eq(shader_slice, expected_shader) {
+        return .Invalidated { reason: .ShaderHashMismatch }
+    }
+
+    let payload = Vec.with_capacity<u8>(payload_len)
+    payload.push_bytes(payload_slice)
+    .Hit {
+        payload: move payload,
+        pipeline_count,
+        total_bytes: raw.len(),
+    }
+}
+
+/// Bind a `PsoCacheStore` to `<cache_dir>/pso.bin`.
+pub fn PsoCacheStore.open(cache_dir: str) -> PsoCacheStore fails { floki_core.FlokiError } {
+    if cache_dir.trim().is_empty() || cache_dir.contains("\0") {
+        fail .Invalid { field: "runtime.pso.cache_dir" }
+    }
+    PsoCacheStore {
+        cache_dir: cache_dir.clone(),
+        cache_path: std.path.join(cache_dir, PSO_CACHE_FILE_NAME),
+    }
+}
+
+/// Persist an `FPSO` binary archive atomically via `.tmp` durable flush and rename.
+pub fn PsoCacheStore.save(
+    store: PsoCacheStore,
+    key: PsoCacheKey,
+    pipeline_count: u32,
+    payload: [u8],
+) -> u64 needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let container = encode_pso_container(key, pipeline_count, payload)?
+    std.sys.Fs.make_dir_all(store.cache_dir)?
+    let tmp_path = "${store.cache_path}.tmp"
+    let _ = reject_symlink_if_present(tmp_path)?
+    let _ = reject_symlink_if_present(store.cache_path)?
+    std.sys.Fs.write_durable(tmp_path, container.view_of(), .Ordered)?
+    std.sys.Fs.rename(tmp_path, store.cache_path)?
+    container.len()
+}
+
+/// Load and validate `<cache_dir>/pso.bin` against `expected_key`.
+/// Missing files return `.Miss`; corrupt or driver-mismatched caches return
+/// `.Invalidated { reason }` cleanly so the runtime recompiles without crashing.
+pub fn PsoCacheStore.load(
+    store: PsoCacheStore,
+    expected_key: PsoCacheKey,
+) -> PsoCacheStatus needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    expected_key.validate()?
+    let stat = std.sys.Fs.lstat(store.cache_path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Miss,
+        _ => ?,
+    }
+    if stat.kind != .File {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    let max_bytes = PSO_CACHE_HEADER_FIXED_BYTES + PSO_DRIVER_VERSION_MAX_BYTES +
+        PSO_CACHE_MAX_PAYLOAD_BYTES + PSO_CACHE_TRAILER_BYTES
+    if stat.len > max_bytes {
+        return .Invalidated { reason: .CorruptHeader }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(store.cache_path, max_bytes) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Miss,
+        std.sys.IoError { .. } => return .Invalidated { reason: .Truncated },
+    }
+    decode_pso_container(raw.view_of(), expected_key)
+}
+
+/// Remove a stale or invalidated `pso.bin` if it is a regular file.
+pub fn PsoCacheStore.purge(store: PsoCacheStore) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(store.cache_path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => ?,
+    }
+    if stat.kind != .File { return false }
+    std.sys.Fs.remove(store.cache_path)?
+    true
+}

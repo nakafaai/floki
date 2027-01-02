@@ -1,0 +1,242 @@
+/// Slim single-binary standalone shipping executable entrypoint (`floki_runtime.main`).
+/// Links only the minimal runtime DAG (zero CLI, film, or compiler modules),
+/// resolves OS-standard user paths natively, runs non-blocking async asset and
+/// PSO pre-warming, commits crash-safe saves, and executes gameplay in-process
+/// with zero child processes.
+namespace floki_runtime
+
+priv fn default_shader_digest() -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str("floki-runtime-ubershader-core")))
+}
+
+priv fn default_backend() -> PsoBackendKind {
+    match std.os.target() {
+        .Windows => PsoBackendKind.from_gpu_backend(.D3D12Nvenc),
+        .MacOs => PsoBackendKind.from_gpu_backend(.MetalVideoToolbox),
+        .Linux | .Wasm => PsoBackendKind.from_gpu_backend(.VulkanSlang),
+    }
+}
+
+priv fn run_self_check_pipeline(
+    mut rt: StandaloneRuntime,
+    native_data_root: str,
+) -> str needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    // Exercise non-blocking async loading screen over a diagnostic .fpak + core PSOs.
+    let asset_seed = Vec.filled<u8>(2048, 0x5Au8)
+    let fpak_bytes = build_diagnostic_fpak("runtime/core.fmesh", asset_seed.view_of(), 512)?
+    let core_psos = default_core_pso_items()
+    let loader = AsyncLoaderSession.begin(
+        rt.config.window_title,
+        rt.config.viewport,
+        .Some(fpak_bytes.view_of()),
+        1048576,
+        core_psos,
+        rt.pso_warm,
+    )?
+    let ui_input = floki_hud.UiInputState.new()
+    let load_frames: u64 = 0
+    let last_draw_cmds: u64 = 0
+    while !loader.is_ready() && !loader.is_failed() && load_frames < 64 {
+        let out = loader.step(
+            rt.config.loading_budget_ms,
+            ui_input,
+            { => .Continue { events_pumped: 1 } },
+            { _item => true },
+        )?
+        last_draw_cmds = loader.draw_commands().len()
+        if out.quit_requested { break }
+        load_frames += 1
+    }
+    if loader.is_failed() || !loader.is_ready() {
+        fail .Invalid { field: "runtime.self_check.loader" }
+    }
+    let warmed = loader.pso_warmed_count()
+    let total_psos = loader.pso_total_count()
+    if loader.take_verified_pak() is .Some(pak) {
+        let _ = rt.host.attach_pak(pak)?
+    }
+
+    // Persist warmed PSO archive if this was a cold boot.
+    if !rt.pso_warm {
+        let pso_blob = Vec.filled<u8>(512, 0xA5u8)
+        let _ = rt.persist_pso_cache(warmed.to_u32(), pso_blob.view_of())?
+    }
+
+    // Step in-process 240 Hz simulation and commit an atomic save with backup rotation.
+    let tick_res = rt.step_in_process(floki_host.RuntimeInput {
+        frame: floki_game.InputFrame { tick: rt.host.tick() },
+    })?
+    let save_rcpt = rt.save_atomic(rt.config.save_slot)?
+    let _ = rt.trace.push("self_check", "stepped tick=${tick_res.tick} save_bytes=${save_rcpt.bytes}")
+
+    let report = rt.self_check_report()
+    report.push("loader_frames=$load_frames\n")
+    report.push("loader_draw_cmds=$last_draw_cmds\n")
+    report.push("psos_warmed=$warmed/$total_psos\n")
+    report.push("save_bytes=${save_rcpt.bytes}\n")
+    report.push("native_data_root=$native_data_root\n")
+    report
+}
+
+priv fn record_fatal(
+    mut rt: StandaloneRuntime,
+    stamp: str,
+    code: str,
+    message: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let _: (str, DialogOutcome) = rt.handle_fatal(stamp, code, message) catch {
+        floki_core.FlokiError.Invalid { field } => {
+            std.sys.Stdio.eprintln("runtime: crash log invalid ($field)")
+            ("", .SuppressedHeadless)
+        },
+        floki_core.FlokiError.Unsupported { feature } => {
+            std.sys.Stdio.eprintln("runtime: crash log unsupported ($feature)")
+            ("", .SuppressedHeadless)
+        },
+        floki_core.FlokiError.OutOfRange => {
+            std.sys.Stdio.eprintln("runtime: crash log out of range")
+            ("", .SuppressedHeadless)
+        },
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("runtime: crash log I/O failure ($kind)")
+            ("", .SuppressedHeadless)
+        },
+    }
+}
+
+priv fn run_standalone_entry(args: [str]) -> u8
+    needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Env, WinRuntimeSys, WinRuntimeCalls } {
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("floki_runtime 0.3.0 (${runtime_os_label()})\n") catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("runtime: stdout write failed ($kind)")
+                return 1
+            },
+        }
+        return 0
+    }
+
+    let report_path: Option<str> = .None
+    let data_root_override: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        match args[at] {
+            "--self-check" => { at += 1 },
+            "--self-check-out" => {
+                if at + 1 >= args.len() { return 2 }
+                report_path = .Some(args[at + 1].clone())
+                at += 2
+            },
+            "--data-root" => {
+                if at + 1 >= args.len() { return 2 }
+                data_root_override = .Some(args[at + 1].clone())
+                at += 2
+            },
+            _ => {
+                std.sys.Stdio.eprintln("usage: floki-runtime [--version | --self-check [--data-root DIR] [--self-check-out PATH]]")
+                return 2
+            },
+        }
+    }
+
+    // Always verify live OS known-folder resolution on Windows.
+    let native_dirs = UserDataDirs.resolve_native("Nakafa", "floki-standalone") catch {
+        floki_core.FlokiError.Invalid { field } => {
+            std.sys.Stdio.eprintln("runtime: invalid OS user data path ($field)")
+            return 1
+        },
+        floki_core.FlokiError.Unsupported { feature } => {
+            std.sys.Stdio.eprintln("runtime: unsupported platform ($feature)")
+            return 1
+        },
+        floki_core.FlokiError.OutOfRange => {
+            std.sys.Stdio.eprintln("runtime: user data path out of range")
+            return 1
+        },
+    }
+    let dirs = match data_root_override {
+        .Some(root) => UserDataDirs.under_root(root, "Nakafa", "floki-standalone") catch {
+            floki_core.FlokiError.Invalid { field } => {
+                std.sys.Stdio.eprintln("runtime: invalid --data-root ($field)")
+                return 1
+            },
+            floki_core.FlokiError.Unsupported { feature } => {
+                std.sys.Stdio.eprintln("runtime: unsupported --data-root ($feature)")
+                return 1
+            },
+            floki_core.FlokiError.OutOfRange => {
+                std.sys.Stdio.eprintln("runtime: --data-root out of range")
+                return 1
+            },
+        },
+        .None => native_dirs.clone(),
+    }
+    let config = StandaloneConfig {
+        vendor: "Nakafa",
+        title_id: "floki-standalone",
+        window_title: "Floki Standalone",
+        backend_kind: default_backend(),
+        shader_blake3: default_shader_digest(),
+        dialog_mode: .Headless,
+    }
+    let boot = minimal_self_check_boot("floki-standalone")
+    let rt = StandaloneRuntime.boot(config, boot, dirs) catch {
+        floki_core.FlokiError.Invalid { field } => {
+            std.sys.Stdio.eprintln("runtime: boot rejected ($field)")
+            return 1
+        },
+        floki_core.FlokiError.Unsupported { feature } => {
+            std.sys.Stdio.eprintln("runtime: boot unsupported ($feature)")
+            return 1
+        },
+        floki_core.FlokiError.OutOfRange => {
+            std.sys.Stdio.eprintln("runtime: boot out of range")
+            return 1
+        },
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("runtime: boot I/O failure ($kind)")
+            return 1
+        },
+    }
+    let report = run_self_check_pipeline(mut rt, native_dirs.data_root) catch {
+        floki_core.FlokiError.Invalid { field } => {
+            record_fatal(mut rt, "selfcheck-invalid", "runtime.invalid", "self-check failed: $field")
+            return 1
+        },
+        floki_core.FlokiError.Unsupported { feature } => {
+            record_fatal(mut rt, "selfcheck-unsupported", "runtime.unsupported", "unsupported: $feature")
+            return 1
+        },
+        floki_core.FlokiError.OutOfRange => {
+            record_fatal(mut rt, "selfcheck-range", "runtime.range", "self-check range error")
+            return 1
+        },
+        std.sys.IoError { kind, .. } => {
+            record_fatal(mut rt, "selfcheck-io", "runtime.io", "self-check I/O error: $kind")
+            return 1
+        },
+    }
+    if report_path is .Some(out_file) {
+        std.sys.Fs.write_atomic(out_file, report) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("runtime: cannot write self-check report ($kind)")
+                return 1
+            },
+        }
+    } else {
+        std.sys.Stdio.write_out(report) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("runtime: cannot write stdout report ($kind)")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.Host, WinRuntimeSys, WinRuntimeCalls } {
+        let args = std.os.args()
+        run_standalone_entry(args.view_of())
+    }
+}

@@ -1,0 +1,290 @@
+/// Slim single-binary in-process standalone game runtime (`StandaloneRuntime`).
+/// Composes `floki_host`, `floki_audio`, `floki_hud`, `floki_rig`, `floki_gpu`,
+/// `floki_game`, `floki_title`, `floki_cache`, `floki_math`, and `floki_core`
+/// directly in-process with zero child-process spawning and zero CLI/film/compiler
+/// dependencies. Subprocess `--agent` execution remains strictly for dev/CI/WASI.
+namespace floki_runtime
+
+/// Configuration driving one standalone in-process title session.
+@derive(Eq, std.Json)
+pub struct StandaloneConfig {
+    pub vendor: str
+    pub title_id: str
+    pub app_version: str = "0.3.0"
+    pub window_title: str
+    pub viewport: floki_hud.ViewportSpec = floki_hud.ViewportSpec {}
+    pub backend_kind: PsoBackendKind = .D3d12
+    pub gpu_vendor_id: u32 = 0x10DE
+    pub gpu_device_id: u32 = 0x2782
+    pub gpu_adapter_name: str = "Default Adapter"
+    pub gpu_driver_version: str = "0.0.0"
+    pub shader_blake3: str
+    pub dialog_mode: DialogMode = .Native
+    pub save_slot: u64 = 0
+    pub loading_budget_ms: u64 = 8
+    pub max_audio_voices: u32 = 64
+}
+
+pub fn StandaloneConfig.pso_key(config: StandaloneConfig) -> PsoCacheKey {
+    PsoCacheKey {
+        vendor_id: config.gpu_vendor_id,
+        device_id: config.gpu_device_id,
+        driver_version: config.gpu_driver_version.clone(),
+        backend_kind: config.backend_kind,
+        shader_blake3: config.shader_blake3.clone(),
+    }
+}
+
+pub fn StandaloneConfig.validate(config: StandaloneConfig) -> () fails { floki_core.FlokiError } {
+    let _ = validate_path_slug(config.vendor, "runtime.config.vendor")?
+    let _ = validate_path_slug(config.title_id, "runtime.config.title_id")?
+    if config.window_title.trim().is_empty() || config.app_version.trim().is_empty() {
+        fail .Invalid { field: "runtime.config.title" }
+    }
+    config.viewport.validate()?
+    config.pso_key().validate()?
+    if config.loading_budget_ms == 0 || config.loading_budget_ms > 1000 {
+        fail .Invalid { field: "runtime.config.loading_budget_ms" }
+    }
+    if config.max_audio_voices == 0 || config.max_audio_voices > 256 {
+        fail .Invalid { field: "runtime.config.max_audio_voices" }
+    }
+}
+
+/// Slim single-binary standalone runtime executing gameplay, audio, UI, PSO
+/// cache, crash guard, and OS-standard saves directly in-process.
+pub struct StandaloneRuntime {
+    pub config: StandaloneConfig
+    pub dirs: UserDataDirs
+    pub pso_store: PsoCacheStore
+    pub host: floki_host.TitleRuntime
+    pub mixer: floki_audio.RealtimeAudioMixer
+    pub menus: floki_hud.StandardGameMenus
+    pub trace: TraceRingBuffer
+    pub pso_warm: bool
+    pub pso_pipeline_count: u32
+    pub loaded_from_backup: bool
+    pub restored_save: bool
+    pub rig_fanim_version: u16
+    pub verified_clips: u64 = 0
+}
+
+/// Boot an in-process standalone title runtime against `dirs`, checking the
+/// persistent PSO cache and automatically recovering saves from `.bak` if the
+/// primary save slot is corrupted. Spawns zero child processes.
+pub fn StandaloneRuntime.boot(
+    config: StandaloneConfig,
+    boot: floki_host.RuntimeBoot,
+    dirs: UserDataDirs,
+) -> StandaloneRuntime needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    config.validate()?
+    dirs.ensure_all()?
+
+    let trace = TraceRingBuffer.new()
+    let _ = trace.push("boot", "in-process standalone boot title=${config.title_id} backend=${config.backend_kind.api_object_name()}")
+
+    let pso_key = config.pso_key()
+    let pso_fp = pso_key.fingerprint()?
+    let pso_store = PsoCacheStore.open(dirs.cache_dir)?
+    let pso_warm = false
+    let pso_pipeline_count: u32 = 0
+    match pso_store.load(pso_key)? {
+        .Hit { pipeline_count, total_bytes, .. } => {
+            pso_warm = true
+            pso_pipeline_count = pipeline_count
+            let _ = trace.push("pso", "cache hit fp=${std.enc.hex_32(pso_fp)} pipelines=$pipeline_count bytes=$total_bytes")
+        },
+        .Miss => {
+            let _ = trace.push("pso", "cache miss fp=${std.enc.hex_32(pso_fp)}")
+        },
+        .Invalidated { reason } => {
+            let _ = pso_store.purge()?
+            let _ = trace.push("pso", "cache invalidated and purged (${std.json.encode(reason)})")
+        },
+    }
+
+    let restored_save = false
+    let loaded_from_backup = false
+    let host: floki_host.TitleRuntime = match load_save_with_rollback(dirs.saves_dir, config.save_slot)? {
+        .Some(outcome) => {
+            let matches_title = outcome.save.payload.title_id == boot.spec.id &&
+                outcome.save.payload.plan_sha256 == boot.spec.plan_digest()
+            if matches_title {
+                restored_save = true
+                loaded_from_backup = outcome.source == .BackupRollback
+                let src_label = if loaded_from_backup { "backup_rollback" } else { "primary" }
+                let _ = trace.push("save", "restored slot=${config.save_slot} source=$src_label tick=${outcome.save.payload.tick}")
+                floki_host.TitleRuntime.restore(outcome.save, boot)?
+            } else {
+                let _ = trace.push("save", "slot=${config.save_slot} plan changed, starting fresh")
+                floki_host.TitleRuntime.boot(boot)?
+            }
+        },
+        .None => {
+            let _ = trace.push("save", "no existing save at slot=${config.save_slot}")
+            floki_host.TitleRuntime.boot(boot)?
+        },
+    }
+
+    let mixer_cfg = floki_audio.MixerConfig {
+        max_active_voices: config.max_audio_voices,
+        max_virtual_voices: config.max_audio_voices * 2,
+    }
+    let mixer = floki_audio.RealtimeAudioMixer.new(mixer_cfg)?
+    let menus = floki_hud.StandardGameMenus.new(config.window_title, restored_save)
+    let _ = trace.push("ready", "in-process runtime initialized (0 subprocesses)")
+
+    StandaloneRuntime {
+        config: config.clone(),
+        dirs: dirs.clone(),
+        pso_store,
+        host: move host,
+        mixer: move mixer,
+        menus: move menus,
+        trace: move trace,
+        pso_warm,
+        pso_pipeline_count,
+        loaded_from_backup,
+        restored_save,
+        rig_fanim_version: floki_rig.FANIM_VERSION,
+    }
+}
+
+/// Advance gameplay simulation directly in-process by one deterministic 240 Hz tick.
+pub fn StandaloneRuntime.step_in_process(
+    mut rt: StandaloneRuntime,
+    input: floki_host.RuntimeInput,
+) -> floki_host.RuntimeTick fails { floki_core.FlokiError } {
+    rt.host.step_measured(input)?
+}
+
+/// Validate and decode a cooked `.fanim` skeletal animation clip in-process.
+pub fn StandaloneRuntime.verify_fanim_clip(
+    mut rt: StandaloneRuntime,
+    raw: [u8],
+) -> floki_rig.AnimClip fails { floki_core.FlokiError } {
+    let clip = floki_rig.decode_fanim(raw)?
+    clip.validate()?
+    rt.verified_clips += 1
+    let _ = rt.trace.push("rig", "verified fanim clip duration_ticks=${floki_rig.clip_duration_ticks(clip)}")
+    clip
+}
+
+/// Seal the live runtime state and commit it atomically to `dirs.saves_dir`
+/// with durable `.tmp` flush and `.bak` rotation.
+pub fn StandaloneRuntime.save_atomic(
+    mut rt: StandaloneRuntime,
+    slot: u64,
+) -> SaveWriteReceipt needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let sealed = rt.host.save()?
+    let receipt = atomic_write_save(rt.dirs.saves_dir, slot, sealed)?
+    rt.menus.has_save = true
+    let _ = rt.trace.push("save", "committed slot=$slot bytes=${receipt.bytes} rotated=${receipt.rotated_backup}")
+    receipt
+}
+
+/// Persist compiled GPU pipeline binaries to `<cache_dir>/pso.bin`.
+pub fn StandaloneRuntime.persist_pso_cache(
+    mut rt: StandaloneRuntime,
+    pipeline_count: u32,
+    payload: [u8],
+) -> u64 needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let written = rt.pso_store.save(rt.config.pso_key(), pipeline_count, payload)?
+    rt.pso_warm = true
+    rt.pso_pipeline_count = pipeline_count
+    let _ = rt.trace.push("pso", "persisted pipelines=$pipeline_count bytes=$written")
+    written
+}
+
+/// Record a fatal error into `<logs_dir>/crash-<timestamp>.log` with the last
+/// 64 trace entries and notify the player via the guarded error dialog.
+pub fn StandaloneRuntime.handle_fatal(
+    mut rt: StandaloneRuntime,
+    timestamp_label: str,
+    error_code: str,
+    error_message: str,
+) -> (str, DialogOutcome) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let _ = rt.trace.push("fatal", "$error_code: $error_message")
+    let report = CrashReport {
+        timestamp_label: timestamp_label.clone(),
+        title_id: rt.config.title_id.clone(),
+        app_version: rt.config.app_version.clone(),
+        os_version: runtime_os_label(),
+        gpu_adapter: rt.config.gpu_adapter_name.clone(),
+        gpu_driver: rt.config.gpu_driver_version.clone(),
+        backend: rt.config.backend_kind.api_object_name(),
+        error_code: error_code.clone(),
+        error_message: error_message.clone(),
+        trace: rt.trace.snapshot(),
+    }
+    let log_path = write_crash_log(rt.dirs.logs_dir, report)?
+    let dialog_title = "${rt.config.window_title} - Fatal Error"
+    let outcome = show_fatal_dialog(dialog_title, error_message, .Some(log_path.clone()), rt.config.dialog_mode)
+    (log_path, outcome)
+}
+
+/// Construct a minimal verified in-process title boot fixture used for
+/// standalone smoke self-checks (zero external files or subprocesses).
+pub fn minimal_self_check_boot(title_id: str) -> floki_host.RuntimeBoot {
+    let world_digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("floki-runtime-world:$title_id")))
+    let spec = floki_title.TitleSpec {
+        id: title_id.clone(),
+        title: "Floki Standalone Self-Check",
+        levels: [
+            floki_title.LevelSpec {
+                id: "boot",
+                world_key: "floki-runtime-world",
+                world_sha256: world_digest,
+                ticks: 240,
+                seed: 1,
+            },
+        ],
+        targets: [
+            floki_title.TargetSpec { slug: "windows-x64", profile: "windows-x64" },
+            floki_title.TargetSpec { slug: "macos-arm64", profile: "macos-arm64" },
+            floki_title.TargetSpec { slug: "linux-x64", profile: "linux-x64" },
+        ],
+        content: [],
+    }
+    let level = floki_host.RuntimeLevel {
+        spawn: floki_math.vec3(0.0, 1.7, 0.0),
+        player_config: floki_game.ControllerConfig {},
+    }
+    floki_host.RuntimeBoot {
+        spec,
+        level_index: 0,
+        level,
+    }
+}
+
+/// Format a deterministic summary report for `--self-check` verification.
+pub fn StandaloneRuntime.self_check_report(rt: StandaloneRuntime) -> str {
+    let pso_flag = if rt.pso_warm { "true" } else { "false" }
+    let backup_flag = if rt.loaded_from_backup { "true" } else { "false" }
+    let out = "floki.runtime.standalone\n"
+    out.push("mode=in_process\n")
+    out.push("subprocesses=0\n")
+    out.push("title_id=${rt.config.title_id}\n")
+    out.push("os=${runtime_os_label()}\n")
+    out.push("backend=${rt.config.backend_kind.api_object_name()}\n")
+    out.push("tick=${rt.host.tick()}\n")
+    out.push("pso_warm=$pso_flag\n")
+    out.push("loaded_from_backup=$backup_flag\n")
+    out.push("fanim_version=${rt.rig_fanim_version}\n")
+    out.push("trace_entries=${rt.trace.len()}\n")
+    out.push("trace_total=${rt.trace.total_recorded()}\n")
+    out.push("data_root=${rt.dirs.data_root}\n")
+    out
+}
+
+/// Construct a deterministic single-chunk `.fpak` archive in memory for
+/// standalone loader verification and diagnostics.
+pub fn build_diagnostic_fpak(asset_path: str, payload: [u8], chunk_size: u32)
+    -> Vec<u8> fails { floki_core.FlokiError } {
+    let archive = floki_cache.FpakArchive.new()
+    let _ = archive.add_asset_chunked(asset_path, .Meshlet, payload, .Deflate, chunk_size) catch {
+        _ => fail .Invalid { field: "runtime.fpak.build" },
+    }
+    archive.encode_bytes()
+}
