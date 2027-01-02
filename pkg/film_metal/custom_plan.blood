@@ -1,0 +1,603 @@
+/// Metal 3 F5 custom compute pass planner mapping `floki_film_pass.CustomDispatchRequest`
+/// onto `floki_metal.Sequence` and `floki_film_metal.PostPass`. Handles comment-aware
+/// MSL kernel slot reflection planning, 256-entry `InkVideoSignal` LUT encoding on
+/// `t11`/`[[buffer(11)]]`, preprocessor `#define` expansion, and VRAM traffic accounting
+/// with zero `std.Unsafe`.
+namespace floki_film_metal
+
+/// Metal `[[buffer(slot)]]` index bound for 22-word `KernelParams` (`b0`, 88 B).
+pub const METAL_CUSTOM_CONSTANTS_SLOT: u32 = 15u32
+
+/// First Metal `[[buffer(slot)]]` index bound for F5 UAV output buffers (`u0..u2` -> `12..14`).
+pub const METAL_CUSTOM_UAV_BUFFER_BASE: u32 = 12u32
+
+/// Maximum simultaneous F5 UAV buffer registers admitted on Metal (`u0..u2`).
+pub const METAL_CUSTOM_MAX_UAV_BUFFERS: u32 = 3u32
+
+/// Metal `[[texture(slot)]]` index bound for implicit `.ResidentColor` writes (`u0`).
+pub const METAL_CUSTOM_COLOR_TARGET_SLOT: u32 = 12u32
+
+/// Metal `[[texture(slot)]]` index bound for implicit `.Nv12Planes` luma writes (`u1`, `R8Unorm`).
+pub const METAL_CUSTOM_NV12_LUMA_SLOT: u32 = 13u32
+
+/// Metal `[[texture(slot)]]` index bound for implicit `.Nv12Planes` chroma writes (`u2`, `Rg8Unorm`).
+pub const METAL_CUSTOM_NV12_CHROMA_SLOT: u32 = 14u32
+
+/// Encode the exact 256-entry `f32` `InkVideoSignal` lookup table as 1024 little-endian
+/// bytes (`stride = 4`) for binding onto `t11` / `[[buffer(11)]]`.
+pub fn video_lut_bytes(signal: floki_film_pass.InkVideoSignal) -> Vec<u8> {
+    let table = floki_film_pass.InkVideoSignal.lut_table(signal)
+    let bytes = Vec.with_capacity<u8>(256u64 * 4u64)
+    for i in 0u64..256u64 {
+        bytes.push_u32_le(std.f32.to_bits(table[i]))
+    }
+    bytes
+}
+
+/// Expand `CustomKernelSpec.define` (if non-empty) as a leading `#define` directive
+/// before `spec.source`.
+pub fn metal_custom_source(spec: floki_film_pass.CustomKernelSpec) -> str {
+    let def = spec.define.trim()
+    if def.is_empty() { return spec.source.clone() }
+    let raw: [u8] = def
+    let eq = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == '=' {
+            eq = i
+            break
+        }
+    }
+    let out = "#define "
+    if eq < raw.len() {
+        out.push(def[0..eq])
+        out.push(" ")
+        out.push(def[eq + 1u64..raw.len()])
+    } else {
+        out.push(def)
+        out.push(" 1")
+    }
+    out.push("\n")
+    out.push(spec.source)
+    out
+}
+
+priv fn is_msl_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_msl_ident_char(c: u8) -> bool {
+    is_msl_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_msl_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn strip_msl_comments(source: str) -> Vec<u8> {
+    let raw: [u8] = source
+    let n = raw.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        if i + 1u64 < n && raw[i] == '/' && raw[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && raw[i] != '\n' { i += 1u64 }
+            out.push(' ')
+        } else if i + 1u64 < n && raw[i] == '/' && raw[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(raw[i] == '*' && raw[i + 1u64] == '/') { i += 1u64 }
+            i = if i + 1u64 < n { i + 2u64 } else { n }
+            out.push(' ')
+        } else {
+            out.push(raw[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn skip_msl_spaces(buf: [u8], start: u64) -> u64 {
+    let i = start
+    while i < buf.len() && is_msl_space(buf[i]) { i += 1u64 }
+    i
+}
+
+priv fn read_msl_ident(buf: [u8], start: u64) -> (str, u64) fails { floki_pass.MetalError } {
+    if start >= buf.len() || !is_msl_ident_start(buf[start]) { return ("", start) }
+    let end = start + 1u64
+    while end < buf.len() && is_msl_ident_char(buf[end]) { end += 1u64 }
+    let word = std.text.from_utf8_slice(buf[start..end]) catch { _ => fail .Invalid { at: .Function } }
+    (move word, end)
+}
+
+/// Parse the parameter list of `kernel void <entry>(...)` in comment-stripped MSL
+/// and return `(buffer_slot_mask, texture_slot_mask)` over Metal slots `0..15`.
+pub fn scan_msl_kernel_slots(source: str, entry: str) -> (u32, u32) fails { floki_pass.MetalError } {
+    let clean = strip_msl_comments(source)
+    let buf = clean.view_of()
+    let n = buf.len()
+    let i = 0u64
+    let open_paren = std.u64.MAX
+    while i < n {
+        if !is_msl_ident_start(buf[i]) {
+            i += 1u64
+            continue
+        }
+        let (tok, next) = read_msl_ident(buf, i)?
+        i = next
+        if tok != "kernel" { continue }
+        let p = skip_msl_spaces(buf, i)
+        let (ret_tok, p2) = read_msl_ident(buf, p)?
+        if ret_tok != "void" { continue }
+        let p3 = skip_msl_spaces(buf, p2)
+        let (name_tok, p4) = read_msl_ident(buf, p3)?
+        if name_tok != entry { continue }
+        let p5 = skip_msl_spaces(buf, p4)
+        if p5 < n && buf[p5] == '(' {
+            open_paren = p5
+            break
+        }
+    }
+    if open_paren == std.u64.MAX { fail .Invalid { at: .Function } }
+    let depth = 1u64
+    let j = open_paren + 1u64
+    let buf_mask = 0u32
+    let tex_mask = 0u32
+    while j < n && depth > 0u64 {
+        let c = buf[j]
+        if c == '(' {
+            depth += 1u64
+            j += 1u64
+        } else if c == ')' {
+            depth -= 1u64
+            j += 1u64
+        } else if c == '[' && j + 1u64 < n && buf[j + 1u64] == '[' {
+            let k = skip_msl_spaces(buf, j + 2u64)
+            let (attr, k2) = read_msl_ident(buf, k)?
+            if attr == "buffer" || attr == "texture" {
+                let k3 = skip_msl_spaces(buf, k2)
+                if k3 >= n || buf[k3] != '(' { fail .Invalid { at: .Dispatch } }
+                let k4 = skip_msl_spaces(buf, k3 + 1u64)
+                let d0 = k4
+                while k4 < n && buf[k4] >= '0' && buf[k4] <= '9' { k4 += 1u64 }
+                if k4 == d0 { fail .Invalid { at: .Dispatch } }
+                let num_str = std.text.from_utf8_slice(buf[d0..k4]) catch { _ => fail .Invalid { at: .Dispatch } }
+                let slot = std.num.parse_u64(num_str) catch { _ => fail .Invalid { at: .Dispatch } }
+                if slot >= 16u64 { fail .Invalid { at: .Dispatch } }
+                let k5 = skip_msl_spaces(buf, k4)
+                if k5 >= n || buf[k5] != ')' { fail .Invalid { at: .Dispatch } }
+                let k6 = skip_msl_spaces(buf, k5 + 1u64)
+                if k6 + 1u64 >= n || buf[k6] != ']' || buf[k6 + 1u64] != ']' {
+                    fail .Invalid { at: .Dispatch }
+                }
+                if attr == "buffer" { buf_mask |= 1u32 << slot.to_u32() }
+                else { tex_mask |= 1u32 << slot.to_u32() }
+                j = k6 + 2u64
+            } else {
+                j += 2u64
+            }
+        } else {
+            j += 1u64
+        }
+    }
+    if depth != 0u64 { fail .Invalid { at: .Function } }
+    (buf_mask, tex_mask)
+}
+
+@derive(Copy, Eq)
+priv struct CustomReadbackSlot {
+    resource: u32
+    register: u32
+    stride: u32
+    element_count: u32
+}
+
+priv struct ResidentTargets {
+    width: u32
+    height: u32
+    has_color: bool
+    has_vis: bool
+    plates: Map<u32, RetainedPlate>
+    luma_ext: Option<floki_metal.ExternalTexture> = .None
+    chroma_ext: Option<floki_metal.ExternalTexture> = .None
+}
+
+priv fn validate_metal_custom_request(request: floki_film_pass.CustomDispatchRequest)
+    -> Vec<(u32, u32)> fails { floki_pass.MetalError } {
+    floki_film_pass.validate_dispatch(request) catch {
+        floki_film_pass.CustomPassError.Extent => fail .Invalid { at: .Shape },
+        floki_film_pass.CustomPassError.PlateSlot => fail .Invalid { at: .Surface },
+        _ => fail .Invalid { at: .Dispatch },
+    }
+    for out in request.outputs {
+        if out.register >= METAL_CUSTOM_MAX_UAV_BUFFERS || (out.stride % 4u32) != 0u32 {
+            fail .Invalid { at: .Buffer }
+        }
+    }
+    for input in request.inputs {
+        if (input.stride % 4u32) != 0u32 { fail .Invalid { at: .Buffer } }
+    }
+    let masks = Vec.with_capacity<(u32, u32)>(request.steps.len())
+    for step in request.steps {
+        if step.kernel.target != .Msl32 { fail .Invalid { at: .Source } }
+        let src = metal_custom_source(step.kernel)
+        masks.push(scan_msl_kernel_slots(src, step.kernel.entry)?)
+    }
+    masks
+}
+
+priv fn push_unique_source(mut sources: Vec<str>, move source: str) -> u32 {
+    for i in 0u64..sources.len() {
+        if sources[i] == source { return i.to_u32() }
+    }
+    let idx = sources.len().to_u32()
+    sources.push(move source)
+    idx
+}
+
+/// Convert a validated `.Msl32` `floki_film_pass.CustomDispatchRequest` into a
+/// `floki_film_metal.PostPass` ready to fuse into `Take.render_ink_post` (and
+/// direct VideoToolbox `ExternalTexture` NV12 delivery).
+pub fn custom_request_to_post_pass(
+    request: floki_film_pass.CustomDispatchRequest,
+    width: u32,
+    height: u32,
+    readback_nv12: bool = false,
+    luma_ext: Option<floki_metal.ExternalTexture> = .None,
+    chroma_ext: Option<floki_metal.ExternalTexture> = .None,
+) -> PostPass fails { floki_pass.MetalError } {
+    let step_masks = validate_metal_custom_request(request)?
+    let post = PostPass {}
+    let srv_buf_idx = [std.u32.MAX; 12]
+    let uav_buf_idx = [std.u32.MAX; 3]
+    let srv_tex_src: [Option<PostTextureSource>; 12] = [.None; 12]
+
+    for input in request.inputs {
+        let idx = post.buffers.len().to_u32()
+        let zero = if input.bytes.is_empty() { input.stride.to_u64() } else { 0u64 }
+        post.buffers.push(PostBuffer {
+            bytes: input.bytes.clone(), zero_bytes: zero, stride: input.stride, readback: false,
+        })
+        srv_buf_idx[input.register.to_u64()] = idx
+    }
+    if request.video_lut is .Some(lut) {
+        let idx = post.buffers.len().to_u32()
+        post.buffers.push(PostBuffer { bytes: video_lut_bytes(lut.signal), stride: 4u32, readback: false })
+        srv_buf_idx[lut.register.to_u64()] = idx
+    }
+    for out in request.outputs {
+        let idx = post.buffers.len().to_u32()
+        let total = out.element_count.to_u64() * out.stride.to_u64()
+        post.buffers.push(PostBuffer {
+            bytes: [], zero_bytes: total, stride: out.stride, readback: out.readback,
+        })
+        uav_buf_idx[out.register.to_u64()] = idx
+    }
+    for tex in request.textures {
+        let src: PostTextureSource = match tex.source {
+            .ResidentColor => .Color,
+            .PlateSlot { slot } => .Plate { slot },
+            .Depth1 => .Depth,
+            .Thing1 => .Things,
+        }
+        srv_tex_src[tex.register.to_u64()] = .Some(src)
+    }
+
+    let color_target_idx = std.u32.MAX
+    let luma_target_idx = std.u32.MAX
+    let chroma_target_idx = std.u32.MAX
+    match request.output_target {
+        .BuffersOnly => {},
+        .ResidentColor => {
+            color_target_idx = post.targets.len().to_u32()
+            post.targets.push(PostTarget {
+                format: .Rgba8Unorm, width, height, clear: false, readback: false,
+            })
+        },
+        .Nv12Planes => {
+            if width < 2u32 || height < 2u32 || (width & 1u32) != 0u32 || (height & 1u32) != 0u32 {
+                fail .Invalid { at: .Shape }
+            }
+            luma_target_idx = post.targets.len().to_u32()
+            post.targets.push(PostTarget {
+                format: .R8Unorm, width, height, clear: false,
+                readback: readback_nv12 && luma_ext.is_none(), external: luma_ext,
+            })
+            chroma_target_idx = post.targets.len().to_u32()
+            post.targets.push(PostTarget {
+                format: .Rg8Unorm, width: width / 2u32, height: height / 2u32, clear: false,
+                readback: readback_nv12 && chroma_ext.is_none(), external: chroma_ext,
+            })
+        },
+    }
+
+    for si in 0u64..request.steps.len() {
+        let step: view floki_film_pass.CustomDispatchStep = request.steps[si]
+        let (buf_mask, tex_mask) = step_masks[si]
+        let src_idx = push_unique_source(mut post.sources, move metal_custom_source(step.kernel))
+        let bufs = Vec.new<PostBufferBinding>()
+        let texs = Vec.new<PostTextureBinding>()
+
+        for r in 0u32..12u32 {
+            if (buf_mask & (1u32 << r)) != 0u32 {
+                let idx = srv_buf_idx[r.to_u64()]
+                if idx == std.u32.MAX { fail .Invalid { at: .Buffer } }
+                bufs.push(PostBufferBinding { buffer: idx, slot: r, access: .Read })
+            }
+        }
+        for r in 0u32..METAL_CUSTOM_MAX_UAV_BUFFERS {
+            let slot = METAL_CUSTOM_UAV_BUFFER_BASE + r
+            if (buf_mask & (1u32 << slot)) != 0u32 {
+                let idx = uav_buf_idx[r.to_u64()]
+                if idx == std.u32.MAX { fail .Invalid { at: .Buffer } }
+                bufs.push(PostBufferBinding { buffer: idx, slot, access: .ReadWrite })
+            }
+        }
+        if (buf_mask & (1u32 << METAL_CUSTOM_CONSTANTS_SLOT)) != 0u32 {
+            let cidx = post.buffers.len().to_u32()
+            post.buffers.push(PostBuffer { bytes: words_le(step.constants), stride: 88u32, readback: false })
+            bufs.push(PostBufferBinding { buffer: cidx, slot: METAL_CUSTOM_CONSTANTS_SLOT, access: .Read })
+        }
+
+        for r in 0u32..12u32 {
+            if (tex_mask & (1u32 << r)) != 0u32 {
+                let .Some(src) = srv_tex_src[r.to_u64()] else { fail .Invalid { at: .Surface } }
+                texs.push(PostTextureBinding { source: src, slot: r, access: .Read })
+            }
+        }
+        if (tex_mask & (1u32 << METAL_CUSTOM_COLOR_TARGET_SLOT)) != 0u32 {
+            if color_target_idx == std.u32.MAX { fail .Invalid { at: .Surface } }
+            texs.push(PostTextureBinding {
+                source: .Target { index: color_target_idx }, slot: METAL_CUSTOM_COLOR_TARGET_SLOT, access: .Write,
+            })
+        }
+        if (tex_mask & (1u32 << METAL_CUSTOM_NV12_LUMA_SLOT)) != 0u32 {
+            if luma_target_idx == std.u32.MAX { fail .Invalid { at: .Surface } }
+            texs.push(PostTextureBinding {
+                source: .Target { index: luma_target_idx }, slot: METAL_CUSTOM_NV12_LUMA_SLOT, access: .Write,
+            })
+        }
+        if (tex_mask & (1u32 << METAL_CUSTOM_NV12_CHROMA_SLOT)) != 0u32 {
+            if chroma_target_idx == std.u32.MAX { fail .Invalid { at: .Surface } }
+            texs.push(PostTextureBinding {
+                source: .Target { index: chroma_target_idx }, slot: METAL_CUSTOM_NV12_CHROMA_SLOT, access: .Write,
+            })
+        }
+        if (tex_mask & (1u32 << 15u32)) != 0u32 { fail .Invalid { at: .Surface } }
+
+        post.steps.push(PostStep {
+            source: src_idx,
+            entry: step.kernel.entry.clone(),
+            threads: [step.kernel.group_x, step.kernel.group_y, step.kernel.group_z],
+            groups: [step.groups_x, step.groups_y, step.groups_z],
+            buffers: move bufs,
+            textures: move texs,
+        })
+    }
+    post
+}
+
+priv fn build_custom_sequence(
+    request: floki_film_pass.CustomDispatchRequest,
+    resident: Option<ResidentTargets>,
+) -> (floki_metal.Sequence, Vec<CustomReadbackSlot>) fails { floki_pass.MetalError } {
+    let step_masks = validate_metal_custom_request(request)?
+    if resident.is_none() && request.uses_resident_surface() { fail .Invalid { at: .Surface } }
+    let plan = floki_metal.Sequence {}
+    let srv_buf_res = [std.u32.MAX; 12]
+    let uav_buf_res = [std.u32.MAX; 3]
+    let srv_tex_res = [std.u32.MAX; 12]
+    let readbacks = Vec.new<CustomReadbackSlot>()
+
+    for input in request.inputs {
+        let res = if input.bytes.is_empty() {
+            zero_buffer(mut plan, input.stride.to_u64(), input.stride, false)
+        } else {
+            buffer(mut plan, input.bytes.clone(), input.stride, false)
+        }
+        srv_buf_res[input.register.to_u64()] = res
+    }
+    if request.video_lut is .Some(lut) {
+        srv_buf_res[lut.register.to_u64()] = buffer(mut plan, video_lut_bytes(lut.signal), 4u32, false)
+    }
+    for out in request.outputs {
+        let total = out.element_count.to_u64() * out.stride.to_u64()
+        let res = zero_buffer(mut plan, total, out.stride, out.readback)
+        uav_buf_res[out.register.to_u64()] = res
+        if out.readback {
+            readbacks.push(CustomReadbackSlot {
+                resource: res, register: out.register, stride: out.stride, element_count: out.element_count,
+            })
+        }
+    }
+
+    let color_out_res = std.u32.MAX
+    let luma_out_res = std.u32.MAX
+    let chroma_out_res = std.u32.MAX
+    if resident is .Some(env) {
+        for tex in request.textures {
+            let res = match tex.source {
+                .ResidentColor => {
+                    if !env.has_color { fail .Invalid { at: .Surface } }
+                    retained_image(mut plan, RESIDENT_COLOR_SLOT, env.width, env.height)
+                },
+                .PlateSlot { slot } => {
+                    if slot >= floki_ink.VISIBILITY_PLATE_BASE { fail .Invalid { at: .Surface } }
+                    let .Some(info) = env.plates.lookup(slot) else { fail .Invalid { at: .Surface } }
+                    retained_image(mut plan, slot, info.width, info.height)
+                },
+                .Depth1 => {
+                    if !env.has_vis { fail .Invalid { at: .Surface } }
+                    let slot = plan.resources.len().to_u32()
+                    plan.resources.push(floki_metal.SequenceResource {
+                        input: floki_metal.PassInput { slot, bytes: [] },
+                        width: env.width, height: env.height,
+                        surface: .Some(.R32Float), retained: .Some(RESIDENT_DEPTH_SLOT),
+                    })
+                    slot
+                },
+                .Thing1 => {
+                    if !env.has_vis { fail .Invalid { at: .Surface } }
+                    let slot = plan.resources.len().to_u32()
+                    plan.resources.push(floki_metal.SequenceResource {
+                        input: floki_metal.PassInput { slot, bytes: [] },
+                        width: env.width, height: env.height,
+                        surface: .Some(.R32Uint), retained: .Some(RESIDENT_THINGS_SLOT),
+                    })
+                    slot
+                },
+            }
+            srv_tex_res[tex.register.to_u64()] = res
+        }
+        match request.output_target {
+            .BuffersOnly => {},
+            .ResidentColor => {
+                let slot = plan.resources.len().to_u32()
+                plan.resources.push(floki_metal.SequenceResource {
+                    input: floki_metal.PassInput { slot, bytes: [] },
+                    width: env.width, height: env.height,
+                    surface: .Some(.Rgba8Unorm), clear: false, readback: false,
+                    retain_as: .Some(RESIDENT_COLOR_SLOT),
+                })
+                color_out_res = slot
+            },
+            .Nv12Planes => {
+                let lslot = plan.resources.len().to_u32()
+                plan.resources.push(floki_metal.SequenceResource {
+                    input: floki_metal.PassInput { slot: lslot, bytes: [] },
+                    width: env.width, height: env.height,
+                    surface: .Some(.R8Unorm), clear: false, readback: false, external: env.luma_ext,
+                })
+                luma_out_res = lslot
+                let cslot = plan.resources.len().to_u32()
+                plan.resources.push(floki_metal.SequenceResource {
+                    input: floki_metal.PassInput { slot: cslot, bytes: [] },
+                    width: env.width / 2u32, height: env.height / 2u32,
+                    surface: .Some(.Rg8Unorm), clear: false, readback: false, external: env.chroma_ext,
+                })
+                chroma_out_res = cslot
+            },
+        }
+    }
+
+    for si in 0u64..request.steps.len() {
+        let step: view floki_film_pass.CustomDispatchStep = request.steps[si]
+        let (buf_mask, tex_mask) = step_masks[si]
+        let src_idx = push_unique_source(mut plan.sources, move metal_custom_source(step.kernel))
+        let bufs = Vec.new<floki_metal.SequenceBinding>()
+        let texs = Vec.new<floki_metal.SequenceBinding>()
+
+        for r in 0u32..12u32 {
+            if (buf_mask & (1u32 << r)) != 0u32 {
+                let res = srv_buf_res[r.to_u64()]
+                if res == std.u32.MAX { fail .Invalid { at: .Buffer } }
+                bufs.push(bind_slot(res, r, .Read))
+            }
+        }
+        for r in 0u32..METAL_CUSTOM_MAX_UAV_BUFFERS {
+            let slot = METAL_CUSTOM_UAV_BUFFER_BASE + r
+            if (buf_mask & (1u32 << slot)) != 0u32 {
+                let res = uav_buf_res[r.to_u64()]
+                if res == std.u32.MAX { fail .Invalid { at: .Buffer } }
+                bufs.push(bind_slot(res, slot, .ReadWrite))
+            }
+        }
+        if (buf_mask & (1u32 << METAL_CUSTOM_CONSTANTS_SLOT)) != 0u32 {
+            let cres = buffer(mut plan, words_le(step.constants), 88u32, false)
+            bufs.push(bind_slot(cres, METAL_CUSTOM_CONSTANTS_SLOT, .Read))
+        }
+
+        for r in 0u32..12u32 {
+            if (tex_mask & (1u32 << r)) != 0u32 {
+                let res = srv_tex_res[r.to_u64()]
+                if res == std.u32.MAX { fail .Invalid { at: .Surface } }
+                texs.push(bind_slot(res, r, .Read))
+            }
+        }
+        if (tex_mask & (1u32 << METAL_CUSTOM_COLOR_TARGET_SLOT)) != 0u32 {
+            if color_out_res == std.u32.MAX { fail .Invalid { at: .Surface } }
+            texs.push(bind_slot(color_out_res, METAL_CUSTOM_COLOR_TARGET_SLOT, .Write))
+        }
+        if (tex_mask & (1u32 << METAL_CUSTOM_NV12_LUMA_SLOT)) != 0u32 {
+            if luma_out_res == std.u32.MAX { fail .Invalid { at: .Surface } }
+            texs.push(bind_slot(luma_out_res, METAL_CUSTOM_NV12_LUMA_SLOT, .Write))
+        }
+        if (tex_mask & (1u32 << METAL_CUSTOM_NV12_CHROMA_SLOT)) != 0u32 {
+            if chroma_out_res == std.u32.MAX { fail .Invalid { at: .Surface } }
+            texs.push(bind_slot(chroma_out_res, METAL_CUSTOM_NV12_CHROMA_SLOT, .Write))
+        }
+        if (tex_mask & (1u32 << 15u32)) != 0u32 { fail .Invalid { at: .Surface } }
+
+        plan.steps.push(floki_metal.SequenceStep {
+            source: src_idx,
+            entry: step.kernel.entry.clone(),
+            threads: [step.kernel.group_x, step.kernel.group_y, step.kernel.group_z],
+            columns: step.groups_x,
+            rows: step.groups_y,
+            depth: step.groups_z,
+            buffers: move bufs,
+            textures: move texs,
+        })
+    }
+    (move plan, move readbacks)
+}
+
+priv fn custom_vram_traffic(request: floki_film_pass.CustomDispatchRequest, width: u32, height: u32) -> (u64, u64) {
+    let read_b = 0u64
+    let write_b = 0u64
+    let frame_rgba = width.to_u64() * height.to_u64() * 4u64
+    for input in request.inputs { read_b += input.bytes.len() }
+    if request.video_lut.is_some() { read_b += 1024u64 }
+    for _ in request.textures { read_b += frame_rgba }
+    match request.output_target {
+        .BuffersOnly => {},
+        .ResidentColor => { write_b += frame_rgba },
+        .Nv12Planes => { write_b += width.to_u64() * height.to_u64() * 3u64 / 2u64 },
+    }
+    for out in request.outputs { write_b += out.element_count.to_u64() * out.stride.to_u64() }
+    (read_b, write_b)
+}
+
+priv fn finish_custom_report(
+    request: floki_film_pass.CustomDispatchRequest,
+    readback_slots: [CustomReadbackSlot],
+    move report: floki_metal.SequenceReport,
+    width: u32,
+    height: u32,
+    submit_ns: u64,
+    pso_compiles: u64,
+) -> floki_film_pass.CustomPassResult fails { floki_pass.MetalError } {
+    let floki_metal.SequenceReport { outputs, gpu_ns, wait_ns, .. } = move report
+    let total_gpu = 0u64
+    for ns in gpu_ns { total_gpu += ns }
+    let planes = Map.new<u32, Vec<u8>>()
+    for item in move outputs { planes.insert(item.slot, move item.bytes) }
+    let readbacks = Vec.with_capacity<floki_film_pass.CustomBufferReadback>(readback_slots.len())
+    for info in readback_slots {
+        let bytes = take_plane(mut planes, info.resource)?
+        readbacks.push(floki_film_pass.CustomBufferReadback {
+            register: info.register, stride: info.stride, element_count: info.element_count, bytes: move bytes,
+        })
+    }
+    let (vram_read, vram_write) = custom_vram_traffic(request, width, height)
+    let telemetry = Vec.with_capacity<floki_film_pass.StageTelemetry>(request.steps.len())
+    for si in 0u64..request.steps.len() {
+        let step: view floki_film_pass.CustomDispatchStep = request.steps[si]
+        let is_first = si == 0u64
+        let is_last = si + 1u64 == request.steps.len()
+        telemetry.push(floki_film_pass.StageTelemetry {
+            stage: .F5CustomCompute,
+            label: step.kernel.entry.clone(),
+            gpu_ns: if is_first { total_gpu } else { 0u64 },
+            submit_ns: if is_first { submit_ns } else { 0u64 },
+            wait_ns: if is_last { wait_ns } else { 0u64 },
+            vram_read_bytes: if is_first { vram_read } else { 0u64 },
+            vram_write_bytes: if is_last { vram_write } else { 0u64 },
+            dispatches: 1u64,
+            pso_compiles: if is_first { pso_compiles } else { 0u64 },
+        })
+    }
+    floki_film_pass.CustomPassResult {
+        readbacks: move readbacks, telemetry: move telemetry, dispatches: request.steps.len(), gpu_ns: total_gpu,
+    }
+}
