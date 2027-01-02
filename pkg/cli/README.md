@@ -287,6 +287,8 @@ Declare both the slug and profile as `ios-sim-arm64` for the ARM64 iOS Simulator
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
+Call `floki_game_bindings` to copy the validated protocol 2 controls and LF. The optional copy follows the frame buffer size rules and leaves frame delivery unchanged. Build the generated bridge with a player revision that includes `NativeSession.copy_bindings` using `game new DIR --floki-rev SHA`.
+
 Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thread that opened the handle. Call `floki_game_frame` before the first advance and after each accepted tick. If the buffer is too short, the call leaves it untouched and returns the required byte count, including LF. Copy the full frame before calling `floki_game_advance` again. A return value of 1 from advance commits one tick. If frame delivery then returns zero, close the handle and treat the session as failed. Replaying that input could apply it twice.
 
 ### Inspect or display a verified player
