@@ -42,8 +42,10 @@ pub linear struct AppleWorldPresenter {
     priv pipelines: WorldPipelines
     priv uniform_ring: floki_mtl.Buffer
     priv targets: WorldTargets
+    priv fx: Option<AppleFxState> = .None
     priv resident: Option<ResidentCatalogBuffers> = .None
-    priv extent: floki_core.Extent
+    priv scene_extent: floki_core.Extent
+    priv present_extent: floki_core.Extent
     priv shadow_size: u32
     priv ring: MetalFrameRing = MetalFrameRing {}
     priv ledger: MetalUploadLedger = MetalUploadLedger {}
@@ -84,6 +86,18 @@ priv fn present_adapter_name(device: floki_mtl.Object) -> str
 pub fn AppleWorldPresenter.open(
     options: floki_pass.MetalOptions, extent: floki_core.Extent, shadow_size: u32,
 ) -> AppleWorldPresenter needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    AppleWorldPresenter.open_decoupled(options, extent, extent, shadow_size)?
+}
+
+/// Open a live Apple Silicon Metal 3.1 world session with explicit decoupled
+/// `scene_extent` (TBDR memoryless VisBuf + Depth + HDR + Fluid + Bloom) and
+/// `present_extent` (swapchain/readback + HUD + native MSDF text).
+pub fn AppleWorldPresenter.open_decoupled(
+    options: floki_pass.MetalOptions,
+    scene_extent: floki_core.Extent,
+    present_extent: floki_core.Extent,
+    shadow_size: u32,
+) -> AppleWorldPresenter needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
     options.validate()?
     if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
         fail .UnsupportedHost
@@ -91,7 +105,9 @@ pub fn AppleWorldPresenter.open(
     if !world_gpu_layout_valid() || shadow_size < 32 || shadow_size > 2048 {
         fail .Invalid { at: .Size }
     }
-    let tbdr = MetalTbdrBudget.compute(extent) catch { _ => fail .Invalid { at: .Size } }
+    let tbdr = MetalTbdrBudget.compute_decoupled(scene_extent, present_extent) catch {
+        _ => fail .Invalid { at: .Size },
+    }
     if std.os.target() is .MacOs {
         floki_mtl.render_owner()?
         let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
@@ -135,11 +151,11 @@ pub fn AppleWorldPresenter.open(
             memory, mut cost, METAL_FRAME_RING_TOTAL_BYTES, floki_mtl.SHARED, .Buffer,
         )?
         errdefer floki_mtl.Runtime.release(uniform_ring.object)
-        let targets = present_alloc_targets(memory, mut cost, extent, shadow_size)?
+        let targets = present_alloc_targets(memory, mut cost, scene_extent, present_extent, shadow_size)?
         AppleWorldPresenter {
             memory, cost, queue, sem, counter_sampler, pipelines: move pipelines,
-            uniform_ring, targets: move targets, extent, shadow_size, tbdr, timebase,
-            adapter_name: move adapter_name,
+            uniform_ring, targets: move targets, scene_extent, present_extent,
+            shadow_size, tbdr, timebase, adapter_name: move adapter_name,
         }
     } else {
         fail .UnsupportedHost
@@ -151,6 +167,12 @@ pub fn AppleWorldPresenter.device(session: AppleWorldPresenter) -> floki_mtl.Obj
 }
 pub fn AppleWorldPresenter.adapter_name(session: AppleWorldPresenter) -> str {
     session.adapter_name.clone()
+}
+pub fn AppleWorldPresenter.scene_extent(session: AppleWorldPresenter) -> floki_core.Extent {
+    session.scene_extent
+}
+pub fn AppleWorldPresenter.present_extent(session: AppleWorldPresenter) -> floki_core.Extent {
+    session.present_extent
 }
 pub fn AppleWorldPresenter.tbdr_budget(session: AppleWorldPresenter) -> MetalTbdrBudget {
     session.tbdr
@@ -261,6 +283,33 @@ priv fn present_calibrated_gpu_ms(
     (wall_ns / 1_000_000.0, ticks)
 }
 
+priv fn present_ticks_to_ms(
+    timebase: PresentMachTimebase,
+    timing: PresentTimingSnapshot,
+    pass_ticks: u64,
+) -> f64 {
+    if pass_ticks == 0u64 { return 0.0 }
+    let gpu_span = if timing.gpu1 > timing.gpu0 { timing.gpu1 - timing.gpu0 } else { 0u64 }
+    let cpu_span = if timing.cpu1 > timing.cpu0 { timing.cpu1 - timing.cpu0 } else { 0u64 }
+    if gpu_span > 0u64 && cpu_span > 0u64 {
+        let mach0_ns = (timing.mach0.to_f64() * timebase.numer.to_f64()) / timebase.denom.to_f64()
+        let cpu_in_ns = std.f64.abs(timing.cpu0.to_f64() - mach0_ns) <
+            std.f64.abs(timing.cpu0.to_f64() - timing.mach0.to_f64())
+        let cpu_span_ns = if cpu_in_ns {
+            cpu_span.to_f64()
+        } else {
+            (cpu_span.to_f64() * timebase.numer.to_f64()) / timebase.denom.to_f64()
+        }
+        if cpu_span_ns > 0.0 {
+            return (pass_ticks.to_f64() * (cpu_span_ns / gpu_span.to_f64())) / 1_000_000.0
+        }
+    }
+    if timing.counter_ticks > 0u64 {
+        return timing.gpu_time_ms * (pass_ticks.to_f64() / timing.counter_ticks.to_f64())
+    }
+    0.0
+}
+
 priv fn present_stage_dynamic_ring(
     session: AppleWorldPresenter,
     slice_offset: u64,
@@ -269,7 +318,9 @@ priv fn present_stage_dynamic_ring(
     hud_verts: [GpuHudVertex],
 ) -> u64 needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
     if hud_verts.len() > PRESENT_MAX_HUD_VERTS { fail .Invalid { at: .Buffer } }
-    let dynamic_buf = pack_world_ring_frame(session.extent, session.shadow_size, scene, params)
+    let dynamic_buf = pack_world_ring_frame_decoupled(
+        session.scene_extent, session.present_extent, session.shadow_size, scene, params,
+    )
     let hud_bytes = hud_verts.len() * GPU_HUD_VERTEX_BYTES
     if slice_offset > METAL_FRAME_RING_TOTAL_BYTES
         || dynamic_buf.len() > METAL_FRAME_RING_TOTAL_BYTES - slice_offset
@@ -297,10 +348,11 @@ priv fn present_execute_frame(
     scene: MetalWorldScene,
     params: MetalWorldFrameParams,
     hud_verts: [GpuHudVertex],
+    extras_opt: Option<view MetalWorldFrameExtras>,
     drawable_opt: Option<floki_mtl.Object>,
     layer_driver: Option<view MacAppKitDriver>,
     do_readback: bool,
-) -> (MetalFrameTelemetry, MetalRooflineMetrics, Vec<u8>)
+) -> (MetalFrameTelemetry, MetalRooflineMetrics, MetalExtendedTelemetry, Vec<u8>)
     needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
     if !(std.os.target() is .MacOs) { fail .UnsupportedHost }
     floki_mtl.render_owner()?
@@ -318,16 +370,54 @@ priv fn present_execute_frame(
         session, slice.byte_offset, scene, params, hud_verts,
     )?
 
+    // Lazy-init extended FX state only when extended passes are requested.
+    let has_fx = match extras_opt {
+        .Some(ex) => !ex.is_empty(),
+        .None => false,
+    }
+    let fx_static_bytes: u32 = 0u32
+    let cursor_opt: Option<FxUploadCursor> = .None
+    if has_fx {
+        if extras_opt is .Some(ex) {
+            let (cur, st_b) = fx_prepare_frame(mut session, ex)?
+            cursor_opt = .Some(cur)
+            fx_static_bytes = st_b
+        }
+    }
+
     let command = floki_mtl.owned_command(session.queue)?
     defer floki_mtl.Runtime.release(command)
+    let active_counter_mask: u32 = 0u32
     match session.resident {
-        .Some(res) => present_encode_offscreen_tbdr(session, command, res, slice.byte_offset)?,
+        .Some(res) => present_encode_offscreen_tbdr(
+            session, command, res, slice.byte_offset, mut active_counter_mask,
+        )?,
         .None => fail .Missing { at: .Geometry },
     }
+
+    // Execute optional Wave G6 + Wave G7 Phase A extended GPU passes between TBDR Resolve and Bloom.
+    let active_hdr = session.targets.hdr_tex
+    let ran_hiz = false
+    if has_fx {
+        if extras_opt is .Some(ex) {
+            let cur = match cursor_opt {
+                .Some(c) => c,
+                .None => fail .Missing { at: .Buffer },
+            }
+            let (next_hdr, did_hiz) = fx_encode_all_passes(
+                mut session, command, slice.byte_offset, params, ex, mut cur, mut active_counter_mask,
+            )?
+            active_hdr = next_hdr
+            ran_hiz = did_hiz
+            cursor_opt = .Some(cur)
+        }
+    }
+
+    present_encode_bloom(session, command, slice.byte_offset, active_hdr, mut active_counter_mask)?
     session.ring.mark_offscreen_encoded() catch { _ => fail .Invalid { at: .Command } }
     let _ = session.ring.acquire_drawable_late() catch { _ => fail .Invalid { at: .Command } }
 
-    // Late drawable acquisition strictly after Shadow + TBDR + Bloom encoding completes.
+    // Late drawable acquisition strictly after Shadow + TBDR + FX + Bloom encoding completes.
     let active_drawable: Option<floki_mtl.Object> = match drawable_opt {
         .Some(d) => .Some(d),
         .None => match layer_driver {
@@ -338,33 +428,46 @@ priv fn present_execute_frame(
             .None => .None,
         },
     }
-    let w = session.extent.width.to_u64()
-    let h = session.extent.height.to_u64()
-    let (target_tex, target_w, target_h) = match active_drawable {
+    let pw = session.present_extent.width.to_u64()
+    let ph = session.present_extent.height.to_u64()
+    let target = match active_drawable {
         .Some(d) => {
             let .Some(tex) = ApplePresentCalls.drawable_texture(d) else {
                 fail .Missing { at: .Surface }
             }
-            (tex, floki_mtl.Textures.texture_width(tex), floki_mtl.Textures.texture_height(tex))
+            PresentOutputTarget {
+                tex,
+                width: floki_mtl.Textures.texture_width(tex),
+                height: floki_mtl.Textures.texture_height(tex),
+            }
         },
-        .None => (session.targets.present_tex, w, h),
+        .None => PresentOutputTarget { tex: session.targets.present_tex, width: pw, height: ph },
     }
+    let empty_msdf: [AppleMsdfQuadVertex; 0] = []
     match session.resident {
-        .Some(res) => present_encode_post_and_hud(
-            session, command, res, slice.byte_offset,
-            target_tex, target_w, target_h, hud_verts.len(),
-        )?,
+        .Some(res) => match extras_opt {
+            .Some(ex) => present_encode_post_and_hud(
+                session, command, res, slice.byte_offset, active_hdr,
+                target, hud_verts.len(),
+                ex.msdf_quads.view_of(), mut cursor_opt, mut active_counter_mask,
+            )?,
+            .None => present_encode_post_and_hud(
+                session, command, res, slice.byte_offset, active_hdr,
+                target, hud_verts.len(),
+                empty_msdf, mut cursor_opt, mut active_counter_mask,
+            )?,
+        },
         .None => fail .Missing { at: .Geometry },
     }
     if do_readback {
         let .Some(enc) = floki_mtl.Metal.encoder(command) else { fail .Missing { at: .Encoder } }
         defer floki_mtl.Metal.end(enc)
         let orig = MtlOrigin {}
-        let sz = floki_mtl.Size { width: w, height: h, depth: 1 }
+        let sz = floki_mtl.Size { width: pw, height: ph, depth: 1 }
         ApplePresentCalls.blit_tex_to_buf(
             enc, session.targets.present_tex, 0, 0, move orig, move sz,
             session.targets.rgba_readback.object, 0,
-            session.targets.readback_row_bytes, session.targets.readback_row_bytes * h,
+            session.targets.readback_row_bytes, session.targets.readback_row_bytes * ph,
         )
     }
     if active_drawable is .Some(d) {
@@ -382,10 +485,12 @@ priv fn present_execute_frame(
     let gpu1: u64 = 0
     ApplePresentCalls.sample_timestamps(session.memory.device, mut cpu1, mut gpu1)
     let mach1 = ApplePresentCalls.mach_now()
-    let counter_ticks = match session.counter_sampler {
-        .Some(s) => present_resolve_gpu_ticks(s, PRESENT_COUNTER_PASSES),
-        .None => 0u64,
+    let pass_ticks = match session.counter_sampler {
+        .Some(s) => present_resolve_all_pass_ticks(s, active_counter_mask),
+        .None => [0u64; 12],
     }
+    let counter_ticks: u64 = 0u64
+    for i in 0u64..PRESENT_COUNTER_PASSES { counter_ticks += pass_ticks[i] }
     session.ring.signal_slot_completed(slice.slot) catch { _ => fail .Invalid { at: .Command } }
     session.ring.end_pool() catch { _ => fail .Invalid { at: .Pool } }
     session.ledger.finish_frame(scene.catalog_rev, dynamic_bytes) catch {
@@ -394,21 +499,28 @@ priv fn present_execute_frame(
     let (gpu_time_ms, gpu_ticks_delta) = present_calibrated_gpu_ms(
         session.timebase, mach0, mach1, cpu0, gpu0, cpu1, gpu1, counter_ticks,
     )
+    let timing = PresentTimingSnapshot {
+        mach0, cpu0, gpu0, cpu1, gpu1, gpu_time_ms, counter_ticks, pass_ticks,
+    }
+    let extended = fx_build_extended_telemetry(
+        session, timing, ran_hiz, fx_static_bytes, extras_opt,
+    )?
+
     let rgba = Vec.new<u8>()
     if do_readback {
         let row_bytes = session.targets.readback_row_bytes
-        let total_rb = row_bytes * h
-        if w * 4u64 > row_bytes { fail .Invalid { at: .Size } }
+        let total_rb = row_bytes * ph
+        if pw * 4u64 > row_bytes { fail .Invalid { at: .Size } }
         let rb_ptr = present_shared_ptr(session.targets.rgba_readback.object, total_rb)?
         let rb_raw = rb_ptr.raw()
         if rb_raw > std.u64.MAX - total_rb { fail .Invalid { at: .Contents } }
-        rgba = Vec.with_capacity<u8>(w * h * 4u64)
+        rgba = Vec.with_capacity<u8>(pw * ph * 4u64)
         let aligned_u32 = (rb_raw & 3u64) == 0u64 && (row_bytes & 3u64) == 0u64
-        for y in 0u64..h {
+        for y in 0u64..ph {
             let row_off = y * row_bytes
             if aligned_u32 {
                 let row32 = std.ffi.Ptr.from_raw<u32>(rb_raw + row_off)
-                for x in 0u64..w {
+                for x in 0u64..pw {
                     // BGRA8Unorm little-endian u32 (0xAARRGGBB) -> RGBA8 (0xAABBGGRR).
                     let px = row32.read_at(x)
                     let swizzled = (px & 0xFF00_FF00u32)
@@ -417,7 +529,7 @@ priv fn present_execute_frame(
                     rgba.push_u32_le(swizzled)
                 }
             } else {
-                for x in 0u64..w {
+                for x in 0u64..pw {
                     let at = row_off + x * 4u64
                     let b = rb_ptr.read_at(at + 0)
                     let g = rb_ptr.read_at(at + 1)
@@ -442,7 +554,7 @@ priv fn present_execute_frame(
         gpu_time_ms,
         gpu_ticks_delta,
     }
-    (telemetry, roofline, move rgba)
+    (telemetry, roofline, extended, move rgba)
 }
 
 /// Render one interactive frame offscreen on Apple Silicon Metal 3.1 across
@@ -463,10 +575,29 @@ pub fn AppleWorldPresenter.render_frame_with_hud(
     params: MetalWorldFrameParams,
     hud_verts: [GpuHudVertex],
 ) -> MetalFrameOutput needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
-    let (telemetry, roofline, rgba) = present_execute_frame(
-        mut session, scene, params, hud_verts, .None, .None, true,
+    let (telemetry, roofline, _, rgba) = present_execute_frame(
+        mut session, scene, params, hud_verts, .None, .None, .None, true,
     )?
-    MetalFrameOutput { extent: session.extent, rgba: move rgba, telemetry, roofline }
+    MetalFrameOutput { extent: session.present_extent, rgba: move rgba, telemetry, roofline }
+}
+
+/// Render one interactive frame with full Wave G6 + Wave G7 Phase A extended GPU passes
+/// (Fluid SSFR, VFX, Sprite2D, MSDF HUD, DebugGizmo, DDGI, 3D Froxel, Glass, Two-Pass Hi-Z).
+pub fn AppleWorldPresenter.render_frame_extended(
+    mut session: AppleWorldPresenter,
+    scene: MetalWorldScene,
+    params: MetalWorldFrameParams,
+    hud_verts: [GpuHudVertex],
+    extras: MetalWorldFrameExtras,
+) -> MetalExtendedFrameOutput needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let (telemetry, roofline, extended, rgba) = present_execute_frame(
+        mut session, scene, params, hud_verts, .Some(extras), .None, .None, true,
+    )?
+    MetalExtendedFrameOutput {
+        frame: MetalFrameOutput { extent: session.present_extent, rgba: move rgba, telemetry, roofline },
+        scene_extent: session.scene_extent,
+        extended,
+    }
 }
 
 /// Render directly into a caller-supplied `CAMetalDrawable.texture` and schedule `presentDrawable:`.
@@ -478,8 +609,8 @@ pub fn AppleWorldPresenter.render_to_drawable(
     drawable: floki_mtl.Object,
 ) -> (MetalFrameTelemetry, MetalRooflineMetrics)
     needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
-    let (telemetry, roofline, _) = present_execute_frame(
-        mut session, scene, params, hud_verts, .Some(drawable), .None, false,
+    let (telemetry, roofline, _, _) = present_execute_frame(
+        mut session, scene, params, hud_verts, .None, .Some(drawable), .None, false,
     )?
     (telemetry, roofline)
 }
@@ -494,10 +625,26 @@ pub fn AppleWorldPresenter.present_to_layer(
     hud_verts: [GpuHudVertex],
 ) -> (MetalFrameTelemetry, MetalRooflineMetrics)
     needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
-    let (telemetry, roofline, _) = present_execute_frame(
-        mut session, scene, params, hud_verts, .None, .Some(driver), false,
+    let (telemetry, roofline, _, _) = present_execute_frame(
+        mut session, scene, params, hud_verts, .None, .None, .Some(driver), false,
     )?
     (telemetry, roofline)
+}
+
+/// Present an extended Wave G6/G7 frame directly to a `CAMetalLayer` drawable.
+pub fn AppleWorldPresenter.present_to_layer_extended(
+    mut session: AppleWorldPresenter,
+    driver: MacAppKitDriver,
+    scene: MetalWorldScene,
+    params: MetalWorldFrameParams,
+    hud_verts: [GpuHudVertex],
+    extras: MetalWorldFrameExtras,
+) -> (MetalFrameTelemetry, MetalRooflineMetrics, MetalExtendedTelemetry)
+    needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let (telemetry, roofline, extended, _) = present_execute_frame(
+        mut session, scene, params, hud_verts, .Some(extras), .None, .Some(driver), false,
+    )?
+    (telemetry, roofline, extended)
 }
 
 /// Release every owned Metal buffer, texture, memoryless attachment, counter
@@ -506,12 +653,13 @@ pub fn AppleWorldPresenter.close(move session: AppleWorldPresenter)
     needs { ApplePresentHost } {
     let AppleWorldPresenter {
         memory, cost, queue, sem, counter_sampler, pipelines,
-        uniform_ring, targets, resident, extent: _, shadow_size: _, ring: _,
-        ledger: _, tbdr: _, timebase: _, adapter_name: _,
+        uniform_ring, targets, fx, resident, scene_extent: _, present_extent: _,
+        shadow_size: _, ring: _, ledger: _, tbdr: _, timebase: _, adapter_name: _,
     } = move session
     if std.os.target() is .MacOs {
         let pool = floki_mtl.Runtime.push()
         defer { if pool is .Some(token) { floki_mtl.Runtime.pop(token) } }
+        fx_release_state(move fx)
         present_release_resident(mut cost, move resident)
         present_release_targets(move targets)
         floki_mtl.Runtime.release(uniform_ring.object)

@@ -1,0 +1,208 @@
+/// Per-frame extended FX orchestration for `AppleWorldPresenter`: upload sizing,
+/// lazy initialization, MSDF atlas caching, ordered pass execution (Scene Depth/Norm,
+/// Two-Pass Hi-Z, DDGI, 3D Froxel, Fluid SSFR, VFX/2D/Glass/Gizmo), and calibrated
+/// per-pass hardware `MTLCounterSampleBuffer` telemetry assembly.
+namespace floki_gpu
+
+priv fn fx_required_upload_bytes(extras: view MetalWorldFrameExtras) -> u64 {
+    let total: u64 = 16384u64
+    if extras.fluid is .Some(fl) {
+        total += fl.splats.len() * FLUID_SPLAT_PARTICLE_BYTES + 2048u64
+    }
+    if extras.vfx is .Some(vb) {
+        total += (vb.particles_alpha.len() + vb.particles_additive.len()) * VFX_PARTICLE_INSTANCE_BYTES +
+            vb.ribbon_vertices.len() * VFX_RIBBON_VERTEX_BYTES +
+            vb.ribbon_indices.len() * 4u64 +
+            vb.decals.len() * VFX_DECAL_INSTANCE_BYTES + 4096u64
+    }
+    if extras.sprites_2d is .Some(sb) {
+        total += sb.sorted_instances.len() * SPRITE2D_INSTANCE_BYTES + 1024u64
+    }
+    if extras.tilemap_2d is .Some(tb) {
+        total += tb.emitted_tiles.len() * TILE2D_INSTANCE_BYTES + 1024u64
+    }
+    if extras.lights_2d is .Some(lb) {
+        total += lb.occluders.len() * OCCLUDER_SEGMENT2D_BYTES + 1024u64
+    }
+    total += extras.msdf_quads.len() * 32u64 + extras.debug_gizmos.len() * GPU_DEBUG_GIZMO_VERTEX_BYTES + 2048u64
+    if extras.ddgi is .Some(dg) {
+        total += dg.rays.len() * DDGI_RAY_SAMPLE_BYTES +
+            dg.states.len() * DDGI_PROBE_STATE_RECORD_BYTES + 2048u64
+    }
+    if extras.froxel is .Some(fr) {
+        total += fr.batch.volumes.len() * FROXEL_LOCAL_VOLUME_BYTES +
+            fr.batch.lights.len() * FROXEL_LIGHT_INPUT_BYTES + 2048u64
+    }
+    if extras.transparent is .Some(tr) {
+        total += tr.batch.sorted_draws.len() * TRANSPARENT_DRAW_INSTANCE_BYTES +
+            tr.vertices.len() * 32u64 + tr.indices.len() * 4u64 + 2048u64
+    }
+    if extras.hiz_cull is .Some(hz) {
+        total += hz.meshlets.len() * (HIZ_MESHLET_BOUNDS_BYTES + HIZ_INDIRECT_DRAW_CMD_BYTES + 4u64) + 8192u64
+    }
+    total
+}
+
+/// Ensure FX pipelines/textures are ready, cache resident MSDF atlas by rev, and open UMA cursor.
+priv fn fx_prepare_frame(
+    mut session: AppleWorldPresenter,
+    ex: view MetalWorldFrameExtras,
+) -> (FxUploadCursor, u32) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if session.fx.is_none() {
+        let init_fx = fx_init_state(
+            session.memory, session.queue, mut session.cost, session.scene_extent,
+        )?
+        session.fx = .Some(move init_fx)
+    }
+    let needed = fx_required_upload_bytes(ex)
+    let fx_slot = std.mem.replace(mut session.fx, .None)
+    let .Some(fx) = move fx_slot else { fail .Missing { at: .Buffer } }
+    let res: Result<(FxUploadCursor, u32), floki_pass.MetalError> = try {
+        fx_ensure_upload_capacity(session.memory, mut session.cost, mut fx, needed)?
+        let fx_static_bytes = match ex.msdf_atlas {
+            .Some(atlas) => fx_sync_msdf_atlas(
+                session.memory, session.queue, mut session.cost, mut fx, atlas,
+            )?,
+            .None => 0u32,
+        }
+        let cur = fx_cursor_new(fx.upload_buf.object, fx.upload_cap)?
+        (cur, fx_static_bytes)
+    }
+    session.fx = .Some(move fx)
+    res?
+}
+
+/// Encode all active Wave G6 + Wave G7 Phase A extended GPU passes between TBDR Resolve and Bloom.
+/// Returns `(active_hdr_texture, ran_hiz)`.
+priv fn fx_encode_all_passes(
+    mut session: AppleWorldPresenter,
+    command: floki_mtl.Object,
+    slice_offset: u64,
+    params: MetalWorldFrameParams,
+    ex: view MetalWorldFrameExtras,
+    mut cur: FxUploadCursor,
+    mut active_counter_mask: u32,
+) -> (floki_mtl.Object, bool) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let fx_slot = std.mem.replace(mut session.fx, .None)
+    let .Some(fx) = move fx_slot else { fail .Missing { at: .Buffer } }
+    let res: Result<(floki_mtl.Object, bool), floki_pass.MetalError> = try {
+        let active_hdr = session.targets.hdr_tex
+        let ran_hiz = false
+        if ex.needs_scene_depth() {
+            match session.resident {
+                .Some(res_cat) => fx_encode_scene_depth_norm(
+                    session, fx, command, res_cat, slice_offset,
+                )?,
+                .None => fail .Missing { at: .Geometry },
+            }
+        }
+        if ex.hiz_cull is .Some(hz) {
+            fx_encode_hiz_two_pass(
+                session, fx, command, mut cur, hz, params.frame_index,
+                mut active_counter_mask,
+            )?
+            ran_hiz = true
+        }
+        if ex.ddgi is .Some(dg) {
+            fx_encode_ddgi(
+                session, mut fx, command, mut cur, dg, params, active_hdr,
+                mut active_counter_mask,
+            )?
+        }
+        if ex.froxel is .Some(fr) {
+            fx_encode_froxel(
+                session, mut fx, command, mut cur, fr, params, active_hdr,
+                mut active_counter_mask,
+            )?
+        }
+        if ex.fluid is .Some(fl) {
+            let dst_hdr = if active_hdr == session.targets.hdr_tex {
+                session.targets.hdr_aux_tex
+            } else {
+                session.targets.hdr_tex
+            }
+            active_hdr = fx_encode_fluid_ssfr(
+                session, fx, command, mut cur, fl, params, active_hdr, dst_hdr,
+                mut active_counter_mask,
+            )?
+        }
+        match session.resident {
+            .Some(res_cat) => {
+                let alt_hdr = if active_hdr == session.targets.hdr_tex {
+                    session.targets.hdr_aux_tex
+                } else {
+                    session.targets.hdr_tex
+                }
+                active_hdr = fx_encode_vfx_2d_glass_gizmo(
+                    session, fx, command, res_cat, mut cur, slice_offset, params, ex,
+                    active_hdr, alt_hdr, mut active_counter_mask,
+                )?
+            },
+            .None => fail .Missing { at: .Geometry },
+        }
+        (active_hdr, ran_hiz)
+    }
+    session.fx = .Some(move fx)
+    res?
+}
+
+/// Calibrated hardware GPU counter and timestamp snapshot for one executed frame.
+priv struct PresentTimingSnapshot {
+    mach0: u64
+    cpu0: u64
+    gpu0: u64
+    cpu1: u64
+    gpu1: u64
+    gpu_time_ms: f64
+    counter_ticks: u64
+    pass_ticks: [u64; 12]
+}
+
+/// Assemble calibrated per-pass `MetalExtendedTelemetry` from hardware GPU counter samples.
+priv fn fx_build_extended_telemetry(
+    session: AppleWorldPresenter,
+    timing: PresentTimingSnapshot,
+    ran_hiz: bool,
+    fx_static_bytes: u32,
+    extras_opt: Option<view MetalWorldFrameExtras>,
+) -> MetalExtendedTelemetry needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let fluid_ticks = timing.pass_ticks[5] + timing.pass_ticks[6]
+    let fluid_ms = present_ticks_to_ms(session.timebase, timing, fluid_ticks).to_f32()
+    let ddgi_ms = present_ticks_to_ms(session.timebase, timing, timing.pass_ticks[3]).to_f32()
+    let froxel_ms = present_ticks_to_ms(session.timebase, timing, timing.pass_ticks[4]).to_f32()
+    let vfx_ms = present_ticks_to_ms(session.timebase, timing, timing.pass_ticks[9]).to_f32()
+    let hiz_ms = present_ticks_to_ms(session.timebase, timing, timing.pass_ticks[2]).to_f32()
+    let (hiz_p1, hiz_p2) = if ran_hiz {
+        match session.fx {
+            .Some(fx) => fx_read_hiz_counters(fx)?,
+            .None => (0u32, 0u32),
+        }
+    } else {
+        (0u32, 0u32)
+    }
+    let (froxel_d, hiz_mips, ddgi_iw, ddgi_vw) = match session.fx {
+        .Some(fx) => (fx.froxel_3d_depth, fx.hiz_mip_count, fx.ddgi_irrad_w, fx.ddgi_vis_w),
+        .None => (0u32, 0u32, 0u32, 0u32),
+    }
+    let (msdf_v, gizmo_v) = match extras_opt {
+        .Some(ex) => (ex.msdf_quads.len().to_u32(), ex.debug_gizmos.len().to_u32()),
+        .None => (0u32, 0u32),
+    }
+    MetalExtendedTelemetry {
+        fluid_ssfr_gpu_ms: fluid_ms,
+        ddgi_gpu_ms: ddgi_ms,
+        froxel_gpu_ms: froxel_ms,
+        vfx_trans_gpu_ms: vfx_ms,
+        hiz_cull_gpu_ms: hiz_ms,
+        hiz_pass1_draws: hiz_p1,
+        hiz_pass2_draws: hiz_p2,
+        froxel_3d_depth: froxel_d,
+        hiz_mip_count: hiz_mips,
+        ddgi_irrad_w: ddgi_iw,
+        ddgi_vis_w: ddgi_vw,
+        msdf_quad_verts: msdf_v,
+        gizmo_verts: gizmo_v,
+        fx_static_bytes,
+        memoryless_dram_bytes: session.targets.memoryless_dram_bytes,
+    }
+}

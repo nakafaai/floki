@@ -1,0 +1,380 @@
+/// Live Apple Silicon Metal 3.1 execution for optional scene depth/normal
+/// extraction (preserving 0 B DRAM memoryless primary TBDR attachments),
+/// `GpuVfxBatch` (wet roughness-override decals, alpha/additive particles,
+/// camera-facing ribbons), `Sprite2dBatch` / `Tilemap2dBatch` / `Light2dBatch`,
+/// world-space `DebugGizmo` line lists, and native-`present_extent` MSDF text.
+namespace floki_gpu
+
+priv fn fx_pack_vfx_uniforms(
+    scene_extent: floki_core.Extent,
+    params: MetalWorldFrameParams,
+    u: VfxPassUniforms,
+) -> Vec<u8> {
+    let aspect = (scene_extent.width.to_f64() / std.f64.max(scene_extent.height.to_f64(), 1.0)).to_f32()
+    let c = params.camera
+    let vp = metal_revz_perspective(c.pos, c.forward, c.up, c.tan_half_fov, aspect, c.near_plane, c.far_plane)
+    let inv_vp = metal_mat4_inverse(vp)
+    let out = Vec.with_capacity<u8>(192u64)
+    push_mat4_le(mut out, vp)
+    push_mat4_le(mut out, inv_vp)
+    push_vec4_le(mut out, u.camera_right[0], u.camera_right[1], u.camera_right[2], c.near_plane)
+    push_vec4_le(mut out, u.camera_up[0], u.camera_up[1], u.camera_up[2], u.time_s)
+    push_vec4_le(mut out, c.pos[0], c.pos[1], c.pos[2], u.soft_depth_bias)
+    push_f32_le(mut out, 1.0f32 / std.f32.max(scene_extent.width.to_f32(), 1.0f32))
+    push_f32_le(mut out, 1.0f32 / std.f32.max(scene_extent.height.to_f32(), 1.0f32))
+    out.push_u32_le(u.particle_count)
+    out.push_u32_le(u.decal_count)
+    out
+}
+
+priv fn fx_pack_sprite2d_uniforms(
+    scene_extent: floki_core.Extent,
+    light_n: u32,
+    occ_n: u32,
+    rad: Radiance2dCascadeParams,
+) -> Vec<u8> {
+    let w = scene_extent.width.to_f32()
+    let h = scene_extent.height.to_f32()
+    // Orthographic 2D camera mapping [0..w, 0..h] to NDC [-1..1, -1..1].
+    let ortho: [f32; 16] = [
+        2.0f32 / std.f32.max(w, 1.0f32), 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, -2.0f32 / std.f32.max(h, 1.0f32), 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        -1.0f32, 1.0f32, 0.0f32, 1.0f32,
+    ]
+    let out = Vec.with_capacity<u8>(176u64)
+    push_mat4_le(mut out, ortho)
+    out.push_u32_le(light_n)
+    out.push_u32_le(occ_n)
+    push_f32_le(mut out, 1.0f32 / std.f32.max(w, 1.0f32))
+    push_f32_le(mut out, 1.0f32 / std.f32.max(h, 1.0f32))
+    // Radiance2dCascadeParams (48 B)
+    push_f32_le(mut out, rad.world_origin[0])
+    push_f32_le(mut out, rad.world_origin[1])
+    push_f32_le(mut out, rad.pixel_size)
+    push_f32_le(mut out, rad.interval_0)
+    out.push_u32_le(rad.width)
+    out.push_u32_le(rad.height)
+    out.push_u32_le(rad.cascade_count)
+    out.push_u32_le(rad.base_rays)
+    push_f32_le(mut out, rad.ambient_rgb[0])
+    push_f32_le(mut out, rad.ambient_rgb[1])
+    push_f32_le(mut out, rad.ambient_rgb[2])
+    push_f32_le(mut out, rad.gi_strength)
+    // PixelPerfectViewport (48 B)
+    out.push_u32_le(scene_extent.width)
+    out.push_u32_le(scene_extent.height)
+    out.push_u32_le(scene_extent.width)
+    out.push_u32_le(scene_extent.height)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(scene_extent.width)
+    out.push_u32_le(scene_extent.height)
+    push_f32_le(mut out, 4.0f32)
+    push_f32_le(mut out, 1.0f32 / std.f32.max(w, 1.0f32))
+    push_f32_le(mut out, 1.0f32 / std.f32.max(h, 1.0f32))
+    out
+}
+
+priv fn fx_pack_msdf_ref(r: GpuMsdfAtlasRef) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(GPU_MSDF_ATLAS_REF_BYTES)
+    out.push_u32_le(r.atlas_id)
+    out.push_u32_le(r.texture_id)
+    out.push_u32_le(r.width_px)
+    out.push_u32_le(r.height_px)
+    push_f32_le(mut out, r.distance_range_px)
+    push_f32_le(mut out, r.em_size_px)
+    out.push_u32_le(r.flags)
+    push_f32_le(mut out, r.px_range_bias)
+    out
+}
+
+/// Optional helper render pass populating `scene_depth_d32f`, `scene_depth_r32f`,
+/// and `scene_normal_rgba8` strictly when extended passes need scene depth/normals.
+priv fn fx_encode_scene_depth_norm(
+    session: AppleWorldPresenter,
+    fx: view AppleFxState,
+    command: floki_mtl.Object,
+    resident: view ResidentCatalogBuffers,
+    base: u64,
+) needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let w = session.scene_extent.width.to_u64()
+    let h = session.scene_extent.height.to_u64()
+    let u = session.uniform_ring.object
+    let .Some(rp) = ApplePresentCalls.new_render_pass_desc(ApplePresentCalls.render_pass_class()) else {
+        fail .Missing { at: .Encoder }
+    }
+    let .Some(cats) = ApplePresentCalls.color_attachments(rp) else { fail .Missing { at: .Encoder } }
+    let .Some(ca0) = floki_mtl.Collection.item(cats, 0) else { fail .Missing { at: .Encoder } }
+    let .Some(ca1) = floki_mtl.Collection.item(cats, 1) else { fail .Missing { at: .Encoder } }
+    let .Some(da) = ApplePresentCalls.rp_depth_attachment(rp) else { fail .Missing { at: .Encoder } }
+
+    let zc = MtlClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 }
+    ApplePresentCalls.att_set_texture(ca0, fx.scene_depth_r32f)
+    ApplePresentCalls.att_set_load(ca0, MTL_LOAD_CLEAR)
+    ApplePresentCalls.att_set_store(ca0, MTL_STORE_STORE)
+    ApplePresentCalls.att_set_clear_color(ca0, move zc)
+
+    let nc = MtlClearColor { red: 0.5, green: 0.5, blue: 1.0, alpha: 1.0 }
+    ApplePresentCalls.att_set_texture(ca1, fx.scene_normal_rgba8)
+    ApplePresentCalls.att_set_load(ca1, MTL_LOAD_CLEAR)
+    ApplePresentCalls.att_set_store(ca1, MTL_STORE_STORE)
+    ApplePresentCalls.att_set_clear_color(ca1, move nc)
+
+    ApplePresentCalls.att_set_texture(da, fx.scene_depth_d32f)
+    ApplePresentCalls.att_set_load(da, MTL_LOAD_CLEAR)
+    ApplePresentCalls.att_set_store(da, MTL_STORE_STORE)
+    ApplePresentCalls.att_set_clear_depth(da, 0.0)
+
+    let .Some(enc) = ApplePresentCalls.render_encoder(command, rp) else {
+        fail .Missing { at: .Encoder }
+    }
+    defer floki_mtl.Metal.end(enc)
+    let vp = MtlViewport {
+        origin_x: 0.0, origin_y: 0.0, width: w.to_f64(), height: h.to_f64(), znear: 0.0, zfar: 1.0,
+    }
+    let sc = MtlScissorRect { x: 0, y: 0, width: w, height: h }
+    ApplePresentCalls.enc_set_viewport(enc, move vp)
+    ApplePresentCalls.enc_set_scissor(enc, move sc)
+    ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.scene_depth_norm)
+    ApplePresentCalls.enc_set_depth(enc, session.pipelines.depth_revz_write)
+    ApplePresentCalls.enc_set_cull(enc, MTL_CULL_BACK)
+    ApplePresentCalls.enc_set_winding(enc, MTL_WINDING_CCW)
+    ApplePresentCalls.enc_set_vertex_buf(enc, resident.vertex.object, 0, 0)
+    ApplePresentCalls.enc_set_vertex_buf(enc, resident.index.object, 0, 1)
+    ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_DRAWS, 2)
+    ApplePresentCalls.enc_set_vertex_buf(enc, resident.meshlet.object, 0, 3)
+    ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_FRAME_UNIFORMS, 4)
+    ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_RETRO_OPTICS, 6)
+    for mi in 0u64..resident.meshlet_tri_counts.len() {
+        let push = pack_push_u32x4(0u32, mi.to_u32(), 0u32, 0u32)
+        ApplePresentCalls.enc_set_vertex_bytes(enc, push, 16, 5)
+        ApplePresentCalls.enc_draw(
+            enc, MTL_PRIMITIVE_TRIANGLE, 0, resident.meshlet_tri_counts[mi].to_u64() * 3u64,
+        )
+    }
+}
+
+/// Encode `GpuVfxBatch` (wet decals, particles, ribbons), `Sprite2dBatch` /
+/// `Tilemap2dBatch` / `Light2dBatch`, Forward+ glass/hologram, and world-space
+/// `DebugGizmo` line lists directly onto the active HDR target (`Pass 9`).
+priv fn fx_encode_vfx_2d_glass_gizmo(
+    session: AppleWorldPresenter,
+    fx: view AppleFxState,
+    command: floki_mtl.Object,
+    resident: view ResidentCatalogBuffers,
+    mut cursor: FxUploadCursor,
+    base: u64,
+    params: MetalWorldFrameParams,
+    extras: view MetalWorldFrameExtras,
+    src_hdr: floki_mtl.Object,
+    alt_hdr: floki_mtl.Object,
+    mut active_counter_mask: u32,
+) -> floki_mtl.Object needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let has_vfx = extras.vfx.is_some()
+    let has_s2d = extras.sprites_2d.is_some() || extras.tilemap_2d.is_some() || extras.lights_2d.is_some()
+    let has_trans = extras.transparent.is_some()
+    let has_gizmo = extras.debug_gizmos.len() >= 2u64
+    if !has_vfx && !has_s2d && !has_trans && !has_gizmo { return src_hdr }
+
+    let w = session.scene_extent.width.to_u64()
+    let h = session.scene_extent.height.to_u64()
+    let ub = fx.upload_buf.object
+
+    // If Forward+ glass samples opaque HDR, copy src_hdr -> alt_hdr first so glass reads src_hdr cleanly.
+    let target_hdr = src_hdr
+    if has_trans {
+        let .Some(cenc) = floki_mtl.RayMetal.compute_encoder(command) else {
+            fail .Missing { at: .Encoder }
+        }
+        defer floki_mtl.Metal.end(cenc)
+        floki_mtl.RayMetal.bind_pipeline(cenc, fx.pipes.hdr_copy)
+        floki_mtl.Textures.bind_texture(cenc, src_hdr, 0)
+        floki_mtl.Textures.bind_texture(cenc, alt_hdr, 1)
+        present_dispatch_2d(cenc, w, h)
+        target_hdr = alt_hdr
+    }
+
+    // Optional 2D Radiance Cascades compute pass before sprite/tile composite.
+    let s2d_u_off: u64 = 0u64
+    if has_s2d {
+        let (light_n, occ_n, rad) = match extras.lights_2d {
+            .Some(lb) => (
+                lb.lights.len().to_u32(),
+                lb.occluders.len().to_u32(),
+                Radiance2dCascadeParams {
+                    width: std.num.min(lb.radiance.width, 64u32),
+                    height: std.num.min(lb.radiance.height, 64u32),
+                    ..lb.radiance
+                },
+            ),
+            .None => (0u32, 0u32, Radiance2dCascadeParams { width: 64u32, height: 64u32 }),
+        }
+        s2d_u_off = fx_cursor_write_bytes(
+            mut cursor, fx_pack_sprite2d_uniforms(session.scene_extent, light_n, occ_n, rad).view_of(),
+        )?
+        if extras.lights_2d is .Some(lb) {
+            let occ_off = fx_cursor_write_slice(mut cursor, lb.occluders.view_of(), OCCLUDER_SEGMENT2D_BYTES)?
+            let .Some(cenc) = floki_mtl.RayMetal.compute_encoder(command) else {
+                fail .Missing { at: .Encoder }
+            }
+            defer floki_mtl.Metal.end(cenc)
+            floki_mtl.RayMetal.bind_pipeline(cenc, fx.pipes.light2d_radiance)
+            floki_mtl.RayMetal.bind_buffer(cenc, ub, s2d_u_off, 0)
+            floki_mtl.RayMetal.bind_buffer(cenc, ub, occ_off, 1)
+            floki_mtl.Textures.bind_texture(cenc, fx.sprite2d_rad_tex, 0)
+            let rw = std.num.max(1u64, std.num.min(lb.radiance.width.to_u64(), 64u64))
+            let rh = std.num.max(1u64, std.num.min(lb.radiance.height.to_u64(), 64u64))
+            present_dispatch_2d(cenc, rw, rh)
+        }
+    }
+
+    // Render pass loading target_hdr and overlaying decals, glass, particles, ribbons, sprites, and gizmos.
+    let .Some(rp) = ApplePresentCalls.new_render_pass_desc(ApplePresentCalls.render_pass_class()) else {
+        fail .Missing { at: .Encoder }
+    }
+    let .Some(cats) = ApplePresentCalls.color_attachments(rp) else { fail .Missing { at: .Encoder } }
+    let .Some(ca0) = floki_mtl.Collection.item(cats, 0) else { fail .Missing { at: .Encoder } }
+    ApplePresentCalls.att_set_texture(ca0, target_hdr)
+    ApplePresentCalls.att_set_load(ca0, MTL_LOAD_LOAD)
+    ApplePresentCalls.att_set_store(ca0, MTL_STORE_STORE)
+    present_attach_render_counters(rp, session.counter_sampler, 9, false)
+    active_counter_mask = active_counter_mask | (1u32 << 9u32)
+
+    let .Some(enc) = ApplePresentCalls.render_encoder(command, rp) else {
+        fail .Missing { at: .Encoder }
+    }
+    defer floki_mtl.Metal.end(enc)
+    let vp = MtlViewport {
+        origin_x: 0.0, origin_y: 0.0, width: w.to_f64(), height: h.to_f64(), znear: 0.0, zfar: 1.0,
+    }
+    let sc = MtlScissorRect { x: 0, y: 0, width: w, height: h }
+    ApplePresentCalls.enc_set_viewport(enc, move vp)
+    ApplePresentCalls.enc_set_scissor(enc, move sc)
+    ApplePresentCalls.enc_set_cull(enc, MTL_CULL_NONE)
+
+    // 1. GpuVfxBatch: oriented-box wet decals -> alpha/additive particles -> ribbons.
+    if extras.vfx is .Some(vb) {
+        let vfx_u_off = fx_cursor_write_bytes(mut cursor, fx_pack_vfx_uniforms(session.scene_extent, params, vb.uniforms).view_of())?
+        if !vb.decals.is_empty() {
+            let dec_off = fx_cursor_write_slice(mut cursor, vb.decals.view_of(), VFX_DECAL_INSTANCE_BYTES)?
+            ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.vfx_decal)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, dec_off, 1)
+            ApplePresentCalls.enc_set_fragment_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_fragment_buf(enc, ub, dec_off, 1)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.white_tex, 0)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.scene_depth_d32f, 1)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.scene_normal_rgba8, 2)
+            ApplePresentCalls.enc_draw_indexed(
+                enc, MTL_PRIMITIVE_TRIANGLE, 36, MTL_INDEX_UINT32,
+                fx.cube_indices.object, 0, vb.decals.len(),
+            )
+        }
+        if !vb.particles_alpha.is_empty() {
+            let pa_off = fx_cursor_write_slice(mut cursor, vb.particles_alpha.view_of(), VFX_PARTICLE_INSTANCE_BYTES)?
+            ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.vfx_particle_alpha)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, pa_off, 1)
+            ApplePresentCalls.enc_set_fragment_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.white_tex, 0)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.scene_depth_d32f, 1)
+            ApplePresentCalls.enc_draw_indexed(
+                enc, MTL_PRIMITIVE_TRIANGLE, 6, MTL_INDEX_UINT32,
+                fx.quad_indices.object, 0, vb.particles_alpha.len(),
+            )
+        }
+        if !vb.particles_additive.is_empty() {
+            let pad_off = fx_cursor_write_slice(mut cursor, vb.particles_additive.view_of(), VFX_PARTICLE_INSTANCE_BYTES)?
+            ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.vfx_particle_add)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, pad_off, 1)
+            ApplePresentCalls.enc_set_fragment_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.white_tex, 0)
+            ApplePresentCalls.enc_set_fragment_tex(enc, fx.scene_depth_d32f, 1)
+            ApplePresentCalls.enc_draw_indexed(
+                enc, MTL_PRIMITIVE_TRIANGLE, 6, MTL_INDEX_UINT32,
+                fx.quad_indices.object, 0, vb.particles_additive.len(),
+            )
+        }
+        if !vb.ribbon_vertices.is_empty() && vb.ribbon_indices.len() >= 3u64 {
+            let rv_off = fx_cursor_write_slice(mut cursor, vb.ribbon_vertices.view_of(), VFX_RIBBON_VERTEX_BYTES)?
+            let ri_off = fx_cursor_write_slice(mut cursor, vb.ribbon_indices.view_of(), 4u64)?
+            ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.vfx_ribbon)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, vfx_u_off, 0)
+            ApplePresentCalls.enc_set_vertex_buf(enc, ub, rv_off, 1)
+            ApplePresentCalls.enc_draw_indexed(
+                enc, MTL_PRIMITIVE_TRIANGLE, vb.ribbon_indices.len(), MTL_INDEX_UINT32,
+                ub, ri_off, 1,
+            )
+        }
+    }
+
+    // 2. Forward+ Snell Refractive Glass & Holograms reading src_hdr + scene_depth_d32f.
+    if extras.transparent is .Some(tr) {
+        fx_encode_transparent_draws(
+            session, fx, enc, mut cursor, params, tr, src_hdr,
+        )?
+    }
+
+    // 3. Sprite2dBatch & Tilemap2dBatch.
+    let s2d_tex = if !resident.textures.is_empty() { resident.textures[0] } else { fx.white_tex }
+    if extras.tilemap_2d is .Some(tb) && !tb.emitted_tiles.is_empty() {
+        let t_off = fx_cursor_write_slice(mut cursor, tb.emitted_tiles.view_of(), TILE2D_INSTANCE_BYTES)?
+        ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.tilemap2d)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, s2d_u_off, 0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, t_off, 1)
+        ApplePresentCalls.enc_set_fragment_tex(enc, s2d_tex, 0)
+        ApplePresentCalls.enc_draw_indexed(
+            enc, MTL_PRIMITIVE_TRIANGLE, 6, MTL_INDEX_UINT32,
+            fx.quad_indices.object, 0, tb.emitted_tiles.len(),
+        )
+    }
+    if extras.sprites_2d is .Some(sb) && !sb.sorted_instances.is_empty() {
+        let sp_off = fx_cursor_write_slice(mut cursor, sb.sorted_instances.view_of(), SPRITE2D_INSTANCE_BYTES)?
+        ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.sprite2d)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, s2d_u_off, 0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, sp_off, 1)
+        ApplePresentCalls.enc_set_fragment_buf(enc, ub, s2d_u_off, 0)
+        ApplePresentCalls.enc_set_fragment_tex(enc, s2d_tex, 0)
+        ApplePresentCalls.enc_draw_indexed(
+            enc, MTL_PRIMITIVE_TRIANGLE, 6, MTL_INDEX_UINT32,
+            fx.quad_indices.object, 0, sb.sorted_instances.len(),
+        )
+    }
+
+    // 4. World-space 3D DebugGizmo line list (`MTL_PRIMITIVE_LINE = 1`).
+    if has_gizmo {
+        let line_verts = (extras.debug_gizmos.len() / 2u64) * 2u64
+        let g_off = fx_cursor_write_slice(mut cursor, extras.debug_gizmos.view_of(), GPU_DEBUG_GIZMO_VERTEX_BYTES)?
+        ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.debug_gizmo)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, g_off, 0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, session.uniform_ring.object, base + RING_OFF_FRAME_UNIFORMS, 1)
+        ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_LINE, 0, line_verts)
+    }
+    target_hdr
+}
+
+/// Encode native-`present_extent` Chlumsky MSDF anti-aliased glyph quads inside
+/// the final Post-Present render encoder (strictly above upscaled 3D / retro passes).
+priv fn fx_encode_msdf_hud(
+    fx: view AppleFxState,
+    enc: floki_mtl.Object,
+    mut cursor: FxUploadCursor,
+    quads: [AppleMsdfQuadVertex],
+) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if quads.len() < 3u64 { return }
+    let tex = match fx.msdf_tex {
+        .Some(t) => t,
+        .None => fx.white_tex,
+    }
+    let v_off = fx_cursor_write_slice(mut cursor, quads, 32u64)?
+    let ref_off = fx_cursor_write_bytes(mut cursor, fx_pack_msdf_ref(fx.msdf_atlas_ref).view_of())?
+    let ub = fx.upload_buf.object
+    ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.msdf_hud)
+    ApplePresentCalls.enc_set_vertex_buf(enc, ub, v_off, 0)
+    ApplePresentCalls.enc_set_fragment_buf(enc, ub, ref_off, 0)
+    ApplePresentCalls.enc_set_fragment_tex(enc, tex, 0)
+    ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_TRIANGLE, 0, quads.len())
+}
