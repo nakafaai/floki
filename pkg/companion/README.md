@@ -53,7 +53,7 @@ Run [`serve_hub`](listener.blood) with a trusted `PictureSource`, `motion: true`
 
 [`resident/bridge.blood`](resident/bridge.blood), `params.blood`, `timeline.blood`, and `watch.blood` wire warm preview state into `Hub` without touching HTTP framing, loopback transport, or depending on `floki_film_host`:
 
-- `Hub.attach_resident` binds camera (`target_x/y/z`, yaw/pitch/eye), lighting, exposure, grade, pose, and cache telemetry (`bvh_rebuilds`, `rig_rebuilds`, `world_reloads`) across all parts of a multipart `WorldManifest` plus BLAKE3 watched paths.
+- `Hub.attach_resident` binds camera (`target_x/y/z`, yaw/pitch/eye), lighting, exposure, grade, pose, and cache telemetry (`bvh_rebuilds`, `rig_rebuilds`, `world_reloads`) across all parts of a multipart `WorldManifest` plus BLAKE3 watched paths. `state_digest` hashes the canonical unversioned `"companion.resident|"` domain seed.
 - Authorized `Reviewer` `POST /v1/s/{session}/control` ops (`resident_set`, `resident_scrub`, `resident_snapshot`, `resident_restore`, `seek`) and `resident_status` emit `resident_patch`/`scrub`/`restore`/`reload`/`frame` SSE events; invalid batches or watched files roll back atomically with a `fix` hint.
 - `Hub.accept_resident_frame` enforces `OutstandingFrameRequest` identity, 64-hex SHA-256 `frame_digest`, extents/samples, and monotonic `displayed_revision`. Under `DeviceLease`, mutating ops, frame acceptance, and watch polling require preview admission; suspension retires the epoch without discarding warm state.
 

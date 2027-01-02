@@ -1,0 +1,536 @@
+/// Concrete Windows Direct3D 12 / DXR 1.1 / NVENC / WASAPI layers implementing
+/// `floki_film_pass.FilmInkDevice`, `floki_film_pass.FilmRooflineDevice`, and
+/// `floki_film_pass.FilmPassDevice` over `FilmGpuSession`, `FilmCustomPassCache`,
+/// and `FilmNvencRing`. Every Windows FFI path is guarded by `std.os.target() is .Windows`
+/// so Linux and macOS builds compile cleanly with zero unguarded FFI.
+namespace floki_film_gpu
+
+priv const WIN_AUDIO_RATE: u32 = 48_000u32
+priv const WIN_AUDIO_PACKET_FLOATS: u64 = 9600u64
+
+/// Map a `floki_gpu.GpuError` into the shared `floki_film_pass.InkError` surface.
+priv fn win_live_map_gpu_error(err: floki_gpu.GpuError) -> floki_film_pass.InkError {
+    match err {
+        .Unavailable => .Driver { code: -1i32 },
+        .OverBudget => .Driver { code: -2i32 },
+        .Driver { code } => .Driver { code },
+    }
+}
+
+/// Validate and normalize interleaved float32 PCM into bounded 48 kHz stereo
+/// float32 samples in `[-1.0, 1.0]` for Windows WASAPI shared-mode playback.
+priv fn win_live_prepare_audio_stereo(pcm: floki_film_pass.InkAudioPcm) -> Vec<f32>
+    fails { floki_film_pass.InkError } {
+    floki_film_pass.validate_audio_pcm(pcm)?
+    if pcm.channels != 1u32 && pcm.channels != 2u32 { fail .Scene }
+    for sample in pcm.samples {
+        if !(std.f32.abs(sample) <= 1.0f32) { fail .Scene }
+    }
+    if pcm.samples.is_empty() { return [] }
+    let ch = pcm.channels.to_u64()
+    let in_frames = pcm.samples.len() / ch
+    if pcm.sample_rate == WIN_AUDIO_RATE && pcm.channels == 2u32 {
+        return pcm.samples.clone()
+    }
+    if pcm.sample_rate == WIN_AUDIO_RATE && pcm.channels == 1u32 {
+        let out = Vec.with_capacity<f32>(in_frames * 2u64)
+        for i in 0u64..in_frames {
+            let s = pcm.samples[i]
+            out.push(s)
+            out.push(s)
+        }
+        return out
+    }
+    let ratio = pcm.sample_rate.to_f64() / WIN_AUDIO_RATE.to_f64()
+    let out_frames = std.num.max(
+        1u64,
+        std.f64.ceil(in_frames.to_f64() * WIN_AUDIO_RATE.to_f64() / pcm.sample_rate.to_f64()).to_u64(),
+    )
+    let out = Vec.with_capacity<f32>(out_frames * 2u64)
+    let last_frame = in_frames - 1u64
+    for i in 0u64..out_frames {
+        let src_pos = i.to_f64() * ratio
+        let idx0 = std.num.min(std.f64.floor(src_pos).to_u64(), last_frame)
+        let idx1 = std.num.min(idx0 + 1u64, last_frame)
+        let frac = (src_pos - idx0.to_f64()).to_f32()
+        let l0 = pcm.samples[idx0 * ch]
+        let l1 = pcm.samples[idx1 * ch]
+        let r0 = if ch == 2u64 { pcm.samples[idx0 * ch + 1u64] } else { l0 }
+        let r1 = if ch == 2u64 { pcm.samples[idx1 * ch + 1u64] } else { l1 }
+        out.push(std.f32.clamp(l0 + (l1 - l0) * frac, -1.0f32, 1.0f32))
+        out.push(std.f32.clamp(r0 + (r1 - r0) * frac, -1.0f32, 1.0f32))
+    }
+    out
+}
+
+/// Build an `F1InkRaster` stage record from measured D3D12 `DeviceTiming`.
+priv fn win_live_f1_stage(
+    width: u32, height: u32, timing: DeviceTiming, readback_bytes: u64,
+) -> floki_film_pass.StageTelemetry {
+    floki_film_pass.StageTelemetry {
+        stage: .F1InkRaster,
+        label: "d3d12_ink_raster",
+        gpu_ns: timing.gpu_ns,
+        submit_ns: timing.submit_ns,
+        wait_ns: timing.wait_ns,
+        pcie_upload_bytes: 0u64,
+        pcie_readback_bytes: readback_bytes,
+        vram_read_bytes: 0u64,
+        vram_write_bytes: width.to_u64() * height.to_u64() * 4u64,
+        dispatches: timing.commands,
+        pso_compiles: 0u64,
+    }
+}
+
+/// Assemble a Windows RTX 4070 Ti `FrameRooflineReport` from session and encoder stages.
+priv fn win_live_build_roofline(
+    width: u32,
+    height: u32,
+    direct_encode: bool,
+    cpu_rgba_readback_bytes: u64,
+    session_stages: [floki_film_pass.StageTelemetry],
+    ring_stages: [floki_film_pass.StageTelemetry],
+) -> floki_film_pass.FrameRooflineReport {
+    let stages: Vec<floki_film_pass.StageTelemetry> =
+        Vec.with_capacity<floki_film_pass.StageTelemetry>(session_stages.len() + ring_stages.len())
+    for s in session_stages { stages.push(s.clone()) }
+    for s in ring_stages { stages.push(s.clone()) }
+    floki_film_pass.FrameRooflineReport {
+        hardware: floki_film_pass.HardwareRoofline.rtx_4070_ti(),
+        width,
+        height,
+        direct_encode,
+        cpu_rgba_readback_bytes,
+        stages: move stages,
+    }
+}
+
+/// One live Windows F1-F5 session owned inside `FilmInkDeviceWindows`.
+priv linear struct WinLiveSession {
+    priv id: u64
+    priv config: floki_film_pass.InkSessionConfig
+    priv session: FilmGpuSession
+    priv custom: FilmCustomPassCache
+    priv encoder: Option<FilmNvencRing>
+    priv timing_active: bool = false
+    priv direct_encode: bool = false
+    priv cpu_rgba_readback_bytes: u64 = 0u64
+    priv stages: Vec<floki_film_pass.StageTelemetry> = []
+}
+
+/// Linear session registry guarded by a `Shared<Mutex<...>>` on the `provide` frame.
+priv linear struct WinFilmSessionTable {
+    priv next_id: u64 = 1u64
+    priv active: Vec<WinLiveSession>
+}
+
+/// Close a live session in strict reverse ownership order (`encoder -> custom -> session`),
+/// propagating the first drain or teardown error while releasing remaining resources.
+priv fn win_live_session_close_checked(move entry: WinLiveSession) -> ()
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    let WinLiveSession {
+        id: _, config: _, session, custom, encoder, timing_active: _,
+        direct_encode: _, cpu_rgba_readback_bytes: _, stages: _,
+    } = move entry
+    let first_err: Option<floki_film_pass.InkError> = .None
+    if move encoder is .Some(ring) {
+        if (try FilmNvencRing.close_checked(move ring)) is .Err(err) {
+            first_err = .Some(err)
+        }
+    }
+    FilmCustomPassCache.close(move custom)
+    if (try FilmGpuSession.close_checked(move session)) is .Err(err) {
+        if first_err.is_none() { first_err = .Some(win_live_map_gpu_error(err)) }
+    }
+    if first_err is .Some(err) { fail err }
+}
+
+priv fn win_live_session_close(move entry: WinLiveSession) needs { std.Unsafe, FilmGpuHost } {
+    win_live_session_close_checked(move entry) ?? ()
+}
+
+priv fn win_table_new() -> std.sync.Shared<std.sync.Mutex<WinFilmSessionTable>> {
+    std.sync.Shared.new_mutex<WinFilmSessionTable>(WinFilmSessionTable {
+        next_id: 1u64,
+        active: std.Vec.new_linear<WinLiveSession>(),
+    })
+}
+
+priv fn win_table_drop(move slot: std.sync.Shared<std.sync.Mutex<WinFilmSessionTable>>)
+    needs { std.Unsafe, FilmGpuHost } {
+    std.sync.Shared.release_mutex_with<WinFilmSessionTable>(move slot, { move table =>
+        let WinFilmSessionTable { next_id: _, active } = move table
+        std.Vec.drain_with<WinLiveSession>(move active, { move entry =>
+            win_live_session_close(move entry)
+        })
+    })
+}
+
+priv fn win_table_insert(
+    slot: view std.sync.Shared<std.sync.Mutex<WinFilmSessionTable>>, move entry: WinLiveSession,
+) -> u64 {
+    std.sync.Shared.with_mutex(slot, { mut table =>
+        let issued = table.next_id
+        table.next_id += 1u64
+        entry.id = issued
+        std.Vec.push_linear<WinLiveSession>(mut table.active, move entry)
+        issued
+    })
+}
+
+priv fn win_table_put_back(
+    slot: view std.sync.Shared<std.sync.Mutex<WinFilmSessionTable>>, move entry: WinLiveSession,
+) {
+    std.sync.Shared.with_mutex(slot, { mut table =>
+        std.Vec.push_linear<WinLiveSession>(mut table.active, move entry)
+    })
+}
+
+priv fn win_table_take(
+    slot: view std.sync.Shared<std.sync.Mutex<WinFilmSessionTable>>, target_id: u64,
+) -> Option<WinLiveSession> needs { std.Unsafe, FilmGpuHost } {
+    std.sync.Shared.with_mutex(slot, { mut table =>
+        let found: Option<WinLiveSession> = .None
+        let rest = std.Vec.new_linear<WinLiveSession>()
+        while !std.Vec.is_empty_linear<WinLiveSession>(table.active) {
+            let .Ok(item) = try std.Vec.pop_linear<WinLiveSession>(mut table.active) else { break }
+            if item.id == target_id && found.is_none() {
+                let prev = std.mem.replace<Option<WinLiveSession>>(mut found, .Some(move item))
+                if move prev is .Some(dup) { win_live_session_close(move dup) }
+            } else {
+                std.Vec.push_linear<WinLiveSession>(mut rest, move item)
+            }
+        }
+        while !std.Vec.is_empty_linear<WinLiveSession>(rest) {
+            let .Ok(item) = try std.Vec.pop_linear<WinLiveSession>(mut rest) else { break }
+            std.Vec.push_linear<WinLiveSession>(mut table.active, move item)
+        }
+        std.Vec.drain_with<WinLiveSession>(move rest, { move leftover =>
+            win_live_session_close(move leftover)
+        })
+        move found
+    })
+}
+
+priv fn win_live_encode_resident_entry(
+    mut entry: WinLiveSession, request: floki_film_pass.InkEncodeRequest,
+) -> Option<floki_film_pass.InkEncodedUnit>
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    if entry.config.mode != .Video { fail .Scene }
+    floki_film_pass.validate_encode_request(request)?
+    let existing = std.mem.replace<Option<FilmNvencRing>>(mut entry.encoder, .None)
+    let ring = match move existing {
+        .Some(r) => move r,
+        .None => FilmNvencRing.open(entry.session, NvencRingConfig {
+            width: entry.config.width,
+            height: entry.config.height,
+            fps: request.fps,
+            gop: request.fps,
+            signal: entry.config.signal,
+            ring_depth: NVENC_RING_DEFAULT_SLOTS,
+        })?,
+    }
+    let encoded = try ring.encode_resident(mut entry.session, mut entry.custom, request)
+    let prev = std.mem.replace<Option<FilmNvencRing>>(mut entry.encoder, .Some(move ring))
+    if move prev is .Some(stale) { FilmNvencRing.close(move stale) }
+    let unit = encoded?
+    entry.direct_encode = true
+    move unit
+}
+
+priv fn win_live_flush_entry(mut entry: WinLiveSession) -> Option<floki_film_pass.InkEncodedUnit>
+    needs { std.Unsafe, FilmGpuHost } fails { floki_film_pass.InkError } {
+    if entry.config.mode != .Video { fail .Scene }
+    let existing = std.mem.replace<Option<FilmNvencRing>>(mut entry.encoder, .None)
+    let .Some(ring) = move existing else { return .None }
+    let flushed = try ring.flush_next()
+    let prev = std.mem.replace<Option<FilmNvencRing>>(mut entry.encoder, .Some(move ring))
+    if move prev is .Some(stale) { FilmNvencRing.close(move stale) }
+    flushed?
+}
+
+priv fn win_live_roofline_entry(entry: WinLiveSession) -> floki_film_pass.FrameRooflineReport
+    fails { floki_film_pass.InkError } {
+    let ring_stages: Vec<floki_film_pass.StageTelemetry> = match entry.encoder {
+        .Some(ring) => ring.roofline_stages(),
+        .None => [],
+    }
+    if !entry.timing_active && entry.stages.is_empty() && ring_stages.is_empty() {
+        fail .Driver { code: -65i32 }
+    }
+    win_live_build_roofline(
+        entry.config.width,
+        entry.config.height,
+        entry.direct_encode,
+        entry.cpu_rgba_readback_bytes,
+        entry.stages.view_of(),
+        ring_stages.view_of(),
+    )
+}
+
+/// Concrete Windows Direct3D 12 / DXR 1.1 / NVENC / WASAPI provider implementing
+/// both `floki_film_pass.FilmInkDevice` and `floki_film_pass.FilmRooflineDevice`.
+/// Unclosed sessions are drained and released deterministically when the `provide`
+/// scope exits.
+pub layer FilmInkDeviceWindows: floki_film_pass.FilmInkDevice, floki_film_pass.FilmRooflineDevice needs {
+    std.Unsafe,
+    FilmGpuHost,
+    floki_gpu.DxProbeWindows,
+    floki_gpu.DxComCalls,
+    floki_gpu.DesktopAudioCalls,
+    floki_gpu.AppleAudioCalls,
+} {
+    let table: std.sync.Shared<std.sync.Mutex<WinFilmSessionTable>> = win_table_new()
+    defer win_table_drop(move table)
+
+    fn open(config: floki_film_pass.InkSessionConfig) -> floki_film_pass.InkSessionId
+        fails { floki_film_pass.InkError } {
+        floki_film_pass.validate_session_config(config)?
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let session = FilmGpuSession.open(.D3D12Nvenc, config.width, config.height) catch {
+            err => fail win_live_map_gpu_error(err),
+        }
+        let id = win_table_insert(table, WinLiveSession {
+            id: 0u64,
+            config,
+            session: move session,
+            custom: FilmCustomPassCache.new(),
+            encoder: .None,
+        })
+        floki_film_pass.InkSessionId { raw: id }
+    }
+
+    fn close(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        win_live_session_close_checked(move entry)?
+    }
+
+    fn render_frame(
+        id: floki_film_pass.InkSessionId,
+        target: floki_film_pass.InkFrameTarget,
+        scene: floki_ink.CompiledScene,
+        geometry: Option<floki_visibility.Vis3dScene>,
+        mut dst: [u8],
+        feeds: [floki_film_pass.CameraFeed],
+    ) -> Option<floki_film_pass.InkEvidence> fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try {
+            let ev = entry.session.render_ink_frame(scene, geometry, mut dst, target.probe, feeds) catch {
+                err => fail win_live_map_gpu_error(err),
+            }
+            entry.cpu_rgba_readback_bytes += dst.len()
+            if entry.timing_active {
+                if (try entry.session.device_timing()) is .Ok(dt) {
+                    entry.stages.push(win_live_f1_stage(entry.config.width, entry.config.height, dt, dst.len()))
+                }
+            }
+            move ev
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn submit_scene(id: floki_film_pass.InkSessionId, scene: floki_ink.CompiledScene) -> ()
+        fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try {
+            entry.session.submit_ink_scene(scene) catch { err => fail win_live_map_gpu_error(err) }
+            if entry.timing_active {
+                if (try entry.session.device_timing()) is .Ok(dt) {
+                    entry.stages.push(win_live_f1_stage(entry.config.width, entry.config.height, dt, 0u64))
+                }
+            }
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn readback_rgba(id: floki_film_pass.InkSessionId, mut dst: [u8]) -> ()
+        fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try {
+            entry.session.readback_rgba(mut dst) catch { err => fail win_live_map_gpu_error(err) }
+            entry.cpu_rgba_readback_bytes += dst.len()
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn begin_timing(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try {
+            entry.session.begin_timing() catch { err => fail win_live_map_gpu_error(err) }
+            entry.timing_active = true
+            entry.direct_encode = false
+            entry.cpu_rgba_readback_bytes = 0u64
+            entry.stages = []
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn device_timing(id: floki_film_pass.InkSessionId) -> floki_film_pass.InkDeviceTiming
+        fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try {
+            let dt = entry.session.device_timing() catch { err => fail win_live_map_gpu_error(err) }
+            floki_film_pass.InkDeviceTiming {
+                gpu_ns: dt.gpu_ns,
+                submit_ns: dt.submit_ns,
+                wait_ns: dt.wait_ns,
+                readback_ns: dt.readback_ns,
+                commands: dt.commands,
+            }
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn dispatch_custom(
+        id: floki_film_pass.InkSessionId, request: floki_film_pass.CustomDispatchRequest,
+    ) -> floki_film_pass.CustomPassResult fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try {
+            let out = entry.session.dispatch_custom_pass(mut entry.custom, request) catch {
+                err => fail win_live_map_gpu_error(err),
+            }
+            for t in out.telemetry { entry.stages.push(t.clone()) }
+            move out
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn encode_scene_async(
+        id: floki_film_pass.InkSessionId,
+        scene: floki_ink.CompiledScene,
+        request: floki_film_pass.InkEncodeRequest,
+    ) -> Option<floki_film_pass.InkEncodedUnit> fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res: Result<Option<floki_film_pass.InkEncodedUnit>, floki_film_pass.InkError> = try {
+            if entry.config.mode != .Video { fail .Scene }
+            entry.session.submit_ink_scene(scene) catch { err => fail win_live_map_gpu_error(err) }
+            if entry.timing_active {
+                if (try entry.session.device_timing()) is .Ok(dt) {
+                    entry.stages.push(win_live_f1_stage(entry.config.width, entry.config.height, dt, 0u64))
+                }
+            }
+            win_live_encode_resident_entry(mut entry, request)?
+        }
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn encode_resident_async(
+        id: floki_film_pass.InkSessionId, request: floki_film_pass.InkEncodeRequest,
+    ) -> Option<floki_film_pass.InkEncodedUnit> fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try win_live_encode_resident_entry(mut entry, request)
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn flush_async(id: floki_film_pass.InkSessionId) -> Option<floki_film_pass.InkEncodedUnit>
+        fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try win_live_flush_entry(mut entry)
+        win_table_put_back(table, move entry)
+        res?
+    }
+
+    fn play_audio(pcm: floki_film_pass.InkAudioPcm) -> () fails { floki_film_pass.InkError } {
+        let stereo = win_live_prepare_audio_stereo(pcm)?
+        if stereo.is_empty() { return }
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let view_pcm = stereo.view_of()
+        let played = try floki_gpu.with_desktop_audio(.Local, true, { mut audio =>
+            let pos = 0u64
+            while pos < view_pcm.len() {
+                let end = std.num.min(pos + WIN_AUDIO_PACKET_FLOATS, view_pcm.len())
+                audio.submit(view_pcm[pos..end])?
+                pos = end
+            }
+        })
+        if played.is_err() { fail .Driver { code: -97i32 } }
+    }
+
+    fn frame_roofline(id: floki_film_pass.InkSessionId) -> floki_film_pass.FrameRooflineReport
+        fails { floki_film_pass.InkError } {
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let .Some(entry) = win_table_take(table, id.raw) else { fail .Driver { code: -1i32 } }
+        let res = try win_live_roofline_entry(entry)
+        win_table_put_back(table, move entry)
+        res?
+    }
+}
+
+/// Persistent lazy compute session owned by `FilmPassDeviceWindows`.
+priv linear struct WinPassState {
+    priv session: FilmGpuSession
+    priv custom: FilmCustomPassCache
+}
+
+priv fn win_pass_state_close(move st: WinPassState) needs { std.Unsafe, FilmGpuHost } {
+    let WinPassState { session, custom } = move st
+    FilmCustomPassCache.close(move custom)
+    FilmGpuSession.close(move session)
+}
+
+priv fn win_pass_state_new() -> std.sync.Shared<std.sync.Mutex<Option<WinPassState>>> {
+    std.sync.Shared.new_mutex<Option<WinPassState>>(.None)
+}
+
+priv fn win_pass_state_drop(move slot: std.sync.Shared<std.sync.Mutex<Option<WinPassState>>>)
+    needs { std.Unsafe, FilmGpuHost } {
+    std.sync.Shared.release_mutex_with<Option<WinPassState>>(move slot, { move opt =>
+        if move opt is .Some(st) { win_pass_state_close(move st) }
+    })
+}
+
+/// Concrete Windows Direct3D 12 provider for stateless buffer-to-buffer F5 show
+/// compute shaders (`weather.blood`). Lazily opens a minimal 2x2 compute device
+/// on first dispatch and reuses compiled PSOs and growable buffers across calls.
+pub layer FilmPassDeviceWindows: floki_film_pass.FilmPassDevice needs { std.Unsafe, FilmGpuHost } {
+    let state: std.sync.Shared<std.sync.Mutex<Option<WinPassState>>> = win_pass_state_new()
+    defer win_pass_state_drop(move state)
+
+    fn dispatch(request: floki_film_pass.CustomDispatchRequest) -> floki_film_pass.CustomPassResult
+        fails { floki_film_pass.InkError } {
+        floki_film_pass.validate_dispatch(request) catch {
+            err => fail floki_film_pass.custom_pass_ink_error(err),
+        }
+        if request.uses_resident_surface() { fail .Scene }
+        if !(std.os.target() is .Windows) { fail .Driver { code: -1i32 } }
+        let taken = std.sync.Shared.with_mutex(state, { mut opt =>
+            std.mem.replace<Option<WinPassState>>(mut opt, .None)
+        })
+        let pass_st = match move taken {
+            .Some(existing) => move existing,
+            .None => {
+                let session = FilmGpuSession.open(.D3D12Nvenc, 2u32, 2u32) catch {
+                    err => fail win_live_map_gpu_error(err),
+                }
+                WinPassState { session: move session, custom: FilmCustomPassCache.new() }
+            },
+        }
+        let res = try pass_st.session.dispatch_custom_pass(mut pass_st.custom, request)
+        let replaced = std.sync.Shared.with_mutex(state, { mut opt =>
+            std.mem.replace<Option<WinPassState>>(mut opt, .Some(move pass_st))
+        })
+        if move replaced is .Some(extra) { win_pass_state_close(move extra) }
+        match move res {
+            .Ok(out) => move out,
+            .Err(err) => fail win_live_map_gpu_error(err),
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Floki film GPU
 
-`floki_film_gpu` is the render-only generic film GPU package for Floki F1 and F2. It executes a `floki_ink.CompiledScene` (opcodes 0 through 10) on a device, reads back the RGBA8 frame, builds and dispatches Pass 1 3D visibility with optional covered ink evidence, and exposes sample, count and timing readback. It carries no encoder, audio, weather, cloth, rig, show pass or host C export code. It declares zero capabilities (`caps: []`).
+`floki_film_gpu` is the Windows Direct3D 12, DXR 1.1, F5 compute, and NVENC film GPU backend for Floki F1 through F5. It executes a `floki_ink.CompiledScene` (opcodes 0 through 10) on a device, reads back RGBA8 stills, builds and dispatches Pass 1 3D visibility with covered ink evidence, runs resident and stateless F5 custom compute passes, streams resident frames through a 6-slot zero-readback D3D12-to-NVENC ring, and provides the concrete Windows `FilmInkDevice`, `FilmRooflineDevice`, and `FilmPassDevice` host layers. It declares zero capabilities (`caps: []`) and guards every Windows FFI entrypoint behind `std.os.target() is .Windows`.
 
 ## Public API
 
@@ -65,6 +65,9 @@ The Windows x64 backend is a trimmed Direct3D 12 implementation in the package r
 - `scene.blood`, `scene_exec.blood`: opcode recorder, buffer upload and single-slot scene execution.
 - `vis3d.blood`: BLAS/TLAS build, dispatch, fallback compute and visibility readbacks.
 - `timing.blood`: timestamp query heap, collection and timed submission.
+- `custom_pass.blood`: persistent PSO, DXC loader, growable buffer, and per-step timestamp cache (`FilmCustomPassCache`) for validated F5 compute passes.
+- `ring_state.blood`, `nvenc_abi.blood`, `nvenc_ring.blood`: pure 2..=8 slot ring config/state machine (`NvencRingTracker`, 6-slot default) and roofline telemetry (`ring_state.blood`), Win64 NVENC 12.2 wire ABI, `@indirect` `FilmGpuWinNvencCalls`, strict Annex-B IDR validator (`nvenc_abi.blood`), and the linear zero-readback `FilmNvencRing` with explicit UAV barriers (`nvenc_ring.blood`).
+- `live_device.blood`: concrete `FilmInkDeviceWindows` (implementing both `floki_film_pass.FilmInkDevice` and `floki_film_pass.FilmRooflineDevice`, including WASAPI stereo PCM playback via `floki_gpu.with_desktop_audio`) and `FilmPassDeviceWindows` (implementing stateless `floki_film_pass.FilmPassDevice` with lazy persistent 2x2 compute reuse).
 
 On Apple silicon use the [standalone Metal film package](../film_metal/README.md). Only the integration tests here depend on it. The [shared film pass package](../film_pass/README.md) provides the shader entry names, contact shader, scene math, timing and visibility counts for both recorders.
 
@@ -74,6 +77,7 @@ Generic HLSL kernels are stored as Pure Blood string constants under `shaders/`:
 
 - `core.blood`: clear, surface copy to pixels, matte sampling and composite blit kernels.
 - `filters.blood`: SVG fractal noise, separable Gaussian blur, turbulence displace, drop shadow and plate blit kernels.
+- `nv12.blood`: built-in default BT.709 NV12 compute shaders (`hlsl_default_nv12_uav` writing `u1`/`u2` and `hlsl_default_nv12_buf` writing 256B-pitched `u3`) consuming the 256-entry `InkVideoSignal` LUT on `t11` and `default_nv12_dispatch_request`.
 - `vector.blood` assembles the program with [shared entry names](../film_pass/kernels.blood) and exposes the [contact shader](../film_pass/contact.blood).
 
 The shared raster and coverage math come from `floki_ink.hlsl_raster()`, and visibility kernels come from `floki_visibility.hlsl_visibility(ray_query)`. Show-owned grade, audit, planar reflection, weather, cloth and video kernels are not part of this package.
@@ -108,6 +112,14 @@ The [analytic expectations](session_tests.blood) specify the exact RGBA8 and nea
 
 The CPU test checks the compiled plate inputs and three probe pixels against those expectations without opening a device. This fixture covers two flat surfaces. Production parity for Nenek Sukahati requires separate comparisons of rendered episode frames.
 
-## Custom compute passes on a resident session
+## Custom compute passes, zero-readback NVENC ring, and live device layers
 
-[`custom_pass.blood`](custom_pass.blood) executes validated [`floki_film_pass.CustomDispatchRequest`](../film_pass/custom_pass.blood) multi-step compute passes directly on `FilmGpuSession`'s existing 18-descriptor root signature (`b0`, `t0..t11`, `u0..u5`), reading resident `surfs[0]`, retained plates (`t7..t10`) and optional 256-entry `VideoSignal` LUTs (`t11`) while emitting UAV barriers between steps, caching compiled PSOs by kernel digest and recording per-step GPU timestamp and traffic telemetry for [`floki_film_pass.FrameRooflineReport`](../film_pass/roofline.blood). Run `blood --frozen test pkg/film_gpu/custom_pass_tests.blood --engine native` for the offline validation and traffic accounting checks.
+[`custom_pass.blood`](custom_pass.blood) executes validated [`floki_film_pass.CustomDispatchRequest`](../film_pass/custom_pass.blood) multi-step compute passes directly on `FilmGpuSession`'s existing 18-descriptor root signature (`b0`, `t0..t11`, `u0..u5`), reading resident `surfs[0]`, retained plates (`t7..t10`) and optional 256-entry `VideoSignal` LUTs (`t11`) while emitting UAV barriers between steps, caching compiled PSOs by kernel digest and recording per-step GPU timestamp and traffic telemetry for [`floki_film_pass.FrameRooflineReport`](../film_pass/roofline.blood).
+
+[`nvenc_ring.blood`](nvenc_ring.blood) pairs `FilmGpuSession` and `FilmCustomPassCache` with an asynchronous multi-slot (6-slot default, `2..=8`) Direct3D 12 -> F5 -> NVENC H.264/HEVC ring (`FilmNvencRing`). Custom fused F5 finish passes (`finish_caption_nv12_uber`) or the built-in BT.709 NV12 shaders (`hlsl_default_nv12_uav` writing `u1`/`u2` directly, or `hlsl_default_nv12_buf` writing 256B-pitched `u3` + VRAM-only `CopyTextureRegion`) run directly into GPU-resident `DXGI_FORMAT_NV12` textures with `0 B` CPU RGBA readback, explicit UAV barriers, zero steady-state PSO compiles, `UINT64_MAX` device-loss protection, and `StageTelemetry` (`F5CustomCompute` + `F4HardwareEncode`) reporting.
+
+[`live_device.blood`](live_device.blood) exposes `FilmInkDeviceWindows` (`floki_film_pass.FilmInkDevice` + `floki_film_pass.FilmRooflineDevice`) and `FilmPassDeviceWindows` (`floki_film_pass.FilmPassDevice`) with deterministic LIFO session teardown and `if std.os.target() is .Windows` guards on every Windows FFI path. Run the offline CPU suites without opening any GPU device:
+
+```sh
+blood --frozen test pkg/film_gpu/custom_pass_tests.blood pkg/film_gpu/nvenc_ring_tests.blood pkg/film_gpu/live_device_tests.blood --engine native
+```
