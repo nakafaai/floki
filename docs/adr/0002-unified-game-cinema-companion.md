@@ -14,7 +14,7 @@ All four phases of [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) an
 | Host entry packages | 2 (`pkg/cli`, `pkg/desktop`, capped to `.Fs`, `.Stdio`, `.Env`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
 | Committed `.blood` files | 1,335 (`only_blood_sources: true`, `native_source_files: []`, 0 native files) | [source_audit.blood](../../pkg/cli/source_audit.blood) |
 | Coupled physics & cache libraries | `sim_core`, `cache` (`.ftake`), `deformable`, `rigid`, `continuum`, `blas_refit`, `instancing` | [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) |
-| Existing interactive foundation | `i64` millimetre coordinates (+-9.2B km), 60/240 Hz clocks, Win32/DXGI desktop player, `SteamClient` contract + `floki steam` offline CLI | [game_ecs.blood](../../pkg/graph/game_ecs.blood), [steam_client.blood](../../pkg/verify/steam_client.blood) |
+| Existing interactive foundation | `i64` millimetre coordinates (+-9.2B km), 60/240 Hz clocks, Win32/DXGI desktop player, `SteamClient` contract + `floki steam` offline CLI | `pkg/graph/game_ecs.blood` (retired in E04), [steam_client.blood](../../pkg/verify/steam_client.blood) |
 
 Four architectural gaps prevent Floki from shipping general-purpose stylized and AAA games alongside cinema VFX from one codebase:
 

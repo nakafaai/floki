@@ -84,7 +84,7 @@ The previous installation must have a different revision, listing, build, binary
 | --- | --- | --- |
 | 1 | `station/` | `Station` |
 | 2 | `after-rain/` | `AfterRain` |
-| 3 | `tide-tower/` | `TideTower` |
+| 3 | `game-runtime/` | `GameRuntime` |
 | 4 | `asset-sync/` | `AssetSync` |
 
 Follow the [benchmark protocol](benchmark.md). Supply canonical Blood JSON without trailing newlines in `plan.json`, `review.json` and every `run-N.json` from ordinal 0 through `4 * blocks - 1`. Include each original `log-N.bin` and the reviewer's `evidence.bin`. The latter binds the independent quality checks and platform evidence. A reviewer must establish actual device use, clean installation, private platform permissions and the scope-specific acceptance criteria before issuing any pins.
@@ -93,6 +93,6 @@ All four plans require `Recorded` origin. Arm A must match the independently pin
 
 Reads are bounded. The listing and general logs are each limited to 4 MiB, each executable to 128 MiB, the SBOM and staged text files to 1 MiB, build receipts and the index to 16 KiB, and each independent evidence file to 64 MiB. ABBA plans, general observations and reviews retain their limits of 16 KiB, 12 MiB and 2 KiB. Keep directory ancestors stable throughout the check.
 
-For Tide Tower, the [reader](../pkg/cli/candidate_evidence.blood) derives the [run limit](benchmark.md) from the pinned presentation count. The 4 MiB log limit can grow only when the decoded workload, sample count and complete desktop span sequence match the plan. In that case allow up to 1,536 bytes plus 432 bytes per presentation if larger. Keep the original trace and its digest. Truncating a log invalidates its review.
+For `GameRuntime`, the [reader](../pkg/cli/candidate_evidence.blood) derives the [run limit](benchmark.md) from the pinned presentation count. The 4 MiB log limit can grow only when the decoded workload, sample count and complete interactive span sequence match the plan. In that case allow up to 1,536 bytes plus 432 bytes per presentation if larger. Keep the original trace and its digest. Truncating a log invalidates its review.
 
-The [serialization tests](../pkg/desktop/route_tests.blood) use invalid, maximum-width counters to bound storage. In the historical Blood 0.0.25 sizing baseline, the header occupied 1,230 bytes and a row with its separator occupied 429 bytes. The entire test trace used 4,634,429 bytes at 10,800 frames and 14,058,701 bytes at 32,768. The corresponding [comparison fixtures](../pkg/verify/abba_desktop_tests.blood) used 3,392,767 and 14,007,512 bytes. These sizes describe test data only. They provide no timing or display evidence.
+The [comparison fixtures](../pkg/verify/abba_desktop_tests.blood) bound maximum-width counters and full-size trace storage, reaching 3,392,767 bytes at 10,800 frames and 14,007,512 bytes at 32,768 frames. These sizes describe test data only. They provide no timing or display evidence.

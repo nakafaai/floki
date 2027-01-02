@@ -1,18 +1,18 @@
 # Floki Architecture
 
-Floki is a 100% Pure Blood 0.0.30 unified game, cinema, XR, mobile/web, and live agent-companion engine organized as a strict 6-layer, 50-package acyclic workspace ([workspace.blood](workspace.blood)) with 220 direct workspace dependency grants and 23 locked official Blood dependencies ([package.lock](package.lock)).
+Floki is a 100% Pure Blood 0.0.30 unified game, cinema, XR, mobile/web, and live agent-companion engine organized as a strict 6-layer, 49-package acyclic workspace ([workspace.blood](workspace.blood)) with 215 direct workspace dependency grants and 23 locked official Blood dependencies ([package.lock](package.lock)).
 
 Every architectural boundary documented here is machine-enforced:
 
 - `floki check-arch`: parses the [Canonical Package Table](#canonical-package-table) in this file and verifies zero drift against `workspace.blood`, every `pkg/*/package.blood` capability list, `pkg/cli/manifest/grants.blood` direct dependency grants, Layer 0-4 capability purity, and strict topological layer order (zero upward layer dependencies).
-- `floki check-dag`: verifies all 50 manifests, 220 direct grants, compiler dependency map (`blood map --deps --limit 100000 --json`), and 19 negative controls ([pkg/cli/dag.blood](pkg/cli/dag.blood)).
-- `floki audit-source`: enforces `only_blood_sources: true`, `native_source_files: []`, and 59 exact Git blob pins across manifests, lockfile, lint policy, licenses, and standalone scripts ([pkg/cli/source_audit.blood](pkg/cli/source_audit.blood)).
+- `floki check-dag`: verifies all 49 manifests, 215 direct grants, compiler dependency map (`blood map --deps --limit 100000 --json`), and 19 negative controls ([pkg/cli/dag.blood](pkg/cli/dag.blood)).
+- `floki audit-source`: enforces `only_blood_sources: true`, `native_source_files: []`, and 58 exact Git blob pins across manifests, lockfile, lint policy, licenses, and standalone scripts ([pkg/cli/source_audit.blood](pkg/cli/source_audit.blood)).
 - `floki check-standards`: enforces shrink-only ceilings of `<= 800` non-doc lines per `.blood` file, `<= 25` non-test `.blood` files per folder, and zero `pub` declarations in `*_tests.blood` ([pkg/cli/standards/limits.blood](pkg/cli/standards/limits.blood)).
 - `floki check-docs`: enforces guide coverage, zero em dashes, and zero machine-local paths across modified Markdown documents ([pkg/cli/doc_gate.blood](pkg/cli/doc_gate.blood)).
 
 ## Six-Layer Acyclic DAG
 
-All 50 workspace packages are partitioned into 6 strict topological layers (Layers 0 through 5). Every direct workspace dependency edge `A -> B` (`A` depends on `B`) obeys two hard invariants:
+All 49 workspace packages are partitioned into 6 strict topological layers (Layers 0 through 5). Every direct workspace dependency edge `A -> B` (`A` depends on `B`) obeys two hard invariants:
 
 1. **No upward layer dependencies:** `layer(B) <= layer(A)`.
 2. **Strict provider-first workspace order:** `workspace_index(B) < workspace_index(A)` in [workspace.blood](workspace.blood).
@@ -24,7 +24,7 @@ All 50 workspace packages are partitioned into 6 strict topological layers (Laye
 | 2 | Coupled 240 Hz Simulation, Cache, Rig, and Audio | 8 | `[]` | Shared 240 Hz multi-physics bus, `.ftake`/`.fpak` containers, deformable/rigid/continuum/room solvers, skeletal/facial rigs, 48 kHz spatial audio |
 | 3 | Assets, Imaging, Film/Cinema Core, and GPU Backends | 15 | `[]` | Meshlets/KTX2/PCG, dual-gate cinema, physical film contract, ACEScg/AgX color, AOV denoise, pass/Metal/D3D12/Vulkan drivers, FrameGraph/VisBuf render, terrain, VFX |
 | 4 | Game and Film Directors and Authoring | 10 | `[]` | Film direction (`FilmShow`), game title plans, FPS/TPS gameplay, branching narrative, HUD, 2D engine, Recast/Detour AI nav, vehicle dynamics, rollback/lockstep netcode, sandboxed scripting |
-| 5 | Verification, Platform Hosts, Companion, and CLI | 10 | Explicit minimal host caps | Media/scene verification, one-binary film runtime, title player, desktop/generic hosts, loopback Live Companion, Steamworks Flat C API, mobile/web/console export, OpenXR 1.1, unified CLI and MCP daemon |
+| 5 | Verification, Platform Hosts, Companion, and CLI | 9 | Explicit minimal host caps | Media/scene/game verification, one-binary film runtime, title player, generic hosts, loopback Live Companion, Steamworks Flat C API, mobile/web/console export, OpenXR 1.1, unified CLI and MCP daemon |
 
 ```mermaid
 flowchart TD
@@ -52,9 +52,9 @@ flowchart TD
     directors["film_show | title | game | narrative | hud | engine2d | ai_nav | vehicle | netcode | scripting"]
   end
 
-  subgraph L5["Layer 5: Verification, Platform Hosts, Companion, and CLI (10 pkgs, explicit caps)"]
+  subgraph L5["Layer 5: Verification, Platform Hosts, Companion, and CLI (9 pkgs, explicit caps)"]
     verify_film["verify | film_host (.Fs, .Stdio)"]
-    hosts["player | desktop | host | steam | mobile_web | xr (.Env, .Fs, .Stdio)"]
+    hosts["player | host | steam | mobile_web | xr (.Env, .Fs, .Stdio)"]
     edge["companion | cli (.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio)"]
   end
 
@@ -119,7 +119,6 @@ This table is parsed directly by `floki check-arch` ([pkg/cli/arch/audit.blood](
 | `floki_scripting` | `pkg/scripting` | 4 | `[]` | `[floki_core, floki_game, floki_graph, floki_math, floki_narrative]` |
 | `floki_verify` | `pkg/verify` | 5 | `[.Fs, .Stdio]` | `[floki_audio, floki_cinema, floki_core, floki_graph, floki_interop, floki_math, floki_render]` |
 | `floki_film_host` | `pkg/film_host` | 5 | `[.Fs, .Stdio]` | `[floki_audio, floki_color, floki_core, floki_denoise, floki_film, floki_film_metal, floki_film_pass, floki_film_show, floki_gpu, floki_ink, floki_interop, floki_metal, floki_mtl, floki_pass, floki_render, floki_verify, floki_visibility]` |
-| `floki_desktop` | `pkg/desktop` | 5 | `[.Env, .Fs, .Stdio]` | `[floki_core, floki_gpu, floki_graph, floki_render, floki_verify]` |
 | `floki_host` | `pkg/host` | 5 | `[.Env, .Fs, .Stdio]` | `[floki_audio, floki_cache, floki_core, floki_game, floki_gpu, floki_graph, floki_hud, floki_math, floki_narrative, floki_scripting, floki_title]` |
 | `floki_companion` | `pkg/companion` | 5 | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `[floki_core, floki_gpu, floki_graph, floki_interop, floki_math, floki_render, floki_verify]` |
 | `floki_steam` | `pkg/steam` | 5 | `[.Env, .Fs, .Stdio]` | `[floki_core, floki_verify]` |
@@ -129,7 +128,7 @@ This table is parsed directly by `floki check-arch` ([pkg/cli/arch/audit.blood](
 
 ## Layer-by-Layer Package Roles and FFI Matrix
 
-Across all 50 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forward `allow_ffi: true` to upstream GPU edges for Blood Git authority checking), 5 Layer 5 host packages declare an empty `ffi: .Some { value: Ffi { symbols: [] } }` root (zero native symbols of their own), and 7 packages declare explicit OS system-library or WebAssembly FFI boundaries (`floki_mtl`, `floki_metal`, `floki_gpu`, `floki_film_gpu`, `floki_steam`, `floki_mobile_web`, `floki_xr`). Zero C, Objective-C, C++, HLSL, Metal, or Slang source files exist in the repository.
+Across all 49 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forward `allow_ffi: true` to upstream GPU edges for Blood Git authority checking), 4 Layer 5 host packages declare an empty `ffi: .Some { value: Ffi { symbols: [] } }` root (zero native symbols of their own), and 7 packages declare explicit OS system-library or WebAssembly FFI boundaries (`floki_mtl`, `floki_metal`, `floki_gpu`, `floki_film_gpu`, `floki_steam`, `floki_mobile_web`, `floki_xr`). Zero C, Objective-C, C++, HLSL, Metal, or Slang source files exist in the repository.
 
 ### Layer 0: Deterministic Foundation (5 packages, all `caps: []`)
 
@@ -145,7 +144,7 @@ Across all 50 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forw
 
 | Package | FFI Status | Architectural Role |
 | --- | --- | --- |
-| `floki_graph` | None | Procedural rooms and sets, generic SoA Archetype ECS, non-fragmenting `RelIndex`, `i64` mm World Partition, BLAS refit, 10M-instance LOD, Tide save schema 2, and `ArtSpace` projection. |
+| `floki_graph` | None | Procedural rooms and sets, generic SoA Archetype ECS, non-fragmenting `RelIndex`, `i64` mm World Partition, BLAS refit, 10M-instance LOD, and `ArtSpace` projection. |
 | `floki_interop` | None | Bounded Pure Blood codecs and streaming writers for GLB/glTF 2.0, Floki USDA profile, OpenVDB, canonical ACEScg EXR, PNG, WAV, QuickTime MOV (`MuxMovie`/`MuxWriter`/`verify_mov`), AAC, and fast-start MP4. |
 
 ### Layer 2: Coupled 240 Hz Simulation, Cache, Rig, and Audio (8 packages, all `caps: []`)
@@ -177,7 +176,7 @@ Across all 50 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forw
 | `floki_film_metal` | None (forwards `allow_ffi` to `floki_mtl`, `floki_metal`) | Standalone Apple silicon Metal film scene recorder (`CompiledScene` + `Vis3dScene` exposures and owned readback) with zero dependency on `floki_gpu`. |
 | `floki_gpu` | `ffi: .Some` (Windows `kernel32` + `@indirect`; macOS `objc` + 9 Apple frameworks) | Unified Pure Blood GPU driver: D3D12/DXR 1.1/DirectCompute/NVENC/D3D11/WASAPI, Vulkan 1.4 compute/ray-query/frame renderer, Metal 3/VideoToolbox/AudioToolbox, in-memory HLSL/MSL/Slang generators, and desktop input. |
 | `floki_film_gpu` | `ffi: .Some` (Windows `kernel32` + `@indirect` Win32 loader/heap/event/QPC) | Render-only generic film GPU session (`FilmGpuSession`, `FilmGpuHost`) executing `floki_ink.CompiledScene` opcodes and 3D visibility BLAS/TLAS dispatch on Windows D3D12. |
-| `floki_render` | None (forwards `allow_ffi` to `floki_gpu`) | FrameGraph DAG planner, 32-bit Visibility Buffer (`VisPixel`) with Material Binning (`LookBin`), CPU path/NPR transport, scene builders, and Tide viewport snapshots. |
+| `floki_render` | None (forwards `allow_ffi` to `floki_gpu`) | FrameGraph DAG planner, 32-bit Visibility Buffer (`VisPixel`) with Material Binning (`LookBin`), CPU path/NPR transport, and procedural scene builders. |
 | `floki_terrain` | None | CDLOD streaming heightfields, Surface Nets voxel caves, procedural erosion and splines, foliage/wind scatter, 2D FFT ocean spectra, and Hillaire sky/atmosphere. |
 | `floki_vfx` | None (forwards `allow_ffi` to `floki_gpu`) | GPU compute particle pools, 3D curl turbulence, bitonic sorting, ribbon/beam geometry, and projected decals with shared `@repr(C)` C/HLSL/Metal layouts. |
 
@@ -196,13 +195,12 @@ Across all 50 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forw
 | `floki_netcode` | None | Bit-packed delta snapshot replication, authoritative prediction/rewind, GGPO rollback, 10,000-unit RTS lockstep ledger, and 20 ms voice packet framing/playout (zero sockets). |
 | `floki_scripting` | None | Sandboxed deterministic bytecode stack VM, `.fmod` container, script DSL compiler, capability-gated host ABI, and atomic hot-reload for gameplay rules and mods. |
 
-### Layer 5: Verification, Platform Hosts, Companion, and CLI (10 packages, explicit host caps)
+### Layer 5: Verification, Platform Hosts, Companion, and CLI (9 packages, explicit host caps)
 
 | Package | FFI Status | Architectural Role |
 | --- | --- | --- |
-| `floki_verify` | None (forwards `allow_ffi` to `floki_render`) | Framing, motion, audio loudness, provenance, ABBA benchmark review, Steam offline package/client checks, desktop receipt validation, and torture receipts (`[.Fs, .Stdio]`). |
+| `floki_verify` | None (forwards `allow_ffi` to `floki_render`) | Framing, motion, audio loudness, provenance, ABBA benchmark review, title-independent game parity and H02 roofline verification (`pkg/verify/game/`), Steam offline package/client checks, and torture receipts (`[.Fs, .Stdio]`). |
 | `floki_film_host` | Empty root (`symbols: []`; forwards `allow_ffi`) | One-binary show-neutral film runtime (`--lint`, `--params`, `--still`, `--render`, `--verify`, `--deliver`), Windows DXR/NVENC painter and delivery, Apple Silicon Metal 3 capture (`floki_film_metal`), shared-IOSurface VideoToolbox `.MetalPair`/`.Nv12Upload` delivery and AudioToolbox probing (`[.Fs, .Stdio]`). |
-| `floki_desktop` | Empty root (`symbols: []`; forwards `allow_ffi`) | Standalone Windows D3D11/DXGI/WASAPI/XInput desktop player executable (`floki_desktop.main`) for Tide Tower (`[.Env, .Fs, .Stdio]`). |
 | `floki_host` | Empty root (`symbols: []`; forwards `allow_ffi`) | Generic title runtime (`TitleRuntime`), `DesktopHost`/`DesktopScene`, HUD command packet, 48 kHz audio ring, `.fpak` loader, settings/saves, and cross-OS `FpsHost` controls (`[.Env, .Fs, .Stdio]`). |
 | `floki_companion` | Empty root (`symbols: []`; forwards `allow_ffi` incl. `watch`) | Loopback `127.0.0.1` Live Companion HTTP/1.1, SSE, optional TLS 1.3, WebSocket, and HTTP/2 server, interactive HTML scene plans, stepping, Pin-to-AI, and short-lived Ed25519/HS256 grants (`[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`). |
 | `floki_steam` | `ffi: .Some` (Windows `kernel32`, Linux `dl`, `@indirect`) | Pure Blood Steamworks SDK 1.65 Flat C API dynamic loader (`steam_api64.dll` / `libsteam_api.*`) with SHA-256 verification and SteamPipe `.vdf` manifest generation (`[.Env, .Fs, .Stdio]`). |
@@ -216,13 +214,13 @@ Across all 50 packages: 38 declare no `ffi` block (`ffi: .None`, of which 4 forw
 Floki enforces capability isolation through Blood 0.0.30 package manifests, `floki check-dag`, and `floki check-arch`:
 
 - **40 Pure Libraries (`caps: []`, Layers 0 through 4):** Every simulation, math, scene graph, interchange, rendering, GPU abstraction, audio, color, narrative, HUD, AI, netcode, scripting, film contract, and title contract package declares `caps: []`. They cannot read files, access environment variables, open sockets, read wall clocks, spawn processes, or draw OS randomness. Deterministic tests and consumer projects compose them freely without granting host authority.
-- **10 Explicit Edge/Host Packages (Layer 5):**
+- **9 Explicit Edge/Host Packages (Layer 5):**
   - **File and terminal only (`[.Fs, .Stdio]`):** `floki_verify` and `floki_film_host`.
-  - **Local runtime and platform hosts (`[.Env, .Fs, .Stdio]`):** `floki_player`, `floki_desktop`, `floki_host`, `floki_steam`, `floki_mobile_web`, and `floki_xr`. None may request `.Net` or `.Process`.
+  - **Local runtime and platform hosts (`[.Env, .Fs, .Stdio]`):** `floki_player`, `floki_host`, `floki_steam`, `floki_mobile_web`, and `floki_xr`. None may request `.Net` or `.Process`.
   - **Loopback Companion and Unified CLI (`[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`):** `floki_companion` and `floki_cli`.
 - **Strict `.Process` containment:** Upstream Blood `http` and `http.tls` manifests carry `.Process`; `pkg/cli/dag_manifest.blood` restricts `.Process` propagation strictly to `floki_companion -> http/http.tls` (with `source: .Blood`) and `floki_cli -> floki_companion`. `floki_companion` spawns zero subprocesses. Only `floki_cli` invokes trusted Blood compiler, game, and film binaries (with `BLOOD_TOOLCHAIN=local`), and [scripts/compile_slang.blood](scripts/compile_slang.blood) owns standalone external shader compilation.
 - **`tls.Unaudited` and `crypto.Unaudited` root-layer pattern:** Blood 0.0.30 gates TLS behind `tls.Tls` and JWT cryptography behind `crypto.Crypto`. Floki keeps pre-alpha, unaudited cryptography isolated to explicit host roots: `floki_cli` supplies `tls.Unaudited` at its `daemon --preview` entrypoint ([pkg/cli/cli.blood](pkg/cli/cli.blood)), and `floki_companion` supplies `crypto.Unaudited` inside its short-lived grant issuer. Both are restricted to private loopback (`127.0.0.1`) workflows.
-- **`std.Unsafe` boundary:** Pure Layer 0-4 libraries never provide `std.Unsafe`. Native device roots (`floki_cli.main`, `floki_desktop.main`, and explicit hardware test providers) supply `std.Unsafe` alongside typed backend service layers only for explicitly opt-in hardware commands (`--enable-hardware`).
+- **`std.Unsafe` boundary:** Pure Layer 0-4 libraries never provide `std.Unsafe`. Native device roots (`floki_cli.main` and explicit hardware test providers) supply `std.Unsafe` alongside typed backend service layers only for explicitly opt-in hardware commands (`--enable-hardware`).
 
 ## Unified Deterministic Timeline Contract
 
@@ -231,7 +229,7 @@ Games, cinema takes, editorial cuts, XR frames, and recorded audio share one int
 - **240 Hz Fixed Simulation Clock:** Every physics solver (`floki_sim_core`, `floki_cloth_xpbd`, `floki_deformable`, `floki_rigid`, `floki_continuum`, `floki_physics`, `floki_vehicle`), gameplay controller (`floki_game`, `floki_player`), and showcase proof advances in exact integer ticks of `1/240 s`. Cameras never advance simulation state.
 - **Exact Rational Cinema Frame Rates:** `floki_core.RationalRate` represents reduced positive rates (`24/1`, `30/1`, `60/1`, `24000/1001`, `30000/1001`, through `240/1`). `RationalRate.frame(FrameIndex)` computes half-open `[start, end)` intervals of both 240 Hz simulation ticks and 48 kHz audio samples directly via wide checked integer arithmetic with `std.bigint` overflow fallback, eliminating cumulative floating-point drift (for example, 5 frames at `30000/1001` cover exactly 8,008 stereo pairs; 1 frame at `30/1` covers exactly 8 ticks and 1,600 stereo pairs).
 - **48 kHz Stereo Audio Lock:** Every 240 Hz tick spans exactly `200` stereo audio sample frames at 48 kHz (`48000 / 240 = 200`). Interactive games stream 200-frame stereo packets per tick; cinema cuts and multi-stratum shutter takes lock impacts and acoustic stems to the same exact sample indices and pass BS.1770-4 loudness verification (`-14.2 +/- 0.5 LUFS`, `<= -1.0 dBTP`, zero clipping).
-- **Current Runtime Formats Only:** Runtime paths accept only 48-byte frame v2 records, Tide save schema 2, `visemeSchema` 2 speech poses, canonical ACEScg OpenEXR files, modern MCP `2026-07-28`, and versioned Companion `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Explicit offline migration helpers (`floki migrate-visemes`, `decode_ap1_offline`) never run as runtime defaults.
+- **Current Runtime Formats Only:** Runtime paths accept only 48-byte frame v2 records, schema-2 game saves, `visemeSchema` 2 speech poses, canonical ACEScg OpenEXR files, modern MCP `2026-07-28`, and versioned Companion `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Explicit offline migration helpers (`floki migrate-visemes`, `decode_ap1_offline`) never run as runtime defaults.
 
 ## Unified Production Pipelines
 
@@ -239,7 +237,7 @@ Games, cinema takes, editorial cuts, XR frames, and recorded audio share one int
 
 1. A consumer game workspace separates capability-free gameplay (`rules`, `caps: []`), presentation (`playable`), and a template-checked native bridge (`bridge` exposing only `floki_game_open`, `floki_game_advance`, `floki_game_frame`, `floki_game_close`).
 2. `floki game check|plan|build|play|agent|run|replay|slice|package` validates project sources, emits binary `game.plan` and `floki.game.build.v3` receipts, and replays `FACT` action logs against per-tick BLAKE3 state digests.
-3. `floki_host` (`TitleRuntime`, `DesktopHost`, `DesktopScene`), `floki_desktop` (Windows D3D11/WASAPI), and `floki_steam` (Steamworks SDK 1.65 Flat C API + SteamPipe `.vdf`) drive live playback and store packaging without touching Layers 0-4.
+3. `floki_host` (`TitleRuntime`, `DesktopHost`, `DesktopScene`), `floki_cli` (generic canvas/3D/WASAPI/CoreAudio player host), and `floki_steam` (Steamworks SDK 1.65 Flat C API + SteamPipe `.vdf`) drive live playback and store packaging without touching Layers 0-4.
 
 ### Film Pipeline
 
