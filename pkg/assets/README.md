@@ -20,6 +20,30 @@
   - Acyclic `PbrOp` (`WoodPlank`, `PlasterWall`, `TileGrid`, `RustMetal`, `WornFabric`, `NoiseOverlay`, `Blend`) with `O(nodes)` iterative DAG evaluation (`eval_pbr`, `eval_pbr_counted`) baking deterministic albedo, ORM, and tangent-space normal maps (`bake_pbr_texture`, `encode_pbr_to_ktx2`).
   - `RoomRecipe` (thick interior and exterior walls with exact physical jamb/sill/lintel door and window cutouts and reveals, doorway-clipped baseboards on all 4 walls, floor, ceiling, materials, and auto-bounded SDF props) with strict finite and wire-limit validation, `< 2 KB` canonical binary serialization (`encode_room_recipe`, `decode_room_recipe`), `horror_bedroom_corridor_recipe`, `bake_room_to_meshlets`, and end-to-end `.fpak` bundle packing (`pack_room_recipe_to_fpak`).
 
+## Procedural surface detail
+
+The [detail operators](detail/) run offline. They use the mesh's coordinate units for distances and radians for angles. Supply finite, consistently wound triangles with shared indices along joined edges. Geometric face normals come from winding. Generated meshes can go straight to `build_meshlets`.
+
+### Hard edges
+
+Call [`micro_bevel`](detail/micro_bevel.blood) with a `RawMesh` and `MicroBevel { radius: 0.05, crease_angle_rad: 1.0, segments: 3 }`. One segment gives a chamfer. Additional segments follow a [rolling-ball fillet](https://www.sciencedirect.com/science/article/pii/0010448589900468). The radius measures the circular cross-section. The tangent rail sits `radius * tan(dihedral / 2)` from the original edge. Coplanar diagonals share vertices, open boundaries stay open, and an isolated ridge tapers at its endpoints.
+
+Keep the radius below the local feature size. The operator rejects disconnected vertex fans and collapsed or inverted triangles. It does not resolve intersections between distant parts of a mesh. For dense geometry, [`rounded_edge_normal`](detail/rounded_normal.blood) blends two unit normals by distance to their shared edge. `rounded_edge_shader()` emits the same function in the common float3 syntax of HLSL, Slang and MSL. Import the `metal` namespace in the Metal caller.
+
+### Recessed panels
+
+Pass [`panel_seams`](detail/panel_seams.blood) an ordered loop of `PanelPoint` values, a `PanelSeam` and a `SilhouetteProfile`. Wind the loop counterclockwise from the front and omit the repeated endpoint. Use a simple planar or gently curved loop whose inset and back can be triangulated from their vertex averages. Local normals define the recess direction. The result includes a closed back and a visibility factor per vertex. A floor with `panel_gap_darkening = 0.75` retains 25% ambient light.
+
+Measure `inset` to the outer lip. Leave room for both chamfers within `seam_width` and keep `seam_depth` below the panel thickness. The profile samples periodic waves and fastener domes at the supplied perimeter vertices. Provide enough samples across each dome and wave to resolve its silhouette. Use `SilhouetteProfile {}` for a clean edge.
+
+### Grounded clutter
+
+[`clutter_scatter`](detail/clutter_scatter.blood) accepts a surface, ordered `ClutterClass` requests, axis-aligned `ClutterObstacle` boxes and `ScatterOptions`. Request large props first. Each returned transform gives an embedded position, surface normal, yaw around that normal, source triangle, class index and spherical footprint radius. Positive embed depth moves the anchor into the surface.
+
+The sampler draws seeds from the area distribution of slope-eligible triangles, then walks [Bridson annulus candidates](https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph07-poissondisk.pdf) across adjacent triangles. The 3D grid checks anchor separation against the larger of `minimum_distance` and the sum of both footprint radii. Boundary, slope and bend barriers need `edge_clearance` plus the footprint radius. Set `allow_overhang` to omit the radius from that margin. Exhausting the attempt budget can return fewer placements.
+
+Grid work scales linearly with placement count for fixed radius ratios, attempt limits and local tessellation. Seed lookup uses binary search. Obstacle tests scan the supplied boxes. Run the [native fixture](detail/clutter_scatter_tests.blood) with `blood --frozen test pkg/assets/detail --engine native --show-output` to print the development build's scatter time in nanoseconds. The timed section includes surface and grid construction and excludes fixture generation, replay and exhaustive pair verification. These are CPU measurements. Shader compilation and device shading require separate validation.
+
 ## Offline verification
 
 Run the CPU suite without a GPU or host capabilities:

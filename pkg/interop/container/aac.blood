@@ -38,8 +38,13 @@ priv struct BitWriter {
     nbits: u8
 }
 
+priv fn BitWriter.with_buffer(move bytes: Vec<u8>) -> BitWriter {
+    bytes.clear()
+    BitWriter { bytes: move bytes, acc: 0u64, nbits: 0u8 }
+}
+
 priv fn BitWriter.new() -> BitWriter {
-    BitWriter { bytes: Vec.with_capacity<u8>(1400u64), acc: 0u64, nbits: 0u8 }
+    BitWriter.with_buffer(Vec.with_capacity<u8>(1400u64))
 }
 
 @overflow(wrap)
@@ -94,9 +99,11 @@ priv fn aac_scratch() -> WorkerScratch {
     }
 }
 
-/// Hoist `|mdct[k]|^0.75 = sqrt(|v|) * sqrt(sqrt(|v|))` ONCE per channel using 4-wide `f64x4` SIMD.
+/// Hoist `|mdct[k]|^0.75 = sqrt(|v|) * sqrt(sqrt(|v|))` ONCE per channel using 4-wide `f64x4` SIMD,
+/// returning the channel peak so clipping gain candidates can be skipped in O(1).
 @overflow(wrap)
-priv fn precompute_abs75_simd(mdct: [f64; 1024], mut abs75: [f64; 1024]) -> () {
+priv fn precompute_abs75_simd(mdct: [f64; 1024], mut abs75: [f64; 1024]) -> f64 {
+    let peak = 0.0f64
     let k: u64 = 0u64
     while k < 1024u64 {
         let v = std.simd.f64x4.from_array([mdct[k], mdct[k + 1u64], mdct[k + 2u64], mdct[k + 3u64]])
@@ -108,8 +115,13 @@ priv fn precompute_abs75_simd(mdct: [f64; 1024], mut abs75: [f64; 1024]) -> () {
         abs75[k + 1u64] = arr[1]
         abs75[k + 2u64] = arr[2]
         abs75[k + 3u64] = arr[3]
+        if arr[0] > peak { peak = arr[0] }
+        if arr[1] > peak { peak = arr[1] }
+        if arr[2] > peak { peak = arr[2] }
+        if arr[3] > peak { peak = arr[3] }
         k += 4u64
     }
+    peak
 }
 
 /// Zero-alloc SIMD quantization pass using hoisted `abs75` and precomputed `scale75`.
@@ -245,6 +257,7 @@ priv fn estimate_channel_bits(q_abs: [i32; 1024], cbs: [u8; 49]) -> u64 {
                 k += 2u64
             }
         }
+        if bits > AAC_MAX_BITS_PER_CHANNEL { return bits }
     }
     bits
 }
@@ -320,26 +333,44 @@ priv fn write_spectral_data(
 }
 
 @overflow(wrap)
-priv fn encode_ics_channel(
-    mut w: BitWriter,
+priv fn search_ics_gain(
     mdct: [f64; 1024],
     tbl: AacTables,
     mut abs75: [f64; 1024],
     mut q_abs: [i32; 1024],
     mut cbs: [u8; 49],
-) -> () {
-    precompute_abs75_simd(mdct, mut abs75)
+) -> (u8, u64, bool) {
+    let peak = precompute_abs75_simd(mdct, mut abs75)
+    if peak == 0.0f64 {
+        for k in 0..1024u64 { q_abs[k] = 0i32 }
+        for b in 0..49u64 { cbs[b] = 0u8 }
+        return (60u8, 25u64, true)
+    }
 
     let lo_gain: u32 = 60u32
     let hi_gain: u32 = 255u32
     let best_gain: u8 = 255u8
+    let best_bits: u64 = 0u64
+    let loaded_gain: u32 = 256u32
     while lo_gain <= hi_gain {
         let mid = (lo_gain + hi_gain) / 2u32
-        let clipped = quantize_abs75_into(abs75, tbl.gain_scale75[(mid & 255u32).to_u64()], mut q_abs)
+        let scale75 = tbl.gain_scale75[(mid & 255u32).to_u64()]
+        if peak * scale75 + 0.4054 >= 8191.000001 {
+            lo_gain = mid + 1u32
+            continue
+        }
+        let clipped = quantize_abs75_into(abs75, scale75, mut q_abs)
+        if clipped {
+            loaded_gain = 256u32
+            lo_gain = mid + 1u32
+            continue
+        }
         fill_sfb_codebooks(q_abs, mut cbs)
+        loaded_gain = mid
         let bits = estimate_channel_bits(q_abs, cbs)
-        if !clipped && bits <= AAC_MAX_BITS_PER_CHANNEL {
+        if bits <= AAC_MAX_BITS_PER_CHANNEL {
             best_gain = mid.to_u8()
+            best_bits = bits
             if mid == 0u32 { break }
             hi_gain = mid - 1u32
         } else {
@@ -347,9 +378,23 @@ priv fn encode_ics_channel(
         }
     }
 
-    let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
-    fill_sfb_codebooks(q_abs, mut cbs)
+    if best_bits == 0u64 {
+        let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
+        fill_sfb_codebooks(q_abs, mut cbs)
+        loaded_gain = best_gain.to_u32()
+        best_bits = estimate_channel_bits(q_abs, cbs)
+    }
+    (best_gain, best_bits, loaded_gain == best_gain.to_u32())
+}
 
+@overflow(wrap)
+priv fn write_ics_channel(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    best_gain: u8,
+    q_abs: [i32; 1024],
+    cbs: [u8; 49],
+) -> () {
     w.write(best_gain.to_u32(), 8u8)
     let sfb: u64 = 0u64
     while sfb < 49u64 {
@@ -375,14 +420,45 @@ priv fn encode_ics_channel(
     write_spectral_data(mut w, mdct, q_abs, cbs)
 }
 
-priv fn encode_stereo_packet_at(
+priv fn encode_ics_channel(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    tbl: AacTables,
+    mut abs75: [f64; 1024],
+    mut q_abs: [i32; 1024],
+    mut cbs: [u8; 49],
+) -> () {
+    let (best_gain, _, ready) = search_ics_gain(mdct, tbl, mut abs75, mut q_abs, mut cbs)
+    if !ready {
+        let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
+        fill_sfb_codebooks(q_abs, mut cbs)
+    }
+    write_ics_channel(mut w, mdct, best_gain, q_abs, cbs)
+}
+
+priv fn encode_ics_channel_fixed(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    tbl: AacTables,
+    best_gain: u8,
+    mut abs75: [f64; 1024],
+    mut q_abs: [i32; 1024],
+    mut cbs: [u8; 49],
+) -> () {
+    let _ = precompute_abs75_simd(mdct, mut abs75)
+    let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
+    fill_sfb_codebooks(q_abs, mut cbs)
+    write_ics_channel(mut w, mdct, best_gain, q_abs, cbs)
+}
+
+priv fn window_and_mdct_stereo(
     base: u64,
     src_s: [f32],
     copy_len: u64,
     delay: u64,
     tbl: AacTables,
     mut sc: WorkerScratch,
-) -> Vec<u8> requires copy_len * 2u64 <= src_s.len() {
+) -> () requires copy_len * 2u64 <= src_s.len() {
     let end_valid = delay + copy_len
     if base >= delay && base + 2048u64 <= end_valid {
         let si_base = base - delay
@@ -434,11 +510,27 @@ priv fn encode_stereo_packet_at(
             }
         }
     }
-
     mdct_1024_into(sc.xl, tbl, mut sc.u, mut sc.re, mut sc.im, mut sc.mdct_l)
     mdct_1024_into(sc.xr, tbl, mut sc.u, mut sc.re, mut sc.im, mut sc.mdct_r)
+}
 
-    let w = BitWriter.new()
+/// Measure exact AAC stereo packet size and return `(bytes, packed_gains)` without
+/// emitting the bitstream, so streaming fast-start pass 2 can skip gain search.
+priv fn measure_stereo_packet(
+    src_s: [f32],
+    copy_len: u64,
+    tbl: AacTables,
+    mut sc: WorkerScratch,
+) -> (u32, u16) requires copy_len * 2u64 <= src_s.len() {
+    window_and_mdct_stereo(0, src_s, copy_len, 0, tbl, mut sc)
+    let (gain_l, bits_l, _) = search_ics_gain(sc.mdct_l, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    let (gain_r, bits_r, _) = search_ics_gain(sc.mdct_r, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    let size = (3u64 + (bits_l + bits_r + 7u64) / 8u64).to_u32()
+    let packed = (gain_l.to_u16() << 8u16) | gain_r.to_u16()
+    (size, packed)
+}
+
+priv fn write_cpe_header(mut w: BitWriter) -> () {
     w.write(1u32, 3u8)
     w.write(0u32, 4u8)
     w.write(1u32, 1u8)
@@ -448,12 +540,54 @@ priv fn encode_stereo_packet_at(
     w.write(49u32, 6u8)
     w.write(0u32, 1u8)
     w.write(0u32, 2u8)
+}
 
-    encode_ics_channel(mut w, sc.mdct_l, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
-    encode_ics_channel(mut w, sc.mdct_r, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
-
+priv fn encode_stereo_packet_fixed(
+    src_s: [f32],
+    copy_len: u64,
+    tbl: AacTables,
+    packed_gains: u16,
+    mut sc: WorkerScratch,
+    move buffer: Vec<u8>,
+) -> Vec<u8> requires copy_len * 2u64 <= src_s.len() {
+    window_and_mdct_stereo(0, src_s, copy_len, 0, tbl, mut sc)
+    let gain_l = ((packed_gains >> 8u16) & 0xFFu16).to_u8()
+    let gain_r = (packed_gains & 0xFFu16).to_u8()
+    let w = BitWriter.with_buffer(move buffer)
+    write_cpe_header(mut w)
+    encode_ics_channel_fixed(mut w, sc.mdct_l, tbl, gain_l, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    encode_ics_channel_fixed(mut w, sc.mdct_r, tbl, gain_r, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
     w.write(7u32, 3u8)
     BitWriter.finish(move w)
+}
+
+priv fn encode_stereo_packet_with(
+    base: u64,
+    src_s: [f32],
+    copy_len: u64,
+    delay: u64,
+    tbl: AacTables,
+    mut sc: WorkerScratch,
+    move buffer: Vec<u8>,
+) -> Vec<u8> requires copy_len * 2u64 <= src_s.len() {
+    window_and_mdct_stereo(base, src_s, copy_len, delay, tbl, mut sc)
+    let w = BitWriter.with_buffer(move buffer)
+    write_cpe_header(mut w)
+    encode_ics_channel(mut w, sc.mdct_l, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    encode_ics_channel(mut w, sc.mdct_r, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    w.write(7u32, 3u8)
+    BitWriter.finish(move w)
+}
+
+priv fn encode_stereo_packet_at(
+    base: u64,
+    src_s: [f32],
+    copy_len: u64,
+    delay: u64,
+    tbl: AacTables,
+    mut sc: WorkerScratch,
+) -> Vec<u8> requires copy_len * 2u64 <= src_s.len() {
+    encode_stereo_packet_with(base, src_s, copy_len, delay, tbl, mut sc, Vec.with_capacity<u8>(1400u64))
 }
 
 /// Immutable transform tables and the exact edit clock for a whole track.
