@@ -1,0 +1,103 @@
+namespace floki_film_host
+
+priv fn encode_linear_exr(raster: floki_core.Extent, pixels: [floki_core.LinearRgb])
+    -> std.bytes.Bytes fails { floki_core.FlokiError } {
+    let count = raster.width.to_u64() * raster.height.to_u64()
+    if pixels.len() != count { fail .Invalid { field: "exr.shape" } }
+    let rgba = Vec.with_capacity<floki_core.RgbaF32>(count)
+    for p in pixels {
+        if !std.f32.is_finite(p.r) || !std.f32.is_finite(p.g) || !std.f32.is_finite(p.b) {
+            fail .Invalid { field: "film.exr.nonfinite" }
+        }
+        rgba.push(floki_core.RgbaF32 { r: p.r, g: p.g, b: p.b, a: 1.0 })
+    }
+    let encoded = std.bytes.Bytes.new()
+    floki_interop.ExrCodec {}.encode(floki_interop.LinearImage { extent: raster, pixels: move rgba }, mut encoded)?
+    encoded
+}
+
+priv fn check_exr_row(bytes: [u8], pixels: [floki_core.LinearRgb], y: u64) fails { floki_core.FlokiError } {
+    let width = pixels.len()
+    if bytes.len() != 8 + width * 8 || std.bytes.load_u32_le(bytes, 0).to_u64() != y ||
+        std.bytes.load_u32_le(bytes, 4).to_u64() != width * 8 { fail .Invalid { field: "film.exr.row" } }
+    for x in 0..width {
+        let p = pixels[x]
+        let channels = [1.0f32, p.b, p.g, p.r]
+        for plane in 0..4 {
+            let at = 8 + (plane * width + x) * 2
+            let sample = floki_interop.f16_to_f32(std.bytes.load_u16_le(bytes, at))
+            let expected = floki_interop.f16_to_f32(floki_interop.f32_to_f16(channels[plane]))
+            if sample.to_bits() != expected.to_bits() { fail .Invalid { field: "film.exr.channel" } }
+        }
+    }
+}
+
+// Read only the header, offset table and one scanline at a time. The
+// expected size and hash were captured before opening the private file.
+priv fn verify_linear_exr(fd: std.os.Fd, raster: floki_core.Extent, pixels: [floki_core.LinearRgb],
+    expected: WrittenExr, table: u64) needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let w = raster.width.to_u64()
+    let h = raster.height.to_u64()
+    let first = table + 8 * h
+    let size = 8 + w * 8
+    let header = std.bytes.Bytes.new()
+    if expected.bytes != first + size * h || std.sys.Fs.read_at(fd, 0, first, mut header)? != first {
+        fail .Invalid { field: "film.exr.readback" }
+    }
+    let parsed = floki_interop.ExrCodec {}.header(header.view_of())?
+    if parsed.extent != raster || parsed.table_offset != table { fail .Invalid { field: "film.exr.header" } }
+    let hash = std.crypto.Sha256.new()
+    hash.update(header.view_of())
+    let row = std.bytes.Bytes.new()
+    for y in 0..h {
+        let offset = first + size * y
+        row.clear()
+        if std.bytes.load_u64_le(header.view_of(), table + 8 * y) != offset ||
+            std.sys.Fs.read_at(fd, offset, size, mut row)? != size { fail .Invalid { field: "film.exr.readback" } }
+        hash.update(row.view_of())
+        check_exr_row(row.view_of(), pixels[y * w..(y + 1) * w], y)?
+    }
+    if expected.exr_sha256 != std.enc.hex_32(hash.finish()) { fail .Invalid { field: "film.exr.digest" } }
+}
+
+/// Publish a canonical linear AP1 EXR after validating its complete encoding
+/// and every decoded binary16 channel against the original linear source.
+pub fn write_linear_exr(path: str, raster: floki_core.Extent, pixels: [floki_core.LinearRgb])
+    -> WrittenExr needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if !path.ends_with(".exr") { fail .Invalid { field: "exr.extension" } }
+    let partial = "${path}.partial"
+    let (expected, table, id) = {
+        let encoded = encode_linear_exr(raster, pixels)?
+        let header = floki_interop.ExrCodec {}.header(encoded.view_of())?
+        let expected = WrittenExr { exr_sha256: floki_verify.origin_digest(encoded.view_of()), bytes: encoded.len() }
+        let fd = std.sys.Fs.open(partial, .CreateNew)?
+        errdefer { let _ = try std.sys.Fs.remove(partial) }
+        let id = {
+            errdefer { let _ = try std.sys.Fs.close(move fd) }
+            std.sys.Fs.write_all(fd, encoded.view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+            std.sys.Fs.stat_fd(fd)?.file_id()
+        }
+        std.sys.Fs.close(move fd)?
+        (expected, header.table_offset, id)
+    }
+    errdefer {
+        if (try std.sys.Fs.lstat(partial)) is .Ok(stat) && stat.file_id() == id {
+            let _ = try std.sys.Fs.remove(partial)
+        }
+    }
+    let before = std.sys.Fs.lstat(partial)?
+    if id.is_none() || before.kind != .File || before.file_id() != id || before.len != expected.bytes ||
+        before.nlink != 1 { fail .Invalid { field: "film.exr.readback" } }
+    let fd = std.sys.Fs.open(partial, .ReadNonBlockNoFollow)?
+    {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "film.exr.readback" } }
+        verify_linear_exr(fd, raster, pixels, expected, table)?
+        if std.sys.Fs.stat_fd(fd)? != before { fail .Invalid { field: "film.exr.readback" } }
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.lstat(partial)? != before { fail .Invalid { field: "film.exr.readback" } }
+    std.sys.Fs.rename(partial, path)?
+    expected
+}

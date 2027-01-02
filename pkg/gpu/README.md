@@ -265,7 +265,7 @@ With permission to open the default macOS output, run `blood --frozen test pkg/g
 
 ## Raw FPS pointer capture, mic stealth, and cross-OS window host
 
-- **Raw FPS input (`desktop/raw_input.blood`, `desktop/input.blood`, `desktop/calls.blood`):** `PointerMode.RightDrag` preserves right-drag look behavior untouched. `PointerMode.FpsRawLock` adds Pure Blood Win64 `WM_INPUT` (`0x00FF`) `RAWINPUT` / `RAWMOUSE` ABI parsing, optional `DesktopCalls` cursor clip/hide/registration slots (`ClipCursor`, `ShowCursor`, `RegisterRawInputDevices`, `GetRawInputData`, `ClientToScreen`), fractional sensitivity scaling, `DesktopEvent.RawLook`, and Escape/focus-loss auto-release safety.
+- **Raw FPS input (`desktop/raw_input.blood`, `desktop/input.blood`, `desktop/calls.blood`):** `PointerMode.RightDrag` preserves right-drag look behavior across generic desktop hosts. `PointerMode.FpsRawLock` adds Pure Blood Win64 `WM_INPUT` (`0x00FF`) `RAWINPUT` / `RAWMOUSE` ABI parsing, optional `DesktopCalls` cursor clip/hide/registration slots (`ClipCursor`, `ShowCursor`, `RegisterRawInputDevices`, `GetRawInputData`, `ClientToScreen`), fractional sensitivity scaling, `DesktopEvent.RawLook`, and Escape/focus-loss auto-release safety.
 - **Microphone stealth capture (`desktop/mic_capture.blood`):** `MicCapture` supports `MicBackend` (`WasapiLoopbackOrCapture`, `CoreAudio`, `PulsePipeWire`, `OfflineFixture`), computing deterministic RMS and peak dBFS, ambient noise-floor calibration, mute silencing, and stealth `MicAlertLevel` alerts (`Silent`, `Whisper`, `Audible`, `Loud`) verified with offline PCM fixtures and zero microphone hardware in CI.
 - **Cross-OS window host contract (`desktop/platform_host.blood`, `desktop/linux/`):** `PlatformHostState` exposes the unified three-OS (`windows-x64`, `macos-arm64`, `linux-x64`) capability, backend, timing (`HostTimingContract`, `HostTickPacer` at 240 Hz / 48 kHz / 200 samples per tick), and recovery parity matrix (`host_parity_matrix`, `host_parity_verify`, swapchain suboptimal/out-of-date, minimization pause, device-loss, and audio-xrun transitions). The Linux desktop host modules under `desktop/linux/` provide Wayland `xdg-shell` / X11 fallback negotiation and Vulkan WSI swapchain recovery (`desktop/linux/host.blood`), deterministic `evdev` / X11 XKB (+8 offset) / XKB keysym and gamepad translation with macOS HIToolbox parity (`desktop/linux/input.blood`), and a 48 kHz low-latency PipeWire / ALSA stereo PCM ring with `-EPIPE` / `-ESTRPIPE` / `-ENODEV` recovery (`desktop/linux/audio.blood`).
 
@@ -402,6 +402,8 @@ Run the CPU checks for the contract, validation and receipts with `blood --froze
 The [typed executor](../metal/README.md) owns compilation, reflection, command submission, GPU timestamps and readback. Use `floki_metal.PassHost` with `floki_pass.MetalOptions`. Applications fetching only the executor avoid the platform driver's callback and mapped-memory requirements. The [shared device implementation](../internal/mtl/README.md) also serves the renderer, worker probe and solver.
 
 ## Plan resident cloth contact
+
+- Keep the [source pins](solver/cloth.blood) paired with the [sphere builders](../cloth_xpbd/sphere.blood). The shared kernel now resolves a snag by node. The fixed C01 template continues to require the no-snag sentinel.
 
 Pass one packed `SolverCloth` template and a [sphere shader](../cloth_xpbd/sphere.blood) to [`solver_cloth`](solver/cloth.blood). The 15 by 20 sheet accepts 1 to 1,200 consecutive sphere records, starting one tick after the template's start tick. Record one group of 128 threads per tick. Rebind `t0` to its 128-byte job row, keep `t1` through `t9` and `u0` through `u2` resident and order storage writes after every dispatch. Metal uses indices 0 through 12 in the same order.
 
@@ -647,6 +649,10 @@ The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 devic
 
 Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a separate H.264 sample encode. The [CLI](../cli/README.md#inspect-an-apple-device) can then check the ray calibration on that same registry ID. CPU callback tests and offline shader inspection open no device.
 
+Use `apple_probe.encode_surface_pair` when a synchronous producer needs to borrow a live renderer. Metal pairs accept exact rational rates, including 24000/1001 and 30000/1001. `apple_probe.encode_upload_pair` prepares both sessions before borrowing one RGBA vector for the two ordered callbacks.
+
+An explicit film `qp` in 0 through 51 selects VideoToolbox compression quality `1 - qp / 51`. VideoToolbox chooses the actual picture quantizers. Low-level clients that omit the optional request retain quality 0.9. The [configuration](apple_encode_config.blood) sets the rational expected frame rate and verifies hardware acceleration on both prepared sessions. The film adapter checks the registry ID and requested quality in `AppleEncoderMetadata`. The legacy packet projection leaves NVENC version and fence values at zero for Apple devices. Windows receipts still require the NVENC ABI and fences.
+
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
@@ -878,7 +884,8 @@ or `.Aces` for Rec.709 display formation.
 Supply a [scene](film_path/unified/scene_eval.blood) with one solved hit
 per pixel, split Mikk corner indices, AP1 materials, sorted projector
 inputs, HDRI and stable emitter indices. Positions are camera relative
-in metres, with positive Z forward and Y down. A zero-area emitter uses
+in right-handed metres with +X right, +Y up, -Z forward and positive
+depth equal to -Z. Raster rows increase down. A zero-area emitter uses
 point intensity. For a finite emitter or diffuse secondary patch, the
 cross product of the spans faces the receiver and RGB is radiance. Supply
 opaque visibility triangles and a bounded extinction function in the grid
@@ -921,6 +928,61 @@ dispatch index. Slang uses set zero and shifts the integrator's t and u
 registers by 1 and 13. The [graph tests](film_path/unified/shaders_tests.blood)
 check the Metal 3.1 structure and bindings. CPU results, compiler readback
 and Metal source checks give no device execution or timing evidence. The
-reference caches two angular tables per solved hit for small validation
-rasters. The GPU uses a shared atlas per material and one-dimensional
-dispatches of up to 65535 groups of 64 pixels.
+reference and GPU share one immutable spectral table per material. The
+hit record carries just the spatial finish, optional F0 override and IOR.
+Use 8 by 8 image tiles and 16 by 8 SER tiles. The exclusive radix prefix
+uses a single group. The graph supports UHD and 8K within the per-axis
+limits. Device capacity still determines which frames fit.
+
+## Submit unified film frames and SVGF v2
+
+Call [film_pipeline_plan](film_path/unified/profile.blood) with the frame, indexed scene
+and configuration. The default profile returns the existing E3.4 plan.
+For `.NextUnified`, match the raster and seed to the frame. The indexed
+scene belongs to the pinned path. The unified host supplies solved hits,
+lights and the opaque acceleration structure through the encoder.
+
+Implement [FilmEncoder](film_path/unified/submission.blood) in the device
+host and call `program.dispatch(epoch, sample)?` once per solved exposure.
+Sample indices start at zero. Use `program.shaders()` for compilation and
+bind every external view before its first read. The Windows
+[film_pipeline_windows](film_path/unified/profile.blood) entry selects the
+pinned DXIL path or submits all unified exposures. The host accumulates
+the exposure outputs. DXR and Vulkan use the HLSL graph. Metal uses MSL.
+The entry checks hardware consent and the measured working set before
+encoding. There is no implicit CPU fallback.
+
+- In `begin`, stage the sample and copy `FilmExposure.raster` into both
+  `@raster` and `FilmUniforms.raster`. Advance the epoch on cuts. Reset
+  previous surfaces, reservoirs, moments and guides when incompatible.
+- In `launch`, bind the supplied kernel and resource views, then dispatch
+  `groups` with `Kernel.threads`. Use the pass extent for its destination
+  and the full image dimensions for the bokeh tile reduction. Set the
+  radix shift, bloom level or wavelet stride from `parameter`. Honor the
+  barrier between every pair of passes, including repeated radix passes.
+- Bind `SurfaceBatch.paint_f0` to `@paintF0`. RGB holds the original paint
+  reflectance and W the unedited IOR. A changed finish adjusts both the
+  spectral envelope and the Snell guide. Bit 31 of a receiver tag marks
+  transmission support for forward and reverse reservoir evaluation.
+  `selectContact` writes the selected emitter displacement and jitter
+  for each pixel. `shadeFilm` tests both sky proposals against `@scene`.
+- In `finish`, wait for completion and sum the one-word-per-pixel
+  `volumeFault` plane. Invalid Air3D estimates zero the pixel's
+  transmittance. A nonzero sum or a missing fence discards the exposure.
+  Only `publish` may expose `beauty`, `rgba8` or persist `diTemporal`,
+  `giTemporal`, `surfaces`, `guides` and `moments` for the next frame.
+
+For STBN, advance the exposure for every sample. The toroidal dimension
+offset chooses a rank and the Owen-Sobol point selects a position inside
+that rank interval. Keep the seed shared across the image. A fixed frame
+and rank cover only the corresponding interval.
+
+The [D3D12 denoise executor](denoise/device.blood) also accepts the
+[three-lobe SVGF v2 layout](../denoise/gpu/svgf_plan.blood). Bind emission
+as a read-only buffer at t6 during resolve. Only u4 and u5 are writable.
+Supply the device working-set allowance in `DenoiseDevicePlan.budget_bytes`
+(default 16 GiB). It covers local buffers, upload staging and readback.
+Each upload has its own resource so combined staging can exceed 4 GiB.
+Each individual buffer and the combined terminal readback remain bounded
+by the D3D12 backend's 4 GiB resource limit. Use `plan.validate()?` for
+a device-free preflight.

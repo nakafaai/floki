@@ -1,0 +1,385 @@
+/// Spatially coherent meshlet clusterizer partitioning triangle meshes into <=256-vertex clusters.
+namespace floki_assets
+
+/// Partition an indexed triangle mesh into spatially coherent GPU meshlets
+/// respecting `<= 256` vertices and `<= 256` triangles per cluster, ordered as
+/// strip-friendly micro-indexed clusters with packed `4x i8` backface cones.
+pub fn build_meshlets(mesh: RawMesh, config: MeshletConfig) -> MeshletMesh fails { Error } {
+    config.validate()?
+    let vcount = mesh.positions.len()
+    if vcount == 0 { fail .InvalidParam { field: "mesh.positions" } }
+    if mesh.indices.is_empty() || (mesh.indices.len() % 3) != 0 {
+        fail .InvalidParam { field: "mesh.indices" }
+    }
+    for p in mesh.positions {
+        if !p.is_finite() { fail .NonFinite }
+    }
+    for idx in mesh.indices {
+        if idx.to_u64() >= vcount {
+            fail .IndexOutOfBounds { index: idx, vertex_count: vcount }
+        }
+    }
+    let normals = if mesh.normals.is_empty() {
+        compute_vertex_normals(mesh.positions.view_of(), mesh.indices.view_of())
+    } else {
+        if mesh.normals.len() != vcount {
+            fail .InvalidParam { field: "mesh.normals" }
+        }
+        for n in mesh.normals {
+            if !n.is_finite() { fail .NonFinite }
+        }
+        mesh.normals.clone()
+    }
+
+    let tri_count = mesh.indices.len() / 3
+    let (aabb_min, aabb_max) = compute_aabb(mesh.positions.view_of())
+    let ext_x = std.f32.max(aabb_max.x - aabb_min.x, 1.0e-6)
+    let ext_y = std.f32.max(aabb_max.y - aabb_min.y, 1.0e-6)
+    let ext_z = std.f32.max(aabb_max.z - aabb_min.z, 1.0e-6)
+
+    // Sort triangles spatially by 30-bit Morton code of centroid.
+    let morton_pairs = Vec.with_capacity<(u32, u64)>(tri_count)
+    let vert_tris = Vec.with_capacity<Vec<u64>>(vcount)
+    for _ in 0u64..vcount { vert_tris.push(Vec.new<u64>()) }
+
+    for t in 0u64..tri_count {
+        let i0 = mesh.indices[t * 3]
+        let i1 = mesh.indices[t * 3 + 1]
+        let i2 = mesh.indices[t * 3 + 2]
+        vert_tris[i0.to_u64()].push(t)
+        vert_tris[i1.to_u64()].push(t)
+        vert_tris[i2.to_u64()].push(t)
+        let p0 = mesh.positions[i0.to_u64()]
+        let p1 = mesh.positions[i1.to_u64()]
+        let p2 = mesh.positions[i2.to_u64()]
+        let cx = ((p0.x + p1.x + p2.x) / 3.0 - aabb_min.x) / ext_x
+        let cy = ((p0.y + p1.y + p2.y) / 3.0 - aabb_min.y) / ext_y
+        let cz = ((p0.z + p1.z + p2.z) / 3.0 - aabb_min.z) / ext_z
+        morton_pairs.push((morton3d(cx, cy, cz), t))
+    }
+    morton_pairs.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else if x.1 < y.1 { .Less }
+        else if x.1 > y.1 { .Greater }
+        else { .Equal }
+    }
+
+    let tri_used = Vec.filled<bool>(tri_count, false)
+    let vert_live = Vec.with_capacity<u32>(vcount)
+    for vi in 0u64..vcount { vert_live.push(vert_tris[vi].len().to_u32()) }
+    let tri_centers = Vec.with_capacity<Vec3f>(tri_count)
+    let tri_normals = Vec.with_capacity<Vec3f>(tri_count)
+    for t in 0u64..tri_count {
+        let p0 = mesh.positions[mesh.indices[t * 3].to_u64()]
+        let p1 = mesh.positions[mesh.indices[t * 3 + 1].to_u64()]
+        let p2 = mesh.positions[mesh.indices[t * 3 + 2].to_u64()]
+        tri_centers.push(p0.add(p1).add(p2).scale(1.0 / 3.0))
+        tri_normals.push(p1.sub(p0).cross(p2.sub(p0)).normalized_or(Vec3f.new(0.0, 1.0, 0.0)))
+    }
+
+    let max_v = config.max_vertices.to_u64()
+    let max_t = config.max_triangles.to_u64()
+    let inv_diag = 1.0 / std.f32.max(aabb_max.sub(aabb_min).length(), 1.0e-5)
+
+    let headers = Vec.new<MeshletHeader>()
+    let meshlet_vertices = Vec.new<u32>()
+    let meshlet_triangles = Vec.new<u8>()
+    let morton_cursor: u64 = 0
+    let remaining = tri_count
+
+    while remaining > 0 {
+        while morton_cursor < tri_count && tri_used[morton_pairs[morton_cursor].1] {
+            morton_cursor += 1
+        }
+        if morton_cursor >= tri_count { break }
+
+        // Stage 1: Grow a spatially compact, normal-cone-coherent triangle cluster
+        // using boundary-peeling (lowest live vertex valence) to avoid sliver islands.
+        let seed_t = morton_pairs[morton_cursor].1
+        let best_seed_val: u32 = 999999
+        let scan_end = std.num.min(tri_count, morton_cursor + 64)
+        for si in morton_cursor..scan_end {
+            let ct = morton_pairs[si].1
+            if tri_used[ct] { continue }
+            let va = vert_live[mesh.indices[ct * 3].to_u64()]
+            let vb = vert_live[mesh.indices[ct * 3 + 1].to_u64()]
+            let vc_ = vert_live[mesh.indices[ct * 3 + 2].to_u64()]
+            let mv = std.num.min(va, std.num.min(vb, vc_))
+            if mv < best_seed_val {
+                best_seed_val = mv
+                seed_t = ct
+                if mv <= 2 { break }
+            }
+        }
+
+        let cluster_tris = Vec.with_capacity<u64>(max_t)
+        let cluster_verts = Set.new<u32>()
+        let frontier_tris = Vec.new<u64>()
+        let in_frontier = Set.new<u64>()
+
+        let c_sum = Vec3f.zero()
+        let n_sum = Vec3f.zero()
+        let seed_axis = tri_normals[seed_t]
+
+        let add_t: Option<u64> = .Some(seed_t)
+        while cluster_tris.len() < max_t {
+            let .Some(t_idx) = add_t else { break }
+            tri_used[t_idx] = true
+            remaining -= 1
+            cluster_tris.push(t_idx)
+            c_sum = c_sum.add(tri_centers[t_idx])
+            n_sum = n_sum.add(tri_normals[t_idx])
+
+            let vs: [u32; 3] = [
+                mesh.indices[t_idx * 3],
+                mesh.indices[t_idx * 3 + 1],
+                mesh.indices[t_idx * 3 + 2],
+            ]
+            for v in vs {
+                let vu = v.to_u64()
+                if vert_live[vu] > 0 { vert_live[vu] -= 1 }
+                if cluster_verts.insert(v) {
+                    for nt in vert_tris[vu] {
+                        if !tri_used[nt] && in_frontier.insert(nt) {
+                            frontier_tris.push(nt)
+                        }
+                    }
+                }
+            }
+
+            if cluster_tris.len() >= max_t || remaining == 0 {
+                add_t = .None
+                break
+            }
+
+            let inv_cnt = 1.0 / cluster_tris.len().to_f32()
+            let cur_center = c_sum.scale(inv_cnt)
+            let cur_axis = n_sum.normalized_or(tri_normals[seed_t])
+
+            let best_score: f32 = -1.0e9
+            let best_cand: Option<u64> = .None
+            for cand_t in frontier_tris {
+                if tri_used[cand_t] { continue }
+                let ca = mesh.indices[cand_t * 3]
+                let cb = mesh.indices[cand_t * 3 + 1]
+                let cc = mesh.indices[cand_t * 3 + 2]
+                let new_v: u64 = 0
+                if !cluster_verts.contains(ca) { new_v += 1 }
+                if !cluster_verts.contains(cb) && cb != ca { new_v += 1 }
+                if !cluster_verts.contains(cc) && cc != ca && cc != cb { new_v += 1 }
+                if cluster_verts.len() + new_v > max_v { continue }
+
+                let ndot = tri_normals[cand_t].dot(cur_axis)
+                let ndot_seed = tri_normals[cand_t].dot(seed_axis)
+                // Keep cones tight (~45 deg half-angle) without axis drift so GPU backface
+                // cone culling rejects backside clusters effectively while planar surfaces pack to 256 tris.
+                if cluster_tris.len() >= 16 && (ndot < 0.68 || ndot_seed < 0.65) { continue }
+
+                let shared = (3 - new_v).to_f32()
+                // Strongly reward finishing vertices that only have 1-2 unused tris left.
+                let close_bonus: f32 = 0.0
+                if vert_live[ca.to_u64()] <= 2 { close_bonus += 4.0 }
+                if vert_live[cb.to_u64()] <= 2 { close_bonus += 4.0 }
+                if vert_live[cc.to_u64()] <= 2 { close_bonus += 4.0 }
+                let dist = tri_centers[cand_t].sub(cur_center).length() * inv_diag
+                let score = shared * 8.0 + close_bonus + ndot * 3.0 - dist * 8.0
+                if score > best_score {
+                    best_score = score
+                    best_cand = .Some(cand_t)
+                }
+            }
+            add_t = best_cand
+        }
+
+        // Stage 2: Order cluster triangles using deterministic Rossignac Spiral
+        // CLERS Edgebreaker traversal so quad rows emit periodic R/C runs and
+        // local vertices 0..V-1 follow exact parallelogram prediction order.
+        let ct_len = cluster_tris.len()
+        let ct_used = Vec.filled<bool>(ct_len, false)
+        let local_map = Map.new<u32, u8>()
+        let local_verts = Vec.with_capacity<u32>(cluster_verts.len())
+        let local_tris = Vec.with_capacity<(u8, u8, u8)>(ct_len)
+
+        let edge_to_ci = Map.new<u64, Vec<u64>>()
+        for ci in 0u64..ct_len {
+            let t_idx = cluster_tris[ci]
+            let a = mesh.indices[t_idx * 3]
+            let b = mesh.indices[t_idx * 3 + 1]
+            let c = mesh.indices[t_idx * 3 + 2]
+            let es: [(u32, u32); 3] = [(a, b), (b, c), (c, a)]
+            for e in es {
+                let k = (e.0.to_u64() << 32u64) | e.1.to_u64()
+                if edge_to_ci.lookup(k) is .Some(next_list) {
+                    next_list.push(ci)
+                    edge_to_ci.insert(k, move next_list)
+                } else {
+                    edge_to_ci.insert(k, [ci])
+                }
+            }
+        }
+
+        let seen_dir = Set.new<u32>()
+        let edges = Vec.new<LoopEdge>()
+        let gate_hint: Option<u64> = .None
+        let emitted: u64 = 0
+
+        while emitted < ct_len {
+            let picked_gate = pick_spiral_gate(edges.view_of(), seen_dir, gate_hint)
+            if picked_gate is .Some(gid) {
+                let ge = edges[gid]
+                let ga = local_verts[ge.a.to_u64()]
+                let gb = local_verts[ge.b.to_u64()]
+                let rev_k = (gb.to_u64() << 32u64) | ga.to_u64()
+                let matched: Option<(u64, u32)> = .None
+                if edge_to_ci.get_view(rev_k) is .Some(cands) {
+                    for ci in cands {
+                        if ct_used[ci] { continue }
+                        let t_idx = cluster_tris[ci]
+                        let a = mesh.indices[t_idx * 3]
+                        let b = mesh.indices[t_idx * 3 + 1]
+                        let c = mesh.indices[t_idx * 3 + 2]
+                        if a == gb && b == ga { matched = .Some((ci, c)); break }
+                        if b == gb && c == ga { matched = .Some((ci, a)); break }
+                        if c == gb && a == ga { matched = .Some((ci, b)); break }
+                    }
+                }
+                let .Some((best_ci, gw)) = matched else {
+                    edges[gid].alive = false
+                    gate_hint = .Some(ge.next)
+                    continue
+                }
+                ct_used[best_ci] = true
+                emitted += 1
+                let lw: u8 = match local_map.lookup(gw) {
+                    .Some(lv) => lv,
+                    .None => {
+                        let lv = local_verts.len().to_u8()
+                        local_verts.push(gw)
+                        local_map.insert(gw, lv)
+                        lv
+                    },
+                }
+                local_tris.push((ge.b, ge.a, lw))
+                let _ = seen_dir.insert(local_edge_key(ge.b, ge.a))
+                let _ = seen_dir.insert(local_edge_key(ge.a, lw))
+                let _ = seen_dir.insert(local_edge_key(lw, ge.b))
+
+                let gn_id = ge.next
+                let gp_id = ge.prev
+                let is_e = gn_id != gid && gp_id != gid && edges[gn_id].next == gp_id &&
+                    edges[gn_id].alive && edges[gp_id].alive && lw == edges[gn_id].b
+                let is_r = !is_e && gn_id != gid && edges[gn_id].alive && lw == edges[gn_id].b
+                let is_l = !is_e && !is_r && gp_id != gid && edges[gp_id].alive && lw == edges[gp_id].a
+
+                edges[gid].alive = false
+                if is_e {
+                    edges[gn_id].alive = false
+                    edges[gp_id].alive = false
+                    gate_hint = .None
+                } else if is_r {
+                    let after_gn = edges[gn_id].next
+                    edges[gn_id].alive = false
+                    let en = spiral_push_edge(mut edges, ge.a, lw, ge.b, seen_dir)
+                    spiral_link(mut edges, gp_id, en)
+                    spiral_link(mut edges, en, after_gn)
+                    gate_hint = .Some(en)
+                } else if is_l {
+                    let before_gp = edges[gp_id].prev
+                    edges[gp_id].alive = false
+                    let en = spiral_push_edge(mut edges, lw, ge.b, ge.a, seen_dir)
+                    spiral_link(mut edges, before_gp, en)
+                    spiral_link(mut edges, en, gn_id)
+                    gate_hint = .Some(en)
+                } else {
+                    let el = spiral_push_edge(mut edges, ge.a, lw, ge.b, seen_dir)
+                    let er = spiral_push_edge(mut edges, lw, ge.b, ge.a, seen_dir)
+                    spiral_link(mut edges, gp_id, el)
+                    spiral_link(mut edges, el, er)
+                    spiral_link(mut edges, er, gn_id)
+                    gate_hint = .Some(er)
+                }
+            } else {
+                let seed_ci: u64 = 0
+                for ci in 0u64..ct_len {
+                    if !ct_used[ci] { seed_ci = ci; break }
+                }
+                ct_used[seed_ci] = true
+                emitted += 1
+                let t_idx = cluster_tris[seed_ci]
+                let g0 = mesh.indices[t_idx * 3]
+                let g1 = mesh.indices[t_idx * 3 + 1]
+                let g2 = mesh.indices[t_idx * 3 + 2]
+                let l0: u8 = match local_map.lookup(g0) {
+                    .Some(lv) => lv,
+                    .None => {
+                        let lv = local_verts.len().to_u8()
+                        local_verts.push(g0)
+                        local_map.insert(g0, lv)
+                        lv
+                    },
+                }
+                let l1: u8 = match local_map.lookup(g1) {
+                    .Some(lv) => lv,
+                    .None => {
+                        let lv = local_verts.len().to_u8()
+                        local_verts.push(g1)
+                        local_map.insert(g1, lv)
+                        lv
+                    },
+                }
+                let l2: u8 = match local_map.lookup(g2) {
+                    .Some(lv) => lv,
+                    .None => {
+                        let lv = local_verts.len().to_u8()
+                        local_verts.push(g2)
+                        local_map.insert(g2, lv)
+                        lv
+                    },
+                }
+                local_tris.push((l0, l1, l2))
+                let _ = seen_dir.insert(local_edge_key(l0, l1))
+                let _ = seen_dir.insert(local_edge_key(l1, l2))
+                let _ = seen_dir.insert(local_edge_key(l2, l0))
+                let e0 = spiral_push_edge(mut edges, l0, l1, l2, seen_dir)
+                let e1 = spiral_push_edge(mut edges, l1, l2, l0, seen_dir)
+                let e2 = spiral_push_edge(mut edges, l2, l0, l1, seen_dir)
+                spiral_link(mut edges, e0, e1)
+                spiral_link(mut edges, e1, e2)
+                spiral_link(mut edges, e2, e0)
+                gate_hint = .Some(e0)
+            }
+        }
+
+        let v_off = meshlet_vertices.len().to_u32()
+        let t_off = meshlet_triangles.len().to_u32()
+        let (center, radius) = compute_meshlet_sphere(mesh.positions.view_of(), local_verts.view_of())
+        let cone = compute_meshlet_cone(mesh.positions.view_of(), local_verts.view_of(), local_tris.view_of())
+
+        headers.push(MeshletHeader {
+            vertex_offset: v_off,
+            triangle_offset: t_off,
+            vertex_count: local_verts.len().to_u16(),
+            triangle_count: local_tris.len().to_u16(),
+            cone_axis_cutoff: cone,
+            bound_center_x: center.x,
+            bound_center_y: center.y,
+            bound_center_z: center.z,
+            bound_radius: radius,
+        })
+        for gv in local_verts { meshlet_vertices.push(gv) }
+        for lt in local_tris {
+            meshlet_triangles.push(lt.0)
+            meshlet_triangles.push(lt.1)
+            meshlet_triangles.push(lt.2)
+        }
+    }
+
+    MeshletMesh {
+        headers: move headers,
+        meshlet_vertices: move meshlet_vertices,
+        meshlet_triangles: move meshlet_triangles,
+        positions: mesh.positions.clone(),
+        normals: move normals,
+    }
+}

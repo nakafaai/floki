@@ -1,0 +1,104 @@
+namespace floki_film_host
+
+/// The first MP4 is also projected into the original stats fields for callers
+/// that request a single track. Paths are relative to the delivery directory.
+@derive(Eq, std.Json)
+pub struct AppleMp4 {
+    pub file: str
+    pub bytes: u64
+    pub sha256: str
+    pub video_sha256: str
+    pub packets: u32
+}
+
+priv layer MetalMovFile(fd: view std.os.Fd): floki_interop.MovSource needs { std.sys.Fs } {
+    fn read_at(offset: u64, count: u64, mut out: std.bytes.Bytes) fails { floki_interop.MovError } {
+        let n = std.sys.Fs.read_at(fd, offset, count, mut out) catch { _ => fail .Read }
+        if n != count || out.len() != count { fail .Read }
+    }
+}
+
+priv fn validate_apple_delivery(view: floki_interop.MuxView, codec: str, samples: u64, mp4: bool)
+    fails { floki_core.FlokiError } {
+    if metal_codec_ids(codec).is_none() { fail .Invalid { field: "film.deliver.codec" } }
+    let .Some(clock) = floki_interop.VideoClock.try_rational(view.fps_num, view.fps_den) else {
+        fail .Invalid { field: "film.deliver.rate" }
+    }
+    if !mp4 { return }
+    let _ = clock.video_duration(view.frames.to_u64()) catch { _ => fail .Invalid { field: "film.deliver.rate" } }
+    let audio = floki_interop.AacPlan.for_samples(floki_interop.AAC_SAMPLE_RATE, samples) catch {
+        _ => fail .Invalid { field: "film.deliver.mp4.audio" }
+    }
+    if audio.packet_count() > (std.u32.MAX / floki_interop.AAC_FRAME_SAMPLES).to_u64() ||
+        !floki_interop.av_duration_within_samples(clock, view.frames.to_u64(), samples, 1) {
+        fail .Invalid { field: "film.deliver.mp4.clock" }
+    }
+}
+
+// Read the fast-start index only. The streaming parser below pins the entire
+// file, verifies every length-delimited access unit and hashes the video track.
+priv fn verify_mp4_index(fd: std.os.Fd, info: floki_interop.MovDelivery)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let invalid = floki_core.FlokiError.Invalid { field: "film.deliver.mp4.index" }
+    let front = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 16, mut front)? != 16 { fail invalid }
+    let ftyp = floki_interop.MovieBoxHeader.parse(front.view_of(), info.file_bytes) catch { _ => fail invalid }
+    if ftyp.length > 4096 { fail invalid }
+    front.clear()
+    if std.sys.Fs.read_at(fd, ftyp.length, 16, mut front)? != 16 { fail invalid }
+    let moov = floki_interop.MovieBoxHeader.parse(front.view_of(), info.file_bytes - ftyp.length) catch { _ => fail invalid }
+    if moov.tag != 0x6d6f6f76 || moov.length > 67108864 { fail invalid }
+    let prefix = ftyp.length + moov.length
+    front.clear()
+    if std.sys.Fs.read_at(fd, 0, prefix, mut front)? != prefix { fail invalid }
+    let brands = floki_interop.parse_mp4_ftyp(front.view_of()) catch { _ => fail invalid }
+    let brand = if info.codec == .Hevc { "hvc1" } else { "avc1" }
+    if brands.major_brand != "isom" || !brands.compatible_brands.contains(brand) { fail invalid }
+    let parsed = floki_interop.parse_mp4_metadata(front.view_of()[ftyp.length + moov.header..prefix],
+        info.file_bytes, ftyp.length, .Some(prefix)) catch { _ => fail invalid }
+    if parsed.video_tracks.len() != 1 || parsed.movie_timescale != info.timescale { fail invalid }
+    let track: view floki_interop.VideoTrackInfo = parsed.video_tracks[0]
+    if track.timescale != info.timescale || track.duration != info.frames.to_u64() * info.sample_delta.to_u64() ||
+        track.samples.len() != info.frames.to_u64() || !track.unity_matrix_ok ||
+        (if info.codec == .Hevc { !track.is_hvc1 } else { !track.is_avc1 }) { fail invalid }
+    floki_interop.verify_delivery_audio_track(parsed, info.fps_num, info.frames, info.fps_den) catch { _ => fail invalid }
+    floki_interop.verify_aac_roll(front.view_of(), info.packets) catch { _ => fail invalid }
+    front.clear()
+    if std.sys.Fs.read_at(fd, prefix, 16, mut front)? != 16 { fail invalid }
+    let mdat = floki_interop.MovieBoxHeader.parse(front.view_of(), info.file_bytes - prefix) catch { _ => fail invalid }
+    if mdat.tag != 0x6d646174 || mdat.length != info.file_bytes - prefix { fail invalid }
+    let next = prefix + mdat.header
+    for sample in track.samples {
+        if sample.offset != next || sample.duration != info.sample_delta { fail invalid }
+        next += sample.size.to_u64()
+    }
+    for sample in parsed.audio_tracks[0].samples {
+        if sample.offset != next { fail invalid }
+        next += sample.size.to_u64()
+    }
+    if next != info.file_bytes { fail invalid }
+}
+
+priv fn verify_staged_mp4(path: str, id: std.sys.FileId, info: floki_interop.MovDelivery)
+    -> std.sys.Stat needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let before = std.sys.Fs.lstat(path)?
+    let invalid = floki_core.FlokiError.Invalid { field: "film.deliver.mp4.verify" }
+    if before.kind != .File || before.file_id() != .Some(id) || before.nlink != 1 ||
+        before.len != info.file_bytes { fail invalid }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        if std.sys.Fs.stat_fd(fd)? != before { fail invalid }
+        verify_mp4_index(fd, info)?
+        let check = provide { MetalMovFile(fd) } {
+            floki_interop.remux_mp4_source(info.file_bytes, info.sha256, .Some(info.codec),
+                .Some((info.fps_num, info.fps_den))) { _, _ => () } catch { _ => fail invalid }
+        }
+        if check.video_sha256 != info.video_sha256 || check.width != info.width || check.height != info.height ||
+            check.frames != info.frames || check.packets != info.packets || check.source_sha256 != info.sha256 ||
+            std.sys.Fs.stat_fd(fd)? != before { fail invalid }
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.lstat(path)? != before { fail invalid }
+    before
+}

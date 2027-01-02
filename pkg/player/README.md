@@ -301,17 +301,22 @@ invalid frame reaches stdout.
 ## Embed a native session
 
 In Blood, pass a fresh [Playback](playback.blood) to
-`floki_player.NativeSession.new(move playback)?`. Construction checks and
-stores the initial frame. Call `session.copy_frame(mut output)` to copy it.
+`floki_player.NativeSession.new(move playback)?`. Construction validates the
+physical bindings and stores them alongside the checked initial frame. Call `session.copy_frame(mut output)` to copy it.
 Only a complete copy permits `session.advance(actions)` to commit one tick.
 Repeat the copy after every successful advance, including the last tick.
 
 The [starter bridge](../cli/game/native/bridge.blood) exposes the same
-sequence through four functions. Follow the generated header's thread and
+sequence through five functions. Follow the generated header's thread and
 trap rules. Keep the token on the creating thread and supply your own buffers.
 
 1. Call `floki_game_open(level, seed)`. A nonzero token identifies the
-   session. Invalid levels and invalid initial frames fail before delivery.
+   session. Invalid levels, controls or initial frames fail before delivery.
+   Optionally call `floki_game_bindings` with that token and a writable byte
+   slice. It copies the validated `bindings_hex` value followed by LF. The
+   empty list is one LF byte. Size queries and short copies follow the frame
+   rules below. This read never acknowledges a frame or gates advancement.
+   In Blood use `session.copy_bindings(mut output)`.
 2. Call `floki_game_frame` with the token and a writable byte slice. It
    returns the required byte count, including LF and excluding any NUL.
    Query with zero capacity or retry a short buffer. Both leave the buffer

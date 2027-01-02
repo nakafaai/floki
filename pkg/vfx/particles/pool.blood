@@ -1,0 +1,280 @@
+/// Deterministic GPU-aligned particle pool storage, collision events, and spawning.
+namespace floki_vfx
+@derive(Copy, Eq, std.Json)
+pub enum VfxCollisionKind {
+    BrickSdf,
+    Analytic,
+    DepthBuffer,
+}
+
+/// Emitted whenever a simulated particle impacts a Brick SDF, analytic collider,
+/// or Reversed-Z depth buffer surface.
+@derive(Eq, std.Json)
+pub struct VfxCollisionEvent {
+    pub particle_index: u32
+    pub kind: VfxCollisionKind
+    pub position: floki_math.Vec3
+    pub normal: floki_math.Vec3
+    pub impact_speed: f64
+    pub velocity_transfer: floki_math.Vec3
+    pub tick_index: u64
+}
+
+/// Per-step summary returned by `ParticlePool.step*`.
+@derive(Eq)
+pub struct VfxStepReport {
+    pub spawned: u32
+    pub sub_spawned: u32
+    pub killed: u32
+    pub alive_count: u32
+    pub collisions: Vec<VfxCollisionEvent>
+}
+
+priv struct PendingSubSpawn {
+    priv rule: SubEmitterRule
+    priv origin: floki_math.Vec3
+    priv parent_vel: floki_math.Vec3
+    priv normal: floki_math.Vec3
+}
+
+/// Deterministic fixed-capacity GPU-ready particle pool with dead-list recycling,
+/// modular Niagara force stack, dual Brick-SDF + Reversed-Z depth collision,
+/// sub-emitter spawning, and bit-exact BLAKE3 digests.
+pub struct ParticlePool {
+    pub max_particles: u32
+    pub particles: Vec<GpuParticle>
+    priv spawn_sizes: Vec<f32>
+    priv spin_axes: Vec<floki_math.Vec3>
+    priv free_list: Vec<u32>
+    priv alive_indices: Vec<u32>
+    priv rng_state: u64
+    pub elapsed_s: f64
+    pub tick_index: u64
+    priv schedule: EmissionSchedule
+}
+
+priv fn initial_state(seed: floki_core.Seed) -> u64 {
+    if seed.state == 0 { 0x9e37_79b9_7f4a_7c15u64 } else { seed.state }
+}
+
+pub fn ParticlePool.new(max_particles: u32, seed: floki_core.Seed) -> ParticlePool fails { floki_core.FlokiError } {
+    if max_particles == 0 {
+        fail .Invalid { field: "particle_pool.max_particles" }
+    }
+    let cap = max_particles.to_u64()
+    let particles = Vec.filled<GpuParticle>(cap, GpuParticle.dead())
+    let spin_axes = Vec.filled<floki_math.Vec3>(cap, floki_math.vec3(0.0, 1.0, 0.0))
+    let free_list = Vec.with_capacity<u32>(cap)
+    // Push in reverse so popping yields ascending indices 0, 1, 2, ...
+    let i = max_particles
+    while i > 0 {
+        i -= 1
+        free_list.push(i)
+    }
+    let init_rng = initial_state(seed)
+    ParticlePool {
+        max_particles,
+        particles,
+        spawn_sizes: Vec.filled<f32>(cap, 0.0f32),
+        spin_axes,
+        free_list,
+        alive_indices: Vec.with_capacity<u32>(cap),
+        rng_state: init_rng,
+        elapsed_s: 0.0,
+        tick_index: 0,
+        schedule: EmissionSchedule {},
+    }
+}
+
+pub fn ParticlePool.alive_count(pool: ParticlePool) -> u32 {
+    pool.alive_indices.len().to_u32()
+}
+
+pub fn ParticlePool.free_count(pool: ParticlePool) -> u32 {
+    pool.free_list.len().to_u32()
+}
+
+pub fn ParticlePool.alive_list(pool: ParticlePool) -> [u32] {
+    pool.alive_indices.view_of()
+}
+
+priv fn safe_normalize(v: floki_math.Vec3, fallback: floki_math.Vec3) -> floki_math.Vec3 {
+    let n = v.length()
+    if !std.f64.is_finite(n) || n < 1e-12 { return fallback }
+    v.scale(1.0 / n)
+}
+
+priv fn pop_free_slot(mut pool: ParticlePool) -> Option<u32> {
+    if pool.free_list.is_empty() { return .None }
+    let last = pool.free_list.len() - 1
+    let idx = pool.free_list[last]
+    pool.free_list.truncate(last)
+    .Some(idx)
+}
+
+/// Build orthonormal tangent basis `(t1, t2)` perpendicular to unit `axis`.
+priv fn orthonormal_basis(axis: floki_math.Vec3) -> (floki_math.Vec3, floki_math.Vec3) {
+    let ref_v = if std.f64.abs(axis.y) < 0.9 {
+        floki_math.vec3(0.0, 1.0, 0.0)
+    } else {
+        floki_math.vec3(1.0, 0.0, 0.0)
+    }
+    let t1 = axis.cross(ref_v)
+    let len = t1.length()
+    let u1 = if len > 1e-12 { t1.scale(1.0 / len) } else { floki_math.vec3(1.0, 0.0, 0.0) }
+    let u2 = axis.cross(u1)
+    (u1, u2)
+}
+
+priv fn cumulative_areas(triangles: [EmitTriangle]) -> Vec<f64> {
+    let total = 0.0
+    let areas = Vec.with_capacity<f64>(triangles.len)
+    for tri in triangles {
+        total += 0.5 * tri.b.sub(tri.a).cross(tri.c.sub(tri.a)).length()
+        areas.push(total)
+    }
+    areas
+}
+
+/// Largest PCG word inside the inclusive area interval. Preserve the final
+/// interval at 2^32 and the first-triangle fallback for a degenerate mesh.
+priv fn triangle_threshold(area: f64, total: f64) -> u32 {
+    if area >= total { return std.u32.MAX }
+    std.f64.floor((area / total) * 4294967296.0).to_u32()
+}
+
+priv fn emitter_flags_from_config(cfg: EmitterConfig) -> u32 {
+    let flags = PARTICLE_FLAG_ALIVE
+    if cfg.mesh_particle.is_some() { flags = flags | PARTICLE_FLAG_MESH }
+    if cfg.collide_depth { flags = flags | PARTICLE_FLAG_COLLIDE_DEPTH }
+    if cfg.collide_sdf { flags = flags | PARTICLE_FLAG_COLLIDE_SDF }
+    if cfg.kill_on_hit { flags = flags | PARTICLE_FLAG_KILL_ON_HIT }
+    for sub in cfg.sub_emitters {
+        match sub.trigger {
+            .OnCollision => flags = flags | PARTICLE_FLAG_SUBEMIT_ON_HIT,
+            .OnDeath => flags = flags | PARTICLE_FLAG_SUBEMIT_ON_DEATH,
+        }
+    }
+    flags
+}
+
+/// Spawn one particle directly into the pool using `config`. Returns `.Some(index)`
+/// when a free slot was available, or `.None` when the pool is full.
+pub fn ParticlePool.spawn_one(mut pool: ParticlePool, config: EmitterConfig) -> Option<u32> {
+    let .Some(idx) = pop_free_slot(mut pool) else { return .None }
+    let (s1, pos, dir) = sample_spawn_shape(pool.rng_state, config.origin, config.spawn_shape)
+    let (s2, speed) = particle_range(s1, config.speed_min, config.speed_max)
+    let (s3, life) = particle_range(s2, config.lifetime_min, config.lifetime_max)
+    let (s4, base_size) = particle_range(s3, config.size_min, config.size_max)
+    let (s5, rot) = particle_range(s4, config.rotation_min, config.rotation_max)
+    let (s6, ang_vel) = particle_range(s5, config.angular_vel_min, config.angular_vel_max)
+    let (s7, p_seed) = vfx_rng_next_u32(s6)
+
+    let vel = StepVector { x: dir.x * speed.to_f32(), y: dir.y * speed.to_f32(), z: dir.z * speed.to_f32() }
+    let c0 = config.color_over_life.eval(0.0)
+    let a0 = (c0[3].to_f64() * config.opacity_over_life.eval(0.0)).to_f32()
+    let sz0 = (base_size * std.f64.max(0.0, config.size_over_life.eval(0.0))).to_f32()
+
+    let mesh_id: u32 = 0
+    let mat_slot: u32 = 0
+    let spin_axis = floki_math.vec3(0.0, 1.0, 0.0)
+    let s_final = s7
+    if config.mesh_particle is .Some(mp) {
+        mesh_id = mp.mesh_id
+        mat_slot = mp.material_slot
+        let (sa, sx) = particle_range(s7, mp.spin_min.x, mp.spin_max.x)
+        let (sb, sy) = particle_range(sa, mp.spin_min.y, mp.spin_max.y)
+        let (sc, sz) = particle_range(sb, mp.spin_min.z, mp.spin_max.z)
+        spin_axis = floki_math.vec3(sx, sy, sz)
+        s_final = sc
+    }
+    pool.rng_state = s_final
+
+    let slot = idx.to_u64()
+    pool.particles[slot] = GpuParticle {
+        pos_x: pos.x, pos_y: pos.y, pos_z: pos.z, age: 0.0f32,
+        vel_x: vel.x, vel_y: vel.y, vel_z: vel.z, lifetime: life.to_f32(),
+        color_r: c0[0], color_g: c0[1], color_b: c0[2], color_a: a0,
+        size: sz0, rotation: rot.to_f32(), angular_vel: ang_vel.to_f32(), sub_uv_frame: 0.0f32,
+        flags: emitter_flags_from_config(config),
+        seed: p_seed,
+        mesh_id,
+        material_slot: mat_slot,
+        orient_x: 0.0f32, orient_y: 0.0f32, orient_z: 0.0f32, orient_w: 1.0f32,
+    }
+    pool.spawn_sizes[slot] = base_size.to_f32()
+    pool.spin_axes[slot] = spin_axis
+    pool.alive_indices.push(idx)
+    .Some(idx)
+}
+
+/// Spawn a manually specified particle (useful for deterministic collision/sort tests).
+pub fn ParticlePool.spawn_custom(
+    mut pool: ParticlePool,
+    pos: floki_math.Vec3,
+    vel: floki_math.Vec3,
+    lifetime: f64,
+    size: f64,
+    flags: u32,
+) -> Option<u32> {
+    let .Some(idx) = pop_free_slot(mut pool) else { return .None }
+    let (s1, p_seed) = vfx_rng_next_u32(pool.rng_state)
+    pool.rng_state = s1
+    let slot = idx.to_u64()
+    pool.particles[slot] = GpuParticle {
+        pos_x: pos.x.to_f32(), pos_y: pos.y.to_f32(), pos_z: pos.z.to_f32(), age: 0.0f32,
+        vel_x: vel.x.to_f32(), vel_y: vel.y.to_f32(), vel_z: vel.z.to_f32(), lifetime: lifetime.to_f32(),
+        color_r: 1.0f32, color_g: 1.0f32, color_b: 1.0f32, color_a: 1.0f32,
+        size: size.to_f32(), rotation: 0.0f32, angular_vel: 0.0f32, sub_uv_frame: 0.0f32,
+        flags: flags | PARTICLE_FLAG_ALIVE,
+        seed: p_seed,
+        mesh_id: 0u32,
+        material_slot: 0u32,
+        orient_x: 0.0f32, orient_y: 0.0f32, orient_z: 0.0f32, orient_w: 1.0f32,
+    }
+    pool.spawn_sizes[slot] = size.to_f32()
+    pool.spin_axes[slot] = floki_math.vec3(0.0, 1.0, 0.0)
+    pool.alive_indices.push(idx)
+    .Some(idx)
+}
+
+priv fn spawn_sub_particle(
+    mut pool: ParticlePool,
+    req: PendingSubSpawn,
+) -> Option<u32> {
+    let .Some(idx) = pop_free_slot(mut pool) else { return .None }
+    let (s2, vel) = child_velocity(pool.rng_state, req)
+    let (s3, p_seed) = vfx_rng_next_u32(s2)
+    pool.rng_state = s3
+
+    let slot = idx.to_u64()
+    // Sub-emitted particles clear sub-emitter flags to prevent runaway cascades.
+    pool.particles[slot] = GpuParticle {
+        pos_x: req.origin.x.to_f32(), pos_y: req.origin.y.to_f32(), pos_z: req.origin.z.to_f32(), age: 0.0f32,
+        vel_x: vel.x, vel_y: vel.y, vel_z: vel.z, lifetime: req.rule.lifetime_s.to_f32(),
+        color_r: req.rule.color[0], color_g: req.rule.color[1], color_b: req.rule.color[2], color_a: req.rule.color[3],
+        size: req.rule.size.to_f32(), rotation: 0.0f32, angular_vel: 0.0f32, sub_uv_frame: 0.0f32,
+        flags: PARTICLE_FLAG_ALIVE,
+        seed: p_seed,
+        mesh_id: req.rule.child_emitter_id,
+        material_slot: 0u32,
+        orient_x: 0.0f32, orient_y: 0.0f32, orient_z: 0.0f32, orient_w: 1.0f32,
+    }
+    pool.spawn_sizes[slot] = req.rule.size.to_f32()
+    pool.spin_axes[slot] = floki_math.vec3(0.0, 1.0, 0.0)
+    pool.alive_indices.push(idx)
+    .Some(idx)
+}
+
+priv fn integrate_quat(q: floki_math.Quat, omega: floki_math.Vec3, dt: f64) -> floki_math.Quat {
+    let w_mag = omega.length()
+    if !std.f64.is_finite(w_mag) || w_mag < 1e-12 { return q }
+    let half_angle = 0.5 * w_mag * dt
+    let (s, c) = std.f64.sin_cos(half_angle)
+    let scale = s / w_mag
+    let dq = floki_math.Quat { x: omega.x * scale, y: omega.y * scale, z: omega.z * scale, w: c }
+    let next = dq.mul(q)
+    let n = std.f64.sqrt(next.x * next.x + next.y * next.y + next.z * next.z + next.w * next.w)
+    if !std.f64.is_finite(n) || n < 1e-12 { return floki_math.Quat.IDENTITY }
+    floki_math.Quat { x: next.x / n, y: next.y / n, z: next.z / n, w: next.w / n }
+}

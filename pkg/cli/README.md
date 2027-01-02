@@ -287,6 +287,8 @@ Declare both the slug and profile as `ios-sim-arm64` for the ARM64 iOS Simulator
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
+Call `floki_game_bindings` to copy the validated protocol 2 controls and LF. The optional copy follows the frame buffer size rules and leaves frame delivery unchanged. Build the generated bridge with a player revision that includes `NativeSession.copy_bindings` using `game new DIR --floki-rev SHA`.
+
 Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thread that opened the handle. Call `floki_game_frame` before the first advance and after each accepted tick. If the buffer is too short, the call leaves it untouched and returns the required byte count, including LF. Copy the full frame before calling `floki_game_advance` again. A return value of 1 from advance commits one tick. If frame delivery then returns zero, close the handle and treat the session as failed. Replaying that input could apply it twice.
 
 ### Inspect or display a verified player
@@ -651,9 +653,9 @@ In the [signal house](proof_harbor.blood), the player crosses a flooded room beh
 
 The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
 
-## Replay Tide Tower offline
+## Pack, verify, and preview a Steam release offline
 
-Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise the current-save update and rollback cycle.
+Use `floki steam pack PLAN SOURCE NEW_PACKAGE` to assemble an offline package from a validated release plan and source tree. Check its independent index pin with `floki steam verify PACKAGE PIN`. Stage a local non-uploading preview with `floki steam preview GRANT GRANT_PIN RUNTIME PACKAGE PIN NEW_PREVIEW` (reports `"uploaded":false`). Use `floki steam vdf preview` below to write SteamPipe app and depot preview scripts without invoking SteamCMD.
 
 ## Generate a SteamPipe preview
 
@@ -729,6 +731,8 @@ Run `floki torture list C50` to inspect a [progressive seam case](torture_fractu
 ## Compare a torn seam with an intact sheet
 
 The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
+
+The [C43 regression](torture_tear_tests.blood) pins the torn sheet at tick 106 and checks which vertices carry the contact load as the seam opens. Nearly parallel edges can have almost identical gaps at opposite ends. The closest point determines how the solver distributes the force, so a change in contact weights can alter the recoil from tick 107 onward. Check both the raw torn trace and the peak strain series when reviewing the reference digest.
 
 ## Frame six measured contacts
 
@@ -1275,7 +1279,11 @@ Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines
 
 To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet_kernels_pack.blood) emits one element format and one corner order for both integration methods.
 
-For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). The solver's ceiling fell from 2,086 to 1,908 lines. The audit and its [tests](../deformable/crossings_tests.blood) each use the regular 800-line limit.
+For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). Separating [sweep tests for moving features](../deformable/contact/sweep.blood), [contact energy](../deformable/cloth_energy.blood) and [fracture](../deformable/cloth_fracture.blood) brought the solver below the regular 800-line limit. The audit and its [tests](../deformable/crossings_tests.blood) meet the same limit. The [XPBD oracle](../cloth_xpbd/cpu_oracle.blood) and [kernel headers](../cloth_xpbd/shaders.blood) also meet that limit after separating the [packed batch](../cloth_xpbd/packed.blood) and device kernels.
+
+The six legacy ceilings for `pkg/assets` (`ktx2`, `meshlet`, `pcg`), `pkg/scripting` (`compiler`, `vm`), and `pkg/vfx` (`particles`) have been retired after decomposing those modules under the regular 800-line limit.
+
+Similarly, `pkg/cinema` and `pkg/render` retired their folder ceilings (`pkg/cinema 30`, `pkg/render 136`) and oversized module ceilings (`framegraph.blood`, `visbuf.blood`) after separating study scenes into `studies/`, folding prefix clusters, and decomposing `framegraph/` and `visbuf/` under the regular limits.
 
 ## Review a Windows v1 frame plan
 

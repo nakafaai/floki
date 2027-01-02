@@ -1,0 +1,374 @@
+/// Fuel-metered iterative VM execution loop, call frames, memory, and host dispatch.
+namespace floki_scripting
+
+priv struct CallFrame {
+    priv fn_idx: u32
+    priv pc: u64
+    priv locals: Vec<Val>
+    priv base_stack_depth: u64
+}
+
+priv fn vm_push(mut stack: Vec<Val>, v: Val, limit: u64, mut max_seen: u64) -> () fails { ScriptError } {
+    if stack.len() >= limit {
+        fail .ValueStackOverflow { depth: stack.len() + 1, limit }
+    }
+    stack.push(v.canonical())
+    if stack.len() > max_seen { max_seen = stack.len() }
+}
+
+priv fn vm_pop(mut stack: Vec<Val>) -> Val fails { ScriptError } {
+    stack.pop() catch { _ => fail .ValueStackUnderflow }
+}
+
+priv fn vm_pop_i32(mut stack: Vec<Val>) -> i32 fails { ScriptError } {
+    let v = vm_pop(mut stack)?
+    if v is .I32(x) { return x }
+    fail .TypeMismatch { expected: "i32", found: v.val_type().name() }
+}
+
+priv fn vm_pop_i64(mut stack: Vec<Val>) -> i64 fails { ScriptError } {
+    let v = vm_pop(mut stack)?
+    if v is .I64(x) { return x }
+    fail .TypeMismatch { expected: "i64", found: v.val_type().name() }
+}
+
+priv fn vm_pop_f32(mut stack: Vec<Val>) -> f32 fails { ScriptError } {
+    let v = vm_pop(mut stack)?
+    if v is .F32(x) { return canonicalize_f32(x) }
+    fail .TypeMismatch { expected: "f32", found: v.val_type().name() }
+}
+
+priv fn vm_pop_f64(mut stack: Vec<Val>) -> f64 fails { ScriptError } {
+    let v = vm_pop(mut stack)?
+    if v is .F64(x) { return canonicalize_f64(x) }
+    fail .TypeMismatch { expected: "f64", found: v.val_type().name() }
+}
+
+priv fn effective_addr(base_i32: i32, immediate_offset: u32) -> u64 {
+    base_i32.cast_unsigned().to_u64() + immediate_offset.to_u64()
+}
+
+priv fn charge_fuel(mut call_fuel: u64, cost: u64, limit: u64) -> () fails { ScriptError } {
+    let next = call_fuel.checked_add(cost) catch {
+        _ => fail .OutOfFuel { spent: call_fuel, limit },
+    }
+    if next > limit {
+        fail .OutOfFuel { spent: call_fuel, limit }
+    }
+    call_fuel = next
+}
+
+priv fn make_call_frame(
+    module: ScriptModule,
+    fn_idx: u32,
+    args: [Val],
+    base_stack_depth: u64,
+) -> CallFrame fails { ScriptError } {
+    let func_view: view FuncBody = module.functions[fn_idx.to_u64()]
+    let sig_view: view FuncSig = module.types[func_view.sig_idx.to_u64()]
+    if args.len != sig_view.params.len() {
+        fail .TypeMismatch {
+            expected: "arity ${sig_view.params.len()}",
+            found: "arity ${args.len}",
+        }
+    }
+    let locals = Vec.with_capacity<Val>(sig_view.params.len() + func_view.locals.len())
+    for i in 0..sig_view.params.len() {
+        let a = args[i]
+        if a.val_type() != sig_view.params[i] {
+            fail .TypeMismatch { expected: sig_view.params[i].name(), found: a.val_type().name() }
+        }
+        locals.push(a.canonical())
+    }
+    for local_ty in func_view.locals {
+        locals.push(Val.default_for(local_ty))
+    }
+    CallFrame { fn_idx, pc: 0, locals, base_stack_depth }
+}
+
+/// Execute an exported function with no host ABI handlers.
+pub fn ScriptVm.call_export(
+    mut vm: ScriptVm,
+    name: str,
+    args: [Val],
+) -> Vec<Val> fails { ScriptError } {
+    let host = EmptyHost {}
+    vm.call_export_with_host(name, args, mut host)?
+}
+
+/// Execute an exported function under deterministic fuel, call-depth, value-stack,
+/// and memory limits, dispatching `Op.HostCall` through `host`.
+pub fn ScriptVm.call_export_with_host<H: ScriptHost>(
+    mut vm: ScriptVm,
+    name: str,
+    args: [Val],
+    mut host: H,
+) -> Vec<Val> fails { ScriptError } {
+    let .Some(entry_fn_idx) = vm.module.find_export(name) else {
+        fail .UnknownExport { name: name.clone() }
+    }
+    let entry_sig_idx = vm.module.functions[entry_fn_idx.to_u64()].sig_idx.to_u64()
+    let entry_result_count = vm.module.types[entry_sig_idx].results.len()
+    let entry_frame = make_call_frame(vm.module, entry_fn_idx, args, 0)?
+
+    let frames: Vec<CallFrame> = []
+    frames.push(move entry_frame)
+    let val_stack: Vec<Val> = []
+
+    let call_fuel: u64 = 0
+    let call_ops: u64 = 0
+    let call_host_calls: u64 = 0
+    let max_depth: u64 = 1
+    let max_stack: u64 = 0
+
+    let run_res = try {
+        while !frames.is_empty() {
+            let f_idx = frames.len() - 1
+            let cur_fn = frames[f_idx].fn_idx.to_u64()
+            let cur_pc = frames[f_idx].pc
+            let code_len = vm.module.functions[cur_fn].code.len()
+
+            if cur_pc >= code_len {
+                let sig_idx = vm.module.functions[cur_fn].sig_idx.to_u64()
+                let expected_results = vm.module.types[sig_idx].results.len()
+                let popped = frames.pop() catch { _ => fail .ValueStackUnderflow }
+                if val_stack.len() != popped.base_stack_depth + expected_results {
+                    fail .ValueStackUnderflow
+                }
+                continue
+            }
+
+            let op = vm.module.functions[cur_fn].code[cur_pc]
+            let op_cost: u64 = match op {
+                .Call(_) | .CallIndirect(_) => FUEL_CALL_OP,
+                .HostCall(_) => FUEL_HOST_CALL_OP,
+                .MemGrow => FUEL_MEM_GROW_BASE,
+                _ => FUEL_BASIC_OP,
+            }
+            charge_fuel(mut call_fuel, op_cost, vm.budget.max_fuel)?
+            call_ops += 1
+            frames[f_idx].pc = cur_pc + 1
+
+            match op {
+                .ConstI32(x) => vm_push(mut val_stack, .I32(x), vm.budget.max_value_stack, mut max_stack)?,
+                .ConstI64(x) => vm_push(mut val_stack, .I64(x), vm.budget.max_value_stack, mut max_stack)?,
+                .ConstF32(x) => vm_push(mut val_stack, .F32(canonicalize_f32(x)), vm.budget.max_value_stack, mut max_stack)?,
+                .ConstF64(x) => vm_push(mut val_stack, .F64(canonicalize_f64(x)), vm.budget.max_value_stack, mut max_stack)?,
+
+                .LocalGet(idx) => {
+                    let v = frames[f_idx].locals[idx.to_u64()]
+                    vm_push(mut val_stack, v, vm.budget.max_value_stack, mut max_stack)?
+                },
+                .LocalSet(idx) => {
+                    let v = vm_pop(mut val_stack)?
+                    frames[f_idx].locals[idx.to_u64()] = v.canonical()
+                },
+                .LocalTee(idx) => {
+                    let v = vm_pop(mut val_stack)?.canonical()
+                    frames[f_idx].locals[idx.to_u64()] = v
+                    vm_push(mut val_stack, v, vm.budget.max_value_stack, mut max_stack)?
+                },
+                .GlobalGet(idx) => {
+                    let v = vm.globals[idx.to_u64()]
+                    vm_push(mut val_stack, v, vm.budget.max_value_stack, mut max_stack)?
+                },
+                .GlobalSet(idx) => {
+                    let v = vm_pop(mut val_stack)?
+                    vm.globals[idx.to_u64()] = v.canonical()
+                },
+
+                // Linear memory
+                .LoadI32(off) => {
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    let v = vm.memory.load_i32_le(addr)?
+                    vm_push(mut val_stack, .I32(v), vm.budget.max_value_stack, mut max_stack)?
+                },
+                .StoreI32(off) => {
+                    let v = vm_pop_i32(mut val_stack)?
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    vm.memory.store_i32_le(addr, v)?
+                },
+                .LoadI64(off) => {
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    let v = vm.memory.load_i64_le(addr)?
+                    vm_push(mut val_stack, .I64(v), vm.budget.max_value_stack, mut max_stack)?
+                },
+                .StoreI64(off) => {
+                    let v = vm_pop_i64(mut val_stack)?
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    vm.memory.store_i64_le(addr, v)?
+                },
+                .LoadF32(off) => {
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    let v = vm.memory.load_f32_le(addr)?
+                    vm_push(mut val_stack, .F32(v), vm.budget.max_value_stack, mut max_stack)?
+                },
+                .StoreF32(off) => {
+                    let v = vm_pop_f32(mut val_stack)?
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    vm.memory.store_f32_le(addr, v)?
+                },
+                .LoadF64(off) => {
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    let v = vm.memory.load_f64_le(addr)?
+                    vm_push(mut val_stack, .F64(v), vm.budget.max_value_stack, mut max_stack)?
+                },
+                .StoreF64(off) => {
+                    let v = vm_pop_f64(mut val_stack)?
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    vm.memory.store_f64_le(addr, v)?
+                },
+                .LoadU8(off) => {
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    let v = vm.memory.load_u8(addr)?.to_i32()
+                    vm_push(mut val_stack, .I32(v), vm.budget.max_value_stack, mut max_stack)?
+                },
+                .StoreU8(off) => {
+                    let v = (vm_pop_i32(mut val_stack)?.cast_unsigned() & 0xFFu32).to_u8()
+                    let addr = effective_addr(vm_pop_i32(mut val_stack)?, off)
+                    vm.memory.store_u8(addr, v)?
+                },
+                .MemSize => {
+                    vm_push(mut val_stack, .I32(vm.memory.page_count().cast_signed()), vm.budget.max_value_stack, mut max_stack)?
+                },
+                .MemGrow => {
+                    let delta_i32 = vm_pop_i32(mut val_stack)?
+                    if delta_i32 < 0 {
+                        vm_push(mut val_stack, .I32(-1), vm.budget.max_value_stack, mut max_stack)?
+                    } else {
+                        let delta_u32 = delta_i32.cast_unsigned()
+                        let extra_fuel = delta_u32.to_u64().checked_mul(FUEL_MEM_GROW_PER_PAGE) catch {
+                            _ => fail .OutOfFuel { spent: call_fuel, limit: vm.budget.max_fuel },
+                        }
+                        charge_fuel(mut call_fuel, extra_fuel, vm.budget.max_fuel)?
+                        let res = match try vm.memory.grow(delta_u32) {
+                            .Ok(prev) => prev.cast_signed(),
+                            .Err(_) => -1i32,
+                        }
+                        vm_push(mut val_stack, .I32(res), vm.budget.max_value_stack, mut max_stack)?
+                    }
+                },
+
+                // Control flow & stack
+                .Nop => {},
+                .Drop => { let _ = vm_pop(mut val_stack)? },
+                .Select => {
+                    let cond = vm_pop_i32(mut val_stack)?
+                    let val2 = vm_pop(mut val_stack)?
+                    let val1 = vm_pop(mut val_stack)?
+                    if val1.val_type() != val2.val_type() {
+                        fail .TypeMismatch { expected: val1.val_type().name(), found: val2.val_type().name() }
+                    }
+                    let chosen = if cond != 0 { val1 } else { val2 }
+                    vm_push(mut val_stack, chosen, vm.budget.max_value_stack, mut max_stack)?
+                },
+                .Jump(target) => {
+                    frames[f_idx].pc = target.to_u64()
+                },
+                .JumpIfZero(target) => {
+                    let c = vm_pop_i32(mut val_stack)?
+                    if c == 0 { frames[f_idx].pc = target.to_u64() }
+                },
+                .JumpIfNonZero(target) => {
+                    let c = vm_pop_i32(mut val_stack)?
+                    if c != 0 { frames[f_idx].pc = target.to_u64() }
+                },
+                .Call(callee_idx) => {
+                    if frames.len() >= vm.budget.max_call_depth {
+                        fail .CallStackOverflow { depth: frames.len() + 1, limit: vm.budget.max_call_depth }
+                    }
+                    let callee_sig_idx = vm.module.functions[callee_idx.to_u64()].sig_idx.to_u64()
+                    let n_params = vm.module.types[callee_sig_idx].params.len()
+                    let call_args = Vec.filled<Val>(n_params, .I32(0))
+                    let i = n_params
+                    while i > 0 {
+                        i -= 1
+                        call_args[i] = vm_pop(mut val_stack)?
+                    }
+                    let next_frame = make_call_frame(vm.module, callee_idx, call_args.view_of(), val_stack.len())?
+                    frames.push(move next_frame)
+                    if frames.len() > max_depth { max_depth = frames.len() }
+                },
+                .CallIndirect(type_idx) => {
+                    let slot_i32 = vm_pop_i32(mut val_stack)?
+                    if slot_i32 < 0 || slot_i32.cast_unsigned().to_u64() >= vm.module.func_table.len() {
+                        fail .InvalidIndirectCall { index: slot_i32.cast_unsigned() }
+                    }
+                    let callee_idx = vm.module.func_table[slot_i32.cast_unsigned().to_u64()]
+                    let callee_sig_idx = vm.module.functions[callee_idx.to_u64()].sig_idx
+                    if vm.module.types[callee_sig_idx.to_u64()] != vm.module.types[type_idx.to_u64()] {
+                        fail .InvalidIndirectCall { index: slot_i32.cast_unsigned() }
+                    }
+                    if frames.len() >= vm.budget.max_call_depth {
+                        fail .CallStackOverflow { depth: frames.len() + 1, limit: vm.budget.max_call_depth }
+                    }
+                    let n_params = vm.module.types[type_idx.to_u64()].params.len()
+                    let call_args = Vec.filled<Val>(n_params, .I32(0))
+                    let i = n_params
+                    while i > 0 {
+                        i -= 1
+                        call_args[i] = vm_pop(mut val_stack)?
+                    }
+                    let next_frame = make_call_frame(vm.module, callee_idx, call_args.view_of(), val_stack.len())?
+                    frames.push(move next_frame)
+                    if frames.len() > max_depth { max_depth = frames.len() }
+                },
+                .HostCall(import_idx) => {
+                    let imp_name = vm.module.imports[import_idx.to_u64()].name.clone()
+                    let imp_sig_idx = vm.module.imports[import_idx.to_u64()].sig_idx.to_u64()
+                    let n_params = vm.module.types[imp_sig_idx].params.len()
+                    let call_args = Vec.filled<Val>(n_params, .I32(0))
+                    let i = n_params
+                    while i > 0 {
+                        i -= 1
+                        call_args[i] = vm_pop(mut val_stack)?
+                    }
+                    call_host_calls += 1
+                    let results = host.invoke_host(imp_name, call_args.view_of(), mut vm.memory, mut vm.rng)?
+                    let expected_results: view Vec<ValType> = vm.module.types[imp_sig_idx].results
+                    if results.len() != expected_results.len() {
+                        fail .TypeMismatch {
+                            expected: "host results ${expected_results.len()}",
+                            found: "host results ${results.len()}",
+                        }
+                    }
+                    for r_i in 0..results.len() {
+                        if results[r_i].val_type() != expected_results[r_i] {
+                            fail .TypeMismatch {
+                                expected: expected_results[r_i].name(),
+                                found: results[r_i].val_type().name(),
+                            }
+                        }
+                        vm_push(mut val_stack, results[r_i], vm.budget.max_value_stack, mut max_stack)?
+                    }
+                },
+                .Return => {
+                    let sig_idx = vm.module.functions[cur_fn].sig_idx.to_u64()
+                    let expected_results = vm.module.types[sig_idx].results.len()
+                    let popped = frames.pop() catch { _ => fail .ValueStackUnderflow }
+                    if val_stack.len() != popped.base_stack_depth + expected_results {
+                        fail .ValueStackUnderflow
+                    }
+                },
+                .Trap(code) => {
+                    fail .ExplicitTrap { code }
+                },
+                _ => exec_numeric_op(op, mut val_stack, vm.budget.max_value_stack, mut max_stack)?,
+            }
+        }
+        if val_stack.len() != entry_result_count {
+            fail .ValueStackUnderflow
+        }
+        val_stack
+    }
+
+    // Lifetime counters are telemetry. The per-call budget above is exact.
+    vm.stats.total_fuel_spent = vm.stats.total_fuel_spent.saturating_add(call_fuel)
+    vm.stats.total_ops_executed = vm.stats.total_ops_executed.saturating_add(call_ops)
+    vm.stats.total_host_calls = vm.stats.total_host_calls.saturating_add(call_host_calls)
+    vm.stats.last_call_fuel = call_fuel
+    if max_depth > vm.stats.max_call_depth_seen { vm.stats.max_call_depth_seen = max_depth }
+    if max_stack > vm.stats.max_value_stack_seen { vm.stats.max_value_stack_seen = max_stack }
+
+    run_res?
+}
