@@ -1,0 +1,320 @@
+namespace floki_gpu.film_path
+
+@derive(Copy, Eq)
+pub enum Dialect { Hlsl, Metal }
+
+@derive(Copy, Eq)
+pub enum Access { Uniform, Read, Write, InPlace, Texture, Sampler, Acceleration }
+
+/// One logical view per slot. External uploads start with @. An in-place
+/// binding is legal only for the single-group prefix or radix bin reads.
+pub struct Binding {
+    pub resource: str
+    pub access: Access
+    pub stride: u32
+    pub register: u32
+    pub metal: u32
+    pub producer: Option<u32> = .None
+}
+
+pub struct Kernel {
+    pub entry: str
+    pub source: str
+    pub threads: [u32; 2]
+}
+
+pub struct Dispatch {
+    pub kernel: u32
+    pub groups: [u32; 2]
+    pub bindings: Vec<Binding>
+    /// Radix shift, mip level or wavelet stride according to the entry.
+    pub parameter: u32
+}
+
+pub struct ShaderPlan {
+    pub dialect: Dialect
+    pub kernels: Vec<Kernel> = []
+    pub passes: Vec<Dispatch> = []
+}
+
+priv fn slot(name: str, access: Access, stride: u32, register: u32, metal: u32) -> Binding {
+    Binding { resource: name.clone(), access, stride, register, metal }
+}
+
+priv fn reads(access: Access) -> bool { access != .Write }
+
+priv fn writes(access: Access) -> bool { access == .Write || access == .InPlace }
+
+priv fn bank(a: Access) -> u32 {
+    match a { .Uniform => 0, .Read | .Texture | .Acceleration => 1, .Write | .InPlace => 2, .Sampler => 3 }
+}
+
+/// Vulkan uses set zero. Only the integrator has overlapping D3D register
+/// numbers in different banks. Shift its t registers by 1 and u by 13.
+pub fn Binding.vulkan(b: Binding, entry: str) -> u32 {
+    if !integrator_entry(entry) { return b.register }
+    match bank(b.access) { 1 => 1 + b.register, 2 => 13 + b.register, _ => b.register }
+}
+
+priv fn integrator_entry(entry: str) -> bool {
+    entry.starts_with("ser") || entry.starts_with("diInitial") || entry.starts_with("diTemporal") ||
+        entry.starts_with("diSpatial") || entry.starts_with("giTemporal") || entry.starts_with("giSpatial")
+}
+
+priv fn producer(p: ShaderPlan, resource: str, end: u64) -> Option<u32> {
+    for offset in 0..end {
+        let i = end - offset - 1
+        for b in p.passes[i].bindings {
+            if writes(b.access) && b.resource == resource { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+priv fn check_binding(p: ShaderPlan, i: u64, j: u64, entry: str) -> bool {
+    let pass: view Dispatch = p.passes[i]
+    let b: view Binding = pass.bindings[j]
+    if b.resource.is_empty() || b.metal >= 31 || b.register >= 64 ||
+        b.stride % 4 != 0 || (b.stride == 0) != (b.access == .Sampler || b.access == .Acceleration) ||
+        (writes(b.access) && b.resource.starts_with("@")) { return false }
+    for k in 0..j {
+        let other: view Binding = pass.bindings[k]
+        if b.metal == other.metal || b.vulkan(entry) == other.vulkan(entry) ||
+            (b.register == other.register && bank(b.access) == bank(other.access)) ||
+            (b.resource == other.resource && (writes(b.access) || writes(other.access))) { return false }
+    }
+    if !reads(b.access) || b.resource.starts_with("@") { return b.producer.is_none() }
+    let .Some(index) = b.producer else { return false }
+    if index.to_u64() >= i || producer(p, b.resource, i) != b.producer { return false }
+    for output in p.passes[index.to_u64()].bindings {
+        if output.resource == b.resource && writes(output.access) { return output.stride == b.stride }
+    }
+    false
+}
+
+pub fn ShaderPlan.validate(p: ShaderPlan) fails { floki_core.FlokiError } {
+    if p.passes.is_empty() { fail .Invalid { field: "unified.empty" } }
+    for kernel in p.kernels {
+        let prefix = if p.dialect == .Metal { "kernel void " } else { "void " }
+        if !kernel.source.contains("$prefix${kernel.entry}(") || kernel.threads[0] == 0 || kernel.threads[1] == 0 {
+            fail .Invalid { field: "unified.entry" }
+        }
+    }
+    for i in 0..p.passes.len() {
+        let pass: view Dispatch = p.passes[i]
+        if pass.kernel.to_u64() >= p.kernels.len() || pass.groups[0] == 0 || pass.groups[1] == 0 ||
+            pass.groups[0] > 65535 || pass.groups[1] > 65535 || pass.bindings.is_empty() { fail .OutOfRange }
+        let entry: view str = p.kernels[pass.kernel.to_u64()].entry
+        let output = false
+        for j in 0..pass.bindings.len() {
+            if !check_binding(p, i, j, entry) { fail .Invalid { field: "unified.binding.$entry" } }
+            output = output || writes(pass.bindings[j].access)
+        }
+        if !output { fail .Invalid { field: "unified.output" } }
+    }
+    let last = p.passes[p.passes.len() - 1].kernel
+    if p.kernels[last.to_u64()].entry != "encodeFilm" { fail .Invalid { field: "unified.display" } }
+}
+
+priv fn dispatch(mut p: ShaderPlan, entry: str, source: str, size: floki_core.Extent,
+    threads: [u32; 2], parameter: u32, move bindings: Vec<Binding>) {
+    let index = p.kernels.len()
+    for i in 0..index {
+        if p.kernels[i].entry == entry {
+            index = i
+            break
+        }
+    }
+    if index == p.kernels.len() { p.kernels.push(Kernel { entry: entry.clone(), source: source.clone(), threads }) }
+    for b in mut bindings {
+        if reads(b.access) && !b.resource.starts_with("@") { b.producer = producer(p, b.resource, p.passes.len()) }
+    }
+    let groups = if threads[1] == 1 {
+        [(size.width * size.height + threads[0] - 1) / threads[0], 1u32]
+    } else { [(size.width + 7) / 8, (size.height + 7) / 8] }
+    p.passes.push(Dispatch { kernel: index.to_u32(), groups, bindings: move bindings, parameter })
+}
+
+priv fn surface_pass(mut p: ShaderPlan, size: floki_core.Extent) {
+    let source = floki_gpu.surface.shaders(if p.dialect == .Metal { .Metal } else { .Hlsl })
+    dispatch(mut p, "surfaceKernel", source, size, [64, 1], 0, [
+        slot("@receivers", .Read, 272, 0, 0), slot("@volumes", .Read, 80, 1, 1), slot("@indices", .Read, 4, 2, 2),
+        slot("@color", .Texture, 16, 3, 3), slot("@f0", .Texture, 16, 4, 4), slot("@normal", .Texture, 16, 5, 5),
+        slot("@sampler", .Sampler, 0, 6, 6), slot("material", .Write, 48, 7, 7), slot("@dispatch", .Uniform, 16, 8, 8),
+    ])
+}
+
+priv fn radix(mut p: ShaderPlan, code: str, size: floki_core.Extent) -> str {
+    dispatch(mut p, "serEncode", code, size, [128, 1], 0, [
+        slot("@frame", .Uniform, 32, 0, 0), slot("features", .Read, 32, 11, 1), slot("keys", .Write, 8, 4, 2),
+    ])
+    let order = "@identity"
+    for digit in 0..16 {
+        let next = if digit % 2 == 0 { "orderA" } else { "orderB" }
+        for entry in ["serHistogram", "serPrefix", "serScatter"] {
+            let prefix = entry == "serPrefix"
+            let grid = if prefix { floki_core.Extent { width: 1, height: 1 } } else { size }
+            let slots: Vec<Binding> = [slot("@frame", .Uniform, 32, 0, 0), slot("keys", .Read, 8, 0, 1),
+                slot(order, .Read, 4, 1, 2), slot("bins", if entry == "serHistogram" { .Write } else { .InPlace }, 4, 1, 4)]
+            if entry == "serScatter" { slots.push(slot(next, .Write, 4, 0, 3)) }
+            dispatch(mut p, entry, code, grid, [128, 1], digit.to_u32() * 4, move slots)
+        }
+        order = next
+    }
+    order
+}
+
+priv fn reservoir_pass(mut p: ShaderPlan, code: str, size: floki_core.Extent, entry: str,
+    local: str, sources: str) {
+    let indirect = entry.starts_with("gi")
+    let temporal = entry.ends_with("Temporal")
+    let stride: u32 = if indirect { 64 } else { 32 }
+    let base: u32 = if indirect { 9 } else { 7 }
+    let inputs: Vec<Binding> = [
+        slot("@frame", .Uniform, 32, 0, 0), slot("@scene", .Acceleration, 0, 2, 1),
+        slot("surfaces", .Read, 32, 3, 2), slot(if temporal { "@previousSurfaces" } else { "surfaces" }, .Read, 32, 4, 3),
+        slot("@motion", .Read, 8, 5, 4), slot(local, .Read, stride, base, 6), slot(sources, .Read, stride, base + 1, 7),
+        slot(entry, .Write, stride, if indirect { 3 } else { 2 }, 8),
+    ]
+    if !indirect { inputs.push(slot("@emitters", .Read, 48, 6, 9)) }
+    dispatch(mut p, entry, code, size, [64, 1], 0, move inputs)
+}
+
+priv fn reservoirs(mut p: ShaderPlan, c: UnifiedPipelineConfig, code: str, indirect: bool) -> str {
+    let prefix = if indirect { "gi" } else { "di" }
+    let enabled = if indirect { c.features.indirect } else { c.features.direct }
+    let current = if indirect { "@giInitial" } else { "@uniformDi" }
+    if !enabled { return current }
+    if !indirect {
+        reservoir_pass(mut p, code, c.size, "diInitial", "@diDummy", "@diDummy")
+        current = "diInitial"
+    }
+    if c.features.temporal {
+        reservoir_pass(mut p, code, c.size, "${prefix}Temporal", current, "@${prefix}History")
+        current = "${prefix}Temporal"
+    }
+    if c.features.spatial {
+        reservoir_pass(mut p, code, c.size, "${prefix}Spatial", current, current)
+        current = "${prefix}Spatial"
+    }
+    current
+}
+
+priv struct LightingViews {
+    data: str
+    queries: str
+    aux: str
+    first: str
+    second: str
+}
+
+priv fn light_pass(mut p: ShaderPlan, source: str, size: floki_core.Extent, entry: str,
+    views: LightingViews) {
+    dispatch(mut p, entry, source, size, [8, 8], 0, [
+        slot("@lighting", .Uniform, 64, 0, 0), slot(views.data, .Read, 4, 1, 1), slot("@cdf", .Read, 4, 2, 2),
+        slot(views.queries, .Read, 16, 3, 3), slot(views.aux, .Read, 16, 4, 4),
+        slot(views.first, .Write, 16, 5, 5), slot(views.second, .Write, 16, 6, 6),
+    ])
+}
+
+priv struct ImageViews { image: str, aux: str, result: str }
+
+priv fn post_pass(mut p: ShaderPlan, source: str, size: floki_core.Extent, entry: str,
+    views: ImageViews, level: u32) {
+    dispatch(mut p, entry, source, size, [8, 8], level, [
+        slot("@post", .Read, 128, 0, 0), slot(views.image, .Read, 16, 1, 1), slot(views.aux, .Read, 16, 2, 2),
+        slot(if entry == "bokehDof" { "nearTiles" } else { "@zero" }, .Read, 16, 3, 3), slot(views.result, .Write, 16, 4, 4),
+    ])
+}
+
+priv fn mip_extent(size: floki_core.Extent, level: u32) -> floki_core.Extent {
+    floki_core.Extent { width: size.width >> level, height: size.height >> level }
+}
+
+priv fn post_graph(mut p: ShaderPlan, c: UnifiedPipelineConfig) {
+    let source = floki_gpu.post.shaders(if p.dialect == .Metal { .Metal } else { .Hlsl })
+    let image = "beauty"
+    if c.features.fog {
+        post_pass(mut p, source, c.size, "atmosphereFog", ImageViews { image: image.clone(), aux: "rayFog", result: "fog" }, 0)
+        image = "fog"
+    }
+    if c.features.bloom {
+        let top = image.clone()
+        for level in 1u32..=c.levels {
+            let kernel = if level == 1 { "bloomFirst" } else { "bloomDown" }
+            post_pass(mut p, source, mip_extent(c.size, level), kernel, ImageViews { image: image.clone(), aux: "@zero", result: "down$level" }, level)
+            image = "down$level"
+        }
+        for offset in 1u32..c.levels {
+            let level = c.levels - offset
+            post_pass(mut p, source, mip_extent(c.size, level), "bloomUp", ImageViews { image: image.clone(), aux: "down$level", result: "up$level" }, level)
+            image = "up$level"
+        }
+        post_pass(mut p, source, c.size, "bloomResolve", ImageViews { image: image.clone(), aux: move top, result: "bloom" }, 0)
+        image = "bloom"
+    }
+    if c.features.bokeh {
+        let tiles = floki_core.Extent { width: (c.size.width + 7) / 8, height: (c.size.height + 7) / 8 }
+        post_pass(mut p, source, tiles, "bokehTiles", ImageViews { image: image.clone(), aux: "@depth4", result: "nearTiles" }, 0)
+        post_pass(mut p, source, c.size, "bokehDof", ImageViews { image: image.clone(), aux: "@depth4", result: "bokeh" }, 0)
+        image = "bokeh"
+    }
+    post_pass(mut p, source, c.size, "toneMap", ImageViews { image: image.clone(), aux: "@zero", result: "displayLinear" }, 0)
+    bridge(mut p, c, "encodeFilm", [input("displayLinear", "float4", 16), output("rgba8", "uint", 4)], ENCODE, 0)
+}
+
+pub fn shader_plan(c: UnifiedPipelineConfig, dialect: Dialect) -> ShaderPlan fails { floki_core.FlokiError } {
+    require_next(c)?
+    let p = ShaderPlan { dialect }
+    let f = c.features
+    let size = c.size
+    let metal = dialect == .Metal
+    let material = if f.detail { "material" } else { "@material" }
+    if f.detail { surface_pass(mut p, size) }
+    sampling_pass(mut p, c)?
+    bridge(mut p, c, "prepareFilm", [
+        input(material, "Shaded", 48), input("@ids", "uint4", 16), input("@position", "float4", 16),
+        input("@optics", "OpticsMaterial", 128), input("randomA", "float4", 16), input("randomB", "float4", 16),
+        output("bsdf", "float4", 16), output("normal", "float4", 16), output("albedo", "float4", 16),
+        output("surfaces", "ReceiverData", 32), output("features", "SortData", 32), output("rayFog", "float4", 16),
+    ], PREPARE, 0)
+    let integrator = floki_gpu.integrator.shaders(if metal { .Metal } else { .Hlsl })
+    let order = if f.ser { radix(mut p, integrator, size) } else { "@identity" }
+    let di = reservoirs(mut p, c, integrator, false)
+    let gi = reservoirs(mut p, c, integrator, true)
+    let light = floki_gpu.lighting.shaders(if metal { .Metal } else { .Hlsl })
+    let bent = if f.gtao { "bent" } else { "normal" }
+    if f.gtao { light_pass(mut p, light, size, "gtao",
+        LightingViews { data: "@depth", queries: "normal", aux: "albedo", first: "bent", second: "ao" }) }
+    if f.contact { light_pass(mut p, light, size, "contactShadow",
+        LightingViews { data: "@depth", queries: "normal", aux: "albedo", first: "contact", second: "unusedContact" }) }
+    if f.guides {
+        light_pass(mut p, light, size, "diffuseSh",
+        LightingViews { data: "@sky", queries: bent, aux: "@sh", first: "irradiance", second: "unusedSh" })
+        light_pass(mut p, light, size, "prefilterGgx",
+        LightingViews { data: "@sky", queries: "normal", aux: "@zero", first: "prefilter", second: "unusedPrefilter" })
+        light_pass(mut p, light, floki_core.Extent { width: 32, height: 32 }, "integrateDfg",
+        LightingViews { data: "@sky", queries: "normal", aux: "@zero", first: "dfg", second: "unusedDfg" })
+    }
+    if f.hdri_mis {
+        light_pass(mut p, light, size, "sampleHdri",
+            LightingViews { data: "@sky", queries: "randomA", aux: "@zero", first: "skyDir", second: "skyRgb" })
+    }
+    light_pass(mut p, light, size, "evaluateHdri",
+        LightingViews { data: "@sky", queries: "bsdf", aux: "@zero", first: "bsdfSky", second: "mis" })
+    bridge(mut p, c, "shadeFilm", [
+        input(order, "uint", 4), input(material, "Shaded", 48), input("@ids", "uint4", 16),
+        input("@position", "float4", 16), input("@optics", "OpticsMaterial", 128), input("@ggx", "float", 4),
+        input("@angles", "float4", 16), input(di, "Direct", 32), input("@emitters", "Area", 48),
+        input(gi, "Indirect", 64), input("@intensity", "float4", 16),
+        input(if f.contact { "contact" } else { "@zero" }, "float4", 16),
+        input(if f.hdri_mis { "skyDir" } else { "@zero" }, "float4", 16),
+        input(if f.hdri_mis { "skyRgb" } else { "@zero" }, "float4", 16), input("bsdf", "float4", 16),
+        input("bsdfSky", "float4", 16), input(if f.gtao { "ao" } else { "@unit" }, "float4", 16),
+        input("@majorants", "float2", 8), input("@density", "float", 4), output("lobes", "float4", 16),
+    ], SHADE, 0)
+    lobe_graph(mut p, c, material)
+    post_graph(mut p, c)
+    p.validate()?
+    p
+}

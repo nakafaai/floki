@@ -863,3 +863,62 @@ by volume. Bind the clamp sampler, 48-byte output materials and 16-byte
 dispatch counts at slots 6 to 8. Dispatch 64 lanes per group in X.
 `Receiver.shade` returns the same channels with world-space normals for CPU
 validation. These standalone programs require separate device integration.
+
+## Run the unified film reference and compile its pass graph
+
+Use the [unified configuration](film_path/unified/contract.blood) in
+`floki_gpu.film_path`. Select `.NextUnified` and enable `openpbr_turquin`.
+All other features are opt-in. The default `.E34Pinned` profile accepts
+only an empty mask and stays on the existing benchmark entry points.
+OpenPBR always includes its reciprocal GGX compensation. Select `.Agx`
+or `.Aces` for Rec.709 display formation.
+
+Supply a [scene](film_path/unified/scene_eval.blood) with one solved hit
+per pixel, split Mikk corner indices, AP1 materials, sorted projector
+inputs, HDRI and stable emitter indices. Positions are camera relative
+in metres, with positive Z forward and Y down. A zero-area emitter uses
+point intensity. For a finite emitter or diffuse secondary patch, the
+cross product of the spans faces the receiver and RGB is radiance. Supply
+opaque visibility triangles and a bounded extinction function in the grid
+coordinate system. For STBN pass the full packed R8 volume from
+`floki_math.BlueNoise.generate(...).pack(.Byte)` at 128 by 128 by 64.
+The [test fixture](film_path/unified/unified_tests.blood) retains just the
+addressed windows of seed 71 to keep the package boundary intact.
+
+Call `Scene.prepare` once for unchanged inputs. Start with `History {}`
+and pass the last successful frame's history to the next
+[`PreparedScene.render`](film_path/unified/pipeline.blood). Advance the
+epoch on cuts or incompatible scene, light, density or camera changes.
+Motion is previous minus current in pixels. Supply each lobe's previous
+apparent point and geometric distance for moving hits. Omit motion when
+correspondence is unknown. The [local filter](film_path/unified/reconstruction.blood)
+keeps demodulated temporal history separate from spatial feedback. The
+returned film AOVs are pre-post, with unfiltered and filtered lobes
+available separately. The frame hash covers identity, post-lens linear
+AP1 binary32 pixels and display RGBA8. Host stage timings are excluded.
+
+For [offline builds](film_path/unified/offline.blood) call
+[`shader_plan`](film_path/unified/shaders.blood) with `.Hlsl` or `.Metal`.
+Use [`Scene.surface_batch`, `optical_atlas` and `Emitter.upload`](film_path/unified/upload.blood)
+to prepare the corner, material and emitter buffers. Each pass indexes
+a kernel, records group counts and identifies earlier
+producers by pass index. Bind external names beginning with `@` from the
+host. Insert a buffer barrier between dispatches, including all 16 radix
+digits. Reserve 64 bytes of bins per 128 rays. The [bridge records](film_path/unified/film_kernels.blood)
+use scalar layout, a concatenated atlas of 2050 float4 rows per material,
+and per-dispatch uniforms. Provide the initial GI paths from the first
+bounce, the scene acceleration structure, zeroed history on resets and
+identity indices when sorting is disabled. Use one [guide record](film_path/unified/lobe_kernels.blood)
+per diffuse, reflection and transmission lobe in that order. Bind invalid
+motion outside the raster. Keep temporal output separate from wavelet scratch.
+
+Write each HLSL kernel's source to `<entry>.txt` in a fresh build directory.
+Run DXC and Slang with the arguments from `Kernel.compilers()`, require both
+exits to succeed, then pass the two blobs to `ShaderPlan.inspect` with that
+dispatch index. Slang uses set zero and shifts the integrator's t and u
+registers by 1 and 13. The [graph tests](film_path/unified/shaders_tests.blood)
+check the Metal 3.1 structure and bindings. CPU results, compiler readback
+and Metal source checks give no device execution or timing evidence. The
+reference caches two angular tables per solved hit for small validation
+rasters. The GPU uses a shared atlas per material and one-dimensional
+dispatches of up to 65535 groups of 64 pixels.

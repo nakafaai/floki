@@ -1,0 +1,176 @@
+namespace floki_gpu.film_path
+
+/// History is immutable during a frame. Change the epoch at cuts, topology
+/// changes, edits to lights, or changes of coordinate system.
+pub struct History {
+    priv info: floki_gpu.FilmPathFrameInfo = floki_gpu.FilmPathFrameInfo {}
+    priv epoch: u64 = 0
+    priv features: UnifiedFeatureMask = UnifiedFeatureMask {}
+    priv emitters: u64 = 0
+    priv surfaces: Vec<floki_gpu.integrator.Surface> = []
+    priv reservoirs: Reservoirs = Reservoirs {}
+    priv diffuse: LobePlane = LobePlane {}
+    priv reflection: LobePlane = LobePlane {}
+    priv transmission: LobePlane = LobePlane {}
+}
+
+pub fn History.plane(history: History, lobe: Lobe) -> view LobePlane {
+    match lobe {
+        .Diffuse => history.diffuse,
+        .Reflection => history.reflection,
+        .Transmission => history.transmission,
+    }
+}
+
+pub struct Frame {
+    pub aovs: floki_gpu.FilmPathAovs
+    pub raw: Vec<Lobes>
+    pub filtered: Vec<Lobes>
+    pub history: History
+    pub linear: Vec<[f32; 3]>
+    pub rgba8: Vec<u8>
+    pub digest: str
+    pub stages: Vec<UnifiedStageReceipt>
+    pub divergence_before: f64
+    pub divergence_after: f64
+}
+
+priv fn compatible(s: PreparedScene, frame: u32, epoch: u64, old: History) -> bool {
+    old.info.width == s.camera.width && old.info.height == s.camera.height &&
+        old.info.frame + 1 == frame.to_u64() && old.info.seed == s.settings.seed &&
+        old.epoch == epoch && old.features == s.settings.features &&
+        old.emitters == s.scene.emitters.len() && old.surfaces.len() == s.receivers.len()
+}
+
+priv fn receipt(mut stages: Vec<UnifiedStageReceipt>, stage: Stage, count: u64, mut start: u64) {
+    let now = std.perf.now_ns()
+    stages.push(UnifiedStageReceipt { stage, pixels: count, elapsed_ns: now - std.num.min(start, now) })
+    start = now
+}
+
+priv fn resolve(s: PreparedScene, info: floki_gpu.FilmPathFrameInfo, filtered: [Lobes], transmission: [f32])
+    -> floki_gpu.FilmPathAovs fails { floki_core.FlokiError } {
+    let out = floki_gpu.FilmPathAovs { info }
+    let diffuse = Vec.with_capacity<[f32; 3]>(filtered.len())
+    for i in 0..filtered.len() {
+        let v = filtered[i]
+        let rgb = s.scene.hits[i].emission
+        let d = v.diffuse
+        for k in 0..3 {
+            rgb[k] = (rgb[k] + d[k] + v.reflection[k] + v.transmission[k]) * transmission[i]
+            d[k] *= transmission[i]
+        }
+        let y = luminance(rgb)
+        out.beauty.push(floki_core.LinearRgb { r: rgb[0], g: rgb[1], b: rgb[2] })
+        out.moments.push(floki_gpu.FilmMoments { luminance: y, second: y * y })
+        diffuse.push(d)
+    }
+    out.diffuse = .Some(move diffuse)
+    out.depth = .Some(s.depth.clone())
+    out.normal = .Some([p.normal for p in s.receivers])
+    out.albedo = .Some([p.finish.albedo for p in s.closures])
+    if !floki_gpu.film_path_aovs_ok(out, info) { fail .Invalid { field: "unified.aovs" } }
+    out
+}
+
+priv fn srgb(v: f32) -> u8 {
+    let x = std.f32.clamp(v, 0.0, 1.0)
+    let y = if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+    (255.0 * y + 0.5).to_u8()
+}
+
+priv fn display(c: UnifiedPipelineConfig, info: floki_gpu.FilmPathFrameInfo, linear: [[f32; 3]])
+    -> (Vec<u8>, str) fails { floki_core.FlokiError } {
+    let bytes = std.bytes.Bytes.with_capacity(linear.len() * 4)
+    let block = std.bytes.Bytes.with_capacity(49152)
+    let hash = info.plane_hasher("unified.ap1.rgba8.v1")
+    for rgb in linear {
+        if !physical(rgb) { fail .Invalid { field: "unified.linear" } }
+        for x in rgb { block.push_u32_le(std.f32.to_bits(x)) }
+        if block.len() == 49152 {
+            hash.update(block.view_of())
+            block.clear()
+        }
+        let mapped = floki_gpu.post.tonemap(rgb, c.formation, .Rec709)
+        if !finite(mapped) { fail .Invalid { field: "unified.display" } }
+        for value in mapped { bytes.push_byte(srgb(value)) }
+        bytes.push_byte(255)
+    }
+    hash.update(block.view_of())
+    hash.update(bytes.view_of())
+    (std.bytes.Bytes.into_vec(move bytes), std.enc.hex_32(hash.finish()))
+}
+
+priv fn postprocess(s: PreparedScene, aovs: floki_gpu.FilmPathAovs, mut stages: Vec<UnifiedStageReceipt>, mut start: u64)
+    -> Vec<[f32; 3]> fails { floki_core.FlokiError } {
+    let c: view UnifiedPipelineConfig = s.settings
+    let image = [[v.r, v.g, v.b] for v in aovs.beauty]
+    let count = image.len()
+    if c.features.fog {
+        let sun = triple(s.scene.sun).unit()
+        for i in 0..count {
+            let ray = triple(s.receivers[i].position)
+            let direction = ray.unit()
+            let aerial = c.air.aerial(-direction.y, direction.dot(sun), std.f64.sqrt(ray.dot(ray)))
+            let value = aerial.apply(wide(image[i]))
+            for k in 0..3 { image[i][k] = value[k].to_f32() }
+        }
+        receipt(mut stages, .Atmosphere, count, mut start)
+    }
+    if c.features.bloom {
+        let scratch = Vec.filled<[f32; 3]>(floki_gpu.post.bloom_storage(c.size, c.levels)?, [0.0; 3])
+        c.glow.pyramid(c.size, c.levels, mut image, mut scratch)?
+        receipt(mut stages, .Bloom, count, mut start)
+    }
+    if c.features.bokeh {
+        let tiles = ((c.size.width.to_u64() + 7) / 8) * ((c.size.height.to_u64() + 7) / 8)
+        let maxima = Vec.filled<f32>(tiles, 0.0)
+        c.focus.near_tiles(c.size, s.depth, mut maxima)?
+        let focused = Vec.with_capacity<[f32; 3]>(count)
+        for i in 0..count { focused.push(c.focus.gather(c.size, image, s.depth, maxima, i)?) }
+        receipt(mut stages, .Lens, count, mut start)
+        return focused
+    }
+    image
+}
+
+/// One exposure sample per frame, in raster order after SER. The clock
+/// contributes only to receipts. History is committed by the caller only
+/// after the complete frame succeeds.
+pub fn PreparedScene.render(s: PreparedScene, frame: u32, epoch: u64, previous: History,
+    density: [f64; 3] -> f64) -> Frame fails { floki_core.FlokiError } {
+    let start = std.perf.now_ns()
+    let stages = Vec.new<UnifiedStageReceipt>()
+    let count = s.receivers.len()
+    let f = s.settings.features
+    let info = floki_gpu.FilmPathFrameInfo { frame: frame.to_u64(), width: s.camera.width,
+        height: s.camera.height, seed: s.settings.seed }
+    let order = work_order(s)?
+    receipt(mut stages, .Order, count, mut start)
+    let valid = compatible(s, frame, epoch, previous)
+    let samples = candidates(s, frame)?
+    if f.temporal && valid {
+        samples = resample(s, frame, samples, previous.reservoirs, previous.surfaces, true)?
+    }
+    if f.spatial { samples = resample(s, frame, samples, samples, s.receivers, false)? }
+    receipt(mut stages, .Reservoirs, count, mut start)
+    let data = transport(s, frame, order, samples, density)?
+    receipt(mut stages, .Transport, count, mut start)
+    let filtered = data.raw.clone()
+    let empty = History {}
+    let old: view History = if valid { previous } else { empty }
+    let diffuse = reconstruct(s, data, .Diffuse, old.diffuse, mut filtered)?
+    let reflection = reconstruct(s, data, .Reflection, old.reflection, mut filtered)?
+    let transmission = reconstruct(s, data, .Transmission, old.transmission, mut filtered)?
+    let history = History { info, epoch, features: f, emitters: s.scene.emitters.len(),
+        surfaces: s.receivers.clone(), reservoirs: move samples, diffuse: move diffuse,
+        reflection: move reflection, transmission: move transmission }
+    let aovs = resolve(s, info, filtered, data.transmission)?
+    receipt(mut stages, .Reconstruction, count, mut start)
+    let linear = postprocess(s, aovs, mut stages, mut start)?
+    let (rgba8, digest) = display(s.settings, info, linear)?
+    receipt(mut stages, .Display, count, mut start)
+    Frame { aovs: move aovs, raw: move data.raw, filtered: move filtered, history: move history,
+        linear: move linear, rgba8: move rgba8, digest: move digest, stages: move stages,
+        divergence_before: order.before, divergence_after: order.after }
+}
