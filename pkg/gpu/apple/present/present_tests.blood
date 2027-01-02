@@ -1,0 +1,241 @@
+namespace floki_gpu
+
+priv struct MockMacDriver {
+    activation_log: Vec<MacActivationStep> = []
+    queue: Vec<MacRawEvent> = []
+    queue_head: u64 = 0
+    forwarded: Vec<MacRawEvent> = []
+    cursor_association: MacCursorAssociation = .Associated
+    cursor_visibility: MacCursorVisibility = .Visible
+    synced_extents: Vec<floki_core.Extent> = []
+    synced_scales: Vec<f64> = []
+    title: str = ""
+}
+
+impl MacSurfaceDriver for MockMacDriver {
+    fn apply_activation_step(mut driver: MockMacDriver, step: MacActivationStep) -> ()
+        fails { floki_core.FlokiError } {
+        driver.activation_log.push(step)
+    }
+
+    fn poll_event(mut driver: MockMacDriver) -> Option<MacRawEvent>
+        fails { floki_core.FlokiError } {
+        if driver.queue_head >= driver.queue.len() { return .None }
+        let ev = driver.queue[driver.queue_head]
+        driver.queue_head += 1
+        .Some(ev)
+    }
+
+    fn forward_event(mut driver: MockMacDriver, event: MacRawEvent) -> () {
+        driver.forwarded.push(event)
+    }
+
+    fn set_cursor_association(mut driver: MockMacDriver, association: MacCursorAssociation) -> () {
+        driver.cursor_association = association
+    }
+
+    fn set_cursor_visibility(mut driver: MockMacDriver, visibility: MacCursorVisibility) -> () {
+        driver.cursor_visibility = visibility
+    }
+
+    fn sync_drawable_size(
+        mut driver: MockMacDriver, physical_extent: floki_core.Extent, backing_scale: f64,
+    ) -> () fails { floki_core.FlokiError } {
+        driver.synced_extents.push(physical_extent)
+        driver.synced_scales.push(backing_scale)
+    }
+
+    fn set_window_title(mut driver: MockMacDriver, title: str) -> ()
+        fails { floki_core.FlokiError } {
+        driver.title = title.clone()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_ring_and_modifier_step(slot: u32, prev_mods: u64, next_mods: u64) -> (u64, u32)
+    fails { floki_core.FlokiError } {
+    let off = metal_frame_ring_offset(slot)?
+    let diff = mac_diff_modifier_flags(prev_mods, next_mods)
+    let key_forward = mac_should_forward_to_send_event(.KeyDown {
+        key_code: 0x0d, is_repeat: false, modifier_flags: next_mods,
+    })
+    let score = diff.count + (if key_forward { 10u32 } else { 0u32 })
+    (off, score)
+}
+
+test "ARM64 HFA ABI and resident GPU scene struct sizes match C and Metal 3 layouts" {
+    assert mac_abi_layout_valid()
+    assert std.mem.size_of<CgPoint>() == 16 && std.mem.align_of<CgPoint>() == 8
+    assert std.mem.size_of<CgSize>() == 16 && std.mem.align_of<CgSize>() == 8
+    assert std.mem.size_of<CgRect>() == 32 && std.mem.align_of<CgRect>() == 8
+    assert std.mem.size_of<MtlClearColor>() == 32 && std.mem.align_of<MtlClearColor>() == 8
+    assert std.mem.size_of<MtlViewport>() == 48 && std.mem.align_of<MtlViewport>() == 8
+    assert world_gpu_layout_valid()
+    assert std.mem.size_of<MetalTbdrBudget>() <= 64
+    assert std.mem.size_of<MetalFrameRing>() <= 64
+    assert std.mem.size_of<MetalUploadLedger>() <= 64
+    assert std.mem.size_of<MetalFrameTelemetry>() <= 64
+    let scene = build_horror_corridor_scene(1, .OpenBeam)
+    scene.validate()?
+    let u = pack_world_uniforms(floki_core.Extent { width: 320, height: 180 }, 128, scene, MetalWorldFrameParams {})
+    assert u.len() == WORLD_UNIFORMS_BYTES
+}
+
+test "Apple Silicon TBDR memoryless plan cuts DRAM traffic >= 55% at 1440p and Retina 3024x1964" {
+    let qhd = MetalTbdrBudget.compute(floki_core.Extent { width: 2560, height: 1440 })?
+    assert qhd.classic_gbuffer_bytes == 2560u64 * 1440u64 * 28u64
+    assert qhd.tbdr_visbuf_dram_bytes == 0 && qhd.tbdr_depth_dram_bytes == 0
+    assert qhd.tbdr_hdr_dram_bytes == 2560u64 * 1440u64 * 4u64
+    assert qhd.tbdr_present_dram_bytes == 2560u64 * 1440u64 * 4u64
+    assert qhd.meets_target() && qhd.savings_percent() >= 71.0
+
+    let retina = MetalTbdrBudget.compute(floki_core.Extent { width: 3024, height: 1964 })?
+    assert retina.classic_gbuffer_bytes == 3024u64 * 1964u64 * 28u64
+    assert retina.tbdr_visbuf_dram_bytes == 0 && retina.tbdr_depth_dram_bytes == 0
+    assert retina.tbdr_total_bytes() == 3024u64 * 1964u64 * 8u64
+    assert retina.meets_target() && retina.savings_percent() >= 71.0
+
+    let plan = tbdr_attachment_plan(floki_core.Extent { width: 3024, height: 1964 })?
+    assert plan[0].kind == .VisibilityBuffer && plan[0].storage_mode == METAL_STORAGE_MEMORYLESS && plan[0].dram_bytes == 0
+    assert plan[1].kind == .ReverseZDepth && plan[1].storage_mode == METAL_STORAGE_MEMORYLESS && plan[1].dram_bytes == 0
+    assert plan[2].kind == .HdrColor && plan[2].pixel_format == METAL_FORMAT_RG11B10_FLOAT
+    assert plan[3].kind == .SwapchainPresent && plan[3].pixel_format == METAL_FORMAT_BGRA8_UNORM_SRGB
+    assert (try MetalTbdrBudget.compute(floki_core.Extent { width: 0, height: 720 })).is_err()
+}
+
+test "MetalFrameRing enforces 3-frame semaphore pacing, late nextDrawable and autorelease pools" {
+    let ring = MetalFrameRing.new()
+    // Rejects acquiring slot without opening autorelease pool
+    assert (try ring.acquire_slot()).is_err()
+    // Submit 3 frames in flight across all 3 64 KiB UMA slices
+    for expected_slot in 0u32..3u32 {
+        ring.begin_pool()?
+        let slice = ring.acquire_slot()?
+        assert slice.slot == expected_slot
+        assert slice.byte_offset == expected_slot.to_u64() * METAL_FRAME_RING_SLICE_BYTES
+        assert slice.byte_length == METAL_FRAME_RING_SLICE_BYTES
+        // Early nextDrawable() before offscreen encoding is strictly forbidden
+        assert (try ring.acquire_drawable_late()).is_err()
+        ring.mark_offscreen_encoded()?
+        assert ring.acquire_drawable_late()? == expected_slot
+        ring.mark_presented()?
+        ring.end_pool()?
+    }
+    assert ring.in_flight_count() == 3 && ring.permits_available == 0
+    // 4th frame blocks / rejects while all 3 semaphore permits are in flight
+    ring.begin_pool()?
+    assert (try ring.acquire_slot()).is_err()
+    ring.abort_frame()
+    assert ring.phase == .Idle && ring.pool_depth == 0
+    // Completing slot 0 restores permit for frame 3 (reusing slice 0)
+    ring.signal_slot_completed(0)?
+    assert ring.permits_available == 1 && ring.completed_frames == 1
+    ring.begin_pool()?
+    let s3 = ring.acquire_slot()?
+    assert s3.slot == 0 && s3.frame_index == 3 && s3.byte_offset == 0
+    ring.mark_offscreen_encoded()?
+    let _ = ring.acquire_drawable_late()?
+    ring.mark_presented()?
+    ring.end_pool()?
+    // Double signal on a non-in-flight slot fails
+    ring.signal_slot_completed(1)?
+    assert (try ring.signal_slot_completed(1)).is_err()
+}
+
+test "MetalUploadLedger enforces 0 B static upload on frames N > 0 and rejects redundant uploads" {
+    let ledger = MetalUploadLedger.new()
+    assert ledger.needs_static_upload(1)
+    ledger.begin_frame()
+    let uploaded = ledger.record_static_upload(1, 4096, 98304, 144)?
+    assert uploaded == 102544 && ledger.resident_rev == 1 && ledger.total_static_uploads == 1
+    assert ledger.last_frame_static_bytes == 102544
+    // Redundant static upload for same catalog_rev is rejected
+    assert (try ledger.record_static_upload(1, 4096, 98304, 144)).is_err()
+    ledger.finish_frame(1, WORLD_UNIFORMS_BYTES)?
+    assert ledger.frames_rendered == 1 && !ledger.is_zero_static_steady()
+
+    // Frame 2 & 3 with same catalog_rev: 0 B static upload, only 256 B dynamic uniform
+    for _f in 0..2 {
+        ledger.begin_frame()
+        assert !ledger.needs_static_upload(1)
+        ledger.finish_frame(1, WORLD_UNIFORMS_BYTES)?
+        assert ledger.last_frame_static_bytes == 0
+        assert ledger.last_frame_dynamic_bytes == WORLD_UNIFORMS_BYTES
+        assert ledger.is_zero_static_steady()
+    }
+    assert ledger.total_static_uploads == 1 && ledger.frames_rendered == 3
+    // Dynamic upload > 64 KiB slice fails
+    assert (try ledger.finish_frame(1, METAL_FRAME_RING_SLICE_BYTES + 1)).is_err()
+}
+
+test "MacWindowController enforces activation order, NSBeep suppression, FlagsChanged diffing and Retina sync" {
+    let cfg = PlatformHostConfig {
+        platform: .MacOsMetal,
+        title: "Floki Metal 3",
+        logical_extent: floki_core.Extent { width: 1512, height: 982 },
+        dpi_scale: 2.0,
+        pointer_mode: .FpsRawLock,
+        raw_mouse: RawMouseConfig { mode: .FpsRawLock },
+    }
+    let ctrl = MacWindowController.open(cfg)?
+    let driver = MockMacDriver {}
+    ctrl.activate(mut driver)?
+    assert ctrl.is_activated()
+    mac_validate_activation_order(driver.activation_log.view_of())?
+    assert driver.title == "Floki Metal 3"
+    assert driver.synced_extents.len() == 1
+    assert driver.synced_extents[0] == floki_core.Extent { width: 3024, height: 1964 }
+    assert driver.synced_scales[0] == 2.0
+
+    // Lock pointer: disassociates mouse and hides cursor
+    ctrl.lock_pointer(mut driver)?
+    assert ctrl.cursor_association() == .Disassociated && ctrl.cursor_visibility() == .Hidden
+    assert driver.cursor_association == .Disassociated && driver.cursor_visibility == .Hidden
+
+    // Queue: W down (game key -> NSBeep suppressed), W repeat (filtered), Cmd+Q (forwarded),
+    // FlagsChanged Shift+Option down then Shift up, fractional mouse moves, Retina resize, Esc unlock
+    driver.queue.push(.KeyDown { key_code: 0x0d, is_repeat: false, modifier_flags: 0 })
+    driver.queue.push(.KeyDown { key_code: 0x0d, is_repeat: true, modifier_flags: 0 })
+    driver.queue.push(.KeyUp { key_code: 0x0d, modifier_flags: 0 })
+    driver.queue.push(.KeyDown { key_code: 0x0c, is_repeat: false, modifier_flags: MAC_MOD_COMMAND })
+    driver.queue.push(.FlagsChanged { modifier_flags: MAC_MOD_SHIFT | MAC_MOD_OPTION })
+    driver.queue.push(.FlagsChanged { modifier_flags: MAC_MOD_OPTION })
+    driver.queue.push(.MouseMoved { delta_x: 12.6, delta_y: -4.2 })
+    driver.queue.push(.MouseMoved { delta_x: 0.6, delta_y: -0.9 })
+    driver.queue.push(.WindowResized { logical_width: 1280, logical_height: 720, backing_scale: 2.0 })
+    driver.queue.push(.KeyDown { key_code: 0x35, is_repeat: false, modifier_flags: 0 })
+
+    let out = ctrl.pump(mut driver)?
+    assert out.pumped_raw_events == 10
+    assert ctrl.repeats_filtered() == 1
+    // Non-Command KeyDown (W, W-repeat, Esc) + KeyUp (W) => 4 events suppressed from sendEvent:
+    assert ctrl.beeps_suppressed() == 4
+    // Cmd+Q WAS forwarded to sendEvent:, plus FlagsChanged x2, MouseMoved x2, Resize => 6 forwarded
+    assert ctrl.forwarded_events() == 6 && driver.forwarded.len() == 6
+    // Verify canonical VK events: W down, W up, Q down, Shift down, Option down, Shift up,
+    // RawLook(12,-4), RawLook(1,-1), Esc down
+    assert out.events.contains(.Key { code: 0x57, down: true })
+    assert out.events.contains(.Key { code: 0x57, down: false })
+    assert out.events.contains(.Key { code: MAC_VK_SHIFT, down: true })
+    assert out.events.contains(.Key { code: MAC_VK_OPTION, down: true })
+    assert out.events.contains(.Key { code: MAC_VK_SHIFT, down: false })
+    assert out.events.contains(.RawLook { dx: 12, dy: -4 })
+    assert out.events.contains(.RawLook { dx: 1, dy: -1 })
+    // Retina resize synced CAMetalLayer drawable to 2560x1440 at scale 2.0
+    assert driver.synced_extents.len() == 2
+    assert driver.synced_extents[1] == floki_core.Extent { width: 2560, height: 1440 }
+    assert out.swapchain_recreate_needed
+    // Esc unlocked pointer and restored cursor association + visibility
+    assert ctrl.cursor_association() == .Associated && ctrl.cursor_visibility() == .Visible
+    assert driver.cursor_association == .Associated && driver.cursor_visibility == .Visible
+    ctrl.acknowledge_drawable_resize()
+    assert !ctrl.host().swapchain().needs_recreate
+}
+
+test "hot frame ring offset and modifier diff helpers stay zero-allocation under budget" {
+    let (off0, s0) = hot_ring_and_modifier_step(0, 0, MAC_MOD_SHIFT)?
+    assert off0 == 0 && s0 == 1
+    let (off2, s2) = hot_ring_and_modifier_step(2, MAC_MOD_SHIFT, MAC_MOD_COMMAND)?
+    assert off2 == 2 * METAL_FRAME_RING_SLICE_BYTES && s2 == 12
+    assert (try hot_ring_and_modifier_step(3, 0, 0)).is_err()
+}

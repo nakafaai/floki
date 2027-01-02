@@ -1,0 +1,535 @@
+/// Live Apple Silicon Metal 3 interactive resident GPU presenter executing
+/// Reverse-Z shadows, 32-bit Visibility Buffer, textured MikkTSpace OpenPBR /
+/// RetroVhs / SootCel resolve and post-FX with 0 B static upload on frames N > 0.
+namespace floki_gpu
+
+priv const PRESENT_GROUP_EDGE: u64 = 8
+priv const PRESENT_SEMAPHORE_TIMEOUT_NS: i64 = 5000000000
+
+/// Mach timebase numerator/denominator pair from mach_timebase_info.
+@repr(C)
+@derive(Copy, Eq)
+pub struct PresentMachTimebase {
+    pub numer: u32 = 1
+    pub denom: u32 = 1
+}
+
+/// Metal 3 presentation, fence, timing and semaphore FFI calls using strictly
+/// pre-whitelisted symbols from pkg/gpu/package.blood and floki_mtl.
+@target(os: "macos")
+pub extern service ApplePresentCalls {
+    @objc("name")
+    priv fn device_name(device: floki_mtl.Object) -> Option<floki_mtl.Object>
+    @objc("UTF8String")
+    priv fn utf8_string(ns_string: floki_mtl.Object) -> Option<std.ffi.Ptr<u8>>
+    @objc("contents")
+    priv fn contents(buffer: floki_mtl.Object) -> Option<std.ffi.MutPtr<u8>>
+    @objc("newFence")
+    priv fn fence(device: floki_mtl.Object) -> Option<floki_mtl.Object>
+    @objc("updateFence:")
+    priv fn update_fence(encoder: floki_mtl.Object, fence: floki_mtl.Object)
+    @objc("waitForFence:")
+    priv fn wait_fence(encoder: floki_mtl.Object, fence: floki_mtl.Object)
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+    priv fn blit_copy(
+        encoder: floki_mtl.Object, source: floki_mtl.Object, src_offset: u64,
+        destination: floki_mtl.Object, dst_offset: u64, bytes: u64,
+    )
+    @objc("sampleTimestamps:gpuTimestamp:")
+    priv fn sample_timestamps(device: floki_mtl.Object, mut cpu: u64, mut gpu: u64)
+    priv fn mach_now() -> u64 = "mach_absolute_time"
+    priv fn mach_timebase(mut info: PresentMachTimebase) -> i32 = "mach_timebase_info"
+    priv fn sem_create(value: i64) -> Option<std.ffi.Ptr<u8>> = "dispatch_semaphore_create"
+    priv fn sem_wait(sem: std.ffi.Ptr<u8>, timeout: u64) -> i64 = "dispatch_semaphore_wait"
+    priv fn sem_signal(sem: std.ffi.Ptr<u8>) -> i64 = "dispatch_semaphore_signal"
+    priv fn sem_deadline(when: u64, delta_ns: i64) -> u64 = "dispatch_time"
+    priv fn sem_release(sem: std.ffi.Ptr<u8>) = "dispatch_release"
+}
+
+/// Complete host service bundle required to run AppleMetalWorldSession live on macOS.
+pub bundle ApplePresentHost = {
+    floki_mtl.Runtime,
+    floki_mtl.Metal,
+    floki_mtl.RayMetal,
+    ApplePresentCalls,
+}
+
+/// Per-frame GPU telemetry reported for every live Apple Silicon render.
+@derive(Copy, Eq, std.Json)
+pub struct MetalFrameTelemetry {
+    pub frame_index: u64
+    pub ring_slot: u32
+    pub look_bin: MetalLookBin
+    pub catalog_rev: u64
+    pub static_bytes_uploaded: u64
+    pub dynamic_bytes_uploaded: u64
+    pub gpu_time_ms: f64
+    pub gpu_ticks_delta: u64
+}
+
+/// Readback RGBA8 display frame and live Metal 3 execution telemetry.
+pub struct MetalFrameOutput {
+    pub extent: floki_core.Extent
+    pub rgba: Vec<u8>
+    pub telemetry: MetalFrameTelemetry
+}
+
+@derive(Copy)
+priv struct WorldPipelines {
+    shadow: floki_mtl.Object
+    visbuf: floki_mtl.Object
+    resolve: floki_mtl.Object
+    post: floki_mtl.Object
+}
+
+priv struct WorldTargets {
+    dir_shadow: floki_mtl.Buffer
+    spot_shadow: floki_mtl.Buffer
+    vis_buf: floki_mtl.Buffer
+    depth_buf: floki_mtl.Buffer
+    bary_buf: floki_mtl.Buffer
+    hdr_buf: floki_mtl.Buffer
+    rgba_private: floki_mtl.Buffer
+    rgba_readback: floki_mtl.Buffer
+}
+
+@derive(Copy)
+priv struct ResidentCatalogBuffers {
+    vertex: floki_mtl.Buffer
+    triangle: floki_mtl.Buffer
+    material: floki_mtl.Buffer
+    texture: floki_mtl.Buffer
+}
+
+/// Live Apple M3 Pro Metal 3 interactive world renderer owning resident GPU
+/// geometry/texture/material buffers, a 3-frame UMA shared upload ring,
+/// dispatch_semaphore_t pacing and 4 Metal compute passes.
+pub linear struct AppleMetalWorldSession {
+    priv memory: floki_mtl.MetalMemory
+    priv cost: floki_mtl.Reservation
+    priv queue: floki_mtl.Object
+    priv fence: floki_mtl.Object
+    priv sem: std.ffi.Ptr<u8>
+    priv pipelines: WorldPipelines
+    priv uniform_ring: floki_mtl.Buffer
+    priv targets: WorldTargets
+    priv resident: Option<ResidentCatalogBuffers> = .None
+    priv extent: floki_core.Extent
+    priv shadow_size: u32
+    priv ring: MetalFrameRing = MetalFrameRing {}
+    priv ledger: MetalUploadLedger = MetalUploadLedger {}
+    priv tbdr: MetalTbdrBudget
+    priv timebase: PresentMachTimebase
+    priv adapter_name: str
+}
+
+priv fn present_shared_ptr(buffer: floki_mtl.Object, bytes: u64) -> std.ffi.MutPtr<u8>
+    needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    floki_mtl.check_buffer(buffer, bytes, floki_mtl.SHARED)?
+    floki_mtl.selectors(buffer, [c"contents"])?
+    let .Some(ptr) = ApplePresentCalls.contents(buffer) else { fail .Missing { at: .Contents } }
+    if ptr.raw() == 0 { fail .Invalid { at: .Contents } }
+    ptr
+}
+
+priv fn present_adapter_name(device: floki_mtl.Object) -> str
+    needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let .Some(ns) = ApplePresentCalls.device_name(device) else { fail .Missing { at: .Device } }
+    floki_mtl.selectors(ns, [c"UTF8String"])?
+    let .Some(utf8) = ApplePresentCalls.utf8_string(ns) else { fail .Invalid { at: .Device } }
+    let bytes = Vec.new<u8>()
+    for i in 0u64..255u64 {
+        let b = utf8.read_at(i)
+        if b == 0 { break }
+        bytes.push(b)
+    }
+    if bytes.is_empty() { fail .Invalid { at: .Device } }
+    std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail .Invalid { at: .Device } }
+}
+
+priv fn present_compile_pipelines(device: floki_mtl.Object) -> WorldPipelines
+    needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let lib = floki_mtl.metal_library(device, world_presenter_msl(), false)?
+    defer floki_mtl.Runtime.release(lib)
+    let shadow = floki_mtl.metal_pipeline(device, lib, WORLD_ENTRY_SHADOW)?
+    errdefer floki_mtl.Runtime.release(shadow)
+    let visbuf = floki_mtl.metal_pipeline(device, lib, WORLD_ENTRY_VISBUF)?
+    errdefer floki_mtl.Runtime.release(visbuf)
+    let resolve = floki_mtl.metal_pipeline(device, lib, WORLD_ENTRY_RESOLVE)?
+    errdefer floki_mtl.Runtime.release(resolve)
+    let post = floki_mtl.metal_pipeline(device, lib, WORLD_ENTRY_POST)?
+    WorldPipelines { shadow, visbuf, resolve, post }
+}
+
+priv fn present_release_pipelines(p: WorldPipelines) needs { floki_mtl.Runtime } {
+    floki_mtl.Runtime.release(p.post)
+    floki_mtl.Runtime.release(p.resolve)
+    floki_mtl.Runtime.release(p.visbuf)
+    floki_mtl.Runtime.release(p.shadow)
+}
+
+priv fn present_alloc_targets(
+    memory: floki_mtl.MetalMemory,
+    mut cost: floki_mtl.Reservation,
+    extent: floki_core.Extent,
+    shadow_size: u32,
+) -> WorldTargets needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let s_bytes = shadow_size.to_u64() * shadow_size.to_u64() * 4u64
+    let pixels = extent.width.to_u64() * extent.height.to_u64()
+    let dir_shadow = floki_mtl.metal_buffer(memory, mut cost, s_bytes, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(dir_shadow.object)
+    let spot_shadow = floki_mtl.metal_buffer(memory, mut cost, s_bytes, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(spot_shadow.object)
+    let vis_buf = floki_mtl.metal_buffer(memory, mut cost, pixels * 4u64, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(vis_buf.object)
+    let depth_buf = floki_mtl.metal_buffer(memory, mut cost, pixels * 4u64, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(depth_buf.object)
+    let bary_buf = floki_mtl.metal_buffer(memory, mut cost, pixels * 8u64, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(bary_buf.object)
+    let hdr_buf = floki_mtl.metal_buffer(memory, mut cost, pixels * 16u64, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(hdr_buf.object)
+    let rgba_private = floki_mtl.metal_buffer(memory, mut cost, pixels * 4u64, floki_mtl.QUERY_PRIVATE, .Output)?
+    errdefer floki_mtl.Runtime.release(rgba_private.object)
+    let rgba_readback = floki_mtl.metal_buffer(memory, mut cost, pixels * 4u64, floki_mtl.SHARED, .Output)?
+    WorldTargets {
+        dir_shadow, spot_shadow, vis_buf, depth_buf, bary_buf, hdr_buf, rgba_private, rgba_readback,
+    }
+}
+
+priv fn present_release_targets(move t: WorldTargets) needs { floki_mtl.Runtime } {
+    floki_mtl.Runtime.release(t.rgba_readback.object)
+    floki_mtl.Runtime.release(t.rgba_private.object)
+    floki_mtl.Runtime.release(t.hdr_buf.object)
+    floki_mtl.Runtime.release(t.bary_buf.object)
+    floki_mtl.Runtime.release(t.depth_buf.object)
+    floki_mtl.Runtime.release(t.vis_buf.object)
+    floki_mtl.Runtime.release(t.spot_shadow.object)
+    floki_mtl.Runtime.release(t.dir_shadow.object)
+}
+
+priv fn present_release_resident(mut cost: floki_mtl.Reservation, resident: Option<ResidentCatalogBuffers>)
+    needs { floki_mtl.Runtime } {
+    let .Some(r) = resident else { return }
+    let freed = r.vertex.allocation + r.triangle.allocation + r.material.allocation + r.texture.allocation
+    floki_mtl.Runtime.release(r.texture.object)
+    floki_mtl.Runtime.release(r.material.object)
+    floki_mtl.Runtime.release(r.triangle.object)
+    floki_mtl.Runtime.release(r.vertex.object)
+    if cost.owned >= freed { cost.owned -= freed } else { cost.owned = 0 }
+}
+
+priv fn present_dispatch_2d(encoder: floki_mtl.Object, width: u64, height: u64)
+    needs { floki_mtl.RayMetal } {
+    let groups = floki_mtl.Size {
+        width: (width + PRESENT_GROUP_EDGE - 1) / PRESENT_GROUP_EDGE,
+        height: (height + PRESENT_GROUP_EDGE - 1) / PRESENT_GROUP_EDGE,
+        depth: 1,
+    }
+    let threads = floki_mtl.Size { width: PRESENT_GROUP_EDGE, height: PRESENT_GROUP_EDGE, depth: 1 }
+    floki_mtl.RayMetal.dispatch(encoder, move groups, move threads)
+}
+
+/// Open a live Apple Silicon Metal 3 world session with 3-frame UMA ring and semaphore pacing.
+pub fn AppleMetalWorldSession.open(
+    options: floki_pass.MetalOptions, extent: floki_core.Extent, shadow_size: u32,
+) -> AppleMetalWorldSession needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    options.validate()?
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .UnsupportedHost
+    }
+    if !world_gpu_layout_valid() || shadow_size < 32 || shadow_size > 2048 {
+        fail .Invalid { at: .Size }
+    }
+    let tbdr = MetalTbdrBudget.compute(extent) catch { _ => fail .Invalid { at: .Size } }
+    floki_mtl.render_owner()?
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    let .Some(device) = floki_mtl.Metal.device() else { fail .UnsupportedDevice }
+    errdefer floki_mtl.Runtime.release(device)
+    floki_mtl.selectors(device, [
+        c"supportsFamily:", c"registryID", c"name", c"maxThreadsPerThreadgroup", c"maxBufferLength",
+        c"recommendedMaxWorkingSetSize", c"currentAllocatedSize", c"newBufferWithLength:options:",
+        c"newCommandQueue", c"newFence", c"newLibraryWithSource:options:error:",
+        c"newComputePipelineStateWithFunction:error:", c"sampleTimestamps:gpuTimestamp:",
+    ])?
+    if !floki_mtl.Metal.supports(device, floki_mtl.METAL_3) { fail .UnsupportedDevice }
+    let registry = floki_mtl.Metal.registry_id(device)
+    if registry == 0 { fail .Invalid { at: .Device } }
+    if options.registry_id is .Some(expected) && expected != registry {
+        fail .Registry { expected, actual: registry }
+    }
+    let adapter_name = present_adapter_name(device)?
+    let timebase = PresentMachTimebase {}
+    if ApplePresentCalls.mach_timebase(mut timebase) != 0 || timebase.numer == 0 || timebase.denom == 0 {
+        fail .Invalid { at: .Timestamp }
+    }
+    let memory = floki_mtl.MetalMemory { device, cap: options.working_set_cap }
+    let sample = floki_mtl.memory_sample(memory)
+    let cost = floki_mtl.Reservation { baseline: sample.current, peak: sample.current }
+    let .Some(queue) = floki_mtl.Metal.queue(device) else { fail .Missing { at: .Queue } }
+    errdefer floki_mtl.Runtime.release(queue)
+    let .Some(fence) = ApplePresentCalls.fence(device) else { fail .Missing { at: .Fence } }
+    errdefer floki_mtl.Runtime.release(fence)
+    let .Some(sem) = ApplePresentCalls.sem_create(METAL_FRAMES_IN_FLIGHT.to_i64()) else {
+        fail .Missing { at: .Event }
+    }
+    errdefer ApplePresentCalls.sem_release(sem)
+    let pipelines = present_compile_pipelines(device)?
+    errdefer present_release_pipelines(pipelines)
+    let uniform_ring = floki_mtl.metal_buffer(
+        memory, mut cost, METAL_FRAME_RING_TOTAL_BYTES, floki_mtl.SHARED, .Buffer,
+    )?
+    errdefer floki_mtl.Runtime.release(uniform_ring.object)
+    let targets = present_alloc_targets(memory, mut cost, extent, shadow_size)?
+    AppleMetalWorldSession {
+        memory, cost, queue, fence, sem, pipelines, uniform_ring, targets: move targets,
+        extent, shadow_size, tbdr, timebase, adapter_name: move adapter_name,
+    }
+}
+
+pub fn AppleMetalWorldSession.adapter_name(session: AppleMetalWorldSession) -> str {
+    session.adapter_name.clone()
+}
+pub fn AppleMetalWorldSession.tbdr_budget(session: AppleMetalWorldSession) -> MetalTbdrBudget {
+    session.tbdr
+}
+pub fn AppleMetalWorldSession.upload_ledger(session: AppleMetalWorldSession) -> MetalUploadLedger {
+    session.ledger
+}
+
+priv fn present_upload_vertices(
+    memory: floki_mtl.MetalMemory, mut cost: floki_mtl.Reservation, verts: [MetalWorldVertex],
+) -> floki_mtl.Buffer needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let bytes = verts.len() * WORLD_VERTEX_BYTES
+    let buf = floki_mtl.metal_buffer(memory, mut cost, bytes, floki_mtl.SHARED, .Geometry)?
+    errdefer floki_mtl.Runtime.release(buf.object)
+    let ptr = present_shared_ptr(buf.object, bytes)?
+    let out = std.ffi.MutPtr.from_raw<MetalWorldVertex>(ptr.raw())
+    for i in 0..verts.len() { out.write_at(i, verts[i]) }
+    buf
+}
+
+priv fn present_upload_triangles(
+    memory: floki_mtl.MetalMemory, mut cost: floki_mtl.Reservation, tris: [MetalWorldTriangle],
+) -> floki_mtl.Buffer needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let bytes = tris.len() * WORLD_TRIANGLE_BYTES
+    let buf = floki_mtl.metal_buffer(memory, mut cost, bytes, floki_mtl.SHARED, .Geometry)?
+    errdefer floki_mtl.Runtime.release(buf.object)
+    let ptr = present_shared_ptr(buf.object, bytes)?
+    let out = std.ffi.MutPtr.from_raw<MetalWorldTriangle>(ptr.raw())
+    for i in 0..tris.len() { out.write_at(i, tris[i]) }
+    buf
+}
+
+priv fn present_upload_materials(
+    memory: floki_mtl.MetalMemory, mut cost: floki_mtl.Reservation, mats: [MetalWorldMaterial],
+) -> floki_mtl.Buffer needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let bytes = mats.len() * WORLD_MATERIAL_BYTES
+    let buf = floki_mtl.metal_buffer(memory, mut cost, bytes, floki_mtl.SHARED, .Buffer)?
+    errdefer floki_mtl.Runtime.release(buf.object)
+    let ptr = present_shared_ptr(buf.object, bytes)?
+    let out = std.ffi.MutPtr.from_raw<MetalWorldMaterial>(ptr.raw())
+    for i in 0..mats.len() { out.write_at(i, mats[i]) }
+    buf
+}
+
+priv fn present_upload_textures(
+    memory: floki_mtl.MetalMemory, mut cost: floki_mtl.Reservation, rgba: [u8],
+) -> floki_mtl.Buffer needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let buf = floki_mtl.metal_buffer(memory, mut cost, rgba.len(), floki_mtl.SHARED, .Buffer)?
+    errdefer floki_mtl.Runtime.release(buf.object)
+    let ptr = present_shared_ptr(buf.object, rgba.len())?
+    for i in 0..rgba.len() { ptr.write_at(i, rgba[i]) }
+    buf
+}
+
+/// Upload resident geometry, textures and materials ONLY when catalog_rev changes.
+/// Returns 0 on steady-state frames where the catalog is already resident on GPU.
+pub fn AppleMetalWorldSession.sync_catalog(
+    mut session: AppleMetalWorldSession, scene: MetalWorldScene,
+) -> u64 needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    scene.validate() catch { _ => fail .Invalid { at: .Geometry } }
+    if !session.ledger.needs_static_upload(scene.catalog_rev) && session.resident.is_some() {
+        return 0
+    }
+    let vertex = present_upload_vertices(session.memory, mut session.cost, scene.vertices.view_of())?
+    errdefer floki_mtl.Runtime.release(vertex.object)
+    let triangle = present_upload_triangles(session.memory, mut session.cost, scene.triangles.view_of())?
+    errdefer floki_mtl.Runtime.release(triangle.object)
+    let material = present_upload_materials(session.memory, mut session.cost, scene.materials.view_of())?
+    errdefer floki_mtl.Runtime.release(material.object)
+    let texture = present_upload_textures(session.memory, mut session.cost, scene.tex_atlas_rgba8.view_of())?
+    errdefer floki_mtl.Runtime.release(texture.object)
+    present_release_resident(mut session.cost, session.resident)
+    session.resident = .Some(ResidentCatalogBuffers { vertex, triangle, material, texture })
+    let mesh_bytes = scene.vertices.len() * WORLD_VERTEX_BYTES + scene.triangles.len() * WORLD_TRIANGLE_BYTES
+    let tex_bytes = scene.tex_atlas_rgba8.len()
+    let mat_bytes = scene.materials.len() * WORLD_MATERIAL_BYTES
+    session.ledger.record_static_upload(scene.catalog_rev, mesh_bytes, tex_bytes, mat_bytes) catch {
+        _ => fail .Invalid { at: .Geometry },
+    }
+}
+
+priv fn present_encode_passes(
+    session: AppleMetalWorldSession,
+    command: floki_mtl.Object,
+    resident: ResidentCatalogBuffers,
+    uniform_offset: u64,
+) needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let w = session.extent.width.to_u64()
+    let h = session.extent.height.to_u64()
+    let s = session.shadow_size.to_u64()
+    let u = session.uniform_ring.object
+    // Pass 1: Reverse-Z directional + spot flashlight shadow depth maps
+    {
+        let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(enc)
+        floki_mtl.RayMetal.bind_pipeline(enc, session.pipelines.shadow)
+        floki_mtl.RayMetal.bind_buffer(enc, u, uniform_offset, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.vertex.object, 0, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.triangle.object, 0, 2)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.dir_shadow.object, 0, 3)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.spot_shadow.object, 0, 4)
+        present_dispatch_2d(enc, s, s)
+        ApplePresentCalls.update_fence(enc, session.fence)
+    }
+    // Pass 2: 32-bit Visibility Buffer + Reverse-Z depth + barycentrics
+    {
+        let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(enc)
+        ApplePresentCalls.wait_fence(enc, session.fence)
+        floki_mtl.RayMetal.bind_pipeline(enc, session.pipelines.visbuf)
+        floki_mtl.RayMetal.bind_buffer(enc, u, uniform_offset, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.vertex.object, 0, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.triangle.object, 0, 2)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.vis_buf.object, 0, 3)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.depth_buf.object, 0, 4)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.bary_buf.object, 0, 5)
+        present_dispatch_2d(enc, w, h)
+        ApplePresentCalls.update_fence(enc, session.fence)
+    }
+    // Pass 3: Textured MikkTSpace OpenPBR / RetroVhs / SootCel resolve + XeGTAO + PCF
+    {
+        let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(enc)
+        ApplePresentCalls.wait_fence(enc, session.fence)
+        floki_mtl.RayMetal.bind_pipeline(enc, session.pipelines.resolve)
+        floki_mtl.RayMetal.bind_buffer(enc, u, uniform_offset, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.vertex.object, 0, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.triangle.object, 0, 2)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.material.object, 0, 3)
+        floki_mtl.RayMetal.bind_buffer(enc, resident.texture.object, 0, 4)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.vis_buf.object, 0, 5)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.depth_buf.object, 0, 6)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.bary_buf.object, 0, 7)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.dir_shadow.object, 0, 8)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.spot_shadow.object, 0, 9)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.hdr_buf.object, 0, 10)
+        present_dispatch_2d(enc, w, h)
+        ApplePresentCalls.update_fence(enc, session.fence)
+    }
+    // Pass 4: Bloom + AgX / VHS Post-FX -> RGBA8
+    {
+        let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(enc)
+        ApplePresentCalls.wait_fence(enc, session.fence)
+        floki_mtl.RayMetal.bind_pipeline(enc, session.pipelines.post)
+        floki_mtl.RayMetal.bind_buffer(enc, u, uniform_offset, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.hdr_buf.object, 0, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, session.targets.rgba_private.object, 0, 2)
+        present_dispatch_2d(enc, w, h)
+        ApplePresentCalls.update_fence(enc, session.fence)
+    }
+    // Blit RGBA8 output to shared readback buffer
+    {
+        let .Some(enc) = floki_mtl.Metal.encoder(command) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(enc)
+        ApplePresentCalls.wait_fence(enc, session.fence)
+        ApplePresentCalls.blit_copy(
+            enc, session.targets.rgba_private.object, 0,
+            session.targets.rgba_readback.object, 0, w * h * 4u64,
+        )
+    }
+}
+
+/// Render one interactive frame live on Apple Silicon Metal 3, wrapped in a
+/// per-frame autorelease pool, 3-frame semaphore pacing and GPU timestamps.
+pub fn AppleMetalWorldSession.render_frame(
+    mut session: AppleMetalWorldSession,
+    scene: MetalWorldScene,
+    params: MetalWorldFrameParams,
+) -> MetalFrameOutput needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    floki_mtl.render_owner()?
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    session.ring.begin_pool() catch { _ => fail .Invalid { at: .Pool } }
+    errdefer session.ring.abort_frame()
+    let deadline = ApplePresentCalls.sem_deadline(0, PRESENT_SEMAPHORE_TIMEOUT_NS)
+    if ApplePresentCalls.sem_wait(session.sem, deadline) != 0 {
+        fail .StillRunning
+    }
+    defer { let _ = ApplePresentCalls.sem_signal(session.sem) }
+    let slice = session.ring.acquire_slot() catch { _ => fail .Invalid { at: .Command } }
+    session.ledger.begin_frame()
+    let static_uploaded = session.sync_catalog(scene)?
+    let .Some(resident) = session.resident else { fail .Missing { at: .Geometry } }
+    let uniforms = pack_world_uniforms(session.extent, session.shadow_size, scene, params)
+    let ring_ptr = present_shared_ptr(session.uniform_ring.object, METAL_FRAME_RING_TOTAL_BYTES)?
+    for i in 0..uniforms.len() { ring_ptr.write_at(slice.byte_offset + i, uniforms[i]) }
+    let command = floki_mtl.owned_command(session.queue)?
+    defer floki_mtl.Runtime.release(command)
+    present_encode_passes(session, command, resident, slice.byte_offset)?
+    session.ring.mark_offscreen_encoded() catch { _ => fail .Invalid { at: .Command } }
+    let _ = session.ring.acquire_drawable_late() catch { _ => fail .Invalid { at: .Command } }
+    let cpu0: u64 = 0
+    let gpu0: u64 = 0
+    ApplePresentCalls.sample_timestamps(session.memory.device, mut cpu0, mut gpu0)
+    let mach0 = ApplePresentCalls.mach_now()
+    floki_mtl.Metal.commit(command)
+    session.ring.mark_presented() catch { _ => fail .Invalid { at: .Command } }
+    floki_mtl.render_wait(command)?
+    let mach1 = ApplePresentCalls.mach_now()
+    let cpu1: u64 = 0
+    let gpu1: u64 = 0
+    ApplePresentCalls.sample_timestamps(session.memory.device, mut cpu1, mut gpu1)
+    session.ring.signal_slot_completed(slice.slot) catch { _ => fail .Invalid { at: .Command } }
+    session.ring.end_pool() catch { _ => fail .Invalid { at: .Pool } }
+    session.ledger.finish_frame(scene.catalog_rev, uniforms.len()) catch { _ => fail .Invalid { at: .Buffer } }
+    let mach_delta = if mach1 > mach0 { mach1 - mach0 } else { 0u64 }
+    let elapsed_ns = (mach_delta.to_f64() * session.timebase.numer.to_f64()) / session.timebase.denom.to_f64()
+    let gpu_ticks_delta = if gpu1 > gpu0 { gpu1 - gpu0 } else { 0u64 }
+    let bytes = session.extent.width.to_u64() * session.extent.height.to_u64() * 4u64
+    let rb_ptr = present_shared_ptr(session.targets.rgba_readback.object, bytes)?
+    let rgba = Vec.with_capacity<u8>(bytes)
+    for i in 0..bytes { rgba.push(rb_ptr.read_at(i)) }
+    let telemetry = MetalFrameTelemetry {
+        frame_index: slice.frame_index,
+        ring_slot: slice.slot,
+        look_bin: params.look_bin,
+        catalog_rev: scene.catalog_rev,
+        static_bytes_uploaded: static_uploaded,
+        dynamic_bytes_uploaded: uniforms.len(),
+        gpu_time_ms: elapsed_ns / 1000000.0,
+        gpu_ticks_delta,
+    }
+    MetalFrameOutput { extent: session.extent, rgba: move rgba, telemetry }
+}
+
+/// Release every owned Metal buffer, pipeline, fence, queue, device and semaphore.
+pub fn AppleMetalWorldSession.close(move session: AppleMetalWorldSession)
+    needs { ApplePresentHost } {
+    let AppleMetalWorldSession {
+        memory, cost, queue, fence, sem, pipelines, uniform_ring, targets, resident,
+        extent: _, shadow_size: _, ring: _, ledger: _, tbdr: _, timebase: _, adapter_name: _,
+    } = move session
+    let pool = floki_mtl.Runtime.push()
+    defer { if pool is .Some(token) { floki_mtl.Runtime.pop(token) } }
+    present_release_resident(mut cost, resident)
+    present_release_targets(move targets)
+    floki_mtl.Runtime.release(uniform_ring.object)
+    present_release_pipelines(pipelines)
+    ApplePresentCalls.sem_release(sem)
+    floki_mtl.Runtime.release(fence)
+    floki_mtl.Runtime.release(queue)
+    floki_mtl.Runtime.release(memory.device)
+}
