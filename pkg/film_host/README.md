@@ -10,7 +10,7 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 
 | Module | Responsibility |
 | --- | --- |
-| `device.blood` | The runtime device service, backend selection (`FilmHostBackend`, `MetalHostOptions`) and completed exposure counters. |
+| `device.blood` | The runtime device services (`FilmDevice` and zero-readback `FilmDirectDevice`), backend selection (`FilmHostBackend`, `MetalHostOptions`) and completed exposure counters. |
 | `host.blood` | Backend tokens (`dxr`, `metal`, `videotoolbox`), default device budget and timeout. |
 | [layout.blood](layout.blood) | CPU-only `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
 | [continuity.blood](continuity.blood) and [programme.blood](programme.blood) | Frame, overlay and mixed audio checks for [`lint_report`](verify.blood). |
@@ -27,11 +27,15 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | [hair_reference.blood](hair_reference.blood) | Pin verification and CPU reference export for macro hair. |
 | `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
 | `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
-| [deliver.blood](deliver.blood) | Delivery policy, report and record types, exclusive staging and publication across Windows NVENC (`deliver_frames`) and Apple Silicon VideoToolbox (`deliver_frames_metal`, `deliver_direct_metal_host`). |
+| [deliver.blood](deliver.blood) | Delivery policy, report and record types, `FilmDirectTelemetry`, exclusive staging and publication across Windows NVENC (`deliver_frames`) and Apple Silicon VideoToolbox (`deliver_frames_metal`, `deliver_direct_metal_host`). |
+| [deliver_direct.blood](deliver_direct.blood) | Zero-readback direct Windows D3D12-to-NVENC film delivery (`deliver_direct`, `deliver_with_mode`, `FilmDeliveryMode`) streaming Annex B packets and programme audio directly into QuickTime MOV containers with `cpu_readback_bytes == 0` and `intermediate_png_files == 0`. |
 | [encode.blood](encode.blood) | Windows NVENC and Apple Silicon VideoToolbox (`encode_gop_metal_dir`) sessions, packet rebasing and incremental MOV production. |
 | [stage.blood](stage.blood) | Private media replay, closed-file comparison and staged movie inspection. |
 | [`movie.blood`](movie.blood) | Bounded MOV readback, file identity, replay comparison, SHA-256 pins and per-frame PCM checks. |
 | `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
+| [resident/source.blood](resident/source.blood) | Warm `TakeSource`, typed `TakeFilm<Pose>`, `WarmTakeState`, fine-grained `DirtyMask`, and zero-allocation hot-path parameter patch and clock scrub helpers. |
+| [resident/session.blood](resident/session.blood) | `ResidentSession` monotonic revisions, atomic `--set K=V` transactions with rollback and `fix` hints, snapshot/restore undo stack, dirty-aware preview receipts and `--watch` content-addressed reload. |
+| [resident/protocol.blood](resident/protocol.blood) | `--serve` and `--watch` CLI entrypoints (`parse_serve_args`, `is_serve_invocation`, `run_serve`) and NDJSON / JSON-RPC incremental command stream protocol. |
 | `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
 
 ## Lint before rendering
@@ -196,6 +200,24 @@ A published delivery directory contains:
 
 The host writes the JSON files with atomic replacement and a trailing newline, runs `verify_deliver_offline` on the entire staging directory and checks the delivery digest before publishing with one atomic rename. `FilmDeliverReport` on stdout contains the paths, the ledger/manifest/receipt/delivery digests and the full `FilmDelivery` record. Delivery refuses an existing `NEW_DIR` (`film.deliver.out.exists`) or staging path (`film.deliver.staging`). On failure the host removes its own staging directory and leaves an existing destination or unrelated staging tree untouched.
 
+## Zero-readback direct GPU-to-NVENC delivery
+
+[deliver_direct.blood](deliver_direct.blood) adds `deliver_direct` and `deliver_with_mode` (`FilmDeliveryMode.DirectZeroReadback`) backed by the `FilmDirectDevice` service seam in [device.blood](device.blood) and the multi-slot D3D12-to-NVENC bridge in [`pkg/gpu/nvenc`](../gpu/nvenc/direct_surface.blood). Instead of writing per-frame PNGs to disk and re-reading RGBA pixels on the CPU, `deliver_direct` streams GPU surfaces (`RGBA16F`, `BGRA8`, or `RGBA8`) through a 2 to 4 slot GPU NV12 compute and NVENC ring directly into compressed H.264 (`avc1`) and/or HEVC (`hvc1`) Annex B streams, interleaves exact 48 kHz stereo programme audio from `FilmShow.audio` through `floki_interop.MuxWriter`, verifies every staged MOV and record via `verify_deliver_offline`, and publishes atomically with zero intermediate `.png` files.
+
+The published `delivery.json` pins structured `FilmDirectTelemetry` (`zero_readback: true`, `cpu_readback_bytes: 0`, `intermediate_png_files: 0`, `gpu_to_nvenc_direct: true`, `input_format`, `ring_depth`, `peak_in_flight_slots`, `encode_ms_per_frame`, `effective_fps`, and PCIe bandwidth savings) and `receipt.json` records backend `nvenc-direct`. `FilmDelivery.issues` and `verify_deliver_offline` reject any record whose zero-readback counters are nonzero or tampered with.
+
+Run the offline direct-delivery unit and `MemFs` mock tests without a GPU:
+
+```text
+blood --frozen test pkg/film_host/deliver_direct_tests.blood --engine native
+```
+
+On a reserved Windows x64 NVIDIA RTX adapter, run the `@tag("hardware")` live direct film delivery proof in [deliver_direct_hardware_tests.blood](deliver_direct_hardware_tests.blood):
+
+```text
+blood --frozen --read-only-store test --release --engine native pkg/film_host/deliver_direct_hardware_tests.blood --tag hardware
+```
+
 ## Starter project and wrapper
 
 The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-project) walks through `floki film new DIR`, locking the Git dependencies and building on Windows. The CLI pins the host revision. Both `floki film check DIR [--binary PATH]` and `floki film build DIR` check the external show against its frozen lock before downloading that SDK into a temporary local compiler workspace. The host retains its native FFI permissions and the show retains empty capabilities. The check report records the compiler stages and optional binary lint. The build rechecks the source and lock digests before publishing the executable. `floki film verify|render|deliver DIR ...` spawns `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps the long command flag, forwards standard streams and returns the binary exit status. To convert an approved AVC MOV master into a fast-start AAC MP4 offline, run [`floki film remux`](../cli/README.md#make-a-fast-start-mp4-from-an-approved-mov).
@@ -203,6 +225,22 @@ The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-proj
 ## Cache identity
 
 `floki_film` cache schema 2 pins `params_sha256` in `RenderSettings`, `CacheKey` and `CacheEntry` in addition to the film plan digest, shot, scope, backend, sample count and strata. Changing any `--set` value changes the parameter digest and therefore the shot and frame cache keys, so a parameter set cannot reuse a stale cached frame. `CacheEntry.validate_for` reports a changed plan as `cache.stale` and any other key change including `params_sha256` as `cache.mismatch`.
+
+## Resident preview server
+
+The [resident runtime](resident/source.blood) keeps an authored `TakeSource` and typed `TakeFilm<Pose>` warm in memory across interactive edits so camera, lighting, exposure, color grade and audio changes patch uniform blocks in place without rebuilding the world graph, BVH/BLAS or rig hierarchy.
+
+- `DirtyMask` separates `Camera`, `Lighting`, `Exposure`, `Grade`, `Pose`, `Geometry`, `Timeline` and `Audio` invalidations. Uniform edits (`camera.*`, `light.*`, `exposure.*`, `grade.*`, `audio.*` and `FilmParams` keys) keep `bvh_rebuilds == 0`, `rig_rebuilds == 0` and `world_reloads == 0`. Pose edits trigger a BVH refit only; structural geometry edits trigger a targeted BVH rebuild without reloading the world.
+- [ResidentSession](resident/session.blood) maintains a monotonic revision counter, a bounded snapshot/restore stack and atomic `--set K=V` batch validation. Any invalid key, syntax, range or `samples % strata` violation rolls back cleanly without incrementing revision and returns a deterministic JSON receipt with an actionable `fix` hint.
+- [protocol.blood](resident/protocol.blood) exposes `parse_serve_args`, `is_serve_invocation`, `serve_lines` and `run_serve` for `--serve` and `--watch` NDJSON and JSON-RPC 2.0 streams supporting `status`, `set`, `scrub`, `render_preview`, `snapshot`, `restore`, `reload` and `shutdown`.
+
+Run the CPU resident suite with:
+
+```text
+blood --frozen test pkg/film_host/resident --engine native
+```
+
+[resident_tests.blood](resident/resident_tests.blood) verifies zero-allocation hot-path patching and scrubbing (`@budget(max_heap_allocs: 0)`), 100 consecutive look edits with zero rebuilds and sub-millisecond median latency, atomic rollback with `fix` hints, deterministic cut-crossing scrubs on the 240 Hz / 48 kHz film clock, targeted `--watch` file digest reloads and end-to-end stdio protocol streams.
 
 ## Verification
 

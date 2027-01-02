@@ -69,15 +69,20 @@ The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pu
 
 ## Make a fast-start MP4 from an approved MOV
 
-Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-256 from the approved MOV receipt. Keep the receipt separate from the candidate. Replace `SHA256` with that digest. This offline command needs neither the film project nor a device.
+Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-256 from the approved input receipt. Keep the receipt separate from the candidate. Replace `SHA256` with that digest. This offline command needs neither the film project nor a device.
 
 ```sh
 floki film remux h264.mov --input-sha256 SHA256 --out clip.mp4
+floki film remux hevc.mov --input-sha256 SHA256 --out clip_hevc.mp4 --codec hevc
+floki film remux delivery/delivery.json --input-sha256 SHA256 --out clip.mp4 --codec auto
+floki film remux stream.h265 --input-sha256 SHA256 --out clip.mp4 --codec auto --fps 24000/1001
 ```
 
-Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one MOV handle open, streams the [verified AVC and stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial` through a 1 MiB write buffer, syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+`--codec auto|h264|hevc` defaults to `auto`, detecting AVC (`avc1`) or HEVC (`hvc1`/`hev1`) from the pinned input MOV, MP4, raw Annex-B stream, or `delivery.json` manifest (for a dual-codec `delivery.json`, pass `--codec h264` or `--codec hevc`). `--fps RATE` accepts integer rates (`24`, `25`, `30`, `48`, `60`) or exact rational cinema rates (`24000/1001`, `30000/1001`, `60000/1001`, or generalized `NUM/DEN`); for raw Annex-B inputs without `--fps`, VUI timing in the SPS is used when present, and for container inputs an explicit `--fps` verifies exact rate equality. Integer rates preserve `timescale = fps * 1000` and `sample_delta = 1000`; fractional rates preserve exact `timescale = fps_num` and `sample_delta = fps_den` with 64-bit `co64` chunk offsets beyond 4 GiB. HEVC outputs carry `hvc1` in `ftyp` compatible brands (`isom`, `iso2`, `hvc1`, `mp41`), an ISO/IEC 14496-15 `hvcC` configuration box, `moov` before `mdat` (fast-start), and accurate `stss` sync entries for IDR, CRA, and BLA keyframes; `hev1` inputs with in-band parameter sets are normalized to `hvc1` on the fly.
 
-Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `width`, `height`, `fps`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
+Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one input handle open, streams the [verified video and 48 kHz stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial` through a 1 MiB write buffer (reusing the two-pass zero-allocation AAC-LC path for MOV inputs), syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+
+Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `codec` (`"h264"` or `"hevc"`), `width`, `height`, `fps`, `fps_num`, `fps_den`, `timescale`, `sample_delta`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
 
 Exit 2 indicates invalid arguments. Exit 1 indicates a media, file or reporting error. If writing the report fails after publication, the verified MP4 remains in place. After an interruption inspect any existing files before retrying with a fresh name.
 
@@ -772,13 +777,15 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
-Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan examples/room.json room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan builtin:calibration-studio room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+
+Every command that accepts a `WORLD` input (`probe`, `catalog`, `scout`, `verify`, `render`, `storyboard`, `bench`, `plan`, `export`, `export-usda`, `session` and `daemon`) resolves built-in Pure Blood scene specs directly in memory with zero filesystem reads or JSON parsing: `builtin:calibration-studio` (aliases `preset:calibration-studio`, `preset:room`) and `builtin:block-study` (alias `preset:block-study`). Unrecognized `builtin:*` or `preset:*` specs fail closed with `invalid: world.builtin`. Disk JSON manifest paths continue to work as before.
 
 ```sh
-./floki probe examples/room.json
-./floki catalog examples/room.json
-./floki scout examples/room.json 0 wide
-./floki export-usda examples/room.json calibration.usda
+./floki probe builtin:calibration-studio
+./floki catalog builtin:block-study
+./floki scout builtin:calibration-studio 0 wide
+./floki export-usda builtin:calibration-studio calibration.usda
 ```
 
 | Command | What it checks or returns |
@@ -1312,7 +1319,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
 "$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
 ```
 
-Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) construct the pinned Pure Blood `floki_graph.calibration_studio()` world in memory (verified against its canonical SHA-256), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
 
 ### Review before capture
 

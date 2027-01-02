@@ -1,0 +1,603 @@
+namespace floki_gpu
+
+priv fn direct_open_nvenc_sessions(
+    api: DxEncodeApi, identity: u64, r: DirectNvencRequest, work: DirectNvencGpuWork,
+    mut sessions: [DxEncodeSession; 2],
+) needs { std.Unsafe, DxNvCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    let dx_req = direct_nvenc_as_dx_request(r)
+    let stream_count = r.codec_mode.stream_count().to_u64()
+    for i in 0..stream_count {
+        let stream = i.to_u32()
+        let other = sessions[1u64 - i].handle
+        dx_encode_open_session(api, identity, stream, other, mut sessions[i])?
+        dx_encode_init(api, sessions[i].handle, dx_req, stream)?
+        sessions[i].initialized = true
+    }
+    for i in 0..stream_count {
+        for slot in 0..r.ring_depth.to_u64() {
+            let buffers = DxEncodeBuffers {
+                texture: work.slots[slot].textures[i],
+                output: work.slots[slot].outputs[i],
+            }
+            dx_encode_register_surface(
+                api, mut sessions[i], i.to_u32(), slot, buffers, r.extent, work.plan.output.width,
+            )?
+        }
+    }
+}
+
+priv fn direct_session_map(
+    api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, frame: u32, slot: u64, output: bool,
+) needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    let item = session.flights[slot]
+    let registered = if output { item.output } else { item.input }
+    let params = DxEncodeMap { registered }
+    let code = DxEncodeCalls.map(api.map.raw(), session.handle, mut params)
+    let handle = params.mapped
+    let alias = dx_encode_owned(session, handle, true)
+    if !alias {
+        if output { session.flights[slot].mapped_output = handle }
+        else { session.flights[slot].mapped_input = handle }
+    }
+    let step: DxEncodeStep = if output { .MapOutput } else { .MapInput }
+    dx_encode_status(step, stream, frame, code)?
+    if alias { fail .AliasedResource }
+    let format = if output { NV_ENC_BUFFER_FORMAT_U8 } else { NV_ENC_BUFFER_FORMAT_NV12 }
+    if handle == 0u64 || (params.format != 0u32 && params.format != format) {
+        fail .Mapping { stream, frame }
+    }
+}
+
+priv fn direct_session_unmap(
+    api: DxEncodeApi, mut session: DxEncodeSession, stream: u32, frame: u32, slot: u64, mut log: DxEncodeLog,
+) needs { DxEncodeCalls } {
+    let item = session.flights[slot]
+    if item.mapped_output != 0u64 {
+        session.flights[slot].mapped_output = 0u64
+        let code = DxEncodeCalls.release(api.unmap.raw(), session.handle, item.mapped_output)
+        if !dx_encode_cleanup_status(mut log, .UnmapOutput, stream, frame, code) {
+            session.blocked = true
+        }
+    }
+    if item.mapped_input != 0u64 {
+        session.flights[slot].mapped_input = 0u64
+        let code = DxEncodeCalls.release(api.unmap.raw(), session.handle, item.mapped_input)
+        if !dx_encode_cleanup_status(mut log, .UnmapInput, stream, frame, code) {
+            session.blocked = true
+        }
+    }
+}
+
+priv fn direct_submit_nvenc_picture(
+    api: DxEncodeApi, r: DirectNvencRequest, work: DirectNvencGpuWork, host: DxEncodeHost,
+    mut session: DxEncodeSession, stream: u32, frame: u32, slot: u64, ready_value: u64, require_idr: bool,
+) -> bool needs { std.Unsafe, DxEncodeCalls } fails { DxEncodeFault } {
+    direct_session_map(api, mut session, stream, frame, slot, false)?
+    direct_session_map(api, mut session, stream, frame, slot, true)?
+    let item = session.flights[slot]
+    let input = dx_encode_wrapper(host.wrappers, stream, slot.to_u32(), false)
+    let output = dx_encode_wrapper(host.wrappers, stream, slot.to_u32(), true)
+    std.ffi.MutPtr.from_raw<DxEncodeResource>(input).write(DxEncodeResource {
+        mapped: item.mapped_input,
+        point: DxEncodePoint {
+            fence: work.ready_fence.address, wait: ready_value, flags: NV_ENC_FENCE_POINT_D3D12_WAIT,
+        },
+    })
+    std.ffi.MutPtr.from_raw<DxEncodeResource>(output).write(DxEncodeResource {
+        mapped: item.mapped_output,
+        point: DxEncodePoint {
+            fence: work.done_fences[stream.to_u64()].address,
+            signal: frame.to_u64() + 1u64,
+            flags: NV_ENC_FENCE_POINT_D3D12_SIGNAL,
+        },
+    })
+    let duration = r.fps_den.to_u64()
+    let pic = DxEncodePicture {
+        width: r.extent.width, height: r.extent.height, index: frame,
+        pts: frame.to_u64() * duration, duration, input, output,
+        format: NV_ENC_BUFFER_FORMAT_NV12, structure: 1u32,
+        flags: if require_idr { 6u32 } else { 0u32 },
+    }
+    let status = DxEncodeCalls.encode(api.encode.raw(), session.handle, mut pic)
+    if status != DX_ENCODE_NEED_MORE { dx_encode_status(.Picture, stream, frame, status)? }
+    session.submitted += 1u32
+    status == 0i32
+}
+
+@derive(Copy)
+priv struct DirectFrameSlot {
+    priv frame: u32
+    priv slot: u32
+    priv ready_value: u64
+    priv require_idr: bool
+}
+
+priv fn direct_submit_all_streams(
+    api: DxEncodeApi, r: DirectNvencRequest, work: DirectNvencGpuWork, host: DxEncodeHost,
+    mut ring: DirectSurfaceRing, mut sessions: [DxEncodeSession; 2],
+    target: DirectFrameSlot, mut telemetry: DirectNvencTelemetry, mut log: DxEncodeLog,
+) -> bool needs { std.Unsafe, DxEncodeCalls } {
+    let stream_count = r.codec_mode.stream_count()
+    let submitted: u32 = 0u32
+    for st in 0..stream_count {
+        let sent = try direct_submit_nvenc_picture(
+            api, r, work, host, mut sessions[st.to_u64()], st, target.frame,
+            target.slot.to_u64(), target.ready_value, target.require_idr,
+        )
+        match sent {
+            .Ok(_) => {
+                submitted += 1u32
+                telemetry.nvenc_submissions += 1u64
+            },
+            .Err(error) => {
+                dx_encode_note(mut log, error)
+                direct_session_unmap(api, mut sessions[st.to_u64()], st, target.frame, target.slot.to_u64(), mut log)
+                break
+            },
+        }
+    }
+    if submitted != stream_count {
+        if submitted == 0u32 {
+            ring.abort_converting(target.slot)
+        } else {
+            ring.poison()
+            log.retained = true
+        }
+        return false
+    }
+    if (try ring.mark_encoded(target.slot)) is .Err(error) {
+        dx_encode_note(mut log, error)
+        ring.poison()
+        log.retained = true
+        return false
+    }
+    true
+}
+
+priv fn direct_retire_oldest_slot(
+    api: DxEncodeApi, r: DirectNvencRequest, work: DirectNvencGpuWork, host: DxEncodeHost,
+    mut ring: DirectSurfaceRing, mut sessions: [DxEncodeSession; 2],
+    mut streams: Vec<DxEncodedStream>, mut total_bytes: u64,
+    mut telemetry: DirectNvencTelemetry, mut log: DxEncodeLog,
+) needs { std.Unsafe, DxEncodeCalls } {
+    if ring.in_flight() == 0u32 || ring.poisoned { return }
+    let stream_count = r.codec_mode.stream_count().to_u64()
+    let frame = ring.retired
+    let slot_idx = ring.next_retire_slot().to_u64()
+    let target = frame.to_u64() + 1u64
+    let dx_req = direct_nvenc_as_dx_request(r)
+    let min_completed = std.u64.MAX
+
+    for i in 0..stream_count {
+        if sessions[i].blocked || sessions[i].retired != frame {
+            ring.poison()
+            log.retained = true
+            return
+        }
+        let wait = try dx_encode_wait(
+            work.device, work.done_fences[i], host.event, mut log.armed, i.to_u32(), target,
+        )
+        match wait {
+            .Err(error) => {
+                dx_encode_note(mut log, error)
+                sessions[i].blocked = true
+                ring.poison()
+                log.retained = true
+                return
+            },
+            .Ok(completed) => {
+                if completed > sessions[i].submitted.to_u64() {
+                    dx_encode_note(mut log, .Fence { stream: i.to_u32(), target, completed })
+                    sessions[i].blocked = true
+                    ring.poison()
+                    log.retained = true
+                    return
+                }
+                if completed < min_completed { min_completed = completed }
+            },
+        }
+    }
+
+    if (try ring.mark_ready_to_lock(min_completed)) is .Err(error) {
+        dx_encode_note(mut log, error)
+        ring.poison()
+        log.retained = true
+        return
+    }
+    let slot_ready = work.slots[slot_idx].last_ready_value
+    if slot_ready > 0u64 {
+        if (try dx_encode_wait(work.device, work.ready_fence, host.event, mut log.armed, 0u32, slot_ready)) is .Err(error) {
+            dx_encode_note(mut log, error)
+            ring.poison()
+            log.retained = true
+            return
+        }
+    }
+
+    for i in 0..stream_count {
+        let stream_id = i.to_u32()
+        let address = dx_encode_wrapper(host.wrappers, stream_id, slot_idx.to_u32(), true)
+        let lock = DxEncodeLock { output: address }
+        let status = DxEncodeCalls.lock(api.lock.raw(), sessions[i].handle, mut lock)
+        if dx_encode_cleanup_status(mut log, .Lock, stream_id, frame, status) {
+            if log.primary.is_none() {
+                if (try dx_encode_packet(dx_req, stream_id, frame, lock, mut streams[i], mut total_bytes)) is .Err(error) {
+                    dx_encode_note(mut log, error)
+                }
+            }
+            let unlock = DxEncodeCalls.release(api.unlock.raw(), sessions[i].handle, address)
+            if !dx_encode_cleanup_status(mut log, .Unlock, stream_id, frame, unlock) {
+                sessions[i].blocked = true
+                ring.poison()
+                log.retained = true
+            }
+        }
+        direct_session_unmap(api, mut sessions[i], stream_id, frame, slot_idx, mut log)
+        if sessions[i].blocked {
+            ring.poison()
+            log.retained = true
+        } else {
+            sessions[i].retired += 1u32
+            telemetry.nvenc_retirements += 1u64
+        }
+    }
+    if !ring.poisoned && (try ring.retire_oldest()) is .Err(error) {
+        dx_encode_note(mut log, error)
+        ring.poison()
+        log.retained = true
+    }
+}
+
+priv fn direct_drain_and_close(
+    api: DxEncodeApi, r: DirectNvencRequest, work: DirectNvencGpuWork, host: DxEncodeHost,
+    mut ring: DirectSurfaceRing, mut sessions: [DxEncodeSession; 2],
+    mut streams: Vec<DxEncodedStream>, mut total_bytes: u64,
+    mut telemetry: DirectNvencTelemetry, mut log: DxEncodeLog,
+) needs { std.Unsafe, DxEncodeCalls, DxNvCalls } {
+    ring.begin_flush()
+    let stream_count = r.codec_mode.stream_count().to_u64()
+    let eos = [false; 2]
+    for i in 0..stream_count {
+        let s = sessions[i]
+        if !s.initialized || s.blocked { continue }
+        let end = DxEncodePicture { flags: 8u32 }
+        let code = DxEncodeCalls.encode(api.encode.raw(), s.handle, mut end)
+        eos[i] = dx_encode_cleanup_status(mut log, .End, i.to_u32(), s.submitted, code)
+    }
+    while !ring.poisoned && ring.in_flight() > 0u32 {
+        direct_retire_oldest_slot(
+            api, r, work, host, mut ring, mut sessions, mut streams,
+            mut total_bytes, mut telemetry, mut log,
+        )
+    }
+    for i in 0..stream_count {
+        let complete = eos[i] && !sessions[i].blocked &&
+            sessions[i].retired == r.frames &&
+            streams[i].metadata.packets.len() == r.frames.to_u64()
+        streams[i].metadata.eos = complete
+        if log.primary.is_none() && !complete {
+            dx_encode_note(mut log, .Delay { stream: i.to_u32(), frame: sessions[i].retired })
+        }
+    }
+    if work.last_submitted_ready > 0u64 {
+        if (try dx_encode_wait(work.device, work.ready_fence, host.event, mut log.armed, 0u32, work.last_submitted_ready)) is .Err(error) {
+            dx_encode_note(mut log, error)
+            log.retained = true
+            ring.poison()
+        }
+    }
+    if log.armed || !ring.can_unregister_safely() { log.retained = true }
+    dx_encode_close(api, mut sessions, mut log)
+}
+
+priv fn direct_stream_metadata(r: DirectNvencRequest, adapter: DxEncodeLuid, index: u32) -> DxEncodedStream {
+    DxEncodedStream {
+        metadata: DxStreamMetadata {
+            stream: index, extent: r.extent, fps_num: r.fps_num, fps_den: r.fps_den,
+            frames: r.frames, gop: r.gop, qp: r.qp, adapter,
+            codec: r.codec_mode.stream_label(index),
+        },
+    }
+}
+
+priv fn direct_build_report(
+    r: DirectNvencRequest, device_id: u32, luid: DxEncodeLuid, nvenc_max_version: u32,
+    committed_bytes: u64, ring: DirectSurfaceRing, move streams: Vec<DxEncodedStream>,
+    total_bytes: u64, telemetry: DirectNvencTelemetry, start_ns: u64, end_ns: u64,
+) -> DirectNvencReport {
+    let out_telemetry = telemetry
+    out_telemetry.peak_in_flight_slots = ring.peak_in_flight
+    out_telemetry.compressed_bitstream_bytes = total_bytes
+    let elapsed_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    let elapsed_us = elapsed_ns / 1000u64
+    out_telemetry.encode_elapsed_us = elapsed_us
+    if r.frames > 0u32 && elapsed_us > 0u64 {
+        out_telemetry.encode_ms_per_frame = (elapsed_us.to_f64() / 1000.0) / r.frames.to_f64()
+        out_telemetry.effective_fps = r.frames.to_f64() / (elapsed_us.to_f64() / 1_000_000.0)
+    }
+    let savings = direct_nvenc_savings(
+        r.extent, r.fps_num, r.fps_den, r.frames, r.codec_mode.stream_count(), r.input_format, total_bytes,
+    )
+    DirectNvencReport {
+        adapter_index: r.adapter_index, device_id, luid, nvenc_max_version, committed_bytes,
+        input_format: r.input_format, codec_mode: r.codec_mode, streams: move streams,
+        telemetry: out_telemetry, savings,
+    }
+}
+
+/// Core ring-buffered D3D12-to-NVENC streaming loop shared by live Windows
+/// execution and CPU vtable-injected contract tests.
+priv fn direct_nvenc_run_core(
+    r: DirectNvencRequest, raw_factory: u64, create_device: u64, serialize: u64,
+    prebuilt_blob: Option<DxQueryObject>,
+    api: DxEncodeApi, host: DxEncodeHost, convert_code: [u8], pattern_code: Option<[u8]>,
+    mut log: DxEncodeLog, cancel_at: u32 -> bool,
+) -> DirectNvencReport
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxNvCalls, DxEncodeCalls }
+    fails { DxEncodeFault } {
+    let enc_owner = DxEncodeOwner {}
+    let query_owner = DxQueryOwner {}
+    defer {
+        if !log.retained {
+            dx_query_retire(move query_owner)
+            dx_encode_release(mut enc_owner)
+        } else {
+            query_owner.pending = true
+            dx_query_retire(move query_owner)
+        }
+    }
+    let target = dx_encode_device(mut enc_owner, raw_factory, create_device, direct_nvenc_as_dx_request(r))?
+    let work = direct_allocate_work(
+        mut enc_owner, mut query_owner, target.device, serialize, prebuilt_blob, r, convert_code, pattern_code,
+    )?
+    let stream_count = r.codec_mode.stream_count()
+    let ring = DirectSurfaceRing.new(r.ring_depth, stream_count)?
+    let sessions = [DxEncodeSession {}, DxEncodeSession {}]
+    let streams = Vec.with_capacity<DxEncodedStream>(stream_count.to_u64())
+    for i in 0..stream_count { streams.push(direct_stream_metadata(r, target.luid, i)) }
+    let telemetry = DirectNvencTelemetry { ring_depth: r.ring_depth }
+    let total_bytes: u64 = 0u64
+    let start_ns = std.perf.now_ns()
+
+    if (try direct_open_nvenc_sessions(api, target.identity, r, work, mut sessions)) is .Err(error) {
+        dx_encode_note(mut log, error)
+    } else {
+        for number in 0..r.frames.to_u64() {
+            let frame = number.to_u32()
+            if cancel_at(frame) {
+                ring.cancel()
+                dx_encode_note(mut log, .Cancelled { stream: 0u32, frame })
+                break
+            }
+            if ring.needs_retire_before_submit() {
+                direct_retire_oldest_slot(
+                    api, r, work, host, mut ring, mut sessions, mut streams,
+                    mut total_bytes, mut telemetry, mut log,
+                )
+                if log.primary.is_some() { break }
+            }
+            let require_idr = frame % r.gop == 0u32
+            let (slot, ready_value) = match try ring.begin_convert(frame, require_idr) {
+                .Ok(pair) => pair,
+                .Err(error) => {
+                    dx_encode_note(mut log, error)
+                    break
+                },
+            }
+            if (try direct_record_and_submit_gpu(
+                mut work, slot.to_u64(), frame, ready_value, r.input_format,
+                stream_count.to_u64(), .None, mut telemetry,
+            )) is .Err(error) {
+                ring.abort_converting(slot)
+                dx_encode_note(mut log, error)
+                break
+            }
+            if !direct_submit_all_streams(
+                api, r, work, host, mut ring, mut sessions,
+                DirectFrameSlot { frame, slot, ready_value, require_idr }, mut telemetry, mut log,
+            ) {
+                break
+            }
+        }
+    }
+
+    direct_drain_and_close(
+        api, r, work, host, mut ring, mut sessions, mut streams,
+        mut total_bytes, mut telemetry, mut log,
+    )
+    let end_ns = std.perf.now_ns()
+    if log.primary is .Some(error) { fail error }
+    direct_build_report(
+        r, target.device_id, target.luid, api.base.maximum, work.committed,
+        ring, move streams, total_bytes, telemetry, start_ns, end_ns,
+    )
+}
+
+priv fn direct_nvenc_finish(
+    move result: Result<DirectNvencReport, DxEncodeFault>, move log: DxEncodeLog,
+) -> DirectNvencReport fails { DxEncodeFailure } {
+    let cause: DxEncodeFault = log.primary ?? .Cleanup
+    if result is .Err(error) { cause = error }
+    if result.is_err() || log.primary.is_some() || !log.errors.is_empty() || log.retained ||
+        log.armed || log.unload != 0u32 || log.close_error.is_some() {
+        fail DxEncodeFailure {
+            cause, cleanup: move log.errors, retained_in_flight: log.retained || log.armed,
+            unload_failures: log.unload, event_close_error: log.close_error,
+        }
+    }
+    let .Ok(report) = result else { fail DxEncodeFailure { cause: .Cleanup } }
+    report
+}
+
+/// Execute the full Windows x64 zero-readback D3D12-to-NVENC direct streaming
+/// pipeline: GPU render-target generation (`RGBA16F` / `BGRA8` / `RGBA8`) ->
+/// GPU BT.709 NV12 compute pass -> `NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX`
+/// multi-slot ring -> H.264 (`avc1`) and/or HEVC (`hvc1`) Annex-B streams with
+/// `cpu_rgba_readback_bytes == 0` and `disk_png_roundtrips == 0`.
+pub fn direct_nvenc_stream_gpu_frames(request: DirectNvencRequest) -> DirectNvencReport
+    needs { std.Unsafe, GpuHost } fails { DxEncodeFailure } {
+    if !request.allow_hardware { fail DxEncodeFailure { cause: .Disabled } }
+    direct_nvenc_validate(request) catch { cause => fail DxEncodeFailure { cause } }
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) {
+        fail DxEncodeFailure { cause: .UnsupportedHost }
+    }
+    if !direct_nvenc_abi_ok() { fail DxEncodeFailure { cause: .Layout } }
+    let shaders = compile_direct_nv12_shaders() catch { _ => fail DxEncodeFailure { cause: .Layout } }
+    let log = DxEncodeLog {}
+    let result: Result<DirectNvencReport, DxEncodeFault> = try {
+        let runtime = dx_encode_runtime(request.timeout_ms, mut log)?
+        defer dx_encode_runtime_close(move runtime, mut log)
+        let factory = dx_export(runtime.dxgi, .Factory, c"CreateDXGIFactory1") catch {
+            error => fail DxEncodeFault.Probe { error }
+        }
+        let create_device = dx_export(runtime.d3d12, .CreateDevice, c"D3D12CreateDevice") catch {
+            error => fail DxEncodeFault.Probe { error }
+        }
+        let serialize = DxProbeWindows.lookup(runtime.d3d12, c"D3D12SerializeRootSignature")
+        if serialize == 0u64 {
+            fail DxEncodeFault.Win32 { step: .Device, code: DxProbeWindows.last_error() }
+        }
+        let raw_factory: u64 = 0u64
+        dx_check_hr(.Factory, DxComCalls.factory(factory, dx_factory_iid(), mut raw_factory)) catch {
+            error => fail DxEncodeFault.Probe { error }
+        }
+        direct_nvenc_run_core(
+            request, raw_factory, create_device, serialize, .None, runtime.api, runtime.host,
+            shaders.convert_bytecode(), .Some(shaders.pattern_bytecode()), mut log,
+        ) { _ => false }?
+    }
+    direct_nvenc_finish(move result, move log)?
+}
+
+/// Stream frames rendered by an existing `DxFrameRenderer` directly through a
+/// multi-slot D3D12-to-NVENC ring on the renderer's own D3D12 device with zero
+/// CPU RGBA readback (`renderer.session.targets.readback` stays `None`).
+pub fn direct_nvenc_encode_renderer(
+    mut renderer: DxFrameRenderer,
+    request: DirectNvencRequest,
+    render_frame: (mut DxFrameRenderer, u32) -> Result<bool, DxFrameFailure>,
+) -> DirectNvencReport needs { std.Unsafe, GpuHost } fails { DxEncodeFailure } {
+    if !request.allow_hardware { fail DxEncodeFailure { cause: .Disabled } }
+    if request.input_format != .Rgba8Unorm { fail DxEncodeFailure { cause: .InvalidRequest } }
+    direct_nvenc_validate(request) catch { cause => fail DxEncodeFailure { cause } }
+    if renderer.session.plan.extent != request.extent {
+        fail DxEncodeFailure { cause: .InvalidExtent { stream: 0u32 } }
+    }
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) {
+        fail DxEncodeFailure { cause: .UnsupportedHost }
+    }
+    if !direct_nvenc_abi_ok() { fail DxEncodeFailure { cause: .Layout } }
+    let shaders = compile_direct_nv12_shaders() catch { _ => fail DxEncodeFailure { cause: .Layout } }
+    let log = DxEncodeLog {}
+    let result: Result<DirectNvencReport, DxEncodeFault> = try {
+        let runtime = dx_encode_runtime(request.timeout_ms, mut log)?
+        defer dx_encode_runtime_close(move runtime, mut log)
+        let enc_owner = DxEncodeOwner {}
+        let query_owner = DxQueryOwner {}
+        defer {
+            if !log.retained {
+                dx_query_retire(move query_owner)
+                dx_encode_release(mut enc_owner)
+            } else {
+                query_owner.pending = true
+                dx_query_retire(move query_owner)
+            }
+        }
+        let adapter_vendor = renderer.session.context.identity.vendor_id
+        let adapter_luid = renderer.session.context.identity.luid
+        let adapter_device_id = renderer.session.context.identity.device_id
+        let serialize = renderer.session.context.serialize
+        if adapter_vendor != DX_NVIDIA {
+            fail DxEncodeFault.Probe { error: .UnsupportedAdapter { vendor: adapter_vendor, flags: 0u32 } }
+        }
+        if request.expected_luid is .Some(expected) && expected != adapter_luid {
+            fail DxEncodeFault.AdapterMismatch { expected, actual: adapter_luid }
+        }
+        let (device, identity) = dx_frame_video_refs(mut enc_owner, renderer.session.context) catch {
+            _ => fail DxEncodeFault.InvalidObject { step: .Device }
+        }
+        let work = direct_allocate_work(
+            mut enc_owner, mut query_owner, device, serialize, .None, request,
+            shaders.convert_bytecode(), .None,
+        )?
+        let stream_count = request.codec_mode.stream_count()
+        let ring = DirectSurfaceRing.new(request.ring_depth, stream_count)?
+        let sessions = [DxEncodeSession {}, DxEncodeSession {}]
+        let streams = Vec.with_capacity<DxEncodedStream>(stream_count.to_u64())
+        for i in 0..stream_count { streams.push(direct_stream_metadata(request, adapter_luid, i)) }
+        let telemetry = DirectNvencTelemetry { ring_depth: request.ring_depth }
+        let total_bytes: u64 = 0u64
+        let start_ns = std.perf.now_ns()
+        if (try direct_open_nvenc_sessions(runtime.api, identity, request, work, mut sessions)) is .Err(error) {
+            dx_encode_note(mut log, error)
+        } else {
+            for number in 0..request.frames.to_u64() {
+                let frame = number.to_u32()
+                if ring.needs_retire_before_submit() {
+                    direct_retire_oldest_slot(
+                        runtime.api, request, work, runtime.host, mut ring, mut sessions,
+                        mut streams, mut total_bytes, mut telemetry, mut log,
+                    )
+                    if log.primary.is_some() { break }
+                }
+                let produced = match render_frame(mut renderer, frame) {
+                    .Ok(ok) => ok,
+                    .Err(_) => {
+                        dx_encode_note(mut log, .Cancelled { stream: 0u32, frame })
+                        break
+                    },
+                }
+                if !produced {
+                    ring.cancel()
+                    dx_encode_note(mut log, .Cancelled { stream: 0u32, frame })
+                    break
+                }
+                if (try renderer.finish()) is .Err(_) {
+                    dx_encode_note(mut log, .Cancelled { stream: 0u32, frame })
+                    break
+                }
+                let require_idr = frame % request.gop == 0u32
+                let (slot, ready_value) = match try ring.begin_convert(frame, require_idr) {
+                    .Ok(pair) => pair,
+                    .Err(error) => {
+                        dx_encode_note(mut log, error)
+                        break
+                    },
+                }
+                if (try direct_record_and_submit_gpu(
+                    mut work, slot.to_u64(), frame, ready_value, .Rgba8Unorm,
+                    stream_count.to_u64(), .Some(renderer.session.targets.rgba), mut telemetry,
+                )) is .Err(error) {
+                    ring.abort_converting(slot)
+                    dx_encode_note(mut log, error)
+                    break
+                }
+                if (try dx_encode_wait(
+                    work.device, work.ready_fence, runtime.host.event, mut log.armed, 0u32, ready_value,
+                )) is .Err(error) {
+                    dx_encode_note(mut log, error)
+                    ring.poison()
+                    log.retained = true
+                    break
+                }
+                if !direct_submit_all_streams(
+                    runtime.api, request, work, runtime.host, mut ring, mut sessions,
+                    DirectFrameSlot { frame, slot, ready_value, require_idr }, mut telemetry, mut log,
+                ) {
+                    break
+                }
+            }
+        }
+        direct_drain_and_close(
+            runtime.api, request, work, runtime.host, mut ring, mut sessions, mut streams,
+            mut total_bytes, mut telemetry, mut log,
+        )
+        let end_ns = std.perf.now_ns()
+        if log.primary is .Some(error) { fail error }
+        direct_build_report(
+            request, adapter_device_id, adapter_luid, runtime.api.base.maximum,
+            work.committed, ring, move streams, total_bytes, telemetry, start_ns, end_ns,
+        )
+    }
+    direct_nvenc_finish(move result, move log)?
+}

@@ -822,3 +822,26 @@ The graph shares one pool, keeps constant views 256-byte aligned and binds a sep
 `plan.outputs()` lists nine ranges per captured tick in order. They contain counters, free stack, live output, particles, auxiliary records, events, sorted entries, draw arguments and dispatch arguments. Each `offset` is a destination byte offset. Each `after` is a zero-based dispatch ordinal. The default captures the final tick. Set `each_tick` to capture every tick before its storage is reused. Restore storage access after intermediate copies. Inspect only active records. Completion checks cover the live and free partition, sort order, paired event slots, surviving lanes, child counts and indirect arguments. Both events in a pair refer to the original slot. Compaction pushes dead slots onto the free stack in lane order. Children pop them in reverse order and follow the survivors in the live list. The verifier checks this order even when only the final tick is captured. A zero trigger means no child request. Compare simulation results separately with the domain oracle.
 
 A batch accepts at most 1,048,576 dispatches. Each buffer, the combined upload and the packed readback must each fit in 4 GiB. `plan.committed_bytes()` includes 64 KiB placement rounding for the resources and two staging allocations. The backend must also check its actual limits and account for pipelines, descriptors, timing storage and other live allocations.
+
+## Stream D3D12 render targets directly to NVENC without CPU readback
+
+The [direct NVENC subfolder](nvenc/direct_surface.blood) eliminates CPU RGBA readback and intermediate disk PNG roundtrips on Windows x64 NVIDIA hardware. At 1920 by 1080 RGBA8 60 fps, legacy readback alone moves 497.66 MB/s across PCIe (plus NV12 re-upload and PNG deflate/inflate). Direct streaming keeps frames in VRAM from render target through NVENC (`NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX`), transferring only compressed Annex B H.264 (`avc1`) and/or HEVC (`hvc1`) bitstreams (~2 to 15 MB/s) across PCIe.
+
+| Module | Responsibility |
+| --- | --- |
+| [nvenc/nv12_compute.blood](nvenc/nv12_compute.blood) | `DirectInputFormat` (`Rgba16Float`, `Bgra8Unorm`, `Rgba8Unorm`), Pure Blood HLSL SM 5.1 GPU BT.709 NV12 conversion and pattern shaders, D3D12 footprint alignment (256-byte row pitch, 512-byte plane offset), CPU IEEE 754 f16 + BT.709 OETF reference parity, and offline `d3dcompiler_47.dll` compiler and reflector. |
+| [nvenc/direct_surface.blood](nvenc/direct_surface.blood) | `DirectCodecMode` (`H264`, `Hevc`, `Dual`), `DirectNvencRequest`, `DirectSurfaceRing` (2 to 4 in-flight GPU surface fence state machine), `DirectNvencTelemetry` (`cpu_rgba_readback_bytes == 0`, `disk_png_roundtrips == 0`), `DirectNvencSavings` PCIe bandwidth calculator, and `DirectNvencReport.matches`. |
+| [nvenc/direct_resources.blood](nvenc/direct_resources.blood) | Per-slot D3D12 command allocators, command lists, GPU-local DEFAULT-heap surfaces and NV12 UAV scratch buffers, NVENC-registered `DXGI_FORMAT_NV12` textures, and non-blocking GPU compute plus plane-copy submission. |
+| [nvenc/direct_pipeline.blood](nvenc/direct_pipeline.blood) | `direct_nvenc_stream_gpu_frames` and `direct_nvenc_encode_renderer` executing overlapped render, NV12 compute, and single or simultaneous dual-codec H.264 + HEVC NVENC streaming with GPU-side fence handoff (`NV_ENC_FENCE_POINT_D3D12_WAIT` / `SIGNAL`), EOS drain, and reverse-order cleanup. |
+
+Run the offline CPU ABI, BT.709 parity, ring-overlap, shader reflection, and COM/NVENC vtable-mocked tests with zero GPU dispatch:
+
+```text
+blood --frozen test pkg/gpu/nvenc/direct_surface_tests.blood --engine native
+```
+
+On a reserved Windows x64 NVIDIA RTX adapter, run the `@tag("hardware")` live proof in [nvenc/hardware_tests.blood](nvenc/hardware_tests.blood):
+
+```text
+blood --frozen --read-only-store test --release --engine native pkg/gpu/nvenc/hardware_tests.blood --tag hardware
+```

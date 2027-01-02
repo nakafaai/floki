@@ -1,0 +1,770 @@
+namespace floki_film_host
+
+/// Maximum snapshots retained on the resident undo/restore stack.
+pub const MAX_RESIDENT_SNAPSHOTS: u64 = 64
+
+/// Maximum watched manifest files polled by `--watch`.
+pub const MAX_RESIDENT_WATCH_FILES: u64 = 128
+
+/// Maximum bytes read from a single watched file when computing its digest.
+pub const MAX_RESIDENT_WATCH_BYTES: u64 = 4194304
+
+/// Captured warm parameter/timeline checkpoint used for undo and restore.
+@derive(Eq, std.Json)
+pub struct TakeSnapshot {
+    pub snapshot_id: u64
+    pub revision: u64
+    pub label: str
+    pub camera: CameraBlock
+    pub lighting: LightingBlock
+    pub exposure: ExposureBlock
+    pub grade: GradeBlock
+    pub audio: AudioBlock
+    pub view: str
+    pub seed: u64
+    pub cursor: TimelineCursor
+    pub shot_id: str
+    pub geometry_scale: f32
+    pub pose: FilmPose
+    pub state_digest: str
+}
+
+/// Deterministic JSON receipt emitted for every resident serve/watch command.
+@derive(Eq, std.Json)
+pub struct ResidentReceipt {
+    pub ok: bool
+    pub schema: u32 = 1
+    pub kind: str = "film_resident"
+    pub command: str
+    @std.Json(omit_empty)
+    pub id: Option<u64> = .None
+    pub revision: u64
+    pub frame: u64
+    pub shot_id: str
+    pub dirty_mask: u32
+    pub dirty_fields: Vec<str>
+    pub bvh_rebuilds: u64
+    pub bvh_refits: u64
+    pub rig_rebuilds: u64
+    pub world_reloads: u64
+    pub uniform_patches: u64
+    pub patch_us: u64
+    pub reused_bvh: bool
+    pub reused_rig: bool
+    pub reused_world: bool
+    pub preview_width: u32
+    pub preview_height: u32
+    pub preview_samples: u32
+    pub tick_start: u64
+    pub tick_end: u64
+    pub sample_start: u64
+    pub sample_end: u64
+    pub camera_focal_mm: f64
+    pub exposure_ev: f64
+    pub grade_contrast: f32
+    pub key_intensity: f32
+    pub state_digest: str
+    pub frame_digest: str
+    @std.Json(omit_empty)
+    pub changed_files: Vec<str> = []
+    @std.Json(omit_empty)
+    pub error: str = ""
+    @std.Json(omit_empty)
+    pub message: str = ""
+    @std.Json(omit_empty)
+    pub fix: str = ""
+}
+
+/// Content-addressed watch entry for `--watch` manifest/look change detection.
+@derive(Eq, std.Json)
+pub struct WatchEntry {
+    pub path: str
+    pub sha256: str
+    pub bytes: u64
+}
+
+/// Resident warm film session owning TakeFilm<FilmPose>, undo stack, and watch stamps.
+pub struct ResidentSession {
+    pub take: TakeFilm<FilmPose>
+    pub snapshots: Vec<TakeSnapshot> = []
+    priv next_snapshot_id: u64 = 1
+    priv watch_entries: Vec<WatchEntry> = []
+    priv last_frame_digest: str = ""
+    pub shutdown_requested: bool = false
+}
+
+priv fn param_err(field: str, message: str, fix: str) -> ResidentParamError {
+    ResidentParamError { field: field.clone(), message: message.clone(), fix: fix.clone() }
+}
+
+priv fn parse_finite_f64(raw: str, key: str, low: f64, high: f64) -> f64 fails { ResidentParamError } {
+    let val = std.num.parse_f64(raw) catch {
+        _ => fail param_err(key, "invalid number for $key: '$raw'",
+            "Provide a finite decimal number in [$low, $high] for $key."),
+    }
+    if !std.f64.is_finite(val) || val < low || val > high {
+        fail param_err(key, "$key value $raw is out of range [$low, $high]",
+            "Set $key to a finite value between $low and $high.")
+    }
+    val
+}
+
+priv fn parse_strict_u64_range(raw: str, key: str, low: u64, high: u64) -> u64 fails { ResidentParamError } {
+    if raw.is_empty() || raw.len() > 20 {
+        fail param_err(key, "invalid integer for $key: '$raw'",
+            "Provide a non-negative integer in [$low, $high] for $key.")
+    }
+    for ch in raw.chars() {
+        if ch < '0' || ch > '9' {
+            fail param_err(key, "invalid integer for $key: '$raw'",
+                "Provide a base-10 integer in [$low, $high] without signs or spaces for $key.")
+        }
+    }
+    let val = std.num.parse_u64(raw) catch {
+        _ => fail param_err(key, "integer overflow for $key: '$raw'",
+            "Provide an integer in [$low, $high] for $key."),
+    }
+    if "$val" != raw || val < low || val > high {
+        fail param_err(key, "$key value $raw is out of range [$low, $high]",
+            "Set $key to an integer between $low and $high.")
+    }
+    val
+}
+
+priv fn parse_strict_bool(raw: str, key: str) -> bool fails { ResidentParamError } {
+    if raw == "true" { return true }
+    if raw == "false" { return false }
+    fail param_err(key, "invalid boolean for $key: '$raw'", "Set $key to 'true' or 'false'.")
+}
+
+priv fn is_pow2_u32(v: u32) -> bool { v != 0 && (v & (v - 1)) == 0 }
+
+/// Parse and validate one `--set K=V` assignment into a typed ScalarParam.
+pub fn parse_resident_set(assignment: str) -> (ScalarParam, Option<str>) fails { ResidentParamError } {
+    let at = assignment.find("=") catch {
+        _ => fail param_err("set.syntax", "missing '=' in '$assignment'",
+            "Pass assignments in KEY=VALUE form, for example camera.focal_mm=50."),
+    }
+    let key = assignment[0..at].trim()
+    let val = assignment[at + 1..assignment.len()].trim()
+    if key.is_empty() || val.is_empty() {
+        fail param_err("set.syntax", "empty key or value in '$assignment'",
+            "Pass non-empty KEY=VALUE pairs, for example exposure.ev=0.5.")
+    }
+    match key {
+        "camera.focal_mm" => (.CameraFocalMm(parse_finite_f64(val, key, 6.0, 1200.0)?), .None),
+        "camera.aperture_fstop" => (.CameraApertureFstop(parse_finite_f64(val, key, 0.7, 64.0)?), .None),
+        "camera.focus_m" => (.CameraFocusM(parse_finite_f64(val, key, 0.05, 5000.0)?), .None),
+        "camera.roll_deg" => (.CameraRollDeg(parse_finite_f64(val, key, -180.0, 180.0)?), .None),
+        "camera.eye_x" => (.CameraEyeX(parse_finite_f64(val, key, -10000.0, 10000.0)?.to_f32()), .None),
+        "camera.eye_y" => (.CameraEyeY(parse_finite_f64(val, key, -10000.0, 10000.0)?.to_f32()), .None),
+        "camera.eye_z" => (.CameraEyeZ(parse_finite_f64(val, key, -10000.0, 10000.0)?.to_f32()), .None),
+        "camera.yaw_deg" => (.CameraYawDeg(parse_finite_f64(val, key, -360.0, 360.0)?.to_f32()), .None),
+        "camera.pitch_deg" => (.CameraPitchDeg(parse_finite_f64(val, key, -89.0, 89.0)?.to_f32()), .None),
+        "light.key.intensity" => (.LightKeyIntensity(parse_finite_f64(val, key, 0.0, 50000.0)?.to_f32()), .None),
+        "light.fill.intensity" => (.LightFillIntensity(parse_finite_f64(val, key, 0.0, 50000.0)?.to_f32()), .None),
+        "light.rim.intensity" => (.LightRimIntensity(parse_finite_f64(val, key, 0.0, 50000.0)?.to_f32()), .None),
+        "light.sun.elevation_deg" => (.LightSunElevationDeg(parse_finite_f64(val, key, -10.0, 90.0)?.to_f32()), .None),
+        "light.sun.azimuth_deg" => (.LightSunAzimuthDeg(parse_finite_f64(val, key, -360.0, 360.0)?.to_f32()), .None),
+        "light.sun.intensity" => (.LightSunIntensity(parse_finite_f64(val, key, 0.0, 50000.0)?.to_f32()), .None),
+        "light.sky.gain" => (.LightSkyGain(parse_finite_f64(val, key, 0.0, 100.0)?.to_f32()), .None),
+        "light.haze" => (.LightHaze(parse_finite_f64(val, key, 0.0, 100.0)?.to_f32()), .None),
+        "light.key.temp_k" => (.LightKeyTempK(parse_finite_f64(val, key, 1500.0, 20000.0)?.to_f32()), .None),
+        "exposure.ev" => (.ExposureEv(parse_finite_f64(val, key, -12.0, 12.0)?), .None),
+        "exposure.iso" => (.ExposureIso(parse_strict_u64_range(val, key, 50, 102400)?.to_u32()), .None),
+        "exposure.shutter_angle_mdeg" => (.ExposureShutterMdeg(parse_strict_u64_range(val, key, 1000, 360000)?.to_u32()), .None),
+        "samples" | "exposure.samples" => {
+            (.ExposureSamples(parse_strict_u64_range(val, key, 1, floki_film_show.PARAMS_MAX_SAMPLES.to_u64())?.to_u32()), .None)
+        },
+        "strata" | "exposure.strata" => {
+            if val == "auto" { return (.ExposureStrata(0), .None) }
+            (.ExposureStrata(parse_strict_u64_range(val, key, 1, floki_film_show.PARAMS_MAX_STRATA.to_u64())?.to_u32()), .None)
+        },
+        "preview_samples" => {
+            let n = parse_strict_u64_range(val, key, 1, floki_film_show.PARAMS_MAX_SAMPLES.to_u64())?.to_u32()
+            if !is_pow2_u32(n) {
+                fail param_err(key, "preview_samples must be a power of two, got $n",
+                    "Set preview_samples to 1, 2, 4, 8, 16, 32, 64, or 128.")
+            }
+            (.ExposurePreviewSamples(n), .None)
+        },
+        "preview_width" => {
+            let w = parse_strict_u64_range(val, key, 8, 8192)?.to_u32()
+            if w % 2 != 0 {
+                fail param_err(key, "preview_width must be even, got $w",
+                    "Set preview_width to an even integer between 8 and 8192.")
+            }
+            (.ExposurePreviewWidth(w), .None)
+        },
+        "denoise" => (.ExposureDenoise(parse_strict_bool(val, key)?), .None),
+        "seed" => (.ExposureSeed(parse_strict_u64_range(val, key, 0, std.u32.MAX.to_u64())?), .None),
+        "grade.contrast" => (.GradeContrast(parse_finite_f64(val, key, 0.1, 4.0)?.to_f32()), .None),
+        "grade.saturation" => (.GradeSaturation(parse_finite_f64(val, key, 0.0, 3.0)?.to_f32()), .None),
+        "grade.lift" => (.GradeLift(parse_finite_f64(val, key, -1.0, 1.0)?.to_f32()), .None),
+        "grade.gamma" => (.GradeGamma(parse_finite_f64(val, key, 0.2, 4.0)?.to_f32()), .None),
+        "grade.gain" => (.GradeGain(parse_finite_f64(val, key, 0.0, 8.0)?.to_f32()), .None),
+        "grade.temperature" => (.GradeTemperature(parse_finite_f64(val, key, -1.0, 1.0)?.to_f32()), .None),
+        "grade.tint" => (.GradeTint(parse_finite_f64(val, key, -1.0, 1.0)?.to_f32()), .None),
+        "stock" | "grade.stock" => {
+            let .Some(stock) = floki_film_show.parse_stock(val) else {
+                fail param_err(key, "unknown film stock '$val'",
+                    "Use a built-in stock such as natural, emulsion, tape, ink, studio, or silver.")
+            }
+            (.GradeStock(stock), .None)
+        },
+        "view" | "grade.view" => {
+            let .Some(parsed) = floki_film_show.parse_view(val) else {
+                fail param_err(key, "unknown display view '$val'",
+                    "Use a canonical view such as srgb, rec709, agx, agx-punchy, or display-p3.")
+            }
+            (.SceneView(parsed), .Some(val.clone()))
+        },
+        "audio.gain_db" => (.AudioGainDb(parse_finite_f64(val, key, -60.0, 12.0)?.to_f32()), .None),
+        "audio.mute" => (.AudioMute(parse_strict_bool(val, key)?), .None),
+        "pose.root_offset_x" => (.PoseRootOffsetX(parse_finite_f64(val, key, -500.0, 500.0)?.to_f32()), .None),
+        "pose.root_offset_y" => (.PoseRootOffsetY(parse_finite_f64(val, key, -500.0, 500.0)?.to_f32()), .None),
+        "pose.root_offset_z" => (.PoseRootOffsetZ(parse_finite_f64(val, key, -500.0, 500.0)?.to_f32()), .None),
+        "pose.root_yaw_deg" => (.PoseRootYawDeg(parse_finite_f64(val, key, -360.0, 360.0)?.to_f32()), .None),
+        "pose.blend_weight" => (.PoseBlendWeight(parse_finite_f64(val, key, 0.0, 1.0)?.to_f32()), .None),
+        "geometry.scale" => (.GeometryScale(parse_finite_f64(val, key, 0.01, 100.0)?.to_f32()), .None),
+        _ => fail param_err("param.unknown", "unknown parameter key '$key'",
+            "Use camera.*, light.*, exposure.*, grade.*, audio.*, pose.*, geometry.scale, or FilmParams keys (samples, strata, seed, stock, denoise, view, preview_width, preview_samples)."),
+    }
+}
+
+priv fn compute_state_digest(warm: WarmTakeState, pose: FilmPose) -> str {
+    let payload = "resident.v1|${warm.revision}|${warm.world.spec_sha256}|${warm.geometry.geometry_digest}|${std.json.encode(warm.camera)}|${std.json.encode(warm.lighting)}|${std.json.encode(warm.exposure)}|${std.json.encode(warm.grade)}|${std.json.encode(warm.audio)}|${warm.view}|${warm.seed}|${std.json.encode(warm.cursor)}|${std.json.encode(pose)}"
+    floki_verify.origin_digest(payload)
+}
+
+priv fn compute_frame_digest(state_digest: str, width: u32, height: u32, samples: u32) -> str {
+    floki_verify.origin_digest("preview.v1|$state_digest|${width}x${height}|$samples")
+}
+
+priv fn scale_scene_geometry(base: floki_film.FilmScene, scale: f32, mut scene: floki_film.FilmScene) {
+    let count = std.num.min(base.triangles.len(), scene.triangles.len())
+    for i in 0..count {
+        for v in 0..3 {
+            let bp = base.triangles[i].vertices[v].position
+            scene.triangles[i].vertices[v].position = [bp[0] * scale, bp[1] * scale, bp[2] * scale]
+        }
+    }
+}
+
+priv fn resolve_preview_extent(source: TakeSource, requested_w: u32, requested_h: u32, fallback_w: u32)
+    -> (u32, u32) {
+    let delivery = source.plan().spec().delivery
+    let w = if requested_w >= 8 && requested_w <= 8192 && requested_w % 2 == 0 {
+        requested_w
+    } else if fallback_w >= 8 && fallback_w <= 8192 && fallback_w % 2 == 0 {
+        fallback_w
+    } else {
+        delivery.width
+    }
+    if requested_h >= 8 && requested_h <= 8192 && requested_h % 2 == 0 {
+        return (w, requested_h)
+    }
+    let h = aspect_height(w, delivery) ?? delivery.height
+    (w, h)
+}
+
+priv struct ReceiptBuild {
+    priv command: str
+    priv id: Option<u64> = .None
+    priv ok: bool
+    priv dirty: DirtyMask
+    priv patch_us: u64 = 0
+    priv prev_bvh: u64
+    priv prev_rig: u64
+    priv prev_world: u64
+    priv width: u32
+    priv height: u32
+    priv samples: u32
+    priv changed: Vec<str> = []
+    priv error: str = ""
+    priv message: str = ""
+    priv fix: str = ""
+}
+
+priv fn build_receipt(session: ResidentSession, spec: ReceiptBuild) -> ResidentReceipt {
+    let warm: view WarmTakeState = session.take.warm
+    let state_digest = compute_state_digest(warm, session.take.pose)
+    let frame_digest = if session.last_frame_digest.is_empty() {
+        compute_frame_digest(state_digest, spec.width, spec.height, spec.samples)
+    } else {
+        session.last_frame_digest.clone()
+    }
+    ResidentReceipt {
+        ok: spec.ok,
+        command: spec.command.clone(),
+        id: spec.id,
+        revision: warm.revision,
+        frame: warm.cursor.frame,
+        shot_id: warm.shot_id.clone(),
+        dirty_mask: spec.dirty.bits,
+        dirty_fields: spec.dirty.labels(),
+        bvh_rebuilds: warm.geometry.bvh_rebuilds,
+        bvh_refits: warm.geometry.bvh_refits,
+        rig_rebuilds: warm.rig.rig_rebuilds,
+        world_reloads: warm.world.world_reloads,
+        uniform_patches: warm.uniform_patches,
+        patch_us: spec.patch_us,
+        reused_bvh: warm.geometry.bvh_rebuilds == spec.prev_bvh,
+        reused_rig: warm.rig.rig_rebuilds == spec.prev_rig,
+        reused_world: warm.world.world_reloads == spec.prev_world,
+        preview_width: spec.width,
+        preview_height: spec.height,
+        preview_samples: spec.samples,
+        tick_start: warm.cursor.tick_start,
+        tick_end: warm.cursor.tick_end,
+        sample_start: warm.cursor.sample_start,
+        sample_end: warm.cursor.sample_end,
+        camera_focal_mm: warm.camera.focal_mm,
+        exposure_ev: warm.exposure.ev,
+        grade_contrast: warm.grade.contrast,
+        key_intensity: warm.lighting.key_intensity,
+        state_digest,
+        frame_digest,
+        changed_files: spec.changed.clone(),
+        error: spec.error.clone(),
+        message: spec.message.clone(),
+        fix: spec.fix.clone(),
+    }
+}
+
+priv fn ok_receipt(session: ResidentSession, command: str, id: Option<u64>, dirty: DirtyMask,
+    patch_us: u64, prev_bvh: u64, prev_rig: u64, prev_world: u64, changed: [str] = [])
+    -> ResidentReceipt {
+    let warm: view WarmTakeState = session.take.warm
+    let (w, h) = resolve_preview_extent(session.take.source, 0, 0, warm.exposure.preview_width)
+    let files = Vec.with_capacity<str>(changed.len)
+    for item in changed { files.push(item.clone()) }
+    build_receipt(session, ReceiptBuild {
+        command: command.clone(), id, ok: true, dirty, patch_us, prev_bvh, prev_rig, prev_world,
+        width: w, height: h, samples: warm.exposure.preview_samples, changed: move files,
+    })
+}
+
+priv fn fail_receipt(session: ResidentSession, command: str, id: Option<u64>, patch_us: u64,
+    prev_bvh: u64, prev_rig: u64, prev_world: u64, err_code: str, msg: str, fix: str)
+    -> ResidentReceipt {
+    let warm: view WarmTakeState = session.take.warm
+    let (w, h) = resolve_preview_extent(session.take.source, 0, 0, warm.exposure.preview_width)
+    build_receipt(session, ReceiptBuild {
+        command: command.clone(), id, ok: false, dirty: DirtyMask.empty(), patch_us,
+        prev_bvh, prev_rig, prev_world, width: w, height: h, samples: warm.exposure.preview_samples,
+        error: err_code.clone(), message: msg.clone(), fix: fix.clone(),
+    })
+}
+
+priv fn hash_watch_file(path: str) -> WatchEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_RESIDENT_WATCH_BYTES)?
+    let sha = floki_verify.origin_digest(raw.view_of())
+    WatchEntry { path: path.clone(), sha256: sha, bytes: raw.len() }
+}
+
+/// Open a new resident warm session from a validated preset, initial `--set`
+/// overrides, and optional watched paths.
+pub fn ResidentSession.open(preset: str, overrides: [str], watch_paths: [str] = [])
+    -> ResidentSession needs { floki_film_show.FilmShow, std.sys.Fs } fails { floki_core.FlokiError } {
+    if watch_paths.len > MAX_RESIDENT_WATCH_FILES { fail .OutOfRange }
+    let source = TakeSource.load(preset, [], watch_paths)?
+    let initial_pose = FilmPose {}
+    let take = TakeFilm.new<FilmPose>(move source, initial_pose)?
+    let watch_entries = Vec.with_capacity<WatchEntry>(watch_paths.len)
+    for path in watch_paths {
+        let entry = hash_watch_file(path) catch {
+            std.sys.IoError { .. } => WatchEntry { path: path.clone(), sha256: "", bytes: 0 },
+        }
+        watch_entries.push(move entry)
+    }
+    let session = ResidentSession { take: move take, watch_entries: move watch_entries }
+    if overrides.len > 0 {
+        let receipt = session.apply_set_batch(overrides, .None)
+        if !receipt.ok { fail .Invalid { field: receipt.error } }
+    }
+    session
+}
+
+/// Report current warm session status without mutating state or revision.
+pub fn ResidentSession.status(session: ResidentSession, id: Option<u64> = .None) -> ResidentReceipt {
+    let warm: view WarmTakeState = session.take.warm
+    ok_receipt(session, "status", id, warm.dirty, warm.last_patch_us,
+        warm.geometry.bvh_rebuilds, warm.rig.rig_rebuilds, warm.world.world_reloads)
+}
+
+/// Apply one or more `--set K=V` assignments atomically. Any invalid key,
+/// syntax, type, or cross-field constraint rolls back cleanly without
+/// incrementing revision and returns a structured `"fix"` hint.
+pub fn ResidentSession.apply_set_batch(mut session: ResidentSession, assignments: [str],
+    id: Option<u64> = .None) -> ResidentReceipt {
+    let start_ns = std.perf.now_ns()
+    let prev_bvh = session.take.warm.geometry.bvh_rebuilds
+    let prev_rig = session.take.warm.rig.rig_rebuilds
+    let prev_world = session.take.warm.world.world_reloads
+    if assignments.len == 0 {
+        return fail_receipt(session, "set", id, 0, prev_bvh, prev_rig, prev_world,
+            "set.empty", "no assignments provided",
+            "Pass at least one KEY=VALUE assignment, for example camera.focal_mm=50.")
+    }
+    let camera = session.take.warm.camera
+    let lighting = session.take.warm.lighting
+    let exposure = session.take.warm.exposure
+    let grade = session.take.warm.grade
+    let audio = session.take.warm.audio
+    let view_name = session.take.warm.view.clone()
+    let seed = session.take.warm.seed
+    let geom_scale = session.take.warm.geometry.geometry_scale
+    let pose = session.take.pose
+    let batch_dirty = DirtyMask.empty()
+    for item in assignments {
+        let parsed = parse_resident_set(item) catch {
+            err => {
+                let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+                return fail_receipt(session, "set", id, elapsed_us, prev_bvh, prev_rig, prev_world,
+                    err.field, err.message, err.fix)
+            },
+        }
+        let step = patch_warm_scalar(mut camera, mut lighting, mut exposure, mut grade,
+            mut audio, mut pose, mut geom_scale, mut seed, mut batch_dirty, parsed.0)
+        let _ = step
+        if parsed.1 is .Some(vname) { view_name = vname }
+    }
+    if exposure.strata != 0 && exposure.samples % exposure.strata != 0 {
+        let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+        return fail_receipt(session, "set", id, elapsed_us, prev_bvh, prev_rig, prev_world,
+            "exposure.strata", "samples (${exposure.samples}) must be divisible by strata (${exposure.strata})",
+            "Choose a strata divisor of samples (for example strata=auto or strata=2 for samples=32).")
+    }
+    // Atomic commit onto warm state.
+    session.take.warm.camera = camera
+    session.take.warm.lighting = lighting
+    session.take.warm.exposure = exposure
+    session.take.warm.grade = grade
+    session.take.warm.audio = audio
+    session.take.warm.view = move view_name
+    session.take.warm.seed = seed
+    session.take.pose = pose
+    if batch_dirty.has(DIRTY_CAMERA) {
+        apply_camera_to_lens(camera, mut session.take.warm.scene.lens)
+    }
+    if batch_dirty.has(DIRTY_LIGHTING) || batch_dirty.has(DIRTY_EXPOSURE) {
+        apply_lighting_to_scene(lighting, exposure, session.take.warm.base_scene, mut session.take.warm.scene)
+    }
+    if batch_dirty.has(DIRTY_GEOMETRY) {
+        session.take.warm.geometry.geometry_scale = geom_scale
+        scale_scene_geometry(session.take.warm.base_scene, geom_scale, mut session.take.warm.scene)
+        session.take.warm.geometry.geometry_digest = geometry_digest(session.take.warm.scene)
+        session.take.warm.geometry.handle_id += 1
+        session.take.warm.geometry.bvh_rebuilds += 1
+    } else if batch_dirty.has(DIRTY_POSE) {
+        session.take.warm.geometry.bvh_refits += 1
+        session.take.warm.rig.pose_version = pose.pose_version
+        session.take.warm.rig.pose_evals += 1
+    }
+    if batch_dirty.uniforms_only() {
+        session.take.warm.uniform_patches += 1
+    }
+    session.take.warm.dirty = session.take.warm.dirty.union(batch_dirty)
+    session.take.warm.revision += 1
+    let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+    session.take.warm.last_patch_us = elapsed_us
+    ok_receipt(session, "set", id, batch_dirty, elapsed_us, prev_bvh, prev_rig, prev_world)
+}
+
+/// Deterministic scrub to an absolute frame against the exact rational film clock.
+pub fn ResidentSession.scrub(mut session: ResidentSession, frame: u64, id: Option<u64> = .None)
+    -> ResidentReceipt needs { floki_film_show.FilmShow } {
+    let start_ns = std.perf.now_ns()
+    let prev_bvh = session.take.warm.geometry.bvh_rebuilds
+    let prev_rig = session.take.warm.rig.rig_rebuilds
+    let prev_world = session.take.warm.world.world_reloads
+    let total = session.take.source.total_frames()
+    if frame >= total {
+        let last = if total > 0 { total - 1 } else { 0 }
+        return fail_receipt(session, "scrub", id, 0, prev_bvh, prev_rig, prev_world,
+            "scrub.frame", "frame $frame is outside film range 0..$total",
+            "Scrub to an integer frame index in 0..$last.")
+    }
+    let plan = session.take.source.plan()
+    let frame_plan = plan.frame_plan(frame) catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
+            floki_core.FlokiError.Unsupported { .. } => {
+            return fail_receipt(session, "scrub", id, 0, prev_bvh, prev_rig, prev_world,
+                "scrub.plan", "unable to resolve frame plan for frame $frame",
+                "Check that the film shot schedule covers frame $frame.")
+        },
+    }
+    let step_dirty = DirtyMask.empty()
+    let ok = scrub_cursor_step(plan.clock(), total, frame, frame_plan.shot, frame_plan.shutter_angle_mdeg,
+        mut session.take.warm.cursor, mut session.take.pose, mut step_dirty)
+    if !ok {
+        return fail_receipt(session, "scrub", id, 0, prev_bvh, prev_rig, prev_world,
+            "scrub.clock", "clock overflow while scrubbing to frame $frame",
+            "Select a frame within the film duration.")
+    }
+    let instant = plan.clock().instant(frame, frame_plan.shutter_angle_mdeg, frame_plan.strata, 0) catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
+            floki_core.FlokiError.Unsupported { .. } => {
+            return fail_receipt(session, "scrub", id, 0, prev_bvh, prev_rig, prev_world,
+                "scrub.instant", "failed to compute shutter instant for frame $frame",
+                "Verify shot shutter angle and strata bounds.")
+        },
+    }
+    let exposure = floki_film_show.FilmShow.exposure(instant) catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
+            floki_core.FlokiError.Unsupported { .. } => {
+            return fail_receipt(session, "scrub", id, 0, prev_bvh, prev_rig, prev_world,
+                "scrub.exposure", "show exposure failed at frame $frame",
+                "Verify FilmShow.exposure returns a valid scene for frame $frame.")
+        },
+    }
+    let new_geom_digest = geometry_digest(exposure.scene)
+    let geom_changed = new_geom_digest != session.take.warm.geometry.geometry_digest
+    session.take.warm.base_scene = exposure.scene.clone()
+    session.take.warm.scene = exposure.scene
+    apply_camera_to_lens(session.take.warm.camera, mut session.take.warm.scene.lens)
+    apply_lighting_to_scene(session.take.warm.lighting, session.take.warm.exposure,
+        session.take.warm.base_scene, mut session.take.warm.scene)
+    if geom_changed {
+        session.take.warm.geometry.geometry_digest = move new_geom_digest
+        session.take.warm.geometry.triangle_count = session.take.warm.scene.triangles.len()
+        session.take.warm.geometry.voxel_count = session.take.warm.scene.medium.voxels.len()
+        session.take.warm.geometry.bvh_nodes = if session.take.warm.geometry.triangle_count > 0 {
+            session.take.warm.geometry.triangle_count * 2 - 1
+        } else { 0 }
+        session.take.warm.geometry.handle_id += 1
+        session.take.warm.geometry.bvh_rebuilds += 1
+        step_dirty.add(DIRTY_GEOMETRY)
+    } else {
+        session.take.warm.geometry.bvh_refits += 1
+    }
+    session.take.warm.shot_id = frame_plan.shot_id.clone()
+    session.take.warm.rig.pose_version = session.take.pose.pose_version
+    session.take.warm.rig.pose_evals += 1
+    session.take.warm.scrub_count += 1
+    session.take.warm.dirty = session.take.warm.dirty.union(step_dirty)
+    session.take.warm.revision += 1
+    let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+    session.take.warm.last_patch_us = elapsed_us
+    ok_receipt(session, "scrub", id, step_dirty, elapsed_us, prev_bvh, prev_rig, prev_world)
+}
+
+/// Incremental dirty-aware preview render request. Flushes pending dirty bits
+/// and records a deterministic frame digest while reusing unchanged caches.
+pub fn ResidentSession.render_preview(mut session: ResidentSession, width: u32 = 0, height: u32 = 0,
+    samples: u32 = 0, id: Option<u64> = .None) -> ResidentReceipt {
+    let start_ns = std.perf.now_ns()
+    let prev_bvh = session.take.warm.geometry.bvh_rebuilds
+    let prev_rig = session.take.warm.rig.rig_rebuilds
+    let prev_world = session.take.warm.world.world_reloads
+    let (w, h) = resolve_preview_extent(session.take.source, width, height, session.take.warm.exposure.preview_width)
+    let eff_samples = if samples > 0 && samples <= floki_film_show.PARAMS_MAX_SAMPLES {
+        samples
+    } else {
+        session.take.warm.exposure.preview_samples
+    }
+    let flushed = session.take.warm.dirty
+    let state_digest = compute_state_digest(session.take.warm, session.take.pose)
+    let frame_digest = compute_frame_digest(state_digest, w, h, eff_samples)
+    session.last_frame_digest = frame_digest
+    session.take.warm.dirty.clear()
+    let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+    session.take.warm.last_patch_us = elapsed_us
+    build_receipt(session, ReceiptBuild {
+        command: "render_preview", id, ok: true, dirty: flushed, patch_us: elapsed_us,
+        prev_bvh, prev_rig, prev_world, width: w, height: h, samples: eff_samples,
+    })
+}
+
+/// Push a checkpoint of the current warm state onto the bounded undo stack.
+pub fn ResidentSession.snapshot(mut session: ResidentSession, label: str = "", id: Option<u64> = .None)
+    -> ResidentReceipt {
+    let warm: view WarmTakeState = session.take.warm
+    let state_digest = compute_state_digest(warm, session.take.pose)
+    let snap = TakeSnapshot {
+        snapshot_id: session.next_snapshot_id,
+        revision: warm.revision,
+        label: if label.trim().is_empty() { "snap-${session.next_snapshot_id}" } else { label.trim().clone() },
+        camera: warm.camera,
+        lighting: warm.lighting,
+        exposure: warm.exposure,
+        grade: warm.grade,
+        audio: warm.audio,
+        view: warm.view.clone(),
+        seed: warm.seed,
+        cursor: warm.cursor,
+        shot_id: warm.shot_id.clone(),
+        geometry_scale: warm.geometry.geometry_scale,
+        pose: session.take.pose,
+        state_digest,
+    }
+    session.next_snapshot_id += 1
+    if session.snapshots.len() >= MAX_RESIDENT_SNAPSHOTS {
+        session.snapshots = session.snapshots.slice(1, session.snapshots.len())
+    }
+    session.snapshots.push(move snap)
+    ok_receipt(session, "snapshot", id, DirtyMask.empty(), 0,
+        session.take.warm.geometry.bvh_rebuilds, session.take.warm.rig.rig_rebuilds,
+        session.take.warm.world.world_reloads)
+}
+
+/// Restore the latest snapshot (or a specific revision snapshot) with minimal dirty invalidation.
+pub fn ResidentSession.restore(mut session: ResidentSession, target_revision: Option<u64> = .None,
+    id: Option<u64> = .None) -> ResidentReceipt {
+    let start_ns = std.perf.now_ns()
+    let prev_bvh = session.take.warm.geometry.bvh_rebuilds
+    let prev_rig = session.take.warm.rig.rig_rebuilds
+    let prev_world = session.take.warm.world.world_reloads
+    let found: Option<TakeSnapshot> = .None
+    match target_revision {
+        .None => {
+            if !session.snapshots.is_empty() {
+                found = .Some(session.snapshots[session.snapshots.len() - 1].clone())
+            }
+        },
+        .Some(rev) => {
+            for snap in session.snapshots {
+                if snap.revision == rev { found = .Some(snap.clone()) }
+            }
+        },
+    }
+    let .Some(snap) = found else {
+        return fail_receipt(session, "restore", id, 0, prev_bvh, prev_rig, prev_world,
+            "restore.missing", "no matching snapshot available to restore",
+            "Call snapshot first or pass an existing snapshot revision number.")
+    }
+    let diff = DirtyMask.empty()
+    if session.take.warm.camera != snap.camera { diff.add(DIRTY_CAMERA) }
+    if session.take.warm.lighting != snap.lighting { diff.add(DIRTY_LIGHTING) }
+    if session.take.warm.exposure != snap.exposure || session.take.warm.seed != snap.seed { diff.add(DIRTY_EXPOSURE) }
+    if session.take.warm.grade != snap.grade || session.take.warm.view != snap.view { diff.add(DIRTY_GRADE) }
+    if session.take.warm.audio != snap.audio { diff.add(DIRTY_AUDIO) }
+    if session.take.warm.cursor != snap.cursor { diff.add(DIRTY_TIMELINE) }
+    if session.take.pose != snap.pose { diff.add(DIRTY_POSE) }
+    if session.take.warm.geometry.geometry_scale != snap.geometry_scale { diff.add(DIRTY_GEOMETRY) }
+    session.take.warm.camera = snap.camera
+    session.take.warm.lighting = snap.lighting
+    session.take.warm.exposure = snap.exposure
+    session.take.warm.grade = snap.grade
+    session.take.warm.audio = snap.audio
+    session.take.warm.view = snap.view
+    session.take.warm.seed = snap.seed
+    session.take.warm.cursor = snap.cursor
+    session.take.warm.shot_id = snap.shot_id
+    session.take.pose = snap.pose
+    if diff.has(DIRTY_CAMERA) { apply_camera_to_lens(snap.camera, mut session.take.warm.scene.lens) }
+    if diff.has(DIRTY_LIGHTING) || diff.has(DIRTY_EXPOSURE) {
+        apply_lighting_to_scene(snap.lighting, snap.exposure, session.take.warm.base_scene, mut session.take.warm.scene)
+    }
+    if diff.has(DIRTY_GEOMETRY) {
+        session.take.warm.geometry.geometry_scale = snap.geometry_scale
+        scale_scene_geometry(session.take.warm.base_scene, snap.geometry_scale, mut session.take.warm.scene)
+        session.take.warm.geometry.geometry_digest = geometry_digest(session.take.warm.scene)
+        session.take.warm.geometry.handle_id += 1
+        session.take.warm.geometry.bvh_rebuilds += 1
+    } else if diff.has(DIRTY_POSE) {
+        session.take.warm.geometry.bvh_refits += 1
+    }
+    session.take.warm.dirty = session.take.warm.dirty.union(diff)
+    session.take.warm.revision += 1
+    let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+    session.take.warm.last_patch_us = elapsed_us
+    ok_receipt(session, "restore", id, diff, elapsed_us, prev_bvh, prev_rig, prev_world)
+}
+
+priv fn classify_watch_path(path: str) -> u32 {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.contains("look") || lower.contains("grade") || lower.contains("color") {
+        return DIRTY_GRADE | DIRTY_EXPOSURE
+    }
+    if lower.contains("light") { return DIRTY_LIGHTING }
+    if lower.contains("camera") || lower.contains("lens") { return DIRTY_CAMERA }
+    if lower.contains("pose") || lower.contains("anim") || lower.contains("rig") { return DIRTY_POSE }
+    if lower.contains("geom") || lower.contains("mesh") || lower.contains("asset") { return DIRTY_GEOMETRY }
+    DIRTY_GEOMETRY | DIRTY_TIMELINE
+}
+
+/// Poll watched files on disk by content digest and perform a targeted reload
+/// only when at least one file changed. Returns `.None` when nothing changed.
+pub fn ResidentSession.poll_watch(mut session: ResidentSession, extra_paths: [str] = [],
+    force: bool = false, id: Option<u64> = .None)
+    -> Option<ResidentReceipt> needs { floki_film_show.FilmShow, std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let prev_bvh = session.take.warm.geometry.bvh_rebuilds
+    let prev_rig = session.take.warm.rig.rig_rebuilds
+    let prev_world = session.take.warm.world.world_reloads
+    let changed = Vec.new<str>()
+    let reload_dirty = DirtyMask.empty()
+    for path in extra_paths {
+        let tracked = for entry in session.watch_entries {
+            if entry.path == path { break true }
+        } else {
+            false
+        }
+        if !tracked && session.watch_entries.len() < MAX_RESIDENT_WATCH_FILES {
+            session.watch_entries.push(WatchEntry { path: path.clone(), sha256: "", bytes: 0 })
+        }
+    }
+    for i in 0..session.watch_entries.len() {
+        let path = session.watch_entries[i].path.clone()
+        let next = hash_watch_file(path) catch {
+            std.sys.IoError { .. } => WatchEntry { path: path.clone(), sha256: "", bytes: 0 },
+        }
+        if next.sha256 != session.watch_entries[i].sha256 || next.bytes != session.watch_entries[i].bytes {
+            session.watch_entries[i] = move next
+            changed.push(path.clone())
+            reload_dirty.add(classify_watch_path(path))
+        }
+    }
+    if changed.is_empty() && !force { return .None }
+    if changed.is_empty() && force {
+        reload_dirty.add(DIRTY_CAMERA | DIRTY_LIGHTING | DIRTY_EXPOSURE | DIRTY_GRADE)
+    }
+    let needs_world = false
+    for p in changed {
+        let low = std.text.ascii_lower_str(p)
+        if low.ends_with(".film.json") || low.ends_with("world.json") || low.ends_with(".blood") {
+            needs_world = true
+        }
+    }
+    if needs_world {
+        let plan_result = try floki_film_show.FilmPlan.load(session.take.source.preset, [], FILM_BACKEND)
+        if plan_result is .Ok(plan) {
+            let new_spec = plan.spec_sha256()
+            let new_reel = reel_plan_digest(plan)
+            if new_spec != session.take.warm.world.spec_sha256 || new_reel != session.take.warm.world.reel_sha256 || force {
+                session.take.warm.world.spec_sha256 = move new_spec
+                session.take.warm.world.reel_sha256 = move new_reel
+                session.take.warm.world.handle_id += 1
+                session.take.warm.world.world_reloads += 1
+                let digest = floki_verify.origin_digest("${plan.spec_sha256()}|${plan.params_sha256()}")
+                session.take.source = TakeSource.from_plan(move plan, digest, session.take.source.watch_paths.view_of())
+            }
+        }
+    }
+    if reload_dirty.has(DIRTY_GEOMETRY) {
+        session.take.warm.geometry.handle_id += 1
+        session.take.warm.geometry.bvh_rebuilds += 1
+    } else if reload_dirty.has(DIRTY_POSE) {
+        session.take.warm.geometry.bvh_refits += 1
+        session.take.warm.rig.pose_evals += 1
+    }
+    if reload_dirty.uniforms_only() {
+        session.take.warm.uniform_patches += 1
+    }
+    session.take.warm.dirty = session.take.warm.dirty.union(reload_dirty)
+    session.take.warm.revision += 1
+    let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+    session.take.warm.last_patch_us = elapsed_us
+    .Some(ok_receipt(session, "reload", id, reload_dirty, elapsed_us,
+        prev_bvh, prev_rig, prev_world, changed.view_of()))
+}
+
+/// Request clean resident server shutdown and return the final receipt.
+pub fn ResidentSession.shutdown(mut session: ResidentSession, id: Option<u64> = .None) -> ResidentReceipt {
+    session.shutdown_requested = true
+    ok_receipt(session, "shutdown", id, DirtyMask.empty(), 0,
+        session.take.warm.geometry.bvh_rebuilds, session.take.warm.rig.rig_rebuilds,
+        session.take.warm.world.world_reloads)
+}
