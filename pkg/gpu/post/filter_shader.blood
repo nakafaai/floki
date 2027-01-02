@@ -1,0 +1,175 @@
+namespace floki_gpu.post
+
+priv const BLOOM_SOURCE: str = """
+float luma(float3 v) {
+    return dot(v, float3(0.27222872f, 0.67408177f, 0.05368952f));
+}
+float3 bright(float3 rgb, Bloom b) {
+    if (b.threshold <= 0.0f) return rgb;
+    float y = luma(rgb);
+    if (y <= 0.0f) return float3(0.0f, 0.0f, 0.0f);
+    float knee = b.threshold * saturate(b.softKnee);
+    float delta = y - b.threshold;
+    float amount = max(0.0f, delta);
+    if (knee > 0.0f) {
+        float t = clamp(delta + knee, 0.0f, 2.0f * knee);
+        amount = max(amount, t * t / (4.0f * knee));
+    }
+    return rgb * saturate(amount / y);
+}
+uint mirrorIndex(int p, uint size) {
+    uint i = uint(p < 0 ? -p - 1 : p) % (2u * size);
+    return i < size ? i : 2u * size - i - 1u;
+}
+float4 karis(float3 color) {
+    float w = 1.0f / (1.0f + max(0.0f, luma(color)));
+    return float4(w * color, w);
+}
+float3 bilinearTap(READ_BUFFER src, uint2 size, float2 position, Bloom b, bool first) {
+    float2 base = floor(position);
+    float2 f = position - base;
+    uint left = mirrorIndex(int(base.x), size.x);
+    uint right = mirrorIndex(int(base.x) + 1, size.x);
+    uint top = size.x * mirrorIndex(int(base.y), size.y);
+    uint bottom = size.x * mirrorIndex(int(base.y) + 1, size.y);
+    float3 tl = src[top + left].xyz;
+    float3 tr = src[top + right].xyz;
+    float3 bl = src[bottom + left].xyz;
+    float3 br = src[bottom + right].xyz;
+    if (first) {
+        float4 partial = karis(bright(tl, b)) + karis(bright(tr, b))
+            + karis(bright(bl, b)) + karis(bright(br, b));
+        return partial.xyz / partial.w;
+    }
+    return MIX(MIX(tl, tr, f.x), MIX(bl, br, f.x), f.y);
+}
+float4 boxWeight(float3 sum, bool first) {
+    float3 average = 0.25f * sum;
+    return first ? karis(average) : float4(average, 1.0f);
+}
+float3 reduceBloom(READ_BUFFER src, uint2 size, uint2 xy, Bloom b, bool first) {
+    float2 center = float2(xy) * 2.0f + 0.5f;
+    float3 s[13];
+    for (int i = 0; i < 9; ++i) {
+        float2 offset = float2(i % 3, i / 3) * 2.0f - 2.0f;
+        s[i] = bilinearTap(src, size, center + offset, b, first);
+    }
+    for (int j = 0; j < 4; ++j) {
+        float2 offset = float2(j % 2, j / 2) * 2.0f - 1.0f;
+        s[9 + j] = bilinearTap(src, size, center + offset, b, first);
+    }
+    float4 sum = boxWeight(s[0] + s[1] + s[3] + s[4], first);
+    sum += boxWeight(s[1] + s[2] + s[4] + s[5], first);
+    sum += boxWeight(s[3] + s[4] + s[6] + s[7], first);
+    sum += boxWeight(s[4] + s[5] + s[7] + s[8], first);
+    sum += 4.0f * boxWeight(s[9] + s[10] + s[11] + s[12], first);
+    return sum.xyz / sum.w;
+}
+float3 tent(READ_BUFFER src, uint2 size, uint2 xy, float radius) {
+    float2 center = float2(xy) * 0.5f - 0.25f;
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    Bloom unused = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 9; ++i) {
+        float2 d = float2(i % 3, i / 3) - 1.0f;
+        float weight = (2.0f - abs(d.x)) * (2.0f - abs(d.y)) / 16.0f;
+        sum += weight * bilinearTap(src, size, center + d * radius, unused, false);
+    }
+    return sum;
+}
+"""
+
+priv const BOKEH_SOURCE: str = """
+float radiusPx(Lens lens, float depth, uint height) {
+    float f = lens.focalMm;
+    float factor = f * f / (lens.fStop * (1000.0f * lens.focusM - f));
+    float diameter = factor * ((depth - lens.focusM) / depth);
+    float radius = diameter * float(height) / (2.0f * lens.sensorHeightMm);
+    return clamp(radius, -lens.radiusLimit, lens.radiusLimit);
+}
+float nearTile(READ_BUFFER depth, Parameters p, uint2 tile) {
+    float largest = 0.0f;
+    for (uint j = tile.y * 8u; j < min(p.height, (tile.y + 1u) * 8u); ++j) {
+        for (uint i = tile.x * 8u; i < min(p.width, (tile.x + 1u) * 8u); ++i) {
+            largest = max(largest, -radiusPx(p.lens, depth[j * p.width + i].x, p.height));
+        }
+    }
+    return largest;
+}
+float dilatedRadius(READ_BUFFER tiles, Parameters p, uint2 xy) {
+    int2 t = int2(xy / 8u);
+    int reach = int(ceil((p.lens.radiusLimit + 0.5f) / 8.0f));
+    int columns = int((p.width + 7u) / 8u);
+    int rows = int((p.height + 7u) / 8u);
+    float resultRadius = 0.0f;
+    for (int j = max(0, t.y - reach); j <= min(rows - 1, t.y + reach); ++j) {
+        for (int i = max(0, t.x - reach); i <= min(columns - 1, t.x + reach); ++i) {
+            float r = tiles[j * columns + i].x;
+            float gap = float(max(abs(i - t.x), abs(j - t.y)) - 1) * 8.0f;
+            if (r + 0.5f >= gap) resultRadius = max(resultRadius, r);
+        }
+    }
+    return resultRadius;
+}
+struct Pupil {
+    float halfAngle, side, roundness, stretch, area;
+    float2 radial;
+};
+Pupil iris(Parameters p, uint2 xy) {
+    float n = float(p.lens.blades);
+    float h = 3.141592654f / n;
+    float b = p.lens.curvature;
+    float a = (1.0f - b) * cos(h);
+    float2 field = (float2(xy) * 2.0f + 1.0f) / float2(p.width, p.height) - 1.0f;
+    float squeeze = 1.0f - 0.75f * p.lens.catEye * saturate(length(field));
+    float tangent = tan(h);
+    float sector = a*a*tangent + 2.0f*a*b*log(1.0f / cos(h) + tangent) + b*b*h;
+    Pupil pupil;
+    pupil.halfAngle = h;
+    pupil.side = a;
+    pupil.roundness = b;
+    pupil.radial = field / max(length(field), 1.0e-6f);
+    pupil.stretch = 1.0f / squeeze - 1.0f;
+    pupil.area = squeeze * sector * n;
+    return pupil;
+}
+float pupilDistance(Pupil pupil, float2 delta) {
+    if (all(delta == 0.0f)) return 0.0f;
+    float2 uv = delta + pupil.radial * dot(delta, pupil.radial) * pupil.stretch;
+    float angle = atan2(uv.y, uv.x);
+    float period = 2.0f * pupil.halfAngle;
+    float sector = angle - period * floor(angle / period + 0.5f);
+    return length(uv) / (pupil.roundness + pupil.side / cos(sector));
+}
+float3 gatherLens(READ_BUFFER src, READ_BUFFER depth, READ_BUFFER tiles, Parameters p, uint2 xy) {
+    uint pixel = xy.y * p.width + xy.x;
+    float center = depth[pixel].x;
+    float coc = radiusPx(p.lens, center, p.height);
+    float extent = max(coc, dilatedRadius(tiles, p, xy));
+    if (extent <= 0.5f) return src[pixel].xyz;
+    int reach = int(ceil(extent + 0.5f));
+    Pupil pupil = iris(p, xy);
+    float4 front = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 back = front;
+    for (int j = max(0, int(xy.y) - reach); j <= min(int(p.height) - 1, int(xy.y) + reach); ++j) {
+        for (int i = max(0, int(xy.x) - reach); i <= min(int(p.width) - 1, int(xy.x) + reach); ++i) {
+            uint index = uint(j) * p.width + uint(i);
+            float z = depth[index].x;
+            float r = radiusPx(p.lens, z, p.height);
+            float d = pupilDistance(pupil, float2(i, j) - float2(xy));
+            float4 sampleValue = float4(src[index].xyz, 1.0f);
+            if (r < -0.5f) {
+                float coverage = saturate(-r + 0.5f - d) * saturate(-r - 0.5f);
+                front += sampleValue * (coverage / (pupil.area * r * r));
+            } else if (coc > 0.5f && r > 0.5f) {
+                float gate = saturate(1.0f - abs(z - center) / (0.1f * center));
+                back += sampleValue * (gate * saturate(min(coc, r) + 0.5f - d));
+            } else if (coc < -0.5f && z > center) {
+                back += sampleValue * saturate(-coc + 0.5f - d);
+            }
+        }
+    }
+    float3 background = back.w > 0.0f ? back.xyz / back.w : src[pixel].xyz;
+    float3 foreground = front.w > 0.0f ? front.xyz / front.w : background;
+    return MIX(background, foreground, saturate(front.w));
+}
+"""

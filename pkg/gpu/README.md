@@ -482,6 +482,33 @@ The [studio diffuser](film_diffuser.blood) faces the focus point. Its half width
 
 The display pass stores the raster height in the low 16 bits of the third header word and the stock code in the high 16. The output tag combines that code with the full grain seed. The [row checks](film_stock_tests.blood) reject neutral rows submitted as a tape print.
 
+## Dispatch camera post processing
+
+[`floki_gpu.post.shaders`](post/shaders.blood) emits one compute library for
+`.Hlsl` (DXIL or Slang SPIR-V, SM 6.6) or `.Metal` (MSL 3.1). Select one
+entry per dispatch. Use 8 by 8 threads and round the dispatch up to cover
+the output. Bind a 128-byte `Parameters` record at slot 0, the source at 1,
+auxiliary data at 2, near tile maxima at 3 and a separate destination at 4.
+Image and auxiliary buffers use row-major float4 records. Bind valid unused
+buffers for Metal. Width and height describe the destination except for
+`bokehTiles`, which takes the full image dimensions. Insert a resource
+barrier before consuming each output.
+
+| Entry | Inputs and operation |
+| --- | --- |
+| `atmosphereFog` | Supply ray length in metres, unit ray Y and the cosine toward the sun in auxiliary XYZ. The [height integral](post/atmosphere_fog.blood) uses one exponential profile for Rayleigh, Mie and absorption. Supply incident sky radiance and attenuated solar irradiance. This is single scattering with a constant source along each segment. |
+| `bokehTiles`, `bokehDof` | Supply positive axial depth in metres in auxiliary X. Reduce negative CoC magnitudes into a ceil-divided 8 by 8 tile grid, then bind that result at slot 3 for the full-resolution gather. [Lens](post/bokeh_dof.blood) uses mm for focal length and sensor height, metres for focus, 5 to 64 blades and a 1 to 64 pixel radius cap. Curvature and cat-eye strength range from 0 to 1. A single depth layer can only reconstruct visible background samples. |
+| `bloomFirst`, `bloomDown` | Halve both dimensions each time. Stop before an odd dimension. The [first reduction](post/bloom.blood) applies the soft threshold and normalized Karis weights at the texel and overlapping box levels. Later mips use the linear 13-tap filter. |
+| `bloomUp`, `bloomResolve` | Double both dimensions. Read the coarser mip at slot 1 and the corresponding finer mip at slot 2. The tent radius is in coarse texels. Resolve the last step against the original AP1 image. The intensity redistributes the selected light and preserves the remainder. Karis suppresses isolated spikes, so only the linear filter has unit impulse gain. |
+| `toneMap` | Select `Formation.code()` and `Gamut.code()`. Feed exposed AP1, then encode the resulting D65 display-linear RGB separately. See the [color reference](../color/README.md#filmicblood). |
+
+The passes follow [Hillaire's aerial perspective model](https://doi.org/10.1111/cgf.14050),
+[Jimenez's multiscale filters](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
+and [near and far tile processing](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/depth-of-field/).
+Run `blood --frozen test pkg/color pkg/gpu/post --engine native` to check
+the CPU oracles, source and buffer layouts. The library leaves dispatch
+and display encoding to the caller. Device parity requires a separate run.
+
 ## Material coordinates and practical lights
 
 Select one [relief](../film/material.blood) for trunk grain, plaster, fired clay, chipped enamel, brushed metal, rubber, wet paving, canvas, waxed fabric or glazing. Leave `finish` and `texture_scale` at zero. Glass needs a liquid interface without foam. Use the other patterns on solid surfaces. For moving parts, assign the three positions in the original, undeformed object to `FilmTriangle.rest`, in metres and in vertex order. A torn sail can have two positions for a corner in the world and one in the original pattern.
