@@ -52,9 +52,12 @@ priv struct Exposure {
 @derive(Copy, Eq)
 priv enum Role { Producer, Receiver }
 
+@derive(Copy, Eq)
+priv enum ReadbackPolicy { Read, Resident }
+
 priv fn visibility(mut plan: floki_metal.Sequence, mut passes: Vec<floki_metal.SequenceStep>,
     scene: floki_ink.CompiledScene, vis: floki_visibility.Vis3dScene, probe: floki_visibility.Probe,
-    ray: bool, role: Role) -> View fails { floki_pass.MetalError } {
+    ray: bool, role: Role, policy: ReadbackPolicy = .Read) -> View fails { floki_pass.MetalError } {
     if ray && vis.is_empty() { fail .Invalid { at: .Geometry } }
     let packet = scene.coverage_upload(vis, probe) catch { _ => fail .Invalid { at: .Geometry } }
     let version = floki_visibility.EVIDENCE_VERSION
@@ -70,13 +73,20 @@ priv fn visibility(mut plan: floki_metal.Sequence, mut passes: Vec<floki_metal.S
     let camera = buffer(mut plan, vis.camera.with_flags(vis.tri_count().to_u32()).to_bytes_le(), 80)
     let ink = buffer(mut plan, words_le(packet.view_of()), 4)
     let receiver = role == .Receiver
-    let samples = receiver || probe.width != 0
-    let evidence = buffer(mut plan, Vec.filled<u8>(count * 4, 0), 4, samples)
-    let depths = image(mut plan, width, height, .Rgba32Float, samples)
-    let slots = image(mut plan, width, height, .Rgba32Uint, samples)
-    let depth = image(mut plan, width, height, .R32Float, receiver)
-    let things = image(mut plan, width, height, .R32Uint, receiver)
-    let shadow = image(mut plan, width, height, .Rgba32Float, receiver)
+    let vis_read = receiver && policy == .Read
+    let samples = vis_read || probe.width != 0
+    // On production video paths with readback_visibility=false, allocate evidence
+    // zero-initialized directly on GPU instead of zero-filling and uploading 33 MiB on CPU.
+    let evidence = if samples {
+        buffer(mut plan, Vec.filled<u8>(count * 4, 0), 4, true)
+    } else {
+        zero_buffer(mut plan, count * 4, 4, false)
+    }
+    let depths = overwrite_image(mut plan, width, height, .Rgba32Float, samples)
+    let slots = overwrite_image(mut plan, width, height, .Rgba32Uint, samples)
+    let depth = overwrite_image(mut plan, width, height, .R32Float, vis_read)
+    let things = overwrite_image(mut plan, width, height, .R32Uint, vis_read)
+    let shadow = overwrite_image(mut plan, width, height, .Rgba32Float, vis_read)
     let entry = if ray { floki_visibility.MSL_RAYQUERY_ENTRY } else { floki_visibility.MSL_FALLBACK_ENTRY }
     passes.push(floki_metal.SequenceStep {
         source: 0, entry: entry.clone(), edge: 8, columns: (width + 7) / 8, rows: (height + 7) / 8, triangles: ray,
@@ -86,12 +96,13 @@ priv fn visibility(mut plan: floki_metal.Sequence, mut passes: Vec<floki_metal.S
     View { gate: Attachments { ink, evidence, depths, slots, depth, things, shadow, history }, layout }
 }
 
-priv fn record_scene(mut plan: floki_metal.Sequence, mut plates: Map<u32, Plate>,
-    scene: floki_ink.CompiledScene, vis: floki_visibility.Vis3dScene, gate: Attachments, role: Role)
+priv fn record_scene(mut plan: floki_metal.Sequence, mut scope: PlateScope,
+    scene: floki_ink.CompiledScene, vis: floki_visibility.Vis3dScene, gate: Attachments, role: Role,
+    color_policy: ReadbackPolicy = .Read)
     -> u32 fails { floki_pass.MetalError } {
     let surfaces = Vec.new<u32>()
     for s in scene.surfs {
-        let output = role == .Receiver && surfaces.is_empty()
+        let output = role == .Receiver && color_policy == .Read && surfaces.is_empty()
         surfaces.push(image(mut plan, s.width, s.height, .Rgba8Unorm, output))
     }
     let segments = buffer(mut plan, segment_bytes(scene), 20)
@@ -126,11 +137,21 @@ priv fn record_scene(mut plan: floki_metal.Sequence, mut plates: Map<u32, Plate>
                 textures: [update(dst), read(gate.depths), read(gate.slots)],
             })
         } else {
-            record_operation(mut plan, scene, vis, gate, surfaces.view_of(), pixels, mut plates, op, sc, dst,
+            record_operation(mut plan, scene, vis, gate, surfaces.view_of(), pixels, mut scope, op, sc, dst,
                 if active { operation } else { 0u32 })?
         }
     }
     surfaces[0]
+}
+
+priv fn append_scene_sources(mut plan: floki_metal.Sequence, ray: bool) {
+    plan.sources.push(if ray { floki_visibility.metal_visibility_rayquery() } else { floki_visibility.metal_visibility() })
+    plan.sources.push(floki_ink.metal_raster())
+    let effects = floki_ink.metal_raster()
+    effects.push(METAL_COMPOSITE)
+    effects.push(METAL_FILTERS)
+    plan.sources.push(move effects)
+    plan.sources.push(floki_film_pass.CONTACT_AO.clone())
 }
 
 // Each view owns its visibility, coverage and history. Only the plate
@@ -143,7 +164,9 @@ priv fn record_exposure(scene: floki_ink.CompiledScene, vis: floki_visibility.Vi
         _ => fail .Invalid { at: .Surface }
     }
     let plan = floki_metal.Sequence {}
-    let plates = Map.new<u32, Plate>()
+    let scope = PlateScope {
+        plates: Map.new<u32, Plate>(), retained: Map.new<u32, RetainedPlate>(), saved: Map.new<u32, SavedPlate>(),
+    }
     let passes = Vec.new<floki_metal.SequenceStep>()
     let producers = Vec.new<View>()
     let receiver = visibility(mut plan, mut passes, scene, vis, probe, ray, .Receiver)?
@@ -151,37 +174,35 @@ priv fn record_exposure(scene: floki_ink.CompiledScene, vis: floki_visibility.Vi
         let plate = feed.compile(scene.width, scene.height) catch { _ => fail .Invalid { at: .Surface } }
         validate_packet(plate)?
         let view = visibility(mut plan, mut passes, plate, feed.geometry, probe, ray, .Producer)?
-        let _ = record_scene(mut plan, mut plates, plate, feed.geometry, view.gate, .Producer)?
+        let _ = record_scene(mut plan, mut scope, plate, feed.geometry, view.gate, .Producer)?
         if probe.width != 0 { producers.push(move view) }
     }
-    let color = record_scene(mut plan, mut plates, scene, vis, receiver.gate, .Receiver)?
+    let color = record_scene(mut plan, mut scope, scene, vis, receiver.gate, .Receiver)?
     // Keep both clocks meaningful. All independent visibility dispatches
     // precede the ordered producer saves and receiver draws.
     plan.split = passes.len()
     passes.append_move(std.mem.take(mut plan.steps))
     plan.steps = move passes
-    plan.sources.push(if ray { floki_visibility.metal_visibility_rayquery() } else { floki_visibility.metal_visibility() })
-    plan.sources.push(floki_ink.metal_raster())
-    let effects = floki_ink.metal_raster()
-    effects.push(METAL_COMPOSITE)
-    effects.push(METAL_FILTERS)
-    plan.sources.push(move effects)
-    plan.sources.push(floki_film_pass.CONTACT_AO.clone())
+    append_scene_sources(mut plan, ray)
     Exposure { plan: move plan, producers: move producers, receiver: move receiver, color }
 }
 
-/// An authorized take owns only its Metal connection and reflected programs.
-/// Each render records fresh geometry, plates, history and attachments.
+/// An authorized take owns its Metal connection, reflected programs, and
+/// optional GPU-resident retained plates across exposures.
 pub linear struct Take {
     priv session: floki_metal.SequenceSession
+    priv plates: Map<u32, RetainedPlate>
 }
 
 pub fn Take.new(options: floki_pass.MetalOptions) -> Take fails { floki_pass.MetalError } {
-    Take { session: floki_metal.SequenceSession.new(options)? }
+    Take {
+        session: floki_metal.SequenceSession.new(options)?,
+        plates: Map.new<u32, RetainedPlate>(),
+    }
 }
 
 pub fn Take.close(move take: Take) needs { floki_metal.PassHost } {
-    let Take { session } = move take
+    let Take { session, plates: _ } = move take
     floki_metal.SequenceSession.close(move session)
 }
 
