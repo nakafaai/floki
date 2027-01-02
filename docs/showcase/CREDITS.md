@@ -27,7 +27,7 @@ The [Tide Tower source table](../tide-recordings.md#sources) and [cut table](../
 
 ## Loop recordings
 
-The [loop edit](../../pkg/cli/showcase_loop_sound.blood) lists every source offset, length, gain and pan. The [percussion cuts](../../pkg/cli/showcase_sound_score.blood) identify the original strikes. All offsets count stereo pairs at 48 kHz. Each mix overlaps the last 24,000 pairs of its ambience with the first 24,000 pairs.
+The [loop edit](../../pkg/cli/showcase/sound/loops.blood) lists every source offset, length, gain and pan. The [percussion cuts](../../pkg/cli/showcase/sound/score.blood) identify the original strikes. All offsets count stereo pairs at 48 kHz. Each mix overlaps the last 24,000 pairs of its ambience with the first 24,000 pairs.
 
 | Loop | Recordings |
 | --- | --- |
@@ -37,7 +37,7 @@ The [loop edit](../../pkg/cli/showcase_loop_sound.blood) lists every source offs
 
 ## Load and Release and Seven Ways Through the Harbor
 
-The six physical shots use the [measured contact times](../../pkg/cli/showcase_contacts.blood) for the sheet, press, vessel, wheel, cargo and spray. The [sound edit](../../pkg/cli/showcase_sound_physics.blood) sets each impact against its own four-second interval. The [seven-genre edit](../../pkg/cli/showcase_sound_play.blood) takes its cues from the same primary routes as the picture. The hook and relay meet at stereo pair 1,560,000 in this cut. Both scores use original arrangements of recorded hits.
+The six physical shots use the [measured contact times](../../pkg/cli/showcase/physics/contacts.blood) for the sheet, press, vessel, wheel, cargo and spray. The [sound edit](../../pkg/cli/showcase/sound/physics.blood) sets each impact against its own four-second interval. The [seven-genre edit](../../pkg/cli/showcase/sound/play.blood) takes its cues from the same primary routes as the picture. The hook and relay meet at stereo pair 1,560,000 in this cut. Both scores use original arrangements of recorded hits.
 
 Three more CC0 recordings supply the split, falling cargo and spray. The [field recording table](../field-recordings.md#recordings-and-rights) and [Tide Tower source table](../tide-recordings.md#sources) give the preview pins and preparation steps.
 
@@ -62,11 +62,11 @@ Count stereo pairs from zero. At 30 fps each picture frame occupies 1,600 pairs.
 | Gate | 120000 | 429698 | 84000 | 0.48 | -0.13 | 1350 | 26400 |
 | Latch | 154320 | 431290 | 16800 | 1.98 | 0.22 | 192 | 3840 |
 
-The [cue sheet](../../pkg/cli/showcase_sound_edits.blood) gives the gain curves for water, wind and machinery. The [mixer](../../pkg/cli/showcase_sound.blood) applies them to individual cuts. Pan runs from -1 on the left to +1 on the right.
+The [cue sheet](../../pkg/cli/showcase/sound/edits.blood) gives the gain curves for water, wind and machinery. The [mixer](../../pkg/cli/showcase/sound/mix.blood) applies them to individual cuts. Pan runs from -1 on the left to +1 on the right.
 
 ## Percussion score
 
-The [score](../../pkg/cli/showcase_sound_score.blood) runs for six bars of 4/4 at 80 beats per minute. A hollow knock answers a low metal footfall. The second bar groups eighth notes in threes, then a pair. The stone anticipates the beat by two ticks. The wood follows by one or two. The rhythm tightens as the engine gains power. The hook takes the downbeat of bar four. The score is silent from pair 404,400 up to pair 519,600, including the gate's entire decay. A single water drop answers the release. The last bar leaves 0.95 seconds of wind and water alone.
+The [score](../../pkg/cli/showcase/sound/score.blood) runs for six bars of 4/4 at 80 beats per minute. A hollow knock answers a low metal footfall. The second bar groups eighth notes in threes, then a pair. The stone anticipates the beat by two ticks. The wood follows by one or two. The rhythm tightens as the engine gains power. The hook takes the downbeat of bar four. The score is silent from pair 404,400 up to pair 519,600, including the gate's entire decay. A single water drop answers the release. The last bar leaves 0.95 seconds of wind and water alone.
 
 Each row describes one cut from a prepared take. The mix start is `tick × 200 - lead`. The peak at `source start + lead` lands on the tick. Each fade in lasts 480 pairs. All levels are linear gains before panning.
 

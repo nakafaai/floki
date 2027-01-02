@@ -34,7 +34,7 @@ jq '{preflight,status,publication_authorized,plan_sha256,holds}' "$work/plan.jso
 
 The example creates the exact eight-file payload. The executable is stored as `floki` on every platform. Its header must identify a supported Windows, Linux or Apple binary. All other staged bytes must match their Git blobs. Both Floki licenses and the lock also have source-policy pins. The checker regenerates all three Pure Blood built-in recipes directly in memory (`verified_assets == 3`), checks redistribution rights and compares each rights digest with the staged distribution record (`docs/provenance.md`). An extra file, legacy `examples/` directory, SDK, hidden file, link or unlisted entry fails the inventory.
 
-The [SBOM](../pkg/cli/candidate_package.blood) lists file lengths and SHA-256 values, workspace manifests and guides, the zero-adapter Pure Blood boundary (`adapters: []`), and all [locked Blood records](../package.lock), including the audio and math packages and the private Companion dependencies. Blood inherits `walk` and `git.config` from the exact watch commit. Their `git_ref` is null, preserving the absence of a separate tag in the lock. Only `verify` carries `test_only: true`. Keep the SBOM next to the payload under `evidence/`. The artifact digest covers the compact Blood JSON encoding of this SBOM without a line ending. The plan digest also binds the revision, complete listing and adapter comparison plan. The same bytes must produce the same plan on a second machine. Re-run the command there with a trusted CLI.
+The [SBOM](../pkg/cli/candidate/bundle.blood) lists file lengths and SHA-256 values, workspace manifests and guides, the zero-adapter Pure Blood boundary (`adapters: []`), and all [locked Blood records](../package.lock), including the audio and math packages and the private Companion dependencies. Blood inherits `walk` and `git.config` from the exact watch commit. Their `git_ref` is null, preserving the absence of a separate tag in the lock. Only `verify` carries `test_only: true`. Keep the SBOM next to the payload under `evidence/`. The artifact digest covers the compact Blood JSON encoding of this SBOM without a line ending. The plan digest also binds the revision, complete listing and adapter comparison plan. The same bytes must produce the same plan on a second machine. Re-run the command there with a trusted CLI.
 
 The host supplies Git and the build process. A plan alone cannot authenticate a listing, prove a clean checkout, grant rights for other assets or establish that a device ran. The license field covers Floki. Review dependency and runtime notices separately before any distribution. Keep the approved ledger and review pins outside the package. Never promote a digest reported by an untrusted collector into a review pin.
 
@@ -48,7 +48,7 @@ Obtain the review index and its SHA-256 through separate trusted channels. Keep 
   --reviewed-sha256 "$REVIEW_SHA256"
 ```
 
-The [review index](../pkg/cli/candidate_evidence.blood) is a strict JSON object. Set `version` to 1. Use lowercase SHA-256 for file pins and full lowercase 40-digit Git revisions. The collector cannot add approval fields. The following entries are mandatory.
+The [review index](../pkg/cli/candidate/evidence.blood) is a strict JSON object. Set `version` to 1. Use lowercase SHA-256 for file pins and full lowercase 40-digit Git revisions. The collector cannot add approval fields. The following entries are mandatory.
 
 | Index field | What the independent reviewer pins |
 | --- | --- |
@@ -59,7 +59,7 @@ The [review index](../pkg/cli/candidate_evidence.blood) is a strict JSON object.
 | `frame_v1_sha256` | SHA-256 of the original 32-byte frame v1 capture retained as evidence. |
 | `proofs` | Four ordered objects with `slice`, `plan_sha256`, `review_sha256` and `evidence_sha256`. Every digest must be distinct across these objects. |
 
-For a Pure Blood candidate, omit `parity_reference_sha256` and `parity_candidate_sha256`. The [auditor](../pkg/cli/candidate.blood) reports `native.parity/parity.unexpected` if either field carries a digest for a retired adapter. Keep current device measurements in the four recorded proofs below.
+For a Pure Blood candidate, omit `parity_reference_sha256` and `parity_candidate_sha256`. The [auditor](../pkg/cli/candidate/command.blood) reports `native.parity/parity.unexpected` if either field carries a digest for a retired adapter. Keep current device measurements in the four recorded proofs below.
 
 ### Build and rollback files
 
@@ -72,7 +72,7 @@ Keep precisely the following entries and the four device directories in `evidenc
 | `rollback-tree.txt`, `rollback-build.json`, `rollback/`, `restored/` | The old listing and build match the reviewed revision. Reopen the previous payload and the restored installation separately. Each must match the pinned old artifact and binary, including all guides, licenses and assets. |
 | `frame-v1.bin`, `frame-v2.bin`, `restored-v1.bin` | The original 32-byte capture and restored copy remain reviewed evidence. The current [frame codec](../pkg/core/frame_v2.blood) accepts only canonical 48-byte v2 records and must reject `frame-v1.bin` without conversion. The reviewer checks that `frame-v2.bin` round-trips and preserves the original width, height, frame, time and seed with no feature bits or view ID. The restored 32 bytes must match the original. |
 
-Keep historical `parity-reference.json` and `parity-candidate.json` files outside `evidence/`. The [inventory check](../pkg/cli/candidate_package.blood) rejects either extra file before reading any device proof.
+Keep historical `parity-reference.json` and `parity-candidate.json` files outside `evidence/`. The [inventory check](../pkg/cli/candidate/bundle.blood) rejects either extra file before reading any device proof.
 
 Both build receipts use `version` 1, `source_revision`, `listing_sha256`, `lock_sha256`, `binary_sha256`, `log_sha256`, `compiler`, `store_vintage`, `status_porcelain`, `command` and `exit_code`. Capture a clean `git status --porcelain=v1 --untracked-files=all` before building. Its output must be empty. Use Blood `0.0.30` and the [CI store vintage](../.github/workflows/ci.yml) `0a10e4f809e611dba4c323af17cec0fd48832b11ae129af8ae524d4661b55787`. After a successful frozen check, run `blood --frozen --read-only-store build floki_cli.main` and record that exact command, the actual log and exit code 0. A development CLI can inventory a stage. Internal review requires the pinned release build.
 
@@ -93,6 +93,6 @@ All four plans require `Recorded` origin. Arm A must match the independently pin
 
 Reads are bounded. The listing and general logs are each limited to 4 MiB, each executable to 128 MiB, the SBOM and staged text files to 1 MiB, build receipts and the index to 16 KiB, and each independent evidence file to 64 MiB. ABBA plans, general observations and reviews retain their limits of 16 KiB, 12 MiB and 2 KiB. Keep directory ancestors stable throughout the check.
 
-For `GameRuntime`, the [reader](../pkg/cli/candidate_evidence.blood) derives the [run limit](benchmark.md) from the pinned presentation count. The 4 MiB log limit can grow only when the decoded workload, sample count and complete interactive span sequence match the plan. In that case allow up to 1,536 bytes plus 432 bytes per presentation if larger. Keep the original trace and its digest. Truncating a log invalidates its review.
+For `GameRuntime`, the [reader](../pkg/cli/candidate/evidence.blood) derives the [run limit](benchmark.md) from the pinned presentation count. The 4 MiB log limit can grow only when the decoded workload, sample count and complete interactive span sequence match the plan. In that case allow up to 1,536 bytes plus 432 bytes per presentation if larger. Keep the original trace and its digest. Truncating a log invalidates its review.
 
 The [comparison fixtures](../pkg/verify/abba/desktop_tests.blood) bound maximum-width counters and full-size trace storage, reaching 3,392,767 bytes at 10,800 frames and 14,007,512 bytes at 32,768 frames. These sizes describe test data only. They provide no timing or display evidence.

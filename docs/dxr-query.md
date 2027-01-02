@@ -67,7 +67,7 @@ The report includes the adapter index, PCI IDs, both LUID halves, tier and shade
 
 ## CLI example
 
-Build the [CLI](../pkg/cli/README.md) with Blood 0.0.30. Start PowerShell 7 in an empty directory with `floki`, `slangc` and `dxv` available. The [query plan](../pkg/cli/ray_files.blood) uses the same source as [Vulkan](vulkan-query.md). The host checks the emitted source, reflection and compiled program before dispatch.
+Build the [CLI](../pkg/cli/README.md) with Blood 0.0.30. Start PowerShell 7 in an empty directory with `floki`, `slangc` and `dxv` available. The [query plan](../pkg/cli/ray/files.blood) uses the same source as [Vulkan](vulkan-query.md). The host checks the emitted source, reflection and compiled program before dispatch.
 
 ```powershell
 $plan = floki shader-plan query dxil | ConvertFrom-Json
@@ -82,7 +82,7 @@ floki shader-audit query dxil .
 if ($LASTEXITCODE -ne 0) { throw "Query audit failed" }
 ```
 
-The [device command](../pkg/cli/ray_dxr.blood) submits the four calibration frames in order, one query per frame. It checks adapter identity, fence completion and the shader receipt across calls. It writes one JSON record only after the last frame passes.
+The [device command](../pkg/cli/ray/dxr.blood) submits the four calibration frames in order, one query per frame. It checks adapter identity, fence completion and the shader receipt across calls. It writes one JSON record only after the last frame passes.
 
 ## CPU checks and hardware limits
 

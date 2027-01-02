@@ -32,7 +32,7 @@ Use a private empty directory. Verify the source hash before decoding. The follo
 ffmpeg -nostdin -n -v error -xerror -threads 1 -i rain.mp3 -map 0:a:0 -vn -af "aresample=48000:ochl=stereo:osf=flt,atrim=start_sample=308000:end_sample=692000" -ac 2 -ar 48000 -c:a pcm_f32le -f f32le leaves.f32
 ```
 
-The cuts contain interleaved little-endian float32 L/R pairs without headers or gain changes. Each file has exactly eight bytes per pair. A different decoder, resampler, build or source revision may change a digest. If that happens, use the matching audio pack or investigate the mismatch before accepting new bytes. The [input checks](../pkg/cli/rainlight_recordings.blood) reject missing, oversized, truncated and changed files.
+The cuts contain interleaved little-endian float32 L/R pairs without headers or gain changes. Each file has exactly eight bytes per pair. A different decoder, resampler, build or source revision may change a digest. If that happens, use the matching audio pack or investigate the mismatch before accepting new bytes. The [input checks](../pkg/cli/rainlight/recordings.blood) reject missing, oversized, truncated and changed files.
 
 | File | First pair | End | Cut SHA-256 |
 | --- | ---: | ---: | --- |

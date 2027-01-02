@@ -6,7 +6,7 @@ The writer and [decode audit](../pkg/verify/mux/audit.blood) are pure Blood. The
 
 ## Consume a paired encoder report
 
-On Windows, a Blood host calls [`floki_cli.mux_windows`](../pkg/cli/mux_pair.blood) with the original request, the successful report and two `MovieMix` values in stream order. Inside `pkg/cli`, the package-private `mux_apple` helper applies the same checks to an Apple encoder report for in-package tests; it is not exported to other Blood packages. Move the report and both mixes into the call. For a complete take use the default origins and supply the 48 kHz stereo `Pcm`. For an edit, carry the absolute frame and sample coordinates from the timeline. Set `file_limit` on each mix for the complete file, including its tables and audio.
+On Windows, a Blood host calls [`floki_cli.mux_windows`](../pkg/cli/io/mux_pair.blood) with the original request, the successful report and two `MovieMix` values in stream order. Inside `pkg/cli`, the package-private `mux_apple` helper applies the same checks to an Apple encoder report for in-package tests; it is not exported to other Blood packages. Move the report and both mixes into the call. For a complete take use the default origins and supply the 48 kHz stereo `Pcm`. For an edit, carry the absolute frame and sample coordinates from the timeline. Set `file_limit` on each mix for the complete file, including its tables and audio.
 
 On Windows, the [paired encoder diagnostic](nvenc.md#check-a-movie-pair) exercises this path with two test patterns, different codecs and exact stereo markers. It writes the movies and returns the digests of the verified files.
 

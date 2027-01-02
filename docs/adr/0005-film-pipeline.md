@@ -23,7 +23,7 @@ The owner wants Floki to be a film pipeline that is as simple as writing a film 
 
 ## Consequences
 
-- `pkg/film` is added to `workspace.blood`, `pkg/cli/dag.blood`, `pkg/cli/dag_tests.blood`, `pkg/cli/source_audit.blood`, `pkg/cli/source_audit_tests.blood`, `pkg/cli/candidate_tests.blood`, `.github/workflows/ci.yml`, and the current package counts in the guides.
+- `pkg/film` is added to `workspace.blood`, `pkg/cli/dag.blood`, `pkg/cli/dag_tests.blood`, `pkg/cli/source_audit.blood`, `pkg/cli/source_audit_tests.blood`, `pkg/cli/candidate/command_tests.blood`, `.github/workflows/ci.yml`, and the current package counts in the guides.
 - Existing film demos continue to run unchanged until extraction. A later PR removes only duplicated code, with 0 LSB regression evidence.
 - `floki film check` is CPU-only and deterministic. Rendering and delivery remain explicit device commands.
 - A film cannot be selected through string paths from untrusted input; the film binary owns its scenes and the plan pins inputs.

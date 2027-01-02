@@ -46,7 +46,7 @@ The transcripts below cover the three longer films with sound.
 | 0:09 | The percussion drops away. A latch snaps and the load comes off the line. The tug's searchlight cuts through the mist to the other wheelhouse. |
 | 0:10 to 0:18 | The engine eases. The boats separate as the sea rises between them. The knocks return above a wash of water. |
 
-At frame 270, the same recorded tick drives the hook, relay and mechanical accents. The [camera](../pkg/cli/showcase_beacon.blood) samples the two hulls and their crews four times per exposure. The [wake](../pkg/cli/showcase_beacon_water.blood) uses the recent motion of each hull.
+At frame 270, the same recorded tick drives the hook, relay and mechanical accents. The [camera](../pkg/cli/showcase/beacon/scene.blood) samples the two hulls and their crews four times per exposure. The [wake](../pkg/cli/showcase/beacon/water.blood) uses the recent motion of each hull.
 
 ## Load and Release
 
@@ -61,7 +61,7 @@ At frame 270, the same recorded tick drives the hook, relay and mechanical accen
 | 0:16 | R07 | A weight breaks the span between two supports. The sound of falling debris follows the first break. | 28 |
 | 0:20 | E03 | A fan of drops crosses the light. The camera descends to the first bounces as the spray scatters across the deck. | 80 |
 
-The [six simulations](../pkg/cli/showcase_contacts.blood) supply 960 consecutive states per shot. Multiply the local tick by 200 to find the corresponding stereo pair within that shot. The edit uses the **first load** on the fender. The separate [benchmark](benchmarks.md) measures its later rebound. The [camera](../pkg/cli/showcase_solver.blood) reconstructs the motion from rest and checks the states between shutter samples, even when resuming in the middle of a shot.
+The [six simulations](../pkg/cli/showcase/physics/contacts.blood) supply 960 consecutive states per shot. Multiply the local tick by 200 to find the corresponding stereo pair within that shot. The edit uses the **first load** on the fender. The separate [benchmark](benchmarks.md) measures its later rebound. The [camera](../pkg/cli/showcase/physics/solver.blood) reconstructs the motion from rest and checks the states between shutter samples, even when resuming in the middle of a shot.
 
 ## Seven Ways Through the Harbor
 
@@ -69,13 +69,13 @@ The [six simulations](../pkg/cli/showcase_contacts.blood) supply 960 consecutive
 
 | Time | Recording | Picture and sound |
 | --- | --- | --- |
-| 0:00 | [First-person horror](../pkg/cli/proof_harbor.blood) | A flashlight searches a flooded motel lobby. A latch clicks and the glazed door rises as the TV flickers. |
-| 0:05 | [Action RPG](../pkg/cli/proof_warden.blood) | The masked courier ducks the travelling weight and strikes the spring ferry’s brake. A metal hit, a key and the sound of the winch mark the route across. |
-| 0:10 | [Metroidvania](../pkg/cli/proof_aqueduct.blood) | A runner finds the boots, vaults a moving gate, lights the beacon and returns. Knocks mark the landings. |
-| 0:15 | [Strategy](../pkg/cli/proof_delta.blood) | A bridge closes. The workforce changes course and construction starts on the far side. A chain pulls against the wind. |
-| 0:20 | [Vehicles and flight](../pkg/cli/proof_convoy.blood) | A trainer takes off and banks over a glacial reservoir to meet its escort. The propeller rises above the wind. |
-| 0:25 | [Co-op](../pkg/cli/proof_relay.blood) | Two operators hold separate controls. Two clicks engage the lock. The launch passes before the barrier closes. |
-| 0:30 | [Cinema](../pkg/cli/proof_beacon.blood) | The camera returns to the tow. The chain and latch meet the searchlight at 0:32.500. |
+| 0:00 | [First-person horror](../pkg/cli/proof/harbor.blood) | A flashlight searches a flooded motel lobby. A latch clicks and the glazed door rises as the TV flickers. |
+| 0:05 | [Action RPG](../pkg/cli/proof/warden.blood) | The masked courier ducks the travelling weight and strikes the spring ferry’s brake. A metal hit, a key and the sound of the winch mark the route across. |
+| 0:10 | [Metroidvania](../pkg/cli/proof/aqueduct.blood) | A runner finds the boots, vaults a moving gate, lights the beacon and returns. Knocks mark the landings. |
+| 0:15 | [Strategy](../pkg/cli/proof/delta.blood) | A bridge closes. The workforce changes course and construction starts on the far side. A chain pulls against the wind. |
+| 0:20 | [Vehicles and flight](../pkg/cli/proof/convoy.blood) | A trainer takes off and banks over a glacial reservoir to meet its escort. The propeller rises above the wind. |
+| 0:25 | [Co-op](../pkg/cli/proof/relay.blood) | Two operators hold separate controls. Two clicks engage the lock. The launch passes before the barrier closes. |
+| 0:30 | [Cinema](../pkg/cli/proof/beacon.blood) | The camera returns to the tow. The chain and latch meet the searchlight at 0:32.500. |
 
 The two co-op cameras observe the same time from opposite controls. The final chapter uses frames 195 through 344 of the rescue recording. Frame 975 of this film and frame 270 of *The Last Signal* therefore describe the same release.
 

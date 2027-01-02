@@ -12,7 +12,7 @@ Use the [Windows probe](windows-probe.md) to choose the DXGI adapter. Run the [C
 .\floki.exe device-encode nvenc pair --enable-hardware 0
 ```
 
-The [diagnostic](../pkg/cli/device_encode.blood) feeds two moving patterns through separate four-slot rings. It passes both drained streams to the [MOV writer](mux.md), rereads the files and verifies every byte before printing the receipt. Keep the two SHA-256 values in stream order. Compare them with the stored files, then use an independent software decoder through the end of each track.
+The [diagnostic](../pkg/cli/device/encode.blood) feeds two moving patterns through separate four-slot rings. It passes both drained streams to the [MOV writer](mux.md), rereads the files and verifies every byte before printing the receipt. Keep the two SHA-256 values in stream order. Compare them with the stored files, then use an independent software decoder through the end of each track.
 
 | Stream | File | Picture | Counter |
 | --- | --- | --- | --- |

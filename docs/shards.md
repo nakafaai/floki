@@ -1,6 +1,6 @@
 # Shard two cameras over a frozen timeline
 
-The package-private `ShardRun` helpers in [shard.blood](../pkg/cli/shard.blood) split one timeline across workers inside `floki_cli`. They serve in-package code and tests; external Blood packages cannot call them. A lease owns a half-open frame range, both camera records for every frame and one shared sample interval. A worker can read earlier poses for motion history. It must leave those frames out of its result.
+The package-private `ShardRun` helpers in [shard.blood](../pkg/cli/shard/core.blood) split one timeline across workers inside `floki_cli`. They serve in-package code and tests; external Blood packages cannot call them. A lease owns a half-open frame range, both camera records for every frame and one shared sample interval. A worker can read earlier poses for motion history. It must leave those frames out of its result.
 
 The layer is in memory inside `floki_cli`. A single coordinator serializes writes. The host supplies worker identities, transport, storage and monotonic time. The helpers make no network, device or media calls.
 
@@ -65,17 +65,17 @@ The range key binds content, revision, seed, reduced frame rate, timeline origin
 
 ## Dispatch and verify
 
-1. Choose a fresh job ID. Use the [planner limits](../pkg/cli/planner.blood) to bound concurrent reservations, attempts, frames, encoded output bytes, dispatch spacing and retry delays. Use `serial: false`, the default.
+1. Choose a fresh job ID. Use the [planner limits](../pkg/cli/planner/core.blood) to bound concurrent reservations, attempts, frames, encoded output bytes, dispatch spacing and retry delays. Use `serial: false`, the default.
 2. Select the owner with `shard_run_worker(run, index, attempt)`. Attempts start at one. The first owner is the worker at `index % worker_count`. Each retry advances one position, wrapping at the end. Call `shard_run_claim` with the authenticated worker ID. Save the checkpoint before handing out a lease. `shard_run_renew` replaces the old ticket. `shard_run_release` or reaching the exclusive expiry ends its authority.
 3. Build the camera pair for each absolute frame in increasing order. Use `shard_run_cut(run, f)` and `shard_run_cut(run, f + 1)` for the two state identities and for the 240 Hz tick and 48 kHz sample boundaries. Both clocks project directly from the absolute [frame rate](../pkg/core/clock.blood). Keep the camera order fixed and both byte records nonempty.
 4. Check the producer's observations before calling `shard_run_submit`. It validates the ticket, range key, frame count, both state anchors, three clocks and camera IDs. A byte-identical retry of a live ticket returns `.Duplicate`. A different well-formed result on that ticket returns `.Quarantined` and preserves the first proof. Expired and revoked tickets fail even when the worker ID is reused.
-5. Read `planner_outputs(shard_run_planner(run))` and pass the ordered proofs to `shard_run_assemble`. Missing, reordered, repeated or disputed ranges block assembly. The [cache checks](../pkg/cli/shard_cache.blood) revalidate every object against its proof. For a reference run, pass an independently computed `Vec<ShardFrame>` to `shard_run_verify_serial`. It checks exact equality and returns the SHA-256 of the canonical typed frame sequence. Scheduling metadata stays out of that comparison.
+5. Read `planner_outputs(shard_run_planner(run))` and pass the ordered proofs to `shard_run_assemble`. Missing, reordered, repeated or disputed ranges block assembly. The [cache checks](../pkg/cli/shard/cache.blood) revalidate every object against its proof. For a reference run, pass an independently computed `Vec<ShardFrame>` to `shard_run_verify_serial`. It checks exact equality and returns the SHA-256 of the canonical typed frame sequence. Scheduling metadata stays out of that comparison.
 
 ## Recover after interruption
 
 Keep each `ShardChunk` under its proof's `output_sha256`. Persist exactly `std.json.encode(chunk)`. The next-state proof covers the encoded closing `ShardCut`. Use small records such as numeric observations or references to immutable objects. Bound incoming message sizes before decoding. Validate external objects separately when a record contains a reference.
 
-Persist new objects before acknowledging their checkpoint. Keep the trusted spec, frozen inputs, minimum committed generation and monotonic time outside the [versioned planner checkpoint](../pkg/cli/planner_checkpoint.blood). The host must prevent concurrent writers and rollback. On restart call `shard_run_recover(spec, manifest, bytes, min_generation, now_ns)`. It checks the stored roster assignments and closing states, preserves prior charges and revokes pre-crash leases. Save its new generation before dispatching.
+Persist new objects before acknowledging their checkpoint. Keep the trusted spec, frozen inputs, minimum committed generation and monotonic time outside the [versioned planner checkpoint](../pkg/cli/planner/checkpoint.blood). The host must prevent concurrent writers and rollback. On restart call `shard_run_recover(spec, manifest, bytes, min_generation, now_ns)`. It checks the stored roster assignments and closing states, preserves prior charges and revokes pre-crash leases. Save its new generation before dispatching.
 
 Call `shard_run_reconcile(run, cache)` for one status per slot in ascending order.
 
@@ -93,11 +93,11 @@ If a repair cannot reproduce the accepted object, the existing run remains incom
 Use Blood 0.0.30 and the workspace lock. After fetching dependencies, run the focused tests from the workspace root.
 
 ```sh
-blood --frozen test pkg/cli/shard_tests.blood pkg/cli/shard_leases_tests.blood pkg/cli/shard_cache_tests.blood pkg/cli/shard_recovery_tests.blood pkg/cli/shard_station_tests.blood --engine vm --timeout 180
+blood --frozen test pkg/cli/shard/core_tests.blood pkg/cli/shard/leases_tests.blood pkg/cli/shard/cache_tests.blood pkg/cli/shard/recovery_tests.blood pkg/cli/shard/station_tests.blood --engine vm --timeout 180
 ```
 
-The [Kestrel test](../pkg/cli/shard_station_tests.blood) compares all 240 frames against a sequential pass over solved body states, both optical samples and each sample interval. Frame 120 begins at tick 960 and sample 192000. The [integer trajectory test](../pkg/cli/shard_tests.blood) checks a second 300-frame clock with a change at frame 210, tick 1680 and sample 336000. It also checks a nonzero 30000/1001 fps interval across every possible partition count for 17 frames.
+The [Kestrel test](../pkg/cli/shard/station_tests.blood) compares all 240 frames against a sequential pass over solved body states, both optical samples and each sample interval. Frame 120 begins at tick 960 and sample 192000. The [integer trajectory test](../pkg/cli/shard/core_tests.blood) checks a second 300-frame clock with a change at frame 210, tick 1680 and sample 336000. It also checks a nonzero 30000/1001 fps interval across every possible partition count for 17 frames.
 
-The [After Rain test](../pkg/cli/shard_rain_tests.blood) uses the actual 300-frame take. It checks both camera projections, the reset of motion history at the shot change and all 480000 pairs of the continuous Foley mix. It rejects a previous-shot donor at the cut. Run it natively with `blood --frozen test pkg/cli/shard_rain_tests.blood --engine native --timeout 90`.
+The [After Rain test](../pkg/cli/shard/rain_tests.blood) uses the actual 300-frame take. It checks both camera projections, the reset of motion history at the shot change and all 480000 pairs of the continuous Foley mix. It rejects a previous-shot donor at the cut. Run it natively with `blood --frozen test pkg/cli/shard/rain_tests.blood --engine native --timeout 90`.
 
 These tests use local CPU data. They establish no network throughput, physical host coordination, device parity or rendered image and sound quality.

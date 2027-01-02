@@ -6,7 +6,7 @@ The offline path needs no graphics device. A successful build, CPU callback test
 
 ## Emit and verify offline
 
-Build the [CLI](../pkg/cli/README.md) with Blood 0.0.30 and the locked dependencies. Start PowerShell 7 in a fresh directory with `floki` and `slangc` available. The [query plan](../pkg/cli/ray_files.blood) uses precise floating point, row-major layout, SPIR-V 1.6, the ray query capability and downstream validation.
+Build the [CLI](../pkg/cli/README.md) with Blood 0.0.30 and the locked dependencies. Start PowerShell 7 in a fresh directory with `floki` and `slangc` available. The [query plan](../pkg/cli/ray/files.blood) uses precise floating point, row-major layout, SPIR-V 1.6, the ray query capability and downstream validation.
 
 ```powershell
 $plan = floki shader-plan query spirv | ConvertFrom-Json
@@ -63,7 +63,7 @@ The bridge permits 1 to 65,536 samples, up to 256 draws, at most 262,144 draw-sa
 
 ## Explicit device dispatch
 
-The [CLI diagnostic](../pkg/cli/ray_command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX`. Supply the verified build directory and the zero-based Vulkan adapter ordinal. It tests the four calibration frames and returns the shader receipt and full query report in one JSON object. The index must be below 256.
+The [CLI diagnostic](../pkg/cli/ray/command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX`. Supply the verified build directory and the zero-based Vulkan adapter ordinal. It tests the four calibration frames and returns the shader receipt and full query report in one JSON object. The index must be below 256.
 
 Use a disposable process on Windows x64 only with explicit permission for a specific adapter. `QueryOptions {}` returns `Driver { error: Disabled }` before reading inputs or loading a DLL. The host can call `options.validate()?` before opening files. A separately authorized path must supply `allow_hardware: true` and `adapter_index: .Some(ordinal)`. An absent, unavailable or unsuitable ordinal cannot silently select another device. The default fence timeout is five seconds and the permitted range is 1 through 60,000,000,000 nanoseconds.
 

@@ -4,7 +4,7 @@ The forge turns a closed mesh and a baked surface into GLB and PNG files. The br
 
 A tool request is a proposed operation. A local receipt describes the supplied bytes or observations. Only an authorized operator in Studio can establish import fidelity, permissions, playback, replication and recovery. Stop at the asset bundle when a session, right or isolated place is missing.
 
-For one copy, start with [access evidence](#record-access-and-read-the-copy), then [stage and recover](#stage-review-and-recover). For a paired rehearsal, read [the evidence checklist](#compare-two-independent-copies) before collecting anything. The [command router](../pkg/cli/studio_bridge.blood) accepts the same UTF-8 data as the public Blood functions. The asset and bridge records reject unknown fields. Keep the tool wrapper and private operator notes separate from each record.
+For one copy, start with [access evidence](#record-access-and-read-the-copy), then [stage and recover](#stage-review-and-recover). For a paired rehearsal, read [the evidence checklist](#compare-two-independent-copies) before collecting anything. The [command router](../pkg/cli/studio/bridge.blood) accepts the same UTF-8 data as the public Blood functions. The asset and bridge records reject unknown fields. Keep the tool wrapper and private operator notes separate from each record.
 
 Use a private working directory with trusted parents. Inputs must be regular files with one link, at most 64 MiB per JSON record. The exporter rejects a linked destination directory or file and checks the length and identity of each file when reading it back. Keep the directory free of concurrent writers.
 
@@ -100,7 +100,7 @@ Create a denied-by-default form with `floki studio access target.json > access.j
 | `inspection_sha256` | SHA-256 of the matching identity, inspection and source evidence |
 | `assets` | One record per distinct mesh, image and animation URI. Include **both** animation IDs so rollback remains possible |
 
-Each [asset record](../pkg/cli/studio_bridge_access.blood) contains `uri` (`rbxassetid://` plus a canonical positive decimal ID), `kind` (`Mesh`, `Image` or `Animation`), `creator_type`, `creator_id`, `moderation`, `allowed`, `source_sha256` and `rights_sha256`. For forward operations require the selected place owner as creator, `Approved` moderation and `allowed: true` for this experience.
+Each [asset record](../pkg/cli/studio/access.blood) contains `uri` (`rbxassetid://` plus a canonical positive decimal ID), `kind` (`Mesh`, `Image` or `Animation`), `creator_type`, `creator_id`, `moderation`, `allowed`, `source_sha256` and `rights_sha256`. For forward operations require the selected place owner as creator, `Approved` moderation and `allowed: true` for this experience.
 
 Match the source hash to the GLB or PNG. Hash the separate record of creator authorization and license terms for `rights_sha256`. Keep this identity stable across the two copies. For the animation use the source gesture GLB and retain the retargeting and marker edits in the private import record. Include current experience grants and moderation decisions in the permission evidence. Keep inspection and permission evidence distinct. Use 64 lowercase hexadecimal digits per SHA-256. A repeated single digit is an invalid placeholder.
 
@@ -190,7 +190,7 @@ Use two independently approved sandbox places under the same creator. Each needs
 
 ### Collect a record for each place
 
-Use the fields of [`StudioCopyEvidence`](../pkg/cli/studio_bridge_acceptance.blood) as JSON object keys. Embed decoded records, without file paths or tool envelopes. Keep raw private logs separately. The [CPU fixture](../pkg/cli/studio_bridge_acceptance_tests.blood) constructs synthetic observations for testing this format.
+Use the fields of [`StudioCopyEvidence`](../pkg/cli/studio/acceptance.blood) as JSON object keys. Embed decoded records, without file paths or tool envelopes. Keep raw private logs separately. The [CPU fixture](../pkg/cli/studio/acceptance_tests.blood) constructs synthetic observations for testing this format.
 
 | Fields | Evidence to embed |
 | --- | --- |
@@ -199,7 +199,7 @@ Use the fields of [`StudioCopyEvidence`](../pkg/cli/studio_bridge_acceptance.blo
 | `interrupted`, `compensated` | Ordered partial write with the original revision, correct pending token and at least one but fewer than all changes, followed by a read after reversing just that prefix |
 | `applied`, `repeated` | Independent Edit snapshots after retrying the original journal and after checking the identical proposal again. A repeated plan contains no edits. Store the snapshot in `repeated` |
 | `active` | Both complete generated scripts read back in Edit |
-| `keyboard`, `touch` | Separate [profile runs](../pkg/cli/studio_bridge_profiles.blood) against this applied revision |
+| `keyboard`, `touch` | Separate [profile runs](../pkg/cli/studio/profiles.blood) against this applied revision |
 | `stopped`, `recovery` | Fresh Edit snapshot after both play sessions stop and refreshed Edit rights for recovery |
 | `restored`, `restored_sources` | Final scene and both inactive scripts after undo. Preserve the user's shadow edit |
 | `persistence` | Operator audit of the optional local backup, uploads, publications and activations |
@@ -217,7 +217,7 @@ For each run, capture exactly two players. Keep the primary player's viewport an
 
 The verifier regenerates the canonical Forge sources, stages the proposal again, compares the readbacks, checks the retry and verifies the final rollback. The two `content_sha256` values cover matching logical slots, region, rig and owner property. The `assets_sha256` values cover the sorted approved inventories. Each `applied` and `restored` receipt retains its own target-specific state digest. Expect `repeat_changes` of zero and `rollback_changes` equal to the original change count.
 
-The [local controls](../pkg/cli/studio_bridge_controls.blood) work on copies of the input. A conflict at M03 must reject the entire batch. Retaining the owner's M03 edit must leave only a material change to M01 and a move of M02. Inspect `conflict_control` for the blocked field and resolved edits. Loss of the replacement clip's grant and pending moderation must each block forward use while permitting removal. The controls do not change real permissions. The `retired_clip` field reports the actual supplied recovery record.
+The [local controls](../pkg/cli/studio/controls.blood) work on copies of the input. A conflict at M03 must reject the entire batch. Retaining the owner's M03 edit must leave only a material change to M01 and a move of M02. Inspect `conflict_control` for the blocked field and resolved edits. Loss of the replacement clip's grant and pending moderation must each block forward use while permitting removal. The controls do not change real permissions. The `retired_clip` field reports the actual supplied recovery record.
 
 ### Keep local saves and publication separate
 
@@ -229,4 +229,4 @@ Use this record when no persistence action was taken.
 
 For a separately authorized local backup, record its digest in `local_save_sha256`. The other three counts must remain zero. The result reports the supplied audit for each place. The command never opens the backup, proposes a save or issues a release decision.
 
-For a focused CPU check from the workspace root, run `blood --frozen test pkg/cli/studio_bridge_acceptance_tests.blood pkg/cli/studio_bridge_profiles_tests.blood pkg/cli/studio_bridge_controls_tests.blood pkg/cli/studio_bridge_recovery_tests.blood --engine native --dev`. The tests use generated records and an in-memory filesystem.
+For a focused CPU check from the workspace root, run `blood --frozen test pkg/cli/studio/acceptance_tests.blood pkg/cli/studio/profiles_tests.blood pkg/cli/studio/controls_tests.blood pkg/cli/studio/recovery_tests.blood --engine native --dev`. The tests use generated records and an in-memory filesystem.

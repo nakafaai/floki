@@ -119,7 +119,7 @@ blood pkg fetch
 blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
 blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood pkg/gpu/vk_frame_identity_tests.blood pkg/gpu/vk_frame_growth_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk_frame_command_tests.blood pkg/cli/vk_frame_archive_tests.blood --engine native
+blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk/frame_command_tests.blood pkg/cli/vk/frame_archive_tests.blood --engine native
 ```
 
 On Windows the [native callback tests](../pkg/gpu/vk_frame_native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
@@ -151,7 +151,7 @@ floki vk-frame inputs barriers barriers.vfi
 floki vk-frame decode barriers barriers.vfi reference-raw decoded
 ```
 
-The [file writer](../pkg/cli/vk_frame_output.blood) preserves the actual little-endian v1 arguments before any host normalization. The four-byte signature is ASCII `VFI1`. Each subsequent record starts with four u32 words giving the record length including this header, method (0 default, 1 scene, 2 lit), object count and explicit lamp count. Then come the 32-byte packet and all 32-byte objects. Methods 1 and 2 add one 176-byte camera and one 96-byte surface per object. Method 2 also appends its 48-byte lamps. No padding or trailing data is permitted. Frame order is file order. The [case manifest](vulkan-frame-cases.md) lists the expected digests.
+The [file writer](../pkg/cli/vk/frame_output.blood) preserves the actual little-endian v1 arguments before any host normalization. The four-byte signature is ASCII `VFI1`. Each subsequent record starts with four u32 words giving the record length including this header, method (0 default, 1 scene, 2 lit), object count and explicit lamp count. Then come the 32-byte packet and all 32-byte objects. Methods 1 and 2 add one 176-byte camera and one 96-byte surface per object. Method 2 also appends its 48-byte lamps. No padding or trailing data is permitted. Frame order is file order. The [case manifest](vulkan-frame-cases.md) lists the expected digests.
 
 ### Run a device calibration
 
@@ -161,11 +161,11 @@ Only run this command in a dedicated process with a reserved adapter. Replace `0
 floki vk-frame render barriers barriers.vfi shaders candidate --enable-hardware 0
 ```
 
-The [command](../pkg/cli/vk_frame_command.blood) checks the selected profile byte for byte and validates all compiler artifacts before opening Vulkan. It writes one `INDEX.rgba`, `INDEX.center` and `INDEX.png` per frame. The 16-byte centre record contains depth bits, object ID, blocked samples and ambient hits, in that order. The JSON report preserves the original packet words, shader identities, device, memory measurements, original layer words and SHA-256 digests.
+The [command](../pkg/cli/vk/frame_command.blood) checks the selected profile byte for byte and validates all compiler artifacts before opening Vulkan. It writes one `INDEX.rgba`, `INDEX.center` and `INDEX.png` per frame. The 16-byte centre record contains depth bits, object ID, blocked samples and ambient hits, in that order. The JSON report preserves the original packet words, shader identities, device, memory measurements, original layer words and SHA-256 digests.
 
 The [device record](../pkg/gpu/vk_frame_identity.blood) uses [VkPhysicalDeviceIDProperties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html). Compare the device and driver UUIDs as hexadecimal bytes in Vulkan order. The Windows LUID and node mask are present only when the driver marks them valid. The pipeline cache UUID does not identify a physical device. Keep these machine identifiers with the private capture.
 
-Run the [streaming command](../pkg/cli/vk_frame_stream.blood) separately to measure the same inputs on a renderer that starts with capacity for one object. Keep its output directory distinct.
+Run the [streaming command](../pkg/cli/vk/frame_stream.blood) separately to measure the same inputs on a renderer that starts with capacity for one object. Keep its output directory distinct.
 
 ```text
 floki vk-frame stream barriers barriers.vfi shaders stream-result --enable-hardware 0
@@ -177,7 +177,7 @@ All output paths reopen each PNG and compare the decoded pixels with every input
 
 ## Compare two saved captures offline
 
-Keep the original captures and device reports. Run `decode` once for each capture with the same profile and input file. A direct Vulkan capture supplies a complete set of 16-byte `INDEX.center` files. The Windows bridge supplies none. A partial set is invalid. The [archive reader](../pkg/cli/vk_frame_archive.blood) checks each stored PNG against its decoded pixels and preserves the exact centre words in `decoded.json`.
+Keep the original captures and device reports. Run `decode` once for each capture with the same profile and input file. A direct Vulkan capture supplies a complete set of 16-byte `INDEX.center` files. The Windows bridge supplies none. A partial set is invalid. The [archive reader](../pkg/cli/vk/frame_archive.blood) checks each stored PNG against its decoded pixels and preserves the exact centre words in `decoded.json`.
 
 ```text
 floki vk-frame decode barriers barriers.vfi reference-raw reference-decoded
@@ -187,7 +187,7 @@ floki vk-frame compare reference-decoded REF_SHA256 candidate-decoded NEW_SHA256
 
 Replace the two digest arguments with the independently recorded lowercase SHA-256 values of the corresponding `decoded.json` files. The two directories must be distinct and contain only those reports and their numbered PNGs. Append `--rgba-only` only when at least one archive has no centres. Two complete sets always require a diagnostic comparison.
 
-The [comparison](../pkg/cli/vk_frame_compare.blood) regenerates the input records, verifies both reports and decodes each numbered PNG again. It checks the complete packet, size, opaque alpha, PNG digest and decoded pixel digest before comparing bytes. It also checks that repeated calls with identical argument bytes reproduce the first result within each archive. The first different RGBA byte is a zero-based offset. The command prints a JSON comparison and exits nonzero for any difference. A rejected archive also exits nonzero. Even a match does not establish which device or program produced the files. Review each capture's provenance and independent decode separately.
+The [comparison](../pkg/cli/vk/frame_compare.blood) regenerates the input records, verifies both reports and decodes each numbered PNG again. It checks the complete packet, size, opaque alpha, PNG digest and decoded pixel digest before comparing bytes. It also checks that repeated calls with identical argument bytes reproduce the first result within each archive. The first different RGBA byte is a zero-based offset. The command prints a JSON comparison and exits nonzero for any difference. A rejected archive also exits nonzero. Even a match does not establish which device or program produced the files. Review each capture's provenance and independent decode separately.
 
 ## Archived comparison protocol (pre-retirement parity sign-off)
 
