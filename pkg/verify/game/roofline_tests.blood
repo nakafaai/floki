@@ -1,0 +1,201 @@
+namespace floki_verify
+
+priv fn roofline_label(w: GameBenchWorkload) -> str {
+    match w {
+        .Grid2D => "Grid2D",
+        .RoomDoor3D => "RoomDoor3D",
+        .Fleet32 => "Fleet32",
+        .AudioMix48k => "AudioMix48k",
+        .CookedAssetStream => "CookedAssetStream",
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_grid2d_step(mut state: Grid2DState, frame: u64, ticks: u64) -> [u8; 32] {
+    grid2d_step_frame(mut state, frame, ticks)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_room_step(mut state: RoomDoorState, frame: u64, ticks: u64) -> [u8; 32] {
+    room_step_frame(mut state, frame, ticks)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_fleet_step(mut state: Fleet32State, ticks: u64) -> [u8; 32] {
+    fleet_step_frame(mut state, ticks)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_audio_step(mut state: AudioMixState, ticks: u64) -> [u8; 32] {
+    audio_mix_step_frame(mut state, ticks)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_stream_step(page: CookedPage, mut decode_buf: Vec<u8>) -> [u8; 32] fails { floki_core.FlokiError } {
+    stream_page_frame(page, mut decode_buf)?
+}
+
+// Naive O(N^2) reference for Fleet32 verifying exact mathematical parity of the
+// NEON u8x16 + UDOT spatial bucket broadphase across arbitrary seeds and ticks.
+priv fn fleet_naive_reference(seed: u64, frames: u64, ticks: u64) -> [u8; 32] {
+    let pos: [u64; 32] = [0; 32]
+    for i in 0u64..32 { pos[i] = (i + seed) % 64 }
+    let pairs: u64 = 0
+    let close: u64 = 0
+    let out: [u8; 32] = [0; 32]
+    for _ in 0..frames {
+        for _ in 0..ticks {
+            for i in 0u64..32 {
+                let speed: u64 = if i < 16 { 1 } else { 2 }
+                pos[i] = (pos[i] + speed) % 64
+            }
+            for i in 0u64..32 {
+                for j in i + 1..32 {
+                    let a = pos[i]
+                    let b = pos[j]
+                    let d = if a >= b { a - b } else { b - a }
+                    if d <= 1 || d == 63 { close += 1 }
+                    pairs += 1
+                }
+            }
+        }
+        let buf = std.bytes.Bytes.with_capacity(280)
+        for i in 0u64..32 { buf.push_u64_le(pos[i]) }
+        buf.push_u64_le(pairs)
+        buf.push_u64_le(close)
+        out = std.hash.blake3(buf.view_of())
+    }
+    out
+}
+
+test "roofline models exact 240Hz/120Hz/60Hz physical bounds, bandwidth and cycles per entity" {
+    let host = HostHardwareProfile.apple_m3_pro()
+    let fleet_spec = game_bench_spec(.Fleet32)
+    let bound = HardwareBound.for_spec(fleet_spec, host)?
+    assert bound.tick_budget_240hz_ns == 4_166_667
+    assert bound.frame_budget_120hz_ns == 8_333_333
+    assert bound.frame_budget_60hz_ns == 16_666_667
+    assert bound.bytes_per_frame == 272 && bound.bytes_per_tick == 68
+    assert bound.entities_per_tick == 32
+    assert bound.max_hot_heap_allocs == 0 && bound.max_hot_buffer_copies == 0
+    assert bound.min_mem_time_per_frame_ps >= 1
+
+    let sample = GameBenchMetrics {
+        frame_count: 120,
+        first_frame_ns: 4_000,
+        p50_ns: 2_000,
+        p95_ns: 2_400,
+        p99_ns: 3_000,
+        max_ns: 4_500,
+        ram_bytes: 32_768,
+        vram_bytes: 0,
+        load_hitch_ns: 0,
+        edit_to_play_ns: 100_000,
+        hot_heap_allocs: 0,
+        hot_buffer_copies: 0,
+        bytes_per_frame: 272,
+    }
+    let rm = compute_roofline_metrics(sample, bound)?
+    assert rm.p50_per_tick_ns == 500
+    assert rm.p95_per_tick_ns == 600
+    assert rm.p99_per_tick_ns == 750
+    assert rm.achieved_bandwidth_mbps == 136
+    assert rm.cycles_per_tick_p50 == 2025
+    assert rm.cycles_per_entity_p50_x100 == 6328
+    assert rm.within_240hz_tick_ceiling
+    assert rm.within_120hz_frame_ceiling
+    assert rm.within_60hz_frame_ceiling
+    assert rm.zero_alloc_hot_path
+    assert check_roofline_ceilings(rm, bound).is_empty()
+
+    // Violating hot-path zero-alloc budget or 120Hz ceiling must be reported explicitly.
+    let bad = sample.clone()
+    bad.hot_heap_allocs = 2
+    bad.p99_ns = 9_000_000
+    let bad_rm = compute_roofline_metrics(bad, bound)?
+    assert !bad_rm.within_120hz_frame_ceiling && !bad_rm.zero_alloc_hot_path
+    let violations = check_roofline_ceilings(bad_rm, bound)
+    assert violations.contains("roofline.frame_120hz_p99")
+    assert violations.contains("roofline.hot_heap_allocs")
+
+    // Invalid hardware profile fails closed.
+    let bad_host = HostHardwareProfile {
+        cpu_clock_hz: 0, peak_mem_bandwidth_bps: 0, perf_cores: 0, cache_line_bytes: 0,
+    }
+    let err_bound: Option<HardwareBound> = try HardwareBound.for_spec(fleet_spec, bad_host)
+    assert err_bound.is_none()
+}
+
+test "H02 simulation, audio and streaming hot paths enforce zero-alloc budget and exact bit parity" {
+    let grid = grid2d_init(101, 11)
+    let room = room_init((202u64 % 3).to_i64(), 1)
+    let fleet = fleet_init(303)
+    let audio = audio_mix_init(353)
+    let g_hash: [u8; 32] = [0; 32]
+    let r_hash: [u8; 32] = [0; 32]
+    let f_hash: [u8; 32] = [0; 32]
+    let a_hash: [u8; 32] = [0; 32]
+
+    for f in 0u64..136 {
+        g_hash = hot_grid2d_step(mut grid, f, 4)
+        r_hash = hot_room_step(mut room, f, 4)
+        f_hash = hot_fleet_step(mut fleet, 4)
+        a_hash = hot_audio_step(mut audio, 4)
+    }
+
+    assert std.enc.hex_32(g_hash) == "42fa9fdf362cc2818e806d078b69f93d08c0d17ccebb18d6af4371685c0ebb47"
+    assert std.enc.hex_32(r_hash) == "e04a027bca8381748a97d1655f6ff5b46c73d2c8fb17a3b0f6c18468b10480da"
+    assert std.enc.hex_32(f_hash) == "bc9561eaaa2e003fd0714790c71a96eecf236429bec24055242d7855dd710e71"
+    assert std.enc.hex_32(a_hash) == "db5d50c2dabdf9bf402f5a23a02f2890639a7017f3fb218ba54188d8cddd1660"
+
+    // Cross-check UDOT spatial bucket broadphase against naive O(N^2) across diverse seeds.
+    let seeds: [u64; 4] = [0, 17, 63, 303]
+    for seed in seeds {
+        let fast = fleet_init(seed)
+        let fast_hash: [u8; 32] = [0; 32]
+        for _ in 0u64..32 { fast_hash = hot_fleet_step(mut fast, 4) }
+        assert fast_hash == fleet_naive_reference(seed, 32, 4)
+    }
+
+    // Cooked asset stream with pre-allocated decode buffer also runs with zero heap allocations.
+    let stream_spec = game_bench_spec(.CookedAssetStream)
+    let pages = build_cooked_pages(stream_spec)
+    let decode_buf = Vec.with_capacity<u8>(stream_spec.asset_page_bytes)
+    let d0 = hot_stream_step(pages[0], mut decode_buf)?
+    let d1 = hot_stream_step(pages[0], mut decode_buf)?
+    assert d0 == d1
+}
+
+test "roofline evaluates ABBA arms against 240Hz/120Hz/60Hz ceilings across all H02 workloads" {
+    let host = HostHardwareProfile.apple_m3_pro()
+    let a_pin = origin_digest("floki.roofline.build.a")
+    let b_pin = origin_digest("floki.roofline.build.b")
+    let workloads: [GameBenchWorkload; 5] = [
+        .Grid2D, .RoomDoor3D, .Fleet32, .AudioMix48k, .CookedAssetStream,
+    ]
+    for w in workloads {
+        let spec = game_bench_spec(w)
+        let bound = HardwareBound.for_spec(spec, host)?
+        let runs = run_cpu_abba_suite(spec, 3, a_pin, b_pin)?
+        let cfg = GameAbbaConfig {
+            blocks: 3, max_arm_drift_bps: 5_000, max_linear_drift_bps: 5_000,
+            regression_threshold_bps: 5_000, improvement_threshold_bps: 5_000,
+            require_identical_state: true,
+        }
+        let report = evaluate_game_abba_roofline(cfg, bound, runs.view_of())?
+        assert report.abba.verdict != .OutputMismatch
+        assert report.ceiling_violations.is_empty()
+        assert report.arm_a.zero_alloc_hot_path && report.arm_b.zero_alloc_hot_path
+        assert report.arm_b.within_240hz_tick_ceiling
+        assert report.arm_b.within_120hz_frame_ceiling
+        assert report.arm_b.within_60hz_frame_ceiling
+        let m = runs[0].metrics
+        let rm = report.arm_b
+        let name = roofline_label(w)
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln(
+                "H02 $name state=${runs[0].state_blake3} first_ns=${m.first_frame_ns} p50_ns=${rm.p50_ns} p95_ns=${rm.p95_ns} p99_ns=${rm.p99_ns} max_ns=${rm.max_ns} edit_ns=${report.abba.b_median_edit_to_play_ns} hitch_ns=${report.abba.b_median_load_hitch_ns} allocs=${rm.hot_heap_allocs} copies=${rm.hot_buffer_copies} b_tick=${rm.bytes_per_tick} mbps=${rm.achieved_bandwidth_mbps} bw_ppm=${rm.mem_bandwidth_util_ppm} cpe_x100=${rm.cycles_per_entity_p50_x100} util240_p95_ppm=${rm.tick_240hz_util_ppm_p95} util120_p95_ppm=${rm.frame_120hz_util_ppm_p95} util60_p95_ppm=${rm.frame_60hz_util_ppm_p95} drift_a=${report.abba.a_arm_drift_bps} drift_b=${report.abba.b_arm_drift_bps} lin_drift=${report.abba.max_linear_drift_bps}",
+            )
+        }
+    }
+}
