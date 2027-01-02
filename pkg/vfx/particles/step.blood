@@ -1,0 +1,359 @@
+/// Particle simulation step, dual collision resolution, coupling, sorting, and digests.
+namespace floki_vfx
+@derive(Copy, Eq)
+priv enum StepCollision { Free, Sdf, Depth, Dual }
+priv fn step_core(
+    mut pool: ParticlePool, cfg: EmitterConfig, dt: f64,
+    collision: StepCollision, sdf_atlas: VfxBrickSdfAtlas, depth_buf: ReversedZDepthBuffer,
+) -> VfxStepReport fails { floki_core.FlokiError } {
+    let use_sdf = collision == .Sdf || collision == .Dual
+    let use_depth = collision == .Depth || collision == .Dual
+    if !std.f32.is_finite(dt.to_f32()) || dt.to_f32() <= 0.0f32 {
+        fail .Invalid { field: "particle_pool.dt" }
+    }
+
+    let t_prev = pool.elapsed_s
+    let t_next = t_prev + dt
+    let curl_octaves = validate_particle_emitter(cfg, .Some((t_next.to_f32(), dt.to_f32())))?
+    pool.elapsed_s = t_next
+    pool.tick_index += 1
+
+    let capacity = pool.max_particles
+    let to_spawn = scheduled_count(mut pool.schedule, cfg, t_next, dt, capacity)
+
+    let spawned: u32 = 0
+    for _ in 0u32..to_spawn {
+        if pool.spawn_one(cfg).is_some() {
+            spawned += 1
+        } else {
+            break
+        }
+    }
+
+    // Step 2: Simulate existing alive particles, resolve dual collisions, compact alive list.
+    let next_alive = Vec.with_capacity<u32>(pool.alive_indices.len())
+    let collisions = Vec.new<VfxCollisionEvent>()
+    let pending_subs = Vec.new<PendingSubSpawn>()
+    let killed: u32 = 0
+
+    for idx in pool.alive_indices {
+        let slot = idx.to_u64()
+        let p = pool.particles[slot]
+        if !p.is_alive() { continue }
+
+        // The lifetime test uses the same binary32 addition as the stored age.
+        let next_age = (p.age + dt.to_f32()).to_f64()
+        if next_age >= p.lifetime.to_f64() {
+            let pos = p.position()
+            let vel = p.velocity()
+            if (p.flags & PARTICLE_FLAG_SUBEMIT_ON_DEATH) != 0u32 {
+                for rule in cfg.sub_emitters {
+                    if rule.trigger == .OnDeath {
+                        pending_subs.push(PendingSubSpawn {
+                            rule,
+                            origin: pos,
+                            parent_vel: vel,
+                            normal: floki_math.vec3(0.0, 1.0, 0.0),
+                        })
+                    }
+                }
+            }
+            pool.particles[slot] = GpuParticle.dead()
+            pool.free_list.push(idx)
+            killed += 1
+            continue
+        }
+
+        let pos = p.position()
+        let (vel, next_pos) = step_motion(pos, p.velocity(), cfg.forces, curl_octaves, t_next, dt.to_f32())?
+        let flags = p.flags & ~PARTICLE_FLAG_COLLIDED_THIS_STEP
+        let kill_now = false
+
+        // Collision A: Sparse Brick SDF Atlas + Analytic fallback colliders.
+        if use_sdf && (flags & PARTICLE_FLAG_COLLIDE_SDF) != 0u32 {
+            if step_contact(sdf_atlas, next_pos, cfg.particle_radius.to_f32()) is .Some(contact) {
+                let (corrected, normal, from_brick) = contact
+                next_pos = corrected
+                let (v_after, impact_speed) = reflect_velocity(vel, normal, cfg.restitution, cfg.friction)
+                let velocity_transfer = step_transfer(vel, v_after)
+                vel = v_after
+                flags = flags | PARTICLE_FLAG_COLLIDED_THIS_STEP
+                let kind = if from_brick { VfxCollisionKind.BrickSdf } else { VfxCollisionKind.Analytic }
+                collisions.push(VfxCollisionEvent {
+                    particle_index: idx,
+                    kind,
+                    position: next_pos,
+                    normal,
+                    impact_speed,
+                    velocity_transfer,
+                    tick_index: pool.tick_index,
+                })
+                if (flags & PARTICLE_FLAG_SUBEMIT_ON_HIT) != 0u32 {
+                    for rule in cfg.sub_emitters {
+                        if rule.trigger == .OnCollision {
+                            pending_subs.push(PendingSubSpawn {
+                                rule,
+                                origin: next_pos,
+                                parent_vel: vel,
+                                normal,
+                            })
+                        }
+                    }
+                }
+                if (flags & PARTICLE_FLAG_KILL_ON_HIT) != 0u32 {
+                    kill_now = true
+                }
+            }
+        }
+
+        // Collision B: cross the sampled surface within the reversed-Z slab.
+        if !kill_now && use_depth && (flags & PARTICLE_FLAG_COLLIDE_DEPTH) != 0u32 {
+            if depth_contact(depth_buf, pos, next_pos, vel, cfg.depth_thickness.to_f32()) is .Some(contact) {
+                let (surf_pos, surf_normal) = contact
+                next_pos = step_position(surf_pos, surf_normal, std.f32.max(cfg.particle_radius.to_f32(), 0.001f32))
+                let (v_after, impact_speed) = reflect_velocity(vel, surf_normal, cfg.restitution, cfg.friction)
+                let velocity_transfer = step_transfer(vel, v_after)
+                vel = v_after
+                flags = flags | PARTICLE_FLAG_COLLIDED_THIS_STEP
+                collisions.push(VfxCollisionEvent {
+                    particle_index: idx,
+                    kind: .DepthBuffer,
+                    position: next_pos,
+                    normal: surf_normal,
+                    impact_speed,
+                    velocity_transfer,
+                    tick_index: pool.tick_index,
+                })
+                if (flags & PARTICLE_FLAG_SUBEMIT_ON_HIT) != 0u32 {
+                    for rule in cfg.sub_emitters {
+                        if rule.trigger == .OnCollision {
+                            pending_subs.push(PendingSubSpawn {
+                                rule,
+                                origin: next_pos,
+                                parent_vel: vel,
+                                normal: surf_normal,
+                            })
+                        }
+                    }
+                }
+                if (flags & PARTICLE_FLAG_KILL_ON_HIT) != 0u32 {
+                    kill_now = true
+                }
+            }
+        }
+
+        if kill_now {
+            pool.particles[slot] = GpuParticle.dead()
+            pool.free_list.push(idx)
+            killed += 1
+            continue
+        }
+
+        // Curves, flipbook animation, and 3D mesh orientation integration.
+        let t_norm = std.f64.clamp(next_age / p.lifetime.to_f64(), 0.0, 1.0)
+        let color = cfg.color_over_life.eval(t_norm)
+        let opacity = cfg.opacity_over_life.eval(t_norm)
+        let next_rot = p.rotation.to_f64() + p.angular_vel.to_f64() * dt
+        let sub_frame = match cfg.flipbook {
+            .Some(fb) => {
+                let s = fb.sample_at_age(next_age)?
+                s.frame_a.to_f64() + s.blend_t
+            },
+            .None => p.sub_uv_frame.to_f64(),
+        }
+        let next_orient = if p.is_mesh() {
+            integrate_quat(p.orientation(), pool.spin_axes[slot], dt)
+        } else {
+            p.orientation()
+        }
+
+        let cur_scale = std.f64.max(cfg.size_over_life.eval(t_norm), 0.0)
+        let next_size = pool.spawn_sizes[slot].to_f64() * cur_scale
+
+        pool.particles[slot] = GpuParticle {
+            pos_x: next_pos.x.to_f32(), pos_y: next_pos.y.to_f32(), pos_z: next_pos.z.to_f32(),
+            age: next_age.to_f32(),
+            vel_x: vel.x.to_f32(), vel_y: vel.y.to_f32(), vel_z: vel.z.to_f32(),
+            lifetime: p.lifetime,
+            color_r: color[0], color_g: color[1], color_b: color[2],
+            color_a: (color[3].to_f64() * opacity).to_f32(),
+            size: next_size.to_f32(),
+            rotation: next_rot.to_f32(),
+            angular_vel: p.angular_vel,
+            sub_uv_frame: sub_frame.to_f32(),
+            flags,
+            seed: p.seed,
+            mesh_id: p.mesh_id,
+            material_slot: p.material_slot,
+            orient_x: next_orient.x.to_f32(),
+            orient_y: next_orient.y.to_f32(),
+            orient_z: next_orient.z.to_f32(),
+            orient_w: next_orient.w.to_f32(),
+        }
+        next_alive.push(idx)
+    }
+
+    pool.alive_indices = move next_alive
+
+    // Step 3: Materialize sub-emitter children deterministically.
+    let sub_spawned: u32 = 0
+    for req in pending_subs {
+        for _ in 0u32..req.rule.count {
+            if spawn_sub_particle(mut pool, req).is_some() {
+                sub_spawned += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    VfxStepReport {
+        spawned,
+        sub_spawned,
+        killed,
+        alive_count: pool.alive_count(),
+        collisions,
+    }
+}
+
+priv fn dummy_sdf_atlas() -> VfxBrickSdfAtlas fails { floki_core.FlokiError } {
+    VfxBrickSdfAtlas.new(
+        floki_math.vec3(0.0, 0.0, 0.0),
+        1.0,
+        1.0f32,
+        floki_sim_core.SolverBudget.standard(),
+    )?
+}
+
+priv fn dummy_depth_buffer() -> ReversedZDepthBuffer fails { floki_core.FlokiError } {
+    ReversedZDepthBuffer.from_camera(
+        2, 2,
+        floki_math.vec3(0.0, 0.0, 1.0),
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0, 0.1,
+    )?
+}
+
+/// Step the particle pool in free space (no scene collision buffers).
+pub fn ParticlePool.step(
+    mut pool: ParticlePool,
+    config: EmitterConfig,
+    dt: f64,
+) -> VfxStepReport fails { floki_core.FlokiError } {
+    let sdf = dummy_sdf_atlas()?
+    let depth = dummy_depth_buffer()?
+    step_core(mut pool, config, dt, .Free, sdf, depth)?
+}
+
+/// Step the particle pool with live `VfxBrickSdfAtlas` collision.
+pub fn ParticlePool.step_with_sdf(
+    mut pool: ParticlePool,
+    config: EmitterConfig,
+    dt: f64,
+    sdf_atlas: VfxBrickSdfAtlas,
+) -> VfxStepReport fails { floki_core.FlokiError } {
+    let depth = dummy_depth_buffer()?
+    step_core(mut pool, config, dt, .Sdf, sdf_atlas, depth)?
+}
+
+/// Step the particle pool with live Reversed-Z depth buffer collision.
+pub fn ParticlePool.step_with_depth(
+    mut pool: ParticlePool,
+    config: EmitterConfig,
+    dt: f64,
+    depth_buf: ReversedZDepthBuffer,
+) -> VfxStepReport fails { floki_core.FlokiError } {
+    let sdf = dummy_sdf_atlas()?
+    step_core(mut pool, config, dt, .Depth, sdf, depth_buf)?
+}
+
+/// Step the particle pool with BOTH live Brick SDF Atlas collision AND live
+/// Reversed-Z depth buffer screen-space collision.
+pub fn ParticlePool.step_dual_collision(
+    mut pool: ParticlePool,
+    config: EmitterConfig,
+    dt: f64,
+    sdf_atlas: VfxBrickSdfAtlas,
+    depth_buf: ReversedZDepthBuffer,
+) -> VfxStepReport fails { floki_core.FlokiError } {
+    step_core(mut pool, config, dt, .Dual, sdf_atlas, depth_buf)?
+}
+
+/// Step with Brick SDF collision and record symmetric Newton's 3rd Law impact
+/// impulses into a `floki_sim_core.CouplingLedger` (`Pyro <-> Terrain/Rigid`).
+pub fn ParticlePool.step_with_coupling(
+    mut pool: ParticlePool,
+    config: EmitterConfig,
+    dt: f64,
+    sdf_atlas: VfxBrickSdfAtlas,
+    mut ledger: floki_sim_core.CouplingLedger,
+    tick: u64,
+    particle_mass_kg: f64,
+    target_channel: floki_sim_core.PhysicsChannel,
+    target_body_id: u32,
+) -> VfxStepReport fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(particle_mass_kg) || particle_mass_kg <= 0.0 {
+        fail .Invalid { field: "particle_pool.particle_mass_kg" }
+    }
+    let report = pool.step_with_sdf(config, dt, sdf_atlas)?
+    for ev in report.collisions {
+        if ev.impact_speed <= 0.0 { continue }
+        let lin_on_target = ev.velocity_transfer.scale(particle_mass_kg)
+        let zero_ang = floki_math.vec3(0.0, 0.0, 0.0)
+        ledger.record_exchange(
+            tick, 0.0f32,
+            .Pyro, ev.particle_index + 1,
+            target_channel, target_body_id,
+            ev.position, lin_on_target, zero_ang,
+        ) catch { _ => fail .OutOfRange }
+    }
+    report
+}
+
+/// Sort all alive particles back-to-front by camera view depth using the exact
+/// GPU-compatible bitonic sort network.
+pub fn ParticlePool.sort_back_to_front(
+    pool: ParticlePool,
+    camera_pos: floki_math.Vec3,
+    camera_forward: floki_math.Vec3,
+) -> Vec<VfxSortEntry> fails { floki_core.FlokiError } {
+    let fwd = camera_forward.normalized()?
+    let row = forward_row(floki_math.Vec4 { x: fwd.x, y: fwd.y, z: fwd.z, w: -fwd.dot(camera_pos) })
+    let entries = Vec.with_capacity<VfxSortEntry>(pool.alive_indices.len())
+    for idx in pool.alive_indices {
+        let p = pool.particles[idx.to_u64()]
+        if !p.is_alive() { continue }
+        let depth = view_depth(row, p.position())
+        entries.push(VfxSortEntry { depth_key: depth, particle_index: idx })
+    }
+    bitonic_sort_particles(entries.view_of())?
+}
+
+/// Build the indirect instanced draw argument record for the live particle pool.
+pub fn ParticlePool.indirect_draw_args(pool: ParticlePool, vertex_count: u32) -> VfxIndirectDrawArgs {
+    VfxIndirectDrawArgs {
+        vertex_count,
+        instance_count: pool.alive_count(),
+        start_vertex: 0u32,
+        start_instance: 0u32,
+    }
+}
+
+/// Compute a bit-exact 64-character lowercase hexadecimal BLAKE3 digest over
+/// the pool header, active particle list, and every `GpuParticle` slot.
+pub fn ParticlePool.blake3_hex(pool: ParticlePool) -> str {
+    let buf = Vec.with_capacity<u8>(64 + pool.particles.len() * GPU_PARTICLE_BYTES)
+    buf.push_u32_le(pool.max_particles)
+    buf.push_u32_le(pool.alive_count())
+    buf.push_u64_le(pool.tick_index)
+    buf.push_u64_le(pool.rng_state)
+    for idx in pool.alive_indices {
+        buf.push_u32_le(idx)
+    }
+    for p in pool.particles {
+        let pb = p.to_bytes_le()
+        for b in pb { buf.push(b) }
+    }
+    std.enc.hex_str(std.hash.blake3(buf.view_of()))
+}

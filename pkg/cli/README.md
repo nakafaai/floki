@@ -1277,6 +1277,8 @@ To compare a change with its base, pass [the previous table](standards/limits.bl
 
 For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). The solver's ceiling fell from 2,086 to 1,908 lines. The audit and its [tests](../deformable/crossings_tests.blood) each use the regular 800-line limit.
 
+The six legacy ceilings for `pkg/assets` (`ktx2`, `meshlet`, `pcg`), `pkg/scripting` (`compiler`, `vm`), and `pkg/vfx` (`particles`) have been retired after decomposing those modules under the regular 800-line limit.
+
 ## Review a Windows v1 frame plan
 
 The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.

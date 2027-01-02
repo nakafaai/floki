@@ -1,0 +1,213 @@
+/// Deterministic KTX2 container writer and key-value data encoder.
+namespace floki_assets
+/// Input specification for deterministic KTX2 container creation.
+pub struct Ktx2WriteSpec {
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub layer_count: u32
+    pub face_count: u32
+    pub source_format: Ktx2SourceFormat
+    pub is_srgb: bool
+    pub supercompression: Ktx2Supercompression
+    pub kvd: Vec<Ktx2KvEntry>
+    pub sgd: Vec<u8>
+    pub mip_levels_raw: Vec<Vec<u8>>
+}
+
+priv fn align_up(v: u64, align: u64) -> u64 {
+    if align <= 1 { return v }
+    let rem = v % align
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+priv fn encode_kvd(entries: [Ktx2KvEntry]) -> Vec<u8> fails { Error } {
+    let sorted = Vec.with_capacity<Ktx2KvEntry>(entries.len())
+    for e in entries { sorted.push(e.clone()) }
+    sorted.sort_by { a, b =>
+        if a.key < b.key { .Less }
+        else if a.key > b.key { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.new<u8>()
+    for e in sorted {
+        if e.key.is_empty() { fail .InvalidParam { field: "ktx2.kvd.key" } }
+        for ch in e.key.chars() {
+            if ch == 0 { fail .InvalidParam { field: "ktx2.kvd.key_nul" } }
+        }
+        let kv_len = e.key.len() + 1 + e.value.len()
+        out.push_u32_le(kv_len.to_u32())
+        out.push_str(e.key)
+        out.push(0)
+        for b in e.value { out.push(b) }
+        let pad = align_up(kv_len, 4) - kv_len
+        for _ in 0u64..pad { out.push(0) }
+    }
+    out
+}
+
+/// Deterministically serialize a complete KTX2 container (80-byte header, level
+/// index, Khronos DFD, KVD metadata, optional SGD, and optional Zstd/Zlib
+/// supercompressed mip-level payloads), enforcing Khronos KTX2 sections 3.7-3.13
+/// and section 4.1 BasisLZ SGD invariants.
+pub fn encode_ktx2(spec: Ktx2WriteSpec) -> Vec<u8> fails { Error } {
+    if spec.mip_levels_raw.is_empty() { fail .InvalidParam { field: "ktx2.mip_levels" } }
+    let level_count = spec.mip_levels_raw.len()
+    validate_ktx2_dimensions(
+        spec.width, spec.height, spec.depth, spec.layer_count, spec.face_count,
+        level_count, spec.source_format,
+    )?
+    if spec.source_format == .BasisEtc1s && spec.supercompression != .BasisLz {
+        fail .InvalidParam { field: "ktx2.etc1s_requires_basislz" }
+    }
+    if spec.supercompression == .BasisLz && spec.source_format != .BasisEtc1s {
+        fail .InvalidParam { field: "ktx2.basislz_requires_etc1s" }
+    }
+    if spec.supercompression != .BasisLz && !spec.sgd.is_empty() {
+        fail .InvalidParam { field: "ktx2.unexpected_sgd" }
+    }
+    if spec.source_format == .Bc5 && spec.is_srgb {
+        fail .InvalidParam { field: "ktx2.bc5_linear_only" }
+    }
+
+    let eff_h = if spec.height == 0 { 1 } else { spec.height }
+    let eff_d = if spec.depth == 0 { 1 } else { spec.depth }
+    let eff_layers: u64 = if spec.layer_count == 0 { 1 } else { spec.layer_count.to_u64() }
+    let total_layers = std.u64.checked_mul(eff_layers, spec.face_count.to_u64()) catch {
+        _ => fail .LimitExceeded { limit: std.u64.MAX, declared: std.u64.MAX },
+    }
+    let (bw, bh, bpb) = source_block_dims(spec.source_format)
+
+    let vk_format = vk_format_for_source(spec.source_format, spec.is_srgb)
+    let dfd = build_ktx2_dfd(spec.source_format, spec.is_srgb)
+    let _ = validate_ktx2_dfd_and_scheme(vk_format, spec.supercompression, dfd)?
+    let dfd_bytes = encode_dfd(dfd)
+    let kvd_bytes = encode_kvd(spec.kvd.view_of())?
+
+    let encoded_levels = Vec.with_capacity<Vec<u8>>(level_count)
+    let encoded_lens = Vec.with_capacity<u64>(level_count)
+    let uncomp_lens = Vec.with_capacity<u64>(level_count)
+    for m in 0u64..level_count {
+        let lvl = spec.mip_levels_raw[m]
+        if lvl.is_empty() { fail .InvalidParam { field: "ktx2.empty_level" } }
+        if spec.supercompression != .BasisLz {
+            let expected_bytes = compute_mip_level_bytes_checked(
+                spec.width, eff_h, eff_d, m.to_u32(), total_layers, bw, bh, bpb,
+            )?
+            if lvl.len() != expected_bytes {
+                fail .InvalidParam { field: "ktx2.level_size" }
+            }
+        }
+        match spec.supercompression {
+            .Uncompressed => {
+                encoded_levels.push(lvl.clone())
+                encoded_lens.push(lvl.len())
+                uncomp_lens.push(lvl.len())
+            },
+            .BasisLz => {
+                encoded_levels.push(lvl.clone())
+                encoded_lens.push(lvl.len())
+                // Per KTX2 spec section 3.10, uncompressedByteLength MUST be 0 for BasisLZ.
+                uncomp_lens.push(0)
+            },
+            .Zstandard => {
+                let comp = std.compress.zstd.compress(lvl.view_of())
+                encoded_lens.push(comp.len())
+                encoded_levels.push(move comp)
+                uncomp_lens.push(lvl.len())
+            },
+            .Zlib => {
+                let comp = std.compress.deflate.deflate_zlib(lvl.view_of())
+                encoded_lens.push(comp.len())
+                encoded_levels.push(move comp)
+                uncomp_lens.push(lvl.len())
+            },
+        }
+    }
+
+    if spec.supercompression == .BasisLz {
+        validate_basislz_sgd(
+            spec.sgd.view_of(),
+            encoded_lens.view_of(),
+            eff_d,
+            eff_layers,
+            spec.face_count.to_u64(),
+            dfd.bytes_plane[1] == 8,
+        )?
+    }
+
+    let level_index_end = KTX2_HEADER_BYTES + level_count * KTX2_LEVEL_ENTRY_BYTES
+    let dfd_offset = level_index_end
+    let dfd_len = dfd_bytes.len()
+    let kvd_offset: u64 = if kvd_bytes.is_empty() { 0 } else { dfd_offset + dfd_len }
+    let kvd_len = kvd_bytes.len()
+    let after_kvd = if kvd_bytes.is_empty() { dfd_offset + dfd_len } else { kvd_offset + kvd_len }
+
+    let sgd_offset: u64 = if spec.sgd.is_empty() { 0 } else { align_up(after_kvd, 8) }
+    let sgd_len = spec.sgd.len()
+    let mut_cursor = if spec.sgd.is_empty() { after_kvd } else { sgd_offset + sgd_len }
+
+    if dfd_offset > std.u32.MAX.to_u64() || dfd_len > std.u32.MAX.to_u64() ||
+        kvd_offset > std.u32.MAX.to_u64() || kvd_len > std.u32.MAX.to_u64() {
+        fail .LimitExceeded { limit: std.u32.MAX.to_u64(), declared: after_kvd }
+    }
+
+    // Per KTX2 spec section 3.12: raw levels align to lcm(texelBlockSize, 4);
+    // supercompressed levels use 1-byte alignment (no inter-level padding).
+    let level_offsets = Vec.filled<u64>(level_count, 0)
+    let align_req: u64 = if spec.supercompression == .Uncompressed { lcm_u64(bpb.to_u64(), 4) } else { 1 }
+    let idx = level_count
+    while idx > 0 {
+        idx -= 1
+        mut_cursor = align_up(mut_cursor, align_req)
+        level_offsets[idx] = mut_cursor
+        mut_cursor = std.u64.checked_add(mut_cursor, encoded_levels[idx].len()) catch {
+            _ => fail .LimitExceeded { limit: std.u64.MAX, declared: std.u64.MAX },
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(mut_cursor)
+    // 80-byte header.
+    for m in KTX2_MAGIC { out.push(m) }
+    out.push_u32_le(vk_format)
+    out.push_u32_le(1) // typeSize = 1 for block/supercompressed/u8 formats
+    out.push_u32_le(spec.width)
+    out.push_u32_le(spec.height)
+    out.push_u32_le(spec.depth)
+    out.push_u32_le(spec.layer_count)
+    out.push_u32_le(spec.face_count)
+    out.push_u32_le(level_count.to_u32())
+    out.push_u32_le(spec.supercompression.code())
+    out.push_u32_le(dfd_offset.to_u32())
+    out.push_u32_le(dfd_len.to_u32())
+    out.push_u32_le(kvd_offset.to_u32())
+    out.push_u32_le(kvd_len.to_u32())
+    out.push_u64_le(sgd_offset)
+    out.push_u64_le(sgd_len)
+
+    // Level index (level 0 .. level_count-1).
+    for i in 0u64..level_count {
+        out.push_u64_le(level_offsets[i])
+        out.push_u64_le(encoded_levels[i].len())
+        out.push_u64_le(uncomp_lens[i])
+    }
+
+    // DFD
+    for b in dfd_bytes { out.push(b) }
+    // KVD
+    for b in kvd_bytes { out.push(b) }
+    // SGD (8-byte aligned when present)
+    if !spec.sgd.is_empty() {
+        if sgd_offset > out.len() { out.resize_u8(sgd_offset, 0) }
+        for b in spec.sgd { out.push(b) }
+    }
+    // Mip level payloads (smallest to largest).
+    let w_idx = level_count
+    while w_idx > 0 {
+        w_idx -= 1
+        let need_off = level_offsets[w_idx]
+        if need_off > out.len() { out.resize_u8(need_off, 0) }
+        for b in encoded_levels[w_idx] { out.push(b) }
+    }
+    out
+}

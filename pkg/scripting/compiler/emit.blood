@@ -1,0 +1,405 @@
+/// Statement lowering, depth checks, and full source-to-ScriptModule/.fmod compilation.
+namespace floki_scripting
+priv fn module_signature(mut types: Vec<FuncSig>, mut indices: Vec<Option<u32>>, id: u32, sig: FuncSig) -> u32 {
+    if indices[id.to_u64()] is .Some(index) { return index }
+    let idx = types.len().to_u32()
+    types.push(sig.clone())
+    indices[id.to_u64()] = .Some(idx)
+    idx
+}
+
+priv fn emit_compound_op(mut em: FnEmitter, kind: AssignKind, ty: ValType) -> () {
+    match (kind, ty) {
+        (.AddSet, .I32) => em.code.push(.I32Add),
+        (.SubSet, .I32) => em.code.push(.I32Sub),
+        (.MulSet, .I32) => em.code.push(.I32Mul),
+        (.AddSet, .I64) => em.code.push(.I64Add),
+        (.SubSet, .I64) => em.code.push(.I64Sub),
+        (.MulSet, .I64) => em.code.push(.I64Mul),
+        (.AddSet, .F32) => em.code.push(.F32Add),
+        (.SubSet, .F32) => em.code.push(.F32Sub),
+        (.MulSet, .F32) => em.code.push(.F32Mul),
+        (.AddSet, .F64) => em.code.push(.F64Add),
+        (.SubSet, .F64) => em.code.push(.F64Sub),
+        (.MulSet, .F64) => em.code.push(.F64Mul),
+        (.Set, _) => {},
+    }
+}
+
+priv fn compile_block(
+    pool: AstPool,
+    syms: SymbolTable,
+    mut em: FnEmitter,
+    stmts: [u32],
+) -> FlowStatus fails { CompileError } {
+    em.scopes.push(Map.new<str, u32>())
+    defer {
+        let _ = try em.scopes.pop()
+    }
+
+    for i in 0..stmts.len {
+        let flow = compile_stmt(pool, syms, mut em, stmts[i])?
+        if flow == .Fallthrough { continue }
+        if i + 1 == stmts.len { return flow }
+
+        // Check the remaining declarations in the same scope. A break can
+        // target only the innermost open loop. Discard its pending jumps
+        // together with the bytecode they refer to.
+        let code_end = em.code.len()
+        let depth = em.loops.len()
+        let pending = if depth == 0 { 0 } else { em.loops[depth - 1].break_patches.len() }
+        for j in i + 1..stmts.len {
+            let _ = compile_stmt(pool, syms, mut em, stmts[j])?
+        }
+        em.code.truncate(code_end)
+        if depth != 0 { em.loops[depth - 1].break_patches.truncate(pending) }
+        return flow
+    }
+    .Fallthrough
+}
+
+priv fn compile_stmt(
+    pool: AstPool,
+    syms: SymbolTable,
+    mut em: FnEmitter,
+    stmt_id: u32,
+) -> FlowStatus fails { CompileError } {
+    let node = pool.stmts[stmt_id.to_u64()].clone()
+    match node {
+        .Let { name, ty, init, line, col } => {
+            let scope_idx = em.scopes.len() - 1
+            if em.scopes[scope_idx].contains(name) {
+                fail CompileError { line, col, message: "duplicate local variable '$name' in same block" }
+            }
+            let init_ty = compile_expr_value(pool, syms, mut em, init, ty)?
+            if ty is .Some(expected_ty) {
+                if init_ty != expected_ty {
+                    fail CompileError {
+                        line,
+                        col,
+                        message: "let '$name' type mismatch: expected ${expected_ty.name()}, found ${init_ty.name()}",
+                    }
+                }
+            }
+            require_module_slot(em.local_types.len(), MAX_FMOD_LOCALS, "local", line, col)?
+            let local_idx = em.local_types.len().to_u32()
+            em.local_types.push(init_ty)
+            em.extra_locals.push(init_ty)
+            em.scopes[scope_idx].insert(name, local_idx)
+            em.code.push(.LocalSet(local_idx))
+            .Fallthrough
+        },
+        .Assign { name, kind, value, line, col } => {
+            if lookup_local(em, name) is .Some((idx, ty)) {
+                if kind != .Set { em.code.push(.LocalGet(idx)) }
+                expect_expr_type(pool, syms, mut em, value, ty)?
+                emit_compound_op(mut em, kind, ty)
+                em.code.push(.LocalSet(idx))
+                return .Fallthrough
+            }
+            if syms.globals.lookup(name) is .Some(gidx) {
+                if !syms.global_mut[gidx.to_u64()] {
+                    fail CompileError { line, col, message: "cannot assign immutable global '$name'" }
+                }
+                let ty = syms.global_types[gidx.to_u64()]
+                if kind != .Set { em.code.push(.GlobalGet(gidx)) }
+                expect_expr_type(pool, syms, mut em, value, ty)?
+                emit_compound_op(mut em, kind, ty)
+                em.code.push(.GlobalSet(gidx))
+                return .Fallthrough
+            }
+            fail CompileError { line, col, message: "cannot assign undefined variable '$name'" }
+        },
+        .If { cond, then_body, else_body, line: _, col: _ } => {
+            expect_expr_type(pool, syms, mut em, cond, .I32)?
+            let j_else = em.code.len()
+            em.code.push(.JumpIfZero(0))
+
+            let then_flow = compile_block(pool, syms, mut em, then_body.view_of())?
+            if else_body.is_empty() {
+                let end_pc = em.code.len().to_u32()
+                em.code[j_else] = .JumpIfZero(end_pc)
+                return .Fallthrough
+            }
+
+            let j_end_opt: Option<u64> = if then_flow == .Fallthrough {
+                let idx = em.code.len()
+                em.code.push(.Jump(0))
+                .Some(idx)
+            } else {
+                .None
+            }
+
+            let else_pc = em.code.len().to_u32()
+            em.code[j_else] = .JumpIfZero(else_pc)
+            let else_flow = compile_block(pool, syms, mut em, else_body.view_of())?
+
+            if j_end_opt is .Some(j_end) {
+                let end_pc = em.code.len().to_u32()
+                em.code[j_end] = .Jump(end_pc)
+            }
+
+            if then_flow == .Returned && else_flow == .Returned {
+                .Returned
+            } else if then_flow != .Fallthrough && else_flow != .Fallthrough {
+                .LoopExit
+            } else {
+                .Fallthrough
+            }
+        },
+        .While { cond, body, line: _, col: _ } => {
+            let loop_start = em.code.len().to_u32()
+            expect_expr_type(pool, syms, mut em, cond, .I32)?
+            let j_exit = em.code.len()
+            em.code.push(.JumpIfZero(0))
+
+            em.loops.push(LoopContext { continue_pc: loop_start })
+            let body_flow = compile_block(pool, syms, mut em, body.view_of())?
+            let loop_context = em.loops.pop() catch {
+                _ => fail CompileError { line: 1, col: 1, message: "internal loop stack mismatch" },
+            }
+
+            if body_flow == .Fallthrough {
+                em.code.push(.Jump(loop_start))
+            }
+            let loop_end = em.code.len().to_u32()
+            em.code[j_exit] = .JumpIfZero(loop_end)
+            for bp in loop_context.break_patches {
+                em.code[bp] = .Jump(loop_end)
+            }
+            .Fallthrough
+        },
+        .Return { value, line, col } => {
+            match (em.ret_type, value) {
+                (.None, .None) => {
+                    em.code.push(.Return)
+                    .Returned
+                },
+                (.None, .Some(_)) => fail CompileError { line, col, message: "void function cannot return a value" },
+                (.Some(expected), .None) => fail CompileError {
+                    line,
+                    col,
+                    message: "expected return value of type ${expected.name()}",
+                },
+                (.Some(expected), .Some(expr_id)) => {
+                    expect_expr_type(pool, syms, mut em, expr_id, expected)?
+                    em.code.push(.Return)
+                    .Returned
+                },
+            }
+        },
+        .Break { line, col } => {
+            if em.loops.is_empty() {
+                fail CompileError { line, col, message: "'break' used outside of a while loop" }
+            }
+            let patch_idx = em.code.len()
+            em.code.push(.Jump(0))
+            let top = em.loops.len() - 1
+            em.loops[top].break_patches.push(patch_idx)
+            .LoopExit
+        },
+        .Continue { line, col } => {
+            if em.loops.is_empty() {
+                fail CompileError { line, col, message: "'continue' used outside of a while loop" }
+            }
+            let target = em.loops[em.loops.len() - 1].continue_pc
+            em.code.push(.Jump(target))
+            .LoopExit
+        },
+        .ExprStmt { expr, line: _, col: _ } => {
+            let is_trap = if pool.exprs[expr.to_u64()] is .Call { name, args: _, line: _, col: _ } {
+                name == "trap"
+            } else {
+                false
+            }
+            let produced = compile_expr_opt(pool, syms, mut em, expr, .None)?
+            if produced.is_some() {
+                em.code.push(.Drop)
+            }
+            if is_trap { .Returned } else { .Fallthrough }
+        },
+    }
+}
+
+// Infix chains use a parser loop, but later passes recurse down the left
+// branch. The parser stores children first, so one forward scan bounds all
+// expression walks, including branches in otherwise unreachable code.
+priv fn check_expression_depth(pool: AstPool) -> () fails { CompileError } {
+    let depths = Vec.with_capacity<u64>(pool.exprs.len())
+    for expr in pool.exprs {
+        let (children, line, col) = match expr {
+            .Unary { operand, line, col, op: _ } => (depths[operand.to_u64()], line, col),
+            .Binary { lhs, rhs, line, col, op: _ } => {
+                (std.num.max(depths[lhs.to_u64()], depths[rhs.to_u64()]), line, col)
+            },
+            .Call { args, line, col, name: _ } => {
+                let deepest: u64 = 0
+                for arg in args { deepest = std.num.max(deepest, depths[arg.to_u64()]) }
+                (deepest, line, col)
+            },
+            _ => (0u64, 0u64, 0u64),
+        }
+        if children >= MAX_PARSE_DEPTH {
+            fail CompileError { line, col, message: "maximum expression depth exceeded" }
+        }
+        depths.push(children + 1)
+    }
+}
+
+/// Lex, parse, type-check, compile, and statically verify a gameplay DSL script
+/// into a deterministic `ScriptModule`.
+pub fn compile_source(source: str) -> ScriptModule fails { CompileError } {
+    let tokens = lex_source(source)?
+    let prog = parse_program(move tokens)?
+    check_expression_depth(prog.pool)?
+
+    let types: Vec<FuncSig> = []
+    let indices = Vec.filled<Option<u32>>(prog.imports.len() + prog.funcs.len(), .None)
+    let imports: Vec<ImportDecl> = []
+    let globals: Vec<GlobalDecl> = []
+    let exports: Vec<ExportDecl> = []
+    let syms = SymbolTable {}
+
+    // Pass 1a: globals
+    for g in prog.globals {
+        if syms.globals.contains(g.name) {
+            fail CompileError { line: g.line, col: g.col, message: "duplicate global '${g.name}'" }
+        }
+        let init_val = eval_const_global(prog.pool, g.init_expr, g.ty)?
+        let gidx = globals.len().to_u32()
+        syms.globals.insert(g.name.clone(), gidx)
+        syms.global_types.push(g.ty)
+        syms.global_mut.push(g.mutable)
+        globals.push(GlobalDecl {
+            name: g.name.clone(),
+            val_type: g.ty,
+            mutable: g.mutable,
+            init: init_val,
+        })
+    }
+
+    // Pass 1b: imports
+    for imp in prog.imports {
+        if is_builtin_name(imp.name) {
+            fail CompileError { line: imp.line, col: imp.col, message: "import '${imp.name}' collides with builtin" }
+        }
+        if syms.imports.contains(imp.name) {
+            fail CompileError { line: imp.line, col: imp.col, message: "duplicate import '${imp.name}'" }
+        }
+        let params: Vec<ValType> = []
+        for p in imp.params { params.push(p.ty) }
+        let results: Vec<ValType> = match imp.ret {
+            .Some(rt) => [rt],
+            .None => [],
+        }
+        let sig = FuncSig { params, results }
+        let sig_idx = module_signature(mut types, mut indices, imp.signature, sig)
+        let iidx = imports.len().to_u32()
+        syms.imports.insert(imp.name.clone(), iidx)
+        syms.import_sigs.push(move sig)
+        imports.push(ImportDecl { name: imp.name.clone(), sig_idx })
+    }
+
+    // Pass 1c: function headers & exports (enables mutual recursion & forward calls)
+    let fn_sig_indices: Vec<u32> = []
+    for f in prog.funcs {
+        if is_builtin_name(f.name) {
+            fail CompileError { line: f.line, col: f.col, message: "function '${f.name}' collides with builtin" }
+        }
+        if syms.imports.contains(f.name) {
+            fail CompileError { line: f.line, col: f.col, message: "function '${f.name}' collides with import" }
+        }
+        if syms.funcs.contains(f.name) {
+            fail CompileError { line: f.line, col: f.col, message: "duplicate function '${f.name}'" }
+        }
+        let params: Vec<ValType> = []
+        let seen_params = Set.new<str>()
+        for p in f.params {
+            if !seen_params.insert(p.name.clone()) {
+                fail CompileError { line: p.line, col: p.col, message: "duplicate parameter '${p.name}'" }
+            }
+            params.push(p.ty)
+        }
+        let results: Vec<ValType> = match f.ret {
+            .Some(rt) => [rt],
+            .None => [],
+        }
+        let sig = FuncSig { params, results }
+        let sig_idx = module_signature(mut types, mut indices, f.signature, sig)
+        let fn_idx = syms.func_sigs.len().to_u32()
+        syms.funcs.insert(f.name.clone(), fn_idx)
+        syms.func_sigs.push(move sig)
+        fn_sig_indices.push(sig_idx)
+        if f.exported {
+            require_module_slot(exports.len(), MAX_FMOD_EXPORTS, "export", f.line, f.col)?
+            exports.push(ExportDecl { name: f.name.clone(), fn_idx })
+        }
+    }
+
+    // Pass 2: compile function bodies
+    let functions: Vec<FuncBody> = []
+    for i in 0..prog.funcs.len() {
+        let f: view FnAst = prog.funcs[i]
+        let param_scope = Map.new<str, u32>()
+        let local_types: Vec<ValType> = []
+        for p_idx in 0..f.params.len() {
+            param_scope.insert(f.params[p_idx].name.clone(), p_idx.to_u32())
+            local_types.push(f.params[p_idx].ty)
+        }
+        let em = FnEmitter {
+            ret_type: f.ret,
+            local_types,
+            scopes: [move param_scope],
+        }
+        let flow = compile_block(prog.pool, syms, mut em, f.body.view_of())?
+        match f.ret {
+            .None => {
+                if flow == .Fallthrough || em.code.is_empty() {
+                    em.code.push(.Return)
+                }
+            },
+            .Some(rt) => {
+                if flow != .Returned {
+                    fail CompileError {
+                        line: f.line,
+                        col: f.col,
+                        message: "function '${f.name}' must return ${rt.name()} on all control paths",
+                    }
+                }
+            },
+        }
+        if em.code.len() > MAX_FMOD_OPS {
+            fail CompileError { line: f.line, col: f.col, message: "function exceeds $MAX_FMOD_OPS instructions" }
+        }
+        functions.push(FuncBody {
+            name: f.name.clone(),
+            sig_idx: fn_sig_indices[i],
+            locals: move em.extra_locals,
+            code: move em.code,
+        })
+    }
+
+    let module = ScriptModule {
+        initial_memory_pages: prog.initial_pages,
+        max_memory_pages: prog.max_pages,
+        types,
+        imports,
+        globals,
+        functions,
+        func_table: [],
+        exports,
+        data_segments: [],
+    }
+    validate_module(module) catch {
+        e => fail CompileError { line: 1, col: 1, message: "internal bytecode verification failed: ${std.json.encode(e)}" },
+    }
+    module
+}
+
+/// Compile DSL script source directly into a BLAKE3-signed `.fmod` binary container.
+pub fn compile_to_fmod(source: str) -> Vec<u8> fails { CompileError } {
+    let module = compile_source(source)?
+    encode_fmod(module) catch {
+        e => fail CompileError { line: 1, col: 1, message: "failed to encode fmod: ${std.json.encode(e)}" },
+    }
+}
