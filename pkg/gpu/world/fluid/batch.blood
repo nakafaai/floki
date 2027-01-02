@@ -1,0 +1,234 @@
+/// Zero-allocation steady-state `FluidSplatBatch` packer and hardware roofline
+/// bandwidth/FLOP estimator for Floki's real-time SSFR fluid rendering pass
+/// (Anisotropic Splat + Truong & Yuksel Narrow-Range Filter + Optical Composite).
+namespace floki_gpu
+
+/// Hardware peak memory bandwidth references (GB/s) for roofline gating.
+pub const FLUID_RTX4070TI_BANDWIDTH_GB_S: f64 = 504.0
+pub const FLUID_M3_PRO_BANDWIDTH_GB_S: f64 = 150.0
+
+/// Pre-allocated frame-reusable GPU fluid splat batch. After `with_capacity`,
+/// steady-state `begin_frame`, `push_splat`, and `finalize` execute with
+/// strictly zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub struct FluidSplatBatch {
+    pub splats: Vec<FluidSplatParticle>
+    pub uniforms: FluidPassUniforms
+    pub preset: FluidOpticalPreset
+    pub last_stats: FluidSplatStats
+}
+
+pub fn FluidSplatBatch.with_capacity(
+    max_splats: u64,
+    preset_id: FluidOpticalPresetId = .Water,
+) -> FluidSplatBatch {
+    let cap = if max_splats < 16u64 { 16u64 } else { max_splats }
+    FluidSplatBatch {
+        splats: Vec.with_capacity<FluidSplatParticle>(cap),
+        uniforms: FluidPassUniforms {
+            viewport_size: [1920.0f32, 1080.0f32],
+            inv_viewport: [1.0f32 / 1920.0f32, 1.0f32 / 1080.0f32],
+            focal_px: 1080.0f32,
+            near_plane: 0.1f32,
+            far_plane: 100.0f32,
+            narrow_range_eps: 0.12f32,
+            filter_radius_world: 0.045f32,
+            max_kernel_px: 16u32,
+            particle_count: 0u32,
+            preset_id: preset_id.code(),
+            light_dir: [0.35f32, 0.82f32, 0.45f32],
+            thickness_scale: 1.0f32,
+        },
+        preset: FluidOpticalPreset.for_id(preset_id),
+        last_stats: FluidSplatStats {
+            splat_count: 0u32,
+            anisotropic_count: 0u32,
+            water_count: 0u32,
+            blood_count: 0u32,
+            slime_count: 0u32,
+            rejected_count: 0u32,
+            upload_bytes: 0u64,
+        },
+    }
+}
+
+priv fn fluid_unit_dir(v: [f32; 3]) -> [f32; 3] {
+    let q = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if q <= 1.0e-12f32 || !std.f32.is_finite(q) {
+        return [0.35f32, 0.82f32, 0.45f32]
+    }
+    let inv = 1.0f32 / std.f32.sqrt(q)
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// Reset per-frame splat storage while retaining pre-allocated capacity (0 heap allocs).
+pub fn FluidSplatBatch.begin_frame(
+    mut batch: FluidSplatBatch,
+    width: u32,
+    height: u32,
+    focal_px: f32,
+    near_plane: f32,
+    far_plane: f32,
+    preset_id: FluidOpticalPresetId,
+    light_dir: [f32; 3],
+    filter_radius_world: f32 = 0.045f32,
+    narrow_range_eps: f32 = 0.12f32,
+    max_kernel_px: u32 = 16u32,
+) -> () {
+    batch.splats.clear()
+    let wf = std.f32.max(width.to_f32(), 1.0f32)
+    let hf = std.f32.max(height.to_f32(), 1.0f32)
+    let near_c = std.f32.max(near_plane, 1.0e-3f32)
+    let far_c = std.f32.max(far_plane, near_c + 1.0f32)
+    let rad_w = std.f32.max(filter_radius_world, 1.0e-3f32)
+    let eps = std.f32.max(narrow_range_eps, 1.0e-3f32)
+    let kmax = std.num.clamp(max_kernel_px, 1u32, 32u32)
+    batch.preset = FluidOpticalPreset.for_id(preset_id)
+    batch.uniforms = FluidPassUniforms {
+        viewport_size: [wf, hf],
+        inv_viewport: [1.0f32 / wf, 1.0f32 / hf],
+        focal_px: std.f32.max(focal_px, 1.0f32),
+        near_plane: near_c,
+        far_plane: far_c,
+        narrow_range_eps: eps,
+        filter_radius_world: rad_w,
+        max_kernel_px: kmax,
+        particle_count: 0u32,
+        preset_id: preset_id.code(),
+        light_dir: fluid_unit_dir(light_dir),
+        thickness_scale: 1.0f32,
+    }
+    batch.last_stats.rejected_count = 0u32
+}
+
+/// Queue one anisotropic fluid splat particle (0 heap allocs within pre-allocated capacity).
+/// Rejects non-finite coordinates or non-positive radius cleanly.
+pub fn FluidSplatBatch.push_splat(mut batch: FluidSplatBatch, splat: FluidSplatParticle) -> bool {
+    if !(splat.radius > 0.0f32) || !std.f32.is_finite(splat.radius) ||
+        !std.f32.is_finite(splat.pos[0]) || !std.f32.is_finite(splat.pos[1]) || !std.f32.is_finite(splat.pos[2]) ||
+        !std.f32.is_finite(splat.thickness_weight) || splat.thickness_weight < 0.0f32 {
+        batch.last_stats.rejected_count += 1u32
+        return false
+    }
+    batch.splats.push(splat)
+    true
+}
+
+/// Finalize pass uniforms and exact upload byte accounting in place (0 heap allocs).
+pub fn FluidSplatBatch.finalize(mut batch: FluidSplatBatch) -> FluidSplatStats {
+    let n = batch.splats.len()
+    let aniso: u32 = 0u32
+    let water: u32 = 0u32
+    let blood: u32 = 0u32
+    let slime: u32 = 0u32
+    for i in 0u64..n {
+        let s = batch.splats[i]
+        if (s.flags & FLUID_SPLAT_FLAG_ANISOTROPIC) != 0u32 { aniso += 1u32 }
+        match s.preset() {
+            .Water => water += 1u32,
+            .Blood => blood += 1u32,
+            .Slime => slime += 1u32,
+        }
+    }
+    batch.uniforms.particle_count = n.to_u32()
+    let upload_bytes = FLUID_PASS_UNIFORMS_BYTES +
+        FLUID_OPTICAL_PRESET_BYTES +
+        n * FLUID_SPLAT_PARTICLE_BYTES
+    let stats = FluidSplatStats {
+        splat_count: n.to_u32(),
+        anisotropic_count: aniso,
+        water_count: water,
+        blood_count: blood,
+        slime_count: slime,
+        rejected_count: batch.last_stats.rejected_count,
+        upload_bytes,
+    }
+    batch.last_stats = stats
+    stats
+}
+
+priv fn fluid_push_f32_bits(mut buf: std.bytes.Bytes, v: f32) -> () {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    buf.push_u32_le(bits)
+}
+
+/// Deterministic 64-char hex BLAKE3 digest over the finalized fluid splat batch.
+pub fn FluidSplatBatch.blake3_hex(batch: FluidSplatBatch) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("FLKFLD01")
+    buf.push_u32_le(batch.uniforms.preset_id)
+    buf.push_u32_le(batch.splats.len().to_u32())
+    for s in batch.splats {
+        fluid_push_f32_bits(mut buf, s.pos[0])
+        fluid_push_f32_bits(mut buf, s.pos[1])
+        fluid_push_f32_bits(mut buf, s.pos[2])
+        fluid_push_f32_bits(mut buf, s.radius)
+        fluid_push_f32_bits(mut buf, s.thickness_weight)
+        buf.push_u32_le(s.axis0_xy_f16)
+        buf.push_u32_le(s.axis0_z_axis1_x_f16)
+        buf.push_u32_le(s.axis1_yz_f16)
+        buf.push_u32_le(s.axis2_scale_stretch_f16)
+        buf.push_u32_le(s.preset_id)
+        buf.push_u32_le(s.flags)
+        buf.push_u32_le(s.particle_id)
+    }
+    std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}
+
+/// Roofline DRAM bandwidth and pass-time budget report (`<= 64 B`, `@derive(Copy, Eq)`).
+@derive(Copy, Eq)
+pub struct FluidRooflineReport {
+    pub dram_bytes_total: u64
+    pub splat_bytes: u64
+    pub filter_bytes: u64
+    pub composite_bytes: u64
+    pub splat_ms: f64
+    pub filter_ms: f64
+    pub composite_ms: f64
+    pub total_ms: f64
+}
+
+/// Compute physics-limit DRAM roofline timing for the 3-stage SSFR pipeline:
+///   1. Anisotropic ellipsoid splat (`R32F` depth + `R16F` thickness, `6 B/px` over covered overdraw)
+///   2. 2-pass separable Narrow-Range depth filter (H + V ping-pong on `R32F`, `16 B/px` DRAM)
+///   3. Optical composite (read `R32F` depth + `R16F` thickness + `RGBA16F` HDR bg, write `RGBA16F` HDR = `22 B/px`)
+/// Uses achievable sustained DRAM bandwidth `peak_gb_s * efficiency`.
+pub fn fluid_compute_roofline(
+    width: u32,
+    height: u32,
+    particle_count: u32,
+    peak_bandwidth_gb_s: f64,
+    efficiency: f64 = 0.70,
+    fluid_coverage: f64 = 0.35,
+    splat_overdraw: f64 = 3.0,
+) -> FluidRooflineReport fails { floki_core.FlokiError } {
+    if width == 0u32 || height == 0u32 ||
+        !std.f64.is_finite(peak_bandwidth_gb_s) || peak_bandwidth_gb_s <= 0.0 ||
+        !std.f64.is_finite(efficiency) || efficiency <= 0.0 || efficiency > 1.0 ||
+        !std.f64.is_finite(fluid_coverage) || fluid_coverage <= 0.0 || fluid_coverage > 1.0 ||
+        !std.f64.is_finite(splat_overdraw) || splat_overdraw < 1.0 {
+        fail .Invalid { field: "fluid.roofline" }
+    }
+    let px = width.to_u64() * height.to_u64()
+    let particle_read = particle_count.to_u64() * FLUID_SPLAT_PARTICLE_BYTES
+    let splat_px_bytes = (px.to_f64() * fluid_coverage * splat_overdraw * 6.0).to_u64()
+    let splat_bytes = particle_read + splat_px_bytes
+    let filter_bytes = px * 16u64
+    let composite_bytes = px * 22u64
+    let dram_bytes_total = splat_bytes + filter_bytes + composite_bytes
+
+    // Convert bytes / (effective GB/s) to milliseconds (`bytes / (eff_gb_s * 1e6)`).
+    let eff_bytes_per_ms = peak_bandwidth_gb_s * efficiency * 1.0e6
+    let splat_ms = splat_bytes.to_f64() / eff_bytes_per_ms
+    let filter_ms = filter_bytes.to_f64() / eff_bytes_per_ms
+    let composite_ms = composite_bytes.to_f64() / eff_bytes_per_ms
+    FluidRooflineReport {
+        dram_bytes_total,
+        splat_bytes,
+        filter_bytes,
+        composite_bytes,
+        splat_ms,
+        filter_ms,
+        composite_ms,
+        total_ms: splat_ms + filter_ms + composite_ms,
+    }
+}
