@@ -446,7 +446,7 @@ blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/m
 
 ## Check inline ray queries
 
-The [query generator](vk/query/shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene_v2/query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
+The [query generator](vk/query/shader.blood) emits one Slang program for the [Vulkan](../../docs/vulkan-query.md), [DXR](../../docs/dxr-query.md) and [Metal](../../docs/metal-query.md) paths. Each path checks the source, compiler output and reflection before dispatch. The [scene bridge](../render/scene/query.blood) preserves the correspondence between measurements and authored surfaces. Use the [CLI](../cli/README.md#prepare-and-audit-an-offline-compute-program) for offline builds. A device run requires separate permission and a dedicated Windows x64 or Apple silicon process.
 
 ## Layered finishes on the film camera
 

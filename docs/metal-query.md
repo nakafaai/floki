@@ -32,7 +32,7 @@ The [shared generator](../pkg/gpu/vk/query/shader.blood) compiles the near plane
 
 ## Input and readback contract
 
-Use `floki_gpu.vk_probe.query_calibration()` for four reference frames or supply `plan.frames()` from a [scene query plan](../pkg/render/scene_v2/query.blood). The [batch preflight](../pkg/gpu/apple/query/rows.blood) checks 1 to 256 frames, at most 4,194,304 rays in total and at most 16,777,216 ray-instance-triangle intersections. A frame accepts 1 to 1,048,576 nonindexed triangles, 1 to 65,536 instances with unique 24-bit IDs and 1 to 1,048,576 rays. Nonfinite coordinates, singular transforms and zero directions fail before device access.
+Use `floki_gpu.vk_probe.query_calibration()` for four reference frames or supply `plan.frames()` from a [scene query plan](../pkg/render/scene/query.blood). The [batch preflight](../pkg/gpu/apple/query/rows.blood) checks 1 to 256 frames, at most 4,194,304 rays in total and at most 16,777,216 ray-instance-triangle intersections. A frame accepts 1 to 1,048,576 nonindexed triangles, 1 to 65,536 instances with unique 24-bit IDs and 1 to 1,048,576 rays. Nonfinite coordinates, singular transforms and zero directions fail before device access.
 
 | Metal slot | Content |
 | ---: | --- |

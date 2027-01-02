@@ -48,7 +48,7 @@ For offline Metal compilation, translate each Slang entry separately with `-stag
 
 ### Regression fixtures
 
-Run `blood --frozen test pkg/denoise --engine native`. The [SVGF-v2 tests](svgf_v2_tests.blood) move a four-pixel emissive stripe four pixels per frame across eight frames on a uniform secondary plane. They measure residual energy in the previous stripe divided by its original energy, check exact lit and dark values, and require accepted history on the moving target. Controls use a stationary running average and the same filter with primary motion. A seeded 32 by 32 noisy plate checks at least fourfold variance reduction at alpha 0.45, alongside an exact step edge at alpha 0.01.
+Run `blood --frozen test pkg/denoise --engine native`. The [SVGF tests](svgf_tests.blood) move a four-pixel emissive stripe four pixels per frame across eight frames on a uniform secondary plane. They measure residual energy in the previous stripe divided by its original energy, check exact lit and dark values, and require accepted history on the moving target. Controls use a stationary running average and the same filter with primary motion. A seeded 32 by 32 noisy plate checks at least fourfold variance reduction at alpha 0.45, alongside an exact step edge at alpha 0.01.
 
 ## Single-color exports
 

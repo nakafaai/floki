@@ -116,7 +116,7 @@ Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-g
 
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |
-| Core | [Scalar declarations](../pkg/core/ffi.blood) and [v2 codec](../pkg/core/frame_v2.blood) | None (always Pure Blood) |
+| Core | [Scalar declarations](../pkg/core/ffi.blood) and [frame codec](../pkg/core/frame_packet.blood) | None (always Pure Blood) |
 | Windows GPU | [DxFrameRenderer](../pkg/gpu/dx/frame/renderer.blood), [DxFrameEncoder](../pkg/gpu/dx/video/encoder.blood), [DxCompute](../pkg/gpu/dx/compute/batch.blood), [in-memory HLSL](../pkg/gpu/dx/frame/shader.blood) | `floki_d3d12.c`, `floki_nvenc_abi.h`, `floki_shaders.hlsl` |
 | Apple GPU | [apple_probe.Renderer](../pkg/gpu/apple/render/renderer.blood), [apple_probe.FrameEncoder](../pkg/gpu/apple/stream/encoder.blood), [in-memory MSL](../pkg/gpu/apple/render/program.blood) | `floki_metal.h`, `floki_metal.m` |
 | Vulkan GPU | [VkFrameRenderer](../pkg/gpu/vk/render/renderer.blood), [VkChain](../pkg/gpu/vk/compute/execute.blood), [Vulkan shader generator](../pkg/gpu/vk/render/shader.blood), [Blood build program](../scripts/compile_slang.blood) | `floki_vk_rt.c`, `floki_vk_rt.h`, `floki_vk_abi.h`, `vk_device.h`, `vk_geometry.h`, `vk_rt_selftest.c`, `floki_npr.slang` |
