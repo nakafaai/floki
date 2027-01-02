@@ -1,6 +1,6 @@
 # CPU compositing in scene-linear AP1
 
-Use the [composition graph](../pkg/render/comp_graph.blood) to combine linear image plates, masks and effects in `floki_render`. Every operation runs on the CPU. The output is a signed-window `CompFrame` of associated, scene-linear AP1 samples. Preserve this frame as the master. Apply a display view to a separate buffer.
+Use the [composition graph](../pkg/render/comp/graph.blood) to combine linear image plates, masks and effects in `floki_render`. Every operation runs on the CPU. The output is a signed-window `CompFrame` of associated, scene-linear AP1 samples. Preserve this frame as the master. Apply a display view to a separate buffer.
 
 ## Start with two pixels
 
@@ -45,7 +45,7 @@ The graph takes ownership of its arrays when compiled. Keep the resulting progra
 
 ## Connect a plate
 
-A [window](../pkg/render/comp_pixels.blood) starts at signed pixel center `(x, y)`. X increases rightward and Y downward. The last center is `(x + width - 1, y + height - 1)`. Supply exactly `width * height` samples, left to right and top to bottom. A smaller source window is transparent elsewhere. Operations see transparent black outside the working canvas. Include overscan in the canvas before applying transforms or filters, then request the display crop.
+A [window](../pkg/render/comp/pixels.blood) starts at signed pixel center `(x, y)`. X increases rightward and Y downward. The last center is `(x + width - 1, y + height - 1)`. Supply exactly `width * height` samples, left to right and top to bottom. A smaller source window is transparent elsewhere. Operations see transparent black outside the working canvas. Include overscan in the canvas before applying transforms or filters, then request the display crop.
 
 For the [profiled EXR reader](../pkg/interop/exr.blood), use a caller that can already access both packages. The bridge below accepts the explicit ACEScg profile and preserves the data window origin. The caller retains the original metadata and data planes. The render package only consumes core values.
 
@@ -110,7 +110,7 @@ Use FLOAT for red to carry 84000. Converting the IDs to float32 would make the f
 
 ### Parent space and time
 
-[Layer controls](../pkg/render/comp_transform.blood) use integer pixel centers. Scale about the pivot, rotate clockwise in degrees, then translate. Negative scale mirrors a layer. Each parent samples its own properties before requesting the child at
+[Layer controls](../pkg/render/comp/transform.blood) use integer pixel centers. Scale about the pivot, rotate clockwise in degrees, then translate. Negative scale mirrors a layer. Each parent samples its own properties before requesting the child at
 
 ```text
 source_ns + floor((parent_ns - start_ns) * rate_num / rate_den)
@@ -120,13 +120,13 @@ A negative rate reverses time. A zero numerator freezes it. A `CompValue` is a c
 
 ### Animated masks
 
-A [mask](../pkg/render/comp_mask.blood) is one closed cubic Bézier contour with an even-odd fill. Use stable, distinct point IDs in the same order on every key. Handles are offsets from the anchor. The incoming and outgoing handles interpolate with the anchor. The current key's `occluded` flag appears on the corresponding inspection request. Geometry continues to interpolate behind an occluder. Use a separate matte to cut the covered region.
+A [mask](../pkg/render/comp/mask.blood) is one closed cubic Bézier contour with an even-odd fill. Use stable, distinct point IDs in the same order on every key. Handles are offsets from the anchor. The incoming and outgoing handles interpolate with the anchor. The current key's `occluded` flag appears on the corresponding inspection request. Geometry continues to interpolate behind an occluder. Use a separate matte to cut the covered region.
 
 Positive expansion grows the contour. Negative expansion contracts it. Feather is the total linear transition width in pixels. The CPU evaluator subdivides each cubic to a control-hull distance of at most 1/32 pixel from the finite chord. A fixed 4 by 4 subpixel grid estimates coverage in the edge band. Thin details smaller than the grid can be missed. Compose multiple contours as separate masks.
 
 ## Calibrate color once
 
-The [LUT API](../pkg/render/comp_lut.blood) accepts a uniform, bounded three-dimensional lattice over straight AP1 RGB. Each channel has its own finite lower and upper endpoint. Both endpoints are included. `CompLut.from_samples` consumes exactly `edge³` finite RGB triples in red-fastest order, then green, then blue. `CompLut.bake` samples a pure Blood function at those vertices. Runtime interpolation is trilinear.
+The [LUT API](../pkg/render/comp/lut.blood) accepts a uniform, bounded three-dimensional lattice over straight AP1 RGB. Each channel has its own finite lower and upper endpoint. Both endpoints are included. `CompLut.from_samples` consumes exactly `edge³` finite RGB triples in red-fastest order, then green, then blue. `CompLut.bake` samples a pure Blood function at those vertices. Runtime interpolation is trilinear.
 
 This illustrative view maps the interval `[-1, 7]` linearly into `[0, 1]`. It is a synthetic proof transform with no monitor calibration.
 
@@ -158,7 +158,7 @@ An externally baked transform can come from an authorized color pipeline. This A
 
 ## Check a tile against the master
 
-`program.inspect(time, area)?` returns the [execution schedule](../pkg/render/comp_plan.blood), including each node's local time and requested window. Requests for the same node and time share one bounding rectangle. The [filter passes](../pkg/render/comp_filter.blood) accumulate tap weights in a fixed order with transparent padding. X and Y support accumulate through successive effects. Bilinear transforms project tile corners into source space, and displacements expand the source by the field's maximum absolute offsets rounded up.
+`program.inspect(time, area)?` returns the [execution schedule](../pkg/render/comp/plan.blood), including each node's local time and requested window. Requests for the same node and time share one bounding rectangle. The [filter passes](../pkg/render/comp/filter.blood) accumulate tap weights in a fixed order with transparent padding. X and Y support accumulate through successive effects. Bilinear transforms project tile corners into source space, and displacements expand the source by the field's maximum absolute offsets rounded up.
 
 - Use `.Full` as a control. Every reachable job evaluates the entire canvas. This can surface an invalid sample that a tile never reads.
 - Use `.Tile(window)` for a nonempty subwindow of the canvas. Compare the returned pixels at their absolute coordinates. The result contains no halo. Conservative support may include samples beyond the visible crop.
@@ -182,9 +182,9 @@ An externally baked transform can come from an authorized color pipeline. This A
 From the workspace root with the locked Blood toolchain, run the focused files in the render package.
 
 ```sh
-blood --frozen test pkg/render/comp_pixels_tests.blood pkg/render/comp_lut_tests.blood pkg/render/comp_transform_tests.blood
-blood --frozen test pkg/render/comp_graph_tests.blood pkg/render/comp_plan_tests.blood pkg/render/comp_render_tests.blood
-blood --frozen test pkg/render/comp_filter_tests.blood pkg/render/comp_mask_tests.blood pkg/render/comp_tiles_tests.blood
+blood --frozen test pkg/render/comp/pixels_tests.blood pkg/render/comp/lut_tests.blood pkg/render/comp/transform_tests.blood
+blood --frozen test pkg/render/comp/graph_tests.blood pkg/render/comp/plan_tests.blood pkg/render/comp/render_tests.blood
+blood --frozen test pkg/render/comp/filter_tests.blood pkg/render/comp/mask_tests.blood pkg/render/comp/tiles_tests.blood
 ```
 
-The [tile controls](../pkg/render/comp_tiles_tests.blood) compare float32 bits for every channel across overlapping crops, one-pixel requests, animated masks, distortion, filters and nested layer seeks. The [color controls](../pkg/render/comp_lut_tests.blood) include a pinned lattice and a synthetic 5 by 5 by 5 cube. For the latter, the reference digest covers 68 RGB swatches processed by FFmpeg 9.0.2 with trilinear interpolation in planar float32. Running the test only requires Blood. These checks establish no GPU, cross-platform or external color-configuration parity.
+The [tile controls](../pkg/render/comp/tiles_tests.blood) compare float32 bits for every channel across overlapping crops, one-pixel requests, animated masks, distortion, filters and nested layer seeks. The [color controls](../pkg/render/comp/lut_tests.blood) include a pinned lattice and a synthetic 5 by 5 by 5 cube. For the latter, the reference digest covers 68 RGB swatches processed by FFmpeg 9.0.2 with trilinear interpolation in planar float32. Running the test only requires Blood. These checks establish no GPU, cross-platform or external color-configuration parity.

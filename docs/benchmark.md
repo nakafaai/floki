@@ -54,7 +54,7 @@ Use these object fields in the listed order. SHA-256 values are lower-case hex s
 
 Use `device_sha256 = SHA256(std.json.encode(receipt.adapter))` on the approved device. Include the adapter identity, shader admission policy, shutter, camera, sample schedule, warm-up and comparison boundary in the frozen profile and environment. Authenticate the executed binaries, submitted shaders, timer and sensor evidence independently. The offline checks do not prove which hardware generated a file.
 
-At budget `p`, use one stratum below 8, two below 32 and four otherwise. For stratum `j` of `k`, start at `j × (p / k)` and use `p / k` samples. At frame `i`, compute `x = clamp((abs(i - 105) - 21) / 13, 0, 1)` and `d = 0.20 + 0.20 × x × x × (3 - 2 × x)`. The screen time is `(i + 0.2 + d × ((j + 0.5) / k - 0.5)) / 30`. The second clock uses [rainlight_clock](../pkg/cinema/rainlight.blood) on that exact value. Compare both by bit pattern.
+At budget `p`, use one stratum below 8, two below 32 and four otherwise. For stratum `j` of `k`, start at `j × (p / k)` and use `p / k` samples. At frame `i`, compute `x = clamp((abs(i - 105) - 21) / 13, 0, 1)` and `d = 0.20 + 0.20 × x × x × (3 - 2 × x)`. The screen time is `(i + 0.2 + d × ((j + 0.5) / k - 0.5)) / 30`. The second clock uses [rainlight_clock](../pkg/cinema/studies/rainlight/study.blood) on that exact value. Compare both by bit pattern.
 
 Hash [camera rows 2 through 5](../pkg/gpu/film_rows.blood) as 16 little-endian binary32 words in row order. Append each xyz triple and its fourth value in turn, `eye, half_tan`, `forward, focus`, `right, aperture`, then `up, +0.0`. Use the independently approved lens digest for each stratum. An image receipt without camera or timing evidence cannot supply a measured leg.
 

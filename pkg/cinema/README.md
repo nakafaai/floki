@@ -6,11 +6,11 @@ Bake a single [After Rain](../../docs/after-rain.md) take to share contact, simu
 
 ## Retime a physical contact
 
-The [Rainlight edit](rainlight.blood) maps eight seconds of screen time into a continuous physical clock. `rainlight_exposure` samples the falling drops, airborne bead and wet flame at one exposure time. `rainlight_cue` inverts the clock for a 48 kHz track. Changing the shutter must leave the time of the audio contact untouched.
+The [Rainlight edit](studies/rainlight/study.blood) maps eight seconds of screen time into a continuous physical clock. `rainlight_exposure` samples the falling drops, airborne bead and wet flame at one exposure time. `rainlight_cue` inverts the clock for a 48 kHz track. Changing the shutter must leave the time of the audio contact untouched. Study-specific scenes live under `studies/after_rain/` and `studies/rainlight/`, while editorial timeline and conform modules live under `edit/`.
 
 ## Choose a camera
 
-- [`camera_pair_for_shot`](cinema.blood) uses the ABI 1 shot, a nominal 24 mm vertical gate and the existing editorial reframe. It returns a `CameraPair` for the renderer.
+- [`camera_pair_for_shot`](camera_pair.blood) uses the ABI 1 shot, a nominal 24 mm vertical gate and the existing editorial reframe. It returns a `CameraPair` for the renderer.
 - [`OpticalCamera.new`](optical_camera.blood) compiles the shot with a finite-focus lens. It returns an `OpticalFrame` when sampled. This contains the same `CameraPair` type, the actual eye, both film gates, exposure compensation, time and solver tick.
 - `OpticalCamera.from_rig` accepts a prepared [`CameraRig3D`](moves.blood), a [`VerticalReframeTrack`](reframe.blood), the shot start and optics. Use it for an independent camera angle, a pivot or a timed focus pull. Sample it with the same snapshot and poses as the first camera.
 
@@ -96,7 +96,7 @@ The optical path is a CPU library API. ABI 1 JSON has no optical or speaker trac
 
 ## Edit and conform
 
-[EditTimeline](edit.blood) keeps record frames and 48 kHz samples in separate half-open intervals. Supply an [EditIndex](edit_media.blood) from the decoder, including signed presentation timestamps, durations in container ticks, original extent and per-channel sample count. Audio starts at `origin_pts` after removing priming and padding. Use decoded presentation order. Here `bytes` holds the original data. Its `index` must cover at least five output frames and 8,008 stereo sample pairs. The [VFR fixture](edit_media_tests.blood) shows a suitable index.
+[EditTimeline](edit/timeline.blood) keeps record frames and 48 kHz samples in separate half-open intervals. Supply an [EditIndex](edit/media.blood) from the decoder, including signed presentation timestamps, durations in container ticks, original extent and per-channel sample count. Audio starts at `origin_pts` after removing priming and padding. Use decoded presentation order. Here `bytes` holds the original data. Its `index` must cover at least five output frames and 8,008 stereo sample pairs. The [VFR fixture](edit/media_tests.blood) shows a suitable index.
 
 ```blood
 let content = floki_cinema.EditContent.of(bytes)
@@ -119,23 +119,23 @@ let frame = trimmed.frame(reels.view_of(), 1, .Master)?
 frame.require_master()?
 ```
 
-- [Revise](edit_ops.blood) applies a batch to a new list. Trim keeps record positions. Lift leaves a gap. Ripple shifts the suffix of one track in its own units. Set the sequence length explicitly. Keep the prior list for undo.
+- [Revise](edit/ops.blood) applies a batch to a new list. Trim keeps record positions. Lift leaves a gap. Ripple shifts the suffix of one track in its own units. Set the sequence length explicitly. Keep the prior list for undo.
 - For large files, stream blocks through `std.hash.Blake3.new()` and `hash.update(block)`, then call `EditContent.finish(move hash)`. Save `cut.encode()` and each `reel.record()`. Reopen the index with `EditReel.offline`, then use `EditTimeline.restore`. Relink with the probed index, location and actual content hash. A new take needs a new reel identity. Proxies require matching parent and timing metadata.
-- Inspect `cut.missing(reels, range, .Master)` before export. Read `frame.pictures()` and `frame.sound()` in order. Verify each opened input against its digest with `input.verify(content)`. Decode the requested original ranges, preserving channel order. [frame.master](edit_export.blood) accepts matching scene-linear AP1 premultiplied plates and interleaved float PCM. It returns pixels, samples and exact record times for the encoder. All plates must match the requested extent. Constant positive varispeed uses sample hold.
-- [changes and affected](edit_damage.blood) return picture and sound ranges separately. Include filter support with `EditContext`. Use `impact.frames(cut.rate())` to schedule complete display intervals.
+- Inspect `cut.missing(reels, range, .Master)` before export. Read `frame.pictures()` and `frame.sound()` in order. Verify each opened input against its digest with `input.verify(content)`. Decode the requested original ranges, preserving channel order. [frame.master](edit/export.blood) accepts matching scene-linear AP1 premultiplied plates and interleaved float PCM. It returns pixels, samples and exact record times for the encoder. All plates must match the requested extent. Constant positive varispeed uses sample hold.
+- [changes and affected](edit/damage.blood) return picture and sound ranges separately. Include filter support with `EditContext`. Use `impact.frames(cut.rate())` to schedule complete display intervals.
 
-The [linked trim tests](edit_ops_tests.blood) check audio phase across successive cuts. The [master tests](edit_export_tests.blood) cover original input and format errors. Media decoding and output encoding belong to the caller. The saved decisions use Floki's own versioned list.
+The [linked trim tests](edit/ops_tests.blood) check audio phase across successive cuts. The [master tests](edit/export_tests.blood) cover original input and format errors. Media decoding and output encoding belong to the caller. The saved decisions use Floki's own versioned list.
 
 ## Track a plate
 
-Seed [EditTracker](edit_tracking.blood) on a textured patch, check the correlation margin and reseed after a loss. Use [edit_fit_plane](edit_plane.blood) for a card or wall. Inspect the inlier indices before projecting the corners. The [planar tests](edit_plane_tests.blood) include rotation, occlusion and independent points.
+Seed [EditTracker](edit/tracking.blood) on a textured patch, check the correlation margin and reseed after a loss. Use [edit_fit_plane](edit/plane.blood) for a card or wall. Inspect the inlier indices before projecting the corners. The [planar tests](edit/plane_tests.blood) include rotation, occlusion and independent points.
 
-For surveyed 3D landmarks, start with a nearby [EditPose](edit_pose.blood). Use the same camera calibration throughout. Supply focal lengths in pixels and a principal point, or use `EditLens.from_gate` with the sampled film gate, image extent and first radial coefficient. The local camera faces negative Z. The center of the top-left pixel is (0, 0). The radial model multiplies each normalized coordinate by `1 + radial * radius^2` for radii up to two, with coefficients from -0.07 to 1.0.
+For surveyed 3D landmarks, start with a nearby [EditPose](edit/pose.blood). Use the same camera calibration throughout. Supply focal lengths in pixels and a principal point, or use `EditLens.from_gate` with the sampled film gate, image extent and first radial coefficient. The local camera faces negative Z. The center of the top-left pixel is (0, 0). The radial model multiplies each normalized coordinate by `1 + radial * radius^2` for radii up to two, with coefficients from -0.07 to 1.0.
 
-[edit_fit_camera](edit_fit.blood) accepts 6 to 4,096 observations and a tolerance in pixels. All surveyed points must project in front of the camera in its supported domain. The fit needs a full-rank system and at least six inliers forming a strict majority. It returns camera pose, inlier indices and RMS pixel error. On loss, reacquire the markers. Calibration and world geometry are inputs. For stabilization, `reference.source_pixel(moving, lens, target, depth_m)?` returns the moving plate coordinate at the target's **axial depth in the reference camera**. Check coverage and visibility at the returned location. See the [parallax and recovery tests](edit_pose_tests.blood).
+[edit_fit_camera](edit/fit.blood) accepts 6 to 4,096 observations and a tolerance in pixels. All surveyed points must project in front of the camera in its supported domain. The fit needs a full-rank system and at least six inliers forming a strict majority. It returns camera pose, inlier indices and RMS pixel error. On loss, reacquire the markers. Calibration and world geometry are inputs. For stabilization, `reference.source_pixel(moving, lens, target, depth_m)?` returns the moving plate coordinate at the target's **axial depth in the reference camera**. Check coverage and visibility at the returned location. See the [parallax and recovery tests](edit/pose_tests.blood).
 
 ## Animate text
 
-Supply glyph IDs, ink rectangles, kerning and metrics from a licensed font to [edit_layout](edit_text.blood). Its single-direction profile covers printable ASCII, U+00C0 through U+00FF and unpointed Hebrew letters with spaces. Inspect [layout errors](edit_text_tests.blood) for direction changes, complex clusters, missing glyphs and overflow.
+Supply glyph IDs, ink rectangles, kerning and metrics from a licensed font to [edit_layout](edit/text.blood). Its single-direction profile covers printable ASCII, U+00C0 through U+00FF and unpointed Hebrew letters with spaces. Inspect [layout errors](edit/text_tests.blood) for direction changes, complex clusters, missing glyphs and overflow.
 
-[EditLayout.animate](edit_entrance.blood) returns indices into the layout, opacity, origins and transformed ink corners at an integer record tick. Stagger follows visual order. For complex text, supply an externally shaped layout with adjacent glyphs of a cluster sharing their UTF-8 byte range. Marks then share the base's pivot and timing. A visible corner outside the safe box reports its source byte. The caller rasterizes the glyphs. See [rotation and right-to-left examples](edit_entrance_tests.blood).
+[EditLayout.animate](edit/entrance.blood) returns indices into the layout, opacity, origins and transformed ink corners at an integer record tick. Stagger follows visual order. For complex text, supply an externally shaped layout with adjacent glyphs of a cluster sharing their UTF-8 byte range. Marks then share the base's pivot and timing. A visible corner outside the safe box reports its source byte. The caller rasterizes the glyphs. See [rotation and right-to-left examples](edit/entrance_tests.blood).
