@@ -53,7 +53,7 @@ git ls-tree -r --full-tree HEAD > tree.txt
 blood --frozen --read-only-store lint --json
 ```
 
-Done when `check-dag` passes (49 packages, 217 grants), `check-arch` reports `ok: true` against [ARCHITECTURE.md](../../ARCHITECTURE.md), `audit-source` reports `only_blood_sources: true` and `native_source_files: []`, `check-standards` passes (pass `git show BASE:pkg/cli/standards/limits.blood > previous.blood` against a base), `check-docs` passes, and `lint --json` reports `count: 0`.
+Done when `check-dag` passes (50 packages, 227 grants), `check-arch` reports `ok: true` against [ARCHITECTURE.md](../../ARCHITECTURE.md), `audit-source` reports `only_blood_sources: true` and `native_source_files: []`, `check-standards` passes (pass `git show BASE:pkg/cli/standards/limits.blood > previous.blood` against a base), `check-docs` passes, and `lint --json` reports `count: 0`.
 
 ## Film, editorial, color, and proof workflows
 
@@ -103,6 +103,13 @@ Three 5-second DXR studies (`spindrift`, `cinder`, `patina`, 150 frames @ 30 fps
 ```
 
 See [docs/film-studies.md](../../docs/film-studies.md) for shader compilation, shutter strata, and delivery checks.
+
+## SOTA Hybrid Audio and Multimodal QA
+
+- **SOTA Hybrid Audio:** Pair verified field recordings, recorded Foley, and original acoustic music with audited AI studio audio generation (Google Flow Music Lyria 4, Astra 6.3 `audiogen`, ElevenLabs). Strictly ban code-synthesized oscillators/beeps and unverified audio. Keep `CREDITS.md` provenance and SHA-256 pins for every input recording and stem, master at 48 kHz stereo with BS.1770 / EBU R128 loudness and clipping checks, and keep private `.dat` continuation files (such as `ambience.dat` or `sound.dat.gz`) out of Git and asset directories (`floki_title` and `floki game import` reject them fail-closed).
+- **Capability-First Native Multimodal QA:** Review rendered frames, MP4 deliverables, and decoded audio natively with whichever capable model fits the availability and modality (zero rigid model lockout):
+  - **Astra 6.3 (`gpt-6.3-astra`):** `video_understanding` up to 60 fps and 1:1 `view_image`; pair with a 48 kHz stereo `.wav` mastering/clipping check to compensate for its 24 kHz mono audio downsample.
+  - **Neon XHigh (`gemini-4-neon`):** local `read_file` with `VideoOptions` up to 24 fps and `AudioOptions` up to 30 min, including `.flac` and offline-only clips.
 
 ## Cross-repo `package.lock` dogfooding
 

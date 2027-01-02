@@ -21,7 +21,7 @@ Validate [`TitleSpec`](spec.blood) via [`spec.validate()`](check.blood) (`TitleI
 
 [`TitleSpec.encode_plan()`](plan_codec.blood) writes little-endian `FLKPLAN1` (max 16 MiB); `plan_digest()` hashes exact encoded bytes with SHA-256, and `ContentLedger.digest()` hashes `FLKCONT1`.
 
-**Anti-JSON/glTF policy ([`documents.blood`](documents.blood)):** World keys, content keys, resource keys and portable asset paths reject JSON-family and glTF extensions in every path segment case-insensitively after stripping trailing `.gz`, `.zst`, `.zip`, `.xz` and `.bz2` layers. For example, `levels.JSONC.zip.gz/map.fmesh` fails (`UnsupportedWorldKey` / `UnsupportedContentKey`), while `run.json.actions` stays valid.
+**Anti-JSON/glTF and continuation-token policy ([`documents.blood`](documents.blood)):** World keys, content keys, resource keys and portable asset paths reject JSON-family, glTF, and private `.dat` audio continuation token extensions in every path segment case-insensitively after stripping trailing `.gz`, `.zst`, `.zip`, `.xz` and `.bz2` layers (`is_json_or_gltf_path`, `is_private_continuation_path`). For example, `levels.JSONC.zip.gz/map.fmesh` and `audio/sound.dat.gz` fail closed (`UnsupportedWorldKey`, `UnsupportedContentKey`, or `resource.format.continuation`), while `run.json.actions` and `audio/ambience.dat.wav` stay valid.
 
 ### Supply resources before play
 
@@ -30,8 +30,8 @@ Provide one [`Resource`](resources/verify.blood) per `ContentBinding` (empty lis
 - **Worlds:** Encode a [`LevelDocument`](level/scene.blood) via `doc.encode_level()?`; validation verifies ID/key/digest pins and cooks the level.
 - **Opaque assets and canonical `.fmesh`/`.fpcg` admission ([`documents.blood`](documents.blood)):** Non-world payloads fail closed on disguised UTF-8 JSON (`{`/`[`), XML/HTML (`<`), GLB (`glTF`), ZIP (`PK`) and native executables (`MZ`, ELF, Mach-O) even if renamed, and typed extensions must match `ContentKind`, magic and bounds:
   - `.fmesh`: single canonical version 3 meshlet binary (`FMESH\0\r\n`, >= 88 B) under `ContentKind.Mesh`.
-  - `.fpcg`: canonical version 1 procedural asset (`FPCG\0\r\n\0`, >= 20 B) under `World`, `Mesh`, or `Texture`; `is_runtime_asset_path` ([`assets/asset.blood`](assets/asset.blood)) admits `.fpcg` alongside `.fmesh`, `.ktx2`, `.wav`, `.exr`, `.png` and `.fpak` without changing cook `AssetFormat` tags.
-  - `.png`, `.ktx2`, `.exr` (`Texture`), `.r8`, `.wav` (`Audio`), `.fpak`.
+  - `.fpcg`: canonical version 1 procedural asset (`FPCG\0\r\n\0`, >= 20 B) under `World`, `Mesh`, or `Texture`; `is_runtime_asset_path` ([`assets/asset.blood`](assets/asset.blood)) admits `.fpcg` and `.qoa` alongside `.fmesh`, `.ktx2`, `.wav`, `.exr`, `.png` and `.fpak` without changing cook `AssetFormat` tags.
+  - `.png`, `.ktx2`, `.exr` (`Texture`), `.r8`, `.wav`, `.qoa` (`qoaf`, >= 16 B, `Audio`), `.fpak`. Private `.dat` continuation files (`ambience.dat`, `sound.dat.gz`) fail closed with `resource.format.continuation`.
 
 ### Schedule and plan example
 

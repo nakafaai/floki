@@ -6,7 +6,7 @@ version: 2
 
 # Floki game pipeline
 
-Use Blood 0.0.30 and a matching Floki CLI. Review title source and `package.lock` before running a build or player; titles can execute host code. Keep authoring in Pure Blood with binary `game.plan` and canonical binary assets (`.fmesh`, `.fpcg`, `.ktx2`, `.wav`, `.exr`, `.png`, `.fpak`); keep JSON, GLB, glTF and native sources out of the project.
+Use Blood 0.0.30 and a matching Floki CLI. Review title source and `package.lock` before running a build or player; titles can execute host code. Keep authoring in Pure Blood with binary `game.plan` and canonical binary assets (`.fmesh`, `.fpcg`, `.ktx2`, `.wav`, `.qoa`, `.exr`, `.png`, `.fpak`); keep JSON, GLB, glTF, private `.dat` continuation tokens and native sources out of the project.
 
 ## Start a title outside the engine checkout
 
@@ -71,4 +71,10 @@ Use `--launch game` on Linux/macOS and optional `--runtime PATH` for a self-cont
 
 For bounded offline jobs: `floki game job schema`, `start`, `status`, `run` (or `cancel` while queued), `result`. Keep paths relative without links or traversal.
 
-See [CLI commands](../../pkg/cli/README.md), [player ABI](../../pkg/player/README.md), [title contract](../../pkg/title/README.md), [capability catalog](../../docs/game-capability-catalog.md) and [eval tests](../../pkg/cli/game/skill_eval_tests.blood).
+## Game audio workflow and multimodal QA
+
+- **End-to-end game audio pipeline:** Source verified field recordings/Foley or audited AI studio audio (Astra 6.3 `audiogen`, Google Flow Music Lyria 4, ElevenLabs; zero code-synthesized beeps/oscillators) -> master to canonical 48 kHz 16/24-bit PCM `.wav` with `CREDITS.md` provenance and SHA-256 pins -> import via `floki game import SRC OUT --license SPDX-EXPR --audio-codec qoa` (or `--audio-codec wav` for lossless stems) -> packed `.qoa` (3.2 bpp) inside verified `assets.fpak` plus `assets_manifest.blood` -> stream and mix at runtime through the lock-free 64-voice spatial realtime mixer ([`pkg/audio/realtime/`](../../pkg/audio/realtime/engine.blood), up to 128 active / 256 virtualized voices, HRTF/stereo panning, physics occlusion, shared FDN reverb, and beat-synced music decks).
+- **Private `.dat` continuation hygiene:** Keep generator continuation tokens (such as `ambience.dat` or `sound.dat.gz`) strictly outside the game project, asset directories, and Git. `floki_title` (`is_private_continuation_path`, `validate_opaque_asset_payload`, `valid_asset_relative_path`) and `floki game import` reject `.dat` continuation paths fail-closed.
+- **Capability-First Native Multimodal QA:** Inspect captured gameplay MP4s, readback PNGs, and decoded audio previews natively using the best available multimodal model (zero rigid model lockout): Astra 6.3 (`gpt-6.3-astra`: `video_understanding` up to 60 fps + 1:1 `view_image` + 48 kHz stereo `.wav` check compensating its 24 kHz mono downsample) or Neon XHigh (`gemini-4-neon`: local `read_file` with `VideoOptions` up to 24 fps and `AudioOptions` up to 30 min including `.flac` and offline-only clips).
+
+See [CLI commands](../../pkg/cli/README.md), [player ABI](../../pkg/player/README.md), [title contract](../../pkg/title/README.md), [audio runtime](../../pkg/audio/README.md), [capability catalog](../../docs/game-capability-catalog.md) and [eval tests](../../pkg/cli/game/skill_eval_tests.blood).
