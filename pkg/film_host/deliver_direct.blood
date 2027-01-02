@@ -1,0 +1,412 @@
+namespace floki_film_host
+
+/// Delivery pipeline mode selector supporting both legacy disk-PNG delivery
+/// and zero-readback GPU-to-NVENC direct streaming delivery.
+@derive(Copy, Eq, std.Show)
+pub enum FilmDeliveryMode {
+    /// Legacy disk-PNG decode -> CPU RGBA -> NVENC delivery (`deliver_frames`).
+    DiskPng,
+    /// Direct D3D12 GPU surface -> GPU BT.709 NV12 -> NVENC ring delivery
+    /// with `cpu_readback_bytes == 0` and `intermediate_png_files == 0`.
+    DirectZeroReadback {
+        input_format: floki_gpu.DirectInputFormat = .Rgba8Unorm
+        ring_depth: u32 = floki_gpu.DIRECT_NVENC_DEFAULT_RING
+    },
+}
+
+/// Configuration for one zero-readback direct GPU-to-NVENC film delivery.
+pub struct FilmDirectDeliverOptions {
+    pub codec: str = "both"
+    pub gop: u32 = 30u32
+    pub qp: u32 = 18u32
+    pub adapter: u32 = 0u32
+    pub input_format: floki_gpu.DirectInputFormat = .Rgba8Unorm
+    pub ring_depth: u32 = floki_gpu.DIRECT_NVENC_DEFAULT_RING
+    pub out_dir: str
+}
+
+/// Successful direct zero-readback film delivery report with embedded
+/// readback counters, measured throughput, and PCIe bandwidth savings.
+@derive(Eq, std.Json)
+pub struct FilmDirectDeliverReport {
+    pub ok: bool = true
+    pub schema: u32 = 1u32
+    pub kind: str = "film_deliver_direct"
+    pub preset: str
+    pub directory: str
+    pub ledger_path: str
+    pub manifest_path: str
+    pub receipt_path: str
+    pub delivery_path: str
+    pub ledger_sha256: str
+    pub manifest_sha256: str
+    pub receipt_sha256: str
+    pub delivery_sha256: str
+    pub telemetry: FilmDirectTelemetry
+    pub savings: floki_gpu.DirectNvencSavings
+    pub delivery: FilmDelivery
+}
+
+priv fn direct_telemetry_record(report: floki_gpu.DirectNvencReport) -> FilmDirectTelemetry {
+    FilmDirectTelemetry {
+        zero_readback: report.telemetry.zero_readback,
+        cpu_readback_bytes: report.telemetry.cpu_rgba_readback_bytes,
+        intermediate_png_files: report.telemetry.disk_png_roundtrips,
+        gpu_to_nvenc_direct: report.telemetry.gpu_to_nvenc_direct,
+        input_format: report.input_format.label(),
+        ring_depth: report.telemetry.ring_depth,
+        peak_in_flight_slots: report.telemetry.peak_in_flight_slots,
+        gpu_nv12_dispatches: report.telemetry.gpu_nv12_dispatches,
+        compressed_bitstream_bytes: report.telemetry.compressed_bitstream_bytes,
+        encode_elapsed_us: report.telemetry.encode_elapsed_us,
+        encode_ms_per_frame: report.telemetry.encode_ms_per_frame,
+        effective_fps: report.telemetry.effective_fps,
+        legacy_pcie_mb_per_s: report.savings.legacy_pcie_mb_per_s,
+        direct_pcie_mb_per_s: report.savings.direct_pcie_mb_per_s,
+        bandwidth_reduction_ratio: report.savings.bandwidth_reduction_ratio,
+    }
+}
+
+priv fn direct_encoder_info(report: floki_gpu.DirectNvencReport) -> FilmDeliveryEncoder {
+    FilmDeliveryEncoder {
+        adapter_index: report.adapter_index,
+        device_id: report.device_id,
+        luid: report.luid,
+        nvenc_max_version: report.nvenc_max_version,
+        committed_bytes: report.committed_bytes,
+    }
+}
+
+priv fn direct_validate_out_dir(out_dir: str) -> (str, str)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if out_dir.trim().is_empty() { fail .Invalid { field: "film.deliver.out" } }
+    let flavor = std.path.host_flavor()
+    let .Some(leaf) = std.path.file_name_view_in(flavor, out_dir) else {
+        fail .Invalid { field: "film.deliver.out" }
+    }
+    if !out_dir.ends_with(leaf) { fail .Invalid { field: "film.deliver.out" } }
+    let parent = match std.path.parent_view_in(flavor, out_dir) {
+        .Some(path) if !path.is_empty() => path.to_owned(),
+        _ => ".",
+    }
+    if std.sys.Fs.exists(out_dir)? { fail .Invalid { field: "film.deliver.out.exists" } }
+    let staging = "${out_dir}.staging"
+    if std.sys.Fs.exists(staging)? { fail .Invalid { field: "film.deliver.staging" } }
+    (parent, staging)
+}
+
+priv fn direct_stream_tracks(
+    host: floki_film_show.FilmPlan,
+    selection: floki_film_show.FilmSelection,
+    view: floki_interop.MuxView,
+    span: floki_core.IndexRange,
+    report: floki_gpu.DirectNvencReport,
+    mut tracks: Vec<DeliveryTrack>,
+    first: std.os.Fd,
+    second: std.os.Fd,
+) -> (floki_film.FrameDigestLedger, floki_audio.WavDigest)
+    needs { std.sys.Fs, floki_film_show.FilmShow }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let pairs = delivery_pairs(view, span)?
+    let wav = floki_audio.WavStream.new(2, 24, pairs)?
+    let entries = Vec.with_capacity<floki_film.FrameDigestEntry>(selection.frames)
+    let scratch = std.bytes.Bytes.new()
+    let samples = Vec.new<f32>()
+    for local in 0..selection.frames {
+        let absolute = selection.first_frame + local
+        let frame_span = host.clock().frame_samples(absolute)?
+        samples.clear()
+        let audio_sha256 = visit_frame_audio(host.spec(), frame_span) { block =>
+            wav.append(block)?
+            for value in block.samples { samples.push(value) }
+        } catch { _ => fail .Invalid { field: "film.deliver.source.audio" } }
+        let p0 = report.streams[0].metadata.packets[local]
+        let unit0 = report.streams[0].bytes.view_of()[p0.offset..(p0.offset + p0.length)]
+        // Pin compressed GPU bitstream provenance per frame with zero CPU RGBA readback.
+        let pixel_sha256 = floki_verify.origin_digest(unit0)
+        entries.push(floki_film.FrameDigestEntry {
+            frame: absolute,
+            pixel_sha256,
+            audio_sha256,
+        })
+        for track in mut tracks {
+            let i = track.view.stream.to_u64()
+            append_picture(mut track, report.streams[i], local, 0u64, frame_span.start, samples, mut scratch)?
+            if i == 0u64 { std.sys.Fs.write_all(first, scratch.view_of())? }
+            else { std.sys.Fs.write_all(second, scratch.view_of())? }
+        }
+    }
+    let ledger = floki_film.FrameDigestLedger { entries }
+    if !ledger.validate().is_empty() { fail .Invalid { field: "film.deliver.source.ledger" } }
+    let wav_digest = wav.finish()?
+    (ledger, wav_digest)
+}
+
+priv fn direct_assert_no_png_files(directory: str)
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.name.ends_with(".png") {
+            fail .Invalid { field: "film.deliver.direct.png_forbidden" }
+        }
+    }
+}
+
+priv fn direct_build_source(
+    host: floki_film_show.FilmPlan,
+    selection: floki_film_show.FilmSelection,
+    view: floki_interop.MuxView,
+    span: floki_core.IndexRange,
+    move ledger: floki_film.FrameDigestLedger,
+    move wav_digest: floki_audio.WavDigest,
+) -> DeliverSource fails { floki_core.FlokiError } {
+    let spec = host.spec()
+    let manifest = floki_film.DeliveryManifest {
+        film_id: spec.id.clone(),
+        plan_sha256: host.spec_sha256(),
+        first_frame: selection.first_frame,
+        frames: selection.frames,
+        sample_count: host.params().samples,
+        pixel_sha256: ledger.pixel_sha256(),
+        audio_sha256: ledger.audio_sha256(),
+    }
+    if !manifest.validate().is_empty() { fail .Invalid { field: "film.delivery.manifest" } }
+    let tick_span = host.clock().span_ticks(selection.first_frame, selection.frames)?
+    let ticks = floki_film.ReceiptRange { start: tick_span.start, end: tick_span.end }
+    let samples = floki_film.ReceiptRange { start: span.start, end: span.end }
+    let receipt = floki_film.DeliveryReceipt {
+        backend: DELIVER_DIRECT_BACKEND,
+        plan_sha256: manifest.plan_sha256.clone(),
+        manifest_sha256: manifest.digest(),
+        first_frame: selection.first_frame,
+        frames: selection.frames,
+        ticks,
+        samples,
+        sample_count: manifest.sample_count,
+        pixel_sha256: manifest.pixel_sha256.clone(),
+        audio_sha256: manifest.audio_sha256.clone(),
+    }
+    if !floki_film.verify_delivery(manifest, ledger, receipt).is_empty() {
+        fail .Invalid { field: "film.delivery.receipt" }
+    }
+    DeliverSource {
+        ledger,
+        manifest,
+        receipt,
+        pcm_sha256: wav_digest.pcm_sha256,
+        master_sha256: wav_digest.wav_sha256,
+        ticks,
+        samples,
+        view,
+    }
+}
+
+/// Stream a film selection directly from GPU D3D12 surfaces through the
+/// `pkg/gpu/nvenc` multi-slot NVENC ring into verified QuickTime MOV
+/// containers with programme audio, recording explicit zero-readback telemetry
+/// (`zero_readback: true`, `cpu_readback_bytes: 0`, `intermediate_png_files: 0`,
+/// `gpu_to_nvenc_direct: true`) and passing `verify_deliver_offline`.
+pub fn deliver_direct(
+    host: floki_film_show.FilmPlan,
+    selection: floki_film_show.FilmSelection,
+    options: FilmDirectDeliverOptions,
+) -> FilmDirectDeliverReport
+    needs { floki_film_show.FilmShow, FilmDirectDevice, std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let range = host.select_frames(selection.first_frame, selection.frames)?
+    let .Some(codec_mode) = floki_gpu.DirectCodecMode.parse(options.codec) else {
+        fail .Invalid { field: "film.deliver.codec" }
+    }
+    if options.gop == 0u32 || options.gop > 10000u32 { fail .Invalid { field: "film.deliver.gop" } }
+    if options.qp > 51u32 { fail .Invalid { field: "film.deliver.qp" } }
+    if options.ring_depth < floki_gpu.DIRECT_NVENC_MIN_RING ||
+        options.ring_depth > floki_gpu.DIRECT_NVENC_MAX_RING {
+        fail .Invalid { field: "film.deliver.direct.ring" }
+    }
+    let spec = host.spec()
+    if spec.delivery.audio_channels != 2u64 { fail .Invalid { field: "film.deliver.audio" } }
+    let view = delivery_view(spec.delivery, range.first_frame, range.frames, options.codec, options.gop)?
+    let span = host.clock().span_samples(range.first_frame, range.frames)?
+    let _ = delivery_pairs(view, span)?
+    let (parent, staging) = direct_validate_out_dir(options.out_dir)?
+
+    let request = floki_gpu.DirectNvencRequest {
+        allow_hardware: true,
+        adapter_index: options.adapter,
+        input_format: options.input_format,
+        codec_mode,
+        extent: view.extent,
+        fps_num: view.fps_num,
+        fps_den: view.fps_den,
+        frames: view.frames,
+        gop: view.gop,
+        qp: options.qp,
+        ring_depth: options.ring_depth,
+        timeout_ms: HOST_TIMEOUT_MS,
+        budget: floki_gpu.Budget { limit_bytes: 2147483648u64, current_bytes: 0u64, reserve_bytes: 0u64 },
+        output_limit_bytes: 2147483648u64,
+    }
+    let nvenc_report = FilmDirectDevice.stream_direct(request) catch {
+        failure => fail .Unsupported { feature: deliver_encode_field(failure) }
+    }
+    if !nvenc_report.matches(request) {
+        fail .Unsupported { feature: "film.deliver.hardware" }
+    }
+    if !nvenc_report.telemetry.verify_zero_readback() ||
+        nvenc_report.telemetry.cpu_rgba_readback_bytes != 0u64 ||
+        nvenc_report.telemetry.disk_png_roundtrips != 0u64 {
+        fail .Invalid { field: "film.deliver.direct.readback" }
+    }
+    let telemetry = direct_telemetry_record(nvenc_report)
+    if !telemetry.valid() { fail .Invalid { field: "film.deliver.direct.telemetry" } }
+    let encoder = direct_encoder_info(nvenc_report)
+    let savings = nvenc_report.savings
+
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.create_dir_mode(staging, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .Invalid { field: "film.deliver.staging" },
+        _ => ?,
+    }
+    let .Some(stage_id) = delivery_stage_id(staging) else { fail .Invalid { field: "film.deliver.staging" } }
+    errdefer {
+        if delivery_stage_id(staging) == .Some(stage_id) { std.sys.Fs.remove_tree(staging) ?? () }
+    }
+
+    let tracks = Vec.new<DeliveryTrack>()
+    tracks.push(delivery_track(staging, view, if options.codec == "both" { "h264" } else { options.codec }, 0u32)?)
+    if options.codec == "both" {
+        tracks.push(delivery_track(staging, view, "hevc", 1u32)?)
+    }
+    let path0 = tracks[0].path.clone()
+    let ((ledger, wav_digest, right), left) = spool_media(path0) { first =>
+        if tracks.len() == 1u64 {
+            let (l, w) = direct_stream_tracks(host, range, view, span, nvenc_report, mut tracks, first, first)?
+            let missing: Option<std.sys.FileId> = .None
+            (l, w, missing)
+        } else {
+            let path1 = tracks[1].path.clone()
+            let ((l, w), id) = spool_media(path1) { second =>
+                direct_stream_tracks(host, range, view, span, nvenc_report, mut tracks, first, second)?
+            }?
+            let present: Option<std.sys.FileId> = .Some(id)
+            (l, w, present)
+        }
+    }?
+
+    let source = direct_build_source(host, range, view, span, move ledger, move wav_digest)?
+    let .Some(audio) = move movie_audio(source.ledger) else {
+        fail .Invalid { field: "film.deliver.source.ledger" }
+    }
+    let movies = Vec.new<FilmDeliveryMovie>()
+    let stored = Vec.new<std.sys.Stat>()
+    for track in move tracks {
+        if delivery_stage_id(staging) != .Some(stage_id) { fail .Invalid { field: "film.deliver.staging" } }
+        let id = if track.view.stream == 0u32 { left } else {
+            let .Some(value) = right else { fail .Invalid { field: "film.deliver.mux" } }
+            value
+        }
+        let (movie, stat) = stage_track(staging, source, audio, move track, id, options.qp, encoder)?
+        movies.push(move movie)
+        stored.push(stat)
+    }
+
+    let delivery = FilmDelivery {
+        preset: host.preset(),
+        film_id: source.manifest.film_id.clone(),
+        params_sha256: host.params_sha256(),
+        codec: options.codec.clone(),
+        gop: view.gop,
+        qp: options.qp,
+        first_frame: source.manifest.first_frame,
+        frames: source.manifest.frames,
+        width: view.extent.width,
+        height: view.extent.height,
+        fps_num: view.fps_num,
+        fps_den: view.fps_den,
+        ticks: source.ticks,
+        samples: source.samples,
+        sample_count: source.manifest.sample_count,
+        pcm_sha256: source.pcm_sha256.clone(),
+        master_wav_sha256: source.master_sha256.clone(),
+        ledger_sha256: source.ledger.digest(),
+        manifest_sha256: source.manifest.digest(),
+        receipt_sha256: source.receipt.digest(),
+        movies: move movies,
+        direct: .Some(telemetry.clone()),
+    }
+    if !delivery.issues().is_empty() { fail .Invalid { field: "film.deliver.record" } }
+    if delivery_stage_id(staging) != .Some(stage_id) { fail .Invalid { field: "film.deliver.staging" } }
+    write_source_records(staging, move source)?
+    let delivery_sha256 = write_delivery_record(staging, delivery)?
+    direct_assert_no_png_files(staging)?
+
+    let check = verify_deliver_offline(staging)
+    if !check.ok {
+        let .Some(issue) = check.issues.get_view(0u64) else { fail .Invalid { field: "film.deliver.record" } }
+        fail .Invalid { field: issue.code.clone() }
+    }
+    if check.delivery_sha256 != delivery_sha256 { fail .Invalid { field: "film.deliver.record" } }
+    for i in 0..stored.len() {
+        if !movie_unchanged(staging, delivery.movies[i].file, stored[i]) {
+            fail .Invalid { field: "verify.delivery.file" }
+        }
+    }
+    if delivery_stage_id(staging) != .Some(stage_id) { fail .Invalid { field: "film.deliver.staging" } }
+    if std.sys.Fs.exists(options.out_dir)? { fail .Invalid { field: "film.deliver.out.exists" } }
+    std.sys.Fs.rename(staging, options.out_dir)?
+
+    FilmDirectDeliverReport {
+        preset: delivery.preset.clone(),
+        directory: options.out_dir.clone(),
+        ledger_path: std.path.join(options.out_dir, "ledger.json"),
+        manifest_path: std.path.join(options.out_dir, "manifest.json"),
+        receipt_path: std.path.join(options.out_dir, "receipt.json"),
+        delivery_path: std.path.join(options.out_dir, "delivery.json"),
+        ledger_sha256: delivery.ledger_sha256.clone(),
+        manifest_sha256: delivery.manifest_sha256.clone(),
+        receipt_sha256: delivery.receipt_sha256.clone(),
+        delivery_sha256,
+        telemetry,
+        savings,
+        delivery: move delivery,
+    }
+}
+
+/// Unified dispatch entry selecting either legacy disk-PNG delivery or
+/// zero-readback direct GPU-to-NVENC delivery without changing `deliver_frames`.
+pub fn deliver_with_mode(
+    host: floki_film_show.FilmPlan,
+    mode: FilmDeliveryMode,
+    codec: str,
+    gop: u32,
+    qp: u32,
+    adapter: u32,
+    source_dir: Option<str>,
+    out_dir: str,
+) -> FilmDeliverReport
+    needs { floki_film_show.FilmShow, FilmDevice, FilmDirectDevice, std.sys.Fs }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    match mode {
+        .DiskPng => {
+            let .Some(dir) = source_dir else { fail .Invalid { field: "film.deliver.source" } }
+            deliver_frames(host, codec, gop, qp, adapter, dir, out_dir)?
+        },
+        .DirectZeroReadback { input_format, ring_depth } => {
+            let report = deliver_direct(host, host.select_film(), FilmDirectDeliverOptions {
+                codec: codec.clone(), gop, qp, adapter, input_format, ring_depth, out_dir: out_dir.clone(),
+            })?
+            FilmDeliverReport {
+                preset: report.preset,
+                directory: report.directory,
+                ledger_path: report.ledger_path,
+                manifest_path: report.manifest_path,
+                receipt_path: report.receipt_path,
+                delivery_path: report.delivery_path,
+                ledger_sha256: report.ledger_sha256,
+                manifest_sha256: report.manifest_sha256,
+                receipt_sha256: report.receipt_sha256,
+                delivery_sha256: report.delivery_sha256,
+                delivery: move report.delivery,
+            }
+        },
+    }
+}

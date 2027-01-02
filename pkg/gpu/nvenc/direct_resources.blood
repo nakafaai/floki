@@ -1,0 +1,285 @@
+namespace floki_gpu
+
+/// Per-slot D3D12 GPU resources owned by one slot of the direct NVENC ring.
+/// Each slot owns its own command allocator, command list, GPU-local NV12
+/// scratch buffer, optional GPU render-target surface, and per-stream
+/// NVENC-registered NV12 textures and compressed bitstream buffers.
+priv struct DirectNvencSlotResources {
+    priv allocator: DxQueryObject
+    priv commands: DxQueryObject
+    priv surface: Option<DxQueryBuffer> = .None
+    priv scratch: DxQueryBuffer
+    priv textures: [DxEncodeObject; 2] = [DxEncodeObject {}; 2]
+    priv outputs: [DxEncodeObject; 2] = [DxEncodeObject {}; 2]
+    priv used: bool = false
+    priv last_ready_value: u64 = 0u64
+}
+
+/// Complete D3D12 resource set for a ring-buffered direct NVENC session.
+priv struct DirectNvencGpuWork {
+    priv device: DxEncodeObject
+    priv query_device: DxQueryObject
+    priv queue: DxEncodeObject
+    priv ready_fence: DxEncodeObject
+    priv done_fences: [DxEncodeObject; 2]
+    priv convert_pipeline: DxComputePipeline
+    priv pattern_pipeline: Option<DxComputePipeline> = .None
+    priv plan: DxEncodePlan
+    priv layout: DirectNv12Layout
+    priv surface_bytes: u64
+    priv slots: Vec<DirectNvencSlotResources>
+    priv committed: u64
+    priv last_submitted_ready: u64 = 0u64
+}
+
+priv fn direct_as_query_device(device: DxEncodeObject) -> DxQueryObject needs { std.Unsafe } {
+    DxQueryObject {
+        step: .Device,
+        address: device.address,
+        table: std.ffi.Ptr.from_raw<u64>(device.table),
+    }
+}
+
+priv fn direct_map_query_fault(fault: DxQueryFault) -> DxEncodeFault {
+    match fault {
+        .Disabled => .Disabled,
+        .UnsupportedHost => .UnsupportedHost,
+        .Budget { requested } => .Budget { requested },
+        .Removed { reason } => .Removed { reason },
+        .HResult { code, .. } => .HResult { step: .Commands, code },
+        .Win32 { code, .. } => .Win32 { step: .Wait, code },
+        .Timeout | .WaitFailed | .Unresolved =>
+            .Fence { stream: 0u32, target: 1u64, completed: 0u64 },
+        _ => .Layout,
+    }
+}
+
+priv fn direct_create_slot_commands(
+    mut owner: DxQueryOwner, device: DxQueryObject,
+) -> (DxQueryObject, DxQueryObject) needs { std.Unsafe, DxQueryCalls } fails { DxEncodeFault } {
+    let raw_alloc: u64 = 0u64
+    let hr_alloc = DxQueryCalls.allocator(
+        dx_query_slot(device, 9u32) catch { error => fail direct_map_query_fault(error) },
+        device.address, 0u32, dx_query_allocator_iid(), mut raw_alloc,
+    )
+    let allocator = dx_query_adopt(mut owner, .Allocator, hr_alloc, raw_alloc) catch {
+        error => fail direct_map_query_fault(error)
+    }
+    let raw_list: u64 = 0u64
+    let hr_list = DxQueryCalls.commands(
+        dx_query_slot(device, 12u32) catch { error => fail direct_map_query_fault(error) },
+        device.address, 0u32, 0u32, allocator.address, 0u64, dx_compute_commands_iid(), mut raw_list,
+    )
+    let commands = dx_query_adopt(mut owner, .Commands, hr_list, raw_list) catch {
+        error => fail direct_map_query_fault(error)
+    }
+    let close_fp = dx_query_slot(commands, 9u32) catch { error => fail direct_map_query_fault(error) }
+    dx_encode_hr(.Close, DxQueryCalls.close(close_fp, commands.address))?
+    (allocator, commands)
+}
+
+priv fn direct_make_pipeline(
+    mut owner: DxQueryOwner,
+    device: DxQueryObject,
+    serialize: u64,
+    prebuilt_blob: Option<DxQueryObject>,
+    roots: [DxQueryParameter],
+    code: [u8],
+) -> DxComputePipeline needs { std.Unsafe, DxQueryCalls } fails { DxQueryFault } {
+    match prebuilt_blob {
+        .None => dx_frame_create_pipeline(mut owner, device, serialize, roots, code)?,
+        .Some(blob) => {
+            let signature = dx_query_signature(mut owner, device, blob)?
+            let pipeline = dx_query_pipeline(mut owner, device, signature, code)?
+            DxComputePipeline { signature, pipeline }
+        },
+    }
+}
+
+priv fn direct_allocate_work(
+    mut enc_owner: DxEncodeOwner,
+    mut query_owner: DxQueryOwner,
+    device: DxEncodeObject,
+    serialize: u64,
+    prebuilt_blob: Option<DxQueryObject>,
+    r: DirectNvencRequest,
+    convert_code: [u8],
+    pattern_code: Option<[u8]>,
+) -> DirectNvencGpuWork
+    needs { std.Unsafe, DxQueryCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    let query_device = direct_as_query_device(device)
+    let plan = dx_encode_surface_plan(device, r.extent, 0u32, false)?
+    let layout = direct_nv12_layout_from_plan(r.extent, plan, 0u32)?
+    let stream_count = r.codec_mode.stream_count().to_u64()
+    let depth = r.ring_depth.to_u64()
+    let surface_bytes = if pattern_code.is_some() {
+        r.extent.width.to_u64() * r.extent.height.to_u64() * r.input_format.bytes_per_pixel()
+    } else {
+        0u64
+    }
+    let scratch_cost = dx_encode_cost(device, DxEncodeDesc { width: layout.scratch_bytes, flags: 4u32 })?
+    let surface_cost = if surface_bytes > 0u64 {
+        dx_encode_cost(device, DxEncodeDesc { width: surface_bytes, flags: 4u32 })?
+    } else {
+        0u64
+    }
+    let committed = (scratch_cost + surface_cost + plan.bytes * stream_count) * depth
+    if !r.budget.admits(committed) { fail .Budget { requested: committed } }
+
+    let convert_pipeline = direct_make_pipeline(
+        mut query_owner, query_device, serialize, prebuilt_blob, direct_nv12_roots(), convert_code,
+    ) catch { error => fail direct_map_query_fault(error) }
+    let pattern_pipeline: Option<DxComputePipeline> = match pattern_code {
+        .Some(code) => .Some(direct_make_pipeline(
+            mut query_owner, query_device, serialize, prebuilt_blob, direct_pattern_roots(), code,
+        ) catch { error => fail direct_map_query_fault(error) }),
+        .None => .None,
+    }
+
+    let raw_queue: u64 = 0u64
+    let hr_q = DxEncodeCalls.queue(
+        dx_encode_slot(device, 8u64, .Queue)?, device.address,
+        DxEncodeQueueDesc {}, dx_encode_queue_iid(), mut raw_queue,
+    )
+    let queue = dx_encode_adopt(mut enc_owner, .Queue, hr_q, raw_queue)?
+    let _ = dx_encode_slot(queue, 10u64, .Execute)?
+    let _ = dx_encode_slot(queue, 14u64, .Signal)?
+
+    let ready_fence = dx_encode_fence(mut enc_owner, device)?
+    let done_0 = dx_encode_fence(mut enc_owner, device)?
+    let done_1 = if stream_count == 2u64 {
+        dx_encode_fence(mut enc_owner, device)?
+    } else {
+        DxEncodeObject {}
+    }
+
+    let slots = Vec.with_capacity<DirectNvencSlotResources>(depth)
+    for _ in 0..depth {
+        let (allocator, commands) = direct_create_slot_commands(mut query_owner, query_device)?
+        let surface: Option<DxQueryBuffer> = if surface_bytes > 0u64 {
+            .Some(dx_query_buffer(mut query_owner, query_device, .Scratch, surface_bytes) catch {
+                error => fail direct_map_query_fault(error)
+            })
+        } else {
+            .None
+        }
+        let scratch = dx_query_buffer(mut query_owner, query_device, .Scratch, layout.scratch_bytes) catch {
+            error => fail direct_map_query_fault(error)
+        }
+        if surface is .Some(surf) {
+            dx_query_disjoint([surf, scratch]) catch { error => fail direct_map_query_fault(error) }
+        }
+        let textures = [DxEncodeObject {}; 2]
+        let outputs = [DxEncodeObject {}; 2]
+        for st in 0..stream_count {
+            textures[st] = dx_encode_resource(mut enc_owner, device, plan.texture, 1u32, 0u32)?
+            outputs[st] = dx_encode_resource(mut enc_owner, device, plan.output, 3u32, DX_ENCODE_COPY_DEST)?
+        }
+        slots.push(DirectNvencSlotResources {
+            allocator, commands, surface, scratch, textures, outputs,
+        })
+    }
+
+    DirectNvencGpuWork {
+        device, query_device, queue, ready_fence,
+        done_fences: [done_0, done_1],
+        convert_pipeline, pattern_pipeline,
+        plan: move plan, layout, surface_bytes,
+        slots: move slots, committed,
+    }
+}
+
+priv fn direct_record_and_submit_gpu(
+    mut work: DirectNvencGpuWork,
+    slot_idx: u64,
+    frame: u32,
+    ready_value: u64,
+    input_format: DirectInputFormat,
+    stream_count: u64,
+    external_source: Option<DxQueryBuffer>,
+    mut telemetry: DirectNvencTelemetry,
+) needs { std.Unsafe, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    let slot: view DirectNvencSlotResources = work.slots[slot_idx]
+    let alloc = slot.allocator
+    let list = slot.commands
+    let reset_alloc = dx_query_slot(alloc, 8u32) catch { error => fail direct_map_query_fault(error) }
+    let reset_list = dx_query_slot(list, 10u32) catch { error => fail direct_map_query_fault(error) }
+    dx_encode_hr(.Allocator, DxFrameCalls.reset_allocator(reset_alloc, alloc.address))?
+    dx_encode_hr(.Commands, DxFrameCalls.reset_list(reset_list, list.address, alloc.address, 0u64))?
+
+    let cmd = list.address
+    let close_fp = dx_query_slot(list, 9u32) catch { error => fail direct_map_query_fault(error) }
+    let dispatch_fp = dx_query_slot(list, 14u32) catch { error => fail direct_map_query_fault(error) }
+    let copy_fp = dx_query_slot(list, 16u32) catch { error => fail direct_map_query_fault(error) }
+    let pipeline_fp = dx_query_slot(list, 25u32) catch { error => fail direct_map_query_fault(error) }
+    let barrier_fp = dx_query_slot(list, 26u32) catch { error => fail direct_map_query_fault(error) }
+    let root_fp = dx_query_slot(list, 29u32) catch { error => fail direct_map_query_fault(error) }
+    let const_fp = dx_query_slot(list, 35u32) catch { error => fail direct_map_query_fault(error) }
+    let srv_fp = dx_query_slot(list, 39u32) catch { error => fail direct_map_query_fault(error) }
+    let uav_fp = dx_query_slot(list, 41u32) catch { error => fail direct_map_query_fault(error) }
+
+    let scratch = slot.scratch
+    if slot.used {
+        DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(scratch.object.address, 0u32, DX_QUERY_UAV))
+    }
+
+    let row_pitch_words = work.layout.extent.width * input_format.words_per_pixel()
+    let src_buf = match external_source {
+        .Some(ext) => {
+            DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(ext.object.address, 0u32, DX_COMPUTE_SRV))
+            ext
+        },
+        .None => {
+            let .Some(surf) = slot.surface else { fail .Layout }
+            let .Some(pat_pso) = work.pattern_pipeline else { fail .Layout }
+            if slot.used {
+                DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(surf.object.address, 0u32, DX_QUERY_UAV))
+            }
+            let edge = floki_pass.SHADER_GROUP_EDGE.to_u32()
+            let pat_gx = (work.layout.extent.width + edge - 1u32) / edge
+            let pat_gy = (work.layout.extent.height + edge - 1u32) / edge
+            let pat_consts: [u32; 4] = [
+                work.layout.extent.width,
+                work.layout.extent.height,
+                row_pitch_words,
+                (frame << 2u32) | input_format.shader_code(),
+            ]
+            DxComputeCalls.pipeline(pipeline_fp, cmd, pat_pso.pipeline.address)
+            DxQueryCalls.set_root(root_fp, cmd, pat_pso.signature.address)
+            DxQueryCalls.set_address(uav_fp, cmd, 0u32, surf.gpu)
+            DxComputeCalls.constants(const_fp, cmd, 1u32, 4u32, pat_consts, 0u32)
+            DxQueryCalls.dispatch(dispatch_fp, cmd, pat_gx, pat_gy, 1u32)
+            DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(surf.object.address, DX_QUERY_UAV, DX_COMPUTE_SRV))
+            surf
+        },
+    }
+
+    // GPU BT.709 NV12 compute pass directly from GPU render target into VRAM scratch.
+    let conv_consts = work.layout.root_constants(row_pitch_words, input_format)
+    DxComputeCalls.pipeline(pipeline_fp, cmd, work.convert_pipeline.pipeline.address)
+    DxQueryCalls.set_root(root_fp, cmd, work.convert_pipeline.signature.address)
+    DxQueryCalls.set_address(srv_fp, cmd, 0u32, src_buf.gpu)
+    DxQueryCalls.set_address(uav_fp, cmd, 1u32, scratch.gpu)
+    DxComputeCalls.constants(const_fp, cmd, 2u32, 8u32, conv_consts, 0u32)
+    DxQueryCalls.dispatch(dispatch_fp, cmd, work.layout.groups_x, work.layout.groups_y, 1u32)
+
+    DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(src_buf.object.address, DX_COMPUTE_SRV, 0u32))
+    DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(scratch.object.address, DX_QUERY_UAV, DX_QUERY_COPY_SOURCE))
+
+    for st in 0..stream_count {
+        dx_encode_copy_planes(cmd, barrier_fp, copy_fp, scratch.object.address, slot.textures[st].address, work.plan.planes)
+        telemetry.gpu_plane_copies += 2u64
+    }
+    DxQueryCalls.barrier(barrier_fp, cmd, 1u32, dx_compute_barrier(scratch.object.address, DX_QUERY_COPY_SOURCE, 0u32))
+    dx_encode_hr(.Close, DxQueryCalls.close(close_fp, cmd))?
+
+    // Execute and signal ready_fence on GPU with zero CPU wait.
+    let lists: [u64; 1] = [cmd]
+    DxEncodeCalls.execute(dx_encode_slot(work.queue, 10u64, .Execute)?, work.queue.address, 1u32, lists)
+    work.last_submitted_ready = ready_value
+    let sig_fp = dx_encode_slot(work.queue, 14u64, .Signal)?
+    dx_encode_hr(.Signal, DxEncodeCalls.signal(sig_fp, work.queue.address, work.ready_fence.address, ready_value))?
+    work.slots[slot_idx].used = true
+    work.slots[slot_idx].last_ready_value = ready_value
+    telemetry.gpu_nv12_dispatches += 1u64
+}
