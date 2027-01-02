@@ -1,0 +1,298 @@
+/// Analytical zero-allocation 2-bone `f32` IK with pole vector and soft extension
+/// clamping (foot grounding / arm aiming) plus clamped head/torso look-at IK.
+namespace floki_rig
+
+/// Parameters for single-precision analytical 2-bone IK solved in model space (48 bytes).
+@derive(Copy, Eq)
+pub struct TwoBoneIkParams {
+    pub root_joint: u32
+    pub mid_joint: u32
+    pub tip_joint: u32
+    pub target_model: math.Vec3
+    pub pole_model: math.Vec3
+    pub weight: f32 = 1.0
+    /// Fraction of `upper + lower` reach where smooth soft-extension clamping starts.
+    pub soft_ratio: f32 = 0.995
+    pub twist_rad: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct TwoBoneIkResult {
+    pub reached: bool
+    pub clamped: bool
+    pub tip_error: f32
+    pub hinge_pos: math.Vec3
+    pub tip_pos: math.Vec3
+}
+
+/// Parameters for clamped head/torso look-at IK solved in model space (52 bytes).
+@derive(Copy, Eq)
+pub struct LookAtIkParams {
+    pub joint: u32
+    pub target_model: math.Vec3
+    pub forward_local: math.Vec3 = math.Vec3.Z
+    pub up_local: math.Vec3 = math.Vec3.Y
+    pub max_yaw_rad: f32 = 1.0471976
+    pub max_pitch_rad: f32 = 0.6981317
+    pub weight: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub struct LookAtIkResult {
+    pub applied_yaw_rad: f32
+    pub applied_pitch_rad: f32
+    pub clamped: bool
+}
+
+priv fn orthogonal_unit_f32(axis: math.Vec3) -> math.Vec3 {
+    let ref_v = if std.f32.abs(axis.z) < 0.8 { math.Vec3.Z } else { math.Vec3.X }
+    let proj = ref_v.sub(axis.scale(ref_v.dot(axis)))
+    proj.try_normalize() ?? math.Vec3.X
+}
+
+/// Refresh `buf.model` and `buf.model_matrices` ONLY for `start` and its true
+/// descendants using a stack bitset (zero heap allocation, O(1) bit check per joint).
+priv fn update_model_from(skel: RealtimeSkeleton, start: u64, mut buf: AnimPoseBuffer) {
+    let parents = skel.parents_view()
+    let n = parents.len()
+    let root_loc = buf.local[start]
+    let root_mat = mat4_from_unit_trs(root_loc)
+    match parents[start] {
+        .Some(p) => {
+            let pi = p.to_u64()
+            buf.model[start] = buf.model[pi].mul(root_loc)
+            buf.model_matrices[start] = buf.model_matrices[pi].mul(root_mat)
+        },
+        .None => {
+            buf.model[start] = root_loc
+            buf.model_matrices[start] = root_mat
+        },
+    }
+    if n <= 1024u64 {
+        let dirty: [u64; 16] = [0u64; 16]
+        dirty[start >> 6u64] = 1u64 << (start & 63u64)
+        for i in (start + 1u64)..n {
+            if parents[i] is .Some(p) {
+                let pi = p.to_u64()
+                if ((dirty[pi >> 6u64] >> (pi & 63u64)) & 1u64) != 0u64 {
+                    dirty[i >> 6u64] = dirty[i >> 6u64] | (1u64 << (i & 63u64))
+                    let loc = buf.local[i]
+                    buf.model[i] = buf.model[pi].mul(loc)
+                    buf.model_matrices[i] = buf.model_matrices[pi].mul(mat4_from_unit_trs(loc))
+                }
+            }
+        }
+        return
+    }
+    for i in (start + 1u64)..n {
+        if skel.is_descendant(i.to_u32(), start.to_u32()) {
+            let loc = buf.local[i]
+            let loc_m = mat4_from_unit_trs(loc)
+            if parents[i] is .Some(p) {
+                let pi = p.to_u64()
+                buf.model[i] = buf.model[pi].mul(loc)
+                buf.model_matrices[i] = buf.model_matrices[pi].mul(loc_m)
+            }
+        }
+    }
+}
+
+priv fn soft_clamp_reach(raw_dist: f32, min_reach: f32, max_reach: f32, soft_ratio: f32) -> (f32, bool) {
+    let hard_max = max_reach * 0.9999
+    if raw_dist < min_reach {
+        return (min_reach, true)
+    }
+    let soft_start = max_reach * soft_ratio
+    if soft_ratio < 0.9999 && raw_dist > soft_start && hard_max > soft_start + 1e-6 {
+        let span = hard_max - soft_start
+        let excess = raw_dist - soft_start
+        let damped = soft_start + span * (1.0 - std.f32.exp(-excess / span))
+        return (std.f32.min(damped, hard_max), true)
+    }
+    if raw_dist > hard_max {
+        return (hard_max, true)
+    }
+    (raw_dist, false)
+}
+
+/// Analytical law-of-cosines 2-bone `f32` IK solver updating `buf.local` and `buf.model`
+/// in place with pole-vector plane alignment, soft extension clamping, and zero heap allocations.
+pub fn solve_two_bone_ik(
+    skel: RealtimeSkeleton,
+    params: TwoBoneIkParams,
+    mut buf: AnimPoseBuffer,
+) -> TwoBoneIkResult fails { floki_core.FlokiError } {
+    let n = skel.joint_count()
+    let r = params.root_joint.to_u64()
+    let m = params.mid_joint.to_u64()
+    let t = params.tip_joint.to_u64()
+    if buf.local.len() != n || buf.model.len() != n || buf.model_matrices.len() != n {
+        fail .Invalid { field: "ik2.pose_buffer" }
+    }
+    if r >= n || m >= n || t >= n || !(r < m && m < t) {
+        fail .Invalid { field: "ik2.joint_order" }
+    }
+    if skel.parent(m) != .Some(params.root_joint) || skel.parent(t) != .Some(params.mid_joint) {
+        fail .Invalid { field: "ik2.chain" }
+    }
+    if !params.target_model.is_finite() || !params.pole_model.is_finite() ||
+        !std.f32.is_finite(params.weight) || params.weight < 0.0 || params.weight > 1.0 ||
+        !std.f32.is_finite(params.soft_ratio) || params.soft_ratio <= 0.5 || params.soft_ratio > 1.0 ||
+        !std.f32.is_finite(params.twist_rad) {
+        fail .Invalid { field: "ik2.params" }
+    }
+
+    let p_root = buf.model[r].trans
+    let p_mid = buf.model[m].trans
+    let p_tip = buf.model[t].trans
+    if params.weight <= 1e-6 {
+        return TwoBoneIkResult {
+            reached: p_tip.distance(params.target_model) <= 1e-3,
+            clamped: false,
+            tip_error: p_tip.distance(params.target_model),
+            hinge_pos: p_mid,
+            tip_pos: p_tip,
+        }
+    }
+
+    let upper_vec = p_mid.sub(p_root)
+    let lower_vec = p_tip.sub(p_mid)
+    let a = upper_vec.length()
+    let b = lower_vec.length()
+    if !(a > 1e-5 && b > 1e-5) {
+        fail .Invalid { field: "ik2.bone_length" }
+    }
+
+    let goal = p_tip.lerp(params.target_model, params.weight)
+    let to_goal = goal.sub(p_root)
+    let raw_dist = to_goal.length()
+    let target_dir = to_goal.try_normalize() ?? (upper_vec.try_normalize() ?? math.Vec3.NEG_Y)
+    let min_reach = std.f32.abs(a - b) + 1e-4
+    let max_reach = a + b
+    let (d, clamped) = soft_clamp_reach(raw_dist, min_reach, max_reach, params.soft_ratio)
+
+    // Law of cosines for the root interior angle.
+    let cos_alpha = std.f32.clamp((a * a + d * d - b * b) / (2.0 * a * d), -1.0, 1.0)
+    let sin_alpha = std.f32.sqrt(std.f32.max(0.0, 1.0 - cos_alpha * cos_alpha))
+
+    // Construct bend plane from pole vector projected orthogonal to root->target axis.
+    let pole_rel = params.pole_model.sub(p_root)
+    let pole_perp = pole_rel.sub(target_dir.scale(pole_rel.dot(target_dir)))
+    let bend_dir = match pole_perp.try_normalize() {
+        .Some(u) => u,
+        .None => {
+            let cur_perp = upper_vec.sub(target_dir.scale(upper_vec.dot(target_dir)))
+            cur_perp.try_normalize() ?? orthogonal_unit_f32(target_dir)
+        },
+    }
+    if std.f32.abs(params.twist_rad) > 1e-6 {
+        let twist_q = math.Quat.from_axis_angle(target_dir, params.twist_rad)
+        bend_dir = twist_q.mul_vec3(bend_dir).normalize_or_zero()
+    }
+
+    let desired_mid = p_root.add(target_dir.scale(a * cos_alpha)).add(bend_dir.scale(a * sin_alpha))
+    let desired_tip = p_root.add(target_dir.scale(d))
+
+    // Rotate root bone so mid lands exactly on desired_mid.
+    let new_upper_dir = desired_mid.sub(p_root).normalize_or_zero()
+    let old_upper_dir = upper_vec.scale(1.0 / a)
+    let dq_root = math.Quat.from_rotation_arc(old_upper_dir, new_upper_dir)
+    let root_model_rot = dq_root.mul(buf.model[r].rot).normalize_or_identity()
+    let parent_rot_inv = match skel.parent(r) {
+        .Some(p) => buf.model[p.to_u64()].rot.normalize_or_identity().conjugate(),
+        .None => math.Quat.IDENTITY,
+    }
+    buf.local[r].rot = parent_rot_inv.mul(root_model_rot).normalize_or_identity()
+    buf.model[r] = match skel.parent(r) {
+        .Some(p) => buf.model[p.to_u64()].mul(buf.local[r]),
+        .None => buf.local[r],
+    }
+    buf.model[m] = buf.model[r].mul(buf.local[m])
+
+    // Rotate mid bone so tip lands exactly on desired_tip.
+    let cur_tip = buf.model[m].mul(buf.local[t]).trans
+    let cur_lower = cur_tip.sub(buf.model[m].trans)
+    let desired_lower = desired_tip.sub(buf.model[m].trans)
+    if cur_lower.try_normalize() is .Some(cur_ld) {
+        if desired_lower.try_normalize() is .Some(des_ld) {
+            let dq_mid = math.Quat.from_rotation_arc(cur_ld, des_ld)
+            let mid_model_rot = dq_mid.mul(buf.model[m].rot).normalize_or_identity()
+            let root_rot_inv = buf.model[r].rot.normalize_or_identity().conjugate()
+            buf.local[m].rot = root_rot_inv.mul(mid_model_rot).normalize_or_identity()
+        }
+    }
+
+    // Refresh model transforms and matrices for root and all descendants in one linear pass.
+    update_model_from(skel, r, mut buf)
+    let final_mid = buf.model[m].trans
+    let final_tip = buf.model[t].trans
+    let err = final_tip.distance(goal)
+    TwoBoneIkResult {
+        reached: err <= 1e-3 && !clamped,
+        clamped,
+        tip_error: err,
+        hinge_pos: final_mid,
+        tip_pos: final_tip,
+    }
+}
+
+/// Clamped single-joint look-at IK (head/neck/spine aiming) updating `buf.local` and
+/// `buf.model` in place with zero heap allocations.
+pub fn solve_look_at_ik(
+    skel: RealtimeSkeleton,
+    params: LookAtIkParams,
+    mut buf: AnimPoseBuffer,
+) -> LookAtIkResult fails { floki_core.FlokiError } {
+    let n = skel.joint_count()
+    let j = params.joint.to_u64()
+    if buf.local.len() != n || buf.model.len() != n || buf.model_matrices.len() != n {
+        fail .Invalid { field: "look_at.pose_buffer" }
+    }
+    if j >= n { fail .Invalid { field: "look_at.joint" } }
+    if !params.target_model.is_finite() || !params.forward_local.is_finite() || !params.up_local.is_finite() ||
+        !std.f32.is_finite(params.max_yaw_rad) || params.max_yaw_rad < 0.0 || params.max_yaw_rad > std.f32.PI ||
+        !std.f32.is_finite(params.max_pitch_rad) || params.max_pitch_rad < 0.0 || params.max_pitch_rad > std.f32.HALF_PI ||
+        !std.f32.is_finite(params.weight) || params.weight < 0.0 || params.weight > 1.0 {
+        fail .Invalid { field: "look_at.params" }
+    }
+    let .Some(fwd) = params.forward_local.try_normalize() else {
+        fail .Invalid { field: "look_at.forward" }
+    }
+    let .Some(up_raw) = params.up_local.try_normalize() else {
+        fail .Invalid { field: "look_at.up" }
+    }
+    let .Some(right) = up_raw.cross(fwd).try_normalize() else {
+        fail .Invalid { field: "look_at.basis" }
+    }
+    let up = fwd.cross(right).normalize_or_zero()
+    if params.weight <= 1e-6 {
+        return LookAtIkResult { applied_yaw_rad: 0.0, applied_pitch_rad: 0.0, clamped: false }
+    }
+
+    let m = buf.model[j]
+    let to_target = params.target_model.sub(m.trans)
+    let .Some(target_dir_model) = to_target.try_normalize() else {
+        return LookAtIkResult { applied_yaw_rad: 0.0, applied_pitch_rad: 0.0, clamped: false }
+    }
+    let dir_local = m.rot.normalize_or_identity().conjugate().mul_vec3(target_dir_model).normalize_or_zero()
+    let f_c = dir_local.dot(fwd)
+    let r_c = dir_local.dot(right)
+    let u_c = dir_local.dot(up)
+    let raw_yaw = std.f32.atan2(r_c, f_c)
+    let horiz = std.f32.sqrt(f_c * f_c + r_c * r_c)
+    let raw_pitch = std.f32.atan2(u_c, horiz)
+
+    let clamped_yaw = std.f32.clamp(raw_yaw, -params.max_yaw_rad, params.max_yaw_rad)
+    let clamped_pitch = std.f32.clamp(raw_pitch, -params.max_pitch_rad, params.max_pitch_rad)
+    let was_clamped = std.f32.abs(clamped_yaw - raw_yaw) > 1e-5 || std.f32.abs(clamped_pitch - raw_pitch) > 1e-5
+
+    let yaw = clamped_yaw * params.weight
+    let pitch = clamped_pitch * params.weight
+    let q_yaw = math.Quat.from_axis_angle(up, yaw)
+    let q_pitch = math.Quat.from_axis_angle(right, -pitch)
+    let q_aim = q_yaw.mul(q_pitch).normalize_or_identity()
+    buf.local[j].rot = buf.local[j].rot.mul(q_aim).normalize_or_identity()
+    update_model_from(skel, j, mut buf)
+
+    LookAtIkResult { applied_yaw_rad: yaw, applied_pitch_rad: pitch, clamped: was_clamped }
+}

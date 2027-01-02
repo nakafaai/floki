@@ -1,0 +1,585 @@
+/// Real-time `AnimGraph` state machine with Bollo `f32` inertialization,
+/// phase-synced 1D/2D blend spaces, layered masks/additives, 240 Hz notifies,
+/// and direct `MotionMatchNode` integration with `floki_rig.MotionDatabase`.
+namespace floki_rig
+
+/// Pose source driven by an `AnimGraph` state.
+@derive(Copy, Eq)
+pub enum AnimStateSource {
+    Clip { clip_index: u32, speed: f32 = 1.0 },
+    Blend1D { blend_index: u32, param_slot: u32, speed: f32 = 1.0 },
+    Blend2D { blend_index: u32, param_x_slot: u32, param_y_slot: u32, speed: f32 = 1.0 },
+}
+
+/// Condition guarding a transition edge between two states.
+@derive(Copy, Eq)
+pub enum TransitionCondition {
+    Trigger { slot: u32 },
+    FloatGreater { slot: u32, threshold: f32 },
+    FloatLess { slot: u32, threshold: f32 },
+    BoolEquals { slot: u32, expected: bool },
+    NormalizedTimeAtLeast { value: f32 },
+}
+
+@derive(Copy, Eq)
+pub struct AnimStateDef {
+    pub name_hash: u64 = 0u64
+    pub source: AnimStateSource
+    pub looping: bool = true
+    pub default_blend_s: f32 = 0.15
+}
+
+@derive(Copy, Eq)
+pub struct AnimTransitionRule {
+    pub from_state: u32
+    pub to_state: u32
+    pub condition: TransitionCondition
+    pub blend_duration_s: f32 = 0.15
+}
+
+/// Layered post-base blending mode for upper-body overrides or additive aim/flinch overlays.
+@derive(Copy, Eq)
+pub enum AnimLayerKind {
+    Override { mask_index: u32 },
+    Additive { reference_clip_index: u32 },
+    AdditiveMasked { mask_index: u32, reference_clip_index: u32 },
+}
+
+@derive(Copy, Eq)
+pub struct AnimLayerDef {
+    pub clip_index: u32
+    pub kind: AnimLayerKind
+    pub weight_slot: u32
+    pub looping: bool = true
+    pub speed: f32 = 1.0
+}
+
+/// Immutable animation graph definition shared across all character instances.
+pub struct AnimGraph {
+    pub clips: Vec<AnimClip>
+    pub blend_spaces_1d: Vec<BlendSpace1Df> = []
+    pub blend_spaces_2d: Vec<BlendSpace2Df> = []
+    pub masks: Vec<BoneMask> = []
+    pub states: Vec<AnimStateDef>
+    pub transitions: Vec<AnimTransitionRule> = []
+    pub layers: Vec<AnimLayerDef> = []
+    pub entry_state: u32 = 0u32
+    pub float_param_count: u32 = 0u32
+    pub bool_param_count: u32 = 0u32
+    pub trigger_count: u32 = 0u32
+}
+
+priv fn validate_source(g: AnimGraph, src: AnimStateSource) -> () fails { floki_core.FlokiError } {
+    match src {
+        .Clip { clip_index, speed } => {
+            if clip_index.to_u64() >= g.clips.len() || !std.f32.is_finite(speed) || speed < 0.0 {
+                fail .Invalid { field: "graph.clip_state" }
+            }
+        },
+        .Blend1D { blend_index, param_slot, speed } => {
+            if blend_index.to_u64() >= g.blend_spaces_1d.len() ||
+                param_slot >= g.float_param_count || !std.f32.is_finite(speed) || speed < 0.0 {
+                fail .Invalid { field: "graph.blend1d_state" }
+            }
+        },
+        .Blend2D { blend_index, param_x_slot, param_y_slot, speed } => {
+            if blend_index.to_u64() >= g.blend_spaces_2d.len() ||
+                param_x_slot >= g.float_param_count || param_y_slot >= g.float_param_count ||
+                !std.f32.is_finite(speed) || speed < 0.0 {
+                fail .Invalid { field: "graph.blend2d_state" }
+            }
+        },
+    }
+}
+
+priv fn validate_condition(g: AnimGraph, cond: TransitionCondition) -> () fails { floki_core.FlokiError } {
+    match cond {
+        .Trigger { slot } => {
+            if slot >= g.trigger_count { fail .Invalid { field: "graph.trigger_slot" } }
+        },
+        .FloatGreater { slot, threshold } | .FloatLess { slot, threshold } => {
+            if slot >= g.float_param_count || !std.f32.is_finite(threshold) {
+                fail .Invalid { field: "graph.float_cond" }
+            }
+        },
+        .BoolEquals { slot, expected: _ } => {
+            if slot >= g.bool_param_count { fail .Invalid { field: "graph.bool_cond" } }
+        },
+        .NormalizedTimeAtLeast { value } => {
+            if !std.f32.is_finite(value) || value < 0.0 || value > 1.0 {
+                fail .Invalid { field: "graph.time_cond" }
+            }
+        },
+    }
+}
+
+/// Validate all clip, blend-space, mask, state, transition, and layer indices against `skel`.
+pub fn AnimGraph.validate(g: AnimGraph, skel: RealtimeSkeleton) -> () fails { floki_core.FlokiError } {
+    if g.clips.is_empty() || g.states.is_empty() || g.entry_state.to_u64() >= g.states.len() {
+        fail .Invalid { field: "graph.core" }
+    }
+    let jc = skel.joint_count()
+    for clip in g.clips {
+        clip.validate()?
+        if clip.joint_count.to_u64() != jc { fail .Invalid { field: "graph.clip_joints" } }
+    }
+    for mask in g.masks {
+        if mask.len() != jc { fail .Invalid { field: "graph.mask_joints" } }
+    }
+    for st in g.states {
+        validate_source(g, st.source)?
+        if !std.f32.is_finite(st.default_blend_s) || st.default_blend_s < 0.0 {
+            fail .Invalid { field: "graph.state_blend" }
+        }
+    }
+    for tr in g.transitions {
+        if tr.from_state.to_u64() >= g.states.len() || tr.to_state.to_u64() >= g.states.len() ||
+            !std.f32.is_finite(tr.blend_duration_s) || tr.blend_duration_s < 0.0 {
+            fail .Invalid { field: "graph.transition" }
+        }
+        validate_condition(g, tr.condition)?
+    }
+    for layer in g.layers {
+        if layer.clip_index.to_u64() >= g.clips.len() || layer.weight_slot >= g.float_param_count ||
+            !std.f32.is_finite(layer.speed) || layer.speed < 0.0 {
+            fail .Invalid { field: "graph.layer" }
+        }
+        match layer.kind {
+            .Override { mask_index } => {
+                if mask_index.to_u64() >= g.masks.len() { fail .Invalid { field: "graph.layer_mask" } }
+            },
+            .Additive { reference_clip_index } => {
+                if reference_clip_index.to_u64() >= g.clips.len() {
+                    fail .Invalid { field: "graph.layer_ref" }
+                }
+            },
+            .AdditiveMasked { mask_index, reference_clip_index } => {
+                if mask_index.to_u64() >= g.masks.len() || reference_clip_index.to_u64() >= g.clips.len() {
+                    fail .Invalid { field: "graph.layer_masked_add" }
+                }
+            },
+        }
+    }
+}
+
+/// Summary returned by one deterministic 240 Hz `AnimGraphInstance.step_ticks` evaluation.
+@derive(Copy, Eq)
+pub struct AnimStepResult {
+    pub active_state: u32
+    pub transitioned: bool
+    pub state_time_s: f32
+    pub state_tick: u32
+    pub notifies_emitted: u64
+    pub root_motion: RootMotionDelta
+}
+
+/// Pre-allocated mutable runtime instance for zero-allocation `AnimGraph` stepping.
+pub struct AnimGraphInstance {
+    priv active_state: u32
+    priv state_time_s: f32
+    priv state_phase: f32
+    priv state_tick: u32
+    priv entered_current: bool
+    priv param_floats: Vec<f32>
+    priv param_bools: Vec<bool>
+    priv triggers: Vec<bool>
+    priv layer_times: Vec<f32>
+    priv caches: Vec<ClipSamplingCache>
+    priv inertial: InertialBlendState
+    priv scratch_a: Vec<JointTransform32>
+    priv scratch_b: Vec<JointTransform32>
+    priv scratch_ref: Vec<JointTransform32>
+    priv notify_limit: u64
+}
+
+pub fn AnimGraphInstance.new(
+    graph: AnimGraph,
+    skel: RealtimeSkeleton,
+) -> AnimGraphInstance fails { floki_core.FlokiError } {
+    graph.validate(skel)?
+    let jc = skel.joint_count()
+    let caches = Vec.with_capacity<ClipSamplingCache>(graph.clips.len())
+    for clip in graph.clips {
+        caches.push(ClipSamplingCache.for_clip(clip))
+    }
+    AnimGraphInstance {
+        active_state: graph.entry_state,
+        state_time_s: 0.0,
+        state_phase: 0.0,
+        state_tick: 0u32,
+        entered_current: true,
+        param_floats: Vec.filled<f32>(graph.float_param_count.to_u64(), 0.0),
+        param_bools: Vec.filled<bool>(graph.bool_param_count.to_u64(), false),
+        triggers: Vec.filled<bool>(graph.trigger_count.to_u64(), false),
+        layer_times: Vec.filled<f32>(graph.layers.len(), 0.0),
+        caches,
+        inertial: InertialBlendState.new(jc)?,
+        scratch_a: Vec.filled<JointTransform32>(jc, JointTransform32.IDENTITY),
+        scratch_b: Vec.filled<JointTransform32>(jc, JointTransform32.IDENTITY),
+        scratch_ref: Vec.filled<JointTransform32>(jc, JointTransform32.IDENTITY),
+        notify_limit: 64u64,
+    }
+}
+
+pub fn AnimGraphInstance.active_state(inst: AnimGraphInstance) -> u32 { inst.active_state }
+pub fn AnimGraphInstance.state_time_s(inst: AnimGraphInstance) -> f32 { inst.state_time_s }
+pub fn AnimGraphInstance.state_phase(inst: AnimGraphInstance) -> f32 { inst.state_phase }
+pub fn AnimGraphInstance.is_blending(inst: AnimGraphInstance) -> bool { inst.inertial.is_active() }
+
+pub fn AnimGraphInstance.set_float(
+    mut inst: AnimGraphInstance,
+    slot: u32,
+    value: f32,
+) -> () fails { floki_core.FlokiError } {
+    if slot.to_u64() >= inst.param_floats.len() || !std.f32.is_finite(value) {
+        fail .Invalid { field: "graph.set_float" }
+    }
+    inst.param_floats[slot.to_u64()] = value
+}
+
+pub fn AnimGraphInstance.set_bool(
+    mut inst: AnimGraphInstance,
+    slot: u32,
+    value: bool,
+) -> () fails { floki_core.FlokiError } {
+    if slot.to_u64() >= inst.param_bools.len() { fail .Invalid { field: "graph.set_bool" } }
+    inst.param_bools[slot.to_u64()] = value
+}
+
+pub fn AnimGraphInstance.fire_trigger(
+    mut inst: AnimGraphInstance,
+    slot: u32,
+) -> () fails { floki_core.FlokiError } {
+    if slot.to_u64() >= inst.triggers.len() { fail .Invalid { field: "graph.fire_trigger" } }
+    inst.triggers[slot.to_u64()] = true
+}
+
+pub fn AnimGraphInstance.set_notify_limit(mut inst: AnimGraphInstance, limit: u64) {
+    inst.notify_limit = limit
+}
+
+priv fn condition_satisfied(
+    inst: AnimGraphInstance,
+    cond: TransitionCondition,
+    norm_time: f32,
+) -> bool {
+    match cond {
+        .Trigger { slot } => inst.triggers[slot.to_u64()],
+        .FloatGreater { slot, threshold } => inst.param_floats[slot.to_u64()] > threshold,
+        .FloatLess { slot, threshold } => inst.param_floats[slot.to_u64()] < threshold,
+        .BoolEquals { slot, expected } => inst.param_bools[slot.to_u64()] == expected,
+        .NormalizedTimeAtLeast { value } => norm_time >= value,
+    }
+}
+
+priv fn active_normalized_time(inst: AnimGraphInstance, graph: AnimGraph) -> f32 {
+    let st = graph.states[inst.active_state.to_u64()]
+    match st.source {
+        .Clip { clip_index, speed: _ } => {
+            let dur = graph.clips[clip_index.to_u64()].duration_s
+            if dur > 1e-6 { std.f32.clamp(inst.state_time_s / dur, 0.0, 1.0) } else { 1.0 }
+        },
+        .Blend1D | .Blend2D => inst.state_phase,
+    }
+}
+
+priv fn check_transitions(mut inst: AnimGraphInstance, graph: AnimGraph) -> Option<f32> {
+    let norm_t = active_normalized_time(inst, graph)
+    for tr in graph.transitions {
+        if tr.from_state != inst.active_state { continue }
+        if !condition_satisfied(inst, tr.condition, norm_t) { continue }
+        if tr.condition is .Trigger { slot } {
+            inst.triggers[slot.to_u64()] = false
+        }
+        inst.active_state = tr.to_state
+        inst.state_time_s = 0.0
+        inst.state_phase = 0.0
+        inst.state_tick = 0u32
+        inst.entered_current = true
+        return .Some(tr.blend_duration_s)
+    }
+    .None
+}
+
+priv fn eval_state_pose(
+    mut inst: AnimGraphInstance,
+    graph: AnimGraph,
+    skel: RealtimeSkeleton,
+    dt_s: f32,
+    mut buf: AnimPoseBuffer,
+    mut notifies_out: Vec<AnimNotify>,
+) -> (u64, RootMotionDelta) fails { floki_core.FlokiError } {
+    let st = graph.states[inst.active_state.to_u64()]
+    let emitted: u64 = 0u64
+    let root_delta = RootMotionDelta.ZERO
+    match st.source {
+        .Clip { clip_index, speed } => {
+            let ci = clip_index.to_u64()
+            let clip = graph.clips[ci]
+            let prev_t = inst.state_time_s
+            let prev_tick = inst.state_tick
+            let dur_ticks = clip_duration_ticks(clip)
+            if inst.entered_current {
+                emitted += dispatch_notifies_into(clip, .AtTick { tick: 0u32 }, mut notifies_out, inst.notify_limit)
+                inst.entered_current = false
+            }
+            let raw_next = prev_t + dt_s * speed
+            let wrapped = false
+            let next_t = raw_next
+            if clip.duration_s > 0.0 {
+                if st.looping && clip.looping {
+                    if raw_next >= clip.duration_s { wrapped = true }
+                    next_t = std.f32.rem_euclid(raw_next, clip.duration_s)
+                    if next_t >= clip.duration_s { next_t = 0.0 }
+                } else {
+                    next_t = std.f32.clamp(raw_next, 0.0, clip.duration_s)
+                }
+            } else {
+                next_t = 0.0
+            }
+            let next_tick = std.f64.round(next_t.to_f64() * floki_core.SIMULATION_HZ.to_f64()).to_u32()
+            if dt_s > 0.0 && speed > 0.0 {
+                let win: NotifyWindow = if wrapped && dur_ticks > 0u32 {
+                    .AdvanceWrapped { prev_tick, next_tick, duration_ticks: dur_ticks }
+                } else {
+                    .Advance { prev_tick, next_tick }
+                }
+                emitted += dispatch_notifies_into(clip, win, mut notifies_out, inst.notify_limit)
+                root_delta = sample_root_motion_delta(clip, prev_t, next_t, mut inst.caches[ci])?
+            }
+            inst.state_time_s = next_t
+            inst.state_tick = next_tick
+            inst.state_phase = if clip.duration_s > 1e-6 { next_t / clip.duration_s } else { 0.0 }
+            sample_clip_into(clip, skel, next_t, mut inst.caches[ci], mut buf.local)?
+        },
+        .Blend1D { blend_index, param_slot, speed } => {
+            let space = graph.blend_spaces_1d[blend_index.to_u64()]
+            let param = inst.param_floats[param_slot.to_u64()]
+            let w0 = space.compute_weights(param, inst.state_phase)?
+            let eff_dur = w0.effective_duration()
+            let next_phase = if space.phase_sync is .NormalizedCycle && eff_dur > 1e-6 {
+                std.f32.rem_euclid(inst.state_phase + (dt_s * speed) / eff_dur, 1.0)
+            } else {
+                inst.state_time_s + dt_s * speed
+            }
+            inst.state_phase = next_phase
+            inst.state_time_s += dt_s * speed
+            inst.entered_current = false
+            let weights = space.compute_weights(param, next_phase)?
+            sample_blended_clips_into(
+                weights,
+                graph.clips.view_of(),
+                skel,
+                mut inst.caches,
+                mut inst.scratch_a,
+                mut buf.local,
+            )?
+        },
+        .Blend2D { blend_index, param_x_slot, param_y_slot, speed } => {
+            let space = graph.blend_spaces_2d[blend_index.to_u64()]
+            let pt = math.Vec2.new(inst.param_floats[param_x_slot.to_u64()], inst.param_floats[param_y_slot.to_u64()])
+            let w0 = space.compute_weights(pt, inst.state_phase)?
+            let eff_dur = w0.effective_duration()
+            let next_phase = if space.phase_sync is .NormalizedCycle && eff_dur > 1e-6 {
+                std.f32.rem_euclid(inst.state_phase + (dt_s * speed) / eff_dur, 1.0)
+            } else {
+                inst.state_time_s + dt_s * speed
+            }
+            inst.state_phase = next_phase
+            inst.state_time_s += dt_s * speed
+            inst.entered_current = false
+            let weights = space.compute_weights(pt, next_phase)?
+            sample_blended_clips_into(
+                weights,
+                graph.clips.view_of(),
+                skel,
+                mut inst.caches,
+                mut inst.scratch_a,
+                mut buf.local,
+            )?
+        },
+    }
+    (emitted, root_delta)
+}
+
+priv fn apply_graph_layers(
+    mut inst: AnimGraphInstance,
+    graph: AnimGraph,
+    skel: RealtimeSkeleton,
+    dt_s: f32,
+    mut buf: AnimPoseBuffer,
+) -> () fails { floki_core.FlokiError } {
+    for li in 0u64..graph.layers.len() {
+        let layer = graph.layers[li]
+        let w = std.f32.clamp(inst.param_floats[layer.weight_slot.to_u64()], 0.0, 1.0)
+        let ci = layer.clip_index.to_u64()
+        let clip = graph.clips[ci]
+        let raw_t = inst.layer_times[li] + dt_s * layer.speed
+        let next_t = if clip.duration_s > 0.0 {
+            if layer.looping { std.f32.rem_euclid(raw_t, clip.duration_s) }
+            else { std.f32.clamp(raw_t, 0.0, clip.duration_s) }
+        } else {
+            0.0
+        }
+        inst.layer_times[li] = next_t
+        if w <= 1e-6 { continue }
+        sample_clip_into(clip, skel, next_t, mut inst.caches[ci], mut inst.scratch_a)?
+        match layer.kind {
+            .Override { mask_index } => {
+                let mask = graph.masks[mask_index.to_u64()]
+                for j in 0u64..buf.local.len() {
+                    inst.scratch_b[j] = buf.local[j]
+                }
+                blend_masked_into(inst.scratch_b.view_of(), inst.scratch_a.view_of(), mask, w, mut buf.local)?
+            },
+            .Additive { reference_clip_index } => {
+                let ri = reference_clip_index.to_u64()
+                sample_clip_into(graph.clips[ri], skel, 0.0, mut inst.caches[ri], mut inst.scratch_ref)?
+                extract_additive_into(inst.scratch_a.view_of(), inst.scratch_ref.view_of(), mut inst.scratch_b)?
+                apply_additive_into(mut buf.local, inst.scratch_b.view_of(), w)?
+            },
+            .AdditiveMasked { mask_index, reference_clip_index } => {
+                let ri = reference_clip_index.to_u64()
+                let mask = graph.masks[mask_index.to_u64()]
+                sample_clip_into(graph.clips[ri], skel, 0.0, mut inst.caches[ri], mut inst.scratch_ref)?
+                extract_additive_into(inst.scratch_a.view_of(), inst.scratch_ref.view_of(), mut inst.scratch_b)?
+                apply_additive_masked_into(mut buf.local, inst.scratch_b.view_of(), mask, w)?
+            },
+        }
+    }
+}
+
+/// Step the animation graph forward by `ticks_240hz` ticks (zero heap allocations when
+/// `notifies_out` is pre-reserved up to `notify_limit`), updating `buf.local`, `buf.model`,
+/// `buf.skin_palette` (`SkinJoint32`), and `buf.skin_matrices` (`math.Mat4`).
+pub fn AnimGraphInstance.step_ticks(
+    mut inst: AnimGraphInstance,
+    graph: AnimGraph,
+    skel: RealtimeSkeleton,
+    ticks_240hz: u32,
+    mut buf: AnimPoseBuffer,
+    mut notifies_out: Vec<AnimNotify>,
+) -> AnimStepResult fails { floki_core.FlokiError } {
+    let dt_s = ticks_240hz.to_f32() / floki_core.SIMULATION_HZ.to_f32()
+    let cut_blend = check_transitions(mut inst, graph)
+    let transitioned = cut_blend.is_some()
+    let (emitted, root_motion) = eval_state_pose(mut inst, graph, skel, dt_s, mut buf, mut notifies_out)?
+    if cut_blend is .Some(blend_dur) {
+        inst.inertial.trigger_cut_from_history(buf.local.view_of(), blend_dur)?
+    }
+    inst.inertial.advance_and_apply(dt_s, mut buf.local)?
+    apply_graph_layers(mut inst, graph, skel, dt_s, mut buf)?
+    evaluate_skinning(skel, mut buf)?
+    AnimStepResult {
+        active_state: inst.active_state,
+        transitioned,
+        state_time_s: inst.state_time_s,
+        state_tick: inst.state_tick,
+        notifies_emitted: emitted,
+        root_motion,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Motion Matching Hook Bridging Directly into `floki_rig.MotionDatabase`
+// ---------------------------------------------------------------------------
+
+/// Input bundle for stepping a `MotionMatchNode` on the 240 Hz clock.
+@derive(Eq)
+pub struct MotionMatchInput {
+    pub feature: MotionFeature
+    pub ticks_240hz: u32 = 1u32
+}
+
+/// Output from one `MotionMatchNode` evaluation.
+@derive(Copy, Eq)
+pub struct MotionMatchStep {
+    pub matched: MotionMatch
+    pub triggered_cut: bool
+}
+
+/// Real-time animation node bridging directly into `floki_rig`'s existing `MotionDatabase`
+/// and triggering zero-pop Bollo `InertialBlendState` cuts on non-continuing jumps.
+@derive(Copy, Eq)
+pub struct MotionMatchNode {
+    pub current_clip: Option<u32> = .None
+    pub current_frame: Option<u32> = .None
+    pub current_db_index: u64 = 0u64
+    pub search_interval_ticks: u32 = 8u32
+    pub ticks_since_search: u32 = 8u32
+    pub continuation_bias: f64 = 0.25
+    pub inertial_duration_s: f32 = 0.15
+}
+
+pub fn MotionMatchNode.new(
+    search_interval_ticks: u32,
+    continuation_bias: f64,
+    inertial_duration_s: f32,
+) -> MotionMatchNode fails { floki_core.FlokiError } {
+    if search_interval_ticks == 0u32 || !std.f64.is_finite(continuation_bias) ||
+        continuation_bias < 0.0 || !std.f32.is_finite(inertial_duration_s) ||
+        inertial_duration_s < 0.0 {
+        fail .Invalid { field: "motion_match_node.config" }
+    }
+    MotionMatchNode {
+        search_interval_ticks,
+        ticks_since_search: search_interval_ticks,
+        continuation_bias,
+        inertial_duration_s,
+    }
+}
+
+/// Query `db` using `floki_rig.MotionDatabase.search_best_frame`, convert the matched
+/// `JointPose` frame into `buf.local`, trigger a Bollo inertialization cut on clip/frame
+/// jumps, and update `buf.model` + `buf.skin_palette` + `buf.skin_matrices` (zero alloc).
+pub fn MotionMatchNode.step_into(
+    mut node: MotionMatchNode,
+    db: MotionDatabase,
+    input: MotionMatchInput,
+    skel: RealtimeSkeleton,
+    mut inertial: InertialBlendState,
+    mut buf: AnimPoseBuffer,
+) -> MotionMatchStep fails { floki_core.FlokiError } {
+    let dt_s = input.ticks_240hz.to_f32() / floki_core.SIMULATION_HZ.to_f32()
+    node.ticks_since_search += input.ticks_240hz
+    let do_search = node.current_clip.is_none() || node.ticks_since_search >= node.search_interval_ticks
+    let matched = if do_search {
+        node.ticks_since_search = 0u32
+        db.search_best_frame(MotionQuery {
+            feature: input.feature.clone(),
+            current_clip: node.current_clip,
+            current_frame: node.current_frame,
+            continuation_bias: node.continuation_bias,
+        })?
+    } else {
+        let .Some(f_cur) = db.frame_view(node.current_db_index) else {
+            fail .Invalid { field: "motion_match_node.index" }
+        }
+        MotionMatch {
+            database_index: node.current_db_index,
+            clip_id: f_cur.clip_id,
+            frame_index: f_cur.frame_index,
+            cost: 0.0,
+            continued: true,
+            boxes_pruned: 0u64,
+        }
+    }
+
+    let .Some(frame) = db.frame_view(matched.database_index) else {
+        fail .Invalid { field: "motion_match_node.frame" }
+    }
+    copy_joint_poses_into_local(frame.joints.view_of(), mut buf)?
+
+    let had_prev = node.current_clip.is_some()
+    let triggered_cut = had_prev && !matched.continued
+    if triggered_cut {
+        inertial.trigger_cut_from_history(buf.local.view_of(), node.inertial_duration_s)?
+    }
+    inertial.advance_and_apply(dt_s, mut buf.local)?
+    evaluate_skinning(skel, mut buf)?
+
+    node.current_clip = .Some(matched.clip_id)
+    node.current_frame = .Some(matched.frame_index)
+    node.current_db_index = matched.database_index
+    MotionMatchStep { matched, triggered_cut }
+}
