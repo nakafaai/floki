@@ -129,4 +129,4 @@ The 2D weights retain the original sample indices. An exact vertex query assigns
 
 When the two leading rotations of a joint differ by a half-turn, both arcs are equally short. On an edge and inside a triangle, the sampler starts that pair with the rotation closest to identity. Equal angles use the larger canonical quaternion components in X, Y, Z order. This keeps the arc stable as the two weights cross. The order returned by `BlendSpace2D.weights` stays unchanged.
 
-Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction and rotation near edges, FABRIK convergence and zero-slide stance locking.
+Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction and rotation near edges, FABRIK convergence and zero-slide stance locking. The default manifest placement test in [`rig_tests.blood`](rig_tests.blood) uses `floki_graph.calibration_studio()` directly when `FLOKI_RIG_WORLDS` is unset.

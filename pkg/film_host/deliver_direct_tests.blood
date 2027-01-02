@@ -1,0 +1,269 @@
+namespace floki_film_host
+
+// Synthetic direct Annex-B streams with continuous monotonic fence values
+// (1..=frames) matching a persistent multi-slot GPU-to-NVENC ring.
+priv fn direct_fixture_stream(
+    codec: str, stream_idx: u32, extent: floki_core.Extent, frames: u32, gop: u32, qp: u32,
+    fps_num: u32, fps_den: u32, luid: floki_gpu.DxEncodeLuid,
+) -> floki_gpu.DxEncodedStream fails { floki_core.FlokiError } {
+    let bytes = Vec.new<u8>()
+    let packets = Vec.with_capacity<floki_gpu.DxEncodedPacket>(frames.to_u64())
+    let is_hevc = codec == "hevc"
+    for f in 0..frames {
+        let idr = f % gop == 0u32
+        let offset = bytes.len()
+        let unit = direct_fixture_access_unit(is_hevc, idr, f)?
+        for b in unit { bytes.push(b) }
+        let length = bytes.len() - offset
+        let pts = f.to_u64() * fps_den.to_u64()
+        packets.push(floki_gpu.DxEncodedPacket {
+            frame: f,
+            hw_encode_status: 0u32,
+            offset,
+            length,
+            pts,
+            dts: pts,
+            duration: fps_den.to_u64(),
+            idr,
+            fence_value: f.to_u64() + 1u64,
+        })
+    }
+    floki_gpu.DxEncodedStream {
+        bytes: move bytes,
+        metadata: floki_gpu.DxStreamMetadata {
+            stream: stream_idx,
+            extent,
+            fps_num,
+            fps_den,
+            frames,
+            gop,
+            qp,
+            adapter: luid,
+            codec: codec.clone(),
+            eos: true,
+            packets: move packets,
+        },
+    }
+}
+
+priv fn direct_fixture_access_unit(hevc: bool, idr: bool, frame: u32) -> Vec<u8>
+    fails { floki_core.FlokiError } {
+    let _ = idr
+    // Re-use valid synthetic H.264 / HEVC parameter sets and per-frame slice
+    // headers with exact POC ordering accepted by floki_interop.MuxWriter.
+    let base = fixture_stream(if hevc { "hevc" } else { "h264" }, if hevc { 1u32 } else { 0u32 })?
+    let src_idx = frame.to_u64() % base.metadata.packets.len()
+    let p = base.metadata.packets[src_idx]
+    base.bytes.slice(p.offset, p.offset + p.length)
+}
+
+@derive(Copy)
+priv struct DirectDeviceMockConfig {
+    priv corrupt_readback: bool = false
+    priv corrupt_png_count: bool = false
+    priv fail_mode: u32 = 0u32
+}
+
+priv layer MockDirectDevice(cfg: DirectDeviceMockConfig): FilmDirectDevice {
+    fn stream_direct(request: floki_gpu.DirectNvencRequest)
+        -> floki_gpu.DirectNvencReport fails { floki_gpu.DxEncodeFailure } {
+        if cfg.fail_mode == 1u32 { fail floki_gpu.DxEncodeFailure { cause: .Disabled } }
+        if cfg.fail_mode == 2u32 { fail floki_gpu.DxEncodeFailure { cause: .UnsupportedHost } }
+        if cfg.fail_mode == 3u32 {
+            fail floki_gpu.DxEncodeFailure { cause: .Probe { error: .AdapterNotFound { index: request.adapter_index } } }
+        }
+        let luid = floki_gpu.DxEncodeLuid { low: 0x0040_7071u32, high: 1i32 }
+        let streams = Vec.new<floki_gpu.DxEncodedStream>()
+        let total_annex: u64 = 0u64
+        for i in 0..request.codec_mode.stream_count() {
+            let s = direct_fixture_stream(
+                request.codec_mode.stream_label(i), i, request.extent, request.frames,
+                request.gop, request.qp, request.fps_num, request.fps_den, luid,
+            ) catch { _ => fail floki_gpu.DxEncodeFailure { cause: .Layout } }
+            total_annex += s.bytes.len()
+            streams.push(move s)
+        }
+        let peak = std.num.min(request.ring_depth, request.frames)
+        let elapsed_us: u64 = request.frames.to_u64() * 850u64
+        let telemetry = floki_gpu.DirectNvencTelemetry {
+            zero_readback: !cfg.corrupt_readback,
+            gpu_to_nvenc_direct: true,
+            cpu_rgba_readback_bytes: if cfg.corrupt_readback { 4096u64 } else { 0u64 },
+            disk_png_roundtrips: if cfg.corrupt_png_count { 1u64 } else { 0u64 },
+            gpu_nv12_dispatches: request.frames.to_u64(),
+            gpu_plane_copies: request.frames.to_u64() * request.codec_mode.stream_count().to_u64() * 2u64,
+            nvenc_submissions: request.frames.to_u64() * request.codec_mode.stream_count().to_u64(),
+            nvenc_retirements: request.frames.to_u64() * request.codec_mode.stream_count().to_u64(),
+            compressed_bitstream_bytes: total_annex,
+            peak_in_flight_slots: peak,
+            ring_depth: request.ring_depth,
+            cpu_fence_stalls_before_ring_full: 0u64,
+            encode_elapsed_us: elapsed_us,
+            encode_ms_per_frame: 0.85,
+            effective_fps: 1176.47,
+        }
+        let savings = floki_gpu.direct_nvenc_savings(
+            request.extent, request.fps_num, request.fps_den, request.frames,
+            request.codec_mode.stream_count(), request.input_format, total_annex,
+        )
+        floki_gpu.DirectNvencReport {
+            adapter_index: request.adapter_index,
+            device_id: 0x2782u32,
+            luid,
+            nvenc_max_version: 0xc2u32,
+            committed_bytes: floki_gpu.direct_nvenc_minimum_bytes(request),
+            input_format: request.input_format,
+            codec_mode: request.codec_mode,
+            streams: move streams,
+            telemetry,
+            savings,
+        }
+    }
+}
+
+test "direct zero-readback delivery publishes verified H.264, HEVC, and dual MOVs with zero PNGs" {
+    provide { std.sys.MemFs, DeliverShow, MockDirectDevice(DirectDeviceMockConfig {}) } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        let cases: [(str, floki_gpu.DirectInputFormat, u32, str); 3] = [
+            ("h264", .Rgba8Unorm, 2u32, "direct-h264"),
+            ("hevc", .Bgra8Unorm, 3u32, "direct-hevc"),
+            ("both", .Rgba16Float, 3u32, "direct-both"),
+        ]
+        for entry in cases {
+            let (codec, fmt, depth, out_dir) = entry
+            let report = deliver_direct(host, host.select_film(), FilmDirectDeliverOptions {
+                codec: codec.clone(),
+                gop: 3u32,
+                qp: 18u32,
+                adapter: 0u32,
+                input_format: fmt,
+                ring_depth: depth,
+                out_dir: out_dir.clone(),
+            })?
+            assert report.ok && report.kind == "film_deliver_direct"
+            assert report.telemetry.zero_readback
+            assert report.telemetry.gpu_to_nvenc_direct
+            assert report.telemetry.cpu_readback_bytes == 0u64
+            assert report.telemetry.intermediate_png_files == 0u64
+            assert report.telemetry.input_format == fmt.label()
+            assert report.telemetry.ring_depth == depth
+            assert report.telemetry.peak_in_flight_slots == depth
+            assert report.telemetry.encode_ms_per_frame > 0.0
+            assert report.telemetry.effective_fps > 0.0
+            assert report.savings.direct_pcie_rgba_readback_bytes == 0u64
+            assert report.savings.bandwidth_reduction_ratio > 1.0
+            if report.delivery.direct is .Some(embedded) {
+                assert embedded == report.telemetry && embedded.valid()
+            } else {
+                assert false
+            }
+
+            // Verify zero PNG files and zero leftover staging or private .media files.
+            assert !std.sys.Fs.exists("${out_dir}.staging")?
+            let files = std.sys.Fs.list(out_dir)?
+            let expected_count: u64 = if codec == "both" { 6u64 } else { 5u64 }
+            assert files.len() == expected_count
+            for f in files {
+                assert !f.name.ends_with(".png") && !f.name.ends_with(".media")
+            }
+
+            // Full independent offline verifier and show-bound verifier both pass!
+            let offline = verify_deliver_offline(out_dir)
+            assert offline.ok && offline.delivery_sha256 == report.delivery_sha256
+            let show_verified = verify_deliver("main", [], out_dir)
+            assert show_verified.ok && show_verified.movies.len() == (if codec == "both" { 2u64 } else { 1u64 })
+
+            // Verify delivery.json pins zero_readback and rejects tampering.
+            let raw = std.sys.Fs.read_text(report.delivery_path)?
+            assert raw.contains("\"zero_readback\":true")
+            assert raw.contains("\"cpu_readback_bytes\":0")
+            assert raw.contains("\"gpu_to_nvenc_direct\":true")
+            let decoded = std.json.decode<FilmDelivery>(raw)?
+            assert decoded.issues().is_empty()
+            if decoded.direct is .Some(d) {
+                let copy = d
+                copy.cpu_readback_bytes = 64u64
+                decoded.direct = .Some(copy)
+                assert !decoded.issues().is_empty()
+            }
+        }
+    }
+}
+
+test "deliver_with_mode dispatches DirectZeroReadback without requiring a disk PNG source directory" {
+    provide { std.sys.MemFs, DeliverShow, RefuseDevice(1u32), MockDirectDevice(DirectDeviceMockConfig {}) } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+        let report = deliver_with_mode(
+            host,
+            .DirectZeroReadback { input_format: .Rgba16Float, ring_depth: 3u32 },
+            "both", 3u32, 18u32, 0u32, .None, "mode-direct",
+        )?
+        assert report.ok && report.delivery.movies.len() == 2u64
+        assert report.delivery.direct.is_some()
+        assert verify_deliver_offline("mode-direct").ok
+    }
+}
+
+priv fn direct_deliver_err(
+    host: floki_film_show.FilmPlan, options: FilmDirectDeliverOptions,
+) -> Option<floki_core.FlokiError> needs { floki_film_show.FilmShow, FilmDirectDevice, std.sys.Fs } {
+    let _ = deliver_direct(host, host.select_film(), options) catch {
+        floki_core.FlokiError.Invalid { field } => return .Some(.Invalid { field }),
+        floki_core.FlokiError.Unsupported { feature } => return .Some(.Unsupported { feature }),
+        floki_core.FlokiError.OutOfRange => return .Some(.OutOfRange),
+        std.sys.IoError { .. } => return .Some(.Invalid { field: "io" }),
+    }
+    .None
+}
+
+test "direct delivery rejects nonzero readback counters, PNG roundtrips, bad args, and device faults" {
+    provide { std.sys.MemFs, DeliverShow } {
+        let host = floki_film_show.FilmPlan.load("main", [], FILM_BACKEND)?
+
+        // Reject any driver report claiming nonzero CPU RGBA readback.
+        provide { MockDirectDevice(DirectDeviceMockConfig { corrupt_readback: true }) } {
+            let err = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "h264", gop: 3u32, qp: 18u32, out_dir: "bad-rb",
+            })
+            assert err.is_some() && !std.sys.Fs.exists("bad-rb")? && !std.sys.Fs.exists("bad-rb.staging")?
+        }
+
+        // Reject any driver report claiming intermediate disk PNG roundtrips.
+        provide { MockDirectDevice(DirectDeviceMockConfig { corrupt_png_count: true }) } {
+            let err = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "h264", gop: 3u32, qp: 18u32, out_dir: "bad-png",
+            })
+            assert err.is_some() && !std.sys.Fs.exists("bad-png")?
+        }
+
+        // Reject invalid ring depth, invalid codec, invalid QP, and existing output directory.
+        provide { MockDirectDevice(DirectDeviceMockConfig {}) } {
+            let bad_ring = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "h264", ring_depth: 1u32, out_dir: "bad-ring",
+            })
+            assert bad_ring == .Some(.Invalid { field: "film.deliver.direct.ring" })
+            let bad_codec = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "vp9", out_dir: "bad-codec",
+            })
+            assert bad_codec == .Some(.Invalid { field: "film.deliver.codec" })
+            let bad_qp = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "h264", qp: 60u32, out_dir: "bad-qp",
+            })
+            assert bad_qp == .Some(.Invalid { field: "film.deliver.qp" })
+            std.sys.Fs.make_dir_all("exists-out")?
+            let exists_err = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "h264", out_dir: "exists-out",
+            })
+            assert exists_err == .Some(.Invalid { field: "film.deliver.out.exists" })
+        }
+
+        // Map hardware faults cleanly without leaving output or staging behind.
+        provide { MockDirectDevice(DirectDeviceMockConfig { fail_mode: 2u32 }) } {
+            let plat = direct_deliver_err(host, FilmDirectDeliverOptions {
+                codec: "both", out_dir: "bad-plat",
+            })
+            assert plat == .Some(.Unsupported { feature: "film.deliver.platform" })
+            assert !std.sys.Fs.exists("bad-plat")? && !std.sys.Fs.exists("bad-plat.staging")?
+        }
+    }
+}

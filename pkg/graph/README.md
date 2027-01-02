@@ -25,6 +25,14 @@ let gate = floki_graph.world.audit(room, geometry)
 
 The [room tests](graph_tests.blood) compare repeated builds and exercise the texture and clutter requirements.
 
+## Built-in Pure Blood study worlds
+
+[`graph.blood`](graph.blood) provides typed in-memory `WorldManifest` constructors and lookup without disk I/O or JSON parsing:
+
+- `calibration_studio()` constructs the two-shot calibration studio world (`wide` and `detail`) with one mannequin actor, one wind directive, one gauge-block prop and one sync-tick cue at tick 90.
+- `block_study()` constructs the neutral single-shot tracking study using `floki_core.gray_steps()`.
+- `builtin_world(spec)` resolves `"builtin:calibration-studio"`, `"preset:calibration-studio"`, `"preset:room"`, `"builtin:block-study"` and `"preset:block-study"`, returning `.None` for unrecognized names.
+
 ## Project a room through both lenses
 
 Use one [lens pair](../math/camera/lens.blood) for the world camera. Build each [art camera](camera/projection.blood) with `ArtCamera.from_lens_pair(pair, format)` and pass the world polygon through `art_depth_clip` before projecting its vertices. The [plane clipper](camera/opening.blood) emits a vertex on the plane once. This keeps the clipped boundary free of repeated intersections.

@@ -109,4 +109,4 @@ For triangle `t` and corner `k` in 0 through 2, the pair `(triangle.face, vertex
 - Positions and UVs are stored at binary32 precision. The projection reports each channel that rounded. Nonfinite packed values, collapsed or reversed geometric triangles and degenerate fans fail. A collinear edge split can produce such a fan even on a valid polygon.
 - The mesh is limited to 1,048,576 triangles. Each material consumes three accessors. The existing GLB table, component and byte limits still apply.
 
-Run `blood --frozen test pkg/interop/glb_sop_tests.blood` for the CPU round trips and failure cases.
+Run `blood --frozen test pkg/interop/glb_sop_tests.blood` for the CPU round trips and failure cases. The USDA, stage and GLB world round-trip tests construct `floki_graph.calibration_studio()` directly in memory without reading host fixture files.

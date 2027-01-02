@@ -45,6 +45,55 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Light a surface from an environment map
+
+Use [floki_gpu.lighting](lighting/hdri_ibl.blood) for standalone reference
+integrals and compute passes. Decode one Radiance RGBE picture with
+`Hdri.decode(bytes, max_pixels)` or pass packed, nonnegative linear RGB to
+`Hdri.from_linear(width, height, rgb)`. The decoder retains the file exposure
+and primaries. The north pole is +Y and longitude runs from +X towards +Z.
+Each texel has constant radiance. `sample_hdri(u1, u2)` draws a row and
+column by luminance times solid angle, then samples longitude and cosine of
+colatitude inside the cell. Use `pdf_hdri(direction)` per steradian for
+the other MIS proposal. `mis_weight` accepts sample count times density.
+
+Call [project_sh](lighting/irradiance.blood) once and evaluate the nine
+RGB coefficients at a unit normal. Multiply irradiance by diffuse albedo
+divided by pi. For [GGX](lighting/specular.blood), bake `mip_chain(samples)`
+per environment and share `dfg_lut(size, samples)` across environments.
+Interpolate the mips at perceptual roughness times the last level and
+the LUT at (N dot V, roughness). Combine as `filtered * (F0 * scale + bias)`.
+The single-scatter model loses energy at high roughness.
+
+Use [contact_shadow](lighting/contact_shadows.blood) with positive linear
+view Z in metres, a top-left origin, square pixels, a centred principal
+point and an external blue-noise sample in [0, 1). One means blocked.
+Use `contact_ray` against local triangles for a closed world-space segment
+when the blocker may be off screen. [gtao](lighting/gtao.blood) returns
+visibility and a bent normal. Use the bent direction for diffuse lookup
+and `multi_bounce_ao` for the RGB visibility factor. The depth passes see
+only the nearest recorded surface.
+
+Emit [shaders](lighting/shaders.blood) with `.Metal` or `.Hlsl`. Dispatch
+8 by 8 groups over the destination with the 64-byte `Parameters` at slot
+0. Use positive sizes and sample, slice and step counts. Bind packed RGB
+or depth at 1 and `gpu_cdf()` at 2. Slots 3 through 6 hold float4 records.
+For Vulkan use set zero with zero register shifts for b, t and u.
+
+| Entry | Query 3 | Auxiliary 4 | Output 5 | Output 6 |
+| --- | --- | --- | --- | --- |
+| `sampleHdri` | Uniform XY | | Direction and PDF | Radiance |
+| `evaluateHdri` | Direction and BSDF PDF | | Radiance and PDF | Balance and power pairs, environment first |
+| `diffuseSh` | Unit normal | `Irradiance.upload()` | Irradiance | |
+| `prefilterGgx` | | | Filtered RGB for one roughness level | |
+| `integrateDfg` | | | Scale and bias, at least 2 by 2 | |
+| `contactShadow` | View normal | Blue noise in W | Occlusion in X | |
+| `gtao` | View normal | Albedo and blue noise | Bent normal and visibility | Multi-bounce visibility |
+
+Run `blood --frozen test pkg/gpu/lighting --engine native --show-output`
+for the deterministic estimators, allocation budgets and ABI checks.
+The host selects and dispatches passes separately.
+
 ## Reorder a bounce and resample lighting
 
 The [integrator](integrator/shaders.blood) exposes standalone compute programs
@@ -767,6 +816,29 @@ The graph shares one pool, keeps constant views 256-byte aligned and binds a sep
 `plan.outputs()` lists nine ranges per captured tick in order. They contain counters, free stack, live output, particles, auxiliary records, events, sorted entries, draw arguments and dispatch arguments. Each `offset` is a destination byte offset. Each `after` is a zero-based dispatch ordinal. The default captures the final tick. Set `each_tick` to capture every tick before its storage is reused. Restore storage access after intermediate copies. Inspect only active records. Completion checks cover the live and free partition, sort order, paired event slots, surviving lanes, child counts and indirect arguments. Both events in a pair refer to the original slot. Compaction pushes dead slots onto the free stack in lane order. Children pop them in reverse order and follow the survivors in the live list. The verifier checks this order even when only the final tick is captured. A zero trigger means no child request. Compare simulation results separately with the domain oracle.
 
 A batch accepts at most 1,048,576 dispatches. Each buffer, the combined upload and the packed readback must each fit in 4 GiB. `plan.committed_bytes()` includes 64 KiB placement rounding for the resources and two staging allocations. The backend must also check its actual limits and account for pipelines, descriptors, timing storage and other live allocations.
+
+## Stream D3D12 render targets directly to NVENC without CPU readback
+
+The [direct NVENC subfolder](nvenc/direct_surface.blood) eliminates CPU RGBA readback and intermediate disk PNG roundtrips on Windows x64 NVIDIA hardware. At 1920 by 1080 RGBA8 60 fps, legacy readback alone moves 497.66 MB/s across PCIe (plus NV12 re-upload and PNG deflate/inflate). Direct streaming keeps frames in VRAM from render target through NVENC (`NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX`), transferring only compressed Annex B H.264 (`avc1`) and/or HEVC (`hvc1`) bitstreams (~2 to 15 MB/s) across PCIe.
+
+| Module | Responsibility |
+| --- | --- |
+| [nvenc/nv12_compute.blood](nvenc/nv12_compute.blood) | `DirectInputFormat` (`Rgba16Float`, `Bgra8Unorm`, `Rgba8Unorm`), Pure Blood HLSL SM 5.1 GPU BT.709 NV12 conversion and pattern shaders, D3D12 footprint alignment (256-byte row pitch, 512-byte plane offset), CPU IEEE 754 f16 + BT.709 OETF reference parity, and offline `d3dcompiler_47.dll` compiler and reflector. |
+| [nvenc/direct_surface.blood](nvenc/direct_surface.blood) | `DirectCodecMode` (`H264`, `Hevc`, `Dual`), `DirectNvencRequest`, `DirectSurfaceRing` (2 to 4 in-flight GPU surface fence state machine), `DirectNvencTelemetry` (`cpu_rgba_readback_bytes == 0`, `disk_png_roundtrips == 0`), `DirectNvencSavings` PCIe bandwidth calculator, and `DirectNvencReport.matches`. |
+| [nvenc/direct_resources.blood](nvenc/direct_resources.blood) | Per-slot D3D12 command allocators, command lists, GPU-local DEFAULT-heap surfaces and NV12 UAV scratch buffers, NVENC-registered `DXGI_FORMAT_NV12` textures, and non-blocking GPU compute plus plane-copy submission. |
+| [nvenc/direct_pipeline.blood](nvenc/direct_pipeline.blood) | `direct_nvenc_stream_gpu_frames` and `direct_nvenc_encode_renderer` executing overlapped render, NV12 compute, and single or simultaneous dual-codec H.264 + HEVC NVENC streaming with GPU-side fence handoff (`NV_ENC_FENCE_POINT_D3D12_WAIT` / `SIGNAL`), EOS drain, and reverse-order cleanup. |
+
+Run the offline CPU ABI, BT.709 parity, ring-overlap, shader reflection, and COM/NVENC vtable-mocked tests with zero GPU dispatch:
+
+```text
+blood --frozen test pkg/gpu/nvenc/direct_surface_tests.blood --engine native
+```
+
+On a reserved Windows x64 NVIDIA RTX adapter, run the `@tag("hardware")` live proof in [nvenc/hardware_tests.blood](nvenc/hardware_tests.blood):
+
+```text
+blood --frozen --read-only-store test --release --engine native pkg/gpu/nvenc/hardware_tests.blood --tag hardware
+```
 
 ## Bake surface detail and project decals
 

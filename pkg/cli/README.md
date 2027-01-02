@@ -766,13 +766,15 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
-Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan examples/room.json room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan builtin:calibration-studio room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+
+Every command that accepts a `WORLD` input (`probe`, `catalog`, `scout`, `verify`, `render`, `storyboard`, `bench`, `plan`, `export`, `export-usda`, `session` and `daemon`) resolves built-in Pure Blood scene specs directly in memory with zero filesystem reads or JSON parsing: `builtin:calibration-studio` (aliases `preset:calibration-studio`, `preset:room`) and `builtin:block-study` (alias `preset:block-study`). Unrecognized `builtin:*` or `preset:*` specs fail closed with `invalid: world.builtin`. Disk JSON manifest paths continue to work as before.
 
 ```sh
-./floki probe examples/room.json
-./floki catalog examples/room.json
-./floki scout examples/room.json 0 wide
-./floki export-usda examples/room.json calibration.usda
+./floki probe builtin:calibration-studio
+./floki catalog builtin:block-study
+./floki scout builtin:calibration-studio 0 wide
+./floki export-usda builtin:calibration-studio calibration.usda
 ```
 
 | Command | What it checks or returns |
@@ -1306,7 +1308,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
 "$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
 ```
 
-Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) construct the pinned Pure Blood `floki_graph.calibration_studio()` world in memory (verified against its canonical SHA-256), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
 
 ### Review before capture
 
