@@ -1,0 +1,393 @@
+/// Apple Silicon TBDR memoryless attachment planner, 3-frame UMA shared upload
+/// ring with dispatch semaphore pacing and late drawable acquisition, and
+/// resident catalog upload ledger enforcing zero static uploads on steady frames.
+namespace floki_gpu
+
+pub const METAL_FRAMES_IN_FLIGHT: u32 = 3
+pub const METAL_FRAME_RING_SLICE_BYTES: u64 = 65536
+pub const METAL_FRAME_RING_TOTAL_BYTES: u64 = 196608
+pub const METAL_BUFFER_ALIGN_BYTES: u64 = 256
+
+/// Classic deferred G-Buffer footprint in bytes per pixel (albedo/AO, normal,
+/// ORM, depth/stencil, and RGBA16F HDR color).
+pub const METAL_CLASSIC_GBUFFER_BPP: u64 = 28
+
+/// Apple Silicon TBDR DRAM footprint in bytes per pixel: VisBuf R32U and
+/// Depth32F stay on-chip in tile memory (0 B DRAM), paired with RG11B10Float
+/// HDR (4 B/px) and BGRA8 swapchain presentation (4 B/px).
+pub const METAL_TBDR_VISBUF_DRAM_BPP: u64 = 0
+pub const METAL_TBDR_DEPTH_DRAM_BPP: u64 = 0
+pub const METAL_TBDR_HDR_RG11B10_BPP: u64 = 4
+pub const METAL_TBDR_PRESENT_BGRA8_BPP: u64 = 4
+pub const METAL_MIN_DRAM_SAVINGS_PCT: f64 = 55.0
+
+/// Authoritative Metal MTLStorageMode values (Metal/MTLResource.h).
+pub const METAL_STORAGE_SHARED: u64 = 0
+pub const METAL_STORAGE_PRIVATE: u64 = 2
+pub const METAL_STORAGE_MEMORYLESS: u64 = 3
+
+/// Authoritative Metal MTLPixelFormat values (Metal/MTLPixelFormat.h).
+pub const METAL_FORMAT_R32_UINT: u64 = 53
+pub const METAL_FORMAT_BGRA8_UNORM_SRGB: u64 = 81
+pub const METAL_FORMAT_RG11B10_FLOAT: u64 = 92
+pub const METAL_FORMAT_DEPTH32_FLOAT: u64 = 252
+
+/// Logical role for each attachment in the Apple Silicon TBDR pass plan.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TbdrAttachmentKind {
+    VisibilityBuffer,
+    ReverseZDepth,
+    HdrColor,
+    SwapchainPresent,
+}
+
+/// Exact Metal pixel format, storage mode and DRAM footprint for one attachment.
+@derive(Copy, Eq, std.Json)
+pub struct TbdrAttachmentSpec {
+    pub kind: TbdrAttachmentKind
+    pub pixel_format: u64
+    pub storage_mode: u64
+    pub bytes_per_pixel: u64
+    pub dram_bytes: u64
+}
+
+/// Exact DRAM footprint comparison between a classic 28 B/px G-Buffer and
+/// Apple Silicon TBDR memoryless VisBuf + Depth32F + RG11B10Float HDR.
+@derive(Copy, Eq, std.Json)
+pub struct MetalTbdrBudget {
+    pub width: u32
+    pub height: u32
+    pub classic_gbuffer_bytes: u64
+    pub tbdr_visbuf_dram_bytes: u64
+    pub tbdr_depth_dram_bytes: u64
+    pub tbdr_hdr_dram_bytes: u64
+    pub tbdr_present_dram_bytes: u64
+    pub dram_savings_bps: u32
+    pub memoryless_active: bool
+}
+
+/// Compute the exact Apple Silicon TBDR DRAM budget for a physical extent.
+pub fn MetalTbdrBudget.compute(extent: floki_core.Extent) -> MetalTbdrBudget
+    fails { floki_core.FlokiError } {
+    if extent.width == 0 || extent.height == 0 ||
+        extent.width > MAX_HOST_EXTENT || extent.height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "metal.tbdr.extent" }
+    }
+    let pixels = extent.width.to_u64() * extent.height.to_u64()
+    let classic = pixels * METAL_CLASSIC_GBUFFER_BPP
+    let visbuf_dram = pixels * METAL_TBDR_VISBUF_DRAM_BPP
+    let depth_dram = pixels * METAL_TBDR_DEPTH_DRAM_BPP
+    let hdr_dram = pixels * METAL_TBDR_HDR_RG11B10_BPP
+    let present_dram = pixels * METAL_TBDR_PRESENT_BGRA8_BPP
+    let tbdr_total = visbuf_dram + depth_dram + hdr_dram + present_dram
+    let saved = if classic > tbdr_total { classic - tbdr_total } else { 0u64 }
+    let savings_bps = ((saved * 10000u64) / classic).to_u32()
+    MetalTbdrBudget {
+        width: extent.width,
+        height: extent.height,
+        classic_gbuffer_bytes: classic,
+        tbdr_visbuf_dram_bytes: visbuf_dram,
+        tbdr_depth_dram_bytes: depth_dram,
+        tbdr_hdr_dram_bytes: hdr_dram,
+        tbdr_present_dram_bytes: present_dram,
+        dram_savings_bps: savings_bps,
+        memoryless_active: true,
+    }
+}
+
+/// Total off-chip DRAM bytes consumed by the TBDR attachments (HDR + present).
+pub fn MetalTbdrBudget.tbdr_total_bytes(budget: MetalTbdrBudget) -> u64 {
+    budget.tbdr_visbuf_dram_bytes + budget.tbdr_depth_dram_bytes +
+        budget.tbdr_hdr_dram_bytes + budget.tbdr_present_dram_bytes
+}
+
+/// Percentage of classic 28 B/px G-Buffer DRAM traffic eliminated by TBDR.
+pub fn MetalTbdrBudget.savings_percent(budget: MetalTbdrBudget) -> f64 {
+    budget.dram_savings_bps.to_f64() / 100.0
+}
+
+/// Verify memoryless VisBuf and Depth32F stay at 0 B DRAM with >= 55% savings.
+pub fn MetalTbdrBudget.meets_target(budget: MetalTbdrBudget) -> bool {
+    budget.memoryless_active &&
+        budget.tbdr_visbuf_dram_bytes == 0 &&
+        budget.tbdr_depth_dram_bytes == 0 &&
+        budget.savings_percent() >= METAL_MIN_DRAM_SAVINGS_PCT
+}
+
+/// Build the 4-attachment Apple Silicon TBDR specification for an extent.
+pub fn tbdr_attachment_plan(extent: floki_core.Extent) -> [TbdrAttachmentSpec; 4]
+    fails { floki_core.FlokiError } {
+    let budget = MetalTbdrBudget.compute(extent)?
+    [
+        TbdrAttachmentSpec {
+            kind: .VisibilityBuffer,
+            pixel_format: METAL_FORMAT_R32_UINT,
+            storage_mode: METAL_STORAGE_MEMORYLESS,
+            bytes_per_pixel: METAL_TBDR_VISBUF_DRAM_BPP,
+            dram_bytes: budget.tbdr_visbuf_dram_bytes,
+        },
+        TbdrAttachmentSpec {
+            kind: .ReverseZDepth,
+            pixel_format: METAL_FORMAT_DEPTH32_FLOAT,
+            storage_mode: METAL_STORAGE_MEMORYLESS,
+            bytes_per_pixel: METAL_TBDR_DEPTH_DRAM_BPP,
+            dram_bytes: budget.tbdr_depth_dram_bytes,
+        },
+        TbdrAttachmentSpec {
+            kind: .HdrColor,
+            pixel_format: METAL_FORMAT_RG11B10_FLOAT,
+            storage_mode: METAL_STORAGE_PRIVATE,
+            bytes_per_pixel: METAL_TBDR_HDR_RG11B10_BPP,
+            dram_bytes: budget.tbdr_hdr_dram_bytes,
+        },
+        TbdrAttachmentSpec {
+            kind: .SwapchainPresent,
+            pixel_format: METAL_FORMAT_BGRA8_UNORM_SRGB,
+            storage_mode: METAL_STORAGE_PRIVATE,
+            bytes_per_pixel: METAL_TBDR_PRESENT_BGRA8_BPP,
+            dram_bytes: budget.tbdr_present_dram_bytes,
+        },
+    ]
+}
+
+/// Lifecycle phase enforcing autorelease pool framing, semaphore pacing and
+/// late nextDrawable() acquisition strictly after offscreen pass encoding.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetalFramePhase {
+    Idle,
+    PoolOpened,
+    SemaphoreAcquired,
+    OffscreenEncoded,
+    DrawableAcquired,
+    Presented,
+}
+
+/// Zero-copy UMA StorageModeShared slice reserved for one in-flight frame.
+@derive(Copy, Eq, std.Json)
+pub struct MetalFrameSlice {
+    pub slot: u32
+    pub byte_offset: u64
+    pub byte_length: u64
+    pub frame_index: u64
+}
+
+/// Compute the 256-byte aligned byte offset for a frame ring slot (0..3).
+pub fn metal_frame_ring_offset(slot: u32) -> u64 fails { floki_core.FlokiError } {
+    if slot >= METAL_FRAMES_IN_FLIGHT {
+        fail .Invalid { field: "metal.frame_ring.slot" }
+    }
+    slot.to_u64() * METAL_FRAME_RING_SLICE_BYTES
+}
+
+/// 3-frame-in-flight UMA StorageModeShared dynamic upload ring, semaphore
+/// permit ledger, autorelease pool depth guard and late drawable contract.
+@derive(Copy, Eq)
+pub struct MetalFrameRing {
+    pub frame_index: u64 = 0
+    pub slice_bytes: u64 = METAL_FRAME_RING_SLICE_BYTES
+    pub total_bytes: u64 = METAL_FRAME_RING_TOTAL_BYTES
+    pub active_slot: u32 = 0
+    pub permits_available: u32 = METAL_FRAMES_IN_FLIGHT
+    pub in_flight_mask: u32 = 0
+    pub completed_frames: u64 = 0
+    pub phase: MetalFramePhase = .Idle
+    pub pool_depth: u32 = 0
+}
+
+pub fn MetalFrameRing.new() -> MetalFrameRing {
+    MetalFrameRing {}
+}
+
+/// Open the per-frame objc_autoreleasePoolPush scope before acquiring any Metal object.
+pub fn MetalFrameRing.begin_pool(mut ring: MetalFrameRing) -> () fails { floki_core.FlokiError } {
+    if ring.phase != .Idle || ring.pool_depth != 0 {
+        fail .Invalid { field: "metal.frame_ring.pool_open" }
+    }
+    ring.pool_depth = 1
+    ring.phase = .PoolOpened
+}
+
+/// Wait on the 3-frame dispatch_semaphore_t contract and claim the next 64 KiB UMA slice.
+pub fn MetalFrameRing.acquire_slot(mut ring: MetalFrameRing) -> MetalFrameSlice
+    fails { floki_core.FlokiError } {
+    if ring.phase != .PoolOpened || ring.pool_depth != 1 {
+        fail .Invalid { field: "metal.frame_ring.pool_required" }
+    }
+    if ring.permits_available == 0 {
+        fail .Invalid { field: "metal.frame_ring.semaphore_exhausted" }
+    }
+    let slot = (ring.frame_index % METAL_FRAMES_IN_FLIGHT.to_u64()).to_u32()
+    let bit = 1u32 << slot
+    if (ring.in_flight_mask & bit) != 0 {
+        fail .Invalid { field: "metal.frame_ring.slot_busy" }
+    }
+    let offset = metal_frame_ring_offset(slot)?
+    ring.active_slot = slot
+    ring.permits_available -= 1
+    ring.in_flight_mask = ring.in_flight_mask | bit
+    ring.phase = .SemaphoreAcquired
+    MetalFrameSlice {
+        slot,
+        byte_offset: offset,
+        byte_length: ring.slice_bytes,
+        frame_index: ring.frame_index,
+    }
+}
+
+/// Record completion of offscreen shadow, visibility and shading command encoding.
+pub fn MetalFrameRing.mark_offscreen_encoded(mut ring: MetalFrameRing) -> ()
+    fails { floki_core.FlokiError } {
+    if ring.phase != .SemaphoreAcquired {
+        fail .Invalid { field: "metal.frame_ring.offscreen_order" }
+    }
+    ring.phase = .OffscreenEncoded
+}
+
+/// Acquire CAMetalLayer.nextDrawable() strictly after offscreen encoding completes.
+pub fn MetalFrameRing.acquire_drawable_late(mut ring: MetalFrameRing) -> u32
+    fails { floki_core.FlokiError } {
+    if ring.phase != .OffscreenEncoded {
+        fail .Invalid { field: "metal.frame_ring.early_drawable" }
+    }
+    ring.phase = .DrawableAcquired
+    ring.active_slot
+}
+
+/// Record presentDrawable and command buffer commit, advancing the frame counter.
+pub fn MetalFrameRing.mark_presented(mut ring: MetalFrameRing) -> ()
+    fails { floki_core.FlokiError } {
+    if ring.phase != .DrawableAcquired {
+        fail .Invalid { field: "metal.frame_ring.present_order" }
+    }
+    ring.frame_index += 1
+    ring.phase = .Presented
+}
+
+/// Pop the per-frame objc_autoreleasePoolPop scope cleanly after commit.
+pub fn MetalFrameRing.end_pool(mut ring: MetalFrameRing) -> () fails { floki_core.FlokiError } {
+    if ring.phase != .Presented || ring.pool_depth != 1 {
+        fail .Invalid { field: "metal.frame_ring.pool_close" }
+    }
+    ring.pool_depth = 0
+    ring.phase = .Idle
+}
+
+/// Release a semaphore permit when the GPU signals completion of a frame slot.
+pub fn MetalFrameRing.signal_slot_completed(mut ring: MetalFrameRing, slot: u32) -> ()
+    fails { floki_core.FlokiError } {
+    if slot >= METAL_FRAMES_IN_FLIGHT {
+        fail .Invalid { field: "metal.frame_ring.slot" }
+    }
+    let bit = 1u32 << slot
+    if (ring.in_flight_mask & bit) == 0 || ring.permits_available >= METAL_FRAMES_IN_FLIGHT {
+        fail .Invalid { field: "metal.frame_ring.double_signal" }
+    }
+    ring.in_flight_mask = ring.in_flight_mask & (~bit)
+    ring.permits_available += 1
+    ring.completed_frames += 1
+}
+
+/// Count of frames currently in flight across CPU encoding and GPU execution.
+pub fn MetalFrameRing.in_flight_count(ring: MetalFrameRing) -> u32 {
+    METAL_FRAMES_IN_FLIGHT - ring.permits_available
+}
+
+/// Unwind an aborted frame cleanly on error so the pool depth and semaphore
+/// permits never remain stuck. Only releases active_slot if this frame acquired it.
+pub fn MetalFrameRing.abort_frame(mut ring: MetalFrameRing) -> () {
+    let acquired_this_frame = ring.phase == .SemaphoreAcquired ||
+        ring.phase == .OffscreenEncoded ||
+        ring.phase == .DrawableAcquired
+    if acquired_this_frame {
+        let bit = 1u32 << ring.active_slot
+        if (ring.in_flight_mask & bit) != 0 {
+            ring.in_flight_mask = ring.in_flight_mask & (~bit)
+            if ring.permits_available < METAL_FRAMES_IN_FLIGHT {
+                ring.permits_available += 1
+            }
+        }
+    }
+    ring.pool_depth = 0
+    ring.phase = .Idle
+}
+
+/// Tracks resident catalog_rev and enforces 0 B static mesh/texture upload on
+/// steady-state frames (N > 0) while bounding dynamic UMA uploads to 64 KiB.
+@derive(Copy, Eq, std.Json)
+pub struct MetalUploadLedger {
+    pub resident_rev: u64 = 0
+    pub resident_mesh_bytes: u64 = 0
+    pub resident_texture_bytes: u64 = 0
+    pub resident_material_bytes: u64 = 0
+    pub last_frame_static_bytes: u64 = 0
+    pub last_frame_dynamic_bytes: u64 = 0
+    pub total_static_uploads: u64 = 0
+    pub frames_rendered: u64 = 0
+}
+
+pub fn MetalUploadLedger.new() -> MetalUploadLedger {
+    MetalUploadLedger {}
+}
+
+/// True only when a nonzero catalog revision differs from resident GPU storage.
+pub fn MetalUploadLedger.needs_static_upload(ledger: MetalUploadLedger, catalog_rev: u64) -> bool {
+    catalog_rev != 0 && catalog_rev != ledger.resident_rev
+}
+
+/// Total bytes currently resident in GPU mesh, texture and material buffers.
+pub fn MetalUploadLedger.resident_total_bytes(ledger: MetalUploadLedger) -> u64 {
+    ledger.resident_mesh_bytes + ledger.resident_texture_bytes + ledger.resident_material_bytes
+}
+
+/// Reset per-frame static upload byte accounting at the start of a frame.
+pub fn MetalUploadLedger.begin_frame(mut ledger: MetalUploadLedger) -> () {
+    ledger.last_frame_static_bytes = 0
+    ledger.last_frame_dynamic_bytes = 0
+}
+
+/// Record a resident catalog upload on catalog_rev bump. Rejects redundant
+/// uploads for an already-resident revision so steady frames stay at 0 B.
+pub fn MetalUploadLedger.record_static_upload(
+    mut ledger: MetalUploadLedger,
+    catalog_rev: u64,
+    mesh_bytes: u64,
+    texture_bytes: u64,
+    material_bytes: u64,
+) -> u64 fails { floki_core.FlokiError } {
+    if catalog_rev == 0 {
+        fail .Invalid { field: "metal.upload.catalog_rev" }
+    }
+    if catalog_rev == ledger.resident_rev {
+        fail .Invalid { field: "metal.upload.redundant_static_upload" }
+    }
+    let total = mesh_bytes + texture_bytes + material_bytes
+    if total == 0 {
+        fail .Invalid { field: "metal.upload.empty_catalog" }
+    }
+    ledger.resident_rev = catalog_rev
+    ledger.resident_mesh_bytes = mesh_bytes
+    ledger.resident_texture_bytes = texture_bytes
+    ledger.resident_material_bytes = material_bytes
+    ledger.last_frame_static_bytes = total
+    ledger.total_static_uploads += 1
+    total
+}
+
+/// Record dynamic per-frame UMA uniform upload and enforce catalog residency.
+pub fn MetalUploadLedger.finish_frame(
+    mut ledger: MetalUploadLedger, catalog_rev: u64, dynamic_bytes: u64,
+) -> () fails { floki_core.FlokiError } {
+    if catalog_rev == 0 || catalog_rev != ledger.resident_rev {
+        fail .Invalid { field: "metal.upload.stale_catalog" }
+    }
+    if dynamic_bytes > METAL_FRAME_RING_SLICE_BYTES {
+        fail .OutOfRange
+    }
+    ledger.last_frame_dynamic_bytes = dynamic_bytes
+    ledger.frames_rendered += 1
+}
+
+/// True when steady-state rendering has completed at least one frame with 0 B static upload.
+pub fn MetalUploadLedger.is_zero_static_steady(ledger: MetalUploadLedger) -> bool {
+    ledger.frames_rendered > 0 && ledger.resident_rev > 0 && ledger.last_frame_static_bytes == 0
+}
