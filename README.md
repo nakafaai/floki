@@ -37,7 +37,7 @@ floki game build .
 floki game play .
 ```
 
-Play in the terminal or open a native window on Windows (`floki game play . --window --audio`), drive frames from a coding agent (`floki game agent .`), verify deterministic replays (`floki game run` and `floki game replay`), cook assets, and package desktop, WASI, Android, or iOS builds. See the [game CLI guide](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold) and [title guide](pkg/title/README.md).
+Play in the terminal or open a native window with sound and the Clay-powered Pause/Settings HUD (`floki game play . --window --audio`) across Windows (D3D12), macOS (Metal 3 TBDR), and Linux (Vulkan 1.4), drive frames from a coding agent (`floki game agent .`), verify deterministic replays (`floki game run` and `floki game replay`), cook `.fpak`/`.fanim`/`.ffont` assets, and package slim standalone desktop (`floki_runtime`), WebGPU/WASI, Android, or iOS builds. See the [game CLI guide](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold), [standalone runtime guide](pkg/runtime/README.md), and [title guide](pkg/title/README.md).
 
 ## Make a film
 
@@ -53,7 +53,7 @@ floki film build .
 out/film.exe --lint
 ```
 
-Inspect layouts and look parameters on any CPU (`out/film --lint` on macOS and Linux), render stills and frame sequences on supported GPUs, verify completed renders offline, deliver MOV masters, and convert approved AVC masters into fast-start MP4 (`floki film remux`). See the [film CLI guide](pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project), [film runtime guide](pkg/film_host/README.md), and [Apple Metal guide](pkg/film_metal/README.md).
+Inspect layouts and look parameters on any CPU (`out/film --lint` on macOS and Linux), render stills and frame sequences on supported GPUs, verify completed renders offline, deliver MOV masters, and convert approved AVC/HEVC masters into fast-start MP4 (`floki film remux`). See the [film CLI guide](pkg/cli/README.md#scaffold-check-and-build-a-blood-film-project), [film runtime guide](pkg/film_host/README.md), and [Apple Metal guide](pkg/film_metal/README.md).
 
 ## Get started
 
@@ -113,18 +113,18 @@ See [docs/showcase.md](docs/showcase.md) for transcripts and credits, and [docs/
 
 | Area | Guides |
 | --- | --- |
-| Games | [Titles](pkg/title/README.md), [player](pkg/player/README.md), [standalone runtime](pkg/runtime/README.md), [gameplay](pkg/game/README.md), [narrative](pkg/narrative/README.md), [HUD](pkg/hud/README.md), [2D](pkg/engine2d/README.md), [AI and nav](pkg/ai_nav/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [Steam](pkg/steam/README.md), [XR](pkg/xr/README.md) |
+| Games | [Titles](pkg/title/README.md), [player](pkg/player/README.md), [standalone runtime](pkg/runtime/README.md), [gameplay](pkg/game/README.md), [narrative](pkg/narrative/README.md), [HUD (Clay zero-alloc layout, MSDF/MTSDF fonts, standard menus)](pkg/hud/README.md), [2D](pkg/engine2d/README.md), [AI and nav](pkg/ai_nav/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [Steam](pkg/steam/README.md), [XR](pkg/xr/README.md) |
 | Cinema and color | [Film contract](pkg/film/README.md), [show interface](pkg/film_show/README.md), [film host](pkg/film_host/README.md), [cameras and edits](pkg/cinema/README.md), [color and LUTs](pkg/color/README.md), [denoise](pkg/denoise/README.md) |
-| Physics and worlds | [Simulation bus](pkg/sim_core/README.md), [rigid bodies](pkg/rigid/README.md), [cloth and soft bodies](pkg/deformable/README.md), [liquids and fire](pkg/continuum/README.md), [vehicles](pkg/vehicle/README.md), [terrain](pkg/terrain/README.md), [VFX](pkg/vfx/README.md), [scene graph](pkg/graph/README.md), [rigs](pkg/rig/README.md), [ink](pkg/ink/README.md) |
-| Rendering and media | [GPU backends](pkg/gpu/README.md), [render pipeline](pkg/render/README.md), [audio](pkg/audio/README.md), [interchange and containers](pkg/interop/README.md), [MOV and MP4](docs/mux.md), [multi-platform export](pkg/mobile_web/README.md) |
+| Physics and worlds | [Simulation bus](pkg/sim_core/README.md), [rigid bodies](pkg/rigid/README.md), [cloth and soft bodies](pkg/deformable/README.md), [liquids and fire](pkg/continuum/README.md), [vehicles](pkg/vehicle/README.md), [terrain](pkg/terrain/README.md), [VFX](pkg/vfx/README.md), [scene graph](pkg/graph/README.md), [rigs (`.fanim` skeletal animation, motion matching, FABRIK)](pkg/rig/README.md), [ink](pkg/ink/README.md) |
+| Rendering and media | [GPU backends (Metal 3 TBDR, Vulkan 1.4, D3D12/DXR)](pkg/gpu/README.md), [render pipeline](pkg/render/README.md), [audio (48 kHz mastering, QOA spatial mixer)](pkg/audio/README.md), [interchange and containers](pkg/interop/README.md), [MOV and MP4](docs/mux.md), [multi-platform export](pkg/mobile_web/README.md) |
 | Agents and verification | [Live Companion](pkg/companion/README.md), [MCP sessions](docs/agent-session.md), [verification](pkg/verify/README.md), [CLI](pkg/cli/README.md) |
 
 ## Platforms
 
-- **Windows:** Direct3D 12, DXR, Vulkan, NVENC, and native desktop game playback ([Windows guide](docs/dxr-query.md), [game viewer](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold)).
-- **Apple silicon:** Metal 3, VideoToolbox, AudioToolbox, native Metal film host capture/delivery, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [film host guide](pkg/film_host/README.md), [Metal film guide](pkg/film_metal/README.md)).
-- **Linux:** CPU verification, offline planning, and desktop game builds ([CI workflow](.github/workflows/ci.yml)).
-- **Web, mobile, and consoles:** Portable WASI `FLKW` binary game builds, Android and iOS 6-export native session libraries (`floki_game_open`, `floki_game_bindings`, `floki_game_catalog`, `floki_game_step`, `floki_game_frame`, `floki_game_close`), and console HAL adapters ([export guide](pkg/mobile_web/README.md)).
+- **Windows:** Direct3D 12 (`DxWorldPresenter`), DXR, Vulkan 1.4, NVENC, zero-DLL slim standalone shipping (`floki_runtime`), and native desktop game playback with WASAPI audio and Pause/Settings HUD ([Windows guide](docs/dxr-query.md), [game viewer](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold)).
+- **Apple silicon:** Metal 3 TBDR (`AppleWorldPresenter`), VideoToolbox, AudioToolbox, native Metal film host capture/delivery, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [film host guide](pkg/film_host/README.md), [Metal film guide](pkg/film_metal/README.md)).
+- **Linux:** Vulkan 1.4 (`VkWorldPresenter` via POSIX `dlopen`), live desktop window/input/audio host, CPU verification, and desktop game builds ([CI workflow](.github/workflows/ci.yml)).
+- **Web, mobile, and consoles:** Portable WASI + WebGPU resident PBR over the canonical `FLKW` binary wire (`S3DC`/`S3DF` with Reverse-Z PCF shadows and linearized AgX/ACES post-FX), Android (GLES 3.0) and iOS (Metal 3) resident PBR hosts bound to the 6-export native game bridge (`floki_game_open`, `floki_game_bindings`, `floki_game_catalog`, `floki_game_step`, `floki_game_frame`, `floki_game_close`), and NDA-clean console HAL adapters ([export guide](pkg/mobile_web/README.md)).
 
 Hardware execution requires explicit `--enable-hardware` opt-in. See the [backend matrix](docs/production-guide.md#gpu-backends) and [device guide](pkg/cli/README.md#render-on-a-supported-device).
 
@@ -140,7 +140,7 @@ Floki is organized as a strict acyclic Blood workspace where core engine librari
 
 ### Development
 
-Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), verify architecture parity with `./floki check-arch` ([ARCHITECTURE.md](ARCHITECTURE.md)), enforce zero-finding strict lint (`allow: []`, `lexicon: true`, explicit `affine` GPU/session handles in [blood-lint.json](blood-lint.json), and CI `.count == 0` in [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/full.yml](.github/workflows/full.yml)) with `blood --frozen --read-only-store lint --json`, check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
+Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), verify architecture parity with `./floki check-arch` ([ARCHITECTURE.md](ARCHITECTURE.md)), enforce zero-finding strict lint (`allow: []`, `lexicon: true`, explicit `affine` GPU/session handles in [blood-lint.json](blood-lint.json), and CI `.count == 0` in [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/full.yml](.github/workflows/full.yml)) with `blood --frozen --read-only-store lint --json`, check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), validate guide coverage and Markdown/Mermaid syntax with [`floki check-docs` and `floki check-docs --all`](pkg/cli/README.md#keep-guides-aligned-with-code), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 

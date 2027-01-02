@@ -89,7 +89,7 @@ flowchart TD
   end
 
   subgraph L1["Layer 1: Universal World and Interop (caps: empty)"]
-    graph["graph (SoA ECS, RelIndex, i64 mm LWC, 10M LOD)"]
+    pkg_graph["graph (SoA ECS, RelIndex, i64 mm LWC, 10M LOD)"]
     interop["interop (GLB, USDA, VDB, EXR, PNG, MOV)"]
   end
 
@@ -129,16 +129,16 @@ flowchart TD
   cache --> assets
   sim --> solvers
   cloth --> solvers
-  math --> graph
-  graph --> interop
-  graph --> rig
-  graph --> audio
-  graph --> solvers
+  math --> pkg_graph
+  pkg_graph --> interop
+  pkg_graph --> rig
+  pkg_graph --> audio
+  pkg_graph --> solvers
   vis --> gpu
   assets --> render
   gpu --> render
   cinema --> render
-  graph --> game
+  pkg_graph --> game
   audio --> game
   core --> narrative
   math --> hud
