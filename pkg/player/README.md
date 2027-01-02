@@ -74,7 +74,7 @@ Wrap a `Playback` in `floki_player.NativeSession.new(move playback)?`, or call t
 2. `floki_game_bindings(token, out)` (`copy_bindings`) -> raw 14-byte LE bindings (`0` if empty); optional.
 3. `floki_game_catalog(token, since_rev, out)` (`copy_catalog`) -> `FLKW` `MSG_CATALOG_DELTA` (`S3DC`) if changed since `since_rev`; `0` untouched on steady state.
 4. `floki_game_frame(token, out)` (`copy_frame`) -> zero-alloc `FLKW` `MSG_FRAME`; short buffers return required bytes untouched. Complete copy unlocks stepping.
-5. `floki_game_step(token, ticks, actions, look_dx, look_dy)` (`step`) -> batches `1..=16` ticks (<= 16 ascending ID/value `i64` pairs + mouse look) with ONE `present` call over `ticks * 200` stereo frames. Returns `1` on commit; if frame delivery then returns `0`, close without retrying.
+5. `floki_game_step(token, ticks, actions, look_dx, look_dy)` (`step`) -> batches `1..=16` ticks (<= 16 ascending ID/value `i64` pairs + mouse look) with ONE `present` call over `ticks * 200` stereo frames. When the title binds `.MouseLook`, nonzero `(look_dx, look_dy)` routes through `InputMap` into one deterministic `ActionEvent` on tick 0 (`pack_look_delta` / `unpack_look_delta`, mirrored identically by `serve`); `(0, 0)` emits no look event. Returns `1` on commit; if frame delivery then returns `0`, close without retrying.
 6. `floki_game_close(token)` -> releases handle (`1` once; `0` if busy/closed).
 
 Decode frames with [`decode_wire_observation`](observation.blood).
