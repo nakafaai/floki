@@ -1,0 +1,215 @@
+namespace floki_interop
+
+/// Master retains the strict MOV parser's failure. Digest identifies a
+/// different master, and a changed block during replay fails as Master(Read).
+@derive(Copy, Eq, std.Show)
+pub enum MovDeliveryError {
+    Master(MovError),
+    Digest,
+    Codec,
+    Clock,
+    Level,
+    Coverage { frame: u32 },
+    Nonfinite { pair: u64 },
+    Limit,
+    Packet,
+}
+
+/// Source digests cover the approved MOV and the two unmodified input
+/// tracks. The file length and sha256 describe the complete emitted MP4.
+pub struct MovDelivery {
+    pub source_sha256: str
+    pub video_sha256: str
+    pub pcm_sha256: str
+    pub file_bytes: u64
+    pub sha256: str
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub frames: u32
+    pub samples: u64
+    pub packets: u32
+}
+
+priv fn pin_master(length: u64, expected: str) -> MovWindow
+    needs { MovSource } fails { MovDeliveryError } {
+    if length > MUX_FILE_LIMIT { fail .Limit }
+    if expected.len() != 64 { fail .Digest }
+    let input = MovWindow { length }
+    let pins = Vec.with_capacity<[u8; 32]>((length + MOV_BLOCK_BYTES - 1) / MOV_BLOCK_BYTES)
+    let hash = std.crypto.Sha256.new()
+    mov_visit(mut input, 0, length) { block =>
+        hash.update(block)
+        pins.push(std.crypto.sha256(block))
+    } catch { reason => fail .Master(reason) }
+    if std.enc.hex_32(hash.finish()) != expected { fail .Digest }
+    input.pins = move pins
+    input
+}
+
+// The common MOV parser enforces constant positive deltas and exact track
+// durations. The delivery clock also needs an integer number of PCM pairs
+// for every frame. Rescale ticks exactly, including an unreduced source.
+priv fn delivery_rate(movie: VerifiedMov, config: MuxConfig) -> u32 fails { MovDeliveryError } {
+    let video: view MovVideoTrack = movie.video
+    if video.codec != .H264 { fail .Codec }
+    let delta = video.samples[0].duration
+    if delta > 100_000 || video.timescale % delta != 0 { fail .Clock }
+    let fps = video.timescale / delta
+    if fps == 0 || fps > 240 || AAC_SAMPLE_RATE % fps != 0 { fail .Clock }
+    let pairs = (AAC_SAMPLE_RATE / fps).to_u64()
+    for i in 0..movie.audio.chunks.len() {
+        if movie.audio.chunks[i].samples != pairs { fail .Coverage { frame: i.to_u32() } }
+    }
+    let .Some((area, rate)) = avc_signal_limits(config.sps) else { fail .Level }
+    if config.macroblocks > area || config.macroblocks * fps.to_u64() > rate { fail .Level }
+    fps
+}
+
+// Read each PCM pair once per pass across both MOV chunk and source block
+// boundaries. A short last window is padded only beyond the exact edit.
+@derive(Copy)
+priv struct StereoCursor {
+    priv chunk: u64 = 0
+    priv used: u64 = 0
+    priv pairs: u64 = 0
+}
+
+priv fn read_stereo(mut input: MovWindow, chunks: [MovAudioChunk], mut cursor: StereoCursor,
+    mut window: [f32]) needs { MovSource } fails { MovDeliveryError } {
+    let next = 0u64
+    while next < window.len() && cursor.chunk < chunks.len() {
+        let chunk = chunks[cursor.chunk]
+        let count = std.num.min(chunk.samples - cursor.used, (window.len() - next) / 2)
+        let raw = mov_field(mut input, chunk.offset + cursor.used * 8, count * 8) catch {
+            reason => fail .Master(reason)
+        }
+        for i in 0..count * 2 {
+            let value = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+            if !std.f32.is_finite(value) { fail .Nonfinite { pair: cursor.pairs + i / 2 } }
+            window[next + i] = value
+        }
+        next += count * 2
+        cursor.pairs += count
+        cursor.used += count
+        if cursor.used == chunk.samples {
+            cursor.chunk += 1
+            cursor.used = 0
+        }
+    }
+    for i in next..window.len() { window[i] = 0.0 }
+}
+
+// The first half starts with the encoder delay. Each subsequent transform
+// overlaps the preceding one by exactly one AAC frame, even across cuts.
+priv fn delivery_packets(mut input: MovWindow, chunks: [MovAudioChunk], plan: AacPlan,
+    accept: (u64, [u8]) -> () fails E) needs { MovSource } fails { MovDeliveryError, E } {
+    let cursor = StereoCursor {}
+    let scratch = aac_scratch()
+    let half = 2 * AAC_FRAME_SAMPLES.to_u64()
+    let pcm = Vec.filled<f32>(2 * half, 0.0)
+    for i in 0..plan.packet_count() {
+        read_stereo(mut input, chunks, mut cursor, mut pcm.items.slice_mut(half, 2 * half))?
+        let packet = encode_stereo_packet_at(0, pcm.view_of(), pcm.len() / 2, 0, plan.tables, mut scratch)
+        accept(i, packet.view_of())?
+        for j in 0..half { pcm[j] = pcm[half + j] }
+    }
+    if cursor.pairs != plan.expected_samples || cursor.chunk != chunks.len() { fail .Packet }
+}
+
+priv fn delivery_header(video: MovVideoTrack, config: MuxConfig, fps: u32, audio: AudioIndex)
+    -> StreamLayout fails { MovDeliveryError } {
+    let sizes = Vec.with_capacity<u32>(video.samples.len())
+    let sync = Vec.new<u32>()
+    let bytes = 0u64
+    for i in 0..video.samples.len() {
+        let sample = video.samples[i]
+        sizes.push(sample.bytes)
+        bytes += sample.bytes.to_u64()
+        if sample.key { sync.push((i + 1).to_u32()) }
+    }
+    // mov_decoder_config already compared this entire record byte for byte,
+    // including the High profile extension, against the source sample entry.
+    let record = std.bytes.Bytes.new()
+    mov_avcc(mut record, config)
+    layout_tracks(video.width, video.height, fps, .None, record.view_of()[8..record.len()],
+        sizes, sync, bytes, audio) catch { _ => fail .Limit }
+}
+
+priv fn write_delivery(mut input: MovWindow, movie: VerifiedMov, plan: AacPlan,
+    layout: StreamLayout, audio: AudioIndex, write: [u8] -> () fails E)
+    needs { MovSource } fails { MovDeliveryError, E } {
+    write(layout.ftyp.view_of())?
+    write(layout.moov.view_of())?
+    let header = std.bytes.Bytes.new()
+    let wide = media_header_size(layout.payload) == 16
+    header.push_u32_be(if wide { 1 } else { (layout.payload + 8).to_u32() })
+    header.push_str("mdat")
+    if wide { header.push_u64_be(layout.payload + 16) }
+    write(header.view_of())?
+    for sample in movie.video.samples {
+        let pos = sample.offset
+        let end = pos + sample.bytes.to_u64()
+        while pos < end {
+            let piece = mov_piece(mut input, pos, end) catch { reason => fail .Master(reason) }
+            write(piece)?
+            pos += piece.len()
+        }
+    }
+    delivery_packets(mut input, movie.audio.chunks.view_of(), plan) { i, packet =>
+        if packet.len() != audio.sizes[i].to_u64() { fail MovDeliveryError.Packet }
+        write(packet)?
+    }?
+}
+
+/// Convert one approved AVC MOV. Supply the trusted lowercase SHA-256 and
+/// a stable MovSource. Write callback ranges in order to private staging.
+/// Discard the whole prefix on failure, including errors from the callback.
+pub fn remux_mov_source(length: u64, expected_sha256: str, emit: (u64, [u8]) -> () fails E)
+    -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let input = pin_master(length, expected_sha256)?
+    let (movie, config) = verify_mov_window(mut input) { _, _ => () } catch {
+        reason => fail .Master(reason)
+    }
+    let fps = delivery_rate(movie, config)?
+    let frames = movie.video.samples.len().to_u32()
+    let plan = AacPlan.new(AAC_SAMPLE_RATE, fps, frames) catch { _ => fail .Clock }
+    if plan.packet_count() > (std.u32.MAX / AAC_FRAME_SAMPLES).to_u64() { fail .Limit }
+    // Measure then replay so neither the PCM nor a full compressed audio
+    // track is held while writing a sequential, fast-start file.
+    let audio = AudioIndex {
+        sizes: Vec.with_capacity<u32>(plan.packet_count()),
+        stsd: build_audio_stsd(AAC_SAMPLE_RATE, 2, AAC_STEREO_CONFIG, DELIVERY_AAC_BITRATE),
+        samples: movie.audio.sample_count, delay: AAC_ENCODER_DELAY,
+    }
+    delivery_packets(mut input, movie.audio.chunks.view_of(), plan) { _, packet =>
+        audio.sizes.push(packet.len().to_u32())
+    }?
+    let layout = delivery_header(movie.video, config, fps, audio)?
+    let offset = 0u64
+    let hash = std.crypto.Sha256.new()
+    write_delivery(mut input, movie, plan, layout, audio) { bytes =>
+        emit(offset, bytes)?
+        hash.update(bytes)
+        offset += bytes.len()
+    }?
+    MovDelivery {
+        source_sha256: expected_sha256.clone(), video_sha256: movie.video_sha256.clone(),
+        pcm_sha256: movie.pcm_sha256.clone(), file_bytes: offset, sha256: std.enc.hex_32(hash.finish()),
+        width: movie.video.width, height: movie.video.height, fps, frames,
+        samples: audio.samples, packets: audio.sizes.len().to_u32(),
+    }
+}
+
+/// Owned-buffer convenience for small masters. Each file must fit 1 GiB.
+pub fn remux_mov_bytes(bytes: [u8], expected_sha256: str) -> Vec<u8> fails { MovDeliveryError } {
+    if bytes.len() > MUX_MAX_BYTES { fail .Limit }
+    let out = std.bytes.Bytes.new()
+    provide { MovieBytes(bytes) } {
+        let _ = remux_mov_source(bytes.len(), expected_sha256) { offset, part =>
+            if offset + part.len() > MUX_MAX_BYTES { fail MovDeliveryError.Limit }
+            out.push_bytes(part)
+        }?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

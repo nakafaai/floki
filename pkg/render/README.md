@@ -72,7 +72,7 @@ revised.brass.retention = 0.35
 
 ## Material calibration
 
-Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.
+Smoke and hard surfaces use the [neutral calibration ramp](../core/calibration.blood). Named chromatic samples retain explicit tests for blue glass, red lacquer, fire and warm light. The [NPR pipeline](npr_pipeline.blood) reads show-neutral `floki_rig` primitive kinds (`"drape"`, `"cloth"`, `"collar"`, `"tank"`) and generic headwear materials (`"cap"`, `"veil"`) rather than natural-language costume keywords, and uses `color.Rgb.from_srgb_u8` to convert packed sRGB samples to linear RGB. Floating-point rig tints keep the shader's 0.04045 breakpoint. Invalid samples propagate to scene validation.
 
 Run `blood test pkg/render` for scene assembly and reference checks. The [NPR pipeline](npr_pipeline.blood) validates the frame layout and target before lending the scene to the host. If an edit needs repair, `submission_scene` writes a corrected copy into the supplied storage. The original remains available for reference evaluation.
 
@@ -260,4 +260,6 @@ Inspect `std.json.encode(inputs)` before using the SHA-256 pin. It binds the ben
 
 Each sample shares [lens jitter](transport/camera.blood) and primary visibility across three camera walks. At 610, 550 and 460 nm the [Cauchy index](cinema_core/rough_dielectric.blood) controls Snell refraction. The [lossless film](pbr_film.blood) controls reflection probability on both crossings. The [interface stack](indirect_material.blood) retains the interior during total internal reflection. Absorption applies over the actual distance in glass. Paths stop after 12 bounces with no roulette or history. The result is a scene-linear f32 RGB mean from three narrow bands. This model assumes smooth facets in air and omits continuous spectral reconstruction.
 
-Run the [geometry, optical and sample indexing controls](transport/glass_tests.blood) with `blood --frozen test pkg/render/transport/glass_tests.blood --engine native`. To publish the complete CPU workload, pass the independently reviewed input pin to the [film host](../film_host/README.md#publish-a-coated-glass-cpu-reference). Candidate capture and comparison are separate steps.
+At a prism edge, a reflected ray can reach the next facet within the self-intersection cutoff. The [camera walk](indirect_path.blood) keeps positive outward crossings of the innermost triangle shell so that even a short segment attenuates the ray. Pixel 274069, sample 2374 exercises this case on the upper edge.
+
+Run the [geometry, optical and sample indexing controls](transport/glass_tests.blood) and [boundary tests](indirect_interface_tests.blood) with `blood --frozen test pkg/render/transport/glass_tests.blood pkg/render/indirect_interface_tests.blood --engine native`. To publish the complete CPU workload, pass the independently reviewed input pin to the [film host](../film_host/README.md#publish-a-coated-glass-cpu-reference). Candidate capture and comparison are separate steps.

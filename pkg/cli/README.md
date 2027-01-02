@@ -49,6 +49,20 @@ Blood 0.0.30 [restricts raw memory operations](https://github.com/anomalyco/bloo
 `film verify|render|deliver DIR ...` spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver` to `--verify`/`--render`/`--deliver`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify` and `--deliver`. Device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--render` requires `--enable-hardware INDEX` and `--deliver` requires `--enable-hardware INDEX` on Windows x64 NVIDIA NVENC hardware, encodes and muxes the requested codec at the requested GOP and QP into a new output directory, and verifies the written movies and records. `--verify --deliver DIR` verifies a delivery directory offline. See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
 
+## Make a fast-start MP4 from an approved MOV
+
+Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-256 from the approved MOV receipt. Keep the receipt separate from the candidate. Replace `SHA256` with that digest. This offline command needs neither the film project nor a device.
+
+```sh
+floki film remux h264.mov --input-sha256 SHA256 --out clip.mp4
+```
+
+Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one MOV handle open, streams the [verified AVC and stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial`, syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+
+Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `width`, `height`, `fps`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
+
+Exit 2 indicates invalid arguments. Exit 1 indicates a media, file or reporting error. If writing the report fails after publication, the verified MP4 remains in place. After an interruption inspect any existing files before retrying with a fresh name.
+
 ## Inspect, check and map an edit list
 
 The CPU edit commands read canonical `floki_cinema` edit-list JSON without a GPU, media file or world file:
@@ -267,6 +281,22 @@ The [CLI entry](cli.blood) selects native services by mode. Readback supplies gr
 
 The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
+For a [3D title](../player/README.md#send-an-indexed-scene), the same
+`--readback` route draws indexed meshes with depth and directional shadows
+before the rectangular overlays and HUD. The [canvas adapter](game/presentation/geometry.blood)
+builds the camera and shadow projections from the validated frame.
+`canvas_sha256` includes the scene digest when present.
+
+Run the [room probes](game/presentation/parity_tests.blood) without a device
+using `blood --frozen test pkg/cli/game/presentation --engine native --skip-tag hardware`.
+The fixture moves a cooked wall from 2 m to 4 m and replays the same actions
+to check capsule contact, depth, a door pose and shadow visibility.
+On a reserved Windows adapter, use
+`blood --frozen test pkg/cli/game/presentation/parity_tests.blood --engine native --tag hardware --show-output`.
+It prints adapter IDs and four readback hashes. Each frame checks nine
+interior pixel centres against the [CPU reference](game/presentation/oracle_tests.blood)
+within two RGBA8 codes per RGB channel, then checks the overlay and HUD.
+
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
 The [window](game/window.blood) fits the 16:9 scene to the client area and draws the HUD at screen resolution. Each 240 Hz tick contributes 200 stereo frames at 48 kHz. The [timeline](game/timing/timeline.blood) keeps at most 250 ms of catch-up time and 4,800 unplayed title frames (100 ms). Longer stalls slow simulation. If less than one tick fits and the endpoint makes no progress for two seconds, playback fails. Losing focus, minimizing or shrinking below the HUD size pauses playback and clears held inputs. On resume, the [host](game/timing/playback.blood) restores pending PCM before advancing the title. Device removal or endpoint invalidation allows three reopen attempts without restarting the title. Recovery uses the last confirmed WASAPI shared-engine position. A disconnected device cannot confirm which samples reached the speakers after that reading.
@@ -335,7 +365,15 @@ From the title directory, this example uses a Windows build with only the intend
 floki game package . out package-win --target windows-x64 --launch game.exe --build-receipt game.build
 ```
 
-[Packaging](game/package_cmd.blood) accepts a project directory or its `game.plan` file, a staging directory and a new destination. Both forms verify the source and lock digest at the project root. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. The build receipt selects the declared target. An explicit `--target` must match it. It checks the platform format and matches title, plan, target, launch path, size and digest to the trusted receipt.
+To build a self-contained standalone desktop bundle that launches graphics and audio without `floki` CLI or `blood` on `PATH`, compile the graphical standalone runtime host once (`blood --frozen --read-only-store build floki_cli.main -o floki-runtime.exe`, or `floki-runtime` on Linux and macOS; for a CPU-only verification/inspect/agent runtime without `std.Unsafe`, compile `floki_cli.game_launcher.main`) and pass `--runtime PATH` (or stage `floki-runtime.exe` / `floki-runtime` directly in `STAGE_DIR`):
+
+```sh
+floki game package . out package-itch --target windows-x64 --launch game.exe --build-receipt game.build --runtime floki-runtime.exe --store itch
+```
+
+The standalone launcher (`game/distribution/launcher/host.blood` and `game/distribution/launcher/verify.blood`) preserves the sandbox boundary: `rules`, `playable`, and `game` retain zero `std.Unsafe` and zero device handles while communicating over the bounded protocol-2 pipe with `floki-runtime`. When invoked as `floki-runtime` or `floki-runtime.exe`, startup enters standalone bundle mode directly and never exposes CLI subcommands. At startup, `floki-runtime` resolves the bundle root from its own executable path (supporting both flat portable directories and macOS `.app/Contents/MacOS/` bundles), verifies `bundle.manifest`, `bundle.ledger`, `package.receipt`, `game.plan`, `game.build`, `.itch.toml` (for itch bundles), its own executable identity and SHA-256, the title executable, cooked desktop `assets/`, and directory completeness (rejecting tampered, swapped, missing, symlinked, or injected files) before spawning any child process or opening a device. It defaults to graphical window + audio mode when invoked with no arguments (or `--window --audio`), and also supports `--probe-av`, `--readback`, `--audio-preview`, `--inspect`, `--verify-only`, `--agent`, `--ticks N`, `--terminal`, `--pin-manifest SHA256`, and `--pin-receipt SHA256`.
+
+[Packaging](game/package_cmd.blood) separates target artifact verification (`game/distribution/target.blood`) from distribution channel policy (`game/distribution/channel.blood`). It accepts a project directory or its `game.plan` file, a staging directory and a new destination. Both forms verify the source and lock digest at the project root. Both `--launch RELATIVE_PATH` and `--build-receipt FILE` are required. The launch path is relative to the stage. The build receipt selects the declared target. An explicit `--target` must match it. It checks the platform format, rejects reserved bundle filenames and cross-OS shared library contamination, and matches title, plan, target, launch path, size and digest to the trusted receipt. The same verified target build packages cleanly across `local`, `itch`, and `steam` channels without rebuilding the title binary and emits identical `bundle.manifest` and `bundle.ledger` digests across all three channels.
 
 For a desktop title with [file bindings](../player/README.md), stage each
 declared `assets/` file relative to the launch file. For example, a launch
@@ -344,11 +382,11 @@ The packager checks the spelling, type, size and digest against the plan
 before creating the destination. Additional data files are inventoried
 separately. Their presence alone does not make them title resources.
 
-Keep the stage unchanged during packaging. The [staging writer](game/staging.blood) checks the identity of the stage and destination directories, verifies each file copied to `payload/` and reopens `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt` to check them against the scanned entries and build. A successful report still has `launch_verified=false`. The command never executes the payload.
+Keep the stage unchanged during packaging. The [staging writer](game/staging.blood) checks the identity of the stage and destination directories, verifies each file copied to `payload/` and reopens `build.receipt`, `bundle.manifest`, `bundle.ledger` and `package.receipt` to check them against the scanned entries and build. Reports explicitly distinguish `target_slug`, `channel`, `standalone_launch_capable`, `channel_manifest_verified`, `archive_verified`, `launch_verified=false`, and `uploaded=false`. The command never executes the payload.
 
-`--store local` produces the directory alone. `--store itch` also creates a deterministic [game.zip](game/archive.blood) from the contents of `payload/`. Paths are relative to the ZIP root. The launch file has Unix mode `0755`, other files have `0644`. The archive contains only game files. The writer stores entries without compression and supports up to 512 MiB of payload per ZIP. It reopens every entry, checks its metadata and bytes, and prints `archive_sha256` and `archive_verified=true`. Extract the ZIP to an empty folder and run the verified launch path on the matching OS before distribution.
+`--store local` produces the directory alone. `--store itch` generates a canonical `.itch.toml` app manifest pointing `play` to the standalone launcher (or `--launch` when non-standalone) and creates a deterministic [game.zip](game/archive.blood) containing `.itch.toml`, the verified payload, and (when standalone) `bundle.manifest`, `bundle.ledger`, and `package.receipt`. Paths are relative to the ZIP root and normalized with forward slashes. Both launch and runtime executables have Unix mode `0755`, other files have `0644`. The writer stores entries without compression and supports up to 512 MiB of payload per ZIP. It reopens every entry, checks its metadata and bytes, and prints `archive_sha256` and `archive_verified=true`. Extract the ZIP to an empty folder and run the verified launcher with an empty `PATH` before distribution.
 
-For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. The pair selects `steam` automatically. Explicit `--store steam` also requires both IDs. The other stores reject them. The preview adds VDFs under `steam/` and a `steam_upload_handoff` file. There is no store login, upload, store validation or release action.
+For a SteamPipe preview, supply `--app-id N --depot-id N` together and optionally `--os windows|linux|macos` matching the target. The pair selects `steam` automatically. Explicit `--store steam` also requires both IDs. The other stores reject them. The preview writes VDFs under `steam/` (with `*.pdb` exclusion and exact SHA-256 file pins), `steam_rollback_manifest` (binding launch identity, save-directory isolation `saves/<title_id>/<target_slug>` outside the install tree, staged file/byte accounting, and rollback anchor digest), and `steam_upload_handoff`. Live SteamPipe upload and private branch install wait solely on owner Steam App ID and Steamworks build credentials.
 
 ### Check a stage or compare supplied frames
 

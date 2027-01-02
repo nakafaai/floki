@@ -1,0 +1,209 @@
+/// Pure Blood Linux PipeWire / ALSA 48 kHz low-latency stereo PCM ring and
+/// xrun recovery state machine aligned to Floki's desktop audio clock contract.
+namespace floki_gpu
+
+/// Authoritative Linux ALSA / PipeWire errno return codes for `snd_pcm_recover`.
+pub const LINUX_ALSA_EINTR: i32 = -4
+pub const LINUX_ALSA_ENODEV: i32 = -19
+pub const LINUX_ALSA_EPIPE: i32 = -32
+pub const LINUX_ALSA_ESTRPIPE: i32 = -86
+
+/// Bounded low-latency PipeWire / ALSA quantum limits at 48 kHz stereo.
+pub const LINUX_AUDIO_MIN_QUANTUM: u64 = 32
+pub const LINUX_AUDIO_DEFAULT_QUANTUM: u64 = 64
+pub const LINUX_AUDIO_MAX_QUANTUM: u64 = 512
+
+/// Linux PCM playback transport: native PipeWire graph stream or ALSA PCM ring.
+@derive(Copy, Eq, std.Json)
+pub enum LinuxAudioBackend {
+    PipeWireNative,
+    AlsaPcm,
+}
+
+/// Operational state of a Linux PipeWire / ALSA PCM ring stream.
+@derive(Copy, Eq, std.Json)
+pub enum LinuxAudioState {
+    Stopped,
+    Prepared,
+    Running,
+    Xrun,
+    Suspended,
+    Disconnected,
+}
+
+/// Recovery step returned when PipeWire or ALSA reports a stream error.
+@derive(Copy, Eq, std.Json)
+pub enum LinuxAudioRecoveryAction {
+    RetryWrite,
+    PrepareAndRestart,
+    ResumeOrReopen,
+    ReopenDevice,
+}
+
+/// Configuration for a 48 kHz stereo low-latency PipeWire / ALSA PCM ring.
+@derive(Copy, Eq, std.Json)
+pub struct LinuxAudioConfig {
+    pub backend: LinuxAudioBackend = .PipeWireNative
+    pub sample_rate_hz: u32 = HOST_AUDIO_SAMPLE_RATE_HZ
+    pub channels: u16 = HOST_AUDIO_CHANNELS
+    pub quantum_frames: u64 = LINUX_AUDIO_DEFAULT_QUANTUM
+    pub endpoint_capacity_frames: u64 = HOST_AUDIO_PACKET_FRAMES
+}
+
+pub fn LinuxAudioConfig.validate(config: LinuxAudioConfig) -> () fails { floki_core.FlokiError } {
+    if config.sample_rate_hz != HOST_AUDIO_SAMPLE_RATE_HZ ||
+        config.channels != HOST_AUDIO_CHANNELS {
+        fail .Invalid { field: "linux.audio.format" }
+    }
+    if config.quantum_frames < LINUX_AUDIO_MIN_QUANTUM ||
+        config.quantum_frames > LINUX_AUDIO_MAX_QUANTUM {
+        fail .Invalid { field: "linux.audio.quantum" }
+    }
+    if config.endpoint_capacity_frames < AUDIO_PACKET ||
+        config.endpoint_capacity_frames > AUDIO_QUEUE {
+        fail .Invalid { field: "linux.audio.capacity" }
+    }
+}
+
+/// Deterministic 48 kHz stereo PCM ring and xrun recovery state machine sharing
+/// the exact 9,600-frame ring, 4,800-frame packet ceiling, 1,600-frame startup /
+/// starvation lead, and `DesktopAudioClock` invariants of Windows WASAPI and macOS.
+pub struct LinuxAudioRing {
+    priv config: LinuxAudioConfig
+    priv queue: DeskAudioQueue
+    priv state: LinuxAudioState = .Prepared
+    priv submitted: u64 = 0
+    priv committed: u64 = 0
+    priv lead: u64 = 0
+    priv padding: u64 = 0
+    priv xruns: u64 = 0
+    priv recoveries: u64 = 0
+}
+
+pub fn LinuxAudioRing.open(config: LinuxAudioConfig) -> LinuxAudioRing fails { floki_core.FlokiError } {
+    config.validate()?
+    LinuxAudioRing { config, queue: desk_audio_queue() }
+}
+
+pub fn LinuxAudioRing.config(ring: LinuxAudioRing) -> LinuxAudioConfig { ring.config }
+pub fn LinuxAudioRing.state(ring: LinuxAudioRing) -> LinuxAudioState { ring.state }
+pub fn LinuxAudioRing.xruns(ring: LinuxAudioRing) -> u64 { ring.xruns }
+pub fn LinuxAudioRing.recoveries(ring: LinuxAudioRing) -> u64 { ring.recoveries }
+
+/// Enqueue interleaved stereo float samples into the bounded 9,600-frame ring.
+pub fn LinuxAudioRing.submit(
+    mut ring: LinuxAudioRing, samples: [f32],
+) -> () fails { floki_core.FlokiError } {
+    if ring.state == .Stopped || ring.state == .Disconnected {
+        fail .Invalid { field: "linux.audio.state" }
+    }
+    let frames = samples.len() / 2
+    if frames > std.u64.MAX - ring.submitted { fail .OutOfRange }
+    desk_audio_push(mut ring.queue, samples)?
+    ring.submitted += frames
+}
+
+/// Pull the next quantum (or startup / starvation lead plus quantum) of interleaved
+/// stereo floats from the ring into `out_pcm`, advancing `DesktopAudioClock`.
+pub fn LinuxAudioRing.drain_quantum(
+    mut ring: LinuxAudioRing, endpoint_padding: u64, mut out_pcm: Vec<f32>,
+) -> u64 fails { floki_core.FlokiError } {
+    out_pcm.clear()
+    if ring.state != .Prepared && ring.state != .Running {
+        fail .Invalid { field: "linux.audio.not_ready" }
+    }
+    let cap = ring.config.endpoint_capacity_frames
+    if endpoint_padding > cap || endpoint_padding > ring.committed + ring.lead {
+        fail .Invalid { field: "linux.audio.padding" }
+    }
+    ring.padding = endpoint_padding
+    if ring.queue.count == 0 { return 0 }
+    let available = std.num.min(AUDIO_PACKET, cap - endpoint_padding)
+    let frames = std.num.min(std.num.min(available, ring.config.quantum_frames), ring.queue.count)
+    if frames == 0 { return 0 }
+    let lead = if endpoint_padding == 0 {
+        std.num.min(HOST_AUDIO_MAX_LEAD_FRAMES, available - frames)
+    } else {
+        0
+    }
+    if frames + lead > std.u64.MAX - (ring.committed + ring.lead) { fail .OutOfRange }
+    for _i in 0..(2 * lead) { out_pcm.push(0.0) }
+    for i in 0..frames {
+        let from = 2 * ((ring.queue.head + i) % AUDIO_QUEUE)
+        out_pcm.push(ring.queue.samples[from])
+        out_pcm.push(ring.queue.samples[from + 1])
+    }
+    ring.queue.head = (ring.queue.head + frames) % AUDIO_QUEUE
+    ring.queue.count -= frames
+    ring.committed += frames
+    ring.lead += lead
+    ring.padding = endpoint_padding + lead + frames
+    ring.state = .Running
+    frames
+}
+
+/// Read the cross-OS `DesktopAudioClock` preserving `submitted - queued == committed`.
+pub fn LinuxAudioRing.clock(ring: LinuxAudioRing) -> DesktopAudioClock fails { floki_core.FlokiError } {
+    let queued = ring.queue.count
+    if queued > AUDIO_QUEUE || ring.submitted < queued ||
+        ring.submitted - queued != ring.committed ||
+        ring.committed > std.u64.MAX - ring.lead ||
+        ring.padding > ring.committed + ring.lead {
+        fail .Invalid { field: "linux.audio.clock" }
+    }
+    DesktopAudioClock {
+        submitted: ring.submitted,
+        committed: ring.committed,
+        lead: ring.lead,
+        padding: ring.padding,
+        queued,
+    }
+}
+
+/// Classify a negative Linux ALSA / PipeWire errno (`-EPIPE`, `-ESTRPIPE`, `-ENODEV`, `-EINTR`).
+pub fn LinuxAudioRing.on_backend_error(
+    mut ring: LinuxAudioRing, errno: i32,
+) -> LinuxAudioRecoveryAction fails { floki_core.FlokiError } {
+    match errno {
+        -4 => .RetryWrite,
+        -32 => {
+            ring.state = .Xrun
+            ring.padding = 0
+            ring.xruns += 1
+            .PrepareAndRestart
+        },
+        -86 => {
+            ring.state = .Suspended
+            ring.padding = 0
+            .ResumeOrReopen
+        },
+        -19 => {
+            ring.state = .Disconnected
+            ring.padding = 0
+            .ReopenDevice
+        },
+        _ => fail .Invalid { field: "linux.audio.errno" },
+    }
+}
+
+/// Execute `snd_pcm_prepare` / PipeWire stream resync recovery while preserving queued
+/// host audio frames so playback resumes cleanly with startup lead silence.
+pub fn LinuxAudioRing.recover(mut ring: LinuxAudioRing) -> () fails { floki_core.FlokiError } {
+    if ring.state != .Xrun && ring.state != .Suspended && ring.state != .Disconnected {
+        fail .Invalid { field: "linux.audio.not_faulted" }
+    }
+    ring.padding = 0
+    ring.state = .Prepared
+    ring.recoveries += 1
+}
+
+/// Stop and clear the ring and reset counters identically to Windows/macOS `DesktopAudio.reset()`.
+pub fn LinuxAudioRing.reset(mut ring: LinuxAudioRing) -> () {
+    ring.queue.head = 0
+    ring.queue.count = 0
+    ring.submitted = 0
+    ring.committed = 0
+    ring.lead = 0
+    ring.padding = 0
+    ring.state = .Prepared
+}
