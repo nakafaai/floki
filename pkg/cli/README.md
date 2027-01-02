@@ -902,6 +902,8 @@ Pass a separate UTF-8 JSON file of at most 64 KiB with `--expect`. Its `profile`
 
 Producers call `record_readback` with the actual render request and RGBA8 buffer. For a mix, `floki_verify.capture_mix` takes the whole mixer output and returns a `MixIdentity`; inside `pkg/cli`, the package-private `record_mix` helper wraps that identity in a `MixReceipt` and can publish `.f32le` samples for in-package tests. The `identity_sha256` values in those receipts bind the manifest and media coordinates to decoded content. Keep approved values separate from the candidate files. Raw content hashes and a candidate's own report cannot establish approval. One frame and a mix cannot establish whole-film coverage or rights clearance.
 
+The [media verifier](../verify/README.md) now organizes its modules in acyclic domain subfolders (`abba/`, `mux/`, `scene/`, `steam/`, `studies/after_rain/`, `torture/`), retiring the three legacy `pkg/verify` size ceilings from [limits.blood](standards/limits.blood).
+
 ## Prepare and audit an offline compute program
 
 `shader-plan` accepts a program from the table and a target (`spirv`, `dxil` or `msl`). It prints a JSON build plan with the UTF-8 Slang source, BLAKE3 digest, entry point, constant buffer size, file names and argument vector. The CLI has no process capability. The build host runs the compiler. This example uses PowerShell 7 from an empty directory with the executables on PATH.

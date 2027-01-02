@@ -1,0 +1,355 @@
+namespace floki_verify
+
+@derive(Copy, Eq, std.Json)
+pub enum TortureStage { Cold, Warmup, CpuSolve, Upload, Device, Wait, Readback, Verify, Render, Encode }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TortureSpan {
+    pub stage: TortureStage
+    pub fence: Option<u64> = .None
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+/// A dispatch record covers the complete solver schedule for a tick.
+/// The operation pin includes every pipeline, grid and dependency.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TortureDispatch {
+    pub operations_sha256: str
+    pub groups: u64
+    pub fence: u64
+    pub completed: u64
+    pub readback_sha256: str
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TortureTick {
+    pub identity: TortureIdentity
+    pub start_ns: u64
+    pub end_ns: u64
+    pub dispatch: Option<TortureDispatch>
+    pub state_sha256: str
+}
+
+/// Re-hash raw states a tick at a time. Never retain all dense mesh states.
+pub struct TortureTrace {
+    priv hash: std.crypto.Sha256
+    priv states: std.crypto.Sha256
+    priv ticks: Vec<TortureTick>
+    priv rejected: bool = false
+}
+
+pub fn TortureTrace.new() -> TortureTrace {
+    TortureTrace { hash: std.crypto.Sha256.new(), states: std.crypto.Sha256.new(), ticks: [] }
+}
+
+pub fn TortureTrace.push(mut trace: TortureTrace, tick: TortureTick, state: [u8])
+    fails { floki_core.FlokiError } {
+    if trace.rejected { fail .Invalid { field: "torture.rejected_trace" } }
+    trace.rejected = true
+    if tick.identity.tick != trace.ticks.len() + 1 || trace.ticks.len() >= 1200 ||
+        tick.identity.state_bytes != state.len || state.len == 0 || state.len < tick.identity.points ||
+        std.enc.hex_32(proof_slice(state)) != tick.state_sha256 {
+        fail .Invalid { field: "torture.state" }
+    }
+    let nonzero = for byte in state {
+        if byte != 0 { break true }
+    } else { false }
+    if !nonzero { fail .Invalid { field: "torture.zero_state" } }
+    if tick.identity.state_sha256 is .Some(pin) {
+        if pin != tick.state_sha256 { fail .Invalid { field: "torture.exact_state" } }
+    }
+    trace.hash.update(std.json.encode(tick))
+    trace.hash.update("\n")
+    trace.states.update(state)
+    trace.ticks.push(tick.clone())
+    trace.rejected = false
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TortureDevice {
+    pub calibration_sha256: Option<str>
+    pub sentinel_input_sha256: str
+    pub poison_sha256: str
+    pub sentinel_output_sha256: str
+    pub altered_kernel_sha256: str
+    pub high_water_bytes: u64
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TortureRun {
+    pub plan_sha256: str
+    pub target: TortureTarget
+    pub id: TortureId
+    pub solver: TortureSolver
+    pub seed: u64
+    pub ticks: u64
+    pub hz: u64
+    pub initial_sha256: str
+    pub parameters_sha256: str
+    pub ordinal: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub warmup_ticks: u64
+    pub high_water_bytes: u64
+    pub failures: u64
+    pub truncated: bool
+    pub spans: Vec<TortureSpan>
+    pub device: Option<TortureDevice>
+    pub trace_sha256: str
+    pub state_sha256: str
+    pub quality_sha256: str
+}
+
+pub fn TortureRun.digest(run: TortureRun) -> str {
+    std.enc.hex_32(proof_slice(std.json.encode(run)))
+}
+
+priv fn check_device(reference: TortureReference, run: TortureRun) -> bool fails { floki_core.FlokiError } {
+    let .Some(kernel) = reference.kernel else {
+        if run.device.is_some() { fail .Invalid { field: "torture.cpu_device" } }
+        return false
+    }
+    let .Some(device) = run.device else { fail .Invalid { field: "torture.device" } }
+    if device.high_water_bytes == 0 || device.sentinel_input_sha256 != kernel.sentinel_input_sha256 ||
+        device.sentinel_output_sha256 != kernel.expected_sentinel_sha256 ||
+        !abba_digest(device.poison_sha256) || !abba_digest(device.altered_kernel_sha256) ||
+        device.poison_sha256 == device.sentinel_output_sha256 ||
+        device.poison_sha256 == device.sentinel_input_sha256 ||
+        device.altered_kernel_sha256 == device.sentinel_output_sha256 ||
+        device.altered_kernel_sha256 == device.poison_sha256 ||
+        device.altered_kernel_sha256 == device.sentinel_input_sha256 {
+        fail .Invalid { field: "torture.sentinel" }
+    }
+    if device.calibration_sha256 is .Some(digest) {
+        if !abba_digest(digest) { fail .Invalid { field: "torture.calibration" } }
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv struct BatchWindow {
+    priv fence: u64
+    priv submitted_ns: u64
+    priv confirmed_ns: u64
+}
+
+// A single observation can cover several submitted fences. The first
+// counter that reaches each fence bounds its execution, even when the
+// host samples the same completed value again later.
+priv fn batch_window(ticks: [TortureTick], mut cursor: u64, index: u64, fence: u64)
+    -> BatchWindow fails { floki_core.FlokiError } {
+    while cursor <= index {
+        let .Some(sample) = ticks[cursor].dispatch else { fail .Invalid { field: "torture.dispatch" } }
+        if sample.completed >= fence {
+            let submitted_ns = ticks[index].start_ns
+            let confirmed_ns = ticks[cursor].end_ns
+            if submitted_ns >= confirmed_ns { fail .Invalid { field: "torture.future_completion" } }
+            return BatchWindow { fence, submitted_ns, confirmed_ns }
+        }
+        cursor += 1
+    }
+    fail .Invalid { field: "torture.completion" }
+}
+
+priv fn check_batch_spans(spans: [TortureSpan], batches: [BatchWindow], calibrated: bool)
+    fails { floki_core.FlokiError } {
+    let execution = 0u64
+    let pending = 0u64
+    for span in spans {
+        match span.stage {
+            .Device => {
+                if !calibrated || execution >= batches.len { fail .Invalid { field: "torture.extra_execution" } }
+                let batch = batches[execution]
+                if span.fence != .Some(batch.fence) || span.start_ns < batch.submitted_ns ||
+                    span.end_ns > batch.confirmed_ns {
+                    fail .Invalid { field: "torture.execution[$execution]" }
+                }
+                execution += 1
+            },
+            .Wait => {
+                // A timer may include command submission. It must still
+                // overlap an outstanding batch, including for grouped waits.
+                while pending < batches.len && batches[pending].confirmed_ns <= span.start_ns { pending += 1 }
+                if pending == batches.len || batches[pending].submitted_ns >= span.end_ns {
+                    fail .Invalid { field: "torture.wait" }
+                }
+            },
+            .Readback => {
+                // A later valid copy cannot excuse an earlier read.
+                if pending == batches.len || span.start_ns < batches[pending].confirmed_ns {
+                    fail .Invalid { field: "torture.early_readback" }
+                }
+            },
+            .Cold | .Warmup | .CpuSolve | .Upload | .Verify | .Render | .Encode => (),
+        }
+    }
+    if calibrated && execution != batches.len { fail .Invalid { field: "torture.missing_execution" } }
+}
+
+priv fn check_ticks(reference: TortureReference, run: TortureRun, ticks: [TortureTick],
+    warm_end: u64, verify_start: u64, calibrated: bool) fails { floki_core.FlokiError } {
+    let previous = warm_end
+    let completed = warm_end
+    let fence = 0u64
+    let completed_fence = 0u64
+    let observation = 0u64
+    let batches = Vec.new<BatchWindow>()
+    let cpu_span = 0u64
+    let changed = false
+    for i in 0..ticks.len {
+        let t = ticks[i]
+        if t.state_sha256 != ticks[0].state_sha256 { changed = true }
+        if t.identity != reference.steps[i] || t.start_ns < previous || t.end_ns <= t.start_ns ||
+            t.end_ns > verify_start {
+            fail .Invalid { field: "torture.tick[$i]" }
+        }
+        if reference.kernel is .Some(kernel) {
+            let .Some(d) = t.dispatch else { fail .Invalid { field: "torture.dispatch[$i]" } }
+            if d.groups != kernel.groups || d.operations_sha256 != kernel.operations_sha256 ||
+                d.fence == 0 || d.fence < fence || d.completed == std.u64.MAX ||
+                d.completed < d.fence || d.completed < completed_fence ||
+                t.end_ns < completed || d.readback_sha256 != t.state_sha256 {
+                fail .Invalid { field: "torture.readback[$i]" }
+            }
+            if d.fence == fence {
+                if t.start_ns != previous || t.end_ns != completed || d.completed != completed_fence {
+                    fail .Invalid { field: "torture.batch[$i]" }
+                }
+            } else {
+                batches.push(batch_window(ticks, mut observation, i, d.fence)?)
+            }
+            completed_fence = d.completed
+            fence = d.fence
+            completed = t.end_ns
+            // A batch can share submission and completion timestamps.
+            previous = t.start_ns
+        } else {
+            while cpu_span < run.spans.len() && (run.spans[cpu_span].stage != .CpuSolve ||
+                run.spans[cpu_span].end_ns <= t.start_ns) { cpu_span += 1 }
+            if t.dispatch.is_some() || cpu_span == run.spans.len() || t.start_ns < run.spans[cpu_span].start_ns ||
+                t.end_ns > run.spans[cpu_span].end_ns {
+                fail .Invalid { field: "torture.cpu_tick[$i]" }
+            }
+            previous = t.end_ns
+        }
+    }
+    if reference.kernel.is_some() {
+        check_batch_spans(run.spans.view_of(), batches.view_of(), calibrated)?
+    }
+    if !changed && (run.id.family == .Cloth || run.id.family == .Soft) {
+        fail .Invalid { field: "torture.unchanged" }
+    }
+}
+
+// One monotonic host clock. A calibrated execution interval can overlap
+// the host wait. No other stage can stand in for a missing GPU clock.
+priv fn stage_totals(reference: TortureReference, run: TortureRun, ticks: [TortureTick])
+    -> Vec<(TortureStage, u64)> fails { floki_core.FlokiError } {
+    let gpu_clock = check_device(reference, run)?
+    let cpu = run.target.backend == .Cpu
+    let spans = run.spans
+    if spans.len() < 4 || spans.len() > run.ticks * 8 + 4 || spans[0].stage != .Cold ||
+        spans[0].start_ns != run.start_ns || spans[1].stage != .Warmup ||
+        spans[1].start_ns < spans[0].end_ns {
+        fail .Invalid { field: "torture.warmup" }
+    }
+    let totals = Vec.new<(TortureStage, u64)>()
+    let ends = Vec.new<u64>()
+    let previous = run.start_ns
+    let solved = false
+    let uploaded = false
+    let waited = false
+    let read = false
+    let verified = false
+    let rendered = false
+    let verify_start = run.end_ns
+    let work_end = spans[1].end_ns
+    let upload_end = 0u64
+    let wait_end = 0u64
+    let device_end = 0u64
+    let first_upload = run.end_ns
+    let last_read = 0u64
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if (s.stage == .Device) != s.fence.is_some() || s.start_ns < previous || s.end_ns <= s.start_ns || s.end_ns > run.end_ns ||
+            (i >= 2 && s.start_ns < spans[1].end_ns) {
+            fail .Invalid { field: "torture.clock" }
+        }
+        previous = s.start_ns
+        let valid = match s.stage {
+            .Cold => i == 0,
+            .Warmup => i == 1,
+            .CpuSolve => {
+                solved = true
+                cpu && !verified
+            },
+            .Upload => {
+                uploaded = true
+                first_upload = std.num.min(first_upload, s.end_ns)
+                upload_end = s.end_ns
+                waited = false
+                read = false
+                !cpu && !verified
+            },
+            .Device => {
+                read = false
+                device_end = s.end_ns
+                gpu_clock && uploaded && s.start_ns >= upload_end && !verified
+            },
+            .Wait => {
+                wait_end = s.end_ns
+                waited = true
+                read = false
+                uploaded && s.start_ns >= upload_end && !verified
+            },
+            .Readback => {
+                last_read = s.start_ns
+                read = true
+                waited && s.start_ns >= wait_end && s.start_ns >= device_end && !verified
+            },
+            .Verify => {
+                verify_start = s.start_ns
+                let first = !verified
+                verified = true
+                first && s.start_ns >= work_end
+            },
+            .Render => {
+                rendered = true
+                true
+            },
+            .Encode => rendered,
+        }
+        if !valid { fail .Invalid { field: "torture.stage[$i]" } }
+        if s.stage != .Verify && s.stage != .Render && s.stage != .Encode {
+            work_end = std.num.max(work_end, s.end_ns)
+        }
+        let slot = 0u64
+        while slot < totals.len() && totals[slot].0 != s.stage { slot += 1 }
+        if slot == totals.len() {
+            totals.push((s.stage, 0))
+            ends.push(0)
+        }
+        if s.start_ns < ends[slot] { fail .Invalid { field: "torture.duplicate_span" } }
+        totals[slot].1 += s.end_ns - s.start_ns
+        ends[slot] = s.end_ns
+    }
+    if !verified || (cpu && !solved) || (!cpu && !read) {
+        fail .Invalid { field: "torture.coverage" }
+    }
+    if !cpu {
+        for t in ticks {
+            if t.start_ns < first_upload || t.end_ns > last_read {
+                fail .Invalid { field: "torture.submission" }
+            }
+        }
+    }
+    check_ticks(reference, run, ticks, spans[1].end_ns, verify_start, gpu_clock)?
+    totals
+}

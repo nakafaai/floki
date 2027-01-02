@@ -4,7 +4,7 @@ See [ADR 0004](adr/0004-gpu-unified-physics.md) for the device residency contrac
 
 ## Reproduce the physics checks
 
-The [catalog](../pkg/verify/torture_plan.blood) defines 160 cases. Each run advances a five-second clock at 240 Hz. One CPU pass through every case advances 192,000 ticks. Intact twins, corrupted inputs and other controls run separately. A case number in either GPU column means that a physical GPU completed the dispatches and the returned history passed the reader. A shader compile, a buffer produced on the CPU or a rendered view of that buffer does not count as a device solve.
+The [catalog](../pkg/verify/torture/plan.blood) defines 160 cases. Each run advances a five-second clock at 240 Hz. One CPU pass through every case advances 192,000 ticks. Intact twins, corrupted inputs and other controls run separately. A case number in either GPU column means that a physical GPU completed the dispatches and the returned history passed the reader. A shader compile, a buffer produced on the CPU or a rendered view of that buffer does not count as a device solve.
 
 | Solver | Full CPU trajectories | RTX 4070 Ti, D3D12 | M3 Pro, Metal |
 | --- | --- | --- | --- |
