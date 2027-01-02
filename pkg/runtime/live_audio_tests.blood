@@ -1,0 +1,146 @@
+namespace floki_runtime
+
+priv fn make_runtime_test_pcm(frames: u64, amplitude: f32) -> floki_audio.Pcm {
+    let samples = Vec.with_capacity<f32>(frames * 2)
+    for i in 0u64..frames {
+        let phase = (i % 48).to_f64() / 48.0 * 2.0 * std.f64.PI
+        let val = (std.f64.sin(phase) * amplitude.to_f64()).to_f32()
+        samples.push(val)
+        samples.push(val)
+    }
+    floki_audio.Pcm { channels: 2, samples: move samples }
+}
+
+priv fn rms_stereo(samples: [f32]) -> f64 {
+    if samples.is_empty() { return 0.0 }
+    let sum = 0.0
+    for s in samples {
+        let v = s.to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / samples.len().to_f64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_state_audio_pump_zero_alloc(
+    mut engine: RuntimeAudioEngine,
+    mut mixer: floki_audio.RealtimeAudioMixer,
+    player: floki_game.PlayerController,
+    contacts: [floki_host.ContactEvent],
+) -> u64 fails { floki_core.FlokiError } {
+    let total_words: u64 = 0
+    for tick in 1u64..=8u64 {
+        let _ = engine.sync_listener(player)
+        let eye = floki_math.vec3(player.position.x, player.position.y + player.eye_height_m, player.position.z)
+        let _ = engine.step_physics_audio(tick, eye, contacts)
+        total_words += engine.render_block_in_place(mut mixer, RUNTIME_AUDIO_SAMPLES_PER_TICK, [])?
+    }
+    total_words
+}
+
+test "RuntimeAudioEngine couples AudioPhysicsRouter wall occlusion, room reverb, and fluid Foley into live RealtimeAudioMixer" {
+    let mixer = floki_audio.RealtimeAudioMixer.new(floki_audio.MixerConfig {
+        max_active_voices: 16,
+        max_virtual_voices: 32,
+    })?
+    let hum_asset = mixer.register_pcm(make_runtime_test_pcm(4800, 0.75))?
+    let splash_asset = mixer.register_pcm(make_runtime_test_pcm(1200, 0.85))?
+
+    let engine = RuntimeAudioEngine.new()?
+    assert engine.router.register_foley_asset(.BloodPool, splash_asset)
+
+    // Add an acoustic room zone and a closed steel bulkhead between listener (0, 1.7, 0) and emitter (0, 1.7, -5).
+    engine.router.upsert_room_zone(floki_host.AcousticRoomZone {
+        zone_id: 1,
+        bounds: floki_math.Aabb {
+            min: floki_math.vec3(-10.0, -1.0, -10.0),
+            max: floki_math.vec3(10.0, 6.0, 10.0),
+        },
+        reverb_preset: .SmallHallway,
+        wet_gain: 0.35,
+        base_reverb_send: 0.25,
+    })?
+    engine.router.upsert_barrier(floki_host.AcousticBarrier.from_aabb(
+        10,
+        .SteelBulkhead,
+        floki_math.Aabb {
+            min: floki_math.vec3(-4.0, 0.0, -2.6),
+            max: floki_math.vec3(4.0, 3.5, -2.4),
+        },
+        0.0,
+    )?)?
+
+    // Start looping spatial emitter behind the bulkhead.
+    assert mixer.try_enqueue(.PlayVoice {
+        voice_id: 42,
+        asset_id: hum_asset,
+        bus: .Sfx,
+        spatial_mode: .StereoPan,
+        looping: true,
+        gain: 0.9,
+        pos_x: 0.0,
+        pos_y: 1.7,
+        pos_z: -5.0,
+    })
+    engine.router.track_emitter(42, floki_math.vec3(0.0, 1.7, -5.0), 0.25, .Some(0.0))?
+
+    let listener = floki_math.vec3(0.0, 1.7, 0.0)
+    // Closed bulkhead: strong acoustic occlusion + room reverb applied.
+    let s_closed = engine.step_physics_audio(1, listener, [])
+    assert s_closed.reverb_updated && s_closed.occlusion_commands == 1
+    let .Some(occ_closed) = engine.router.emitter_occlusion(42) else { assert false; return }
+    assert occ_closed.occlusion > 0.5
+
+    let closed_words = engine.render_block_in_place(mut mixer, 800, [])?
+    assert closed_words == 1600
+    let rms_closed = rms_stereo(engine.scratch_view(closed_words))
+
+    // Open the bulkhead door: occlusion drops to zero and RMS rises markedly.
+    assert engine.router.set_barrier_open(10, true)
+    let s_open = engine.step_physics_audio(2, listener, [])
+    assert s_open.occlusion_commands == 1
+    let .Some(occ_open) = engine.router.emitter_occlusion(42) else { assert false; return }
+    assert occ_open.occlusion < 0.05
+
+    let open_words = engine.render_block_in_place(mut mixer, 800, [])?
+    let rms_open = rms_stereo(engine.scratch_view(open_words))
+    assert rms_open > rms_closed * 1.4
+
+    // Trigger fluid contact Foley and pump to sink callback.
+    let contact = floki_host.ContactEvent.at(
+        77,
+        .BloodPool,
+        floki_math.vec3(0.5, 0.0, -1.0),
+        2.5,
+        0.15,
+        0.06,
+        160,
+    )
+    let s_foley = engine.step_physics_audio(3, listener, [contact])
+    assert s_foley.foley_voices_emitted == 1
+
+    let submitted_words: u64 = 0
+    let pumped = engine.pump_to_sink(mut mixer, 400, [], { samples =>
+        submitted_words += samples.len()
+    })?
+    assert pumped == 400 && submitted_words == 800
+    assert mixer.reverb_preset() == .SmallHallway
+
+    // Apply low master slider gain -> live bus gain ramp attenuates stereo output.
+    let low_audio = floki_hud.AudioSettings { master_pct: 10, sfx_pct: 20, music_pct: 0, voice_pct: 50 }
+    assert engine.apply_audio_settings(low_audio, mut mixer) == 4
+    let _ = engine.render_block_in_place(mut mixer, 800, [])?
+    let w_low = engine.render_block_in_place(mut mixer, 800, [])?
+    let rms_low = rms_stereo(engine.scratch_view(w_low))
+    assert rms_low < rms_open * 0.25
+
+    // Verify zero-allocation steady-state physics-audio + render loop.
+    let player = floki_game.PlayerController.new(
+        floki_game.ControllerConfig {},
+        floki_math.vec3(0.0, 0.0, 0.0),
+        0.0,
+    )?
+    let zero_alloc_words = steady_state_audio_pump_zero_alloc(mut engine, mut mixer, player, [])?
+    assert zero_alloc_words == 8 * RUNTIME_AUDIO_SAMPLES_PER_TICK * 2
+    assert engine.stats().blocks_rendered >= 13
+}

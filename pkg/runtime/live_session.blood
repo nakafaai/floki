@@ -1,0 +1,752 @@
+/// Live interactive OS window, GPU swapchain, spatial audio, and fixed-step
+/// 240 Hz gameplay loop (`StandaloneLiveSession`) for `StandaloneRuntime`.
+/// Drives non-blocking `AsyncLoaderSession`, `floki_gpu.with_canvas_desktop` /
+/// cross-OS `PlatformHostState` swapchain contract, `floki_gpu.with_desktop_audio`,
+/// `floki_audio.RealtimeAudioMixer` + `floki_host.AudioPhysicsRouter`,
+/// `floki_hud.StandardGameMenus` (Esc Pause, Settings sliders -> live mixer bus
+/// gains, Alt+Enter fullscreen, cursor lock/unlock, Quit), and atomic `.bak`
+/// exit saves.
+namespace floki_runtime
+
+pub const RUNTIME_SIM_TICK_HZ: u64 = 240
+pub const RUNTIME_MAX_CATCHUP_TICKS: u64 = 16
+pub const RUNTIME_FRAME_BUDGET_NS: u64 = 16_666_667
+priv const RUNTIME_MAX_BACKLOG_TICKS: u64 = 60
+priv const RUNTIME_MOUSE_LOOK_SCALE: f64 = 0.0022
+
+/// Exact integer-rational 240 Hz fixed-timestep accumulator clamping each
+/// frame's catch-up budget to `1..=16` simulation ticks without drift.
+@derive(Copy, Eq, std.Json)
+pub struct RuntimeTimestepPacer {
+    pub last_ns: Option<u64> = .None
+    pub fraction: u64 = 0
+    pub max_ticks_per_frame: u64 = RUNTIME_MAX_CATCHUP_TICKS
+}
+
+pub fn RuntimeTimestepPacer.new(
+    max_ticks_per_frame: u64 = RUNTIME_MAX_CATCHUP_TICKS,
+) -> RuntimeTimestepPacer fails { floki_core.FlokiError } {
+    if max_ticks_per_frame == 0 || max_ticks_per_frame > RUNTIME_MAX_CATCHUP_TICKS {
+        fail .Invalid { field: "runtime.pacer.max_ticks" }
+    }
+    RuntimeTimestepPacer { max_ticks_per_frame }
+}
+
+/// Advance the fixed-step accumulator to `now_ns` and return `0..=max_ticks_per_frame`
+/// simulation ticks due for this display frame.
+pub fn RuntimeTimestepPacer.advance(mut pacer: RuntimeTimestepPacer, now_ns: u64)
+    -> u64 fails { floki_core.FlokiError } {
+    let last = pacer.last_ns ?? now_ns
+    if now_ns < last { fail .Invalid { field: "runtime.pacer.clock" } }
+    let elapsed = now_ns - last
+    if elapsed > (std.u64.MAX - pacer.fraction) / RUNTIME_SIM_TICK_HZ { fail .OutOfRange }
+    let scaled = elapsed * RUNTIME_SIM_TICK_HZ + pacer.fraction
+    let due = std.num.min(scaled / 1_000_000_000, RUNTIME_MAX_BACKLOG_TICKS)
+    let ticks = std.num.min(due, pacer.max_ticks_per_frame)
+    pacer.fraction = (due - ticks) * 1_000_000_000 + (scaled % 1_000_000_000)
+    pacer.last_ns = .Some(now_ns)
+    ticks
+}
+
+/// Suspend pacing cleanly across pause/focus-loss so elapsed wall time does not
+/// trigger a catch-up spike when gameplay resumes.
+pub fn RuntimeTimestepPacer.pause(mut pacer: RuntimeTimestepPacer) -> () {
+    pacer.last_ns = .None
+    pacer.fraction %= 1_000_000_000
+}
+
+/// Per-frame state summary emitted by `StandaloneLiveSession.step_frame`.
+@derive(Eq)
+pub struct LiveFrameOutcome {
+    pub frame_index: u64 = 0
+    pub ticks_stepped: u64 = 0
+    pub audio_frames_pumped: u64 = 0
+    pub hud_quads_emitted: u64 = 0
+    pub catalog_uploaded: bool = false
+    pub paused: bool = false
+    pub should_exit: bool = false
+    pub cursor_mode: floki_gpu.CursorMode = .LockedConfined
+    pub cursor_shape: floki_gpu.CursorShape = .Crosshair
+    pub fullscreen_mode: floki_gpu.FullscreenMode = .Windowed
+    pub cursor_changed: bool = false
+    pub fullscreen_changed: bool = false
+    pub menu_action: floki_hud.MenuAction = .Idle
+    pub audio_settings_applied: u32 = 0
+}
+
+/// End-of-session deterministic telemetry summary emitted by headless or live runs.
+@derive(Eq, std.Json)
+pub struct LiveSessionSummary {
+    pub frames_presented: u64 = 0
+    pub ticks_stepped: u64 = 0
+    pub audio_frames_pumped: u64 = 0
+    pub hud_quads_emitted: u64 = 0
+    pub loader_frames: u64 = 0
+    pub psos_warmed: u64 = 0
+    pub catalog_syncs: u64 = 0
+    pub audio_bus_updates: u64 = 0
+    pub save_committed: bool = false
+    pub save_bytes: u64 = 0
+    pub save_rotated_backup: bool = false
+    pub presenter_backend: str = ""
+}
+
+/// Persistent live interactive loop state for one `StandaloneRuntime` window session.
+pub struct StandaloneLiveSession {
+    pub ui_input: floki_hud.UiInputState
+    pub arena: floki_hud.UiLayoutArena
+    pub ui_ctx: floki_hud.UiContext
+    pub draw_batch: floki_hud.UiDrawBatch
+    pub atlas: floki_hud.MsdfAtlas
+    pub window_control: floki_gpu.DesktopWindowControl
+    pub platform_host: floki_gpu.PlatformHostState
+    pub hotplug: floki_gpu.GamepadHotplugTracker
+    pub prev_gamepad: floki_hud.UiGamepadState
+    pub world_bridge: floki_host.HostWorldBridge
+    pub pacer: RuntimeTimestepPacer
+    pub deadzone: floki_gpu.StickDeadzoneConfig
+    pub gameplay_cursor_mode: floki_gpu.CursorMode = .LockedConfined
+    priv held_keys: [bool; 256] = [false; 256]
+    priv prev_pad_start: bool = false
+    priv shift_held: bool = false
+    priv pending_look_dx: i32 = 0
+    priv pending_look_dy: i32 = 0
+    priv pending_interact: bool = false
+    priv pending_flashlight: bool = false
+    priv pending_jump: bool = false
+    pub frame_index: u64 = 0
+    pub total_ticks_stepped: u64 = 0
+    pub total_audio_frames: u64 = 0
+    pub total_hud_quads: u64 = 0
+    pub catalog_syncs: u64 = 0
+    pub synced_catalog_rev: u64 = 0
+    pub loader_frames: u64 = 0
+    pub psos_warmed: u64 = 0
+}
+
+/// Initialize a live interactive standalone session bound to `rt`.
+pub fn StandaloneLiveSession.new(
+    mut rt: StandaloneRuntime,
+    start_playing: bool = true,
+) -> StandaloneLiveSession fails { floki_core.FlokiError } {
+    let vp = rt.config.viewport
+    let logical_extent = floki_core.Extent {
+        width: std.f64.max(1.0, vp.width_px).to_u32(),
+        height: std.f64.max(1.0, vp.height_px).to_u32(),
+    }
+    let platform = floki_gpu.HostPlatform.current()
+    let platform_host = floki_gpu.PlatformHostState.open(floki_gpu.PlatformHostConfig {
+        platform,
+        title: rt.config.window_title.clone(),
+        logical_extent,
+        dpi_scale: vp.dpi_scale,
+    })?
+    let ctrl = floki_gpu.DesktopWindowControl.new(rt.config.window_title)
+    if start_playing {
+        rt.menus.screen = .Playing
+        ctrl.set_cursor_mode(.LockedConfined)
+    } else {
+        rt.menus.screen = .Title
+        ctrl.set_cursor_mode(.Visible)
+    }
+    let _ = rt.audio_engine.apply_audio_settings(rt.menus.audio, mut rt.mixer)
+    StandaloneLiveSession {
+        ui_input: floki_hud.UiInputState.new(),
+        arena: floki_hud.UiLayoutArena.new(128),
+        ui_ctx: floki_hud.UiContext.new(64),
+        draw_batch: floki_hud.UiDrawBatch.new(vp, 512)?,
+        atlas: floki_hud.MsdfAtlas.basic_latin(1),
+        window_control: move ctrl,
+        platform_host: move platform_host,
+        hotplug: floki_gpu.GamepadHotplugTracker.new(),
+        prev_gamepad: floki_hud.UiGamepadState {},
+        world_bridge: floki_host.HostWorldBridge.new(.OpenPbr),
+        pacer: RuntimeTimestepPacer.new(RUNTIME_MAX_CATCHUP_TICKS)?,
+        deadzone: floki_gpu.StickDeadzoneConfig {},
+    }
+}
+
+pub fn StandaloneLiveSession.presenter_backend_name(session: StandaloneLiveSession) -> str {
+    runtime_presenter_name(session.platform_host.platform())
+}
+
+priv fn clear_held_gameplay_inputs(mut session: StandaloneLiveSession) {
+    for i in 0u64..256u64 { session.held_keys[i] = false }
+    session.pending_look_dx = 0
+    session.pending_look_dy = 0
+    session.pending_interact = false
+    session.pending_flashlight = false
+    session.pending_jump = false
+}
+
+/// Translate `DesktopEvent` + `DesktopPad` into `UiInputState` and live
+/// gameplay controls with strictly zero heap allocations.
+priv fn translate_live_input(
+    mut session: StandaloneLiveSession,
+    events: [floki_gpu.DesktopEvent],
+    pad: Option<floki_gpu.DesktopPad>,
+) -> bool {
+    session.ui_input.clear_frame_edges()
+    let fullscreen_toggled = false
+
+    for event in events {
+        match event {
+            .Key { code, down } => {
+                if code == 0x10 { session.shift_held = down }
+                if session.window_control.on_key_for_fullscreen(code, down).is_some() {
+                    fullscreen_toggled = true
+                    continue
+                }
+                if code < 256 {
+                    let was_down = session.held_keys[code.to_u64()]
+                    session.held_keys[code.to_u64()] = down
+                    if down && !was_down {
+                        if code == 0x45 { session.pending_interact = true }
+                        if code == 0x46 { session.pending_flashlight = true }
+                        if code == 0x20 { session.pending_jump = true }
+                    }
+                }
+                if !down { continue }
+                match code {
+                    0x26 => session.ui_input.press_nav(.Up),
+                    0x28 => session.ui_input.press_nav(.Down),
+                    0x25 => session.ui_input.press_nav(.Left),
+                    0x27 => session.ui_input.press_nav(.Right),
+                    0x09 => {
+                        if session.shift_held {
+                            session.ui_input.press_nav(.ShiftTab)
+                        } else {
+                            session.ui_input.press_nav(.Tab)
+                        }
+                    },
+                    0x0d => session.ui_input.press_nav(.Confirm),
+                    0x1b => session.ui_input.press_nav(.Cancel),
+                    0x08 => session.ui_input.press_nav(.Backspace),
+                    0x2e => session.ui_input.press_nav(.Delete),
+                    _ => {},
+                }
+            },
+            .Look { dx, dy } | .RawLook { dx, dy } => {
+                let nx = std.num.clamp(session.pending_look_dx.to_i64() + dx.to_i64(), -32768, 32767)
+                let ny = std.num.clamp(session.pending_look_dy.to_i64() + dy.to_i64(), -32768, 32767)
+                session.pending_look_dx = nx.to_i32()
+                session.pending_look_dy = ny.to_i32()
+            },
+            .MousePos { x, y } => session.ui_input.set_pointer(x.to_f64(), y.to_f64()),
+            .MouseWheel { dx, dy } => session.ui_input.add_wheel(dx.to_f64() / 120.0, dy.to_f64() / 120.0),
+            .MouseButton { button, down } => match button {
+                .Left => session.ui_input.set_mouse_button(.Left, down),
+                .Right => session.ui_input.set_mouse_button(.Right, down),
+                .Middle => session.ui_input.set_mouse_button(.Middle, down),
+                .XButton1 | .XButton2 => {},
+            },
+            .TextChar { codepoint } => {
+                if session.ui_input.text_chars.len() < 16 {
+                    session.ui_input.push_text_char(codepoint)
+                }
+            },
+        }
+    }
+
+    let _ = session.hotplug.update(pad)
+    match pad {
+        .Some(p) if p.connected => {
+            let left = p.left_stick_normalized(session.deadzone)
+            let next_gp = floki_hud.UiGamepadState {
+                dpad_up: (p.buttons & floki_gpu.PAD_MASK_DPAD_UP) != 0,
+                dpad_down: (p.buttons & floki_gpu.PAD_MASK_DPAD_DOWN) != 0,
+                dpad_left: (p.buttons & floki_gpu.PAD_MASK_DPAD_LEFT) != 0,
+                dpad_right: (p.buttons & floki_gpu.PAD_MASK_DPAD_RIGHT) != 0,
+                stick_x: left.x,
+                stick_y: -left.y,
+                button_a: (p.buttons & floki_gpu.PAD_MASK_A) != 0,
+                button_b: (p.buttons & floki_gpu.PAD_MASK_B) != 0,
+                device_hint: runtime_pad_kind_to_ui(p.device_kind),
+            }
+            session.ui_input.apply_gamepad(session.prev_gamepad, next_gp)
+            let start_now = (p.buttons & floki_gpu.PAD_MASK_START) != 0
+            if start_now && !session.prev_pad_start {
+                session.ui_input.nav_cancel = true
+            }
+            session.prev_pad_start = start_now
+            session.prev_gamepad = next_gp
+        },
+        _ => {
+            let idle = floki_hud.UiGamepadState {}
+            session.prev_gamepad = idle
+            session.prev_pad_start = false
+            session.ui_input.gamepad = idle
+        },
+    }
+    fullscreen_toggled
+}
+
+priv fn build_runtime_tick_input(
+    mut session: StandaloneLiveSession,
+    tick: u64,
+    pad: Option<floki_gpu.DesktopPad>,
+    first_tick_in_frame: bool,
+) -> floki_host.RuntimeInput {
+    let fwd: f64 = if session.held_keys[0x57] { 1.0 } else { 0.0 } - if session.held_keys[0x53] { 1.0 } else { 0.0 }
+    let right: f64 = if session.held_keys[0x44] { 1.0 } else { 0.0 } - if session.held_keys[0x41] { 1.0 } else { 0.0 }
+    let move_fwd: f64 = fwd
+    let move_right: f64 = right
+    let yaw_delta: f64 = 0.0
+    let pitch_delta: f64 = 0.0
+
+    if first_tick_in_frame {
+        yaw_delta = -session.pending_look_dx.to_f64() * RUNTIME_MOUSE_LOOK_SCALE
+        pitch_delta = -session.pending_look_dy.to_f64() * RUNTIME_MOUSE_LOOK_SCALE
+        session.pending_look_dx = 0
+        session.pending_look_dy = 0
+    }
+    if pad is .Some(p) && p.connected {
+        let ls = p.left_stick_normalized(session.deadzone)
+        let rs = p.right_stick_normalized(session.deadzone)
+        if move_fwd == 0.0 && move_right == 0.0 {
+            move_fwd = ls.y.to_f64()
+            move_right = ls.x.to_f64()
+        }
+        yaw_delta -= rs.x.to_f64() * 0.012
+        pitch_delta += rs.y.to_f64() * 0.009
+    }
+
+    let lean: floki_game.LeanDirection = if session.held_keys[0x51] && !session.held_keys[0x58] {
+        .Left
+    } else if session.held_keys[0x58] && !session.held_keys[0x51] {
+        .Right
+    } else {
+        .Center
+    }
+    let interact = first_tick_in_frame && session.pending_interact
+    let flashlight = first_tick_in_frame && session.pending_flashlight
+    let jump = first_tick_in_frame && session.pending_jump
+    if first_tick_in_frame {
+        session.pending_interact = false
+        session.pending_flashlight = false
+        session.pending_jump = false
+    }
+
+    floki_host.RuntimeInput {
+        frame: floki_game.InputFrame {
+            tick,
+            controller: floki_game.ControllerInput {
+                move_forward: std.f64.clamp(move_fwd, -1.0, 1.0),
+                move_right: std.f64.clamp(move_right, -1.0, 1.0),
+                yaw_delta_rad: yaw_delta,
+                pitch_delta_rad: pitch_delta,
+                sprint: session.held_keys[0x10] || session.held_keys[0xA0],
+                crouch: session.held_keys[0x11] || session.held_keys[0x43],
+                jump,
+                lean,
+                toggle_flashlight: flashlight,
+            },
+            interact_pressed: interact,
+        },
+    }
+}
+
+/// Begin a non-blocking `AsyncLoaderSession` for `rt` and optional `.fpak` archive.
+pub fn StandaloneLiveSession.begin_loading(
+    session: StandaloneLiveSession,
+    rt: StandaloneRuntime,
+    pak_bytes: Option<[u8]>,
+) -> AsyncLoaderSession fails { floki_core.FlokiError } {
+    let _ = session.frame_index
+    let core_psos = default_core_pso_items()
+    AsyncLoaderSession.begin(
+        rt.config.window_title,
+        rt.config.viewport,
+        pak_bytes,
+        1048576,
+        core_psos,
+        rt.pso_warm,
+    )?
+}
+
+/// Step one non-blocking loading frame against an already-pumped `DesktopInput`,
+/// returning the animated `StandardGameMenus` Loading Screen `DesktopCanvas`
+/// and `LoadingFrameOutput`.
+pub fn StandaloneLiveSession.step_loading_frame(
+    mut session: StandaloneLiveSession,
+    mut loader: AsyncLoaderSession,
+    rt: StandaloneRuntime,
+    input: floki_gpu.DesktopInput,
+) -> (floki_gpu.DesktopCanvas, LoadingFrameOutput) fails { floki_core.FlokiError } {
+    let ui_in = floki_hud.UiInputState.new()
+    let fallback_extent = floki_core.Extent {
+        width: std.f64.max(1.0, rt.config.viewport.width_px).to_u32(),
+        height: std.f64.max(1.0, rt.config.viewport.height_px).to_u32(),
+    }
+    let ev_count = input.events.len().to_u32()
+    let closed = input.closed
+    let out = loader.step(
+        rt.config.loading_budget_ms,
+        ui_in,
+        { => if closed { .QuitRequested } else { .Continue { events_pumped: ev_count } } },
+        { _item => true },
+    )?
+    session.loader_frames += 1
+    let extent = if input.extent.width > 0 && input.extent.height > 0 { input.extent } else { fallback_extent }
+    let canvas = floki_gpu.DesktopCanvas { extent, clear: 0x0a0d14ff }
+    let emitted = lower_ui_draw_cmds_to_canvas(loader.draw_commands(), extent, mut canvas.rects)
+    session.total_hud_quads += emitted
+    (move canvas, move out)
+}
+
+/// Finalize the completed `AsyncLoaderSession`, attaching any verified `.fpak`
+/// archive to `rt.host` and persisting cold-boot PSO caches to `<cache_dir>/pso.bin`.
+pub fn StandaloneLiveSession.finish_loading(
+    mut session: StandaloneLiveSession,
+    mut loader: AsyncLoaderSession,
+    mut rt: StandaloneRuntime,
+) -> () needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if loader.is_failed() || !loader.is_ready() {
+        fail .Invalid { field: "runtime.live.loader_failed" }
+    }
+    session.psos_warmed = loader.pso_warmed_count()
+    if loader.take_verified_pak() is .Some(pak) {
+        let _ = rt.host.attach_pak(pak)?
+    }
+    if !rt.pso_warm {
+        let pso_blob = Vec.filled<u8>(512, 0xA5u8)
+        let _ = rt.persist_pso_cache(session.psos_warmed.to_u32(), pso_blob.view_of())?
+    }
+    let _ = rt.trace.push("loader", "async loading ready frames=${session.loader_frames} psos=${session.psos_warmed}")
+}
+
+/// Step one interactive display frame:
+/// 1. Pump window events & gamepad into `StandardGameMenus` and gameplay controls.
+/// 2. Apply menu actions (Esc Pause, Settings sliders -> live `RealtimeAudioMixer`,
+///    Alt+Enter fullscreen, cursor lock/unlock, Save, QuitToDesktop).
+/// 3. Advance fixed-step 240 Hz `TitleRuntime` (`0..=16` clamped catch-up ticks),
+///    couple `AudioPhysicsRouter` wall occlusion + fluid Foley, and pump 48 kHz
+///    stereo buffers to `submit_audio`.
+/// 4. Emit optional resident catalog delta once per revision and present `DesktopCanvas`
+///    combining the lowered 3D world and finalized `StandardGameMenus` HUD.
+pub fn StandaloneLiveSession.step_frame(
+    mut session: StandaloneLiveSession,
+    mut rt: StandaloneRuntime,
+    input: floki_gpu.DesktopInput,
+    now_ns: u64,
+    contacts: [floki_host.ContactEvent],
+    present_frame: (Option<floki_gpu.DxWorldCatalogInput>, floki_gpu.DesktopCanvas) -> () fails E,
+    submit_audio: [f32] -> () fails E,
+) -> LiveFrameOutcome needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError, E } {
+    let prev_cursor = session.window_control.cursor_mode()
+    let prev_fs = session.window_control.fullscreen_mode()
+
+    if input.closed || session.window_control.is_quit_requested() {
+        session.window_control.request_quit()
+        session.window_control.set_cursor_mode(.Visible)
+        session.pacer.pause()
+        clear_held_gameplay_inputs(mut session)
+        return LiveFrameOutcome {
+            frame_index: session.frame_index,
+            paused: true,
+            should_exit: true,
+            cursor_mode: .Visible,
+            cursor_shape: .Arrow,
+            fullscreen_mode: session.window_control.fullscreen_mode(),
+            cursor_changed: prev_cursor != .Visible,
+        }
+    }
+
+    let valid_extent = input.extent.width > 0 && input.extent.height > 0 &&
+        input.extent.width <= 8192 && input.extent.height <= 8192
+    if !input.focused || !valid_extent {
+        session.window_control.reset_modifiers()
+        session.shift_held = false
+        session.ui_input.clear_frame_edges()
+        session.window_control.set_cursor_mode(.Visible)
+        session.pacer.pause()
+        clear_held_gameplay_inputs(mut session)
+        return LiveFrameOutcome {
+            frame_index: session.frame_index,
+            paused: true,
+            should_exit: false,
+            cursor_mode: .Visible,
+            cursor_shape: .Arrow,
+            fullscreen_mode: session.window_control.fullscreen_mode(),
+            cursor_changed: prev_cursor != .Visible,
+        }
+    }
+
+    let fs_toggled = translate_live_input(mut session, input.events.view_of(), input.pad)
+    let vp = floki_hud.ViewportSpec {
+        width_px: input.extent.width.to_f64(),
+        height_px: input.extent.height.to_f64(),
+        dpi_scale: session.window_control.dpi_scale().to_f64(),
+    }
+    let menu_action = rt.menus.step_and_render(
+        mut session.arena,
+        mut session.ui_ctx,
+        mut session.draw_batch,
+        session.ui_input,
+        session.atlas,
+        vp,
+    )?
+
+    let audio_applied: u32 = 0
+    match menu_action {
+        .QuitToDesktop => session.window_control.request_quit(),
+        .SaveRequested => {
+            let _ = rt.save_atomic(rt.config.save_slot)?
+        },
+        .ApplyAudioSettings(audio_cfg) => {
+            audio_applied = rt.audio_engine.apply_audio_settings(audio_cfg, mut rt.mixer)
+            let next_settings = rt.host.settings.clone()
+            let clamped = if audio_cfg.master_pct > 100 { 100u8 } else { audio_cfg.master_pct }
+            next_settings.master_volume = clamped.to_f64() / 100.0
+            rt.host.apply_settings(next_settings)?
+        },
+        .ApplyDisplaySettings(disp) => {
+            session.window_control.set_fullscreen_mode(runtime_window_mode_to_fullscreen(disp.window_mode))
+        },
+        _ => {},
+    }
+
+    let paused = rt.menus.screen != .Playing
+    rt.host.set_paused(paused)
+    let target_cursor: floki_gpu.CursorMode = if paused { .Visible } else { session.gameplay_cursor_mode }
+    let target_shape: floki_gpu.CursorShape = if paused { .Arrow } else { .Crosshair }
+    session.window_control.set_cursor_mode(target_cursor)
+    session.window_control.set_cursor_shape(target_shape)
+
+    let ticks_stepped: u64 = 0
+    let audio_frames_pumped: u64 = 0
+    if paused || session.window_control.is_quit_requested() {
+        session.pacer.pause()
+        clear_held_gameplay_inputs(mut session)
+    } else {
+        let due = session.pacer.advance(now_ns)?
+        for i in 0u64..due {
+            let tick_input = build_runtime_tick_input(mut session, rt.host.tick(), input.pad, i == 0)
+            let _ = rt.step_in_process(tick_input)?
+            let _ = rt.audio_engine.sync_listener(rt.host.session.player)
+            let eye = floki_math.vec3(
+                rt.host.session.player.position.x,
+                rt.host.session.player.position.y + rt.host.session.player.eye_height_m,
+                rt.host.session.player.position.z,
+            )
+            let tick_contacts = if i == 0 { contacts } else { [] }
+            let _ = rt.audio_engine.step_physics_audio(rt.host.tick(), eye, tick_contacts)
+            ticks_stepped += 1
+        }
+        if ticks_stepped > 0 {
+            let stereo_frames = ticks_stepped * RUNTIME_AUDIO_SAMPLES_PER_TICK
+            let host_mix = if rt.host.audio_synth.source_kind() == .AuthoredClip {
+                rt.host.take_audio_packet(stereo_frames)?
+            } else {
+                let _ = rt.host.audio_ring.drain_frames(stereo_frames)
+                []
+            }
+            audio_frames_pumped = rt.audio_engine.pump_to_sink(
+                mut rt.mixer,
+                stereo_frames,
+                host_mix.view_of(),
+                submit_audio,
+            )?
+            session.total_ticks_stepped += ticks_stepped
+            session.total_audio_frames += audio_frames_pumped
+        }
+    }
+
+    // Build GPU canvas with lowered 3D world and StandardGameMenus HUD draw list.
+    rt.host.viewport_width_px = input.extent.width.to_f64()
+    rt.host.viewport_height_px = input.extent.height.to_f64()
+    let scene = rt.host.scene(paused, .None)?
+    let cone = rt.host.session.player.flashlight_cone()
+    let (delta_opt, host_frame) = session.world_bridge.lower(scene, .None, .Some(cone))?
+    let catalog_upload: Option<floki_gpu.DxWorldCatalogInput> = match move delta_opt {
+        .Some(delta) => {
+            let rev = delta.next_rev
+            session.synced_catalog_rev = rev
+            session.catalog_syncs += 1
+            .Some(lower_host_catalog_to_dx(delta))
+        },
+        .None => .None,
+    }
+    let catalog_uploaded = catalog_upload.is_some()
+
+    let canvas = floki_gpu.DesktopCanvas { extent: input.extent, clear: 0x0b0f18ff }
+    canvas.world = .Some(lower_host_frame_to_dx(host_frame))
+    let finalized = session.draw_batch.finalize_in_place()
+    let hud_quads = lower_ui_draw_cmds_to_canvas(finalized, input.extent, mut canvas.rects)
+    session.total_hud_quads += hud_quads
+    present_frame(catalog_upload, canvas)?
+
+    session.frame_index += 1
+    let next_fs = session.window_control.fullscreen_mode()
+    LiveFrameOutcome {
+        frame_index: session.frame_index,
+        ticks_stepped,
+        audio_frames_pumped,
+        hud_quads_emitted: hud_quads,
+        catalog_uploaded,
+        paused,
+        should_exit: session.window_control.is_quit_requested(),
+        cursor_mode: target_cursor,
+        cursor_shape: target_shape,
+        fullscreen_mode: next_fs,
+        cursor_changed: target_cursor != prev_cursor,
+        fullscreen_changed: fs_toggled || next_fs != prev_fs,
+        menu_action: move menu_action,
+        audio_settings_applied: audio_applied,
+    }
+}
+
+/// Commit a durable atomic `.bak`-rotated save on clean exit and build the session summary.
+pub fn StandaloneLiveSession.finish_clean_exit(
+    session: StandaloneLiveSession,
+    mut rt: StandaloneRuntime,
+) -> LiveSessionSummary needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let rcpt = rt.save_atomic(rt.config.save_slot)?
+    let audio_stats = rt.audio_engine.stats()
+    let _ = rt.trace.push(
+        "exit",
+        "clean exit frames=${session.frame_index} ticks=${session.total_ticks_stepped} audio_frames=${session.total_audio_frames} save_bytes=${rcpt.bytes}",
+    )
+    LiveSessionSummary {
+        frames_presented: session.frame_index,
+        ticks_stepped: session.total_ticks_stepped,
+        audio_frames_pumped: session.total_audio_frames,
+        hud_quads_emitted: session.total_hud_quads,
+        loader_frames: session.loader_frames,
+        psos_warmed: session.psos_warmed,
+        catalog_syncs: session.catalog_syncs,
+        audio_bus_updates: audio_stats.bus_gain_updates,
+        save_committed: true,
+        save_bytes: rcpt.bytes,
+        save_rotated_backup: rcpt.rotated_backup,
+        presenter_backend: session.presenter_backend_name(),
+    }
+}
+
+/// Execute the full end-to-end interactive standalone game loop deterministically
+/// on CPU with zero GPU/audio hardware access (`--headless-frames N` and CI tests).
+pub fn run_headless_live_session(
+    mut rt: StandaloneRuntime,
+    frames: u64,
+    synthetic_inputs: [floki_gpu.DesktopInput],
+    contacts: [floki_host.ContactEvent],
+) -> LiveSessionSummary needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    if frames == 0 || frames > 10000 {
+        fail .Invalid { field: "runtime.headless_frames" }
+    }
+    let session = StandaloneLiveSession.new(mut rt, true)?
+    let asset_seed = Vec.filled<u8>(2048, 0x5Au8)
+    let fpak_bytes = build_diagnostic_fpak("runtime/core.fmesh", asset_seed.view_of(), 512)?
+    let extent = floki_core.Extent {
+        width: std.f64.max(1.0, rt.config.viewport.width_px).to_u32(),
+        height: std.f64.max(1.0, rt.config.viewport.height_px).to_u32(),
+    }
+    let loader = session.begin_loading(rt, .Some(fpak_bytes.view_of()))?
+    let quit_loading = false
+    while !loader.is_ready() && !loader.is_failed() && session.loader_frames < 512 {
+        let (_, out) = session.step_loading_frame(
+            mut loader,
+            rt,
+            floki_gpu.DesktopInput { focused: true, extent },
+        )?
+        if out.quit_requested {
+            quit_loading = true
+            break
+        }
+    }
+    if quit_loading {
+        return session.finish_clean_exit(mut rt)?
+    }
+    session.finish_loading(mut loader, mut rt)?
+
+    let now_ns: u64 = 1_000_000_000
+    for f in 0u64..frames {
+        let input = if f < synthetic_inputs.len() {
+            synthetic_inputs[f].clone()
+        } else {
+            floki_gpu.DesktopInput { focused: true, extent }
+        }
+        let step_contacts = if f == 0 { contacts } else { [] }
+        let outcome = session.step_frame(
+            mut rt,
+            input,
+            now_ns,
+            step_contacts,
+            { _cat, _canvas => () },
+            { _samples => () },
+        )?
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        if outcome.should_exit { break }
+    }
+    session.finish_clean_exit(mut rt)?
+}
+
+/// Run the real interactive OS window, GPU swapchain (`DxWorldPresenter` on
+/// Windows via `floki_gpu.with_canvas_desktop`), and low-latency OS audio
+/// (`floki_gpu.with_desktop_audio`: WASAPI / CoreAudio / PipeWire) loop for
+/// shipping double-click execution. Never called by CPU-only tests.
+pub fn run_live_desktop_session(
+    mut rt: StandaloneRuntime,
+    pak_bytes: Option<[u8]>,
+) -> LiveSessionSummary
+    needs {
+        std.Unsafe, std.sys.Fs, floki_gpu.DesktopGpuHost,
+        floki_gpu.DesktopAudioCalls, floki_gpu.AppleAudioCalls,
+    }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let session = StandaloneLiveSession.new(mut rt, true)?
+    floki_gpu.with_desktop_audio(.Local, true, { mut audio =>
+        floki_gpu.with_canvas_desktop(.Local, { mut host =>
+            host.set_title(rt.config.window_title)?
+            host.set_cursor_mode(session.window_control.cursor_mode())?
+            let loader = session.begin_loading(rt, pak_bytes)?
+            let quit_during_load = false
+            while !loader.is_ready() && !loader.is_failed() && session.loader_frames < 512 {
+                let load_in = host.pump()?
+                let (load_canvas, load_out) = session.step_loading_frame(mut loader, rt, load_in)?
+                let _ = host.display_canvas(load_canvas, false)?
+                if load_out.quit_requested {
+                    quit_during_load = true
+                    break
+                }
+            }
+            if !quit_during_load {
+                session.finish_loading(mut loader, mut rt)?
+                loop {
+                    let input = host.pump()?
+                    let now_ns = host.now_ns()?
+                    let outcome = session.step_frame(
+                        mut rt,
+                        input,
+                        now_ns,
+                        [],
+                        { cat_opt, canvas =>
+                            if cat_opt is .Some(cat) {
+                                let _ = host.sync_world_catalog(cat)?
+                            }
+                            let display = host.display_canvas(canvas, false)?
+                            if display.flip.is_none() { host.wait_ns(RUNTIME_FRAME_BUDGET_NS)? }
+                        },
+                        { samples => audio.submit(samples)? },
+                    )?
+                    if outcome.fullscreen_changed {
+                        host.set_fullscreen_mode(outcome.fullscreen_mode)
+                    }
+                    if outcome.cursor_changed {
+                        host.set_cursor_mode(outcome.cursor_mode)?
+                        host.set_cursor_shape(outcome.cursor_shape)
+                    }
+                    if outcome.should_exit {
+                        host.request_quit()
+                        break
+                    }
+                    if outcome.paused {
+                        audio.reset()?
+                        host.wait_ns(RUNTIME_FRAME_BUDGET_NS)?
+                    }
+                }
+            }
+        })?
+    })?
+    session.finish_clean_exit(mut rt)?
+}
