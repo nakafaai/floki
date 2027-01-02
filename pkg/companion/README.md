@@ -14,7 +14,11 @@ Use [Floki CLI](../cli/README.md) to start the [ADR 0003](../../docs/adr/0003-li
 
 ```sh
 ./floki daemon --preview examples/room.json --name lab --port 0 --web-only --read-only
+./floki daemon --preview path/to/pure-blood-film --name film-lab --port 0 --web-only --read-only
+./floki daemon --preview path/to/pure-blood-game --name game-lab --port 0 --web-only
 ```
+
+[Pure Blood workspace attachment](workspace.blood) detects a Pure Blood `floki film` directory (`workspace.blood` + `show/` or `show/package.blood`) or `floki game` directory (`workspace.blood` + `rules/`/`game/`/`playable/` or `package.blood` + `game.blood`) directly without requiring a legacy `WORLD.json` file, while keeping full backward support for explicit ABI 1 JSON inputs such as `examples/room.json`. `load_workspace` reads the Blood manifests and sources via bounded no-follow reads, rejects symbolic links, hashes the workspace deterministically with BLAKE3, synthesizes a validated `floki_graph.WorldManifest`, and feeds the workspace's Blood source list to [InputWatch](hot_reload.blood) so edits trigger clean invalidation. The same resolver backs `floki export TARGET WORKSPACE_DIR OUT_DIR`.
 
 The readiness line reports the actual port. Every listener binds to `127.0.0.1`. Port zero requests a free port. On the default uncredentialed loopback profile, only `GET /` and `GET /health` use the local path. Session data, events, media, controls and agent reads require a grant, and issuing a grant closes the local path for every route. Grant-protected sessions require authentication for every session route.
 

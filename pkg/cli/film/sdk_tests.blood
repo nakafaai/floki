@@ -181,3 +181,206 @@ test "film SDK refuses untrusted projects before invoking any process" {
         }
     }
 }
+
+priv fn write_mock_sdk_tree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for pkg in ["film_host", "gpu", "core", "film", "audio", "film_show"] {
+        std.sys.Fs.make_dir_all("$root/pkg/$pkg")?
+        std.sys.write_text("$root/pkg/$pkg/package.blood", "Package { name: \"floki_$pkg\" }")?
+    }
+    std.sys.write_text("$root/package.lock", "host lock v1")?
+    std.sys.write_text("$root/workspace.blood", "Workspace { members: [\"pkg/core\"] }")?
+}
+
+priv layer FilmCacheCheckProcess(allow_git: bool, project_dir: str): std.sys.Process
+    needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "git" {
+            if !allow_git {
+                std.sys.write_text("git-called-unexpectedly", "1")?
+                fail std.sys.io(.Invalid, "unexpected git network clone")
+            }
+            let out = std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+            if cmd.args == ["remote", "get-url", "origin"] {
+                out.stdout = "$FILM_SDK_ORIGIN\n"
+                return out
+            }
+            if cmd.args == ["rev-parse", "--verify", "HEAD"] {
+                out.stdout = "$FILM_SDK_REV\n"
+                return out
+            }
+            let root = std.path.join(cmd.cwd, "out")
+            write_mock_sdk_tree(root)?
+            std.sys.Fs.make_dir_all("$root/.git")?
+            std.sys.write_text("$root/.git/HEAD", "$FILM_SDK_REV\n")?
+            return out
+        }
+        assert cmd.program == "blood"
+        if cmd.args == ["--frozen", "check", "show"] {
+            assert cmd.cwd == project_dir
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "show ok", stderr: "" }
+        }
+        if cmd.args == ["pkg", "fetch"] {
+            assert film_sdk_text("${cmd.cwd}/package.lock")? == "host lock v1"
+            assert film_sdk_text("${cmd.cwd}/film/main.blood")? == film_sdk_main()
+            let manifest = film_sdk_text("${cmd.cwd}/show/package.blood")?
+            assert (try film_direction_manifest(manifest)).is_ok()
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "fetched", stderr: "" }
+        }
+        if cmd.args == ["--frozen", "check", "film"] {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "sdk ok", stderr: "" }
+        }
+        if cmd.args.len() == 13 && cmd.args[0] == "--frozen" && cmd.args[1] == "build" {
+            let path = std.path.join(cmd.cwd, cmd.args[12].clone())
+            std.sys.write_text(path, "compiled-film")?
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        fail std.sys.io(.Invalid, "unexpected blood invocation")
+    }
+    ..
+}
+
+test "film SDK local cache populates atomically on miss and skips git on verified hit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set("FLOKI_SDK_CACHE", "cache-root")
+        assert film_command(["film", "new", "starter"]) == 0
+        std.sys.write_text("starter/package.lock", "locked")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // First run misses cache, clones once, writes atomic receipt, and removes .git from cache.
+        provide { FilmCacheCheckProcess(true, "starter") } {
+            assert film_command(["film", "check", "starter"]) == 0
+        }
+        let first = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert first.ok && first.sdk_source == "cache_miss"
+        let cache_entry = "cache-root/$FILM_SDK_REV"
+        let receipt_text = std.sys.Fs.read_text("$cache_entry/$FILM_SDK_RECEIPT_FILE")?
+        let receipt = std.json.decode<FilmSdkCacheReceipt>(receipt_text)?
+        assert receipt.rev == FILM_SDK_REV && receipt.origin == FILM_SDK_ORIGIN
+        assert receipt.file_count == 8 && receipt.tree_sha256.len() == 64
+        assert !std.sys.Fs.exists("$cache_entry/.git")?
+        assert !std.sys.Fs.exists("$cache_entry/show")? && !std.sys.Fs.exists("$cache_entry/film")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Second check and build hit the verified cache with git completely forbidden.
+        provide { FilmCacheCheckProcess(false, "starter") } {
+            assert film_command(["film", "check", "starter"]) == 0
+            let second = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert second.ok && second.sdk_source == "cache_hit"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert film_command(["film", "build", "starter"]) == 0
+            let built = std.json.decode<FilmBuildReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert built.ok && built.bytes == 13
+            assert std.sys.Fs.read_text(built.binary)? == "compiled-film"
+        }
+        assert !std.sys.Fs.exists("git-called-unexpectedly")?
+        assert std.sys.Fs.read_text("$cache_entry/workspace.blood")? == "Workspace { members: [\"pkg/core\"] }"
+    }
+}
+
+test "film SDK detects corrupt or partial cache, cleans it safely, emits fix hint, and recovers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "xdg")
+        assert film_command(["film", "new", "starter"]) == 0
+        std.sys.write_text("starter/package.lock", "locked")?
+        let cache_entry = "xdg/floki/sdk/$FILM_SDK_REV"
+
+        for mode in ["workspace", "lock", "missing_receipt", "extra_file", "bad_json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            provide { FilmCacheCheckProcess(true, "starter") } {
+                assert film_command(["film", "check", "starter"]) == 0
+            }
+            assert std.sys.Fs.exists(cache_entry)?
+            if mode == "workspace" {
+                std.sys.write_text("$cache_entry/workspace.blood", "Workspace { members: [\"tampered\"] }")?
+            } else if mode == "lock" {
+                std.sys.write_text("$cache_entry/package.lock", "tampered lock")?
+            } else if mode == "missing_receipt" {
+                std.sys.Fs.remove("$cache_entry/$FILM_SDK_RECEIPT_FILE")?
+            } else if mode == "extra_file" {
+                std.sys.write_text("$cache_entry/pkg/core/injected.blood", "namespace evil")?
+            } else {
+                std.sys.write_text("$cache_entry/$FILM_SDK_RECEIPT_FILE", "{not json")?
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            provide { FilmCacheCheckProcess(false, "starter") } {
+                assert film_command(["film", "check", "starter"]) == 1
+            }
+            let rejected = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert !rejected.ok && rejected.issues.len() == 1
+            assert rejected.issues[0].code == "project.sdk.cache_corrupt"
+            assert !rejected.issues[0].fix.is_empty() && rejected.issues[0].fix.contains("--sdk-dir")
+            assert !std.sys.Fs.exists(cache_entry)?
+            assert !std.sys.Fs.exists("git-called-unexpectedly")?
+        }
+
+        // After cleaning the corrupt entry, the next run cleanly repopulates and succeeds.
+        std.sys.Stdio.Capture.clear_stdout()
+        provide { FilmCacheCheckProcess(true, "starter") } {
+            assert film_command(["film", "check", "starter"]) == 0
+        }
+        let recovered = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert recovered.ok && recovered.sdk_source == "cache_miss"
+    }
+}
+
+test "film SDK --sdk-dir override works offline on real TempDir without network or mutating SDK" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("floki-sdk-override-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = dir.join("starter")?
+        let local_sdk = dir.join("local-sdk")?
+        let cache_dir = dir.join("cache")?
+        write_mock_sdk_tree(local_sdk)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("FLOKI_SDK_CACHE", cache_dir)
+            assert film_command(["film", "new", project.clone()]) == 0
+            std.sys.write_text("$project/package.lock", "locked")?
+            std.sys.Stdio.Capture.clear_stdout()
+
+            provide { FilmCacheCheckProcess(false, project.clone()) } {
+                assert film_command(["film", "check", project.clone(), "--sdk-dir", local_sdk.clone()]) == 0
+                let check_rep = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert check_rep.ok && check_rep.sdk_source == "sdk_dir"
+                std.sys.Stdio.Capture.clear_stdout()
+
+                assert film_command(["film", "build", project.clone(), "--sdk-dir", local_sdk.clone()]) == 0
+                let build_rep = std.json.decode<FilmBuildReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert build_rep.ok && std.sys.Fs.read_text(build_rep.binary)? == "compiled-film"
+            }
+
+            // Local SDK was never mutated and the cache directory was never touched.
+            assert std.sys.Fs.read_text("$local_sdk/workspace.blood")? == "Workspace { members: [\"pkg/core\"] }"
+            assert !std.sys.Fs.exists("$local_sdk/show")? && !std.sys.Fs.exists("$local_sdk/film")?
+            assert !std.sys.Fs.exists(cache_dir)?
+
+            // Invalid --sdk-dir fails with fix hint before spawning any subprocess.
+            std.sys.Stdio.Capture.clear_stdout()
+            provide { FilmNoProcess } {
+                assert film_command(["film", "check", project.clone(), "--sdk-dir", dir.join("missing")?]) == 1
+                let bad = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert !bad.ok && bad.issues[0].code == "project.sdk.dir" && !bad.issues[0].fix.is_empty()
+                assert film_command(["film", "check", project.clone(), "--sdk-dir"]) == 2
+                assert film_command(["film", "build", project.clone(), "--sdk-dir", local_sdk.clone(), "--sdk-dir", local_sdk.clone()]) == 2
+            }
+
+            // Symlink planted inside a cached SDK on real OS fs is rejected and cleaned.
+            let rev_cache = "$cache_dir/$FILM_SDK_REV"
+            write_mock_sdk_tree(rev_cache)?
+            let receipt = match film_sdk_compute_receipt(rev_cache, FILM_SDK_ORIGIN, FILM_SDK_REV) {
+                .Ok(r) => r,
+                .Err(_) => fail std.sys.io(.Invalid, "receipt"),
+            }
+            std.sys.Fs.write_atomic("$rev_cache/$FILM_SDK_RECEIPT_FILE", "${std.json.encode(receipt)}\n")?
+            std.sys.Fs.symlink("$local_sdk/workspace.blood", "$rev_cache/pkg/core/link.blood")?
+            std.sys.Stdio.Capture.clear_stdout()
+            provide { FilmCacheCheckProcess(false, project.clone()) } {
+                assert film_command(["film", "check", project.clone()]) == 1
+            }
+            let sym = std.json.decode<FilmCheckReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert !sym.ok && sym.issues[0].code == "project.sdk.cache_corrupt"
+            assert !std.sys.Fs.exists(rev_cache)?
+        }
+    }
+}

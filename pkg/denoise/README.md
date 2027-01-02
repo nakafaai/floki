@@ -2,7 +2,55 @@
 
 `floki_denoise` is the zero-host-capability (`caps: []`) Pure Blood library for deterministic AOV-guided denoising in the film pipeline. It defines typed AOV descriptors, pure history identity, a CPU spatial reference, a CPU temporal accumulation reference and a combined resolve reference. It has no FFI, file access, wall-clock reads, or GPU dispatch.
 
-## Exports
+## SVGF-v2 for mirrors and glass
+
+Use [`svgf_resolve`](resolve.blood) when the renderer can supply separate light paths. The original single-color API and its compiled artifact identities remain available. Neither API dispatches a device or traces scene geometry.
+
+### Prepare three planes
+
+Build a [`SvgfInput`](lobe_guides.blood) with one row-major `LobeSample` per pixel in each plane, an unfiltered RGB emission plane, a `DenoiseFrame` and a `HistoryKey`. Store linear demodulated RGB and its luminance moments (mean and mean square) before applying the RGB modulation. Use zero radiance, moments and modulation for an inactive path, with valid guides and absent motion.
+
+| Plane | Guide and motion | Modulation |
+| --- | --- | --- |
+| Diffuse | Primary hit, depth, shading normal and surface motion | Diffuse albedo |
+| Reflection | Virtual reflected point, reflected segment length, reflected hit normal, reflected motion and GGX alpha | Specular environment BRDF |
+| Transmission | Apparent refracted point, transmitted segment length, transmitted hit normal, refracted motion, alpha and IOR | Transmission tint |
+
+Use a shared local world origin, a stable primary `surface_id` and the path's `object_id`. Positions and distances use scene units. Normals must be finite and nonzero. Alpha and modulation channels are in [0, 1]. IOR must be positive and finite. The same color and moment bounds apply as for `DenoiseAov`.
+
+For each frame, supply the solved interface point, local normal and corresponding secondary target to `reflection_hit` or `refraction_hit`. Reflection mirrors the target in the tangent plane. A curved receiver requires a fresh point and normal at each glint. Refraction inverts Snell's law for one interface with an observer-facing normal and the transmitted-to-incident index ratio. An impossible path fails validation. For multi-interface paths, supply the renderer's solved apparent `HitPoint` and path length directly.
+
+Call `current.motion(previous, frame, view_projection, previous_view_projection, footprint)` on the two corresponding hits. The helper projects in f64 before converting previous minus current displacement to pixels. The footprint is the previous hit's world-space distance per pixel. Supply `.None` if correspondence is unknown. A stationary mirror can have large nonzero reflected motion. Never substitute its primary motion for missing secondary motion.
+
+### Reproject, filter and composite
+
+Pass `.None` for the first frame and `.Some(result.history)` for the next. [`svgf_temporal`](reprojection.blood) applies the existing history key rules, then validates each bilinear corner independently against receiver, hit identity, predicted previous depth and position, normal, alpha and transmission IOR. It renormalizes valid corners with at least 25% combined support. Sharp paths have smaller depth, angle and parallax tolerances. The effective count caps at 64 for diffuse and `4 + floor(60 * alpha)` for secondary paths.
+
+The 3 by 3 same-path neighborhood bounds history independently per RGB channel using two standard deviations, a luminance variance floor and the center sample. Isolated noisy fireflies require disagreement with valid history and at least three neighbors. Sharp secondary paths bypass this current-sample suppression. History retains the temporal estimates and their own moments before spatial filtering.
+
+The [wavelet filter](spatial.blood) runs five normalized binomial passes at strides 1, 2, 4, 8 and 16. It propagates variance with squared normalized weights. Depth, normal, luminance, roughness and IOR differences reduce cross-edge weights. A secondary path with alpha below 0.03 bypasses filtering. Wider lobes admit larger strides. Zero variance also bypasses the filter, so single-sample callers need a variance estimate in the second moment to filter a first frame.
+
+The final linear RGB is `albedo * diffuse + environment_brdf * reflection + tint * transmission + emission`. The bound is four times `DENOISE_MAX_COLOR`. The caller owns the material's energy partition. No exposure or tone mapping is applied.
+
+### GPU contract
+
+[`svgf_plan`](gpu/svgf_plan.blood) validates the same inputs and encodes the history decision on the host. [`svgf_source`](gpu/shader.blood) emits HLSL or Slang. Use `stage.svgf_entry()` with `gpu_denoise_compile_args`. The temporal and spatial grids have three z planes in diffuse, reflection, transmission order. Resolve has one. All groups are 8 by 8 by 1. Bind the 32-byte header at b0 and insert a write-to-read dependency between dispatches.
+
+| Entry | Reads | Writes |
+| --- | --- | --- |
+| `flokiSvgfTemporal` | t1 AOV, t2 previous history | u4 A, u5 next history |
+| `flokiSvgfSpatial` | t1 AOV, t3 current scratch | u4 opposite scratch, alternating A and B |
+| `flokiSvgfResolve` | t1 AOV, t3 B, t6 emission | u4 composite |
+
+The [little-endian records](gpu/records.blood) use 112 bytes per lobe for AOVs, 80 for history and 16 for RGB plus variance scratch. Emission and composite use 16 bytes per pixel. `SvgfPlan.decode` accepts separate composite and temporal readbacks, checks the uploaded guides and returns a `SvgfResult`. Keep the origin close enough for f32 guides to resolve subpixel differences.
+
+For offline Metal compilation, translate each Slang entry separately with `-stage compute -fp-mode precise -target metal` and build a separate library per entry. Slang can emit shared helper symbols that collide if separately translated objects are linked together. The package has no native MSL dialect. Offline compilation and ABI checks do not establish device parity or renderer integration.
+
+### Regression fixtures
+
+Run `blood --frozen test pkg/denoise --engine native`. The [SVGF-v2 tests](svgf_v2_tests.blood) move a four-pixel emissive stripe four pixels per frame across eight frames on a uniform secondary plane. They measure residual energy in the previous stripe divided by its original energy, check exact lit and dark values, and require accepted history on the moving target. Controls use a stationary running average and the same filter with primary motion. A seeded 32 by 32 noisy plate checks at least fourfold variance reduction at alpha 0.45, alongside an exact step edge at alpha 0.01.
+
+## Single-color exports
 
 - **`aov.blood`:** `DenoiseFrame` (width, height, sample count, schema), `DenoiseAov` (linear HDR `color` plus optional `albedo`, `normal`, `depth`, `motion`, `variance`, and `moments`), `DenoiseMoments`, `DenoiseIssueKind`, `DenoiseIssue`, and the bounds `DENOISE_SCHEMA`, `DENOISE_MAX_EXTENT`, `DENOISE_MAX_PIXELS`, `DENOISE_MAX_SAMPLES`, `DENOISE_MAX_COLOR`, `DENOISE_MAX_VARIANCE`, `DENOISE_MAX_DEPTH`, `DENOISE_MAX_MOTION`. `DenoiseFrame.validate`, `DenoiseAov.validate`, and `DenoiseAov.check` reject schema, extent, sample, layout, value, and ambiguous variance issues. `DenoiseFrame.pixel_count`, `moment_variance`, and `DenoiseAov.variance_at` derive per-pixel luminance variance from explicit variance or moments.
 - **`history.blood`:** `HistoryKey` with cut, view, epoch, frame, 240 Hz tick, scene digest, light digest, and shutter stratum; `HistoryReset` reasons; `HistoryDecision`; `HISTORY_SHUTTER_STRATA`; `HistoryKey.validate` and `history_decide`. Comparison order is first frame, invalid reprojection (disocclusion-like), cut, view, epoch, scene or light digest, shutter stratum, consecutive frame, and tick advance within one 240 Hz window.
@@ -97,7 +145,7 @@ let resolved = floki_denoise.resolve_denoise(input, previous_history, floki_deno
 // resolved.digest pins deterministic replay, resolved.spatial and resolved.temporal hold diagnostics.
 ```
 
-## Limits
+## Single-color limits
 
 - The CPU reference is verified in tests; the GPU shader, dispatch plan, readback decode, FrameGraph chain and pinned DXIL artifacts are offline contracts only. Device dispatch, readback parity and a hardware receipt on the RTX 4070 Ti remain unproven.
 - No albedo demodulation or remodulation, no specular guide, no temporal jitter, and no motion-vector dilation or closest-depth disambiguation. Guide validation samples the nearest previous pixel, so thin geometry and sub-pixel motion rely on the caller's motion vectors.

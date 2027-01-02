@@ -1,0 +1,245 @@
+namespace floki_gpu
+
+priv const OPTICS_WHITE: [f64; 3] = [1.0, 1.0, 1.0]
+pub const OPENPBR_ANGLES: u64 = 1025
+
+/// Isotropic local closure. All colors are linear AP1 reflectances.
+/// Weights, colors and roughnesses are in [0,1]. Thickness in nm.
+/// Transmission uses the thin-wall convention, subsurface is the local
+/// diffuse exit term supplied separately for spatial transport.
+pub struct OpenPbrMaterial {
+    pub base_weight: f64 = 1.0
+    pub base_color: [f64; 3] = [0.8, 0.8, 0.8]
+    pub base_metalness: f64 = 0.0
+    pub base_diffuse_roughness: f64 = 0.0
+    pub specular_weight: f64 = 1.0
+    pub specular_color: [f64; 3] = OPTICS_WHITE
+    pub specular_roughness: f64 = 0.3
+    pub specular_ior: f64 = 1.5
+    pub thin_film_weight: f64 = 0.0
+    pub thin_film_ior: f64 = 1.38
+    pub thin_film_thickness_nm: f64 = 0.0
+    pub transmission_weight: f64 = 0.0
+    pub transmission_color: [f64; 3] = OPTICS_WHITE
+    pub subsurface_weight: f64 = 0.0
+    pub subsurface_color: [f64; 3] = OPTICS_WHITE
+    pub coat_weight: f64 = 0.0
+    pub coat_ior: f64 = 1.6
+    pub coat_roughness: f64 = 0.1
+    pub coat_color: [f64; 3] = OPTICS_WHITE
+    pub coat_darkening: f64 = 1.0
+    pub fuzz_weight: f64 = 0.0
+    pub fuzz_roughness: f64 = 0.5
+    pub fuzz_color: [f64; 3] = OPTICS_WHITE
+}
+
+@derive(Copy)
+pub struct OpenPbrEval {
+    pub value: [f64; 3]
+    pub subsurface: [f64; 3]
+    pub pdf: f64
+}
+
+pub struct OpenPbrSample {
+    pub wi: [f64; 3]
+    pub scattering: OpenPbrEval
+}
+
+pub struct OpenPbr {
+    priv material: OpenPbrMaterial
+    priv angular: Vec<[f32; 4]>
+    priv coat_average: f64
+}
+
+priv fn optics_fraction(x: f64) -> bool { x >= 0.0 && x <= 1.0 }
+
+priv fn open_valid(m: OpenPbrMaterial) -> bool {
+    for w in [m.base_weight, m.base_metalness, m.base_diffuse_roughness, m.specular_weight,
+        m.specular_roughness, m.thin_film_weight, m.transmission_weight, m.subsurface_weight,
+        m.coat_weight, m.coat_roughness, m.coat_darkening, m.fuzz_weight, m.fuzz_roughness] {
+        if !optics_fraction(w) { return false }
+    }
+    for color in [m.base_color, m.specular_color, m.transmission_color,
+        m.subsurface_color, m.coat_color, m.fuzz_color] {
+        for v in color { if !optics_fraction(v) { return false } }
+    }
+    for ior in [m.specular_ior, m.coat_ior, m.thin_film_ior] {
+        if !(ior >= 1.0 && ior <= 3.0) { return false }
+    }
+    m.thin_film_thickness_nm >= 0.0 && m.thin_film_thickness_nm <= 10000.0
+}
+
+priv fn open_alpha(roughness: f64) -> f64 {
+    std.f64.max(GGX_MIN_ALPHA, roughness*roughness)
+}
+
+/// Bake exact spectral Fresnel once per material. The second row is the
+/// suffix maximum of each piecewise linear curve. For positive wi and wo,
+/// wi.h = |wi+wo|/2 >= sqrt((1-sin(theta_o))/2), also with i and o
+/// swapped. This gives a reciprocal upper bound on the reflected energy
+/// for layering even when interference makes Fresnel nonmonotone.
+pub fn OpenPbrMaterial.prepare(move m: OpenPbrMaterial) -> OpenPbr fails { floki_core.FlokiError } {
+    if !open_valid(m) { fail .Invalid { field: "optics.openpbr" } }
+    let table = Vec.with_capacity<[f32; 4]>(2*OPENPBR_ANGLES)
+    let coat = ThinFilm { n_base: m.coat_ior }
+    let base = ThinFilm { n_base: m.specular_ior, ior_film: m.thin_film_ior,
+        thickness_nm: if m.thin_film_weight > 0.0 { m.thin_film_thickness_nm } else { 0.0 } }
+    let average = 0.0
+    for j in 0..OPENPBR_ANGLES {
+        let mu = j.to_f64()/(OPENPBR_ANGLES-1).to_f64()
+        let bare = ThinFilm { n_base: m.specular_ior }.reflectance(mu, 550.0).unpolarized()
+        let rgb = base.acescg(mu)
+        let clear = coat.reflectance(mu, 550.0).unpolarized()
+        let row: [f32; 4] = [0.0, 0.0, 0.0, clear.to_f32()]
+        for k in 0..3 {
+            row[k] = (m.specular_weight*m.specular_color[k]*optics_lerp(bare, rgb[k], m.thin_film_weight)).to_f32()
+        }
+        table.push(row)
+        average += mu*clear*(if j+1 == OPENPBR_ANGLES { 1.0 } else { 2.0 })
+    }
+    let envelope: [f32; 4] = [0.0; 4]
+    for j in 0..OPENPBR_ANGLES {
+        let row = table[OPENPBR_ANGLES-1-j]
+        for k in 0..4 { envelope[k] = std.f32.max(envelope[k], row[k]) }
+        table.push(envelope)
+    }
+    OpenPbr { material: move m, angular: move table, coat_average: average/(OPENPBR_ANGLES-1).to_f64() }
+}
+
+pub fn OpenPbr.angles(surface: OpenPbr) -> [[f32; 4]] { surface.angular.view_of() }
+
+priv fn open_fresnel(surface: OpenPbr, mu: f64) -> [f64; 4] {
+    let x = std.f64.min(1.0, mu)*(OPENPBR_ANGLES-1).to_f64()
+    let j = std.num.min(OPENPBR_ANGLES-2, x.to_u64())
+    let f: [f64; 4] = [0.0; 4]
+    for k in 0..4 {
+        f[k] = optics_lerp(surface.angular[j][k].to_f64(), surface.angular[j+1][k].to_f64(), x-j.to_f64())
+    }
+    f
+}
+
+priv fn open_reserve(surface: OpenPbr, mu: f64) -> [f32; 4] {
+    let minimum = mu/std.f64.sqrt(2.0*(1.0+optics_sine(mu)))
+    surface.angular[2*OPENPBR_ANGLES-1-(minimum*(OPENPBR_ANGLES-1).to_f64()).to_u64()]
+}
+
+// Use the exact complex Fresnel curve of a conductor with n=1 and k
+// inferred from normal reflectance. White is the perfect reflector limit.
+priv fn optics_metal(mu: f64, f0: f64) -> f64 {
+    if f0 == 1.0 { return 1.0 }
+    let k = 2.0*std.f64.sqrt(f0/(1.0-f0))
+    ThinFilm { n_base: 1.0, k_base: k }.reflectance(mu, 550.0).unpolarized()
+}
+
+priv fn eon_energy(mu: f64, a: f64, b: f64) -> f64 {
+    let s = optics_sine(mu)
+    // (1-s³)/mu = mu (1+s+s²)/(1+s), including the grazing limit.
+    let g = s*(std.f64.acos(mu)-s*mu)+(2.0/3.0)*s*(mu*(1.0+s+s*s)/(1.0+s)-1.0)
+    a+b*g/std.f64.PI
+}
+
+priv fn optics_diffuse(i: f64, o: f64, tangent: f64, sigma: f64, color: f64) -> f64 {
+    let a = 1.0/(1.0+(0.5-2.0/(3.0*std.f64.PI))*sigma)
+    let b = sigma*a
+    let mean = a+(2.0/3.0-28.0/(15.0*std.f64.PI))*b
+    let s = if tangent > 0.0 { tangent/std.f64.max(i, o) } else { tangent }
+    color*(a+b*s)/std.f64.PI +
+        ggx_kulla_conty(eon_energy(i, a, b), eon_energy(o, a, b), mean, color)
+}
+
+// Zeltner et al., Practical Multiple-Scattering Sheen Using LTCs.
+// Published analytic fit evaluated in the projected view frame.
+priv fn optics_fuzz(mu: f64, roughness: f64) -> (f64, f64, f64) {
+    let y = std.f64.max(0.01, roughness)
+    let width = y*(0.0206607+1.58491*y)/(0.0379424+y*(1.32227+y))
+    let center = y*(-0.193854+y*(-1.14885+y*(1.7932-0.95943*y*y)))/(0.046391+y)
+    let offset = y*(0.000654023+(-0.0207818+0.119681*y)*y)/(1.26264+y*(-1.92021+y))
+    let energy = std.f64.exp(-0.5*optics_square((mu-center)/width))/(width*std.f64.sqrt(std.f64.TAU))+offset
+    let a = (2.58126*mu+0.813703*y)*y/(1.0+0.310327*mu*mu+2.60994*mu*y)
+    let b = std.f64.sqrt(1.0-mu)*(y-1.0)*y*y*y/(0.0000254053+1.71228*mu-1.71506*mu*y+1.34174*y*y)
+    (std.f64.clamp(energy, 0.0, 1.0), a, b)
+}
+
+priv fn optics_ltc(i: f64, o: f64, tangent: f64, roughness: f64) -> (f64, f64) {
+    let (energy, a, b) = optics_fuzz(o, roughness)
+    let x = if o < 1.0 { tangent/optics_sine(o) } else { 0.0 }
+    let norm = a*a*(1.0-i*i)+2.0*a*b*i*x+(1.0+b*b)*i*i
+    (energy, optics_square(a/norm)/std.f64.PI)
+}
+
+// Symmetrizing the gain by its smaller value preserves the directional
+// Turquin bound in both transport directions, including colored metals.
+priv fn open_interface(lut: GgxLut, wi: [f64; 3], wo: [f64; 3], roughness: f64) -> (f64, f64, f64) {
+    let alpha = open_alpha(roughness)
+    let ei = lut.directional(wi[2], alpha)
+    let eo = lut.directional(wo[2], alpha)
+    let single = ggx_single(wi, wo, alpha)
+    (single, std.f64.max(ei, eo), single+ggx_kulla_conty(ei, eo, lut.average(alpha), 1.0))
+}
+
+priv fn coat_filter(surface: OpenPbr, i: f64, o: f64, k: u64) -> f64 {
+    let m: view OpenPbrMaterial = surface.material
+    let n = m.coat_ior
+    let path = n/std.f64.sqrt(n*n-1.0+i*i)+n/std.f64.sqrt(n*n-1.0+o*o)
+    let absorption = std.f64.pow(m.coat_color[k], path)
+    let internal = 1.0-(1.0-surface.coat_average)/(n*n)
+    let albedo = m.base_weight*m.base_color[k]
+    let dark = (1.0-internal)/(1.0-internal*albedo)
+    absorption*optics_lerp(1.0, dark, m.coat_darkening)
+}
+
+pub fn OpenPbr.evaluate(surface: OpenPbr, lut: GgxLut, wi: [f64; 3], wo: [f64; 3]) -> OpenPbrEval {
+    let out = OpenPbrEval { value: [0.0; 3], subsurface: [0.0; 3], pdf: 0.0 }
+    let i = std.f64.abs(wi[2])
+    let o = wo[2]
+    if i == 0.0 || o <= 0.0 { return out }
+    let m: view OpenPbrMaterial = surface.material
+    let back = wi[2] < 0.0
+    let incoming = [wi[0], wi[1], i]
+    let half = optics_unit([wi[0]+wo[0], wi[1]+wo[1], i+o])
+    let mu = std.f64.clamp(optics_dot(half, wo), 0.0, 1.0)
+    let tangent = wi[0]*wo[0]+wi[1]*wo[1]
+    // At a lossless thin wall each scattering order exits on one of
+    // two sides. Split the whole reciprocal lobe by F and 1-F.
+    let (base, energy, lossless) = open_interface(lut, incoming, wo, m.specular_roughness)
+    let (coat, clear_energy, _) = open_interface(lut, incoming, wo, m.coat_roughness)
+    let fresnel = open_fresnel(surface, mu)
+    let peak = open_reserve(surface, std.f64.min(i, o))
+    let normal = surface.angular[OPENPBR_ANGLES-1]
+    let (fo, ltc) = optics_ltc(i, o, tangent, m.fuzz_roughness)
+    let (fi, reverse) = optics_ltc(o, i, tangent, m.fuzz_roughness)
+    let sheen = std.f64.min(fo*ltc, fi*reverse)
+    let through = 1.0-m.fuzz_weight*std.f64.max(fi, fo)
+    let reflected = coat*fresnel[3]*ggx_turquin(clear_energy, normal[3].to_f64())
+    for k in 0..3 {
+        let f = fresnel[k]
+        let gloss = base*ggx_turquin(energy, normal[k].to_f64())
+        let pass = 1.0-peak[k].to_f64()
+        let dielectric = (1.0-f)*lossless*m.transmission_weight*m.transmission_color[k]
+        let subsurface = 0.0
+        let metal = 0.0
+        if !back {
+            let kd = pass*m.base_weight*(1.0-m.transmission_weight)
+            let diffuse = optics_diffuse(i, o, tangent, m.base_diffuse_roughness, m.base_color[k])
+            subsurface = kd*m.subsurface_weight*m.subsurface_color[k]/std.f64.PI
+            dielectric = f*optics_lerp(gloss, lossless, m.transmission_weight) +
+                kd*(1.0-m.subsurface_weight)*diffuse + subsurface
+            let f0 = m.base_weight*m.base_color[k]
+            if f0 == 1.0 {
+                // In the lossless limit use the reciprocal missing-energy
+                // lobe. The smaller of two Turquin gains alone can underfill
+                // the furnace when E(i) and E(o) differ substantially.
+                metal = m.specular_weight*lossless
+            } else {
+                metal = m.specular_weight*base*optics_metal(mu, f0)*ggx_turquin(energy, f0)
+            }
+        }
+        let filter = optics_lerp(1.0, (1.0-peak[3].to_f64())*coat_filter(surface, i, o, k), m.coat_weight)
+        let lower = filter*optics_lerp(dielectric, metal, m.base_metalness)
+        out.value[k] = through*(lower+(if back { 0.0 } else { m.coat_weight*reflected }))
+        if !back { out.value[k] += m.fuzz_weight*m.fuzz_color[k]*sheen }
+        out.subsurface[k] = through*filter*(1.0-m.base_metalness)*subsurface
+    }
+    out.pdf = surface.pdf(wi, wo)
+    out
+}

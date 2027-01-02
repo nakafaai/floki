@@ -1,0 +1,184 @@
+namespace floki_gpu.integrator
+
+@derive(Copy, Eq)
+pub enum Language { Hlsl, Metal }
+
+priv fn preamble(metal: bool) -> str {
+    if metal {
+        return """
+        #include <metal_stdlib>
+        #include <metal_raytracing>
+        using namespace metal;
+        using namespace metal::raytracing;
+        #define SYNC_GROUP() threadgroup_barrier(mem_flags::mem_threadgroup)
+        #define COUNT_BITS popcount
+        #define SCENE instance_acceleration_structure
+        """
+    }
+    """
+    #define SYNC_GROUP() GroupMemoryBarrierWithGroupSync()
+    #define COUNT_BITS countbits
+    #define SCENE RaytracingAccelerationStructure
+    """
+}
+
+// Use scalar structured-buffer members, including individual XYZ and
+// UV components. Neither Metal's float3 alignment nor cbuffer packing
+// applies to these records.
+priv fn declarations() -> str {
+    """
+    struct Frame {
+        uint width, height, seed, taps;
+        uint lights, rays, shift, reserved;
+    };
+    struct SerRayKey { uint low, high; };
+    struct SerFeatures { uint material, bsdf, lobe, roughness; float dx, dy, dz; uint cellAndHit; };
+    struct DiReservoir {
+        uint lightIdx;
+        float u, v, weightSum, targetPdf;
+        uint mCount;
+        float finalWeight;
+        uint age;
+    };
+    struct GiReservoir {
+        float vx, vy, vz;
+        uint normalOct;
+        float sx, sy, sz, nx, ny, nz, red, green, blue, weightSum;
+        uint mCount;
+        float finalWeight;
+    };
+    struct Surface { float x, y, z, depth, nx, ny, nz; uint tag; };
+    struct Emitter {
+        float x, y, z, power;
+        float ax, ay, az, reservedA;
+        float bx, by, bz, reservedB;
+    };
+    """
+}
+
+priv fn resources(metal: bool) -> str {
+    if metal {
+        return """
+        static_assert(sizeof(SerRayKey) == ${std.mem.size_of<SerRayKey>()}, "SER stride");
+        static_assert(sizeof(DiReservoir) == ${std.mem.size_of<DiReservoir>()}, "DI stride");
+        static_assert(sizeof(GiReservoir) == ${std.mem.size_of<GiReservoir>()}, "GI stride");
+        static_assert(sizeof(Surface) == ${std.mem.size_of<Surface>()}, "surface stride");
+        """
+    }
+    """
+    ConstantBuffer<Frame> frame : register(b0);
+    ${radix_resources()}
+    SCENE scene : register(t2);
+    StructuredBuffer<Surface> receivers : register(t3);
+    StructuredBuffer<Surface> origins : register(t4);
+    StructuredBuffer<float2> motion : register(t5);
+    StructuredBuffer<Emitter> emitters : register(t6);
+    StructuredBuffer<DiReservoir> diLocal : register(t7);
+    StructuredBuffer<DiReservoir> diSources : register(t8);
+    StructuredBuffer<GiReservoir> giLocal : register(t9);
+    StructuredBuffer<GiReservoir> giSources : register(t10);
+    RWStructuredBuffer<DiReservoir> diOutput : register(u2);
+    RWStructuredBuffer<GiReservoir> giOutput : register(u3);
+    """
+}
+
+priv fn visibility(metal: bool) -> str {
+    let query = if metal {
+        """
+        ray segment(p, axis, epsilon, distanceToHit - epsilon);
+        intersector<triangle_data, instancing> tracer;
+        tracer.assume_geometry_type(geometry_type::triangle);
+        tracer.force_opacity(forced_opacity::opaque);
+        tracer.accept_any_intersection(true);
+        auto hit = tracer.intersect(segment, sceneData, 255u);
+        return hit.type == intersection_type::none;
+        """
+    } else {
+        """
+        RayDesc segment;
+        segment.Origin = p;
+        segment.Direction = axis;
+        segment.TMin = epsilon;
+        segment.TMax = distanceToHit - epsilon;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
+            RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+        query.TraceRayInline(sceneData, RAY_FLAG_NONE, 255u, segment);
+        while (query.Proceed()) {}
+        return query.CommittedStatus() == COMMITTED_NOTHING;
+        """
+    }
+    """
+    bool visible(SCENE sceneData, float3 p, float3 delta) {
+        float distanceToHit = length(delta);
+        float3 scale = max(abs(p), abs(p + delta));
+        float epsilon = max(1e-6f, 4.76837158e-7f * max(scale.x, max(scale.y, scale.z)));
+        if (!(distanceToHit > 2.0f * epsilon) || !isfinite(distanceToHit)) return false;
+        float3 axis = delta / distanceToHit;
+        $query
+    }
+    """
+}
+
+priv fn lighting_functions() -> str {
+    """
+    float3 positionOf(Surface s) { return float3(s.x, s.y, s.z); }
+    float3 normalOf(Surface s) { return float3(s.nx, s.ny, s.nz); }
+    float3 endpoint(GiReservoir g) { return float3(g.sx, g.sy, g.sz); }
+    float positiveValue(float x) { return x > 0.0f && isfinite(x) ? x : 0.0f; }
+
+    float directTarget(SCENE sceneData, Surface s, DiReservoir d, Emitter e) {
+        float3 a = float3(e.ax, e.ay, e.az);
+        float3 b = float3(e.bx, e.by, e.bz);
+        float3 area = cross(a, b);
+        float3 origin = positionOf(s);
+        float3 delta = float3(e.x, e.y, e.z) + a * d.u + b * d.v - origin;
+        float squared = dot(delta, delta);
+        if (!(squared > 0.0f)) return 0.0f;
+        float3 axis = delta / sqrt(squared);
+        float projected = dot(area, area) == 0.0f ? 1.0f : max(dot(area, -axis), 0.0f);
+        float value = positiveValue(e.power * projected * dot(normalOf(s), axis) / (3.14159265f * squared));
+        if (value == 0.0f) return 0.0f;
+        return visible(sceneData, origin, delta) ? value : 0.0f;
+    }
+
+    float indirectTarget(SCENE sceneData, Surface s, GiReservoir g) {
+        float3 p = positionOf(s);
+        float3 delta = endpoint(g) - p;
+        if (!(dot(delta, delta) > 0.0f)) return 0.0f;
+        float lum = dot(float3(g.red, g.green, g.blue), float3(0.2126f, 0.7152f, 0.0722f));
+        float value = positiveValue(lum * dot(normalOf(s), normalize(delta)) / 3.14159265f);
+        if (value == 0.0f) return 0.0f;
+        return visible(sceneData, p, delta) ? value : 0.0f;
+    }
+
+    float geometryTerm(float3 surfacePoint, GiReservoir g) {
+        float3 delta = surfacePoint - endpoint(g);
+        float d2 = dot(delta, delta);
+        if (!(d2 > 1e-12f) || !isfinite(d2)) return 0.0f;
+        float cosine = abs(dot(delta, float3(g.nx, g.ny, g.nz))) / sqrt(d2);
+        return cosine > 1e-6f ? positiveValue(cosine / d2) : 0.0f;
+    }
+
+    float jacobian(float3 q, float3 r, GiReservoir g) {
+        float source = geometryTerm(q, g);
+        if (source <= 0.0f) return 0.0f;
+        float j = geometryTerm(r, g) / source;
+        return j >= 0.03125f && j <= 32.0f ? j : 0.0f;
+    }
+    """
+}
+
+/// Portable compute pipeline. Compile individual entry points with
+/// cs_6_6 or metal3.1. The optional ray-generation library is separate.
+pub fn shaders(language: Language) -> str {
+    let metal = language == .Metal
+    let source = preamble(metal)
+    for part in [declarations(), resources(metal), encode_kernel(metal), radix_pass(metal, .Histogram), radix_prefix(metal),
+        radix_pass(metal, .Scatter), visibility(metal), lighting_functions(), sampling_functions(metal),
+        initial_kernel(metal), reuse_kernel(metal, .Direct, .Temporal), reuse_kernel(metal, .Direct, .Spatial),
+        reuse_kernel(metal, .Indirect, .Temporal), reuse_kernel(metal, .Indirect, .Spatial)] {
+        source.push("\n")
+        source.push(part)
+    }
+    source
+}

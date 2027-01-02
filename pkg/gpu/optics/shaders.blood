@@ -1,0 +1,160 @@
+namespace floki_gpu
+
+@derive(Copy, Eq)
+pub enum OpticsLanguage { Slang, Metal }
+
+/// Eight consecutive float4 lanes. Fresnel tint and film parameters are
+/// already baked into OpenPbr.angles. No platform-dependent float3 stride.
+pub struct OpticsMaterial {
+    pub base: [f32; 4]
+    pub split: [f32; 4]
+    pub glass: [f32; 4]
+    pub bulk: [f32; 4]
+    pub coat: [f32; 4]
+    pub optics: [f32; 4]
+    pub fuzz: [f32; 4]
+    pub fiber: [f32; 4]
+}
+
+priv fn optics_lane(color: [f64; 3], value: f64) -> [f32; 4] {
+    [color[0].to_f32(), color[1].to_f32(), color[2].to_f32(), value.to_f32()]
+}
+
+pub fn OpenPbr.upload(surface: OpenPbr) -> OpticsMaterial {
+    let m: view OpenPbrMaterial = surface.material
+    OpticsMaterial {
+        base: optics_lane(m.base_color, m.base_weight),
+        split: optics_lane([m.base_metalness, m.base_diffuse_roughness, m.specular_roughness], m.transmission_weight),
+        glass: optics_lane(m.transmission_color, m.subsurface_weight),
+        bulk: optics_lane(m.subsurface_color, m.coat_weight),
+        coat: optics_lane(m.coat_color, m.coat_darkening),
+        optics: optics_lane([m.coat_ior, m.coat_roughness, surface.coat_average], m.specular_weight),
+        fuzz: optics_lane(m.fuzz_color, m.fuzz_weight),
+        fiber: [m.fuzz_roughness.to_f32(), 0.0, 0.0, 0.0],
+    }
+}
+
+/// Buffer of signed AP1 quadrature weights, with wavelength in lane w.
+pub fn airy_observer() -> Vec<[f32; 4]> {
+    let table = Vec.with_capacity<[f32; 4]>(401)
+    for j in 0..401 { table.push(optics_lane(AIRY_WEIGHTS[j], (380+j).to_f64())) }
+    table
+}
+
+/// Inject the library before the caller's entry point. Buffers and RNG
+/// state belong to that entry point. No fixed registers or device globals.
+pub fn optics_shader(language: OpticsLanguage) -> str {
+    let code = match language {
+        .Metal => """
+        #include <metal_stdlib>
+        using namespace metal;
+        #define OP_BUFFER(T) device const T*
+        #define OP_INOUT(T) thread T&
+        #define OP_MIX mix
+        """,
+        .Slang => """
+        #define OP_BUFFER(T) StructuredBuffer<T>
+        #define OP_INOUT(T) inout T
+        #define OP_MIX lerp
+        """,
+    }
+    code.push("\n#define OP_SIDE ${GGX_SIDE}u\n#define OP_ANGLES ${OPENPBR_ANGLES}u\n")
+    code.push("#define OP_ALPHA ${GGX_MIN_ALPHA}f\n#define OP_BANDS ${AIRY_WEIGHTS.len()}u\n")
+    code.push(optics_microfacet_program())
+    code.push("\n")
+    code.push(optics_spectral_program())
+    code.push("\n")
+    code.push(optics_volume_program())
+    code.push("\n")
+    code.push(optics_surface_program())
+    code.push("\n#undef OP_SIDE\n#undef OP_ANGLES\n#undef OP_ALPHA\n#undef OP_BANDS\n")
+    code.push("#undef OP_BUFFER\n#undef OP_INOUT\n#undef OP_MIX\n#undef OP_PI\n")
+    code
+}
+
+priv fn optics_microfacet_program() -> str {
+    """
+    #define OP_PI 3.14159265358979323846f
+    float opSqr(float x) { return x*x; }
+    float opSine(float x) { return sqrt(max(0.0f,1.0f-x*x)); }
+    float opAlpha(float roughness) { return max(OP_ALPHA,roughness*roughness); }
+    float opAxis(float x) { return float(OP_SIDE-1u)*pow(saturate(x),1.0f/3.0f); }
+    float2 opEnergy(OP_BUFFER(float) lut, float mu, float a) {
+        float2 p=float2(opAxis(mu),opAxis((a-OP_ALPHA)/(1.0f-OP_ALPHA)));
+        uint2 ij=min(uint2(p),uint2(OP_SIDE-2u,OP_SIDE-2u));
+        float2 t=p-float2(ij);
+        uint j=ij.y*OP_SIDE+ij.x;
+        uint k=OP_SIDE*OP_SIDE+ij.y;
+        float lo=OP_MIX(lut[j],lut[j+1u],t.x);
+        float hi=OP_MIX(lut[j+OP_SIDE],lut[j+OP_SIDE+1u],t.x);
+        return float2(OP_MIX(lo,hi,t.y),OP_MIX(lut[k],lut[k+1u],t.y));
+    }
+    float opTurquin(float e, float f0) { return 1.0f+f0*(1.0f-e)/e; }
+    float opKullaConty(float i, float o, float mean, float f) {
+        if (mean>=1.0f || f==0.0f) return 0.0f;
+        return f*f*mean*(1.0f-i)*(1.0f-o)/((1.0f-f*(1.0f-mean))*OP_PI*(1.0f-mean));
+    }
+    float opRoot(float mu, float a) { return sqrt(a*a+(1.0f-a*a)*mu*mu); }
+    float3 opVndf(float3 wo, float a, float2 uv) {
+        float3 eye=normalize(float3(a*wo.xy,wo.z));
+        float r=length(eye.xy);
+        float2 axis=r>0.0f ? eye.xy/r : float2(1.0f,0.0f);
+        float angle=2.0f*OP_PI*uv.y;
+        float t=sqrt(uv.x)*cos(angle);
+        float b=OP_MIX(opSine(t),sqrt(uv.x)*sin(angle),0.5f*(1.0f+eye.z));
+        float z=sqrt(max(0.0f,1.0f-t*t-b*b));
+        float2 slope=(z*r-b*eye.z)*axis+t*float2(-axis.y,axis.x);
+        return normalize(float3(a*slope,max(0.0f,z*eye.z+b*r)));
+    }
+    float3 opInterface(OP_BUFFER(float) lut, float3 h, float i, float o, float a) {
+        float d=opSqr(a/(dot(h.xy,h.xy)+opSqr(a*h.z)))/OP_PI;
+        float2 ei=opEnergy(lut,i,a);
+        float eo=opEnergy(lut,o,a).x;
+        float single=d/(2.0f*(i*opRoot(o,a)+o*opRoot(i,a)));
+        return float3(single,max(ei.x,eo),single+opKullaConty(ei.x,eo,ei.y,1.0f));
+    }
+    """
+}
+
+priv fn optics_spectral_program() -> str {
+    """
+    float opPolar(float ext, float2 sub, float n2, float q2, float c, float t) {
+        float2 a=ext*float2(c+t*n2*sub.y,-t*n2*sub.x);
+        float2 b=c*sub-float2(0.0f,t*q2/n2);
+        float d=dot(a+b,a+b);
+        return d>0.0f ? saturate(dot(a-b,a-b)/d) : 0.0f;
+    }
+    // indices = exterior, film, substrate n, substrate k.
+    float2 opAiry(float4 indices, float mu, float depth) {
+        float incident=opSqr(indices.x*mu);
+        float n2=opSqr(indices.y);
+        float q2=(indices.y-indices.x)*(indices.y+indices.x)+incident;
+        float2 nk=float2(opSqr(indices.z)-opSqr(indices.w),2.0f*indices.z*indices.w);
+        float delta=(indices.z-indices.x)*(indices.z+indices.x)-opSqr(indices.w)+incident;
+        float norm=length(float2(delta,nk.y));
+        float2 sub=sqrt(0.5f*float2(norm+delta,norm-delta));
+        if (delta>=0.0f && sub.x>0.0f) sub.y=0.5f*nk.y/sub.x;
+        if (delta<0.0f) sub.x=0.5f*nk.y/sub.y;
+        float2 p=float2(dot(sub,nk),sub.y*nk.x-sub.x*nk.y)/dot(nk,nk);
+        float q=sqrt(abs(q2));
+        float c=1.0f, t=depth;
+        if (q2>0.0f) { c=cos(q*depth); t=sin(q*depth)/q; }
+        if (q2<0.0f) {
+            float x=q*depth;
+            float diff=x<0.0001f ? x*(1.0f-x) : 0.5f*(1.0f-exp(-2.0f*x));
+            c=1.0f-diff; t=diff/q;
+        }
+        return float2(opPolar(mu*indices.x,sub,1.0f,q2,c,t),
+                      opPolar(mu/indices.x,p,n2,q2,c,t));
+    }
+    float3 opAiryRgb(OP_BUFFER(float4) observer, float4 indices, float mu, float nm) {
+        float3 sum=float3(0.0f,0.0f,0.0f);
+        for (uint j=0u;j<OP_BANDS;++j) {
+            float4 w=observer[j];
+            float2 r=opAiry(indices,mu,2.0f*OP_PI*nm/w.w);
+            sum+=0.5f*(r.x+r.y)*w.xyz;
+        }
+        return saturate(sum);
+    }
+    """
+}
