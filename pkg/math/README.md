@@ -287,6 +287,16 @@ For an inclined axis and a unit measuring direction, pass the projected radial s
 
 [Curves and sampling](curves_sampling.blood) provide `CubicBezier3` (evaluation, tangent, de Casteljau subdivision, arc length), centripetal `CatmullRom3` evaluated around local knot origins with exact clamped interior endpoints, clamped uniform de Boor `BSpline3`, `BicubicBezierPatch` (`eval`, `partial_u`, `partial_v`, `normal`), 21-bit-per-axis 63-bit 3D Z-order coding (`MORTON3_MAX_COORD`, `MORTON3_MAX_CODE`, checked `morton3_encode_checked` / `morton3_decode_checked` / `morton3_from_unit_checked`, and truncating `morton3_encode` / `morton3_decode` / `morton3_from_unit`), strictly-below-one `halton` / `halton2d` / `halton3d`, and Joe-Kuo Gray-code Sobol (`SOBOL_MAX_DIMS`, checked `sobol_checked` / `sobol_scrambled_checked`, and wrapping `sobol` / `sobol_scrambled`).
 
+## Generate a spatiotemporal rank mask
+
+Use [BlueNoise.generate](blue_noise.blood) offline with `BlueNoiseShape {}` for a 128 by 128 by 64 torus. Each extent must be a power of two from 1 through 256 and the product cannot exceed 1,048,576. The seed fixes the ordering. Each round fills one void per frame, minimizing the incremental pair energy among 48 candidates or all remaining pixels when fewer remain. An XY Gaussian (sigma 1.9, radius 6 on each axis) and a same-pixel temporal Gaussian (sigma 1.2, radius 4) contribute independently. The kernel rounds once to Q24 and updates at most 177 cells per voxel. The three flat arrays use eight payload bytes per voxel.
+
+Read `rank(x, y, frame)` for a wrapping 16-bit code or `sample` for its value in [0, 1). Use `pack(.Byte)` for R8 or `pack(.Word)` for little-endian R16. The tightly packed order is X, Y, frame from fastest to slowest. Generate a second mask with a different seed and call `pack_pair(other, .Byte)?` for RG8 or use `.Word` for RG16. Divide byte codes by 256 and words by 65536. For unit vectors, `rank_direction` decodes one angular rank and `rank_sphere` decodes an azimuth and height pair. Shift byte ranks left eight bits before either decode.
+
+`sobol_2d(index, seed)` gives two coordinates. `sobol_nd(index, seed, mut coordinates)?` writes one through ten coordinates into caller storage. Both use the same Gray-code directions and [Burley scramble](https://jcgt.org/published/0009/04/01/) as `sobol_scrambled`. Keep the seed fixed across a sample prefix.
+
+Run `blood --frozen test pkg/math/blue_noise_tests.blood --engine native --release --slowest 10` for the [spectral and sampling checks](blue_noise_tests.blood). The full-size test checks the heap budget, histograms, all 64 spatial spectra and all pixel time series. Its elapsed test time includes verification. The convergence check compares finite-sample RMS errors on the unit-square integral of x times y.
+
 ## Lie algebra, 3D PGA, and sparse CSR PCG
 
 [Lie algebra](lie.blood) provides `So3` (`hat`, `vee`, `exp`, `exp_mat3`, `log`, `log_mat3` with small-angle Taylor expansions and deterministic half-turn hemisphere tie-breaking) and `Se3` (`exp`, `log`, 6x6 `adjoint` / `AdjointSe3`, and sign-invariant left-invariant geodesic `interpolate`).
