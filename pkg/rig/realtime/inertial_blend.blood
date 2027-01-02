@@ -1,0 +1,372 @@
+/// Bollo (GDC 2018) single-precision quintic-polynomial inertialization for
+/// zero-allocation pose transitions and mid-blend interrupts without double clip evaluation.
+namespace floki_rig
+
+/// Scalar quintic polynomial `x(t) = a*t^5 + b*t^4 + c*t^3 + d*t^2 + v0*t + x0`
+/// satisfying `x(0) = x0`, `x'(0) = v0 <= 0`, and `x(T) = x'(T) = x''(T) = 0`
+/// with strict monotonic decay to zero over `[0, duration]`.
+@derive(Copy, Eq)
+pub struct ScalarQuintic {
+    pub a: f32 = 0.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 0.0
+    pub v0: f32 = 0.0
+    pub x0: f32 = 0.0
+    pub duration: f32 = 0.0
+    pub elapsed: f32 = 0.0
+}
+
+pub const ScalarQuintic.INACTIVE: ScalarQuintic = ScalarQuintic {}
+
+/// Build a monotonic Bollo quintic offset polynomial from initial displacement `x0 >= 0`,
+/// radial velocity `v0_raw`, and requested transition duration `duration_s`.
+pub fn ScalarQuintic.from_initial(x0: f32, v0_raw: f32, duration_s: f32) -> ScalarQuintic {
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(v0_raw) || !std.f32.is_finite(duration_s) ||
+        x0 <= 1e-6 || duration_s <= 1e-6 {
+        return ScalarQuintic.INACTIVE
+    }
+    // Clamp velocity away from the target so the offset never overshoots outward.
+    let v0 = if v0_raw > 0.0 { 0.0 } else { v0_raw }
+    let t1 = if v0 < -1e-6 {
+        std.f32.min(duration_s, -5.0 * x0 / v0)
+    } else {
+        duration_s
+    }
+    let dur = std.f32.max(t1, 1e-5)
+    let t2 = dur * dur
+    let t3 = t2 * dur
+    let t4 = t3 * dur
+    let t5 = t4 * dur
+    let a0 = (-8.0 * v0 * dur - 20.0 * x0) / t2
+    let a = -(a0 * t2 + 6.0 * v0 * dur + 12.0 * x0) / (2.0 * t5)
+    let b = (3.0 * a0 * t2 + 16.0 * v0 * dur + 30.0 * x0) / (2.0 * t4)
+    let c = -(3.0 * a0 * t2 + 12.0 * v0 * dur + 20.0 * x0) / (2.0 * t3)
+    let d = 0.5 * a0
+    ScalarQuintic { a, b, c, d, v0, x0, duration: dur, elapsed: 0.0 }
+}
+
+@inline
+pub fn ScalarQuintic.is_active(q: ScalarQuintic) -> bool {
+    q.duration > 0.0 && q.elapsed < q.duration
+}
+
+/// Evaluate `(value, derivative)` at `q.elapsed`.
+@inline
+pub fn ScalarQuintic.eval(q: ScalarQuintic) -> (f32, f32) {
+    if q.duration <= 0.0 || q.elapsed >= q.duration {
+        return (0.0, 0.0)
+    }
+    let t = q.elapsed
+    let val = ((((q.a * t + q.b) * t + q.c) * t + q.d) * t + q.v0) * t + q.x0
+    let vel = (((5.0 * q.a * t + 4.0 * q.b) * t + 3.0 * q.c) * t + 2.0 * q.d) * t + q.v0
+    (std.f32.max(val, 0.0), vel)
+}
+
+priv struct JointInertialChannel {
+    priv trans_dir: math.Vec3 = math.Vec3.ZERO
+    priv trans: ScalarQuintic = ScalarQuintic.INACTIVE
+    priv rot_axis: math.Vec3 = math.Vec3.Y
+    priv rot: ScalarQuintic = ScalarQuintic.INACTIVE
+    priv scale_dir: math.Vec3 = math.Vec3.ZERO
+    priv scale: ScalarQuintic = ScalarQuintic.INACTIVE
+}
+
+/// Pre-allocated per-joint Bollo inertializer updated in place on `AnimPoseBuffer`.
+/// Uses ping-pong pose history buffers (`hist_a` / `hist_b`) so each tick writes
+/// history in a single linear pass with zero redundant copies and zero heap allocation.
+pub struct InertialBlendState {
+    priv channels: Vec<JointInertialChannel>
+    priv hist_a: Vec<JointTransform32>
+    priv hist_b: Vec<JointTransform32>
+    priv latest_is_b: bool
+    priv prev_dt_s: f32
+    priv has_prev: bool
+    priv has_prev_prev: bool
+    priv active_count: u32
+}
+
+pub fn InertialBlendState.new(joint_count: u64) -> InertialBlendState fails { floki_core.FlokiError } {
+    if joint_count == 0u64 || joint_count > std.u16.MAX.to_u64() {
+        fail .Invalid { field: "inertial.joint_count" }
+    }
+    let blank = JointInertialChannel {}
+    InertialBlendState {
+        channels: Vec.filled<JointInertialChannel>(joint_count, blank),
+        hist_a: Vec.filled<JointTransform32>(joint_count, JointTransform32.IDENTITY),
+        hist_b: Vec.filled<JointTransform32>(joint_count, JointTransform32.IDENTITY),
+        latest_is_b: false,
+        prev_dt_s: 0.0,
+        has_prev: false,
+        has_prev_prev: false,
+        active_count: 0u32,
+    }
+}
+
+pub fn InertialBlendState.joint_count(state: InertialBlendState) -> u64 {
+    state.channels.len()
+}
+
+pub fn InertialBlendState.is_active(state: InertialBlendState) -> bool {
+    state.active_count > 0u32
+}
+
+pub fn InertialBlendState.reset(mut state: InertialBlendState) {
+    for i in 0u64..state.channels.len() {
+        state.channels[i] = JointInertialChannel {}
+        state.hist_a[i] = JointTransform32.IDENTITY
+        state.hist_b[i] = JointTransform32.IDENTITY
+    }
+    state.latest_is_b = false
+    state.prev_dt_s = 0.0
+    state.has_prev = false
+    state.has_prev_prev = false
+    state.active_count = 0u32
+}
+
+/// Record the latest evaluated local pose into ping-pong history (single-pass, zero alloc).
+pub fn InertialBlendState.record_pose(
+    mut state: InertialBlendState,
+    pose: [JointTransform32],
+    dt_s: f32,
+) -> () fails { floki_core.FlokiError } {
+    let n = state.channels.len()
+    if pose.len() != n || !std.f32.is_finite(dt_s) || dt_s < 0.0 {
+        fail .Invalid { field: "inertial.record" }
+    }
+    let write_b = if state.has_prev { !state.latest_is_b } else { false }
+    if write_b {
+        for i in 0u64..n { state.hist_b[i] = pose[i] }
+    } else {
+        for i in 0u64..n { state.hist_a[i] = pose[i] }
+    }
+    if state.has_prev {
+        state.has_prev_prev = true
+        state.prev_dt_s = dt_s
+    }
+    state.latest_is_b = write_b
+    state.has_prev = true
+}
+
+priv fn quat_to_axis_angle(q_in: math.Quat) -> (math.Vec3, f32) {
+    let q = q_in.normalize_or_identity().canon()
+    let v = math.Vec3.new(q.x, q.y, q.z)
+    let sin_half = v.length()
+    if sin_half <= 1e-6 {
+        return (math.Vec3.Y, 0.0)
+    }
+    let axis = v.scale(1.0 / sin_half)
+    let angle = 2.0 * std.f32.atan2(sin_half, q.w)
+    (axis, angle)
+}
+
+priv fn build_joint_channel(
+    prev: JointTransform32,
+    prev_prev: JointTransform32,
+    has_vel: bool,
+    inv_dt: f32,
+    target: JointTransform32,
+    duration_s: f32,
+) -> (JointInertialChannel, bool) {
+    // Translation offset and radial velocity projection.
+    let t_diff = prev.trans.sub(target.trans)
+    let t_mag = t_diff.length()
+    let trans_dir = math.Vec3.ZERO
+    let trans_q = ScalarQuintic.INACTIVE
+    if t_mag > 1e-6 {
+        trans_dir = t_diff.scale(1.0 / t_mag)
+        let v0 = if has_vel {
+            prev.trans.sub(prev_prev.trans).scale(inv_dt).dot(trans_dir)
+        } else {
+            0.0
+        }
+        trans_q = ScalarQuintic.from_initial(t_mag, v0, duration_s)
+    }
+
+    // Rotation offset quaternion `q_off = prev * target^-1` decomposed to axis + angle.
+    let q_prev = prev.rot.normalize_or_identity()
+    let q_target = target.rot.normalize_or_identity()
+    let q_off = q_prev.mul(q_target.conjugate()).canon()
+    let (rot_axis, rot_angle) = quat_to_axis_angle(q_off)
+    let rot_q = ScalarQuintic.INACTIVE
+    if rot_angle > 1e-6 {
+        let rv0 = if has_vel {
+            let q_step = q_prev.mul(prev_prev.rot.normalize_or_identity().conjugate()).canon()
+            let (step_axis, step_angle) = quat_to_axis_angle(q_step)
+            step_axis.scale(step_angle * inv_dt).dot(rot_axis)
+        } else {
+            0.0
+        }
+        rot_q = ScalarQuintic.from_initial(rot_angle, rv0, duration_s)
+    }
+
+    // Scale offset and radial velocity projection.
+    let s_diff = prev.scale.sub(target.scale)
+    let s_mag = s_diff.length()
+    let scale_dir = math.Vec3.ZERO
+    let scale_q = ScalarQuintic.INACTIVE
+    if s_mag > 1e-6 {
+        scale_dir = s_diff.scale(1.0 / s_mag)
+        let sv0 = if has_vel {
+            prev.scale.sub(prev_prev.scale).scale(inv_dt).dot(scale_dir)
+        } else {
+            0.0
+        }
+        scale_q = ScalarQuintic.from_initial(s_mag, sv0, duration_s)
+    }
+
+    let is_any_active = trans_q.is_active() || rot_q.is_active() || scale_q.is_active()
+    (
+        JointInertialChannel {
+            trans_dir,
+            trans: trans_q,
+            rot_axis,
+            rot: rot_q,
+            scale_dir,
+            scale: scale_q,
+        },
+        is_any_active,
+    )
+}
+
+/// Trigger a Bollo inertialization cut from explicit outgoing poses (`prev_local` and
+/// optional `prev_prev_local` separated by `prev_dt_s`) onto `target_local`.
+pub fn InertialBlendState.trigger_cut(
+    mut state: InertialBlendState,
+    prev_local: [JointTransform32],
+    prev_prev_local: [JointTransform32],
+    prev_dt_s: f32,
+    target_local: [JointTransform32],
+    blend_duration_s: f32,
+) -> () fails { floki_core.FlokiError } {
+    let n = state.channels.len()
+    if prev_local.len() != n || target_local.len() != n {
+        fail .Invalid { field: "inertial.cut_len" }
+    }
+    if !prev_prev_local.is_empty() && prev_prev_local.len() != n {
+        fail .Invalid { field: "inertial.prev_prev_len" }
+    }
+    if !std.f32.is_finite(blend_duration_s) || blend_duration_s < 0.0 ||
+        !std.f32.is_finite(prev_dt_s) || prev_dt_s < 0.0 {
+        fail .Invalid { field: "inertial.duration" }
+    }
+    let has_vel = !prev_prev_local.is_empty() && prev_dt_s > 1e-6
+    let inv_dt = if has_vel { 1.0 / prev_dt_s } else { 0.0 }
+    let active: u32 = 0u32
+    for i in 0u64..n {
+        let pp = if has_vel { prev_prev_local[i] } else { prev_local[i] }
+        let (ch, is_act) = build_joint_channel(prev_local[i], pp, has_vel, inv_dt, target_local[i], blend_duration_s)
+        state.channels[i] = ch
+        if is_act { active += 1u32 }
+        state.hist_a[i] = prev_local[i]
+        state.hist_b[i] = pp
+    }
+    state.latest_is_b = false
+    state.prev_dt_s = prev_dt_s
+    state.has_prev = true
+    state.has_prev_prev = has_vel
+    state.active_count = active
+}
+
+/// Trigger a Bollo inertialization cut using the internally tracked previous output poses.
+/// Supports rapid mid-blend interrupts seamlessly with zero heap allocations.
+pub fn InertialBlendState.trigger_cut_from_history(
+    mut state: InertialBlendState,
+    target_local: [JointTransform32],
+    blend_duration_s: f32,
+) -> () fails { floki_core.FlokiError } {
+    let n = state.channels.len()
+    if target_local.len() != n || !std.f32.is_finite(blend_duration_s) || blend_duration_s < 0.0 {
+        fail .Invalid { field: "inertial.cut_history" }
+    }
+    if !state.has_prev { return }
+    let has_vel = state.has_prev_prev && state.prev_dt_s > 1e-6
+    let inv_dt = if has_vel { 1.0 / state.prev_dt_s } else { 0.0 }
+    let active: u32 = 0u32
+    if state.latest_is_b {
+        for i in 0u64..n {
+            let prev = state.hist_b[i]
+            let pp = if has_vel { state.hist_a[i] } else { prev }
+            let (ch, is_act) = build_joint_channel(prev, pp, has_vel, inv_dt, target_local[i], blend_duration_s)
+            state.channels[i] = ch
+            if is_act { active += 1u32 }
+        }
+    } else {
+        for i in 0u64..n {
+            let prev = state.hist_a[i]
+            let pp = if has_vel { state.hist_b[i] } else { prev }
+            let (ch, is_act) = build_joint_channel(prev, pp, has_vel, inv_dt, target_local[i], blend_duration_s)
+            state.channels[i] = ch
+            if is_act { active += 1u32 }
+        }
+    }
+    state.active_count = active
+}
+
+/// Advance all inertialization offsets by `dt_s`, apply them in place onto `local_pose`,
+/// and write the resulting pose into the ping-pong history buffer in one single pass (zero alloc).
+pub fn InertialBlendState.advance_and_apply(
+    mut state: InertialBlendState,
+    dt_s: f32,
+    mut local_pose: Vec<JointTransform32>,
+) -> () fails { floki_core.FlokiError } {
+    let n = state.channels.len()
+    if local_pose.len() != n || !std.f32.is_finite(dt_s) || dt_s < 0.0 {
+        fail .Invalid { field: "inertial.advance" }
+    }
+    let write_b = if state.has_prev { !state.latest_is_b } else { false }
+    if state.active_count > 0u32 {
+        let remaining: u32 = 0u32
+        for i in 0u64..n {
+            let ch = state.channels[i]
+            let xform = local_pose[i]
+            let joint_active = false
+            if ch.trans.is_active() {
+                ch.trans.elapsed += dt_s
+                let (mag, _) = ch.trans.eval()
+                if mag > 0.0 {
+                    xform.trans = xform.trans.add(ch.trans_dir.scale(mag))
+                }
+                if ch.trans.is_active() { joint_active = true }
+            }
+            if ch.rot.is_active() {
+                ch.rot.elapsed += dt_s
+                let (angle, _) = ch.rot.eval()
+                if angle > 0.0 {
+                    let (s, c) = std.f32.sin_cos(angle * 0.5)
+                    let dq = math.Quat.from_xyzw(
+                        ch.rot_axis.x * s,
+                        ch.rot_axis.y * s,
+                        ch.rot_axis.z * s,
+                        c,
+                    )
+                    xform.rot = quat_norm_fast(dq.mul(xform.rot))
+                }
+                if ch.rot.is_active() { joint_active = true }
+            }
+            if ch.scale.is_active() {
+                ch.scale.elapsed += dt_s
+                let (smag, _) = ch.scale.eval()
+                if smag > 0.0 {
+                    xform.scale = xform.scale.add(ch.scale_dir.scale(smag))
+                }
+                if ch.scale.is_active() { joint_active = true }
+            }
+            state.channels[i] = ch
+            local_pose[i] = xform
+            if write_b { state.hist_b[i] = xform } else { state.hist_a[i] = xform }
+            if joint_active { remaining += 1u32 }
+        }
+        state.active_count = remaining
+    } else if write_b {
+        for i in 0u64..n { state.hist_b[i] = local_pose[i] }
+    } else {
+        for i in 0u64..n { state.hist_a[i] = local_pose[i] }
+    }
+    if state.has_prev {
+        state.has_prev_prev = true
+        state.prev_dt_s = dt_s
+    }
+    state.latest_is_b = write_b
+    state.has_prev = true
+}
