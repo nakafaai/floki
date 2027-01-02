@@ -18,7 +18,7 @@ This extends [ADR 0002](0002-unified-game-cinema-companion.md). It sets the prod
 | Domain packages | Own the material law, admissible inputs, rest topology, device program, independent reference and physical tolerances. |
 | [GPU package](../../pkg/gpu/README.md#plan-and-verify-solver-dispatches) | Admit a closed recipe, check the program and bindings, allocate storage, order dispatches and retain resources until their last consumer retires. |
 | [Host](../../pkg/cli/README.md#inspect-a-physics-benchmark) | Select the experiment, pack immutable inputs, request an explicit device and collect completion evidence. |
-| [Verification](../../pkg/verify/torture_plan.blood) | Bind the fixture, independent controls, build, driver and program identities to the observed result. |
+| [Verification](../../pkg/verify/torture/plan.blood) | Bind the fixture, independent controls, build, driver and program identities to the observed result. |
 | [Render graph](../../pkg/graph/blas_refit.blood) | Consume the completed geometry generation. Rebuild on a topology change and refit only when the old structure still describes the primitives. |
 
 Keep implementation and shader generation in Blood. Emit HLSL, MSL and the Vulkan input from reviewed modules. The [source inventory](../source-boundary.md) must report `only_blood_sources: true` and an empty `native_source_files` list. Keep the driver boundary in `pkg/gpu`. The host can assemble a recipe that uses several packages without creating dependency cycles between the device layer and the domain solvers.
@@ -52,7 +52,7 @@ For a zero-copy claim, trace the allocation and offsets from the solver's write 
 | 5. Continuum | Use sparse 8 × 8 × 8 bricks, APIC and FLIP transfers, multigrid pressure projection, MLS-MPM and three-dimensional combustion. | Check deposited mass, affine reproduction, sparse boundaries, divergence, pressure residual, transport, burn and vent budgets. Compare against resolved three-dimensional fixtures. |
 | 6. Shared arena | Feed two-way impulses, render geometry and timed contact events from the same resident state. | Trace allocation identity, topology changes, reciprocal impulses and decoded picture and sound under delayed consumers. |
 
-The targets are D3D12, Metal and Vulkan. Qualify each backend independently. The [catalog](../../pkg/verify/torture_plan.blood) has 160 cases across C, S, O, V, I, R and E. A sample from every family establishes breadth. Complete coverage requires a passing result for each case on each claimed device.
+The targets are D3D12, Metal and Vulkan. Qualify each backend independently. The [catalog](../../pkg/verify/torture/plan.blood) has 160 cases across C, S, O, V, I, R and E. A sample from every family establishes breadth. Complete coverage requires a passing result for each case on each claimed device.
 
 ## Evidence
 

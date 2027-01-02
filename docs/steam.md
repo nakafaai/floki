@@ -17,14 +17,14 @@ floki steam vdf ...
 
 Use local paths and fresh private output directories with existing parents. Keep outputs outside the inputs and separate from user saves. Protect the directories from concurrent writes. A failed operation may leave a partial directory. Retain it for diagnosis and use another new directory when retrying.
 
-[Argument validation](../pkg/verify/steam_cli.blood) runs before file access. Exit 2 means invalid usage. Exit 1 means validation or I/O failed. On success the CLI returns 0 and prints one JSON value. Keep the approved SHA-256 digest of each index or grant outside the files being reviewed. A matching hash proves byte equality. Trust and redistribution rights require independent review.
+[Argument validation](../pkg/verify/steam/cli.blood) runs before file access. Exit 2 means invalid usage. Exit 1 means validation or I/O failed. On success the CLI returns 0 and prints one JSON value. Keep the approved SHA-256 digest of each index or grant outside the files being reviewed. A matching hash proves byte equality. Trust and redistribution rights require independent review.
 
 ## Pack and verify a Windows release
 
 1. Author a canonical release plan (`plan.json`) naming the reviewed x64 executable, UTF-8 `notices.txt`, `.pack.gz` bundles, and any separately approved Windows runtime DLLs. Keep symbols, credentials, editor tools, development overrides and Steam libraries out of the offline source.
 2. Run `floki steam pack plan.json source package` with a fresh destination. Save the returned `offline_sha256` with the approved build record. Pass this digest as `PIN` to `floki steam verify package PIN`.
 
-The [package format](../pkg/verify/steam_package.blood) uses a flat inventory with these required JSON fields.
+The [package format](../pkg/verify/steam/release.blood) uses a flat inventory with these required JSON fields.
 
 | Field | Contract |
 | --- | --- |
@@ -60,13 +60,13 @@ Use `preview` only with independent authorization. It reads a pinned grant, one 
 | `sdk_accepted`, `redistribution_allowed` | Both true after the owner has checked the relevant terms |
 | `offline_sha256`, `launch_entry` | The approved offline index digest and exact player leaf |
 
-The operator must verify the association between the demo and its parent, access to the depot, branch protection and the actual Windows launch option. A JSON grant records those decisions and cannot obtain access. The [preview writer](../pkg/verify/steam_pipe.blood) stages the runtime as `steam_api64.dll` under `content` alongside the reviewed files and a new index. Keep the returned `preview_sha256` separate from the offline pin.
+The operator must verify the association between the demo and its parent, access to the depot, branch protection and the actual Windows launch option. A JSON grant records those decisions and cannot obtain access. The [preview writer](../pkg/verify/steam/pipe.blood) stages the runtime as `steam_api64.dll` under `content` alongside the reviewed files and a new index. Keep the returned `preview_sha256` separate from the offline pin.
 
 `scripts/app.vdf` uses `Preview` set to 1, the demo ID, one depot and relative paths to `content` and `output`. `scripts/depot.vdf` maps every approved file and the index once. It uses no wildcards, recursion, install script or `SetLive`. The CLI reads back both scripts and leaves `output` empty. ContentBuilder acceptance requires a separately approved external check.
 
 ## Client lifecycle contract
 
-The [client interface](../pkg/verify/steam_client.blood) defines the `SteamClient` service and `steam_with_client` lifecycle guard used by [`pkg/steam`](../pkg/steam/README.md). Neither Floki CLI entry supplies a live Steam client provider.
+The [client interface](../pkg/verify/steam/client.blood) defines the `SteamClient` service and `steam_with_client` lifecycle guard used by [`pkg/steam`](../pkg/steam/README.md). Neither Floki CLI entry supplies a live Steam client provider.
 
 Follow the [Steamworks API lifecycle](https://partner.steamgames.com/doc/sdk/api) in any authorized player host. Keep `steam_appid.txt` out of both the installation and working directory. Require successful initialization before reading [the running App ID](https://partner.steamgames.com/doc/api/ISteamUtils#GetAppID) and [the licensed app, build, beta and installed depots](https://partner.steamgames.com/doc/api/ISteamApps). A provider must reject a truncated depot list. Floki checks up to 256 distinct valid depot IDs and rechecks the demo launch context and absence of an override before accepting the session. Pump callbacks on the owner thread every frame and keep dispatching during idle periods. Shut down the API on exit.
 

@@ -54,7 +54,7 @@ The [review index](../pkg/cli/candidate_evidence.blood) is a strict JSON object.
 | --- | --- |
 | `plan_sha256` | Reproduced plan for the exact revision and payload. |
 | `clean_build_sha256` | Raw bytes of `clean-build.json`. |
-| `rollback` | Previously accepted [AbbaBuild](../pkg/verify/abba.blood) with `source_revision`, `build_sha256`, `binary_sha256` and `artifact_sha256`. Its build digest covers `rollback-build.json`. |
+| `rollback` | Previously accepted [AbbaBuild](../pkg/verify/abba/harness.blood) with `source_revision`, `build_sha256`, `binary_sha256` and `artifact_sha256`. Its build digest covers `rollback-build.json`. |
 | `rollback_listing_sha256`, `rollback_ledger_sha256` | The previous full listing and approved previous ledger. |
 | `frame_v1_sha256` | SHA-256 of the original 32-byte frame v1 capture retained as evidence. |
 | `proofs` | Four ordered objects with `slice`, `plan_sha256`, `review_sha256` and `evidence_sha256`. Every digest must be distinct across these objects. |
@@ -89,10 +89,10 @@ The previous installation must have a different revision, listing, build, binary
 
 Follow the [benchmark protocol](benchmark.md). Supply canonical Blood JSON without trailing newlines in `plan.json`, `review.json` and every `run-N.json` from ordinal 0 through `4 * blocks - 1`. Include each original `log-N.bin` and the reviewer's `evidence.bin`. The latter binds the independent quality checks and platform evidence. A reviewer must establish actual device use, clean installation, private platform permissions and the scope-specific acceptance criteria before issuing any pins.
 
-All four plans require `Recorded` origin. Arm A must match the independently pinned rollback build. Arm B must match the current revision, clean receipt, executable and artifact. The [streaming validator](../pkg/verify/abba_review.blood) checks each leg, output, resource trace and independent review. Fixtures, skipped runs, inconclusive results and regressions remain on hold. Each accepted comparison must yield `Faster` without issues. Even a complete replay cannot authenticate a reviewer or substitute for inspecting original device and platform records.
+All four plans require `Recorded` origin. Arm A must match the independently pinned rollback build. Arm B must match the current revision, clean receipt, executable and artifact. The [streaming validator](../pkg/verify/abba/review.blood) checks each leg, output, resource trace and independent review. Fixtures, skipped runs, inconclusive results and regressions remain on hold. Each accepted comparison must yield `Faster` without issues. Even a complete replay cannot authenticate a reviewer or substitute for inspecting original device and platform records.
 
 Reads are bounded. The listing and general logs are each limited to 4 MiB, each executable to 128 MiB, the SBOM and staged text files to 1 MiB, build receipts and the index to 16 KiB, and each independent evidence file to 64 MiB. ABBA plans, general observations and reviews retain their limits of 16 KiB, 12 MiB and 2 KiB. Keep directory ancestors stable throughout the check.
 
 For `GameRuntime`, the [reader](../pkg/cli/candidate_evidence.blood) derives the [run limit](benchmark.md) from the pinned presentation count. The 4 MiB log limit can grow only when the decoded workload, sample count and complete interactive span sequence match the plan. In that case allow up to 1,536 bytes plus 432 bytes per presentation if larger. Keep the original trace and its digest. Truncating a log invalidates its review.
 
-The [comparison fixtures](../pkg/verify/abba_desktop_tests.blood) bound maximum-width counters and full-size trace storage, reaching 3,392,767 bytes at 10,800 frames and 14,007,512 bytes at 32,768 frames. These sizes describe test data only. They provide no timing or display evidence.
+The [comparison fixtures](../pkg/verify/abba/desktop_tests.blood) bound maximum-width counters and full-size trace storage, reaching 3,392,767 bytes at 10,800 frames and 14,007,512 bytes at 32,768 frames. These sizes describe test data only. They provide no timing or display evidence.
