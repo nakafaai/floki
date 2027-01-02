@@ -1,5 +1,7 @@
 # ADR 0002: Unified Game, Cinema, and Live Companion Architecture (6-Layer Extensible DAG; 35+ Package G0-G10 Roadmap)
 
+**Status:** Implemented and amended (Phases G0-G10 shipped; extended by [ADR 0003](0003-live-companion-viewport.md) through [ADR 0008](0008-film-runtime-show-boundary.md) to 49 packages across Layers 0-5). For the live, machine-enforced workspace topology, dependency grants, and capability ceilings (`floki check-arch`), see [ARCHITECTURE.md](../../ARCHITECTURE.md).
+
 Floki expands from its 20-package `714e91a` baseline (`only_blood_sources: true`, Blood `0.0.26`) into a permanent 6-layer, 100% Pure Blood engine DAG serving offline VFX cinema, 2D/2.5D games, stylized episodic horror games, multiplayer and vehicular sims, XR experiences, and photoreal open-world AAA games from one shared scene, simulation, visibility, and asset pipeline. **27 packages is the Phase G0-G6 milestone target and 35 packages is the Phase G0-G10 all-genre milestone target; neither is a fixed ceiling.** What this ADR locks permanently is the 6-layer provider-first DAG architecture and its capability boundaries so Phases G1 through G10 can execute in parallel across disjoint packages, and future domain packages (36+) can extend Layers 0 through 5 cleanly without rewriting Layers 0 through 3 or breaking downstream `package.lock` consumers such as `nakafaai/neneksukahati`.
 
 ## Context: Verified Live Baseline at `714e91a`
@@ -11,7 +13,7 @@ All four phases of [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) an
 | Blood toolchain | `0.0.30` current pin (`0.0.26` at the `714e91a` baseline; zero source-convention violations across all 7 rewrite passes) | [workspace.blood](../../workspace.blood), [ci.yml](../../.github/workflows/ci.yml) |
 | Workspace packages | 20 strict DAG members (`67` direct grants) | [dag.blood](../../pkg/cli/dag.blood) |
 | Zero-capability libraries (`caps: []`) | 18 of 20 packages (`pkg/gpu` links only OS libs/reviewed `@indirect`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood), [source-boundary.md](../source-boundary.md) |
-| Host entry packages | 2 (`pkg/cli`, `pkg/desktop`, capped to `.Fs`, `.Stdio`, `.Env`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
+| Host entry packages | 2 (`pkg/cli`, `pkg/desktop` [retired; replaced by `pkg/host`, `pkg/player`, and `pkg/cli`], capped to `.Fs`, `.Stdio`, `.Env`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
 | Committed `.blood` files | 1,335 (`only_blood_sources: true`, `native_source_files: []`, 0 native files) | [source_audit.blood](../../pkg/cli/source_audit.blood) |
 | Coupled physics & cache libraries | `sim_core`, `cache` (`.ftake`), `deformable`, `rigid`, `continuum`, `blas_refit`, `instancing` | [ADR 0001](0001-coupled-pure-blood-cinema-architecture.md) |
 | Existing interactive foundation | `i64` millimetre coordinates (+-9.2B km), 60/240 Hz clocks, Win32/DXGI desktop player, `SteamClient` contract + `floki steam` offline CLI | `pkg/graph/game_ecs.blood` (retired in E04), [steam/client.blood](../../pkg/verify/steam/client.blood) |
@@ -20,7 +22,7 @@ Four architectural gaps prevent Floki from shipping general-purpose stylized and
 
 1. **No real-time Live Companion:** `floki daemon --stdio` is headless. Human directors and players cannot watch AI edits live at 60-120 FPS in a native GPU viewport alongside a local browser inspector, frame stepper, and one-click spatial pin feedback.
 2. **No unified multi-style GPU Visibility Buffer or KB-MB asset pipeline:** Desktop play still uses a D3D11 Tide Tower box path rather than a Frostbite-style FrameGraph with a 32-bit Visibility Buffer (`4 B/px`) and Material Binning serving Photoreal OpenPBR/ReSTIR, Retro VHS/CRT Horror, Soot Storybook Cel/XeGTAO, and Offline Cinema Path Tracing from one scene graph. There is also no meshlet bit-packed codec (`< 5` bits/vertex), KTX2 supercompressed texture ABI, procedural SDF/PBR synthesis graph, or chunked `.fpak` asset container.
-3. **Tide-specific ECS and desktop input:** `pkg/graph/game_ecs.blood` hardcodes `GameKind` variants for Tide Tower without Flecs-style non-fragmenting parent-child relationships or World Partition cell streaming; `pkg/gpu/desktop/input.blood` uses right-mouse drag rather than raw FPS `WM_INPUT` mouse lock, microphone stealth capture, and cross-OS window host contracts.
+3. **Tide-specific ECS and desktop input:** `pkg/graph/game_ecs.blood` (since retired in E04) hardcoded `GameKind` variants for Tide Tower without Flecs-style non-fragmenting parent-child relationships or World Partition cell streaming; `pkg/gpu/desktop/input.blood` used right-mouse drag rather than raw FPS `WM_INPUT` mouse lock, microphone stealth capture, and cross-OS window host contracts.
 4. **No general gameplay, narrative, HUD, live Steam Flat API, or multi-platform export host:** Building episodic horror or multi-platform games requires clean Layer 4 directors (`game`, `narrative`, `hud`) and Layer 5 thin hosts (`companion`, `steam` via Valve `steam_api_flat.h`, and `mobile_web` + Console HAL under `floki export <target>`).
 
 ## Decision: Permanent 6-Layer Pure Blood DAG (27-Package G0-G6 and 35-Package G0-G10 Milestone Targets)
@@ -29,8 +31,8 @@ Floki preserves all 20 existing packages, adds 7 modular packages (`assets`, `ga
 
 ### Layer & Capability Contract
 
-- **Layers 0 through 4 + `pkg/verify` (22 packages at G0-G6, 29 packages at G0-G10, plus any future Layer 0-4 domain packages):** MUST declare `caps: []` with zero host I/O, zero FFI, and zero `std.Unsafe` (except `pkg/gpu`, which remains the sole Layer 3 GPU driver boundary linking OS system libraries and reviewed `@indirect` / callback symbols with zero C/C++/ObjC/shader source files).
-- **Layer 5 Thin Hosts (5 packages at G0-G6: `desktop`, `companion`, `steam`, `mobile_web`, `cli`; 6 packages at G0-G10 adding `xr`; plus any future Layer 5 host adapters):** Declare explicit minimal host capabilities in `package.blood`, enforced by `floki check-dag` and pinned by Git blob SHA-1 in `pkg/cli/source_audit.blood`. No workspace package may declare `.Process` (`scripts/compile_slang.blood` remains the sole standalone process-capable build helper).
+- **Layers 0 through 4 (40 packages in the live workspace) + `pkg/verify`:** Layers 0 through 4 MUST declare `caps: []` with zero host I/O, zero FFI, and zero `std.Unsafe` (except reviewed Layer 3 GPU driver boundaries `pkg/gpu`, `pkg/film_gpu`, `pkg/metal`, and `pkg/internal/mtl` linking OS system libraries and reviewed `@indirect` symbols with zero C/C++/ObjC/shader source files). `pkg/verify` originally targeted `caps: []` and was subsequently amended to `[.Fs, .Stdio]` in Layer 5 (see [ARCHITECTURE.md](../../ARCHITECTURE.md)).
+- **Layer 5 Thin Hosts (originally `desktop`, `companion`, `steam`, `mobile_web`, `cli`, plus `xr`; `pkg/desktop` was later retired in favor of `pkg/host` and `pkg/player`, alongside `pkg/film_host`):** Declare explicit minimal host capabilities in `package.blood`, enforced by `floki check-dag`, `floki check-arch`, and Git blob SHA-1 pins in `pkg/cli/source_audit.blood`. The original zero-`.Process` rule was amended by [ADR 0003](0003-live-companion-viewport.md) to admit `.Process` strictly on `pkg/companion` and `pkg/cli` (covering official Blood `pkg/http` / `pkg/http/tls` manifests and trusted CLI film/game invocations; `scripts/compile_slang.blood` remains the standalone shader compiler helper).
 - **100.00% Pure `.blood` invariant:** Zero `.c`, `.cc`, `.cpp`, `.h`, `.m`, `.mm`, `.hlsl`, `.metal`, `.slang`, `.rs`, `.py`, `.js`, or `.ts` source files may enter Git. `floki audit-source` MUST report `only_blood_sources: true` and `native_source_files: []` on every commit.
 - **Downstream `package.lock` stability:** `pkg/visibility`, `pkg/cloth_xpbd`, `pkg/sim_core`, `pkg/deformable`, and existing `TideGame` public APIs stay backward-compatible for `nakafaai/neneksukahati` and all existing tests.
 
@@ -59,8 +61,8 @@ Floki preserves all 20 existing packages, adds 7 modular packages (`assets`, `ga
 | 19 | `pkg/game` | Layer 4 | `[]` | New (G4) | FPS/TPS controller, raycast interact, `Area3D` triggers, AI stalker sight/hearing, mic stealth, save/replay |
 | 20 | `pkg/narrative` | Layer 4 | `[]` | New (G4) | Declarative branching dialogue graph (knots/nodes, variables, typewriter, choices, `<<commands>>`, cuts) |
 | 21 | `pkg/hud` | Layer 4 | `[]` | New (G4) | GPU-ready 2D and diegetic UI draw-list engine (menus, keybinds, subtitles, `[E]` prompts, SMS phone, CCTV) |
-| 22 | `pkg/verify` | Layer 5 lib | `[]` | Live | Framing, motion, provenance, ABBA review, Steam package and `SteamClient` verification contracts |
-| 23 | `pkg/desktop` | Layer 5 host | `[.Fs, .Stdio, .Env]` | Live + G3 | Win32 + macOS Metal + Linux/Steam Deck Wayland/X11 host, raw FPS capture, mic amplitude stealth |
+| 22 | `pkg/verify` | Layer 5 lib | `[]` (amended to `[.Fs, .Stdio]`) | Live | Framing, motion, provenance, ABBA review, Steam package and `SteamClient` verification contracts |
+| 23 | `pkg/desktop` (retired) | Layer 5 host | `[.Fs, .Stdio, .Env]` | Retired (replaced by `pkg/host`, `pkg/player`) | Original Win32/macOS/Linux host target; superseded by `pkg/host`, `pkg/player`, and `pkg/gpu/desktop/` |
 | 24 | `pkg/companion` | Layer 5 host | `[.Fs, .Stdio, .Env, .Net, .Clock, .Random, .Scheduler]` | New (G1) | `floki daemon --preview`: local `127.0.0.1` Blood `pkg/http` JSON-RPC/SSE/WS dashboard, stepping, Pin-to-AI, dylib hot-reload |
 | 25 | `pkg/steam` | Layer 5 host | `[.Fs, .Stdio, .Env]` (Steam `@indirect`) | New (G5) | Pure Blood `@indirect` FFI to `steam_api_flat.h` (`steam_api64.dll`/`libsteam_api.*`), `SteamClient` live provider, SteamPipe `.vdf` |
 | 26 | `pkg/mobile_web` | Layer 5 host | `[.Fs, .Stdio, .Env]` | New (G5) | Multi-platform thin adapters (iOS Metal/`ui.ios`, Android Vulkan/`ui.android`, Web WASM/WebGPU/`ui.web`) + Console HAL seam |
@@ -112,8 +114,8 @@ flowchart TD
   end
 
   subgraph L5["Layer 5: Thin Platform Hosts and Companion (explicit minimal caps)"]
-    verify["verify (caps: empty)"]
-    desktop["desktop (Win32, Mac, Linux/Deck)"]
+    verify["verify (live caps: Fs, Stdio; originally empty)"]
+    desktop["desktop (retired; replaced by host and player)"]
     companion["companion (127.0.0.1 pkg/http + Preview)"]
     steam["steam (steam_api_flat.h @indirect)"]
     mobile["mobile_web (iOS, Android, WASM, Console HAL)"]
@@ -166,9 +168,9 @@ Because Layers 0 through 4 declare `caps: []`, one game project compiles across 
 
 | Target | Triple / Runtime | GPU Backend | Host Adapter |
 | --- | --- | --- | --- |
-| Windows x64 | `x86_64-pc-windows-msvc` | D3D12 / DXR 1.1 / Vulkan 1.4 | `pkg/desktop` + `pkg/steam` (`steam_api64.dll`) |
-| macOS Apple Silicon | `aarch64-apple-darwin` | Metal 3 + VideoToolbox | `pkg/desktop` + `pkg/steam` (`libsteam_api.dylib`) |
-| Linux / Steam Deck | `x86_64-unknown-linux-gnu` | Vulkan 1.4 (Wayland / X11) | `pkg/desktop` + `pkg/steam` (`libsteam_api.so`) |
+| Windows x64 | `x86_64-pc-windows-msvc` | D3D12 / DXR 1.1 / Vulkan 1.4 | `pkg/host` + `pkg/player` (originally `pkg/desktop`) + `pkg/steam` (`steam_api64.dll`) |
+| macOS Apple Silicon | `aarch64-apple-darwin` | Metal 3 + VideoToolbox | `pkg/host` + `pkg/player` (originally `pkg/desktop`) + `pkg/steam` (`libsteam_api.dylib`) |
+| Linux / Steam Deck | `x86_64-unknown-linux-gnu` | Vulkan 1.4 (Wayland / X11) | `pkg/host` + `pkg/player` (originally `pkg/desktop`) + `pkg/steam` (`libsteam_api.so`) |
 | iOS Native | `aarch64-apple-ios` | Metal 3 | `pkg/mobile_web` (`ui.ios` + ASTC KTX2) |
 | Android Native | `aarch64-linux-android` | Vulkan | `pkg/mobile_web` (`ui.android` + ASTC KTX2) |
 | Web Browser | `wasm32-unknown-unknown` | WebGPU / WGSL | `pkg/mobile_web` (`ui.web` + `.fpak` stream) |
@@ -192,7 +194,7 @@ Target envelopes (measured honestly, never estimated as shipped until verified o
 
 `floki daemon --preview` preserves Pure Blood `.blood` files and transactional JSON revision journals as the single source of truth (zero binary GUI editor files) while adding two synchronized live surfaces:
 
-- **Surface A (Native GPU Viewport):** Full-speed D3D12 / Metal / Vulkan window over `pkg/desktop` supporting free-cam, direct playtest, and hot-reload (`--export-rt` / `--emit dylib` contract).
+- **Surface A (Native GPU Viewport):** Full-speed D3D12 / Metal / Vulkan window over the native desktop host (`pkg/host` / `pkg/gpu/desktop`, originally `pkg/desktop`) supporting free-cam, direct playtest, and hot-reload (`--export-rt` / `--emit dylib` contract).
 - **Surface B (Local Web Inspector on `127.0.0.1`):** 100% Pure Blood HTTP/SSE/WebSocket server using official Blood `0.0.30` `pkg/http` serving a self-contained dark-mode HTML dashboard (zero JS bundler, zero external CDN).
 - **Live JSON-RPC Protocol (Bevy-BRP-inspired):** Supports `stepping.status`, `stepping.enable`, `stepping.disable`, `stepping.step_frame`, `stepping.continue_frame`, live ECS/scene queries, per-pass frame budget ms telemetry, and one-click `pin_feedback` returning camera pose, `StableId`, tick, and operator note directly into the AI session journal.
 
@@ -211,11 +213,11 @@ With `#60` through `#87` merged at `714e91a`, the three remaining open items fro
 | **G0** | `docs/adr/0002-unified-game-cinema-companion.md`, `docs/limits.md`, `README.md`, `pkg/math` AAA core | `check`, `lint`, `audit-source`, `check-dag`, `check-docs`, full test suite green |
 | **G1** | `pkg/companion`, `pkg/cli` (`daemon --preview`) | Live `127.0.0.1` `pkg/http` RPC/SSE/WS dashboard, stepping, `pin_feedback`, hot-reload contract tests |
 | **G2A** | `pkg/assets`, `pkg/cache` (`.fpak`) | Meshlet `< 5` bpv tests, KTX2/Basis ABI tests, procedural SDF/PBR bake tests, BLAKE3 `.fpak` round-trip |
-| **G3** | `pkg/graph`, `pkg/desktop`, `pkg/gpu/desktop` | Non-fragmenting `RelIndex` ECS, `i64` mm World Partition, `WM_INPUT` raw mouse lock, mic stealth, cross-OS host contracts, 100% `TideGame` parity |
+| **G3** | `pkg/graph`, `pkg/desktop` (retired; superseded by `pkg/host` / `pkg/player`), `pkg/gpu/desktop` | Non-fragmenting `RelIndex` ECS, `i64` mm World Partition, `WM_INPUT` raw mouse lock, mic stealth, cross-OS host contracts, 100% `TideGame` parity |
 | **G2B** | `pkg/render`, `pkg/gpu` | FrameGraph DAG + transient heap aliasing, 32-bit `VisPixel` + `LookBin` + Hi-Z mipchain, live RTX renders across Photoreal, VHS Horror, and Soot Cel |
 | **G4** | `pkg/game`, `pkg/narrative`, `pkg/hud` | `caps: []` FPS/interact/trigger/AI/stealth, branching narrative director, diegetic SMS/CCTV/HUD draw-list suites |
 | **G5** | `pkg/steam`, `pkg/mobile_web`, `pkg/cli` (`floki export`) | Pure Blood `@indirect` `steam_api_flat.h` provider + `.vdf` pack, iOS/Android/WASM/Console HAL adapters, real `.wasm` size proof |
-| **G6** | `examples/` + `pkg/verify` | Playable *Fears to Fathom*-class horror vertical slice (`< 50 MB`, `120+ FPS` RTX, WASM demo, Steam offline pack) + 10M-instance AAA benchmark + visual proof report |
+| **G6** | `examples/` (since retired; replaced by `builtin:calibration-studio` and proof suites) + `pkg/verify` | Playable *Fears to Fathom*-class horror vertical slice (`< 50 MB`, `120+ FPS` RTX, WASM demo, Steam offline pack) + 10M-instance AAA benchmark + visual proof report |
 | **G7** | `pkg/engine2d`, `pkg/ai_nav` | Deterministic 2D/2.5D tilemap/sprite/rig/physics suites + voxel navmesh, A*/Funnel, RVO/ORCA crowd, behavior/GOAP verification |
 | **G8** | `pkg/terrain`, `pkg/vehicle`, `pkg/vfx` | Clipmap/CDLOD LWC terrain streaming, 240 Hz vehicle suspension/tire/aero tests, GPU-driven deterministic VFX particle/ribbon/decal suites |
 | **G9** | `pkg/netcode`, `pkg/scripting` | Deterministic rollback/lockstep snapshot delta sync tests + sandboxed capability-free scripting and hot-reloadable state-graph verification |
