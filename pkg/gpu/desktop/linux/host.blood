@@ -1,0 +1,480 @@
+/// Pure Blood Linux x64 desktop host contract: Wayland `xdg-shell` / X11
+/// fallback surface lifecycle, Vulkan WSI swapchain resize and recovery state
+/// machine (`VK_SUBOPTIMAL_KHR` / `VK_ERROR_OUT_OF_DATE_KHR`), and integrated
+/// `LinuxHostState` coordinating input, display, WSI, and PipeWire / ALSA audio.
+namespace floki_gpu
+
+/// Authoritative `<vulkan/vulkan_core.h>` WSI result codes.
+pub const VK_SUCCESS: i32 = 0
+pub const VK_SUBOPTIMAL_KHR: i32 = 1000001003
+pub const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004
+pub const VK_ERROR_SURFACE_LOST_KHR: i32 = -1000000000
+pub const VK_ERROR_DEVICE_LOST: i32 = -4
+
+/// Negotiated Linux desktop display server protocol.
+@derive(Copy, Eq, std.Json)
+pub enum LinuxDisplayBackend {
+    WaylandXdgShell,
+    X11Fallback,
+}
+
+/// Environment probe inputs used to negotiate Wayland `xdg-shell` vs X11 fallback.
+@derive(Eq, std.Json)
+pub struct LinuxDisplayEnv {
+    pub wayland_display: str = ""
+    pub display_x11: str = ""
+    pub prefer_x11: bool = false
+    pub has_relative_pointer_v1: bool = true
+    pub has_pointer_constraints_v1: bool = true
+    pub has_fractional_scale_v1: bool = true
+}
+
+/// Selected Linux display backend and matching Vulkan WSI / input capabilities.
+@derive(Eq, std.Json)
+pub struct LinuxDisplaySelection {
+    pub backend: LinuxDisplayBackend
+    pub wsi_surface_extension: str
+    pub key_encoding: LinuxKeyEncoding
+    pub supports_relative_pointer: bool
+    pub supports_fractional_dpi: bool
+}
+
+/// Negotiate Wayland `xdg-shell` first when `WAYLAND_DISPLAY` is present,
+/// falling back cleanly to X11 when `DISPLAY` is set or `prefer_x11` is requested.
+pub fn select_linux_display(env: LinuxDisplayEnv) -> LinuxDisplaySelection fails { floki_core.FlokiError } {
+    let has_wayland = !env.wayland_display.trim().is_empty()
+    let has_x11 = !env.display_x11.trim().is_empty()
+    if has_wayland && (!env.prefer_x11 || !has_x11) {
+        return LinuxDisplaySelection {
+            backend: .WaylandXdgShell,
+            wsi_surface_extension: "VK_KHR_wayland_surface",
+            key_encoding: .Evdev,
+            supports_relative_pointer: env.has_relative_pointer_v1 && env.has_pointer_constraints_v1,
+            supports_fractional_dpi: env.has_fractional_scale_v1,
+        }
+    }
+    if has_x11 {
+        return LinuxDisplaySelection {
+            backend: .X11Fallback,
+            wsi_surface_extension: "VK_KHR_xlib_surface",
+            key_encoding: .X11XkbKeycode,
+            supports_relative_pointer: true,
+            supports_fractional_dpi: true,
+        }
+    }
+    fail .Unsupported { feature: "linux.display.none" }
+}
+
+/// Wayland `xdg-shell` configure / ack lifecycle state.
+/// Clients must call `ack_configure` before committing the first buffer.
+@derive(Copy, Eq, std.Json)
+pub struct LinuxXdgSurfaceState {
+    pub configured: bool = false
+    pub activated: bool = false
+    pub pending_serial: Option<u32> = .None
+    pub acked_serial: u32 = 0
+    pub logical_extent: floki_core.Extent = floki_core.Extent { width: 1280, height: 720 }
+    pub dpi_scale: f64 = 1.0
+}
+
+pub fn LinuxXdgSurfaceState.new(
+    logical_extent: floki_core.Extent, dpi_scale: f64,
+) -> LinuxXdgSurfaceState fails { floki_core.FlokiError } {
+    let _ = SurfaceScale.compute(logical_extent, dpi_scale)?
+    if logical_extent.width == 0 || logical_extent.height == 0 {
+        fail .Invalid { field: "linux.xdg.initial_extent" }
+    }
+    LinuxXdgSurfaceState { logical_extent, dpi_scale }
+}
+
+/// Record a compositor `xdg_toplevel.configure` + `xdg_surface.configure(serial)`.
+/// Per Wayland `xdg-shell`, a `0 x 0` hint means the client chooses its own size.
+pub fn LinuxXdgSurfaceState.on_configure(
+    mut state: LinuxXdgSurfaceState, serial: u32, width: u32, height: u32, activated: bool,
+) -> () fails { floki_core.FlokiError } {
+    if serial == 0 { fail .Invalid { field: "linux.xdg.serial" } }
+    if width > MAX_HOST_EXTENT || height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "linux.xdg.extent" }
+    }
+    if width > 0 && height > 0 {
+        state.logical_extent = floki_core.Extent { width, height }
+    }
+    state.activated = activated
+    state.pending_serial = .Some(serial)
+}
+
+/// Acknowledge the pending `xdg_surface.configure` serial before committing a frame.
+pub fn LinuxXdgSurfaceState.ack_configure(mut state: LinuxXdgSurfaceState) -> Option<u32> {
+    let .Some(serial) = state.pending_serial else { return .None }
+    state.pending_serial = .None
+    state.acked_serial = serial
+    state.configured = true
+    .Some(serial)
+}
+
+/// Apply a Wayland `wp_fractional_scale_v1` preferred scale (fixed 1/120th units).
+pub fn LinuxXdgSurfaceState.on_fractional_scale_120(
+    mut state: LinuxXdgSurfaceState, scale_120: u32,
+) -> f64 fails { floki_core.FlokiError } {
+    if scale_120 < 60 || scale_120 > 960 {
+        fail .Invalid { field: "linux.xdg.fractional_scale" }
+    }
+    let scale = scale_120.to_f64() / 120.0
+    let _ = SurfaceScale.compute(state.logical_extent, scale)?
+    state.dpi_scale = scale
+    scale
+}
+
+/// Vulkan WSI presentation mode. `Fifo` is guaranteed by the Khronos WSI spec.
+@derive(Copy, Eq, std.Json)
+pub enum VkPresentMode {
+    Fifo,
+    Mailbox,
+    Immediate,
+}
+
+/// Vulkan WSI swapchain operational and recovery phase.
+@derive(Copy, Eq, std.Json)
+pub enum VkWsiPhase {
+    Ready,
+    SuboptimalPendingRecreate,
+    OutOfDateRecreateRequired,
+    MinimizedPaused,
+    SurfaceLost,
+    DeviceLost,
+}
+
+/// Required Vulkan frame-loop directive returned by `VkSwapchainRecovery`.
+@derive(Copy, Eq, std.Json)
+pub enum VkWsiAction {
+    PresentNormally,
+    SkipFrameAndRecreate,
+    FinishFrameThenRecreate,
+    PauseRenderLoop,
+    RecreateSurfaceAndSwapchain,
+    RebuildDeviceAndSwapchain,
+}
+
+/// Deterministic Khronos Vulkan WSI swapchain resize, minimization, `oldSwapchain`
+/// handoff, fence-safety, and surface/device-loss recovery state machine.
+@derive(Copy, Eq)
+pub struct VkSwapchainRecovery {
+    priv extent: floki_core.Extent
+    priv generation: u64 = 1
+    priv active_handle: u64
+    priv retired_handle: u64 = 0
+    priv image_count: u32 = 3
+    priv recreate_count: u32 = 0
+    priv surface_recoveries: u32 = 0
+    priv device_recoveries: u32 = 0
+    priv present_mode: VkPresentMode = .Fifo
+    priv has_maintenance1: bool = false
+    priv phase: VkWsiPhase = .Ready
+    priv in_flight_fence_armed: bool = false
+}
+
+pub fn VkSwapchainRecovery.new(
+    extent: floki_core.Extent,
+    initial_handle: u64,
+    image_count: u32,
+    present_mode: VkPresentMode,
+    has_maintenance1: bool,
+) -> VkSwapchainRecovery fails { floki_core.FlokiError } {
+    if extent.width == 0 || extent.height == 0 ||
+        extent.width > MAX_HOST_EXTENT || extent.height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "linux.vk_wsi.extent" }
+    }
+    if initial_handle == 0 { fail .Invalid { field: "linux.vk_wsi.handle" } }
+    if image_count < 2 || image_count > 8 { fail .Invalid { field: "linux.vk_wsi.image_count" } }
+    VkSwapchainRecovery {
+        extent,
+        active_handle: initial_handle,
+        image_count,
+        present_mode,
+        has_maintenance1,
+    }
+}
+
+pub fn VkSwapchainRecovery.extent(wsi: VkSwapchainRecovery) -> floki_core.Extent { wsi.extent }
+pub fn VkSwapchainRecovery.generation(wsi: VkSwapchainRecovery) -> u64 { wsi.generation }
+pub fn VkSwapchainRecovery.active_handle(wsi: VkSwapchainRecovery) -> u64 { wsi.active_handle }
+pub fn VkSwapchainRecovery.retired_handle(wsi: VkSwapchainRecovery) -> u64 { wsi.retired_handle }
+pub fn VkSwapchainRecovery.image_count(wsi: VkSwapchainRecovery) -> u32 { wsi.image_count }
+pub fn VkSwapchainRecovery.present_mode(wsi: VkSwapchainRecovery) -> VkPresentMode { wsi.present_mode }
+pub fn VkSwapchainRecovery.has_maintenance1(wsi: VkSwapchainRecovery) -> bool { wsi.has_maintenance1 }
+pub fn VkSwapchainRecovery.phase(wsi: VkSwapchainRecovery) -> VkWsiPhase { wsi.phase }
+pub fn VkSwapchainRecovery.is_fence_armed(wsi: VkSwapchainRecovery) -> bool { wsi.in_flight_fence_armed }
+pub fn VkSwapchainRecovery.recreate_count(wsi: VkSwapchainRecovery) -> u32 { wsi.recreate_count }
+pub fn VkSwapchainRecovery.surface_recoveries(wsi: VkSwapchainRecovery) -> u32 { wsi.surface_recoveries }
+pub fn VkSwapchainRecovery.device_recoveries(wsi: VkSwapchainRecovery) -> u32 { wsi.device_recoveries }
+
+/// Handle the `VkResult` of `vkAcquireNextImageKHR` without stranding in-flight fences.
+/// On `VK_ERROR_OUT_OF_DATE_KHR`, the frame is skipped before fence reset/submission.
+/// On `VK_SUBOPTIMAL_KHR`, an image was acquired, so finish/release before recreating.
+pub fn VkSwapchainRecovery.on_acquire_result(
+    mut wsi: VkSwapchainRecovery, vk_result: i32,
+) -> VkWsiAction fails { floki_core.FlokiError } {
+    if wsi.phase == .MinimizedPaused { return .PauseRenderLoop }
+    if wsi.phase == .DeviceLost { return .RebuildDeviceAndSwapchain }
+    if wsi.phase == .SurfaceLost { return .RecreateSurfaceAndSwapchain }
+    match vk_result {
+        0 => {
+            wsi.in_flight_fence_armed = true
+            .PresentNormally
+        },
+        1000001003 => {
+            wsi.phase = .SuboptimalPendingRecreate
+            if wsi.has_maintenance1 {
+                // VK_EXT_swapchain_maintenance1 allows immediate release without presenting.
+                wsi.in_flight_fence_armed = false
+                .SkipFrameAndRecreate
+            } else {
+                wsi.in_flight_fence_armed = true
+                .FinishFrameThenRecreate
+            }
+        },
+        -1000001004 => {
+            wsi.phase = .OutOfDateRecreateRequired
+            wsi.in_flight_fence_armed = false
+            .SkipFrameAndRecreate
+        },
+        -1000000000 => {
+            wsi.phase = .SurfaceLost
+            wsi.in_flight_fence_armed = false
+            .RecreateSurfaceAndSwapchain
+        },
+        -4 => {
+            wsi.phase = .DeviceLost
+            wsi.in_flight_fence_armed = false
+            .RebuildDeviceAndSwapchain
+        },
+        _ => fail .Invalid { field: "linux.vk_wsi.acquire_result" },
+    }
+}
+
+/// Handle the `VkResult` of `vkQueuePresentKHR`, clearing in-flight fence ownership
+/// and scheduling recreation on `VK_SUBOPTIMAL_KHR` or `VK_ERROR_OUT_OF_DATE_KHR`.
+pub fn VkSwapchainRecovery.on_present_result(
+    mut wsi: VkSwapchainRecovery, vk_result: i32,
+) -> VkWsiAction fails { floki_core.FlokiError } {
+    wsi.in_flight_fence_armed = false
+    match vk_result {
+        0 => {
+            if wsi.phase == .SuboptimalPendingRecreate {
+                .FinishFrameThenRecreate
+            } else {
+                .PresentNormally
+            }
+        },
+        1000001003 => {
+            wsi.phase = .SuboptimalPendingRecreate
+            .FinishFrameThenRecreate
+        },
+        -1000001004 => {
+            wsi.phase = .OutOfDateRecreateRequired
+            .FinishFrameThenRecreate
+        },
+        -1000000000 => {
+            wsi.phase = .SurfaceLost
+            .RecreateSurfaceAndSwapchain
+        },
+        -4 => {
+            wsi.phase = .DeviceLost
+            .RebuildDeviceAndSwapchain
+        },
+        _ => fail .Invalid { field: "linux.vk_wsi.present_result" },
+    }
+}
+
+/// Observe a new physical surface extent. A `0 x 0` minimized extent pauses rendering
+/// so `vkCreateSwapchainKHR` is never invoked with zero dimensions.
+pub fn VkSwapchainRecovery.on_surface_extent(
+    mut wsi: VkSwapchainRecovery, extent: floki_core.Extent,
+) -> VkWsiAction fails { floki_core.FlokiError } {
+    if extent.width > MAX_HOST_EXTENT || extent.height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "linux.vk_wsi.extent" }
+    }
+    if wsi.phase == .DeviceLost { return .RebuildDeviceAndSwapchain }
+    if wsi.phase == .SurfaceLost { return .RecreateSurfaceAndSwapchain }
+    if extent.width == 0 || extent.height == 0 {
+        wsi.phase = .MinimizedPaused
+        wsi.in_flight_fence_armed = false
+        return .PauseRenderLoop
+    }
+    if wsi.phase == .MinimizedPaused || extent != wsi.extent {
+        wsi.phase = .OutOfDateRecreateRequired
+        return .SkipFrameAndRecreate
+    }
+    .PresentNormally
+}
+
+/// Recreate the swapchain at a nonzero extent, returning the `oldSwapchain` handle
+/// to destroy after `vkCreateSwapchainKHR` succeeds.
+pub fn VkSwapchainRecovery.recreate(
+    mut wsi: VkSwapchainRecovery, new_extent: floki_core.Extent, new_handle: u64,
+) -> u64 fails { floki_core.FlokiError } {
+    if wsi.phase == .SurfaceLost || wsi.phase == .DeviceLost {
+        fail .Invalid { field: "linux.vk_wsi.requires_full_restore" }
+    }
+    if new_extent.width == 0 || new_extent.height == 0 ||
+        new_extent.width > MAX_HOST_EXTENT || new_extent.height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "linux.vk_wsi.extent" }
+    }
+    if new_handle == 0 || new_handle == wsi.active_handle {
+        fail .Invalid { field: "linux.vk_wsi.handle" }
+    }
+    let old_handle = wsi.active_handle
+    wsi.retired_handle = old_handle
+    wsi.active_handle = new_handle
+    wsi.extent = new_extent
+    wsi.generation += 1
+    wsi.recreate_count += 1
+    wsi.phase = .Ready
+    wsi.in_flight_fence_armed = false
+    old_handle
+}
+
+/// Restore after `VK_ERROR_SURFACE_LOST_KHR` with a fresh surface and swapchain handle.
+pub fn VkSwapchainRecovery.restore_surface(
+    mut wsi: VkSwapchainRecovery, new_extent: floki_core.Extent, new_handle: u64,
+) -> () fails { floki_core.FlokiError } {
+    if wsi.phase != .SurfaceLost { fail .Invalid { field: "linux.vk_wsi.not_surface_lost" } }
+    if new_extent.width == 0 || new_extent.height == 0 ||
+        new_extent.width > MAX_HOST_EXTENT || new_extent.height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "linux.vk_wsi.extent" }
+    }
+    if new_handle == 0 || new_handle == wsi.active_handle {
+        fail .Invalid { field: "linux.vk_wsi.handle" }
+    }
+    wsi.retired_handle = wsi.active_handle
+    wsi.active_handle = new_handle
+    wsi.extent = new_extent
+    wsi.generation += 1
+    wsi.surface_recoveries += 1
+    wsi.phase = .Ready
+    wsi.in_flight_fence_armed = false
+}
+
+/// Restore after `VK_ERROR_DEVICE_LOST` with a newly rebuilt device and swapchain handle.
+pub fn VkSwapchainRecovery.restore_device(
+    mut wsi: VkSwapchainRecovery, new_extent: floki_core.Extent, new_handle: u64,
+) -> () fails { floki_core.FlokiError } {
+    if wsi.phase != .DeviceLost { fail .Invalid { field: "linux.vk_wsi.not_device_lost" } }
+    if new_extent.width == 0 || new_extent.height == 0 ||
+        new_extent.width > MAX_HOST_EXTENT || new_extent.height > MAX_HOST_EXTENT {
+        fail .Invalid { field: "linux.vk_wsi.extent" }
+    }
+    if new_handle == 0 || new_handle == wsi.active_handle {
+        fail .Invalid { field: "linux.vk_wsi.handle" }
+    }
+    wsi.retired_handle = wsi.active_handle
+    wsi.active_handle = new_handle
+    wsi.extent = new_extent
+    wsi.generation += 1
+    wsi.device_recoveries += 1
+    wsi.phase = .Ready
+    wsi.in_flight_fence_armed = false
+}
+
+/// Integrated Linux x64 desktop host combining Wayland/X11 negotiation, `PlatformHostState`,
+/// Vulkan WSI swapchain recovery, PipeWire/ALSA stereo PCM ring, and `evdev`/XKB input.
+pub struct LinuxHostState {
+    pub display: LinuxDisplaySelection
+    pub host: PlatformHostState
+    pub xdg: LinuxXdgSurfaceState
+    pub wsi: VkSwapchainRecovery
+    pub audio: LinuxAudioRing
+    pub input: LinuxInputTranslator
+    pub gamepad: LinuxGamepadState
+}
+
+pub fn LinuxHostState.open(
+    env: LinuxDisplayEnv,
+    config: PlatformHostConfig,
+    audio_config: LinuxAudioConfig,
+    gamepad_layout: LinuxGamepadFaceLayout,
+    initial_swapchain_handle: u64,
+    has_swapchain_maintenance1: bool,
+) -> LinuxHostState fails { floki_core.FlokiError } {
+    let display = select_linux_display(env)?
+    let host_cfg = config
+    host_cfg.platform = .LinuxWaylandX11
+    let host = PlatformHostState.open(host_cfg)?
+    let xdg = LinuxXdgSurfaceState.new(config.logical_extent, config.dpi_scale)?
+    let present_mode: VkPresentMode = if config.vsync { .Fifo } else { .Mailbox }
+    let wsi = VkSwapchainRecovery.new(
+        host.scale().physical_extent,
+        initial_swapchain_handle,
+        3,
+        present_mode,
+        has_swapchain_maintenance1,
+    )?
+    let audio = LinuxAudioRing.open(audio_config)?
+    let input = LinuxInputTranslator.new(display.key_encoding)
+    let gamepad = LinuxGamepadState.new(gamepad_layout)
+    LinuxHostState { display, host, xdg, wsi, audio, input, gamepad }
+}
+
+/// Route a raw Linux key transition through `LinuxInputTranslator` into `PlatformHostState`.
+pub fn LinuxHostState.apply_raw_key(
+    mut state: LinuxHostState, raw_code: u32, down: bool,
+) -> HostStepOutput fails { floki_core.FlokiError } {
+    let .Some(ev) = state.input.translate_key(raw_code, down) else {
+        return HostStepOutput { swapchain_recreate_needed: state.host.swapchain().needs_recreate }
+    }
+    state.host.apply_event(ev)?
+}
+
+/// Apply focus change, clearing held Linux keys on blur so no key can stick.
+pub fn LinuxHostState.apply_focus(
+    mut state: LinuxHostState, focused: bool,
+) -> HostStepOutput fails { floki_core.FlokiError } {
+    if !focused { state.input.reset() }
+    state.host.apply_event(.FocusChanged(focused))?
+}
+
+/// Apply a Vulkan acquire result and synchronize `PlatformHostState` recovery state.
+pub fn LinuxHostState.apply_vk_acquire_result(
+    mut state: LinuxHostState, vk_result: i32,
+) -> (VkWsiAction, HostStepOutput) fails { floki_core.FlokiError } {
+    let action = state.wsi.on_acquire_result(vk_result)?
+    let out = match vk_result {
+        1000001003 => state.host.apply_event(.SwapchainSuboptimal)?,
+        -1000001004 | -1000000000 => state.host.apply_event(.SwapchainOutOfDate)?,
+        -4 => {
+            state.input.reset()
+            state.host.apply_event(.DeviceLost)?
+        },
+        _ => HostStepOutput { swapchain_recreate_needed: state.host.swapchain().needs_recreate },
+    }
+    (action, out)
+}
+
+/// Apply a Vulkan present result and synchronize `PlatformHostState` recovery state.
+pub fn LinuxHostState.apply_vk_present_result(
+    mut state: LinuxHostState, vk_result: i32,
+) -> (VkWsiAction, HostStepOutput) fails { floki_core.FlokiError } {
+    let action = state.wsi.on_present_result(vk_result)?
+    let out = match vk_result {
+        1000001003 => state.host.apply_event(.SwapchainSuboptimal)?,
+        -1000001004 | -1000000000 => state.host.apply_event(.SwapchainOutOfDate)?,
+        -4 => {
+            state.input.reset()
+            state.host.apply_event(.DeviceLost)?
+        },
+        _ => HostStepOutput { swapchain_recreate_needed: state.host.swapchain().needs_recreate },
+    }
+    (action, out)
+}
+
+/// Apply a Linux audio error and synchronize `PlatformHostState` audio recovery status.
+pub fn LinuxHostState.apply_audio_error(
+    mut state: LinuxHostState, errno: i32,
+) -> (LinuxAudioRecoveryAction, HostStepOutput) fails { floki_core.FlokiError } {
+    let action = state.audio.on_backend_error(errno)?
+    let out = match action {
+        .RetryWrite => HostStepOutput { swapchain_recreate_needed: state.host.swapchain().needs_recreate },
+        _ => state.host.apply_event(.AudioXrun)?,
+    }
+    (action, out)
+}

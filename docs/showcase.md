@@ -20,7 +20,7 @@ The courier ducks twice under a suspended block while the painted drum turns onc
 
 ## Physics studies
 
-The [six previews](../README.md#physics) show what happens at contact. Each plays 60 forward exposures in five seconds. The camera samples the four-second experiment every 16 simulation ticks. The high-speed shutter for stone and spray keeps particles sharp through the impact. A tear or a broken bond stays broken until the study restarts.
+The six previews below show what happens at contact. Each plays 60 forward exposures in five seconds. The camera samples the four-second experiment every 16 simulation ticks. The high-speed shutter for stone and spray keeps particles sharp through the impact. A tear or a broken bond stays broken until the study restarts.
 
 | Study | What to watch |
 | --- | --- |

@@ -1,6 +1,6 @@
 # Gameplay controller, interaction, stealth AI, and deterministic replay
 
-`floki_game` is a Layer 4 zero-capability (`caps: []`) Pure Blood library providing deterministic first-person and third-person gameplay mechanics, raycast prop interaction, spatial triggers, AI stalker perception, and BLAKE3-verified save/replay snapshots.
+`floki_game` is a Layer 4 zero-capability (`caps: []`) Pure Blood library providing deterministic first-person and third-person gameplay mechanics, raycast prop interaction, spatial triggers, AI stalker perception, and BLAKE3-verified binary save/replay snapshots with zero `std.json` codecs or text parsers (keeping only minimal `std.Json` derives on `StalkerState` and `InteractionWorld` types serialized in CLI `floki proof` reports).
 
 ## First-person and third-person controller
 

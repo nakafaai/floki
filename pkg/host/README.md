@@ -6,7 +6,7 @@
 
 `TitleRuntime.boot` validates a `floki_title.TitleSpec` and a `RuntimeLevel` adapter and builds a deterministic 240 Hz `floki_game.GameSession` with camera-relative controller input, interaction props, `Area3D` triggers, optional `StalkerAgent`, narrative lines/choices/subtitles, optional interpreted mod tick export, procedural 48 kHz audio, verified saves, and telemetry.
 
-- `TitleRuntime.step` advances gameplay, narrative typewriter/choices, script `tick` export, subtitle timing, and the audio ring in fixed order.
+- `TitleRuntime.step` advances gameplay, narrative typewriter/choices, script `tick` export, subtitle timing, and the audio ring in fixed order using typed Pure Blood `RuntimeInput` and `RuntimeTick` records without JSON serialization.
 - `TitleRuntime.save()?` captures a typed [title save](save.blood). `TitleRuntime.restore` checks the title, plan, level, wall geometry, narrative source and mod identity before publishing the restored runtime. `state_digest()?` hashes the complete checkpoint, including the script VM, visible menu and subtitle clock.
 - `TitleRuntime.attach_pak` checks every declared `ContentBinding` SHA-256 pin against a verified `TitlePak`.
 - `TitleRuntime.telemetry_receipt` exports per-zone metrics and capture markers only when telemetry and log consent are both enabled.
