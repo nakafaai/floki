@@ -140,7 +140,13 @@ For `coated-glass`, use the [glass CPU exporter](../film_host/README.md#publish-
 
 For [skin-wax](../../docs/skin-wax.md), the comparator also checks the two solids, lights, camera and reviewed shader. Add `--benchmark-sha256 HEX` to verify the optional timing, replay and peak process memory receipt against this exact capture.
 
-The other scene IDs are `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
+For `macro-hair`, use the [hair CPU exporter](../film_host/README.md#publish-a-macro-hair-cpu-reference). The same comparison checks bind the canonical ribbons, fiber optics, lighting, camera, shader and four shutter periods. A calibration that borrows this slot remains a separate subject.
+
+```sh
+./floki linear-compare macro-hair captures/hair --reference-sha256 "$referencePin" --receipt-sha256 "$receiptPin"
+```
+
+The fourth rendering scene is `simulation-volume`. Each scene needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
 
 Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidate) to publish the three candidate files in a new directory. Add the two approved reference files there. Both JSON files use Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
 

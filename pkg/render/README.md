@@ -229,6 +229,24 @@ Call `chart.mean(pixel, samples)?` with a zero-based raster index and a positive
 
 Use [SkinWax](transport/skin_wax.blood) to trace a pair of tapered solids under the same white lights. Inspect the thin edges for transmission and the bases for warm scattering. The [walkthrough](../../docs/skin-wax.md) covers individual CPU samples, material controls and a full comparison.
 
+## Inspect macro hair on the CPU
+
+[MacroHair](transport/macro_hair.blood) frames nine crossing fibers at 24 mm focus. Their projected widths range from 66 to 82 micrometres. Each centerline becomes 20 paired ribbon spans with smooth tangents. The backlight illuminates forward transmission (TT). Two front lights resolve surface reflection (R) and a warmer internal reflection (TRT). Neighboring ribbons can block each light.
+
+```blood
+let hair = floki_render.transport.MacroHair.new(.Dxr)?
+let inputs = hair.inputs().digest()
+let pixel: u64 = 540 * 1920 + 960
+let prefix = hair.mean(pixel, 64)?
+let reference = hair.mean(pixel, 4096)?
+```
+
+The constructor plans the DXR candidate offline. Inspect `hair.request()`, `hair.scene()`, `hair.plan()` and `hair.inputs()` before approving the pin. The camera replays FilmPath's four random dimensions at absolute pixel and sample indices. The reference widens the packed geometry and coefficients, intersects the same triangles in binary64, and accumulates linear AP1 before rounding once to RGB binary32. The 64-sample prefix measures CPU convergence only.
+
+The [fiber model](transport/fiber.blood) evaluates dielectric Fresnel at the signed impact parameter. Eumelanin and pheomelanin give three optical depths per radius. The path length follows refraction through the circular cross section. A trimmed logistic describes azimuth, and a folded Gaussian in the sine of elevation includes the solid angle measure. The residual lobe sums surviving internal reflections. The model uses direct lighting with opaque visibility between fibers. It omits secondary scattering between distinct fibers.
+
+Run the [CPU controls](transport/macro_hair_tests.blood) with `blood --frozen test pkg/render/transport/macro_hair_tests.blood --engine native`. Use the [film host](../film_host/README.md#publish-a-macro-hair-cpu-reference) for a complete reference.
+
 ## Trace coated glass and dispersion on the CPU
 
 [CoatedGlass](transport/glass.blood) builds the [ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md) prism from the [benchmark schedule](../film/benchmark.blood). The camera looks along negative Z at eight outward-wound triangles. A white disk behind the prism lights its transmission edge. A second disk behind the camera appears in reflection. Every facet is nonemissive. The chart adapter rejects optical scenes, including those with a black environment.
