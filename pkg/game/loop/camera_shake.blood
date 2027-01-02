@@ -1,0 +1,316 @@
+/// Camera pose matrices, trauma-based C2 value-noise screen shake (`trauma^2`
+/// translational + rotational roll shake), and smooth Cut / Linear / Hermite /
+/// Dolly camera transitions for the Floki Camera Rig Library.
+namespace floki_game
+
+/// Camera blend curve used when switching between camera rigs or cinematic shots.
+@derive(Copy, Eq)
+pub enum CameraBlendKind {
+    Cut,
+    Linear,
+    Hermite,
+    Dolly,
+}
+
+/// Complete camera pose emitted by any rig in the Camera Rig Library before or
+/// after screen shake and transition blending.
+@derive(Eq)
+pub struct CameraPose {
+    pub eye: floki_math.Vec3
+    pub target: floki_math.Vec3
+    pub up: floki_math.Vec3
+    pub orientation: floki_math.Quat
+    pub fov_y_rad: f64 = 1.0471975511965976
+    pub near_m: f64 = 0.08
+    pub far_m: f64 = 500.0
+    pub is_ortho: bool = false
+    pub ortho_half_height: f64 = 6.0
+    pub roll_rad: f64 = 0.0
+    pub pixel_snap_remainder: floki_math.Vec2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
+}
+
+/// Resolved per-frame camera matrices and Gribb-Hartmann frustum ready for `GpuWorld`.
+@derive(Eq)
+pub struct CameraRigFrame {
+    pub pose: CameraPose
+    pub view: floki_math.Mat4
+    pub projection: floki_math.Mat4
+    pub view_projection: floki_math.Mat4
+    pub prev_view_projection: floki_math.Mat4
+    pub inv_view_projection: floki_math.Mat4
+    pub frustum: floki_math.Frustum
+    pub cut_this_frame: bool
+}
+
+priv fn loop_quat_shortest_nlerp(a: floki_math.Quat, b: floki_math.Quat, t: f64) -> floki_math.Quat {
+    let u = std.f64.clamp(t, 0.0, 1.0)
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let inv = 1.0 - u
+    let rx = a.x * inv + b.x * (u * sign)
+    let ry = a.y * inv + b.y * (u * sign)
+    let rz = a.z * inv + b.z * (u * sign)
+    let rw = a.w * inv + b.w * (u * sign)
+    let n = std.f64.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+    if !std.f64.is_finite(n) || n <= 1.0e-12 {
+        return floki_math.Quat.IDENTITY
+    }
+    floki_math.Quat { x: rx / n, y: ry / n, z: rz / n, w: rw / n }
+}
+
+priv fn loop_ortho_reversed_z(
+    half_width: f64,
+    half_height: f64,
+    near_m: f64,
+    far_m: f64,
+) -> floki_math.Mat4 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(half_width) || !std.f64.is_finite(half_height) ||
+        half_width <= 0.0 || half_height <= 0.0 ||
+        !std.f64.is_finite(near_m) || !std.f64.is_finite(far_m) || far_m <= near_m {
+        fail .Invalid { field: "loop.camera.ortho" }
+    }
+    let inv_d = 1.0 / (far_m - near_m)
+    // Right-handed -Z forward mapped to Reversed-Z [1.0 (near) .. 0.0 (far)].
+    floki_math.Mat4 {
+        r0: floki_math.Vec4 { x: 1.0 / half_width, y: 0.0, z: 0.0, w: 0.0 },
+        r1: floki_math.Vec4 { x: 0.0, y: 1.0 / half_height, z: 0.0, w: 0.0 },
+        r2: floki_math.Vec4 { x: 0.0, y: 0.0, z: inv_d, w: far_m * inv_d },
+        r3: floki_math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+}
+
+/// Build view, Reversed-Z projection, view-projection, inverse view-projection,
+/// and Gribb-Hartmann frustum for `pose`.
+pub fn CameraPose.build_frame(
+    pose: CameraPose,
+    aspect: f64,
+    prev_view_projection: Option<floki_math.Mat4>,
+    cut_this_frame: bool,
+) -> CameraRigFrame fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(aspect) || aspect <= 0.0 || !pose.eye.is_finite() || !pose.target.is_finite() {
+        fail .Invalid { field: "loop.camera.aspect" }
+    }
+    let view = floki_math.look_at(pose.eye, pose.target, pose.up)?
+    let projection = if pose.is_ortho {
+        loop_ortho_reversed_z(pose.ortho_half_height * aspect, pose.ortho_half_height, pose.near_m, pose.far_m)?
+    } else {
+        floki_math.perspective_reversed_z_infinite(pose.fov_y_rad, aspect, pose.near_m)?
+    }
+    let view_projection = projection.mul(view)
+    let inv_view_projection = view_projection.inverse()?
+    let frustum = floki_math.Frustum.from_view_projection(view_projection)?
+    let prev_vp = if cut_this_frame {
+        view_projection
+    } else {
+        prev_view_projection ?? view_projection
+    }
+    CameraRigFrame {
+        pose: pose.clone(),
+        view,
+        projection,
+        view_projection,
+        prev_view_projection: prev_vp,
+        inv_view_projection,
+        frustum,
+        cut_this_frame,
+    }
+}
+
+/// Deterministic 1D C2 value/gradient noise in `[-1.0, 1.0]` using SplitMix64
+/// integer lattice hashing and quintic Hermite (`6t^5 - 15t^4 + 10t^3`) fade.
+@overflow(wrap)
+priv fn loop_hash_lattice(seed: u64, ix: i64) -> f64 {
+    let x = seed ^ (ix.to_u64() * 0x9e37_79b9_7f4a_7c15u64)
+    let z = (x ^ (x >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let w = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    let out = w ^ (w >> 31u64)
+    ((out >> 11u64).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+}
+
+/// Evaluate smooth C2 1D value noise in `[-1.0, 1.0]`.
+pub fn camera_noise_1d(seed: u64, x: f64) -> f64 {
+    let fl = std.f64.floor(x)
+    let ix = fl.to_i64()
+    let t = x - fl
+    let fade = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    let v0 = loop_hash_lattice(seed, ix)
+    let v1 = loop_hash_lattice(seed, ix + 1)
+    v0 + (v1 - v0) * fade
+}
+
+/// Evaluated trauma screen shake sample in camera local space (`<= 64 B`).
+@derive(Copy, Eq)
+pub struct CameraShakeSample {
+    pub offset_local: floki_math.Vec3
+    pub pitch_rad: f64
+    pub yaw_rad: f64
+    pub roll_rad: f64
+}
+
+/// Trauma-based value-noise screen shake controller (`intensity = trauma^2`).
+@derive(Eq)
+pub struct CameraTraumaShake {
+    pub trauma: f64 = 0.0
+    pub decay_per_sec: f64 = 1.4
+    pub frequency_hz: f64 = 18.0
+    pub max_offset_m: f64 = 0.18
+    pub max_yaw_rad: f64 = 0.03
+    pub max_pitch_rad: f64 = 0.03
+    pub max_roll_rad: f64 = 0.075
+    pub elapsed_s: f64 = 0.0
+    pub seed: u64 = 0x517c_c1b7_2722_0a95u64
+}
+
+pub fn CameraTraumaShake.add_trauma(mut shake: CameraTraumaShake, amount: f64) -> () {
+    if !std.f64.is_finite(amount) || amount <= 0.0 { return }
+    shake.trauma = std.f64.clamp(shake.trauma + amount, 0.0, 1.0)
+}
+
+/// Advance shake clock by `dt_s` seconds, evaluate quadratic `trauma^2`
+/// translational + rotational roll shake, and decay trauma linearly toward zero.
+pub fn CameraTraumaShake.step(mut shake: CameraTraumaShake, dt_s: f64) -> CameraShakeSample {
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 {
+        return CameraShakeSample {
+            offset_local: floki_math.vec3(0.0, 0.0, 0.0),
+            pitch_rad: 0.0,
+            yaw_rad: 0.0,
+            roll_rad: 0.0,
+        }
+    }
+    shake.elapsed_s += dt_s
+    if shake.trauma <= 0.0 {
+        return CameraShakeSample {
+            offset_local: floki_math.vec3(0.0, 0.0, 0.0),
+            pitch_rad: 0.0,
+            yaw_rad: 0.0,
+            roll_rad: 0.0,
+        }
+    }
+    let intensity = shake.trauma * shake.trauma
+    let phase = shake.elapsed_s * shake.frequency_hz
+    let ox = camera_noise_1d(shake.seed ^ 0x1111u64, phase) * shake.max_offset_m * intensity
+    let oy = camera_noise_1d(shake.seed ^ 0x2222u64, phase + 13.7) * shake.max_offset_m * intensity
+    let oz = camera_noise_1d(shake.seed ^ 0x3333u64, phase + 29.3) * shake.max_offset_m * 0.5 * intensity
+    let pitch = camera_noise_1d(shake.seed ^ 0x4444u64, phase + 41.1) * shake.max_pitch_rad * intensity
+    let yaw = camera_noise_1d(shake.seed ^ 0x5555u64, phase + 57.9) * shake.max_yaw_rad * intensity
+    let roll = camera_noise_1d(shake.seed ^ 0x6666u64, phase + 73.5) * shake.max_roll_rad * intensity
+    shake.trauma = std.f64.max(0.0, shake.trauma - shake.decay_per_sec * dt_s)
+    CameraShakeSample {
+        offset_local: floki_math.vec3(ox, oy, oz),
+        pitch_rad: pitch,
+        yaw_rad: yaw,
+        roll_rad: roll,
+    }
+}
+
+/// Apply a `CameraShakeSample` onto a `CameraPose`, rotating eye offset into
+/// camera basis and applying pitch/yaw/roll shake cleanly.
+pub fn apply_camera_shake(pose: CameraPose, sample: CameraShakeSample) -> CameraPose {
+    let fwd = pose.orientation.rotate(floki_math.vec3(0.0, 0.0, -1.0))
+    let right = pose.orientation.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    let up = pose.orientation.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let world_off = right.scale(sample.offset_local.x)
+        .add(up.scale(sample.offset_local.y))
+        .add(fwd.scale(sample.offset_local.z))
+
+    let (sy, cy) = std.f64.sin_cos(sample.yaw_rad * 0.5)
+    let (sp, cp) = std.f64.sin_cos(sample.pitch_rad * 0.5)
+    let (sr, cr) = std.f64.sin_cos(sample.roll_rad * 0.5)
+    let q_yaw = floki_math.Quat { x: 0.0, y: sy, z: 0.0, w: cy }
+    let q_pitch = floki_math.Quat { x: sp, y: 0.0, z: 0.0, w: cp }
+    let q_roll = floki_math.Quat { x: 0.0, y: 0.0, z: -sr, w: cr }
+    let shaken_orient = pose.orientation.mul(q_yaw).mul(q_pitch).mul(q_roll)
+    let shaken_fwd = shaken_orient.rotate(floki_math.vec3(0.0, 0.0, -1.0))
+    let shaken_up = shaken_orient.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let focus_dist = std.f64.max(1.0, pose.target.sub(pose.eye).length())
+    let eye = pose.eye.add(world_off)
+    CameraPose {
+        eye,
+        target: eye.add(shaken_fwd.scale(focus_dist)),
+        up: shaken_up,
+        orientation: shaken_orient,
+        roll_rad: pose.roll_rad + sample.roll_rad,
+        ..pose
+    }
+}
+
+/// Active camera transition interpolating from `from_pose` to a live target pose.
+@derive(Eq)
+pub struct CameraTransition {
+    pub active: bool = false
+    pub kind: CameraBlendKind = .Hermite
+    pub from_pose: CameraPose
+    pub elapsed_s: f64 = 0.0
+    pub duration_s: f64 = 0.35
+    pub dolly_arc_height_m: f64 = 0.0
+}
+
+pub fn CameraTransition.idle(initial: CameraPose) -> CameraTransition {
+    CameraTransition { active: false, from_pose: initial.clone() }
+}
+
+pub fn CameraTransition.start(
+    mut tr: CameraTransition,
+    from_pose: CameraPose,
+    kind: CameraBlendKind,
+    duration_s: f64,
+    dolly_arc_height_m: f64 = 0.0,
+) -> () {
+    tr.from_pose = from_pose.clone()
+    tr.kind = kind
+    tr.elapsed_s = 0.0
+    tr.dolly_arc_height_m = dolly_arc_height_m
+    if kind == .Cut || !std.f64.is_finite(duration_s) || duration_s <= 0.0 {
+        tr.duration_s = 0.0
+        tr.active = false
+    } else {
+        tr.duration_s = duration_s
+        tr.active = true
+    }
+}
+
+/// Advance the active transition by `dt_s` and evaluate the blended `CameraPose`.
+pub fn CameraTransition.evaluate(mut tr: CameraTransition, target_pose: CameraPose, dt_s: f64) -> CameraPose {
+    if !tr.active { return target_pose }
+    if std.f64.is_finite(dt_s) && dt_s > 0.0 {
+        tr.elapsed_s += dt_s
+    }
+    let raw_t = if tr.duration_s <= 0.0 { 1.0 } else { std.f64.clamp(tr.elapsed_s / tr.duration_s, 0.0, 1.0) }
+    if raw_t >= 1.0 {
+        tr.active = false
+        return target_pose
+    }
+    let w = match tr.kind {
+        .Cut => 1.0,
+        .Linear => raw_t,
+        .Hermite => raw_t * raw_t * (3.0 - 2.0 * raw_t),
+        .Dolly => raw_t * raw_t * raw_t * (10.0 + raw_t * (6.0 * raw_t - 15.0)),
+    }
+    let a = tr.from_pose
+    let b = target_pose
+    let arc_y = if tr.kind == .Dolly {
+        4.0 * w * (1.0 - w) * tr.dolly_arc_height_m
+    } else {
+        0.0
+    }
+    let eye = a.eye.lerp(b.eye, w).add(floki_math.vec3(0.0, arc_y, 0.0))
+    let orient = loop_quat_shortest_nlerp(a.orientation, b.orientation, w)
+    let fwd = orient.rotate(floki_math.vec3(0.0, 0.0, -1.0))
+    let up = orient.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let dist_a = std.f64.max(1.0, a.target.sub(a.eye).length())
+    let dist_b = std.f64.max(1.0, b.target.sub(b.eye).length())
+    let dist = dist_a + (dist_b - dist_a) * w
+    CameraPose {
+        eye,
+        target: eye.add(fwd.scale(dist)),
+        up,
+        orientation: orient,
+        fov_y_rad: a.fov_y_rad + (b.fov_y_rad - a.fov_y_rad) * w,
+        near_m: a.near_m + (b.near_m - a.near_m) * w,
+        far_m: a.far_m + (b.far_m - a.far_m) * w,
+        is_ortho: b.is_ortho,
+        ortho_half_height: a.ortho_half_height + (b.ortho_half_height - a.ortho_half_height) * w,
+        roll_rad: a.roll_rad + (b.roll_rad - a.roll_rad) * w,
+        pixel_snap_remainder: b.pixel_snap_remainder,
+    }
+}

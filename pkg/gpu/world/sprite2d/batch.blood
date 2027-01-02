@@ -1,0 +1,554 @@
+/// Zero-allocation steady-state 2D GPU batchers for `GpuWorld`:
+///   - `Sprite2dBatch`: Y-sorted / Z-layered instanced sprite batcher using a
+///     zero-alloc iterative introsort over compact 16-byte packed `(z_layer,
+///     -sort_y, texture_id, order)` keys.
+///   - `Tilemap2dBatch`: chunked 16x16 tilemap batcher with 2D camera frustum
+///     culling emitting instanced tile quads strictly for visible chunks.
+///   - `Light2dBatch`: up to 128 dynamic 2D point/spot lights, 1024 2D shadow
+///     occluder segments, and multi-cascade 2D Radiance Cascades GI uniforms.
+namespace floki_gpu
+
+/// Compact 16-byte total-order sort key encoding `(z_layer asc, sort_y desc,
+/// texture_id asc, submit_index asc)` into two `u64` comparisons.
+@derive(Copy, Eq)
+priv struct Sprite2dSortKey {
+    priv hi: u64
+    priv lo: u64
+}
+
+/// Order-preserving IEEE-754 float32 -> descending `u32` (higher Y sorts FIRST).
+priv fn s2d_f32_desc_key(v: f32) -> u32 {
+    let clean = if v == 0.0f32 { 0.0f32 } else { v }
+    let bits = std.f32.to_bits(clean)
+    let asc = if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits ^ 0x8000_0000u32
+    }
+    asc ^ 0xffff_ffffu32
+}
+
+priv fn s2d_key_less(a: Sprite2dSortKey, b: Sprite2dSortKey) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+priv fn s2d_insertion_sort(mut keys: Vec<Sprite2dSortKey>, lo: u64, hi: u64) -> () {
+    let i = lo + 1u64
+    while i <= hi {
+        let cur = keys[i]
+        let j = i
+        while j > lo && s2d_key_less(cur, keys[j - 1u64]) {
+            keys[j] = keys[j - 1u64]
+            j -= 1u64
+        }
+        keys[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn s2d_sift_down(mut keys: Vec<Sprite2dSortKey>, base: u64, count: u64, root_in: u64) -> () {
+    let root = root_in
+    while 2u64 * root + 1u64 < count {
+        let left = 2u64 * root + 1u64
+        let swap_idx = root
+        if s2d_key_less(keys[base + swap_idx], keys[base + left]) {
+            swap_idx = left
+        }
+        if left + 1u64 < count && s2d_key_less(keys[base + swap_idx], keys[base + left + 1u64]) {
+            swap_idx = left + 1u64
+        }
+        if swap_idx == root { return }
+        let tmp = keys[base + root]
+        keys[base + root] = keys[base + swap_idx]
+        keys[base + swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn s2d_heapsort_range(mut keys: Vec<Sprite2dSortKey>, lo: u64, hi: u64) -> () {
+    let count = hi - lo + 1u64
+    if count <= 1u64 { return }
+    let start = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        s2d_sift_down(mut keys, lo, count, start)
+    }
+    let end = count
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = keys[lo]
+        keys[lo] = keys[lo + end]
+        keys[lo + end] = tmp
+        s2d_sift_down(mut keys, lo, end, 0u64)
+    }
+}
+
+/// Zero-allocation iterative introsort (median-of-3 quicksort + insertion sort
+/// for <= 20 elements + heapsort fallback on deep partitions) with fixed stack.
+priv fn s2d_introsort_keys(mut keys: Vec<Sprite2dSortKey>) -> () {
+    let n = keys.len()
+    if n <= 1u64 { return }
+    let already_sorted = for i in 1u64..n {
+        if s2d_key_less(keys[i], keys[i - 1u64]) { break false }
+    } else {
+        true
+    }
+    if already_sorted { return }
+
+    let stack_lo: [u64; 64] = [0u64; 64]
+    let stack_hi: [u64; 64] = [0u64; 64]
+    let stack_depth: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack_lo[0] = 0u64
+    stack_hi[0] = n - 1u64
+    stack_depth[0] = 32u32
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let lo = stack_lo[sp]
+        let hi = stack_hi[sp]
+        let depth = stack_depth[sp]
+        if hi <= lo { continue }
+        let len = hi - lo + 1u64
+        if len <= 20u64 {
+            s2d_insertion_sort(mut keys, lo, hi)
+            continue
+        }
+        if depth == 0u32 || sp >= 62u64 {
+            s2d_heapsort_range(mut keys, lo, hi)
+            continue
+        }
+
+        // Median-of-3 pivot placed at keys[mid].
+        let mid = lo + (len >> 1u64)
+        if s2d_key_less(keys[mid], keys[lo]) {
+            let t = keys[lo]
+            keys[lo] = keys[mid]
+            keys[mid] = t
+        }
+        if s2d_key_less(keys[hi], keys[lo]) {
+            let t = keys[lo]
+            keys[lo] = keys[hi]
+            keys[hi] = t
+        }
+        if s2d_key_less(keys[hi], keys[mid]) {
+            let t = keys[mid]
+            keys[mid] = keys[hi]
+            keys[hi] = t
+        }
+        let pivot = keys[mid]
+
+        // Hoare partition around pivot.
+        let i = lo
+        let j = hi
+        while true {
+            while s2d_key_less(keys[i], pivot) { i += 1u64 }
+            while s2d_key_less(pivot, keys[j]) { j -= 1u64 }
+            if i >= j { break }
+            let tmp = keys[i]
+            keys[i] = keys[j]
+            keys[j] = tmp
+            i += 1u64
+            j -= 1u64
+        }
+
+        // Push larger partition first so stack depth stays O(log N).
+        let left_len = j - lo + 1u64
+        let right_len = hi - j
+        if left_len > right_len {
+            if lo < j {
+                stack_lo[sp] = lo
+                stack_hi[sp] = j
+                stack_depth[sp] = depth - 1u32
+                sp += 1u64
+            }
+            if j + 1u64 < hi {
+                stack_lo[sp] = j + 1u64
+                stack_hi[sp] = hi
+                stack_depth[sp] = depth - 1u32
+                sp += 1u64
+            }
+        } else {
+            if j + 1u64 < hi {
+                stack_lo[sp] = j + 1u64
+                stack_hi[sp] = hi
+                stack_depth[sp] = depth - 1u32
+                sp += 1u64
+            }
+            if lo < j {
+                stack_lo[sp] = lo
+                stack_hi[sp] = j
+                stack_depth[sp] = depth - 1u32
+                sp += 1u64
+            }
+        }
+    }
+}
+
+/// Pre-allocated frame-reusable GPU instanced 2D sprite batcher enforcing
+/// strictly zero steady-state heap allocations across Y-sort + texture batching.
+pub struct Sprite2dBatch {
+    priv raw_instances: Vec<Sprite2dInstance>
+    priv sort_keys: Vec<Sprite2dSortKey>
+    pub sorted_instances: Vec<Sprite2dInstance>
+    pub runs: Vec<Sprite2dBatchRun>
+    pub last_stats: Sprite2dStats
+}
+
+pub fn Sprite2dBatch.with_capacity(max_sprites: u64) -> Sprite2dBatch {
+    let cap = if max_sprites < 16u64 { 16u64 } else { max_sprites }
+    Sprite2dBatch {
+        raw_instances: Vec.with_capacity<Sprite2dInstance>(cap),
+        sort_keys: Vec.with_capacity<Sprite2dSortKey>(cap),
+        sorted_instances: Vec.with_capacity<Sprite2dInstance>(cap),
+        runs: Vec.with_capacity<Sprite2dBatchRun>(cap),
+        last_stats: Sprite2dStats {
+            sprite_count: 0u32,
+            draw_runs: 0u32,
+            normal_mapped_sprites: 0u32,
+            pad: 0u32,
+            upload_bytes: 0u64,
+            reserved: 0u64,
+        },
+    }
+}
+
+/// Clear per-frame sprite buffers while keeping pre-allocated backing storage (0 allocs).
+pub fn Sprite2dBatch.begin_frame(mut batch: Sprite2dBatch) -> () {
+    batch.raw_instances.clear()
+    batch.sort_keys.clear()
+    batch.sorted_instances.clear()
+    batch.runs.clear()
+}
+
+/// Submit one `Sprite2dInstance` into the current frame batch (0 allocs within capacity).
+pub fn Sprite2dBatch.push(mut batch: Sprite2dBatch, inst: Sprite2dInstance) -> bool {
+    if !(inst.size[0] > 0.0f32) || !(inst.size[1] > 0.0f32) ||
+        !std.f32.is_finite(inst.pos[0]) || !std.f32.is_finite(inst.pos[1]) ||
+        !std.f32.is_finite(inst.sort_y) {
+        return false
+    }
+    let order_idx = batch.raw_instances.len().to_u32()
+    let z_biased = ((inst.z_layer_flags >> 16u32) & 0xffffu32).to_u64()
+    let y_desc = s2d_f32_desc_key(inst.sort_y).to_u64()
+    let hi = (z_biased << 32u64) | y_desc
+    let lo = (inst.texture_id.to_u64() << 32u64) | order_idx.to_u64()
+    batch.raw_instances.push(inst)
+    batch.sort_keys.push(Sprite2dSortKey { hi, lo })
+    true
+}
+
+/// Sort all queued sprites by `(z_layer asc, sort_y desc, texture_id asc, order asc)`,
+/// scatter into `sorted_instances`, and emit contiguous per-texture `runs` with zero allocs.
+pub fn Sprite2dBatch.finalize(mut batch: Sprite2dBatch) -> Sprite2dStats {
+    let n = batch.raw_instances.len()
+    s2d_introsort_keys(mut batch.sort_keys)
+    batch.sorted_instances.clear()
+    batch.runs.clear()
+
+    let normal_count: u32 = 0u32
+    for i in 0u64..n {
+        let src_idx = (batch.sort_keys[i].lo & 0xffff_ffffu64)
+        let inst = batch.raw_instances[src_idx]
+        if inst.normal_tex_id != GPU_TEX_NONE {
+            normal_count += 1u32
+        }
+        batch.sorted_instances.push(inst)
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let tex = batch.sorted_instances[i].texture_id
+        let ntex = batch.sorted_instances[i].normal_tex_id
+        let start = i
+        i += 1u64
+        while i < n &&
+            batch.sorted_instances[i].texture_id == tex &&
+            batch.sorted_instances[i].normal_tex_id == ntex {
+            i += 1u64
+        }
+        batch.runs.push(Sprite2dBatchRun {
+            texture_id: tex,
+            normal_tex_id: ntex,
+            first_instance: start.to_u32(),
+            instance_count: (i - start).to_u32(),
+        })
+    }
+
+    let stats = Sprite2dStats {
+        sprite_count: n.to_u32(),
+        draw_runs: batch.runs.len().to_u32(),
+        normal_mapped_sprites: normal_count,
+        pad: 0u32,
+        upload_bytes: n * SPRITE2D_INSTANCE_BYTES,
+        reserved: 0u64,
+    }
+    batch.last_stats = stats
+    stats
+}
+
+priv fn s2d_push_f32_bits(mut buf: std.bytes.Bytes, v: f32) -> () {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    buf.push_u32_le(bits)
+}
+
+/// Deterministic 64-char hex BLAKE3 digest over the sorted 2D sprite batch.
+pub fn Sprite2dBatch.blake3_hex(batch: Sprite2dBatch) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("FLKS2D01")
+    buf.push_u32_le(batch.runs.len().to_u32())
+    for r in batch.runs {
+        buf.push_u32_le(r.texture_id)
+        buf.push_u32_le(r.normal_tex_id)
+        buf.push_u32_le(r.first_instance)
+        buf.push_u32_le(r.instance_count)
+    }
+    buf.push_u32_le(batch.sorted_instances.len().to_u32())
+    for sp in batch.sorted_instances {
+        s2d_push_f32_bits(mut buf, sp.pos[0])
+        s2d_push_f32_bits(mut buf, sp.pos[1])
+        s2d_push_f32_bits(mut buf, sp.sort_y)
+        buf.push_u32_le(sp.uv_min_f16)
+        buf.push_u32_le(sp.uv_max_f16)
+        buf.push_u32_le(sp.texture_id)
+        buf.push_u32_le(sp.z_layer_flags)
+    }
+    std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Chunked 16x16 Tilemap Batcher with Frustum Culling
+// ---------------------------------------------------------------------------
+
+/// Compact occupied tile entry inside a `16x16` `TilemapChunk2d` (`8 B`).
+@derive(Copy, Eq)
+pub struct TilemapCell2d {
+    pub local_x: u8
+    pub local_y: u8
+    pub flags: u16
+    pub tile_index: u32
+}
+
+/// One `16x16` tilemap chunk carrying world bounds and occupied cells.
+pub struct TilemapChunk2d {
+    pub chunk_x: i32
+    pub chunk_y: i32
+    pub z_layer: i16
+    pub tile_size: f32
+    pub texture_id: u32
+    pub atlas_cols: u16
+    pub atlas_rows: u16
+    pub cells: Vec<TilemapCell2d>
+}
+
+/// Chunked tilemap GPU batcher performing 2D camera frustum culling so ONLY
+/// visible chunks emit instanced `Tile2dInstance` quads into reusable buffers.
+pub struct Tilemap2dBatch {
+    pub chunks: Vec<TilemapChunk2d>
+    pub emitted_tiles: Vec<Tile2dInstance>
+    pub last_stats: Tilemap2dStats
+}
+
+pub fn Tilemap2dBatch.with_capacity(max_chunks: u64, max_emitted_tiles: u64) -> Tilemap2dBatch {
+    Tilemap2dBatch {
+        chunks: Vec.with_capacity<TilemapChunk2d>(max_chunks),
+        emitted_tiles: Vec.with_capacity<Tile2dInstance>(max_emitted_tiles),
+        last_stats: Tilemap2dStats {
+            total_chunks: 0u32,
+            visible_chunks: 0u32,
+            culled_chunks: 0u32,
+            emitted_tiles: 0u32,
+            upload_bytes: 0u64,
+            reserved: 0u64,
+        },
+    }
+}
+
+pub fn Tilemap2dBatch.add_chunk(mut batch: Tilemap2dBatch, move chunk: TilemapChunk2d) -> () {
+    batch.chunks.push(move chunk)
+}
+
+/// Frustum-cull all registered chunks against `[view_min_x..view_max_x, view_min_y..view_max_y]`
+/// and emit `Tile2dInstance` quads strictly for intersecting chunks (0 allocs within capacity).
+pub fn Tilemap2dBatch.cull_and_emit(
+    mut batch: Tilemap2dBatch,
+    view_min_x: f32,
+    view_min_y: f32,
+    view_max_x: f32,
+    view_max_y: f32,
+) -> Tilemap2dStats {
+    batch.emitted_tiles.clear()
+    let total = batch.chunks.len().to_u32()
+    let visible: u32 = 0u32
+    let culled: u32 = 0u32
+
+    for ci in 0u64..batch.chunks.len() {
+        let ch: view TilemapChunk2d = batch.chunks[ci]
+        let span = ch.tile_size * TILEMAP2D_CHUNK_EDGE.to_f32()
+        let bx0 = ch.chunk_x.to_f32() * span
+        let by0 = ch.chunk_y.to_f32() * span
+        let bx1 = bx0 + span
+        let by1 = by0 + span
+        if bx1 < view_min_x || bx0 > view_max_x || by1 < view_min_y || by0 > view_max_y {
+            culled += 1u32
+            continue
+        }
+        visible += 1u32
+        let cols = if ch.atlas_cols == 0u16 { 1u32 } else { ch.atlas_cols.to_u32() }
+        let rows = if ch.atlas_rows == 0u16 { 1u32 } else { ch.atlas_rows.to_u32() }
+        let du = 1.0f32 / cols.to_f32()
+        let dv = 1.0f32 / rows.to_f32()
+        let total_atlas = cols * rows
+
+        for k in 0u64..ch.cells.len() {
+            let cell = ch.cells[k]
+            let idx = cell.tile_index % total_atlas
+            let u0 = (idx % cols).to_f32() * du
+            let v0 = (idx / cols).to_f32() * dv
+            batch.emitted_tiles.push(Tile2dInstance {
+                world_pos: [
+                    bx0 + cell.local_x.to_f32() * ch.tile_size,
+                    by0 + cell.local_y.to_f32() * ch.tile_size,
+                ],
+                tile_size: [ch.tile_size, ch.tile_size],
+                uv_min_f16: gpu_pack_f16x2(u0, v0),
+                uv_max_f16: gpu_pack_f16x2(u0 + du, v0 + dv),
+                texture_id: ch.texture_id,
+                z_layer_flags: sprite2d_pack_layer_flags(ch.z_layer, cell.flags.to_u32()),
+            })
+        }
+    }
+
+    let emitted = batch.emitted_tiles.len().to_u32()
+    let stats = Tilemap2dStats {
+        total_chunks: total,
+        visible_chunks: visible,
+        culled_chunks: culled,
+        emitted_tiles: emitted,
+        upload_bytes: emitted.to_u64() * TILE2D_INSTANCE_BYTES,
+        reserved: 0u64,
+    }
+    batch.last_stats = stats
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 2D Normal-Mapped Point/Spot Lighting & Radiance Cascades GI Batch
+// ---------------------------------------------------------------------------
+
+/// Dynamic 2D lighting, shadow occluder, and 2D Radiance Cascades GI batch
+/// supporting up to 128 point/spot lights and 1,024 occluder segments (0 allocs steady state).
+pub struct Light2dBatch {
+    pub lights: Vec<Light2dGpu>
+    pub occluders: Vec<OccluderSegment2d>
+    pub radiance: Radiance2dCascadeParams
+}
+
+pub fn Light2dBatch.new(radiance: Radiance2dCascadeParams = Radiance2dCascadeParams {}) -> Light2dBatch {
+    Light2dBatch {
+        lights: Vec.with_capacity<Light2dGpu>(SPRITE2D_MAX_LIGHTS.to_u64()),
+        occluders: Vec.with_capacity<OccluderSegment2d>(SPRITE2D_MAX_OCCLUDERS.to_u64()),
+        radiance,
+    }
+}
+
+pub fn Light2dBatch.begin_frame(mut batch: Light2dBatch) -> () {
+    batch.lights.clear()
+    batch.occluders.clear()
+}
+
+pub fn Light2dBatch.push_light(mut batch: Light2dBatch, light: Light2dGpu) -> bool {
+    if batch.lights.len() >= SPRITE2D_MAX_LIGHTS.to_u64() { return false }
+    if !(light.intensity > 0.0f32) || !(light.radius > 0.0f32) { return false }
+    batch.lights.push(light)
+    true
+}
+
+pub fn Light2dBatch.push_occluder(mut batch: Light2dBatch, seg: OccluderSegment2d) -> bool {
+    if batch.occluders.len() >= SPRITE2D_MAX_OCCLUDERS.to_u64() { return false }
+    batch.occluders.push(seg)
+    true
+}
+
+pub fn Light2dBatch.set_radiance_params(mut batch: Light2dBatch, params: Radiance2dCascadeParams) -> () {
+    batch.radiance = params
+}
+
+/// Exact 2D ray-segment intersection test returning true if `seg` blocks the
+/// line of sight strictly between `p0` and `p1` (matching GPU shader shadow test).
+pub fn light2d_segment_blocks(p0: [f32; 2], p1: [f32; 2], seg: OccluderSegment2d) -> bool {
+    if seg.opacity <= 0.0f32 { return false }
+    let r_x = p1[0] - p0[0]
+    let r_y = p1[1] - p0[1]
+    let s_x = seg.bx - seg.ax
+    let s_y = seg.by - seg.ay
+    let denom = r_x * s_y - r_y * s_x
+    if std.f32.abs(denom) < 1.0e-7f32 { return false }
+    let qpx = seg.ax - p0[0]
+    let qpy = seg.ay - p0[1]
+    let t = (qpx * s_y - qpy * s_x) / denom
+    let u = (qpx * r_y - qpy * r_x) / denom
+    t > 1.0e-4f32 && t < 0.9999f32 && u >= 0.0f32 && u <= 1.0f32
+}
+
+/// CPU reference evaluation of 2D normal-mapped direct lighting + occluder shadows
+/// at world position `pos` with tangent-space unit normal `normal_xyz` (matches GPU shaders).
+pub fn Light2dBatch.evaluate_irradiance(
+    batch: Light2dBatch,
+    pos: [f32; 2],
+    normal_xyz: [f32; 3],
+) -> [f32; 3] {
+    let acc_r = batch.radiance.ambient_rgb[0]
+    let acc_g = batch.radiance.ambient_rgb[1]
+    let acc_b = batch.radiance.ambient_rgb[2]
+
+    for li in 0u64..batch.lights.len() {
+        let l = batch.lights[li]
+        let dx = l.pos[0] - pos[0]
+        let dy = l.pos[1] - pos[1]
+        let dist2 = dx * dx + dy * dy
+        let r2 = l.radius * l.radius
+        if dist2 >= r2 { continue }
+        let dist = std.f32.sqrt(dist2)
+        let falloff = 1.0f32 - dist / l.radius
+        let atten = falloff * falloff
+
+        // Spot cone factor when light is a Spot.
+        let spot_w = 1.0f32
+        if l.kind() == .Spot && dist > 1.0e-5f32 {
+            let from_light_x = -dx / dist
+            let from_light_y = -dy / dist
+            let cos_a = from_light_x * l.dir[0] + from_light_y * l.dir[1]
+            let inner = gpu_f16_to_f32((l.inner_outer_cos_f16 & 0xffffu32).to_u16())
+            let outer = gpu_f16_to_f32(((l.inner_outer_cos_f16 >> 16u32) & 0xffffu32).to_u16())
+            let span = std.f32.max(inner - outer, 1.0e-4f32)
+            let t = std.f32.clamp((cos_a - outer) / span, 0.0f32, 1.0f32)
+            spot_w = t * t * (3.0f32 - 2.0f32 * t)
+            if spot_w <= 0.0f32 { continue }
+        }
+
+        // Shadow-caster occluder test.
+        let vis = 1.0f32
+        if ((l.kind_flags >> 8u32) & LIGHT2D_FLAG_CAST_SHADOWS) != 0u32 {
+            for oi in 0u64..batch.occluders.len() {
+                if light2d_segment_blocks(pos, l.pos, batch.occluders[oi]) {
+                    vis *= 1.0f32 - std.f32.clamp(batch.occluders[oi].opacity, 0.0f32, 1.0f32)
+                    if vis <= 0.001f32 { break }
+                }
+            }
+        }
+        if vis <= 0.001f32 { continue }
+
+        // 2D normal-mapped N dot L using virtual light Z height.
+        let l3_len = std.f32.sqrt(dist2 + l.height_z * l.height_z)
+        let ndotl = std.f32.max(
+            0.0f32,
+            (normal_xyz[0] * dx + normal_xyz[1] * dy + normal_xyz[2] * l.height_z) / std.f32.max(l3_len, 1.0e-5f32),
+        )
+        let scale = l.intensity * atten * spot_w * vis * ndotl
+        acc_r += l.color[0] * scale
+        acc_g += l.color[1] * scale
+        acc_b += l.color[2] * scale
+    }
+    [acc_r, acc_g, acc_b]
+}

@@ -57,3 +57,7 @@ blood --frozen test pkg/host --engine native
 ```
 
 Covers settings/rebind, audio ring, `.fpak` progressive verification, runtime/save/restore/telemetry, driver catch-up/slots, `HostWorldBridge`, `HudRenderPacket` and FPS controls on CPU.
+
+## Unified gameplay loop coordinator
+
+[`gameplay/coordinator.blood`](gameplay/coordinator.blood) provides `GameWorldCoordinator` and `GameFrameExtract`, orchestrating the cohesive `Input -> FixedUpdate@240Hz -> Extract -> RenderPacket` loop across `floki_game.FixedTimestepClock`, `floki_game.TransformHistory`, `floki_game.CameraRigController`, `floki_gpu.GpuVfxBatch`, `floki_gpu.Sprite2dBatch`, `floki_gpu.Tilemap2dBatch`, `floki_gpu.Light2dBatch`, `floki_gpu.PixelPerfectViewport`, `floki_audio.RealtimeAudioMixer`, and `floki_hud.StandardGameMenus`. Each extracted frame produces a deterministic BLAKE3-digested `GameFrameExtract` carrying a ready-to-present `floki_gpu.GpuWorldFrame` (with interpolated 3D draw transforms, `prev_transform` motion vectors, and lowered HUD vertices). Run `blood --frozen --read-only-store test pkg/host/gameplay --release --engine native` to verify the full end-to-end integration test ([`gameplay/coordinator_tests.blood`](gameplay/coordinator_tests.blood)).
