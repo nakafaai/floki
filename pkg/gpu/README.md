@@ -45,6 +45,118 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Reorder a bounce and resample lighting
+
+The [integrator](integrator/shaders.blood) exposes standalone compute programs
+and CPU reference operations in `floki_gpu.integrator`. The film renderer
+does not dispatch them automatically. Run
+`blood --frozen test pkg/gpu/integrator --engine native --show-output`
+for deterministic measurements without opening an adapter.
+
+### Coherent ray batches
+
+Use [`Bounce.key`](integrator/ser_reorder.blood) with a 16-bit material,
+4-bit BSDF, 3-bit lobe, 8-bit roughness bucket, nonzero direction and
+two 8-bit screen cell coordinates. The hit bit separates the environment.
+Directions use octahedral projection and cells use Morton order. Call
+`reorder` with two distinct, equal-length index buffers. Keep payloads
+and random streams indexed by the original ray ID. The CPU sort makes
+eight stable byte passes and needs 8 bytes of key and 8 bytes of index
+storage per ray, plus a 1,024-byte histogram. [Warp tests](integrator/ser_reorder_tests.blood)
+count distinct shader tuples per 32 active lanes. That metric cannot
+predict device occupancy or execution time.
+
+For the [portable GPU sort](integrator/radix_kernels.blood), start with
+`serEncode` or supply keys directly. Encoding reads a 32-byte record
+with four uint fields (material, BSDF, lobe, roughness), three direction
+floats and one uint with cell X and Y in the lowest two bytes and hit
+in bit 31. It writes one 8-byte key. Bind this output as the keys input
+after a barrier. For each radix digit dispatch
+`serHistogram`, `serPrefix`, then `serScatter` for shifts 0 through 60
+in increments of four. Use 128 lanes and round up to full groups. Prefix
+uses **one** group. Insert a buffer barrier between dispatches, then swap
+index buffers after each scatter. Shift zero uses identity order. Reserve
+64 bytes of bin storage per group. For each digit the two ray passes read
+two keys, read two indices (zero on the first digit), read one bin offset
+and write one index per ray. That is 504 logical bytes per ray over 16
+digits plus 256 bytes per group per digit for histogram and prefix traffic.
+Actual cache and DRAM traffic depends on the device.
+
+On DXR 1.2 with Shader Model 6.9, [`dxr_ser_library()`](integrator/radix_kernels.blood)
+emits a separate ray-generation shader with a hit object and a coherence
+hint. Bind the acceleration structure, rays and low/high keys at t0 to t2,
+and radiance at u0. Supply matching hit and miss shaders with a float4
+payload. The driver may ignore the reorder hint.
+
+### Direct and indirect reservoirs
+
+1. For [direct light](integrator/restir_di.blood), call `DiReservoir.initial`
+   with the light count and a visible target evaluator. It draws 32 uniform
+   light and UV proposals and retains one sample. For [indirect light](integrator/restir_gi.blood),
+   initialize `GiReservoir` from one traced bounce and its solid-angle PDF.
+   The secondary radiance must be valid in each reconnected direction.
+2. Select [`Neighborhood.temporal`](integrator/neighborhood.blood) with
+   previous minus current motion in pixels, then call `reuse` on the fresh
+   reservoir. Use unit geometric normals and positive linear depth. A
+   normal dot product below 0.9 or relative depth change above 5% rejects
+   history. Temporal confidence saturates at 20. Retain the temporal result
+   as next frame's history.
+3. Use `Neighborhood.spatial` with three to five rotated disk taps and
+   immutable temporal buffers for both local and neighboring inputs.
+   Write to a separate destination. Multiply the selected RGB integrand
+   by `final_weight`. A zero weight denotes no usable sample.
+
+Pairwise MIS averages one balance estimate per accepted neighbor. At
+sample x, the two densities are proportional to `M_r p_r(x) J` and
+`K M_q p_q(x)` for K pairs. Evaluate both directions, including occlusion.
+Black draws retain confidence. Invalid shifts give the receiver the entire
+pair weight at that point. The GI determinant is the receiver-to-source
+ratio of projected solid angle per unit secondary area, accepted in
+[1/32, 32]. Reset history on changes to light identities, occluders or
+secondary radiance unless the evaluator can reconstruct both domains.
+Keep the canonical proposal's support complete.
+
+| Structured record | Stride | Temporal read + write | Spatial read + write, K = 4 |
+| --- | ---: | ---: | ---: |
+| SerRayKey | 8 B | n/a | n/a |
+| DiReservoir | 32 B | 96 B | 192 B |
+| GiReservoir | 64 B | 192 B | 384 B |
+
+Use 64-byte-aligned buffer starts. These scalar layouts have 4-byte ABI
+alignment. Including the initial write gives 320 and 640 logical reservoir
+bytes per pixel respectively, excluding surfaces, light data, visibility
+queries and final shading. The [ABI tests](integrator/shaders_tests.blood)
+check scalar order and array strides.
+
+### Compile and bind the compute passes
+
+Use `shaders(.Hlsl)` with Shader Model 6.6 and DXR 1.1 inline queries or
+`shaders(.Metal)` with Metal 3.1. The [lighting kernels](integrator/reservoir_kernels.blood)
+use 64 lanes, one pixel per thread. Dispatch `diInitial`, `diTemporal` and
+`diSpatial` in order. Supply first-bounce records for `giTemporal`, then run
+`giSpatial`. Synchronize each producer before its consumers. Use a fresh
+frame seed and stable opaque triangle geometry. These kernels use unit
+Lambertian reflectance. Emitters have a corner position, scalar power and
+two spanning vectors. Zero vectors denote a point intensity. Otherwise
+power is emitted radiance and the cross product gives oriented area.
+
+| Inputs | HLSL | Metal buffer |
+| --- | --- | --- |
+| Frame words (width, height, seed, taps, lights, rays, shift, reserved) | b0 | 0 |
+| SER features, encoded keys | t11, u4 | 1, 2 |
+| SER keys, input indices, output indices, bins | t0, t1, u0, u1 | 1, 2, 3, 4 |
+| Scene, receivers, source surfaces, backward motion | t2 to t5 | 1 to 4 |
+| Emitters | t6 | 9 |
+| DI local, sources, output | t7, t8, u2 | 6, 7, 8 |
+| GI local, sources, output | t9, t10, u3 | 6, 7, 8 |
+
+[Direct tests](integrator/restir_di_tests.blood) enumerate disjoint visibility
+and compare 128 point lights with uniform, power and mixture sampling.
+[Indirect tests](integrator/restir_gi_tests.blood) compare cosine path tracing
+with reuse against a half-disk integral. One retained sample still costs
+multiple proposals and visibility queries. Report MSE independently of
+frame time and compare initial RIS as well as the one-draw baselines.
+
 ## Run a solver on Direct3D 12
 
 On Win64, pass a sealed DXIL [solver plan](solver/dispatch.blood) and a [`DxQueryRequest`](dx_query.blood) to [`solver_windows(request, plan)`](solver/direct3d/dispatch.blood). Select the reserved hardware adapter by index, set a buffer budget and a timeout from 1 to 60,000 milliseconds, and explicitly set `allow_hardware`. The default request refuses execution. The compute device must support Shader Model 6.6.

@@ -1,0 +1,205 @@
+namespace floki_gpu.integrator
+
+priv fn radix_resources() -> str {
+    """
+    StructuredBuffer<SerRayKey> keys : register(t0);
+    StructuredBuffer<uint> orderIn : register(t1);
+    StructuredBuffer<SerFeatures> features : register(t11);
+    RWStructuredBuffer<SerRayKey> encoded : register(u4);
+    RWStructuredBuffer<uint> orderOut : register(u0);
+    RWStructuredBuffer<uint> bins : register(u1);
+    groupshared uint masks[64];
+    groupshared uint scan[128];
+    """
+}
+
+priv fn encode_kernel(metal: bool) -> str {
+    let entry = if metal {
+        """
+        kernel void serEncode(constant Frame& frame [[buffer(0)]],
+            device const SerFeatures* features [[buffer(1)]],
+            device SerRayKey* encoded [[buffer(2)]], uint index [[thread_position_in_grid]]) {
+        """
+    } else {
+        """
+        [numthreads(128, 1, 1)]
+        void serEncode(uint3 threadId : SV_DispatchThreadID) {
+            uint index = threadId.x;
+        """
+    }
+    """
+    uint spreadByte(uint value) {
+        uint v = value & 255u;
+        v = (v | (v << 4u)) & 0x0f0fu;
+        v = (v | (v << 2u)) & 0x3333u;
+        return (v | (v << 1u)) & 0x5555u;
+    }
+    uint octDirection(float3 d) {
+        float norm = abs(d.x) + abs(d.y) + abs(d.z);
+        if (!(norm > 0.0f) || !isfinite(norm)) return 0u;
+        float2 p = d.xy / norm;
+        if (d.z < 0.0f) {
+            float2 signs = float2(p.x < 0.0f ? -1.0f : 1.0f, p.y < 0.0f ? -1.0f : 1.0f);
+            p = (1.0f - abs(p.yx)) * signs;
+        }
+        uint2 q = uint2(floor((clamp(p, -1.0f, 1.0f) + 1.0f) * 127.5f + 0.5f));
+        return q.x | (q.y << 8u);
+    }
+    $entry
+        if (index >= frame.rays) return;
+        SerFeatures f = features[index];
+        uint tile = spreadByte(f.cellAndHit) | (spreadByte(f.cellAndHit >> 8u) << 1u);
+        SerRayKey key;
+        key.low = (octDirection(float3(f.dx, f.dy, f.dz)) << 16u) | tile;
+        key.high = (f.cellAndHit & 0x80000000u) == 0u ? 0u :
+            0x80000000u | ((f.material & 65535u) << 15u) | ((f.bsdf & 15u) << 11u)
+            | ((f.lobe & 7u) << 8u) | (f.roughness & 255u);
+        encoded[index] = key;
+    }
+    """
+}
+
+priv fn radix_entry(metal: bool, name: str) -> str {
+    if !metal {
+        return """
+        [numthreads(128, 1, 1)]
+        void $name(uint3 threadId : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+            uint index = threadId.x;
+        """
+    }
+    """
+    kernel void $name(
+        constant Frame& frame [[buffer(0)]],
+        device const SerRayKey* keys [[buffer(1)]],
+        device const uint* orderIn [[buffer(2)]],
+        device uint* orderOut [[buffer(3)]],
+        device uint* bins [[buffer(4)]],
+        uint index [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    """
+}
+
+@derive(Copy, Eq)
+priv enum RadixStage { Histogram, Scatter }
+
+// Each group owns a 128-bit occupancy mask per digit. A stable rank
+// counts only earlier lanes in the same bin, independent of wave size.
+priv fn radix_pass(metal: bool, stage: RadixStage) -> str {
+    let scatter_pass = stage == .Scatter
+    let name = if scatter_pass { "serScatter" } else { "serHistogram" }
+    let entry = radix_entry(metal, name)
+    let storage = if metal { "threadgroup atomic_uint masks[64];" } else { "" }
+    let clear = if metal { "atomic_store_explicit(&masks[lane], 0u, memory_order_relaxed);" }
+        else { "masks[lane] = 0u;" }
+    let mark = if metal { "atomic_fetch_or_explicit(&masks[slot], bit, memory_order_relaxed);" }
+        else { "InterlockedOr(masks[slot], bit);" }
+    let mask = if metal { "atomic_load_explicit(&masks[digit * 4u + w], memory_order_relaxed)" }
+        else { "masks[digit * 4u + w]" }
+    let finish = if scatter_pass {
+        """
+        if (index >= frame.rays) return;
+        uint rank = 0u;
+        for (uint w = 0u; w <= lane / 32u; ++w) {
+            uint active = $mask;
+            rank += COUNT_BITS(w == lane / 32u ? active & (bit - 1u) : active);
+        }
+        orderOut[bins[digit * groups + index / 128u] + rank] = id;
+        """
+    } else {
+        """
+        if (lane >= 16u) return;
+        digit = lane;
+        uint total = 0u;
+        for (uint w = 0u; w < 4u; ++w) {
+            total += COUNT_BITS($mask);
+        }
+        bins[digit * groups + index / 128u] = total;
+        """
+    }
+    """
+    $entry
+        $storage
+        if (lane < 64u) { $clear }
+        SYNC_GROUP();
+        uint groups = (frame.rays + 127u) / 128u;
+        uint bit = 1u << (lane & 31u);
+        uint digit = 0u;
+        uint id = index;
+        if (index < frame.rays) {
+            if (frame.shift != 0u) id = orderIn[index];
+            SerRayKey key = keys[id];
+            uint word = frame.shift < 32u ? key.low : key.high;
+            digit = (word >> (frame.shift & 31u)) & 15u;
+            uint slot = digit * 4u + lane / 32u;
+            $mark
+        }
+        SYNC_GROUP();
+        $finish
+    }
+    """
+}
+
+// Flatten digit-major histograms. One group scans contiguous chunks,
+// then each lane applies its own exclusive prefix within the chunk.
+priv fn radix_prefix(metal: bool) -> str {
+    let storage = if metal { "threadgroup uint scan[128];" } else { "" }
+    """
+    ${radix_entry(metal, "serPrefix")}
+        $storage
+        uint count = 16u * ((frame.rays + 127u) / 128u);
+        uint chunk = (count + 127u) / 128u;
+        uint start = lane * chunk;
+        uint end = min(start + chunk, count);
+        uint total = 0u;
+        for (uint i = start; i < end; ++i) total += bins[i];
+        scan[lane] = total;
+        SYNC_GROUP();
+        for (uint stride = 1u; stride < 128u; stride *= 2u) {
+            uint inc = lane >= stride ? scan[lane - stride] : 0u;
+            SYNC_GROUP();
+            scan[lane] += inc;
+            SYNC_GROUP();
+        }
+        uint offset = scan[lane] - total;
+        for (uint i = start; i < end; ++i) {
+            uint old = bins[i];
+            bins[i] = offset;
+            offset += old;
+        }
+    }
+    """
+}
+
+/// Optional DXR 1.2 library, compiled separately as lib_6_9. The host
+/// supplies the hit group and miss shader with this float4 payload.
+pub fn dxr_ser_library() -> str {
+    """
+    struct SerRay { float3 origin; float nearT; float3 direction; float farT; };
+    struct Payload { float4 radiance; };
+    RaytracingAccelerationStructure scene : register(t0);
+    StructuredBuffer<SerRay> rays : register(t1);
+    StructuredBuffer<uint2> hints : register(t2);
+    RWStructuredBuffer<float4> outputColor : register(u0);
+    [shader("raygeneration")]
+    void serTrace() {
+        uint id = DispatchRaysIndex().x;
+        SerRay inputRay = rays[id];
+        RayDesc ray;
+        ray.Origin = inputRay.origin;
+        ray.Direction = inputRay.direction;
+        ray.TMin = inputRay.nearT;
+        ray.TMax = inputRay.farT;
+        Payload payload;
+        payload.radiance = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #ifdef __SLANG__
+        HitObject hit = HitObject::TraceRay(scene, RAY_FLAG_NONE, 255u, 0u, 1u, 0u, ray, payload);
+        ReorderThread(hit, hints[id].y >> 8u, 24u);
+        HitObject::Invoke(hit, payload);
+    #else
+        dx::HitObject hit = dx::HitObject::TraceRay(scene, RAY_FLAG_NONE, 255u, 0u, 1u, 0u, ray, payload);
+        dx::MaybeReorderThread(hit, hints[id].y >> 8u, 24u);
+        dx::HitObject::Invoke(hit, payload);
+    #endif
+        outputColor[id] = payload.radiance;
+    }
+    """
+}
