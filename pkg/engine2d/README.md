@@ -69,7 +69,7 @@ The larger I02 error comes from repeated position rounding. The upper row starts
 
 - Sparse 16x16 chunks indexed on signed `i64` chunk coordinates with overflow-safe quotient/remainder Euclidean floor division (`tile_to_chunk_coord`, valid across the full `i64` range including `std.i64.MIN`), checked neighbor offsets, automatic empty-chunk pruning, and tick-driven `AnimatedTileDef` frame lookup.
 - Exact 4-bit cardinal (`cardinal16_mask`, 16 tiles) and 8-bit Wang blob (`blob47_mask`, `blob47_gate_mask`, `blob47_index`, 47 tiles with diagonal bits gated on both adjacent cardinal neighbors) auto-tiling resolvers.
-- Fallible greedy 2D maximal rectangle collider baking (`bake_merged_colliders`, `bake_merged_aabbs`, and local-origin `bake_merged_colliders_relative` / `bake_merged_aabbs_relative`) coalescing adjacent solid and one-way tiles while rejecting coordinates whose floating-point edges collapse (`>= 2^53`).
+- Fallible greedy 2D maximal rectangle collider baking (`bake_merged_colliders` and `bake_merged_aabbs`, with optional local tile origin) coalescing adjacent solid and one-way tiles while rejecting coordinates whose floating-point edges collapse (`>= 2^53`).
 - Canonical fallible `.ftmap` binary serialization (`encode_ftmap` and `decode_ftmap`) sharing identical limits (`TILE_MAX_ANIMATED_DEFS = 65536`, `TILE_MAX_ANIMATED_FRAMES = 4096`, checked `TILE_MIN_CHUNK_COORD..=TILE_MAX_CHUNK_COORD`), sorted by `(layer, cy, cx)` with a trailing 32-byte BLAKE3 integrity digest that rejects single-bit tampering, truncation, and trailing bytes.
 
 ## Sprite batching, rational flipbooks, skeletal rigging, and pixel-perfect camera

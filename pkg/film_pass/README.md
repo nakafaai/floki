@@ -6,7 +6,7 @@ The [Metal recorder](../film_metal/README.md) and [Direct3D recorder](../film_gp
 
 ## Render one independent ink frame
 
-Use [`render_ink_frame`](frame.blood) in a recorder that owns a session and a fixed extent. Pass the width and height, a compiled scene, optional geometry, exactly four writable RGBA8 bytes per pixel, a `floki_visibility.Probe` and a slice of camera feeds. Use `[]` for a frame without secondary cameras. The empty probe skips the per-path read. The [Windows session](../film_gpu/frame.blood) supplies six synchronous callbacks.
+Use [`render_ink_frame`](frame.blood) in a recorder that owns a session and a fixed extent. Pass an `InkFrameTarget` (width, height, and optional `floki_visibility.Probe`), a compiled scene, optional geometry, exactly four writable RGBA8 bytes per pixel, and a slice of camera feeds. Use `[]` for a frame without secondary cameras. The empty probe skips the per-path read. The [Windows session](../film_gpu/frame.blood) supplies six synchronous callbacks.
 
 | Callback | Contract |
 | --- | --- |
