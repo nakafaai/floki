@@ -1,0 +1,536 @@
+/// OpenXR 1.1 session lifecycle driver, synchronized stereo frame stepping,
+/// focused input/haptic dispatch, and incremental BLAKE3 telemetry hashing.
+namespace floki_xr
+
+/// Per-frame output produced by `XrSessionDriver.step_frame`.
+@derive(Eq)
+pub struct XrFrameOutput {
+    pub timing: XrFrameTiming
+    pub stereo_views: Option<StereoFrameViews> = .None
+    pub left_foveation: Option<FoveatedGrid> = .None
+    pub right_foveation: Option<FoveatedGrid> = .None
+    pub projection_layer: Option<XrCompositionLayerProjection> = .None
+    pub right_hand_gesture: Option<HandGestureState> = .None
+    pub haptics_submitted: u64 = 0
+    pub haptic_status: Option<i32> = .None
+}
+
+/// Maximum optional telemetry byte history retained in memory (64 KiB).
+pub const XR_MAX_TELEMETRY_HISTORY_BYTES: u64 = 65_536
+
+/// OpenXR 1.1 session lifecycle driver enforcing Khronos state transitions,
+/// stereo Reversed-Z projection, foveated VRS rate maps, hand-tracking gesture
+/// evaluation, safety-clamped haptics, LWC spatial anchors, and deterministic
+/// incremental BLAKE3 telemetry hashing.
+pub struct XrSessionDriver {
+    pub profile: HeadsetProfile
+    pub near_m: f64
+    pub world_origin_mm: floki_graph.PointMm
+    pub instance: u64 = XR_NULL_HANDLE
+    pub system_id: u64 = XR_NULL_SYSTEM_ID
+    pub session: u64 = XR_NULL_HANDLE
+    pub app_space: u64 = XR_NULL_HANDLE
+    pub swapchain_left: u64 = XR_NULL_HANDLE
+    pub swapchain_right: u64 = XR_NULL_HANDLE
+    pub right_hand_tracker: u64 = XR_NULL_HANDLE
+    pub state: XrSessionState = .Unknown
+    pub session_running: bool = false
+    pub loss_recovery_pending: bool = false
+    pub loss_recovery_count: u64 = 0
+    pub frame_count: u64 = 0
+    pub rendered_frame_count: u64 = 0
+    pub dropped_frame_count: u64 = 0
+    pub reprojection_count: u64 = 0
+    pub last_display_time_ns: i64 = 0
+    pub right_pinching: bool = false
+    pub pending_haptics: Vec<XrHapticPulse> = []
+    pub anchors: Vec<XrSpatialAnchor> = []
+    priv waited_frame: Option<XrFrameState> = .None
+    priv telemetry_hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    priv telemetry_total_bytes: u64 = 0
+    priv telemetry_history_limit: u64 = 0
+    priv telemetry_history: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn XrSessionDriver.new(
+    profile: HeadsetProfile, near_m: f64, world_origin_mm: floki_graph.PointMm,
+) -> XrSessionDriver fails { Error } {
+    if !std.f64.is_finite(near_m) || !(near_m > 0.0) {
+        fail .Invalid { field: "xr.near" }
+    }
+    if !openxr_abi_layout_valid() {
+        fail .Invalid { field: "xr.abi_layout" }
+    }
+    XrSessionDriver { profile: profile.clone(), near_m, world_origin_mm }
+}
+
+priv fn trim_tail_bytes(mut buf: std.bytes.Bytes, limit: u64) {
+    if limit == 0 { buf.clear(); return }
+    let cur = buf.len()
+    if cur <= limit { return }
+    let kept = buf.view_of()[cur - limit..cur].to_vec()
+    buf.clear()
+    buf.push_bytes(kept.view_of())
+}
+
+priv fn XrSessionDriver.record_telemetry(mut driver: XrSessionDriver, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    driver.telemetry_hasher.update(bytes)
+    driver.telemetry_total_bytes += bytes.len()
+    let limit = driver.telemetry_history_limit
+    if limit == 0 { return }
+    if bytes.len() >= limit {
+        driver.telemetry_history.clear()
+        driver.telemetry_history.push_bytes(bytes[bytes.len() - limit..bytes.len()])
+        return
+    }
+    driver.telemetry_history.push_bytes(bytes)
+    trim_tail_bytes(mut driver.telemetry_history, limit)
+}
+
+/// Bit-exact 64-hex-character incremental BLAKE3 digest of all recorded session telemetry.
+pub fn XrSessionDriver.telemetry_blake3_hex(driver: XrSessionDriver) -> str {
+    std.enc.hex_str(driver.telemetry_hasher.finish())
+}
+
+pub fn XrSessionDriver.telemetry_byte_count(driver: XrSessionDriver) -> u64 {
+    driver.telemetry_total_bytes
+}
+
+pub fn XrSessionDriver.telemetry_retained_bytes(driver: XrSessionDriver) -> u64 {
+    driver.telemetry_history.len()
+}
+
+pub fn XrSessionDriver.telemetry_history_bytes(driver: XrSessionDriver) -> Vec<u8> {
+    driver.telemetry_history.view_of().to_vec()
+}
+
+pub fn XrSessionDriver.set_telemetry_history_limit(mut driver: XrSessionDriver, max_bytes: u64) fails { Error } {
+    if max_bytes > XR_MAX_TELEMETRY_HISTORY_BYTES { fail .OutOfRange { field: "xr.telemetry_history_limit" } }
+    driver.telemetry_history_limit = max_bytes
+    trim_tail_bytes(mut driver.telemetry_history, max_bytes)
+}
+
+pub fn XrSessionDriver.queue_haptic(mut driver: XrSessionDriver, pulse: XrHapticPulse) -> () fails { Error } {
+    let safe = clamp_haptic_pulse(pulse)?
+    driver.pending_haptics.push(safe)
+}
+
+pub fn XrSessionDriver.create_anchor(
+    mut driver: XrSessionDriver,
+    id: u64,
+    label: str,
+    local_pose: XrPosef,
+    time_ns: i64,
+) -> XrSpatialAnchor fails { Error } {
+    let anchor = XrSpatialAnchor.from_local_pose(id, label, local_pose, driver.world_origin_mm, time_ns)?
+    driver.anchors.push(anchor.clone())
+    let rec = std.bytes.Bytes.with_capacity(33)
+    rec.push_byte(0xA1)
+    rec.push_u64_le(anchor.id)
+    rec.push_u64_le(anchor.world_pos_mm.x.cast_unsigned())
+    rec.push_u64_le(anchor.world_pos_mm.y.cast_unsigned())
+    rec.push_u64_le(anchor.world_pos_mm.z.cast_unsigned())
+    driver.record_telemetry(rec.view_of())
+    anchor
+}
+
+priv fn connect_session(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend,
+) -> () needs { XrHost } fails { Error } {
+    let system = backend.query_system(driver.instance, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY)?
+    let resources = backend.create_session(driver.instance, system)?
+    driver.system_id = system
+    driver.session = resources.session
+    driver.app_space = resources.space
+    driver.swapchain_left = resources.left
+    driver.swapchain_right = resources.right
+    driver.right_hand_tracker = resources.right_hand
+    driver.profile.per_eye_width = resources.width
+    driver.profile.per_eye_height = resources.height
+    driver.profile.default_blend_mode = resources.blend
+    driver.state = .Unknown
+    driver.session_running = false
+    driver.loss_recovery_pending = false
+    driver.waited_frame = .None
+    driver.last_display_time_ns = 0
+    driver.right_pinching = false
+    driver.pending_haptics.clear()
+}
+
+priv fn XrSessionDriver.release_session(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend,
+) -> () needs { XrHost } fails { Error } {
+    if driver.instance != backend.instance ||
+        (driver.session != 0 && driver.session != backend.current.session) {
+        fail .Invalid { field: "xr.runtime.destroy_order" }
+    }
+    // A partially constructed session can remain after a rollback failure.
+    // Invalidate all borrowed handles before teardown. Only the backend owns
+    // the remaining handles and knows which children still need destruction.
+    driver.session_running = false
+    driver.waited_frame = .None
+    driver.app_space = XR_NULL_HANDLE
+    driver.swapchain_left = XR_NULL_HANDLE
+    driver.swapchain_right = XR_NULL_HANDLE
+    driver.right_hand_tracker = XR_NULL_HANDLE
+    driver.pending_haptics.clear()
+    driver.session = backend.current.session
+    if driver.session != XR_NULL_HANDLE {
+        backend.destroy_session(driver.session)?
+        driver.session = XR_NULL_HANDLE
+    }
+    driver.system_id = XR_NULL_SYSTEM_ID
+}
+
+/// Await the runtime's initial IDLE event before accepting READY.
+pub fn XrSessionDriver.initialize(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend, app_name: str,
+) -> () needs { XrHost } fails { Error } {
+    if driver.instance != XR_NULL_HANDLE {
+        fail .InvalidState { expected: "uninitialized", actual: driver.state.label() }
+    }
+    let app_info = XrApplicationInfo.from_names(app_name, 1, "Floki", 1, XR_API_VERSION_1_1)?
+    driver.instance = backend.create_instance(XrInstanceCreateInfo { application_info: app_info })?
+    finish_initialization(mut driver, mut backend)?
+}
+
+priv fn finish_initialization(mut driver: XrSessionDriver, mut backend: OpenXrBackend)
+    needs { XrHost } fails { Error } {
+    connect_session(mut driver, mut backend) catch {
+        err => {
+            if backend.current.session != 0 { fail err }
+            backend.destroy_instance(driver.instance)?
+            driver.instance = XR_NULL_HANDLE
+            fail err
+        },
+    }
+    let rec = std.bytes.Bytes.with_capacity(5)
+    rec.push_byte(0x01)
+    rec.push_u32_le(driver.state.code().cast_unsigned())
+    driver.record_telemetry(rec.view_of())
+}
+
+/// Drain pending runtime session-state events and enforce exact OpenXR 1.1
+/// `xrBeginSession` (on `Ready`), `xrEndSession` (on `Stopping`), and
+/// `LossPending` lifecycle rules.
+pub fn XrSessionDriver.poll_events(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend,
+) -> u64 needs { XrHost } fails { Error } {
+    if driver.instance == XR_NULL_HANDLE {
+        fail .InvalidState { expected: "initialized", actual: driver.state.label() }
+    }
+    let processed: u64 = 0
+    while processed < 64 {
+        let .Some(ev) = backend.poll_session_event(driver.instance)? else { break }
+        if ev.s_type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
+            fail .Invalid { field: "xr.event.s_type" }
+        }
+        if ev.session != driver.session || ev.session == XR_NULL_HANDLE {
+            fail .Invalid { field: "xr.event.session" }
+        }
+        let .Some(next_state) = XrSessionState.from_code(ev.state) else {
+            fail .Invalid { field: "xr.session.state" }
+        }
+        if !driver.state.can_transition_to(next_state) {
+            fail .InvalidState { expected: driver.state.label(), actual: next_state.label() }
+        }
+        driver.state = next_state
+        let rec = std.bytes.Bytes.with_capacity(13)
+        rec.push_byte(0x02)
+        rec.push_u32_le(next_state.code().cast_unsigned())
+        rec.push_u64_le(ev.time.cast_unsigned())
+        driver.record_telemetry(rec.view_of())
+
+        if next_state == .Ready && !driver.session_running {
+            backend.begin_session(driver.session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO)?
+            driver.session_running = true
+            // A successful begin resets OpenXR's frame order and pacing history.
+            driver.waited_frame = .None
+            driver.last_display_time_ns = 0
+        } else if next_state == .Stopping && driver.session_running {
+            // Any xrEndSession call stops the session, even on an error.
+            driver.session_running = false
+            backend.end_session(driver.session)?
+        } else if next_state == .LossPending {
+            driver.session_running = false
+            driver.loss_recovery_pending = true
+        }
+        processed += 1
+    }
+    processed
+}
+
+/// Gracefully destroy a lost OpenXR session after `LossPending` and create a
+/// replacement after a fresh system query and child resource negotiation.
+pub fn XrSessionDriver.recover_lost_session(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend,
+) -> () needs { XrHost } fails { Error } {
+    if driver.state != .LossPending {
+        fail .InvalidState { expected: XrSessionState.LossPending.label(), actual: driver.state.label() }
+    }
+    driver.release_session(mut backend)?
+    connect_session(mut driver, mut backend)?
+    driver.loss_recovery_count += 1
+    let rec = std.bytes.Bytes.with_capacity(9)
+    rec.push_byte(0x03)
+    rec.push_u64_le(driver.loss_recovery_count)
+    driver.record_telemetry(rec.view_of())
+}
+
+/// Execute one synchronized OpenXR 1.1 frame (`xrWaitFrame` -> `xrBeginFrame`
+/// -> stereo views + VRS foveation + focused input/hands/haptics -> `xrEndFrame`).
+pub fn XrSessionDriver.step_frame(
+    mut driver: XrSessionDriver,
+    mut backend: OpenXrBackend,
+    foveation_mode: FoveationMode,
+    render_work_ns: i64,
+) -> XrFrameOutput needs { XrHost } fails { Error } {
+    driver.step_with_timing(mut backend, foveation_mode, render_work_ns, .None)?
+}
+
+/// Compatibility API for replayed or injected timestamps. They are supplied
+/// before xrWaitFrame, so the returned timing is always marked simulated.
+pub fn XrSessionDriver.step_observed_frame(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend, mode: FoveationMode, observations: FrameObservations,
+) -> XrFrameOutput needs { XrHost } fails { Error } {
+    if observations.sample_ns <= 0 || observations.start_ns < observations.sample_ns ||
+        observations.submit_ns < observations.start_ns {
+        fail .Invalid { field: "xr.frame.observations" }
+    }
+    driver.step_with_timing(
+        mut backend, mode, observations.submit_ns - observations.start_ns, .Some(observations),
+    )?
+}
+
+// Remove only the accepted prefix, including on an error halfway through.
+// A focus change can occur between xrSyncActions and any apply call.
+priv fn submit_haptics(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend,
+) -> (u64, Option<i32>) needs { XrHost } fails { Error } {
+    let accepted: u64 = 0
+    let status: Option<i32> = .None
+    defer {
+        let n = driver.pending_haptics.len()
+        if accepted == n {
+            driver.pending_haptics.clear()
+        } else if accepted > 0 {
+            driver.pending_haptics = driver.pending_haptics.slice(accepted, n)
+        }
+    }
+    for pulse in driver.pending_haptics {
+        let code = backend.apply_haptic_feedback(
+            driver.session, pulse.action_handle, pulse.subaction_path, pulse.to_vibration()?,
+        )?
+        status = .Some(code)
+        if code == XR_SESSION_NOT_FOCUSED { break }
+        accepted += 1
+        if code == XR_SESSION_LOSS_PENDING { break }
+    }
+    (accepted, status)
+}
+
+priv fn eye_foveated_config(profile: HeadsetProfile, mode: FoveationMode, u: f64, v: f64) -> FoveatedConfig {
+    FoveatedConfig {
+        render_width: profile.per_eye_width, render_height: profile.per_eye_height,
+        tile_size: 16, mode, optical_center_u: u, optical_center_v: v,
+        inner_radius_norm: 0.20, mid_radius_norm: 0.36, outer_radius_norm: 0.54, max_coarse_rate: .Rate4x4,
+    }
+}
+
+priv fn XrSessionDriver.step_with_timing(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend, foveation_mode: FoveationMode,
+    render_work_ns: i64, observations: Option<FrameObservations>,
+) -> XrFrameOutput needs { XrHost } fails { Error } {
+    if !driver.session_running || driver.session == XR_NULL_HANDLE {
+        fail .InvalidState { expected: "running session", actual: driver.state.label() }
+    }
+    if render_work_ns < 0 { fail .Invalid { field: "xr.render_work_ns" } }
+
+    // Another wait can block indefinitely until this begin succeeds.
+    let frame_state = match driver.waited_frame {
+        .Some(prior) => prior,
+        .None => {
+            let frame = backend.wait_frame(driver.session)?
+            driver.waited_frame = .Some(frame)
+            frame
+        },
+    }
+    let begin_code = backend.begin_frame(driver.session)?
+    driver.waited_frame = .None
+    let ending = false
+    errdefer {
+        if !ending {
+            let _ = try backend.end_frame(
+                driver.session, frame_state.predicted_display_time, driver.profile.default_blend_mode,
+                .None, .None, .None,
+            )
+        }
+    }
+    let display = frame_state.predicted_display_time
+    let period = frame_state.predicted_display_period
+    if frame_state.s_type != XR_TYPE_FRAME_STATE || period <= 0 || display <= 0 {
+        fail .Invalid { field: "xr.frame_state" }
+    }
+    let should_render = frame_state.should_render != XR_FALSE
+    // The visibility event can still be queued when xrWaitFrame returns.
+    let will_render = should_render
+    let render_start_ns = display - period
+    let sample_ns = render_start_ns
+    if observations is .Some(times) {
+        sample_ns = times.sample_ns
+        render_start_ns = times.start_ns
+        if sample_ns > display { fail .Invalid { field: "xr.frame.sample_ns" } }
+    }
+    let render_submit_ns = render_start_ns.checked_add(render_work_ns) catch {
+        _ => fail .OutOfRange { field: "xr.frame.submit_ns" },
+    }
+    let motion_to_photon_ns = display - sample_ns
+
+    let stereo_views: Option<StereoFrameViews> = .None
+    let left_fov_grid: Option<FoveatedGrid> = .None
+    let right_fov_grid: Option<FoveatedGrid> = .None
+    let proj_layer: Option<XrCompositionLayerProjection> = .None
+    let left_proj_view: Option<XrCompositionLayerProjectionView> = .None
+    let right_proj_view: Option<XrCompositionLayerProjectionView> = .None
+
+    if will_render {
+        let (state, lv, rv) = backend.locate_views(
+            driver.session,
+            XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+            frame_state.predicted_display_time,
+            driver.app_space,
+        )?
+        let required = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT
+        will_render = state.s_type == XR_TYPE_VIEW_STATE && (state.view_state_flags & required) == required
+        if will_render {
+            let views = build_stereo_views(lv, rv, driver.near_m, driver.world_origin_mm)?
+            let (lu, lv_uv) = fov_optical_center_uv(lv.fov)?
+            let (ru, rv_uv) = fov_optical_center_uv(rv.fov)?
+            let (left_mode, right_mode) = stereo_focus(views, foveation_mode)?
+            let lg = build_vrs_rate_map(eye_foveated_config(driver.profile, left_mode, lu, lv_uv))?
+            let rg = build_vrs_rate_map(eye_foveated_config(driver.profile, right_mode, ru, rv_uv))?
+            let rect = XrRect2Di {
+                offset: XrOffset2Di { x: 0, y: 0 },
+                extent: XrExtent2Di {
+                    width: driver.profile.per_eye_width.to_i32(),
+                    height: driver.profile.per_eye_height.to_i32(),
+                },
+            }
+            left_proj_view = .Some(XrCompositionLayerProjectionView {
+                pose: lv.pose, fov: lv.fov,
+                sub_image: XrSwapchainSubImage { swapchain: driver.swapchain_left, image_rect: rect, image_array_index: 0 },
+            })
+            right_proj_view = .Some(XrCompositionLayerProjectionView {
+                pose: rv.pose, fov: rv.fov,
+                sub_image: XrSwapchainSubImage { swapchain: driver.swapchain_right, image_rect: rect, image_array_index: 0 },
+            })
+            proj_layer = .Some(XrCompositionLayerProjection {
+                layer_flags: XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, space: driver.app_space, view_count: 2,
+            })
+            backend.render_stereo(driver.session, display, views, lg, rg)?
+            stereo_views = .Some(views)
+            left_fov_grid = .Some(lg)
+            right_fov_grid = .Some(rg)
+        }
+    }
+
+    let right_hand_gesture: Option<HandGestureState> = .None
+    let haptics_submitted: u64 = 0
+    let haptic_status: Option<i32> = .None
+    if driver.state.has_input_focus() {
+        let sync_code = backend.sync_actions(driver.session)?
+        if sync_code == XR_SUCCESS {
+            if driver.right_hand_tracker != XR_NULL_HANDLE {
+                let (hand_active, raw_joints) = backend.locate_hand_joints(
+                    driver.right_hand_tracker, driver.app_space, frame_state.predicted_display_time,
+                )?
+                if hand_active && raw_joints.len() == XR_HAND_JOINT_COUNT_EXT {
+                    let skel = XrHandSkeleton.from_locations(.Right, true, move raw_joints)?
+                    let gesture = skel.evaluate_gestures(driver.right_pinching)?
+                    driver.right_pinching = gesture.pinching
+                    right_hand_gesture = .Some(gesture)
+                }
+            }
+            let (accepted, status) = submit_haptics(mut driver, mut backend)?
+            haptics_submitted = accepted
+            haptic_status = status
+        }
+    }
+
+    ending = true
+    let end_code = backend.end_frame(
+        driver.session, frame_state.predicted_display_time, driver.profile.default_blend_mode,
+        proj_layer, left_proj_view, right_proj_view,
+    )?
+    let period_gap = if driver.last_display_time_ns > 0 {
+        frame_state.predicted_display_time - driver.last_display_time_ns
+    } else { frame_state.predicted_display_period }
+    let dropped_frame = render_submit_ns > display || period_gap.to_f64() > period.to_f64() * 1.5
+    let reprojection_needed = dropped_frame || motion_to_photon_ns.to_f64() > period.to_f64() * 2.0 ||
+        render_work_ns.to_f64() > period.to_f64() * 0.85
+
+    let frame_index = driver.frame_count
+    driver.frame_count += 1
+    if will_render { driver.rendered_frame_count += 1 }
+    if dropped_frame || begin_code == XR_FRAME_DISCARDED { driver.dropped_frame_count += 1 }
+    if reprojection_needed { driver.reprojection_count += 1 }
+    driver.last_display_time_ns = frame_state.predicted_display_time
+
+    let timing = XrFrameTiming {
+        frame_index, predicted_display_time_ns: frame_state.predicted_display_time,
+        predicted_display_period_ns: frame_state.predicted_display_period,
+        render_start_time_ns: render_start_ns, render_submit_time_ns: render_submit_ns,
+        motion_to_photon_ns, simulated: true,
+        previous_frame_discarded: begin_code == XR_FRAME_DISCARDED,
+        begin_status: begin_code, end_status: end_code, should_render,
+        rendered: will_render, dropped_frame, reprojection_needed,
+    }
+
+    // Record deterministic telemetry bytes incrementally for O(1) BLAKE3 verification.
+    let rec = std.bytes.Bytes.with_capacity(112)
+    rec.push_byte(0x10)
+    rec.push_u64_le(frame_index)
+    rec.push_u64_le(timing.predicted_display_time_ns.cast_unsigned())
+    rec.push_u64_le(timing.predicted_display_period_ns.cast_unsigned())
+    rec.push_byte(if will_render { 1 } else { 0 })
+    rec.push_byte(if dropped_frame { 1 } else { 0 })
+    rec.push_byte(if reprojection_needed { 1 } else { 0 })
+    rec.push_u64_le(haptics_submitted)
+    if stereo_views is .Some(sv) {
+        rec.push_u32_le(std.f32.to_bits(sv.left.pose.position.x))
+        rec.push_u32_le(std.f32.to_bits(sv.left.pose.position.y))
+        rec.push_u32_le(std.f32.to_bits(sv.left.pose.position.z))
+        rec.push_u32_le(std.f32.to_bits(sv.right.pose.position.x))
+        rec.push_u64_le(std.f64.to_bits(sv.ipd_m))
+    }
+    if left_fov_grid is .Some(lg) {
+        rec.push_u64_le(std.f64.to_bits(lg.center_u))
+        rec.push_u64_le(std.f64.to_bits(lg.center_v))
+        rec.push_u64_le(std.f64.to_bits(lg.shading_savings_fraction))
+    }
+    if right_hand_gesture is .Some(g) {
+        rec.push_u64_le(std.f64.to_bits(g.pinch_distance_m))
+        rec.push_u64_le(std.f64.to_bits(g.grip_curl))
+        rec.push_byte(if g.pinching { 1 } else { 0 })
+    }
+    driver.record_telemetry(rec.view_of())
+    XrFrameOutput {
+        timing, stereo_views, left_foveation: left_fov_grid, right_foveation: right_fov_grid,
+        projection_layer: proj_layer, right_hand_gesture, haptics_submitted, haptic_status,
+    }
+}
+
+/// Stop use of all session resources and destroy the session before the instance.
+pub fn XrSessionDriver.shutdown(
+    mut driver: XrSessionDriver, mut backend: OpenXrBackend,
+) -> () needs { XrHost } fails { Error } {
+    // xrDestroySession is legal in every state. Only STOPPING permits xrEndSession.
+    driver.release_session(mut backend)?
+    if driver.instance != XR_NULL_HANDLE {
+        backend.destroy_instance(driver.instance)?
+        driver.instance = XR_NULL_HANDLE
+    }
+    driver.state = .Exiting
+    driver.record_telemetry([0xFFu8])
+}
