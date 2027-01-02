@@ -1,5 +1,16 @@
 namespace floki_companion
 
+/// Rejection codes returned by `ResidentViewportBridge.accept_frame`.
+pub const FRAME_REJECT_NONE: u32 = 0
+pub const FRAME_REJECT_STALE: u32 = 1
+pub const FRAME_REJECT_SESSION: u32 = 2
+pub const FRAME_REJECT_FUTURE: u32 = 3
+pub const FRAME_REJECT_MISMATCH: u32 = 4
+pub const FRAME_REJECT_DIGEST: u32 = 5
+pub const FRAME_REJECT_METADATA: u32 = 6
+pub const FRAME_REJECT_NO_REQUEST: u32 = 7
+pub const FRAME_REJECT_BACKWARDS: u32 = 8
+
 /// Cache reuse telemetry mirrored across the Live Companion viewport bridge.
 @derive(Eq, std.Json)
 pub struct ResidentCacheTelemetry {
@@ -12,6 +23,17 @@ pub struct ResidentCacheTelemetry {
     pub rig_rebuilds: u64 = 0
     pub world_reloads: u64 = 0
     pub uniform_patches: u64 = 0
+}
+
+/// Exact outstanding preview frame request identity enforced by `accept_frame`.
+@derive(Eq, std.Json)
+pub struct OutstandingFrameRequest {
+    pub session: str
+    pub revision: u64
+    pub epoch: u64
+    pub frame: u64
+    pub shot_id: str
+    pub part_index: u64 = 0
 }
 
 /// Snapshot stored on the Companion resident undo stack.
@@ -28,6 +50,8 @@ pub struct ResidentBridgeSnapshot {
     pub view: str
     pub pose: ResidentPoseBlock
     pub camera_pose: ResidentCameraPose
+    pub part_index: u64 = 0
+    pub part_id: str = ""
     pub shot_id: str
     pub geometry_scale: f32
 }
@@ -43,6 +67,8 @@ pub struct ResidentControlReceipt {
     pub displayed_revision: u64
     pub dropped_stale_frames: u64
     pub frame: u64
+    pub part_index: u64 = 0
+    pub part_id: str = ""
     pub shot_id: str
     pub tick_start: u64
     pub tick_end: u64
@@ -82,6 +108,8 @@ pub struct ResidentViewportEvent {
     pub revision: u64
     pub epoch: u64
     pub frame: u64
+    pub part_index: u64 = 0
+    pub part_id: str = ""
     pub shot_id: str
     pub tick_start: u64
     pub tick_end: u64
@@ -118,11 +146,12 @@ pub struct ResidentFrameEnvelope {
     pub patch_us: u64
 }
 
-/// Result of submitting a frame envelope against revision/epoch synchronization.
+/// Result of submitting a frame envelope against strict outstanding request synchronization (`40 B`).
 @derive(Copy, Eq, std.Json)
 pub struct ResidentFrameAck {
     pub accepted: bool
     pub stale_dropped: bool
+    pub rejection_code: u32 = FRAME_REJECT_NONE
     pub expected_revision: u64
     pub expected_epoch: u64
     pub displayed_revision: u64
@@ -137,8 +166,8 @@ pub struct ResidentBridgeOutcome {
 }
 
 /// Live Companion viewport bridge keeping warm look/camera/timeline state,
-/// revision/epoch synchronization, stale-frame dropping, and BLAKE3 file watching.
-/// Kept strictly leaf-only (zero back-edges to parent companion modules).
+/// multipart timeline mapping, strict outstanding frame request synchronization,
+/// and staged BLAKE3 file watching. Kept strictly leaf-only.
 pub struct ResidentViewportBridge {
     pub session: str
     pub revision: u64 = 1
@@ -147,7 +176,10 @@ pub struct ResidentViewportBridge {
     pub dropped_stale_frames: u64 = 0
     pub fps_num: u64 = 60
     pub fps_den: u64 = 1
-    pub total_frames: u64 = 60
+    pub total_frames: u64 = 0
+    pub timeline: ResidentTimelineMap
+    pub part_index: u64 = 0
+    pub part_id: str = ""
     pub camera: ResidentCameraBlock
     pub lighting: ResidentLightingBlock
     pub exposure: ResidentExposureBlock
@@ -162,6 +194,7 @@ pub struct ResidentViewportBridge {
     pub cache: ResidentCacheTelemetry = ResidentCacheTelemetry {}
     pub last_patch_us: u64 = 0
     pub last_frame_digest: str = ""
+    pub pending_request: Option<OutstandingFrameRequest> = .None
     pub snapshots: Vec<ResidentBridgeSnapshot> = []
     priv watch_stamps: Vec<ResidentWatchStamp> = []
 }
@@ -170,49 +203,25 @@ priv fn resident_sha256_hex(text: str) -> str {
     std.enc.hex_32(floki_verify.proof_slice(text))
 }
 
-priv fn bridge_world_frames(world: floki_graph.WorldManifest, fps_num: u64, fps_den: u64) -> u64 {
-    let .Some(part) = world.parts.get_view(0) else { return 60 }
-    if part.shots.is_empty() { return 60 }
-    let end = part.shots[part.shots.len() - 1].end_ns
-    if end <= 0 { return 60 }
-    let rate = floki_core.RationalRate.new(fps_num, fps_den) catch {
-        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
-            floki_core.FlokiError.Unsupported { .. } => return 60,
+priv fn bridge_current_request(bridge: ResidentViewportBridge) -> OutstandingFrameRequest {
+    OutstandingFrameRequest {
+        session: bridge.session.clone(),
+        revision: bridge.revision,
+        epoch: bridge.epoch,
+        frame: bridge.pose.frame,
+        shot_id: bridge.shot_id.clone(),
+        part_index: bridge.part_index,
     }
-    let last = rate.frame_at(floki_core.TimeNs { value: end - 1 }) catch {
-        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
-            floki_core.FlokiError.Unsupported { .. } => return 60,
-    }
-    last.value + 1
 }
 
-priv fn bridge_eval_world_pose(world: floki_graph.WorldManifest, time_ns: i64)
-    -> (ResidentCameraPose, str) fails { floki_core.FlokiError } {
-    if world.parts.is_empty() || world.parts[0].shots.is_empty() {
-        fail .Invalid { field: "resident.shots" }
-    }
-    let shots = world.parts[0].shots
-    let max_end = shots[shots.len() - 1].end_ns
-    let clamped_ns = if time_ns < shots[0].start_ns {
-        shots[0].start_ns
-    } else if time_ns >= max_end {
-        if max_end > 0 { max_end - 1 } else { 0 }
-    } else {
-        time_ns
-    }
-    let snap = floki_graph.evaluate(world, 0, floki_core.TimeNs { value: clamped_ns })?
-    let shot = shots[snap.shot_index]
-    let pose = ResidentCameraPose {
-        pos: snap.camera_pos,
-        target: snap.camera_target,
-        focal_mm: shot.camera.focal_mm,
-        roll_deg: shot.camera.roll_deg,
-    }
-    (pose, shot.id.clone())
+/// Advance epoch on device preemption/suspension and refresh outstanding request identity.
+pub fn ResidentViewportBridge.retire_epoch(mut bridge: ResidentViewportBridge) {
+    if bridge.epoch < std.u64.MAX { bridge.epoch += 1 }
+    bridge.pending_request = .Some(bridge_current_request(bridge))
 }
 
 priv fn bridge_state_digest(bridge: ResidentViewportBridge) -> str {
-    let seed = "companion.resident.v1|${bridge.session}|${bridge.revision}|${bridge.epoch}|${std.json.encode(bridge.camera)}|${std.json.encode(bridge.lighting)}|${std.json.encode(bridge.exposure)}|${std.json.encode(bridge.grade)}|${std.json.encode(bridge.audio)}|${bridge.stock}|${bridge.view}|${std.json.encode(bridge.pose)}|${bridge.shot_id}|${bridge.cache.bvh_handle}"
+    let seed = "companion.resident.v2|${bridge.session}|${bridge.revision}|${bridge.epoch}|${bridge.part_index}|${std.json.encode(bridge.camera)}|${std.json.encode(bridge.camera_pose)}|${std.json.encode(bridge.lighting)}|${std.json.encode(bridge.exposure)}|${std.json.encode(bridge.grade)}|${std.json.encode(bridge.audio)}|${bridge.stock}|${bridge.view}|${std.json.encode(bridge.pose)}|${bridge.shot_id}|${bridge.cache.bvh_handle}"
     resident_sha256_hex(seed)
 }
 
@@ -240,6 +249,8 @@ priv fn bridge_receipt(bridge: ResidentViewportBridge, spec: BridgeReceiptSpec) 
         displayed_revision: bridge.displayed_revision,
         dropped_stale_frames: bridge.dropped_stale_frames,
         frame: bridge.pose.frame,
+        part_index: bridge.part_index,
+        part_id: bridge.part_id.clone(),
         shot_id: bridge.shot_id.clone(),
         tick_start: bridge.pose.tick_start,
         tick_end: bridge.pose.tick_end,
@@ -280,29 +291,30 @@ priv fn bridge_ok_receipt(bridge: ResidentViewportBridge, command: str, dirty: R
 }
 
 priv fn bridge_fail_receipt(bridge: ResidentViewportBridge, command: str, patch_us: u64,
-    prev_bvh: u64, prev_rig: u64, prev_world: u64, err_code: str, msg: str, fix: str)
-    -> ResidentControlReceipt {
+    prev_bvh: u64, prev_rig: u64, prev_world: u64, err_code: str, msg: str, fix: str,
+    changed: [str] = []) -> ResidentControlReceipt {
+    let files = Vec.with_capacity<str>(changed.len)
+    for item in changed { files.push(item.clone()) }
     bridge_receipt(bridge, BridgeReceiptSpec {
-        command: command.clone(), ok: false, dirty: ResidentDirtyMask.empty(), patch_us,
-        prev_bvh, prev_rig, prev_world, error: err_code.clone(), message: msg.clone(), fix: fix.clone(),
+        command: command.clone(), ok: false, dirty: bridge.dirty, patch_us,
+        prev_bvh, prev_rig, prev_world, changed: move files,
+        error: err_code.clone(), message: msg.clone(), fix: fix.clone(),
     })
 }
 
 /// Build an incremental SSE viewport event envelope from current bridge state.
+/// Never manufactures a fake `frame_digest` before an actual verified frame is accepted.
 pub fn ResidentViewportBridge.new_event(bridge: ResidentViewportBridge, kind: str,
     step_dirty: ResidentDirtyMask) -> ResidentViewportEvent {
     let state_digest = bridge_state_digest(bridge)
-    let frame_digest = if bridge.last_frame_digest.is_empty() {
-        resident_sha256_hex("frame|$state_digest|${bridge.pose.frame}")
-    } else {
-        bridge.last_frame_digest.clone()
-    }
     ResidentViewportEvent {
         kind: kind.clone(),
         session: bridge.session.clone(),
         revision: bridge.revision,
         epoch: bridge.epoch,
         frame: bridge.pose.frame,
+        part_index: bridge.part_index,
+        part_id: bridge.part_id.clone(),
         shot_id: bridge.shot_id.clone(),
         tick_start: bridge.pose.tick_start,
         tick_end: bridge.pose.tick_end,
@@ -317,65 +329,47 @@ pub fn ResidentViewportBridge.new_event(bridge: ResidentViewportBridge, kind: st
         exposure_ev: bridge.exposure.ev,
         grade_contrast: bridge.grade.contrast,
         key_intensity: bridge.lighting.key_intensity,
-        frame_digest,
+        frame_digest: bridge.last_frame_digest.clone(),
         state_digest,
     }
 }
 
-priv fn bridge_classify_watch_path(path: str) -> u32 {
-    let low = std.text.ascii_lower_str(path)
-    if low.contains("look") || low.contains("grade") || low.contains("color") {
-        return RESIDENT_DIRTY_GRADE | RESIDENT_DIRTY_EXPOSURE
-    }
-    if low.contains("light") { return RESIDENT_DIRTY_LIGHTING }
-    if low.contains("camera") || low.contains("lens") { return RESIDENT_DIRTY_CAMERA }
-    if low.contains("pose") || low.contains("anim") { return RESIDENT_DIRTY_POSE }
-    if low.contains("geom") || low.contains("mesh") { return RESIDENT_DIRTY_GEOMETRY }
-    RESIDENT_DIRTY_GEOMETRY | RESIDENT_DIRTY_TIMELINE
-}
-
-priv fn stamp_watch_file(path: str) -> ResidentWatchStamp needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? {
-        return ResidentWatchStamp { path: path.clone(), bytes: 0, blake3_hex: "" }
-    }
-    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BRIDGE_WATCH_BYTES)?
-    let hash = std.enc.hex_32(std.hash.blake3(raw.view_of()))
-    ResidentWatchStamp { path: path.clone(), bytes: raw.len(), blake3_hex: hash }
-}
-
-/// Construct a Live Companion resident viewport bridge aligned to a validated WorldManifest.
+/// Construct a Live Companion resident viewport bridge mapped across ALL parts
+/// of a validated `WorldManifest` (or a single explicit `part_filter`).
 pub fn ResidentViewportBridge.new(session: str, world: floki_graph.WorldManifest, initial_frame: u64 = 0,
-    initial_revision: u64 = 1, watch_paths: [str] = [], fps_num: u64 = 60, fps_den: u64 = 1)
-    -> ResidentViewportBridge needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    initial_revision: u64 = 1, watch_paths: [str] = [], fps_num: u64 = 60, fps_den: u64 = 1,
+    part_filter: Option<u64> = .None)
+    -> ResidentViewportBridge needs { std.sys.Fs } fails { floki_core.FlokiError } {
     if session.trim().is_empty() || watch_paths.len > MAX_BRIDGE_WATCH_FILES {
         fail .Invalid { field: "resident.session" }
     }
     let rate = floki_core.RationalRate.new(fps_num, fps_den)?
+    let timeline = ResidentTimelineMap.from_world(world, fps_num, fps_den, part_filter)?
     let partition = rate.frame(floki_core.FrameIndex { value: initial_frame })?
-    let time_ns = rate.time_at(floki_core.FrameIndex { value: initial_frame })?
-    let (camera_pose, shot_id) = bridge_eval_world_pose(world, time_ns.value)?
-    let frames = bridge_world_frames(world, fps_num, fps_den)
+    let (part_index, part_id, camera_pose, shot_id) =
+        timeline.evaluate_frame(world, rate, initial_frame)?
     let stamps = Vec.with_capacity<ResidentWatchStamp>(watch_paths.len)
     for path in watch_paths {
         let clean = path.trim()
-        if clean.is_empty() || clean.contains("\0") { fail .Invalid { field: "resident.watch" } }
-        stamps.push(stamp_watch_file(clean)?)
+        let loaded = bridge_read_watch_file(clean) catch {
+            err => fail .Invalid { field: err.field },
+        }
+        stamps.push(move loaded.stamp)
     }
     let rev = if initial_revision == 0 { 1u64 } else { initial_revision }
-    ResidentViewportBridge {
+    let camera = bridge_camera_from_pose(camera_pose)
+    let total_frames = timeline.total_frames
+    let bridge = ResidentViewportBridge {
         session: session.clone(),
         revision: rev,
         epoch: 1,
         fps_num,
         fps_den,
-        total_frames: frames,
-        camera: ResidentCameraBlock {
-            focal_mm: camera_pose.focal_mm,
-            roll_deg: camera_pose.roll_deg,
-            eye_x: camera_pose.pos.x.to_f32(),
-            eye_y: camera_pose.pos.y.to_f32(),
-            eye_z: camera_pose.pos.z.to_f32(),
-        },
+        total_frames,
+        timeline: move timeline,
+        part_index,
+        part_id,
+        camera,
         lighting: ResidentLightingBlock {},
         exposure: ResidentExposureBlock {},
         grade: ResidentGradeBlock {},
@@ -391,12 +385,134 @@ pub fn ResidentViewportBridge.new(session: str, world: floki_graph.WorldManifest
         shot_id,
         watch_stamps: move stamps,
     }
+    bridge.pending_request = .Some(bridge_current_request(bridge))
+    bridge
 }
 
 /// Read current status receipt without mutating state.
 pub fn ResidentViewportBridge.status(bridge: ResidentViewportBridge) -> ResidentControlReceipt {
     bridge_ok_receipt(bridge, "resident_status", bridge.dirty, bridge.last_patch_us,
         bridge.cache.bvh_rebuilds, bridge.cache.rig_rebuilds, bridge.cache.world_reloads)
+}
+
+priv struct StagedBridgePatch {
+    priv camera: ResidentCameraBlock
+    priv camera_pose: ResidentCameraPose
+    priv lighting: ResidentLightingBlock
+    priv exposure: ResidentExposureBlock
+    priv grade: ResidentGradeBlock
+    priv audio: ResidentAudioBlock
+    priv stock: str
+    priv view_name: str
+    priv pose: ResidentPoseBlock
+    priv geom_scale: f32
+    priv dirty: ResidentDirtyMask
+}
+
+priv fn stage_bridge_assignments(bridge: ResidentViewportBridge, assignments: [str])
+    -> StagedBridgePatch fails { BridgeParamError } {
+    let camera = bridge.camera
+    let camera_pose = bridge.camera_pose
+    let lighting = bridge.lighting
+    let exposure = bridge.exposure
+    let grade = bridge.grade
+    let audio = bridge.audio
+    let stock = bridge.stock.clone()
+    let view_name = bridge.view.clone()
+    let pose = bridge.pose
+    let geom_scale = bridge.cache.geometry_scale
+    let step_dirty = ResidentDirtyMask.empty()
+    let explicit_target = false
+    let orient_changed = false
+    for item in assignments {
+        let parsed = parse_bridge_assignment(item)?
+        match move parsed {
+            .Scalar(p) => {
+                match p {
+                    .CameraTargetX(v) => {
+                        camera_pose.target.x = v
+                        explicit_target = true
+                    },
+                    .CameraTargetY(v) => {
+                        camera_pose.target.y = v
+                        explicit_target = true
+                    },
+                    .CameraTargetZ(v) => {
+                        camera_pose.target.z = v
+                        explicit_target = true
+                    },
+                    .CameraYawDeg(_) | .CameraPitchDeg(_) | .CameraFocusM(_) |
+                        .CameraEyeX(_) | .CameraEyeY(_) | .CameraEyeZ(_) => {
+                        orient_changed = true
+                    },
+                    _ => {},
+                }
+                let _ = patch_bridge_scalar(mut camera, mut lighting, mut exposure, mut grade,
+                    mut audio, mut pose, mut geom_scale, mut step_dirty, p)
+            },
+            .Stock(s) => {
+                stock = move s
+                step_dirty.add(RESIDENT_DIRTY_GRADE)
+            },
+            .View(v) => {
+                view_name = move v
+                step_dirty.add(RESIDENT_DIRTY_GRADE)
+            },
+        }
+    }
+    if exposure.strata != 0 && exposure.samples % exposure.strata != 0 {
+        fail bridge_err("exposure.strata",
+            "samples (${exposure.samples}) must be divisible by strata (${exposure.strata})",
+            "Choose a strata divisor of samples or set strata=auto.")
+    }
+    camera_pose.focal_mm = camera.focal_mm
+    camera_pose.roll_deg = camera.roll_deg
+    camera_pose.pos = floki_math.vec3(
+        camera.eye_x.to_f64(), camera.eye_y.to_f64(), camera.eye_z.to_f64(),
+    )
+    if explicit_target {
+        if camera_pose.target.sub(camera_pose.pos).length() < 1e-6 {
+            fail bridge_err("camera.target", "camera target cannot coincide with camera eye position",
+                "Place camera.target_* away from camera.eye_*.")
+        }
+        let synced = bridge_camera_from_pose(camera_pose)
+        camera.yaw_deg = synced.yaw_deg
+        camera.pitch_deg = synced.pitch_deg
+        camera.focus_m = synced.focus_m
+    } else if orient_changed {
+        camera_pose.target = bridge_target_from_camera(camera, camera_pose.pos)
+    }
+    StagedBridgePatch {
+        camera, camera_pose, lighting, exposure, grade, audio,
+        stock: move stock, view_name: move view_name, pose, geom_scale, dirty: step_dirty,
+    }
+}
+
+priv fn commit_bridge_patch(mut bridge: ResidentViewportBridge, move staged: StagedBridgePatch) {
+    let step_dirty = staged.dirty
+    bridge.camera = staged.camera
+    bridge.camera_pose = staged.camera_pose
+    bridge.lighting = staged.lighting
+    bridge.exposure = staged.exposure
+    bridge.grade = staged.grade
+    bridge.audio = staged.audio
+    bridge.stock = move staged.stock
+    bridge.view = move staged.view_name
+    bridge.pose = staged.pose
+    if step_dirty.has(RESIDENT_DIRTY_GEOMETRY) {
+        bridge.cache.geometry_scale = staged.geom_scale
+        bridge.cache.bvh_handle += 1
+        bridge.cache.bvh_rebuilds += 1
+    } else if step_dirty.has(RESIDENT_DIRTY_POSE) {
+        bridge.cache.bvh_refits += 1
+    }
+    if step_dirty.uniforms_only() {
+        bridge.cache.uniform_patches += 1
+    }
+    bridge.dirty.add(step_dirty.bits)
+    bridge.revision += 1
+    bridge.epoch += 1
+    bridge.pending_request = .Some(bridge_current_request(bridge))
 }
 
 /// Apply one or more `--set K=V` assignments atomically on the bridge.
@@ -413,70 +529,17 @@ pub fn ResidentViewportBridge.apply_set(mut bridge: ResidentViewportBridge, assi
                 "Pass at least one KEY=VALUE assignment, for example camera.focal_mm=50."),
         }
     }
-    let camera = bridge.camera
-    let lighting = bridge.lighting
-    let exposure = bridge.exposure
-    let grade = bridge.grade
-    let audio = bridge.audio
-    let stock = bridge.stock.clone()
-    let view_name = bridge.view.clone()
-    let pose = bridge.pose
-    let geom_scale = bridge.cache.geometry_scale
-    let step_dirty = ResidentDirtyMask.empty()
-    for item in assignments {
-        let parsed = parse_bridge_assignment(item) catch {
-            err => {
-                let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
-                return ResidentBridgeOutcome {
-                    receipt: bridge_fail_receipt(bridge, "resident_set", elapsed_us, prev_bvh, prev_rig,
-                        prev_world, err.field, err.message, err.fix),
-                }
-            },
-        }
-        match move parsed {
-            .Scalar(p) => {
-                let _ = patch_bridge_scalar(mut camera, mut lighting, mut exposure, mut grade,
-                    mut audio, mut pose, mut geom_scale, mut step_dirty, p)
-            },
-            .Stock(s) => { stock = move s; step_dirty.add(RESIDENT_DIRTY_GRADE) },
-            .View(v) => { view_name = move v; step_dirty.add(RESIDENT_DIRTY_GRADE) },
-        }
+    let staged = stage_bridge_assignments(bridge, assignments) catch {
+        err => {
+            let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
+            return ResidentBridgeOutcome {
+                receipt: bridge_fail_receipt(bridge, "resident_set", elapsed_us, prev_bvh, prev_rig,
+                    prev_world, err.field, err.message, err.fix),
+            }
+        },
     }
-    if exposure.strata != 0 && exposure.samples % exposure.strata != 0 {
-        let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
-        return ResidentBridgeOutcome {
-            receipt: bridge_fail_receipt(bridge, "resident_set", elapsed_us, prev_bvh, prev_rig, prev_world,
-                "exposure.strata",
-                "samples (${exposure.samples}) must be divisible by strata (${exposure.strata})",
-                "Choose a strata divisor of samples or set strata=auto."),
-        }
-    }
-    bridge.camera = camera
-    bridge.lighting = lighting
-    bridge.exposure = exposure
-    bridge.grade = grade
-    bridge.audio = audio
-    bridge.stock = move stock
-    bridge.view = move view_name
-    bridge.pose = pose
-    bridge.camera_pose.focal_mm = camera.focal_mm
-    bridge.camera_pose.roll_deg = camera.roll_deg
-    bridge.camera_pose.pos = floki_math.vec3(
-        camera.eye_x.to_f64(), camera.eye_y.to_f64(), camera.eye_z.to_f64(),
-    )
-    if step_dirty.has(RESIDENT_DIRTY_GEOMETRY) {
-        bridge.cache.geometry_scale = geom_scale
-        bridge.cache.bvh_handle += 1
-        bridge.cache.bvh_rebuilds += 1
-    } else if step_dirty.has(RESIDENT_DIRTY_POSE) {
-        bridge.cache.bvh_refits += 1
-    }
-    if step_dirty.uniforms_only() {
-        bridge.cache.uniform_patches += 1
-    }
-    bridge.dirty.add(step_dirty.bits)
-    bridge.revision += 1
-    bridge.epoch += 1
+    let step_dirty = staged.dirty
+    commit_bridge_patch(mut bridge, move staged)
     let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
     bridge.last_patch_us = elapsed_us
     let event = bridge.new_event("resident_patch", step_dirty)
@@ -485,7 +548,7 @@ pub fn ResidentViewportBridge.apply_set(mut bridge: ResidentViewportBridge, assi
     ResidentBridgeOutcome { receipt, event: .Some(move event) }
 }
 
-/// Scrub deterministically across cuts against a WorldManifest and exact film clock.
+/// Scrub deterministically across cuts and ALL parts of a `WorldManifest`.
 pub fn ResidentViewportBridge.scrub_frame(mut bridge: ResidentViewportBridge,
     world: floki_graph.WorldManifest, frame: u64) -> ResidentBridgeOutcome {
     let start_ns = std.perf.now_ns()
@@ -517,34 +580,23 @@ pub fn ResidentViewportBridge.scrub_frame(mut bridge: ResidentViewportBridge,
                 "scrub.clock", "clock projection failed", "Select a frame within the timeline bounds."),
         }
     }
-    let time_ns = rate.time_at(floki_core.FrameIndex { value: frame }) catch {
-        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
-            floki_core.FlokiError.Unsupported { .. } => {
-            return ResidentBridgeOutcome {
-                receipt: bridge_fail_receipt(bridge, "resident_scrub", 0, prev_bvh, prev_rig, prev_world,
-                    "scrub.time", "frame time overflow", "Select a frame within the timeline bounds."),
-            }
-        },
-    }
-    let (cam_pose, shot_id) = bridge_eval_world_pose(world, time_ns.value) catch {
+    let (part_index, part_id, cam_pose, shot_id) = bridge.timeline.evaluate_frame(world, rate, frame) catch {
         floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
             floki_core.FlokiError.Unsupported { .. } => {
             return ResidentBridgeOutcome {
                 receipt: bridge_fail_receipt(bridge, "resident_scrub", 0, prev_bvh, prev_rig, prev_world,
                     "scrub.world", "world pose evaluation failed",
-                    "Check that the world timeline covers frame $frame."),
+                    "Check that the multipart world timeline covers frame $frame."),
             }
         },
     }
-    let cut_changed = shot_id != bridge.shot_id
+    let cut_changed = shot_id != bridge.shot_id || part_index != bridge.part_index
     bridge.pose = staged_pose
+    bridge.part_index = part_index
+    bridge.part_id = move part_id
     bridge.shot_id = move shot_id
     bridge.camera_pose = cam_pose
-    bridge.camera.focal_mm = cam_pose.focal_mm
-    bridge.camera.roll_deg = cam_pose.roll_deg
-    bridge.camera.eye_x = cam_pose.pos.x.to_f32()
-    bridge.camera.eye_y = cam_pose.pos.y.to_f32()
-    bridge.camera.eye_z = cam_pose.pos.z.to_f32()
+    bridge.camera = bridge_camera_from_pose(cam_pose)
     if cut_changed {
         step_dirty.add(RESIDENT_DIRTY_CAMERA)
     }
@@ -552,6 +604,7 @@ pub fn ResidentViewportBridge.scrub_frame(mut bridge: ResidentViewportBridge,
     bridge.dirty.add(step_dirty.bits)
     bridge.revision += 1
     bridge.epoch += 1
+    bridge.pending_request = .Some(bridge_current_request(bridge))
     let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
     bridge.last_patch_us = elapsed_us
     let event = bridge.new_event("resident_scrub", step_dirty)
@@ -560,29 +613,68 @@ pub fn ResidentViewportBridge.scrub_frame(mut bridge: ResidentViewportBridge,
     ResidentBridgeOutcome { receipt, event: .Some(move event) }
 }
 
-/// Synchronize an incoming rendered preview frame envelope and drop stale frames
-/// whose revision or epoch has already been superseded by a newer edit or scrub.
+priv fn bridge_reject_frame(bridge: ResidentViewportBridge, stale: bool, code: u32)
+    -> (ResidentFrameAck, Option<ResidentViewportEvent>) {
+    (ResidentFrameAck {
+        accepted: false,
+        stale_dropped: stale,
+        rejection_code: code,
+        expected_revision: bridge.revision,
+        expected_epoch: bridge.epoch,
+        displayed_revision: bridge.displayed_revision,
+        dropped_stale_frames: bridge.dropped_stale_frames,
+    }, .None)
+}
+
+/// Strictly synchronize an incoming rendered preview frame envelope against the
+/// exact outstanding preview request (`session`, `revision`, `epoch`, `frame`, `shot_id`),
+/// valid 64-hex SHA-256 pixel digest, valid image metadata, and monotonic `displayed_revision`.
 pub fn ResidentViewportBridge.accept_frame(mut bridge: ResidentViewportBridge,
     envelope: ResidentFrameEnvelope) -> (ResidentFrameAck, Option<ResidentViewportEvent>) {
-    if envelope.session != bridge.session || envelope.revision < bridge.revision || envelope.epoch < bridge.epoch {
+    if envelope.session != bridge.session {
         bridge.dropped_stale_frames += 1
-        let ack = ResidentFrameAck {
-            accepted: false,
-            stale_dropped: true,
-            expected_revision: bridge.revision,
-            expected_epoch: bridge.epoch,
-            displayed_revision: bridge.displayed_revision,
-            dropped_stale_frames: bridge.dropped_stale_frames,
-        }
-        return (ack, .None)
+        return bridge_reject_frame(bridge, true, FRAME_REJECT_SESSION)
+    }
+    if envelope.revision < bridge.revision || envelope.epoch < bridge.epoch {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, true, FRAME_REJECT_STALE)
+    }
+    if envelope.revision > bridge.revision || envelope.epoch > bridge.epoch {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, false, FRAME_REJECT_FUTURE)
+    }
+    if envelope.revision <= bridge.displayed_revision {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, true, FRAME_REJECT_BACKWARDS)
+    }
+    let .Some(req) = bridge.pending_request else {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, false, FRAME_REJECT_NO_REQUEST)
+    }
+    if req.session != envelope.session || req.revision != envelope.revision || req.epoch != envelope.epoch ||
+        req.frame != envelope.frame || req.shot_id != envelope.shot_id {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, false, FRAME_REJECT_MISMATCH)
+    }
+    if envelope.frame_digest.len() != 64 || !std.enc.is_lower_hex(envelope.frame_digest) {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, false, FRAME_REJECT_DIGEST)
+    }
+    if envelope.width < 8 || envelope.width > 8192 || envelope.width % 2 != 0 ||
+        envelope.height < 8 || envelope.height > 8192 || envelope.height % 2 != 0 ||
+        envelope.samples == 0 || envelope.samples > 128 {
+        bridge.dropped_stale_frames += 1
+        return bridge_reject_frame(bridge, false, FRAME_REJECT_METADATA)
     }
     bridge.displayed_revision = envelope.revision
     bridge.last_frame_digest = envelope.frame_digest.clone()
+    bridge.pending_request = .None
     bridge.dirty.clear()
     let ev = bridge.new_event("resident_frame", ResidentDirtyMask.empty())
     let ack = ResidentFrameAck {
         accepted: true,
         stale_dropped: false,
+        rejection_code: FRAME_REJECT_NONE,
         expected_revision: bridge.revision,
         expected_epoch: bridge.epoch,
         displayed_revision: bridge.displayed_revision,
@@ -606,6 +698,8 @@ pub fn ResidentViewportBridge.snapshot(mut bridge: ResidentViewportBridge, label
         view: bridge.view.clone(),
         pose: bridge.pose,
         camera_pose: bridge.camera_pose,
+        part_index: bridge.part_index,
+        part_id: bridge.part_id.clone(),
         shot_id: bridge.shot_id.clone(),
         geometry_scale: bridge.cache.geometry_scale,
     }
@@ -645,14 +739,16 @@ pub fn ResidentViewportBridge.restore(mut bridge: ResidentViewportBridge,
         }
     }
     let diff = ResidentDirtyMask.empty()
-    if bridge.camera != snap.camera { diff.add(RESIDENT_DIRTY_CAMERA) }
+    if bridge.camera != snap.camera || bridge.camera_pose != snap.camera_pose { diff.add(RESIDENT_DIRTY_CAMERA) }
     if bridge.lighting != snap.lighting { diff.add(RESIDENT_DIRTY_LIGHTING) }
     if bridge.exposure != snap.exposure { diff.add(RESIDENT_DIRTY_EXPOSURE) }
     if bridge.grade != snap.grade || bridge.stock != snap.stock || bridge.view != snap.view {
         diff.add(RESIDENT_DIRTY_GRADE)
     }
     if bridge.audio != snap.audio { diff.add(RESIDENT_DIRTY_AUDIO) }
-    if bridge.pose != snap.pose { diff.add(RESIDENT_DIRTY_TIMELINE | RESIDENT_DIRTY_POSE) }
+    if bridge.pose != snap.pose || bridge.part_index != snap.part_index {
+        diff.add(RESIDENT_DIRTY_TIMELINE | RESIDENT_DIRTY_POSE)
+    }
     if bridge.cache.geometry_scale != snap.geometry_scale { diff.add(RESIDENT_DIRTY_GEOMETRY) }
     bridge.camera = snap.camera
     bridge.lighting = snap.lighting
@@ -663,6 +759,8 @@ pub fn ResidentViewportBridge.restore(mut bridge: ResidentViewportBridge,
     bridge.view = snap.view
     bridge.pose = snap.pose
     bridge.camera_pose = snap.camera_pose
+    bridge.part_index = snap.part_index
+    bridge.part_id = snap.part_id
     bridge.shot_id = snap.shot_id
     if diff.has(RESIDENT_DIRTY_GEOMETRY) {
         bridge.cache.geometry_scale = snap.geometry_scale
@@ -674,58 +772,11 @@ pub fn ResidentViewportBridge.restore(mut bridge: ResidentViewportBridge,
     bridge.dirty.add(diff.bits)
     bridge.revision += 1
     bridge.epoch += 1
+    bridge.pending_request = .Some(bridge_current_request(bridge))
     let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
     bridge.last_patch_us = elapsed_us
     let event = bridge.new_event("resident_restore", diff)
     let receipt = bridge_ok_receipt(bridge, "resident_restore", diff, elapsed_us,
         prev_bvh, prev_rig, prev_world)
     ResidentBridgeOutcome { receipt, event: .Some(move event) }
-}
-
-/// Poll watched files by BLAKE3 content digest and apply a targeted reload on change.
-pub fn ResidentViewportBridge.poll_watch(mut bridge: ResidentViewportBridge)
-    -> Option<ResidentBridgeOutcome> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let start_ns = std.perf.now_ns()
-    let prev_bvh = bridge.cache.bvh_rebuilds
-    let prev_rig = bridge.cache.rig_rebuilds
-    let prev_world = bridge.cache.world_reloads
-    let changed = Vec.new<str>()
-    let step_dirty = ResidentDirtyMask.empty()
-    let world_changed = false
-    for i in 0..bridge.watch_stamps.len() {
-        let path = bridge.watch_stamps[i].path.clone()
-        let next = stamp_watch_file(path)?
-        if next.blake3_hex != bridge.watch_stamps[i].blake3_hex || next.bytes != bridge.watch_stamps[i].bytes {
-            bridge.watch_stamps[i] = move next
-            changed.push(path.clone())
-            step_dirty.add(bridge_classify_watch_path(path))
-            let low = std.text.ascii_lower_str(path)
-            if low.ends_with("world.json") || low.ends_with("room.json") || low.ends_with(".film.json") {
-                world_changed = true
-            }
-        }
-    }
-    if changed.is_empty() { return .None }
-    if world_changed {
-        bridge.cache.world_handle += 1
-        bridge.cache.world_reloads += 1
-    }
-    if step_dirty.has(RESIDENT_DIRTY_GEOMETRY) {
-        bridge.cache.bvh_handle += 1
-        bridge.cache.bvh_rebuilds += 1
-    } else if step_dirty.has(RESIDENT_DIRTY_POSE) {
-        bridge.cache.bvh_refits += 1
-    }
-    if step_dirty.uniforms_only() {
-        bridge.cache.uniform_patches += 1
-    }
-    bridge.dirty.add(step_dirty.bits)
-    bridge.revision += 1
-    bridge.epoch += 1
-    let elapsed_us = std.perf.now_ns().saturating_sub(start_ns) / 1000
-    bridge.last_patch_us = elapsed_us
-    let event = bridge.new_event("resident_reload", step_dirty)
-    let receipt = bridge_ok_receipt(bridge, "resident_reload", step_dirty, elapsed_us,
-        prev_bvh, prev_rig, prev_world, changed.view_of())
-    .Some(ResidentBridgeOutcome { receipt, event: .Some(move event) })
 }
