@@ -1,7 +1,13 @@
-# Compute pass contracts
+# Compute pass contracts and backend FrameGraph IR
 
-`floki_pass` owns the [binding and threadgroup contract](contract.blood), [frame roles](frame.blood), [receipt bytes](receipt.blood) and [shader targets](targets.blood) shared by Direct3D and Metal. It depends only on `floki_core`. Validation, receipt hashing and [memory admission](budget.blood) are pure Blood and require no device.
+`floki_pass` owns the [binding and threadgroup contract](contract.blood), [frame roles](frame.blood), [receipt bytes](receipt.blood), [shader targets](targets.blood), and the backend-facing [FrameGraph IR](framegraph/) shared by Direct3D, Vulkan, and Metal. It depends only on `floki_core` with `caps: []`. Validation, FrameGraph compilation, receipt hashing and [memory admission](budget.blood) are pure Blood and require no device.
 
 Use `PassSpec.check()` for a single specification and `PassFramePlan.check()` for ordered surfaces. Match the receipt to the exact specification with `PassReceipt.check_for(spec)` before comparing digests. Pass `SlangPaths` (`input`, `reflection`, `output`, optional `entry`) to `ShaderTarget.slang_args` for isolated Slang compiler invocations. The [Metal options](device.blood) default to disabled. The [Metal executor](../metal/README.md) and [Direct3D driver](../gpu/README.md#submit-custom-compute-passes-on-direct3d-12) validate live bindings separately.
 
-Run `blood --frozen test pkg/pass --guard --engine native` to exercise the contract without a GPU.
+## FrameGraph IR (`framegraph/`)
+
+- [`types.blood`](framegraph/types.blood): `FgFormat` (21 interactive AAA and film pixel/block formats with overflow-checked `bytes_per_block()`, `block_extent()`, and `byte_size(w, h, layers)`), `FgQueueKind`, `FgUsage`, `FgLifetime`, `FgMemoryHint` (`DeviceLocal`, `MemorylessTbdr`, `HostVisibleRing`), `FgPassKind`, `FgLoadOp`, `FgStoreOp`, `FgSwapchainDesc`, `FgGraph`, and `FgCompiledGraph` with O(1) zero-allocation lookup helpers (`transient_alloc_index`, `dram_bytes_for`, `heap_offset_for`, `is_memoryless`, `pass_barrier_range`, `pass_aliasing_range`).
+- [`schedule.blood`](framegraph/schedule.blood) and [`compile.blood`](framegraph/compile.blood): `FgGraph.compile()` synthesizes RAW/WAR/WAW edges, rejects cycles via Kahn topological sort, culls dead passes from `SwapchainOutput` and external writes, emits deduplicated cross-queue `FgQueueSync` fences and exact transition/UAV/Present/aliasing barriers, and aliases transient heaps strictly across happens-before pairs while charging `0 B` of physical DRAM heap to `MemorylessTbdr` tile targets.
+- [`interactive_graph.blood`](framegraph/interactive_graph.blood): `build_interactive_aaa_graph(FgInteractiveConfig { width, height, is_tbdr, enable_gtao, enable_bloom, enable_vhs, enable_dxr_gi })` defines the canonical 8-pass interactive topology (`shadow_atlas`, `visbuf_raster`, `hiz_pyramid`, `tile_classify`, `lookbin_resolve`, optional `xegtao`, optional `bloom`, `tonemap_post_hud_present`) plus optional `dxr_gi` and `vhs_post` toggles verified by [`framegraph_tests.blood`](framegraph/framegraph_tests.blood).
+
+Run `blood --frozen test pkg/pass --guard --engine native` to exercise the contract and FrameGraph compiler without a GPU.
