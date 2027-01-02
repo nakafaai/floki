@@ -316,6 +316,51 @@ Add up to twelve [local lights](../film/scene.blood) to `FilmScene.lamps`. Give 
 
 An optional [cloud bank](film_clouds.blood) uses a base altitude, depth, horizontal scale and wind displacement in metres. Advect the displacement with the shutter clock. The eight density samples estimate single scattering with a sunward density probe. The local volume still supplies nearby mist, spray and smoke.
 
+## Layered optics and heterogeneous volumes
+
+These procedural Blood APIs are independent of film scene serialization and the film path integrator. The caller supplies unit directions pointing away from the shading point, in the local frame with positive view z. Run `blood --frozen test pkg/gpu/optics --engine native` for the CPU physics and shader source checks.
+
+Build [GgxLut.new()](optics/ggx_multiscatter.blood) once and share it across materials. The GGX slope width is `max(0.001, roughness²)`. The first 257 rows of the float buffer store directional single-scatter albedo. Column and row coordinates are the cube roots of the view cosine and normalized slope width. The final row contains cosine-weighted averages. Use the Turquin gain or the reciprocal Kulla-Conty lobe for a given interface. The latter takes the channel's hemispherical Fresnel average.
+
+Call [OpenPbrMaterial.prepare()](optics/openpbr.blood) when authoring parameters change. This isotropic [OpenPBR 1.0](https://github.com/AcademySoftwareFoundation/OpenPBR/tree/v1.0) closure combines [Zeltner LTC fuzz](https://github.com/tizian/ltc-sheen), an absorbing GGX coat, metal, dielectric reflection, energy-preserving Oren-Nayar diffuse and thin-wall transmission. It uses exact conductor Fresnel with n fixed at one and k derived from normal reflectance. The ideal reflector uses Kulla-Conty. Finite conductors use the smaller of the two directional Turquin gains for reciprocity. A conservative Fresnel envelope reserves energy for each interface, so a layered white surface can return less than unity. The local subsurface exit contribution is included in `value` and also exposed in `subsurface` for replacement by spatial transport.
+
+[OpenPbr.sample](optics/importance.blood) takes three independent uniform variates in [0, 1). Multiply the returned value by `abs(wi.z) / pdf` for a nonzero density. Use `OpenPbr.evaluate` for a supplied direction. The PDF covers both hemispheres and includes both preimages of folded visible-normal reflections.
+
+[ThinFilm.reflectance](optics/thin_film.blood) takes exterior cosine and wavelength in nm. Set `k_base` to zero for a dielectric or supply the positive extinction coefficient of a conductor. `acescg` integrates the unpolarized Airy sum from 380 through 780 nm. The [observer](optics/observer.blood) uses the [CIE 1931 two-degree functions](https://doi.org/10.25039/CIE.DS.xvudnb9b) at 1 nm, linearly interpolated D60 at 5 nm, trapezoidal endpoints and the [XYZ to AP1 matrix](../color/spaces.blood). Each channel is normalized by its response to a perfect reflector. The prepared surface stores 1,025 incidence samples and their reverse cumulative maxima.
+
+[MajorantGrid3D.new](optics/air3d_volume.blood) accepts the lower corner, cell widths, dimensions and x-fastest cells. Bound the world-space density callback everywhere in each cell by `sigma_max` in inverse world units. A zero bound means vacuum. `free_flight` returns the distance from the first endpoint or a miss. `transmittance` supports ordinary ratio tracking, residual tracking with constant `sigma_c`, and the leave-one-out U-statistic. Keep estimates above one when the control overshoots. Clipping them biases the mean. For `Air3DPhase`, use asymmetries strictly between -1 and 1 and a backward mixture fraction in [0, 1].
+
+[optics_shader](optics/shaders.blood) emits a library for Slang SM 6.6 or Metal 3.1. Supply an entry point and bind the following buffers. Compilation alone does not establish device parity.
+
+| Producer | Buffer layout | Device use |
+| --- | --- | --- |
+| `GgxLut.upload` | 257 × 258 floats | `opEnergy`, `opEvaluate` |
+| `OpenPbr.upload` | Eight float4 lanes, 128 bytes | `opSample`, `opEvaluate` |
+| `OpenPbr.angles` | 2 × 1,025 float4, dielectric RGB and coat | `opEvaluate` |
+| `airy_observer` | 401 float4, signed weights and wavelength | `opAiryRgb` |
+| `MajorantGrid3D.upload` | One float2 per cell, bound and control | `opAir3D` |
+
+For [opAir3D](optics/volume_program.blood) also supply one float per vertex of the x-fastest grid with one extra sample along each axis. The shader interpolates the field trilinearly. Modes 0, 1 and 2 select ratio, residual and U-statistic tracking. A negative result indicates a sampled bound violation or insufficient distance precision.
+
+<details>
+<summary>Observer data attribution and redistribution terms</summary>
+
+The transformed observer weights use the [Colour datasets](https://github.com/colour-science/colour/tree/837c4e3ca73ab0ada5f84003d4bcf48a215b4e5a/colour/colorimetry/datasets) for CIE XYZ and D60.
+
+Copyright 2013 Colour Developers
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS” AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE
+
+</details>
+
 ## Sunlight through water
 
 Set `FilmScene.transmit_sun` to trace [direct sunlight through liquid](film_solar.blood). The visibility ray keeps its direction and applies Fresnel loss at crossings. Each exit attenuates the preceding submerged segment using the liquid's linear transmittance per ten centimetres. A solid in the path blocks the light. The traversal also returns darkness if eight crossings do not resolve visibility. Use this model for separated bodies of water with outward normals.
