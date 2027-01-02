@@ -1,0 +1,213 @@
+namespace floki_denoise
+
+// Quantize only after the two camera projections, at the same boundary
+// as the GPU upload. Even a small origin shift matters on a sharp path.
+priv fn guide_delta(a: floki_math.Vec3, b: floki_math.Vec3) -> f32 {
+    let x = a.x.to_f32() - b.x.to_f32()
+    let y = a.y.to_f32() - b.y.to_f32()
+    let z = a.z.to_f32() - b.z.to_f32()
+    x * x + y * y + z * z
+}
+
+priv fn guide_dot(a: floki_math.Vec3, b: floki_math.Vec3) -> f32 {
+    a.x.to_f32() * b.x.to_f32() + a.y.to_f32() * b.y.to_f32() + a.z.to_f32() * b.z.to_f32()
+}
+
+priv fn normal_error(a: floki_math.Vec3, b: floki_math.Vec3) -> f32 {
+    let cosine = guide_dot(a, b) / std.f32.sqrt(guide_dot(a, a) * guide_dot(b, b))
+    std.f32.clamp(1.0 - cosine, 0.0, 2.0)
+}
+
+priv fn relative_error(a: f32, b: f32) -> f32 {
+    std.f32.abs(a - b) / std.f32.max(std.f32.max(a, b), 1e-6)
+}
+
+priv fn lobe_width(lobe: Lobe, guide: LobeGuide) -> f32 {
+    if lobe == .Diffuse { 1.0 } else { guide.alpha }
+}
+
+priv fn history_limit(lobe: Lobe, guide: LobeGuide) -> u32 {
+    4u32 + (60.0 * lobe_width(lobe, guide)).to_u32()
+}
+
+priv fn same_path(a: LobeGuide, b: LobeGuide) -> bool {
+    a.surface_id == b.surface_id && a.object_id == b.object_id
+}
+
+priv fn matches_path(lobe: Lobe, guide: LobeGuide, motion: HitMotion, old: LobeGuide) -> bool {
+    if !same_path(guide, old) { return false }
+    let width = lobe_width(lobe, guide)
+    if lobe != .Diffuse && std.f32.abs(guide.alpha - old.alpha) > 0.01 + 0.1 * width { return false }
+    if lobe == .Transmission && relative_error(guide.ior, old.ior) > 0.001 + 0.01 * width { return false }
+    if normal_error(guide.normal, old.normal) > 0.0005 + 0.1 * width * width { return false }
+    if relative_error(motion.previous.distance, old.point.distance) > 0.002 + 0.04 * width { return false }
+    let radius = motion.footprint * (1.0 + 2.0 * width)
+    guide_delta(motion.previous.position, old.point.position) <= radius * radius
+}
+
+@derive(Copy)
+priv struct Estimate {
+    priv color: floki_core.LinearRgb
+    priv moments: DenoiseMoments
+    priv samples: u32
+}
+
+priv fn blend_moments(a: DenoiseMoments, b: DenoiseMoments, t: f32) -> DenoiseMoments {
+    let mean = a.mean + t * (b.mean - a.mean)
+    let second = a.second + t * (b.second - a.second)
+    DenoiseMoments { mean, second: std.f32.max(second, mean * mean) }
+}
+
+// Reject incompatible corners before interpolation. A nearest-only test
+// lets occluded geometry leak from the other three taps.
+priv fn gather_history(frame: DenoiseFrame, lobe: Lobe, sample: LobeSample, index: u64,
+    history: [LobeHistory]) -> Option<Estimate> {
+    let .Some(motion) = sample.motion else { return .None }
+    let width = frame.width.to_u64()
+    let px = (index % width).to_f32() + motion.pixels.x.to_f32()
+    let py = (index / width).to_f32() + motion.pixels.y.to_f32()
+    if px < 0.0 || py < 0.0 || px > (frame.width - 1).to_f32() || py > (frame.height - 1).to_f32() {
+        return .None
+    }
+    let taps = temporal_taps(width, frame.height.to_u64(), px.to_f64(), py.to_f64())
+    let indices = [taps.i00, taps.i10, taps.i01, taps.i11]
+    let weights = [(1.0 - taps.tx) * (1.0 - taps.ty), taps.tx * (1.0 - taps.ty),
+        (1.0 - taps.tx) * taps.ty, taps.tx * taps.ty]
+    let sum: f32 = 0.0
+    let estimate = Estimate { color: sample.radiance, moments: sample.moments, samples: DENOISE_MAX_SAMPLES }
+    for corner in 0..4 {
+        let w = weights[corner]
+        if w == 0.0 { continue }
+        let old = history[indices[corner]]
+        if !matches_path(lobe, sample.guide, motion, old.guide) { continue }
+        if sum == 0.0 {
+            estimate.color = old.radiance
+            estimate.moments = old.moments
+        } else {
+            let t = w / (sum + w)
+            estimate.color = temporal_blend(estimate.color, old.radiance, t)
+            estimate.moments = blend_moments(estimate.moments, old.moments, t)
+        }
+        sum += w
+        estimate.samples = std.num.min(estimate.samples, old.samples)
+    }
+    if sum < 0.25 { return .None }
+    .Some(estimate)
+}
+
+// Welford statistics keep a bright constant neighborhood exact. Include
+// the center in the clip box so even a one-pixel highlight survives.
+@derive(Copy)
+priv struct ChannelStats {
+    priv mean: f32 = 0.0
+    priv squared: f32 = 0.0
+}
+
+priv fn observe_channel(mut stats: ChannelStats, value: f32, count: f32) {
+    let delta = value - stats.mean
+    stats.mean += delta / count
+    stats.squared += delta * (value - stats.mean)
+}
+
+priv fn clip_channel(stats: ChannelStats, count: f32, variance: f32, center: f32, old: f32) -> f32 {
+    let span = 2.0 * std.f32.sqrt(std.f32.max(stats.squared / count, variance))
+    std.f32.clamp(old, std.f32.min(center, stats.mean - span), std.f32.max(center, stats.mean + span))
+}
+
+priv fn lobe_luma(c: floki_core.LinearRgb) -> f32 {
+    LUMA_RED * c.r + LUMA_GREEN * c.g + LUMA_BLUE * c.b
+}
+
+priv fn clip_lobe(frame: DenoiseFrame, lobe: Lobe, inputs: [LobeSample], index: u64, old: floki_core.LinearRgb)
+    -> (floki_core.LinearRgb, f32) {
+    let center = inputs[index]
+    let width = frame.width.to_i64()
+    let height = frame.height.to_i64()
+    let x = index.to_i64() % width
+    let y = index.to_i64() / width
+    let r = ChannelStats {}
+    let g = ChannelStats {}
+    let b = ChannelStats {}
+    let count: f32 = 0.0
+    let peak = lobe_luma(old)
+    for ny in std.num.max(y - 1, 0i64)..std.num.min(y + 2, height) {
+        for nx in std.num.max(x - 1, 0i64)..std.num.min(x + 2, width) {
+            let tap = inputs[(ny * width + nx).to_u64()]
+            if !same_path(center.guide, tap.guide) { continue }
+            if nx != x || ny != y { peak = std.f32.max(peak, lobe_luma(tap.radiance)) }
+            count += 1.0
+            observe_channel(mut r, tap.radiance.r, count)
+            observe_channel(mut g, tap.radiance.g, count)
+            observe_channel(mut b, tap.radiance.b, count)
+        }
+    }
+    let variance = moment_variance(center.moments, frame.samples)
+    let clipped = floki_core.LinearRgb {
+        r: clip_channel(r, count, variance, center.radiance.r, old.r),
+        g: clip_channel(g, count, variance, center.radiance.g, old.g),
+        b: clip_channel(b, count, variance, center.radiance.b, old.b),
+    }
+    // Only attenuate an isolated noisy sample when both valid history and
+    // at least three neighbors disagree. Leave sharp paths and coherent
+    // emitters alone, even at very high luminance.
+    let y_now = lobe_luma(center.radiance)
+    if lobe_width(lobe, center.guide) >= 0.03 && count >= 4.0 &&
+        y_now > 8.0 * peak && variance >= 0.0625 * y_now * y_now {
+        return (old, peak / y_now)
+    }
+    (clipped, 1.0)
+}
+
+priv fn accumulate_lobe(frame: DenoiseFrame, lobe: Lobe, inputs: [LobeSample],
+    history: [LobeHistory]) -> Vec<LobeHistory> {
+    let result = Vec.with_capacity<LobeHistory>(inputs.len())
+    for i in 0..inputs.len() {
+        let current = inputs[i]
+        let limit = history_limit(lobe, current.guide)
+        let next = LobeHistory {
+            guide: current.guide.clone(), radiance: current.radiance,
+            moments: current.moments, samples: std.num.min(frame.samples, limit),
+        }
+        if !history.is_empty() && gather_history(frame, lobe, current, i, history) is .Some(old) {
+            let (clipped, scale) = clip_lobe(frame, lobe, inputs, i, old.color)
+            let previous = std.num.min(old.samples, limit)
+            let total = next.samples + previous
+            let t = previous.to_f32() / total.to_f32()
+            let color = current.radiance
+            color.r *= scale
+            color.g *= scale
+            color.b *= scale
+            next.radiance = temporal_blend(color, clipped, t)
+            // Discard the outlier's variance too, or it widens the next wavelet.
+            if clipped == old.color {
+                let moments = DenoiseMoments {
+                    mean: current.moments.mean * scale, second: current.moments.second * scale * scale,
+                }
+                next.moments = blend_moments(moments, old.moments, t)
+            }
+            next.samples = std.num.min(total, limit)
+        }
+        result.push(move next)
+    }
+    result
+}
+
+/// Reproject the three planes independently. A camera cut invalidates all
+/// planes. Per-path disocclusion invalidates only the affected lobe.
+pub fn svgf_temporal(input: SvgfInput, previous: Option<SvgfHistory>) -> SvgfHistory
+    fails { floki_core.FlokiError } {
+    if reuse_svgf(input, previous)? && previous is .Some(old) {
+        return SvgfHistory {
+            frame: input.frame, key: input.key,
+            diffuse: accumulate_lobe(input.frame, .Diffuse, input.diffuse.view_of(), old.diffuse.view_of()),
+            reflection: accumulate_lobe(input.frame, .Reflection, input.reflection.view_of(), old.reflection.view_of()),
+            transmission: accumulate_lobe(input.frame, .Transmission, input.transmission.view_of(), old.transmission.view_of()),
+        }
+    }
+    SvgfHistory {
+        frame: input.frame, key: input.key,
+        diffuse: accumulate_lobe(input.frame, .Diffuse, input.diffuse.view_of(), []),
+        reflection: accumulate_lobe(input.frame, .Reflection, input.reflection.view_of(), []),
+        transmission: accumulate_lobe(input.frame, .Transmission, input.transmission.view_of(), []),
+    }
+}
