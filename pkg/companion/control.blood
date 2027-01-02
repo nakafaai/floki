@@ -14,6 +14,11 @@ priv enum ControlMessage {
     Seek { frame: floki_interop.ViewportCounter },
     Pin { observed: floki_interop.FrameKey, target: str, note: str, severity: str },
     Ticket,
+    ResidentSet { assignments: Vec<str> },
+    ResidentScrub { frame: floki_interop.ViewportCounter },
+    ResidentStatus,
+    ResidentSnapshot { label: str = "" },
+    ResidentRestore { revision: Option<floki_interop.ViewportCounter> = .None },
 }
 
 priv fn control_right(command: ControlMessage) -> AccessRight {
@@ -21,7 +26,8 @@ priv fn control_right(command: ControlMessage) -> AccessRight {
         .Lease | .Ticket => .RequestControl,
         .Input | .Release | .Present => .Input,
         .Pin => .Pin,
-        .Seek => .Seek,
+        .Seek | .ResidentSet | .ResidentScrub | .ResidentSnapshot | .ResidentRestore => .Seek,
+        .ResidentStatus => .Status,
     }
 }
 
@@ -122,6 +128,7 @@ priv fn control_apply(mut hub: Hub, grant: str, command: ControlMessage) -> str
                 let _ = hub.state.seek_frame(frame.value) catch { _ => fail .Scope }
                 if hub.motion.last.is_some() { discard_motion(mut hub, .Reload) }
                 hub.frames.clear()
+                resident_control_sync_seek(mut hub, frame.value)
             }
             "{\"requestedFrame\":\"${frame.value}\"}"
         },
@@ -132,6 +139,17 @@ priv fn control_apply(mut hub: Hub, grant: str, command: ControlMessage) -> str
             "{\"pinId\":\"${pin.pin_id}\",\"sequence\":\"${pin.sequence}\"}"
         },
         .Ticket => issue_ticket(mut hub, grant)?,
+        .ResidentSet { assignments } => resident_control_set(mut hub, assignments.view_of())?,
+        .ResidentScrub { frame } => resident_control_scrub(mut hub, frame.value)?,
+        .ResidentStatus => resident_control_status(hub)?,
+        .ResidentSnapshot { label } => resident_control_snapshot(mut hub, label)?,
+        .ResidentRestore { revision } => {
+            let rev: Option<u64> = match revision {
+                .Some(c) => .Some(c.value),
+                .None => .None,
+            }
+            resident_control_restore(mut hub, rev)?
+        },
     }
 }
 
@@ -146,4 +164,138 @@ pub fn Hub.control(mut hub: Hub, bearer: std.Redacted<str>, proof: BrowserProof,
     let command = std.json.decode<ControlMessage>(body) catch { _ => fail .Scope }
     hub_authorize(mut hub, grant, proof, control_right(command), control_epoch(command))?
     control_apply(mut hub, grant, command)?
+}
+
+priv fn sync_hub_from_resident(bridge: ResidentViewportBridge, mut state: CompanionState,
+    event: Option<ResidentViewportEvent>) {
+    state.revision = bridge.revision
+    state.active_shot = bridge.shot_id.clone()
+    state.camera_pose = CameraPose {
+        pos: bridge.camera_pose.pos,
+        target: bridge.camera_pose.target,
+        focal_mm: bridge.camera_pose.focal_mm,
+        roll_deg: bridge.camera_pose.roll_deg,
+    }
+    state.stepping.frame = bridge.pose.frame
+    state.stepping.tick = bridge.pose.tick_start
+    if event is .Some(ev) {
+        state.emit_event(ev.kind, std.json.encode(ev))
+    }
+}
+
+/// Attach a warm resident viewport bridge to a Live Companion `Hub`.
+pub fn Hub.attach_resident(mut hub: Hub, watch_paths: [str] = [], fps_num: u64 = 60, fps_den: u64 = 1)
+    -> ResidentControlReceipt needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let bridge = ResidentViewportBridge.new(
+        hub.state.session, hub.state.world, hub.state.stepping.frame, hub.state.revision,
+        watch_paths, fps_num, fps_den,
+    )?
+    let receipt = bridge.status()
+    let ready = bridge.make_event("resident_ready", ResidentDirtyMask.empty())
+    sync_hub_from_resident(bridge, mut hub.state, .Some(move ready))
+    hub.resident = .Some(move bridge)
+    receipt
+}
+
+/// Read the attached resident viewport bridge status from a `Hub`.
+pub fn Hub.resident_status(hub: Hub) -> Option<ResidentControlReceipt> {
+    let .Some(bridge) = hub.resident else { return .None }
+    .Some(bridge.status())
+}
+
+/// Accept a rendered preview frame envelope through the `Hub` with stale-frame drop.
+pub fn Hub.accept_resident_frame(mut hub: Hub, envelope: ResidentFrameEnvelope)
+    -> ResidentFrameAck fails { AccessError } {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    let .Some(bridge) = move taken else { fail .Scope }
+    let (ack, event) = bridge.accept_frame(envelope)
+    sync_hub_from_resident(bridge, mut hub.state, event)
+    hub.resident = .Some(move bridge)
+    ack
+}
+
+/// Poll watched files on an attached resident bridge and push SSE reload events.
+pub fn Hub.poll_resident_watch(mut hub: Hub) -> Option<ResidentControlReceipt>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    let .Some(bridge) = move taken else { return .None }
+    let outcome = bridge.poll_watch() catch {
+        err => {
+            hub.resident = .Some(move bridge)
+            fail err
+        },
+    }
+    let out: Option<ResidentControlReceipt> = match move outcome {
+        .Some(res) => {
+            sync_hub_from_resident(bridge, mut hub.state, res.event)
+            .Some(move res.receipt)
+        },
+        .None => .None,
+    }
+    hub.resident = .Some(move bridge)
+    move out
+}
+
+priv fn resident_control_set(mut hub: Hub, assignments: [str]) -> str fails { AccessError } {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    let .Some(bridge) = move taken else { fail .Scope }
+    let outcome = bridge.apply_set(assignments)
+    if outcome.receipt.ok {
+        sync_hub_from_resident(bridge, mut hub.state, outcome.event)
+    }
+    hub.resident = .Some(move bridge)
+    std.json.encode(outcome.receipt)
+}
+
+priv fn resident_control_scrub(mut hub: Hub, frame: u64) -> str fails { AccessError } {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    let .Some(bridge) = move taken else { fail .Scope }
+    let outcome = bridge.scrub_frame(hub.state.world, frame)
+    if outcome.receipt.ok {
+        let _ = place_frame(mut hub.state, frame) catch {
+            floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange |
+                floki_core.FlokiError.Unsupported { .. } => {
+                hub.resident = .Some(move bridge)
+                fail .Scope
+            },
+        }
+        sync_hub_from_resident(bridge, mut hub.state, outcome.event)
+    }
+    hub.resident = .Some(move bridge)
+    std.json.encode(outcome.receipt)
+}
+
+priv fn resident_control_status(hub: Hub) -> str fails { AccessError } {
+    let .Some(receipt) = hub.resident_status() else { fail .Scope }
+    std.json.encode(receipt)
+}
+
+priv fn resident_control_snapshot(mut hub: Hub, label: str) -> str fails { AccessError } {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    let .Some(bridge) = move taken else { fail .Scope }
+    let receipt = bridge.snapshot(label)
+    hub.resident = .Some(move bridge)
+    std.json.encode(receipt)
+}
+
+priv fn resident_control_restore(mut hub: Hub, revision: Option<u64>) -> str fails { AccessError } {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    let .Some(bridge) = move taken else { fail .Scope }
+    let outcome = bridge.restore(revision)
+    if outcome.receipt.ok {
+        sync_hub_from_resident(bridge, mut hub.state, outcome.event)
+    }
+    hub.resident = .Some(move bridge)
+    std.json.encode(outcome.receipt)
+}
+
+priv fn resident_control_sync_seek(mut hub: Hub, frame: u64) {
+    let taken = std.mem.replace(mut hub.resident, .None)
+    if move taken is .Some(bridge) {
+        let outcome = bridge.scrub_frame(hub.state.world, frame)
+        if outcome.receipt.ok {
+            sync_hub_from_resident(bridge, mut hub.state, outcome.event)
+        }
+        hub.resident = .Some(move bridge)
+    }
 }

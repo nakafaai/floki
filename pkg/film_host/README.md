@@ -1,6 +1,6 @@
 # Film host runtime
 
-`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. The [film direction package](../film_show/README.md) owns `FilmShow`, `FilmParams`, exact rational shutter clocks, and `FilmPlan` validation and selection. The runtime owns the DXR `Painter` and capture path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification, and the film binary CLI. It is show-neutral: a show package supplies one `floki_film_show.FilmShow` layer and compiles with the host into one native binary.
+`floki_film_host` is the Pure Blood generic runtime for Blood-authored films. The [film direction package](../film_show/README.md) owns `FilmShow`, `FilmParams`, exact rational shutter clocks, and `FilmPlan` validation and selection. The runtime owns the Windows DXR `Painter` and capture path, the Apple Silicon Metal 3 capture and VideoToolbox delivery path, offline layout reports, still and frame rendering, frame directory verification, hardware delivery encode and mux, delivery verification, and the film binary CLI. It is show-neutral: a show package supplies one `floki_film_show.FilmShow` layer and compiles with the host into one native binary.
 
 ## Modules
 
@@ -10,24 +10,30 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 
 | Module | Responsibility |
 | --- | --- |
-| `device.blood` | The runtime device service and completed exposure counters. |
-| `host.blood` | DXR cache label, default device budget and timeout. |
+| `device.blood` | The runtime device service, backend selection (`FilmHostBackend`, `MetalHostOptions`) and completed exposure counters. |
+| `host.blood` | Backend tokens (`dxr`, `metal`, `videotoolbox`), default device budget and timeout. |
 | [layout.blood](layout.blood) | CPU-only `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
 | [continuity.blood](continuity.blood) and [programme.blood](programme.blood) | Frame, overlay and mixed audio checks for [`lint_report`](verify.blood). |
 | `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
 | `capture.blood` | Offline optics admission, Windows DXR `expose_shutter_windows` capture, development receipt, PNG write with immediate decode readback. |
-| `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
-| `render.blood` | `--render` contiguous frame output, frame digest ledger, master 24-bit WAV and validated on-disk cache with resume. |
+| `metal_host.blood` | Apple Silicon Metal 3 `Take` frame capture (`capture_frame_metal`), HD still capture (`metal_still_capture`), multi-frame sequence render (`metal_render_sequence`) with pipeline reuse, canonical ACEScg EXR output and macOS AudioToolbox probe (`probe_apple_audio_toolbox`). |
+| [metal/scene.blood](metal/scene.blood) | Pure Blood bridges from `FilmLens`/`FilmScene` to `Vis3dCamera`/`Vis3dScene` and `RenderFrame`, canonical ACEScg EXR write/decode verification, and VideoToolbox request/report adapters. |
+| [metal_deliver.blood](metal_deliver.blood) | Direct Apple Silicon Metal -> shared IOSurface (`.MetalPair`) -> VideoToolbox H.264/HEVC delivery (`deliver_direct_metal`) with zero intermediate PNG roundtrip and optional fast-start AAC MP4 remux, directory-backed `.Nv12Upload` delivery and `AppleVideoDevice` `FilmDevice` layer. |
+| `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations (Windows DXR and Apple Silicon `still_report_metal`) and report types. |
+| `render.blood` | `--render` contiguous frame output (Windows DXR and Apple Silicon `render_frames_metal`), frame digest ledger, master 24-bit WAV and validated on-disk cache with resume. |
 | [master.blood](master.blood) | Shared audio traversal, 24-bit WAV assembly, file identity checks and staged publication. |
 | [linear.blood](linear.blood) | Raw FilmPath candidate export and staged directory publication. |
 | [reference.blood](reference.blood) | CPU references for the coated glass workload and emissive calibration charts. |
 | `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
 | `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
-| [deliver.blood](deliver.blood) | Delivery policy, report and record types, exclusive staging and publication. |
-| [encode.blood](encode.blood) | Windows NVENC sessions, packet rebasing and incremental MOV production. |
+| [deliver.blood](deliver.blood) | Delivery policy, report and record types, exclusive staging and publication across Windows NVENC (`deliver_frames`) and Apple Silicon VideoToolbox (`deliver_frames_metal`, `deliver_direct_metal_host`). |
+| [encode.blood](encode.blood) | Windows NVENC and Apple Silicon VideoToolbox (`encode_gop_metal_dir`) sessions, packet rebasing and incremental MOV production. |
 | [stage.blood](stage.blood) | Private media replay, closed-file comparison and staged movie inspection. |
 | [`movie.blood`](movie.blood) | Bounded MOV readback, file identity, replay comparison, SHA-256 pins and per-frame PCM checks. |
 | `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
+| [resident/source.blood](resident/source.blood) | Warm `TakeSource`, typed `TakeFilm<Pose>`, `WarmTakeState`, fine-grained `DirtyMask`, and zero-allocation hot-path parameter patch and clock scrub helpers. |
+| [resident/session.blood](resident/session.blood) | `ResidentSession` monotonic revisions, atomic `--set K=V` transactions with rollback and `fix` hints, snapshot/restore undo stack, dirty-aware preview receipts and `--watch` content-addressed reload. |
+| [resident/protocol.blood](resident/protocol.blood) | `--serve` and `--watch` CLI entrypoints (`parse_serve_args`, `is_serve_invocation`, `run_serve`) and NDJSON / JSON-RPC incremental command stream protocol. |
 | `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
 
 ## Lint before rendering
@@ -141,7 +147,16 @@ Delivery checks the selected sample range against `MuxView.sample_range`. It val
 - `--verify --deliver DIR [--preset P] [--set K=V ...]`: offline verification of a delivery directory. Prints a `film_verify` report with `mode: "deliver"`, preset and parameter digests, manifest, receipt and delivery record digests, frame range and verified movie summaries, plus `issues`. Exits 0 when every check passes and 1 otherwise. It checks file digests, the `DeliveryManifest`, `FrameDigestLedger` and `DeliveryReceipt` contract through `floki_film.verify_delivery`, the `FilmDelivery` record, each MOV through `floki_interop.verify_mov_source`, video codec/extent/rate/frame count/keyframes, audio track shape and per-frame chunk sample alignment, stream metadata (`gop`, `qp`, codec, extent, rate, packets, adapter, eos), PCM and video payload digests, and host spec/plan/parameter identity. The verifier checks the recorded preset against the loaded show using the same records it hashed. It projects the 240 Hz tick span, checks per-session fences and compares each PCM chunk with its frame ledger digest. Both movies must name the same encoder. The MOV reader checks the H.264 or HEVC configuration, picture order and slice headers against sync flags. This offline check never opens a device or decodes the lossy video bitstream. Passing it gives no evidence of decoded pixel quality.
 - `--deliver --from DIR --out NEW_DIR --enable-hardware INDEX [--codec h264|hevc|both] [--gop N] [--qp N] [--preset P] [--set K=V ...]` encodes, muxes, verifies and publishes a delivery from a verified render directory. Supply `--enable-hardware INDEX` for a Windows x64 NVIDIA NVENC adapter. Missing opt-in reports `film.device.opt_in`. The host reports unavailable hardware through `film.deliver.platform`, `film.deliver.adapter`, `film.deliver.codec` or `film.deliver.hardware`. Choose a new directory name without a trailing separator and leave its sibling `${NEW_DIR}.staging` available. Exit is 0 on success and 1 on failure.
 
-Device commands fail with `error: "film.device.opt_in"` and exit 1 when `--enable-hardware INDEX` is missing, before loading optics or opening a device. Device capture requires an `optics` directory holding the offline-compiled `film.slang`, `film.dxil.json`, `film.dxil` and the four development kernel artifacts (`film-reconstruct`, `film-pool`, `film-spread`, `film-display`) admitted by `floki_gpu.inspect_film` and `DxComputeKernel.inspect`. Generate them with `floki shader-plan film dxil` and `floki study shaders` as described in [docs/film-studies.md](../../docs/film-studies.md). macOS Metal capture is a later wave; only the Windows DXR path is implemented here. Delivery does not need optics; it revalidates the rendered frame directory and requires Windows x64 NVENC. It has no software fallback and no macOS path.
+Device commands fail with `error: "film.device.opt_in"` and exit 1 when `--enable-hardware INDEX` is missing, before loading optics or opening a device. Windows DXR capture requires an `optics` directory holding the offline-compiled `film.slang`, `film.dxil.json`, `film.dxil` and the four development kernel artifacts (`film-reconstruct`, `film-pool`, `film-spread`, `film-display`) admitted by `floki_gpu.inspect_film` and `DxComputeKernel.inspect`. Generate them with `floki shader-plan film dxil` and `floki study shaders` as described in [docs/film-studies.md](../../docs/film-studies.md). On macOS arm64 (Apple Silicon), `still_report_metal`, `render_frames_metal`, `deliver_frames_metal`, `deliver_direct_metal_host` and `AppleVideoDevice` execute natively on Metal 3 (`floki_film_metal.Take`), VideoToolbox hardware H.264/HEVC (`.MetalPair` shared BGRA IOSurface with zero intermediate PNG roundtrip and `.Nv12Upload` for rational rates such as 30000/1001) and macOS AudioToolbox, with explicit hardware opt-in (`MetalHostOptions { allow_hardware: true }`) and zero software fallback.
+
+## Apple Silicon Metal host pipeline
+
+The Apple Silicon host path lives in [metal_host.blood](metal_host.blood), [metal/scene.blood](metal/scene.blood) and [metal_deliver.blood](metal_deliver.blood) and keeps Windows and Linux compilation intact through platform checks (`host_supports_metal()`).
+
+- **Still (`still_report_metal`)**: Opens one `floki_film_metal.Take`, compiles each shutter stratum through `film_scene_to_metal` (Metal 3 acceleration structures + inline ray-query visibility + tiled ink composite), accumulates scene-linear ACEScg radiance across strata, and persists verified sRGB PNG, optional canonical linear ACEScg OpenEXR (`lin_ap1_scene` via `write_linear_exr`) and frame receipt JSON (`backend: "metal"`).
+- **Render (`render_frames_metal`)**: Reuses a single `floki_film_metal.Take` across frames and shots so compiled Metal pipelines stay hot (`opens == 1`, `reused > 0`), writes per-frame PNG, optional ACEScg EXR, frame receipts, 24-bit 48 kHz stereo `master.wav` and `ledger.json`.
+- **Direct delivery (`deliver_direct_metal_host` / `deliver_direct_metal`)**: Opens `floki_gpu.apple_probe.Renderer` and runs `.MetalPair` shared-IOSurface VideoToolbox hardware H.264/HEVC encoding directly from private GPU buffers with zero intermediate PNG files on disk. Programme 48 kHz stereo audio is muxed into QuickTime MOVs, verified offline via `verify_deliver_offline`, and optionally remuxed into a verified fast-start AAC-LC MP4 (`h264.mp4`) alongside a silent AudioToolbox AudioQueue probe (`probe_apple_audio_toolbox`).
+- **Directory delivery (`deliver_frames_metal` / `AppleVideoDevice`)**: Encodes any verified render directory (including rational NTSC rates such as 30000/1001) via hardware VideoToolbox `.Nv12Upload`, stages and verifies MOV containers offline, and stamps `backend: "videotoolbox"` in `receipt.json` (or supplies `FilmDevice.encode` polymorphically through `AppleVideoDevice`).
 
 ## Delivery pipeline and output
 
@@ -181,6 +196,22 @@ The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-proj
 
 `floki_film` cache schema 2 pins `params_sha256` in `RenderSettings`, `CacheKey` and `CacheEntry` in addition to the film plan digest, shot, scope, backend, sample count and strata. Changing any `--set` value changes the parameter digest and therefore the shot and frame cache keys, so a parameter set cannot reuse a stale cached frame. `CacheEntry.validate_for` reports a changed plan as `cache.stale` and any other key change including `params_sha256` as `cache.mismatch`.
 
+## Resident preview server
+
+The [resident runtime](resident/source.blood) keeps an authored `TakeSource` and typed `TakeFilm<Pose>` warm in memory across interactive edits so camera, lighting, exposure, color grade and audio changes patch uniform blocks in place without rebuilding the world graph, BVH/BLAS or rig hierarchy.
+
+- `DirtyMask` separates `Camera`, `Lighting`, `Exposure`, `Grade`, `Pose`, `Geometry`, `Timeline` and `Audio` invalidations. Uniform edits (`camera.*`, `light.*`, `exposure.*`, `grade.*`, `audio.*` and `FilmParams` keys) keep `bvh_rebuilds == 0`, `rig_rebuilds == 0` and `world_reloads == 0`. Pose edits trigger a BVH refit only; structural geometry edits trigger a targeted BVH rebuild without reloading the world.
+- [ResidentSession](resident/session.blood) maintains a monotonic revision counter, a bounded snapshot/restore stack and atomic `--set K=V` batch validation. Any invalid key, syntax, range or `samples % strata` violation rolls back cleanly without incrementing revision and returns a deterministic JSON receipt with an actionable `fix` hint.
+- [protocol.blood](resident/protocol.blood) exposes `parse_serve_args`, `is_serve_invocation`, `serve_lines` and `run_serve` for `--serve` and `--watch` NDJSON and JSON-RPC 2.0 streams supporting `status`, `set`, `scrub`, `render_preview`, `snapshot`, `restore`, `reload` and `shutdown`.
+
+Run the CPU resident suite with:
+
+```text
+blood --frozen test pkg/film_host/resident --engine native
+```
+
+[resident_tests.blood](resident/resident_tests.blood) verifies zero-allocation hot-path patching and scrubbing (`@budget(max_heap_allocs: 0)`), 100 consecutive look edits with zero rebuilds and sub-millisecond median latency, atomic rollback with `fix` hints, deterministic cut-crossing scrubs on the 240 Hz / 48 kHz film clock, targeted `--watch` file digest reloads and end-to-end stdio protocol streams.
+
 ## Verification
 
 Run focused CPU checks from the repository root:
@@ -193,9 +224,11 @@ blood --frozen test pkg/cli/film
 ```
 
 ```text
-blood --frozen test pkg/film_host/encode_tests.blood pkg/film_host/master_delivery_tests.blood pkg/film_host/deliver_verify_tests.blood pkg/film_host/publication_tests.blood pkg/film_host/movie_tests.blood --engine native
+blood --frozen test pkg/film_host/metal_host_tests.blood pkg/film_host/encode_tests.blood pkg/film_host/master_delivery_tests.blood pkg/film_host/deliver_verify_tests.blood pkg/film_host/publication_tests.blood pkg/film_host/movie_tests.blood --engine native
 blood --frozen test pkg/film_host/deliver_tests.blood -k "deliver rejects" -k "delivery maps" -k "offline delivery" -k "deliver refuses" --engine native
 ```
+
+[`metal_host_tests.blood`](metal_host_tests.blood) validates Metal backend tokens, `MetalHostOptions` authorization gates, rectilinear camera and scene bridges, VideoToolbox LUID/request/report adapters, canonical ACEScg OpenEXR roundtrip in `MemFs`, and refusal when hardware opt-in is disabled on all platforms. Its `@target(os: "macos") @tag("hardware")` tests prove live Apple Silicon Metal 3 ray-query HD still capture (PNG + ACEScg EXR), multi-frame sequence rendering with pipeline reuse + WAV + ledger, direct `.MetalPair` shared-IOSurface VideoToolbox H.264/HEVC + fast-start AAC MP4 + AudioToolbox delivery with zero PNG roundtrip, and directory-backed NTSC 30000/1001 VideoToolbox delivery through both `deliver_frames_metal` and `AppleVideoDevice`.
 
 [`movie_tests.blood`](movie_tests.blood) checks bounded reads across NAL and PCM boundaries, reordered track interleave, malformed offsets, replacement and short reads. [`publication_tests.blood`](publication_tests.blood) exercises staged publication in `MemFs` with part corruption, short writes, extra bytes, I/O failures, post-mux edits, conflicting paths and a failed final rename. [`master_delivery_tests.blood`](master_delivery_tests.blood) checks slow-picture cache admission, fractional stereo boundaries, WAV damage, file replacement, sample count limits and bit-exact PCM in both published codecs. [The CPU encoder fixture](encode_tests.blood) drains the real frame source with diagnostic packet data, tests GOP-local failures and checks both original Annex B hashes and complete MOVs against the owned muxer. It exercises a short final GOP on a real temporary filesystem, late picture replacement and nonzero source origins. Its 4096 by 4096, 10,000-picture case tests refusal before the first read with a zero-allocation budget. It does not encode those pictures.
 

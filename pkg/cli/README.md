@@ -64,7 +64,7 @@ floki film run my_short.blood [--sdk-dir PATH] [--opt z|3] [--lto full|thin] [--
 
 The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pub struct State`, and `pub layer Film(state: State): floki_film_show.FilmShow` with no `std.Unsafe`, `floki_gpu`, or `floki_film_host` references. The CLI validates the source statically (reporting structured issues with `"fix"` hints on invalid paths, syntax markers, or forbidden references), synthesizes a deterministic content-hashed scratch workspace wired to the verified local SDK cache or `--sdk-dir` while keeping `show` capability-free (`caps: []`) and pinned to the SDK's `package.lock`, and compiles `film.main`. `floki film run FILE.blood` caches the compiled binary with a SHA-256 verified `quick-build.json` receipt so repeat runs for unchanged source skip recompilation and forward extra arguments directly to the film binary (defaulting to `--lint` when no binary arguments are supplied). `floki film run DIR` builds a full film project if needed and spawns its binary.
 
-`film verify|render|deliver DIR ...` spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver` to `--verify`/`--render`/`--deliver`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify` and `--deliver`. Device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--render` requires `--enable-hardware INDEX` and `--deliver` requires `--enable-hardware INDEX` on Windows x64 NVIDIA NVENC hardware, encodes and muxes the requested codec at the requested GOP and QP into a new output directory, and verifies the written movies and records. `--verify --deliver DIR` verifies a delivery directory offline. See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
+`film verify|render|deliver DIR ...` spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver` to `--verify`/`--render`/`--deliver`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify` and `--deliver`. Windows device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--deliver` encodes and muxes the requested codec at the requested GOP and QP into a new output directory and verifies the written movies and records (Windows x64 NVIDIA NVENC via `deliver_frames`, and macOS arm64 Apple Silicon Metal 3 + VideoToolbox `.MetalPair`/`.Nv12Upload` + AudioToolbox via `floki_film_host`'s Metal host entry points). `--verify --deliver DIR` verifies a delivery directory offline. The workspace [DAG check](dag.blood) enforces 220 direct package grants across all 50 packages, including `floki_film_host`'s typed Metal grants (`visibility`, `ink`, `pass`, `mtl`, `metal`, `film_pass`, `film_metal`). See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
 
 ## Make a fast-start MP4 from an approved MOV
@@ -75,7 +75,7 @@ Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-25
 floki film remux h264.mov --input-sha256 SHA256 --out clip.mp4
 ```
 
-Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one MOV handle open, streams the [verified AVC and stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial`, syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one MOV handle open, streams the [verified AVC and stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial` through a 1 MiB write buffer, syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
 
 Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `width`, `height`, `fps`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
 
@@ -766,13 +766,15 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
-Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan examples/room.json room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan builtin:calibration-studio room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+
+Every command that accepts a `WORLD` input (`probe`, `catalog`, `scout`, `verify`, `render`, `storyboard`, `bench`, `plan`, `export`, `export-usda`, `session` and `daemon`) resolves built-in Pure Blood scene specs directly in memory with zero filesystem reads or JSON parsing: `builtin:calibration-studio` (aliases `preset:calibration-studio`, `preset:room`) and `builtin:block-study` (alias `preset:block-study`). Unrecognized `builtin:*` or `preset:*` specs fail closed with `invalid: world.builtin`. Disk JSON manifest paths continue to work as before.
 
 ```sh
-./floki probe examples/room.json
-./floki catalog examples/room.json
-./floki scout examples/room.json 0 wide
-./floki export-usda examples/room.json calibration.usda
+./floki probe builtin:calibration-studio
+./floki catalog builtin:block-study
+./floki scout builtin:calibration-studio 0 wide
+./floki export-usda builtin:calibration-studio calibration.usda
 ```
 
 | Command | What it checks or returns |
@@ -1306,7 +1308,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
 "$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
 ```
 
-Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) use the pinned [room](../../examples/room.json), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) construct the pinned Pure Blood `floki_graph.calibration_studio()` world in memory (verified against its canonical SHA-256), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
 
 ### Review before capture
 
@@ -1369,7 +1371,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json
 ./floki check-arch
 ```
 
-Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 50 packages, 40 with `caps: []`, and 213 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
+Use `-` for standard input. The [Blood validator](dag.blood) checks [workspace membership and capability grants](dag_manifest.blood) against the full compiler map. The workspace has 50 packages, 40 with `caps: []`, and 220 direct dependency grants. `film_host` and `verify` declare file and terminal access. The player depends on `floki_core` and `floki_title`. The validator rejects cycles and exercises 19 negative controls.
 
 `floki check-arch [ROOT]` ([arch/audit.blood](arch/audit.blood)) parses the canonical `Package | Path | Layer | Caps | Deps` table in [ARCHITECTURE.md](../../ARCHITECTURE.md) and checks it with zero drift against `workspace.blood`, every `pkg/*/package.blood` capability declaration, and `dag_grants()` in [manifest/grants.blood](manifest/grants.blood) (shared with [dag.blood](dag.blood)). It enforces exact package bijection, Layer 0-4 empty-capability isolation, exact capability and workspace dependency set equality, and strict topological layer order with zero upward layer dependencies. On success it exits 0 with a JSON report (`ok`, `packages`, `pure_caps_empty`, `host_packages`, `grants`, `layers`, `layer_counts`). On drift it exits 1 with a structured JSON error (`ok: false`, `code`, `message`, and a deterministic `fix` hint). Invalid arguments exit 2.
 

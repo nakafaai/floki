@@ -25,7 +25,7 @@ blood --frozen --read-only-store build floki_mobile_web --target wasm32-unknown-
 
 ## Phase G6 Multi-Platform Export and Console HAL Proof
 
-[`g6_export_proof_tests.blood`](g6_export_proof_tests.blood) verifies deterministic offline export staging and readback SHA-256 parity across all nine `ExportTarget` profiles, WebGPU shell invariants (`index.html`, `present.wgsl`, `world.fpak.json`, zero CDN links, unified HiDPI physical canvas backing extent `<= 8192`), direct Pure Blood WASM entrypoint determinism, and isolated scratch-slot Console HAL certification across `XboxGdk`, `PlayStation5`, and `Switch2`.
+[`g6_export_proof_tests.blood`](g6_export_proof_tests.blood) and [`exporter_tests.blood`](exporter_tests.blood) construct `floki_graph.calibration_studio()` directly in memory and verify deterministic offline export staging and readback SHA-256 parity across all nine `ExportTarget` profiles, WebGPU shell invariants (`index.html`, `present.wgsl`, `world.fpak.json`, zero CDN links, unified HiDPI physical canvas backing extent `<= 8192`), direct Pure Blood WASM entrypoint determinism, and isolated scratch-slot Console HAL certification across `XboxGdk`, `PlayStation5`, and `Switch2`.
 
 ## Running Tests
 

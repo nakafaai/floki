@@ -29,3 +29,5 @@ The [binary codec](identity_codec.blood) validates version, order, record sizes,
 ## Calibration colors
 
 The original [calibration chart](calibration.blood) supplies eleven achromatic steps from code value 16 to 240 and thirteen labeled color samples. `calibration_srgb` returns packed 8-bit RGB. Use the existing sRGB decoder when shading. The lamp, color filters and signal colors retain distinct channel ordering for material tests. The chart is a deterministic engine fixture and has no physical display calibration claim.
+
+The [built-in style presets](presets.blood) expose `gray_steps()`, returning the neutral four-band `StylePreset` used by Pure Blood study and calibration worlds without reading JSON from disk.

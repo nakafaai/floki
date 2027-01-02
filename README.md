@@ -123,7 +123,7 @@ See [docs/showcase.md](docs/showcase.md) for transcripts and credits, and [docs/
 ## Platforms
 
 - **Windows:** Direct3D 12, DXR, Vulkan, NVENC, and native desktop playback ([Windows guide](docs/dxr-query.md), [desktop player](pkg/desktop/README.md)).
-- **Apple silicon:** Metal, VideoToolbox, AudioToolbox, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [Metal film guide](pkg/film_metal/README.md)).
+- **Apple silicon:** Metal 3, VideoToolbox, AudioToolbox, native Metal film host capture/delivery, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [film host guide](pkg/film_host/README.md), [Metal film guide](pkg/film_metal/README.md)).
 - **Linux:** CPU verification, offline planning, and desktop game builds ([CI workflow](.github/workflows/ci.yml)).
 - **Web, mobile, and consoles:** Portable WASI game builds, Android and iOS native session libraries, and console HAL adapters ([export guide](pkg/mobile_web/README.md)).
 
