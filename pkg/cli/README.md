@@ -287,6 +287,8 @@ Declare both the slug and profile as `ios-sim-arm64` for the ARM64 iOS Simulator
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
+Call `floki_game_bindings` to copy the validated protocol 2 controls and LF. The optional copy follows the frame buffer size rules and leaves frame delivery unchanged. Build the generated bridge with a player revision that includes `NativeSession.copy_bindings` using `game new DIR --floki-rev SHA`.
+
 Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thread that opened the handle. Call `floki_game_frame` before the first advance and after each accepted tick. If the buffer is too short, the call leaves it untouched and returns the required byte count, including LF. Copy the full frame before calling `floki_game_advance` again. A return value of 1 from advance commits one tick. If frame delivery then returns zero, close the handle and treat the session as failed. Replaying that input could apply it twice.
 
 ### Inspect or display a verified player
@@ -651,9 +653,9 @@ In the [signal house](proof_harbor.blood), the player crosses a flooded room beh
 
 The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
 
-## Replay Tide Tower offline
+## Pack, verify, and preview a Steam release offline
 
-Use `floki steam prepare` and `floki steam pack` to assemble a Windows package. Check its independent index pin with `floki steam verify PACKAGE PIN`. Run `floki steam play PACKAGE PIN NEW_RUN` for a headless completion and reload. Use `floki steam cycle PACKAGE_A PIN_A PACKAGE_B PIN_B NEW_RUN` to exercise the current-save update and rollback cycle.
+Use `floki steam pack PLAN SOURCE NEW_PACKAGE` to assemble an offline package from a validated release plan and source tree. Check its independent index pin with `floki steam verify PACKAGE PIN`. Stage a local non-uploading preview with `floki steam preview GRANT GRANT_PIN RUNTIME PACKAGE PIN NEW_PREVIEW` (reports `"uploaded":false`). Use `floki steam vdf preview` below to write SteamPipe app and depot preview scripts without invoking SteamCMD.
 
 ## Generate a SteamPipe preview
 

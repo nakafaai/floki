@@ -11,7 +11,14 @@ pub const HOST_SAMPLES_PER_TICK: u64 = 200
 pub const HOST_AUDIO_RING_FRAMES: u64 = 19200
 pub const HOST_AUDIO_MAX_PACKET_FRAMES: u64 = 4800
 
+/// Distinguishes host-generated procedural ambience from authored stereo PCM playback.
 @derive(Copy, Eq, std.Json)
+pub enum HostAudioSourceKind {
+    ProceduralBed,
+    AuthoredClip,
+}
+
+@derive(Eq, std.Json)
 pub struct HostAudioStats {
     pub sample_rate_hz: u64
     pub channels: u32
@@ -22,6 +29,7 @@ pub struct HostAudioStats {
     pub underflow_packets: u64
     pub packets_drained: u64
     pub peak_abs_last: f32
+    pub source_kind: HostAudioSourceKind
 }
 
 /// Fixed-capacity stereo float ring buffer in interleaved L/R pairs.
@@ -35,6 +43,7 @@ pub struct AudioRing48k {
     priv underflows: u64 = 0
     priv packets: u64 = 0
     priv peak_last: f32 = 0.0
+    priv source_kind: HostAudioSourceKind = .ProceduralBed
 }
 
 pub fn AudioRing48k.new() -> AudioRing48k {
@@ -132,6 +141,10 @@ pub fn AudioRing48k.take_packet(mut ring: AudioRing48k, frames: u64) -> Vec<f32>
     out
 }
 
+pub fn AudioRing48k.set_source_kind(mut ring: AudioRing48k, kind: HostAudioSourceKind) {
+    ring.source_kind = kind
+}
+
 pub fn AudioRing48k.stats(ring: AudioRing48k) -> HostAudioStats {
     HostAudioStats {
         sample_rate_hz: HOST_AUDIO_HZ,
@@ -143,18 +156,22 @@ pub fn AudioRing48k.stats(ring: AudioRing48k) -> HostAudioStats {
         underflow_packets: ring.underflows,
         packets_drained: ring.packets,
         peak_abs_last: ring.peak_last,
+        source_kind: ring.source_kind,
     }
 }
 
-/// Procedural ambience synthesiser. Output is non-silent at zero tension:
-/// alternating mains hum plus a pulsed low tone, heartbeat when a stalker is
-/// suspicious, and a soft stride click while the player moves. This is a
-/// deterministic placeholder bed owned by the host contract, not a claim of
-/// recorded soundtrack assets.
-@derive(Copy)
+/// Audio source for the generic title host. By default synthesises a
+/// deterministic procedural placeholder bed (alternating mains hum, heartbeat
+/// tension, and stride clicks, never claiming to be recorded soundtrack media).
+/// When an authored 48 kHz interleaved stereo PCM clip is loaded via
+/// `set_authored_clip`, playback switches explicitly to `.AuthoredClip` and
+/// streams the authored stereo frames bit-for-bit at unit gain.
 pub struct AudioSynth {
     priv cursor: u64
     priv volume: f64
+    priv authored_pcm: Vec<f32> = []
+    priv authored_loop: bool = false
+    priv source_kind: HostAudioSourceKind = .ProceduralBed
 }
 
 pub fn AudioSynth.new(volume: f64) -> AudioSynth fails { floki_core.FlokiError } {
@@ -165,8 +182,39 @@ pub fn AudioSynth.new(volume: f64) -> AudioSynth fails { floki_core.FlokiError }
 }
 
 pub fn AudioSynth.cursor(synth: AudioSynth) -> u64 { synth.cursor }
+pub fn AudioSynth.source_kind(synth: AudioSynth) -> HostAudioSourceKind { synth.source_kind }
 
-/// Rebase the oscillator cursor after restoring a save at an arbitrary tick.
+/// Load a validated interleaved stereo 48 kHz PCM clip (`[-1.0, 1.0]`).
+/// Validation runs before mutating state so a rejected clip preserves the
+/// previous source intact.
+pub fn AudioSynth.set_authored_clip(
+    mut synth: AudioSynth,
+    samples: [f32],
+    looping: bool,
+) -> () fails { floki_core.FlokiError } {
+    if samples.len() < 2 || samples.len() % 2 != 0 {
+        fail .Invalid { field: "host.audio.clip.interleave" }
+    }
+    let copied = Vec.with_capacity<f32>(samples.len())
+    for value in samples {
+        if !std.f32.is_finite(value) || std.f32.abs(value) > 1.0 {
+            fail .Invalid { field: "host.audio.clip.sample" }
+        }
+        copied.push(value)
+    }
+    synth.authored_pcm = move copied
+    synth.authored_loop = looping
+    synth.source_kind = .AuthoredClip
+}
+
+/// Detach any authored PCM clip and return to the procedural placeholder bed.
+pub fn AudioSynth.clear_authored_clip(mut synth: AudioSynth) -> () {
+    synth.authored_pcm.clear()
+    synth.authored_loop = false
+    synth.source_kind = .ProceduralBed
+}
+
+/// Rebase the oscillator or clip cursor after restoring a save at an arbitrary tick.
 pub fn AudioSynth.reset_cursor(mut synth: AudioSynth, tick: u64) -> () fails { floki_core.FlokiError } {
     let cursor = std.u64.checked_mul(tick, HOST_SAMPLES_PER_TICK) catch { _ => fail .OutOfRange }
     synth.cursor = cursor
@@ -179,7 +227,7 @@ pub fn AudioSynth.set_volume(mut synth: AudioSynth, volume: f64) -> () fails { f
     synth.volume = volume
 }
 
-/// Render one 240 Hz tick as exactly 200 interleaved stereo frames (96000 Hz / 240).
+/// Render one 240 Hz tick as exactly 200 interleaved stereo frames (48000 Hz / 240).
 pub fn AudioSynth.render_tick(
     mut synth: AudioSynth,
     tick: u64,
@@ -189,8 +237,33 @@ pub fn AudioSynth.render_tick(
     if !std.f64.is_finite(tension) || tension < 0.0 || tension > 100.0 {
         fail .Invalid { field: "host.audio.tension" }
     }
-    let clamped_tension = std.f64.clamp(tension, 0.0, 1.0)
     let out = Vec.with_capacity<f32>(2 * HOST_SAMPLES_PER_TICK)
+    if synth.source_kind == .AuthoredClip && !synth.authored_pcm.is_empty() {
+        let clip_frames = synth.authored_pcm.len() / 2
+        for i in 0..HOST_SAMPLES_PER_TICK {
+            let n = synth.cursor + i
+            let (raw_l, raw_r) = if synth.authored_loop {
+                let idx = n % clip_frames
+                (synth.authored_pcm[2 * idx], synth.authored_pcm[2 * idx + 1])
+            } else if n < clip_frames {
+                (synth.authored_pcm[2 * n], synth.authored_pcm[2 * n + 1])
+            } else {
+                (0.0f32, 0.0f32)
+            }
+            if synth.volume == 1.0 {
+                out.push(raw_l)
+                out.push(raw_r)
+            } else {
+                let l = std.f64.clamp(synth.volume * raw_l.to_f64(), -1.0, 1.0).to_f32()
+                let r = std.f64.clamp(synth.volume * raw_r.to_f64(), -1.0, 1.0).to_f32()
+                out.push(l)
+                out.push(r)
+            }
+        }
+        synth.cursor += HOST_SAMPLES_PER_TICK
+        return out
+    }
+    let clamped_tension = std.f64.clamp(tension, 0.0, 1.0)
     let two_pi = 2.0 * std.f64.PI
     let tick_phase = tick.to_f64() * 0.0025
     for i in 0..HOST_SAMPLES_PER_TICK {
@@ -229,6 +302,7 @@ pub fn AudioSynth.emit_tick(
     moving: bool,
 ) -> u64 fails { floki_core.FlokiError } {
     let samples = synth.render_tick(tick, tension, moving)?
+    ring.set_source_kind(synth.source_kind)
     ring.push_frames(samples.view_of()) catch {
         _ => fail .Invalid { field: "host.audio.push" },
     }
