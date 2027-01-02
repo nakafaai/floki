@@ -1,0 +1,353 @@
+/// Metal 3.1 Shading Language Real-Time Screen-Space Fluid Rendering (SSFR)
+/// Shader Suite with exact `static_assert(sizeof(...))` ABI parity across:
+///   1. `vs_fluid_splat` + `fs_fluid_splat`: Yu & Turk (2010) anisotropic
+///      ellipsoid splat (`R32F` linear depth + `R16F` additive thickness).
+///   2. `cs_fluid_narrow_range_h` + `cs_fluid_narrow_range_v`: Truong & Yuksel
+///      (ACM SIGGRAPH i3D 2018) 2-pass separable Narrow-Range filter.
+///   3. `cs_fluid_composite`: minimum-depth-gradient normal reconstruction,
+///      Snell HDR refraction, Beer-Lambert RGB extinction, GGX Schlick Fresnel
+///      clearcoat specular, and density-field raymarched self-shadow.
+namespace floki_gpu
+
+/// Complete Pure Blood Metal 3.1 MSL SSFR shader suite matching `FluidSplatParticle`
+/// (`64 B`), `FluidOpticalPreset` (`48 B`), and `FluidPassUniforms` (`64 B`).
+pub fn gpu_fluid_metal_source() -> str {
+    """
+#include <metal_stdlib>
+using namespace metal;
+
+constant float FLUID_PI = 3.14159265358979323846f;
+
+struct FluidSplatParticle {
+    packed_float3 pos;
+    float radius;
+    packed_float3 vel;
+    float thickness_weight;
+    uint axis0_xy_f16;
+    uint axis0_z_axis1_x_f16;
+    uint axis1_yz_f16;
+    uint axis2_scale_stretch_f16;
+    float density_ratio;
+    uint preset_id;
+    uint flags;
+    uint particle_id;
+};
+static_assert(sizeof(FluidSplatParticle) == 64, "FluidSplatParticle must be 64 B");
+
+struct FluidOpticalPreset {
+    packed_float3 sigma_a;
+    float ior;
+    float roughness;
+    float f0;
+    packed_float3 scatter_color;
+    float scatter_strength;
+    float density_shadow_scale;
+    float refraction_strength;
+};
+static_assert(sizeof(FluidOpticalPreset) == 48, "FluidOpticalPreset must be 48 B");
+
+struct FluidPassUniforms {
+    float2 viewport_size;
+    float2 inv_viewport;
+    float focal_px;
+    float near_plane;
+    float far_plane;
+    float narrow_range_eps;
+    float filter_radius_world;
+    uint max_kernel_px;
+    uint particle_count;
+    uint preset_id;
+    packed_float3 light_dir;
+    float thickness_scale;
+};
+static_assert(sizeof(FluidPassUniforms) == 64, "FluidPassUniforms must be 64 B");
+
+struct FluidCameraMatrices {
+    float4x4 view_mat;
+    float4x4 proj_mat;
+    float4x4 inv_proj_mat;
+    float4 light_color_env;
+};
+
+inline float2 fluid_unpack_f16x2(uint packed) {
+    return float2(as_type<half2>(packed));
+}
+
+inline float3 fluid_unit(float3 v, float3 fb) {
+    float q = dot(v, v);
+    return (q > 1e-12f && isfinite(q)) ? (v * rsqrt(q)) : fb;
+}
+
+inline float3x3 fluid_upper3x3(float4x4 m) {
+    return float3x3(m[0].xyz, m[1].xyz, m[2].xyz);
+}
+
+inline void fluid_decode_axes(
+    FluidSplatParticle p,
+    thread float3 &a0, thread float3 &a1, thread float3 &a2
+) {
+    float2 a0xy = fluid_unpack_f16x2(p.axis0_xy_f16);
+    float2 a0z_a1x = fluid_unpack_f16x2(p.axis0_z_axis1_x_f16);
+    float2 a1yz = fluid_unpack_f16x2(p.axis1_yz_f16);
+    float2 s2_str = fluid_unpack_f16x2(p.axis2_scale_stretch_f16);
+    a0 = float3(a0xy.x, a0xy.y, a0z_a1x.x);
+    a1 = float3(a0z_a1x.y, a1yz.x, a1yz.y);
+    float3 e0 = fluid_unit(a0, float3(1.0f, 0.0f, 0.0f));
+    float3 e1 = fluid_unit(a1, float3(0.0f, 1.0f, 0.0f));
+    float3 e2 = fluid_unit(cross(e0, e1), float3(0.0f, 0.0f, 1.0f));
+    a2 = e2 * max(s2_str.x, 0.1f);
+}
+
+struct FluidSplatVsOut {
+    float4 clip_pos [[position]];
+    float2 quad_uv;
+    float eye_z [[flat]];
+    float z_extent [[flat]];
+    float thickness_w [[flat]];
+};
+
+vertex FluidSplatVsOut vs_fluid_splat(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant FluidPassUniforms &u [[buffer(0)]],
+    constant FluidCameraMatrices &cam [[buffer(1)]],
+    device const FluidSplatParticle *splats [[buffer(2)]]
+) {
+    constant float2 kQuad[6] = {
+        float2(-1.0f, -1.0f), float2(1.0f, -1.0f), float2(1.0f, 1.0f),
+        float2(-1.0f, -1.0f), float2(1.0f,  1.0f), float2(-1.0f, 1.0f)
+    };
+    FluidSplatParticle p = splats[iid];
+    float3 a0, a1, a2;
+    fluid_decode_axes(p, a0, a1, a2);
+
+    float3x3 vrot = fluid_upper3x3(cam.view_mat);
+    float3 va0 = (vrot * a0) * p.radius;
+    float3 va1 = (vrot * a1) * p.radius;
+    float3 va2 = (vrot * a2) * p.radius;
+    float sx = sqrt(va0.x * va0.x + va1.x * va1.x + va2.x * va2.x);
+    float sy = sqrt(va0.y * va0.y + va1.y * va1.y + va2.y * va2.y);
+    float sz = sqrt(va0.z * va0.z + va1.z * va1.z + va2.z * va2.z);
+
+    float3 view_center = (cam.view_mat * float4(float3(p.pos), 1.0f)).xyz;
+    float2 corner = kQuad[vid % 6u];
+    float3 view_corner = view_center + float3(corner.x * sx, corner.y * sy, 0.0f);
+
+    FluidSplatVsOut o;
+    o.clip_pos = cam.proj_mat * float4(view_corner, 1.0f);
+    o.quad_uv = corner;
+    o.eye_z = max(-view_center.z, u.near_plane);
+    o.z_extent = max(sz, 1e-4f);
+    o.thickness_w = p.thickness_weight * u.thickness_scale;
+    return o;
+}
+
+struct FluidSplatFsOut {
+    float linear_depth [[color(0)]];
+    float thickness [[color(1)]];
+};
+
+fragment FluidSplatFsOut fs_fluid_splat(
+    FluidSplatVsOut in [[stage_in]],
+    constant FluidPassUniforms &u [[buffer(0)]],
+    texture2d<float, access::read> scene_depth_rz [[texture(0)]]
+) {
+    float r2 = dot(in.quad_uv, in.quad_uv);
+    if (r2 >= 1.0f) discard_fragment();
+    float h = sqrt(max(1.0f - r2, 0.0f));
+    float front_depth = max(u.near_plane, in.eye_z - in.z_extent * h);
+
+    float scene_rz = scene_depth_rz.read(uint2(in.clip_pos.xy)).x;
+    if (scene_rz > 1e-6f) {
+        float scene_lin = u.near_plane / scene_rz;
+        if (front_depth > scene_lin) discard_fragment();
+    }
+
+    FluidSplatFsOut o;
+    o.linear_depth = front_depth;
+    o.thickness = 2.0f * in.z_extent * h * in.thickness_w;
+    return o;
+}
+
+inline void fluid_narrow_range_1d(
+    uint2 tid,
+    int2 axis,
+    constant FluidPassUniforms &u,
+    texture2d<float, access::read> depth_in,
+    texture2d<float, access::write> depth_out
+) {
+    uint width = uint(u.viewport_size.x);
+    uint height = uint(u.viewport_size.y);
+    if (tid.x >= width || tid.y >= height) return;
+
+    float d_c = depth_in.read(tid).x;
+    if (d_c <= 0.0f) {
+        depth_out.write(float4(0.0f, 0.0f, 0.0f, 1.0f), tid);
+        return;
+    }
+
+    float eps = max(u.narrow_range_eps, 1e-4f);
+    float far_reject = eps * 2.0f;
+    float mu_far = d_c + eps;
+    float inv_range_sigma = 1.0f / (eps * 0.6f);
+
+    int kmax = int(clamp(u.max_kernel_px, 1u, 32u));
+    int r_px = clamp(int(rint(u.focal_px * u.filter_radius_world / max(d_c, u.near_plane))), 1, kmax);
+    float inv_spatial = 1.0f / max(float(r_px) * 0.5f, 1.0f);
+
+    float sum = d_c;
+    float w_sum = 1.0f;
+    int2 max_coord = int2(int(width) - 1, int(height) - 1);
+    for (int k = -r_px; k <= r_px; ++k) {
+        if (k == 0) continue;
+        int2 sc = int2(tid) + axis * k;
+        if (sc.x < 0 || sc.x > max_coord.x || sc.y < 0 || sc.y > max_coord.y) continue;
+        float d_y = depth_in.read(uint2(sc)).x;
+        if (d_y <= 0.0f) continue;
+
+        float diff = d_y - d_c;
+        if (diff < -eps || diff > far_reject) continue;
+        float d_sample = min(d_y, mu_far);
+        float c_diff = d_sample - d_c;
+        float ks = float(k) * inv_spatial;
+        float rs = c_diff * inv_range_sigma;
+        float w = exp(-0.5f * (ks * ks + rs * rs));
+        sum += d_sample * w;
+        w_sum += w;
+    }
+    depth_out.write(float4(sum / max(w_sum, 1e-6f), 0.0f, 0.0f, 1.0f), tid);
+}
+
+kernel void cs_fluid_narrow_range_h(
+    constant FluidPassUniforms &u [[buffer(0)]],
+    texture2d<float, access::read> depth_in [[texture(0)]],
+    texture2d<float, access::write> depth_out [[texture(1)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    fluid_narrow_range_1d(tid, int2(1, 0), u, depth_in, depth_out);
+}
+
+kernel void cs_fluid_narrow_range_v(
+    constant FluidPassUniforms &u [[buffer(0)]],
+    texture2d<float, access::read> depth_in [[texture(0)]],
+    texture2d<float, access::write> depth_out [[texture(1)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    fluid_narrow_range_1d(tid, int2(0, 1), u, depth_in, depth_out);
+}
+
+inline float3 fluid_eye_pos(constant FluidPassUniforms &u, int2 px, float d) {
+    float2 c = u.viewport_size * 0.5f;
+    float inv_f = 1.0f / max(u.focal_px, 1.0f);
+    return float3(
+        (float(px.x) + 0.5f - c.x) * d * inv_f,
+        (c.y - (float(px.y) + 0.5f)) * d * inv_f,
+        -d
+    );
+}
+
+inline float3 fluid_reconstruct_normal(
+    constant FluidPassUniforms &u,
+    texture2d<float, access::read> depth_tex,
+    int2 px, int2 dim, float d_c
+) {
+    float3 p_c = fluid_eye_pos(u, px, d_c);
+    float d_l = (px.x > 0) ? depth_tex.read(uint2(px.x - 1, px.y)).x : 0.0f;
+    float d_r = (px.x + 1 < dim.x) ? depth_tex.read(uint2(px.x + 1, px.y)).x : 0.0f;
+    float3 ddx_p;
+    if (d_r > 0.0f && (d_l <= 0.0f || abs(d_r - d_c) <= abs(d_l - d_c))) {
+        ddx_p = fluid_eye_pos(u, int2(px.x + 1, px.y), d_r) - p_c;
+    } else if (d_l > 0.0f) {
+        ddx_p = p_c - fluid_eye_pos(u, int2(px.x - 1, px.y), d_l);
+    } else {
+        ddx_p = float3(d_c / max(u.focal_px, 1.0f), 0.0f, 0.0f);
+    }
+
+    float d_u = (px.y > 0) ? depth_tex.read(uint2(px.x, px.y - 1)).x : 0.0f;
+    float d_d = (px.y + 1 < dim.y) ? depth_tex.read(uint2(px.x, px.y + 1)).x : 0.0f;
+    float3 ddy_p;
+    if (d_u > 0.0f && (d_d <= 0.0f || abs(d_u - d_c) <= abs(d_d - d_c))) {
+        ddy_p = fluid_eye_pos(u, int2(px.x, px.y - 1), d_u) - p_c;
+    } else if (d_d > 0.0f) {
+        ddy_p = p_c - fluid_eye_pos(u, int2(px.x, px.y + 1), d_d);
+    } else {
+        ddy_p = float3(0.0f, d_c / max(u.focal_px, 1.0f), 0.0f);
+    }
+
+    float3 n = fluid_unit(cross(ddx_p, ddy_p), float3(0.0f, 0.0f, 1.0f));
+    return (n.z < 0.0f) ? -n : n;
+}
+
+kernel void cs_fluid_composite(
+    constant FluidPassUniforms &u [[buffer(0)]],
+    constant FluidOpticalPreset &preset [[buffer(1)]],
+    constant FluidCameraMatrices &cam [[buffer(2)]],
+    texture2d<float, access::read> depth_tex [[texture(0)]],
+    texture2d<float, access::read> thickness_tex [[texture(1)]],
+    texture2d<float, access::sample> scene_hdr_bg [[texture(2)]],
+    texture2d<float, access::write> hdr_out [[texture(3)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    constexpr sampler sLinearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+    uint width = uint(u.viewport_size.x);
+    uint height = uint(u.viewport_size.y);
+    if (tid.x >= width || tid.y >= height) return;
+
+    int2 px = int2(tid);
+    int2 dim = int2(int(width), int(height));
+    float2 uv = (float2(tid) + 0.5f) * u.inv_viewport;
+    float4 bg = scene_hdr_bg.sample(sLinearClamp, uv, level(0.0f));
+
+    float d_c = depth_tex.read(tid).x;
+    if (d_c <= 0.0f) {
+        hdr_out.write(bg, tid);
+        return;
+    }
+
+    float thickness = max(thickness_tex.read(tid).x, 0.0f);
+    float3 N = fluid_reconstruct_normal(u, depth_tex, px, dim, d_c);
+    float3 eye_p = fluid_eye_pos(u, px, d_c);
+    float3 V = fluid_unit(-eye_p, float3(0.0f, 0.0f, 1.0f));
+    float3 L = fluid_unit(float3(u.light_dir), float3(0.35f, 0.82f, 0.45f));
+
+    float eta = 1.0f / max(preset.ior, 1.01f);
+    float3 refr_dir = refract(-V, N, eta);
+    float2 refr_off = (refr_dir.xy - (-V.xy)) * (thickness * 0.08f * preset.refraction_strength);
+    float3 bg_refr = scene_hdr_bg.sample(sLinearClamp, saturate(uv + refr_off), level(0.0f)).rgb;
+
+    float accum = 0.0f;
+    for (int s = 1; s <= 6; ++s) {
+        int2 sp = px + int2(rint(float2(L.x, -L.y) * (2.0f * float(s))));
+        if (sp.x < 0 || sp.x >= dim.x || sp.y < 0 || sp.y >= dim.y) break;
+        accum += thickness_tex.read(uint2(sp)).x * 0.25f;
+    }
+    float self_shadow = exp(-accum * preset.density_shadow_scale);
+
+    float3 transmittance = exp(-float3(preset.sigma_a) * thickness);
+    float ndotv = max(dot(N, V), 1e-4f);
+    float ndotl = max(dot(N, L), 0.0f);
+
+    float m = saturate(1.0f - ndotv);
+    float m2 = m * m;
+    float fresnel = preset.f0 + (1.0f - preset.f0) * (m2 * m2 * m);
+
+    float rough = clamp(preset.roughness, 0.02f, 1.0f);
+    float alpha = rough * rough;
+    float a2 = alpha * alpha;
+    float3 H = fluid_unit(V + L, N);
+    float ndoth = saturate(dot(N, H));
+    float d_den = (1.0f - ndoth * ndoth) + ndoth * ndoth * a2;
+    float ggx_d = a2 / (FLUID_PI * d_den * d_den);
+    float k_g = (rough + 1.0f) * (rough + 1.0f) * 0.125f;
+    float g_v = ndotv / max(ndotv * (1.0f - k_g) + k_g, 1e-6f);
+    float g_l = ndotl / max(ndotl * (1.0f - k_g) + k_g, 1e-6f);
+    float spec_w = (ndotl > 0.0f) ? ((ggx_d * g_v * g_l * fresnel) / max(4.0f * ndotv * ndotl, 1e-4f) * ndotl * self_shadow) : 0.0f;
+
+    float scatter_w = (1.0f - exp(-thickness * 1.5f)) * preset.scatter_strength * (0.25f + 0.75f * ndotl * self_shadow);
+    float3 env_refl = float3(cam.light_color_env.w) * (0.4f + 0.6f * saturate(N.y * 0.5f + 0.5f));
+    float3 refr_body = bg_refr * transmittance * (0.35f + 0.65f * self_shadow) + float3(preset.scatter_color) * scatter_w;
+    float3 final_rgb = (1.0f - fresnel) * refr_body + fresnel * env_refl + cam.light_color_env.xyz * spec_w;
+    hdr_out.write(float4(max(final_rgb, 0.0f), 1.0f), tid);
+}
+"""
+}

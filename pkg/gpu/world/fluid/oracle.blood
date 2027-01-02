@@ -1,0 +1,324 @@
+/// CPU reference oracle implementing the exact mathematics of Floki's 3-stage
+/// GPU Screen-Space Fluid Rendering (SSFR) pipeline:
+///   1. Anisotropic ellipsoid depth (`R32F`) + additive thickness (`R16F`) splat
+///   2. Truong & Yuksel (ACM SIGGRAPH i3D 2018) 2-pass separable Narrow-Range
+///      depth filter with adaptive world-space kernel radius and far clamping
+///   3. Minimum-depth-gradient eye-space normal reconstruction, Snell HDR
+///      refraction, Beer-Lambert RGB extinction, GGX Schlick Fresnel clearcoat
+///      specular, and density-field raymarched self-shadowing.
+namespace floki_gpu
+
+/// CPU reference SSFR render targets matching GPU `R32F` depth and `R16F` thickness.
+pub struct FluidOracleSurface {
+    pub width: u32
+    pub height: u32
+    pub focal_px: f32
+    pub near_plane: f32
+    pub depth: Vec<f32>
+    pub thickness: Vec<f32>
+    pub scratch_depth: Vec<f32>
+    pub smooth_depth: Vec<f32>
+}
+
+pub fn FluidOracleSurface.new(width: u32, height: u32, focal_px: f32, near_plane: f32 = 0.1f32) -> FluidOracleSurface {
+    let n = width.to_u64() * height.to_u64()
+    FluidOracleSurface {
+        width,
+        height,
+        focal_px: std.f32.max(focal_px, 1.0f32),
+        near_plane: std.f32.max(near_plane, 1.0e-3f32),
+        depth: Vec.filled<f32>(n, 0.0f32),
+        thickness: Vec.filled<f32>(n, 0.0f32),
+        scratch_depth: Vec.filled<f32>(n, 0.0f32),
+        smooth_depth: Vec.filled<f32>(n, 0.0f32),
+    }
+}
+
+/// Reset all oracle buffers to background (`0.0`).
+pub fn FluidOracleSurface.clear(mut s: FluidOracleSurface) -> () {
+    for i in 0u64..s.depth.len() {
+        s.depth[i] = 0.0f32
+        s.thickness[i] = 0.0f32
+        s.scratch_depth[i] = 0.0f32
+        s.smooth_depth[i] = 0.0f32
+    }
+}
+
+/// Splat one view-space anisotropic `FluidSplatParticle` (`pos.z > near_plane`
+/// represents positive linear eye-space depth) into `depth` (nearest linear depth)
+/// and additive `thickness` (chord length through the ellipsoid).
+pub fn FluidOracleSurface.splat_view_particle(
+    mut s: FluidOracleSurface,
+    splat: FluidSplatParticle,
+) -> () {
+    let cz = splat.pos[2]
+    if cz <= s.near_plane || splat.radius <= 0.0f32 { return }
+    let (a0, a1, a2, _) = splat.decode_axes()
+    // Hoist view-space principal semi-axes in meters and bounding projection extent.
+    let r = splat.radius
+    let sx = std.f32.sqrt(a0[0] * a0[0] + a1[0] * a1[0] + a2[0] * a2[0]) * r
+    let sy = std.f32.sqrt(a0[1] * a0[1] + a1[1] * a1[1] + a2[1] * a2[1]) * r
+    let sz = std.f32.sqrt(a0[2] * a0[2] + a1[2] * a1[2] + a2[2] * a2[2]) * r
+    let inv_z = s.focal_px / cz
+    let cx = s.width.to_f32() * 0.5f32 + splat.pos[0] * inv_z
+    let cy = s.height.to_f32() * 0.5f32 - splat.pos[1] * inv_z
+    let rx_px = std.f32.max(sx * inv_z, 0.5f32)
+    let ry_px = std.f32.max(sy * inv_z, 0.5f32)
+
+    let x0 = std.num.max(0i32, std.f32.floor(cx - rx_px).to_i32())
+    let x1 = std.num.min(s.width.to_i32() - 1i32, std.f32.ceil(cx + rx_px).to_i32())
+    let y0 = std.num.max(0i32, std.f32.floor(cy - ry_px).to_i32())
+    let y1 = std.num.min(s.height.to_i32() - 1i32, std.f32.ceil(cy + ry_px).to_i32())
+    if x0 > x1 || y0 > y1 { return }
+
+    let inv_rx = 1.0f32 / rx_px
+    let inv_ry = 1.0f32 / ry_px
+    let w_u64 = s.width.to_u64()
+    for py in y0..=y1 {
+        let dy = (py.to_f32() + 0.5f32 - cy) * inv_ry
+        let dy2 = dy * dy
+        if dy2 >= 1.0f32 { continue }
+        let row = py.to_u64() * w_u64
+        for px in x0..=x1 {
+            let dx = (px.to_f32() + 0.5f32 - cx) * inv_rx
+            let r2 = dx * dx + dy2
+            if r2 >= 1.0f32 { continue }
+            let h = std.f32.sqrt(1.0f32 - r2)
+            let d_front = std.f32.max(s.near_plane, cz - sz * h)
+            let idx = row + px.to_u64()
+            let cur = s.depth[idx]
+            if cur <= 0.0f32 || d_front < cur {
+                s.depth[idx] = d_front
+            }
+            s.thickness[idx] += 2.0f32 * sz * h * splat.thickness_weight
+        }
+    }
+}
+
+priv fn narrow_range_1d(
+    src: [f32],
+    mut dst: Vec<f32>,
+    width: u32,
+    height: u32,
+    focal_px: f32,
+    near_plane: f32,
+    filter_radius_world: f32,
+    narrow_range_eps: f32,
+    max_kernel_px: u32,
+    vertical: bool,
+) -> () {
+    let w_i = width.to_i32()
+    let h_i = height.to_i32()
+    let w_u = width.to_u64()
+    let eps = std.f32.max(narrow_range_eps, 1.0e-4f32)
+    let inv_range_sigma = 1.0f32 / (eps * 0.6f32)
+    let far_reject = eps * 2.0f32
+    let radius_focal = focal_px * std.f32.max(filter_radius_world, 1.0e-4f32)
+    let kmax_i = std.num.clamp(max_kernel_px, 1u32, 32u32).to_i32()
+
+    for y in 0i32..h_i {
+        let row = y.to_u64() * w_u
+        for x in 0i32..w_i {
+            let idx = row + x.to_u64()
+            let d_c = src[idx]
+            if d_c <= 0.0f32 {
+                dst[idx] = 0.0f32
+                continue
+            }
+            let r_raw = (radius_focal / std.f32.max(d_c, near_plane) + 0.5f32).to_i32()
+            let r_px = std.num.clamp(r_raw, 1i32, kmax_i)
+            let inv_spatial = 1.0f32 / std.f32.max(r_px.to_f32() * 0.5f32, 1.0f32)
+            let mu_far = d_c + eps
+
+            let sum = d_c
+            let w_sum = 1.0f32
+            for k in -r_px..=r_px {
+                if k == 0i32 { continue }
+                let sx = if vertical { x } else { x + k }
+                let sy = if vertical { y + k } else { y }
+                if sx < 0i32 || sx >= w_i || sy < 0i32 || sy >= h_i { continue }
+                let d_y = src[sy.to_u64() * w_u + sx.to_u64()]
+                if d_y <= 0.0f32 { continue }
+
+                // Truong & Yuksel (i3D 2018) narrow-range gate:
+                // reject closer foreground layers (diff < -eps) and separate background
+                // layers (diff > 2*eps); clamp grazing far silhouette pixels to mu_far.
+                let diff = d_y - d_c
+                if diff < -eps || diff > far_reject { continue }
+                let d_sample = if d_y > mu_far { mu_far } else { d_y }
+                let clamped_diff = d_sample - d_c
+                let ks = k.to_f32() * inv_spatial
+                let rs = clamped_diff * inv_range_sigma
+                let w = std.f32.exp(-0.5f32 * (ks * ks + rs * rs))
+                sum += d_sample * w
+                w_sum += w
+            }
+            dst[idx] = sum / w_sum
+        }
+    }
+}
+
+/// Run the 2-pass separable Truong & Yuksel (i3D 2018) Narrow-Range filter
+/// (`depth -> scratch_depth [H] -> smooth_depth [V]`).
+pub fn FluidOracleSurface.filter_narrow_range(
+    mut s: FluidOracleSurface,
+    filter_radius_world: f32,
+    narrow_range_eps: f32,
+    max_kernel_px: u32 = 16u32,
+) -> () {
+    narrow_range_1d(
+        s.depth.view_of(), mut s.scratch_depth, s.width, s.height, s.focal_px,
+        s.near_plane, filter_radius_world, narrow_range_eps, max_kernel_px, false,
+    )
+    narrow_range_1d(
+        s.scratch_depth.view_of(), mut s.smooth_depth, s.width, s.height, s.focal_px,
+        s.near_plane, filter_radius_world, narrow_range_eps, max_kernel_px, true,
+    )
+}
+
+priv fn fluid_eye_pos(x: u32, y: u32, d: f32, width: u32, height: u32, inv_focal: f32) -> [f32; 3] {
+    let cx = width.to_f32() * 0.5f32
+    let cy = height.to_f32() * 0.5f32
+    [
+        (x.to_f32() + 0.5f32 - cx) * d * inv_focal,
+        (cy - (y.to_f32() + 0.5f32)) * d * inv_focal,
+        -d,
+    ]
+}
+
+priv fn fluid_sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn fluid_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Reconstruct eye-space fluid surface normal at `(x, y)` using minimum-depth-gradient
+/// finite differences (`min(|d_r - d_c|, |d_l - d_c|)`) to avoid silhouette spikes.
+pub fn FluidOracleSurface.reconstruct_normal(s: FluidOracleSurface, x: u32, y: u32) -> [f32; 3] {
+    let w = s.width
+    let h = s.height
+    if x >= w || y >= h { return [0.0f32, 0.0f32, 1.0f32] }
+    let w_u = w.to_u64()
+    let d_c = s.smooth_depth[y.to_u64() * w_u + x.to_u64()]
+    if d_c <= 0.0f32 { return [0.0f32, 0.0f32, 1.0f32] }
+
+    let inv_focal = 1.0f32 / s.focal_px
+    let p_c = fluid_eye_pos(x, y, d_c, w, h, inv_focal)
+
+    let d_l = if x > 0u32 { s.smooth_depth[y.to_u64() * w_u + (x - 1u32).to_u64()] } else { 0.0f32 }
+    let d_r = if x + 1u32 < w { s.smooth_depth[y.to_u64() * w_u + (x + 1u32).to_u64()] } else { 0.0f32 }
+    let ddx: [f32; 3] = if d_r > 0.0f32 && (d_l <= 0.0f32 || std.f32.abs(d_r - d_c) <= std.f32.abs(d_l - d_c)) {
+        fluid_sub3(fluid_eye_pos(x + 1u32, y, d_r, w, h, inv_focal), p_c)
+    } else if d_l > 0.0f32 {
+        fluid_sub3(p_c, fluid_eye_pos(x - 1u32, y, d_l, w, h, inv_focal))
+    } else {
+        [d_c * inv_focal, 0.0f32, 0.0f32]
+    }
+
+    let d_u = if y > 0u32 { s.smooth_depth[(y - 1u32).to_u64() * w_u + x.to_u64()] } else { 0.0f32 }
+    let d_d = if y + 1u32 < h { s.smooth_depth[(y + 1u32).to_u64() * w_u + x.to_u64()] } else { 0.0f32 }
+    let ddy: [f32; 3] = if d_u > 0.0f32 && (d_d <= 0.0f32 || std.f32.abs(d_u - d_c) <= std.f32.abs(d_d - d_c)) {
+        fluid_sub3(fluid_eye_pos(x, y - 1u32, d_u, w, h, inv_focal), p_c)
+    } else if d_d > 0.0f32 {
+        fluid_sub3(p_c, fluid_eye_pos(x, y + 1u32, d_d, w, h, inv_focal))
+    } else {
+        [0.0f32, d_c * inv_focal, 0.0f32]
+    }
+
+    let n = fluid_norm3(fluid_cross3(ddx, ddy), [0.0f32, 0.0f32, 1.0f32])
+    if n[2] < 0.0f32 { [-n[0], -n[1], -n[2]] } else { n }
+}
+
+/// Evaluate physical Beer-Lambert RGB transmittance `bg_hdr * exp(-sigma_a * thickness)`.
+pub fn fluid_beer_lambert(
+    bg_hdr: [f32; 3],
+    thickness: f32,
+    preset: FluidOpticalPreset,
+) -> [f32; 3] {
+    let l = std.f32.max(thickness, 0.0f32)
+    [
+        bg_hdr[0] * std.f32.exp(-preset.sigma_a[0] * l),
+        bg_hdr[1] * std.f32.exp(-preset.sigma_a[1] * l),
+        bg_hdr[2] * std.f32.exp(-preset.sigma_a[2] * l),
+    ]
+}
+
+/// Screen-space density-field raymarched self-shadow along `light_dir` (6 steps).
+pub fn FluidOracleSurface.density_self_shadow(
+    s: FluidOracleSurface,
+    x: u32,
+    y: u32,
+    light_dir: [f32; 3],
+    preset: FluidOpticalPreset,
+) -> f32 {
+    let w_i = s.width.to_i32()
+    let h_i = s.height.to_i32()
+    let w_u = s.width.to_u64()
+    let accum: f32 = 0.0f32
+    let step_px = 2.0f32
+    for step in 1u32..=6u32 {
+        let sx = (x.to_f32() + light_dir[0] * step_px * step.to_f32() + 0.5f32).to_i32()
+        let sy = (y.to_f32() - light_dir[1] * step_px * step.to_f32() + 0.5f32).to_i32()
+        if sx < 0i32 || sx >= w_i || sy < 0i32 || sy >= h_i { break }
+        accum += s.thickness[sy.to_u64() * w_u + sx.to_u64()] * 0.25f32
+    }
+    std.f32.exp(-accum * preset.density_shadow_scale)
+}
+
+/// Full optical composite reference for one fluid pixel: Beer-Lambert RGB
+/// transmittance of Snell-refracted HDR background, internal scatter,
+/// density-field self-shadow, and GGX Schlick Fresnel clearcoat specular.
+pub fn fluid_composite_pixel(
+    bg_refract_hdr: [f32; 3],
+    env_reflect_hdr: [f32; 3],
+    normal_eye: [f32; 3],
+    view_dir: [f32; 3],
+    light_dir: [f32; 3],
+    light_color: [f32; 3],
+    thickness: f32,
+    self_shadow: f32,
+    preset: FluidOpticalPreset,
+) -> [f32; 3] {
+    let n = fluid_norm3(normal_eye, [0.0f32, 0.0f32, 1.0f32])
+    let v = fluid_norm3(view_dir, [0.0f32, 0.0f32, 1.0f32])
+    let l = fluid_norm3(light_dir, [0.35f32, 0.82f32, 0.45f32])
+    let ndotv = std.f32.max(fluid_dot3(n, v), 1.0e-4f32)
+    let ndotl = std.f32.max(fluid_dot3(n, l), 0.0f32)
+
+    // Schlick dielectric Fresnel at liquid air-interface.
+    let one_m = std.f32.clamp(1.0f32 - ndotv, 0.0f32, 1.0f32)
+    let m2 = one_m * one_m
+    let fresnel = preset.f0 + (1.0f32 - preset.f0) * (m2 * m2 * one_m)
+
+    // Beer-Lambert attenuated refraction + internal forward scatter.
+    let trans = fluid_beer_lambert(bg_refract_hdr, thickness, preset)
+    let scatter_w = (1.0f32 - std.f32.exp(-thickness * 1.5f32)) * preset.scatter_strength * (0.25f32 + 0.75f32 * ndotl * self_shadow)
+
+    // GGX clearcoat direct specular lobe.
+    let h = fluid_norm3([v[0] + l[0], v[1] + l[1], v[2] + l[2]], n)
+    let ndoth = std.f32.clamp(fluid_dot3(n, h), 0.0f32, 1.0f32)
+    let alpha = preset.roughness * preset.roughness
+    let a2 = alpha * alpha
+    let d_den = (1.0f32 - ndoth * ndoth) + ndoth * ndoth * a2
+    let ggx_d = a2 / (3.14159265f32 * d_den * d_den)
+    let k_g = (preset.roughness + 1.0f32) * (preset.roughness + 1.0f32) * 0.125f32
+    let g_v = ndotv / std.f32.max(ndotv * (1.0f32 - k_g) + k_g, 1.0e-6f32)
+    let g_l = ndotl / std.f32.max(ndotl * (1.0f32 - k_g) + k_g, 1.0e-6f32)
+    let spec_scalar = if ndotl > 0.0f32 {
+        (ggx_d * g_v * g_l * fresnel) / std.f32.max(4.0f32 * ndotv * ndotl, 1.0e-4f32) * ndotl * self_shadow
+    } else {
+        0.0f32
+    }
+
+    let refr_weight = 1.0f32 - fresnel
+    [
+        refr_weight * (trans[0] * (0.35f32 + 0.65f32 * self_shadow) + preset.scatter_color[0] * scatter_w) +
+            fresnel * env_reflect_hdr[0] + spec_scalar * light_color[0],
+        refr_weight * (trans[1] * (0.35f32 + 0.65f32 * self_shadow) + preset.scatter_color[1] * scatter_w) +
+            fresnel * env_reflect_hdr[1] + spec_scalar * light_color[1],
+        refr_weight * (trans[2] * (0.35f32 + 0.65f32 * self_shadow) + preset.scatter_color[2] * scatter_w) +
+            fresnel * env_reflect_hdr[2] + spec_scalar * light_color[2],
+    ]
+}

@@ -1,0 +1,386 @@
+/// Zero-allocation O(N) spatial-hashed Yu & Turk (SIGGRAPH/SCA 2010)
+/// anisotropic ellipsoid splat packer bridging `ContinuumWorld` liquid
+/// particles directly to 64-byte `ContinuumFluidSplat` GPU buffers using
+/// `floki_math.svd3` with strictly clamped stretch ratio (`<= 4.0`) and
+/// zero `std.Unsafe`.
+namespace floki_continuum
+
+/// Pre-allocated spatial-hash workspace and splat output buffer. After
+/// `with_capacity`, every steady-state `pack` call executes in O(N) time with
+/// strictly zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub struct FluidSplatPacker {
+    pub max_particles: u64
+    priv table_mask: u32
+    priv cell_heads: Vec<i32>
+    priv touched_cells: Vec<u32>
+    priv particle_next: Vec<i32>
+    priv liquid_indices: Vec<u32>
+    priv cell_coords: Vec<i32>
+    priv smooth_pos: Vec<f32>
+    priv neighbor_counts: Vec<u32>
+    pub splats: Vec<ContinuumFluidSplat>
+    pub last_stats: ContinuumSplatStats
+}
+
+/// Allocate hoisted spatial-hash and output buffers once for up to `max_particles`.
+pub fn FluidSplatPacker.with_capacity(max_particles: u64, table_bits: u32 = 13u32) -> FluidSplatPacker {
+    let cap = if max_particles < 16u64 { 16u64 } else { max_particles }
+    let bits = std.num.clamp(table_bits, 8u32, 18u32)
+    let table_len = 1u64 << bits.to_u64()
+    FluidSplatPacker {
+        max_particles: cap,
+        table_mask: (table_len - 1u64).to_u32(),
+        cell_heads: Vec.filled<i32>(table_len, -1i32),
+        touched_cells: Vec.with_capacity<u32>(std.num.min(cap, table_len)),
+        particle_next: Vec.with_capacity<i32>(cap),
+        liquid_indices: Vec.with_capacity<u32>(cap),
+        cell_coords: Vec.with_capacity<i32>(cap * 3u64),
+        smooth_pos: Vec.with_capacity<f32>(cap * 3u64),
+        neighbor_counts: Vec.with_capacity<u32>(cap),
+        splats: Vec.with_capacity<ContinuumFluidSplat>(cap),
+        last_stats: ContinuumSplatStats {
+            packed_count: 0u32,
+            anisotropic_count: 0u32,
+            surface_count: 0u32,
+            skipped_non_liquid: 0u32,
+            max_stretch_x1000: 1000u32,
+            reserved: 0u32,
+            upload_bytes: 0u64,
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn bridge_hash_cell(cx: i32, cy: i32, cz: i32, mask: u32) -> u32 {
+    let h1 = cx.to_u32() * 73856093u32
+    let h2 = cy.to_u32() * 19349663u32
+    let h3 = cz.to_u32() * 83492791u32
+    (h1 ^ h2 ^ h3) & mask
+}
+
+priv fn bridge_cbrt_pos(x: f64) -> f64 {
+    if x <= 0.0 || !std.f64.is_finite(x) { return 1.0 }
+    // Deterministic Halley/Newton cube root starting from exp(ln(x)/3) (zero allocs).
+    let y = std.f64.exp(std.f64.ln(x) / 3.0)
+    let y1 = y - (y * y * y - x) / (3.0 * y * y)
+    y1 - (y1 * y1 * y1 - x) / (3.0 * y1 * y1)
+}
+
+priv fn bridge_orthonormal_pair(axis: floki_math.Vec3) -> (floki_math.Vec3, floki_math.Vec3) {
+    let ref_v = if std.f64.abs(axis.y) < 0.9 {
+        floki_math.vec3(0.0, 1.0, 0.0)
+    } else {
+        floki_math.vec3(1.0, 0.0, 0.0)
+    }
+    let e1 = ref_v.cross(axis)
+    let l1 = e1.length()
+    let u1 = if l1 > 1.0e-12 { e1.scale(1.0 / l1) } else { floki_math.vec3(0.0, 1.0, 0.0) }
+    let u2 = axis.cross(u1)
+    (u1, u2)
+}
+
+/// Pack all active liquid particles in `world` into Yu & Turk (2010) 64-byte
+/// anisotropic `ContinuumFluidSplat` records with strictly zero steady-state
+/// heap allocations and stretch ratio strictly clamped to `<= 4.0`.
+pub fn FluidSplatPacker.pack(
+    mut packer: FluidSplatPacker,
+    world: ContinuumWorld,
+    config: ContinuumSplatPackConfig,
+) -> ContinuumSplatStats fails { Error } {
+    config.validate()?
+
+    // O(touched) spatial hash reset preserving full pre-allocated capacity.
+    for ti in 0u64..packer.touched_cells.len() {
+        let slot = packer.touched_cells[ti].to_u64()
+        packer.cell_heads[slot] = -1i32
+    }
+    packer.touched_cells.clear()
+    packer.particle_next.clear()
+    packer.liquid_indices.clear()
+    packer.cell_coords.clear()
+    packer.smooth_pos.clear()
+    packer.neighbor_counts.clear()
+    packer.splats.clear()
+
+    // Hoist loop invariants once outside all particle loops.
+    let h = config.support_radius.to_f64()
+    let inv_h = 1.0 / h
+    let h2 = h * h
+    let lam = config.pos_smooth_lambda.to_f64()
+    let one_m_lam = 1.0 - lam
+    let max_ratio = std.f64.clamp(config.max_stretch_ratio.to_f64(), 1.0, CONTINUUM_MAX_ANISOTROPY_RATIO.to_f64())
+    let inv_max_ratio = 1.0 / max_ratio
+    let preset_code = config.optical_preset.code()
+    let mask = packer.table_mask
+
+    // Pass 0: Filter active liquid particles and insert into O(N) spatial hash.
+    let skipped: u32 = 0u32
+    for wi in 0u64..world.particles.len() {
+        let p: view MpmParticle = world.particles[wi]
+        if (p.flags & PARTICLE_FLAG_ACTIVE) == 0u32 || p.material.kind_id() != MATERIAL_LIQUID {
+            skipped += 1u32
+            continue
+        }
+        let next_n = packer.liquid_indices.len() + 1u64
+        if next_n > packer.max_particles {
+            fail .BudgetExceeded {
+                resource: "fluid_splat_packer",
+                limit: packer.max_particles,
+                requested: next_n,
+            }
+        }
+        let local_idx = packer.liquid_indices.len().to_i32()
+        let cx = std.f64.floor(p.pos.x * inv_h).to_i32()
+        let cy = std.f64.floor(p.pos.y * inv_h).to_i32()
+        let cz = std.f64.floor(p.pos.z * inv_h).to_i32()
+        let slot = bridge_hash_cell(cx, cy, cz, mask)
+        let prev_head = packer.cell_heads[slot.to_u64()]
+        if prev_head == -1i32 {
+            packer.touched_cells.push(slot)
+        }
+        packer.cell_heads[slot.to_u64()] = local_idx
+        packer.particle_next.push(prev_head)
+        packer.liquid_indices.push(wi.to_u32())
+        packer.cell_coords.push(cx)
+        packer.cell_coords.push(cy)
+        packer.cell_coords.push(cz)
+    }
+
+    let n_liq = packer.liquid_indices.len()
+
+    // Pass 1: Yu & Turk (2010) Eq. (6) weighted neighbor position smoothing.
+    for li in 0u64..n_liq {
+        let pi: view MpmParticle = world.particles[packer.liquid_indices[li].to_u64()]
+        let base_c = li * 3u64
+        let cx = packer.cell_coords[base_c]
+        let cy = packer.cell_coords[base_c + 1u64]
+        let cz = packer.cell_coords[base_c + 2u64]
+
+        let wx_sum = 0.0
+        let wy_sum = 0.0
+        let wz_sum = 0.0
+        let w_total = 0.0
+        let neighbors: u32 = 0u32
+
+        for dz in -1i32..=1i32 {
+            let nz = cz + dz
+            for dy in -1i32..=1i32 {
+                let ny = cy + dy
+                for dx in -1i32..=1i32 {
+                    let nx = cx + dx
+                    let slot = bridge_hash_cell(nx, ny, nz, mask)
+                    let cur = packer.cell_heads[slot.to_u64()]
+                    while cur >= 0i32 {
+                        let ju = cur.to_u64()
+                        let jc = ju * 3u64
+                        if packer.cell_coords[jc] == nx &&
+                            packer.cell_coords[jc + 1u64] == ny &&
+                            packer.cell_coords[jc + 2u64] == nz {
+                            let pj: view MpmParticle = world.particles[packer.liquid_indices[ju].to_u64()]
+                            let ddx = pj.pos.x - pi.pos.x
+                            let ddy = pj.pos.y - pi.pos.y
+                            let ddz = pj.pos.z - pi.pos.z
+                            let d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                            if d2 < h2 {
+                                let q = std.f64.sqrt(d2) * inv_h
+                                let u = 1.0 - q * q * q
+                                let w = u * u * u
+                                wx_sum += w * pj.pos.x
+                                wy_sum += w * pj.pos.y
+                                wz_sum += w * pj.pos.z
+                                w_total += w
+                                if ju != li { neighbors += 1u32 }
+                            }
+                        }
+                        cur = packer.particle_next[ju]
+                    }
+                }
+            }
+        }
+
+        let sx = if w_total > 1.0e-12 { one_m_lam * pi.pos.x + lam * (wx_sum / w_total) } else { pi.pos.x }
+        let sy = if w_total > 1.0e-12 { one_m_lam * pi.pos.y + lam * (wy_sum / w_total) } else { pi.pos.y }
+        let sz = if w_total > 1.0e-12 { one_m_lam * pi.pos.z + lam * (wz_sum / w_total) } else { pi.pos.z }
+        packer.smooth_pos.push(sx.to_f32())
+        packer.smooth_pos.push(sy.to_f32())
+        packer.smooth_pos.push(sz.to_f32())
+        packer.neighbor_counts.push(neighbors)
+    }
+
+    // Pass 2: Yu & Turk (2010) weighted neighbor covariance PCA via floki_math.svd3.
+    let aniso_count: u32 = 0u32
+    let surface_count: u32 = 0u32
+    let max_stretch_seen: f64 = 1.0
+
+    for li in 0u64..n_liq {
+        let pi: view MpmParticle = world.particles[packer.liquid_indices[li].to_u64()]
+        let base_c = li * 3u64
+        let cx = packer.cell_coords[base_c]
+        let cy = packer.cell_coords[base_c + 1u64]
+        let cz = packer.cell_coords[base_c + 2u64]
+        let mx = packer.smooth_pos[base_c].to_f64()
+        let my = packer.smooth_pos[base_c + 1u64].to_f64()
+        let mz = packer.smooth_pos[base_c + 2u64].to_f64()
+        let neighbors = packer.neighbor_counts[li]
+
+        let a0 = floki_math.vec3(1.0, 0.0, 0.0)
+        let a1 = floki_math.vec3(0.0, 1.0, 0.0)
+        let s2_out = 1.0
+        let stretch_out = 1.0
+        let flags = CONTINUUM_SPLAT_FLAG_ACTIVE
+        if neighbors < 20u32 {
+            flags = flags | CONTINUUM_SPLAT_FLAG_SURFACE
+            surface_count += 1u32
+        }
+
+        if neighbors >= config.min_neighbors_aniso {
+            let c00 = 0.0
+            let c01 = 0.0
+            let c02 = 0.0
+            let c11 = 0.0
+            let c12 = 0.0
+            let c22 = 0.0
+            let w_total = 0.0
+
+            for dz in -1i32..=1i32 {
+                let nz = cz + dz
+                for dy in -1i32..=1i32 {
+                    let ny = cy + dy
+                    for dx in -1i32..=1i32 {
+                        let nx = cx + dx
+                        let slot = bridge_hash_cell(nx, ny, nz, mask)
+                        let cur = packer.cell_heads[slot.to_u64()]
+                        while cur >= 0i32 {
+                            let ju = cur.to_u64()
+                            let jc = ju * 3u64
+                            if packer.cell_coords[jc] == nx &&
+                                packer.cell_coords[jc + 1u64] == ny &&
+                                packer.cell_coords[jc + 2u64] == nz {
+                                let pj: view MpmParticle = world.particles[packer.liquid_indices[ju].to_u64()]
+                                let ddx = pj.pos.x - mx
+                                let ddy = pj.pos.y - my
+                                let ddz = pj.pos.z - mz
+                                let d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                                if d2 < h2 {
+                                    let q = std.f64.sqrt(d2) * inv_h
+                                    let u = 1.0 - q * q * q
+                                    let w = u * u * u
+                                    c00 += w * ddx * ddx
+                                    c01 += w * ddx * ddy
+                                    c02 += w * ddx * ddz
+                                    c11 += w * ddy * ddy
+                                    c12 += w * ddy * ddz
+                                    c22 += w * ddz * ddz
+                                    w_total += w
+                                }
+                            }
+                            cur = packer.particle_next[ju]
+                        }
+                    }
+                }
+            }
+
+            let trace = c00 + c11 + c22
+            if w_total > 1.0e-12 && trace > 1.0e-12 {
+                let inv_w = 1.0 / w_total
+                let cov = floki_math.Mat3 {
+                    r0: floki_math.vec3(c00 * inv_w, c01 * inv_w, c02 * inv_w),
+                    r1: floki_math.vec3(c01 * inv_w, c11 * inv_w, c12 * inv_w),
+                    r2: floki_math.vec3(c02 * inv_w, c12 * inv_w, c22 * inv_w),
+                }
+                let decomp = floki_math.svd3(cov)
+                let l0 = std.f64.max(decomp.sigma.x, 1.0e-12)
+                let l1 = std.f64.max(decomp.sigma.y, 0.0)
+                let l2 = std.f64.max(std.f64.abs(decomp.sigma.z), 0.0)
+
+                // Standard-deviation semi-axes clamped strictly to stretch <= max_ratio (<= 4.0).
+                let r0 = std.f64.sqrt(l0)
+                let r1 = std.f64.max(std.f64.sqrt(l1), r0 * inv_max_ratio)
+                let r2 = std.f64.max(std.f64.sqrt(l2), r0 * inv_max_ratio)
+                let g_mean = bridge_cbrt_pos(r0 * r1 * r2)
+                let inv_g = 1.0 / std.f64.max(g_mean, 1.0e-9)
+                let n0 = r0 * inv_g
+                let n1 = r1 * inv_g
+                let n2 = r2 * inv_g
+                stretch_out = std.f64.clamp(n0 / std.f64.max(n2, 1.0e-6), 1.0, max_ratio)
+                a0 = decomp.u.col0().scale(n0)
+                a1 = decomp.u.col1().scale(n1)
+                s2_out = n2
+                flags = flags | CONTINUUM_SPLAT_FLAG_ANISOTROPIC
+                aniso_count += 1u32
+            }
+        } else {
+            // Isolated splash droplet: smooth velocity-aligned elongation capped at max_ratio.
+            let speed = pi.vel.length()
+            if speed > 0.1 && config.velocity_stretch_gain > 0.0f32 {
+                let s_raw = 1.0 + speed * config.velocity_stretch_gain.to_f64()
+                stretch_out = std.f64.clamp(s_raw, 1.0, max_ratio)
+                let n2 = 1.0 / bridge_cbrt_pos(stretch_out)
+                let n0 = n2 * stretch_out
+                let e0 = pi.vel.scale(1.0 / speed)
+                let (e1, _) = bridge_orthonormal_pair(e0)
+                a0 = e0.scale(n0)
+                a1 = e1.scale(n2)
+                s2_out = n2
+                flags = flags | CONTINUUM_SPLAT_FLAG_ANISOTROPIC
+                if speed > 2.0 { flags = flags | CONTINUUM_SPLAT_FLAG_FOAM }
+                aniso_count += 1u32
+            }
+        }
+
+        if stretch_out > max_stretch_seen { max_stretch_seen = stretch_out }
+        let density_ratio = (1.0 / std.f64.max(pi.jp, 0.25)).to_f32()
+        packer.splats.push(ContinuumFluidSplat {
+            pos: [mx.to_f32(), my.to_f32(), mz.to_f32()],
+            radius: config.base_radius,
+            vel: [pi.vel.x.to_f32(), pi.vel.y.to_f32(), pi.vel.z.to_f32()],
+            thickness_weight: config.thickness_weight,
+            axis0_xy_f16: continuum_pack_f16x2(a0.x.to_f32(), a0.y.to_f32()),
+            axis0_z_axis1_x_f16: continuum_pack_f16x2(a0.z.to_f32(), a1.x.to_f32()),
+            axis1_yz_f16: continuum_pack_f16x2(a1.y.to_f32(), a1.z.to_f32()),
+            axis2_scale_stretch_f16: continuum_pack_f16x2(s2_out.to_f32(), stretch_out.to_f32()),
+            density_ratio,
+            preset_id: preset_code,
+            flags,
+            particle_id: pi.id,
+        })
+    }
+
+    let stats = ContinuumSplatStats {
+        packed_count: n_liq.to_u32(),
+        anisotropic_count: aniso_count,
+        surface_count,
+        skipped_non_liquid: skipped,
+        max_stretch_x1000: (max_stretch_seen * 1000.0 + 0.5).to_u32(),
+        reserved: 0u32,
+        upload_bytes: n_liq * CONTINUUM_FLUID_SPLAT_BYTES,
+    }
+    packer.last_stats = stats
+    stats
+}
+
+priv fn bridge_push_f32_bits(mut buf: std.bytes.Bytes, v: f32) -> () {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    buf.push_u32_le(bits)
+}
+
+/// Deterministic 64-char hex BLAKE3 digest over the packed `ContinuumFluidSplat` buffer.
+pub fn FluidSplatPacker.blake3_hex(packer: FluidSplatPacker) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("FLKCFS01")
+    buf.push_u32_le(packer.splats.len().to_u32())
+    for s in packer.splats {
+        bridge_push_f32_bits(mut buf, s.pos[0])
+        bridge_push_f32_bits(mut buf, s.pos[1])
+        bridge_push_f32_bits(mut buf, s.pos[2])
+        bridge_push_f32_bits(mut buf, s.radius)
+        buf.push_u32_le(s.axis0_xy_f16)
+        buf.push_u32_le(s.axis0_z_axis1_x_f16)
+        buf.push_u32_le(s.axis1_yz_f16)
+        buf.push_u32_le(s.axis2_scale_stretch_f16)
+        buf.push_u32_le(s.preset_id)
+        buf.push_u32_le(s.flags)
+        buf.push_u32_le(s.particle_id)
+    }
+    std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}
