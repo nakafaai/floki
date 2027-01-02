@@ -5,7 +5,7 @@
     <img alt="Floki" src="docs/assets/floki-light.svg" width="320">
   </picture>
 
-  <p><strong>Write games and films in Pure <a href="https://github.com/anomalyco/blood">Blood</a>. One engine for GPU physics, path tracing, audio, and live agent editing, compiled to one native binary.</strong></p>
+  <p><strong>Build games and films in Pure <a href="https://github.com/anomalyco/blood">Blood</a> with GPU physics, rendering, and audio.</strong></p>
 
   <p>
     <a href="#showcase">Showcase</a> · <a href="#build-a-game">Games</a> · <a href="#make-a-film">Films</a> · <a href="#get-started">Get started</a> · <a href="#capabilities">Capabilities</a> · <a href="#platforms">Platforms</a> · <a href="#architecture">Architecture</a>
