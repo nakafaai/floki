@@ -922,3 +922,14 @@ and Metal source checks give no device execution or timing evidence. The
 reference caches two angular tables per solved hit for small validation
 rasters. The GPU uses a shared atlas per material and one-dimensional
 dispatches of up to 65535 groups of 64 pixels.
+
+## Submit unified film frames and SVGF v2
+
+The [D3D12 denoise executor](denoise/device.blood) also accepts the
+[three-lobe SVGF v2 layout](../denoise/gpu/svgf_plan.blood). Bind emission
+as a read-only buffer at t6 during resolve. Only u4 and u5 are writable.
+Supply the device working-set allowance in `DenoiseDevicePlan.budget_bytes`
+(default 16 GiB). It covers local buffers, upload staging and readback.
+Each upload has its own resource so combined staging can exceed 4 GiB.
+Each individual buffer and the combined terminal readback remain bounded
+by the D3D12 backend's 4 GiB resource limit.
