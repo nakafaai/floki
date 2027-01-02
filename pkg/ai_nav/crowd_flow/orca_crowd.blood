@@ -1,0 +1,424 @@
+/// Spatial-hash ORCA crowd simulation, swept wall contact, and original-side depenetration.
+namespace floki_ai_nav
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct SpatialCell2 {
+    priv cx: i64
+    priv cy: i64
+}
+
+@derive(Copy, Eq)
+priv struct NeighborCandidate {
+    priv dist_sq: f64
+    priv idx: u64
+}
+
+priv fn cmp_neighbor(a: NeighborCandidate, b: NeighborCandidate) -> Ordering {
+    if a.dist_sq < b.dist_sq { return .Less }
+    if a.dist_sq > b.dist_sq { return .Greater }
+    a.idx.cmp(b.idx)
+}
+
+/// Multi-agent RVO2 / ORCA crowd simulation with spatial-hash neighbor lookup
+/// (linear scaling under bounded bucket occupancy) and unresolved collision reporting.
+@derive(Eq, std.Json)
+pub struct OrcaCrowd {
+    pub cell_size: f64 = 4.0
+    pub agents: Vec<OrcaAgent> = []
+    pub obstacles: Vec<OrcaObstacle> = []
+    pub unresolved_collision_agents: Vec<u64> = []
+}
+
+pub fn OrcaCrowd.new(cell_size: f64) -> OrcaCrowd fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cell_size) || cell_size <= 1e-3 {
+        fail .Invalid { field: "orca.cell_size" }
+    }
+    OrcaCrowd { cell_size }
+}
+
+priv fn validate_orca_agent(agent: OrcaAgent) -> () fails { floki_core.FlokiError } {
+    if !v2_is_finite(agent.position) || !v2_is_finite(agent.velocity) || !v2_is_finite(agent.pref_velocity) {
+        fail .Invalid { field: "orca.agent.vec" }
+    }
+    if !std.f64.is_finite(agent.radius) || agent.radius <= 0.0 ||
+        !std.f64.is_finite(agent.max_speed) || agent.max_speed < 0.0 ||
+        !std.f64.is_finite(agent.time_horizon) || agent.time_horizon <= 0.0 ||
+        !std.f64.is_finite(agent.time_horizon_obst) || agent.time_horizon_obst <= 0.0 {
+        fail .Invalid { field: "orca.agent.params" }
+    }
+    if !std.f64.is_finite(agent.neighbor_dist) || agent.neighbor_dist < 0.0 {
+        fail .Invalid { field: "orca.agent.neighbor_dist" }
+    }
+}
+
+pub fn OrcaCrowd.add_agent(mut crowd: OrcaCrowd, agent: OrcaAgent) -> u64 fails { floki_core.FlokiError } {
+    validate_orca_agent(agent)?
+    let idx = crowd.agents.len()
+    crowd.agents.push(agent.clone())
+    idx
+}
+
+pub fn OrcaCrowd.add_obstacle(mut crowd: OrcaCrowd, a: floki_math.Vec2, b: floki_math.Vec2) -> () fails { floki_core.FlokiError } {
+    if !v2_is_finite(a) || !v2_is_finite(b) || v2_len_sq(v2_sub(b, a)) <= 1e-18 {
+        fail .Invalid { field: "orca.obstacle" }
+    }
+    crowd.obstacles.push(OrcaObstacle { a, b })
+}
+
+priv fn spatial_cell_of(pos: floki_math.Vec2, cell_size: f64) -> SpatialCell2 {
+    SpatialCell2 {
+        cx: std.f64.floor(pos.x / cell_size).to_i64(),
+        cy: std.f64.floor(pos.y / cell_size).to_i64(),
+    }
+}
+
+priv fn segments_cross_2d(
+    p0: floki_math.Vec2, p1: floki_math.Vec2, a: floki_math.Vec2, b: floki_math.Vec2,
+) -> bool {
+    let r = v2_sub(p1, p0)
+    let s = v2_sub(b, a)
+    let denom = v2_det(r, s)
+    let ap = v2_sub(a, p0)
+    if std.f64.abs(denom) <= 1e-12 {
+        if std.f64.abs(v2_det(ap, r)) > 1e-9 { return false }
+        let r2 = v2_len_sq(r)
+        if r2 <= 1e-18 { return false }
+        let t0 = v2_sub(a, p0).dot(r) / r2
+        let t1 = v2_sub(b, p0).dot(r) / r2
+        let lo = std.f64.min(t0, t1)
+        let hi = std.f64.max(t0, t1)
+        return hi >= 0.0 && lo <= 1.0
+    }
+    let t = v2_det(ap, s) / denom
+    let u = v2_det(ap, r) / denom
+    t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9
+}
+
+priv fn sweep_circle_segment_toi(
+    p0: floki_math.Vec2,
+    disp: floki_math.Vec2,
+    radius: f64,
+    a: floki_math.Vec2,
+    b: floki_math.Vec2,
+) -> Option<(f64, floki_math.Vec2)> {
+    let a_coef = v2_len_sq(disp)
+    if a_coef <= 1e-18 { return .None }
+    let best_t = 2.0
+    let best_n = v2(0.0, 0.0)
+    let hit = false
+
+    // 1. Test ray against shifted parallel capsule slab sides.
+    let ab = v2_sub(b, a)
+    let ab_len = v2_len(ab)
+    if ab_len > 1e-12 {
+        let u_dir = v2_scale(ab, 1.0 / ab_len)
+        let n_base = v2(-u_dir.y, u_dir.x)
+        let signs: [f64; 2] = [1.0, -1.0]
+        for sgn in signs {
+            let n = v2_scale(n_base, sgn)
+            let d_vel = disp.dot(n)
+            let d_start = v2_sub(p0, a).dot(n) - radius
+            if d_vel < -1e-12 && d_start >= -1e-9 {
+                let t = std.f64.max(0.0, -d_start / d_vel)
+                if t <= 1.0 && t < best_t {
+                    let hp = v2_add(p0, v2_scale(disp, t))
+                    let proj = v2_sub(hp, a).dot(u_dir)
+                    if proj >= -1e-9 && proj <= ab_len + 1e-9 {
+                        best_t = t
+                        best_n = n
+                        hit = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Test ray against both endpoint circles of radius `radius`.
+    let ends: [floki_math.Vec2; 2] = [a, b]
+    for c in ends {
+        let m = v2_sub(p0, c)
+        let b_coef = m.dot(disp)
+        let c_coef = v2_len_sq(m) - radius * radius
+        if b_coef < 0.0 && c_coef >= -1e-9 {
+            let disc = b_coef * b_coef - a_coef * c_coef
+            if disc >= 0.0 {
+                let t = std.f64.max(0.0, (-b_coef - std.f64.sqrt(disc)) / a_coef)
+                if t <= 1.0 && t < best_t {
+                    let hp = v2_add(p0, v2_scale(disp, t))
+                    best_t = t
+                    best_n = v2_unit(v2_sub(hp, c))
+                    hit = true
+                }
+            }
+        }
+    }
+
+    if hit { .Some((best_t, best_n)) } else { .None }
+}
+
+priv fn obstacle_side_normal(pos: floki_math.Vec2, obst: OrcaObstacle) -> floki_math.Vec2 {
+    let cp = closest_point_on_segment_2d(pos, obst.a, obst.b)
+    let away = v2_sub(pos, cp)
+    let d = v2_len(away)
+    if d > 1e-12 {
+        v2_scale(away, 1.0 / d)
+    } else {
+        let e = v2_unit(v2_sub(obst.b, obst.a))
+        v2(-e.y, e.x)
+    }
+}
+
+/// Advance all agents by `dt` seconds using spatial-hash neighbor discovery,
+/// exact ORCA half-plane construction, 2D LP1/LP2/LP3 velocity optimization with
+/// separate infeasible-obstacle recovery, original-side depenetration, and swept wall contact.
+pub fn OrcaCrowd.step(mut crowd: OrcaCrowd, dt: f64) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 { fail .Invalid { field: "orca.dt" } }
+    crowd.unresolved_collision_agents.clear()
+    let n = crowd.agents.len()
+    if n == 0 { return }
+    for i in 0u64..n {
+        validate_orca_agent(crowd.agents[i])?
+    }
+
+    // 1. Spatial hash table construction.
+    let grid = Map.new<SpatialCell2, Vec<u64>>()
+    for i in 0u64..n {
+        let cell = spatial_cell_of(crowd.agents[i].position, crowd.cell_size)
+        let bucket = grid.remove(cell) ?? []
+        bucket.push(i)
+        grid.insert(cell, move bucket)
+    }
+
+    // 2. Compute collision-free new velocity for every agent simultaneously.
+    let next_vels = Vec.filled<floki_math.Vec2>(n, v2(0.0, 0.0))
+    let obst_infeasible = Vec.filled<bool>(n, false)
+
+    for i in 0u64..n {
+        let agent = crowd.agents[i]
+        let orca_lines: Vec<OrcaLine> = []
+
+        // Static wall obstacle constraints come first and are solved separately if infeasible.
+        for oi in 0u64..crowd.obstacles.len() {
+            if build_obstacle_orca_line(agent, crowd.obstacles[oi], dt) is .Some(line) {
+                orca_lines.push(line)
+            }
+        }
+        let num_obst_lines = orca_lines.len()
+
+        // Query neighboring spatial hash cells covering `agent.neighbor_dist`.
+        let r_cells = std.f64.ceil(agent.neighbor_dist / crowd.cell_size).to_i64()
+        let base_cell = spatial_cell_of(agent.position, crowd.cell_size)
+        let nd_sq = agent.neighbor_dist * agent.neighbor_dist
+        let candidates: Vec<NeighborCandidate> = []
+
+        let dy = -r_cells
+        while dy <= r_cells {
+            let dx = -r_cells
+            while dx <= r_cells {
+                let c = SpatialCell2 { cx: base_cell.cx + dx, cy: base_cell.cy + dy }
+                if grid.get_view(c) is .Some(bucket) {
+                    for j in bucket {
+                        if j == i { continue }
+                        let d2 = v2_len_sq(v2_sub(crowd.agents[j].position, agent.position))
+                        if d2 <= nd_sq {
+                            candidates.push(NeighborCandidate { dist_sq: d2, idx: j })
+                        }
+                    }
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+        candidates.sort_by { a, b => cmp_neighbor(a, b) }
+
+        let limit = std.num.min(candidates.len(), agent.max_neighbors)
+        for k in 0u64..limit {
+            let other_idx = candidates[k].idx
+            let other = crowd.agents[other_idx]
+            orca_lines.push(build_agent_orca_line_indexed(agent, other, i, other_idx, dt))
+        }
+
+        // First check feasibility of the static obstacle prefix independently.
+        let obst_prefix: Vec<OrcaLine> = []
+        for k in 0u64..num_obst_lines { obst_prefix.push(orca_lines[k]) }
+        let (obst_fail_idx, obst_solved) = linear_program2(
+            obst_prefix.view_of(), agent.max_speed, agent.pref_velocity, false,
+        )
+
+        let final_vel = if obst_fail_idx < num_obst_lines {
+            // Obstacle constraints themselves exceed max_speed or conflict: minimize max obstacle
+            // violation without an impossible hard prefix, then strip inward wall velocity.
+            obst_infeasible[i] = true
+            let rec = linear_program3(
+                obst_prefix.view_of(), 0, obst_fail_idx, agent.max_speed, obst_solved,
+            )
+            for oi in 0u64..crowd.obstacles.len() {
+                let obst = crowd.obstacles[oi]
+                let cp0 = closest_point_on_segment_2d(agent.position, obst.a, obst.b)
+                let d0 = v2_len(v2_sub(agent.position, cp0))
+                if d0 <= agent.radius + 1e-6 {
+                    let n0 = obstacle_side_normal(agent.position, obst)
+                    let vn = rec.dot(n0)
+                    if vn < 0.0 {
+                        rec = v2_sub(rec, v2_scale(n0, vn))
+                    }
+                }
+            }
+            if v2_len_sq(rec) > agent.max_speed * agent.max_speed {
+                v2_scale(v2_unit(rec), agent.max_speed)
+            } else {
+                rec
+            }
+        } else {
+            let (fail_idx, solved) = linear_program2(
+                orca_lines.view_of(), agent.max_speed, agent.pref_velocity, false,
+            )
+            if fail_idx < orca_lines.len() {
+                linear_program3(orca_lines.view_of(), num_obst_lines, fail_idx, agent.max_speed, solved)
+            } else {
+                solved
+            }
+        }
+        next_vels[i] = final_vel
+    }
+
+    // 3. Swept wall-safe integration with original-side depenetration and unresolved collision reporting.
+    for i in 0u64..n {
+        let orig_pos = crowd.agents[i].position
+        let vel = next_vels[i]
+        let r = crowd.agents[i].radius
+        let num_obst = crowd.obstacles.len()
+
+        // Record original-side normals and initial penetrations before moving.
+        let orig_normals: Vec<floki_math.Vec2> = []
+        let orig_penetrating: Vec<bool> = []
+        for oi in 0u64..num_obst {
+            let obst = crowd.obstacles[oi]
+            let cp0 = closest_point_on_segment_2d(orig_pos, obst.a, obst.b)
+            let d0 = v2_len(v2_sub(orig_pos, cp0))
+            let n0 = obstacle_side_normal(orig_pos, obst)
+            orig_normals.push(n0)
+            let pen0 = d0 < r - 1e-9
+            orig_penetrating.push(pen0)
+            if pen0 {
+                let vn = vel.dot(n0)
+                if vn < 0.0 {
+                    vel = v2_sub(vel, v2_scale(n0, vn))
+                }
+            }
+        }
+
+        // Sweep to first wall contact for non-penetrating obstacles (with one tangential slide pass).
+        let pos = orig_pos
+        let rem_dt = dt
+        for _pass in 0u64..2u64 {
+            if rem_dt <= 1e-12 || v2_len_sq(vel) <= 1e-18 { break }
+            let disp = v2_scale(vel, rem_dt)
+            let earliest_t = 2.0
+            let hit_normal = v2(0.0, 0.0)
+            let hit_any = false
+
+            for oi in 0u64..num_obst {
+                let obst = crowd.obstacles[oi]
+                let cp_cur = closest_point_on_segment_2d(pos, obst.a, obst.b)
+                let d_cur = v2_len(v2_sub(pos, cp_cur))
+                if d_cur >= r - 1e-9 {
+                    if sweep_circle_segment_toi(pos, disp, r, obst.a, obst.b) is .Some((t, hn)) {
+                        if t < earliest_t {
+                            earliest_t = t
+                            hit_normal = hn
+                            hit_any = true
+                        }
+                    }
+                } else {
+                    // Never allow center to cross an initially penetrating wall segment.
+                    let cand = v2_add(pos, disp)
+                    if segments_cross_2d(pos, cand, obst.a, obst.b) {
+                        earliest_t = 0.0
+                        hit_normal = orig_normals[oi]
+                        hit_any = true
+                    }
+                }
+            }
+
+            if !hit_any {
+                pos = v2_add(pos, disp)
+                rem_dt = 0.0
+                break
+            }
+            let safe_t = std.f64.max(0.0, earliest_t - 1e-9)
+            pos = v2_add(pos, v2_scale(disp, safe_t))
+            rem_dt = rem_dt * std.f64.max(0.0, 1.0 - safe_t)
+            let vn = vel.dot(hit_normal)
+            if vn < 0.0 {
+                vel = v2_sub(vel, v2_scale(hit_normal, vn))
+            }
+        }
+
+        // Original-side depenetration: resolve remaining wall overlap strictly on the agent's
+        // original side without pushing across any other wall.
+        for _iter in 0u64..4u64 {
+            let moved_any = false
+            for oi in 0u64..num_obst {
+                let obst = crowd.obstacles[oi]
+                let n0 = orig_normals[oi]
+                let cp = closest_point_on_segment_2d(pos, obst.a, obst.b)
+                let away = v2_sub(pos, cp)
+                let signed_d = away.dot(n0)
+                let dist = v2_len(away)
+                if dist < r - 1e-9 || (orig_penetrating[oi] && signed_d < r - 1e-9) {
+                    let push = r - std.f64.min(signed_d, dist)
+                    if push > 1e-9 {
+                        let cand = v2_add(pos, v2_scale(n0, push))
+                        let crosses_other = for oj in 0u64..num_obst {
+                            if oj == oi { continue }
+                            if segments_cross_2d(pos, cand, crowd.obstacles[oj].a, crowd.obstacles[oj].b) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !crosses_other {
+                            pos = cand
+                            moved_any = true
+                        }
+                    }
+                    let vn = vel.dot(n0)
+                    if vn < 0.0 {
+                        vel = v2_sub(vel, v2_scale(n0, vn))
+                    }
+                }
+            }
+            if !moved_any { break }
+        }
+
+        crowd.agents[i].velocity = vel
+        crowd.agents[i].position = pos
+
+        // Report unresolved obstacle collision or infeasible obstacle LP instead of hiding it.
+        let still_penetrating = for oi in 0u64..num_obst {
+            let obst = crowd.obstacles[oi]
+            let cp = closest_point_on_segment_2d(pos, obst.a, obst.b)
+            if v2_len(v2_sub(pos, cp)) < r - 1e-5 { break true }
+        } else {
+            false
+        }
+        if obst_infeasible[i] || still_penetrating {
+            crowd.unresolved_collision_agents.push(i)
+        }
+    }
+}
+
+/// Minimum pairwise clearance `dist(i, j) - (r_i + r_j)` across all agents in the crowd.
+pub fn OrcaCrowd.min_pair_clearance(crowd: OrcaCrowd) -> f64 {
+    let n = crowd.agents.len()
+    let best = 1e30
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            let d = v2_len(v2_sub(crowd.agents[j].position, crowd.agents[i].position))
+            let clearance = d - (crowd.agents[i].radius + crowd.agents[j].radius)
+            if clearance < best { best = clearance }
+        }
+    }
+    best
+}

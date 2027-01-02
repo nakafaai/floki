@@ -1,0 +1,426 @@
+/// RTS Flow Fields: `u8` cost grid, `u64` Dijkstra integration, Bellman-optimal gradient
+/// extraction, substepped wall-safe unit steering, and deterministic BLAKE3 hashing.
+namespace floki_ai_nav
+
+pub const FLOW_COST_BLOCKED: u8 = 255
+pub const FLOW_DIST_UNREACHABLE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv struct FlowHeapNode {
+    priv dist: u64
+    priv idx: u64
+}
+
+priv struct FlowHeap {
+    priv items: Vec<FlowHeapNode> = []
+}
+
+priv fn flow_heap_less(a: FlowHeapNode, b: FlowHeapNode) -> bool {
+    if a.dist < b.dist { return true }
+    if a.dist > b.dist { return false }
+    a.idx < b.idx
+}
+
+priv fn FlowHeap.push(mut h: FlowHeap, dist: u64, idx: u64) -> () {
+    h.items.push(FlowHeapNode { dist, idx })
+    let i = h.items.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if flow_heap_less(h.items[i], h.items[p]) {
+            let tmp = h.items[i]
+            h.items[i] = h.items[p]
+            h.items[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn FlowHeap.pop(mut h: FlowHeap) -> Option<FlowHeapNode> {
+    if h.items.is_empty() { return .None }
+    let top = h.items[0]
+    let last = h.items.len() - 1
+    if last == 0 {
+        h.items.truncate(0)
+        return .Some(top)
+    }
+    h.items[0] = h.items[last]
+    h.items.truncate(last)
+    let n = h.items.len()
+    let i: u64 = 0
+    while true {
+        let l = i * 2 + 1
+        let r = i * 2 + 2
+        let s = i
+        if l < n && flow_heap_less(h.items[l], h.items[s]) { s = l }
+        if r < n && flow_heap_less(h.items[r], h.items[s]) { s = r }
+        if s != i {
+            let tmp = h.items[i]
+            h.items[i] = h.items[s]
+            h.items[s] = tmp
+            i = s
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct GridCoord {
+    pub x: u64
+    pub y: u64
+}
+
+/// Complete RTS Flow Field with `u8` cost grid, `u64` Dijkstra integration field,
+/// and Bellman-optimal 8-neighbor corner-cut-safe unit steering `Vec2` vector field.
+@derive(Eq, std.Json)
+pub struct FlowField {
+    pub width: u64
+    pub height: u64
+    pub cell_size: f64
+    pub origin: floki_math.Vec2
+    pub costs: Vec<u8>
+    pub integration: Vec<u64>
+    pub vectors: Vec<floki_math.Vec2>
+}
+
+pub fn FlowField.new(
+    width: u64, height: u64, cell_size: f64, origin: floki_math.Vec2,
+) -> FlowField fails { floki_core.FlokiError } {
+    if width == 0 || height == 0 || width > 4_000_000 / height {
+        fail .OutOfRange
+    }
+    if !std.f64.is_finite(cell_size) || cell_size <= 1e-4 || !v2_is_finite(origin) {
+        fail .Invalid { field: "flow_field.params" }
+    }
+    let total = width * height
+    FlowField {
+        width,
+        height,
+        cell_size,
+        origin,
+        costs: Vec.filled<u8>(total, 1),
+        integration: Vec.filled<u64>(total, FLOW_DIST_UNREACHABLE),
+        vectors: Vec.filled<floki_math.Vec2>(total, v2(0.0, 0.0)),
+    }
+}
+
+pub fn FlowField.set_cost(mut ff: FlowField, x: u64, y: u64, cost: u8) -> () fails { floki_core.FlokiError } {
+    if x >= ff.width || y >= ff.height { fail .OutOfRange }
+    if cost == 0 { fail .Invalid { field: "flow_field.zero_cost" } }
+    ff.costs[y * ff.width + x] = cost
+}
+
+pub fn FlowField.cost_at(ff: FlowField, x: u64, y: u64) -> u8 {
+    if x >= ff.width || y >= ff.height { return FLOW_COST_BLOCKED }
+    ff.costs[y * ff.width + x]
+}
+
+pub fn FlowField.integration_at(ff: FlowField, x: u64, y: u64) -> u64 {
+    if x >= ff.width || y >= ff.height { return FLOW_DIST_UNREACHABLE }
+    ff.integration[y * ff.width + x]
+}
+
+pub fn FlowField.vector_at(ff: FlowField, x: u64, y: u64) -> floki_math.Vec2 {
+    if x >= ff.width || y >= ff.height { return v2(0.0, 0.0) }
+    ff.vectors[y * ff.width + x]
+}
+
+pub fn FlowField.is_world_blocked(ff: FlowField, pos: floki_math.Vec2) -> bool {
+    let gx = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+    let gy = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+    if gx < 0 || gy < 0 || gx >= ff.width.to_i64() || gy >= ff.height.to_i64() {
+        return true
+    }
+    ff.costs[gy.to_u64() * ff.width + gx.to_u64()] == FLOW_COST_BLOCKED
+}
+
+/// Build the `u64` Dijkstra / Brushfire integration field (supporting single or multi-tile goals)
+/// and derive the Bellman-optimal 8-neighbor unit vector field with diagonal corner-cut prevention.
+/// Validates all goals and stages results so a failing rebuild never corrupts a prior field.
+pub fn FlowField.build(mut ff: FlowField, goals: [GridCoord]) -> () fails { floki_core.FlokiError } {
+    if goals.len() == 0 { fail .Invalid { field: "flow_field.goals" } }
+    if ff.width == 0 || ff.height == 0 || ff.width > 4_000_000 / ff.height {
+        fail .OutOfRange
+    }
+    let total = ff.width * ff.height
+    if ff.costs.len() != total { fail .Invalid { field: "flow_field.costs" } }
+
+    // Validate complete goal set and walkable goal existence before modifying any state.
+    let valid_goals: u64 = 0
+    for g in goals {
+        if g.x >= ff.width || g.y >= ff.height { fail .OutOfRange }
+        let idx = g.y * ff.width + g.x
+        if ff.costs[idx] != FLOW_COST_BLOCKED { valid_goals += 1 }
+    }
+    if valid_goals == 0 { fail .Invalid { field: "flow_field.blocked_goals" } }
+
+    let staged_integration = Vec.filled<u64>(total, FLOW_DIST_UNREACHABLE)
+    let staged_vectors = Vec.filled<floki_math.Vec2>(total, v2(0.0, 0.0))
+
+    let open = FlowHeap {}
+    for g in goals {
+        let idx = g.y * ff.width + g.x
+        if ff.costs[idx] == FLOW_COST_BLOCKED { continue }
+        if staged_integration[idx] != 0 {
+            staged_integration[idx] = 0
+            open.push(0, idx)
+        }
+    }
+
+    // 8-neighbor offsets with exact integer metric scaling (10 cardinal, 14 diagonal).
+    let dxs: [i64; 8] = [-1, 1, 0, 0, -1, 1, -1, 1]
+    let dys: [i64; 8] = [0, 0, -1, 1, -1, -1, 1, 1]
+    let step_scale: [u64; 8] = [10, 10, 10, 10, 14, 14, 14, 14]
+    let w_i = ff.width.to_i64()
+    let h_i = ff.height.to_i64()
+
+    while true {
+        let .Some(top) = open.pop() else { break }
+        let idx = top.idx
+        let cur_dist = staged_integration[idx]
+        if top.dist > cur_dist { continue }
+        let cx = (idx % ff.width).to_i64()
+        let cy = (idx / ff.width).to_i64()
+
+        for dir in 0u64..8u64 {
+            let dx = dxs[dir]
+            let dy = dys[dir]
+            let nx = cx + dx
+            let ny = cy + dy
+            if nx < 0 || ny < 0 || nx >= w_i || ny >= h_i { continue }
+            let nidx = ny.to_u64() * ff.width + nx.to_u64()
+            let ncost = ff.costs[nidx]
+            if ncost == FLOW_COST_BLOCKED { continue }
+
+            // Diagonal corner-cut prevention: both orthogonal shoulders must be traversable.
+            if dx != 0 && dy != 0 {
+                let s1 = cy.to_u64() * ff.width + nx.to_u64()
+                let s2 = ny.to_u64() * ff.width + cx.to_u64()
+                if ff.costs[s1] == FLOW_COST_BLOCKED || ff.costs[s2] == FLOW_COST_BLOCKED {
+                    continue
+                }
+            }
+
+            let step_cost = ncost.to_u64() * step_scale[dir]
+            if step_cost >= FLOW_DIST_UNREACHABLE || cur_dist >= FLOW_DIST_UNREACHABLE - step_cost {
+                fail .OutOfRange
+            }
+            let cand = cur_dist + step_cost
+            if cand < staged_integration[nidx] {
+                staged_integration[nidx] = cand
+                open.push(cand, nidx)
+            }
+        }
+    }
+
+    // Derive Bellman-optimal 8-neighbor unit steering vectors minimizing
+    // `neighbor_dist + current_cell_cost * step_scale(dir)` with corner-cut prevention.
+    let inv_sqrt2 = 0.7071067811865476
+    let dir_vecs: [floki_math.Vec2; 8] = [
+        v2(-1.0, 0.0), v2(1.0, 0.0), v2(0.0, -1.0), v2(0.0, 1.0),
+        v2(-inv_sqrt2, -inv_sqrt2), v2(inv_sqrt2, -inv_sqrt2),
+        v2(-inv_sqrt2, inv_sqrt2), v2(inv_sqrt2, inv_sqrt2),
+    ]
+
+    for y in 0u64..ff.height {
+        for x in 0u64..ff.width {
+            let idx = y * ff.width + x
+            let d0 = staged_integration[idx]
+            let c0 = ff.costs[idx]
+            if d0 == 0 || d0 == FLOW_DIST_UNREACHABLE || c0 == FLOW_COST_BLOCKED {
+                staged_vectors[idx] = v2(0.0, 0.0)
+                continue
+            }
+
+            let best_total = FLOW_DIST_UNREACHABLE
+            let best_vec = v2(0.0, 0.0)
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let c0_u64 = c0.to_u64()
+
+            for dir in 0u64..8u64 {
+                let dx = dxs[dir]
+                let dy = dys[dir]
+                let nx = xi + dx
+                let ny = yi + dy
+                if nx < 0 || ny < 0 || nx >= w_i || ny >= h_i { continue }
+                let nidx = ny.to_u64() * ff.width + nx.to_u64()
+                if ff.costs[nidx] == FLOW_COST_BLOCKED { continue }
+                if dx != 0 && dy != 0 {
+                    let s1 = y * ff.width + nx.to_u64()
+                    let s2 = ny.to_u64() * ff.width + x
+                    if ff.costs[s1] == FLOW_COST_BLOCKED || ff.costs[s2] == FLOW_COST_BLOCKED {
+                        continue
+                    }
+                }
+                let nd = staged_integration[nidx]
+                if nd == FLOW_DIST_UNREACHABLE { continue }
+                let step_cost = c0_u64 * step_scale[dir]
+                if nd >= FLOW_DIST_UNREACHABLE - step_cost { continue }
+                let total_cost = nd + step_cost
+                if total_cost < best_total {
+                    best_total = total_cost
+                    best_vec = dir_vecs[dir]
+                }
+            }
+            staged_vectors[idx] = best_vec
+        }
+    }
+
+    // Commit staged buffers atomically only after the complete build succeeded.
+    ff.integration = move staged_integration
+    ff.vectors = move staged_vectors
+}
+
+/// Sample steering vector at continuous world position `pos` (returns `(0, 0)` on goals or walls).
+pub fn FlowField.sample(ff: FlowField, pos: floki_math.Vec2) -> floki_math.Vec2 {
+    let gx = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+    let gy = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+    if gx < 0 || gy < 0 || gx >= ff.width.to_i64() || gy >= ff.height.to_i64() {
+        return v2(0.0, 0.0)
+    }
+    ff.vectors[gy.to_u64() * ff.width + gx.to_u64()]
+}
+
+/// Compact RTS flow-field unit state for deterministic multi-unit steering.
+@derive(Copy, Eq, std.Json)
+pub struct FlowUnit {
+    pub position: floki_math.Vec2
+    pub velocity: floki_math.Vec2 = floki_math.Vec2 { x: 0.0, y: 0.0 }
+    pub reached_goal: bool = false
+}
+
+/// Step a batch of RTS units across `ff` consuming the full `speed * dt` travel budget in
+/// cell-safe substeps (`<= 0.45 * cell_size`) with axis-separated wall-slide prevention,
+/// recomputing `reached_goal` every call and treating `dt == 0` as a finite no-op.
+pub fn step_flow_units(
+    ff: FlowField,
+    mut units: Vec<FlowUnit>,
+    speed: f64,
+    dt: f64,
+) -> u64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt) || dt < 0.0 { fail .Invalid { field: "flow_field.dt" } }
+    if !std.f64.is_finite(speed) || speed < 0.0 { fail .Invalid { field: "flow_field.speed" } }
+    if !std.f64.is_finite(ff.cell_size) || ff.cell_size <= 1e-4 {
+        fail .Invalid { field: "flow_field.cell_size" }
+    }
+    if ff.width == 0 || ff.height == 0 || ff.width > 4_000_000 / ff.height {
+        fail .OutOfRange
+    }
+    let total_cells = ff.width * ff.height
+    if ff.integration.len() != total_cells || ff.vectors.len() != total_cells || ff.costs.len() != total_cells {
+        fail .Invalid { field: "flow_field.buffers" }
+    }
+
+    let w_i = ff.width.to_i64()
+    let h_i = ff.height.to_i64()
+    let max_substep = ff.cell_size * 0.45
+    let reached_count: u64 = 0
+
+    for i in 0u64..units.len() {
+        let start_pos = units[i].position
+        if !v2_is_finite(start_pos) { fail .Invalid { field: "flow_unit.position" } }
+
+        let gx0_i = std.f64.floor((start_pos.x - ff.origin.x) / ff.cell_size).to_i64()
+        let gy0_i = std.f64.floor((start_pos.y - ff.origin.y) / ff.cell_size).to_i64()
+        if gx0_i < 0 || gy0_i < 0 || gx0_i >= w_i || gy0_i >= h_i {
+            units[i].reached_goal = false
+            units[i].velocity = v2(0.0, 0.0)
+            continue
+        }
+        let idx0 = gy0_i.to_u64() * ff.width + gx0_i.to_u64()
+        if ff.integration[idx0] == 0 {
+            units[i].velocity = v2(0.0, 0.0)
+            units[i].reached_goal = true
+            reached_count += 1
+            continue
+        }
+
+        // Recompute arrival fresh every call (clears stale reached_goal after goal changes).
+        units[i].reached_goal = false
+        if dt == 0.0 || speed == 0.0 {
+            if !v2_is_finite(units[i].velocity) {
+                units[i].velocity = v2(0.0, 0.0)
+            }
+            continue
+        }
+
+        let remaining = speed * dt
+        if !std.f64.is_finite(remaining) { fail .Invalid { field: "flow_field.travel_budget" } }
+        let pos = start_pos
+        let arrived = false
+
+        while remaining > 1e-12 {
+            let gx_i = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+            let gy_i = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+            if gx_i < 0 || gy_i < 0 || gx_i >= w_i || gy_i >= h_i { break }
+            let gx = gx_i.to_u64()
+            let gy = gy_i.to_u64()
+            let idx = gy * ff.width + gx
+            if ff.integration[idx] == 0 {
+                arrived = true
+                break
+            }
+
+            let dir = ff.vectors[idx]
+            if v2_len_sq(dir) <= 1e-18 { break }
+
+            // Center-channel nudge gently centers units away from adjacent wall faces along corridors.
+            let cell_cx = ff.origin.x + (gx.to_f64() + 0.5) * ff.cell_size
+            let cell_cy = ff.origin.y + (gy.to_f64() + 0.5) * ff.cell_size
+            let steer_x = dir.x
+            let steer_y = dir.y
+            if std.f64.abs(dir.x) > 0.5 && std.f64.abs(dir.y) < 0.1 {
+                steer_y = std.f64.clamp((cell_cy - pos.y) / ff.cell_size, -0.35, 0.35)
+            } else if std.f64.abs(dir.y) > 0.5 && std.f64.abs(dir.x) < 0.1 {
+                steer_x = std.f64.clamp((cell_cx - pos.x) / ff.cell_size, -0.35, 0.35)
+            }
+            let steer = v2_unit(v2(steer_x, steer_y))
+            let step_d = std.f64.min(remaining, max_substep)
+            let cand_x = pos.x + steer.x * step_d
+            let cand_y = pos.y + steer.y * step_d
+
+            let next_pos = pos
+            if !ff.is_world_blocked(v2(cand_x, cand_y)) {
+                next_pos = v2(cand_x, cand_y)
+            } else if !ff.is_world_blocked(v2(cand_x, pos.y)) {
+                next_pos = v2(cand_x, pos.y)
+            } else if !ff.is_world_blocked(v2(pos.x, cand_y)) {
+                next_pos = v2(pos.x, cand_y)
+            }
+
+            if v2_len_sq(v2_sub(next_pos, pos)) <= 1e-24 { break }
+            pos = next_pos
+            remaining -= step_d
+
+            let ngx = std.f64.floor((pos.x - ff.origin.x) / ff.cell_size).to_i64()
+            let ngy = std.f64.floor((pos.y - ff.origin.y) / ff.cell_size).to_i64()
+            if ngx >= 0 && ngy >= 0 && ngx < w_i && ngy < h_i {
+                if ff.integration[ngy.to_u64() * ff.width + ngx.to_u64()] == 0 {
+                    arrived = true
+                    break
+                }
+            }
+        }
+
+        units[i].position = pos
+        units[i].velocity = v2_scale(v2_sub(pos, start_pos), 1.0 / dt)
+        units[i].reached_goal = arrived
+        if arrived { reached_count += 1 }
+    }
+    reached_count
+}
+
+/// Compute a bit-exact deterministic BLAKE3 hex digest of all unit positions and goal states.
+pub fn flow_units_blake3_hex(units: [FlowUnit]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(units.len() * 17)
+    for i in 0u64..units.len() {
+        buf.push_u64_le(units[i].position.x.to_bits())
+        buf.push_u64_le(units[i].position.y.to_bits())
+        buf.push_byte(if units[i].reached_goal { 1 } else { 0 })
+    }
+    std.enc.hex_str(std.hash.blake3(buf.view_of()))
+}

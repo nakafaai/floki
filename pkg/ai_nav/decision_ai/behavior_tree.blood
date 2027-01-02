@@ -1,0 +1,430 @@
+/// Behavior Tree with reachability/acyclicity/depth validation and persistent tick resume.
+namespace floki_ai_nav
+
+/// Execution result of one Behavior Tree tick.
+@derive(Copy, Eq, std.Json)
+pub enum BtStatus {
+    Success,
+    Failure,
+    Running,
+}
+
+/// Blackboard predicate evaluated by `BtNode.Guard`.
+@derive(Eq)
+pub enum BtCondition {
+    Exists,
+    IsTrue,
+    IsFalse,
+    IntAtLeast(i64),
+    FloatAtLeast(f64),
+    FloatAtMost(f64),
+    TextEquals(str),
+}
+
+priv fn eval_bt_condition(bb: Blackboard, key: str, cond: BtCondition) -> bool {
+    match cond {
+        .Exists => bb.lookup(key).is_some(),
+        .IsTrue => bb.lookup_bool(key) == .Some(true),
+        .IsFalse => bb.lookup_bool(key) == .Some(false),
+        .IntAtLeast(min_v) => match bb.lookup_int(key) {
+            .Some(v) => v >= min_v,
+            .None => false,
+        },
+        .FloatAtLeast(min_v) => match bb.lookup_float(key) {
+            .Some(v) => v >= min_v,
+            .None => false,
+        },
+        .FloatAtMost(max_v) => match bb.lookup_float(key) {
+            .Some(v) => v <= max_v,
+            .None => false,
+        },
+        .TextEquals(expect) => bb.lookup_text(key) == .Some(expect.clone()),
+    }
+}
+
+/// Built-in deterministic blackboard actions plus `Custom` callback dispatch.
+@derive(Eq)
+pub enum BtActionKind {
+    SetBool { key: str, value: bool },
+    AddInt { key: str, delta: i64 },
+    MultiTick { ticks_needed: u64, done_flag: str },
+    Custom,
+}
+
+/// Arena-allocated Behavior Tree node.
+@derive(Eq)
+pub enum BtNode {
+    Sequence { children: Vec<u64> },
+    Selector { children: Vec<u64> },
+    Parallel { children: Vec<u64>, success_threshold: u64, failure_threshold: u64 },
+    Inverter { child: u64 },
+    Repeater { child: u64, max_repeats: u64 },
+    Cooldown { child: u64, duration_s: f64 },
+    Guard { key: str, condition: BtCondition, child: u64 },
+    Action { name: str, kind: BtActionKind },
+}
+
+/// Persistent per-instance running state preserved across ticks for exact resume.
+@derive(Eq)
+pub struct BtState {
+    pub active_child: Map<u64, u64> = Map.new()
+    pub repeat_count: Map<u64, u64> = Map.new()
+    pub cooldown_until: Map<u64, f64> = Map.new()
+    pub action_ticks: Map<u64, u64> = Map.new()
+    pub parallel_latches: Map<u64, Vec<BtStatus>> = Map.new()
+    pub tick_log: Vec<str> = []
+}
+
+pub fn BtState.new() -> BtState { BtState {} }
+
+pub const BT_MAX_DEPTH: u64 = 128
+
+/// Complete Behavior Tree definition over flat indexed `BtNode` storage.
+@derive(Eq)
+pub struct BehaviorTree {
+    pub nodes: Vec<BtNode> = []
+    pub root: u64 = 0
+    pub max_depth: u64 = BT_MAX_DEPTH
+}
+
+pub fn BehaviorTree.new() -> BehaviorTree { BehaviorTree {} }
+
+pub fn BehaviorTree.add_node(mut tree: BehaviorTree, node: BtNode) -> u64 {
+    let id = tree.nodes.len()
+    tree.nodes.push(node.clone())
+    id
+}
+
+priv fn bt_node_children(node: BtNode) -> Vec<u64> {
+    match node {
+        .Sequence { children } | .Selector { children } | .Parallel { children, .. } => children.clone(),
+        .Inverter { child } | .Repeater { child, .. } | .Cooldown { child, .. } | .Guard { child, .. } => [child],
+        .Action => [],
+    }
+}
+
+priv fn bt_validate_from(tree: BehaviorTree, root: u64) -> () fails { floki_core.FlokiError } {
+    if tree.max_depth == 0 {
+        fail .Invalid { field: "bt.max_depth" }
+    }
+    let n = tree.nodes.len()
+    if root >= n { fail .OutOfRange }
+
+    // Explicit iterative DFS checking reachability bounds, acyclicity, depth bound, and node params.
+    let visit_state = Vec.filled<u8>(n, 0)
+    let subtree_height = Vec.filled<u64>(n, 0)
+    let stack_node: Vec<u64> = [root]
+    let stack_depth: Vec<u64> = [0]
+    let stack_exit: Vec<bool> = [false]
+
+    while !stack_node.is_empty() {
+        let last = stack_node.len() - 1
+        let nid = stack_node[last]
+        let depth = stack_depth[last]
+        let exiting = stack_exit[last]
+        stack_node.truncate(last)
+        stack_depth.truncate(last)
+        stack_exit.truncate(last)
+
+        if exiting {
+            let children = bt_node_children(tree.nodes[nid])
+            let max_ch: u64 = 0
+            for cid in children {
+                let ch_h = subtree_height[cid] + 1
+                if ch_h > max_ch { max_ch = ch_h }
+            }
+            subtree_height[nid] = max_ch
+            visit_state[nid] = 2
+            continue
+        }
+
+        if nid >= n { fail .OutOfRange }
+        if visit_state[nid] == 1 {
+            fail .Invalid { field: "bt.cycle" }
+        }
+        if depth > tree.max_depth {
+            fail .Invalid { field: "bt.max_depth" }
+        }
+        if visit_state[nid] == 2 {
+            if depth + subtree_height[nid] > tree.max_depth {
+                fail .Invalid { field: "bt.max_depth" }
+            }
+            continue
+        }
+
+        match tree.nodes[nid] {
+            .Parallel { children, success_threshold, failure_threshold } => {
+                if children.is_empty() {
+                    fail .Invalid { field: "bt.parallel.children" }
+                }
+                if success_threshold == 0 || success_threshold > children.len() {
+                    fail .Invalid { field: "bt.parallel.success_threshold" }
+                }
+                if failure_threshold == 0 || failure_threshold > children.len() {
+                    fail .Invalid { field: "bt.parallel.failure_threshold" }
+                }
+                if success_threshold + failure_threshold > children.len() + 1 {
+                    fail .Invalid { field: "bt.parallel.thresholds" }
+                }
+            },
+            .Cooldown { duration_s, .. } => {
+                if !std.f64.is_finite(duration_s) || duration_s < 0.0 {
+                    fail .Invalid { field: "bt.cooldown.duration" }
+                }
+            },
+            _ => {},
+        }
+
+        visit_state[nid] = 1
+        stack_node.push(nid)
+        stack_depth.push(depth)
+        stack_exit.push(true)
+
+        let children = bt_node_children(tree.nodes[nid])
+        let ci = children.len()
+        while ci > 0 {
+            ci -= 1
+            let cid = children[ci]
+            if cid >= n { fail .OutOfRange }
+            if visit_state[cid] == 1 {
+                fail .Invalid { field: "bt.cycle" }
+            }
+            if depth + 1 > tree.max_depth {
+                fail .Invalid { field: "bt.max_depth" }
+            }
+            stack_node.push(cid)
+            stack_depth.push(depth + 1)
+            stack_exit.push(false)
+        }
+    }
+}
+
+/// Validate that all reachable Behavior Tree child IDs are in range, acyclic, within
+/// `max_depth`, and satisfy Parallel threshold and Cooldown constraints.
+pub fn BehaviorTree.validate(tree: BehaviorTree) -> () fails { floki_core.FlokiError } {
+    bt_validate_from(tree, tree.root)?
+}
+
+pub fn BehaviorTree.set_root(mut tree: BehaviorTree, root: u64) -> () fails { floki_core.FlokiError } {
+    bt_validate_from(tree, root)?
+    tree.root = root
+}
+
+priv fn bt_reset_subtree(tree: BehaviorTree, start_id: u64, mut state: BtState) -> () {
+    let n = tree.nodes.len()
+    let visited = Set.new<u64>()
+    let work: Vec<u64> = [start_id]
+    let steps: u64 = 0
+    while !work.is_empty() && steps <= n {
+        steps += 1
+        let last = work.len() - 1
+        let nid = work[last]
+        work.truncate(last)
+        if !visited.insert(nid) { continue }
+        let _ = state.active_child.remove(nid)
+        let _ = state.repeat_count.remove(nid)
+        let _ = state.action_ticks.remove(nid)
+        let _ = state.parallel_latches.remove(nid)
+        if nid >= n { continue }
+        let children = bt_node_children(tree.nodes[nid])
+        for cid in children {
+            if !visited.contains(cid) {
+                work.push(cid)
+            }
+        }
+    }
+}
+
+priv fn bt_tick_node(
+    tree: BehaviorTree,
+    node_id: u64,
+    mut state: BtState,
+    mut bb: Blackboard,
+    now: f64,
+    on_custom: (str, mut Blackboard, u64) -> BtStatus,
+    depth_left: u64,
+) -> BtStatus {
+    if node_id >= tree.nodes.len() { return .Failure }
+    match tree.nodes[node_id] {
+        .Sequence { children } => {
+            if depth_left == 0 { return .Failure }
+            let start = state.active_child.lookup(node_id) ?? 0
+            for i in start..children.len() {
+                let st = bt_tick_node(tree, children[i], mut state, mut bb, now, on_custom, depth_left - 1)
+                match st {
+                    .Running => {
+                        state.active_child.insert(node_id, i)
+                        return .Running
+                    },
+                    .Failure => {
+                        let _ = state.active_child.remove(node_id)
+                        return .Failure
+                    },
+                    .Success => {},
+                }
+            }
+            let _ = state.active_child.remove(node_id)
+            .Success
+        },
+        .Selector { children } => {
+            if depth_left == 0 { return .Failure }
+            let start = state.active_child.lookup(node_id) ?? 0
+            for i in start..children.len() {
+                let st = bt_tick_node(tree, children[i], mut state, mut bb, now, on_custom, depth_left - 1)
+                match st {
+                    .Running => {
+                        state.active_child.insert(node_id, i)
+                        return .Running
+                    },
+                    .Success => {
+                        let _ = state.active_child.remove(node_id)
+                        return .Success
+                    },
+                    .Failure => {},
+                }
+            }
+            let _ = state.active_child.remove(node_id)
+            .Failure
+        },
+        .Parallel { children, success_threshold, failure_threshold } => {
+            if depth_left == 0 { return .Failure }
+            let latches = match state.parallel_latches.get_cloned(node_id) {
+                .Some(prev) if prev.len() == children.len() => move prev,
+                _ => Vec.filled<BtStatus>(children.len(), .Running),
+            }
+            for ci in 0u64..children.len() {
+                if latches[ci] == .Running {
+                    latches[ci] = bt_tick_node(
+                        tree, children[ci], mut state, mut bb, now, on_custom, depth_left - 1,
+                    )
+                }
+            }
+            let succ: u64 = 0
+            let fail_cnt: u64 = 0
+            let run_cnt: u64 = 0
+            for st in latches {
+                match st {
+                    .Success => succ += 1,
+                    .Failure => fail_cnt += 1,
+                    .Running => run_cnt += 1,
+                }
+            }
+            if succ >= success_threshold {
+                let _ = state.parallel_latches.remove(node_id)
+                for cid in children { bt_reset_subtree(tree, cid, mut state) }
+                .Success
+            } else if fail_cnt >= failure_threshold || run_cnt == 0 {
+                let _ = state.parallel_latches.remove(node_id)
+                for cid in children { bt_reset_subtree(tree, cid, mut state) }
+                .Failure
+            } else {
+                state.parallel_latches.insert(node_id, move latches)
+                .Running
+            }
+        },
+        .Inverter { child } => {
+            if depth_left == 0 { return .Failure }
+            match bt_tick_node(tree, child, mut state, mut bb, now, on_custom, depth_left - 1) {
+                .Success => .Failure,
+                .Failure => .Success,
+                .Running => .Running,
+            }
+        },
+        .Repeater { child, max_repeats } => {
+            if depth_left == 0 { return .Failure }
+            let done = state.repeat_count.lookup(node_id) ?? 0
+            let st = bt_tick_node(tree, child, mut state, mut bb, now, on_custom, depth_left - 1)
+            match st {
+                .Running => .Running,
+                .Failure => {
+                    let _ = state.repeat_count.remove(node_id)
+                    .Failure
+                },
+                .Success => {
+                    let next_done = done + 1
+                    if max_repeats > 0 && next_done >= max_repeats {
+                        let _ = state.repeat_count.remove(node_id)
+                        .Success
+                    } else {
+                        state.repeat_count.insert(node_id, next_done)
+                        .Running
+                    }
+                },
+            }
+        },
+        .Cooldown { child, duration_s } => {
+            if depth_left == 0 { return .Failure }
+            let ready_at = state.cooldown_until.lookup(node_id) ?? -1e30
+            if now < ready_at - 1e-12 {
+                return .Failure
+            }
+            let st = bt_tick_node(tree, child, mut state, mut bb, now, on_custom, depth_left - 1)
+            if st == .Success {
+                state.cooldown_until.insert(node_id, now + duration_s)
+            }
+            st
+        },
+        .Guard { key, condition, child } => {
+            if depth_left == 0 { return .Failure }
+            if !eval_bt_condition(bb, key, condition) {
+                bt_reset_subtree(tree, child, mut state)
+                return .Failure
+            }
+            bt_tick_node(tree, child, mut state, mut bb, now, on_custom, depth_left - 1)
+        },
+        .Action { name, kind } => {
+            state.tick_log.push(name.clone())
+            match kind {
+                .SetBool { key, value } => {
+                    bb.set_bool(key, value, now, .None)
+                    .Success
+                },
+                .AddInt { key, delta } => {
+                    let cur = bb.lookup_int(key) ?? 0
+                    bb.set_int(key, cur + delta, now, .None)
+                    .Success
+                },
+                .MultiTick { ticks_needed, done_flag } => {
+                    let count = (state.action_ticks.lookup(node_id) ?? 0) + 1
+                    if count >= ticks_needed {
+                        let _ = state.action_ticks.remove(node_id)
+                        if !done_flag.is_empty() { bb.set_bool(done_flag, true, now, .None) }
+                        .Success
+                    } else {
+                        state.action_ticks.insert(node_id, count)
+                        .Running
+                    }
+                },
+                .Custom => {
+                    let count = state.action_ticks.lookup(node_id) ?? 0
+                    let res = on_custom(name, mut bb, count)
+                    if res == .Running {
+                        state.action_ticks.insert(node_id, count + 1)
+                    } else {
+                        let _ = state.action_ticks.remove(node_id)
+                    }
+                    res
+                },
+            }
+        },
+    }
+}
+
+/// Validate the Behavior Tree (acyclicity, bounds, depth, thresholds) and tick with a custom action handler.
+pub fn BehaviorTree.tick_with(
+    tree: BehaviorTree,
+    mut state: BtState,
+    mut bb: Blackboard,
+    now: f64,
+    on_custom: (str, mut Blackboard, u64) -> BtStatus,
+) -> BtStatus fails { floki_core.FlokiError } {
+    tree.validate()?
+    bt_tick_node(tree, tree.root, mut state, mut bb, now, on_custom, tree.max_depth + 1)
+}
+
+/// Validate and tick the Behavior Tree using built-in actions only; unhandled `.Custom` actions return `.Failure`.
+pub fn BehaviorTree.tick(
+    tree: BehaviorTree, mut state: BtState, mut bb: Blackboard, now: f64,
+) -> BtStatus fails { floki_core.FlokiError } {
+    tree.tick_with(mut state, mut bb, now) { _name, mut _bb, _step => .Failure }?
+}

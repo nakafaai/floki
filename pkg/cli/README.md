@@ -1285,6 +1285,8 @@ The six legacy ceilings for `pkg/assets` (`ktx2`, `meshlet`, `pcg`), `pkg/script
 
 Similarly, `pkg/cinema` and `pkg/render` retired their folder ceilings (`pkg/cinema 30`, `pkg/render 136`) and oversized module ceilings (`framegraph.blood`, `visbuf.blood`) after separating study scenes into `studies/`, folding prefix clusters, and decomposing `framegraph/` and `visbuf/` under the regular limits.
 
+Decomposing `pkg/math`, `pkg/ai_nav`, and `pkg/engine2d` into focused domain subfolders also retired all nine legacy module ceilings for those packages so every file sits under the 800-line standard limit.
+
 ## Review a Windows v1 frame plan
 
 The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
