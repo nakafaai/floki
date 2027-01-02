@@ -77,38 +77,21 @@ priv struct VoiceState {
     priv effective_pitch: f64 = 1.0
     priv pos: SoundPoint = SoundPoint { x: 0.0, y: 0.0, z: 0.0 }
     priv vel: SoundPoint = SoundPoint { x: 0.0, y: 0.0, z: 0.0 }
-    priv occlusion: f64 = 0.0
-    priv transmission_lp_hz: f64 = 20000.0
-    priv reverb_send: f64 = 0.0
+    priv base_reverb_send: f64 = 0.0
+    priv has_rendered: bool = false
     priv stopping: bool = false
     priv fade_gain: f64 = 1.0
     priv fade_step: f64 = 0.0
     priv wake_fade_remaining: u32 = 0
     priv audible_score: f64 = 0.0
     priv air_lp: f64 = 0.0
-    priv occlusion_filter: BiquadState
+    priv occlusion_dsp: AcousticOcclusionProcessor
     priv hrtf_slot: Option<u32> = .None
     priv qoa_slot: Option<u32> = .None
 }
 
-priv fn make_empty_voice() -> VoiceState fails { floki_core.FlokiError } {
-    let filter = make_biquad_state(BiquadConfig { mode: .LowPass, freq_hz: 20000.0, q: INV_SQRT2 })?
-    VoiceState { occlusion_filter: filter }
-}
-
-priv fn voice_update_occlusion_filter(mut v: VoiceState) {
-    if v.occlusion <= 1e-6 { return }
-    let target_hz = std.f64.clamp(v.transmission_lp_hz, 120.0, 20000.0)
-    // Logarithmic frequency interpolation from 20 kHz (open) to wall transmission cutoff.
-    let eff_hz = std.f64.clamp(20000.0 * std.f64.pow(target_hz / 20000.0, v.occlusion), 120.0, 20000.0)
-    let next = make_biquad_state(BiquadConfig { mode: .LowPass, freq_hz: eff_hz, q: INV_SQRT2 }) catch {
-        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange | floki_core.FlokiError.Unsupported { .. } => return
-    }
-    v.occlusion_filter.b0 = next.b0
-    v.occlusion_filter.b1 = next.b1
-    v.occlusion_filter.b2 = next.b2
-    v.occlusion_filter.a1 = next.a1
-    v.occlusion_filter.a2 = next.a2
+priv fn make_empty_voice() -> VoiceState {
+    VoiceState { occlusion_dsp: AcousticOcclusionProcessor.new() }
 }
 
 priv fn distance_attenuation(
@@ -444,12 +427,27 @@ priv fn voice_render_physical(
         unity_aligned: std.f64.abs(step_rate - 1.0) <= 1e-9 &&
             std.f64.abs(v.playhead - std.f64.floor(v.playhead)) <= 1e-9,
     }
-    let occ_gain = 1.0 - 0.65 * v.occlusion
-    let has_occ = v.occlusion > 1e-6
-    let rsend = v.reverb_send * (1.0 - 0.5 * v.occlusion)
-    let has_rev = rsend > 1e-6
+    // Hoist occlusion state, StereoPan constants, and air-absorption constants outside the loop.
+    let occ_settled = v.occlusion_dsp.settled
+    let occ_bypass = occ_settled && v.occlusion_dsp.bypass
+    let occ_gain = v.occlusion_dsp.cur_direct_gain
+    let occ_wet_mix = std.f64.clamp(v.occlusion_dsp.cur_occlusion * OCCLUSION_WET_RAMP_INV, 0.0, 1.0)
+    let occ_b0 = v.occlusion_dsp.b0
+    let occ_b1 = v.occlusion_dsp.b1
+    let occ_b2 = v.occlusion_dsp.b2
+    let occ_a1 = v.occlusion_dsp.a1
+    let occ_a2 = v.occlusion_dsp.a2
+    let o_xl1 = v.occlusion_dsp.xl1
+    let o_xl2 = v.occlusion_dsp.xl2
+    let o_yl1 = v.occlusion_dsp.yl1
+    let o_yl2 = v.occlusion_dsp.yl2
+    let o_xr1 = v.occlusion_dsp.xr1
+    let o_xr2 = v.occlusion_dsp.xr2
+    let o_yr1 = v.occlusion_dsp.yr1
+    let o_yr2 = v.occlusion_dsp.yr2
+    let settled_rsend = v.occlusion_dsp.cur_reverb_send
+    let has_rev = v.occlusion_dsp.has_reverb_send()
 
-    // Hoist StereoPan constants outside the sample loop.
     let (sy, cy) = std.f64.sin_cos(listener.pose.yaw_rad)
     let pan = std.f64.clamp((dx * cy + dz * sy) / std.f64.max(0.12, dist), -1.0, 1.0)
     let pan_l = std.f64.sqrt(0.5 * (1.0 - pan))
@@ -461,7 +459,7 @@ priv fn voice_render_physical(
     )
     let air_coeff = std.f64.exp(-std.f64.TAU * air_fc / FS)
     let one_air = 1.0 - air_coeff
-    let base_env = v.effective_gain * occ_gain
+    let base_env = v.effective_gain
     let total_f = total.to_f64()
     let l_start_f = l_start.to_f64()
     let l_end_f = l_end.to_f64()
@@ -469,6 +467,10 @@ priv fn voice_render_physical(
     let is_hrtf = v.spatial_mode == .HrtfBinaural
     let is_stereo_pan = v.spatial_mode == .StereoPan
     let rendered: u64 = 0
+    let last_l2 = o_xl2
+    let last_l1 = o_xl1
+    let last_r2 = o_xr2
+    let last_r1 = o_xr1
 
     for i in 0u64..frames {
         if v.looping {
@@ -508,8 +510,22 @@ priv fn voice_render_physical(
 
         if is_stereo_pan {
             let m = 0.5 * (sl + sr) * env
-            if has_occ {
-                m = biquad_step_mono_l(mut v.occlusion_filter, m)
+            let sample_rsend = settled_rsend
+            if occ_bypass {
+                last_l2 = last_l1
+                last_l1 = m
+                m *= occ_gain
+            } else if occ_settled {
+                let wet = occ_b0 * m + occ_b1 * o_xl1 + occ_b2 * o_xl2 - occ_a1 * o_yl1 - occ_a2 * o_yl2
+                o_xl2 = o_xl1
+                o_xl1 = m
+                o_yl2 = o_yl1
+                o_yl1 = wet
+                m = (m + occ_wet_mix * (wet - m)) * occ_gain
+            } else {
+                let (fm, rs) = occlusion_step_mono_reverb(mut v.occlusion_dsp, m)
+                m = fm
+                sample_rsend = rs
             }
             v.air_lp = one_air * (m * dist_gain) + air_coeff * v.air_lp
             let ol = v.air_lp * pan_l
@@ -517,36 +533,100 @@ priv fn voice_render_physical(
             rack.sub_l[sub][i] += ol
             rack.sub_r[sub][i] += or
             if has_rev {
-                rack.reverb_send_l[i] += ol * rsend
-                rack.reverb_send_r[i] += or * rsend
+                rack.reverb_send_l[i] += ol * sample_rsend
+                rack.reverb_send_r[i] += or * sample_rsend
             }
         } else if is_hrtf {
             let m = 0.5 * (sl + sr) * env
-            if has_occ {
-                m = biquad_step_mono_l(mut v.occlusion_filter, m)
+            if occ_bypass {
+                last_l2 = last_l1
+                last_l1 = m
+                m *= occ_gain
+            } else if occ_settled {
+                let wet = occ_b0 * m + occ_b1 * o_xl1 + occ_b2 * o_xl2 - occ_a1 * o_yl1 - occ_a2 * o_yl2
+                o_xl2 = o_xl1
+                o_xl1 = m
+                o_yl2 = o_yl1
+                o_yl1 = wet
+                m = (m + occ_wet_mix * (wet - m)) * occ_gain
+            } else {
+                let (fm, _) = occlusion_step_mono_reverb(mut v.occlusion_dsp, m)
+                m = fm
             }
             scratch_mono[i] = m
         } else {
             let ol = sl * env
             let or = sr * env
-            if has_occ {
-                let (fl, fr) = biquad_step_stereo(mut v.occlusion_filter, ol, or)
+            let sample_rsend = settled_rsend
+            if occ_bypass {
+                last_l2 = last_l1
+                last_l1 = ol
+                last_r2 = last_r1
+                last_r1 = or
+                ol *= occ_gain
+                or *= occ_gain
+            } else if occ_settled {
+                let wl = occ_b0 * ol + occ_b1 * o_xl1 + occ_b2 * o_xl2 - occ_a1 * o_yl1 - occ_a2 * o_yl2
+                o_xl2 = o_xl1
+                o_xl1 = ol
+                o_yl2 = o_yl1
+                o_yl1 = wl
+                let wr = occ_b0 * or + occ_b1 * o_xr1 + occ_b2 * o_xr2 - occ_a1 * o_yr1 - occ_a2 * o_yr2
+                o_xr2 = o_xr1
+                o_xr1 = or
+                o_yr2 = o_yr1
+                o_yr1 = wr
+                ol = (ol + occ_wet_mix * (wl - ol)) * occ_gain
+                or = (or + occ_wet_mix * (wr - or)) * occ_gain
+            } else {
+                let (fl, fr, rs) = occlusion_step_stereo_reverb(mut v.occlusion_dsp, ol, or)
                 ol = fl
                 or = fr
+                sample_rsend = rs
             }
             rack.sub_l[sub][i] += ol
             rack.sub_r[sub][i] += or
             if has_rev {
-                rack.reverb_send_l[i] += ol * rsend
-                rack.reverb_send_r[i] += or * rsend
+                rack.reverb_send_l[i] += ol * sample_rsend
+                rack.reverb_send_r[i] += or * sample_rsend
             }
         }
         rendered += 1
     }
 
     if rendered == 0 { return false }
+    v.has_rendered = true
+
+    if occ_bypass {
+        if is_stereo_pan || is_hrtf {
+            occlusion_prime_bypass_mono(mut v.occlusion_dsp, last_l2, last_l1)
+        } else {
+            occlusion_prime_bypass_stereo(mut v.occlusion_dsp, last_l2, last_l1, last_r2, last_r1)
+        }
+    } else if occ_settled {
+        v.occlusion_dsp.xl1 = flush_subnormal(o_xl1)
+        v.occlusion_dsp.xl2 = flush_subnormal(o_xl2)
+        v.occlusion_dsp.yl1 = flush_subnormal(o_yl1)
+        v.occlusion_dsp.yl2 = flush_subnormal(o_yl2)
+        if !is_stereo_pan && !is_hrtf {
+            v.occlusion_dsp.xr1 = flush_subnormal(o_xr1)
+            v.occlusion_dsp.xr2 = flush_subnormal(o_xr2)
+            v.occlusion_dsp.yr1 = flush_subnormal(o_yr1)
+            v.occlusion_dsp.yr2 = flush_subnormal(o_yr2)
+        }
+    } else {
+        v.occlusion_dsp.xl1 = flush_subnormal(v.occlusion_dsp.xl1)
+        v.occlusion_dsp.xl2 = flush_subnormal(v.occlusion_dsp.xl2)
+        v.occlusion_dsp.yl1 = flush_subnormal(v.occlusion_dsp.yl1)
+        v.occlusion_dsp.yl2 = flush_subnormal(v.occlusion_dsp.yl2)
+        v.occlusion_dsp.xr1 = flush_subnormal(v.occlusion_dsp.xr1)
+        v.occlusion_dsp.xr2 = flush_subnormal(v.occlusion_dsp.xr2)
+        v.occlusion_dsp.yr1 = flush_subnormal(v.occlusion_dsp.yr1)
+        v.occlusion_dsp.yr2 = flush_subnormal(v.occlusion_dsp.yr2)
+    }
 
     if is_hrtf {
+        let hrtf_rsend = v.occlusion_dsp.cur_reverb_send
         if v.hrtf_slot is .Some(slot) {
             hrtf_accumulate_mono(
                 mut hrtf_pool[slot.to_u64()],
@@ -555,7 +635,7 @@ priv fn voice_render_physical(
                 listener.pose,
                 v.pos,
                 dist_gain,
-                rsend,
+                hrtf_rsend,
                 sub,
                 mut rack,
             )?
@@ -566,8 +646,8 @@ priv fn voice_render_physical(
                 rack.sub_l[sub][i] += s
                 rack.sub_r[sub][i] += s
                 if has_rev {
-                    rack.reverb_send_l[i] += s * rsend
-                    rack.reverb_send_r[i] += s * rsend
+                    rack.reverb_send_l[i] += s * hrtf_rsend
+                    rack.reverb_send_r[i] += s * hrtf_rsend
                 }
             }
         }

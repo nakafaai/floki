@@ -70,3 +70,15 @@ Internal debug tooling lives under `debug/` without altering `floki_host` capabi
 - [`debug/inspector.blood`](debug/inspector.blood): Zero-allocation rolling `FrameProfiler` (frame time, 240 Hz sim tick time, GPU VisBuf/Resolve/PostFx/UI timestamps, min/median/p95/p99/max, average and 1% low FPS), detached noclip `FreeFlyCamera` (never mutates gameplay `SceneCamera`), and exact rational `DebugClockControl` (pause, `step_once`, and `0.25x`/`0.5x`/`1.0x`/`2.0x` deterministic 240 Hz fixed-tick stepping).
 - [`debug/hot_reload.blood`](debug/hot_reload.blood): `AssetHotReloader` polling watched `.fmesh`, `.ktx2`, `.qoa`, `.ffont`, `.fanim`, and `.fpak` directories via `std.sys.Fs` (size, mtime, BLAKE3 manifest diffs), incrementally verifying updated `.fpak` archives through `TitlePakLoader` and computing `TitlePak.reload` diffs to emit typed `HotReloadEvent` (`AssetUpdated`, `AssetRemoved`, `CatalogUpsertRequired`, `ReloadFailed`).
 - [`debug/benchmarks.blood`](debug/benchmarks.blood): Native `--release` benchmarks (`bench_debug_gizmos_10000_lines`, `bench_frame_profiler_summarize_240`).
+
+## Physics acoustic occlusion and contact Foley routing (`audio_physics/`)
+
+Zero-allocation physics-to-audio modules under `audio_physics/` couple world geometry, room reverb volumes, and fluid/surface contacts directly into `floki_audio.AudioCommandQueue` and `floki_audio.RealtimeAudioMixer`:
+
+- [`audio_physics/barriers.blood`](audio_physics/barriers.blood): `AcousticMaterial` (`SteelBulkhead`, `ReinforcedGlass`, `ConcreteWall`, `WoodDoor`, `OpenPortal`), axis-aligned and oriented `AcousticBarrier` panels with continuous `open_fraction` and precomputed orthonormal axes/world AABBs, priority-ordered `AcousticRoomZone` mapping to `floki_audio.ReverbPreset` (`SmallHallway`, `WoodenRoom`, `Cavern`, `Outdoor`), and multi-ray direct plus doorway-diffraction occlusion solver (`solve_emitter_occlusion`).
+- [`audio_physics/foley.blood`](audio_physics/foley.blood): `ContactSurfaceKind` (`DryMetal`, `WetFloor`, `BloodPool`, `WallSmear`, `Splash`), compact `ContactEvent`, deterministic anti-machine-gun `FoleyAssetBank` with impulse-to-gain, velocity-to-pitch, contact-area, and fluid-depth shaping, and fixed-capacity per-body `FoleyCooldownTable`.
+- [`audio_physics/router.blood`](audio_physics/router.blood): Pre-allocated `AudioPhysicsRouter` whose zero-allocation `step_frame` updates listener room reverb presets, raycasts tracked emitters into canonical `floki_audio.AudioCommand.SetAcousticOcclusion` commands, and routes `ContactEvent` slices into spatial `PlayVoice` commands with immediate snapped occlusion for impacts behind closed bulkheads.
+
+```sh
+blood --frozen --read-only-store test pkg/host/audio_physics --release --engine native
+```
