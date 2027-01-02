@@ -145,7 +145,7 @@ flowchart LR
 
 ### Compose a vector shot
 
-Choose the delivery gate with `floki_math.LensPair`. The two gates share one camera and focus plane. Pass the font bytes to [FontFace.parse](../pkg/engine2d/font/sfnt.blood) and record outlines on a [Canvas2D](../pkg/ink/canvas/canvas.blood). Use `StaticRunStyle` to describe a retained group. The encoder keeps the clip, mask and surface bindings with the recorded paths.
+Choose the delivery gate with `floki_math.LensPair`. The two gates share one camera and focus plane. Pass the font bytes to [FontFace.parse](../pkg/engine2d/font/sfnt.blood) and record outlines on a [Canvas2D](../pkg/ink/canvas/surface.blood). Use `StaticRunStyle` to describe a retained group. The encoder keeps the clip, mask and surface bindings with the recorded paths.
 
 For sound, supply the impulse responses to `floki_audio.RoomIrBank`. A host can encode a stereo buffer with [encode_aac_delivery_track](../pkg/interop/container/aac/plan.blood) or split an `AacPlan` into disjoint packet ranges. Put each range in its original slot before calling `finish`. The host controls file access and task scheduling.
 

@@ -1,0 +1,376 @@
+namespace floki_audio
+
+@derive(Copy)
+priv struct WavLayout {
+    priv channels: u32
+    priv bits: u16
+    priv align: u16
+    priv size: u32
+    priv pad: u32
+}
+
+priv fn wav_layout(channels: u32, bits: u16, frames: u64) -> WavLayout fails { floki_core.FlokiError } {
+    if bits != 16 && bits != 24 { fail .Invalid { field: "wav.bits" } }
+    if channels != 1 && channels != 2 { fail .Invalid { field: "pcm.shape" } }
+    let align = channels.to_u16() * (bits / 8)
+    // RIFF chunk length includes the even-byte alignment pad.
+    if frames > (std.u32.MAX.to_u64() - 37) / align.to_u64() { fail .OutOfRange }
+    let size = frames.to_u32() * align.to_u32()
+    WavLayout { channels, bits, align, size, pad: size % 2 }
+}
+
+priv fn WavLayout.length(layout: WavLayout) -> u64 {
+    44 + layout.size.to_u64() + layout.pad.to_u64()
+}
+
+priv fn wav_header(mut out: std.bytes.Bytes, layout: WavLayout) {
+    let align = layout.align
+    out.push_str("RIFF")
+    out.push_u32_le(36 + layout.size + layout.pad)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(layout.channels.to_u16())
+    out.push_u32_le(SAMPLE_RATE)
+    out.push_u32_le(SAMPLE_RATE * align.to_u32())
+    out.push_u16_le(align)
+    out.push_u16_le(layout.bits)
+    out.push_str("data")
+    out.push_u32_le(layout.size)
+}
+
+priv fn wav_samples(mut out: std.bytes.Bytes, layout: WavLayout, pcm: Pcm, last: bool) {
+    let bits = layout.bits
+    let scale = if bits == 16 { 32768.0 } else { 8388608.0 }
+    for x in pcm.samples {
+        let value = std.f64.round(x.to_f64() * scale)
+        let code = std.f64.clamp(value, -scale, scale - 1.0).to_i32().to_u32()
+        if bits == 16 { out.push_u16_le(code.to_u16()) }
+        else { out.push_u24_le(code & 0x00ffffff) }
+    }
+    if last && layout.pad != 0 { out.push_byte(0) }
+}
+
+/// RIFF PCM, little-endian. Rounding is deterministic and both integer rails are reachable.
+pub fn encode_wav(pcm: Pcm, bits: u16) -> std.bytes.Bytes fails { floki_core.FlokiError } {
+    let layout = wav_layout(pcm.channels, bits, validate_pcm(pcm)?)?
+    let out = std.bytes.Bytes.with_capacity(layout.length())
+    wav_header(mut out, layout)
+    wav_samples(mut out, layout, pcm, true)
+    out
+}
+
+/// Maximum interleaved frames per append, independent of the RIFF length.
+pub const WAV_BLOCK_FRAMES: u64 = 4096
+
+pub struct WavStream {
+    priv layout: WavLayout
+    priv remaining: u64
+    priv buffer: std.bytes.Bytes
+    priv pcm: std.crypto.Sha256
+    priv wav: std.crypto.Sha256
+}
+
+pub struct WavDigest {
+    pub bytes: u64
+    pub pcm_sha256: str
+    pub wav_sha256: str
+}
+
+/// Read bytes() once for the header, then once after each successful append.
+pub fn WavStream.new(channels: u32, bits: u16, frames: u64) -> WavStream fails { floki_core.FlokiError } {
+    let layout = wav_layout(channels, bits, frames)?
+    let buffer = std.bytes.Bytes.with_capacity(WAV_BLOCK_FRAMES * layout.align.to_u64() + 1)
+    wav_header(mut buffer, layout)
+    let wav = std.crypto.Sha256.new()
+    wav.update(buffer.view_of())
+    WavStream { layout, remaining: frames, buffer, pcm: std.crypto.Sha256.new(), wav }
+}
+
+/// The current block borrows reusable storage. The final block includes any RIFF pad.
+pub fn WavStream.bytes(stream: WavStream) -> [u8] { stream.buffer.view_of() }
+
+pub fn WavStream.append(mut stream: WavStream, pcm: Pcm) fails { floki_core.FlokiError } {
+    let frames = pcm.frames()?
+    if pcm.channels != stream.layout.channels || frames == 0 || frames > WAV_BLOCK_FRAMES ||
+        frames > stream.remaining { fail .Invalid { field: "wav.block" } }
+    let _ = validate_pcm(pcm)?
+    stream.remaining -= frames
+    stream.buffer.clear()
+    wav_samples(mut stream.buffer, stream.layout, pcm, stream.remaining == 0)
+    update_digest(mut stream.pcm, pcm)
+    stream.wav.update(stream.buffer.view_of())
+}
+
+/// Hash the original float32 samples and complete RIFF file independently.
+pub fn WavStream.finish(move stream: WavStream) -> WavDigest fails { floki_core.FlokiError } {
+    if stream.remaining != 0 { fail .Invalid { field: "wav.incomplete" } }
+    WavDigest {
+        bytes: stream.layout.length(),
+        pcm_sha256: std.enc.hex_32(stream.pcm.finish()),
+        wav_sha256: std.enc.hex_32(stream.wav.finish()),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavSampleFormat {
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Float32,
+}
+
+@derive(Copy, Eq)
+pub struct WavFormat {
+    pub sample_format: WavSampleFormat
+    pub channels: u16
+    pub sample_rate: u32
+    pub bits_per_sample: u16
+    pub block_align: u16
+    pub byte_rate: u32
+    pub channel_mask: u32
+    pub extensible: bool
+}
+
+/// Decoded RIFF/WAVE file carrying canonical normalized interleaved float32 samples.
+pub struct DecodedWav {
+    pub format: WavFormat
+    pub frames: u64
+    pub samples: Vec<f32>
+}
+
+priv const WAV_TAG_PCM: u16 = 1
+priv const WAV_TAG_IEEE_FLOAT: u16 = 3
+priv const WAV_TAG_EXTENSIBLE: u16 = 0xfffe
+
+priv const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+priv const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+priv fn tag_matches(bytes: [u8], offset: u64, expected: [u8]) -> bool {
+    if offset + expected.len() > bytes.len() { return false }
+    for i in 0u64..expected.len() {
+        if bytes[offset + i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn guid_matches(bytes: [u8], offset: u64, expected: [u8; 16]) -> bool {
+    if offset + 16 > bytes.len() { return false }
+    for i in 0u64..16 {
+        if bytes[offset + i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn resolve_pcm_format(bits: u16) -> WavSampleFormat fails { floki_core.FlokiError } {
+    match bits {
+        16 => .Pcm16,
+        24 => .Pcm24,
+        32 => .Pcm32,
+        0 => fail .Invalid { field: "wav.bits_per_sample" },
+        _ => fail .Unsupported { feature: "wav.pcm_bits" },
+    }
+}
+
+priv fn resolve_float_format(bits: u16) -> WavSampleFormat fails { floki_core.FlokiError } {
+    match bits {
+        32 => .Float32,
+        0 => fail .Invalid { field: "wav.bits_per_sample" },
+        _ => fail .Unsupported { feature: "wav.float_bits" },
+    }
+}
+
+priv fn parse_format_chunk(bytes: [u8], start: u64, size: u64) -> WavFormat fails { floki_core.FlokiError } {
+    if size < 16 { fail .Invalid { field: "wav.fmt_size" } }
+    let format_tag = std.bytes.load_u16_le(bytes, start)
+    let channels = std.bytes.load_u16_le(bytes, start + 2)
+    let sample_rate = std.bytes.load_u32_le(bytes, start + 4)
+    let byte_rate = std.bytes.load_u32_le(bytes, start + 8)
+    let block_align = std.bytes.load_u16_le(bytes, start + 12)
+    let bits_per_sample = std.bytes.load_u16_le(bytes, start + 14)
+
+    if channels == 0 { fail .Invalid { field: "wav.channels" } }
+    if sample_rate == 0 { fail .Invalid { field: "wav.sample_rate" } }
+
+    let sample_format: WavSampleFormat = .Pcm16
+    let channel_mask: u32 = 0
+    let extensible = false
+
+    if format_tag == WAV_TAG_PCM || format_tag == WAV_TAG_IEEE_FLOAT {
+        if size != 16 {
+            if size < 18 { fail .Invalid { field: "wav.fmt_size" } }
+            let cb_size = std.bytes.load_u16_le(bytes, start + 16).to_u64()
+            if 18 + cb_size != size { fail .Invalid { field: "wav.fmt_ext_size" } }
+        }
+        sample_format = if format_tag == WAV_TAG_PCM {
+            resolve_pcm_format(bits_per_sample)?
+        } else {
+            resolve_float_format(bits_per_sample)?
+        }
+    } else if format_tag == WAV_TAG_EXTENSIBLE {
+        if size < 40 { fail .Invalid { field: "wav.extensible_size" } }
+        let cb_size = std.bytes.load_u16_le(bytes, start + 16).to_u64()
+        if cb_size < 22 || 18 + cb_size != size { fail .Invalid { field: "wav.extensible_cb_size" } }
+        let valid_bits = std.bytes.load_u16_le(bytes, start + 18)
+        if valid_bits == 0 || valid_bits > bits_per_sample {
+            fail .Invalid { field: "wav.valid_bits" }
+        }
+        if valid_bits != bits_per_sample {
+            fail .Unsupported { feature: "wav.padded_valid_bits" }
+        }
+        channel_mask = std.bytes.load_u32_le(bytes, start + 20)
+        extensible = true
+        if guid_matches(bytes, start + 24, KSDATAFORMAT_SUBTYPE_PCM) {
+            sample_format = resolve_pcm_format(bits_per_sample)?
+        } else if guid_matches(bytes, start + 24, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) {
+            sample_format = resolve_float_format(bits_per_sample)?
+        } else {
+            fail .Unsupported { feature: "wav.subformat" }
+        }
+    } else {
+        fail .Unsupported { feature: "wav.format_tag" }
+    }
+
+    let bytes_per_sample = (bits_per_sample / 8).to_u64()
+    let expected_align = channels.to_u64() * bytes_per_sample
+    if expected_align == 0 || expected_align > std.u16.MAX.to_u64() || block_align.to_u64() != expected_align {
+        fail .Invalid { field: "wav.block_align" }
+    }
+    let expected_byte_rate = sample_rate.to_u64() * expected_align
+    if expected_byte_rate > std.u32.MAX.to_u64() || byte_rate.to_u64() != expected_byte_rate {
+        fail .Invalid { field: "wav.byte_rate" }
+    }
+
+    WavFormat {
+        sample_format,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        block_align,
+        byte_rate,
+        channel_mask,
+        extensible,
+    }
+}
+
+priv fn decode_wav_samples(bytes: [u8], data_start: u64, data_size: u64, format: WavFormat)
+    -> Vec<f32> fails { floki_core.FlokiError } {
+    let align = format.block_align.to_u64()
+    if data_size % align != 0 { fail .Invalid { field: "wav.data_align" } }
+    let frames = data_size / align
+    let total_samples = frames * format.channels.to_u64()
+    let samples = Vec.with_capacity<f32>(total_samples)
+    let pos = data_start
+
+    match format.sample_format {
+        .Pcm16 => {
+            for _ in 0u64..total_samples {
+                let raw = std.bytes.load_u16_le(bytes, pos).to_i64()
+                let signed = if raw >= 32768 { raw - 65536 } else { raw }
+                samples.push((signed.to_f64() / 32768.0).to_f32())
+                pos += 2
+            }
+        },
+        .Pcm24 => {
+            for _ in 0u64..total_samples {
+                let u = bytes[pos].to_u64() | (bytes[pos + 1].to_u64() << 8) | (bytes[pos + 2].to_u64() << 16)
+                let signed = if u >= 8388608 { u.to_i64() - 16777216 } else { u.to_i64() }
+                samples.push((signed.to_f64() / 8388608.0).to_f32())
+                pos += 3
+            }
+        },
+        .Pcm32 => {
+            for _ in 0u64..total_samples {
+                let u = std.bytes.load_u32_le(bytes, pos).to_u64()
+                let signed = if u >= 2147483648 { u.to_i64() - 4294967296 } else { u.to_i64() }
+                samples.push((signed.to_f64() / 2147483648.0).to_f32())
+                pos += 4
+            }
+        },
+        .Float32 => {
+            for _ in 0u64..total_samples {
+                let value = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos))
+                if !std.f32.is_finite(value) { fail .Invalid { field: "wav.sample" } }
+                samples.push(value)
+                pos += 4
+            }
+        },
+    }
+    samples
+}
+
+/// Strictly decode a RIFF/WAVE byte buffer into normalized interleaved float32 samples.
+/// Supports 16/24/32-bit signed PCM and 32-bit IEEE float (classic and WAVE_FORMAT_EXTENSIBLE),
+/// skips unknown non-essential chunks with RIFF word-alignment padding, and rejects malformed,
+/// truncated, duplicate-chunk, or non-finite inputs deterministically.
+pub fn decode_wav(bytes: [u8]) -> DecodedWav fails { floki_core.FlokiError } {
+    if bytes.len() < 12 { fail .Invalid { field: "wav.header" } }
+    if !tag_matches(bytes, 0, b"RIFF") { fail .Invalid { field: "wav.riff" } }
+    if !tag_matches(bytes, 8, b"WAVE") { fail .Invalid { field: "wav.wave" } }
+    let riff_size = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if riff_size < 4 { fail .Invalid { field: "wav.riff_size" } }
+    if riff_size > bytes.len() - 8 { fail .Invalid { field: "wav.truncated" } }
+    let riff_end = 8 + riff_size
+    if riff_end != bytes.len() { fail .Invalid { field: "wav.trailing" } }
+
+    let fmt: Option<WavFormat> = .None
+    let data_span: Option<(u64, u64)> = .None
+    let offset: u64 = 12
+
+    while offset < riff_end {
+        if riff_end - offset < 8 { fail .Invalid { field: "wav.chunk_header" } }
+        let chunk_size = std.bytes.load_u32_le(bytes, offset + 4).to_u64()
+        let payload_start = offset + 8
+        if chunk_size > riff_end - payload_start { fail .Invalid { field: "wav.chunk_bounds" } }
+        let payload_end = payload_start + chunk_size
+
+        if tag_matches(bytes, offset, b"fmt ") {
+            if fmt.is_some() { fail .Invalid { field: "wav.duplicate_fmt" } }
+            fmt = .Some(parse_format_chunk(bytes, payload_start, chunk_size)?)
+        } else if tag_matches(bytes, offset, b"data") {
+            if data_span.is_some() { fail .Invalid { field: "wav.duplicate_data" } }
+            data_span = .Some((payload_start, chunk_size))
+        }
+
+        offset = payload_end
+        if chunk_size % 2 == 1 {
+            if offset < riff_end {
+                offset += 1
+            } else {
+                fail .Invalid { field: "wav.pad_truncated" }
+            }
+        }
+    }
+
+    let .Some(format) = fmt else { fail .Invalid { field: "wav.missing_fmt" } }
+    let .Some((data_start, data_size)) = data_span else { fail .Invalid { field: "wav.missing_data" } }
+    let samples = decode_wav_samples(bytes, data_start, data_size, format)?
+    let frames = data_size / format.block_align.to_u64()
+    DecodedWav { format, frames, samples }
+}
+
+/// Convert a decoded WAV file into a canonical 48 kHz mono or stereo `Pcm` buffer.
+pub fn DecodedWav.to_pcm(wav: DecodedWav) -> Pcm fails { floki_core.FlokiError } {
+    if wav.format.sample_rate != SAMPLE_RATE { fail .Invalid { field: "wav.sample_rate" } }
+    if wav.format.channels != 1 && wav.format.channels != 2 { fail .Invalid { field: "pcm.shape" } }
+    let pcm = Pcm { channels: wav.format.channels.to_u32(), samples: wav.samples.clone() }
+    let _ = validate_pcm(pcm)?
+    pcm
+}
+
+/// Decode a 48 kHz mono or stereo RIFF/WAVE file directly into canonical `Pcm`.
+pub fn decode_wav_pcm(bytes: [u8]) -> Pcm fails { floki_core.FlokiError } {
+    let wav = decode_wav(bytes)?
+    if wav.format.sample_rate != SAMPLE_RATE { fail .Invalid { field: "wav.sample_rate" } }
+    if wav.format.channels != 1 && wav.format.channels != 2 { fail .Invalid { field: "pcm.shape" } }
+    let pcm = Pcm { channels: wav.format.channels.to_u32(), samples: wav.samples }
+    let _ = validate_pcm(pcm)?
+    pcm
+}

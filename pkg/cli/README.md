@@ -1318,6 +1318,8 @@ Similarly, `pkg/cinema` and `pkg/render` retired their folder ceilings (`pkg/cin
 
 Decomposing `pkg/math`, `pkg/ai_nav`, and `pkg/engine2d` into focused domain subfolders also retired all nine legacy module ceilings for those packages so every file sits under the 800-line standard limit.
 
+The five legacy ceilings for `pkg/audio` (`dsp_hrtf_music`), `pkg/cache` (`fpak`, `ftake`), `pkg/game` (`controller`), and `pkg/hud` (`widgets`) have likewise been retired from [the ceilings table](standards/limits.blood) after decomposing those modules under the regular 800-line limit.
+
 ## Review a Windows v1 frame plan
 
 The [reference port](dx/reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx/candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.

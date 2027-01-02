@@ -6,7 +6,7 @@ Collect the fitted primitive ranges, then call [Vis3dScene.bind_surfaces](../vis
 
 The [compiler tests](compiler/visibility3d_tests.blood) check that depth tags survive clips and isolated groups. Alpha masks strip the tag so the mask cannot occlude a physical surface.
 
-A full-screen `canvas.blit_plate(slot, .Normal, 1.0, true)` replaces the receiver's color. Earlier depth-tagged paths still write the receiver's painted witnesses and per-path probe masks. The [compiler](compiler/compile.blood) keeps those raster batches in order and clears the target before painting, either separately or in the first full raster. It can still skip an untagged backdrop and its clear when the plate overwrites them before any read.
+A full-screen `canvas.blit_plate(slot, .Normal, 1.0, true)` on [Canvas2D](canvas/surface.blood) replaces the receiver's color. Earlier depth-tagged paths still write the receiver's painted witnesses and per-path probe masks. The [compiler](compiler/compile.blood) keeps those raster batches in order and clears the target before painting, either separately or in the first full raster. It can still skip an untagged backdrop and its clear when the plate overwrites them before any read.
 
 Run `blood --frozen test pkg/ink pkg/visibility` for the CPU contract. Device validation requires a renderer with a leased hardware backend.
 
