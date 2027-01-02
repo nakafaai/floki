@@ -16,6 +16,13 @@ pub enum InkSessionMode {
     Video
 }
 
+/// Hardware video codec targeted by `FilmInkDevice` async video encoding.
+@derive(Copy, Eq)
+pub enum InkVideoCodec {
+    H264
+    Hevc
+}
+
 /// Video transfer signal bound once per output session.
 /// `Palette` forwards normalized RGBA8 codes directly into the BT.709 matrix.
 /// `Rec709` decodes IEC 61966-2-1 sRGB to linear light and encodes ITU-R BT.709-6
@@ -85,11 +92,19 @@ pub struct InkEncodedUnit {
 /// Per-frame parameters for zero-readback asynchronous hardware video encoding.
 /// When `custom_finish` is present, the host executes that F5 compute pass on the
 /// resident color surface and retained plates directly into the encoder's NV12 input.
+/// When `custom_finish_fallback` is also supplied and the driver rejects direct NV12
+/// texture UAVs (`u1`/`u2`), the host automatically dispatches `custom_finish_fallback`
+/// through a VRAM-only pitched `u3` staging buffer without leaking driver internals.
+/// Setting `gop: 0` defaults the keyframe interval to `fps` (1-second GOP).
 pub struct InkEncodeRequest {
     pub fps: u32
     pub frame_index: u32
     pub force_keyframe: bool = false
+    pub codec: InkVideoCodec = .H264
+    pub qp: u32 = 18u32
+    pub gop: u32 = 0u32
     pub custom_finish: Option<CustomDispatchRequest> = .None
+    pub custom_finish_fallback: Option<CustomDispatchRequest> = .None
 }
 
 /// Interleaved float32 PCM payload forwarded to OS audio silicon for live scrubbing.
@@ -110,10 +125,16 @@ pub fn validate_session_config(config: InkSessionConfig) fails { InkError } {
 
 /// Validate async video encode parameters and any optional fused F5 finish pass.
 pub fn validate_encode_request(request: InkEncodeRequest) fails { InkError } {
-    if request.fps == 0u32 || request.fps > 240u32 { fail .Scene }
+    if request.fps == 0u32 || request.fps > 240u32 || request.qp > 51u32 || request.gop > 10_000u32 {
+        fail .Scene
+    }
     if request.custom_finish is .Some(pass) {
         validate_dispatch(pass) catch { error => fail custom_pass_ink_error(error) }
         if pass.output_target != .Nv12Planes { fail .Scene }
+    }
+    if request.custom_finish_fallback is .Some(fallback) {
+        validate_dispatch(fallback) catch { error => fail custom_pass_ink_error(error) }
+        if fallback.output_target != .Nv12Planes { fail .Scene }
     }
 }
 
@@ -138,7 +159,19 @@ pub service FilmInkDevice {
         feeds: [CameraFeed],
     ) -> Option<InkEvidence> fails { InkError }
     fn submit_scene(id: InkSessionId, scene: floki_ink.CompiledScene) -> () fails { InkError }
+    fn submit_vis_scene(
+        id: InkSessionId,
+        scene: floki_ink.CompiledScene,
+        geometry: floki_visibility.Vis3dScene,
+        feeds: [CameraFeed],
+    ) -> () fails { InkError }
     fn readback_rgba(id: InkSessionId, mut dst: [u8]) -> () fails { InkError }
+    fn readback_visibility_samples(
+        id: InkSessionId,
+        probe: floki_visibility.Probe,
+        include_paths: bool,
+    ) -> floki_visibility.Samples fails { InkError }
+    fn clear_visibility(id: InkSessionId) -> () fails { InkError }
     fn begin_timing(id: InkSessionId) -> () fails { InkError }
     fn device_timing(id: InkSessionId) -> InkDeviceTiming fails { InkError }
     fn dispatch_custom(id: InkSessionId, request: CustomDispatchRequest) -> CustomPassResult fails { InkError }
@@ -200,7 +233,8 @@ pub fn InkSession.close_checked(move s: InkSession) -> () needs { FilmInkDevice 
     FilmInkDevice.close(id)?
 }
 
-/// Render one validated F1/F2 frame (with optional 3D visibility, probe, and camera feeds).
+/// Render one validated F1/F2 frame (with optional 3D visibility, probe, camera feeds,
+/// and optional post-exposure visibility retention for multi-probe/strip readback).
 pub fn InkSession.render_frame(
     mut s: InkSession,
     scene: floki_ink.CompiledScene,
@@ -208,10 +242,11 @@ pub fn InkSession.render_frame(
     mut dst: [u8],
     probe: floki_visibility.Probe = floki_visibility.Probe {},
     feeds: [CameraFeed] = [],
+    retain_visibility: bool = false,
 ) -> Option<InkEvidence> needs { FilmInkDevice } fails { InkError } {
     validate_rgba(s.config.width, s.config.height, dst.len())?
     validate_ink_scene(s.config.width, s.config.height, scene, feeds)?
-    let target = InkFrameTarget { width: s.config.width, height: s.config.height, probe }
+    let target = InkFrameTarget { width: s.config.width, height: s.config.height, probe, retain_visibility }
     FilmInkDevice.render_frame(s.id, target, scene, geometry, mut dst, feeds)?
 }
 
@@ -222,11 +257,48 @@ pub fn InkSession.submit_scene(mut s: InkSession, scene: floki_ink.CompiledScene
     FilmInkDevice.submit_scene(s.id, scene)?
 }
 
+/// Submit a covered 3D-visibility ink scene and camera feeds on GPU without reading
+/// RGBA or visibility planes back to host memory (`0 B` CPU readback). Keeps the
+/// resident color, depth/thing textures, and saved plates ready for `dispatch_custom`
+/// or `encode_resident`.
+pub fn InkSession.submit_vis_scene(
+    mut s: InkSession,
+    scene: floki_ink.CompiledScene,
+    geometry: floki_visibility.Vis3dScene,
+    feeds: [CameraFeed] = [],
+) -> () needs { FilmInkDevice } fails { InkError } {
+    validate_ink_scene(s.config.width, s.config.height, scene, feeds)?
+    if scene.ops.is_empty() { fail .Scene }
+    let _ = scene.coverage_upload(geometry, floki_visibility.Probe {}) catch { _ => fail .Coverage }
+    FilmInkDevice.submit_vis_scene(s.id, scene, geometry, feeds)?
+}
+
 /// Copy the resident RGBA8 render target into `dst`.
 pub fn InkSession.readback_rgba(mut s: InkSession, mut dst: [u8])
     -> () needs { FilmInkDevice } fails { InkError } {
     validate_rgba(s.config.width, s.config.height, dst.len())?
     FilmInkDevice.readback_rgba(s.id, mut dst)?
+}
+
+/// Read back visibility depths, surface slots, witnesses, and (when `include_paths` is
+/// true for the recorded probe) per-path masks from a retained visibility exposure.
+pub fn InkSession.readback_visibility_samples(
+    mut s: InkSession,
+    probe: floki_visibility.Probe,
+    include_paths: bool = false,
+) -> floki_visibility.Samples needs { FilmInkDevice } fails { InkError } {
+    if probe.width == 0u32 || probe.height == 0u32
+        || probe.x.to_u64() + probe.width.to_u64() > s.config.width.to_u64()
+        || probe.y.to_u64() + probe.height.to_u64() > s.config.height.to_u64() {
+        fail .Extent
+    }
+    FilmInkDevice.readback_visibility_samples(s.id, probe, include_paths)?
+}
+
+/// Release retained 3D visibility state on the active session.
+pub fn InkSession.clear_visibility(mut s: InkSession) -> ()
+    needs { FilmInkDevice } fails { InkError } {
+    FilmInkDevice.clear_visibility(s.id)?
 }
 
 /// Start a device timing window on the active session.

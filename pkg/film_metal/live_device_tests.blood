@@ -457,3 +457,184 @@ test "M3 Pro MetalInkRuntime executes chained weather.blood rain_particles and s
         let _ = dbg("M3_WEATHER_F5 first_gpu_ns=${first.gpu_ns} steady_gpu_ns=${second.gpu_ns} reused=${stats.reused}")
     }
 }
+
+test "preprocessor-aware MSL scanner resolves #ifdef __METAL_VERSION__ and #if defined(...) branches accurately" {
+    let cloth_like = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void cloth_step(
+    device const uint *in0 [[buffer(0)]],
+#if defined(FLOKI_CLOTH_SPHERE)
+    device const uint *spheres [[buffer(9)]],
+    device uint *out_verts [[buffer(10)]],
+    device uint *out_meta [[buffer(11)]],
+    device uint *out_contacts [[buffer(12)]],
+#else
+    device uint *out_verts [[buffer(9)]],
+    device uint *out_meta [[buffer(10)]],
+#endif
+    uint id [[thread_position_in_grid]]) {}
+"""
+    let (b_no_sphere, t_no_sphere) = scan_msl_kernel_slots(cloth_like, "cloth_step")?
+    assert t_no_sphere == 0u32 && b_no_sphere == ((1u32 << 0u32) | (1u32 << 9u32) | (1u32 << 10u32))
+    let spec_sphere = floki_film_pass.CustomKernelSpec {
+        target: .Msl32, entry: "cloth_step", source: cloth_like, define: "FLOKI_CLOTH_SPHERE",
+    }
+    let (b_sphere, _) = scan_msl_kernel_slots(metal_custom_source(spec_sphere), "cloth_step")?
+    assert b_sphere == ((1u32 << 0u32) | (1u32 << 9u32) | (1u32 << 10u32) | (1u32 << 11u32) | (1u32 << 12u32))
+
+    let rig_like = """
+#ifdef __METAL_VERSION__
+kernel void rig_clearance(
+    device const float4 *jobs [[buffer(0)]],
+    device float4 *results [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint id [[thread_position_in_grid]]) {}
+#else
+void rig_clearance() {}
+#endif
+"""
+    let (rb, rt) = scan_msl_kernel_slots(rig_like, "rig_clearance")?
+    assert rt == 0u32 && rb == ((1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32))
+}
+
+@target(os: "macos")
+@tag("hardware")
+test "M3 Pro MetalInkRuntime explicit slots run weather buffer(3), cloth buffer(9/10), rig buffer(1/2), retain_visibility, submit_vis_scene, and timing parity" {
+    let runtime = MetalInkRuntime.new(MetalInkOptions { metal: floki_pass.MetalOptions { allow_hardware: true } })?
+    provide { floki_metal.PassHost } {
+        defer MetalInkRuntime.close(move runtime)
+        // 1. Nenek-style weather with #ifdef __METAL_VERSION__ and samples at [[buffer(3)]].
+        let weather_b3 = """
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
+kernel void rain_particles(
+    device const uint *rain [[buffer(0)]],
+    device uint *samples [[buffer(3)]],
+    uint id [[thread_position_in_grid]]) {
+    if (id < 4u) samples[id] = rain[id] + 5u;
+}
+kernel void shallow_water(
+    device const uint *basins [[buffer(1)]],
+    device const uint *hits [[buffer(2)]],
+    device uint *samples [[buffer(3)]],
+    uint id [[thread_position_in_grid]]) {
+    if (id < 4u) samples[4u + id] = samples[id] + basins[id] + hits[id];
+}
+#endif
+"""
+        let w_req = floki_film_pass.CustomDispatchRequest {
+            steps: [
+                floki_film_pass.CustomDispatchStep {
+                    kernel: floki_film_pass.CustomKernelSpec {
+                        target: .Msl32, entry: "rain_particles", source: weather_b3.clone(), group_x: 4u32, group_y: 1u32,
+                    },
+                    groups_x: 1u32,
+                },
+                floki_film_pass.CustomDispatchStep {
+                    kernel: floki_film_pass.CustomKernelSpec {
+                        target: .Msl32, entry: "shallow_water", source: weather_b3, group_x: 4u32, group_y: 1u32,
+                    },
+                    groups_x: 1u32,
+                },
+            ],
+            inputs: [
+                floki_film_pass.CustomBufferInput { register: 0u32, stride: 4u32, bytes: words_le([1u32, 2, 3, 4]) },
+                floki_film_pass.CustomBufferInput { register: 1u32, stride: 4u32, bytes: words_le([10u32, 20, 30, 40]) },
+                floki_film_pass.CustomBufferInput { register: 2u32, stride: 4u32, bytes: words_le([100u32, 200, 300, 400]) },
+            ],
+            outputs: [
+                floki_film_pass.CustomBufferOutput {
+                    register: 0u32, stride: 4u32, element_count: 8u32, readback: true, metal_slot: .Some(3u32),
+                },
+            ],
+            output_target: .BuffersOnly,
+        }
+        let w_res = runtime.dispatch_pass(w_req)?
+        assert w_res.dispatches == 2u64 && w_res.readbacks.len() == 1u64
+        let w_out = w_res.readbacks[0].bytes.view_of()
+        assert std.bytes.load_u32_le(w_out, 0u64) == 6u32
+        assert std.bytes.load_u32_le(w_out, 16u64) == 116u32
+        assert std.bytes.load_u32_le(w_out, 28u64) == 449u32
+
+        // 2. Rig-clearance style explicit UAV [[buffer(1)]] + 1-word constant uint &count [[buffer(2)]].
+        let rig_msl = """
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
+kernel void rig_clearance_probe(
+    device const uint *jobs [[buffer(0)]],
+    device uint *results [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
+    uint id [[thread_position_in_grid]]) {
+    if (id < count) results[id] = jobs[id] * 3u + count;
+}
+#endif
+"""
+        let r_req = floki_film_pass.CustomDispatchRequest {
+            steps: [
+                floki_film_pass.CustomDispatchStep {
+                    kernel: floki_film_pass.CustomKernelSpec {
+                        target: .Msl32, entry: "rig_clearance_probe", source: rig_msl, group_x: 64u32, group_y: 1u32,
+                    },
+                    groups_x: 1u32,
+                    constants: [3u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    metal_params_slot: .Some(2u32),
+                    metal_params_words: 1u32,
+                },
+            ],
+            inputs: [
+                floki_film_pass.CustomBufferInput { register: 0u32, stride: 4u32, bytes: words_le([5u32, 7, 11]) },
+            ],
+            outputs: [
+                floki_film_pass.CustomBufferOutput {
+                    register: 0u32, stride: 4u32, element_count: 3u32, readback: true, metal_slot: .Some(1u32),
+                },
+            ],
+            output_target: .BuffersOnly,
+        }
+        let r_res = runtime.dispatch_pass(r_req)?
+        assert std.bytes.load_u32_le(r_res.readbacks[0].bytes.view_of(), 0u64) == 18u32
+        assert std.bytes.load_u32_le(r_res.readbacks[0].bytes.view_of(), 8u64) == 36u32
+
+        // 3. retain_visibility multi-probe/strip readback, submit_vis_scene (0 B CPU readback),
+        //    and Windows-parity timing (empty -> -65, render_frame -> 1 cmd, readback_rgba -> 0 cmds).
+        let (vis_scene, vis) = take_scene(true)?
+        let sid = runtime.open_session(floki_film_pass.InkSessionConfig {
+            width: 48u32, height: 32u32, mode: .Still, signal: .Palette,
+        })?
+        defer { runtime.close_session(sid) ?? () }
+        runtime.begin_timing(sid)?
+        assert (try runtime.device_timing(sid)).err() == .Some(.Driver { code: -65i32 })
+
+        let dst = Vec.filled<u8>(48u64 * 32u64 * 4u64, 0u8)
+        let p0 = floki_visibility.Probe { x: 23u32, y: 29u32, width: 3u32, height: 1u32 }
+        let target = floki_film_pass.InkFrameTarget { width: 48u32, height: 32u32, probe: p0, retain_visibility: true }
+        let .Some(ev) = runtime.render_frame(
+            sid, target, vis_scene, .Some(vis.clone()), mut dst.items.slice_mut(0u64, dst.len()),
+        )? else { assert false; return }
+        assert ev.counts.samples == 6144u64
+        let t_after_render = runtime.device_timing(sid)?
+        assert t_after_render.commands == 1u64
+
+        // Disjoint 1x1 probe + 16-row strip readback from one retained exposure.
+        let pt1 = runtime.readback_visibility_samples(sid, floki_visibility.Probe { x: 24u32, y: 29u32, width: 1u32, height: 1u32 })?
+        assert pt1.width == 1u32 && pt1.height == 1u32 && pt1.slots.len() == 4u64
+        let strip = runtime.readback_visibility_samples(sid, floki_visibility.Probe { x: 0u32, y: 0u32, width: 48u32, height: 16u32 })?
+        assert strip.width == 48u32 && strip.height == 16u32 && strip.slots.len() == 48u64 * 16u64 * 4u64
+        runtime.clear_visibility(sid)?
+        assert (try runtime.readback_visibility_samples(sid, floki_visibility.Probe { x: 0u32, y: 0u32, width: 1u32, height: 1u32 })).is_err()
+
+        // submit_vis_scene leaves 0 B CPU RGBA readback and increments commands by 1.
+        runtime.begin_timing(sid)?
+        runtime.submit_vis_scene(sid, vis_scene, vis)?
+        let t_vis = runtime.device_timing(sid)?
+        assert t_vis.commands == 1u64 && t_vis.gpu_ns > 0u64
+        let rf_vis = runtime.frame_roofline(sid)?
+        assert rf_vis.cpu_rgba_readback_bytes == 0u64
+        let rb2 = Vec.filled<u8>(dst.len(), 0u8)
+        runtime.readback_rgba(sid, mut rb2.items.slice_mut(0u64, rb2.len()))?
+        assert rb2 == dst && runtime.device_timing(sid)?.commands == 1u64
+    }
+}

@@ -41,8 +41,8 @@ if evidence is .Some(frame) {
 ## F5 compute, NVENC ring, and live layers
 
 - **Custom compute ([`custom_pass.blood`](custom_pass.blood)):** Runs `CustomDispatchRequest` on `b0`, `t0..t11` (retained plates `t7..t10`, 256-entry `InkVideoSignal` LUT `t11`), and `u0..u5` with UAV barriers, digest PSO cache, and [`FrameRooflineReport`](../film_pass/roofline.blood) telemetry.
-- **Zero-readback NVENC ring ([`nvenc_ring.blood`](nvenc_ring.blood), [`shaders/nv12.blood`](shaders/nv12.blood)):** 6-slot (`2..=8`) H.264/HEVC ring writing GPU-resident `DXGI_FORMAT_NV12` via fused F5 finish passes or `hlsl_default_nv12_uav`/`hlsl_default_nv12_buf` (`0 B` CPU RGBA readback, `UINT64_MAX` device-loss guard, `StageTelemetry`).
-- **Live layers ([`live_device.blood`](live_device.blood)):** `FilmInkDeviceWindows` (`FilmInkDevice` + `FilmRooflineDevice` + WASAPI via `floki_gpu.with_desktop_audio`) and stateless `FilmPassDeviceWindows`.
+- **Zero-readback NVENC ring ([`nvenc_ring.blood`](nvenc_ring.blood), [`ring_state.blood`](ring_state.blood), [`shaders/nv12.blood`](shaders/nv12.blood)):** 6-slot (`2..=8`) H.264/HEVC ring writing GPU-resident `DXGI_FORMAT_NV12` via fused F5 finish passes (automatically falling back to `InkEncodeRequest.custom_finish_fallback` on `u3` when a driver rejects direct NV12 texture UAVs) or `hlsl_default_nv12_uav`/`hlsl_default_nv12_buf` (`0 B` CPU RGBA readback, `UINT64_MAX` device-loss guard, `StageTelemetry`).
+- **Live layers ([`live_device.blood`](live_device.blood)):** `FilmInkDeviceWindows` (`FilmInkDevice` + `FilmRooflineDevice` + `submit_vis_scene` + `retain_visibility`/`readback_visibility_samples`/`clear_visibility` + `codec`/`qp`/`gop` ring config + WASAPI via `floki_gpu.with_desktop_audio`) and stateless `FilmPassDeviceWindows`.
 
 ### Pattern receiver checks
 
